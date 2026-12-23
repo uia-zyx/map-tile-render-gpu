@@ -1,0 +1,596 @@
+//! Finite repository-owned civilian style and SVG library. All preview images
+//! use exactly the same normalizing PatternStore as uploaded symbols. No request
+//! may select an arbitrary file, URL, source, table or global asset namespace.
+use super::*;
+use map_tile_render_gpu::{
+    marker::{MarkerAnchor, PointAssetStyle},
+    pattern::PatternStyle,
+    project::{ProjectDraft, ProjectNode, ProjectView},
+};
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Preset {
+    RussianTopo,
+    OsmOverview,
+    UsgsCivil,
+    EuropeanTopo,
+}
+impl Preset {
+    pub const ALL: [Self; 4] = [
+        Self::RussianTopo,
+        Self::OsmOverview,
+        Self::UsgsCivil,
+        Self::EuropeanTopo,
+    ];
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::RussianTopo => "Русская гражданская топография",
+            Self::OsmOverview => "Уличная карта OSM-inspired",
+            Self::UsgsCivil => "Американская топография USGS-inspired",
+            Self::EuropeanTopo => "Европейская топография",
+        }
+    }
+    fn draft(self) -> Result<ProjectDraft> {
+        Ok(serde_json::from_str(match self {
+            Self::RussianTopo => include_str!("../examples/osm-postgis/presets/russian-topo.json"),
+            Self::OsmOverview => include_str!("../examples/osm-postgis/presets/osm-overview.json"),
+            Self::UsgsCivil => include_str!("../examples/osm-postgis/presets/usgs-civil.json"),
+            Self::EuropeanTopo => {
+                include_str!("../examples/osm-postgis/presets/european-topo.json")
+            }
+        })?)
+    }
+    fn poi(self) -> &'static str {
+        match self {
+            Self::RussianTopo => "civil-point-russian",
+            Self::OsmOverview => "civil-point-osm",
+            Self::UsgsCivil => "civil-point-usgs",
+            Self::EuropeanTopo => "civil-point-european",
+        }
+    }
+}
+const SVG: &[(&str, &[u8])] = &[
+    (
+        "aquarium",
+        include_bytes!("../examples/osm-postgis/presets/symbols/aquarium.svg"),
+    ),
+    (
+        "attraction",
+        include_bytes!("../examples/osm-postgis/presets/symbols/attraction.svg"),
+    ),
+    (
+        "bridge",
+        include_bytes!("../examples/osm-postgis/presets/symbols/bridge.svg"),
+    ),
+    (
+        "castle",
+        include_bytes!("../examples/osm-postgis/presets/symbols/castle.svg"),
+    ),
+    (
+        "cemetery",
+        include_bytes!("../examples/osm-postgis/presets/symbols/cemetery.svg"),
+    ),
+    (
+        "civil-point-european",
+        include_bytes!("../examples/osm-postgis/presets/symbols/civil-point-european.svg"),
+    ),
+    (
+        "civil-point-osm",
+        include_bytes!("../examples/osm-postgis/presets/symbols/civil-point-osm.svg"),
+    ),
+    (
+        "civil-point-russian",
+        include_bytes!("../examples/osm-postgis/presets/symbols/civil-point-russian.svg"),
+    ),
+    (
+        "civil-point-usgs",
+        include_bytes!("../examples/osm-postgis/presets/symbols/civil-point-usgs.svg"),
+    ),
+    (
+        "crop-rows",
+        include_bytes!("../examples/osm-postgis/presets/symbols/crop-rows.svg"),
+    ),
+    (
+        "deciduous-tree",
+        include_bytes!("../examples/osm-postgis/presets/symbols/deciduous-tree.svg"),
+    ),
+    (
+        "factory",
+        include_bytes!("../examples/osm-postgis/presets/symbols/factory.svg"),
+    ),
+    (
+        "fire-station",
+        include_bytes!("../examples/osm-postgis/presets/symbols/fire-station.svg"),
+    ),
+    (
+        "forest-tree",
+        include_bytes!("../examples/osm-postgis/presets/symbols/forest-tree.svg"),
+    ),
+    (
+        "fountain",
+        include_bytes!("../examples/osm-postgis/presets/symbols/fountain.svg"),
+    ),
+    (
+        "gallery",
+        include_bytes!("../examples/osm-postgis/presets/symbols/gallery.svg"),
+    ),
+    (
+        "harbour",
+        include_bytes!("../examples/osm-postgis/presets/symbols/harbour.svg"),
+    ),
+    (
+        "hospital",
+        include_bytes!("../examples/osm-postgis/presets/symbols/hospital.svg"),
+    ),
+    (
+        "hotel",
+        include_bytes!("../examples/osm-postgis/presets/symbols/hotel.svg"),
+    ),
+    (
+        "library",
+        include_bytes!("../examples/osm-postgis/presets/symbols/library.svg"),
+    ),
+    (
+        "lighthouse",
+        include_bytes!("../examples/osm-postgis/presets/symbols/lighthouse.svg"),
+    ),
+    (
+        "marsh",
+        include_bytes!("../examples/osm-postgis/presets/symbols/marsh.svg"),
+    ),
+    (
+        "meadow",
+        include_bytes!("../examples/osm-postgis/presets/symbols/meadow.svg"),
+    ),
+    (
+        "memorial",
+        include_bytes!("../examples/osm-postgis/presets/symbols/memorial.svg"),
+    ),
+    (
+        "monument",
+        include_bytes!("../examples/osm-postgis/presets/symbols/monument.svg"),
+    ),
+    (
+        "museum",
+        include_bytes!("../examples/osm-postgis/presets/symbols/museum.svg"),
+    ),
+    (
+        "orchard",
+        include_bytes!("../examples/osm-postgis/presets/symbols/orchard.svg"),
+    ),
+    (
+        "park-bench",
+        include_bytes!("../examples/osm-postgis/presets/symbols/park-bench.svg"),
+    ),
+    (
+        "peak",
+        include_bytes!("../examples/osm-postgis/presets/symbols/peak.svg"),
+    ),
+    (
+        "pier",
+        include_bytes!("../examples/osm-postgis/presets/symbols/pier.svg"),
+    ),
+    (
+        "public-service",
+        include_bytes!("../examples/osm-postgis/presets/symbols/public-service.svg"),
+    ),
+    (
+        "quarry",
+        include_bytes!("../examples/osm-postgis/presets/symbols/quarry.svg"),
+    ),
+    (
+        "rail-crossing",
+        include_bytes!("../examples/osm-postgis/presets/symbols/rail-crossing.svg"),
+    ),
+    (
+        "railway-station",
+        include_bytes!("../examples/osm-postgis/presets/symbols/railway-station.svg"),
+    ),
+    (
+        "rocky-ground",
+        include_bytes!("../examples/osm-postgis/presets/symbols/rocky-ground.svg"),
+    ),
+    (
+        "ruins",
+        include_bytes!("../examples/osm-postgis/presets/symbols/ruins.svg"),
+    ),
+    (
+        "sand",
+        include_bytes!("../examples/osm-postgis/presets/symbols/sand.svg"),
+    ),
+    (
+        "school",
+        include_bytes!("../examples/osm-postgis/presets/symbols/school.svg"),
+    ),
+    (
+        "scrub-dots",
+        include_bytes!("../examples/osm-postgis/presets/symbols/scrub-dots.svg"),
+    ),
+    (
+        "settlement",
+        include_bytes!("../examples/osm-postgis/presets/symbols/settlement.svg"),
+    ),
+    (
+        "shelter",
+        include_bytes!("../examples/osm-postgis/presets/symbols/shelter.svg"),
+    ),
+    (
+        "spot-height",
+        include_bytes!("../examples/osm-postgis/presets/symbols/spot-height.svg"),
+    ),
+    (
+        "spring",
+        include_bytes!("../examples/osm-postgis/presets/symbols/spring.svg"),
+    ),
+    (
+        "theatre",
+        include_bytes!("../examples/osm-postgis/presets/symbols/theatre.svg"),
+    ),
+    (
+        "townhall",
+        include_bytes!("../examples/osm-postgis/presets/symbols/townhall.svg"),
+    ),
+    (
+        "tunnel",
+        include_bytes!("../examples/osm-postgis/presets/symbols/tunnel.svg"),
+    ),
+    (
+        "university",
+        include_bytes!("../examples/osm-postgis/presets/symbols/university.svg"),
+    ),
+    (
+        "urban-stipple",
+        include_bytes!("../examples/osm-postgis/presets/symbols/urban-stipple.svg"),
+    ),
+    (
+        "viewpoint",
+        include_bytes!("../examples/osm-postgis/presets/symbols/viewpoint.svg"),
+    ),
+    (
+        "vineyard",
+        include_bytes!("../examples/osm-postgis/presets/symbols/vineyard.svg"),
+    ),
+    (
+        "water-tower",
+        include_bytes!("../examples/osm-postgis/presets/symbols/water-tower.svg"),
+    ),
+    (
+        "water-waves",
+        include_bytes!("../examples/osm-postgis/presets/symbols/water-waves.svg"),
+    ),
+    (
+        "well",
+        include_bytes!("../examples/osm-postgis/presets/symbols/well.svg"),
+    ),
+    (
+        "windmill",
+        include_bytes!("../examples/osm-postgis/presets/symbols/windmill.svg"),
+    ),
+    (
+        "worship",
+        include_bytes!("../examples/osm-postgis/presets/symbols/worship.svg"),
+    ),
+    (
+        "zoo",
+        include_bytes!("../examples/osm-postgis/presets/symbols/zoo.svg"),
+    ),
+];
+#[derive(Deserialize)]
+struct Manifest {
+    items: Vec<ManifestItem>,
+}
+#[derive(Deserialize)]
+struct ManifestItem {
+    id: String,
+    title: String,
+    kind: String,
+    nominal_size_px: f64,
+    anchor: String,
+}
+#[derive(Clone, Serialize)]
+struct Entry {
+    id: String,
+    title: String,
+    kind: String,
+    nominal_size_px: f64,
+    anchor: String,
+    asset_id: String,
+    width: u32,
+    height: u32,
+    #[serde(skip)]
+    source: &'static [u8],
+}
+fn entries() -> Result<&'static [Entry]> {
+    static ENTRIES: OnceLock<std::result::Result<Vec<Entry>, String>> = OnceLock::new();
+    let cached = ENTRIES.get_or_init(|| -> std::result::Result<Vec<Entry>, String> {
+        let parse = || -> Result<Vec<Entry>> {
+            let manifest: Manifest = serde_json::from_str(include_str!(
+                "../examples/osm-postgis/presets/symbols/manifest.json"
+            ))?;
+            anyhow::ensure!(
+                manifest.items.len() == SVG.len() && SVG.len() <= 64,
+                "invalid bundled symbol manifest"
+            );
+            let mut result = Vec::new();
+            let mut ids = std::collections::HashSet::new();
+            let mut hashes = std::collections::HashSet::new();
+            for i in manifest.items {
+                anyhow::ensure!(
+                    ids.insert(i.id.clone())
+                        && matches!(i.kind.as_str(), "point" | "polygon-pattern")
+                        && matches!(i.anchor.as_str(), "center" | "bottom")
+                        && (2. ..=128.).contains(&i.nominal_size_px),
+                    "invalid bundled symbol metadata"
+                );
+                let bytes = SVG
+                    .iter()
+                    .find(|(id, _)| *id == i.id)
+                    .context("unknown bundled symbol")?
+                    .1;
+                let asset_id = PatternStore::trusted_svg_id(bytes)?;
+                anyhow::ensure!(
+                    hashes.insert(asset_id.clone()),
+                    "duplicate packaged symbol pixels"
+                );
+                result.push(Entry {
+                    id: i.id,
+                    title: i.title,
+                    kind: i.kind,
+                    nominal_size_px: i.nominal_size_px,
+                    anchor: i.anchor,
+                    asset_id,
+                    width: 32,
+                    height: 32,
+                    source: bytes,
+                });
+            }
+            Ok(result)
+        };
+        parse().map_err(|e| e.to_string())
+    });
+    cached
+        .as_ref()
+        .map(Vec::as_slice)
+        .map_err(|e| anyhow::anyhow!("invalid bundled symbol catalog: {e}"))
+}
+/// Explicit preset instantiation only. Content-addressed imports are idempotent;
+/// ordinary projects neither allocate nor gain access to this namespace.
+pub fn install(store: &PatternStore) -> Result<()> {
+    anyhow::ensure!(
+        store.enabled(),
+        "built-in preset requires a configured pattern store"
+    );
+    for e in entries()? {
+        // Existing content is re-opened/verified by the scoped store on first
+        // use after restart; do not re-rasterize the entire library.
+        if store.get(&e.asset_id).is_ok() {
+            continue;
+        }
+        let id = store.import_trusted_svg(e.source)?;
+        anyhow::ensure!(
+            id == e.asset_id,
+            "symbol normalization changed during installation"
+        );
+    }
+    Ok(())
+}
+/// Enumerate only actual assets in this scope, even when another project uses
+/// the same immutable digest. Never return paths, source XML, or aliases.
+pub fn list(store: &PatternStore) -> Result<Value> {
+    if !store.enabled() {
+        return Ok(json!({"symbols":[]}));
+    }
+    let mut present = Vec::new();
+    for e in entries()? {
+        if let Ok(a) = store.get(&e.asset_id) {
+            let mut e = e.clone();
+            e.width = a.pixels.width();
+            e.height = a.pixels.height();
+            present.push(e);
+        }
+    }
+    Ok(json!({"symbols":present}))
+}
+fn entry(id: &str) -> Result<&'static Entry> {
+    entries()?
+        .iter()
+        .find(|x| x.id == id)
+        .context("unknown bundled symbol")
+}
+pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
+    use labels::{FontFamily, FontSlant, FontWeight};
+    if let Some(label) = style.label.as_mut() {
+        label.font_family = match preset {
+            Preset::RussianTopo => FontFamily::DejaVuSerif,
+            Preset::OsmOverview => FontFamily::DejaVuSans,
+            Preset::UsgsCivil => FontFamily::LiberationSans,
+            Preset::EuropeanTopo => FontFamily::LiberationSerif,
+        };
+        label.font_weight = if id == "places" {
+            FontWeight::Bold
+        } else {
+            FontWeight::Regular
+        };
+        label.font_slant = if matches!(id, "streams" | "water") && preset != Preset::OsmOverview {
+            FontSlant::Italic
+        } else {
+            FontSlant::Normal
+        };
+    }
+    let symbol = match id {
+        "poi" => Some(preset.poi()),
+        "heights" => Some("spot-height"),
+        "places" => Some("settlement"),
+        _ => None,
+    };
+    if let Some(symbol) = symbol {
+        let e = entry(symbol)?;
+        style.point_asset = Some(PointAssetStyle {
+            asset_id: e.asset_id.clone(),
+            size: e.nominal_size_px,
+            anchor: if e.anchor == "bottom" {
+                MarkerAnchor::Bottom
+            } else {
+                MarkerAnchor::Center
+            },
+            ..Default::default()
+        });
+    }
+    if id == "forest" && preset != Preset::OsmOverview {
+        let e = entry(if preset == Preset::EuropeanTopo {
+            "deciduous-tree"
+        } else {
+            "forest-tree"
+        })?;
+        style.hatch = None;
+        style.pattern = Some(PatternStyle {
+            asset_id: e.asset_id.clone(),
+            size: e.nominal_size_px,
+            gap: 9.,
+            angle: 0.,
+            opacity: 0.68,
+        });
+    }
+    style.validate()
+}
+/// A project preset may only select exact existing configured source aliases.
+/// Source paths, database tables and original configured zoom limits remain
+/// unchanged. Narrowed base aliases can only narrow the preset further.
+pub(super) fn project_draft(preset: Preset, base: &Shared, title: String) -> Result<ProjectDraft> {
+    let mut draft = preset.draft()?;
+    anyhow::ensure!(
+        draft.sources.len() == base.layers.len(),
+        "civil preset requires the Monaco configured catalogue"
+    );
+    for src in &draft.sources {
+        match src {
+            map_tile_render_gpu::project::ProjectSource::Configured { id, layer_id }
+                if id == layer_id && base.ids.contains_key(layer_id) => {}
+            _ => bail!("civil preset configured catalog mismatch"),
+        }
+    }
+    fn visit(nodes: &mut [ProjectNode], base: &Shared) -> Result<()> {
+        for n in nodes {
+            match n {
+                ProjectNode::Group { children, .. } => visit(children, base)?,
+                ProjectNode::Layer {
+                    id,
+                    source_id,
+                    style,
+                    min_zoom,
+                    max_zoom,
+                    ..
+                } => {
+                    anyhow::ensure!(id == source_id, "invalid bundled preset source");
+                    let cfg =
+                        &base.layers[*base.ids.get(id).context("unknown configured layer")?].cfg;
+                    *min_zoom = (*min_zoom).max(cfg.min_zoom);
+                    *max_zoom = (*max_zoom).min(cfg.max_zoom);
+                    anyhow::ensure!(
+                        *min_zoom <= *max_zoom,
+                        "preset has no common configured zoom range"
+                    );
+                    if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) {
+                        *style = cfg.style.clone();
+                        style.pattern = None;
+                        style.point_asset = None;
+                    } else {
+                        if style.generalization.is_none() {
+                            style.generalization = cfg.style.generalization.clone();
+                        }
+                        if style.building_aggregation.is_none() {
+                            style.building_aggregation = cfg.style.building_aggregation.clone();
+                        }
+                        if style.point_declutter.is_none() {
+                            style.point_declutter = cfg.style.point_declutter.clone();
+                        }
+                        if let Some(label) = style.label.as_mut() {
+                            label.min_zoom = label.min_zoom.max(*min_zoom);
+                            label.max_zoom = label.max_zoom.min(*max_zoom);
+                            if label.priority_field.is_none() {
+                                label.priority_field = cfg
+                                    .style
+                                    .label
+                                    .as_ref()
+                                    .and_then(|l| l.priority_field.clone());
+                            }
+                            if label.min_zoom > label.max_zoom {
+                                style.label = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    visit(&mut draft.nodes, base)?;
+    draft.title = title;
+    draft.view = base.view.map(|v| ProjectView {
+        lon: v.lon,
+        lat: v.lat,
+        zoom: v.zoom,
+    });
+    draft.validate()?;
+    Ok(draft)
+}
+pub(super) fn apply_draft(preset: Preset, draft: &mut ProjectDraft, base: &Shared) -> Result<()> {
+    fn visit(preset: Preset, nodes: &mut [ProjectNode], base: &Shared) -> Result<()> {
+        for n in nodes {
+            match n {
+                ProjectNode::Group { children, .. } => visit(preset, children, base)?,
+                ProjectNode::Layer { id, style: s, .. } => {
+                    let k = base.layers[*base.ids.get(id).context("unknown configured layer")?]
+                        .cfg
+                        .kind;
+                    if !matches!(k, Kind::Raster | Kind::Hillshade) {
+                        style(preset, id, s)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    visit(preset, &mut draft.nodes, base)?;
+    draft.validate()
+}
+pub(super) fn available(base: &Shared) -> Value {
+    json!(Preset::ALL
+        .into_iter()
+        .filter(|p| project_draft(*p, base, "Preset".into()).is_ok())
+        .map(|p| json!({"id":p,"title":p.title()}))
+        .collect::<Vec<_>>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scoped_library_normalized_restart_and_defaults() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let a = PatternStore::at(&root.path().join("a"))?;
+        let b = PatternStore::at(&root.path().join("b"))?;
+        assert_eq!(list(&a)?["symbols"].as_array().unwrap().len(), 0);
+        install(&a)?;
+        install(&a)?;
+        assert_eq!(list(&a)?["symbols"].as_array().unwrap().len(), SVG.len());
+        assert!(list(&b)?["symbols"].as_array().unwrap().is_empty());
+        let restarted = PatternStore::at(&root.path().join("a"))?;
+        assert_eq!(list(&a)?, list(&restarted)?);
+        let mut ids = std::collections::HashSet::new();
+        for p in Preset::ALL {
+            let mut s = Style::default();
+            style(p, "poi", &mut s)?;
+            let m = s.point_asset.unwrap();
+            assert!(ids.insert(m.asset_id.clone()));
+            assert!(restarted.get(&m.asset_id).is_ok());
+            assert!(b.get(&m.asset_id).is_err());
+        }
+        let mut forest = Style::default();
+        style(Preset::RussianTopo, "forest", &mut forest)?;
+        assert!(a.get(&forest.pattern.unwrap().asset_id).is_ok());
+        Ok(())
+    }
+}

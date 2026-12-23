@@ -2,7 +2,7 @@ import {useMemo,useState} from 'react';
 import {Database,Layers3,ChevronDown,ChevronUp,RefreshCw,Search,Image,Square,MapPin,FolderOpen} from 'lucide-react';
 import type {Catalog, CatalogNode,Layer} from '../types';
 import {hex,kindLabel} from '../domain';
-type TreeProps={layers:Layer[];catalog:Catalog|null;selected:string|null;onSelect:(id:string)=>void;onPatch:(id:string,p:Partial<Layer>)=>void;onOrder:(id:string,delta:number)=>void;onRefresh:()=>void;onToggleMany:(ids:string[],visible:boolean)=>void;loading:boolean;error?:string;zoom:number};
+type TreeProps={projectNodes?:CatalogNode[];layers:Layer[];catalog:Catalog|null;selected:string|null;onSelect:(id:string)=>void;onPatch:(id:string,p:Partial<Layer>)=>void;onOrder:(id:string,delta:number)=>void;onRefresh:()=>void;onToggleMany:(ids:string[],visible:boolean)=>void;loading:boolean;error?:string;zoom:number};
 function ids(nodes:CatalogNode[]):string[]{return nodes.flatMap(n=>n.kind==='layer'?[n.layer_id]:ids(n.children))}
 export function LayerTree(p:TreeProps){
  const [query,setQuery]=useState('');
@@ -29,6 +29,7 @@ export function LayerTree(p:TreeProps){
   <div className="pane-head"><div className="eyebrow"><Layers3 size={15}/> КАТАЛОГ</div><div className="pane-title"><h2>Слои</h2><button className="icon-btn" title="Обновить каталог" aria-label="Обновить каталог" onClick={p.onRefresh} disabled={p.loading}><RefreshCw size={17} className={p.loading?'spinning':''}/></button></div><div className="search"><Search size={16}/><input aria-label="Поиск слоёв" placeholder="Поиск по названию" value={query} onChange={e=>setQuery(e.target.value)}/></div></div>
   {p.error&&<div className="notice warning">{p.error}</div>}
   <div className="tree-scroll">
+   {p.projectNodes&&group("Слои проекта",p.projectNodes,"project")}
    {p.catalog?.sources.map(source=>{const children=source.tables.map(tab=>{const tree=p.catalog!.trees.find(t=>t.source_id===source.id&&t.table_id===tab.id);if(!tree)return null;return group(tab.schema+'.'+tab.table,tree.nodes,source.id+'/'+tab.id);}).filter(Boolean);if(!children.length)return null;return <details className="tree-source" open key={source.id}><summary><Database size={16}/><strong>{source.title}</strong></summary>{children}</details>})}
    {[...fallback].map(([kind,ls])=>{const children=ls.filter(l=>!placed.has(l.id)).map(l=>({kind:'layer',layer_id:l.id,filter:l.filter} as CatalogNode));const content=group('Фильтр не указан',children,'fallback/'+kind);return content?<details className="tree-source" open key={kind}><summary><Database size={16}/><strong>{kindLabel[kind]||kind}</strong><span className="tag">{children.length}</span></summary>{content}</details>:null;})}
    {!p.layers.length&&<div className="empty-panel">{p.loading?'Получаем список слоёв…':'Нет доступных слоёв. Проверьте конфигурацию сервера.'}</div>}

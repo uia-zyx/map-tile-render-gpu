@@ -1,0 +1,63 @@
+import {useEffect,useRef,useState} from 'react';
+import {Download,Mountain,RefreshCw} from 'lucide-react';
+import {optionalJson} from '../api';
+import {download} from '../domain';
+
+type Tool='contours'|'spots'|'hillshade'|'slope'|'aspect'|'color_relief'|'tri';
+type Source={id:string;title:string;target_epsg:number};
+type TerrainStatus={enabled:boolean;sources:Source[];max_cells:number;max_bytes:number;max_seconds:number;download_only:boolean;tools:Tool[]};
+const tools:Record<Tool,{label:string;description:string;vector?:boolean}>={
+ contours:{label:'Горизонтали',description:'Изолинии по значениям ЦМР, в метрах. Поле ELEV для подписи; координаты GeoJSON в WGS 84.',vector:true},
+ spots:{label:'Вершины и впадины',description:'Локальные экстремумы ЦМР: сравнение окрестности, минимальный перепад и расстояние. ELEV — приблизительная высота поверхности, не геодезическая отметка.',vector:true},
+ hillshade:{label:'Отмывка рельефа',description:'Серый геопривязанный растр освещённости рельефа.'},
+ slope:{label:'Уклон',description:'Геопривязанный растр уклонов в градусах.'},
+ aspect:{label:'Экспозиция склонов',description:'Азимут склонов в градусах от севера; плоские ячейки не имеют экспозиции.'},
+ color_relief:{label:'Цветной рельеф',description:'Цветовая шкала по диапазону высот выбранной ЦМР, без абсолютной легенды. NoData прозрачна.'},
+ tri:{label:'Расчленённость рельефа (TRI)',description:'Индекс различий высот в окрестности, в метрах.'}
+};
+const within=(n:number,min:number,max:number)=>Number.isFinite(n)&&n>=min&&n<=max;
+export function TerrainPanel(){
+ const [info,setInfo]=useState<TerrainStatus|null>(null),[loading,setLoading]=useState(true),[error,setError]=useState(''),[dem,setDem]=useState(''),[tool,setTool]=useState<Tool>('contours'),[interval,setInterval]=useState(10),[offset,setOffset]=useState(0),[neighborhood,setNeighborhood]=useState(2),[prominence,setProminence]=useState(2),[spacing,setSpacing]=useState(5),[busy,setBusy]=useState(false),[message,setMessage]=useState('');
+ const request=useRef<AbortController|null>(null);
+ async function refresh(){
+  request.current?.abort();const ctrl=new AbortController();request.current=ctrl;setLoading(true);setError('');setMessage('');
+  try{const data=await optionalJson<TerrainStatus>('/terrain/status',ctrl.signal);if(ctrl.signal.aborted)return;
+   if(!data||!Array.isArray(data.sources)||!Array.isArray(data.tools)||data.download_only!==true){setInfo(null);return;}
+   setInfo(data);setDem(old=>data.sources.some(s=>s.id===old)?old:data.sources[0]?.id||'');setTool(old=>data.tools.includes(old)?old:data.tools[0]||'contours');
+  }catch{if(!ctrl.signal.aborted)setError('Не удалось получить список ЦМР.');}finally{if(!ctrl.signal.aborted)setLoading(false);}
+ }
+ useEffect(()=>{void refresh();return()=>request.current?.abort();},[]);
+ const vector=tools[tool]?.vector===true;
+ const valid=!!info?.enabled&&info.sources.some(s=>s.id===dem)&&info.tools.includes(tool)&&
+  (tool!=='contours'||within(interval,1,1000)&&within(offset,-1000,1000))&&
+  (tool!=='spots'||within(neighborhood,1,5)&&Number.isInteger(neighborhood)&&within(prominence,.1,1000)&&within(spacing,1,100)&&Number.isInteger(spacing));
+ async function derive(){
+  if(!valid||busy)return;request.current?.abort();const ctrl=new AbortController();request.current=ctrl;setBusy(true);setMessage('Сервер рассчитывает данные по ЦМР…');setError('');
+  const payload={dem_id:dem,tool,...(tool==='contours'?{interval_m:interval,offset_m:offset}:tool==='spots'?{neighborhood,prominence_m:prominence,spacing_cells:spacing}:{})};
+  try{
+   const r=await fetch('/terrain/derive',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:ctrl.signal});
+   if(!r.ok){const detail=await r.json().catch(()=>null);throw Error('HTTP '+r.status+(detail?.error?' · '+String(detail.error).slice(0,200):''));}
+   const mime=r.headers.get('content-type')||'';
+   if(!(vector?mime.includes('application/geo+json'):mime.includes('image/tiff')))throw Error('Неверный формат ответа');
+   const data=await r.blob();if(!data.size||data.size>info!.max_bytes)throw Error('Размер файла вне лимита');
+   if(ctrl.signal.aborted)return;
+   download(data,dem+'-'+tool+(vector?'.geojson':'.tif'));setMessage('Файл рассчитан и передан на скачивание. Добавьте его к серверному проекту как источник, чтобы увидеть на карте.');
+  }catch(e){if(!ctrl.signal.aborted){setMessage('');setError('Ошибка расчёта: '+(e instanceof Error?e.message:'неизвестно'));}}finally{if(!ctrl.signal.aborted)setBusy(false);}
+ }
+ return <div className="export-pane">
+  <div className="section-title"><Mountain size={18}/> Анализ рельефа</div>
+  <p className="small muted">Расчёт из реальной цифровой модели высот (ЦМР), зарегистрированной администратором. Высоты — в метрах.</p>
+  {loading?<p className="small muted">Загрузка списка моделей…</p>:!info?.enabled?<div className="notice">ЦМР не зарегистрированы. Настройте MAP_DEM_CONFIG на сервере. Демо-высоты не генерируются.</div>:<>
+   <label className="field">Модель высот<select value={dem} disabled={busy} onChange={e=>setDem(e.target.value)}>{info.sources.map(s=><option key={s.id} value={s.id}>{s.title} · EPSG:{s.target_epsg}</option>)}</select></label>
+   <label className="field">Операция<select value={tool} disabled={busy} onChange={e=>{setTool(e.target.value as Tool);setMessage('');}}>{info.tools.filter(t=>tools[t]).map(t=><option key={t} value={t}>{tools[t].label}</option>)}</select></label>
+   <p className="small muted">{tools[tool]?.description}</p>
+   {tool==='contours'&&<div className="field-grid"><label className="field">Сечение, м<input type="number" min={1} max={1000} step="any" value={interval} disabled={busy} onChange={e=>setInterval(e.target.valueAsNumber)}/></label><label className="field">Смещение, м<input type="number" min={-1000} max={1000} step="any" value={offset} disabled={busy} onChange={e=>setOffset(e.target.valueAsNumber)}/></label></div>}
+   {tool==='spots'&&<><label className="field">Радиус окрестности, ячеек<input type="number" min={1} max={5} value={neighborhood} disabled={busy} onChange={e=>setNeighborhood(e.target.valueAsNumber)}/></label><label className="field">Минимальный локальный перепад, м<input type="number" min={.1} max={1000} step="any" value={prominence} disabled={busy} onChange={e=>setProminence(e.target.valueAsNumber)}/></label><label className="field">Расстояние между отметками, ячеек<input type="number" min={1} max={100} value={spacing} disabled={busy} onChange={e=>setSpacing(e.target.valueAsNumber)}/></label><p className="small muted">У края и рядом с NoData отметки пропускаются. Это локальный перепад, а не абсолютная топографическая высота вершины.</p></>}
+   <div className="export-estimate"><span className="eyebrow">{vector?'Векторный результат':'Геопривязанный растр'}</span><strong>{vector?'GeoJSON':'GeoTIFF'}</strong><span>Вся выбранная ЦМР · до {info.max_cells.toLocaleString('ru-RU')} ячеек · {Math.round(info.max_bytes/1048576)} МБ · {info.max_seconds} с</span></div>
+   <button className="primary wide" disabled={!valid||busy} onClick={derive}><Download size={16}/>{busy?'Расчёт…':'Рассчитать и скачать'}</button>
+   <p className="small muted">Файл не меняет слои автоматически. Для публикации нужно зарегистрировать результат на сервере (вектор GeoJSON — поле подписи ELEV; растровый GeoTIFF — GDAL-источник).</p>
+  </>}
+  <button className="secondary wide" disabled={loading||busy} onClick={()=>void refresh()}><RefreshCw size={15}/> Обновить источники</button>
+  {error&&<div className="notice" role="alert">{error}</div>}{message&&<div className="notice" role="status">{message}</div>}
+ </div>
+}

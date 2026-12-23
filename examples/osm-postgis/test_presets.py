@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Lightweight source-integrity, style and SVG library tests; no geodata calls."""
+import copy,json,re,unittest,xml.etree.ElementTree as ET
+from pathlib import Path
+from materialize_preset import HERE,PRESETS,flattened,load,materialize,read
+
+class Presets(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):cls.base=read(HERE/'config.json')
+    def test_all_presets_preserve_same_sources_and_order(self):
+        expected_ids=[l['id'] for l in self.base['layers']]
+        for slug in PRESETS:
+            with self.subTest(slug=slug):
+                draft=load(slug);output=materialize(self.base,draft)
+                self.assertEqual([x['id'] for x in output['layers']],expected_ids)
+                self.assertEqual(output['catalog'],self.base['catalog']);self.assertEqual(output['attribution'],self.base['attribution'])
+                self.assertEqual(output['view'],self.base['view'])
+                for a,b in zip(output['layers'],self.base['layers']):
+                    for k,v in b.items():
+                        if k not in ('style','min_zoom','max_zoom','visible','opacity'):self.assertEqual(a[k],v)
+    def test_road_and_label_hierarchy_palette_different(self):
+        palettes=set()
+        for slug in PRESETS:
+            layers={n['id']:n for n in flattened(load(slug)['nodes'])}
+            w=[layers[id]['style']['width'] for id in ('major-roads','secondary-roads','minor-roads','paths')]
+            self.assertGreater(w[0],w[1]);self.assertGreater(w[1],w[2]);self.assertGreater(w[2],w[3]);palettes.add(tuple(layers['major-roads']['style']['stroke']))
+            self.assertLess(layers['major-roads']['min_zoom'],layers['minor-roads']['min_zoom']);self.assertLess(layers['places']['style']['label']['min_zoom'],layers['poi']['style']['label']['min_zoom'])
+            self.assertGreater(layers['places']['style']['label']['size'],layers['poi']['style']['label']['size'])
+            self.assertGreater(layers['index-contours']['style']['width'],layers['contours']['style']['width'])
+            self.assertEqual(layers['heights']['style']['label']['field'],'ELEV');self.assertIn(layers['heights']['style']['label']['suffix'],(' м',' m'))
+        self.assertEqual(len(palettes),len(PRESETS))
+        osm={n['id']:n for n in flattened(load('osm-overview')['nodes'])};self.assertFalse(osm['hillshade']['visible']);self.assertFalse(osm['contours']['visible']);self.assertFalse(osm['heights']['visible'])
+    def test_preserves_new_base_geometry_and_font_fields(self):
+        base=copy.deepcopy(self.base);buildings=next(l for l in base['layers'] if l['id']=='buildings')
+        buildings['style']['generalization']={'aggregate_buildings':True};buildings['style']['building_aggregation']={'min_scale_denominator':95000}
+        places=next(l for l in base['layers'] if l['id']=='places');places['style']['point_declutter']={'priority_field':'label_priority','buffer_px':7};places['style']['label']['font_weight']='bold';places['style']['label']['priority_field']='label_priority'
+        cfg=materialize(base,load('russian-topo'));layers={l['id']:l for l in cfg['layers']};self.assertEqual(layers['buildings']['style']['building_aggregation'],buildings['style']['building_aggregation']);self.assertEqual(layers['buildings']['style']['generalization'],buildings['style']['generalization']);self.assertEqual(layers['places']['style']['label']['font_weight'],'bold');self.assertEqual(layers['places']['style']['label']['priority_field'],'label_priority');self.assertEqual(layers['places']['style']['point_declutter'],places['style']['point_declutter']);self.assertGreaterEqual(layers['buildings']['min_zoom'],self.base['layers'][9]['min_zoom'])
+    def test_soviet_color_semantics_follow_reference(self):
+        ru={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
+        def rgb(id,field):return ''.join(f'{round(x*255):02x}' for x in ru[id]['style'][field][:3])
+        self.assertEqual(rgb('water','fill'),'97bbc8');self.assertEqual(rgb('contours','stroke'),'a54f22');self.assertEqual(rgb('major-roads','stroke'),'f89547');self.assertEqual(rgb('green','fill'),'dedfa2');self.assertEqual(rgb('coastline','stroke'),'19336e')
+    def test_rejects_source_remap_widened_zooms_and_unsafe_style_data(self):
+        for fn in (lambda d:d['sources'][0].update(layer_id='../../elsewhere'),lambda d:flattened(d['nodes'])[0].update(path='/etc/passwd'),lambda d:next(x for x in flattened(d['nodes']) if x['id']=='paths').update(min_zoom=0),lambda d:flattened(d['nodes'])[2]['style'].update(fill=[-1,2,3,4]),lambda d:flattened(d['nodes'])[3]['style'].update(unknown='value'),lambda d:next(x for x in flattened(d['nodes']) if x['id']=='places')['style']['label'].update(field='secret'),lambda d:d['nodes'].reverse()):
+            preset=copy.deepcopy(load('russian-topo'));fn(preset)
+            with self.assertRaises(ValueError):materialize(self.base,preset)
+    def test_civil_poi_catalog_has_generic_asset_mapping(self):
+        manifest=read(HERE/'presets'/'symbols'/'manifest.json')
+        categories={c for e in manifest['items'] if e['kind']=='point' for c in e['osm_categories']}
+        poi=next(n for t in self.base['catalog']['trees'] for n in t['nodes'] if n.get('layer_id')=='poi')
+        configured={v['value'] for v in poi['filter']['children'][0]['children'] if v['column']=='category'}
+        self.assertEqual(len(configured),20)
+        self.assertFalse(configured-categories)
+    def test_original_svg_library_static_subset(self):
+        p=HERE/'presets'/'symbols';m=read(p/'manifest.json');entries=m['items'];self.assertEqual(len(entries),len(list(p.glob('*.svg'))));self.assertGreaterEqual(len(entries),50);self.assertEqual(len({x['id'] for x in entries}),len(entries))
+        allowed={'svg','g','path','rect','circle','ellipse','line','polygon','polyline'};attrs={'viewBox','width','height','fill','stroke','stroke-width','stroke-linejoin','stroke-linecap','fill-rule','opacity','fill-opacity','stroke-opacity','d','x','y','x1','x2','y1','y2','cx','cy','r','rx','ry','points','transform'};ns='{http://www.w3.org/2000/svg}'
+        for entry in entries:
+            with self.subTest(symbol=entry['id']):
+                self.assertRegex(entry['id'],r'^[a-z0-9-]+$');self.assertEqual(entry['file'],entry['id']+'.svg');data=(p/entry['file']).read_text();self.assertLess(len(data),65536);self.assertNotRegex(data,r'<!|<\?|&|\b(?:href|style|onload)\s*=')
+                tree=ET.fromstring(data);self.assertEqual(tree.tag,ns+'svg');self.assertEqual(tree.get('viewBox'),'0 0 32 32');self.assertEqual(tree.get('width'),'32');self.assertEqual(tree.get('height'),'32')
+                for e in tree.iter():
+                    self.assertTrue(e.tag.startswith(ns) and e.tag[len(ns):] in allowed);self.assertLessEqual(set(e.attrib),attrs);self.assertFalse((e.text or '').strip())
+                self.assertIn(entry['anchor'],('center','bottom'));self.assertGreater(entry['nominal_size_px'],0)
+                if entry['kind']=='point':self.assertEqual(entry['renderer_support'],'point-image-import')
+                else:self.assertEqual(entry['renderer_support'],'polygon-fill-import');self.assertIn('pattern_defaults',entry)
+        self.assertGreaterEqual(sum(e['kind']=='polygon-pattern' for e in entries),12)
+
+if __name__=='__main__':unittest.main()

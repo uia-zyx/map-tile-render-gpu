@@ -1,5 +1,12 @@
 mod ai;
+mod ai_chat;
+mod builtin;
+mod composite;
 mod export;
+mod live_projects;
+mod pdf_reference;
+mod request_guard;
+mod terrain;
 mod web;
 mod wms;
 use anyhow::{bail, Context, Result};
@@ -18,6 +25,9 @@ use map_tile_render_gpu::{
 use map_tile_render_gpu::{
     geometry::{Scene, Style},
     gpu::{cpu, png, Gpu},
+    labels,
+    marker::MarkerLayout,
+    pattern::{self, PatternStore},
     tile::{Tile, MAX_ZOOM, SIZE},
 };
 use serde::{Deserialize, Serialize};
@@ -83,6 +93,8 @@ struct Config {
     attribution: Option<String>,
     layers: Vec<LayerConfig>,
     #[serde(default)]
+    builtin_preset: Option<builtin::Preset>,
+    #[serde(default)]
     catalog: CatalogConfig,
 }
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -101,6 +113,7 @@ struct Layer {
     catalog_leaf: Option<LeafBinding>,
 }
 struct App {
+    project_slug: Option<String>,
     view: Option<View>,
     attribution: Option<String>,
     layers: Vec<Layer>,
@@ -113,6 +126,7 @@ struct App {
     permits: Arc<Semaphore>,
     wms_permits: Arc<Semaphore>,
     ai: ai::AiService,
+    patterns: PatternStore,
     export_permits: Arc<Semaphore>,
     cache: Mutex<LruCache<(usize, Tile, bool), (Instant, Arc<Vec<u8>>)>>,
 }
@@ -182,6 +196,10 @@ impl App {
             .is_some_and(|g| g.adapter.device_type == wgpu::DeviceType::Cpu);
         let backend = if gpu.is_some() { "gpu" } else { "cpu" }.to_owned();
         let catalog = Arc::new(Catalog::new(conf.catalog)?);
+        let patterns = PatternStore::from_env()?;
+        if conf.builtin_preset.is_some() {
+            builtin::install(&patterns)?;
+        }
         let mut ids = HashMap::new();
         let mut layers = Vec::new();
         if conf.view.as_ref().is_some_and(|v| {
@@ -221,7 +239,28 @@ impl App {
             {
                 bail!("invalid zoom or opacity")
             }
+            if let Some(preset) = conf.builtin_preset {
+                if !matches!(c.kind, Kind::Raster | Kind::Hillshade) {
+                    builtin::style(preset, &c.id, &mut c.style)?;
+                }
+            }
             c.style.validate()?;
+            if let Some(p) = &c.style.pattern {
+                if matches!(c.kind, Kind::Raster | Kind::Hillshade) {
+                    bail!("pattern style requires a vector layer");
+                }
+                patterns
+                    .get(&p.asset_id)
+                    .context("configured pattern asset is unavailable")?;
+            }
+            if let Some(m) = &c.style.point_asset {
+                if matches!(c.kind, Kind::Raster | Kind::Hillshade) {
+                    bail!("point image style requires vector layer");
+                }
+                patterns
+                    .get(&m.asset_id)
+                    .context("configured point image asset unavailable")?;
+            }
             if let Some(p) = &c.path {
                 if p.is_relative() {
                     c.path = Some(config_path.parent().unwrap_or(Path::new(".")).join(p));
@@ -277,6 +316,7 @@ impl App {
             bail!("catalog tree references unknown layer id");
         }
         Ok(Self {
+            project_slug: None,
             view: conf.view,
             attribution: conf.attribution,
             catalog,
@@ -289,6 +329,7 @@ impl App {
             permits: Arc::new(Semaphore::new(8)),
             wms_permits: Arc::new(Semaphore::new(2)),
             ai: ai::AiService::from_env(),
+            patterns,
             export_permits: Arc::new(Semaphore::new(1)),
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())),
         })
@@ -300,7 +341,7 @@ impl App {
         style: Option<Style>,
         gpu: bool,
     ) -> ApiResult<Arc<Vec<u8>>> {
-        self.tile_admitted(id, tile, style, gpu, false).await
+        self.tile_admitted(id, tile, style, gpu, false, None).await
     }
     // WMS has a bounded, timed work queue. Waiting here (rather than returning
     // a transient 503) allows it to share the same global tile budget with XYZ.
@@ -310,7 +351,7 @@ impl App {
         tile: Tile,
         gpu: bool,
     ) -> ApiResult<Arc<Vec<u8>>> {
-        self.tile_admitted(id, tile, None, gpu, true).await
+        self.tile_admitted(id, tile, None, gpu, true, None).await
     }
     async fn tile_admitted(
         self: &Arc<Self>,
@@ -319,6 +360,7 @@ impl App {
         style: Option<Style>,
         gpu: bool,
         wait: bool,
+        prepared_scene: Option<Arc<Scene>>,
     ) -> ApiResult<Arc<Vec<u8>>> {
         let l = &self.layers[id];
         let key = (id, tile, gpu);
@@ -351,6 +393,11 @@ impl App {
             transparent_tile()
         } else {
             let s = style.clone().unwrap_or_else(|| l.cfg.style.clone());
+            if (s.pattern.is_some() || s.point_asset.is_some())
+                && matches!(l.cfg.kind, Kind::Raster | Kind::Hillshade)
+            {
+                return Err(bad("image symbol requires vector layer"));
+            }
             match l.cfg.kind {
                 Kind::Raster => Arc::new(
                     sources::raster_tile(l.cfg.path.as_ref().unwrap(), tile.bounds(), SIZE)
@@ -363,7 +410,7 @@ impl App {
                         .map_err(fail)?,
                 ),
                 _ => {
-                    let local = l.scene.clone();
+                    let local = prepared_scene.or_else(|| l.scene.clone());
                     let dynamic = if local.is_none() {
                         let bbox = tile.lonlat_bounds(s.query_padding_for_zoom(tile.z));
                         let dsn = l.dsn.as_ref().unwrap();
@@ -390,6 +437,30 @@ impl App {
                         None
                     };
                     let dev = self.gpu.clone();
+                    let asset = if let Some(p) = &s.pattern {
+                        let store = self.patterns.clone();
+                        let id = p.asset_id.clone();
+                        Some(
+                            tokio::task::spawn_blocking(move || store.get(&id))
+                                .await
+                                .map_err(|e| fail(e.into()))?
+                                .map_err(|_| bad("pattern asset missing or store disabled"))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let marker_asset = if let Some(m) = &s.point_asset {
+                        let store = self.patterns.clone();
+                        let id = m.asset_id.clone();
+                        Some(
+                            tokio::task::spawn_blocking(move || store.get(&id))
+                                .await
+                                .map_err(|e| fail(e.into()))?
+                                .map_err(|_| bad("point image asset missing or store disabled"))?,
+                        )
+                    } else {
+                        None
+                    };
                     tokio::task::spawn_blocking(move || -> Result<Arc<Vec<u8>>> {
                         let _permit = permit;
                         let scene = match local {
@@ -398,10 +469,23 @@ impl App {
                                 dynamic.context("missing dynamic vector source")?,
                             )?),
                         };
-                        let verts = scene.vertices(tile, &s)?;
+                        let (mut base, mut geometry_style) = (None, s.clone());
+                        if let Some(p) = &s.pattern {
+                            let asset = asset.as_ref().context("missing pattern asset")?;
+                            let coverage = scene.polygon_coverage(tile)?;
+                            if !coverage.is_empty() {
+                                base = Some(pattern::fill(tile, &cpu(&coverage), s.fill, p, asset));
+                            }
+                            geometry_style.fill[3] = 0.;
+                        }
+                        let verts = scene.vertices(tile, &geometry_style)?;
                         let labels_active =
                             s.label.as_ref().is_some_and(|label| label.active(tile.z));
-                        if verts.is_empty() && !labels_active {
+                        if verts.is_empty()
+                            && !labels_active
+                            && base.is_none()
+                            && marker_asset.is_none()
+                        {
                             return Ok(transparent_tile());
                         }
                         let mut rgba = if verts.is_empty() {
@@ -414,8 +498,27 @@ impl App {
                         } else {
                             cpu(&verts)
                         };
-                        let painted = scene.paint_labels(tile, &s, &mut rgba)?;
-                        if verts.is_empty() && painted == 0 {
+                        if let Some(ref mut fill) = base {
+                            pattern::overlay(fill, &rgba);
+                            std::mem::swap(fill, &mut rgba);
+                        }
+                        let marker_layout = match (&s.point_asset, &marker_asset) {
+                            (Some(m), Some(a)) => Some(MarkerLayout::new(m, &a.pixels)?),
+                            _ => None,
+                        };
+                        let marked = match (&marker_layout, &marker_asset) {
+                            (Some(layout), Some(a)) => {
+                                scene.paint_markers(tile, &s, layout, &a.pixels, &mut rgba)?
+                            }
+                            _ => 0,
+                        };
+                        let painted = scene.paint_labels_with_marker(
+                            tile,
+                            &s,
+                            marker_layout.as_ref(),
+                            &mut rgba,
+                        )?;
+                        if verts.is_empty() && painted == 0 && marked == 0 && base.is_none() {
                             return Ok(transparent_tile());
                         }
                         Ok(Arc::new(png(&rgba)?))
@@ -451,9 +554,18 @@ impl App {
 async fn docs() -> Html<&'static str> {
     Html(include_str!("../web/docs.html"))
 }
+async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let store = s.patterns.clone();
+    Ok(Json(
+        tokio::task::spawn_blocking(move || builtin::list(&store))
+            .await
+            .map_err(|e| fail(e.into()))?
+            .map_err(fail)?,
+    ))
+}
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"attribution":s.attribution,"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true}}),
+        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"shared_overlap":true}}),
     )
 }
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
@@ -483,7 +595,7 @@ fn image_response(data: Vec<u8>) -> Response {
     (
         [
             (header::CONTENT_TYPE, "image/png"),
-            (header::CACHE_CONTROL, "public, max-age=30"),
+            (header::CACHE_CONTROL, "private, max-age=30"),
         ],
         data,
     )
@@ -527,18 +639,40 @@ async fn main() -> Result<()> {
         )
         .init();
     let config = std::env::var("MAP_CONFIG").unwrap_or_else(|_| "config.json".into());
+    let request_policy = request_guard::RequestPolicy::from_env()?;
     let app = Arc::new(App::new(Path::new(&config)).await?);
-    tracing::info!(backend=%app.backend,adapter=?app.adapter,software=app.software,layers=app.layers.len(),"map renderer ready");
+    // Probe the bounded installed face catalog before serving health. App::new
+    // already prepares configured label faces; other outlines are lazy.
+    let font_count = labels::available_fonts().len();
+    tracing::info!(font_count, backend=%app.backend,adapter=?app.adapter,software=app.software,layers=app.layers.len(),"map renderer ready");
     let catalog_router = catalog::router(app.catalog.clone());
+    let pattern_router = pattern::router(app.patterns.clone());
+    let project_store = map_tile_render_gpu::project::ProjectStore::from_env()?;
+    let project_router = live_projects::router(project_store.clone(), app.clone());
     let router = Router::new()
         .route("/docs", get(docs))
         .route("/healthz", get(health))
         .route("/ai/style/status", get(ai::status))
         .route(
+            "/ai/settings",
+            get(ai_chat::settings)
+                .post(ai_chat::change_settings)
+                .layer(DefaultBodyLimit::max(ai::REQUEST_BYTES)),
+        )
+        .route(
+            "/ai/chat",
+            post(ai_chat::chat).layer(DefaultBodyLimit::max(ai_chat::chat_body_limit())),
+        )
+        .route(
+            "/ai/reference/pdf",
+            post(pdf_reference::parse_pdf).layer(DefaultBodyLimit::max(pdf_reference::PDF_BYTES)),
+        )
+        .route(
             "/ai/style/generate",
             post(ai::generate).layer(DefaultBodyLimit::max(ai::REQUEST_BYTES)),
         )
         .route("/layers", get(layers))
+        .route("/builtin-symbols", get(builtin_symbols))
         .route("/wms", get(wms::wms))
         .route("/exports/xyz/capabilities", get(export::capabilities))
         .route(
@@ -550,18 +684,29 @@ async fn main() -> Result<()> {
             post(export::download_form).layer(DefaultBodyLimit::max(96 * 1024)),
         )
         .route("/tiles/{id}/{z}/{x}/{y}", get(tile))
+        .route("/composite/{z}/{x}/{y}", get(composite::composite_xyz))
         .with_state(app)
         .merge(catalog_router)
+        .merge(pattern_router)
+        .merge(terrain::router()?)
         .merge(web::router()?)
-        .merge(map_tile_render_gpu::project::router(
-            map_tile_render_gpu::project::ProjectStore::from_env()?,
-        ));
-    let addr = std::env::var("MAP_BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
-    axum::serve(tokio::net::TcpListener::bind(&addr).await?, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+        .merge(map_tile_render_gpu::project::active_storage_router(
+            project_store.clone(),
+        ))
+        .merge(map_tile_render_gpu::project::router(project_store))
+        .merge(project_router)
+        .layer(axum::middleware::from_fn_with_state(request_policy, request_guard::guard));
+    // Dockerfile deliberately binds internally to 0.0.0.0 and Compose
+    // publishes only the loopback host port. Native default is loopback.
+    let addr = std::env::var("MAP_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    axum::serve(
+        tokio::net::TcpListener::bind(&addr).await?,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
     Ok(())
 }
 

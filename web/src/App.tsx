@@ -1,38 +1,77 @@
 import {useCallback,useEffect,useRef,useState} from 'react';
-import {Activity,BookOpen,Cpu,Layers3,Map,PanelRightOpen,Sun,Moon,Download,Palette,RefreshCw,X,Box} from 'lucide-react';
-import type {Bounds,Catalog,Health,HomeView,Layer,Renderer,Style,Template} from './types';
-import {getJson,optionalJson} from './api';
+import {Activity,BookOpen,Cpu,Layers3,Map,PanelRightOpen,Sun,Moon,Download,Palette,RefreshCw,X,Box,Mountain} from 'lucide-react';
+import type {Bounds,Catalog,Health,HomeView,Layer,Renderer,Style,Template,ProjectDraft,ActiveProject} from './types';
+import {getJson,optionalJson,putJson} from './api';
+import {ProjectPicker} from './components/ProjectPicker';
+import {ProjectStructureEditor} from './components/ProjectStructureEditor';
+import {mergeProjectLayers,projectTree,projectOrder} from './projectDomain';
 import {kindLabel,normalizeLayers,readTemplates,saveTemplates,topoStyle,mergeBasicStyle} from './domain';
 import {MapCanvas,type MapApi} from './components/MapCanvas';
 import {LayerTree} from './components/LayerTree';
 import {StyleEditor} from './components/StyleEditor';
 import {MetadataPanel} from './components/MetadataPanel';
+import {AssistantPanel} from './components/AssistantPanel';
 import {ExportPanel} from './components/ExportPanel';
+import {TerrainPanel} from './components/TerrainPanel';
+import {SharedCompositeControls} from './components/SharedCompositeControls';
+import {sharedSelection} from './sharedComposite';
 const DEFAULT_HOME:HomeView={lon:0,lat:0,zoom:2};
 const isHome=(h:HomeView|null|undefined):h is HomeView=>!!h&&Number.isFinite(h.lon)&&Math.abs(h.lon)<=180&&Number.isFinite(h.lat)&&Math.abs(h.lat)<=85.05112878&&Number.isInteger(h.zoom)&&h.zoom>=0&&h.zoom<=22;
 type Drawer='layers'|'inspector'|null;
-type Tab='style'|'export';
+type Tab='style'|'export'|'terrain'|'assistant';
 function storedTheme(){try{return localStorage.getItem('map-tile-gpu.theme')||'system';}catch{return 'system';}}
 export function App(){
- const [layers,setLayers]=useState<Layer[]>([]),[health,setHealth]=useState<Health|null>(null),[catalog,setCatalog]=useState<Catalog|null>(null),[healthError,setHealthError]=useState(''),[loadError,setLoadError]=useState(''),[loading,setLoading]=useState(true),[renderer,setRenderer]=useState<Renderer>('auto'),[paper,setPaper]=useState(false),[selected,setSelected]=useState<string|null>(null),[tab,setTab]=useState<Tab>('style'),[drawer,setDrawer]=useState<Drawer>(null),[theme,setTheme]=useState(storedTheme),[home,setHome]=useState(DEFAULT_HOME),[zoom,setZoom]=useState(DEFAULT_HOME.zoom),[bounds,setBounds]=useState<Bounds|null>(null),[selecting,setSelecting]=useState(false),[refreshEpoch,setRefreshEpoch]=useState(0),[templates,setTemplates]=useState(readTemplates);
+ const getScope=()=>{const v=new URLSearchParams(location.search).get('project')??'';return /^[A-Za-z0-9_-]{1,80}$/.test(v)&&v!=='status'?v:'';};
+ const [scope,setScope]=useState(getScope);
+ useEffect(()=>{const onPop=()=>setScope(getScope());window.addEventListener('popstate',onPop);return()=>window.removeEventListener('popstate',onPop);},[]);
+ function choose(id:string){const url=new URL(location.href);if(id)url.searchParams.set('project',id);else url.searchParams.delete('project');history.pushState(null,'',url);setScope(id);}
+ return <Studio key={scope?'project:'+scope:'legacy-demo'} scope={scope} onScope={choose}/>;
+}
+function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
+ const prefix=scope?'/api/projects/'+encodeURIComponent(scope):'';
+ const [project,setProject]=useState<ProjectDraft|null>(null),[saving,setSaving]=useState(false),[projectNotice,setProjectNotice]=useState(''),[structure,setStructure]=useState(false);
+
+ const [layers,setLayers]=useState<Layer[]>([]),[health,setHealth]=useState<Health|null>(null),[catalog,setCatalog]=useState<Catalog|null>(null),[healthError,setHealthError]=useState(''),[loadError,setLoadError]=useState(''),[loading,setLoading]=useState(true),[renderer,setRenderer]=useState<Renderer>('auto'),[paper,setPaper]=useState(false),[selected,setSelected]=useState<string|null>(null),[tab,setTab]=useState<Tab>('style'),[drawer,setDrawer]=useState<Drawer>(null),[theme,setTheme]=useState(storedTheme),[home,setHome]=useState(DEFAULT_HOME),[zoom,setZoom]=useState(DEFAULT_HOME.zoom),[bounds,setBounds]=useState<Bounds|null>(null),[selecting,setSelecting]=useState(false),[refreshEpoch,setRefreshEpoch]=useState(0),[templates,setTemplates]=useState(()=>readTemplates(scope));
+ const [sharedEnabled,setSharedEnabled]=useState(false),[sharedBuffer,setSharedBuffer]=useState(4),[sharedPriorities,setSharedPriorities]=useState<Record<string,number>>({});
+ const shared=sharedEnabled&&health?.style_features?.shared_overlap===true?sharedSelection(layers,sharedPriorities,sharedBuffer).config:null;
  const mapRef=useRef<MapApi>(null),initialHome=useRef(false),layerRequest=useRef<AbortController|null>(null),healthRequest=useRef<AbortController|null>(null);
  useEffect(()=>{document.documentElement.dataset.theme=theme;try{localStorage.setItem('map-tile-gpu.theme',theme);}catch{}},[theme]);
- const refreshHealth=useCallback(async()=>{healthRequest.current?.abort();const ctrl=new AbortController();healthRequest.current=ctrl;try{const info=await getJson<Health>('/healthz',ctrl.signal);if(!info||typeof info.status!=='string')throw Error('Неизвестный ответ');setHealth(info);setHealthError(info.status==='ok'?'':'Сервер не готов');if(info.gpu_available===false)setRenderer(r=>r==='gpu'?'auto':r);if(!initialHome.current&&isHome(info.view)){initialHome.current=true;setHome(info.view);setZoom(info.view.zoom);}}catch(e){if(!ctrl.signal.aborted)setHealthError('Сервер недоступен');}},[]);
+ const refreshHealth=useCallback(async()=>{healthRequest.current?.abort();const ctrl=new AbortController();healthRequest.current=ctrl;try{const info=await getJson<Health>(prefix+'/healthz',ctrl.signal);if(!info||typeof info.status!=='string')throw Error('Неизвестный ответ');setHealth(info);setHealthError(info.status==='ok'?'':'Сервер не готов');if(info.gpu_available===false)setRenderer(r=>r==='gpu'?'auto':r);if(!initialHome.current&&isHome(info.view)){initialHome.current=true;setHome(info.view);setZoom(info.view.zoom);}}catch(e){if(!ctrl.signal.aborted)setHealthError('Сервер недоступен');}},[prefix]);
  const refreshLayers=useCallback(async()=>{layerRequest.current?.abort();const ctrl=new AbortController();layerRequest.current=ctrl;setLoading(true);setLoadError('');try{
-   const data=await getJson<unknown>('/layers',ctrl.signal);if(!Array.isArray(data))throw Error('Некорректный список');
+   const data=await getJson<unknown>(prefix+'/layers',ctrl.signal);if(!Array.isArray(data))throw Error('Некорректный список');
    setLayers(previous=>normalizeLayers(data,previous));setRefreshEpoch(x=>x+1);
-   optionalJson<Catalog>('/api/catalog',ctrl.signal).then(result=>{if(!ctrl.signal.aborted)setCatalog(result&&Array.isArray(result.sources)&&Array.isArray(result.trees)?result:null);}).catch(()=>{if(!ctrl.signal.aborted)setCatalog(null);});
- }catch(e){if(!ctrl.signal.aborted)setLoadError('Не удалось обновить каталог. Последние известные слои сохранены.');}finally{if(!ctrl.signal.aborted)setLoading(false);}},[]);
+   if(scope){const active=await getJson<ActiveProject>(prefix,ctrl.signal);if(!ctrl.signal.aborted&&active.applied)setProject(active.active);setCatalog(null);}
+   else optionalJson<Catalog>('/api/catalog',ctrl.signal).then(result=>{if(!ctrl.signal.aborted)setCatalog(result&&Array.isArray(result.sources)&&Array.isArray(result.trees)?result:null);}).catch(()=>{if(!ctrl.signal.aborted)setCatalog(null);});
+ }catch(e){if(!ctrl.signal.aborted)setLoadError('Не удалось обновить каталог. Последние известные слои сохранены.');}finally{if(!ctrl.signal.aborted)setLoading(false);}},[prefix,scope]);
  useEffect(()=>{void refreshHealth();void refreshLayers();const timer=setInterval(refreshHealth,20000);return()=>{clearInterval(timer);layerRequest.current?.abort();healthRequest.current?.abort();};},[refreshHealth,refreshLayers]);
  useEffect(()=>{if(!selected||!layers.some(l=>l.id===selected)){setSelected(layers.at(-1)?.id??null);}},[layers,selected]);
  const current=layers.find(l=>l.id===selected);
+ async function persistProject(){
+  if(!project||!scope||saving)return;
+  setSaving(true);setProjectNotice('');
+  try{
+   const view=mapRef.current?.currentView();
+   const next=mergeProjectLayers({...project,...(isHome(view)?{view}: {})},layers);
+   const active=await putJson<ActiveProject>(prefix,next);
+   if(!active.applied)throw Error('Сервер не подтвердил активацию');
+   setProject(active.active);if(isHome(active.active.view))setHome(active.active.view);const positions=new globalThis.Map<string,number>(projectOrder(active.active.nodes).map((id,i)=>[id,i]));const savedLayers=new globalThis.Map(layers.map(l=>[l.id,l]));setLayers(ls=>ls.map(l=>{const saved=savedLayers.get(l.id);return saved?{...l,style:saved.override??saved.style,override:l.override===saved.override?null:l.override,serverOpacity:saved.opacity}:l;}).sort((a,b)=>(positions.get(a.id)??1e9)-(positions.get(b.id)??1e9)));setRefreshEpoch(x=>x+1);setProjectNotice('Настройки сохранены в проекте. WMS и XYZ используют новый стиль.');
+  }catch(e){setProjectNotice('Не удалось сохранить: '+(e instanceof Error?e.message:'неизвестная ошибка'));}finally{setSaving(false);}
+ }
+ async function applyStructure(next:ProjectDraft){
+  const active=await putJson<ActiveProject>(prefix,next);
+  if(!active.applied||active.id!==scope)throw Error('Сервер не подтвердил активацию проекта');
+  setProject(active.active);setStructure(false);setLayers([]);setSelected(null);setRefreshEpoch(x=>x+1);
+  if(isHome(active.active.view))setHome(active.active.view);
+  setProjectNotice('Источники, слои, группы и фильтры активированы. Обновляем карту.');
+  void refreshLayers();
+ }
  function patch(id:string,change:Partial<Layer>){setLayers(ls=>ls.map(l=>l.id===id?{...l,...change}:l));}
  function order(id:string,delta:number){setLayers(ls=>{const i=ls.findIndex(l=>l.id===id),j=i+delta;if(i<0||j<0||j>=ls.length)return ls;const next=[...ls];[next[i],next[j]]=[next[j],next[i]];return next;});}
  function all(ids:string[],visible:boolean){const set=new Set(ids);setLayers(ls=>ls.map(l=>set.has(l.id)?{...l,visible}:l));}
  function selectLayer(id:string){setSelected(id);setTab('style');setDrawer('inspector');}
  function openExport(){setTab('export');setDrawer('inspector');}
  function selectRegion(){setSelecting(v=>!v);if(!selecting)setDrawer(null);}
- function saveTemplate(template:Template){const next=[...templates.filter(t=>t.name!==template.name),template].slice(-100);if(!saveTemplates(next))return false;setTemplates(next);return true;}
+ function saveTemplate(template:Template){const next=[...templates.filter(t=>t.name!==template.name),template].slice(-100);if(!saveTemplates(next,scope))return false;setTemplates(next);return true;}
  const healthOk=health?.status==='ok'&&!healthError,renderLabel=health?.backend??'неизвестно';
  return <div className="app-shell">
   <header className="topbar">
@@ -46,18 +85,20 @@ export function App(){
   </header>
   <div className="workspace">
    {drawer&&<button className="drawer-backdrop" aria-label="Закрыть панель" onClick={()=>setDrawer(null)}/>}
-   <div className={'left-dock'+(drawer==='layers'?' drawer-open':'')}><div className="drawer-heading"><strong>Слои карты</strong><button className="icon-btn" onClick={()=>setDrawer(null)} aria-label="Закрыть слои"><X size={18}/></button></div><LayerTree layers={layers} catalog={catalog} selected={selected} onSelect={selectLayer} onPatch={patch} onOrder={order} onRefresh={()=>{void refreshLayers();void refreshHealth();}} onToggleMany={all} loading={loading} error={loadError} zoom={zoom}/><div className="mobile-settings"><label className="field">Рендерер<select value={renderer} onChange={e=>setRenderer(e.target.value as Renderer)}><option value="auto">Авто</option><option value="cpu">CPU</option><option value="gpu" disabled={health?.gpu_available!==true}>GPU</option></select></label><label className="checkbox-row"><input type="checkbox" checked={paper} onChange={e=>setPaper(e.target.checked)}/> Бумажный фон</label></div><div className="left-actions"><button className="secondary wide" onClick={()=>{setLayers(ls=>ls.map(l=>l.style?{...l,override:mergeBasicStyle(l.override??l.style,topoStyle(l))}:l));setPaper(true);}}><Palette size={15}/> Топография</button><button className="text-button" onClick={()=>{setLayers(ls=>ls.map(l=>({...l,override:null})));setPaper(false);}}><RefreshCw size={13}/> Стили сервера</button></div></div>
-   <main className="map-main"><MapCanvas ref={mapRef} attribution={health?.attribution} layers={layers} renderer={renderer} paper={paper} home={home} bounds={bounds} selecting={selecting} onSelect={b=>{setBounds(b);openExport();}} onSelecting={setSelecting} onZoom={setZoom} refreshEpoch={refreshEpoch} loading={loading} error={loadError}/>
+   <div className={'left-dock'+(drawer==='layers'?' drawer-open':'')}><div className="drawer-heading"><strong>Слои карты</strong><button className="icon-btn" onClick={()=>setDrawer(null)} aria-label="Закрыть слои"><X size={18}/></button></div><ProjectPicker selected={scope} onSelect={onScope} onSave={persistProject} onEdit={()=>setStructure(true)} saving={saving} canSave={!!project} notice={projectNotice}/><LayerTree projectNodes={project?projectTree(project.nodes):undefined} layers={layers} catalog={catalog} selected={selected} onSelect={selectLayer} onPatch={patch} onOrder={order} onRefresh={()=>{void refreshLayers();void refreshHealth();}} onToggleMany={all} loading={loading} error={loadError} zoom={zoom}/><div className="mobile-settings"><label className="field">Рендерер<select value={renderer} onChange={e=>setRenderer(e.target.value as Renderer)}><option value="auto">Авто</option><option value="cpu">CPU</option><option value="gpu" disabled={health?.gpu_available!==true}>GPU</option></select></label><label className="checkbox-row"><input type="checkbox" checked={paper} onChange={e=>setPaper(e.target.checked)}/> Бумажный фон</label></div><div className="left-actions"><button className="secondary wide" onClick={()=>{setLayers(ls=>ls.map(l=>l.style?{...l,override:mergeBasicStyle(l.override??l.style,topoStyle(l))}:l));setPaper(true);}}><Palette size={15}/> Топография</button><button className="text-button" onClick={()=>{setLayers(ls=>ls.map(l=>({...l,override:null})));setPaper(false);}}><RefreshCw size={13}/> Стили сервера</button></div>{health?.style_features?.shared_overlap===true&&<SharedCompositeControls layers={layers} enabled={sharedEnabled} onEnabled={setSharedEnabled} buffer={sharedBuffer} onBuffer={setSharedBuffer} priorities={sharedPriorities} onPriority={(id,v)=>setSharedPriorities(p=>({...p,[id]:v}))}/>}</div>
+   <main className="map-main"><MapCanvas shared={shared} prefix={prefix} ref={mapRef} attribution={health?.attribution} layers={layers} renderer={renderer} paper={paper} home={home} bounds={bounds} selecting={selecting} onSelect={b=>{setBounds(b);openExport();}} onSelecting={setSelecting} onZoom={setZoom} refreshEpoch={refreshEpoch} loading={loading} error={loadError}/>
     <div className="map-mobile-bottom"><button className="secondary" onClick={()=>setDrawer('layers')}><Layers3 size={17}/> Слои</button><button className="primary" onClick={openExport}><Download size={17}/> Экспорт</button></div>
    </main>
    <div className={'right-dock'+(drawer==='inspector'?' drawer-open':'')}>
     <div className="drawer-heading"><strong>Инспектор</strong><button className="icon-btn" onClick={()=>setDrawer(null)} aria-label="Закрыть инспектор"><X size={18}/></button></div>
-    <div className="inspector-header"><div className="eyebrow"><Map size={15}/> ИНСПЕКТОР</div><div role="tablist" className="tabs"><button role="tab" aria-selected={tab==='style'} onClick={()=>setTab('style')}><Palette size={15}/> Стиль</button><button role="tab" aria-selected={tab==='export'} onClick={()=>setTab('export')}><Download size={15}/> Экспорт</button></div></div>
+    <div className="inspector-header"><div className="eyebrow"><Map size={15}/> ИНСПЕКТОР</div><div role="tablist" className="tabs"><button role="tab" aria-selected={tab==='style'} onClick={()=>setTab('style')}><Palette size={15}/> Стиль</button><button role="tab" aria-selected={tab==='terrain'} onClick={()=>setTab('terrain')}><Mountain size={15}/> Рельеф</button><button role="tab" aria-selected={tab==='export'} onClick={()=>setTab('export')}><Download size={15}/> Экспорт</button><button role="tab" aria-selected={tab==='assistant'} onClick={()=>setTab('assistant')}>ИИ</button></div></div>
     <div className="inspector-scroll" role="tabpanel">
-    {tab==='style'?current?<><div className="selected-title"><span className="tag">{kindLabel[current.kind]||current.kind}</span><h2>{current.title}</h2><p>{current.id}</p></div><StyleEditor key={current.id} layer={current} onApply={(s:Style|null)=>patch(current.id,{override:s})} templates={templates} onSaveTemplate={saveTemplate} labelSupport={health?.style_features?.labels===true||!!current.style?.label} dashSupport={health?.style_features?.dash===true||!!current.style?.dash} casingSupport={health?.style_features?.casing===true||!!current.style?.casing} symbolSupport={health?.style_features?.symbol===true||!!current.style?.symbol} hatchSupport={health?.style_features?.hatch===true||!!current.style?.hatch}/><MetadataPanel key={'meta-'+current.id} catalog={catalog} layer={current} onGeometry={geometry_type=>patch(current.id,{geometry_type})}/></>:<div className="empty-panel"><Palette size={27}/><p>Выберите слой в каталоге, чтобы настроить его стиль.</p></div>:<ExportPanel layers={layers} renderer={renderer} paper={paper} zoom={zoom} bounds={bounds} selecting={selecting} onBounds={setBounds} selectRegion={selectRegion} viewRegion={()=>{const b=mapRef.current?.extent();if(b)setBounds(b);}}/>}
+    <div hidden={tab!=='assistant'}><AssistantPanel key={scope||"demo"} prefix={prefix} active={tab==='assistant'} layers={layers} selected={selected} onPatch={patch}/></div>
+    {tab==='assistant'?null:tab==='terrain'?<TerrainPanel/>:tab==='style'?current?<><div className="selected-title"><span className="tag">{kindLabel[current.kind]||current.kind}</span><h2>{current.title}</h2><p>{current.id}</p></div><StyleEditor key={current.id} layer={current} onApply={(s:Style|null)=>patch(current.id,{override:s})} templates={templates} onSaveTemplate={saveTemplate} labelFonts={health?.label_fonts} labelSupport={health?.style_features?.labels===true||!!current.style?.label} dashSupport={health?.style_features?.dash===true||!!current.style?.dash} casingSupport={health?.style_features?.casing===true||!!current.style?.casing} symbolSupport={health?.style_features?.symbol===true||!!current.style?.symbol} hatchSupport={health?.style_features?.hatch===true||!!current.style?.hatch} patternSupport={health?.style_features?.pattern===true} pointAssetSupport={health?.style_features?.point_asset===true} patternPrefix={prefix}/><MetadataPanel key={'meta-'+current.id} catalog={catalog} layer={current} onGeometry={geometry_type=>patch(current.id,{geometry_type})}/></>:<div className="empty-panel"><Palette size={27}/><p>Выберите слой в каталоге, чтобы настроить его стиль.</p></div>:<ExportPanel shared={shared} prefix={prefix} layers={layers} renderer={renderer} paper={paper} zoom={zoom} bounds={bounds} selecting={selecting} onBounds={setBounds} selectRegion={selectRegion} viewRegion={()=>{const b=mapRef.current?.extent();if(b)setBounds(b);}}/>}
     </div>
    </div>
   </div>
+  {structure&&project&&<ProjectStructureEditor prefix={prefix} initial={mergeProjectLayers(project,layers)} onClose={()=>setStructure(false)} onApply={applyStructure}/>}
   <footer className="statusbar"><span><Box size={13}/> XYZ PNG · 256×256 · EPSG:3857</span><span className="backend-label">{health?.software?'Программный адаптер (не аппаратный GPU)':health?.adapter||health?.backend||'Адаптер не определён'}</span><span className="status-docs">WMS 1.1.1 / 1.3.0</span></footer>
  </div>;
 }

@@ -1,0 +1,90 @@
+import {useEffect,useRef,useState} from 'react';
+import {Database,FolderPlus,Layers3,Trash2,X} from 'lucide-react';
+import {getJson} from '../api';
+import {normalizeStyle} from '../domain';
+import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,removeNode,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,type ActiveInputs,type AssetRef} from '../projectEditDomain';
+import type {ProjectDraft,ProjectNode,ProjectSource,Style} from '../types';
+type Props={prefix:string;initial:ProjectDraft;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>};
+type Column={name:string;kind:'integer'|'number'|'boolean'|'text'|'uuid'|'geometry'|'unsupported';operators:string[]};
+type Meta={columns:Column[]};
+const opTitle:Record<string,string>={eq:'Равно',ne:'Не равно',lt:'Меньше',lte:'Меньше или равно',gt:'Больше',gte:'Больше или равно',is_null:'Пусто',is_not_null:'Не пусто'};
+export function ProjectStructureEditor(p:Props){
+ const ref=useRef<HTMLDialogElement>(null),[draft,setDraft]=useState<ProjectDraft>(p.initial),[inputs,setInputs]=useState<ActiveInputs|null>(null),[assets,setAssets]=useState<AssetRef[]>([]),[loadError,setLoadError]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
+ const [sourceKind,setSourceKind]=useState<ProjectSource['kind']>('configured'),[sourceId,setSourceId]=useState(''),[choice,setChoice]=useState(''),[table,setTable]=useState(''),[nodeKind,setNodeKind]=useState<ProjectNode['kind']>('layer'),[nodeId,setNodeId]=useState(''),[nodeTitle,setNodeTitle]=useState(''),[nodeSource,setNodeSource]=useState(''),[parent,setParent]=useState(''),[selected,setSelected]=useState('');
+ const [meta,setMeta]=useState<Meta|null>(null),[metaError,setMetaError]=useState(''),[column,setColumn]=useState(''),[op,setOp]=useState('eq'),[value,setValue]=useState('');
+ useEffect(()=>{const dialog=ref.current;dialog?.showModal();return()=>dialog?.close();},[]);
+ useEffect(()=>{const ctrl=new AbortController();Promise.all([getJson<ActiveInputs>(p.prefix+'/available-sources',ctrl.signal),getJson<{assets:AssetRef[]}>(p.prefix+'/assets',ctrl.signal)]).then(([a,b])=>{if(!ctrl.signal.aborted){setInputs(a);setAssets(b.assets.filter(x=>x.path.startsWith('data/')&&x.path.toLowerCase().endsWith('.geojson')&&x.size_bytes<=8*1024*1024));}}).catch(e=>{if(!ctrl.signal.aborted)setLoadError('Источники недоступны: '+e.message)});return()=>ctrl.abort();},[p.prefix]);
+ const flat=flatNodes(draft.nodes),groups=flat.filter(f=>f.node.kind==='group'),current=flat.find(f=>f.node.id===selected),binding=nodeBinding(current?.node,draft,inputs),bindingPath=binding?p.prefix+'/catalog/'+encodeURIComponent(binding.source_id)+'/'+encodeURIComponent(binding.table_id):'';
+ useEffect(()=>{setMeta(null);setMetaError('');setColumn('');setValue('');if(!bindingPath)return;const ctrl=new AbortController();getJson<Meta>(bindingPath,ctrl.signal).then(m=>{if(!ctrl.signal.aborted){setMeta(m);const c=m.columns.find(c=>c.operators.length);if(c){setColumn(c.name);setOp(c.operators[0]);}}}).catch(e=>{if(!ctrl.signal.aborted)setMetaError('Метаданные таблицы недоступны: '+e.message)});return()=>ctrl.abort();},[bindingPath]);
+ const availableTable=inputs?.catalog.sources.find(s=>s.id===choice)?.tables??[],sourceTaken=draft.sources.some(s=>s.id===sourceId),nodeTaken=flat.some(f=>f.node.id===nodeId),selectedColumn=meta?.columns.find(c=>c.name===column);
+ function addSource(){
+  if(!inputs||sourceTaken||!validProjectId(sourceId))return;let source:ProjectSource|undefined;
+  if(sourceKind==='configured'&&inputs.configured.some(l=>l.id===choice))source={kind:'configured',id:sourceId,layer_id:choice};
+  if(sourceKind==='catalog'&&availableTable.some(t=>t.id===table))source={kind:'catalog',id:sourceId,source_id:choice,table_id:table};
+  if(sourceKind==='asset'&&assets.some(a=>a.path===choice))source={kind:'asset',id:sourceId,path:choice};
+  if(!source)return;
+  setDraft(d=>({...d,sources:[...d.sources,source!]}));setNodeSource(sourceId);setSourceId('');setError('');
+ }
+ function addLayer(){
+  if(nodeTaken||!validProjectId(nodeId)||!nodeTitle.trim()||parent&&!groups.some(g=>g.node.id===parent))return;let node:ProjectNode;
+  if(nodeKind==='group')node={kind:'group',id:nodeId,title:nodeTitle.trim(),children:[]};
+  else {
+   const source=draft.sources.find(s=>s.id===nodeSource);if(!source)return;
+   const base=source.kind==='configured'?inputs?.configured.find(l=>l.id===source.layer_id):undefined;
+   node={kind:'layer',id:nodeId,title:nodeTitle.trim(),source_id:source.id,style:stripUnscopedAssets(normalizeStyle(base?.style)??defaultStyle()),visible:base?.visible??true,opacity:base?.opacity??1,min_zoom:base?.min_zoom??0,max_zoom:base?.max_zoom??22};
+  }
+  setDraft(d=>({...d,nodes:addNode(d.nodes,parent||null,node)}));setSelected(nodeId);setNodeId('');setNodeTitle('');setError('');
+ }
+ function applyFilter(){
+  if(!current||!selectedColumn||!selectedColumn.operators.includes(op))return;
+  let v:unknown=value;
+  if(!op.startsWith('is_')){
+    if(selectedColumn.kind==='integer'||selectedColumn.kind==='number'){if(!value.trim()||!Number.isFinite(Number(value))||selectedColumn.kind==='integer'&&!Number.isSafeInteger(Number(value))){setError('Введите корректное число.');return;}v=Number(value);}
+    if(selectedColumn.kind==='boolean'){if(!['true','false'].includes(value)){setError('Выберите логическое значение.');return;}v=value==='true';}
+  }
+  const filter={op,column,...(op.startsWith('is_')?{}:{value:v})};
+  setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>({...n,filter}))}));setError('');
+ }
+ function used(id:string){return flat.some(f=>f.node.kind==='layer'&&f.node.source_id===id);}
+ async function apply(){const invalid=validateProjectTree(draft,inputs);if(invalid){setError(invalid);return;}setBusy(true);setError('');try{await p.onApply(draft);}catch(e){setError(e instanceof Error?e.message:'Не удалось активировать проект');}finally{setBusy(false);}}
+ return <dialog ref={ref} className="project-structure-modal" aria-label="Редактор структуры проекта" onCancel={e=>{e.preventDefault();if(!busy)p.onClose();}}>
+  <header className="structure-header"><div><div className="eyebrow"><Layers3 size={15}/> СТРУКТУРА ПРОЕКТА</div><h2>{draft.title}</h2></div><button className="icon-btn" aria-label="Закрыть редактор структуры" disabled={busy} onClick={p.onClose}><X size={18}/></button></header>
+  <div className="structure-content">
+   <p className="small muted">Изменения остаются в редакторе до активации. Только зарегистрированные источники, локальные GeoJSON и типизированные фильтры, без произвольного SQL.</p>
+   <div className="structure-grid">
+    <section className="inspector-section"><div className="section-title"><Database size={16}/> Источники ({draft.sources.length})</div>
+      {loadError&&<div className="notice warning">{loadError}</div>}
+      <div className="structure-list">{draft.sources.map(s=><div key={s.id} className="structure-row"><span><strong>{s.id}</strong><small>{s.kind==='configured'?s.layer_id:s.kind==='catalog'?s.source_id+'/'+s.table_id:s.path}</small></span><button aria-label={'Удалить источник '+s.id} disabled={used(s.id)} onClick={()=>setDraft(d=>({...d,sources:d.sources.filter(x=>x.id!==s.id)}))}><Trash2 size={14}/></button></div>)}</div>
+      <label className="field">Тип источника<select aria-label="Тип источника" value={sourceKind} onChange={e=>{setSourceKind(e.target.value as ProjectSource['kind']);setChoice('');setTable('');}}><option value="configured">Слой серверной карты</option><option value="catalog">PostGIS из каталога</option><option value="asset">Файл GeoJSON проекта</option></select></label>
+      <label className="field">Данные<select aria-label="Разрешённый источник" value={choice} onChange={e=>{setChoice(e.target.value);setTable('');}}><option value="">Выберите</option>{sourceKind==='configured'?inputs?.configured.map(l=><option key={l.id} value={l.id}>{l.title} ({l.id})</option>):sourceKind==='catalog'?inputs?.catalog.sources.map(s=><option key={s.id} value={s.id}>{s.title}</option>):assets.map(a=><option key={a.path} value={a.path}>{a.path}</option>)}</select></label>
+      {sourceKind==='catalog'&&<label className="field">Таблица<select aria-label="Таблица PostGIS" value={table} onChange={e=>setTable(e.target.value)}><option value="">Выберите таблицу</option>{availableTable.map(t=><option key={t.id} value={t.id}>{t.schema}.{t.table}</option>)}</select></label>}
+      <label className="field">Алиас источника<input aria-label="Алиас источника" value={sourceId} onChange={e=>setSourceId(e.target.value)} maxLength={80}/></label>
+      <button className="secondary wide" disabled={!inputs||!choice||sourceTaken||!validProjectId(sourceId)||sourceKind==='catalog'&&!table||draft.sources.length>=128} onClick={addSource}>Добавить источник</button>
+    </section>
+    <section className="inspector-section"><div className="section-title"><FolderPlus size={16}/> Дерево слоёв ({flat.length})</div>
+     <div className="structure-list">{flat.map(f=><div key={f.node.id} className={'structure-row'+(selected===f.node.id?' selected':'')} style={{paddingLeft:Math.min(7,f.depth)*12}}><button className="structure-node" onClick={()=>setSelected(f.node.id)}><span><strong>{f.node.kind==='group'?'▾ ':''}{f.node.title}</strong><small>{f.node.id}{f.node.filter?' · фильтр':''}</small></span></button><button aria-label={'Удалить узел '+f.node.id} disabled={f.node.kind==='group'&&f.node.children.length>0} onClick={()=>{setDraft(d=>({...d,nodes:removeNode(d.nodes,f.node.id)}));if(selected===f.node.id)setSelected('');if(parent===f.node.id)setParent('');}}><Trash2 size={14}/></button></div>)}</div>
+     <label className="field">Тип узла<select aria-label="Тип узла" value={nodeKind} onChange={e=>setNodeKind(e.target.value as ProjectNode['kind'])}><option value="layer">Слой</option><option value="group">Группа</option></select></label>
+     <label className="field">Родительская группа<select aria-label="Родительская группа" value={parent} onChange={e=>setParent(e.target.value)}><option value="">Корень</option>{groups.map(g=><option key={g.node.id} value={g.node.id}>{g.node.title}</option>)}</select></label>
+     <label className="field">Идентификатор узла<input aria-label="Идентификатор узла" value={nodeId} onChange={e=>setNodeId(e.target.value)} maxLength={80}/></label>
+     <label className="field">Название узла<input aria-label="Название узла" value={nodeTitle} onChange={e=>setNodeTitle(e.target.value)} maxLength={100}/></label>
+     {nodeKind==='layer'&&<label className="field">Источник для слоя<select aria-label="Источник слоя" value={nodeSource} onChange={e=>setNodeSource(e.target.value)}><option value="">Выберите</option>{draft.sources.map(s=><option key={s.id} value={s.id}>{s.id}</option>)}</select></label>}
+     <button className="secondary wide" disabled={flat.length>=128||!!parent&&!groups.some(g=>g.node.id===parent)||!validProjectId(nodeId)||nodeTaken||!nodeTitle.trim()||nodeKind==='layer'&&!draft.sources.some(s=>s.id===nodeSource)} onClick={addLayer}>Добавить {nodeKind==='group'?'группу':'слой'}</button>
+    </section>
+   </div>
+   {current&&<section className="inspector-section"><div className="section-title">Свойства: {current.node.title}</div>
+    <label className="field">Название<input value={current.node.title} aria-label="Название выбранного узла" onChange={e=>setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>({...n,title:e.target.value}))}))}/></label>
+    <label className="field">Переместить в группу<select aria-label="Переместить узел" value={current.parent??''} onChange={e=>setDraft(d=>({...d,nodes:moveNode(d.nodes,current.node.id,e.target.value||null)}))}><option value="">Корень</option>{groups.filter(g=>g.node.id!==current.node.id&&!(current.node.kind==='group'&&flatNodes(current.node.children).some(n=>n.node.id===g.node.id))).map(g=><option key={g.node.id} value={g.node.id}>{g.node.title}</option>)}</select></label>
+    <div className="section-title">Типизированный фильтр</div>
+    {!!current.node.filter&&<div><pre>{JSON.stringify(current.node.filter,null,2)}</pre><button className="text-button" onClick={()=>setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>{const {filter:_,...rest}=n;return rest as ProjectNode;})}))}>Снять фильтр</button></div>}
+    {!binding?<p className="small muted">Для фильтра нужна одна совместимая таблица PostGIS во всех слоях узла. Локальные GeoJSON не фильтруются в этой версии.</p>:metaError?<p className="notice warning">{metaError}</p>:!meta?<p className="small muted">Загружаем метаданные таблицы…</p>:<>
+      <label className="field">Атрибут<select aria-label="Атрибут фильтра" value={column} onChange={e=>{setColumn(e.target.value);setOp(meta.columns.find(c=>c.name===e.target.value)?.operators[0]??'eq');setValue('');}}>{meta.columns.filter(c=>c.operators.length).map(c=><option key={c.name} value={c.name}>{c.name} · {c.kind}</option>)}</select></label>
+      <label className="field">Оператор<select aria-label="Оператор фильтра" value={op} onChange={e=>setOp(e.target.value)}>{selectedColumn?.operators.map(o=><option key={o} value={o}>{opTitle[o]??o}</option>)}</select></label>
+      {!op.startsWith('is_')&&<label className="field">Значение{selectedColumn?.kind==='boolean'?<select aria-label="Значение фильтра" value={value} onChange={e=>setValue(e.target.value)}><option value="">Выберите</option><option value="true">Да</option><option value="false">Нет</option></select>:<input aria-label="Значение фильтра" value={value} onChange={e=>setValue(e.target.value)} maxLength={512}/>}</label>}
+      <button className="secondary wide" disabled={!selectedColumn} onClick={applyFilter}>{current.node.filter?'Заменить фильтр':'Добавить фильтр'}</button>
+    </>}
+   </section>}
+   {error&&<div className="notice warning" role="alert">{error}</div>}
+  </div>
+  <footer className="structure-footer"><button className="secondary" disabled={busy} onClick={p.onClose}>Отмена</button><button className="primary" disabled={busy||!inputs} onClick={()=>void apply()}>{busy?'Проверяем…':'Активировать изменения'}</button></footer>
+ </dialog>;
+}

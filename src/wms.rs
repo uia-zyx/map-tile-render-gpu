@@ -50,7 +50,7 @@ fn exception(version: &str, code: &str, text: &str, status: StatusCode) -> Respo
         status,
     )
 }
-fn capabilities(s: &Shared, v: &str) -> Response {
+fn capabilities(s: &Shared, v: &str, path: &str) -> Response {
     let old = v == "1.1.1";
     let root = if old {
         "WMT_MS_Capabilities"
@@ -82,7 +82,10 @@ fn capabilities(s: &Shared, v: &str) -> Response {
     for l in &s.layers {
         list.push_str(&format!(r#"<Layer queryable="0"><Name>{}</Name><Title>{}</Title><Style><Name>default</Name><Title>Configured style</Title></Style></Layer>"#,xml(&l.cfg.id),xml(&l.cfg.title)));
     }
-    let endpoint = r#"<DCPType><HTTP><Get><OnlineResource xlink:type="simple" xlink:href="/wms?"/></Get></HTTP></DCPType>"#;
+    let path = xml(path);
+    let endpoint = format!(
+        r#"<DCPType><HTTP><Get><OnlineResource xlink:type="simple" xlink:href="{path}?"/></Get></HTTP></DCPType>"#
+    );
     let format = if old {
         "application/vnd.ogc.wms_xml"
     } else {
@@ -97,7 +100,7 @@ fn capabilities(s: &Shared, v: &str) -> Response {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <{root}{namespace} xmlns:xlink="http://www.w3.org/1999/xlink" version="{v}">
-<Service><Name>{name}</Name><Title>Map Tile Render GPU</Title><OnlineResource xlink:type="simple" xlink:href="/wms?"/><Fees>none</Fees><AccessConstraints>none</AccessConstraints></Service>
+<Service><Name>{name}</Name><Title>Map Tile Render GPU</Title><OnlineResource xlink:type="simple" xlink:href="{path}?"/><Fees>none</Fees><AccessConstraints>none</AccessConstraints></Service>
 <Capability><Request><GetCapabilities><Format>{format}</Format>{endpoint}</GetCapabilities><GetMap><Format>image/png</Format>{endpoint}</GetMap></Request><Exception><Format>{exception_format}</Format></Exception>
 <Layer queryable="0"><Title>Configured layers</Title><{crs}>EPSG:3857</{crs}>{geographic}{bounds}{attribution}{list}</Layer></Capability></{root}>"#
         ),
@@ -113,6 +116,7 @@ struct MapRequest {
     layers: Vec<String>,
     transparent: bool,
     background: [u8; 3],
+    shared: Option<super::composite::SharedOptions>,
 }
 fn parse_hex(s: &str) -> Option<[u8; 3]> {
     let s = s
@@ -213,6 +217,23 @@ fn parse_map(
         None => [255; 3],
         Some(v) => parse_hex(v).ok_or(err("BGCOLOR must be 0xRRGGBB"))?,
     };
+    let shared = match q.get("DECLUTTER").map(String::as_str) {
+        None => {
+            if q.contains_key("BUFFER") || q.contains_key("PRIORITIES") {
+                return Err(err("BUFFER/PRIORITIES require DECLUTTER=shared"));
+            }
+            None
+        }
+        Some(v) if v.eq_ignore_ascii_case("shared") => Some(
+            super::composite::SharedOptions::parse(
+                layers.len(),
+                q.get("BUFFER").map(String::as_str),
+                q.get("PRIORITIES").map(String::as_str),
+            )
+            .map_err(err)?,
+        ),
+        _ => return Err(err("DECLUTTER must be shared when supplied")),
+    };
     Ok(MapRequest {
         bbox,
         width,
@@ -220,6 +241,7 @@ fn parse_map(
         layers,
         transparent,
         background,
+        shared,
     })
 }
 
@@ -392,6 +414,10 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
         })
         .collect::<ApiResult<_>>()?;
     let layers = std::sync::Arc::new(layers);
+    let shared = req
+        .shared
+        .clone()
+        .map(|o| std::sync::Arc::new((req.layers.clone(), o)));
     let mut positions = (p.y0..=p.y1).flat_map(|y| (p.x0..=p.x1).map(move |x| (x, y)));
     let mut jobs = tokio::task::JoinSet::new();
     loop {
@@ -401,8 +427,14 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
             };
             let s = s.clone();
             let layers = layers.clone();
+            let shared = shared.clone();
             jobs.spawn(async move {
                 let tile = Tile::new(p.z, x, y).map_err(super::bad)?;
+                if let Some(shared) = shared {
+                    let out =
+                        super::composite::shared_tile(&s, tile, &shared.0, &shared.1, gpu).await?;
+                    return Ok::<_, super::ApiError>((x, y, out));
+                }
                 let mut out = RgbaImage::new(SIZE, SIZE);
                 for &(idx, opacity) in layers.iter() {
                     let cfg = &s.layers[idx].cfg;
@@ -447,6 +479,13 @@ pub async fn wms(
     State(s): State<Shared>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
+    wms_at(s, q, "/wms").await
+}
+pub(super) async fn wms_at(
+    s: Shared,
+    q: HashMap<String, String>,
+    path: &str,
+) -> ApiResult<Response> {
     let mut normalized = HashMap::new();
     for (k, v) in q {
         if normalized.insert(k.to_ascii_uppercase(), v).is_some() {
@@ -481,7 +520,7 @@ pub async fn wms(
         } else {
             "1.3.0"
         };
-        return Ok(capabilities(&s, negotiated));
+        return Ok(capabilities(&s, negotiated, path));
     }
     if !matches!(version, "1.1.1" | "1.3.0") {
         return Ok(exception(
@@ -599,6 +638,7 @@ mod tests {
             layers: vec!["world".into()],
             transparent: true,
             background: [255; 3],
+            shared: None,
         };
         let p = plan(&req);
         assert_eq!(
@@ -631,6 +671,7 @@ mod tests {
             layers: vec!["a".into()],
             transparent: true,
             background: [255; 3],
+            shared: None,
         };
         let data = map_image(
             img,

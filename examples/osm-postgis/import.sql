@@ -9,9 +9,22 @@ CREATE TEMP TABLE stage_areas (LIKE stage_points) ON COMMIT DROP;
 \copy stage_areas FROM 'areas.csv' WITH (FORMAT csv)
 CREATE TABLE osm_demo.points (
   id text PRIMARY KEY, name text NOT NULL, kind text NOT NULL, category text NOT NULL,
-  geom geometry(Point,3857) NOT NULL
+  geom geometry(Point,3857) NOT NULL,
+  -- Derived thematic cartographic rank; not a new factual OSM attribute.
+  -- Existing volumes from earlier versions remain usable with fallback ties.
+  label_priority integer GENERATED ALWAYS AS (
+    CASE
+      WHEN kind='place' AND category IN ('city','town') THEN 100
+      WHEN kind='amenity' AND category IN ('hospital','university') THEN 90
+      WHEN kind='historic' AND category IN ('castle','monument','memorial') THEN 80
+      WHEN kind='place' THEN 75
+      WHEN kind='amenity' AND category IN ('school','library','townhall','theatre') THEN 70
+      WHEN kind='tourism' AND category IN ('museum','viewpoint','attraction') THEN 65
+      ELSE 20
+    END
+  ) STORED
 );
-INSERT INTO osm_demo.points
+INSERT INTO osm_demo.points (id,name,kind,category,geom)
 SELECT id,coalesce(name,''),kind,coalesce(category,''),
        ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON(geometry_json),4326),3857)
 FROM stage_points;

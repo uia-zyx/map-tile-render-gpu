@@ -1,0 +1,80 @@
+"""HTTP test using GDAL CLI, run against a server configured with make-fixtures mode.
+  python tests/terrain_smoke.py --make-fixtures /tmp/terrain-data
+  MAP_DEM_CONFIG=/tmp/terrain-data/registry.json MAP_RENDERER=cpu MAP_BIND=127.0.0.1:4288 target/debug/map-tile-render-gpu
+  python tests/terrain_smoke.py http://127.0.0.1:4288
+"""
+import json, math, sys, tempfile, subprocess, urllib.request, urllib.error
+from pathlib import Path
+
+def run(*args):
+    return subprocess.check_output(args, stderr=subprocess.STDOUT)
+
+def fixtures(root):
+    root.mkdir(parents=True, exist_ok=True)
+    # 41x41 local metre grid with two clean extrema and a taller feature beside nodata.
+    n=41; values=[]
+    for y in range(n):
+        row=[]
+        for x in range(n):
+            peak=max(0, 40-5*math.hypot(x-10,y-10))
+            pit=max(0, 32-4*math.hypot(x-29,y-29))
+            edge=max(0, 64-9*math.hypot(x-5,y-34))
+            row.append(-9999 if (x==4 and y==34) else 100+peak-pit+edge)
+        values.append(row)
+    asc=root/'fixture.asc'
+    asc.write_text('ncols 41\nnrows 41\nxllcorner 370000\nyllcorner 4840000\ncellsize 10\nNODATA_value -9999\n'+'\n'.join(' '.join(map(str,row)) for row in values))
+    run('gdal_translate','-q','-of','GTiff','-a_srs','EPSG:32632',str(asc),str(root/'fixture.tif'))
+    registry=[{'id':'synthetic','title':'Synthetic DEM test','path':'fixture.tif','target_epsg':32632}]
+    (root/'registry.json').write_text(json.dumps(registry))
+
+def get(url,path,body=None):
+    req=urllib.request.Request(url+path,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json'})
+    try:
+        with urllib.request.urlopen(req,timeout=70) as r:return r.status,r.headers,r.read()
+    except urllib.error.HTTPError as e:return e.code,e.headers,e.read()
+
+def test(url):
+    status,_,data=get(url,'/terrain/status')
+    assert status==200 and json.loads(data)['download_only']
+    def derive(tool,**kwargs):
+        status,headers,data=get(url,'/terrain/derive',dict(dem_id='synthetic',tool=tool,**kwargs))
+        assert status==200,(tool,status,data[:500]);assert 'attachment' in headers['Content-Disposition'];return data
+    contours=json.loads(derive('contours',interval_m=10,offset_m=5))
+    assert contours['features'] and all(abs((f['properties']['ELEV']-5)%10)<1e-6 for f in contours['features'])
+    assert all(f['geometry']['type'] in ('LineString','MultiLineString') for f in contours['features'])
+    elevations={f['properties']['ELEV'] for f in contours['features']}
+    assert 135 in elevations and 75 in elevations, elevations
+    coords=contours['features'][0]['geometry']['coordinates'][0]
+    if isinstance(coords[0],list):coords=coords[0]
+    assert 7<coords[0]<10 and 43<coords[1]<45,coords
+    spots=json.loads(derive('spots',neighborhood=2,prominence_m=2,spacing_cells=5))
+    props=[f['properties'] for f in spots['features']]
+    assert any(p['kind']=='peak' and abs(p['ELEV']-140)<0.001 for p in props),props
+    assert any(p['kind']=='pit' and abs(p['ELEV']-68)<0.001 for p in props),props
+    assert not any(p['ELEV']>150 for p in props),props # highest feature adjacent to nodata not emitted
+    # True output rasters, known CRS and dimensions. Interior slope near hill is nonzero.
+    for tool in ('hillshade','slope','aspect','color_relief','tri'):
+        data=derive(tool)
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'r.tif';path.write_bytes(data)
+            meta=json.loads(run('gdalinfo','-json',str(path)))
+            assert meta['driverShortName']=='GTiff' and meta['size']==[41,41] and '32632' in meta['coordinateSystem']['wkt'],tool
+            if tool=='color_relief': assert len(meta['bands'])==4 and meta['bands'][-1]['colorInterpretation']=='Alpha'
+            else: assert len(meta['bands'])==1 and 'noDataValue' in meta['bands'][0],tool
+            value=float(run('gdallocationinfo','-valonly','-b','1',str(path),'12','10').decode().strip())
+            print(tool, value, len(data))
+            if tool in ('slope','tri'):assert value>0
+    for body,expected in [
+        ({'dem_id':'../../etc/passwd','tool':'hillshade'},422),
+        ({'dem_id':'unknown','tool':'hillshade'},404),
+        ({'dem_id':'synthetic','tool':'contours','interval_m':0},422),
+        ({'dem_id':'synthetic','tool':'spots','neighborhood':99},422),
+        ({'dem_id':'synthetic','tool':'hillshade','path':'/etc/passwd'},422),
+    ]:
+        code,_,data=get(url,'/terrain/derive',body)
+        assert code==expected,(body,code,data)
+    print('contours',len(contours['features']),sorted(elevations),'spots',props,'PASS')
+
+if __name__=='__main__':
+    if len(sys.argv)>2 and sys.argv[1]=='--make-fixtures':fixtures(Path(sys.argv[2]))
+    else:test(sys.argv[1])

@@ -4,14 +4,14 @@ import {optionalJson,postJson} from '../api';
 import {hex,normalizeStyle,mergeBasicStyle} from '../domain';
 import type {Layer,Style} from '../types';
 type Status={enabled:boolean;feature_compiled:boolean;max_description_chars:number;preview_only:true};
-export function AiStylePanel({layer,draft,onDraft}:{layer:Layer;draft:Style;onDraft:(s:Style)=>void}){
+export function AiStylePanel({layer,draft,onDraft,prefix=""}:{layer:Layer;draft:Style;onDraft:(s:Style)=>void;prefix?:string}){
  const [status,setStatus]=useState<Status|null>(null),[description,setDescription]=useState(''),[proposal,setProposal]=useState<Style|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),request=useRef<AbortController|null>(null);
- useEffect(()=>{const ctrl=new AbortController();optionalJson<Status>('/ai/style/status',ctrl.signal).then(setStatus).catch(()=>setStatus(null));return()=>{ctrl.abort();request.current?.abort();}},[]);
+ useEffect(()=>{const ctrl=new AbortController();optionalJson<Status>(prefix+'/ai/style/status',ctrl.signal).then(setStatus).catch(()=>setStatus(null));return()=>{ctrl.abort();request.current?.abort();}},[prefix]);
  async function generate(){
   if(!status?.enabled||!description.trim()||busy)return;
   request.current?.abort();const ctrl=new AbortController();request.current=ctrl;setBusy(true);setError('');setProposal(null);
   const {fill,stroke,point,width,radius,generalize}=draft;
-  try{const r=await postJson<{style:unknown;preview_only:boolean}>('/ai/style/generate',{layer_id:layer.id,description:description.trim(),current_style:{fill,stroke,point,width,radius,generalize}},ctrl.signal);const s=normalizeStyle(r.style);if(!r.preview_only||!s)throw Error('Некорректный ответ AI');setProposal(s);}
+  try{const r=await postJson<{style:unknown;preview_only:boolean}>(prefix+'/ai/style/generate',{layer_id:layer.id,description:description.trim(),current_style:{fill,stroke,point,width,radius,generalize}},ctrl.signal);const s=normalizeStyle(r.style);if(!r.preview_only||!s)throw Error('Некорректный ответ AI');setProposal(s);}
   catch(e){if(!ctrl.signal.aborted)setError(e instanceof Error?e.message:'Сервис AI недоступен');}
   finally{if(!ctrl.signal.aborted)setBusy(false);}
  }

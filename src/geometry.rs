@@ -1,5 +1,15 @@
+pub use crate::aggregation::BuildingAggregation;
+use crate::aggregation::Grid as BuildingGrid;
+pub use crate::declutter::PointDeclutter;
+use crate::declutter::{self, PointCandidate, POINT_ICON_QUERY_PADDING, POINT_TEXT_QUERY_PADDING};
+pub use crate::generalization::Generalization;
+use crate::generalization::{metres_per_px, point_cell, simplify_line, simplify_polygon};
 pub use crate::labels::LabelStyle;
 use crate::labels::{self, Candidate, Placement, TextLayout, LABEL_QUERY_PADDING, MAX_CANDIDATES};
+use crate::marker::MarkerLayout;
+pub use crate::marker::PointAssetStyle;
+use crate::pattern::PatternStyle;
+use crate::shared_overlay::{SharedFeature, SHARED_QUERY_PADDING};
 use crate::tile::{project, Tile, SIZE};
 use anyhow::{bail, Result};
 use geojson::{GeoJson, Geometry, Value};
@@ -72,6 +82,12 @@ pub struct Style {
     pub radius: f64,
     pub generalize: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub generalization: Option<Generalization>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_declutter: Option<PointDeclutter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub building_aggregation: Option<BuildingAggregation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<LabelStyle>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dash: Option<[f64; 2]>,
@@ -81,6 +97,10 @@ pub struct Style {
     pub symbol: Option<SymbolStyle>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hatch: Option<HatchStyle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<PatternStyle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_asset: Option<PointAssetStyle>,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -91,11 +111,16 @@ impl Default for Style {
             point: [0.95, 0.58, 0.20, 1.],
             radius: 5.,
             generalize: true,
+            generalization: None,
+            point_declutter: None,
+            building_aggregation: None,
             label: None,
             dash: None,
             casing: None,
             symbol: None,
             hatch: None,
+            pattern: None,
+            point_asset: None,
         }
     }
 }
@@ -112,6 +137,15 @@ impl Style {
             || !(0.0..=64.0).contains(&self.radius)
         {
             bail!("style widths/radii must be 0..64 px")
+        }
+        if let Some(rules) = &self.building_aggregation {
+            rules.validate()?;
+        }
+        if let Some(rules) = &self.point_declutter {
+            rules.validate()?;
+        }
+        if let Some(rules) = &self.generalization {
+            rules.validate()?;
         }
         if let Some(label) = &self.label {
             label.validate()?;
@@ -143,6 +177,12 @@ impl Style {
         }) {
             bail!("invalid hatch spacing, width, angle or RGBA");
         }
+        if let Some(marker) = &self.point_asset {
+            marker.validate()?;
+        }
+        if let Some(pattern) = &self.pattern {
+            pattern.validate()?;
+        }
         Ok(())
     }
     fn geometry_padding(&self) -> f64 {
@@ -155,21 +195,93 @@ impl Style {
         } else {
             self.radius
         };
-        extent.max(self.casing.as_ref().map_or(self.width, |c| c.width) / 2.) + 6.
+        let extent = self
+            .point_asset
+            .as_ref()
+            .map_or(extent, |m| m.query_extent());
+        // All potential candidates in a world-grid cell must be fetched even
+        // when they are outside the visible symbol radius of this tile.
+        let thinning = if self.generalize {
+            self.generalization.as_ref().map_or(0., |r| r.point_cell_px)
+        } else {
+            0.
+        };
+        extent.max(self.casing.as_ref().map_or(self.width, |c| c.width) / 2.)
+            + 6.
+            + thinning
+            + self
+                .building_aggregation
+                .as_ref()
+                .filter(|_| self.generalize)
+                .map_or(0., |r| r.halo(self.width))
     }
     /// Source-query halo must match the renderer's label collision neighborhood.
     pub fn query_padding(&self) -> f64 {
-        if self.label.is_some() {
-            LABEL_QUERY_PADDING
+        let base = if self.label.is_some() {
+            LABEL_QUERY_PADDING.max(self.geometry_padding())
         } else {
             self.geometry_padding()
+        };
+        if self.point_declutter.is_some() {
+            base.max(POINT_TEXT_QUERY_PADDING)
+        } else {
+            base
         }
     }
     pub fn query_padding_for_zoom(&self, z: u8) -> f64 {
-        if self.label.as_ref().is_some_and(|s| s.active(z)) {
-            LABEL_QUERY_PADDING
+        let text = self.label.as_ref().is_some_and(|s| s.active(z));
+        let base = if text {
+            LABEL_QUERY_PADDING.max(self.geometry_padding())
         } else {
             self.geometry_padding()
+        };
+        if self.declutter(z).is_some() {
+            base.max(if text {
+                POINT_TEXT_QUERY_PADDING
+            } else {
+                if self.point_asset.is_some() {
+                    512.
+                } else {
+                    POINT_ICON_QUERY_PADDING
+                }
+            })
+        } else {
+            base
+        }
+    }
+    fn aggregate(&self, z: u8) -> Option<&BuildingAggregation> {
+        self.building_aggregation.as_ref().filter(|r| {
+            self.generalize
+                && self.pattern.is_none()
+                && self.fill[3] > 0.
+                && self.hatch.is_none()
+                && self.casing.is_none()
+                && self.dash.is_none()
+                && r.active(z)
+        })
+    }
+    fn declutter(&self, z: u8) -> Option<&PointDeclutter> {
+        self.point_declutter.as_ref().filter(|r| r.active(z))
+    }
+    fn rules(&self, z: u8) -> Option<&Generalization> {
+        self.generalization
+            .as_ref()
+            .filter(|r| self.generalize && z <= r.max_zoom)
+    }
+    fn line_tolerance(&self, z: u8) -> f64 {
+        if !self.generalize || self.dash.is_some() {
+            return 0.;
+        }
+        match &self.generalization {
+            None => {
+                if self.casing.is_none() {
+                    0.5
+                } else {
+                    0.
+                }
+            }
+            Some(r) if z <= r.max_zoom => r.line_tolerance_px,
+            _ => 0.,
         }
     }
 }
@@ -191,6 +303,23 @@ struct Item {
     properties: Arc<geojson::JsonObject>,
     stable_key: u64,
     polygon_anchor: Option<[f64; 2]>,
+}
+impl Item {
+    fn visible_at(&self, style: &Style, z: u8) -> bool {
+        let Some(rules) = style.rules(z) else {
+            return true;
+        };
+        let lo = self.bounds.lower();
+        let hi = self.bounds.upper();
+        let m = metres_per_px(z);
+        let w = (hi[0] - lo[0]) / m;
+        let h = (hi[1] - lo[1]) / m;
+        match &self.shape {
+            Shape::Point(_) => true,
+            Shape::Line(_) => w.hypot(h) >= rules.min_line_extent_px,
+            Shape::Polygon { .. } => style.pattern.is_some() || w * h >= rules.min_polygon_bbox_px2,
+        }
+    }
 }
 impl RTreeObject for Item {
     type Envelope = AABB<[f64; 2]>;
@@ -236,11 +365,16 @@ impl Scene {
         let is_building = |f: &geojson::Feature| {
             f.properties
                 .as_ref()
-                .and_then(|p| p.get("building"))
-                .is_some_and(|v| match v {
-                    serde_json::Value::Bool(b) => *b,
-                    serde_json::Value::String(s) => s != "no" && s != "",
-                    _ => false,
+                .is_some_and(|p| match p.get("building") {
+                    Some(serde_json::Value::Bool(b)) => *b,
+                    Some(serde_json::Value::String(s)) => {
+                        !s.trim().is_empty()
+                            && !["no", "false", "0"]
+                                .iter()
+                                .any(|v| s.trim().eq_ignore_ascii_case(v))
+                    }
+                    Some(_) => false,
+                    None => p.get("kind").and_then(|v| v.as_str()) == Some("building"),
                 })
         };
         match json {
@@ -327,6 +461,369 @@ impl Scene {
     pub fn metadata(&self) -> SceneMetadata {
         self.metadata
     }
+    fn point_label_anchor(
+        style: &Style,
+        z: u8,
+        p: [f64; 2],
+        height: i32,
+        marker: Option<&MarkerLayout>,
+    ) -> [f64; 2] {
+        let mut p = labels::world_pixel(z, p);
+        let extent = if style
+            .symbol
+            .as_ref()
+            .is_some_and(|s| matches!(s.anchor, SymbolAnchor::Bottom))
+        {
+            style.radius * 2.
+        } else {
+            style.radius
+        };
+        let top = marker.map_or(-extent, |m| if m.visible() { m.top().min(0.) } else { 0. });
+        p[1] += top - 3. - height as f64 / 2.;
+        p
+    }
+    fn point_priority(item: &Item, style: &Style, rules: &PointDeclutter) -> f64 {
+        let field = rules
+            .priority_field
+            .as_ref()
+            .or_else(|| style.label.as_ref().and_then(|l| l.priority_field.as_ref()));
+        field
+            .and_then(|k| item.properties.get(k))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.)
+    }
+    // Shared by vertices and labels, computed entirely in global XYZ pixel
+    // coordinates from the same padded immutable source selection.
+    #[cfg(test)]
+    fn point_visibility(
+        &self,
+        tile: Tile,
+        style: &Style,
+    ) -> Result<Option<std::collections::BTreeSet<usize>>> {
+        self.point_visibility_with_marker(tile, style, None)
+    }
+    fn point_visibility_with_marker(
+        &self,
+        tile: Tile,
+        style: &Style,
+        marker: Option<&MarkerLayout>,
+    ) -> Result<Option<std::collections::BTreeSet<usize>>> {
+        let Some(rules) = style.declutter(tile.z) else {
+            return Ok(None);
+        };
+        rules.validate()?;
+        let label = style.label.as_ref().filter(|s| {
+            s.active(tile.z) && matches!(s.placement, Placement::Auto | Placement::Point)
+        });
+        let pad = if label.is_some() {
+            POINT_TEXT_QUERY_PADDING
+        } else if marker.is_some() {
+            512.
+        } else {
+            POINT_ICON_QUERY_PADDING
+        };
+        let [a, b, c, d] = tile.padded_bounds(pad);
+        let bounds = AABB::from_corners([a, b], [c, d]);
+        let mut candidates = Vec::new();
+        let mut layouts = BTreeMap::<String, Option<Arc<TextLayout>>>::new();
+        let point_visible = marker.map_or(
+            style.radius > 0. && style.point[3] > 0.,
+            MarkerLayout::visible,
+        );
+        let mut inspected = 0usize;
+        for item in self.tree.locate_in_envelope_intersecting(&bounds) {
+            inspected += 1;
+            if inspected > 100_000 {
+                bail!("point collision feature budget exceeded");
+            }
+            let Shape::Point(p) = item.shape else {
+                continue;
+            };
+            let anchor = labels::world_pixel(tile.z, p);
+            let mut boxes = Vec::with_capacity(2);
+            if point_visible {
+                if let Some(marker) = marker {
+                    boxes.push(marker.bounds(anchor));
+                } else {
+                    let mut center = anchor;
+                    if style
+                        .symbol
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.anchor, SymbolAnchor::Bottom))
+                    {
+                        center[1] -= style.radius;
+                    }
+                    let radius = style.radius;
+                    boxes.push(AABB::from_corners(
+                        [center[0] - radius, center[1] - radius],
+                        [center[0] + radius, center[1] + radius],
+                    ));
+                }
+            }
+            let priority = Self::point_priority(item, style, rules);
+            let mut text = String::new();
+            if let Some(s) = label {
+                if let Some(value) = item.properties.get(&s.field).and_then(|v| s.text(v)) {
+                    if !layouts.contains_key(&value) {
+                        if layouts.len() >= MAX_CANDIDATES {
+                            bail!("point label text budget exceeded");
+                        }
+                        layouts.insert(value.clone(), TextLayout::new(&value, s)?.map(Arc::new));
+                    }
+                    if let Some(layout) = layouts[&value].clone() {
+                        text = value;
+                        let c = Candidate::new(
+                            Self::point_label_anchor(style, tile.z, p, layout.height, marker),
+                            0.,
+                            text.clone(),
+                            priority,
+                            item.stable_key,
+                            layout,
+                        );
+                        boxes.push(c.bounds);
+                    }
+                }
+            }
+            if !boxes.is_empty() {
+                // Bound before allocating the entire candidate collection.
+                if candidates.len() >= 16_384 {
+                    bail!("point collision candidate budget exceeded");
+                }
+                candidates.push(PointCandidate {
+                    id: item.order,
+                    key: item.stable_key,
+                    priority,
+                    anchor,
+                    text,
+                    boxes,
+                });
+            }
+        }
+        Ok(Some(declutter::select(candidates, rules.buffer_px)?))
+    }
+    fn building_contours(
+        &self,
+        items: &[&Item],
+        tile: Tile,
+        style: &Style,
+        rules: &BuildingAggregation,
+        mesh: &mut Vec<Vertex>,
+    ) -> Result<std::collections::HashSet<usize>> {
+        let m = metres_per_px(tile.z);
+        let eligible = |i: &Item| {
+            let lo = i.bounds.lower();
+            let hi = i.bounds.upper();
+            i.building
+                && matches!(&i.shape,Shape::Polygon{rings,..} if rings.len()==1)
+                && (hi[0] - lo[0]) <= rules.max_footprint_px * m
+                && (hi[1] - lo[1]) <= rules.max_footprint_px * m
+                && i.visible_at(style, tile.z)
+        };
+        let nearby = (rules.gap_px + 2. * rules.cell_px) * m;
+        let mut grouped = std::collections::HashSet::new();
+        let mut grid: Option<BuildingGrid> = None;
+        let mut checks = 0usize;
+        for item in items.iter().copied().filter(|i| eligible(i)) {
+            let lo = item.bounds.lower();
+            let hi = item.bounds.upper();
+            let envelope = AABB::from_corners(
+                [lo[0] - nearby, lo[1] - nearby],
+                [hi[0] + nearby, hi[1] + nearby],
+            );
+            let mut has_neighbor = false;
+            for i in self.tree.locate_in_envelope_intersecting(&envelope) {
+                checks += 1;
+                if checks > 2_000_000 {
+                    bail!("building aggregation neighbor budget exceeded");
+                }
+                if i.order != item.order && eligible(i) {
+                    has_neighbor = true;
+                    break;
+                }
+            }
+            if !has_neighbor {
+                continue;
+            }
+            let Shape::Polygon { tri, .. } = &item.shape else {
+                continue;
+            };
+            let grid = grid.get_or_insert_with(|| BuildingGrid::new(rules, style.width));
+            for t in tri.chunks_exact(3) {
+                grid.triangle(
+                    [tile.pixel(t[0]), tile.pixel(t[1]), tile.pixel(t[2])],
+                    false,
+                )?;
+            }
+            grouped.insert(item.order);
+        }
+        let Some(mut grid) = grid else {
+            return Ok(grouped);
+        };
+        if rules.barrier_width_px > 0. {
+            for i in items {
+                let kind = i.properties.get("kind").and_then(|v| v.as_str());
+                let barrier = matches!(kind, Some("road" | "water" | "waterway"))
+                    || ["highway", "waterway", "water"].iter().any(|k| {
+                        i.properties
+                            .get(*k)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty() && s != "no")
+                    })
+                    || i.properties.get("natural").and_then(|v| v.as_str()) == Some("water");
+                if !barrier {
+                    continue;
+                }
+                match &i.shape {
+                    Shape::Line(points) => {
+                        for seg in points.windows(2) {
+                            grid.line_barrier(
+                                tile.pixel(seg[0]),
+                                tile.pixel(seg[1]),
+                                rules.barrier_width_px,
+                            )?;
+                        }
+                    }
+                    Shape::Polygon { tri, .. } => {
+                        for t in tri.chunks_exact(3) {
+                            grid.triangle(
+                                [tile.pixel(t[0]), tile.pixel(t[1]), tile.pixel(t[2])],
+                                true,
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (fills, edges) = grid.contours();
+        for [a, b, c, d] in fills {
+            triangle(mesh, [a, b], [c, b], [a, d], style.fill);
+            triangle(mesh, [c, b], [c, d], [a, d], style.fill);
+            if mesh.len() > MAX_VERTICES {
+                bail!("building aggregate fill exceeds vertex budget");
+            }
+        }
+        if style.width > 0. && style.stroke[3] > 0. {
+            let bounds = tile.bounds();
+            let world = |p: [f64; 2]| [bounds[0] + p[0] * m, bounds[3] - p[1] * m];
+            for [a, b] in edges {
+                line(mesh, &[world(a), world(b)], tile, style);
+                if mesh.len() > MAX_VERTICES {
+                    bail!("building aggregate outline exceeds vertex budget");
+                }
+            }
+        }
+        Ok(grouped)
+    }
+    pub(crate) fn shared_features(
+        &self,
+        tile: Tile,
+        style: &Style,
+        marker: Option<&MarkerLayout>,
+    ) -> Result<Vec<SharedFeature>> {
+        style.validate()?;
+        if style.point_asset.is_some() && marker.is_none() {
+            bail!("point image layout required for shared selection");
+        }
+        let labels = self.label_candidates_with_marker(tile, style, marker, false)?;
+        let [a, b, c, d] = tile.padded_bounds(SHARED_QUERY_PADDING);
+        let bounds = AABB::from_corners([a, b], [c, d]);
+        let mut point_labels = BTreeMap::new();
+        let mut result = Vec::new();
+        let mut inspected = 0usize;
+        let point_ids: std::collections::BTreeSet<_> = self
+            .tree
+            .locate_in_envelope_intersecting(&bounds)
+            .filter(|i| matches!(i.shape, Shape::Point(_)))
+            .map(|i| i.order)
+            .take(100_001)
+            .collect();
+        if point_ids.len() > 100_000 {
+            bail!("shared overlay point feature budget exceeded");
+        }
+        for c in labels {
+            if c.owner.is_some_and(|o| point_ids.contains(&o)) {
+                point_labels.insert(c.owner.unwrap(), c);
+            } else {
+                result.push(SharedFeature {
+                    point: None,
+                    anchor: c.anchor,
+                    key: c.key,
+                    priority: c.priority,
+                    text: c.text.clone(),
+                    boxes: vec![c.bounds],
+                    label: Some(c),
+                });
+            }
+        }
+        let mark_visible = marker.map_or(
+            style.radius > 0. && style.point[3] > 0.,
+            MarkerLayout::visible,
+        );
+        for i in self.tree.locate_in_envelope_intersecting(&bounds) {
+            inspected += 1;
+            if inspected > 100_000 {
+                bail!("shared overlay feature budget exceeded");
+            }
+            let Shape::Point(p) = i.shape else {
+                continue;
+            };
+            let anchor = labels::world_pixel(tile.z, p);
+            let mut boxes = Vec::with_capacity(2);
+            if mark_visible {
+                if let Some(m) = marker {
+                    boxes.push(m.bounds(anchor));
+                } else {
+                    let mut center = anchor;
+                    if style
+                        .symbol
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.anchor, SymbolAnchor::Bottom))
+                    {
+                        center[1] -= style.radius;
+                    }
+                    let r = style.radius;
+                    boxes.push(AABB::from_corners(
+                        [center[0] - r, center[1] - r],
+                        [center[0] + r, center[1] + r],
+                    ));
+                }
+            }
+            let label = point_labels.remove(&i.order);
+            if let Some(c) = &label {
+                boxes.push(c.bounds);
+            }
+            if boxes.is_empty() {
+                continue;
+            }
+            // Explicit shared mode supersedes independent zoom gates: the configured
+            // numeric importance field still applies to this selected layer bundle.
+            let field = style
+                .point_declutter
+                .as_ref()
+                .and_then(|v| v.priority_field.as_ref())
+                .or_else(|| style.label.as_ref().and_then(|v| v.priority_field.as_ref()));
+            let priority = field
+                .and_then(|k| i.properties.get(k))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.);
+            if result.len() >= 16_384 {
+                bail!("shared overlay feature candidate budget exceeded");
+            }
+            result.push(SharedFeature {
+                point: mark_visible.then_some(p),
+                anchor,
+                key: i.stable_key,
+                priority,
+                text: label.as_ref().map_or_else(String::new, |v| v.text.clone()),
+                boxes,
+                label,
+            });
+        }
+        Ok(result)
+    }
     pub fn vertices(&self, tile: Tile, style: &Style) -> Result<Vec<Vertex>> {
         style.validate()?;
         let [a, b, c, d] = tile.padded_bounds(style.geometry_padding());
@@ -334,29 +831,88 @@ impl Scene {
             .tree
             .locate_in_envelope_intersecting(&AABB::from_corners([a, b], [c, d]))
             .collect();
+        items.retain(|i| {
+            i.visible_at(style, tile.z)
+                && !(style.point_asset.is_some() && matches!(i.shape, Shape::Point(_)))
+        });
+        let point_visibility = if style.point_asset.is_some() {
+            None
+        } else {
+            self.point_visibility_with_marker(tile, style, None)?
+        };
+        if let Some(visible) = &point_visibility {
+            items.retain(|i| !matches!(i.shape, Shape::Point(_)) || visible.contains(&i.order));
+        }
         items.sort_unstable_by_key(|i| i.order);
+        // Label-led selection is already separate. Do not remove symbols on a
+        // labelled layer until labels and marker thinning share one plan.
+        if let Some(size) = style
+            .rules(tile.z)
+            .map(|r| r.point_cell_px)
+            .filter(|n| *n > 0.)
+            .filter(|_| {
+                point_visibility.is_none()
+                    && !style.label.as_ref().is_some_and(|l| l.active(tile.z))
+            })
+        {
+            let mut selected = BTreeMap::<(i64, i64), (u64, usize)>::new();
+            for i in &items {
+                if let Shape::Point(p) = i.shape {
+                    let key = point_cell(p, tile.z, size);
+                    let candidate = (i.stable_key, i.order);
+                    selected
+                        .entry(key)
+                        .and_modify(|v| *v = (*v).min(candidate))
+                        .or_insert(candidate);
+                }
+            }
+            items.retain(|i| match i.shape {
+                Shape::Point(p) => {
+                    selected.get(&point_cell(p, tile.z, size)) == Some(&(i.stable_key, i.order))
+                }
+                _ => true,
+            });
+        }
         let mut mesh = Vec::new();
         // Global pixel-aligned 4px cells avoid grouping across tile boundaries.
         // Only tagged, individually tiny buildings are eligible; isolated ones keep their geometry.
         let mut groups = std::collections::BTreeMap::<(i64, i64), Vec<(&Item, [f64; 4])>>::new();
-        let mut grouped = std::collections::HashSet::new();
-        if style.generalize && style.hatch.is_none() && style.casing.is_none() && tile.z <= 13 {
+        let mut grouped = if let Some(rules) = style.aggregate(tile.z) {
+            self.building_contours(&items, tile, style, rules, &mut mesh)?
+        } else {
+            std::collections::HashSet::new()
+        };
+        if style.building_aggregation.is_none()
+            && style.generalize
+            && style.pattern.is_none()
+            && style.fill[3] > 0.
+            && style.hatch.is_none()
+            && style.casing.is_none()
+            && style.dash.is_none()
+            && style.generalization.as_ref().map_or(tile.z <= 13, |r| {
+                r.aggregate_buildings && tile.z <= r.max_zoom
+            })
+        {
             for item in &items {
-                if !item.building || !matches!(&item.shape, Shape::Polygon { .. }) {
+                if !item.building
+                    || !matches!(&item.shape, Shape::Polygon { rings, .. } if rings.len()==1)
+                {
                     continue;
                 }
-                let lo = tile.pixel(item.bounds.lower());
-                let hi = tile.pixel(item.bounds.upper());
-                let b = [lo[0], hi[1], hi[0], lo[1]];
-                if b[2] - b[0] > 2.5 || b[3] - b[1] > 2.5 {
+                let low = item.bounds.lower();
+                let high = item.bounds.upper();
+                let b = [low[0], low[1], high[0], high[1]];
+                if b[2] - b[0] > 2.5 * metres_per_px(tile.z)
+                    || b[3] - b[1] > 2.5 * metres_per_px(tile.z)
+                {
                     continue;
                 }
-                let cx = ((b[0] + b[2]) / 2. + tile.x as f64 * SIZE as f64) / 4.;
-                let cy = ((b[1] + b[3]) / 2. + tile.y as f64 * SIZE as f64) / 4.;
-                groups
-                    .entry((cx.floor() as i64, cy.floor() as i64))
-                    .or_default()
-                    .push((item, b));
+                let cell = point_cell(
+                    [(low[0] + high[0]) / 2., (low[1] + high[1]) / 2.],
+                    tile.z,
+                    4.,
+                );
+                groups.entry(cell).or_default().push((item, b));
             }
             for group in groups.values() {
                 if group.len() < 2 {
@@ -378,16 +934,26 @@ impl Scene {
                         ]
                     },
                 );
-                if bounds[2] - bounds[0] > 5. || bounds[3] - bounds[1] > 5. {
+                if bounds[2] - bounds[0] > 5. * metres_per_px(tile.z)
+                    || bounds[3] - bounds[1] > 5. * metres_per_px(tile.z)
+                {
                     continue;
                 }
                 for (i, _) in group {
                     grouped.insert(i.order);
                 }
                 let [a, b, c, d] = bounds;
-                if style.fill[3] > 0. {
-                    triangle(&mut mesh, [a, b], [c, b], [a, d], style.fill);
-                    triangle(&mut mesh, [c, b], [c, d], [a, d], style.fill);
+                let lo = tile.pixel([a, b]);
+                let hi = tile.pixel([c, d]);
+                triangle(&mut mesh, [lo[0], hi[1]], hi, lo, style.fill);
+                triangle(&mut mesh, hi, [hi[0], lo[1]], lo, style.fill);
+                if style.width > 0. && style.stroke[3] > 0. {
+                    line(
+                        &mut mesh,
+                        &[[a, b], [a, d], [c, d], [c, b], [a, b]],
+                        tile,
+                        style,
+                    );
                 }
             }
         }
@@ -400,10 +966,11 @@ impl Scene {
             s.casing = None;
             s
         });
+        let line_tol = style.line_tolerance(tile.z) * metres_per_px(tile.z);
         if let Some(outer) = casing.as_ref() {
             for item in &items {
                 if let Shape::Line(points) = &item.shape {
-                    line(&mut mesh, points, tile, outer);
+                    line(&mut mesh, &simplify_line(points, line_tol), tile, outer);
                     if mesh.len() > MAX_VERTICES {
                         bail!("tile exceeds casing vertex budget");
                     }
@@ -418,28 +985,35 @@ impl Scene {
             match &item.shape {
                 Shape::Point(p) => point_symbol(&mut mesh, tile.pixel(*p), style),
                 Shape::Line(l) => {
-                    if style.generalize
-                        && style.dash.is_none()
-                        && style.casing.is_none()
-                        && l.len() > 3
-                    {
-                        let mut reduced = Vec::with_capacity(l.len());
-                        for (i, p) in l.iter().enumerate() {
-                            if reduced.last().is_none_or(|last| {
-                                let a = tile.pixel(*last);
-                                let b = tile.pixel(*p);
-                                (a[0] - b[0]).hypot(a[1] - b[1]) >= 0.5
-                            }) || i == l.len() - 1
-                            {
-                                reduced.push(*p)
-                            }
-                        }
-                        line(&mut mesh, &reduced, tile, style);
-                    } else {
-                        line(&mut mesh, l, tile, style)
-                    }
+                    line(&mut mesh, &simplify_line(l, line_tol), tile, style);
                 }
                 Shape::Polygon { rings, tri } => {
+                    // Approximation is explicitly opted in for standalone surfaces only.
+                    // Preserve holes, hatch/dash phase and composite/pattern geometry.
+                    let reduced = style
+                        .rules(tile.z)
+                        .filter(|_| {
+                            style.pattern.is_none()
+                                && style.hatch.is_none()
+                                && style.casing.is_none()
+                                && style.dash.is_none()
+                        })
+                        .and_then(|r| {
+                            simplify_polygon(rings, r.polygon_tolerance_px * metres_per_px(tile.z))
+                        })
+                        .and_then(|ring| {
+                            let flat: Vec<_> =
+                                ring[..ring.len() - 1].iter().flat_map(|p| *p).collect();
+                            let indices = earcutr::earcut(&flat, &[], 2).ok()?;
+                            if indices.is_empty() {
+                                return None;
+                            }
+                            Some((
+                                vec![ring.clone()],
+                                indices.into_iter().map(|i| ring[i]).collect::<Vec<_>>(),
+                            ))
+                        });
+                    let (rings, tri) = reduced.as_ref().map_or((rings, tri), |(r, t)| (r, t));
                     if style.fill[3] > 0. {
                         for q in tri.chunks_exact(3) {
                             clipped_triangle(
@@ -478,24 +1052,153 @@ impl Scene {
         }
         Ok(mesh)
     }
+    /// Identical polygon coverage for texture fills on both backends. Holes
+    /// are already excluded by earcut; no stroke/point/line enters this mask.
+    pub fn polygon_coverage(&self, tile: Tile) -> Result<Vec<Vertex>> {
+        let [a, b, c, d] = tile.padded_bounds(1.0);
+        let mut mesh = Vec::new();
+        for item in self
+            .tree
+            .locate_in_envelope_intersecting(&AABB::from_corners([a, b], [c, d]))
+        {
+            if let Shape::Polygon { tri, .. } = &item.shape {
+                for q in tri.chunks_exact(3) {
+                    clipped_triangle(
+                        &mut mesh,
+                        tile.pixel(q[0]),
+                        tile.pixel(q[1]),
+                        tile.pixel(q[2]),
+                        [1.; 4],
+                    );
+                    if mesh.len() > MAX_VERTICES {
+                        bail!("pattern coverage vertex budget exceeded");
+                    }
+                }
+            }
+        }
+        Ok(mesh)
+    }
+    /// Overlay actual sanitized image assets (resolved by the owning App) above vector geometry.
+    pub fn paint_markers(
+        &self,
+        tile: Tile,
+        style: &Style,
+        layout: &MarkerLayout,
+        pixels: &image::RgbaImage,
+        rgba: &mut [u8],
+    ) -> Result<usize> {
+        style.validate()?;
+        if style.point_asset.is_none() {
+            bail!("point image style required");
+        }
+        if !layout.visible() {
+            return Ok(0);
+        }
+        let visibility = self.point_visibility_with_marker(tile, style, Some(layout))?;
+        let [a, b, c, d] = tile.padded_bounds(style.geometry_padding());
+        let selection = AABB::from_corners([a, b], [c, d]);
+        let mut points = Vec::new();
+        let mut inspected = 0usize;
+        for item in self.tree.locate_in_envelope_intersecting(&selection) {
+            inspected += 1;
+            if inspected > 100_000 {
+                bail!("point image feature budget exceeded");
+            }
+            if let Shape::Point(p) = item.shape {
+                if visibility
+                    .as_ref()
+                    .is_some_and(|v| !v.contains(&item.order))
+                {
+                    continue;
+                }
+                points.push((item, p));
+            }
+        }
+        // Preserve the optional older cell thinning when no priority rule or active labels.
+        if let Some(size) = style
+            .rules(tile.z)
+            .map(|r| r.point_cell_px)
+            .filter(|n| *n > 0.)
+            .filter(|_| {
+                visibility.is_none() && !style.label.as_ref().is_some_and(|l| l.active(tile.z))
+            })
+        {
+            let mut selected = BTreeMap::<(i64, i64), (u64, usize)>::new();
+            for (i, p) in &points {
+                let k = point_cell(*p, tile.z, size);
+                let v = (i.stable_key, i.order);
+                selected
+                    .entry(k)
+                    .and_modify(|q| *q = (*q).min(v))
+                    .or_insert(v);
+            }
+            points.retain(|(i, p)| {
+                selected.get(&point_cell(*p, tile.z, size)) == Some(&(i.stable_key, i.order))
+            });
+        }
+        // Stable overlay stacking for the same set of points even if the source order changes.
+        points.sort_by(|(a, p), (b, q)| {
+            a.stable_key
+                .cmp(&b.stable_key)
+                .then_with(|| p[0].total_cmp(&q[0]))
+                .then_with(|| p[1].total_cmp(&q[1]))
+        });
+        let mut work = 0usize;
+        let mut painted = 0usize;
+        for (_, p) in points {
+            if layout.paint(
+                pixels,
+                labels::world_pixel(tile.z, p),
+                tile,
+                rgba,
+                &mut work,
+            )? {
+                painted += 1;
+            }
+        }
+        Ok(painted)
+    }
     /// Composite glyphs onto a straight-RGBA CPU or GPU tile. Both
     /// backends share exactly the same label placement/rasterizer.
     pub fn paint_labels(&self, tile: Tile, style: &Style, rgba: &mut [u8]) -> Result<usize> {
+        self.paint_labels_with_marker(tile, style, None, rgba)
+    }
+    pub fn paint_labels_with_marker(
+        &self,
+        tile: Tile,
+        style: &Style,
+        marker: Option<&MarkerLayout>,
+        rgba: &mut [u8],
+    ) -> Result<usize> {
+        if style.point_asset.is_some() && marker.is_none() {
+            bail!("point image asset layout required");
+        }
         let Some(s) = style.label.as_ref().filter(|s| s.active(tile.z)) else {
             return Ok(0);
         };
         s.validate()?;
-        let candidates = self.label_candidates(tile, style)?;
-        labels::paint_candidates(
+        let candidates = self.label_candidates_with_marker(tile, style, marker, true)?;
+        labels::paint_candidates_with_buffer(
             candidates,
             s,
+            style.declutter(tile.z).map_or(0., |r| r.buffer_px),
             labels::tile_origin(tile),
             SIZE as usize,
             SIZE as usize,
             rgba,
         )
     }
+    #[cfg(test)]
     fn label_candidates(&self, tile: Tile, style: &Style) -> Result<Vec<Candidate>> {
+        self.label_candidates_with_marker(tile, style, None, true)
+    }
+    fn label_candidates_with_marker(
+        &self,
+        tile: Tile,
+        style: &Style,
+        marker: Option<&MarkerLayout>,
+        preselect_points: bool,
+    ) -> Result<Vec<Candidate>> {
         let Some(s) = style.label.as_ref().filter(|s| s.active(tile.z)) else {
             return Ok(Vec::new());
         };
@@ -503,6 +1206,11 @@ impl Scene {
         let bounds = AABB::from_corners([a, b], [c, d]);
         let search = labels::tile_search_rect(tile);
         let mut candidates = Vec::new();
+        let point_visibility = if preselect_points {
+            self.point_visibility_with_marker(tile, style, marker)?
+        } else {
+            None
+        };
         // Keep only a tile-local bounded layout cache. Layout doesn't depend
         // on which tile was requested; shared multiparts reuse text metrics.
         let mut layouts = BTreeMap::<String, Option<Arc<TextLayout>>>::new();
@@ -511,6 +1219,14 @@ impl Scene {
             inspected += 1;
             if inspected > 100_000 {
                 bail!("label feature budget exceeded");
+            }
+            if !item.visible_at(style, tile.z)
+                || matches!(item.shape, Shape::Point(_))
+                    && point_visibility
+                        .as_ref()
+                        .is_some_and(|v| !v.contains(&item.order))
+            {
+                continue;
             }
             let kind = match &item.shape {
                 Shape::Point(_) => Placement::Point,
@@ -527,52 +1243,50 @@ impl Scene {
                 if layouts.len() >= MAX_CANDIDATES {
                     bail!("label text budget exceeded");
                 }
-                layouts.insert(
-                    text.clone(),
-                    TextLayout::new(&text, s.size, s.halo_width)?.map(Arc::new),
-                );
+                layouts.insert(text.clone(), TextLayout::new(&text, s)?.map(Arc::new));
             }
             let Some(layout) = layouts[&text].clone() else {
                 continue;
             };
-            let priority = s
-                .priority_field
-                .as_ref()
-                .and_then(|key| item.properties.get(key))
-                .and_then(|v| v.as_f64())
-                .filter(|v| v.is_finite())
-                .unwrap_or(0.);
+            let priority = if let Some(rules) = style
+                .declutter(tile.z)
+                .filter(|_| matches!(item.shape, Shape::Point(_)))
+            {
+                Self::point_priority(item, style, rules)
+            } else {
+                s.priority_field
+                    .as_ref()
+                    .and_then(|key| item.properties.get(key))
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.)
+            };
             let key = hash_bytes(item.stable_key, text.as_bytes());
             let mut add = |anchor: [f64; 2], angle: f64, part: u64| -> Result<()> {
                 if labels::point_in_rect(anchor, search) {
                     if candidates.len() >= MAX_CANDIDATES {
                         bail!("label candidate budget exceeded");
                     }
-                    candidates.push(Candidate::new(
+                    let mut candidate = Candidate::new(
                         anchor,
                         angle,
                         text.clone(),
                         priority,
                         hash_bytes(key, &part.to_le_bytes()),
                         layout.clone(),
-                    ));
+                    );
+                    candidate.owner = Some(item.order);
+                    candidates.push(candidate);
                 }
                 Ok(())
             };
             match &item.shape {
                 Shape::Point(p) => {
-                    let mut p = labels::world_pixel(tile.z, *p);
-                    let extent = if style
-                        .symbol
-                        .as_ref()
-                        .is_some_and(|s| matches!(s.anchor, SymbolAnchor::Bottom))
-                    {
-                        style.radius * 2.
-                    } else {
-                        style.radius
-                    };
-                    p[1] -= extent + 3. + layout.height as f64 / 2.;
-                    add(p, 0., 0)?;
+                    add(
+                        Self::point_label_anchor(style, tile.z, *p, layout.height, marker),
+                        0.,
+                        0,
+                    )?;
                 }
                 Shape::Polygon { .. } => {
                     if let Some(p) = item.polygon_anchor {
@@ -580,8 +1294,13 @@ impl Scene {
                     }
                 }
                 Shape::Line(points) => {
+                    let tol = if style.rules(tile.z).is_some() {
+                        style.line_tolerance(tile.z) * metres_per_px(tile.z)
+                    } else {
+                        0.
+                    };
                     line_label_anchors(
-                        points,
+                        &simplify_line(points, tol),
                         tile.z,
                         search,
                         layout.width as f64,
@@ -879,7 +1598,7 @@ fn clipped_triangle(out: &mut Vec<Vertex>, a: [f64; 2], b: [f64; 2], c: [f64; 2]
         triangle(out, poly[0], poly[i], poly[i + 1], color)
     }
 }
-fn point_symbol(out: &mut Vec<Vertex>, mut p: [f64; 2], s: &Style) {
+pub(crate) fn point_symbol(out: &mut Vec<Vertex>, mut p: [f64; 2], s: &Style) {
     let r = s.radius;
     let Some(symbol) = &s.symbol else {
         circle(out, p, r, s.point);
@@ -1248,13 +1967,48 @@ mod label_seam_tests {
         assert_eq!(render(&s, left, &style), a);
     }
     #[test]
+    fn alternate_face_is_byte_exact_at_tile_seam_and_visually_distinct() {
+        let s = scene(vec![point(BOUNDARY, Y, "Северная река", 10)]);
+        let base = style();
+        let baseline = stitched(&s, &base).2;
+        let mut checked = 0;
+        for face in labels::available_fonts() {
+            if face == labels::FontFace::default() {
+                continue;
+            }
+            let mut styled = base.clone();
+            let label = styled.label.as_mut().unwrap();
+            label.font_family = face.font_family;
+            label.font_weight = face.font_weight;
+            label.font_slant = face.font_slant;
+            let (a, b, merged) = stitched(&s, &styled);
+            assert!(a.chunks_exact(4).any(|p| p[3] > 0) && b.chunks_exact(4).any(|p| p[3] > 0));
+            let (left, _) = tiles();
+            let mut wide = vec![0; SIZE as usize * SIZE as usize * 8];
+            labels::paint_candidates(
+                s.label_candidates(left, &styled).unwrap(),
+                styled.label.as_ref().unwrap(),
+                labels::tile_origin(left),
+                2 * SIZE as usize,
+                SIZE as usize,
+                &mut wide,
+            )
+            .unwrap();
+            assert_eq!(merged, wide);
+            if baseline != merged {
+                checked += 1;
+            }
+        }
+        if labels::available_fonts().len() > 1 {
+            assert!(checked > 0);
+        }
+    }
+    #[test]
     fn label_crosses_four_tile_corner_without_partial_loss() {
         let style = style();
         let label = style.label.as_ref().unwrap();
         let text = "Перекрёсток мировых тайлов";
-        let layout = TextLayout::new(text, label.size, label.halo_width)
-            .unwrap()
-            .unwrap();
+        let layout = TextLayout::new(text, label).unwrap().unwrap();
         let corner_y = 101. * 256.;
         // The text anchor (after point offset) lies at both tile boundaries.
         let s = scene(vec![point(
@@ -1575,5 +2329,436 @@ mod metadata_tests {
             .metadata();
         assert_eq!(p.feature_count, 1);
         assert_eq!(p.geometry_type, "Point");
+    }
+}
+
+#[cfg(test)]
+mod generalization_integration {
+    use super::*;
+    fn parse(features: &str) -> Scene {
+        Scene::new(
+            format!(r#"{{"type":"FeatureCollection","features":[{features}]}}"#)
+                .parse()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn recognizes_imported_building_kind_and_honors_explicit_no() {
+        let scene = parse(
+            r#"{"type":"Feature","properties":{"kind":"building"},"geometry":{"type":"Polygon","coordinates":[[[0.4,-0.4],[0.8,-0.4],[0.8,-0.8],[0.4,-0.8],[0.4,-0.4]]]}},
+        {"type":"Feature","properties":{"kind":"building"},"geometry":{"type":"Polygon","coordinates":[[[1.6,-1.6],[2.0,-1.6],[2.0,-2.0],[1.6,-2.0],[1.6,-1.6]]]}},
+        {"type":"Feature","properties":{"kind":"building","building":"no"},"geometry":{"type":"Polygon","coordinates":[[[2.6,-2.6],[3.0,-2.6],[3.0,-3.0],[2.6,-3.0],[2.6,-2.6]]]}}"#,
+        );
+        let style = Style {
+            width: 0.,
+            ..Style::default()
+        };
+        assert_eq!(scene.tree.iter().filter(|i| i.building).count(), 2);
+        assert_eq!(
+            scene
+                .vertices(Tile::new(0, 0, 0).unwrap(), &style)
+                .unwrap()
+                .len(),
+            12
+        );
+    }
+    #[test]
+    fn optional_culling_and_thinning_follow_zoom_and_style() {
+        let scene = parse(
+            r#"{"type":"Feature","properties":{},"geometry":{"type":"MultiPoint","coordinates":[[0.4,-0.4],[0.8,-0.4],[1.2,-0.4]]}},
+        {"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[0.4,-0.4],[0.8,-0.4],[0.8,-0.8],[0.4,-0.8],[0.4,-0.4]]]}},
+        {"type":"Feature","properties":{},"geometry":{"type":"LineString","coordinates":[[0.4,-0.4],[0.8,-0.4]]}}"#,
+        );
+        let mut style = Style {
+            generalization: Some(Generalization {
+                max_zoom: 0,
+                min_polygon_bbox_px2: 1.,
+                min_line_extent_px: 1.,
+                point_cell_px: 8.,
+                ..Generalization::default()
+            }),
+            ..Style::default()
+        };
+        let low = Tile::new(0, 0, 0).unwrap();
+        let high = Tile::new(1, 1, 1).unwrap();
+        assert_eq!(scene.vertices(low, &style).unwrap().len(), 48);
+        let high_count = scene.vertices(high, &style).unwrap().len();
+        style.generalize = false;
+        assert!(scene.vertices(low, &style).unwrap().len() > 48);
+        assert_eq!(scene.vertices(high, &style).unwrap().len(), high_count);
+        assert_eq!(scene.metadata().feature_count, 3);
+    }
+    #[test]
+    fn global_cell_selection_works_across_tile_seams() {
+        // 12px cells straddle the x=256 world-pixel seam at z1.
+        let scene = parse(
+            r#"{"type":"Feature","properties":{},"geometry":{"type":"MultiPoint","coordinates":[[-0.2,-1],[0.2,-1],[0.4,-1]]}}"#,
+        );
+        let style = Style {
+            radius: 5.,
+            generalization: Some(Generalization {
+                point_cell_px: 12.,
+                ..Generalization::default()
+            }),
+            ..Style::default()
+        };
+        let origin = |t: Tile| {
+            let vertices = scene.vertices(t, &style).unwrap();
+            assert_eq!(vertices.len(), 48);
+            let point = vertices[0].pos;
+            [
+                ((point[0] as f64 + 1.) * 128.) + t.x as f64 * 256.,
+                ((1. - point[1] as f64) * 128.) + t.y as f64 * 256.,
+            ]
+        };
+        let left = origin(Tile::new(1, 0, 1).unwrap());
+        let right = origin(Tile::new(1, 1, 1).unwrap());
+        assert!((left[0] - right[0]).abs() < 0.0001 && (left[1] - right[1]).abs() < 0.0001);
+    }
+    #[test]
+    fn a_wiggly_line_reduces_mesh_and_dashed_geometry_stays_exact() {
+        let coords: Vec<_> = (0..1000)
+            .map(|i| [i as f64 * 0.001, (i % 2) as f64 * 0.001])
+            .collect();
+        let scene = Scene::new(
+            serde_json::json!({"type":"LineString","coordinates":coords})
+                .to_string()
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        let tile = Tile::new(0, 0, 0).unwrap();
+        let mut style = Style {
+            generalize: false,
+            ..Style::default()
+        };
+        let raw = scene.vertices(tile, &style).unwrap().len();
+        style.generalize = true;
+        let simplified = scene.vertices(tile, &style).unwrap().len();
+        assert!(simplified < raw / 10, "raw {raw}, simplified {simplified}");
+        style.dash = Some([4., 2.]);
+        let dashed = scene.vertices(tile, &style).unwrap().len();
+        style.generalize = false;
+        assert_eq!(dashed, scene.vertices(tile, &style).unwrap().len());
+    }
+    #[test]
+    fn monaco_contours_actual_source_mesh_reduction() {
+        let scene = Scene::new(
+            include_str!("../examples/osm-postgis/data/monaco-contours.geojson")
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        let [x, y] = crate::tile::project(&[7.4245, 43.7384]).unwrap();
+        let n = 1u32 << 12;
+        let o = crate::tile::ORIGIN;
+        let tile = Tile::new(
+            12,
+            ((x + o) / (2. * o) * n as f64) as u32,
+            ((o - y) / (2. * o) * n as f64) as u32,
+        )
+        .unwrap();
+        let mut style = Style {
+            generalize: false,
+            ..Style::default()
+        };
+        let before_time = std::time::Instant::now();
+        let before = scene.vertices(tile, &style).unwrap().len();
+        let raw_time = before_time.elapsed();
+        style.generalize = true;
+        style.generalization = Some(Generalization {
+            line_tolerance_px: 0.75,
+            ..Generalization::default()
+        });
+        let after_time = std::time::Instant::now();
+        let after = scene.vertices(tile, &style).unwrap().len();
+        eprintln!(
+            "Monaco real contours: {} features; z12 mesh {} -> {} vertices, elapsed {:?} -> {:?}",
+            scene.metadata().feature_count,
+            before,
+            after,
+            raw_time,
+            after_time.elapsed()
+        );
+        assert!(
+            after > 0 && after < before,
+            "before {before}, after {after}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod declutter_integration {
+    use super::*;
+    fn collection(rows: &[([f64; 2], f64, &str)]) -> Scene {
+        let features:Vec<_>=rows.iter().map(|(p,rank,name)|serde_json::json!({"type":"Feature","properties":{"importance":rank,"name":name},"geometry":{"type":"Point","coordinates":p}})).collect();
+        Scene::new(
+            serde_json::json!({"type":"FeatureCollection","features":features})
+                .to_string()
+                .parse()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+    fn style() -> Style {
+        Style {
+            radius: 5.,
+            point_declutter: Some(PointDeclutter {
+                priority_field: Some("importance".into()),
+                buffer_px: 8.,
+                min_zoom: 1,
+                max_zoom: 1,
+            }),
+            label: Some(LabelStyle {
+                field: "name".into(),
+                ..LabelStyle::default()
+            }),
+            ..Style::default()
+        }
+    }
+    fn render(s: &Scene, t: Tile, style: &Style) -> Vec<u8> {
+        let mut rgba = crate::gpu::cpu(&s.vertices(t, style).unwrap());
+        s.paint_labels(t, style, &mut rgba).unwrap();
+        rgba
+    }
+    #[test]
+    fn point_and_text_choose_same_highest_priority_across_tile_edge() {
+        let rows = [
+            ([-0.5, -4.], 1., "OLD"),
+            ([0.5, -4.], 20., "Важный"),
+            ([0.5, -4.], 20., "Я"),
+        ];
+        let scene = collection(&rows);
+        let rev = collection(&[rows[2], rows[1], rows[0]]);
+        let expected = collection(&[rows[1]]);
+        let style = style();
+        for tile in [Tile::new(1, 0, 1).unwrap(), Tile::new(1, 1, 1).unwrap()] {
+            let vertices = scene.vertices(tile, &style).unwrap();
+            assert_eq!(vertices.len(), 48);
+            let candidates = scene.label_candidates(tile, &style).unwrap();
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].text, "Важный");
+            assert_eq!(
+                render(&scene, tile, &style),
+                render(&expected, tile, &style)
+            );
+            assert_eq!(render(&scene, tile, &style), render(&rev, tile, &style));
+        }
+        // Compare adjacent tile label strips to one wider world-pixel render.
+        let left = Tile::new(1, 0, 1).unwrap();
+        let right = Tile::new(1, 1, 1).unwrap();
+        let mut wide = vec![0; 512 * 256 * 4];
+        labels::paint_candidates_with_buffer(
+            scene.label_candidates(left, &style).unwrap(),
+            style.label.as_ref().unwrap(),
+            8.,
+            labels::tile_origin(left),
+            512,
+            256,
+            &mut wide,
+        )
+        .unwrap();
+        for (x, tile) in [left, right].into_iter().enumerate() {
+            let mut tile_rgba = vec![0; 256 * 256 * 4];
+            scene.paint_labels(tile, &style, &mut tile_rgba).unwrap();
+            for row in 0..256 {
+                assert_eq!(
+                    &tile_rgba[row * 256 * 4..(row + 1) * 256 * 4],
+                    &wide[(row * 512 + x * 256) * 4..(row * 512 + x * 256 + 256) * 4]
+                );
+            }
+        }
+        // Zoom gating and absence of rule retain the original independent symbols.
+        assert_eq!(
+            scene
+                .vertices(Tile::new(0, 0, 0).unwrap(), &style)
+                .unwrap()
+                .len(),
+            144
+        );
+        assert!(style.query_padding_for_zoom(1) >= POINT_TEXT_QUERY_PADDING);
+        assert!(style.query_padding_for_zoom(0) < POINT_TEXT_QUERY_PADDING);
+    }
+    #[test]
+    fn text_boxes_not_only_marker_distances_decide_collision() {
+        // x distance ~21px here, icons of 5px radius do not overlap, but text rectangles do.
+        let scene = collection(&[
+            ([-7.5, -4.], 9., "Long important station"),
+            ([7.5, -4.], 1., "Other station"),
+        ]);
+        let mut style = style();
+        style.point_declutter.as_mut().unwrap().buffer_px = 0.;
+        let tile = Tile::new(1, 0, 1).unwrap();
+        let visible = scene.point_visibility(tile, &style).unwrap().unwrap();
+        assert_eq!(visible.len(), 1);
+        assert!(visible.contains(&0));
+        style.label = None;
+        let visible = scene.point_visibility(tile, &style).unwrap().unwrap();
+        assert_eq!(visible.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod building_contour_integration {
+    use super::*;
+    fn xy(x: f64, y: f64) -> [f64; 2] {
+        let m = metres_per_px(1);
+        crate::tile::unproject([-crate::tile::ORIGIN + x * m, crate::tile::ORIGIN - y * m])
+    }
+    fn rect(x: f64, y: f64, w: f64, h: f64, kind: &str) -> serde_json::Value {
+        serde_json::json!({"type":"Feature","properties":{"kind":kind},"geometry":{"type":"Polygon","coordinates":[[xy(x,y),xy(x+w,y),xy(x+w,y+h),xy(x,y+h),xy(x,y)]]}})
+    }
+    #[test]
+    fn aggregate_contour_joins_near_buildings_but_not_quarter_bbox() {
+        let features = [
+            rect(250.1, 270.1, 4., 4., "building"),
+            rect(256.1, 270.1, 4., 4., "building"),
+            rect(250.1, 276.1, 4., 4., "building"),
+            rect(280.1, 280.1, 4., 4., "building"),
+            rect(265.1, 270.1, 4., 4., "park"),
+        ];
+        let scene = Scene::new(
+            serde_json::json!({"type":"FeatureCollection","features":features})
+                .to_string()
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        let style = Style {
+            width: 0.,
+            fill: [1., 0., 0., 1.],
+            building_aggregation: Some(BuildingAggregation::default()),
+            ..Style::default()
+        };
+        let left = Tile::new(1, 0, 1).unwrap();
+        let right = Tile::new(1, 1, 1).unwrap();
+        let l = crate::gpu::cpu(&scene.vertices(left, &style).unwrap());
+        let r = crate::gpu::cpu(&scene.vertices(right, &style).unwrap());
+        let sample = |buf: &[u8], x: usize, y: usize| buf[(y * 256 + x) * 4 + 3];
+        assert_eq!(sample(&l, 255, 16), 255, "gap at tile border should close");
+        assert_eq!(sample(&r, 2, 22), 0, "empty quarter corner must stay empty");
+        assert_eq!(
+            sample(&r, 25, 25),
+            255,
+            "isolated building remains unchanged"
+        );
+        let mut mesh = Vec::new();
+        let items: Vec<_> = scene.tree.iter().collect();
+        assert_eq!(
+            scene
+                .building_contours(
+                    &items,
+                    left,
+                    &style,
+                    style.building_aggregation.as_ref().unwrap(),
+                    &mut mesh
+                )
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+    #[test]
+    fn actual_monaco_buildings_optional_benchmark() {
+        let Ok(path) = std::env::var("MAP_GENERALIZATION_MONACO_BUILDINGS") else {
+            eprintln!("Monaco extracted buildings benchmark opt-in");
+            return;
+        };
+        let scene = Scene::new(std::fs::read_to_string(path).unwrap().parse().unwrap()).unwrap();
+        let [x, y] = crate::tile::project(&[7.4245, 43.7384]).unwrap();
+        let n = 1u32 << 12;
+        let o = crate::tile::ORIGIN;
+        let tile = Tile::new(
+            12,
+            ((x + o) / (2. * o) * n as f64) as u32,
+            ((o - y) / (2. * o) * n as f64) as u32,
+        )
+        .unwrap();
+        let style = Style {
+            width: 0.,
+            building_aggregation: Some(BuildingAggregation::default()),
+            ..Style::default()
+        };
+        let mut aggregated_mesh = Vec::new();
+        let items: Vec<_> = scene.tree.iter().collect();
+        let selected = scene
+            .building_contours(
+                &items,
+                tile,
+                &style,
+                style.building_aggregation.as_ref().unwrap(),
+                &mut aggregated_mesh,
+            )
+            .unwrap()
+            .len();
+        let mut raw = style.clone();
+        raw.generalize = false;
+        let before = scene.vertices(tile, &raw).unwrap().len();
+        let start = std::time::Instant::now();
+        let after = scene.vertices(tile, &style).unwrap().len();
+        eprintln!("Monaco PBF buildings: {} features; {} parts participate; z12 fill mesh {} -> {}; aggregate geometry call {:?}",scene.metadata().feature_count,selected,before,after,start.elapsed());
+        assert!(selected > 0 && after > 0);
+    }
+}
+
+#[cfg(test)]
+mod image_marker_integration {
+    use super::*;
+    use crate::marker::{MarkerAnchor, PointAssetStyle};
+    #[test]
+    fn real_image_bounds_suppress_point_bundle_and_primitive_is_absent() {
+        let features = [([-5., -4.], 1., "OLD"), ([5., -4.], 10., "New")];
+        let scene = |rows: &[([f64; 2], f64, &str)]| {
+            Scene::new(serde_json::json!({"type":"FeatureCollection","features":rows.iter().map(|(p,rank,name)|serde_json::json!({"type":"Feature","properties":{"importance":rank,"name":name},"geometry":{"type":"Point","coordinates":p}})).collect::<Vec<_>>()}).to_string().parse().unwrap()).unwrap()
+        };
+        let s = scene(&features);
+        let expected = scene(&[features[1]]);
+        let style = Style {
+            radius: 1.,
+            point_asset: Some(PointAssetStyle {
+                asset_id: "a".repeat(64),
+                size: 40.,
+                angle: 23.,
+                anchor: MarkerAnchor::Bottom,
+                ..PointAssetStyle::default()
+            }),
+            point_declutter: Some(PointDeclutter {
+                priority_field: Some("importance".into()),
+                buffer_px: 4.,
+                ..PointDeclutter::default()
+            }),
+            label: Some(LabelStyle::default()),
+            ..Style::default()
+        };
+        let sprite = image::RgbaImage::from_pixel(32, 16, image::Rgba([220, 40, 20, 255]));
+        let marker = MarkerLayout::new(style.point_asset.as_ref().unwrap(), &sprite).unwrap();
+        let render = |s: &Scene, tile: Tile| {
+            let v = s.vertices(tile, &style).unwrap();
+            assert!(v.is_empty());
+            let mut rgba = crate::gpu::cpu(&v);
+            s.paint_markers(tile, &style, &marker, &sprite, &mut rgba)
+                .unwrap();
+            s.paint_labels_with_marker(tile, &style, Some(&marker), &mut rgba)
+                .unwrap();
+            rgba
+        };
+        for tile in [Tile::new(1, 0, 1).unwrap(), Tile::new(1, 1, 1).unwrap()] {
+            let selected = s
+                .point_visibility_with_marker(tile, &style, Some(&marker))
+                .unwrap()
+                .unwrap();
+            assert_eq!(selected, std::collections::BTreeSet::from([1]));
+            let labels = s
+                .label_candidates_with_marker(tile, &style, Some(&marker), true)
+                .unwrap();
+            assert_eq!(labels.len(), 1);
+            assert_eq!(labels[0].text, "New");
+            assert_eq!(render(&s, tile), render(&expected, tile));
+        }
+        assert!(style.query_padding_for_zoom(1) >= POINT_TEXT_QUERY_PADDING);
+        assert!(render(&expected, Tile::new(1, 1, 1).unwrap())
+            .chunks_exact(4)
+            .any(|p| p[0] == 220 && p[1] == 40 && p[2] == 20 && p[3] == 255));
     }
 }

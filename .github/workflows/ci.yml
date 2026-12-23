@@ -12,8 +12,9 @@ jobs:
         with:
           node-version: 22
       - run: npm ci --prefix web && npm test --prefix web && npm run build --prefix web
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core python3-pil
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 poppler-utils python3-pil
       - run: cargo test --locked
+      - run: cd examples/osm-postgis && python3 materialize_preset.py --validate && python3 -m unittest -q test_presets
       - name: PostGIS read-only integration fixture
         shell: bash
         run: |
@@ -45,24 +46,35 @@ jobs:
           export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"
           cargo test --locked sources::tests::postgis_integration_if_configured -- --nocapture
           cargo test --locked catalog::tests::metadata_and_preview_real_readonly_fixture_if_configured -- --nocapture
+          cargo test --locked live_projects::tests::project_catalog_real_readonly_fixture_if_configured -- --nocapture
       - run: 'cargo test --locked --features ai-provider ai::'
+      - run: 'cargo test --locked --features ai-provider ai_chat::'
+      - run: 'cargo test --locked --features ai-provider pdf_reference::'
       - run: cargo build --locked --features ai-provider && /usr/bin/python3 tests/ai_http_smoke.py target/debug/map-tile-render-gpu config.json
+      - run: /usr/bin/python3 tests/pdf_vision_http_smoke.py target/debug/map-tile-render-gpu
       - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test render -- --nocapture
       - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test labels -- --nocapture
       - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test civil_symbols -- --nocapture
       - run: EGL_PLATFORM=surfaceless MAP_TEST_GPU=1 MAP_GPU_BACKEND=gl cargo test --locked --test render -- --nocapture
       - run: cargo build --locked
       - run: |
-          MAP_RENDERER=cpu MAP_BIND=127.0.0.1:8080 target/debug/map-tile-render-gpu &
+          /usr/bin/python3 tests/terrain_smoke.py --make-fixtures "$RUNNER_TEMP/map-dem"
+          MAP_DEM_CONFIG="$RUNNER_TEMP/map-dem/registry.json" MAP_RENDERER=cpu MAP_BIND=127.0.0.1:8080 target/debug/map-tile-render-gpu &
           trap 'kill $!' EXIT
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
           /usr/bin/python3 tests/http_smoke.py http://localhost:8080
+          /usr/bin/python3 tests/request_guard_http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/wms_parallel_smoke.py http://localhost:8080
+          /usr/bin/python3 tests/terrain_smoke.py http://localhost:8080
           /usr/bin/python3 tests/catalog_label_http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/civil_symbols_http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/xyz_export_smoke.py http://localhost:8080
           /usr/bin/python3 tests/xyz_export_partial_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_store_http_smoke.py target/debug/map-tile-render-gpu config.json
+          /usr/bin/python3 tests/project_scope_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/shared_composite_http_smoke.py target/debug/map-tile-render-gpu
+          PATTERN_SKIP_UI=1 /usr/bin/python3 tests/pattern_smoke.py
+          /usr/bin/python3 tests/point_image_http_smoke.py
           curl -fsS localhost:8080/docs | grep -q "Документация движка"
   docker:
     runs-on: ubuntu-latest
@@ -105,11 +117,12 @@ jobs:
             IF (SELECT count(*) FROM osm_demo.points) <> 4244 OR
                (SELECT count(*) FROM osm_demo.lines) <> 4078 OR
                (SELECT count(*) FROM osm_demo.areas) < 2000 OR
+               NOT EXISTS (SELECT 1 FROM osm_demo.points WHERE kind='place' AND label_priority>20) OR
                has_table_privilege('map_reader','osm_demo.points','INSERT') THEN
                RAISE EXCEPTION 'invalid imported OSM data or reader privileges';
             END IF;
           END $$;
-          INSERT INTO osm_demo.points VALUES ('ci-sentinel','Preserve fixture record','other','',ST_SetSRID(ST_MakePoint(0,0),3857));
+          INSERT INTO osm_demo.points (id,name,kind,category,geom) VALUES ('ci-sentinel','Preserve fixture record','other','',ST_SetSRID(ST_MakePoint(0,0),3857));
           SQL
           docker compose -p "$project" run --rm importer | tee /tmp/osm-import-repeat.log
           grep -q 'SKIP: database already contains user data' /tmp/osm-import-repeat.log

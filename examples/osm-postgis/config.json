@@ -641,7 +641,16 @@
           1
         ],
         "radius": 3,
-        "generalize": true
+        "generalize": true,
+        "generalization": {
+          "max_zoom": 14,
+          "line_tolerance_px": 0.35,
+          "min_polygon_bbox_px2": 0,
+          "min_line_extent_px": 0,
+          "point_cell_px": 0,
+          "polygon_tolerance_px": 0,
+          "aggregate_buildings": false
+        }
       },
       "path": "data/monaco-coastline.geojson",
       "min_zoom": 10
@@ -673,7 +682,16 @@
           1
         ],
         "radius": 3,
-        "generalize": true
+        "generalize": true,
+        "generalization": {
+          "max_zoom": 16,
+          "line_tolerance_px": 0.85,
+          "min_polygon_bbox_px2": 0,
+          "min_line_extent_px": 0.75,
+          "point_cell_px": 0,
+          "polygon_tolerance_px": 0,
+          "aggregate_buildings": false
+        }
       }
     },
     {
@@ -722,7 +740,19 @@
             0.96,
             0.89,
             0.76
-          ]
+          ],
+          "font_family": "liberation_serif",
+          "font_weight": "regular",
+          "font_slant": "italic"
+        },
+        "generalization": {
+          "max_zoom": 16,
+          "line_tolerance_px": 0.65,
+          "min_polygon_bbox_px2": 0,
+          "min_line_extent_px": 0,
+          "point_cell_px": 0,
+          "polygon_tolerance_px": 0,
+          "aggregate_buildings": false
         }
       }
     },
@@ -751,9 +781,28 @@
           1
         ],
         "radius": 3,
-        "generalize": true
+        "generalize": true,
+        "generalization": {
+          "max_zoom": 13,
+          "line_tolerance_px": 0,
+          "min_polygon_bbox_px2": 0,
+          "min_line_extent_px": 0,
+          "point_cell_px": 0,
+          "polygon_tolerance_px": 0,
+          "aggregate_buildings": true
+        },
+        "building_aggregation": {
+          "min_zoom": 11,
+          "max_zoom": 13,
+          "cell_px": 1,
+          "gap_px": 1,
+          "max_footprint_px": 8,
+          "barrier_width_px": 1.5,
+          "min_scale_denominator": 95000,
+          "reference_latitude": 43.7384
+        }
       },
-      "min_zoom": 12
+      "min_zoom": 11
     },
     {
       "id": "minor-roads",
@@ -789,6 +838,15 @@
             0.8
           ],
           "width": 2.2
+        },
+        "generalization": {
+          "max_zoom": 13,
+          "line_tolerance_px": 0.35,
+          "min_polygon_bbox_px2": 0,
+          "min_line_extent_px": 0,
+          "point_cell_px": 0,
+          "polygon_tolerance_px": 0,
+          "aggregate_buildings": false
         }
       },
       "min_zoom": 14
@@ -879,6 +937,15 @@
             0.9
           ],
           "repeat_distance": 380
+        },
+        "generalization": {
+          "max_zoom": 13,
+          "line_tolerance_px": 0.35,
+          "min_polygon_bbox_px2": 0,
+          "min_line_extent_px": 0,
+          "point_cell_px": 0,
+          "polygon_tolerance_px": 0,
+          "aggregate_buildings": false
         }
       },
       "min_zoom": 12
@@ -936,6 +1003,15 @@
             0.92
           ],
           "repeat_distance": 380
+        },
+        "generalization": {
+          "max_zoom": 13,
+          "line_tolerance_px": 0.35,
+          "min_polygon_bbox_px2": 0,
+          "min_line_extent_px": 0,
+          "point_cell_px": 0,
+          "polygon_tolerance_px": 0,
+          "aggregate_buildings": false
         }
       },
       "min_zoom": 10
@@ -1059,7 +1135,16 @@
             0.96,
             0.85,
             0.85
-          ]
+          ],
+          "font_family": "liberation_serif",
+          "font_weight": "regular",
+          "font_slant": "italic"
+        },
+        "point_declutter": {
+          "priority_field": "ELEV",
+          "buffer_px": 6,
+          "min_zoom": 15,
+          "max_zoom": 18
         }
       }
     },
@@ -1108,7 +1193,17 @@
             0.97,
             0.89,
             0.95
-          ]
+          ],
+          "priority_field": "label_priority",
+          "font_family": "dejavu_sans",
+          "font_weight": "bold",
+          "font_slant": "normal"
+        },
+        "point_declutter": {
+          "priority_field": "label_priority",
+          "buffer_px": 7,
+          "min_zoom": 12,
+          "max_zoom": 22
         }
       },
       "min_zoom": 12
@@ -1159,7 +1254,14 @@
             0.98,
             0.92,
             0.9
-          ]
+          ],
+          "priority_field": "label_priority"
+        },
+        "point_declutter": {
+          "priority_field": "label_priority",
+          "buffer_px": 5,
+          "min_zoom": 17,
+          "max_zoom": 22
         }
       },
       "min_zoom": 17

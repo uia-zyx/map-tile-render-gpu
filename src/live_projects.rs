@@ -1,0 +1,1330 @@
+//! Persisted, explicitly activated project scope. Trusted operator service, not
+//! multi-user authorization. Configured data aliases are shared read-only;
+//! render snapshots and cache namespaces are independent per project.
+use super::*;
+use axum::extract::Form;
+use map_tile_render_gpu::{
+    catalog::FilterExpr,
+    project::{ProjectDraft, ProjectNode, ProjectSource, ProjectStore, ProjectView},
+};
+use serde_json::{json, Value};
+use std::io::Read;
+use tokio::sync::Mutex as AsyncMutex;
+
+const RESIDENT: usize = 4;
+const ASSET_MAX: u64 = 8 * 1024 * 1024;
+type Service = Arc<Projects>;
+struct Projects {
+    base: Shared,
+    store: ProjectStore,
+    snapshots: AsyncMutex<LruCache<String, Shared>>,
+}
+fn slug(k: &str) -> ApiResult<()> {
+    if k.is_empty()
+        || k.len() > 80
+        || k == "status"
+        || !k
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return Err(bad("invalid project slug"));
+    }
+    Ok(())
+}
+fn unavailable() -> ApiError {
+    ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "project storage disabled".into(),
+    )
+}
+fn unknown() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "unknown active project".into())
+}
+fn no_store(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+fn combine(mut filters: Vec<FilterExpr>) -> Result<Option<FilterExpr>> {
+    let filter = match filters.len() {
+        0 => None,
+        1 => filters.pop(),
+        _ => Some(FilterExpr::And { children: filters }),
+    };
+    if let Some(f) = &filter {
+        f.validate()?
+    }
+    Ok(filter)
+}
+fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
+    ProjectDraft {
+        title,
+        view: base.view.map(|v| ProjectView {
+            lon: v.lon,
+            lat: v.lat,
+            zoom: v.zoom,
+        }),
+        sources: base
+            .layers
+            .iter()
+            .map(|l| ProjectSource::Configured {
+                id: l.cfg.id.clone(),
+                layer_id: l.cfg.id.clone(),
+            })
+            .collect(),
+        nodes: base
+            .layers
+            .iter()
+            .map(|l| {
+                let c = &l.cfg;
+                ProjectNode::Layer {
+                    id: c.id.clone(),
+                    title: c.title.clone(),
+                    source_id: c.id.clone(),
+                    style: {
+                        let mut style = c.style.clone();
+                        style.pattern = None;
+                        style.point_asset = None;
+                        style
+                    },
+                    filter: None,
+                    visible: c.visible,
+                    opacity: c.opacity,
+                    min_zoom: c.min_zoom,
+                    max_zoom: c.max_zoom,
+                }
+            })
+            .collect(),
+    }
+}
+enum Source {
+    Configured(usize),
+    Catalog(String, String),
+    Local(Arc<Scene>),
+}
+fn local_scene(store: &ProjectStore, k: &str, path: &str, budget: &mut u64) -> Result<Arc<Scene>> {
+    // Limit this first slice to GeoJSON decoded directly (no GDAL / VSI / external drivers).
+    anyhow::ensure!(
+        path.starts_with("data/") && path.to_ascii_lowercase().ends_with(".geojson"),
+        "active local assets must be data/*.geojson"
+    );
+    let file = store.resolve_asset(k, path)?;
+    let f = std::fs::File::open(file)?;
+    let size = f.metadata()?.len();
+    anyhow::ensure!(
+        size <= *budget,
+        "project local assets exceed aggregate size limit"
+    );
+    let mut data = String::new();
+    f.take(ASSET_MAX + 1).read_to_string(&mut data)?;
+    anyhow::ensure!(
+        data.len() as u64 <= *budget,
+        "project local assets exceed aggregate size limit"
+    );
+    *budget -= data.len() as u64;
+    let geo = data.parse::<geojson::GeoJson>()?;
+    Ok(Arc::new(Scene::new(geo)?))
+}
+fn build(base: &Shared, store: &ProjectStore, k: &str, draft: &ProjectDraft) -> Result<Shared> {
+    draft.validate()?;
+    let mut src = HashMap::new();
+    let mut budget = ASSET_MAX;
+    for x in &draft.sources {
+        let (id, source) = match x {
+            ProjectSource::Configured { id, layer_id } => {
+                let idx = *base
+                    .ids
+                    .get(layer_id)
+                    .context("unknown configured layer alias")?;
+                (id, Source::Configured(idx))
+            }
+            ProjectSource::Catalog {
+                id,
+                source_id,
+                table_id,
+            } => {
+                base.catalog.project_binding(source_id, table_id, None)?;
+                (id, Source::Catalog(source_id.clone(), table_id.clone()))
+            }
+            ProjectSource::Asset { id, path } => {
+                (id, Source::Local(local_scene(store, k, path, &mut budget)?))
+            }
+        };
+        src.insert(id.as_str(), source);
+    }
+    let mut layers = Vec::new();
+    fn visit(
+        base: &Shared,
+        src: &HashMap<&str, Source>,
+        nodes: &[ProjectNode],
+        ancestors: &[FilterExpr],
+        out: &mut Vec<Layer>,
+    ) -> Result<()> {
+        for node in nodes {
+            match node {
+                ProjectNode::Group {
+                    filter, children, ..
+                } => {
+                    let mut next = ancestors.to_vec();
+                    if let Some(f) = filter {
+                        next.push(f.clone())
+                    }
+                    visit(base, src, children, &next, out)?;
+                }
+                ProjectNode::Layer {
+                    id,
+                    title,
+                    source_id,
+                    style,
+                    filter,
+                    visible,
+                    opacity,
+                    min_zoom,
+                    max_zoom,
+                } => {
+                    let mut inherited = ancestors.to_vec();
+                    if let Some(f) = filter {
+                        inherited.push(f.clone())
+                    }
+                    let input = src
+                        .get(source_id.as_str())
+                        .context("unknown project source")?;
+                    let (kind, path, dsn, table, geometry_column, catalog_leaf, scene) = match input
+                    {
+                        Source::Configured(i) => {
+                            let l = &base.layers[*i];
+                            let binding = if let Some(mut b) = l.catalog_leaf.clone() {
+                                if let Some(f) = b.filter.take() {
+                                    inherited.insert(0, f)
+                                }
+                                b.filter = combine(inherited)?;
+                                Some(b)
+                            } else {
+                                anyhow::ensure!(
+                                    inherited.is_empty(),
+                                    "filters require a catalog-bound PostGIS source"
+                                );
+                                None
+                            };
+                            // Aliases cannot widen operator configured zoom bounds.
+                            anyhow::ensure!(
+                                *min_zoom >= l.cfg.min_zoom && *max_zoom <= l.cfg.max_zoom,
+                                "configured alias cannot widen source zoom limits"
+                            );
+                            (
+                                l.cfg.kind,
+                                l.cfg.path.clone(),
+                                l.dsn.clone(),
+                                l.cfg.table.clone(),
+                                l.cfg.geometry_column.clone(),
+                                binding,
+                                l.scene.clone(),
+                            )
+                        }
+                        Source::Catalog(s, t) => {
+                            let binding =
+                                base.catalog.project_binding(s, t, combine(inherited)?)?;
+                            let dsn = base.catalog.leaf_dsn(&binding)?;
+                            (
+                                Kind::Postgis,
+                                None,
+                                Some(dsn),
+                                None,
+                                None,
+                                Some(binding),
+                                None,
+                            )
+                        }
+                        Source::Local(scene) => {
+                            anyhow::ensure!(
+                                inherited.is_empty(),
+                                "local GeoJSON filters are not yet supported"
+                            );
+                            (
+                                Kind::Geojson,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                Some(scene.clone()),
+                            )
+                        }
+                    };
+                    out.push(Layer {
+                        cfg: LayerConfig {
+                            id: id.clone(),
+                            title: title.clone(),
+                            kind,
+                            path,
+                            dsn_env: None,
+                            table,
+                            geometry_column,
+                            visible: *visible,
+                            opacity: *opacity,
+                            min_zoom: *min_zoom,
+                            max_zoom: *max_zoom,
+                            style: style.clone(),
+                        },
+                        scene,
+                        dsn,
+                        catalog_leaf,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+    visit(base, &src, &draft.nodes, &[], &mut layers)?;
+    let patterns = match store.optional_pattern_root(k)? {
+        Some(path) => PatternStore::at(&path)?,
+        None => PatternStore::disabled(),
+    };
+    for layer in &layers {
+        let style = &layer.cfg.style;
+        if style.pattern.is_some() || style.point_asset.is_some() {
+            anyhow::ensure!(
+                !matches!(layer.cfg.kind, Kind::Raster | Kind::Hillshade),
+                "image symbols require vector layers"
+            );
+        }
+        if let Some(p) = &style.pattern {
+            patterns
+                .get(&p.asset_id)
+                .context("project pattern asset unavailable")?;
+        }
+        if let Some(p) = &style.point_asset {
+            patterns
+                .get(&p.asset_id)
+                .context("project point asset unavailable")?;
+        }
+    }
+    let ids = layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.cfg.id.clone(), i))
+        .collect();
+    let view = draft
+        .view
+        .as_ref()
+        .map(|v| View {
+            lon: v.lon,
+            lat: v.lat,
+            zoom: v.zoom,
+        })
+        .or(base.view);
+    // Shared device and global admission budgets are intentional. Each snapshot
+    // has its OWN private LRU: equal layer identifiers cannot leak tile bytes.
+    Ok(Arc::new(App {
+        project_slug: Some(k.to_owned()),
+        view,
+        attribution: base.attribution.clone(),
+        layers,
+        catalog: base.catalog.clone(),
+        ids,
+        gpu: base.gpu.clone(),
+        backend: base.backend.clone(),
+        adapter: base.adapter.clone(),
+        software: base.software,
+        permits: base.permits.clone(),
+        wms_permits: base.wms_permits.clone(),
+        export_permits: base.export_permits.clone(),
+        ai: base.ai.clone(),
+        patterns,
+        cache: Mutex::new(LruCache::new(NonZeroUsize::new(64).unwrap())),
+    }))
+}
+impl Projects {
+    async fn get(&self, key: &str) -> ApiResult<Shared> {
+        slug(key)?;
+        if !self.store.enabled() {
+            return Err(unavailable());
+        }
+        let mut cache = self.snapshots.lock().await;
+        if let Some(app) = cache.get(key) {
+            return Ok(app.clone());
+        }
+        let base = self.base.clone();
+        let store = self.store.clone();
+        let k = key.to_owned();
+        let app = tokio::task::spawn_blocking(move || {
+            let draft = store.read_active(&k).map_err(fail)?.ok_or_else(unknown)?;
+            build(&base, &store, &k, &draft).map_err(fail)
+        })
+        .await
+        .map_err(|e| fail(e.into()))??;
+        cache.put(key.to_owned(), app.clone());
+        Ok(app)
+    }
+    async fn activate(
+        &self,
+        key: &str,
+        mut draft: ProjectDraft,
+        create: bool,
+        preset: Option<builtin::Preset>,
+    ) -> ApiResult<Value> {
+        slug(key)?;
+        if !self.store.enabled() {
+            return Err(unavailable());
+        }
+        draft.validate().map_err(bad)?;
+        let mut cache = self.snapshots.lock().await;
+        let base = self.base.clone();
+        let store = self.store.clone();
+        let k = key.to_owned();
+        let (app,value)=tokio::task::spawn_blocking(move|| -> ApiResult<(Shared,Value)> {
+            let existing=store.read_active(&k).map_err(fail)?.is_some();
+            if create&&existing{return Err(ApiError(StatusCode::CONFLICT,"project already exists".into()))}
+            if !create&&!existing{return Err(unknown())}
+            // Validate and build before any persistent mutation. Errors are
+            // sanitized; filesystem/DB secrets must not reach HTTP clients.
+            let mut app=build(&base,&store,&k,&draft).map_err(|e|{
+                tracing::warn!(error=%e,"project activation invalid");
+                bad("invalid active project: check configured aliases, local GeoJSON, project symbol assets, filters and zoom limits")
+            })?;
+            if create && !app.patterns.enabled() {
+                let root=store.prepare_pattern_root(&k).map_err(fail)?;
+                PatternStore::at(&root).map_err(fail)?;
+                app=build(&base,&store,&k,&draft).map_err(fail)?;
+            }
+            if let Some(preset)=preset {
+                // The primitive draft was validated before creating the store.
+                // Only trusted packaged bytes can now enter this local scope.
+                builtin::install(&app.patterns).map_err(fail)?;
+                builtin::apply_draft(preset,&mut draft,&base).map_err(fail)?;
+                app=build(&base,&store,&k,&draft).map_err(fail)?;
+            }
+            store.write_active(&k,&draft).map_err(fail)?;
+            Ok((app,json!({"id":k,"active":draft,"applied":true})))
+        }).await.map_err(|e|fail(e.into()))??;
+        cache.put(key.to_owned(), app);
+        Ok(value)
+    }
+}
+async fn list(State(s): State<Service>) -> ApiResult<Json<Value>> {
+    if !s.store.enabled() {
+        return Ok(Json(json!({"enabled":false,"projects":[]})));
+    }
+    let store = s.store.clone();
+    let items = tokio::task::spawn_blocking(move || store.active_projects())
+        .await
+        .map_err(|e| fail(e.into()))?
+        .map_err(fail)?;
+    Ok(Json(
+        json!({"enabled":true,"projects":items.into_iter().map(|(id,title)|json!({"id":id,"title":title})).collect::<Vec<_>>(),"presets":builtin::available(&s.base)}),
+    ))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Create {
+    title: String,
+    #[serde(default = "yes")]
+    clone_configured: bool,
+    #[serde(default)]
+    preset: Option<builtin::Preset>,
+}
+async fn create(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+    Json(req): Json<Create>,
+) -> ApiResult<Json<Value>> {
+    let draft = if let Some(preset) = req.preset {
+        builtin::project_draft(preset, &s.base, req.title).map_err(bad)?
+    } else if req.clone_configured {
+        config_from_base(&s.base, req.title)
+    } else {
+        ProjectDraft {
+            title: req.title,
+            view: None,
+            sources: vec![],
+            nodes: vec![],
+        }
+    };
+    Ok(Json(s.activate(&k, draft, true, req.preset).await?))
+}
+async fn activate(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+    Json(draft): Json<ProjectDraft>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(s.activate(&k, draft, false, None).await?))
+}
+async fn active(State(s): State<Service>, AxPath(k): AxPath<String>) -> ApiResult<Json<Value>> {
+    slug(&k)?;
+    if !s.store.enabled() {
+        return Err(unavailable());
+    }
+    let store = s.store.clone();
+    let value = tokio::task::spawn_blocking(move || -> ApiResult<Value> {
+        let d = store.read_active(&k).map_err(fail)?.ok_or_else(unknown)?;
+        Ok(json!({"id":k,"active":d,"applied":true}))
+    })
+    .await
+    .map_err(|e| fail(e.into()))??;
+    Ok(Json(value))
+}
+async fn scoped_sources(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+) -> ApiResult<Json<Value>> {
+    let active = active(State(s), AxPath(k)).await?.0;
+    Ok(Json(json!({"sources":active["active"]["sources"]})))
+}
+async fn available_sources(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+) -> ApiResult<Json<Value>> {
+    s.get(&k).await?;
+    let configured = super::layers(State(s.base.clone())).await.0;
+    Ok(Json(
+        json!({"configured":configured,"catalog":s.base.catalog.public_manifest()}),
+    ))
+}
+async fn scoped_metadata(
+    State(s): State<Service>,
+    AxPath((k, sid, tid)): AxPath<(String, String, String)>,
+) -> ApiResult<Json<Value>> {
+    s.get(&k).await?;
+    let m = catalog::project_metadata(&s.base.catalog, &sid, &tid)
+        .await
+        .map_err(|(status, msg)| ApiError(status, msg))?;
+    Ok(Json(m))
+}
+async fn scoped_health(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(super::health(State(s.get(&k).await?)).await)
+}
+async fn scoped_layers(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+) -> ApiResult<Json<Vec<Value>>> {
+    Ok(super::layers(State(s.get(&k).await?)).await)
+}
+async fn scoped_tile(
+    State(s): State<Service>,
+    AxPath((k, id, z, x, y)): AxPath<(String, String, u8, u32, String)>,
+    Query(q): Query<TileQuery>,
+) -> ApiResult<Response> {
+    Ok(no_store(
+        super::tile(State(s.get(&k).await?), AxPath((id, z, x, y)), Query(q)).await?,
+    ))
+}
+async fn scoped_composite(
+    State(s): State<Service>,
+    AxPath((k, z, x, y)): AxPath<(String, u8, u32, String)>,
+    Query(q): Query<composite::CompositeQuery>,
+) -> ApiResult<Response> {
+    Ok(no_store(
+        composite::composite_xyz(State(s.get(&k).await?), AxPath((z, x, y)), Query(q)).await?,
+    ))
+}
+async fn scoped_wms(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
+    Ok(no_store(
+        wms::wms_at(s.get(&k).await?, q, &format!("/api/projects/{k}/wms")).await?,
+    ))
+}
+async fn scoped_caps(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+) -> ApiResult<Json<Value>> {
+    s.get(&k).await?;
+    Ok(export::capabilities().await)
+}
+async fn scoped_export(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+    Json(req): Json<export::ExportRequest>,
+) -> ApiResult<Response> {
+    export::download_json(State(s.get(&k).await?), Json(req)).await
+}
+async fn scoped_export_form(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+    Form(req): Form<export::ExportForm>,
+) -> ApiResult<Response> {
+    export::download_form(State(s.get(&k).await?), Form(req)).await
+}
+async fn scoped_builtin_symbols(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+) -> ApiResult<Json<Value>> {
+    super::builtin_symbols(State(s.get(&k).await?)).await
+}
+async fn scoped_pattern_import(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+    headers: axum::http::HeaderMap,
+    data: axum::body::Bytes,
+) -> ApiResult<Response> {
+    Ok(pattern::import(State(s.get(&k).await?.patterns.clone()), headers, data).await)
+}
+async fn scoped_pattern_preview(
+    State(s): State<Service>,
+    AxPath((k, id)): AxPath<(String, String)>,
+) -> ApiResult<Response> {
+    Ok(no_store(pattern::preview(State(s.get(&k).await?.patterns.clone()), AxPath(id)).await))
+}
+async fn scoped_ai_status(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(ai::status(State(s.get(&k).await?)).await)
+}
+async fn scoped_ai_generate(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ai::GenerateRequest>,
+) -> ApiResult<Json<Value>> {
+    ai::generate(State(s.get(&k).await?), headers, Json(req)).await
+}
+async fn scoped_ai_chat(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ai_chat::ChatRequest>,
+) -> ApiResult<Json<Value>> {
+    ai_chat::chat(State(s.get(&k).await?), headers, Json(req)).await
+}
+pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
+    let s = Arc::new(Projects {
+        store,
+        base,
+        snapshots: AsyncMutex::new(LruCache::new(NonZeroUsize::new(RESIDENT).unwrap())),
+    });
+    Router::new()
+        .route("/api/projects", get(list))
+        .route(
+            "/api/projects/{slug}",
+            get(active)
+                .post(create)
+                .put(activate)
+                .layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route("/api/projects/{slug}/healthz", get(scoped_health))
+        .route("/api/projects/{slug}/sources", get(scoped_sources))
+        .route(
+            "/api/projects/{slug}/available-sources",
+            get(available_sources),
+        )
+        .route(
+            "/api/projects/{slug}/catalog/{sid}/{tid}",
+            get(scoped_metadata),
+        )
+        .route("/api/projects/{slug}/layers", get(scoped_layers))
+        .route(
+            "/api/projects/{slug}/tiles/{id}/{z}/{x}/{y}",
+            get(scoped_tile),
+        )
+        .route("/api/projects/{slug}/wms", get(scoped_wms))
+        .route(
+            "/api/projects/{slug}/builtin-symbols",
+            get(scoped_builtin_symbols),
+        )
+        .route(
+            "/api/projects/{slug}/composite/{z}/{x}/{y}",
+            get(scoped_composite),
+        )
+        .route(
+            "/api/projects/{slug}/patterns",
+            post(scoped_pattern_import).layer(DefaultBodyLimit::max(pattern::MAX_UPLOAD)),
+        )
+        .route(
+            "/api/projects/{slug}/patterns/{id}",
+            get(scoped_pattern_preview),
+        )
+        .route(
+            "/api/projects/{slug}/ai/style/status",
+            get(scoped_ai_status),
+        )
+        .route(
+            "/api/projects/{slug}/ai/style/generate",
+            post(scoped_ai_generate).layer(DefaultBodyLimit::max(ai::REQUEST_BYTES)),
+        )
+        .route(
+            "/api/projects/{slug}/ai/chat",
+            post(scoped_ai_chat).layer(DefaultBodyLimit::max(ai_chat::chat_body_limit())),
+        )
+        .route(
+            "/api/projects/{slug}/exports/xyz/capabilities",
+            get(scoped_caps),
+        )
+        .route(
+            "/api/projects/{slug}/exports/xyz",
+            post(scoped_export).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/api/projects/{slug}/exports/xyz/download",
+            post(scoped_export_form).layer(DefaultBodyLimit::max(96 * 1024)),
+        )
+        .with_state(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Vec<u8>) {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(body.map(|b| Body::from(b.to_string())).unwrap_or_default())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        (
+            res.status(),
+            to_bytes(res.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+    }
+    fn value(bytes: &[u8]) -> Value {
+        serde_json::from_slice(bytes).unwrap()
+    }
+    fn rgba(bytes: &[u8]) -> [u8; 4] {
+        image::load_from_memory(bytes)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(128, 128)
+            .0
+    }
+    fn zip_member<'a>(b: &'a [u8], name: &str) -> &'a [u8] {
+        let mut i = 0;
+        while b.get(i..i + 4) == Some(b"PK\x03\x04".as_slice()) {
+            let size = u32::from_le_bytes(b[i + 18..i + 22].try_into().unwrap()) as usize;
+            let name_len = u16::from_le_bytes(b[i + 26..i + 28].try_into().unwrap()) as usize;
+            let extra = u16::from_le_bytes(b[i + 28..i + 30].try_into().unwrap()) as usize;
+            let start = i + 30 + name_len + extra;
+            let filename = &b[i + 30..i + 30 + name_len];
+            let data = &b[start..start + size];
+            if filename == name.as_bytes() {
+                let crc = u32::from_le_bytes(b[i + 14..i + 18].try_into().unwrap());
+                assert_eq!(crc32fast::hash(data), crc);
+                return data;
+            }
+            i = start + size;
+        }
+        panic!("ZIP member not found: {name}")
+    }
+    fn polygon() -> Value {
+        json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"A"},"geometry":{"type":"Polygon","coordinates":[[[-20,-20],[20,-20],[20,20],[-20,20],[-20,-20]]]}}]})
+    }
+    async fn setup(dir: &TempDir) -> Shared {
+        let d = dir.path();
+        std::fs::write(d.join("data.geojson"), polygon().to_string()).unwrap();
+        std::fs::write(d.join("config.json"),json!({"renderer":"cpu","layers":[{"id":"same","title":"Same","kind":"geojson","path":"data.geojson","style":{"fill":[0.,1.,0.,1.]}}]}).to_string()).unwrap();
+        Arc::new(App::new(&d.join("config.json")).await.unwrap())
+    }
+    fn create_body(title: &str) -> Value {
+        json!({"title":title,"clone_configured":true})
+    }
+    async fn get_active(app: &Router, key: &str) -> Value {
+        value(
+            &call(app, "GET", &format!("/api/projects/{key}"), None)
+                .await
+                .1,
+        )["active"]
+            .clone()
+    }
+    async fn style(app: &Router, key: &str, color: [f32; 4]) {
+        let mut d = get_active(app, key).await;
+        d["nodes"][0]["style"]["fill"] = json!(color);
+        let (st, b) = call(app, "PUT", &format!("/api/projects/{key}"), Some(d)).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    }
+    async fn read_tile(app: &Router, key: &str) -> [u8; 4] {
+        let (st, b) = call(
+            app,
+            "GET",
+            &format!("/api/projects/{key}/tiles/same/0/0/0.png?renderer=cpu"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        rgba(&b)
+    }
+    #[tokio::test]
+    async fn trusted_presets_materialize_scoped_symbols_and_render() {
+        let dir = tempfile::tempdir().unwrap();
+        let template: Value =
+            serde_json::from_str(include_str!("../examples/osm-postgis/config.json")).unwrap();
+        let tile = Tile::new(18, 131072, 131072).unwrap();
+        let [a, b, c, d] = tile.bounds();
+        let point = map_tile_render_gpu::tile::unproject([(a + c) / 2., (b + d) / 2.]);
+        std::fs::write(dir.path().join("poi.geojson"),json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Civil test"},"geometry":{"type":"Point","coordinates":point}}]}).to_string()).unwrap();
+        // Real renderer and project API with the exact Monaco aliases but a
+        // minimal local feature fixture, independent of external PostGIS.
+        let layers:Vec<_>=template["layers"].as_array().unwrap().iter().map(|l|json!({"id":l["id"],"title":l["title"],"kind":"geojson","path":"poi.geojson","min_zoom":l["min_zoom"].as_u64().unwrap_or(0),"max_zoom":l["max_zoom"].as_u64().unwrap_or(22)})).collect();
+        std::fs::write(dir.path().join("preset-base.json"),json!({"renderer":"cpu","view":{"lon":point[0],"lat":point[1],"zoom":18},"layers":layers}).to_string()).unwrap();
+        let base = Arc::new(
+            App::new(&dir.path().join("preset-base.json"))
+                .await
+                .unwrap(),
+        );
+        let root = dir.path().join("projects");
+        let routes = router(ProjectStore::new(Some(root.clone())).unwrap(), base.clone());
+        let list = value(&call(&routes, "GET", "/api/projects", None).await.1);
+        assert_eq!(list["presets"].as_array().unwrap().len(), 4);
+        for (key, preset) in [("ru", "russian-topo"), ("osm", "osm-overview")] {
+            let (st, b) = call(
+                &routes,
+                "POST",
+                &format!("/api/projects/{key}"),
+                Some(json!({"title":key,"preset":preset})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            let data = value(
+                &call(
+                    &routes,
+                    "GET",
+                    &format!("/api/projects/{key}/builtin-symbols"),
+                    None,
+                )
+                .await
+                .1,
+            );
+            assert_eq!(data["symbols"].as_array().unwrap().len(), 56);
+        }
+        assert_eq!(
+            call(
+                &routes,
+                "POST",
+                "/api/projects/plain",
+                Some(create_body("plain"))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert!(value(
+            &call(&routes, "GET", "/api/projects/plain/builtin-symbols", None)
+                .await
+                .1
+        )["symbols"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let all = value(
+            &call(&routes, "GET", "/api/projects/ru/layers", None)
+                .await
+                .1,
+        );
+        let id = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == "poi")
+            .unwrap()["style"]["point_asset"]["asset_id"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            call(
+                &routes,
+                "GET",
+                &format!("/api/projects/plain/patterns/{id}"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let ru = "/api/projects/ru/tiles/poi/18/131072/131072.png?renderer=cpu";
+        let osm = "/api/projects/osm/tiles/poi/18/131072/131072.png?renderer=cpu";
+        let (st, first) = call(&routes, "GET", ru, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, second) = call(&routes, "GET", osm, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_ne!(first, second);
+        assert!(image::load_from_memory(&first)
+            .unwrap()
+            .to_rgba8()
+            .pixels()
+            .any(|p| p[3] > 0));
+        let restarted = router(ProjectStore::new(Some(root)).unwrap(), base);
+        assert_eq!(call(&restarted, "GET", ru, None).await.1, first);
+    }
+    #[tokio::test]
+    async fn normalized_image_symbols_remain_project_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = setup(&dir).await;
+        let root = dir.path().join("projects");
+        let store = ProjectStore::new(Some(root.clone())).unwrap();
+        let routes = router(store.clone(), base.clone());
+        for k in ["one", "two"] {
+            assert_eq!(
+                call(
+                    &routes,
+                    "POST",
+                    &format!("/api/projects/{k}"),
+                    Some(create_body(k))
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+        }
+        let svg=br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="blue"/></svg>"#;
+        let resp = routes
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projects/one/patterns")
+                    .header("content-type", "image/svg+xml")
+                    .body(Body::from(svg.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let meta = value(&bytes);
+        let id = meta["asset_id"].as_str().unwrap();
+        assert_eq!(
+            call(
+                &routes,
+                "GET",
+                &format!("/api/projects/one/patterns/{id}"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &routes,
+                "GET",
+                &format!("/api/projects/two/patterns/{id}"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let mut one = get_active(&routes, "one").await;
+        one["nodes"][0]["style"]["pattern"] =
+            json!({"asset_id":id,"size":8,"gap":0,"angle":0,"opacity":1});
+        let before = call(
+            &routes,
+            "GET",
+            "/api/projects/one/tiles/same/0/0/0.png?renderer=cpu",
+            None,
+        )
+        .await
+        .1;
+        assert_eq!(
+            call(&routes, "PUT", "/api/projects/one", Some(one)).await.0,
+            StatusCode::OK
+        );
+        let after = call(
+            &routes,
+            "GET",
+            "/api/projects/one/tiles/same/0/0/0.png?renderer=cpu",
+            None,
+        )
+        .await;
+        assert_eq!(after.0, StatusCode::OK);
+        assert_ne!(after.1, before);
+        let mut two = get_active(&routes, "two").await;
+        two["nodes"][0]["style"]["pattern"] =
+            json!({"asset_id":id,"size":8,"gap":0,"angle":0,"opacity":1});
+        assert_eq!(
+            call(&routes, "PUT", "/api/projects/two", Some(two)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(root
+            .join("one/.patterns")
+            .join(format!("{id}.png"))
+            .is_file());
+        assert!(!root
+            .join("two/.patterns")
+            .join(format!("{id}.png"))
+            .exists());
+        let restarted = router(ProjectStore::new(Some(root)).unwrap(), base);
+        assert_eq!(
+            call(
+                &restarted,
+                "GET",
+                &format!("/api/projects/one/patterns/{id}"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    #[tokio::test]
+    async fn isolated_active_styles_tiles_wms_zip_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = setup(&dir).await;
+        let root = dir.path().join("projects");
+        let store = ProjectStore::new(Some(root.clone())).unwrap();
+        let routes = router(store.clone(), base.clone())
+            .merge(map_tile_render_gpu::project::active_storage_router(store));
+        for key in ["one", "two"] {
+            assert_eq!(
+                call(
+                    &routes,
+                    "POST",
+                    &format!("/api/projects/{key}"),
+                    Some(create_body(key))
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            call(
+                &routes,
+                "POST",
+                "/api/projects/one",
+                Some(create_body("Duplicate"))
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(read_tile(&routes, "one").await, [0, 255, 0, 255]);
+        style(&routes, "one", [1., 0., 0., 1.]).await;
+        style(&routes, "two", [0., 0., 1., 1.]).await;
+        assert_eq!(read_tile(&routes, "one").await, [255, 0, 0, 255]);
+        assert_eq!(read_tile(&routes, "two").await, [0, 0, 255, 255]);
+        assert_eq!(
+            call(&routes, "GET", "/api/projects/one/sources", None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (st, available) =
+            call(&routes, "GET", "/api/projects/one/available-sources", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let available = value(&available);
+        assert_eq!(available["configured"][0]["id"], "same");
+        assert!(!available.to_string().contains("dsn_env"));
+        assert_eq!(
+            call(
+                &routes,
+                "GET",
+                "/api/projects/one/catalog/unknown/table",
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(
+                &routes,
+                "GET",
+                "/api/projects/missing/available-sources",
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let style_template = json!({"title":"Red","style":{"fill":[1,0,0,1]}});
+        assert_eq!(
+            call(
+                &routes,
+                "PUT",
+                "/api/projects/one/styles/red",
+                Some(style_template)
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&routes, "GET", "/api/projects/two/styles/red", None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&routes, "GET", "/api/projects/missing/assets", None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let mut d = get_active(&routes, "one").await;
+        d["nodes"][0]["style"]["fill"] = json!([0, 1, 0, 1]);
+        assert_eq!(
+            call(&routes, "PUT", "/api/projects/one/draft", Some(d))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(read_tile(&routes, "one").await, [255, 0, 0, 255]);
+        let (st, b) = call(
+            &routes,
+            "GET",
+            "/api/projects/one/wms?SERVICE=WMS&REQUEST=GetCapabilities",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(String::from_utf8(b)
+            .unwrap()
+            .contains("/api/projects/one/wms?"));
+        let wms="/api/projects/one/wms?SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1&SRS=EPSG:3857&BBOX=-20037508.34,-20037508.34,20037508.34,20037508.34&WIDTH=256&HEIGHT=256&LAYERS=same&FORMAT=image/png&STYLES=&TRANSPARENT=TRUE&renderer=cpu";
+        let (st, b) = call(&routes, "GET", wms, None).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(rgba(&b), [255, 0, 0, 255]);
+        let (st,b)=call(&routes,"POST","/api/projects/two/exports/xyz",Some(json!({"zoom":0,"tile_range":{"x_min":0,"x_max":0,"y_min":0,"y_max":0},"layers":[{"id":"same"}],"renderer":"cpu"}))).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(&b[..4], b"PK\x03\x04");
+        assert_eq!(rgba(zip_member(&b, "same/0/0/0.png")), [0, 0, 255, 255]);
+        let manifest = value(zip_member(&b, "manifest.json"));
+        assert_eq!(manifest["project"], "two");
+        assert_eq!(manifest["complete"], true);
+        let tile = base
+            .tile(0, Tile::new(0, 0, 0).unwrap(), None, false)
+            .await
+            .unwrap_or_else(|_| panic!("legacy tile"));
+        assert_eq!(rgba(&tile), [0, 255, 0, 255]);
+        let fresh = router(ProjectStore::new(Some(root)).unwrap(), base);
+        assert_eq!(
+            value(&call(&fresh, "GET", "/api/projects", None).await.1)["projects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(read_tile(&fresh, "one").await, [255, 0, 0, 255]);
+        assert_eq!(read_tile(&fresh, "two").await, [0, 0, 255, 255]);
+        assert_eq!(
+            call(&fresh, "GET", "/api/projects/missing/layers", None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(
+                &fresh,
+                "GET",
+                "/api/projects/one/tiles/other/0/0/0.png",
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let mut rejected = get_active(&fresh, "one").await;
+        rejected["sources"][0]["layer_id"] = json!("not-configured");
+        assert_eq!(
+            call(&fresh, "PUT", "/api/projects/one", Some(rejected))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(read_tile(&fresh, "one").await, [255, 0, 0, 255]);
+    }
+    #[tokio::test]
+    async fn local_asset_scope_rejects_escape_and_unsupported_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = setup(&dir).await;
+        let root = dir.path().join("projects");
+        let store = ProjectStore::new(Some(root.clone())).unwrap();
+        let app = router(store, base);
+        for key in ["a", "b"] {
+            assert_eq!(
+                call(
+                    &app,
+                    "POST",
+                    &format!("/api/projects/{key}"),
+                    Some(json!({"title":key,"clone_configured":false}))
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+        }
+        let data = root.join("a/assets/data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("polygon.geojson"), polygon().to_string()).unwrap();
+        let active = json!({"title":"local","sources":[{"kind":"asset","id":"s","path":"data/polygon.geojson"}],"nodes":[{"kind":"layer","id":"same","title":"local","source_id":"s","style":{"fill":[1,0,0,1]}}]});
+        assert_eq!(
+            call(&app, "PUT", "/api/projects/a", Some(active.clone()))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(read_tile(&app, "a").await, [255, 0, 0, 255]);
+        assert_eq!(
+            call(&app, "PUT", "/api/projects/b", Some(active.clone()))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        // Same relative filename in two projects resolves only the selected
+        // physical asset. A symlink pointing to another project is refused.
+        let other = root.join("b/assets/data");
+        std::fs::create_dir_all(&other).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(data.join("polygon.geojson"), other.join("polygon.geojson"))
+                .unwrap();
+            assert_eq!(
+                call(&app, "PUT", "/api/projects/b", Some(active.clone()))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+            std::fs::remove_file(other.join("polygon.geojson")).unwrap();
+        }
+        let empty = json!({"type":"FeatureCollection","features":[]});
+        std::fs::write(other.join("polygon.geojson"), empty.to_string()).unwrap();
+        assert_eq!(
+            call(&app, "PUT", "/api/projects/b", Some(active.clone()))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(read_tile(&app, "b").await, [0, 0, 0, 0]);
+        assert_eq!(read_tile(&app, "a").await, [255, 0, 0, 255]);
+        let store = ProjectStore::new(Some(root.clone())).unwrap();
+        assert_ne!(
+            store.pattern_root("a").unwrap(),
+            store.pattern_root("b").unwrap()
+        );
+        assert!(store.pattern_root("../a").is_err());
+        #[cfg(unix)]
+        {
+            // The live project's validated PatternStore now creates both directories.
+            // Replace only the empty disposable test directory with the hostile symlink.
+            std::fs::create_dir_all(root.join("a/.patterns")).unwrap();
+            std::fs::remove_dir(root.join("b/.patterns")).unwrap();
+            std::os::unix::fs::symlink(root.join("a/.patterns"), root.join("b/.patterns")).unwrap();
+            assert!(store.pattern_root("b").is_err());
+        }
+        let mut escape = active.clone();
+        escape["sources"][0]["path"] = json!("data/../../../a/assets/data/polygon.geojson");
+        assert_eq!(
+            call(&app, "PUT", "/api/projects/b", Some(escape)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let mut bad = active;
+        bad["nodes"][0]["filter"] = json!({"op":"eq","column":"name","value":"A"});
+        assert_eq!(
+            call(&app, "PUT", "/api/projects/a", Some(bad)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(read_tile(&app, "a").await, [255, 0, 0, 255]);
+    }
+    #[tokio::test]
+    async fn project_catalog_real_readonly_fixture_if_configured() {
+        if std::env::var("MAP_TILE_TEST_POSTGIS_DSN").is_err() {
+            eprintln!("No MAP_TILE_TEST_POSTGIS_DSN: real project PostGIS check skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        std::fs::write(&config,json!({
+            "renderer":"cpu","layers":[],
+            "catalog":{"sources":[{"id":"fixture","title":"Read-only fixture","dsn_env":"MAP_TILE_TEST_POSTGIS_DSN",
+            "tables":[{"id":"places","schema":"map_tile_test","table":"places","geometry_column":"geom"}]}]}
+        }).to_string()).unwrap();
+        let base = Arc::new(App::new(&config).await.unwrap());
+        let root = dir.path().join("projects");
+        let routes = router(ProjectStore::new(Some(root)).unwrap(), base);
+        fn pixel(lon: f64, lat: f64) -> (u32, u32) {
+            let r = lat.to_radians();
+            (
+                ((lon + 180.) / 360. * 256.).round() as u32,
+                (((1. - (r.tan() + 1. / r.cos()).ln() / std::f64::consts::PI) / 2.) * 256.).round()
+                    as u32,
+            )
+        }
+        let a = pixel(37.6, 55.7);
+        let b = pixel(12.4, 41.9);
+        for (slug, group_filter, leaf_filter, color, present, absent) in [
+            (
+                "group-a",
+                json!({"op":"eq","column":"id","value":"A"}),
+                json!({"op":"ne","column":"id","value":"nobody"}),
+                [1, 0, 0, 1],
+                a,
+                b,
+            ),
+            (
+                "leaf-b",
+                json!({"op":"ne","column":"id","value":"nobody"}),
+                json!({"op":"eq","column":"id","value":"B"}),
+                [0, 0, 1, 1],
+                b,
+                a,
+            ),
+        ] {
+            let path = format!("/api/projects/{slug}");
+            assert_eq!(
+                call(
+                    &routes,
+                    "POST",
+                    &path,
+                    Some(json!({"title":slug,"clone_configured":false}))
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+            let d = json!({"title":slug,"sources":[{"kind":"catalog","id":"source","source_id":"fixture","table_id":"places"}],
+                "nodes":[{"kind":"group","id":"g","title":"Filter group","filter":group_filter,"children":[
+                    {"kind":"layer","id":"same","title":"Places","source_id":"source","filter":leaf_filter,
+                    "style":{"point":color,"radius":6}}]}]});
+            assert_eq!(call(&routes, "PUT", &path, Some(d)).await.0, StatusCode::OK);
+            let (st, metadata) = call(
+                &routes,
+                "GET",
+                &format!("{path}/catalog/fixture/places"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert!(value(&metadata)["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "id"));
+            let (st, tile) = call(
+                &routes,
+                "GET",
+                &format!("{path}/tiles/same/0/0/0.png?renderer=cpu"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&tile));
+            let img = image::load_from_memory(&tile).unwrap().to_rgba8();
+            assert!(img.get_pixel(present.0, present.1).0[3] > 0);
+            assert_eq!(img.get_pixel(absent.0, absent.1).0[3], 0);
+        }
+    }
+}

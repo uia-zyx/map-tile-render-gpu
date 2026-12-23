@@ -1,7 +1,7 @@
 //! Opt-in server-owned project drafts and style templates. No execution/reload,
 //! file download, upload, SQL, connection strings or arbitrary filesystem access.
 use crate::{catalog::FilterExpr, geometry::Style};
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path as AxPath, State},
     http::StatusCode,
@@ -114,6 +114,11 @@ pub struct ProjectView {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProjectSource {
+    /// Immutable layer alias declared by the server operator.
+    Configured {
+        id: String,
+        layer_id: String,
+    },
     Asset {
         id: String,
         path: String,
@@ -127,7 +132,7 @@ pub enum ProjectSource {
 impl ProjectSource {
     fn id(&self) -> &str {
         match self {
-            Self::Asset { id, .. } | Self::Catalog { id, .. } => id,
+            Self::Asset { id, .. } | Self::Catalog { id, .. } | Self::Configured { id, .. } => id,
         }
     }
 }
@@ -215,9 +220,9 @@ fn asset_ref(s: &str) -> Result<()> {
     Ok(())
 }
 impl ProjectDraft {
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         title(&self.title)?;
-        ensure!(self.sources.len() <= 64, "too many sources");
+        ensure!(self.sources.len() <= MAX_NODES, "too many sources");
         if let Some(v) = &self.view {
             ensure!(
                 v.lon.is_finite()
@@ -239,6 +244,9 @@ impl ProjectDraft {
                         path.starts_with("data/") || path.starts_with("images/"),
                         "config is metadata only, not a layer source"
                     );
+                }
+                ProjectSource::Configured { layer_id, .. } => {
+                    id(layer_id)?;
                 }
                 ProjectSource::Catalog {
                     source_id,
@@ -384,6 +392,90 @@ impl ProjectStore {
         }
         checked_dir(self.root()?, &p)?;
         Ok(Some(p))
+    }
+
+    /// Resolve only an operator-installed regular asset within this project.
+    /// No client-provided absolute paths or symlinks are accepted.
+    pub fn resolve_asset(&self, key: &str, path: &str) -> Result<PathBuf> {
+        asset_ref(path)?;
+        let project = self.project(key, false)?.context("missing project")?;
+        let root = self.root()?;
+        let mut p = project.join("assets");
+        checked_dir(root, &p)?;
+        let parts: Vec<_> = path.split('/').collect();
+        for part in &parts[..parts.len() - 1] {
+            p.push(part);
+            checked_dir(root, &p)?;
+        }
+        p.push(parts.last().unwrap());
+        checked_file(root, &p)?;
+        Ok(p)
+    }
+    /// Private namespace for project pattern assets. Callers must select an
+    /// existing validated project; this never resolves user-controlled paths.
+    pub fn pattern_root(&self, key: &str) -> Result<PathBuf> {
+        self.optional_pattern_root(key)?.context("missing project")
+    }
+    pub fn optional_pattern_root(&self, key: &str) -> Result<Option<PathBuf>> {
+        let Some(project) = self.project(key, false)? else {
+            return Ok(None);
+        };
+        let path = project.join(".patterns");
+        if exists(&path)? {
+            checked_dir(self.root()?, &path)?;
+        }
+        Ok(Some(path))
+    }
+    // Only called after a new active document has passed validation; creating
+    // this dedicated directory cannot make an invalid document active.
+    pub fn prepare_pattern_root(&self, key: &str) -> Result<PathBuf> {
+        let _guard = self
+            .inner
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("project writer poisoned"))?;
+        self.project(key, true)?.context("missing project")?;
+        self.pattern_root(key)
+    }
+    pub fn read_active(&self, key: &str) -> Result<Option<ProjectDraft>> {
+        let Some(p) = self.project(key, false)? else {
+            return Ok(None);
+        };
+        let p = p.join("active.json");
+        if !exists(&p)? {
+            return Ok(None);
+        }
+        let draft: ProjectDraft = read_json(self.root()?, &p)?;
+        draft.validate()?;
+        Ok(Some(draft))
+    }
+    pub fn active_projects(&self) -> Result<Vec<(String, String)>> {
+        let mut out = vec![];
+        for key in list_dirs(self.root()?, MAX_PROJECTS)? {
+            if let Some(active) = self.read_active(&key)? {
+                out.push((key, active.title));
+            }
+        }
+        Ok(out)
+    }
+    /// Store only configurations already fully validated by the live runtime.
+    /// Existing draft.json remains a separate, non-executable editing surface.
+    pub fn write_active(&self, key: &str, draft: &ProjectDraft) -> Result<()> {
+        draft.validate()?;
+        let _lock = self
+            .inner
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage lock poisoned"))?;
+        let assets = draft
+            .sources
+            .iter()
+            .any(|s| matches!(s, ProjectSource::Asset { .. }));
+        let p = self
+            .project(key, !assets)?
+            .context("missing project assets")?;
+        self.validate_assets(&p, draft)?;
+        write_json(self.root()?, &p.join("active.json"), draft)
     }
     fn validate_assets(&self, project: &Path, draft: &ProjectDraft) -> Result<()> {
         for src in &draft.sources {
@@ -748,6 +840,78 @@ async fn list_assets(State(s): State<ProjectStore>, AxPath(key): AxPath<String>)
         Ok(json!({"assets":assets(s.root().map_err(failed)?,&p).map_err(failed)?}))
     })
     .await
+}
+
+// Scoped aliases keep files and templates under the same active project ID.
+// Existing draft-only API remains unchanged for legacy editors.
+async fn require_active(s: &ProjectStore, key: &str) -> std::result::Result<(), ApiError> {
+    project_id(key).map_err(|_| invalid())?;
+    let key = key.to_owned();
+    let _ = blocking(s.clone(), move |s| {
+        s.read_active(&key).map_err(failed)?.ok_or_else(missing)?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+async fn scoped_list_assets(
+    State(s): State<ProjectStore>,
+    AxPath(key): AxPath<String>,
+) -> Reply<Value> {
+    require_active(&s, &key).await?;
+    list_assets(State(s), AxPath(key)).await
+}
+async fn scoped_list_styles(
+    State(s): State<ProjectStore>,
+    AxPath(key): AxPath<String>,
+) -> Reply<Value> {
+    require_active(&s, &key).await?;
+    list_styles(State(s), AxPath(key)).await
+}
+async fn scoped_get_style(
+    State(s): State<ProjectStore>,
+    AxPath((key, name)): AxPath<(String, String)>,
+) -> Reply<Value> {
+    require_active(&s, &key).await?;
+    get_style(State(s), AxPath((key, name))).await
+}
+async fn scoped_save_style(
+    State(s): State<ProjectStore>,
+    AxPath((key, name)): AxPath<(String, String)>,
+    Json(value): Json<StyleTemplate>,
+) -> Reply<Value> {
+    require_active(&s, &key).await?;
+    save_style(State(s), AxPath((key, name)), Json(value)).await
+}
+async fn scoped_get_draft(
+    State(s): State<ProjectStore>,
+    AxPath(key): AxPath<String>,
+) -> Reply<Value> {
+    require_active(&s, &key).await?;
+    get_project(State(s), AxPath(key)).await
+}
+async fn scoped_save_draft(
+    State(s): State<ProjectStore>,
+    AxPath(key): AxPath<String>,
+    Json(value): Json<ProjectDraft>,
+) -> Reply<Value> {
+    require_active(&s, &key).await?;
+    save_draft(State(s), AxPath(key), Json(value)).await
+}
+pub fn active_storage_router(store: ProjectStore) -> Router {
+    Router::new()
+        .route("/api/projects/{id}/assets", get(scoped_list_assets))
+        .route("/api/projects/{id}/styles", get(scoped_list_styles))
+        .route(
+            "/api/projects/{id}/styles/{name}",
+            get(scoped_get_style).put(scoped_save_style),
+        )
+        .route(
+            "/api/projects/{id}/draft",
+            get(scoped_get_draft).put(scoped_save_draft),
+        )
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .with_state(store)
 }
 pub fn router(store: ProjectStore) -> Router {
     Router::new()

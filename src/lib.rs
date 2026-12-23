@@ -1,3 +1,6 @@
+pub mod aggregation;
+pub mod declutter;
+pub mod generalization;
 pub mod geometry;
 pub mod gpu;
 pub mod sources;
@@ -5,4 +8,8 @@ pub mod tile;
 
 pub mod catalog;
 pub mod labels;
+pub mod marker;
 pub mod project;
+pub mod shared_overlay;
+
+pub mod pattern;

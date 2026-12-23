@@ -1,6 +1,7 @@
 //! Bounded streaming XYZ export. Each ZIP member is one real PNG rendered by
 //! App::tile; individual layers retain their configured/override styles.
-use super::{bad, ApiError, ApiResult, Kind, Shared};
+//! Optional shared mode archives just the composited PNG, never independent layers.
+use super::{bad, composite, fail, png, ApiError, ApiResult, Kind, Shared};
 use axum::{
     body::{Body, Bytes},
     extract::{Form, State},
@@ -103,6 +104,22 @@ pub struct ExportRequest {
     layers: Vec<LayerRequest>,
     #[serde(default)]
     renderer: Option<String>,
+    #[serde(default)]
+    shared_declutter: Option<SharedExport>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SharedExport {
+    buffer: f64,
+    priorities: Option<Vec<i32>>,
+}
+impl Default for SharedExport {
+    fn default() -> Self {
+        Self {
+            buffer: 4.,
+            priorities: None,
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,6 +134,7 @@ struct Plan {
     layers: Vec<(usize, LayerRequest)>,
     gpu: bool,
     expected: u64,
+    shared: Option<composite::SharedOptions>,
 }
 fn plan(app: &Shared, req: ExportRequest) -> ApiResult<Plan> {
     let count = req.tile_range.validate(req.zoom)?;
@@ -130,14 +148,29 @@ fn plan(app: &Shared, req: ExportRequest) -> ApiResult<Plan> {
     if req.layers.is_empty() || req.layers.len() > MAX_LAYERS {
         return Err(bad("export requires 1..16 configured layers"));
     }
-    let expected = count
+    let work_expected = count
         .checked_mul(req.layers.len() as u64)
         .ok_or_else(|| bad("tile count overflow"))?;
-    if expected > MAX_TILES {
+    if work_expected > MAX_TILES {
         return Err(bad(format!(
             "export exceeds {MAX_TILES} layer-tiles; split the region or reduce zoom"
         )));
     }
+    let shared = if let Some(opt) = req.shared_declutter {
+        let priorities = opt
+            .priorities
+            .map(|v| v.iter().map(i32::to_string).collect::<Vec<_>>().join(","));
+        Some(
+            composite::SharedOptions::parse(
+                req.layers.len(),
+                Some(&opt.buffer.to_string()),
+                priorities.as_deref(),
+            )
+            .map_err(bad)?,
+        )
+    } else {
+        None
+    };
     let mut ids = HashSet::new();
     let mut layers = Vec::new();
     for layer in req.layers {
@@ -155,7 +188,7 @@ fn plan(app: &Shared, req: ExportRequest) -> ApiResult<Plan> {
         }
         let idx = *app.ids.get(&layer.id).ok_or_else(|| bad("unknown layer"))?;
         let cfg = &app.layers[idx].cfg;
-        if req.zoom < cfg.min_zoom || req.zoom > cfg.max_zoom {
+        if shared.is_none() && (req.zoom < cfg.min_zoom || req.zoom > cfg.max_zoom) {
             return Err(bad("layer unavailable at requested zoom"));
         }
         if layer
@@ -163,6 +196,11 @@ fn plan(app: &Shared, req: ExportRequest) -> ApiResult<Plan> {
             .is_some_and(|v| !v.is_finite() || !(0. ..=1.).contains(&v))
         {
             return Err(bad("layer opacity must be 0..1"));
+        }
+        if shared.is_some() && (layer.style.is_some() || layer.opacity.is_some()) {
+            return Err(bad(
+                "shared export uses configured styles and opacity; remove per-layer overrides",
+            ));
         }
         if let Some(style) = &layer.style {
             if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) {
@@ -178,7 +216,12 @@ fn plan(app: &Shared, req: ExportRequest) -> ApiResult<Plan> {
         bbox: req.bbox,
         layers,
         gpu: app.use_gpu(req.renderer.as_deref())?,
-        expected,
+        expected: if shared.is_some() {
+            count
+        } else {
+            work_expected
+        },
+        shared,
     })
 }
 
@@ -190,7 +233,8 @@ pub async fn capabilities() -> Json<Value> {
         "max_bytes":MAX_BYTES,
         "max_seconds":MAX_SECONDS,
         "max_concurrent":1,
-        "partial_manifest":true
+        "partial_manifest":true,
+        "shared_composite":true
     }))
 }
 pub async fn download_json(
@@ -223,6 +267,11 @@ fn download(app: Shared, req: ExportRequest) -> ApiResult<Response<Body>> {
         })?;
     let (tx, rx) = mpsc::channel::<Bytes>(2);
     let z = plan.zoom;
+    let prefix = if plan.shared.is_some() {
+        "xyz-composite"
+    } else {
+        "xyz"
+    };
     tokio::spawn(async move {
         let _permit = permit;
         run_export(app, plan, tx).await;
@@ -236,7 +285,7 @@ fn download(app: Shared, req: ExportRequest) -> ApiResult<Response<Body>> {
         .header(header::CONTENT_TYPE, "application/zip")
         .header(
             header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"xyz-z{z}.zip\""),
+            format!("attachment; filename=\"{prefix}-z{z}.zip\""),
         )
         .header(header::CACHE_CONTROL, "no-store")
         .header("X-Export-Manifest", "manifest.json")
@@ -375,6 +424,34 @@ async fn render(
     Render::Failed("renderer busy".into())
 }
 
+async fn render_composite(
+    app: &Shared,
+    tile: Tile,
+    ids: &[String],
+    opt: &composite::SharedOptions,
+    gpu: bool,
+    tx: &Sender<Bytes>,
+    deadline: Instant,
+) -> Render {
+    // Composite work uses the same bounded admission as shared XYZ/WMS.
+    let result = tokio::select! {
+        biased;
+        _ = tx.closed() => return Render::Disconnected,
+        value = timeout_at(deadline, async {
+            let _slot = app.wms_permits.clone().acquire_owned().await
+                .map_err(|_| bad("shared renderer closed"))?;
+            let img = composite::shared_tile(app, tile, ids, opt, gpu).await?;
+            tokio::task::spawn_blocking(move || png(img.as_raw()).map(std::sync::Arc::new))
+                .await.map_err(|e| fail(e.into()))?.map_err(fail)
+        }) => value,
+    };
+    match result {
+        Err(_) => Render::Deadline,
+        Ok(Ok(data)) => Render::Data(data),
+        Ok(Err(err)) => Render::Failed(err.1),
+    }
+}
+
 async fn run_export(app: Shared, plan: Plan, tx: Sender<Bytes>) {
     let deadline = Instant::now() + Duration::from_secs(MAX_SECONDS);
     let mut zip = Zip::default();
@@ -382,7 +459,13 @@ async fn run_export(app: Shared, plan: Plan, tx: Sender<Bytes>) {
     let mut failed = 0u64;
     let mut failures = Vec::new();
     let mut stop: Option<&str> = None;
-    'layers: for (idx, layer) in &plan.layers {
+    let shared_ids: Vec<String> = plan.layers.iter().map(|(_, l)| l.id.clone()).collect();
+    let targets: Vec<Option<&(usize, LayerRequest)>> = if plan.shared.is_some() {
+        vec![None]
+    } else {
+        plan.layers.iter().map(Some).collect()
+    };
+    'layers: for target in targets {
         for x in plan.range.x_min..=plan.range.x_max {
             for y in plan.range.y_min..=plan.range.y_max {
                 if Instant::now() >= deadline {
@@ -390,18 +473,32 @@ async fn run_export(app: Shared, plan: Plan, tx: Sender<Bytes>) {
                     break 'layers;
                 }
                 let tile = Tile::new(plan.zoom, x, y).expect("validated tile");
-                let path = format!("{}/{}/{}/{}.png", layer.id, plan.zoom, x, y);
-                match render(
-                    &app,
-                    *idx,
-                    tile,
-                    layer.style.clone(),
-                    plan.gpu,
-                    &tx,
-                    deadline,
-                )
-                .await
-                {
+                let part = target.map_or("composite", |(_, layer)| layer.id.as_str());
+                let path = format!("{}/{}/{}/{}.png", part, plan.zoom, x, y);
+                let result = if let Some((idx, layer)) = target {
+                    render(
+                        &app,
+                        *idx,
+                        tile,
+                        layer.style.clone(),
+                        plan.gpu,
+                        &tx,
+                        deadline,
+                    )
+                    .await
+                } else {
+                    render_composite(
+                        &app,
+                        tile,
+                        &shared_ids,
+                        plan.shared.as_ref().expect("validated shared plan"),
+                        plan.gpu,
+                        &tx,
+                        deadline,
+                    )
+                    .await
+                };
+                match result {
                     Render::Disconnected => return,
                     Render::Deadline => {
                         stop = Some("duration_limit");
@@ -453,8 +550,9 @@ async fn run_export(app: Shared, plan: Plan, tx: Sender<Bytes>) {
             })
         })
         .collect();
-    let manifest = json!({
-        "format": "xyz-tile-archive-v1",
+    let mut manifest = json!({
+        "format": if plan.shared.is_some() { "xyz-composite-archive-v1" } else { "xyz-tile-archive-v1" },
+        "project": app.project_slug,
         "attribution": app.attribution,
         "crs": "EPSG:3857",
         "zoom": plan.zoom,
@@ -472,9 +570,13 @@ async fn run_export(app: Shared, plan: Plan, tx: Sender<Bytes>) {
         "stop_reason": stop.or(if failed > 0 { Some("render_errors") } else { None }),
         "failure_details": failures,
         "failure_details_truncated": failed as usize > MAX_FAILURE_DETAILS,
-        "tile_path": "{layer}/{z}/{x}/{y}.png",
-        "layer_opacity": "metadata only; archive contains individual uncomposited PNG tiles"
+        "tile_path": if plan.shared.is_some() { "composite/{z}/{x}/{y}.png" } else { "{layer}/{z}/{x}/{y}.png" },
+        "layer_opacity": if plan.shared.is_some() { "composited configured opacity" } else { "metadata only; archive contains individual uncomposited PNG tiles" },
+        "shared_declutter": plan.shared.as_ref().map(|v| json!({"buffer":v.buffer,"priorities":v.priorities}))
     });
+    if plan.shared.is_none() {
+        manifest.as_object_mut().unwrap().remove("shared_declutter");
+    }
     let data = serde_json::to_vec_pretty(&manifest).expect("serializable manifest");
     let (entry, bytes) = zip.member("manifest.json".into(), &data);
     // A small grace period closes a well-formed partial ZIP after the render

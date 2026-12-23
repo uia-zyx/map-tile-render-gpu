@@ -1,0 +1,15 @@
+# Scale-dependent cartographic generalization
+
+Each vector leaf (including a PostGIS catalog leaf under a group/filter) can include `generalization` in its `style`. Existing `generalize: false` disables all rules. Existing styles without an object retain the default subpixel line simplification, and tiny building aggregation through z13. `generalization` is optional, validated; when present every rule only applies on integer XYZ zoom `0..=max_zoom`. The original dataset and geometry metadata are unchanged.
+
+```json
+{"generalize":true,"generalization":{"max_zoom":13,"line_tolerance_px":0.75,"min_polygon_bbox_px2":1,"min_line_extent_px":1,"point_cell_px":8,"polygon_tolerance_px":0,"aggregate_buildings":true}}
+```
+
+- Lines: whole-feature iterative Douglas–Peucker, error threshold in projected XYZ pixels, deterministic per-feature work cap (32 checks per input point, at most 1M); exact original fallback on budget exhaustion. Casing follows the same reduced path; dashed paths remain exact to preserve phase. The endpoint positions remain unchanged; shared intermediate network junctions are not guaranteed. To retain such geometry set tolerance zero.
+- Small lines/polygons: optionally suppress by bounding-box diagonal (0–16 px) and area (0–64 px²), also suppress their labels. These are projected screen extents, **not** geographic area/length; zero disables. Keep coverage layers (water bodies, continuous land cover or borders) at zero thresholds when uninterrupted coverage is needed.
+- Points: `point_cell_px=0` disables selection; 2–32 px selects one existing point deterministically per globally anchored square, with expanded source halo for neighboring tiles. The stable coordinate hash determines the retained representative, not thematic importance. Active labels disable point thinning, so detached labels are avoided. Original feature counts unchanged.
+- Tiny building rectangles: existing 4 px world-grid grouping, individual extent <=2.5 px, resulting extent <=5 px, at least two footprints; `building` flag or when absent `kind: building` (as in the Monaco PBF importer). Explicit `building: false/no` wins. Polygon holes are never grouped. Not a geographic union; minor gaps/area differences are deliberate at small scale. Disable for cadastral or coverage layers.
+- Standalone polygon approximation: `polygon_tolerance_px` default 0 (max 2), explicit opt-in only for isolated, hole-free rings with <=256 vertices. Reject non-simple input/output, collapse, orientation change, >10% area delta; exact fallback for all holes, large/invalid rings, hatch/dash/casing styles. Never enable on contiguous polygons: this does **not** implement shared-arc topology simplification. Original polygon anchor stays for labels.
+
+Shared XYZ / WMS / ZIP mesh path, no new SQL, no mutation, no dependency additions. The renderer receives full geometry for PostGIS; SQL only uses the bounded bbox query and supplementary halo. Advanced grouping/merging is not an edit operation; vector export, polygon union, road-network-aware topology and dynamic thematic priorities are future work.

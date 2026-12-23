@@ -1,5 +1,5 @@
 //! Deterministic, bounded world-pixel label placement and CPU RGBA compositing.
-//! The fixed DejaVu Sans font comes from the fonts-dejavu-core system package.
+//! Allowlisted system font faces are loaded once, never from user-supplied paths.
 //! Geometry still follows the selected GPU or CPU pipeline.
 use anyhow::{bail, Context, Result};
 use fontdue::{Font, FontSettings};
@@ -19,7 +19,6 @@ const MAX_WIDTH: i32 = 384;
 const MAX_HEIGHT: i32 = 64;
 pub(crate) const MAX_CANDIDATES: usize = 8192;
 const MAX_COLLISION_CHECKS: usize = 2_000_000;
-const FONT_PATH: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 const MAX_FONT_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -32,10 +31,61 @@ pub enum Placement {
     Polygon,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontFamily {
+    #[default]
+    #[serde(rename = "dejavu_sans")]
+    DejaVuSans,
+    #[serde(rename = "dejavu_serif")]
+    DejaVuSerif,
+    LiberationSans,
+    LiberationSerif,
+    NotoSans,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontWeight {
+    #[default]
+    Regular,
+    Bold,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontSlant {
+    #[default]
+    Normal,
+    Italic,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FontFace {
+    pub font_family: FontFamily,
+    pub font_weight: FontWeight,
+    pub font_slant: FontSlant,
+}
+const FAMILIES: [FontFamily; 5] = [
+    FontFamily::DejaVuSans,
+    FontFamily::DejaVuSerif,
+    FontFamily::LiberationSans,
+    FontFamily::LiberationSerif,
+    FontFamily::NotoSans,
+];
+const WEIGHTS: [FontWeight; 2] = [FontWeight::Regular, FontWeight::Bold];
+const SLANTS: [FontSlant; 2] = [FontSlant::Normal, FontSlant::Italic];
+fn default_value<T: Default + PartialEq>(value: &T) -> bool {
+    value == &T::default()
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LabelStyle {
     pub field: String,
+    #[serde(skip_serializing_if = "default_value")]
+    pub font_family: FontFamily,
+    #[serde(skip_serializing_if = "default_value")]
+    pub font_weight: FontWeight,
+    #[serde(skip_serializing_if = "default_value")]
+    pub font_slant: FontSlant,
     pub size: f32,
     pub color: [f32; 4],
     pub halo: [f32; 4],
@@ -53,6 +103,9 @@ impl Default for LabelStyle {
     fn default() -> Self {
         Self {
             field: "name".into(),
+            font_family: FontFamily::default(),
+            font_weight: FontWeight::default(),
+            font_slant: FontSlant::default(),
             size: 14.,
             color: [0.12, 0.16, 0.18, 1.],
             halo: [1., 1., 1., 0.95],
@@ -89,7 +142,15 @@ impl LabelStyle {
         {
             bail!("invalid label style (field, size 8..32, halo 0..3, repeat 0 or 96..1024, valid colors/zoom)");
         }
+        font(self.face())?;
         Ok(())
+    }
+    fn face(&self) -> FontFace {
+        FontFace {
+            font_family: self.font_family,
+            font_weight: self.font_weight,
+            font_slant: self.font_slant,
+        }
     }
     pub fn active(&self, z: u8) -> bool {
         (self.min_zoom..=self.max_zoom).contains(&z) && self.color[3] > 0.
@@ -107,27 +168,121 @@ impl LabelStyle {
         (text.chars().count() <= MAX_TEXT_CHARS).then_some(text)
     }
 }
-fn font() -> Result<&'static Font> {
-    static FONT: OnceLock<std::result::Result<Font, String>> = OnceLock::new();
-    FONT.get_or_init(|| {
-        let read = || -> Result<Font> {
-            use std::io::Read;
-            let file = std::fs::File::open(FONT_PATH)
-                .context("label font missing; install fonts-dejavu-core")?;
-            if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_FONT_BYTES {
-                bail!("invalid label font file");
-            }
-            let mut data = Vec::new();
-            file.take(MAX_FONT_BYTES + 1).read_to_end(&mut data)?;
-            if data.len() as u64 > MAX_FONT_BYTES {
-                bail!("font exceeds size budget");
-            }
-            Font::from_bytes(data, FontSettings::default()).map_err(anyhow::Error::msg)
-        };
-        read().map_err(|e| e.to_string())
+// Finite caches: at most 5*4 allowlisted faces. Outline parsing is only
+// necessary for the faces a map actually uses, not to advertise the catalog.
+type FontSlot = OnceLock<std::result::Result<Font, String>>;
+static FONTS: OnceLock<[FontSlot; 20]> = OnceLock::new();
+static FONT_CATALOG: OnceLock<Vec<FontFace>> = OnceLock::new();
+fn font_index(face: FontFace) -> usize {
+    face.font_family as usize * 4 + face.font_weight as usize * 2 + face.font_slant as usize
+}
+fn font_slot(face: FontFace) -> &'static FontSlot {
+    &FONTS.get_or_init(|| std::array::from_fn(|_| OnceLock::new()))[font_index(face)]
+}
+fn font_data(face: FontFace) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let (dirs, stem, suffixes): (&[&str], &str, [&str; 4]) = match face.font_family {
+        FontFamily::DejaVuSans => (
+            &["dejavu"],
+            "DejaVuSans",
+            ["", "-Oblique", "-Bold", "-BoldOblique"],
+        ),
+        FontFamily::DejaVuSerif => (
+            &["dejavu"],
+            "DejaVuSerif",
+            ["", "-Italic", "-Bold", "-BoldItalic"],
+        ),
+        FontFamily::LiberationSans => (
+            &["liberation2", "liberation"],
+            "LiberationSans",
+            ["-Regular", "-Italic", "-Bold", "-BoldItalic"],
+        ),
+        FontFamily::LiberationSerif => (
+            &["liberation2", "liberation"],
+            "LiberationSerif",
+            ["-Regular", "-Italic", "-Bold", "-BoldItalic"],
+        ),
+        FontFamily::NotoSans => (
+            &["noto"],
+            "NotoSans",
+            ["-Regular", "-Italic", "-Bold", "-BoldItalic"],
+        ),
+    };
+    let suffix = suffixes[face.font_weight as usize * 2 + face.font_slant as usize];
+    let file = dirs.iter().find_map(|dir|std::fs::File::open(format!("/usr/share/fonts/truetype/{dir}/{stem}{suffix}.ttf")).ok())
+        .with_context(||format!("requested font {face:?} unavailable; install the corresponding licensed system package"))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_FONT_BYTES {
+        bail!("invalid label font file");
+    }
+    let mut data = Vec::new();
+    file.take(MAX_FONT_BYTES + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_FONT_BYTES {
+        bail!("font exceeds size budget");
+    }
+    Ok(data)
+}
+fn font(face: FontFace) -> Result<&'static Font> {
+    font_slot(face)
+        .get_or_init(|| {
+            let read = || -> Result<Font> {
+                let loaded = Font::from_bytes(font_data(face)?, FontSettings::default())
+                    .map_err(anyhow::Error::msg)?;
+                if ('А'..='я')
+                    .chain(['Ё', 'ё'])
+                    .any(|ch| loaded.lookup_glyph_index(ch) == 0)
+                {
+                    bail!("font lacks required Cyrillic glyphs");
+                }
+                Ok(loaded)
+            };
+            read().map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+fn catalog_face(face: FontFace) -> bool {
+    let Ok(data) = font_data(face) else {
+        return false;
+    };
+    let Ok(parsed) = ttf_parser::Face::parse(&data, 0) else {
+        return false;
+    };
+    // Cheap cmap/outline-presence probe; fontdue still validates and prepares
+    // complete glyph outlines if a face is applied. No missing-face fallback.
+    ('А'..='я').chain(['Ё', 'ё']).all(|ch| {
+        parsed
+            .glyph_index(ch)
+            .is_some_and(|id| id.0 != 0 && parsed.glyph_bounding_box(id).is_some())
     })
-    .as_ref()
-    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+/// Installed allowlisted faces with structurally parseable metadata and basic
+/// Cyrillic coverage, without eagerly preparing every glyph in fontdue.
+/// If a later full parse fails, omit that face too; validation remains strict.
+pub fn available_fonts() -> Vec<FontFace> {
+    FONT_CATALOG
+        .get_or_init(|| {
+            let mut result = Vec::new();
+            for font_family in FAMILIES {
+                for font_weight in WEIGHTS {
+                    for font_slant in SLANTS {
+                        let face = FontFace {
+                            font_family,
+                            font_weight,
+                            font_slant,
+                        };
+                        if catalog_face(face) {
+                            result.push(face);
+                        }
+                    }
+                }
+            }
+            result
+        })
+        .iter()
+        .copied()
+        .filter(|face| !font_slot(*face).get().is_some_and(|r| r.is_err()))
+        .collect()
 }
 
 /// One global XYZ pixel grid, independent of which tile was requested.
@@ -165,8 +320,9 @@ pub(crate) struct TextLayout {
     pub height: i32,
 }
 impl TextLayout {
-    pub(crate) fn new(text: &str, size: f32, halo: f32) -> Result<Option<Self>> {
-        let font = font()?;
+    pub(crate) fn new(text: &str, s: &LabelStyle) -> Result<Option<Self>> {
+        let font = font(s.face())?;
+        let (size, halo) = (s.size, s.halo_width);
         let mut pen = 0f32;
         let mut previous = None;
         let mut glyphs = Vec::new();
@@ -220,7 +376,7 @@ impl TextLayout {
         }))
     }
     fn masks(&self, s: &LabelStyle) -> Result<(Vec<u8>, Vec<u8>)> {
-        let font = font()?;
+        let font = font(s.face())?;
         let w = self.width as usize;
         let h = self.height as usize;
         let mut text = vec![0u8; w * h];
@@ -267,6 +423,7 @@ pub(crate) struct Candidate {
     pub text: String,
     pub priority: f64,
     pub key: u64,
+    pub owner: Option<usize>,
     pub layout: std::sync::Arc<TextLayout>,
     pub bounds: AABB<[f64; 2]>,
 }
@@ -290,6 +447,7 @@ impl Candidate {
             text,
             priority,
             key,
+            owner: None,
             layout,
             bounds: AABB::from_corners(
                 [anchor[0] - width, anchor[1] - height],
@@ -322,8 +480,20 @@ impl RTreeObject for Entry {
     }
 }
 pub(crate) fn paint_candidates(
+    candidates: Vec<Candidate>,
+    s: &LabelStyle,
+    origin: [f64; 2],
+    width: usize,
+    height: usize,
+    rgba: &mut [u8],
+) -> Result<usize> {
+    paint_candidates_with_buffer(candidates, s, 0., origin, width, height, rgba)
+}
+
+pub(crate) fn paint_candidates_with_buffer(
     mut candidates: Vec<Candidate>,
     s: &LabelStyle,
+    buffer: f64,
     origin: [f64; 2],
     width: usize,
     height: usize,
@@ -343,7 +513,7 @@ pub(crate) fn paint_candidates(
             .enumerate()
             .map(|(index, c)| Entry {
                 index,
-                bounds: c.bounds,
+                bounds: crate::declutter::expanded(c.bounds, buffer / 2.),
             })
             .collect(),
     );
@@ -356,14 +526,18 @@ pub(crate) fn paint_candidates(
     // Only need glyph masks for winning, visible labels. Reuse repeated
     // names within this tile, no permanent unbounded string/bitmap cache.
     let mut masks = BTreeMap::<String, (Vec<u8>, Vec<u8>)>::new();
+    use rstar::Envelope;
     for entry in tree.locate_in_envelope_intersecting(&view) {
         let c = &candidates[entry.index];
+        if !c.bounds.intersects(&view) {
+            continue;
+        }
         // Strict local-max collision rule: any higher-ranked intersecting
         // candidate suppresses this one, even if it is itself suppressed.
         // This is conservative but has no unbounded greedy dependency chain.
         // Adjacent tiles with the padded query make exactly the same decision.
         let mut blocked = false;
-        for other in tree.locate_in_envelope_intersecting(&c.bounds) {
+        for other in tree.locate_in_envelope_intersecting(&entry.bounds) {
             checks += 1;
             if checks > MAX_COLLISION_CHECKS {
                 bail!("label collision budget exceeded");
@@ -453,8 +627,106 @@ fn blend(dst: &mut [u8], color: [f32; 4], coverage: f32) {
 mod tests {
     use super::*;
     #[test]
+    fn installed_faces_are_real_distinct_and_cyrillic() {
+        let faces = available_fonts();
+        assert!(faces.contains(&FontFace::default()));
+        let regular = font(FontFace::default()).unwrap().rasterize('Ж', 25.);
+        let mut distinct = 0;
+        for face in faces {
+            let f = font(face).unwrap();
+            assert!(('А'..='я')
+                .chain(['Ё', 'ё'])
+                .all(|ch| f.lookup_glyph_index(ch) != 0));
+            let (_, pixels) = f.rasterize('Ж', 25.);
+            assert!(pixels.iter().any(|a| *a > 0));
+            if pixels != regular.1 {
+                distinct += 1;
+            }
+        }
+        // Minimal system packages may provide only the default face; Docker ships 16.
+        if available_fonts().len() > 1 {
+            assert!(distinct > 0);
+        }
+        assert!(std::ptr::eq(
+            font(FontFace::default()).unwrap(),
+            font(FontFace::default()).unwrap()
+        ));
+    }
+    #[test]
+    fn installed_faces_render_identical_stitched_and_wide_pixels() {
+        let origin = [0., 0.];
+        let mut tested = 0;
+        for face in available_fonts() {
+            let s = LabelStyle {
+                font_family: face.font_family,
+                font_weight: face.font_weight,
+                font_slant: face.font_slant,
+                ..LabelStyle::default()
+            };
+            let text = "Северная река";
+            let layout = std::sync::Arc::new(TextLayout::new(text, &s).unwrap().unwrap());
+            let c = Candidate::new([256., 96.], 0.2, text.into(), 1., 1, layout);
+            let mut a = vec![0; 256 * 256 * 4];
+            let mut b = a.clone();
+            let mut wide = vec![0; 512 * 256 * 4];
+            assert_eq!(
+                paint_candidates(vec![c.clone()], &s, origin, 256, 256, &mut a).unwrap(),
+                1
+            );
+            assert_eq!(
+                paint_candidates(vec![c.clone()], &s, [256., 0.], 256, 256, &mut b).unwrap(),
+                1
+            );
+            assert_eq!(
+                paint_candidates(vec![c], &s, origin, 512, 256, &mut wide).unwrap(),
+                1
+            );
+            for i in 0..256 {
+                let j = i * 256 * 4;
+                let k = i * 512 * 4;
+                assert_eq!(&a[j..j + 256 * 4], &wide[k..k + 256 * 4]);
+                assert_eq!(&b[j..j + 256 * 4], &wide[k + 256 * 4..k + 512 * 4]);
+            }
+            assert!(a.chunks_exact(4).any(|p| p[3] > 0) && b.chunks_exact(4).any(|p| p[3] > 0));
+            tested += 1;
+        }
+        eprintln!("verified {tested} installed faces across tile boundaries");
+        assert!(tested > 0);
+    }
+    #[test]
+    fn unavailable_face_is_rejected_without_fallback_and_paths_are_not_allowed() {
+        for family in FAMILIES {
+            for weight in WEIGHTS {
+                for slant in SLANTS {
+                    let s = LabelStyle {
+                        font_family: family,
+                        font_weight: weight,
+                        font_slant: slant,
+                        ..LabelStyle::default()
+                    };
+                    assert_eq!(s.validate().is_ok(), available_fonts().contains(&s.face()));
+                }
+            }
+        }
+        assert!(serde_json::from_value::<LabelStyle>(
+            serde_json::json!({"font_family":"../../etc/passwd"})
+        )
+        .is_err());
+        assert!(
+            serde_json::from_value::<LabelStyle>(serde_json::json!({"font_weight":"heavy"}))
+                .is_err()
+        );
+        let legacy =
+            serde_json::from_value::<LabelStyle>(serde_json::json!({"field":"name"})).unwrap();
+        assert_eq!(legacy.face(), FontFace::default());
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("font_family")
+            .is_none());
+    }
+    #[test]
     fn actual_dejavu_cyrillic_glyphs_not_placeholder() {
-        let font = font().unwrap();
+        let font = font(FontFace::default()).unwrap();
         for ch in ['Ж', 'Ш', 'щ', 'Я', 'ё', 'м'] {
             assert_ne!(font.lookup_glyph_index(ch), 0);
             let (_, coverage) = font.rasterize(ch, 14.);
@@ -464,10 +736,19 @@ mod tests {
         let (_, b) = font.rasterize('Я', 14.);
         assert_ne!(a, b);
         assert!(
-            TextLayout::new("Северо-Восточная набережная реки", 14., 1.5)
+            TextLayout::new("Северо-Восточная набережная реки", &LabelStyle::default())
                 .unwrap()
                 .is_some()
         );
-        assert!(TextLayout::new(&"Ш".repeat(90), 32., 3.).unwrap().is_none());
+        assert!(TextLayout::new(
+            &"Ш".repeat(90),
+            &LabelStyle {
+                size: 32.,
+                halo_width: 3.,
+                ..LabelStyle::default()
+            }
+        )
+        .unwrap()
+        .is_none());
     }
 }

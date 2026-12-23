@@ -257,6 +257,24 @@ impl Catalog {
     pub fn leaf_ids(&self) -> impl Iterator<Item = &str> {
         self.leaves.keys().map(String::as_str)
     }
+    pub fn project_binding(
+        &self,
+        sid: &str,
+        tid: &str,
+        filter: Option<FilterExpr>,
+    ) -> Result<LeafBinding> {
+        let (_, table) = self
+            .resolve(sid, tid)
+            .context("unknown configured catalog alias")?;
+        if let Some(f) = &filter {
+            f.validate()?;
+        }
+        Ok(LeafBinding {
+            source_id: sid.to_owned(),
+            table: table.clone(),
+            filter,
+        })
+    }
     pub fn leaf_dsn(&self, binding: &LeafBinding) -> Result<String> {
         let source = self
             .config
@@ -747,6 +765,20 @@ async fn discover(
     drop(client);
     task.abort();
     metadata.map_err(|_| unavailable())?
+}
+/// Reuse the same bounded, read-only discovery for a project source editor.
+pub async fn project_metadata(
+    catalog: &Catalog,
+    sid: &str,
+    tid: &str,
+) -> std::result::Result<Value, (StatusCode, String)> {
+    let m = discover(catalog, sid, tid).await.map_err(|e| (e.0, e.1))?;
+    serde_json::to_value(m).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "metadata serialization failed".into(),
+        )
+    })
 }
 async fn manifest(State(catalog): State<Arc<Catalog>>) -> Json<Value> {
     Json(catalog.public_manifest())

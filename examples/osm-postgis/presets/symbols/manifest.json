@@ -1,0 +1,753 @@
+{
+  "title": "Оригинальные гражданские векторные знаки",
+  "license_note": "Original editable geometry for this project; no historical source artwork copied.",
+  "coordinate_system": "32×32 SVG viewBox; nominal screen px and anchor are suggested, not certified scale rules",
+  "items": [
+    {
+      "id": "forest-tree",
+      "title": "Лес · хвойное дерево",
+      "kind": "polygon-pattern",
+      "file": "forest-tree.svg",
+      "nominal_size_px": 15,
+      "anchor": "center",
+      "osm_categories": [
+        "forest",
+        "wood"
+      ],
+      "renderer_support": "polygon-fill-import",
+      "pattern_defaults": {
+        "size": 15,
+        "gap": 6,
+        "angle": 0,
+        "opacity": 0.85
+      }
+    },
+    {
+      "id": "deciduous-tree",
+      "title": "Лиственное дерево",
+      "kind": "polygon-pattern",
+      "file": "deciduous-tree.svg",
+      "nominal_size_px": 14,
+      "anchor": "center",
+      "osm_categories": [
+        "forest",
+        "wood"
+      ],
+      "renderer_support": "polygon-fill-import",
+      "pattern_defaults": {
+        "size": 14,
+        "gap": 7,
+        "angle": 0,
+        "opacity": 0.85
+      }
+    },
+    {
+      "id": "scrub-dots",
+      "title": "Кустарник · редкая растительность",
+      "kind": "polygon-pattern",
+      "file": "scrub-dots.svg",
+      "nominal_size_px": 14,
+      "anchor": "center",
+      "osm_categories": [
+        "scrub",
+        "heath"
+      ],
+      "renderer_support": "polygon-fill-import",
+      "pattern_defaults": {
+        "size": 14,
+        "gap": 2,
+        "angle": 0,
+        "opacity": 0.85
+      }
+    },
+    {
+      "id": "orchard",
+      "title": "Сад · регулярные насаждения",
+      "kind": "polygon-pattern",
+      "file": "orchard.svg",
+      "nominal_size_px": 16,
+      "anchor": "center",
+      "osm_categories": [
+        "orchard"
+      ],
+      "renderer_support": "polygon-fill-import",
+      "pattern_defaults": {
+        "size": 16,
+        "gap": 0,
+        "angle": 0,
+        "opacity": 0.85
+      }
+    },
+    {
+      "id": "meadow",
+      "title": "Луг · травяной знак",
+      "kind": "polygon-pattern",
+      "file": "meadow.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "meadow",
+        "grass"
+      ],
+      "renderer_support": "polygon-fill-import",
+      "pattern_defaults": {
+        "size": 17,
+        "gap": 3,
+        "angle": 0,
+        "opacity": 0.85
+      }
+    },
+    {
+      "id": "marsh",
+      "title": "Болото · горизонтальные штрихи",
+      "kind": "polygon-pattern",
+      "file": "marsh.svg",
+      "nominal_size_px": 20,
+      "anchor": "center",
+      "osm_categories": [
+        "wetland",
+        "marsh"
+      ],
+      "renderer_support": "polygon-fill-import",
+      "pattern_defaults": {
+        "size": 20,
+        "gap": 4,
+        "angle": 0,
+        "opacity": 0.85
+      }
+    },
+    {
+      "id": "vineyard",
+      "title": "Виноградник · ряд",
+      "kind": "polygon-pattern",
+      "file": "vineyard.svg",
+      "nominal_size_px": 18,
+      "anchor": "center",
+      "osm_categories": [
+        "vineyard"
+      ],
+      "renderer_support": "polygon-fill-import",
+      "pattern_defaults": {
+        "size": 18,
+        "gap": 0,
+        "angle": 0,
+        "opacity": 0.85
+      }
+    },
+    {
+      "id": "rocky-ground",
+      "title": "Каменистый грунт",
+      "kind": "polygon-pattern",
+      "file": "rocky-ground.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "bare_rock",
+        "scree"
+      ],
+      "renderer_support": "polygon-fill-import",
+      "pattern_defaults": {
+        "size": 17,
+        "gap": 3,
+        "angle": 0,
+        "opacity": 0.85
+      }
+    },
+    {
+      "id": "sand",
+      "title": "Песок · точечный знак",
+      "kind": "polygon-pattern",
+      "file": "sand.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "sand",
+        "beach"
+      ],
+      "renderer_support": "polygon-fill-import",
+      "pattern_defaults": {
+        "size": 17,
+        "gap": 2,
+        "angle": 0,
+        "opacity": 0.85
+      }
+    },
+    {
+      "id": "urban-stipple",
+      "title": "Застройка · условный точечный фон",
+      "kind": "polygon-pattern",
+      "file": "urban-stipple.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "residential"
+      ],
+      "renderer_support": "polygon-fill-import",
+      "pattern_defaults": {
+        "size": 17,
+        "gap": 0,
+        "angle": 0,
+        "opacity": 0.85
+      }
+    },
+    {
+      "id": "school",
+      "title": "Школа",
+      "kind": "point",
+      "file": "school.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "school"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "university",
+      "title": "Университет",
+      "kind": "point",
+      "file": "university.svg",
+      "nominal_size_px": 18,
+      "anchor": "center",
+      "osm_categories": [
+        "university"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "library",
+      "title": "Библиотека",
+      "kind": "point",
+      "file": "library.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "library"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "museum",
+      "title": "Музей",
+      "kind": "point",
+      "file": "museum.svg",
+      "nominal_size_px": 18,
+      "anchor": "center",
+      "osm_categories": [
+        "museum"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "theatre",
+      "title": "Театр",
+      "kind": "point",
+      "file": "theatre.svg",
+      "nominal_size_px": 18,
+      "anchor": "center",
+      "osm_categories": [
+        "theatre"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "hospital",
+      "title": "Медицинское учреждение",
+      "kind": "point",
+      "file": "hospital.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "hospital",
+        "clinic"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "townhall",
+      "title": "Муниципальное здание",
+      "kind": "point",
+      "file": "townhall.svg",
+      "nominal_size_px": 18,
+      "anchor": "center",
+      "osm_categories": [
+        "townhall"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "viewpoint",
+      "title": "Обзорная точка",
+      "kind": "point",
+      "file": "viewpoint.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "viewpoint"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "attraction",
+      "title": "Достопримечательность",
+      "kind": "point",
+      "file": "attraction.svg",
+      "nominal_size_px": 16,
+      "anchor": "center",
+      "osm_categories": [
+        "attraction"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "memorial",
+      "title": "Памятный знак",
+      "kind": "point",
+      "file": "memorial.svg",
+      "nominal_size_px": 15,
+      "anchor": "bottom",
+      "osm_categories": [
+        "memorial"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "monument",
+      "title": "Монумент",
+      "kind": "point",
+      "file": "monument.svg",
+      "nominal_size_px": 16,
+      "anchor": "bottom",
+      "osm_categories": [
+        "monument"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "castle",
+      "title": "Историческое строение",
+      "kind": "point",
+      "file": "castle.svg",
+      "nominal_size_px": 18,
+      "anchor": "bottom",
+      "osm_categories": [
+        "castle"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "worship",
+      "title": "Культовое сооружение",
+      "kind": "point",
+      "file": "worship.svg",
+      "nominal_size_px": 17,
+      "anchor": "bottom",
+      "osm_categories": [
+        "church",
+        "place_of_worship"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "fountain",
+      "title": "Фонтан",
+      "kind": "point",
+      "file": "fountain.svg",
+      "nominal_size_px": 16,
+      "anchor": "center",
+      "osm_categories": [
+        "fountain"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "aquarium",
+      "title": "Аквариум",
+      "kind": "point",
+      "file": "aquarium.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "aquarium"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "zoo",
+      "title": "Зоопарк",
+      "kind": "point",
+      "file": "zoo.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "zoo"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "gallery",
+      "title": "Галерея",
+      "kind": "point",
+      "file": "gallery.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "gallery"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "hotel",
+      "title": "Гостиница",
+      "kind": "point",
+      "file": "hotel.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "hotel"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "railway-station",
+      "title": "Железнодорожная станция",
+      "kind": "point",
+      "file": "railway-station.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "station",
+        "halt"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "spring",
+      "title": "Родник",
+      "kind": "point",
+      "file": "spring.svg",
+      "nominal_size_px": 15,
+      "anchor": "bottom",
+      "osm_categories": [
+        "spring"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "well",
+      "title": "Колодец",
+      "kind": "point",
+      "file": "well.svg",
+      "nominal_size_px": 15,
+      "anchor": "center",
+      "osm_categories": [
+        "water_well"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "park-bench",
+      "title": "Скамья в парке",
+      "kind": "point",
+      "file": "park-bench.svg",
+      "nominal_size_px": 16,
+      "anchor": "center",
+      "osm_categories": [
+        "bench"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "peak",
+      "title": "Вершина · точка высоты",
+      "kind": "point",
+      "file": "peak.svg",
+      "nominal_size_px": 15,
+      "anchor": "bottom",
+      "osm_categories": [
+        "peak"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "water-tower",
+      "title": "Водонапорная башня",
+      "kind": "point",
+      "file": "water-tower.svg",
+      "nominal_size_px": 16,
+      "anchor": "bottom",
+      "osm_categories": [
+        "water_tower"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "bridge",
+      "title": "Мост · обзорный знак",
+      "kind": "point",
+      "file": "bridge.svg",
+      "nominal_size_px": 18,
+      "anchor": "center",
+      "osm_categories": [
+        "bridge"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "public-service",
+      "title": "Гражданская общественная служба",
+      "kind": "point",
+      "file": "public-service.svg",
+      "nominal_size_px": 16,
+      "anchor": "center",
+      "osm_categories": [
+        "community_centre",
+        "police"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "water-waves",
+      "title": "Вода · волнистый условный фон",
+      "kind": "polygon-pattern",
+      "file": "water-waves.svg",
+      "nominal_size_px": 18,
+      "anchor": "center",
+      "osm_categories": [
+        "water"
+      ],
+      "renderer_support": "polygon-fill-import",
+      "pattern_defaults": {
+        "size": 18,
+        "gap": 0,
+        "angle": 0,
+        "opacity": 0.85
+      }
+    },
+    {
+      "id": "crop-rows",
+      "title": "Пашня · ряды",
+      "kind": "polygon-pattern",
+      "file": "crop-rows.svg",
+      "nominal_size_px": 18,
+      "anchor": "center",
+      "osm_categories": [
+        "farmland"
+      ],
+      "renderer_support": "polygon-fill-import",
+      "pattern_defaults": {
+        "size": 18,
+        "gap": 1,
+        "angle": 0,
+        "opacity": 0.85
+      }
+    },
+    {
+      "id": "lighthouse",
+      "title": "Маяк",
+      "kind": "point",
+      "file": "lighthouse.svg",
+      "nominal_size_px": 18,
+      "anchor": "bottom",
+      "osm_categories": [
+        "lighthouse"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "pier",
+      "title": "Пристань",
+      "kind": "point",
+      "file": "pier.svg",
+      "nominal_size_px": 18,
+      "anchor": "center",
+      "osm_categories": [
+        "pier"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "harbour",
+      "title": "Гавань",
+      "kind": "point",
+      "file": "harbour.svg",
+      "nominal_size_px": 18,
+      "anchor": "center",
+      "osm_categories": [
+        "harbour",
+        "marina"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "tunnel",
+      "title": "Тоннель · портал",
+      "kind": "point",
+      "file": "tunnel.svg",
+      "nominal_size_px": 18,
+      "anchor": "bottom",
+      "osm_categories": [
+        "tunnel"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "factory",
+      "title": "Промышленное здание",
+      "kind": "point",
+      "file": "factory.svg",
+      "nominal_size_px": 18,
+      "anchor": "bottom",
+      "osm_categories": [
+        "industrial",
+        "factory"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "quarry",
+      "title": "Карьер",
+      "kind": "point",
+      "file": "quarry.svg",
+      "nominal_size_px": 16,
+      "anchor": "center",
+      "osm_categories": [
+        "quarry"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "windmill",
+      "title": "Ветряная мельница",
+      "kind": "point",
+      "file": "windmill.svg",
+      "nominal_size_px": 18,
+      "anchor": "bottom",
+      "osm_categories": [
+        "windmill"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "ruins",
+      "title": "Развалины · исторические остатки",
+      "kind": "point",
+      "file": "ruins.svg",
+      "nominal_size_px": 16,
+      "anchor": "bottom",
+      "osm_categories": [
+        "ruins"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "cemetery",
+      "title": "Кладбище · условный знак",
+      "kind": "point",
+      "file": "cemetery.svg",
+      "nominal_size_px": 16,
+      "anchor": "center",
+      "osm_categories": [
+        "cemetery"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "shelter",
+      "title": "Укрытие для путников",
+      "kind": "point",
+      "file": "shelter.svg",
+      "nominal_size_px": 17,
+      "anchor": "bottom",
+      "osm_categories": [
+        "shelter",
+        "alpine_hut"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "fire-station",
+      "title": "Пожарная станция",
+      "kind": "point",
+      "file": "fire-station.svg",
+      "nominal_size_px": 17,
+      "anchor": "center",
+      "osm_categories": [
+        "fire_station"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "rail-crossing",
+      "title": "Железнодорожный переезд",
+      "kind": "point",
+      "file": "rail-crossing.svg",
+      "nominal_size_px": 16,
+      "anchor": "center",
+      "osm_categories": [
+        "level_crossing"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "settlement",
+      "title": "Населённое место · общий знак",
+      "kind": "point",
+      "file": "settlement.svg",
+      "nominal_size_px": 12,
+      "anchor": "center",
+      "osm_categories": [],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "spot-height",
+      "title": "Отметка высоты (не обязательно вершина)",
+      "kind": "point",
+      "file": "spot-height.svg",
+      "nominal_size_px": 10,
+      "anchor": "center",
+      "osm_categories": [],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "civil-point-russian",
+      "title": "Русский топографический гражданский объект",
+      "kind": "point",
+      "file": "civil-point-russian.svg",
+      "nominal_size_px": 14,
+      "anchor": "center",
+      "osm_categories": [],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "civil-point-osm",
+      "title": "Уличный гражданский объект",
+      "kind": "point",
+      "file": "civil-point-osm.svg",
+      "nominal_size_px": 14,
+      "anchor": "center",
+      "osm_categories": [],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "civil-point-usgs",
+      "title": "Гражданский объект USGS-inspired",
+      "kind": "point",
+      "file": "civil-point-usgs.svg",
+      "nominal_size_px": 14,
+      "anchor": "center",
+      "osm_categories": [],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "civil-point-european",
+      "title": "Европейский гражданский объект",
+      "kind": "point",
+      "file": "civil-point-european.svg",
+      "nominal_size_px": 14,
+      "anchor": "center",
+      "osm_categories": [],
+      "renderer_support": "point-image-import"
+    }
+  ]
+}

@@ -1,18 +1,53 @@
-import type {Bounds,ExportCaps,Layer,Renderer,Rgba,Style,Template,TileRange} from './types';
+import type {Bounds,ExportCaps,FontFace,Layer,Renderer,Rgba,Style,Template,TileRange,Generalization,PointDeclutter,BuildingAggregation} from './types';
 export const HALF=20037508.342789244,WORLD=HALF*2,MAX_ZOOM=22;
 export const clamp=(n:number,min:number,max:number)=>Math.max(min,Math.min(max,n));
 export const STYLE_KEY='map-tile-gpu.styles.v1';
+export const DEFAULT_FONT:FontFace={font_family:'dejavu_sans',font_weight:'regular',font_slant:'normal'};
+export const fontKey=(f:FontFace)=>[f.font_family,f.font_weight,f.font_slant].join('/');
+export function normalizeFont(raw:unknown,defaults=true):FontFace|null{
+ if(!raw||typeof raw!=='object')return null;
+ const v=raw as Record<string,unknown>,f={font_family:v.font_family===undefined&&defaults?DEFAULT_FONT.font_family:v.font_family,font_weight:v.font_weight===undefined&&defaults?DEFAULT_FONT.font_weight:v.font_weight,font_slant:v.font_slant===undefined&&defaults?DEFAULT_FONT.font_slant:v.font_slant};
+ return ['dejavu_sans','dejavu_serif','liberation_sans','liberation_serif','noto_sans'].includes(f.font_family as string)&&['regular','bold'].includes(f.font_weight as string)&&['normal','italic'].includes(f.font_slant as string)?f as FontFace:null;
+}
+export function availableFonts(raw:unknown):FontFace[]{
+ if(!Array.isArray(raw))return [];const seen=new Set<string>();return raw.slice(0,20).flatMap(v=>{const f=normalizeFont(v,false);if(!f||seen.has(fontKey(f)))return [];seen.add(fontKey(f));return [f];});
+}
+
+
+export const defaultBuildingAggregation:BuildingAggregation={min_zoom:0,max_zoom:13,cell_px:1,gap_px:2,max_footprint_px:8,barrier_width_px:1.5,reference_latitude:0};
+export const nominalScale=(zoom:number,latitude:number)=>WORLD/(256*2**zoom)*Math.cos(latitude*Math.PI/180)/.00028;
+export const defaultPointDeclutter:PointDeclutter={buffer_px:4,min_zoom:0,max_zoom:22};
+export const defaultGeneralization:Generalization={max_zoom:13,line_tolerance_px:.5,min_polygon_bbox_px2:0,min_line_extent_px:0,point_cell_px:0,polygon_tolerance_px:0,aggregate_buildings:true};
+export const pointAssetPixels=(p:{size:number;unit:'px'|'mm';dpi:number})=>p.unit==='mm'?p.size*p.dpi/25.4:p.size;
 export function normalizeStyle(raw:unknown):Style|null{
  if(!raw||typeof raw!=='object')return null;
  const o=raw as Record<string,unknown>,rgba=(v:unknown):v is Rgba=>Array.isArray(v)&&v.length===4&&v.every(n=>typeof n==='number'&&Number.isFinite(n)&&n>=0&&n<=1),size=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=64;
  if(!rgba(o.fill)||!rgba(o.stroke)||!rgba(o.point)||!size(o.width)||!size(o.radius)||typeof o.generalize!=='boolean')return null;
  const value:Style={fill:[...o.fill],stroke:[...o.stroke],point:[...o.point],width:o.width,radius:o.radius,generalize:o.generalize};
+ if(o.building_aggregation===null)value.building_aggregation=null;
+ else if(o.building_aggregation&&typeof o.building_aggregation==='object'&&!Array.isArray(o.building_aggregation)){
+  const a={...defaultBuildingAggregation,...o.building_aggregation} as BuildingAggregation;
+  const bounded=(n:number,min:number,max:number)=>Number.isFinite(n)&&n>=min&&n<=max;
+  if(Object.keys(o.building_aggregation).every(k=>k in defaultBuildingAggregation||k==='min_scale_denominator')&&Number.isInteger(a.min_zoom)&&Number.isInteger(a.max_zoom)&&bounded(a.min_zoom,0,22)&&bounded(a.max_zoom,a.min_zoom,22)&&[.5,1,2].includes(a.cell_px)&&bounded(a.gap_px,0,4)&&bounded(a.max_footprint_px,2,16)&&bounded(a.barrier_width_px,0,8)&&bounded(a.reference_latitude,-85,85)&&(a.min_scale_denominator===undefined||a.min_scale_denominator===null||bounded(a.min_scale_denominator,100,500000000)))value.building_aggregation=a;
+ }
+ if(o.point_declutter===null)value.point_declutter=null;
+ else if(o.point_declutter&&typeof o.point_declutter==='object'&&!Array.isArray(o.point_declutter)){
+  const d={...defaultPointDeclutter,...o.point_declutter} as PointDeclutter;
+  if(Object.keys(o.point_declutter).every(k=>['priority_field','buffer_px','min_zoom','max_zoom'].includes(k))&&Number.isFinite(d.buffer_px)&&d.buffer_px>=0&&d.buffer_px<=32&&Number.isInteger(d.min_zoom)&&Number.isInteger(d.max_zoom)&&d.min_zoom>=0&&d.max_zoom<=22&&d.min_zoom<=d.max_zoom&&(d.priority_field===undefined||d.priority_field===null||typeof d.priority_field==='string'&&d.priority_field.trim()&&new TextEncoder().encode(d.priority_field).length<=128&&!/[\u0000-\u001f\u007f-\u009f]/.test(d.priority_field)))value.point_declutter=d;
+ }
+ if(o.generalization===null)value.generalization=null;
+ else if(o.generalization&&typeof o.generalization==='object'&&!Array.isArray(o.generalization)){
+  const g={...defaultGeneralization,...o.generalization} as Generalization;
+  const bounded=(n:number,max:number)=>Number.isFinite(n)&&n>=0&&n<=max;
+  if(Object.keys(o.generalization).every(k=>k in defaultGeneralization)&&Number.isInteger(g.max_zoom)&&bounded(g.max_zoom,22)&&bounded(g.line_tolerance_px,3)&&bounded(g.min_polygon_bbox_px2,64)&&bounded(g.min_line_extent_px,16)&&bounded(g.point_cell_px,32)&&(g.point_cell_px===0||g.point_cell_px>=2)&&bounded(g.polygon_tolerance_px,2)&&typeof g.aggregate_buildings==='boolean')value.generalization=g;
+ }
  if(o.dash===null)value.dash=null;
  else if(Array.isArray(o.dash)&&o.dash.length===2&&o.dash.every(n=>typeof n==='number'&&Number.isFinite(n)&&n>=.5&&n<=256))value.dash=[o.dash[0],o.dash[1]];
  if(o.label===null)value.label=null;
  else if(o.label&&typeof o.label==='object'){
   const l=o.label as unknown as NonNullable<Style['label']>;
-  if(typeof l.field==='string'&&l.field.trim()&&typeof l.suffix==='string'&&rgba(l.color)&&rgba(l.halo)&&['auto','point','line','polygon'].includes(l.placement)&&Number.isFinite(l.size)&&l.size>=8&&l.size<=32&&Number.isFinite(l.halo_width)&&l.halo_width>=0&&l.halo_width<=3&&Number.isFinite(l.repeat_distance)&&(l.repeat_distance===0||l.repeat_distance>=96&&l.repeat_distance<=1024)&&Number.isInteger(l.min_zoom)&&Number.isInteger(l.max_zoom)&&l.min_zoom>=0&&l.max_zoom<=22&&l.min_zoom<=l.max_zoom)value.label={field:l.field,size:l.size,color:[...l.color],halo:[...l.halo],halo_width:l.halo_width,placement:l.placement,suffix:l.suffix,...(typeof l.priority_field==="string"&&l.priority_field.trim()?{priority_field:l.priority_field}:{}),repeat_distance:l.repeat_distance,min_zoom:l.min_zoom,max_zoom:l.max_zoom};
+  const f=normalizeFont(l);if(!f)return null;
+  if(typeof l.field==='string'&&l.field.trim()&&typeof l.suffix==='string'&&rgba(l.color)&&rgba(l.halo)&&['auto','point','line','polygon'].includes(l.placement)&&Number.isFinite(l.size)&&l.size>=8&&l.size<=32&&Number.isFinite(l.halo_width)&&l.halo_width>=0&&l.halo_width<=3&&Number.isFinite(l.repeat_distance)&&(l.repeat_distance===0||l.repeat_distance>=96&&l.repeat_distance<=1024)&&Number.isInteger(l.min_zoom)&&Number.isInteger(l.max_zoom)&&l.min_zoom>=0&&l.max_zoom<=22&&l.min_zoom<=l.max_zoom)value.label={...(f.font_family!==DEFAULT_FONT.font_family?{font_family:f.font_family}:{}),...(f.font_weight!==DEFAULT_FONT.font_weight?{font_weight:f.font_weight}:{}),...(f.font_slant!==DEFAULT_FONT.font_slant?{font_slant:f.font_slant}:{}),field:l.field,size:l.size,color:[...l.color],halo:[...l.halo],halo_width:l.halo_width,placement:l.placement,suffix:l.suffix,...(typeof l.priority_field==="string"&&l.priority_field.trim()?{priority_field:l.priority_field}:{}),repeat_distance:l.repeat_distance,min_zoom:l.min_zoom,max_zoom:l.max_zoom};
  }
  if(o.casing===null)value.casing=null;
  else if(o.casing&&typeof o.casing==='object'){const c=o.casing as NonNullable<Style['casing']>;if(rgba(c.color)&&size(c.width)&&c.width>=value.width)value.casing={color:[...c.color],width:c.width};}
@@ -20,6 +55,13 @@ export function normalizeStyle(raw:unknown):Style|null{
  else if(o.symbol&&typeof o.symbol==='object'){const s=o.symbol as NonNullable<Style['symbol']>;if(['circle','square','triangle','diamond'].includes(s.shape)&&['center','bottom'].includes(s.anchor))value.symbol={shape:s.shape,anchor:s.anchor};}
  if(o.hatch===null)value.hatch=null;
  else if(o.hatch&&typeof o.hatch==='object'){const h=o.hatch as NonNullable<Style['hatch']>;if(rgba(h.color)&&Number.isFinite(h.spacing)&&h.spacing>=2&&h.spacing<=64&&Number.isFinite(h.width)&&h.width>=.5&&h.width<=8&&h.width<=h.spacing&&Number.isFinite(h.angle)&&h.angle>=0&&h.angle<=180)value.hatch={color:[...h.color],spacing:h.spacing,width:h.width,angle:h.angle};}
+ if(o.point_asset===null)value.point_asset=null;
+ else if(o.point_asset&&typeof o.point_asset==='object'&&!Array.isArray(o.point_asset)){
+  const p={size:20,unit:'px',dpi:96,anchor:'center',angle:0,opacity:1,...o.point_asset} as NonNullable<Style['point_asset']>,px=pointAssetPixels(p);
+  if(Object.keys(o.point_asset).every(k=>['asset_id','size','unit','dpi','anchor','angle','opacity'].includes(k))&&typeof p.asset_id==='string'&&/^[0-9a-f]{64}$/.test(p.asset_id)&&['px','mm'].includes(p.unit)&&['center','bottom'].includes(p.anchor)&&Number.isFinite(p.dpi)&&p.dpi>=48&&p.dpi<=1200&&Number.isFinite(px)&&px>=2&&px<=128&&Number.isFinite(p.angle)&&p.angle>=0&&p.angle<=360&&Number.isFinite(p.opacity)&&p.opacity>=0&&p.opacity<=1)value.point_asset=p;
+ }
+ if(o.pattern===null)value.pattern=null;
+ else if(o.pattern&&typeof o.pattern==='object'){const p=o.pattern as NonNullable<Style['pattern']>;if(typeof p.asset_id==='string'&&/^[0-9a-f]{64}$/.test(p.asset_id)&&Number.isFinite(p.size)&&p.size>=2&&p.size<=128&&Number.isFinite(p.gap)&&p.gap>=0&&p.gap<=128&&Number.isFinite(p.angle)&&p.angle>=0&&p.angle<=360&&Number.isFinite(p.opacity)&&p.opacity>=0&&p.opacity<=1)value.pattern={asset_id:p.asset_id,size:p.size,gap:p.gap,angle:p.angle,opacity:p.opacity};}
  return value;
 }
 export function normalizeLayers(raw:unknown,previous:Layer[]):Layer[]{
@@ -28,7 +70,7 @@ export function normalizeLayers(raw:unknown,previous:Layer[]):Layer[]{
  const next:Layer[]=raw.flatMap(o=>{
   if(!o||typeof o.id!=='string'||!o.id||seen.has(o.id)||typeof o.title!=='string')return [];
   seen.add(o.id);const p=prior.get(o.id),style=normalizeStyle(o.style),min=clamp(Number.isInteger(o.min_zoom)?o.min_zoom:0,0,MAX_ZOOM),max=clamp(Number.isInteger(o.max_zoom)?o.max_zoom:MAX_ZOOM,min,MAX_ZOOM);
-  return [{id:o.id,title:o.title,kind:typeof o.kind==='string'?o.kind:'unknown',visible:p?.visible??o.visible!==false,opacity:p?.opacity??clamp(Number.isFinite(o.opacity)?o.opacity:1,0,1),min_zoom:min,max_zoom:max,style,override:style?p?.override??null:null,geometry_type:typeof o.geometry_type==='string'?o.geometry_type:undefined,feature_count:Number.isSafeInteger(o.feature_count)&&o.feature_count>=0?o.feature_count:undefined,source_id:typeof o.source_id==='string'?o.source_id:undefined,table_id:typeof o.table_id==='string'?o.table_id:undefined,filter:o.filter}];
+  return [{id:o.id,title:o.title,kind:typeof o.kind==='string'?o.kind:'unknown',visible:p?.visible??o.visible!==false,opacity:p?.opacity??clamp(Number.isFinite(o.opacity)?o.opacity:1,0,1),serverOpacity:clamp(Number.isFinite(o.opacity)?o.opacity:1,0,1),min_zoom:min,max_zoom:max,style,override:style?p?.override??null:null,geometry_type:typeof o.geometry_type==='string'?o.geometry_type:undefined,feature_count:Number.isSafeInteger(o.feature_count)&&o.feature_count>=0?o.feature_count:undefined,source_id:typeof o.source_id==='string'?o.source_id:undefined,table_id:typeof o.table_id==='string'?o.table_id:undefined,filter:o.filter}];
  });
  const index=new Map(previous.map((l,i)=>[l.id,i]));return next.sort((a,b)=>(index.get(a.id)??1e9)-(index.get(b.id)??1e9));
 }
@@ -48,11 +90,11 @@ export function topoStyle(l:Layer):Style{
 /** AI/topographic presets change the basic six fields only. Keep explicit
  * advanced symbology valid when the basic line width changes. */
 export function mergeBasicStyle(old:Style,next:Style):Style {
- return {...old,...next,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch};
+ return {...old,...next,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset};
 }
-export function readTemplates():Template[]{try{const raw=JSON.parse(localStorage.getItem(STYLE_KEY)||'[]');if(!Array.isArray(raw))return [];return raw.slice(0,100).flatMap(t=>{const style=normalizeStyle(t?.style);return style&&typeof t.name==='string'&&t.name.trim()?[{name:t.name.slice(0,80),style}]:[]});}catch{return [];}}
-export function saveTemplates(t:Template[]){try{localStorage.setItem(STYLE_KEY,JSON.stringify(t.slice(0,100)));return true;}catch{return false;}}
-export function tileUrl(l:Layer,renderer:Renderer,absolute=false){const q=new URLSearchParams();if(renderer!=='auto')q.set('renderer',renderer);if(l.override)q.set('style',JSON.stringify(l.override));return (absolute?location.origin:'')+'/tiles/'+encodeURIComponent(l.id)+'/{z}/{x}/{y}.png'+(q.size?'?'+q:'');}
+export function readTemplates(scope=''):Template[]{try{const raw=JSON.parse(localStorage.getItem(STYLE_KEY+(scope?':'+scope:''))||'[]');if(!Array.isArray(raw))return [];return raw.slice(0,100).flatMap(t=>{const style=normalizeStyle(t?.style);return style&&typeof t.name==='string'&&t.name.trim()?[{name:t.name.slice(0,80),style}]:[]});}catch{return [];}}
+export function saveTemplates(t:Template[],scope=""){try{localStorage.setItem(STYLE_KEY+(scope?":"+scope:""),JSON.stringify(t.slice(0,100)));return true;}catch{return false;}}
+export function tileUrl(l:Layer,renderer:Renderer,absolute=false,prefix=""){const q=new URLSearchParams();if(renderer!=='auto')q.set('renderer',renderer);if(l.override)q.set('style',JSON.stringify(l.override));return (absolute?location.origin:'')+prefix+'/tiles/'+encodeURIComponent(l.id)+'/{z}/{x}/{y}.png'+(q.size?'?'+q:'');}
 export function validBounds(b:unknown):b is Bounds{return Array.isArray(b)&&b.length===4&&b.every(v=>Number.isFinite(v)&&v>=-HALF&&v<=HALF)&&b[0]<b[2]&&b[1]<b[3];}
 export function clampBounds(b:number[]):Bounds|null{const v=b.map(n=>clamp(n,-HALF,HALF));return validBounds(v)?v:null;}
 export function tileRange(b:Bounds,z:number):TileRange{const n=2**z,span=WORLD/n;return {x_min:clamp(Math.floor((b[0]+HALF)/span),0,n-1),x_max:clamp(Math.ceil((b[2]+HALF)/span)-1,0,n-1),y_min:clamp(Math.floor((HALF-b[3])/span),0,n-1),y_max:clamp(Math.ceil((HALF-b[1])/span)-1,0,n-1)};}

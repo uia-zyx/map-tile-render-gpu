@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Validate built-in Monaco project drafts and materialize an operator config.
+
+No network/DB calls; only documented presentation fields are copied. Source
+catalog, layer identity, paths, table/DSN bindings and attribution stay intact.
+"""
+from __future__ import annotations
+import argparse, copy, json, math, sys
+from pathlib import Path
+
+HERE=Path(__file__).resolve().parent
+PRESETS=("russian-topo","osm-overview","usgs-civil","european-topo")
+
+def check(ok,msg):
+    if not ok: raise ValueError(msg)
+
+def number(v,lo,hi):
+    return type(v) in (float,int) and math.isfinite(v) and lo<=v<=hi
+
+def rgba(c):
+    return isinstance(c,list) and len(c)==4 and all(number(v,0,1) for v in c)
+
+def keys(obj,allowed,required=()):
+    return isinstance(obj,dict) and set(obj)<=set(allowed) and set(required)<=set(obj)
+
+def validate_style(s):
+    basic={'fill','stroke','point','width','radius','generalize'}
+    check(keys(s,basic|{'label','dash','casing','symbol','hatch','pattern'},basic),'invalid style keys')
+    check(all(rgba(s[k]) for k in ('fill','stroke','point')),'invalid RGBA')
+    check(number(s['width'],0,64) and number(s['radius'],0,64) and type(s['generalize']) is bool,'invalid size/generalize')
+    if 'dash' in s:
+        d=s['dash'];check(isinstance(d,list) and len(d)==2 and all(number(v,.5,256) for v in d),'invalid dash')
+    if 'casing' in s:
+        c=s['casing'];check(keys(c,('width','color'),('width','color')) and number(c['width'],s['width'],64) and rgba(c['color']),'invalid casing')
+    if 'symbol' in s:
+        d=s['symbol'];check(keys(d,('shape','anchor'),('shape','anchor')) and d['shape'] in ('circle','square','triangle','diamond') and d['anchor'] in ('center','bottom'),'invalid marker')
+    if 'hatch' in s:
+        h=s['hatch'];check(keys(h,('color','spacing','width','angle'),('color','spacing','width','angle')) and rgba(h['color']) and number(h['spacing'],2,64) and number(h['width'],.5,8) and h['width']<=h['spacing'] and number(h['angle'],0,180),'invalid hatch')
+    if 'pattern' in s:
+        import re
+        p=s['pattern'];check(keys(p,('asset_id','size','gap','angle','opacity'),('asset_id','size','gap','angle','opacity')) and isinstance(p['asset_id'],str) and re.fullmatch('[a-f0-9]{64}',p['asset_id']) and number(p['size'],2,128) and number(p['gap'],0,128) and number(p['angle'],0,360) and number(p['opacity'],0,1),'invalid pattern reference')
+    if 'label' in s:
+        r=s['label'];req={'field','size','color','halo','halo_width','placement','suffix','repeat_distance','min_zoom','max_zoom'}
+        check(keys(r,req|{'priority_field'},req) and r['field'] in ('name','ELEV') and r['placement'] in ('point','line','polygon','auto') and isinstance(r['suffix'],str) and len(r['suffix'])<=40,'invalid label field or attributes')
+        check(number(r['size'],8,32) and rgba(r['color']) and rgba(r['halo']) and number(r['halo_width'],0,3),'invalid label appearance')
+        check(r['repeat_distance']==0 or number(r['repeat_distance'],96,1024),'invalid label repeat distance')
+        check(type(r['min_zoom']) is int and type(r['max_zoom']) is int and 0<=r['min_zoom']<=r['max_zoom']<=22,'invalid label zoom interval')
+
+def flattened(nodes,depth=0,group_ids=None):
+    if group_ids is None:group_ids=set()
+    check(isinstance(nodes,list) and depth<9,'invalid group hierarchy')
+    out=[]
+    for node in nodes:
+        check(isinstance(node,dict),'invalid node')
+        if node.get('kind')=='group':
+            check(keys(node,('kind','id','title','children'),('kind','id','title','children')) and isinstance(node['id'],str) and node['id'].startswith('preset-') and node['id'] not in group_ids and isinstance(node['title'],str),'invalid preset group')
+            group_ids.add(node['id']);out.extend(flattened(node['children'],depth+1,group_ids))
+        else:
+            required={'kind','id','title','source_id','style','visible','opacity','min_zoom','max_zoom'}
+            check(keys(node,required,required) and node['kind']=='layer','only configured-layer nodes allowed')
+            out.append(node)
+    return out
+
+def preserve_base_style(base_style,preset_style):
+    # Base options are trusted operator-provided engine configuration. Do not
+    # discard geometry/decluttering policy or font choice when changing only
+    # the cartographic palette; the preset's explicit options still win.
+    style=copy.deepcopy(preset_style)
+    for key in ('generalization','building_aggregation','point_declutter'):
+        if key in base_style and key not in style:style[key]=copy.deepcopy(base_style[key])
+    if style.get('label') and base_style.get('label'):
+        for key in ('font_family','font_weight','font_slant','priority_field'):
+            if key in base_style['label'] and key not in style['label']:style['label'][key]=copy.deepcopy(base_style['label'][key])
+    return style
+
+def materialize(base,draft):
+    check(keys(draft,('title','view','sources','nodes'),('title','view','sources','nodes')) and isinstance(draft['title'],str) and draft['title'].strip(),'invalid preset draft')
+    check(draft['view']==base['view'],'presets cannot relocate the example')
+    ids=[l['id'] for l in base['layers']]
+    check(len(ids)==len(set(ids)) and len(ids)>0,'duplicate/empty base layers')
+    check(draft['sources']==[{'kind':'configured','id':id,'layer_id':id} for id in ids],'preset cannot replace or widen source catalog')
+    nodes=flattened(draft['nodes']);check([n['id'] for n in nodes]==ids,'preset layer ordering or membership changed')
+    config=copy.deepcopy(base)
+    for layer,node in zip(config['layers'],nodes):
+        id=layer['id'];check(node['source_id']==id and node['title']==layer['title'],'preset cannot remap source/title')
+        check(type(node['visible']) is bool and number(node['opacity'],0,1),'invalid visibility or opacity')
+        check(type(node['min_zoom']) is int and type(node['max_zoom']) is int and layer.get('min_zoom',0)<=node['min_zoom']<=node['max_zoom']<=layer.get('max_zoom',22),'preset cannot widen configured zoom range')
+        validate_style(node['style']);label=node['style'].get('label')
+        if label:
+            check(node['min_zoom']<=label['min_zoom']<=label['max_zoom']<=node['max_zoom'],'label zoom outside layer')
+            check((id in ('index-contours','heights') and label['field']=='ELEV') or (id not in ('index-contours','heights') and label['field']=='name'),'label uses unavailable field')
+        for k in ('visible','opacity','min_zoom','max_zoom'):layer[k]=node[k]
+        if layer['kind'] not in ('raster','hillshade'):layer['style']=preserve_base_style(layer.get('style',{}),node['style'])
+    return config
+
+def read(path):
+    def no_dupes(pairs):
+        d={}
+        for k,v in pairs:
+            check(k not in d,'duplicate JSON key '+k);d[k]=v
+        return d
+    return json.loads(path.read_text(encoding='utf-8'),object_pairs_hook=no_dupes,parse_constant=lambda k:(_ for _ in ()).throw(ValueError('non-finite JSON value '+k)))
+
+def load(slug):
+    check(slug in PRESETS,'unknown preset');return read(HERE/'presets'/(slug+'.json'))
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--preset',choices=PRESETS);ap.add_argument('--validate',action='store_true',help='validate every preset; no writes');ap.add_argument('--list',action='store_true');ap.add_argument('--draft',action='store_true',help='write enriched project payload instead of standalone operator config');ap.add_argument('--force',action='store_true',help='replace a changed generated preset file');args=ap.parse_args()
+    base=read(HERE/'config.json')
+    if args.draft and not args.preset:ap.error('--draft needs --preset')
+    if args.list:
+        for slug in PRESETS:print(slug,'—',load(slug)['title'])
+    if args.validate:
+        for slug in PRESETS:
+            config=materialize(base,load(slug));print(f'{slug}: {len(config["layers"])} layers, source catalog unchanged')
+    if args.preset:
+        draft=load(args.preset);config=materialize(base,draft)
+        if args.draft:
+            result=copy.deepcopy(draft)
+            for layer,node in zip(config['layers'],flattened(result['nodes'])):
+                if layer['kind'] not in ('raster','hillshade'):node['style']=layer['style']
+            dest=HERE/('draft.'+args.preset+'.json')
+        else:result=config;result['builtin_preset']=args.preset;dest=HERE/('config.'+args.preset+'.json')
+        serialized=json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False)+'\n'
+        if dest.exists():
+            check(not dest.is_symlink(),'refuse symlink output');old=dest.read_text(encoding='utf-8');check(old==serialized or args.force,'generated file differs; use --force to replace it')
+            if old==serialized:print(dest.name+' unchanged');return
+        dest.write_text(serialized,encoding='utf-8');print('Wrote',dest.name)
+    if not (args.preset or args.validate or args.list):ap.error('choose --preset, --validate, or --list')
+
+if __name__=='__main__':
+    try:main()
+    except (ValueError,OSError) as exc:print(str(exc),file=sys.stderr);sys.exit(1)

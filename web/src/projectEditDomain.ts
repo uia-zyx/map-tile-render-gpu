@@ -1,0 +1,45 @@
+import type {ProjectDraft,ProjectNode,ProjectSource,Style,Layer,Catalog} from './types';
+export type ActiveInputs={configured:Layer[];catalog:Catalog};
+export type AssetRef={path:string;size_bytes:number};
+export type FlatNode={node:ProjectNode;parent:string|null;depth:number};
+export const defaultStyle=():Style=>({fill:[.56,.7,.5,.75],stroke:[.19,.28,.19,1],point:[.24,.39,.2,1],width:1.2,radius:3,generalize:true});
+/** A configured layer's global symbol assets are not owned by a new project.
+ * Preserve visual styling, but do not inherit unscoped asset identifiers. */
+export function stripUnscopedAssets(style:Style):Style {
+ const {pattern:_pattern,point_asset:_pointAsset,...safe}=style as Style&{pattern?:unknown;point_asset?:unknown};
+ return safe as Style;
+}
+export const validProjectId=(id:string)=>/^[a-zA-Z0-9_-]{1,80}$/.test(id);
+export function flatNodes(nodes:ProjectNode[],parent:string|null=null,depth=0):FlatNode[]{return nodes.flatMap(node=>[{node,parent,depth},...(node.kind==='group'?flatNodes(node.children,node.id,depth+1):[])]);}
+export function updateNode(nodes:ProjectNode[],id:string,fn:(node:ProjectNode)=>ProjectNode):ProjectNode[]{return nodes.map(n=>n.id===id?fn(n):n.kind==='group'?{...n,children:updateNode(n.children,id,fn)}:n);}
+export function removeNode(nodes:ProjectNode[],id:string):ProjectNode[]{return nodes.filter(n=>n.id!==id).map(n=>n.kind==='group'?{...n,children:removeNode(n.children,id)}:n);}
+export function addNode(nodes:ProjectNode[],parent:string|null,node:ProjectNode):ProjectNode[]{if(parent===null)return [...nodes,node];return updateNode(nodes,parent,n=>n.kind==='group'?{...n,children:[...n.children,node]}:n);}
+export function moveNode(nodes:ProjectNode[],id:string,parent:string|null):ProjectNode[]{
+ const all=flatNodes(nodes),target=all.find(n=>n.node.id===id)?.node;
+ if(!target||parent===id||parent!==null&&!all.some(n=>n.node.id===parent&&n.node.kind==='group'))return nodes;
+ if(target.kind==='group'&&parent!==null&&flatNodes(target.children).some(n=>n.node.id===parent))return nodes;
+ return addNode(removeNode(nodes,id),parent,target);
+}
+export function bindingFor(source:ProjectSource|undefined,inputs:ActiveInputs|null):{source_id:string;table_id:string}|null{
+ if(source?.kind==='catalog')return {source_id:source.source_id,table_id:source.table_id};
+ if(source?.kind==='configured'){const l=inputs?.configured.find(l=>l.id===source.layer_id);if(l?.source_id&&l.table_id)return {source_id:l.source_id,table_id:l.table_id};}
+ return null;
+}
+export function nodeBinding(node:ProjectNode|undefined,draft:ProjectDraft,inputs:ActiveInputs|null){
+ if(!node)return null;
+ const leaves=node.kind==='layer'?[node]:flatNodes(node.children).flatMap(n=>n.node.kind==='layer'?[n.node]:[]);
+ if(!leaves.length)return null;
+ const bindings=leaves.map(l=>bindingFor(draft.sources.find(s=>s.id===l.source_id),inputs));
+ const first=bindings[0];
+ return first&&bindings.every(b=>b&&b.source_id===first.source_id&&b.table_id===first.table_id)?first:null;
+}
+export function validateProjectTree(draft:ProjectDraft,inputs:ActiveInputs|null):string|null{
+ const flat=flatNodes(draft.nodes),sources=new Set(draft.sources.map(s=>s.id));
+ if(!draft.title.trim()||new TextEncoder().encode(draft.title).length>256)return 'Введите название проекта.';
+ if(flat.length>128||draft.sources.length>128||flat.some(f=>f.depth>=8))return 'Лимит: 128 слоёв/групп, 128 источников, 8 уровней.';
+ if(sources.size!==draft.sources.length||draft.sources.some(s=>!validProjectId(s.id)))return 'Идентификаторы источников должны быть уникальными.';
+ if(new Set(flat.map(f=>f.node.id)).size!==flat.length||flat.some(f=>!validProjectId(f.node.id)||!f.node.title.trim()))return 'Идентификаторы узлов должны быть уникальными; название обязательно.';
+ if(flat.some(f=>f.node.kind==='layer'&&!sources.has(f.node.source_id)))return 'Слой ссылается на отсутствующий источник.';
+ if(flat.some(f=>!!f.node.filter&&!nodeBinding(f.node,draft,inputs)))return 'Фильтр требует одной совместимой таблицы PostGIS для всех слоёв группы.';
+ return null;
+}

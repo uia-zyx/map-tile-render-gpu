@@ -1,0 +1,423 @@
+//! Explicit multi-layer symbol and label selection. Separate layer PNGs remain
+//! independent. No greedy placement chains: higher direct neighbors block
+//! even when themselves blocked, providing deterministic tile-local evaluation.
+use crate::{
+    declutter::expanded,
+    geometry::{point_symbol, Scene, Style},
+    gpu::cpu,
+    labels::{self, Candidate},
+    marker::MarkerLayout,
+    tile::{Tile, SIZE},
+};
+use anyhow::{bail, Result};
+use image::RgbaImage;
+use rstar::{RTree, RTreeObject, AABB};
+use std::{cmp::Ordering, collections::BTreeSet};
+
+pub const SHARED_QUERY_PADDING: f64 = 1200.;
+const MAX_SHARED_FEATURES: usize = 16_384;
+const MAX_SHARED_CHECKS: usize = 2_000_000;
+
+pub(crate) struct SharedFeature {
+    pub point: Option<[f64; 2]>,
+    pub anchor: [f64; 2],
+    pub key: u64,
+    pub priority: f64,
+    pub text: String,
+    pub boxes: Vec<AABB<[f64; 2]>>,
+    pub label: Option<Candidate>,
+}
+/// Prepared project-local scene/style/image; one entry per selected visible
+/// vector layer, in geometry paint order. Layer priority precedes feature rank.
+pub struct OverlayLayer<'a> {
+    pub id: &'a str,
+    pub priority: i32,
+    pub opacity: f32,
+    pub scene: &'a Scene,
+    pub style: &'a Style,
+    pub marker: Option<(&'a MarkerLayout, &'a RgbaImage)>,
+}
+struct Ranked {
+    layer: usize,
+    feature: SharedFeature,
+}
+#[derive(Clone)]
+struct Entry {
+    rank: usize,
+    bounds: AABB<[f64; 2]>,
+}
+impl RTreeObject for Entry {
+    type Envelope = AABB<[f64; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        self.bounds
+    }
+}
+fn order(a: &Ranked, b: &Ranked, layers: &[OverlayLayer<'_>]) -> Ordering {
+    layers[b.layer]
+        .priority
+        .cmp(&layers[a.layer].priority)
+        .then_with(|| b.feature.priority.total_cmp(&a.feature.priority))
+        .then_with(|| layers[a.layer].id.cmp(layers[b.layer].id))
+        .then_with(|| a.feature.key.cmp(&b.feature.key))
+        .then_with(|| a.feature.anchor[0].total_cmp(&b.feature.anchor[0]))
+        .then_with(|| a.feature.anchor[1].total_cmp(&b.feature.anchor[1]))
+        .then_with(|| a.feature.text.cmp(&b.feature.text))
+}
+fn select(
+    mut candidates: Vec<Ranked>,
+    layers: &[OverlayLayer<'_>],
+    buffer: f64,
+) -> Result<Vec<Ranked>> {
+    if candidates.len() > MAX_SHARED_FEATURES {
+        bail!("shared overlay candidate budget exceeded");
+    }
+    candidates.sort_by(|a, b| order(a, b, layers));
+    let tree = RTree::bulk_load(
+        candidates
+            .iter()
+            .enumerate()
+            .flat_map(|(rank, c)| {
+                c.feature.boxes.iter().map(move |b| Entry {
+                    rank,
+                    bounds: expanded(*b, buffer / 2.),
+                })
+            })
+            .collect(),
+    );
+    let mut checks = 0usize;
+    let mut selected = BTreeSet::new();
+    for (rank, c) in candidates.iter().enumerate() {
+        let mut blocked = false;
+        'boxes: for b in &c.feature.boxes {
+            for e in tree.locate_in_envelope_intersecting(&expanded(*b, buffer / 2.)) {
+                checks += 1;
+                if checks > MAX_SHARED_CHECKS {
+                    bail!("shared overlay collision comparison budget exceeded");
+                }
+                if e.rank < rank {
+                    blocked = true;
+                    break 'boxes;
+                }
+            }
+        }
+        if !blocked {
+            selected.insert(rank);
+        }
+    }
+    Ok(candidates
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, c)| selected.contains(&i).then_some(c))
+        .collect())
+}
+pub fn composite_rgba(dst: &mut [u8], src: &[u8], opacity: f32) {
+    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let a = s[3] as f32 / 255. * opacity;
+        if a <= 0. {
+            continue;
+        }
+        let da = d[3] as f32 / 255.;
+        let alpha = a + da * (1. - a);
+        for i in 0..3 {
+            d[i] = ((s[i] as f32 * a + d[i] as f32 * da * (1. - a)) / alpha)
+                .round()
+                .clamp(0., 255.) as u8;
+        }
+        d[3] = (alpha * 255.).round().clamp(0., 255.) as u8;
+    }
+}
+/// Paint selected bundles above already-composited ordered base geometry.
+/// Same CPU overlay for CPU/GPU base. Each layer opacity applies once to its
+/// own markers + labels. A point plus its actual text is retained as a bundle.
+/// Nonpoint/repeated line labels enter individually with their own text bounds.
+pub fn paint_shared(
+    layers: &[OverlayLayer<'_>],
+    tile: Tile,
+    buffer: f64,
+    rgba: &mut [u8],
+) -> Result<usize> {
+    if layers.len() > 8
+        || !buffer.is_finite()
+        || !(0. ..=32.).contains(&buffer)
+        || rgba.len() != SIZE as usize * SIZE as usize * 4
+    {
+        bail!("invalid shared overlay size, buffer or layer count");
+    }
+    let mut candidates = Vec::new();
+    let mut ids = BTreeSet::new();
+    for (layer, l) in layers.iter().enumerate() {
+        if !ids.insert(l.id) || !l.opacity.is_finite() || !(0. ..=1.).contains(&l.opacity) {
+            bail!("invalid or duplicate shared overlay layer");
+        }
+        if l.opacity == 0. {
+            continue;
+        }
+        for feature in l
+            .scene
+            .shared_features(tile, l.style, l.marker.map(|m| m.0))?
+        {
+            if candidates.len() >= MAX_SHARED_FEATURES {
+                bail!("shared overlay candidate budget exceeded");
+            }
+            candidates.push(Ranked { layer, feature });
+        }
+    }
+    let selected = select(candidates, layers, buffer)?;
+    let mut by_layer: Vec<Vec<SharedFeature>> = (0..layers.len()).map(|_| Vec::new()).collect();
+    for c in selected {
+        by_layer[c.layer].push(c.feature);
+    }
+    let mut count = 0;
+    let mut work = 0usize;
+    for (layer, features) in layers.iter().zip(by_layer) {
+        if features.is_empty() {
+            continue;
+        }
+        let mut points = Vec::new();
+        let mut texts = Vec::new();
+        let mut mesh = Vec::new();
+        for f in features {
+            if let Some(p) = f.point {
+                if layer.marker.is_some() {
+                    points.push(p);
+                } else {
+                    point_symbol(&mut mesh, tile.pixel(p), layer.style);
+                    if mesh.len() > 1_000_000 {
+                        bail!("shared overlay point vertex budget exceeded");
+                    }
+                }
+            }
+            if let Some(c) = f.label {
+                texts.push(c);
+            }
+        }
+        let mut layer_rgba = if mesh.is_empty() {
+            vec![0; SIZE as usize * SIZE as usize * 4]
+        } else {
+            cpu(&mesh)
+        };
+        if let Some((m, pixels)) = layer.marker {
+            for p in points {
+                if m.paint(
+                    pixels,
+                    labels::world_pixel(tile.z, p),
+                    tile,
+                    &mut layer_rgba,
+                    &mut work,
+                )? {
+                    count += 1;
+                }
+            }
+        }
+        if !mesh.is_empty() {
+            count += 1;
+        }
+        if let Some(s) = &layer.style.label {
+            count += labels::paint_candidates_with_buffer(
+                texts,
+                s,
+                0.,
+                labels::tile_origin(tile),
+                SIZE as usize,
+                SIZE as usize,
+                &mut layer_rgba,
+            )?;
+        }
+        composite_rgba(rgba, &layer_rgba, layer.opacity);
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{geometry::Style, labels::LabelStyle};
+    fn point(p: [f64; 2], importance: f64, text: &str) -> Scene {
+        Scene::new(serde_json::json!({"type":"Feature","properties":{"importance":importance,"name":text},"geometry":{"type":"Point","coordinates":p}}).to_string().parse().unwrap()).unwrap()
+    }
+    fn style(color: [f32; 4]) -> Style {
+        Style {
+            point: color,
+            radius: 5.,
+            label: Some(LabelStyle {
+                priority_field: Some("importance".into()),
+                color,
+                ..LabelStyle::default()
+            }),
+            ..Style::default()
+        }
+    }
+    #[test]
+    fn actual_shared_priority_bundles_across_edge_and_same_point() {
+        let a = point([-0.5, -4.], 100., "OLD");
+        let b = point([0.5, -4.], 1., "NEW");
+        let red = style([1., 0., 0., 1.]);
+        let blue = style([0., 0., 1., 1.]);
+        let l = OverlayLayer {
+            id: "a",
+            priority: 0,
+            opacity: 1.,
+            scene: &a,
+            style: &red,
+            marker: None,
+        };
+        let h = OverlayLayer {
+            id: "b",
+            priority: 10,
+            opacity: 1.,
+            scene: &b,
+            style: &blue,
+            marker: None,
+        };
+        for tile in [Tile::new(1, 0, 1).unwrap(), Tile::new(1, 1, 1).unwrap()] {
+            let mut got = vec![0; 256 * 256 * 4];
+            let mut expected = got.clone();
+            let mut reversed = got.clone();
+            paint_shared(
+                &[OverlayLayer { ..l }, OverlayLayer { ..h }],
+                tile,
+                8.,
+                &mut got,
+            )
+            .unwrap();
+            paint_shared(&[OverlayLayer { ..h }], tile, 8., &mut expected).unwrap();
+            paint_shared(
+                &[OverlayLayer { ..h }, OverlayLayer { ..l }],
+                tile,
+                8.,
+                &mut reversed,
+            )
+            .unwrap();
+            assert_eq!(got, expected);
+            assert_eq!(got, reversed);
+            assert!(got
+                .chunks_exact(4)
+                .all(|p| p[0] == 0 || p[3] == 0 || p[2] > 0));
+        }
+        // With equal layer priority, feature rank wins and input order is immaterial.
+        let t = Tile::new(1, 1, 1).unwrap();
+        let mut got = vec![0; 256 * 256 * 4];
+        let mut expected = got.clone();
+        paint_shared(
+            &[OverlayLayer { priority: 0, ..h }, OverlayLayer { ..l }],
+            t,
+            8.,
+            &mut got,
+        )
+        .unwrap();
+        paint_shared(&[OverlayLayer { ..l }], t, 8., &mut expected).unwrap();
+        assert_eq!(got, expected);
+    }
+    #[test]
+    fn image_and_text_bundle_matches_one_wide_world_render() {
+        let a = point([0.3, -4.], 100., "LOW");
+        let b = point([0.5, -4.], 1., "HIGH");
+        let red = style([1., 0., 0., 1.]);
+        let mut blue = style([0., 0., 1., 1.]);
+        let image = image::RgbaImage::from_pixel(32, 16, image::Rgba([20, 60, 220, 210]));
+        let spec = crate::marker::PointAssetStyle {
+            asset_id: "a".repeat(64),
+            size: 32.,
+            angle: 30.,
+            anchor: crate::marker::MarkerAnchor::Bottom,
+            ..crate::marker::PointAssetStyle::default()
+        };
+        let layout = MarkerLayout::new(&spec, &image).unwrap();
+        blue.point_asset = Some(spec);
+        let layers = [
+            OverlayLayer {
+                id: "low",
+                priority: 0,
+                opacity: 1.,
+                scene: &a,
+                style: &red,
+                marker: None,
+            },
+            OverlayLayer {
+                id: "high",
+                priority: 1,
+                opacity: 1.,
+                scene: &b,
+                style: &blue,
+                marker: Some((&layout, &image)),
+            },
+        ];
+        let left = Tile::new(1, 0, 1).unwrap();
+        let right = Tile::new(1, 1, 1).unwrap();
+        let mut wide = vec![0; 512 * 256 * 4];
+        let f = b
+            .shared_features(left, &blue, Some(&layout))
+            .unwrap()
+            .remove(0);
+        let anchor = f.anchor;
+        let mut work = 0;
+        layout
+            .paint_window(&image, anchor, [0., 256.], 512, 256, &mut wide, &mut work)
+            .unwrap();
+        labels::paint_candidates(
+            vec![f.label.unwrap()],
+            blue.label.as_ref().unwrap(),
+            [0., 256.],
+            512,
+            256,
+            &mut wide,
+        )
+        .unwrap();
+        for (x, tile) in [left, right].into_iter().enumerate() {
+            let mut rgba = vec![0; 256 * 256 * 4];
+            paint_shared(&layers, tile, 4., &mut rgba).unwrap();
+            for y in 0..256 {
+                assert_eq!(
+                    &rgba[y * 1024..(y + 1) * 1024],
+                    &wide[y * 2048 + x * 1024..y * 2048 + x * 1024 + 1024]
+                );
+            }
+        }
+    }
+    #[test]
+    fn repeated_line_labels_share_layer_rank_without_hiding_line_geometry() {
+        let line = |name: &str| {
+            Scene::new(serde_json::json!({"type":"Feature","properties":{"name":name},"geometry":{"type":"LineString","coordinates":[[-170,-10],[170,-10]]}}).to_string().parse().unwrap()).unwrap()
+        };
+        let a = line("LOWER");
+        let b = line("HIGHER");
+        let mut red = style([1., 0., 0., 1.]);
+        let mut blue = style([0., 0., 1., 1.]);
+        for style in [&mut red, &mut blue] {
+            let l = style.label.as_mut().unwrap();
+            l.placement = crate::labels::Placement::Line;
+            l.repeat_distance = 96.;
+        }
+        let low = OverlayLayer {
+            id: "lower",
+            priority: 0,
+            opacity: 1.,
+            scene: &a,
+            style: &red,
+            marker: None,
+        };
+        let high = OverlayLayer {
+            id: "higher",
+            priority: 1,
+            opacity: 1.,
+            scene: &b,
+            style: &blue,
+            marker: None,
+        };
+        for tile in [Tile::new(1, 0, 1).unwrap(), Tile::new(1, 1, 1).unwrap()] {
+            let mut shared = vec![0; 256 * 256 * 4];
+            let mut expected = shared.clone();
+            paint_shared(
+                &[OverlayLayer { ..low }, OverlayLayer { ..high }],
+                tile,
+                4.,
+                &mut shared,
+            )
+            .unwrap();
+            paint_shared(&[OverlayLayer { ..high }], tile, 4., &mut expected).unwrap();
+            assert_eq!(shared, expected);
+            assert!(shared.chunks_exact(4).any(|p| p[3] > 0));
+            assert!(!a.vertices(tile, &red).unwrap().is_empty());
+        }
+    }
+}

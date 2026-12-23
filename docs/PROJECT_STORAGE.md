@@ -3,8 +3,9 @@
 Project storage is opt-in. Set `MAP_PROJECTS_DIR` to an absolute, private,
 server-owned writable directory (in Compose, mount a persistent volume at
 `/app/projects`). Disabled storage appears honestly in the status route.
-The server stores named style JSON and an editable project draft; neither
-operation changes active render configuration. The directory is **not** a
+The legacy storage API stores named style JSON and an editable project draft; neither
+operation changes active render configuration. Explicit activation under the new
+project API is described below. The directory is **not** a
 static web root. No upload/download of arbitrary files, no secret values, no
 client-selected DB connections, no raw SQL, and no shell execution are offered.
 
@@ -22,7 +23,8 @@ nodes, and concurrent operations, and writes via same-directory atomic rename.
 ```
 /app/projects/
   example/
-    draft.json
+    draft.json     # saved draft; not rendered
+    active.json    # explicit active snapshot, rendered by /api/projects/...
     styles/
       park.json
       road.json
@@ -58,7 +60,7 @@ placed in the project's assets directory by an operator.
   `{"assets":[{"path":"data/roads.geojson","size_bytes":1234}]}`.
 
 There is a 256 KiB request/document cap, 128 projects, 128 styles per project,
-64 sources, 128 layer/group nodes up to eight levels, 512 listed assets and
+128 sources, 128 layer/group nodes up to eight levels, 512 listed assets and
 4096 scanned directory entries per request. Four concurrent storage tasks
 maximum; exceeding returns a bounded error. Invalid styles cannot overwrite a
 valid template. Persisted files survive normal process restart.
@@ -98,14 +100,50 @@ Existing label, dash, casing, symbol, hatch style schema and validation apply.
 }
 ```
 
-Catalog aliases and filter identifiers are syntactically validated; they are
-not resolved against a live database at draft-save time. Before applying to
-live configuration, an implementation must resolve catalog ID/table aliases
-against existing configured sources, validate columns/types and parameterize
-filters, validate supported asset format/CRS and size, check duplicate IDs,
-convert draft model into the actual server config and test rendering, then
-explicitly approve an atomic config swap and restart. This release intentionally
-does not offer an apply endpoint or silently generate executable configuration.
+Catalog aliases and filter identifiers are syntactically validated when
+saving a draft; no data query occurs. Active configuration has a separate
+explicit API. Current source types are:
+- configured: immutable operator layer alias, with its source and original
+  range of permitted zooms retained, and any original catalog filters preserved;
+- catalog: server allowlisted source/table aliases, resolved to a typed,
+  read-only parameterized query at render time. Filter column/type checks are
+  performed against that table by the renderer before querying the data;
+- asset: operator-installed project-local `data/*.geojson` only, decoded
+  directly and bounded to 8 MiB total per active project. Other supported
+  draft asset extensions are not yet renderable in this scope. Unsupported
+  filters (local GeoJSON, legacy non-catalog sources) are explicitly rejected.
+
+## Active project API
+
+- `GET /api/projects`: enabled and array of active project IDs/titles.
+- `POST /api/projects/{slug}` body
+  `{"title":"Map","clone_configured":true}`: create a new project (409 if
+  active already exists), seeded with independent settings over immutable
+  configured server sources; false creates an empty project.
+- `GET /api/projects/{slug}`: returns `{"id":slug,"active":{...},"applied":true}`.
+- `PUT /api/projects/{slug}`: send the active document directly (not wrapper);
+  build and validate the snapshot, atomically persist active.json, then replace
+  the resident render snapshot. Unsupported assets/filters/unknown aliases
+  do not replace an existing active project.
+- `/api/projects/{slug}/{healthz,layers,sources,assets,styles,draft}`: project
+  metadata. Assets are metadata only; style/draft storage does not activate.
+- `/api/projects/{slug}/tiles/{layer}/{z}/{x}/{y}.png`, `/wms`, and
+  `/exports/xyz` (including capabilities/download): actual scoped rendering.
+  WMS capabilities advertise the correct project URL; project PNG responses
+  are no-store, while server tile cache is private to the snapshot.
+
+The project runtime has at most four resident snapshots and a 64-tile
+LRU per snapshot. Immutable configured geometry, GPU device, and global
+render/WMS/ZIP admission budgets are shared. It reconstructs a persisted
+project on cache miss or server restart. The local operator should restart
+to pick up any changes made directly to an active project's files.
+
+The React picker creates/opens a project (also `/?project=slug`) and saves
+current map view, styles, visibility, opacity and layer order within the existing hierarchy.
+The native structure modal can add operator-configured aliases, catalog tables or already installed local GeoJSON assets, create groups/layers, move nodes without cycles and edit one typed comparison per layer/group using actual table metadata. The complete filter tree remains available via the typed document API; complex existing expressions are retained unless explicitly replaced. Group filters require one compatible catalog table in all children; local GeoJSON filters and uploads remain unsupported.
+
+`GET /api/projects/{slug}/available-sources` lists operator-approved aliases and catalog tables for the picker; `GET /api/projects/{slug}/catalog/{source}/{table}` reuses bounded, read-only table metadata with no actual row values.
+Project namespaces are not authentication or database tenant boundaries.
 
 ## Future AI chat-to-layer proposal
 
@@ -118,5 +156,30 @@ arbitrary files or whole project directories. Define a typed *proposal* with
 operations that compiles into this draft). Require the same server-side
 validation as manual draft save, reject invented source IDs, review a
 human-readable diff before persistence, and do not give the model any
-filesystem or execution authority. No provider/chat-to-layer endpoint is
-implemented here; existing opt-in style proposals remain unchanged.
+filesystem or execution authority. AI style and chat proposals remain preview-only; they cannot change the active
+project without an explicit user review and project activation.
+
+### Project-local image symbols and AI
+Each active project uses an independent `.patterns` directory below its
+validated slug directory. Upload through `POST /api/projects/{slug}/patterns`
+and preview through `GET /api/projects/{slug}/patterns/{asset_id}`. Storing
+the same SHA identifier in two projects requires importing the bytes in each;
+unknown image patterns or point-image IDs cause activation to reject the
+configuration. A configured-source clone copies primitive defaults, not
+image assets from the legacy demo. Use the project's own import or a
+server-owned approved built-in preset. Symbol URLs never resolve arbitrary files.
+The optional server AI provider's configuration is global and write-only,
+while `/api/projects/{slug}/ai/chat` and `/ai/style/generate` validate exactly
+the selected project's active layer aliases. No geodata or credentials are
+passed to the provider. Terrain derivation uses the operator's registered DEMs
+and produces a download (does not automatically modify a project).
+
+### Project smoke checks
+
+`cargo test live_projects::tests` covers the scoped Axum router and actual PNG/WMS/ZIP render bytes.
+`python3 tests/project_scope_http_smoke.py target/debug/map-tile-render-gpu` verifies an actual standalone HTTP process restart (requires Pillow).
+Optional native UI fixture: install Playwright + Pillow, build the React app, then
+`python3 tests/project_editor_browser_smoke.py web/dist`. This checks source/group
+selection, typed filters and explicit activation over deterministic **mock APIs**;
+it does not claim a live PostGIS connection. It supports `MAP_BROWSER_EXECUTABLE`
+and `MAP_BROWSER_SHOTS` overrides.

@@ -1,0 +1,102 @@
+"""Real loopback server smoke for optional shared point/label arrangement.
+No external data; adjacent CPU XYZ, aligned WMS, shared ZIP and project scope.
+"""
+import contextlib, io, json, os, pathlib, socket, subprocess, sys, tempfile, time
+import urllib.error, urllib.request, urllib.parse, zipfile
+from PIL import Image
+
+binary=pathlib.Path(sys.argv[1]).resolve()
+O=20037508.342789244
+
+def call(base,path,method='GET',body=None):
+    req=urllib.request.Request(base+path,method=method,data=json.dumps(body).encode() if body is not None else None,headers={'Content-Type':'application/json'})
+    try:
+        with urllib.request.urlopen(req,timeout=65) as result:return result.status,result.headers,result.read()
+    except urllib.error.HTTPError as error:return error.code,error.headers,error.read()
+def ok(base,path,method='GET',body=None):
+    status,headers,raw=call(base,path,method,body)
+    assert status==200,(path,status,raw[:200]);return headers,raw
+def rgba(raw):return Image.open(io.BytesIO(raw)).convert('RGBA')
+def same(a,b):
+    assert a.size==b.size
+    assert all(x==y or (not x[3] and not y[3]) for x,y in zip(a.getdata(),b.getdata()))
+def point(color):
+    return {'fill':[0,0,0,0],'stroke':[0,0,0,0],'width':0,'point':color,'radius':8,'generalize':False,'label':{'field':'name','priority_field':'importance','color':color,'halo':[0,0,0,0],'halo_width':0,'placement':'point','size':14}}
+def feature(name,rank,geom):return {'type':'Feature','properties':{'name':name,'importance':rank},'geometry':geom}
+def collection(*features):return {'type':'FeatureCollection','features':list(features)}
+def make(root):
+    for id,name,rank in [('low','LOW',99),('high','HIGH',1)]:
+        (root/(id+'.geojson')).write_text(json.dumps(collection(feature(name,rank,{'type':'Point','coordinates':[0,-12]}))))
+    (root/'line.geojson').write_text(json.dumps(collection(feature('Road',1,{'type':'LineString','coordinates':[[-10,-20],[10,-20]]}))))
+    (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[
+      {'id':'low','kind':'geojson','title':'Low','path':'low.geojson','style':point([1,0,0,1])},
+      {'id':'high','kind':'geojson','title':'High','path':'high.geojson','style':point([0,0,1,1])},
+      {'id':'line','kind':'geojson','title':'Line','path':'line.geojson','style':{'stroke':[0,1,0,1],'width':3,'generalize':False}}
+    ]}))
+@contextlib.contextmanager
+def server(root):
+    with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+    base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') and 'OPENAI' not in k}
+    env.update(MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_AI_ENABLE='0',MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'))
+    proc=subprocess.Popen([str(binary)],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(120):
+            if proc.poll() is not None:raise AssertionError('renderer exited')
+            try:
+                health=json.loads(ok(base,'/healthz')[1]);break
+            except OSError:time.sleep(.15)
+        else:raise AssertionError('startup timeout')
+        assert health['style_features']['shared_overlap'];yield base
+    finally:
+        proc.terminate()
+        try:proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:proc.kill();proc.wait()
+def comp(base,prefix,x,layers='low,high,line',priorities='0,10,0',buffer=4):
+    q=urllib.parse.urlencode(dict(layers=layers,priorities=priorities,buffer=buffer,renderer='cpu'))
+    h,b=ok(base,f'{prefix}/composite/1/{x}/1.png?'+q);assert h['Cache-Control']=='no-store';return b
+def stitch(tiles):
+    out=Image.new('RGBA',(512,256))
+    for x,b in enumerate(tiles):out.paste(rgba(b),(x*256,0))
+    return out
+def has(img,c):return any(px[3]>0 and px[c]>150 and all(px[k]<25 for k in range(3) if k!=c) for px in img.getdata())
+def request_wms(base,prefix,layers,priorities):
+    q=urllib.parse.urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX=f'{-O},{-O},{O},0',WIDTH=512,HEIGHT=256,LAYERS=layers,STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',DECLUTTER='shared',BUFFER=4,PRIORITIES=priorities,renderer='cpu'))
+    return rgba(ok(base,prefix+'/wms?'+q)[1])
+def check_zip(base,prefix,tiles):
+    req={'zoom':1,'tile_range':{'x_min':0,'x_max':1,'y_min':1,'y_max':1},'layers':[{'id':k} for k in ['low','high','line']], 'renderer':'cpu','shared_declutter':{'buffer':4,'priorities':[0,10,0]}}
+    _,raw=ok(base,prefix+'/exports/xyz','POST',req)
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        assert z.testzip() is None
+        assert set(z.namelist())=={'composite/1/0/1.png','composite/1/1/1.png','manifest.json'}
+        for x,t in enumerate(tiles):same(rgba(z.read(f'composite/1/{x}/1.png')),rgba(t))
+        manifest=json.loads(z.read('manifest.json'));assert manifest['complete'] and manifest['expected_tiles']==2 and manifest['format']=='xyz-composite-archive-v1'
+        assert manifest['shared_declutter']=={'buffer':4.,'priorities':[0,10,0]}
+        if prefix:assert manifest['project']==prefix.rsplit('/',1)[1]
+    req['layers'][0]['opacity']=.5;assert call(base,prefix+'/exports/xyz','POST',req)[0]==400
+
+with tempfile.TemporaryDirectory() as d:
+    root=pathlib.Path(d);make(root)
+    with server(root) as b:
+        for id,c in [('low',0),('high',2)]:
+            img=stitch([ok(b,f'/tiles/{id}/1/{x}/1.png?renderer=cpu')[1] for x in [0,1]]);assert has(img,c)
+        tiles=[comp(b,'',x) for x in [0,1]];wide=stitch(tiles)
+        assert has(wide,2) and has(wide,1) and not has(wide,0)
+        same(wide,request_wms(b,'','low,high,line','0,10,0'))
+        check_zip(b,'',tiles)
+        reversed_=stitch([comp(b,'',x,'high,low,line','10,0,0') for x in [0,1]])
+        same(wide,reversed_)
+        flipped=stitch([comp(b,'',x,priorities='10,0,0') for x in [0,1]])
+        assert has(flipped,0) and has(flipped,1) and not has(flipped,2)
+        for q in ['layers=low,low','layers=unknown','layers=high&buffer=33','layers=high&priorities=1,2']:
+            assert call(b,'/composite/1/0/1.png?'+q)[0]==400,q
+        for slug,color in [('alpha',[0,0,1,1]),('beta',[1,1,0,1])]:
+            _,raw=ok(b,'/api/projects/'+slug,'POST',{'title':slug});draft=json.loads(raw)['active']
+            for node in draft['nodes']:
+                if node['id']=='high':node['style']['point']=color;node['style']['label']['color']=color
+            ok(b,'/api/projects/'+slug,'PUT',draft)
+        a=[comp(b,'/api/projects/alpha',x) for x in [0,1]];btiles=[comp(b,'/api/projects/beta',x) for x in [0,1]]
+        same(stitch(a),wide);assert stitch(btiles).tobytes()!=wide.tobytes();assert not has(stitch(btiles),2)
+        same(stitch(btiles),request_wms(b,'/api/projects/beta','low,high,line','0,10,0'));check_zip(b,'/api/projects/beta',btiles)
+        assert call(b,'/api/projects/missing/composite/1/0/1.png?layers=high')[0]==404
+        same(stitch([comp(b,'',x) for x in [0,1]]),wide)
+print('Shared composition: adjacent XYZ/WMS/ZIP parity, explicit priority, base lines, invalid input and scoped isolation PASS')

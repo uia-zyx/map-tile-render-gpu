@@ -9,12 +9,14 @@ FROM rust:1.89-bookworm AS build
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src src
+COPY examples/osm-postgis/presets examples/osm-postgis/presets
 COPY web web
 ARG MAP_FEATURES="ai-provider"
 RUN cargo build --release --locked --features "$MAP_FEATURES"
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core gdal-bin ca-certificates curl && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home renderer
+RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 gdal-bin poppler-utils ca-certificates curl && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home renderer
 WORKDIR /app
+RUN install -d -o renderer -g renderer /app/projects
 COPY --from=build /app/target/release/map-tile-render-gpu /usr/local/bin/map-tile-render-gpu
 COPY --from=web-build /app/web/dist /app/web/dist
 COPY config.json config.civil.example.json config.catalog.example.json .

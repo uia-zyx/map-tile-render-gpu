@@ -1,0 +1,119 @@
+# Monaco · 4 civilian cartographic presets
+
+All four use the **same 19 configured layers** from the actual Monaco PBF and
+Copernicus DSM example. Every preset is an editable JSON **ProjectDraft**
+with configured source aliases; it does not contain database secrets,
+connection strings, new file paths, SQL or a new geometry catalog.
+
+| Preset | Design |
+|---|---|
+| `russian-topo.json` | Civilian Soviet-inspired map: near-black outlines, dark blue hydrography, turquoise water, brown elevation contours, orange primary roads/built fabric, muted yellow-green vegetation. |
+| `osm-overview.json` | Ordinary street-map-inspired style: restrained pastels, pink-grey buildings, white minor streets, warm high-class road fills, muted blue water; contours/height labels/hillshade hidden. |
+| `usgs-civil.json` | USGS-inspired civil topography: green vegetation, blue hydrography, brown relief, strong dark local roads and red major roads, charcoal point marks. |
+| `european-topo.json` | European hiking/topo inspired by IGN and Swiss mapping: stronger shaded relief, orange-brown contours, green woodland, neutral building fills, clear warm road hierarchy. |
+
+## Start a standalone preset now
+
+From `examples/osm-postgis`:
+
+```bash
+python materialize_preset.py --list
+python materialize_preset.py --validate
+python test_presets.py
+python materialize_preset.py --preset russian-topo
+MAP_EXAMPLE_CONFIG=config.russian-topo.json docker compose up --build -d
+```
+
+The materializer writes `config.<preset>.json` alongside the original config,
+so relative DEM/vector paths remain unchanged in the example's read-only
+Docker mount. It validates all 19 layer references, refuses source/geometry
+replacement, checks style parameters and prevents widening the configured
+source zoom intervals. Running again with identical data is idempotent;
+`--force` replaces a differing generated config, never the base config.
+Change the `--preset` and `MAP_EXAMPLE_CONFIG` name for the other three. New trusted base style generalization, building aggregation, point decluttering and font/priority options are preserved when a preset does not explicitly change them. The
+example's pinned PBF/PostGIS DB is reused. No network tile provider is used.
+The default example launch remains unchanged if `MAP_EXAMPLE_CONFIG` is unset.
+
+The source drafts use the project API's configured source aliases. The
+project create form offers the four presets when the Monaco configured
+catalogue is available. The equivalent request is `POST /api/projects/<slug>`
+with JSON `{"title":"Monaco","preset":"russian-topo"}`. The server validates
+the primitive draft against configured source aliases and zoom limits,
+installs the finite bundled library in the new project's private symbol
+store, then activates the preset with normalized symbol references. Existing
+projects are not overwritten. An ordinary project receives no automatic
+built-in imports. `python materialize_preset.py --preset russian-topo --draft`
+creates a primitive editable draft without the runtime-installed assets; the
+explicit preset-create workflow applies the trusted SVG library.
+For standalone configuration the materializer adds the `builtin_preset`
+selector; the server normalizes assets into `MAP_PATTERNS_DIR` at startup.
+
+## Scale and labels
+
+For each style, local streets and paths appear later than major roads;
+settlement labels outrank detailed POIs; index contours appear earlier and
+are larger than ordinary contours in terrain-oriented variants. The exact
+visibility and label thresholds are editable in the JSON via `min_zoom`,
+`max_zoom`, `label.min_zoom`, `label.max_zoom`, and `repeat_distance`. Sizes
+(`style.width`, `style.radius`, `label.size`) are fixed screen pixels in
+native XYZ rendering, not growing geographic objects. WMS may resample to
+a different requested resolution. This implementation changes the visible
+classes and label hierarchy by zoom; continuous width/size curves and paper
+millimetre scale rules are a further renderer extension, not simulated by
+misstating XYZ zoom as a geographic paper scale.
+
+Contours/heights remain metres from the supplied DSM even for the
+USGS-inspired version; the product neither converts to feet nor treats local
+DSM extrema as surveyed control points. OSM road class is an actual source
+attribute; pavement or access restrictions cannot be inferred merely from
+road class, and those attributes are not in the demo import. The presets
+separate major, secondary, local routes and walking paths without inventing
+surface or legal access data. OSM-like retains a faint hypsometric base,
+because the example does not have a complete polygon land/water background;
+no external standard OSM tiles or copied CartoCSS are used.
+
+## Civilian SVG asset library
+
+The `symbols/` folder contains 56 original editable vectors, each with a
+32×32 viewBox, simple safe static shape/path syntax, a stable suggested screen
+size and anchor in `manifest.json`. Twelve are usable repeated polygon fills
+(e.g. woodland, scrub, orchard, meadow, marsh, vineyard, rocky ground,
+settlement stipple); 44 are civilian point symbols. Each preset applies its
+own general POI mark plus settlement and spot-height marks; the three
+terrain-oriented presets use a forest fill pattern. The ordinary street-map
+preserves a plain forest fill. This is intentionally a *layer-wide* style:
+the shared POI layer currently contains different classes, and a single
+preset marker does not pretend they all have the same object category.
+To assign school, museum etc. individually, create category-filtered layers
+in the project editor and choose a symbol in the point asset library modal.
+The pattern modal likewise offers the installed 12 fill patterns. After
+selection, size, anchor, repeat distance, rotation and opacity remain editable.
+Original source SVGs remain editable under version control; the import service
+stores only an immutable normalized PNG for rendering. The library is installed
+from a closed build-time registry, no paths/URLs/remote SVG are accepted by
+preset creation, and another project cannot read these assets until its own
+local install. Installation is content-addressed and idempotent on restart.
+The current forest source combines vegetation classes; the presets use a
+general forest pattern, not a claim about vegetation species. The library
+contains generic civilian symbols; no tactical signs or copied source artwork.
+
+## Cartographic references and limitations
+
+* Private supplied reference: *Условные знаки для топографических карт
+  масштабов 1:200 000 и 1:500 000*, 1983, table 26 (printed p.30). Its print
+  ink families are black outlines, blue hydrography, turquoise water fill,
+  brown relief, orange urban/paved-road fill, green woods/gardens, and purple
+  selected characteristics. The palette uses approximate screen RGB sampled
+  from the supplied scan, with small adjustments for monitor contrast; no
+  scan page, swatch image or source artwork is published. Approximate scan
+  RGB values are not measured official ink colorimetry and cannot guarantee
+  calibrated print fidelity. Orange built symbols here are a presentation
+  choice, not a claim about a place's population class.
+* [OpenStreetMap Carto: own open CartoCSS project and design overview](https://github.com/openstreetmap-carto/openstreetmap-carto) and its [roads style source](https://github.com/openstreetmap-carto/openstreetmap-carto/blob/master/style/roads.mss): hierarchy, light area fills and increasingly detailed roads at higher zoom. Our styles are freshly defined, not copied style code or standard tile usage.
+* [USGS US Topo cartographic symbol guide](https://www.usgs.gov/ngp-standards-and-specifications/us-topo-map-symbol-guide) and [Topographic Map Symbols](https://pubs.usgs.gov/gip/TopographicMapSymbols/topomapsymbols.pdf): broad civilian color and line conventions.
+* [IGN map-reading guidance](https://www.ign.fr/mag/apprendre-lire-une-carte-en-cinq-etapes) and [swisstopo map content](https://www.swisstopo.admin.ch/en/map-content): detailed terrain/communications/paths, scale selection and shaded-relief conventions.
+
+These are **original styles inspired by general cartographic conventions**,
+not exact, certified replicas of the named services or official topographic
+map sheets. No official marks or source artwork are redistributed. All
+actual geodata attribution from the original Monaco config is preserved.

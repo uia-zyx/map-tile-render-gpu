@@ -23,10 +23,13 @@ services:
         required: false
     environment:
       HOME: /tmp
+      MAP_ALLOWED_HOSTS: "${MAP_ALLOWED_HOSTS:-}"
+      MAP_ALLOWED_ORIGINS: "${MAP_ALLOWED_ORIGINS:-}"
       MAP_RENDERER: "${MAP_RENDERER:-auto}"
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
       MAP_CONFIG: "${MAP_CONFIG:-/app/config.json}"
       MAP_PROJECTS_DIR: /app/projects
+      MAP_PATTERNS_DIR: /app/projects/.patterns-demo
       MAP_AI_ENABLE: "${MAP_AI_ENABLE:-auto}"
       MAP_AI_BASE_URL: "${MAP_AI_BASE_URL:-https://api.openai.com/v1}"
       MAP_AI_MODEL: "${MAP_AI_MODEL:-}"
@@ -37,6 +40,7 @@ services:
       MAP_AI_MAX_COMPLETION_TOKENS: "${MAP_AI_MAX_COMPLETION_TOKENS:-768}"
       MAP_AI_REQUESTS_PER_MINUTE: "${MAP_AI_REQUESTS_PER_MINUTE:-6}"
       MAP_AI_ALLOW_HTTP: "${MAP_AI_ALLOW_HTTP:-0}"
+      MAP_AI_PDF_VISION: "${MAP_AI_PDF_VISION:-0}"
       # Only selected configured connection variable is passed, never all host env.
       MAP_DB_DSN: "${MAP_DB_DSN:-}"
       MAP_CITY_READONLY_DSN: "${MAP_CITY_READONLY_DSN:-}"
