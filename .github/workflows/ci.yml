@@ -8,6 +8,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --prefix web && npm test --prefix web && npm run build --prefix web
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core python3-pil
       - run: cargo test --locked
       - name: PostGIS read-only integration fixture
@@ -65,6 +69,7 @@ jobs:
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
           curl -f localhost:8080/healthz
           curl -f localhost:8080/layers
-          curl -f localhost:8080/
+          curl -f localhost:8080/ | grep -q 'id="root"'
+          curl -f localhost:8080/docs | grep -q "Документация движка"
       - if: always()
         run: docker compose down

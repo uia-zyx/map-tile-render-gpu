@@ -1,5 +1,6 @@
 mod ai;
 mod export;
+mod web;
 mod wms;
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -400,9 +401,6 @@ impl App {
         }
     }
 }
-async fn home() -> Html<&'static str> {
-    Html(include_str!("../web/index.html"))
-}
 async fn docs() -> Html<&'static str> {
     Html(include_str!("../web/docs.html"))
 }
@@ -471,7 +469,6 @@ async fn main() -> Result<()> {
     tracing::info!(backend=%app.backend,adapter=?app.adapter,software=app.software,layers=app.layers.len(),"map renderer ready");
     let catalog_router = catalog::router(app.catalog.clone());
     let router = Router::new()
-        .route("/", get(home))
         .route("/docs", get(docs))
         .route("/healthz", get(health))
         .route("/ai/style/status", get(ai::status))
@@ -492,7 +489,8 @@ async fn main() -> Result<()> {
         )
         .route("/tiles/{id}/{z}/{x}/{y}", get(tile))
         .with_state(app)
-        .merge(catalog_router);
+        .merge(catalog_router)
+        .merge(web::router()?);
     let addr = std::env::var("MAP_BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     axum::serve(tokio::net::TcpListener::bind(&addr).await?, router)
         .with_graceful_shutdown(async {

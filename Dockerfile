@@ -1,3 +1,10 @@
+FROM node:22-bookworm AS web-build
+WORKDIR /app/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
 FROM rust:1.89-bookworm AS build
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
@@ -9,9 +16,10 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core gdal-bin ca-certificates curl && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home renderer
 WORKDIR /app
 COPY --from=build /app/target/release/map-tile-render-gpu /usr/local/bin/map-tile-render-gpu
+COPY --from=web-build /app/web/dist /app/web/dist
 COPY config.json .
 COPY data data
-ENV MAP_BIND=0.0.0.0:8080 MAP_CONFIG=/app/config.json MAP_RENDERER=auto
+ENV MAP_BIND=0.0.0.0:8080 MAP_CONFIG=/app/config.json MAP_RENDERER=auto MAP_WEB_DIST=/app/web/dist
 USER renderer
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1

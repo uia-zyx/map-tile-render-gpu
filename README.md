@@ -9,7 +9,7 @@ docker compose up --build
 # http://localhost:8080
 ```
 
-Один контейнер обслуживает Rust API и встроенный веб-интерфейс. Порт меняется через `MAP_PORT`. Без аппаратного GPU доступен отдельный CPU-растеризатор: `MAP_RENDERER=cpu docker compose up --build`. Автоматический режим использует доступный GPU-адаптер или, при его отсутствии, CPU. Программный Vulkan/OpenGL адаптер обозначается в `/healthz` как software, это не аппаратное ускорение.
+Один контейнер обслуживает Rust API и production React + TypeScript + OpenLayers веб-интерфейс (сборка Vite во втором этапе Docker). Порт меняется через `MAP_PORT`. Без аппаратного GPU доступен отдельный CPU-растеризатор: `MAP_RENDERER=cpu docker compose up --build`. Автоматический режим использует доступный GPU-адаптер или, при его отсутствии, CPU. Программный Vulkan/OpenGL адаптер обозначается в `/healthz` как software, это не аппаратное ускорение.
 
 Для Linux с настроенным драйвером и /dev/dri:
 
@@ -21,7 +21,7 @@ docker compose -f compose.yml -f compose.gpu.yml up --build
 
 Используйте фактические группы вашего хоста. NVIDIA и другие платформы требуют соответствующей настройки драйвера/контейнера; не проверены на физическом GPU.
 
-Из исходников: Rust 1.89+, `cargo run --locked --release`, при использовании векторных/растровых GDAL источников также установите `gdal-bin`. `MAP_CONFIG=/path/config.json`, `MAP_BIND=127.0.0.1:8080`, `MAP_RENDERER=auto|gpu|cpu`, `MAP_GPU_BACKEND=auto|vulkan|gl`. Не используйте открытый публичный сервер с недоверенным конфигом. Настройте TLS, аутентификацию и лимиты на reverse proxy.
+Из исходников: Node.js 22+, `npm ci --prefix web && npm run build --prefix web`, Rust 1.89+, `cargo run --locked --release`. Rust автоматически обслуживает `web/dist`, либо путь из `MAP_WEB_DIST`. Только для локальных Rust-тестов без frontend build доступен встроенный legacy UI, при использовании векторных/растровых GDAL источников также установите `gdal-bin`. `MAP_CONFIG=/path/config.json`, `MAP_BIND=127.0.0.1:8080`, `MAP_RENDERER=auto|gpu|cpu`, `MAP_GPU_BACKEND=auto|vulkan|gl`. Не используйте открытый публичный сервер с недоверенным конфигом. Настройте TLS, аутентификацию и лимиты на reverse proxy.
 
 ## Реализовано
 

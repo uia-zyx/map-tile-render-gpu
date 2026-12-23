@@ -1,0 +1,17 @@
+export type Renderer='auto'|'cpu'|'gpu';
+export type Rgba=[number,number,number,number];
+export type LabelStyle={field:string;size:number;color:Rgba;halo:Rgba;halo_width:number;placement:"auto"|"point"|"line"|"polygon";suffix:string;priority_field?:string;repeat_distance:number;min_zoom:number;max_zoom:number};
+export type Style={fill:Rgba;stroke:Rgba;point:Rgba;width:number;radius:number;generalize:boolean;label?:LabelStyle|null;dash?:[number,number]|null};
+export type Layer={id:string;title:string;kind:string;visible:boolean;opacity:number;min_zoom:number;max_zoom:number;style:Style|null;override:Style|null;geometry_type?:string;source_id?:string;table_id?:string;filter?:unknown};
+export type HomeView={lon:number;lat:number;zoom:number};
+export type Health={status:string;backend?:string;adapter?:string|null;software?:boolean;gpu_available?:boolean;view?:HomeView|null;style_features?:{labels?:boolean;dash?:boolean}};
+export type Bounds=[number,number,number,number];
+export type TileRange={x_min:number;x_max:number;y_min:number;y_max:number};
+export type Template={name:string;style:Style};
+export type GroupNode={kind:'group';id:string;title:string;filter?:unknown;children:CatalogNode[]};
+export type LeafNode={kind:'layer';layer_id:string;filter?:unknown};
+export type CatalogNode=GroupNode|LeafNode;
+export type CatalogTable={id:string;schema:string;table:string;geometry_column:string};
+export type CatalogSource={id:string;title:string;tables:CatalogTable[]};
+export type Catalog={sources:CatalogSource[];trees:{source_id:string;table_id:string;nodes:CatalogNode[]}[]};
+export type ExportCaps={format:'zip';max_tiles:number;max_layers:number;max_bytes:number;max_seconds:number;max_concurrent:number;partial_manifest:boolean};

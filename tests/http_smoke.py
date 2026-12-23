@@ -35,5 +35,18 @@ try:request('/wms?'+urllib.parse.urlencode(params));raise AssertionError('unsupp
 except urllib.error.HTTPError as e:assert e.code==400 and b'ServiceException' in e.read()
 try:request('/tiles/buildings/23/0/0.png');raise AssertionError('invalid zoom accepted')
 except urllib.error.HTTPError as e:assert e.code==400
-assert b'<canvas' in request('/')
+home=request('/')
+if b'id="root"' in home:
+ import re
+ assets=re.findall(rb'(?:src|href)="(/assets/[^"]+)"',home)
+ assert assets
+ for asset in assets:
+  req=urllib.request.Request(base+asset.decode())
+  with urllib.request.urlopen(req,timeout=30) as response:
+   assert response.status==200 and response.read(),asset
+   assert response.headers.get('Content-Type','').startswith(('text/javascript','text/css')),asset
+else:
+ assert b'<canvas' in home
+try:request('/assets/nonexistent.js');raise AssertionError('missing asset accepted')
+except urllib.error.HTTPError as e:assert e.code==404
 print('HTTP smoke PASS')

@@ -8,3 +8,6 @@ target
 .local-vulkan
 
 .env.ai
+
+web/node_modules
+web/dist

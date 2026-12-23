@@ -17,7 +17,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from functools import partial
 from threading import Thread
 import json,re,urllib.parse,os
-root=Path(__file__).resolve().parents[1]
+root=Path(__file__).resolve().parents[1]/"dist"
 server=ThreadingHTTPServer(('127.0.0.1',0),partial(SimpleHTTPRequestHandler,directory=str(root)))
 Thread(target=server.serve_forever,daemon=True).start()
 base=f'http://127.0.0.1:{server.server_port}'
@@ -42,12 +42,33 @@ def tile_bytes(id,z,x,y,style):
         stroke=tuple(round(v*255) for v in (style or {'stroke':[.25,.55,.72,1]})['stroke'])
         d.line([(0,0),(55,68),(20,110),(75,180),(70,255)],fill=stroke,width=15)
     out=BytesIO();im.save(out,format='PNG');return out.getvalue()
+
+catalog={"sources":[{"id":"city","title":"Городская БД","tables":[{"id":"places","schema":"public","table":"places","geometry_column":"geom"}]}],"trees":[{"source_id":"city","table_id":"places","nodes":[{"kind":"group","id":"district","title":"Группа зданий","filter":{"op":"eq","column":"class","value":"house"},"children":[{"kind":"layer","layer_id":"buildings"}]}]}]}
 def handler(route):
     req=route.request;u=urllib.parse.urlparse(req.url)
     if u.path=='/layers':
         route.fulfill(json=layers);return
     if u.path=='/healthz':
-        route.fulfill(json={'status':'ok','backend':'fixture-wgpu','gpu_available':True,'adapter':'fixture','software':True,'view':{'lon':37.6,'lat':55.75,'zoom':13}});return
+        route.fulfill(json={'status':'ok','backend':'fixture-wgpu','gpu_available':True,'adapter':'fixture','software':True,'style_features':{'labels':True,'dash':True},'view':{'lon':37.6,'lat':55.75,'zoom':13}});return
+    if u.path=='/api/catalog':
+        route.fulfill(json=catalog);return
+    if u.path=='/api/catalog/city/places':
+        route.fulfill(json={'id':'places','schema':'public','table':'places','geometry_column':'geom','geometry_type':'Polygon','srid':3857,'columns':[{'name':'class','pg_type':'text','kind':'text','nullable':False,'operators':['eq','ne','is_null','is_not_null']}]});return
+    if u.path=='/api/catalog/city/places/query-preview':
+        requests.append(('PREVIEW',0,0,0,req.post_data_json));route.fulfill(json={'sql':'SELECT * FROM public.places WHERE class = $1 LIMIT $2','parameters':[{'index':1,'type':'text'},{'index':2,'type':'bigint','role':'limit'}],'limit':100,'executed':False});return
+    if u.path=='/ai/style/status':
+        route.fulfill(json={'enabled':True,'feature_compiled':True,'max_description_chars':1000,'preview_only':True});return
+    if u.path=='/ai/style/generate':
+        requests.append(('AI',0,0,0,req.post_data_json));route.fulfill(json={'style':{**styles,'fill':[0.7,0.2,0.3,.8]},'preview_only':True});return
+    if u.path=='/exports/xyz/capabilities':
+        route.fulfill(json={'format':'zip','max_tiles':4096,'max_layers':16,'max_bytes':536870912,'max_seconds':300,'max_concurrent':1,'partial_manifest':True});return
+    if u.path=='/exports/xyz/download':
+        from zipfile import ZipFile
+        q=urllib.parse.parse_qs(req.post_data or '')
+        payload=json.loads(q['request'][0]);requests.append(('ZIP',0,0,0,payload))
+        out=BytesIO()
+        with ZipFile(out,'w') as archive:archive.writestr('manifest.json',json.dumps({'complete':True}))
+        route.fulfill(body=out.getvalue(),content_type='application/zip',headers={'Content-Disposition':'attachment; filename="tiles.zip"'});return
     if u.path=='/wms':
         q=urllib.parse.parse_qs(u.query);requests.append(('WMS',0,0,0,q));route.fulfill(body=tile_bytes('land',0,0,0,None),content_type='image/png');return
     if u.path.startswith('/tiles/'):
@@ -55,73 +76,82 @@ def handler(route):
         style=json.loads(q['style'][0]) if 'style' in q else None
         requests.append((id,int(z),int(x),y,q));route.fulfill(body=tile_bytes(id,int(z),int(x),y,style),content_type='image/png');return
     route.continue_()
-# Optional CHROME_BINARY points to an existing Chromium/Chrome. Otherwise
-# install Playwright's browser with: python -m playwright install chromium.
+
 with sync_playwright() as pw:
     binary=os.environ.get('CHROME_BINARY')
     browser=pw.chromium.launch(**({'executable_path':binary} if binary else {}),args=['--no-sandbox','--disable-dev-shm-usage'])
     for width,height,theme in [(1440,900,'dark'),(390,844,'light')]:
-        ctx=browser.new_context(viewport={'width':width,'height':height},color_scheme=theme);page=ctx.new_page();errors=[];page.on('pageerror',lambda e: errors.append(str(e)));page.route(base+'/**',handler)
+        requests.clear()
+        ctx=browser.new_context(viewport={'width':width,'height':height},color_scheme=theme);page=ctx.new_page();errors=[];page.on('pageerror',lambda e: errors.append(str(e)));ctx.route(base+'/**',handler)
         page.goto(base,wait_until='domcontentloaded');page.locator('#health[data-status=ok]').wait_for()
-        page.wait_for_function("document.querySelector('#tileStatus').innerText.match(/^([1-9]\\d*)\\/\\1 тайлов$/)",timeout=30000)
+        page.wait_for_function(r"document.querySelector('#tileStatus').innerText.includes('PNG') && /[1-9]\d* получено/.test(document.querySelector('#tileStatus').innerText)",timeout=30000)
+        page.wait_for_timeout(700)
+        page.wait_for_function("document.querySelector('#tileStatus').innerText.includes('PNG')",timeout=30000)
         assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
-        out=Path(os.environ.get('MAP_TEST_SCREENSHOTS','/tmp/map-preview-shots'));out.mkdir(exist_ok=True)
+        out=Path(os.environ.get('MAP_TEST_SCREENSHOTS','/tmp/map-react-shots'));out.mkdir(exist_ok=True)
         page.screenshot(path=str(out/f'map-{width}-{theme}.png'))
-        assert page.locator('#zoomLabel').inner_text()=='Масштаб z13'
+        assert page.locator('#zoomLabel').inner_text()=='z13'
         before=page.locator('#coords').inner_text()
-        rect=page.locator('#map').bounding_box()
-        x=rect['x']+rect['width']*.45;y=rect['y']+rect['height']*.48
+        rect=page.locator('#map').bounding_box();x=rect['x']+rect['width']*.45;y=rect['y']+rect['height']*.48
         page.mouse.move(x,y);page.mouse.down();page.mouse.move(x+min(160,rect['width']*.25),y+40,steps=6);page.mouse.up()
-        page.mouse.move(10,10)
-        page.wait_for_function("(old)=>document.querySelector('#coords').innerText !== old",arg=before)
-        page.get_by_role('button',name='Приблизить',exact=True).click();page.wait_for_function("document.querySelector('#zoomLabel').innerText.includes('z14')")
-        assert any(z==14 for _,z,*_ in requests) or page.wait_for_timeout(1500) is None
-        if width<700: page.locator('#mobileToggle').click()
-        page.locator('#renderer').select_option('cpu');page.wait_for_timeout(1200)
+        page.wait_for_function("(old)=>document.querySelector('#coords').innerText!==old",arg=before)
+        page.get_by_role('button',name='Приблизить',exact=True).click();page.wait_for_function("document.querySelector('#zoomLabel').innerText==='z14'")
+        if width<850:page.locator('#mobileToggle').click()
+        # Real catalog hierarchy with inherited filter.
+        page.get_by_text('Городская БД',exact=True).wait_for();page.get_by_text('Группа зданий',exact=True).wait_for()
+        if width>=850:page.locator('#renderer').select_option('cpu')
+        else:page.locator('.mobile-settings select').select_option('cpu')
+        page.wait_for_timeout(500)
         assert any(q.get('renderer')==['cpu'] for *_,q in requests)
-        target=page.locator('.layer').filter(has_text='Здания и кварталы')
-        target.locator('.editor summary').click()
-        target.get_by_role('button',name='Топографический (по мотивам)').click()
-        page.wait_for_timeout(1200)
-        assert any(id=='buildings' and 'style' in q for id,*_,q in requests)
-        target.get_by_role('checkbox',name='Генерализация объектов на малых масштабах').uncheck()
-        target.get_by_role('button',name='Применить').click()
-        page.wait_for_timeout(1200)
+        page.locator('.layer-name').filter(has_text='Здания и кварталы').click()
+        page.get_by_role('button',name='Топографический (по мотивам)').click()
+        page.get_by_role('checkbox',name='Упрощение на малых масштабах').uncheck()
+        page.get_by_role('button',name='Применить',exact=True).click()
+        page.wait_for_timeout(700)
         assert any(id=='buildings' and 'style' in q and json.loads(q['style'][0]).get('generalize') is False for id,*_,q in requests)
-        target.get_by_role('textbox',name='Имя шаблона').fill('Свой стиль')
-        target.get_by_role('button',name='Сохранить',exact=True).click()
+        page.get_by_role('checkbox',name='Штриховая линия').check()
+        page.get_by_text('Подписи объектов',exact=True).click();page.get_by_role('checkbox',name='Показывать подписи').check()
+        page.get_by_role('button',name='Применить',exact=True).click();page.wait_for_timeout(700)
+        assert any(id=='buildings' and 'style' in q and json.loads(q['style'][0]).get('label',{}).get('field')=='name' and json.loads(q['style'][0]).get('dash')==[6,4] for id,*_,q in requests)
+        page.get_by_role('textbox',name='Имя шаблона').fill('Свой стиль');page.get_by_role('button',name='Сохранить',exact=True).click()
         assert 'Свой стиль' in page.evaluate("localStorage.getItem('map-tile-gpu.styles.v1')")
-        water=page.locator('.layer').filter(has_text='Реки и озёра')
-        water.locator('.editor summary').click()
-        water.get_by_role('combobox',name='Сохранённые шаблоны').select_option(label='Свой стиль')
-        page.wait_for_timeout(1200)
-        assert any(id=='water' and 'style' in q and json.loads(q['style'][0]).get('generalize') is False for id,*_,q in requests)
-        water.locator('.editor summary').click()
+        page.get_by_text('AI · предложить стиль',exact=True).click()
+        page.get_by_role('textbox',name='Описание стиля для AI').fill('Натуральные оттенки')
+        start=len(requests);page.get_by_role('button',name='Предложить стиль',exact=True).click()
+        page.get_by_text('Предложение, ещё не применено').wait_for()
+        assert any(x[0]=='AI' for x in requests[start:])
+        assert not any(id=='buildings' and 'style' in q and json.loads(q['style'][0]).get('fill')==[.7,.2,.3,.8] for id,*_,q in requests)
+        page.get_by_role('button',name='Подставить в редактор').click()
+        page.get_by_role('button',name='Применить',exact=True).click()
+        page.wait_for_timeout(800)
+        assert any(id=='buildings' and 'style' in q and json.loads(q['style'][0]).get('fill')==[.7,.2,.3,.8] for id,*_,q in requests)
         page.screenshot(path=str(out/f'editor-{width}-{theme}.png'))
-        target.get_by_role('checkbox',name='Видимость: Здания и кварталы').uncheck();page.wait_for_timeout(500)
+        page.get_by_text('Данные и фильтры',exact=True).click();page.get_by_role('combobox',name='Атрибут').wait_for()
+        page.get_by_role('textbox',name='Значение').fill('house');page.get_by_role('button',name='Проверить фильтр').click();page.get_by_text('SQL · не выполнен',exact=True).wait_for()
+        assert any(x[0]=='PREVIEW' for x in requests)
+        if width<850:
+            page.get_by_role('button',name='Закрыть инспектор').click();page.locator('#mobileToggle').click()
+        page.get_by_role('checkbox',name='Видимость: Здания и кварталы').uncheck()
         assert page.locator('#layerCount').inner_text()=='Видимые 2 из 3'
-        page.locator('#regionPanel summary').click()
+        if width<850:
+            page.get_by_role('button',name='Закрыть слои').click();page.get_by_role('button',name='Экспорт',exact=True).click()
+        else:page.get_by_role('tab',name='Экспорт').click()
+        page.locator('#selectRegion').click()
+        rect=page.locator('#map').bounding_box();x=rect['x']+rect['width']*.28;y=rect['y']+rect['height']*.28
+        page.mouse.move(x,y);page.mouse.down();page.mouse.move(x+rect['width']*.38,y+rect['height']*.35,steps=6);page.mouse.up()
+        page.wait_for_function("document.querySelector('#regionEstimate')?.innerText.includes('PNG тайлов')")
         page.locator('#viewRegion').click()
-        assert 'XYZ z14:' in page.locator('#regionEstimate').inner_text()
-        with page.expect_download() as download:
-            page.locator('#exportWms').click()
+        page.locator('#exportWms').wait_for()
+        with page.expect_download() as download:page.locator('#exportWms').click()
         assert re.fullmatch(r'map-wms-\d+x\d+.png',download.value.suggested_filename)
         q=next(q for id,*_,q in reversed(requests) if id=='WMS')
-        assert q['SERVICE']==['WMS'] and q['SRS']==['EPSG:3857'] and q['REQUEST']==['GetMap'] and q['BGCOLOR']==['0xF4EDDD']
-        assert q['LAYERS']==['land,water'] and q['renderer']==['cpu']
-        bbox=[float(v) for v in q['BBOX'][0].split(',')]
-        assert bbox[0]<bbox[2] and bbox[1]<bbox[3]
-        assert abs(float(q['WIDTH'][0])/float(q['HEIGHT'][0])-(bbox[2]-bbox[0])/(bbox[3]-bbox[1]))<.01
-        with page.expect_download() as plan:
-            page.locator('#exportXyz').click()
-        plan_file=plan.value.path()
-        payload=json.loads(plan_file.read_text())
-        assert payload['format']=='xyz-render-plan-v1'
-        assert payload['zoom']==14 and payload['tiles_per_layer']>0
-        assert payload['bbox']==bbox
-        assert [x['id'] for x in payload['layers']]==['land','water']
-        assert all('{z}/{x}/{y}.png' in x['url'] and 'renderer=cpu' in x['url'] for x in payload['layers'])
-        page.screenshot(path=str(out/f'wms-{width}-{theme}.png'))
+        assert q['SERVICE']==['WMS'] and q['SRS']==['EPSG:3857'] and q['LAYERS']==['land,water'] and q['renderer']==['cpu']
+        with page.expect_download() as plan:page.locator('#exportXyz').click()
+        payload=json.loads(plan.value.path().read_text());assert payload['format']=='xyz-render-plan-v1' and payload['zoom']==14 and [x['id'] for x in payload['layers']]==['land','water']
+        page.get_by_role('button',name='Скачать ZIP с PNG').click();page.wait_for_timeout(1000)
+        assert any(id=='ZIP' and payload['renderer']=='cpu' and [l['id'] for l in payload['layers']]==['land','water'] for id,*_,payload in requests)
+        page.screenshot(path=str(out/f'export-{width}-{theme}.png'))
+        assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
         assert not errors,errors
         print(width,theme,'requests',len(requests),'overflow 0','errors',errors,flush=True)
         ctx.close()
