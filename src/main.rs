@@ -410,7 +410,22 @@ async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     )
 }
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
-    Json(s.layers.iter().map(|l|{let c=&l.cfg;let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom});if !matches!(c.kind,Kind::Raster|Kind::Hillshade){val["style"]=serde_json::to_value(&c.style).unwrap();}val}).collect())
+    Json(s.layers.iter().map(|l|{
+        let c=&l.cfg;
+        let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom});
+        if !matches!(c.kind,Kind::Raster|Kind::Hillshade){val["style"]=serde_json::to_value(&c.style).unwrap();}
+        if let Some(scene)=&l.scene {
+            let metadata=scene.metadata();
+            val["geometry_type"]=serde_json::json!(metadata.geometry_type);
+            val["feature_count"]=serde_json::json!(metadata.feature_count);
+            val["geometry_parts"]=serde_json::json!({"points":metadata.point_parts,"lines":metadata.line_parts,"polygons":metadata.polygon_parts});
+        }
+        if let Some(binding)=&l.catalog_leaf{
+            val["source_id"]=serde_json::json!(binding.source_id());
+            val["table_id"]=serde_json::json!(binding.table.id);
+        }
+        val
+    }).collect())
 }
 #[derive(Deserialize)]
 struct TileQuery {

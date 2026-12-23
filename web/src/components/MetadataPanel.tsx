@@ -23,7 +23,7 @@ export function MetadataPanel({catalog,layer,onGeometry}:{catalog:Catalog|null;l
   const r=await postJson<{sql:string;parameters:unknown[];executed:boolean}>(path+'/query-preview',{filter,limit});if(r.executed!==false)throw Error('Сервер не подтвердил режим предварительного просмотра');setPreview(r);
  }catch(e){setError(e instanceof Error?e.message:'Предпросмотр недоступен');}finally{setBusy(false);}}
  return <details className="inspector-section" onToggle={e=>setOpened(e.currentTarget.open)}><summary><Database size={16}/> Данные и фильтры</summary>
-  <dl className="metadata-grid"><dt>Идентификатор</dt><dd>{layer.id}</dd><dt>Тип</dt><dd>{layer.kind}</dd><dt>Масштабы</dt><dd>z{layer.min_zoom}–{layer.max_zoom}</dd>{layer.geometry_type&&<><dt>Геометрия</dt><dd>{layer.geometry_type}</dd></>}</dl>
+  <dl className="metadata-grid"><dt>Идентификатор</dt><dd>{layer.id}</dd><dt>Тип</dt><dd>{layer.kind}</dd><dt>Масштабы</dt><dd>z{layer.min_zoom}–{layer.max_zoom}</dd>{layer.geometry_type&&<><dt>Геометрия</dt><dd>{layer.geometry_type}</dd></>}{layer.feature_count!==undefined&&<><dt>Объекты с геометрией</dt><dd>{layer.feature_count.toLocaleString("ru-RU")}</dd></>}</dl>
   {!ref?<p className="muted small">Сервер не предоставил таблицу и дерево фильтров для этого слоя. Фильтры не имитируются.</p>:<>
    {ref.filters.length>0&&<div className="small"><strong>Фильтры слоя (наследуются)</strong><pre>{JSON.stringify(ref.filters,null,2)}</pre></div>}
    {data?<><dl className="metadata-grid"><dt>Таблица</dt><dd>{data.schema}.{data.table}</dd><dt>Геометрия</dt><dd>{data.geometry_type} · EPSG:{data.srid}</dd><dt>Колонка</dt><dd>{data.geometry_column}</dd></dl>

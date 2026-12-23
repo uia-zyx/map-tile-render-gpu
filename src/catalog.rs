@@ -177,6 +177,11 @@ pub struct LeafBinding {
     pub table: TableRef,
     pub filter: Option<FilterExpr>,
 }
+impl LeafBinding {
+    pub fn source_id(&self) -> &str {
+        &self.source_id
+    }
+}
 pub struct Catalog {
     config: CatalogConfig,
     leaves: HashMap<String, LeafBinding>,

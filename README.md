@@ -54,7 +54,7 @@ curl 'http://localhost:8080/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPS
 
 ## Источники и конфигурация
 
-См. `config.json`. Каждый слой имеет id, title, kind (geojson/vector/postgis/raster/hillshade), path или dsn_env/table/geometry_column, диапазон zoom, opacity, visible, style. Пути относительно файла конфигурации. Для собственных данных смонтируйте каталог с конфигом и данными read-only и задайте MAP_CONFIG. Пример PostGIS слоя:
+См. `config.json`. Локальные векторные слои в /layers содержат фактический тип геометрии, число записей с геометрией и количество геометрических частей. Для PostGIS тип доступен при запросе метаданных таблицы, общее количество не вычисляется дорогостоящим COUNT. Каждый слой имеет id, title, kind (geojson/vector/postgis/raster/hillshade), path или dsn_env/table/geometry_column, диапазон zoom, opacity, visible, style. Пути относительно файла конфигурации. Для собственных данных смонтируйте каталог с конфигом и данными read-only и задайте MAP_CONFIG. Пример PostGIS слоя:
 ```json
 {"id":"buildings","title":"Buildings","kind":"postgis","dsn_env":"MAP_DB_DSN","table":"public.buildings","geometry_column":"geom"}
 ```
@@ -81,6 +81,8 @@ MAP_TEST_GPU=1 cargo test --locked --test render -- --nocapture
 MAP_RENDERER=cpu cargo run --locked
 python tests/http_smoke.py http://localhost:8080
 ```
+
+Дополнительный браузерный тест реального React/Rust entrypoint: после сборки frontend и Rust установите Playwright + Chromium и запустите `python web/tests/real_backend_smoke.py` (или задайте `MAP_CHROMIUM` на свой браузер). Скрипт запускает отдельный локальный сервер, проверяет реальные PNG и наборы контролов для геометрии, сохраняет скриншоты.
 
 ## Опциональный ИИ-редактор стиля
 

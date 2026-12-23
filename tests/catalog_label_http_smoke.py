@@ -6,6 +6,9 @@ def request(path):
 health=json.loads(request('/healthz'));assert health['style_features']['labels'] and health['style_features']['dash']
 layers=json.loads(request('/layers'));points=next(l for l in layers if l['id']=='points')
 style=points['style'];assert style['label']['field']=='name'
+assert points['geometry_type']=='Point' and points['feature_count']==5 and points['geometry_parts']=={'points':5,'lines':0,'polygons':0}
+assert next(l for l in layers if l['id']=='buildings')['geometry_type']=='Polygon'
+assert next(l for l in layers if l['id']=='roads')['geometry_type']=='LineString'
 z=14;n=2**z;lon=37.6-580*.0000145;lat=55.75-400*.00000898
 x=int((lon+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)
 url=f'/tiles/points/{z}/{x}/{y}.png?renderer=cpu'

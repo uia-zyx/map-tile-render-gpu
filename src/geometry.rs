@@ -198,12 +198,29 @@ impl RTreeObject for Item {
         self.bounds
     }
 }
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct SceneMetadata {
+    pub geometry_type: &'static str,
+    /// Number of source feature records with a non-null geometry (not decomposed multipart counts).
+    pub feature_count: usize,
+    pub point_parts: usize,
+    pub line_parts: usize,
+    pub polygon_parts: usize,
+}
 pub struct Scene {
     tree: RTree<Item>,
+    metadata: SceneMetadata,
 }
 const MAX_VERTICES: usize = 4_000_000;
 impl Scene {
     pub fn new(json: GeoJson) -> Result<Self> {
+        let feature_count = match &json {
+            GeoJson::Geometry(_) => 1,
+            GeoJson::Feature(f) => usize::from(f.geometry.is_some()),
+            GeoJson::FeatureCollection(fc) => {
+                fc.features.iter().filter(|f| f.geometry.is_some()).count()
+            }
+        };
         let mut shapes = Vec::new();
         let mut flags = Vec::new();
         let mut push =
@@ -244,6 +261,7 @@ impl Scene {
             }
         }
         let mut count = 0usize;
+        let mut parts = [0usize; 3];
         let mut items = Vec::with_capacity(shapes.len());
         for (order, (shape, (building, properties))) in shapes.into_iter().zip(flags).enumerate() {
             let mut lo = [f64::INFINITY; 2];
@@ -268,6 +286,11 @@ impl Scene {
                 bail!("source has too many vertices")
             }
             if lo[0].is_finite() {
+                parts[match &shape {
+                    Shape::Point(_) => 0,
+                    Shape::Line(_) => 1,
+                    Shape::Polygon { .. } => 2,
+                }] += 1;
                 let polygon_anchor = match &shape {
                     Shape::Polygon { rings, tri } => interior_centroid(rings, tri),
                     _ => None,
@@ -283,9 +306,26 @@ impl Scene {
                 })
             }
         }
+        let geometry_type = match parts.map(|n| n > 0) {
+            [true, false, false] => "Point",
+            [false, true, false] => "LineString",
+            [false, false, true] => "Polygon",
+            [false, false, false] => "Unknown",
+            _ => "Mixed",
+        };
         Ok(Self {
             tree: RTree::bulk_load(items),
+            metadata: SceneMetadata {
+                geometry_type,
+                feature_count,
+                point_parts: parts[0],
+                line_parts: parts[1],
+                polygon_parts: parts[2],
+            },
         })
+    }
+    pub fn metadata(&self) -> SceneMetadata {
+        self.metadata
     }
     pub fn vertices(&self, tile: Tile, style: &Style) -> Result<Vec<Vertex>> {
         style.validate()?;
@@ -1515,5 +1555,25 @@ mod label_seam_tests {
         assert!(style.validate().is_err());
         style.dash = Some([3., 5.]);
         assert!(style.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    #[test]
+    fn metadata_counts_features_not_multipart_pieces() {
+        let j=r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"MultiPoint","coordinates":[[1,2],[3,4]]},"properties":{}},{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]},"properties":{}},{"type":"Feature","geometry":null,"properties":{}}]}"#.parse().unwrap();
+        let m = Scene::new(j).unwrap().metadata();
+        assert_eq!(m.feature_count, 2);
+        assert_eq!(m.point_parts, 2);
+        assert_eq!(m.line_parts, 0);
+        assert_eq!(m.polygon_parts, 1);
+        assert_eq!(m.geometry_type, "Mixed");
+        let p = Scene::new(r#"{"type":"Point","coordinates":[0,0]}"#.parse().unwrap())
+            .unwrap()
+            .metadata();
+        assert_eq!(p.feature_count, 1);
+        assert_eq!(p.geometry_type, "Point");
     }
 }
