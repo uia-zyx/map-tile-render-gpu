@@ -28,9 +28,9 @@ def request(base,path,payload=None,headers=None):
   except Exception:body=raw.decode(errors='replace')
   return e.code,body
 @contextlib.contextmanager
-def renderer(enable):
+def renderer(enable,mode=None):
  port=free_port();base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_AI_')}
- env.update(MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_CONFIG=str(config),MAP_AI_ENABLE='1' if enable else '0')
+ env.update(MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_CONFIG=str(config),MAP_AI_ENABLE=mode or ('1' if enable else '0'))
  if enable:env.update(MAP_AI_BASE_URL=f'http://127.0.0.1:{provider.server_port}/v1',MAP_AI_ALLOW_HTTP='1',MAP_AI_MODEL='fixture-model',MAP_AI_API_KEY='fixture-only-not-real',MAP_AI_REQUESTS_PER_MINUTE='1')
  proc=subprocess.Popen([str(binary)],cwd=config.parent,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
  try:
@@ -50,7 +50,9 @@ try:
  with renderer(False) as base:
   code,status=request(base,'/ai/style/status');assert code==200 and status['enabled'] is False
   assert request(base,'/ai/style/generate',{'layer_id':'forest','description':'fixture'})[0]==503
- with renderer(True) as base:
+ with renderer(False,mode='auto') as base:
+  code,status=request(base,'/ai/style/status');assert code==200 and status['enabled'] is False
+ with renderer(True,mode='auto') as base:
   code,status=request(base,'/ai/style/status');assert code==200 and status['enabled'] is True and status['feature_compiled'] is True,status
   code,layers=request(base,'/layers');assert code==200
   layer=next(l for l in layers if 'style' in l);payload={'layer_id':layer['id'],'description':'fixture style','current_style':{k:layer['style'][k] for k in candidate}}

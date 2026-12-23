@@ -1,0 +1,4 @@
+# Private local projects, styles, data and imagery never go into the repository.
+*
+!.gitignore
+!README.md

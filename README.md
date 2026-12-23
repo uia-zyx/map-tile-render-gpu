@@ -9,17 +9,19 @@ docker compose up --build
 # http://localhost:8080
 ```
 
-Один контейнер обслуживает Rust API и production React + TypeScript + OpenLayers веб-интерфейс (сборка Vite во втором этапе Docker). Порт меняется через `MAP_PORT`. Без аппаратного GPU доступен отдельный CPU-растеризатор: `MAP_RENDERER=cpu docker compose up --build`. Автоматический режим использует доступный GPU-адаптер или, при его отсутствии, CPU. Программный Vulkan/OpenGL адаптер обозначается в `/healthz` как software, это не аппаратное ускорение.
+Один корневой `compose.yml` обслуживает Rust API и React + TypeScript + OpenLayers. Дополнительных root Compose для AI/GPU нет. По умолчанию слушает localhost:8080, `MAP_PORT` меняет порт. `MAP_RENDERER=auto` выбирает доступный аппаратный GPU; при отсутствии или только программном GPU-адаптере выбирает независимый CPU. `MAP_RENDERER=gpu` явно разрешает GPU API, включая программный драйвер для тестов; `/healthz` отличает software. Для CPU явно: `MAP_RENDERER=cpu docker compose up --build`.
 
-Для Linux с настроенным драйвером и /dev/dri:
+Требуется Docker Compose 2.24+ (необязательный .env). Необязательные параметры находятся в `.env.example`: скопируйте в игнорируемый `.env` только если нужны изменения. Для Linux с настроенным DRM-драйвером задайте существующий render node (пример, проверьте фактический путь):
 
 ```sh
-RENDER_GROUP_ID=$(getent group render | cut -d: -f3) \
-VIDEO_GROUP_ID=$(getent group video | cut -d: -f3) \
-docker compose -f compose.yml -f compose.gpu.yml up --build
+MAP_GPU_DEVICE=/dev/dri/renderD128:/dev/dri/renderD128 \
+RENDER_GROUP_ID=$(stat -c '%g' /dev/dri/renderD128) \
+MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build
 ```
 
-Используйте фактические группы вашего хоста. NVIDIA и другие платформы требуют соответствующей настройки драйвера/контейнера; не проверены на физическом GPU.
+Без устройства Compose передаёт только обычный `/dev/null`, не весь /dev, не privileged. Docker не обнаруживает физический GPU без предоставления его устройству контейнера. NVIDIA/CDI требуют установленной на хосте соответствующей среды; физический GPU не проверен. Не включайте широкий доступ к устройствам без необходимости.
+
+Каталог `./projects` сохраняется на хосте и доступен в контейнере как `/app/projects`. Храните там проект, JSON стилей и данные/изображения; файлы игнорируются Git. Для Linux с нестандартным UID/GID указывайте `MAP_UID=$(id -u) MAP_GID=$(id -g)`; Compose не меняет владельца или права существующих файлов. Активный конфиг: `MAP_CONFIG=/app/projects/my-map/config.json`. Секреты остаются в env, не в JSON. Произвольные объявленные в конфиге `dsn_env` можно задавать в локальном `.env`, который передаётся только в контейнер; храните в нём только необходимые этому сервису переменные.
 
 Из исходников: Node.js 22+, `npm ci --prefix web && npm run build --prefix web`, Rust 1.89+, `cargo run --locked --release`. Rust автоматически обслуживает `web/dist`, либо путь из `MAP_WEB_DIST`. Только для локальных Rust-тестов без frontend build доступен встроенный legacy UI, при использовании векторных/растровых GDAL источников также установите `gdal-bin`. `MAP_CONFIG=/path/config.json`, `MAP_BIND=127.0.0.1:8080`, `MAP_RENDERER=auto|gpu|cpu`, `MAP_GPU_BACKEND=auto|vulkan|gl`. Не используйте открытый публичный сервер с недоверенным конфигом. Настройте TLS, аутентификацию и лимиты на reverse proxy.
 
@@ -86,28 +88,23 @@ python tests/http_smoke.py http://localhost:8080
 
 ## Опциональный ИИ-редактор стиля
 
-По умолчанию ИИ не включён в сборку. Чтобы включить провайдера формата OpenAI Chat Completions:
+В стандартный Docker-образ включена поддержка AI-провайдера; при пустых настройках AI выключен. Для включения заполните локальный игнорируемый `.env` (включая модель и ключ). Один и тот же `docker compose up --build`; дополнительных Compose нет. `MAP_AI_ENABLE=auto` включает endpoint лишь при валидных настройках, `0` принудительно выключает, `1` явно включает. Никаких запросов к провайдеру при старте. Используйте приватную сеть/аутентифицированный reverse proxy.
 
-```bash
-cargo run --locked --features ai-provider
-# Docker: требуется сборка с фичей. Запускать в приватной сети/за
-# аутентифицированным прокси, не выставляя AI endpoint в публичный Интернет.
-docker build --build-arg MAP_FEATURES=ai-provider -t map-tile-render-gpu-ai .
-docker run --rm -p 127.0.0.1:8080:8080 --env-file .env.ai map-tile-render-gpu-ai
-# Или отдельный Compose, без изменения обычного compose.yml:
-cp .env.ai.example .env.ai
-# Заполнить модель и ключ, явно поставить MAP_AI_ENABLE=1 в .env.ai
-docker compose -f compose.ai.yml up --build
+```sh
+cp .env.example .env
+# MAP_AI_BASE_URL, MAP_AI_MODEL, MAP_AI_API_KEY заполнить локально
+docker compose up --build
+# Из исходников требуется cargo run --locked --features ai-provider
 ```
 
 Переменные окружения сервера (секреты не помещать в config.json и Git):
 
 | Переменная | Значение |
 |---|---|
-| `MAP_AI_ENABLE` | `1` — явное включение, иначе отключено |
+| `MAP_AI_ENABLE` | `auto` — при валидной полной конфигурации, `1` — явно включить, `0` — выключить |
 | `MAP_AI_BASE_URL` | базовый URL API, например `https://api.openai.com/v1` (без query, userinfo, fragment) |
 | `MAP_AI_MODEL` | модель, разрешённая конфигурацией конкретного провайдера |
-| `MAP_AI_API_KEY` | ключ только на сервере; рекомендуется локальный игнорируемый `.env.ai` или менеджер секретов |
+| `MAP_AI_API_KEY` | ключ только на сервере; рекомендуется локальный игнорируемый `.env` или менеджер секретов |
 | `MAP_AI_FORMAT` | `json_schema` (по умолчанию) или `json_object` для совместимого сервера |
 | `MAP_AI_TOKEN_FIELD` | `max_completion_tokens` (по умолчанию) или `max_tokens` для совместимого сервера |
 | `MAP_AI_MAX_COMPLETION_TOKENS` | 128–2048, по умолчанию 768 |

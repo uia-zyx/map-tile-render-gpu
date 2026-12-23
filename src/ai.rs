@@ -60,7 +60,19 @@ impl AiService {
     pub fn from_env() -> Self {
         #[cfg(feature = "ai-provider")]
         {
-            if std::env::var("MAP_AI_ENABLE").as_deref() != Ok("1") {
+            let mode = std::env::var("MAP_AI_ENABLE").unwrap_or_else(|_| "0".into());
+            if !matches!(mode.as_str(), "1" | "auto") {
+                return Self::default();
+            }
+            if mode == "auto"
+                && ["MAP_AI_MODEL", "MAP_AI_API_KEY", "MAP_AI_BASE_URL"]
+                    .iter()
+                    .any(|key| {
+                        std::env::var(key)
+                            .ok()
+                            .is_none_or(|value| value.trim().is_empty())
+                    })
+            {
                 return Self::default();
             }
             match provider::Provider::from_env() {

@@ -2,11 +2,44 @@ services:
   renderer:
     build: .
     ports:
-      - "${MAP_PORT:-8080}:8080"
+      - "${MAP_HOST:-127.0.0.1}:${MAP_PORT:-8080}:8080"
+    # The harmless default /dev/null exists even without GPU hardware.
+    # Linux GPU exposure is explicit: MAP_GPU_DEVICE=/dev/dri:/dev/dri
+    # or the specific render node, plus its host group.
+    devices:
+      - "${MAP_GPU_DEVICE:-/dev/null:/dev/null}"
+    group_add:
+      - "${RENDER_GROUP_ID:-109}"
+      - "${VIDEO_GROUP_ID:-44}"
+    # Match the owner of the persisted host projects folder if different.
+    user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
+    volumes:
+      - type: bind
+        source: ./projects
+        target: /app/projects
+    # Project-local env only; missing .env is normal for the demo.
+    env_file:
+      - path: .env
+        required: false
     environment:
+      HOME: /tmp
       MAP_RENDERER: "${MAP_RENDERER:-auto}"
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
       MAP_CONFIG: "${MAP_CONFIG:-/app/config.json}"
+      MAP_PROJECTS_DIR: /app/projects
+      MAP_AI_ENABLE: "${MAP_AI_ENABLE:-auto}"
+      MAP_AI_BASE_URL: "${MAP_AI_BASE_URL:-https://api.openai.com/v1}"
+      MAP_AI_MODEL: "${MAP_AI_MODEL:-}"
+      MAP_AI_API_KEY: "${MAP_AI_API_KEY:-}"
+      MAP_AI_FORMAT: "${MAP_AI_FORMAT:-json_schema}"
+      MAP_AI_TOKEN_FIELD: "${MAP_AI_TOKEN_FIELD:-max_completion_tokens}"
+      MAP_AI_TIMEOUT_SECS: "${MAP_AI_TIMEOUT_SECS:-20}"
+      MAP_AI_MAX_COMPLETION_TOKENS: "${MAP_AI_MAX_COMPLETION_TOKENS:-768}"
+      MAP_AI_REQUESTS_PER_MINUTE: "${MAP_AI_REQUESTS_PER_MINUTE:-6}"
+      MAP_AI_ALLOW_HTTP: "${MAP_AI_ALLOW_HTTP:-0}"
+      # Only selected configured connection variable is passed, never all host env.
+      MAP_DB_DSN: "${MAP_DB_DSN:-}"
+      MAP_CITY_READONLY_DSN: "${MAP_CITY_READONLY_DSN:-}"
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true

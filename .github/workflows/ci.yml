@@ -66,10 +66,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: MAP_RENDERER=cpu docker compose up --build -d
+      - run: MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build -d
       - run: |
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
-          curl -f localhost:8080/healthz
+          curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; assert json.load(sys.stdin)["backend"]=="cpu"'
+          curl -fsS localhost:8080/ai/style/status | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["feature_compiled"] and not x["enabled"]'
+          docker compose exec -T renderer sh -c 'test -w /app/projects'
           curl -f localhost:8080/layers
           curl -f localhost:8080/ | grep -q 'id="root"'
           curl -f localhost:8080/docs | grep -q "Документация движка"

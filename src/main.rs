@@ -159,6 +159,10 @@ impl App {
             None
         } else {
             match Gpu::new().await {
+                Ok(g) if renderer == "auto" && g.adapter.device_type == wgpu::DeviceType::Cpu => {
+                    tracing::info!("only a software GPU adapter is available; selecting independent CPU renderer");
+                    None
+                }
                 Ok(g) => Some(g),
                 Err(e) if renderer == "auto" => {
                     tracing::warn!(%e,"GPU not available; explicit CPU fallback");

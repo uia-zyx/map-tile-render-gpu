@@ -11,3 +11,7 @@ target
 
 web/node_modules
 web/dist
+
+projects
+
+examples
