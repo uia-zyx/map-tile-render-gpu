@@ -12,3 +12,5 @@
 .editor-actions{position:sticky;bottom:-16px;z-index:3;background:var(--panel);padding:10px 0 7px;border-top:1px solid var(--line);margin-top:0}
 @media(max-width:1150px){.editor-actions{bottom:-12px}}@media(max-width:850px){.editor-actions{bottom:-14px}}
 .advanced-style{display:grid;gap:8px;border-top:1px solid var(--line);padding-top:10px;margin-top:3px}.line-preview{width:100%;border-radius:8px;display:grid;align-items:center;overflow:hidden}.line-preview i{width:100%;display:block}
+
+.map-attribution{position:absolute;left:8px;right:8px;bottom:45px;padding:5px 8px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;font-size:11px;line-height:1.28;overflow-wrap:anywhere;pointer-events:none;z-index:3;opacity:.94}

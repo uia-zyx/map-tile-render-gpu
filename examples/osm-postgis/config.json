@@ -1,0 +1,785 @@
+{
+  "renderer": "auto",
+  "view": {
+    "lon": 7.4245,
+    "lat": 43.7384,
+    "zoom": 15
+  },
+  "attribution": "© OpenStreetMap contributors (ODbL 1.0, https://www.openstreetmap.org/copyright); Geofabrik 2026-12-22. produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30.",
+  "catalog": {
+    "sources": [
+      {
+        "id": "monaco",
+        "title": "Монте-Карло · OpenStreetMap / Geofabrik",
+        "dsn_env": "MAP_MONACO_DSN",
+        "tables": [
+          {
+            "id": "areas",
+            "schema": "osm_demo",
+            "table": "areas",
+            "geometry_column": "geom"
+          },
+          {
+            "id": "lines",
+            "schema": "osm_demo",
+            "table": "lines",
+            "geometry_column": "geom"
+          },
+          {
+            "id": "points",
+            "schema": "osm_demo",
+            "table": "points",
+            "geometry_column": "geom"
+          }
+        ]
+      }
+    ],
+    "trees": [
+      {
+        "source_id": "monaco",
+        "table_id": "areas",
+        "nodes": [
+          {
+            "kind": "group",
+            "id": "land-cover",
+            "title": "Землепользование и здания",
+            "children": [
+              {
+                "kind": "layer",
+                "layer_id": "landuse",
+                "filter": {
+                  "op": "eq",
+                  "column": "kind",
+                  "value": "landuse"
+                }
+              },
+              {
+                "kind": "layer",
+                "layer_id": "green",
+                "filter": {
+                  "op": "eq",
+                  "column": "kind",
+                  "value": "green"
+                }
+              },
+              {
+                "kind": "layer",
+                "layer_id": "water",
+                "filter": {
+                  "op": "eq",
+                  "column": "kind",
+                  "value": "water"
+                }
+              },
+              {
+                "kind": "layer",
+                "layer_id": "buildings",
+                "filter": {
+                  "op": "eq",
+                  "column": "kind",
+                  "value": "building"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "source_id": "monaco",
+        "table_id": "lines",
+        "nodes": [
+          {
+            "kind": "group",
+            "id": "transport",
+            "title": "Дороги",
+            "children": [
+              {
+                "kind": "layer",
+                "layer_id": "minor-roads",
+                "filter": {
+                  "op": "and",
+                  "children": [
+                    {
+                      "op": "ne",
+                      "column": "category",
+                      "value": "motorway"
+                    },
+                    {
+                      "op": "ne",
+                      "column": "category",
+                      "value": "trunk"
+                    },
+                    {
+                      "op": "ne",
+                      "column": "category",
+                      "value": "primary"
+                    },
+                    {
+                      "op": "ne",
+                      "column": "category",
+                      "value": "secondary"
+                    },
+                    {
+                      "op": "ne",
+                      "column": "category",
+                      "value": "tertiary"
+                    },
+                    {
+                      "op": "ne",
+                      "column": "category",
+                      "value": "motorway_link"
+                    },
+                    {
+                      "op": "ne",
+                      "column": "category",
+                      "value": "primary_link"
+                    },
+                    {
+                      "op": "ne",
+                      "column": "category",
+                      "value": "secondary_link"
+                    },
+                    {
+                      "op": "ne",
+                      "column": "category",
+                      "value": "tertiary_link"
+                    },
+                    {
+                      "op": "ne",
+                      "column": "category",
+                      "value": "trunk_link"
+                    }
+                  ]
+                }
+              },
+              {
+                "kind": "layer",
+                "layer_id": "major-roads",
+                "filter": {
+                  "op": "or",
+                  "children": [
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "motorway"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "trunk"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "primary"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "secondary"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "tertiary"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "motorway_link"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "primary_link"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "secondary_link"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "tertiary_link"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "trunk_link"
+                    }
+                  ]
+                }
+              }
+            ],
+            "filter": {
+              "op": "eq",
+              "column": "kind",
+              "value": "road"
+            }
+          },
+          {
+            "kind": "layer",
+            "layer_id": "railways",
+            "filter": {
+              "op": "eq",
+              "column": "kind",
+              "value": "rail"
+            }
+          },
+          {
+            "kind": "layer",
+            "layer_id": "streams",
+            "filter": {
+              "op": "eq",
+              "column": "kind",
+              "value": "waterway"
+            }
+          }
+        ]
+      },
+      {
+        "source_id": "monaco",
+        "table_id": "points",
+        "nodes": [
+          {
+            "kind": "layer",
+            "layer_id": "places",
+            "filter": {
+              "op": "eq",
+              "column": "kind",
+              "value": "place"
+            }
+          },
+          {
+            "kind": "layer",
+            "layer_id": "poi",
+            "filter": {
+              "op": "and",
+              "children": [
+                {
+                  "op": "ne",
+                  "column": "kind",
+                  "value": "place"
+                },
+                {
+                  "op": "ne",
+                  "column": "name",
+                  "value": ""
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "layers": [
+    {
+      "id": "relief",
+      "title": "Цветной рельеф · Copernicus DSM",
+      "kind": "raster",
+      "path": "data/monaco-relief.tif",
+      "opacity": 0.96,
+      "visible": true
+    },
+    {
+      "id": "hillshade",
+      "title": "Отмывка · Copernicus DSM",
+      "kind": "hillshade",
+      "path": "data/monaco-dem.tif",
+      "opacity": 0.22,
+      "visible": true
+    },
+    {
+      "id": "landuse",
+      "title": "Землепользование · OSM",
+      "kind": "postgis",
+      "style": {
+        "fill": [
+          0.93,
+          0.89,
+          0.76,
+          0.45
+        ],
+        "stroke": [
+          0.55,
+          0.47,
+          0.35,
+          0.3
+        ],
+        "width": 0.6,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true
+      }
+    },
+    {
+      "id": "green",
+      "title": "Зелёные зоны · OSM",
+      "kind": "postgis",
+      "style": {
+        "fill": [
+          0.65,
+          0.78,
+          0.46,
+          0.9
+        ],
+        "stroke": [
+          0.35,
+          0.49,
+          0.25,
+          0.9
+        ],
+        "width": 0.8,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true,
+        "hatch": {
+          "color": [
+            0.23,
+            0.42,
+            0.2,
+            0.38
+          ],
+          "spacing": 11,
+          "width": 0.8,
+          "angle": 45
+        }
+      }
+    },
+    {
+      "id": "water",
+      "title": "Водные объекты · OSM",
+      "kind": "postgis",
+      "style": {
+        "fill": [
+          0.55,
+          0.75,
+          0.83,
+          0.94
+        ],
+        "stroke": [
+          0.2,
+          0.5,
+          0.66,
+          1
+        ],
+        "width": 1,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true
+      }
+    },
+    {
+      "id": "contours",
+      "title": "Горизонтали 20 м · DSM",
+      "kind": "geojson",
+      "path": "data/monaco-contours.geojson",
+      "min_zoom": 12,
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0.49,
+          0.33,
+          0.2,
+          0.8
+        ],
+        "width": 0.85,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true,
+        "label": {
+          "field": "ELEV",
+          "size": 11,
+          "suffix": " м",
+          "placement": "line",
+          "min_zoom": 15,
+          "repeat_distance": 360,
+          "color": [
+            0.37,
+            0.25,
+            0.15,
+            1
+          ],
+          "halo": [
+            0.96,
+            0.94,
+            0.87,
+            0.8
+          ]
+        }
+      }
+    },
+    {
+      "id": "buildings",
+      "title": "Здания · OSM",
+      "kind": "postgis",
+      "style": {
+        "fill": [
+          0.73,
+          0.65,
+          0.56,
+          0.94
+        ],
+        "stroke": [
+          0.38,
+          0.29,
+          0.22,
+          1
+        ],
+        "width": 0.6,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true
+      }
+    },
+    {
+      "id": "minor-roads",
+      "title": "Улицы и местные дороги · OSM",
+      "kind": "postgis",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0.98,
+          0.93,
+          0.8,
+          1
+        ],
+        "width": 1.35,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true,
+        "casing": {
+          "color": [
+            0.48,
+            0.35,
+            0.2,
+            0.94
+          ],
+          "width": 2.5
+        }
+      },
+      "min_zoom": 13
+    },
+    {
+      "id": "major-roads",
+      "title": "Основные дороги · OSM",
+      "kind": "postgis",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          1,
+          0.83,
+          0.43,
+          1
+        ],
+        "width": 2.65,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true,
+        "casing": {
+          "color": [
+            0.55,
+            0.32,
+            0.13,
+            1
+          ],
+          "width": 4.7
+        },
+        "label": {
+          "field": "name",
+          "size": 11,
+          "placement": "line",
+          "min_zoom": 16,
+          "color": [
+            0.36,
+            0.24,
+            0.14,
+            1
+          ],
+          "halo": [
+            1,
+            0.97,
+            0.86,
+            0.88
+          ],
+          "repeat_distance": 320
+        }
+      }
+    },
+    {
+      "id": "railways",
+      "title": "Железные дороги · OSM",
+      "kind": "postgis",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0.3,
+          0.28,
+          0.3,
+          1
+        ],
+        "width": 1.2,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true,
+        "dash": [
+          5,
+          3
+        ],
+        "casing": {
+          "color": [
+            0.92,
+            0.88,
+            0.81,
+            0.9
+          ],
+          "width": 2.6
+        }
+      }
+    },
+    {
+      "id": "streams",
+      "title": "Водотоки · OSM",
+      "kind": "postgis",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0.24,
+          0.52,
+          0.71,
+          1
+        ],
+        "width": 1.4,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true
+      }
+    },
+    {
+      "id": "heights",
+      "title": "Отметки высот · выборка DSM",
+      "kind": "geojson",
+      "path": "data/monaco-elevation-points.geojson",
+      "min_zoom": 13,
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "width": 0,
+        "point": [
+          0.44,
+          0.27,
+          0.15,
+          1
+        ],
+        "radius": 2.2,
+        "generalize": true,
+        "symbol": {
+          "shape": "triangle",
+          "anchor": "bottom"
+        },
+        "label": {
+          "field": "ELEV",
+          "size": 11,
+          "suffix": " м",
+          "placement": "point",
+          "min_zoom": 14,
+          "color": [
+            0.42,
+            0.25,
+            0.14,
+            1
+          ],
+          "halo": [
+            1,
+            0.96,
+            0.85,
+            0.85
+          ]
+        }
+      }
+    },
+    {
+      "id": "places",
+      "title": "Населённые места · OSM",
+      "kind": "postgis",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "width": 0,
+        "point": [
+          0.56,
+          0.19,
+          0.15,
+          1
+        ],
+        "radius": 4,
+        "generalize": true,
+        "symbol": {
+          "shape": "diamond",
+          "anchor": "center"
+        },
+        "label": {
+          "field": "name",
+          "size": 15,
+          "placement": "point",
+          "color": [
+            0.22,
+            0.13,
+            0.11,
+            1
+          ],
+          "halo": [
+            1,
+            0.97,
+            0.89,
+            0.95
+          ]
+        }
+      },
+      "min_zoom": 12
+    },
+    {
+      "id": "poi",
+      "title": "Подписанные объекты · OSM",
+      "kind": "postgis",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "width": 0,
+        "point": [
+          0.4,
+          0.22,
+          0.17,
+          0.9
+        ],
+        "radius": 3,
+        "generalize": true,
+        "symbol": {
+          "shape": "square",
+          "anchor": "bottom"
+        },
+        "label": {
+          "field": "name",
+          "size": 11,
+          "placement": "point",
+          "min_zoom": 17,
+          "color": [
+            0.27,
+            0.2,
+            0.15,
+            1
+          ],
+          "halo": [
+            1,
+            0.98,
+            0.92,
+            0.9
+          ]
+        }
+      },
+      "min_zoom": 16
+    }
+  ]
+}

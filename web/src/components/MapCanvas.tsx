@@ -20,7 +20,7 @@ import type {Bounds,HomeView,Layer,Renderer} from '../types';
 import {clampBounds,HALF,tileUrl} from '../domain';
 type TileStats={loading:number;loaded:number;errors:number};
 export type MapApi={extent:()=>Bounds|null;zoom:()=>number;home:()=>void;select:()=>void};
-type Props={layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
+type Props={attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
  const sources=useRef(new Map<string,{layer:TileLayer<XYZ>;url:string;off:()=>void}>());
@@ -92,6 +92,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
   </div>
   {props.selecting&&<div className="map-instruction"><LocateFixed size={16}/> Протяните прямоугольник на карте <button onClick={()=>props.onSelecting(false)}>Отмена</button></div>}
   {noLayers&&!props.selecting&&<div className="map-empty"><Layers3 size={27}/><strong>{props.loading?'Загрузка каталога':props.error?'Каталог недоступен':'На этом масштабе нет видимых слоёв'}</strong><span>{props.error||'Включите слои или измените масштаб.'}</span></div>}
+  {props.attribution&&<div className="map-attribution" aria-label="Источники карты">{props.attribution}</div>}
   <div className="map-coords" id="coords">{Math.abs(coords[1]).toFixed(5)}° {coords[1]<0?'ю.ш.':'с.ш.'} · {Math.abs(coords[0]).toFixed(5)}° {coords[0]<0?'з.д.':'в.д.'}</div>
  </section>;
 });

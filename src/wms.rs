@@ -72,6 +72,11 @@ fn capabilities(s: &Shared, v: &str) -> Response {
         r#"<BoundingBox {crs}="EPSG:3857" minx="{}" miny="{}" maxx="{}" maxy="{}"/>"#,
         -ORIGIN, -ORIGIN, ORIGIN, ORIGIN
     );
+    let attribution = s
+        .attribution
+        .as_ref()
+        .map(|t| format!("<Attribution><Title>{}</Title></Attribution>", xml(t)))
+        .unwrap_or_default();
     let mut list = String::new();
     for l in &s.layers {
         list.push_str(&format!(r#"<Layer queryable="0"><Name>{}</Name><Title>{}</Title><Style><Name>default</Name><Title>Configured style</Title></Style></Layer>"#,xml(&l.cfg.id),xml(&l.cfg.title)));
@@ -93,7 +98,7 @@ fn capabilities(s: &Shared, v: &str) -> Response {
 <{root}{namespace} xmlns:xlink="http://www.w3.org/1999/xlink" version="{v}">
 <Service><Name>{name}</Name><Title>Map Tile Render GPU</Title><OnlineResource xlink:type="simple" xlink:href="/wms?"/><Fees>none</Fees><AccessConstraints>none</AccessConstraints></Service>
 <Capability><Request><GetCapabilities><Format>{format}</Format>{endpoint}</GetCapabilities><GetMap><Format>image/png</Format>{endpoint}</GetMap></Request><Exception><Format>{exception_format}</Format></Exception>
-<Layer queryable="0"><Title>Configured layers</Title><{crs}>EPSG:3857</{crs}>{geographic}{bounds}{list}</Layer></Capability></{root}>"#
+<Layer queryable="0"><Title>Configured layers</Title><{crs}>EPSG:3857</{crs}>{geographic}{bounds}{attribution}{list}</Layer></Capability></{root}>"#
         ),
         StatusCode::OK,
     )

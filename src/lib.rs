@@ -5,3 +5,4 @@ pub mod tile;
 
 pub mod catalog;
 pub mod labels;
+pub mod project;

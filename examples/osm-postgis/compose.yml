@@ -1,0 +1,57 @@
+services:
+  db:
+    image: postgis/postgis:16-3.7
+    environment:
+      POSTGRES_DB: monaco_demo
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-monaco-example-admin-local}"
+    volumes:
+      - osm_postgis:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -h 127.0.0.1 -U postgres -d monaco_demo"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    restart: unless-stopped
+  importer:
+    build:
+      context: .
+      dockerfile: Dockerfile.import
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: monaco_demo
+      PGUSER: postgres
+      PGPASSWORD: "${POSTGRES_PASSWORD:-monaco-example-admin-local}"
+      MAP_READER_PASSWORD: "${MAP_READER_PASSWORD:-monaco-example-reader-local}"
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+  renderer:
+    build:
+      context: ../..
+    depends_on:
+      importer:
+        condition: service_completed_successfully
+    environment:
+      MAP_RENDERER: "${MAP_RENDERER:-auto}"
+      MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
+      MAP_CONFIG: /app/example/config.json
+      MAP_DEM_CONFIG: /app/example/dem-registry.json
+      MAP_MONACO_DSN: "host=db port=5432 dbname=monaco_demo user=map_reader password=${MAP_READER_PASSWORD:-monaco-example-reader-local} sslmode=disable"
+      MAP_AI_ENABLE: "0"
+    volumes:
+      - type: bind
+        source: .
+        target: /app/example
+        read_only: true
+    ports:
+      - "127.0.0.1:${MAP_EXAMPLE_PORT:-8081}:8080"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  osm_postgis:

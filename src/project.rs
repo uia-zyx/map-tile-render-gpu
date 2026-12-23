@@ -1,0 +1,1025 @@
+//! Opt-in server-owned project drafts and style templates. No execution/reload,
+//! file download, upload, SQL, connection strings or arbitrary filesystem access.
+use crate::{catalog::FilterExpr, geometry::Style};
+use anyhow::{ensure, Context, Result};
+use axum::{
+    extract::{DefaultBodyLimit, Path as AxPath, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, put},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tokio::sync::Semaphore;
+
+const BODY_LIMIT: usize = 256 * 1024;
+const MAX_PROJECTS: usize = 128;
+const MAX_STYLES: usize = 128;
+const MAX_ASSETS: usize = 512;
+const MAX_SCAN: usize = 4096;
+const MAX_NODES: usize = 128;
+const MAX_DEPTH: usize = 8;
+const MAX_TITLE: usize = 256;
+type Reply<T> = std::result::Result<Json<T>, ApiError>;
+#[derive(Debug)]
+struct ApiError(StatusCode, &'static str);
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+fn invalid() -> ApiError {
+    ApiError(
+        StatusCode::BAD_REQUEST,
+        "invalid project, identifier, style, asset reference or draft",
+    )
+}
+fn missing() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "project or style not found")
+}
+fn disabled() -> ApiError {
+    ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "project storage is disabled",
+    )
+}
+fn failed(e: anyhow::Error) -> ApiError {
+    // Never return local paths, private environment values, SQL or file contents.
+    tracing::warn!(error=%e,"project storage operation failed");
+    ApiError(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "project storage operation failed",
+    )
+}
+fn id(s: &str) -> Result<()> {
+    ensure!(
+        !s.is_empty()
+            && s.len() <= 80
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+        "invalid id"
+    );
+    Ok(())
+}
+fn project_id(s: &str) -> Result<()> {
+    id(s)?;
+    ensure!(s != "status", "reserved project id");
+    Ok(())
+}
+fn title(s: &str) -> Result<()> {
+    ensure!(
+        !s.trim().is_empty() && s.len() <= MAX_TITLE && !s.chars().any(|c| c.is_control()),
+        "invalid title"
+    );
+    Ok(())
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StyleTemplate {
+    pub title: String,
+    pub style: Style,
+}
+impl StyleTemplate {
+    fn validate(&self) -> Result<()> {
+        title(&self.title)?;
+        self.style.validate()
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectDraft {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<ProjectView>,
+    #[serde(default)]
+    pub sources: Vec<ProjectSource>,
+    #[serde(default)]
+    pub nodes: Vec<ProjectNode>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectView {
+    pub lon: f64,
+    pub lat: f64,
+    pub zoom: u8,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProjectSource {
+    Asset {
+        id: String,
+        path: String,
+    },
+    Catalog {
+        id: String,
+        source_id: String,
+        table_id: String,
+    },
+}
+impl ProjectSource {
+    fn id(&self) -> &str {
+        match self {
+            Self::Asset { id, .. } | Self::Catalog { id, .. } => id,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProjectNode {
+    Group {
+        id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<FilterExpr>,
+        children: Vec<ProjectNode>,
+    },
+    Layer {
+        id: String,
+        title: String,
+        source_id: String,
+        style: Style,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<FilterExpr>,
+        #[serde(default = "yes")]
+        visible: bool,
+        #[serde(default = "one")]
+        opacity: f32,
+        #[serde(default)]
+        min_zoom: u8,
+        #[serde(default = "max_zoom")]
+        max_zoom: u8,
+    },
+}
+fn yes() -> bool {
+    true
+}
+fn one() -> f32 {
+    1.
+}
+fn max_zoom() -> u8 {
+    crate::tile::MAX_ZOOM
+}
+fn asset_ref(s: &str) -> Result<()> {
+    ensure!(s.len() <= 240 && !s.contains('\\'), "invalid asset path");
+    let parts: Vec<&str> = s.split('/').collect();
+    ensure!(
+        (2..=6).contains(&parts.len()) && matches!(parts[0], "data" | "images" | "config"),
+        "invalid asset root"
+    );
+    for p in &parts[1..] {
+        ensure!(
+            !p.is_empty()
+                && !p.starts_with('.')
+                && p.len() <= 120
+                && p.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.')),
+            "invalid asset component"
+        );
+    }
+    let ext = parts
+        .last()
+        .and_then(|p| p.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let allowed = match parts[0] {
+        "data" => matches!(
+            ext.as_str(),
+            "geojson"
+                | "json"
+                | "gpkg"
+                | "shp"
+                | "shx"
+                | "dbf"
+                | "prj"
+                | "tif"
+                | "tiff"
+                | "kml"
+                | "gpx"
+        ),
+        "images" => matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff"
+        ),
+        "config" => ext == "json",
+        _ => false,
+    };
+    ensure!(allowed, "asset extension not permitted");
+    Ok(())
+}
+impl ProjectDraft {
+    fn validate(&self) -> Result<()> {
+        title(&self.title)?;
+        ensure!(self.sources.len() <= 64, "too many sources");
+        if let Some(v) = &self.view {
+            ensure!(
+                v.lon.is_finite()
+                    && (-180.0..=180.0).contains(&v.lon)
+                    && v.lat.is_finite()
+                    && (-85.051129..=85.051129).contains(&v.lat)
+                    && v.zoom <= max_zoom(),
+                "invalid project view"
+            );
+        }
+        let mut sources = HashSet::new();
+        for src in &self.sources {
+            id(src.id())?;
+            ensure!(sources.insert(src.id()), "duplicate source");
+            match src {
+                ProjectSource::Asset { path, .. } => {
+                    asset_ref(path)?;
+                    ensure!(
+                        path.starts_with("data/") || path.starts_with("images/"),
+                        "config is metadata only, not a layer source"
+                    );
+                }
+                ProjectSource::Catalog {
+                    source_id,
+                    table_id,
+                    ..
+                } => {
+                    id(source_id)?;
+                    id(table_id)?;
+                }
+            }
+        }
+        fn visit<'a>(
+            nodes: &'a [ProjectNode],
+            depth: usize,
+            count: &mut usize,
+            ids: &mut HashSet<&'a str>,
+            sources: &HashSet<&str>,
+        ) -> Result<()> {
+            ensure!(depth <= MAX_DEPTH, "draft group depth exceeded");
+            for n in nodes {
+                *count += 1;
+                ensure!(*count <= MAX_NODES, "too many layers/groups");
+                match n {
+                    ProjectNode::Group {
+                        id: name,
+                        title: name_title,
+                        filter,
+                        children,
+                    } => {
+                        id(name)?;
+                        title(name_title)?;
+                        ensure!(ids.insert(name), "duplicate node id");
+                        if let Some(f) = filter {
+                            f.validate()?;
+                        }
+                        visit(children, depth + 1, count, ids, sources)?;
+                    }
+                    ProjectNode::Layer {
+                        id: name,
+                        title: name_title,
+                        source_id,
+                        style,
+                        filter,
+                        opacity,
+                        min_zoom,
+                        max_zoom,
+                        ..
+                    } => {
+                        id(name)?;
+                        title(name_title)?;
+                        ensure!(ids.insert(name), "duplicate node id");
+                        ensure!(sources.contains(source_id.as_str()), "unknown draft source");
+                        style.validate()?;
+                        if let Some(f) = filter {
+                            f.validate()?;
+                        }
+                        ensure!(
+                            opacity.is_finite()
+                                && (0.0..=1.0).contains(opacity)
+                                && min_zoom <= max_zoom
+                                && *max_zoom <= crate::tile::MAX_ZOOM,
+                            "invalid layer visibility range"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        visit(&self.nodes, 1, &mut 0, &mut HashSet::new(), &sources)
+    }
+}
+#[derive(Clone)]
+pub struct ProjectStore {
+    inner: Arc<Inner>,
+}
+struct Inner {
+    root: Option<PathBuf>,
+    writer: Mutex<()>,
+    permits: Arc<Semaphore>,
+}
+impl ProjectStore {
+    pub fn from_env() -> Result<Self> {
+        match std::env::var("MAP_PROJECTS_DIR") {
+            Ok(p) if !p.trim().is_empty() => Self::new(Some(PathBuf::from(p))),
+            Ok(_) | Err(std::env::VarError::NotPresent) => Self::new(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn new(root: Option<PathBuf>) -> Result<Self> {
+        let root = match root {
+            Some(p) => {
+                ensure!(p.is_absolute(), "MAP_PROJECTS_DIR must be absolute");
+                fs::create_dir_all(&p)?;
+                ensure!(
+                    fs::symlink_metadata(&p)?.is_dir(),
+                    "project root must be a real directory"
+                );
+                Some(fs::canonicalize(p)?)
+            }
+            None => None,
+        };
+        Ok(Self {
+            inner: Arc::new(Inner {
+                root,
+                writer: Mutex::new(()),
+                permits: Arc::new(Semaphore::new(4)),
+            }),
+        })
+    }
+    pub fn enabled(&self) -> bool {
+        self.inner.root.is_some()
+    }
+    fn root(&self) -> Result<&Path> {
+        self.inner
+            .root
+            .as_deref()
+            .context("project storage disabled")
+    }
+    fn project(&self, key: &str, create: bool) -> Result<Option<PathBuf>> {
+        project_id(key)?;
+        let root = self.root()?;
+        let p = root.join(key);
+        if !exists(&p)? {
+            if !create {
+                return Ok(None);
+            }
+            ensure!(
+                list_dirs(root, MAX_PROJECTS)?.len() < MAX_PROJECTS,
+                "project limit reached"
+            );
+            fs::create_dir(&p)?;
+        }
+        checked_dir(root, &p)?;
+        Ok(Some(p))
+    }
+    fn styles(&self, project: &Path, create: bool) -> Result<Option<PathBuf>> {
+        let p = project.join("styles");
+        if !exists(&p)? {
+            if !create {
+                return Ok(None);
+            }
+            fs::create_dir(&p)?;
+        }
+        checked_dir(self.root()?, &p)?;
+        Ok(Some(p))
+    }
+    fn validate_assets(&self, project: &Path, draft: &ProjectDraft) -> Result<()> {
+        for src in &draft.sources {
+            if let ProjectSource::Asset { path, .. } = src {
+                let mut p = project.join("assets");
+                checked_dir(self.root()?, &p)?;
+                let parts: Vec<&str> = path.split('/').collect();
+                for part in &parts[..parts.len() - 1] {
+                    p.push(part);
+                    checked_dir(self.root()?, &p)?;
+                }
+                p.push(parts.last().unwrap());
+                checked_file(self.root()?, &p)?;
+            }
+        }
+        Ok(())
+    }
+}
+fn exists(p: &Path) -> Result<bool> {
+    match fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+fn checked_dir(root: &Path, p: &Path) -> Result<()> {
+    ensure!(
+        fs::symlink_metadata(p)?.is_dir() && fs::canonicalize(p)?.starts_with(root),
+        "unsafe directory"
+    );
+    Ok(())
+}
+fn checked_file(root: &Path, p: &Path) -> Result<fs::Metadata> {
+    let md = fs::symlink_metadata(p)?;
+    ensure!(
+        md.is_file() && fs::canonicalize(p)?.starts_with(root),
+        "unsafe file"
+    );
+    Ok(md)
+}
+fn list_dirs(root: &Path, cap: usize) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for (i, e) in fs::read_dir(root)?.enumerate() {
+        ensure!(i < MAX_SCAN, "directory scan limit");
+        let e = e?;
+        let n = e.file_name().to_string_lossy().into_owned();
+        if e.file_type()?.is_dir() && project_id(&n).is_ok() {
+            names.push(n);
+            ensure!(names.len() <= cap, "directory entry limit");
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+fn json_ids(root: &Path, cap: usize) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for (i, e) in fs::read_dir(root)?.enumerate() {
+        ensure!(i < MAX_SCAN, "directory scan limit");
+        let e = e?;
+        let n = e.file_name().to_string_lossy().into_owned();
+        if let Some(k) = n.strip_suffix(".json") {
+            if e.file_type()?.is_file() && id(k).is_ok() {
+                names.push(k.into());
+                ensure!(names.len() <= cap, "style limit");
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+fn read_json<T: serde::de::DeserializeOwned>(root: &Path, p: &Path) -> Result<T> {
+    let md = checked_file(root, p)?;
+    ensure!(md.len() <= BODY_LIMIT as u64, "stored JSON exceeds limit");
+    let mut data = Vec::new();
+    File::open(p)?
+        .take(BODY_LIMIT as u64 + 1)
+        .read_to_end(&mut data)?;
+    ensure!(data.len() <= BODY_LIMIT, "stored JSON exceeds limit");
+    Ok(serde_json::from_slice(&data)?)
+}
+fn write_json<T: Serialize>(root: &Path, p: &Path, value: &T) -> Result<()> {
+    let parent = p.parent().context("missing storage directory")?;
+    checked_dir(root, parent)?;
+    if exists(p)? {
+        checked_file(root, p)?;
+    }
+    let data = serde_json::to_vec_pretty(value)?;
+    ensure!(data.len() <= BODY_LIMIT, "stored document exceeds limit");
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(p).map_err(|e| e.error)?;
+    Ok(())
+}
+#[derive(Serialize)]
+struct ProjectSummary {
+    id: String,
+    title: String,
+    has_draft: bool,
+}
+#[derive(Serialize)]
+struct StyleSummary {
+    id: String,
+    title: String,
+}
+#[derive(Serialize)]
+struct AssetMetadata {
+    path: String,
+    size_bytes: u64,
+}
+fn assets(root: &Path, project: &Path) -> Result<Vec<AssetMetadata>> {
+    let base = project.join("assets");
+    if !exists(&base)? {
+        return Ok(vec![]);
+    }
+    checked_dir(root, &base)?;
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        prefix: &str,
+        depth: usize,
+        scanned: &mut usize,
+        out: &mut Vec<AssetMetadata>,
+    ) -> Result<()> {
+        ensure!(depth <= 5, "asset directory depth exceeded");
+        for e in fs::read_dir(dir)? {
+            *scanned += 1;
+            ensure!(*scanned <= MAX_SCAN, "asset scan budget exceeded");
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.')
+                || name.len() > 120
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+            {
+                continue;
+            }
+            let key = format!("{prefix}/{name}");
+            let ft = e.file_type()?;
+            if ft.is_dir() && depth < 5 {
+                checked_dir(root, &e.path())?;
+                walk(root, &e.path(), &key, depth + 1, scanned, out)?;
+            } else if ft.is_file() && asset_ref(&key).is_ok() {
+                let md = checked_file(root, &e.path())?;
+                ensure!(out.len() < MAX_ASSETS, "asset count limit reached");
+                out.push(AssetMetadata {
+                    path: key,
+                    size_bytes: md.len(),
+                });
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    let mut scanned = 0;
+    for prefix in ["data", "images", "config"] {
+        let p = base.join(prefix);
+        if exists(&p)? && fs::symlink_metadata(&p)?.is_dir() {
+            checked_dir(root, &p)?;
+            walk(root, &p, prefix, 1, &mut scanned, &mut out)?;
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+async fn blocking<T: Send + 'static, F>(store: ProjectStore, f: F) -> Reply<T>
+where
+    F: FnOnce(ProjectStore) -> std::result::Result<T, ApiError> + Send + 'static,
+{
+    if !store.enabled() {
+        return Err(disabled());
+    }
+    let permit = store
+        .inner
+        .permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "project storage busy"))?;
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f(store)
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage task failed"))??;
+    Ok(Json(result))
+}
+async fn status(State(s): State<ProjectStore>) -> Json<Value> {
+    Json(json!({"enabled":s.enabled(),"draft_only":true,"uploads":false,"live_reload":false}))
+}
+async fn list(State(s): State<ProjectStore>) -> Reply<Value> {
+    blocking(s, |s| {
+        let root = s.root().map_err(failed)?;
+        let mut projects = Vec::new();
+        for key in list_dirs(root, MAX_PROJECTS).map_err(failed)? {
+            let p = root.join(&key).join("draft.json");
+            let has = exists(&p).map_err(failed)?;
+            let t = if has {
+                let draft: ProjectDraft = read_json(root, &p).map_err(failed)?;
+                draft.validate().map_err(failed)?;
+                draft.title
+            } else {
+                key.clone()
+            };
+            projects.push(ProjectSummary {
+                id: key,
+                title: t,
+                has_draft: has,
+            });
+        }
+        Ok(json!({"projects":projects}))
+    })
+    .await
+}
+async fn get_project(State(s): State<ProjectStore>, AxPath(key): AxPath<String>) -> Reply<Value> {
+    project_id(&key).map_err(|_| invalid())?;
+    blocking(s, move |s| {
+        let project = s
+            .project(&key, false)
+            .map_err(failed)?
+            .ok_or_else(missing)?;
+        let p = project.join("draft.json");
+        let draft: Option<ProjectDraft> = if exists(&p).map_err(failed)? {
+            let d: ProjectDraft = read_json(s.root().map_err(failed)?, &p).map_err(failed)?;
+            d.validate().map_err(failed)?;
+            Some(d)
+        } else {
+            None
+        };
+        Ok(json!({"id":key,"draft":draft,"applied":false}))
+    })
+    .await
+}
+async fn save_draft(
+    State(s): State<ProjectStore>,
+    AxPath(key): AxPath<String>,
+    Json(draft): Json<ProjectDraft>,
+) -> Reply<Value> {
+    project_id(&key).map_err(|_| invalid())?;
+    draft.validate().map_err(|_| invalid())?;
+    blocking(s, move |s| {
+        let _lock = s
+            .inner
+            .writer
+            .lock()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage lock failed"))?;
+        // Drafts that reference assets must refer to an existing project and its
+        // actual whitelisted regular files; do not create an empty dir on invalid input.
+        let requires_assets = draft
+            .sources
+            .iter()
+            .any(|src| matches!(src, ProjectSource::Asset { .. }));
+        let project = s
+            .project(&key, !requires_assets)
+            .map_err(failed)?
+            .ok_or_else(invalid)?;
+        s.validate_assets(&project, &draft).map_err(|_| invalid())?;
+        write_json(
+            s.root().map_err(failed)?,
+            &project.join("draft.json"),
+            &draft,
+        )
+        .map_err(failed)?;
+        Ok(json!({"id":key,"draft":draft,"applied":false}))
+    })
+    .await
+}
+async fn list_styles(State(s): State<ProjectStore>, AxPath(key): AxPath<String>) -> Reply<Value> {
+    project_id(&key).map_err(|_| invalid())?;
+    blocking(s, move |s| {
+        // A newly started UI project does not create storage until explicit save.
+        let Some(p) = s.project(&key, false).map_err(failed)? else {
+            return Ok(json!({"styles":[]}));
+        };
+        let Some(p) = s.styles(&p, false).map_err(failed)? else {
+            return Ok(json!({"styles":[]}));
+        };
+        let mut styles = Vec::new();
+        for name in json_ids(&p, MAX_STYLES).map_err(failed)? {
+            let value: StyleTemplate =
+                read_json(s.root().map_err(failed)?, &p.join(format!("{name}.json")))
+                    .map_err(failed)?;
+            value.validate().map_err(failed)?;
+            styles.push(StyleSummary {
+                id: name,
+                title: value.title,
+            });
+        }
+        Ok(json!({"styles":styles}))
+    })
+    .await
+}
+async fn get_style(
+    State(s): State<ProjectStore>,
+    AxPath((key, name)): AxPath<(String, String)>,
+) -> Reply<Value> {
+    project_id(&key).map_err(|_| invalid())?;
+    id(&name).map_err(|_| invalid())?;
+    blocking(s, move |s| {
+        let p = s
+            .project(&key, false)
+            .map_err(failed)?
+            .ok_or_else(missing)?;
+        let p = s
+            .styles(&p, false)
+            .map_err(failed)?
+            .ok_or_else(missing)?
+            .join(format!("{name}.json"));
+        if !exists(&p).map_err(failed)? {
+            return Err(missing());
+        }
+        let value: StyleTemplate = read_json(s.root().map_err(failed)?, &p).map_err(failed)?;
+        value.validate().map_err(failed)?;
+        Ok(json!({"id":name,"title":value.title,"style":value.style}))
+    })
+    .await
+}
+async fn save_style(
+    State(s): State<ProjectStore>,
+    AxPath((key, name)): AxPath<(String, String)>,
+    Json(value): Json<StyleTemplate>,
+) -> Reply<Value> {
+    project_id(&key).map_err(|_| invalid())?;
+    id(&name).map_err(|_| invalid())?;
+    value.validate().map_err(|_| invalid())?;
+    blocking(s, move |s| {
+        let _lock = s
+            .inner
+            .writer
+            .lock()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage lock failed"))?;
+        let p = s
+            .project(&key, true)
+            .map_err(failed)?
+            .context("missing created project")
+            .map_err(failed)?;
+        let dir = s
+            .styles(&p, true)
+            .map_err(failed)?
+            .context("missing created style directory")
+            .map_err(failed)?;
+        let p = dir.join(format!("{name}.json"));
+        if !exists(&p).map_err(failed)?
+            && json_ids(&dir, MAX_STYLES).map_err(failed)?.len() >= MAX_STYLES
+        {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "project style limit reached",
+            ));
+        }
+        write_json(s.root().map_err(failed)?, &p, &value).map_err(failed)?;
+        Ok(json!({"id":name,"title":value.title,"style":value.style}))
+    })
+    .await
+}
+async fn list_assets(State(s): State<ProjectStore>, AxPath(key): AxPath<String>) -> Reply<Value> {
+    project_id(&key).map_err(|_| invalid())?;
+    blocking(s, move |s| {
+        let Some(p) = s.project(&key, false).map_err(failed)? else {
+            return Ok(json!({"assets":[]}));
+        };
+        Ok(json!({"assets":assets(s.root().map_err(failed)?,&p).map_err(failed)?}))
+    })
+    .await
+}
+pub fn router(store: ProjectStore) -> Router {
+    Router::new()
+        .route("/projects/status", get(status))
+        .route("/projects", get(list))
+        .route("/projects/{id}", get(get_project))
+        .route("/projects/{id}/draft", put(save_draft))
+        .route("/projects/{id}/styles", get(list_styles))
+        .route(
+            "/projects/{id}/styles/{name}",
+            get(get_style).put(save_style),
+        )
+        .route("/projects/{id}/assets", get(list_assets))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .with_state(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(
+                body.map(|b| Body::from(b.to_string()))
+                    .unwrap_or_else(Body::empty),
+            )
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+    fn store(dir: &tempfile::TempDir) -> ProjectStore {
+        ProjectStore::new(Some(dir.path().to_path_buf())).unwrap()
+    }
+    fn style(title: &str) -> Value {
+        json!({"title":title,"style":{"stroke":[1,0,0,1],"width":2,"casing":{"color":[0,0,0,1],"width":4},"label":{"field":"name"}}})
+    }
+    #[tokio::test]
+    async fn http_templates_persist_after_restart_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(store(&dir));
+        let (st, body) = call(&app, "GET", "/projects/status", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["enabled"], true);
+        let (st, body) = call(&app, "GET", "/projects/alpha/styles", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["styles"], json!([]));
+        assert!(!dir.path().join("alpha").exists());
+        let (st, body) = call(
+            &app,
+            "PUT",
+            "/projects/alpha/styles/road",
+            Some(style("Дороги")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["id"], "road");
+        assert_eq!(body["style"]["casing"]["width"], 4.0);
+        let app = router(store(&dir));
+        let (st, body) = call(&app, "GET", "/projects/alpha/styles/road", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["title"], "Дороги");
+        assert_eq!(body["style"]["label"]["field"], "name");
+        let (st, body) = call(&app, "GET", "/projects/alpha/styles", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["styles"], json!([{"id":"road","title":"Дороги"}]));
+        let (st, _) = call(
+            &app,
+            "PUT",
+            "/projects/alpha/styles/road",
+            Some(style("Новые дороги")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, body) = call(
+            &app,
+            "PUT",
+            "/projects/alpha/styles/road",
+            Some(json!({"title":"broken","style":{"width":999}})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(body["error"].is_string());
+        assert_eq!(
+            call(&app, "GET", "/projects/alpha/styles/road", None)
+                .await
+                .1["title"],
+            "Новые дороги"
+        );
+        let files = fs::read_dir(dir.path().join("alpha/styles"))
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 1);
+    }
+    #[tokio::test]
+    async fn http_draft_only_typed_filters_assets_and_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("civil/assets/data")).unwrap();
+        fs::write(dir.path().join("civil/assets/data/city.geojson"), b"{}").unwrap();
+        fs::create_dir_all(dir.path().join("civil/assets/config")).unwrap();
+        fs::write(
+            dir.path().join("civil/assets/config/layout.json"),
+            b"{\"never_content\":true}",
+        )
+        .unwrap();
+        fs::write(dir.path().join("civil/assets/config/.env"), b"SECRET").unwrap();
+        let app = router(store(&dir));
+        let d = json!({"title":"Карта","sources":[{"kind":"asset","id":"data","path":"data/city.geojson"},{"kind":"catalog","id":"db","source_id":"dev","table_id":"roads"}],
+            "nodes":[{"kind":"group","id":"g","title":"Группа","children":[{"kind":"layer","id":"r","title":"Дороги","source_id":"db","style":{},"filter":{"op":"eq","column":"class","value":"primary"}},{"kind":"layer","id":"p","title":"Парки","source_id":"data","style":{"hatch":{"color":[0,0,0,1],"spacing":8,"width":1,"angle":45}}}]}]});
+        let (st, body) = call(&app, "PUT", "/projects/civil/draft", Some(d.clone())).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["applied"], false);
+        let app = router(store(&dir));
+        let (st, body) = call(&app, "GET", "/projects/civil", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            body["draft"]["nodes"][0]["children"][0]["filter"]["column"],
+            "class"
+        );
+        assert_eq!(
+            call(&app, "GET", "/projects", None).await.1["projects"][0]["title"],
+            "Карта"
+        );
+        let (st, body) = call(&app, "GET", "/projects/civil/assets", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            body["assets"],
+            json!([{"path":"config/layout.json","size_bytes":22},{"path":"data/city.geojson","size_bytes":2}])
+        );
+        assert!(!body.to_string().contains("never_content"));
+        let mut bad = d.clone();
+        bad["sources"][0]["path"] = json!("data/../../private.json");
+        assert_eq!(
+            call(&app, "PUT", "/projects/civil/draft", Some(bad))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let mut bad = d.clone();
+        bad["sources"][1]["dsn"] = json!("secret");
+        assert!(!call(&app, "PUT", "/projects/civil/draft", Some(bad))
+            .await
+            .0
+            .is_success());
+        let mut bad = d.clone();
+        bad["nodes"][0]["children"][0]["filter"] = json!({"op":"sql","sql":"select *"});
+        assert!(!call(&app, "PUT", "/projects/civil/draft", Some(bad))
+            .await
+            .0
+            .is_success());
+        let mut bad = d;
+        bad["sources"][0]["path"] = json!("data/missing.geojson");
+        assert_eq!(
+            call(&app, "PUT", "/projects/civil/draft", Some(bad))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&app, "GET", "/projects/civil", None).await.1["draft"]["title"],
+            "Карта"
+        );
+    }
+    #[tokio::test]
+    async fn disabled_traversal_and_bounded_body() {
+        let app = router(ProjectStore::new(None).unwrap());
+        assert_eq!(
+            call(&app, "GET", "/projects/status", None).await.1["enabled"],
+            false
+        );
+        assert_eq!(
+            call(&app, "PUT", "/projects/p/styles/s", Some(style("x")))
+                .await
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(store(&dir));
+        assert!(
+            !call(&app, "PUT", "/projects/%2e%2e/styles/x", Some(style("x")))
+                .await
+                .0
+                .is_success()
+        );
+        assert!(
+            !call(&app, "PUT", "/projects/p/styles/%2fetc", Some(style("x")))
+                .await
+                .0
+                .is_success()
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                "/projects/p/styles/x",
+                Some(json!({"title":"x".repeat(BODY_LIMIT+1),"style":{}}))
+            )
+            .await
+            .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            call(&app, "PUT", "/projects/status/styles/x", Some(style("x")))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!dir.path().join("p").exists());
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_escape_rejected_on_read_write_and_asset() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(
+            outside.path().join("secret.json"),
+            serde_json::to_string(&style("secret")).unwrap(),
+        )
+        .unwrap();
+        symlink(outside.path(), dir.path().join("escape")).unwrap();
+        fs::create_dir_all(dir.path().join("p/styles")).unwrap();
+        symlink(
+            outside.path().join("secret.json"),
+            dir.path().join("p/styles/leak.json"),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("p/assets/data")).unwrap();
+        symlink(
+            outside.path().join("secret.json"),
+            dir.path().join("p/assets/data/leak.geojson"),
+        )
+        .unwrap();
+        let app = router(store(&dir));
+        for (m, uri, body) in [
+            ("GET", "/projects/escape/styles", None),
+            ("GET", "/projects/p/styles/leak", None),
+            ("PUT", "/projects/p/styles/leak", Some(style("new"))),
+        ] {
+            let (st, body) = call(&app, m, uri, body).await;
+            assert!(!st.is_success());
+            assert!(!body.to_string().contains("secret"));
+        }
+        assert_eq!(
+            call(&app, "GET", "/projects/p/assets", None).await.1["assets"],
+            json!([])
+        );
+        let draft =
+            json!({"title":"x","sources":[{"kind":"asset","id":"a","path":"data/leak.geojson"}]});
+        assert_eq!(
+            call(&app, "PUT", "/projects/p/draft", Some(draft)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(fs::read_to_string(outside.path().join("secret.json"))
+            .unwrap()
+            .contains("secret"));
+    }
+}

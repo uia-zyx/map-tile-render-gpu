@@ -61,6 +61,7 @@ jobs:
           /usr/bin/python3 tests/civil_symbols_http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/xyz_export_smoke.py http://localhost:8080
           /usr/bin/python3 tests/xyz_export_partial_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/project_store_http_smoke.py target/debug/map-tile-render-gpu config.json
           curl -fsS localhost:8080/docs | grep -q "Документация движка"
   docker:
     runs-on: ubuntu-latest
@@ -77,3 +78,40 @@ jobs:
           curl -f localhost:8080/docs | grep -q "Документация движка"
       - if: always()
         run: docker compose down
+  osm-example:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-pil
+      - name: Real Monaco PBF and DEM with idempotent disposable PostGIS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd examples/osm-postgis
+          project="map-osm-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export MAP_EXAMPLE_PORT=18081
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)"
+          export MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          trap 'docker compose -p "$project" logs --tail=80 || true; docker compose -p "$project" down -v || true' EXIT
+          sha256sum -c data/SHA256SUMS
+          docker compose -p "$project" config --quiet
+          docker compose -p "$project" up --build -d
+          for i in {1..120}; do curl -fsS localhost:18081/healthz >/dev/null && break; sleep 2; done
+          curl -fsS localhost:18081/healthz
+          docker compose -p "$project" exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d monaco_demo <<'SQL'
+          DO $$
+          BEGIN
+            IF (SELECT count(*) FROM osm_demo.points) <> 4244 OR
+               (SELECT count(*) FROM osm_demo.lines) <> 4078 OR
+               (SELECT count(*) FROM osm_demo.areas) < 2000 OR
+               has_table_privilege('map_reader','osm_demo.points','INSERT') THEN
+               RAISE EXCEPTION 'invalid imported OSM data or reader privileges';
+            END IF;
+          END $$;
+          INSERT INTO osm_demo.points VALUES ('ci-sentinel','Preserve fixture record','other','',ST_SetSRID(ST_MakePoint(0,0),3857));
+          SQL
+          docker compose -p "$project" run --rm importer | tee /tmp/osm-import-repeat.log
+          grep -q 'SKIP: database already contains user data' /tmp/osm-import-repeat.log
+          docker compose -p "$project" exec -T db psql -XAt -U postgres -d monaco_demo -c "SELECT count(*) FROM osm_demo.points" | grep -qx 4245
+          docker compose -p "$project" exec -T db psql -XAt -U postgres -d monaco_demo -c "SELECT name FROM osm_demo.points WHERE id='ci-sentinel'" | grep -qx 'Preserve fixture record'
+          /usr/bin/python3 smoke.py http://localhost:18081

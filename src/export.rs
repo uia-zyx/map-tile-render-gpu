@@ -455,6 +455,7 @@ async fn run_export(app: Shared, plan: Plan, tx: Sender<Bytes>) {
         .collect();
     let manifest = json!({
         "format": "xyz-tile-archive-v1",
+        "attribution": app.attribution,
         "crs": "EPSG:3857",
         "zoom": plan.zoom,
         "tile_size": 256,

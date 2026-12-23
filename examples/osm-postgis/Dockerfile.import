@@ -1,0 +1,7 @@
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends gdal-bin python3 postgresql-client ca-certificates && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home importer
+WORKDIR /app
+COPY prepare_osm.py empty-query.sql import.sql import.sh ./
+COPY data/monaco-261222.osm.pbf ./data/
+USER importer
+ENTRYPOINT ["/bin/sh","/app/import.sh"]

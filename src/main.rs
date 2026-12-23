@@ -79,6 +79,8 @@ struct Config {
     renderer: String,
     #[serde(default)]
     view: Option<View>,
+    #[serde(default)]
+    attribution: Option<String>,
     layers: Vec<LayerConfig>,
     #[serde(default)]
     catalog: CatalogConfig,
@@ -100,6 +102,7 @@ struct Layer {
 }
 struct App {
     view: Option<View>,
+    attribution: Option<String>,
     layers: Vec<Layer>,
     catalog: Arc<Catalog>,
     ids: HashMap<String, usize>,
@@ -190,6 +193,13 @@ impl App {
         }) {
             bail!("invalid map view")
         }
+        if conf.attribution.as_ref().is_some_and(|text| {
+            text.trim().is_empty()
+                || text.chars().count() > 1000
+                || text.chars().any(char::is_control)
+        }) {
+            bail!("invalid data attribution (1..1000 visible characters)");
+        }
         if conf.layers.len() > 128 {
             bail!("too many layers")
         }
@@ -268,6 +278,7 @@ impl App {
         }
         Ok(Self {
             view: conf.view,
+            attribution: conf.attribution,
             catalog,
             layers,
             ids,
@@ -410,7 +421,7 @@ async fn docs() -> Html<&'static str> {
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true}}),
+        serde_json::json!({"status":"ok","backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"attribution":s.attribution,"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true}}),
     )
 }
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
@@ -509,7 +520,10 @@ async fn main() -> Result<()> {
         .route("/tiles/{id}/{z}/{x}/{y}", get(tile))
         .with_state(app)
         .merge(catalog_router)
-        .merge(web::router()?);
+        .merge(web::router()?)
+        .merge(map_tile_render_gpu::project::router(
+            map_tile_render_gpu::project::ProjectStore::from_env()?,
+        ));
     let addr = std::env::var("MAP_BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     axum::serve(tokio::net::TcpListener::bind(&addr).await?, router)
         .with_graceful_shutdown(async {
