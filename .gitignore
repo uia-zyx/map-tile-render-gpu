@@ -1,0 +1,9 @@
+/target/
+/.cargo-home/
+/.rustup/
+/.env
+
+/.local-vulkan/
+
+**/__pycache__/
+*.pyc

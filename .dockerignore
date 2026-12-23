@@ -1,0 +1,8 @@
+.git
+target
+.rustup
+.cargo-home
+.env
+**/__pycache__
+
+.local-vulkan

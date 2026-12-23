@@ -1,0 +1,17 @@
+FROM rust:1.89-bookworm AS build
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY src src
+COPY web web
+RUN cargo build --release --locked
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri gdal-bin ca-certificates curl && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home renderer
+WORKDIR /app
+COPY --from=build /app/target/release/map-tile-render-gpu /usr/local/bin/map-tile-render-gpu
+COPY config.json .
+COPY data data
+ENV MAP_BIND=0.0.0.0:8080 MAP_CONFIG=/app/config.json MAP_RENDERER=auto
+USER renderer
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=3s --start-period=20s CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
+ENTRYPOINT ["map-tile-render-gpu"]

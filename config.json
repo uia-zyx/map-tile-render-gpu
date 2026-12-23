@@ -1,0 +1,184 @@
+{
+  "renderer": "auto",
+  "view": {
+    "lon": 37.6,
+    "lat": 55.75,
+    "zoom": 14
+  },
+  "layers": [
+    {
+      "id": "forest",
+      "title": "Лес и парки · демо",
+      "kind": "geojson",
+      "path": "data/forest.geojson",
+      "style": {
+        "fill": [
+          0.72,
+          0.8,
+          0.58,
+          0.95
+        ],
+        "stroke": [
+          0.42,
+          0.54,
+          0.32,
+          1
+        ],
+        "width": 0.8,
+        "radius": 3,
+        "point": [
+          0.77,
+          0.25,
+          0.18,
+          1
+        ],
+        "generalize": true
+      }
+    },
+    {
+      "id": "contours",
+      "title": "Горизонтали · демо",
+      "kind": "geojson",
+      "path": "data/contours.geojson",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0.64,
+          0.45,
+          0.28,
+          0.8
+        ],
+        "width": 0.85,
+        "radius": 3,
+        "point": [
+          0.77,
+          0.25,
+          0.18,
+          1
+        ],
+        "generalize": true
+      }
+    },
+    {
+      "id": "water",
+      "title": "Река и озеро · демо",
+      "kind": "geojson",
+      "path": "data/water.geojson",
+      "style": {
+        "fill": [
+          0.57,
+          0.76,
+          0.85,
+          1
+        ],
+        "stroke": [
+          0.22,
+          0.47,
+          0.66,
+          1
+        ],
+        "width": 1.2,
+        "radius": 3,
+        "point": [
+          0.77,
+          0.25,
+          0.18,
+          1
+        ],
+        "generalize": true
+      }
+    },
+    {
+      "id": "roads",
+      "title": "Дороги · демо",
+      "kind": "geojson",
+      "path": "data/roads.geojson",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0.69,
+          0.47,
+          0.25,
+          1
+        ],
+        "width": 2.2,
+        "radius": 3,
+        "point": [
+          0.77,
+          0.25,
+          0.18,
+          1
+        ],
+        "generalize": true
+      }
+    },
+    {
+      "id": "buildings",
+      "title": "Здания · демо",
+      "kind": "geojson",
+      "path": "data/buildings.geojson",
+      "style": {
+        "fill": [
+          0.65,
+          0.53,
+          0.42,
+          1
+        ],
+        "stroke": [
+          0.35,
+          0.27,
+          0.22,
+          1
+        ],
+        "width": 0.8,
+        "radius": 3,
+        "point": [
+          0.77,
+          0.25,
+          0.18,
+          1
+        ],
+        "generalize": true
+      }
+    },
+    {
+      "id": "points",
+      "title": "Объекты · демо",
+      "kind": "geojson",
+      "path": "data/points.geojson",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0.35,
+          0.25,
+          0.2,
+          1
+        ],
+        "width": 1,
+        "radius": 4,
+        "point": [
+          0.77,
+          0.25,
+          0.18,
+          1
+        ],
+        "generalize": true
+      }
+    }
+  ]
+}

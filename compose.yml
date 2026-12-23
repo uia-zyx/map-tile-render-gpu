@@ -1,0 +1,12 @@
+services:
+  renderer:
+    build: .
+    ports:
+      - "${MAP_PORT:-8080}:8080"
+    environment:
+      MAP_RENDERER: "${MAP_RENDERER:-auto}"
+      MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
+      MAP_CONFIG: /app/config.json
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true

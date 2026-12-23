@@ -1,0 +1,31 @@
+import io,json,math,sys,urllib.request,urllib.error,urllib.parse
+from PIL import Image
+base=sys.argv[1].rstrip('/')
+def request(path):
+ return urllib.request.urlopen(base+path,timeout=60).read()
+def png(path):
+ return Image.open(io.BytesIO(request(path))).convert('RGBA')
+def xyz(lon,lat,z):
+ n=2**z
+ return int((lon+180)/360*n),int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)
+health=json.loads(request('/healthz')); print('health',health)
+assert health['status']=='ok'
+layers=json.loads(request('/layers')); assert len(layers)>=6
+x,y=xyz(37.6,55.75,14)
+tile=f'/tiles/buildings/14/{x}/{y}.png'
+image=png(tile+'?renderer=cpu')
+assert image.size==(256,256) and image.getchannel('A').getbbox() is not None
+style=urllib.parse.quote(json.dumps({'fill':[1,0,0,1],'stroke':[1,0,0,1],'width':1,'radius':3}))
+red=png(tile+'?renderer=cpu&style='+style)
+assert red.tobytes()!=image.tobytes()
+if health['gpu_available']:
+ gpu=png(tile+'?renderer=gpu'); assert gpu.getchannel('A').getbbox()
+cap=request('/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetCapabilities');assert b'GetMap' in cap
+R=20037508.342789244
+cx=37.6/180*R;cy=R*math.asinh(math.tan(math.radians(55.75)))/math.pi
+q=urllib.parse.urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX=f'{cx-1600},{cy-1600},{cx+1600},{cy+1600}',WIDTH=384,HEIGHT=384,LAYERS='forest,water,roads,buildings',STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',renderer='cpu'))
+wm=png('/wms?'+q);assert wm.size==(384,384) and wm.getchannel('A').getbbox()
+try:request('/tiles/buildings/23/0/0.png');raise AssertionError('invalid zoom accepted')
+except urllib.error.HTTPError as e:assert e.code==400
+assert b'<canvas' in request('/')
+print('HTTP smoke PASS')

@@ -1,0 +1,617 @@
+//! Bounded, read-only adapters for *configured* local files and PostGIS.
+//! Paths/connection strings must come from the server configuration, never a request.
+//! All vector output uses WGS84 longitude/latitude; raster tile bounds use EPSG:3857.
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use geojson::GeoJson;
+use std::{
+    ffi::{OsStr, OsString},
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use tokio_postgres::NoTls;
+
+const MAX_VECTOR_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FILE_FEATURES: usize = 100_000;
+const MAX_TILE_FEATURES: i64 = 20_000;
+const MAX_TILE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RASTER_SIZE: u32 = 2048;
+const MAX_RASTER_TEMP_BYTES: usize = 256 * 1024 * 1024;
+const GDAL_TIMEOUT: Duration = Duration::from_secs(30);
+const PG_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_MERCATOR: f64 = 20_037_508.342_789_244;
+
+fn local_file(path: &Path) -> Result<PathBuf> {
+    let path = path
+        .canonicalize()
+        .map_err(|_| anyhow!("configured source file is unavailable"))?;
+    ensure!(
+        path.is_file(),
+        "configured source must be a regular local file"
+    );
+    // A VRT can itself reference arbitrary remote sources. Do not accept it in
+    // this local-file adapter; use a pre-built local GeoTIFF/COG instead.
+    ensure!(
+        path.extension()
+            .and_then(OsStr::to_str)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+            != Some("vrt"),
+        "VRT sources are not supported; use a physical local dataset"
+    );
+    Ok(path)
+}
+
+fn read_limited(path: &Path, max: usize) -> Result<Vec<u8>> {
+    let file = File::open(path).map_err(|_| anyhow!("could not open configured source"))?;
+    ensure!(
+        file.metadata()?.len() <= max as u64,
+        "source exceeds size limit ({max} bytes)"
+    );
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= max,
+        "source exceeds size limit ({max} bytes)"
+    );
+    Ok(bytes)
+}
+
+fn parse_geojson(bytes: &[u8], max_features: usize) -> Result<GeoJson> {
+    let source = std::str::from_utf8(bytes).context("GeoJSON must be UTF-8")?;
+    let result: GeoJson = source.parse().map_err(|_| anyhow!("invalid GeoJSON"))?;
+    if let GeoJson::FeatureCollection(collection) = &result {
+        ensure!(
+            collection.features.len() <= max_features,
+            "vector source exceeds feature limit ({max_features})"
+        );
+    }
+    Ok(result)
+}
+
+/// Read an RFC 7946 GeoJSON file, using WGS84 lon/lat coordinates.
+pub fn load_geojson(path: &Path) -> Result<GeoJson> {
+    let path = local_file(path)?;
+    parse_geojson(&read_limited(&path, MAX_VECTOR_BYTES)?, MAX_FILE_FEATURES)
+}
+
+fn validate_bbox(bounds: [f64; 4], lonlat: bool) -> Result<()> {
+    let [x0, y0, x1, y1] = bounds;
+    ensure!(
+        bounds.iter().all(|v| v.is_finite()) && x0 < x1 && y0 < y1,
+        "invalid bounding box"
+    );
+    let (xmax, ymax) = if lonlat {
+        (180., 90.)
+    } else {
+        (MAX_MERCATOR + 0.1, MAX_MERCATOR + 0.1)
+    };
+    ensure!(
+        x0 >= -xmax && x1 <= xmax && y0 >= -ymax && y1 <= ymax,
+        "bounding box outside supported CRS"
+    );
+    Ok(())
+}
+
+fn extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase)
+}
+
+fn arg(value: impl ToString) -> OsString {
+    value.to_string().into()
+}
+
+/// Spawn GDAL/OGR without a shell, with limited diagnostic output, low parallelism,
+/// and cancellation on timeout. Errors intentionally don't leak configured paths.
+async fn gdal(program: &str, args: Vec<OsString>, tmp: &Path, max_temp: usize) -> Result<()> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env("GDAL_CACHEMAX", "64")
+        .env("GDAL_NUM_THREADS", "1")
+        .env("GDAL_PAM_ENABLED", "NO")
+        .env("CPL_TMPDIR", tmp)
+        .env("PROJ_NETWORK", "OFF")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| anyhow!("{program} could not start; install GDAL CLI tools"))?;
+    let mut stderr = child.stderr.take().context("missing GDAL diagnostics")?;
+    let result = timeout(GDAL_TIMEOUT, async {
+        // Drain (but don't retain) diagnostics so a noisy data source cannot make
+        // the process block on a pipe or allocate unbounded memory.
+        let drain = async {
+            let mut chunk = [0u8; 4096];
+            while stderr.read(&mut chunk).await? != 0 {}
+            Ok::<_, std::io::Error>(())
+        };
+        let wait = async {
+            let (status, _) = tokio::try_join!(child.wait(), drain)?;
+            Ok::<_, std::io::Error>(status)
+        };
+        let monitor = async {
+            // GDAL writes only private staging files here. Monitor their aggregate
+            // size while processing to abort runaway conversions before reading.
+            loop {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let mut entries = tokio::fs::read_dir(tmp).await?;
+                let mut bytes = 0u64;
+                while let Some(entry) = entries.next_entry().await? {
+                    bytes = bytes.saturating_add(entry.metadata().await?.len());
+                }
+                if bytes > max_temp as u64 {
+                    return Err::<std::process::ExitStatus, std::io::Error>(std::io::Error::other(
+                        "temporary source budget exceeded",
+                    ));
+                }
+            }
+        };
+        tokio::select! { result = wait => result, result = monitor => result }
+    })
+    .await
+    .map_err(|_| anyhow!("{program} exceeded time limit"))?
+    .map_err(|_| anyhow!("{program} failed or exceeded temporary size budget"))?;
+    ensure!(
+        result.success(),
+        "{program} could not process configured dataset"
+    );
+    Ok(())
+}
+
+/// Convert a configured local vector format to WGS84 GeoJSON using OGR.
+/// Standard GeoJSON goes through the native bounded reader when bbox is omitted.
+/// OGR's spatial filter uses WGS84 coordinates and selects intersecting features,
+/// not an exact geometry clip. Multiple layers should be exported separately.
+pub async fn load_vector(path: &Path, bbox: Option<[f64; 4]>) -> Result<GeoJson> {
+    let path = local_file(path)?;
+    if let Some(bounds) = bbox {
+        validate_bbox(bounds, true)?;
+    } else if extension(&path).as_deref() == Some("geojson") {
+        return load_geojson(&path);
+    }
+    // A local dataset allowlist prevents OGR from interpreting configuration
+    // files as connectors to external services. Shapefile sidecars are allowed.
+    ensure!(
+        matches!(
+            extension(&path).as_deref(),
+            Some(
+                "geojson"
+                    | "json"
+                    | "shp"
+                    | "gpkg"
+                    | "kml"
+                    | "gpx"
+                    | "gml"
+                    | "fgb"
+                    | "sqlite"
+                    | "tab"
+                    | "mif"
+                    | "dxf"
+                    | "csv"
+            )
+        ),
+        "unsupported local vector format"
+    );
+    let temp = tempfile::tempdir()?;
+    let output = temp.path().join("vector.geojson");
+    let mut args = vec![
+        arg("-f"),
+        arg("GeoJSON"),
+        arg("-t_srs"),
+        arg("EPSG:4326"),
+        arg("-lco"),
+        arg("RFC7946=YES"),
+        arg("-limit"),
+        arg(MAX_FILE_FEATURES + 1),
+    ];
+    if let Some(bounds) = bbox {
+        args.extend([arg("-spat_srs"), arg("EPSG:4326"), arg("-spat")]);
+        args.extend(bounds.into_iter().map(arg));
+    }
+    args.push(output.as_os_str().to_owned());
+    args.push(path.as_os_str().to_owned());
+    gdal("ogr2ogr", args, temp.path(), MAX_VECTOR_BYTES).await?;
+    parse_geojson(&read_limited(&output, MAX_VECTOR_BYTES)?, MAX_FILE_FEATURES)
+}
+
+fn identifier(name: &str) -> Result<&str> {
+    let mut chars = name.chars();
+    ensure!(
+        name.len() <= 63
+            && matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "invalid PostgreSQL identifier"
+    );
+    Ok(name)
+}
+
+fn table_parts(table: &str, geom: &str) -> Result<(String, String, String)> {
+    let (schema, table) = table.split_once('.').unwrap_or(("public", table));
+    Ok((
+        identifier(schema)?.into(),
+        identifier(table)?.into(),
+        identifier(geom)?.into(),
+    ))
+}
+
+/// Only validated identifiers are interpolated. The envelope and limits always
+/// use bound SQL parameters. ST_Intersects confirms the indexed bbox match.
+/// A densified WGS84 envelope is transformed once into the actual source CRS,
+/// so GiST/SP-GiST indexes on the original geometry column remain usable.
+fn spatial_query(schema: &str, table: &str, geom: &str) -> String {
+    format!(
+        r#"
+WITH search AS MATERIALIZED (
+  SELECT ST_Transform(ST_Segmentize(ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326),0.25),$5::integer) AS bounds
+),
+matched AS MATERIALIZED (
+  SELECT jsonb_build_object(
+    'type','Feature',
+    'geometry',ST_AsGeoJSON(ST_Transform(t."{geom}",4326),9,0)::jsonb,
+    'properties',to_jsonb(t)-$6::text
+  ) AS feature
+  FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
+  WHERE t."{geom}" && ST_Envelope(s.bounds)
+    AND ST_Intersects(t."{geom}",s.bounds)
+  LIMIT $7
+),
+stats AS (
+  SELECT count(*) AS n, COALESCE(sum(octet_length(feature::text)),0)::bigint AS total FROM matched
+)
+SELECT n, total,
+  (SELECT jsonb_build_object('type','FeatureCollection','features',COALESCE(jsonb_agg(feature),'[]'::jsonb))::text
+    FROM matched WHERE stats.n < $7 AND stats.total <= $8) AS collection
+FROM stats
+"#
+    )
+}
+
+/// Fetch a bounded WGS84 tile from a configured PostGIS table. Uses no arbitrary SQL,
+/// a read-only transaction and timeout. NoTls is intended only for a trusted private
+/// network (e.g. a local Docker Compose database), not public/remote connections.
+pub async fn postgis_geojson(
+    dsn: &str,
+    table: &str,
+    geometry_column: &str,
+    bbox: [f64; 4],
+) -> Result<GeoJson> {
+    validate_bbox(bbox, true)?;
+    let (schema, table, geom) = table_parts(table, geometry_column)?;
+    let (mut client, connection) = timeout(PG_TIMEOUT, tokio_postgres::connect(dsn, NoTls))
+        .await
+        .map_err(|_| anyhow!("PostGIS connection timed out"))?
+        .map_err(|_| anyhow!("PostGIS connection failed"))?;
+    // Never log a driver error, because it can contain connection details.
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let outcome = timeout(PG_TIMEOUT, async {
+        let tx = client.build_transaction().read_only(true).start().await
+            .map_err(|_| anyhow!("PostGIS read-only transaction failed"))?;
+        tx.batch_execute("SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;")
+            .await.map_err(|_| anyhow!("PostGIS transaction configuration failed"))?;
+        let row = tx.query_opt("SELECT srid FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3",
+            &[&schema, &table, &geom]).await.map_err(|_| anyhow!("PostGIS geometry metadata unavailable"))?
+            .context("configured PostGIS geometry column was not registered")?;
+        let srid: i32 = row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?;
+        ensure!(srid > 0, "configured PostGIS geometry must declare a positive SRID");
+        let [x0,y0,x1,y1] = bbox;
+        let feature_limit = MAX_TILE_FEATURES + 1;
+        let size_limit = (MAX_TILE_BYTES - 1024) as i64;
+        let row = tx.query_one(&spatial_query(&schema,&table,&geom),
+            &[&x0,&y0,&x1,&y1,&srid,&geom,&feature_limit,&size_limit])
+            .await.map_err(|_| anyhow!("PostGIS tile query failed or timed out"))?;
+        let n: i64 = row.try_get(0).map_err(|_| anyhow!("PostGIS invalid tile count"))?;
+        let total: i64 = row.try_get(1).map_err(|_| anyhow!("PostGIS invalid tile size"))?;
+        ensure!(n <= MAX_TILE_FEATURES && total <= size_limit, "PostGIS tile exceeds feature/byte budget; zoom in");
+        let collection: String = row.try_get(2).map_err(|_| anyhow!("PostGIS invalid GeoJSON response"))?;
+        ensure!(collection.len() <= MAX_TILE_BYTES, "PostGIS tile exceeds byte budget; zoom in");
+        let result = parse_geojson(collection.as_bytes(), MAX_TILE_FEATURES as usize)?;
+        tx.commit().await.map_err(|_| anyhow!("PostGIS transaction completion failed"))?;
+        Ok::<GeoJson, anyhow::Error>(result)
+    }).await;
+    drop(client);
+    task.abort();
+    outcome.map_err(|_| anyhow!("PostGIS tile query timed out"))?
+}
+
+fn raster_args(
+    path: &Path,
+    output: &Path,
+    bounds: [f64; 4],
+    size: u32,
+    dem: bool,
+) -> Vec<OsString> {
+    let mut args = vec![
+        arg("-overwrite"),
+        arg("-of"),
+        arg("GTiff"),
+        arg("-t_srs"),
+        arg("EPSG:3857"),
+        arg("-te"),
+    ];
+    args.extend(bounds.into_iter().map(arg));
+    args.extend([
+        arg("-ts"),
+        arg(size),
+        arg(size),
+        arg("-r"),
+        arg("bilinear"),
+        arg("-wm"),
+        arg("64"),
+    ]);
+    if dem {
+        args.extend([arg("-ot"), arg("Float32"), arg("-dstnodata"), arg("-9999")]);
+    } else {
+        args.push(arg("-dstalpha"));
+    }
+    args.push(path.as_os_str().to_owned());
+    args.push(output.as_os_str().to_owned());
+    args
+}
+
+async fn raster_impl(path: &Path, bounds: [f64; 4], size: u32, dem: bool) -> Result<Vec<u8>> {
+    validate_bbox(bounds, false)?;
+    ensure!(
+        (1..=MAX_RASTER_SIZE).contains(&size),
+        "tile dimension must be 1..={MAX_RASTER_SIZE}"
+    );
+    let path = local_file(path)?;
+    ensure!(
+        matches!(
+            extension(&path).as_deref(),
+            Some(
+                "tif"
+                    | "tiff"
+                    | "img"
+                    | "jp2"
+                    | "asc"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "webp"
+                    | "gpkg"
+                    | "mbtiles"
+            )
+        ),
+        "unsupported configured raster format"
+    );
+    let temp = tempfile::tempdir()?;
+    let warped = temp.path().join("warped.tif");
+    // Render a one-pixel elevation halo for continuous hillshade gradients
+    // at neighboring tile boundaries, then crop the halo after shading.
+    let (warp_bounds, warp_size) = if dem {
+        let [a, b, c, d] = bounds;
+        let dx = (c - a) / size as f64;
+        let dy = (d - b) / size as f64;
+        ([a - dx, b - dy, c + dx, d + dy], size + 2)
+    } else {
+        (bounds, size)
+    };
+    gdal(
+        "gdalwarp",
+        raster_args(&path, &warped, warp_bounds, warp_size, dem),
+        temp.path(),
+        MAX_RASTER_TEMP_BYTES,
+    )
+    .await?;
+    let source = if dem {
+        let shade = temp.path().join("shade.tif");
+        gdal(
+            "gdaldem",
+            vec![
+                arg("hillshade"),
+                warped.as_os_str().to_owned(),
+                shade.as_os_str().to_owned(),
+                arg("-of"),
+                arg("GTiff"),
+                arg("-compute_edges"),
+                arg("-multidirectional"),
+            ],
+            temp.path(),
+            MAX_RASTER_TEMP_BYTES,
+        )
+        .await?;
+        shade
+    } else {
+        warped
+    };
+    let png = temp.path().join("tile.png");
+    let mut translate = vec![arg("-of"), arg("PNG")];
+    if dem {
+        translate.extend([arg("-srcwin"), arg(1), arg(1), arg(size), arg(size)]);
+    }
+    translate.extend([source.as_os_str().to_owned(), png.as_os_str().to_owned()]);
+    gdal(
+        "gdal_translate",
+        translate,
+        temp.path(),
+        MAX_RASTER_TEMP_BYTES,
+    )
+    .await?;
+    let data = read_limited(&png, MAX_TILE_BYTES)?;
+    ensure!(
+        data.starts_with(b"\x89PNG\r\n\x1a\n") && data.len() >= 24,
+        "GDAL did not produce a valid PNG tile"
+    );
+    let width = u32::from_be_bytes(data[16..20].try_into()?);
+    let height = u32::from_be_bytes(data[20..24].try_into()?);
+    ensure!(
+        (width, height) == (size, size),
+        "GDAL produced an unexpected tile dimension"
+    );
+    Ok(data)
+}
+
+/// Reproject/resample a local raster to the exact Web Mercator tile and encode PNG.
+/// Source must have usable georeferencing; no synthetic image is produced on failure.
+pub async fn raster_tile(path: &Path, bounds: [f64; 4], size: u32) -> Result<Vec<u8>> {
+    raster_impl(path, bounds, size, false).await
+}
+
+/// Generate multidirectional hillshade from the configured elevation model.
+/// Elevation units are assumed to be metres (consistent with Web Mercator).
+pub async fn hillshade_tile(path: &Path, bounds: [f64; 4], size: u32) -> Result<Vec<u8>> {
+    raster_impl(path, bounds, size, true).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command as SyncCommand};
+
+    #[test]
+    fn geojson_reader_and_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.geojson");
+        fs::write(&file, br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"A"},"geometry":{"type":"Point","coordinates":[37.6,55.7]}}]}"#).unwrap();
+        let json = load_geojson(&file).unwrap();
+        assert!(matches!(json, GeoJson::FeatureCollection(c) if c.features.len()==1));
+        assert!(read_limited(&file, 1).is_err());
+        fs::write(&file, b"broken").unwrap();
+        assert!(load_geojson(&file).is_err());
+        assert!(load_geojson(Path::new("https://example.com/data.geojson")).is_err());
+    }
+
+    #[test]
+    fn bounds_and_sql_safety() {
+        assert!(validate_bbox([37., 55., 38., 56.], true).is_ok());
+        assert!(validate_bbox([f64::NAN, 0., 1., 1.], true).is_err());
+        assert!(validate_bbox([0., 0., 0., 1.], true).is_err());
+        assert!(validate_bbox([-181., 0., 0., 1.], true).is_err());
+        assert!(table_parts("public.places", "geom").is_ok());
+        for v in [
+            "public.places;DROP TABLE x",
+            "a.b.c",
+            "a\"b",
+            "-x",
+            "a()",
+            "a.",
+        ] {
+            assert!(table_parts(v, "geom").is_err(), "{v}");
+        }
+        assert!(table_parts("places", "geom;DROP").is_err());
+        let sql = spatial_query("public", "places", "geom");
+        assert!(sql.contains("t.\"geom\" && ST_Envelope(s.bounds)"));
+        assert!(sql.contains("ST_Intersects(t.\"geom\",s.bounds)"));
+        assert!(sql.contains("ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326)"));
+        assert!(sql.contains("LIMIT $7"));
+    }
+
+    fn has_cli(program: &str) -> bool {
+        SyncCommand::new(program)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn ogr_vector_spatial_filter_and_reprojection() {
+        if !has_cli("ogr2ogr") {
+            eprintln!("skipping: ogr2ogr unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("points.geojson");
+        let target = dir.path().join("points.gpkg");
+        fs::write(&source, br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"A"},"geometry":{"type":"Point","coordinates":[37.6,55.7]}},{"type":"Feature","properties":{"name":"B"},"geometry":{"type":"Point","coordinates":[12.4,41.9]}}]}"#).unwrap();
+        let status = SyncCommand::new("ogr2ogr")
+            .args(["-f", "GPKG", "-t_srs", "EPSG:3857"])
+            .arg(&target)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let result = load_vector(&target, Some([37., 55., 38., 56.]))
+            .await
+            .unwrap();
+        let GeoJson::FeatureCollection(collection) = result else {
+            panic!("expected FeatureCollection")
+        };
+        assert_eq!(collection.features.len(), 1);
+        let point = collection.features[0].geometry.as_ref().unwrap();
+        let geojson::Value::Point(coords) = &point.value else {
+            panic!("expected Point")
+        };
+        assert!((coords[0] - 37.6).abs() < 1e-6 && (coords[1] - 55.7).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn gdal_raster_and_hillshade_actual_png() {
+        if !has_cli("gdal_translate") || !has_cli("gdalwarp") || !has_cli("gdaldem") {
+            eprintln!("skipping: GDAL CLI unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.pgm");
+        let target = dir.path().join("source.tif");
+        let mut pixels = b"P5\n8 8\n255\n".to_vec();
+        pixels.extend((0..64).map(|i| (i * 3) as u8));
+        fs::write(&source, pixels).unwrap();
+        let status = SyncCommand::new("gdal_translate")
+            .args([
+                "-of",
+                "GTiff",
+                "-a_srs",
+                "EPSG:3857",
+                "-a_ullr",
+                "0",
+                "1000",
+                "1000",
+                "0",
+            ])
+            .arg(&source)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let png = raster_tile(&target, [0., 0., 1000., 1000.], 32)
+            .await
+            .unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (32, 32));
+        assert!(image.get_pixel(6, 6)[0] < image.get_pixel(25, 25)[0]);
+        assert_eq!(image.get_pixel(16, 16)[3], 255);
+        let outside = raster_tile(&target, [2000., 2000., 3000., 3000.], 32)
+            .await
+            .unwrap();
+        let image = image::load_from_memory(&outside).unwrap().to_rgba8();
+        assert!(image.pixels().all(|p| p[3] == 0));
+        let hill = hillshade_tile(&target, [0., 0., 1000., 1000.], 32)
+            .await
+            .unwrap();
+        let hill = image::load_from_memory(&hill).unwrap().to_luma8();
+        assert_eq!(hill.dimensions(), (32, 32));
+        assert!(hill.pixels().any(|p| p[0] > 0));
+        assert!(
+            raster_tile(&target, [0., 0., 1000., 1000.], MAX_RASTER_SIZE + 1)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn postgis_integration_if_configured() {
+        // Test a real disposable database only if its fixture is explicitly configured.
+        // Expected: map_tile_test.places(geom geometry(Point,3857)) contains A at 37.6/55.7
+        // and B at 12.4/41.9; the test does not write or create anything.
+        let Ok(dsn) = std::env::var("MAP_TILE_TEST_POSTGIS_DSN") else {
+            eprintln!("skipping live PostGIS fixture: MAP_TILE_TEST_POSTGIS_DSN not configured");
+            return;
+        };
+        let result = postgis_geojson(&dsn, "map_tile_test.places", "geom", [37., 55., 38., 56.])
+            .await
+            .unwrap();
+        assert!(matches!(result, GeoJson::FeatureCollection(c) if c.features.len()==1));
+    }
+}

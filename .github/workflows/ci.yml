@@ -1,0 +1,31 @@
+name: Rust and render smoke
+on:
+  push:
+  pull_request:
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri python3-pil
+      - run: cargo test --locked
+      - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test render -- --nocapture
+      - run: cargo build --locked
+      - run: |
+          MAP_RENDERER=cpu MAP_BIND=127.0.0.1:8080 target/debug/map-tile-render-gpu &
+          trap 'kill $!' EXIT
+          for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
+          /usr/bin/python3 tests/http_smoke.py http://localhost:8080
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: MAP_RENDERER=cpu docker compose up --build -d
+      - run: |
+          for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
+          curl -f localhost:8080/healthz
+          curl -f localhost:8080/layers
+          curl -f localhost:8080/
+      - if: always()
+        run: docker compose down
