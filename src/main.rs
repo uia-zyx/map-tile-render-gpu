@@ -19,7 +19,7 @@ use std::{
     collections::HashMap,
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
@@ -118,6 +118,19 @@ fn fail(e: anyhow::Error) -> ApiError {
         StatusCode::INTERNAL_SERVER_ERROR,
         "render failed; check server logs".into(),
     )
+}
+// Empty/off-zoom vector layers are common. Share one valid transparent PNG,
+// avoiding GPU submission/readback and CPU allocation/encode for every empty tile.
+fn transparent_tile() -> Arc<Vec<u8>> {
+    static EMPTY: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+    EMPTY
+        .get_or_init(|| {
+            Arc::new(
+                png(&vec![0; SIZE as usize * SIZE as usize * 4])
+                    .expect("fixed size transparent tile"),
+            )
+        })
+        .clone()
 }
 impl App {
     async fn new(config_path: &Path) -> Result<Self> {
@@ -249,43 +262,49 @@ impl App {
             )
         })?;
         let result = if tile.z < l.cfg.min_zoom || tile.z > l.cfg.max_zoom {
-            png(&vec![0; SIZE as usize * SIZE as usize * 4]).map_err(fail)?
+            transparent_tile()
         } else {
             let s = style.clone().unwrap_or_else(|| l.cfg.style.clone());
             match l.cfg.kind {
-                Kind::Raster => {
+                Kind::Raster => Arc::new(
                     sources::raster_tile(l.cfg.path.as_ref().unwrap(), tile.bounds(), SIZE)
                         .await
-                        .map_err(fail)?
-                }
-                Kind::Hillshade => {
+                        .map_err(fail)?,
+                ),
+                Kind::Hillshade => Arc::new(
                     sources::hillshade_tile(l.cfg.path.as_ref().unwrap(), tile.bounds(), SIZE)
                         .await
-                        .map_err(fail)?
-                }
+                        .map_err(fail)?,
+                ),
                 _ => {
-                    let scene = if let Some(s) = &l.scene {
-                        s.clone()
+                    let local = l.scene.clone();
+                    let dynamic = if local.is_none() {
+                        Some(
+                            sources::postgis_geojson(
+                                l.dsn.as_ref().unwrap(),
+                                l.cfg.table.as_ref().unwrap(),
+                                l.cfg.geometry_column.as_ref().unwrap(),
+                                tile.lonlat_bounds(s.radius.max(s.width) + 6.),
+                            )
+                            .await
+                            .map_err(fail)?,
+                        )
                     } else {
-                        let j = sources::postgis_geojson(
-                            l.dsn.as_ref().unwrap(),
-                            l.cfg.table.as_ref().unwrap(),
-                            l.cfg.geometry_column.as_ref().unwrap(),
-                            tile.lonlat_bounds(s.radius.max(s.width) + 2.),
-                        )
-                        .await
-                        .map_err(fail)?;
-                        Arc::new(
-                            tokio::task::spawn_blocking(move || Scene::new(j))
-                                .await
-                                .map_err(|e| fail(e.into()))?
-                                .map_err(fail)?,
-                        )
+                        None
                     };
                     let dev = self.gpu.clone();
-                    tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                    tokio::task::spawn_blocking(move || -> Result<Arc<Vec<u8>>> {
                         let _permit = permit;
+                        let scene = match local {
+                            Some(s) => s,
+                            None => Arc::new(Scene::new(
+                                dynamic.context("missing dynamic vector source")?,
+                            )?),
+                        };
                         let verts = scene.vertices(tile, &s)?;
+                        if verts.is_empty() {
+                            return Ok(transparent_tile());
+                        }
                         let rgba = if gpu {
                             dev.context("GPU unavailable")?
                                 .lock()
@@ -294,7 +313,7 @@ impl App {
                         } else {
                             cpu(&verts)
                         };
-                        png(&rgba)
+                        Ok(Arc::new(png(&rgba)?))
                     })
                     .await
                     .map_err(|e| fail(e.into()))?
@@ -302,7 +321,7 @@ impl App {
                 }
             }
         };
-        let data = Arc::new(result);
+        let data = result;
         if style.is_none() {
             self.cache
                 .lock()
@@ -404,4 +423,18 @@ async fn main() -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tile_cache_tests {
+    use super::*;
+    #[test]
+    fn shared_transparent_png() {
+        let a = transparent_tile();
+        let b = transparent_tile();
+        assert!(Arc::ptr_eq(&a, &b));
+        let img = image::load_from_memory(a.as_ref()).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (SIZE, SIZE));
+        assert!(img.as_raw().iter().all(|v| *v == 0));
+    }
 }
