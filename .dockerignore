@@ -14,4 +14,9 @@ web/dist
 
 projects
 
-examples
+# Build embeds trusted preset drafts and symbols; keep raw example datasets out.
+examples/*
+!examples/osm-postgis/
+examples/osm-postgis/*
+!examples/osm-postgis/presets/
+!examples/osm-postgis/presets/**
