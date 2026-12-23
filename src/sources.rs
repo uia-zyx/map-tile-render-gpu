@@ -2,6 +2,7 @@
 //! Paths/connection strings must come from the server configuration, never a request.
 //! All vector output uses WGS84 longitude/latitude; raster tile bounds use EPSG:3857.
 
+use crate::catalog::{self, FilterExpr, TableRef};
 use anyhow::{anyhow, ensure, Context, Result};
 use geojson::GeoJson;
 use std::{
@@ -13,7 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
-use tokio_postgres::NoTls;
+use tokio_postgres::{types::ToSql, NoTls};
 
 const MAX_VECTOR_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILE_FEATURES: usize = 100_000;
@@ -247,6 +248,17 @@ fn table_parts(table: &str, geom: &str) -> Result<(String, String, String)> {
 /// A densified WGS84 envelope is transformed once into the actual source CRS,
 /// so GiST/SP-GiST indexes on the original geometry column remain usable.
 fn spatial_query(schema: &str, table: &str, geom: &str) -> String {
+    spatial_query_filtered(schema, table, geom, None)
+}
+fn spatial_query_filtered(
+    schema: &str,
+    table: &str,
+    geom: &str,
+    predicate: Option<&str>,
+) -> String {
+    // predicate originates only in catalog::compile_filter from validated metadata;
+    // user values are not interpolated into this expression.
+    let filter = predicate.map(|p| format!(" AND {p}")).unwrap_or_default();
     format!(
         r#"
 WITH search AS MATERIALIZED (
@@ -260,7 +272,7 @@ matched AS MATERIALIZED (
   ) AS feature
   FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
   WHERE t."{geom}" && ST_Envelope(s.bounds)
-    AND ST_Intersects(t."{geom}",s.bounds)
+    AND ST_Intersects(t."{geom}",s.bounds){filter}
   LIMIT $7
 ),
 stats AS (
@@ -283,7 +295,39 @@ pub async fn postgis_geojson(
     geometry_column: &str,
     bbox: [f64; 4],
 ) -> Result<GeoJson> {
+    postgis_geojson_impl(dsn, table, geometry_column, bbox, None).await
+}
+
+/// Fetch a configured catalog table through the inherited, typed filter.
+/// The stricter catalog metadata is rechecked in the same read-only transaction
+/// as the feature query, including when a leaf has no filter expression.
+pub async fn postgis_geojson_filtered(
+    dsn: &str,
+    table: &TableRef,
+    bbox: [f64; 4],
+    filter: Option<&FilterExpr>,
+) -> Result<GeoJson> {
+    let relation = format!("{}.{}", table.schema, table.table);
+    postgis_geojson_impl(
+        dsn,
+        &relation,
+        &table.geometry_column,
+        bbox,
+        Some((table, filter)),
+    )
+    .await
+}
+async fn postgis_geojson_impl(
+    dsn: &str,
+    table: &str,
+    geometry_column: &str,
+    bbox: [f64; 4],
+    catalog_filter: Option<(&TableRef, Option<&FilterExpr>)>,
+) -> Result<GeoJson> {
     validate_bbox(bbox, true)?;
+    if let Some((_, Some(filter))) = catalog_filter {
+        filter.validate()?;
+    }
     let (schema, table, geom) = table_parts(table, geometry_column)?;
     let (mut client, connection) = timeout(PG_TIMEOUT, tokio_postgres::connect(dsn, NoTls))
         .await
@@ -298,16 +342,26 @@ pub async fn postgis_geojson(
             .map_err(|_| anyhow!("PostGIS read-only transaction failed"))?;
         tx.batch_execute("SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;")
             .await.map_err(|_| anyhow!("PostGIS transaction configuration failed"))?;
-        let row = tx.query_opt("SELECT srid FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3",
-            &[&schema, &table, &geom]).await.map_err(|_| anyhow!("PostGIS geometry metadata unavailable"))?
-            .context("configured PostGIS geometry column was not registered")?;
-        let srid: i32 = row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?;
+        let (srid, compiled) = if let Some((metadata_ref,filter))=catalog_filter {
+            let metadata=catalog::inspect_table(&tx,metadata_ref).await?;
+            let compiled=filter.map(|f|catalog::compile_filter(f,&metadata,9)).transpose()?;
+            (metadata.srid,compiled)
+        }else{
+            let row = tx.query_opt("SELECT srid FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3",
+                &[&schema, &table, &geom]).await.map_err(|_| anyhow!("PostGIS geometry metadata unavailable"))?
+                .context("configured PostGIS geometry column was not registered")?;
+            (row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?,None)
+        };
         ensure!(srid > 0, "configured PostGIS geometry must declare a positive SRID");
         let [x0,y0,x1,y1] = bbox;
         let feature_limit = MAX_TILE_FEATURES + 1;
         let size_limit = (MAX_TILE_BYTES - 1024) as i64;
-        let row = tx.query_one(&spatial_query(&schema,&table,&geom),
-            &[&x0,&y0,&x1,&y1,&srid,&geom,&feature_limit,&size_limit])
+        let mut params:Vec<&(dyn ToSql+Sync)>=vec![&x0,&y0,&x1,&y1,&srid,&geom,&feature_limit,&size_limit];
+        let query=if let Some(compiled)=&compiled {
+            params.extend(compiled.parameters.iter().map(|v|v.as_sql()));
+            spatial_query_filtered(&schema,&table,&geom,Some(&compiled.predicate))
+        }else{spatial_query(&schema,&table,&geom)};
+        let row=tx.query_one(&query,&params)
             .await.map_err(|_| anyhow!("PostGIS tile query failed or timed out"))?;
         let n: i64 = row.try_get(0).map_err(|_| anyhow!("PostGIS invalid tile count"))?;
         let total: i64 = row.try_get(1).map_err(|_| anyhow!("PostGIS invalid tile size"))?;
@@ -613,5 +667,28 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(result, GeoJson::FeatureCollection(c) if c.features.len()==1));
+        let table = TableRef {
+            id: "places".into(),
+            schema: "map_tile_test".into(),
+            table: "places".into(),
+            geometry_column: "geom".into(),
+        };
+        let filter = FilterExpr::Eq {
+            column: "id".into(),
+            value: serde_json::json!("A"),
+        };
+        let matched = postgis_geojson_filtered(&dsn, &table, [37., 55., 38., 56.], Some(&filter))
+            .await
+            .unwrap();
+        assert!(matches!(matched, GeoJson::FeatureCollection(c) if c.features.len()==1));
+        let injection = FilterExpr::Eq {
+            column: "id".into(),
+            value: serde_json::json!("' OR TRUE; DROP TABLE places; --"),
+        };
+        let rejected =
+            postgis_geojson_filtered(&dsn, &table, [37., 55., 38., 56.], Some(&injection))
+                .await
+                .unwrap();
+        assert!(matches!(rejected, GeoJson::FeatureCollection(c) if c.features.is_empty()));
     }
 }

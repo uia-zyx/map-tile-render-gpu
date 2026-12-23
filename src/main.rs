@@ -10,7 +10,10 @@ use axum::{
     Json, Router,
 };
 use lru::LruCache;
-use map_tile_render_gpu::sources;
+use map_tile_render_gpu::{
+    catalog::{self, Catalog, CatalogConfig, LeafBinding},
+    sources,
+};
 use map_tile_render_gpu::{
     geometry::{Scene, Style},
     gpu::{cpu, png, Gpu},
@@ -76,6 +79,8 @@ struct Config {
     #[serde(default)]
     view: Option<View>,
     layers: Vec<LayerConfig>,
+    #[serde(default)]
+    catalog: CatalogConfig,
 }
 #[derive(Clone, Copy, Deserialize, Serialize)]
 struct View {
@@ -90,10 +95,12 @@ struct Layer {
     cfg: LayerConfig,
     scene: Option<Arc<Scene>>,
     dsn: Option<String>,
+    catalog_leaf: Option<LeafBinding>,
 }
 struct App {
     view: Option<View>,
     layers: Vec<Layer>,
+    catalog: Arc<Catalog>,
     ids: HashMap<String, usize>,
     gpu: Option<Arc<Mutex<Gpu>>>,
     backend: String,
@@ -166,6 +173,7 @@ impl App {
             .as_ref()
             .is_some_and(|g| g.adapter.device_type == wgpu::DeviceType::Cpu);
         let backend = if gpu.is_some() { "gpu" } else { "cpu" }.to_owned();
+        let catalog = Arc::new(Catalog::new(conf.catalog)?);
         let mut ids = HashMap::new();
         let mut layers = Vec::new();
         if conf.view.as_ref().is_some_and(|v| {
@@ -206,6 +214,10 @@ impl App {
             }
             let mut scene = None;
             let mut dsn = None;
+            let catalog_leaf = catalog.leaf(&c.id).cloned();
+            if catalog_leaf.is_some() && !matches!(c.kind, Kind::Postgis) {
+                bail!("catalog tree leaf must reference a PostGIS layer");
+            }
             match c.kind {
                 Kind::Geojson | Kind::Vector => {
                     let p = c.path.as_deref().context("vector path required")?;
@@ -213,12 +225,23 @@ impl App {
                     scene = Some(Arc::new(Scene::new(j)?));
                 }
                 Kind::Postgis => {
-                    dsn = Some(
-                        std::env::var(c.dsn_env.as_ref().context("dsn_env required")?)
-                            .context("missing database environment variable")?,
-                    );
-                    if c.table.is_none() || c.geometry_column.is_none() {
-                        bail!("PostGIS table/geometry_column required")
+                    if let Some(binding) = &catalog_leaf {
+                        if c.dsn_env.is_some()
+                            || c.table.is_some()
+                            || c.geometry_column.is_some()
+                            || c.path.is_some()
+                        {
+                            bail!("catalog PostGIS layer must not repeat legacy connection/table settings");
+                        }
+                        dsn = Some(catalog.leaf_dsn(binding)?);
+                    } else {
+                        dsn = Some(
+                            std::env::var(c.dsn_env.as_ref().context("dsn_env required")?)
+                                .context("missing database environment variable")?,
+                        );
+                        if c.table.is_none() || c.geometry_column.is_none() {
+                            bail!("PostGIS table/geometry_column required")
+                        }
                     }
                 }
                 Kind::Raster | Kind::Hillshade => {
@@ -228,10 +251,19 @@ impl App {
                 }
             }
             ids.insert(c.id.clone(), layers.len());
-            layers.push(Layer { cfg: c, scene, dsn });
+            layers.push(Layer {
+                cfg: c,
+                scene,
+                dsn,
+                catalog_leaf,
+            });
+        }
+        if catalog.leaf_ids().any(|id| !ids.contains_key(id)) {
+            bail!("catalog tree references unknown layer id");
         }
         Ok(Self {
             view: conf.view,
+            catalog,
             layers,
             ids,
             gpu: gpu.map(|g| Arc::new(Mutex::new(g))),
@@ -285,16 +317,27 @@ impl App {
                 _ => {
                     let local = l.scene.clone();
                     let dynamic = if local.is_none() {
-                        Some(
-                            sources::postgis_geojson(
-                                l.dsn.as_ref().unwrap(),
-                                l.cfg.table.as_ref().unwrap(),
-                                l.cfg.geometry_column.as_ref().unwrap(),
-                                tile.lonlat_bounds(s.radius.max(s.width) + 6.),
+                        let bbox = tile.lonlat_bounds(s.query_padding_for_zoom(tile.z));
+                        let dsn = l.dsn.as_ref().unwrap();
+                        let j = if let Some(binding) = &l.catalog_leaf {
+                            sources::postgis_geojson_filtered(
+                                dsn,
+                                &binding.table,
+                                bbox,
+                                binding.filter.as_ref(),
                             )
                             .await
-                            .map_err(fail)?,
-                        )
+                        } else {
+                            sources::postgis_geojson(
+                                dsn,
+                                l.cfg.table.as_ref().unwrap(),
+                                l.cfg.geometry_column.as_ref().unwrap(),
+                                bbox,
+                            )
+                            .await
+                        }
+                        .map_err(fail)?;
+                        Some(j)
                     } else {
                         None
                     };
@@ -308,10 +351,14 @@ impl App {
                             )?),
                         };
                         let verts = scene.vertices(tile, &s)?;
-                        if verts.is_empty() {
+                        let labels_active =
+                            s.label.as_ref().is_some_and(|label| label.active(tile.z));
+                        if verts.is_empty() && !labels_active {
                             return Ok(transparent_tile());
                         }
-                        let rgba = if gpu {
+                        let mut rgba = if verts.is_empty() {
+                            vec![0; SIZE as usize * SIZE as usize * 4]
+                        } else if gpu {
                             dev.context("GPU unavailable")?
                                 .lock()
                                 .map_err(|_| anyhow::anyhow!("GPU mutex poisoned"))?
@@ -319,6 +366,10 @@ impl App {
                         } else {
                             cpu(&verts)
                         };
+                        let painted = scene.paint_labels(tile, &s, &mut rgba)?;
+                        if verts.is_empty() && painted == 0 {
+                            return Ok(transparent_tile());
+                        }
                         Ok(Arc::new(png(&rgba)?))
                     })
                     .await
@@ -357,7 +408,7 @@ async fn docs() -> Html<&'static str> {
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view}),
+        serde_json::json!({"status":"ok","backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"style_features":{"labels":true,"dash":true}}),
     )
 }
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
@@ -418,6 +469,7 @@ async fn main() -> Result<()> {
     let config = std::env::var("MAP_CONFIG").unwrap_or_else(|_| "config.json".into());
     let app = Arc::new(App::new(Path::new(&config)).await?);
     tracing::info!(backend=%app.backend,adapter=?app.adapter,software=app.software,layers=app.layers.len(),"map renderer ready");
+    let catalog_router = catalog::router(app.catalog.clone());
     let router = Router::new()
         .route("/", get(home))
         .route("/docs", get(docs))
@@ -439,7 +491,8 @@ async fn main() -> Result<()> {
             post(export::download_form).layer(DefaultBodyLimit::max(96 * 1024)),
         )
         .route("/tiles/{id}/{z}/{x}/{y}", get(tile))
-        .with_state(app);
+        .with_state(app)
+        .merge(catalog_router);
     let addr = std::env::var("MAP_BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     axum::serve(tokio::net::TcpListener::bind(&addr).await?, router)
         .with_graceful_shutdown(async {

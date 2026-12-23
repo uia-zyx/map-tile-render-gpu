@@ -8,7 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.89.0
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri python3-pil
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core python3-pil
       - run: cargo test --locked
       - name: PostGIS read-only integration fixture
         shell: bash
@@ -38,11 +38,13 @@ jobs:
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
           GRANT SELECT ON map_tile_test.places TO map_reader;
           SQL
-          MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable" \
-            cargo test --locked sources::tests::postgis_integration_if_configured -- --nocapture
+          export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"
+          cargo test --locked sources::tests::postgis_integration_if_configured -- --nocapture
+          cargo test --locked catalog::tests::metadata_and_preview_real_readonly_fixture_if_configured -- --nocapture
       - run: 'cargo test --locked --features ai-provider ai::'
       - run: cargo build --locked --features ai-provider && /usr/bin/python3 tests/ai_http_smoke.py target/debug/map-tile-render-gpu config.json
       - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test render -- --nocapture
+      - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test labels -- --nocapture
       - run: EGL_PLATFORM=surfaceless MAP_TEST_GPU=1 MAP_GPU_BACKEND=gl cargo test --locked --test render -- --nocapture
       - run: cargo build --locked
       - run: |
@@ -50,6 +52,7 @@ jobs:
           trap 'kill $!' EXIT
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
           /usr/bin/python3 tests/http_smoke.py http://localhost:8080
+          /usr/bin/python3 tests/catalog_label_http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/xyz_export_smoke.py http://localhost:8080
           /usr/bin/python3 tests/xyz_export_partial_smoke.py target/debug/map-tile-render-gpu
           curl -fsS localhost:8080/docs | grep -q "Документация движка"

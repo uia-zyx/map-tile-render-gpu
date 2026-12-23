@@ -1,0 +1,473 @@
+//! Deterministic, bounded world-pixel label placement and CPU RGBA compositing.
+//! The fixed DejaVu Sans font comes from the fonts-dejavu-core system package.
+//! Geometry still follows the selected GPU or CPU pipeline.
+use anyhow::{bail, Context, Result};
+use fontdue::{Font, FontSettings};
+use rstar::{RTree, RTreeObject, AABB};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use crate::tile::{Tile, MAX_ZOOM, ORIGIN, SIZE};
+
+// A label is at most 384 px wide, has <=32 px font size and <=3 px
+// halo. Even with the point offset and rotation, all candidates which
+// can suppress a label on a tile are inside this fixed global halo.
+pub const LABEL_QUERY_PADDING: f64 = 768.;
+const MAX_TEXT_CHARS: usize = 96;
+const MAX_WIDTH: i32 = 384;
+const MAX_HEIGHT: i32 = 64;
+pub(crate) const MAX_CANDIDATES: usize = 8192;
+const MAX_COLLISION_CHECKS: usize = 2_000_000;
+const FONT_PATH: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+const MAX_FONT_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    #[default]
+    Auto,
+    Point,
+    Line,
+    Polygon,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LabelStyle {
+    pub field: String,
+    pub size: f32,
+    pub color: [f32; 4],
+    pub halo: [f32; 4],
+    pub halo_width: f32,
+    pub placement: Placement,
+    pub suffix: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority_field: Option<String>,
+    /// Global line repeat distance in pixels; 0 means one at line midpoint.
+    pub repeat_distance: f64,
+    pub min_zoom: u8,
+    pub max_zoom: u8,
+}
+impl Default for LabelStyle {
+    fn default() -> Self {
+        Self {
+            field: "name".into(),
+            size: 14.,
+            color: [0.12, 0.16, 0.18, 1.],
+            halo: [1., 1., 1., 0.95],
+            halo_width: 1.5,
+            placement: Placement::Auto,
+            suffix: String::new(),
+            priority_field: None,
+            repeat_distance: 256.,
+            min_zoom: 0,
+            max_zoom: MAX_ZOOM,
+        }
+    }
+}
+impl LabelStyle {
+    pub fn validate(&self) -> Result<()> {
+        let field = |s: &str| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control);
+        if !field(&self.field)
+            || self.priority_field.as_ref().is_some_and(|s| !field(s))
+            || self.suffix.chars().count() > 16
+            || self.suffix.chars().any(char::is_control)
+            || !self.size.is_finite()
+            || !(8. ..=32.).contains(&self.size)
+            || !self.halo_width.is_finite()
+            || !(0. ..=3.).contains(&self.halo_width)
+            || !self.repeat_distance.is_finite()
+            || !(self.repeat_distance == 0. || (96. ..=1024.).contains(&self.repeat_distance))
+            || self.max_zoom > MAX_ZOOM
+            || self.min_zoom > self.max_zoom
+            || self
+                .color
+                .into_iter()
+                .chain(self.halo)
+                .any(|v| !v.is_finite() || !(0. ..=1.).contains(&v))
+        {
+            bail!("invalid label style (field, size 8..32, halo 0..3, repeat 0 or 96..1024, valid colors/zoom)");
+        }
+        Ok(())
+    }
+    pub fn active(&self, z: u8) -> bool {
+        (self.min_zoom..=self.max_zoom).contains(&z) && self.color[3] > 0.
+    }
+    pub(crate) fn text(&self, value: &serde_json::Value) -> Option<String> {
+        let text = match value {
+            serde_json::Value::String(s) => s.trim().to_owned(),
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => return None,
+        };
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return None;
+        }
+        let text = text + &self.suffix;
+        (text.chars().count() <= MAX_TEXT_CHARS).then_some(text)
+    }
+}
+fn font() -> Result<&'static Font> {
+    static FONT: OnceLock<std::result::Result<Font, String>> = OnceLock::new();
+    FONT.get_or_init(|| {
+        let read = || -> Result<Font> {
+            use std::io::Read;
+            let file = std::fs::File::open(FONT_PATH)
+                .context("label font missing; install fonts-dejavu-core")?;
+            if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_FONT_BYTES {
+                bail!("invalid label font file");
+            }
+            let mut data = Vec::new();
+            file.take(MAX_FONT_BYTES + 1).read_to_end(&mut data)?;
+            if data.len() as u64 > MAX_FONT_BYTES {
+                bail!("font exceeds size budget");
+            }
+            Font::from_bytes(data, FontSettings::default()).map_err(anyhow::Error::msg)
+        };
+        read().map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// One global XYZ pixel grid, independent of which tile was requested.
+pub fn world_pixel(z: u8, p: [f64; 2]) -> [f64; 2] {
+    let n = (1u64 << z) as f64 * SIZE as f64 / (2. * ORIGIN);
+    [(p[0] + ORIGIN) * n, (ORIGIN - p[1]) * n]
+}
+pub(crate) fn tile_origin(tile: Tile) -> [f64; 2] {
+    [tile.x as f64 * SIZE as f64, tile.y as f64 * SIZE as f64]
+}
+pub(crate) fn tile_search_rect(tile: Tile) -> [f64; 4] {
+    let [x, y] = tile_origin(tile);
+    [
+        x - LABEL_QUERY_PADDING,
+        y - LABEL_QUERY_PADDING,
+        x + SIZE as f64 + LABEL_QUERY_PADDING,
+        y + SIZE as f64 + LABEL_QUERY_PADDING,
+    ]
+}
+pub(crate) fn point_in_rect(p: [f64; 2], r: [f64; 4]) -> bool {
+    p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3]
+}
+#[derive(Clone, Debug)]
+pub(crate) struct Glyph {
+    ch: char,
+    x: i32,
+    y: i32,
+    width: usize,
+    height: usize,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct TextLayout {
+    glyphs: Vec<Glyph>,
+    pub width: i32,
+    pub height: i32,
+}
+impl TextLayout {
+    pub(crate) fn new(text: &str, size: f32, halo: f32) -> Result<Option<Self>> {
+        let font = font()?;
+        let mut pen = 0f32;
+        let mut previous = None;
+        let mut glyphs = Vec::new();
+        let mut lo = [i32::MAX; 2];
+        let mut hi = [i32::MIN; 2];
+        for ch in text.chars() {
+            if let Some(prev) = previous {
+                pen += font.horizontal_kern(prev, ch, size).unwrap_or(0.);
+            }
+            let m = font.metrics(ch, size);
+            let x = pen.round() as i32 + m.xmin;
+            let y = -m.ymin - m.height as i32;
+            if m.width > 0 && m.height > 0 {
+                lo[0] = lo[0].min(x);
+                lo[1] = lo[1].min(y);
+                hi[0] = hi[0].max(x + m.width as i32);
+                hi[1] = hi[1].max(y + m.height as i32);
+                glyphs.push(Glyph {
+                    ch,
+                    x,
+                    y,
+                    width: m.width,
+                    height: m.height,
+                });
+            }
+            pen += m.advance_width;
+            previous = Some(ch);
+            if pen > MAX_WIDTH as f32 + 32. {
+                return Ok(None);
+            }
+        }
+        if glyphs.is_empty() {
+            return Ok(None);
+        }
+        let pad = halo.ceil() as i32 + 2;
+        let width = hi[0] - lo[0] + 2 * pad;
+        let height = hi[1] - lo[1] + 2 * pad;
+        // An over-budget string is omitted (not clipped or partially
+        // repeated by tile); normal long names up to 384px stay intact.
+        if !(1..=MAX_WIDTH).contains(&width) || !(1..=MAX_HEIGHT).contains(&height) {
+            return Ok(None);
+        }
+        for g in &mut glyphs {
+            g.x += pad - lo[0];
+            g.y += pad - lo[1];
+        }
+        Ok(Some(Self {
+            glyphs,
+            width,
+            height,
+        }))
+    }
+    fn masks(&self, s: &LabelStyle) -> Result<(Vec<u8>, Vec<u8>)> {
+        let font = font()?;
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut text = vec![0u8; w * h];
+        for g in &self.glyphs {
+            let (m, bitmap) = font.rasterize(g.ch, s.size);
+            debug_assert_eq!((m.width, m.height), (g.width, g.height));
+            for y in 0..g.height {
+                for x in 0..g.width {
+                    let i = (g.y as usize + y) * w + g.x as usize + x;
+                    text[i] = text[i].max(bitmap[y * g.width + x]);
+                }
+            }
+        }
+        let mut halo = vec![0u8; w * h];
+        if s.halo_width > 0. && s.halo[3] > 0. {
+            let radius = s.halo_width.ceil() as i32;
+            // Small, antialiased morphological dilation around actual glyphs.
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    let mut a = 0f32;
+                    for dy in -radius..=radius {
+                        for dx in -radius..=radius {
+                            let xx = x + dx;
+                            let yy = y + dy;
+                            if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
+                                continue;
+                            }
+                            let k =
+                                (s.halo_width + 0.5 - (dx as f32).hypot(dy as f32)).clamp(0., 1.);
+                            a = a.max(text[yy as usize * w + xx as usize] as f32 * k);
+                        }
+                    }
+                    halo[y as usize * w + x as usize] = a.round() as u8;
+                }
+            }
+        }
+        Ok((text, halo))
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) struct Candidate {
+    pub anchor: [f64; 2],
+    pub angle: f64,
+    pub text: String,
+    pub priority: f64,
+    pub key: u64,
+    pub layout: std::sync::Arc<TextLayout>,
+    pub bounds: AABB<[f64; 2]>,
+}
+impl Candidate {
+    pub(crate) fn new(
+        anchor: [f64; 2],
+        angle: f64,
+        text: String,
+        priority: f64,
+        key: u64,
+        layout: std::sync::Arc<TextLayout>,
+    ) -> Self {
+        // Quarter-pixel anchored placement independent of tile origin.
+        let anchor = anchor.map(|p| (p * 4.).round() / 4.);
+        let (sin, cos) = angle.sin_cos();
+        let width = (cos.abs() * layout.width as f64 + sin.abs() * layout.height as f64) / 2. + 2.;
+        let height = (sin.abs() * layout.width as f64 + cos.abs() * layout.height as f64) / 2. + 2.;
+        Self {
+            anchor,
+            angle,
+            text,
+            priority,
+            key,
+            layout,
+            bounds: AABB::from_corners(
+                [anchor[0] - width, anchor[1] - height],
+                [anchor[0] + width, anchor[1] + height],
+            ),
+        }
+    }
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        // Higher configured priority wins. A complete stable tie-break (not
+        // source iteration order) also gives duplicate features one identity.
+        other
+            .priority
+            .total_cmp(&self.priority)
+            .then_with(|| self.key.cmp(&other.key))
+            .then_with(|| self.anchor[0].total_cmp(&other.anchor[0]))
+            .then_with(|| self.anchor[1].total_cmp(&other.anchor[1]))
+            .then_with(|| self.angle.total_cmp(&other.angle))
+            .then_with(|| self.text.cmp(&other.text))
+    }
+}
+#[derive(Clone)]
+struct Entry {
+    index: usize,
+    bounds: AABB<[f64; 2]>,
+}
+impl RTreeObject for Entry {
+    type Envelope = AABB<[f64; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        self.bounds
+    }
+}
+pub(crate) fn paint_candidates(
+    mut candidates: Vec<Candidate>,
+    s: &LabelStyle,
+    origin: [f64; 2],
+    width: usize,
+    height: usize,
+    rgba: &mut [u8],
+) -> Result<usize> {
+    if rgba.len() != width * height * 4 {
+        bail!("invalid label target size");
+    }
+    if candidates.len() > MAX_CANDIDATES {
+        bail!("label candidate budget exceeded");
+    }
+    candidates.sort_by(Candidate::order);
+    candidates.dedup_by(|a, b| a.order(b).is_eq());
+    let tree = RTree::bulk_load(
+        candidates
+            .iter()
+            .enumerate()
+            .map(|(index, c)| Entry {
+                index,
+                bounds: c.bounds,
+            })
+            .collect(),
+    );
+    let view = AABB::from_corners(
+        origin,
+        [origin[0] + width as f64, origin[1] + height as f64],
+    );
+    let mut checks = 0usize;
+    let mut rendered = 0usize;
+    // Only need glyph masks for winning, visible labels. Reuse repeated
+    // names within this tile, no permanent unbounded string/bitmap cache.
+    let mut masks = BTreeMap::<String, (Vec<u8>, Vec<u8>)>::new();
+    for entry in tree.locate_in_envelope_intersecting(&view) {
+        let c = &candidates[entry.index];
+        // Strict local-max collision rule: any higher-ranked intersecting
+        // candidate suppresses this one, even if it is itself suppressed.
+        // This is conservative but has no unbounded greedy dependency chain.
+        // Adjacent tiles with the padded query make exactly the same decision.
+        let mut blocked = false;
+        for other in tree.locate_in_envelope_intersecting(&c.bounds) {
+            checks += 1;
+            if checks > MAX_COLLISION_CHECKS {
+                bail!("label collision budget exceeded");
+            }
+            if other.index < entry.index {
+                blocked = true;
+                break;
+            }
+        }
+        if blocked {
+            continue;
+        }
+        if !masks.contains_key(&c.text) {
+            masks.insert(c.text.clone(), c.layout.masks(s)?);
+        }
+        let (text, halo) = &masks[&c.text];
+        paint(c, s, origin, width, height, rgba, text, halo);
+        rendered += 1;
+    }
+    Ok(rendered)
+}
+#[allow(clippy::too_many_arguments)]
+fn paint(
+    c: &Candidate,
+    s: &LabelStyle,
+    origin: [f64; 2],
+    width: usize,
+    height: usize,
+    rgba: &mut [u8],
+    text: &[u8],
+    halo: &[u8],
+) {
+    let low = c.bounds.lower();
+    let high = c.bounds.upper();
+    let x0 = (low[0] - origin[0]).floor().clamp(0., width as f64) as usize;
+    let x1 = (high[0] - origin[0]).ceil().clamp(0., width as f64) as usize;
+    let y0 = (low[1] - origin[1]).floor().clamp(0., height as f64) as usize;
+    let y1 = (high[1] - origin[1]).ceil().clamp(0., height as f64) as usize;
+    let (sin, cos) = c.angle.sin_cos();
+    let w = c.layout.width as usize;
+    let h = c.layout.height as usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            // Exactly the same world pixel centre on either side of a tile seam.
+            let dx = origin[0] + x as f64 + 0.5 - c.anchor[0];
+            let dy = origin[1] + y as f64 + 0.5 - c.anchor[1];
+            let u = cos * dx + sin * dy + w as f64 / 2. - 0.5;
+            let v = -sin * dx + cos * dy + h as f64 / 2. - 0.5;
+            let sample = |mask: &[u8]| -> f32 {
+                let ix = u.floor() as i32;
+                let iy = v.floor() as i32;
+                let tx = (u - u.floor()) as f32;
+                let ty = (v - v.floor()) as f32;
+                let at = |xx: i32, yy: i32| {
+                    if xx >= 0 && yy >= 0 && xx < w as i32 && yy < h as i32 {
+                        mask[yy as usize * w + xx as usize] as f32 / 255.
+                    } else {
+                        0.
+                    }
+                };
+                (at(ix, iy) * (1. - tx) + at(ix + 1, iy) * tx) * (1. - ty)
+                    + (at(ix, iy + 1) * (1. - tx) + at(ix + 1, iy + 1) * tx) * ty
+            };
+            let idx = (y * width + x) * 4;
+            // Both existing render backends output straight RGBA.
+            blend(&mut rgba[idx..idx + 4], s.halo, sample(halo));
+            blend(&mut rgba[idx..idx + 4], s.color, sample(text));
+        }
+    }
+}
+fn blend(dst: &mut [u8], color: [f32; 4], coverage: f32) {
+    let a = (color[3] * coverage).clamp(0., 1.);
+    if a <= 0. {
+        return;
+    }
+    let da = dst[3] as f32 / 255.;
+    let out = a + da * (1. - a);
+    for i in 0..3 {
+        dst[i] = ((color[i] * a + dst[i] as f32 / 255. * da * (1. - a)) / out * 255.)
+            .round()
+            .clamp(0., 255.) as u8;
+    }
+    dst[3] = (out * 255.).round() as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn actual_dejavu_cyrillic_glyphs_not_placeholder() {
+        let font = font().unwrap();
+        for ch in ['Ж', 'Ш', 'щ', 'Я', 'ё', 'м'] {
+            assert_ne!(font.lookup_glyph_index(ch), 0);
+            let (_, coverage) = font.rasterize(ch, 14.);
+            assert!(coverage.iter().any(|a| *a > 0));
+        }
+        let (_, a) = font.rasterize('Ж', 14.);
+        let (_, b) = font.rasterize('Я', 14.);
+        assert_ne!(a, b);
+        assert!(
+            TextLayout::new("Северо-Восточная набережная реки", 14., 1.5)
+                .unwrap()
+                .is_some()
+        );
+        assert!(TextLayout::new(&"Ш".repeat(90), 32., 3.).unwrap().is_none());
+    }
+}

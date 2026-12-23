@@ -15,7 +15,7 @@
 <tr><td><code>GET /tiles/{layer}/{z}/{x}/{y}.png</code></td><td>256×256 PNG с прозрачностью, EPSG:3857 XYZ, z0–22.</td></tr>
 <tr><td><code>GET /wms?SERVICE=WMS&amp;REQUEST=GetCapabilities</code></td><td>XML поддерживаемых слоёв и операций.</td></tr>
 <tr><td><code>GET /wms?SERVICE=WMS&amp;REQUEST=GetMap&amp;...</code></td><td>PNG произвольного BBOX. WMS 1.1.1/1.3.0, только EPSG:3857.</td></tr>
-<tr><td><code>POST /exports/xyz</code></td><td>Потоковый ZIP выбранных PNG-тайлов и manifest.json.</td></tr></tbody></table>
+<tr><td><code>GET /api/catalog</code></td><td>Разрешённые источники, иерархия групп и слоёв без DSN.</td></tr><tr><td><code>GET /api/catalog/{source}/{table}</code></td><td>Read-only метаданные настроенной PostGIS таблицы.</td></tr><tr><td><code>POST /api/catalog/{source}/{table}/query-preview</code></td><td>SQL с placeholders и типами параметров; запрос данных не исполняется.</td></tr><tr><td><code>POST /exports/xyz</code></td><td>Потоковый ZIP выбранных PNG-тайлов и manifest.json.</td></tr></tbody></table>
 <h3>Пример XYZ</h3><pre><code>curl 'http://localhost:8080/tiles/buildings/14/9903/5122.png?renderer=cpu' -o tile.png</code></pre>
 <h3>Пример WMS</h3><pre><code>curl 'http://localhost:8080/wms?SERVICE=WMS&amp;VERSION=1.1.1&amp;REQUEST=GetMap&amp;SRS=EPSG:3857&amp;BBOX=4182000,7497000,4190000,7503000&amp;WIDTH=512&amp;HEIGHT=512&amp;LAYERS=forest,roads,buildings&amp;STYLES=&amp;FORMAT=image/png&amp;TRANSPARENT=TRUE' -o map.png</code></pre>
 <p>WMS 1.3.0 использует <code>CRS=EPSG:3857</code> вместо SRS. В этой версии другие CRS не заявлены.</p></section>
@@ -37,7 +37,7 @@
   "point": [0.8, 0.4, 0.1, 1],
   "radius": 4,
   "generalize": true
-}</code></pre><p>Низкие масштабы: упрощение линий и консервативная агрегация небольших отмеченных зданий. Это ограниченная генерализация, не полная генерализация топологических отношений.</p></section>
+}</code></pre><p>Поля <code>label</code> и <code>dash</code> задают подписи (включая горизонтали с высотой) и штрих. Подписи используют глобальные якоря по тайлам; <a href="https://github.com/uia-zyx/map-tile-render-gpu/blob/main/docs/LABELS.md">спецификация</a>. Низкие масштабы: упрощение линий и консервативная агрегация небольших отмеченных зданий. Это ограниченная генерализация, не полная генерализация топологических отношений.</p></section>
 <section id="export"><h2>Потоковый экспорт больших областей</h2><p>Выберите прямоугольный диапазон XYZ, масштаб и слои в браузере. До 4096 layer×tile, 512 МиБ и 300 секунд на запрос. Сервер передаёт ZIP потоком, не собирая весь архив в памяти. Проверяйте <code>manifest.json</code>: <code>complete: true</code> подтверждает полноту, иначе указаны ошибки/пропуски.</p><pre><code>curl -f -o map.zip -H 'Content-Type: application/json' \
   -d '{"zoom":14,"tile_range":{"x_min":9902,"x_max":9904,"y_min":5121,"y_max":5123},"layers":[{"id":"buildings","opacity":1}],"renderer":"cpu"}' \
   http://localhost:8080/exports/xyz

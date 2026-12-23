@@ -1,0 +1,27 @@
+{
+  "renderer": "auto",
+  "view": {"lon": 37.6, "lat": 55.7, "zoom": 13},
+  "catalog": {
+    "sources": [{
+      "id": "city",
+      "title": "City datasets",
+      "dsn_env": "MAP_CITY_READONLY_DSN",
+      "tables": [{"id": "places", "schema": "map_tile_test", "table": "places", "geometry_column": "geom"}]
+    }],
+    "trees": [{
+      "source_id": "city", "table_id": "places",
+      "nodes": [{
+        "kind": "group", "id": "places-group", "title": "Places",
+        "filter": {"op": "is_not_null", "column": "id"},
+        "children": [
+          {"kind": "layer", "layer_id": "places-a", "filter": {"op": "eq", "column": "id", "value": "A"}},
+          {"kind": "layer", "layer_id": "places-b", "filter": {"op": "eq", "column": "id", "value": "B"}}
+        ]
+      }]
+    }]
+  },
+  "layers": [
+    {"id":"places-a", "title":"Place A", "kind":"postgis", "style":{"point":[0.15,0.65,0.35,1],"radius":6}},
+    {"id":"places-b", "title":"Place B", "kind":"postgis", "style":{"point":[0.7,0.24,0.12,1],"radius":6}}
+  ]
+}

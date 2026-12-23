@@ -34,6 +34,7 @@ impl StrictStyle {
             point: self.point,
             radius: self.radius,
             generalize: self.generalize,
+            ..Style::default()
         };
         style.validate().map_err(|_| "invalid style bounds")?;
         Ok(style)
@@ -379,8 +380,7 @@ mod provider {
                 }),
                 Format::Object => json!({"type":"json_object"}),
             };
-            let data =
-                json!({"description":description,"source_kind":kind,"current_style":current});
+            let data = json!({"description":description,"source_kind":kind,"current_style":{"fill":current.fill,"stroke":current.stroke,"width":current.width,"point":current.point,"radius":current.radius,"generalize":current.generalize}});
             let mut req = json!({
                 "model":self.model,
                 "messages":[{"role":"system","content":SYSTEM},{"role":"user","content":data.to_string()}],

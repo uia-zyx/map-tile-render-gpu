@@ -1,0 +1,1036 @@
+//! Server-owned PostGIS catalog and bounded, typed, parameterized filters.
+//! No request can choose a connection string, arbitrary relation, or raw SQL.
+use anyhow::{anyhow, ensure, Context, Result};
+use axum::{
+    extract::{DefaultBodyLimit, Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{sync::Semaphore, time::timeout};
+use tokio_postgres::{types::ToSql, NoTls, Transaction};
+
+const MAX_SOURCES: usize = 16;
+const MAX_TABLES: usize = 64;
+const MAX_COLUMNS: usize = 256;
+const MAX_TREE_NODES: usize = 128;
+const MAX_FILTER_NODES: usize = 64;
+const MAX_DEPTH: usize = 8;
+const MAX_VALUE_BYTES: usize = 512;
+const MAX_PREVIEW_LIMIT: u32 = 1000;
+const METADATA_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogConfig {
+    #[serde(default)]
+    pub sources: Vec<SourceConfig>,
+    #[serde(default)]
+    pub trees: Vec<SourceTree>,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceConfig {
+    pub id: String,
+    pub title: String,
+    // Never serialized. Read only on the server when a configured alias is used.
+    pub dsn_env: String,
+    pub tables: Vec<TableRef>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableRef {
+    pub id: String,
+    pub schema: String,
+    pub table: String,
+    pub geometry_column: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceTree {
+    pub source_id: String,
+    pub table_id: String,
+    pub nodes: Vec<TreeNode>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TreeNode {
+    Group {
+        id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<FilterExpr>,
+        children: Vec<TreeNode>,
+    },
+    Layer {
+        layer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<FilterExpr>,
+    },
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FilterExpr {
+    And { children: Vec<FilterExpr> },
+    Or { children: Vec<FilterExpr> },
+    Eq { column: String, value: Value },
+    Ne { column: String, value: Value },
+    Lt { column: String, value: Value },
+    Lte { column: String, value: Value },
+    Gt { column: String, value: Value },
+    Gte { column: String, value: Value },
+    IsNull { column: String },
+    IsNotNull { column: String },
+}
+impl FilterExpr {
+    fn comparison(&self) -> Option<(&str, &str, Option<&Value>)> {
+        Some(match self {
+            Self::Eq { column, value } => (column, "eq", Some(value)),
+            Self::Ne { column, value } => (column, "ne", Some(value)),
+            Self::Lt { column, value } => (column, "lt", Some(value)),
+            Self::Lte { column, value } => (column, "lte", Some(value)),
+            Self::Gt { column, value } => (column, "gt", Some(value)),
+            Self::Gte { column, value } => (column, "gte", Some(value)),
+            Self::IsNull { column } => (column, "is_null", None),
+            Self::IsNotNull { column } => (column, "is_not_null", None),
+            Self::And { .. } | Self::Or { .. } => return None,
+        })
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.validate_node(1, &mut 0)
+    }
+    fn validate_node(&self, depth: usize, count: &mut usize) -> Result<()> {
+        *count += 1;
+        ensure!(
+            depth <= MAX_DEPTH && *count <= MAX_FILTER_NODES,
+            "filter exceeds nesting/node limit"
+        );
+        match self {
+            Self::And { children } | Self::Or { children } => {
+                ensure!(
+                    !children.is_empty() && children.len() <= MAX_FILTER_NODES,
+                    "invalid filter group size"
+                );
+                for child in children {
+                    child.validate_node(depth + 1, count)?;
+                }
+            }
+            _ => {
+                let (column, _, value) = self.comparison().expect("comparison");
+                identifier(column)?;
+                if let Some(value) = value {
+                    ensure!(
+                        matches!(value, Value::Bool(_) | Value::Number(_) | Value::String(_)),
+                        "filter value must be a non-null scalar; use is_null"
+                    );
+                    if let Some(s) = value.as_str() {
+                        ensure!(
+                            s.len() <= MAX_VALUE_BYTES && !s.contains('\0'),
+                            "filter string invalid or too long"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn identifier(name: &str) -> Result<&str> {
+    let mut chars = name.chars();
+    ensure!(
+        name.len() <= 63
+            && matches!(chars.next(),Some(c) if c.is_ascii_alphabetic()||c=='_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "invalid PostgreSQL identifier"
+    );
+    Ok(name)
+}
+fn public_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 80
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "invalid catalog id"
+    );
+    Ok(())
+}
+fn title(value: &str) -> Result<()> {
+    ensure!(
+        !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(|c| c.is_control()),
+        "invalid catalog title"
+    );
+    Ok(())
+}
+#[derive(Clone)]
+pub struct LeafBinding {
+    source_id: String,
+    pub table: TableRef,
+    pub filter: Option<FilterExpr>,
+}
+pub struct Catalog {
+    config: CatalogConfig,
+    leaves: HashMap<String, LeafBinding>,
+    permits: Semaphore,
+}
+impl Catalog {
+    pub fn new(config: CatalogConfig) -> Result<Self> {
+        ensure!(
+            config.sources.len() <= MAX_SOURCES && config.trees.len() <= MAX_TABLES,
+            "catalog exceeds source/tree limit"
+        );
+        let mut sources = HashMap::new();
+        let mut table_count = 0;
+        for source in &config.sources {
+            public_id(&source.id)?;
+            title(&source.title)?;
+            identifier(&source.dsn_env)?;
+            ensure!(
+                sources.insert(source.id.as_str(), source).is_none(),
+                "duplicate source id"
+            );
+            let mut ids = HashSet::new();
+            for table in &source.tables {
+                table_count += 1;
+                ensure!(table_count <= MAX_TABLES, "too many configured tables");
+                public_id(&table.id)?;
+                identifier(&table.schema)?;
+                identifier(&table.table)?;
+                identifier(&table.geometry_column)?;
+                ensure!(
+                    ids.insert(table.id.as_str()),
+                    "duplicate table id in source"
+                );
+                ensure!(
+                    !matches!(table.schema.as_str(), "pg_catalog" | "information_schema")
+                        && !table.schema.starts_with("pg_"),
+                    "system schemas cannot be exposed"
+                );
+            }
+        }
+        let mut leaves = HashMap::new();
+        let mut groups = HashSet::new();
+        let mut count = 0;
+        for tree in &config.trees {
+            let source = sources
+                .get(tree.source_id.as_str())
+                .context("unknown tree source")?;
+            let table = source
+                .tables
+                .iter()
+                .find(|t| t.id == tree.table_id)
+                .context("unknown tree table")?;
+            collect_nodes(
+                &tree.nodes,
+                source,
+                table,
+                &[],
+                1,
+                &mut count,
+                &mut groups,
+                &mut leaves,
+            )?;
+        }
+        Ok(Self {
+            config,
+            leaves,
+            permits: Semaphore::new(4),
+        })
+    }
+    pub fn leaf(&self, layer_id: &str) -> Option<&LeafBinding> {
+        self.leaves.get(layer_id)
+    }
+    pub fn leaf_ids(&self) -> impl Iterator<Item = &str> {
+        self.leaves.keys().map(String::as_str)
+    }
+    pub fn leaf_dsn(&self, binding: &LeafBinding) -> Result<String> {
+        let source = self
+            .config
+            .sources
+            .iter()
+            .find(|s| s.id == binding.source_id)
+            .context("unknown source")?;
+        self.dsn(source)
+    }
+    fn resolve(&self, sid: &str, tid: &str) -> Option<(&SourceConfig, &TableRef)> {
+        let source = self.config.sources.iter().find(|s| s.id == sid)?;
+        Some((source, source.tables.iter().find(|t| t.id == tid)?))
+    }
+    fn dsn(&self, source: &SourceConfig) -> Result<String> {
+        // Never surface env-var name, connection string or PostgreSQL error.
+        std::env::var(&source.dsn_env)
+            .map_err(|_| anyhow!("configured PostGIS connection unavailable"))
+    }
+    pub fn public_manifest(&self) -> Value {
+        json!({"sources":self.config.sources.iter().map(|s|json!({"id":s.id,"title":s.title,"tables":s.tables})).collect::<Vec<_>>(),"trees":self.config.trees})
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn collect_nodes(
+    nodes: &[TreeNode],
+    source: &SourceConfig,
+    table: &TableRef,
+    ancestors: &[FilterExpr],
+    depth: usize,
+    count: &mut usize,
+    groups: &mut HashSet<String>,
+    leaves: &mut HashMap<String, LeafBinding>,
+) -> Result<()> {
+    ensure!(
+        depth <= MAX_DEPTH && !nodes.is_empty(),
+        "empty or excessively nested layer tree"
+    );
+    for node in nodes {
+        *count += 1;
+        ensure!(*count <= MAX_TREE_NODES, "too many layer tree nodes");
+        match node {
+            TreeNode::Group {
+                id,
+                title: label,
+                filter,
+                children,
+            } => {
+                public_id(id)?;
+                title(label)?;
+                ensure!(groups.insert(id.clone()), "duplicate group id");
+                let mut inherited = ancestors.to_vec();
+                if let Some(f) = filter {
+                    f.validate()?;
+                    inherited.push(f.clone());
+                }
+                collect_nodes(
+                    children,
+                    source,
+                    table,
+                    &inherited,
+                    depth + 1,
+                    count,
+                    groups,
+                    leaves,
+                )?;
+            }
+            TreeNode::Layer { layer_id, filter } => {
+                public_id(layer_id)?;
+                let mut inherited = ancestors.to_vec();
+                if let Some(f) = filter {
+                    f.validate()?;
+                    inherited.push(f.clone());
+                }
+                let filter = match inherited.len() {
+                    0 => None,
+                    1 => inherited.pop(),
+                    _ => Some(FilterExpr::And {
+                        children: inherited,
+                    }),
+                };
+                if let Some(f) = &filter {
+                    f.validate()?;
+                }
+                ensure!(
+                    leaves
+                        .insert(
+                            layer_id.clone(),
+                            LeafBinding {
+                                source_id: source.id.clone(),
+                                table: table.clone(),
+                                filter
+                            }
+                        )
+                        .is_none(),
+                    "duplicate layer tree leaf"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnKind {
+    Integer,
+    Number,
+    Boolean,
+    Text,
+    Uuid,
+    Geometry,
+    Unsupported,
+}
+impl ColumnKind {
+    fn from_pg(typ: &str, builtin: bool, is_geom: bool) -> Self {
+        if is_geom {
+            return Self::Geometry;
+        }
+        if !builtin {
+            return Self::Unsupported;
+        }
+        match typ {
+            "int2" | "int4" | "int8" => Self::Integer,
+            "float4" | "float8" | "numeric" => Self::Number,
+            "bool" => Self::Boolean,
+            "text" | "varchar" | "bpchar" | "name" => Self::Text,
+            "uuid" => Self::Uuid,
+            _ => Self::Unsupported,
+        }
+    }
+    fn operators(self) -> &'static [&'static str] {
+        match self {
+            Self::Integer | Self::Number => &[
+                "eq",
+                "ne",
+                "lt",
+                "lte",
+                "gt",
+                "gte",
+                "is_null",
+                "is_not_null",
+            ],
+            Self::Boolean | Self::Text | Self::Uuid => &["eq", "ne", "is_null", "is_not_null"],
+            Self::Unsupported | Self::Geometry => &[],
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct ColumnMetadata {
+    pub name: String,
+    pub pg_type: String,
+    pub kind: ColumnKind,
+    pub nullable: bool,
+    pub operators: Vec<String>,
+    #[serde(skip)]
+    type_name: String,
+}
+impl ColumnMetadata {
+    fn from_pg(
+        name: String,
+        pg_type: String,
+        type_name: String,
+        builtin: bool,
+        nullable: bool,
+        is_geom: bool,
+    ) -> Self {
+        let kind = if identifier(&name).is_ok() {
+            ColumnKind::from_pg(&type_name, builtin, is_geom)
+        } else {
+            ColumnKind::Unsupported
+        };
+        Self {
+            name,
+            pg_type,
+            kind,
+            nullable,
+            operators: kind.operators().iter().map(|v| (*v).to_owned()).collect(),
+            type_name,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct TableMetadata {
+    pub id: String,
+    pub schema: String,
+    pub table: String,
+    pub geometry_column: String,
+    pub geometry_type: String,
+    pub srid: i32,
+    pub columns: Vec<ColumnMetadata>,
+}
+/// Query only the explicitly configured relation and geometry. No row samples,
+/// row counts, scans of arbitrary schemas, information returned by views, or writes.
+pub async fn inspect_table(tx: &Transaction<'_>, table: &TableRef) -> Result<TableMetadata> {
+    identifier(&table.schema)?;
+    identifier(&table.table)?;
+    identifier(&table.geometry_column)?;
+    let row=tx.query_opt("SELECT srid, type FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3", &[&table.schema,&table.table,&table.geometry_column]).await.map_err(|_|anyhow!("PostGIS geometry metadata unavailable"))?.context("configured geometry column is not registered")?;
+    let srid: i32 = row
+        .try_get(0)
+        .map_err(|_| anyhow!("invalid configured geometry SRID"))?;
+    let geometry_type: String = row
+        .try_get(1)
+        .map_err(|_| anyhow!("invalid configured geometry type"))?;
+    ensure!(srid > 0, "configured geometry must declare positive SRID");
+    let limit = (MAX_COLUMNS + 1) as i64;
+    let rows=tx.query(r#"SELECT a.attname::text, pg_catalog.format_type(a.atttypid,a.atttypmod),ty.typname::text,ns.nspname='pg_catalog',NOT a.attnotnull
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace
+JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+JOIN pg_catalog.pg_type ty ON ty.oid=a.atttypid JOIN pg_catalog.pg_namespace ns ON ns.oid=ty.typnamespace
+WHERE s.nspname=$1 AND c.relname=$2 AND c.relkind IN ('r','p','m')
+AND pg_catalog.has_table_privilege(c.oid,'SELECT') AND a.attnum>0 AND NOT a.attisdropped
+ORDER BY a.attnum LIMIT $3"#, &[&table.schema,&table.table,&limit]).await.map_err(|_|anyhow!("configured PostGIS columns unavailable"))?;
+    ensure!(
+        !rows.is_empty() && rows.len() <= MAX_COLUMNS,
+        "configured relation is inaccessible, unsupported, or exceeds column limit"
+    );
+    let mut columns = Vec::with_capacity(rows.len());
+    for row in rows {
+        let name: String = row
+            .try_get(0)
+            .map_err(|_| anyhow!("invalid column metadata"))?;
+        columns.push(ColumnMetadata::from_pg(
+            name.clone(),
+            row.try_get(1)
+                .map_err(|_| anyhow!("invalid column metadata"))?,
+            row.try_get(2)
+                .map_err(|_| anyhow!("invalid column metadata"))?,
+            row.try_get(3)
+                .map_err(|_| anyhow!("invalid column metadata"))?,
+            row.try_get(4)
+                .map_err(|_| anyhow!("invalid column metadata"))?,
+            name == table.geometry_column,
+        ));
+    }
+    ensure!(
+        columns
+            .iter()
+            .any(|c| c.name == table.geometry_column && c.kind == ColumnKind::Geometry),
+        "configured geometry column inaccessible"
+    );
+    Ok(TableMetadata {
+        id: table.id.clone(),
+        schema: table.schema.clone(),
+        table: table.table.clone(),
+        geometry_column: table.geometry_column.clone(),
+        geometry_type,
+        srid,
+        columns,
+    })
+}
+
+#[derive(Debug)]
+pub enum BoundValue {
+    Integer(i64),
+    Number(f64),
+    Numeric(String),
+    Text(String),
+    Bool(bool),
+    Uuid(String),
+}
+impl BoundValue {
+    pub fn as_sql(&self) -> &(dyn ToSql + Sync) {
+        match self {
+            Self::Integer(v) => v,
+            Self::Number(v) => v,
+            Self::Numeric(v) | Self::Text(v) | Self::Uuid(v) => v,
+            Self::Bool(v) => v,
+        }
+    }
+    fn type_label(&self) -> &'static str {
+        match self {
+            Self::Integer(_) => "bigint",
+            Self::Number(_) => "float8",
+            Self::Numeric(_) => "numeric",
+            Self::Text(_) => "text",
+            Self::Bool(_) => "boolean",
+            Self::Uuid(_) => "uuid",
+        }
+    }
+    fn placeholder(&self, index: usize) -> String {
+        match self {
+            Self::Numeric(_) => format!("${index}::text::numeric"),
+            Self::Uuid(_) => format!("${index}::text::uuid"),
+            _ => format!("${index}::{}", self.type_label()),
+        }
+    }
+}
+#[derive(Debug)]
+pub struct CompiledFilter {
+    pub predicate: String,
+    pub parameters: Vec<BoundValue>,
+}
+fn bind(column: &ColumnMetadata, value: &Value) -> Result<BoundValue> {
+    Ok(match column.kind {
+        ColumnKind::Integer => {
+            BoundValue::Integer(value.as_i64().context("integer value required")?)
+        }
+        ColumnKind::Number if column.type_name == "numeric" => {
+            let v = value
+                .as_number()
+                .context("numeric value required")?
+                .to_string();
+            BoundValue::Numeric(v)
+        }
+        ColumnKind::Number => BoundValue::Number(
+            value
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .context("finite number required")?,
+        ),
+        ColumnKind::Boolean => BoundValue::Bool(value.as_bool().context("boolean value required")?),
+        ColumnKind::Text => {
+            BoundValue::Text(value.as_str().context("string value required")?.to_owned())
+        }
+        ColumnKind::Uuid => {
+            let v = value.as_str().context("UUID string required")?;
+            ensure!(
+                v.len() == 36
+                    && v.bytes()
+                        .enumerate()
+                        .all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) {
+                            b == b'-'
+                        } else {
+                            b.is_ascii_hexdigit()
+                        }),
+                "invalid UUID"
+            );
+            BoundValue::Uuid(v.to_owned())
+        }
+        _ => return Err(anyhow!("unsupported column type")),
+    })
+}
+pub fn compile_filter(
+    filter: &FilterExpr,
+    metadata: &TableMetadata,
+    first_parameter: usize,
+) -> Result<CompiledFilter> {
+    filter.validate()?;
+    ensure!(
+        (1..=16).contains(&first_parameter),
+        "invalid initial parameter index"
+    );
+    let mut parameters = Vec::new();
+    fn compile_node(
+        f: &FilterExpr,
+        m: &TableMetadata,
+        first: usize,
+        params: &mut Vec<BoundValue>,
+    ) -> Result<String> {
+        match f {
+            FilterExpr::And { children } | FilterExpr::Or { children } => {
+                let parts = children
+                    .iter()
+                    .map(|c| compile_node(c, m, first, params))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(format!(
+                    "({})",
+                    parts.join(if matches!(f, FilterExpr::And { .. }) {
+                        " AND "
+                    } else {
+                        " OR "
+                    })
+                ))
+            }
+            _ => {
+                let (name, op, value) = f.comparison().expect("comparison");
+                identifier(name)?;
+                let column = m
+                    .columns
+                    .iter()
+                    .find(|c| c.name == name)
+                    .context("unknown or unexposed filter column")?;
+                ensure!(
+                    column.kind.operators().contains(&op),
+                    "operator not supported for filter column type"
+                );
+                let left = format!("t.\"{name}\"");
+                if value.is_none() {
+                    return Ok(format!(
+                        "({left} IS {}NULL)",
+                        if op == "is_not_null" { "NOT " } else { "" }
+                    ));
+                }
+                let value = bind(column, value.expect("comparison value"))?;
+                let operator = match op {
+                    "eq" => "=",
+                    "ne" => "<>",
+                    "lt" => "<",
+                    "lte" => "<=",
+                    "gt" => ">",
+                    "gte" => ">=",
+                    _ => unreachable!(),
+                };
+                let parameter = value.placeholder(first + params.len());
+                params.push(value);
+                Ok(format!("({left} {operator} {parameter})"))
+            }
+        }
+    }
+    let predicate = compile_node(filter, metadata, first_parameter, &mut parameters)?;
+    Ok(CompiledFilter {
+        predicate,
+        parameters,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewRequest {
+    #[serde(default)]
+    filter: Option<FilterExpr>,
+    #[serde(default = "default_preview_limit")]
+    limit: u32,
+}
+fn default_preview_limit() -> u32 {
+    100
+}
+fn preview_query(table: &TableMetadata, filter: Option<&FilterExpr>, limit: u32) -> Result<Value> {
+    ensure!(
+        (1..=MAX_PREVIEW_LIMIT).contains(&limit),
+        "preview limit must be 1..=1000"
+    );
+    identifier(&table.schema)?;
+    identifier(&table.table)?;
+    let compiled = filter.map(|f| compile_filter(f, table, 1)).transpose()?;
+    let mut params = compiled
+        .as_ref()
+        .map(|c| {
+            c.parameters
+                .iter()
+                .enumerate()
+                .map(|(i, v)| json!({"index":i+1,"type":v.type_label()}))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let limit_index = params.len() + 1;
+    params.push(json!({"index":limit_index,"type":"bigint","role":"limit"}));
+    let clause = compiled
+        .map(|c| format!(" WHERE {}", c.predicate))
+        .unwrap_or_default();
+    Ok(
+        json!({"sql":format!("SELECT t.* FROM \"{}\".\"{}\" AS t{} LIMIT ${limit_index}::bigint",table.schema,table.table,clause),"parameters":params,"limit":limit,"executed":false}),
+    )
+}
+struct CatalogError(StatusCode, String);
+impl IntoResponse for CatalogError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error":self.1}))).into_response()
+    }
+}
+fn bad(e: anyhow::Error) -> CatalogError {
+    CatalogError(StatusCode::BAD_REQUEST, e.to_string())
+}
+fn unavailable() -> CatalogError {
+    CatalogError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "configured PostGIS metadata unavailable".into(),
+    )
+}
+async fn discover(
+    catalog: &Catalog,
+    sid: &str,
+    tid: &str,
+) -> std::result::Result<TableMetadata, CatalogError> {
+    let (source, table) = catalog.resolve(sid, tid).ok_or_else(|| {
+        CatalogError(
+            StatusCode::NOT_FOUND,
+            "unknown configured source/table".into(),
+        )
+    })?;
+    let _permit = catalog.permits.try_acquire().map_err(|_| unavailable())?;
+    let dsn = catalog.dsn(source).map_err(|_| unavailable())?;
+    let (mut client, connection) = timeout(METADATA_TIMEOUT, tokio_postgres::connect(&dsn, NoTls))
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let metadata=timeout(METADATA_TIMEOUT,async {
+        let tx=client.build_transaction().read_only(true).start().await.map_err(|_|unavailable())?;
+        tx.batch_execute("SET LOCAL statement_timeout = '4s'; SET LOCAL lock_timeout = '1s'; SET LOCAL search_path = pg_catalog, public; SET LOCAL idle_in_transaction_session_timeout = '6s';").await.map_err(|_|unavailable())?;
+        let metadata=inspect_table(&tx,table).await.map_err(|_|unavailable())?;
+        tx.commit().await.map_err(|_|unavailable())?;
+        Ok(metadata)
+    }).await;
+    drop(client);
+    task.abort();
+    metadata.map_err(|_| unavailable())?
+}
+async fn manifest(State(catalog): State<Arc<Catalog>>) -> Json<Value> {
+    Json(catalog.public_manifest())
+}
+async fn metadata(
+    State(catalog): State<Arc<Catalog>>,
+    Path((sid, tid)): Path<(String, String)>,
+) -> std::result::Result<Json<TableMetadata>, CatalogError> {
+    Ok(Json(discover(&catalog, &sid, &tid).await?))
+}
+async fn preview(
+    State(catalog): State<Arc<Catalog>>,
+    Path((sid, tid)): Path<(String, String)>,
+    Json(req): Json<PreviewRequest>,
+) -> std::result::Result<Json<Value>, CatalogError> {
+    if !(1..=MAX_PREVIEW_LIMIT).contains(&req.limit) {
+        return Err(bad(anyhow!("preview limit must be 1..=1000")));
+    }
+    if let Some(filter) = &req.filter {
+        filter.validate().map_err(bad)?;
+    }
+    let table = discover(&catalog, &sid, &tid).await?;
+    Ok(Json(
+        preview_query(&table, req.filter.as_ref(), req.limit).map_err(bad)?,
+    ))
+}
+pub fn router(catalog: Arc<Catalog>) -> Router {
+    Router::new()
+        .route("/api/catalog", get(manifest))
+        .route("/api/catalog/{source_id}/{table_id}", get(metadata))
+        .route(
+            "/api/catalog/{source_id}/{table_id}/query-preview",
+            post(preview),
+        )
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .with_state(catalog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    fn sample_meta() -> TableMetadata {
+        let col = |name: &str, t: &str| {
+            ColumnMetadata::from_pg(name.into(), t.into(), t.into(), true, true, name == "geom")
+        };
+        TableMetadata {
+            id: "places".into(),
+            schema: "map_tile_test".into(),
+            table: "places".into(),
+            geometry_column: "geom".into(),
+            geometry_type: "POINT".into(),
+            srid: 3857,
+            columns: vec![
+                col("id", "text"),
+                col("rank", "int4"),
+                col("rating", "numeric"),
+                col("open", "bool"),
+                col("uid", "uuid"),
+                col("geom", "geometry"),
+                col("stamp", "timestamp"),
+                col("strange-name", "text"),
+            ],
+        }
+    }
+    fn expr(data: Value) -> FilterExpr {
+        serde_json::from_value(data).unwrap()
+    }
+    fn config() -> CatalogConfig {
+        serde_json::from_value(json!({"sources":[{"id":"city","title":"City","dsn_env":"MAP_PRIVATE_DSN","tables":[{"id":"places","schema":"map_tile_test","table":"places","geometry_column":"geom"}]}],"trees":[{"source_id":"city","table_id":"places","nodes":[{"kind":"group","id":"g","title":"Rank","filter":{"op":"gte","column":"rank","value":1},"children":[{"kind":"group","id":"inner","title":"Open","filter":{"op":"eq","column":"open","value":true},"children":[{"kind":"layer","layer_id":"leaf","filter":{"op":"eq","column":"id","value":"A"}}]}]}]}]})).unwrap()
+    }
+
+    #[test]
+    fn catalog_hierarchy_inherits_filters_and_hides_dsn_alias() {
+        let catalog = Catalog::new(config()).unwrap();
+        let leaf = catalog.leaf("leaf").unwrap();
+        assert_eq!(leaf.table.schema, "map_tile_test");
+        let filter = compile_filter(leaf.filter.as_ref().unwrap(), &sample_meta(), 9).unwrap();
+        assert_eq!(filter.predicate,"((t.\"rank\" >= $9::bigint) AND (t.\"open\" = $10::boolean) AND (t.\"id\" = $11::text))");
+        assert!(matches!(filter.parameters[0], BoundValue::Integer(1)));
+        assert!(matches!(filter.parameters[1], BoundValue::Bool(true)));
+        let manifest = catalog.public_manifest().to_string();
+        assert!(!manifest.contains("MAP_PRIVATE_DSN") && !manifest.contains("dsn_env"));
+        assert_eq!(catalog.leaf_ids().collect::<Vec<_>>(), vec!["leaf"]);
+        assert!(Catalog::new(CatalogConfig::default())
+            .unwrap()
+            .public_manifest()["sources"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+    #[test]
+    fn catalog_rejects_duplicate_and_unknown_refs() {
+        let mut bad = config();
+        bad.sources.push(bad.sources[0].clone());
+        assert!(Catalog::new(bad).is_err());
+        let mut bad = config();
+        bad.trees[0].table_id = "some-other-table".into();
+        assert!(Catalog::new(bad).is_err());
+        let mut bad = config();
+        bad.trees.push(bad.trees[0].clone());
+        assert!(Catalog::new(bad).is_err());
+        let mut bad = config();
+        bad.sources[0].tables[0].schema = "pg_catalog".into();
+        assert!(Catalog::new(bad).is_err());
+        let mut bad = config();
+        bad.sources[0].tables[0].table = "places;DROP TABLE x".into();
+        assert!(Catalog::new(bad).is_err());
+    }
+    #[test]
+    fn filter_validates_types_and_never_interpolates_values() {
+        let meta = sample_meta();
+        let injection = "' OR TRUE; DROP TABLE places; --";
+        let e = expr(
+            json!({"op":"or","children":[{"op":"eq","column":"id","value":injection},{"op":"and","children":[{"op":"lt","column":"rank","value":3},{"op":"gte","column":"rating","value":2.25},{"op":"is_not_null","column":"uid"}]}]}),
+        );
+        let compiled = compile_filter(&e, &meta, 9).unwrap();
+        assert_eq!(compiled.predicate,"((t.\"id\" = $9::text) OR ((t.\"rank\" < $10::bigint) AND (t.\"rating\" >= $11::text::numeric) AND (t.\"uid\" IS NOT NULL)))");
+        assert!(!compiled.predicate.contains(injection));
+        assert!(matches!(&compiled.parameters[0],BoundValue::Text(v) if v==injection));
+        assert!(matches!(&compiled.parameters[1], BoundValue::Integer(3)));
+        assert!(matches!(&compiled.parameters[2],BoundValue::Numeric(v) if v=="2.25"));
+        let preview = preview_query(&meta, Some(&e), 100).unwrap();
+        assert_eq!(preview["executed"], false);
+        assert!(!preview.to_string().contains(injection));
+        assert!(preview["sql"]
+            .as_str()
+            .unwrap()
+            .ends_with("LIMIT $4::bigint"));
+        assert_eq!(preview["parameters"][3]["role"], "limit");
+        for invalid in [
+            json!({"op":"eq","column":"id;DROP TABLE places","value":"x"}),
+            json!({"op":"eq","column":"missing","value":"x"}),
+            json!({"op":"eq","column":"id","value":42}),
+            json!({"op":"eq","column":"rank","value":1.5}),
+            json!({"op":"eq","column":"open","value":"true"}),
+            json!({"op":"eq","column":"uid","value":"not-uuid"}),
+            json!({"op":"lt","column":"id","value":"abc"}),
+            json!({"op":"is_null","column":"geom"}),
+            json!({"op":"eq","column":"stamp","value":"2024-01-01"}),
+            json!({"op":"eq","column":"strange-name","value":"x"}),
+            json!({"op":"eq","column":"id","value":null}),
+            json!({"op":"and","children":[]}),
+        ] {
+            assert!(compile_filter(&expr(invalid), &meta, 1).is_err());
+        }
+        assert!(
+            serde_json::from_value::<FilterExpr>(json!({"op":"raw","sql":"SELECT *"})).is_err()
+        );
+        assert!(serde_json::from_value::<FilterExpr>(
+            json!({"op":"eq","column":"rank","value":1,"sql":"x"})
+        )
+        .is_err());
+        assert!(preview_query(&meta, None, 1001).is_err());
+        assert!(preview_query(&meta, None, 0).is_err());
+    }
+    #[test]
+    fn filter_bounds_and_metadata_type_allowlist() {
+        let meta = sample_meta();
+        let one = json!({"op":"eq","column":"id","value":"a"});
+        assert!(compile_filter(
+            &expr(json!({"op":"and","children":vec![one.clone();64]})),
+            &meta,
+            1
+        )
+        .is_err());
+        let nested = (0..8).fold(one, |value, _| json!({"op":"and","children":[value]}));
+        assert!(compile_filter(&expr(nested), &meta, 1).is_err());
+        assert!(compile_filter(
+            &expr(json!({"op":"eq","column":"id","value":"x".repeat(513)})),
+            &meta,
+            1
+        )
+        .is_err());
+        assert_eq!(
+            ColumnKind::from_pg("text", false, false),
+            ColumnKind::Unsupported
+        );
+        assert!(meta
+            .columns
+            .iter()
+            .find(|c| c.name == "stamp")
+            .unwrap()
+            .operators
+            .is_empty());
+    }
+    #[tokio::test]
+    async fn http_contract_and_request_allowlist_without_database() {
+        let app = router(Arc::new(Catalog::new(config()).unwrap()));
+        let call = |method: &str, uri: &str, body: &str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap()
+        };
+        let res = app
+            .clone()
+            .oneshot(call("GET", "/api/catalog", ""))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let actual = to_bytes(res.into_body(), 32 * 1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&actual).contains("MAP_PRIVATE_DSN"));
+        assert_eq!(
+            app.clone()
+                .oneshot(call("GET", "/api/catalog/evil/places", ""))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(call(
+                    "POST",
+                    "/api/catalog/city/places/query-preview",
+                    r#"{"sql":"SELECT 1","dsn":"host=evil"}"#
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(call(
+                    "POST",
+                    "/api/catalog/city/places/query-preview",
+                    r#"{"filter":{"op":"eq","column":"x;DROP","value":1}}"#
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(call(
+                    "POST",
+                    "/api/catalog/city/places/query-preview",
+                    r#"{"limit":99999}"#
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(call(
+                    "POST",
+                    "/api/catalog/city/places/query-preview",
+                    &format!("{{\"filter\":\"{}\"}}", "x".repeat(33000))
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+    #[tokio::test]
+    async fn metadata_and_preview_real_readonly_fixture_if_configured() {
+        // CI fixture configured by other extension; never creates/modifies data.
+        if std::env::var("MAP_TILE_TEST_POSTGIS_DSN").is_err() {
+            eprintln!("skipping configured live metadata fixture");
+            return;
+        }
+        let cfg:CatalogConfig=serde_json::from_value(json!({"sources":[{"id":"city","title":"Fixture","dsn_env":"MAP_TILE_TEST_POSTGIS_DSN","tables":[{"id":"places","schema":"map_tile_test","table":"places","geometry_column":"geom"}]}]})).unwrap();
+        let c = Catalog::new(cfg).unwrap();
+        let metadata = discover(&c, "city", "places")
+            .await
+            .map_err(|e| e.1)
+            .unwrap();
+        assert_eq!(metadata.srid, 3857);
+        assert_eq!(metadata.geometry_type.to_ascii_uppercase(), "POINT");
+        assert!(metadata
+            .columns
+            .iter()
+            .any(|c| c.name == "id" && c.kind == ColumnKind::Text));
+        let filter = expr(json!({"op":"eq","column":"id","value":"A"}));
+        let query = preview_query(&metadata, Some(&filter), 10).unwrap();
+        assert_eq!(query["executed"], false);
+        assert!(query["sql"].as_str().unwrap().contains("$1::text"));
+    }
+}

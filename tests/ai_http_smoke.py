@@ -58,7 +58,8 @@ try:
   assert request(base,'/ai/style/generate',{**payload,'layer_id':'nonexistent-fixture'})[0]==404
   assert request(base,'/ai/style/generate',{**payload,'description':' '})[0]==400
   assert not seen,seen
-  code,result=request(base,'/ai/style/generate',payload)
+  # Points has configured label field: omitted current_style exercises server default sanitization.
+  code,result=request(base,'/ai/style/generate',{'layer_id':'points','description':'fixture style'})
   assert code==200 and result['preview_only'] is True and set(result['style'])==set(candidate),(code,result)
   for key,want in candidate.items():
    got=result['style'][key]
@@ -67,6 +68,7 @@ try:
   assert len(seen)==1,seen
   path,auth,body=seen[0];assert path=='/v1/chat/completions' and auth=='Bearer fixture-only-not-real'
   meta=json.loads(body['messages'][1]['content']);assert set(meta)=={'description','source_kind','current_style'}
+  assert set(meta['current_style'])==set(candidate),meta
   assert 'fixture-only-not-real' not in json.dumps(body)
   assert request(base,'/layers')[1]==layers
   assert request(base,'/ai/style/generate',payload)[0]==429

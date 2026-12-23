@@ -61,7 +61,15 @@
           0.18,
           1
         ],
-        "generalize": true
+        "generalize": true,
+        "label": {
+          "field": "elevation",
+          "suffix": " м",
+          "size": 12,
+          "placement": "line",
+          "min_zoom": 12,
+          "repeat_distance": 256
+        }
       }
     },
     {
@@ -177,7 +185,13 @@
           0.18,
           1
         ],
-        "generalize": true
+        "generalize": true,
+        "label": {
+          "field": "name",
+          "size": 14,
+          "min_zoom": 12,
+          "placement": "point"
+        }
       }
     }
   ]

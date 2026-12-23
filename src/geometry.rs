@@ -1,8 +1,12 @@
+pub use crate::labels::LabelStyle;
+use crate::labels::{self, Candidate, Placement, TextLayout, LABEL_QUERY_PADDING, MAX_CANDIDATES};
 use crate::tile::{project, Tile, SIZE};
 use anyhow::{bail, Result};
 use geojson::{GeoJson, Geometry, Value};
 use rstar::{RTree, RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct Vertex {
@@ -18,6 +22,10 @@ pub struct Style {
     pub point: [f32; 4],
     pub radius: f64,
     pub generalize: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<LabelStyle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dash: Option<[f64; 2]>,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -28,6 +36,8 @@ impl Default for Style {
             point: [0.95, 0.58, 0.20, 1.],
             radius: 5.,
             generalize: true,
+            label: None,
+            dash: None,
         }
     }
 }
@@ -45,7 +55,31 @@ impl Style {
         {
             bail!("style widths/radii must be 0..64 px")
         }
+        if let Some(label) = &self.label {
+            label.validate()?;
+        }
+        if self.dash.is_some_and(|d| {
+            d.into_iter()
+                .any(|v| !v.is_finite() || !(0.5..=256.).contains(&v))
+        }) {
+            bail!("dash on/off lengths must be 0.5..256 px");
+        }
         Ok(())
+    }
+    /// Source-query halo must match the renderer's label collision neighborhood.
+    pub fn query_padding(&self) -> f64 {
+        if self.label.is_some() {
+            LABEL_QUERY_PADDING
+        } else {
+            self.radius.max(self.width / 2.) + 6.
+        }
+    }
+    pub fn query_padding_for_zoom(&self, z: u8) -> f64 {
+        if self.label.as_ref().is_some_and(|s| s.active(z)) {
+            LABEL_QUERY_PADDING
+        } else {
+            self.radius.max(self.width / 2.) + 6.
+        }
     }
 }
 #[derive(Debug)]
@@ -63,6 +97,9 @@ struct Item {
     building: bool,
     shape: Shape,
     bounds: AABB<[f64; 2]>,
+    properties: Arc<geojson::JsonObject>,
+    stable_key: u64,
+    polygon_anchor: Option<[f64; 2]>,
 }
 impl RTreeObject for Item {
     type Envelope = AABB<[f64; 2]>;
@@ -78,12 +115,16 @@ impl Scene {
     pub fn new(json: GeoJson) -> Result<Self> {
         let mut shapes = Vec::new();
         let mut flags = Vec::new();
-        let mut push = |g: Geometry, building: bool| -> Result<()> {
-            let begin = shapes.len();
-            add(g, &mut shapes)?;
-            flags.extend(std::iter::repeat_n(building, shapes.len() - begin));
-            Ok(())
-        };
+        let mut push =
+            |g: Geometry, building: bool, properties: geojson::JsonObject| -> Result<()> {
+                let begin = shapes.len();
+                add(g, &mut shapes)?;
+                flags.extend(std::iter::repeat_n(
+                    (building, Arc::new(properties)),
+                    shapes.len() - begin,
+                ));
+                Ok(())
+            };
         let is_building = |f: &geojson::Feature| {
             f.properties
                 .as_ref()
@@ -95,29 +136,33 @@ impl Scene {
                 })
         };
         match json {
-            GeoJson::Geometry(g) => push(g, false)?,
+            GeoJson::Geometry(g) => push(g, false, geojson::JsonObject::new())?,
             GeoJson::Feature(f) => {
                 let b = is_building(&f);
                 if let Some(g) = f.geometry {
-                    push(g, b)?
+                    push(g, b, f.properties.unwrap_or_default())?
                 }
             }
             GeoJson::FeatureCollection(fc) => {
                 for f in fc.features {
                     let b = is_building(&f);
                     if let Some(g) = f.geometry {
-                        push(g, b)?
+                        push(g, b, f.properties.unwrap_or_default())?
                     }
                 }
             }
         }
         let mut count = 0usize;
         let mut items = Vec::with_capacity(shapes.len());
-        for (order, (shape, building)) in shapes.into_iter().zip(flags).enumerate() {
+        for (order, (shape, (building, properties))) in shapes.into_iter().zip(flags).enumerate() {
             let mut lo = [f64::INFINITY; 2];
             let mut hi = [f64::NEG_INFINITY; 2];
+            let mut stable_key = 0xcbf29ce484222325u64;
             let mut visit = |p: &[f64; 2]| {
                 count += 1;
+                for v in p {
+                    stable_key = hash_bytes(stable_key, &v.to_bits().to_le_bytes());
+                }
                 for i in 0..2 {
                     lo[i] = lo[i].min(p[i]);
                     hi[i] = hi[i].max(p[i]);
@@ -132,11 +177,18 @@ impl Scene {
                 bail!("source has too many vertices")
             }
             if lo[0].is_finite() {
+                let polygon_anchor = match &shape {
+                    Shape::Polygon { rings, tri } => interior_centroid(rings, tri),
+                    _ => None,
+                };
                 items.push(Item {
                     order,
                     building,
                     shape,
                     bounds: AABB::from_corners(lo, hi),
+                    properties,
+                    stable_key,
+                    polygon_anchor,
                 })
             }
         }
@@ -145,6 +197,7 @@ impl Scene {
         })
     }
     pub fn vertices(&self, tile: Tile, style: &Style) -> Result<Vec<Vertex>> {
+        style.validate()?;
         let [a, b, c, d] = tile.padded_bounds(style.radius.max(style.width / 2.) + 6.);
         let mut items: Vec<_> = self
             .tree
@@ -214,7 +267,7 @@ impl Scene {
             match &item.shape {
                 Shape::Point(p) => circle(&mut mesh, tile.pixel(*p), style.radius, style.point),
                 Shape::Line(l) => {
-                    if style.generalize && l.len() > 3 {
+                    if style.generalize && style.dash.is_none() && l.len() > 3 {
                         let mut reduced = Vec::with_capacity(l.len());
                         for (i, p) in l.iter().enumerate() {
                             if reduced.last().is_none_or(|last| {
@@ -254,6 +307,274 @@ impl Scene {
         }
         Ok(mesh)
     }
+    /// Composite glyphs onto a straight-RGBA CPU or GPU tile. Both
+    /// backends share exactly the same label placement/rasterizer.
+    pub fn paint_labels(&self, tile: Tile, style: &Style, rgba: &mut [u8]) -> Result<usize> {
+        let Some(s) = style.label.as_ref().filter(|s| s.active(tile.z)) else {
+            return Ok(0);
+        };
+        s.validate()?;
+        let candidates = self.label_candidates(tile, style)?;
+        labels::paint_candidates(
+            candidates,
+            s,
+            labels::tile_origin(tile),
+            SIZE as usize,
+            SIZE as usize,
+            rgba,
+        )
+    }
+    fn label_candidates(&self, tile: Tile, style: &Style) -> Result<Vec<Candidate>> {
+        let Some(s) = style.label.as_ref().filter(|s| s.active(tile.z)) else {
+            return Ok(Vec::new());
+        };
+        let [a, b, c, d] = tile.padded_bounds(LABEL_QUERY_PADDING);
+        let bounds = AABB::from_corners([a, b], [c, d]);
+        let search = labels::tile_search_rect(tile);
+        let mut candidates = Vec::new();
+        // Keep only a tile-local bounded layout cache. Layout doesn't depend
+        // on which tile was requested; shared multiparts reuse text metrics.
+        let mut layouts = BTreeMap::<String, Option<Arc<TextLayout>>>::new();
+        let mut inspected = 0usize;
+        for item in self.tree.locate_in_envelope_intersecting(&bounds) {
+            inspected += 1;
+            if inspected > 100_000 {
+                bail!("label feature budget exceeded");
+            }
+            let kind = match &item.shape {
+                Shape::Point(_) => Placement::Point,
+                Shape::Line(_) => Placement::Line,
+                Shape::Polygon { .. } => Placement::Polygon,
+            };
+            if s.placement != Placement::Auto && s.placement != kind {
+                continue;
+            }
+            let Some(text) = item.properties.get(&s.field).and_then(|v| s.text(v)) else {
+                continue;
+            };
+            if !layouts.contains_key(&text) {
+                if layouts.len() >= MAX_CANDIDATES {
+                    bail!("label text budget exceeded");
+                }
+                layouts.insert(
+                    text.clone(),
+                    TextLayout::new(&text, s.size, s.halo_width)?.map(Arc::new),
+                );
+            }
+            let Some(layout) = layouts[&text].clone() else {
+                continue;
+            };
+            let priority = s
+                .priority_field
+                .as_ref()
+                .and_then(|key| item.properties.get(key))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.);
+            let key = hash_bytes(item.stable_key, text.as_bytes());
+            let mut add = |anchor: [f64; 2], angle: f64, part: u64| -> Result<()> {
+                if labels::point_in_rect(anchor, search) {
+                    if candidates.len() >= MAX_CANDIDATES {
+                        bail!("label candidate budget exceeded");
+                    }
+                    candidates.push(Candidate::new(
+                        anchor,
+                        angle,
+                        text.clone(),
+                        priority,
+                        hash_bytes(key, &part.to_le_bytes()),
+                        layout.clone(),
+                    ));
+                }
+                Ok(())
+            };
+            match &item.shape {
+                Shape::Point(p) => {
+                    let mut p = labels::world_pixel(tile.z, *p);
+                    p[1] -= style.radius + 3. + layout.height as f64 / 2.;
+                    add(p, 0., 0)?;
+                }
+                Shape::Polygon { .. } => {
+                    if let Some(p) = item.polygon_anchor {
+                        add(labels::world_pixel(tile.z, p), 0., 0)?;
+                    }
+                }
+                Shape::Line(points) => {
+                    line_label_anchors(
+                        points,
+                        tile.z,
+                        search,
+                        layout.width as f64,
+                        s.repeat_distance,
+                        &mut add,
+                    )?;
+                }
+            }
+        }
+        Ok(candidates)
+    }
+}
+fn hash_bytes(mut key: u64, bytes: &[u8]) -> u64 {
+    for b in bytes {
+        key = (key ^ *b as u64).wrapping_mul(0x100000001b3);
+    }
+    key
+}
+fn interior_centroid(rings: &[Vec<[f64; 2]>], tri: &[[f64; 2]]) -> Option<[f64; 2]> {
+    // Use a translated origin to preserve sub-metre precision in EPSG:3857.
+    let origin = *tri.first()?;
+    let mut total = 0.;
+    let mut sum = [0., 0.];
+    let mut best = (0., origin);
+    let cross = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    for t in tri.chunks_exact(3) {
+        let area = cross(t[0], t[1], t[2]).abs();
+        if area <= 0. {
+            continue;
+        }
+        let center = [
+            (t[0][0] + t[1][0] + t[2][0]) / 3.,
+            (t[0][1] + t[1][1] + t[2][1]) / 3.,
+        ];
+        if area > best.0 {
+            best = (area, center);
+        }
+        sum[0] += (center[0] - origin[0]) * area;
+        sum[1] += (center[1] - origin[1]) * area;
+        total += area;
+    }
+    if total <= 0. {
+        return None;
+    }
+    let center = [origin[0] + sum[0] / total, origin[1] + sum[1] / total];
+    // Centroid of a concave shape or a polygon with holes can be outside.
+    // The existing earcut triangles represent the real filled interior.
+    let contains = |ring: &[[f64; 2]]| {
+        let mut inside = false;
+        for seg in ring.windows(2) {
+            let a = seg[0];
+            let b = seg[1];
+            if (a[1] > center[1]) != (b[1] > center[1])
+                && center[0] < (b[0] - a[0]) * (center[1] - a[1]) / (b[1] - a[1]) + a[0]
+            {
+                inside = !inside;
+            }
+        }
+        inside
+    };
+    let inside =
+        rings.first().is_some_and(|r| contains(r)) && !rings.iter().skip(1).any(|r| contains(r));
+    Some(if inside { center } else { best.1 })
+}
+fn clip_rect(a: [f64; 2], b: [f64; 2], r: [f64; 4]) -> Option<(f64, f64)> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let (mut lo, mut hi): (f64, f64) = (0., 1.);
+    for (p, q) in [
+        (-dx, a[0] - r[0]),
+        (dx, r[2] - a[0]),
+        (-dy, a[1] - r[1]),
+        (dy, r[3] - a[1]),
+    ] {
+        if p == 0. {
+            if q < 0. {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0. {
+                lo = lo.max(t);
+            } else {
+                hi = hi.min(t);
+            }
+            if lo > hi {
+                return None;
+            }
+        }
+    }
+    Some((lo, hi))
+}
+fn line_label_anchors<F>(
+    points: &[[f64; 2]],
+    z: u8,
+    search: [f64; 4],
+    text_width: f64,
+    repeat: f64,
+    add: &mut F,
+) -> Result<()>
+where
+    F: FnMut([f64; 2], f64, u64) -> Result<()>,
+{
+    let length = |p: &[[f64; 2]]| {
+        let a = labels::world_pixel(z, p[0]);
+        let b = labels::world_pixel(z, p[1]);
+        (b[0] - a[0]).hypot(b[1] - a[1])
+    };
+    let total = points.windows(2).map(length).sum::<f64>();
+    if total < text_width + 8. {
+        return Ok(());
+    }
+    let spacing = repeat.max(text_width + 16.);
+    let repeated = repeat > 0. && total > spacing * 1.25;
+    // Fixed phase from the full feature, not from its clipped tile portion.
+    let first = if repeated { spacing * 0.5 } else { total * 0.5 };
+    let mut distance = 0.;
+    for seg in points.windows(2) {
+        let a = labels::world_pixel(z, seg[0]);
+        let b = labels::world_pixel(z, seg[1]);
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let d = dx.hypot(dy);
+        if d < 1e-8 {
+            continue;
+        }
+        if let Some((lo, hi)) = clip_rect(a, b, search) {
+            let begin = distance + lo * d;
+            let end = distance + hi * d;
+            let (mut n, last) = if repeated {
+                (
+                    ((begin - first) / spacing).ceil().max(0.) as u64,
+                    ((end - first) / spacing).floor().max(-1.) as i64,
+                )
+            } else {
+                (0, 0)
+            };
+            let mut angle = dy.atan2(dx);
+            if angle > std::f64::consts::FRAC_PI_2 {
+                angle -= std::f64::consts::PI;
+            }
+            if angle < -std::f64::consts::FRAC_PI_2 {
+                angle += std::f64::consts::PI;
+            }
+            while (n as i64) <= last {
+                let t = if repeated {
+                    first + n as f64 * spacing
+                } else {
+                    first
+                };
+                // Half-open segments ensure a repeated anchor at a vertex is
+                // emitted once, with always the same tangent.
+                if t >= begin
+                    && t <= end
+                    && t >= distance
+                    && t < distance + d
+                    && t + text_width / 2. < total
+                    && t > text_width / 2.
+                {
+                    let u = (t - distance) / d;
+                    add([a[0] + u * dx, a[1] + u * dy], angle, n)?;
+                }
+                n += 1;
+                if !repeated {
+                    break;
+                }
+            }
+        }
+        distance += d;
+    }
+    Ok(())
 }
 fn coords(c: &[Vec<f64>]) -> Result<Vec<[f64; 2]>> {
     c.iter().map(|p| project(p)).collect()
@@ -437,6 +758,10 @@ fn line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style) {
         return;
     }
     let r = s.width / 2.;
+    if let Some(dash) = s.dash {
+        dashed_line(out, p, tile, s, dash);
+        return;
+    }
     for seg in p.windows(2) {
         if let Some((a, b)) = clip(tile.pixel(seg[0]), tile.pixel(seg[1]), r + 1.) {
             let dx = b[0] - a[0];
@@ -456,6 +781,55 @@ fn line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style) {
     }
     for p in p {
         circle(out, tile.pixel(*p), r, s.stroke)
+    }
+}
+fn dashed_line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style, dash: [f64; 2]) {
+    let r = s.width / 2.;
+    let period = dash[0] + dash[1];
+    let origin = labels::tile_origin(tile);
+    let search = [-r - 1., -r - 1., SIZE as f64 + r + 1., SIZE as f64 + r + 1.];
+    let mut distance = 0.;
+    for seg in p.windows(2) {
+        let to_local = |p| {
+            let p = labels::world_pixel(tile.z, p);
+            [p[0] - origin[0], p[1] - origin[1]]
+        };
+        let a = to_local(seg[0]);
+        let b = to_local(seg[1]);
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let length = dx.hypot(dy);
+        if length < 1e-8 {
+            continue;
+        }
+        if let Some((lo, hi)) = clip_rect(a, b, search) {
+            let mut t = lo * length;
+            let end = hi * length;
+            let n = [-dy * r / length, dx * r / length];
+            while t < end - 1e-7 {
+                let phase = (distance + t).rem_euclid(period);
+                let on = phase < dash[0];
+                let remain = if on { dash[0] - phase } else { period - phase };
+                let stop = (t + remain.max(1e-7)).min(end);
+                if on {
+                    let at = |s: f64| [a[0] + dx * s / length, a[1] + dy * s / length];
+                    let aa = at(t);
+                    let bb = at(stop);
+                    let al = [aa[0] + n[0], aa[1] + n[1]];
+                    let ar = [aa[0] - n[0], aa[1] - n[1]];
+                    let bl = [bb[0] + n[0], bb[1] + n[1]];
+                    let br = [bb[0] - n[0], bb[1] - n[1]];
+                    triangle(out, al, ar, bl, s.stroke);
+                    triangle(out, ar, br, bl, s.stroke);
+                }
+                t = stop;
+                // The caller subsequently reports the existing mesh budget.
+                if out.len() > MAX_VERTICES {
+                    return;
+                }
+            }
+        }
+        distance += length;
     }
 }
 #[cfg(test)]
@@ -484,5 +858,249 @@ mod tests {
                 .len(),
             24
         );
+    }
+}
+
+#[cfg(test)]
+mod label_seam_tests {
+    use super::*;
+    use crate::{
+        gpu::cpu,
+        tile::{unproject, ORIGIN},
+    };
+    use serde_json::json;
+    const Z: u8 = 8;
+    const BOUNDARY: f64 = 128. * 256.;
+    const Y: f64 = 100. * 256. + 128.;
+    fn ll(x: f64, y: f64) -> [f64; 2] {
+        let scale = 2. * ORIGIN / ((1u64 << Z) as f64 * 256.);
+        unproject([x * scale - ORIGIN, ORIGIN - y * scale])
+    }
+    fn scene(features: Vec<serde_json::Value>) -> Scene {
+        Scene::new(
+            json!({"type":"FeatureCollection","features":features})
+                .to_string()
+                .parse()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+    fn point(x: f64, y: f64, name: &str, priority: i32) -> serde_json::Value {
+        json!({"type":"Feature","geometry":{"type":"Point","coordinates":ll(x,y)},"properties":{"name":name,"priority":priority}})
+    }
+    fn style() -> Style {
+        Style {
+            fill: [0.; 4],
+            stroke: [0.; 4],
+            point: [0.; 4],
+            radius: 0.,
+            width: 0.,
+            label: Some(LabelStyle {
+                priority_field: Some("priority".into()),
+                ..LabelStyle::default()
+            }),
+            ..Style::default()
+        }
+    }
+    fn tiles() -> (Tile, Tile) {
+        (
+            Tile::new(Z, 127, 100).unwrap(),
+            Tile::new(Z, 128, 100).unwrap(),
+        )
+    }
+    fn render(s: &Scene, tile: Tile, style: &Style) -> Vec<u8> {
+        let mut rgba = cpu(&s.vertices(tile, style).unwrap());
+        s.paint_labels(tile, style, &mut rgba).unwrap();
+        rgba
+    }
+    fn stitched(s: &Scene, style: &Style) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let (left, right) = tiles();
+        let a = render(s, left, style);
+        let b = render(s, right, style);
+        let mut merged = Vec::with_capacity(2 * a.len());
+        for y in 0..SIZE as usize {
+            let i = y * SIZE as usize * 4;
+            let end = i + SIZE as usize * 4;
+            merged.extend_from_slice(&a[i..end]);
+            merged.extend_from_slice(&b[i..end]);
+        }
+        (a, b, merged)
+    }
+    #[test]
+    fn cyrillic_label_crosses_seam_byte_exact_against_global_render() {
+        let text = "Северо-Восточная набережная реки";
+        let s = scene(vec![
+            point(BOUNDARY, Y, text, 10),
+            point(BOUNDARY + 870., Y, "далеко", 5),
+        ]);
+        let style = style();
+        let (a, b, merged) = stitched(&s, &style);
+        let (left, right) = tiles();
+        assert_ne!(
+            s.label_candidates(left, &style).unwrap().len(),
+            s.label_candidates(right, &style).unwrap().len()
+        );
+        assert!(a.chunks_exact(4).any(|p| p[3] > 0) && b.chunks_exact(4).any(|p| p[3] > 0));
+        let mut wide = vec![0; SIZE as usize * SIZE as usize * 8];
+        labels::paint_candidates(
+            s.label_candidates(left, &style).unwrap(),
+            style.label.as_ref().unwrap(),
+            labels::tile_origin(left),
+            2 * SIZE as usize,
+            SIZE as usize,
+            &mut wide,
+        )
+        .unwrap();
+        assert_eq!(merged, wide);
+        // Same pixels regardless of tile request order.
+        assert_eq!(render(&s, right, &style), b);
+        assert_eq!(render(&s, left, &style), a);
+    }
+    #[test]
+    fn label_crosses_four_tile_corner_without_partial_loss() {
+        let style = style();
+        let label = style.label.as_ref().unwrap();
+        let text = "Перекрёсток мировых тайлов";
+        let layout = TextLayout::new(text, label.size, label.halo_width)
+            .unwrap()
+            .unwrap();
+        let corner_y = 101. * 256.;
+        // The text anchor (after point offset) lies at both tile boundaries.
+        let s = scene(vec![point(
+            BOUNDARY,
+            corner_y + 3. + layout.height as f64 / 2.,
+            text,
+            1,
+        )]);
+        let tiles = [
+            Tile::new(Z, 127, 100).unwrap(),
+            Tile::new(Z, 128, 100).unwrap(),
+            Tile::new(Z, 127, 101).unwrap(),
+            Tile::new(Z, 128, 101).unwrap(),
+        ];
+        let images = tiles.map(|t| render(&s, t, &style));
+        assert!(images.iter().all(|i| i.chunks_exact(4).any(|p| p[3] > 0)));
+        let mut merged = Vec::new();
+        for row in 0..2 {
+            for y in 0..SIZE as usize {
+                let i = y * SIZE as usize * 4;
+                let end = i + SIZE as usize * 4;
+                merged.extend_from_slice(&images[row * 2][i..end]);
+                merged.extend_from_slice(&images[row * 2 + 1][i..end]);
+            }
+        }
+        let mut reference = vec![0; SIZE as usize * SIZE as usize * 16];
+        labels::paint_candidates(
+            s.label_candidates(tiles[0], &style).unwrap(),
+            label,
+            labels::tile_origin(tiles[0]),
+            2 * SIZE as usize,
+            2 * SIZE as usize,
+            &mut reference,
+        )
+        .unwrap();
+        assert_eq!(merged, reference);
+    }
+
+    #[test]
+    fn priority_collision_ignores_feature_input_order_and_is_seam_safe() {
+        let high = point(BOUNDARY, Y, "Главная улица", 50);
+        let low = point(BOUNDARY + 1., Y, "Низкий приоритет", 1);
+        let style = style();
+        let a = stitched(&scene(vec![high.clone(), low.clone()]), &style).2;
+        let b = stitched(&scene(vec![low, high.clone()]), &style).2;
+        let expected = stitched(&scene(vec![high]), &style).2;
+        assert_eq!(a, b);
+        assert_eq!(a, expected);
+    }
+    #[test]
+    fn polygon_center_and_hole_anchor_are_inside() {
+        let outer = vec![[0., 0.], [8., 0.], [8., 8.], [0., 8.], [0., 0.]];
+        let tri = vec![[0., 0.], [8., 0.], [8., 8.], [0., 0.], [8., 8.], [0., 8.]];
+        assert_eq!(interior_centroid(&[outer.clone()], &tri), Some([4., 4.]));
+        let hole = vec![[2., 2.], [2., 6.], [6., 6.], [6., 2.], [2., 2.]];
+        let s = scene(vec![json!({"type":"Feature","geometry":{"type":"Polygon",
+          "coordinates":[outer.iter().map(|p|ll(BOUNDARY+p[0]*10.,Y+p[1]*10.)).collect::<Vec<_>>(),
+                          hole.iter().map(|p|ll(BOUNDARY+p[0]*10.,Y+p[1]*10.)).collect::<Vec<_>>()]},
+          "properties":{"name":"Полигон"}})]);
+        let item = s.tree.iter().next().unwrap();
+        let p = labels::world_pixel(Z, item.polygon_anchor.unwrap());
+        assert!(p[0] > BOUNDARY && p[0] < BOUNDARY + 80. && p[1] > Y && p[1] < Y + 80.);
+        assert!(
+            !(p[0] > BOUNDARY + 20. && p[0] < BOUNDARY + 60. && p[1] > Y + 20. && p[1] < Y + 60.)
+        );
+    }
+    #[test]
+    fn contour_numeric_elevation_repeats_and_stitches() {
+        let s = scene(vec![
+            json!({"type":"Feature","geometry":{"type":"LineString",
+          "coordinates":[ll(BOUNDARY-128.,Y),ll(BOUNDARY+640.,Y)]},"properties":{"elevation":135}}),
+        ]);
+        let mut style = style();
+        style.label = Some(LabelStyle {
+            field: "elevation".into(),
+            suffix: " м".into(),
+            repeat_distance: 256.,
+            ..LabelStyle::default()
+        });
+        let (left, right) = tiles();
+        let candidates = s.label_candidates(left, &style).unwrap();
+        assert_eq!(candidates.len(), 3);
+        assert!(candidates
+            .iter()
+            .all(|c| c.text == "135 м" && c.angle.abs() < 1e-8));
+        let (a, b, merged) = stitched(&s, &style);
+        assert!(a.chunks_exact(4).any(|p| p[3] > 0) && b.chunks_exact(4).any(|p| p[3] > 0));
+        let mut wide = vec![0; SIZE as usize * SIZE as usize * 8];
+        labels::paint_candidates(
+            candidates,
+            style.label.as_ref().unwrap(),
+            labels::tile_origin(left),
+            2 * SIZE as usize,
+            SIZE as usize,
+            &mut wide,
+        )
+        .unwrap();
+        assert_eq!(merged, wide);
+        assert!(!s.label_candidates(right, &style).unwrap().is_empty());
+    }
+    #[test]
+    fn dashed_line_phase_is_continuous_across_xyz_boundary() {
+        let s = scene(vec![
+            json!({"type":"Feature","geometry":{"type":"LineString",
+            "coordinates":[ll(BOUNDARY-101.,Y+0.5),ll(BOUNDARY+140.,Y+0.5)]},"properties":{}}),
+        ]);
+        let style = Style {
+            width: 3.,
+            stroke: [0.1, 0.2, 0.3, 1.],
+            dash: Some([7., 5.]),
+            ..Style::default()
+        };
+        let (a, b) = tiles();
+        let l = cpu(&s.vertices(a, &style).unwrap());
+        let r = cpu(&s.vertices(b, &style).unwrap());
+        let at = |buf: &[u8], x: usize| buf[(128 * SIZE as usize + x) * 4 + 3];
+        assert_eq!(at(&l, 255), 255);
+        assert_eq!(at(&r, 0), 255);
+        assert_eq!(at(&r, 1), 255);
+        assert_eq!(at(&r, 2), 0);
+        assert_eq!(at(&r, 6), 0);
+        assert_eq!(at(&r, 7), 255);
+    }
+    #[test]
+    fn style_defaults_and_invalid_label_values() {
+        let json = serde_json::to_value(Style::default()).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 6);
+        let mut style = Style::default();
+        style.label = Some(LabelStyle {
+            size: 33.,
+            ..LabelStyle::default()
+        });
+        assert!(style.validate().is_err());
+        style.label = Some(LabelStyle::default());
+        style.dash = Some([0., 5.]);
+        assert!(style.validate().is_err());
+        style.dash = Some([3., 5.]);
+        assert!(style.validate().is_ok());
     }
 }

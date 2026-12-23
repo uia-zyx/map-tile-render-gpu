@@ -16,6 +16,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 bytemuck = { version = "1", features = ["derive"] }
 earcutr = "0.5"
 geojson = { version = "0.24", default-features = false }
+fontdue = "=0.9.3"
 image = { version = "=0.25.6", default-features = false, features = ["png"] }
 lru = "0.12"
 rstar = "0.12"
