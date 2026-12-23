@@ -11,6 +11,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri python3-pil
       - run: cargo test --locked
       - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test render -- --nocapture
+      - run: EGL_PLATFORM=surfaceless MAP_TEST_GPU=1 MAP_GPU_BACKEND=gl cargo test --locked --test render -- --nocapture
       - run: cargo build --locked
       - run: |
           MAP_RENDERER=cpu MAP_BIND=127.0.0.1:8080 target/debug/map-tile-render-gpu &

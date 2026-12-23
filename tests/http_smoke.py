@@ -25,6 +25,14 @@ R=20037508.342789244
 cx=37.6/180*R;cy=R*math.asinh(math.tan(math.radians(55.75)))/math.pi
 q=urllib.parse.urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX=f'{cx-1600},{cy-1600},{cx+1600},{cy+1600}',WIDTH=384,HEIGHT=384,LAYERS='forest,water,roads,buildings',STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',renderer='cpu'))
 wm=png('/wms?'+q);assert wm.size==(384,384) and wm.getchannel('A').getbbox()
+params=dict(urllib.parse.parse_qsl(q,keep_blank_values=True))
+params['VERSION']='1.3.0';params['CRS']=params.pop('SRS')
+wm13=png('/wms?'+urllib.parse.urlencode(params));assert wm13.tobytes()==wm.tobytes()
+if health['gpu_available']:
+ params['renderer']='gpu';gpu_wms=png('/wms?'+urllib.parse.urlencode(params));assert gpu_wms.size==wm.size and gpu_wms.getchannel('A').getbbox()
+params['CRS']='EPSG:4326'
+try:request('/wms?'+urllib.parse.urlencode(params));raise AssertionError('unsupported CRS accepted')
+except urllib.error.HTTPError as e:assert e.code==400 and b'ServiceException' in e.read()
 try:request('/tiles/buildings/23/0/0.png');raise AssertionError('invalid zoom accepted')
 except urllib.error.HTTPError as e:assert e.code==400
 assert b'<canvas' in request('/')

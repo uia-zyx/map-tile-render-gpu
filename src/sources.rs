@@ -2,7 +2,7 @@
 //! Paths/connection strings must come from the server configuration, never a request.
 //! All vector output uses WGS84 longitude/latitude; raster tile bounds use EPSG:3857.
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use geojson::GeoJson;
 use std::{
     ffi::{OsStr, OsString},

@@ -26,7 +26,7 @@ docker compose -f compose.yml -f compose.gpu.yml up --build
 ## Реализовано
 
 - XYZ PNG 256×256, EPSG:3857, z0–22, координаты XYZ от верхнего левого угла.
-- GeoJSON (RFC 7946): точки, линии, полигоны с отверстиями, multi-геометрии и коллекции. CPU подготавливает геометрию, пространственный R-tree отбирает пересекающиеся объекты; wgpu рисует индексированную по пространству геометрию на offscreen текстуре с 4x MSAA. CPU растеризатор выполняет тот же набор треугольников, четыре субпиксельных сэмпла и прозрачное наложение.
+- GeoJSON (RFC 7946): точки, линии, полигоны с отверстиями, multi-геометрии и коллекции. CPU подготавливает геометрию, пространственный R-tree отбирает пересекающиеся объекты; wgpu рисует пространственно отобранную геометрию на offscreen текстуре с 4x MSAA. CPU растеризатор выполняет тот же набор треугольников, четыре субпиксельных сэмпла и прозрачное наложение.
 - Vulkan/OpenGL backend выбирается настройкой wgpu; RGB+alpha PNG с корректным straight alpha.
 - Локальные векторные форматы GDAL/OGR, например GPKG/SHP, перепроецируются в WGS84; PostGIS пространственный запрос по bbox с ограничением размера, источник задаётся в конфиге. PostGIS NoTLS только внутри доверенной закрытой сети; логин/пароль в переменной среды.
 - Растры GeoTIFF/COG и поддерживаемые GDAL форматы, GDAL warp в EPSG:3857, PNG; hillshade из DEM. Это GDAL CPU обработка, не GPU raster warp.
@@ -65,6 +65,9 @@ curl 'http://localhost:8080/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPS
 - Физический Vulkan GPU, NVIDIA, реальная PostGIS production БД, Docker runtime необходимо отдельно проверять на целевом хосте. См. CI.
 
 ## Проверки
+
+Локально проверено: Rust compile/build; 13 реальных тестов + 1 условный тест PostGIS без настроенной БД; native wgpu Vulkan и OpenGL (Mesa llvmpipe 25.0.7, программный GPU, не физический) повторная отрисовка/очистка/отверстия/прозрачность; HTTP XYZ/стили/WMS и веб-страница. Docker build/run подтверждён в [CI #1](https://github.com/uia-zyx/map-tile-render-gpu/actions/runs/51405868328) (CPU контейнер, /healthz, /layers и /). Для PostGIS integration используйте отдельную тестовую БД и MAP_TILE_TEST_POSTGIS_DSN (без секретов в репозитории).
+
 
 ```sh
 cargo test --locked
