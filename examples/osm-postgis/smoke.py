@@ -8,6 +8,9 @@ def request(url,data=None):
 health=json.loads(request('/healthz'));assert 'OpenStreetMap' in health['attribution'] and 'Copernicus' in health['attribution']
 layers={x['id']:x for x in json.loads(request('/layers'))}
 assert layers['contours']['feature_count']==127 and layers['heights']['feature_count']==63
+assert layers['coastline']['feature_count']==23 and layers['index-contours']['feature_count']==22
+assert layers['paths']['min_zoom']==16 and layers['poi']['min_zoom']==17
+assert layers['major-roads']['kind']=='postgis' and layers['secondary-roads']['kind']=='postgis'
 assert layers['buildings']['kind']=='postgis' and layers['buildings']['source_id']=='monaco'
 z=15;n=2**z;lon,lat=7.4245,43.7384
 x=int((lon+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)

@@ -12,7 +12,8 @@ This is real public civil geographic data for Monaco, not synthetic features.
   https://www.openstreetmap.org/copyright and
   https://opendatacommons.org/licenses/odbl/1-0/
 - Redistribution of the source extract and the transformed OSM database:
-  ODbL 1.0. The importer transforms coordinate geometry and extracts a small subset
+  ODbL 1.0. `monaco-coastline.geojson` is 23 actual coastline line features
+  from that same pinned PBF, with only cartographic attributes. The importer transforms coordinate geometry and extracts a small subset
   of public cartographic tags; no separate private dataset is combined into OSM.
   Geofabrik's public extract omits contributor usernames, user IDs and changeset IDs.
 
@@ -32,6 +33,8 @@ This is real public civil geographic data for Monaco, not synthetic features.
   not officially surveyed bare-earth or benchmark elevations.
   Derived local relief is GDAL color-relief, 20m positive contour lines and
   63 labelled maximum samples from 24×24 native pixel windows.
+  `monaco-index-contours.geojson` is the 22-feature 100 m subset of those
+  20 m contours (no interpolated or independently measured data).
 - License: https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Data/DEM/resources/license/License-COPDEM-30.pdf
 - Source and modified data notice and liability disclaimer in ATTRIBUTION.txt.
   The source provider, EU and ESA do not endorse this software or example.

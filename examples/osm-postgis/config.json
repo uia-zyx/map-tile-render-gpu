@@ -57,9 +57,78 @@
                 "kind": "layer",
                 "layer_id": "green",
                 "filter": {
-                  "op": "eq",
-                  "column": "kind",
-                  "value": "green"
+                  "op": "and",
+                  "children": [
+                    {
+                      "op": "eq",
+                      "column": "kind",
+                      "value": "green"
+                    },
+                    {
+                      "op": "and",
+                      "children": [
+                        {
+                          "op": "ne",
+                          "column": "category",
+                          "value": "forest"
+                        },
+                        {
+                          "op": "ne",
+                          "column": "category",
+                          "value": "wood"
+                        },
+                        {
+                          "op": "ne",
+                          "column": "category",
+                          "value": "scrub"
+                        },
+                        {
+                          "op": "ne",
+                          "column": "category",
+                          "value": "heath"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "kind": "layer",
+                "layer_id": "forest",
+                "filter": {
+                  "op": "and",
+                  "children": [
+                    {
+                      "op": "eq",
+                      "column": "kind",
+                      "value": "green"
+                    },
+                    {
+                      "op": "or",
+                      "children": [
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "forest"
+                        },
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "wood"
+                        },
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "scrub"
+                        },
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "heath"
+                        }
+                      ]
+                    }
+                  ]
                 }
               },
               {
@@ -97,57 +166,110 @@
                 "kind": "layer",
                 "layer_id": "minor-roads",
                 "filter": {
-                  "op": "and",
+                  "op": "or",
                   "children": [
                     {
-                      "op": "ne",
+                      "op": "eq",
                       "column": "category",
-                      "value": "motorway"
+                      "value": "residential"
                     },
                     {
-                      "op": "ne",
+                      "op": "eq",
                       "column": "category",
-                      "value": "trunk"
+                      "value": "service"
                     },
                     {
-                      "op": "ne",
+                      "op": "eq",
                       "column": "category",
-                      "value": "primary"
+                      "value": "unclassified"
                     },
                     {
-                      "op": "ne",
+                      "op": "eq",
+                      "column": "category",
+                      "value": "living_street"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "raceway"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "construction"
+                    }
+                  ]
+                }
+              },
+              {
+                "kind": "layer",
+                "layer_id": "paths",
+                "filter": {
+                  "op": "or",
+                  "children": [
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "footway"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "steps"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "pedestrian"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "path"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "cycleway"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "track"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "corridor"
+                    }
+                  ]
+                }
+              },
+              {
+                "kind": "layer",
+                "layer_id": "secondary-roads",
+                "filter": {
+                  "op": "or",
+                  "children": [
+                    {
+                      "op": "eq",
                       "column": "category",
                       "value": "secondary"
                     },
                     {
-                      "op": "ne",
+                      "op": "eq",
                       "column": "category",
                       "value": "tertiary"
                     },
                     {
-                      "op": "ne",
-                      "column": "category",
-                      "value": "motorway_link"
-                    },
-                    {
-                      "op": "ne",
-                      "column": "category",
-                      "value": "primary_link"
-                    },
-                    {
-                      "op": "ne",
+                      "op": "eq",
                       "column": "category",
                       "value": "secondary_link"
                     },
                     {
-                      "op": "ne",
+                      "op": "eq",
                       "column": "category",
                       "value": "tertiary_link"
-                    },
-                    {
-                      "op": "ne",
-                      "column": "category",
-                      "value": "trunk_link"
                     }
                   ]
                 }
@@ -176,37 +298,17 @@
                     {
                       "op": "eq",
                       "column": "category",
-                      "value": "secondary"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "tertiary"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
                       "value": "motorway_link"
                     },
                     {
                       "op": "eq",
                       "column": "category",
-                      "value": "primary_link"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "secondary_link"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "tertiary_link"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
                       "value": "trunk_link"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "primary_link"
                     }
                   ]
                 }
@@ -258,9 +360,109 @@
               "op": "and",
               "children": [
                 {
-                  "op": "ne",
-                  "column": "kind",
-                  "value": "place"
+                  "op": "or",
+                  "children": [
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "hospital"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "school"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "university"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "library"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "museum"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "theatre"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "townhall"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "viewpoint"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "attraction"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "memorial"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "monument"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "castle"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "church"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "place_of_worship"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "fountain"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "aquarium"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "zoo"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "gallery"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "hotel"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "police"
+                    }
+                  ]
                 },
                 {
                   "op": "ne",
@@ -280,7 +482,7 @@
       "title": "Цветной рельеф · Copernicus DSM",
       "kind": "raster",
       "path": "data/monaco-relief.tif",
-      "opacity": 0.96,
+      "opacity": 1,
       "visible": true
     },
     {
@@ -288,7 +490,7 @@
       "title": "Отмывка · Copernicus DSM",
       "kind": "hillshade",
       "path": "data/monaco-dem.tif",
-      "opacity": 0.22,
+      "opacity": 0.16,
       "visible": true
     },
     {
@@ -297,18 +499,18 @@
       "kind": "postgis",
       "style": {
         "fill": [
-          0.93,
-          0.89,
-          0.76,
-          0.45
+          0.94,
+          0.91,
+          0.84,
+          0.42
         ],
         "stroke": [
-          0.55,
-          0.47,
-          0.35,
-          0.3
+          0.75,
+          0.71,
+          0.6,
+          0.25
         ],
-        "width": 0.6,
+        "width": 0.4,
         "point": [
           0.38,
           0.22,
@@ -321,22 +523,50 @@
     },
     {
       "id": "green",
-      "title": "Зелёные зоны · OSM",
+      "title": "Парки, сады и луга",
       "kind": "postgis",
       "style": {
         "fill": [
-          0.65,
-          0.78,
-          0.46,
-          0.9
+          0.75,
+          0.85,
+          0.58,
+          0.82
         ],
         "stroke": [
-          0.35,
-          0.49,
-          0.25,
-          0.9
+          0.48,
+          0.61,
+          0.36,
+          0.78
         ],
-        "width": 0.8,
+        "width": 0.65,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true
+      }
+    },
+    {
+      "id": "forest",
+      "title": "Лес и кустарник",
+      "kind": "postgis",
+      "style": {
+        "fill": [
+          0.61,
+          0.76,
+          0.44,
+          0.74
+        ],
+        "stroke": [
+          0.32,
+          0.48,
+          0.26,
+          0.7
+        ],
+        "width": 0.7,
         "point": [
           0.38,
           0.22,
@@ -348,12 +578,12 @@
         "hatch": {
           "color": [
             0.23,
-            0.42,
-            0.2,
-            0.38
+            0.41,
+            0.19,
+            0.3
           ],
-          "spacing": 11,
-          "width": 0.8,
+          "spacing": 12,
+          "width": 0.65,
           "angle": 45
         }
       }
@@ -364,18 +594,18 @@
       "kind": "postgis",
       "style": {
         "fill": [
-          0.55,
-          0.75,
-          0.83,
-          0.94
+          0.61,
+          0.81,
+          0.9,
+          0.95
         ],
         "stroke": [
-          0.2,
-          0.5,
-          0.66,
+          0.26,
+          0.55,
+          0.72,
           1
         ],
-        "width": 1,
+        "width": 0.9,
         "point": [
           0.38,
           0.22,
@@ -387,11 +617,9 @@
       }
     },
     {
-      "id": "contours",
-      "title": "Горизонтали 20 м · DSM",
+      "id": "coastline",
+      "title": "Береговая линия OSM",
       "kind": "geojson",
-      "path": "data/monaco-contours.geojson",
-      "min_zoom": 12,
       "style": {
         "fill": [
           0,
@@ -400,12 +628,74 @@
           0
         ],
         "stroke": [
-          0.49,
-          0.33,
-          0.2,
-          0.8
+          0.27,
+          0.52,
+          0.67,
+          1
         ],
-        "width": 0.85,
+        "width": 1.15,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true
+      },
+      "path": "data/monaco-coastline.geojson",
+      "min_zoom": 10
+    },
+    {
+      "id": "contours",
+      "title": "Горизонтали · 20 м",
+      "kind": "geojson",
+      "path": "data/monaco-contours.geojson",
+      "min_zoom": 14,
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0.54,
+          0.38,
+          0.24,
+          0.55
+        ],
+        "width": 0.55,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true
+      }
+    },
+    {
+      "id": "index-contours",
+      "title": "Утолщённые горизонтали · 100 м",
+      "kind": "geojson",
+      "path": "data/monaco-index-contours.geojson",
+      "min_zoom": 11,
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0.47,
+          0.31,
+          0.18,
+          0.77
+        ],
+        "width": 1.05,
         "point": [
           0.38,
           0.22,
@@ -416,11 +706,11 @@
         "generalize": true,
         "label": {
           "field": "ELEV",
-          "size": 11,
+          "size": 10,
           "suffix": " м",
           "placement": "line",
-          "min_zoom": 15,
-          "repeat_distance": 360,
+          "min_zoom": 14,
+          "repeat_distance": 420,
           "color": [
             0.37,
             0.25,
@@ -428,10 +718,10 @@
             1
           ],
           "halo": [
+            0.99,
             0.96,
-            0.94,
-            0.87,
-            0.8
+            0.89,
+            0.76
           ]
         }
       }
@@ -442,18 +732,18 @@
       "kind": "postgis",
       "style": {
         "fill": [
-          0.73,
-          0.65,
-          0.56,
-          0.94
+          0.7,
+          0.6,
+          0.53,
+          0.91
         ],
         "stroke": [
-          0.38,
+          0.37,
           0.29,
-          0.22,
-          1
+          0.26,
+          0.93
         ],
-        "width": 0.6,
+        "width": 0.5,
         "point": [
           0.38,
           0.22,
@@ -462,11 +752,12 @@
         ],
         "radius": 3,
         "generalize": true
-      }
+      },
+      "min_zoom": 12
     },
     {
       "id": "minor-roads",
-      "title": "Улицы и местные дороги · OSM",
+      "title": "Жилые улицы и проезды",
       "kind": "postgis",
       "style": {
         "fill": [
@@ -476,12 +767,12 @@
           0
         ],
         "stroke": [
+          0.99,
           0.98,
-          0.93,
-          0.8,
+          0.92,
           1
         ],
-        "width": 1.35,
+        "width": 1.25,
         "point": [
           0.38,
           0.22,
@@ -492,19 +783,52 @@
         "generalize": true,
         "casing": {
           "color": [
-            0.48,
-            0.35,
-            0.2,
-            0.94
+            0.43,
+            0.37,
+            0.31,
+            0.8
           ],
-          "width": 2.5
+          "width": 2.2
         }
       },
-      "min_zoom": 13
+      "min_zoom": 14
     },
     {
-      "id": "major-roads",
-      "title": "Основные дороги · OSM",
+      "id": "paths",
+      "title": "Пешеходные дорожки и лестницы",
+      "kind": "postgis",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0.48,
+          0.41,
+          0.34,
+          0.86
+        ],
+        "width": 0.72,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true,
+        "dash": [
+          3,
+          2
+        ]
+      },
+      "min_zoom": 16
+    },
+    {
+      "id": "secondary-roads",
+      "title": "Второстепенные магистрали",
       "kind": "postgis",
       "style": {
         "fill": [
@@ -515,11 +839,11 @@
         ],
         "stroke": [
           1,
-          0.83,
-          0.43,
+          0.94,
+          0.76,
           1
         ],
-        "width": 2.65,
+        "width": 2.1,
         "point": [
           0.38,
           0.22,
@@ -530,9 +854,66 @@
         "generalize": true,
         "casing": {
           "color": [
-            0.55,
-            0.32,
-            0.13,
+            0.53,
+            0.39,
+            0.25,
+            0.95
+          ],
+          "width": 3.7
+        },
+        "label": {
+          "field": "name",
+          "size": 11,
+          "placement": "line",
+          "min_zoom": 17,
+          "color": [
+            0.36,
+            0.26,
+            0.17,
+            1
+          ],
+          "halo": [
+            1,
+            0.98,
+            0.9,
+            0.9
+          ],
+          "repeat_distance": 380
+        }
+      },
+      "min_zoom": 12
+    },
+    {
+      "id": "major-roads",
+      "title": "Основные магистрали",
+      "kind": "postgis",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          1,
+          0.81,
+          0.43,
+          1
+        ],
+        "width": 2.8,
+        "point": [
+          0.38,
+          0.22,
+          0.14,
+          1
+        ],
+        "radius": 3,
+        "generalize": true,
+        "casing": {
+          "color": [
+            0.58,
+            0.35,
+            0.17,
             1
           ],
           "width": 4.7
@@ -543,20 +924,21 @@
           "placement": "line",
           "min_zoom": 16,
           "color": [
-            0.36,
-            0.24,
+            0.34,
+            0.23,
             0.14,
             1
           ],
           "halo": [
             1,
-            0.97,
+            0.96,
             0.86,
-            0.88
+            0.92
           ],
-          "repeat_distance": 320
+          "repeat_distance": 380
         }
-      }
+      },
+      "min_zoom": 10
     },
     {
       "id": "railways",
@@ -575,7 +957,7 @@
           0.3,
           1
         ],
-        "width": 1.2,
+        "width": 1.05,
         "point": [
           0.38,
           0.22,
@@ -597,7 +979,8 @@
           ],
           "width": 2.6
         }
-      }
+      },
+      "min_zoom": 12
     },
     {
       "id": "streams",
@@ -611,12 +994,12 @@
           0
         ],
         "stroke": [
-          0.24,
-          0.52,
-          0.71,
+          0.25,
+          0.56,
+          0.74,
           1
         ],
-        "width": 1.4,
+        "width": 1.1,
         "point": [
           0.38,
           0.22,
@@ -632,7 +1015,7 @@
       "title": "Отметки высот · выборка DSM",
       "kind": "geojson",
       "path": "data/monaco-elevation-points.geojson",
-      "min_zoom": 13,
+      "min_zoom": 15,
       "style": {
         "fill": [
           0,
@@ -653,7 +1036,7 @@
           0.15,
           1
         ],
-        "radius": 2.2,
+        "radius": 1.7,
         "generalize": true,
         "symbol": {
           "shape": "triangle",
@@ -664,7 +1047,7 @@
           "size": 11,
           "suffix": " м",
           "placement": "point",
-          "min_zoom": 14,
+          "min_zoom": 16,
           "color": [
             0.42,
             0.25,
@@ -704,7 +1087,7 @@
           0.15,
           1
         ],
-        "radius": 4,
+        "radius": 3.0,
         "generalize": true,
         "symbol": {
           "shape": "diamond",
@@ -712,7 +1095,7 @@
         },
         "label": {
           "field": "name",
-          "size": 15,
+          "size": 13,
           "placement": "point",
           "color": [
             0.22,
@@ -732,7 +1115,7 @@
     },
     {
       "id": "poi",
-      "title": "Подписанные объекты · OSM",
+      "title": "Знаковые гражданские объекты",
       "kind": "postgis",
       "style": {
         "fill": [
@@ -754,7 +1137,7 @@
           0.17,
           0.9
         ],
-        "radius": 3,
+        "radius": 2.8,
         "generalize": true,
         "symbol": {
           "shape": "square",
@@ -764,7 +1147,7 @@
           "field": "name",
           "size": 11,
           "placement": "point",
-          "min_zoom": 17,
+          "min_zoom": 18,
           "color": [
             0.27,
             0.2,
@@ -779,7 +1162,7 @@
           ]
         }
       },
-      "min_zoom": 16
+      "min_zoom": 17
     }
   ]
 }
