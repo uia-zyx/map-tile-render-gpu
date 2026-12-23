@@ -21,9 +21,9 @@ polygon layer, open the pattern editor and draw circles, rectangles, lines or
 freehand paths with the pointer. Or import SVG/PNG/JPEG. Save/check the file,
 review the normalized PNG, then choose the symbol, adjust the size, interval,
 angle and opacity, and **Apply** the draft style. The normal XYZ style query
-and styled XYZ export use its short asset id. WMS uses the configured default
-style (write that same `pattern` to the operator's layer configuration), not
-an arbitrary UI override sent to the WMS protocol.
+and styled XYZ export use its short asset id. WMS uses the saved active
+project style (or the operator configuration in legacy mode), not an
+arbitrary unsaved UI style override sent to the WMS protocol.
 
 `POST /patterns` takes a raw image body with Content-Type `image/svg+xml`,
 `image/png`, or `image/jpeg`. It returns `{asset_id,width,height}`. `GET
@@ -42,12 +42,17 @@ folder. Main Compose enables a dedicated hidden demo folder under the
 persistent host `projects` mount. Store cap: 128 immutable normalized PNG
 files, one concurrent upload; duplicate normalized symbols share an id.
 Storage path is server-selected, content-addressed, atomic, and refuses
-symlink asset files. Each future live project must instantiate `PatternStore`
-with its own distinct validated root and nest the router under that project's
-API prefix; no cross-project cache. **Current endpoints are the legacy demo
-scope only**, not a claim that project activation/isolation HTTP routers are
-already implemented. As with other unauthenticated editor endpoints, serve
-on loopback or trusted authorized networks; use authentication if exposed.
+symlink asset files. Each active project instantiates a separate scoped
+`PatternStore`; use `POST /api/projects/{slug}/patterns` and
+`GET /api/projects/{slug}/patterns/{asset_id}`. An asset is available only when its ID exists in the selected project’s
+own store; an upload into another project or the global demo grants no access. Assets may also
+be used in the point-image symbolizer. The four compatible Monaco presets
+install an original library of 56 normalized symbols; `GET
+/api/projects/{slug}/builtin-symbols` lists the installed built-ins for that
+project. No cross-project cache or paths. The old `/patterns` routes remain
+the independent legacy demo scope. This is not access control between
+untrusted tenants: serve on loopback or trusted authorized networks and use
+authentication if exposed.
 
 ## Renderer
 
@@ -62,7 +67,7 @@ interleaving of overlapping mixed polygon/line features follows the explicit
 layer order (union fill below lines) rather than per-feature overdraw.
 Same `App::tile` path serves XYZ, configured WMS and archive tiles.
 
-Next: texture atlas + sampled wgpu fill pipeline, style asset browser and
+Next: texture atlas + sampled wgpu fill pipeline, richer style asset browser and
 editing existing source vectors, preserve designer SVG as sanitized typed
 geometry for repeated editing, support additional safe SVG primitives,
 project-level export/import and administrative quota cleanup. The present
