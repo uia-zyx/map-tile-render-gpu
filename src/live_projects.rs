@@ -18,6 +18,7 @@ struct Projects {
     base: Shared,
     store: ProjectStore,
     snapshots: AsyncMutex<LruCache<String, Shared>>,
+    cache_budget: Arc<CacheBudget>,
 }
 fn slug(k: &str) -> ApiResult<()> {
     if k.is_empty()
@@ -127,7 +128,13 @@ fn local_scene(store: &ProjectStore, k: &str, path: &str, budget: &mut u64) -> R
     let geo = data.parse::<geojson::GeoJson>()?;
     Ok(Arc::new(Scene::new(geo)?))
 }
-fn build(base: &Shared, store: &ProjectStore, k: &str, draft: &ProjectDraft) -> Result<Shared> {
+fn build(
+    base: &Shared,
+    store: &ProjectStore,
+    k: &str,
+    draft: &ProjectDraft,
+    cache_budget: Arc<CacheBudget>,
+) -> Result<Shared> {
     draft.validate()?;
     let mut src = HashMap::new();
     let mut budget = ASSET_MAX;
@@ -333,7 +340,11 @@ fn build(base: &Shared, store: &ProjectStore, k: &str, draft: &ProjectDraft) -> 
         export_permits: base.export_permits.clone(),
         ai: base.ai.clone(),
         patterns,
-        cache: Mutex::new(LruCache::new(NonZeroUsize::new(64).unwrap())),
+        cache: Mutex::new(TilePngCache::new(
+            tile_cache::PROJECT_ENTRIES,
+            tile_cache::PROJECT_BYTES,
+            cache_budget,
+        )),
     }))
 }
 impl Projects {
@@ -349,9 +360,10 @@ impl Projects {
         let base = self.base.clone();
         let store = self.store.clone();
         let k = key.to_owned();
+        let cache_budget = self.cache_budget.clone();
         let app = tokio::task::spawn_blocking(move || {
             let draft = store.read_active(&k).map_err(fail)?.ok_or_else(unknown)?;
-            build(&base, &store, &k, &draft).map_err(fail)
+            build(&base, &store, &k, &draft, cache_budget).map_err(fail)
         })
         .await
         .map_err(|e| fail(e.into()))??;
@@ -374,27 +386,28 @@ impl Projects {
         let base = self.base.clone();
         let store = self.store.clone();
         let k = key.to_owned();
+        let cache_budget = self.cache_budget.clone();
         let (app,value)=tokio::task::spawn_blocking(move|| -> ApiResult<(Shared,Value)> {
             let existing=store.read_active(&k).map_err(fail)?.is_some();
             if create&&existing{return Err(ApiError(StatusCode::CONFLICT,"project already exists".into()))}
             if !create&&!existing{return Err(unknown())}
             // Validate and build before any persistent mutation. Errors are
             // sanitized; filesystem/DB secrets must not reach HTTP clients.
-            let mut app=build(&base,&store,&k,&draft).map_err(|e|{
+            let mut app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(|e|{
                 tracing::warn!(error=%e,"project activation invalid");
                 bad("invalid active project: check configured aliases, local GeoJSON, project symbol assets, filters and zoom limits")
             })?;
             if create && !app.patterns.enabled() {
                 let root=store.prepare_pattern_root(&k).map_err(fail)?;
                 PatternStore::at(&root).map_err(fail)?;
-                app=build(&base,&store,&k,&draft).map_err(fail)?;
+                app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(fail)?;
             }
             if let Some(preset)=preset {
                 // The primitive draft was validated before creating the store.
                 // Only trusted packaged bytes can now enter this local scope.
                 builtin::install(&app.patterns).map_err(fail)?;
                 builtin::apply_draft(preset,&mut draft,&base).map_err(fail)?;
-                app=build(&base,&store,&k,&draft).map_err(fail)?;
+                app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(fail)?;
             }
             store.write_active(&k,&draft).map_err(fail)?;
             Ok((app,json!({"id":k,"active":draft,"applied":true})))
@@ -599,6 +612,7 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         store,
         base,
         snapshots: AsyncMutex::new(LruCache::new(NonZeroUsize::new(RESIDENT).unwrap())),
+        cache_budget: CacheBudget::new(tile_cache::ALL_PROJECT_BYTES),
     });
     Router::new()
         .route("/api/projects", get(list))

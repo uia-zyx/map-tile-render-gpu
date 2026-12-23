@@ -1,0 +1,205 @@
+//! Bounded PNG cache. The entry and byte caps are both enforced. All project
+//! snapshots share one budget, including evicted snapshots serving in-flight
+//! requests. Cache accounting uses Vec allocation capacity (conservatively
+//! counting aliased buffers per entry), not bytes owned by active responses/rendering.
+use lru::LruCache;
+use map_tile_render_gpu::tile::Tile;
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+pub(super) const MIB: usize = 1024 * 1024;
+pub(super) const PROJECT_ENTRIES: usize = 128;
+pub(super) const PROJECT_BYTES: usize = 16 * MIB;
+pub(super) const ALL_PROJECT_BYTES: usize = 64 * MIB;
+const TTL: Duration = Duration::from_secs(30);
+type Key = (usize, Tile, bool);
+
+pub(super) struct CacheBudget {
+    used: AtomicUsize,
+    limit: usize,
+}
+impl CacheBudget {
+    pub(super) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicUsize::new(0),
+            limit,
+        })
+    }
+    fn reserve(&self, n: usize) -> bool {
+        self.used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(n).filter(|sum| *sum <= self.limit)
+            })
+            .is_ok()
+    }
+    fn release(&self, n: usize) {
+        let old = self.used.fetch_sub(n, Ordering::Relaxed);
+        debug_assert!(old >= n);
+    }
+}
+
+pub(super) struct TilePngCache {
+    entries: LruCache<Key, (Instant, Arc<Vec<u8>>)>,
+    bytes: usize,
+    max_bytes: usize,
+    global: Arc<CacheBudget>,
+}
+impl TilePngCache {
+    pub(super) fn new(entries: usize, max_bytes: usize, global: Arc<CacheBudget>) -> Self {
+        Self {
+            entries: LruCache::new(NonZeroUsize::new(entries).expect("positive cache slots")),
+            bytes: 0,
+            max_bytes,
+            global,
+        }
+    }
+    fn remove_bytes(&mut self, n: usize) {
+        self.bytes -= n;
+        self.global.release(n);
+    }
+    fn evict_lru(&mut self) -> bool {
+        if let Some((_, (_, data))) = self.entries.pop_lru() {
+            self.remove_bytes(data.capacity());
+            true
+        } else {
+            false
+        }
+    }
+    pub(super) fn get_fresh(&mut self, key: &Key) -> Option<Arc<Vec<u8>>> {
+        let (at, data) = self.entries.get(key)?;
+        if at.elapsed() < TTL {
+            return Some(data.clone());
+        }
+        let (_, expired) = self.entries.pop(key).expect("entry exists");
+        self.remove_bytes(expired.capacity());
+        None
+    }
+    pub(super) fn put(&mut self, key: Key, data: Arc<Vec<u8>>) {
+        if let Some((_, old)) = self.entries.pop(&key) {
+            self.remove_bytes(old.capacity());
+        }
+        let n = data.capacity();
+        if n > self.max_bytes || n > self.global.limit {
+            return;
+        }
+        while self.entries.len() >= self.entries.cap().get() || self.bytes > self.max_bytes - n {
+            if !self.evict_lru() {
+                return;
+            }
+        }
+        // Never evict a different project's data to admit this entry. Under
+        // global pressure, release only our oldest entries, or skip caching.
+        while !self.global.reserve(n) {
+            if !self.evict_lru() {
+                return;
+            }
+        }
+        self.bytes += n;
+        let evicted = self.entries.put(key, (Instant::now(), data));
+        debug_assert!(evicted.is_none());
+    }
+}
+impl Drop for TilePngCache {
+    fn drop(&mut self) {
+        self.global.release(self.bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn k(id: usize) -> Key {
+        (id, Tile::new(4, 0, 0).unwrap(), false)
+    }
+    fn data(n: usize) -> Arc<Vec<u8>> {
+        Arc::new(vec![1; n])
+    }
+
+    #[test]
+    fn full_wms_budget_fits_and_eviction_is_lru() {
+        let global = CacheBudget::new(ALL_PROJECT_BYTES);
+        let mut c = TilePngCache::new(PROJECT_ENTRIES, PROJECT_BYTES, global.clone());
+        for i in 0..128 {
+            c.put(k(i), data(1024));
+        }
+        for i in 0..128 {
+            assert!(c.get_fresh(&k(i)).is_some());
+        }
+        c.get_fresh(&k(0));
+        c.put(k(128), data(1024));
+        assert!(c.get_fresh(&k(0)).is_some());
+        assert!(c.get_fresh(&k(1)).is_none());
+        assert_eq!(global.used.load(Ordering::Relaxed), 128 * 1024);
+    }
+
+    #[test]
+    fn byte_limit_replace_expire_and_drop() {
+        let global = CacheBudget::new(10);
+        let mut c = TilePngCache::new(8, 8, global.clone());
+        c.put(k(0), data(5));
+        c.put(k(0), data(3));
+        assert_eq!(c.bytes, 3);
+        c.put(k(1), data(6));
+        assert!(c.get_fresh(&k(0)).is_none());
+        assert_eq!(c.bytes, 6);
+        c.put(k(2), data(9));
+        assert!(c.get_fresh(&k(2)).is_none());
+        // Actual allocation, not only the compressed logical length, counts.
+        let mut oversized = Vec::with_capacity(9);
+        oversized.push(1);
+        c.put(k(2), Arc::new(oversized));
+        assert!(c.get_fresh(&k(2)).is_none());
+        assert_eq!(global.used.load(Ordering::Relaxed), 6);
+        c.entries.get_mut(&k(1)).unwrap().0 = Instant::now() - TTL;
+        assert!(c.get_fresh(&k(1)).is_none());
+        assert_eq!(global.used.load(Ordering::Relaxed), 0);
+        c.put(k(3), data(8));
+        drop(c);
+        assert_eq!(global.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn concurrent_project_snapshots_cannot_exceed_the_global_budget() {
+        let global = CacheBudget::new(16 * 1024);
+        std::thread::scope(|scope| {
+            for project in 0..8 {
+                let global = global.clone();
+                scope.spawn(move || {
+                    let mut c = TilePngCache::new(128, 4096, global.clone());
+                    for id in 0..512 {
+                        c.put(k(id % 129), Arc::new(vec![project; 64 + id % 128]));
+                        assert!(c.bytes <= 4096);
+                        assert!(global.used.load(Ordering::Relaxed) <= global.limit);
+                        if let Some(data) = c.get_fresh(&k(id % 129)) {
+                            assert!(data.iter().all(|v| *v == project));
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(global.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn shared_budget_counts_overlapping_snapshots_without_cross_scope_eviction() {
+        let global = CacheBudget::new(12);
+        let mut a = TilePngCache::new(128, 8, global.clone());
+        let mut b = TilePngCache::new(128, 8, global.clone());
+        a.put(k(0), data(8));
+        b.put(k(0), data(4));
+        b.put(k(1), data(8));
+        assert!(b.get_fresh(&k(1)).is_none());
+        assert_eq!(a.get_fresh(&k(0)).unwrap().len(), 8);
+        assert_eq!(global.used.load(Ordering::Relaxed), 8);
+        drop(a);
+        b.put(k(1), data(8));
+        assert!(b.get_fresh(&k(1)).is_some());
+        assert_eq!(global.used.load(Ordering::Relaxed), 8);
+    }
+}

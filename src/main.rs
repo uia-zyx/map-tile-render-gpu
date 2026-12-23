@@ -7,6 +7,7 @@ mod live_projects;
 mod pdf_reference;
 mod request_guard;
 mod terrain;
+mod tile_cache;
 mod web;
 mod wms;
 use anyhow::{bail, Context, Result};
@@ -36,8 +37,8 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
-    time::{Duration, Instant},
 };
+use tile_cache::{CacheBudget, TilePngCache};
 use tokio::sync::Semaphore;
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,7 +129,7 @@ struct App {
     ai: ai::AiService,
     patterns: PatternStore,
     export_permits: Arc<Semaphore>,
-    cache: Mutex<LruCache<(usize, Tile, bool), (Instant, Arc<Vec<u8>>)>>,
+    cache: Mutex<TilePngCache>,
 }
 type Shared = Arc<App>;
 type ApiResult<T> = std::result::Result<T, ApiError>;
@@ -331,7 +332,11 @@ impl App {
             ai: ai::AiService::from_env(),
             patterns,
             export_permits: Arc::new(Semaphore::new(1)),
-            cache: Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())),
+            cache: Mutex::new(TilePngCache::new(
+                256,
+                64 * tile_cache::MIB,
+                CacheBudget::new(64 * tile_cache::MIB),
+            )),
         })
     }
     async fn tile(
@@ -365,10 +370,8 @@ impl App {
         let l = &self.layers[id];
         let key = (id, tile, gpu);
         if style.is_none() {
-            if let Some((at, data)) = self.cache.lock().unwrap().get(&key) {
-                if at.elapsed() < Duration::from_secs(30) {
-                    return Ok(data.clone());
-                }
+            if let Some(data) = self.cache.lock().unwrap().get_fresh(&key) {
+                return Ok(data);
             }
         }
         let busy = || {
@@ -534,7 +537,7 @@ impl App {
             self.cache
                 .lock()
                 .unwrap()
-                .put(key, (Instant::now(), data.clone()));
+                .put(key, data.clone());
         }
         Ok(data)
     }
