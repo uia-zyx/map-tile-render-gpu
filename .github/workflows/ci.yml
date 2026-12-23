@@ -50,6 +50,9 @@ jobs:
           trap 'kill $!' EXIT
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
           /usr/bin/python3 tests/http_smoke.py http://localhost:8080
+          /usr/bin/python3 tests/xyz_export_smoke.py http://localhost:8080
+          /usr/bin/python3 tests/xyz_export_partial_smoke.py target/debug/map-tile-render-gpu
+          curl -fsS localhost:8080/docs | grep -q "Документация движка"
   docker:
     runs-on: ubuntu-latest
     steps:

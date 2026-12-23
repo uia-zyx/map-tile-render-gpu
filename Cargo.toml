@@ -11,6 +11,8 @@ ai-provider = ["dep:reqwest"]
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+crc32fast = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 bytemuck = { version = "1", features = ["derive"] }
 earcutr = "0.5"
 geojson = { version = "0.24", default-features = false }

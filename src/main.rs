@@ -1,4 +1,5 @@
 mod ai;
+mod export;
 mod wms;
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -101,6 +102,7 @@ struct App {
     permits: Arc<Semaphore>,
     wms_permits: Arc<Semaphore>,
     ai: ai::AiService,
+    export_permits: Arc<Semaphore>,
     cache: Mutex<LruCache<(usize, Tile, bool), (Instant, Arc<Vec<u8>>)>>,
 }
 type Shared = Arc<App>;
@@ -239,6 +241,7 @@ impl App {
             permits: Arc::new(Semaphore::new(8)),
             wms_permits: Arc::new(Semaphore::new(2)),
             ai: ai::AiService::from_env(),
+            export_permits: Arc::new(Semaphore::new(1)),
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())),
         })
     }
@@ -349,6 +352,9 @@ impl App {
 async fn home() -> Html<&'static str> {
     Html(include_str!("../web/index.html"))
 }
+async fn docs() -> Html<&'static str> {
+    Html(include_str!("../web/docs.html"))
+}
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
         serde_json::json!({"status":"ok","backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view}),
@@ -414,6 +420,7 @@ async fn main() -> Result<()> {
     tracing::info!(backend=%app.backend,adapter=?app.adapter,software=app.software,layers=app.layers.len(),"map renderer ready");
     let router = Router::new()
         .route("/", get(home))
+        .route("/docs", get(docs))
         .route("/healthz", get(health))
         .route("/ai/style/status", get(ai::status))
         .route(
@@ -422,6 +429,15 @@ async fn main() -> Result<()> {
         )
         .route("/layers", get(layers))
         .route("/wms", get(wms::wms))
+        .route("/exports/xyz/capabilities", get(export::capabilities))
+        .route(
+            "/exports/xyz",
+            post(export::download_json).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/exports/xyz/download",
+            post(export::download_form).layer(DefaultBodyLimit::max(96 * 1024)),
+        )
         .route("/tiles/{id}/{z}/{x}/{y}", get(tile))
         .with_state(app);
     let addr = std::env::var("MAP_BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());

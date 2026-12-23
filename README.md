@@ -38,6 +38,8 @@ docker compose -f compose.yml -f compose.gpu.yml up --build
 
 ## API
 
+Веб-документация: http://localhost:8080/docs. [Потоковый экспорт XYZ в ZIP](docs/xyz-export.md) поддерживает до 4096 layer×tile с manifest.json и частичными результатами.
+
 ```sh
 curl http://localhost:8080/healthz
 curl http://localhost:8080/layers
