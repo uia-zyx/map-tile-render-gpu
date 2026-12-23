@@ -3,7 +3,8 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src src
 COPY web web
-RUN cargo build --release --locked
+ARG MAP_FEATURES=""
+RUN cargo build --release --locked --features "$MAP_FEATURES"
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri gdal-bin ca-certificates curl && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home renderer
 WORKDIR /app

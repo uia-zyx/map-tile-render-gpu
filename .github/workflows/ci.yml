@@ -10,6 +10,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89.0
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri python3-pil
       - run: cargo test --locked
+      - name: PostGIS read-only integration fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          container="map-postgis-fixture-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          password="$(openssl rand -hex 16)"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          docker run --detach --name "$container" \
+            -p 127.0.0.1:55432:5432 \
+            -e POSTGRES_PASSWORD="$password" -e POSTGRES_DB=map_test \
+            postgis/postgis:16-3.7 >/dev/null
+          for i in {1..60}; do
+            docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d map_test >/dev/null 2>&1 && break
+            sleep 2
+          done
+          docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d map_test >/dev/null
+          docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 -v fixture_password="$password" -U postgres -d map_test <<'SQL'
+          CREATE EXTENSION IF NOT EXISTS postgis;
+          CREATE SCHEMA map_tile_test;
+          CREATE TABLE map_tile_test.places (id text PRIMARY KEY, geom geometry(Point,3857) NOT NULL);
+          INSERT INTO map_tile_test.places VALUES
+            ('A', ST_Transform(ST_SetSRID(ST_MakePoint(37.6,55.7),4326),3857)),
+            ('B', ST_Transform(ST_SetSRID(ST_MakePoint(12.4,41.9),4326),3857));
+          CREATE INDEX places_geom_idx ON map_tile_test.places USING gist (geom);
+          CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
+          GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
+          GRANT SELECT ON map_tile_test.places TO map_reader;
+          SQL
+          MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable" \
+            cargo test --locked sources::tests::postgis_integration_if_configured -- --nocapture
+      - run: 'cargo test --locked --features ai-provider ai::'
+      - run: cargo build --locked --features ai-provider && /usr/bin/python3 tests/ai_http_smoke.py target/debug/map-tile-render-gpu config.json
       - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test render -- --nocapture
       - run: EGL_PLATFORM=surfaceless MAP_TEST_GPU=1 MAP_GPU_BACKEND=gl cargo test --locked --test render -- --nocapture
       - run: cargo build --locked

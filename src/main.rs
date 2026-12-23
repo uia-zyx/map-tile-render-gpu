@@ -1,10 +1,11 @@
+mod ai;
 mod wms;
 use anyhow::{bail, Context, Result};
 use axum::{
-    extract::{Path as AxPath, Query, State},
+    extract::{DefaultBodyLimit, Path as AxPath, Query, State},
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use lru::LruCache;
@@ -99,6 +100,7 @@ struct App {
     software: bool,
     permits: Arc<Semaphore>,
     wms_permits: Arc<Semaphore>,
+    ai: ai::AiService,
     cache: Mutex<LruCache<(usize, Tile, bool), (Instant, Arc<Vec<u8>>)>>,
 }
 type Shared = Arc<App>;
@@ -236,6 +238,7 @@ impl App {
             software,
             permits: Arc::new(Semaphore::new(8)),
             wms_permits: Arc::new(Semaphore::new(2)),
+            ai: ai::AiService::from_env(),
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())),
         })
     }
@@ -412,6 +415,11 @@ async fn main() -> Result<()> {
     let router = Router::new()
         .route("/", get(home))
         .route("/healthz", get(health))
+        .route("/ai/style/status", get(ai::status))
+        .route(
+            "/ai/style/generate",
+            post(ai::generate).layer(DefaultBodyLimit::max(ai::REQUEST_BYTES)),
+        )
         .route("/layers", get(layers))
         .route("/wms", get(wms::wms))
         .route("/tiles/{id}/{z}/{x}/{y}", get(tile))

@@ -6,3 +6,5 @@ target
 **/__pycache__
 
 .local-vulkan
+
+.env.ai

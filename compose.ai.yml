@@ -1,0 +1,19 @@
+# Standalone opt-in deployment. Copy .env.ai.example to ignored .env.ai and
+# configure the provider before running. Only localhost is published by default.
+services:
+  renderer:
+    build:
+      context: .
+      args:
+        MAP_FEATURES: ai-provider
+    ports:
+      - "127.0.0.1:${MAP_PORT:-8080}:8080"
+    env_file:
+      - .env.ai
+    environment:
+      MAP_RENDERER: "${MAP_RENDERER:-auto}"
+      MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
+      MAP_CONFIG: /app/config.json
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
