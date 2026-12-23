@@ -9,10 +9,10 @@ function locate(catalog:Catalog|null,id:string){
  function visit(nodes:CatalogNode[],parents:unknown[]):unknown[]|null{for(const n of nodes){const f=n.filter?[...parents,n.filter]:parents;if(n.kind==='layer'&&n.layer_id===id)return f;if(n.kind==='group'){const hit=visit(n.children,f);if(hit!==null)return hit;}}return null;}
  for(const tree of catalog?.trees??[]){const filters=visit(tree.nodes,[]);if(filters!==null)return {...tree,filters};}return null;
 }
-export function MetadataPanel({catalog,layer}:{catalog:Catalog|null;layer:Layer}){
+export function MetadataPanel({catalog,layer,onGeometry}:{catalog:Catalog|null;layer:Layer;onGeometry?:(g:string)=>void}){
  const ref=useMemo(()=>locate(catalog,layer.id),[catalog,layer.id]),[opened,setOpened]=useState(false),[data,setData]=useState<Meta|null>(null),[error,setError]=useState(''),[column,setColumn]=useState(''),[operator,setOperator]=useState('eq'),[value,setValue]=useState(''),[limit,setLimit]=useState(100),[preview,setPreview]=useState<{sql:string;parameters:unknown[];executed:boolean}|null>(null),[busy,setBusy]=useState(false);
  const path=ref?'/api/catalog/'+encodeURIComponent(ref.source_id)+'/'+encodeURIComponent(ref.table_id):'';
- useEffect(()=>{setData(null);setError('');setPreview(null);setColumn('');if(!path||!opened)return;const ctrl=new AbortController();getJson<Meta>(path,ctrl.signal).then(result=>{setData(result);const c=result.columns.find(v=>v.operators.length);if(c){setColumn(c.name);setOperator(c.operators[0]);}}).catch(e=>{if(!ctrl.signal.aborted)setError(e.message)});return()=>ctrl.abort();},[path,opened]);
+ useEffect(()=>{setData(null);setError('');setPreview(null);setColumn('');if(!path||!opened)return;const ctrl=new AbortController();getJson<Meta>(path,ctrl.signal).then(result=>{setData(result);if(typeof result.geometry_type==="string"&&result.geometry_type.trim())onGeometry?.(result.geometry_type);const c=result.columns.find(v=>v.operators.length);if(c){setColumn(c.name);setOperator(c.operators[0]);}}).catch(e=>{if(!ctrl.signal.aborted)setError(e.message)});return()=>ctrl.abort();},[path,opened]);
  const field=data?.columns.find(c=>c.name===column);
  async function build(){if(!field||busy)return;setBusy(true);setError('');setPreview(null);try{
   const empty=operator==='is_null'||operator==='is_not_null';

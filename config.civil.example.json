@@ -1,0 +1,234 @@
+{
+  "renderer": "auto",
+  "view": {
+    "lon": 37.6,
+    "lat": 55.75,
+    "zoom": 14
+  },
+  "layers": [
+    {
+      "id": "forest",
+      "title": "Лес и парки · демо",
+      "kind": "geojson",
+      "path": "data/forest.geojson",
+      "style": {
+        "fill": [
+          0.78,
+          0.85,
+          0.68,
+          1
+        ],
+        "stroke": [
+          0.31,
+          0.46,
+          0.24,
+          1
+        ],
+        "width": 0.8,
+        "radius": 3,
+        "point": [
+          0.77,
+          0.25,
+          0.18,
+          1
+        ],
+        "generalize": true,
+        "hatch": {
+          "color": [
+            0.27,
+            0.45,
+            0.18,
+            0.38
+          ],
+          "spacing": 11,
+          "width": 0.85,
+          "angle": 45
+        }
+      }
+    },
+    {
+      "id": "contours",
+      "title": "Горизонтали · демо",
+      "kind": "geojson",
+      "path": "data/contours.geojson",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0.64,
+          0.45,
+          0.28,
+          0.8
+        ],
+        "width": 0.85,
+        "radius": 3,
+        "point": [
+          0.77,
+          0.25,
+          0.18,
+          1
+        ],
+        "generalize": true,
+        "label": {
+          "field": "elevation",
+          "suffix": " м",
+          "size": 10,
+          "color": [
+            0.43,
+            0.25,
+            0.13,
+            1
+          ],
+          "halo": [
+            1,
+            1,
+            1,
+            0.85
+          ],
+          "halo_width": 1,
+          "placement": "line",
+          "repeat_distance": 256,
+          "min_zoom": 12
+        }
+      }
+    },
+    {
+      "id": "water",
+      "title": "Река и озеро · демо",
+      "kind": "geojson",
+      "path": "data/water.geojson",
+      "style": {
+        "fill": [
+          0.57,
+          0.76,
+          0.85,
+          1
+        ],
+        "stroke": [
+          0.22,
+          0.47,
+          0.66,
+          1
+        ],
+        "width": 1.2,
+        "radius": 3,
+        "point": [
+          0.77,
+          0.25,
+          0.18,
+          1
+        ],
+        "generalize": true
+      }
+    },
+    {
+      "id": "roads",
+      "title": "Дороги · демо",
+      "kind": "geojson",
+      "path": "data/roads.geojson",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          1,
+          0.9,
+          0.65,
+          1
+        ],
+        "width": 2.2,
+        "radius": 3,
+        "point": [
+          0.77,
+          0.25,
+          0.18,
+          1
+        ],
+        "generalize": true,
+        "casing": {
+          "color": [
+            0.56,
+            0.36,
+            0.2,
+            1
+          ],
+          "width": 4.4
+        }
+      }
+    },
+    {
+      "id": "buildings",
+      "title": "Здания · демо",
+      "kind": "geojson",
+      "path": "data/buildings.geojson",
+      "style": {
+        "fill": [
+          0.65,
+          0.53,
+          0.42,
+          1
+        ],
+        "stroke": [
+          0.35,
+          0.27,
+          0.22,
+          1
+        ],
+        "width": 0.8,
+        "radius": 3,
+        "point": [
+          0.77,
+          0.25,
+          0.18,
+          1
+        ],
+        "generalize": true
+      }
+    },
+    {
+      "id": "points",
+      "title": "Объекты · демо",
+      "kind": "geojson",
+      "path": "data/points.geojson",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0.35,
+          0.25,
+          0.2,
+          1
+        ],
+        "width": 1,
+        "radius": 4,
+        "point": [
+          0.6,
+          0.18,
+          0.1,
+          1
+        ],
+        "generalize": true,
+        "symbol": {
+          "shape": "diamond",
+          "anchor": "bottom"
+        },
+        "label": {
+          "field": "name",
+          "size": 13,
+          "placement": "point"
+        }
+      }
+    }
+  ]
+}

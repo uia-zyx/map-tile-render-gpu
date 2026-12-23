@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState} from 'react';
 import {Sparkles} from 'lucide-react';
 import {optionalJson,postJson} from '../api';
-import {hex,normalizeStyle} from '../domain';
+import {hex,normalizeStyle,mergeBasicStyle} from '../domain';
 import type {Layer,Style} from '../types';
 type Status={enabled:boolean;feature_compiled:boolean;max_description_chars:number;preview_only:true};
 export function AiStylePanel({layer,draft,onDraft}:{layer:Layer;draft:Style;onDraft:(s:Style)=>void}){
@@ -21,7 +21,7 @@ export function AiStylePanel({layer,draft,onDraft}:{layer:Layer;draft:Style;onDr
    <textarea aria-label="Описание стиля для AI" value={description} onChange={e=>setDescription(e.target.value)} maxLength={Math.min(1000,status.max_description_chars||1000)} placeholder="Например: спокойные натуральные цвета, тонкие контуры" rows={3}/>
    <button className="secondary wide" disabled={busy||!description.trim()} onClick={generate}>{busy?'Подготовка…':'Предложить стиль'}</button>
    {error&&<div role="alert" className="notice warning">{error}</div>}
-   {proposal&&<div className="ai-preview"><b>Предложение, ещё не применено</b><div className="swatch-row">{(['fill','stroke','point'] as const).map(k=><span key={k} style={{background:hex(proposal[k])}} title={k}/>)}</div><span className="small">Толщина {proposal.width} px · Радиус {proposal.radius} px</span><button className="primary wide" onClick={()=>{onDraft({...draft,...proposal,label:draft.label,dash:draft.dash});setProposal(null);}}>Подставить в редактор</button></div>}
+   {proposal&&<div className="ai-preview"><b>Предложение, ещё не применено</b><div className="swatch-row">{(['fill','stroke','point'] as const).map(k=><span key={k} style={{background:hex(proposal[k])}} title={k}/>)}</div><span className="small">Толщина {proposal.width} px · Радиус {proposal.radius} px</span><button className="primary wide" onClick={()=>{onDraft(mergeBasicStyle(draft,proposal));setProposal(null);}}>Подставить в редактор</button></div>}
   </>}
  </details>;
 }

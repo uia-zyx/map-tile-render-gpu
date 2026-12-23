@@ -49,6 +49,7 @@ jobs:
       - run: cargo build --locked --features ai-provider && /usr/bin/python3 tests/ai_http_smoke.py target/debug/map-tile-render-gpu config.json
       - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test render -- --nocapture
       - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test labels -- --nocapture
+      - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test civil_symbols -- --nocapture
       - run: EGL_PLATFORM=surfaceless MAP_TEST_GPU=1 MAP_GPU_BACKEND=gl cargo test --locked --test render -- --nocapture
       - run: cargo build --locked
       - run: |
@@ -57,6 +58,7 @@ jobs:
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
           /usr/bin/python3 tests/http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/catalog_label_http_smoke.py http://localhost:8080
+          /usr/bin/python3 tests/civil_symbols_http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/xyz_export_smoke.py http://localhost:8080
           /usr/bin/python3 tests/xyz_export_partial_smoke.py target/debug/map-tile-render-gpu
           curl -fsS localhost:8080/docs | grep -q "Документация движка"

@@ -406,7 +406,7 @@ async fn docs() -> Html<&'static str> {
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"style_features":{"labels":true,"dash":true}}),
+        serde_json::json!({"status":"ok","backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true}}),
     )
 }
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {

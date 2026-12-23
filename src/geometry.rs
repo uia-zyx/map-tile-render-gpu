@@ -14,6 +14,55 @@ pub struct Vertex {
     pub color: [f32; 4],
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CasingStyle {
+    pub color: [f32; 4],
+    /// Total outer width, including the inner stroke.
+    pub width: f64,
+}
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolShape {
+    #[default]
+    Circle,
+    Square,
+    Triangle,
+    Diamond,
+}
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolAnchor {
+    #[default]
+    Center,
+    Bottom,
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SymbolStyle {
+    pub shape: SymbolShape,
+    pub anchor: SymbolAnchor,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HatchStyle {
+    pub color: [f32; 4],
+    pub spacing: f64,
+    pub width: f64,
+    /// Clockwise line angle relative to the horizontal in screen coordinates.
+    pub angle: f64,
+}
+/// Conversion for map print styling, not geographic ground scale.
+pub fn mm_to_px(mm: f64, dpi: f64) -> Result<f64> {
+    if !mm.is_finite()
+        || !(0.0..=100.).contains(&mm)
+        || !dpi.is_finite()
+        || !(48.0..=1200.).contains(&dpi)
+    {
+        bail!("invalid physical style size or DPI");
+    }
+    Ok(mm * dpi / 25.4)
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Style {
     pub fill: [f32; 4],
@@ -26,6 +75,12 @@ pub struct Style {
     pub label: Option<LabelStyle>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dash: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub casing: Option<CasingStyle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<SymbolStyle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hatch: Option<HatchStyle>,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -38,6 +93,9 @@ impl Default for Style {
             generalize: true,
             label: None,
             dash: None,
+            casing: None,
+            symbol: None,
+            hatch: None,
         }
     }
 }
@@ -64,21 +122,54 @@ impl Style {
         }) {
             bail!("dash on/off lengths must be 0.5..256 px");
         }
+        let rgba_ok = |c: [f32; 4]| {
+            c.into_iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+        };
+        if self.casing.as_ref().is_some_and(|c| {
+            !rgba_ok(c.color) || !c.width.is_finite() || !(self.width..=64.).contains(&c.width)
+        }) {
+            bail!("casing width must include inner stroke and be <=64 px; RGBA must be valid");
+        }
+        if self.hatch.as_ref().is_some_and(|h| {
+            !rgba_ok(h.color)
+                || !h.spacing.is_finite()
+                || !(2.0..=64.).contains(&h.spacing)
+                || !h.width.is_finite()
+                || !(0.5..=8.).contains(&h.width)
+                || h.width > h.spacing
+                || !h.angle.is_finite()
+                || !(0.0..=180.).contains(&h.angle)
+        }) {
+            bail!("invalid hatch spacing, width, angle or RGBA");
+        }
         Ok(())
+    }
+    fn geometry_padding(&self) -> f64 {
+        let extent = if self
+            .symbol
+            .as_ref()
+            .is_some_and(|s| matches!(s.anchor, SymbolAnchor::Bottom))
+        {
+            self.radius * 2.
+        } else {
+            self.radius
+        };
+        extent.max(self.casing.as_ref().map_or(self.width, |c| c.width) / 2.) + 6.
     }
     /// Source-query halo must match the renderer's label collision neighborhood.
     pub fn query_padding(&self) -> f64 {
         if self.label.is_some() {
             LABEL_QUERY_PADDING
         } else {
-            self.radius.max(self.width / 2.) + 6.
+            self.geometry_padding()
         }
     }
     pub fn query_padding_for_zoom(&self, z: u8) -> f64 {
         if self.label.as_ref().is_some_and(|s| s.active(z)) {
             LABEL_QUERY_PADDING
         } else {
-            self.radius.max(self.width / 2.) + 6.
+            self.geometry_padding()
         }
     }
 }
@@ -198,7 +289,7 @@ impl Scene {
     }
     pub fn vertices(&self, tile: Tile, style: &Style) -> Result<Vec<Vertex>> {
         style.validate()?;
-        let [a, b, c, d] = tile.padded_bounds(style.radius.max(style.width / 2.) + 6.);
+        let [a, b, c, d] = tile.padded_bounds(style.geometry_padding());
         let mut items: Vec<_> = self
             .tree
             .locate_in_envelope_intersecting(&AABB::from_corners([a, b], [c, d]))
@@ -209,7 +300,7 @@ impl Scene {
         // Only tagged, individually tiny buildings are eligible; isolated ones keep their geometry.
         let mut groups = std::collections::BTreeMap::<(i64, i64), Vec<(&Item, [f64; 4])>>::new();
         let mut grouped = std::collections::HashSet::new();
-        if style.generalize && tile.z <= 13 {
+        if style.generalize && style.hatch.is_none() && style.casing.is_none() && tile.z <= 13 {
             for item in &items {
                 if !item.building || !matches!(&item.shape, Shape::Polygon { .. }) {
                     continue;
@@ -260,14 +351,38 @@ impl Scene {
                 }
             }
         }
+        // All line casings first, so intersecting inner lanes join rather than being
+        // arbitrarily interrupted by a subsequent feature's casing.
+        let casing = style.casing.as_ref().map(|c| {
+            let mut s = style.clone();
+            s.width = c.width;
+            s.stroke = c.color;
+            s.casing = None;
+            s
+        });
+        if let Some(outer) = casing.as_ref() {
+            for item in &items {
+                if let Shape::Line(points) = &item.shape {
+                    line(&mut mesh, points, tile, outer);
+                    if mesh.len() > MAX_VERTICES {
+                        bail!("tile exceeds casing vertex budget");
+                    }
+                }
+            }
+        }
+        let mut hatch_work = 0usize;
         for item in items {
             if grouped.contains(&item.order) {
                 continue;
             }
             match &item.shape {
-                Shape::Point(p) => circle(&mut mesh, tile.pixel(*p), style.radius, style.point),
+                Shape::Point(p) => point_symbol(&mut mesh, tile.pixel(*p), style),
                 Shape::Line(l) => {
-                    if style.generalize && style.dash.is_none() && l.len() > 3 {
+                    if style.generalize
+                        && style.dash.is_none()
+                        && style.casing.is_none()
+                        && l.len() > 3
+                    {
                         let mut reduced = Vec::with_capacity(l.len());
                         for (i, p) in l.iter().enumerate() {
                             if reduced.last().is_none_or(|last| {
@@ -296,7 +411,23 @@ impl Scene {
                             )
                         }
                     }
+                    if let Some(hatch) = &style.hatch {
+                        if hatch.color[3] > 0. {
+                            for q in tri.chunks_exact(3) {
+                                hatch_triangle(
+                                    &mut mesh,
+                                    [tile.pixel(q[0]), tile.pixel(q[1]), tile.pixel(q[2])],
+                                    tile,
+                                    hatch,
+                                    &mut hatch_work,
+                                )?;
+                            }
+                        }
+                    }
                     for ring in rings {
+                        if let Some(outer) = casing.as_ref() {
+                            line(&mut mesh, ring, tile, outer);
+                        }
                         line(&mut mesh, ring, tile, style)
                     }
                 }
@@ -391,7 +522,16 @@ impl Scene {
             match &item.shape {
                 Shape::Point(p) => {
                     let mut p = labels::world_pixel(tile.z, *p);
-                    p[1] -= style.radius + 3. + layout.height as f64 / 2.;
+                    let extent = if style
+                        .symbol
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.anchor, SymbolAnchor::Bottom))
+                    {
+                        style.radius * 2.
+                    } else {
+                        style.radius
+                    };
+                    p[1] -= extent + 3. + layout.height as f64 / 2.;
                     add(p, 0., 0)?;
                 }
                 Shape::Polygon { .. } => {
@@ -698,6 +838,117 @@ fn clipped_triangle(out: &mut Vec<Vertex>, a: [f64; 2], b: [f64; 2], c: [f64; 2]
     for i in 1..poly.len().saturating_sub(1) {
         triangle(out, poly[0], poly[i], poly[i + 1], color)
     }
+}
+fn point_symbol(out: &mut Vec<Vertex>, mut p: [f64; 2], s: &Style) {
+    let r = s.radius;
+    let Some(symbol) = &s.symbol else {
+        circle(out, p, r, s.point);
+        return;
+    };
+    if matches!(symbol.anchor, SymbolAnchor::Bottom) {
+        p[1] -= r;
+    }
+    if r <= 0.
+        || s.point[3] <= 0.
+        || p[0] < -r
+        || p[1] < -r
+        || p[0] > SIZE as f64 + r
+        || p[1] > SIZE as f64 + r
+    {
+        return;
+    }
+    let corners: &[[f64; 2]] = match symbol.shape {
+        SymbolShape::Circle => {
+            circle(out, p, r, s.point);
+            return;
+        }
+        SymbolShape::Square => &[[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]],
+        SymbolShape::Triangle => &[[0., -1.], [1., 1.], [-1., 1.]],
+        SymbolShape::Diamond => &[[0., -1.], [1., 0.], [0., 1.], [-1., 0.]],
+    };
+    let at = |q: [f64; 2]| [p[0] + q[0] * r, p[1] + q[1] * r];
+    for i in 1..corners.len() - 1 {
+        triangle(
+            out,
+            at(corners[0]),
+            at(corners[i]),
+            at(corners[i + 1]),
+            s.point,
+        );
+    }
+}
+// Convex polygon clipping by a signed half-plane. Triangle remains within
+// the original polygon triangulation, preserving interior holes.
+fn halfplane(poly: &[[f64; 2]], n: [f64; 2], c: f64) -> Vec<[f64; 2]> {
+    let mut dst = Vec::with_capacity(poly.len() + 1);
+    let Some(mut a) = poly.last().copied() else {
+        return dst;
+    };
+    let d = |p: [f64; 2]| n[0] * p[0] + n[1] * p[1] - c;
+    for &b in poly {
+        let da = d(a);
+        let db = d(b);
+        if (da >= 0.) != (db >= 0.) {
+            let t = da / (da - db);
+            dst.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+        }
+        if db >= 0. {
+            dst.push(b);
+        }
+        a = b;
+    }
+    dst
+}
+fn hatch_triangle(
+    out: &mut Vec<Vertex>,
+    t: [[f64; 2]; 3],
+    tile: Tile,
+    h: &HatchStyle,
+    work: &mut usize,
+) -> Result<()> {
+    // Limit stripes by tile-clipped extent rather than full geographic
+    // polygon size (important for continent-sized polygons at high zoom).
+    let max = SIZE as f64;
+    let mut poly = t.to_vec();
+    for (n, c) in [
+        ([1., 0.], 0.),
+        ([-1., 0.], -max),
+        ([0., 1.], 0.),
+        ([0., -1.], -max),
+    ] {
+        poly = halfplane(&poly, n, c);
+        if poly.len() < 3 {
+            return Ok(());
+        }
+    }
+    let a = h.angle.to_radians();
+    let n = [-a.sin(), a.cos()];
+    let origin = labels::tile_origin(tile);
+    let phase = (origin[0] * n[0] + origin[1] * n[1]).rem_euclid(h.spacing);
+    let dot = |p: [f64; 2]| n[0] * p[0] + n[1] * p[1];
+    let lo = poly.iter().map(|&p| dot(p)).fold(f64::INFINITY, f64::min);
+    let hi = poly
+        .iter()
+        .map(|&p| dot(p))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let start = ((lo + phase - h.width / 2.) / h.spacing).ceil() as i32;
+    let end = ((hi + phase + h.width / 2.) / h.spacing).floor() as i32;
+    for k in start..=end {
+        *work += 1;
+        if *work > 1_000_000 {
+            bail!("hatch stripe work budget exceeded");
+        }
+        let center = k as f64 * h.spacing - phase;
+        let strip = halfplane(&poly, n, center - h.width / 2.);
+        let strip = halfplane(&strip, [-n[0], -n[1]], -center - h.width / 2.);
+        for i in 1..strip.len().saturating_sub(1) {
+            triangle(out, strip[0], strip[i], strip[i + 1], h.color);
+        }
+        if out.len() > MAX_VERTICES {
+            bail!("hatch vertex budget exceeded");
+        }
+    }
+    Ok(())
 }
 fn circle(out: &mut Vec<Vertex>, p: [f64; 2], r: f64, color: [f32; 4]) {
     if r <= 0.
@@ -1086,6 +1337,168 @@ mod label_seam_tests {
         assert_eq!(at(&r, 2), 0);
         assert_eq!(at(&r, 6), 0);
         assert_eq!(at(&r, 7), 255);
+    }
+    #[test]
+    fn hatch_global_phase_matches_analytic_reference_and_preserves_hole() {
+        let outer = [
+            [BOUNDARY - 200., Y - 100.],
+            [BOUNDARY + 200., Y - 100.],
+            [BOUNDARY + 200., Y + 100.],
+            [BOUNDARY - 200., Y + 100.],
+            [BOUNDARY - 200., Y - 100.],
+        ];
+        let hole = [
+            [BOUNDARY - 15., Y - 15.],
+            [BOUNDARY - 15., Y + 15.],
+            [BOUNDARY + 15., Y + 15.],
+            [BOUNDARY + 15., Y - 15.],
+            [BOUNDARY - 15., Y - 15.],
+        ];
+        let ring = |r: &[[f64; 2]]| r.iter().map(|p| ll(p[0], p[1])).collect::<Vec<_>>();
+        let scene = scene(vec![
+            json!({"type":"Feature","geometry":{"type":"Polygon","coordinates":[ring(&outer),ring(&hole)]}}),
+        ]);
+        for angle in [0., 37., 90., 135.] {
+            let h = HatchStyle {
+                color: [0.2, 0.5, 0.2, 1.],
+                spacing: 9.75,
+                width: 2.5,
+                angle,
+            };
+            let style = Style {
+                fill: [0.; 4],
+                stroke: [0.; 4],
+                width: 0.,
+                hatch: Some(h.clone()),
+                ..Style::default()
+            };
+            let (left, right) = tiles();
+            for tile in [left, right] {
+                let pixels = cpu(&scene.vertices(tile, &style).unwrap());
+                let origin = labels::tile_origin(tile);
+                let a = angle.to_radians();
+                let mut mismatch = 0;
+                let mut total = 0;
+                let mut seam_mismatch = 0;
+                for y in 35..221 {
+                    for x in 0..256 {
+                        let wx = origin[0] + x as f64;
+                        let wy = origin[1] + y as f64;
+                        if (wx - BOUNDARY).abs() > 190. {
+                            continue;
+                        }
+                        let inside_hole = (wx - BOUNDARY).abs() < 14. && (wy - Y).abs() < 14.;
+                        if inside_hole {
+                            assert_eq!(pixels[(y * 256 + x) * 4 + 3], 0);
+                            continue;
+                        }
+                        if (wx - BOUNDARY).abs() < 16. && (wy - Y).abs() < 16. {
+                            continue;
+                        }
+                        let mut covered = 0;
+                        let mut ambiguous = false;
+                        for (dx, dy) in [
+                            (0.375, 0.125),
+                            (0.875, 0.375),
+                            (0.125, 0.625),
+                            (0.625, 0.875),
+                        ] {
+                            let p =
+                                (-(wx + dx) * a.sin() + (wy + dy) * a.cos()).rem_euclid(h.spacing);
+                            let d = p.min(h.spacing - p);
+                            if (d - h.width / 2.).abs() < 0.002 {
+                                ambiguous = true;
+                            }
+                            if d < h.width / 2. {
+                                covered += 1;
+                            }
+                        }
+                        if !ambiguous {
+                            total += 1;
+                            if pixels[(y * 256 + x) * 4 + 3]
+                                != (covered as f64 * 255. / 4.).round() as u8
+                            {
+                                mismatch += 1;
+                                if x == 0 || x == 255 {
+                                    seam_mismatch += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                eprintln!("angle {angle} tile {} analytical mismatches {mismatch}/{total} seam {seam_mismatch}",tile.x);
+                assert!(mismatch * 1000 <= total * 2);
+                assert_eq!(seam_mismatch, 0);
+            }
+        }
+    }
+    #[test]
+    fn compound_width_and_bottom_symbol_at_shared_seam() {
+        let road = scene(vec![
+            json!({"type":"Feature","geometry":{"type":"LineString","coordinates":[ll(BOUNDARY-80.,Y),ll(BOUNDARY+80.,Y)]}}),
+        ]);
+        let s = Style {
+            width: 4.,
+            stroke: [1., 1., 0., 1.],
+            casing: Some(CasingStyle {
+                color: [0., 0., 0., 1.],
+                width: 10.,
+            }),
+            ..Style::default()
+        };
+        let (l, r) = tiles();
+        for (tile, x) in [(l, 255), (r, 0)] {
+            let p = cpu(&road.vertices(tile, &s).unwrap());
+            let get = |y: usize| &p[(y * 256 + x) * 4..(y * 256 + x) * 4 + 4];
+            assert_eq!(get(128), &[255, 255, 0, 255]);
+            assert_eq!(get(124), &[0, 0, 0, 255]);
+            assert_eq!(get(122), &[0, 0, 0, 0]);
+        }
+        let marker = scene(vec![point(BOUNDARY, Y, "", 0)]);
+        let s = Style {
+            radius: 12.,
+            symbol: Some(SymbolStyle {
+                shape: SymbolShape::Square,
+                anchor: SymbolAnchor::Bottom,
+            }),
+            point: [1., 0., 0., 1.],
+            ..Style::default()
+        };
+        for (tile, x) in [(l, 255), (r, 0)] {
+            let p = cpu(&marker.vertices(tile, &s).unwrap());
+            assert_eq!(p[(105 * 256 + x) * 4 + 3], 255);
+            assert_eq!(p[(127 * 256 + x) * 4 + 3], 255);
+            assert_eq!(p[(128 * 256 + x) * 4 + 3], 0);
+        }
+    }
+    #[test]
+    fn civil_symbol_validation_and_physical_conversion() {
+        assert!((mm_to_px(25.4, 96.).unwrap() - 96.).abs() < 1e-10);
+        assert!(mm_to_px(-1., 96.).is_err());
+        assert_eq!(
+            serde_json::to_value(Style::default())
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .len(),
+            6
+        );
+        let mut s = Style::default();
+        s.casing = Some(CasingStyle {
+            color: [0., 0., 0., 1.],
+            width: 0.,
+        });
+        assert!(s.validate().is_err());
+        s.casing = None;
+        s.hatch = Some(HatchStyle {
+            color: [0., 0., 0., 1.],
+            width: 8.,
+            spacing: 2.,
+            angle: 30.,
+        });
+        assert!(s.validate().is_err());
+        s.hatch.as_mut().unwrap().spacing = 10.;
+        assert!(s.validate().is_ok());
     }
     #[test]
     fn style_defaults_and_invalid_label_values() {

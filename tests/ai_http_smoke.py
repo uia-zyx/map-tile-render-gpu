@@ -53,7 +53,7 @@ try:
  with renderer(True) as base:
   code,status=request(base,'/ai/style/status');assert code==200 and status['enabled'] is True and status['feature_compiled'] is True,status
   code,layers=request(base,'/layers');assert code==200
-  layer=next(l for l in layers if 'style' in l);payload={'layer_id':layer['id'],'description':'fixture style','current_style':layer['style']}
+  layer=next(l for l in layers if 'style' in l);payload={'layer_id':layer['id'],'description':'fixture style','current_style':{k:layer['style'][k] for k in candidate}}
   assert request(base,'/ai/style/generate',payload,{'Sec-Fetch-Site':'cross-site'})[0]==403
   assert request(base,'/ai/style/generate',{**payload,'layer_id':'nonexistent-fixture'})[0]==404
   assert request(base,'/ai/style/generate',{**payload,'description':' '})[0]==400

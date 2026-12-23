@@ -38,7 +38,7 @@ docker compose -f compose.yml -f compose.gpu.yml up --build
 
 ## API
 
-[Каталог PostGIS и типизированные фильтры](docs/postgis-catalog.md), [Подписи, изолинии и штриховые линии](docs/LABELS.md). Подписи рисуются CPU-растеризатором DejaVu Sans (Linux пакет fonts-dejavu-core), векторная геометрия может использовать GPU.
+[Каталог PostGIS и типизированные фильтры](docs/postgis-catalog.md), [Подписи, изолинии и штриховые линии](docs/LABELS.md), [Гражданские условные знаки, обводки и штриховка](docs/CIVIL_SYMBOLS.md). Подписи рисуются CPU-растеризатором DejaVu Sans (Linux пакет fonts-dejavu-core), векторная геометрия может использовать GPU.
 
 Веб-документация: http://localhost:8080/docs. [Потоковый экспорт XYZ в ZIP](docs/xyz-export.md) поддерживает до 4096 layer×tile с manifest.json и частичными результатами.
 
@@ -69,6 +69,8 @@ curl 'http://localhost:8080/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPS
 - Физический Vulkan GPU, NVIDIA, реальная PostGIS production БД, Docker runtime необходимо отдельно проверять на целевом хосте. См. CI.
 
 ## Проверки
+
+Расширенный редактор условных знаков: составные линии (casing + inner stroke), штриховка полигонов (глобальная фаза между XYZ, отверстия), четыре формы точечных знаков с привязкой center/bottom, перевод мм в пиксели. `MAP_CONFIG=config.civil.example.json` (локально) или `MAP_CONFIG=/app/config.civil.example.json docker compose up --build` — оригинальный демонстрационный пресет, вдохновлённый топографической картографией; не полная реализация официальных условных знаков 1983 года.
 
 Локально проверено: Rust compile/build; 13 реальных тестов + 1 условный тест PostGIS без настроенной БД; native wgpu Vulkan и OpenGL (Mesa llvmpipe 25.0.7, программный GPU, не физический) повторная отрисовка/очистка/отверстия/прозрачность; HTTP XYZ/стили/WMS и веб-страница. Docker build/run подтверждён в [CI #1](https://github.com/uia-zyx/map-tile-render-gpu/actions/runs/51405868328) (CPU контейнер, /healthz, /layers и /). Для PostGIS integration используйте отдельную тестовую БД и MAP_TILE_TEST_POSTGIS_DSN (без секретов в репозитории).
 

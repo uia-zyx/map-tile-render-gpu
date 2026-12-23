@@ -1,9 +1,10 @@
 import {useEffect,useState} from 'react';
 import {Palette,RotateCcw,Check,Save,Type,MapPin,MoveHorizontal,Square,SlidersHorizontal} from 'lucide-react';
 import type {LabelStyle,Layer,Rgba,Style,Template} from '../types';
-import {clamp,hex,normalizeStyle,rgba,topoStyle} from '../domain';
+import {clamp,hex,normalizeStyle,rgba,topoStyle,mergeBasicStyle} from '../domain';
 import {AiStylePanel} from './AiStylePanel';
-type Props={layer:Layer;onApply:(s:Style|null)=>void;templates:Template[];onSaveTemplate:(t:Template)=>boolean;labelSupport:boolean;dashSupport:boolean};
+import {CasingOptions,SymbolOptions,HatchOptions} from './SymbolizationOptions';
+type Props={layer:Layer;onApply:(s:Style|null)=>void;templates:Template[];onSaveTemplate:(t:Template)=>boolean;labelSupport:boolean;dashSupport:boolean;casingSupport:boolean;symbolSupport:boolean;hatchSupport:boolean};
 const labelDefault:LabelStyle={field:'name',size:14,color:[.12,.16,.19,1],halo:[1,1,1,1],halo_width:1.5,placement:'auto',suffix:'',repeat_distance:256,min_zoom:0,max_zoom:22};
 function ColorField({name,value,onChange}:{name:string;value:Rgba;onChange:(c:Rgba)=>void}){return <div className="color-field"><label>{name}</label><input type="color" aria-label={name+' цвет'} value={hex(value)} onChange={e=>onChange(rgba(e.target.value,value[3]))}/><input aria-label={name+' альфа'} type="range" min="0" max="1" step=".05" value={value[3]} onChange={e=>onChange([...value.slice(0,3),Number(e.target.value)] as Rgba)}/><output>{Math.round(value[3]*100)}%</output></div>}
 function NumberField({name,value,min,max,step=.25,onChange}:{name:string;value:number;min:number;max:number;step?:number;onChange:(n:number)=>void}){return <label className="field">{name}<input type="number" min={min} max={max} step={step} value={value} onChange={e=>{if(e.target.value!==''&&Number.isFinite(Number(e.target.value)))onChange(clamp(Number(e.target.value),min,max));}}/></label>}
@@ -11,23 +12,25 @@ export function StyleEditor(p:Props){
  const source=p.layer.style, [draft,setDraft]=useState<Style|null>(p.layer.override??source),[template,setTemplate]=useState(''),[name,setName]=useState(''),[message,setMessage]=useState('');
  useEffect(()=>{setDraft(p.layer.override??p.layer.style);setMessage('');setName('');setTemplate('');},[p.layer.id,p.layer.override,p.layer.style]);
  if(!source||!draft)return <div className="inspector-section"><div className="section-title"><Palette size={17}/> Стиль растра</div><p className="muted small">Этот источник возвращает готовое растровое изображение. Цвета геометрии, контуры и генерализация недоступны; настройте прозрачность слоя в каталоге.</p></div>;
- const edit=(change:Partial<Style>)=>setDraft(old=>old?{...old,...change}:old);
+ const edit=(change:Partial<Style>)=>setDraft(old=>{if(!old)return old;const next={...old,...change};if(next.casing&&next.casing.width<next.width)next.casing={...next.casing,width:next.width};return next;});
  const label=draft.label;
  const editLabel=(change:Partial<LabelStyle>)=>edit({label:{...(label??labelDefault),...change}});
  const dirty=JSON.stringify(draft)!==JSON.stringify(p.layer.override??source);
  const geometry=(p.layer.geometry_type||'').toLowerCase(),known=!!geometry&&!/geometry|collection|mixed|unknown/.test(geometry);
  const point=!known||geometry.includes('point'),line=!known||geometry.includes('line'),polygon=!known||geometry.includes('polygon');
- function clean(s:Style){const n=normalizeStyle(s);if(!n||(p.labelSupport&&s.label&&!n.label)||(p.dashSupport&&s.dash&&!n.dash))return null;if(!p.labelSupport)delete n.label;if(!p.dashSupport)delete n.dash;return n;}
+ function clean(s:Style){const n=normalizeStyle(s);if(!n||(p.labelSupport&&s.label&&!n.label)||(p.dashSupport&&s.dash&&!n.dash)||(p.casingSupport&&s.casing&&!n.casing)||(p.symbolSupport&&s.symbol&&!n.symbol)||(p.hatchSupport&&s.hatch&&!n.hatch))return null;if(!p.labelSupport)delete n.label;if(!p.dashSupport)delete n.dash;if(!p.casingSupport)delete n.casing;if(!p.symbolSupport)delete n.symbol;if(!p.hatchSupport)delete n.hatch;return n;}
  function apply(){const s=clean(draft!);if(!s){setMessage('Проверьте значения стиля');return;}p.onApply(s);setMessage('Стиль применён к PNG-тайлам, серверная конфигурация не изменена.');}
  function saveTemplate(){const t=clean(draft!);if(!t||!name.trim()){setMessage('Введите имя шаблона и проверьте стиль');return;}const ok=p.onSaveTemplate({name:name.trim().slice(0,80),style:t});setMessage(ok?'Локальный шаблон сохранён':'Не удалось сохранить в браузере');if(ok)setName('');}
  return <div className="style-editor">
   <div className="section-title"><Palette size={17}/> Оформление геометрии {dirty&&<span className="tag pending">Черновик</span>}</div>
   {!known&&<p className="muted small">Тип геометрии не указан сервером. Параметры применяются только к соответствующим объектам.</p>}
-  {polygon&&<div className="style-block"><div className="block-heading"><Square size={15}/> Полигоны</div><ColorField name="Заливка" value={draft.fill} onChange={fill=>edit({fill})}/></div>}
+  {polygon&&<div className="style-block"><div className="block-heading"><Square size={15}/> Полигоны</div><ColorField name="Заливка" value={draft.fill} onChange={fill=>edit({fill})}/>{p.hatchSupport&&<HatchOptions style={draft} onChange={edit}/>}</div>}
   {(line||polygon)&&<div className="style-block"><div className="block-heading"><MoveHorizontal size={15}/> {line?'Линии и границы':'Границы'}</div><ColorField name="Контур" value={draft.stroke} onChange={stroke=>edit({stroke})}/><NumberField name="Толщина, px" value={draft.width} min={0} max={64} onChange={width=>edit({width})}/>
    {p.dashSupport?<><label className="checkbox-row"><input type="checkbox" checked={!!draft.dash} onChange={e=>edit({dash:e.target.checked?[6,4]:null})}/>Штриховая линия</label>{draft.dash&&<div className="field-grid"><NumberField name="Штрих, px" value={draft.dash[0]} min={.5} max={256} onChange={n=>edit({dash:[n,draft.dash![1]]})}/><NumberField name="Пробел, px" value={draft.dash[1]} min={.5} max={256} onChange={n=>edit({dash:[draft.dash![0],n]})}/></div>}</>:<span className="small muted">Штриховые линии: сервер не подтвердил поддержку.</span>}
+   {p.casingSupport&&<CasingOptions style={draft} onChange={edit}/>}
   </div>}
-  {point&&<div className="style-block"><div className="block-heading"><MapPin size={15}/> Точки</div><ColorField name="Маркер" value={draft.point} onChange={point=>edit({point})}/><NumberField name="Радиус, px" value={draft.radius} min={0} max={64} onChange={radius=>edit({radius})}/></div>}
+  {point&&<div className="style-block"><div className="block-heading"><MapPin size={15}/> Точки</div><ColorField name="Маркер" value={draft.point} onChange={point=>edit({point})}/><NumberField name="Радиус, px" value={draft.radius} min={0} max={64} onChange={radius=>edit({radius})}/>{p.symbolSupport&&<SymbolOptions style={draft} onChange={edit}/>}</div>}
+  <p className="small muted">Параметры в пикселях рендера, не в миллиметрах печатной карты; официальный масштабный каталог условных знаков не реализован полностью.</p>
   <div className="style-block"><div className="block-heading"><SlidersHorizontal size={15}/> Генерализация</div><label className="checkbox-row"><input type="checkbox" checked={draft.generalize} onChange={e=>edit({generalize:e.target.checked})}/>Упрощение на малых масштабах</label><p className="muted small">Упрощение линий и ограниченная агрегация мелких зданий; не топологическое объединение.</p></div>
   <details className="inspector-section"><summary><Type size={16}/> Подписи объектов</summary>
    {!p.labelSupport?<p className="muted small">Сервер не подтвердил поддержку надписей.</p>:<>
@@ -46,7 +49,7 @@ export function StyleEditor(p:Props){
   </details>
   <AiStylePanel key={p.layer.id} layer={p.layer} draft={draft} onDraft={setDraft}/>
   <div className="inspector-section template-box"><div className="section-title"><Save size={16}/> Шаблоны</div>
-   <button className="secondary wide" onClick={()=>setDraft({...topoStyle(p.layer),label:draft.label,dash:draft.dash})}>Топографический (по мотивам)</button>
+   <button className="secondary wide" onClick={()=>setDraft(mergeBasicStyle(draft,topoStyle(p.layer)))}>Топографический (по мотивам)</button>
    <label className="field">Сохранённые шаблоны<select aria-label="Сохранённые шаблоны" value={template} onChange={e=>{setTemplate(e.target.value);if(e.target.value!==''&&p.templates[Number(e.target.value)])setDraft(structuredClone(p.templates[Number(e.target.value)].style));}}><option value="">Выбрать</option>{p.templates.map((t,i)=><option key={i} value={i}>{t.name}</option>)}</select></label>
    <div className="field-action"><input aria-label="Имя шаблона" placeholder="Имя стиля" maxLength={80} value={name} onChange={e=>setName(e.target.value)}/><button className="secondary" onClick={saveTemplate} disabled={!name.trim()}>Сохранить</button></div>
   </div>

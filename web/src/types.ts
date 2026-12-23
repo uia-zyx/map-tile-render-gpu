@@ -1,10 +1,13 @@
 export type Renderer='auto'|'cpu'|'gpu';
 export type Rgba=[number,number,number,number];
 export type LabelStyle={field:string;size:number;color:Rgba;halo:Rgba;halo_width:number;placement:"auto"|"point"|"line"|"polygon";suffix:string;priority_field?:string;repeat_distance:number;min_zoom:number;max_zoom:number};
-export type Style={fill:Rgba;stroke:Rgba;point:Rgba;width:number;radius:number;generalize:boolean;label?:LabelStyle|null;dash?:[number,number]|null};
+export type CasingStyle={color:Rgba;width:number};
+export type SymbolStyle={shape:'circle'|'square'|'triangle'|'diamond';anchor:'center'|'bottom'};
+export type HatchStyle={color:Rgba;spacing:number;width:number;angle:number};
+export type Style={fill:Rgba;stroke:Rgba;point:Rgba;width:number;radius:number;generalize:boolean;label?:LabelStyle|null;dash?:[number,number]|null;casing?:CasingStyle|null;symbol?:SymbolStyle|null;hatch?:HatchStyle|null};
 export type Layer={id:string;title:string;kind:string;visible:boolean;opacity:number;min_zoom:number;max_zoom:number;style:Style|null;override:Style|null;geometry_type?:string;source_id?:string;table_id?:string;filter?:unknown};
 export type HomeView={lon:number;lat:number;zoom:number};
-export type Health={status:string;backend?:string;adapter?:string|null;software?:boolean;gpu_available?:boolean;view?:HomeView|null;style_features?:{labels?:boolean;dash?:boolean}};
+export type Health={status:string;backend?:string;adapter?:string|null;software?:boolean;gpu_available?:boolean;view?:HomeView|null;style_features?:{labels?:boolean;dash?:boolean;casing?:boolean;symbol?:boolean;hatch?:boolean}};
 export type Bounds=[number,number,number,number];
 export type TileRange={x_min:number;x_max:number;y_min:number;y_max:number};
 export type Template={name:string;style:Style};

@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa
 WORKDIR /app
 COPY --from=build /app/target/release/map-tile-render-gpu /usr/local/bin/map-tile-render-gpu
 COPY --from=web-build /app/web/dist /app/web/dist
-COPY config.json .
+COPY config.json config.civil.example.json config.catalog.example.json .
 COPY data data
 ENV MAP_BIND=0.0.0.0:8080 MAP_CONFIG=/app/config.json MAP_RENDERER=auto MAP_WEB_DIST=/app/web/dist
 USER renderer

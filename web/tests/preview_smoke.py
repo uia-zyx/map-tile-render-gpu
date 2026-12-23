@@ -49,7 +49,7 @@ def handler(route):
     if u.path=='/layers':
         route.fulfill(json=layers);return
     if u.path=='/healthz':
-        route.fulfill(json={'status':'ok','backend':'fixture-wgpu','gpu_available':True,'adapter':'fixture','software':True,'style_features':{'labels':True,'dash':True},'view':{'lon':37.6,'lat':55.75,'zoom':13}});return
+        route.fulfill(json={'status':'ok','backend':'fixture-wgpu','gpu_available':True,'adapter':'fixture','software':True,'style_features':{'labels':True,'dash':True,'casing':True,'symbol':True,'hatch':True},'view':{'lon':37.6,'lat':55.75,'zoom':13}});return
     if u.path=='/api/catalog':
         route.fulfill(json=catalog);return
     if u.path=='/api/catalog/city/places':
@@ -110,21 +110,25 @@ with sync_playwright() as pw:
         page.wait_for_timeout(700)
         assert any(id=='buildings' and 'style' in q and json.loads(q['style'][0]).get('generalize') is False for id,*_,q in requests)
         page.get_by_role('checkbox',name='Штриховая линия').check()
+        page.get_by_role('checkbox',name='Штриховка полигона').check()
+        page.get_by_role('checkbox',name='Внешняя обводка линии').check()
+        page.get_by_role('combobox',name='Форма').select_option('diamond')
+        page.get_by_role('combobox',name='Привязка').select_option('bottom')
         page.get_by_text('Подписи объектов',exact=True).click();page.get_by_role('checkbox',name='Показывать подписи').check()
         page.get_by_role('button',name='Применить',exact=True).click();page.wait_for_timeout(700)
-        assert any(id=='buildings' and 'style' in q and json.loads(q['style'][0]).get('label',{}).get('field')=='name' and json.loads(q['style'][0]).get('dash')==[6,4] for id,*_,q in requests)
+        assert any(id=='buildings' and 'style' in q and json.loads(q['style'][0]).get('label',{}).get('field')=='name' and json.loads(q['style'][0]).get('dash')==[6,4] and json.loads(q['style'][0]).get('symbol',{}).get('shape')=='diamond' and json.loads(q['style'][0]).get('casing',{}).get('width')>=json.loads(q['style'][0])['width'] and json.loads(q['style'][0]).get('hatch',{}).get('angle')==45 for id,*_,q in requests)
         page.get_by_role('textbox',name='Имя шаблона').fill('Свой стиль');page.get_by_role('button',name='Сохранить',exact=True).click()
         assert 'Свой стиль' in page.evaluate("localStorage.getItem('map-tile-gpu.styles.v1')")
         page.get_by_text('AI · предложить стиль',exact=True).click()
         page.get_by_role('textbox',name='Описание стиля для AI').fill('Натуральные оттенки')
         start=len(requests);page.get_by_role('button',name='Предложить стиль',exact=True).click()
         page.get_by_text('Предложение, ещё не применено').wait_for()
-        assert any(x[0]=='AI' for x in requests[start:])
+        assert any(x[0]=='AI' and set(x[-1]['current_style'])=={'fill','stroke','point','width','radius','generalize'} for x in requests[start:])
         assert not any(id=='buildings' and 'style' in q and json.loads(q['style'][0]).get('fill')==[.7,.2,.3,.8] for id,*_,q in requests)
         page.get_by_role('button',name='Подставить в редактор').click()
         page.get_by_role('button',name='Применить',exact=True).click()
         page.wait_for_timeout(800)
-        assert any(id=='buildings' and 'style' in q and json.loads(q['style'][0]).get('fill')==[.7,.2,.3,.8] for id,*_,q in requests)
+        assert any(id=='buildings' and 'style' in q and json.loads(q['style'][0]).get('fill')==[.7,.2,.3,.8] and json.loads(q['style'][0]).get('symbol',{}).get('anchor')=='bottom' for id,*_,q in requests)
         page.screenshot(path=str(out/f'editor-{width}-{theme}.png'))
         page.get_by_text('Данные и фильтры',exact=True).click();page.get_by_role('combobox',name='Атрибут').wait_for()
         page.get_by_role('textbox',name='Значение').fill('house');page.get_by_role('button',name='Проверить фильтр').click();page.get_by_text('SQL · не выполнен',exact=True).wait_for()
