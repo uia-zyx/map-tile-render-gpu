@@ -13,7 +13,8 @@ use std::{collections::HashMap, time::Duration};
 
 const MAX_DIM: u32 = 2048;
 const MAX_TILES: usize = 128;
-const MAX_LAYERS: usize = 16;
+const MAX_LAYERS: usize = 32;
+const WMS_TILE_WORKERS: usize = 4;
 
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -187,7 +188,7 @@ fn parse_map(
         .map(|s| s.trim().to_owned())
         .collect::<Vec<_>>();
     if layers.is_empty() || layers.len() > MAX_LAYERS || layers.iter().any(|s| s.is_empty()) {
-        return Err(err("LAYERS must contain 1..16 configured layer IDs"));
+        return Err(err("LAYERS must contain 1..32 configured layer IDs"));
     }
     let styles = q.get("STYLES").map(String::as_str).unwrap_or("");
     if !styles.is_empty() {
@@ -247,12 +248,21 @@ impl Plan {
         ]
     }
 }
+// A BBOX produced from exact XYZ tile extents can be a few ulps off
+// after JSON/text conversion and subtracting the Mercator origin. Don't
+// unnecessarily advance a full zoom or request a neighboring zero-area tile.
+fn near_integer(v: f64) -> f64 {
+    if (v - v.round()).abs() <= 1e-8 {
+        v.round()
+    } else {
+        v
+    }
+}
 fn plan(req: &MapRequest) -> Plan {
     let [a, b, c, d] = req.bbox;
     // Choose nearest resolution at or finer than the requested map pixels.
     let resolution = ((c - a) / req.width as f64).min((d - b) / req.height as f64);
-    let mut z = ((2. * ORIGIN / (SIZE as f64 * resolution))
-        .log2()
+    let mut z = (near_integer((2. * ORIGIN / (SIZE as f64 * resolution)).log2())
         .ceil()
         .max(0.) as u8)
         .min(MAX_ZOOM);
@@ -262,10 +272,10 @@ fn plan(req: &MapRequest) -> Plan {
         let n = 1u32 << z;
         let span = 2. * ORIGIN / n as f64;
         let index = |raw: f64| raw.clamp(0., (n - 1) as f64) as u32;
-        let x0 = index(((a + ORIGIN) / span).floor());
-        let x1 = index((((c + ORIGIN) / span).ceil() - 1.).max(x0 as f64));
-        let y0 = index(((ORIGIN - d) / span).floor());
-        let y1 = index((((ORIGIN - b) / span).ceil() - 1.).max(y0 as f64));
+        let x0 = index(near_integer((a + ORIGIN) / span).floor());
+        let x1 = index((near_integer((c + ORIGIN) / span).ceil() - 1.).max(x0 as f64));
+        let y0 = index(near_integer((ORIGIN - d) / span).floor());
+        let y1 = index((near_integer((ORIGIN - b) / span).ceil() - 1.).max(y0 as f64));
         let p = Plan { z, x0, x1, y0, y1 };
         if p.count() * req.layers.len() <= MAX_TILES || z == 0 {
             return p;
@@ -275,6 +285,16 @@ fn plan(req: &MapRequest) -> Plan {
 }
 
 fn composite(dst: &mut Rgba<u8>, src: Rgba<u8>, opacity: f32) {
+    if src[3] == 0 || opacity == 0. {
+        if dst[3] == 0 {
+            *dst = Rgba([0; 4]);
+        }
+        return;
+    }
+    if src[3] == 255 && opacity == 1. {
+        *dst = src;
+        return;
+    }
     let sa = src[3] as f32 / 255. * opacity;
     let da = dst[3] as f32 / 255.;
     let alpha = sa + da * (1. - sa);
@@ -311,14 +331,15 @@ fn sample(img: &RgbaImage, x: f64, y: f64) -> Rgba<u8> {
         }
         p[3] += a * w;
     }
-    if p[3] <= 0. {
+    let alpha = (p[3] * 255.).round() as u8;
+    if alpha == 0 {
         return Rgba([0; 4]);
     }
     Rgba([
         (p[0] / p[3]).round() as u8,
         (p[1] / p[3]).round() as u8,
         (p[2] / p[3]).round() as u8,
-        (p[3] * 255.).round() as u8,
+        alpha,
     ])
 }
 fn map_image(mosaic: RgbaImage, req: MapRequest, p: Plan) -> Result<Vec<u8>, image::ImageError> {
@@ -359,26 +380,59 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
     })?;
     let p = plan(&req);
     let mut mosaic = RgbaImage::new((p.x1 - p.x0 + 1) * SIZE, (p.y1 - p.y0 + 1) * SIZE);
-    for id in &req.layers {
-        let idx = *s.ids.get(id).ok_or_else(|| super::bad("unknown layer"))?;
-        let opacity = s.layers[idx].cfg.opacity;
-        for y in p.y0..=p.y1 {
-            for x in p.x0..=p.x1 {
+    // Process a bounded number of independent spatial tiles at once. Within
+    // each tile, preserve requested layer order and exactly the same blend.
+    // Joining out of order cannot change pixels because tile windows are disjoint.
+    let layers: Vec<(usize, f32)> = req
+        .layers
+        .iter()
+        .map(|id| {
+            let idx = *s.ids.get(id).ok_or_else(|| super::bad("unknown layer"))?;
+            Ok((idx, s.layers[idx].cfg.opacity))
+        })
+        .collect::<ApiResult<_>>()?;
+    let layers = std::sync::Arc::new(layers);
+    let mut positions = (p.y0..=p.y1).flat_map(|y| (p.x0..=p.x1).map(move |x| (x, y)));
+    let mut jobs = tokio::task::JoinSet::new();
+    loop {
+        while jobs.len() < WMS_TILE_WORKERS {
+            let Some((x, y)) = positions.next() else {
+                break;
+            };
+            let s = s.clone();
+            let layers = layers.clone();
+            jobs.spawn(async move {
                 let tile = Tile::new(p.z, x, y).map_err(super::bad)?;
-                let bytes = s.tile(idx, tile, None, gpu).await?;
-                let img = image::load_from_memory(bytes.as_ref())
-                    .map_err(|e| super::fail(e.into()))?
-                    .to_rgba8();
-                if img.width() != SIZE || img.height() != SIZE {
-                    return Err(super::bad("source tile has wrong dimensions"));
+                let mut out = RgbaImage::new(SIZE, SIZE);
+                for &(idx, opacity) in layers.iter() {
+                    let cfg = &s.layers[idx].cfg;
+                    if opacity == 0. || p.z < cfg.min_zoom || p.z > cfg.max_zoom {
+                        continue;
+                    }
+                    let bytes = s.tile_wait(idx, tile, gpu).await?;
+                    let img = image::load_from_memory(bytes.as_ref())
+                        .map_err(|e| super::fail(e.into()))?
+                        .to_rgba8();
+                    if img.width() != SIZE || img.height() != SIZE {
+                        return Err(super::bad("source tile has wrong dimensions"));
+                    }
+                    for (dst, src) in out.pixels_mut().zip(img.pixels()) {
+                        composite(dst, *src, opacity);
+                    }
                 }
-                let ox = (x - p.x0) * SIZE;
-                let oy = (y - p.y0) * SIZE;
-                for (sx, sy, px) in img.enumerate_pixels() {
-                    composite(mosaic.get_pixel_mut(ox + sx, oy + sy), *px, opacity);
-                }
-            }
+                Ok::<_, super::ApiError>((x, y, out))
+            });
         }
+        let Some(result) = jobs.join_next().await else {
+            break;
+        };
+        let (x, y, img) = result.map_err(|e| super::fail(e.into()))??;
+        image::imageops::replace(
+            &mut mosaic,
+            &img,
+            ((x - p.x0) * SIZE).into(),
+            ((y - p.y0) * SIZE).into(),
+        );
     }
     let bytes = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -507,11 +561,61 @@ mod tests {
         q.insert("LAYERS".into(), "a,b,c,d,e,f,g,h".into());
         let req = parse_map(&q, "1.3.0").unwrap();
         assert!(plan(&req).count() * req.layers.len() <= MAX_TILES);
+        q.insert(
+            "LAYERS".into(),
+            (0..32)
+                .map(|i| format!("l{i}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        let req = parse_map(&q, "1.3.0").unwrap();
+        assert!(plan(&req).count() * req.layers.len() <= MAX_TILES);
+        q.insert(
+            "LAYERS".into(),
+            (0..33)
+                .map(|i| format!("l{i}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        assert!(parse_map(&q, "1.3.0").is_err());
         q.insert("BBOX".into(), "0,0,NaN,1".into());
         assert!(parse_map(&q, "1.3.0").is_err());
     }
     #[test]
+    fn aligned_xyz_bounds_do_not_request_a_finer_zoom() {
+        let z = 14;
+        let x = 9903;
+        let y = 5122;
+        let span = 2. * ORIGIN / (1u32 << z) as f64;
+        let req = MapRequest {
+            bbox: [
+                -ORIGIN + x as f64 * span,
+                ORIGIN - (y + 2) as f64 * span,
+                -ORIGIN + (x + 2) as f64 * span,
+                ORIGIN - y as f64 * span,
+            ],
+            width: 512,
+            height: 512,
+            layers: vec!["world".into()],
+            transparent: true,
+            background: [255; 3],
+        };
+        let p = plan(&req);
+        assert_eq!(
+            (p.z, p.x0, p.x1, p.y0, p.y1, p.count()),
+            (z, x, x + 1, y, y + 1, 4)
+        );
+    }
+    #[test]
     fn alpha_and_crop() {
+        let tiny = RgbaImage::from_fn(2, 1, |x, _| {
+            if x == 0 {
+                Rgba([0, 0, 0, 0])
+            } else {
+                Rgba([255, 0, 0, 255])
+            }
+        });
+        assert_eq!(sample(&tiny, 1e-10, 0.), Rgba([0; 4]));
         let mut bg = Rgba([0, 0, 0, 0]);
         composite(&mut bg, Rgba([255, 0, 0, 128]), 1.);
         assert_eq!(bg, Rgba([255, 0, 0, 128]));

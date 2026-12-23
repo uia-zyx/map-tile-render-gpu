@@ -57,6 +57,7 @@ jobs:
           trap 'kill $!' EXIT
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
           /usr/bin/python3 tests/http_smoke.py http://localhost:8080
+          /usr/bin/python3 tests/wms_parallel_smoke.py http://localhost:8080
           /usr/bin/python3 tests/catalog_label_http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/civil_symbols_http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/xyz_export_smoke.py http://localhost:8080

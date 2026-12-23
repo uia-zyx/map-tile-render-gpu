@@ -23,7 +23,7 @@ export type MapApi={extent:()=>Bounds|null;zoom:()=>number;home:()=>void;select:
 type Props={attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
- const sources=useRef(new Map<string,{layer:TileLayer<XYZ>;url:string;off:()=>void}>());
+ const sources=useRef(new Map<string,{layer:TileLayer<XYZ>;url:string;epoch:number;refresh:()=>void;off:()=>void}>());
  const counters=useRef<TileStats>({loading:0,loaded:0,errors:0}),raf=useRef(0),[stats,setStats]=useState(counters.current),[zoom,setZoom]=useState(props.home.zoom),[coords,setCoords]=useState([props.home.lon,props.home.lat]);
  const callbacks=useRef(props);callbacks.current=props;
  const publish=()=>{if(!raf.current)raf.current=requestAnimationFrame(()=>{raf.current=0;setStats({...counters.current});});};
@@ -50,9 +50,9 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
    let entry=sources.current.get(l.id);
    if(!entry||entry.url!==url){
     if(entry){entry.off();m.removeLayer(entry.layer);}
-    const pending=new Set<AbortController>(),urls=new Set<string>();
+    const pending=new Map<object,AbortController>(),urls=new Set<string>(),inFlight=new Set<object>();
     const source=new XYZ({url,minZoom:l.min_zoom,maxZoom:l.max_zoom,wrapX:false,transition:120,crossOrigin:'anonymous',tileSize:256,tileLoadFunction:(tile,src)=>{
-      const ctrl=new AbortController();pending.add(ctrl);
+      pending.get(tile)?.abort();const ctrl=new AbortController();pending.set(tile,ctrl);
       void (async()=>{
        try{
         let response=await fetch(src,{signal:ctrl.signal});
@@ -63,19 +63,20 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
         if(ctrl.signal.aborted){URL.revokeObjectURL(obj);throw Error('cancelled');}
         urls.add(obj);const revoke=()=>{urls.delete(obj);URL.revokeObjectURL(obj);};
         image.addEventListener('load',revoke,{once:true});image.addEventListener('error',revoke,{once:true});image.src=obj;
-       }catch{tile.setState(TileState.ERROR);}
-       finally{pending.delete(ctrl);}
+       }catch{if(pending.get(tile)===ctrl&&!ctrl.signal.aborted)tile.setState(TileState.ERROR);}
+       finally{if(pending.get(tile)===ctrl)pending.delete(tile);}
       })();
     }});
-    let ownPending=0;
-    const keys=[source.on('tileloadstart',()=>{ownPending++;counters.current.loading++;publish();}),source.on('tileloadend',()=>{ownPending=Math.max(0,ownPending-1);counters.current.loading=Math.max(0,counters.current.loading-1);counters.current.loaded++;publish();}),source.on('tileloaderror',()=>{ownPending=Math.max(0,ownPending-1);counters.current.loading=Math.max(0,counters.current.loading-1);counters.current.errors++;publish();})];
+    const settle=(tile:object,error:boolean)=>{if(!inFlight.delete(tile))return;counters.current.loading=Math.max(0,counters.current.loading-1);if(error)counters.current.errors++;else counters.current.loaded++;publish();};
+    const keys=[source.on('tileloadstart',e=>{if(inFlight.has(e.tile))return;inFlight.add(e.tile);counters.current.loading++;publish();}),source.on('tileloadend',e=>settle(e.tile,false)),source.on('tileloaderror',e=>settle(e.tile,true))];
+    const cancel=()=>{for(const ctrl of pending.values())ctrl.abort();pending.clear();for(const obj of urls)URL.revokeObjectURL(obj);urls.clear();counters.current.loading=Math.max(0,counters.current.loading-inFlight.size);inFlight.clear();publish();};
     const tile=new TileLayer({source,visible:l.visible,opacity:l.opacity,minZoom:l.min_zoom-.01,maxZoom:l.max_zoom+.01,preload:0,cacheSize:128});
-    entry={layer:tile,url,off:()=>{unByKey(keys);for(const ctrl of pending)ctrl.abort();for(const obj of urls)URL.revokeObjectURL(obj);counters.current.loading=Math.max(0,counters.current.loading-ownPending);publish();}};sources.current.set(l.id,entry);m.addLayer(tile);
+    entry={layer:tile,url,epoch:props.refreshEpoch,refresh:()=>{cancel();source.refresh();},off:()=>{unByKey(keys);cancel();}};sources.current.set(l.id,entry);m.addLayer(tile);
    }
    entry.layer.setVisible(l.visible);entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(index);
   });
  },[props.layers,props.renderer]);
- useEffect(()=>{for(const entry of sources.current.values())entry.layer.getSource()?.refresh();},[props.refreshEpoch]);
+ useEffect(()=>{for(const entry of sources.current.values())if(entry.epoch!==props.refreshEpoch){entry.epoch=props.refreshEpoch;entry.refresh();}},[props.refreshEpoch]);
  useEffect(()=>{const v=map.current?.getView();if(!v)return;v.setCenter(fromLonLat([props.home.lon,props.home.lat]));v.setZoom(props.home.zoom);},[props.home]);
  useEffect(()=>{const s=region.current;if(!s)return;s.clear();if(props.bounds)s.addFeature(new Feature(fromExtent(props.bounds)));},[props.bounds]);
  useEffect(()=>{box.current?.setActive(props.selecting);map.current?.getInteractions().forEach(i=>{if(i instanceof DragPan)i.setActive(!props.selecting);});},[props.selecting]);

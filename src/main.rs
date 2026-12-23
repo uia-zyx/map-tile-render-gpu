@@ -300,6 +300,26 @@ impl App {
         style: Option<Style>,
         gpu: bool,
     ) -> ApiResult<Arc<Vec<u8>>> {
+        self.tile_admitted(id, tile, style, gpu, false).await
+    }
+    // WMS has a bounded, timed work queue. Waiting here (rather than returning
+    // a transient 503) allows it to share the same global tile budget with XYZ.
+    async fn tile_wait(
+        self: &Arc<Self>,
+        id: usize,
+        tile: Tile,
+        gpu: bool,
+    ) -> ApiResult<Arc<Vec<u8>>> {
+        self.tile_admitted(id, tile, None, gpu, true).await
+    }
+    async fn tile_admitted(
+        self: &Arc<Self>,
+        id: usize,
+        tile: Tile,
+        style: Option<Style>,
+        gpu: bool,
+        wait: bool,
+    ) -> ApiResult<Arc<Vec<u8>>> {
         let l = &self.layers[id];
         let key = (id, tile, gpu);
         if style.is_none() {
@@ -309,12 +329,24 @@ impl App {
                 }
             }
         }
-        let permit = self.permits.clone().try_acquire_owned().map_err(|_| {
+        let busy = || {
             ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "renderer busy; retry".into(),
             )
-        })?;
+        };
+        let permit = if wait {
+            self.permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| busy())?
+        } else {
+            self.permits
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| busy())?
+        };
         let result = if tile.z < l.cfg.min_zoom || tile.z > l.cfg.max_zoom {
             transparent_tile()
         } else {
