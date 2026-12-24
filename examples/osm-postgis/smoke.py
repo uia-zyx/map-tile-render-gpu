@@ -32,6 +32,16 @@ binding=json.loads(request(prefix+'/layers'))[0];assert binding['source_id']=='m
 scoped_meta=json.loads(request(prefix+'/catalog/monaco/areas'))
 assert scoped_meta==meta and any(c['name']=='kind' for c in scoped_meta['columns'])
 print('Actual Monaco scoped PostGIS metadata and inherited project filter contract PASS')
+req=urllib.request.Request(base+prefix+'/layers/buildings/query-preview',data=json.dumps({'limit':7}).encode(),headers={'Content-Type':'application/json'})
+with urllib.request.urlopen(req,timeout=30) as resp:
+    assert resp.headers.get('Cache-Control')=='no-store'
+    preview=json.load(resp)
+assert preview['executed'] is False and len(preview['parameters'])==3 and ' AND ' in preview['sql']
+extra='not-interpolated-private-literal'
+preview=json.loads(request(prefix+'/layers/buildings/query-preview',{'limit':7,'filter':{'op':'ne','column':'kind','value':extra}}))
+assert preview['executed'] is False and len(preview['parameters'])==4 and extra not in json.dumps(preview)
+print('Actual Monaco scoped read-only query template preserves inherited filters PASS')
+
 
 cap=request('/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities');assert b'OpenStreetMap' in cap and b'Attribution' in cap
 archive=request('/exports/xyz',{'zoom':z,'tile_range':{'x_min':x,'x_max':x,'y_min':y,'y_max':y},'layers':[{'id':'relief'},{'id':'buildings'}],'renderer':'cpu'})

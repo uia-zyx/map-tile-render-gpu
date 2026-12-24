@@ -684,7 +684,7 @@ pub fn compile_filter(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PreviewRequest {
+pub struct PreviewRequest {
     #[serde(default)]
     filter: Option<FilterExpr>,
     #[serde(default = "default_preview_limit")]
@@ -779,6 +779,42 @@ pub async fn project_metadata(
             "metadata serialization failed".into(),
         )
     })
+}
+/// Build a read-only SQL template for an already activated leaf. The operator
+/// binding (including inherited filters) cannot be replaced by the request.
+/// Discovery uses the existing bounded read-only metadata transaction;
+/// the generated SELECT and its parameters are never executed.
+pub async fn project_query_preview(
+    catalog: &Catalog,
+    binding: &LeafBinding,
+    req: PreviewRequest,
+) -> std::result::Result<Value, (StatusCode, String)> {
+    let bad_request = |e: anyhow::Error| (StatusCode::BAD_REQUEST, e.to_string());
+    let filter = preview_bound_filter(binding, req.filter, req.limit).map_err(bad_request)?;
+    let table = discover(catalog, binding.source_id(), &binding.table.id)
+        .await
+        .map_err(|e| (e.0, e.1))?;
+    preview_query(&table, filter.as_ref(), req.limit).map_err(bad_request)
+}
+fn preview_bound_filter(
+    binding: &LeafBinding,
+    extra: Option<FilterExpr>,
+    limit: u32,
+) -> Result<Option<FilterExpr>> {
+    ensure!(
+        (1..=MAX_PREVIEW_LIMIT).contains(&limit),
+        "preview limit must be 1..=1000"
+    );
+    let filter = match (binding.filter.clone(), extra) {
+        (Some(existing), Some(proposed)) => Some(FilterExpr::And {
+            children: vec![existing, proposed],
+        }),
+        (existing, proposed) => existing.or(proposed),
+    };
+    if let Some(f) = &filter {
+        f.validate()?;
+    }
+    Ok(filter)
 }
 async fn manifest(State(catalog): State<Arc<Catalog>>) -> Json<Value> {
     Json(catalog.public_manifest())
@@ -892,6 +928,38 @@ mod tests {
         let mut bad = config();
         bad.sources[0].tables[0].table = "places;DROP TABLE x".into();
         assert!(Catalog::new(bad).is_err());
+    }
+    #[test]
+    fn scoped_preview_preserves_binding_and_never_interpolates_values() {
+        let catalog = Catalog::new(config()).unwrap();
+        let leaf = catalog.leaf("leaf").unwrap();
+        let base = preview_bound_filter(leaf, None, 100).unwrap();
+        let injection = "' OR TRUE; DROP TABLE places; --";
+        let extra = FilterExpr::Eq {
+            column: "id".into(),
+            value: json!(injection),
+        };
+        let combined = preview_bound_filter(leaf, Some(extra), 7).unwrap();
+        let base = preview_query(&sample_meta(), base.as_ref(), 100).unwrap();
+        let preview = preview_query(&sample_meta(), combined.as_ref(), 7).unwrap();
+        assert_eq!(preview["executed"], false);
+        assert_eq!(preview["limit"], 7);
+        assert_eq!(
+            preview["parameters"].as_array().unwrap().len(),
+            base["parameters"].as_array().unwrap().len() + 1
+        );
+        assert!(preview["sql"].as_str().unwrap().contains(" AND "));
+        assert!(!preview.to_string().contains(injection));
+        assert!(preview_bound_filter(leaf, None, 0).is_err());
+        assert!(preview_bound_filter(leaf, None, 1001).is_err());
+        assert!(preview_bound_filter(
+            leaf,
+            Some(FilterExpr::IsNull {
+                column: "x;bad".into()
+            }),
+            7
+        )
+        .is_err());
     }
     #[test]
     fn filter_validates_types_and_never_interpolates_values() {

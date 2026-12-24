@@ -65,6 +65,10 @@ with tempfile.TemporaryDirectory() as d:
             draft["nodes"][0]["style"]["fill"]=color
             ok(b,"/api/projects/"+slug,"PUT",draft)
         assert tile(b,"alpha")==(255,0,0,255) and tile(b,"beta")==(0,0,255,255)
+        assert call(b,"/api/projects/alpha/layers/same/query-preview","POST",{"limit":7})[0]==400
+        assert call(b,"/api/projects/alpha/layers/unknown/query-preview","POST",{"limit":7})[0]==404
+        assert call(b,"/api/projects/unknown/layers/same/query-preview","POST",{"limit":7})[0]==404
+
         legacy_headers, legacy_bytes = ok(b,"/tiles/same/0/0/0.png?renderer=cpu")
         assert legacy_headers.get("Cache-Control")=="private, max-age=30"
         assert center(legacy_bytes)==(0,255,0,255)

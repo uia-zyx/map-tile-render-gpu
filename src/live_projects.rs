@@ -505,6 +505,26 @@ async fn scoped_metadata(
         .map_err(|(status, msg)| ApiError(status, msg))?;
     Ok(Json(m))
 }
+async fn scoped_query_preview(
+    State(s): State<Service>,
+    AxPath((k, id)): AxPath<(String, String)>,
+    Json(req): Json<catalog::PreviewRequest>,
+) -> ApiResult<Response> {
+    let app = s.get(&k).await?;
+    let layer = app
+        .ids
+        .get(&id)
+        .and_then(|i| app.layers.get(*i))
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "unknown project layer".into()))?;
+    let binding = layer
+        .catalog_leaf
+        .as_ref()
+        .ok_or_else(|| bad("selected project layer has no PostGIS catalog binding"))?;
+    let value = catalog::project_query_preview(&app.catalog, binding, req)
+        .await
+        .map_err(|(status, msg)| ApiError(status, msg))?;
+    Ok(no_store(Json(value).into_response()))
+}
 async fn scoped_health(
     State(s): State<Service>,
     AxPath(k): AxPath<String>,
@@ -634,6 +654,10 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
             get(scoped_metadata),
         )
         .route("/api/projects/{slug}/layers", get(scoped_layers))
+        .route(
+            "/api/projects/{slug}/layers/{id}/query-preview",
+            post(scoped_query_preview).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route(
             "/api/projects/{slug}/tiles/{id}/{z}/{x}/{y}",
             get(scoped_tile),
@@ -1328,6 +1352,36 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c["name"] == "id"));
+            let preview_path = format!("{path}/layers/same/query-preview");
+            let (st, preview) =
+                call(&routes, "POST", &preview_path, Some(json!({"limit":7}))).await;
+            assert_eq!(st, StatusCode::OK);
+            let preview = value(&preview);
+            assert_eq!(preview["executed"], false);
+            assert_eq!(preview["parameters"].as_array().unwrap().len(), 3);
+            assert!(preview["sql"].as_str().unwrap().contains(" AND "));
+            let (st, preview) = call(&routes, "POST", &preview_path, Some(json!({"limit":7,"filter":{"op":"ne","column":"id","value":"literal-not-displayed"}}))).await;
+            assert_eq!(st, StatusCode::OK);
+            let preview = value(&preview);
+            assert_eq!(preview["parameters"].as_array().unwrap().len(), 4);
+            assert!(!preview.to_string().contains("literal-not-displayed"));
+            assert_eq!(
+                call(
+                    &routes,
+                    "POST",
+                    &format!("{path}/layers/not-this-layer/query-preview"),
+                    Some(json!({"limit":7}))
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                call(&routes, "POST", &preview_path, Some(json!({"limit":1001})))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
             let (st, tile) = call(
                 &routes,
                 "GET",

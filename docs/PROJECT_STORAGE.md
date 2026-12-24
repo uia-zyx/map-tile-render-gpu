@@ -143,6 +143,18 @@ current map view, styles, visibility, opacity and layer order within the existin
 The native structure modal can add operator-configured aliases, catalog tables or already installed local GeoJSON assets, create groups/layers, move nodes without cycles and edit one typed comparison per layer/group using actual table metadata. The complete filter tree remains available via the typed document API; complex existing expressions are retained unless explicitly replaced. Group filters require one compatible catalog table in all children; local GeoJSON filters and uploads remain unsupported.
 
 `GET /api/projects/{slug}/available-sources` lists operator-approved aliases and catalog tables for the picker; `GET /api/projects/{slug}/catalog/{source}/{table}` reuses bounded, read-only table metadata with no actual row values.
+
+For a selected active PostGIS leaf, `POST /api/projects/{slug}/layers/{layer_id}/query-preview` builds an SQL template from the server-resolved binding. The persisted source's own filters, inherited group filters and leaf filter are retained; an optional typed condition is added with AND for the template only. Request examples:
+
+```json
+{"limit":100}
+```
+
+```json
+{"limit":100,"filter":{"op":"gte","column":"priority","value":2}}
+```
+
+The generated SELECT is not executed and no project settings are changed. Only existing bounded read-only table metadata is queried. Values are not echoed, SQL is parameterized, the response has `executed:false` and parameter types, and successful responses use `Cache-Control: no-store`. Limit 1–1000; 32 KiB request body; existing filter depth/node/value bounds apply to the combined filter. The request cannot choose a different source/table/connection; unknown project/leaf is rejected, and non-catalog layers do not support this preview. In Studio open **Data and filters** of a selected leaf, then form SQL; optionally add a typed condition without changing the map.
 Project namespaces are not authentication or database tenant boundaries.
 
 ## Future AI chat-to-layer proposal
