@@ -747,6 +747,11 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
     for preset in builtin::Preset::ALL {
         let key = format!("example-{}", preset.slug());
         if let Some(mut existing) = service.store.read_active(&key)? {
+            // Refresh only the known example's immutable bundled catalog.
+            // Legacy digest references and custom project styles remain intact.
+            if let Some(path) = service.store.optional_pattern_root(&key)? {
+                builtin::install(&PatternStore::at(&path)?)?;
+            }
             if preset == builtin::Preset::RussianTopo
                 && builtin::upgrade_russian_road_masks(&mut existing)?
             {

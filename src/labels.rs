@@ -42,6 +42,14 @@ pub enum FontFamily {
     LiberationSans,
     LiberationSerif,
     NotoSans,
+    #[serde(rename = "dejavu_sans_condensed")]
+    DejaVuSansCondensed,
+    #[serde(rename = "dejavu_serif_condensed")]
+    DejaVuSerifCondensed,
+    #[serde(rename = "dejavu_sans_mono")]
+    DejaVuSansMono,
+    LiberationMono,
+    NotoSerif,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,18 +65,24 @@ pub enum FontSlant {
     Normal,
     Italic,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FontFace {
     pub font_family: FontFamily,
     pub font_weight: FontWeight,
     pub font_slant: FontSlant,
 }
-const FAMILIES: [FontFamily; 5] = [
+const FAMILIES: [FontFamily; 10] = [
     FontFamily::DejaVuSans,
     FontFamily::DejaVuSerif,
     FontFamily::LiberationSans,
     FontFamily::LiberationSerif,
     FontFamily::NotoSans,
+    FontFamily::DejaVuSansCondensed,
+    FontFamily::DejaVuSerifCondensed,
+    FontFamily::DejaVuSansMono,
+    FontFamily::LiberationMono,
+    FontFamily::NotoSerif,
 ];
 const WEIGHTS: [FontWeight; 2] = [FontWeight::Regular, FontWeight::Bold];
 const SLANTS: [FontSlant; 2] = [FontSlant::Normal, FontSlant::Italic];
@@ -173,10 +187,13 @@ impl LabelStyle {
         (text.chars().count() <= MAX_TEXT_CHARS).then_some(text)
     }
 }
-// Finite caches: at most 5*4 allowlisted faces. Outline parsing is only
+// Finite caches: at most 10*4 allowlisted faces. Outline parsing is only
 // necessary for the faces a map actually uses, not to advertise the catalog.
 type FontSlot = OnceLock<std::result::Result<Font, String>>;
-static FONTS: OnceLock<[FontSlot; 20]> = OnceLock::new();
+const FONT_COUNT: usize = FAMILIES.len() * WEIGHTS.len() * SLANTS.len();
+static FONTS: OnceLock<[FontSlot; FONT_COUNT]> = OnceLock::new();
+type PreviewSlot = OnceLock<std::result::Result<Vec<u8>, String>>;
+static FONT_PREVIEWS: OnceLock<[PreviewSlot; FONT_COUNT]> = OnceLock::new();
 static FONT_CATALOG: OnceLock<Vec<FontFace>> = OnceLock::new();
 fn font_index(face: FontFace) -> usize {
     face.font_family as usize * 4 + face.font_weight as usize * 2 + face.font_slant as usize
@@ -207,6 +224,31 @@ fn font_data(face: FontFace) -> Result<Vec<u8>> {
             "LiberationSerif",
             ["-Regular", "-Italic", "-Bold", "-BoldItalic"],
         ),
+        FontFamily::DejaVuSansCondensed => (
+            &["dejavu"],
+            "DejaVuSansCondensed",
+            ["", "-Oblique", "-Bold", "-BoldOblique"],
+        ),
+        FontFamily::DejaVuSerifCondensed => (
+            &["dejavu"],
+            "DejaVuSerifCondensed",
+            ["", "-Italic", "-Bold", "-BoldItalic"],
+        ),
+        FontFamily::DejaVuSansMono => (
+            &["dejavu"],
+            "DejaVuSansMono",
+            ["", "-Oblique", "-Bold", "-BoldOblique"],
+        ),
+        FontFamily::LiberationMono => (
+            &["liberation2", "liberation"],
+            "LiberationMono",
+            ["-Regular", "-Italic", "-Bold", "-BoldItalic"],
+        ),
+        FontFamily::NotoSerif => (
+            &["noto"],
+            "NotoSerif",
+            ["-Regular", "-Italic", "-Bold", "-BoldItalic"],
+        ),
         FontFamily::NotoSans => (
             &["noto"],
             "NotoSans",
@@ -233,11 +275,8 @@ fn font(face: FontFace) -> Result<&'static Font> {
             let read = || -> Result<Font> {
                 let loaded = Font::from_bytes(font_data(face)?, FontSettings::default())
                     .map_err(anyhow::Error::msg)?;
-                if ('А'..='я')
-                    .chain(['Ё', 'ё'])
-                    .any(|ch| loaded.lookup_glyph_index(ch) == 0)
-                {
-                    bail!("font lacks required Cyrillic glyphs");
+                if basic_label_chars().any(|ch| loaded.lookup_glyph_index(ch) == 0) {
+                    bail!("font lacks required basic Latin or Cyrillic glyphs");
                 }
                 Ok(loaded)
             };
@@ -245,6 +284,17 @@ fn font(face: FontFace) -> Result<&'static Font> {
         })
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))
+}
+const PREVIEW_TEXT: &str = "Москва · Monaco 123";
+/// Only the inspected basic alphabets/numerals and preview glyphs are advertised.
+/// No language-complete or complex-script shaping claim.
+fn basic_label_chars() -> impl Iterator<Item = char> {
+    ('А'..='я')
+        .chain(['Ё', 'ё'])
+        .chain('A'..='Z')
+        .chain('a'..='z')
+        .chain('0'..='9')
+        .chain(['·'])
 }
 fn catalog_face(face: FontFace) -> bool {
     let Ok(data) = font_data(face) else {
@@ -255,7 +305,7 @@ fn catalog_face(face: FontFace) -> bool {
     };
     // Cheap cmap/outline-presence probe; fontdue still validates and prepares
     // complete glyph outlines if a face is applied. No missing-face fallback.
-    ('А'..='я').chain(['Ё', 'ё']).all(|ch| {
+    basic_label_chars().all(|ch| {
         parsed
             .glyph_index(ch)
             .is_some_and(|id| id.0 != 0 && parsed.glyph_bounding_box(id).is_some())
@@ -288,6 +338,129 @@ pub fn available_fonts() -> Vec<FontFace> {
         .copied()
         .filter(|face| !font_slot(*face).get().is_some_and(|r| r.is_err()))
         .collect()
+}
+
+/// Metadata for the same finite, actually installed faces used by the renderer.
+#[derive(Clone, Debug, Serialize)]
+pub struct FontCatalogEntry {
+    pub face: FontFace,
+    pub family_name: &'static str,
+    pub category: &'static str,
+    pub package: &'static str,
+    pub license: &'static str,
+    pub scripts: [&'static str; 2],
+}
+fn font_metadata(face: FontFace) -> FontCatalogEntry {
+    let (family_name, category, package, license) = match face.font_family {
+        FontFamily::DejaVuSans => (
+            "DejaVu Sans",
+            "sans",
+            "fonts-dejavu-core / fonts-dejavu-extra",
+            "Bitstream Vera / DejaVu",
+        ),
+        FontFamily::DejaVuSerif => (
+            "DejaVu Serif",
+            "serif",
+            "fonts-dejavu-core / fonts-dejavu-extra",
+            "Bitstream Vera / DejaVu",
+        ),
+        FontFamily::DejaVuSansCondensed => (
+            "DejaVu Sans Condensed",
+            "condensed",
+            "fonts-dejavu-extra",
+            "Bitstream Vera / DejaVu",
+        ),
+        FontFamily::DejaVuSerifCondensed => (
+            "DejaVu Serif Condensed",
+            "condensed",
+            "fonts-dejavu-extra",
+            "Bitstream Vera / DejaVu",
+        ),
+        FontFamily::DejaVuSansMono => (
+            "DejaVu Sans Mono",
+            "mono",
+            "fonts-dejavu-core / fonts-dejavu-extra",
+            "Bitstream Vera / DejaVu",
+        ),
+        FontFamily::LiberationSans => (
+            "Liberation Sans",
+            "sans",
+            "fonts-liberation2",
+            "SIL OFL 1.1",
+        ),
+        FontFamily::LiberationSerif => (
+            "Liberation Serif",
+            "serif",
+            "fonts-liberation2",
+            "SIL OFL 1.1",
+        ),
+        FontFamily::LiberationMono => (
+            "Liberation Mono",
+            "mono",
+            "fonts-liberation2",
+            "SIL OFL 1.1",
+        ),
+        FontFamily::NotoSans => ("Noto Sans", "sans", "fonts-noto-core", "SIL OFL 1.1"),
+        FontFamily::NotoSerif => ("Noto Serif", "serif", "fonts-noto-core", "SIL OFL 1.1"),
+    };
+    FontCatalogEntry {
+        face,
+        family_name,
+        category,
+        package,
+        license,
+        scripts: ["Latn", "Cyrl"],
+    }
+}
+pub fn font_catalog() -> Vec<FontCatalogEntry> {
+    available_fonts().into_iter().map(font_metadata).collect()
+}
+/// Fixed text/size, exact renderer font, bounded cache (40 previews max).
+/// Requests cannot supply arbitrary text, paths, fonts, dimensions or URLs.
+pub fn font_preview(face: FontFace) -> Result<Vec<u8>> {
+    let slot =
+        &FONT_PREVIEWS.get_or_init(|| std::array::from_fn(|_| OnceLock::new()))[font_index(face)];
+    let preview = slot.get_or_init(|| {
+        let render = || -> Result<Vec<u8>> {
+            let style = LabelStyle {
+                font_family: face.font_family,
+                font_weight: face.font_weight,
+                font_slant: face.font_slant,
+                size: 22.,
+                halo_width: 0.,
+                ..LabelStyle::default()
+            };
+            style.validate()?;
+            let layout = TextLayout::new(PREVIEW_TEXT, &style)?
+                .context("font preview exceeds layout budget")?;
+            let (w, h) = (layout.width as usize, layout.height as usize);
+            let (width, height) = (384usize, 48usize);
+            if w + 4 > width || h > height {
+                bail!("font preview is too large");
+            }
+            let (text, _) = layout.masks(&style)?;
+            let mut image = image::RgbaImage::new(width as u32, height as u32);
+            for y in 0..h {
+                for x in 0..w {
+                    image.put_pixel(
+                        (x + 4) as u32,
+                        (y + (height - h) / 2) as u32,
+                        image::Rgba([31, 41, 46, text[y * w + x]]),
+                    );
+                }
+            }
+            // Text layout includes a two-pixel pad; the maximum preview width
+            // also leaves four pixels for the left inset.
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image).write_to(&mut out, image::ImageFormat::Png)?;
+            Ok(out.into_inner())
+        };
+        render().map_err(|e| e.to_string())
+    });
+    preview
+        .as_ref()
+        .map(Clone::clone)
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// One global XYZ pixel grid, independent of which tile was requested.
@@ -733,6 +906,34 @@ mod tests {
             .unwrap()
             .get("font_family")
             .is_none());
+    }
+    #[test]
+    fn real_font_catalog_and_preview_match_renderer_faces() {
+        let catalog = font_catalog();
+        assert_eq!(catalog.len(), available_fonts().len());
+        assert!(!catalog.is_empty() && catalog.len() <= FONT_COUNT);
+        let mut distinct = std::collections::BTreeSet::new();
+        for entry in catalog {
+            assert!(distinct.insert(font_index(entry.face)));
+            assert_eq!(entry.scripts, ["Latn", "Cyrl"]);
+            assert!(!entry.license.is_empty() && !entry.package.is_empty());
+            let rendered = font_preview(entry.face).unwrap();
+            assert_eq!(rendered, font_preview(entry.face).unwrap());
+            let pixels = image::load_from_memory(&rendered).unwrap().to_rgba8();
+            assert_eq!(pixels.dimensions(), (384, 48));
+            assert!(pixels.pixels().filter(|p| p[3] > 128).count() > 200);
+            assert!(pixels.pixels().any(|p| p[3] == 0));
+        }
+        let regular = font_preview(FontFace::default()).unwrap();
+        let bold = font_preview(FontFace {
+            font_weight: FontWeight::Bold,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_ne!(regular, bold);
+        assert!(serde_json::from_value::<FontFace>(serde_json::json!({
+            "font_family":"dejavu_sans","font_weight":"regular","font_slant":"normal","path":"/tmp/f"
+        })).is_err());
     }
     #[test]
     fn actual_dejavu_cyrillic_glyphs_not_placeholder() {

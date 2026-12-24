@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react';
 import {Palette,RotateCcw,Check,Save,Type,MapPin,MoveHorizontal,Square,SlidersHorizontal} from 'lucide-react';
-import type {FontFace,LabelStyle,Layer,Rgba,Style,Template,MaskSource,SpatialMask} from '../types';
+import type {LabelStyle,Layer,Rgba,Style,Template,MaskSource,SpatialMask} from '../types';
 import {availableFonts,DEFAULT_FONT,fontKey,normalizeFont,clamp,hex,normalizeStyle,validLabelFields,rgba,topoStyle,mergeBasicStyle} from '../domain';
 import {PatternOptions} from './PatternOptions';
 import {PointAssetOptions} from './PointAssetOptions';
@@ -9,12 +9,13 @@ import {PointDeclutterOptions} from './PointDeclutterOptions';
 import {BuildingAggregationOptions} from './BuildingAggregationOptions';
 import {LineAppearanceOptions} from './LineAppearanceOptions';
 import {CasingOptions,SymbolOptions,HatchOptions} from './SymbolizationOptions';
+import {FontCatalogDialog,fontDisplayName} from './FontCatalogDialog';
 type Props={spatialMaskSupport?:boolean;layers?:Layer[];lineOptionsSupport?:boolean;pointOutlineSupport?:boolean;featureFillSupport?:boolean;layer:Layer;zoom:number;onApply:(s:Style|null)=>void;templates:Template[];onSaveTemplate:(t:Template)=>boolean;labelSupport:boolean;dashSupport:boolean;casingSupport:boolean;symbolSupport:boolean;hatchSupport:boolean;patternSupport?:boolean;pointAssetSupport?:boolean;civilSymbolSupport?:boolean;patternPrefix?:string;labelFonts?:unknown};
 const labelDefault:LabelStyle={field:'name',size:14,color:[.12,.16,.19,1],halo:[1,1,1,1],halo_width:1.5,placement:'auto',suffix:'',repeat_distance:256,min_zoom:0,max_zoom:22};
 function ColorField({name,value,onChange}:{name:string;value:Rgba;onChange:(c:Rgba)=>void}){return <div className="color-field"><label>{name}</label><input type="color" aria-label={name+' цвет'} value={hex(value)} onChange={e=>onChange(rgba(e.target.value,value[3]))}/><input aria-label={name+' альфа'} type="range" min="0" max="1" step=".05" value={value[3]} onChange={e=>onChange([...value.slice(0,3),Number(e.target.value)] as Rgba)}/><output>{Math.round(value[3]*100)}%</output></div>}
 function NumberField({name,value,min,max,step=.25,onChange}:{name:string;value:number;min:number;max:number;step?:number;onChange:(n:number)=>void}){return <label className="field">{name}<input type="number" min={min} max={max} step={step} value={value} onChange={e=>{if(e.target.value!==''&&Number.isFinite(Number(e.target.value)))onChange(clamp(Number(e.target.value),min,max));}}/></label>}
 export function StyleEditor(p:Props){
- const source=p.layer.style, [draft,setDraft]=useState<Style|null>(p.layer.override??source),[template,setTemplate]=useState(''),[name,setName]=useState(''),[message,setMessage]=useState('');
+ const source=p.layer.style, [draft,setDraft]=useState<Style|null>(p.layer.override??source),[template,setTemplate]=useState(''),[name,setName]=useState(''),[message,setMessage]=useState(''),[fontCatalogOpen,setFontCatalogOpen]=useState(false);
  // Parent update caused by our own Apply/Reset must not erase its feedback.
  // External style refreshes/persistence still clear stale local notices.
  const ownAction=useRef<{id:string;source:Style|null;override:Style|null}|null>(null);
@@ -28,8 +29,6 @@ export function StyleEditor(p:Props){
  const fonts=availableFonts(p.labelFonts),chosenFont=label?normalizeFont(label):DEFAULT_FONT;
  const chosenKey=chosenFont?fontKey(chosenFont):'';
  const unsupportedFont=!!label&&(!chosenFont||(p.labelFonts!==undefined?!fonts.some(f=>fontKey(f)===chosenKey):chosenKey!==fontKey(DEFAULT_FONT)));
- const fontNames:Record<FontFace['font_family'],string>={dejavu_sans:'DejaVu Sans',dejavu_serif:'DejaVu Serif',liberation_sans:'Liberation Sans',liberation_serif:'Liberation Serif',noto_sans:'Noto Sans'};
- const fontName=(f:FontFace)=>fontNames[f.font_family]+' · '+(f.font_weight==='bold'?'Полужирный':'Обычный')+(f.font_slant==='italic'?' · Курсив':'');
  const editLabel=(change:Partial<LabelStyle>)=>edit({label:{...(label??labelDefault),...change}});
  const dirty=JSON.stringify(draft)!==JSON.stringify(p.layer.override??source);
  const geometry=(p.layer.geometry_type||'').toLowerCase(),known=!!geometry&&!/geometry|collection|mixed|unknown/.test(geometry);
@@ -56,7 +55,8 @@ export function StyleEditor(p:Props){
    {!p.labelSupport?<p className="muted small">Сервер не подтвердил поддержку надписей.</p>:<>
     <label className="checkbox-row"><input type="checkbox" checked={!!label} onChange={e=>edit({label:e.target.checked?structuredClone(labelDefault):null})}/>Показывать подписи</label>
     {label&&<><label className="field">Поле атрибутов<input value={label.field} maxLength={129} placeholder="name / tags.ref" onChange={e=>editLabel({field:e.target.value})}/></label>
-    {fonts.length>0?<label className="field">Шрифт и начертание<select value={chosenKey} onChange={e=>{const f=fonts.find(x=>fontKey(x)===e.target.value);if(f)editLabel(f);}}>{unsupportedFont&&<option value={chosenKey} disabled>Недоступное начертание</option>}{fonts.map(f=><option key={fontKey(f)} value={fontKey(f)}>{fontName(f)}</option>)}</select></label>:<p className="small muted">{p.labelFonts===undefined?'Сервер не предоставил каталог; доступен прежний DejaVu Sans.':'Нет доступных шрифтов с кириллицей на сервере.'}</p>}
+    {fonts.length>0?<label className="field">Шрифт и начертание<select value={chosenKey} onChange={e=>{const f=fonts.find(x=>fontKey(x)===e.target.value);if(f)editLabel(f);}}>{unsupportedFont&&<option value={chosenKey} disabled>Недоступное начертание</option>}{fonts.map(f=><option key={fontKey(f)} value={fontKey(f)}>{fontDisplayName(f)}</option>)}</select></label>:<p className="small muted">{p.labelFonts===undefined?'Сервер не предоставил каталог; доступен прежний DejaVu Sans.':'Нет доступных шрифтов с кириллицей на сервере.'}</p>}
+    {fonts.length>0&&<><button type="button" className="secondary wide" onClick={()=>setFontCatalogOpen(true)}><Type size={15}/> Библиотека шрифтов · {fonts.length}</button>{fontCatalogOpen&&<FontCatalogDialog faces={fonts} selected={chosenKey} close={()=>setFontCatalogOpen(false)} onSelect={face=>{editLabel(face);setFontCatalogOpen(false);}}/>}</>}
     {unsupportedFont&&<p className="warning-text small">Выбранный шрифт недоступен; стиль не будет отправлен с подменой.</p>}
     <div className="field-grid"><NumberField name="Размер, px" value={label.size} min={8} max={32} step={1} onChange={size=>editLabel({size})}/><NumberField name="Ореол, px" value={label.halo_width} min={0} max={3} onChange={halo_width=>editLabel({halo_width})}/></div>
     <ColorField name="Текст" value={label.color} onChange={color=>editLabel({color})}/><ColorField name="Ореол" value={label.halo} onChange={halo=>editLabel({halo})}/>

@@ -69,7 +69,7 @@ def validate_style(s):
     if 'label' in s:
         r=s['label'];req={'field','size','color','halo','halo_width','placement','suffix','repeat_distance','min_zoom','max_zoom'}
         check(keys(r,req|{'priority_field','font_family','font_weight','font_slant'},req) and r['field'] in ('name','ELEV') and r['placement'] in ('point','line','polygon','auto') and isinstance(r['suffix'],str) and len(r['suffix'])<=40,'invalid label field or attributes')
-        check(r.get('font_family','dejavu_sans') in ('dejavu_sans','dejavu_serif','liberation_sans','liberation_serif','noto_sans') and r.get('font_weight','regular') in ('regular','bold') and r.get('font_slant','normal') in ('normal','italic'),'invalid font')
+        check(r.get('font_family','dejavu_sans') in ('dejavu_sans','dejavu_serif','liberation_sans','liberation_serif','noto_sans','dejavu_sans_condensed','dejavu_serif_condensed','dejavu_sans_mono','liberation_mono','noto_serif') and r.get('font_weight','regular') in ('regular','bold') and r.get('font_slant','normal') in ('normal','italic'),'invalid font')
         check(number(r['size'],8,32) and rgba(r['color']) and rgba(r['halo']) and number(r['halo_width'],0,3),'invalid label appearance')
         check(r['repeat_distance']==0 or number(r['repeat_distance'],96,1024),'invalid label repeat distance')
         check(type(r['min_zoom']) is int and type(r['max_zoom']) is int and 0<=r['min_zoom']<=r['max_zoom']<=22,'invalid label zoom interval')

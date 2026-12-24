@@ -496,11 +496,35 @@ pub fn install(store: &PatternStore) -> Result<()> {
     }
     Ok(())
 }
-/// Enumerate only actual assets in this scope, even when another project uses
-/// the same immutable digest. Never return paths, source XML, or aliases.
+/// Existing preset installations used the upload root. The four unchanged
+/// style-sign assets form an unambiguous indication that this scope already
+/// opted into the public bundled library. New installations have a separately
+/// bounded trusted namespace. Ordinary scopes are not automatically populated.
+fn already_installed(store: &PatternStore) -> Result<bool> {
+    if store.has_trusted_library()? {
+        return Ok(true);
+    }
+    for id in [
+        "civil-point-russian",
+        "civil-point-osm",
+        "civil-point-usgs",
+        "civil-point-european",
+    ] {
+        if store.get(&entry(id)?.asset_id).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// Enumerate only actual assets in this scope. Refresh an existing explicitly
+/// installed library with immutable server-owned content, retaining old PNGs and
+/// references. No ordinary-project allocation, arbitrary file or cross-scope ID.
 pub fn list(store: &PatternStore) -> Result<Value> {
     if !store.enabled() {
         return Ok(json!({"symbols":[]}));
+    }
+    if already_installed(store)? {
+        install(store)?;
     }
     let mut present = Vec::new();
     for e in entries()? {
@@ -819,6 +843,62 @@ mod tests {
             _ => {}
         });
         assert!(!upgrade_russian_road_masks(&mut draft)?);
+        Ok(())
+    }
+    #[test]
+    fn legacy_full_upload_root_can_refresh_library_without_hash_rewrite() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source_root = root.path().join("source");
+        let source = PatternStore::at(&source_root)?;
+        install(&source)?;
+        let legacy_root = root.path().join("old-preset");
+        let legacy = PatternStore::at(&legacy_root)?;
+        for id in [
+            "civil-point-russian",
+            "civil-point-osm",
+            "civil-point-usgs",
+            "civil-point-european",
+        ] {
+            let hash = &entry(id)?.asset_id;
+            std::fs::copy(
+                source_root
+                    .join(".trusted-builtins")
+                    .join(format!("{hash}.png")),
+                legacy_root.join(format!("{hash}.png")),
+            )?;
+        }
+        // An older, user-referenced symbol must stay accessible even when
+        // new automatic signs have different content IDs.
+        let old = source.import_trusted_svg(br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="7" fill="#123456"/></svg>"##)?;
+        let old_path = legacy_root.join(format!("{old}.png"));
+        std::fs::copy(
+            source_root
+                .join(".trusted-builtins")
+                .join(format!("{old}.png")),
+            &old_path,
+        )?;
+        let old_pixels = legacy.get(&old)?.pixels.clone();
+        let old_bytes = std::fs::read(&old_path)?;
+        for i in 0..123 {
+            std::fs::write(legacy_root.join(format!("legacy-file-{i}")), b"retained")?;
+        }
+        assert_eq!(std::fs::read_dir(&legacy_root)?.count(), 128);
+        assert_eq!(
+            list(&legacy)?["symbols"].as_array().unwrap().len(),
+            SVG.len()
+        );
+        assert!(legacy.get(&entry("hospital")?.asset_id).is_ok());
+        assert_eq!(legacy.get(&old)?.pixels, old_pixels);
+        assert_eq!(std::fs::read(&old_path)?, old_bytes);
+        let restarted = PatternStore::at(&legacy_root)?;
+        assert_eq!(
+            list(&restarted)?["symbols"].as_array().unwrap().len(),
+            SVG.len()
+        );
+        assert_eq!(restarted.get(&old)?.pixels, old_pixels);
+        let ordinary = PatternStore::at(&root.path().join("ordinary"))?;
+        assert!(list(&ordinary)?["symbols"].as_array().unwrap().is_empty());
+        assert!(ordinary.get(&entry("hospital")?.asset_id).is_err());
         Ok(())
     }
     #[test]

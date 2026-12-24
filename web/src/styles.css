@@ -104,3 +104,22 @@
 /* Generic compositing swatch; this is a colour example, not map imagery. */
 .composition-sample{height:28px;border-radius:6px;overflow:hidden;isolation:isolate;background:linear-gradient(90deg,#c7dca0 0 33.333%,#88b6d2 33.333% 66.667%,#b89577 66.667%);position:relative;margin:4px 0}
 .composition-sample-source{position:absolute;inset:5px 16%;border-radius:3px;background:linear-gradient(90deg,#484848,#bfbfbf,#ffffff);pointer-events:none}
+/* Universal server font library: six actual font previews per page. */
+.font-catalog-modal{box-sizing:border-box;width:min(820px,calc(100vw - 24px));max-height:calc(100dvh - 24px);overflow:auto;border:1px solid var(--line);border-radius:16px;background:var(--panel);color:var(--text);padding:20px;margin:auto;box-shadow:var(--shadow)}
+.font-catalog-modal::backdrop{background:#10263b66;backdrop-filter:blur(4px)}
+.font-catalog-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.font-catalog-header h2{display:flex;align-items:center;gap:9px;font-size:19px;margin:0 0 5px}
+.font-catalog-header p{margin:0}.font-catalog-header button{flex:none}
+.font-catalog-filters{margin:16px 0 12px}.font-search span{display:flex;align-items:center;gap:6px}
+.font-catalog-selects{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.font-catalog-selects select,.font-search input{width:100%;min-width:0}
+.font-catalog-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.font-card{display:flex;flex-direction:column;align-items:stretch;text-align:left;gap:7px;min-width:0;padding:12px;border:1px solid var(--line);border-radius:11px;background:var(--panel);color:var(--text);white-space:normal}
+.font-card:hover:not(:disabled),.font-card[aria-pressed=true]{border-color:#378b9a;outline:1px solid #378b9a}
+.font-card:disabled{opacity:.7}.font-card-title{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.font-card-preview{display:block;border:1px solid #dfe4ea;background:#fff;border-radius:6px;min-height:44px;overflow:hidden}
+.font-card-preview img{display:block;width:100%;height:auto;max-height:48px;object-fit:contain;object-position:left center}
+.font-card-preview small{color:#455263;padding:3px 8px;display:block}
+.font-card-meta,.font-card small{font-size:11px;overflow-wrap:anywhere;opacity:.8}
+.font-catalog-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px}
+@media(max-width:600px){.font-catalog-modal{padding:12px}.font-catalog-grid{grid-template-columns:minmax(0,1fr)}.font-catalog-selects{grid-template-columns:repeat(2,minmax(0,1fr))}.font-catalog-selects>.field:first-child{grid-column:1/-1}.font-catalog-footer{font-size:12px}}

@@ -1,6 +1,6 @@
 export type Renderer='auto'|'cpu'|'gpu';
 export type Rgba=[number,number,number,number];
-export type FontFace={font_family:"dejavu_sans"|"dejavu_serif"|"liberation_sans"|"liberation_serif"|"noto_sans";font_weight:"regular"|"bold";font_slant:"normal"|"italic"};
+export type FontFace={font_family:"dejavu_sans"|"dejavu_serif"|"liberation_sans"|"liberation_serif"|"noto_sans"|"dejavu_sans_condensed"|"dejavu_serif_condensed"|"dejavu_sans_mono"|"liberation_mono"|"noto_serif";font_weight:"regular"|"bold";font_slant:"normal"|"italic"};
 export type LabelStyle=Partial<FontFace>&{field:string;size:number;color:Rgba;halo:Rgba;halo_width:number;placement:"auto"|"point"|"line"|"polygon";suffix:string;priority_field?:string;repeat_distance:number;min_zoom:number;max_zoom:number};
 export type CasingStyle={color:Rgba;width:number};
 export type SymbolStyle={shape:'circle'|'square'|'triangle'|'diamond';anchor:'center'|'bottom'};

@@ -331,6 +331,36 @@ mod tests {
             .is_none());
     }
     #[test]
+    fn compact_signs_have_visible_ink_at_nominal_small_sizes() {
+        for (i, rule) in RULES.iter().enumerate() {
+            let rgba = &theme_glyphs(true).unwrap()[i].pixels;
+            let size = rule.size as u32;
+            let small =
+                image::imageops::resize(rgba, size, size, image::imageops::FilterType::Triangle);
+            let ink = small
+                .pixels()
+                .filter(|p| p[3] >= 100 && p[0] < 100 && p[1] < 100 && p[2] < 100)
+                .count();
+            assert!(
+                ink >= 7,
+                "{}: insufficient ink at {}px ({ink})",
+                rule.id,
+                size
+            );
+            assert!(
+                small.pixels().any(|p| p[3] < 100),
+                "{}: no transparent margin",
+                rule.id
+            );
+            assert!(
+                rgba.pixels()
+                    .any(|p| p[3] > 128 && p[0] < 30 && p[0] == p[1] && p[1] == p[2]),
+                "{}: no black ink",
+                rule.id
+            );
+        }
+    }
+    #[test]
     fn exact_classes_scale_and_assets() {
         assert_eq!(glyphs().unwrap().len(), RULES.len());
         assert_eq!(theme_glyphs(true).unwrap().len(), RULES.len());

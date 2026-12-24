@@ -618,6 +618,16 @@ async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
         serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"layer_blend":true,"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
+async fn label_font_catalog() -> Json<Vec<labels::FontCatalogEntry>> {
+    Json(labels::font_catalog())
+}
+async fn label_font_preview(Query(face): Query<labels::FontFace>) -> ApiResult<Response> {
+    let data = tokio::task::spawn_blocking(move || labels::font_preview(face))
+        .await
+        .map_err(|e| fail(e.into()))?
+        .map_err(bad)?;
+    Ok(image_response(data))
+}
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
     Json(s.layers.iter().map(|l|{
         let c=&l.cfg;
@@ -722,6 +732,8 @@ async fn main() -> Result<()> {
     let router = Router::new()
         .route("/docs", get(docs))
         .route("/healthz", get(health))
+        .route("/fonts", get(label_font_catalog))
+        .route("/fonts/preview", get(label_font_preview))
         .route("/ai/style/status", get(ai::status))
         .route("/ai/agent/status", get(ai_agent::status))
         .route(
@@ -799,6 +811,60 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tile_cache_tests {
     use super::*;
+    #[tokio::test]
+    async fn font_catalog_http_and_bounded_preview() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let routes = Router::new()
+            .route("/fonts", get(label_font_catalog))
+            .route("/fonts/preview", get(label_font_preview));
+        let response = routes
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/fonts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let catalog: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert!(catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["face"]["font_family"] == "dejavu_sans"));
+        let uri = "/fonts/preview?font_family=dejavu_sans&font_weight=regular&font_slant=normal";
+        let preview = routes
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::OK);
+        assert_eq!(preview.headers()[header::CONTENT_TYPE], "image/png");
+        let body = to_bytes(preview.into_body(), 128 * 1024).await.unwrap();
+        assert_eq!(
+            image::load_from_memory(&body)
+                .unwrap()
+                .to_rgba8()
+                .dimensions(),
+            (384, 48)
+        );
+        for uri in [
+            "/fonts/preview?font_family=../../etc/passwd&font_weight=regular&font_slant=normal",
+            "/fonts/preview?font_family=dejavu_sans&font_weight=regular",
+            "/fonts/preview?font_family=dejavu_sans&font_weight=regular&font_slant=normal&text=arbitrary"
+        ] {
+            let response=routes.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(),StatusCode::BAD_REQUEST);
+        }
+    }
     #[test]
     fn shared_transparent_png() {
         let a = transparent_tile();

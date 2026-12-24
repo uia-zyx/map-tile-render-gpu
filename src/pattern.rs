@@ -30,6 +30,10 @@ use tokio::sync::Semaphore;
 pub const MAX_UPLOAD: usize = 512 * 1024;
 const MAX_EDGE: u32 = 256;
 const MAX_ASSETS: usize = 128;
+// Immutable repository SVG generations are separate from operator uploads.
+// Keep all legacy uploads/content IDs intact across a library refresh.
+const TRUSTED_DIR: &str = ".trusted-builtins";
+const MAX_TRUSTED_ASSETS: usize = 128;
 const MAX_NORMALIZED: usize = 512 * 1024;
 const MAX_SVG: usize = 64 * 1024;
 
@@ -110,7 +114,7 @@ impl PatternStore {
     /// A trusted server-side built-in SVG uses exactly the same normalization
     /// as an explicitly uploaded symbol, with no external references.
     pub fn import_trusted_svg(&self, bytes: &[u8]) -> Result<String> {
-        Ok(self.add("image/svg+xml", bytes)?.asset_id)
+        Ok(self.add_to("image/svg+xml", bytes, true)?.asset_id)
     }
     /// Content ID of a repository-controlled SVG after the same server normalization.
     pub fn trusted_svg_id(bytes: &[u8]) -> Result<String> {
@@ -147,6 +151,32 @@ impl PatternStore {
     pub fn enabled(&self) -> bool {
         self.0.is_some()
     }
+    // Never follow a symlink for the server-owned child namespace.
+    fn trusted_root(s: &Store, create: bool) -> Result<Option<PathBuf>> {
+        let path = s.root.join(TRUSTED_DIR);
+        if create {
+            match fs::create_dir(&path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(m) => {
+                ensure!(
+                    m.is_dir() && !m.file_type().is_symlink(),
+                    "invalid trusted pattern root"
+                );
+                Ok(Some(path))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn has_trusted_library(&self) -> Result<bool> {
+        let s = self.0.as_ref().context("pattern store disabled")?;
+        Ok(Self::trusted_root(s, false)?.is_some())
+    }
     pub fn get(&self, id: &str) -> Result<Arc<Asset>> {
         ensure!(valid_id(id), "invalid pattern id");
         let s = self.0.as_ref().context("pattern store disabled")?;
@@ -157,8 +187,18 @@ impl PatternStore {
         if let Some(a) = cache.get(id) {
             return Ok(a.clone());
         }
-        let path = s.root.join(format!("{id}.png"));
-        let meta = fs::symlink_metadata(&path)?;
+        let file = format!("{id}.png");
+        let primary = s.root.join(&file);
+        let (path, meta) = match fs::symlink_metadata(&primary) {
+            Ok(meta) => (primary, meta),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let root = Self::trusted_root(s, false)?.context("pattern unavailable")?;
+                let path = root.join(&file);
+                let meta = fs::symlink_metadata(&path)?;
+                (path, meta)
+            }
+            Err(e) => return Err(e.into()),
+        };
         ensure!(
             meta.is_file() && meta.len() <= MAX_NORMALIZED as u64,
             "invalid pattern file"
@@ -180,7 +220,15 @@ impl PatternStore {
         Ok(a)
     }
     fn add(&self, content_type: &str, data: &[u8]) -> Result<Metadata> {
+        self.add_to(content_type, data, false)
+    }
+    fn add_to(&self, content_type: &str, data: &[u8], trusted: bool) -> Result<Metadata> {
         let s = self.0.as_ref().context("pattern store disabled")?;
+        let root = if trusted {
+            Self::trusted_root(s, true)?.context("trusted pattern root unavailable")?
+        } else {
+            s.root.clone()
+        };
         ensure!(
             !data.is_empty() && data.len() <= MAX_UPLOAD,
             "invalid attachment size"
@@ -201,7 +249,7 @@ impl PatternStore {
         ensure!(png.len() <= MAX_NORMALIZED, "normalized symbol too large");
         let a = Arc::new(Asset { pixels, png });
         let meta = a.metadata();
-        let path = s.root.join(format!("{}.png", meta.asset_id));
+        let path = root.join(format!("{}.png", meta.asset_id));
         let mut cache = s
             .cache
             .lock()
@@ -219,13 +267,26 @@ impl PatternStore {
                 ensure!(existing == a.png, "pattern file collision");
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Count all entries, including unrelated or invalid names, so
-                // a directory with excessive entries is rejected in bounded work.
-                ensure!(
-                    fs::read_dir(&s.root)?.take(MAX_ASSETS).count() < MAX_ASSETS,
-                    "pattern asset limit reached"
-                );
-                let mut tmp = tempfile::NamedTempFile::new_in(&s.root)?;
+                // Count all entries, including errors and unrelated names.
+                // Exclude only the one real server-owned child directory from
+                // the upload quota. Trusted assets keep their own finite quota.
+                let cap = if trusted {
+                    MAX_TRUSTED_ASSETS
+                } else {
+                    MAX_ASSETS
+                };
+                let count = fs::read_dir(&root)?
+                    .filter(|entry| {
+                        trusted
+                            || !entry.as_ref().ok().is_some_and(|e| {
+                                e.file_name() == TRUSTED_DIR
+                                    && e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
+                            })
+                    })
+                    .take(cap)
+                    .count();
+                ensure!(count < cap, "pattern asset limit reached");
+                let mut tmp = tempfile::NamedTempFile::new_in(&root)?;
                 tmp.write_all(&a.png)?;
                 tmp.as_file().sync_all()?;
                 tmp.persist_noclobber(path).map_err(|e| e.error)?;
@@ -628,6 +689,37 @@ mod tests {
             .unwrap();
         assert!(a.add("image/png", &big).is_err());
         assert!(a.add("image/png", &vec![0; MAX_UPLOAD + 1]).is_err());
+    }
+    #[test]
+    fn trusted_namespace_has_separate_quota_and_uploads_cannot_fill_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PatternStore::at(dir.path()).unwrap();
+        for index in 0..MAX_ASSETS {
+            std::fs::write(dir.path().join(format!("legacy-{index}")), b"legacy").unwrap();
+        }
+        assert!(store.add("image/svg+xml", SVG.as_bytes()).is_err());
+        let hash = store.import_trusted_svg(SVG.as_bytes()).unwrap();
+        assert!(store.get(&hash).is_ok());
+        assert!(dir
+            .path()
+            .join(TRUSTED_DIR)
+            .join(format!("{hash}.png"))
+            .is_file());
+        assert!(!dir.path().join(format!("{hash}.png")).exists());
+        assert!(store.add("image/svg+xml", SVG.as_bytes()).is_err());
+        let reopened = PatternStore::at(dir.path()).unwrap();
+        assert!(reopened.get(&hash).is_ok());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn trusted_child_symlink_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let store = PatternStore::at(dir.path()).unwrap();
+        std::os::unix::fs::symlink(other.path(), dir.path().join(TRUSTED_DIR)).unwrap();
+        assert!(store.import_trusted_svg(SVG.as_bytes()).is_err());
+        assert!(!store.has_trusted_library().is_ok());
+        assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
     }
     #[cfg(unix)]
     #[test]
