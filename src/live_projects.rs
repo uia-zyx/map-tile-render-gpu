@@ -291,7 +291,7 @@ fn build(
     };
     for layer in &layers {
         let style = &layer.cfg.style;
-        if style.pattern.is_some() || style.point_asset.is_some() {
+        if style.pattern.is_some() || style.point_asset.is_some() || style.civil_symbols {
             anyhow::ensure!(
                 !matches!(layer.cfg.kind, Kind::Raster | Kind::Hillshade),
                 "image symbols require vector layers"
@@ -603,7 +603,9 @@ async fn scoped_pattern_preview(
     State(s): State<Service>,
     AxPath((k, id)): AxPath<(String, String)>,
 ) -> ApiResult<Response> {
-    Ok(no_store(pattern::preview(State(s.get(&k).await?.patterns.clone()), AxPath(id)).await))
+    Ok(no_store(
+        pattern::preview(State(s.get(&k).await?.patterns.clone()), AxPath(id)).await,
+    ))
 }
 async fn scoped_ai_status(
     State(s): State<Service>,
@@ -814,7 +816,7 @@ mod tests {
         let tile = Tile::new(18, 131072, 131072).unwrap();
         let [a, b, c, d] = tile.bounds();
         let point = map_tile_render_gpu::tile::unproject([(a + c) / 2., (b + d) / 2.]);
-        std::fs::write(dir.path().join("poi.geojson"),json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Civil test"},"geometry":{"type":"Point","coordinates":point}}]}).to_string()).unwrap();
+        std::fs::write(dir.path().join("poi.geojson"),json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Civil test","category":"hospital"},"geometry":{"type":"Point","coordinates":point}}]}).to_string()).unwrap();
         // Real renderer and project API with the exact Monaco aliases but a
         // minimal local feature fixture, independent of external PostGIS.
         let layers:Vec<_>=template["layers"].as_array().unwrap().iter().map(|l|json!({"id":l["id"],"title":l["title"],"kind":"geojson","path":"poi.geojson","min_zoom":l["min_zoom"].as_u64().unwrap_or(0),"max_zoom":l["max_zoom"].as_u64().unwrap_or(22)})).collect();
@@ -873,12 +875,25 @@ mod tests {
                 .await
                 .1,
         );
-        let id = all
+        let poi = all
             .as_array()
             .unwrap()
             .iter()
             .find(|x| x["id"] == "poi")
-            .unwrap()["style"]["point_asset"]["asset_id"]
+            .unwrap();
+        assert_eq!(poi["style"]["civil_symbols"], true);
+        assert_eq!(poi["style"]["point_asset"], Value::Null);
+        let assets = value(
+            &call(&routes, "GET", "/api/projects/ru/builtin-symbols", None)
+                .await
+                .1,
+        );
+        let id = assets["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == "hospital")
+            .unwrap()["asset_id"]
             .as_str()
             .unwrap();
         assert_eq!(

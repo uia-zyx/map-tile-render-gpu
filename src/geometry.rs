@@ -1,5 +1,6 @@
 pub use crate::aggregation::BuildingAggregation;
 use crate::aggregation::Grid as BuildingGrid;
+use crate::civil_symbols::{self, Glyph};
 pub use crate::declutter::PointDeclutter;
 use crate::declutter::{self, PointCandidate, POINT_ICON_QUERY_PADDING, POINT_TEXT_QUERY_PADDING};
 pub use crate::generalization::Generalization;
@@ -101,6 +102,9 @@ pub struct Style {
     pub pattern: Option<PatternStyle>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub point_asset: Option<PointAssetStyle>,
+    /// Automatic repository-owned civil signs by categorical point attributes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub civil_symbols: bool,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -121,6 +125,7 @@ impl Default for Style {
             hatch: None,
             pattern: None,
             point_asset: None,
+            civil_symbols: false,
         }
     }
 }
@@ -177,6 +182,9 @@ impl Style {
         }) {
             bail!("invalid hatch spacing, width, angle or RGBA");
         }
+        if self.civil_symbols && self.point_asset.is_some() {
+            bail!("civil symbols and a single point asset are mutually exclusive");
+        }
         if let Some(marker) = &self.point_asset {
             marker.validate()?;
         }
@@ -199,6 +207,11 @@ impl Style {
             .point_asset
             .as_ref()
             .map_or(extent, |m| m.query_extent());
+        let extent = if self.civil_symbols {
+            extent.max(civil_symbols::MAX_EXTENT)
+        } else {
+            extent
+        };
         // All potential candidates in a world-grid cell must be fetched even
         // when they are outside the visible symbol radius of this tile.
         let thinning = if self.generalize {
@@ -222,7 +235,7 @@ impl Style {
         } else {
             self.geometry_padding()
         };
-        if self.point_declutter.is_some() {
+        if self.point_declutter.is_some() || self.civil_symbols {
             base.max(POINT_TEXT_QUERY_PADDING)
         } else {
             base
@@ -239,7 +252,7 @@ impl Style {
             base.max(if text {
                 POINT_TEXT_QUERY_PADDING
             } else {
-                if self.point_asset.is_some() {
+                if self.point_asset.is_some() || self.civil_symbols {
                     512.
                 } else {
                     POINT_ICON_QUERY_PADDING
@@ -261,7 +274,16 @@ impl Style {
         })
     }
     fn declutter(&self, z: u8) -> Option<&PointDeclutter> {
-        self.point_declutter.as_ref().filter(|r| r.active(z))
+        static CIVIL_DEFAULT: PointDeclutter = PointDeclutter {
+            priority_field: None,
+            buffer_px: 4.,
+            min_zoom: 0,
+            max_zoom: 22,
+        };
+        self.point_declutter
+            .as_ref()
+            .filter(|r| r.active(z))
+            .or(self.civil_symbols.then_some(&CIVIL_DEFAULT))
     }
     fn rules(&self, z: u8) -> Option<&Generalization> {
         self.generalization
@@ -482,6 +504,13 @@ impl Scene {
         p[1] += top - 3. - height as f64 / 2.;
         p
     }
+    fn civil_glyph(item: &Item, style: &Style, z: u8) -> Result<Option<&'static Glyph>> {
+        if style.civil_symbols {
+            civil_symbols::for_properties(&item.properties, z)
+        } else {
+            Ok(None)
+        }
+    }
     fn point_priority(item: &Item, style: &Style, rules: &PointDeclutter) -> f64 {
         let field = rules
             .priority_field
@@ -491,7 +520,16 @@ impl Scene {
             .and_then(|k| item.properties.get(k))
             .and_then(|v| v.as_f64())
             .filter(|v| v.is_finite())
-            .unwrap_or(0.)
+            .unwrap_or_else(|| {
+                if style.civil_symbols {
+                    civil_symbols::for_properties(&item.properties, 22)
+                        .ok()
+                        .flatten()
+                        .map_or(0., |g| g.rank)
+                } else {
+                    0.
+                }
+            })
     }
     // Shared by vertices and labels, computed entirely in global XYZ pixel
     // coordinates from the same padded immutable source selection.
@@ -518,7 +556,7 @@ impl Scene {
         });
         let pad = if label.is_some() {
             POINT_TEXT_QUERY_PADDING
-        } else if marker.is_some() {
+        } else if marker.is_some() || style.civil_symbols {
             512.
         } else {
             POINT_ICON_QUERY_PADDING
@@ -527,10 +565,6 @@ impl Scene {
         let bounds = AABB::from_corners([a, b], [c, d]);
         let mut candidates = Vec::new();
         let mut layouts = BTreeMap::<String, Option<Arc<TextLayout>>>::new();
-        let point_visible = marker.map_or(
-            style.radius > 0. && style.point[3] > 0.,
-            MarkerLayout::visible,
-        );
         let mut inspected = 0usize;
         for item in self.tree.locate_in_envelope_intersecting(&bounds) {
             inspected += 1;
@@ -540,6 +574,15 @@ impl Scene {
             let Shape::Point(p) = item.shape else {
                 continue;
             };
+            let glyph = Self::civil_glyph(item, style, tile.z)?;
+            if style.civil_symbols && glyph.is_none() {
+                continue;
+            }
+            let marker = glyph.map(|g| &g.layout).or(marker);
+            let point_visible = marker.map_or(
+                style.radius > 0. && style.point[3] > 0.,
+                MarkerLayout::visible,
+            );
             let anchor = labels::world_pixel(tile.z, p);
             let mut boxes = Vec::with_capacity(2);
             if point_visible {
@@ -752,6 +795,7 @@ impl Scene {
                 }
                 result.push(SharedFeature {
                     point: None,
+                    civil_glyph: None,
                     anchor: c.anchor,
                     key: c.key,
                     priority: c.priority,
@@ -761,10 +805,6 @@ impl Scene {
                 });
             }
         }
-        let mark_visible = marker.map_or(
-            style.radius > 0. && style.point[3] > 0.,
-            MarkerLayout::visible,
-        );
         for i in self.tree.locate_in_envelope_intersecting(&bounds) {
             inspected += 1;
             if inspected > 100_000 {
@@ -773,6 +813,15 @@ impl Scene {
             let Shape::Point(p) = i.shape else {
                 continue;
             };
+            let civil_glyph = Self::civil_glyph(i, style, tile.z)?;
+            if style.civil_symbols && civil_glyph.is_none() {
+                continue;
+            }
+            let marker = civil_glyph.map(|g| &g.layout).or(marker);
+            let mark_visible = marker.map_or(
+                style.radius > 0. && style.point[3] > 0.,
+                MarkerLayout::visible,
+            );
             let anchor = labels::world_pixel(tile.z, p);
             let mut boxes = Vec::with_capacity(2);
             if mark_visible {
@@ -812,12 +861,13 @@ impl Scene {
                 .and_then(|k| i.properties.get(k))
                 .and_then(|v| v.as_f64())
                 .filter(|v| v.is_finite())
-                .unwrap_or(0.);
+                .unwrap_or_else(|| civil_glyph.map_or(0., |g| g.rank));
             if result.len() >= candidate_limit {
                 bail!("shared overlay feature candidate budget exceeded");
             }
             result.push(SharedFeature {
                 point: mark_visible.then_some(p),
+                civil_glyph,
                 anchor,
                 key: i.stable_key,
                 priority,
@@ -837,9 +887,10 @@ impl Scene {
             .collect();
         items.retain(|i| {
             i.visible_at(style, tile.z)
-                && !(style.point_asset.is_some() && matches!(i.shape, Shape::Point(_)))
+                && !((style.point_asset.is_some() || style.civil_symbols)
+                    && matches!(i.shape, Shape::Point(_)))
         });
-        let point_visibility = if style.point_asset.is_some() {
+        let point_visibility = if style.point_asset.is_some() || style.civil_symbols {
             None
         } else {
             self.point_visibility_with_marker(tile, style, None)?
@@ -1162,6 +1213,51 @@ impl Scene {
         }
         Ok(painted)
     }
+    /// Paint classified civil signs with the same per-feature icon/text collision
+    /// selection as the single-image mode. No geometry or guessed features added.
+    pub fn paint_civil_symbols(&self, tile: Tile, style: &Style, rgba: &mut [u8]) -> Result<usize> {
+        if !style.civil_symbols {
+            return Ok(0);
+        }
+        style.validate()?;
+        let visibility = self.point_visibility_with_marker(tile, style, None)?;
+        let [a, b, c, d] = tile.padded_bounds(style.geometry_padding());
+        let bounds = AABB::from_corners([a, b], [c, d]);
+        let mut points = Vec::new();
+        let mut inspected = 0usize;
+        for i in self.tree.locate_in_envelope_intersecting(&bounds) {
+            inspected += 1;
+            if inspected > 100_000 {
+                bail!("civil symbol feature budget exceeded");
+            }
+            let Shape::Point(p) = i.shape else { continue };
+            if visibility.as_ref().is_some_and(|v| !v.contains(&i.order)) {
+                continue;
+            }
+            if let Some(g) = Self::civil_glyph(i, style, tile.z)? {
+                points.push((i.stable_key, p, g));
+            }
+        }
+        points.sort_by(|(a, p, _), (b, q, _)| {
+            a.cmp(b)
+                .then_with(|| p[0].total_cmp(&q[0]))
+                .then_with(|| p[1].total_cmp(&q[1]))
+        });
+        let mut work = 0usize;
+        let mut painted = 0;
+        for (_, p, g) in points {
+            if g.layout.paint(
+                &g.pixels,
+                labels::world_pixel(tile.z, p),
+                tile,
+                rgba,
+                &mut work,
+            )? {
+                painted += 1;
+            }
+        }
+        Ok(painted)
+    }
     /// Composite glyphs onto a straight-RGBA CPU or GPU tile. Both
     /// backends share exactly the same label placement/rasterizer.
     pub fn paint_labels(&self, tile: Tile, style: &Style, rgba: &mut [u8]) -> Result<usize> {
@@ -1232,6 +1328,15 @@ impl Scene {
             {
                 continue;
             }
+            let glyph = if matches!(item.shape, Shape::Point(_)) {
+                Self::civil_glyph(item, style, tile.z)?
+            } else {
+                None
+            };
+            if style.civil_symbols && matches!(item.shape, Shape::Point(_)) && glyph.is_none() {
+                continue;
+            }
+            let marker = glyph.map(|g| &g.layout).or(marker);
             let kind = match &item.shape {
                 Shape::Point(_) => Placement::Point,
                 Shape::Line(_) => Placement::Line,

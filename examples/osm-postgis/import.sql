@@ -15,11 +15,15 @@ CREATE TABLE osm_demo.points (
   label_priority integer GENERATED ALWAYS AS (
     CASE
       WHEN kind='place' AND category IN ('city','town') THEN 100
-      WHEN kind='amenity' AND category IN ('hospital','university') THEN 90
+      WHEN kind='amenity' AND category IN ('hospital','clinic') THEN 98
+      WHEN kind='railway' AND category IN ('station','halt') THEN 96
+      WHEN kind IN ('natural','man_made') AND category IN ('peak','spring','water_well','water_tower','lighthouse') THEN 92
+      WHEN kind='amenity' AND category IN ('university','place_of_worship') THEN 90
       WHEN kind='historic' AND category IN ('castle','monument','memorial') THEN 80
       WHEN kind='place' THEN 75
       WHEN kind='amenity' AND category IN ('school','library','townhall','theatre') THEN 70
       WHEN kind='tourism' AND category IN ('museum','viewpoint','attraction') THEN 65
+      WHEN category='bench' THEN 5
       ELSE 20
     END
   ) STORED

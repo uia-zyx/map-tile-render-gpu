@@ -615,12 +615,17 @@ fn blend(dst: &mut [u8], color: [f32; 4], coverage: f32) {
     }
     let da = dst[3] as f32 / 255.;
     let out = a + da * (1. - a);
+    let alpha_byte = (out * 255.).round().clamp(0., 255.) as u8;
+    if alpha_byte == 0 {
+        dst.fill(0);
+        return;
+    }
     for i in 0..3 {
         dst[i] = ((color[i] * a + dst[i] as f32 / 255. * da * (1. - a)) / out * 255.)
             .round()
             .clamp(0., 255.) as u8;
     }
-    dst[3] = (out * 255.).round() as u8;
+    dst[3] = alpha_byte;
 }
 
 #[cfg(test)]

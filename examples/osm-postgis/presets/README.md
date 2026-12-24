@@ -78,14 +78,35 @@ The `symbols/` folder contains 56 original editable vectors, each with a
 32×32 viewBox, simple safe static shape/path syntax, a stable suggested screen
 size and anchor in `manifest.json`. Twelve are usable repeated polygon fills
 (e.g. woodland, scrub, orchard, meadow, marsh, vineyard, rocky ground,
-settlement stipple); 44 are civilian point symbols. Each preset applies its
-own general POI mark plus settlement and spot-height marks; the three
-terrain-oriented presets use a forest fill pattern. The ordinary street-map
-preserves a plain forest fill. This is intentionally a *layer-wide* style:
-the shared POI layer currently contains different classes, and a single
-preset marker does not pretend they all have the same object category.
-To assign school, museum etc. individually, create category-filtered layers
-in the project editor and choose a symbol in the point asset library modal.
+settlement stipple); 44 are civilian point symbols. The Russian civilian preset
+and the default Monaco example now enable `civil_symbols`: **38 distinct
+original civil signs, 45 exact matching categories**, drawn together in one POI
+layer. Major sites (hospital, railway station, church/place of worship, castle,
+peak, lighthouse, harbour) enter from XYZ z14; less prominent classes enter at
+z15–18. Signs retain their fixed nominal 18–22 px size on XYZ at every eligible
+zoom. The same per-feature icon and associated text bounds participate in
+priority selection, including across layers in shared mode. The automatic mode
+matches exact normalized `category` or recognized raw OSM point tags; it does
+not infer a sign from an object name or fabricate an anchor from a line or
+polygon. Unknown and not-yet-eligible point categories are hidden in this mode.
+
+The example POI source now includes the finite civil category list even for
+unnamed points. A fresh import recognizes additional OSM point tag families
+such as `railway`, `natural`, `building`, `leisure` and `landuse`; existing
+populated databases are not silently reimported or modified. Their existing
+category rows still render with the new classification. A source must actually
+contain a category to draw its sign. A library icon does not establish that a
+well, spring, station, cemetery or other feature exists at any given location.
+
+The other three presets retain their own general POI mark and the common
+settlement/spot-height marks, with the automatic mode available in the point
+style editor for any appropriate categorical point source. Disable automatic
+mode and use the point asset library to override a selected layer with one
+custom mark; or create category-filtered layers for individual custom symbols.
+The three terrain-oriented presets use a forest fill pattern; the ordinary
+street-map preserves a plain forest fill. Automatic signs use only the immutable
+repository-owned SVGs normalized by the same safe decoder. Manual imported
+assets remain private to their own project.
 The pattern modal likewise offers the installed 12 fill patterns. After
 selection, size, anchor, repeat distance, rotation and opacity remain editable.
 Original source SVGs remain editable under version control; the import service

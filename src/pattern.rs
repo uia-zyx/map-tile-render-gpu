@@ -264,7 +264,7 @@ fn decode_raster(data: &[u8], format: ImageFormat) -> Result<RgbaImage> {
     );
     Ok(a)
 }
-fn decode_svg(data: &[u8]) -> Result<RgbaImage> {
+pub(crate) fn decode_svg(data: &[u8]) -> Result<RgbaImage> {
     ensure!(data.len() <= MAX_SVG, "SVG too large");
     let xml = std::str::from_utf8(data)?;
     // No entity expansion, DOCTYPE, CDATA, processing instructions, XInclude,

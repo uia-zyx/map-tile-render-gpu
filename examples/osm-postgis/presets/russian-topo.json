@@ -958,11 +958,12 @@
               "repeat_distance": 0,
               "min_zoom": 18,
               "max_zoom": 22
-            }
+            },
+            "civil_symbols": true
           },
           "visible": true,
           "opacity": 1,
-          "min_zoom": 17,
+          "min_zoom": 14,
           "max_zoom": 22
         }
       ]

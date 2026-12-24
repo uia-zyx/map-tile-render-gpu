@@ -144,3 +144,14 @@ describe('cartographic client invariants',()=>{
   expect(normalizeStyle({...style,hatch:{color:[0,0,0,1],spacing:2,width:4,angle:90}})?.hatch).toBeUndefined();
  });
 });
+
+describe('automatic civil symbol mode',()=>{
+ it('preserves automatic signs during basic style edits and forbids mixed point modes',()=>{
+  const automatic=normalizeStyle({...style,civil_symbols:true})!;
+  expect(automatic.civil_symbols).toBe(true);
+  expect(mergeBasicStyle(automatic,normalizeStyle({...style,radius:8})!).civil_symbols).toBe(true);
+  expect(normalizeStyle({...style,civil_symbols:true,point_asset:{asset_id:'a'.repeat(64),size:18}})).toBeNull();
+  expect(normalizeStyle({...style,civil_symbols:'true'})).toBeNull();
+  expect(normalizeStyle({...style,civil_symbols:false})?.civil_symbols).toBeUndefined();
+ });
+});

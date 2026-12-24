@@ -14,7 +14,7 @@ def tag(props,key):
     return hit.group(1)[:256] if hit else ''
 def classify(layer,p):
     if layer=='points':
-        for k in ('place','amenity','tourism','historic','highway','man_made','barrier'):
+        for k in ('place','amenity','tourism','historic','railway','natural','man_made','building','leisure','landuse','highway','barrier'):
             value=tag(p,k)
             if value:return k,value
         return 'other',''

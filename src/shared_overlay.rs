@@ -21,6 +21,7 @@ const MAX_SHARED_CHECKS: usize = 2_000_000;
 
 pub(crate) struct SharedFeature {
     pub point: Option<[f64; 2]>,
+    pub civil_glyph: Option<&'static crate::civil_symbols::Glyph>,
     pub anchor: [f64; 2],
     pub key: u64,
     pub priority: f64,
@@ -57,10 +58,11 @@ impl CollectedFeatures {
         let meta = scene.metadata();
         let labels = style.label.as_ref().is_some_and(|s| s.active(tile.z));
         let marks = meta.point_parts > 0
-            && marker.map_or(
-                style.radius > 0. && style.point[3] > 0.,
-                MarkerLayout::visible,
-            );
+            && (style.civil_symbols
+                || marker.map_or(
+                    style.radius > 0. && style.point[3] > 0.,
+                    MarkerLayout::visible,
+                ));
         // Pure background layers need neither a features scan nor retention.
         if !labels && !marks {
             return Ok(Self::default());
@@ -267,11 +269,14 @@ pub fn paint_collected(
             continue;
         }
         let mut points = Vec::new();
+        let mut civil_points = Vec::new();
         let mut texts = Vec::new();
         let mut mesh = Vec::new();
         for f in features {
             if let Some(p) = f.point {
-                if layer.marker.is_some() {
+                if let Some(g) = f.civil_glyph {
+                    civil_points.push((p, g));
+                } else if layer.marker.is_some() {
                     points.push(p);
                 } else {
                     point_symbol(&mut mesh, tile.pixel(p), layer.style);
@@ -300,6 +305,17 @@ pub fn paint_collected(
                 )? {
                     count += 1;
                 }
+            }
+        }
+        for (p, g) in civil_points {
+            if g.layout.paint(
+                &g.pixels,
+                labels::world_pixel(tile.z, p),
+                tile,
+                &mut layer_rgba,
+                &mut work,
+            )? {
+                count += 1;
             }
         }
         if !mesh.is_empty() {
@@ -363,10 +379,14 @@ mod tests {
         assert!(CollectedFeatures::collect(&line, tile, &inactive, None, 0)
             .unwrap()
             .is_empty());
-        assert!(!CollectedFeatures::collect(&line, tile, &marked, None, 1).unwrap().is_empty());
+        assert!(!CollectedFeatures::collect(&line, tile, &marked, None, 1)
+            .unwrap()
+            .is_empty());
         assert!(CollectedFeatures::collect(&line, tile, &marked, None, 0).is_err());
         let distant = Tile::new(18, 0, 0).unwrap();
-        assert!(CollectedFeatures::collect(&pts, distant, &marked, None, 0).unwrap().is_empty());
+        assert!(CollectedFeatures::collect(&pts, distant, &marked, None, 0)
+            .unwrap()
+            .is_empty());
     }
     #[test]
     fn actual_shared_priority_bundles_across_edge_and_same_point() {
@@ -494,6 +514,97 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn civil_class_glyph_and_text_bundle_across_adjacent_tiles() {
+        let z = 18;
+        let left = Tile::new(z, 131071, 131072).unwrap();
+        let right = Tile::new(z, 131072, 131072).unwrap();
+        let bounds = left.bounds();
+        let m = crate::generalization::metres_per_px(z);
+        let pt = |dx: f64| crate::tile::unproject([bounds[2] + dx * m, bounds[3] - 128. * m]);
+        let make = |rows: &[(f64, &str, &str)]| {
+            Scene::new(serde_json::json!({"type":"FeatureCollection","features":rows.iter().map(|(x,cat,name)|serde_json::json!({"type":"Feature","properties":{"category":cat,"name":name},"geometry":{"type":"Point","coordinates":pt(*x)}})).collect::<Vec<_>>()}).to_string().parse().unwrap()).unwrap()
+        };
+        let s = make(&[
+            (0., "hospital", "Hospital"),
+            (2., "hotel", "Hotel"),
+            (40., "unknown", "Unknown"),
+        ]);
+        let just = make(&[(0., "hospital", "Hospital")]);
+        let mut style = Style {
+            civil_symbols: true,
+            label: Some(crate::labels::LabelStyle::default()),
+            ..Style::default()
+        };
+        let feature = just
+            .shared_features(left, &style, None, MAX_SHARED_FEATURES)
+            .unwrap()
+            .remove(0);
+        let glyph = feature.civil_glyph.unwrap();
+        let origin = labels::tile_origin(left);
+        let mut wide = vec![0; 512 * 256 * 4];
+        let mut work = 0;
+        glyph
+            .layout
+            .paint_window(
+                &glyph.pixels,
+                feature.anchor,
+                origin,
+                512,
+                256,
+                &mut wide,
+                &mut work,
+            )
+            .unwrap();
+        labels::paint_candidates(
+            vec![feature.label.unwrap()],
+            style.label.as_ref().unwrap(),
+            origin,
+            512,
+            256,
+            &mut wide,
+        )
+        .unwrap();
+        for (x, tile) in [left, right].into_iter().enumerate() {
+            assert!(s.vertices(tile, &style).unwrap().is_empty());
+            let mut shared = vec![0; 256 * 256 * 4];
+            paint_shared(
+                &[OverlayLayer {
+                    id: "civil",
+                    priority: 0,
+                    opacity: 1.,
+                    scene: &s,
+                    style: &style,
+                    marker: None,
+                }],
+                tile,
+                4.,
+                &mut shared,
+            )
+            .unwrap();
+            let mut independent = vec![0; 256 * 256 * 4];
+            s.paint_civil_symbols(tile, &style, &mut independent)
+                .unwrap();
+            s.paint_labels(tile, &style, &mut independent).unwrap();
+            assert_eq!(shared, independent);
+            for y in 0..256 {
+                assert_eq!(
+                    &shared[y * 1024..(y + 1) * 1024],
+                    &wide[y * 2048 + x * 1024..y * 2048 + x * 1024 + 1024]
+                );
+            }
+        }
+        // Unnamed known features get signs; no icon inferred from unknown names.
+        style.label = None;
+        let nameless = make(&[(0., "school", ""), (40., "unknown", "hospital")]);
+        let mut rgba = vec![0; 256 * 256 * 4];
+        assert_eq!(
+            nameless
+                .paint_civil_symbols(left, &style, &mut rgba)
+                .unwrap(),
+            1
+        );
     }
     #[test]
     fn repeated_line_labels_share_layer_rank_without_hiding_line_geometry() {

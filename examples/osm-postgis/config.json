@@ -365,17 +365,102 @@
                     {
                       "op": "eq",
                       "column": "category",
+                      "value": "alpine_hut"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "aquarium"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "attraction"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "bench"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "bridge"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "castle"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "cemetery"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "church"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "clinic"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "community_centre"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "factory"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "fire_station"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "fountain"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "gallery"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "halt"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "harbour"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
                       "value": "hospital"
                     },
                     {
                       "op": "eq",
                       "column": "category",
-                      "value": "school"
+                      "value": "hotel"
                     },
                     {
                       "op": "eq",
                       "column": "category",
-                      "value": "university"
+                      "value": "industrial"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "level_crossing"
                     },
                     {
                       "op": "eq",
@@ -385,27 +470,12 @@
                     {
                       "op": "eq",
                       "column": "category",
-                      "value": "museum"
+                      "value": "lighthouse"
                     },
                     {
                       "op": "eq",
                       "column": "category",
-                      "value": "theatre"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "townhall"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "viewpoint"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "attraction"
+                      "value": "marina"
                     },
                     {
                       "op": "eq",
@@ -420,12 +490,17 @@
                     {
                       "op": "eq",
                       "column": "category",
-                      "value": "castle"
+                      "value": "museum"
                     },
                     {
                       "op": "eq",
                       "column": "category",
-                      "value": "church"
+                      "value": "peak"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "pier"
                     },
                     {
                       "op": "eq",
@@ -435,39 +510,84 @@
                     {
                       "op": "eq",
                       "column": "category",
-                      "value": "fountain"
+                      "value": "police"
                     },
                     {
                       "op": "eq",
                       "column": "category",
-                      "value": "aquarium"
+                      "value": "quarry"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "ruins"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "school"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "shelter"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "spring"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "station"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "theatre"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "townhall"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "tunnel"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "university"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "viewpoint"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "water_tower"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "water_well"
+                    },
+                    {
+                      "op": "eq",
+                      "column": "category",
+                      "value": "windmill"
                     },
                     {
                       "op": "eq",
                       "column": "category",
                       "value": "zoo"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "gallery"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "hotel"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "police"
                     }
                   ]
-                },
-                {
-                  "op": "ne",
-                  "column": "name",
-                  "value": ""
                 }
               ]
             }
@@ -1259,12 +1379,13 @@
         },
         "point_declutter": {
           "priority_field": "label_priority",
-          "buffer_px": 5,
-          "min_zoom": 17,
+          "buffer_px": 4,
+          "min_zoom": 14,
           "max_zoom": 22
-        }
+        },
+        "civil_symbols": true
       },
-      "min_zoom": 17
+      "min_zoom": 14
     }
   ]
 }

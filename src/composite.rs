@@ -200,6 +200,7 @@ pub(super) async fn shared_tile(
             let mut base = style.clone();
             base.label = None;
             base.point_asset = None;
+            base.civil_symbols = false;
             base.point_declutter = None;
             base.point[3] = 0.;
             base.radius = 0.;

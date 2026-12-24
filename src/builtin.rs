@@ -420,7 +420,15 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
         };
     }
     let symbol = match id {
-        "poi" => Some(preset.poi()),
+        "poi" if preset == Preset::RussianTopo => {
+            style.civil_symbols = true;
+            style.point_asset = None;
+            None
+        }
+        "poi" => {
+            style.civil_symbols = false;
+            Some(preset.poi())
+        }
         "heights" => Some("spot-height"),
         "places" => Some("settlement"),
         _ => None,
@@ -496,6 +504,7 @@ pub(super) fn project_draft(preset: Preset, base: &Shared, title: String) -> Res
                         *style = cfg.style.clone();
                         style.pattern = None;
                         style.point_asset = None;
+                        style.civil_symbols = false;
                     } else {
                         if style.generalization.is_none() {
                             style.generalization = cfg.style.generalization.clone();
@@ -583,6 +592,10 @@ mod tests {
         for p in Preset::ALL {
             let mut s = Style::default();
             style(p, "poi", &mut s)?;
+            if p == Preset::RussianTopo {
+                assert!(s.civil_symbols && s.point_asset.is_none());
+                continue;
+            }
             let m = s.point_asset.unwrap();
             assert!(ids.insert(m.asset_id.clone()));
             assert!(restarted.get(&m.asset_id).is_ok());

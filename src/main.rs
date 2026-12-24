@@ -254,6 +254,9 @@ impl App {
                     .get(&p.asset_id)
                     .context("configured pattern asset is unavailable")?;
             }
+            if c.style.civil_symbols && matches!(c.kind, Kind::Raster | Kind::Hillshade) {
+                bail!("civil symbols require vector layers");
+            }
             if let Some(m) = &c.style.point_asset {
                 if matches!(c.kind, Kind::Raster | Kind::Hillshade) {
                     bail!("point image style requires vector layer");
@@ -396,7 +399,7 @@ impl App {
             transparent_tile()
         } else {
             let s = style.clone().unwrap_or_else(|| l.cfg.style.clone());
-            if (s.pattern.is_some() || s.point_asset.is_some())
+            if (s.pattern.is_some() || s.point_asset.is_some() || s.civil_symbols)
                 && matches!(l.cfg.kind, Kind::Raster | Kind::Hillshade)
             {
                 return Err(bad("image symbol requires vector layer"));
@@ -488,6 +491,7 @@ impl App {
                             && !labels_active
                             && base.is_none()
                             && marker_asset.is_none()
+                            && !s.civil_symbols
                         {
                             return Ok(transparent_tile());
                         }
@@ -515,6 +519,7 @@ impl App {
                             }
                             _ => 0,
                         };
+                        let marked = marked + scene.paint_civil_symbols(tile, &s, &mut rgba)?;
                         let painted = scene.paint_labels_with_marker(
                             tile,
                             &s,
@@ -565,7 +570,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"shared_overlap":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"civil_symbols":true,"shared_overlap":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {

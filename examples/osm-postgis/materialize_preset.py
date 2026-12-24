@@ -25,9 +25,10 @@ def keys(obj,allowed,required=()):
 
 def validate_style(s):
     basic={'fill','stroke','point','width','radius','generalize'}
-    check(keys(s,basic|{'label','dash','casing','symbol','hatch','pattern'},basic),'invalid style keys')
+    check(keys(s,basic|{'label','dash','casing','symbol','hatch','pattern','civil_symbols'},basic),'invalid style keys')
     check(all(rgba(s[k]) for k in ('fill','stroke','point')),'invalid RGBA')
     check(number(s['width'],0,64) and number(s['radius'],0,64) and type(s['generalize']) is bool,'invalid size/generalize')
+    if 'civil_symbols' in s:check(type(s['civil_symbols']) is bool,'invalid civil sign mode')
     if 'dash' in s:
         d=s['dash'];check(isinstance(d,list) and len(d)==2 and all(number(v,.5,256) for v in d),'invalid dash')
     if 'casing' in s:

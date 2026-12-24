@@ -43,12 +43,13 @@ class Presets(unittest.TestCase):
         for fn in (lambda d:d['sources'][0].update(layer_id='../../elsewhere'),lambda d:flattened(d['nodes'])[0].update(path='/etc/passwd'),lambda d:next(x for x in flattened(d['nodes']) if x['id']=='paths').update(min_zoom=0),lambda d:flattened(d['nodes'])[2]['style'].update(fill=[-1,2,3,4]),lambda d:flattened(d['nodes'])[3]['style'].update(unknown='value'),lambda d:next(x for x in flattened(d['nodes']) if x['id']=='places')['style']['label'].update(field='secret'),lambda d:d['nodes'].reverse()):
             preset=copy.deepcopy(load('russian-topo'));fn(preset)
             with self.assertRaises(ValueError):materialize(self.base,preset)
-    def test_civil_poi_catalog_has_generic_asset_mapping(self):
+    def test_civil_poi_catalog_matches_civil_categories(self):
         manifest=read(HERE/'presets'/'symbols'/'manifest.json')
         categories={c for e in manifest['items'] if e['kind']=='point' for c in e['osm_categories']}
         poi=next(n for t in self.base['catalog']['trees'] for n in t['nodes'] if n.get('layer_id')=='poi')
         configured={v['value'] for v in poi['filter']['children'][0]['children'] if v['column']=='category'}
-        self.assertEqual(len(configured),20)
+        self.assertEqual(configured,categories)
+        russian=next(n for n in flattened(load('russian-topo')['nodes']) if n['id']=='poi');self.assertTrue(russian['style']['civil_symbols']);self.assertEqual(russian['min_zoom'],14)
         self.assertFalse(configured-categories)
     def test_original_svg_library_static_subset(self):
         p=HERE/'presets'/'symbols';m=read(p/'manifest.json');entries=m['items'];self.assertEqual(len(entries),len(list(p.glob('*.svg'))));self.assertGreaterEqual(len(entries),50);self.assertEqual(len({x['id'] for x in entries}),len(entries))

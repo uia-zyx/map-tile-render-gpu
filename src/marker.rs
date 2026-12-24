@@ -259,7 +259,11 @@ impl MarkerLayout {
                 let dst = &mut rgba[(y * width + x) * 4..][..4];
                 let da = dst[3] as f32 / 255.;
                 let alpha = sa + da * (1. - sa);
-                if alpha <= 0. {
+                let alpha_byte = (alpha * 255.).round().clamp(0., 255.) as u8;
+                // Keep fully transparent pixels canonical across both native
+                // single-layer and shared-overlay composition.
+                if alpha_byte == 0 {
+                    dst.fill(0);
                     continue;
                 }
                 for i in 0..3 {
@@ -267,7 +271,7 @@ impl MarkerLayout {
                         .round()
                         .clamp(0., 255.) as u8;
                 }
-                dst[3] = (alpha * 255.).round().clamp(0., 255.) as u8;
+                dst[3] = alpha_byte;
                 painted |= dst[3] > 0;
             }
         }

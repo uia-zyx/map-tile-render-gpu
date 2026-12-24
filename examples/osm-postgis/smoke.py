@@ -9,7 +9,7 @@ health=json.loads(request('/healthz'));assert 'OpenStreetMap' in health['attribu
 layers={x['id']:x for x in json.loads(request('/layers'))}
 assert layers['contours']['feature_count']==127 and layers['heights']['feature_count']==63
 assert layers['coastline']['feature_count']==23 and layers['index-contours']['feature_count']==22
-assert layers['paths']['min_zoom']==16 and layers['poi']['min_zoom']==17
+assert layers['paths']['min_zoom']==16 and layers['poi']['min_zoom']==14 and layers['poi']['style']['civil_symbols'] is True
 assert layers['major-roads']['kind']=='postgis' and layers['secondary-roads']['kind']=='postgis'
 assert layers['buildings']['kind']=='postgis' and layers['buildings']['source_id']=='monaco'
 z=15;n=2**z;lon,lat=7.4245,43.7384
@@ -49,6 +49,17 @@ with zipfile.ZipFile(io.BytesIO(archive)) as f:
  assert f.testzip() is None
  m=json.loads(f.read('manifest.json'));assert m['complete'] and m['written_tiles']==2 and m['attribution']==health['attribution']
 print('Actual PBF/PostGIS + real DEM/contours/heights + attribution/ZIP PASS')
+# Actual PostGIS classified sign mode: z13 gated; z14 major classes visible,
+# z18 detail symbols distinct from the original uniform marker renderer.
+for zz in [13,14,18]:
+ # Actual named OSM hospital node (n9958803696) anchors a detailed sign tile.
+ sign_lon,sign_lat=7.4241895,43.7374973
+ nn=2**zz;xx=int((sign_lon+180)/360*nn);yy=int((1-math.asinh(math.tan(math.radians(sign_lat)))/math.pi)/2*nn)
+ rgba=Image.open(io.BytesIO(request(f'/tiles/poi/{zz}/{xx}/{yy}.png?renderer=cpu'))).convert('RGBA');assert bool(rgba.getchannel('A').getbbox())==(zz>=14)
+ if zz>=14:
+  old_style={**layers['poi']['style'],'civil_symbols':False}
+  old=Image.open(io.BytesIO(request(f'/tiles/poi/{zz}/{xx}/{yy}.png?'+urllib.parse.urlencode(dict(renderer='cpu',style=json.dumps(old_style)))))).convert('RGBA');assert rgba.tobytes()!=old.tobytes()
+print('Actual Monaco civil POI class signs at z14/z18 and z13 gate PASS')
 # Real PostGIS-backed full style. Keep two adjacent source tiles aligned so
 # WMS/ZIP exercise the same deterministic world-pixel arrangement as XYZ.
 assert health['style_features']['max_shared_layers']==32

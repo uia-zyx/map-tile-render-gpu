@@ -104,6 +104,8 @@ export function normalizeStyle(raw:unknown):Style|null{
  else if(o.symbol&&typeof o.symbol==='object'){const s=o.symbol as NonNullable<Style['symbol']>;if(['circle','square','triangle','diamond'].includes(s.shape)&&['center','bottom'].includes(s.anchor))value.symbol={shape:s.shape,anchor:s.anchor};}
  if(o.hatch===null)value.hatch=null;
  else if(o.hatch&&typeof o.hatch==='object'){const h=o.hatch as NonNullable<Style['hatch']>;if(rgba(h.color)&&Number.isFinite(h.spacing)&&h.spacing>=2&&h.spacing<=64&&Number.isFinite(h.width)&&h.width>=.5&&h.width<=8&&h.width<=h.spacing&&Number.isFinite(h.angle)&&h.angle>=0&&h.angle<=180)value.hatch={color:[...h.color],spacing:h.spacing,width:h.width,angle:h.angle};}
+ if(o.civil_symbols!==undefined){if(typeof o.civil_symbols!=='boolean')return null;if(o.civil_symbols===true)value.civil_symbols=true;}
+ if(o.civil_symbols===true&&o.point_asset)return null;
  if(o.point_asset===null)value.point_asset=null;
  else if(o.point_asset&&typeof o.point_asset==='object'&&!Array.isArray(o.point_asset)){
   const p={size:20,unit:'px',dpi:96,anchor:'center',angle:0,opacity:1,...o.point_asset} as NonNullable<Style['point_asset']>,px=pointAssetPixels(p);
@@ -139,7 +141,7 @@ export function topoStyle(l:Layer):Style{
 /** AI/topographic presets change the basic six fields only. Keep explicit
  * advanced symbology valid when the basic line width changes. */
 export function mergeBasicStyle(old:Style,next:Style):Style {
- return {...old,...next,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset};
+ return {...old,...next,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,civil_symbols:old.civil_symbols};
 }
 export function readTemplates(scope=''):Template[]{try{const raw=JSON.parse(localStorage.getItem(STYLE_KEY+(scope?':'+scope:''))||'[]');if(!Array.isArray(raw))return [];return raw.slice(0,100).flatMap(t=>{const style=normalizeStyle(t?.style);return style&&typeof t.name==='string'&&t.name.trim()?[{name:t.name.slice(0,80),style}]:[]});}catch{return [];}}
 export function saveTemplates(t:Template[],scope=""){try{localStorage.setItem(STYLE_KEY+(scope?":"+scope:""),JSON.stringify(t.slice(0,100)));return true;}catch{return false;}}
