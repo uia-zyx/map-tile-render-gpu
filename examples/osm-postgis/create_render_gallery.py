@@ -70,7 +70,27 @@ def save_panel(image, path):
     panel.save(path, format='WEBP', quality=88, method=5)
 
 
-def run_preset(binary, source, preset, raw, assets):
+def render_scope(base, preset, raw, assets):
+    with urlopen(base + '/layers', timeout=5) as res:
+        layers = json.load(res)
+    with urlopen(base + '/healthz', timeout=5) as res:
+        credit = json.load(res).get('attribution') or ''
+    if not credit:
+        raise RuntimeError('missing source attribution')
+    for key, center, z, _, _ in VIEWS:
+        im = render(base, layers, center, z, 3, 2, shared=True)
+        write_render(im, f'{preset}-{key}', raw, assets)
+        print(f'PASS {preset} {key}', flush=True)
+    if preset == 'russian-topo':
+        for name, ids, _ in TERRAIN_VIEWS:
+            selected = [layer for layer in layers if layer['id'] in ids]
+            im = render(base, selected, (7.422, 43.744), 15, 3, 2)
+            write_render(im, name, raw, assets)
+            print(f'PASS {name}', flush=True)
+    return credit
+
+
+def run_preset(binary, source, preset, raw, assets, seeded=False):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
@@ -78,37 +98,31 @@ def run_preset(binary, source, preset, raw, assets):
     env = {k: v for k, v in os.environ.items() if not k.startswith('MAP_')}
     env.update(MAP_CONFIG=str(source / 'config.json'), MAP_DEM_CONFIG=str(source / 'dem-registry.json'),
                MAP_PATTERNS_DIR=str(source / 'patterns'), MAP_PROJECTS_DIR=str(source / 'projects'),
-               MAP_BIND=f'127.0.0.1:{port}', MAP_RENDERER='cpu', MAP_AI_ENABLE='0')
+               MAP_BIND=f'127.0.0.1:{port}', MAP_RENDERER='cpu', MAP_AI_ENABLE='0',
+               MAP_EXAMPLE_SEED_PRESETS='1' if seeded else '0')
     with (raw / f'{preset}.log').open('wb') as log:
         proc = subprocess.Popen([str(binary)], cwd=ROOT, env=env, stdout=log, stderr=log)
         try:
-            for _ in range(160):
+            for _ in range(240):
                 if proc.poll() is not None:
                     raise RuntimeError(f'{preset}: server exited')
                 try:
-                    with urlopen(base + '/layers', timeout=2) as res:
-                        layers = json.load(res)
+                    with urlopen(base + '/healthz', timeout=2) as res:
+                        json.load(res)
                     break
                 except OSError:
                     time.sleep(.25)
             else:
                 raise RuntimeError(f'{preset}: startup timeout')
-            with urlopen(base + '/healthz', timeout=5) as res:
-                credit = json.load(res).get('attribution') or ''
-            if not credit:
-                raise RuntimeError('missing source attribution')
-            for key, center, z, _, _ in VIEWS:
-                # 3 x 2 tiles => 768 x 512 native pixels from 2 WMS requests.
-                im = render(base, layers, center, z, 3, 2, shared=True)
-                write_render(im, f'{preset}-{key}', raw, assets)
-                print(f'PASS {preset} {key}', flush=True)
-            if preset == 'russian-topo':
-                for name, ids, _ in TERRAIN_VIEWS:
-                    selected = [layer for layer in layers if layer['id'] in ids]
-                    im = render(base, selected, (7.422, 43.744), 15, 3, 2)
-                    write_render(im, name, raw, assets)
-                    print(f'PASS {name}', flush=True)
-            return credit
+            if not seeded:
+                return render_scope(base, preset, raw, assets)
+            with urlopen(base + '/api/projects', timeout=10) as res:
+                projects = {p['id'] for p in json.load(res)['projects']}
+            expected = {'example-' + key for key in PRESETS}
+            if not expected <= projects:
+                raise RuntimeError(f'example projects missing: {expected - projects}')
+            return [render_scope(base + '/api/projects/example-' + key, key, raw, assets)
+                    for key in PRESETS]
         finally:
             proc.terminate()
             proc.wait(timeout=15)
@@ -150,7 +164,9 @@ def sheet(raw, path, title, subtitle, items, credit, columns=2):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--binary', type=Path, required=True)
-    p.add_argument('--root-prefix', required=True, help='Prefix of four prepared preset directories')
+    sources = p.add_mutually_exclusive_group(required=True)
+    sources.add_argument('--root-prefix', help='Prefix of four prepared preset directories')
+    sources.add_argument('--seeded-root', type=Path, help='One prepared directory; auto-create all four scoped styles')
     p.add_argument('--raw', type=Path, required=True)
     p.add_argument('--assets', type=Path, required=True)
     p.add_argument('--sheets', type=Path, required=True)
@@ -158,9 +174,12 @@ def main():
     a = p.parse_args()
     for dst in (a.raw, a.assets, a.sheets):
         dst.mkdir(parents=True, exist_ok=True)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=a.workers) as executor:
-        futures = [executor.submit(run_preset, a.binary.resolve(), Path(a.root_prefix + preset).resolve(), preset, a.raw, a.assets) for preset in PRESETS]
-        credits = [f.result() for f in futures]
+    if a.seeded_root:
+        credits = run_preset(a.binary.resolve(), a.seeded_root.resolve(), 'seeded', a.raw, a.assets, seeded=True)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=a.workers) as executor:
+            futures = [executor.submit(run_preset, a.binary.resolve(), Path(a.root_prefix + preset).resolve(), preset, a.raw, a.assets) for preset in PRESETS]
+            credits = [f.result() for f in futures]
     if len(set(credits)) != 1:
         raise ValueError('attribution differs across presets')
     for key, _, _, title, subtitle in VIEWS:

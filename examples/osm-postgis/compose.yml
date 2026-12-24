@@ -44,6 +44,7 @@ services:
       MAP_CONFIG: "/app/example/${MAP_EXAMPLE_CONFIG:-config.json}"
       MAP_DEM_CONFIG: /app/example/dem-registry.json
       MAP_PROJECTS_DIR: /app/projects
+      MAP_EXAMPLE_SEED_PRESETS: "${MAP_EXAMPLE_SEED_PRESETS:-1}"
       MAP_PATTERNS_DIR: /app/projects/.patterns-demo
       MAP_MONACO_DSN: "host=db port=5432 dbname=monaco_demo user=map_reader password=${MAP_READER_PASSWORD:-monaco-example-reader-local} sslmode=disable"
       MAP_AI_ENABLE: "0"

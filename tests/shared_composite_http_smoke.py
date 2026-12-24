@@ -92,6 +92,10 @@ with tempfile.TemporaryDirectory() as d:
     with server(root) as b:
         for id,c in [('low',0),('high',2)]:
             img=stitch([ok(b,f'/tiles/{id}/1/{x}/1.png?renderer=cpu')[1] for x in [0,1]]);assert has(img,c)
+        url='/composite/1/0/1.png?layers=low,high,line&priorities=0,10,0&renderer=cpu'
+        headers,first=ok(b,url);assert headers['X-Map-Cache']=='MISS'
+        headers,repeated=ok(b,url);assert headers['X-Map-Cache']=='HIT' and first==repeated
+        headers,_=ok(b,url+'&buffer=8');assert headers['X-Map-Cache']=='MISS'
         tiles=[comp(b,'',x) for x in [0,1]];wide=stitch(tiles)
         assert has(wide,2) and has(wide,1) and not has(wide,0)
         same(wide,request_wms(b,'','low,high,line','0,10,0'))

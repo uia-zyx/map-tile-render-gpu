@@ -299,6 +299,59 @@
                   22
                 ]
               }
+            },
+            "feature_fill": {
+              "field": "category",
+              "categories": {
+                "residential": [
+                  0.72,
+                  0.47,
+                  0.29,
+                  0.8
+                ],
+                "commercial": [
+                  0.72,
+                  0.47,
+                  0.29,
+                  0.8
+                ],
+                "retail": [
+                  0.72,
+                  0.47,
+                  0.29,
+                  0.8
+                ],
+                "industrial": [
+                  0.72,
+                  0.47,
+                  0.29,
+                  0.8
+                ],
+                "institutional": [
+                  0.72,
+                  0.47,
+                  0.29,
+                  0.8
+                ],
+                "civic": [
+                  0.72,
+                  0.47,
+                  0.29,
+                  0.8
+                ],
+                "education": [
+                  0.72,
+                  0.47,
+                  0.29,
+                  0.8
+                ],
+                "religious": [
+                  0.72,
+                  0.47,
+                  0.29,
+                  0.8
+                ]
+              }
             }
           },
           "visible": true,
@@ -877,18 +930,18 @@
           "source_id": "buildings",
           "style": {
             "fill": [
-              0.851,
-              0.6863,
-              0.5098,
-              0.93
+              0.055,
+              0.055,
+              0.055,
+              1.0
             ],
             "stroke": [
-              0.4667,
-              0.3608,
-              0.2941,
-              0.8
+              0.055,
+              0.055,
+              0.055,
+              1.0
             ],
-            "width": 0.5,
+            "width": 0.45,
             "point": [
               0.38,
               0.22,
@@ -908,9 +961,9 @@
               ],
               "halo": [
                 1.0,
-                0.9765,
-                0.9255,
-                0.95
+                0.98,
+                0.93,
+                1.0
               ],
               "halo_width": 1.1,
               "placement": "polygon",
@@ -1843,7 +1896,16 @@
               "categories": {}
             },
             "civil_symbols": true,
-            "civil_symbols_monochrome": true
+            "civil_symbols_monochrome": true,
+            "point_outline": {
+              "color": [
+                1.0,
+                0.98,
+                0.93,
+                0.95
+              ],
+              "width": 1.25
+            }
           },
           "visible": true,
           "opacity": 1,
@@ -1958,7 +2020,16 @@
             },
             "civil_symbols": true,
             "civil_symbols_fallback": true,
-            "civil_symbols_monochrome": true
+            "civil_symbols_monochrome": true,
+            "point_outline": {
+              "color": [
+                1.0,
+                0.98,
+                0.93,
+                0.95
+              ],
+              "width": 1.25
+            }
           },
           "visible": true,
           "opacity": 1,
@@ -2085,7 +2156,16 @@
             },
             "civil_symbols": true,
             "civil_symbols_fallback": true,
-            "civil_symbols_monochrome": true
+            "civil_symbols_monochrome": true,
+            "point_outline": {
+              "color": [
+                1.0,
+                0.98,
+                0.93,
+                0.95
+              ],
+              "width": 1.25
+            }
           },
           "visible": true,
           "opacity": 1,
@@ -2154,6 +2234,15 @@
               "font_family": "liberation_serif",
               "font_weight": "regular",
               "font_slant": "italic"
+            },
+            "point_outline": {
+              "color": [
+                1.0,
+                0.98,
+                0.93,
+                0.95
+              ],
+              "width": 1.25
             }
           },
           "visible": true,
@@ -2277,6 +2366,15 @@
                   22
                 ]
               }
+            },
+            "point_outline": {
+              "color": [
+                1.0,
+                0.98,
+                0.93,
+                0.95
+              ],
+              "width": 1.25
             }
           },
           "visible": true,
@@ -2403,7 +2501,16 @@
               }
             },
             "civil_symbols_fallback": true,
-            "civil_symbols_monochrome": true
+            "civil_symbols_monochrome": true,
+            "point_outline": {
+              "color": [
+                1.0,
+                0.98,
+                0.93,
+                0.95
+              ],
+              "width": 1.25
+            }
           },
           "visible": true,
           "opacity": 1,

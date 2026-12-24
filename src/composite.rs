@@ -1,7 +1,8 @@
 //! Explicit composite XYZ/WMS mode; independent per-layer routes unchanged.
 use super::*;
+use futures_util::{stream, StreamExt};
 use map_tile_render_gpu::{
-    geometry::RoadNetworkMesh,
+    geometry::{RoadNetworkMesh, Vertex},
     marker::MarkerLayout,
     pattern::Asset,
     shared_overlay::{
@@ -139,15 +140,17 @@ struct Prepared {
     features: CollectedFeatures,
     marker: Option<(MarkerLayout, Arc<Asset>)>,
 }
-/// Flush before a visible non-road layer, so explicit layer order and
-/// grade-separated roads are preserved. Opacity != 1 is kept independent.
-async fn flush_roads(
+// Keep one ordered mesh up to the existing per-render vertex budget. Group
+// opacity and raster/pattern coverage are separate compositing boundaries.
+const BATCH_VERTICES: usize = 4_000_000;
+
+async fn flush_vertices(
     s: &Shared,
-    network: &mut RoadNetworkMesh,
+    batch: &mut Vec<Vertex>,
     rgba: &mut [u8],
     gpu: bool,
 ) -> ApiResult<()> {
-    if network.is_empty() {
+    if batch.is_empty() {
         return Ok(());
     }
     let permit = s
@@ -155,12 +158,11 @@ async fn flush_roads(
         .clone()
         .acquire_owned()
         .await
-        .map_err(|_| bad("road renderer closed"))?;
-    let network = std::mem::take(network);
+        .map_err(|_| bad("composite renderer closed"))?;
+    let vertices = std::mem::take(batch);
     let dev = s.gpu.clone();
     let buf = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let _permit = permit;
-        let vertices = network.finish();
         if gpu {
             dev.context("GPU unavailable")?
                 .lock()
@@ -176,6 +178,116 @@ async fn flush_roads(
     shared_overlay::composite_rgba(rgba, &buf, 1.);
     Ok(())
 }
+
+async fn append_vertices(
+    s: &Shared,
+    batch: &mut Vec<Vertex>,
+    vertices: Vec<Vertex>,
+    rgba: &mut [u8],
+    gpu: bool,
+) -> ApiResult<()> {
+    if batch.len().saturating_add(vertices.len()) > BATCH_VERTICES {
+        flush_vertices(s, batch, rgba, gpu).await?;
+    }
+    if batch.is_empty() {
+        *batch = vertices;
+    } else {
+        batch.extend(vertices);
+    }
+    Ok(())
+}
+
+async fn append_roads(
+    s: &Shared,
+    roads: &mut RoadNetworkMesh,
+    batch: &mut Vec<Vertex>,
+    rgba: &mut [u8],
+    gpu: bool,
+) -> ApiResult<()> {
+    if !roads.is_empty() {
+        let network = std::mem::take(roads);
+        let permit = s
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| bad("road renderer closed"))?;
+        let vertices = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            network.finish()
+        })
+        .await
+        .map_err(|e| fail(e.into()))?;
+        append_vertices(s, batch, vertices, rgba, gpu).await?;
+    }
+    Ok(())
+}
+
+/// Group opacity and polygon patterns need isolated blending, but no
+/// intermediate PNG encoding/decoding. Keep the same coverage algorithm.
+async fn isolated_vector(
+    s: &Shared,
+    scene: Arc<Scene>,
+    tile: Tile,
+    mut style: Style,
+    gpu: bool,
+) -> ApiResult<Vec<u8>> {
+    let permit = s
+        .permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| bad("composite renderer closed"))?;
+    let dev = s.gpu.clone();
+    let store = s.patterns.clone();
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let _permit = permit;
+        let mut fill = None;
+        if let Some(p) = &style.pattern {
+            let asset = store.get(&p.asset_id)?;
+            let coverage = scene.polygon_coverage_with_style(tile, &style)?;
+            if !coverage.is_empty() {
+                fill = Some(pattern::fill(tile, &cpu(&coverage), style.fill, p, &asset));
+            }
+            style.fill[3] = 0.;
+        }
+        let vertices = scene.vertices(tile, &style)?;
+        let rgba = if vertices.is_empty() {
+            vec![0; SIZE as usize * SIZE as usize * 4]
+        } else if gpu {
+            dev.context("GPU unavailable")?
+                .lock()
+                .map_err(|_| anyhow::anyhow!("GPU mutex poisoned"))?
+                .render(&vertices)?
+        } else {
+            cpu(&vertices)
+        };
+        if let Some(mut fill) = fill {
+            pattern::overlay(&mut fill, &rgba);
+            Ok(fill)
+        } else {
+            Ok(rgba)
+        }
+    })
+    .await
+    .map_err(|e| fail(e.into()))?
+    .map_err(fail)
+}
+// A prefetched source must progress independently while the previous mesh
+// waits for its render permit. Pausing an in-flight future that owns a permit
+// could deadlock concurrent WMS jobs. Abort on drop (including HTTP timeout).
+struct SourceTask(tokio::task::JoinHandle<ApiResult<Option<Arc<Scene>>>>);
+impl SourceTask {
+    async fn join(mut self) -> ApiResult<Option<Arc<Scene>>> {
+        (&mut self.0).await.map_err(|e| fail(e.into()))?
+    }
+}
+impl Drop for SourceTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Caller owns one of the bounded WMS admission slots (direct XYZ or one WMS
 /// request). Per-layer base work still goes through the normal render permits.
 pub(super) async fn shared_tile(
@@ -192,19 +304,47 @@ pub(super) async fn shared_tile(
     let mut rgba = vec![0; SIZE as usize * SIZE as usize * 4];
     let mut prepared = Vec::new();
     let mut roads = RoadNetworkMesh::default();
+    let mut batch = Vec::<Vertex>::new();
     let mut remaining = MAX_SHARED_FEATURES;
-    for (idx, priority) in indices.into_iter().zip(&opt.priorities) {
-        let l = &s.layers[idx];
-        let cfg = &l.cfg;
-        if cfg.opacity == 0. || tile.z < cfg.min_zoom || tile.z > cfg.max_zoom {
-            continue;
-        }
-        let bytes = if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) {
-            flush_roads(s, &mut roads, &mut rgba, gpu).await?;
+    // Overlap at most two source requests (including parsing) while keeping
+    // the configured paint order and the global eight-permit work bound.
+    let requests = indices
+        .into_iter()
+        .zip(opt.priorities.iter().copied())
+        .filter(|(idx, _)| {
+            let cfg = &s.layers[*idx].cfg;
+            cfg.opacity > 0. && tile.z >= cfg.min_zoom && tile.z <= cfg.max_zoom
+        });
+    let pending = stream::iter(requests)
+        .map(|(idx, priority)| async move {
+            let layer = &s.layers[idx];
+            let scene = if matches!(layer.cfg.kind, Kind::Raster | Kind::Hillshade) {
+                None
+            } else if let Some(local) = &layer.scene {
+                Some(local.clone())
+            } else {
+                let source = s.clone();
+                SourceTask(tokio::spawn(async move {
+                    let style = &source.layers[idx].cfg.style;
+                    Ok(Some(prepare_scene(&source, idx, tile, style).await?))
+                }))
+                .join()
+                .await?
+            };
+            Ok::<_, ApiError>((idx, priority, scene))
+        })
+        .buffered(2);
+    futures_util::pin_mut!(pending);
+    while let Some(prepared_source) = pending.next().await {
+        let (idx, priority, scene) = prepared_source?;
+        let cfg = &s.layers[idx].cfg;
+        let raster_bytes = if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) {
+            append_roads(s, &mut roads, &mut batch, &mut rgba, gpu).await?;
+            flush_vertices(s, &mut batch, &mut rgba, gpu).await?;
             Some(s.tile_wait(idx, tile, gpu).await?)
         } else {
             let style = cfg.style.clone();
-            let scene = prepare_scene(s, idx, tile, &style).await?;
+            let scene = scene.ok_or_else(|| bad("missing prepared vector source"))?;
             let marker = if let Some(m) = &style.point_asset {
                 let store = s.patterns.clone();
                 let id = m.asset_id.clone();
@@ -263,7 +403,7 @@ pub(super) async fn shared_tile(
                 remaining -= features.len();
                 prepared.push(Prepared {
                     id: cfg.id.clone(),
-                    priority: *priority,
+                    priority,
                     opacity: cfg.opacity,
                     style,
                     features,
@@ -288,14 +428,31 @@ pub(super) async fn shared_tile(
                 .map_err(fail)?;
                 None
             } else {
-                flush_roads(s, &mut roads, &mut rgba, gpu).await?;
-                Some(
-                    s.tile_admitted(idx, tile, Some(base), gpu, true, Some(scene))
-                        .await?,
-                )
+                append_roads(s, &mut roads, &mut batch, &mut rgba, gpu).await?;
+                if cfg.opacity == 1. && base.pattern.is_none() {
+                    let permit = s
+                        .permits
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| bad("composite renderer closed"))?;
+                    let vertices = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        scene.vertices(tile, &base)
+                    })
+                    .await
+                    .map_err(|e| fail(e.into()))?
+                    .map_err(fail)?;
+                    append_vertices(s, &mut batch, vertices, &mut rgba, gpu).await?;
+                } else {
+                    flush_vertices(s, &mut batch, &mut rgba, gpu).await?;
+                    let layer = isolated_vector(s, scene, tile, base, gpu).await?;
+                    shared_overlay::composite_rgba(&mut rgba, &layer, cfg.opacity);
+                }
+                None
             }
         };
-        let Some(bytes) = bytes else {
+        let Some(bytes) = raster_bytes else {
             continue;
         };
         let layer = image::load_from_memory(bytes.as_ref())
@@ -306,7 +463,8 @@ pub(super) async fn shared_tile(
         }
         shared_overlay::composite_rgba(&mut rgba, layer.as_raw(), cfg.opacity);
     }
-    flush_roads(s, &mut roads, &mut rgba, gpu).await?;
+    append_roads(s, &mut roads, &mut batch, &mut rgba, gpu).await?;
+    flush_vertices(s, &mut batch, &mut rgba, gpu).await?;
     let buffer = opt.buffer;
     let overlay_permit = s
         .permits
@@ -359,8 +517,19 @@ pub(super) async fn composite_xyz(
         .collect::<Vec<_>>();
     let opts = SharedOptions::parse(ids.len(), q.buffer.as_deref(), q.priorities.as_deref())
         .map_err(bad)?;
-    indices(&s, &ids)?;
+    let layers = indices(&s, &ids)?;
     let gpu = s.use_gpu(q.renderer.as_deref())?;
+    let key = tile_cache::Key::Composite {
+        tile,
+        gpu,
+        layers,
+        priorities: opts.priorities.clone(),
+        buffer_bits: opts.buffer.to_bits(),
+    };
+    let cached = s.cache.lock().unwrap().get_fresh(&key);
+    if let Some(data) = cached {
+        return Ok(composite_response(data.as_ref().clone(), true));
+    }
     let _admission = s.wms_permits.clone().try_acquire_owned().map_err(|_| {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -382,12 +551,21 @@ pub(super) async fn composite_xyz(
         .await
         .map_err(|e| fail(e.into()))?
         .map_err(fail)?;
+    s.cache.lock().unwrap().put(key, Arc::new(bytes.clone()));
+    Ok(composite_response(bytes, false))
+}
+
+fn composite_response(bytes: Vec<u8>, hit: bool) -> Response {
     let mut resp = image_response(bytes);
+    resp.headers_mut().insert(
+        "x-map-cache",
+        header::HeaderValue::from_static(if hit { "HIT" } else { "MISS" }),
+    );
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
-    Ok(resp)
+    resp
 }
 
 #[cfg(test)]

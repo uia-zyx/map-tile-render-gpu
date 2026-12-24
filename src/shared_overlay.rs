@@ -296,24 +296,26 @@ pub fn paint_collected(
         };
         if let Some((m, pixels)) = layer.marker {
             for p in points {
-                if m.paint(
+                if m.paint_outlined(
                     pixels,
                     labels::world_pixel(tile.z, p),
                     tile,
                     &mut layer_rgba,
                     &mut work,
+                    layer.style.point_outline.as_ref(),
                 )? {
                     count += 1;
                 }
             }
         }
         for (p, g) in civil_points {
-            if g.layout.paint(
+            if g.layout.paint_outlined(
                 &g.pixels,
                 labels::world_pixel(tile.z, p),
                 tile,
                 &mut layer_rgba,
                 &mut work,
+                layer.style.point_outline.as_ref(),
             )? {
                 count += 1;
             }

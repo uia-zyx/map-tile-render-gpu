@@ -8,7 +8,7 @@ use crate::generalization::{metres_per_px, point_cell, simplify_line, simplify_p
 pub use crate::labels::LabelStyle;
 use crate::labels::{self, Candidate, Placement, TextLayout, LABEL_QUERY_PADDING, MAX_CANDIDATES};
 use crate::marker::MarkerLayout;
-pub use crate::marker::PointAssetStyle;
+pub use crate::marker::{PointAssetStyle, PointOutline};
 use crate::pattern::PatternStyle;
 use crate::shared_overlay::{SharedFeature, SHARED_QUERY_PADDING};
 use crate::tile::{project, Tile, SIZE};
@@ -221,10 +221,35 @@ impl RoadOptions {
         Ok(())
     }
 }
+/// Categorical polygon fill, with the layer's normal fill as fallback.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureFill {
+    pub field: String,
+    pub categories: BTreeMap<String, [f32; 4]>,
+}
+impl FeatureFill {
+    fn validate(&self) -> Result<()> {
+        let key = |s: &str| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control);
+        if !key(&self.field)
+            || self.categories.len() > 64
+            || self.categories.iter().any(|(k, c)| {
+                !key(k) || c.iter().any(|v| !v.is_finite() || !(0. ..=1.).contains(v))
+            })
+        {
+            bail!("invalid categorical polygon fill");
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Style {
     pub fill: [f32; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_fill: Option<FeatureFill>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_outline: Option<PointOutline>,
     pub stroke: [f32; 4],
     pub width: f64,
     pub point: [f32; 4],
@@ -270,6 +295,8 @@ impl Default for Style {
     fn default() -> Self {
         Self {
             fill: [0.18, 0.55, 0.39, 0.85],
+            feature_fill: None,
+            point_outline: None,
             stroke: [0.10, 0.27, 0.21, 1.],
             width: 1.6,
             point: [0.95, 0.58, 0.20, 1.],
@@ -308,6 +335,16 @@ impl Style {
             || !(0.0..=64.0).contains(&self.radius)
         {
             bail!("style widths/radii must be 0..64 px")
+        }
+        if let Some(r) = &self.feature_fill {
+            r.validate()?;
+            anyhow::ensure!(
+                self.pattern.is_none(),
+                "categorical fill and pattern are mutually exclusive"
+            );
+        }
+        if let Some(o) = &self.point_outline {
+            o.validate()?;
         }
         if let Some(options) = &self.line_options {
             options.validate()?;
@@ -368,6 +405,20 @@ impl Style {
         }
         Ok(())
     }
+    fn outline_extent(&self) -> f64 {
+        self.point_outline.as_ref().map_or(0., PointOutline::extent)
+    }
+    fn item_fill(&self, item: &Item) -> [f32; 4] {
+        self.feature_fill
+            .as_ref()
+            .and_then(|f| {
+                feature_property(&item.properties, &f.field)
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| f.categories.get(v))
+            })
+            .copied()
+            .unwrap_or(self.fill)
+    }
     fn geometry_padding(&self) -> f64 {
         let extent = if self
             .symbol
@@ -411,7 +462,7 @@ impl Style {
         });
         let stroke =
             (self.casing.as_ref().map_or(self.width, |c| c.width) * factor).min(64.) / 2. * miter;
-        extent.max(stroke)
+        (extent + self.outline_extent()).max(stroke)
             + 6.
             + thinning
             + self
@@ -468,6 +519,7 @@ impl Style {
     fn aggregate(&self, z: u8) -> Option<&BuildingAggregation> {
         self.building_aggregation.as_ref().filter(|r| {
             self.generalize
+                && self.feature_fill.is_none()
                 && self.pattern.is_none()
                 && self.fill[3] > 0.
                 && self.hatch.is_none()
@@ -734,7 +786,13 @@ impl Scene {
         } else {
             style.radius
         };
-        let top = marker.map_or(-extent, |m| if m.visible() { m.top().min(0.) } else { 0. });
+        let top = marker.map_or(-extent - style.outline_extent(), |m| {
+            if m.visible() {
+                (m.top() - style.outline_extent()).min(0.)
+            } else {
+                0.
+            }
+        });
         p[1] += top - 3. - height as f64 / 2.;
         p
     }
@@ -833,7 +891,7 @@ impl Scene {
             let mut boxes = Vec::with_capacity(2);
             if point_visible {
                 if let Some(marker) = marker {
-                    boxes.push(marker.bounds(anchor));
+                    boxes.push(marker.outlined_bounds(anchor, style.point_outline.as_ref()));
                 } else {
                     let mut center = anchor;
                     if style
@@ -843,7 +901,7 @@ impl Scene {
                     {
                         center[1] -= style.radius;
                     }
-                    let radius = style.radius;
+                    let radius = style.radius + style.outline_extent();
                     boxes.push(AABB::from_corners(
                         [center[0] - radius, center[1] - radius],
                         [center[0] + radius, center[1] + radius],
@@ -1077,7 +1135,7 @@ impl Scene {
             let mut boxes = Vec::with_capacity(2);
             if mark_visible {
                 if let Some(m) = marker {
-                    boxes.push(m.bounds(anchor));
+                    boxes.push(m.outlined_bounds(anchor, style.point_outline.as_ref()));
                 } else {
                     let mut center = anchor;
                     if style
@@ -1087,7 +1145,7 @@ impl Scene {
                     {
                         center[1] -= style.radius;
                     }
-                    let r = style.radius;
+                    let r = style.radius + style.outline_extent();
                     boxes.push(AABB::from_corners(
                         [center[0] - r, center[1] - r],
                         [center[0] + r, center[1] + r],
@@ -1189,7 +1247,8 @@ impl Scene {
         } else {
             std::collections::HashSet::new()
         };
-        if style.building_aggregation.is_none()
+        if style.feature_fill.is_none()
+            && style.building_aggregation.is_none()
             && style.generalize
             && style.pattern.is_none()
             && style.fill[3] > 0.
@@ -1328,14 +1387,15 @@ impl Scene {
                             ))
                         });
                     let (rings, tri) = reduced.as_ref().map_or((rings, tri), |(r, t)| (r, t));
-                    if style.fill[3] > 0. {
+                    let fill = style.item_fill(item);
+                    if fill[3] > 0. {
                         for q in tri.chunks_exact(3) {
                             clipped_triangle(
                                 &mut mesh,
                                 tile.pixel(q[0]),
                                 tile.pixel(q[1]),
                                 tile.pixel(q[2]),
-                                style.fill,
+                                fill,
                             )
                         }
                     }
@@ -1469,12 +1529,13 @@ impl Scene {
         let mut work = 0usize;
         let mut painted = 0usize;
         for (_, p) in points {
-            if layout.paint(
+            if layout.paint_outlined(
                 pixels,
                 labels::world_pixel(tile.z, p),
                 tile,
                 rgba,
                 &mut work,
+                style.point_outline.as_ref(),
             )? {
                 painted += 1;
             }
@@ -1517,12 +1578,13 @@ impl Scene {
         let mut work = 0usize;
         let mut painted = 0;
         for (_, p, g) in points {
-            if g.layout.paint(
+            if g.layout.paint_outlined(
                 &g.pixels,
                 labels::world_pixel(tile.z, p),
                 tile,
                 rgba,
                 &mut work,
+                style.point_outline.as_ref(),
             )? {
                 painted += 1;
             }
@@ -1993,25 +2055,31 @@ fn clipped_triangle(out: &mut Vec<Vertex>, a: [f64; 2], b: [f64; 2], c: [f64; 2]
 }
 pub(crate) fn point_symbol(out: &mut Vec<Vertex>, mut p: [f64; 2], s: &Style) {
     let r = s.radius;
-    let Some(symbol) = &s.symbol else {
-        circle(out, p, r, s.point);
+    if r <= 0. || s.point[3] <= 0. {
         return;
-    };
-    if matches!(symbol.anchor, SymbolAnchor::Bottom) {
+    }
+    let shape = s.symbol.as_ref().map_or(SymbolShape::Circle, |v| v.shape);
+    if s.symbol
+        .as_ref()
+        .is_some_and(|v| matches!(v.anchor, SymbolAnchor::Bottom))
+    {
         p[1] -= r;
     }
-    if r <= 0.
-        || s.point[3] <= 0.
-        || p[0] < -r
-        || p[1] < -r
-        || p[0] > SIZE as f64 + r
-        || p[1] > SIZE as f64 + r
-    {
+    let outer = r + s.outline_extent();
+    if p[0] < -outer || p[1] < -outer || p[0] > SIZE as f64 + outer || p[1] > SIZE as f64 + outer {
         return;
     }
-    let corners: &[[f64; 2]] = match symbol.shape {
+    if let Some(o) = &s.point_outline {
+        if o.extent() > 0. {
+            point_shape(out, p, outer, shape, o.color);
+        }
+    }
+    point_shape(out, p, r, shape, s.point);
+}
+fn point_shape(out: &mut Vec<Vertex>, p: [f64; 2], r: f64, shape: SymbolShape, color: [f32; 4]) {
+    let corners: &[[f64; 2]] = match shape {
         SymbolShape::Circle => {
-            circle(out, p, r, s.point);
+            circle(out, p, r, color);
             return;
         }
         SymbolShape::Square => &[[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]],
@@ -2025,7 +2093,7 @@ pub(crate) fn point_symbol(out: &mut Vec<Vertex>, mut p: [f64; 2], s: &Style) {
             at(corners[0]),
             at(corners[i]),
             at(corners[i + 1]),
-            s.point,
+            color,
         );
     }
 }
@@ -2828,6 +2896,29 @@ mod tests {
             .vertices(Tile::new(10, 0, 0).unwrap(), &Style::default())
             .unwrap()
             .is_empty());
+    }
+    #[test]
+    fn categorical_fills_preserve_unmatched_polygon_color() {
+        let j = r#"{"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{"category":"residential"},"geometry":{"type":"Polygon","coordinates":[[[-20,-10],[-5,-10],[-5,10],[-20,10],[-20,-10]]]}},
+            {"type":"Feature","properties":{"category":"meadow"},"geometry":{"type":"Polygon","coordinates":[[[5,-10],[20,-10],[20,10],[5,10],[5,-10]]]}}
+        ]}"#.parse().unwrap();
+        let scene = Scene::new(j).unwrap();
+        let brown = [0.72, 0.47, 0.29, 1.];
+        let fallback = [0.1, 0.5, 0.3, 1.];
+        let style = Style {
+            fill: fallback,
+            feature_fill: Some(FeatureFill {
+                field: "category".into(),
+                categories: BTreeMap::from([("residential".into(), brown)]),
+            }),
+            width: 0.,
+            generalize: false,
+            ..Default::default()
+        };
+        let mesh = scene.vertices(Tile::new(0, 0, 0).unwrap(), &style).unwrap();
+        assert!(mesh.iter().any(|v| v.color == brown));
+        assert!(mesh.iter().any(|v| v.color == fallback));
     }
     #[test]
     fn triangle_polygon_hole() {

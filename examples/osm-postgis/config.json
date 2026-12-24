@@ -1524,6 +1524,59 @@
               22
             ]
           }
+        },
+        "feature_fill": {
+          "field": "category",
+          "categories": {
+            "residential": [
+              0.72,
+              0.47,
+              0.29,
+              0.8
+            ],
+            "commercial": [
+              0.72,
+              0.47,
+              0.29,
+              0.8
+            ],
+            "retail": [
+              0.72,
+              0.47,
+              0.29,
+              0.8
+            ],
+            "industrial": [
+              0.72,
+              0.47,
+              0.29,
+              0.8
+            ],
+            "institutional": [
+              0.72,
+              0.47,
+              0.29,
+              0.8
+            ],
+            "civic": [
+              0.72,
+              0.47,
+              0.29,
+              0.8
+            ],
+            "education": [
+              0.72,
+              0.47,
+              0.29,
+              0.8
+            ],
+            "religious": [
+              0.72,
+              0.47,
+              0.29,
+              0.8
+            ]
+          }
         }
       },
       "min_zoom": 5
@@ -2136,18 +2189,18 @@
       "kind": "postgis",
       "style": {
         "fill": [
-          0.7,
-          0.6,
-          0.53,
-          0.91
+          0.055,
+          0.055,
+          0.055,
+          1.0
         ],
         "stroke": [
-          0.37,
-          0.29,
-          0.26,
-          0.93
+          0.055,
+          0.055,
+          0.055,
+          1.0
         ],
-        "width": 0.5,
+        "width": 0.45,
         "point": [
           0.38,
           0.22,
@@ -2186,9 +2239,9 @@
           ],
           "halo": [
             1.0,
-            0.9765,
-            0.9255,
-            0.95
+            0.98,
+            0.93,
+            1.0
           ],
           "halo_width": 1.1,
           "placement": "polygon",
@@ -3143,7 +3196,16 @@
           "categories": {}
         },
         "civil_symbols": true,
-        "civil_symbols_monochrome": true
+        "civil_symbols_monochrome": true,
+        "point_outline": {
+          "color": [
+            1.0,
+            0.98,
+            0.93,
+            0.95
+          ],
+          "width": 1.25
+        }
       },
       "min_zoom": 17
     },
@@ -3260,7 +3322,16 @@
         },
         "civil_symbols": true,
         "civil_symbols_fallback": true,
-        "civil_symbols_monochrome": true
+        "civil_symbols_monochrome": true,
+        "point_outline": {
+          "color": [
+            1.0,
+            0.98,
+            0.93,
+            0.95
+          ],
+          "width": 1.25
+        }
       },
       "min_zoom": 19
     },
@@ -3389,7 +3460,16 @@
         },
         "civil_symbols": true,
         "civil_symbols_fallback": true,
-        "civil_symbols_monochrome": true
+        "civil_symbols_monochrome": true,
+        "point_outline": {
+          "color": [
+            1.0,
+            0.98,
+            0.93,
+            0.95
+          ],
+          "width": 1.25
+        }
       },
       "min_zoom": 16
     },
@@ -3452,6 +3532,15 @@
           "buffer_px": 5,
           "min_zoom": 15,
           "max_zoom": 18
+        },
+        "point_outline": {
+          "color": [
+            1.0,
+            0.98,
+            0.93,
+            0.95
+          ],
+          "width": 1.25
         }
       }
     },
@@ -3573,6 +3662,15 @@
               22
             ]
           }
+        },
+        "point_outline": {
+          "color": [
+            1.0,
+            0.98,
+            0.93,
+            0.95
+          ],
+          "width": 1.25
         }
       },
       "min_zoom": 1
@@ -3699,7 +3797,16 @@
           }
         },
         "civil_symbols_fallback": true,
-        "civil_symbols_monochrome": true
+        "civil_symbols_monochrome": true,
+        "point_outline": {
+          "color": [
+            1.0,
+            0.98,
+            0.93,
+            0.95
+          ],
+          "width": 1.25
+        }
       },
       "min_zoom": 14
     }

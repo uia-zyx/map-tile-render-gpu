@@ -12,6 +12,15 @@ assert layers['coastline']['feature_count']==23 and layers['index-contours']['fe
 assert layers['paths']['min_zoom']==16 and layers['poi']['min_zoom']==14 and layers['poi']['style']['civil_symbols'] is True
 assert layers['major-roads']['kind']=='postgis' and layers['secondary-roads']['kind']=='postgis'
 assert layers['buildings']['kind']=='postgis' and layers['buildings']['source_id']=='monaco'
+# Compose provisions all four presets over the same read-only configured aliases.
+projects={p['id']:p for p in json.loads(request('/api/projects'))['projects']}
+for preset in ['russian-topo','osm-overview','usgs-civil','european-topo']:
+ project='example-'+preset
+ assert project in projects,project
+ local=json.loads(request('/api/projects/'+project+'/layers'))
+ assert [l['id'] for l in local]==list(layers)
+ assert next(l for l in local if l['id']=='buildings')['source_id']=='monaco'
+print('All four automatically provisioned editable styles share the Monaco catalogue')
 z=15;n=2**z;lon,lat=7.4245,43.7384
 x=int((lon+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)
 for layer in ['relief','buildings']:

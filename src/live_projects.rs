@@ -668,6 +668,33 @@ async fn scoped_ai_agent(
 ) -> ApiResult<Json<Value>> {
     super::ai_agent::run(State(s.get(&k).await?), headers, Json(req)).await
 }
+/// Operator-enabled Monaco example provisioning. The existing project API
+/// validates each draft, installs its own symbols, and writes active.json.
+pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> Result<()> {
+    anyhow::ensure!(store.enabled(), "example presets require project storage");
+    let service = Projects {
+        store,
+        base,
+        snapshots: AsyncMutex::new(LruCache::new(NonZeroUsize::new(RESIDENT).unwrap())),
+        cache_budget: CacheBudget::new(tile_cache::ALL_PROJECT_BYTES),
+    };
+    for preset in builtin::Preset::ALL {
+        let key = format!("example-{}", preset.slug());
+        if service.store.read_active(&key)?.is_some() {
+            continue;
+        }
+        let draft = builtin::project_draft(preset, &service.base, preset.title().into())?;
+        match service.activate(&key, draft, true, Some(preset)).await {
+            Ok(_) => tracing::info!(project=%key, "example style provisioned"),
+            Err(ApiError(StatusCode::CONFLICT, _)) => {
+                // A concurrent create won; never overwrite it.
+            }
+            Err(ApiError(_, message)) => bail!("cannot provision example project {key}: {message}"),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
     let s = Arc::new(Projects {
         store,
@@ -877,6 +904,28 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        let seeded = ProjectStore::new(Some(dir.path().join("seeded"))).unwrap();
+        seed_example_presets(seeded.clone(), base.clone())
+            .await
+            .unwrap();
+        assert_eq!(seeded.active_projects().unwrap().len(), 4);
+        for preset in builtin::Preset::ALL {
+            let key = format!("example-{}", preset.slug());
+            let mut active = seeded.read_active(&key).unwrap().unwrap();
+            assert_eq!(active.title, preset.title());
+            active.title = format!("Edited {}", preset.slug());
+            seeded.write_active(&key, &active).unwrap();
+        }
+        seed_example_presets(seeded.clone(), base.clone())
+            .await
+            .unwrap();
+        for preset in builtin::Preset::ALL {
+            let key = format!("example-{}", preset.slug());
+            assert_eq!(
+                seeded.read_active(&key).unwrap().unwrap().title,
+                format!("Edited {}", preset.slug())
+            );
+        }
         let root = dir.path().join("projects");
         let routes = router(ProjectStore::new(Some(root.clone())).unwrap(), base.clone());
         let list = value(&call(&routes, "GET", "/api/projects", None).await.1);

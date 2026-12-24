@@ -20,6 +20,34 @@ pub enum MarkerAnchor {
     Center,
     Bottom,
 }
+/// Screen-pixel halo around the rendered symbol's alpha silhouette.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PointOutline {
+    pub color: [f32; 4],
+    pub width: f64,
+}
+impl PointOutline {
+    pub fn validate(&self) -> Result<()> {
+        if !self.width.is_finite()
+            || !(0. ..=4.).contains(&self.width)
+            || self
+                .color
+                .iter()
+                .any(|c| !c.is_finite() || !(0. ..=1.).contains(c))
+        {
+            bail!("invalid point outline: width 0..4 px and RGBA 0..1 required");
+        }
+        Ok(())
+    }
+    pub fn extent(&self) -> f64 {
+        if self.width > 0. && self.color[3] > 0. {
+            self.width
+        } else {
+            0.
+        }
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PointAssetStyle {
@@ -157,6 +185,26 @@ impl MarkerLayout {
             [anchor[0] + self.rect[2], anchor[1] + self.rect[3]],
         )
     }
+    pub fn outlined_bounds(
+        &self,
+        anchor: [f64; 2],
+        outline: Option<&PointOutline>,
+    ) -> AABB<[f64; 2]> {
+        let b = self.bounds(anchor);
+        let r = outline.map_or(0., PointOutline::extent);
+        let lo = b.lower();
+        let hi = b.upper();
+        AABB::from_corners([lo[0] - r, lo[1] - r], [hi[0] + r, hi[1] + r])
+    }
+    fn sample_screen(&self, pixels: &RgbaImage, dx: f64, dy: f64) -> [f32; 4] {
+        let u = self.cos * dx + self.sin * dy;
+        let v = -self.sin * dx + self.cos * dy;
+        if u < -self.w / 2. || u > self.w / 2. || v < self.offset_y || v > self.offset_y + self.h {
+            [0.; 4]
+        } else {
+            self.sample(pixels, u, v)
+        }
+    }
     /// Sample premultiplied RGBA before interpolating, to avoid dark/color
     /// fringes from transparent texels. Return straight RGB only at blend time.
     fn sample(&self, pixels: &RgbaImage, x: f64, y: f64) -> [f32; 4] {
@@ -203,6 +251,27 @@ impl MarkerLayout {
             work,
         )
     }
+    /// Optional outline is applied at render time, not baked into the SVG/PNG.
+    pub fn paint_outlined(
+        &self,
+        pixels: &RgbaImage,
+        anchor: [f64; 2],
+        tile: Tile,
+        rgba: &mut [u8],
+        work: &mut usize,
+        outline: Option<&PointOutline>,
+    ) -> Result<bool> {
+        self.paint_window_outlined(
+            pixels,
+            anchor,
+            crate::labels::tile_origin(tile),
+            SIZE as usize,
+            SIZE as usize,
+            rgba,
+            work,
+            outline,
+        )
+    }
     pub(crate) fn paint_window(
         &self,
         pixels: &RgbaImage,
@@ -213,6 +282,38 @@ impl MarkerLayout {
         rgba: &mut [u8],
         work: &mut usize,
     ) -> Result<bool> {
+        self.paint_window_outlined(pixels, anchor, origin, width, height, rgba, work, None)
+    }
+    pub(crate) fn paint_window_outlined(
+        &self,
+        pixels: &RgbaImage,
+        anchor: [f64; 2],
+        origin: [f64; 2],
+        width: usize,
+        height: usize,
+        rgba: &mut [u8],
+        work: &mut usize,
+        outline: Option<&PointOutline>,
+    ) -> Result<bool> {
+        if let Some(o) = outline {
+            o.validate()?;
+        }
+        let outline = outline.filter(|o| o.extent() > 0.);
+        // Sample the alpha silhouette on the global pixel grid. The disk's
+        // fractional coverage makes the thickness continuous without changing
+        // original icon pixels, including transparent SVG/PNG holes.
+        let mut kernel = Vec::new();
+        if let Some(o) = outline {
+            let radius = o.width.ceil() as i32;
+            for x in -radius..=radius {
+                for y in -radius..=radius {
+                    let a = (o.width + 1. - (x as f64).hypot(y as f64)).clamp(0., 1.) as f32;
+                    if a > 0. {
+                        kernel.push((x, y, a));
+                    }
+                }
+            }
+        }
         if pixels.dimensions() != (self.source[0], self.source[1])
             || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(rgba.len())
         {
@@ -224,34 +325,58 @@ impl MarkerLayout {
         // Sample actual output pixel centres on the shared global grid; never
         // rotate/resize each clipped tile independently. A one-pixel guard
         // allows bilinear edge coverage for high-resolution PNG assets.
-        let bound = self.bounds(anchor);
+        let bound = self.outlined_bounds(anchor, outline);
         let lo = bound.lower();
         let hi = bound.upper();
         let x0 = (lo[0] - origin[0] - 1.).floor().clamp(0., width as f64) as usize;
         let x1 = (hi[0] - origin[0] + 1.).ceil().clamp(0., width as f64) as usize;
         let y0 = (lo[1] - origin[1] - 1.).floor().clamp(0., height as f64) as usize;
         let y1 = (hi[1] - origin[1] + 1.).ceil().clamp(0., height as f64) as usize;
-        *work = work.saturating_add((x1 - x0) * (y1 - y0));
+        *work = work.saturating_add(((x1 - x0) * (y1 - y0)).saturating_mul(1 + kernel.len()));
         if *work > 4_000_000 {
             bail!("point image pixel work budget exceeded");
+        }
+        // A single bilinear sampling pass supplies both icon and halo.
+        // Include neighboring pixels outside the tile so dilation has no seams.
+        let pad = outline.map_or(0, |o| o.width.ceil() as usize);
+        let sample_width = x1 - x0 + pad * 2;
+        let mut samples = Vec::new();
+        if outline.is_some() && x0 < x1 && y0 < y1 {
+            samples.reserve(sample_width * (y1 - y0 + pad * 2));
+            for sy in 0..y1 - y0 + pad * 2 {
+                for sx in 0..sample_width {
+                    let dx = origin[0] + x0 as f64 + sx as f64 - pad as f64 + 0.5 - anchor[0];
+                    let dy = origin[1] + y0 as f64 + sy as f64 - pad as f64 + 0.5 - anchor[1];
+                    samples.push(self.sample_screen(pixels, dx, dy));
+                }
+            }
         }
         let mut painted = false;
         for y in y0..y1 {
             for x in x0..x1 {
                 let dx = origin[0] + x as f64 + 0.5 - anchor[0];
                 let dy = origin[1] + y as f64 + 0.5 - anchor[1];
-                let u = self.cos * dx + self.sin * dy;
-                let v = -self.sin * dx + self.cos * dy;
-                // Clamp visual footprint exactly; interpolation fades at edges but
-                // never smears an extreme low-resolution texel beyond the symbol.
-                if u < -self.w / 2.
-                    || u > self.w / 2.
-                    || v < self.offset_y
-                    || v > self.offset_y + self.h
-                {
-                    continue;
+                let sx = x - x0 + pad;
+                let sy = y - y0 + pad;
+                let mut src = if outline.is_some() {
+                    samples[sy * sample_width + sx]
+                } else {
+                    self.sample_screen(pixels, dx, dy)
+                };
+                if let Some(o) = outline {
+                    if src[3] < 1. {
+                        let halo = kernel.iter().fold(0f32, |acc, &(kx, ky, w)| {
+                            let ix = (sx as i32 + kx) as usize;
+                            let iy = (sy as i32 + ky) as usize;
+                            acc.max(samples[iy * sample_width + ix][3] * w)
+                        }) * o.color[3]
+                            * (1. - src[3]);
+                        for i in 0..3 {
+                            src[i] += o.color[i] * halo;
+                        }
+                        src[3] += halo;
+                    }
                 }
-                let src = self.sample(pixels, u, v);
                 let sa = src[3].clamp(0., 1.);
                 if sa <= 0. {
                     continue;
@@ -307,6 +432,90 @@ mod tests {
         assert!((s.pixels() - 32.).abs() < 1e-6);
         s.size = 100.;
         assert!(s.validate().is_err());
+    }
+    #[test]
+    fn outline_is_rendered_around_alpha_and_has_identical_tile_seams() {
+        let mut image = RgbaImage::new(16, 16);
+        for (x, y, p) in image.enumerate_pixels_mut() {
+            if (5..11).contains(&x) && (2..14).contains(&y) {
+                *p = image::Rgba([0, 0, 0, 255]);
+            }
+        }
+        let layout = MarkerLayout::new(&style(), &image).unwrap();
+        let outline = PointOutline {
+            width: 1.25,
+            color: [1., 1., 1., 1.],
+        };
+        let anchor = [256., 300.];
+        let mut left = vec![0; 256 * 256 * 4];
+        let mut right = left.clone();
+        let mut wide = vec![0; 512 * 256 * 4];
+        let mut no_outline = wide.clone();
+        let mut work = 0;
+        layout
+            .paint_outlined(
+                &image,
+                anchor,
+                Tile::new(1, 0, 1).unwrap(),
+                &mut left,
+                &mut work,
+                Some(&outline),
+            )
+            .unwrap();
+        layout
+            .paint_outlined(
+                &image,
+                anchor,
+                Tile::new(1, 1, 1).unwrap(),
+                &mut right,
+                &mut work,
+                Some(&outline),
+            )
+            .unwrap();
+        layout
+            .paint_window_outlined(
+                &image,
+                anchor,
+                [0., 256.],
+                512,
+                256,
+                &mut wide,
+                &mut work,
+                Some(&outline),
+            )
+            .unwrap();
+        layout
+            .paint_window(
+                &image,
+                anchor,
+                [0., 256.],
+                512,
+                256,
+                &mut no_outline,
+                &mut work,
+            )
+            .unwrap();
+        for y in 0..256 {
+            assert_eq!(
+                &left[y * 1024..(y + 1) * 1024],
+                &wide[y * 2048..y * 2048 + 1024]
+            );
+            assert_eq!(
+                &right[y * 1024..(y + 1) * 1024],
+                &wide[y * 2048 + 1024..(y + 1) * 2048]
+            );
+        }
+        assert!(wide
+            .chunks_exact(4)
+            .zip(no_outline.chunks_exact(4))
+            .any(|(a, b)| a[0] > 200 && a[3] > 0 && b[3] == 0));
+        assert_eq!(&wide[(44 * 512 + 256) * 4..][..4], &[0, 0, 0, 255]);
+        assert!(PointOutline {
+            width: 4.1,
+            ..outline
+        }
+        .validate()
+        .is_err());
     }
     #[test]
     fn rotated_sprite_is_byte_exact_across_adjacent_tiles() {

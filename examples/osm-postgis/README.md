@@ -107,8 +107,32 @@ docker compose run --rm importer
 
 ### Civilian cartographic styles
 
-Four editable presets over the same Monaco data, an original SVG symbol
-library and local materializer are documented in [presets/README.md](presets/README.md).
+При первом запуске Compose автоматически создаёт четыре независимых редактируемых
+проекта на одной базе Monaco (повторного импорта OSM/DEM нет):
+
+| Проект | Идентификатор |
+| --- | --- |
+| Русская гражданская топография | `example-russian-topo` |
+| Уличная карта OSM | `example-osm-overview` |
+| Американская топография USGS | `example-usgs-civil` |
+| Европейская топография | `example-european-topo` |
+
+Выберите оформление в списке **Проекты** редактора. Уже сохранённые проекты
+не перезаписываются при рестарте. При собственной конфигурации без полного
+каталога Monaco отключите создание примеров через `MAP_EXAMPLE_SEED_PRESETS=0`.
+Оригинальная библиотека SVG и материализатор описаны в [presets/README.md](presets/README.md).
+
+Единый рендер включён по умолчанию: один серверный PNG на видимый XYZ-тайл.
+Данные PostGIS загружаются с ограниченным параллелизмом, совместимая векторная геометрия рисуется общим мешем. Рельеф, растры,
+прозрачные группы и узорные заливки сохраняют порядок отдельных проходов.
+Повторный запрос использует ограниченный серверный кэш (TTL 30 секунд,
+`X-Map-Cache: HIT/MISS`). Несохранённые изменения стиля временно
+показываются отдельными слоями; сохраните проект для единого рендера.
+
+Русский стиль использует коричневые кварталы городской застройки, чёрные
+контуры и заливки зданий, монохромные знаки с настраиваемой обводкой.
+Коричневый цвет в демо отражает назначение городской территории,
+а не подтверждённую огнестойкость: в исходном PBF нет таких атрибутов.
 
 ## Автономный топографический пример (без PostGIS)
 
@@ -166,8 +190,8 @@ tags.ref или tags.height. Старая база не мигрируется �
 
 ## Расширенная галерея четырёх стилей
 
-`create_render_gallery.py` поднимает локальный сервер для каждого из четырёх
-пресетов, отправляет настоящие WMS-запросы на Z15, Z17 и Z19 и сохраняет
+`create_render_gallery.py` поднимает один локальный сервер со всеми четырьмя
+проектами и отправляет настоящие WMS-запросы на Z15, Z17 и Z19 и сохраняет
 12 карт в исходном размере 768 × 512. Все стили одного масштаба используют
 одинаковое окно, активные слои соответствуют масштабу. Еще три карты показывают
 цветную модель, отмывку и горизонтали в одном окне. Отдельные WebP снабжены
@@ -176,19 +200,17 @@ tags.ref или tags.height. Старая база не мигрируется �
 
 ```sh
 # Из корня репозитория; Python 3, GDAL, Pillow, DejaVu Sans и готовый Rust build.
-for preset in russian-topo osm-overview usgs-civil european-topo; do
-  python examples/osm-postgis/prepare_topographic_example.py \
-    --preset "$preset" --out "/tmp/monaco-gallery-$preset"
-done
+python examples/osm-postgis/prepare_topographic_example.py \
+  --preset russian-topo --out /tmp/monaco-gallery
 cargo build --locked --release
 python examples/osm-postgis/create_render_gallery.py \
   --binary target/release/map-tile-render-gpu \
-  --root-prefix /tmp/monaco-gallery- \
+  --seeded-root /tmp/monaco-gallery \
   --raw /tmp/gallery-raw --assets docs/showcase/gallery \
   --sheets /tmp/gallery-sheets
 ```
 
-Параметр `--workers 1` уменьшит нагрузку на машину. Галерея использует
+Режим `--root-prefix` остаётся доступен для отдельных подготовленных конфигураций. Галерея использует
 CPU-рендерер и общий режим размещения подписей, вектор и рельеф из закреплённой
 выгрузки. Она не свидетельствует о мировом покрытии OSM, точности официальных
 топографических листов или проверке физического GPU.

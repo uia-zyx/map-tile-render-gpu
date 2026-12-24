@@ -382,7 +382,7 @@ impl App {
         prepared_scene: Option<Arc<Scene>>,
     ) -> ApiResult<Arc<Vec<u8>>> {
         let l = &self.layers[id];
-        let key = (id, tile, gpu);
+        let key = tile_cache::Key::Layer(id, tile, gpu);
         if style.is_none() {
             if let Some(data) = self.cache.lock().unwrap().get_fresh(&key) {
                 return Ok(data);
@@ -587,7 +587,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"civil_symbols":true,"shared_overlap":true,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
@@ -671,6 +671,9 @@ async fn main() -> Result<()> {
     let catalog_router = catalog::router(app.catalog.clone());
     let pattern_router = pattern::router(app.patterns.clone());
     let project_store = map_tile_render_gpu::project::ProjectStore::from_env()?;
+    if std::env::var("MAP_EXAMPLE_SEED_PRESETS").as_deref() == Ok("1") {
+        live_projects::seed_example_presets(project_store.clone(), app.clone()).await?;
+    }
     let project_router = live_projects::router(project_store.clone(), app.clone());
     let router = Router::new()
         .route("/docs", get(docs))

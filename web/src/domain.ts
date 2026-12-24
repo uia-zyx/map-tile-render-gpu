@@ -25,7 +25,7 @@ export function buildingAggregationState(style:Style,zoom:number,layer:Pick<Laye
  if(zoom<layer.min_zoom||zoom>layer.max_zoom)return 'layer-zoom';
  if(!style.generalize)return 'generalize-off';
  if(style.fill[3]<=0)return 'transparent-fill';
- if(style.pattern||style.hatch||style.casing||style.dash)return 'complex-style';
+ if(style.pattern||style.hatch||style.casing||style.dash||style.feature_fill)return 'complex-style';
  if(zoom<a.min_zoom||zoom>a.max_zoom)return 'rule-zoom';
  if(a.min_scale_denominator!=null&&nominalScale(zoom,a.reference_latitude)<a.min_scale_denominator)return 'denominator';
  return 'eligible';
@@ -76,6 +76,10 @@ export function normalizeStyle(raw:unknown):Style|null{
  const o=raw as Record<string,unknown>,rgba=(v:unknown):v is Rgba=>Array.isArray(v)&&v.length===4&&v.every(n=>typeof n==='number'&&Number.isFinite(n)&&n>=0&&n<=1),size=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=64;
  if(!rgba(o.fill)||!rgba(o.stroke)||!rgba(o.point)||!size(o.width)||!size(o.radius)||typeof o.generalize!=='boolean')return null;
  const value:Style={fill:[...o.fill],stroke:[...o.stroke],point:[...o.point],width:o.width,radius:o.radius,generalize:o.generalize};
+ if(o.point_outline===null)value.point_outline=null;
+ else if(o.point_outline!==undefined){const o2=o.point_outline as NonNullable<Style['point_outline']>;if(!o2||typeof o2!=='object'||Array.isArray(o2)||Object.keys(o2).some(k=>!['color','width'].includes(k))||!rgba(o2.color)||!Number.isFinite(o2.width)||o2.width<0||o2.width>4)return null;value.point_outline={color:[...o2.color],width:o2.width};}
+ if(o.feature_fill===null)value.feature_fill=null;
+ else if(o.feature_fill!==undefined){const f=o.feature_fill as NonNullable<Style['feature_fill']>;const key=(s:unknown):s is string=>typeof s==='string'&&s.length>0&&new TextEncoder().encode(s).length<=128&&!/[\u0000-\u001f\u007f-\u009f]/.test(s);if(!f||typeof f!=='object'||Array.isArray(f)||Object.keys(f).some(k=>!['field','categories'].includes(k))||!key(f.field)||!f.categories||typeof f.categories!=='object'||Array.isArray(f.categories)||Object.keys(f.categories).length>64||Object.entries(f.categories).some(([k,v])=>!key(k)||!rgba(v)))return null;value.feature_fill={field:f.field,categories:Object.fromEntries(Object.entries(f.categories).map(([k,v])=>[k,[...v] as Rgba]))};}
  if(o.building_aggregation===null)value.building_aggregation=null;
  else if(o.building_aggregation&&typeof o.building_aggregation==='object'&&!Array.isArray(o.building_aggregation)){
   const a={...defaultBuildingAggregation,...o.building_aggregation} as BuildingAggregation;
@@ -137,6 +141,7 @@ export function normalizeStyle(raw:unknown):Style|null{
  }
  if(o.pattern===null)value.pattern=null;
  else if(o.pattern&&typeof o.pattern==='object'){const p=o.pattern as NonNullable<Style['pattern']>;if(typeof p.asset_id==='string'&&/^[0-9a-f]{64}$/.test(p.asset_id)&&Number.isFinite(p.size)&&p.size>=2&&p.size<=128&&Number.isFinite(p.gap)&&p.gap>=0&&p.gap<=128&&Number.isFinite(p.angle)&&p.angle>=0&&p.angle<=360&&Number.isFinite(p.opacity)&&p.opacity>=0&&p.opacity<=1)value.pattern={asset_id:p.asset_id,size:p.size,gap:p.gap,angle:p.angle,opacity:p.opacity};}
+ if(value.pattern&&value.feature_fill)return null;
  return value;
 }
 export function normalizeLayers(raw:unknown,previous:Layer[]):Layer[]{
@@ -165,7 +170,7 @@ export function topoStyle(l:Layer):Style{
 /** AI/topographic presets change the basic six fields only. Keep explicit
  * advanced symbology valid when the basic line width changes. */
 export function mergeBasicStyle(old:Style,next:Style):Style {
- return {...old,...next,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
+ return {...old,...next,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
 }
 export function readTemplates(scope=''):Template[]{try{const raw=JSON.parse(localStorage.getItem(STYLE_KEY+(scope?':'+scope:''))||'[]');if(!Array.isArray(raw))return [];return raw.slice(0,100).flatMap(t=>{const style=normalizeStyle(t?.style);return style&&typeof t.name==='string'&&t.name.trim()?[{name:t.name.slice(0,80),style}]:[]});}catch{return [];}}
 export function saveTemplates(t:Template[],scope=""){try{localStorage.setItem(STYLE_KEY+(scope?":"+scope:""),JSON.stringify(t.slice(0,100)));return true;}catch{return false;}}

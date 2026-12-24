@@ -18,7 +18,17 @@ pub(super) const PROJECT_ENTRIES: usize = 128;
 pub(super) const PROJECT_BYTES: usize = 16 * MIB;
 pub(super) const ALL_PROJECT_BYTES: usize = 64 * MIB;
 const TTL: Duration = Duration::from_secs(30);
-type Key = (usize, Tile, bool);
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Key {
+    Layer(usize, Tile, bool),
+    Composite {
+        tile: Tile,
+        gpu: bool,
+        layers: Vec<usize>,
+        priorities: Vec<i32>,
+        buffer_bits: u64,
+    },
+}
 
 pub(super) struct CacheBudget {
     used: AtomicUsize,
@@ -115,7 +125,7 @@ impl Drop for TilePngCache {
 mod tests {
     use super::*;
     fn k(id: usize) -> Key {
-        (id, Tile::new(4, 0, 0).unwrap(), false)
+        Key::Layer(id, Tile::new(4, 0, 0).unwrap(), false)
     }
     fn data(n: usize) -> Arc<Vec<u8>> {
         Arc::new(vec![1; n])

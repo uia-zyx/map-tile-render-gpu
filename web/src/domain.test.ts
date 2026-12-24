@@ -2,6 +2,15 @@ import {describe,it,expect} from 'vitest';
 import {availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan,wmsFailureMessage,pointAssetPreviewLayout,pointAssetSizeForPixels,clampPointAssetSize,pointAssetPixels,validLabelFields,buildingAggregationState,buildingClosingGap} from './domain';
 const style={fill:[.1,.2,.3,.4],stroke:[0,0,0,1],point:[1,0,0,1],width:1,radius:3,generalize:true};
 describe('cartographic client invariants',()=>{
+ it('normalizes categorical fill and point outlines without dropping them during basic edits',()=>{
+  const feature_fill={field:'category',categories:{residential:[.72,.47,.29,.8]}};
+  const point_outline={width:1.25,color:[1,.98,.93,.95]};
+  const base=normalizeStyle({...style,feature_fill,point_outline})!;
+  expect(base.feature_fill).toEqual(feature_fill);expect(base.point_outline).toEqual(point_outline);
+  expect(mergeBasicStyle(base,normalizeStyle(style)!)).toMatchObject({feature_fill,point_outline});
+  expect(normalizeStyle({...style,point_outline:{...point_outline,width:4.1}})).toBeNull();
+  expect(normalizeStyle({...style,feature_fill:{field:'',categories:{}}})).toBeNull();
+ });
  it('supports full Monaco WMS and estimates bounded server source zoom',()=>{
   const bbox:[number,number,number,number]=[826895.7719890364,5425041.6455121,827201.520102177,5425347.393625241];
   expect(wmsPlan(bbox,512,512,19)).toEqual({zoom:18,requestedZoom:18,tiles:4,layerTiles:76});

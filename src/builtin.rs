@@ -24,6 +24,14 @@ impl Preset {
         Self::UsgsCivil,
         Self::EuropeanTopo,
     ];
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::RussianTopo => "russian-topo",
+            Self::OsmOverview => "osm-overview",
+            Self::UsgsCivil => "usgs-civil",
+            Self::EuropeanTopo => "european-topo",
+        }
+    }
     pub fn title(self) -> &'static str {
         match self {
             Self::RussianTopo => "Русская гражданская топография",
