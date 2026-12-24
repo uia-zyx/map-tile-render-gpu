@@ -98,7 +98,14 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style) -> Api
     );
     let dsn = l.dsn.as_ref().ok_or_else(|| bad("missing vector source"))?;
     let j = if let Some(binding) = &l.catalog_leaf {
-        sources::postgis_geojson_filtered(dsn, &binding.table, bbox, binding.filter.as_ref()).await
+        sources::postgis_geojson_filtered_zoom(
+            dsn,
+            &binding.table,
+            bbox,
+            binding.filter.as_ref(),
+            style.feature_zoom.as_ref().map(|r| (r, tile.z)),
+        )
+        .await
     } else {
         sources::postgis_geojson(
             dsn,

@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from materialize_preset import HERE, load, materialize, read
+from materialize_preset import HERE, PRESETS, load, materialize, read
 
 def run(*args):
     subprocess.run([str(x) for x in args], check=True)
@@ -40,10 +40,10 @@ def matches(f, props):
 def collection(features):
     return {'type':'FeatureCollection','features':features}
 
-def generate(out, interval):
+def generate(out, interval, preset="russian-topo"):
     source=HERE/'data'
-    config=materialize(read(HERE/'config.json'), load('russian-topo'))
-    config['builtin_preset']='russian-topo'
+    config=materialize(read(HERE/'config.json'), load(preset))
+    config['builtin_preset']=preset
     data=out/'data';data.mkdir()
     for name in ('monaco-dem.tif','monaco-coastline.geojson','monaco-elevation-points.geojson','ATTRIBUTION.txt'):
         shutil.copyfile(source/name,data/name)
@@ -109,11 +109,12 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--interval',type=int,choices=(10,20,25,50),default=20)
+    parser.add_argument('--preset',choices=PRESETS,default='russian-topo')
     a=parser.parse_args();out=a.out.resolve()
     if out.exists():parser.error('choose a new output directory; existing data is not overwritten')
     out.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as temp:
-        stage=Path(temp)/'example';stage.mkdir();generate(stage,a.interval);stage.rename(out)
+        stage=Path(temp)/'example';stage.mkdir();generate(stage,a.interval,a.preset);stage.rename(out)
     print(f'MAP_CONFIG={out}/config.json MAP_DEM_CONFIG={out}/dem-registry.json')
 
 if __name__=='__main__':main()

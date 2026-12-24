@@ -25,10 +25,15 @@ def keys(obj,allowed,required=()):
 
 def validate_style(s):
     basic={'fill','stroke','point','width','radius','generalize'}
-    check(keys(s,basic|{'label','dash','casing','symbol','hatch','pattern','civil_symbols'},basic),'invalid style keys')
+    check(keys(s,basic|{'label','dash','casing','symbol','hatch','pattern','civil_symbols','civil_symbols_monochrome','civil_symbols_fallback','feature_zoom','road_attributes'},basic),'invalid style keys')
     check(all(rgba(s[k]) for k in ('fill','stroke','point')),'invalid RGBA')
     check(number(s['width'],0,64) and number(s['radius'],0,64) and type(s['generalize']) is bool,'invalid size/generalize')
-    if 'civil_symbols' in s:check(type(s['civil_symbols']) is bool,'invalid civil sign mode')
+    for k in ('civil_symbols','civil_symbols_monochrome','civil_symbols_fallback','road_attributes'):
+        if k in s:check(type(s[k]) is bool,'invalid boolean '+k)
+    if 'feature_zoom' in s:
+        f=s['feature_zoom'];r=lambda v:isinstance(v,list) and len(v)==2 and all(type(n) is int for n in v) and 0<=v[0]<=v[1]<=22
+        check(keys(f,('field','default_range','categories'),('field','default_range','categories')) and isinstance(f['field'],str) and 0<len(f['field'])<=128 and r(f['default_range']) and isinstance(f['categories'],dict) and len(f['categories'])<=64 and all(isinstance(k,str) and 0<len(k)<=128 and r(v) for k,v in f['categories'].items()),'invalid feature zoom')
+
     if 'dash' in s:
         d=s['dash'];check(isinstance(d,list) and len(d)==2 and all(number(v,.5,256) for v in d),'invalid dash')
     if 'casing' in s:
@@ -42,7 +47,8 @@ def validate_style(s):
         p=s['pattern'];check(keys(p,('asset_id','size','gap','angle','opacity'),('asset_id','size','gap','angle','opacity')) and isinstance(p['asset_id'],str) and re.fullmatch('[a-f0-9]{64}',p['asset_id']) and number(p['size'],2,128) and number(p['gap'],0,128) and number(p['angle'],0,360) and number(p['opacity'],0,1),'invalid pattern reference')
     if 'label' in s:
         r=s['label'];req={'field','size','color','halo','halo_width','placement','suffix','repeat_distance','min_zoom','max_zoom'}
-        check(keys(r,req|{'priority_field'},req) and r['field'] in ('name','ELEV') and r['placement'] in ('point','line','polygon','auto') and isinstance(r['suffix'],str) and len(r['suffix'])<=40,'invalid label field or attributes')
+        check(keys(r,req|{'priority_field','font_family','font_weight','font_slant'},req) and r['field'] in ('name','ELEV') and r['placement'] in ('point','line','polygon','auto') and isinstance(r['suffix'],str) and len(r['suffix'])<=40,'invalid label field or attributes')
+        check(r.get('font_family','dejavu_sans') in ('dejavu_sans','dejavu_serif','liberation_sans','liberation_serif','noto_sans') and r.get('font_weight','regular') in ('regular','bold') and r.get('font_slant','normal') in ('normal','italic'),'invalid font')
         check(number(r['size'],8,32) and rgba(r['color']) and rgba(r['halo']) and number(r['halo_width'],0,3),'invalid label appearance')
         check(r['repeat_distance']==0 or number(r['repeat_distance'],96,1024),'invalid label repeat distance')
         check(type(r['min_zoom']) is int and type(r['max_zoom']) is int and 0<=r['min_zoom']<=r['max_zoom']<=22,'invalid label zoom interval')
@@ -67,7 +73,7 @@ def preserve_base_style(base_style,preset_style):
     # discard geometry/decluttering policy or font choice when changing only
     # the cartographic palette; the preset's explicit options still win.
     style=copy.deepcopy(preset_style)
-    for key in ('generalization','building_aggregation','point_declutter'):
+    for key in ('generalization','building_aggregation','point_declutter','feature_zoom'):
         if key in base_style and key not in style:style[key]=copy.deepcopy(base_style[key])
     if style.get('label') and base_style.get('label'):
         for key in ('font_family','font_weight','font_slant','priority_field'):

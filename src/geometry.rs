@@ -14,7 +14,7 @@ use crate::shared_overlay::{SharedFeature, SHARED_QUERY_PADDING};
 use crate::tile::{project, Tile, SIZE};
 use anyhow::{bail, Result};
 use geojson::{GeoJson, Geometry, Value};
-use rstar::{RTree, RTreeObject, AABB};
+use rstar::{Envelope, RTree, RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -73,6 +73,54 @@ pub fn mm_to_px(mm: f64, dpi: f64) -> Result<f64> {
     }
     Ok(mm * dpi / 25.4)
 }
+/// Per-feature scale selection by an exact attribute; unknown values use the
+/// declared fallback. This is independent of geometry simplification.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureZoom {
+    pub field: String,
+    pub default_range: [u8; 2],
+    pub categories: BTreeMap<String, [u8; 2]>,
+}
+impl FeatureZoom {
+    fn validate(&self) -> Result<()> {
+        let field = |s: &str| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control);
+        let range = |r: [u8; 2]| r[0] <= r[1] && r[1] <= 22;
+        if !field(&self.field)
+            || self.categories.len() > 64
+            || !range(self.default_range)
+            || self.categories.iter().any(|(k, r)| !field(k) || !range(*r))
+        {
+            bail!("invalid feature zoom ranges");
+        }
+        Ok(())
+    }
+    /// Optional SQL pushdown for the normalized textual category column.
+    /// The renderer retains the same check for all local and remote data.
+    pub fn category_selection(&self, z: u8) -> Option<(bool, Vec<String>)> {
+        if self.field != "category" {
+            return None;
+        }
+        let active = |r: [u8; 2]| (r[0]..=r[1]).contains(&z);
+        let default = active(self.default_range);
+        Some((
+            default,
+            self.categories
+                .iter()
+                .filter(|(_, r)| active(**r) != default)
+                .map(|(k, _)| k.clone())
+                .collect(),
+        ))
+    }
+    fn visible(&self, props: &geojson::JsonObject, z: u8) -> bool {
+        let r = feature_property(props, &self.field)
+            .and_then(|v| v.as_str())
+            .and_then(|v| self.categories.get(v))
+            .copied()
+            .unwrap_or(self.default_range);
+        (r[0]..=r[1]).contains(&z)
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Style {
@@ -84,6 +132,10 @@ pub struct Style {
     pub generalize: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generalization: Option<Generalization>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_zoom: Option<FeatureZoom>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub road_attributes: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub point_declutter: Option<PointDeclutter>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,6 +157,10 @@ pub struct Style {
     /// Automatic repository-owned civil signs by categorical point attributes.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub civil_symbols: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub civil_symbols_monochrome: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub civil_symbols_fallback: bool,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -116,6 +172,8 @@ impl Default for Style {
             radius: 5.,
             generalize: true,
             generalization: None,
+            feature_zoom: None,
+            road_attributes: false,
             point_declutter: None,
             building_aggregation: None,
             label: None,
@@ -126,6 +184,8 @@ impl Default for Style {
             pattern: None,
             point_asset: None,
             civil_symbols: false,
+            civil_symbols_monochrome: false,
+            civil_symbols_fallback: false,
         }
     }
 }
@@ -142,6 +202,9 @@ impl Style {
             || !(0.0..=64.0).contains(&self.radius)
         {
             bail!("style widths/radii must be 0..64 px")
+        }
+        if let Some(rules) = &self.feature_zoom {
+            rules.validate()?;
         }
         if let Some(rules) = &self.building_aggregation {
             rules.validate()?;
@@ -209,6 +272,11 @@ impl Style {
             .map_or(extent, |m| m.query_extent());
         let extent = if self.civil_symbols {
             extent.max(civil_symbols::MAX_EXTENT)
+        } else {
+            extent
+        };
+        let extent = if self.road_attributes {
+            extent.max(24.)
         } else {
             extent
         };
@@ -352,6 +420,13 @@ fn numeric_property(value: &serde_json::Value) -> Option<f64> {
 }
 impl Item {
     fn visible_at(&self, style: &Style, z: u8) -> bool {
+        if style
+            .feature_zoom
+            .as_ref()
+            .is_some_and(|r| !r.visible(&self.properties, z))
+        {
+            return false;
+        }
         let Some(rules) = style.rules(z) else {
             return true;
         };
@@ -530,7 +605,12 @@ impl Scene {
     }
     fn civil_glyph(item: &Item, style: &Style, z: u8) -> Result<Option<&'static Glyph>> {
         if style.civil_symbols {
-            civil_symbols::for_properties(&item.properties, z)
+            civil_symbols::for_properties_theme(
+                &item.properties,
+                z,
+                style.civil_symbols_monochrome,
+                style.civil_symbols_fallback,
+            )
         } else {
             Ok(None)
         }
@@ -545,10 +625,15 @@ impl Scene {
             .and_then(numeric_property)
             .unwrap_or_else(|| {
                 if style.civil_symbols {
-                    civil_symbols::for_properties(&item.properties, 22)
-                        .ok()
-                        .flatten()
-                        .map_or(0., |g| g.rank)
+                    civil_symbols::for_properties_theme(
+                        &item.properties,
+                        22,
+                        style.civil_symbols_monochrome,
+                        style.civil_symbols_fallback,
+                    )
+                    .ok()
+                    .flatten()
+                    .map_or(0., |g| g.rank)
                 } else {
                     0.
                 }
@@ -593,6 +678,9 @@ impl Scene {
             inspected += 1;
             if inspected > 100_000 {
                 bail!("point collision feature budget exceeded");
+            }
+            if !item.visible_at(style, tile.z) {
+                continue;
             }
             let Shape::Point(p) = item.shape else {
                 continue;
@@ -835,6 +923,9 @@ impl Scene {
             if inspected > 100_000 {
                 bail!("shared overlay feature budget exceeded");
             }
+            if !i.visible_at(style, tile.z) {
+                continue;
+            }
             let Shape::Point(p) = i.shape else {
                 continue;
             };
@@ -1046,7 +1137,10 @@ impl Scene {
             s
         });
         let line_tol = style.line_tolerance(tile.z) * metres_per_px(tile.z);
-        if let Some(outer) = casing.as_ref() {
+        if style.road_attributes {
+            attributed_roads(&mut mesh, &items, tile, style)?;
+        }
+        if let Some(outer) = casing.as_ref().filter(|_| !style.road_attributes) {
             for item in &items {
                 if let Shape::Line(points) = &item.shape {
                     line(&mut mesh, &simplify_line(points, line_tol), tile, outer);
@@ -1064,7 +1158,9 @@ impl Scene {
             match &item.shape {
                 Shape::Point(p) => point_symbol(&mut mesh, tile.pixel(*p), style),
                 Shape::Line(l) => {
-                    line(&mut mesh, &simplify_line(l, line_tol), tile, style);
+                    if !style.road_attributes {
+                        line(&mut mesh, &simplify_line(l, line_tol), tile, style);
+                    }
                 }
                 Shape::Polygon { rings, tri } => {
                     // Approximation is explicitly opted in for standalone surfaces only.
@@ -1134,12 +1230,18 @@ impl Scene {
     /// Identical polygon coverage for texture fills on both backends. Holes
     /// are already excluded by earcut; no stroke/point/line enters this mask.
     pub fn polygon_coverage(&self, tile: Tile) -> Result<Vec<Vertex>> {
+        self.polygon_coverage_with_style(tile, &Style::default())
+    }
+    pub fn polygon_coverage_with_style(&self, tile: Tile, style: &Style) -> Result<Vec<Vertex>> {
         let [a, b, c, d] = tile.padded_bounds(1.0);
         let mut mesh = Vec::new();
         for item in self
             .tree
             .locate_in_envelope_intersecting(&AABB::from_corners([a, b], [c, d]))
         {
+            if !item.visible_at(style, tile.z) {
+                continue;
+            }
             if let Shape::Polygon { tri, .. } = &item.shape {
                 for q in tri.chunks_exact(3) {
                     clipped_triangle(
@@ -1182,6 +1284,9 @@ impl Scene {
             inspected += 1;
             if inspected > 100_000 {
                 bail!("point image feature budget exceeded");
+            }
+            if !item.visible_at(style, tile.z) {
+                continue;
             }
             if let Shape::Point(p) = item.shape {
                 if visibility
@@ -1253,6 +1358,9 @@ impl Scene {
             inspected += 1;
             if inspected > 100_000 {
                 bail!("civil symbol feature budget exceeded");
+            }
+            if !i.visible_at(style, tile.z) {
+                continue;
             }
             let Shape::Point(p) = i.shape else { continue };
             if visibility.as_ref().is_some_and(|v| !v.contains(&i.order)) {
@@ -1369,8 +1477,21 @@ impl Scene {
             if s.placement != Placement::Auto && s.placement != kind {
                 continue;
             }
-            let Some(text) = feature_property(&item.properties, &s.field).and_then(|v| s.text(v))
-            else {
+            let mut selected_text =
+                feature_property(&item.properties, &s.field).and_then(|v| s.text(v));
+            if style.road_attributes && s.field == "name" {
+                let reference = road_tag(item, "ref");
+                if !reference.is_empty() {
+                    let name = selected_text.as_deref().unwrap_or("");
+                    let label = if tile.z <= 14 || name.is_empty() || name == reference {
+                        reference.to_owned()
+                    } else {
+                        format!("{name} · {reference}")
+                    };
+                    selected_text = s.text(&serde_json::Value::String(label)).or(selected_text);
+                }
+            }
+            let Some(text) = selected_text else {
                 continue;
             };
             if !layouts.contains_key(&text) {
@@ -1896,6 +2017,249 @@ fn clip(mut a: [f64; 2], mut b: [f64; 2], pad: f64) -> Option<([f64; 2], [f64; 2
     a = [a[0] + lo * dx, a[1] + lo * dy];
     Some((a, b))
 }
+// Attribution uses only exact tags; preserve the palette chosen by each style.
+fn road_tag<'a>(item: &'a Item, key: &str) -> &'a str {
+    item.properties
+        .get("tags")
+        .and_then(|v| v.as_object())
+        .and_then(|t| t.get(key))
+        .or_else(|| item.properties.get(key))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+fn affirmative(v: &str) -> bool {
+    !v.is_empty() && !matches!(v, "no" | "false" | "0")
+}
+fn road_level(i: &Item) -> i8 {
+    road_tag(i, "layer")
+        .parse::<i8>()
+        .ok()
+        .filter(|n| (-5..=5).contains(n))
+        .unwrap_or(if affirmative(road_tag(i, "tunnel")) {
+            -1
+        } else if affirmative(road_tag(i, "bridge")) {
+            1
+        } else {
+            0
+        })
+}
+fn road_appearance(i: &Item, base: &Style, z: u8) -> Style {
+    let mut s = base.clone();
+    let category = i
+        .properties
+        .get("category")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| road_tag(i, "highway"));
+    let class = match category {
+        "motorway" => 1.28,
+        "trunk" => 1.15,
+        "primary" => 1.0,
+        "secondary" => 1.0,
+        "tertiary" => 0.85,
+        "residential" | "unclassified" => 1.0,
+        "service" | "living_street" => 0.78,
+        "track" => 0.85,
+        x if x.ends_with("_link") => 0.67,
+        _ => 1.0,
+    };
+    let edge = s.casing.as_ref().map(|c| (c.width - s.width).max(0.));
+    s.width *= class;
+    if z >= 16 {
+        let lanes = road_tag(i, "lanes")
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && (1. ..=16.).contains(n));
+        if let Some(n) = lanes {
+            s.width *= (0.85 + n * 0.075).clamp(0.85, 1.65);
+        }
+        let w = road_tag(i, "width")
+            .trim_end_matches(" m")
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && (0.5..=60.).contains(n));
+        if let Some(w) = w {
+            let centre = i.bounds.center();
+            let ground_resolution = metres_per_px(z) / (centre[1] / 6378137.).cosh();
+            s.width = s
+                .width
+                .max((w / ground_resolution.max(0.001)).clamp(0.5, 12.));
+        }
+    }
+    s.width = s.width.clamp(0., 18.);
+    if let Some(c) = s.casing.as_mut() {
+        c.width = (s.width + edge.unwrap_or(0.)).min(24.);
+    }
+    let unpaved = matches!(
+        road_tag(i, "surface"),
+        "unpaved"
+            | "gravel"
+            | "fine_gravel"
+            | "ground"
+            | "dirt"
+            | "earth"
+            | "sand"
+            | "mud"
+            | "compacted"
+            | "grass"
+            | "pebblestone"
+    ) || matches!(
+        road_tag(i, "tracktype"),
+        "grade2" | "grade3" | "grade4" | "grade5"
+    ) || matches!(
+        road_tag(i, "smoothness"),
+        "bad" | "very_bad" | "horrible" | "very_horrible" | "impassable"
+    );
+    if unpaved && z >= 14 {
+        s.dash = Some([5., 3.]);
+    }
+    if matches!(road_tag(i, "access"), "private" | "no")
+        || matches!(road_tag(i, "motor_vehicle"), "private" | "no")
+    {
+        if z >= 15 {
+            s.stroke[3] *= 0.65;
+        }
+    }
+    if affirmative(road_tag(i, "tunnel")) {
+        s.dash = Some([5., 4.]);
+        s.stroke[3] *= 0.58;
+        if let Some(c) = s.casing.as_mut() {
+            c.color[3] *= 0.62;
+        }
+    }
+    if affirmative(road_tag(i, "bridge")) && z >= 14 {
+        if let Some(c) = s.casing.as_mut() {
+            c.width = (c.width + 1.4).min(24.);
+        } else {
+            s.casing = Some(CasingStyle {
+                color: [0.18, 0.16, 0.14, 0.85],
+                width: (s.width + 1.4).min(24.),
+            });
+        }
+    }
+    if category == "construction" || affirmative(road_tag(i, "construction")) {
+        s.dash = Some([3., 3.]);
+        s.stroke[3] *= 0.75;
+    }
+    s
+}
+fn attributed_roads(
+    mesh: &mut Vec<Vertex>,
+    items: &[&Item],
+    tile: Tile,
+    base: &Style,
+) -> Result<()> {
+    let mut roads: Vec<_> = items
+        .iter()
+        .filter_map(|i| match &i.shape {
+            Shape::Line(points) => Some((
+                road_level(i),
+                i.order,
+                *i,
+                points,
+                road_appearance(i, base, tile.z),
+            )),
+            _ => None,
+        })
+        .collect();
+    roads.sort_by_key(|r| (r.0, r.1));
+    // Casings under interiors at each explicit OSM vertical level.
+    for level in -5..=5 {
+        for (_, _, _, p, s) in roads.iter().filter(|r| r.0 == level) {
+            if let Some(c) = &s.casing {
+                let mut outer = s.clone();
+                outer.width = c.width;
+                outer.stroke = c.color;
+                outer.casing = None;
+                line(
+                    mesh,
+                    &simplify_line(p, s.line_tolerance(tile.z) * metres_per_px(tile.z)),
+                    tile,
+                    &outer,
+                );
+                if mesh.len() > MAX_VERTICES {
+                    bail!("road casing vertex budget exceeded");
+                }
+            }
+        }
+        for (_, _, i, p, s) in roads.iter().filter(|r| r.0 == level) {
+            let simplified = simplify_line(p, s.line_tolerance(tile.z) * metres_per_px(tile.z));
+            line(mesh, &simplified, tile, s);
+            // Direction arrows at street scales. Orientation follows the source
+            // way, or is reversed for oneway=-1. No arrow for missing/unknown tags.
+            let direction = match road_tag(i, "oneway") {
+                "yes" | "1" | "true" => 1.,
+                "-1" => -1.,
+                "no" | "0" | "false" => 0.,
+                _ if road_tag(i, "junction") == "roundabout" => 1.,
+                _ => 0.,
+            };
+            if tile.z >= 18 && direction != 0. && s.width >= 1.0 {
+                road_arrows(mesh, &simplified, tile, direction, s.width)?;
+            }
+            if mesh.len() > MAX_VERTICES {
+                bail!("road vertex budget exceeded");
+            }
+        }
+    }
+    Ok(())
+}
+fn road_arrows(
+    mesh: &mut Vec<Vertex>,
+    points: &[[f64; 2]],
+    tile: Tile,
+    direction: f64,
+    width: f64,
+) -> Result<()> {
+    let mut length: f64 = 0.;
+    let mut next: f64 = 40.;
+    let period: f64 = 76.;
+    for segment in points.windows(2) {
+        let a = tile.pixel(segment[0]);
+        let b = tile.pixel(segment[1]);
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let d = dx.hypot(dy);
+        if d <= 1e-8 {
+            continue;
+        }
+        // Skip invisible repetitions mathematically rather than stepping along huge ways.
+        if let Some((c, e)) = clip(a, b, 10.) {
+            let from = (c[0] - a[0]).hypot(c[1] - a[1]);
+            let to = (e[0] - a[0]).hypot(e[1] - a[1]);
+            let start = next.max(length + from);
+            let mut k = next + ((start - next) / period).ceil() * period;
+            while k <= length + to {
+                let t = (k - length) / d;
+                let p = [a[0] + dx * t, a[1] + dy * t];
+                let u = [direction * dx / d, direction * dy / d];
+                let v = [-u[1], u[0]];
+                let size = (width * 0.9).clamp(2.2, 4.0);
+                triangle(
+                    mesh,
+                    [p[0] + u[0] * size, p[1] + u[1] * size],
+                    [
+                        p[0] - u[0] * size + v[0] * size * 0.65,
+                        p[1] - u[1] * size + v[1] * size * 0.65,
+                    ],
+                    [
+                        p[0] - u[0] * size - v[0] * size * 0.65,
+                        p[1] - u[1] * size - v[1] * size * 0.65,
+                    ],
+                    [0.12, 0.11, 0.1, 0.7],
+                );
+                if mesh.len() > MAX_VERTICES {
+                    bail!("road direction vertex budget exceeded");
+                }
+                k += period;
+            }
+        }
+        length += d;
+        if next < length {
+            next += ((length - next) / period).ceil() * period;
+        }
+    }
+    Ok(())
+}
 fn line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style) {
     if s.width <= 0. || s.stroke[3] <= 0. {
         return;
@@ -2051,6 +2415,52 @@ mod tests {
             .is_none());
         assert!(feature_property(p, "tags.missing").is_none());
         assert!(feature_property(p, "tags.height.a").is_none());
+    }
+    #[test]
+    fn feature_scale_visibility_across_render_paths() {
+        let j=r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"category":"city","name":"City"},"geometry":{"type":"Point","coordinates":[0,0]}},{"type":"Feature","properties":{"category":"bench","name":"Bench"},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#.parse().unwrap();
+        let scene = Scene::new(j).unwrap();
+        let rule = FeatureZoom {
+            field: "category".into(),
+            default_range: [19, 22],
+            categories: BTreeMap::from([("city".into(), [1, 22])]),
+        };
+        assert_eq!(
+            rule.category_selection(1),
+            Some((false, vec!["city".into()]))
+        );
+        assert_eq!(rule.category_selection(20), Some((true, vec![])));
+        let mut st = Style {
+            feature_zoom: Some(rule),
+            generalize: false,
+            ..Default::default()
+        };
+        let low = Tile::new(1, 1, 1).unwrap();
+        let one = scene.vertices(low, &st).unwrap().len();
+        assert!(one > 0);
+        st.feature_zoom = None;
+        assert_eq!(scene.vertices(low, &st).unwrap().len(), one * 2);
+        st.feature_zoom = Some(FeatureZoom {
+            field: "category".into(),
+            default_range: [19, 22],
+            categories: BTreeMap::new(),
+        });
+        assert!(scene.vertices(low, &st).unwrap().is_empty());
+    }
+    #[test]
+    fn road_attributes_change_width_dash_level_with_actual_tags() {
+        let j=r#"{"type":"Feature","properties":{"category":"motorway","tags":{"bridge":"yes","lanes":"6","width":"12","surface":"gravel","layer":"2","oneway":"-1"}},"geometry":{"type":"LineString","coordinates":[[0,0],[0.001,0.001]]}}"#.parse().unwrap();
+        let scene = Scene::new(j).unwrap();
+        let i = scene.tree.iter().next().unwrap();
+        let base = Style {
+            width: 2.,
+            road_attributes: true,
+            ..Default::default()
+        };
+        let road = road_appearance(i, &base, 19);
+        assert!(road.width > base.width && road.casing.is_some() && road.dash.is_some());
+        assert_eq!(road_level(i), 2);
+        assert_eq!(road_tag(i, "oneway"), "-1");
     }
     #[test]
     fn offscreen_empty() {

@@ -40,6 +40,17 @@ def sheet(name,title,subtitle,legend):
     for label,kind,color in legend:
         if kind=='line':d.line((sx,sy+10,sx+40,sy+10),fill=color,width=3 if '100' in label else 2)
         elif kind=='point':d.ellipse((sx+15,sy+3,sx+26,sy+14),fill=color)
+        elif kind=='tree':
+            d.ellipse((sx+14,sy,sx+28,sy+14),outline=color,width=1)
+            d.line((sx+21,sy+14,sx+21,sy+21),fill=color,width=1)
+            d.line((sx+16,sy+21,sx+26,sy+21),fill=color,width=1)
+        elif kind=='poi':
+            d.line([(sx+14,sy+7),(sx+28,sy+7),(sx+30,sy+20),(sx+12,sy+20),(sx+14,sy+7)],fill=color,width=1)
+            d.arc((sx+17,sy,sx+25,sy+12),180,360,fill=color,width=1)
+        elif kind=='entrance':
+            d.line([(sx+14,sy+20),(sx+14,sy+1),(sx+29,sy+1),(sx+29,sy+20)],fill=color,width=1)
+            d.line((sx+25,sy+10,sx+10,sy+10),fill=color,width=1)
+            d.line([(sx+15,sy+5),(sx+10,sy+10),(sx+15,sy+15)],fill=color,width=1)
         else:d.rectangle((sx,sy,sx+40,sy+18),fill=color,outline='#809080')
         d.text((sx+51,sy-1),label,font=font(13),fill=ink);sy+=34
     sy+=8
@@ -54,11 +65,11 @@ def sheet(name,title,subtitle,legend):
     wrap(d,credits,margin,header+h+25,canvas.width-2*margin,11)
     canvas.save(a.sheets/(name+'-sheet.png'),optimize=True)
 
-topo=[('Вода','fill','#aed8de'),('Лес / зелень','fill','#b6cb9a'),('Здания','fill','#d9af82'),('Главная дорога','line','#f89547'),('Горизонталь 20 м','line','#946340'),('Основная 100 м','line','#865332'),('Высотная отметка','point','#865332')]
-terrain=[('Вода','fill','#aed8de'),('Горизонталь 20 м','line','#946340'),('Основная 100 м','line','#865332'),('Высотная отметка','point','#865332')]
+topo=[('Вода','fill','#aed8de'),('Лес / зелень','fill','#b6cb9a'),('Здания','fill','#d9af82'),('Главная дорога','line','#f89547'),('Горизонталь 20 м','line','#946340'),('Основная 100 м','line','#865332'),('Высотная отметка','point','#151515')]
+terrain=[('Вода','fill','#aed8de'),('Горизонталь 20 м','line','#946340'),('Основная 100 м','line','#865332'),('Высотная отметка','point','#151515')]
 sheet('monaco-topographic-overview','Монако · топография','Обзорная карта · XYZ z15 · WMS / EPSG:3857',topo)
-sheet('monaco-topographic-detail','Монако · городской фрагмент','Крупный план · XYZ z18 · WMS / EPSG:3857',topo+[('Дерево','point','#52723e'),('Локальные объекты','point','#936b42')])
-sheet('monaco-topographic-street-detail','Монако · детали улиц','Мелкие объекты · XYZ z19 · WMS / EPSG:3857',topo+[('Дерево','point','#52723e'),('Локальные объекты','point','#936b42'),('Мелкие объекты','point','#777d75')])
+sheet('monaco-topographic-detail','Монако · городской фрагмент','Крупный план · XYZ z18 · WMS / EPSG:3857',topo+[('Дерево','tree','#151515'),('Магазин','poi','#151515')])
+sheet('monaco-topographic-street-detail','Монако · детали улиц','Мелкие объекты · XYZ z19 · WMS / EPSG:3857',topo+[('Дерево','tree','#151515'),('Магазин','poi','#151515'),('Вход','entrance','#151515')])
 sheet('monaco-terrain','Монако · рельеф','Цветовая основа, прозрачный свет и тень · XYZ z15',terrain)
 
 for name,asset in [('monaco-topographic-overview','overview.webp'),('monaco-topographic-detail','detail.webp'),('monaco-terrain','terrain.webp')]:

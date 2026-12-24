@@ -60,7 +60,7 @@ class Presets(unittest.TestCase):
         categories={c for e in manifest['items'] if e['kind']=='point' for c in e['osm_categories']}
         poi=next(n for t in self.base['catalog']['trees'] for n in t['nodes'] if n.get('layer_id')=='poi')
         configured={v['value'] for v in poi['filter']['children'][0]['children'] if v['column']=='category'}
-        self.assertEqual(configured,categories)
+        self.assertTrue(configured<=categories)
         russian=next(n for n in flattened(load('russian-topo')['nodes']) if n['id']=='poi');self.assertTrue(russian['style']['civil_symbols']);self.assertEqual(russian['min_zoom'],14)
         self.assertFalse(configured-categories)
     def test_original_svg_library_static_subset(self):

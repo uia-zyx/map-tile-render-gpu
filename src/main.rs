@@ -436,11 +436,12 @@ impl App {
                         let bbox = tile.lonlat_bounds(s.query_padding_for_zoom(tile.z));
                         let dsn = l.dsn.as_ref().unwrap();
                         let j = if let Some(binding) = &l.catalog_leaf {
-                            sources::postgis_geojson_filtered(
+                            sources::postgis_geojson_filtered_zoom(
                                 dsn,
                                 &binding.table,
                                 bbox,
                                 binding.filter.as_ref(),
+                                s.feature_zoom.as_ref().map(|r| (r, tile.z)),
                             )
                             .await
                         } else {
@@ -493,7 +494,7 @@ impl App {
                         let (mut base, mut geometry_style) = (None, s.clone());
                         if let Some(p) = &s.pattern {
                             let asset = asset.as_ref().context("missing pattern asset")?;
-                            let coverage = scene.polygon_coverage(tile)?;
+                            let coverage = scene.polygon_coverage_with_style(tile, &s)?;
                             if !coverage.is_empty() {
                                 base = Some(pattern::fill(tile, &cpu(&coverage), s.fill, p, asset));
                             }
@@ -640,7 +641,7 @@ async fn tile(
     let style = q
         .style
         .map(|v| -> ApiResult<Style> {
-            if v.len() > 2048 {
+            if v.len() > 4096 {
                 return Err(bad("style too large"));
             }
             let s: Style = serde_json::from_str(&v).map_err(bad)?;

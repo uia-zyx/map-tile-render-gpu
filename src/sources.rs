@@ -295,7 +295,7 @@ pub async fn postgis_geojson(
     geometry_column: &str,
     bbox: [f64; 4],
 ) -> Result<GeoJson> {
-    postgis_geojson_impl(dsn, table, geometry_column, bbox, None).await
+    postgis_geojson_impl(dsn, table, geometry_column, bbox, None, None).await
 }
 
 /// Fetch a configured catalog table through the inherited, typed filter.
@@ -314,6 +314,28 @@ pub async fn postgis_geojson_filtered(
         &table.geometry_column,
         bbox,
         Some((table, filter)),
+        None,
+    )
+    .await
+}
+/// Catalog render query with scale selection pushed into SQL when the source
+/// explicitly provides a textual category column. Other fields still use
+/// identical renderer-side selection.
+pub async fn postgis_geojson_filtered_zoom(
+    dsn: &str,
+    table: &TableRef,
+    bbox: [f64; 4],
+    filter: Option<&FilterExpr>,
+    zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
+) -> Result<GeoJson> {
+    let relation = format!("{}.{}", table.schema, table.table);
+    postgis_geojson_impl(
+        dsn,
+        &relation,
+        &table.geometry_column,
+        bbox,
+        Some((table, filter)),
+        zoom,
     )
     .await
 }
@@ -323,6 +345,7 @@ async fn postgis_geojson_impl(
     geometry_column: &str,
     bbox: [f64; 4],
     catalog_filter: Option<(&TableRef, Option<&FilterExpr>)>,
+    zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
 ) -> Result<GeoJson> {
     validate_bbox(bbox, true)?;
     if let Some((_, Some(filter))) = catalog_filter {
@@ -342,25 +365,36 @@ async fn postgis_geojson_impl(
             .map_err(|_| anyhow!("PostGIS read-only transaction failed"))?;
         tx.batch_execute("SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;")
             .await.map_err(|_| anyhow!("PostGIS transaction configuration failed"))?;
-        let (srid, compiled) = if let Some((metadata_ref,filter))=catalog_filter {
+        let (srid, compiled, selection) = if let Some((metadata_ref,filter))=catalog_filter {
             let metadata=catalog::inspect_table(&tx,metadata_ref).await?;
             let compiled=filter.map(|f|catalog::compile_filter(f,&metadata,9)).transpose()?;
-            (metadata.srid,compiled)
+            let selection=zoom.and_then(|(r,z)|r.category_selection(z)).filter(|_|metadata.columns.iter().any(|c|c.name=="category"&&c.pg_type=="text"));
+            (metadata.srid,compiled,selection)
         }else{
             let row = tx.query_opt("SELECT srid FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3",
                 &[&schema, &table, &geom]).await.map_err(|_| anyhow!("PostGIS geometry metadata unavailable"))?
                 .context("configured PostGIS geometry column was not registered")?;
-            (row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?,None)
+            (row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?,None,None)
         };
         ensure!(srid > 0, "configured PostGIS geometry must declare a positive SRID");
         let [x0,y0,x1,y1] = bbox;
         let feature_limit = MAX_TILE_FEATURES + 1;
         let size_limit = (MAX_TILE_BYTES - 1024) as i64;
         let mut params:Vec<&(dyn ToSql+Sync)>=vec![&x0,&y0,&x1,&y1,&srid,&geom,&feature_limit,&size_limit];
-        let query=if let Some(compiled)=&compiled {
+        let mut predicates=Vec::new();
+        if let Some(compiled)=&compiled {
             params.extend(compiled.parameters.iter().map(|v|v.as_sql()));
-            spatial_query_filtered(&schema,&table,&geom,Some(&compiled.predicate))
-        }else{spatial_query(&schema,&table,&geom)};
+            predicates.push(format!("({})",compiled.predicate));
+        }
+        if let Some((default,exceptions))=&selection {
+            let at=params.len()+1;
+            // Constant, validated column name; all data values remain bound.
+            predicates.push(format!(r#"(COALESCE(t."category" = ANY(${at}::text[]),false) <> ${}::bool)"#,at+1));
+            params.push(exceptions);
+            params.push(default);
+        }
+        let predicate=predicates.join(" AND ");
+        let query=spatial_query_filtered(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()));
         let row=tx.query_one(&query,&params)
             .await.map_err(|_| anyhow!("PostGIS tile query failed or timed out"))?;
         let n: i64 = row.try_get(0).map_err(|_| anyhow!("PostGIS invalid tile count"))?;

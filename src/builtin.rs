@@ -276,6 +276,118 @@ const SVG: &[(&str, &[u8])] = &[
         "zoo",
         include_bytes!("../examples/osm-postgis/presets/symbols/zoo.svg"),
     ),
+    (
+        "bus-stop",
+        include_bytes!("../examples/osm-postgis/presets/symbols/bus-stop.svg"),
+    ),
+    (
+        "dining",
+        include_bytes!("../examples/osm-postgis/presets/symbols/dining.svg"),
+    ),
+    (
+        "cafe",
+        include_bytes!("../examples/osm-postgis/presets/symbols/cafe.svg"),
+    ),
+    (
+        "shop",
+        include_bytes!("../examples/osm-postgis/presets/symbols/shop.svg"),
+    ),
+    (
+        "parking",
+        include_bytes!("../examples/osm-postgis/presets/symbols/parking.svg"),
+    ),
+    (
+        "fuel",
+        include_bytes!("../examples/osm-postgis/presets/symbols/fuel.svg"),
+    ),
+    (
+        "pharmacy",
+        include_bytes!("../examples/osm-postgis/presets/symbols/pharmacy.svg"),
+    ),
+    (
+        "toilets",
+        include_bytes!("../examples/osm-postgis/presets/symbols/toilets.svg"),
+    ),
+    (
+        "information",
+        include_bytes!("../examples/osm-postgis/presets/symbols/information.svg"),
+    ),
+    (
+        "waste",
+        include_bytes!("../examples/osm-postgis/presets/symbols/waste.svg"),
+    ),
+    (
+        "crossing",
+        include_bytes!("../examples/osm-postgis/presets/symbols/crossing.svg"),
+    ),
+    (
+        "entrance",
+        include_bytes!("../examples/osm-postgis/presets/symbols/entrance.svg"),
+    ),
+    (
+        "gate",
+        include_bytes!("../examples/osm-postgis/presets/symbols/gate.svg"),
+    ),
+    (
+        "street-lamp",
+        include_bytes!("../examples/osm-postgis/presets/symbols/street-lamp.svg"),
+    ),
+    (
+        "traffic-signal",
+        include_bytes!("../examples/osm-postgis/presets/symbols/traffic-signal.svg"),
+    ),
+    (
+        "bank",
+        include_bytes!("../examples/osm-postgis/presets/symbols/bank.svg"),
+    ),
+    (
+        "office",
+        include_bytes!("../examples/osm-postgis/presets/symbols/office.svg"),
+    ),
+    (
+        "elevator",
+        include_bytes!("../examples/osm-postgis/presets/symbols/elevator.svg"),
+    ),
+    (
+        "bicycle",
+        include_bytes!("../examples/osm-postgis/presets/symbols/bicycle.svg"),
+    ),
+    (
+        "survey",
+        include_bytes!("../examples/osm-postgis/presets/symbols/survey.svg"),
+    ),
+    (
+        "emergency",
+        include_bytes!("../examples/osm-postgis/presets/symbols/emergency.svg"),
+    ),
+    (
+        "water-drinking",
+        include_bytes!("../examples/osm-postgis/presets/symbols/water-drinking.svg"),
+    ),
+    (
+        "isolated-tree",
+        include_bytes!("../examples/osm-postgis/presets/symbols/isolated-tree.svg"),
+    ),
+    (
+        "power-tower",
+        include_bytes!("../examples/osm-postgis/presets/symbols/power-tower.svg"),
+    ),
+    (
+        "generic-point",
+        include_bytes!("../examples/osm-postgis/presets/symbols/generic-point.svg"),
+    ),
+    (
+        "postal",
+        include_bytes!("../examples/osm-postgis/presets/symbols/postal.svg"),
+    ),
+    (
+        "artwork",
+        include_bytes!("../examples/osm-postgis/presets/symbols/artwork.svg"),
+    ),
+    (
+        "bollard",
+        include_bytes!("../examples/osm-postgis/presets/symbols/bollard.svg"),
+    ),
 ];
 #[derive(Deserialize)]
 struct Manifest {
@@ -310,7 +422,7 @@ fn entries() -> Result<&'static [Entry]> {
                 "../examples/osm-postgis/presets/symbols/manifest.json"
             ))?;
             anyhow::ensure!(
-                manifest.items.len() == SVG.len() && SVG.len() <= 64,
+                manifest.items.len() == SVG.len() && SVG.len() <= 96,
                 "invalid bundled symbol manifest"
             );
             let mut result = Vec::new();
@@ -403,7 +515,15 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
     use labels::{FontFamily, FontSlant, FontWeight};
     if let Some(label) = style.label.as_mut() {
         label.font_family = match preset {
-            Preset::RussianTopo => FontFamily::DejaVuSerif,
+            Preset::RussianTopo
+                if matches!(
+                    id,
+                    "places" | "streams" | "water" | "heights" | "index-contours"
+                ) =>
+            {
+                FontFamily::LiberationSerif
+            }
+            Preset::RussianTopo => FontFamily::LiberationSans,
             Preset::OsmOverview => FontFamily::DejaVuSans,
             Preset::UsgsCivil => FontFamily::LiberationSans,
             Preset::EuropeanTopo => FontFamily::LiberationSerif,
@@ -413,21 +533,26 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
         } else {
             FontWeight::Regular
         };
-        label.font_slant = if matches!(id, "streams" | "water") && preset != Preset::OsmOverview {
+        label.font_slant = if matches!(id, "streams" | "water" | "heights" | "index-contours")
+            && preset != Preset::OsmOverview
+        {
             FontSlant::Italic
         } else {
             FontSlant::Normal
         };
     }
     let symbol = match id {
-        "poi" if preset == Preset::RussianTopo => {
+        "poi" | "local-poi" | "detail-points" | "trees" => {
             style.civil_symbols = true;
+            style.civil_symbols_monochrome = preset == Preset::RussianTopo;
+            style.civil_symbols_fallback = id != "trees";
             style.point_asset = None;
             None
         }
-        "poi" => {
-            style.civil_symbols = false;
-            Some(preset.poi())
+        "heights" | "places" if preset == Preset::RussianTopo => {
+            style.point = [0.08, 0.08, 0.08, 1.];
+            style.point_asset = None;
+            None
         }
         "heights" => Some("spot-height"),
         "places" => Some("settlement"),
@@ -506,6 +631,9 @@ pub(super) fn project_draft(preset: Preset, base: &Shared, title: String) -> Res
                         style.point_asset = None;
                         style.civil_symbols = false;
                     } else {
+                        if style.feature_zoom.is_none() {
+                            style.feature_zoom = cfg.style.feature_zoom.clone();
+                        }
                         if style.generalization.is_none() {
                             style.generalization = cfg.style.generalization.clone();
                         }
@@ -588,18 +716,11 @@ mod tests {
         assert!(list(&b)?["symbols"].as_array().unwrap().is_empty());
         let restarted = PatternStore::at(&root.path().join("a"))?;
         assert_eq!(list(&a)?, list(&restarted)?);
-        let mut ids = std::collections::HashSet::new();
         for p in Preset::ALL {
             let mut s = Style::default();
             style(p, "poi", &mut s)?;
-            if p == Preset::RussianTopo {
-                assert!(s.civil_symbols && s.point_asset.is_none());
-                continue;
-            }
-            let m = s.point_asset.unwrap();
-            assert!(ids.insert(m.asset_id.clone()));
-            assert!(restarted.get(&m.asset_id).is_ok());
-            assert!(b.get(&m.asset_id).is_err());
+            assert!(s.civil_symbols && s.point_asset.is_none());
+            assert_eq!(s.civil_symbols_monochrome, p == Preset::RussianTopo);
         }
         let mut forest = Style::default();
         style(Preset::RussianTopo, "forest", &mut forest)?;

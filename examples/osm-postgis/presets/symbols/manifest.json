@@ -748,6 +748,388 @@
       "anchor": "center",
       "osm_categories": [],
       "renderer_support": "point-image-import"
+    },
+    {
+      "id": "bus-stop",
+      "title": "Остановка транспорта",
+      "kind": "point",
+      "file": "bus-stop.svg",
+      "nominal_size_px": 12,
+      "anchor": "center",
+      "osm_categories": [
+        "bus_stop",
+        "stop_position",
+        "platform",
+        "bus_station",
+        "tram_stop"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "dining",
+      "title": "Общественное питание",
+      "kind": "point",
+      "file": "dining.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "restaurant",
+        "fast_food",
+        "food_court"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "cafe",
+      "title": "Кафе и бар",
+      "kind": "point",
+      "file": "cafe.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "cafe",
+        "bar",
+        "pub",
+        "biergarten"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "shop",
+      "title": "Магазин",
+      "kind": "point",
+      "file": "shop.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "shop",
+        "supermarket",
+        "convenience",
+        "department_store",
+        "mall",
+        "clothes",
+        "bakery"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "parking",
+      "title": "Автостоянка",
+      "kind": "point",
+      "file": "parking.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "parking",
+        "parking_entrance",
+        "parking_space",
+        "motorcycle_parking"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "fuel",
+      "title": "АЗС и зарядка",
+      "kind": "point",
+      "file": "fuel.svg",
+      "nominal_size_px": 12,
+      "anchor": "center",
+      "osm_categories": [
+        "fuel",
+        "charging_station"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "pharmacy",
+      "title": "Аптека и медицина",
+      "kind": "point",
+      "file": "pharmacy.svg",
+      "nominal_size_px": 12,
+      "anchor": "center",
+      "osm_categories": [
+        "pharmacy",
+        "doctors",
+        "dentist",
+        "healthcare"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "toilets",
+      "title": "Санитарные объекты",
+      "kind": "point",
+      "file": "toilets.svg",
+      "nominal_size_px": 10,
+      "anchor": "center",
+      "osm_categories": [
+        "toilets",
+        "shower"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "information",
+      "title": "Информация",
+      "kind": "point",
+      "file": "information.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "information",
+        "guidepost"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "waste",
+      "title": "Урна и переработка",
+      "kind": "point",
+      "file": "waste.svg",
+      "nominal_size_px": 10,
+      "anchor": "center",
+      "osm_categories": [
+        "waste_basket",
+        "recycling",
+        "waste_disposal"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "crossing",
+      "title": "Пешеходный переход",
+      "kind": "point",
+      "file": "crossing.svg",
+      "nominal_size_px": 10,
+      "anchor": "center",
+      "osm_categories": [
+        "crossing"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "entrance",
+      "title": "Вход / выход",
+      "kind": "point",
+      "file": "entrance.svg",
+      "nominal_size_px": 10,
+      "anchor": "center",
+      "osm_categories": [
+        "entrance"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "gate",
+      "title": "Ворота и шлагбаум",
+      "kind": "point",
+      "file": "gate.svg",
+      "nominal_size_px": 10,
+      "anchor": "center",
+      "osm_categories": [
+        "gate",
+        "lift_gate",
+        "swing_gate",
+        "cycle_barrier",
+        "turnstile",
+        "barrier",
+        "chain"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "street-lamp",
+      "title": "Фонарь",
+      "kind": "point",
+      "file": "street-lamp.svg",
+      "nominal_size_px": 10,
+      "anchor": "center",
+      "osm_categories": [
+        "street_lamp"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "traffic-signal",
+      "title": "Светофор",
+      "kind": "point",
+      "file": "traffic-signal.svg",
+      "nominal_size_px": 10,
+      "anchor": "center",
+      "osm_categories": [
+        "traffic_signals",
+        "stop",
+        "give_way"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "bank",
+      "title": "Банк / банкомат",
+      "kind": "point",
+      "file": "bank.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "bank",
+        "atm"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "office",
+      "title": "Офис и учреждение",
+      "kind": "point",
+      "file": "office.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "office",
+        "diplomatic"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "elevator",
+      "title": "Лифт",
+      "kind": "point",
+      "file": "elevator.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "elevator"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "bicycle",
+      "title": "Велосипедная инфраструктура",
+      "kind": "point",
+      "file": "bicycle.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "bicycle_rental",
+        "bicycle_parking"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "survey",
+      "title": "Геодезический пункт",
+      "kind": "point",
+      "file": "survey.svg",
+      "nominal_size_px": 12,
+      "anchor": "center",
+      "osm_categories": [
+        "survey_point"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "emergency",
+      "title": "Аварийная помощь",
+      "kind": "point",
+      "file": "emergency.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "emergency",
+        "defibrillator",
+        "fire_hydrant"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "water-drinking",
+      "title": "Питьевая вода",
+      "kind": "point",
+      "file": "water-drinking.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "drinking_water",
+        "water_point"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "isolated-tree",
+      "title": "Отдельное дерево",
+      "kind": "point",
+      "file": "isolated-tree.svg",
+      "nominal_size_px": 10,
+      "anchor": "center",
+      "osm_categories": [
+        "tree"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "power-tower",
+      "title": "Опора ЛЭП",
+      "kind": "point",
+      "file": "power-tower.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "tower",
+        "power"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "generic-point",
+      "title": "Прочий точечный объект",
+      "kind": "point",
+      "file": "generic-point.svg",
+      "nominal_size_px": 10,
+      "anchor": "center",
+      "osm_categories": [
+        "other"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "postal",
+      "title": "Почта и почтовые ящики",
+      "kind": "point",
+      "file": "postal.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "post_office",
+        "post_box"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "artwork",
+      "title": "Памятные и художественные объекты",
+      "kind": "point",
+      "file": "artwork.svg",
+      "nominal_size_px": 11,
+      "anchor": "center",
+      "osm_categories": [
+        "artwork",
+        "cannon"
+      ],
+      "renderer_support": "point-image-import"
+    },
+    {
+      "id": "bollard",
+      "title": "Дорожный столбик и препятствие",
+      "kind": "point",
+      "file": "bollard.svg",
+      "nominal_size_px": 10,
+      "anchor": "center",
+      "osm_categories": [
+        "bollard",
+        "block",
+        "kerb",
+        "guard_rail"
+      ],
+      "renderer_support": "point-image-import"
     }
   ]
 }

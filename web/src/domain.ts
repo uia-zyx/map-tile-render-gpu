@@ -1,4 +1,4 @@
-import type {Bounds,ExportCaps,FontFace,Layer,Renderer,Rgba,Style,Template,TileRange,Generalization,PointDeclutter,BuildingAggregation,PointAssetStyle} from './types';
+import type {Bounds,ExportCaps,FontFace,Layer,Renderer,Rgba,Style,Template,TileRange,Generalization,FeatureZoom,PointDeclutter,BuildingAggregation,PointAssetStyle} from './types';
 export const HALF=20037508.342789244,WORLD=HALF*2,MAX_ZOOM=22;
 export const clamp=(n:number,min:number,max:number)=>Math.max(min,Math.min(max,n));
 export const STYLE_KEY='map-tile-gpu.styles.v1';
@@ -90,6 +90,15 @@ export function normalizeStyle(raw:unknown):Style|null{
   const bounded=(n:number,max:number)=>Number.isFinite(n)&&n>=0&&n<=max;
   if(Object.keys(o.generalization).every(k=>k in defaultGeneralization)&&Number.isInteger(g.max_zoom)&&bounded(g.max_zoom,22)&&bounded(g.line_tolerance_px,3)&&bounded(g.min_polygon_bbox_px2,64)&&bounded(g.min_line_extent_px,16)&&bounded(g.point_cell_px,32)&&(g.point_cell_px===0||g.point_cell_px>=2)&&bounded(g.polygon_tolerance_px,2)&&typeof g.aggregate_buildings==='boolean')value.generalization=g;
  }
+ if(o.feature_zoom===null)value.feature_zoom=null;
+ else if(o.feature_zoom!==undefined){
+  const f=o.feature_zoom as FeatureZoom;
+  const field=(k:unknown):k is string=>typeof k==='string'&&k.length>0&&new TextEncoder().encode(k).length<=128&&!/[\u0000-\u001f\u007f-\u009f]/.test(k);
+  const range=(r:unknown):r is [number,number]=>Array.isArray(r)&&r.length===2&&r.every(Number.isInteger)&&r[0]>=0&&r[0]<=r[1]&&r[1]<=22;
+  if(!f||typeof f!=='object'||!field(f.field)||!range(f.default_range)||!f.categories||typeof f.categories!=='object'||Array.isArray(f.categories)||Object.keys(f.categories).length>64||Object.entries(f.categories).some(([k,r])=>!field(k)||!range(r)))return null;
+  value.feature_zoom={field:f.field,default_range:[...f.default_range],categories:Object.fromEntries(Object.entries(f.categories).map(([k,r])=>[k,[...r]]))};
+ }
+ for(const k of ['road_attributes','civil_symbols_monochrome','civil_symbols_fallback'] as const){if(o[k]!==undefined){if(typeof o[k]!=='boolean')return null;if(o[k]===true)value[k]=true;}}
  if(o.dash===null)value.dash=null;
  else if(Array.isArray(o.dash)&&o.dash.length===2&&o.dash.every(n=>typeof n==='number'&&Number.isFinite(n)&&n>=.5&&n<=256))value.dash=[o.dash[0],o.dash[1]];
  if(o.label===null)value.label=null;
@@ -141,7 +150,7 @@ export function topoStyle(l:Layer):Style{
 /** AI/topographic presets change the basic six fields only. Keep explicit
  * advanced symbology valid when the basic line width changes. */
 export function mergeBasicStyle(old:Style,next:Style):Style {
- return {...old,...next,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,civil_symbols:old.civil_symbols};
+ return {...old,...next,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,feature_zoom:old.feature_zoom};
 }
 export function readTemplates(scope=''):Template[]{try{const raw=JSON.parse(localStorage.getItem(STYLE_KEY+(scope?':'+scope:''))||'[]');if(!Array.isArray(raw))return [];return raw.slice(0,100).flatMap(t=>{const style=normalizeStyle(t?.style);return style&&typeof t.name==='string'&&t.name.trim()?[{name:t.name.slice(0,80),style}]:[]});}catch{return [];}}
 export function saveTemplates(t:Template[],scope=""){try{localStorage.setItem(STYLE_KEY+(scope?":"+scope:""),JSON.stringify(t.slice(0,100)));return true;}catch{return false;}}

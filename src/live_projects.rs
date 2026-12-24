@@ -888,7 +888,7 @@ mod tests {
                 .await
                 .1,
             );
-            assert_eq!(data["symbols"].as_array().unwrap().len(), 56);
+            assert_eq!(data["symbols"].as_array().unwrap().len(), 84);
         }
         assert_eq!(
             call(

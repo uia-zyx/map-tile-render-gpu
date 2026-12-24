@@ -74,21 +74,18 @@ no external standard OSM tiles or copied CartoCSS are used.
 
 ## Civilian SVG asset library
 
-The `symbols/` folder contains 56 original editable vectors, each with a
+The `symbols/` folder contains 84 original editable vectors, each with a
 32×32 viewBox, simple safe static shape/path syntax, a stable suggested screen
 size and anchor in `manifest.json`. Twelve are usable repeated polygon fills
 (e.g. woodland, scrub, orchard, meadow, marsh, vineyard, rocky ground,
-settlement stipple); 44 are civilian point symbols. The Russian civilian preset
-and the default Monaco example now enable `civil_symbols`: **38 distinct
-original civil signs, 45 exact matching categories**, drawn together in one POI
-layer. Major sites (hospital, railway station, church/place of worship, castle,
+settlement stipple); 72 are civilian point symbols. All four presets now enable `civil_symbols`: **66 distinct original automatic signs**, including transport, services, crossings, entrances, and other features. The Russian style uses black ink. Major sites (hospital, railway station, church/place of worship, castle,
 peak, lighthouse, harbour) enter from XYZ z14; less prominent classes enter at
 z15–18. Signs retain their fixed nominal 10–14 px size on XYZ at every eligible
 zoom. The same per-feature icon and associated text bounds participate in
 priority selection, including across layers in shared mode. The automatic mode
 matches exact normalized `category` or recognized raw OSM point tags; it does
 not infer a sign from an object name or fabricate an anchor from a line or
-polygon. Unknown and not-yet-eligible point categories are hidden in this mode.
+polygon. When fallback is enabled, an unknown category uses the known kind or a generic sign; not-yet-eligible categories remain hidden. See [scale rules](../../../docs/SCALE_CARTOGRAPHY.md).
 
 The example POI source now includes the finite civil category list even for
 unnamed points. A fresh import recognizes additional OSM point tag families
