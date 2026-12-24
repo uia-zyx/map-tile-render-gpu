@@ -1,6 +1,8 @@
 import {useEffect,useRef,useState} from 'react';
 import {Download,Mountain,RefreshCw} from 'lucide-react';
 import {optionalJson} from '../api';
+import {HillshadeOptions} from './HillshadeOptions';
+import {defaultHillshadeSettings,validHillshadeSettings} from '../hillshadeDomain';
 import {download} from '../domain';
 
 type Tool='contours'|'spots'|'hillshade'|'slope'|'aspect'|'color_relief'|'tri';
@@ -18,6 +20,7 @@ const tools:Record<Tool,{label:string;description:string;vector?:boolean}>={
 const within=(n:number,min:number,max:number)=>Number.isFinite(n)&&n>=min&&n<=max;
 export function TerrainPanel(){
  const [info,setInfo]=useState<TerrainStatus|null>(null),[loading,setLoading]=useState(true),[error,setError]=useState(''),[dem,setDem]=useState(''),[tool,setTool]=useState<Tool>('contours'),[interval,setInterval]=useState(10),[offset,setOffset]=useState(0),[neighborhood,setNeighborhood]=useState(2),[prominence,setProminence]=useState(2),[spacing,setSpacing]=useState(5),[busy,setBusy]=useState(false),[message,setMessage]=useState('');
+ const [shade,setShade]=useState(()=>defaultHillshadeSettings(true));
  const request=useRef<AbortController|null>(null);
  async function refresh(){
   request.current?.abort();const ctrl=new AbortController();request.current=ctrl;setLoading(true);setError('');setMessage('');
@@ -29,11 +32,12 @@ export function TerrainPanel(){
  useEffect(()=>{void refresh();return()=>request.current?.abort();},[]);
  const vector=tools[tool]?.vector===true;
  const valid=!!info?.enabled&&info.sources.some(s=>s.id===dem)&&info.tools.includes(tool)&&
+  (tool!=='hillshade'||validHillshadeSettings(shade))&&
   (tool!=='contours'||within(interval,1,1000)&&within(offset,-1000,1000))&&
   (tool!=='spots'||within(neighborhood,1,5)&&Number.isInteger(neighborhood)&&within(prominence,.1,1000)&&within(spacing,1,100)&&Number.isInteger(spacing));
  async function derive(){
   if(!valid||busy)return;request.current?.abort();const ctrl=new AbortController();request.current=ctrl;setBusy(true);setMessage('Сервер рассчитывает данные по ЦМР…');setError('');
-  const payload={dem_id:dem,tool,...(tool==='contours'?{interval_m:interval,offset_m:offset}:tool==='spots'?{neighborhood,prominence_m:prominence,spacing_cells:spacing}:{})};
+  const payload={dem_id:dem,tool,...(tool==='contours'?{interval_m:interval,offset_m:offset}:tool==='spots'?{neighborhood,prominence_m:prominence,spacing_cells:spacing}:tool==='hillshade'?{hillshade:shade}:{})};
   try{
    const r=await fetch('/terrain/derive',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:ctrl.signal});
    if(!r.ok){const detail=await r.json().catch(()=>null);throw Error('HTTP '+r.status+(detail?.error?' · '+String(detail.error).slice(0,200):''));}
@@ -53,6 +57,7 @@ export function TerrainPanel(){
    <p className="small muted">{tools[tool]?.description}</p>
    {tool==='contours'&&<div className="field-grid"><label className="field">Сечение, м<input type="number" min={1} max={1000} step="any" value={interval} disabled={busy} onChange={e=>setInterval(e.target.valueAsNumber)}/></label><label className="field">Смещение, м<input type="number" min={-1000} max={1000} step="any" value={offset} disabled={busy} onChange={e=>setOffset(e.target.valueAsNumber)}/></label></div>}
    {tool==='spots'&&<><label className="field">Радиус окрестности, ячеек<input type="number" min={1} max={5} value={neighborhood} disabled={busy} onChange={e=>setNeighborhood(e.target.valueAsNumber)}/></label><label className="field">Минимальный локальный перепад, м<input type="number" min={.1} max={1000} step="any" value={prominence} disabled={busy} onChange={e=>setProminence(e.target.valueAsNumber)}/></label><label className="field">Расстояние между отметками, ячеек<input type="number" min={1} max={100} value={spacing} disabled={busy} onChange={e=>setSpacing(e.target.valueAsNumber)}/></label><p className="small muted">У края и рядом с NoData отметки пропускаются. Это локальный перепад, а не абсолютная топографическая высота вершины.</p></>}
+   {tool==='hillshade'&&<HillshadeOptions value={shade} onChange={setShade} disabled={busy} derived/>}
    <div className="export-estimate"><span className="eyebrow">{vector?'Векторный результат':'Геопривязанный растр'}</span><strong>{vector?'GeoJSON':'GeoTIFF'}</strong><span>Вся выбранная ЦМР · до {info.max_cells.toLocaleString('ru-RU')} ячеек · {Math.round(info.max_bytes/1048576)} МБ · {info.max_seconds} с</span></div>
    <button className="primary wide" disabled={!valid||busy} onClick={derive}><Download size={16}/>{busy?'Расчёт…':'Рассчитать и скачать'}</button>
    <p className="small muted">Файл не меняет слои автоматически. Для публикации нужно зарегистрировать результат на сервере (вектор GeoJSON — поле подписи ELEV; растровый GeoTIFF — GDAL-источник).</p>

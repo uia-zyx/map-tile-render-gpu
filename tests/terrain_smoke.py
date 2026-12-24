@@ -64,12 +64,23 @@ def test(url):
             value=float(run('gdallocationinfo','-valonly','-b','1',str(path),'12','10').decode().strip())
             print(tool, value, len(data))
             if tool in ('slope','tri'):assert value>0
+    # Different illumination must actually change GeoTIFF samples, not merely metadata.
+    shades=[]
+    for azimuth in (0,180):
+        data=derive('hillshade',hillshade={'mode':'regular','algorithm':'horn','azimuth':azimuth,'altitude':30,'z_factor':2,'scale':1,'compute_edges':True})
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'shade.tif';path.write_bytes(data)
+            shades.append(run('gdallocationinfo','-valonly','-b','1',str(path),'10','12'))
+    assert shades[0]!=shades[1],shades
     for body,expected in [
         ({'dem_id':'../../etc/passwd','tool':'hillshade'},422),
         ({'dem_id':'unknown','tool':'hillshade'},404),
         ({'dem_id':'synthetic','tool':'contours','interval_m':0},422),
         ({'dem_id':'synthetic','tool':'spots','neighborhood':99},422),
         ({'dem_id':'synthetic','tool':'hillshade','path':'/etc/passwd'},422),
+        ({'dem_id':'synthetic','tool':'hillshade','hillshade':{'mode':'igor','altitude':35}},422),
+        ({'dem_id':'synthetic','tool':'hillshade','hillshade':{'mode':'multidirectional','azimuth':35}},422),
+        ({'dem_id':'synthetic','tool':'slope','hillshade':{'mode':'regular'}},422),
     ]:
         code,_,data=get(url,'/terrain/derive',body)
         assert code==expected,(body,code,data)

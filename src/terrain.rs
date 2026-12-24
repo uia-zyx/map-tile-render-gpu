@@ -7,6 +7,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use map_tile_render_gpu::hillshade::HillshadeSettings;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -180,6 +181,7 @@ struct Request {
     neighborhood: Option<usize>,
     prominence_m: Option<f64>,
     spacing_cells: Option<usize>,
+    hillshade: Option<HillshadeSettings>,
 }
 impl Request {
     fn validate(&self) -> Result<()> {
@@ -209,6 +211,14 @@ impl Request {
             || self.spacing_cells.is_some()
         {
             return Err(bad("spot options require spots"));
+        }
+        if let Some(settings) = &self.hillshade {
+            if self.tool != Tool::Hillshade {
+                return Err(bad("hillshade options require hillshade"));
+            }
+            settings
+                .validate()
+                .map_err(|_| bad("invalid hillshade mode, angles, scale or z factor"))?;
         }
         Ok(())
     }
@@ -727,7 +737,14 @@ async fn process(dem: &Dem, r: Request) -> Result<Vec<u8>> {
         if r.tool == Tool::ColorRelief {
             args.push("-alpha".into());
         }
-        if matches!(r.tool, Tool::Hillshade | Tool::Slope) {
+        if r.tool == Tool::Hillshade {
+            args.extend(
+                r.hillshade
+                    .unwrap_or_else(HillshadeSettings::derive_default)
+                    .flags()
+                    .map_err(|_| bad("invalid hillshade mode, angles, scale or z factor"))?,
+            );
+        } else if r.tool == Tool::Slope {
             args.extend(["-s".into(), "1".into()]);
         }
         command("gdaldem", &args).await?;

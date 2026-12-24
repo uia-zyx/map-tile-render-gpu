@@ -26,6 +26,7 @@ use map_tile_render_gpu::{
 use map_tile_render_gpu::{
     geometry::{Scene, Style},
     gpu::{cpu, png, Gpu},
+    hillshade::HillshadeSettings,
     labels,
     marker::MarkerLayout,
     pattern::{self, PatternStore},
@@ -73,6 +74,8 @@ struct LayerConfig {
     max_zoom: u8,
     #[serde(default)]
     style: Style,
+    #[serde(default)]
+    hillshade: Option<HillshadeSettings>,
 }
 fn yes() -> bool {
     true
@@ -246,6 +249,12 @@ impl App {
                 }
             }
             c.style.validate()?;
+            if let Some(settings) = &c.hillshade {
+                if !matches!(c.kind, Kind::Hillshade) {
+                    bail!("hillshade settings require a hillshade layer");
+                }
+                settings.validate()?;
+            }
             if let Some(p) = &c.style.pattern {
                 if matches!(c.kind, Kind::Raster | Kind::Hillshade) {
                     bail!("pattern style requires a vector layer");
@@ -411,9 +420,14 @@ impl App {
                         .map_err(fail)?,
                 ),
                 Kind::Hillshade => Arc::new(
-                    sources::hillshade_tile(l.cfg.path.as_ref().unwrap(), tile.bounds(), SIZE)
-                        .await
-                        .map_err(fail)?,
+                    sources::hillshade_tile_with_settings(
+                        l.cfg.path.as_ref().unwrap(),
+                        tile.bounds(),
+                        SIZE,
+                        &l.cfg.hillshade.clone().unwrap_or_default(),
+                    )
+                    .await
+                    .map_err(fail)?,
                 ),
                 _ => {
                     let local = prepared_scene.or_else(|| l.scene.clone());
@@ -577,6 +591,7 @@ async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
     Json(s.layers.iter().map(|l|{
         let c=&l.cfg;
         let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom});
+        if matches!(c.kind,Kind::Hillshade){val["hillshade"]=serde_json::to_value(c.hillshade.clone().unwrap_or_default()).unwrap();}
         if !matches!(c.kind,Kind::Raster|Kind::Hillshade){val["style"]=serde_json::to_value(&c.style).unwrap();}
         if let Some(scene)=&l.scene {
             let metadata=scene.metadata();

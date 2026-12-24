@@ -11,7 +11,7 @@ export type PatternStyle={asset_id:string;size:number;gap:number;angle:number;op
 export type PointDeclutter={priority_field?:string|null;buffer_px:number;min_zoom:number;max_zoom:number};
 export type Generalization={max_zoom:number;line_tolerance_px:number;min_polygon_bbox_px2:number;min_line_extent_px:number;point_cell_px:number;polygon_tolerance_px:number;aggregate_buildings:boolean};
 export type Style={fill:Rgba;stroke:Rgba;point:Rgba;width:number;radius:number;generalize:boolean;generalization?:Generalization|null;point_declutter?:PointDeclutter|null;building_aggregation?:BuildingAggregation|null;label?:LabelStyle|null;dash?:[number,number]|null;casing?:CasingStyle|null;symbol?:SymbolStyle|null;hatch?:HatchStyle|null;pattern?:PatternStyle|null;point_asset?:PointAssetStyle|null;civil_symbols?:boolean};
-export type Layer={id:string;title:string;kind:string;visible:boolean;opacity:number;serverOpacity?:number;min_zoom:number;max_zoom:number;style:Style|null;override:Style|null;geometry_type?:string;feature_count?:number;source_id?:string;table_id?:string;filter?:unknown};
+export type Layer={id:string;title:string;kind:string;visible:boolean;opacity:number;serverOpacity?:number;min_zoom:number;max_zoom:number;style:Style|null;override:Style|null;geometry_type?:string;feature_count?:number;source_id?:string;table_id?:string;filter?:unknown;hillshade?:HillshadeSettings};
 export type HomeView={lon:number;lat:number;zoom:number};
 export type Health={status:string;backend?:string;adapter?:string|null;software?:boolean;attribution?:string|null;gpu_available?:boolean;view?:HomeView|null;label_fonts?:FontFace[];style_features?:{labels?:boolean;dash?:boolean;casing?:boolean;symbol?:boolean;hatch?:boolean;pattern?:boolean;point_asset?:boolean;civil_symbols?:boolean;shared_overlap?:boolean;max_shared_layers?:number}};
 export type Bounds=[number,number,number,number];
@@ -25,8 +25,11 @@ export type CatalogSource={id:string;title:string;tables:CatalogTable[]};
 export type Catalog={sources:CatalogSource[];trees:{source_id:string;table_id:string;nodes:CatalogNode[]}[]};
 export type ExportCaps={format:'zip';max_tiles:number;max_layers:number;max_bytes:number;max_seconds:number;max_concurrent:number;partial_manifest:boolean;shared_composite?:boolean;max_shared_layers?:number};
 
-export type ProjectNode={kind:'group';id:string;title:string;filter?:unknown;children:ProjectNode[]}|{kind:'layer';id:string;title:string;source_id:string;style:Style;filter?:unknown;visible:boolean;opacity:number;min_zoom:number;max_zoom:number};
+export type ProjectNode={kind:'group';id:string;title:string;filter?:unknown;children:ProjectNode[]}|{kind:'layer';id:string;title:string;source_id:string;style:Style;filter?:unknown;visible:boolean;opacity:number;min_zoom:number;max_zoom:number;hillshade?:HillshadeSettings};
 export type ProjectSource={kind:'configured';id:string;layer_id:string}|{kind:'asset';id:string;path:string}|{kind:'catalog';id:string;source_id:string;table_id:string};
 export type ProjectDraft={title:string;view?:HomeView;sources:ProjectSource[];nodes:ProjectNode[]};
 export type ProjectSummary={id:string;title:string};
 export type ActiveProject={id:string;active:ProjectDraft;applied:boolean};
+
+export type HillshadeMode='regular'|'combined'|'multidirectional'|'igor';
+export type HillshadeSettings={mode:HillshadeMode;algorithm:'horn'|'zevenbergen_thorne';azimuth?:number;altitude?:number;z_factor:number;scale?:number;compute_edges:boolean};

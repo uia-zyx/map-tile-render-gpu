@@ -1,6 +1,6 @@
 //! Opt-in server-owned project drafts and style templates. No execution/reload,
 //! file download, upload, SQL, connection strings or arbitrary filesystem access.
-use crate::{catalog::FilterExpr, geometry::Style};
+use crate::{catalog::FilterExpr, geometry::Style, hillshade::HillshadeSettings};
 use anyhow::{anyhow, ensure, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path as AxPath, State},
@@ -152,6 +152,8 @@ pub enum ProjectNode {
         source_id: String,
         style: Style,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        hillshade: Option<HillshadeSettings>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         filter: Option<FilterExpr>,
         #[serde(default = "yes")]
         visible: bool,
@@ -289,6 +291,7 @@ impl ProjectDraft {
                         title: name_title,
                         source_id,
                         style,
+                        hillshade,
                         filter,
                         opacity,
                         min_zoom,
@@ -300,6 +303,9 @@ impl ProjectDraft {
                         ensure!(ids.insert(name), "duplicate node id");
                         ensure!(sources.contains(source_id.as_str()), "unknown draft source");
                         style.validate()?;
+                        if let Some(settings) = hillshade {
+                            settings.validate()?;
+                        }
                         if let Some(f) = filter {
                             f.validate()?;
                         }

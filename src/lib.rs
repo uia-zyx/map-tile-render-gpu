@@ -3,6 +3,7 @@ pub mod declutter;
 pub mod generalization;
 pub mod geometry;
 pub mod gpu;
+pub mod hillshade;
 pub mod sources;
 pub mod tile;
 

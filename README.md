@@ -62,7 +62,7 @@ curl 'http://localhost:8080/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPS
 
 ## Источники и конфигурация
 
-См. `config.json`. Локальные векторные слои в /layers содержат фактический тип геометрии, число записей с геометрией и количество геометрических частей. Для PostGIS тип доступен при запросе метаданных таблицы, общее количество не вычисляется дорогостоящим COUNT. Каждый слой имеет id, title, kind (geojson/vector/postgis/raster/hillshade), path или dsn_env/table/geometry_column, диапазон zoom, opacity, visible, style. Пути относительно файла конфигурации. Для собственных данных смонтируйте каталог с конфигом и данными read-only и задайте MAP_CONFIG. Пример PostGIS слоя:
+См. `config.json`. Для настраиваемой отмывки рельефа: [параметры Hillshade](docs/HILLSHADE.md). Локальные векторные слои в /layers содержат фактический тип геометрии, число записей с геометрией и количество геометрических частей. Для PostGIS тип доступен при запросе метаданных таблицы, общее количество не вычисляется дорогостоящим COUNT. Каждый слой имеет id, title, kind (geojson/vector/postgis/raster/hillshade), path или dsn_env/table/geometry_column, диапазон zoom, opacity, visible, style. Пути относительно файла конфигурации. Для собственных данных смонтируйте каталог с конфигом и данными read-only и задайте MAP_CONFIG. Пример PostGIS слоя:
 ```json
 {"id":"buildings","title":"Buildings","kind":"postgis","dsn_env":"MAP_DB_DSN","table":"public.buildings","geometry_column":"geom"}
 ```

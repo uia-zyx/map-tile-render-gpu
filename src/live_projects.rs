@@ -90,6 +90,7 @@ fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
                         style.point_asset = None;
                         style
                     },
+                    hillshade: c.hillshade.clone(),
                     filter: None,
                     visible: c.visible,
                     opacity: c.opacity,
@@ -185,6 +186,7 @@ fn build(
                     title,
                     source_id,
                     style,
+                    hillshade,
                     filter,
                     visible,
                     opacity,
@@ -260,6 +262,19 @@ fn build(
                             )
                         }
                     };
+                    anyhow::ensure!(
+                        hillshade.is_none() || matches!(kind, Kind::Hillshade),
+                        "hillshade settings require a configured hillshade layer"
+                    );
+                    // An absent override inherits the operator's configured values.
+                    // Each activation creates a fresh scoped tile cache.
+                    let effective_hillshade = hillshade.clone().or_else(|| {
+                        if let Source::Configured(i) = input {
+                            base.layers[*i].cfg.hillshade.clone()
+                        } else {
+                            None
+                        }
+                    });
                     out.push(Layer {
                         cfg: LayerConfig {
                             id: id.clone(),
@@ -274,6 +289,7 @@ fn build(
                             min_zoom: *min_zoom,
                             max_zoom: *max_zoom,
                             style: style.clone(),
+                            hillshade: effective_hillshade,
                         },
                         scene,
                         dsn,

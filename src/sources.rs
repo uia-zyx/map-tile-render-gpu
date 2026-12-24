@@ -412,7 +412,15 @@ fn raster_args(
     args
 }
 
-async fn raster_impl(path: &Path, bounds: [f64; 4], size: u32, dem: bool) -> Result<Vec<u8>> {
+async fn raster_impl(
+    path: &Path,
+    bounds: [f64; 4],
+    size: u32,
+    hillshade: Option<&crate::hillshade::HillshadeSettings>,
+) -> Result<Vec<u8>> {
+    // Validate before creating temporary files or calling GDAL.
+    let shade_flags = hillshade.map(|settings| settings.flags()).transpose()?;
+    let dem = shade_flags.is_some();
     validate_bbox(bounds, false)?;
     ensure!(
         (1..=MAX_RASTER_SIZE).contains(&size),
@@ -457,23 +465,17 @@ async fn raster_impl(path: &Path, bounds: [f64; 4], size: u32, dem: bool) -> Res
         MAX_RASTER_TEMP_BYTES,
     )
     .await?;
-    let source = if dem {
+    let source = if let Some(shade_flags) = shade_flags {
         let shade = temp.path().join("shade.tif");
-        gdal(
-            "gdaldem",
-            vec![
-                arg("hillshade"),
-                warped.as_os_str().to_owned(),
-                shade.as_os_str().to_owned(),
-                arg("-of"),
-                arg("GTiff"),
-                arg("-compute_edges"),
-                arg("-multidirectional"),
-            ],
-            temp.path(),
-            MAX_RASTER_TEMP_BYTES,
-        )
-        .await?;
+        let mut args = vec![
+            arg("hillshade"),
+            warped.as_os_str().to_owned(),
+            shade.as_os_str().to_owned(),
+            arg("-of"),
+            arg("GTiff"),
+        ];
+        args.extend(shade_flags.into_iter().map(arg));
+        gdal("gdaldem", args, temp.path(), MAX_RASTER_TEMP_BYTES).await?;
         shade
     } else {
         warped
@@ -508,13 +510,24 @@ async fn raster_impl(path: &Path, bounds: [f64; 4], size: u32, dem: bool) -> Res
 /// Reproject/resample a local raster to the exact Web Mercator tile and encode PNG.
 /// Source must have usable georeferencing; no synthetic image is produced on failure.
 pub async fn raster_tile(path: &Path, bounds: [f64; 4], size: u32) -> Result<Vec<u8>> {
-    raster_impl(path, bounds, size, false).await
+    raster_impl(path, bounds, size, None).await
 }
 
-/// Generate multidirectional hillshade from the configured elevation model.
-/// Elevation units are assumed to be metres (consistent with Web Mercator).
+/// Generate the legacy multidirectional hillshade.
 pub async fn hillshade_tile(path: &Path, bounds: [f64; 4], size: u32) -> Result<Vec<u8>> {
-    raster_impl(path, bounds, size, true).await
+    hillshade_tile_with_settings(path, bounds, size, &Default::default()).await
+}
+
+/// Generate an operator-configured hillshade. Horizontal coordinates are
+/// Web Mercator projected metres; explicit scale is a caller-declared
+/// vertical-to-horizontal unit ratio, not an inferred ground-distance correction.
+pub async fn hillshade_tile_with_settings(
+    path: &Path,
+    bounds: [f64; 4],
+    size: u32,
+    settings: &crate::hillshade::HillshadeSettings,
+) -> Result<Vec<u8>> {
+    raster_impl(path, bounds, size, Some(settings)).await
 }
 
 #[cfg(test)]
