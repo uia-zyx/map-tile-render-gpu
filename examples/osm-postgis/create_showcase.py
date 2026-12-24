@@ -57,8 +57,8 @@ def sheet(name,title,subtitle,legend):
 topo=[('Вода','fill','#aed8de'),('Лес / зелень','fill','#b6cb9a'),('Здания','fill','#d9af82'),('Главная дорога','line','#f89547'),('Горизонталь 20 м','line','#946340'),('Основная 100 м','line','#865332'),('Высотная отметка','point','#865332')]
 terrain=[('Вода','fill','#aed8de'),('Горизонталь 20 м','line','#946340'),('Основная 100 м','line','#865332'),('Высотная отметка','point','#865332')]
 sheet('monaco-topographic-overview','Монако · топография','Обзорная карта · XYZ z15 · WMS / EPSG:3857',topo)
-sheet('monaco-topographic-detail','Монако · городской фрагмент','Крупный план · XYZ z18 · WMS / EPSG:3857',topo)
-sheet('monaco-topographic-street-detail','Монако · детали улиц','Мелкие объекты · XYZ z19 · WMS / EPSG:3857',topo+[('Дерево','point','#51834e'),('Локальные объекты','point','#566776')])
+sheet('monaco-topographic-detail','Монако · городской фрагмент','Крупный план · XYZ z18 · WMS / EPSG:3857',topo+[('Дерево','point','#52723e'),('Локальные объекты','point','#936b42')])
+sheet('monaco-topographic-street-detail','Монако · детали улиц','Мелкие объекты · XYZ z19 · WMS / EPSG:3857',topo+[('Дерево','point','#52723e'),('Локальные объекты','point','#936b42'),('Мелкие объекты','point','#777d75')])
 sheet('monaco-terrain','Монако · рельеф','Цветовая основа, прозрачный свет и тень · XYZ z15',terrain)
 
 for name,asset in [('monaco-topographic-overview','overview.webp'),('monaco-topographic-detail','detail.webp'),('monaco-terrain','terrain.webp')]:
