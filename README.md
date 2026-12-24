@@ -42,7 +42,7 @@
 
 <table>
 <tr>
-<td width="50%" valign="top"><a href="docs/showcase/gallery/russian-topo-z15.webp"><img src="docs/showcase/gallery/russian-topo-z15.webp" alt="Русская топография — Монако с высоты · Z15" width="100%"></a><br><strong>Русская топография</strong><br>Коричневые городские кварталы, чёрные здания и оригинальные знаки с обводкой рендерера.</td>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/russian-topo-z15.webp"><img src="docs/showcase/gallery/russian-topo-z15.webp" alt="Русская топография — Монако с высоты · Z15" width="100%"></a><br><strong>Русская топография</strong><br>Коричневые кварталы, чёрные здания, белые дороги в застройке и оранжевые вне неё; монохромные знаки с обводкой рендерера.</td>
 <td width="50%" valign="top"><a href="docs/showcase/gallery/osm-overview-z15.webp"><img src="docs/showcase/gallery/osm-overview-z15.webp" alt="OSM-inspired — Монако с высоты · Z15" width="100%"></a><br><strong>OSM-inspired</strong><br>Контрастная транспортная и городская карта.</td>
 </tr>
 <tr>
