@@ -41,7 +41,7 @@ def sheet(name,title,subtitle,legend):
         if kind=='line':d.line((sx,sy+10,sx+40,sy+10),fill=color,width=3 if '100' in label else 2)
         elif kind=='point':d.ellipse((sx+15,sy+3,sx+26,sy+14),fill=color)
         else:d.rectangle((sx,sy,sx+40,sy+18),fill=color,outline='#809080')
-        d.text((sx+51,sy-1),label,font=font(13),fill=ink);sy+=42
+        d.text((sx+51,sy-1),label,font=font(13),fill=ink);sy+=34
     sy+=8
     sy=wrap(d,'Источник высот: Copernicus GLO30 DSM, ~30 м. Сечение 20 м; утолщённые горизонтали через 100 м.',sx,sy,side-30,14)
     sy+=11
@@ -57,7 +57,8 @@ def sheet(name,title,subtitle,legend):
 topo=[('Вода','fill','#aed8de'),('Лес / зелень','fill','#b6cb9a'),('Здания','fill','#d9af82'),('Главная дорога','line','#f89547'),('Горизонталь 20 м','line','#946340'),('Основная 100 м','line','#865332'),('Высотная отметка','point','#865332')]
 terrain=[('Вода','fill','#aed8de'),('Горизонталь 20 м','line','#946340'),('Основная 100 м','line','#865332'),('Высотная отметка','point','#865332')]
 sheet('monaco-topographic-overview','Монако · топография','Обзорная карта · XYZ z15 · WMS / EPSG:3857',topo)
-sheet('monaco-topographic-detail','Монако · городской фрагмент','Крупный план · XYZ z17 · WMS / EPSG:3857',topo)
+sheet('monaco-topographic-detail','Монако · городской фрагмент','Крупный план · XYZ z18 · WMS / EPSG:3857',topo)
+sheet('monaco-topographic-street-detail','Монако · детали улиц','Мелкие объекты · XYZ z19 · WMS / EPSG:3857',topo+[('Дерево','point','#51834e'),('Локальные объекты','point','#566776')])
 sheet('monaco-terrain','Монако · рельеф','Цветовая основа, прозрачный свет и тень · XYZ z15',terrain)
 
 for name,asset in [('monaco-topographic-overview','overview.webp'),('monaco-topographic-detail','detail.webp'),('monaco-terrain','terrain.webp')]:

@@ -16,7 +16,7 @@ use std::{cmp::Ordering, collections::BTreeSet};
 
 pub const SHARED_QUERY_PADDING: f64 = 1200.;
 pub const MAX_SHARED_FEATURES: usize = 16_384;
-pub const MAX_SHARED_OVERLAY_LAYERS: usize = 8;
+pub const MAX_SHARED_OVERLAY_LAYERS: usize = 16;
 const MAX_SHARED_CHECKS: usize = 2_000_000;
 
 pub(crate) struct SharedFeature {

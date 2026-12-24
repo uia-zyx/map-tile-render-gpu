@@ -55,12 +55,24 @@ def generate(out, interval):
         for tree in config.pop('catalog')['trees']:
             rows=[]
             with (work/(tree['table_id']+'.csv')).open(encoding='utf-8',newline='') as stream:
-                for ident,name,kind,category,geom in csv.reader(stream):
-                    rows.append({'type':'Feature','properties':{'id':ident,'name':name,'kind':kind,'category':category},'geometry':json.loads(geom)})
+                for ident,name,kind,category,geom,tags,rank in csv.reader(stream):
+                    rows.append({'type':'Feature','properties':{'id':ident,'name':name,'kind':kind,'category':category,'tags':json.loads(tags),'label_priority':int(rank)},'geometry':json.loads(geom)})
             for layer_id,conditions in filters(tree['nodes']):
                 selected=[f for f in rows if all(matches(condition,f['properties']) for condition in conditions)]
                 write(data/(layer_id+'.geojson'),collection(selected))
                 counts[layer_id]=len(selected)
+            assigned={f['properties']['id']:0 for f in rows}
+            for layer_id,conditions in filters(tree['nodes']):
+                for f in rows:
+                    if all(matches(condition,f['properties']) for condition in conditions):
+                        assigned[f['properties']['id']]+=1
+            if tree['table_id']=='lines':
+                counts['coastline']=sum(f['properties']['kind']=='coastline' for f in rows)
+                for f in rows:
+                    if f['properties']['kind']=='coastline':assigned[f['properties']['id']]+=1
+            if any(n!=1 for n in assigned.values()):
+                raise ValueError(f"{tree['table_id']} must assign every source geometry exactly once")
+            counts[tree['table_id']+'_source_records']=len(rows)
         # Native metric CRS and approximate native spacing; no invented elevations.
         metric=work/'metric.tif';raw=work/'contours-utm.geojson';geo=work/'contours-wgs84.geojson'
         run('gdalwarp','-q','-t_srs','EPSG:32632','-tr','30','30','-r','bilinear','-dstnodata','-9999',data/'monaco-dem.tif',metric)

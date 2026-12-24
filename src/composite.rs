@@ -210,7 +210,7 @@ pub(super) async fn shared_tile(
             if !features.is_empty() {
                 if prepared.len() >= MAX_SHARED_OVERLAY_LAYERS {
                     return Err(bad(
-                        "shared tile exceeds 8 layers with symbol/label candidates",
+                        "shared tile exceeds 16 layers with symbol/label candidates",
                     ));
                 }
                 remaining -= features.len();

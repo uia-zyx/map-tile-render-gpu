@@ -44,7 +44,7 @@ def make(root):
       {'id':'empty','kind':'geojson','title':'Empty overlay','path':'empty.geojson','style':point([1,0,0,1])},
       {'id':'outside-zoom','kind':'geojson','title':'Inactive overlay','path':'high.geojson','min_zoom':2,'style':point([1,0,0,1])},
     ])
-    layers.extend({'id':f'extra-{i}','kind':'geojson','title':f'Extra {i}','path':'high.geojson','style':point([1,0,0,1])} for i in range(8))
+    layers.extend({'id':f'extra-{i}','kind':'geojson','title':f'Extra {i}','path':'high.geojson','style':point([1,0,0,1])} for i in range(16))
     (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers}))
 @contextlib.contextmanager
 def server(root):
@@ -125,20 +125,22 @@ with tempfile.TemporaryDirectory() as d:
         assert call(b,'/exports/xyz','POST',independent)[0]==400
         oversized={**req,'zoom':8,'tile_range':{'x_min':0,'x_max':15,'y_min':0,'y_max':15}}
         assert call(b,'/exports/xyz','POST',oversized)[0]==400
-        # A ninth nonempty candidate layer is an explicit atomic tile/WMS error,
+        # A seventeenth nonempty candidate layer is an explicit atomic tile/WMS error,
         # not silent removal of a layer. More sources do not enlarge overlay budget.
-        nine=['high']+[f'extra-{i}' for i in range(8)];np=','.join(['0']*len(nine));ns=','.join(nine)
+        accepted=['high']+[f'extra-{i}' for i in range(15)]
+        ok(b,'/composite/1/0/1.png?'+urllib.parse.urlencode(dict(layers=','.join(accepted),priorities=','.join(['0']*16))))
+        over=accepted+['extra-15'];np=','.join(['0']*len(over));ns=','.join(over)
         status,_,raw=call(b,'/composite/1/0/1.png?'+urllib.parse.urlencode(dict(layers=ns,priorities=np)))
-        assert status==400 and b'8 layers with symbol/label candidates' in raw,(status,raw[:200])
+        assert status==400 and b'16 layers with symbol/label candidates' in raw,(status,raw[:200])
         q=urllib.parse.urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX=f'{-O},{-O},{O},0',WIDTH=512,HEIGHT=256,LAYERS=ns,STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',DECLUTTER='shared',PRIORITIES=np,renderer='cpu'))
-        status,_,raw=call(b,'/wms?'+q);assert status==400 and b'8 layers with symbol/label candidates' in raw,(status,raw[:200])
-        rejected_zip={**req,'layers':[{'id':k} for k in nine],'shared_declutter':{'buffer':4,'priorities':[0]*9}}
+        status,_,raw=call(b,'/wms?'+q);assert status==400 and b'16 layers with symbol/label candidates' in raw,(status,raw[:200])
+        rejected_zip={**req,'layers':[{'id':k} for k in over],'shared_declutter':{'buffer':4,'priorities':[0]*17}}
         _,raw=ok(b,'/exports/xyz','POST',rejected_zip)
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
             manifest=json.loads(z.read('manifest.json'))
             assert not manifest['complete'] and manifest['written_tiles']==0 and manifest['failed_tiles']==2 and manifest['stop_reason']=='render_errors',manifest
             assert set(z.namelist())=={'manifest.json'}
-            assert '8 layers with symbol/label candidates' in json.dumps(manifest['failure_details'])
+            assert '16 layers with symbol/label candidates' in json.dumps(manifest['failure_details'])
         too_many=','.join(all_ids+['extra-0']);assert call(b,'/composite/1/0/1.png?layers='+too_many)[0]==400
         caps=json.loads(ok(b,'/exports/xyz/capabilities')[1]);assert caps['max_layers']==16 and caps['max_shared_layers']==32 and caps['max_tiles']==4096
         for q in ['layers=low,low','layers=unknown','layers=high&buffer=33','layers=high&priorities=1,2']:
@@ -153,4 +155,4 @@ with tempfile.TemporaryDirectory() as d:
         same(stitch(btiles),request_wms(b,'/api/projects/beta','low,high,line','0,10,0'));check_zip(b,'/api/projects/beta',btiles)
         assert call(b,'/api/projects/missing/composite/1/0/1.png?layers=high')[0]==404
         same(stitch([comp(b,'',x) for x in [0,1]]),wide)
-print('Shared composition: adjacent XYZ/WMS/ZIP parity, explicit priority, ordered base layers, 32 sources/8 overlays, inactive and empty candidates, bounded ZIP, invalid input and scoped isolation PASS')
+print('Shared composition: adjacent XYZ/WMS/ZIP parity, explicit priority, ordered base layers, 32 sources/16 overlays, inactive and empty candidates, bounded ZIP, invalid input and scoped isolation PASS')

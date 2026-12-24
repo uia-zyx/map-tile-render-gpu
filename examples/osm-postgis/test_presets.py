@@ -2,11 +2,23 @@
 """Lightweight source-integrity, style and SVG library tests; no geodata calls."""
 import copy,json,re,unittest,xml.etree.ElementTree as ET
 from pathlib import Path
+from prepare_osm import thematic,classify,priority
 from materialize_preset import HERE,PRESETS,flattened,load,materialize,read
 
 class Presets(unittest.TestCase):
     @classmethod
     def setUpClass(cls):cls.base=read(HERE/'config.json')
+    def test_cartographic_attributes_and_coverage(self):
+        tags=thematic({'name':'Station','other_tags':'"public_transport"=>"stop_position","ref"=>"A 8","contact:phone"=>"secret","height"=>"25","name"=>"Other"'})
+        self.assertEqual(tags,{'name':'Station','public_transport':'stop_position','ref':'A 8','height':'25'})
+        self.assertEqual(classify('points',tags),('public_transport','stop_position'))
+        self.assertGreater(priority('place','city','Monaco',{}),priority('natural','tree','',{}))
+        self.assertEqual(len(self.base['layers']),26)
+        self.assertEqual(classify('multipolygons',{'leisure':'swimming_pool'}),('water','swimming_pool'))
+        self.assertEqual(next(l['style']['fill'][3] for l in self.base['layers'] if l['id']=='other-areas'),0)
+        for l in self.base['layers']:
+            g=l.get('style',{}).get('generalization')
+            if g:self.assertGreaterEqual(g['max_zoom'],l.get('min_zoom',0),l['id'])
     def test_all_presets_preserve_same_sources_and_order(self):
         expected_ids=[l['id'] for l in self.base['layers']]
         for slug in PRESETS:
@@ -34,7 +46,7 @@ class Presets(unittest.TestCase):
         base=copy.deepcopy(self.base);buildings=next(l for l in base['layers'] if l['id']=='buildings')
         buildings['style']['generalization']={'aggregate_buildings':True};buildings['style']['building_aggregation']={'min_scale_denominator':95000}
         places=next(l for l in base['layers'] if l['id']=='places');places['style']['point_declutter']={'priority_field':'label_priority','buffer_px':7};places['style']['label']['font_weight']='bold';places['style']['label']['priority_field']='label_priority'
-        cfg=materialize(base,load('russian-topo'));layers={l['id']:l for l in cfg['layers']};self.assertEqual(layers['buildings']['style']['building_aggregation'],buildings['style']['building_aggregation']);self.assertEqual(layers['buildings']['style']['generalization'],buildings['style']['generalization']);self.assertEqual(layers['places']['style']['label']['font_weight'],'bold');self.assertEqual(layers['places']['style']['label']['priority_field'],'label_priority');self.assertEqual(layers['places']['style']['point_declutter'],places['style']['point_declutter']);self.assertGreaterEqual(layers['buildings']['min_zoom'],self.base['layers'][9]['min_zoom'])
+        cfg=materialize(base,load('russian-topo'));layers={l['id']:l for l in cfg['layers']};self.assertEqual(layers['buildings']['style']['building_aggregation'],buildings['style']['building_aggregation']);self.assertEqual(layers['buildings']['style']['generalization'],buildings['style']['generalization']);self.assertEqual(layers['places']['style']['label']['font_weight'],'bold');self.assertEqual(layers['places']['style']['label']['priority_field'],'label_priority');self.assertEqual(layers['places']['style']['point_declutter'],places['style']['point_declutter']);self.assertGreaterEqual(layers['buildings']['min_zoom'],next(l['min_zoom'] for l in self.base['layers'] if l['id']=='buildings'))
     def test_soviet_color_semantics_follow_reference(self):
         ru={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
         def rgb(id,field):return ''.join(f'{round(x*255):02x}' for x in ru[id]['style'][field][:3])

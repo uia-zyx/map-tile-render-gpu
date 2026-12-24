@@ -326,6 +326,30 @@ struct Item {
     stable_key: u64,
     polygon_anchor: Option<[f64; 2]>,
 }
+// Exact keys win; nested JSONB thematic fields can be used without flattening.
+fn feature_property<'a>(
+    props: &'a geojson::JsonObject,
+    field: &str,
+) -> Option<&'a serde_json::Value> {
+    if let Some(value) = props.get(field) {
+        return Some(value);
+    }
+    let mut keys = field.split('.');
+    let mut value = props.get(keys.next()?)?;
+    for (depth, key) in keys.enumerate() {
+        if depth >= 3 || key.is_empty() {
+            return None;
+        }
+        value = value.as_object()?.get(key)?;
+    }
+    Some(value)
+}
+fn numeric_property(value: &serde_json::Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|v| v.is_finite())
+}
 impl Item {
     fn visible_at(&self, style: &Style, z: u8) -> bool {
         let Some(rules) = style.rules(z) else {
@@ -517,9 +541,8 @@ impl Scene {
             .as_ref()
             .or_else(|| style.label.as_ref().and_then(|l| l.priority_field.as_ref()));
         field
-            .and_then(|k| item.properties.get(k))
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite())
+            .and_then(|k| feature_property(&item.properties, k))
+            .and_then(numeric_property)
             .unwrap_or_else(|| {
                 if style.civil_symbols {
                     civil_symbols::for_properties(&item.properties, 22)
@@ -607,7 +630,9 @@ impl Scene {
             let priority = Self::point_priority(item, style, rules);
             let mut text = String::new();
             if let Some(s) = label {
-                if let Some(value) = item.properties.get(&s.field).and_then(|v| s.text(v)) {
+                if let Some(value) =
+                    feature_property(&item.properties, &s.field).and_then(|v| s.text(v))
+                {
                     if !layouts.contains_key(&value) {
                         if layouts.len() >= MAX_CANDIDATES {
                             bail!("point label text budget exceeded");
@@ -858,9 +883,8 @@ impl Scene {
                 .and_then(|v| v.priority_field.as_ref())
                 .or_else(|| style.label.as_ref().and_then(|v| v.priority_field.as_ref()));
             let priority = field
-                .and_then(|k| i.properties.get(k))
-                .and_then(|v| v.as_f64())
-                .filter(|v| v.is_finite())
+                .and_then(|k| feature_property(&i.properties, k))
+                .and_then(numeric_property)
                 .unwrap_or_else(|| civil_glyph.map_or(0., |g| g.rank));
             if result.len() >= candidate_limit {
                 bail!("shared overlay feature candidate budget exceeded");
@@ -1345,7 +1369,8 @@ impl Scene {
             if s.placement != Placement::Auto && s.placement != kind {
                 continue;
             }
-            let Some(text) = item.properties.get(&s.field).and_then(|v| s.text(v)) else {
+            let Some(text) = feature_property(&item.properties, &s.field).and_then(|v| s.text(v))
+            else {
                 continue;
             };
             if !layouts.contains_key(&text) {
@@ -1365,9 +1390,8 @@ impl Scene {
             } else {
                 s.priority_field
                     .as_ref()
-                    .and_then(|key| item.properties.get(key))
-                    .and_then(|v| v.as_f64())
-                    .filter(|v| v.is_finite())
+                    .and_then(|key| feature_property(&item.properties, key))
+                    .and_then(numeric_property)
                     .unwrap_or(0.)
             };
             let key = hash_bytes(item.stable_key, text.as_bytes());
@@ -2013,6 +2037,21 @@ fn dashed_line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style, das
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_thematic_fields() {
+        let data = serde_json::json!({"tags":{"ref":"A 8","height":"25","bad":"NaN"},"tags.ref":"literal"});
+        let p = data.as_object().unwrap();
+        assert_eq!(feature_property(p, "tags.ref").unwrap(), "literal");
+        assert_eq!(
+            feature_property(p, "tags.height").and_then(numeric_property),
+            Some(25.)
+        );
+        assert!(feature_property(p, "tags.bad")
+            .and_then(numeric_property)
+            .is_none());
+        assert!(feature_property(p, "tags.missing").is_none());
+        assert!(feature_property(p, "tags.height.a").is_none());
+    }
     #[test]
     fn offscreen_empty() {
         let j = r#"{"type":"Point","coordinates":[10,10]}"#.parse().unwrap();

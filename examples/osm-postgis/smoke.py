@@ -64,7 +64,7 @@ print('Actual Monaco civil POI class signs at z14/z18 and z13 gate PASS')
 # WMS/ZIP exercise the same deterministic world-pixel arrangement as XYZ.
 assert health['style_features']['max_shared_layers']==32
 ids=[l['id'] for l in layers.values() if l['visible'] and l['opacity']>0]
-assert len(ids)==19,ids
+assert len(ids)==26,ids
 z=18;n=2**z;x=int((lon+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)
 o=20037508.342789244;span=2*o/n
 bbox=[-o+x*span,o-(y+1)*span,-o+(x+2)*span,o-y*span]
@@ -81,4 +81,4 @@ with zipfile.ZipFile(io.BytesIO(archive)) as f:
     assert f.testzip() is None
     m=json.loads(f.read('manifest.json'));assert m['complete'] and m['written_tiles']==2 and m['attribution']==health['attribution']
     for i,t in enumerate(tiles): assert Image.open(io.BytesIO(f.read(f'composite/{z}/{x+i}/{y}.png'))).convert('RGBA').tobytes()==t.tobytes()
-print('Actual 19-layer PostGIS/DEM shared composition XYZ/WMS/ZIP RGBA parity PASS')
+print('Actual 26-layer PostGIS/DEM shared composition XYZ/WMS/ZIP RGBA parity PASS')

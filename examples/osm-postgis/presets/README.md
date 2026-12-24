@@ -83,7 +83,7 @@ and the default Monaco example now enable `civil_symbols`: **38 distinct
 original civil signs, 45 exact matching categories**, drawn together in one POI
 layer. Major sites (hospital, railway station, church/place of worship, castle,
 peak, lighthouse, harbour) enter from XYZ z14; less prominent classes enter at
-z15–18. Signs retain their fixed nominal 18–22 px size on XYZ at every eligible
+z15–18. Signs retain their fixed nominal 10–14 px size on XYZ at every eligible
 zoom. The same per-feature icon and associated text bounds participate in
 priority selection, including across layers in shared mode. The automatic mode
 matches exact normalized `category` or recognized raw OSM point tags; it does
