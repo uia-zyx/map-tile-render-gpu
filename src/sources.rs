@@ -332,7 +332,10 @@ pub async fn encode_mvt(tile: crate::tile::Tile, geometry: &GeoJson) -> Result<V
     let db = temp.path().join("staging.sqlite");
     tokio::fs::write(&input, bytes).await?;
     let [x0, _, x1, y1] = tile.bounds();
-    let scheme = format!("TILING_SCHEME=EPSG:3857,{x0},{y1},{},1,1", x1 - x0);
+    // GDAL 3.6 (Debian bookworm runtime) requires exactly four values.
+    // The later optional matrix dimensions default to one tile; omit them
+    // for portable identical 1x1 output, including modern GDAL.
+    let scheme = format!("TILING_SCHEME=EPSG:3857,{x0},{y1},{}", x1 - x0);
     let args = vec![
         arg("-f"),
         arg("MVT"),
