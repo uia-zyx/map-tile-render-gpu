@@ -2,6 +2,7 @@
 //! independent. No greedy placement chains: higher direct neighbors block
 //! even when themselves blocked, providing deterministic tile-local evaluation.
 use crate::{
+    blend::BlendMode,
     declutter::expanded,
     geometry::{point_symbol, Scene, Style},
     gpu::cpu,
@@ -87,6 +88,7 @@ pub struct OverlayPaint<'a> {
     pub id: &'a str,
     pub priority: i32,
     pub opacity: f32,
+    pub blend_mode: BlendMode,
     pub style: &'a Style,
     pub marker: Option<(&'a MarkerLayout, &'a RgbaImage)>,
 }
@@ -164,20 +166,7 @@ fn select(
         .collect())
 }
 pub fn composite_rgba(dst: &mut [u8], src: &[u8], opacity: f32) {
-    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-        let a = s[3] as f32 / 255. * opacity;
-        if a <= 0. {
-            continue;
-        }
-        let da = d[3] as f32 / 255.;
-        let alpha = a + da * (1. - a);
-        for i in 0..3 {
-            d[i] = ((s[i] as f32 * a + d[i] as f32 * da * (1. - a)) / alpha)
-                .round()
-                .clamp(0., 255.) as u8;
-        }
-        d[3] = (alpha * 255.).round().clamp(0., 255.) as u8;
-    }
+    BlendMode::Normal.rgba(dst, src, opacity);
 }
 /// Paint selected bundles above already-composited ordered base geometry.
 /// Same CPU overlay for CPU/GPU base. Each layer opacity applies once to its
@@ -197,6 +186,7 @@ pub fn paint_shared(
             id: l.id,
             priority: l.priority,
             opacity: l.opacity,
+            blend_mode: BlendMode::Normal,
             style: l.style,
             marker: l.marker,
         })
@@ -334,7 +324,7 @@ pub fn paint_collected(
                 &mut layer_rgba,
             )?;
         }
-        composite_rgba(rgba, &layer_rgba, layer.opacity);
+        layer.blend_mode.rgba(rgba, &layer_rgba, layer.opacity);
     }
     Ok(count)
 }

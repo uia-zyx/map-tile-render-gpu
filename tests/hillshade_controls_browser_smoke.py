@@ -62,7 +62,7 @@ with sync_playwright() as pw:
     dialog.get_by_label('Высота солнца, °').fill('35')
     dialog.get_by_label('Масштаб единиц').select_option('manual')
     dialog.get_by_label('Отношение вертикальных и горизонтальных единиц').fill('1.2')
-    dialog.get_by_label('Непрозрачность отмывки').fill('0.4')
+    dialog.get_by_label('Непрозрачность композиции').fill('0.4')
     dialog.get_by_role('button',name='Активировать изменения').click();dialog.wait_for(state='detached')
     actual=puts[-1]['nodes'][0]
     assert actual['hillshade']=={'mode':'combined','algorithm':'horn','z_factor':1.5,'compute_edges':True,'azimuth':120,'altitude':35,'scale':1.2},actual

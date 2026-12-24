@@ -8,7 +8,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use image::{codecs::png::PngEncoder, ColorType, ImageEncoder, Rgba, RgbaImage};
-use map_tile_render_gpu::tile::{Tile, MAX_ZOOM, ORIGIN, SIZE};
+use map_tile_render_gpu::{
+    blend::BlendMode,
+    tile::{Tile, MAX_ZOOM, ORIGIN, SIZE},
+};
 use std::{collections::HashMap, time::Duration};
 
 const MAX_DIM: u32 = 2048;
@@ -307,29 +310,7 @@ fn plan(req: &MapRequest) -> Plan {
 }
 
 fn composite(dst: &mut Rgba<u8>, src: Rgba<u8>, opacity: f32) {
-    if src[3] == 0 || opacity == 0. {
-        if dst[3] == 0 {
-            *dst = Rgba([0; 4]);
-        }
-        return;
-    }
-    if src[3] == 255 && opacity == 1. {
-        *dst = src;
-        return;
-    }
-    let sa = src[3] as f32 / 255. * opacity;
-    let da = dst[3] as f32 / 255.;
-    let alpha = sa + da * (1. - sa);
-    if alpha <= 0. {
-        *dst = Rgba([0; 4]);
-        return;
-    }
-    for c in 0..3 {
-        dst[c] = ((src[c] as f32 * sa + dst[c] as f32 * da * (1. - sa)) / alpha)
-            .round()
-            .clamp(0., 255.) as u8;
-    }
-    dst[3] = (alpha * 255.).round().clamp(0., 255.) as u8;
+    BlendMode::Normal.pixel(&mut dst.0, &src.0, opacity);
 }
 fn sample(img: &RgbaImage, x: f64, y: f64) -> Rgba<u8> {
     let x = x.clamp(0., (img.width() - 1) as f64);
@@ -448,6 +429,7 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
                         let (idx, a) = layers[j];
                         let c = &s.layers[idx].cfg;
                         a == 1.
+                            && c.blend_mode.is_normal()
                             && c.style.road_attributes
                             && !matches!(c.kind, super::Kind::Raster | super::Kind::Hillshade)
                     };
@@ -483,7 +465,7 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
                             return Err(super::bad("source tile has wrong dimensions"));
                         }
                         for (dst, src) in out.pixels_mut().zip(img.pixels()) {
-                            composite(dst, *src, opacity);
+                            cfg.blend_mode.pixel(&mut dst.0, &src.0, opacity);
                         }
                     }
                     i = end;

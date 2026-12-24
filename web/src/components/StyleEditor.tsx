@@ -20,7 +20,7 @@ export function StyleEditor(p:Props){
  const ownAction=useRef<{id:string;source:Style|null;override:Style|null}|null>(null);
  useEffect(()=>{const own=ownAction.current;const preserve=own?.id===p.layer.id&&own.source===p.layer.style&&own.override===p.layer.override;ownAction.current=null;setDraft(p.layer.override??p.layer.style);if(!preserve)setMessage('');setName('');setTemplate('');},[p.layer.id,p.layer.override,p.layer.style]);
  function commitOverride(s:Style|null,notice:string){ownAction.current=s===p.layer.override?null:{id:p.layer.id,source:p.layer.style,override:s};p.onApply(s);setMessage(notice);}
- if(!source||!draft)return <div className="inspector-section"><div className="section-title"><Palette size={17}/> Стиль растра</div><p className="muted small">Этот источник возвращает готовое растровое изображение. Цвета геометрии, контуры и генерализация недоступны; настройте прозрачность слоя в каталоге.</p></div>;
+ if(!source||!draft)return <div className="inspector-section"><div className="section-title"><Palette size={17}/> Стиль растра</div><p className="muted small">Этот источник возвращает готовое растровое изображение. Цвета геометрии, контуры и генерализация недоступны; используйте общие инструменты композиции слоя.</p></div>;
  const edit=(change:Partial<Style>)=>{setMessage('');setDraft(old=>{if(!old)return old;const next={...old,...change};if(next.casing&&next.casing.width<next.width)next.casing={...next.casing,width:next.width};return next;});};
  const replaceDraft=(s:Style)=>{setMessage('');setDraft(s);};
  const label=draft.label;

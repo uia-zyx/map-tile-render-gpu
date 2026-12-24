@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from 'react';
 import {Database,FolderPlus,Layers3,Trash2,X,ChevronUp,ChevronDown} from 'lucide-react';
+import {CompositionOptions} from "./CompositionOptions";
 import {HillshadeOptions} from './HillshadeOptions';
 import {defaultHillshadeSettings} from '../hillshadeDomain';
 import {getJson} from '../api';
@@ -34,7 +35,7 @@ export function ProjectStructureEditor(p:Props){
   else {
    const source=draft.sources.find(s=>s.id===nodeSource);if(!source)return;
    const base=source.kind==='configured'?inputs?.configured.find(l=>l.id===source.layer_id):undefined;
-   node={kind:'layer',id:nodeId,title:nodeTitle.trim(),source_id:source.id,style:stripUnscopedAssets(normalizeStyle(base?.style)??defaultStyle()),visible:base?.visible??true,opacity:base?.opacity??1,min_zoom:base?.min_zoom??0,max_zoom:base?.max_zoom??22};
+   node={kind:'layer',id:nodeId,title:nodeTitle.trim(),source_id:source.id,style:stripUnscopedAssets(normalizeStyle(base?.style)??defaultStyle()),visible:base?.visible??true,opacity:base?.opacity??1,blend_mode:base?.blend_mode??"normal",min_zoom:base?.min_zoom??0,max_zoom:base?.max_zoom??22};
   }
   setDraft(d=>({...d,nodes:addNode(d.nodes,parent||null,node)}));setSelected(nodeId);setNodeId('');setNodeTitle('');setError('');
  }
@@ -86,11 +87,11 @@ export function ProjectStructureEditor(p:Props){
     <label className="field">Переместить в группу<select aria-label="Переместить узел" value={current.parent??''} onChange={e=>setDraft(d=>({...d,nodes:moveNode(d.nodes,current.node.id,e.target.value||null)}))}><option value="">Корень</option>{groups.filter(g=>g.node.id!==current.node.id&&!(current.node.kind==='group'&&flatNodes(current.node.children).some(n=>n.node.id===g.node.id))).map(g=><option key={g.node.id} value={g.node.id}>{g.node.title}</option>)}</select></label>
     <div className="field-grid"><button className="secondary" aria-label="Отрисовать узел выше" disabled={moveProjectSibling(draft.nodes,current.node.id,1)===draft.nodes} onClick={()=>setDraft(d=>({...d,nodes:moveProjectSibling(d.nodes,current.node.id,1)}))}><ChevronUp size={15}/> Выше</button><button className="secondary" aria-label="Отрисовать узел ниже" disabled={moveProjectSibling(draft.nodes,current.node.id,-1)===draft.nodes} onClick={()=>setDraft(d=>({...d,nodes:moveProjectSibling(d.nodes,current.node.id,-1)}))}><ChevronDown size={15}/> Ниже</button></div><p className="small muted">Порядок меняется среди соседних узлов. Группа перемещается целиком; слой остаётся в своей группе и сохраняет наследуемые фильтры.</p>
     {leaf&&<><div className="section-title">Масштабы видимости слоя</div>{zoomBounds?<><div className="field-grid"><label className="field">Минимальный масштаб слоя<select aria-label="Минимальный масштаб слоя" value={leaf.min_zoom} onChange={e=>setLayerZoom('min_zoom',Number(e.target.value))}>{zoomChoices(zoomBounds[0],Math.min(zoomBounds[1],leaf.max_zoom)).map(z=><option key={z} value={z}>z{z}</option>)}</select></label><label className="field">Максимальный масштаб слоя<select aria-label="Максимальный масштаб слоя" value={leaf.max_zoom} onChange={e=>setLayerZoom('max_zoom',Number(e.target.value))}>{zoomChoices(Math.max(zoomBounds[0],leaf.min_zoom),zoomBounds[1]).map(z=><option key={z} value={z}>z{z}</option>)}</select></label></div><p className="small muted">Слой виден от z{leaf.min_zoom} до z{leaf.max_zoom} включительно; допустимо источником z{zoomBounds[0]}–{zoomBounds[1]}. При меньшем z карта более обзорная. Применяется к XYZ, WMS и ZIP после активации.</p></>:<p className="small warning-text">Не удалось определить допустимые масштабы источника.</p>}</>}
+    {leaf&&<CompositionOptions value={leaf.blend_mode} opacity={leaf.opacity} disabled={busy} onChange={patch=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>n.kind==='layer'?{...n,...patch}:n)}))}/>}
     {leaf&&base?.kind==='hillshade'&&<>
      <HillshadeOptions value={leaf.hillshade??base.hillshade??defaultHillshadeSettings()} disabled={busy} onChange={hillshade=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>n.kind==='layer'?{...n,hillshade}:n)}))}/>
      {leaf.hillshade&&<button className="secondary wide" disabled={busy} onClick={()=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>{if(n.kind!=='layer')return n;const {hillshade:_,...rest}=n;return rest;})}))}>Восстановить настройки источника</button>}
-     <label className="field">Непрозрачность отмывки: {Math.round(leaf.opacity*100)}%<input type="range" min={0} max={1} step={.01} value={leaf.opacity} aria-label="Непрозрачность отмывки" onChange={e=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>n.kind==='layer'?{...n,opacity:e.target.valueAsNumber}:n)}))}/></label>
-     <p className="small muted">Поместите отмывку над цветным рельефом и настройте непрозрачность. Смешивание нормальное (source-over).</p>
+     <p className="small muted">Поместите отмывку над цветным рельефом и настройте композицию: например, мягкий свет или умножение.</p>
     </>}
     <div className="section-title">Типизированный фильтр</div>
     {!!current.node.filter&&<div><pre>{JSON.stringify(current.node.filter,null,2)}</pre><button className="text-button" onClick={()=>setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>{const {filter:_,...rest}=n;return rest as ProjectNode;})}))}>Снять фильтр</button></div>}

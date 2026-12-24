@@ -1,9 +1,10 @@
 import {mergeBasicStyle,normalizeStyle} from './domain';
+import {normalizeBlendMode} from './blendDomain';
 import type {Layer,Style} from './types';
 export const PROJECT_AI_BATCH=8,PROJECT_AI_MAX=128;
 export type ProjectProposal={layer_id:string;style:Style|null;visible:boolean|null;opacity:number|null};
 export type ProjectBatch={reply:string;proposals:ProjectProposal[];coverage:string[];snapshot:string;batch_count:number;preview_only:true;database_metadata:{layer_id:string;available:boolean}[]};
-export const layerFingerprint=(layers:Layer[])=>JSON.stringify(layers.map(l=>[l.id,l.kind,l.title,l.visible,l.opacity,l.style,l.override,l.min_zoom,l.max_zoom,l.hillshade]));
+export const layerFingerprint=(layers:Layer[])=>JSON.stringify(layers.map(l=>[l.id,l.kind,l.title,l.visible,l.opacity,normalizeBlendMode(l.blend_mode),l.style,l.override,l.min_zoom,l.max_zoom,l.hillshade]));
 export function validateProjectBatch(raw:ProjectBatch,ids:string[],snapshot:string|null,batchCount:number):ProjectBatch{
  if(raw?.preview_only!==true||typeof raw.reply!=='string'||!raw.reply.trim()||typeof raw.snapshot!=='string'||!/^[a-f0-9]{64}$/.test(raw.snapshot)||snapshot!==null&&raw.snapshot!==snapshot||raw.batch_count!==batchCount||!Array.isArray(raw.coverage)||raw.coverage.length!==ids.length||raw.coverage.some((id,i)=>id!==ids[i])||!Array.isArray(raw.proposals)||raw.proposals.length>ids.length||!Array.isArray(raw.database_metadata))throw Error('Неполный ответ проекта или изменение версии. Предложения не применены.');
  const seen=new Set<string>();const proposals=raw.proposals.map(p=>{if(!ids.includes(p.layer_id)||seen.has(p.layer_id)||p.visible!==null&&typeof p.visible!=='boolean'||p.opacity!==null&&(typeof p.opacity!=='number'||!Number.isFinite(p.opacity)||p.opacity<0||p.opacity>1))throw Error('Неверные параметры предложения');seen.add(p.layer_id);const style=p.style===null?null:normalizeStyle(p.style);if(p.style!==null&&(!style||typeof p.style.generalize!=='boolean'))throw Error('Неверный формат стиля');if(style===null&&p.visible===null&&p.opacity===null)throw Error('Пустое изменение');return {...p,style}});

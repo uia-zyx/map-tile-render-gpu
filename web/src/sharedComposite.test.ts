@@ -36,6 +36,15 @@ describe('shared composition',()=>{
   expect(compositeTileUrl(c,'cpu','/api/projects/monaco')).toBe('/api/projects/monaco/composite/{z}/{x}/{y}.png');
   expect(JSON.parse(compositeBody(c,'cpu')!)).toEqual({layers:[{id:'photo',opacity:.25},{id:'dem'},{id:'roads',style}],buffer:4,priorities:[0,1,2],renderer:'cpu'});
  });
+ it('draft layer blending is a single uncached server preview, not exported as saved state',()=>{
+  const base={...layer('shade'),kind:'hillshade',blend_mode:'overlay' as const,serverBlendMode:'multiply' as const};
+  expect(sharedSelection([base],{},4,32).config).toBeNull();
+  const c=sharedSelection([layer('photo'),base],{},4,32,128).config!;
+  expect(compositeIsDraft(c)).toBe(true);
+  expect(JSON.parse(compositeBody(c,'cpu')!)).toEqual({layers:[{id:'photo'},{id:'shade',blend_mode:'overlay'}],priorities:[0,1],buffer:4,renderer:'cpu'});
+  const saved=sharedSelection([{...base,serverBlendMode:'overlay'}],{},4,32,128).config!;
+  expect(compositeIsDraft(saved)).toBe(false);expect(compositeBody(saved,'cpu')).toBeUndefined();
+ });
  it('supports all 128 configured leaves; large saved maps still use a cacheable POST',()=>{
   const many=Array.from({length:128},(_,i)=>layer(String(i)));
   const c=sharedSelection(many,{},4,32,128).config!;

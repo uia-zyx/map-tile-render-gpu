@@ -1,4 +1,5 @@
 pub mod aggregation;
+pub mod blend;
 pub mod declutter;
 pub mod generalization;
 pub mod geometry;

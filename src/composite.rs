@@ -94,6 +94,7 @@ pub(super) struct CompositePreview {
 struct PreviewLayer {
     id: String,
     opacity: Option<f32>,
+    blend_mode: Option<BlendMode>,
     style: Option<Style>,
 }
 fn indices(s: &Shared, ids: &[String]) -> ApiResult<Vec<usize>> {
@@ -166,6 +167,7 @@ struct Prepared {
     id: String,
     priority: i32,
     opacity: f32,
+    blend_mode: BlendMode,
     style: Style,
     features: CollectedFeatures,
     marker: Option<(MarkerLayout, Arc<Asset>)>,
@@ -378,6 +380,7 @@ async fn shared_tile_preview(
                 .and_then(|v| v.style.clone())
                 .unwrap_or_else(|| layer.cfg.style.clone());
             let opacity = draft.and_then(|v| v.opacity).unwrap_or(layer.cfg.opacity);
+            let blend_mode = draft.and_then(|v| v.blend_mode).unwrap_or(layer.cfg.blend_mode);
             let scene = if matches!(layer.cfg.kind, Kind::Raster | Kind::Hillshade) {
                 None
             } else if let Some(local) = &layer.scene {
@@ -391,12 +394,12 @@ async fn shared_tile_preview(
                 .join()
                 .await?
             };
-            Ok::<_, ApiError>((idx, priority, scene, style, opacity))
+            Ok::<_, ApiError>((idx, priority, scene, style, opacity, blend_mode))
         })
         .buffered(2);
     futures_util::pin_mut!(pending);
     while let Some(prepared_source) = pending.next().await {
-        let (idx, priority, scene, style, opacity) = prepared_source?;
+        let (idx, priority, scene, style, opacity, blend_mode) = prepared_source?;
         let cfg = &s.layers[idx].cfg;
         let raster_bytes = if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) {
             append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
@@ -467,12 +470,13 @@ async fn shared_tile_preview(
                     id: cfg.id.clone(),
                     priority,
                     opacity,
+                    blend_mode,
                     style,
                     features,
                     marker,
                 });
             }
-            if opacity == 1. && RoadNetworkMesh::can_group(&scene, &base) {
+            if opacity == 1. && blend_mode.is_normal() && RoadNetworkMesh::can_group(&scene, &base) {
                 let permit = s
                     .permits
                     .clone()
@@ -491,7 +495,7 @@ async fn shared_tile_preview(
                 None
             } else {
                 append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
-                if opacity == 1. && base.pattern.is_none() {
+                if opacity == 1. && blend_mode.is_normal() && base.pattern.is_none() {
                     let permit = s
                         .permits
                         .clone()
@@ -512,7 +516,7 @@ async fn shared_tile_preview(
                     let layer =
                         isolated_vector(s, scene, tile, base, gpu, mask_id, &atlas.coverage)
                             .await?;
-                    shared_overlay::composite_rgba(&mut rgba, &layer, opacity);
+                    blend_mode.rgba(&mut rgba, &layer, opacity);
                 }
                 None
             }
@@ -526,7 +530,7 @@ async fn shared_tile_preview(
         if layer.dimensions() != (SIZE, SIZE) {
             return Err(bad("source tile has wrong dimensions"));
         }
-        shared_overlay::composite_rgba(&mut rgba, layer.as_raw(), opacity);
+        blend_mode.rgba(&mut rgba, layer.as_raw(), opacity);
     }
     append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
     flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
@@ -549,6 +553,7 @@ async fn shared_tile_preview(
                 id: &p.id,
                 priority: p.priority,
                 opacity: p.opacity,
+                blend_mode: p.blend_mode,
                 style: &p.style,
                 marker: p
                     .marker
@@ -587,7 +592,7 @@ pub(super) async fn composite_xyz(
 }
 
 /// Draft preview never persists or mutates a project. Only configured layer
-/// IDs, vector styles, layer opacity and collision priority are accepted.
+/// IDs, vector styles, layer opacity, blend mode and collision priority are accepted.
 pub(super) async fn composite_preview(
     State(s): State<Shared>,
     AxPath((z, x, y)): AxPath<(u8, u32, String)>,
@@ -629,7 +634,7 @@ pub(super) async fn composite_preview(
             }
             style.validate().map_err(bad)?;
         }
-        if layer.style.is_some() || layer.opacity.is_some() {
+        if layer.style.is_some() || layer.opacity.is_some() || layer.blend_mode.is_some() {
             overrides.insert(idx, layer);
         }
     }

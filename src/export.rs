@@ -554,7 +554,8 @@ async fn run_export(app: Shared, plan: Plan, tx: Sender<Bytes>) {
                 "title": cfg.title.chars().take(200).collect::<String>(),
                 "style": if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) { None }
                     else { Some(l.style.clone().unwrap_or_else(|| cfg.style.clone())) },
-                "opacity": l.opacity.unwrap_or(cfg.opacity)
+                "opacity": l.opacity.unwrap_or(cfg.opacity),
+                "blend_mode": cfg.blend_mode
             })
         })
         .collect();
@@ -580,6 +581,7 @@ async fn run_export(app: Shared, plan: Plan, tx: Sender<Bytes>) {
         "failure_details_truncated": failed as usize > MAX_FAILURE_DETAILS,
         "tile_path": if plan.shared.is_some() { "composite/{z}/{x}/{y}.png" } else { "{layer}/{z}/{x}/{y}.png" },
         "layer_opacity": if plan.shared.is_some() { "composited configured opacity" } else { "metadata only; archive contains individual uncomposited PNG tiles" },
+        "layer_blend_mode": if plan.shared.is_some() { "composited configured blend mode" } else { "metadata only; independent PNGs have no backdrop" },
         "shared_declutter": plan.shared.as_ref().map(|v| json!({"buffer":v.buffer,"priorities":v.priorities}))
     });
     if plan.shared.is_none() {

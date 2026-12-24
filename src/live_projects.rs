@@ -94,6 +94,7 @@ fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
                     filter: None,
                     visible: c.visible,
                     opacity: c.opacity,
+                    blend_mode: c.blend_mode,
                     min_zoom: c.min_zoom,
                     max_zoom: c.max_zoom,
                 }
@@ -190,6 +191,7 @@ fn build(
                     filter,
                     visible,
                     opacity,
+                    blend_mode,
                     min_zoom,
                     max_zoom,
                 } => {
@@ -286,6 +288,7 @@ fn build(
                             geometry_column,
                             visible: *visible,
                             opacity: *opacity,
+                            blend_mode: *blend_mode,
                             min_zoom: *min_zoom,
                             max_zoom: *max_zoom,
                             style: style.clone(),

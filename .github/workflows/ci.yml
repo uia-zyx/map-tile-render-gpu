@@ -85,6 +85,7 @@ jobs:
           /usr/bin/python3 tests/project_cache_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/shared_composite_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/composite_preview_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/layer_blend_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/road_network_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/spatial_mask_http_smoke.py target/debug/map-tile-render-gpu
           PATTERN_SKIP_UI=1 /usr/bin/python3 tests/pattern_smoke.py

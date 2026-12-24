@@ -8,7 +8,7 @@ export function mergeProjectLayers(draft:ProjectDraft,layers:Layer[]):ProjectDra
   const mapped=nodes.map(node=>{
    if(node.kind==='group')return {...node,children:update(node.children)};
    const l=byId.get(node.id)?.l;if(!l)return node;
-   return {...node,style:l.override??l.style??node.style,visible:l.visible,opacity:l.opacity};
+   return {...node,style:l.override??l.style??node.style,visible:l.visible,opacity:l.opacity,...(l.blend_mode===undefined?{}:{blend_mode:l.blend_mode})};
   });
   const ordered=mapped.filter(n=>rank(n)<Number.MAX_SAFE_INTEGER).sort((a,b)=>rank(a)-rank(b));let index=0;
   return mapped.map(n=>rank(n)<Number.MAX_SAFE_INTEGER?ordered[index++]:n);

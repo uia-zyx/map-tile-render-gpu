@@ -24,10 +24,7 @@ use axum::{
 };
 use lru::LruCache;
 use map_tile_render_gpu::{
-    catalog::{self, Catalog, CatalogConfig, LeafBinding},
-    sources,
-};
-use map_tile_render_gpu::{
+    blend::BlendMode,
     geometry::{Scene, Style},
     gpu::{cpu, cpu_masked, png, Gpu},
     hillshade::HillshadeSettings,
@@ -35,6 +32,10 @@ use map_tile_render_gpu::{
     marker::MarkerLayout,
     pattern::{self, PatternStore},
     tile::{Tile, MAX_ZOOM, SIZE},
+};
+use map_tile_render_gpu::{
+    catalog::{self, Catalog, CatalogConfig, LeafBinding},
+    sources,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -72,6 +73,8 @@ struct LayerConfig {
     visible: bool,
     #[serde(default = "one")]
     opacity: f32,
+    #[serde(default)]
+    blend_mode: BlendMode,
     #[serde(default)]
     min_zoom: u8,
     #[serde(default = "max_zoom")]
@@ -612,13 +615,13 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"layer_blend":true,"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
     Json(s.layers.iter().map(|l|{
         let c=&l.cfg;
-        let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom});
+        let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"blend_mode":c.blend_mode,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom});
         if matches!(c.kind,Kind::Hillshade){val["hillshade"]=serde_json::to_value(c.hillshade.clone().unwrap_or_default()).unwrap();}
         if !matches!(c.kind,Kind::Raster|Kind::Hillshade){val["style"]=serde_json::to_value(&c.style).unwrap();}
         if let Some(scene)=&l.scene {

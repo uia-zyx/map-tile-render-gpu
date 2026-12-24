@@ -1,6 +1,7 @@
-import type {Layer,Renderer,Style} from './types';
+import {normalizeBlendMode} from "./blendDomain";
+import type {BlendMode,Layer,Renderer,Style} from './types';
 import {tileUrl} from './domain';
-export type PreviewLayer={id:string;opacity?:number;style?:Style};
+export type PreviewLayer={id:string;opacity?:number;blend_mode?:BlendMode;style?:Style};
 export type SharedComposite={layers:string[];priorities:number[];buffer:number;preview?:PreviewLayer[]};
 export const MAX_SHARED_LAYERS=32,LEGACY_SHARED_LAYERS=8,MAX_COMPOSITE_LAYERS=128;
 export const sharedLayerLimit=(advertised?:number)=>Number.isInteger(advertised)&&advertised!>0?Math.min(advertised!,MAX_SHARED_LAYERS):LEGACY_SHARED_LAYERS;
@@ -13,19 +14,20 @@ export function sharedSelection(layers:Layer[],priority:Record<string,number>,bu
  const active=layers.filter(l=>l.visible&&l.opacity>0);
  const max=Number.isInteger(previewLimit)&&previewLimit!>0?Math.min(previewLimit!,MAX_COMPOSITE_LAYERS):sharedLayerLimit(advertised);
  if(!active.length||active.length>max)return {config:null,reason:`Включите от 1 до ${max} слоёв; остальные отключите.`};
- const dirty=active.some(l=>l.override!=null||l.serverOpacity===undefined||l.opacity!==l.serverOpacity);
- if(dirty&&!previewLimit)return {config:null,reason:'Сохраните стили и прозрачность в проекте или отмените несохранённые изменения.'};
+ const changedBlend=(l:Layer)=>normalizeBlendMode(l.blend_mode)!==normalizeBlendMode(l.serverBlendMode);
+ const dirty=active.some(l=>l.override!=null||l.serverOpacity===undefined||l.opacity!==l.serverOpacity||changedBlend(l));
+ if(dirty&&!previewLimit)return {config:null,reason:'Сохраните стили, прозрачность и смешивание в проекте или отмените несохранённые изменения.'};
  const values=active.map((l,i)=>Object.prototype.hasOwnProperty.call(priority,l.id)?priority[l.id]:i);
  if(!Number.isFinite(buffer)||buffer<0||buffer>32||values.some(v=>!Number.isInteger(v)||v< -1000||v>1000))return {config:null,reason:'Отступ 0–32 px, приоритеты –1000…1000.'};
  const config:SharedComposite={layers:active.map(l=>l.id),priorities:values,buffer};
  // Short saved requests retain GET and the same cache entry. Large maps and
  // drafts use bounded JSON. No style is persisted by the preview endpoint.
  if(dirty||active.length>sharedLayerLimit(advertised)){
-  config.preview=active.map(l=>({id:l.id,...(l.serverOpacity!==l.opacity?{opacity:l.opacity}:{}),...(l.override?{style:l.override}:{})}));
+  config.preview=active.map(l=>({id:l.id,...(l.serverOpacity!==l.opacity?{opacity:l.opacity}:{}),...(l.override?{style:l.override}:{}),...(changedBlend(l)?{blend_mode:normalizeBlendMode(l.blend_mode)}:{})}));
  }
  return {config,reason:''};
 }
-export function compositeIsDraft(c:SharedComposite|null|undefined){return c?.preview?.some(l=>l.style!==undefined||l.opacity!==undefined)??false;}
+export function compositeIsDraft(c:SharedComposite|null|undefined){return c?.preview?.some(l=>l.style!==undefined||l.opacity!==undefined||l.blend_mode!==undefined)??false;}
 export function compositeBody(c:SharedComposite,renderer:Renderer):string|undefined{
  if(!c.preview)return undefined;
  return JSON.stringify({layers:c.preview,priorities:c.priorities,buffer:c.buffer,...(renderer!=='auto'?{renderer}:{})});
@@ -51,6 +53,6 @@ export function applyWmsShared(q:URLSearchParams,c:SharedComposite){
 export function roadNetworkGroups(layers:Layer[]):(Layer|{id:string;group:SharedComposite})[]{
  const active=layers.filter(l=>l.visible&&l.opacity>0),out:(Layer|{id:string;group:SharedComposite})[]=[];
  let run:Layer[]=[];const flush=()=>{if(run.length>1){out.push({id:'@roads:'+run.map(l=>l.id).join(','),group:{layers:run.map(l=>l.id),priorities:run.map((_,i)=>i),buffer:4}})}else out.push(...run);run=[];};
- for(const l of active){if(l.style?.road_attributes&&!l.override&&l.opacity===1&&l.serverOpacity===1&&!['raster','hillshade'].includes(l.kind)){run.push(l);if(run.length===MAX_SHARED_LAYERS)flush();}else{flush();out.push(l);}}
+ for(const l of active){if(l.style?.road_attributes&&!l.override&&l.opacity===1&&l.serverOpacity===1&&normalizeBlendMode(l.blend_mode)==='normal'&&normalizeBlendMode(l.serverBlendMode)==='normal'&&!['raster','hillshade'].includes(l.kind)){run.push(l);if(run.length===MAX_SHARED_LAYERS)flush();}else{flush();out.push(l);}}
  flush();return out;
 }

@@ -1,6 +1,6 @@
 //! Opt-in server-owned project drafts and style templates. No execution/reload,
 //! file download, upload, SQL, connection strings or arbitrary filesystem access.
-use crate::{catalog::FilterExpr, geometry::Style, hillshade::HillshadeSettings};
+use crate::{blend::BlendMode, catalog::FilterExpr, geometry::Style, hillshade::HillshadeSettings};
 use anyhow::{anyhow, ensure, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path as AxPath, State},
@@ -159,6 +159,8 @@ pub enum ProjectNode {
         visible: bool,
         #[serde(default = "one")]
         opacity: f32,
+        #[serde(default, skip_serializing_if = "BlendMode::is_normal")]
+        blend_mode: BlendMode,
         #[serde(default)]
         min_zoom: u8,
         #[serde(default = "max_zoom")]
