@@ -16,6 +16,21 @@ export function availableFonts(raw:unknown):FontFace[]{
 
 export const defaultBuildingAggregation:BuildingAggregation={min_zoom:0,max_zoom:13,cell_px:1,gap_px:2,max_footprint_px:8,barrier_width_px:1.5,reference_latitude:0};
 export const nominalScale=(zoom:number,latitude:number)=>WORLD/(256*2**zoom)*Math.cos(latitude*Math.PI/180)/.00028;
+/** Matches geometry.rs::Style::aggregate, plus the studio layer's visibility gate.
+ * This reports rule eligibility, never claims particular features were grouped. */
+export function buildingAggregationState(style:Style,zoom:number,layer:Pick<Layer,'min_zoom'|'max_zoom'|'visible'|'opacity'>){
+ const a=style.building_aggregation;
+ if(!a)return 'none';
+ if(!layer.visible||layer.opacity<=0)return 'hidden';
+ if(zoom<layer.min_zoom||zoom>layer.max_zoom)return 'layer-zoom';
+ if(!style.generalize)return 'generalize-off';
+ if(style.fill[3]<=0)return 'transparent-fill';
+ if(style.pattern||style.hatch||style.casing||style.dash)return 'complex-style';
+ if(zoom<a.min_zoom||zoom>a.max_zoom)return 'rule-zoom';
+ if(a.min_scale_denominator!=null&&nominalScale(zoom,a.reference_latitude)<a.min_scale_denominator)return 'denominator';
+ return 'eligible';
+}
+export function buildingClosingGap(a:Pick<BuildingAggregation,'cell_px'|'gap_px'>):number{return 2*a.cell_px*Math.floor(a.gap_px/(2*a.cell_px));}
 export const defaultPointDeclutter:PointDeclutter={buffer_px:4,min_zoom:0,max_zoom:22};
 export const defaultGeneralization:Generalization={max_zoom:13,line_tolerance_px:.5,min_polygon_bbox_px2:0,min_line_extent_px:0,point_cell_px:0,polygon_tolerance_px:0,aggregate_buildings:true};
 export const pointAssetPixels=(p:{size:number;unit:'px'|'mm';dpi:number})=>p.unit==='mm'?p.size*p.dpi/25.4:p.size;

@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan,wmsFailureMessage,pointAssetPreviewLayout,pointAssetSizeForPixels,clampPointAssetSize,pointAssetPixels,validLabelFields} from './domain';
+import {availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan,wmsFailureMessage,pointAssetPreviewLayout,pointAssetSizeForPixels,clampPointAssetSize,pointAssetPixels,validLabelFields,buildingAggregationState,buildingClosingGap} from './domain';
 const style={fill:[.1,.2,.3,.4],stroke:[0,0,0,1],point:[1,0,0,1],width:1,radius:3,generalize:true};
 describe('cartographic client invariants',()=>{
  it('supports full Monaco WMS and estimates bounded server source zoom',()=>{
@@ -94,6 +94,25 @@ describe('cartographic client invariants',()=>{
   expect(normalizeStyle({...style,generalization:{max_zoom:23}})?.generalization).toBeUndefined();
   expect(normalizeStyle({...style,generalization:{foo:3}})?.generalization).toBeUndefined();
   expect(mergeBasicStyle(base,normalizeStyle(style)!).generalization).toEqual(base.generalization);
+ });
+ it('reports explicit contour eligibility and quantized closing without mutating legacy settings',()=>{
+  const base=normalizeStyle({...style,generalization:{...defaultGeneralization,max_zoom:13,aggregate_buildings:true},building_aggregation:{...defaultBuildingAggregation,min_zoom:11,max_zoom:13,cell_px:1,gap_px:1,min_scale_denominator:95000,reference_latitude:43.7384}})!;
+  const layer={min_zoom:11,max_zoom:22,visible:true,opacity:1};
+  const before=JSON.stringify(base);
+  expect(buildingAggregationState(base,12,layer)).toBe('eligible');
+  expect(buildingAggregationState(base,13,layer)).toBe('denominator');
+  expect(buildingAggregationState(base,14,layer)).toBe('rule-zoom');
+  expect(buildingAggregationState(base,10,layer)).toBe('layer-zoom');
+  expect(buildingAggregationState(base,12,{...layer,visible:false})).toBe('hidden');
+  expect(buildingAggregationState(base,12,{...layer,opacity:0})).toBe('hidden');
+  expect(buildingAggregationState({...base,generalize:false},12,layer)).toBe('generalize-off');
+  expect(buildingAggregationState({...base,fill:[0,0,0,0]},12,layer)).toBe('transparent-fill');
+  expect(buildingAggregationState({...base,dash:[2,2]},12,layer)).toBe('complex-style');
+  expect(buildingAggregationState({...base,building_aggregation:null},12,layer)).toBe('none');
+  expect(buildingAggregationState({...base,generalization:{...defaultGeneralization,max_zoom:0,aggregate_buildings:false}},12,layer)).toBe('eligible');
+  for(const cell_px of [.5,1,2])for(let i=0;i<=8;i++){const gap_px=i*.5;const effective=buildingClosingGap({cell_px,gap_px});expect(effective).toBeLessThanOrEqual(gap_px);expect(gap_px-effective).toBeLessThan(2*cell_px);expect(Number.isInteger(effective/(2*cell_px))).toBe(true)}
+  expect(buildingClosingGap({cell_px:1,gap_px:1})).toBe(0);
+  expect(JSON.stringify(base)).toBe(before);
  });
  it('retains validated immutable fill patterns and rejects unsafe identifiers',()=>{
   const pattern={asset_id:'a'.repeat(64),size:18,gap:5,angle:37,opacity:.8};
