@@ -1,7 +1,7 @@
 import {describe,it,expect} from 'vitest';
-import {mergeProjectLayers,projectTree,projectMetadataRef} from './projectDomain';
+import {mergeProjectLayers,projectTree,projectMetadataRef,moveProjectLayer,moveProjectSibling,projectOrder} from './projectDomain';
 import {normalizeStyle,tileUrl} from './domain';
-import type {ProjectDraft,Layer} from './types';
+import type {ProjectDraft,Layer,ProjectNode} from './types';
 describe('project isolated UI',()=>{
  const style=normalizeStyle({})!;
  it('preserves filters/source aliases while saving active styles and group ordering',()=>{
@@ -25,6 +25,28 @@ describe('project isolated UI',()=>{
   expect(projectMetadataRef(null,base)).toBeNull();
   expect(projectMetadataRef({...d,sources:[{id:'alias',kind:'asset',path:'data/local.geojson'}]},base)).toBeNull();
   expect(projectMetadataRef({...d,sources:[{id:'alias',kind:'configured',layer_id:'operator'}]},base)?.configured).toBe(true);
+ });
+
+ it('keeps paint-order edits among sibling subtrees without reparenting or moving empty nodes',()=>{
+  const s={fill:[0,0,0,1],stroke:[0,0,0,0],point:[0,0,0,0],width:0,radius:0,generalize:false} as NonNullable<Layer['style']>;
+  const f={op:'eq',column:'id',value:'group'};
+  const leaf=(id:string,visible=true):ProjectNode=>({kind:'layer',id,title:id,source_id:'src',style:s,visible,opacity:1,min_zoom:0,max_zoom:22});
+  const a1=leaf('a1'),a2=leaf('a2'),b1=leaf('b1'),hidden=leaf('hidden',false);
+  const a:ProjectNode={kind:'group',id:'a',title:'A',filter:f,children:[a1,a2]},empty:ProjectNode={kind:'group',id:'empty',title:'Empty',children:[]},b:ProjectNode={kind:'group',id:'b',title:'B',children:[b1,hidden]};
+  const draft:ProjectDraft={title:'p',sources:[{id:'src',kind:'configured',layer_id:'base'}],nodes:[a,empty,b]};
+  const layers=['a1','a2','b1','hidden'].map(id=>({id,title:id,kind:'geojson',style:s,override:null,visible:id!=='hidden',opacity:1,min_zoom:0,max_zoom:22} as Layer));
+  expect(moveProjectLayer(draft,layers,'a2',1)).toBe(layers);
+  const reordered=moveProjectLayer(draft,layers,'a2',-1);expect(reordered.map(l=>l.id)).toEqual(['a2','a1','b1','hidden']);
+  const merged=mergeProjectLayers(draft,reordered);expect(merged.nodes.map(n=>n.id)).toEqual(['a','empty','b']);expect(merged.nodes[0]).toMatchObject({filter:f,children:[{id:'a2'},{id:'a1'}]});
+  expect(projectOrder(merged.nodes)).toEqual(['a2','a1','b1','hidden']);expect(merged.nodes[2]).toMatchObject({children:[{id:'b1'},{id:'hidden',visible:false}]});
+  expect(moveProjectSibling(merged.nodes,'a2',-1)).toBe(merged.nodes);
+  const movedGroup=moveProjectSibling(moveProjectSibling(merged.nodes,'a',1),'a',1);
+  expect(movedGroup.map(n=>n.id)).toEqual(['empty','b','a']);expect(projectOrder(movedGroup)).toEqual(['b1','hidden','a2','a1']);
+  expect(moveProjectSibling(movedGroup,'a',1)).toBe(movedGroup);
+  expect(movedGroup[2]).toMatchObject({filter:f,children:[{id:'a2'},{id:'a1'}]});
+  const mixed:ProjectDraft={...draft,nodes:[leaf('root'),empty,a]};
+  const mixedLayers=[{...layers[0],id:'root'},...layers.slice(0,2)];
+  const mixedMoved=moveProjectLayer(mixed,mixedLayers,'root',1);expect(mixedMoved.map(l=>l.id)).toEqual(['a1','a2','root']);expect(mergeProjectLayers(mixed,mixedMoved).nodes.map(n=>n.id)).toEqual(['a','empty','root']);
  });
 
 });

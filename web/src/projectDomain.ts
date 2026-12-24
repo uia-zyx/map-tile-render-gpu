@@ -1,15 +1,45 @@
 import type {ProjectDraft,ProjectNode,Layer,CatalogNode} from './types';
-/** Preserve source aliases and inherited filters. Reorder within the existing
- * hierarchy, with groups ordered by their first visible member in the studio. */
+/** Preserve source aliases, inherited filters and the positions of empty nodes.
+ * Only nodes represented in the current paint stack are sorted within siblings. */
 export function mergeProjectLayers(draft:ProjectDraft,layers:Layer[]):ProjectDraft {
  const byId=new Map(layers.map((l,i)=>[l.id,{l,i}]));
  const rank=(node:ProjectNode):number=>node.kind==='layer'?(byId.get(node.id)?.i??Number.MAX_SAFE_INTEGER):Math.min(...node.children.map(rank),Number.MAX_SAFE_INTEGER);
- const update=(nodes:ProjectNode[]):ProjectNode[]=>nodes.map(node=>{
-  if(node.kind==='group')return {...node,children:update(node.children)};
-  const l=byId.get(node.id)?.l;if(!l)return node;
-  return {...node,style:l.override??l.style??node.style,visible:l.visible,opacity:l.opacity};
- }).sort((a,b)=>rank(a)-rank(b));
+ const update=(nodes:ProjectNode[]):ProjectNode[]=>{
+  const mapped=nodes.map(node=>{
+   if(node.kind==='group')return {...node,children:update(node.children)};
+   const l=byId.get(node.id)?.l;if(!l)return node;
+   return {...node,style:l.override??l.style??node.style,visible:l.visible,opacity:l.opacity};
+  });
+  const ordered=mapped.filter(n=>rank(n)<Number.MAX_SAFE_INTEGER).sort((a,b)=>rank(a)-rank(b));let index=0;
+  return mapped.map(n=>rank(n)<Number.MAX_SAFE_INTEGER?ordered[index++]:n);
+ };
  return {...draft,nodes:update(draft.nodes)};
+}
+/** Reorder a node with another direct sibling, never silently reparent it.
+ * In the paint stack empty groups have no layer to move across; the structure
+ * editor can move them explicitly. */
+export function moveProjectSibling(nodes:ProjectNode[],id:string,delta:number,skipEmpty=false):ProjectNode[]{
+ if(delta!==-1&&delta!==1)return nodes;
+ const i=nodes.findIndex(n=>n.id===id);
+ if(i>=0){
+  let j=i+delta;
+  while(skipEmpty&&j>=0&&j<nodes.length&&nodes[j].kind==='group'&&!projectOrder([nodes[j]]).length)j+=delta;
+  if(j<0||j>=nodes.length)return nodes;
+  const next=[...nodes];[next[i],next[j]]=[next[j],next[i]];return next;
+ }
+ for(let k=0;k<nodes.length;k++){
+  const n=nodes[k];if(n.kind!=='group')continue;
+  const children=moveProjectSibling(n.children,id,delta,skipEmpty);
+  if(children!==n.children){const next=[...nodes];next[k]={...n,children};return next;}
+ }
+ return nodes;
+}
+export function moveProjectLayer(draft:ProjectDraft,layers:Layer[],id:string,delta:number):Layer[]{
+ const tree=mergeProjectLayers(draft,layers).nodes;
+ const moved=moveProjectSibling(tree,id,delta,true);
+ if(moved===tree)return layers;
+ const order=new Map(projectOrder(moved).map((layerId,index)=>[layerId,index]));
+ return [...layers].sort((a,b)=>(order.get(a.id)??Number.MAX_SAFE_INTEGER)-(order.get(b.id)??Number.MAX_SAFE_INTEGER));
 }
 export function projectTree(nodes:ProjectNode[]):CatalogNode[]{
  return nodes.map(n=>n.kind==='group'?{kind:'group',id:n.id,title:n.title,filter:n.filter,children:projectTree(n.children)}:{kind:'layer',layer_id:n.id,filter:n.filter});

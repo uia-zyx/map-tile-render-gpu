@@ -139,7 +139,7 @@ project on cache miss or server restart. The local operator should restart
 to pick up any changes made directly to an active project's files.
 
 The React picker creates/opens a project (also `/?project=slug`) and saves
-current map view, styles, visibility, opacity and layer order within the existing hierarchy.
+current map view, styles, visibility, opacity and layer order within the existing hierarchy. The layer arrows reorder among siblings only: a layer cannot silently cross its parent group boundary. A neighboring subtree moves as a whole; empty groups retain their position in paint-order edits. Use the structure editor’s explicit ↑/↓ controls to move any group or layer among its siblings, including empty groups, and the separate parent selector to reparent intentionally. Hidden layers and all inherited filters are preserved. The visible tree and paint stack use the same order before saving.
 The native structure modal can add operator-configured aliases, catalog tables or already installed local GeoJSON assets, create groups/layers, move nodes without cycles and edit one typed comparison per layer/group using actual table metadata. The complete filter tree remains available via the typed document API; complex existing expressions are retained unless explicitly replaced. Group filters require one compatible catalog table in all children; local GeoJSON filters and uploads remain unsupported.
 
 `GET /api/projects/{slug}/available-sources` lists operator-approved aliases and catalog tables for the picker; `GET /api/projects/{slug}/catalog/{source}/{table}` reuses bounded, read-only table metadata with no actual row values.

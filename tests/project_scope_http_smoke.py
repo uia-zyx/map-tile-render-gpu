@@ -57,6 +57,13 @@ with tempfile.TemporaryDirectory() as d:
         h,b=ok(base,f"/api/projects/{slug}/tiles/same/0/0/0.png?renderer=cpu")
         assert h.get("Cache-Control")=="no-store"
         return center(b)
+    def ordered_png(base):
+        prefix="/api/projects/order"
+        layers=[l["id"] for l in json.loads(ok(base,prefix+"/layers")[1]) if l["visible"]]
+        query=urllib.parse.urlencode(dict(SERVICE="WMS",VERSION="1.1.1",REQUEST="GetMap",SRS="EPSG:3857",
+            BBOX="-100000,-100000,100000,100000",WIDTH=64,HEIGHT=64,LAYERS=",".join(layers),STYLES="",FORMAT="image/png",TRANSPARENT="TRUE",renderer="cpu"))
+        _,raw=ok(base,prefix+"/wms?"+query)
+        return Image.open(io.BytesIO(raw)).convert("RGBA")
     with renderer(root) as b:
         for slug,color in [("alpha",[1,0,0,1]),("beta",[0,0,1,1])]:
             _,raw=ok(b,"/api/projects/"+slug,"POST",{"title":slug})
@@ -127,10 +134,26 @@ with tempfile.TemporaryDirectory() as d:
         draft["nodes"][0].update(min_zoom=2,max_zoom=1)
         assert call(b,"/api/projects/alpha","PUT",draft)[0]==400
         assert json.loads(ok(b,"/api/projects/alpha")[1])["active"]["nodes"][0]["min_zoom"]==1
+        prefix="/api/projects/order"
+        ok(b,prefix,"POST",{"title":"Order","clone_configured":False})
+        def leaf(id,color,visible=True):
+            return {"kind":"layer","id":id,"title":id,"source_id":"src","visible":visible,"style":{"fill":color}}
+        group_a={"kind":"group","id":"a","title":"A","children":[leaf("red",[1,0,0,1]),leaf("green",[0,1,0,1])]}
+        group_b={"kind":"group","id":"b","title":"B","children":[leaf("blue",[0,0,1,1]),leaf("hidden",[1,1,0,1],False)]}
+        empty={"kind":"group","id":"empty","title":"Empty","children":[]}
+        draft={"title":"Order","sources":[{"kind":"configured","id":"src","layer_id":"same"}],"nodes":[group_a,empty,group_b]}
+        ok(b,prefix,"PUT",draft);assert ordered_png(b).getpixel((32,32))==(0,0,255,255)
+        draft["nodes"]=[empty,group_b,group_a];ok(b,prefix,"PUT",draft)
+        assert [l["id"] for l in json.loads(ok(b,prefix+"/layers")[1])]==["blue","hidden","red","green"]
+        rendered=ordered_png(b);assert rendered.getpixel((32,32))==(0,255,0,255)
+        expected_ordered_rgba=rendered.tobytes()
     with renderer(root) as b:
-        assert set(p["id"] for p in json.loads(ok(b,"/api/projects")[1])["projects"])=={"alpha","beta"}
+        assert set(p["id"] for p in json.loads(ok(b,"/api/projects")[1])["projects"])=={"alpha","beta","order"}
         assert tile(b,"alpha")== (0,0,0,0) and tile(b,"beta")==(0,0,255,255)
         assert json.loads(ok(b,"/api/projects/alpha")[1])["active"]["nodes"][0]["max_zoom"]==2
         _,png=ok(b,"/api/projects/alpha/tiles/same/1/1/1.png?renderer=cpu")
         assert Image.open(io.BytesIO(png)).convert("RGBA").getchannel("A").getbbox()
-print("Actual standalone HTTP: scoped XYZ/WMS/ZIP colors, manifest, no-store, aliases, legacy, inclusive zoom gates and process restart verified")
+        saved=json.loads(ok(b,"/api/projects/order")[1])["active"]
+        assert [n["id"] for n in saved["nodes"]]==["empty","b","a"] and not saved["nodes"][1]["children"][1]["visible"]
+        assert ordered_png(b).tobytes()==expected_ordered_rgba
+print("Actual standalone HTTP: scoped XYZ/WMS/ZIP colors, manifest, no-store, aliases, legacy, inclusive zoom gates, sibling group order and process restart verified")

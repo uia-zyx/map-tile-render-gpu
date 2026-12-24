@@ -2,7 +2,7 @@ import {useMemo,useState} from 'react';
 import {Database,Layers3,ChevronDown,ChevronUp,RefreshCw,Search,Image,Square,MapPin,FolderOpen} from 'lucide-react';
 import type {Catalog, CatalogNode,Layer} from '../types';
 import {hex,kindLabel} from '../domain';
-type TreeProps={projectNodes?:CatalogNode[];layers:Layer[];catalog:Catalog|null;selected:string|null;onSelect:(id:string)=>void;onPatch:(id:string,p:Partial<Layer>)=>void;onOrder:(id:string,delta:number)=>void;onRefresh:()=>void;onToggleMany:(ids:string[],visible:boolean)=>void;loading:boolean;error?:string;zoom:number};
+type TreeProps={projectNodes?:CatalogNode[];layers:Layer[];catalog:Catalog|null;selected:string|null;onSelect:(id:string)=>void;onPatch:(id:string,p:Partial<Layer>)=>void;onOrder:(id:string,delta:number)=>void;canOrder?:(id:string,delta:number)=>boolean;onRefresh:()=>void;onToggleMany:(ids:string[],visible:boolean)=>void;loading:boolean;error?:string;zoom:number};
 function ids(nodes:CatalogNode[]):string[]{return nodes.flatMap(n=>n.kind==='layer'?[n.layer_id]:ids(n.children))}
 export function LayerTree(p:TreeProps){
  const [query,setQuery]=useState('');
@@ -17,7 +17,7 @@ export function LayerTree(p:TreeProps){
    <div className="layer-main"><input type="checkbox" checked={visible} aria-label={'Видимость: '+l.title} onChange={e=>p.onPatch(id,{visible:e.target.checked})}/>
     <button className="layer-name" onClick={()=>p.onSelect(id)} title={l.id}><span className="layer-symbol" style={style?{background:hex(style.fill[3]>.05?style.fill:style.stroke[3]>.05?style.stroke:style.point),borderColor:hex(style.stroke)}:{}}>{!style?<Image size={13}/>:l.geometry_type?.toLowerCase().includes('point')?<MapPin size={12}/>:<Square size={13}/>}</span><span><strong>{l.title}</strong><small>{l.id}{l.feature_count!==undefined?' · '+l.feature_count.toLocaleString('ru-RU')+' объектов':''}{filter?' · фильтр':''}{!atZoom?' · вне масштаба':''}</small></span></button><span className="order-number" title="Порядок отрисовки">{i+1}</span>
    </div>
-   {p.selected===id&&<div className="layer-tools"><label className="opacity">Непрозрачность <input type="range" min="0" max="1" step=".05" value={l.opacity} aria-label={'Непрозрачность: '+l.title} onChange={e=>p.onPatch(id,{opacity:Number(e.target.value)})}/><output>{Math.round(l.opacity*100)}%</output></label><button aria-label="На слой выше" disabled={i===p.layers.length-1} title="Отрисовать поверх" onClick={()=>p.onOrder(id,1)}><ChevronUp size={15}/></button><button aria-label="На слой ниже" disabled={i===0} title="Отрисовать ниже" onClick={()=>p.onOrder(id,-1)}><ChevronDown size={15}/></button></div>}
+   {p.selected===id&&<div className="layer-tools"><label className="opacity">Непрозрачность <input type="range" min="0" max="1" step=".05" value={l.opacity} aria-label={'Непрозрачность: '+l.title} onChange={e=>p.onPatch(id,{opacity:Number(e.target.value)})}/><output>{Math.round(l.opacity*100)}%</output></label><button aria-label="На слой выше" disabled={p.canOrder?!p.canOrder(id,1):i===p.layers.length-1} title={p.canOrder?"Отрисовать выше в пределах родительской группы":"Отрисовать поверх"} onClick={()=>p.onOrder(id,1)}><ChevronUp size={15}/></button><button aria-label="На слой ниже" disabled={p.canOrder?!p.canOrder(id,-1):i===0} title={p.canOrder?"Отрисовать ниже в пределах родительской группы":"Отрисовать ниже"} onClick={()=>p.onOrder(id,-1)}><ChevronDown size={15}/></button></div>}
   </div>
  }
  function group(title:string,children:CatalogNode[],key:string,filtered=false){
