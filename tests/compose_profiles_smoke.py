@@ -71,6 +71,13 @@ def validate(root_dir,example):
     assert environment(default["renderer"])["MAP_RENDERER"]=="auto"
     assert environment(default["renderer"])["MAP_POSTGIS_QUERY_CACHE_TTL_SECS"]=="17"
     assert environment(default["renderer"])["MAP_MVT_ENABLE"]=="1"
+    # Existing base hardware mapping remains exactly as documented (root
+    # only); profiled CPU/NVIDIA never inherit the host device or group.
+    if example:
+        assert not default["renderer"].get("devices") and not default["renderer"].get("group_add")
+    else:
+        assert device_mappings(default["renderer"])==[("/dev/null","/dev/null","mrw")]
+        assert [str(group) for group in default["renderer"]["group_add"]]==["44"]
     all_services=config(file,"--profile","*")["services"]
     profiles={"renderer-cpu":"cpu","renderer-nvidia":"gpu-nvidia",
               "renderer-drm":"gpu-drm","renderer-wslg":"gpu-wslg"}
@@ -101,6 +108,7 @@ def validate(root_dir,example):
     reservation=nvidia["deploy"]["resources"]["reservations"]["devices"]
     assert len(reservation)==1 and reservation[0]["driver"]=="nvidia"
     assert reservation[0]["count"] in ("all",-1)
+    assert not nvidia.get("devices") and not nvidia.get("group_add")
     drm=all_services["renderer-drm"]
     assert environment(drm)["MAP_GPU_VENDOR"]=="intel"
     assert environment(drm)["MAP_GPU_BACKEND"]=="vulkan"
@@ -109,6 +117,7 @@ def validate(root_dir,example):
     wsl=all_services["renderer-wslg"]
     assert environment(wsl)["MAP_GPU_VENDOR"]=="nvidia" and environment(wsl)["MAP_GPU_BACKEND"]=="gl"
     assert device_mappings(wsl)==[("/dev/dxg","/dev/dxg","mrw")]
+    assert not wsl.get("group_add")
     mounts={v["target"]:v for v in wsl["volumes"]}
     for m in ("/usr/lib/wsl","/tmp/.X11-unix"):
         assert mounts[m]["read_only"] and not mounts[m]["bind"]["create_host_path"]

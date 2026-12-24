@@ -72,8 +72,6 @@ services:
     <<: *renderer-common
     profiles: [cpu]
     pull_policy: never
-    devices: []
-    group_add: []
     environment:
       <<: *renderer-environment
       MAP_RENDERER: cpu
@@ -85,8 +83,6 @@ services:
     <<: *renderer-common
     profiles: [gpu-nvidia]
     pull_policy: never
-    devices: []
-    group_add: []
     environment:
       <<: *renderer-environment
       MAP_RENDERER: gpu
@@ -125,7 +121,6 @@ services:
     pull_policy: never
     devices:
       - /dev/dxg:/dev/dxg
-    group_add: []
     volumes:
       - type: bind
         source: .
