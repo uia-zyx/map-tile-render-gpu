@@ -329,6 +329,7 @@ fn build(
         .enumerate()
         .map(|(i, l)| (l.cfg.id.clone(), i))
         .collect();
+    masks::validate_layers(&layers, &ids)?;
     let view = draft
         .view
         .as_ref()
@@ -680,7 +681,17 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
     };
     for preset in builtin::Preset::ALL {
         let key = format!("example-{}", preset.slug());
-        if service.store.read_active(&key)?.is_some() {
+        if let Some(mut existing) = service.store.read_active(&key)? {
+            if preset == builtin::Preset::RussianTopo
+                && builtin::upgrade_russian_road_masks(&mut existing)?
+            {
+                match service.activate(&key, existing, false, None).await {
+                    Ok(_) => tracing::info!(project=%key,"default Russian road colors upgraded"),
+                    Err(ApiError(_, message)) => {
+                        tracing::warn!(project=%key,%message,"kept existing project unchanged")
+                    }
+                }
+            }
             continue;
         }
         let draft = builtin::project_draft(preset, &service.base, preset.title().into())?;

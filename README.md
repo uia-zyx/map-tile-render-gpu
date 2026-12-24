@@ -135,17 +135,31 @@ docker compose up --build
 # http://localhost:8080/studio — альтернативный адрес студии
 ```
 
-Один корневой `compose.yml` обслуживает Rust API и React + TypeScript + OpenLayers. Дополнительных root Compose для AI/GPU нет. По умолчанию слушает localhost:8080, `MAP_PORT` меняет порт. `MAP_RENDERER=auto` выбирает доступный аппаратный GPU; при отсутствии или только программном GPU-адаптере выбирает независимый CPU. `MAP_RENDERER=gpu` явно разрешает GPU API, включая программный драйвер для тестов; `/healthz` отличает software. Для CPU явно: `MAP_RENDERER=cpu docker compose up --build`.
+Корневой `compose.yml` обслуживает Rust API и React + TypeScript + OpenLayers. По умолчанию слушает localhost:8080, `MAP_PORT` меняет порт. `MAP_RENDERER=auto` выбирает доступный аппаратный GPU; при отсутствии или только программном GPU-адаптере выбирает независимый CPU. Для CPU явно: `MAP_RENDERER=cpu docker compose up --build`.
 
-Требуется Docker Compose 2.24+ (необязательный .env). Необязательные параметры находятся в `.env.example`: скопируйте в игнорируемый `.env` только если нужны изменения. Для Linux с настроенным DRM-драйвером задайте существующий render node (пример, проверьте фактический путь):
+### Аппаратный GPU в Docker
+
+Требуется Docker Compose 2.24+ и рабочий драйвер на хосте. GPU-профили не запускают импорт данных на GPU и не требуют CUDA/ROCm: рендерер использует wgpu (Vulkan).
+
+**NVIDIA** (Linux, NVIDIA Container Toolkit, выбрать индекс GPU или UUID):
 
 ```sh
-MAP_GPU_DEVICE=/dev/dri/renderD128:/dev/dri/renderD128 \
-RENDER_GROUP_ID=$(stat -c '%g' /dev/dri/renderD128) \
-MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build
+docker compose -f compose.yml -f compose.gpu.nvidia.yml up -d --build
+# MAP_NVIDIA_DEVICE=1 — другая карта
 ```
 
-Без устройства Compose передаёт только обычный `/dev/null`, не весь /dev, не privileged. Docker не обнаруживает физический GPU без предоставления его устройству контейнера. NVIDIA/CDI требуют установленной на хосте соответствующей среды; физический GPU не проверен. Не включайте широкий доступ к устройствам без необходимости.
+**AMD / Intel** (нативный Linux, Mesa RADV/ANV, выбрать существующий render node):
+
+```sh
+export MAP_DRM_DEVICE=/dev/dri/renderD128
+export RENDER_GROUP_ID=$(stat -c '%g' "$MAP_DRM_DEVICE")
+export MAP_GPU_VENDOR=amd # intel или any
+docker compose -f compose.yml -f compose.gpu.amd-intel.yml up -d --build
+```
+
+Проверить: `curl -fsS http://127.0.0.1:8080/healthz` — `backend: gpu`, `software: false`, имя адаптера. GPU-overrides отключают автоматический CPU fallback: при недоступном аппаратном адаптере сервер завершится с диагностикой. Базовый Compose с CPU продолжает работать без GPU. Используется только выбранное устройство, без privileged и проброса всего /dev. `MAP_GPU_BACKEND=gl` можно задать при наличии подходящего OpenGL-драйвера.
+
+Docker Desktop / Windows / WSL2: GPU-поддержка Docker Desktop ориентирована на NVIDIA GPU-PV; наличие CUDA не гарантирует доступность Vulkan в Linux-контейнере. AMD/Intel DRM-профиль рассчитан на нативный Linux. Физические GPU и Docker runtime необходимо проверить на целевом хосте. Документация: [Docker GPU](https://docs.docker.com/compose/how-tos/gpu-support/), [NVIDIA Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html), [Docker Desktop GPU](https://docs.docker.com/desktop/features/gpu/).
 
 Каталог `./projects` сохраняется на хосте и доступен в контейнере как `/app/projects`. Храните там проект, JSON стилей и данные/изображения; файлы игнорируются Git. Для Linux с нестандартным UID/GID указывайте `MAP_UID=$(id -u) MAP_GID=$(id -g)`; Compose не меняет владельца или права существующих файлов. Активный конфиг: `MAP_CONFIG=/app/projects/my-map/config.json`. Секреты остаются в env, не в JSON. Произвольные объявленные в конфиге `dsn_env` можно задавать в локальном `.env`, который передаётся только в контейнер; храните в нём только необходимые этому сервису переменные.
 
@@ -157,7 +171,7 @@ MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build
 
 [Постоянное хранилище проектов и стилей](docs/PROJECT_STORAGE.md): один root Compose монтирует `projects`; черновики и стили сохраняются отдельно от активной конфигурации, без скрытой активации.
 
-[Общая раскладка подписей между слоями: XYZ/WMS/ZIP](docs/SHARED_COMPOSITION.md). [Генерализация](docs/GENERALIZATION.md), [масштабная агрегация зданий](docs/BUILDING_AGGREGATION.md), [редактор узоров SVG/PNG/JPEG](docs/PATTERN_SYMBOLS.md), [библиотека шрифтов](docs/label-fonts.md), [инструменты DEM](docs/terrain.md), [4 гражданских пресета Монако](examples/osm-postgis/presets/README.md).
+[Общая раскладка подписей между слоями: XYZ/WMS/ZIP](docs/SHARED_COMPOSITION.md). [Генерализация](docs/GENERALIZATION.md), [условные пространственные маски](docs/SPATIAL_MASKS.md), [масштабная агрегация зданий](docs/BUILDING_AGGREGATION.md), [редактор узоров SVG/PNG/JPEG](docs/PATTERN_SYMBOLS.md), [библиотека шрифтов](docs/label-fonts.md), [инструменты DEM](docs/terrain.md), [4 гражданских пресета Монако](examples/osm-postgis/presets/README.md).
 
 - XYZ PNG 256×256, EPSG:3857, z0–22, координаты XYZ от верхнего левого угла.
 - GeoJSON (RFC 7946): точки, линии, полигоны с отверстиями, multi-геометрии и коллекции. CPU подготавливает геометрию, пространственный R-tree отбирает пересекающиеся объекты; wgpu рисует пространственно отобранную геометрию на offscreen текстуре с 4x MSAA. CPU растеризатор выполняет тот же набор треугольников, четыре субпиксельных сэмпла и прозрачное наложение.

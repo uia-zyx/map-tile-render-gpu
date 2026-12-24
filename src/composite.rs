@@ -9,6 +9,7 @@ use map_tile_render_gpu::{
         self, CollectedFeatures, OverlayPaint, MAX_SHARED_FEATURES, MAX_SHARED_OVERLAY_LAYERS,
         SHARED_QUERY_PADDING,
     },
+    spatial_mask::Coverage,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -149,6 +150,7 @@ async fn flush_vertices(
     batch: &mut Vec<Vertex>,
     rgba: &mut [u8],
     gpu: bool,
+    masks: &[Coverage],
 ) -> ApiResult<()> {
     if batch.is_empty() {
         return Ok(());
@@ -161,15 +163,16 @@ async fn flush_vertices(
         .map_err(|_| bad("composite renderer closed"))?;
     let vertices = std::mem::take(batch);
     let dev = s.gpu.clone();
+    let masks = masks.to_vec();
     let buf = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let _permit = permit;
         if gpu {
             dev.context("GPU unavailable")?
                 .lock()
                 .map_err(|_| anyhow::anyhow!("GPU mutex poisoned"))?
-                .render(&vertices)
+                .render_masked(&vertices, &masks)
         } else {
-            Ok(cpu(&vertices))
+            Ok(cpu_masked(&vertices, &masks))
         }
     })
     .await
@@ -185,9 +188,10 @@ async fn append_vertices(
     vertices: Vec<Vertex>,
     rgba: &mut [u8],
     gpu: bool,
+    masks: &[Coverage],
 ) -> ApiResult<()> {
     if batch.len().saturating_add(vertices.len()) > BATCH_VERTICES {
-        flush_vertices(s, batch, rgba, gpu).await?;
+        flush_vertices(s, batch, rgba, gpu, masks).await?;
     }
     if batch.is_empty() {
         *batch = vertices;
@@ -203,6 +207,7 @@ async fn append_roads(
     batch: &mut Vec<Vertex>,
     rgba: &mut [u8],
     gpu: bool,
+    masks: &[Coverage],
 ) -> ApiResult<()> {
     if !roads.is_empty() {
         let network = std::mem::take(roads);
@@ -218,7 +223,7 @@ async fn append_roads(
         })
         .await
         .map_err(|e| fail(e.into()))?;
-        append_vertices(s, batch, vertices, rgba, gpu).await?;
+        append_vertices(s, batch, vertices, rgba, gpu, masks).await?;
     }
     Ok(())
 }
@@ -231,6 +236,8 @@ async fn isolated_vector(
     tile: Tile,
     mut style: Style,
     gpu: bool,
+    mask_id: u32,
+    masks: &[Coverage],
 ) -> ApiResult<Vec<u8>> {
     let permit = s
         .permits
@@ -240,6 +247,7 @@ async fn isolated_vector(
         .map_err(|_| bad("composite renderer closed"))?;
     let dev = s.gpu.clone();
     let store = s.patterns.clone();
+    let masks = masks.to_vec();
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let _permit = permit;
         let mut fill = None;
@@ -251,16 +259,16 @@ async fn isolated_vector(
             }
             style.fill[3] = 0.;
         }
-        let vertices = scene.vertices(tile, &style)?;
+        let vertices = scene.vertices_masked(tile, &style, mask_id)?;
         let rgba = if vertices.is_empty() {
             vec![0; SIZE as usize * SIZE as usize * 4]
         } else if gpu {
             dev.context("GPU unavailable")?
                 .lock()
                 .map_err(|_| anyhow::anyhow!("GPU mutex poisoned"))?
-                .render(&vertices)?
+                .render_masked(&vertices, &masks)?
         } else {
-            cpu(&vertices)
+            cpu_masked(&vertices, &masks)
         };
         if let Some(mut fill) = fill {
             pattern::overlay(&mut fill, &rgba);
@@ -305,6 +313,7 @@ pub(super) async fn shared_tile(
     let mut prepared = Vec::new();
     let mut roads = RoadNetworkMesh::default();
     let mut batch = Vec::<Vertex>::new();
+    let mut atlas = masks::MaskAtlas::default();
     let mut remaining = MAX_SHARED_FEATURES;
     // Overlap at most two source requests (including parsing) while keeping
     // the configured paint order and the global eight-permit work bound.
@@ -339,11 +348,14 @@ pub(super) async fn shared_tile(
         let (idx, priority, scene) = prepared_source?;
         let cfg = &s.layers[idx].cfg;
         let raster_bytes = if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) {
-            append_roads(s, &mut roads, &mut batch, &mut rgba, gpu).await?;
-            flush_vertices(s, &mut batch, &mut rgba, gpu).await?;
+            append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
+            flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
             Some(s.tile_wait(idx, tile, gpu).await?)
         } else {
             let style = cfg.style.clone();
+            let mask_id = atlas
+                .resolve(s, idx, tile, style.spatial_mask.as_ref(), true)
+                .await?;
             let scene = scene.ok_or_else(|| bad("missing prepared vector source"))?;
             let marker = if let Some(m) = &style.point_asset {
                 let store = s.patterns.clone();
@@ -420,7 +432,7 @@ pub(super) async fn shared_tile(
                 let mut network = std::mem::take(&mut roads);
                 roads = tokio::task::spawn_blocking(move || -> Result<RoadNetworkMesh> {
                     let _permit = permit;
-                    network.append_scene(&scene, tile, &base)?;
+                    network.append_scene_masked(&scene, tile, &base, mask_id)?;
                     Ok(network)
                 })
                 .await
@@ -428,7 +440,7 @@ pub(super) async fn shared_tile(
                 .map_err(fail)?;
                 None
             } else {
-                append_roads(s, &mut roads, &mut batch, &mut rgba, gpu).await?;
+                append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
                 if cfg.opacity == 1. && base.pattern.is_none() {
                     let permit = s
                         .permits
@@ -438,15 +450,18 @@ pub(super) async fn shared_tile(
                         .map_err(|_| bad("composite renderer closed"))?;
                     let vertices = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        scene.vertices(tile, &base)
+                        scene.vertices_masked(tile, &base, mask_id)
                     })
                     .await
                     .map_err(|e| fail(e.into()))?
                     .map_err(fail)?;
-                    append_vertices(s, &mut batch, vertices, &mut rgba, gpu).await?;
+                    append_vertices(s, &mut batch, vertices, &mut rgba, gpu, &atlas.coverage)
+                        .await?;
                 } else {
-                    flush_vertices(s, &mut batch, &mut rgba, gpu).await?;
-                    let layer = isolated_vector(s, scene, tile, base, gpu).await?;
+                    flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
+                    let layer =
+                        isolated_vector(s, scene, tile, base, gpu, mask_id, &atlas.coverage)
+                            .await?;
                     shared_overlay::composite_rgba(&mut rgba, &layer, cfg.opacity);
                 }
                 None
@@ -463,8 +478,8 @@ pub(super) async fn shared_tile(
         }
         shared_overlay::composite_rgba(&mut rgba, layer.as_raw(), cfg.opacity);
     }
-    append_roads(s, &mut roads, &mut batch, &mut rgba, gpu).await?;
-    flush_vertices(s, &mut batch, &mut rgba, gpu).await?;
+    append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
+    flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
     let buffer = opt.buffer;
     let overlay_permit = s
         .permits

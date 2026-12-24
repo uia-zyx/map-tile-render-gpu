@@ -1,13 +1,30 @@
-use crate::{geometry::Vertex, tile::SIZE};
+use crate::{
+    geometry::Vertex,
+    spatial_mask::{Coverage, MAX_MASKS},
+    tile::SIZE,
+};
 use anyhow::{anyhow, Result};
 use image::{codecs::png::PngEncoder, ColorType, ImageEncoder};
 
 const SHADER: &str = r#"
-struct Output { @builtin(position) position:vec4<f32>, @location(0) color:vec4<f32> };
-@vertex fn vs_main(@location(0) pos:vec2<f32>,@location(1) color:vec4<f32>)->Output {
- var o:Output;o.position=vec4<f32>(pos,0.,1.);o.color=vec4<f32>(color.rgb*color.a,color.a);return o;
+@group(0) @binding(0) var mask_texture: texture_2d_array<f32>;
+struct Output {
+ @builtin(position) position:vec4<f32>,
+ @location(0) color:vec4<f32>,
+ @location(1) inside:vec4<f32>,
+ @location(2) @interpolate(flat) mask_id:u32,
+};
+@vertex fn vs_main(@location(0) pos:vec2<f32>,@location(1) color:vec4<f32>,
+ @location(2) inside:vec4<f32>, @location(3) mask_id:u32)->Output {
+ var o:Output;o.position=vec4<f32>(pos,0.,1.);o.color=vec4<f32>(color.rgb*color.a,color.a);
+ let a=color.a*inside.a; o.inside=vec4<f32>(inside.rgb*a,a); o.mask_id=mask_id; return o;
 }
-@fragment fn fs_main(i:Output)->@location(0) vec4<f32>{return i.color;}
+@fragment fn fs_main(i:Output)->@location(0) vec4<f32>{
+ if i.mask_id==0u {return i.color;}
+ let xy=clamp(vec2<i32>(i.position.xy),vec2<i32>(0),vec2<i32>(255));
+ let a=textureLoad(mask_texture,xy,i32(i.mask_id)-1,0).r;
+ return mix(i.color,i.inside,a);
+}
 "#;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const STRIDE: u32 = SIZE * 4;
@@ -16,6 +33,8 @@ pub struct Gpu {
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     target: wgpu::Texture,
+    mask_texture: wgpu::Texture,
+    mask_bind: wgpu::BindGroup,
     msaa: wgpu::Texture,
     readback: wgpu::Buffer,
     vertices: wgpu::Buffer,
@@ -34,14 +53,35 @@ impl Gpu {
             backends,
             ..Default::default()
         });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            })
-            .await
-            .ok_or_else(|| anyhow!("no compatible GPU adapter"))?;
+        let vendor = match std::env::var("MAP_GPU_VENDOR").as_deref() {
+            Ok("nvidia") => Some(0x10de),
+            Ok("amd") => Some(0x1002),
+            Ok("intel") => Some(0x8086),
+            Ok("any") | Err(_) => None,
+            Ok(_) => return Err(anyhow!("MAP_GPU_VENDOR must be any, nvidia, amd or intel")),
+        };
+        let adapter = if let Some(vendor) = vendor {
+            instance
+                .enumerate_adapters(backends)
+                .into_iter()
+                .filter(|a| a.get_info().vendor == vendor)
+                .max_by_key(|a| match a.get_info().device_type {
+                    wgpu::DeviceType::DiscreteGpu => 3,
+                    wgpu::DeviceType::IntegratedGpu => 2,
+                    wgpu::DeviceType::VirtualGpu => 1,
+                    _ => 0,
+                })
+                .ok_or_else(|| anyhow!("requested GPU vendor is not available"))?
+        } else {
+            instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                })
+                .await
+                .ok_or_else(|| anyhow!("no compatible GPU adapter"))?
+        };
         let info = adapter.get_info();
         let (device, queue) = adapter
             .request_device(
@@ -69,7 +109,7 @@ impl Gpu {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x4,2=>Unorm8x4,3=>Uint32],
                 }],
             },
             primitive: wgpu::PrimitiveState {
@@ -110,6 +150,32 @@ impl Gpu {
                 view_formats: &[],
             })
         };
+        let mask_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("spatial mask atlas"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: MAX_MASKS as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mask_view = mask_texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let mask_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("spatial mask atlas"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&mask_view),
+            }],
+        });
         let target = texture(
             "tile",
             1,
@@ -137,6 +203,8 @@ impl Gpu {
             queue,
             pipeline,
             target,
+            mask_texture,
+            mask_bind,
             msaa,
             readback,
             vertices,
@@ -145,6 +213,40 @@ impl Gpu {
         })
     }
     pub fn render(&mut self, vertices: &[Vertex]) -> Result<Vec<u8>> {
+        self.render_masked(vertices, &[])
+    }
+    pub fn render_masked(&mut self, vertices: &[Vertex], masks: &[Coverage]) -> Result<Vec<u8>> {
+        anyhow::ensure!(
+            masks.len() <= MAX_MASKS
+                && masks.iter().all(|m| m.len() == (SIZE * SIZE) as usize)
+                && vertices.iter().all(|v| v.mask_id as usize <= masks.len()),
+            "invalid spatial mask atlas"
+        );
+        for (i, mask) in masks.iter().enumerate() {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.mask_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: i as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                mask,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(SIZE),
+                    rows_per_image: Some(SIZE),
+                },
+                wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         let data = bytemuck::cast_slice::<Vertex, u8>(vertices);
         if !data.is_empty() {
             let size = data.len() as u64;
@@ -179,6 +281,7 @@ impl Gpu {
             });
             if !vertices.is_empty() {
                 pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.mask_bind, &[]);
                 pass.set_vertex_buffer(0, self.vertices.slice(..data.len() as u64));
                 pass.draw(0..vertices.len() as u32, 0..1);
             }
@@ -237,6 +340,9 @@ pub fn png(rgba: &[u8]) -> Result<Vec<u8>> {
 // Independent CPU rasterizer using four samples per pixel and premultiplied source-over.
 // Top-left edge rule avoids dark seams between triangles in one polygon.
 pub fn cpu(vertices: &[Vertex]) -> Vec<u8> {
+    cpu_masked(vertices, &[])
+}
+pub fn cpu_masked(vertices: &[Vertex], masks: &[Coverage]) -> Vec<u8> {
     let mut image = vec![[0f32; 4]; SIZE as usize * SIZE as usize * 4];
     let edge = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| {
         (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
@@ -274,8 +380,26 @@ pub fn cpu(vertices: &[Vertex]) -> Vec<u8> {
             t[0].color[2] * alpha,
             alpha,
         ];
+        let mask = t[0]
+            .mask_id
+            .checked_sub(1)
+            .and_then(|i| masks.get(i as usize));
+        let inside = t[0].inside_color.map(|c| c as f32 / 255.);
+        let inside_alpha = alpha * inside[3];
+        let inside = [
+            inside[0] * inside_alpha,
+            inside[1] * inside_alpha,
+            inside[2] * inside_alpha,
+            inside_alpha,
+        ];
         for y in mny..mxy {
             for x in mnx..mxx {
+                let src = if let Some(mask) = mask {
+                    let f = mask[y * SIZE as usize + x] as f32 / 255.;
+                    std::array::from_fn(|i| src[i] + (inside[i] - src[i]) * f)
+                } else {
+                    src
+                };
                 for (k, (dx, dy)) in [
                     (0.375, 0.125),
                     (0.875, 0.375),
@@ -289,7 +413,7 @@ pub fn cpu(vertices: &[Vertex]) -> Vec<u8> {
                     if test(a, b, p) && test(b, c, p) && test(c, a, p) {
                         let dst = &mut image[(y * SIZE as usize + x) * 4 + k];
                         for j in 0..4 {
-                            dst[j] = src[j] + dst[j] * (1. - alpha)
+                            dst[j] = src[j] + dst[j] * (1. - src[3])
                         }
                     }
                 }
@@ -306,6 +430,82 @@ pub fn cpu(vertices: &[Vertex]) -> Vec<u8> {
     unpremultiply(&mut rgba);
     rgba
 }
+/// Four-bit coverage of a union of polygon triangles. This deliberately
+/// skips already covered samples, saving work for overlapping building buffers.
+pub fn mask_samples(vertices: &[Vertex]) -> Result<Vec<u8>> {
+    let size = SIZE as usize;
+    let mut out = vec![0u8; size * size];
+    let mut full = 0usize;
+    let mut work = 0u64;
+    let edge = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| {
+        (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+    };
+    let top_left = |a: [f32; 2], b: [f32; 2]| b[1] < a[1] || (a[1] == b[1] && b[0] > a[0]);
+    let px = |v: &Vertex| {
+        [
+            (v.pos[0] + 1.) * SIZE as f32 / 2.,
+            (1. - v.pos[1]) * SIZE as f32 / 2.,
+        ]
+    };
+    for t in vertices.chunks_exact(3) {
+        let a = px(&t[0]);
+        let mut b = px(&t[1]);
+        let mut c = px(&t[2]);
+        let area = edge(a, b, c);
+        if area.abs() < 1e-8 {
+            continue;
+        }
+        if area < 0. {
+            std::mem::swap(&mut b, &mut c);
+        }
+        let mnx = a[0].min(b[0]).min(c[0]).floor().clamp(0., SIZE as f32) as usize;
+        let mxx = a[0].max(b[0]).max(c[0]).ceil().clamp(0., SIZE as f32) as usize;
+        let mny = a[1].min(b[1]).min(c[1]).floor().clamp(0., SIZE as f32) as usize;
+        let mxy = a[1].max(b[1]).max(c[1]).ceil().clamp(0., SIZE as f32) as usize;
+        let test = |a, b, p| {
+            let v = edge(a, b, p);
+            v > 0. || (v == 0. && top_left(a, b))
+        };
+        work += (mxx - mnx) as u64 * (mxy - mny) as u64;
+        anyhow::ensure!(
+            work <= 64_000_000,
+            "spatial mask pixel-work budget exceeded"
+        );
+        for y in mny..mxy {
+            for x in mnx..mxx {
+                let at = &mut out[y * size + x];
+                if *at == 15 {
+                    continue;
+                }
+                for (k, (dx, dy)) in [
+                    (0.375, 0.125),
+                    (0.875, 0.375),
+                    (0.125, 0.625),
+                    (0.625, 0.875),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if *at & (1 << k) != 0 {
+                        continue;
+                    }
+                    let p = [x as f32 + dx, y as f32 + dy];
+                    if test(a, b, p) && test(b, c, p) && test(c, a, p) {
+                        *at |= 1 << k;
+                    }
+                }
+                if *at == 15 {
+                    full += 1;
+                }
+            }
+        }
+        if full == size * size {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +514,8 @@ mod tests {
         let v = |p| Vertex {
             pos: p,
             color: [0.8, 0.2, 0.1, 0.5],
+            inside_color: [0; 4],
+            mask_id: 0,
         };
         let mesh = [
             v([-1., -1.]),

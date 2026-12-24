@@ -50,7 +50,18 @@ class Presets(unittest.TestCase):
     def test_soviet_color_semantics_follow_reference(self):
         ru={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
         def rgb(id,field):return ''.join(f'{round(x*255):02x}' for x in ru[id]['style'][field][:3])
-        self.assertEqual(rgb('water','fill'),'aed8de');self.assertEqual(rgb('contours','stroke'),'946340');self.assertEqual(rgb('major-roads','stroke'),'f89547');self.assertEqual(rgb('green','fill'),'c4d69f');self.assertEqual(rgb('coastline','stroke'),'36728b')
+        self.assertEqual(rgb('water','fill'),'aed8de');self.assertEqual(rgb('contours','stroke'),'946340');self.assertEqual(rgb('major-roads','stroke'),'faa34c');self.assertEqual(rgb('green','fill'),'c4d69f');self.assertEqual(rgb('coastline','stroke'),'36728b')
+    def test_russian_road_masks(self):
+        ru={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
+        masks=[ru[id]['style']['spatial_mask'] for id in ('minor-roads','secondary-roads','major-roads')]
+        for mask in masks:
+            self.assertEqual(mask['inside_stroke'],[1,1,1,1])
+            self.assertEqual(mask['sources'][0]['layer_id'],'landuse')
+            self.assertIn('residential',mask['sources'][0]['filter']['values'])
+            self.assertEqual(mask['sources'][1]['layer_id'],'buildings')
+            self.assertEqual(mask['sources'][1]['buffer_m'],20)
+        self.assertEqual(masks[0],masks[1]);self.assertEqual(masks[1],masks[2])
+        self.assertNotIn('spatial_mask',ru['paths']['style'])
     def test_rejects_source_remap_widened_zooms_and_unsafe_style_data(self):
         for fn in (lambda d:d['sources'][0].update(layer_id='../../elsewhere'),lambda d:flattened(d['nodes'])[0].update(path='/etc/passwd'),lambda d:next(x for x in flattened(d['nodes']) if x['id']=='paths').update(min_zoom=0),lambda d:flattened(d['nodes'])[2]['style'].update(fill=[-1,2,3,4]),lambda d:flattened(d['nodes'])[3]['style'].update(unknown='value'),lambda d:next(x for x in flattened(d['nodes']) if x['id']=='places')['style']['label'].update(field='secret'),lambda d:d['nodes'].reverse()):
             preset=copy.deepcopy(load('russian-topo'));fn(preset)

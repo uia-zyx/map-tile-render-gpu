@@ -41,6 +41,8 @@ services:
       MAP_ALLOWED_ORIGINS: "${MAP_ALLOWED_ORIGINS:-}"
       MAP_RENDERER: "${MAP_RENDERER:-auto}"
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
+      MAP_GPU_VENDOR: "${MAP_GPU_VENDOR:-any}"
+      MAP_REQUIRE_HARDWARE_GPU: "${MAP_REQUIRE_HARDWARE_GPU:-0}"
       MAP_CONFIG: "/app/example/${MAP_EXAMPLE_CONFIG:-config.json}"
       MAP_DEM_CONFIG: /app/example/dem-registry.json
       MAP_PROJECTS_DIR: /app/projects

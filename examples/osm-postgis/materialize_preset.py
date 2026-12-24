@@ -25,7 +25,7 @@ def keys(obj,allowed,required=()):
 
 def validate_style(s):
     basic={'fill','stroke','point','width','radius','generalize'}
-    check(keys(s,basic|{'label','dash','casing','symbol','hatch','pattern','civil_symbols','civil_symbols_monochrome','civil_symbols_fallback','feature_zoom','road_attributes','line_options','road_options','point_outline','feature_fill'},basic),'invalid style keys')
+    check(keys(s,basic|{'label','dash','casing','symbol','hatch','pattern','civil_symbols','civil_symbols_monochrome','civil_symbols_fallback','feature_zoom','road_attributes','line_options','road_options','point_outline','feature_fill','spatial_mask'},basic),'invalid style keys')
     check(all(rgba(s[k]) for k in ('fill','stroke','point')),'invalid RGBA')
     check(number(s['width'],0,64) and number(s['radius'],0,64) and type(s['generalize']) is bool,'invalid size/generalize')
     for k in ('civil_symbols','civil_symbols_monochrome','civil_symbols_fallback','road_attributes'):
@@ -37,6 +37,16 @@ def validate_style(s):
         o=s['road_options'];check(keys(o,('max_width_px','width_from_tags','arrows_min_zoom','bridge_extra_px'),('max_width_px','width_from_tags','arrows_min_zoom','bridge_extra_px')) and number(o['max_width_px'],.5,18) and type(o['width_from_tags']) is bool and (o['arrows_min_zoom'] is None or type(o['arrows_min_zoom']) is int and 0<=o['arrows_min_zoom']<=22) and number(o['bridge_extra_px'],0,3),'invalid road options')
     if 'point_outline' in s:
         o=s['point_outline'];check(keys(o,('width','color'),('width','color')) and number(o['width'],0,4) and rgba(o['color']),'invalid point outline')
+    if 'spatial_mask' in s:
+        m=s['spatial_mask'];text=lambda v:isinstance(v,str) and 0<len(v.encode('utf-8'))<=128 and all(ord(c)>=32 and not 127<=ord(c)<=159 for c in v)
+        check('pattern' not in s and keys(m,('sources','invert','inside_fill','inside_stroke'),('sources',)) and type(m.get('invert',False)) is bool and isinstance(m['sources'],list) and 1<=len(m['sources'])<=4,'invalid spatial mask')
+        check(any(k in m and rgba(m[k]) for k in ('inside_fill','inside_stroke')) and all(rgba(m[k]) for k in ('inside_fill','inside_stroke') if k in m),'invalid spatial mask color')
+        import re
+        for source in m['sources']:
+            check(keys(source,('layer_id','operation','filter','buffer_m','min_zoom','max_zoom'),('layer_id',)) and isinstance(source['layer_id'],str) and re.fullmatch('[a-zA-Z0-9_-]{1,80}',source['layer_id']) and source.get('operation','include') in ('include','exclude') and number(source.get('buffer_m',0),0,100) and type(source.get('min_zoom',0)) is int and type(source.get('max_zoom',22)) is int and 0<=source.get('min_zoom',0)<=source.get('max_zoom',22)<=22,'invalid mask source')
+            f=source.get('filter')
+            if f is not None:check(keys(f,('field','op','values'),('field','values')) and text(f['field']) and f.get('op','in') in ('in','not_in') and isinstance(f['values'],list) and 1<=len(f['values'])<=64 and all(text(v) for v in f['values']),'invalid mask filter')
+        check(any(src.get('operation','include')=='include' for src in m['sources']),'mask needs included source')
     if 'feature_fill' in s:
         check('pattern' not in s,'categorical fill and pattern are mutually exclusive')
         f=s['feature_fill'];key=lambda k:isinstance(k,str) and 0<len(k.encode('utf-8'))<=128 and all(ord(c)>=32 and not 127<=ord(c)<=159 for c in k)
@@ -104,6 +114,8 @@ def materialize(base,draft):
         check(type(node['visible']) is bool and number(node['opacity'],0,1),'invalid visibility or opacity')
         check(type(node['min_zoom']) is int and type(node['max_zoom']) is int and layer.get('min_zoom',0)<=node['min_zoom']<=node['max_zoom']<=layer.get('max_zoom',22),'preset cannot widen configured zoom range')
         validate_style(node['style']);label=node['style'].get('label')
+        if 'spatial_mask' in node['style']:
+            check(all(src['layer_id']!=id and src['layer_id'] in ids and base['layers'][ids.index(src['layer_id'])]['kind'] not in ('raster','hillshade') for src in node['style']['spatial_mask']['sources']),'invalid spatial mask layer reference')
         if label:
             check(node['min_zoom']<=label['min_zoom']<=label['max_zoom']<=node['max_zoom'],'label zoom outside layer')
             check((id in ('index-contours','heights') and label['field']=='ELEV') or (id not in ('index-contours','heights') and label['field']=='name'),'label uses unavailable field')

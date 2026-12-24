@@ -16,3 +16,5 @@ pub mod shared_overlay;
 pub mod pattern;
 
 pub mod civil_symbols;
+
+pub mod spatial_mask;

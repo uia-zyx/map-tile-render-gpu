@@ -28,6 +28,8 @@ services:
       MAP_TILEJSON_ORIGIN: "${MAP_TILEJSON_ORIGIN:-}"
       MAP_RENDERER: "${MAP_RENDERER:-auto}"
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
+      MAP_GPU_VENDOR: "${MAP_GPU_VENDOR:-any}"
+      MAP_REQUIRE_HARDWARE_GPU: "${MAP_REQUIRE_HARDWARE_GPU:-0}"
       MAP_CONFIG: "${MAP_CONFIG:-/app/config.json}"
       MAP_PROJECTS_DIR: /app/projects
       MAP_PATTERNS_DIR: /app/projects/.patterns-demo

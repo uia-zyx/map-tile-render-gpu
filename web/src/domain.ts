@@ -25,7 +25,7 @@ export function buildingAggregationState(style:Style,zoom:number,layer:Pick<Laye
  if(zoom<layer.min_zoom||zoom>layer.max_zoom)return 'layer-zoom';
  if(!style.generalize)return 'generalize-off';
  if(style.fill[3]<=0)return 'transparent-fill';
- if(style.pattern||style.hatch||style.casing||style.dash||style.feature_fill)return 'complex-style';
+ if(style.pattern||style.hatch||style.casing||style.dash||style.feature_fill||style.spatial_mask)return 'complex-style';
  if(zoom<a.min_zoom||zoom>a.max_zoom)return 'rule-zoom';
  if(a.min_scale_denominator!=null&&nominalScale(zoom,a.reference_latitude)<a.min_scale_denominator)return 'denominator';
  return 'eligible';
@@ -78,6 +78,22 @@ export function normalizeStyle(raw:unknown):Style|null{
  const value:Style={fill:[...o.fill],stroke:[...o.stroke],point:[...o.point],width:o.width,radius:o.radius,generalize:o.generalize};
  if(o.point_outline===null)value.point_outline=null;
  else if(o.point_outline!==undefined){const o2=o.point_outline as NonNullable<Style['point_outline']>;if(!o2||typeof o2!=='object'||Array.isArray(o2)||Object.keys(o2).some(k=>!['color','width'].includes(k))||!rgba(o2.color)||!Number.isFinite(o2.width)||o2.width<0||o2.width>4)return null;value.point_outline={color:[...o2.color],width:o2.width};}
+ if(o.spatial_mask===null)value.spatial_mask=null;
+ else if(o.spatial_mask!==undefined){
+  const m=o.spatial_mask as NonNullable<Style['spatial_mask']>;
+  const text=(s:unknown):s is string=>typeof s==='string'&&s.length>0&&new TextEncoder().encode(s).length<=128&&!/[\u0000-\u001f\u007f-\u009f]/.test(s);
+  const object=(v:unknown,keys:string[])=>!!v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).every(k=>keys.includes(k));
+  if(!object(m,['sources','invert','inside_stroke','inside_fill'])||m.invert!==undefined&&typeof m.invert!=='boolean'||!Array.isArray(m.sources)||m.sources.length<1||m.sources.length>4||!m.sources.some(s=>s&&(!s.operation||s.operation==='include'))||(!m.inside_fill&&!m.inside_stroke)||m.inside_fill!=null&&!rgba(m.inside_fill)||m.inside_stroke!=null&&!rgba(m.inside_stroke))return null;
+  const sources=[];
+  for(const raw of m.sources){
+   if(!object(raw,['layer_id','operation','filter','buffer_m','min_zoom','max_zoom']))return null;
+   const s={...raw,operation:raw.operation??'include',buffer_m:raw.buffer_m??0,min_zoom:raw.min_zoom??0,max_zoom:raw.max_zoom??22};
+   if(typeof s.layer_id!=='string'||!/^[A-Za-z0-9_-]{1,80}$/.test(s.layer_id)||!['include','exclude'].includes(s.operation)||!Number.isFinite(s.buffer_m)||s.buffer_m<0||s.buffer_m>100||!Number.isInteger(s.min_zoom)||!Number.isInteger(s.max_zoom)||s.min_zoom<0||s.min_zoom>s.max_zoom||s.max_zoom>22)return null;
+   const f=s.filter;if(f!=null&&(!object(f,['field','op','values'])||!text(f.field)||!['in','not_in'].includes(f.op??'in')||!Array.isArray(f.values)||!f.values.length||f.values.length>64||!f.values.every(text)))return null;
+   sources.push({...s,filter:f?{field:f.field,op:f.op??'in',values:[...f.values]}:null});
+  }
+  value.spatial_mask={sources,invert:m.invert??false,...(m.inside_stroke?{inside_stroke:[...m.inside_stroke] as Rgba}:{}),...(m.inside_fill?{inside_fill:[...m.inside_fill] as Rgba}:{})};
+ }
  if(o.feature_fill===null)value.feature_fill=null;
  else if(o.feature_fill!==undefined){const f=o.feature_fill as NonNullable<Style['feature_fill']>;const key=(s:unknown):s is string=>typeof s==='string'&&s.length>0&&new TextEncoder().encode(s).length<=128&&!/[\u0000-\u001f\u007f-\u009f]/.test(s);if(!f||typeof f!=='object'||Array.isArray(f)||Object.keys(f).some(k=>!['field','categories'].includes(k))||!key(f.field)||!f.categories||typeof f.categories!=='object'||Array.isArray(f.categories)||Object.keys(f.categories).length>64||Object.entries(f.categories).some(([k,v])=>!key(k)||!rgba(v)))return null;value.feature_fill={field:f.field,categories:Object.fromEntries(Object.entries(f.categories).map(([k,v])=>[k,[...v] as Rgba]))};}
  if(o.building_aggregation===null)value.building_aggregation=null;
@@ -141,7 +157,7 @@ export function normalizeStyle(raw:unknown):Style|null{
  }
  if(o.pattern===null)value.pattern=null;
  else if(o.pattern&&typeof o.pattern==='object'){const p=o.pattern as NonNullable<Style['pattern']>;if(typeof p.asset_id==='string'&&/^[0-9a-f]{64}$/.test(p.asset_id)&&Number.isFinite(p.size)&&p.size>=2&&p.size<=128&&Number.isFinite(p.gap)&&p.gap>=0&&p.gap<=128&&Number.isFinite(p.angle)&&p.angle>=0&&p.angle<=360&&Number.isFinite(p.opacity)&&p.opacity>=0&&p.opacity<=1)value.pattern={asset_id:p.asset_id,size:p.size,gap:p.gap,angle:p.angle,opacity:p.opacity};}
- if(value.pattern&&value.feature_fill)return null;
+ if(value.pattern&&(value.feature_fill||value.spatial_mask))return null;
  return value;
 }
 export function normalizeLayers(raw:unknown,previous:Layer[]):Layer[]{
@@ -170,7 +186,7 @@ export function topoStyle(l:Layer):Style{
 /** AI/topographic presets change the basic six fields only. Keep explicit
  * advanced symbology valid when the basic line width changes. */
 export function mergeBasicStyle(old:Style,next:Style):Style {
- return {...old,...next,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
+ return {...old,...next,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,spatial_mask:old.spatial_mask,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
 }
 export function readTemplates(scope=''):Template[]{try{const raw=JSON.parse(localStorage.getItem(STYLE_KEY+(scope?':'+scope:''))||'[]');if(!Array.isArray(raw))return [];return raw.slice(0,100).flatMap(t=>{const style=normalizeStyle(t?.style);return style&&typeof t.name==='string'&&t.name.trim()?[{name:t.name.slice(0,80),style}]:[]});}catch{return [];}}
 export function saveTemplates(t:Template[],scope=""){try{localStorage.setItem(STYLE_KEY+(scope?":"+scope:""),JSON.stringify(t.slice(0,100)));return true;}catch{return false;}}

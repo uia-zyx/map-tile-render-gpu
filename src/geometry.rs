@@ -11,6 +11,7 @@ use crate::marker::MarkerLayout;
 pub use crate::marker::{PointAssetStyle, PointOutline};
 use crate::pattern::PatternStyle;
 use crate::shared_overlay::{SharedFeature, SHARED_QUERY_PADDING};
+use crate::spatial_mask::{MaskOperator, MaskSource, SpatialMask, MAX_BUFFER_PX};
 use crate::tile::{project, Tile, SIZE};
 use anyhow::{bail, Result};
 use geojson::{GeoJson, Geometry, Value};
@@ -23,6 +24,8 @@ use std::sync::Arc;
 pub struct Vertex {
     pub pos: [f32; 2],
     pub color: [f32; 4],
+    pub inside_color: [u8; 4],
+    pub mask_id: u32,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -249,6 +252,8 @@ pub struct Style {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature_fill: Option<FeatureFill>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub spatial_mask: Option<SpatialMask>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub point_outline: Option<PointOutline>,
     pub stroke: [f32; 4],
     pub width: f64,
@@ -296,6 +301,7 @@ impl Default for Style {
         Self {
             fill: [0.18, 0.55, 0.39, 0.85],
             feature_fill: None,
+            spatial_mask: None,
             point_outline: None,
             stroke: [0.10, 0.27, 0.21, 1.],
             width: 1.6,
@@ -335,6 +341,13 @@ impl Style {
             || !(0.0..=64.0).contains(&self.radius)
         {
             bail!("style widths/radii must be 0..64 px")
+        }
+        if let Some(mask) = &self.spatial_mask {
+            mask.validate()?;
+            anyhow::ensure!(
+                self.pattern.is_none(),
+                "spatial masks and image patterns are mutually exclusive"
+            );
         }
         if let Some(r) = &self.feature_fill {
             r.validate()?;
@@ -520,6 +533,7 @@ impl Style {
         self.building_aggregation.as_ref().filter(|r| {
             self.generalize
                 && self.feature_fill.is_none()
+                && self.spatial_mask.is_none()
                 && self.pattern.is_none()
                 && self.fill[3] > 0.
                 && self.hatch.is_none()
@@ -1187,7 +1201,12 @@ impl Scene {
         Ok(result)
     }
     pub fn vertices(&self, tile: Tile, style: &Style) -> Result<Vec<Vertex>> {
+        self.vertices_masked(tile, style, 0)
+    }
+    /// mask_id is a one-based entry in the render's coverage atlas; zero is unmasked.
+    pub fn vertices_masked(&self, tile: Tile, style: &Style, mask_id: u32) -> Result<Vec<Vertex>> {
         style.validate()?;
+        let mask = style.spatial_mask.as_ref();
         let [a, b, c, d] = tile.padded_bounds(style.geometry_padding());
         let effective = style.styled_at_zoom(tile.z);
         let style = &effective;
@@ -1248,6 +1267,7 @@ impl Scene {
             std::collections::HashSet::new()
         };
         if style.feature_fill.is_none()
+            && style.spatial_mask.is_none()
             && style.building_aggregation.is_none()
             && style.generalize
             && style.pattern.is_none()
@@ -1335,7 +1355,7 @@ impl Scene {
         let line_tol = style.line_tolerance(tile.z) * metres_per_px(tile.z);
         if style.road_attributes {
             let mut network = RoadNetworkMesh::default();
-            network.add_items(&items, tile, style)?;
+            network.add_items(&items, tile, style, mask_id)?;
             mesh.extend(network.finish());
         }
         if let Some(outer) = casing.as_ref().filter(|_| !style.road_attributes) {
@@ -1357,7 +1377,13 @@ impl Scene {
                 Shape::Point(p) => point_symbol(&mut mesh, tile.pixel(*p), style),
                 Shape::Line(l) => {
                     if !style.road_attributes {
+                        let start = mesh.len();
                         line(&mut mesh, &simplify_line(l, line_tol), tile, style);
+                        mark_mask(
+                            &mut mesh[start..],
+                            mask_id,
+                            mask.and_then(|m| m.inside_stroke),
+                        );
                     }
                 }
                 Shape::Polygon { rings, tri } => {
@@ -1389,6 +1415,7 @@ impl Scene {
                     let (rings, tri) = reduced.as_ref().map_or((rings, tri), |(r, t)| (r, t));
                     let fill = style.item_fill(item);
                     if fill[3] > 0. {
+                        let start = mesh.len();
                         for q in tri.chunks_exact(3) {
                             clipped_triangle(
                                 &mut mesh,
@@ -1398,6 +1425,11 @@ impl Scene {
                                 fill,
                             )
                         }
+                        mark_mask(
+                            &mut mesh[start..],
+                            mask_id,
+                            mask.and_then(|m| m.inside_fill),
+                        );
                     }
                     if let Some(hatch) = &style.hatch {
                         if hatch.color[3] > 0. {
@@ -1416,12 +1448,80 @@ impl Scene {
                         if let Some(outer) = casing.as_ref() {
                             line(&mut mesh, ring, tile, outer);
                         }
-                        line(&mut mesh, ring, tile, style)
+                        let start = mesh.len();
+                        line(&mut mesh, ring, tile, style);
+                        mark_mask(
+                            &mut mesh[start..],
+                            mask_id,
+                            mask.and_then(|m| m.inside_stroke),
+                        );
                     }
                 }
             }
             if mesh.len() > MAX_VERTICES {
                 bail!("tile exceeds vertex budget")
+            }
+        }
+        Ok(mesh)
+    }
+    pub fn spatial_mask_vertices(&self, tile: Tile, source: &MaskSource) -> Result<Vec<Vertex>> {
+        let [a, b, c, d] = tile.padded_bounds(source.padding(tile.z));
+        let mut mesh = Vec::new();
+        for item in self
+            .tree
+            .locate_in_envelope_intersecting(&AABB::from_corners([a, b], [c, d]))
+        {
+            let Shape::Polygon { rings, tri } = &item.shape else {
+                continue;
+            };
+            if let Some(filter) = &source.filter {
+                // Missing values never match either operator. Exact textual tags,
+                // or JSON scalar values converted to their textual representation.
+                let Some(value) = feature_property(&item.properties, &filter.field) else {
+                    continue;
+                };
+                let matched = match value {
+                    serde_json::Value::String(v) => filter.values.contains(v),
+                    serde_json::Value::Number(v) => filter.values.contains(&v.to_string()),
+                    serde_json::Value::Bool(v) => filter.values.contains(&v.to_string()),
+                    _ => continue,
+                };
+                if matched != (filter.op == MaskOperator::In) {
+                    continue;
+                }
+            }
+            for q in tri.chunks_exact(3) {
+                clipped_triangle(
+                    &mut mesh,
+                    tile.pixel(q[0]),
+                    tile.pixel(q[1]),
+                    tile.pixel(q[2]),
+                    [1.; 4],
+                );
+                if mesh.len() > MAX_VERTICES {
+                    bail!("spatial mask vertex budget exceeded");
+                }
+            }
+            if source.buffer_m > 0. {
+                // Radius is constant for this feature across all tiles, including
+                // high latitude scale correction. Cap the screen guard at 128 px.
+                let radius = (source.buffer_m * (item.bounds.center()[1] / 6378137.).cosh()
+                    / metres_per_px(tile.z))
+                .min(MAX_BUFFER_PX);
+                if radius >= 0.125 {
+                    let buffer = Style {
+                        width: radius * 2.,
+                        stroke: [1.; 4],
+                        line_options: Some(LineOptions::default()),
+                        ..Style::default()
+                    };
+                    for ring in rings {
+                        line(&mut mesh, ring, tile, &buffer);
+                        if mesh.len() > MAX_VERTICES {
+                            bail!("spatial mask vertex budget exceeded");
+                        }
+                    }
+                }
             }
         }
         Ok(mesh)
@@ -1997,6 +2097,20 @@ fn v(p: [f64; 2], color: [f32; 4]) -> Vertex {
             (1. - p[1] / SIZE as f64 * 2.) as f32,
         ],
         color,
+        inside_color: [0; 4],
+        mask_id: 0,
+    }
+}
+fn mark_mask(vertices: &mut [Vertex], mask_id: u32, color: Option<[f32; 4]>) {
+    if mask_id == 0 {
+        return;
+    }
+    if let Some(c) = color {
+        let color = c.map(|v| (v * 255.).round() as u8);
+        for v in vertices {
+            v.mask_id = mask_id;
+            v.inside_color = color;
+        }
     }
 }
 fn triangle(out: &mut Vec<Vertex>, a: [f64; 2], b: [f64; 2], c: [f64; 2], color: [f32; 4]) {
@@ -2383,6 +2497,15 @@ impl RoadNetworkMesh {
             && scene.metadata.polygon_parts == 0
     }
     pub fn append_scene(&mut self, scene: &Scene, tile: Tile, style: &Style) -> Result<()> {
+        self.append_scene_masked(scene, tile, style, 0)
+    }
+    pub fn append_scene_masked(
+        &mut self,
+        scene: &Scene,
+        tile: Tile,
+        style: &Style,
+        mask_id: u32,
+    ) -> Result<()> {
         style.validate()?;
         if !Self::can_group(scene, style) {
             bail!("road grouping requires a line-only attributed scene");
@@ -2394,9 +2517,9 @@ impl RoadNetworkMesh {
             .filter(|i| i.visible_at(style, tile.z))
             .collect();
         items.sort_unstable_by_key(|i| i.order);
-        self.add_items(&items, tile, &style.styled_at_zoom(tile.z))
+        self.add_items(&items, tile, &style.styled_at_zoom(tile.z), mask_id)
     }
-    fn add_items(&mut self, items: &[&Item], tile: Tile, base: &Style) -> Result<()> {
+    fn add_items(&mut self, items: &[&Item], tile: Tile, base: &Style, mask_id: u32) -> Result<()> {
         for i in items {
             let Shape::Line(points) = &i.shape else {
                 continue;
@@ -2412,7 +2535,13 @@ impl RoadNetworkMesh {
                 outer.casing = None;
                 line(&mut batch.outer, &p, tile, &outer);
             }
+            let start = batch.inner.len();
             line(&mut batch.inner, &p, tile, &s);
+            mark_mask(
+                &mut batch.inner[start..],
+                mask_id,
+                base.spatial_mask.as_ref().and_then(|m| m.inside_stroke),
+            );
             let direction = match road_tag(i, "oneway") {
                 "yes" | "1" | "true" => 1.,
                 "-1" => -1.,

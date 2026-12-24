@@ -77,6 +77,7 @@ jobs:
           /usr/bin/python3 tests/project_cache_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/shared_composite_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/road_network_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/spatial_mask_http_smoke.py target/debug/map-tile-render-gpu
           PATTERN_SKIP_UI=1 /usr/bin/python3 tests/pattern_smoke.py
           /usr/bin/python3 tests/point_image_http_smoke.py
           curl -fsS localhost:8080/docs | grep -q "Документация движка"
@@ -84,6 +85,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Validate CPU and GPU Compose overrides
+        run: |
+          docker compose -f compose.yml -f compose.gpu.nvidia.yml config --quiet
+          RENDER_GROUP_ID=109 docker compose -f compose.yml -f compose.gpu.amd-intel.yml config --quiet
+          docker compose -f examples/osm-postgis/compose.yml -f examples/osm-postgis/compose.gpu.nvidia.yml config --quiet
+          RENDER_GROUP_ID=109 docker compose -f examples/osm-postgis/compose.yml -f examples/osm-postgis/compose.gpu.amd-intel.yml config --quiet
       - run: MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build -d
       - run: |
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done

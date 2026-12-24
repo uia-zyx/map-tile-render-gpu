@@ -124,3 +124,49 @@ fn building_generalization_is_zoom_and_style_dependent() {
     assert_eq!(scene.vertices(tile, &regular).unwrap().len(), 18);
     assert_eq!(scene.vertices(tile, &generalized).unwrap().len(), 12);
 }
+
+#[test]
+fn cpu_spatial_mask_preserves_alpha_and_holes() {
+    let (mesh, masks) = masked_mesh();
+    check_spatial_colors(&map_tile_render_gpu::gpu::cpu_masked(&mesh, &masks));
+}
+fn masked_mesh() -> (
+    Vec<map_tile_render_gpu::geometry::Vertex>,
+    Vec<map_tile_render_gpu::spatial_mask::Coverage>,
+) {
+    let mut m = mesh();
+    for v in &mut m {
+        v.mask_id = 1;
+        v.inside_color = [255, 255, 255, 255];
+    }
+    let mut mask = vec![0u8; (SIZE * SIZE) as usize];
+    for y in 0..SIZE as usize {
+        for x in 0..128 {
+            mask[y * SIZE as usize + x] = 255;
+        }
+    }
+    (m, vec![mask.into()])
+}
+fn check_spatial_colors(p: &[u8]) {
+    let white = sample(p, 80, 128);
+    let orange = sample(p, 176, 128);
+    assert!(
+        white[..3].iter().all(|c| *c >= 250) && (white[3] as i32 - 153).abs() <= 2,
+        "{white:?}"
+    );
+    assert!(
+        orange[0] > 190 && orange[1] < 120 && orange[2] < 70,
+        "{orange:?}"
+    );
+    assert_eq!(sample(p, 128, 128)[3], 0);
+}
+#[tokio::test]
+async fn gpu_spatial_mask_matches_cpu_representative_pixels() {
+    if std::env::var("MAP_TEST_GPU").as_deref() != Ok("1") {
+        return;
+    }
+    let mut gpu = Gpu::new().await.expect("GPU explicitly requested");
+    let (m, masks) = masked_mesh();
+    check_spatial_colors(&gpu.render_masked(&m, &masks).unwrap());
+    check(&gpu.render(&mesh()).unwrap());
+}

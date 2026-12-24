@@ -2269,9 +2269,9 @@
           0
         ],
         "stroke": [
-          0.99,
-          0.98,
-          0.92,
+          1,
+          0.84,
+          0.59,
           1
         ],
         "width": 0.88,
@@ -2397,6 +2397,46 @@
           "width_from_tags": true,
           "arrows_min_zoom": 19,
           "bridge_extra_px": 0.6
+        },
+        "spatial_mask": {
+          "sources": [
+            {
+              "layer_id": "landuse",
+              "operation": "include",
+              "filter": {
+                "field": "category",
+                "op": "in",
+                "values": [
+                  "residential",
+                  "commercial",
+                  "retail",
+                  "industrial",
+                  "institutional",
+                  "civic",
+                  "education",
+                  "religious"
+                ]
+              },
+              "buffer_m": 0,
+              "min_zoom": 5,
+              "max_zoom": 22
+            },
+            {
+              "layer_id": "buildings",
+              "operation": "include",
+              "filter": null,
+              "buffer_m": 20,
+              "min_zoom": 14,
+              "max_zoom": 22
+            }
+          ],
+          "invert": false,
+          "inside_stroke": [
+            1,
+            1,
+            1,
+            1
+          ]
         }
       },
       "min_zoom": 12
@@ -2527,8 +2567,8 @@
         ],
         "stroke": [
           1,
-          0.94,
-          0.76,
+          0.75,
+          0.43,
           1
         ],
         "width": 1.47,
@@ -2638,6 +2678,46 @@
           "width_from_tags": true,
           "arrows_min_zoom": 19,
           "bridge_extra_px": 0.6
+        },
+        "spatial_mask": {
+          "sources": [
+            {
+              "layer_id": "landuse",
+              "operation": "include",
+              "filter": {
+                "field": "category",
+                "op": "in",
+                "values": [
+                  "residential",
+                  "commercial",
+                  "retail",
+                  "industrial",
+                  "institutional",
+                  "civic",
+                  "education",
+                  "religious"
+                ]
+              },
+              "buffer_m": 0,
+              "min_zoom": 5,
+              "max_zoom": 22
+            },
+            {
+              "layer_id": "buildings",
+              "operation": "include",
+              "filter": null,
+              "buffer_m": 20,
+              "min_zoom": 14,
+              "max_zoom": 22
+            }
+          ],
+          "invert": false,
+          "inside_stroke": [
+            1,
+            1,
+            1,
+            1
+          ]
         }
       },
       "min_zoom": 9
@@ -2654,9 +2734,9 @@
           0
         ],
         "stroke": [
-          1,
-          0.81,
-          0.43,
+          0.98,
+          0.64,
+          0.3,
           1
         ],
         "width": 1.96,
@@ -2774,6 +2854,46 @@
           "width_from_tags": true,
           "arrows_min_zoom": 19,
           "bridge_extra_px": 0.6
+        },
+        "spatial_mask": {
+          "sources": [
+            {
+              "layer_id": "landuse",
+              "operation": "include",
+              "filter": {
+                "field": "category",
+                "op": "in",
+                "values": [
+                  "residential",
+                  "commercial",
+                  "retail",
+                  "industrial",
+                  "institutional",
+                  "civic",
+                  "education",
+                  "religious"
+                ]
+              },
+              "buffer_m": 0,
+              "min_zoom": 5,
+              "max_zoom": 22
+            },
+            {
+              "layer_id": "buildings",
+              "operation": "include",
+              "filter": null,
+              "buffer_m": 20,
+              "min_zoom": 14,
+              "max_zoom": 22
+            }
+          ],
+          "invert": false,
+          "inside_stroke": [
+            1,
+            1,
+            1,
+            1
+          ]
         }
       },
       "min_zoom": 5

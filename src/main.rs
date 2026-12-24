@@ -6,6 +6,7 @@ mod composite;
 mod discovery;
 mod export;
 mod live_projects;
+mod masks;
 mod pdf_reference;
 mod request_guard;
 mod terrain;
@@ -27,7 +28,7 @@ use map_tile_render_gpu::{
 };
 use map_tile_render_gpu::{
     geometry::{Scene, Style},
-    gpu::{cpu, png, Gpu},
+    gpu::{cpu, cpu_masked, png, Gpu},
     hillshade::HillshadeSettings,
     labels,
     marker::MarkerLayout,
@@ -194,6 +195,22 @@ impl App {
                 Err(e) => return Err(e),
             }
         };
+        let require_hardware = match std::env::var("MAP_REQUIRE_HARDWARE_GPU").as_deref() {
+            Ok("1") => true,
+            Ok("0") | Err(_) => false,
+            _ => bail!("MAP_REQUIRE_HARDWARE_GPU must be 0 or 1"),
+        };
+        if require_hardware {
+            anyhow::ensure!(
+                gpu.as_ref().is_some_and(|g| matches!(
+                    g.adapter.device_type,
+                    wgpu::DeviceType::DiscreteGpu
+                        | wgpu::DeviceType::IntegratedGpu
+                        | wgpu::DeviceType::VirtualGpu
+                )),
+                "physical GPU required; no hardware Vulkan/GL adapter available"
+            );
+        }
         let adapter = gpu
             .as_ref()
             .map(|g| format!("{} ({:?})", g.adapter.name, g.adapter.backend));
@@ -330,6 +347,7 @@ impl App {
         if catalog.leaf_ids().any(|id| !ids.contains_key(id)) {
             bail!("catalog tree references unknown layer id");
         }
+        masks::validate_layers(&layers, &ids)?;
         Ok(Self {
             project_slug: None,
             view: conf.view,
@@ -388,6 +406,17 @@ impl App {
                 return Ok(data);
             }
         }
+        // A mask may read another source; resolve BEFORE taking the target
+        // render permit to avoid recursive semaphore admission.
+        let s = style.clone().unwrap_or_else(|| l.cfg.style.clone());
+        let mut atlas = masks::MaskAtlas::default();
+        let mask_id = if tile.z >= l.cfg.min_zoom && tile.z <= l.cfg.max_zoom {
+            atlas
+                .resolve(self, id, tile, s.spatial_mask.as_ref(), wait)
+                .await?
+        } else {
+            0
+        };
         let busy = || {
             ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -409,7 +438,6 @@ impl App {
         let result = if tile.z < l.cfg.min_zoom || tile.z > l.cfg.max_zoom {
             transparent_tile()
         } else {
-            let s = style.clone().unwrap_or_else(|| l.cfg.style.clone());
             if (s.pattern.is_some() || s.point_asset.is_some() || s.civil_symbols)
                 && matches!(l.cfg.kind, Kind::Raster | Kind::Hillshade)
             {
@@ -501,7 +529,7 @@ impl App {
                             }
                             geometry_style.fill[3] = 0.;
                         }
-                        let verts = scene.vertices(tile, &geometry_style)?;
+                        let verts = scene.vertices_masked(tile, &geometry_style, mask_id)?;
                         let labels_active =
                             s.label.as_ref().is_some_and(|label| label.active(tile.z));
                         if verts.is_empty()
@@ -518,9 +546,9 @@ impl App {
                             dev.context("GPU unavailable")?
                                 .lock()
                                 .map_err(|_| anyhow::anyhow!("GPU mutex poisoned"))?
-                                .render(&verts)?
+                                .render_masked(&verts, &atlas.coverage)?
                         } else {
-                            cpu(&verts)
+                            cpu_masked(&verts, &atlas.coverage)
                         };
                         if let Some(ref mut fill) = base {
                             pattern::overlay(fill, &rgba);
@@ -587,7 +615,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {

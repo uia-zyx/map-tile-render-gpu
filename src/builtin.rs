@@ -701,6 +701,77 @@ pub(super) fn apply_draft(preset: Preset, draft: &mut ProjectDraft, base: &Share
     visit(preset, &mut draft.nodes, base)?;
     draft.validate()
 }
+/// Upgrade only the unchanged stroke of an existing automatically seeded Russian
+/// project. A modified stroke or an explicit mask is user-owned and left alone.
+pub(super) fn upgrade_russian_road_masks(draft: &mut ProjectDraft) -> Result<bool> {
+    fn has_configured(nodes: &[ProjectNode], id: &str) -> bool {
+        nodes.iter().any(|n| match n {
+            ProjectNode::Group { children, .. } => has_configured(children, id),
+            ProjectNode::Layer {
+                id: node,
+                source_id,
+                ..
+            } => node == id && source_id == id,
+        })
+    }
+    for id in ["landuse", "buildings"] {
+        if !has_configured(&draft.nodes,id) ||
+            !draft.sources.iter().any(|s|matches!(s,map_tile_render_gpu::project::ProjectSource::Configured{id:alias,layer_id} if alias==id&&layer_id==id)) {
+            return Ok(false);
+        }
+    }
+    fn visit(nodes: &mut [ProjectNode], replacements: &HashMap<String, Style>) -> bool {
+        let mut changed = false;
+        for node in nodes {
+            match node {
+                ProjectNode::Group { children, .. } => changed |= visit(children, replacements),
+                ProjectNode::Layer {
+                    id,
+                    source_id,
+                    style,
+                    ..
+                } if id == source_id => {
+                    let old = match id.as_str() {
+                        "minor-roads" => [1., 0.9686, 0.9059, 1.],
+                        "secondary-roads" => [0.949, 0.7176, 0.498, 1.],
+                        "major-roads" => [0.9725, 0.5843, 0.2784, 1.],
+                        _ => continue,
+                    };
+                    if style.stroke == old
+                        && style.spatial_mask.is_none()
+                        && style.pattern.is_none()
+                    {
+                        if let Some(new) = replacements.get(id) {
+                            style.stroke = new.stroke;
+                            style.spatial_mask = new.spatial_mask.clone();
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+    fn collect(nodes: &[ProjectNode], out: &mut HashMap<String, Style>) {
+        for node in nodes {
+            match node {
+                ProjectNode::Group { children, .. } => collect(children, out),
+                ProjectNode::Layer { id, style, .. } if style.spatial_mask.is_some() => {
+                    out.insert(id.clone(), style.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut replacements = HashMap::new();
+    collect(&Preset::RussianTopo.draft()?.nodes, &mut replacements);
+    replacements.retain(|id, _| draft.sources.iter().any(|source|
+        matches!(source, map_tile_render_gpu::project::ProjectSource::Configured { id: alias, layer_id }
+            if alias == id && layer_id == id)));
+    Ok(visit(&mut draft.nodes, &replacements))
+}
+
 pub(super) fn available(base: &Shared) -> Value {
     json!(Preset::ALL
         .into_iter()
@@ -712,6 +783,44 @@ pub(super) fn available(base: &Shared) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn russian_mask_migration_preserves_user_colors_and_is_idempotent() -> Result<()> {
+        fn roads(nodes: &mut [ProjectNode], f: &mut impl FnMut(&str, &mut Style)) {
+            for node in nodes {
+                match node {
+                    ProjectNode::Group { children, .. } => roads(children, f),
+                    ProjectNode::Layer { id, style, .. } => f(id, style),
+                }
+            }
+        }
+        let mut draft = Preset::RussianTopo.draft()?;
+        let custom = [0.2, 0.3, 0.4, 1.0];
+        roads(&mut draft.nodes, &mut |id, style| {
+            style.stroke = match id {
+                "minor-roads" => [1., 0.9686, 0.9059, 1.],
+                "major-roads" => [0.9725, 0.5843, 0.2784, 1.],
+                "secondary-roads" => custom,
+                _ => return,
+            };
+            style.spatial_mask = None;
+        });
+        assert!(upgrade_russian_road_masks(&mut draft)?);
+        roads(&mut draft.nodes, &mut |id, style| match id {
+            "minor-roads" | "major-roads" => {
+                assert_eq!(
+                    style.spatial_mask.as_ref().unwrap().inside_stroke,
+                    Some([1.; 4])
+                );
+            }
+            "secondary-roads" => {
+                assert_eq!(style.stroke, custom);
+                assert!(style.spatial_mask.is_none());
+            }
+            _ => {}
+        });
+        assert!(!upgrade_russian_road_masks(&mut draft)?);
+        Ok(())
+    }
     #[test]
     fn scoped_library_normalized_restart_and_defaults() -> Result<()> {
         let root = tempfile::tempdir()?;

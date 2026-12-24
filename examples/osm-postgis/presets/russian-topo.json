@@ -1002,9 +1002,9 @@
               0
             ],
             "stroke": [
-              1.0,
-              0.9686,
-              0.9059,
+              1,
+              0.84,
+              0.59,
               1
             ],
             "width": 0.98,
@@ -1121,6 +1121,46 @@
               "width_from_tags": true,
               "arrows_min_zoom": 19,
               "bridge_extra_px": 0.6
+            },
+            "spatial_mask": {
+              "sources": [
+                {
+                  "layer_id": "landuse",
+                  "operation": "include",
+                  "filter": {
+                    "field": "category",
+                    "op": "in",
+                    "values": [
+                      "residential",
+                      "commercial",
+                      "retail",
+                      "industrial",
+                      "institutional",
+                      "civic",
+                      "education",
+                      "religious"
+                    ]
+                  },
+                  "buffer_m": 0,
+                  "min_zoom": 5,
+                  "max_zoom": 22
+                },
+                {
+                  "layer_id": "buildings",
+                  "operation": "include",
+                  "filter": null,
+                  "buffer_m": 20,
+                  "min_zoom": 14,
+                  "max_zoom": 22
+                }
+              ],
+              "invert": false,
+              "inside_stroke": [
+                1,
+                1,
+                1,
+                1
+              ]
             }
           },
           "visible": true,
@@ -1249,9 +1289,9 @@
               0
             ],
             "stroke": [
-              0.949,
-              0.7176,
-              0.498,
+              1,
+              0.75,
+              0.43,
               1
             ],
             "width": 1.61,
@@ -1355,6 +1395,46 @@
               "width_from_tags": true,
               "arrows_min_zoom": 19,
               "bridge_extra_px": 0.6
+            },
+            "spatial_mask": {
+              "sources": [
+                {
+                  "layer_id": "landuse",
+                  "operation": "include",
+                  "filter": {
+                    "field": "category",
+                    "op": "in",
+                    "values": [
+                      "residential",
+                      "commercial",
+                      "retail",
+                      "industrial",
+                      "institutional",
+                      "civic",
+                      "education",
+                      "religious"
+                    ]
+                  },
+                  "buffer_m": 0,
+                  "min_zoom": 5,
+                  "max_zoom": 22
+                },
+                {
+                  "layer_id": "buildings",
+                  "operation": "include",
+                  "filter": null,
+                  "buffer_m": 20,
+                  "min_zoom": 14,
+                  "max_zoom": 22
+                }
+              ],
+              "invert": false,
+              "inside_stroke": [
+                1,
+                1,
+                1,
+                1
+              ]
             }
           },
           "visible": true,
@@ -1375,9 +1455,9 @@
               0
             ],
             "stroke": [
-              0.9725,
-              0.5843,
-              0.2784,
+              0.98,
+              0.64,
+              0.3,
               1
             ],
             "width": 2.2,
@@ -1489,6 +1569,46 @@
               "width_from_tags": true,
               "arrows_min_zoom": 19,
               "bridge_extra_px": 0.6
+            },
+            "spatial_mask": {
+              "sources": [
+                {
+                  "layer_id": "landuse",
+                  "operation": "include",
+                  "filter": {
+                    "field": "category",
+                    "op": "in",
+                    "values": [
+                      "residential",
+                      "commercial",
+                      "retail",
+                      "industrial",
+                      "institutional",
+                      "civic",
+                      "education",
+                      "religious"
+                    ]
+                  },
+                  "buffer_m": 0,
+                  "min_zoom": 5,
+                  "max_zoom": 22
+                },
+                {
+                  "layer_id": "buildings",
+                  "operation": "include",
+                  "filter": null,
+                  "buffer_m": 20,
+                  "min_zoom": 14,
+                  "max_zoom": 22
+                }
+              ],
+              "invert": false,
+              "inside_stroke": [
+                1,
+                1,
+                1,
+                1
+              ]
             }
           },
           "visible": true,

@@ -11,6 +11,14 @@ describe('cartographic client invariants',()=>{
   expect(normalizeStyle({...style,point_outline:{...point_outline,width:4.1}})).toBeNull();
   expect(normalizeStyle({...style,feature_fill:{field:'',categories:{}}})).toBeNull();
  });
+ it('normalizes spatial mask conditions, rejects invalid sources, survives basic style edits',()=>{
+  const spatial_mask={sources:[{layer_id:'landuse',operation:'include',filter:{field:'category',op:'in',values:['residential']},buffer_m:0,min_zoom:0,max_zoom:22},{layer_id:'buildings',operation:'include',filter:null,buffer_m:20,min_zoom:14,max_zoom:22}],invert:false,inside_stroke:[1,1,1,1]};
+  const base=normalizeStyle({...style,spatial_mask})!;
+  expect(base.spatial_mask).toEqual(spatial_mask);
+  expect(mergeBasicStyle(base,normalizeStyle(style)!)).toMatchObject({spatial_mask});
+  expect(normalizeStyle({...style,spatial_mask:{...spatial_mask,sources:[{...spatial_mask.sources[0],buffer_m:101}]}})).toBeNull();
+  expect(normalizeStyle({...style,spatial_mask:{...spatial_mask,sources:[{...spatial_mask.sources[0],operation:'exclude'}]}})).toBeNull();
+ });
  it('supports full Monaco WMS and estimates bounded server source zoom',()=>{
   const bbox:[number,number,number,number]=[826895.7719890364,5425041.6455121,827201.520102177,5425347.393625241];
   expect(wmsPlan(bbox,512,512,19)).toEqual({zoom:18,requestedZoom:18,tiles:4,layerTiles:76});
