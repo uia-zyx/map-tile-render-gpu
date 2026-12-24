@@ -101,3 +101,17 @@ with urllib.request.urlopen(warm_url,timeout=120) as second:
     assert second.headers.get('X-Map-Cache')=='HIT'
     assert second.read()==cold_or_warm
 print('Actual PostGIS shared composite warm cache PASS')
+
+# All 26 existing dynamic/raster/DEM sources follow the same POST route without overrides; exact byte/RGBA parity.
+assert health['style_features']['composite_preview'] and health['style_features']['max_composite_layers']==128
+post_url=f'/composite/{z}/{x}/{y}.png'
+body={'layers':[{'id':i} for i in ids],'renderer':'cpu','buffer':4,'priorities':priorities}
+post_png=request(post_url,body)
+assert Image.open(io.BytesIO(post_png)).convert('RGBA').tobytes()==tiles[0].tobytes()
+# Real PostGIS vector override plus relief opacity in one response; no change to saved cache.
+body['layers'][ids.index('buildings')]['style']={**layers['buildings']['style'],'fill':[1,0,1,1]}
+body['layers'][ids.index('relief')]['opacity']=.25
+preview=request(post_url,body)
+assert Image.open(io.BytesIO(preview)).convert('RGBA').tobytes()!=tiles[0].tobytes()
+assert request(post_url+'?'+q)==cold_or_warm
+print('Actual 26-layer POST preview: vector/raster draft, saved parity and cache isolation PASS')

@@ -86,3 +86,5 @@
 .point-asset-preview-frame img{display:block;position:absolute;border:0;max-width:none;max-height:none;object-fit:fill}
 
 .gis-agent-chat{border:1px solid var(--border,#d9dfe4);border-radius:8px;overflow:hidden}.gis-agent-chat .cs-message__content{font-size:13px;overflow-wrap:anywhere;white-space:normal}.agent-message pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:200px;overflow:auto;font-size:11px}.agent-message p{margin:4px 0}.agent-message details{margin-top:8px}.agent-panel summary{cursor:pointer}
+
+.map-tile-error{position:absolute;z-index:11;bottom:38px;left:8px;right:8px;margin:auto;max-width:540px;padding:8px 12px;border:1px solid var(--border,#d8dfe8);border-radius:8px;background:var(--panel,#fff);color:var(--danger,#b42318);font-size:12px;box-shadow:0 2px 8px #0001;pointer-events:none;overflow-wrap:anywhere}

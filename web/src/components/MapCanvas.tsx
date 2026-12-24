@@ -21,11 +21,11 @@ import {unByKey} from 'ol/Observable';
 import {Plus,Minus,Home,SquareDashed,LocateFixed,Layers3,Mountain} from 'lucide-react';
 import type {Bounds,HomeView,Layer,Renderer} from '../types';
 import {clampBounds,HALF,tileUrl} from '../domain';
-import {compositeTileUrl,roadNetworkGroups,type SharedComposite} from '../sharedComposite';
+import {compositeBody,compositeTileUrl,type SharedComposite} from '../sharedComposite';
 import type {TerrainPreview,ContourPreview} from '../terrainPreviewDomain';
-type TileStats={loading:number;loaded:number;errors:number};
+type TileStats={loading:number;loaded:number;errors:number;lastError?:string};
 export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void;fitTerrain:(extent:Bounds)=>void};
-type Props={roadNetwork?:boolean;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
+type Props={single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
  const reliefLayer=useRef<ImageLayer<ImageStatic>|null>(null);
@@ -49,16 +49,17 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  },[]);
  useEffect(()=>{
   const m=map.current;if(!m)return;
-  const configured=props.shared
-   ?[{id:'@shared',url:compositeTileUrl(props.shared,props.renderer,props.prefix),visible:true,opacity:1,min_zoom:0,max_zoom:22}]
-   :(props.roadNetwork?roadNetworkGroups(props.layers):props.layers).map(l=>'group' in l?{id:l.id,url:compositeTileUrl(l.group,props.renderer,props.prefix),visible:true,opacity:1,min_zoom:0,max_zoom:22}:{...l,url:tileUrl(l,props.renderer,false,props.prefix)});
+  const configured:({id:string;url:string;visible:boolean;opacity:number;min_zoom:number;max_zoom:number;body?:string})[]=props.single
+   ?(props.shared?[{id:'@shared',url:compositeTileUrl(props.shared,props.renderer,props.prefix),body:compositeBody(props.shared,props.renderer),visible:true,opacity:1,min_zoom:0,max_zoom:22}]:[])
+   :props.layers.map(l=>({...l,url:tileUrl(l,props.renderer,false,props.prefix)}));
   const desired=new Set(configured.map(l=>l.id));
   for(const [id,value] of sources.current){if(!desired.has(id)){value.off();m.removeLayer(value.layer);sources.current.delete(id);}}
   configured.forEach((l,index)=>{
-   const url=l.url;
+   const url=l.url, identity=url+'\n'+(l.body??'');
    let entry=sources.current.get(l.id);
-   if(!entry||entry.url!==url){
+   if(!entry||entry.url!==identity){
     if(entry){entry.off();m.removeLayer(entry.layer);}
+    if(l.id==='@shared'){counters.current.lastError=undefined;counters.current.errors=0;publish();}
     const pending=new Map<object,AbortController>(),urls=new Set<string>(),inFlight=new Set<object>();
     const lanes:Promise<void>[]=[Promise.resolve(),Promise.resolve()];let nextLane=0;
     const source=new XYZ({url,minZoom:l.min_zoom,maxZoom:l.max_zoom,wrapX:false,transition:120,crossOrigin:'anonymous',tileSize:256,tileLoadFunction:(tile,src)=>{
@@ -66,18 +67,19 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
       const run=async()=>{
        try{
         if(ctrl.signal.aborted)return;
-        let response=await fetch(src,{signal:ctrl.signal});
-        if(response.status===503){await new Promise(r=>setTimeout(r,200));if(ctrl.signal.aborted)throw Error('cancelled');response=await fetch(src,{signal:ctrl.signal});}
-        if(!response.ok||!response.headers.get('content-type')?.includes('image/png'))throw Error('Tile unavailable');
+        const options:RequestInit={signal:ctrl.signal,...(l.body?{method:'POST',headers:{'Content-Type':'application/json'},body:l.body}: {})};
+        let response=await fetch(src,options);
+        if(response.status===503){await new Promise(r=>setTimeout(r,200));if(ctrl.signal.aborted)throw Error('cancelled');response=await fetch(src,options);}
+        if(!response.ok||!response.headers.get('content-type')?.includes('image/png')){const detail=await response.json().catch(()=>null);throw Error('HTTP '+response.status+(typeof detail?.error==='string'?' · '+detail.error.slice(0,200):''));}
         const image=(tile as ImageTile).getImage() as HTMLImageElement;
         const obj=URL.createObjectURL(await response.blob());
         if(ctrl.signal.aborted){URL.revokeObjectURL(obj);throw Error('cancelled');}
         urls.add(obj);const revoke=()=>{urls.delete(obj);URL.revokeObjectURL(obj);};
         image.addEventListener('load',revoke,{once:true});image.addEventListener('error',revoke,{once:true});image.src=obj;
-       }catch{if(pending.get(tile)===ctrl&&!ctrl.signal.aborted)tile.setState(TileState.ERROR);}
+       }catch(error){if(pending.get(tile)===ctrl&&!ctrl.signal.aborted){if(l.id==='@shared'){counters.current.lastError=error instanceof Error?error.message:'Тайл недоступен';publish();}tile.setState(TileState.ERROR);}}
        finally{if(pending.get(tile)===ctrl)pending.delete(tile);}
       };
-      if(l.id==='@shared'||l.id.startsWith('@roads:')){const lane=(nextLane++)%lanes.length;lanes[lane]=lanes[lane].then(run,run);}
+      if(l.id==='@shared'){const lane=(nextLane++)%lanes.length;lanes[lane]=lanes[lane].then(run,run);}
       else void run();
     }});
     const settle=(tile:object,error:boolean)=>{if(!inFlight.delete(tile))return;counters.current.loading=Math.max(0,counters.current.loading-1);if(error)counters.current.errors++;else counters.current.loaded++;publish();};
@@ -94,11 +96,11 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
       for(const obj of urls)URL.revokeObjectURL(obj);urls.clear();publish();
     };
     const tile=new TileLayer({source,visible:l.visible,opacity:l.opacity,minZoom:l.min_zoom-.01,maxZoom:l.max_zoom+.01,preload:0,cacheSize:128});
-    entry={layer:tile,url,epoch:props.refreshEpoch,refresh:()=>{cancel();source.refresh();},off:()=>{unByKey(keys);cancel();}};sources.current.set(l.id,entry);m.addLayer(tile);
+    entry={layer:tile,url:identity,epoch:props.refreshEpoch,refresh:()=>{cancel();source.refresh();},off:()=>{unByKey(keys);cancel();}};sources.current.set(l.id,entry);m.addLayer(tile);
    }
    entry.layer.setVisible(l.visible);entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(index);
   });
- },[props.layers,props.renderer,props.prefix,props.shared,props.roadNetwork]);
+ },[props.layers,props.renderer,props.prefix,props.shared,props.single]);
  useEffect(()=>{
   const m=map.current,preview=props.terrainPreview;if(!m||!preview)return;
   const url=URL.createObjectURL(preview.blob);
@@ -137,6 +139,8 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
    <div className="tool-stack"><button title="Исходный вид" aria-label="Исходный вид" onClick={home}><Home/></button><button title="Выбрать прямоугольник" id="regionTool" aria-label="Выбрать область" aria-pressed={props.selecting} onClick={()=>props.onSelecting(!props.selecting)}><SquareDashed/></button></div>
   </div>
   {props.selecting&&<div className="map-instruction"><LocateFixed size={16}/> Протяните прямоугольник на карте <button onClick={()=>props.onSelecting(false)}>Отмена</button></div>}
+  {props.single&&props.shared&&stats.lastError&&<div className="map-tile-error" role="alert">Единый тайл: {stats.lastError}. Раздельные запросы не выполняются.</div>}
+  {props.single&&props.singleReason&&!noLayers&&!props.selecting&&<div className="map-empty" role="alert"><Layers3 size={27}/><strong>Единая карта недоступна</strong><span>{props.singleReason} Раздельные запросы не выполняются.</span></div>}
   {noLayers&&!props.selecting&&<div className="map-empty"><Layers3 size={27}/><strong>{props.loading?'Загрузка каталога':props.error?'Каталог недоступен':'На этом масштабе нет видимых слоёв'}</strong><span>{props.error||'Включите слои или измените масштаб.'}</span></div>}
   {props.attribution&&<div className="map-attribution" aria-label="Источники карты">{props.attribution.includes('OpenStreetMap')&&props.attribution.includes('Copernicus')?<details><summary>© OpenStreetMap contributors · Copernicus DEM</summary><div>{props.attribution}</div></details>:props.attribution}</div>}
   <div className="map-coords" id="coords">{Math.abs(coords[1]).toFixed(5)}° {coords[1]<0?'ю.ш.':'с.ш.'} · {Math.abs(coords[0]).toFixed(5)}° {coords[0]<0?'з.д.':'в.д.'}</div>

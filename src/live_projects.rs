@@ -588,6 +588,15 @@ async fn scoped_composite(
         composite::composite_xyz(State(s.get(&k).await?), AxPath((z, x, y)), Query(q)).await?,
     ))
 }
+async fn scoped_composite_preview(
+    State(s): State<Service>,
+    AxPath((k, z, x, y)): AxPath<(String, u8, u32, String)>,
+    Json(req): Json<composite::CompositePreview>,
+) -> ApiResult<Response> {
+    Ok(no_store(
+        composite::composite_preview(State(s.get(&k).await?), AxPath((z, x, y)), Json(req)).await?,
+    ))
+}
 async fn scoped_wms(
     State(s): State<Service>,
     AxPath(k): AxPath<String>,
@@ -751,7 +760,9 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         )
         .route(
             "/api/projects/{slug}/composite/{z}/{x}/{y}",
-            get(scoped_composite),
+            get(scoped_composite)
+                .post(scoped_composite_preview)
+                .layer(DefaultBodyLimit::max(composite::PREVIEW_BODY_BYTES)),
         )
         .route(
             "/api/projects/{slug}/patterns",

@@ -21,8 +21,8 @@ const tools:Record<Tool,{label:string;description:string;vector?:boolean}>={
  tri:{label:'Расчленённость рельефа (TRI)',description:'Индекс различий высот в окрестности, в метрах.'}
 };
 const within=(n:number,min:number,max:number)=>Number.isFinite(n)&&n>=min&&n<=max;
-type Props={contours:ContourPreview|null;onContours:(value:ContourPreview)=>void;onClearContours:()=>void;onFitContours:()=>void;preview:TerrainPreview|null;opacity:number;onPreview:(value:TerrainPreview)=>void;onOpacity:(value:number)=>void;onClear:()=>void;onFit:()=>void};
-export function TerrainPanel({contours,onContours,onClearContours,onFitContours,preview,opacity,onPreview,onOpacity,onClear,onFit}:Props){
+type Props={single:boolean;contours:ContourPreview|null;onContours:(value:ContourPreview)=>void;onClearContours:()=>void;onFitContours:()=>void;preview:TerrainPreview|null;opacity:number;onPreview:(value:TerrainPreview)=>void;onOpacity:(value:number)=>void;onClear:()=>void;onFit:()=>void};
+export function TerrainPanel({single,contours,onContours,onClearContours,onFitContours,preview,opacity,onPreview,onOpacity,onClear,onFit}:Props){
  const [info,setInfo]=useState<TerrainStatus|null>(null),[loading,setLoading]=useState(true),[error,setError]=useState(''),[dem,setDem]=useState(''),[tool,setTool]=useState<Tool>('contours'),[interval,setInterval]=useState(10),[offset,setOffset]=useState(0),[indexEvery,setIndexEvery]=useState(5),[neighborhood,setNeighborhood]=useState(2),[prominence,setProminence]=useState(2),[spacing,setSpacing]=useState(5),[busy,setBusy]=useState(false),[message,setMessage]=useState('');
  const [shade,setShade]=useState(()=>defaultHillshadeSettings(true));
  const request=useRef<AbortController|null>(null);
@@ -40,7 +40,7 @@ export function TerrainPanel({contours,onContours,onClearContours,onFitContours,
   (tool!=='contours'||within(interval,1,1000)&&within(offset,-1000,1000)&&Number.isInteger(indexEvery)&&within(indexEvery,2,10))&&
   (tool!=='spots'||within(neighborhood,1,5)&&Number.isInteger(neighborhood)&&within(prominence,.1,1000)&&within(spacing,1,100)&&Number.isInteger(spacing));
  async function derive(showOnMap=false){
-  if(!valid||busy)return;request.current?.abort();const ctrl=new AbortController();request.current=ctrl;setBusy(true);setMessage('Сервер рассчитывает данные по ЦМР…');setError('');
+  if(!valid||busy||showOnMap&&single)return;request.current?.abort();const ctrl=new AbortController();request.current=ctrl;setBusy(true);setMessage('Сервер рассчитывает данные по ЦМР…');setError('');
   const payload={dem_id:dem,tool,...(tool==='contours'?{interval_m:interval,offset_m:offset,index_every:indexEvery}:tool==='spots'?{neighborhood,prominence_m:prominence,spacing_cells:spacing}:tool==='hillshade'?{hillshade:shade}:{})};
   try{
    const r=await fetch(showOnMap?'/terrain/preview':'/terrain/derive',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:ctrl.signal});
@@ -66,6 +66,7 @@ export function TerrainPanel({contours,onContours,onClearContours,onFitContours,
  }
  return <div className="export-pane">
   <div className="section-title"><Mountain size={18}/> Анализ рельефа</div>
+  {single&&<p className="notice">Единый PNG показывает зарегистрированные слои рельефа. Для временного наложения результата анализа выберите «Многослойная карта / JSON» в настройках режима карты.</p>}
   <p className="small muted">Расчёт из реальной цифровой модели высот (ЦМР), зарегистрированной администратором. Высоты — в метрах.</p>
   {loading?<p className="small muted">Загрузка списка моделей…</p>:!info?.enabled?<div className="notice">ЦМР не зарегистрированы. Настройте MAP_DEM_CONFIG на сервере. Демо-высоты не генерируются.</div>:<>
    <label className="field">Модель высот<select value={dem} disabled={busy} onChange={e=>setDem(e.target.value)}>{info.sources.map(s=><option key={s.id} value={s.id}>{s.title} · EPSG:{s.target_epsg}</option>)}</select></label>
@@ -76,7 +77,7 @@ export function TerrainPanel({contours,onContours,onClearContours,onFitContours,
    {tool==='spots'&&<><label className="field">Радиус окрестности, ячеек<input type="number" min={1} max={5} value={neighborhood} disabled={busy} onChange={e=>setNeighborhood(e.target.valueAsNumber)}/></label><label className="field">Минимальный локальный перепад, м<input type="number" min={.1} max={1000} step="any" value={prominence} disabled={busy} onChange={e=>setProminence(e.target.valueAsNumber)}/></label><label className="field">Расстояние между отметками, ячеек<input type="number" min={1} max={100} value={spacing} disabled={busy} onChange={e=>setSpacing(e.target.valueAsNumber)}/></label><p className="small muted">У края и рядом с NoData отметки пропускаются. Это локальный перепад, а не абсолютная топографическая высота вершины.</p></>}
    {tool==='hillshade'&&<HillshadeOptions value={shade} onChange={setShade} disabled={busy} derived/>}
    <div className="export-estimate"><span className="eyebrow">{vector?'Векторный результат':'Геопривязанный растр'}</span><strong>{vector?'GeoJSON':'GeoTIFF'}</strong><span>Вся выбранная ЦМР · до {info.max_cells.toLocaleString('ru-RU')} ячеек · {Math.round(info.max_bytes/1048576)} МБ · {info.max_seconds} с</span></div>
-   {(tool==='hillshade'||tool==='contours')&&info.preview_tools?.includes(tool)&&<button className="primary wide" disabled={!valid||busy} onClick={()=>void derive(true)}><Mountain size={16}/>{busy?'Расчёт…':tool==='contours'?'Показать горизонтали на карте':preview?'Обновить отмывку на карте':'Показать рельеф на карте'}</button>}
+   {(tool==='hillshade'||tool==='contours')&&info.preview_tools?.includes(tool)&&<button className="primary wide" disabled={!valid||busy||single} onClick={()=>void derive(true)}><Mountain size={16}/>{busy?'Расчёт…':tool==='contours'?'Показать горизонтали на карте':preview?'Обновить отмывку на карте':'Показать рельеф на карте'}</button>}
    <button className={(tool==='hillshade'||tool==='contours')&&info.preview_tools?.includes(tool)?'secondary wide':'primary wide'} disabled={!valid||busy} onClick={()=>void derive()}><Download size={16}/>{busy?'Расчёт…':'Рассчитать и скачать'}</button>
    <p className="small muted">Файл не меняет слои автоматически. Для публикации нужно зарегистрировать результат на сервере (вектор GeoJSON — поле подписи ELEV; растровый GeoTIFF — GDAL-источник).</p>
   </>}

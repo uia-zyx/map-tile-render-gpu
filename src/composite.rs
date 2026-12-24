@@ -17,6 +17,12 @@ use std::collections::BTreeSet;
 // Independent base layers need no shared collision state. Keep the existing
 // WMS total-layer limit and a separate strict eight participating-layer cap.
 pub(super) const MAX_SHARED_LAYERS: usize = 32;
+// The configured map supports up to 128 leaves. Preview requests use bounded
+// JSON rather than an arbitrarily long query string; WMS/ZIP retain their
+// existing independent 32-layer work limits.
+pub(super) const MAX_COMPOSITE_LAYERS: usize = 128;
+pub(super) const PREVIEW_BODY_BYTES: usize = 512 * 1024;
+const MAX_PREVIEW_STYLE_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug)]
 pub(super) struct SharedOptions {
@@ -29,8 +35,16 @@ impl SharedOptions {
         buffer: Option<&str>,
         priorities: Option<&str>,
     ) -> Result<Self, &'static str> {
-        if !(1..=MAX_SHARED_LAYERS).contains(&layer_count) {
-            return Err("shared mode requires 1..32 layers");
+        Self::parse_limit(layer_count, buffer, priorities, MAX_SHARED_LAYERS)
+    }
+    fn parse_limit(
+        layer_count: usize,
+        buffer: Option<&str>,
+        priorities: Option<&str>,
+        limit: usize,
+    ) -> Result<Self, &'static str> {
+        if !(1..=limit).contains(&layer_count) {
+            return Err("shared layer count exceeds supported limit");
         }
         let buffer = match buffer {
             Some(v) => v
@@ -66,6 +80,21 @@ pub(super) struct CompositeQuery {
     renderer: Option<String>,
     buffer: Option<String>,
     priorities: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CompositePreview {
+    layers: Vec<PreviewLayer>,
+    renderer: Option<String>,
+    buffer: Option<f64>,
+    priorities: Option<Vec<i32>>,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewLayer {
+    id: String,
+    opacity: Option<f32>,
+    style: Option<Style>,
 }
 fn indices(s: &Shared, ids: &[String]) -> ApiResult<Vec<usize>> {
     let mut seen = BTreeSet::new();
@@ -305,6 +334,17 @@ pub(super) async fn shared_tile(
     opt: &SharedOptions,
     gpu: bool,
 ) -> ApiResult<image::RgbaImage> {
+    shared_tile_preview(s, tile, ids, opt, gpu, &HashMap::new()).await
+}
+
+async fn shared_tile_preview(
+    s: &Shared,
+    tile: Tile,
+    ids: &[String],
+    opt: &SharedOptions,
+    gpu: bool,
+    overrides: &HashMap<usize, PreviewLayer>,
+) -> ApiResult<image::RgbaImage> {
     let indices = indices(s, ids)?;
     if indices.len() != opt.priorities.len() {
         return Err(bad("invalid shared layer count"));
@@ -322,37 +362,47 @@ pub(super) async fn shared_tile(
         .zip(opt.priorities.iter().copied())
         .filter(|(idx, _)| {
             let cfg = &s.layers[*idx].cfg;
-            cfg.opacity > 0. && tile.z >= cfg.min_zoom && tile.z <= cfg.max_zoom
+            overrides
+                .get(idx)
+                .and_then(|v| v.opacity)
+                .unwrap_or(cfg.opacity)
+                > 0.
+                && tile.z >= cfg.min_zoom
+                && tile.z <= cfg.max_zoom
         });
     let pending = stream::iter(requests)
         .map(|(idx, priority)| async move {
             let layer = &s.layers[idx];
+            let draft = overrides.get(&idx);
+            let style = draft
+                .and_then(|v| v.style.clone())
+                .unwrap_or_else(|| layer.cfg.style.clone());
+            let opacity = draft.and_then(|v| v.opacity).unwrap_or(layer.cfg.opacity);
             let scene = if matches!(layer.cfg.kind, Kind::Raster | Kind::Hillshade) {
                 None
             } else if let Some(local) = &layer.scene {
                 Some(local.clone())
             } else {
                 let source = s.clone();
+                let query_style = style.clone();
                 SourceTask(tokio::spawn(async move {
-                    let style = &source.layers[idx].cfg.style;
-                    Ok(Some(prepare_scene(&source, idx, tile, style).await?))
+                    Ok(Some(prepare_scene(&source, idx, tile, &query_style).await?))
                 }))
                 .join()
                 .await?
             };
-            Ok::<_, ApiError>((idx, priority, scene))
+            Ok::<_, ApiError>((idx, priority, scene, style, opacity))
         })
         .buffered(2);
     futures_util::pin_mut!(pending);
     while let Some(prepared_source) = pending.next().await {
-        let (idx, priority, scene) = prepared_source?;
+        let (idx, priority, scene, style, opacity) = prepared_source?;
         let cfg = &s.layers[idx].cfg;
         let raster_bytes = if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) {
             append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
             flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
             Some(s.tile_wait(idx, tile, gpu).await?)
         } else {
-            let style = cfg.style.clone();
             let mask_id = atlas
                 .resolve(s, idx, tile, style.spatial_mask.as_ref(), true)
                 .await?;
@@ -416,13 +466,13 @@ pub(super) async fn shared_tile(
                 prepared.push(Prepared {
                     id: cfg.id.clone(),
                     priority,
-                    opacity: cfg.opacity,
+                    opacity,
                     style,
                     features,
                     marker,
                 });
             }
-            if cfg.opacity == 1. && RoadNetworkMesh::can_group(&scene, &base) {
+            if opacity == 1. && RoadNetworkMesh::can_group(&scene, &base) {
                 let permit = s
                     .permits
                     .clone()
@@ -441,7 +491,7 @@ pub(super) async fn shared_tile(
                 None
             } else {
                 append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
-                if cfg.opacity == 1. && base.pattern.is_none() {
+                if opacity == 1. && base.pattern.is_none() {
                     let permit = s
                         .permits
                         .clone()
@@ -462,7 +512,7 @@ pub(super) async fn shared_tile(
                     let layer =
                         isolated_vector(s, scene, tile, base, gpu, mask_id, &atlas.coverage)
                             .await?;
-                    shared_overlay::composite_rgba(&mut rgba, &layer, cfg.opacity);
+                    shared_overlay::composite_rgba(&mut rgba, &layer, opacity);
                 }
                 None
             }
@@ -476,7 +526,7 @@ pub(super) async fn shared_tile(
         if layer.dimensions() != (SIZE, SIZE) {
             return Err(bad("source tile has wrong dimensions"));
         }
-        shared_overlay::composite_rgba(&mut rgba, layer.as_raw(), cfg.opacity);
+        shared_overlay::composite_rgba(&mut rgba, layer.as_raw(), opacity);
     }
     append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
     flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
@@ -532,17 +582,85 @@ pub(super) async fn composite_xyz(
         .collect::<Vec<_>>();
     let opts = SharedOptions::parse(ids.len(), q.buffer.as_deref(), q.priorities.as_deref())
         .map_err(bad)?;
-    let layers = indices(&s, &ids)?;
     let gpu = s.use_gpu(q.renderer.as_deref())?;
-    let key = tile_cache::Key::Composite {
-        tile,
-        gpu,
-        layers,
-        priorities: opts.priorities.clone(),
-        buffer_bits: opts.buffer.to_bits(),
+    render_composite(&s, tile, &ids, &opts, gpu, HashMap::new()).await
+}
+
+/// Draft preview never persists or mutates a project. Only configured layer
+/// IDs, vector styles, layer opacity and collision priority are accepted.
+pub(super) async fn composite_preview(
+    State(s): State<Shared>,
+    AxPath((z, x, y)): AxPath<(u8, u32, String)>,
+    Json(req): Json<CompositePreview>,
+) -> ApiResult<Response> {
+    let y = y
+        .strip_suffix(".png")
+        .ok_or_else(|| bad("tile must end with .png"))?
+        .parse::<u32>()
+        .map_err(bad)?;
+    let tile = Tile::new(z, x, y).map_err(bad)?;
+    let ids = req.layers.iter().map(|l| l.id.clone()).collect::<Vec<_>>();
+    let priorities = req
+        .priorities
+        .map(|v| v.iter().map(i32::to_string).collect::<Vec<_>>().join(","));
+    let buffer = req.buffer.map(|n| n.to_string());
+    let opts = SharedOptions::parse_limit(
+        ids.len(),
+        buffer.as_deref(),
+        priorities.as_deref(),
+        MAX_COMPOSITE_LAYERS,
+    )
+    .map_err(bad)?;
+    let layer_indices = indices(&s, &ids)?;
+    let mut overrides = HashMap::new();
+    for (idx, layer) in layer_indices.into_iter().zip(req.layers) {
+        if layer
+            .opacity
+            .is_some_and(|v| !v.is_finite() || !(0. ..=1.).contains(&v))
+        {
+            return Err(bad("layer opacity must be 0..1"));
+        }
+        if let Some(style) = &layer.style {
+            if matches!(s.layers[idx].cfg.kind, Kind::Raster | Kind::Hillshade) {
+                return Err(bad("style overrides apply only to vector layers"));
+            }
+            if serde_json::to_vec(style).map_err(bad)?.len() > MAX_PREVIEW_STYLE_BYTES {
+                return Err(bad("preview style exceeds 16 KiB"));
+            }
+            style.validate().map_err(bad)?;
+        }
+        if layer.style.is_some() || layer.opacity.is_some() {
+            overrides.insert(idx, layer);
+        }
+    }
+    let gpu = s.use_gpu(req.renderer.as_deref())?;
+    render_composite(&s, tile, &ids, &opts, gpu, overrides).await
+}
+
+async fn render_composite(
+    s: &Shared,
+    tile: Tile,
+    ids: &[String],
+    opts: &SharedOptions,
+    gpu: bool,
+    overrides: HashMap<usize, PreviewLayer>,
+) -> ApiResult<Response> {
+    let layers = indices(s, ids)?;
+    let key = if overrides.is_empty() {
+        Some(tile_cache::Key::Composite {
+            tile,
+            gpu,
+            layers,
+            priorities: opts.priorities.clone(),
+            buffer_bits: opts.buffer.to_bits(),
+        })
+    } else {
+        None
     };
-    let cached = s.cache.lock().unwrap().get_fresh(&key);
-    if let Some(data) = cached {
+    if let Some(data) = key
+        .as_ref()
+        .and_then(|k| s.cache.lock().unwrap().get_fresh(k))
+    {
         return Ok(composite_response(data.as_ref().clone(), true));
     }
     let _admission = s.wms_permits.clone().try_acquire_owned().map_err(|_| {
@@ -553,7 +671,7 @@ pub(super) async fn composite_xyz(
     })?;
     let img = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        shared_tile(&s, tile, &ids, &opts, gpu),
+        shared_tile_preview(s, tile, ids, opts, gpu, &overrides),
     )
     .await
     .map_err(|_| {
@@ -566,7 +684,9 @@ pub(super) async fn composite_xyz(
         .await
         .map_err(|e| fail(e.into()))?
         .map_err(fail)?;
-    s.cache.lock().unwrap().put(key, Arc::new(bytes.clone()));
+    if let Some(key) = key {
+        s.cache.lock().unwrap().put(key, Arc::new(bytes.clone()));
+    }
     Ok(composite_response(bytes, false))
 }
 
@@ -590,6 +710,8 @@ mod tests {
     fn limits_validate() {
         assert!(SharedOptions::parse(32, None, None).is_ok());
         assert!(SharedOptions::parse(33, None, None).is_err());
+        assert!(SharedOptions::parse_limit(128, None, None, MAX_COMPOSITE_LAYERS).is_ok());
+        assert!(SharedOptions::parse_limit(129, None, None, MAX_COMPOSITE_LAYERS).is_err());
         assert!(SharedOptions::parse(2, Some("nan"), None).is_err());
         assert!(SharedOptions::parse(2, None, Some("1")).is_err());
         assert_eq!(

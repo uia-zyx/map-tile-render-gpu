@@ -1,6 +1,6 @@
 import {describe,it,expect} from 'vitest';
 import type {Layer} from './types';
-import {sharedSelection,compositeTileUrl,applyWmsShared,possibleSharedOverlay,sharedLayerLimit,roadNetworkGroups} from './sharedComposite';
+import {sharedSelection,compositeBody,compositeIsDraft,rasterMapStyle,compositeTileUrl,applyWmsShared,possibleSharedOverlay,sharedLayerLimit,roadNetworkGroups} from './sharedComposite';
 const layer=(id:string):Layer=>({id,title:id,kind:'geojson',opacity:1,serverOpacity:1,visible:true,min_zoom:0,max_zoom:22,style:null,override:null});
 describe('shared composition',()=>{
  it('preserves paint order and explicit priority, uses scoped XYZ and same WMS order',()=>{
@@ -28,6 +28,23 @@ describe('shared composition',()=>{
   expect(sharedSelection([layer('a')],{},33).config).toBeNull();
   expect(sharedSelection(Array.from({length:9},(_,i)=>layer(String(i))),{},4).config).toBeNull();
   expect(sharedSelection([layer('a'),{...layer('b'),visible:false}],{},4).config?.layers).toEqual(['a']);
+ });
+ it('makes a single POST for draft opacity and vector style instead of falling back',()=>{
+  const base=layer('roads'),style={fill:[.1,.2,.3,1],stroke:[0,0,0,1],point:[0,0,0,1],width:1,radius:2,generalize:false} as NonNullable<Layer['style']>;
+  const c=sharedSelection([{...layer('photo'),kind:'raster',opacity:.25},{...layer('dem'),kind:'hillshade'},{...base,override:style}],{},4,32,128).config!;
+  expect(c.layers).toEqual(['photo','dem','roads']);expect(compositeIsDraft(c)).toBe(true);
+  expect(compositeTileUrl(c,'cpu','/api/projects/monaco')).toBe('/api/projects/monaco/composite/{z}/{x}/{y}.png');
+  expect(JSON.parse(compositeBody(c,'cpu')!)).toEqual({layers:[{id:'photo',opacity:.25},{id:'dem'},{id:'roads',style}],buffer:4,priorities:[0,1,2],renderer:'cpu'});
+ });
+ it('supports all 128 configured leaves; large saved maps still use a cacheable POST',()=>{
+  const many=Array.from({length:128},(_,i)=>layer(String(i)));
+  const c=sharedSelection(many,{},4,32,128).config!;
+  expect(c.layers).toHaveLength(128);expect(compositeIsDraft(c)).toBe(false);expect(c.preview).toHaveLength(128);
+  expect(sharedSelection([...many,layer('overflow')],{},4,32,128).config).toBeNull();
+ });
+ it('exports separate ordered raster sources in a MapLibre style, not invented MVT',()=>{
+  const style=rasterMapStyle([{...layer('photo'),kind:'raster',opacity:.5},{...layer('dem'),kind:'hillshade'},layer('roads'),{...layer('hidden'),visible:false}],'cpu','/api/projects/m','http://localhost:8080');
+  expect(style.version).toBe(8);expect(style.layers.map(l=>l.id)).toEqual(['photo','dem','roads']);expect(style.layers[0].paint['raster-opacity']).toBe(.5);expect(style.sources.roads.type).toBe('raster');expect(style.sources.roads.tiles[0]).toBe('http://localhost:8080/api/projects/m/tiles/roads/{z}/{x}/{y}.png?renderer=cpu');
  });
  it('groups only adjacent saved opaque road layers and preserves intervening layers',()=>{
  const road=(id:string)=>({...layer(id),style:{fill:[0,0,0,0],stroke:[0,0,0,1],point:[0,0,0,0],width:1,radius:0,generalize:false,road_attributes:true}} as Layer);
