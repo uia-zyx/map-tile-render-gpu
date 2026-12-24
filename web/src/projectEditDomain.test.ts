@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree} from './projectEditDomain';
+import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode} from './projectEditDomain';
 import type {ProjectDraft,ProjectNode} from './types';
 describe('project structure',()=>{
  const leaf:ProjectNode={kind:'layer',id:'road',title:'Дороги',source_id:'roads',style:defaultStyle(),visible:true,opacity:1,min_zoom:0,max_zoom:22};
@@ -15,4 +15,20 @@ describe('project structure',()=>{
   const safe=stripUnscopedAssets({...defaultStyle(),pattern:{asset_id:'a'.repeat(64),size:18,gap:5,angle:0,opacity:1},point_asset:{asset_id:'b'.repeat(64),size:16,unit:'px',dpi:96,anchor:'center',angle:0,opacity:1}});
   expect(safe).not.toHaveProperty('pattern');expect(safe).not.toHaveProperty('point_asset');
  });
+ it('narrows configured-source layer zooms inclusively and preserves unrelated tree/styles',()=>{
+  if(leaf.kind!=='layer')throw Error('fixture');
+  const restricted={...leaf,min_zoom:5,max_zoom:12};
+  const sibling={...restricted,id:'sibling'};
+  const d:ProjectDraft={title:'Карта',sources:[{id:'roads',kind:'configured',layer_id:'base'}],nodes:[{kind:'group',id:'transport',title:'Транспорт',children:[restricted,sibling]}]};
+  const inputs={configured:[{id:'base',title:'base',kind:'geojson',visible:true,opacity:1,min_zoom:5,max_zoom:12,style:defaultStyle(),override:null}],catalog:{sources:[],trees:[]}} as Parameters<typeof layerZoomBounds>[2];
+  const bounds=layerZoomBounds(restricted,d,inputs);expect(bounds).toEqual([5,12]);
+  for(const [min_zoom,max_zoom] of [[5,5],[5,12],[12,12],[9,10]])expect(validLayerZoom({...restricted,min_zoom,max_zoom},bounds)).toBe(true);
+  for(const [min_zoom,max_zoom] of [[4,12],[5,13],[10,9],[5.5,12],[-1,22],[5,23]])expect(validLayerZoom({...restricted,min_zoom,max_zoom},bounds)).toBe(false);
+  const updated={...d,nodes:updateNode(d.nodes,'road',n=>n.kind==='layer'?{...n,min_zoom:9,max_zoom:10}:n)};
+  expect(validateProjectTree(updated,inputs)).toBeNull();
+  expect(flatNodes(updated.nodes).find(f=>f.node.id==='road')?.node).toEqual({...restricted,min_zoom:9,max_zoom:10});
+  expect(flatNodes(updated.nodes).find(f=>f.node.id==='sibling')?.node).toEqual(sibling);
+  expect(validateProjectTree({...d,nodes:updateNode(d.nodes,'road',n=>n.kind==='layer'?{...n,min_zoom:4}:n)},inputs)).toContain('Масштабы слоя');
+ });
+
 });

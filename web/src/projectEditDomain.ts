@@ -33,6 +33,18 @@ export function nodeBinding(node:ProjectNode|undefined,draft:ProjectDraft,inputs
  const first=bindings[0];
  return first&&bindings.every(b=>b&&b.source_id===first.source_id&&b.table_id===first.table_id)?first:null;
 }
+type LayerNode=Extract<ProjectNode,{kind:'layer'}>;
+/** A configured alias may narrow, never widen, its operator's zoom bounds. */
+export function layerZoomBounds(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null):[number,number]|null{
+ const source=draft.sources.find(s=>s.id===node.source_id);
+ if(!source)return null;
+ if(source.kind!=='configured')return [0,22];
+ const base=inputs?.configured.find(l=>l.id===source.layer_id);
+ return base&&Number.isInteger(base.min_zoom)&&Number.isInteger(base.max_zoom)&&base.min_zoom>=0&&base.max_zoom<=22&&base.min_zoom<=base.max_zoom?[base.min_zoom,base.max_zoom]:null;
+}
+export function validLayerZoom(node:LayerNode,bounds:[number,number]|null):boolean{
+ return !!bounds&&Number.isInteger(node.min_zoom)&&Number.isInteger(node.max_zoom)&&node.min_zoom>=bounds[0]&&node.max_zoom<=bounds[1]&&node.min_zoom<=node.max_zoom;
+}
 export function validateProjectTree(draft:ProjectDraft,inputs:ActiveInputs|null):string|null{
  const flat=flatNodes(draft.nodes),sources=new Set(draft.sources.map(s=>s.id));
  if(!draft.title.trim()||new TextEncoder().encode(draft.title).length>256)return 'Введите название проекта.';
@@ -40,6 +52,7 @@ export function validateProjectTree(draft:ProjectDraft,inputs:ActiveInputs|null)
  if(sources.size!==draft.sources.length||draft.sources.some(s=>!validProjectId(s.id)))return 'Идентификаторы источников должны быть уникальными.';
  if(new Set(flat.map(f=>f.node.id)).size!==flat.length||flat.some(f=>!validProjectId(f.node.id)||!f.node.title.trim()))return 'Идентификаторы узлов должны быть уникальными; название обязательно.';
  if(flat.some(f=>f.node.kind==='layer'&&!sources.has(f.node.source_id)))return 'Слой ссылается на отсутствующий источник.';
+ if(flat.some(f=>f.node.kind==='layer'&&!validLayerZoom(f.node,layerZoomBounds(f.node,draft,inputs))))return 'Масштабы слоя должны быть целыми z0–22, в пределах разрешённого источника и от меньшего к большему.';
  if(flat.some(f=>!!f.node.filter&&!nodeBinding(f.node,draft,inputs)))return 'Фильтр требует одной совместимой таблицы PostGIS для всех слоёв группы.';
  return null;
 }

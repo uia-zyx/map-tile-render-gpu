@@ -2,7 +2,7 @@ import {useEffect,useRef,useState} from 'react';
 import {Database,FolderPlus,Layers3,Trash2,X} from 'lucide-react';
 import {getJson} from '../api';
 import {normalizeStyle} from '../domain';
-import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,removeNode,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,type ActiveInputs,type AssetRef} from '../projectEditDomain';
+import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,removeNode,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,type ActiveInputs,type AssetRef} from '../projectEditDomain';
 import type {ProjectDraft,ProjectNode,ProjectSource,Style} from '../types';
 type Props={prefix:string;initial:ProjectDraft;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>};
 type Column={name:string;kind:'integer'|'number'|'boolean'|'text'|'uuid'|'geometry'|'unsupported';operators:string[]};
@@ -45,6 +45,12 @@ export function ProjectStructureEditor(p:Props){
   const filter={op,column,...(op.startsWith('is_')?{}:{value:v})};
   setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>({...n,filter}))}));setError('');
  }
+ const leaf=current?.node.kind==='layer'?current.node:null,zoomBounds=leaf?layerZoomBounds(leaf,draft,inputs):null;
+ const zoomChoices=(lo:number,hi:number)=>Array.from({length:Math.max(0,hi-lo+1)},(_,i)=>lo+i);
+ function setLayerZoom(key:'min_zoom'|'max_zoom',zoom:number){
+  if(!leaf||!zoomBounds||!Number.isInteger(zoom)||zoom<zoomBounds[0]||zoom>zoomBounds[1]||key==='min_zoom'&&zoom>leaf.max_zoom||key==='max_zoom'&&zoom<leaf.min_zoom)return;
+  setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>n.kind==='layer'?{...n,[key]:zoom}:n)}));setError('');
+ }
  function used(id:string){return flat.some(f=>f.node.kind==='layer'&&f.node.source_id===id);}
  async function apply(){const invalid=validateProjectTree(draft,inputs);if(invalid){setError(invalid);return;}setBusy(true);setError('');try{await p.onApply(draft);}catch(e){setError(e instanceof Error?e.message:'Не удалось активировать проект');}finally{setBusy(false);}}
  return <dialog ref={ref} className="project-structure-modal" aria-label="Редактор структуры проекта" onCancel={e=>{e.preventDefault();if(!busy)p.onClose();}}>
@@ -74,6 +80,7 @@ export function ProjectStructureEditor(p:Props){
    {current&&<section className="inspector-section"><div className="section-title">Свойства: {current.node.title}</div>
     <label className="field">Название<input value={current.node.title} aria-label="Название выбранного узла" onChange={e=>setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>({...n,title:e.target.value}))}))}/></label>
     <label className="field">Переместить в группу<select aria-label="Переместить узел" value={current.parent??''} onChange={e=>setDraft(d=>({...d,nodes:moveNode(d.nodes,current.node.id,e.target.value||null)}))}><option value="">Корень</option>{groups.filter(g=>g.node.id!==current.node.id&&!(current.node.kind==='group'&&flatNodes(current.node.children).some(n=>n.node.id===g.node.id))).map(g=><option key={g.node.id} value={g.node.id}>{g.node.title}</option>)}</select></label>
+    {leaf&&<><div className="section-title">Масштабы видимости слоя</div>{zoomBounds?<><div className="field-grid"><label className="field">Минимальный масштаб слоя<select aria-label="Минимальный масштаб слоя" value={leaf.min_zoom} onChange={e=>setLayerZoom('min_zoom',Number(e.target.value))}>{zoomChoices(zoomBounds[0],Math.min(zoomBounds[1],leaf.max_zoom)).map(z=><option key={z} value={z}>z{z}</option>)}</select></label><label className="field">Максимальный масштаб слоя<select aria-label="Максимальный масштаб слоя" value={leaf.max_zoom} onChange={e=>setLayerZoom('max_zoom',Number(e.target.value))}>{zoomChoices(Math.max(zoomBounds[0],leaf.min_zoom),zoomBounds[1]).map(z=><option key={z} value={z}>z{z}</option>)}</select></label></div><p className="small muted">Слой виден от z{leaf.min_zoom} до z{leaf.max_zoom} включительно; допустимо источником z{zoomBounds[0]}–{zoomBounds[1]}. При меньшем z карта более обзорная. Применяется к XYZ, WMS и ZIP после активации.</p></>:<p className="small warning-text">Не удалось определить допустимые масштабы источника.</p>}</>}
     <div className="section-title">Типизированный фильтр</div>
     {!!current.node.filter&&<div><pre>{JSON.stringify(current.node.filter,null,2)}</pre><button className="text-button" onClick={()=>setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>{const {filter:_,...rest}=n;return rest as ProjectNode;})}))}>Снять фильтр</button></div>}
     {!binding?<p className="small muted">Для фильтра нужна одна совместимая таблица PostGIS во всех слоях узла. Локальные GeoJSON не фильтруются в этой версии.</p>:metaError?<p className="notice warning">{metaError}</p>:!meta?<p className="small muted">Загружаем метаданные таблицы…</p>:<>
