@@ -8,6 +8,7 @@ import {GeneralizationOptions} from './GeneralizationOptions';
 import {PointDeclutterOptions} from './PointDeclutterOptions';
 import {BuildingAggregationOptions} from './BuildingAggregationOptions';
 import {LineAppearanceOptions} from './LineAppearanceOptions';
+import {MaskAttributeField} from './MaskAttributeField';
 import {CasingOptions,SymbolOptions,HatchOptions} from './SymbolizationOptions';
 import {FontCatalogDialog,fontDisplayName} from './FontCatalogDialog';
 type Props={spatialMaskSupport?:boolean;layers?:Layer[];lineOptionsSupport?:boolean;pointOutlineSupport?:boolean;featureFillSupport?:boolean;layer:Layer;zoom:number;onApply:(s:Style|null)=>void;templates:Template[];onSaveTemplate:(t:Template)=>boolean;labelSupport:boolean;dashSupport:boolean;casingSupport:boolean;symbolSupport:boolean;hatchSupport:boolean;patternSupport?:boolean;pointAssetSupport?:boolean;civilSymbolSupport?:boolean;patternPrefix?:string;labelFonts?:unknown};
@@ -47,7 +48,7 @@ export function StyleEditor(p:Props){
    {p.lineOptionsSupport&&<LineAppearanceOptions style={draft} zoom={p.zoom} onChange={edit}/>}
   </div>}
   {point&&<div className="style-block"><div className="block-heading"><MapPin size={15}/> Точки</div>{p.civilSymbolSupport&&<label className="checkbox-row"><input type="checkbox" checked={!!draft.civil_symbols} onChange={e=>edit({civil_symbols:e.target.checked,point_asset:null})}/>Автоматические гражданские условные знаки</label>}{draft.civil_symbols?<><label className="checkbox-row"><input type="checkbox" checked={!!draft.civil_symbols_monochrome} onChange={e=>edit({civil_symbols_monochrome:e.target.checked})}/>Чёрные топографические знаки</label><label className="checkbox-row"><input type="checkbox" checked={!!draft.civil_symbols_fallback} onChange={e=>edit({civil_symbols_fallback:e.target.checked})}/>Резервный знак по классу объекта</label><p className="small muted">66 оригинальных знаков, размер 10–14 px. Порог зависит от класса и масштаба.</p></>:<>{!draft.point_asset&&<><ColorField name="Маркер" value={draft.point} onChange={point=>edit({point})}/><NumberField name="Радиус, px" value={draft.radius} min={0} max={64} onChange={radius=>edit({radius})}/></>}{!draft.point_asset&&p.symbolSupport&&<SymbolOptions style={draft} onChange={edit}/>} {p.pointAssetSupport&&<PointAssetOptions style={draft} onChange={edit} prefix={p.patternPrefix}/>}</>}</div>}
-  {(line||polygon)&&p.spatialMaskSupport&&<SpatialMaskOptions style={draft} target={p.layer.id} layers={p.layers??[]} line={line} polygon={polygon} onChange={edit}/>}
+  {(line||polygon)&&p.spatialMaskSupport&&<SpatialMaskOptions style={draft} target={p.layer.id} layers={p.layers??[]} prefix={p.patternPrefix} line={line} polygon={polygon} onChange={edit}/>}
   {point&&p.pointOutlineSupport&&<div className="style-block"><div className="block-heading">Обводка значков</div><label className="checkbox-row"><input type="checkbox" checked={!!draft.point_outline} onChange={e=>edit({point_outline:e.target.checked?{color:[1,.98,.93,.95],width:1.25}:null})}/>Контур вокруг знака</label>{draft.point_outline&&<><ColorField name="Цвет обводки" value={draft.point_outline.color} onChange={color=>edit({point_outline:{...draft.point_outline!,color}})}/><NumberField name="Ширина обводки, px" value={draft.point_outline.width} min={0} max={4} step={.25} onChange={width=>edit({point_outline:{...draft.point_outline!,width}})}/><p className="small muted">Рисуется вокруг силуэта PNG/SVG, автоматического или геометрического знака непосредственно сервером, с учётом коллизий.</p></>}</div>}
   <p className="small muted">Параметры в пикселях рендера, не в миллиметрах печатной карты; официальный масштабный каталог условных знаков не реализован полностью.</p>
   <div className="style-block"><div className="block-heading"><SlidersHorizontal size={15}/> Генерализация</div><label className="checkbox-row"><input type="checkbox" checked={draft.generalize} onChange={e=>edit({generalize:e.target.checked})}/>Упрощение на малых масштабах</label><FeatureZoomOptions style={draft} onChange={edit}/><GeneralizationOptions style={draft} onChange={edit} point={point} line={line} polygon={polygon}/><PointDeclutterOptions style={draft} onChange={edit} point={point}/>{polygon&&<BuildingAggregationOptions style={draft} onChange={edit} zoom={p.zoom} layer={p.layer}/>}</div>
@@ -80,7 +81,7 @@ export function StyleEditor(p:Props){
  </div>
 }
 
-function SpatialMaskOptions({style,target,layers,line,polygon,onChange}:{style:Style;target:string;layers:Layer[];line:boolean;polygon:boolean;onChange:(s:Partial<Style>)=>void}){
+function SpatialMaskOptions({style,target,layers,prefix,line,polygon,onChange}:{style:Style;target:string;layers:Layer[];prefix?:string;line:boolean;polygon:boolean;onChange:(s:Partial<Style>)=>void}){
  const options=layers.filter(l=>l.id!==target&&!['raster','hillshade'].includes(l.kind)&&(!l.geometry_type||/polygon|unknown|geometry|collection|mixed/i.test(l.geometry_type)));
  const m=style.spatial_mask;
  const newSource=(id:string):MaskSource=>({layer_id:id,operation:'include',filter:null,buffer_m:0,min_zoom:0,max_zoom:22});
@@ -101,12 +102,12 @@ function SpatialMaskOptions({style,target,layers,line,polygon,onChange}:{style:S
     <NumberField name="Буфер вокруг полигона, м" value={s.buffer_m} min={0} max={100} step={1} onChange={buffer_m=>patchSource(i,{buffer_m})}/>
     <div className="field-grid"><NumberField name="От z" value={s.min_zoom} min={0} max={s.max_zoom} step={1} onChange={n=>patchSource(i,{min_zoom:Math.round(n)})}/><NumberField name="До z" value={s.max_zoom} min={s.min_zoom} max={22} step={1} onChange={n=>patchSource(i,{max_zoom:Math.round(n)})}/></div>
     <label className="checkbox-row"><input type="checkbox" checked={!!s.filter} onChange={e=>patchSource(i,{filter:e.target.checked?{field:'category',op:'in',values:['residential']}:null})}/>Условие по атрибуту</label>
-    {s.filter&&<><label className="field">Поле<input maxLength={128} value={s.filter.field} placeholder="category или tags.landuse" onChange={e=>patchSource(i,{filter:{...s.filter!,field:e.target.value}})}/></label>
+    {s.filter&&<><MaskAttributeField key={s.layer_id} source={options.find(l=>l.id===s.layer_id)} prefix={prefix} value={s.filter.field} onChange={field=>patchSource(i,{filter:{...s.filter!,field}})}/>
      <label className="field">Сравнение<select value={s.filter.op} onChange={e=>patchSource(i,{filter:{...s.filter!,op:e.target.value as 'in'|'not_in'}})}><option value="in">В списке</option><option value="not_in">Не в списке</option></select></label>
      <label className="field">Значения через запятую<input value={s.filter.values.join(',')} onChange={e=>patchSource(i,{filter:{...s.filter!,values:e.target.value.split(',').map(v=>v.trim())}})}/></label></>}
    </div>)}
    <button className="secondary wide" disabled={m.sources.length>=4||!options.length} onClick={()=>patch({sources:[...m.sources,newSource(options[0].id)]})}>Добавить слой маски</button>
-   <small>До четырёх источников; объединение и вычитание. Буфер ограничен 128 пикселями на высоких масштабах; альфа внутреннего цвета умножается на исходную прозрачность.</small>
+   <small>До четырёх источников; объединение и вычитание. Условия сравнивают свойства объектов как значения, не выполняют SQL. Отсутствующее свойство не участвует в маске. Буфер ограничен 128 пикселями на высоких масштабах; альфа внутреннего цвета умножается на исходную прозрачность.</small>
   </>}
  </details>;
 }

@@ -144,3 +144,14 @@
 .svg-layer-list button[aria-pressed=true]{outline:1px solid #14839a;border-color:#14839a}.svg-layer-actions{justify-content:flex-start}
 .svg-doc-actions{position:relative;display:flex;flex-wrap:wrap;gap:6px}.svg-doc-actions button{white-space:normal}.svg-hidden-input{position:absolute;left:0;top:0;width:1px;min-width:0;max-width:1px;height:1px;min-height:0;padding:0;border:0;clip-path:inset(50%);overflow:hidden;opacity:0;pointer-events:none}
 @media(max-width:640px){.svg-editor-modal{padding:10px}.svg-editor-layout,.svg-editor-toolbar{grid-template-columns:minmax(0,1fr)}.svg-history{grid-column:auto}.svg-tools button{min-width:36px;min-height:36px}.svg-workspace{padding:8px}.svg-scroll-viewport{max-height:min(60dvh,420px)}}
+/* Universal typed condition editor: nested cards without horizontal scrolling. */
+.filter-tree,.filter-tree-condition,.filter-tree-group{display:grid;gap:8px;min-width:0;}
+.filter-tree-condition,.filter-tree-group{border:1px solid var(--line);border-radius:8px;padding:8px;background:var(--surface);}
+.filter-tree-group{margin:0;min-inline-size:0;}
+.filter-tree-group legend{font-size:11px;font-weight:650;color:var(--muted);max-width:100%;overflow-wrap:anywhere;padding:0 4px;}
+.filter-tree-head{display:flex;align-items:end;gap:5px;flex-wrap:wrap;min-width:0;}
+.filter-tree-head>.field{flex:1 1 130px;min-width:0;}
+.filter-tree-actions{display:flex;justify-content:flex-end;gap:4px;flex-wrap:wrap;}
+.filter-tree-actions button{width:26px;min-height:26px;padding:2px;}
+.filter-tree-group .filter-tree-group{padding:5px;border-left:2px solid var(--accent);}
+.filter-tree .field-grid{grid-template-columns:repeat(auto-fit,minmax(100px,1fr));}

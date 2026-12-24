@@ -687,6 +687,10 @@ pub fn compile_filter(
 pub struct PreviewRequest {
     #[serde(default)]
     filter: Option<FilterExpr>,
+    /// Optional explicit projection for a generated template only. Column
+    /// names are resolved against discovered scalar metadata; never raw SQL.
+    #[serde(default)]
+    columns: Option<Vec<String>>,
     #[serde(default = "default_preview_limit")]
     limit: u32,
 }
@@ -694,12 +698,50 @@ fn default_preview_limit() -> u32 {
     100
 }
 fn preview_query(table: &TableMetadata, filter: Option<&FilterExpr>, limit: u32) -> Result<Value> {
+    preview_query_with_columns(table, filter, limit, None)
+}
+fn validate_projection_names(columns: Option<&[String]>) -> Result<()> {
+    if let Some(columns) = columns {
+        ensure!(
+            (1..=32).contains(&columns.len())
+                && columns.iter().collect::<HashSet<_>>().len() == columns.len(),
+            "select 1..=32 distinct columns"
+        );
+        for name in columns {
+            identifier(name)?;
+        }
+    }
+    Ok(())
+}
+fn preview_query_with_columns(
+    table: &TableMetadata,
+    filter: Option<&FilterExpr>,
+    limit: u32,
+    columns: Option<&[String]>,
+) -> Result<Value> {
     ensure!(
         (1..=MAX_PREVIEW_LIMIT).contains(&limit),
         "preview limit must be 1..=1000"
     );
     identifier(&table.schema)?;
     identifier(&table.table)?;
+    validate_projection_names(columns)?;
+    let projection = if let Some(columns) = columns {
+        for name in columns {
+            ensure!(
+                table.columns.iter().any(|c| c.name == *name
+                    && !matches!(c.kind, ColumnKind::Geometry | ColumnKind::Unsupported)),
+                "unknown or unsupported projection column"
+            );
+        }
+        columns
+            .iter()
+            .map(|name| format!("t.\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        "t.*".to_owned()
+    };
     let compiled = filter.map(|f| compile_filter(f, table, 1)).transpose()?;
     let mut params = compiled
         .as_ref()
@@ -717,7 +759,7 @@ fn preview_query(table: &TableMetadata, filter: Option<&FilterExpr>, limit: u32)
         .map(|c| format!(" WHERE {}", c.predicate))
         .unwrap_or_default();
     Ok(
-        json!({"sql":format!("SELECT t.* FROM \"{}\".\"{}\" AS t{} LIMIT ${limit_index}::bigint",table.schema,table.table,clause),"parameters":params,"limit":limit,"executed":false}),
+        json!({"sql":format!("SELECT {projection} FROM \"{}\".\"{}\" AS t{} LIMIT ${limit_index}::bigint",table.schema,table.table,clause),"parameters":params,"limit":limit,"executed":false}),
     )
 }
 struct CatalogError(StatusCode, String);
@@ -790,11 +832,18 @@ pub async fn project_query_preview(
     req: PreviewRequest,
 ) -> std::result::Result<Value, (StatusCode, String)> {
     let bad_request = |e: anyhow::Error| (StatusCode::BAD_REQUEST, e.to_string());
+    validate_projection_names(req.columns.as_deref()).map_err(bad_request)?;
     let filter = preview_bound_filter(binding, req.filter, req.limit).map_err(bad_request)?;
     let table = discover(catalog, binding.source_id(), &binding.table.id)
         .await
         .map_err(|e| (e.0, e.1))?;
-    preview_query(&table, filter.as_ref(), req.limit).map_err(bad_request)
+    match req.columns.as_deref() {
+        Some(columns) => {
+            preview_query_with_columns(&table, filter.as_ref(), req.limit, Some(columns))
+        }
+        None => preview_query(&table, filter.as_ref(), req.limit),
+    }
+    .map_err(bad_request)
 }
 /// Read-only, bounded sampling tool for explicitly enabled AI agents.
 /// Only administrator-allowlisted scalar columns of the selected catalog leaf;
@@ -901,10 +950,16 @@ async fn preview(
     if let Some(filter) = &req.filter {
         filter.validate().map_err(bad)?;
     }
+    validate_projection_names(req.columns.as_deref()).map_err(bad)?;
     let table = discover(&catalog, &sid, &tid).await?;
-    Ok(Json(
-        preview_query(&table, req.filter.as_ref(), req.limit).map_err(bad)?,
-    ))
+    let template = match req.columns.as_deref() {
+        Some(columns) => {
+            preview_query_with_columns(&table, req.filter.as_ref(), req.limit, Some(columns))
+        }
+        None => preview_query(&table, req.filter.as_ref(), req.limit),
+    }
+    .map_err(bad)?;
+    Ok(Json(template))
 }
 pub fn router(catalog: Arc<Catalog>) -> Router {
     Router::new()
@@ -955,6 +1010,48 @@ mod tests {
     }
     fn config() -> CatalogConfig {
         serde_json::from_value(json!({"sources":[{"id":"city","title":"City","dsn_env":"MAP_PRIVATE_DSN","tables":[{"id":"places","schema":"map_tile_test","table":"places","geometry_column":"geom"}]}],"trees":[{"source_id":"city","table_id":"places","nodes":[{"kind":"group","id":"g","title":"Rank","filter":{"op":"gte","column":"rank","value":1},"children":[{"kind":"group","id":"inner","title":"Open","filter":{"op":"eq","column":"open","value":true},"children":[{"kind":"layer","layer_id":"leaf","filter":{"op":"eq","column":"id","value":"A"}}]}]}]}]})).unwrap()
+    }
+
+    #[test]
+    fn visual_preview_projection_is_typed_and_never_executed() {
+        let table = sample_meta();
+        let injection = "'; DROP TABLE places; --";
+        let conditions = expr(
+            json!({"op":"and","children":[{"op":"eq","column":"id","value":injection},{"op":"or","children":[{"op":"gt","column":"rank","value":5},{"op":"is_null","column":"uid"}]}]}),
+        );
+        let result = preview_query_with_columns(
+            &table,
+            Some(&conditions),
+            20,
+            Some(&["id".into(), "rank".into()]),
+        )
+        .unwrap();
+        assert_eq!(result["executed"], false);
+        assert!(result["sql"]
+            .as_str()
+            .unwrap()
+            .starts_with("SELECT t.\"id\", t.\"rank\" FROM "));
+        assert!(result["sql"].as_str().unwrap().contains(" OR "));
+        assert!(!result.to_string().contains(injection));
+        assert!(preview_query(&table, None, 1).unwrap()["sql"]
+            .as_str()
+            .unwrap()
+            .starts_with("SELECT t.* FROM "));
+        for invalid in [
+            vec![],
+            vec!["id".into(), "id".into()],
+            vec!["geom".into()],
+            vec!["stamp".into()],
+            vec!["missing".into()],
+            vec!["id;DROP TABLE x".into()],
+            vec!["strange-name".into()],
+            vec!["id".into(); 33],
+        ] {
+            assert!(
+                preview_query_with_columns(&table, None, 1, Some(&invalid)).is_err(),
+                "{invalid:?}"
+            );
+        }
     }
 
     #[test]

@@ -1859,6 +1859,31 @@ mod tests {
             let preview = value(&preview);
             assert_eq!(preview["parameters"].as_array().unwrap().len(), 4);
             assert!(!preview.to_string().contains("literal-not-displayed"));
+            let active_before = get_active(&routes, slug).await;
+            let (st, preview)=call(&routes,"POST",&preview_path,Some(json!({"limit":7,"columns":["id"],"filter":{"op":"or","children":[{"op":"eq","column":"id","value":"literal-not-displayed"},{"op":"ne","column":"id","value":"hidden-parameter"}]}}))).await;
+            assert_eq!(st, StatusCode::OK);
+            let preview = value(&preview);
+            assert_eq!(preview["executed"], false);
+            assert_eq!(preview["parameters"].as_array().unwrap().len(), 5);
+            assert!(preview["sql"]
+                .as_str()
+                .unwrap()
+                .starts_with("SELECT t.\"id\" FROM "));
+            assert!(preview["sql"].as_str().unwrap().contains(" OR "));
+            assert!(preview["sql"].as_str().unwrap().contains(" AND "));
+            assert!(!preview.to_string().contains("literal-not-displayed"));
+            assert!(!preview.to_string().contains("hidden-parameter"));
+            assert_eq!(get_active(&routes, slug).await, active_before);
+            for invalid in [
+                json!({"columns":["geom"]}),
+                json!({"columns":["id","id"]}),
+                json!({"columns":["id;DROP TABLE x"]}),
+            ] {
+                assert_eq!(
+                    call(&routes, "POST", &preview_path, Some(invalid)).await.0,
+                    StatusCode::BAD_REQUEST
+                );
+            }
             assert_eq!(
                 call(
                     &routes,
@@ -1887,6 +1912,25 @@ mod tests {
             let img = image::load_from_memory(&tile).unwrap().to_rgba8();
             assert!(img.get_pixel(present.0, present.1).0[3] > 0);
             assert_eq!(img.get_pixel(absent.0, absent.1).0[3], 0);
+
+            // The visual tree must also be activated and executed by the
+            // existing read-only renderer, not merely serialized as a hint.
+            // OR with an impossible alternative leaves the original leaf
+            // selection intact, and ancestor filters still exclude the other row.
+            let mut nested = active_before.clone();
+            let original = nested["nodes"][0]["children"][0]["filter"].clone();
+            nested["nodes"][0]["children"][0]["filter"] = json!({
+                "op":"and","children":[
+                    {"op":"or","children":[original,{"op":"eq","column":"id","value":"impossible-row"}]},
+                    {"op":"is_not_null","column":"id"}
+                ]
+            });
+            assert_eq!(call(&routes,"PUT",&path,Some(nested.clone())).await.0,StatusCode::OK);
+            assert_eq!(get_active(&routes,slug).await,nested);
+            let (st, nested_tile) = call(&routes,"GET",
+                &format!("{path}/tiles/same/0/0/0.png?renderer=cpu"),None).await;
+            assert_eq!(st,StatusCode::OK);
+            assert_eq!(image::load_from_memory(&nested_tile).unwrap().to_rgba8(),img);
         }
     }
 }

@@ -2,6 +2,8 @@ import {useEffect,useRef,useState} from 'react';
 import {Database,FolderPlus,Layers3,Trash2,X,ChevronUp,ChevronDown,Upload} from 'lucide-react';
 import {CompositionOptions} from './CompositionOptions';
 import {HillshadeOptions} from './HillshadeOptions';
+import {FilterTreeBuilder} from './FilterTreeBuilder';
+import {buildFilter,filterError,filterSummary,newCondition,restoreFilter,type FilterColumn,type FilterDraft} from '../filterDomain';
 import {defaultHillshadeSettings} from '../hillshadeDomain';
 import {getJson} from '../api';
 import {normalizeStyle} from '../domain';
@@ -9,19 +11,23 @@ import {moveProjectSibling} from '../projectDomain';
 import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,removeNode,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,configuredLayer,assetKind,assetTitle,uploadLimit,suggestedSourceId,DATASET_FORMATS,type UploadedAsset,type ActiveInputs,type AssetRef} from '../projectEditDomain';
 import type {ProjectDraft,ProjectNode,ProjectSource,Style} from '../types';
 type Props={prefix:string;initial:ProjectDraft;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>};
-type Column={name:string;kind:'integer'|'number'|'boolean'|'text'|'uuid'|'geometry'|'unsupported';operators:string[]};
-type Meta={columns:Column[]};
-const opTitle:Record<string,string>={eq:'Равно',ne:'Не равно',lt:'Меньше',lte:'Меньше или равно',gt:'Больше',gte:'Больше или равно',is_null:'Пусто',is_not_null:'Не пусто'};
+type Meta={columns:FilterColumn[]};
 export function ProjectStructureEditor(p:Props){
  const ref=useRef<HTMLDialogElement>(null),[draft,setDraft]=useState<ProjectDraft>(p.initial),[inputs,setInputs]=useState<ActiveInputs|null>(null),[assets,setAssets]=useState<AssetRef[]>([]),[loadError,setLoadError]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
  const [sourceKind,setSourceKind]=useState<ProjectSource['kind']>('configured'),[sourceId,setSourceId]=useState(''),[choice,setChoice]=useState(''),[table,setTable]=useState(''),[nodeKind,setNodeKind]=useState<ProjectNode['kind']>('layer'),[nodeId,setNodeId]=useState(''),[nodeTitle,setNodeTitle]=useState(''),[nodeSource,setNodeSource]=useState(''),[parent,setParent]=useState(''),[selected,setSelected]=useState('');
  const [uploadFile,setUploadFile]=useState<File|null>(null),[uploadBusy,setUploadBusy]=useState(false),[uploadMessage,setUploadMessage]=useState(''),[uploadError,setUploadError]=useState(''),fileInput=useRef<HTMLInputElement>(null);
- const [meta,setMeta]=useState<Meta|null>(null),[metaError,setMetaError]=useState(''),[column,setColumn]=useState(''),[op,setOp]=useState('eq'),[value,setValue]=useState('');
+ const [metadata,setMetadata]=useState<{path:string;data:Meta}|null>(null),[metaError,setMetaError]=useState(''),[filterDraft,setFilterDraft]=useState<FilterDraft|null>(null),[filterOwner,setFilterOwner]=useState(''),[restoreError,setRestoreError]=useState('');
  useEffect(()=>{const dialog=ref.current;dialog?.showModal();return()=>dialog?.close();},[]);
  useEffect(()=>{const ctrl=new AbortController();Promise.all([getJson<ActiveInputs>(p.prefix+'/available-sources',ctrl.signal),getJson<{assets:AssetRef[]}>(p.prefix+'/assets',ctrl.signal)]).then(([a,b])=>{if(!ctrl.signal.aborted){setInputs(a);setAssets(b.assets.filter(x=>assetKind(x)!==null));}}).catch(e=>{if(!ctrl.signal.aborted)setLoadError('Источники недоступны: '+e.message)});return()=>ctrl.abort();},[p.prefix]);
  const flat=flatNodes(draft.nodes),groups=flat.filter(f=>f.node.kind==='group'),current=flat.find(f=>f.node.id===selected),binding=nodeBinding(current?.node,draft,inputs),bindingPath=binding?p.prefix+'/catalog/'+encodeURIComponent(binding.source_id)+'/'+encodeURIComponent(binding.table_id):'';
- useEffect(()=>{setMeta(null);setMetaError('');setColumn('');setValue('');if(!bindingPath)return;const ctrl=new AbortController();getJson<Meta>(bindingPath,ctrl.signal).then(m=>{if(!ctrl.signal.aborted){setMeta(m);const c=m.columns.find(c=>c.operators.length);if(c){setColumn(c.name);setOp(c.operators[0]);}}}).catch(e=>{if(!ctrl.signal.aborted)setMetaError('Метаданные таблицы недоступны: '+e.message)});return()=>ctrl.abort();},[bindingPath]);
- const availableTable=inputs?.catalog.sources.find(s=>s.id===choice)?.tables??[],sourceTaken=draft.sources.some(s=>s.id===sourceId),nodeTaken=flat.some(f=>f.node.id===nodeId),selectedColumn=meta?.columns.find(c=>c.name===column);
+ const meta=metadata?.path===bindingPath?metadata.data:null;
+ useEffect(()=>{setMetadata(null);setMetaError('');if(!bindingPath)return;const ctrl=new AbortController();getJson<Meta>(bindingPath,ctrl.signal).then(m=>{if(!ctrl.signal.aborted){if(!Array.isArray(m.columns))throw Error('Некорректные метаданные');setMetadata({path:bindingPath,data:m});}}).catch(e=>{if(!ctrl.signal.aborted)setMetaError('Метаданные таблицы недоступны: '+e.message)});return()=>ctrl.abort();},[bindingPath]);
+ useEffect(()=>{setFilterOwner(current?.node.id??'');setFilterDraft(null);setRestoreError('');if(!current||!meta||!bindingPath)return;try{setFilterDraft(current.node.filter==null?newCondition(meta.columns):restoreFilter(current.node.filter));}catch(e){setRestoreError(e instanceof Error?e.message:'Сохранённое условие недоступно для редактирования.');}},[current?.node.id,current?.node.filter,meta,bindingPath]);
+ const availableTable=inputs?.catalog.sources.find(s=>s.id===choice)?.tables??[],sourceTaken=draft.sources.some(s=>s.id===sourceId),nodeTaken=flat.some(f=>f.node.id===nodeId);
+ const currentFilter=filterOwner===current?.node.id?filterDraft:null;
+ const conditionError=currentFilter&&meta?filterError(currentFilter,meta.columns):'';
+ const inherited:Array<{title:string;filter:unknown}>=[];for(let parentId=current?.parent;parentId;){const ancestor=flat.find(f=>f.node.id===parentId);if(!ancestor)break;if(ancestor.node.filter!=null)inherited.unshift({title:ancestor.node.title,filter:ancestor.node.filter});parentId=ancestor.parent;}
+
  async function uploadDataset(){
   if(!uploadFile||uploadBusy)return;
   const limit=uploadLimit(uploadFile.name);
@@ -59,14 +65,9 @@ export function ProjectStructureEditor(p:Props){
   setDraft(d=>({...d,nodes:addNode(d.nodes,parent||null,node)}));setSelected(nodeId);setNodeId('');setNodeTitle('');setError('');
  }
  function applyFilter(){
-  if(!current||!selectedColumn||!selectedColumn.operators.includes(op))return;
-  let v:unknown=value;
-  if(!op.startsWith('is_')){
-    if(selectedColumn.kind==='integer'||selectedColumn.kind==='number'){if(!value.trim()||!Number.isFinite(Number(value))||selectedColumn.kind==='integer'&&!Number.isSafeInteger(Number(value))){setError('Введите корректное число.');return;}v=Number(value);}
-    if(selectedColumn.kind==='boolean'){if(!['true','false'].includes(value)){setError('Выберите логическое значение.');return;}v=value==='true';}
-  }
-  const filter={op,column,...(op.startsWith('is_')?{}:{value:v})};
-  setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>({...n,filter}))}));setError('');
+  if(!current||!currentFilter||!meta||!binding)return;
+  try{const filter=buildFilter(currentFilter,meta.columns);setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>({...n,filter}))}));setError('');}
+  catch(e){setError(e instanceof Error?e.message:'Проверьте условия.');}
  }
  const leaf=current?.node.kind==='layer'?current.node:null,zoomBounds=leaf?layerZoomBounds(leaf,draft,inputs):null;
  const base=leaf?configuredLayer(leaf,draft,inputs):undefined;
@@ -120,13 +121,14 @@ export function ProjectStructureEditor(p:Props){
      {leaf.hillshade&&<button className="secondary wide" disabled={busy} onClick={()=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>{if(n.kind!=='layer')return n;const {hillshade:_,...rest}=n;return rest;})}))}>Восстановить настройки источника</button>}
      <p className="small muted">Поместите отмывку над цветным рельефом и настройте композицию: например, мягкий свет или умножение.</p>
     </>}
-    <div className="section-title">Типизированный фильтр</div>
-    {!!current.node.filter&&<div><pre>{JSON.stringify(current.node.filter,null,2)}</pre><button className="text-button" onClick={()=>setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>{const {filter:_,...rest}=n;return rest as ProjectNode;})}))}>Снять фильтр</button></div>}
-    {!binding?<p className="small muted">Для фильтра нужна одна совместимая таблица PostGIS во всех слоях узла. Файлы проекта не поддерживают фильтры PostGIS.</p>:metaError?<p className="notice warning">{metaError}</p>:!meta?<p className="small muted">Загружаем метаданные таблицы…</p>:<>
-      <label className="field">Атрибут<select aria-label="Атрибут фильтра" value={column} onChange={e=>{setColumn(e.target.value);setOp(meta.columns.find(c=>c.name===e.target.value)?.operators[0]??'eq');setValue('');}}>{meta.columns.filter(c=>c.operators.length).map(c=><option key={c.name} value={c.name}>{c.name} · {c.kind}</option>)}</select></label>
-      <label className="field">Оператор<select aria-label="Оператор фильтра" value={op} onChange={e=>setOp(e.target.value)}>{selectedColumn?.operators.map(o=><option key={o} value={o}>{opTitle[o]??o}</option>)}</select></label>
-      {!op.startsWith('is_')&&<label className="field">Значение{selectedColumn?.kind==='boolean'?<select aria-label="Значение фильтра" value={value} onChange={e=>setValue(e.target.value)}><option value="">Выберите</option><option value="true">Да</option><option value="false">Нет</option></select>:<input aria-label="Значение фильтра" value={value} onChange={e=>setValue(e.target.value)} maxLength={512}/>}</label>}
-      <button className="secondary wide" disabled={!selectedColumn} onClick={applyFilter}>{current.node.filter?'Заменить фильтр':'Добавить фильтр'}</button>
+    <div className="section-title">Фильтр объектов</div>
+    {inherited.length>0&&<div className="style-block"><strong>Условия родителей (действуют вместе)</strong>{inherited.map((entry,i)=><p key={i} className="small" style={{overflowWrap:'anywhere'}}>{entry.title}: {filterSummary(entry.filter)}</p>)}</div>}
+    {!!current.node.filter&&<div className="style-block"><p className="small" style={{overflowWrap:'anywhere'}}>Текущее условие: {filterSummary(current.node.filter)}</p><button className="text-button" onClick={()=>setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>{const {filter:_,...rest}=n;return rest as ProjectNode;})}))}>Снять фильтр</button></div>}
+    {!binding?<p className="small muted">Для фильтра нужна одна совместимая таблица PostGIS во всех слоях узла. Файлы проекта не поддерживают фильтры PostGIS.</p>:metaError?<p className="notice warning">{metaError}</p>:!meta?<p className="small muted">Загружаем метаданные таблицы…</p>:restoreError?<p className="notice warning">{restoreError} Условие сохранено без изменений. Чтобы создать новое, сначала явно снимите старое.</p>:currentFilter&&<>
+      <FilterTreeBuilder columns={meta.columns} value={currentFilter} onChange={next=>{setFilterDraft(next);setError('');}} labelSuffix=" фильтра" disabled={busy}/>
+      {conditionError&&<p className="small warning-text">{conditionError}</p>}
+      <button className="secondary wide" disabled={busy||!!conditionError} onClick={applyFilter}>{current.node.filter?'Обновить фильтр':'Добавить фильтр'}</button>
+      <p className="small muted">Сначала сохраните условие в этом редакторе, затем активируйте структуру проекта. Фильтры групп и исходной таблицы не изменяются.</p>
     </>}
    </section>}
    {error&&<div className="notice warning" role="alert">{error}</div>}
