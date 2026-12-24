@@ -106,6 +106,7 @@ enum Source {
     Configured(usize),
     Catalog(String, String),
     Local(Arc<Scene>),
+    Raster(PathBuf),
 }
 fn local_scene(store: &ProjectStore, k: &str, path: &str, budget: &mut u64) -> Result<Arc<Scene>> {
     // Limit this first slice to GeoJSON decoded directly (no GDAL / VSI / external drivers).
@@ -140,6 +141,9 @@ fn build(
     draft.validate()?;
     let mut src = HashMap::new();
     let mut budget = ASSET_MAX;
+    let mut local_scenes: HashMap<String, Arc<Scene>> = HashMap::new();
+    let mut local_rasters: HashMap<String, PathBuf> = HashMap::new();
+    let mut raster_budget = 256 * 1024 * 1024u64;
     for x in &draft.sources {
         let (id, source) = match x {
             ProjectSource::Configured { id, layer_id } => {
@@ -158,7 +162,34 @@ fn build(
                 (id, Source::Catalog(source_id.clone(), table_id.clone()))
             }
             ProjectSource::Asset { id, path } => {
-                (id, Source::Local(local_scene(store, k, path, &mut budget)?))
+                let ext = path.to_ascii_lowercase();
+                if (path.starts_with("images/") || path.starts_with("data/"))
+                    && (ext.ends_with(".tif") || ext.ends_with(".tiff"))
+                {
+                    let file = if let Some(file) = local_rasters.get(path) {
+                        file.clone()
+                    } else {
+                        let file = store.resolve_asset(k, path)?;
+                        let size = std::fs::metadata(&file)?.len();
+                        anyhow::ensure!(
+                            size <= 32 * 1024 * 1024 && size <= raster_budget,
+                            "project raster asset size limit exceeded"
+                        );
+                        raster_budget -= size;
+                        local_rasters.insert(path.clone(), file.clone());
+                        file
+                    };
+                    (id, Source::Raster(file))
+                } else {
+                    let scene = if let Some(scene) = local_scenes.get(path) {
+                        scene.clone()
+                    } else {
+                        let scene = local_scene(store, k, path, &mut budget)?;
+                        local_scenes.insert(path.clone(), scene.clone());
+                        scene
+                    };
+                    (id, Source::Local(scene))
+                }
             }
         };
         src.insert(id.as_str(), source);
@@ -245,6 +276,21 @@ fn build(
                                 None,
                                 None,
                                 Some(binding),
+                                None,
+                            )
+                        }
+                        Source::Raster(path) => {
+                            anyhow::ensure!(
+                                inherited.is_empty(),
+                                "local raster filters are not supported"
+                            );
+                            (
+                                Kind::Raster,
+                                Some(path.clone()),
+                                None,
+                                None,
+                                None,
+                                None,
                                 None,
                             )
                         }
@@ -416,7 +462,7 @@ impl Projects {
             // sanitized; filesystem/DB secrets must not reach HTTP clients.
             let mut app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(|e|{
                 tracing::warn!(error=%e,"project activation invalid");
-                bad("invalid active project: check configured aliases, local GeoJSON, project symbol assets, filters and zoom limits")
+                bad("invalid active project: check configured aliases, local GeoJSON/GeoTIFF, project symbol assets, filters and zoom limits")
             })?;
             if create && !app.patterns.enabled() {
                 let root=store.prepare_pattern_root(&k).map_err(fail)?;

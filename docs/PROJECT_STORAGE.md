@@ -41,7 +41,7 @@ extensions, no leading dots or backslashes, no symbolic links. Listing returns
 only relative path and file byte size, never contents or full local paths.
 No user-created directories on GET. A successful PUT style creates a project
 implicitly; an asset-backed draft can only reference already-present assets
-placed in the project's assets directory by an operator.
+placed in the project's assets directory by an operator or imported through the active project API.
 
 ## API
 
@@ -126,7 +126,10 @@ explicit API. Current source types are:
   the resident render snapshot. Unsupported assets/filters/unknown aliases
   do not replace an existing active project.
 - `/api/projects/{slug}/{healthz,layers,sources,assets,styles,draft}`: project
-  metadata. Assets are metadata only; style/draft storage does not activate.
+  metadata. Asset listing exposes only path and size; style/draft storage does not activate.
+- `POST /api/projects/{slug}/assets/import?name=parks.geojson` with raw
+  `application/octet-stream` bytes imports a verified file into that active
+  project; it does not activate a layer. See [dataset library](PROJECT_DATASETS.md).
 - `/api/projects/{slug}/tiles/{layer}/{z}/{x}/{y}.png`, `/wms`, and
   `/exports/xyz` (including capabilities/download): actual scoped rendering.
   WMS capabilities advertise the correct project URL; project PNG responses
@@ -140,7 +143,7 @@ to pick up any changes made directly to an active project's files.
 
 The React picker creates/opens a project (also `/?project=slug`) and saves
 current map view, styles, visibility, opacity and layer order within the existing hierarchy. The layer arrows reorder among siblings only: a layer cannot silently cross its parent group boundary. A neighboring subtree moves as a whole; empty groups retain their position in paint-order edits. Use the structure editor’s explicit ↑/↓ controls to move any group or layer among its siblings, including empty groups, and the separate parent selector to reparent intentionally. Hidden layers and all inherited filters are preserved. The visible tree and paint stack use the same order before saving.
-The native structure modal can add operator-configured aliases, catalog tables or already installed local GeoJSON assets, create groups/layers, move nodes without cycles and edit one typed comparison per layer/group using actual table metadata. The complete filter tree remains available via the typed document API; complex existing expressions are retained unless explicitly replaced. Group filters require one compatible catalog table in all children; local GeoJSON filters and uploads remain unsupported.
+The native structure modal can add operator-configured aliases, catalog tables or reusable local GeoJSON/GeoTIFF assets, create groups/layers, move nodes without cycles and edit one typed comparison per layer/group using actual table metadata. The complete filter tree remains available via the typed document API; complex existing expressions are retained unless explicitly replaced. Group filters require one compatible catalog table in all children; local file filters remain unsupported. The upload library supports the two bounded formats described in [dataset library](PROJECT_DATASETS.md).
 
 `GET /api/projects/{slug}/available-sources` lists operator-approved aliases and catalog tables for the picker; `GET /api/projects/{slug}/catalog/{source}/{table}` reuses bounded, read-only table metadata with no actual row values.
 

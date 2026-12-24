@@ -1,12 +1,12 @@
 import {useEffect,useRef,useState} from 'react';
-import {Database,FolderPlus,Layers3,Trash2,X,ChevronUp,ChevronDown} from 'lucide-react';
-import {CompositionOptions} from "./CompositionOptions";
+import {Database,FolderPlus,Layers3,Trash2,X,ChevronUp,ChevronDown,Upload} from 'lucide-react';
+import {CompositionOptions} from './CompositionOptions';
 import {HillshadeOptions} from './HillshadeOptions';
 import {defaultHillshadeSettings} from '../hillshadeDomain';
 import {getJson} from '../api';
 import {normalizeStyle} from '../domain';
 import {moveProjectSibling} from '../projectDomain';
-import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,removeNode,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,configuredLayer,type ActiveInputs,type AssetRef} from '../projectEditDomain';
+import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,removeNode,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,configuredLayer,assetKind,assetTitle,uploadLimit,suggestedSourceId,DATASET_FORMATS,type UploadedAsset,type ActiveInputs,type AssetRef} from '../projectEditDomain';
 import type {ProjectDraft,ProjectNode,ProjectSource,Style} from '../types';
 type Props={prefix:string;initial:ProjectDraft;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>};
 type Column={name:string;kind:'integer'|'number'|'boolean'|'text'|'uuid'|'geometry'|'unsupported';operators:string[]};
@@ -15,14 +15,33 @@ const opTitle:Record<string,string>={eq:'Равно',ne:'Не равно',lt:'М
 export function ProjectStructureEditor(p:Props){
  const ref=useRef<HTMLDialogElement>(null),[draft,setDraft]=useState<ProjectDraft>(p.initial),[inputs,setInputs]=useState<ActiveInputs|null>(null),[assets,setAssets]=useState<AssetRef[]>([]),[loadError,setLoadError]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
  const [sourceKind,setSourceKind]=useState<ProjectSource['kind']>('configured'),[sourceId,setSourceId]=useState(''),[choice,setChoice]=useState(''),[table,setTable]=useState(''),[nodeKind,setNodeKind]=useState<ProjectNode['kind']>('layer'),[nodeId,setNodeId]=useState(''),[nodeTitle,setNodeTitle]=useState(''),[nodeSource,setNodeSource]=useState(''),[parent,setParent]=useState(''),[selected,setSelected]=useState('');
+ const [uploadFile,setUploadFile]=useState<File|null>(null),[uploadBusy,setUploadBusy]=useState(false),[uploadMessage,setUploadMessage]=useState(''),[uploadError,setUploadError]=useState(''),fileInput=useRef<HTMLInputElement>(null);
  const [meta,setMeta]=useState<Meta|null>(null),[metaError,setMetaError]=useState(''),[column,setColumn]=useState(''),[op,setOp]=useState('eq'),[value,setValue]=useState('');
  useEffect(()=>{const dialog=ref.current;dialog?.showModal();return()=>dialog?.close();},[]);
- useEffect(()=>{const ctrl=new AbortController();Promise.all([getJson<ActiveInputs>(p.prefix+'/available-sources',ctrl.signal),getJson<{assets:AssetRef[]}>(p.prefix+'/assets',ctrl.signal)]).then(([a,b])=>{if(!ctrl.signal.aborted){setInputs(a);setAssets(b.assets.filter(x=>x.path.startsWith('data/')&&x.path.toLowerCase().endsWith('.geojson')&&x.size_bytes<=8*1024*1024));}}).catch(e=>{if(!ctrl.signal.aborted)setLoadError('Источники недоступны: '+e.message)});return()=>ctrl.abort();},[p.prefix]);
+ useEffect(()=>{const ctrl=new AbortController();Promise.all([getJson<ActiveInputs>(p.prefix+'/available-sources',ctrl.signal),getJson<{assets:AssetRef[]}>(p.prefix+'/assets',ctrl.signal)]).then(([a,b])=>{if(!ctrl.signal.aborted){setInputs(a);setAssets(b.assets.filter(x=>assetKind(x)!==null));}}).catch(e=>{if(!ctrl.signal.aborted)setLoadError('Источники недоступны: '+e.message)});return()=>ctrl.abort();},[p.prefix]);
  const flat=flatNodes(draft.nodes),groups=flat.filter(f=>f.node.kind==='group'),current=flat.find(f=>f.node.id===selected),binding=nodeBinding(current?.node,draft,inputs),bindingPath=binding?p.prefix+'/catalog/'+encodeURIComponent(binding.source_id)+'/'+encodeURIComponent(binding.table_id):'';
  useEffect(()=>{setMeta(null);setMetaError('');setColumn('');setValue('');if(!bindingPath)return;const ctrl=new AbortController();getJson<Meta>(bindingPath,ctrl.signal).then(m=>{if(!ctrl.signal.aborted){setMeta(m);const c=m.columns.find(c=>c.operators.length);if(c){setColumn(c.name);setOp(c.operators[0]);}}}).catch(e=>{if(!ctrl.signal.aborted)setMetaError('Метаданные таблицы недоступны: '+e.message)});return()=>ctrl.abort();},[bindingPath]);
  const availableTable=inputs?.catalog.sources.find(s=>s.id===choice)?.tables??[],sourceTaken=draft.sources.some(s=>s.id===sourceId),nodeTaken=flat.some(f=>f.node.id===nodeId),selectedColumn=meta?.columns.find(c=>c.name===column);
+ async function uploadDataset(){
+  if(!uploadFile||uploadBusy)return;
+  const limit=uploadLimit(uploadFile.name);
+  if(!limit||!uploadFile.size||uploadFile.size>limit){setUploadError('Выберите GeoJSON до 8 МБ или GeoTIFF до 32 МБ.');return;}
+  setUploadBusy(true);setUploadError('');setUploadMessage('');
+  try{
+   const res=await fetch(p.prefix+'/assets/import?name='+encodeURIComponent(uploadFile.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:uploadFile});
+   if(!res.ok){const messages:Record<number,string>={400:'Файл не прошёл проверку. Проверьте геометрию, координатную систему, каналы и размеры снимка.',404:'Проект не найден.',408:'Время загрузки истекло.',409:'Достигнут лимит файлов проекта или обнаружен конфликт. Данные не перезаписаны.',413:'Файл слишком большой.',415:'Допустимы GeoJSON и геопривязанный GeoTIFF.',429:'Импорт занят. Повторите позже.'};throw Error(messages[res.status]??('Не удалось загрузить файл · HTTP '+res.status));}
+   const item:UploadedAsset=await res.json();
+   if(!assetKind(item)||!item.metadata)throw Error('Некорректный ответ сервера');
+   setAssets(previous=>[...previous.filter(a=>a.path!==item.path),item].sort((a,b)=>a.path.localeCompare(b.path)));
+   setSourceKind('asset');setChoice(item.path);setSourceId(suggestedSourceId(item.path,draft.sources));setTable('');
+   const meta=item.metadata;
+   setUploadMessage((item.created?'Файл сохранён. ':'Файл уже есть в библиотеке. ')+(meta.kind==='vector'?meta.feature_count+' объектов · '+meta.geometry_type:meta.width+' × '+meta.height+' пикселей')+'. Добавьте источник и используйте его в любом числе слоёв.');
+   setUploadFile(null);if(fileInput.current)fileInput.current.value='';
+  }catch(e){setUploadError(e instanceof Error?e.message:'Не удалось загрузить файл');}
+  finally{setUploadBusy(false);}
+ }
  function addSource(){
-  if(!inputs||sourceTaken||!validProjectId(sourceId))return;let source:ProjectSource|undefined;
+  if(!inputs||sourceTaken||uploadBusy||!validProjectId(sourceId))return;let source:ProjectSource|undefined;
   if(sourceKind==='configured'&&inputs.configured.some(l=>l.id===choice))source={kind:'configured',id:sourceId,layer_id:choice};
   if(sourceKind==='catalog'&&availableTable.some(t=>t.id===table))source={kind:'catalog',id:sourceId,source_id:choice,table_id:table};
   if(sourceKind==='asset'&&assets.some(a=>a.path===choice))source={kind:'asset',id:sourceId,path:choice};
@@ -58,19 +77,27 @@ export function ProjectStructureEditor(p:Props){
  }
  function used(id:string){return flat.some(f=>f.node.kind==='layer'&&f.node.source_id===id);}
  async function apply(){const invalid=validateProjectTree(draft,inputs);if(invalid){setError(invalid);return;}setBusy(true);setError('');try{await p.onApply(draft);}catch(e){setError(e instanceof Error?e.message:'Не удалось активировать проект');}finally{setBusy(false);}}
- return <dialog ref={ref} className="project-structure-modal" aria-label="Редактор структуры проекта" onCancel={e=>{e.preventDefault();if(!busy)p.onClose();}}>
-  <header className="structure-header"><div><div className="eyebrow"><Layers3 size={15}/> СТРУКТУРА ПРОЕКТА</div><h2>{draft.title}</h2></div><button className="icon-btn" aria-label="Закрыть редактор структуры" disabled={busy} onClick={p.onClose}><X size={18}/></button></header>
+ return <dialog ref={ref} className="project-structure-modal" aria-label="Редактор структуры проекта" onCancel={e=>{e.preventDefault();if(!busy&&!uploadBusy)p.onClose();}}>
+  <header className="structure-header"><div><div className="eyebrow"><Layers3 size={15}/> СТРУКТУРА ПРОЕКТА</div><h2>{draft.title}</h2></div><button className="icon-btn" aria-label="Закрыть редактор структуры" disabled={busy||uploadBusy} onClick={p.onClose}><X size={18}/></button></header>
   <div className="structure-content">
-   <p className="small muted">Изменения остаются в редакторе до активации. Только зарегистрированные источники, локальные GeoJSON и типизированные фильтры, без произвольного SQL.</p>
+   <p className="small muted">Источники можно переиспользовать во многих слоях. Файлы сохраняются в библиотеке этого проекта сразу; изменения дерева вступают в силу после активации. Для PostGIS доступны типизированные фильтры, без произвольного SQL.</p>
    <div className="structure-grid">
     <section className="inspector-section"><div className="section-title"><Database size={16}/> Источники ({draft.sources.length})</div>
       {loadError&&<div className="notice warning">{loadError}</div>}
       <div className="structure-list">{draft.sources.map(s=><div key={s.id} className="structure-row"><span><strong>{s.id}</strong><small>{s.kind==='configured'?s.layer_id:s.kind==='catalog'?s.source_id+'/'+s.table_id:s.path}</small></span><button aria-label={'Удалить источник '+s.id} disabled={used(s.id)} onClick={()=>setDraft(d=>({...d,sources:d.sources.filter(x=>x.id!==s.id)}))}><Trash2 size={14}/></button></div>)}</div>
-      <label className="field">Тип источника<select aria-label="Тип источника" value={sourceKind} onChange={e=>{setSourceKind(e.target.value as ProjectSource['kind']);setChoice('');setTable('');}}><option value="configured">Слой серверной карты</option><option value="catalog">PostGIS из каталога</option><option value="asset">Файл GeoJSON проекта</option></select></label>
-      <label className="field">Данные<select aria-label="Разрешённый источник" value={choice} onChange={e=>{setChoice(e.target.value);setTable('');}}><option value="">Выберите</option>{sourceKind==='configured'?inputs?.configured.map(l=><option key={l.id} value={l.id}>{l.title} ({l.id})</option>):sourceKind==='catalog'?inputs?.catalog.sources.map(s=><option key={s.id} value={s.id}>{s.title}</option>):assets.map(a=><option key={a.path} value={a.path}>{a.path}</option>)}</select></label>
+      <details className="inspector-section"><summary><Upload size={15}/> Загрузить данные в проект</summary>
+       <p className="small muted">Вектор GeoJSON (WGS84, до 8 МБ), снимок GeoTIFF с координатной системой (8 бит, до 32 МБ). JPG/PNG без привязки и архивы не поддерживаются.</p>
+       <label className="field">Файл<input ref={fileInput} aria-label="Файл данных проекта" type="file" accept={DATASET_FORMATS} disabled={uploadBusy} onChange={e=>{setUploadFile(e.target.files?.[0]??null);setUploadError('');setUploadMessage('');}}/></label>
+       <button className="secondary wide" disabled={!uploadFile||uploadBusy||!uploadLimit(uploadFile.name)||uploadFile.size===0||uploadFile.size>uploadLimit(uploadFile.name)} onClick={()=>void uploadDataset()}>{uploadBusy?'Проверяем и загружаем…':'Загрузить в библиотеку'}</button>
+       {uploadFile&&(!uploadLimit(uploadFile.name)||uploadFile.size>uploadLimit(uploadFile.name)||!uploadFile.size)&&<p className="small warning-text">Файл не соответствует допустимому формату или размеру.</p>}
+       {uploadMessage&&<p role="status" className="small muted">{uploadMessage}</p>}
+       {uploadError&&<p role="alert" className="notice warning">{uploadError}</p>}
+      </details>
+      <label className="field">Тип источника<select aria-label="Тип источника" value={sourceKind} onChange={e=>{setSourceKind(e.target.value as ProjectSource['kind']);setChoice('');setTable('');}}><option value="configured">Слой серверной карты</option><option value="catalog">PostGIS из каталога</option><option value="asset">Файл из библиотеки проекта</option></select></label>
+      <label className="field">Данные<select aria-label="Разрешённый источник" value={choice} onChange={e=>{setChoice(e.target.value);setTable('');}}><option value="">Выберите</option>{sourceKind==='configured'?inputs?.configured.map(l=><option key={l.id} value={l.id}>{l.title} ({l.id})</option>):sourceKind==='catalog'?inputs?.catalog.sources.map(s=><option key={s.id} value={s.id}>{s.title}</option>):assets.map(a=><option key={a.path} value={a.path}>{assetTitle(a)}</option>)}</select></label>
       {sourceKind==='catalog'&&<label className="field">Таблица<select aria-label="Таблица PostGIS" value={table} onChange={e=>setTable(e.target.value)}><option value="">Выберите таблицу</option>{availableTable.map(t=><option key={t.id} value={t.id}>{t.schema}.{t.table}</option>)}</select></label>}
       <label className="field">Алиас источника<input aria-label="Алиас источника" value={sourceId} onChange={e=>setSourceId(e.target.value)} maxLength={80}/></label>
-      <button className="secondary wide" disabled={!inputs||!choice||sourceTaken||!validProjectId(sourceId)||sourceKind==='catalog'&&!table||draft.sources.length>=128} onClick={addSource}>Добавить источник</button>
+      <button className="secondary wide" disabled={uploadBusy||!inputs||!choice||sourceTaken||!validProjectId(sourceId)||sourceKind==='catalog'&&!table||draft.sources.length>=128} onClick={addSource}>Добавить источник</button>
     </section>
     <section className="inspector-section"><div className="section-title"><FolderPlus size={16}/> Дерево слоёв ({flat.length})</div>
      <div className="structure-list">{flat.map(f=><div key={f.node.id} className={'structure-row'+(selected===f.node.id?' selected':'')} style={{paddingLeft:Math.min(7,f.depth)*12}}><button className="structure-node" onClick={()=>setSelected(f.node.id)}><span><strong>{f.node.kind==='group'?'▾ ':''}{f.node.title}</strong><small>{f.node.id}{f.node.filter?' · фильтр':''}</small></span></button><button aria-label={'Удалить узел '+f.node.id} disabled={f.node.kind==='group'&&f.node.children.length>0} onClick={()=>{setDraft(d=>({...d,nodes:removeNode(d.nodes,f.node.id)}));if(selected===f.node.id)setSelected('');if(parent===f.node.id)setParent('');}}><Trash2 size={14}/></button></div>)}</div>
@@ -95,7 +122,7 @@ export function ProjectStructureEditor(p:Props){
     </>}
     <div className="section-title">Типизированный фильтр</div>
     {!!current.node.filter&&<div><pre>{JSON.stringify(current.node.filter,null,2)}</pre><button className="text-button" onClick={()=>setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>{const {filter:_,...rest}=n;return rest as ProjectNode;})}))}>Снять фильтр</button></div>}
-    {!binding?<p className="small muted">Для фильтра нужна одна совместимая таблица PostGIS во всех слоях узла. Локальные GeoJSON не фильтруются в этой версии.</p>:metaError?<p className="notice warning">{metaError}</p>:!meta?<p className="small muted">Загружаем метаданные таблицы…</p>:<>
+    {!binding?<p className="small muted">Для фильтра нужна одна совместимая таблица PostGIS во всех слоях узла. Файлы проекта не поддерживают фильтры PostGIS.</p>:metaError?<p className="notice warning">{metaError}</p>:!meta?<p className="small muted">Загружаем метаданные таблицы…</p>:<>
       <label className="field">Атрибут<select aria-label="Атрибут фильтра" value={column} onChange={e=>{setColumn(e.target.value);setOp(meta.columns.find(c=>c.name===e.target.value)?.operators[0]??'eq');setValue('');}}>{meta.columns.filter(c=>c.operators.length).map(c=><option key={c.name} value={c.name}>{c.name} · {c.kind}</option>)}</select></label>
       <label className="field">Оператор<select aria-label="Оператор фильтра" value={op} onChange={e=>setOp(e.target.value)}>{selectedColumn?.operators.map(o=><option key={o} value={o}>{opTitle[o]??o}</option>)}</select></label>
       {!op.startsWith('is_')&&<label className="field">Значение{selectedColumn?.kind==='boolean'?<select aria-label="Значение фильтра" value={value} onChange={e=>setValue(e.target.value)}><option value="">Выберите</option><option value="true">Да</option><option value="false">Нет</option></select>:<input aria-label="Значение фильтра" value={value} onChange={e=>setValue(e.target.value)} maxLength={512}/>}</label>}
@@ -104,6 +131,6 @@ export function ProjectStructureEditor(p:Props){
    </section>}
    {error&&<div className="notice warning" role="alert">{error}</div>}
   </div>
-  <footer className="structure-footer"><button className="secondary" disabled={busy} onClick={p.onClose}>Отмена</button><button className="primary" disabled={busy||!inputs} onClick={()=>void apply()}>{busy?'Проверяем…':'Активировать изменения'}</button></footer>
+  <footer className="structure-footer"><button className="secondary" disabled={busy||uploadBusy} onClick={p.onClose}>Отмена</button><button className="primary" disabled={busy||uploadBusy||!inputs} onClick={()=>void apply()}>{busy?'Проверяем…':'Активировать изменения'}</button></footer>
  </dialog>;
 }

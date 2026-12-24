@@ -1,12 +1,13 @@
 //! Opt-in server-owned project drafts and style templates. No execution/reload,
-//! file download, upload, SQL, connection strings or arbitrary filesystem access.
+//! Legacy drafts are read-only with respect to assets; active project uploads are
+//! bounded local datasets, never arbitrary filesystem or network access.
 use crate::{blend::BlendMode, catalog::FilterExpr, geometry::Style, hillshade::HillshadeSettings};
 use anyhow::{anyhow, ensure, Context, Result};
 use axum::{
-    extract::{DefaultBodyLimit, Path as AxPath, State},
+    extract::{DefaultBodyLimit, Path as AxPath, Query, Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, put},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -334,6 +335,7 @@ struct Inner {
     root: Option<PathBuf>,
     writer: Mutex<()>,
     permits: Arc<Semaphore>,
+    upload_permits: Arc<Semaphore>,
 }
 impl ProjectStore {
     pub fn from_env() -> Result<Self> {
@@ -361,6 +363,7 @@ impl ProjectStore {
                 root,
                 writer: Mutex::new(()),
                 permits: Arc::new(Semaphore::new(4)),
+                upload_permits: Arc::new(Semaphore::new(2)),
             }),
         })
     }
@@ -402,7 +405,7 @@ impl ProjectStore {
         Ok(Some(p))
     }
 
-    /// Resolve only an operator-installed regular asset within this project.
+    /// Resolve only a regular asset within this project (installed or imported).
     /// No client-provided absolute paths or symlinks are accepted.
     pub fn resolve_asset(&self, key: &str, path: &str) -> Result<PathBuf> {
         asset_ref(path)?;
@@ -418,6 +421,69 @@ impl ProjectStore {
         p.push(parts.last().unwrap());
         checked_file(root, &p)?;
         Ok(p)
+    }
+    /// Only generated content-addressed paths are accepted. User names never
+    /// control directories; the existing project writer serializes quota checks
+    /// and publication. Existing files are never replaced.
+    fn persist_upload(&self, key: &str, path: &str, data: &[u8]) -> Result<bool> {
+        use crate::project_upload::{PROJECT_BYTES, PROJECT_FILES};
+        asset_ref(path)?;
+        ensure!(
+            path.starts_with("data/uploads/") || path.starts_with("images/uploads/"),
+            "invalid upload path"
+        );
+        let _guard = self
+            .inner
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("storage lock poisoned"))?;
+        ensure!(self.read_active(key)?.is_some(), "missing active project");
+        let project = self.project(key, false)?.context("missing project")?;
+        let root = self.root()?;
+        let parts: Vec<_> = path.split('/').collect();
+        ensure!(parts.len() == 3, "invalid upload path");
+        let mut dir = project.join("assets");
+        for part in [None, Some(parts[0]), Some(parts[1])] {
+            if let Some(part) = part {
+                dir.push(part);
+            }
+            if !exists(&dir)? {
+                fs::create_dir(&dir)?;
+            }
+            checked_dir(root, &dir)?;
+        }
+        let target = dir.join(parts[2]);
+        if exists(&target)? {
+            let md = checked_file(root, &target)?;
+            ensure!(
+                md.len() == data.len() as u64,
+                "upload conflicts with existing asset"
+            );
+            let mut existing = Vec::new();
+            File::open(&target)?
+                .take(data.len() as u64 + 1)
+                .read_to_end(&mut existing)?;
+            ensure!(existing == data, "upload conflicts with existing asset");
+            return Ok(false);
+        }
+        let all = assets(root, &project)?;
+        let uploaded = all.iter().filter(|a| {
+            a.path.starts_with("data/uploads/") || a.path.starts_with("images/uploads/")
+        });
+        let (count, bytes) = uploaded.fold((0, 0u64), |(n, b), a| {
+            (n + 1, b.saturating_add(a.size_bytes))
+        });
+        ensure!(
+            all.len() < MAX_ASSETS
+                && count < PROJECT_FILES
+                && bytes.saturating_add(data.len() as u64) <= PROJECT_BYTES,
+            "project upload quota exceeded"
+        );
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        tmp.write_all(data)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(target).map_err(|e| e.error)?;
+        Ok(true)
     }
     /// Private namespace for project pattern assets. Callers must select an
     /// existing validated project; this never resolves user-controlled paths.
@@ -869,6 +935,76 @@ async fn scoped_list_assets(
     require_active(&s, &key).await?;
     list_assets(State(s), AxPath(key)).await
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadQuery {
+    name: String,
+}
+async fn upload_dataset(
+    State(s): State<ProjectStore>,
+    AxPath(key): AxPath<String>,
+    Query(query): Query<UploadQuery>,
+    req: Request,
+) -> Reply<Value> {
+    use crate::project_upload::{self, Format};
+    require_active(&s, &key).await?;
+    let format = Format::from_name(&query.name).map_err(|_| {
+        ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "supported files: .geojson and georeferenced .tif/.tiff",
+        )
+    })?;
+    if req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some("application/octet-stream")
+    {
+        return Err(ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "use application/octet-stream",
+        ));
+    }
+    let _permit = s
+        .inner
+        .upload_permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "dataset import busy"))?;
+    let data = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        axum::body::to_bytes(req.into_body(), format.limit()),
+    )
+    .await
+    .map_err(|_| ApiError(StatusCode::REQUEST_TIMEOUT, "dataset upload timeout"))?
+    .map_err(|_| {
+        ApiError(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "dataset exceeds upload limit",
+        )
+    })?;
+    let (data, meta) = project_upload::validate(format, data).await.map_err(|e| {
+        tracing::debug!(error=%e,"dataset validation failed");
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid GeoJSON or GeoTIFF: check geometry, CRS, image bands and supported size",
+        )
+    })?;
+    let path = format.asset_path(&query.name, &data);
+    let size = data.len();
+    let result = blocking(s, move |s| {
+        let created = s.persist_upload(&key, &path, &data).map_err(|e| {
+            tracing::debug!(error=%e,"dataset storage refused");
+            ApiError(
+                StatusCode::CONFLICT,
+                "project data limit or asset conflict; no file was overwritten",
+            )
+        })?;
+        Ok(json!({"path":path,"size_bytes":size,"created":created,"metadata":meta}))
+    })
+    .await?;
+    Ok(result)
+}
 async fn scoped_list_styles(
     State(s): State<ProjectStore>,
     AxPath(key): AxPath<String>,
@@ -909,6 +1045,7 @@ async fn scoped_save_draft(
 pub fn active_storage_router(store: ProjectStore) -> Router {
     Router::new()
         .route("/api/projects/{id}/assets", get(scoped_list_assets))
+        .route("/api/projects/{id}/assets/import", post(upload_dataset))
         .route("/api/projects/{id}/styles", get(scoped_list_styles))
         .route(
             "/api/projects/{id}/styles/{name}",

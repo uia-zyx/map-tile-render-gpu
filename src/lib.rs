@@ -19,3 +19,5 @@ pub mod pattern;
 pub mod civil_symbols;
 
 pub mod spatial_mask;
+
+mod project_upload;

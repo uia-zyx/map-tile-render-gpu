@@ -3,6 +3,30 @@ import {isBlendMode} from "./blendDomain";
 import type {ProjectDraft,ProjectNode,ProjectSource,Style,Layer,Catalog} from './types';
 export type ActiveInputs={configured:Layer[];catalog:Catalog};
 export type AssetRef={path:string;size_bytes:number};
+export type UploadedAsset=AssetRef&{created:boolean;metadata:{kind:'vector';feature_count:number;geometry_type:string;crs:string}|{kind:'raster';width:number;height:number;bands:number;bounds_wgs84:number[]}};
+export const DATASET_FORMATS='.geojson,.tif,.tiff';
+export function assetKind(asset:AssetRef):'vector'|'raster'|null{
+ if(asset.size_bytes<1)return null;
+ if(asset.path.startsWith('data/')&&/\.geojson$/i.test(asset.path)&&asset.size_bytes<=8*1024*1024)return 'vector';
+ if(/^(data|images)\//.test(asset.path)&&/\.tiff?$/i.test(asset.path)&&asset.size_bytes<=32*1024*1024)return 'raster';
+ return null;
+}
+export function uploadLimit(filename:string):number{
+ return /\.geojson$/i.test(filename)?8*1024*1024:/\.tiff?$/i.test(filename)?32*1024*1024:0;
+}
+export function assetTitle(asset:AssetRef):string{
+ const basename=asset.path.split('/').pop()??asset.path;
+ const name=basename.replace(/-[0-9a-f]{16}(?=\.[^.]+$)/,'');
+ const revision=basename.match(/-([0-9a-f]{16})(?=\.[^.]+$)/)?.[1];
+ return name+' · '+(assetKind(asset)==='vector'?'Вектор':'Снимок')+' · '+(asset.size_bytes/1024/1024).toFixed(2)+' МБ'+(revision?' · '+revision.slice(0,6):'');
+}
+export function suggestedSourceId(path:string,sources:ProjectSource[]):string{
+ const stem=(path.split('/').pop()??'dataset').replace(/-[0-9a-f]{16}(?=\.[^.]+$)/,'').replace(/\.[^.]+$/,'').replace(/[^a-zA-Z0-9_-]/g,'_').slice(0,40)||'dataset';
+ let id=stem,i=2;
+ while(sources.some(s=>s.id===id))id=stem+'_'+i++;
+ return id;
+}
+
 export type FlatNode={node:ProjectNode;parent:string|null;depth:number};
 export const defaultStyle=():Style=>({fill:[.56,.7,.5,.75],stroke:[.19,.28,.19,1],point:[.24,.39,.2,1],width:1.2,radius:3,generalize:true});
 /** A configured layer's global symbol assets are not owned by a new project.
