@@ -1,4 +1,4 @@
-import type {Bounds,ExportCaps,FontFace,Layer,Renderer,Rgba,Style,Template,TileRange,Generalization,PointDeclutter,BuildingAggregation} from './types';
+import type {Bounds,ExportCaps,FontFace,Layer,Renderer,Rgba,Style,Template,TileRange,Generalization,PointDeclutter,BuildingAggregation,PointAssetStyle} from './types';
 export const HALF=20037508.342789244,WORLD=HALF*2,MAX_ZOOM=22;
 export const clamp=(n:number,min:number,max:number)=>Math.max(min,Math.min(max,n));
 export const STYLE_KEY='map-tile-gpu.styles.v1';
@@ -19,6 +19,34 @@ export const nominalScale=(zoom:number,latitude:number)=>WORLD/(256*2**zoom)*Mat
 export const defaultPointDeclutter:PointDeclutter={buffer_px:4,min_zoom:0,max_zoom:22};
 export const defaultGeneralization:Generalization={max_zoom:13,line_tolerance_px:.5,min_polygon_bbox_px2:0,min_line_extent_px:0,point_cell_px:0,polygon_tolerance_px:0,aggregate_buildings:true};
 export const pointAssetPixels=(p:{size:number;unit:'px'|'mm';dpi:number})=>p.unit==='mm'?p.size*p.dpi/25.4:p.size;
+/** Convert nominal sizes at the exact 2/128 px endpoints with a tiny inward
+ * relative margin in mm. It survives JS serialization and the server's JSON
+ * floating-point parser without expanding the server's strict bounds. */
+const POINT_ASSET_BOUND_MARGIN=1e-12;
+export function pointAssetSizeForPixels(pixels:number,unit:PointAssetStyle['unit'],dpi:number){
+ let px=clamp(pixels,2,128);
+ const boundary=unit==='px'?2*POINT_ASSET_BOUND_MARGIN:POINT_ASSET_BOUND_MARGIN;
+ if(px<=2*(1+boundary))px=unit==='px'?2:2*(1+POINT_ASSET_BOUND_MARGIN);
+ else if(px>=128*(1-boundary))px=unit==='px'?128:128*(1-POINT_ASSET_BOUND_MARGIN);
+ return unit==='px'?px:px*25.4/dpi;
+}
+export function clampPointAssetSize(size:number,unit:PointAssetStyle['unit'],dpi:number){
+ const pixels=pointAssetPixels({size,unit,dpi});
+ if(unit==='mm'&&(pixels<=2*(1+POINT_ASSET_BOUND_MARGIN)||pixels>=128*(1-POINT_ASSET_BOUND_MARGIN)))return pointAssetSizeForPixels(pixels,unit,dpi);
+ return pixels>=2&&pixels<=128?size:pointAssetSizeForPixels(pixels,unit,dpi);
+}
+/** Same nominal aspect and anchor rotation as src/marker.rs::MarkerLayout.
+ * The CSS preview uses a padded frame, never a max-size-only thumbnail. */
+export function pointAssetPreviewLayout(p:Pick<PointAssetStyle,'size'|'unit'|'dpi'|'anchor'|'angle'>,sw:number,sh:number){
+ const size=pointAssetPixels(p);
+ if(!Number.isFinite(size)||size<2||size>128||!Number.isFinite(p.angle)||![sw,sh].every(v=>Number.isInteger(v)&&v>0&&v<=256))return null;
+ const scale=size/Math.max(sw,sh),width=sw*scale,height=sh*scale,offsetY=p.anchor==='bottom'?-height:-height/2;
+ const rad=p.angle*Math.PI/180,cos=Math.cos(rad),sin=Math.sin(rad);
+ const corners=[[-width/2,offsetY],[width/2,offsetY],[-width/2,offsetY+height],[width/2,offsetY+height]].map(([x,y])=>[cos*x-sin*y,sin*x+cos*y]);
+ const x0=Math.min(...corners.map(v=>v[0])),x1=Math.max(...corners.map(v=>v[0])),y0=Math.min(...corners.map(v=>v[1])),y1=Math.max(...corners.map(v=>v[1]));
+ const frameWidth=Math.max(80,x1-x0+12),frameHeight=Math.max(48,y1-y0+12),anchorX=(frameWidth-(x1-x0))/2-x0,anchorY=(frameHeight-(y1-y0))/2-y0;
+ return {width,height,frameWidth,frameHeight,left:anchorX-width/2,top:anchorY+offsetY,anchorX,anchorY,origin:p.anchor==='bottom'?'50% 100%':'50% 50%'};
+}
 export function normalizeStyle(raw:unknown):Style|null{
  if(!raw||typeof raw!=='object')return null;
  const o=raw as Record<string,unknown>,rgba=(v:unknown):v is Rgba=>Array.isArray(v)&&v.length===4&&v.every(n=>typeof n==='number'&&Number.isFinite(n)&&n>=0&&n<=1),size=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=64;

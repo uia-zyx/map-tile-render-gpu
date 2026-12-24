@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan,wmsFailureMessage} from './domain';
+import {availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan,wmsFailureMessage,pointAssetPreviewLayout,pointAssetSizeForPixels,clampPointAssetSize,pointAssetPixels} from './domain';
 const style={fill:[.1,.2,.3,.4],stroke:[0,0,0,1],point:[1,0,0,1],width:1,radius:3,generalize:true};
 describe('cartographic client invariants',()=>{
  it('supports full Monaco WMS and estimates bounded server source zoom',()=>{
@@ -24,6 +24,45 @@ describe('cartographic client invariants',()=>{
  it('normalizes geometry metadata and never invents remote feature counts',()=>{const result=normalizeLayers([{id:'a',title:'A',kind:'geojson',style,geometry_type:'Point',feature_count:0},{id:'b',title:'B',kind:'postgis',style,feature_count:-1}],[]);expect(result[0].geometry_type).toBe('Point');expect(result[0].feature_count).toBe(0);expect(result[1].feature_count).toBeUndefined();});
  it('refresh preserves user order and visibility',()=>{const raw=[{id:'a',title:'A',kind:'vector',style},{id:'b',title:'B',kind:'raster',opacity:1}];const first=normalizeLayers(raw,[]);const second=normalizeLayers(raw,[{...first[1],visible:false},first[0]]);expect(second.map(x=>[x.id,x.visible])).toEqual([['b',false],['a',true]]);});
  it('validates base styles and preserves supported extensions',()=>{expect(normalizeStyle({...style,width:100})).toBeNull();expect(normalizeStyle({...style,dash:[4,3]})?.dash).toEqual([4,3]);expect(normalizeStyle({...style,dash:[0,3]})?.dash).toBeUndefined();});
+ it('previews nominal marker size and aspect, not only intrinsic source bounds',()=>{
+  const p={size:96,unit:'px' as const,dpi:96,anchor:'center' as const,angle:0};
+  const a=pointAssetPreviewLayout(p,8,4)!;
+  expect([a.width,a.height,a.origin]).toEqual([96,48,'50% 50%']);
+  const mm=pointAssetPreviewLayout({...p,size:96*25.4/96,unit:'mm'},8,4)!;
+  for(const key of ['width','height','frameWidth','frameHeight','left','top','anchorX','anchorY'] as const)expect(mm[key]).toBeCloseTo(a[key],8);
+  expect(mm.origin).toBe(a.origin);
+  expect(pointAssetPreviewLayout(p,0,4)).toBeNull();
+  expect(pointAssetPreviewLayout({...p,size:200},8,4)).toBeNull();
+ });
+ it('keeps nominal millimetre conversions inside strict server bounds at every integer DPI',()=>{
+  const asset={asset_id:'a'.repeat(64),unit:'mm' as const,anchor:'center' as const,angle:0,opacity:1};
+  for(const dpi of [...Array.from({length:1153},(_,i)=>48+i),78.01,92.17,1199.99])for(const px of [2,128]){
+   const size=pointAssetSizeForPixels(px,'mm',dpi),actual=pointAssetPixels({size,unit:'mm',dpi});
+   expect(actual).toBeGreaterThan(2);expect(actual).toBeLessThan(128);expect(actual).toBeCloseTo(px,8);
+   expect(pointAssetSizeForPixels(actual,'px',dpi)).toBe(px);
+   expect(normalizeStyle({...style,point_asset:{...asset,size,dpi}})?.point_asset).toBeDefined();
+  }
+  expect(clampPointAssetSize(41.68205128205128,'mm',78)).toBeLessThan(41.68205128205128);
+  expect(clampPointAssetSize(0.5521739130434782,'mm',92)).toBeGreaterThan(0.5521739130434782);
+  // The first adjacent representable value can still round outward in a JSON parser.
+  expect(clampPointAssetSize(41.682051282051276,'mm',78)).toBeLessThan(41.682051282051276);
+  expect(clampPointAssetSize(25.4,'mm',96)).toBe(25.4);
+  for(const raw of [0,2000]){const n=pointAssetPixels({size:clampPointAssetSize(raw,'mm',78),unit:'mm',dpi:78});expect(n).toBeGreaterThanOrEqual(2);expect(n).toBeLessThanOrEqual(128);}
+ });
+ it('keeps every rotated marker corner in the padded preview at both anchors',()=>{
+  for(const [w,h] of [[8,4],[4,8],[6,9],[256,256],[1,256]])for(const size of [2,48,128])for(const angle of [0,30,45,90,135,180,270,360])for(const anchor of ['center','bottom'] as const){
+   const l=pointAssetPreviewLayout({size,unit:'px',dpi:96,angle,anchor},w,h)!;
+   expect(Math.max(l.width,l.height)).toBeCloseTo(size,8);
+   expect(l.left+l.width/2).toBeCloseTo(l.anchorX,8);
+   expect(l.top+(anchor==='bottom'?l.height:l.height/2)).toBeCloseTo(l.anchorY,8);
+   const c=Math.cos(angle*Math.PI/180),s=Math.sin(angle*Math.PI/180);
+   for(const x of [l.left,l.left+l.width])for(const y of [l.top,l.top+l.height]){
+    const dx=x-l.anchorX,dy=y-l.anchorY,rx=l.anchorX+c*dx-s*dy,ry=l.anchorY+s*dx+c*dy;
+    expect(rx).toBeGreaterThanOrEqual(6-1e-8);expect(rx).toBeLessThanOrEqual(l.frameWidth-6+1e-8);
+    expect(ry).toBeGreaterThanOrEqual(6-1e-8);expect(ry).toBeLessThanOrEqual(l.frameHeight-6+1e-8);
+   }
+  }
+ });
  it('normalizes image point symbols and physical size bounds',()=>{
   const asset='a'.repeat(64),base=normalizeStyle({...style,point_asset:{asset_id:asset,size:8,unit:'mm',dpi:96,angle:37,anchor:'bottom'}})!;
   expect(base.point_asset?.unit).toBe('mm');expect(base.point_asset?.opacity).toBe(1);

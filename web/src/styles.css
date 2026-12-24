@@ -78,3 +78,9 @@
   .selected-title { padding-bottom:7px; margin-bottom:8px; }
   .inspector-scroll .pattern-options .pattern-upload-result { height:auto!important; min-height:42px; padding:6px; }
 }
+
+/* Point symbols show the configured nominal CSS-pixel size, even when the
+   normalized source is smaller. Frame follows the rotated marker bounds. */
+.point-asset-preview{display:grid;justify-items:center;gap:6px;margin:6px 0;min-width:0;overflow:auto}
+.point-asset-preview-frame{box-sizing:content-box;position:relative;background-color:#fff;background-image:conic-gradient(#ddd 25%,#fff 0 50%,#ddd 0 75%,#fff 0);background-size:12px 12px;border:1px solid #aeb9c4;border-radius:8px;overflow:hidden}
+.point-asset-preview-frame img{display:block;position:absolute;border:0;max-width:none;max-height:none;object-fit:fill}

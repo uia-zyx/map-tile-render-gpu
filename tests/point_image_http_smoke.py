@@ -33,6 +33,15 @@ with tempfile.TemporaryDirectory() as work:
  config={'renderer':'auto','view':{'lon':0,'lat':-12,'zoom':1},'layers':[{'id':'points','title':'Civil landmarks','kind':'geojson','path':'points.geojson','style':style}]};conf.write_text(json.dumps(config))
  with server(conf,store) as (base,_):
   asset=json.loads(post(base+'/patterns',SVG,'image/svg+xml'));assert png(get(base+'/patterns/'+asset['asset_id'])).getbbox()
+  # Small, deliberately asymmetric normalized assets expose thumbnail-vs-size
+  # defects in the studio and verify the actual renderer's nominal scale.
+  tiny=io.BytesIO();Image.new('RGBA',(8,4),(218,20,147,255)).save(tiny,format='PNG')
+  jpg=io.BytesIO();Image.new('RGB',(6,9),(20,110,210)).save(jpg,format='JPEG')
+  solid_svg=b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="8" viewBox="0 0 4 8"><rect width="4" height="8" fill="#247155"/></svg>'
+  scale_assets=[]
+  for body,kind,dimensions in [(tiny.getvalue(),'image/png',(8,4)),(solid_svg,'image/svg+xml',(16,32)),(jpg.getvalue(),'image/jpeg',(6,9))]:
+   record=json.loads(post(base+'/patterns',body,kind));normalized=png(get(base+'/patterns/'+record['asset_id']))
+   assert normalized.size==dimensions,(kind,normalized.size);scale_assets.append(record)
  style['point_asset']={'asset_id':asset['asset_id'],'unit':'px','size':64,'dpi':96,'angle':30,'anchor':'center','opacity':.8}
  conf.write_text(json.dumps(config));O=20037508.342789244
  with server(conf,store) as (base,health):
@@ -48,3 +57,39 @@ with tempfile.TemporaryDirectory() as work:
   if health['gpu_available']:
    assert all(png(get(base+v.replace('renderer=cpu','renderer=gpu'))).tobytes()==i.tobytes() for v,i in zip(paths,imgs))
   print('point image actual SVG import, adjacent visible tiles, WMS+ZIP parity, missing asset explicit; GPU available:',health['gpu_available'])
+  # Real server rasterization of PNG, SVG and JPEG with each configured long
+  # edge, rotation and anchor over three levels. Stitch a 3×3 XYZ neighbourhood
+  # so a symbol crossing tile boundaries is measured in world pixels.
+  cases=[(scale_assets[0],96,'px',0,'center'),(scale_assets[1],128,'mm',45,'bottom'),(scale_assets[2],72,'mm',90,'bottom')]
+  def rendered(z,marker):
+   n=2**z;x=n//2;y=int((1-math.asinh(math.tan(math.radians(-12)))/math.pi)/2*n)
+   style_override={**style,'point_asset':marker};query=urllib.parse.urlencode(dict(renderer='cpu',style=json.dumps(style_override)))
+   stitched=Image.new('RGBA',(768,768))
+   for i in [-1,0,1]:
+    for j in [-1,0,1]:stitched.paste(png(get(base+f'/tiles/points/{z}/{x+i}/{y+j}.png?'+query)),((i+1)*256,(j+1)*256))
+   return stitched
+  for record,size,unit,angle,anchor in cases:
+   marker=dict(asset_id=record['asset_id'],unit=unit,size=size*25.4/96 if unit=='mm' else size,dpi=96,angle=angle,anchor=anchor,opacity=1)
+   w,h=[v*size/max(record['width'],record['height']) for v in [record['width'],record['height']]];a=math.radians(angle)
+   expected=[abs(w*math.cos(a))+abs(h*math.sin(a)),abs(w*math.sin(a))+abs(h*math.cos(a))];extents=[]
+   for z in [8,9,10]:
+    image=rendered(z,marker);box=image.getchannel('A').getbbox();assert box
+    extent=(box[2]-box[0],box[3]-box[1]);assert all(abs(v-e)<=2 for v,e in zip(extent,expected)),(record,angle,z,extent,expected);extents.append(extent)
+   assert all(max(v)-min(v)<=2 for v in zip(*extents)),(record,extents)
+   equivalent={**marker,'unit':'mm' if unit=='px' else 'px','size':size*25.4/96 if unit=='px' else size}
+   # Explicit mm and px specifications have the same nominal result at fixed DPI.
+   assert rendered(9,marker).tobytes()==rendered(9,equivalent).tobytes()
+   print('actual fixed marker scale',record['width'],record['height'],unit,angle,anchor,extents)
+  print('Actual PNG/SVG/JPEG fixed nominal extent at XYZ z8/z9/z10, rotation and px/mm parity PASS')
+  # The editor uses a tiny inward relative margin at converted endpoints to
+  # survive JSON float parsing, not a widened server acceptance interval.
+  for dpi in [48,78,92,96,144,300,1200,78.01,92.17,1199.99]:
+   for endpoint in [2,128]:
+    px=endpoint*(1+1e-12 if endpoint==2 else 1-1e-12)
+    bounded={**style,'point_asset':{**style['point_asset'],'asset_id':scale_assets[0]['asset_id'],'unit':'mm','dpi':dpi,'size':px*25.4/dpi}}
+    assert png(get(base+paths[0]+'&'+urllib.parse.urlencode({'style':json.dumps(bounded)}))).getbbox() is not None
+  for invalid_px in [1.999,128.001]:
+   invalid={**style,'point_asset':{**style['point_asset'],'unit':'px','size':invalid_px}}
+   try:get(base+paths[0]+'&'+urllib.parse.urlencode({'style':json.dumps(invalid)}));raise AssertionError('out-of-range marker accepted')
+   except urllib.error.HTTPError as e:assert e.code==400
+  print('Native converted mm endpoints at ten DPI values accepted; materially out-of-range px rejected PASS')
