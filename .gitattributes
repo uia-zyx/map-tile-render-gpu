@@ -1,0 +1,7 @@
+# Linux container entrypoints and psql scripts must retain LF on Windows.
+*.sh text eol=lf
+*.sql text eol=lf
+Dockerfile* text eol=lf
+
+# Byte-for-byte pinned data: SHA256SUMS also covers text GeoJSON assets.
+examples/osm-postgis/data/** -text

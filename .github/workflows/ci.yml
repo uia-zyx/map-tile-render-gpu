@@ -112,6 +112,14 @@ jobs:
           trap 'docker compose -p "$project" logs --tail=80 || true; docker compose -p "$project" down -v || true' EXIT
           sha256sum -c data/SHA256SUMS
           docker compose -p "$project" config --quiet
+          # Deliberately emulate an older Windows checkout or CRLF editor.
+          # The actual Docker build and importer must accept these files.
+          python3 - <<'PY'
+          from pathlib import Path
+          for name in ('import.sh', 'empty-query.sql', 'import.sql'):
+              path = Path(name)
+              path.write_bytes(path.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
+          PY
           docker compose -p "$project" up --build -d
           for i in {1..120}; do curl -fsS localhost:18081/healthz >/dev/null && break; sleep 2; done
           curl -fsS localhost:18081/healthz
@@ -126,7 +134,7 @@ jobs:
                RAISE EXCEPTION 'invalid imported OSM data or reader privileges';
             END IF;
           END $$;
-          INSERT INTO osm_demo.points (id,name,kind,category,geom) VALUES ('ci-sentinel','Preserve fixture record','other','',ST_SetSRID(ST_MakePoint(0,0),3857));
+          INSERT INTO osm_demo.points (id,name,kind,category,geom,tags,label_priority) VALUES ('ci-sentinel','Preserve fixture record','other','',ST_SetSRID(ST_MakePoint(0,0),3857),'{}'::jsonb,0);
           SQL
           docker compose -p "$project" run --rm importer | tee /tmp/osm-import-repeat.log
           grep -q 'SKIP: database already contains user data' /tmp/osm-import-repeat.log

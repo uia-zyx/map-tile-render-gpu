@@ -8,6 +8,26 @@ docker compose up --build
 # http://127.0.0.1:8081
 ```
 
+### Windows / Docker Desktop: ошибка `set: Illegal option -`
+
+Причина — CRLF в Linux-скрипте `import.sh`, а не сбой PostGIS. Git сохраняет
+LF для shell/SQL-файлов; Dockerfile дополнительно нормализует окончания строк
+внутри образа и проверяет синтаксис до перехода на непривилегированного пользователя.
+Даже при старом Windows checkout достаточно получить обновление и пересобрать
+импортёр. Из корня репозитория в PowerShell:
+
+```powershell
+git pull --ff-only
+docker compose -f examples/osm-postgis/compose.yml build --no-cache importer
+docker compose -f examples/osm-postgis/compose.yml up -d --build
+docker compose -f examples/osm-postgis/compose.yml logs importer
+```
+
+Не требуется удалять контейнер БД с томом или выполнять `down -v`. При
+успешном импорте одноразовый сервис завершается с кодом 0, после чего
+Compose запускает renderer. При повторном запуске импортёр сохраняет
+уже существующие таблицы.
+
 В примере уже лежат настоящий OSM PBF Geofabrik от 22.12.2026 и совпадающий
 публичный Copernicus GLO30 DSM, локальный кроп 252×252. **Это не синтетическая
 география.** Подготовлены цветной рельеф, горизонтали с интервалом 20 м,
