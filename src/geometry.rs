@@ -418,6 +418,34 @@ impl Style {
         }
         Ok(())
     }
+    /// Initial geometry-only MVT profile. Anything with server-only visibility,
+    /// symbol selection, masking or nonportable painting stays on PNG.
+    pub fn mvt_supported(&self, min_zoom: u8) -> bool {
+        let gated = self.generalize
+            && self
+                .generalization
+                .as_ref()
+                .map_or(min_zoom <= 13 && self.fill[3] > 0., |g| {
+                    min_zoom <= g.max_zoom && (g.aggregate_buildings || g.point_cell_px > 0.)
+                });
+        !gated
+            && self.spatial_mask.is_none()
+            && self.feature_fill.is_none()
+            && self.point_outline.is_none()
+            && !self.road_attributes
+            && self.line_options.is_none()
+            && self.road_options.is_none()
+            && self.point_declutter.is_none()
+            && self.building_aggregation.is_none()
+            && self.label.is_none()
+            && self.dash.is_none()
+            && self.casing.is_none()
+            && self.symbol.is_none()
+            && self.hatch.is_none()
+            && self.pattern.is_none()
+            && self.point_asset.is_none()
+            && !self.civil_symbols
+    }
     fn outline_extent(&self) -> f64 {
         self.point_outline.as_ref().map_or(0., PointOutline::extent)
     }
@@ -663,6 +691,31 @@ pub struct Scene {
     metadata: SceneMetadata,
 }
 const MAX_VERTICES: usize = 4_000_000;
+#[cfg(test)]
+mod mvt_geometry_tests {
+    use super::*;
+    #[test]
+    fn geometry_only_profile_preserves_visibility_and_strips_source_data() {
+        let scene=Scene::new(serde_json::from_value::<GeoJson>(serde_json::json!({
+            "type":"FeatureCollection","features":[
+                {"type":"Feature","id":9,"properties":{"category":"show","secret":"private"},"geometry":{"type":"Point","coordinates":[10,10]}},
+                {"type":"Feature","id":10,"properties":{"category":"hide","secret":"private"},"geometry":{"type":"Point","coordinates":[20,20]}}
+            ]
+        })).unwrap()).unwrap();
+        let style:Style=serde_json::from_value(serde_json::json!({"generalize":false,"feature_zoom":{"field":"category","default_range":[0,22],"categories":{"hide":[3,3]}}})).unwrap();
+        let tile = Tile::new(0, 0, 0).unwrap();
+        let GeoJson::FeatureCollection(result) = scene.mvt_geometry(tile, &style).unwrap() else {
+            panic!("expected features")
+        };
+        assert_eq!(result.features.len(), 1);
+        assert!(result.features[0].id.is_none());
+        assert!(result.features[0].properties.as_ref().unwrap().is_empty());
+        assert!(!Style::default().mvt_supported(0)); // implicit small-building aggregation
+        let masked:Style=serde_json::from_value(serde_json::json!({"generalize":false,"spatial_mask":{"sources":[{"layer_id":"mask"}],"inside_stroke":[1,1,1,1]}})).unwrap();
+        assert!(!masked.mvt_supported(0));
+        assert!(scene.mvt_geometry(tile, &masked).is_err());
+    }
+}
 impl Scene {
     pub fn new(json: GeoJson) -> Result<Self> {
         let feature_count = match &json {
@@ -782,6 +835,75 @@ impl Scene {
     }
     pub fn metadata(&self) -> SceneMetadata {
         self.metadata
+    }
+    /// Bounded visible geometry for MVT. Source attributes and ids are never
+    /// serialized to the client or to the GDAL staging file. Scene parts are
+    /// individual geometric features (multipart identity is not retained).
+    pub fn mvt_geometry(&self, tile: Tile, style: &Style) -> Result<GeoJson> {
+        style.validate()?;
+        anyhow::ensure!(
+            style.mvt_supported(tile.z),
+            "style is not supported by the geometry-only MVT profile"
+        );
+        let [a, b, c, d] = tile.padded_bounds(crate::sources::MVT_BUFFER_PX);
+        let mut parts = Vec::new();
+        let mut coordinates = 0usize;
+        for item in self
+            .tree
+            .locate_in_envelope_intersecting(&AABB::from_corners([a, b], [c, d]))
+        {
+            if !item.visible_at(style, tile.z) {
+                continue;
+            }
+            let stroke = style.width > 0. && style.stroke[3] > 0.;
+            let n = match &item.shape {
+                Shape::Point(_) if style.radius > 0. && style.point[3] > 0. => 1,
+                Shape::Line(points) if stroke => points.len(),
+                Shape::Polygon { rings, .. } if stroke || style.fill[3] > 0. => {
+                    rings.iter().map(Vec::len).sum()
+                }
+                _ => continue,
+            };
+            coordinates = coordinates.saturating_add(n);
+            anyhow::ensure!(
+                parts.len() < 20_000 && coordinates <= 250_000,
+                "MVT geometry feature/coordinate budget exceeded; zoom in"
+            );
+            parts.push(item);
+        }
+        parts.sort_unstable_by_key(|i| i.order);
+        let ll = |p: &[f64; 2]| crate::tile::unproject(*p).to_vec();
+        let mut features = Vec::with_capacity(parts.len());
+        let line_tol = style.line_tolerance(tile.z) * metres_per_px(tile.z);
+        for item in parts {
+            let value = match &item.shape {
+                Shape::Point(p) => Value::Point(ll(p)),
+                Shape::Line(points) => {
+                    Value::LineString(simplify_line(points, line_tol).iter().map(ll).collect())
+                }
+                Shape::Polygon { rings, .. } => {
+                    let simplified = style.rules(tile.z).and_then(|r| {
+                        simplify_polygon(rings, r.polygon_tolerance_px * metres_per_px(tile.z))
+                    });
+                    Value::Polygon(match simplified {
+                        Some(ring) => vec![ring.iter().map(ll).collect()],
+                        None => rings.iter().map(|r| r.iter().map(ll).collect()).collect(),
+                    })
+                }
+            };
+            features.push(geojson::Feature {
+                bbox: None,
+                geometry: Some(Geometry::new(value)),
+                id: None,
+                properties: Some(geojson::JsonObject::new()),
+                foreign_members: None,
+            });
+        }
+        Ok(GeoJson::FeatureCollection(geojson::FeatureCollection {
+            bbox: None,
+            features,
+            foreign_members: None,
+        }))
     }
     fn point_label_anchor(
         style: &Style,

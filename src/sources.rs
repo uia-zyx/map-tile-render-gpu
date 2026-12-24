@@ -111,6 +111,15 @@ fn arg(value: impl ToString) -> OsString {
 /// Spawn GDAL/OGR without a shell, with limited diagnostic output, low parallelism,
 /// and cancellation on timeout. Errors intentionally don't leak configured paths.
 async fn gdal(program: &str, args: Vec<OsString>, tmp: &Path, max_temp: usize) -> Result<()> {
+    gdal_run(program, args, tmp, max_temp, false).await
+}
+async fn gdal_run(
+    program: &str,
+    args: Vec<OsString>,
+    tmp: &Path,
+    max_temp: usize,
+    reject_diagnostic: bool,
+) -> Result<()> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env("GDAL_CACHEMAX", "64")
@@ -131,27 +140,52 @@ async fn gdal(program: &str, args: Vec<OsString>, tmp: &Path, max_temp: usize) -
         // the process block on a pipe or allocate unbounded memory.
         let drain = async {
             let mut chunk = [0u8; 4096];
-            while stderr.read(&mut chunk).await? != 0 {}
-            Ok::<_, std::io::Error>(())
+            let mut diagnostic = false;
+            while stderr.read(&mut chunk).await? != 0 {
+                diagnostic = true;
+            }
+            Ok::<_, std::io::Error>(diagnostic)
         };
         let wait = async {
-            let (status, _) = tokio::try_join!(child.wait(), drain)?;
-            Ok::<_, std::io::Error>(status)
+            let (status, diagnostic) = tokio::try_join!(child.wait(), drain)?;
+            Ok::<_, std::io::Error>((status, diagnostic))
         };
         let monitor = async {
             // GDAL writes only private staging files here. Monitor their aggregate
             // size while processing to abort runaway conversions before reading.
             loop {
                 tokio::time::sleep(Duration::from_millis(25)).await;
-                let mut entries = tokio::fs::read_dir(tmp).await?;
+                let mut dirs = vec![tmp.to_path_buf()];
                 let mut bytes = 0u64;
-                while let Some(entry) = entries.next_entry().await? {
-                    bytes = bytes.saturating_add(entry.metadata().await?.len());
-                }
-                if bytes > max_temp as u64 {
-                    return Err::<std::process::ExitStatus, std::io::Error>(std::io::Error::other(
-                        "temporary source budget exceeded",
-                    ));
+                let mut count = 0usize;
+                while let Some(dir) = dirs.pop() {
+                    let mut entries = match tokio::fs::read_dir(dir).await {
+                        Ok(entries) => entries,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
+                    while let Some(entry) = entries.next_entry().await? {
+                        count += 1;
+                        let ty = match entry.file_type().await {
+                            Ok(ty) => ty,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e),
+                        };
+                        if ty.is_dir() {
+                            dirs.push(entry.path());
+                        } else {
+                            match entry.metadata().await {
+                                Ok(meta) => bytes = bytes.saturating_add(meta.len()),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        if bytes > max_temp as u64 || count > 512 {
+                            return Err::<(std::process::ExitStatus, bool), std::io::Error>(
+                                std::io::Error::other("temporary source budget exceeded"),
+                            );
+                        }
+                    }
                 }
             }
         };
@@ -161,10 +195,189 @@ async fn gdal(program: &str, args: Vec<OsString>, tmp: &Path, max_temp: usize) -
     .map_err(|_| anyhow!("{program} exceeded time limit"))?
     .map_err(|_| anyhow!("{program} failed or exceeded temporary size budget"))?;
     ensure!(
-        result.success(),
-        "{program} could not process configured dataset"
+        result.0.success() && !(reject_diagnostic && result.1),
+        "{program} could not process configured dataset without diagnostics"
     );
     Ok(())
+}
+
+/// MVT extent 4096 => 16 integer units per 256px XYZ pixel. A 64px
+/// buffer covers the supported basic maximum radius/width.
+pub const MVT_BUFFER_PX: f64 = 64.;
+const MAX_MVT_INPUT: usize = 16 * 1024 * 1024;
+const MAX_MVT_OUTPUT: usize = 4 * 1024 * 1024;
+const MAX_MVT_TEMP: usize = 128 * 1024 * 1024;
+
+// A minimal fail-closed Protobuf scan verifies GDAL didn't inject a feature
+// ID, attribute tag, key/value dictionary, another layer or foreign metadata.
+// It is not a geometry decoder; GDAL owns clipping and command generation.
+fn mvt_varint(bytes: &[u8], at: &mut usize) -> Result<u64> {
+    let mut value = 0u64;
+    for shift in (0..=63).step_by(7) {
+        let b = *bytes.get(*at).context("truncated MVT varint")?;
+        *at += 1;
+        ensure!(shift != 63 || b <= 1, "MVT varint overflow");
+        value |= u64::from(b & 127) << shift;
+        if b & 128 == 0 {
+            return Ok(value);
+        }
+    }
+    anyhow::bail!("MVT varint overflow")
+}
+fn mvt_blob<'a>(bytes: &'a [u8], at: &mut usize) -> Result<&'a [u8]> {
+    let len = usize::try_from(mvt_varint(bytes, at)?)?;
+    let end = (*at).checked_add(len).context("MVT length overflow")?;
+    let chunk = bytes.get(*at..end).context("truncated MVT message")?;
+    *at = end;
+    Ok(chunk)
+}
+fn validate_geometry_only_mvt(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut at = 0;
+    ensure!(mvt_varint(bytes, &mut at)? == 26, "expected MVT layer");
+    let layer = mvt_blob(bytes, &mut at)?;
+    ensure!(
+        at == bytes.len(),
+        "unexpected additional MVT layer/metadata"
+    );
+    at = 0;
+    let (mut name, mut extent, mut version, mut features) = (false, false, false, 0usize);
+    while at < layer.len() {
+        match mvt_varint(layer, &mut at)? {
+            10 => {
+                ensure!(
+                    !name && mvt_blob(layer, &mut at)? == b"data",
+                    "invalid MVT layer name"
+                );
+                name = true;
+            }
+            18 => {
+                let feature = mvt_blob(layer, &mut at)?;
+                features += 1;
+                ensure!(features <= 20_000, "MVT output feature budget exceeded");
+                let (mut i, mut kind, mut geometry) = (0, false, false);
+                while i < feature.len() {
+                    match mvt_varint(feature, &mut i)? {
+                        24 => {
+                            ensure!(
+                                !kind && (1..=3).contains(&mvt_varint(feature, &mut i)?),
+                                "invalid MVT geometry type"
+                            );
+                            kind = true;
+                        }
+                        34 => {
+                            ensure!(
+                                !geometry && !mvt_blob(feature, &mut i)?.is_empty(),
+                                "invalid MVT geometry command stream"
+                            );
+                            geometry = true;
+                        }
+                        _ => anyhow::bail!("unexpected MVT feature attribute or id"),
+                    }
+                }
+                ensure!(kind && geometry, "incomplete MVT feature");
+            }
+            40 => {
+                ensure!(
+                    !extent && mvt_varint(layer, &mut at)? == 4096,
+                    "invalid MVT extent"
+                );
+                extent = true;
+            }
+            120 => {
+                ensure!(
+                    !version && mvt_varint(layer, &mut at)? == 2,
+                    "invalid MVT version"
+                );
+                version = true;
+            }
+            _ => anyhow::bail!("unexpected MVT attribute dictionary or metadata"),
+        }
+    }
+    ensure!(name && extent && version, "incomplete MVT layer");
+    Ok(())
+}
+
+/// Encode already selected geometry-only GeoJSON with GDAL/GEOS. The
+/// requested tile bounds define a private one-tile matrix, so no unrelated
+/// tiles are generated even for long features spanning much of the world.
+/// A strict GDAL diagnostic or byte budget failure is an error, not a
+/// silently degraded/truncated tile. MVT quantization and clipping apply.
+pub async fn encode_mvt(tile: crate::tile::Tile, geometry: &GeoJson) -> Result<Vec<u8>> {
+    let GeoJson::FeatureCollection(fc) = geometry else {
+        anyhow::bail!("MVT geometry must be a feature collection");
+    };
+    ensure!(fc.features.len() <= 20_000, "MVT feature budget exceeded");
+    // Prevent accidental attribute/id exposure even if another caller uses
+    // this low-level helper in the future.
+    ensure!(
+        fc.features.iter().all(|f| f.id.is_none()
+            && f.properties.as_ref().is_none_or(|p| p.is_empty())
+            && f.foreign_members.is_none()),
+        "MVT requires geometry-only input"
+    );
+    if fc.features.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = serde_json::to_vec(geometry)?;
+    ensure!(
+        bytes.len() <= MAX_MVT_INPUT,
+        "MVT input byte budget exceeded; zoom in"
+    );
+    let temp = tempfile::tempdir()?;
+    let input = temp.path().join("geometry.geojson");
+    let output = temp.path().join("tiles");
+    let db = temp.path().join("staging.sqlite");
+    tokio::fs::write(&input, bytes).await?;
+    let [x0, _, x1, y1] = tile.bounds();
+    let scheme = format!("TILING_SCHEME=EPSG:3857,{x0},{y1},{},1,1", x1 - x0);
+    let args = vec![
+        arg("-f"),
+        arg("MVT"),
+        output.as_os_str().to_owned(),
+        input.as_os_str().to_owned(),
+        arg("-nln"),
+        arg("data"),
+        arg("-dsco"),
+        arg("FORMAT=DIRECTORY"),
+        arg("-dsco"),
+        arg("MINZOOM=0"),
+        arg("-dsco"),
+        arg("MAXZOOM=0"),
+        arg("-dsco"),
+        arg(scheme),
+        arg("-dsco"),
+        arg("EXTENT=4096"),
+        arg("-dsco"),
+        arg("BUFFER=1024"),
+        arg("-dsco"),
+        arg("COMPRESS=NO"),
+        // Writer limit is deliberately much larger than the response cap,
+        // preventing GDAL's automatic tile-size degradation inside the cap.
+        arg("-dsco"),
+        arg("MAX_SIZE=67108864"),
+        arg("-dsco"),
+        arg("MAX_FEATURES=200000"),
+        arg("-dsco"),
+        arg(format!("TEMPORARY_DB={}", db.display())),
+    ];
+    gdal_run("ogr2ogr", args, temp.path(), MAX_MVT_TEMP, true).await?;
+    let tile_file = output.join("0/0/0.pbf");
+    match tokio::fs::metadata(&tile_file).await {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() && meta.len() <= MAX_MVT_OUTPUT as u64,
+                "MVT output byte budget exceeded; zoom in"
+            );
+            let output = read_limited(&tile_file, MAX_MVT_OUTPUT)?;
+            validate_geometry_only_mvt(&output)?;
+            Ok(output)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => anyhow::bail!("MVT output unavailable"),
+    }
 }
 
 /// Convert a configured local vector format to WGS84 GeoJSON using OGR.
@@ -615,6 +828,32 @@ pub async fn hillshade_tile_with_settings(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn geometry_only_mvt_validator_rejects_private_fields() {
+        // data layer, one POINT feature with MoveTo (1,2), extent4096/version2.
+        let feature = vec![24, 1, 34, 3, 9, 2, 4];
+        let make = |feature: &[u8], extra: &[u8]| {
+            let mut layer = vec![10, 4, b'd', b'a', b't', b'a', 18, feature.len() as u8];
+            layer.extend_from_slice(feature);
+            layer.extend_from_slice(&[40, 0x80, 0x20, 120, 2]);
+            layer.extend_from_slice(extra);
+            let mut out = vec![26, layer.len() as u8];
+            out.extend_from_slice(&layer);
+            out
+        };
+        assert!(super::validate_geometry_only_mvt(&make(&feature, &[])).is_ok());
+        let mut with_id = vec![8, 1];
+        with_id.extend_from_slice(&feature);
+        assert!(super::validate_geometry_only_mvt(&make(&with_id, &[])).is_err());
+        let mut with_tags = vec![18, 2, 0, 0];
+        with_tags.extend_from_slice(&feature);
+        assert!(super::validate_geometry_only_mvt(&make(&with_tags, &[])).is_err());
+        assert!(super::validate_geometry_only_mvt(&make(&feature, &[26, 1, b'x'])).is_err());
+        let mut duplicate = make(&feature, &[]);
+        duplicate.extend_from_slice(&make(&feature, &[]));
+        assert!(super::validate_geometry_only_mvt(&duplicate).is_err());
+    }
+
     use super::*;
     use std::{fs, process::Command as SyncCommand};
 

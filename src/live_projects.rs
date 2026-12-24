@@ -635,6 +635,14 @@ async fn scoped_tile(
         super::tile(State(s.get(&k).await?), AxPath((id, z, x, y)), Query(q)).await?,
     ))
 }
+async fn scoped_mvt(
+    State(s): State<Service>,
+    AxPath((k, id, z, x, y)): AxPath<(String, String, u8, u32, String)>,
+) -> ApiResult<Response> {
+    Ok(no_store(
+        mvt::tile(State(s.get(&k).await?), AxPath((id, z, x, y))).await?,
+    ))
+}
 async fn scoped_composite(
     State(s): State<Service>,
     AxPath((k, z, x, y)): AxPath<(String, u8, u32, String)>,
@@ -822,6 +830,7 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
             "/api/projects/{slug}/tiles/{id}/{z}/{x}/{y}",
             get(scoped_tile),
         )
+        .route("/api/projects/{slug}/mvt/{id}/{z}/{x}/{y}", get(scoped_mvt))
         .route("/api/projects/{slug}/wms", get(scoped_wms))
         .route(
             "/api/projects/{slug}/builtin-symbols",
@@ -1925,12 +1934,23 @@ mod tests {
                     {"op":"is_not_null","column":"id"}
                 ]
             });
-            assert_eq!(call(&routes,"PUT",&path,Some(nested.clone())).await.0,StatusCode::OK);
-            assert_eq!(get_active(&routes,slug).await,nested);
-            let (st, nested_tile) = call(&routes,"GET",
-                &format!("{path}/tiles/same/0/0/0.png?renderer=cpu"),None).await;
-            assert_eq!(st,StatusCode::OK);
-            assert_eq!(image::load_from_memory(&nested_tile).unwrap().to_rgba8(),img);
+            assert_eq!(
+                call(&routes, "PUT", &path, Some(nested.clone())).await.0,
+                StatusCode::OK
+            );
+            assert_eq!(get_active(&routes, slug).await, nested);
+            let (st, nested_tile) = call(
+                &routes,
+                "GET",
+                &format!("{path}/tiles/same/0/0/0.png?renderer=cpu"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(
+                image::load_from_memory(&nested_tile).unwrap().to_rgba8(),
+                img
+            );
         }
     }
 }

@@ -1,6 +1,6 @@
 import {normalizeBlendMode} from "./blendDomain";
 import type {BlendMode,Layer,Renderer,Style} from './types';
-import {tileUrl} from './domain';
+import {hex,tileUrl} from './domain';
 export type PreviewLayer={id:string;opacity?:number;blend_mode?:BlendMode;style?:Style};
 export type SharedComposite={layers:string[];priorities:number[];buffer:number;preview?:PreviewLayer[]};
 export const MAX_SHARED_LAYERS=32,LEGACY_SHARED_LAYERS=8,MAX_COMPOSITE_LAYERS=128;
@@ -40,9 +40,32 @@ export function compositeTileUrl(c:SharedComposite,renderer:Renderer,prefix='',a
 }
 // MapLibre-style interoperability for servers exposing raster XYZ, not MVT:
  // each underlying vector or raster layer has its own server-rendered PNG source.
-export function rasterMapStyle(layers:Layer[],renderer:Renderer,prefix:string,origin=location.origin){
+export function rasterMapStyle(layers:Layer[],renderer:Renderer,prefix:string,origin=location.origin,attribution?:string){
  const active=layers.filter(l=>l.visible&&l.opacity>0);
- return {version:8,name:'Map Tile Studio · PNG слои',sources:Object.fromEntries(active.map(l=>[l.id,{type:'raster',tiles:[origin+tileUrl(l,renderer,false,prefix)],tileSize:256,minzoom:l.min_zoom,maxzoom:l.max_zoom,scheme:'xyz'}])),layers:active.map(l=>({id:l.id,type:'raster',source:l.id,minzoom:l.min_zoom,maxzoom:l.max_zoom+1,paint:{'raster-opacity':l.opacity}}))};
+ return {version:8,name:'Map Tile Studio · PNG слои',sources:Object.fromEntries(active.map(l=>[l.id,{type:'raster',tiles:[origin+tileUrl(l,renderer,false,prefix)],tileSize:256,minzoom:l.min_zoom,maxzoom:l.max_zoom,scheme:'xyz',...(attribution?{attribution}:{})}])),layers:active.map(l=>({id:l.id,type:'raster',source:l.id,minzoom:l.min_zoom,maxzoom:l.max_zoom+1,paint:{'raster-opacity':l.opacity}}))};
+}
+/**
+ * External MapLibre GL style: true geometry-only vector sources for server
+ * eligible basic layers, unchanged raster XYZ for advanced or raster/DEM
+ * layers. The in-app OpenLayers preview remains explicitly layered PNG.
+ */
+export function vectorMapStyle(layers:Layer[],renderer:Renderer,prefix:string,origin=location.origin,attribution?:string){
+ const active=layers.filter(l=>l.visible&&l.opacity>0),sources:Record<string,unknown>={},styleLayers:Record<string,unknown>[]=[],fallback:string[]=[];
+ for(const l of active){
+  const style=l.style;
+  if(!l.mvtEligible||!style||l.override||normalizeBlendMode(l.blend_mode)!=='normal'||normalizeBlendMode(l.serverBlendMode)!=='normal'||['raster','hillshade'].includes(l.kind)){
+   sources[l.id]={type:'raster',tiles:[origin+tileUrl(l,renderer,false,prefix)],tileSize:256,minzoom:l.min_zoom,maxzoom:l.max_zoom,scheme:'xyz',...(attribution?{attribution}:{})};
+   styleLayers.push({id:l.id,type:'raster',source:l.id,minzoom:l.min_zoom,maxzoom:l.max_zoom+1,paint:{'raster-opacity':l.opacity}});
+   if(!['raster','hillshade'].includes(l.kind))fallback.push(l.id);
+   continue;
+  }
+  sources[l.id]={type:'vector',tiles:[origin+prefix+'/mvt/'+encodeURIComponent(l.id)+'/{z}/{x}/{y}.pbf'],minzoom:l.min_zoom,maxzoom:l.max_zoom,scheme:'xyz',...(attribution?{attribution}:{})};
+  const common={source:l.id,'source-layer':'data',minzoom:l.min_zoom,maxzoom:l.max_zoom+1};
+  if(style.fill[3]>0)styleLayers.push({...common,id:l.id+':fill',type:'fill',filter:['==',['geometry-type'],'Polygon'],paint:{'fill-color':hex(style.fill),'fill-opacity':style.fill[3]*l.opacity}});
+  if(style.width>0&&style.stroke[3]>0)styleLayers.push({...common,id:l.id+':line',type:'line',filter:['any',['==',['geometry-type'],'Polygon'],['==',['geometry-type'],'LineString']],layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':hex(style.stroke),'line-width':style.width,'line-opacity':style.stroke[3]*l.opacity}});
+  if(style.radius>0&&style.point[3]>0)styleLayers.push({...common,id:l.id+':circle',type:'circle',filter:['==',['geometry-type'],'Point'],paint:{'circle-color':hex(style.point),'circle-radius':style.radius,'circle-opacity':style.point[3]*l.opacity}});
+ }
+ return {version:8,name:'Map Tile Studio · MVT + PNG',metadata:{'map-tile-studio:geometry-only':true,'map-tile-studio:raster-fallback':fallback,'map-tile-studio:note':'Geometry-only MVT, no attributes/IDs, saved filters and visible geometry. Advanced symbols/masks use raster PNG. No pixel-identical server styling claim.'},sources,layers:styleLayers};
 }
 export function applyWmsShared(q:URLSearchParams,c:SharedComposite){
  q.set('LAYERS',c.layers.join(','));q.set('DECLUTTER','shared');q.set('BUFFER',String(c.buffer));q.set('PRIORITIES',c.priorities.join(','));

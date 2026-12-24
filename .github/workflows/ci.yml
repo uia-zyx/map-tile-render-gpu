@@ -90,6 +90,7 @@ jobs:
           /usr/bin/python3 tests/shared_composite_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/composite_preview_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/layer_blend_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/mvt_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/road_network_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/spatial_mask_http_smoke.py target/debug/map-tile-render-gpu
           PATTERN_SKIP_UI=1 /usr/bin/python3 tests/pattern_smoke.py
@@ -145,6 +146,7 @@ jobs:
           cd examples/osm-postgis
           project="map-osm-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           export MAP_EXAMPLE_PORT=18081
+          export MAP_MVT_ENABLE=1
           export POSTGRES_PASSWORD="$(openssl rand -hex 16)"
           export MAP_READER_PASSWORD="$(openssl rand -hex 16)"
           trap 'docker compose -p "$project" logs --tail=80 || true; docker compose -p "$project" down -v || true' EXIT
@@ -179,6 +181,7 @@ jobs:
           docker compose -p "$project" exec -T db psql -XAt -U postgres -d monaco_demo -c "SELECT count(*) FROM osm_demo.points" | grep -qx 4245
           docker compose -p "$project" exec -T db psql -XAt -U postgres -d monaco_demo -c "SELECT name FROM osm_demo.points WHERE id='ci-sentinel'" | grep -qx 'Preserve fixture record'
           /usr/bin/python3 smoke.py http://localhost:18081
+          /usr/bin/python3 mvt_smoke.py http://localhost:18081
           /usr/bin/python3 restart_smoke.py http://localhost:18081 before "$RUNNER_TEMP/monaco-restart.json"
           docker compose -p "$project" restart renderer
           for i in {1..120}; do curl -fsS localhost:18081/healthz >/dev/null && break; sleep 2; done
