@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState} from 'react';
 import {Palette,RotateCcw,Check,Save,Type,MapPin,MoveHorizontal,Square,SlidersHorizontal} from 'lucide-react';
 import type {FontFace,LabelStyle,Layer,Rgba,Style,Template} from '../types';
-import {availableFonts,DEFAULT_FONT,fontKey,normalizeFont,clamp,hex,normalizeStyle,rgba,topoStyle,mergeBasicStyle} from '../domain';
+import {availableFonts,DEFAULT_FONT,fontKey,normalizeFont,clamp,hex,normalizeStyle,validLabelFields,rgba,topoStyle,mergeBasicStyle} from '../domain';
 import {PatternOptions} from './PatternOptions';
 import {PointAssetOptions} from './PointAssetOptions';
 import {AiStylePanel} from './AiStylePanel';
@@ -24,6 +24,7 @@ export function StyleEditor(p:Props){
  const edit=(change:Partial<Style>)=>{setMessage('');setDraft(old=>{if(!old)return old;const next={...old,...change};if(next.casing&&next.casing.width<next.width)next.casing={...next.casing,width:next.width};return next;});};
  const replaceDraft=(s:Style)=>{setMessage('');setDraft(s);};
  const label=draft.label;
+ const invalidLabelFields=!!label&&p.labelSupport&&!validLabelFields(label);
  const fonts=availableFonts(p.labelFonts),chosenFont=label?normalizeFont(label):DEFAULT_FONT;
  const chosenKey=chosenFont?fontKey(chosenFont):'';
  const unsupportedFont=!!label&&(!chosenFont||(p.labelFonts!==undefined?!fonts.some(f=>fontKey(f)===chosenKey):chosenKey!==fontKey(DEFAULT_FONT)));
@@ -34,7 +35,7 @@ export function StyleEditor(p:Props){
  const geometry=(p.layer.geometry_type||'').toLowerCase(),known=!!geometry&&!/geometry|collection|mixed|unknown/.test(geometry);
  const point=!known||geometry.includes('point'),line=!known||geometry.includes('line'),polygon=!known||geometry.includes('polygon');
  function clean(s:Style){const n=normalizeStyle(s);if(!n||(p.pointAssetSupport&&s.point_asset&&!n.point_asset)||unsupportedFont||(s.building_aggregation&&!n.building_aggregation)||(s.point_declutter&&!n.point_declutter)||(s.generalization&&!n.generalization)||(p.labelSupport&&s.label&&!n.label)||(p.dashSupport&&s.dash&&!n.dash)||(p.casingSupport&&s.casing&&!n.casing)||(p.symbolSupport&&s.symbol&&!n.symbol)||(p.hatchSupport&&s.hatch&&!n.hatch)||(p.patternSupport&&s.pattern&&!n.pattern))return null;if(!p.labelSupport)delete n.label;if(!p.dashSupport)delete n.dash;if(!p.casingSupport)delete n.casing;if(!p.symbolSupport)delete n.symbol;if(!p.hatchSupport)delete n.hatch;if(!p.patternSupport)delete n.pattern;if(!p.pointAssetSupport)delete n.point_asset;return n;}
- function apply(){const s=clean(draft!);if(!s){setMessage(unsupportedFont?'Выбранный шрифт недоступен на сервере. Выберите доступное начертание.':'Проверьте значения стиля');return;}commitOverride(s,'Стиль применён к PNG-тайлам, серверная конфигурация не изменена.');}
+ function apply(){const s=clean(draft!);if(!s){setMessage(unsupportedFont?'Выбранный шрифт недоступен на сервере. Выберите доступное начертание.':'Проверьте значения стиля');return;}commitOverride(s,'Стиль применён в редакторе; PNG-тайлы обновляются. Серверная конфигурация не изменена.');}
  function saveTemplate(){const t=clean(draft!);if(!t||!name.trim()){setMessage('Введите имя шаблона и проверьте стиль');return;}const ok=p.onSaveTemplate({name:name.trim().slice(0,80),style:t});setMessage(ok?'Локальный шаблон сохранён':'Не удалось сохранить в браузере');if(ok)setName('');}
  return <div className="style-editor">
   <div className="section-title"><Palette size={17}/> Оформление геометрии {dirty&&<span className="tag pending">Черновик</span>}</div>
@@ -50,27 +51,27 @@ export function StyleEditor(p:Props){
   <details className="inspector-section"><summary><Type size={16}/> Подписи объектов</summary>
    {!p.labelSupport?<p className="muted small">Сервер не подтвердил поддержку надписей.</p>:<>
     <label className="checkbox-row"><input type="checkbox" checked={!!label} onChange={e=>edit({label:e.target.checked?structuredClone(labelDefault):null})}/>Показывать подписи</label>
-    {label&&<><label className="field">Поле атрибутов<input value={label.field} maxLength={128} placeholder="name" onChange={e=>editLabel({field:e.target.value})}/></label>
+    {label&&<><label className="field">Поле атрибутов<input value={label.field} maxLength={129} placeholder="name" onChange={e=>editLabel({field:e.target.value})}/></label>
     {fonts.length>0?<label className="field">Шрифт и начертание<select value={chosenKey} onChange={e=>{const f=fonts.find(x=>fontKey(x)===e.target.value);if(f)editLabel(f);}}>{unsupportedFont&&<option value={chosenKey} disabled>Недоступное начертание</option>}{fonts.map(f=><option key={fontKey(f)} value={fontKey(f)}>{fontName(f)}</option>)}</select></label>:<p className="small muted">{p.labelFonts===undefined?'Сервер не предоставил каталог; доступен прежний DejaVu Sans.':'Нет доступных шрифтов с кириллицей на сервере.'}</p>}
     {unsupportedFont&&<p className="warning-text small">Выбранный шрифт недоступен; стиль не будет отправлен с подменой.</p>}
     <div className="field-grid"><NumberField name="Размер, px" value={label.size} min={8} max={32} step={1} onChange={size=>editLabel({size})}/><NumberField name="Ореол, px" value={label.halo_width} min={0} max={3} onChange={halo_width=>editLabel({halo_width})}/></div>
     <ColorField name="Текст" value={label.color} onChange={color=>editLabel({color})}/><ColorField name="Ореол" value={label.halo} onChange={halo=>editLabel({halo})}/>
     <label className="field">Размещение<select value={label.placement} onChange={e=>editLabel({placement:e.target.value as LabelStyle['placement']})}><option value="auto">Автоматически</option><option value="point">Точка</option><option value="line">Вдоль линии</option><option value="polygon">Внутри полигона</option></select></label>
-    <label className="field">Суффикс<input value={label.suffix} maxLength={40} onChange={e=>editLabel({suffix:e.target.value})} placeholder=" м"/></label>
-    <label className="field">Поле приоритета (не обязательно)<input value={label.priority_field??''} onChange={e=>editLabel({priority_field:e.target.value||undefined})}/></label>
+    <label className="field">Суффикс<input value={label.suffix} maxLength={34} onChange={e=>editLabel({suffix:e.target.value})} placeholder=" м"/></label>
+    <label className="field">Поле приоритета (не обязательно)<input value={label.priority_field??''} maxLength={129} onChange={e=>editLabel({priority_field:e.target.value||undefined})}/></label>
     <label className="checkbox-row"><input type="checkbox" checked={label.repeat_distance>0} onChange={e=>editLabel({repeat_distance:e.target.checked?256:0})}/>Повторять подпись вдоль длинной линии</label>
     {label.repeat_distance>0&&<NumberField name="Интервал, px" value={label.repeat_distance} min={96} max={1024} step={16} onChange={repeat_distance=>editLabel({repeat_distance})}/>}
     <div className="field-grid"><NumberField name="Мин. z" value={label.min_zoom} min={0} max={label.max_zoom} step={1} onChange={min_zoom=>editLabel({min_zoom:Math.round(min_zoom)})}/><NumberField name="Макс. z" value={label.max_zoom} min={label.min_zoom} max={22} step={1} onChange={max_zoom=>editLabel({max_zoom:Math.round(max_zoom)})}/></div>
-    <p className="muted small">Укажите реально существующее поле источника. Надписи рисуются CPU после геометрии.</p></>}
+    <p className="muted small">Поле атрибутов и поле приоритета: до 128 байт UTF-8 каждое; суффикс: до 16 символов Unicode. Управляющие символы не допускаются. Надписи рисуются CPU после геометрии.</p>{invalidLabelFields&&<p className="warning-text small" role="alert">Проверьте ограничения полей подписи. Исправьте значения, чтобы применить стиль.</p>}</>}
    </>}
   </details>
   <AiStylePanel prefix={p.patternPrefix} key={p.layer.id} layer={p.layer} draft={draft} onDraft={replaceDraft}/>
   <div className="inspector-section template-box"><div className="section-title"><Save size={16}/> Шаблоны</div>
    <button className="secondary wide" onClick={()=>replaceDraft(mergeBasicStyle(draft,topoStyle(p.layer)))}>Топографический (по мотивам)</button>
    <label className="field">Сохранённые шаблоны<select aria-label="Сохранённые шаблоны" value={template} onChange={e=>{setTemplate(e.target.value);if(e.target.value!==''&&p.templates[Number(e.target.value)])replaceDraft(structuredClone(p.templates[Number(e.target.value)].style));}}><option value="">Выбрать</option>{p.templates.map((t,i)=><option key={i} value={i}>{t.name}</option>)}</select></label>
-   <div className="field-action"><input aria-label="Имя шаблона" placeholder="Имя стиля" maxLength={80} value={name} onChange={e=>setName(e.target.value)}/><button className="secondary" onClick={saveTemplate} disabled={!name.trim()}>Сохранить</button></div>
+   <div className="field-action"><input aria-label="Имя шаблона" placeholder="Имя стиля" maxLength={80} value={name} onChange={e=>setName(e.target.value)}/><button className="secondary" onClick={saveTemplate} disabled={!name.trim()||invalidLabelFields}>Сохранить</button></div>
   </div>
-  <div className="editor-actions"><button className="secondary" onClick={()=>{commitOverride(null,'Восстановлен стиль сервера');setDraft(source);}}><RotateCcw size={15}/> Сбросить</button><button className="primary" onClick={apply} disabled={!dirty}><Check size={16}/> Применить</button></div>
+  <div className="editor-actions"><button className="secondary" onClick={()=>{commitOverride(null,'Восстановлен стиль сервера');setDraft(source);}}><RotateCcw size={15}/> Сбросить</button><button className="primary" onClick={apply} disabled={!dirty||invalidLabelFields}><Check size={16}/> Применить</button></div>
   {message&&<div className="notice" role="status">{message}</div>}
  </div>
 }

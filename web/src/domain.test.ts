@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan,wmsFailureMessage,pointAssetPreviewLayout,pointAssetSizeForPixels,clampPointAssetSize,pointAssetPixels} from './domain';
+import {availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan,wmsFailureMessage,pointAssetPreviewLayout,pointAssetSizeForPixels,clampPointAssetSize,pointAssetPixels,validLabelFields} from './domain';
 const style={fill:[.1,.2,.3,.4],stroke:[0,0,0,1],point:[1,0,0,1],width:1,radius:3,generalize:true};
 describe('cartographic client invariants',()=>{
  it('supports full Monaco WMS and estimates bounded server source zoom',()=>{
@@ -108,6 +108,13 @@ describe('cartographic client invariants',()=>{
   expect(normalizeStyle({...style,label:{...label,font_family:'/tmp/font.ttf'}})).toBeNull();
   expect(availableFonts([font,font,{font_family:'x'}])).toEqual([font]);
   expect(normalizeFont({})).toEqual({font_family:'dejavu_sans',font_weight:'regular',font_slant:'normal'});
+ });
+ it('rejects label fields outside native UTF-8/control and Unicode suffix limits',()=>{
+  const label={field:'name',size:14,color:[0,0,0,1],halo:[1,1,1,1],halo_width:1,placement:'auto',suffix:'',repeat_distance:256,min_zoom:0,max_zoom:22};
+  const valid=[{field:'a'.repeat(128)},{field:'я'.repeat(64)},{field:'😀'.repeat(32)},{suffix:'😀'.repeat(16)},{suffix:'я'.repeat(16)},{priority_field:'я'.repeat(64)}];
+  const invalid=[{field:'a'.repeat(129)},{field:'я'.repeat(65)},{field:'😀'.repeat(33)},{field:'name\u0085'},{field:'name\ud800'},{suffix:'😀'.repeat(17)},{suffix:'x'.repeat(17)},{suffix:'x\u007f'},{priority_field:'я'.repeat(65)},{priority_field:'\r'},{priority_field:'  '}];
+  for(const change of valid){expect(validLabelFields({...label,...change})).toBe(true);expect(normalizeStyle({...style,label:{...label,...change}})?.label).toMatchObject(change)}
+  for(const change of invalid){expect(validLabelFields({...label,...change})).toBe(false);expect(normalizeStyle({...style,label:{...label,...change}})?.label).toBeUndefined()}
  });
  it('validates actual compound/symbol/hatch options and preserves them for basic style proposals',()=>{
   const base=normalizeStyle({...style,casing:{color:[0,0,0,1],width:3},symbol:{shape:'diamond',anchor:'bottom'},hatch:{color:[.3,.3,.3,1],spacing:8,width:1,angle:45}})!;
