@@ -30,13 +30,14 @@ services:
     restart: "no"
     security_opt:
       - no-new-privileges:true
-  renderer:
+  renderer: &renderer-common
+    image: "${MAP_RENDER_IMAGE:-map-tile-render-gpu:local}"
     build:
       context: ../..
     depends_on:
       importer:
         condition: service_completed_successfully
-    environment:
+    environment: &renderer-environment
       MAP_ALLOWED_HOSTS: "${MAP_ALLOWED_HOSTS:-}"
       MAP_ALLOWED_ORIGINS: "${MAP_ALLOWED_ORIGINS:-}"
       MAP_MVT_ENABLE: "${MAP_MVT_ENABLE:-0}"
@@ -63,6 +64,105 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+
+  # Explicit targets used by tools/start_renderer.py. The regular Compose
+  # command still starts only renderer (and the required database/importer).
+  # One image tag is shared across the probes and the selected service.
+  renderer-cpu:
+    <<: *renderer-common
+    profiles: [cpu]
+    pull_policy: never
+    devices: []
+    group_add: []
+    environment:
+      <<: *renderer-environment
+      MAP_RENDERER: cpu
+      MAP_GPU_BACKEND: auto
+      MAP_GPU_VENDOR: any
+      MAP_REQUIRE_HARDWARE_GPU: "0"
+
+  renderer-nvidia:
+    <<: *renderer-common
+    profiles: [gpu-nvidia]
+    pull_policy: never
+    devices: []
+    group_add: []
+    environment:
+      <<: *renderer-environment
+      MAP_RENDERER: gpu
+      MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
+      MAP_GPU_VENDOR: nvidia
+      MAP_REQUIRE_HARDWARE_GPU: "1"
+      NVIDIA_DRIVER_CAPABILITIES: compute,graphics,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            # Auto selection considers all visible NVIDIA GPUs; legacy
+            # NVIDIA override remains available for a specific device ID.
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  renderer-drm:
+    <<: *renderer-common
+    profiles: [gpu-drm]
+    pull_policy: never
+    devices:
+      - "${MAP_DRM_DEVICE:-/dev/dri/renderD128}:${MAP_DRM_DEVICE:-/dev/dri/renderD128}"
+    group_add:
+      - "${RENDER_GROUP_ID:-109}"
+    environment:
+      <<: *renderer-environment
+      MAP_RENDERER: gpu
+      MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
+      MAP_GPU_VENDOR: "${MAP_AUTO_DRM_VENDOR:-any}"
+      MAP_REQUIRE_HARDWARE_GPU: "1"
+
+  renderer-wslg:
+    <<: *renderer-common
+    profiles: [gpu-wslg]
+    pull_policy: never
+    devices:
+      - /dev/dxg:/dev/dxg
+    group_add: []
+    volumes:
+      - type: bind
+        source: .
+        target: /app/example
+        read_only: true
+      - example_projects:/app/projects
+      - type: bind
+        source: /usr/lib/wsl
+        target: /usr/lib/wsl
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/wslg/.X11-unix
+        target: /tmp/.X11-unix
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      <<: *renderer-environment
+      MAP_RENDERER: gpu
+      MAP_GPU_BACKEND: gl
+      MAP_GPU_VENDOR: nvidia
+      MAP_REQUIRE_HARDWARE_GPU: "1"
+      DISPLAY: "${DISPLAY:-:0}"
+      GALLIUM_DRIVER: d3d12
+      MESA_D3D12_DEFAULT_ADAPTER_NAME: "${MAP_WSLG_GPU_NAME:-NVIDIA}"
+      LD_LIBRARY_PATH: /usr/lib/wsl/lib
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
 volumes:
   osm_postgis:
   example_projects:

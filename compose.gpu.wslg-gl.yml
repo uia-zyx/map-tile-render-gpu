@@ -1,0 +1,40 @@
+# Experimental OpenGL-over-D3D12 path for NVIDIA on WSLg.
+# Run from a WSL2 Linux shell with Docker integration, not PowerShell.
+# This profile is deliberately strict; it never certifies a GPU from a name.
+services:
+  renderer:
+    devices: !override
+      - /dev/dxg:/dev/dxg
+    group_add: !override []
+    volumes:
+      - type: bind
+        source: /usr/lib/wsl
+        target: /usr/lib/wsl
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "/mnt/wslg/.X11-unix"
+        target: /tmp/.X11-unix
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      MAP_RENDERER: gpu
+      MAP_GPU_BACKEND: gl
+      MAP_GPU_VENDOR: nvidia
+      MAP_REQUIRE_HARDWARE_GPU: "1"
+      DISPLAY: "${DISPLAY:-:0}"
+      GALLIUM_DRIVER: d3d12
+      MESA_D3D12_DEFAULT_ADAPTER_NAME: "${MAP_WSLG_GPU_NAME:-NVIDIA}"
+      LD_LIBRARY_PATH: /usr/lib/wsl/lib
+      # The D3D12 graphics driver comes from the mounted WSL libraries,
+      # not a native Linux NVIDIA Vulkan/OpenGL driver.
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

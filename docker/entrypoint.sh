@@ -29,4 +29,8 @@ if [ "${1:-}" = "--vulkan-info" ]; then
     shift
     exec vulkaninfo --summary "$@"
 fi
+if [ "${1:-}" = "--gl-info" ]; then
+    shift
+    exec glxinfo -B "$@"
+fi
 exec map-tile-render-gpu "$@"

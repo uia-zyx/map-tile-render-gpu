@@ -137,6 +137,86 @@ docker compose up --build
 
 Корневой `compose.yml` обслуживает Rust API и React + TypeScript + OpenLayers. По умолчанию слушает localhost:8080, `MAP_PORT` меняет порт. `MAP_RENDERER=auto` выбирает доступный аппаратный GPU; при отсутствии или только программном GPU-адаптере выбирает независимый CPU. Для CPU явно: `MAP_RENDERER=cpu docker compose up --build`.
 
+### Один Compose и автоматический выбор GPU
+
+Требуется Docker Compose 2.24.4+ и Python 3.10+ на машине запуска.
+Вместо выбора override вручную запустите **одну команду из корня проекта**:
+
+Linux / WSL2:
+
+```sh
+python3 tools/start_renderer.py
+# Для реального примера Monaco (отдельный PostGIS):
+python3 tools/start_renderer.py --example
+```
+
+Windows PowerShell:
+
+```powershell
+py -3 tools/start_renderer.py
+py -3 tools/start_renderer.py --example
+```
+
+Launcher работает с **одним соответствующим compose.yml**, собирает образ
+renderer один раз, проверяет фактические GPU-адаптеры внутри одноразового
+контейнера без запуска БД/HTTP, выбирает прошедший строгий WGPU probe
+NVIDIA/Vulkan/OpenGL или AMD/Intel DRM, и запускает только выбранный сервис.
+Отсутствие подходящего аппаратного GPU в автоматическом режиме явно
+сообщается и выбирается независимый CPU renderer. Никакая строка имени
+адаптера не заменяет проверку `hardware_confirmed` / PCI vendor.
+
+```sh
+# Только аппаратный GPU: при отказе текущий renderer остаётся работать.
+python3 tools/start_renderer.py --require-gpu
+# Явно выбрать NVIDIA (никакого CPU fallback) или CPU:
+python3 tools/start_renderer.py --mode nvidia
+python3 tools/start_renderer.py --mode cpu
+# Только диагностика, не запускает и не останавливает renderer:
+python3 tools/start_renderer.py --probe-only
+# Остановить renderer этого проекта, PostGIS/volumes оставить:
+python3 tools/start_renderer.py --stop
+```
+
+`--example` можно совмещать с любым из этих параметров. Если в .env
+уже установлен `MAP_REQUIRE_HARDWARE_GPU=1`, автоматический режим
+сохраняет строгость. В `--mode auto` настройки `MAP_RENDERER=cpu`/`gpu`,
+`MAP_GPU_VENDOR` и `MAP_GPU_BACKEND` сохраняются: CPU отключает probe,
+`gpu` запрещает CPU fallback, а явно заданные vendor/backend ограничивают
+выбор проверяемого адаптера. При отсутствии подходящего GPU и
+`MAP_RENDERER=auto` без строгого требования launcher явно выбирает CPU.
+Явный `--mode cpu` — отдельный сознательный выбор; `--mode nvidia` /
+`amd` / `intel` заменяет vendor/renderer, но сохраняет заданный backend.
+`--mode wslg-gl` явно выбирает GL. Конфликт CPU и `--require-gpu` отклоняется.
+AMD/Intel DRM можно указать в native Linux или удалённом Docker daemon
+через `--mode amd` / `--mode intel`, `--drm-device /dev/dri/renderD128
+--render-gid <gid>` (явно выбранный node не переключится молча на CPU).
+WSLg OpenGL с пробросом локального X11 socket — только opt-in, из WSL
+Linux shell: `--allow-wslg` или `--mode wslg-gl`. Этот профиль всё равно
+откажет при неизвестной идентичности GPU. CUDA не является selectable
+backend, пока не проверен на реальной видеокарте.
+
+Compose сам по себе не может добавить устройства контейнеру после
+обнаружения GPU внутри него: поэтому аппаратный выбор делает короткий
+host launcher. Профили `renderer-cpu`, `renderer-nvidia`,
+`renderer-drm`, `renderer-wslg` не активируются по умолчанию.
+Обычный `docker compose up --build` без launcher по-прежнему запускает
+исходный `renderer`, безопасный без GPU. Не используйте
+`docker compose --profile '*' up` (все профили имеют один HTTP-порт);
+если нужен ручной режим, явно указывайте один сервис, например
+`docker compose build renderer && docker compose up -d --no-build renderer-nvidia`.
+
+При переключении launcher останавливает только renderer **того же
+Compose проекта**, после успешной диагностики нового GPU (или явного
+CPU выбора), и ждёт готовности выбранного сервиса. Не выполняется down,
+rm или удаление томов; PostGIS и сохранённые проекты остаются.
+При сбое переключения предпринимается запуск предыдущего остановленного
+контейнера без пересоздания; обновление того же сервиса может пересоздать
+его обычным Compose способом, сохраняя volumes. Используйте
+`--project-name <name>`, если проект ранее запускался с -p.
+Старые перечисленные ниже override-файлы оставлены совместимыми.
+
+[Как Compose активирует явно выбранный профиль](https://docs.docker.com/compose/how-tos/profiles/).
+
 ### Аппаратный GPU в Docker
 
 Требуется Docker Compose 2.24.4+ и рабочий драйвер на хосте. GPU-профили не запускают импорт данных на GPU и не требуют CUDA/ROCm: рендерер использует wgpu (Vulkan).
@@ -191,7 +271,9 @@ Container Toolkit и графическим ICD. Сервер не отключ�
 наличие драйвера или физического GPU. Устаревший/неверный override может сам
 скрывать нужный адаптер. При строгом режиме WGPU-адаптер типа Other (неизвестное
 устройство, часто встречается с GL) не признаётся аппаратным; предпочтителен
-Vulkan, который сообщает тип адаптера. Дополнительные справки: [правила объединения Compose](https://docs.docker.com/reference/compose-file/merge/), [порядок поиска драйверов Vulkan](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md).
+Vulkan, который сообщает тип адаптера. Для Windows/WSL2, где Vulkan не видит NVIDIA, добавлен экспериментальный
+[WSLg OpenGL probe/profile и варианты DX12/CUDA](docs/windows-gpu.md).
+Он сохраняет строгую проверку адаптера, а не подменяет неизвестный PCI vendor. Дополнительные справки: [правила объединения Compose](https://docs.docker.com/reference/compose-file/merge/), [порядок поиска драйверов Vulkan](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md).
 
 
 Каталог `./projects` сохраняется на хосте и доступен в контейнере как `/app/projects`. Храните там проект, JSON стилей и данные/изображения; файлы игнорируются Git. Для Linux с нестандартным UID/GID указывайте `MAP_UID=$(id -u) MAP_GID=$(id -g)`; Compose не меняет владельца или права существующих файлов. Активный конфиг: `MAP_CONFIG=/app/projects/my-map/config.json`. Секреты остаются в env, не в JSON. Произвольные объявленные в конфиге `dsn_env` можно задавать в локальном `.env`, который передаётся только в контейнер; храните в нём только необходимые этому сервису переменные.

@@ -14,6 +14,9 @@ with tempfile.TemporaryDirectory() as td:
     vulkan = root / 'vulkaninfo'
     vulkan.write_text(stub.read_text())
     vulkan.chmod(0o755)
+    glx = root / 'glxinfo'
+    glx.write_text(stub.read_text())
+    glx.chmod(0o755)
     env = dict(os.environ, PATH=f'{root}:{os.environ["PATH"]}')
     original = root / 'valid'
     original.mkdir(mode=0o700)
@@ -36,13 +39,14 @@ with tempfile.TemporaryDirectory() as td:
         assert p.is_absolute() and p.is_dir() and not p.is_symlink()
         assert p.stat().st_uid == os.getuid()
         assert stat.S_IMODE(p.stat().st_mode) == 0o700
-        assert args == (['--summary'] if arg == '--vulkan-info' else [arg])
+        assert args == (['--summary'] if arg == '--vulkan-info' else ['-B'] if arg == '--gl-info' else [arg])
         return p
 
     assert invoke(original) == original
     assert invoke(original, '--vulkan-info') == original
+    assert invoke(original, '--gl-info') == original
     for value in [None, unsafe, symlink, 'relative', root / 'missing']:
         assert invoke(value) not in [unsafe, symlink, original]
     assert stat.S_IMODE(unsafe.stat().st_mode) == 0o755
     assert symlink.is_symlink()
-print('GPU entrypoint XDG effective UID, unsafe paths and both diagnostics PASS')
+print('GPU entrypoint XDG effective UID, unsafe paths and all diagnostics PASS')

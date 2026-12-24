@@ -146,7 +146,7 @@ fn linux_diagnostics() {
         }
     }
     if wsl || dxg {
-        tracing::info!("WSL2/Docker Desktop: CUDA or nvidia-smi visibility is not evidence of Vulkan/OpenGL graphics exposure. Inspect the actual WGPU adapters and vulkaninfo; strict mode will not use software rendering.");
+        tracing::info!("WSL2/Docker Desktop: CUDA or nvidia-smi visibility is not evidence of Vulkan/OpenGL graphics exposure. Inspect the actual WGPU adapters (--gpu-info), Vulkan (--vulkan-info), and WSLg GLX (--gl-info). WSLg Mesa D3D12 can report a Microsoft/unknown PCI vendor and an unknown device type despite accelerated GLX; the renderer never substitutes a vendor ID or accepts unknown hardware in strict mode.");
     }
 }
 
@@ -745,6 +745,24 @@ mod adapter_selection_tests {
         assert!(is_software(&cpu));
         assert!(!eligible(&cpu, None, true));
         assert!(eligible(&cpu, None, false));
+    }
+    #[test]
+    fn wslg_microsoft_vendor_and_d3d12_renderer_are_not_pci_proof() {
+        // Microsoft's WSLg docs show this GL renderer string and unknown PCI
+        // vendor/device. WGPU 24 infers an Other device and vendor=0.
+        let info = adapter(
+            "D3D12 (NVIDIA GeForce RTX 3050 Ti Laptop GPU)",
+            0,
+            wgpu::DeviceType::Other,
+            wgpu::Backend::Gl,
+        );
+        assert!(!is_software(&info));
+        assert!(!is_hardware(&info));
+        assert!(!eligible(&info, Some(0x10de), true));
+        assert!(!eligible(&info, Some(0x10de), false));
+        assert!(!eligible(&info, None, true));
+        assert!(eligible(&info, None, false));
+        assert!(adapter_description(&info).contains("vendor=0x0000"));
     }
     #[test]
     fn hardware_rank_precedes_backend_and_vulkan_wins_ties() {

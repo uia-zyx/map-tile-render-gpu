@@ -2,6 +2,21 @@
 
 Отдельный маленький проект, который не изменяет корневой Compose.
 
+Автоматический запуск через **один файл Compose** из корня репозитория:
+
+```sh
+python3 tools/start_renderer.py --example
+# Windows PowerShell: py -3 tools/start_renderer.py --example
+```
+
+Launcher проверяет действительный аппаратный WGPU адаптер в GPU профиле,
+выбирает проверенный renderer, а в режиме auto явно допускает CPU при
+отсутствии GPU. `--require-gpu` запрещает такой fallback;
+`--probe-only` только проверяет, `--stop` останавливает renderer без
+удаления PostGIS/volumes. Подробнее в
+[разделе автоматического GPU запуска](../../README.md#один-compose-и-автоматический-выбор-gpu).
+Обычный запуск исходного сервиса также остаётся доступен:
+
 ```sh
 cd examples/osm-postgis
 docker compose up --build
@@ -136,6 +151,8 @@ docker compose -f examples/osm-postgis/compose.yml -f examples/osm-postgis/compo
 `hardware_confirmed: true` в /healthz подтверждает выбранный WGPU тип
 (дискретный, интегрированный или виртуальный аппаратный GPU).
 База и importer остаются на CPU. См. [подробности](../../README.md#аппаратный-gpu-в-docker).
+Если Vulkan в Docker Desktop не видит NVIDIA, см. отдельный
+[экспериментальный WSLg/OpenGL profile и диагностику](../../docs/windows-gpu.md).
 
 ### Civilian cartographic styles
 
