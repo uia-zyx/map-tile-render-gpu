@@ -1,9 +1,9 @@
 """Actual example HTTP map and data-source smoke (requires Pillow)."""
-import io,json,math,sys,urllib.request,urllib.parse,zipfile
+import io,json,math,sys,urllib.request,urllib.parse,zipfile,uuid
 from PIL import Image
 base=sys.argv[1].rstrip('/')
-def request(url,data=None):
-    req=urllib.request.Request(base+url,data=json.dumps(data).encode() if data is not None else None,headers={'Content-Type':'application/json'} if data is not None else {})
+def request(url,data=None,method=None):
+    req=urllib.request.Request(base+url,data=json.dumps(data).encode() if data is not None else None,headers={'Content-Type':'application/json'} if data is not None else {},method=method)
     with urllib.request.urlopen(req,timeout=120) as r:return r.read()
 health=json.loads(request('/healthz'));assert 'OpenStreetMap' in health['attribution'] and 'Copernicus' in health['attribution']
 layers={x['id']:x for x in json.loads(request('/layers'))}
@@ -19,6 +19,20 @@ for layer in ['relief','buildings']:
  img=Image.open(io.BytesIO(raw)).convert('RGBA');assert img.size==(256,256) and img.getchannel('A').getbbox(),layer
  print(layer,'actual PNG',len(raw))
 meta=json.loads(request('/api/catalog/monaco/areas'));assert meta['srid']==3857
+# Contract consumed by the scoped project inspector: real active source binding
+# and inherited group/leaf filters, plus read-only scoped table metadata.
+slug='metadata-smoke-'+uuid.uuid4().hex[:8];prefix='/api/projects/'+slug
+assert json.loads(request(prefix,{'title':'Metadata smoke','clone_configured':False}))['applied']
+group_filter={'op':'ne','column':'kind','value':'water'};leaf_filter={'op':'eq','column':'kind','value':'building'}
+draft={'title':'Metadata smoke','sources':[{'kind':'catalog','id':'area-source','source_id':'monaco','table_id':'areas'}],
+       'nodes':[{'kind':'group','id':'group','title':'Group','filter':group_filter,'children':[{'kind':'layer','id':'buildings','title':'Buildings','source_id':'area-source','filter':leaf_filter,'visible':False,'style':layers['buildings']['style']}]}]}
+assert json.loads(request(prefix,draft,'PUT'))['applied']
+active=json.loads(request(prefix))['active'];assert active['nodes'][0]['filter']==group_filter and active['nodes'][0]['children'][0]['filter']==leaf_filter
+binding=json.loads(request(prefix+'/layers'))[0];assert binding['source_id']=='monaco' and binding['table_id']=='areas'
+scoped_meta=json.loads(request(prefix+'/catalog/monaco/areas'))
+assert scoped_meta==meta and any(c['name']=='kind' for c in scoped_meta['columns'])
+print('Actual Monaco scoped PostGIS metadata and inherited project filter contract PASS')
+
 cap=request('/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities');assert b'OpenStreetMap' in cap and b'Attribution' in cap
 archive=request('/exports/xyz',{'zoom':z,'tile_range':{'x_min':x,'x_max':x,'y_min':y,'y_max':y},'layers':[{'id':'relief'},{'id':'buildings'}],'renderer':'cpu'})
 with zipfile.ZipFile(io.BytesIO(archive)) as f:
