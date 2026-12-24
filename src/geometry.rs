@@ -1902,12 +1902,51 @@ fn line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style) {
         circle(out, tile.pixel(*p), r, s.stroke)
     }
 }
+/// Round outer wedge at a genuine, uninterrupted dash bend. The rectangular
+/// stroke segments already cover the inner area, so a full disc would paint
+/// overlapping alpha and produce a dark knot. No geometry is moved.
+fn dashed_round_join(
+    out: &mut Vec<Vertex>,
+    p: [f64; 2],
+    prev: [f64; 2],
+    next: [f64; 2],
+    r: f64,
+    max_step: f64,
+    color: [f32; 4],
+) {
+    let cross = prev[0] * next[1] - prev[1] * next[0];
+    let dot = prev[0] * next[0] + prev[1] * next[1];
+    // Straight or exact reversal: both rectangular strokes cover the corner.
+    if cross.abs() < 1e-10 {
+        return;
+    }
+    let bend = cross.atan2(dot);
+    let side = -cross.signum();
+    let normal = [-prev[1] * side, prev[0] * side];
+    let start = normal[1].atan2(normal[0]);
+    // At most sixteen triangles per bend, with a tighter chord error for
+    // wide styles and only one for a small turn. Existing mesh budget wins.
+    let count = (bend.abs() / max_step).ceil().clamp(1., 16.) as usize;
+    let pt = |i: usize| {
+        let angle = start + bend * i as f64 / count as f64;
+        let (sin, cos) = angle.sin_cos();
+        [p[0] + r * cos, p[1] + r * sin]
+    };
+    let mut previous = pt(0);
+    for i in 1..=count {
+        let next = pt(i);
+        triangle(out, p, previous, next, color);
+        previous = next;
+    }
+}
 fn dashed_line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style, dash: [f64; 2]) {
     let r = s.width / 2.;
     let period = dash[0] + dash[1];
+    let max_join_step = (2. * (1. - (0.125 / r).min(1.)).acos()).min(std::f64::consts::FRAC_PI_4);
     let origin = labels::tile_origin(tile);
     let search = [-r - 1., -r - 1., SIZE as f64 + r + 1., SIZE as f64 + r + 1.];
-    let mut distance = 0.;
+    let mut distance: f64 = 0.;
+    let mut previous_dir: Option<[f64; 2]> = None;
     for seg in p.windows(2) {
         let to_local = |p| {
             let p = labels::world_pixel(tile.z, p);
@@ -1920,6 +1959,26 @@ fn dashed_line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style, das
         let length = dx.hypot(dy);
         if length < 1e-8 {
             continue;
+        }
+        let dir = [dx / length, dy / length];
+        // A dash that spans a vertex is one continuous stroke. Fill only its
+        // outside corner, not the gap at the ends of independent dash runs.
+        // Global phase and position remain identical on adjacent XYZ tiles.
+        if let Some(prev) = previous_dir {
+            let phase = distance.rem_euclid(period);
+            if phase > 1e-7
+                && phase < dash[0] - 1e-7
+                && a[0] >= search[0]
+                && a[0] <= search[2]
+                && a[1] >= search[1]
+                && a[1] <= search[3]
+            {
+                dashed_round_join(out, a, prev, dir, r, max_join_step, s.stroke);
+            }
+        }
+        previous_dir = Some(dir);
+        if out.len() > MAX_VERTICES {
+            return;
         }
         if let Some((lo, hi)) = clip_rect(a, b, search) {
             let mut t = lo * length;
@@ -2217,6 +2276,45 @@ mod label_seam_tests {
         .unwrap();
         assert_eq!(merged, wide);
         assert!(!s.label_candidates(right, &style).unwrap().is_empty());
+    }
+    #[test]
+    fn dash_bend_rounds_only_inside_on_run_across_tile_seam() {
+        // East then south, exactly at the tile boundary. Upper-right corner
+        // is not covered by either rectangular segment without a join.
+        let bend = |offset: f64| {
+            scene(vec![
+                json!({"type":"Feature","geometry":{"type":"LineString","coordinates":[ll(BOUNDARY-offset,Y),ll(BOUNDARY,Y),ll(BOUNDARY,Y+40.)]}}),
+            ])
+        };
+        let style = Style {
+            width: 10.,
+            stroke: [0.1, 0.2, 0.3, 1.],
+            dash: Some([20., 10.]),
+            ..Style::default()
+        };
+        let (left, right) = tiles();
+        let continuous = bend(10.);
+        let r = cpu(&continuous.vertices(right, &style).unwrap());
+        let l = cpu(&continuous.vertices(left, &style).unwrap());
+        let at = |buf: &[u8], x: usize, y: usize| buf[(y * SIZE as usize + x) * 4 + 3];
+        assert_eq!(at(&r, 1, 126), 255);
+        assert_eq!(at(&l, 255, 126), 255);
+        assert_eq!(at(&r, 4, 123), 0);
+        // At end of the on-run, do not round into the off-run.
+        let gap = cpu(&bend(20.).vertices(right, &style).unwrap());
+        assert_eq!(at(&gap, 1, 126), 0);
+        let off = cpu(&bend(25.).vertices(right, &style).unwrap());
+        assert_eq!(at(&off, 1, 126), 0);
+        // Mirrored bend with a duplicate vertex; outer arc stays a single
+        // translucent stroke rather than a dark overlapping join.
+        let mirror = scene(vec![
+            json!({"type":"Feature","geometry":{"type":"LineString","coordinates":[ll(BOUNDARY-10.,Y),ll(BOUNDARY,Y),ll(BOUNDARY,Y),ll(BOUNDARY,Y-40.)]}}),
+        ]);
+        let mut translucent = style.clone();
+        translucent.stroke[3] = 0.5;
+        let r = cpu(&mirror.vertices(right, &translucent).unwrap());
+        assert_eq!(at(&r, 1, 129), 128);
+        assert_eq!(at(&r, 4, 132), 0);
     }
     #[test]
     fn dashed_line_phase_is_continuous_across_xyz_boundary() {
