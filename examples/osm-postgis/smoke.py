@@ -9,7 +9,9 @@ health=json.loads(request('/healthz'));assert 'OpenStreetMap' in health['attribu
 layers={x['id']:x for x in json.loads(request('/layers'))}
 assert layers['contours']['feature_count']==127 and layers['heights']['feature_count']==63
 assert layers['coastline']['feature_count']==23 and layers['index-contours']['feature_count']==22
-assert layers['paths']['min_zoom']==16 and layers['poi']['min_zoom']==14 and layers['poi']['style']['civil_symbols'] is True
+assert layers['paths']['min_zoom']==14 and layers['poi']['min_zoom']==14 and layers['poi']['style']['civil_symbols'] is True
+path_categories=layers['paths']['style']['feature_zoom']['categories']
+assert path_categories['track'][0]==14 and path_categories['footway'][0]==16
 assert layers['major-roads']['kind']=='postgis' and layers['secondary-roads']['kind']=='postgis'
 assert layers['buildings']['kind']=='postgis' and layers['buildings']['source_id']=='monaco'
 # Compose provisions all four presets over the same read-only configured aliases.
@@ -91,3 +93,11 @@ with zipfile.ZipFile(io.BytesIO(archive)) as f:
     m=json.loads(f.read('manifest.json'));assert m['complete'] and m['written_tiles']==2 and m['attribution']==health['attribution']
     for i,t in enumerate(tiles): assert Image.open(io.BytesIO(f.read(f'composite/{z}/{x+i}/{y}.png'))).convert('RGBA').tobytes()==t.tobytes()
 print('Actual 26-layer PostGIS/DEM shared composition XYZ/WMS/ZIP RGBA parity PASS')
+# Repeated identical tile should return byte-identical PNG via the server cache.
+warm_url=base+f'/composite/{z}/{x}/{y}.png?'+q
+with urllib.request.urlopen(warm_url,timeout=120) as first:
+    cold_or_warm=first.read()
+with urllib.request.urlopen(warm_url,timeout=120) as second:
+    assert second.headers.get('X-Map-Cache')=='HIT'
+    assert second.read()==cold_or_warm
+print('Actual PostGIS shared composite warm cache PASS')

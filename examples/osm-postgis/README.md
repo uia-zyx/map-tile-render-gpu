@@ -124,7 +124,17 @@ docker compose -f examples/osm-postgis/compose.yml -f examples/osm-postgis/compo
 
 `curl -fsS http://127.0.0.1:8081/healthz` показывает реальный адаптер.
 GPU-профили требуют аппаратный GPU и не переключаются молча на CPU.
-Под Windows/Docker Desktop доступность Vulkan нужно проверять отдельно.
+Под Windows/Docker Desktop доступность Vulkan нужно проверять отдельно:
+
+```powershell
+docker compose -f examples/osm-postgis/compose.yml -f examples/osm-postgis/compose.gpu.nvidia.yml run --rm --no-deps renderer --gpu-info
+docker compose -f examples/osm-postgis/compose.yml -f examples/osm-postgis/compose.gpu.nvidia.yml run --rm --no-deps renderer --vulkan-info
+```
+
+Предварительно пересоберите renderer. Диагностика не запускает importer;
+проверяет реальную доступность графического адаптера, а не только CUDA.
+`hardware_confirmed: true` в /healthz подтверждает выбранный WGPU тип
+(дискретный, интегрированный или виртуальный аппаратный GPU).
 База и importer остаются на CPU. См. [подробности](../../README.md#аппаратный-gpu-в-docker).
 
 ### Civilian cartographic styles

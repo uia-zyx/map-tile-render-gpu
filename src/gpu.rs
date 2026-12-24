@@ -41,6 +41,115 @@ pub struct Gpu {
     vertex_capacity: u64,
     pub adapter: wgpu::AdapterInfo,
 }
+/// WGPU reports CPU adapters and, for GL, may report an unknown device type.
+/// Keep the strict hardware boundary: never promote a software or unknown
+/// adapter to a physical GPU on the basis of its vendor name.
+pub fn is_software(info: &wgpu::AdapterInfo) -> bool {
+    if info.device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let description =
+        format!("{} {} {}", info.name, info.driver, info.driver_info).to_ascii_lowercase();
+    [
+        "llvmpipe",
+        "lavapipe",
+        "softpipe",
+        "swiftshader",
+        "software rasterizer",
+        "mesa offscreen",
+        "microsoft basic render driver",
+        "warp adapter",
+    ]
+    .iter()
+    .any(|name| description.contains(name))
+}
+pub fn is_hardware(info: &wgpu::AdapterInfo) -> bool {
+    !is_software(info)
+        && matches!(
+            info.device_type,
+            wgpu::DeviceType::DiscreteGpu
+                | wgpu::DeviceType::IntegratedGpu
+                | wgpu::DeviceType::VirtualGpu
+        )
+}
+pub fn hardware_required() -> Result<bool> {
+    match std::env::var("MAP_REQUIRE_HARDWARE_GPU").as_deref() {
+        Ok("1") => Ok(true),
+        Ok("0") | Err(_) => Ok(false),
+        _ => Err(anyhow!("MAP_REQUIRE_HARDWARE_GPU must be 0 or 1")),
+    }
+}
+fn eligible(info: &wgpu::AdapterInfo, vendor: Option<u32>, strict: bool) -> bool {
+    vendor.is_none_or(|v| info.vendor == v) && (!strict || is_hardware(info))
+}
+fn adapter_rank(info: &wgpu::AdapterInfo) -> (u8, bool) {
+    // GPU type takes precedence; prefer Vulkan for equally ranked adapters.
+    let rank = if is_software(info) {
+        0
+    } else {
+        match info.device_type {
+            wgpu::DeviceType::DiscreteGpu => 4,
+            wgpu::DeviceType::IntegratedGpu => 3,
+            wgpu::DeviceType::VirtualGpu => 2,
+            _ => 1,
+        }
+    };
+    (rank, info.backend == wgpu::Backend::Vulkan)
+}
+fn adapter_description(info: &wgpu::AdapterInfo) -> String {
+    format!("{:?} vendor=0x{:04x} device=0x{:04x} type={:?} name={:?} driver={:?} driver_info={:?} software={} hardware_confirmed={}",
+        info.backend, info.vendor, info.device, info.device_type, info.name,
+        info.driver, info.driver_info, is_software(info), is_hardware(info))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_diagnostics() {
+    use std::{fs, path::Path};
+    let names = |dir: &str, prefix: &str, suffix: &str| {
+        let mut found: Vec<_> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.starts_with(prefix) && name.ends_with(suffix))
+            .collect();
+        found.sort();
+        found.truncate(32);
+        found
+    };
+    let wsl = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("microsoft");
+    let dxg = Path::new("/dev/dxg").exists();
+    let drm = names("/dev/dri", "renderD", "");
+    let nvidia = Path::new("/dev/nvidiactl").exists();
+    tracing::info!(
+        wsl,
+        dxg,
+        nvidia,
+        ?drm,
+        "GPU device exposure (not proof of graphics support)"
+    );
+    for dir in [
+        "/etc/vulkan/icd.d",
+        "/usr/local/share/vulkan/icd.d",
+        "/usr/share/vulkan/icd.d",
+    ] {
+        tracing::info!(dir, manifests=?names(dir, "", ".json"), "Vulkan ICD discovery");
+    }
+    // Never force an ICD or hide a host-provided override. A manifest is
+    // not proof that the driver library or a hardware adapter is available.
+    for variable in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES"] {
+        if let Some(value) = std::env::var_os(variable) {
+            tracing::info!(variable, paths=?value, "Vulkan loader override is set");
+        }
+    }
+    if wsl || dxg {
+        tracing::info!("WSL2/Docker Desktop: CUDA or nvidia-smi visibility is not evidence of Vulkan/OpenGL graphics exposure. Inspect the actual WGPU adapters and vulkaninfo; strict mode will not use software rendering.");
+    }
+}
+
 impl Gpu {
     pub async fn new() -> Result<Self> {
         let backends = match std::env::var("MAP_GPU_BACKEND").as_deref() {
@@ -49,10 +158,6 @@ impl Gpu {
             Ok("auto") | Err(_) => wgpu::Backends::VULKAN | wgpu::Backends::GL,
             Ok(_) => return Err(anyhow!("MAP_GPU_BACKEND must be auto, vulkan or gl")),
         };
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends,
-            ..Default::default()
-        });
         let vendor = match std::env::var("MAP_GPU_VENDOR").as_deref() {
             Ok("nvidia") => Some(0x10de),
             Ok("amd") => Some(0x1002),
@@ -60,29 +165,61 @@ impl Gpu {
             Ok("any") | Err(_) => None,
             Ok(_) => return Err(anyhow!("MAP_GPU_VENDOR must be any, nvidia, amd or intel")),
         };
-        let adapter = if let Some(vendor) = vendor {
-            instance
-                .enumerate_adapters(backends)
-                .into_iter()
-                .filter(|a| a.get_info().vendor == vendor)
-                .max_by_key(|a| match a.get_info().device_type {
-                    wgpu::DeviceType::DiscreteGpu => 3,
-                    wgpu::DeviceType::IntegratedGpu => 2,
-                    wgpu::DeviceType::VirtualGpu => 1,
-                    _ => 0,
-                })
-                .ok_or_else(|| anyhow!("requested GPU vendor is not available"))?
-        } else {
-            instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: None,
-                    force_fallback_adapter: false,
-                })
-                .await
-                .ok_or_else(|| anyhow!("no compatible GPU adapter"))?
-        };
-        let info = adapter.get_info();
+        let strict = hardware_required()?;
+        #[cfg(target_os = "linux")]
+        linux_diagnostics();
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+        let mut adapters: Vec<_> = instance
+            .enumerate_adapters(backends)
+            .into_iter()
+            .map(|adapter| {
+                let info = adapter.get_info();
+                (adapter, info)
+            })
+            .collect();
+        tracing::info!(?backends, vendor=?vendor.map(|id| format!("0x{id:04x}")), strict, count=adapters.len(), "WGPU adapter discovery");
+        for (_, info) in &adapters {
+            tracing::info!(adapter=%adapter_description(info), eligible=eligible(info, vendor, strict), "WGPU adapter");
+        }
+        let discovered = adapters
+            .iter()
+            .map(|(_, info)| adapter_description(info))
+            .collect::<Vec<_>>()
+            .join("; ");
+        adapters.retain(|(_, info)| eligible(info, vendor, strict));
+        adapters.sort_by_key(|(_, info)| std::cmp::Reverse(adapter_rank(info)));
+        if adapters.is_empty() {
+            return Err(anyhow!(
+                "no eligible GPU adapter (requested vendor {:?}, backends {:?}, hardware required={}); discovered: {}. Check device exposure, host driver and Vulkan ICD with --gpu-info / --vulkan-info; on Docker Desktop WSL2 compute visibility does not guarantee graphics support. Software/unknown adapters cannot satisfy strict hardware mode.",
+                vendor.map(|id| format!("0x{id:04x}")), backends, strict,
+                if discovered.is_empty() { "none" } else { &discovered }
+            ));
+        }
+        let mut errors = Vec::new();
+        // A device can enumerate but fail usable device/pipeline creation.
+        // Try only eligible adapters; never change vendor/backend/strictness.
+        for (adapter, info) in adapters {
+            match Self::from_adapter(adapter, info.clone()).await {
+                Ok(gpu) => {
+                    tracing::info!(adapter=%adapter_description(&info), "selected WGPU adapter");
+                    return Ok(gpu);
+                }
+                Err(error) => {
+                    tracing::warn!(adapter=%adapter_description(&info), %error, "WGPU adapter initialization failed");
+                    errors.push(format!("{}: {error:#}", adapter_description(&info)));
+                }
+            }
+        }
+        Err(anyhow!(
+            "eligible GPU adapters failed initialization: {}",
+            errors.join("; ")
+        ))
+    }
+
+    async fn from_adapter(adapter: wgpu::Adapter, info: wgpu::AdapterInfo) -> Result<Self> {
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -529,5 +666,99 @@ mod tests {
         assert!(pixels
             .chunks_exact(4)
             .all(|p| p[3] == 128 && p[0] >= 202 && p[0] <= 205));
+    }
+}
+
+#[cfg(test)]
+mod adapter_selection_tests {
+    use super::*;
+    fn adapter(
+        name: &str,
+        vendor: u32,
+        kind: wgpu::DeviceType,
+        backend: wgpu::Backend,
+    ) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.into(),
+            vendor,
+            device: 1,
+            device_type: kind,
+            driver: String::new(),
+            driver_info: String::new(),
+            backend,
+        }
+    }
+    #[test]
+    fn strict_vendor_and_hardware_are_independent_gates() {
+        let nvidia = adapter(
+            "NVIDIA",
+            0x10de,
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::Backend::Vulkan,
+        );
+        let amd = adapter(
+            "AMD",
+            0x1002,
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::Backend::Vulkan,
+        );
+        let intel = adapter(
+            "Intel",
+            0x8086,
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::Backend::Vulkan,
+        );
+        for (info, id) in [(&nvidia, 0x10de), (&amd, 0x1002), (&intel, 0x8086)] {
+            assert!(eligible(info, Some(id), true));
+            assert!(eligible(info, None, true));
+            assert!(!eligible(info, Some(0x9999), true));
+        }
+        let unknown = adapter("NVIDIA", 0x10de, wgpu::DeviceType::Other, wgpu::Backend::Gl);
+        assert!(eligible(&unknown, Some(0x10de), false));
+        assert!(!eligible(&unknown, Some(0x10de), true));
+        assert!(!is_hardware(&unknown));
+    }
+    #[test]
+    fn known_software_cannot_be_mistaken_for_hardware() {
+        for name in [
+            "llvmpipe",
+            "lavapipe",
+            "softpipe",
+            "SwiftShader",
+            "Microsoft Basic Render Driver",
+        ] {
+            let info = adapter(
+                name,
+                0x10de,
+                wgpu::DeviceType::VirtualGpu,
+                wgpu::Backend::Vulkan,
+            );
+            assert!(is_software(&info));
+            assert!(!eligible(&info, Some(0x10de), true));
+        }
+        let cpu = adapter(
+            "unrecognized CPU",
+            0,
+            wgpu::DeviceType::Cpu,
+            wgpu::Backend::Vulkan,
+        );
+        assert!(is_software(&cpu));
+        assert!(!eligible(&cpu, None, true));
+        assert!(eligible(&cpu, None, false));
+    }
+    #[test]
+    fn hardware_rank_precedes_backend_and_vulkan_wins_ties() {
+        let discrete = adapter("D", 1, wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Gl);
+        let integrated = adapter(
+            "I",
+            2,
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::Backend::Vulkan,
+        );
+        let discrete_vk = adapter("D", 1, wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Vulkan);
+        let cpu = adapter("llvmpipe", 1, wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan);
+        assert!(adapter_rank(&discrete_vk) > adapter_rank(&discrete));
+        assert!(adapter_rank(&discrete) > adapter_rank(&integrated));
+        assert!(adapter_rank(&integrated) > adapter_rank(&cpu));
     }
 }

@@ -139,7 +139,7 @@ docker compose up --build
 
 ### Аппаратный GPU в Docker
 
-Требуется Docker Compose 2.24+ и рабочий драйвер на хосте. GPU-профили не запускают импорт данных на GPU и не требуют CUDA/ROCm: рендерер использует wgpu (Vulkan).
+Требуется Docker Compose 2.24.4+ и рабочий драйвер на хосте. GPU-профили не запускают импорт данных на GPU и не требуют CUDA/ROCm: рендерер использует wgpu (Vulkan).
 
 **NVIDIA** (Linux, NVIDIA Container Toolkit, выбрать индекс GPU или UUID):
 
@@ -157,9 +157,42 @@ export MAP_GPU_VENDOR=amd # intel или any
 docker compose -f compose.yml -f compose.gpu.amd-intel.yml up -d --build
 ```
 
-Проверить: `curl -fsS http://127.0.0.1:8080/healthz` — `backend: gpu`, `software: false`, имя адаптера. GPU-overrides отключают автоматический CPU fallback: при недоступном аппаратном адаптере сервер завершится с диагностикой. Базовый Compose с CPU продолжает работать без GPU. Используется только выбранное устройство, без privileged и проброса всего /dev. `MAP_GPU_BACKEND=gl` можно задать при наличии подходящего OpenGL-драйвера.
+Проверить: `curl -fsS http://127.0.0.1:8080/healthz` — `backend: gpu`, `software: false`, имя адаптера, `hardware_confirmed: true`. GPU-overrides отключают автоматический CPU fallback: при недоступном аппаратном адаптере сервер завершится с диагностикой. Базовый Compose с CPU продолжает работать без GPU. Используется только выбранное устройство, без privileged и проброса всего /dev. `MAP_GPU_BACKEND=gl` можно задать при наличии подходящего OpenGL-драйвера.
 
 Docker Desktop / Windows / WSL2: GPU-поддержка Docker Desktop ориентирована на NVIDIA GPU-PV; наличие CUDA не гарантирует доступность Vulkan в Linux-контейнере. AMD/Intel DRM-профиль рассчитан на нативный Linux. Физические GPU и Docker runtime необходимо проверить на целевом хосте. Документация: [Docker GPU](https://docs.docker.com/compose/how-tos/gpu-support/), [NVIDIA Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html), [Docker Desktop GPU](https://docs.docker.com/desktop/features/gpu/).
+
+Диагностика **без запуска БД/HTTP-сервера**, с теми же разрешениями и UID
+(для AMD/Intel замените файл override и задайте `RENDER_GROUP_ID`):
+
+```sh
+docker compose -f compose.yml -f compose.gpu.nvidia.yml build renderer
+docker compose -f compose.yml -f compose.gpu.nvidia.yml run --rm --no-deps renderer --gpu-info
+docker compose -f compose.yml -f compose.gpu.nvidia.yml run --rm --no-deps renderer --vulkan-info
+```
+
+Для примера Monaco используйте пути к обоим файлам из `examples/osm-postgis/`.
+`--gpu-info` показывает фактически перечисленные WGPU адаптеры (PCI vendor/device,
+backend, тип, driver, признак программного GPU), пробует создание устройства и
+pipeline именно с запрошенными ограничениями и возвращает ошибку, если ни
+один допустимый адаптер не инициализировался. Успешный `nvidia-smi` сам по себе
+проверяет только compute/utility, а не Vulkan. Сопоставьте его с `--vulkan-info`
+и сообщением `--gpu-info`. В WSL2 наличие `/dev/dxg` не гарантирует
+аппаратного Vulkan; образ не может установить отсутствующий графический драйвер
+хоста. Для NVIDIA может потребоваться запуск на нативном Linux с NVIDIA
+Container Toolkit и графическим ICD. Сервер не отключает строгий режим ради
+запуска и не выдаёт llvmpipe/SwiftShader за физический GPU.
+
+`XDG_RUNTIME_DIR` автоматически создаётся с правами 0700 и владельцем
+текущего UID внутри контейнера; безопасный пользовательский каталог сохраняется.
+Не назначайте общий `/tmp` runtime-каталогом. Логи показывают видимые
+`/dev/dri/renderD*`, NVIDIA device, признаки WSL2 и доступные Vulkan ICD.
+Пользовательские `VK_DRIVER_FILES`, `VK_ICD_FILENAMES`,
+`VK_ADD_DRIVER_FILES` не перезаписываются: наличие манифеста ещё не означает
+наличие драйвера или физического GPU. Устаревший/неверный override может сам
+скрывать нужный адаптер. При строгом режиме WGPU-адаптер типа Other (неизвестное
+устройство, часто встречается с GL) не признаётся аппаратным; предпочтителен
+Vulkan, который сообщает тип адаптера. Дополнительные справки: [правила объединения Compose](https://docs.docker.com/reference/compose-file/merge/), [порядок поиска драйверов Vulkan](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md).
+
 
 Каталог `./projects` сохраняется на хосте и доступен в контейнере как `/app/projects`. Храните там проект, JSON стилей и данные/изображения; файлы игнорируются Git. Для Linux с нестандартным UID/GID указывайте `MAP_UID=$(id -u) MAP_GID=$(id -g)`; Compose не меняет владельца или права существующих файлов. Активный конфиг: `MAP_CONFIG=/app/projects/my-map/config.json`. Секреты остаются в env, не в JSON. Произвольные объявленные в конфиге `dsn_env` можно задавать в локальном `.env`, который передаётся только в контейнер; храните в нём только необходимые этому сервису переменные.
 

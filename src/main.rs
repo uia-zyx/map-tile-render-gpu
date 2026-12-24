@@ -130,6 +130,7 @@ struct App {
     backend: String,
     adapter: Option<String>,
     software: bool,
+    hardware_confirmed: bool,
     permits: Arc<Semaphore>,
     wms_permits: Arc<Semaphore>,
     ai: ai::AiService,
@@ -179,44 +180,38 @@ impl App {
         if !matches!(renderer.as_str(), "auto" | "cpu" | "gpu") {
             bail!("MAP_RENDERER must be auto, cpu or gpu")
         }
+        let require_hardware = map_tile_render_gpu::gpu::hardware_required()?;
+        anyhow::ensure!(
+            !require_hardware || renderer != "cpu",
+            "MAP_REQUIRE_HARDWARE_GPU=1 conflicts with MAP_RENDERER=cpu"
+        );
         let gpu = if renderer == "cpu" {
             None
         } else {
             match Gpu::new().await {
-                Ok(g) if renderer == "auto" && g.adapter.device_type == wgpu::DeviceType::Cpu => {
+                Ok(g)
+                    if renderer == "auto" && map_tile_render_gpu::gpu::is_software(&g.adapter) =>
+                {
                     tracing::info!("only a software GPU adapter is available; selecting independent CPU renderer");
                     None
                 }
                 Ok(g) => Some(g),
-                Err(e) if renderer == "auto" => {
+                Err(e) if renderer == "auto" && !require_hardware => {
                     tracing::warn!(%e,"GPU not available; explicit CPU fallback");
                     None
                 }
                 Err(e) => return Err(e),
             }
         };
-        let require_hardware = match std::env::var("MAP_REQUIRE_HARDWARE_GPU").as_deref() {
-            Ok("1") => true,
-            Ok("0") | Err(_) => false,
-            _ => bail!("MAP_REQUIRE_HARDWARE_GPU must be 0 or 1"),
-        };
-        if require_hardware {
-            anyhow::ensure!(
-                gpu.as_ref().is_some_and(|g| matches!(
-                    g.adapter.device_type,
-                    wgpu::DeviceType::DiscreteGpu
-                        | wgpu::DeviceType::IntegratedGpu
-                        | wgpu::DeviceType::VirtualGpu
-                )),
-                "physical GPU required; no hardware Vulkan/GL adapter available"
-            );
-        }
         let adapter = gpu
             .as_ref()
             .map(|g| format!("{} ({:?})", g.adapter.name, g.adapter.backend));
         let software = gpu
             .as_ref()
-            .is_some_and(|g| g.adapter.device_type == wgpu::DeviceType::Cpu);
+            .is_some_and(|g| map_tile_render_gpu::gpu::is_software(&g.adapter));
+        let hardware_confirmed = gpu
+            .as_ref()
+            .is_some_and(|g| map_tile_render_gpu::gpu::is_hardware(&g.adapter));
         let backend = if gpu.is_some() { "gpu" } else { "cpu" }.to_owned();
         let catalog = Arc::new(Catalog::new(conf.catalog)?);
         let patterns = PatternStore::from_env()?;
@@ -359,6 +354,7 @@ impl App {
             backend,
             adapter,
             software,
+            hardware_confirmed,
             permits: Arc::new(Semaphore::new(8)),
             wms_permits: Arc::new(Semaphore::new(2)),
             ai: ai::AiService::from_env(),
@@ -615,7 +611,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
@@ -689,6 +685,22 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--gpu-info")) {
+        let gpu = Gpu::new().await?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "adapter":gpu.adapter.name,
+                "vendor":format!("0x{:04x}",gpu.adapter.vendor),
+                "device":format!("0x{:04x}",gpu.adapter.device),
+                "backend":format!("{:?}",gpu.adapter.backend),
+                "device_type":format!("{:?}",gpu.adapter.device_type),
+                "software":map_tile_render_gpu::gpu::is_software(&gpu.adapter),
+                "hardware_confirmed":map_tile_render_gpu::gpu::is_hardware(&gpu.adapter)
+            })
+        );
+        return Ok(());
+    }
     let config = std::env::var("MAP_CONFIG").unwrap_or_else(|_| "config.json".into());
     let request_policy = request_guard::RequestPolicy::from_env()?;
     let app = Arc::new(App::new(Path::new(&config)).await?);

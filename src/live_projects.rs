@@ -352,6 +352,7 @@ fn build(
         backend: base.backend.clone(),
         adapter: base.adapter.clone(),
         software: base.software,
+        hardware_confirmed: base.hardware_confirmed,
         permits: base.permits.clone(),
         wms_permits: base.wms_permits.clone(),
         export_permits: base.export_permits.clone(),

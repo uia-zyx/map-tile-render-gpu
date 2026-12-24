@@ -6,7 +6,7 @@ services:
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-vulkan}"
       MAP_GPU_VENDOR: nvidia
       MAP_REQUIRE_HARDWARE_GPU: "1"
-      NVIDIA_DRIVER_CAPABILITIES: graphics,utility
+      NVIDIA_DRIVER_CAPABILITIES: compute,graphics,utility
     deploy:
       resources:
         reservations:

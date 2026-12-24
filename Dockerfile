@@ -14,7 +14,7 @@ COPY web web
 ARG MAP_FEATURES="ai-provider"
 RUN cargo build --release --locked --features "$MAP_FEATURES"
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 gdal-bin poppler-utils ca-certificates curl && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home renderer
+RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 vulkan-tools mesa-vulkan-drivers libegl1 libgl1 libglvnd0 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 gdal-bin poppler-utils ca-certificates curl && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home renderer
 WORKDIR /app
 RUN install -d -o renderer -g renderer /app/projects
 COPY --from=build /app/target/release/map-tile-render-gpu /usr/local/bin/map-tile-render-gpu
@@ -22,7 +22,9 @@ COPY --from=web-build /app/web/dist /app/web/dist
 COPY config.json config.civil.example.json config.catalog.example.json .
 COPY data data
 ENV MAP_BIND=0.0.0.0:8080 MAP_CONFIG=/app/config.json MAP_RENDERER=auto MAP_WEB_DIST=/app/web/dist
+COPY docker/entrypoint.sh /usr/local/bin/map-entrypoint
+RUN sed -i 's/\r$//' /usr/local/bin/map-entrypoint && chmod 0755 /usr/local/bin/map-entrypoint && sh -n /usr/local/bin/map-entrypoint
 USER renderer
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
-ENTRYPOINT ["map-tile-render-gpu"]
+ENTRYPOINT ["/usr/local/bin/map-entrypoint"]

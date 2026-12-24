@@ -1,9 +1,10 @@
 # Native Linux, Mesa RADV/ANV through a single host DRM render node.
 services:
   renderer:
-    devices:
+    # Replace the base mapping/groups; Compose appends ordinary sequences.
+    devices: !override
       - "${MAP_DRM_DEVICE:-/dev/dri/renderD128}:${MAP_DRM_DEVICE:-/dev/dri/renderD128}"
-    group_add:
+    group_add: !override
       - "${RENDER_GROUP_ID:?set RENDER_GROUP_ID to the numeric group of the host render node}"
     environment:
       MAP_RENDERER: gpu
