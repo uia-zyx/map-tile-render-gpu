@@ -158,7 +158,12 @@ impl LabelStyle {
     pub(crate) fn text(&self, value: &serde_json::Value) -> Option<String> {
         let text = match value {
             serde_json::Value::String(s) => s.trim().to_owned(),
-            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Number(n) => {
+                // GDAL commonly emits integer contour heights as 100.0. Remove
+                // the redundant decimal without rounding any non-integral value.
+                let text = n.to_string();
+                text.strip_suffix(".0").unwrap_or(&text).to_owned()
+            }
             _ => return None,
         };
         if text.is_empty() || text.chars().any(char::is_control) {

@@ -7,13 +7,13 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use image::{DynamicImage, ImageFormat, Rgba};
-use map_tile_render_gpu::hillshade::{HillshadeMode, HillshadeSettings};
+#[cfg(test)]
+use map_tile_render_gpu::hillshade::{neutral_shade, shade_pixel, HillshadeMode};
+use map_tile_render_gpu::hillshade::{overlay_png, HillshadeSettings};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    io::Cursor,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -148,7 +148,7 @@ async fn status(State(s): State<Arc<Terrain>>) -> Json<Value> {
         json!({"enabled": !sources.is_empty(), "sources": sources, "max_cells":MAX_CELLS,
         "max_bytes": MAX_BYTES, "max_seconds": TIME_LIMIT.as_secs(), "download_only":true,
         "tools":["contours","spots","hillshade","slope","aspect","color_relief","tri"],
-        "preview_tools":["hillshade"]}),
+        "preview_tools":["hillshade","contours"]}),
     )
 }
 #[derive(Clone, Copy, Deserialize, Debug, PartialEq, Eq)]
@@ -185,6 +185,7 @@ struct Request {
     tool: Tool,
     interval_m: Option<f64>,
     offset_m: Option<f64>,
+    index_every: Option<u32>,
     neighborhood: Option<usize>,
     prominence_m: Option<f64>,
     spacing_cells: Option<usize>,
@@ -198,12 +199,14 @@ impl Request {
         if self.tool == Tool::Contours {
             if !self.interval_m.is_some_and(|x| (1.0..=1000.0).contains(&x))
                 || !(-1000.0..=1000.0).contains(&self.offset_m.unwrap_or(0.0))
+                || !(2..=10).contains(&self.index_every.unwrap_or(5))
             {
                 return Err(bad(
-                    "contour interval must be 1..1000 m; offset -1000..1000 m",
+                    "contour interval must be 1..1000 m; offset -1000..1000 m; index_every 2..10",
                 ));
             }
-        } else if self.interval_m.is_some() || self.offset_m.is_some() {
+        } else if self.interval_m.is_some() || self.offset_m.is_some() || self.index_every.is_some()
+        {
             return Err(bad("contour options require contours"));
         }
         if self.tool == Tool::Spots {
@@ -238,8 +241,8 @@ async fn preview(State(s): State<Arc<Terrain>>, Json(r): Json<Request>) -> Resul
 }
 async fn render(s: Arc<Terrain>, r: Request, preview: bool) -> Result<Response> {
     r.validate()?;
-    if preview && r.tool != Tool::Hillshade {
-        return Err(bad("map preview currently supports hillshade only"));
+    if preview && !matches!(r.tool, Tool::Hillshade | Tool::Contours) {
+        return Err(bad("map preview supports hillshade and contours"));
     }
     let dem = s
         .sources
@@ -264,6 +267,15 @@ async fn render(s: Arc<Terrain>, r: Request, preview: bool) -> Result<Response> 
                 "x-map-extent",
                 serde_json::to_string(&extent).map_err(|_| failed())?,
             )
+            .header(header::CONTENT_LENGTH, data.bytes.len())
+            .body(Body::from(data.bytes))
+            .map_err(|_| failed());
+    }
+    if preview && tool == Tool::Contours {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/geo+json")
+            .header(header::CACHE_CONTROL, "no-store")
             .header(header::CONTENT_LENGTH, data.bytes.len())
             .body(Body::from(data.bytes))
             .map_err(|_| failed());
@@ -787,43 +799,46 @@ async fn process(dem: &Dem, r: Request, preview: bool) -> Result<TerrainOutput> 
     if tokio::fs::metadata(&out).await.map_err(|_| failed())?.len() > MAX_BYTES {
         return Err(bad("output exceeds 32 MiB; use smaller DEM"));
     }
-    if preview {
+    if preview && r.tool == Tool::Hillshade {
         let settings = r
             .hillshade
             .unwrap_or_else(HillshadeSettings::derive_default);
         return shaded_preview(&out, dir.path(), w, h, &settings).await;
     }
+    let mut bytes = tokio::fs::read(out).await.map_err(|_| failed())?;
+    if r.tool == Tool::Contours {
+        // Classify every Nth isoline relative to the requested offset, using
+        // a tolerance for non-integer intervals. No duplicate geometries.
+        let mut collection: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| failed())?;
+        let features = collection["features"].as_array_mut().ok_or_else(failed)?;
+        let interval = r.interval_m.ok_or_else(failed)?;
+        let offset = r.offset_m.unwrap_or(0.0);
+        let every = r.index_every.unwrap_or(5);
+        for f in features {
+            let properties = f["properties"].as_object_mut().ok_or_else(failed)?;
+            let elev = properties
+                .get("ELEV")
+                .and_then(|v| v.as_f64())
+                .ok_or_else(failed)?;
+            let phase = (elev - offset) / (interval * every as f64);
+            properties.insert(
+                "index".into(),
+                serde_json::json!((phase - phase.round()).abs() < 1e-7),
+            );
+            properties.insert("interval_m".into(), serde_json::json!(interval));
+        }
+        bytes = serde_json::to_vec(&collection).map_err(|_| failed())?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(bad("vector output exceeds 32 MiB; use smaller DEM"));
+        }
+    }
     Ok(TerrainOutput {
-        bytes: tokio::fs::read(out).await.map_err(|_| failed())?,
+        bytes,
         extent: None,
     })
 }
 
-// A flat surface is neutral. Shadows darken the map, while highlights retain
-// its color (instead of drawing an opaque gray rectangle over it).
-fn shade_pixel(gray: u8, mask: u8, neutral: f64) -> Rgba<u8> {
-    if mask == 0 || gray == 0 {
-        return Rgba([0, 0, 0, 0]);
-    }
-    let difference = gray as f64 - neutral;
-    if difference.abs() <= 1.0 {
-        return Rgba([0, 0, 0, 0]);
-    }
-    if difference < 0.0 {
-        let alpha = (-difference / neutral.max(1.0) * 190.0 * mask as f64 / 255.0).round() as u8;
-        Rgba([0, 0, 0, alpha])
-    } else {
-        let alpha =
-            (difference / (255.0 - neutral).max(1.0) * 105.0 * mask as f64 / 255.0).round() as u8;
-        Rgba([255, 255, 255, alpha])
-    }
-}
-fn neutral_shade(settings: &HillshadeSettings) -> f64 {
-    match settings.mode {
-        HillshadeMode::Combined | HillshadeMode::Igor => 255.0,
-        _ => (1.0 + 254.0 * settings.altitude.unwrap_or(45.0).to_radians().sin()).round(),
-    }
-}
 async fn shaded_preview(
     shade: &Path,
     root: &Path,
@@ -891,21 +906,7 @@ async fn shaded_preview(
         return Err(bad("preview exceeds 32 MiB"));
     }
     let raw = tokio::fs::read(png).await.map_err(|_| failed())?;
-    let mut image = image::load_from_memory_with_format(&raw, ImageFormat::Png)
-        .map_err(|_| failed())?
-        .to_rgba8();
-    if image.dimensions() != (w as u32, h as u32) {
-        return Err(failed());
-    }
-    let neutral = neutral_shade(settings);
-    for p in image.pixels_mut() {
-        *p = shade_pixel(p[0], p[3], neutral);
-    }
-    let mut bytes = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(image)
-        .write_to(&mut bytes, ImageFormat::Png)
-        .map_err(|_| failed())?;
-    let bytes = bytes.into_inner();
+    let bytes = overlay_png(&raw, (w as u32, h as u32), settings).map_err(|_| failed())?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(bad("preview exceeds 32 MiB"));
     }

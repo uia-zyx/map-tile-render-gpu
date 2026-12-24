@@ -33,6 +33,7 @@ pub fn router() -> Result<Router> {
     };
     Ok(Router::new()
         .route("/", get(home))
+        .route("/studio", get(home))
         .route("/assets/{*path}", get(asset))
         .with_state(WebUi { distribution }))
 }
@@ -73,6 +74,7 @@ fn content_type(path: &Path) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "mp4" => "video/mp4",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
         _ => "application/octet-stream",

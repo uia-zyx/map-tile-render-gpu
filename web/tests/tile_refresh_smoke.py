@@ -29,7 +29,7 @@ def route(r):
 with sync_playwright() as pw:
  binary=os.environ.get('CHROME_BINARY');b=pw.chromium.launch(**({'executable_path':binary} if binary else {}),args=['--no-sandbox','--disable-dev-shm-usage'])
  c=b.new_context(viewport={'width':1024,'height':650});p=c.new_page();errors=[];p.on('pageerror',lambda e:errors.append(str(e)));c.route(base+'/**',route)
- p.goto(base,wait_until='domcontentloaded');p.locator('#health[data-status=ok]').wait_for();p.wait_for_function("document.querySelector('#zoomLabel')?.innerText==='z14'")
+ p.goto(base.rstrip('/')+'/studio',wait_until='domcontentloaded');p.locator('#health[data-status=ok]').wait_for();p.wait_for_function("document.querySelector('#zoomLabel')?.innerText==='z14'")
  stable="document.querySelector('#tileStatus')?.innerText.includes('PNG') && /[1-9]\\d* получено/.test(document.querySelector('#tileStatus').innerText)"
  p.wait_for_function(stable,timeout=60000);p.wait_for_timeout(500)
  assert len(requests)>0 and len(requests)==len(set(requests)),('duplicate initial tiles',requests)

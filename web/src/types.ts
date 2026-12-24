@@ -32,4 +32,4 @@ export type ProjectSummary={id:string;title:string};
 export type ActiveProject={id:string;active:ProjectDraft;applied:boolean};
 
 export type HillshadeMode='regular'|'combined'|'multidirectional'|'igor';
-export type HillshadeSettings={mode:HillshadeMode;algorithm:'horn'|'zevenbergen_thorne';azimuth?:number;altitude?:number;z_factor:number;scale?:number;compute_edges:boolean};
+export type HillshadeSettings={mode:HillshadeMode;blend?:'grayscale'|'overlay';algorithm:'horn'|'zevenbergen_thorne';azimuth?:number;altitude?:number;z_factor:number;scale?:number;compute_edges:boolean};

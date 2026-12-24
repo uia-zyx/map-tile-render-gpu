@@ -6,7 +6,8 @@
 
 ```sh
 docker compose up --build
-# http://localhost:8080
+# http://localhost:8080 — презентация
+# http://localhost:8080/studio — студия
 ```
 
 Один корневой `compose.yml` обслуживает Rust API и React + TypeScript + OpenLayers. Дополнительных root Compose для AI/GPU нет. По умолчанию слушает localhost:8080, `MAP_PORT` меняет порт. `MAP_RENDERER=auto` выбирает доступный аппаратный GPU; при отсутствии или только программном GPU-адаптере выбирает независимый CPU. `MAP_RENDERER=gpu` явно разрешает GPU API, включая программный драйвер для тестов; `/healthz` отличает software. Для CPU явно: `MAP_RENDERER=cpu docker compose up --build`.
@@ -50,7 +51,7 @@ MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build
 
 [Каталог PostGIS и типизированные фильтры](docs/postgis-catalog.md), [Подписи, изолинии и штриховые линии](docs/LABELS.md), [Гражданские условные знаки, обводки и штриховка](docs/CIVIL_SYMBOLS.md). Подписи и сложные PNG/SVG-знаки компонуются CPU-растеризатором, векторная геометрия может использовать GPU. Доступны разрешённые семейства DejaVu/Liberation и установленные опциональные Noto, без произвольных путей шрифтов.
 
-Веб-документация: http://localhost:8080/docs. [Потоковый экспорт XYZ в ZIP](docs/xyz-export.md) поддерживает до 4096 layer×tile с manifest.json и частичными результатами.
+Стартовая страница: http://localhost:8080/; редактор: http://localhost:8080/studio. Веб-документация: http://localhost:8080/docs. [Автономная топография Монако (без PostGIS)](examples/osm-postgis/README.md#автономный-топографический-пример-без-postgis) · [API, TileJSON и сравнение серверов](docs/tile-server-comparison.md). [Потоковый экспорт XYZ в ZIP](docs/xyz-export.md) поддерживает до 4096 layer×tile с manifest.json и частичными результатами.
 
 ```sh
 curl http://localhost:8080/healthz

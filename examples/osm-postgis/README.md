@@ -89,3 +89,41 @@ docker compose run --rm importer
 
 Four editable presets over the same Monaco data, an original SVG symbol
 library and local materializer are documented in [presets/README.md](presets/README.md).
+
+## Автономный топографический пример (без PostGIS)
+
+Проверенный вариант с 19 слоями строится из того же закреплённого PBF и DSM.
+Для подготовки нужны Python 3 и GDAL CLI, для запуска — готовый Rust/React build.
+Команда создаёт **новый** каталог, не меняет исходники или существующие данные.
+Модель высот неизменна; для цвета и прозрачной отмывки используется плавная
+интерполяция только для отображения. Изолинии рассчитываются в UTM 32N
+(EPSG:32632) с сохранением приблизительного исходного шага 30 м;
+обычные и утолщённые линии не дублируются. Выберите `--interval 10|20|25|50`
+(утолщённые каждые пять интервалов).
+
+```sh
+# from repository root
+python examples/osm-postgis/prepare_topographic_example.py --out /tmp/monaco-topography
+MAP_CONFIG=/tmp/monaco-topography/config.json \
+MAP_DEM_CONFIG=/tmp/monaco-topography/dem-registry.json \
+MAP_PATTERNS_DIR=/tmp/monaco-topography/patterns \
+MAP_PROJECTS_DIR=/tmp/monaco-topography/projects \
+MAP_RENDERER=cpu cargo run --locked --release
+# http://127.0.0.1:8080/         — презентация продукта
+# http://127.0.0.1:8080/studio   — рабочее пространство
+# real WMS PNGs, requires Pillow:
+python examples/osm-postgis/render_topographic_example.py --out /tmp/monaco-maps
+```
+
+GeoJSON предварительно отфильтрован по тем же условиям каталога, с сохранением
+OSM ID, категории и названия. PostGIS-запросы и ранжирование атрибутов в этом
+режиме не имитируются. За пределами закреплённой выгрузки OSM нет полной
+векторной карты. Низкое значение DSM не заменяет точную маску моря и берег
+может визуально расходиться с векторной линией. Не использовать для
+инженерных расчётов, навигации или как официальный лист карты СССР.
+
+Прозрачная отмывка: `hillshade.blend="overlay"`, настройки освещения сохраняются
+в проекте; серый растр по умолчанию остаётся совместимым. Для Монако задана
+приблизительная локальная поправка масштаба 0.73, не универсальная формула.
+Контуры можно отдельно рассчитать и временно наложить поверх отмывки в UI,
+указать сечение, смещение и кратность утолщённых линий (поле `index`).

@@ -37,7 +37,7 @@ with (shots/'server.log').open('w') as log:
    p=ctx.new_page();p.set_default_timeout(120000);errors=[];records=[]
    p.on('pageerror',lambda e: errors.append(str(e)))
    p.on('response',lambda res:records.append((res.url,res.status)))
-   p.goto(base,wait_until='domcontentloaded');p.locator('#health[data-status=ok]').wait_for()
+   p.goto(base.rstrip('/')+'/studio',wait_until='domcontentloaded');p.locator('#health[data-status=ok]').wait_for()
    p.wait_for_function("document.querySelectorAll('.layer-row').length>=6")
    p.get_by_label('Бумажный фон',exact=True).first.check()
    p.wait_for_function("document.querySelector('#tileStatus').innerText.includes('PNG') && /[1-9]\\d* получено/.test(document.querySelector('#tileStatus').innerText)",timeout=120000)

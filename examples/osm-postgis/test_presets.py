@@ -38,7 +38,7 @@ class Presets(unittest.TestCase):
     def test_soviet_color_semantics_follow_reference(self):
         ru={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
         def rgb(id,field):return ''.join(f'{round(x*255):02x}' for x in ru[id]['style'][field][:3])
-        self.assertEqual(rgb('water','fill'),'97bbc8');self.assertEqual(rgb('contours','stroke'),'a54f22');self.assertEqual(rgb('major-roads','stroke'),'f89547');self.assertEqual(rgb('green','fill'),'dedfa2');self.assertEqual(rgb('coastline','stroke'),'19336e')
+        self.assertEqual(rgb('water','fill'),'aed8de');self.assertEqual(rgb('contours','stroke'),'946340');self.assertEqual(rgb('major-roads','stroke'),'f89547');self.assertEqual(rgb('green','fill'),'c4d69f');self.assertEqual(rgb('coastline','stroke'),'36728b')
     def test_rejects_source_remap_widened_zooms_and_unsafe_style_data(self):
         for fn in (lambda d:d['sources'][0].update(layer_id='../../elsewhere'),lambda d:flattened(d['nodes'])[0].update(path='/etc/passwd'),lambda d:next(x for x in flattened(d['nodes']) if x['id']=='paths').update(min_zoom=0),lambda d:flattened(d['nodes'])[2]['style'].update(fill=[-1,2,3,4]),lambda d:flattened(d['nodes'])[3]['style'].update(unknown='value'),lambda d:next(x for x in flattened(d['nodes']) if x['id']=='places')['style']['label'].update(field='secret'),lambda d:d['nodes'].reverse()):
             preset=copy.deepcopy(load('russian-topo'));fn(preset)

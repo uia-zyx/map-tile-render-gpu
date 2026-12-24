@@ -2,5 +2,5 @@ import {defineConfig,loadEnv} from 'vite';
 import react from '@vitejs/plugin-react';
 export default defineConfig(({mode})=>{
  const target=loadEnv(mode,'.','').MAP_API_URL||'http://127.0.0.1:8080';
- return {plugins:[react()],base:'/',server:{proxy:Object.fromEntries(['/layers','/healthz','/tiles','/wms','/exports','/ai','/api','/docs'].map(path=>[path,{target,changeOrigin:false}]))},build:{outDir:'dist',reportCompressedSize:false,rollupOptions:{output:{manualChunks(id){if(id.includes('/node_modules/ol/'))return 'openlayers';if(id.includes('/node_modules/react/')||id.includes('/node_modules/react-dom/')||id.includes('/node_modules/scheduler/'))return 'react';}}}}};
+ return {plugins:[react()],base:'/',server:{proxy:Object.fromEntries(['/layers','/healthz','/tiles','/wms','/exports','/ai','/api','/docs','/terrain','/legend','/tilejson','/composite','/builtin-symbols'].map(path=>[path,{target,changeOrigin:false}]))},build:{outDir:'dist',reportCompressedSize:false,rollupOptions:{output:{manualChunks(id){if(id.includes('/node_modules/ol/'))return 'openlayers';if(id.includes('/node_modules/react/')||id.includes('/node_modules/react-dom/')||id.includes('/node_modules/scheduler/'))return 'react';}}}}};
 });

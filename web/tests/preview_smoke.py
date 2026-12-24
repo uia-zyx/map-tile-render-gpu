@@ -83,7 +83,7 @@ with sync_playwright() as pw:
     for width,height,theme in [(1440,900,'dark'),(390,844,'light')]:
         requests.clear()
         ctx=browser.new_context(viewport={'width':width,'height':height},color_scheme=theme);page=ctx.new_page();errors=[];page.on('pageerror',lambda e: errors.append(str(e)));ctx.route(base+'/**',handler)
-        page.goto(base,wait_until='domcontentloaded');page.locator('#health[data-status=ok]').wait_for()
+        page.goto(base.rstrip('/')+'/studio',wait_until='domcontentloaded');page.locator('#health[data-status=ok]').wait_for()
         page.wait_for_function(r"document.querySelector('#tileStatus').innerText.includes('PNG') && /[1-9]\d* получено/.test(document.querySelector('#tileStatus').innerText)",timeout=30000)
         page.wait_for_timeout(700)
         page.wait_for_function("document.querySelector('#tileStatus').innerText.includes('PNG')",timeout=30000)

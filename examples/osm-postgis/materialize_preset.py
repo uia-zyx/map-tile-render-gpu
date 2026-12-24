@@ -58,7 +58,7 @@ def flattened(nodes,depth=0,group_ids=None):
             group_ids.add(node['id']);out.extend(flattened(node['children'],depth+1,group_ids))
         else:
             required={'kind','id','title','source_id','style','visible','opacity','min_zoom','max_zoom'}
-            check(keys(node,required,required) and node['kind']=='layer','only configured-layer nodes allowed')
+            check(keys(node,required|{'hillshade'},required) and node['kind']=='layer','only configured-layer nodes allowed')
             out.append(node)
     return out
 
@@ -91,6 +91,11 @@ def materialize(base,draft):
             check(node['min_zoom']<=label['min_zoom']<=label['max_zoom']<=node['max_zoom'],'label zoom outside layer')
             check((id in ('index-contours','heights') and label['field']=='ELEV') or (id not in ('index-contours','heights') and label['field']=='name'),'label uses unavailable field')
         for k in ('visible','opacity','min_zoom','max_zoom'):layer[k]=node[k]
+        if 'hillshade' in node:
+            h=node['hillshade']
+            check(layer['kind']=='hillshade' and keys(h,('mode','algorithm','blend','z_factor','scale','compute_edges'),('mode','algorithm','blend','z_factor','compute_edges')),'invalid preset hillshade')
+            check(h['mode'] in ('regular','combined','multidirectional','igor') and h['algorithm'] in ('horn','zevenbergen_thorne') and h['blend'] in ('grayscale','overlay') and number(h['z_factor'],.01,100) and type(h['compute_edges']) is bool and ('scale' not in h or number(h['scale'],.01,1000)),'invalid hillshade options')
+            layer['hillshade']=copy.deepcopy(h)
         if layer['kind'] not in ('raster','hillshade'):layer['style']=preserve_base_style(layer.get('style',{}),node['style'])
     return config
 

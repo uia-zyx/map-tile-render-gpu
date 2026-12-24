@@ -2,6 +2,7 @@ mod ai;
 mod ai_chat;
 mod builtin;
 mod composite;
+mod discovery;
 mod export;
 mod live_projects;
 mod pdf_reference;
@@ -692,6 +693,8 @@ async fn main() -> Result<()> {
             post(ai::generate).layer(DefaultBodyLimit::max(ai::REQUEST_BYTES)),
         )
         .route("/layers", get(layers))
+        .route("/tilejson/{id}", get(discovery::tilejson))
+        .route("/legend", get(discovery::root_legend))
         .route("/builtin-symbols", get(builtin_symbols))
         .route("/wms", get(wms::wms))
         .route("/exports/xyz/capabilities", get(export::capabilities))

@@ -3,8 +3,10 @@ import {Download,MapPin,Mountain,RefreshCw,X} from 'lucide-react';
 import {optionalJson} from '../api';
 import {HillshadeOptions} from './HillshadeOptions';
 import {defaultHillshadeSettings,validHillshadeSettings} from '../hillshadeDomain';
-import {download} from '../domain';
-import {parsePreviewExtent,type TerrainPreview} from '../terrainPreviewDomain';
+import {download,clampBounds} from '../domain';
+import GeoJSON from 'ol/format/GeoJSON';
+import VectorSource from 'ol/source/Vector';
+import {parsePreviewExtent,type TerrainPreview,type ContourPreview} from '../terrainPreviewDomain';
 
 type Tool='contours'|'spots'|'hillshade'|'slope'|'aspect'|'color_relief'|'tri';
 type Source={id:string;title:string;target_epsg:number};
@@ -19,9 +21,9 @@ const tools:Record<Tool,{label:string;description:string;vector?:boolean}>={
  tri:{label:'Расчленённость рельефа (TRI)',description:'Индекс различий высот в окрестности, в метрах.'}
 };
 const within=(n:number,min:number,max:number)=>Number.isFinite(n)&&n>=min&&n<=max;
-type Props={preview:TerrainPreview|null;opacity:number;onPreview:(value:TerrainPreview)=>void;onOpacity:(value:number)=>void;onClear:()=>void;onFit:()=>void};
-export function TerrainPanel({preview,opacity,onPreview,onOpacity,onClear,onFit}:Props){
- const [info,setInfo]=useState<TerrainStatus|null>(null),[loading,setLoading]=useState(true),[error,setError]=useState(''),[dem,setDem]=useState(''),[tool,setTool]=useState<Tool>('contours'),[interval,setInterval]=useState(10),[offset,setOffset]=useState(0),[neighborhood,setNeighborhood]=useState(2),[prominence,setProminence]=useState(2),[spacing,setSpacing]=useState(5),[busy,setBusy]=useState(false),[message,setMessage]=useState('');
+type Props={contours:ContourPreview|null;onContours:(value:ContourPreview)=>void;onClearContours:()=>void;onFitContours:()=>void;preview:TerrainPreview|null;opacity:number;onPreview:(value:TerrainPreview)=>void;onOpacity:(value:number)=>void;onClear:()=>void;onFit:()=>void};
+export function TerrainPanel({contours,onContours,onClearContours,onFitContours,preview,opacity,onPreview,onOpacity,onClear,onFit}:Props){
+ const [info,setInfo]=useState<TerrainStatus|null>(null),[loading,setLoading]=useState(true),[error,setError]=useState(''),[dem,setDem]=useState(''),[tool,setTool]=useState<Tool>('contours'),[interval,setInterval]=useState(10),[offset,setOffset]=useState(0),[indexEvery,setIndexEvery]=useState(5),[neighborhood,setNeighborhood]=useState(2),[prominence,setProminence]=useState(2),[spacing,setSpacing]=useState(5),[busy,setBusy]=useState(false),[message,setMessage]=useState('');
  const [shade,setShade]=useState(()=>defaultHillshadeSettings(true));
  const request=useRef<AbortController|null>(null);
  async function refresh(){
@@ -35,19 +37,28 @@ export function TerrainPanel({preview,opacity,onPreview,onOpacity,onClear,onFit}
  const vector=tools[tool]?.vector===true;
  const valid=!!info?.enabled&&info.sources.some(s=>s.id===dem)&&info.tools.includes(tool)&&
   (tool!=='hillshade'||validHillshadeSettings(shade))&&
-  (tool!=='contours'||within(interval,1,1000)&&within(offset,-1000,1000))&&
+  (tool!=='contours'||within(interval,1,1000)&&within(offset,-1000,1000)&&Number.isInteger(indexEvery)&&within(indexEvery,2,10))&&
   (tool!=='spots'||within(neighborhood,1,5)&&Number.isInteger(neighborhood)&&within(prominence,.1,1000)&&within(spacing,1,100)&&Number.isInteger(spacing));
  async function derive(showOnMap=false){
   if(!valid||busy)return;request.current?.abort();const ctrl=new AbortController();request.current=ctrl;setBusy(true);setMessage('Сервер рассчитывает данные по ЦМР…');setError('');
-  const payload={dem_id:dem,tool,...(tool==='contours'?{interval_m:interval,offset_m:offset}:tool==='spots'?{neighborhood,prominence_m:prominence,spacing_cells:spacing}:tool==='hillshade'?{hillshade:shade}:{})};
+  const payload={dem_id:dem,tool,...(tool==='contours'?{interval_m:interval,offset_m:offset,index_every:indexEvery}:tool==='spots'?{neighborhood,prominence_m:prominence,spacing_cells:spacing}:tool==='hillshade'?{hillshade:shade}:{})};
   try{
    const r=await fetch(showOnMap?'/terrain/preview':'/terrain/derive',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:ctrl.signal});
    if(!r.ok){const detail=await r.json().catch(()=>null);throw Error('HTTP '+r.status+(detail?.error?' · '+String(detail.error).slice(0,200):''));}
    const mime=r.headers.get('content-type')||'';
-   if(!(showOnMap?mime.includes('image/png'):vector?mime.includes('application/geo+json'):mime.includes('image/tiff')))throw Error('Неверный формат ответа');
+   if(!(vector?mime.includes('application/geo+json'):showOnMap?mime.includes('image/png'):mime.includes('image/tiff')))throw Error('Неверный формат ответа');
    const data=await r.blob();if(!data.size||data.size>info!.max_bytes)throw Error('Размер файла вне лимита');
    if(ctrl.signal.aborted)return;
-   if(showOnMap){
+   if(showOnMap&&tool==='contours'){
+    const geojson=JSON.parse(await data.text());
+    if(ctrl.signal.aborted)return;
+    if(geojson?.type!=='FeatureCollection'||!Array.isArray(geojson.features)||!geojson.features.length)throw Error('Нет горизонталей для выбранного сечения');
+    const source=new VectorSource({features:new GeoJSON().readFeatures(geojson,{dataProjection:'EPSG:4326',featureProjection:'EPSG:3857'})});
+    const bounds=source.getExtent();const extent=bounds?clampBounds(bounds):null;source.dispose();
+    if(!extent)throw Error('Некорректная геометрия горизонталей');
+    onContours({geojson,extent,title:info!.sources.find(s=>s.id===dem)?.title??dem,interval,indexEvery});
+    setMessage('Горизонтали наложены на карту. Отмывка сохранена.');
+   }else if(showOnMap){
     const extent=parsePreviewExtent(r.headers.get('x-map-extent'));if(!extent)throw Error('Некорректная геопривязка результата');
     onPreview({blob:data,extent,title:info!.sources.find(s=>s.id===dem)?.title??dem});setMessage('Отмывка отображена на карте. Настройки проекта не изменены.');
    }else{download(data,dem+'-'+tool+(vector?'.geojson':'.tif'));setMessage('Файл рассчитан и передан на скачивание. Для публикации зарегистрируйте его как источник проекта.');}
@@ -61,13 +72,15 @@ export function TerrainPanel({preview,opacity,onPreview,onOpacity,onClear,onFit}
    <label className="field">Операция<select value={tool} disabled={busy} onChange={e=>{setTool(e.target.value as Tool);setMessage('');}}>{info.tools.filter(t=>tools[t]).map(t=><option key={t} value={t}>{tools[t].label}</option>)}</select></label>
    <p className="small muted">{tools[tool]?.description}</p>
    {tool==='contours'&&<div className="field-grid"><label className="field">Сечение, м<input type="number" min={1} max={1000} step="any" value={interval} disabled={busy} onChange={e=>setInterval(e.target.valueAsNumber)}/></label><label className="field">Смещение, м<input type="number" min={-1000} max={1000} step="any" value={offset} disabled={busy} onChange={e=>setOffset(e.target.valueAsNumber)}/></label></div>}
+   {tool==='contours'&&<label className="field">Утолщённая каждая N-я<input aria-label="Утолщённая каждая N-я" type="number" min={2} max={10} value={indexEvery} disabled={busy} onChange={e=>setIndexEvery(e.target.valueAsNumber)}/></label>}
    {tool==='spots'&&<><label className="field">Радиус окрестности, ячеек<input type="number" min={1} max={5} value={neighborhood} disabled={busy} onChange={e=>setNeighborhood(e.target.valueAsNumber)}/></label><label className="field">Минимальный локальный перепад, м<input type="number" min={.1} max={1000} step="any" value={prominence} disabled={busy} onChange={e=>setProminence(e.target.valueAsNumber)}/></label><label className="field">Расстояние между отметками, ячеек<input type="number" min={1} max={100} value={spacing} disabled={busy} onChange={e=>setSpacing(e.target.valueAsNumber)}/></label><p className="small muted">У края и рядом с NoData отметки пропускаются. Это локальный перепад, а не абсолютная топографическая высота вершины.</p></>}
    {tool==='hillshade'&&<HillshadeOptions value={shade} onChange={setShade} disabled={busy} derived/>}
    <div className="export-estimate"><span className="eyebrow">{vector?'Векторный результат':'Геопривязанный растр'}</span><strong>{vector?'GeoJSON':'GeoTIFF'}</strong><span>Вся выбранная ЦМР · до {info.max_cells.toLocaleString('ru-RU')} ячеек · {Math.round(info.max_bytes/1048576)} МБ · {info.max_seconds} с</span></div>
-   {tool==='hillshade'&&info.preview_tools?.includes('hillshade')&&<button className="primary wide" disabled={!valid||busy} onClick={()=>void derive(true)}><Mountain size={16}/>{busy?'Расчёт…':preview?'Обновить отмывку на карте':'Показать рельеф на карте'}</button>}
-   <button className={tool==='hillshade'&&info.preview_tools?.includes('hillshade')?'secondary wide':'primary wide'} disabled={!valid||busy} onClick={()=>void derive()}><Download size={16}/>{busy?'Расчёт…':'Рассчитать и скачать'}</button>
+   {(tool==='hillshade'||tool==='contours')&&info.preview_tools?.includes(tool)&&<button className="primary wide" disabled={!valid||busy} onClick={()=>void derive(true)}><Mountain size={16}/>{busy?'Расчёт…':tool==='contours'?'Показать горизонтали на карте':preview?'Обновить отмывку на карте':'Показать рельеф на карте'}</button>}
+   <button className={(tool==='hillshade'||tool==='contours')&&info.preview_tools?.includes(tool)?'secondary wide':'primary wide'} disabled={!valid||busy} onClick={()=>void derive()}><Download size={16}/>{busy?'Расчёт…':'Рассчитать и скачать'}</button>
    <p className="small muted">Файл не меняет слои автоматически. Для публикации нужно зарегистрировать результат на сервере (вектор GeoJSON — поле подписи ELEV; растровый GeoTIFF — GDAL-источник).</p>
   </>}
+  {contours&&<div className="inspector-section"><div className="section-title">Горизонтали на карте</div><p className="small muted">{contours.title} · сечение {contours.interval} м · основные {contours.interval*contours.indexEvery} м</p><button className="secondary wide" onClick={onFitContours}><MapPin size={15}/> Перейти к горизонталям</button><button className="secondary wide" onClick={onClearContours}><X size={15}/> Убрать горизонтали</button></div>}
   {preview&&<div className="inspector-section"><div className="section-title"><Mountain size={16}/> Отмывка на карте</div><p className="small muted">{preview.title} · временное наложение</p>
    <label className="field">Интенсивность рельефа <input type="range" min={0} max={1} step={.05} value={opacity} onChange={e=>onOpacity(e.target.valueAsNumber)}/><output>{Math.round(opacity*100)}%</output></label>
    <button className="secondary wide" onClick={onFit}><MapPin size={15}/> Перейти к области ЦМР</button>

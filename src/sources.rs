@@ -383,6 +383,7 @@ fn raster_args(
     bounds: [f64; 4],
     size: u32,
     dem: bool,
+    smooth: bool,
 ) -> Vec<OsString> {
     let mut args = vec![
         arg("-overwrite"),
@@ -398,7 +399,7 @@ fn raster_args(
         arg(size),
         arg(size),
         arg("-r"),
-        arg("bilinear"),
+        arg(if smooth { "cubicspline" } else { "bilinear" }),
         arg("-wm"),
         arg("64"),
     ]);
@@ -460,7 +461,14 @@ async fn raster_impl(
     };
     gdal(
         "gdalwarp",
-        raster_args(&path, &warped, warp_bounds, warp_size, dem),
+        raster_args(
+            &path,
+            &warped,
+            warp_bounds,
+            warp_size,
+            dem,
+            hillshade.is_some_and(|s| s.blend == crate::hillshade::HillshadeBlend::Overlay),
+        ),
         temp.path(),
         MAX_RASTER_TEMP_BYTES,
     )
@@ -504,6 +512,16 @@ async fn raster_impl(
         (width, height) == (size, size),
         "GDAL produced an unexpected tile dimension"
     );
+    if let Some(settings) = hillshade {
+        if settings.blend == crate::hillshade::HillshadeBlend::Overlay {
+            let overlay = crate::hillshade::overlay_png(&data, (size, size), settings)?;
+            ensure!(
+                overlay.len() <= MAX_TILE_BYTES as usize,
+                "overlay tile exceeds byte budget"
+            );
+            return Ok(overlay);
+        }
+    }
     Ok(data)
 }
 
@@ -660,6 +678,27 @@ mod tests {
         let hill = image::load_from_memory(&hill).unwrap().to_luma8();
         assert_eq!(hill.dimensions(), (32, 32));
         assert!(hill.pixels().any(|p| p[0] > 0));
+        let settings = crate::hillshade::HillshadeSettings {
+            blend: crate::hillshade::HillshadeBlend::Overlay,
+            ..Default::default()
+        };
+        let overlay = hillshade_tile_with_settings(&target, [0., 0., 1000., 1000.], 32, &settings)
+            .await
+            .unwrap();
+        let overlay = image::load_from_memory(&overlay).unwrap().to_rgba8();
+        assert_eq!(overlay.dimensions(), (32, 32));
+        assert!(overlay.pixels().any(|p| p[3] > 0));
+        assert!(overlay.pixels().all(|p| p[3] <= 190));
+        let outside =
+            hillshade_tile_with_settings(&target, [2000., 2000., 3000., 3000.], 32, &settings)
+                .await
+                .unwrap();
+        assert!(image::load_from_memory(&outside)
+            .unwrap()
+            .to_rgba8()
+            .pixels()
+            .all(|p| p[3] == 0));
+
         assert!(
             raster_tile(&target, [0., 0., 1000., 1000.], MAX_RASTER_SIZE + 1)
                 .await

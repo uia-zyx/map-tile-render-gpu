@@ -12,3 +12,5 @@ export function parsePreviewExtent(header:string|null):Bounds|null{
   return [a,b,c,d];
  }catch{return null;}
 }
+
+export type ContourPreview={geojson:object;extent:Bounds;title:string;interval:number;indexEvery:number};

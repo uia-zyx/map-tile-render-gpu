@@ -1,7 +1,9 @@
 //! Shared, bounded GDAL shaded-relief controls. No paths or arbitrary CLI arguments
 //! may be supplied by a project/request. See gdaldem documentation.
 use anyhow::{ensure, Result};
+use image::{DynamicImage, ImageFormat, Rgba};
 use serde::{Deserialize, Serialize};
+use std::io::Cursor;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -19,10 +21,25 @@ pub enum GradientAlgorithm {
     Horn,
     ZevenbergenThorne,
 }
+/// Transparent light/shadow for compositing over a colored map; grayscale is legacy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HillshadeBlend {
+    #[default]
+    Grayscale,
+    Overlay,
+}
+impl HillshadeBlend {
+    fn is_default(&self) -> bool {
+        *self == Self::Grayscale
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HillshadeSettings {
     pub mode: HillshadeMode,
+    #[serde(skip_serializing_if = "HillshadeBlend::is_default")]
+    pub blend: HillshadeBlend,
     pub algorithm: GradientAlgorithm,
     // Optional values preserve GDAL defaults and allow invalid mode combinations
     // to be rejected rather than silently ignored.
@@ -41,6 +58,7 @@ impl Default for HillshadeSettings {
     fn default() -> Self {
         Self {
             mode: HillshadeMode::Multidirectional,
+            blend: HillshadeBlend::Grayscale,
             algorithm: GradientAlgorithm::Horn,
             azimuth: None,
             altitude: None,
@@ -122,6 +140,51 @@ impl HillshadeSettings {
         }
         Ok(flags)
     }
+}
+
+// A flat surface is neutral. Shadows darken the map, while highlights retain
+// its color (instead of drawing an opaque gray rectangle over it).
+pub fn shade_pixel(gray: u8, mask: u8, neutral: f64) -> Rgba<u8> {
+    if mask == 0 || gray == 0 {
+        return Rgba([0, 0, 0, 0]);
+    }
+    let difference = gray as f64 - neutral;
+    if difference.abs() <= 1.0 {
+        return Rgba([0, 0, 0, 0]);
+    }
+    if difference < 0.0 {
+        let alpha = (-difference / neutral.max(1.0) * 190.0 * mask as f64 / 255.0).round() as u8;
+        Rgba([0, 0, 0, alpha])
+    } else {
+        let alpha =
+            (difference / (255.0 - neutral).max(1.0) * 105.0 * mask as f64 / 255.0).round() as u8;
+        Rgba([255, 255, 255, alpha])
+    }
+}
+pub fn neutral_shade(settings: &HillshadeSettings) -> f64 {
+    match settings.mode {
+        HillshadeMode::Combined | HillshadeMode::Igor => 255.0,
+        _ => (1.0 + 254.0 * settings.altitude.unwrap_or(45.0).to_radians().sin()).round(),
+    }
+}
+/// Convert a bounded GDAL grayscale PNG into a neutral, transparent overlay.
+pub fn overlay_png(
+    raw: &[u8],
+    dimensions: (u32, u32),
+    settings: &HillshadeSettings,
+) -> Result<Vec<u8>> {
+    let mut image = image::load_from_memory_with_format(raw, ImageFormat::Png)?.to_rgba8();
+    ensure!(
+        image.dimensions() == dimensions,
+        "unexpected hillshade dimensions"
+    );
+    let neutral = neutral_shade(settings);
+    for p in image.pixels_mut() {
+        *p = shade_pixel(p[0], p[3], neutral);
+    }
+    let mut bytes = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image).write_to(&mut bytes, ImageFormat::Png)?;
+    Ok(bytes.into_inner())
 }
 
 #[cfg(test)]

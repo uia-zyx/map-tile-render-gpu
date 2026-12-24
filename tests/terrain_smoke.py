@@ -37,7 +37,7 @@ def get(url,path,body=None):
 def test(url):
     status,_,data=get(url,'/terrain/status')
     assert status==200 and json.loads(data)['download_only']
-    assert json.loads(data)['preview_tools']==['hillshade']
+    assert json.loads(data)['preview_tools']==['hillshade','contours']
     def derive(tool,**kwargs):
         status,headers,data=get(url,'/terrain/derive',dict(dem_id='synthetic',tool=tool,**kwargs))
         assert status==200,(tool,status,data[:500]);assert 'attachment' in headers['Content-Disposition'];return data
@@ -97,6 +97,12 @@ def test(url):
         assert image.getpixel((0,0))[3]==0
         previews.append(image)
     assert previews[0].tobytes()!=previews[1].tobytes()
+    code,headers,data=get(url,'/terrain/preview',{'dem_id':'synthetic','tool':'contours','interval_m':5,'index_every':3})
+    assert code==200 and headers.get_content_type()=='application/geo+json'
+    assert not headers.get('Content-Disposition')
+    lines=json.loads(data)['features']
+    assert lines and all(f['properties']['index']==(round(f['properties']['ELEV']/5)%3==0) for f in lines)
+    assert any(f['properties']['index'] for f in lines) and any(not f['properties']['index'] for f in lines)
     for body,expected in [
         ({'dem_id':'synthetic','tool':'slope'},422),
         ({'dem_id':'unknown','tool':'hillshade'},404),

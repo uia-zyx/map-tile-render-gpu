@@ -553,6 +553,21 @@ async fn scoped_layers(
 ) -> ApiResult<Json<Vec<Value>>> {
     Ok(super::layers(State(s.get(&k).await?)).await)
 }
+async fn scoped_tilejson(
+    State(s): State<Service>,
+    AxPath((k, id)): AxPath<(String, String)>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult<Response> {
+    let app = s.get(&k).await?;
+    Ok(no_store(
+        discovery::metadata(&app, &id, &format!("/api/projects/{k}"), &headers)?.into_response(),
+    ))
+}
+async fn scoped_legend(State(s): State<Service>, AxPath(k): AxPath<String>) -> ApiResult<Response> {
+    Ok(no_store(
+        discovery::legend(s.get(&k).await?).await.into_response(),
+    ))
+}
 async fn scoped_tile(
     State(s): State<Service>,
     AxPath((k, id, z, x, y)): AxPath<(String, String, u8, u32, String)>,
@@ -672,6 +687,8 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
             get(scoped_metadata),
         )
         .route("/api/projects/{slug}/layers", get(scoped_layers))
+        .route("/api/projects/{slug}/tilejson/{id}", get(scoped_tilejson))
+        .route("/api/projects/{slug}/legend", get(scoped_legend))
         .route(
             "/api/projects/{slug}/layers/{id}/query-preview",
             post(scoped_query_preview).layer(DefaultBodyLimit::max(32 * 1024)),
@@ -835,7 +852,13 @@ mod tests {
         std::fs::write(dir.path().join("poi.geojson"),json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Civil test","category":"hospital"},"geometry":{"type":"Point","coordinates":point}}]}).to_string()).unwrap();
         // Real renderer and project API with the exact Monaco aliases but a
         // minimal local feature fixture, independent of external PostGIS.
-        let layers:Vec<_>=template["layers"].as_array().unwrap().iter().map(|l|json!({"id":l["id"],"title":l["title"],"kind":"geojson","path":"poi.geojson","min_zoom":l["min_zoom"].as_u64().unwrap_or(0),"max_zoom":l["max_zoom"].as_u64().unwrap_or(22)})).collect();
+        let layers: Vec<_> = template["layers"].as_array().unwrap().iter().map(|l| {
+            let raster = matches!(l["kind"].as_str(), Some("raster" | "hillshade"));
+            let path = if raster {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/osm-postgis").join(l["path"].as_str().unwrap()).to_string_lossy().to_string()
+            } else { "poi.geojson".into() };
+            json!({"id":l["id"],"title":l["title"],"kind":if raster {l["kind"].as_str().unwrap()} else {"geojson"},"path":path,"min_zoom":l["min_zoom"].as_u64().unwrap_or(0),"max_zoom":l["max_zoom"].as_u64().unwrap_or(22)})
+        }).collect();
         std::fs::write(dir.path().join("preset-base.json"),json!({"renderer":"cpu","view":{"lon":point[0],"lat":point[1],"zoom":18},"layers":layers}).to_string()).unwrap();
         let base = Arc::new(
             App::new(&dir.path().join("preset-base.json"))
@@ -891,6 +914,13 @@ mod tests {
                 .await
                 .1,
         );
+        let relief = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == "hillshade")
+            .unwrap();
+        assert_eq!(relief["hillshade"]["blend"], "overlay");
         let poi = all
             .as_array()
             .unwrap()
@@ -1092,6 +1122,34 @@ mod tests {
                 .0,
             StatusCode::OK
         );
+        let legend = value(
+            &call(&routes, "GET", "/api/projects/two/legend", None)
+                .await
+                .1,
+        );
+        assert_eq!(legend[0]["style"]["fill"], json!([0.0, 0.0, 1.0, 1.0]));
+        let response = routes
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/projects/two/tilejson/same")
+                    .header("Host", "localhost:8080")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let metadata = value(
+            &axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(metadata["tilejson"], "3.0.0");
+        assert!(metadata["tiles"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("/api/projects/two/tiles/same/{z}/{x}/{y}.png"));
         let (st, available) =
             call(&routes, "GET", "/api/projects/one/available-sources", None).await;
         assert_eq!(st, StatusCode::OK);
