@@ -65,7 +65,7 @@ def sheet(name,title,subtitle,legend):
     wrap(d,credits,margin,header+h+25,canvas.width-2*margin,11)
     canvas.save(a.sheets/(name+'-sheet.png'),optimize=True)
 
-topo=[('Вода','fill','#aed8de'),('Лес / зелень','fill','#b6cb9a'),('Здания','fill','#d9af82'),('Главная дорога','line','#f89547'),('Горизонталь 20 м','line','#946340'),('Основная 100 м','line','#865332'),('Высотная отметка','point','#151515')]
+topo=[('Вода','fill','#aed8de'),('Лес / зелень','fill','#b6cb9a'),('Городские кварталы','fill','#bb8655'),('Здания','fill','#0e0e0e'),('Главная дорога','line','#f89547'),('Горизонталь 20 м','line','#946340'),('Основная 100 м','line','#865332'),('Высотная отметка','point','#151515')]
 terrain=[('Вода','fill','#aed8de'),('Горизонталь 20 м','line','#946340'),('Основная 100 м','line','#865332'),('Высотная отметка','point','#151515')]
 sheet('monaco-topographic-overview','Монако · топография','Обзорная карта · XYZ z15 · WMS / EPSG:3857',topo)
 sheet('monaco-topographic-detail','Монако · городской фрагмент','Крупный план · XYZ z18 · WMS / EPSG:3857',topo+[('Дерево','tree','#151515'),('Магазин','poi','#151515')])
