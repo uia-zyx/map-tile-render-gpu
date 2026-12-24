@@ -99,6 +99,24 @@ export function validBounds(b:unknown):b is Bounds{return Array.isArray(b)&&b.le
 export function clampBounds(b:number[]):Bounds|null{const v=b.map(n=>clamp(n,-HALF,HALF));return validBounds(v)?v:null;}
 export function tileRange(b:Bounds,z:number):TileRange{const n=2**z,span=WORLD/n;return {x_min:clamp(Math.floor((b[0]+HALF)/span),0,n-1),x_max:clamp(Math.ceil((b[2]+HALF)/span)-1,0,n-1),y_min:clamp(Math.floor((HALF-b[3])/span),0,n-1),y_max:clamp(Math.ceil((HALF-b[1])/span)-1,0,n-1)};}
 export const tileCount=(t:TileRange)=>(t.x_max-t.x_min+1)*(t.y_max-t.y_min+1);
+/** WMS server limits (src/wms.rs), distinct from the limits on ZIP layer groups.
+ * Estimate the source resolution selected by the server, not a render promise. */
+export const WMS_MAX_LAYERS=32,WMS_MAX_TILES=128,WMS_MAX_DIM=2048;
+export function wmsPlan(b:Bounds|null,width:number,height:number,layerCount:number){
+ if(!validBounds(b)||![width,height].every(v=>Number.isInteger(v)&&v>=1&&v<=WMS_MAX_DIM)||!Number.isInteger(layerCount)||layerCount<1||layerCount>WMS_MAX_LAYERS)return null;
+ const near=(v:number)=>Math.abs(v-Math.round(v))<=1e-8?Math.round(v):v;
+ const resolution=Math.min((b[2]-b[0])/width,(b[3]-b[1])/height);
+ const requestedZoom=clamp(Math.ceil(near(Math.log2(WORLD/(256*resolution)))),0,MAX_ZOOM);
+ for(let z=requestedZoom;z>=0;z--){
+  const n=2**z,span=WORLD/n;
+  const x0=clamp(Math.floor(near((b[0]+HALF)/span)),0,n-1),y0=clamp(Math.floor(near((HALF-b[3])/span)),0,n-1);
+  const x1=clamp(Math.max(x0,Math.ceil(near((b[2]+HALF)/span))-1),0,n-1),y1=clamp(Math.max(y0,Math.ceil(near((HALF-b[1])/span))-1),0,n-1);
+  const tiles=(x1-x0+1)*(y1-y0+1),layerTiles=tiles*layerCount;
+  if(layerTiles<=WMS_MAX_TILES)return {zoom:z,requestedZoom,tiles,layerTiles};
+ }
+ return null;
+}
+
 export function exportPart(range:TileRange,layerCount:number,maxTiles:number,index:number){
  const nx=range.x_max-range.x_min+1,ny=range.y_max-range.y_min+1,budget=Math.floor(maxTiles/layerCount);
  if(!Number.isFinite(budget)||budget<1)throw Error('Лимит экспорта меньше числа слоёв');

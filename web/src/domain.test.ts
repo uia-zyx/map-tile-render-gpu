@@ -1,7 +1,17 @@
 import {describe,it,expect} from 'vitest';
-import {availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale} from './domain';
+import {availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan} from './domain';
 const style={fill:[.1,.2,.3,.4],stroke:[0,0,0,1],point:[1,0,0,1],width:1,radius:3,generalize:true};
 describe('cartographic client invariants',()=>{
+ it('supports full Monaco WMS and estimates bounded server source zoom',()=>{
+  const bbox:[number,number,number,number]=[826895.7719890364,5425041.6455121,827201.520102177,5425347.393625241];
+  expect(wmsPlan(bbox,512,512,19)).toEqual({zoom:18,requestedZoom:18,tiles:4,layerTiles:76});
+  expect(wmsPlan(bbox,512,512,32)).toEqual({zoom:18,requestedZoom:18,tiles:4,layerTiles:128});
+  const reduced=wmsPlan(bbox,2048,2048,19)!;expect(reduced.requestedZoom).toBe(20);expect(reduced.zoom).toBeLessThan(reduced.requestedZoom);expect(reduced.layerTiles).toBeLessThanOrEqual(128);
+  expect(wmsPlan([-HALF,-HALF,HALF,HALF],256,256,1)).toEqual({zoom:0,requestedZoom:0,tiles:1,layerTiles:1});
+  for(const n of [0,33,1.5,NaN])expect(wmsPlan(bbox,512,512,n)).toBeNull();
+  for(const n of [0,2049,1.5,Infinity])expect(wmsPlan(bbox,n,512,19)).toBeNull();
+  expect(wmsPlan(null,512,512,19)).toBeNull();
+ });
  it('partitions full-world z14 without enumerating tiles',()=>{const r=tileRange([-HALF,-HALF,HALF,HALF],14);expect(tileCount(r)).toBe(16384**2);const first=exportPart(r,4,4096,0),last=exportPart(r,4,4096,first.parts-1);expect(first.parts).toBe(262144);expect(tileCount(last.range)*4).toBeLessThanOrEqual(4096);expect(last.range.x_max).toBe(16383);expect(last.range.y_max).toBe(16383);});
  it('rejects invalid extent and enumerates exact tile cover',()=>{expect(validBounds([1,0,0,2])).toBe(false);expect(validBounds([-HALF-1,0,0,2])).toBe(false);expect(tileRange([-HALF,0,0,HALF],1)).toEqual({x_min:0,x_max:0,y_min:0,y_max:0});});
  it('normalizes geometry metadata and never invents remote feature counts',()=>{const result=normalizeLayers([{id:'a',title:'A',kind:'geojson',style,geometry_type:'Point',feature_count:0},{id:'b',title:'B',kind:'postgis',style,feature_count:-1}],[]);expect(result[0].geometry_type).toBe('Point');expect(result[0].feature_count).toBe(0);expect(result[1].feature_count).toBeUndefined();});

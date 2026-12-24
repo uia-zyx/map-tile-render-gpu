@@ -1,7 +1,7 @@
 import {useEffect,useMemo,useState} from 'react';
 import {Download,FileJson,Image,SquareDashed,LocateFixed,Layers3} from 'lucide-react';
 import type {Bounds,ExportCaps,Layer,Renderer} from '../types';
-import {clamp,download,exportPart,tileCount,tileRange,tileUrl,validBounds,validCaps} from '../domain';
+import {clamp,download,exportPart,tileCount,tileRange,tileUrl,validBounds,validCaps,wmsPlan,WMS_MAX_LAYERS,WMS_MAX_DIM,WMS_MAX_TILES} from '../domain';
 import {optionalJson} from '../api';
 import {applyWmsShared,compositeTileUrl,type SharedComposite} from '../sharedComposite';
 type Props={shared?:SharedComposite|null;prefix?:string;layers:Layer[];renderer:Renderer;paper:boolean;zoom:number;bounds:Bounds|null;selecting:boolean;onBounds:(b:Bounds|null)=>void;selectRegion:()=>void;viewRegion:()=>void};
@@ -14,9 +14,9 @@ export function ExportPanel(p:Props){
  const partition=useMemo(()=>caps&&range&&chosen.length?exportPart(range,chosen.length,caps.max_tiles,part):null,[caps,range?.x_min,range?.x_max,range?.y_min,range?.y_max,chosen.length,part]);
  function editCoord(i:number,value:string){const next=[...coords];next[i]=value;setCoords(next);}
  function applyCoords(){const b=coords.map(Number);if(coords.some(v=>!v.trim())||!validBounds(b)){setStatus('Укажите корректные границы EPSG:3857');return;}p.onBounds(b);setStatus('Область обновлена.');}
- const sizeOk=Number.isInteger(w)&&Number.isInteger(h)&&w>=1&&h>=1&&w<=2048&&h<=2048;
+ const wms=wmsPlan(p.bounds,w,h,active.length);
  async function exportWms(){
-  if(!valid||!sizeOk||busy||!active.length||active.length>16)return;setBusy(true);setStatus('Сервер формирует PNG…');
+  if(!wms||!p.bounds||busy)return;setBusy(true);setStatus('Сервер формирует PNG…');
   const q=new URLSearchParams({SERVICE:'WMS',VERSION:'1.1.1',REQUEST:'GetMap',SRS:'EPSG:3857',BBOX:p.bounds!.join(','),WIDTH:String(w),HEIGHT:String(h),LAYERS:active.map(l=>l.id).join(','),STYLES:'',FORMAT:'image/png',TRANSPARENT:p.paper?'FALSE':'TRUE'});
   if(p.paper)q.set('BGCOLOR','0xF4EDDD');if(p.renderer!=='auto')q.set('renderer',p.renderer);if(p.shared)applyWmsShared(q,p.shared);
   try{const r=await fetch((p.prefix??'')+'/wms?'+q);if(!r.ok||!r.headers.get('content-type')?.includes('image/png'))throw Error('HTTP '+r.status+' · '+(await r.text()).slice(0,180));download(await r.blob(),'map-wms-'+w+'x'+h+'.png');setStatus('PNG получен и передан на скачивание.');}catch(e){setStatus('Не удалось сформировать PNG: '+(e instanceof Error?e.message:'ошибка'));}finally{setBusy(false);}
@@ -35,9 +35,10 @@ export function ExportPanel(p:Props){
   <div className="field-grid region-grid">{['Запад, м','Юг, м','Восток, м','Север, м'].map((l,i)=><label className="field" key={l}>{l}<input type="number" step="any" value={coords[i]} onChange={e=>editCoord(i,e.target.value)}/></label>)}</div>
   <div className="field-grid"><button className="secondary" onClick={applyCoords}>Применить границы</button><button className="text-button" onClick={()=>p.onBounds(null)}>Сбросить</button></div>
   {valid&&range?<div className="export-estimate" id="regionEstimate"><span className="eyebrow"><Layers3 size={14}/> XYZ z{p.zoom}</span><strong>{(count*(p.shared?1:xyz.length)).toLocaleString('ru-RU')} <small>PNG тайлов</small></strong><span>{p.shared?`Общий PNG · ${xyz.length} слоёв`:`${count.toLocaleString('ru-RU')} на слой · ${xyz.length} слоёв на масштабе`}</span></div>:<p className="muted small" id="regionEstimate">Область не выбрана.</p>}
-  <div className="inspector-section"><div className="section-title"><Image size={16}/> PNG · WMS</div><div className="field-grid"><label className="field">Ширина, px<input type="number" min="1" max="2048" value={w} onChange={e=>setW(Number(e.target.value))}/></label><label className="field">Высота, px<input type="number" min="1" max="2048" value={h} onChange={e=>setH(Number(e.target.value))}/></label></div>
-   <p className="small muted">WMS использует серверные стили и прозрачность; не включает черновики редактора. Лимит 2048×2048, до 16 слоёв и серверный бюджет тайлов. {p.shared&&"Включена общая раскладка; итоговые размеры могут менять выбранный сервером уровень XYZ."}</p>
-   <button id="exportWms" className="primary wide" disabled={!valid||!sizeOk||!active.length||active.length>16||busy} onClick={exportWms}><Download size={16}/>{busy?'Готовим PNG…':'Скачать PNG'}</button>
+  <div className="inspector-section"><div className="section-title"><Image size={16}/> PNG · WMS</div><div className="field-grid"><label className="field">Ширина, px<input type="number" min="1" max={WMS_MAX_DIM} value={w} onChange={e=>setW(Number(e.target.value))}/></label><label className="field">Высота, px<input type="number" min="1" max={WMS_MAX_DIM} value={h} onChange={e=>setH(Number(e.target.value))}/></label></div>
+   <p className="small muted">WMS использует серверные стили и прозрачность; не включает черновики редактора. Лимит {WMS_MAX_DIM}×{WMS_MAX_DIM}, до {WMS_MAX_LAYERS} слоёв и {WMS_MAX_TILES} операций слой×тайл. {p.shared&&"Включена общая раскладка; итоговые размеры могут менять выбранный сервером уровень XYZ."}</p>
+   {wms?<p id="wmsEstimate" className="small muted">Оценка: {active.length} слоёв · XYZ z{wms.zoom} · {wms.layerTiles}/{WMS_MAX_TILES} операций.{wms.zoom<wms.requestedZoom&&<strong> Для соблюдения бюджета детализация снизится с z{wms.requestedZoom}; размер PNG не изменится, размеры знаков и надписей могут измениться при масштабировании.</strong>}</p>:active.length>WMS_MAX_LAYERS?<p id="wmsEstimate" className="small muted">Выбрано {active.length} слоёв. Отключите лишние (максимум {WMS_MAX_LAYERS}).</p>:null}
+   <button id="exportWms" className="primary wide" disabled={!wms||busy} onClick={exportWms}><Download size={16}/>{busy?'Готовим PNG…':'Скачать PNG'}</button>
   </div>
   <div className="inspector-section"><div className="section-title"><Download size={16}/> Пакет тайлов · ZIP</div>
    {!caps?<p className="muted small">Серверный ZIP-экспорт недоступен. Можно скачать план запросов ниже.</p>:<>
