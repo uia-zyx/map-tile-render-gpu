@@ -31,6 +31,38 @@ def active_service_names(file,*args):
 def environment(service):
     raw=service["environment"]
     return dict(v.split("=",1) for v in raw) if isinstance(raw,list) else raw
+def device_mappings(service):
+    # Compose 2.24 serializes mappings as strings; newer Compose Go models
+    # output source/target/permissions objects in config --format json.
+    # Compare exact effective paths and permissions rather than JSON shape.
+    # https://github.com/compose-spec/compose-go/blob/main/types/types.go
+    mappings=[]
+    for value in service.get("devices", []):
+        if isinstance(value,str):
+            parts=value.split(":")
+            assert len(parts) in (2,3) and parts[0] and parts[1], value
+            source,target=parts[:2]
+            permissions=parts[2] if len(parts)==3 else "rwm"
+        else:
+            assert isinstance(value,dict), value
+            assert set(value)<= {"source","target","permissions"}, value
+            source=value.get("source")
+            target=value.get("target") or source
+            permissions=value.get("permissions") or "rwm"
+        assert isinstance(source,str) and source and isinstance(target,str) and target, value
+        assert isinstance(permissions,str) and permissions and set(permissions)<=set("rwm"), value
+        assert len(set(permissions))==len(permissions), value
+        mappings.append((source,target,"".join(sorted(permissions))))
+    return mappings
+
+# Regression fixture for both CLI JSON representations and explicit mode.
+expected=[("/dev/dri/renderD129","/dev/dri/renderD129","mrw")]
+assert device_mappings({"devices":["/dev/dri/renderD129:/dev/dri/renderD129"]})==expected
+assert device_mappings({"devices":["/dev/dri/renderD129:/dev/dri/renderD129:rwm"]})==expected
+assert device_mappings({"devices":[{"source":"/dev/dri/renderD129","target":"/dev/dri/renderD129","permissions":"rwm"}]})==expected
+assert device_mappings({"devices":[{"source":"/dev/dri/renderD129","target":"/dev/dri/renderD129","permissions":"r"}]})!=expected
+print("Compose CLI:",subprocess.check_output([*cli,"version","--short"],text=True).strip())
+
 def validate(root_dir,example):
     file=root_dir/"compose.yml"
     default=config(file)["services"]
@@ -72,11 +104,11 @@ def validate(root_dir,example):
     drm=all_services["renderer-drm"]
     assert environment(drm)["MAP_GPU_VENDOR"]=="intel"
     assert environment(drm)["MAP_GPU_BACKEND"]=="vulkan"
-    assert drm["devices"]==["/dev/dri/renderD129:/dev/dri/renderD129"]
-    assert drm["group_add"]==["44"]
+    assert device_mappings(drm)==[("/dev/dri/renderD129","/dev/dri/renderD129","mrw")]
+    assert [str(group) for group in drm["group_add"]]==["44"]
     wsl=all_services["renderer-wslg"]
     assert environment(wsl)["MAP_GPU_VENDOR"]=="nvidia" and environment(wsl)["MAP_GPU_BACKEND"]=="gl"
-    assert wsl["devices"]==["/dev/dxg:/dev/dxg"]
+    assert device_mappings(wsl)==[("/dev/dxg","/dev/dxg","mrw")]
     mounts={v["target"]:v for v in wsl["volumes"]}
     for m in ("/usr/lib/wsl","/tmp/.X11-unix"):
         assert mounts[m]["read_only"] and not mounts[m]["bind"]["create_host_path"]
