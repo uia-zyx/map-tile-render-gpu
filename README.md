@@ -15,7 +15,7 @@
 
 | 26 тематических слоёв в примере | 10 536 геометрий Monaco OSM | XYZ / WMS / ZIP |
 | :---: | :---: | :---: |
-| 4 пресета · 66 автоматических знаков | Горизонтали 20 / 100 м | Геореференция EPSG:3857 |
+| 4 пресета · 66 автоматических знаков | 15 новых WMS-панелей · горизонтали 20 / 100 м | Геореференция EPSG:3857 |
 
 ## Галерея карт
 
@@ -32,13 +32,74 @@
 </tr>
 </table>
 
-### Сравнение четырёх пресетов · z20
+### Сравнение четырёх пресетов
 
-Одинаковый фрагмент и векторные слои, без растровой отмывки. Проверена отрисовка всех 80 комбинаций пресетов и зумов 1–20.
+Три одинаковых окна карты для каждого стиля: обзор, средний масштаб и городская детализация. **12 новых реальных WMS-рендеров**, с настройками каждого пресета, включая генерализацию по масштабу и рельеф там, где он включён. Все панели имеют исходные 768 × 512 пикселей; карты не растянуты и не нарисованы вручную. Нажмите на любую для просмотра в полном размере.
+
+#### Монако с высоты · Z15
+
+Общий вид берега, рельефа и дорожной сети.
+
+<table>
+<tr>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/russian-topo-z15.webp"><img src="docs/showcase/gallery/russian-topo-z15.webp" alt="Русская топография — Монако с высоты · Z15" width="100%"></a><br><strong>Русская топография</strong><br>Оригинальные гражданские знаки, тонкие дороги и топографические подписи.</td>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/osm-overview-z15.webp"><img src="docs/showcase/gallery/osm-overview-z15.webp" alt="OSM-inspired — Монако с высоты · Z15" width="100%"></a><br><strong>OSM-inspired</strong><br>Контрастная транспортная и городская карта.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/usgs-civil-z15.webp"><img src="docs/showcase/gallery/usgs-civil-z15.webp" alt="USGS-inspired — Монако с высоты · Z15" width="100%"></a><br><strong>USGS-inspired</strong><br>Сдержанная природно-топографическая палитра.</td>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/european-topo-z15.webp"><img src="docs/showcase/gallery/european-topo-z15.webp" alt="Европейский — Монако с высоты · Z15" width="100%"></a><br><strong>Европейский</strong><br>Мягкие оттенки ландшафта и читаемая застройка.</td>
+</tr>
+</table>
+
+#### Порт Эркюль · Z17
+
+Гавань, кварталы, транспорт и горизонтали.
+
+<table>
+<tr>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/russian-topo-z17.webp"><img src="docs/showcase/gallery/russian-topo-z17.webp" alt="Русская топография — Порт Эркюль · Z17" width="100%"></a><br><strong>Русская топография</strong></td>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/osm-overview-z17.webp"><img src="docs/showcase/gallery/osm-overview-z17.webp" alt="OSM-inspired — Порт Эркюль · Z17" width="100%"></a><br><strong>OSM-inspired</strong></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/usgs-civil-z17.webp"><img src="docs/showcase/gallery/usgs-civil-z17.webp" alt="USGS-inspired — Порт Эркюль · Z17" width="100%"></a><br><strong>USGS-inspired</strong></td>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/european-topo-z17.webp"><img src="docs/showcase/gallery/european-topo-z17.webp" alt="Европейский — Порт Эркюль · Z17" width="100%"></a><br><strong>Европейский</strong></td>
+</tr>
+</table>
+
+#### Монте-Карло · Z19
+
+Детализация улиц, малых объектов, входов и деревьев.
+
+<table>
+<tr>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/russian-topo-z19.webp"><img src="docs/showcase/gallery/russian-topo-z19.webp" alt="Русская топография — Монте-Карло · Z19" width="100%"></a><br><strong>Русская топография</strong></td>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/osm-overview-z19.webp"><img src="docs/showcase/gallery/osm-overview-z19.webp" alt="OSM-inspired — Монте-Карло · Z19" width="100%"></a><br><strong>OSM-inspired</strong></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/usgs-civil-z19.webp"><img src="docs/showcase/gallery/usgs-civil-z19.webp" alt="USGS-inspired — Монте-Карло · Z19" width="100%"></a><br><strong>USGS-inspired</strong></td>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/european-topo-z19.webp"><img src="docs/showcase/gallery/european-topo-z19.webp" alt="Европейский — Монте-Карло · Z19" width="100%"></a><br><strong>Европейский</strong></td>
+</tr>
+</table>
+
+#### Детализация Z20
+
+Один исходный XYZ-фрагмент для четырёх пресетов без растровой отмывки. Отдельно проверены все 80 сочетаний стиля и зума 1–20 на закреплённой выгрузке Монако.
 
 | Русская топография | OSM-inspired | USGS-inspired | Европейский |
 | :---: | :---: | :---: | :---: |
-| ![Русская](docs/showcase/preset-russian-topo-z20.webp) | ![OSM](docs/showcase/preset-osm-overview-z20.webp) | ![USGS](docs/showcase/preset-usgs-civil-z20.webp) | ![Европейская](docs/showcase/preset-european-topo-z20.webp) |
+| [![Русская топография](docs/showcase/preset-russian-topo-z20.webp)](docs/showcase/preset-russian-topo-z20.webp) | [![OSM-inspired](docs/showcase/preset-osm-overview-z20.webp)](docs/showcase/preset-osm-overview-z20.webp) | [![USGS-inspired](docs/showcase/preset-usgs-civil-z20.webp)](docs/showcase/preset-usgs-civil-z20.webp) | [![Европейский](docs/showcase/preset-european-topo-z20.webp)](docs/showcase/preset-european-topo-z20.webp) |
+
+### Как устроен теневой рельеф
+
+Одна область и одна DSM. Последовательное включение слоёв от цвета высот до горизонталей демонстрирует их работу в собственном рендерере. Сечение — 20 м; утолщённые линии — через 100 м.
+
+<table><tr>
+<td width="33%" valign="top"><a href="docs/showcase/gallery/terrain-color.webp"><img src="docs/showcase/gallery/terrain-color.webp" alt="Цветная модель высот" width="100%"></a><br><strong>Цвет высот</strong></td>
+<td width="33%" valign="top"><a href="docs/showcase/gallery/terrain-shade.webp"><img src="docs/showcase/gallery/terrain-shade.webp" alt="Цветная модель с теневой отмывкой" width="100%"></a><br><strong>Цвет + прозрачная отмывка</strong></td>
+<td width="33%" valign="top"><a href="docs/showcase/gallery/terrain-contours.webp"><img src="docs/showcase/gallery/terrain-contours.webp" alt="Цветная модель с отмывкой, изолиниями и высотными отметками" width="100%"></a><br><strong>Отмывка + горизонтали</strong></td>
+</tr></table>
+
+[Воспроизвести расширенную галерею](examples/osm-postgis/README.md#расширенная-галерея-четырёх-стилей) · [Правила масштабной генерализации](docs/SCALE_CARTOGRAPHY.md).
 
 ## Видеодемонстрация
 
@@ -147,7 +208,7 @@ curl 'http://localhost:8080/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPS
 
 Расширенный редактор условных знаков: составные линии (casing + inner stroke), штриховка полигонов (глобальная фаза между XYZ, отверстия), четыре формы точечных знаков с привязкой center/bottom, перевод мм в пиксели. `MAP_CONFIG=config.civil.example.json` (локально) или `MAP_CONFIG=/app/config.civil.example.json docker compose up --build` — оригинальный демонстрационный пресет, вдохновлённый топографической картографией; не полная реализация официальных условных знаков 1983 года.
 
-Проверены 103 Rust-теста без AI-провайдера, 108 с AI-провайдером и 16 frontend-тестов. [CI](https://github.com/uia-zyx/map-tile-render-gpu/actions/runs/51449380485) включает сборку и запуск корневого Compose, реальный пример Monaco с PostGIS и повторным импортом, типизированный PostGIS-фильтр на тестовой БД, программные backend Vulkan/OpenGL, HTTP XYZ/WMS/ZIP, проекты, символы, DEM и локальный mock AI/PDF. GPU здесь не физический. Для дополнительной PostGIS integration используйте отдельную тестовую БД и MAP_TILE_TEST_POSTGIS_DSN (без секретов в репозитории).
+В последней локальной проверке пройдены 127 Rust-тестов с AI-провайдером, 34 frontend-теста и 80 WMS-комбинаций стилей и масштабов. Браузерный E2E в этой среде не запускался из-за недоступного Chromium. [CI](https://github.com/uia-zyx/map-tile-render-gpu/actions/runs/51449380485) включает сборку и запуск корневого Compose, реальный пример Monaco с PostGIS и повторным импортом, типизированный PostGIS-фильтр на тестовой БД, программные backend Vulkan/OpenGL, HTTP XYZ/WMS/ZIP, проекты, символы, DEM и локальный mock AI/PDF. GPU здесь не физический. Для дополнительной PostGIS integration используйте отдельную тестовую БД и MAP_TILE_TEST_POSTGIS_DSN (без секретов в репозитории).
 
 
 ```sh

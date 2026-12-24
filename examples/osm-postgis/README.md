@@ -142,3 +142,33 @@ tags.ref или tags.height. Старая база не мигрируется �
 приблизительная локальная поправка масштаба 0.73, не универсальная формула.
 Контуры можно отдельно рассчитать и временно наложить поверх отмывки в UI,
 указать сечение, смещение и кратность утолщённых линий (поле `index`).
+
+
+## Расширенная галерея четырёх стилей
+
+`create_render_gallery.py` поднимает локальный сервер для каждого из четырёх
+пресетов, отправляет настоящие WMS-запросы на Z15, Z17 и Z19 и сохраняет
+12 карт в исходном размере 768 × 512. Все стили одного масштаба используют
+одинаковое окно, активные слои соответствуют масштабу. Еще три карты показывают
+цветную модель, отмывку и горизонтали в одном окне. Отдельные WebP снабжены
+строкой атрибуции; полноразмерные PNG-листы сравнения — полной атрибуцией.
+Ни внешние тайлы, ни AI-изображения не используются.
+
+```sh
+# Из корня репозитория; Python 3, GDAL, Pillow, DejaVu Sans и готовый Rust build.
+for preset in russian-topo osm-overview usgs-civil european-topo; do
+  python examples/osm-postgis/prepare_topographic_example.py \
+    --preset "$preset" --out "/tmp/monaco-gallery-$preset"
+done
+cargo build --locked --release
+python examples/osm-postgis/create_render_gallery.py \
+  --binary target/release/map-tile-render-gpu \
+  --root-prefix /tmp/monaco-gallery- \
+  --raw /tmp/gallery-raw --assets docs/showcase/gallery \
+  --sheets /tmp/gallery-sheets
+```
+
+Параметр `--workers 1` уменьшит нагрузку на машину. Галерея использует
+CPU-рендерер и общий режим размещения подписей, вектор и рельеф из закреплённой
+выгрузки. Она не свидетельствует о мировом покрытии OSM, точности официальных
+топографических листов или проверке физического GPU.
