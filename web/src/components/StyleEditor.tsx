@@ -1,4 +1,4 @@
-import {useEffect,useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
 import {Palette,RotateCcw,Check,Save,Type,MapPin,MoveHorizontal,Square,SlidersHorizontal} from 'lucide-react';
 import type {FontFace,LabelStyle,Layer,Rgba,Style,Template} from '../types';
 import {availableFonts,DEFAULT_FONT,fontKey,normalizeFont,clamp,hex,normalizeStyle,rgba,topoStyle,mergeBasicStyle} from '../domain';
@@ -15,9 +15,14 @@ function ColorField({name,value,onChange}:{name:string;value:Rgba;onChange:(c:Rg
 function NumberField({name,value,min,max,step=.25,onChange}:{name:string;value:number;min:number;max:number;step?:number;onChange:(n:number)=>void}){return <label className="field">{name}<input type="number" min={min} max={max} step={step} value={value} onChange={e=>{if(e.target.value!==''&&Number.isFinite(Number(e.target.value)))onChange(clamp(Number(e.target.value),min,max));}}/></label>}
 export function StyleEditor(p:Props){
  const source=p.layer.style, [draft,setDraft]=useState<Style|null>(p.layer.override??source),[template,setTemplate]=useState(''),[name,setName]=useState(''),[message,setMessage]=useState('');
- useEffect(()=>{setDraft(p.layer.override??p.layer.style);setMessage('');setName('');setTemplate('');},[p.layer.id,p.layer.override,p.layer.style]);
+ // Parent update caused by our own Apply/Reset must not erase its feedback.
+ // External style refreshes/persistence still clear stale local notices.
+ const ownAction=useRef<{id:string;source:Style|null;override:Style|null}|null>(null);
+ useEffect(()=>{const own=ownAction.current;const preserve=own?.id===p.layer.id&&own.source===p.layer.style&&own.override===p.layer.override;ownAction.current=null;setDraft(p.layer.override??p.layer.style);if(!preserve)setMessage('');setName('');setTemplate('');},[p.layer.id,p.layer.override,p.layer.style]);
+ function commitOverride(s:Style|null,notice:string){ownAction.current=s===p.layer.override?null:{id:p.layer.id,source:p.layer.style,override:s};p.onApply(s);setMessage(notice);}
  if(!source||!draft)return <div className="inspector-section"><div className="section-title"><Palette size={17}/> Стиль растра</div><p className="muted small">Этот источник возвращает готовое растровое изображение. Цвета геометрии, контуры и генерализация недоступны; настройте прозрачность слоя в каталоге.</p></div>;
- const edit=(change:Partial<Style>)=>setDraft(old=>{if(!old)return old;const next={...old,...change};if(next.casing&&next.casing.width<next.width)next.casing={...next.casing,width:next.width};return next;});
+ const edit=(change:Partial<Style>)=>{setMessage('');setDraft(old=>{if(!old)return old;const next={...old,...change};if(next.casing&&next.casing.width<next.width)next.casing={...next.casing,width:next.width};return next;});};
+ const replaceDraft=(s:Style)=>{setMessage('');setDraft(s);};
  const label=draft.label;
  const fonts=availableFonts(p.labelFonts),chosenFont=label?normalizeFont(label):DEFAULT_FONT;
  const chosenKey=chosenFont?fontKey(chosenFont):'';
@@ -29,7 +34,7 @@ export function StyleEditor(p:Props){
  const geometry=(p.layer.geometry_type||'').toLowerCase(),known=!!geometry&&!/geometry|collection|mixed|unknown/.test(geometry);
  const point=!known||geometry.includes('point'),line=!known||geometry.includes('line'),polygon=!known||geometry.includes('polygon');
  function clean(s:Style){const n=normalizeStyle(s);if(!n||(p.pointAssetSupport&&s.point_asset&&!n.point_asset)||unsupportedFont||(s.building_aggregation&&!n.building_aggregation)||(s.point_declutter&&!n.point_declutter)||(s.generalization&&!n.generalization)||(p.labelSupport&&s.label&&!n.label)||(p.dashSupport&&s.dash&&!n.dash)||(p.casingSupport&&s.casing&&!n.casing)||(p.symbolSupport&&s.symbol&&!n.symbol)||(p.hatchSupport&&s.hatch&&!n.hatch)||(p.patternSupport&&s.pattern&&!n.pattern))return null;if(!p.labelSupport)delete n.label;if(!p.dashSupport)delete n.dash;if(!p.casingSupport)delete n.casing;if(!p.symbolSupport)delete n.symbol;if(!p.hatchSupport)delete n.hatch;if(!p.patternSupport)delete n.pattern;if(!p.pointAssetSupport)delete n.point_asset;return n;}
- function apply(){const s=clean(draft!);if(!s){setMessage(unsupportedFont?'Выбранный шрифт недоступен на сервере. Выберите доступное начертание.':'Проверьте значения стиля');return;}p.onApply(s);setMessage('Стиль применён к PNG-тайлам, серверная конфигурация не изменена.');}
+ function apply(){const s=clean(draft!);if(!s){setMessage(unsupportedFont?'Выбранный шрифт недоступен на сервере. Выберите доступное начертание.':'Проверьте значения стиля');return;}commitOverride(s,'Стиль применён к PNG-тайлам, серверная конфигурация не изменена.');}
  function saveTemplate(){const t=clean(draft!);if(!t||!name.trim()){setMessage('Введите имя шаблона и проверьте стиль');return;}const ok=p.onSaveTemplate({name:name.trim().slice(0,80),style:t});setMessage(ok?'Локальный шаблон сохранён':'Не удалось сохранить в браузере');if(ok)setName('');}
  return <div className="style-editor">
   <div className="section-title"><Palette size={17}/> Оформление геометрии {dirty&&<span className="tag pending">Черновик</span>}</div>
@@ -59,13 +64,13 @@ export function StyleEditor(p:Props){
     <p className="muted small">Укажите реально существующее поле источника. Надписи рисуются CPU после геометрии.</p></>}
    </>}
   </details>
-  <AiStylePanel prefix={p.patternPrefix} key={p.layer.id} layer={p.layer} draft={draft} onDraft={setDraft}/>
+  <AiStylePanel prefix={p.patternPrefix} key={p.layer.id} layer={p.layer} draft={draft} onDraft={replaceDraft}/>
   <div className="inspector-section template-box"><div className="section-title"><Save size={16}/> Шаблоны</div>
-   <button className="secondary wide" onClick={()=>setDraft(mergeBasicStyle(draft,topoStyle(p.layer)))}>Топографический (по мотивам)</button>
-   <label className="field">Сохранённые шаблоны<select aria-label="Сохранённые шаблоны" value={template} onChange={e=>{setTemplate(e.target.value);if(e.target.value!==''&&p.templates[Number(e.target.value)])setDraft(structuredClone(p.templates[Number(e.target.value)].style));}}><option value="">Выбрать</option>{p.templates.map((t,i)=><option key={i} value={i}>{t.name}</option>)}</select></label>
+   <button className="secondary wide" onClick={()=>replaceDraft(mergeBasicStyle(draft,topoStyle(p.layer)))}>Топографический (по мотивам)</button>
+   <label className="field">Сохранённые шаблоны<select aria-label="Сохранённые шаблоны" value={template} onChange={e=>{setTemplate(e.target.value);if(e.target.value!==''&&p.templates[Number(e.target.value)])replaceDraft(structuredClone(p.templates[Number(e.target.value)].style));}}><option value="">Выбрать</option>{p.templates.map((t,i)=><option key={i} value={i}>{t.name}</option>)}</select></label>
    <div className="field-action"><input aria-label="Имя шаблона" placeholder="Имя стиля" maxLength={80} value={name} onChange={e=>setName(e.target.value)}/><button className="secondary" onClick={saveTemplate} disabled={!name.trim()}>Сохранить</button></div>
   </div>
-  <div className="editor-actions"><button className="secondary" onClick={()=>{p.onApply(null);setDraft(source);setMessage('Восстановлен стиль сервера');}}><RotateCcw size={15}/> Сбросить</button><button className="primary" onClick={apply} disabled={!dirty}><Check size={16}/> Применить</button></div>
+  <div className="editor-actions"><button className="secondary" onClick={()=>{commitOverride(null,'Восстановлен стиль сервера');setDraft(source);}}><RotateCcw size={15}/> Сбросить</button><button className="primary" onClick={apply} disabled={!dirty}><Check size={16}/> Применить</button></div>
   {message&&<div className="notice" role="status">{message}</div>}
  </div>
 }
