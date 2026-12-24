@@ -39,8 +39,26 @@ The default GDAL neighborhood excludes edge/missing pixels. Source elevation
 values must fall in the terrestrial range -12000..10000 m. The color ramp is
 relative to the selected DEM and not an absolute inter-DEM legend.
 
-The response is a file download, **not an automatic layer registration**. To
-render downloaded lines/spot heights, place the GeoJSON under the configured
+The `/terrain/derive` response is a file download, **not an automatic layer registration**.
+For hillshade, `POST /terrain/preview` accepts the same bounded request and returns
+a transparent RGBA PNG with an `X-Map-Extent` JSON array
+`[minX,minY,maxX,maxY]` in EPSG:3857 (outer pixel edges, not pixel centers).
+The server calculates the shading in the registered local UTM CRS first and
+reprojects only the shade raster; flat areas and NoData are transparent,
+dark slopes add black shadow, light slopes add a subtle white highlight.
+Combined and Igor styles provide shadow only. This is shaded-relief visualization,
+not a ray-traced cast-shadow simulation or a 3D terrain mesh.
+Both routes share the same processing semaphore and time/cell limits.
+
+In the React studio choose **Рельеф → Отмывка рельефа → Показать рельеф на карте**.
+The map moves to the result; adjust its intensity, move back to the DEM extent
+or remove it. The temporary overlay survives switching inspector tabs, but
+not a page reload or switching projects. It does not enter WMS, XYZ, ZIP or the
+saved server project. Use the separate GeoTIFF download and registered layer
+workflow for persistent publication. `preview_tools` in the status response
+advertises availability, while `download_only` still describes the derive endpoint.
+
+To render downloaded lines/spot heights, place the GeoJSON under the configured
 data directory, register as a geojson layer and style labels with `field:ELEV`
 and `suffix:" м"`. For derived GeoTIFF use a registered GDAL raster source.
 No live map config is changed by a request.
@@ -52,7 +70,9 @@ children are killed and reaped, and stderr is discarded without buffering.
 Executables are fixed and invoked without shell, arguments
 are bounded typed values or server-resolved paths; scratch files are temporary.
 Run tests/terrain_smoke.py as documented in its header for real GDAL HTTP
-coverage. GDAL runtime required (already in Docker image).
+coverage. GDAL runtime required (already in Docker image). For an actual Monaco
+map browser regression, build the React frontend and Rust server, then run
+`python web/tests/terrain_preview_smoke.py` with Playwright/Chromium installed.
 
 References: [gdal_contour](https://gdal.org/en/stable/programs/gdal_contour.html),
 [gdaldem](https://gdal.org/en/stable/programs/gdaldem.html),

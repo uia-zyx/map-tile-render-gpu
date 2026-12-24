@@ -2,6 +2,8 @@ import {useEffect,useRef,useState,forwardRef,useImperativeHandle} from 'react';
 import OLMap from 'ol/Map';
 import View from 'ol/View';
 import XYZ from 'ol/source/XYZ';
+import ImageStatic from 'ol/source/ImageStatic';
+import ImageLayer from 'ol/layer/Image';
 import ImageTile from 'ol/ImageTile';
 import TileState from 'ol/TileState';
 import TileLayer from 'ol/layer/Tile';
@@ -15,15 +17,17 @@ import {DragBox,DragPan,defaults as interactions} from 'ol/interaction';
 import {always} from 'ol/events/condition';
 import {defaults as controls,ScaleLine} from 'ol/control';
 import {unByKey} from 'ol/Observable';
-import {Plus,Minus,Home,SquareDashed,LocateFixed,Layers3} from 'lucide-react';
+import {Plus,Minus,Home,SquareDashed,LocateFixed,Layers3,Mountain} from 'lucide-react';
 import type {Bounds,HomeView,Layer,Renderer} from '../types';
 import {clampBounds,HALF,tileUrl} from '../domain';
 import {compositeTileUrl,type SharedComposite} from '../sharedComposite';
+import type {TerrainPreview} from '../terrainPreviewDomain';
 type TileStats={loading:number;loaded:number;errors:number};
-export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void};
-type Props={shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
+export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void;fitTerrain:(extent:Bounds)=>void};
+type Props={terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
+ const reliefLayer=useRef<ImageLayer<ImageStatic>|null>(null);
  const sources=useRef(new Map<string,{layer:TileLayer<XYZ>;url:string;epoch:number;refresh:()=>void;off:()=>void}>());
  const counters=useRef<TileStats>({loading:0,loaded:0,errors:0}),raf=useRef(0),[stats,setStats]=useState(counters.current),[zoom,setZoom]=useState(props.home.zoom),[coords,setCoords]=useState([props.home.lon,props.home.lat]);
  const callbacks=useRef(props);callbacks.current=props;
@@ -94,17 +98,26 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
    entry.layer.setVisible(l.visible);entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(index);
   });
  },[props.layers,props.renderer,props.prefix,props.shared]);
+ useEffect(()=>{
+  const m=map.current,preview=props.terrainPreview;if(!m||!preview)return;
+  const url=URL.createObjectURL(preview.blob);
+  const source=new ImageStatic({url,imageExtent:preview.extent,projection:'EPSG:3857'});
+  const layer=new ImageLayer({source,zIndex:9000,opacity:callbacks.current.terrainOpacity??.85});
+  reliefLayer.current=layer;m.addLayer(layer);
+  return()=>{m.removeLayer(layer);layer.dispose();source.dispose();URL.revokeObjectURL(url);if(reliefLayer.current===layer)reliefLayer.current=null;};
+ },[props.terrainPreview]);
+ useEffect(()=>{reliefLayer.current?.setOpacity(props.terrainOpacity??.85);},[props.terrainOpacity]);
  useEffect(()=>{for(const entry of sources.current.values())if(entry.epoch!==props.refreshEpoch){entry.epoch=props.refreshEpoch;entry.refresh();}},[props.refreshEpoch]);
  useEffect(()=>{const v=map.current?.getView();if(!v)return;v.setCenter(fromLonLat([props.home.lon,props.home.lat]));v.setZoom(props.home.zoom);},[props.home]);
  useEffect(()=>{const s=region.current;if(!s)return;s.clear();if(props.bounds)s.addFeature(new Feature(fromExtent(props.bounds)));},[props.bounds]);
  useEffect(()=>{box.current?.setActive(props.selecting);map.current?.getInteractions().forEach(i=>{if(i instanceof DragPan)i.setActive(!props.selecting);});},[props.selecting]);
  const home=()=>{const v=map.current?.getView();if(v)v.animate({center:fromLonLat([props.home.lon,props.home.lat]),zoom:props.home.zoom,duration:180});};
- useImperativeHandle(ref,()=>({extent:()=>{const m=map.current;return m?clampBounds(m.getView().calculateExtent(m.getSize())):null;},currentView:()=>{const v=map.current?.getView(),center=v?.getCenter();if(!v||!center)return null;const [lon,lat]=toLonLat(center);return {lon,lat,zoom:Math.round(v.getZoom()??zoom)};},zoom:()=>Math.round(map.current?.getView().getZoom()??zoom),home,select:()=>callbacks.current.onSelecting(true)}));
+ useImperativeHandle(ref,()=>({extent:()=>{const m=map.current;return m?clampBounds(m.getView().calculateExtent(m.getSize())):null;},currentView:()=>{const v=map.current?.getView(),center=v?.getCenter();if(!v||!center)return null;const [lon,lat]=toLonLat(center);return {lon,lat,zoom:Math.round(v.getZoom()??zoom)};},zoom:()=>Math.round(map.current?.getView().getZoom()??zoom),home,select:()=>callbacks.current.onSelecting(true),fitTerrain:extent=>map.current?.getView().fit(extent,{size:map.current.getSize(),padding:[65,40,65,40],maxZoom:19,duration:250})}));
  const shiftZoom=(delta:number)=>{const v=map.current?.getView();if(v)v.animate({zoom:Math.min(22,Math.max(0,(v.getZoom()??zoom)+delta)),duration:150});};
- const noLayers=!props.layers.some(l=>l.visible&&l.opacity>0&&zoom>=l.min_zoom&&zoom<=l.max_zoom);
+ const noLayers=!(props.terrainPreview&&(props.terrainOpacity??.85)>0)&&!props.layers.some(l=>l.visible&&l.opacity>0&&zoom>=l.min_zoom&&zoom<=l.max_zoom);
  return <section className={'map-panel'+(props.paper?' paper':'')} aria-label="Интерактивная карта">
   <div id="map" ref={host} className={'map-canvas'+(props.selecting?' selecting':'')} tabIndex={0} aria-label="Карта EPSG:3857"/>
-  <div className="map-top"><div className="map-chip"><span className="status-dot"/><strong id="zoomLabel">z{zoom}</strong><span>EPSG:3857</span></div><div className="map-chip tile-chip" id="tileStatus" role="status">{stats.loading?'Загрузка · '+stats.loading:'PNG · '+stats.loaded+' получено'}{stats.errors>0&&<span className="danger-text"> · ошибок {stats.errors}</span>}</div></div>
+  <div className="map-top"><div className="map-chip"><span className="status-dot"/><strong id="zoomLabel">z{zoom}</strong><span>EPSG:3857</span></div><div className="map-chip tile-chip" id="tileStatus" role="status">{stats.loading?'Загрузка · '+stats.loading:'PNG · '+stats.loaded+' получено'}{stats.errors>0&&<span className="danger-text"> · ошибок {stats.errors}</span>}</div>{props.terrainPreview&&<div className="map-chip" aria-label="Наложение рельефа"><Mountain size={14}/> Отмывка рельефа</div>}</div>
   <div className="map-controls">
    <div className="tool-stack"><button title="Приблизить" aria-label="Приблизить" onClick={()=>shiftZoom(1)}><Plus/></button><button title="Отдалить" aria-label="Отдалить" onClick={()=>shiftZoom(-1)}><Minus/></button></div>
    <div className="tool-stack"><button title="Исходный вид" aria-label="Исходный вид" onClick={home}><Home/></button><button title="Выбрать прямоугольник" id="regionTool" aria-label="Выбрать область" aria-pressed={props.selecting} onClick={()=>props.onSelecting(!props.selecting)}><SquareDashed/></button></div>

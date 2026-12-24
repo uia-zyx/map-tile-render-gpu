@@ -7,11 +7,13 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use map_tile_render_gpu::hillshade::HillshadeSettings;
+use image::{DynamicImage, ImageFormat, Rgba};
+use map_tile_render_gpu::hillshade::{HillshadeMode, HillshadeSettings};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
+    io::Cursor,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -129,6 +131,10 @@ fn router_with(list: Vec<Dem>) -> Router {
             "/terrain/derive",
             post(derive).layer(DefaultBodyLimit::max(4096)),
         )
+        .route(
+            "/terrain/preview",
+            post(preview).layer(DefaultBodyLimit::max(4096)),
+        )
         .with_state(state)
 }
 async fn status(State(s): State<Arc<Terrain>>) -> Json<Value> {
@@ -141,7 +147,8 @@ async fn status(State(s): State<Arc<Terrain>>) -> Json<Value> {
     Json(
         json!({"enabled": !sources.is_empty(), "sources": sources, "max_cells":MAX_CELLS,
         "max_bytes": MAX_BYTES, "max_seconds": TIME_LIMIT.as_secs(), "download_only":true,
-        "tools":["contours","spots","hillshade","slope","aspect","color_relief","tri"]}),
+        "tools":["contours","spots","hillshade","slope","aspect","color_relief","tri"],
+        "preview_tools":["hillshade"]}),
     )
 }
 #[derive(Clone, Copy, Deserialize, Debug, PartialEq, Eq)]
@@ -224,7 +231,16 @@ impl Request {
     }
 }
 async fn derive(State(s): State<Arc<Terrain>>, Json(r): Json<Request>) -> Result<Response> {
+    render(s, r, false).await
+}
+async fn preview(State(s): State<Arc<Terrain>>, Json(r): Json<Request>) -> Result<Response> {
+    render(s, r, true).await
+}
+async fn render(s: Arc<Terrain>, r: Request, preview: bool) -> Result<Response> {
     r.validate()?;
+    if preview && r.tool != Tool::Hillshade {
+        return Err(bad("map preview currently supports hillshade only"));
+    }
     let dem = s
         .sources
         .get(&r.dem_id)
@@ -236,9 +252,22 @@ async fn derive(State(s): State<Arc<Terrain>>, Json(r): Json<Request>) -> Result
         .map_err(|_| TerrainError(StatusCode::TOO_MANY_REQUESTS, "terrain processor busy"))?;
     let tool = r.tool;
     let id = dem.id.clone();
-    let data = tokio::time::timeout(TIME_LIMIT, process(&dem, r))
+    let data = tokio::time::timeout(TIME_LIMIT, process(&dem, r, preview))
         .await
         .map_err(|_| TerrainError(StatusCode::GATEWAY_TIMEOUT, "terrain processing timed out"))??;
+    if let Some(extent) = data.extent {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/png")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(
+                "x-map-extent",
+                serde_json::to_string(&extent).map_err(|_| failed())?,
+            )
+            .header(header::CONTENT_LENGTH, data.bytes.len())
+            .body(Body::from(data.bytes))
+            .map_err(|_| failed());
+    }
     let (ext, mime) = if tool.vector() {
         ("geojson", "application/geo+json")
     } else {
@@ -252,8 +281,8 @@ async fn derive(State(s): State<Arc<Terrain>>, Json(r): Json<Request>) -> Result
             format!("attachment; filename=\"{}-{}.{}\"", id, tool.name(), ext),
         )
         .header(header::CACHE_CONTROL, "no-store")
-        .header(header::CONTENT_LENGTH, data.len())
-        .body(Body::from(data))
+        .header(header::CONTENT_LENGTH, data.bytes.len())
+        .body(Body::from(data.bytes))
         .map_err(|_| failed())?)
 }
 async fn command(program: &'static str, args: &[String]) -> Result<Vec<u8>> {
@@ -633,7 +662,12 @@ async fn reproject_vector(from: &Path, to: &Path, epsg: u32) -> Result<()> {
     .await?;
     Ok(())
 }
-async fn process(dem: &Dem, r: Request) -> Result<Vec<u8>> {
+struct TerrainOutput {
+    bytes: Vec<u8>,
+    extent: Option<[f64; 4]>,
+}
+
+async fn process(dem: &Dem, r: Request, preview: bool) -> Result<TerrainOutput> {
     let source = string_path(&dem.path)?;
     let meta = info(&dem.path).await?;
     let (w, h) = validate_source(&meta, dem.target_epsg)?;
@@ -740,6 +774,7 @@ async fn process(dem: &Dem, r: Request) -> Result<Vec<u8>> {
         if r.tool == Tool::Hillshade {
             args.extend(
                 r.hillshade
+                    .clone()
                     .unwrap_or_else(HillshadeSettings::derive_default)
                     .flags()
                     .map_err(|_| bad("invalid hillshade mode, angles, scale or z factor"))?,
@@ -752,12 +787,153 @@ async fn process(dem: &Dem, r: Request) -> Result<Vec<u8>> {
     if tokio::fs::metadata(&out).await.map_err(|_| failed())?.len() > MAX_BYTES {
         return Err(bad("output exceeds 32 MiB; use smaller DEM"));
     }
-    tokio::fs::read(out).await.map_err(|_| failed())
+    if preview {
+        let settings = r
+            .hillshade
+            .unwrap_or_else(HillshadeSettings::derive_default);
+        return shaded_preview(&out, dir.path(), w, h, &settings).await;
+    }
+    Ok(TerrainOutput {
+        bytes: tokio::fs::read(out).await.map_err(|_| failed())?,
+        extent: None,
+    })
+}
+
+// A flat surface is neutral. Shadows darken the map, while highlights retain
+// its color (instead of drawing an opaque gray rectangle over it).
+fn shade_pixel(gray: u8, mask: u8, neutral: f64) -> Rgba<u8> {
+    if mask == 0 || gray == 0 {
+        return Rgba([0, 0, 0, 0]);
+    }
+    let difference = gray as f64 - neutral;
+    if difference.abs() <= 1.0 {
+        return Rgba([0, 0, 0, 0]);
+    }
+    if difference < 0.0 {
+        let alpha = (-difference / neutral.max(1.0) * 190.0 * mask as f64 / 255.0).round() as u8;
+        Rgba([0, 0, 0, alpha])
+    } else {
+        let alpha =
+            (difference / (255.0 - neutral).max(1.0) * 105.0 * mask as f64 / 255.0).round() as u8;
+        Rgba([255, 255, 255, alpha])
+    }
+}
+fn neutral_shade(settings: &HillshadeSettings) -> f64 {
+    match settings.mode {
+        HillshadeMode::Combined | HillshadeMode::Igor => 255.0,
+        _ => (1.0 + 254.0 * settings.altitude.unwrap_or(45.0).to_radians().sin()).round(),
+    }
+}
+async fn shaded_preview(
+    shade: &Path,
+    root: &Path,
+    w: usize,
+    h: usize,
+    settings: &HillshadeSettings,
+) -> Result<TerrainOutput> {
+    let mercator = root.join("preview-3857.tif");
+    let png = root.join("preview-gray.png");
+    // Illumination is computed on the metric DEM first; only the byte
+    // hillshade is reprojected. Keep the existing cell/timeout budget.
+    command(
+        "gdalwarp",
+        &[
+            "-q".into(),
+            "-of".into(),
+            "GTiff".into(),
+            "-t_srs".into(),
+            "EPSG:3857".into(),
+            "-ts".into(),
+            w.to_string(),
+            h.to_string(),
+            "-r".into(),
+            "bilinear".into(),
+            "-dstalpha".into(),
+            "-dstnodata".into(),
+            "0".into(),
+            "-ot".into(),
+            "Byte".into(),
+            string_path(shade)?,
+            string_path(&mercator)?,
+        ],
+    )
+    .await?;
+    let meta = info(&mercator).await?;
+    if dimensions(&meta)? != (w, h) {
+        return Err(failed());
+    }
+    let t: [f64; 6] = serde_json::from_value(meta["geoTransform"].clone()).map_err(|_| failed())?;
+    let extent = [t[0], t[3] + t[5] * h as f64, t[0] + t[1] * w as f64, t[3]];
+    if t[1] <= 0.0
+        || t[5] >= 0.0
+        || t[2] != 0.0
+        || t[4] != 0.0
+        || extent
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > 20_037_508.343)
+        || extent[0] >= extent[2]
+        || extent[1] >= extent[3]
+    {
+        return Err(bad("hillshade preview is outside Web Mercator bounds"));
+    }
+    command(
+        "gdal_translate",
+        &[
+            "-q".into(),
+            "-of".into(),
+            "PNG".into(),
+            string_path(&mercator)?,
+            string_path(&png)?,
+        ],
+    )
+    .await?;
+    if tokio::fs::metadata(&png).await.map_err(|_| failed())?.len() > MAX_BYTES {
+        return Err(bad("preview exceeds 32 MiB"));
+    }
+    let raw = tokio::fs::read(png).await.map_err(|_| failed())?;
+    let mut image = image::load_from_memory_with_format(&raw, ImageFormat::Png)
+        .map_err(|_| failed())?
+        .to_rgba8();
+    if image.dimensions() != (w as u32, h as u32) {
+        return Err(failed());
+    }
+    let neutral = neutral_shade(settings);
+    for p in image.pixels_mut() {
+        *p = shade_pixel(p[0], p[3], neutral);
+    }
+    let mut bytes = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image)
+        .write_to(&mut bytes, ImageFormat::Png)
+        .map_err(|_| failed())?;
+    let bytes = bytes.into_inner();
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(bad("preview exceeds 32 MiB"));
+    }
+    Ok(TerrainOutput {
+        bytes,
+        extent: Some(extent),
+    })
 }
 
 #[cfg(all(test, unix))]
 mod subprocess_tests {
     use super::*;
+
+    #[test]
+    fn transparent_shade_preserves_flat_area_and_distinguishes_light_and_shadow() {
+        let neutral = neutral_shade(&HillshadeSettings::derive_default());
+        assert_eq!(neutral, 181.0);
+        assert_eq!(shade_pixel(181, 255, neutral).0, [0, 0, 0, 0]);
+        assert_eq!(shade_pixel(0, 255, neutral).0, [0, 0, 0, 0]);
+        assert_eq!(shade_pixel(250, 0, neutral).0, [0, 0, 0, 0]);
+        assert_eq!(shade_pixel(1, 255, neutral).0[0], 0);
+        assert!(shade_pixel(60, 128, neutral).0[3] < shade_pixel(60, 255, neutral).0[3]);
+        assert_eq!(shade_pixel(255, 255, neutral).0, [255, 255, 255, 105]);
+        let mut combined = HillshadeSettings::derive_default();
+        combined.mode = HillshadeMode::Combined;
+        assert_eq!(neutral_shade(&combined), 255.0);
+        assert_eq!(shade_pixel(255, 255, neutral_shade(&combined)).0[3], 0);
+    }
 
     #[tokio::test]
     async fn overflowing_stdout_is_rejected_without_waiting_for_eof() {

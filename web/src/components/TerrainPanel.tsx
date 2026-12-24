@@ -1,13 +1,14 @@
 import {useEffect,useRef,useState} from 'react';
-import {Download,Mountain,RefreshCw} from 'lucide-react';
+import {Download,MapPin,Mountain,RefreshCw,X} from 'lucide-react';
 import {optionalJson} from '../api';
 import {HillshadeOptions} from './HillshadeOptions';
 import {defaultHillshadeSettings,validHillshadeSettings} from '../hillshadeDomain';
 import {download} from '../domain';
+import {parsePreviewExtent,type TerrainPreview} from '../terrainPreviewDomain';
 
 type Tool='contours'|'spots'|'hillshade'|'slope'|'aspect'|'color_relief'|'tri';
 type Source={id:string;title:string;target_epsg:number};
-type TerrainStatus={enabled:boolean;sources:Source[];max_cells:number;max_bytes:number;max_seconds:number;download_only:boolean;tools:Tool[]};
+type TerrainStatus={enabled:boolean;sources:Source[];max_cells:number;max_bytes:number;max_seconds:number;download_only:boolean;tools:Tool[];preview_tools?:Tool[]};
 const tools:Record<Tool,{label:string;description:string;vector?:boolean}>={
  contours:{label:'Горизонтали',description:'Изолинии по значениям ЦМР, в метрах. Поле ELEV для подписи; координаты GeoJSON в WGS 84.',vector:true},
  spots:{label:'Вершины и впадины',description:'Локальные экстремумы ЦМР: сравнение окрестности, минимальный перепад и расстояние. ELEV — приблизительная высота поверхности, не геодезическая отметка.',vector:true},
@@ -18,7 +19,8 @@ const tools:Record<Tool,{label:string;description:string;vector?:boolean}>={
  tri:{label:'Расчленённость рельефа (TRI)',description:'Индекс различий высот в окрестности, в метрах.'}
 };
 const within=(n:number,min:number,max:number)=>Number.isFinite(n)&&n>=min&&n<=max;
-export function TerrainPanel(){
+type Props={preview:TerrainPreview|null;opacity:number;onPreview:(value:TerrainPreview)=>void;onOpacity:(value:number)=>void;onClear:()=>void;onFit:()=>void};
+export function TerrainPanel({preview,opacity,onPreview,onOpacity,onClear,onFit}:Props){
  const [info,setInfo]=useState<TerrainStatus|null>(null),[loading,setLoading]=useState(true),[error,setError]=useState(''),[dem,setDem]=useState(''),[tool,setTool]=useState<Tool>('contours'),[interval,setInterval]=useState(10),[offset,setOffset]=useState(0),[neighborhood,setNeighborhood]=useState(2),[prominence,setProminence]=useState(2),[spacing,setSpacing]=useState(5),[busy,setBusy]=useState(false),[message,setMessage]=useState('');
  const [shade,setShade]=useState(()=>defaultHillshadeSettings(true));
  const request=useRef<AbortController|null>(null);
@@ -35,17 +37,20 @@ export function TerrainPanel(){
   (tool!=='hillshade'||validHillshadeSettings(shade))&&
   (tool!=='contours'||within(interval,1,1000)&&within(offset,-1000,1000))&&
   (tool!=='spots'||within(neighborhood,1,5)&&Number.isInteger(neighborhood)&&within(prominence,.1,1000)&&within(spacing,1,100)&&Number.isInteger(spacing));
- async function derive(){
+ async function derive(showOnMap=false){
   if(!valid||busy)return;request.current?.abort();const ctrl=new AbortController();request.current=ctrl;setBusy(true);setMessage('Сервер рассчитывает данные по ЦМР…');setError('');
   const payload={dem_id:dem,tool,...(tool==='contours'?{interval_m:interval,offset_m:offset}:tool==='spots'?{neighborhood,prominence_m:prominence,spacing_cells:spacing}:tool==='hillshade'?{hillshade:shade}:{})};
   try{
-   const r=await fetch('/terrain/derive',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:ctrl.signal});
+   const r=await fetch(showOnMap?'/terrain/preview':'/terrain/derive',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:ctrl.signal});
    if(!r.ok){const detail=await r.json().catch(()=>null);throw Error('HTTP '+r.status+(detail?.error?' · '+String(detail.error).slice(0,200):''));}
    const mime=r.headers.get('content-type')||'';
-   if(!(vector?mime.includes('application/geo+json'):mime.includes('image/tiff')))throw Error('Неверный формат ответа');
+   if(!(showOnMap?mime.includes('image/png'):vector?mime.includes('application/geo+json'):mime.includes('image/tiff')))throw Error('Неверный формат ответа');
    const data=await r.blob();if(!data.size||data.size>info!.max_bytes)throw Error('Размер файла вне лимита');
    if(ctrl.signal.aborted)return;
-   download(data,dem+'-'+tool+(vector?'.geojson':'.tif'));setMessage('Файл рассчитан и передан на скачивание. Добавьте его к серверному проекту как источник, чтобы увидеть на карте.');
+   if(showOnMap){
+    const extent=parsePreviewExtent(r.headers.get('x-map-extent'));if(!extent)throw Error('Некорректная геопривязка результата');
+    onPreview({blob:data,extent,title:info!.sources.find(s=>s.id===dem)?.title??dem});setMessage('Отмывка отображена на карте. Настройки проекта не изменены.');
+   }else{download(data,dem+'-'+tool+(vector?'.geojson':'.tif'));setMessage('Файл рассчитан и передан на скачивание. Для публикации зарегистрируйте его как источник проекта.');}
   }catch(e){if(!ctrl.signal.aborted){setMessage('');setError('Ошибка расчёта: '+(e instanceof Error?e.message:'неизвестно'));}}finally{if(!ctrl.signal.aborted)setBusy(false);}
  }
  return <div className="export-pane">
@@ -59,9 +64,15 @@ export function TerrainPanel(){
    {tool==='spots'&&<><label className="field">Радиус окрестности, ячеек<input type="number" min={1} max={5} value={neighborhood} disabled={busy} onChange={e=>setNeighborhood(e.target.valueAsNumber)}/></label><label className="field">Минимальный локальный перепад, м<input type="number" min={.1} max={1000} step="any" value={prominence} disabled={busy} onChange={e=>setProminence(e.target.valueAsNumber)}/></label><label className="field">Расстояние между отметками, ячеек<input type="number" min={1} max={100} value={spacing} disabled={busy} onChange={e=>setSpacing(e.target.valueAsNumber)}/></label><p className="small muted">У края и рядом с NoData отметки пропускаются. Это локальный перепад, а не абсолютная топографическая высота вершины.</p></>}
    {tool==='hillshade'&&<HillshadeOptions value={shade} onChange={setShade} disabled={busy} derived/>}
    <div className="export-estimate"><span className="eyebrow">{vector?'Векторный результат':'Геопривязанный растр'}</span><strong>{vector?'GeoJSON':'GeoTIFF'}</strong><span>Вся выбранная ЦМР · до {info.max_cells.toLocaleString('ru-RU')} ячеек · {Math.round(info.max_bytes/1048576)} МБ · {info.max_seconds} с</span></div>
-   <button className="primary wide" disabled={!valid||busy} onClick={derive}><Download size={16}/>{busy?'Расчёт…':'Рассчитать и скачать'}</button>
+   {tool==='hillshade'&&info.preview_tools?.includes('hillshade')&&<button className="primary wide" disabled={!valid||busy} onClick={()=>void derive(true)}><Mountain size={16}/>{busy?'Расчёт…':preview?'Обновить отмывку на карте':'Показать рельеф на карте'}</button>}
+   <button className={tool==='hillshade'&&info.preview_tools?.includes('hillshade')?'secondary wide':'primary wide'} disabled={!valid||busy} onClick={()=>void derive()}><Download size={16}/>{busy?'Расчёт…':'Рассчитать и скачать'}</button>
    <p className="small muted">Файл не меняет слои автоматически. Для публикации нужно зарегистрировать результат на сервере (вектор GeoJSON — поле подписи ELEV; растровый GeoTIFF — GDAL-источник).</p>
   </>}
+  {preview&&<div className="inspector-section"><div className="section-title"><Mountain size={16}/> Отмывка на карте</div><p className="small muted">{preview.title} · временное наложение</p>
+   <label className="field">Интенсивность рельефа <input type="range" min={0} max={1} step={.05} value={opacity} onChange={e=>onOpacity(e.target.valueAsNumber)}/><output>{Math.round(opacity*100)}%</output></label>
+   <button className="secondary wide" onClick={onFit}><MapPin size={15}/> Перейти к области ЦМР</button>
+   <button className="secondary wide" onClick={()=>{onClear();setMessage('');}}><X size={15}/> Убрать отмывку с карты</button>
+  </div>}
   <button className="secondary wide" disabled={loading||busy} onClick={()=>void refresh()}><RefreshCw size={15}/> Обновить источники</button>
   {error&&<div className="notice" role="alert">{error}</div>}{message&&<div className="notice" role="status">{message}</div>}
  </div>
