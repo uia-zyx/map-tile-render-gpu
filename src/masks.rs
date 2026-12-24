@@ -116,31 +116,7 @@ async fn source_samples(
     let local = layer.scene.clone();
     let dynamic = if local.is_none() {
         let bbox = tile.lonlat_bounds(src.padding(tile.z));
-        let dsn = layer
-            .dsn
-            .as_ref()
-            .ok_or_else(|| bad("mask vector source unavailable"))?;
-        let data = if let Some(binding) = &layer.catalog_leaf {
-            sources::postgis_geojson_filtered(dsn, &binding.table, bbox, binding.filter.as_ref())
-                .await
-        } else {
-            sources::postgis_geojson(
-                dsn,
-                layer
-                    .cfg
-                    .table
-                    .as_deref()
-                    .ok_or_else(|| bad("missing mask table"))?,
-                layer
-                    .cfg
-                    .geometry_column
-                    .as_deref()
-                    .ok_or_else(|| bad("missing mask geometry column"))?,
-                bbox,
-            )
-            .await
-        }
-        .map_err(fail)?;
+        let data = source_cache::fetch(app, idx, bbox, None, src.filter.as_ref()).await?;
         Some(data)
     } else {
         None

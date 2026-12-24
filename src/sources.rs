@@ -289,12 +289,35 @@ FROM stats
 /// Fetch a bounded WGS84 tile from a configured PostGIS table. Uses no arbitrary SQL,
 /// a read-only transaction and timeout. NoTls is intended only for a trusted private
 /// network (e.g. a local Docker Compose database), not public/remote connections.
+pub struct PostgisTileData {
+    pub geojson: GeoJson,
+    pub bytes: Vec<u8>,
+}
+
+pub fn parse_postgis_tile(bytes: &[u8]) -> Result<GeoJson> {
+    ensure!(
+        bytes.len() <= MAX_TILE_BYTES,
+        "PostGIS tile exceeds byte budget; zoom in"
+    );
+    parse_geojson(bytes, MAX_TILE_FEATURES as usize)
+}
+
 pub async fn postgis_geojson(
     dsn: &str,
     table: &str,
     geometry_column: &str,
     bbox: [f64; 4],
 ) -> Result<GeoJson> {
+    Ok(postgis_geojson_data(dsn, table, geometry_column, bbox)
+        .await?
+        .geojson)
+}
+pub async fn postgis_geojson_data(
+    dsn: &str,
+    table: &str,
+    geometry_column: &str,
+    bbox: [f64; 4],
+) -> Result<PostgisTileData> {
     postgis_geojson_impl(dsn, table, geometry_column, bbox, None, None).await
 }
 
@@ -307,16 +330,11 @@ pub async fn postgis_geojson_filtered(
     bbox: [f64; 4],
     filter: Option<&FilterExpr>,
 ) -> Result<GeoJson> {
-    let relation = format!("{}.{}", table.schema, table.table);
-    postgis_geojson_impl(
-        dsn,
-        &relation,
-        &table.geometry_column,
-        bbox,
-        Some((table, filter)),
-        None,
+    Ok(
+        postgis_geojson_filtered_zoom_data(dsn, table, bbox, filter, None)
+            .await?
+            .geojson,
     )
-    .await
 }
 /// Catalog render query with scale selection pushed into SQL when the source
 /// explicitly provides a textual category column. Other fields still use
@@ -328,6 +346,19 @@ pub async fn postgis_geojson_filtered_zoom(
     filter: Option<&FilterExpr>,
     zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
 ) -> Result<GeoJson> {
+    Ok(
+        postgis_geojson_filtered_zoom_data(dsn, table, bbox, filter, zoom)
+            .await?
+            .geojson,
+    )
+}
+pub async fn postgis_geojson_filtered_zoom_data(
+    dsn: &str,
+    table: &TableRef,
+    bbox: [f64; 4],
+    filter: Option<&FilterExpr>,
+    zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
+) -> Result<PostgisTileData> {
     let relation = format!("{}.{}", table.schema, table.table);
     postgis_geojson_impl(
         dsn,
@@ -346,7 +377,7 @@ async fn postgis_geojson_impl(
     bbox: [f64; 4],
     catalog_filter: Option<(&TableRef, Option<&FilterExpr>)>,
     zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
-) -> Result<GeoJson> {
+) -> Result<PostgisTileData> {
     validate_bbox(bbox, true)?;
     if let Some((_, Some(filter))) = catalog_filter {
         filter.validate()?;
@@ -402,9 +433,9 @@ async fn postgis_geojson_impl(
         ensure!(n <= MAX_TILE_FEATURES && total <= size_limit, "PostGIS tile exceeds feature/byte budget; zoom in");
         let collection: String = row.try_get(2).map_err(|_| anyhow!("PostGIS invalid GeoJSON response"))?;
         ensure!(collection.len() <= MAX_TILE_BYTES, "PostGIS tile exceeds byte budget; zoom in");
-        let result = parse_geojson(collection.as_bytes(), MAX_TILE_FEATURES as usize)?;
+        let result = parse_postgis_tile(collection.as_bytes())?;
         tx.commit().await.map_err(|_| anyhow!("PostGIS transaction completion failed"))?;
-        Ok::<GeoJson, anyhow::Error>(result)
+        Ok::<PostgisTileData, anyhow::Error>(PostgisTileData { geojson: result, bytes: collection.into_bytes() })
     }).await;
     drop(client);
     task.abort();

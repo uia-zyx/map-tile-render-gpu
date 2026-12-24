@@ -5,6 +5,7 @@
 use lru::LruCache;
 use map_tile_render_gpu::tile::Tile;
 use std::{
+    hash::Hash,
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -54,19 +55,31 @@ impl CacheBudget {
     }
 }
 
-pub(super) struct TilePngCache {
-    entries: LruCache<Key, (Instant, Arc<Vec<u8>>)>,
+pub(super) type TilePngCache = ByteCache<Key>;
+
+pub(super) struct ByteCache<K: Eq + Hash> {
+    entries: LruCache<K, (Instant, Arc<Vec<u8>>)>,
     bytes: usize,
     max_bytes: usize,
     global: Arc<CacheBudget>,
+    ttl: Duration,
 }
-impl TilePngCache {
+impl<K: Eq + Hash> ByteCache<K> {
     pub(super) fn new(entries: usize, max_bytes: usize, global: Arc<CacheBudget>) -> Self {
+        Self::with_ttl(entries, max_bytes, global, TTL)
+    }
+    pub(super) fn with_ttl(
+        entries: usize,
+        max_bytes: usize,
+        global: Arc<CacheBudget>,
+        ttl: Duration,
+    ) -> Self {
         Self {
             entries: LruCache::new(NonZeroUsize::new(entries).expect("positive cache slots")),
             bytes: 0,
             max_bytes,
             global,
+            ttl,
         }
     }
     fn remove_bytes(&mut self, n: usize) {
@@ -81,16 +94,19 @@ impl TilePngCache {
             false
         }
     }
-    pub(super) fn get_fresh(&mut self, key: &Key) -> Option<Arc<Vec<u8>>> {
+    pub(super) fn get_fresh(&mut self, key: &K) -> Option<Arc<Vec<u8>>> {
         let (at, data) = self.entries.get(key)?;
-        if at.elapsed() < TTL {
+        if at.elapsed() < self.ttl {
             return Some(data.clone());
         }
         let (_, expired) = self.entries.pop(key).expect("entry exists");
         self.remove_bytes(expired.capacity());
         None
     }
-    pub(super) fn put(&mut self, key: Key, data: Arc<Vec<u8>>) {
+    pub(super) fn put(&mut self, key: K, data: Arc<Vec<u8>>) {
+        if self.ttl.is_zero() {
+            return;
+        }
         if let Some((_, old)) = self.entries.pop(&key) {
             self.remove_bytes(old.capacity());
         }
@@ -115,7 +131,7 @@ impl TilePngCache {
         debug_assert!(evicted.is_none());
     }
 }
-impl Drop for TilePngCache {
+impl<K: Eq + Hash> Drop for ByteCache<K> {
     fn drop(&mut self) {
         self.global.release(self.bytes);
     }
@@ -129,6 +145,21 @@ mod tests {
     }
     fn data(n: usize) -> Arc<Vec<u8>> {
         Arc::new(vec![1; n])
+    }
+
+    #[test]
+    fn generic_source_bytes_ttl_and_disabled_cache_are_bounded() {
+        let global = CacheBudget::new(128);
+        let mut disabled = ByteCache::<usize>::with_ttl(2, 64, global.clone(), Duration::ZERO);
+        disabled.put(1, data(32));
+        assert!(disabled.get_fresh(&1).is_none());
+        assert_eq!(global.used.load(Ordering::Relaxed), 0);
+        let mut short =
+            ByteCache::<usize>::with_ttl(2, 64, global.clone(), Duration::from_millis(5));
+        short.put(1, data(32));
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(short.get_fresh(&1).is_none());
+        assert_eq!(global.used.load(Ordering::Relaxed), 0);
     }
 
     #[test]

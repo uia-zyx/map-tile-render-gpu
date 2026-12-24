@@ -129,32 +129,14 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style) -> Api
             .query_padding_for_zoom(tile.z)
             .max(SHARED_QUERY_PADDING),
     );
-    let dsn = l.dsn.as_ref().ok_or_else(|| bad("missing vector source"))?;
-    let j = if let Some(binding) = &l.catalog_leaf {
-        sources::postgis_geojson_filtered_zoom(
-            dsn,
-            &binding.table,
-            bbox,
-            binding.filter.as_ref(),
-            style.feature_zoom.as_ref().map(|r| (r, tile.z)),
-        )
-        .await
-    } else {
-        sources::postgis_geojson(
-            dsn,
-            l.cfg
-                .table
-                .as_ref()
-                .ok_or_else(|| bad("missing vector table"))?,
-            l.cfg
-                .geometry_column
-                .as_ref()
-                .ok_or_else(|| bad("missing vector geometry column"))?,
-            bbox,
-        )
-        .await
-    }
-    .map_err(fail)?;
+    let j = source_cache::fetch(
+        s,
+        idx,
+        bbox,
+        style.feature_zoom.as_ref().map(|r| (r, tile.z)),
+        None,
+    )
+    .await?;
     tokio::task::spawn_blocking(move || {
         let _permit = source_permit;
         Ok(Arc::new(Scene::new(j)?))

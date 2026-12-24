@@ -10,6 +10,7 @@ mod live_projects;
 mod masks;
 mod pdf_reference;
 mod request_guard;
+mod source_cache;
 mod terrain;
 mod tile_cache;
 mod web;
@@ -141,6 +142,9 @@ struct App {
     patterns: PatternStore,
     export_permits: Arc<Semaphore>,
     cache: Mutex<TilePngCache>,
+    source_cache: source_cache::SourceCache,
+    source_cache_budget: Arc<CacheBudget>,
+    source_groups: Vec<usize>,
 }
 type Shared = Arc<App>;
 type ApiResult<T> = std::result::Result<T, ApiError>;
@@ -347,7 +351,16 @@ impl App {
             bail!("catalog tree references unknown layer id");
         }
         masks::validate_layers(&layers, &ids)?;
+        let source_groups = source_cache::source_groups(&layers);
+        let source_cache_budget = CacheBudget::new(source_cache::ALL_SOURCE_BYTES);
+        let source_cache = source_cache::SourceCache::new(
+            source_cache::configured_ttl()?,
+            source_cache_budget.clone(),
+        );
         Ok(Self {
+            source_cache,
+            source_cache_budget,
+            source_groups,
             project_slug: None,
             view: conf.view,
             attribution: conf.attribution,
@@ -463,26 +476,14 @@ impl App {
                     let local = prepared_scene.or_else(|| l.scene.clone());
                     let dynamic = if local.is_none() {
                         let bbox = tile.lonlat_bounds(s.query_padding_for_zoom(tile.z));
-                        let dsn = l.dsn.as_ref().unwrap();
-                        let j = if let Some(binding) = &l.catalog_leaf {
-                            sources::postgis_geojson_filtered_zoom(
-                                dsn,
-                                &binding.table,
-                                bbox,
-                                binding.filter.as_ref(),
-                                s.feature_zoom.as_ref().map(|r| (r, tile.z)),
-                            )
-                            .await
-                        } else {
-                            sources::postgis_geojson(
-                                dsn,
-                                l.cfg.table.as_ref().unwrap(),
-                                l.cfg.geometry_column.as_ref().unwrap(),
-                                bbox,
-                            )
-                            .await
-                        }
-                        .map_err(fail)?;
+                        let j = source_cache::fetch(
+                            self,
+                            id,
+                            bbox,
+                            s.feature_zoom.as_ref().map(|r| (r, tile.z)),
+                            None,
+                        )
+                        .await?;
                         Some(j)
                     } else {
                         None
@@ -615,7 +616,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"layer_blend":true,"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"layer_blend":true,"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn label_font_catalog() -> Json<Vec<labels::FontCatalogEntry>> {

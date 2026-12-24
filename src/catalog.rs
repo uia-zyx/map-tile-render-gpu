@@ -45,7 +45,7 @@ pub struct SourceConfig {
     pub dsn_env: String,
     pub tables: Vec<TableRef>,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableRef {
     pub id: String,
@@ -76,7 +76,7 @@ pub enum TreeNode {
         filter: Option<FilterExpr>,
     },
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FilterExpr {
     And { children: Vec<FilterExpr> },

@@ -390,7 +390,14 @@ fn build(
         .or(base.view);
     // Shared device and global admission budgets are intentional. Each snapshot
     // has its OWN private LRU: equal layer identifiers cannot leak tile bytes.
+    let source_groups = source_cache::source_groups(&layers);
     Ok(Arc::new(App {
+        source_cache: source_cache::SourceCache::new(
+            base.source_cache.ttl(),
+            base.source_cache_budget.clone(),
+        ),
+        source_cache_budget: base.source_cache_budget.clone(),
+        source_groups,
         project_slug: Some(k.to_owned()),
         view,
         attribution: base.attribution.clone(),
@@ -721,7 +728,9 @@ async fn scoped_ai_chat(
     ai_chat::chat(State(s.get(&k).await?), headers, Json(req)).await
 }
 async fn scoped_ai_project(
-    State(s): State<Service>, AxPath(k): AxPath<String>, headers: axum::http::HeaderMap,
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<super::ai_project::Request>,
 ) -> ApiResult<Json<Value>> {
     super::ai_project::generate(State(s.get(&k).await?), headers, Json(req)).await
@@ -848,7 +857,10 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
             "/api/projects/{slug}/ai/chat",
             post(scoped_ai_chat).layer(DefaultBodyLimit::max(ai_chat::chat_body_limit())),
         )
-        .route("/api/projects/{slug}/ai/project-style",post(scoped_ai_project).layer(DefaultBodyLimit::max(super::ai_project::BODY_BYTES)))
+        .route(
+            "/api/projects/{slug}/ai/project-style",
+            post(scoped_ai_project).layer(DefaultBodyLimit::max(super::ai_project::BODY_BYTES)),
+        )
         .route(
             "/api/projects/{slug}/exports/xyz/capabilities",
             get(scoped_caps),
@@ -1511,6 +1523,254 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(read_tile(&app, "a").await, [255, 0, 0, 255]);
+    }
+    #[tokio::test]
+    async fn postgis_query_cache_real_readonly_fixture_if_configured() {
+        if std::env::var("MAP_TILE_TEST_POSTGIS_DSN").is_err() {
+            eprintln!("No MAP_TILE_TEST_POSTGIS_DSN: real query cache check skipped");
+            return;
+        }
+        async fn spatial_calls(client: &Option<tokio_postgres::Client>) -> Option<i64> {
+            if let Some(client) = client {
+                let row=client.query_one("SELECT COALESCE(sum(calls),0)::bigint FROM public.pg_stat_statements WHERE dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()) AND userid=(current_user::regrole)::oid AND query LIKE $1 AND query LIKE $2",
+                    &[&"%WITH search AS MATERIALIZED%",&"%\"map_tile_test\".\"places\"%"]).await.unwrap();
+                Some(row.get(0))
+            } else {
+                None
+            }
+        }
+        let stats_client = if std::env::var("MAP_TILE_TEST_PG_STAT_STATEMENTS")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            let (client, connection) = tokio_postgres::connect(
+                &std::env::var("MAP_TILE_TEST_POSTGIS_DSN").unwrap(),
+                tokio_postgres::NoTls,
+            )
+            .await
+            .unwrap();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            Some(client)
+        } else {
+            None
+        };
+        let count_before = spatial_calls(&stats_client).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        std::fs::write(&config,json!({
+            "renderer":"cpu","layers":[],
+            "catalog":{"sources":[{"id":"fixture","title":"Read-only fixture","dsn_env":"MAP_TILE_TEST_POSTGIS_DSN",
+            "tables":[{"id":"places","schema":"map_tile_test","table":"places","geometry_column":"geom"}]}]}
+        }).to_string()).unwrap();
+        let base = Arc::new(App::new(&config).await.unwrap());
+        assert!(!base.source_cache.ttl().is_zero());
+        let routes = router(
+            ProjectStore::new(Some(dir.path().join("projects"))).unwrap(),
+            base,
+        );
+        let draft = json!({"title":"cache-test","sources":[{"kind":"catalog","id":"source","source_id":"fixture","table_id":"places"}],
+            "nodes":[
+            {"kind":"layer","id":"a","title":"A","source_id":"source","filter":{"op":"eq","column":"id","value":"A"},"style":{"point":[1,0,0,1],"radius":6}},
+            {"kind":"layer","id":"b","title":"B","source_id":"source","filter":{"op":"eq","column":"id","value":"A"},"style":{"point":[0,1,0,1],"radius":6}},
+            {"kind":"layer","id":"c","title":"C","source_id":"source","filter":{"op":"eq","column":"id","value":"B"},"style":{"point":[0,0,1,1],"radius":6}}]});
+        let mut cached_pngs = Vec::new();
+        for slug in ["first", "second"] {
+            let scope_before = spatial_calls(&stats_client).await;
+            let path = format!("/api/projects/{slug}");
+            assert_eq!(
+                call(
+                    &routes,
+                    "POST",
+                    &path,
+                    Some(json!({"title":slug,"clone_configured":false}))
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+            assert_eq!(
+                call(&routes, "PUT", &path, Some(draft.clone())).await.0,
+                StatusCode::OK
+            );
+            let uri =
+                format!("{path}/composite/0/0/0.png?layers=a,b,c&priorities=0,1,2&renderer=cpu");
+            let (st, raw) = call(&routes, "GET", &uri, None).await;
+            assert_eq!(st, StatusCode::OK);
+            if slug == "first" {
+                cached_pngs.push(raw.clone());
+            }
+            assert!(image::load_from_memory(&raw)
+                .unwrap()
+                .to_rgba8()
+                .pixels()
+                .any(|p| p[3] > 0));
+            let (st, raw) = call(&routes, "GET", &format!("{path}/healthz"), None).await;
+            assert_eq!(st, StatusCode::OK);
+            let m = value(&raw)["postgis_query_cache"].clone();
+            assert_eq!(m["queries_completed"], 2, "{m}");
+            assert_eq!(m["queries_started"], 2, "{m}");
+            assert_eq!(m["hits"], 1, "{m}");
+            // Distinct composite key -> rerender through source cache, not PNG cache.
+            let (st, second_png) = call(
+                &routes,
+                "GET",
+                &format!("{path}/composite/0/0/0.png?layers=a,b,c&priorities=1,0,2&renderer=cpu"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let (_, raw) = call(&routes, "GET", &format!("{path}/healthz"), None).await;
+            let m = value(&raw)["postgis_query_cache"].clone();
+            assert_eq!(m["queries_completed"], 2, "{m}");
+            assert_eq!(m["hits"], 4, "{m}");
+            if slug == "first" {
+                cached_pngs.push(second_png);
+            }
+            if let Some(before) = scope_before {
+                let count = spatial_calls(&stats_client).await.unwrap() - before;
+                assert_eq!(
+                    count, 2,
+                    "actual cached spatial SELECT count for an exact query-pair"
+                );
+                eprintln!("pg_stat_statements cached query-pair {slug}: {count}");
+            }
+            eprintln!("real PostGIS query cache scope {slug}: {m}");
+        }
+        // Re-activation replaces the cache namespace even if the draft is unchanged.
+        let path = "/api/projects/first";
+        assert_eq!(
+            call(&routes, "PUT", path, Some(draft.clone())).await.0,
+            StatusCode::OK
+        );
+        let (_, raw) = call(&routes, "GET", &format!("{path}/healthz"), None).await;
+        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"], 0);
+        assert_eq!(
+            call(
+                &routes,
+                "GET",
+                &format!("{path}/composite/0/0/0.png?layers=a,b,c&priorities=0,1,2&renderer=cpu"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (_, raw) = call(&routes, "GET", &format!("{path}/healthz"), None).await;
+        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"], 2);
+        // Unknown but syntactically valid column fails at the DB metadata gate.
+        // Repeat failures must make two actual attempts, not cache errors.
+        let broken = "/api/projects/broken";
+        assert_eq!(
+            call(
+                &routes,
+                "POST",
+                broken,
+                Some(json!({"title":"broken","clone_configured":false}))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let mut bad = draft.clone();
+        bad["nodes"][0]["filter"] = json!({"op":"eq","column":"not_existing","value":"A"});
+        bad["nodes"].as_array_mut().unwrap().truncate(1);
+        assert_eq!(
+            call(&routes, "PUT", broken, Some(bad)).await.0,
+            StatusCode::OK
+        );
+        for _ in 0..2 {
+            assert_ne!(
+                call(
+                    &routes,
+                    "GET",
+                    &format!("{broken}/composite/0/0/0.png?layers=a&renderer=cpu"),
+                    None
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+        }
+        let (_, raw) = call(&routes, "GET", &format!("{broken}/healthz"), None).await;
+        let m = value(&raw)["postgis_query_cache"].clone();
+        assert_eq!(m["queries_started"], 2, "{m}");
+        assert_eq!(m["queries_completed"], 0, "{m}");
+        assert_eq!(m["query_failures"], 2, "{m}");
+        assert_eq!(m["hits"], 0, "{m}");
+        let cached_end = spatial_calls(&stats_client).await;
+        // Exact same SQL and two distinct render keys with TTL=0, preserving the
+        // normal composed-PNG cache. A real uncached request pair executes six
+        // spatial queries instead of the two from the cached scope above.
+        let mut no_cache = App::new(&config).await.unwrap();
+        no_cache.source_cache = source_cache::SourceCache::new(
+            std::time::Duration::ZERO,
+            no_cache.source_cache_budget.clone(),
+        );
+        let disabled = router(
+            ProjectStore::new(Some(dir.path().join("disabled-projects"))).unwrap(),
+            Arc::new(no_cache),
+        );
+        let off = "/api/projects/off";
+        assert_eq!(
+            call(
+                &disabled,
+                "POST",
+                off,
+                Some(json!({"title":"off","clone_configured":false}))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&disabled, "PUT", off, Some(draft.clone())).await.0,
+            StatusCode::OK
+        );
+        for (i, priorities) in ["0,1,2", "1,0,2"].into_iter().enumerate() {
+            let (st, raw) = call(
+                &disabled,
+                "GET",
+                &format!(
+                    "{off}/composite/0/0/0.png?layers=a,b,c&priorities={priorities}&renderer=cpu"
+                ),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(
+                raw, cached_pngs[i],
+                "cached and uncached PNG bytes must match"
+            );
+        }
+        let (_, raw) = call(&disabled, "GET", &format!("{off}/healthz"), None).await;
+        let off_stats = value(&raw)["postgis_query_cache"].clone();
+        assert_eq!(off_stats["enabled"], false, "{off_stats}");
+        assert_eq!(off_stats["queries_completed"], 6, "{off_stats}");
+        assert_eq!(off_stats["hits"], 0, "{off_stats}");
+        eprintln!("real PostGIS cache disabled exact query-pair: {off_stats}");
+        if let Some(before) = count_before {
+            let after = cached_end.unwrap();
+            assert_eq!(
+                after - before,
+                6,
+                "actual server spatial SELECT count (two per new snapshot)"
+            );
+            eprintln!(
+                "pg_stat_statements spatial SELECT delta: {}",
+                after - before
+            );
+            let disabled_count = spatial_calls(&stats_client).await.unwrap() - after;
+            assert_eq!(
+                disabled_count, 6,
+                "actual uncached spatial SELECT count (three layers per render)"
+            );
+            eprintln!(
+                "pg_stat_statements disabled query-pair spatial SELECT delta: {disabled_count}"
+            );
+        }
     }
     #[tokio::test]
     async fn project_catalog_real_readonly_fixture_if_configured() {
