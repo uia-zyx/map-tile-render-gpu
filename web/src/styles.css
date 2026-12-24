@@ -123,3 +123,24 @@
 .font-card-meta,.font-card small{font-size:11px;overflow-wrap:anywhere;opacity:.8}
 .font-catalog-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px}
 @media(max-width:600px){.font-catalog-modal{padding:12px}.font-catalog-grid{grid-template-columns:minmax(0,1fr)}.font-catalog-selects{grid-template-columns:repeat(2,minmax(0,1fr))}.font-catalog-selects>.field:first-child{grid-column:1/-1}.font-catalog-footer{font-size:12px}}
+/* Native typed SVG workbench; map/studio never receives unsanitized XML. */
+.svg-editor-modal{width:min(920px,calc(100vw - 24px))}
+.svg-editor{min-width:0;display:grid;gap:12px}
+.svg-editor p{margin:0}.svg-editor-toolbar{display:grid;grid-template-columns:minmax(155px,1fr) auto;gap:8px;align-items:end}
+.svg-history{grid-column:1/-1}
+.svg-tools{display:flex;flex-wrap:wrap;gap:5px}.svg-tools button[aria-pressed=true]{border-color:#14839a;outline:1px solid #14839a;background:var(--surface-2,var(--panel))}
+.svg-tools button{min-width:34px;min-height:34px;justify-content:center;white-space:normal}
+.svg-editor-layout{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:12px;align-items:start}
+.svg-workspace,.svg-inspector{min-width:0;border:1px solid var(--line);border-radius:10px;padding:11px;display:grid;gap:10px}
+.svg-inspector{border:none;padding:0}.svg-view-controls{display:flex;align-items:end;gap:8px;flex-wrap:wrap}.svg-view-controls .field{min-width:105px;margin:0}
+.svg-scroll-viewport{width:100%;min-width:0;max-height:min(65dvh,520px);overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--surface-2,var(--panel));padding:6px;box-sizing:border-box}
+.svg-scroll-viewport .svg-edit-canvas{display:block;max-width:none;min-width:0;box-sizing:content-box;margin:0 auto;border-radius:4px;touch-action:none;flex:none}
+.svg-preview-row{display:flex;align-items:center;gap:10px;min-width:0}.svg-preview-row svg{flex:none;background:#fff;border:1px solid var(--line);border-radius:7px}.svg-preview-row small{display:block;margin-top:3px;color:var(--muted)}
+.svg-paint-row{display:flex;align-items:center;justify-content:space-between;gap:6px}.svg-paint-row input[type=color]{height:32px;width:46px}
+.svg-angle{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px;align-items:end}
+.svg-layer-list{display:grid;gap:5px;max-height:180px;overflow:auto;min-width:0;margin:6px 0}
+.svg-layer-list button{display:flex;justify-content:flex-start;align-items:center;gap:6px;text-align:left;white-space:normal;overflow-wrap:anywhere;min-width:0}
+.svg-layer-list button svg{flex:none;background:#fff;border:1px solid var(--line);border-radius:3px}
+.svg-layer-list button[aria-pressed=true]{outline:1px solid #14839a;border-color:#14839a}.svg-layer-actions{justify-content:flex-start}
+.svg-doc-actions{position:relative;display:flex;flex-wrap:wrap;gap:6px}.svg-doc-actions button{white-space:normal}.svg-hidden-input{position:absolute;left:0;top:0;width:1px;min-width:0;max-width:1px;height:1px;min-height:0;padding:0;border:0;clip-path:inset(50%);overflow:hidden;opacity:0;pointer-events:none}
+@media(max-width:640px){.svg-editor-modal{padding:10px}.svg-editor-layout,.svg-editor-toolbar{grid-template-columns:minmax(0,1fr)}.svg-history{grid-column:auto}.svg-tools button{min-width:36px;min-height:36px}.svg-workspace{padding:8px}.svg-scroll-viewport{max-height:min(60dvh,420px)}}
