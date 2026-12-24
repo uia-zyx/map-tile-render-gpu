@@ -25,11 +25,16 @@ def keys(obj,allowed,required=()):
 
 def validate_style(s):
     basic={'fill','stroke','point','width','radius','generalize'}
-    check(keys(s,basic|{'label','dash','casing','symbol','hatch','pattern','civil_symbols','civil_symbols_monochrome','civil_symbols_fallback','feature_zoom','road_attributes'},basic),'invalid style keys')
+    check(keys(s,basic|{'label','dash','casing','symbol','hatch','pattern','civil_symbols','civil_symbols_monochrome','civil_symbols_fallback','feature_zoom','road_attributes','line_options','road_options'},basic),'invalid style keys')
     check(all(rgba(s[k]) for k in ('fill','stroke','point')),'invalid RGBA')
     check(number(s['width'],0,64) and number(s['radius'],0,64) and type(s['generalize']) is bool,'invalid size/generalize')
     for k in ('civil_symbols','civil_symbols_monochrome','civil_symbols_fallback','road_attributes'):
         if k in s:check(type(s[k]) is bool,'invalid boolean '+k)
+    if 'line_options' in s:
+        o=s['line_options'];check(keys(o,('cap','join','miter_limit','width_stops'),('cap','join','miter_limit','width_stops')) and o['cap'] in ('butt','round','square') and o['join'] in ('round','bevel','miter') and number(o['miter_limit'],1,4),'invalid line options')
+        stops=o['width_stops'];check(isinstance(stops,list) and len(stops)<=12 and all(isinstance(v,list) and len(v)==2 and type(v[0]) is int and 0<=v[0]<=22 and number(v[1],.25,2) for v in stops) and all(a[0]<b[0] for a,b in zip(stops,stops[1:])),'invalid line zoom stops')
+    if 'road_options' in s:
+        o=s['road_options'];check(keys(o,('max_width_px','width_from_tags','arrows_min_zoom','bridge_extra_px'),('max_width_px','width_from_tags','arrows_min_zoom','bridge_extra_px')) and number(o['max_width_px'],.5,18) and type(o['width_from_tags']) is bool and (o['arrows_min_zoom'] is None or type(o['arrows_min_zoom']) is int and 0<=o['arrows_min_zoom']<=22) and number(o['bridge_extra_px'],0,3),'invalid road options')
     if 'feature_zoom' in s:
         f=s['feature_zoom'];r=lambda v:isinstance(v,list) and len(v)==2 and all(type(n) is int for n in v) and 0<=v[0]<=v[1]<=22
         check(keys(f,('field','default_range','categories'),('field','default_range','categories')) and isinstance(f['field'],str) and 0<len(f['field'])<=128 and r(f['default_range']) and isinstance(f['categories'],dict) and len(f['categories'])<=64 and all(isinstance(k,str) and 0<len(k)<=128 and r(v) for k,v in f['categories'].items()),'invalid feature zoom')

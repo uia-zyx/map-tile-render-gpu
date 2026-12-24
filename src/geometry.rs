@@ -121,6 +121,106 @@ impl FeatureZoom {
         (r[0]..=r[1]).contains(&z)
     }
 }
+/// Portable line controls, with zoom stops interpreted as width multipliers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineCap {
+    Butt,
+    #[default]
+    Round,
+    Square,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineJoin {
+    Bevel,
+    #[default]
+    Round,
+    Miter,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LineOptions {
+    pub cap: LineCap,
+    pub join: LineJoin,
+    pub miter_limit: f64,
+    pub width_stops: Vec<[f64; 2]>,
+}
+impl Default for LineOptions {
+    fn default() -> Self {
+        Self {
+            cap: LineCap::Round,
+            join: LineJoin::Round,
+            miter_limit: 2.,
+            width_stops: vec![],
+        }
+    }
+}
+impl LineOptions {
+    fn validate(&self) -> Result<()> {
+        if !self.miter_limit.is_finite()
+            || !(1. ..=4.).contains(&self.miter_limit)
+            || self.width_stops.len() > 12
+            || self.width_stops.iter().any(|r| {
+                !r[0].is_finite()
+                    || r[0].fract() != 0.
+                    || !(0. ..=22.).contains(&r[0])
+                    || !r[1].is_finite()
+                    || !(0.25..=2.).contains(&r[1])
+            })
+            || self.width_stops.windows(2).any(|w| w[0][0] >= w[1][0])
+        {
+            bail!("invalid line options or nonascending zoom stops");
+        }
+        Ok(())
+    }
+    fn factor(&self, z: u8) -> f64 {
+        let z = f64::from(z);
+        let Some(first) = self.width_stops.first() else {
+            return 1.;
+        };
+        if z <= first[0] {
+            return first[1];
+        }
+        for w in self.width_stops.windows(2) {
+            if z <= w[1][0] {
+                return w[0][1] + (w[1][1] - w[0][1]) * (z - w[0][0]) / (w[1][0] - w[0][0]);
+            }
+        }
+        self.width_stops.last().map_or(1., |r| r[1])
+    }
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoadOptions {
+    pub max_width_px: f64,
+    pub width_from_tags: bool,
+    pub arrows_min_zoom: Option<u8>,
+    pub bridge_extra_px: f64,
+}
+impl Default for RoadOptions {
+    fn default() -> Self {
+        Self {
+            max_width_px: 7.,
+            width_from_tags: true,
+            arrows_min_zoom: Some(18),
+            bridge_extra_px: 0.8,
+        }
+    }
+}
+impl RoadOptions {
+    fn validate(&self) -> Result<()> {
+        if !self.max_width_px.is_finite()
+            || !(0.5..=18.).contains(&self.max_width_px)
+            || !self.bridge_extra_px.is_finite()
+            || !(0. ..=3.).contains(&self.bridge_extra_px)
+            || self.arrows_min_zoom.is_some_and(|z| z > 22)
+        {
+            bail!("invalid road options");
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Style {
@@ -136,6 +236,10 @@ pub struct Style {
     pub feature_zoom: Option<FeatureZoom>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub road_attributes: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_options: Option<LineOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub road_options: Option<RoadOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub point_declutter: Option<PointDeclutter>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -174,6 +278,8 @@ impl Default for Style {
             generalization: None,
             feature_zoom: None,
             road_attributes: false,
+            line_options: None,
+            road_options: None,
             point_declutter: None,
             building_aggregation: None,
             label: None,
@@ -202,6 +308,12 @@ impl Style {
             || !(0.0..=64.0).contains(&self.radius)
         {
             bail!("style widths/radii must be 0..64 px")
+        }
+        if let Some(options) = &self.line_options {
+            options.validate()?;
+        }
+        if let Some(options) = &self.road_options {
+            options.validate()?;
         }
         if let Some(rules) = &self.feature_zoom {
             rules.validate()?;
@@ -276,7 +388,7 @@ impl Style {
             extent
         };
         let extent = if self.road_attributes {
-            extent.max(24.)
+            extent.max(48.)
         } else {
             extent
         };
@@ -287,7 +399,19 @@ impl Style {
         } else {
             0.
         };
-        extent.max(self.casing.as_ref().map_or(self.width, |c| c.width) / 2.)
+        let (factor, miter) = self.line_options.as_ref().map_or((1., 1.), |o| {
+            (
+                o.width_stops.iter().map(|r| r[1]).fold(1., f64::max),
+                if o.join == LineJoin::Miter {
+                    o.miter_limit
+                } else {
+                    1.5
+                },
+            )
+        });
+        let stroke =
+            (self.casing.as_ref().map_or(self.width, |c| c.width) * factor).min(64.) / 2. * miter;
+        extent.max(stroke)
             + 6.
             + thinning
             + self
@@ -329,6 +453,17 @@ impl Style {
         } else {
             base
         }
+    }
+    fn styled_at_zoom(&self, z: u8) -> Self {
+        let mut s = self.clone();
+        if let Some(o) = &self.line_options {
+            let f = o.factor(z);
+            s.width = (s.width * f).min(64.);
+            if let Some(c) = &mut s.casing {
+                c.width = (c.width * f).min(64.);
+            }
+        }
+        s
     }
     fn aggregate(&self, z: u8) -> Option<&BuildingAggregation> {
         self.building_aggregation.as_ref().filter(|r| {
@@ -996,6 +1131,8 @@ impl Scene {
     pub fn vertices(&self, tile: Tile, style: &Style) -> Result<Vec<Vertex>> {
         style.validate()?;
         let [a, b, c, d] = tile.padded_bounds(style.geometry_padding());
+        let effective = style.styled_at_zoom(tile.z);
+        let style = &effective;
         let mut items: Vec<_> = self
             .tree
             .locate_in_envelope_intersecting(&AABB::from_corners([a, b], [c, d]))
@@ -1138,7 +1275,9 @@ impl Scene {
         });
         let line_tol = style.line_tolerance(tile.z) * metres_per_px(tile.z);
         if style.road_attributes {
-            attributed_roads(&mut mesh, &items, tile, style)?;
+            let mut network = RoadNetworkMesh::default();
+            network.add_items(&items, tile, style)?;
+            mesh.extend(network.finish());
         }
         if let Some(outer) = casing.as_ref().filter(|_| !style.road_attributes) {
             for item in &items {
@@ -2045,6 +2184,7 @@ fn road_level(i: &Item) -> i8 {
 }
 fn road_appearance(i: &Item, base: &Style, z: u8) -> Style {
     let mut s = base.clone();
+    let options = base.road_options.clone().unwrap_or_default();
     let category = i
         .properties
         .get("category")
@@ -2064,11 +2204,19 @@ fn road_appearance(i: &Item, base: &Style, z: u8) -> Style {
     };
     let edge = s.casing.as_ref().map(|c| (c.width - s.width).max(0.));
     s.width *= class;
-    if z >= 16 {
+    if z >= 16 && options.width_from_tags && s.width > 0. {
         let lanes = road_tag(i, "lanes")
             .parse::<f64>()
             .ok()
-            .filter(|n| n.is_finite() && (1. ..=16.).contains(n));
+            .filter(|n| n.is_finite() && (1. ..=16.).contains(n))
+            .or_else(|| {
+                let n = ["lanes:forward", "lanes:backward", "lanes:both_ways"]
+                    .into_iter()
+                    .filter_map(|k| road_tag(i, k).parse::<f64>().ok())
+                    .filter(|n| n.is_finite() && (0. ..=16.).contains(n))
+                    .sum::<f64>();
+                (n >= 1. && n <= 16.).then_some(n)
+            });
         if let Some(n) = lanes {
             s.width *= (0.85 + n * 0.075).clamp(0.85, 1.65);
         }
@@ -2080,12 +2228,14 @@ fn road_appearance(i: &Item, base: &Style, z: u8) -> Style {
         if let Some(w) = w {
             let centre = i.bounds.center();
             let ground_resolution = metres_per_px(z) / (centre[1] / 6378137.).cosh();
-            s.width = s
-                .width
-                .max((w / ground_resolution.max(0.001)).clamp(0.5, 12.));
+            s.width = s.width.max(
+                (w / ground_resolution.max(0.001))
+                    .clamp(0.5, options.max_width_px)
+                    .min(s.width * 1.6),
+            );
         }
     }
-    s.width = s.width.clamp(0., 18.);
+    s.width = s.width.clamp(0., options.max_width_px);
     if let Some(c) = s.casing.as_mut() {
         c.width = (s.width + edge.unwrap_or(0.)).min(24.);
     }
@@ -2126,13 +2276,13 @@ fn road_appearance(i: &Item, base: &Style, z: u8) -> Style {
             c.color[3] *= 0.62;
         }
     }
-    if affirmative(road_tag(i, "bridge")) && z >= 14 {
+    if affirmative(road_tag(i, "bridge")) && z >= 14 && options.bridge_extra_px > 0. {
         if let Some(c) = s.casing.as_mut() {
-            c.width = (c.width + 1.4).min(24.);
+            c.width = (c.width + options.bridge_extra_px).min(24.);
         } else {
             s.casing = Some(CasingStyle {
                 color: [0.18, 0.16, 0.14, 0.85],
-                width: (s.width + 1.4).min(24.),
+                width: (s.width + options.bridge_extra_px).min(24.),
             });
         }
     }
@@ -2142,50 +2292,59 @@ fn road_appearance(i: &Item, base: &Style, z: u8) -> Style {
     }
     s
 }
-fn attributed_roads(
-    mesh: &mut Vec<Vertex>,
-    items: &[&Item],
-    tile: Tile,
-    base: &Style,
-) -> Result<()> {
-    let mut roads: Vec<_> = items
-        .iter()
-        .filter_map(|i| match &i.shape {
-            Shape::Line(points) => Some((
-                road_level(i),
-                i.order,
-                *i,
-                points,
-                road_appearance(i, base, tile.z),
-            )),
-            _ => None,
-        })
-        .collect();
-    roads.sort_by_key(|r| (r.0, r.1));
-    // Casings under interiors at each explicit OSM vertical level.
-    for level in -5..=5 {
-        for (_, _, _, p, s) in roads.iter().filter(|r| r.0 == level) {
+/// A bounded common symbol-level mesh. For each vertical level all casings
+/// precede all interiors, across independently sourced road classes.
+#[derive(Default)]
+struct RoadLevelMesh {
+    outer: Vec<Vertex>,
+    inner: Vec<Vertex>,
+    arrows: Vec<Vertex>,
+}
+#[derive(Default)]
+pub struct RoadNetworkMesh {
+    levels: [RoadLevelMesh; 11],
+    count: usize,
+}
+impl RoadNetworkMesh {
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+    pub fn can_group(scene: &Scene, style: &Style) -> bool {
+        style.road_attributes
+            && scene.metadata.point_parts == 0
+            && scene.metadata.polygon_parts == 0
+    }
+    pub fn append_scene(&mut self, scene: &Scene, tile: Tile, style: &Style) -> Result<()> {
+        style.validate()?;
+        if !Self::can_group(scene, style) {
+            bail!("road grouping requires a line-only attributed scene");
+        }
+        let [a, b, c, d] = tile.padded_bounds(style.geometry_padding());
+        let mut items: Vec<_> = scene
+            .tree
+            .locate_in_envelope_intersecting(&AABB::from_corners([a, b], [c, d]))
+            .filter(|i| i.visible_at(style, tile.z))
+            .collect();
+        items.sort_unstable_by_key(|i| i.order);
+        self.add_items(&items, tile, &style.styled_at_zoom(tile.z))
+    }
+    fn add_items(&mut self, items: &[&Item], tile: Tile, base: &Style) -> Result<()> {
+        for i in items {
+            let Shape::Line(points) = &i.shape else {
+                continue;
+            };
+            let s = road_appearance(i, base, tile.z);
+            let p = simplify_line(points, s.line_tolerance(tile.z) * metres_per_px(tile.z));
+            let batch = &mut self.levels[(road_level(i) + 5) as usize];
+            let previous = batch.outer.len() + batch.inner.len() + batch.arrows.len();
             if let Some(c) = &s.casing {
                 let mut outer = s.clone();
                 outer.width = c.width;
                 outer.stroke = c.color;
                 outer.casing = None;
-                line(
-                    mesh,
-                    &simplify_line(p, s.line_tolerance(tile.z) * metres_per_px(tile.z)),
-                    tile,
-                    &outer,
-                );
-                if mesh.len() > MAX_VERTICES {
-                    bail!("road casing vertex budget exceeded");
-                }
+                line(&mut batch.outer, &p, tile, &outer);
             }
-        }
-        for (_, _, i, p, s) in roads.iter().filter(|r| r.0 == level) {
-            let simplified = simplify_line(p, s.line_tolerance(tile.z) * metres_per_px(tile.z));
-            line(mesh, &simplified, tile, s);
-            // Direction arrows at street scales. Orientation follows the source
-            // way, or is reversed for oneway=-1. No arrow for missing/unknown tags.
+            line(&mut batch.inner, &p, tile, &s);
             let direction = match road_tag(i, "oneway") {
                 "yes" | "1" | "true" => 1.,
                 "-1" => -1.,
@@ -2193,15 +2352,32 @@ fn attributed_roads(
                 _ if road_tag(i, "junction") == "roundabout" => 1.,
                 _ => 0.,
             };
-            if tile.z >= 18 && direction != 0. && s.width >= 1.0 {
-                road_arrows(mesh, &simplified, tile, direction, s.width)?;
+            if s.road_options
+                .clone()
+                .unwrap_or_default()
+                .arrows_min_zoom
+                .is_some_and(|z| tile.z >= z)
+                && direction != 0.
+                && s.width >= 1.
+            {
+                road_arrows(&mut batch.arrows, &p, tile, direction, s.width)?;
             }
-            if mesh.len() > MAX_VERTICES {
-                bail!("road vertex budget exceeded");
+            self.count += batch.outer.len() + batch.inner.len() + batch.arrows.len() - previous;
+            if self.count > MAX_VERTICES {
+                bail!("road network vertex budget exceeded");
             }
         }
+        Ok(())
     }
-    Ok(())
+    pub fn finish(self) -> Vec<Vertex> {
+        let mut mesh = Vec::with_capacity(self.count);
+        for mut batch in self.levels {
+            mesh.append(&mut batch.outer);
+            mesh.append(&mut batch.inner);
+            mesh.append(&mut batch.arrows);
+        }
+        mesh
+    }
 }
 fn road_arrows(
     mesh: &mut Vec<Vertex>,
@@ -2260,6 +2436,78 @@ fn road_arrows(
     }
     Ok(())
 }
+fn direction(a: [f64; 2], b: [f64; 2]) -> Option<[f64; 2]> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let d = dx.hypot(dy);
+    (d > 1e-8).then(|| [dx / d, dy / d])
+}
+fn stroke_cap(
+    out: &mut Vec<Vertex>,
+    p: [f64; 2],
+    outward: [f64; 2],
+    r: f64,
+    cap: LineCap,
+    color: [f32; 4],
+) {
+    match cap {
+        LineCap::Butt => {}
+        LineCap::Round => {
+            let start = outward[1].atan2(outward[0]) - std::f64::consts::FRAC_PI_2;
+            let at = |i: usize| {
+                let a = start + std::f64::consts::PI * i as f64 / 8.;
+                [p[0] + r * a.cos(), p[1] + r * a.sin()]
+            };
+            for i in 0..8 {
+                triangle(out, p, at(i), at(i + 1), color);
+            }
+        }
+        LineCap::Square => {
+            let n = [-outward[1] * r, outward[0] * r];
+            let q = [p[0] + outward[0] * r, p[1] + outward[1] * r];
+            let a = [p[0] + n[0], p[1] + n[1]];
+            let b = [p[0] - n[0], p[1] - n[1]];
+            let c = [q[0] + n[0], q[1] + n[1]];
+            let d = [q[0] - n[0], q[1] - n[1]];
+            triangle(out, a, b, c, color);
+            triangle(out, b, d, c, color);
+        }
+    }
+}
+fn stroke_join(
+    out: &mut Vec<Vertex>,
+    p: [f64; 2],
+    prev: [f64; 2],
+    next: [f64; 2],
+    r: f64,
+    s: &Style,
+) {
+    let join = s.line_options.as_ref().map_or(LineJoin::Round, |o| o.join);
+    let step = (2. * (1. - (0.125 / r).min(1.)).acos()).min(std::f64::consts::FRAC_PI_4);
+    if join == LineJoin::Round {
+        dashed_round_join(out, p, prev, next, r, step, s.stroke);
+        return;
+    }
+    let cross = prev[0] * next[1] - prev[1] * next[0];
+    if cross.abs() < 1e-10 {
+        return;
+    }
+    let side = -cross.signum();
+    let n1 = [-prev[1] * side, prev[0] * side];
+    let n2 = [-next[1] * side, next[0] * side];
+    let a = [p[0] + n1[0] * r, p[1] + n1[1] * r];
+    let b = [p[0] + n2[0] * r, p[1] + n2[1] * r];
+    triangle(out, p, a, b, s.stroke);
+    if join == LineJoin::Miter {
+        let denom = 1. + n1[0] * n2[0] + n1[1] * n2[1];
+        if denom > 1e-8 {
+            let m = [(n1[0] + n2[0]) * r / denom, (n1[1] + n2[1]) * r / denom];
+            if m[0].hypot(m[1]) <= r * s.line_options.as_ref().map_or(2., |o| o.miter_limit) {
+                triangle(out, a, [p[0] + m[0], p[1] + m[1]], b, s.stroke);
+            }
+        }
+    }
+}
 fn line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style) {
     if s.width <= 0. || s.stroke[3] <= 0. {
         return;
@@ -2271,13 +2519,10 @@ fn line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style) {
     }
     for seg in p.windows(2) {
         if let Some((a, b)) = clip(tile.pixel(seg[0]), tile.pixel(seg[1]), r + 1.) {
-            let dx = b[0] - a[0];
-            let dy = b[1] - a[1];
-            let d = dx.hypot(dy);
-            if d < 1e-9 {
+            let Some(d) = direction(a, b) else {
                 continue;
-            }
-            let n = [-dy * r / d, dx * r / d];
+            };
+            let n = [-d[1] * r, d[0] * r];
             let al = [a[0] + n[0], a[1] + n[1]];
             let ar = [a[0] - n[0], a[1] - n[1]];
             let bl = [b[0] + n[0], b[1] + n[1]];
@@ -2285,9 +2530,56 @@ fn line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style) {
             triangle(out, al, ar, bl, s.stroke);
             triangle(out, ar, br, bl, s.stroke);
         }
+        if out.len() > MAX_VERTICES {
+            return;
+        }
     }
-    for p in p {
-        circle(out, tile.pixel(*p), r, s.stroke)
+    // Legacy profiles retain their original round-circle geometry. Explicit
+    // line options avoid full-disc overdraw at every intermediate vertex.
+    let Some(o) = s.line_options.as_ref() else {
+        for p in p {
+            circle(out, tile.pixel(*p), r, s.stroke);
+            if out.len() > MAX_VERTICES {
+                return;
+            }
+        }
+        return;
+    };
+    let mut px: Vec<_> = p.iter().map(|p| tile.pixel(*p)).collect();
+    px.dedup_by(|a, b| direction(*a, *b).is_none());
+    if px.len() < 2 {
+        return;
+    }
+    let closed = px.first() == px.last();
+    let pad = r * o.miter_limit.max(1.5) + 1.;
+    let near = |p: [f64; 2]| {
+        p[0] >= -pad && p[1] >= -pad && p[0] <= SIZE as f64 + pad && p[1] <= SIZE as f64 + pad
+    };
+    for w in px.windows(3) {
+        if near(w[1]) {
+            if let (Some(a), Some(b)) = (direction(w[0], w[1]), direction(w[1], w[2])) {
+                stroke_join(out, w[1], a, b, r, s);
+            }
+        }
+        if out.len() > MAX_VERTICES {
+            return;
+        }
+    }
+    let first = px[0];
+    let last = px[px.len() - 1];
+    if let (Some(a), Some(b)) = (direction(px[0], px[1]), direction(px[px.len() - 2], last)) {
+        if closed {
+            if near(first) {
+                stroke_join(out, first, b, a, r, s);
+            }
+        } else {
+            if near(first) {
+                stroke_cap(out, first, [-a[0], -a[1]], r, o.cap, s.stroke);
+            }
+            if near(last) {
+                stroke_cap(out, last, b, r, o.cap, s.stroke);
+            }
+        }
     }
 }
 /// Round outer wedge at a genuine, uninterrupted dash bend. The rectangular
@@ -2330,12 +2622,15 @@ fn dashed_round_join(
 fn dashed_line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style, dash: [f64; 2]) {
     let r = s.width / 2.;
     let period = dash[0] + dash[1];
-    let max_join_step = (2. * (1. - (0.125 / r).min(1.)).acos()).min(std::f64::consts::FRAC_PI_4);
+    let pad = s
+        .line_options
+        .as_ref()
+        .map_or(r + 1., |o| r * o.miter_limit.max(1.5) + 1.);
     let origin = labels::tile_origin(tile);
-    let search = [-r - 1., -r - 1., SIZE as f64 + r + 1., SIZE as f64 + r + 1.];
+    let search = [-pad, -pad, SIZE as f64 + pad, SIZE as f64 + pad];
     let mut distance: f64 = 0.;
     let mut previous_dir: Option<[f64; 2]> = None;
-    for seg in p.windows(2) {
+    for (segment_index, seg) in p.windows(2).enumerate() {
         let to_local = |p| {
             let p = labels::world_pixel(tile.z, p);
             [p[0] - origin[0], p[1] - origin[1]]
@@ -2361,7 +2656,7 @@ fn dashed_line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style, das
                 && a[1] >= search[1]
                 && a[1] <= search[3]
             {
-                dashed_round_join(out, a, prev, dir, r, max_join_step, s.stroke);
+                stroke_join(out, a, prev, dir, r, s);
             }
         }
         previous_dir = Some(dir);
@@ -2387,6 +2682,16 @@ fn dashed_line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style, das
                     let br = [bb[0] - n[0], bb[1] - n[1]];
                     triangle(out, al, ar, bl, s.stroke);
                     triangle(out, ar, br, bl, s.stroke);
+                    if let Some(o) = &s.line_options {
+                        if phase < 1e-7 || (segment_index == 0 && t < 1e-7) {
+                            stroke_cap(out, aa, [-dir[0], -dir[1]], r, o.cap, s.stroke);
+                        }
+                        if (stop - t - remain).abs() < 1e-7
+                            || (segment_index + 2 == p.len() && (stop - length).abs() < 1e-7)
+                        {
+                            stroke_cap(out, bb, dir, r, o.cap, s.stroke);
+                        }
+                    }
                 }
                 t = stop;
                 // The caller subsequently reports the existing mesh budget.
@@ -2461,6 +2766,59 @@ mod tests {
         assert!(road.width > base.width && road.casing.is_some() && road.dash.is_some());
         assert_eq!(road_level(i), 2);
         assert_eq!(road_tag(i, "oneway"), "-1");
+    }
+    #[test]
+    fn zoom_stops_interpolate_and_validate() {
+        let mut o = LineOptions {
+            width_stops: vec![[1., 0.5], [11., 1.5]],
+            ..Default::default()
+        };
+        assert_eq!(o.factor(6), 1.);
+        assert!(o.validate().is_ok());
+        o.width_stops.push([5., 1.]);
+        assert!(o.validate().is_err());
+    }
+    #[test]
+    fn grouped_road_casings_go_below_all_interiors_and_bridges_above() {
+        let make = |a: [f64; 2], b: [f64; 2], level: i8| {
+            Scene::new(serde_json::json!({"type":"Feature","properties":{"tags":{"layer":level.to_string()}},"geometry":{"type":"LineString","coordinates":[a,b]}}).to_string().parse().unwrap()).unwrap()
+        };
+        let a = make([-5., -20.], [30., -20.], 0);
+        let b = make([12., -5.], [12., -35.], 0);
+        let bridge = make([12., -5.], [12., -35.], 1);
+        let tile = Tile::new(1, 1, 1).unwrap();
+        let base = Style {
+            road_attributes: true,
+            width: 3.,
+            stroke: [1., 0., 0., 1.],
+            casing: Some(CasingStyle {
+                color: [0., 0., 0., 1.],
+                width: 6.,
+            }),
+            ..Default::default()
+        };
+        let top = Style {
+            stroke: [0., 1., 0., 1.],
+            ..base.clone()
+        };
+        let mut batch = RoadNetworkMesh::default();
+        batch.append_scene(&a, tile, &base).unwrap();
+        batch.append_scene(&b, tile, &top).unwrap();
+        let mesh = batch.finish();
+        let colors: Vec<_> = mesh.iter().map(|v| v.color).collect();
+        let last_black = colors.iter().rposition(|c| *c == [0., 0., 0., 1.]).unwrap();
+        let first_red = colors.iter().position(|c| *c == base.stroke).unwrap();
+        assert!(last_black < first_red);
+        let mut batch = RoadNetworkMesh::default();
+        batch.append_scene(&bridge, tile, &top).unwrap();
+        batch.append_scene(&a, tile, &base).unwrap();
+        let mesh = batch.finish();
+        let last_black = mesh
+            .iter()
+            .rposition(|v| v.color == [0., 0., 0., 1.])
+            .unwrap();
+        let first_red = mesh.iter().position(|v| v.color == base.stroke).unwrap();
+        assert!(last_black > first_red);
     }
     #[test]
     fn offscreen_empty() {

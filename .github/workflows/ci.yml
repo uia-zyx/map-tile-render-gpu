@@ -52,6 +52,7 @@ jobs:
       - run: 'cargo test --locked --features ai-provider pdf_reference::'
       - run: cargo build --locked --features ai-provider && /usr/bin/python3 tests/ai_http_smoke.py target/debug/map-tile-render-gpu config.json
       - run: /usr/bin/python3 tests/pdf_vision_http_smoke.py target/debug/map-tile-render-gpu
+      - run: /usr/bin/python3 tests/ai_agent_http_smoke.py target/debug/map-tile-render-gpu config.json
       - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test render -- --nocapture
       - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test labels -- --nocapture
       - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test civil_symbols -- --nocapture
@@ -75,6 +76,7 @@ jobs:
           /usr/bin/python3 tests/hillshade_controls_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_cache_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/shared_composite_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/road_network_http_smoke.py target/debug/map-tile-render-gpu
           PATTERN_SKIP_UI=1 /usr/bin/python3 tests/pattern_smoke.py
           /usr/bin/python3 tests/point_image_http_smoke.py
           curl -fsS localhost:8080/docs | grep -q "Документация движка"

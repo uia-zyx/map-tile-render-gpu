@@ -1,6 +1,7 @@
 //! Explicit composite XYZ/WMS mode; independent per-layer routes unchanged.
 use super::*;
 use map_tile_render_gpu::{
+    geometry::RoadNetworkMesh,
     marker::MarkerLayout,
     pattern::Asset,
     shared_overlay::{
@@ -138,6 +139,43 @@ struct Prepared {
     features: CollectedFeatures,
     marker: Option<(MarkerLayout, Arc<Asset>)>,
 }
+/// Flush before a visible non-road layer, so explicit layer order and
+/// grade-separated roads are preserved. Opacity != 1 is kept independent.
+async fn flush_roads(
+    s: &Shared,
+    network: &mut RoadNetworkMesh,
+    rgba: &mut [u8],
+    gpu: bool,
+) -> ApiResult<()> {
+    if network.is_empty() {
+        return Ok(());
+    }
+    let permit = s
+        .permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| bad("road renderer closed"))?;
+    let network = std::mem::take(network);
+    let dev = s.gpu.clone();
+    let buf = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let _permit = permit;
+        let vertices = network.finish();
+        if gpu {
+            dev.context("GPU unavailable")?
+                .lock()
+                .map_err(|_| anyhow::anyhow!("GPU mutex poisoned"))?
+                .render(&vertices)
+        } else {
+            Ok(cpu(&vertices))
+        }
+    })
+    .await
+    .map_err(|e| fail(e.into()))?
+    .map_err(fail)?;
+    shared_overlay::composite_rgba(rgba, &buf, 1.);
+    Ok(())
+}
 /// Caller owns one of the bounded WMS admission slots (direct XYZ or one WMS
 /// request). Per-layer base work still goes through the normal render permits.
 pub(super) async fn shared_tile(
@@ -153,6 +191,7 @@ pub(super) async fn shared_tile(
     }
     let mut rgba = vec![0; SIZE as usize * SIZE as usize * 4];
     let mut prepared = Vec::new();
+    let mut roads = RoadNetworkMesh::default();
     let mut remaining = MAX_SHARED_FEATURES;
     for (idx, priority) in indices.into_iter().zip(&opt.priorities) {
         let l = &s.layers[idx];
@@ -161,7 +200,8 @@ pub(super) async fn shared_tile(
             continue;
         }
         let bytes = if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) {
-            s.tile_wait(idx, tile, gpu).await?
+            flush_roads(s, &mut roads, &mut rgba, gpu).await?;
+            Some(s.tile_wait(idx, tile, gpu).await?)
         } else {
             let style = cfg.style.clone();
             let scene = prepare_scene(s, idx, tile, &style).await?;
@@ -230,8 +270,33 @@ pub(super) async fn shared_tile(
                     marker,
                 });
             }
-            s.tile_admitted(idx, tile, Some(base), gpu, true, Some(scene))
-                .await?
+            if cfg.opacity == 1. && RoadNetworkMesh::can_group(&scene, &base) {
+                let permit = s
+                    .permits
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| bad("road renderer closed"))?;
+                let mut network = std::mem::take(&mut roads);
+                roads = tokio::task::spawn_blocking(move || -> Result<RoadNetworkMesh> {
+                    let _permit = permit;
+                    network.append_scene(&scene, tile, &base)?;
+                    Ok(network)
+                })
+                .await
+                .map_err(|e| fail(e.into()))?
+                .map_err(fail)?;
+                None
+            } else {
+                flush_roads(s, &mut roads, &mut rgba, gpu).await?;
+                Some(
+                    s.tile_admitted(idx, tile, Some(base), gpu, true, Some(scene))
+                        .await?,
+                )
+            }
+        };
+        let Some(bytes) = bytes else {
+            continue;
         };
         let layer = image::load_from_memory(bytes.as_ref())
             .map_err(|e| fail(e.into()))?
@@ -241,6 +306,7 @@ pub(super) async fn shared_tile(
         }
         shared_overlay::composite_rgba(&mut rgba, layer.as_raw(), cfg.opacity);
     }
+    flush_roads(s, &mut roads, &mut rgba, gpu).await?;
     let buffer = opt.buffer;
     let overlay_permit = s
         .permits

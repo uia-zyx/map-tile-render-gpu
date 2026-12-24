@@ -21,11 +21,11 @@ import {unByKey} from 'ol/Observable';
 import {Plus,Minus,Home,SquareDashed,LocateFixed,Layers3,Mountain} from 'lucide-react';
 import type {Bounds,HomeView,Layer,Renderer} from '../types';
 import {clampBounds,HALF,tileUrl} from '../domain';
-import {compositeTileUrl,type SharedComposite} from '../sharedComposite';
+import {compositeTileUrl,roadNetworkGroups,type SharedComposite} from '../sharedComposite';
 import type {TerrainPreview,ContourPreview} from '../terrainPreviewDomain';
 type TileStats={loading:number;loaded:number;errors:number};
 export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void;fitTerrain:(extent:Bounds)=>void};
-type Props={contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
+type Props={roadNetwork?:boolean;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
  const reliefLayer=useRef<ImageLayer<ImageStatic>|null>(null);
@@ -51,7 +51,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
   const m=map.current;if(!m)return;
   const configured=props.shared
    ?[{id:'@shared',url:compositeTileUrl(props.shared,props.renderer,props.prefix),visible:true,opacity:1,min_zoom:0,max_zoom:22}]
-   :props.layers.map(l=>({...l,url:tileUrl(l,props.renderer,false,props.prefix)}));
+   :(props.roadNetwork?roadNetworkGroups(props.layers):props.layers).map(l=>'group' in l?{id:l.id,url:compositeTileUrl(l.group,props.renderer,props.prefix),visible:true,opacity:1,min_zoom:0,max_zoom:22}:{...l,url:tileUrl(l,props.renderer,false,props.prefix)});
   const desired=new Set(configured.map(l=>l.id));
   for(const [id,value] of sources.current){if(!desired.has(id)){value.off();m.removeLayer(value.layer);sources.current.delete(id);}}
   configured.forEach((l,index)=>{
@@ -77,7 +77,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
        }catch{if(pending.get(tile)===ctrl&&!ctrl.signal.aborted)tile.setState(TileState.ERROR);}
        finally{if(pending.get(tile)===ctrl)pending.delete(tile);}
       };
-      if(l.id==='@shared'){const lane=(nextLane++)%lanes.length;lanes[lane]=lanes[lane].then(run,run);}
+      if(l.id==='@shared'||l.id.startsWith('@roads:')){const lane=(nextLane++)%lanes.length;lanes[lane]=lanes[lane].then(run,run);}
       else void run();
     }});
     const settle=(tile:object,error:boolean)=>{if(!inFlight.delete(tile))return;counters.current.loading=Math.max(0,counters.current.loading-1);if(error)counters.current.errors++;else counters.current.loaded++;publish();};
@@ -98,7 +98,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
    }
    entry.layer.setVisible(l.visible);entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(index);
   });
- },[props.layers,props.renderer,props.prefix,props.shared]);
+ },[props.layers,props.renderer,props.prefix,props.shared,props.roadNetwork]);
  useEffect(()=>{
   const m=map.current,preview=props.terrainPreview;if(!m||!preview)return;
   const url=URL.createObjectURL(preview.blob);

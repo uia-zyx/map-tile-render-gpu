@@ -1,4 +1,4 @@
-import type {Bounds,ExportCaps,FontFace,Layer,Renderer,Rgba,Style,Template,TileRange,Generalization,FeatureZoom,PointDeclutter,BuildingAggregation,PointAssetStyle} from './types';
+import type {Bounds,ExportCaps,FontFace,Layer,Renderer,Rgba,Style,Template,TileRange,Generalization,FeatureZoom,PointDeclutter,BuildingAggregation,PointAssetStyle,LineOptions,RoadOptions} from './types';
 export const HALF=20037508.342789244,WORLD=HALF*2,MAX_ZOOM=22;
 export const clamp=(n:number,min:number,max:number)=>Math.max(min,Math.min(max,n));
 export const STYLE_KEY='map-tile-gpu.styles.v1';
@@ -31,6 +31,9 @@ export function buildingAggregationState(style:Style,zoom:number,layer:Pick<Laye
  return 'eligible';
 }
 export function buildingClosingGap(a:Pick<BuildingAggregation,'cell_px'|'gap_px'>):number{return 2*a.cell_px*Math.floor(a.gap_px/(2*a.cell_px));}
+export const defaultLineOptions:LineOptions={cap:'round',join:'round',miter_limit:2,width_stops:[]};
+export const defaultRoadOptions:RoadOptions={max_width_px:7,width_from_tags:true,arrows_min_zoom:18,bridge_extra_px:.8};
+export function lineWidthFactor(o:LineOptions,z:number){const stops=o.width_stops;if(!stops.length)return 1;if(z<=stops[0][0])return stops[0][1];for(let i=1;i<stops.length;i++){const a=stops[i-1],b=stops[i];if(z<=b[0])return a[1]+(b[1]-a[1])*(z-a[0])/(b[0]-a[0]);}return stops[stops.length-1][1];}
 export const defaultPointDeclutter:PointDeclutter={buffer_px:4,min_zoom:0,max_zoom:22};
 export const defaultGeneralization:Generalization={max_zoom:13,line_tolerance_px:.5,min_polygon_bbox_px2:0,min_line_extent_px:0,point_cell_px:0,polygon_tolerance_px:0,aggregate_buildings:true};
 export const pointAssetPixels=(p:{size:number;unit:'px'|'mm';dpi:number})=>p.unit==='mm'?p.size*p.dpi/25.4:p.size;
@@ -98,6 +101,18 @@ export function normalizeStyle(raw:unknown):Style|null{
   if(!f||typeof f!=='object'||!field(f.field)||!range(f.default_range)||!f.categories||typeof f.categories!=='object'||Array.isArray(f.categories)||Object.keys(f.categories).length>64||Object.entries(f.categories).some(([k,r])=>!field(k)||!range(r)))return null;
   value.feature_zoom={field:f.field,default_range:[...f.default_range],categories:Object.fromEntries(Object.entries(f.categories).map(([k,r])=>[k,[...r]]))};
  }
+ if(o.line_options===null)value.line_options=null;else if(o.line_options!==undefined){
+  if(!o.line_options||typeof o.line_options!=='object'||Array.isArray(o.line_options)||Object.keys(o.line_options).some(k=>!(k in defaultLineOptions)))return null;
+  const r={...defaultLineOptions,...o.line_options} as LineOptions;
+  if(!['butt','round','square'].includes(r.cap)||!['round','bevel','miter'].includes(r.join)||!Number.isFinite(r.miter_limit)||r.miter_limit<1||r.miter_limit>4||!Array.isArray(r.width_stops)||r.width_stops.length>12||r.width_stops.some((v,i)=>!Array.isArray(v)||v.length!==2||!Number.isInteger(v[0])||v[0]<0||v[0]>22||!Number.isFinite(v[1])||v[1]<.25||v[1]>2||i>0&&v[0]<=r.width_stops[i-1][0]))return null;
+  value.line_options={...r,width_stops:r.width_stops.map(v=>[...v])};
+ }
+ if(o.road_options===null)value.road_options=null;else if(o.road_options!==undefined){
+  if(!o.road_options||typeof o.road_options!=='object'||Array.isArray(o.road_options)||Object.keys(o.road_options).some(k=>!(k in defaultRoadOptions)))return null;
+  const r={...defaultRoadOptions,...o.road_options} as RoadOptions;
+  if(!Number.isFinite(r.max_width_px)||r.max_width_px<.5||r.max_width_px>18||typeof r.width_from_tags!=='boolean'||r.arrows_min_zoom!==null&&(!Number.isInteger(r.arrows_min_zoom)||r.arrows_min_zoom<0||r.arrows_min_zoom>22)||!Number.isFinite(r.bridge_extra_px)||r.bridge_extra_px<0||r.bridge_extra_px>3)return null;
+  value.road_options=r;
+ }
  for(const k of ['road_attributes','civil_symbols_monochrome','civil_symbols_fallback'] as const){if(o[k]!==undefined){if(typeof o[k]!=='boolean')return null;if(o[k]===true)value[k]=true;}}
  if(o.dash===null)value.dash=null;
  else if(Array.isArray(o.dash)&&o.dash.length===2&&o.dash.every(n=>typeof n==='number'&&Number.isFinite(n)&&n>=.5&&n<=256))value.dash=[o.dash[0],o.dash[1]];
@@ -150,7 +165,7 @@ export function topoStyle(l:Layer):Style{
 /** AI/topographic presets change the basic six fields only. Keep explicit
  * advanced symbology valid when the basic line width changes. */
 export function mergeBasicStyle(old:Style,next:Style):Style {
- return {...old,...next,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,feature_zoom:old.feature_zoom};
+ return {...old,...next,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
 }
 export function readTemplates(scope=''):Template[]{try{const raw=JSON.parse(localStorage.getItem(STYLE_KEY+(scope?':'+scope:''))||'[]');if(!Array.isArray(raw))return [];return raw.slice(0,100).flatMap(t=>{const style=normalizeStyle(t?.style);return style&&typeof t.name==='string'&&t.name.trim()?[{name:t.name.slice(0,80),style}]:[]});}catch{return [];}}
 export function saveTemplates(t:Template[],scope=""){try{localStorage.setItem(STYLE_KEY+(scope?":"+scope:""),JSON.stringify(t.slice(0,100)));return true;}catch{return false;}}

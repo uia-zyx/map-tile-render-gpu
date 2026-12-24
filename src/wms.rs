@@ -436,21 +436,57 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
                     return Ok::<_, super::ApiError>((x, y, out));
                 }
                 let mut out = RgbaImage::new(SIZE, SIZE);
-                for &(idx, opacity) in layers.iter() {
+                let mut i = 0;
+                while i < layers.len() {
+                    let (idx, opacity) = layers[i];
                     let cfg = &s.layers[idx].cfg;
                     if opacity == 0. || p.z < cfg.min_zoom || p.z > cfg.max_zoom {
+                        i += 1;
                         continue;
                     }
-                    let bytes = s.tile_wait(idx, tile, gpu).await?;
-                    let img = image::load_from_memory(bytes.as_ref())
-                        .map_err(|e| super::fail(e.into()))?
-                        .to_rgba8();
-                    if img.width() != SIZE || img.height() != SIZE {
-                        return Err(super::bad("source tile has wrong dimensions"));
+                    let road = |j: usize| {
+                        let (idx, a) = layers[j];
+                        let c = &s.layers[idx].cfg;
+                        a == 1.
+                            && c.style.road_attributes
+                            && !matches!(c.kind, super::Kind::Raster | super::Kind::Hillshade)
+                    };
+                    let mut end = i + 1;
+                    if road(i) {
+                        while end < layers.len() {
+                            let (idx, a) = layers[end];
+                            let c = &s.layers[idx].cfg;
+                            if a == 0. || p.z < c.min_zoom || p.z > c.max_zoom || road(end) {
+                                end += 1;
+                            } else {
+                                break;
+                            }
+                        }
                     }
-                    for (dst, src) in out.pixels_mut().zip(img.pixels()) {
-                        composite(dst, *src, opacity);
+                    if end > i + 1 {
+                        let ids: Vec<_> = layers[i..end]
+                            .iter()
+                            .map(|(idx, _)| s.layers[*idx].cfg.id.clone())
+                            .collect();
+                        let opts = super::composite::SharedOptions::parse(ids.len(), None, None)
+                            .map_err(super::bad)?;
+                        let img = super::composite::shared_tile(&s, tile, &ids, &opts, gpu).await?;
+                        for (dst, src) in out.pixels_mut().zip(img.pixels()) {
+                            composite(dst, *src, 1.);
+                        }
+                    } else {
+                        let bytes = s.tile_wait(idx, tile, gpu).await?;
+                        let img = image::load_from_memory(bytes.as_ref())
+                            .map_err(|e| super::fail(e.into()))?
+                            .to_rgba8();
+                        if img.width() != SIZE || img.height() != SIZE {
+                            return Err(super::bad("source tile has wrong dimensions"));
+                        }
+                        for (dst, src) in out.pixels_mut().zip(img.pixels()) {
+                            composite(dst, *src, opacity);
+                        }
                     }
+                    i = end;
                 }
                 Ok::<_, super::ApiError>((x, y, out))
             });

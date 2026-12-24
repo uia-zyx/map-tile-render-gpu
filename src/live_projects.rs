@@ -660,6 +660,14 @@ async fn scoped_ai_chat(
 ) -> ApiResult<Json<Value>> {
     ai_chat::chat(State(s.get(&k).await?), headers, Json(req)).await
 }
+async fn scoped_ai_agent(
+    State(s): State<Service>,
+    AxPath(k): AxPath<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<super::ai_agent::AgentRequest>,
+) -> ApiResult<Json<Value>> {
+    super::ai_agent::run(State(s.get(&k).await?), headers, Json(req)).await
+}
 pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
     let s = Arc::new(Projects {
         store,
@@ -721,6 +729,10 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         .route(
             "/api/projects/{slug}/ai/style/generate",
             post(scoped_ai_generate).layer(DefaultBodyLimit::max(ai::REQUEST_BYTES)),
+        )
+        .route(
+            "/api/projects/{slug}/ai/agent",
+            post(scoped_ai_agent).layer(DefaultBodyLimit::max(super::ai_agent::BODY_BYTES)),
         )
         .route(
             "/api/projects/{slug}/ai/chat",

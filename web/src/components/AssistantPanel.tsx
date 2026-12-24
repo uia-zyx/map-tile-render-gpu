@@ -1,6 +1,7 @@
-import {useEffect,useState} from 'react';
+import {useEffect,useState,lazy,Suspense} from 'react';
 import {Bot,FileText,Settings,Send,ShieldCheck,Check} from 'lucide-react';
 import {getJson,postJson} from '../api';
+const GisAgentPanel=lazy(()=>import('./GisAgentPanel').then(m=>({default:m.GisAgentPanel})));
 import {mergeBasicStyle,normalizeStyle,kindLabel} from '../domain';
 import type {Layer,Style} from '../types';
 
@@ -31,7 +32,8 @@ export function AssistantPanel({active,layers,selected,onPatch,prefix=""}:Props)
  const [status,setStatus]=useState<SettingsStatus|null>(null),[config,setConfig]=useState<Config>(defaultConfig),[key,setKey]=useState(''),[configBusy,setConfigBusy]=useState(false),[settingsMessage,setSettingsMessage]=useState(''),[settingsExpanded,setSettingsExpanded]=useState(true);
  const [chosen,setChosen]=useState<string[]>([]),[message,setMessage]=useState(''),[turns,setTurns]=useState<Turn[]>([]),[busy,setBusy]=useState(false),[chatError,setChatError]=useState('');
  const [file,setFile]=useState<File|null>(null),[pdf,setPdf]=useState<PdfPreview|null>(null),[pdfBusy,setPdfBusy]=useState(false),[pdfError,setPdfError]=useState(''),[includeReference,setIncludeReference]=useState(false),[includeImages,setIncludeImages]=useState(false);
- const [initialized,setInitialized]=useState(false);
+ const [initialized,setInitialized]=useState(false),[agentVisited,setAgentVisited]=useState(false);
+ useEffect(()=>{if(active)setAgentVisited(true)},[active]);
  async function reloadSettings(){try{const s=await getJson<SettingsStatus>('/ai/settings');setStatus(s);if(s.configured?.router==='openai'||s.configured?.router==='openrouter'){setConfig({...s.configured,router:s.configured.router})}}catch{setStatus(null);setSettingsMessage('Настройки ассистента недоступны на этом сервере.');}}
  useEffect(()=>{if(active){setIncludeReference(false);setIncludeImages(false);void reloadSettings()}},[active]);
  useEffect(()=>{if(!initialized&&selected&&layers.some(l=>l.id===selected)){setChosen([selected]);setInitialized(true)}},[selected,layers,initialized]);
@@ -83,6 +85,7 @@ export function AssistantPanel({active,layers,selected,onPatch,prefix=""}:Props)
  const title=(id:string)=>layers.find(l=>l.id===id)?.title??'Слой недоступен';
  return <section className="assistant-panel" aria-label="ИИ ассистент">
   <header className="assistant-heading"><Bot size={23}/><div><h2>ИИ-ассистент карты</h2><p>Обсуждайте оформление, получайте предложения и применяйте их вручную.</p></div></header>
+  {(active||agentVisited)&&<Suspense fallback={<p className="small muted">Загрузка инструментов агента…</p>}><GisAgentPanel prefix={prefix} active={active} layers={layers}/></Suspense>}
   <div className="assistant-note">В модель отправляются ваш текст, короткая история диалога, типы выбранных слоёв и параметры стилей. Автоматически из проекта не передаются названия/ID источников, геометрия, атрибуты, координаты, пути и пароли. Внешний запрос может тарифицироваться. OpenRouter может передавать текст провайдеру выбранной модели. Не вводите секреты.</div>
   <details className="assistant-section" open={settingsExpanded} onToggle={e=>setSettingsExpanded(e.currentTarget.open)}>
    <summary><Settings size={15}/> Провайдер и ключ</summary>

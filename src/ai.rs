@@ -454,6 +454,19 @@ pub(crate) mod provider {
             self.send(self.structured_request(name, system, data, schema))
                 .await
         }
+        /// Agent caller validates the model against the operator's allowlist.
+        pub(crate) async fn structured_model(
+            &self,
+            model: &str,
+            name: &str,
+            system: &str,
+            data: Value,
+            schema: Value,
+        ) -> Result<String, ProviderError> {
+            let mut request = self.structured_request(name, system, data, schema);
+            request["model"] = json!(model);
+            self.send(request).await
+        }
         /// Chat Completions multimodal content is used only for separately
         /// authorized, normalized inline PNGs. No files API or remote image URL.
         pub(crate) async fn structured_with_images(

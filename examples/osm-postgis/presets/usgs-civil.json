@@ -934,7 +934,7 @@
               0.2784,
               1
             ],
-            "width": 0.95,
+            "width": 0.66,
             "point": [
               0.38,
               0.22,
@@ -950,7 +950,7 @@
                 0.9412,
                 0.75
               ],
-              "width": 1.6
+              "width": 1.08
             },
             "label": {
               "field": "name",
@@ -1012,7 +1012,40 @@
                 ]
               }
             },
-            "road_attributes": true
+            "road_attributes": true,
+            "line_options": {
+              "cap": "round",
+              "join": "round",
+              "miter_limit": 2,
+              "width_stops": [
+                [
+                  1,
+                  0.68
+                ],
+                [
+                  10,
+                  0.82
+                ],
+                [
+                  16,
+                  0.95
+                ],
+                [
+                  20,
+                  1
+                ],
+                [
+                  22,
+                  1.08
+                ]
+              ]
+            },
+            "road_options": {
+              "max_width_px": 5.5,
+              "width_from_tags": true,
+              "arrows_min_zoom": 19,
+              "bridge_extra_px": 0.6
+            }
           },
           "visible": true,
           "opacity": 1,
@@ -1037,7 +1070,7 @@
               0.2039,
               0.92
             ],
-            "width": 0.72,
+            "width": 0.5,
             "point": [
               0.38,
               0.22,
@@ -1087,7 +1120,40 @@
                 ]
               }
             },
-            "road_attributes": true
+            "road_attributes": true,
+            "line_options": {
+              "cap": "round",
+              "join": "round",
+              "miter_limit": 2,
+              "width_stops": [
+                [
+                  1,
+                  0.68
+                ],
+                [
+                  10,
+                  0.82
+                ],
+                [
+                  16,
+                  0.95
+                ],
+                [
+                  20,
+                  1
+                ],
+                [
+                  22,
+                  1.08
+                ]
+              ]
+            },
+            "road_options": {
+              "max_width_px": 5.5,
+              "width_from_tags": true,
+              "arrows_min_zoom": 19,
+              "bridge_extra_px": 0.6
+            }
           },
           "visible": true,
           "opacity": 1,
@@ -1112,7 +1178,7 @@
               0.6667,
               1
             ],
-            "width": 2.0,
+            "width": 1.4,
             "point": [
               0.38,
               0.22,
@@ -1128,7 +1194,7 @@
                 0.2824,
                 0.95
               ],
-              "width": 3.15
+              "width": 2.15
             },
             "label": {
               "field": "name",
@@ -1177,7 +1243,40 @@
                 ]
               }
             },
-            "road_attributes": true
+            "road_attributes": true,
+            "line_options": {
+              "cap": "round",
+              "join": "round",
+              "miter_limit": 2,
+              "width_stops": [
+                [
+                  1,
+                  0.68
+                ],
+                [
+                  10,
+                  0.82
+                ],
+                [
+                  16,
+                  0.95
+                ],
+                [
+                  20,
+                  1
+                ],
+                [
+                  22,
+                  1.08
+                ]
+              ]
+            },
+            "road_options": {
+              "max_width_px": 5.5,
+              "width_from_tags": true,
+              "arrows_min_zoom": 19,
+              "bridge_extra_px": 0.6
+            }
           },
           "visible": true,
           "opacity": 1,
@@ -1202,7 +1301,7 @@
               0.2863,
               1
             ],
-            "width": 2.95,
+            "width": 2.06,
             "point": [
               0.38,
               0.22,
@@ -1218,7 +1317,7 @@
                 0.2078,
                 1
               ],
-              "width": 4.4
+              "width": 3.0
             },
             "label": {
               "field": "name",
@@ -1275,7 +1374,40 @@
                 ]
               }
             },
-            "road_attributes": true
+            "road_attributes": true,
+            "line_options": {
+              "cap": "round",
+              "join": "round",
+              "miter_limit": 2,
+              "width_stops": [
+                [
+                  1,
+                  0.68
+                ],
+                [
+                  10,
+                  0.82
+                ],
+                [
+                  16,
+                  0.95
+                ],
+                [
+                  20,
+                  1
+                ],
+                [
+                  22,
+                  1.08
+                ]
+              ]
+            },
+            "road_options": {
+              "max_width_px": 5.5,
+              "width_from_tags": true,
+              "arrows_min_zoom": 19,
+              "bridge_extra_px": 0.6
+            }
           },
           "visible": true,
           "opacity": 1,

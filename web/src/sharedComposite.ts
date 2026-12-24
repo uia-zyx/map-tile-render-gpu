@@ -24,3 +24,12 @@ export function compositeTileUrl(c:SharedComposite,renderer:Renderer,prefix='',a
 export function applyWmsShared(q:URLSearchParams,c:SharedComposite){
  q.set('LAYERS',c.layers.join(','));q.set('DECLUTTER','shared');q.set('BUFFER',String(c.buffer));q.set('PRIORITIES',c.priorities.join(','));
 }
+
+/** Only consecutive saved, fully opaque road layers can be rendered as one PNG.
+ * Retain order and fall back for dirty styles/opacity; no hidden persistence. */
+export function roadNetworkGroups(layers:Layer[]):(Layer|{id:string;group:SharedComposite})[]{
+ const active=layers.filter(l=>l.visible&&l.opacity>0),out:(Layer|{id:string;group:SharedComposite})[]=[];
+ let run:Layer[]=[];const flush=()=>{if(run.length>1){out.push({id:'@roads:'+run.map(l=>l.id).join(','),group:{layers:run.map(l=>l.id),priorities:run.map((_,i)=>i),buffer:4}})}else out.push(...run);run=[];};
+ for(const l of active){if(l.style?.road_attributes&&!l.override&&l.opacity===1&&l.serverOpacity===1&&!['raster','hillshade'].includes(l.kind)){run.push(l);if(run.length===MAX_SHARED_LAYERS)flush();}else{flush();out.push(l);}}
+ flush();return out;
+}

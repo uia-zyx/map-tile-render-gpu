@@ -2221,7 +2221,7 @@
           0.92,
           1
         ],
-        "width": 1.25,
+        "width": 0.88,
         "point": [
           0.38,
           0.22,
@@ -2237,7 +2237,7 @@
             0.31,
             0.8
           ],
-          "width": 2.2
+          "width": 1.5
         },
         "generalization": {
           "max_zoom": 16,
@@ -2311,7 +2311,40 @@
             ]
           }
         },
-        "road_attributes": true
+        "road_attributes": true,
+        "line_options": {
+          "cap": "round",
+          "join": "round",
+          "miter_limit": 2,
+          "width_stops": [
+            [
+              1,
+              0.68
+            ],
+            [
+              10,
+              0.82
+            ],
+            [
+              16,
+              0.95
+            ],
+            [
+              20,
+              1
+            ],
+            [
+              22,
+              1.08
+            ]
+          ]
+        },
+        "road_options": {
+          "max_width_px": 5.5,
+          "width_from_tags": true,
+          "arrows_min_zoom": 19,
+          "bridge_extra_px": 0.6
+        }
       },
       "min_zoom": 12
     },
@@ -2332,7 +2365,7 @@
           0.34,
           0.86
         ],
-        "width": 0.72,
+        "width": 0.5,
         "point": [
           0.38,
           0.22,
@@ -2391,7 +2424,40 @@
             ]
           }
         },
-        "road_attributes": true
+        "road_attributes": true,
+        "line_options": {
+          "cap": "round",
+          "join": "round",
+          "miter_limit": 2,
+          "width_stops": [
+            [
+              1,
+              0.68
+            ],
+            [
+              10,
+              0.82
+            ],
+            [
+              16,
+              0.95
+            ],
+            [
+              20,
+              1
+            ],
+            [
+              22,
+              1.08
+            ]
+          ]
+        },
+        "road_options": {
+          "max_width_px": 5.5,
+          "width_from_tags": true,
+          "arrows_min_zoom": 19,
+          "bridge_extra_px": 0.6
+        }
       },
       "min_zoom": 14
     },
@@ -2412,7 +2478,7 @@
           0.76,
           1
         ],
-        "width": 2.1,
+        "width": 1.47,
         "point": [
           0.38,
           0.22,
@@ -2428,7 +2494,7 @@
             0.25,
             0.95
           ],
-          "width": 3.7
+          "width": 2.51
         },
         "label": {
           "field": "name",
@@ -2486,7 +2552,40 @@
             ]
           }
         },
-        "road_attributes": true
+        "road_attributes": true,
+        "line_options": {
+          "cap": "round",
+          "join": "round",
+          "miter_limit": 2,
+          "width_stops": [
+            [
+              1,
+              0.68
+            ],
+            [
+              10,
+              0.82
+            ],
+            [
+              16,
+              0.95
+            ],
+            [
+              20,
+              1
+            ],
+            [
+              22,
+              1.08
+            ]
+          ]
+        },
+        "road_options": {
+          "max_width_px": 5.5,
+          "width_from_tags": true,
+          "arrows_min_zoom": 19,
+          "bridge_extra_px": 0.6
+        }
       },
       "min_zoom": 9
     },
@@ -2507,7 +2606,7 @@
           0.43,
           1
         ],
-        "width": 2.8,
+        "width": 1.96,
         "point": [
           0.38,
           0.22,
@@ -2523,7 +2622,7 @@
             0.17,
             1
           ],
-          "width": 4.7
+          "width": 3.2
         },
         "label": {
           "field": "name",
@@ -2589,7 +2688,40 @@
             ]
           }
         },
-        "road_attributes": true
+        "road_attributes": true,
+        "line_options": {
+          "cap": "round",
+          "join": "round",
+          "miter_limit": 2,
+          "width_stops": [
+            [
+              1,
+              0.68
+            ],
+            [
+              10,
+              0.82
+            ],
+            [
+              16,
+              0.95
+            ],
+            [
+              20,
+              1
+            ],
+            [
+              22,
+              1.08
+            ]
+          ]
+        },
+        "road_options": {
+          "max_width_px": 5.5,
+          "width_from_tags": true,
+          "arrows_min_zoom": 19,
+          "bridge_extra_px": 0.6
+        }
       },
       "min_zoom": 5
     },

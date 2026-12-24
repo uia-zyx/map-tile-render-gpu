@@ -796,6 +796,71 @@ pub async fn project_query_preview(
         .map_err(|e| (e.0, e.1))?;
     preview_query(&table, filter.as_ref(), req.limit).map_err(bad_request)
 }
+/// Read-only, bounded sampling tool for explicitly enabled AI agents.
+/// Only administrator-allowlisted scalar columns of the selected catalog leaf;
+/// no raw SQL, geometry, DDL, credentials, or unrestricted relation names.
+pub async fn agent_sample(
+    catalog: &Catalog,
+    binding: &LeafBinding,
+    columns: &[String],
+    extra: Option<FilterExpr>,
+    limit: u32,
+    allowed: &[String],
+) -> Result<Value> {
+    ensure!(
+        (1..=20).contains(&limit)
+            && (1..=8).contains(&columns.len())
+            && columns.iter().all(|c| allowed.contains(c))
+            && columns.iter().collect::<HashSet<_>>().len() == columns.len(),
+        "invalid or unapproved agent sample columns/limit"
+    );
+    fn permitted_filter(f: &FilterExpr, allowed: &[String]) -> bool {
+        match f {
+            FilterExpr::And { children } | FilterExpr::Or { children } => {
+                children.iter().all(|c| permitted_filter(c, allowed))
+            }
+            _ => f
+                .comparison()
+                .is_some_and(|(c, _, _)| allowed.iter().any(|a| a == c)),
+        }
+    }
+    ensure!(
+        extra.as_ref().is_none_or(|f| permitted_filter(f, allowed)),
+        "agent filter uses an unapproved column"
+    );
+    let filter = preview_bound_filter(binding, extra, limit)?;
+    let _permit = catalog
+        .permits
+        .try_acquire()
+        .context("PostGIS catalog busy")?;
+    let dsn = catalog.leaf_dsn(binding)?;
+    let (mut client, connection) =
+        timeout(METADATA_TIMEOUT, tokio_postgres::connect(&dsn, NoTls)).await??;
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let result=timeout(METADATA_TIMEOUT,async {
+        let tx=client.build_transaction().read_only(true).start().await?;
+        tx.batch_execute("SET LOCAL statement_timeout = '4s'; SET LOCAL lock_timeout = '1s'; SET LOCAL search_path = pg_catalog, public; SET LOCAL idle_in_transaction_session_timeout = '6s';").await?;
+        let table=inspect_table(&tx,&binding.table).await?;
+        // Identifier validation is independent of model output; only discovered
+        // builtin scalar columns may be cast. Limit each cell at the database.
+        for c in columns {identifier(c)?;ensure!(table.columns.iter().any(|m| m.name==*c && !matches!(m.kind,ColumnKind::Geometry|ColumnKind::Unsupported)),"unsupported agent sample column");}
+        let projection=columns.iter().map(|c|format!("left(t.\"{c}\"::text,256)")).collect::<Vec<_>>().join(", ");
+        let comp=filter.as_ref().map(|f|compile_filter(f,&table,1)).transpose()?;
+        let clause=comp.as_ref().map_or(String::new(),|c|format!(" WHERE {}",c.predicate));
+        let mut params:Vec<&(dyn ToSql+Sync)>=comp.as_ref().map(|c|c.parameters.iter().map(BoundValue::as_sql).collect()).unwrap_or_default();
+        let lim=i64::from(limit);params.push(&lim);
+        let sql=format!("SELECT {projection} FROM \"{}\".\"{}\" AS t{clause} LIMIT ${}::bigint",table.schema,table.table,params.len());
+        let rows=tx.query(&sql,&params).await?;
+        let data=rows.iter().map(|r| (0..columns.len()).map(|i|r.get::<_,Option<String>>(i)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        tx.commit().await?;
+        Ok::<_,anyhow::Error>(json!({"columns":columns,"rows":data,"limit":limit,"executed":true,"sample_only":true,"cells_truncated_to_chars":256}))
+    }).await;
+    drop(client);
+    task.abort();
+    result?
+}
 fn preview_bound_filter(
     binding: &LeafBinding,
     extra: Option<FilterExpr>,
@@ -1137,5 +1202,20 @@ mod tests {
         let query = preview_query(&metadata, Some(&filter), 10).unwrap();
         assert_eq!(query["executed"], false);
         assert!(query["sql"].as_str().unwrap().contains("$1::text"));
+        let binding = LeafBinding {
+            source_id: "city".into(),
+            table: c.resolve("city", "places").unwrap().1.clone(),
+            filter: Some(filter),
+        };
+        let approved = vec!["id".to_owned()];
+        let result = agent_sample(&c, &binding, &approved, None, 10, &approved)
+            .await
+            .unwrap();
+        assert_eq!(result["rows"], json!([["A"]]));
+        assert!(
+            agent_sample(&c, &binding, &["geom".into()], None, 10, &approved)
+                .await
+                .is_err()
+        );
     }
 }

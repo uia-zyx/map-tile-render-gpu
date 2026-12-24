@@ -1,6 +1,6 @@
 import {describe,it,expect} from 'vitest';
 import type {Layer} from './types';
-import {sharedSelection,compositeTileUrl,applyWmsShared,possibleSharedOverlay,sharedLayerLimit} from './sharedComposite';
+import {sharedSelection,compositeTileUrl,applyWmsShared,possibleSharedOverlay,sharedLayerLimit,roadNetworkGroups} from './sharedComposite';
 const layer=(id:string):Layer=>({id,title:id,kind:'geojson',opacity:1,serverOpacity:1,visible:true,min_zoom:0,max_zoom:22,style:null,override:null});
 describe('shared composition',()=>{
  it('preserves paint order and explicit priority, uses scoped XYZ and same WMS order',()=>{
@@ -28,5 +28,11 @@ describe('shared composition',()=>{
   expect(sharedSelection([layer('a')],{},33).config).toBeNull();
   expect(sharedSelection(Array.from({length:9},(_,i)=>layer(String(i))),{},4).config).toBeNull();
   expect(sharedSelection([layer('a'),{...layer('b'),visible:false}],{},4).config?.layers).toEqual(['a']);
+ });
+ it('groups only adjacent saved opaque road layers and preserves intervening layers',()=>{
+ const road=(id:string)=>({...layer(id),style:{fill:[0,0,0,0],stroke:[0,0,0,1],point:[0,0,0,0],width:1,radius:0,generalize:false,road_attributes:true}} as Layer);
+ const a=road('a'),b=road('b'),c=road('c');
+ expect(roadNetworkGroups([a,b,layer('water'),c]).map(x=>x.id)).toEqual(['@roads:a,b','water','c']);
+ expect(roadNetworkGroups([a,{...b,override:b.style},c]).map(x=>x.id)).toEqual(['a','b','c']);
  });
 });
