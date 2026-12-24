@@ -15,7 +15,8 @@ use rstar::{RTree, RTreeObject, AABB};
 use std::{cmp::Ordering, collections::BTreeSet};
 
 pub const SHARED_QUERY_PADDING: f64 = 1200.;
-const MAX_SHARED_FEATURES: usize = 16_384;
+pub const MAX_SHARED_FEATURES: usize = 16_384;
+pub const MAX_SHARED_OVERLAY_LAYERS: usize = 8;
 const MAX_SHARED_CHECKS: usize = 2_000_000;
 
 pub(crate) struct SharedFeature {
@@ -37,6 +38,56 @@ pub struct OverlayLayer<'a> {
     pub style: &'a Style,
     pub marker: Option<(&'a MarkerLayout, &'a RgbaImage)>,
 }
+/// Owned, bounded candidate data; no references to the original Scene are
+/// retained. A caller may release a dynamic geometry source after base paint.
+#[derive(Default)]
+pub struct CollectedFeatures(Vec<SharedFeature>);
+impl CollectedFeatures {
+    pub fn collect(
+        scene: &Scene,
+        tile: Tile,
+        style: &Style,
+        marker: Option<&MarkerLayout>,
+        remaining: usize,
+    ) -> Result<Self> {
+        style.validate()?;
+        if style.point_asset.is_some() && marker.is_none() {
+            bail!("point image layout required for shared selection");
+        }
+        let meta = scene.metadata();
+        let labels = style.label.as_ref().is_some_and(|s| s.active(tile.z));
+        let marks = meta.point_parts > 0
+            && marker.map_or(
+                style.radius > 0. && style.point[3] > 0.,
+                MarkerLayout::visible,
+            );
+        // Pure background layers need neither a features scan nor retention.
+        if !labels && !marks {
+            return Ok(Self::default());
+        }
+        Ok(Self(scene.shared_features(
+            tile,
+            style,
+            marker,
+            remaining.min(MAX_SHARED_FEATURES),
+        )?))
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+/// Paint metadata independent of the source geometry; collection is already
+/// complete and the shared candidate budget has been enforced.
+pub struct OverlayPaint<'a> {
+    pub id: &'a str,
+    pub priority: i32,
+    pub opacity: f32,
+    pub style: &'a Style,
+    pub marker: Option<(&'a MarkerLayout, &'a RgbaImage)>,
+}
 struct Ranked {
     layer: usize,
     feature: SharedFeature,
@@ -52,7 +103,7 @@ impl RTreeObject for Entry {
         self.bounds
     }
 }
-fn order(a: &Ranked, b: &Ranked, layers: &[OverlayLayer<'_>]) -> Ordering {
+fn order(a: &Ranked, b: &Ranked, layers: &[OverlayPaint<'_>]) -> Ordering {
     layers[b.layer]
         .priority
         .cmp(&layers[a.layer].priority)
@@ -65,7 +116,7 @@ fn order(a: &Ranked, b: &Ranked, layers: &[OverlayLayer<'_>]) -> Ordering {
 }
 fn select(
     mut candidates: Vec<Ranked>,
-    layers: &[OverlayLayer<'_>],
+    layers: &[OverlayPaint<'_>],
     buffer: f64,
 ) -> Result<Vec<Ranked>> {
     if candidates.len() > MAX_SHARED_FEATURES {
@@ -136,31 +187,73 @@ pub fn paint_shared(
     buffer: f64,
     rgba: &mut [u8],
 ) -> Result<usize> {
-    if layers.len() > 8
+    // Existing small library API remains strict, including validation of
+    // transparent layers. Server collection uses paint_collected below.
+    let paint: Vec<_> = layers
+        .iter()
+        .map(|l| OverlayPaint {
+            id: l.id,
+            priority: l.priority,
+            opacity: l.opacity,
+            style: l.style,
+            marker: l.marker,
+        })
+        .collect();
+    validate_paint(&paint, buffer, rgba)?;
+    let mut remaining = MAX_SHARED_FEATURES;
+    let mut collected = Vec::with_capacity(layers.len());
+    for l in layers {
+        let features = if l.opacity == 0. {
+            CollectedFeatures::default()
+        } else {
+            CollectedFeatures::collect(l.scene, tile, l.style, l.marker.map(|m| m.0), remaining)?
+        };
+        remaining -= features.len();
+        collected.push(features);
+    }
+    paint_collected(&paint, collected, tile, buffer, rgba)
+}
+fn validate_paint(layers: &[OverlayPaint<'_>], buffer: f64, rgba: &[u8]) -> Result<()> {
+    if layers.len() > MAX_SHARED_OVERLAY_LAYERS
         || !buffer.is_finite()
         || !(0. ..=32.).contains(&buffer)
         || rgba.len() != SIZE as usize * SIZE as usize * 4
     {
         bail!("invalid shared overlay size, buffer or layer count");
     }
-    let mut candidates = Vec::new();
     let mut ids = BTreeSet::new();
-    for (layer, l) in layers.iter().enumerate() {
+    for l in layers {
         if !ids.insert(l.id) || !l.opacity.is_finite() || !(0. ..=1.).contains(&l.opacity) {
             bail!("invalid or duplicate shared overlay layer");
         }
+    }
+    Ok(())
+}
+pub fn paint_collected(
+    layers: &[OverlayPaint<'_>],
+    collected: Vec<CollectedFeatures>,
+    tile: Tile,
+    buffer: f64,
+    rgba: &mut [u8],
+) -> Result<usize> {
+    validate_paint(layers, buffer, rgba)?;
+    if collected.len() != layers.len() {
+        bail!("shared overlay metadata does not match candidates");
+    }
+    let mut candidates = Vec::new();
+    for (layer, (l, features)) in layers.iter().zip(collected).enumerate() {
         if l.opacity == 0. {
             continue;
         }
-        for feature in l
-            .scene
-            .shared_features(tile, l.style, l.marker.map(|m| m.0))?
-        {
-            if candidates.len() >= MAX_SHARED_FEATURES {
-                bail!("shared overlay candidate budget exceeded");
-            }
-            candidates.push(Ranked { layer, feature });
+        if features.len() > MAX_SHARED_FEATURES - candidates.len() {
+            bail!("shared overlay candidate budget exceeded");
         }
+        candidates.extend(
+            features
+                .0
+                .into_iter()
+                .map(|feature| Ranked { layer, feature }),
+        );
     }
     let selected = select(candidates, layers, buffer)?;
     let mut by_layer: Vec<Vec<SharedFeature>> = (0..layers.len()).map(|_| Vec::new()).collect();
@@ -246,6 +339,34 @@ mod tests {
             }),
             ..Style::default()
         }
+    }
+    #[test]
+    fn collected_budget_and_inactive_labels_are_explicit() {
+        let tile = Tile::new(1, 0, 1).unwrap();
+        let pts = point([-0.5, -4.], 1., "P");
+        let marked = style([1., 0., 0., 1.]);
+        assert!(CollectedFeatures::collect(&pts, tile, &marked, None, 0).is_err());
+        assert_eq!(
+            CollectedFeatures::collect(&pts, tile, &marked, None, 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        let line = Scene::new(serde_json::json!({"type":"Feature","properties":{"name":"L"},"geometry":{"type":"LineString","coordinates":[[-100.,-4.],[-5.,-4.]]}}).to_string().parse().unwrap()).unwrap();
+        let mut no_label = marked.clone();
+        no_label.label = None;
+        assert!(CollectedFeatures::collect(&line, tile, &no_label, None, 0)
+            .unwrap()
+            .is_empty());
+        let mut inactive = marked.clone();
+        inactive.label.as_mut().unwrap().min_zoom = 2;
+        assert!(CollectedFeatures::collect(&line, tile, &inactive, None, 0)
+            .unwrap()
+            .is_empty());
+        assert!(!CollectedFeatures::collect(&line, tile, &marked, None, 1).unwrap().is_empty());
+        assert!(CollectedFeatures::collect(&line, tile, &marked, None, 0).is_err());
+        let distant = Tile::new(18, 0, 0).unwrap();
+        assert!(CollectedFeatures::collect(&pts, distant, &marked, None, 0).unwrap().is_empty());
     }
     #[test]
     fn actual_shared_priority_bundles_across_edge_and_same_point() {
@@ -346,7 +467,7 @@ mod tests {
         let right = Tile::new(1, 1, 1).unwrap();
         let mut wide = vec![0; 512 * 256 * 4];
         let f = b
-            .shared_features(left, &blue, Some(&layout))
+            .shared_features(left, &blue, Some(&layout), MAX_SHARED_FEATURES)
             .unwrap()
             .remove(0);
         let anchor = f.anchor;

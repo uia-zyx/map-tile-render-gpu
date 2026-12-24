@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan} from './domain';
+import {availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan,wmsFailureMessage} from './domain';
 const style={fill:[.1,.2,.3,.4],stroke:[0,0,0,1],point:[1,0,0,1],width:1,radius:3,generalize:true};
 describe('cartographic client invariants',()=>{
  it('supports full Monaco WMS and estimates bounded server source zoom',()=>{
@@ -11,6 +11,13 @@ describe('cartographic client invariants',()=>{
   for(const n of [0,33,1.5,NaN])expect(wmsPlan(bbox,512,512,n)).toBeNull();
   for(const n of [0,2049,1.5,Infinity])expect(wmsPlan(bbox,n,512,19)).toBeNull();
   expect(wmsPlan(null,512,512,19)).toBeNull();
+ });
+ it('explains bounded WMS admission and timeout without raw XML',()=>{
+  const xml='<ServiceExceptionReport>WMS renderer busy; retry</ServiceExceptionReport>';
+  expect(wmsFailureMessage(503,xml)).toContain('повторите скачивание');
+  expect(wmsFailureMessage(503,xml)).not.toContain('ServiceExceptionReport');
+  expect(wmsFailureMessage(504,xml)).toContain('Уменьшите область');
+  expect(wmsFailureMessage(400,'x'.repeat(300))).toBe('HTTP 400 · '+'x'.repeat(180));
  });
  it('partitions full-world z14 without enumerating tiles',()=>{const r=tileRange([-HALF,-HALF,HALF,HALF],14);expect(tileCount(r)).toBe(16384**2);const first=exportPart(r,4,4096,0),last=exportPart(r,4,4096,first.parts-1);expect(first.parts).toBe(262144);expect(tileCount(last.range)*4).toBeLessThanOrEqual(4096);expect(last.range.x_max).toBe(16383);expect(last.range.y_max).toBe(16383);});
  it('rejects invalid extent and enumerates exact tile cover',()=>{expect(validBounds([1,0,0,2])).toBe(false);expect(validBounds([-HALF-1,0,0,2])).toBe(false);expect(tileRange([-HALF,0,0,HALF],1)).toEqual({x_min:0,x_max:0,y_min:0,y_max:0});});

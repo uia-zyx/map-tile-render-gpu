@@ -1,16 +1,18 @@
 import {useEffect,useMemo,useState} from 'react';
 import {Download,FileJson,Image,SquareDashed,LocateFixed,Layers3} from 'lucide-react';
 import type {Bounds,ExportCaps,Layer,Renderer} from '../types';
-import {clamp,download,exportPart,tileCount,tileRange,tileUrl,validBounds,validCaps,wmsPlan,WMS_MAX_LAYERS,WMS_MAX_DIM,WMS_MAX_TILES} from '../domain';
+import {clamp,download,exportPart,tileCount,tileRange,tileUrl,validBounds,validCaps,wmsPlan,wmsFailureMessage,WMS_MAX_LAYERS,WMS_MAX_DIM,WMS_MAX_TILES} from '../domain';
 import {optionalJson} from '../api';
-import {applyWmsShared,compositeTileUrl,type SharedComposite} from '../sharedComposite';
+import {applyWmsShared,compositeTileUrl,sharedLayerLimit,type SharedComposite} from '../sharedComposite';
 type Props={shared?:SharedComposite|null;prefix?:string;layers:Layer[];renderer:Renderer;paper:boolean;zoom:number;bounds:Bounds|null;selecting:boolean;onBounds:(b:Bounds|null)=>void;selectRegion:()=>void;viewRegion:()=>void};
 export function ExportPanel(p:Props){
  const [coords,setCoords]=useState<string[]>(['','','','']),[w,setW]=useState(1024),[h,setH]=useState(768),[caps,setCaps]=useState<ExportCaps|null>(null),[busy,setBusy]=useState(false),[status,setStatus]=useState(''),[group,setGroup]=useState(0),[part,setPart]=useState(0);
  useEffect(()=>{setCoords(p.bounds?p.bounds.map(v=>String(Math.round(v*100)/100)):['','','','']);if(p.bounds){const ratio=(p.bounds[2]-p.bounds[0])/(p.bounds[3]-p.bounds[1]);setW(ratio>=1?1024:clamp(Math.round(1024*ratio),1,2048));setH(ratio>=1?clamp(Math.round(1024/ratio),1,2048):1024);}setPart(0);},[p.bounds]);
  useEffect(()=>{const ctrl=new AbortController();optionalJson<unknown>((p.prefix??'')+'/exports/xyz/capabilities',ctrl.signal).then(v=>setCaps(validCaps(v)?v:null)).catch(()=>setCaps(null));return()=>ctrl.abort();},[p.prefix]);
  const active=p.layers.filter(l=>l.visible&&l.opacity>0),xyz=p.shared?active:active.filter(l=>p.zoom>=l.min_zoom&&p.zoom<=l.max_zoom),valid=validBounds(p.bounds),range=valid?tileRange(p.bounds!,p.zoom):null,count=range?tileCount(range):0;
- const groups=caps?Math.max(1,Math.ceil(xyz.length/caps.max_layers)):1,idx=Math.min(group,groups-1),chosen=caps?xyz.slice(idx*caps.max_layers,(idx+1)*caps.max_layers):[];
+ const exportLimit=caps?(p.shared?sharedLayerLimit(caps.max_shared_layers):caps.max_layers):0;
+ // Shared export is one composition; splitting its layer list would change placement.
+ const groups=caps&&!p.shared?Math.max(1,Math.ceil(xyz.length/exportLimit)):1,idx=Math.min(group,groups-1),chosen=caps?(p.shared?(xyz.length<=exportLimit?xyz:[]):xyz.slice(idx*exportLimit,(idx+1)*exportLimit)):[];
  const partition=useMemo(()=>caps&&range&&chosen.length?exportPart(range,chosen.length,caps.max_tiles,part):null,[caps,range?.x_min,range?.x_max,range?.y_min,range?.y_max,chosen.length,part]);
  function editCoord(i:number,value:string){const next=[...coords];next[i]=value;setCoords(next);}
  function applyCoords(){const b=coords.map(Number);if(coords.some(v=>!v.trim())||!validBounds(b)){setStatus('Укажите корректные границы EPSG:3857');return;}p.onBounds(b);setStatus('Область обновлена.');}
@@ -19,7 +21,7 @@ export function ExportPanel(p:Props){
   if(!wms||!p.bounds||busy)return;setBusy(true);setStatus('Сервер формирует PNG…');
   const q=new URLSearchParams({SERVICE:'WMS',VERSION:'1.1.1',REQUEST:'GetMap',SRS:'EPSG:3857',BBOX:p.bounds!.join(','),WIDTH:String(w),HEIGHT:String(h),LAYERS:active.map(l=>l.id).join(','),STYLES:'',FORMAT:'image/png',TRANSPARENT:p.paper?'FALSE':'TRUE'});
   if(p.paper)q.set('BGCOLOR','0xF4EDDD');if(p.renderer!=='auto')q.set('renderer',p.renderer);if(p.shared)applyWmsShared(q,p.shared);
-  try{const r=await fetch((p.prefix??'')+'/wms?'+q);if(!r.ok||!r.headers.get('content-type')?.includes('image/png'))throw Error('HTTP '+r.status+' · '+(await r.text()).slice(0,180));download(await r.blob(),'map-wms-'+w+'x'+h+'.png');setStatus('PNG получен и передан на скачивание.');}catch(e){setStatus('Не удалось сформировать PNG: '+(e instanceof Error?e.message:'ошибка'));}finally{setBusy(false);}
+  try{const r=await fetch((p.prefix??'')+'/wms?'+q);if(!r.ok||!r.headers.get('content-type')?.includes('image/png'))throw Error(wmsFailureMessage(r.status,await r.text()));download(await r.blob(),'map-wms-'+w+'x'+h+'.png');setStatus('PNG получен и передан на скачивание.');}catch(e){setStatus('Не удалось сформировать PNG: '+(e instanceof Error?e.message:'ошибка'));}finally{setBusy(false);}
  }
  function plan(){if(!range||!xyz.length)return;const composite=p.shared?{format:'xyz-composite-plan-v1',crs:'EPSG:3857',bbox:p.bounds,zoom:p.zoom,tile_size:256,tile_range:range,tiles:count,shared_declutter:p.shared,url:compositeTileUrl(p.shared,p.renderer,p.prefix,true),note:'План общего PNG, изображения не включены.'}:null;download(new Blob([JSON.stringify(composite??{format:'xyz-render-plan-v1',crs:'EPSG:3857',bbox:p.bounds,zoom:p.zoom,tile_size:256,tile_range:range,tiles_per_layer:count,layers:xyz.map(l=>({id:l.id,title:l.title,opacity:l.opacity,url:tileUrl(l,p.renderer,true,p.prefix)})),note:'План описывает запросы, тайлы не включены.'},null,2)],{type:'application/json'}),'xyz-plan-z'+p.zoom+'.json');setStatus('План XYZ передан на скачивание; изображения не рендерились.');}
  function zip(){
@@ -42,7 +44,8 @@ export function ExportPanel(p:Props){
   </div>
   <div className="inspector-section"><div className="section-title"><Download size={16}/> Пакет тайлов · ZIP</div>
    {!caps?<p className="muted small">Серверный ZIP-экспорт недоступен. Можно скачать план запросов ниже.</p>:<>
-    <p className="small muted">До {caps.max_tiles.toLocaleString('ru-RU')} тайлов × слои за часть · {caps.max_layers} слоёв · {Math.round(caps.max_bytes/1048576)} МБ. {p.shared?"Общий архив PNG: приоритеты, отступ и состав слоёв записаны в manifest.json. Используются сохранённые стили и прозрачность.":"Учитывает применённые стили. Прозрачность слоя сохраняется в manifest.json; PNG отдельных слоёв не компонуются."}</p>
+    <p className="small muted">До {caps.max_tiles.toLocaleString('ru-RU')} тайлов × слои за часть · {exportLimit} слоёв · {Math.round(caps.max_bytes/1048576)} МБ. {p.shared?"Общий архив PNG: приоритеты, отступ и состав слоёв записаны в manifest.json. Используются сохранённые стили и прозрачность.":"Учитывает применённые стили. Прозрачность слоя сохраняется в manifest.json; PNG отдельных слоёв не компонуются."}</p>
+    {p.shared&&xyz.length>exportLimit&&<p className="small muted">Общий архив не делится по слоям. Уменьшите число слоёв до {exportLimit}.</p>}
     {groups>1&&<label className="field">Группа слоёв из {groups}<input type="number" min={1} max={groups} value={idx+1} onChange={e=>{setGroup(clamp(Math.floor(Number(e.target.value)||1)-1,0,groups-1));setPart(0);}}/></label>}
     {partition&&partition.parts>1&&<label className="field">Часть области из {partition.parts.toLocaleString('ru-RU')}<input type="number" min={1} max={partition.parts} value={Math.min(part,partition.parts-1)+1} onChange={e=>setPart(clamp(Math.floor(Number(e.target.value)||1)-1,0,partition.parts-1))}/><span className="small muted">{tileCount(partition.range)*(p.shared?1:chosen.length)} тайлов в выбранной части</span></label>}
     <button className="primary wide" disabled={!partition||!xyz.length||!!p.shared&&!caps.shared_composite} onClick={zip}><Download size={16}/> Скачать ZIP с PNG</button>

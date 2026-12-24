@@ -145,8 +145,15 @@ fn plan(app: &Shared, req: ExportRequest) -> ApiResult<Plan> {
             return Err(bad("tile_range does not match bbox at requested zoom"));
         }
     }
-    if req.layers.is_empty() || req.layers.len() > MAX_LAYERS {
-        return Err(bad("export requires 1..16 configured layers"));
+    let max_layers = if req.shared_declutter.is_some() {
+        composite::MAX_SHARED_LAYERS
+    } else {
+        MAX_LAYERS
+    };
+    if req.layers.is_empty() || req.layers.len() > max_layers {
+        return Err(bad(format!(
+            "export requires 1..{max_layers} configured layers"
+        )));
     }
     let work_expected = count
         .checked_mul(req.layers.len() as u64)
@@ -234,7 +241,8 @@ pub async fn capabilities() -> Json<Value> {
         "max_seconds":MAX_SECONDS,
         "max_concurrent":1,
         "partial_manifest":true,
-        "shared_composite":true
+        "shared_composite":true,
+        "max_shared_layers":composite::MAX_SHARED_LAYERS
     }))
 }
 pub async fn download_json(

@@ -534,10 +534,7 @@ impl App {
         };
         let data = result;
         if style.is_none() {
-            self.cache
-                .lock()
-                .unwrap()
-                .put(key, data.clone());
+            self.cache.lock().unwrap().put(key, data.clone());
         }
         Ok(data)
     }
@@ -568,7 +565,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"shared_overlap":true}}),
+        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"shared_overlap":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
@@ -698,7 +695,10 @@ async fn main() -> Result<()> {
         ))
         .merge(map_tile_render_gpu::project::router(project_store))
         .merge(project_router)
-        .layer(axum::middleware::from_fn_with_state(request_policy, request_guard::guard));
+        .layer(axum::middleware::from_fn_with_state(
+            request_policy,
+            request_guard::guard,
+        ));
     // Dockerfile deliberately binds internally to 0.0.0.0 and Compose
     // publishes only the loopback host port. Native default is loopback.
     let addr = std::env::var("MAP_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());

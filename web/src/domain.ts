@@ -117,6 +117,13 @@ export function wmsPlan(b:Bounds|null,width:number,height:number,layerCount:numb
  return null;
 }
 
+/** Admission and deadline failures are expected bounded server behaviour. */
+export function wmsFailureMessage(status:number,body:string){
+ if(status===503)return 'Сервер занят отрисовкой карты. Дождитесь окончания загрузки и повторите скачивание.';
+ if(status===504)return 'Истекло время отрисовки. Уменьшите область, размер PNG или число слоёв и повторите.';
+ return `HTTP ${status} · ${body.slice(0,180)}`;
+}
+
 export function exportPart(range:TileRange,layerCount:number,maxTiles:number,index:number){
  const nx=range.x_max-range.x_min+1,ny=range.y_max-range.y_min+1,budget=Math.floor(maxTiles/layerCount);
  if(!Number.isFinite(budget)||budget<1)throw Error('Лимит экспорта меньше числа слоёв');
@@ -124,5 +131,5 @@ export function exportPart(range:TileRange,layerCount:number,maxTiles:number,ind
  const i=clamp(Math.floor(index),0,parts-1),x=range.x_min+(i%columns)*w,y=range.y_min+Math.floor(i/columns)*h;
  return {parts,range:{x_min:x,x_max:Math.min(range.x_max,x+w-1),y_min:y,y_max:Math.min(range.y_max,y+h-1)}};
 }
-export function validCaps(raw:unknown):raw is ExportCaps{if(!raw||typeof raw!=='object')return false;const r=raw as ExportCaps;return r.format==='zip'&&[r.max_tiles,r.max_layers,r.max_bytes,r.max_seconds,r.max_concurrent].every(n=>Number.isSafeInteger(n)&&n>0);}
+export function validCaps(raw:unknown):raw is ExportCaps{if(!raw||typeof raw!=='object')return false;const r=raw as ExportCaps;return r.format==='zip'&&[r.max_tiles,r.max_layers,r.max_bytes,r.max_seconds,r.max_concurrent].every(n=>Number.isSafeInteger(n)&&n>0)&&(r.max_shared_layers===undefined||Number.isSafeInteger(r.max_shared_layers)&&r.max_shared_layers>0&&r.max_shared_layers<=32);}
 export function download(blob:Blob,name:string){const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);}

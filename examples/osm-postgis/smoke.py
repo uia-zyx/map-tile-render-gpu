@@ -25,3 +25,25 @@ with zipfile.ZipFile(io.BytesIO(archive)) as f:
  assert f.testzip() is None
  m=json.loads(f.read('manifest.json'));assert m['complete'] and m['written_tiles']==2 and m['attribution']==health['attribution']
 print('Actual PBF/PostGIS + real DEM/contours/heights + attribution/ZIP PASS')
+# Real PostGIS-backed full style. Keep two adjacent source tiles aligned so
+# WMS/ZIP exercise the same deterministic world-pixel arrangement as XYZ.
+assert health['style_features']['max_shared_layers']==32
+ids=[l['id'] for l in layers.values() if l['visible'] and l['opacity']>0]
+assert len(ids)==19,ids
+z=18;n=2**z;x=int((lon+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)
+o=20037508.342789244;span=2*o/n
+bbox=[-o+x*span,o-(y+1)*span,-o+(x+2)*span,o-y*span]
+priorities=list(range(len(ids)))
+q=urllib.parse.urlencode(dict(layers=','.join(ids),priorities=','.join(map(str,priorities)),buffer=4,renderer='cpu'))
+tiles=[Image.open(io.BytesIO(request(f'/composite/{z}/{i}/{y}.png?'+q))).convert('RGBA') for i in [x,x+1]]
+assert all(t.size==(256,256) and t.getchannel('A').getbbox() for t in tiles)
+stitched=Image.new('RGBA',(512,256));stitched.paste(tiles[0],(0,0));stitched.paste(tiles[1],(256,0))
+wms=urllib.parse.urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX=','.join(map(str,bbox)),WIDTH=512,HEIGHT=256,LAYERS=','.join(ids),STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',DECLUTTER='shared',BUFFER=4,PRIORITIES=','.join(map(str,priorities)),renderer='cpu'))
+assembled=Image.open(io.BytesIO(request('/wms?'+wms))).convert('RGBA')
+assert assembled.size==stitched.size and assembled.tobytes()==stitched.tobytes()
+archive=request('/exports/xyz',{'zoom':z,'tile_range':{'x_min':x,'x_max':x+1,'y_min':y,'y_max':y},'layers':[{'id':i} for i in ids],'renderer':'cpu','shared_declutter':{'buffer':4,'priorities':priorities}})
+with zipfile.ZipFile(io.BytesIO(archive)) as f:
+    assert f.testzip() is None
+    m=json.loads(f.read('manifest.json'));assert m['complete'] and m['written_tiles']==2 and m['attribution']==health['attribution']
+    for i,t in enumerate(tiles): assert Image.open(io.BytesIO(f.read(f'composite/{z}/{x+i}/{y}.png'))).convert('RGBA').tobytes()==t.tobytes()
+print('Actual 19-layer PostGIS/DEM shared composition XYZ/WMS/ZIP RGBA parity PASS')

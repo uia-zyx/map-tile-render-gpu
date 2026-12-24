@@ -28,11 +28,24 @@ def make(root):
     for id,name,rank in [('low','LOW',99),('high','HIGH',1)]:
         (root/(id+'.geojson')).write_text(json.dumps(collection(feature(name,rank,{'type':'Point','coordinates':[0,-12]}))))
     (root/'line.geojson').write_text(json.dumps(collection(feature('Road',1,{'type':'LineString','coordinates':[[-10,-20],[10,-20]]}))))
-    (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[
+    (root/'empty.geojson').write_text(json.dumps(collection()))
+    layers=[
       {'id':'low','kind':'geojson','title':'Low','path':'low.geojson','style':point([1,0,0,1])},
       {'id':'high','kind':'geojson','title':'High','path':'high.geojson','style':point([0,0,1,1])},
-      {'id':'line','kind':'geojson','title':'Line','path':'line.geojson','style':{'stroke':[0,1,0,1],'width':3,'generalize':False}}
-    ]}))
+      {'id':'line','kind':'geojson','title':'Line','path':'line.geojson','style':{'stroke':[0,1,0,1],'width':3,'generalize':False}},
+      {'id':'underlay','kind':'geojson','title':'Underlay','path':'line.geojson','style':{'stroke':[1,.5,0,1],'width':6,'generalize':False}},
+      {'id':'above','kind':'geojson','title':'Above','path':'line.geojson','style':{'stroke':[.8,0,.8,1],'width':2,'generalize':False}},
+    ]
+    for i in range(25):
+        style={'stroke':[0,0,0,0],'width':0,'generalize':False}
+        if i==0:style['label']={'field':'name','min_zoom':2}
+        layers.append({'id':f'base-{i:02}','kind':'geojson','title':f'Base {i}','path':'line.geojson','style':style})
+    layers.extend([
+      {'id':'empty','kind':'geojson','title':'Empty overlay','path':'empty.geojson','style':point([1,0,0,1])},
+      {'id':'outside-zoom','kind':'geojson','title':'Inactive overlay','path':'high.geojson','min_zoom':2,'style':point([1,0,0,1])},
+    ])
+    layers.extend({'id':f'extra-{i}','kind':'geojson','title':f'Extra {i}','path':'high.geojson','style':point([1,0,0,1])} for i in range(8))
+    (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers}))
 @contextlib.contextmanager
 def server(root):
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -87,6 +100,47 @@ with tempfile.TemporaryDirectory() as d:
         same(wide,reversed_)
         flipped=stitch([comp(b,'',x,priorities='10,0,0') for x in [0,1]])
         assert has(flipped,0) and has(flipped,1) and not has(flipped,2)
+        # 32 configured sources, only two actual overlay candidate layers.
+        # Preserve base order, even when original geometry is interspersed with
+        # 25 no-overlay layers, an empty candidate scene and an inactive layer.
+        small_ids=['underlay','low','line','high','above']
+        small_prior=[0,0,0,10,0]
+        all_ids=small_ids+[f'base-{i:02}' for i in range(25)]+['empty','outside-zoom']
+        all_prior=small_prior+[0]*27
+        joined=','.join(all_ids);pr=','.join(map(str,all_prior))
+        big=[comp(b,'',x,joined,pr) for x in [0,1]]
+        expected=stitch([comp(b,'',x,','.join(small_ids),','.join(map(str,small_prior))) for x in [0,1]])
+        same(stitch(big),expected)
+        changed_order=['above','low','line','high','underlay']
+        swapped=stitch([comp(b,'',x,','.join(changed_order),','.join(map(str,small_prior))) for x in [0,1]])
+        assert expected.tobytes()!=swapped.tobytes()
+        same(stitch(big),request_wms(b,'',joined,pr))
+        req={'zoom':1,'tile_range':{'x_min':0,'x_max':1,'y_min':1,'y_max':1},'layers':[{'id':k} for k in all_ids],'renderer':'cpu','shared_declutter':{'buffer':4,'priorities':all_prior}}
+        _,raw=ok(b,'/exports/xyz','POST',req)
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            manifest=json.loads(z.read('manifest.json'));assert manifest['complete'] and manifest['expected_tiles']==2
+            for x,t in enumerate(big):same(rgba(z.read(f'composite/1/{x}/1.png')),rgba(t))
+        # Existing independent ZIP max16 and total 4096 layer operation budget remain.
+        independent={k:v for k,v in req.items() if k!='shared_declutter'}
+        assert call(b,'/exports/xyz','POST',independent)[0]==400
+        oversized={**req,'zoom':8,'tile_range':{'x_min':0,'x_max':15,'y_min':0,'y_max':15}}
+        assert call(b,'/exports/xyz','POST',oversized)[0]==400
+        # A ninth nonempty candidate layer is an explicit atomic tile/WMS error,
+        # not silent removal of a layer. More sources do not enlarge overlay budget.
+        nine=['high']+[f'extra-{i}' for i in range(8)];np=','.join(['0']*len(nine));ns=','.join(nine)
+        status,_,raw=call(b,'/composite/1/0/1.png?'+urllib.parse.urlencode(dict(layers=ns,priorities=np)))
+        assert status==400 and b'8 layers with symbol/label candidates' in raw,(status,raw[:200])
+        q=urllib.parse.urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX=f'{-O},{-O},{O},0',WIDTH=512,HEIGHT=256,LAYERS=ns,STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',DECLUTTER='shared',PRIORITIES=np,renderer='cpu'))
+        status,_,raw=call(b,'/wms?'+q);assert status==400 and b'8 layers with symbol/label candidates' in raw,(status,raw[:200])
+        rejected_zip={**req,'layers':[{'id':k} for k in nine],'shared_declutter':{'buffer':4,'priorities':[0]*9}}
+        _,raw=ok(b,'/exports/xyz','POST',rejected_zip)
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            manifest=json.loads(z.read('manifest.json'))
+            assert not manifest['complete'] and manifest['written_tiles']==0 and manifest['failed_tiles']==2 and manifest['stop_reason']=='render_errors',manifest
+            assert set(z.namelist())=={'manifest.json'}
+            assert '8 layers with symbol/label candidates' in json.dumps(manifest['failure_details'])
+        too_many=','.join(all_ids+['extra-0']);assert call(b,'/composite/1/0/1.png?layers='+too_many)[0]==400
+        caps=json.loads(ok(b,'/exports/xyz/capabilities')[1]);assert caps['max_layers']==16 and caps['max_shared_layers']==32 and caps['max_tiles']==4096
         for q in ['layers=low,low','layers=unknown','layers=high&buffer=33','layers=high&priorities=1,2']:
             assert call(b,'/composite/1/0/1.png?'+q)[0]==400,q
         for slug,color in [('alpha',[0,0,1,1]),('beta',[1,1,0,1])]:
@@ -99,4 +153,4 @@ with tempfile.TemporaryDirectory() as d:
         same(stitch(btiles),request_wms(b,'/api/projects/beta','low,high,line','0,10,0'));check_zip(b,'/api/projects/beta',btiles)
         assert call(b,'/api/projects/missing/composite/1/0/1.png?layers=high')[0]==404
         same(stitch([comp(b,'',x) for x in [0,1]]),wide)
-print('Shared composition: adjacent XYZ/WMS/ZIP parity, explicit priority, base lines, invalid input and scoped isolation PASS')
+print('Shared composition: adjacent XYZ/WMS/ZIP parity, explicit priority, ordered base layers, 32 sources/8 overlays, inactive and empty candidates, bounded ZIP, invalid input and scoped isolation PASS')

@@ -3,10 +3,17 @@ use super::*;
 use map_tile_render_gpu::{
     marker::MarkerLayout,
     pattern::Asset,
-    shared_overlay::{self, OverlayLayer, SHARED_QUERY_PADDING},
+    shared_overlay::{
+        self, CollectedFeatures, OverlayPaint, MAX_SHARED_FEATURES, MAX_SHARED_OVERLAY_LAYERS,
+        SHARED_QUERY_PADDING,
+    },
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
+
+// Independent base layers need no shared collision state. Keep the existing
+// WMS total-layer limit and a separate strict eight participating-layer cap.
+pub(super) const MAX_SHARED_LAYERS: usize = 32;
 
 #[derive(Clone, Debug)]
 pub(super) struct SharedOptions {
@@ -19,8 +26,8 @@ impl SharedOptions {
         buffer: Option<&str>,
         priorities: Option<&str>,
     ) -> Result<Self, &'static str> {
-        if !(1..=8).contains(&layer_count) {
-            return Err("shared mode requires 1..8 layers");
+        if !(1..=MAX_SHARED_LAYERS).contains(&layer_count) {
+            return Err("shared mode requires 1..32 layers");
         }
         let buffer = match buffer {
             Some(v) => v
@@ -121,7 +128,7 @@ struct Prepared {
     priority: i32,
     opacity: f32,
     style: Style,
-    scene: Arc<Scene>,
+    features: CollectedFeatures,
     marker: Option<(MarkerLayout, Arc<Asset>)>,
 }
 /// Caller owns one of the bounded WMS admission slots (direct XYZ or one WMS
@@ -139,6 +146,7 @@ pub(super) async fn shared_tile(
     }
     let mut rgba = vec![0; SIZE as usize * SIZE as usize * 4];
     let mut prepared = Vec::new();
+    let mut remaining = MAX_SHARED_FEATURES;
     for (idx, priority) in indices.into_iter().zip(&opt.priorities) {
         let l = &s.layers[idx];
         let cfg = &l.cfg;
@@ -161,6 +169,32 @@ pub(super) async fn shared_tile(
             } else {
                 None
             };
+            // Collect the bounded candidates while this one complete source is
+            // available. The retained overlay state contains no Arc<Scene>, so
+            // dynamic source geometry is released after each base pass. Keep
+            // global semaphore admission and never acquire recursively.
+            let candidate_permit = s
+                .permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| bad("shared overlay renderer closed"))?;
+            let candidate_scene = scene.clone();
+            let candidate_style = style.clone();
+            let candidate_marker = marker.as_ref().map(|(layout, _)| layout.clone());
+            let features = tokio::task::spawn_blocking(move || {
+                let _permit = candidate_permit;
+                CollectedFeatures::collect(
+                    &candidate_scene,
+                    tile,
+                    &candidate_style,
+                    candidate_marker.as_ref(),
+                    remaining,
+                )
+            })
+            .await
+            .map_err(|e| fail(e.into()))?
+            .map_err(fail)?;
             // Prepare once, reuse same complete source for both geometry and
             // overlay. No duplicate dynamic SQL; independent tile cache stays untouched.
             let mut base = style.clone();
@@ -172,14 +206,22 @@ pub(super) async fn shared_tile(
             if let Some(r) = &mut base.generalization {
                 r.point_cell_px = 0.;
             }
-            prepared.push(Prepared {
-                id: cfg.id.clone(),
-                priority: *priority,
-                opacity: cfg.opacity,
-                style,
-                scene: scene.clone(),
-                marker,
-            });
+            if !features.is_empty() {
+                if prepared.len() >= MAX_SHARED_OVERLAY_LAYERS {
+                    return Err(bad(
+                        "shared tile exceeds 8 layers with symbol/label candidates",
+                    ));
+                }
+                remaining -= features.len();
+                prepared.push(Prepared {
+                    id: cfg.id.clone(),
+                    priority: *priority,
+                    opacity: cfg.opacity,
+                    style,
+                    features,
+                    marker,
+                });
+            }
             s.tile_admitted(idx, tile, Some(base), gpu, true, Some(scene))
                 .await?
         };
@@ -200,13 +242,16 @@ pub(super) async fn shared_tile(
         .map_err(|_| bad("shared overlay renderer closed"))?;
     tokio::task::spawn_blocking(move || -> Result<image::RgbaImage> {
         let _permit = overlay_permit;
+        let collected: Vec<_> = prepared
+            .iter_mut()
+            .map(|p| std::mem::take(&mut p.features))
+            .collect();
         let layers: Vec<_> = prepared
             .iter()
-            .map(|p| OverlayLayer {
+            .map(|p| OverlayPaint {
                 id: &p.id,
                 priority: p.priority,
                 opacity: p.opacity,
-                scene: &p.scene,
                 style: &p.style,
                 marker: p
                     .marker
@@ -214,7 +259,7 @@ pub(super) async fn shared_tile(
                     .map(|(layout, asset)| (layout, &asset.pixels)),
             })
             .collect();
-        shared_overlay::paint_shared(&layers, tile, buffer, &mut rgba)?;
+        shared_overlay::paint_collected(&layers, collected, tile, buffer, &mut rgba)?;
         image::RgbaImage::from_raw(SIZE, SIZE, rgba).context("shared tile dimensions")
     })
     .await
@@ -276,7 +321,8 @@ mod tests {
     use super::*;
     #[test]
     fn limits_validate() {
-        assert!(SharedOptions::parse(9, None, None).is_err());
+        assert!(SharedOptions::parse(32, None, None).is_ok());
+        assert!(SharedOptions::parse(33, None, None).is_err());
         assert!(SharedOptions::parse(2, Some("nan"), None).is_err());
         assert!(SharedOptions::parse(2, None, Some("1")).is_err());
         assert_eq!(

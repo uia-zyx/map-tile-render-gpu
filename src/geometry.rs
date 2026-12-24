@@ -721,6 +721,7 @@ impl Scene {
         tile: Tile,
         style: &Style,
         marker: Option<&MarkerLayout>,
+        candidate_limit: usize,
     ) -> Result<Vec<SharedFeature>> {
         style.validate()?;
         if style.point_asset.is_some() && marker.is_none() {
@@ -746,6 +747,9 @@ impl Scene {
             if c.owner.is_some_and(|o| point_ids.contains(&o)) {
                 point_labels.insert(c.owner.unwrap(), c);
             } else {
+                if result.len() >= candidate_limit {
+                    bail!("shared overlay feature candidate budget exceeded");
+                }
                 result.push(SharedFeature {
                     point: None,
                     anchor: c.anchor,
@@ -809,7 +813,7 @@ impl Scene {
                 .and_then(|v| v.as_f64())
                 .filter(|v| v.is_finite())
                 .unwrap_or(0.);
-            if result.len() >= 16_384 {
+            if result.len() >= candidate_limit {
                 bail!("shared overlay feature candidate budget exceeded");
             }
             result.push(SharedFeature {
