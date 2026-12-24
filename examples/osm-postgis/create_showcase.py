@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package actual WMS renders as attributed WebP images, map sheets and a silent MP4."""
+"""Package actual WMS renders as attributed WebP images, map sheets, looping GIF and silent MP4 for GitHub."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -82,3 +82,10 @@ with tempfile.TemporaryDirectory() as tmp:
         path=tmp/f'{i}.png';frame.save(path);inputs+=['-loop','1','-t','2.3','-i',str(path)]
     # Direct cuts preserve map legibility; no generated audio.
     subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y',*inputs,'-filter_complex','[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0,format=yuv420p[v]','-map','[v]','-r','15','-c:v','libx264','-preset','medium','-crf','25','-movflags','+faststart',str(a.assets/'showcase.mp4')],check=True)
+
+    palette=tmp/'palette.png'
+    subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(a.assets/'showcase.mp4'),'-vf','fps=2,scale=640:-1:flags=lanczos,palettegen=max_colors=112:stats_mode=diff','-frames:v','1',str(palette)],check=True)
+    subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(a.assets/'showcase.mp4'),'-i',str(palette),'-filter_complex','fps=2,scale=640:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle','-loop','0',str(a.assets/'demo.gif')],check=True)
+# Use original WMS pixels as documentation visuals, not generated imagery.
+subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(a.maps/'monaco-topographic-overview.png'),'-vf','crop=1024:570:0:320','-c:v','libwebp','-quality','83',str(a.assets/'hero.webp')],check=True)
+subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(a.maps/'monaco-topographic-street-detail.png'),'-c:v','libwebp','-quality','85',str(a.assets/'streets-z19.webp')],check=True)

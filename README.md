@@ -1,13 +1,66 @@
-# Map Tile Render GPU
+<h1 align="center">MAP TILE RENDER GPU</h1>
+<p align="center"><strong>Картографический сервер и студия пространственных данных</strong></p>
+<p align="center">Rust · wgpu · PostGIS · GDAL · OpenLayers · React</p>
+<p align="center">
+  <a href="#галерея-карт">Галерея</a> ·
+  <a href="#видеодемонстрация">Видео</a> ·
+  <a href="#запуск">Быстрый старт</a> ·
+  <a href="#api">API</a> ·
+  <a href="docs/competitive-audit.md">Сравнение с другими серверами</a>
+</p>
 
-Сервер картографической отрисовки на Rust с React-студией активных проектов. Рабочий ограниченный профиль собственного движка, не полная замена MapServer.
+<p align="center"><a href="docs/showcase/overview.webp"><img src="docs/showcase/hero.webp" alt="Монако: рельеф, горизонтали, застройка и побережье Средиземного моря — реальный WMS-рендер" width="100%"></a></p>
+
+**От исходных геоданных к читаемой карте.** Собственный сервер отрисовки формирует XYZ-тайлы и WMS-изображения из локальных файлов или PostGIS. В браузерной студии можно организовать слои, настроить символы, генерализацию, подписи и отмывку рельефа, сохранить проект и экспортировать карту. Геометрия поддерживает CPU- и wgpu-рендер; сложные символы, подписи и GDAL-обработка выполняются на CPU.
+
+| 26 тематических слоёв в примере | 10 536 геометрий Monaco OSM | XYZ / WMS / ZIP |
+| :---: | :---: | :---: |
+| 4 картографических пресета | Горизонтали 20 / 100 м | Геореференция EPSG:3857 |
+
+## Галерея карт
+
+Реальные результаты отрисовки закреплённой выгрузки Монако и Copernicus GLO30 DSM, без декоративной имитации карты. Нажмите на изображение, чтобы открыть его крупнее.
+
+<table>
+<tr>
+<td width="50%" valign="top"><a href="docs/showcase/overview.webp"><img src="docs/showcase/overview.webp" alt="Обзорная топографическая карта Монако z15" width="100%"></a><br><strong>Топография · z15</strong><br>Берег, дороги, здания и теневой рельеф.</td>
+<td width="50%" valign="top"><a href="docs/showcase/terrain.webp"><img src="docs/showcase/terrain.webp" alt="Цветной рельеф и горизонтали Монако" width="100%"></a><br><strong>Высотная модель · z15</strong><br>Цветовая шкала, прозрачная отмывка и горизонтали.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><a href="docs/showcase/detail.webp"><img src="docs/showcase/detail.webp" alt="Городская топографическая карта Монте-Карло z18" width="100%"></a><br><strong>Город · z18</strong><br>Застройка, транспорт, зелёные зоны и условные знаки.</td>
+<td width="50%" valign="top"><a href="docs/showcase/streets-z19.webp"><img src="docs/showcase/streets-z19.webp" alt="Детали улиц Монте-Карло на z19" width="100%"></a><br><strong>Улица · z19</strong><br>Мелкие объекты, входы, деревья и локальные подписи.</td>
+</tr>
+</table>
+
+## Видеодемонстрация
+
+<p align="center"><a href="docs/showcase/showcase.mp4"><img src="docs/showcase/demo.gif" width="640" alt="Анимированная демонстрация: цветная модель высот, отмывка, обзорная карта, городская детализация"></a></p>
+
+[Открыть MP4 (9,4 секунды)](docs/showcase/showcase.mp4) · [Скачать исходный ролик](https://raw.githubusercontent.com/uia-zyx/map-tile-render-gpu/main/docs/showcase/showcase.mp4) · [Воспроизвести пример](examples/osm-postgis/README.md#автономный-топографический-пример-без-postgis)
+
+<details>
+<summary>Источники карт и ограничения</summary>
+
+© [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), ODbL 1.0; Geofabrik 2026-12-22. Produced using Copernicus WorldDEM-30 © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH 2014–2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30.
+
+Карты демонстрируют оригинальный гражданский стиль по мотивам советских условных знаков 1983 года. Это не официальные топографические листы; DSM имеет исходный шаг около 30 м. [Источники и воспроизведение](examples/osm-postgis/README.md).
+
+</details>
+
+## Возможности
+
+- **Картография:** масштабные пороги, приоритеты подписей, агрегация зданий, оригинальные SVG-символы, штриховка и составные линии.
+- **Рельеф:** GeoTIFF/COG, прозрачная отмывка, цветные высоты, производные горизонтали и высотные отметки.
+- **Данные:** GeoJSON, GDAL/OGR и PostGIS с пространственными запросами и типизированными фильтрами.
+- **Управление:** React/TypeScript-студия, постоянные проекты, редактируемые стили, легенды, экспорт XYZ.
+- **Интеграции:** HTTP API, TileJSON, XYZ PNG, WMS 1.1.1/1.3.0 ограниченного профиля.
 
 ## Запуск
 
 ```sh
 docker compose up --build
-# http://localhost:8080 — презентация
-# http://localhost:8080/studio — студия
+# http://localhost:8080/ — студия
+# http://localhost:8080/studio — альтернативный адрес студии
 ```
 
 Один корневой `compose.yml` обслуживает Rust API и React + TypeScript + OpenLayers. Дополнительных root Compose для AI/GPU нет. По умолчанию слушает localhost:8080, `MAP_PORT` меняет порт. `MAP_RENDERER=auto` выбирает доступный аппаратный GPU; при отсутствии или только программном GPU-адаптере выбирает независимый CPU. `MAP_RENDERER=gpu` явно разрешает GPU API, включая программный драйвер для тестов; `/healthz` отличает software. Для CPU явно: `MAP_RENDERER=cpu docker compose up --build`.
@@ -42,7 +95,7 @@ MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build
 - Редактор стиля: fill/stroke/point RGBA, толщина/радиус в пикселях, прозрачность, локальные шаблоны, порядок и видимость слоёв. Серверное конфигурирование через JSON; черновые изменения просмотра не меняют активную карту до явного сохранения проекта.
 - Упрощение линий (0.5 px), агрегация лишь явно помеченных `building` маленьких полигонов (до 2.5 px) по глобально выровненной 4 px сетке на z≤13; одиночные здания сохраняются. Это ограниченная эвристика, не топологически полная генерализация.
 - Стилизованный демонстрационный набор данных (не реальные геоданные), топографическая цветовая палитра и условный рельеф. Вдохновлён советскими картографическими принципами, не сертифицированный топографический лист. См. [ГКИНП 05-029-84 §44/48](https://files.stroyinf.ru/Data2/1/4293849/4293849307.htm) и [условные знаки 1983 г.](https://eztf.lu.lv/fileadmin/user_upload/lu_portal/projekti/gzzf/Kartes/Apzimejumi_un_informacija/symbols_25k.pdf).
-- WMS 1.1.1/1.3.0 ограниченного профиля: GetCapabilities, GetMap, EPSG:3857, PNG до 2048×2048, до 32 слоёв и не более 128 операций layer×tile (4 параллельные пространственные плитки в одном WMS, общий лимит 8 tile-задач); произвольная область в 3857 composited из XYZ. Не заявляется полный стандарт OGC: [WMS](https://www.ogc.org/standards/wms/). Панель WMS в студии допускает полный 19-слойный пример Монако, показывает оценку выбранного исходного XYZ-уровня и предупреждает, если бюджет операций снизит детализацию; итоговые размеры PNG сохраняются. Лимит ZIP по группам слоёв — отдельный.
+- WMS 1.1.1/1.3.0 ограниченного профиля: GetCapabilities, GetMap, EPSG:3857, PNG до 2048×2048, до 32 слоёв и не более 128 операций layer×tile (4 параллельные пространственные плитки в одном WMS, общий лимит 8 tile-задач); произвольная область в 3857 composited из XYZ. Не заявляется полный стандарт OGC: [WMS](https://www.ogc.org/standards/wms/). Панель WMS в студии допускает полный 26-слойный пример Монако, показывает оценку выбранного исходного XYZ-уровня и предупреждает, если бюджет операций снизит детализацию; итоговые размеры PNG сохраняются. Лимит ZIP по группам слоёв — отдельный.
 - Кеш обычных PNG тайлов: корневая карта до 256 записей/64 МиБ, каждый снимок активного проекта до 128 записей/16 МиБ, все проектные снимки вместе до 64 МиБ буферов (включая вытесненные снимки, ещё обслуживающие запросы). TTL 30 секунд; пользовательские варианты стиля не кешируются сервером, чтобы не вытеснять обычные тайлы. [Измерения LRU](docs/performance-cache.md). До восьми параллельных задач; остальным HTTP 503 (повторить). Невалидные координаты/стили возвращают 400.
 
 - Временный предпросмотр отмывки зарегистрированной ЦМР на карте: прозрачные тени и блики, геопривязка EPSG:3857, регулировка интенсивности, переход к области и удаление. Скачивание GeoTIFF остаётся отдельным действием; предпросмотр не изменяет опубликованные тайлы. [Документация](docs/terrain.md).
@@ -51,7 +104,7 @@ MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build
 
 [Каталог PostGIS и типизированные фильтры](docs/postgis-catalog.md), [Подписи, изолинии и штриховые линии](docs/LABELS.md), [Гражданские условные знаки, обводки и штриховка](docs/CIVIL_SYMBOLS.md). Подписи и сложные PNG/SVG-знаки компонуются CPU-растеризатором, векторная геометрия может использовать GPU. Доступны разрешённые семейства DejaVu/Liberation и установленные опциональные Noto, без произвольных путей шрифтов.
 
-Стартовая страница: http://localhost:8080/; редактор: http://localhost:8080/studio. Веб-документация: http://localhost:8080/docs. [Автономная топография Монако (без PostGIS)](examples/osm-postgis/README.md#автономный-топографический-пример-без-postgis) · [API, TileJSON и сравнение серверов](docs/tile-server-comparison.md). [Потоковый экспорт XYZ в ZIP](docs/xyz-export.md) поддерживает до 4096 layer×tile с manifest.json и частичными результатами.
+Студия: http://localhost:8080/ или http://localhost:8080/studio. Презентация размещена на GitHub в этом README. Веб-документация: http://localhost:8080/docs. [Автономная топография Монако (без PostGIS)](examples/osm-postgis/README.md#автономный-топографический-пример-без-postgis) · [API, TileJSON и сравнение серверов](docs/tile-server-comparison.md). [Потоковый экспорт XYZ в ZIP](docs/xyz-export.md) поддерживает до 4096 layer×tile с manifest.json и частичными результатами.
 
 ```sh
 curl http://localhost:8080/healthz

@@ -109,10 +109,12 @@ MAP_DEM_CONFIG=/tmp/monaco-topography/dem-registry.json \
 MAP_PATTERNS_DIR=/tmp/monaco-topography/patterns \
 MAP_PROJECTS_DIR=/tmp/monaco-topography/projects \
 MAP_RENDERER=cpu cargo run --locked --release
-# http://127.0.0.1:8080/         — презентация продукта
-# http://127.0.0.1:8080/studio   — рабочее пространство
+# http://127.0.0.1:8080/         — рабочая студия
+# http://127.0.0.1:8080/studio   — альтернативный адрес студии
 # real WMS PNGs, requires Pillow:
 python examples/osm-postgis/render_topographic_example.py --out /tmp/monaco-maps
+# обновить медиа презентации GitHub (не assets рабочей студии):
+python examples/osm-postgis/create_showcase.py --maps /tmp/monaco-maps --assets docs/showcase --sheets /tmp/monaco-sheets
 ```
 
 GeoJSON предварительно отфильтрован по тем же условиям каталога, с сохранением
