@@ -1,4 +1,4 @@
-import {useCallback,useEffect,useRef,useState} from 'react';
+import {lazy,Suspense,useCallback,useEffect,useRef,useState} from 'react';
 import {Activity,BookOpen,Cpu,Layers3,Map,PanelRightOpen,Sun,Moon,Download,Palette,RefreshCw,X,Box,Mountain} from 'lucide-react';
 import type {Bounds,Catalog,Health,HomeView,Layer,Renderer,Style,Template,ProjectDraft,ActiveProject} from './types';
 import {getJson,optionalJson,putJson} from './api';
@@ -11,16 +11,17 @@ import {LayerTree} from './components/LayerTree';
 import {LegendPanel} from './components/LegendPanel';
 import {StyleEditor} from './components/StyleEditor';
 import {MetadataPanel} from './components/MetadataPanel';
-import {AssistantPanel} from './components/AssistantPanel';
+import {applyProjectProposals,type ProjectProposal} from './projectAiDomain';
 import {ExportPanel} from './components/ExportPanel';
 import {TerrainPanel} from './components/TerrainPanel';
 import type {TerrainPreview,ContourPreview} from './terrainPreviewDomain';
 import {SharedCompositeControls} from './components/SharedCompositeControls';
 import {sharedSelection} from './sharedComposite';
+const AssistantPanel=lazy(()=>import('./components/AssistantPanel').then(m=>({default:m.AssistantPanel})));
 const DEFAULT_HOME:HomeView={lon:0,lat:0,zoom:2};
 const isHome=(h:HomeView|null|undefined):h is HomeView=>!!h&&Number.isFinite(h.lon)&&Math.abs(h.lon)<=180&&Number.isFinite(h.lat)&&Math.abs(h.lat)<=85.05112878&&Number.isInteger(h.zoom)&&h.zoom>=0&&h.zoom<=22;
 type Drawer='layers'|'inspector'|null;
-type Tab='style'|'export'|'terrain'|'assistant'|'legend';
+type Tab='style'|'export'|'terrain'|'legend';
 function storedTheme(){try{return localStorage.getItem('map-tile-gpu.theme')||'system';}catch{return 'system';}}
 export function App(){
  const getScope=()=>{const v=new URLSearchParams(location.search).get('project')??'';return /^[A-Za-z0-9_-]{1,80}$/.test(v)&&v!=='status'?v:'';};
@@ -31,7 +32,9 @@ export function App(){
 }
 function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
  const prefix=scope?'/api/projects/'+encodeURIComponent(scope):'';
- const [project,setProject]=useState<ProjectDraft|null>(null),[saving,setSaving]=useState(false),[projectNotice,setProjectNotice]=useState(''),[structure,setStructure]=useState(false);
+ const [project,setProject]=useState<ProjectDraft|null>(null),[saving,setSaving]=useState(false),[projectNotice,setProjectNotice]=useState(''),[structure,setStructure]=useState(false),[assistantOpen,setAssistantOpen]=useState(false);
+ const assistantDialog=useRef<HTMLDialogElement>(null);
+ useEffect(()=>{const dialog=assistantDialog.current;if(assistantOpen&&dialog&&!dialog.open)dialog.showModal();return()=>{if(dialog?.open)dialog.close()}},[assistantOpen]);
 
  const [layers,setLayers]=useState<Layer[]>([]),[health,setHealth]=useState<Health|null>(null),[catalog,setCatalog]=useState<Catalog|null>(null),[healthError,setHealthError]=useState(''),[loadError,setLoadError]=useState(''),[loading,setLoading]=useState(true),[renderer,setRenderer]=useState<Renderer>('auto'),[paper,setPaper]=useState(false),[selected,setSelected]=useState<string|null>(null),[tab,setTab]=useState<Tab>('style'),[drawer,setDrawer]=useState<Drawer>(null),[theme,setTheme]=useState(storedTheme),[home,setHome]=useState(DEFAULT_HOME),[zoom,setZoom]=useState(DEFAULT_HOME.zoom),[bounds,setBounds]=useState<Bounds|null>(null),[selecting,setSelecting]=useState(false),[refreshEpoch,setRefreshEpoch]=useState(0),[templates,setTemplates]=useState(()=>readTemplates(scope));
  const [terrainPreview,setTerrainPreview]=useState<TerrainPreview|null>(null),[terrainOpacity,setTerrainOpacity]=useState(.85),[contours,setContours]=useState<ContourPreview|null>(null);
@@ -70,6 +73,21 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
   setProjectNotice('Источники, слои, группы и фильтры активированы. Обновляем карту.');
   void refreshLayers();
  }
+ async function applyAiProject(rows:ProjectProposal[],expected:string,save:boolean){
+  const next=applyProjectProposals(layers,rows,expected);
+  if(!save){setLayers(next);return;}
+  if(!project||!scope||saving)throw Error('Выберите активный проект для сохранения');
+  setSaving(true);
+  try{
+   const current=await getJson<ActiveProject>(prefix);
+   if(!current.applied||JSON.stringify(current.active)!==JSON.stringify(project))throw Error('Проект изменился на сервере. Обновите карту и повторите предложение.');
+   const view=mapRef.current?.currentView();
+   const draft=mergeProjectLayers({...project,...(isHome(view)?{view}:{})},next);
+   const active=await putJson<ActiveProject>(prefix,draft);
+   if(!active.applied||active.id!==scope)throw Error('Сервер не подтвердил сохранение');
+   setProject(active.active);setLayers(next.map(l=>({...l,style:l.override??l.style,override:null,serverOpacity:l.opacity})));setRefreshEpoch(x=>x+1);setProjectNotice('Стиль всего проекта сохранён. WMS и XYZ используют новые стили.');
+  }finally{setSaving(false)}
+ }
  function patch(id:string,change:Partial<Layer>){setLayers(ls=>ls.map(l=>l.id===id?{...l,...change}:l));}
  function order(id:string,delta:number){setLayers(ls=>{if(scope)return project?moveProjectLayer(project,ls,id,delta):ls;const i=ls.findIndex(l=>l.id===id),j=i+delta;if(i<0||j<0||j>=ls.length)return ls;const next=[...ls];[next[i],next[j]]=[next[j],next[i]];return next;});}
  function all(ids:string[],visible:boolean){const set=new Set(ids);setLayers(ls=>ls.map(l=>set.has(l.id)?{...l,visible}:l));}
@@ -82,7 +100,7 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
   <header className="topbar">
    <a className="brand" href="/" title="На главную"><div className="brand-icon"><Layers3 size={23}/></div><div><strong>Map Tile <span>Studio</span></strong><small>КАРТОГРАФИЧЕСКИЙ РЕНДЕРЕР</small></div></a>
    <div className="topbar-center"><div className="mode-control"><span><Cpu size={15}/> Рендерер</span><select id="renderer" aria-label="Рендерер" value={renderer} onChange={e=>setRenderer(e.target.value as Renderer)}><option value="auto">Авто</option><option value="cpu">CPU</option><option value="gpu" disabled={health?.gpu_available!==true}>GPU</option></select></div><label className="paper-toggle"><input type="checkbox" checked={paper} onChange={e=>setPaper(e.target.checked)}/> Бумажный фон</label></div>
-   <div className="topbar-right"><button className="mobile-toggle icon-btn" id="mobileToggle" aria-label="Слои" onClick={()=>setDrawer(drawer==='layers'?null:'layers')}><Layers3 size={18}/></button><button className="mobile-toggle icon-btn" aria-label="Инспектор" onClick={()=>setDrawer(drawer==='inspector'?null:'inspector')}><PanelRightOpen size={18}/></button>
+   <div className="topbar-right"><button className="icon-btn project-ai-launch" aria-label="ИИ · оформление всей карты" title="ИИ · оформление всей карты" onClick={()=>setAssistantOpen(true)}><Palette size={17}/><span>ИИ</span></button><button className="mobile-toggle icon-btn" id="mobileToggle" aria-label="Слои" onClick={()=>setDrawer(drawer==='layers'?null:'layers')}><Layers3 size={18}/></button><button className="mobile-toggle icon-btn" aria-label="Инспектор" onClick={()=>setDrawer(drawer==='inspector'?null:'inspector')}><PanelRightOpen size={18}/></button>
     <div id="health" data-status={healthOk?'ok':healthError?'error':'loading'} className={'health-pill '+(healthOk?'healthy':healthError?'unhealthy':'')} role="status" title={health?.adapter||renderLabel}><Activity size={15}/><span>{healthOk?'Сервер доступен':healthError||'Подключение'}</span><b>{healthOk?(health.software?'Software GPU':health.backend?.toUpperCase()||'OK'):''}</b></div>
     <a className="icon-btn docs-link" href="/docs" title="Документация" aria-label="Документация"><BookOpen size={18}/><span>Документация</span></a>
     <button className="icon-btn theme-toggle" aria-label="Сменить тему" title="Сменить тему" onClick={()=>setTheme(theme==='dark'||theme==='system'&&matchMedia('(prefers-color-scheme: dark)').matches?'light':'dark')}>{theme==='dark'?<Sun size={18}/>:<Moon size={18}/>}</button>
@@ -96,13 +114,13 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
    </main>
    <div className={'right-dock'+(drawer==='inspector'?' drawer-open':'')}>
     <div className="drawer-heading"><strong>Инспектор</strong><button className="icon-btn" onClick={()=>setDrawer(null)} aria-label="Закрыть инспектор"><X size={18}/></button></div>
-    <div className="inspector-header"><div className="eyebrow"><Map size={15}/> ИНСПЕКТОР</div><div role="tablist" className="tabs"><button role="tab" aria-selected={tab==='style'} onClick={()=>setTab('style')}><Palette size={15}/> Стиль</button><button role="tab" aria-selected={tab==='terrain'} onClick={()=>setTab('terrain')}><Mountain size={15}/> Рельеф</button><button role="tab" aria-selected={tab==='export'} onClick={()=>setTab('export')}><Download size={15}/> Экспорт</button><button role="tab" aria-selected={tab==='legend'} onClick={()=>setTab('legend')}><Layers3 size={15}/> Легенда</button><button role="tab" aria-selected={tab==='assistant'} onClick={()=>setTab('assistant')}>ИИ</button></div></div>
+    <div className="inspector-header"><div className="eyebrow"><Map size={15}/> ИНСПЕКТОР</div><div role="tablist" className="tabs"><button role="tab" aria-selected={tab==='style'} onClick={()=>setTab('style')}><Palette size={15}/> Стиль</button><button role="tab" aria-selected={tab==='terrain'} onClick={()=>setTab('terrain')}><Mountain size={15}/> Рельеф</button><button role="tab" aria-selected={tab==='export'} onClick={()=>setTab('export')}><Download size={15}/> Экспорт</button><button role="tab" aria-selected={tab==='legend'} onClick={()=>setTab('legend')}><Layers3 size={15}/> Легенда</button><button aria-haspopup="dialog" aria-expanded={assistantOpen} onClick={()=>setAssistantOpen(true)}>ИИ</button></div></div>
     <div className="inspector-scroll" role="tabpanel">
-    <div hidden={tab!=='assistant'}><AssistantPanel key={scope||"demo"} prefix={prefix} active={tab==='assistant'} layers={layers} selected={selected} onPatch={patch}/></div>
-    {tab==='assistant'?null:tab==='legend'?<LegendPanel layers={layers} zoom={zoom} prefix={prefix}/>:tab==='terrain'?<TerrainPanel single={sharedEnabled} contours={contours} onContours={value=>{setContours(value);mapRef.current?.fitTerrain(value.extent);setDrawer(null);}} onClearContours={()=>setContours(null)} onFitContours={()=>{if(contours){mapRef.current?.fitTerrain(contours.extent);setDrawer(null);}}} preview={terrainPreview} opacity={terrainOpacity} onPreview={value=>{setTerrainPreview(value);mapRef.current?.fitTerrain(value.extent);setDrawer(null);}} onOpacity={setTerrainOpacity} onClear={()=>setTerrainPreview(null)} onFit={()=>{if(terrainPreview){mapRef.current?.fitTerrain(terrainPreview.extent);setDrawer(null);}}}/>:tab==='style'?current?<><div className="selected-title"><span className="tag">{kindLabel[current.kind]||current.kind}</span><h2>{current.title}</h2><p>{current.id}</p></div><StyleEditor key={current.id} layer={current} zoom={zoom} lineOptionsSupport={health?.style_features?.line_options===true} pointOutlineSupport={health?.style_features?.point_outline===true} featureFillSupport={health?.style_features?.feature_fill===true} spatialMaskSupport={health?.style_features?.spatial_mask===true} layers={layers} onApply={(s:Style|null)=>patch(current.id,{override:s})} templates={templates} onSaveTemplate={saveTemplate} labelFonts={health?.label_fonts} labelSupport={health?.style_features?.labels===true||!!current.style?.label} dashSupport={health?.style_features?.dash===true||!!current.style?.dash} casingSupport={health?.style_features?.casing===true||!!current.style?.casing} symbolSupport={health?.style_features?.symbol===true||!!current.style?.symbol} hatchSupport={health?.style_features?.hatch===true||!!current.style?.hatch} patternSupport={health?.style_features?.pattern===true} pointAssetSupport={health?.style_features?.point_asset===true} civilSymbolSupport={health?.style_features?.civil_symbols===true} patternPrefix={prefix}/><MetadataPanel key={'meta-'+scope+'-'+current.id+'-'+current.source_id+'-'+current.table_id} catalog={catalog} layer={current} project={project} prefix={prefix} onGeometry={geometry_type=>patch(current.id,{geometry_type})}/></>:<div className="empty-panel"><Palette size={27}/><p>Выберите слой в каталоге, чтобы настроить его стиль.</p></div>:<ExportPanel single={sharedEnabled} shared={shared} prefix={prefix} layers={layers} renderer={renderer} paper={paper} zoom={zoom} bounds={bounds} selecting={selecting} onBounds={setBounds} selectRegion={selectRegion} viewRegion={()=>{const b=mapRef.current?.extent();if(b)setBounds(b);}}/>}
+    {tab==='legend'?<LegendPanel layers={layers} zoom={zoom} prefix={prefix}/>:tab==='terrain'?<TerrainPanel single={sharedEnabled} contours={contours} onContours={value=>{setContours(value);mapRef.current?.fitTerrain(value.extent);setDrawer(null);}} onClearContours={()=>setContours(null)} onFitContours={()=>{if(contours){mapRef.current?.fitTerrain(contours.extent);setDrawer(null);}}} preview={terrainPreview} opacity={terrainOpacity} onPreview={value=>{setTerrainPreview(value);mapRef.current?.fitTerrain(value.extent);setDrawer(null);}} onOpacity={setTerrainOpacity} onClear={()=>setTerrainPreview(null)} onFit={()=>{if(terrainPreview){mapRef.current?.fitTerrain(terrainPreview.extent);setDrawer(null);}}}/>:tab==='style'?current?<><div className="selected-title"><span className="tag">{kindLabel[current.kind]||current.kind}</span><h2>{current.title}</h2><p>{current.id}</p></div><StyleEditor key={current.id} layer={current} zoom={zoom} lineOptionsSupport={health?.style_features?.line_options===true} pointOutlineSupport={health?.style_features?.point_outline===true} featureFillSupport={health?.style_features?.feature_fill===true} spatialMaskSupport={health?.style_features?.spatial_mask===true} layers={layers} onApply={(s:Style|null)=>patch(current.id,{override:s})} templates={templates} onSaveTemplate={saveTemplate} labelFonts={health?.label_fonts} labelSupport={health?.style_features?.labels===true||!!current.style?.label} dashSupport={health?.style_features?.dash===true||!!current.style?.dash} casingSupport={health?.style_features?.casing===true||!!current.style?.casing} symbolSupport={health?.style_features?.symbol===true||!!current.style?.symbol} hatchSupport={health?.style_features?.hatch===true||!!current.style?.hatch} patternSupport={health?.style_features?.pattern===true} pointAssetSupport={health?.style_features?.point_asset===true} civilSymbolSupport={health?.style_features?.civil_symbols===true} patternPrefix={prefix}/><MetadataPanel key={'meta-'+scope+'-'+current.id+'-'+current.source_id+'-'+current.table_id} catalog={catalog} layer={current} project={project} prefix={prefix} onGeometry={geometry_type=>patch(current.id,{geometry_type})}/></>:<div className="empty-panel"><Palette size={27}/><p>Выберите слой в каталоге, чтобы настроить его стиль.</p></div>:<ExportPanel single={sharedEnabled} shared={shared} prefix={prefix} layers={layers} renderer={renderer} paper={paper} zoom={zoom} bounds={bounds} selecting={selecting} onBounds={setBounds} selectRegion={selectRegion} viewRegion={()=>{const b=mapRef.current?.extent();if(b)setBounds(b);}}/>}
     </div>
    </div>
   </div>
+  {assistantOpen&&<dialog className="project-ai-dialog" ref={assistantDialog} aria-label="ИИ · оформление проекта" onCancel={e=>{e.preventDefault();setAssistantOpen(false)}}><header className="project-ai-dialog-head"><strong>ИИ · оформление проекта</strong><button className="icon-btn" aria-label="Закрыть ИИ" onClick={()=>setAssistantOpen(false)}><X size={18}/></button></header><div className="project-ai-dialog-scroll"><Suspense fallback={<p className="notice" role="status">Загрузка ИИ-редактора…</p>}><AssistantPanel key={scope||"demo"} prefix={prefix} active={true} layers={layers} selected={selected} onPatch={patch} onProjectApply={applyAiProject}/></Suspense></div></dialog>}
   {structure&&project&&<ProjectStructureEditor prefix={prefix} initial={mergeProjectLayers(project,layers)} onClose={()=>setStructure(false)} onApply={applyStructure}/>}
   <footer className="statusbar"><span><Box size={13}/> XYZ PNG · 256×256 · EPSG:3857</span><span className="backend-label">{health?.software?'Программный адаптер (не аппаратный GPU)':health?.adapter||health?.backend||'Адаптер не определён'}</span><span className="status-docs">WMS 1.1.1 / 1.3.0</span></footer>
  </div>;

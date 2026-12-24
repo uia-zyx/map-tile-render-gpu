@@ -1,6 +1,7 @@
 mod ai;
 mod ai_agent;
 mod ai_chat;
+mod ai_project;
 mod builtin;
 mod composite;
 mod discovery;
@@ -734,6 +735,7 @@ async fn main() -> Result<()> {
             "/ai/chat",
             post(ai_chat::chat).layer(DefaultBodyLimit::max(ai_chat::chat_body_limit())),
         )
+        .route("/ai/project-style",post(ai_project::generate).layer(DefaultBodyLimit::max(ai_project::BODY_BYTES)))
         .route(
             "/ai/reference/pdf",
             post(pdf_reference::parse_pdf).layer(DefaultBodyLimit::max(pdf_reference::PDF_BYTES)),

@@ -671,6 +671,12 @@ async fn scoped_ai_chat(
 ) -> ApiResult<Json<Value>> {
     ai_chat::chat(State(s.get(&k).await?), headers, Json(req)).await
 }
+async fn scoped_ai_project(
+    State(s): State<Service>, AxPath(k): AxPath<String>, headers: axum::http::HeaderMap,
+    Json(req): Json<super::ai_project::Request>,
+) -> ApiResult<Json<Value>> {
+    super::ai_project::generate(State(s.get(&k).await?), headers, Json(req)).await
+}
 async fn scoped_ai_agent(
     State(s): State<Service>,
     AxPath(k): AxPath<String>,
@@ -788,6 +794,7 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
             "/api/projects/{slug}/ai/chat",
             post(scoped_ai_chat).layer(DefaultBodyLimit::max(ai_chat::chat_body_limit())),
         )
+        .route("/api/projects/{slug}/ai/project-style",post(scoped_ai_project).layer(DefaultBodyLimit::max(super::ai_project::BODY_BYTES)))
         .route(
             "/api/projects/{slug}/exports/xyz/capabilities",
             get(scoped_caps),

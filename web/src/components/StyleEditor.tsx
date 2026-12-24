@@ -4,7 +4,6 @@ import type {FontFace,LabelStyle,Layer,Rgba,Style,Template,MaskSource,SpatialMas
 import {availableFonts,DEFAULT_FONT,fontKey,normalizeFont,clamp,hex,normalizeStyle,validLabelFields,rgba,topoStyle,mergeBasicStyle} from '../domain';
 import {PatternOptions} from './PatternOptions';
 import {PointAssetOptions} from './PointAssetOptions';
-import {AiStylePanel} from './AiStylePanel';
 import {GeneralizationOptions} from './GeneralizationOptions';
 import {PointDeclutterOptions} from './PointDeclutterOptions';
 import {BuildingAggregationOptions} from './BuildingAggregationOptions';
@@ -70,7 +69,7 @@ export function StyleEditor(p:Props){
     <p className="muted small">Поле атрибутов и поле приоритета: до 128 байт UTF-8 каждое; суффикс: до 16 символов Unicode. Управляющие символы не допускаются. Надписи рисуются CPU после геометрии.</p>{invalidLabelFields&&<p className="warning-text small" role="alert">Проверьте ограничения полей подписи. Исправьте значения, чтобы применить стиль.</p>}</>}
    </>}
   </details>
-  <AiStylePanel prefix={p.patternPrefix} key={p.layer.id} layer={p.layer} draft={draft} onDraft={replaceDraft}/>
+
   <div className="inspector-section template-box"><div className="section-title"><Save size={16}/> Шаблоны</div>
    <button className="secondary wide" onClick={()=>replaceDraft(mergeBasicStyle(draft,topoStyle(p.layer)))}>Топографический (по мотивам)</button>
    <label className="field">Сохранённые шаблоны<select aria-label="Сохранённые шаблоны" value={template} onChange={e=>{setTemplate(e.target.value);if(e.target.value!==''&&p.templates[Number(e.target.value)])replaceDraft(structuredClone(p.templates[Number(e.target.value)].style));}}><option value="">Выбрать</option>{p.templates.map((t,i)=><option key={i} value={i}>{t.name}</option>)}</select></label>

@@ -4,6 +4,8 @@ import {getJson,postJson} from '../api';
 const GisAgentPanel=lazy(()=>import('./GisAgentPanel').then(m=>({default:m.GisAgentPanel})));
 import {mergeBasicStyle,normalizeStyle,kindLabel} from '../domain';
 import type {Layer,Style} from '../types';
+import {ProjectStylePanel} from './ProjectStylePanel';
+import type {ProjectProposal} from '../projectAiDomain';
 
 type Info={router:string;model:string;timeout_seconds:number;max_tokens:number;format:'json_schema'|'json_object';rate_limit:number;token_field:'max_completion_tokens'|'max_tokens'};
 type SettingsStatus={enabled:boolean;feature_compiled:boolean;configuration_allowed:boolean;runtime_override:boolean;key_set:boolean;persistence:string;configured:Info|null;routers:string[];model_listing:boolean;pdf_vision:boolean};
@@ -14,7 +16,7 @@ type Group={title:string;layer_ids:string[]};
 type ChatResult={reply:string;proposals:Proposal[];groups:Group[];preview_only:true;groups_review_only:true};
 type Turn={role:'user'|'assistant';text:string;result?:ChatResult;applied?:string[];referenceDerived?:boolean};
 type PdfPreview={pages:number;extracted_pages:number;text:string;text_truncated:boolean;pages_truncated:boolean;images:{page:number;width:number;height:number;data_url:string}[];image_warning:boolean;local_only:true;sent_to_model:false;vision_supported:boolean};
-type Props={prefix?:string;active:boolean;layers:Layer[];selected:string|null;onPatch:(id:string,patch:Partial<Layer>)=>void};
+type Props={prefix?:string;active:boolean;layers:Layer[];selected:string|null;onPatch:(id:string,patch:Partial<Layer>)=>void;onProjectApply?:(rows:ProjectProposal[],expected:string,save:boolean)=>Promise<void>};
 const basic=(s:Style)=>({fill:s.fill,stroke:s.stroke,point:s.point,width:s.width,radius:s.radius,generalize:s.generalize});
 function normalizedResult(raw:ChatResult,ids:string[]):ChatResult{
  if(raw?.preview_only!==true||raw?.groups_review_only!==true||typeof raw.reply!=='string'||!Array.isArray(raw.proposals)||!Array.isArray(raw.groups)||raw.proposals.length>8||raw.groups.length>4)throw Error('Неверный формат предложения');
@@ -28,8 +30,8 @@ function normalizedResult(raw:ChatResult,ids:string[]):ChatResult{
  const groups=raw.groups.map(g=>{if(typeof g.title!=='string'||!Array.isArray(g.layer_ids)||!g.layer_ids.length||new Set(g.layer_ids).size!==g.layer_ids.length||g.layer_ids.some(id=>!ids.includes(id)))throw Error('Неверные параметры группы');return g});
  return {...raw,proposals,groups}
 }
-export function AssistantPanel({active,layers,selected,onPatch,prefix=""}:Props){
- const [status,setStatus]=useState<SettingsStatus|null>(null),[config,setConfig]=useState<Config>(defaultConfig),[key,setKey]=useState(''),[configBusy,setConfigBusy]=useState(false),[settingsMessage,setSettingsMessage]=useState(''),[settingsExpanded,setSettingsExpanded]=useState(true);
+export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,prefix=""}:Props){
+ const [status,setStatus]=useState<SettingsStatus|null>(null),[config,setConfig]=useState<Config>(defaultConfig),[key,setKey]=useState(''),[configBusy,setConfigBusy]=useState(false),[settingsMessage,setSettingsMessage]=useState(''),[settingsExpanded,setSettingsExpanded]=useState(!onProjectApply);
  const [chosen,setChosen]=useState<string[]>([]),[message,setMessage]=useState(''),[turns,setTurns]=useState<Turn[]>([]),[busy,setBusy]=useState(false),[chatError,setChatError]=useState('');
  const [file,setFile]=useState<File|null>(null),[pdf,setPdf]=useState<PdfPreview|null>(null),[pdfBusy,setPdfBusy]=useState(false),[pdfError,setPdfError]=useState(''),[includeReference,setIncludeReference]=useState(false),[includeImages,setIncludeImages]=useState(false);
  const [initialized,setInitialized]=useState(false),[agentVisited,setAgentVisited]=useState(false);
@@ -84,9 +86,9 @@ export function AssistantPanel({active,layers,selected,onPatch,prefix=""}:Props)
  }
  const title=(id:string)=>layers.find(l=>l.id===id)?.title??'Слой недоступен';
  return <section className="assistant-panel" aria-label="ИИ ассистент">
-  <header className="assistant-heading"><Bot size={23}/><div><h2>ИИ-ассистент карты</h2><p>Обсуждайте оформление, получайте предложения и применяйте их вручную.</p></div></header>
+  <header className="assistant-heading"><Bot size={23}/><div><h2>ИИ-ассистент карты</h2><p>Проектное оформление, анализ данных, референсы и проверяемые предложения.</p></div></header>
   {(active||agentVisited)&&<Suspense fallback={<p className="small muted">Загрузка инструментов агента…</p>}><GisAgentPanel prefix={prefix} active={active} layers={layers}/></Suspense>}
-  <div className="assistant-note">В модель отправляются ваш текст, короткая история диалога, типы выбранных слоёв и параметры стилей. Автоматически из проекта не передаются названия/ID источников, геометрия, атрибуты, координаты, пути и пароли. Внешний запрос может тарифицироваться. OpenRouter может передавать текст провайдеру выбранной модели. Не вводите секреты.</div>
+  <div className="assistant-note">В режиме локального референса в модель отправляются ваш текст, короткая история диалога, типы выбранных слоёв и параметры стилей. Названия и схема в режиме всего проекта передаются только при отдельном согласии ниже. Не передаются геометрия, координаты, пути и пароли. Внешний запрос может тарифицироваться. OpenRouter может передавать текст провайдеру выбранной модели. Не вводите секреты.</div>
   <details className="assistant-section" open={settingsExpanded} onToggle={e=>setSettingsExpanded(e.currentTarget.open)}>
    <summary><Settings size={15}/> Провайдер и ключ</summary>
    <div className="assistant-fields">
@@ -110,6 +112,8 @@ export function AssistantPanel({active,layers,selected,onPatch,prefix=""}:Props)
     {settingsMessage&&<p className="assistant-status" role="status">{settingsMessage}</p>}
    </div>
   </details>
+  {onProjectApply&&<ProjectStylePanel prefix={prefix} layers={layers} status={status} configBusy={configBusy} onApply={onProjectApply}/>}
+  <details className="assistant-section assistant-extra" open={!onProjectApply?true:undefined}><summary>Дополнительно · референс PDF и выбранные слои</summary><div className="assistant-fields">
   <details className="assistant-section">
    <summary><FileText size={15}/> PDF-референс · локальный разбор</summary>
    <div className="assistant-fields">
@@ -127,7 +131,7 @@ export function AssistantPanel({active,layers,selected,onPatch,prefix=""}:Props)
     </>}
    </div>
   </details>
-  <div className="assistant-section"><strong>Слои для обсуждения ({selectedLayers.length}/8)</strong>
+  <div className="assistant-section"><strong>Дополнительная локальная работа с референсом · Слои для обсуждения ({selectedLayers.length}/8)</strong>
    <div className="assistant-layers">{layers.map(l=><label key={l.id} className="checkbox-row"><input type="checkbox" checked={chosen.includes(l.id)} disabled={!chosen.includes(l.id)&&chosen.length>=8} onChange={()=>toggle(l.id)}/><span>{l.title}<small>{kindLabel[l.kind]||l.kind}</small></span></label>)}</div>
   </div>
   <div className="assistant-chat" aria-live="polite">
@@ -141,5 +145,6 @@ export function AssistantPanel({active,layers,selected,onPatch,prefix=""}:Props)
   <label className="field">Сообщение<textarea rows={3} maxLength={2000} value={message} onChange={e=>setMessage(e.target.value)} placeholder="Опишите задачу"/></label>
   <button className="primary wide" disabled={!status?.enabled||busy||configBusy||pdfBusy||!selectedLayers.length||!message.trim()} onClick={()=>void send()}><Send size={15}/>{busy?'Запрос выполняется…':'Отправить ИИ (внешний запрос)'}</button>
   <button className="text-button" disabled={busy||!turns.length} onClick={()=>{setTurns([]);setChatError('')}}>Очистить локальный диалог</button>
+ </div></details>
  </section>
 }
