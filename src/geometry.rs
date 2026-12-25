@@ -3877,14 +3877,14 @@ mod generalization_integration {
         assert_eq!(dashed, scene.vertices(tile, &style).unwrap().len());
     }
     #[test]
-    fn monaco_contours_actual_source_mesh_reduction() {
+    fn synthetic_contours_mesh_reduction() {
         let scene = Scene::new(
-            include_str!("../examples/osm-postgis/data/monaco-contours.geojson")
+            include_str!("../tests/fixtures/regional/data/test-contours.geojson")
                 .parse()
                 .unwrap(),
         )
         .unwrap();
-        let [x, y] = crate::tile::project(&[7.4245, 43.7384]).unwrap();
+        let [x, y] = crate::tile::project(&[37.62, 54.19]).unwrap();
         let n = 1u32 << 12;
         let o = crate::tile::ORIGIN;
         let tile = Tile::new(
@@ -3908,7 +3908,7 @@ mod generalization_integration {
         let after_time = std::time::Instant::now();
         let after = scene.vertices(tile, &style).unwrap().len();
         eprintln!(
-            "Monaco real contours: {} features; z12 mesh {} -> {} vertices, elapsed {:?} -> {:?}",
+            "Synthetic contour regression: {} features; z12 mesh {} -> {} vertices, elapsed {:?} -> {:?}",
             scene.metadata().feature_count,
             before,
             after,
@@ -4148,13 +4148,13 @@ mod building_contour_integration {
         assert_eq!(sample(&old, 255, 16)[3], 0);
     }
     #[test]
-    fn actual_monaco_buildings_optional_benchmark() {
-        let Ok(path) = std::env::var("MAP_GENERALIZATION_MONACO_BUILDINGS") else {
-            eprintln!("Monaco extracted buildings benchmark opt-in");
+    fn actual_regional_buildings_optional_benchmark() {
+        let Ok(path) = std::env::var("MAP_GENERALIZATION_REGION_BUILDINGS") else {
+            eprintln!("Regional extracted buildings benchmark opt-in");
             return;
         };
         let scene = Scene::new(std::fs::read_to_string(path).unwrap().parse().unwrap()).unwrap();
-        let [x, y] = crate::tile::project(&[7.4245, 43.7384]).unwrap();
+        let [x, y] = crate::tile::project(&[37.62, 54.19]).unwrap();
         let n = 1u32 << 12;
         let o = crate::tile::ORIGIN;
         let tile = Tile::new(
@@ -4185,7 +4185,7 @@ mod building_contour_integration {
         let before = scene.vertices(tile, &raw).unwrap().len();
         let start = std::time::Instant::now();
         let after = scene.vertices(tile, &style).unwrap().len();
-        eprintln!("Monaco PBF buildings: {} features; {} parts participate; z12 fill mesh {} -> {}; aggregate geometry call {:?}",scene.metadata().feature_count,selected,before,after,start.elapsed());
+        eprintln!("Regional PBF buildings: {} features; {} parts participate; z12 fill mesh {} -> {}; aggregate geometry call {:?}",scene.metadata().feature_count,selected,before,after,start.elapsed());
         assert!(selected > 0 && after > 0);
     }
 }

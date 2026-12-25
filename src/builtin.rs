@@ -42,11 +42,11 @@ impl Preset {
     }
     fn draft(self) -> Result<ProjectDraft> {
         Ok(serde_json::from_str(match self {
-            Self::RussianTopo => include_str!("../examples/osm-postgis/presets/russian-topo.json"),
-            Self::OsmOverview => include_str!("../examples/osm-postgis/presets/osm-overview.json"),
-            Self::UsgsCivil => include_str!("../examples/osm-postgis/presets/usgs-civil.json"),
+            Self::RussianTopo => include_str!("../examples/presets/russian-topo.json"),
+            Self::OsmOverview => include_str!("../examples/presets/osm-overview.json"),
+            Self::UsgsCivil => include_str!("../examples/presets/usgs-civil.json"),
             Self::EuropeanTopo => {
-                include_str!("../examples/osm-postgis/presets/european-topo.json")
+                include_str!("../examples/presets/european-topo.json")
             }
         })?)
     }
@@ -62,339 +62,339 @@ impl Preset {
 const SVG: &[(&str, &[u8])] = &[
     (
         "aquarium",
-        include_bytes!("../examples/osm-postgis/presets/symbols/aquarium.svg"),
+        include_bytes!("../examples/presets/symbols/aquarium.svg"),
     ),
     (
         "attraction",
-        include_bytes!("../examples/osm-postgis/presets/symbols/attraction.svg"),
+        include_bytes!("../examples/presets/symbols/attraction.svg"),
     ),
     (
         "bridge",
-        include_bytes!("../examples/osm-postgis/presets/symbols/bridge.svg"),
+        include_bytes!("../examples/presets/symbols/bridge.svg"),
     ),
     (
         "castle",
-        include_bytes!("../examples/osm-postgis/presets/symbols/castle.svg"),
+        include_bytes!("../examples/presets/symbols/castle.svg"),
     ),
     (
         "cemetery",
-        include_bytes!("../examples/osm-postgis/presets/symbols/cemetery.svg"),
+        include_bytes!("../examples/presets/symbols/cemetery.svg"),
     ),
     (
         "civil-point-european",
-        include_bytes!("../examples/osm-postgis/presets/symbols/civil-point-european.svg"),
+        include_bytes!("../examples/presets/symbols/civil-point-european.svg"),
     ),
     (
         "civil-point-osm",
-        include_bytes!("../examples/osm-postgis/presets/symbols/civil-point-osm.svg"),
+        include_bytes!("../examples/presets/symbols/civil-point-osm.svg"),
     ),
     (
         "civil-point-russian",
-        include_bytes!("../examples/osm-postgis/presets/symbols/civil-point-russian.svg"),
+        include_bytes!("../examples/presets/symbols/civil-point-russian.svg"),
     ),
     (
         "civil-point-usgs",
-        include_bytes!("../examples/osm-postgis/presets/symbols/civil-point-usgs.svg"),
+        include_bytes!("../examples/presets/symbols/civil-point-usgs.svg"),
     ),
     (
         "crop-rows",
-        include_bytes!("../examples/osm-postgis/presets/symbols/crop-rows.svg"),
+        include_bytes!("../examples/presets/symbols/crop-rows.svg"),
     ),
     (
         "deciduous-tree",
-        include_bytes!("../examples/osm-postgis/presets/symbols/deciduous-tree.svg"),
+        include_bytes!("../examples/presets/symbols/deciduous-tree.svg"),
     ),
     (
         "factory",
-        include_bytes!("../examples/osm-postgis/presets/symbols/factory.svg"),
+        include_bytes!("../examples/presets/symbols/factory.svg"),
     ),
     (
         "fire-station",
-        include_bytes!("../examples/osm-postgis/presets/symbols/fire-station.svg"),
+        include_bytes!("../examples/presets/symbols/fire-station.svg"),
     ),
     (
         "forest-tree",
-        include_bytes!("../examples/osm-postgis/presets/symbols/forest-tree.svg"),
+        include_bytes!("../examples/presets/symbols/forest-tree.svg"),
     ),
     (
         "fountain",
-        include_bytes!("../examples/osm-postgis/presets/symbols/fountain.svg"),
+        include_bytes!("../examples/presets/symbols/fountain.svg"),
     ),
     (
         "gallery",
-        include_bytes!("../examples/osm-postgis/presets/symbols/gallery.svg"),
+        include_bytes!("../examples/presets/symbols/gallery.svg"),
     ),
     (
         "harbour",
-        include_bytes!("../examples/osm-postgis/presets/symbols/harbour.svg"),
+        include_bytes!("../examples/presets/symbols/harbour.svg"),
     ),
     (
         "hospital",
-        include_bytes!("../examples/osm-postgis/presets/symbols/hospital.svg"),
+        include_bytes!("../examples/presets/symbols/hospital.svg"),
     ),
     (
         "hotel",
-        include_bytes!("../examples/osm-postgis/presets/symbols/hotel.svg"),
+        include_bytes!("../examples/presets/symbols/hotel.svg"),
     ),
     (
         "library",
-        include_bytes!("../examples/osm-postgis/presets/symbols/library.svg"),
+        include_bytes!("../examples/presets/symbols/library.svg"),
     ),
     (
         "lighthouse",
-        include_bytes!("../examples/osm-postgis/presets/symbols/lighthouse.svg"),
+        include_bytes!("../examples/presets/symbols/lighthouse.svg"),
     ),
     (
         "marsh",
-        include_bytes!("../examples/osm-postgis/presets/symbols/marsh.svg"),
+        include_bytes!("../examples/presets/symbols/marsh.svg"),
     ),
     (
         "meadow",
-        include_bytes!("../examples/osm-postgis/presets/symbols/meadow.svg"),
+        include_bytes!("../examples/presets/symbols/meadow.svg"),
     ),
     (
         "memorial",
-        include_bytes!("../examples/osm-postgis/presets/symbols/memorial.svg"),
+        include_bytes!("../examples/presets/symbols/memorial.svg"),
     ),
     (
         "monument",
-        include_bytes!("../examples/osm-postgis/presets/symbols/monument.svg"),
+        include_bytes!("../examples/presets/symbols/monument.svg"),
     ),
     (
         "museum",
-        include_bytes!("../examples/osm-postgis/presets/symbols/museum.svg"),
+        include_bytes!("../examples/presets/symbols/museum.svg"),
     ),
     (
         "orchard",
-        include_bytes!("../examples/osm-postgis/presets/symbols/orchard.svg"),
+        include_bytes!("../examples/presets/symbols/orchard.svg"),
     ),
     (
         "park-bench",
-        include_bytes!("../examples/osm-postgis/presets/symbols/park-bench.svg"),
+        include_bytes!("../examples/presets/symbols/park-bench.svg"),
     ),
     (
         "peak",
-        include_bytes!("../examples/osm-postgis/presets/symbols/peak.svg"),
+        include_bytes!("../examples/presets/symbols/peak.svg"),
     ),
     (
         "pier",
-        include_bytes!("../examples/osm-postgis/presets/symbols/pier.svg"),
+        include_bytes!("../examples/presets/symbols/pier.svg"),
     ),
     (
         "public-service",
-        include_bytes!("../examples/osm-postgis/presets/symbols/public-service.svg"),
+        include_bytes!("../examples/presets/symbols/public-service.svg"),
     ),
     (
         "quarry",
-        include_bytes!("../examples/osm-postgis/presets/symbols/quarry.svg"),
+        include_bytes!("../examples/presets/symbols/quarry.svg"),
     ),
     (
         "rail-crossing",
-        include_bytes!("../examples/osm-postgis/presets/symbols/rail-crossing.svg"),
+        include_bytes!("../examples/presets/symbols/rail-crossing.svg"),
     ),
     (
         "railway-station",
-        include_bytes!("../examples/osm-postgis/presets/symbols/railway-station.svg"),
+        include_bytes!("../examples/presets/symbols/railway-station.svg"),
     ),
     (
         "rocky-ground",
-        include_bytes!("../examples/osm-postgis/presets/symbols/rocky-ground.svg"),
+        include_bytes!("../examples/presets/symbols/rocky-ground.svg"),
     ),
     (
         "ruins",
-        include_bytes!("../examples/osm-postgis/presets/symbols/ruins.svg"),
+        include_bytes!("../examples/presets/symbols/ruins.svg"),
     ),
     (
         "sand",
-        include_bytes!("../examples/osm-postgis/presets/symbols/sand.svg"),
+        include_bytes!("../examples/presets/symbols/sand.svg"),
     ),
     (
         "school",
-        include_bytes!("../examples/osm-postgis/presets/symbols/school.svg"),
+        include_bytes!("../examples/presets/symbols/school.svg"),
     ),
     (
         "scrub-dots",
-        include_bytes!("../examples/osm-postgis/presets/symbols/scrub-dots.svg"),
+        include_bytes!("../examples/presets/symbols/scrub-dots.svg"),
     ),
     (
         "settlement",
-        include_bytes!("../examples/osm-postgis/presets/symbols/settlement.svg"),
+        include_bytes!("../examples/presets/symbols/settlement.svg"),
     ),
     (
         "shelter",
-        include_bytes!("../examples/osm-postgis/presets/symbols/shelter.svg"),
+        include_bytes!("../examples/presets/symbols/shelter.svg"),
     ),
     (
         "spot-height",
-        include_bytes!("../examples/osm-postgis/presets/symbols/spot-height.svg"),
+        include_bytes!("../examples/presets/symbols/spot-height.svg"),
     ),
     (
         "spring",
-        include_bytes!("../examples/osm-postgis/presets/symbols/spring.svg"),
+        include_bytes!("../examples/presets/symbols/spring.svg"),
     ),
     (
         "theatre",
-        include_bytes!("../examples/osm-postgis/presets/symbols/theatre.svg"),
+        include_bytes!("../examples/presets/symbols/theatre.svg"),
     ),
     (
         "townhall",
-        include_bytes!("../examples/osm-postgis/presets/symbols/townhall.svg"),
+        include_bytes!("../examples/presets/symbols/townhall.svg"),
     ),
     (
         "tunnel",
-        include_bytes!("../examples/osm-postgis/presets/symbols/tunnel.svg"),
+        include_bytes!("../examples/presets/symbols/tunnel.svg"),
     ),
     (
         "university",
-        include_bytes!("../examples/osm-postgis/presets/symbols/university.svg"),
+        include_bytes!("../examples/presets/symbols/university.svg"),
     ),
     (
         "urban-stipple",
-        include_bytes!("../examples/osm-postgis/presets/symbols/urban-stipple.svg"),
+        include_bytes!("../examples/presets/symbols/urban-stipple.svg"),
     ),
     (
         "viewpoint",
-        include_bytes!("../examples/osm-postgis/presets/symbols/viewpoint.svg"),
+        include_bytes!("../examples/presets/symbols/viewpoint.svg"),
     ),
     (
         "vineyard",
-        include_bytes!("../examples/osm-postgis/presets/symbols/vineyard.svg"),
+        include_bytes!("../examples/presets/symbols/vineyard.svg"),
     ),
     (
         "water-tower",
-        include_bytes!("../examples/osm-postgis/presets/symbols/water-tower.svg"),
+        include_bytes!("../examples/presets/symbols/water-tower.svg"),
     ),
     (
         "water-waves",
-        include_bytes!("../examples/osm-postgis/presets/symbols/water-waves.svg"),
+        include_bytes!("../examples/presets/symbols/water-waves.svg"),
     ),
     (
         "well",
-        include_bytes!("../examples/osm-postgis/presets/symbols/well.svg"),
+        include_bytes!("../examples/presets/symbols/well.svg"),
     ),
     (
         "windmill",
-        include_bytes!("../examples/osm-postgis/presets/symbols/windmill.svg"),
+        include_bytes!("../examples/presets/symbols/windmill.svg"),
     ),
     (
         "worship",
-        include_bytes!("../examples/osm-postgis/presets/symbols/worship.svg"),
+        include_bytes!("../examples/presets/symbols/worship.svg"),
     ),
     (
         "zoo",
-        include_bytes!("../examples/osm-postgis/presets/symbols/zoo.svg"),
+        include_bytes!("../examples/presets/symbols/zoo.svg"),
     ),
     (
         "bus-stop",
-        include_bytes!("../examples/osm-postgis/presets/symbols/bus-stop.svg"),
+        include_bytes!("../examples/presets/symbols/bus-stop.svg"),
     ),
     (
         "dining",
-        include_bytes!("../examples/osm-postgis/presets/symbols/dining.svg"),
+        include_bytes!("../examples/presets/symbols/dining.svg"),
     ),
     (
         "cafe",
-        include_bytes!("../examples/osm-postgis/presets/symbols/cafe.svg"),
+        include_bytes!("../examples/presets/symbols/cafe.svg"),
     ),
     (
         "shop",
-        include_bytes!("../examples/osm-postgis/presets/symbols/shop.svg"),
+        include_bytes!("../examples/presets/symbols/shop.svg"),
     ),
     (
         "parking",
-        include_bytes!("../examples/osm-postgis/presets/symbols/parking.svg"),
+        include_bytes!("../examples/presets/symbols/parking.svg"),
     ),
     (
         "fuel",
-        include_bytes!("../examples/osm-postgis/presets/symbols/fuel.svg"),
+        include_bytes!("../examples/presets/symbols/fuel.svg"),
     ),
     (
         "pharmacy",
-        include_bytes!("../examples/osm-postgis/presets/symbols/pharmacy.svg"),
+        include_bytes!("../examples/presets/symbols/pharmacy.svg"),
     ),
     (
         "toilets",
-        include_bytes!("../examples/osm-postgis/presets/symbols/toilets.svg"),
+        include_bytes!("../examples/presets/symbols/toilets.svg"),
     ),
     (
         "information",
-        include_bytes!("../examples/osm-postgis/presets/symbols/information.svg"),
+        include_bytes!("../examples/presets/symbols/information.svg"),
     ),
     (
         "waste",
-        include_bytes!("../examples/osm-postgis/presets/symbols/waste.svg"),
+        include_bytes!("../examples/presets/symbols/waste.svg"),
     ),
     (
         "crossing",
-        include_bytes!("../examples/osm-postgis/presets/symbols/crossing.svg"),
+        include_bytes!("../examples/presets/symbols/crossing.svg"),
     ),
     (
         "entrance",
-        include_bytes!("../examples/osm-postgis/presets/symbols/entrance.svg"),
+        include_bytes!("../examples/presets/symbols/entrance.svg"),
     ),
     (
         "gate",
-        include_bytes!("../examples/osm-postgis/presets/symbols/gate.svg"),
+        include_bytes!("../examples/presets/symbols/gate.svg"),
     ),
     (
         "street-lamp",
-        include_bytes!("../examples/osm-postgis/presets/symbols/street-lamp.svg"),
+        include_bytes!("../examples/presets/symbols/street-lamp.svg"),
     ),
     (
         "traffic-signal",
-        include_bytes!("../examples/osm-postgis/presets/symbols/traffic-signal.svg"),
+        include_bytes!("../examples/presets/symbols/traffic-signal.svg"),
     ),
     (
         "bank",
-        include_bytes!("../examples/osm-postgis/presets/symbols/bank.svg"),
+        include_bytes!("../examples/presets/symbols/bank.svg"),
     ),
     (
         "office",
-        include_bytes!("../examples/osm-postgis/presets/symbols/office.svg"),
+        include_bytes!("../examples/presets/symbols/office.svg"),
     ),
     (
         "elevator",
-        include_bytes!("../examples/osm-postgis/presets/symbols/elevator.svg"),
+        include_bytes!("../examples/presets/symbols/elevator.svg"),
     ),
     (
         "bicycle",
-        include_bytes!("../examples/osm-postgis/presets/symbols/bicycle.svg"),
+        include_bytes!("../examples/presets/symbols/bicycle.svg"),
     ),
     (
         "survey",
-        include_bytes!("../examples/osm-postgis/presets/symbols/survey.svg"),
+        include_bytes!("../examples/presets/symbols/survey.svg"),
     ),
     (
         "emergency",
-        include_bytes!("../examples/osm-postgis/presets/symbols/emergency.svg"),
+        include_bytes!("../examples/presets/symbols/emergency.svg"),
     ),
     (
         "water-drinking",
-        include_bytes!("../examples/osm-postgis/presets/symbols/water-drinking.svg"),
+        include_bytes!("../examples/presets/symbols/water-drinking.svg"),
     ),
     (
         "isolated-tree",
-        include_bytes!("../examples/osm-postgis/presets/symbols/isolated-tree.svg"),
+        include_bytes!("../examples/presets/symbols/isolated-tree.svg"),
     ),
     (
         "power-tower",
-        include_bytes!("../examples/osm-postgis/presets/symbols/power-tower.svg"),
+        include_bytes!("../examples/presets/symbols/power-tower.svg"),
     ),
     (
         "generic-point",
-        include_bytes!("../examples/osm-postgis/presets/symbols/generic-point.svg"),
+        include_bytes!("../examples/presets/symbols/generic-point.svg"),
     ),
     (
         "postal",
-        include_bytes!("../examples/osm-postgis/presets/symbols/postal.svg"),
+        include_bytes!("../examples/presets/symbols/postal.svg"),
     ),
     (
         "artwork",
-        include_bytes!("../examples/osm-postgis/presets/symbols/artwork.svg"),
+        include_bytes!("../examples/presets/symbols/artwork.svg"),
     ),
     (
         "bollard",
-        include_bytes!("../examples/osm-postgis/presets/symbols/bollard.svg"),
+        include_bytes!("../examples/presets/symbols/bollard.svg"),
     ),
 ];
 #[derive(Deserialize)]
@@ -427,7 +427,7 @@ fn entries() -> Result<&'static [Entry]> {
     let cached = ENTRIES.get_or_init(|| -> std::result::Result<Vec<Entry>, String> {
         let parse = || -> Result<Vec<Entry>> {
             let manifest: Manifest = serde_json::from_str(include_str!(
-                "../examples/osm-postgis/presets/symbols/manifest.json"
+                "../examples/presets/symbols/manifest.json"
             ))?;
             anyhow::ensure!(
                 manifest.items.len() == SVG.len() && SVG.len() <= 96,
@@ -622,10 +622,69 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
     }
     style.validate()
 }
+fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<ProjectDraft> {
+    fn collect(nodes: &[ProjectNode], out: &mut HashMap<String, ProjectNode>) {
+        for node in nodes {
+            match node {
+                ProjectNode::Group { children, .. } => collect(children, out),
+                ProjectNode::Layer { id, .. } => { out.insert(id.clone(), node.clone()); }
+            }
+        }
+    }
+    let mut palette = HashMap::new();
+    collect(&preset.draft()?.nodes, &mut palette);
+    let mut draft = super::live_projects::config_from_base(base, title);
+    for node in &mut draft.nodes {
+        let ProjectNode::Layer { id, style: current, visible, opacity, hillshade, .. } = node else {
+            continue;
+        };
+        let canonical = id.strip_prefix("overview-").unwrap_or(id);
+        let canonical = if canonical == "mid-buildings" { "buildings" } else { canonical };
+        if let Some(ProjectNode::Layer { style: look, visible: show, opacity: alpha, hillshade: shade, .. }) = palette.get(canonical) {
+            let kind = base.layers[*base.ids.get(id).context("unknown configured layer")?].cfg.kind;
+            if matches!(kind, Kind::Raster | Kind::Hillshade) {
+                if preset != Preset::RussianTopo { *visible = *show; *opacity = *alpha; }
+                if shade.is_some() { *hillshade = shade.clone(); }
+            } else if preset != Preset::RussianTopo {
+                // Inherit only cartographic appearance. Regional partitions,
+                // feature-specific visibility, class fills and aggregation are
+                // already derived from the operator's source and must survive.
+                current.fill = look.fill;
+                current.stroke = look.stroke;
+                current.point = look.point;
+                current.radius = look.radius;
+                current.width = look.width;
+                current.casing = look.casing.clone();
+                current.dash = look.dash;
+                current.hatch = look.hatch.clone();
+                if let (Some(label), Some(prototype)) = (current.label.as_mut(), look.label.as_ref()) {
+                    label.color = prototype.color;
+                    label.halo = prototype.halo;
+                    label.halo_width = prototype.halo_width;
+                    label.size = prototype.size;
+                }
+            }
+        }
+        // Retain original regional style for Russian maps, but register the
+        // reusable library through apply_draft below on activation.
+        if preset == Preset::OsmOverview && matches!(canonical, "relief" | "hillshade" | "hillshade-light" | "contours" | "index-contours" | "heights") {
+            *visible = false;
+        }
+    }
+    draft.validate()?;
+    Ok(draft)
+}
+
 /// A project preset may only select exact existing configured source aliases.
 /// Source paths, database tables and original configured zoom limits remain
 /// unchanged. Narrowed base aliases can only narrow the preset further.
 pub(super) fn project_draft(preset: Preset, base: &Shared, title: String) -> Result<ProjectDraft> {
+    // A regional configuration has an independently derived overview/detail
+    // partition. Its source aliases are not the old fixed city example.
+    if base.ids.contains_key("paper-color") && base.ids.contains_key("mid-buildings")
+        && base.ids.contains_key("overview-major-roads") {
+        return regional_draft(preset, base, title);
+    }
     let mut draft = preset.draft()?;
     // The white-paper, gentle-DEM and rural-settlement aliases are only present
     // in the Russian example draft. The other three styles remain unchanged.
@@ -639,7 +698,7 @@ pub(super) fn project_draft(preset: Preset, base: &Shared, title: String) -> Res
     };
     anyhow::ensure!(
         draft.sources.len() == base.layers.len() - omitted,
-        "civil preset requires the Monaco configured catalogue"
+        "civil preset requires a matching configured catalogue"
     );
     for src in &draft.sources {
         match src {

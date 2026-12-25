@@ -30,8 +30,8 @@ docker compose up -d renderer-cuda
 Не запускайте `docker compose --profile gpu-cuda up` без указания сервиса:
 старый и новый renderer имеют общий порт. Launcher сам сначала проверяет
 физический CUDA kernel, затем безопасно переключает работающий сервис. Для
-текущего регионального примера Tula подставьте
-`docker compose -f examples/cfo-osm2pgsql/compose.yml` в три команды после
+регионального примера с вашим PBF подставьте
+`docker compose -f examples/compose.yml` в три команды после
 настройки его PBF и .env; если прежний renderer занимает порт, остановите
 только его после успешного probe, не удаляйте БД/volumes.
 
@@ -79,7 +79,7 @@ CUDA остаётся экспериментальным opt-in, не auto-defau
 
 Для Linux-контейнера уже есть WGPU OpenGL (`MAP_GPU_BACKEND=gl`). WSLg может
 ускорять OpenGL через Mesa D3D12 и виртуальный GPU. В репозитории есть отдельный
-opt-in Compose override `compose.gpu.wslg-gl.yml` (root и Monaco).
+opt-in Compose override `compose.gpu.wslg-gl.yml` (root и регионального примера).
 Он не меняет действующий Vulkan/CPU-профиль.
 
 Обычно launcher выбирает режим из одного `compose.yml`: `python3 tools/start_renderer.py --example`.
@@ -105,14 +105,11 @@ printf 'DISPLAY=%s\n' "$DISPLAY"
 # Уточните имя, если у машины несколько NVIDIA GPU.
 export MAP_WSLG_GPU_NAME=NVIDIA
 
-docker compose -f examples/osm-postgis/compose.yml \
-  -f examples/osm-postgis/compose.gpu.wslg-gl.yml build renderer
+docker compose -f examples/compose.yml build renderer-wslg
 
-docker compose -f examples/osm-postgis/compose.yml \
-  -f examples/osm-postgis/compose.gpu.wslg-gl.yml run --rm --no-deps renderer --gl-info
+docker compose -f examples/compose.yml run --rm --no-deps renderer-wslg --gl-info
 
-docker compose -f examples/osm-postgis/compose.yml \
-  -f examples/osm-postgis/compose.gpu.wslg-gl.yml run --rm --no-deps renderer --gpu-info
+docker compose -f examples/compose.yml run --rm --no-deps renderer-wslg --gpu-info
 ```
 
 Для корневого приложения вместо двух файлов из examples используйте
@@ -277,7 +274,7 @@ docker run --rm --gpus all nvcr.io/nvidia/k8s/cuda-sample:nbody nbody -gpu -benc
 - Верификация: 1) CPU oracle с edge seams, масками, alpha, overlapping
   triangles и ordered compositing; 2) compile CUDA kernel; 3) **реальное**
   выделение/launch/readback на пользовательском NVIDIA Windows Docker;
-  4) image parity на настоящем Monaco и независимых fixtures; 5) measured
+  4) image parity на настоящем регионального примера и независимых fixtures; 5) measured
   benchmark холодного и тёплого рендера, memory limits и error paths.
   Нельзя подтверждать ускорение на основании только CPU-тестов.
 

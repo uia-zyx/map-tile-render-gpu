@@ -1,8 +1,0 @@
-[
-  {
-    "id": "monaco-dem",
-    "title": "Monaco Copernicus GLO30 DSM",
-    "path": "data/monaco-dem.tif",
-    "target_epsg": 32632
-  }
-]

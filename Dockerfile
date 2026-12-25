@@ -9,7 +9,7 @@ FROM rust:1.89-bookworm AS build
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src src
-COPY examples/osm-postgis/presets examples/osm-postgis/presets
+COPY examples/presets examples/presets
 COPY web web
 ARG MAP_FEATURES="ai-provider"
 RUN cargo build --release --locked --features "$MAP_FEATURES"

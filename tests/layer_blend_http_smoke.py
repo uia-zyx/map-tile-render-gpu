@@ -1,4 +1,4 @@
-"""Actual Monaco raster + DEM + GeoJSON, generic server blending and cache.
+"""Actual local synthetic fixture raster + DEM + GeoJSON, generic server blending and cache.
 Usage: python tests/layer_blend_http_smoke.py path/to/map-tile-render-gpu.
 With MAP_BLEND_SCREENSHOT_DIR optionally write an actual contact sheet.
 """
@@ -7,11 +7,11 @@ import tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
 from PIL import Image, ImageChops, ImageDraw
 
 binary = pathlib.Path(sys.argv[1]).resolve()
-data = pathlib.Path(__file__).resolve().parents[1] / 'examples/osm-postgis/data'
+data = pathlib.Path(__file__).resolve().parents[1] / 'tests/fixtures/regional/data'
 z = 15
 n = 2 ** z
-x = int((7.4245 + 180) / 360 * n)
-y = int((1 - math.asinh(math.tan(math.radians(43.7384))) / math.pi) / 2 * n)
+x = int((37.62 + 180) / 360 * n)
+y = int((1 - math.asinh(math.tan(math.radians(54.19))) / math.pi) / 2 * n)
 origin = 20037508.342789244
 span = 2 * origin / n
 west, north = -origin + x * span, origin - y * span
@@ -124,17 +124,17 @@ def server(root):
 
 with tempfile.TemporaryDirectory() as d:
     root=pathlib.Path(d)
-    for name in ['monaco-relief.tif','monaco-dem.tif','monaco-index-contours.geojson']:
+    for name in ['test-relief.tif','test-dem.tif','test-contours.geojson']:
         shutil.copyfile(data/name,root/name)
     style={'fill':[0,0,0,0],'stroke':[.85,.32,.18,1],'width':2.0,
         'point':[0,0,0,0],'radius':0,'generalize':False}
     layers=[
-      {'id':'relief','kind':'raster','title':'Цветной рельеф','path':'monaco-relief.tif'},
-      {'id':'shade','kind':'hillshade','title':'Отмывка','path':'monaco-dem.tif','opacity':.73},
-      {'id':'contours','kind':'geojson','title':'Изолинии','path':'monaco-index-contours.geojson',
+      {'id':'relief','kind':'raster','title':'Цветной рельеф','path':'test-relief.tif'},
+      {'id':'shade','kind':'hillshade','title':'Отмывка','path':'test-dem.tif','opacity':.73},
+      {'id':'contours','kind':'geojson','title':'Изолинии','path':'test-contours.geojson',
        'style':style,'opacity':.68,'blend_mode':'overlay'},
     ]
-    (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers,'view':{'lon':7.4245,'lat':43.7384,'zoom':z}}))
+    (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers,'view':{'lon':37.62,'lat':54.19,'zoom':z}}))
     results={}
     with server(root) as base:
         a,s,v=(tile(base,'',id) for id in ids)
@@ -242,6 +242,6 @@ with tempfile.TemporaryDirectory() as d:
             canvas=Image.new('RGBA',image.size,'white');canvas.alpha_composite(image)
             sheet.paste(canvas.convert('RGB'),(left+7,top+7))
             draw.text((left+7,top+267),mode,fill='black')
-        draw.text((3*270+7,290+7),'Monaco RGB relief + DEM + contours\nActual server rendered z15 tiles',fill='black')
-        sheet.save(dest/'monaco-layer-blends.png')
-print('PASS: actual mixed Monaco source pixels; seven typed blend modes; alpha; scoped activation/cache isolation; WMS/ZIP parity; restart')
+        draw.text((3*270+7,290+7),'synthetic fixture RGB relief + DEM + contours\nActual server rendered z15 tiles',fill='black')
+        sheet.save(dest/'synthetic-layer-blends.png')
+print('PASS: actual mixed synthetic fixture source pixels; seven typed blend modes; alpha; scoped activation/cache isolation; WMS/ZIP parity; restart')

@@ -1,0 +1,441 @@
+"""Bounded regional PBF snapshot and real elevation preparation.
+
+Source files are read-only; only generation-owned staging paths are written.
+No database operations, no remote map tiles, no invented elevations.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import stat
+import subprocess
+import time
+from datetime import datetime
+import urllib.error
+import urllib.request
+
+HERE = Path(__file__).parent
+PBF_MAX_BYTES = 2 * 1024**3
+DEM_TILE_MAX_BYTES = 128 * 1024**2
+DEM_TOTAL_MAX_BYTES = 2 * 1024**3
+DEM_MAX_CELLS = 16_777_216
+VECTOR_MAX_BYTES = 8 * 1024**2
+COPERNICUS_ROOT = "https://copernicus-dem-30m.s3.amazonaws.com/"
+COPERNICUS_LICENSE = "https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Data/DEM/resources/license/License-COPDEM-30.pdf"
+COPERNICUS_NOTICE = (
+    "produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH "
+    "2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. "
+    "The organisations in charge of the Copernicus programme by law or by delegation do not incur any "
+    "liability for any use of the Copernicus WorldDEM-30."
+)
+OSM_NOTICE = "© OpenStreetMap contributors (ODbL 1.0, https://www.openstreetmap.org/copyright)"
+HEX = re.compile(r"[0-9a-f]{64}\Z")
+GENERATION = re.compile(r"[a-f0-9]{16}\Z")
+
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def regular(path: Path, limit: int) -> int:
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+        raise ValueError(f"{path.name}: not a nonempty regular file within the size limit")
+    return info.st_size
+
+
+def write_json(path: Path, value) -> None:
+    path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def bounded_int(value, name, lo, hi):
+    val = int(value)
+    if not lo <= val <= hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}]")
+    return val
+
+
+def checked_bbox(value) -> list[float]:
+    # osmium 1.18 JSON emits [west,south,east,north]; older output may
+    # represent a box as [[west,south],[east,north]].
+    if isinstance(value, list) and len(value) == 2 and all(isinstance(p, list) and len(p) == 2 for p in value):
+        value = value[0] + value[1]
+    if not isinstance(value, list) or len(value) != 4 or any(type(v) not in (int, float) or not math.isfinite(v) for v in value):
+        raise ValueError("Invalid or missing geographic extent")
+    west, south, east, north = map(float, value)
+    if not (-180 <= west < east <= 180 and -80 <= south < north <= 84):
+        raise ValueError("Region must be a nonempty non-antimeridian extent inside UTM latitude coverage (-80..84)")
+    # A regional example is not a planet importer. Refuse wrapped or very
+    # wide areas before any DEM/network or database work.
+    if east - west > 12 or north - south > 12:
+        raise ValueError("Region exceeds 12° span; split into separate regional projects")
+    return [west, south, east, north]
+
+
+def union_bbox(a, b):
+    return checked_bbox([min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])])
+
+
+def _header_timestamp(info) -> str | None:
+    raw = info.get("header", {}).get("option", {}).get("osmosis_replication_timestamp")
+    if isinstance(raw, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", raw):
+        datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return raw
+    return None
+
+
+def inspect_pbf(source: Path, expected: str = "") -> dict:
+    size = regular(source, PBF_MAX_BYTES)
+    actual = sha256(source)
+    if expected and (not HEX.fullmatch(expected.lower()) or actual != expected.lower()):
+        raise ValueError("PBF SHA256 mismatch; nothing imported")
+    raw = subprocess.check_output(["osmium", "fileinfo", "-e", "-j", str(source)], timeout=900)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("Unexpectedly large osmium metadata")
+    info = json.loads(raw)
+    if info.get("file", {}).get("format") != "PBF" or info.get("header", {}).get("with_history") is not False:
+        raise ValueError("A full current OSM PBF snapshot is required, not XML/history/changes")
+    data = info.get("data", {})
+    counts = data.get("count", {})
+    if not counts.get("nodes") or counts.get("changesets") or data.get("objects_ordered") is not True or data.get("multiple_versions") is not False:
+        raise ValueError("PBF must contain nonempty ordered current OSM objects without multiple versions")
+    extent = checked_bbox(data.get("bbox"))
+    header_boxes = info.get("header", {}).get("boxes") or []
+    if header_boxes:
+        if len(header_boxes) != 1:
+            raise ValueError("PBF declares ambiguous multiple region boxes")
+        region = checked_bbox(header_boxes[0])
+        if max(region[0], extent[0]) >= min(region[2], extent[2]) or max(region[1], extent[1]) >= min(region[3], extent[3]):
+            raise ValueError("PBF header region does not intersect actual node extent")
+        # Header is the operator/source-defined extract region; complete ways
+        # can include member nodes outside it. Both extents are recorded.
+        basis = "PBF header region (actual node extent verified)"
+    else:
+        region, basis = extent, "osmium actual node extent (header absent)"
+    return {"sha256": actual, "pbf_bytes": size, "region_bbox": region,
+            "actual_node_bbox": extent, "bbox_basis": basis, "counts": counts,
+            "replication_timestamp": _header_timestamp(info),
+            "publisher_checksum_verified": False, "expected_sha256_verified": bool(expected)}
+
+
+def merge_snapshots(old: Path, new: Path, output: Path) -> dict:
+    """Streaming union by OSM type+ID; latest version wins, equal-version
+    conflicting semantics fail. A missing object is never a deletion."""
+    import osmium
+    type_order = {"n": 0, "w": 1, "r": 2}
+
+    def key(obj):
+        if obj.id <= 0 or not obj.visible:
+            raise ValueError("Snapshot merge accepts only visible positive OSM IDs")
+        return type_order[obj.type_str()], obj.id
+
+    def semantic(obj):
+        tags = tuple(sorted((t.k, t.v) for t in obj.tags))
+        typ = obj.type_str()
+        if typ == "n":
+            geometry = (obj.location.x, obj.location.y) if obj.location.valid() else None
+        elif typ == "w":
+            geometry = tuple(n.ref for n in obj.nodes)
+        else:
+            geometry = tuple((m.type, m.ref, m.role) for m in obj.members)
+        return tags, geometry
+
+    a, b = iter(osmium.FileProcessor(str(old))), iter(osmium.FileProcessor(str(new)))
+    left, right = next(a, None), next(b, None)
+    stats = {"old_only": 0, "new_only": 0, "same_version_identical": 0, "newer_version": 0}
+    last = None
+    with osmium.SimpleWriter(str(output), overwrite=False) as writer:
+        while left is not None or right is not None:
+            lk, rk = key(left) if left is not None else None, key(right) if right is not None else None
+            if right is None or left is not None and lk < rk:
+                chosen, chosen_key = left, lk
+                stats["old_only"] += 1
+                writer.add(chosen)
+                left = next(a, None)
+            elif left is None or rk < lk:
+                chosen, chosen_key = right, rk
+                stats["new_only"] += 1
+                writer.add(chosen)
+                right = next(b, None)
+            else:
+                chosen_key = lk
+                if left.version == right.version:
+                    if semantic(left) != semantic(right):
+                        raise ValueError(f"Conflicting same-version OSM {left.type_str()}{left.id}; use consistent extracts or replace")
+                    stats["same_version_identical"] += 1
+                    # Keep already stored metadata on semantically identical
+                    # objects (providers may redact non-semantic metadata).
+                    writer.add(left)
+                else:
+                    if left.version <= 0 or right.version <= 0:
+                        raise ValueError("Overlapping objects have unknown versions; use consistent extracts or replace")
+                    stats["newer_version"] += 1
+                    writer.add(left if left.version > right.version else right)
+                left, right = next(a, None), next(b, None)
+            if last is not None and chosen_key <= last:
+                raise ValueError("Duplicate/unsorted object during snapshot merge")
+            last = chosen_key
+            # SimpleWriter buffers its output; bound during writing and after
+            # close, with an explicit size cap (never import a truncated file).
+            if sum(stats.values()) % 10000 == 0 and output.exists() and output.stat().st_size > PBF_MAX_BYTES:
+                raise ValueError("Merged PBF exceeds size limit")
+    regular(output, PBF_MAX_BYTES)
+    return stats
+
+
+def dem_tiles(bbox, max_tiles: int) -> list[tuple[int, int, str]]:
+    west, south, east, north = checked_bbox(bbox)
+    result = []
+    for lat in range(math.floor(south), math.ceil(north)):
+        for lon in range(math.floor(west), math.ceil(east)):
+            name = f"Copernicus_DSM_COG_10_{'N' if lat >= 0 else 'S'}{abs(lat):02d}_00_{'E' if lon >= 0 else 'W'}{abs(lon):03d}_00_DEM"
+            result.append((lat, lon, name))
+    if not result or len(result) > max_tiles:
+        raise ValueError(f"DEM coverage needs {len(result)} 1° tiles; cap {max_tiles}. Split region or use manual DEM")
+    return result
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "DEM redirect refused", headers, fp)
+
+
+def download_tile(name: str, target: Path, budget: int) -> dict:
+    if not re.fullmatch(r"Copernicus_DSM_COG_10_[NS]\d{2}_00_[EW]\d{3}_00_DEM", name):
+        raise ValueError("Invalid fixed Copernicus tile key")
+    url = f"{COPERNICUS_ROOT}{name}/{name}.tif"
+    opener = urllib.request.build_opener(_NoRedirect())
+    digest = hashlib.sha256()
+    size = 0
+    deadline = time.monotonic() + 180
+    cap = min(DEM_TILE_MAX_BYTES, budget)
+    if cap <= 0 or shutil.disk_usage(target.parent).free < cap + 64 * 1024**2:
+        raise ValueError("Insufficient bounded DEM download disk budget")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "MapTileRenderGPU-regional-example/1", "Accept-Encoding": "identity"})
+        with opener.open(req, timeout=30) as resp, target.open("xb") as out:
+            length = int(resp.headers.get("Content-Length", "0"))
+            if not 0 < length <= cap:
+                raise ValueError("DEM response Content-Length absent or exceeds cap")
+            etag = resp.headers.get("ETag")
+            while chunk := resp.read(1024 * 1024):
+                size += len(chunk)
+                if size > cap or time.monotonic() > deadline:
+                    raise ValueError("DEM download exceeds byte/time cap")
+                digest.update(chunk)
+                out.write(chunk)
+            if size != length:
+                raise ValueError("Incomplete DEM download")
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        target.unlink(missing_ok=True)
+        raise ValueError(f"Public DEM tile {name} unavailable or invalid; provide manual DEM or explicitly disable relief") from exc
+    return {"url": url, "bytes": size, "sha256": digest.hexdigest(), "etag": etag,
+            "checksum_basis": "SHA256 of downloaded bytes, not a publisher-signed checksum"}
+
+
+def utm_epsg(bbox):
+    west,south,east,north = bbox
+    zone = min(60, max(1, int(((west + east) / 2 + 180) // 6) + 1))
+    return (32600 if (south + north) / 2 >= 0 else 32700) + zone
+
+
+def _gdal():
+    from osgeo import gdal, osr
+    gdal.UseExceptions()
+    gdal.SetConfigOption("GDAL_NUM_THREADS", "1")
+    gdal.SetConfigOption("GDAL_CACHEMAX", "64")
+    gdal.SetConfigOption("PROJ_NETWORK", "OFF")
+    gdal.SetConfigOption("GDAL_PAM_ENABLED", "NO")
+    gdal.SetConfigOption("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
+    return gdal, osr
+
+
+def _physical_dem(path, maximum, expected_tile=None):
+    gdal, osr = _gdal()
+    regular(path, maximum)
+    with path.open("rb") as stream:
+        if stream.read(4) not in (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"):
+            raise ValueError("DEM input must be physical GeoTIFF")
+    ds = gdal.OpenEx(str(path), gdal.OF_RASTER | gdal.OF_READONLY, allowed_drivers=["GTiff"])
+    if ds is None or ds.RasterCount != 1 or ds.GetSpatialRef() is None or not ds.GetSpatialRef().ExportToWkt():
+        raise ValueError("DEM must be one-band georeferenced GeoTIFF")
+    if ds.RasterXSize * ds.RasterYSize > 100_000_000 or ds.GetGeoTransform(can_return_null=True) is None:
+        raise ValueError("DEM input dimensions/geotransform out of bounds")
+    if expected_tile is not None:
+        lat,lon = expected_tile
+        srs=ds.GetSpatialRef(); srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        wgs=osr.SpatialReference(); wgs.ImportFromEPSG(4326); wgs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        if not srs.IsSame(wgs):
+            raise ValueError("Copernicus source tile is not WGS84")
+        gt=ds.GetGeoTransform()
+        x2=gt[0]+gt[1]*ds.RasterXSize; y2=gt[3]+gt[5]*ds.RasterYSize
+        if gt[1]<=0 or gt[5]>=0 or gt[2]!=0 or gt[4]!=0 or max(abs(gt[0]-lon),abs(gt[3]-(lat+1)),abs(x2-(lon+1)),abs(y2-lat))>0.003:
+            raise ValueError("Copernicus source tile georeference conflicts with expected 1° grid")
+    return ds
+
+
+def _projected_bounds(bbox, epsg):
+    _,osr=_gdal()
+    src=osr.SpatialReference();src.ImportFromEPSG(4326);src.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    dst=osr.SpatialReference();dst.ImportFromEPSG(epsg);dst.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    tr=osr.CoordinateTransformation(src,dst)
+    w,s,e,n=bbox
+    points=[tr.TransformPoint(x,y) for i in range(17) for x,y in
+            ((w+(e-w)*i/16,s),(w+(e-w)*i/16,n),(w,s+(n-s)*i/16),(e,s+(n-s)*i/16))]
+    return [min(p[0] for p in points),min(p[1] for p in points),max(p[0] for p in points),max(p[1] for p in points)]
+
+
+def _run_vector(args, limit=VECTOR_MAX_BYTES):
+    def cap():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+    subprocess.run([str(x) for x in args],check=True,timeout=300,preexec_fn=cap)
+
+
+def contours_from_dem(dem: Path, data: Path, interval: int):
+    result=[]
+    for stem,step in (("contours",interval),("index-contours",interval*5)):
+        projected=data/(stem+"-metric.geojson")
+        final=data/(stem+".geojson")
+        _run_vector(["gdal_contour","-q","-i",step,"-a","ELEV","-f","GeoJSON",dem,projected],VECTOR_MAX_BYTES*2)
+        _run_vector(["ogr2ogr","-f","GeoJSON","-t_srs","EPSG:4326","-lco","RFC7946=YES",final,projected])
+        projected.unlink()
+        regular(final,VECTOR_MAX_BYTES)
+        count=len(json.loads(final.read_text())["features"])
+        if count:
+            result.append((stem,count))
+        else:
+            final.unlink()
+    return dict(result)
+
+
+def sampled_heights(dem: Path, target: Path, bbox) -> int:
+    import numpy as np
+    gdal,osr=_gdal()
+    ds=gdal.Open(str(dem));band=ds.GetRasterBand(1);a=band.ReadAsArray()
+    good=np.isfinite(a)&(a!=band.GetNoDataValue())
+    stride=max(1,math.ceil(max(a.shape)/24))
+    src=ds.GetSpatialRef();src.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    dst=osr.SpatialReference();dst.ImportFromEPSG(4326);dst.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    tr=osr.CoordinateTransformation(src,dst);gt=ds.GetGeoTransform();features=[]
+    for y in range(0,a.shape[0],stride):
+        for x in range(0,a.shape[1],stride):
+            block=a[y:y+stride,x:x+stride];mask=good[y:y+stride,x:x+stride]
+            if not np.any(mask):continue
+            yy,xx=np.unravel_index(np.argmax(np.where(mask,block,-np.inf)),block.shape)
+            px,py=gdal.ApplyGeoTransform(gt,x+int(xx)+.5,y+int(yy)+.5)
+            lon,lat,_=tr.TransformPoint(px,py)
+            if not (bbox[0]<=lon<=bbox[2] and bbox[1]<=lat<=bbox[3]):continue
+            features.append({"type":"Feature","properties":{"ELEV":round(float(block[yy,xx])),
+                "basis":"maximum DSM sample in grid window"},"geometry":{"type":"Point","coordinates":[lon,lat]}})
+    write_json(target,{"type":"FeatureCollection","features":features})
+    return len(features)
+
+
+def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, downloader=download_tile) -> dict:
+    mode=settings["dem_mode"]
+    if mode=="off":
+        return {"mode":"off","reason":"explicitly disabled by operator"}
+    gdal,osr=_gdal()
+    work=data/"dem-work";work.mkdir()
+    sources=[];paths=[]
+    if mode=="auto":
+        if not settings["copernicus_license"]:
+            raise ValueError("Accept Copernicus GLO30 licence explicitly or use manual/off DEM mode")
+        budget=DEM_TOTAL_MAX_BYTES
+        for lat,lon,name in dem_tiles(bbox,settings["max_tiles"]):
+            target=work/(name+".tif")
+            source=downloader(name,target,budget)
+            _physical_dem(target,DEM_TILE_MAX_BYTES,(lat,lon))
+            paths.append(str(target));sources.append(source);budget-=source["bytes"]
+    elif mode=="manual":
+        if manual is None:
+            raise ValueError("DEM_MODE=manual requires a GeoTIFF in DEM_DIRECTORY")
+        ds=_physical_dem(manual,DEM_TOTAL_MAX_BYTES)
+        paths=[str(manual)]
+        sources=[{"file":manual.name,"sha256":sha256(manual),"bytes":manual.stat().st_size,
+                  "attribution":settings["manual_attribution"]}]
+    else:
+        raise ValueError("DEM_MODE must be auto, manual or off")
+    vrt=work/"mosaic.vrt"
+    if mode=="auto":
+        ds=gdal.BuildVRT(str(vrt),paths)
+        if ds is None:raise ValueError("Could not build real elevation mosaic")
+        ds=None;input_path=str(vrt)
+    else:
+        input_path=paths[0]
+    epsg=utm_epsg(bbox);bounds=_projected_bounds(bbox,epsg)
+    resolution=settings["resolution_m"]
+    # Preserve the manual file's approximate native resolution (never
+    # advertise upsampled DEM pixels as extra measured detail).
+    if mode=="manual":
+        src=_physical_dem(manual,DEM_TOTAL_MAX_BYTES);gt=src.GetGeoTransform()
+        srs=src.GetSpatialRef();srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        dst=osr.SpatialReference();dst.ImportFromEPSG(epsg);dst.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        tr=osr.CoordinateTransformation(srs,dst)
+        center=(src.RasterXSize/2,src.RasterYSize/2)
+        pts=[tr.TransformPoint(*gdal.ApplyGeoTransform(gt,*p)) for p in
+             (center,(center[0]+1,center[1]),(center[0],center[1]+1))]
+        native=max(math.hypot(pts[i][0]-pts[0][0],pts[i][1]-pts[0][1]) for i in (1,2))
+        if not math.isfinite(native) or native<=0:raise ValueError("Invalid manual DEM pixel spacing")
+        resolution=max(resolution,math.ceil(native))
+    width,height=bounds[2]-bounds[0],bounds[3]-bounds[1]
+    requested_resolution=resolution
+    while math.ceil(width/resolution)*math.ceil(height/resolution)>DEM_MAX_CELLS:
+        resolution+=max(1,requested_resolution)
+    dem=data/"dem.tif"
+    warped=gdal.Warp(str(dem),input_path,format="GTiff",dstSRS=f"EPSG:{epsg}",outputBounds=bounds,
+        xRes=resolution,yRes=resolution,resampleAlg="bilinear",dstNodata=-9999,outputType=gdal.GDT_Float32,
+        creationOptions=["TILED=YES","COMPRESS=DEFLATE","PREDICTOR=3"],multithread=False)
+    if warped is None:raise ValueError("Could not warp real elevation data")
+    import numpy as np
+    a=warped.GetRasterBand(1).ReadAsArray();valid=np.isfinite(a)&(a!=-9999)
+    # The metric rectangle can extend beyond the geographic AOI at the
+    # corners. Test actual AOI cells only; missing real DEM within it fails.
+    gt=warped.GetGeoTransform(); src=warped.GetSpatialRef();src.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    wgs=osr.SpatialReference();wgs.ImportFromEPSG(4326);wgs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    # Mask requested geographic polygon in projected CRS using the same edge samples.
+    from osgeo import ogr
+    tr=osr.CoordinateTransformation(wgs,src)
+    w,s,e,n=bbox
+    ring=ogr.Geometry(ogr.wkbLinearRing)
+    for i in range(17):
+        x,y,_=tr.TransformPoint(w+(e-w)*i/16,s);ring.AddPoint(x,y)
+    for i in range(1,17):
+        x,y,_=tr.TransformPoint(e,s+(n-s)*i/16);ring.AddPoint(x,y)
+    for i in range(1,17):
+        x,y,_=tr.TransformPoint(e-(e-w)*i/16,n);ring.AddPoint(x,y)
+    for i in range(1,17):
+        x,y,_=tr.TransformPoint(w,n-(n-s)*i/16);ring.AddPoint(x,y)
+    ring.CloseRings();poly=ogr.Geometry(ogr.wkbPolygon);poly.AddGeometry(ring)
+    vector=ogr.GetDriverByName("Memory").CreateDataSource("aoi")
+    lyr=vector.CreateLayer("aoi",src,ogr.wkbPolygon);feat=ogr.Feature(lyr.GetLayerDefn());feat.SetGeometry(poly);lyr.CreateFeature(feat)
+    mask_ds=gdal.GetDriverByName("MEM").Create("",warped.RasterXSize,warped.RasterYSize,1,gdal.GDT_Byte)
+    mask_ds.SetGeoTransform(gt);mask_ds.SetProjection(src.ExportToWkt());gdal.RasterizeLayer(mask_ds,[1],lyr,burn_values=[1])
+    inside=mask_ds.ReadAsArray().astype(bool)
+    count=int(np.count_nonzero(inside))
+    coverage=float(np.count_nonzero(valid&inside)/count) if count else 0
+    # Permit <=0.5% missing edge pixels caused by warp/georeferencing, but
+    # no unavailable source tile or major interior gap is fabricated.
+    if coverage<0.995 or not np.any(valid&inside):
+        raise ValueError(f"DEM does not cover region ({coverage:.2%}); do not create fake relief")
+    value_range=[float(a[valid&inside].min()),float(a[valid&inside].max())]
+    a[~inside]=-9999
+    warped.GetRasterBand(1).WriteArray(a);warped.FlushCache()
+    warped=None
+    del a,valid,inside
+    subprocess.run(["gdaldem","color-relief",str(dem),str(HERE/"relief-colors.txt"),str(data/"relief.tif"),"-alpha","-q","-co","TILED=YES","-co","COMPRESS=DEFLATE"],check=True,timeout=300)
+    contour_counts=contours_from_dem(dem,data,settings["contour_interval_m"])
+    height_count=sampled_heights(dem,data/"heights.geojson",bbox)
+    shutil.rmtree(work)
+    return {"mode":mode,"sources":sources,"target_epsg":epsg,"resolution_m":resolution,
+            "requested_resolution_m":settings["resolution_m"],"coverage_fraction":coverage,
+            "value_range_m":value_range,"contour_interval_m":settings["contour_interval_m"],
+            "contour_counts":contour_counts,"height_samples":height_count,
+            "model":"Copernicus GLO30 public 2021 DSM" if mode=="auto" else "operator-supplied DEM"}

@@ -18,7 +18,7 @@ jobs:
         run: |
           rustc --edition=2021 -O --test tools/bench_cpu_raster.rs -o "$RUNNER_TEMP/cpu-raster-bench"
           "$RUNNER_TEMP/cpu-raster-bench" --ignored --nocapture
-      - run: cd examples/osm-postgis && /usr/bin/python3 materialize_preset.py --validate && /usr/bin/python3 -m unittest -q test_presets
+      - run: cd tests/fixtures/regional && /usr/bin/python3 -m unittest -q test_presets
       - name: PostGIS read-only integration fixture
         shell: bash
         run: |
@@ -130,10 +130,7 @@ jobs:
           docker compose -f compose.yml -f compose.gpu.nvidia.yml config --quiet
           RENDER_GROUP_ID=109 docker compose -f compose.yml -f compose.gpu.amd-intel.yml config --quiet
           RENDER_GROUP_ID=44 VIDEO_GROUP_ID=44 docker compose -f compose.yml -f compose.gpu.amd-intel.yml config --quiet
-          docker compose -f examples/osm-postgis/compose.yml -f examples/osm-postgis/compose.gpu.nvidia.yml config --quiet
-          RENDER_GROUP_ID=109 docker compose -f examples/osm-postgis/compose.yml -f examples/osm-postgis/compose.gpu.amd-intel.yml config --quiet
           docker compose -f compose.yml -f compose.gpu.wslg-gl.yml config --quiet
-          docker compose -f examples/osm-postgis/compose.yml -f examples/osm-postgis/compose.gpu.wslg-gl.yml config --quiet
       - run: MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build -d
       - run: |
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
@@ -169,93 +166,4 @@ jobs:
       - if: always()
         run: docker compose --profile '*' down
   osm-example:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-pil
-      - name: Real Monaco PBF and DEM with idempotent disposable PostGIS
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd examples/osm-postgis
-          project="map-osm-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          export MAP_EXAMPLE_PORT=18081
-          export MAP_MVT_ENABLE=1
-          export POSTGRES_PASSWORD="$(openssl rand -hex 16)"
-          export MAP_READER_PASSWORD="$(openssl rand -hex 16)"
-          trap 'docker compose --profile "*" -p "$project" logs --tail=80 || true; docker compose --profile "*" -p "$project" down -v || true' EXIT
-          sha256sum -c data/SHA256SUMS
-          docker compose -p "$project" config --quiet
-          # Deliberately emulate an older Windows checkout or CRLF editor.
-          # The actual Docker build and importer must accept these files.
-          python3 - <<'PY'
-          from pathlib import Path
-          for name in ('import.sh', 'empty-query.sql', 'import.sql'):
-              path = Path(name)
-              path.write_bytes(path.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
-          PY
-          docker compose -p "$project" up --build -d
-          for i in {1..120}; do curl -fsS localhost:18081/healthz >/dev/null && break; sleep 2; done
-          curl -fsS localhost:18081/healthz
-          docker compose -p "$project" exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d monaco_demo <<'SQL'
-          DO $$
-          BEGIN
-            IF (SELECT count(*) FROM osm_demo.points) <> 4244 OR
-               (SELECT count(*) FROM osm_demo.lines) <> 4078 OR
-               (SELECT count(*) FROM osm_demo.areas) < 2000 OR
-               NOT EXISTS (SELECT 1 FROM osm_demo.points WHERE kind='place' AND label_priority>20) OR
-               has_table_privilege('map_reader','osm_demo.points','INSERT') THEN
-               RAISE EXCEPTION 'invalid imported OSM data or reader privileges';
-            END IF;
-            IF EXISTS (
-              SELECT 1 FROM osm_demo.areas
-              WHERE (kind='building' OR (kind='landuse' AND category IN ('residential','commercial','retail','industrial','institutional','civic','education','religious')))
-                AND (NOT (tags ? 'map:quarter_class') OR COALESCE(tags->>'map:quarter_class','') NOT IN ('noncombustible','urban_type','rural','unknown'))
-            ) THEN RAISE EXCEPTION 'missing/invalid derived quarter evidence'; END IF;
-            IF EXISTS (
-              SELECT 1 FROM osm_demo.areas WHERE tags->>'map:quarter_class'='noncombustible'
-                AND NOT COALESCE((
-                  (tags->>'map:quarter_basis'='explicit_fireproof_tag'
-                   AND (lower(btrim(tags->>'fireproof')) IN ('yes','true','1') OR lower(btrim(tags->>'building:fireproof')) IN ('yes','true','1'))
-                   AND COALESCE(lower(btrim(tags->>'fireproof')),'') IN ('','yes','true','1')
-                   AND COALESCE(lower(btrim(tags->>'building:fireproof')),'') IN ('','yes','true','1'))
-                  OR (tags->>'map:quarter_basis' LIKE 'material_proxy:%'
-                      AND lower(btrim(tags->>'building:material')) IN ('brick','stone','concrete','reinforced_concrete','masonry','concrete_block')
-                      AND COALESCE(btrim(tags->>'fireproof'),'')='' AND COALESCE(btrim(tags->>'building:fireproof'),'')='')
-                  OR (kind='landuse' AND tags->>'map:quarter_basis'='contained_buildings_material_majority'
-                      AND tags->>'map:quarter_source_class'='unknown'
-                      AND (tags->>'map:quarter_material_proven_count')::bigint>=2
-                      AND (tags->>'map:quarter_material_area_fraction')::numeric>=0.60
-                      AND NOT (tags ?| ARRAY['building:material','building:fireproof','fireproof']))
-                ),false)
-            ) THEN RAISE EXCEPTION 'orange class lacks source evidence'; END IF;
-          END $$;
-          SELECT kind,tags->>'map:quarter_class' AS quarter_class,tags->>'map:quarter_basis' AS basis,count(*)
-            FROM osm_demo.areas WHERE tags ? 'map:quarter_class'
-            GROUP BY 1,2,3 ORDER BY 1,2,3;
-          INSERT INTO osm_demo.points (id,name,kind,category,geom,tags,label_priority) VALUES ('ci-sentinel','Preserve fixture record','other','',ST_SetSRID(ST_MakePoint(0,0),3857),'{}'::jsonb,0);
-          SQL
-          docker compose -p "$project" run --rm importer | tee /tmp/osm-import-repeat.log
-          grep -q 'SKIP: database already contains user data' /tmp/osm-import-repeat.log
-          docker compose -p "$project" exec -T db psql -XAt -U postgres -d monaco_demo -c "SELECT count(*) FROM osm_demo.points" | grep -qx 4245
-          docker compose -p "$project" exec -T db psql -XAt -U postgres -d monaco_demo -c "SELECT name FROM osm_demo.points WHERE id='ci-sentinel'" | grep -qx 'Preserve fixture record'
-          MAP_SOVIET_ZOOM_EVIDENCE="$RUNNER_TEMP/soviet-zoom" /usr/bin/python3 smoke.py http://localhost:18081
-          /usr/bin/python3 mvt_smoke.py http://localhost:18081
-          /usr/bin/python3 restart_smoke.py http://localhost:18081 before "$RUNNER_TEMP/monaco-restart.json"
-          docker compose -p "$project" restart renderer
-          for i in {1..120}; do curl -fsS localhost:18081/healthz >/dev/null && break; sleep 2; done
-          curl -fsS localhost:18081/healthz
-          /usr/bin/python3 restart_smoke.py http://localhost:18081 after "$RUNNER_TEMP/monaco-restart.json"
-          # Switching the renderer service preserves the database and
-          # named project volume. No importer reset or second map port.
-          /usr/bin/python3 ../../tools/start_renderer.py --example --mode cpu --skip-build --project-name "$project"
-          /usr/bin/python3 restart_smoke.py http://localhost:18081 after "$RUNNER_TEMP/monaco-restart.json"
-          docker compose --profile '*' -p "$project" ps --services --status running | grep -x renderer-cpu
-          docker compose -p "$project" exec -T db psql -XAt -U postgres -d monaco_demo -c "SELECT name FROM osm_demo.points WHERE id='ci-sentinel'" | grep -qx 'Preserve fixture record'
-
-      - name: Save actual Soviet zoom comparison renders
-        uses: actions/upload-artifact@v4
-        with:
-          name: soviet-zoom-native-png
-          path: ${{ runner.temp }}/soviet-zoom/*.png
-          if-no-files-found: error
+    uses: ./.github/workflows/regional-example.yml

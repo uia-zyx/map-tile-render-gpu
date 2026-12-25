@@ -26,7 +26,7 @@ additional block-extrema evaluations, and the median of five alternating
 old/new runs. Wall-clock timings are informative only, not a CI threshold or
 a measurement of whole-map latency. Standard Cargo tests separately validate
 masked, translucent, clipped, reversed-winding, seam and mixed meshes. The
-existing native HTTP and real Monaco Docker smoke tests run in the same CI.
+existing native HTTP and real regional Docker smoke tests run in the same CI.
 
 ## CPU parallelism
 

@@ -1,4 +1,4 @@
-"""Actual built React + Rust vector mode smoke; diagnostic polygon over real Monaco DEM.
+"""Actual built React + Rust vector mode smoke; diagnostic polygon over synthetic DEM fixture.
 Usage: python tests/mvt_preview_browser_live.py /path/to/bin web/dist output_dir
 No mocks for normal rendering. Explicit fault injection tests failure isolation.
 """

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Actual native PNG palette/aggregation fixture. Synthetic data, not Monaco evidence."""
+"""Actual native PNG palette/aggregation fixture. Synthetic diagnostic data, not real regional evidence."""
 import io,json,math,os,pathlib,socket,subprocess,sys,tempfile,time,urllib.parse,urllib.request
 from PIL import Image
 repo=pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(repo/'examples/osm-postgis'))
+sys.path.insert(0,str(repo/'tests/fixtures/regional'))
 from prepare_osm import quarter_tags
 from materialize_preset import flattened,load
 binary=pathlib.Path(sys.argv[1]).resolve()
 nodes={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
 style=json.loads(json.dumps(nodes['buildings']['style']))
 # Measure exact fill topology without antialiased boundary strokes; the
-# real Monaco smoke uses the original outlined Russian preset unchanged.
+# real regional smoke uses the original outlined Russian preset unchanged.
 style['width']=0
 land_style=nodes['landuse']['style']
 road_style=nodes['major-roads']['style']

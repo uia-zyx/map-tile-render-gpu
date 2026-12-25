@@ -5,7 +5,7 @@ The JSON is an array of up to 32 entries:
 
 ```json
 [
-  {"id":"monaco-dem","title":"Monaco DEM","path":"data/monaco-dem.tif","target_epsg":32632}
+  {"id":"regional-dem","title":"Regional DEM","path":"data/dem.tif","target_epsg":32632}
 ]
 ```
 
@@ -15,13 +15,13 @@ heights are unscaled **metres**, including when the band has no unit metadata.
 The source must have a known horizontal CRS, one numeric band and 3×3 up to
 1,000,000 cells. Non-metre units, scales/offsets and incompatible target UTM
 neighborhoods are rejected. Only UTM EPSG:32601–32660/32701–32760 is accepted;
-use the local zone (e.g. 32632 for Monaco). The workflow bilinearly reprojects
+use the local zone (e.g. 32637 in Tula). The workflow bilinearly reprojects
 to this metric CRS with the same bounded number of cells; vertical datum
 conversions are disabled. The original source is not modified. Heights are
 approximate DEM samples (not geodetic survey marks).
 
 GET `/terrain/status` lists IDs/titles, tools and limits without paths.
-POST `/terrain/derive` with JSON `{"dem_id":"monaco-dem","tool":"contours",
+POST `/terrain/derive` with JSON `{"dem_id":"regional-dem","tool":"contours",
 "interval_m":10,"offset_m":0}` returns RFC7946 GeoJSON lines with ELEV in metres.
 The contour interval is 1–1000 m; min step and crossing cap limit output.
 `spots` returns RFC7946 points with ELEV, kind peak/pit and local_relief_m:
@@ -70,7 +70,7 @@ children are killed and reaped, and stderr is discarded without buffering.
 Executables are fixed and invoked without shell, arguments
 are bounded typed values or server-resolved paths; scratch files are temporary.
 Run tests/terrain_smoke.py as documented in its header for real GDAL HTTP
-coverage. GDAL runtime required (already in Docker image). For an actual Monaco
+coverage. GDAL runtime required (already in Docker image). For an actual previous regional diagnostic
 map browser regression, build the React frontend and Rust server, then run
 `python web/tests/terrain_preview_smoke.py` with Playwright/Chromium installed.
 

@@ -1,16 +1,16 @@
 """Actual CPU server: saved GET/POST parity, scoped draft raster/DEM/vector,
 128 configured leaves (125 separately visible polygons) and failure isolation.
-Uses the repository's real Monaco relief/DEM plus deterministic test polygons.
+Uses the repository's synthetic relief/DEM plus deterministic test polygons.
 """
 import contextlib, io, json, math, os, pathlib, shutil, socket, subprocess, sys, tempfile, time
 import urllib.error, urllib.request, urllib.parse
 from PIL import Image
 
 binary=pathlib.Path(sys.argv[1]).resolve()
-data=pathlib.Path(__file__).resolve().parents[1]/'examples/osm-postgis/data'
+data=pathlib.Path(__file__).resolve().parents[1]/'tests/fixtures/regional/data'
 z=15;n=2**z
-x=int((7.4245+180)/360*n)
-y=int((1-math.asinh(math.tan(math.radians(43.7384)))/math.pi)/2*n)
+x=int((37.62+180)/360*n)
+y=int((1-math.asinh(math.tan(math.radians(54.19)))/math.pi)/2*n)
 tile=f'/composite/{z}/{x}/{y}.png'
 base_style={'fill':[1,0,0,1],'stroke':[0,0,0,0],'point':[0,0,0,0],'width':0,'radius':0,'generalize':False}
 ids=['photo','shade','vector']
@@ -29,10 +29,10 @@ def shape(root,id,px,py,r):
     ring=[coords(px-r,py-r),coords(px+r,py-r),coords(px+r,py+r),coords(px-r,py+r),coords(px-r,py-r)]
     (root/(id+'.geojson')).write_text(json.dumps({'type':'FeatureCollection','features':[{'type':'Feature','properties':{},'geometry':{'type':'Polygon','coordinates':[ring]}}]}))
 def fixture(root,many=False):
-    for name in ['monaco-relief.tif','monaco-dem.tif']:shutil.copyfile(data/name,root/name)
+    for name in ['test-relief.tif','test-dem.tif']:shutil.copyfile(data/name,root/name)
     shape(root,'vector',128,128,20)
-    layers=[{'id':'photo','title':'Photo','path':'monaco-relief.tif','kind':'raster'},
-      {'id':'shade','title':'Hillshade','path':'monaco-dem.tif','kind':'hillshade','opacity':.35},
+    layers=[{'id':'photo','title':'Photo','path':'test-relief.tif','kind':'raster'},
+      {'id':'shade','title':'Hillshade','path':'test-dem.tif','kind':'hillshade','opacity':.35},
       {'id':'vector','title':'Polygon','path':'vector.geojson','kind':'geojson','style':base_style}]
     points=[]
     if many:
@@ -44,7 +44,7 @@ def fixture(root,many=False):
             style={**base_style,'fill':[v/255 for v in color]+[1]}
             layers.append({'id':id,'title':id,'path':id+'.geojson','kind':'geojson','style':style})
             points.append((id,(px,py),color+(255,)))
-    (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers,'view':{'lon':7.4245,'lat':43.7384,'zoom':15}}))
+    (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers,'view':{'lon':37.62,'lat':54.19,'zoom':15}}))
     return points
 
 @contextlib.contextmanager
@@ -108,7 +108,7 @@ if __name__=='__main__':
             if os.environ.get('MAP_COMPOSITE_SHOTS'):
                 dest=pathlib.Path(os.environ['MAP_COMPOSITE_SHOTS']);dest.mkdir(parents=True,exist_ok=True)
                 original_img.save(dest/'saved-composite.png');draft_img.save(dest/'draft-composite.png')
-            print('Actual Monaco raster+DEM+vector GET/POST cache parity, opacity, draft style exact scoped saved parity and validation PASS')
+            print('Actual local synthetic fixture raster+DEM+vector GET/POST cache parity, opacity, draft style exact scoped saved parity and validation PASS')
     with tempfile.TemporaryDirectory() as d:
         root=pathlib.Path(d);points=fixture(root,many=True)
         with server(root) as b:

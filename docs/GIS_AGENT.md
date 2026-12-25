@@ -27,7 +27,7 @@ Compose собирает `ai-provider`; без feature или явного opt-i
 - TypeScript SDK: `web/src/sdk/gisAgent.ts`, `GisAgentClient.status()`, `run(request, signal)`. Ответ содержит `reply`, `trace`, `complete`, `read_only`, `model`. Никаких ключей в JavaScript. Runtime-настройка провайдера остаётся на существующем `/ai/settings`.
 
 ```ts
-const client = new GisAgentClient('/api/projects/monaco');
+const client = new GisAgentClient('/api/projects/region');
 const status = await client.status();
 const result = await client.run({
   model: status.models[0].id,

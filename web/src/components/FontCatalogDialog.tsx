@@ -10,7 +10,7 @@ function FontCard({entry,selected,onSelect}:{entry:FontCatalogEntry;selected:boo
  const [status,setStatus]=useState<'loading'|'ready'|'error'>('loading');
  return <button type="button" className="font-card" disabled={status!=='ready'} aria-pressed={selected} onClick={onSelect}>
   <span className="font-card-title"><strong>{fontDisplayName(entry.face)}</strong>{selected&&<Check size={18}/>}</span>
-  <span className="font-card-preview"><img src={fontPreviewUrl(entry.face)} alt="Москва · Monaco 123" onLoad={()=>setStatus('ready')} onError={()=>setStatus('error')}/>{status==='error'&&<small>Предпросмотр недоступен</small>}</span>
+  <span className="font-card-preview"><img src={fontPreviewUrl(entry.face)} alt="Москва · Atlas 123" onLoad={()=>setStatus('ready')} onError={()=>setStatus('error')}/>{status==='error'&&<small>Предпросмотр недоступен</small>}</span>
   <span className="font-card-meta">{categoryLabels[entry.category]} · Латиница / Кириллица</span>
   <small>{entry.license} · {entry.package}</small>
  </button>;

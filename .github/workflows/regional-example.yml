@@ -1,0 +1,116 @@
+name: Regional example import
+on:
+  workflow_call:
+  workflow_dispatch:
+jobs:
+  real-regional:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
+      - name: Real regional snapshot, actual public DEM and transactional cutover
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/region-source" "$RUNNER_TEMP/region-result"
+          dir="$RUNNER_TEMP/region-source"
+          src=https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf
+          curl --fail --retry 2 --max-time 180 --max-filesize 67108864 "$src" -o "$dir/tula.osm.pbf"
+          curl --fail --retry 2 --max-time 60 "$src.md5" -o "$dir/tula.md5"
+          expected=$(grep -Eo '^[a-fA-F0-9]{32}' "$dir/tula.md5")
+          echo "$expected  $dir/tula.osm.pbf" | md5sum -c
+          osmium extract --bbox 37.59,54.17,37.65,54.22 --strategy complete_ways -o "$dir/first.osm.pbf" "$dir/tula.osm.pbf"
+          osmium extract --bbox 37.63,54.18,37.68,54.23 --strategy complete_ways -o "$dir/second.osm.pbf" "$dir/tula.osm.pbf"
+          cd examples
+          export COMPOSE_PROJECT_NAME="region-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export OSM_PBF="$dir/first.osm.pbf" DEM_ACCEPT_COPERNICUS_LICENSE=1 OSM_CACHE_MB=128 OSM_THREADS=2
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18082 IMPORT_MODE=append DEM_MODE=auto MAP_MVT_ENABLE=1
+          trap 'docker compose logs --tail=80 db importer renderer || true; docker compose --profile "*" down -v || true' EXIT
+          docker compose config --quiet
+          docker compose up --build -d
+          docker compose run --rm --no-deps -T --entrypoint python3 importer -m unittest -v test_regional_data
+          for i in {1..120}; do curl -fsS localhost:18082/healthz >/dev/null && break; sleep 2; done
+          curl -fsS localhost:18082/healthz
+          state() { docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT manifest FROM region_control.active'; }
+          generation() { state | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])'; }
+          first=$(generation)
+          docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "SELECT id FROM map_region_$first.areas LIMIT 1"
+          if docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "SELECT tags FROM region_raw_$first.nodes LIMIT 1"; then exit 1; fi
+          if docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "DELETE FROM map_region_$first.areas WHERE false"; then exit 1; fi
+          state > "$RUNNER_TEMP/first.json"
+          python3 - "$RUNNER_TEMP/first.json" <<'PY'
+          import json,sys
+          p=json.load(open(sys.argv[1]))
+          assert len(p["inputs"])==1 and p["terrain"]["coverage_fraction"]>=.995
+          assert p["terrain"]["contour_counts"]["contours"]>0
+          assert p["terrain"]["sources"][0]["url"].startswith("https://copernicus-dem-30m.s3.amazonaws.com/")
+          print("Actual source and DEM provenance",p["bbox"],p["terrain"])
+          PY
+          /usr/bin/python3 regional_smoke.py http://localhost:18082 "$RUNNER_TEMP/region-result/first.png"
+          /usr/bin/python3 regional_mvt_smoke.py http://localhost:18082
+          docker compose stop renderer
+          docker compose run --rm -T importer
+          test "$(generation)" = "$first"
+          export OSM_PBF="$dir/second.osm.pbf"
+          docker compose run --rm -T importer
+          append=$(generation)
+          test "$append" != "$first"
+          state > "$RUNNER_TEMP/append.json"
+          python3 - "$RUNNER_TEMP/first.json" "$RUNNER_TEMP/append.json" <<'PY'
+          import json,sys
+          a,b=(json.load(open(p)) for p in sys.argv[1:])
+          assert len(b["inputs"])==2 and b["merge"]["same_version_identical"]>0 and b["merge"]["new_only"]>0
+          assert b["bbox"][0]<=a["bbox"][0] and b["bbox"][1]<=a["bbox"][1] and b["bbox"][2]>=a["bbox"][2] and b["bbox"][3]>=a["bbox"][3]
+          assert b["terrain"]["coverage_fraction"]>=.995
+          assert b["snapshot"]["counts"]["nodes"]>a["snapshot"]["counts"]["nodes"]
+          PY
+          docker compose run --rm -T importer
+          test "$(generation)" = "$append"
+          # Invalid expected checksum and missing manual DEM must never activate.
+          if OSM_SHA256=0000000000000000000000000000000000000000000000000000000000000000 docker compose run --rm -T importer; then exit 1; fi
+          if DEM_MODE=manual DEM_FILE=missing.tif DEM_MANUAL_ATTRIBUTION=Fixture docker compose run --rm -T importer; then exit 1; fi
+          test "$(generation)" = "$append"
+          # A trusted test-only SQL mount deliberately fails AFTER real
+          # osm2pgsql commits staging. This proves activation rollback and
+          # cleanup of the newly allocated schema, not just early validation.
+          printf '%s\n' 'SELECT missing_column FROM no_such_regional_table;' > "$dir/failing-stage.sql"
+          if IMPORT_MODE=replace DEM_MODE=off docker compose run --rm -T -v "$dir/failing-stage.sql:/app/render.sql:ro" importer; then exit 1; fi
+          test "$(generation)" = "$append"
+          docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT count(*) FROM region_control.staged' | grep -qx 0
+          # Explicit override must be bounded by actual node extent.
+          if REGION_BBOX=0,0,1,1 docker compose run --rm -T importer; then exit 1; fi
+          test "$(generation)" = "$append"
+          # Test cleanup preserves unrelated operator-owned tables.
+          docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d regional -c "CREATE TABLE public.keep_me (data text); INSERT INTO public.keep_me VALUES ('preserve');"
+          export IMPORT_MODE=replace
+          docker compose run --rm -T importer
+          replace=$(generation)
+          test "$replace" != "$append"
+          state | python3 -c 'import json,sys; p=json.load(sys.stdin); assert len(p["inputs"])==1 and p["terrain"]["coverage_fraction"]>=.995'
+          # A same-source explicit display/DEM extent changes only the
+          # operator-selected coverage, not the original PBF digest/range.
+          region_bbox=$(state | python3 -c 'import json,sys; w,s,e,n=json.load(sys.stdin)["inputs"][0]["actual_node_bbox"]; pad=.05; print(",".join(map(str,[w+pad*(e-w),s+pad*(n-s),e-pad*(e-w),n-pad*(n-s)])))')
+          REGION_BBOX="$region_bbox" docker compose run --rm -T importer
+          state | python3 -c 'import json,sys; p=json.load(sys.stdin); i=p["inputs"][0]; assert i["bbox_basis"].startswith("operator override") and i["actual_node_bbox"]!=i["region_bbox"] and p["bbox"]==list(map(float,sys.argv[1].split(",")))' "$region_bbox"
+          docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT data FROM public.keep_me' | grep -qx preserve
+          # Actual old generation schemas removed on normal success.
+          docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT count(*) FROM pg_namespace WHERE nspname IN ('map_region_$first','map_region_$append')" | grep -qx 0
+          # Reset source to A, restoring coverage of the validated city map.
+          export OSM_PBF="$dir/first.osm.pbf"
+          docker compose run --rm -T importer
+          docker compose up -d --no-deps --force-recreate renderer
+          for i in {1..120}; do curl -fsS localhost:18082/healthz >/dev/null && break; sleep 2; done
+          /usr/bin/python3 regional_smoke.py http://localhost:18082 "$RUNNER_TEMP/region-result/replaced.png"
+          cmp "$RUNNER_TEMP/region-result/first.png" "$RUNNER_TEMP/region-result/replaced.png"
+          # Exact configured regional CPU launcher switches services, not volumes.
+          /usr/bin/python3 ../tools/start_renderer.py --example --mode cpu --skip-build --project-name "$COMPOSE_PROJECT_NAME"
+          docker compose --profile '*' ps --services --status running | grep -x renderer-cpu
+          /usr/bin/python3 regional_smoke.py http://localhost:18082 "$RUNNER_TEMP/region-result/restarted.png"
+          cmp "$RUNNER_TEMP/region-result/first.png" "$RUNNER_TEMP/region-result/restarted.png"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regional-render-evidence
+          path: ${{ runner.temp }}/region-result

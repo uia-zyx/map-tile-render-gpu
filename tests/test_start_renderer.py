@@ -222,6 +222,30 @@ class LauncherTests(unittest.TestCase):
         self.assertIn(("--profile","*","stop","renderer-drm"),cmds)
         self.assertFalse(any("down" in c or "rm" in c or "up" in c for c in cmds))
 
+    def test_regional_restart_stages_before_renderer_and_keeps_db(self):
+        fake=FakeDocker(active=["renderer-cpu","db"])
+        start.launch(fake,start.CPU,regional=True)
+        cmds=[c[0] for c in fake.calls]
+        stop=cmds.index(("--profile","*","stop","renderer-cpu"))
+        stage=cmds.index(("run","--rm","--no-deps","-T","importer"))
+        deploy=next(i for i,c in enumerate(cmds) if "--force-recreate" in c)
+        self.assertLess(stop,stage)
+        self.assertLess(stage,deploy)
+        self.assertEqual(fake.active,{"renderer-cpu","db"})
+
+    def test_failed_regional_import_restores_previous_renderer(self):
+        class FailedImporter(FakeDocker):
+            def compose(self,args,env=None,capture=True,timeout=None):
+                if "run" in args and "importer" in args:
+                    self.calls.append((tuple(args),env))
+                    return result(1)
+                return super().compose(args,env,capture,timeout)
+        fake=FailedImporter(active=["renderer-nvidia","db"])
+        with self.assertRaises(start.LaunchError):
+            start.launch(fake,start.CPU,regional=True)
+        self.assertEqual(fake.active,{"renderer-nvidia","db"})
+        self.assertFalse(any("--force-recreate" in c[0] for c in fake.calls))
+
     def test_same_renderer_does_not_stop(self):
         fake=FakeDocker(active=["renderer-cpu","db"])
         start.launch(fake,start.CPU)

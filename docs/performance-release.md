@@ -1,11 +1,11 @@
-# Профиль release-рендера CPU: Монако
+# Профиль предыдущего проверочного release-рендера CPU
 
 Проверка текущего ограниченного кеша из [предыдущего исследования](performance-cache.md)
 на сборке Cargo `--release --features ai-provider` (обычный профиль релиза
 с thin LTO). Временные отметки стадий использовались только в локальном
 диагностическом бинарнике, не в опубликованном сервере. Выбран CPU, без
 физического GPU и без локальной PostGIS БД; векторный fixture подготовлен
-из реального закреплённого Monaco OSM PBF в GeoJSON, растры Copernicus DSM
+из реального закреплённого previous regional diagnostic OSM PBF в GeoJSON, растры Copernicus DSM
 из примера. Это измерение локального процесса на одном наборе данных,
 не производственный benchmark и не оценка GPU.
 
@@ -67,10 +67,10 @@ GDAL составляет основную часть холодной обра�
 локальное развёртывание:
 
 ```sh
-cd examples/osm-postgis
+cd examples
 MAP_RENDERER=cpu docker compose up --build -d
-# После готовности http://127.0.0.1:8081/healthz:
-curl -fsS -X POST http://127.0.0.1:8081/api/projects/performance-bench \
+# После готовности http://127.0.0.1:8082/healthz:
+curl -fsS -X POST http://127.0.0.1:8082/api/projects/performance-bench \
   -H 'Content-Type: application/json' \
   -d '{"title":"Локальный тест производительности","preset":"russian-topo"}'
 ```
@@ -82,7 +82,7 @@ curl -fsS -X POST http://127.0.0.1:8081/api/projects/performance-bench \
 подряд (в пределах TTL 30 с), сохранив изображения и время:
 
 ```sh
-url=http://127.0.0.1:8081/api/projects/performance-bench/wms
+url=http://127.0.0.1:8082/api/projects/performance-bench/wms
 layers=relief,hillshade,landuse,green,forest,water,coastline,contours,index-contours,buildings,minor-roads,paths,secondary-roads,major-roads,railways,streams,heights,places
 bbox=825519.9054799043,5424583.023342388,826742.8979324661,5425806.0157949515
 for run in cold repeat; do

@@ -27,7 +27,7 @@ else:
     templates=[("soviet",50000,3000,300),("european",50000,3000,300),("american",24000,10000,300)] if tula else [("european",25000,1800,150)]
 for template,scale,pixels,dpi in templates:
     req=dict(template=template,center=center,pixels=pixels,scale=scale,dpi=dpi,layers=layers,
-             title=("Тульская область • гражданский лист" if template=="soviet" else "Tula region • civilian map sheet") if tula else "Monaco diagnostic · not Tula",
+             title=("Тульская область • гражданский лист" if template=="soviet" else "Tula region • civilian map sheet") if tula else "Synthetic diagnostic · not Tula",
              renderer="cpu",priorities=list(range(len(layers))),buffer=4,order="civil")
     plan=obj("/exports/sheets/plan",req)
     assert plan["template"]==template and plan["pixels"]==pixels and plan["scale"]==scale and plan["requested_dpi"]==dpi

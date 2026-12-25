@@ -59,7 +59,7 @@ fn combine(mut filters: Vec<FilterExpr>) -> Result<Option<FilterExpr>> {
     }
     Ok(filter)
 }
-fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
+pub(super) fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
     ProjectDraft {
         title,
         view: base.view.map(|v| ProjectView {
@@ -804,7 +804,7 @@ async fn scoped_ai_agent(
 ) -> ApiResult<Json<Value>> {
     super::ai_agent::run(State(s.get(&k).await?), headers, Json(req)).await
 }
-/// Operator-enabled Monaco example provisioning. The existing project API
+/// Operator-enabled regional example provisioning. The existing project API
 /// validates each draft, installs its own symbols, and writes active.json.
 pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> Result<()> {
     anyhow::ensure!(store.enabled(), "example presets require project storage");
@@ -1182,17 +1182,17 @@ mod tests {
     async fn trusted_presets_materialize_scoped_symbols_and_render() {
         let dir = tempfile::tempdir().unwrap();
         let template: Value =
-            serde_json::from_str(include_str!("../examples/osm-postgis/config.json")).unwrap();
+            serde_json::from_str(include_str!("../tests/fixtures/regional/config.json")).unwrap();
         let tile = Tile::new(18, 131072, 131072).unwrap();
         let [a, b, c, d] = tile.bounds();
         let point = map_tile_render_gpu::tile::unproject([(a + c) / 2., (b + d) / 2.]);
         std::fs::write(dir.path().join("poi.geojson"),json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Civil test","category":"hospital"},"geometry":{"type":"Point","coordinates":point}}]}).to_string()).unwrap();
-        // Real renderer and project API with the exact Monaco aliases but a
+        // Real renderer and project API with the exact preset aliases but a
         // minimal local feature fixture, independent of external PostGIS.
         let layers: Vec<_> = template["layers"].as_array().unwrap().iter().map(|l| {
             let raster = matches!(l["kind"].as_str(), Some("raster" | "hillshade"));
             let path = if raster {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/osm-postgis").join(l["path"].as_str().unwrap()).to_string_lossy().to_string()
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/regional").join(l["path"].as_str().unwrap()).to_string_lossy().to_string()
             } else { "poi.geojson".into() };
             json!({"id":l["id"],"title":l["title"],"kind":if raster {l["kind"].as_str().unwrap()} else {"geojson"},"path":path,"min_zoom":l["min_zoom"].as_u64().unwrap_or(0),"max_zoom":l["max_zoom"].as_u64().unwrap_or(22)})
         }).collect();

@@ -1,0 +1,219 @@
+name: "${COMPOSE_PROJECT_NAME:-map-regional}"
+services:
+  db:
+    image: postgis/postgis:16-3.7
+    environment:
+      POSTGRES_DB: regional
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD}"
+    volumes:
+      - regional_database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d regional"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+    restart: unless-stopped
+  importer:
+    build:
+      context: .
+      dockerfile: Dockerfile.import
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: regional
+      PGUSER: postgres
+      PGPASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+      MAP_READER_PASSWORD: "${MAP_READER_PASSWORD:?Set MAP_READER_PASSWORD}"
+      IMPORT_MODE: "${IMPORT_MODE:-append}"
+      OSM_SHA256: "${OSM_SHA256:-}"
+      REGION_BBOX: "${REGION_BBOX:-}"
+      OSM_CACHE_MB: "${OSM_CACHE_MB:-1024}"
+      OSM_THREADS: "${OSM_THREADS:-4}"
+      DEM_MODE: "${DEM_MODE:-auto}"
+      DEM_ACCEPT_COPERNICUS_LICENSE: "${DEM_ACCEPT_COPERNICUS_LICENSE:-0}"
+      DEM_MAX_TILES: "${DEM_MAX_TILES:-16}"
+      DEM_RESOLUTION_M: "${DEM_RESOLUTION_M:-30}"
+      DEM_CONTOUR_INTERVAL_M: "${DEM_CONTOUR_INTERVAL_M:-20}"
+      DEM_FILE: "${DEM_FILE:-}"
+      DEM_MANUAL_ATTRIBUTION: "${DEM_MANUAL_ATTRIBUTION:-}"
+    volumes:
+      - type: bind
+        source: "${OSM_PBF:?Set path to regional PBF}"
+        target: /data/source.osm.pbf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEM_DIRECTORY:-./inputs}"
+        target: /manual-dem
+        read_only: true
+        bind:
+          create_host_path: false
+      - regional_generations:/generations
+    restart: "no"
+    security_opt: [no-new-privileges:true]
+  renderer: &renderer-common
+    image: "${MAP_RENDER_IMAGE:-map-tile-render-gpu:local}"
+    build:
+      context: ..
+    depends_on:
+      importer:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh","/app/example-entrypoint.sh"]
+    environment: &renderer-environment
+      MAP_RENDERER: "${MAP_RENDERER:-auto}"
+      MAP_CPU_THREADS: "${MAP_CPU_THREADS:-auto}"
+      MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
+      MAP_GPU_VENDOR: "${MAP_GPU_VENDOR:-any}"
+      MAP_REQUIRE_HARDWARE_GPU: "${MAP_REQUIRE_HARDWARE_GPU:-0}"
+      MAP_POSTGIS_QUERY_CACHE_TTL_SECS: "${MAP_POSTGIS_QUERY_CACHE_TTL_SECS:-10}"
+      MAP_MVT_ENABLE: "${MAP_MVT_ENABLE:-0}"
+      MAP_PROJECTS_DIR: /app/projects
+      MAP_PATTERNS_DIR: /app/projects/.patterns
+      MAP_REGION_DSN: "host=db port=5432 dbname=regional user=region_reader password=${MAP_READER_PASSWORD:?Set MAP_READER_PASSWORD} sslmode=disable"
+      MAP_ALLOWED_HOSTS: "${MAP_ALLOWED_HOSTS:-}"
+      MAP_ALLOWED_ORIGINS: "${MAP_ALLOWED_ORIGINS:-}"
+      MAP_AI_ENABLE: "${MAP_AI_ENABLE:-0}"
+      MAP_AI_BASE_URL: "${MAP_AI_BASE_URL:-}"
+      MAP_AI_MODEL: "${MAP_AI_MODEL:-}"
+      MAP_AI_API_KEY: "${MAP_AI_API_KEY:-}"
+      MAP_AI_FORMAT: "${MAP_AI_FORMAT:-json_schema}"
+      MAP_AI_TOKEN_FIELD: "${MAP_AI_TOKEN_FIELD:-max_completion_tokens}"
+      MAP_AI_TIMEOUT_SECS: "${MAP_AI_TIMEOUT_SECS:-20}"
+      MAP_AI_MAX_COMPLETION_TOKENS: "${MAP_AI_MAX_COMPLETION_TOKENS:-768}"
+      MAP_AI_REQUESTS_PER_MINUTE: "${MAP_AI_REQUESTS_PER_MINUTE:-6}"
+      MAP_AI_ALLOW_HTTP: "${MAP_AI_ALLOW_HTTP:-0}"
+      MAP_AI_AGENT: "${MAP_AI_AGENT:-0}"
+      MAP_AI_AGENT_MODELS: "${MAP_AI_AGENT_MODELS:-}"
+      MAP_AI_AGENT_BYTES_PER_TOKEN: "${MAP_AI_AGENT_BYTES_PER_TOKEN:-1}"
+      MAP_AI_AGENT_COLUMNS: "${MAP_AI_AGENT_COLUMNS:-}"
+      MAP_AI_PDF_VISION: "${MAP_AI_PDF_VISION:-0}"
+      MAP_AI_UI_CONFIG: "${MAP_AI_UI_CONFIG:-0}"
+      MAP_AI_UI_TRUSTED_PROXY_IP: "${MAP_AI_UI_TRUSTED_PROXY_IP:-}"
+      MAP_EXAMPLE_SEED_PRESETS: "${MAP_EXAMPLE_SEED_PRESETS:-0}"
+    volumes:
+      - regional_generations:/generations:ro
+      - regional_projects:/app/projects
+      - ./renderer-entrypoint.sh:/app/example-entrypoint.sh:ro
+    ports:
+      - "127.0.0.1:${MAP_EXAMPLE_PORT:-8082}:8080"
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+  renderer-cpu:
+    <<: *renderer-common
+    profiles: [cpu]
+    pull_policy: never
+    environment:
+      <<: *renderer-environment
+      MAP_RENDERER: cpu
+      MAP_GPU_BACKEND: auto
+      MAP_GPU_VENDOR: any
+      MAP_REQUIRE_HARDWARE_GPU: "0"
+
+  renderer-nvidia:
+    <<: *renderer-common
+    profiles: [gpu-nvidia]
+    pull_policy: never
+    environment:
+      <<: *renderer-environment
+      MAP_RENDERER: gpu
+      MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
+      MAP_GPU_VENDOR: nvidia
+      MAP_REQUIRE_HARDWARE_GPU: "1"
+      NVIDIA_DRIVER_CAPABILITIES: compute,graphics,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            # Auto selection considers all visible NVIDIA GPUs; legacy
+            # NVIDIA override remains available for a specific device ID.
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  renderer-drm:
+    <<: *renderer-common
+    profiles: [gpu-drm]
+    pull_policy: never
+    devices:
+      - "${MAP_DRM_DEVICE:-/dev/dri/renderD128}:${MAP_DRM_DEVICE:-/dev/dri/renderD128}"
+    group_add:
+      - "${RENDER_GROUP_ID:-109}"
+    environment:
+      <<: *renderer-environment
+      MAP_RENDERER: gpu
+      MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
+      MAP_GPU_VENDOR: "${MAP_AUTO_DRM_VENDOR:-any}"
+      MAP_REQUIRE_HARDWARE_GPU: "1"
+
+  renderer-wslg:
+    <<: *renderer-common
+    profiles: [gpu-wslg]
+    pull_policy: never
+    devices:
+      - /dev/dxg:/dev/dxg
+    volumes:
+      - regional_generations:/generations:ro
+      - regional_projects:/app/projects
+      - ./renderer-entrypoint.sh:/app/example-entrypoint.sh:ro
+      - type: bind
+        source: /usr/lib/wsl
+        target: /usr/lib/wsl
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/wslg/.X11-unix
+        target: /tmp/.X11-unix
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      <<: *renderer-environment
+      MAP_RENDERER: gpu
+      MAP_GPU_BACKEND: gl
+      MAP_GPU_VENDOR: nvidia
+      MAP_REQUIRE_HARDWARE_GPU: "1"
+      DISPLAY: "${DISPLAY:-:0}"
+      GALLIUM_DRIVER: d3d12
+      MESA_D3D12_DEFAULT_ADAPTER_NAME: "${MAP_WSLG_GPU_NAME:-NVIDIA}"
+      LD_LIBRARY_PATH: /usr/lib/wsl/lib
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  renderer-cuda:
+    <<: *renderer-common
+    profiles: [gpu-cuda]
+    image: "${MAP_CUDA_IMAGE:-map-tile-render-gpu:cuda-local}"
+    build:
+      context: ..
+      target: cuda
+    pull_policy: never
+    environment:
+      <<: *renderer-environment
+      MAP_RENDERER: cuda
+      MAP_CUDA_DEVICE: "${MAP_CUDA_DEVICE:-0}"
+      MAP_GPU_VENDOR: nvidia
+      MAP_REQUIRE_HARDWARE_GPU: "1"
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+volumes:
+  regional_database:
+  regional_projects:
+  regional_generations:

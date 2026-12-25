@@ -8,8 +8,8 @@ from playwright.sync_api import sync_playwright
 ROOT=Path(sys.argv[1] if len(sys.argv)>1 else 'web/dist').resolve()
 style={'fill':[.56,.7,.5,.75],'stroke':[.19,.28,.19,1],'point':[.24,.39,.2,1],'width':1.2,'radius':3,'generalize':True}
 defaults={'mode':'multidirectional','algorithm':'horn','z_factor':1,'compute_edges':True}
-layer={'id':'shade','title':'Отмывка Монако','kind':'hillshade','visible':True,'opacity':1,'min_zoom':0,'max_zoom':22,'hillshade':defaults}
-active={'title':'Проект','view':{'lon':7.42,'lat':43.73,'zoom':15},'sources':[{'kind':'configured','id':'shade','layer_id':'shade'}],'nodes':[{'kind':'layer','id':'shade','title':'Отмывка Монако','source_id':'shade','style':style,'visible':True,'opacity':1,'min_zoom':0,'max_zoom':22}]}
+layer={'id':'shade','title':'Отмывка региона','kind':'hillshade','visible':True,'opacity':1,'min_zoom':0,'max_zoom':22,'hillshade':defaults}
+active={'title':'Проект','view':{'lon':37.62,'lat':54.19,'zoom':15},'sources':[{'kind':'configured','id':'shade','layer_id':'shade'}],'nodes':[{'kind':'layer','id':'shade','title':'Отмывка региона','source_id':'shade','style':style,'visible':True,'opacity':1,'min_zoom':0,'max_zoom':22}]}
 puts=[]
 buf=io.BytesIO();Image.new('RGBA',(256,256),(112,112,112,255)).save(buf,format='PNG');png=buf.getvalue()
 class Handler(SimpleHTTPRequestHandler):
@@ -42,7 +42,7 @@ def open_editor(page,mobile=False):
     if mobile:page.locator('#mobileToggle').click()
     page.get_by_role('button',name='Источники и группы').click(timeout=15000)
     dialog=page.get_by_role('dialog',name='Редактор структуры проекта');dialog.wait_for()
-    dialog.get_by_role('button',name='Отмывка Монако shade').click()
+    dialog.get_by_role('button',name='Отмывка региона shade').click()
     dialog.get_by_label('Режим отмывки').wait_for()
     return dialog
 with sync_playwright() as pw:

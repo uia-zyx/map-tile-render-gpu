@@ -18,7 +18,7 @@ tula=source=="tula";center=[37.6408828308,54.1982493992] if tula else [7.4245,43
 templates=["soviet","american","european"] if tula else ["european"]
 for template in templates:
     req=dict(template=template,center=center,pixels=2000,scale=25000,dpi=300,layers=layers,
-             title="Тульская область" if tula else "Monaco diagnostic · not Tula",
+             title="Тульская область" if tula else "Synthetic diagnostic · not Tula",
              renderer="cpu",priorities=list(range(len(layers))),buffer=4,order="civil",series="auto")
     plan=obj("/exports/sheets/plan",req)
     name=f"{source}-marginalia-{template}-1-25000-2000"
@@ -36,7 +36,7 @@ for template in templates:
         assert len(boxes)==len(texts)>25
         assert not any(a[0]<b[2] and a[2]>b[0] and a[1]<b[3] and a[3]>b[1] for a,b in itertools.combinations(boxes,2))
         assert not any("unavailable" in x.lower() or "не подключён" in x.lower() for x in texts)
-        actual=m["source_provenance"];assert actual["source_id"]==prov["source_id"]=="cfo" and actual["sha256"]==prov["sha256"]
+        actual=m["source_provenance"];assert actual["source_id"]==prov["source_id"]=="regional" and actual["sha256"]==prov["sha256"]
         assert actual["replication_timestamp"]==prov["replication_timestamp"]
         if actual["replication_timestamp"]:
             vintage=datetime.fromisoformat(actual["replication_timestamp"].replace("Z","+00:00")).strftime("%Y-%m-%d %H:%M UTC")

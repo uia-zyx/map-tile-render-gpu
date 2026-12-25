@@ -129,7 +129,7 @@ Linux / WSL2:
 
 ```sh
 python3 tools/start_renderer.py
-# Пример Monaco — отдельный PostGIS и автоматический импорт:
+# Региональный пример — предварительно заполните examples/.env:
 python3 tools/start_renderer.py --example
 ```
 
@@ -153,8 +153,7 @@ python3 tools/start_renderer.py --probe-only
 
 Launcher выбирает подходящий профиль одного Compose проекта после реальной проверки адаптера. Автоматический режим допускает CPU при отсутствии аппаратного адаптера; строгий GPU-режим сообщает об ошибке. Проекты и PostGIS volumes не удаляются при переключении. Обычный `docker compose up --build` запускает безопасный базовый профиль; не запускайте все GPU-профили одновременно.
 
-- [Монако: полный рабочий пример, PostGIS, рельеф и стили](examples/osm-postgis/README.md)
-- [Тульская область: региональный PostGIS-пример и проверяемый импорт](examples/cfo-osm2pgsql/README.md)
+- [Региональный пример: ваш PBF, PostGIS, автоматический DEM и стили](examples/README.md)
 - [Windows / WSL2 и GPU-диагностика](docs/windows-gpu.md)
 - [Локальные проекты и сохранение данных](docs/PROJECT_STORAGE.md)
 - [Защита HTTP, настройка хостов и reverse proxy](docs/request-security.md)
@@ -176,7 +175,7 @@ Launcher выбирает подходящий профиль одного Compo
 | `POST /exports/sheets` | Оригинальный серверный PNG листа |
 | `POST /exports/xyz` | ZIP тайлов |
 
-Для проектируемого WMS сначала получите план и используйте возвращённый `wms_bbox`, не подставляйте географические градусы вместо метров. Простой GetMap для демонстрационного проекта Монако:
+Для проектируемого WMS сначала получите план и используйте возвращённый `wms_bbox`, не подставляйте географические градусы вместо метров. Простой GetMap для демонстрационной конфигурации:
 
 ```sh
 curl 'http://localhost:8080/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPSG:3857&BBOX=4182000,7497000,4190000,7503000&WIDTH=512&HEIGHT=512&LAYERS=forest,roads,buildings&STYLES=&FORMAT=image/png&TRANSPARENT=TRUE' -o map.png
@@ -184,16 +183,11 @@ curl 'http://localhost:8080/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPS
 
 ## Рельеф и стили
 
-Дополнительные реальные примеры Монако из предыдущих проверочных прогонов:
-
-<table>
-<tr>
-<td width="50%" valign="top"><a href="docs/showcase/overview.webp"><img src="docs/showcase/overview.webp" width="100%" alt="Топография Монако с рельефом"></a><br>Город и теневой рельеф</td>
-<td width="50%" valign="top"><a href="docs/showcase/terrain.webp"><img src="docs/showcase/terrain.webp" width="100%" alt="Высотная модель и горизонтали Монако"></a><br>Высотная модель и горизонтали</td>
-</tr>
-</table>
-
-[Галерея четырёх пресетов](examples/osm-postgis/README.md#расширенная-галерея-четырёх-стилей) · [видеодемонстрация прежних карт Монако](docs/showcase/showcase.mp4) · [настройка исходного DSM и рельефа](docs/terrain.md). Исходное разрешение Copernicus GLO30 около 30 м; увеличение масштаба не создаёт новые измеренные высоты.
+В [региональном примере](examples/README.md) укажите собственный OSM PBF;
+импортёр вычислит реальную область данных и подготовит подходящий DEM,
+цветной рельеф и горизонтали. Доступны [четыре гражданских пресета](examples/presets/README.md),
+настройки [рельефа](docs/terrain.md) и исходных данных. Исходное разрешение
+Copernicus GLO30 около 30 м; увеличение масштаба не создаёт новые измеренные высоты.
 
 ## Проверки
 
@@ -219,6 +213,6 @@ MVT — опциональный профиль геометрии, а не по
 
 ## Источники данных
 
-Картографическая визуализация создана собственным Rust-движком. Геоданные Тулы и Монако: © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), ODbL 1.0; региональная выгрузка Тулы — [OpenStreetMap France](https://download.openstreetmap.fr/extracts/russia/central_federal_district/). Источники, версии и обязательная атрибуция подробно описаны в примерах. Авторство геоданных сохранено на исходных листах.
+Картографическая визуализация создана собственным Rust-движком. Геоданные изображённой Тульской области: © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), ODbL 1.0; региональная выгрузка Тулы — [OpenStreetMap France](https://download.openstreetmap.fr/extracts/russia/central_federal_district/). Источники, версии и обязательная атрибуция подробно описаны в примерах. Авторство геоданных сохранено на исходных листах.
 
 Produced using Copernicus WorldDEM-30 © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH 2014–2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30.

@@ -37,11 +37,11 @@ source credentials. Browser legend reflects interactive overrides and zoom.
 Both routes also work under `/api/projects/{slug}` within an activated project.
 
 `POST /terrain/preview`: existing PNG hillshade response with extent; now also
-accepts `{"dem_id":"monaco-dem","tool":"contours","interval_m":20,"offset_m":0,"index_every":5}`.
+accepts `{"dem_id":"regional-dem","tool":"contours","interval_m":20,"offset_m":0,"index_every":5}`.
 The contour response is inline RFC7946 GeoJSON with `ELEV`, boolean `index`,
 and `interval_m`; `/terrain/derive` returns identical attributes as an
 attachment. Allowed index range 2–10. Neither edits the project nor source files.
 
 The PDF reference of 1983 (1:200,000 and 1:500,000) informs color and line
-hierarchy. These are original symbols applied to modern Monaco data, not a
+hierarchy. These are original symbols applied to modern previous regional diagnostic data, not a
 reproduction of a State mapping sheet or a certified scale.

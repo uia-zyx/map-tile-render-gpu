@@ -7,8 +7,8 @@ describe('shared composition',()=>{
  it('preserves paint order and explicit priority, uses scoped XYZ and same WMS order',()=>{
   const c=sharedSelection([layer('roads'),layer('names')],{roads:9},6).config!;
   expect(c).toEqual({layers:['roads','names'],priorities:[9,1],buffer:6});
-  const url=compositeTileUrl(c,'cpu','/api/projects/monaco');
-  expect(url.startsWith('/api/projects/monaco/composite/{z}/{x}/{y}.png?')).toBe(true);
+  const url=compositeTileUrl(c,'cpu','/api/projects/regional');
+  expect(url.startsWith('/api/projects/regional/composite/{z}/{x}/{y}.png?')).toBe(true);
   expect(new URLSearchParams(url.split('?')[1]).get('priorities')).toBe('9,1');
   const q=new URLSearchParams();applyWmsShared(q,c);
   expect(q.get('DECLUTTER')).toBe('shared');expect(q.get('PRIORITIES')).toBe('9,1');
@@ -34,7 +34,7 @@ describe('shared composition',()=>{
   const base=layer('roads'),style={fill:[.1,.2,.3,1],stroke:[0,0,0,1],point:[0,0,0,1],width:1,radius:2,generalize:false} as NonNullable<Layer['style']>;
   const c=sharedSelection([{...layer('photo'),kind:'raster',opacity:.25},{...layer('dem'),kind:'hillshade'},{...base,override:style}],{},4,32,128).config!;
   expect(c.layers).toEqual(['photo','dem','roads']);expect(compositeIsDraft(c)).toBe(true);
-  expect(compositeTileUrl(c,'cpu','/api/projects/monaco')).toBe('/api/projects/monaco/composite/{z}/{x}/{y}.png');
+  expect(compositeTileUrl(c,'cpu','/api/projects/regional')).toBe('/api/projects/regional/composite/{z}/{x}/{y}.png');
   expect(JSON.parse(compositeBody(c,'cpu')!)).toEqual({layers:[{id:'photo',opacity:.25},{id:'dem'},{id:'roads',style}],buffer:4,priorities:[0,1,2],renderer:'cpu'});
  });
  it('draft layer blending is a single uncached server preview, not exported as saved state',()=>{

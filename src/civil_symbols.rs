@@ -18,7 +18,7 @@ struct Rule {
     rank: f64,
     svg: &'static [u8],
 }
-macro_rules! rule { ($id:literal, [$($cat:literal),+], $z:literal, $sz:literal, $rank:literal) => { Rule { id: $id, categories: &[$($cat),+], min_zoom: $z, size: $sz, rank: $rank, svg: include_bytes!(concat!("../examples/osm-postgis/presets/symbols/",$id,".svg")) } }; }
+macro_rules! rule { ($id:literal, [$($cat:literal),+], $z:literal, $sz:literal, $rank:literal) => { Rule { id: $id, categories: &[$($cat),+], min_zoom: $z, size: $sz, rank: $rank, svg: include_bytes!(concat!("../examples/presets/symbols/",$id,".svg")) } }; }
 const RULES: &[Rule] = &[
     rule!("hospital", ["hospital", "clinic"], 14, 14., 100.),
     rule!("railway-station", ["station", "halt"], 14, 14., 96.),

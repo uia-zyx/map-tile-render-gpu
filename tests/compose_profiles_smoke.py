@@ -19,6 +19,8 @@ env=dict(os.environ,MAP_RENDER_IMAGE="map-profile-smoke:test",
          MAP_DRM_DEVICE="/dev/dri/renderD129",MAP_AUTO_DRM_VENDOR="intel",
          DISPLAY=":0",MAP_WSLG_GPU_NAME="NVIDIA")
 env.pop("COMPOSE_PROFILES",None)
+# Non-secret dummy interpolation values. Compose config does not create paths.
+env.update(OSM_PBF="C:/GIS with spaces/region.osm.pbf",POSTGRES_PASSWORD="compose-config-only",MAP_READER_PASSWORD="compose-config-only-password",MAP_CUDA_IMAGE="map-cuda-smoke:test",MAP_CPU_THREADS="3")
 
 def config(file,*args):
     return json.loads(subprocess.check_output([*cli,"-f",str(file),*args,
@@ -81,14 +83,23 @@ def validate(root_dir,example):
     all_services=config(file,"--profile","*")["services"]
     profiles={"renderer-cpu":"cpu","renderer-nvidia":"gpu-nvidia",
               "renderer-drm":"gpu-drm","renderer-wslg":"gpu-wslg"}
-    assert set(all_services)==expected|profiles.keys()|({"renderer-cuda"} if not example else set())
-    if not example:
-        cuda=all_services['renderer-cuda']
-        assert cuda['profiles']==['gpu-cuda'] and cuda['build']['target']=='cuda'
-        assert cuda['image']!=default['renderer']['image'] and cuda['ports']==default['renderer']['ports']
-        assert environment(cuda)['MAP_RENDERER']=='cuda' and environment(cuda)['MAP_REQUIRE_HARDWARE_GPU']=='1'
-        assert cuda['deploy']['resources']['reservations']['devices'][0]['count'] in ('all',-1)
-        assert not cuda.get('devices') and not cuda.get('privileged',False)
+    assert "renderer-cuda" in all_services
+    if "renderer-cuda" in all_services:
+        expected_cuda={"renderer-cuda"}
+        cuda=all_services["renderer-cuda"]
+        assert cuda["profiles"]==["gpu-cuda"]
+        assert cuda["image"]=="map-cuda-smoke:test" and cuda["build"]["target"]=="cuda"
+        assert cuda["ports"]==default["renderer"]["ports"]
+        assert not cuda.get("devices") and not cuda.get("privileged",False)
+        assert environment(cuda)["MAP_RENDERER"]=="cuda"
+        assert environment(cuda)["MAP_REQUIRE_HARDWARE_GPU"]=="1"
+        assert environment(cuda)["MAP_GPU_VENDOR"]=="nvidia"
+        drivers=cuda["deploy"]["resources"]["reservations"]["devices"]
+        assert len(drivers)==1 and drivers[0]["driver"]=="nvidia" and drivers[0]["count"] in ("all",-1)
+    else:
+        expected_cuda=set()
+        assert not example
+    assert set(all_services)==expected|profiles.keys()|expected_cuda
     for service,profile in profiles.items():
         renderer=all_services[service]
         assert renderer["profiles"]==[profile]
@@ -130,7 +141,7 @@ def validate(root_dir,example):
         assert mounts[m]["read_only"] and not mounts[m]["bind"]["create_host_path"]
     # Backward compatibility: old documented override pairs still target
     # only the original renderer and keep other new profiles inactive.
-    for profile in ("nvidia","amd-intel","wslg-gl"):
+    for profile in (() if example else ("nvidia","amd-intel","wslg-gl")):
         legacy=config(file,"-f",str(root_dir/f"compose.gpu.{profile}.yml"))["services"]
         assert active_service_names(file,"-f",str(root_dir/f"compose.gpu.{profile}.yml"))==expected
         assert environment(legacy["renderer"])["MAP_REQUIRE_HARDWARE_GPU"]=="1"
@@ -138,7 +149,15 @@ def validate(root_dir,example):
         assert environment(legacy["renderer"])["MAP_MVT_ENABLE"]=="1"
         groups=legacy["renderer"].get("group_add",[])
         assert len(groups)==len(set(groups))
-    print(("Monaco" if example else "Root")+": one Compose, default services, four profiles, cache TTL/MVT opt-in inheritance and three GPU overrides PASS")
+    if example:
+        mounts={v["target"]:v for v in default["importer"]["volumes"]}
+        assert mounts["/data/source.osm.pbf"]["read_only"]
+        assert not mounts["/data/source.osm.pbf"]["bind"]["create_host_path"]
+        assert mounts["/data/source.osm.pbf"]["source"].replace("\\","/").endswith("GIS with spaces/region.osm.pbf")
+        assert environment(default["importer"])["IMPORT_MODE"]=="append"
+        assert environment(default["renderer"])["MAP_AI_ENABLE"]=="0"
+        assert environment(default["renderer"])["MAP_CPU_THREADS"]=="3"
+    print(("Regional" if example else "Root")+": one Compose, profile and cache/role/opt-in checks PASS")
 
 validate(root,False)
-validate(root/"examples/osm-postgis",True)
+validate(root/"examples",True)

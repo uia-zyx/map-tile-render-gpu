@@ -46,7 +46,7 @@ symlink asset files. Each active project instantiates a separate scoped
 `PatternStore`; use `POST /api/projects/{slug}/patterns` and
 `GET /api/projects/{slug}/patterns/{asset_id}`. An asset is available only when its ID exists in the selected project’s
 own store; an upload into another project or the global demo grants no access. Assets may also
-be used in the point-image symbolizer. The four compatible Monaco presets
+be used in the point-image symbolizer. The four reusable regional presets
 install an original library of 56 normalized symbols; `GET
 /api/projects/{slug}/builtin-symbols` lists the installed built-ins for that
 project. No cross-project cache or paths. The old `/patterns` routes remain

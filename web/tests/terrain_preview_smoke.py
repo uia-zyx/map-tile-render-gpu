@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real Rust + GDAL + React browser regression on the bundled Monaco DEM.
+"""Real Rust + GDAL + React browser regression on the bundled synthetic fixture DEM.
 npm ci --prefix web && npm run build --prefix web && cargo build --locked
 MAP_CHROMIUM=/usr/bin/chromium python web/tests/terrain_preview_smoke.py
 Set MAP_TERRAIN_SHOTS to retain the before/after screenshots.
@@ -11,11 +11,11 @@ from PIL import Image, ImageChops
 from playwright.sync_api import sync_playwright
 
 root = Path(__file__).resolve().parents[2]
-example = root / 'examples/osm-postgis'
+example = root / 'tests/fixtures/regional'
 with tempfile.TemporaryDirectory(prefix='map-terrain-browser-') as tmp:
     temp = Path(tmp)
     config = json.loads((example / 'config.json').read_text())
-    # No PostGIS or external service is needed; use real bundled DSM and vector files.
+    # No PostGIS or external service is needed; use synthetic diagnostic DSM and vector files.
     config.pop('catalog', None)
     config['layers'] = [l for l in config['layers'] if l['id'] in ('relief', 'coastline')]
     for layer in config['layers']:
@@ -112,4 +112,4 @@ with tempfile.TemporaryDirectory(prefix='map-terrain-browser-') as tmp:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-print('PASS: actual Monaco UTM shade on EPSG:3857 map, intensity without request, tab persistence and removal')
+print('PASS: actual synthetic UTM shade on EPSG:3857 map, intensity without request, tab persistence and removal')

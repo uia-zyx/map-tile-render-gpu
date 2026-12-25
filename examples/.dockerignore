@@ -1,0 +1,11 @@
+**
+!Dockerfile.import
+!import.py
+!regional_data.py
+!flex.lua
+!render.sql
+!empty-query.sql
+!config.json
+!paper-background.geojson
+!relief-colors.txt
+!test_regional_data.py

@@ -1,75 +1,50 @@
-name: Regional osm2pgsql example
+name: Full regional cartography validation
 on:
+  workflow_dispatch:
   push:
     paths:
-      - 'examples/cfo-osm2pgsql/**'
+      - 'examples/**'
       - '.github/workflows/regional-osm.yml'
+      - 'tests/fixtures/regional/full/**'
       - 'src/sheets.rs'
       - 'src/sheet_layout.py'
       - 'tests/sheets_http_smoke.py'
       - 'tests/collar_http_smoke.py'
       - 'tests/large_wms_http_smoke.py'
       - 'src/wms.rs'
-  pull_request:
-    paths:
-      - 'examples/cfo-osm2pgsql/**'
-      - '.github/workflows/regional-osm.yml'
-      - 'src/sheets.rs'
-      - 'src/sheet_layout.py'
-      - 'tests/sheets_http_smoke.py'
-      - 'tests/collar_http_smoke.py'
-      - 'tests/large_wms_http_smoke.py'
-      - 'src/wms.rs'
-  workflow_dispatch:
 jobs:
-  real-regional-example:
+  full-region:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     defaults:
       run:
         shell: bash
-        working-directory: examples/cfo-osm2pgsql
+        working-directory: examples
     steps:
       - uses: actions/checkout@v4
-      - name: Acquire verified public Tula extract from OpenStreetMap France
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
+      - name: Acquire and verify actual public Tula snapshot
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/cfo"
+          mkdir -p "$RUNNER_TEMP/full-region/evidence"
+          dir="$RUNNER_TEMP/full-region"
           url=https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf
-          pbf="$RUNNER_TEMP/cfo/tula_oblast.pbf"
-          source=tula
+          pbf="$dir/tula.osm.pbf"
           verified=0
           for attempt in 1 2; do
-            if ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 120 --max-filesize 73400320 --header 'Cache-Control: no-cache' --output "$pbf" "$url?verify=$GITHUB_RUN_ID-$attempt" ||
+            if ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 180 --max-filesize 73400320 --header 'Cache-Control: no-cache' --output "$pbf" "$url?verify=$GITHUB_RUN_ID-$attempt" ||
                ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 30 --max-filesize 4096 --header 'Cache-Control: no-cache' --output "$pbf.md5" "$url.md5?verify=$GITHUB_RUN_ID-$attempt"; then
               continue
             fi
             md5=$(python3 -c 'import re,sys; b=open(sys.argv[1],"rb").read(); m=re.search(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])",b); print(m.group().decode().lower() if m else "INVALID")' "$pbf.md5")
             actual=$(md5sum "$pbf" | cut -d' ' -f1)
-            echo "OpenStreetMap France attempt $attempt expected=$md5 actual=$actual bytes=$(stat -c%s "$pbf")"
             if [[ "$md5" == "$actual" ]]; then verified=1; break; fi
-            echo "::warning::Publisher checksum mismatch; discarding unverified PBF"
-            sleep 2
           done
-          if [[ "$verified" == 0 ]]; then
-            source=diagnostic-monaco
-            pbf="$(realpath ../osm-postgis/data/monaco-261222.osm.pbf)"
-            echo "::warning::Tula provider inaccessible or checksum not verified; ONLY Monaco diagnostic will be tested"
-          fi
+          test "$verified" = 1
           sha=$(sha256sum "$pbf" | cut -d' ' -f1)
-          echo "Input=$source sha256=$sha" | tee "$RUNNER_TEMP/cfo/source-evidence.txt"
-          if [[ "$source" == tula ]]; then
-            echo "Source=https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf" | tee -a "$RUNNER_TEMP/cfo/source-evidence.txt"
-            echo "Published MD5=$md5 verified, bytes=$(stat -c%s "$pbf")" | tee -a "$RUNNER_TEMP/cfo/source-evidence.txt"
-            if curl --fail --location --max-redirs 0 --proto '=https' --connect-timeout 15 --max-time 30 --max-filesize 4096 --output "$RUNNER_TEMP/cfo/state.txt" "${url%.osm.pbf}.state.txt"; then
-              echo "Provider current state observed (independent from PBF header):" >> "$RUNNER_TEMP/cfo/source-evidence.txt"
-              grep -E '^(sequenceNumber|timestamp)=' "$RUNNER_TEMP/cfo/state.txt" >> "$RUNNER_TEMP/cfo/source-evidence.txt" || true
-            fi
-          fi
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool
-          osmium fileinfo -e "$pbf" | tee -a "$RUNNER_TEMP/cfo/source-evidence.txt"
-          pwd_admin=$(openssl rand -hex 24)
-          pwd_reader=$(openssl rand -hex 24)
+          echo "Source=$url published-MD5=$md5 SHA256=$sha bytes=$(stat -c%s "$pbf")" > "$dir/evidence/source-evidence.txt"
+          osmium fileinfo -e "$pbf" | tee -a "$dir/evidence/source-evidence.txt"
+          pwd_admin=$(openssl rand -hex 24);pwd_reader=$(openssl rand -hex 24)
           echo "::add-mask::$pwd_admin"
           echo "::add-mask::$pwd_reader"
           {
@@ -81,157 +56,73 @@ jobs:
             echo "OSM_THREADS=4"
             echo "MAP_RENDERER=cpu"
             echo "MAP_EXAMPLE_PORT=18082"
-            echo "OSM_CONFIG=./config.local.json"
+            # Prior full-region gallery is vector-only. The ordinary regional
+            # Compose gate separately verifies real auto DEM + append/replace.
+            echo "DEM_MODE=off"
+            echo "IMPORT_MODE=append"
+            echo "COMPOSE_PROJECT_NAME=full-region-ci"
           } > .env
-          echo "REGIONAL_SOURCE=$source" >> "$GITHUB_ENV"
-          python3 - "$source" <<'PY'
-          import json,sys
-          from pathlib import Path
-          config=json.loads(Path('config.json').read_text())
-          if sys.argv[1]=='diagnostic-monaco':
-              config['view']={'lon':7.4245,'lat':43.7384,'zoom':15}
-              config['attribution']='© OpenStreetMap contributors (ODbL 1.0); Monaco fixture diagnostic, not Tula'
-              config['catalog']['sources'][0]['title']='Monaco fixture diagnostic'
-          Path('config.local.json').write_text(json.dumps(config))
-          PY
-      - name: Actual osm2pgsql Flex and PostGIS import, repeat and size
+      - name: Full generic PostGIS import, source proof and data checks
         run: |
           set -euo pipefail
-          docker compose -p cfo-ci up -d --wait db
-          docker compose -p cfo-ci run --build --rm importer
-          docker compose -p cfo-ci run --rm --no-deps --entrypoint cat importer /provenance/source.json > "$RUNNER_TEMP/cfo/source-provenance.json"
-          docker compose -p cfo-ci run --rm importer | tee "$RUNNER_TEMP/cfo/repeat.log"
-          docker compose -p cfo-ci run --rm --no-deps --entrypoint cat importer /provenance/source.json > "$RUNNER_TEMP/cfo/source-provenance-repeat.json"
-          cmp "$RUNNER_TEMP/cfo/source-provenance.json" "$RUNNER_TEMP/cfo/source-provenance-repeat.json"
-          grep 'SKIP: verified snapshot already imported' "$RUNNER_TEMP/cfo/repeat.log"
-          if docker compose -p cfo-ci run --rm -e OSM_SHA256=$(printf '%064d' 0) importer; then
-            echo "Bad digest unexpectedly accepted"; exit 1
-          fi
-          docker compose -p cfo-ci run --rm --no-deps --entrypoint cat importer /provenance/source.json > "$RUNNER_TEMP/cfo/source-provenance-bad-digest.json"
-          cmp "$RUNNER_TEMP/cfo/source-provenance.json" "$RUNNER_TEMP/cfo/source-provenance-bad-digest.json"
+          dir="$RUNNER_TEMP/full-region"
+          evidence="$dir/evidence"
+          scripts=../tests/fixtures/regional/full
+          docker compose up -d --wait db
+          docker compose run --build --rm importer
+          generation=$(docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT manifest->>'generation' FROM region_control.active")
+          [[ "$generation" =~ ^[a-f0-9]{16}$ ]]
+          echo "REGIONAL_GENERATION=$generation" >> "$GITHUB_ENV"
+          docker compose run --rm --no-deps --entrypoint cat importer "/generations/$generation/source.json" > "$evidence/source-provenance.json"
+          docker compose run --rm importer | tee "$dir/repeat.log"
+          grep 'SKIP: verified input already present' "$dir/repeat.log"
+          if docker compose run --rm -e OSM_SHA256=$(printf '%064d' 0) importer; then exit 1; fi
+          docker compose run --rm --no-deps --entrypoint cat importer "/generations/$generation/source.json" | cmp - "$evidence/source-provenance.json"
           set -a; source .env; set +a
           header="$(osmium fileinfo -g header.option.osmosis_replication_timestamp "$OSM_PBF" || true)"
-          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert p["source_id"]=="cfo" and p["sha256"]==sys.argv[2] and p["replication_timestamp"]==(sys.argv[3] or None); print("Verified PBF source provenance",p)' "$RUNNER_TEMP/cfo/source-provenance.json" "$OSM_SHA256" "$header"
-          docker compose -p cfo-ci exec -T db psql -X -U postgres -d cfo_demo < verify.sql | tee "$RUNNER_TEMP/cfo/database-evidence.txt"
-          # Reader can SELECT the catalogue but cannot query raw data or write.
-          set -a; source .env; set +a
-          docker compose -p cfo-ci exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U cfo_reader -d cfo_demo -v ON_ERROR_STOP=1 -c 'SELECT id FROM map_cfo.areas LIMIT 1'
-          if docker compose -p cfo-ci exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U cfo_reader -d cfo_demo -v ON_ERROR_STOP=1 -c 'SELECT tags FROM cfo_raw.nodes LIMIT 1'; then exit 1; fi
-          if docker compose -p cfo-ci exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U cfo_reader -d cfo_demo -v ON_ERROR_STOP=1 -c 'DELETE FROM map_cfo.areas WHERE false'; then exit 1; fi
-          if [[ "$REGIONAL_SOURCE" == tula ]]; then
-            count=$(docker compose -p cfo-ci exec -T db psql -XAt -U postgres -d cfo_demo -c "SELECT count(*) FROM map_cfo.areas WHERE kind='building'")
-            test "$count" -gt 100000
-            docker compose -p cfo-ci exec -T db psql -X -U postgres -d cfo_demo < diagnose-original-overview.sql | tee "$RUNNER_TEMP/cfo/original-overview-budget.txt"
-            grep -E '\| t[[:space:]]*$' "$RUNNER_TEMP/cfo/original-overview-budget.txt"
-            docker compose -p cfo-ci exec -T db psql -X -U postgres -d cfo_demo < diagnose-original-midscale.sql | tee "$RUNNER_TEMP/cfo/original-midscale-budget.txt"
-            grep -E 'buildings[[:space:]]*\|.*\| t[[:space:]]*$' "$RUNNER_TEMP/cfo/original-midscale-budget.txt"
-            # Actual city and nearest village/hamlet with a footprint in the same neighbourhood.
-            docker compose -p cfo-ci exec -T db psql -XAt -U postgres -d cfo_demo -v ON_ERROR_STOP=1 <<'SQL' > "$RUNNER_TEMP/cfo/sites.json"
-          WITH city AS (
-            SELECT name,geom FROM map_cfo.points WHERE kind='place' AND category='city' AND name='Тула' LIMIT 1
-          ), village AS (
-            SELECT p.name,ST_PointOnSurface(b.geom) AS geom FROM map_cfo.points p
-            CROSS JOIN LATERAL (SELECT geom FROM map_cfo.areas a WHERE a.kind='building' AND ST_DWithin(a.geom,p.geom,400) ORDER BY a.geom<->p.geom LIMIT 1) b
-            WHERE p.kind='place' AND p.category IN ('village','hamlet') AND p.name<>'' AND ST_DWithin(p.geom,(SELECT geom FROM city),50000)
-            ORDER BY p.geom<->(SELECT geom FROM city) LIMIT 1
-          ), sites AS (SELECT 0 AS i,* FROM city UNION ALL SELECT 1,* FROM village)
-          SELECT json_agg(json_build_object('name',name,'lon',ST_X(ST_Transform(geom,4326)),'lat',ST_Y(ST_Transform(geom,4326))) ORDER BY i) FROM sites;
-          SQL
-            python3 -c 'import json,sys; assert len(json.load(open(sys.argv[1])))==2' "$RUNNER_TEMP/cfo/sites.json"
-            # Select actual mapped rural area and an interior road segment in each
-            # proven colored urban quarter class that has a public road.
-            docker compose -p cfo-ci exec -T db psql -XAt -U postgres -d cfo_demo -v ON_ERROR_STOP=1 <<'SQL' > "$RUNNER_TEMP/cfo/study-sites.json"
-          WITH urban AS (
-            SELECT DISTINCT ON (q.tags->>'map:quarter_class')
-              q.tags->>'map:quarter_class' AS cls,coalesce(nullif(q.name,''),q.id) AS name,
-              CASE WHEN r.category IN ('motorway','trunk','primary') THEN 'major-roads' ELSE 'secondary-roads' END AS layer,
-              ST_LineInterpolatePoint(r.segment,0.5) AS geom
-            FROM map_cfo.areas q
-            CROSS JOIN LATERAL (
-              SELECT l.category,p.geom AS segment
-              FROM map_cfo.lines l CROSS JOIN LATERAL ST_Dump(ST_CollectionExtract(ST_Intersection(l.geom,q.geom),2)) p
-              WHERE l.kind='road' AND l.category IN ('motorway','trunk','primary','secondary','tertiary')
-                AND l.geom && q.geom AND ST_Length(p.geom)>150
-              ORDER BY ST_Length(p.geom) DESC LIMIT 1
-            ) r
-            WHERE q.kind='landuse' AND q.tags->>'map:quarter_class' IN ('noncombustible','urban_type')
-            ORDER BY q.tags->>'map:quarter_class',ST_Length(r.segment) DESC,q.id
-          ), rural AS (
-            SELECT 'rural'::text AS cls,coalesce(nullif(q.name,''),q.id) AS name,
-              'rural-settlement'::text AS layer,ST_PointOnSurface(b.geom) AS geom
-            FROM map_cfo.areas q CROSS JOIN LATERAL (
-              SELECT geom FROM map_cfo.areas a
-              WHERE a.kind='building' AND a.geom && q.geom AND ST_Covers(q.geom,a.geom)
-              ORDER BY a.id LIMIT 1
-            ) b
-            WHERE q.kind IN ('place','boundary') AND q.tags->>'place' IN ('village','hamlet')
-            ORDER BY q.id LIMIT 1
-          ), orange AS (
-            -- Even if no major road crosses the rare orange class, show the
-            -- largest actual material-evidence quarter, not a fictional street.
-            SELECT 'noncombustible'::text AS cls,coalesce(nullif(q.name,''),q.id) AS name,
-              'landuse'::text AS layer,ST_PointOnSurface(q.geom) AS geom
-            FROM map_cfo.areas q
-            WHERE q.kind='landuse' AND q.tags->>'map:quarter_class'='noncombustible'
-            ORDER BY ST_Area(q.geom) DESC,q.id LIMIT 1
-          ), selected AS (SELECT * FROM urban UNION ALL SELECT * FROM rural UNION ALL SELECT * FROM orange)
-          SELECT coalesce(json_agg(json_build_object('class',cls,'name',name,'layer',layer,
-              'lon',ST_X(ST_Transform(geom,4326)),'lat',ST_Y(ST_Transform(geom,4326))) ORDER BY cls),'[]') FROM selected;
-          SQL
-            cat "$RUNNER_TEMP/cfo/study-sites.json"
-          else
-            echo '[{"name":"Monaco diagnostic","lon":7.4245,"lat":43.7384}]' > "$RUNNER_TEMP/cfo/sites.json"
-            echo '[]' > "$RUNNER_TEMP/cfo/study-sites.json"
-          fi
-          cat "$RUNNER_TEMP/cfo/sites.json"
-      - name: Actual Rust renderer and map PNG evidence
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert p["source_id"]=="regional" and p["sha256"]==sys.argv[2] and p["replication_timestamp"]==(sys.argv[3] or None); print("Verified PBF source provenance",p)' "$evidence/source-provenance.json" "$OSM_SHA256" "$header"
+          managed_sql() {
+            sed -e "s/map_region/map_region_$generation/g" -e "s/region_raw/region_raw_$generation/g" -e "s/region_middle/region_middle_$generation/g" -e "s/region_meta/region_meta_$generation/g" "$1" | docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d regional "${@:2}"
+          }
+          managed_sql "$scripts/verify.sql" | tee "$evidence/database-evidence.txt"
+          count=$(docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT count(*) FROM map_region_$generation.areas WHERE kind='building'")
+          test "$count" -gt 100000
+          managed_sql "$scripts/diagnose-original-overview.sql" | tee "$evidence/original-overview-budget.txt"
+          grep -E '\| t[[:space:]]*$' "$evidence/original-overview-budget.txt"
+          managed_sql "$scripts/diagnose-original-midscale.sql" | tee "$evidence/original-midscale-budget.txt"
+          grep -E 'buildings[[:space:]]*\|.*\| t[[:space:]]*$' "$evidence/original-midscale-budget.txt"
+          managed_sql "$scripts/sites.sql" -At > "$evidence/sites.json"
+          managed_sql "$scripts/study-sites.sql" -At > "$evidence/study-sites.json"
+          python3 -c 'import json,sys; assert len(json.load(open(sys.argv[1])))==2' "$evidence/sites.json"
+      - name: Real full region CPU maps and cartographic classes
         run: |
           set -euo pipefail
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-pil
-          docker compose -p cfo-ci up -d --build renderer
+          evidence="$RUNNER_TEMP/full-region/evidence"
+          docker compose up -d --build renderer
           for i in {1..120}; do curl -fsS http://127.0.0.1:18082/healthz >/dev/null 2>&1 && break; sleep 2; done
           curl -fsS http://127.0.0.1:18082/healthz >/dev/null
-          mkdir -p "$RUNNER_TEMP/cfo/evidence"
-          docker compose -p cfo-ci exec -T renderer cat /app/cfo/provenance/source.json > "$RUNNER_TEMP/cfo/evidence/source-provenance.json"
-          cmp "$RUNNER_TEMP/cfo/source-provenance.json" "$RUNNER_TEMP/cfo/evidence/source-provenance.json"
-          docker compose -p cfo-ci exec -T renderer sh -c 'test ! -w /app/cfo/provenance/source.json'
-          cp "$RUNNER_TEMP/cfo/database-evidence.txt" "$RUNNER_TEMP/cfo/evidence/"
-          if [[ -f "$RUNNER_TEMP/cfo/original-overview-budget.txt" ]]; then cp "$RUNNER_TEMP/cfo/original-overview-budget.txt" "$RUNNER_TEMP/cfo/evidence/"; fi
-          if [[ -f "$RUNNER_TEMP/cfo/original-midscale-budget.txt" ]]; then cp "$RUNNER_TEMP/cfo/original-midscale-budget.txt" "$RUNNER_TEMP/cfo/evidence/"; fi
-          cp "$RUNNER_TEMP/cfo/sites.json" "$RUNNER_TEMP/cfo/evidence/"
-          cp "$RUNNER_TEMP/cfo/study-sites.json" "$RUNNER_TEMP/cfo/evidence/"
-          cp "$RUNNER_TEMP/cfo/source-evidence.txt" "$RUNNER_TEMP/cfo/evidence/"
-          printf '%s\n' "$REGIONAL_SOURCE" > "$RUNNER_TEMP/cfo/evidence/source.txt"
-          /usr/bin/python3 smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$(cat "$RUNNER_TEMP/cfo/sites.json")" "$RUNNER_TEMP/cfo/evidence" "$(cat "$RUNNER_TEMP/cfo/study-sites.json")"
-      - name: Actual civil sheet marginalia and WMM2025 reference proof
-        if: startsWith(github.ref_name, 'validation/collar-')
-        run: |
-          set -euo pipefail
-          cat ../../src/sheet_layout.py | docker compose -p cfo-ci exec -T renderer /usr/bin/python3 - orientation_check | tee "$RUNNER_TEMP/cfo/evidence/wmm-reference.json"
-          /usr/bin/python3 ../../tests/collar_http_smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$RUNNER_TEMP/cfo/source-provenance.json" "$RUNNER_TEMP/cfo/evidence/marginalia"
+          docker compose exec -T renderer cat "/generations/$REGIONAL_GENERATION/source.json" | cmp - "$evidence/source-provenance.json"
+          docker compose exec -T renderer sh -c "test ! -w /generations/$REGIONAL_GENERATION/source.json"
+          /usr/bin/python3 ../tests/fixtures/regional/full/smoke.py http://127.0.0.1:18082 tula "$(cat "$evidence/sites.json")" "$evidence" "$(cat "$evidence/study-sites.json")"
       - name: Civil sheet API and full resolution evidence
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'validation/sheets-') || startsWith(github.ref_name, 'validation/wms-')
         env:
           SHEET_MATRIX: ${{ startsWith(github.ref_name, 'validation/wms-') && '1' || '0' }}
+        run: /usr/bin/python3 ../tests/sheets_http_smoke.py http://127.0.0.1:18082 tula "$RUNNER_TEMP/full-region/evidence/sheets"
+      - name: Civil sheet marginalia
+        if: startsWith(github.ref_name, 'validation/collar-')
         run: |
-          set -euo pipefail
-          /usr/bin/python3 ../../tests/sheets_http_smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$RUNNER_TEMP/cfo/evidence/sheets"
-      - name: Actual projected large WMS and one 10000 PNG
+          cat ../src/sheet_layout.py | docker compose exec -T renderer /usr/bin/python3 - orientation_check | tee "$RUNNER_TEMP/full-region/evidence/wmm-reference.json"
+          /usr/bin/python3 ../tests/collar_http_smoke.py http://127.0.0.1:18082 tula "$RUNNER_TEMP/full-region/evidence/source-provenance.json" "$RUNNER_TEMP/full-region/evidence/marginalia"
+      - name: Real projected large WMS and one 10000 PNG
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'validation/wms-')
-        run: |
-          set -euo pipefail
-          /usr/bin/python3 ../../tests/large_wms_http_smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$RUNNER_TEMP/cfo/evidence/wms"
+        run: /usr/bin/python3 ../tests/large_wms_http_smoke.py http://127.0.0.1:18082 tula "$RUNNER_TEMP/full-region/evidence/wms"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: regional-osm2pgsql-evidence
-          path: |
-            ${{ runner.temp }}/cfo/evidence/
-            ${{ runner.temp }}/cfo/database-evidence.txt
-            ${{ runner.temp }}/cfo/source-evidence.txt
-            ${{ runner.temp }}/cfo/original-overview-budget.txt
-            ${{ runner.temp }}/cfo/original-midscale-budget.txt
+          name: full-region-cartography-evidence
+          path: ${{ runner.temp }}/full-region/evidence
           if-no-files-found: warn
       - name: Cleanup diagnostic project
         if: always()
-        run: docker compose -p cfo-ci logs --tail=80; docker compose -p cfo-ci down -v
+        run: docker compose logs --tail=80; docker compose --profile '*' down -v

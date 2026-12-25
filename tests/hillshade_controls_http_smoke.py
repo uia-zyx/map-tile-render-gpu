@@ -1,10 +1,10 @@
-"""Actual Monaco DEM + isolated scoped render and restart. python tests/hillshade_controls_http_smoke.py target/debug/map-tile-render-gpu"""
+"""Actual local synthetic fixture DEM + isolated scoped render and restart. python tests/hillshade_controls_http_smoke.py target/debug/map-tile-render-gpu"""
 import contextlib, io, json, math, os, pathlib, socket, subprocess, sys, tempfile, time
 import urllib.error, urllib.request, urllib.parse, zipfile
 from PIL import Image, ImageChops
 
 binary=pathlib.Path(sys.argv[1]).resolve()
-dem=pathlib.Path(__file__).resolve().parents[1]/'examples/osm-postgis/data/monaco-dem.tif'
+dem=pathlib.Path(__file__).resolve().parents[1]/'tests/fixtures/regional/data/test-dem.tif'
 def call(base,path,method='GET',body=None):
     req=urllib.request.Request(base+path,method=method,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json'})
     try:
@@ -37,7 +37,7 @@ def renderer(root):
         try:proc.wait(timeout=5)
         except subprocess.TimeoutExpired:proc.kill();proc.wait()
 
-z=15;n=2**z;x=int((7.4245+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(43.7384)))/math.pi)/2*n)
+z=15;n=2**z;x=int((37.62+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(54.19)))/math.pi)/2*n)
 tile=f'/tiles/shade/{z}/{x}/{y}.png?renderer=cpu'
 regular=dict(mode='regular',algorithm='horn',azimuth=0,altitude=30,z_factor=1,scale=1,compute_edges=True)
 other={**regular,'azimuth':180}
@@ -47,10 +47,10 @@ with tempfile.TemporaryDirectory() as d:
     root=pathlib.Path(d)
     geom={'type':'FeatureCollection','features':[]}
     (root/'data.geojson').write_text(json.dumps(geom))
-    # Local, real DEM supplied by repository. No caller path in any API request.
+    # Local, synthetic DEM supplied by test fixture. No caller path in any API request.
     import shutil
     shutil.copyfile(dem,root/'dem.tif')
-    (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[{'id':'shade','title':'Monaco DEM','kind':'hillshade','path':'dem.tif'},{'id':'vector','title':'Vector','kind':'geojson','path':'data.geojson'}]}))
+    (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[{'id':'shade','title':'synthetic fixture DEM','kind':'hillshade','path':'dem.tif'},{'id':'vector','title':'Vector','kind':'geojson','path':'data.geojson'}]}))
     with renderer(root) as b:
         orig=img(ok(b,tile));assert orig.getchannel('A').getbbox()
         for slug,opts in [('north',regular),('south',other)]:
@@ -102,4 +102,4 @@ with tempfile.TemporaryDirectory() as d:
         assert img(ok(b,scoped('north')+tile)).tobytes()==north.tobytes()
         assert img(ok(b,scoped('south')+tile)).tobytes()==south.tobytes()
         assert img(ok(b,tile)).tobytes()==orig.tobytes()
-print('PASS: actual Monaco DEM settings, mode validation, WMS/XYZ/ZIP parity, project isolation and restart')
+print('PASS: actual synthetic DEM settings, mode validation, WMS/XYZ/ZIP parity, project isolation and restart')

@@ -21,7 +21,7 @@ def settled(page):
 with tempfile.TemporaryDirectory() as d:
     root=Path(d);fixture(root)
     with server(root,dist) as base:
-        ok(base,'/api/projects/monaco','POST',{'title':'Monaco'})
+        ok(base,'/api/projects/regional-test','POST',{'title':'Regional test'})
         with sync_playwright() as pw:
             browser=pw.chromium.launch(executable_path=os.environ.get('MAP_BROWSER_EXECUTABLE','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage'])
             for w,h in ([(390,844)] if os.environ.get('MAP_TEST_MOBILE_ONLY')=='1' else [(1280,800),(390,844)]):
@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as d:
                 page.on('request',lambda r:requests.append((r.method,r.url,r.post_data)))
                 page.on('response',lambda r:pngs.append(r.url) if '/composite/' in r.url and r.status==200 and 'image/png' in r.headers.get('content-type','') else None)
                 page.on('pageerror',lambda e: errors.append(str(e)))
-                page.goto(base+'/?project=monaco',wait_until='networkidle')
+                page.goto(base+'/?project=regional-test',wait_until='networkidle')
                 settled(page)
                 assert pngs and not any('/tiles/' in u for _,u,_ in requests),requests
                 # One request per XYZ path in stable saved view.
@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory() as d:
                     assert failed_download is None,failed_download
                     style=json.loads(Path(save.value.path()).read_text())
                 assert style['version']==8 and list(style['sources'])==['photo','shade','vector']
-                assert all(s['type']=='raster' and s['tileSize']==256 and s['scheme']=='xyz' and s['tiles']==[base+'/api/projects/monaco/tiles/'+id+'/{z}/{x}/{y}.png'] for id,s in style['sources'].items())
+                assert all(s['type']=='raster' and s['tileSize']==256 and s['scheme']=='xyz' and s['tiles']==[base+'/api/projects/regional-test/tiles/'+id+'/{z}/{x}/{y}.png'] for id,s in style['sources'].items())
                 assert style['layers'][-1]['paint']['raster-opacity']==.95
                 page.screenshot(path=str(out/f'{w}-layered-json.png'))
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth+1') and not errors,errors

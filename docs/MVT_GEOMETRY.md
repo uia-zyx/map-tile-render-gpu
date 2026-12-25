@@ -6,8 +6,8 @@
 
 ```bash
 MAP_MVT_ENABLE=1 docker compose up -d --build
-# Для отдельного Monaco example:
-MAP_MVT_ENABLE=1 docker compose -f examples/osm-postgis/compose.yml up -d --build
+# Для отдельного регионального примера:
+MAP_MVT_ENABLE=1 docker compose -f examples/compose.yml up -d --build
 ```
 
 По умолчанию MVT выключен. Даже без атрибутов векторизация раскрывает более точную геометрию, чем растровый результат; включайте её только для доверенных источников, доступных клиентам. Сервис по-прежнему рассчитан на доверенную локальную сеть, не на публичное разграничение прав пользователей. Используйте действующие allowlist Host/Origin и отдельный контроль доступа при публикации. Никаких произвольных DSN, таблиц, файлов, SQL или поля запроса в MVT API.
@@ -38,4 +38,4 @@ GDAL/GEOS использует частную one-tile matrix соответст
 
 Спецификации: [Mapbox Vector Tile 2.1](https://github.com/mapbox/vector-tile-spec/blob/master/2.1/README.md), [GDAL MVT driver](https://gdal.org/en/stable/drivers/vector/mvt.html), [MapLibre style sources](https://maplibre.org/maplibre-style-spec/sources/), [MapLibre style layers](https://maplibre.org/maplibre-style-spec/layers/).
 
-Проверки: `tests/mvt_http_smoke.py` — локальный fixture с hole/winding, point/line/polygon, boundary buffer, скрытые категории/маски, scoped visibility, independent Protobuf + GDAL decoder; `examples/osm-postgis/mvt_smoke.py` — реальный PostGIS с наследованием group+leaf фильтров, несовместимый фильтр даёт пустой PBF, отсутствие свойств/ID. UI unit test строит реальный vector source JSON с raster DEM/fallback. CI запускает локальную проверку декодера и реальный пример PostGIS. Дополнительные локальные браузерные тесты: `tests/mvt_http_smoke.py BIN web/dist` для внешнего JSON и запрета несовместимого смешивания; `tests/mvt_preview_browser_live.py BIN web/dist OUT` для реального смешанного рендера, цвета диагностического полигона, декодирования PBF, строгого масштаба и отсутствия скрытой замены при контролируемой сетевой ошибке.
+Проверки: `tests/mvt_http_smoke.py` — локальный fixture с hole/winding, point/line/polygon, boundary buffer, скрытые категории/маски, scoped visibility, independent Protobuf + GDAL decoder; `examples/regional_mvt_smoke.py` — реальный PostGIS с наследованием group+leaf фильтров, несовместимый фильтр даёт пустой PBF, отсутствие свойств/ID. UI unit test строит реальный vector source JSON с raster DEM/fallback. CI запускает локальную проверку декодера и реальный пример PostGIS. Дополнительные локальные браузерные тесты: `tests/mvt_http_smoke.py BIN web/dist` для внешнего JSON и запрета несовместимого смешивания; `tests/mvt_preview_browser_live.py BIN web/dist OUT` для реального смешанного рендера, цвета диагностического полигона, декодирования PBF, строгого масштаба и отсутствия скрытой замены при контролируемой сетевой ошибке.

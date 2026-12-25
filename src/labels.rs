@@ -285,7 +285,7 @@ fn font(face: FontFace) -> Result<&'static Font> {
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
-const PREVIEW_TEXT: &str = "Москва · Monaco 123";
+const PREVIEW_TEXT: &str = "Москва · Atlas 123";
 /// Only the inspected basic alphabets/numerals and preview glyphs are advertised.
 /// No language-complete or complex-script shaping claim.
 fn basic_label_chars() -> impl Iterator<Item = char> {

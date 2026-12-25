@@ -335,9 +335,9 @@ def restore(docker: Docker, prior: set[str], selected: Candidate, new_may_exist:
         print("Восстановление renderer не подтверждено; проверьте docker compose ps.", file=sys.stderr)
 
 
-def launch(docker: Docker, selected: Candidate) -> None:
+def launch(docker: Docker, selected: Candidate, regional: bool = False) -> None:
     prior = active_renderers(docker, selected.env)
-    obsolete = prior - {selected.service}
+    obsolete = prior if regional else prior - {selected.service}
     if obsolete:
         print("Переключение рендера; останавливается только:", ", ".join(sorted(obsolete)), flush=True)
         try:
@@ -352,8 +352,24 @@ def launch(docker: Docker, selected: Candidate) -> None:
         # Explicit service selection auto-enables that service's profile, not
         # all profiles with competing published ports. Example dependencies
         # (PostGIS/importer) are normal compose-managed services.
-        result = docker.compose(["up", "-d", "--no-build", "--wait", "--wait-timeout", "300", selected.service],
-                                selected.env, capture=False, timeout=360)
+        if regional:
+            # Import into the new generation while all existing renderer
+            # processes are stopped. A failed import leaves the old pointer
+            # valid; restart the previously selected renderer on failure.
+            db = docker.compose(["up", "-d", "--wait", "--wait-timeout", "120", "db"],
+                                selected.env, capture=False, timeout=150)
+            if db.returncode:
+                raise LaunchError("PostGIS не прошёл healthcheck.")
+            imported = docker.compose(["run", "--rm", "--no-deps", "-T", "importer"],
+                                      selected.env, capture=False, timeout=7500)
+            if imported.returncode:
+                raise LaunchError("Импорт региона не завершён; предыдущая карта сохранена.")
+            result = docker.compose(["up", "-d", "--no-build", "--no-deps", "--force-recreate",
+                                     "--wait", "--wait-timeout", "300", selected.service],
+                                    selected.env, capture=False, timeout=360)
+        else:
+            result = docker.compose(["up", "-d", "--no-build", "--wait", "--wait-timeout", "300", selected.service],
+                                    selected.env, capture=False, timeout=360)
         if result.returncode:
             raise LaunchError("Запуск выбранного renderer не прошёл healthcheck.")
         if active_renderers(docker, selected.env) != {selected.service}:
@@ -375,7 +391,7 @@ def stop_renderers(docker: Docker) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--example", action="store_true", help="запуск примера Monaco")
+    p.add_argument("--example", action="store_true", help="запуск регионального примера")
     p.add_argument("--mode", choices=["auto", "cpu", "nvidia", "amd", "intel", "wslg-gl", "cuda"], default="auto")
     p.add_argument("--require-gpu", action="store_true", help="запрет CPU fallback в auto")
     p.add_argument("--allow-wslg", action="store_true", help="разрешить экспериментальный WSLg probe с X11 socket")
@@ -395,7 +411,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.drm_device and args.mode in ("cpu", "wslg-gl", "cuda"):
         p.error("--drm-device несовместим с выбранным режимом")
     root = Path(__file__).resolve().parents[1]
-    file = root / ("examples/osm-postgis/compose.yml" if args.example else "compose.yml")
+    file = root / ("examples/compose.yml" if args.example else "compose.yml")
     docker = Docker(file, args.project_name)
     try:
         wsl, local_paths = daemon_facts(docker)
@@ -419,8 +435,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.probe_only:
             print("Только диагностика. Сервис не запускался и не останавливался:", selected.service)
             return 0
-        launch(docker, selected)
-        print("Адрес настроен в Compose (Monaco по умолчанию :8081, основной :8080).")
+        launch(docker, selected, regional=args.example)
+        print("Адрес настроен в Compose (региональный пример по умолчанию :8082, основной :8080).")
         return 0
     except (LaunchError, ValueError, OSError, subprocess.TimeoutExpired) as e:
         print("Ошибка запуска:", e, file=sys.stderr)
