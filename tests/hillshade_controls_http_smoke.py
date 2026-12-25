@@ -47,9 +47,15 @@ with tempfile.TemporaryDirectory() as d:
     root=pathlib.Path(d)
     geom={'type':'FeatureCollection','features':[]}
     (root/'data.geojson').write_text(json.dumps(geom))
-    # Local, synthetic DEM supplied by test fixture. No caller path in any API request.
-    import shutil
-    shutil.copyfile(dem,root/'dem.tif')
+    # This independent halo oracle needs both raster windows to sample the
+    # same metric grid. A curved UTM->3857 transform can differ slightly when
+    # GDAL's default approximate transformer subdivides a 258px vs 514px
+    # window. Reproject the synthetic fixture once, on an exact aligned grid;
+    # then compare runtime tile halo with independent 514px reference exactly.
+    # UTM reprojection/preview are exercised by the other terrain tests.
+    subprocess.run(['gdalwarp','-q','-overwrite','-t_srs','EPSG:3857','-tr','50','50','-tap',
+                    '-et','0','-r','bilinear','-ot','Float32','-dstnodata','-9999',
+                    str(dem),str(root/'dem.tif')],check=True)
     (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[{'id':'shade','title':'synthetic fixture DEM','kind':'hillshade','path':'dem.tif'},{'id':'vector','title':'Vector','kind':'geojson','path':'data.geojson'}]}))
     with renderer(root) as b:
         orig=img(ok(b,tile));assert orig.getchannel('A').getbbox()
