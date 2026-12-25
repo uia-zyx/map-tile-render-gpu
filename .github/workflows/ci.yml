@@ -75,9 +75,11 @@ jobs:
       - run: cargo build --locked
       - run: |
           /usr/bin/python3 tests/terrain_smoke.py --make-fixtures "$RUNNER_TEMP/map-dem"
-          MAP_DEM_CONFIG="$RUNNER_TEMP/map-dem/registry.json" MAP_RENDERER=cpu MAP_BIND=127.0.0.1:8080 target/debug/map-tile-render-gpu &
+          mkdir -p "$RUNNER_TEMP/map-guide-patterns"
+          MAP_DEM_CONFIG="$RUNNER_TEMP/map-dem/registry.json" MAP_PATTERNS_DIR="$RUNNER_TEMP/map-guide-patterns" MAP_RENDERER=cpu MAP_BIND=127.0.0.1:8080 target/debug/map-tile-render-gpu &
           trap 'kill $!' EXIT
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
+          curl -fsS localhost:8080/healthz | /usr/bin/python3 -c 'import json,sys; assert json.load(sys.stdin)["style_features"]["pattern"] is True'
           /usr/bin/python3 tests/http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/request_guard_http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/wms_parallel_smoke.py http://localhost:8080
