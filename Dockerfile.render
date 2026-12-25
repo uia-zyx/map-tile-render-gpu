@@ -1,0 +1,41 @@
+# Public, single-container CPU viewer for Render's free web-service plan.
+# Keep the normal Dockerfile / Compose / project storage unchanged.
+FROM node:22-bookworm AS web-build
+WORKDIR /app/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
+FROM rust:1.89-bookworm AS rust-build
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY src src
+COPY examples/osm-postgis/presets examples/osm-postgis/presets
+COPY web web
+# No external AI provider in the public sample.
+RUN cargo build --release --locked --no-default-features
+
+FROM debian:bookworm-slim AS demo-data
+RUN apt-get update && apt-get install -y --no-install-recommends gdal-bin python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /src/examples/osm-postgis
+COPY examples/osm-postgis/ ./
+# Source is the repository's pinned public OSM/DSM, not a network query or
+# user database. Precompute standalone vectors/contours once at image build.
+RUN sha256sum -c data/SHA256SUMS && python3 prepare_topographic_example.py --out /sample --preset russian-topo \
+    && rm /sample/config.seed.json /sample/dem-registry.json
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 gdal-bin fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 fonts-noto-core ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home renderer
+WORKDIR /app
+COPY --from=rust-build /app/target/release/map-tile-render-gpu /usr/local/bin/map-tile-render-gpu
+COPY --from=web-build /app/web/dist /app/web/dist
+COPY --from=demo-data /sample/ /app/demo/
+COPY docker/render-entrypoint.sh /usr/local/bin/map-render-public
+RUN sed -i 's/\r$//' /usr/local/bin/map-render-public && chmod 0755 /usr/local/bin/map-render-public && sh -n /usr/local/bin/map-render-public
+# Non-root cannot write the sample data or application files.
+USER renderer
+EXPOSE 10000
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s CMD curl -fsS "http://127.0.0.1:${PORT:-10000}/healthz" || exit 1
+ENTRYPOINT ["/usr/local/bin/map-render-public"]

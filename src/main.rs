@@ -366,6 +366,8 @@ impl App {
         }
         masks::validate_layers(&layers, &ids)?;
         let source_groups = source_cache::source_groups(&layers);
+        let public_viewer = request_guard::public_viewer_enabled();
+        let cache_bytes = (if public_viewer { 16 } else { 64 }) * tile_cache::MIB;
         let source_cache_budget = CacheBudget::new(source_cache::ALL_SOURCE_BYTES);
         let source_cache = source_cache::SourceCache::new(
             source_cache::configured_ttl()?,
@@ -386,15 +388,15 @@ impl App {
             adapter,
             software,
             hardware_confirmed,
-            permits: Arc::new(Semaphore::new(8)),
+            permits: Arc::new(Semaphore::new(if public_viewer { 2 } else { 8 })),
             wms_permits: Arc::new(Semaphore::new(2)),
             ai: ai::AiService::from_env(),
             patterns,
             export_permits: Arc::new(Semaphore::new(1)),
             cache: Mutex::new(TilePngCache::new(
                 256,
-                64 * tile_cache::MIB,
-                CacheBudget::new(64 * tile_cache::MIB),
+                cache_bytes,
+                CacheBudget::new(cache_bytes),
             )),
         })
     }
@@ -645,7 +647,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn label_font_catalog() -> Json<Vec<labels::FontCatalogEntry>> {
@@ -755,6 +757,9 @@ async fn main() -> Result<()> {
     let catalog_router = catalog::router(app.catalog.clone());
     let pattern_router = pattern::router(app.patterns.clone());
     let project_store = map_tile_render_gpu::project::ProjectStore::from_env()?;
+    if request_guard::public_viewer_enabled() && (project_store.enabled() || app.patterns.enabled()) {
+        bail!("public viewer requires project and pattern storage to be disabled");
+    }
     if std::env::var("MAP_EXAMPLE_SEED_PRESETS").as_deref() == Ok("1") {
         live_projects::seed_example_presets(project_store.clone(), app.clone()).await?;
     }
