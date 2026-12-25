@@ -18,7 +18,7 @@ jobs:
         run: |
           rustc --edition=2021 -O --test tools/bench_cpu_raster.rs -o "$RUNNER_TEMP/cpu-raster-bench"
           "$RUNNER_TEMP/cpu-raster-bench" --ignored --nocapture
-      - run: cd examples/osm-postgis && python3 materialize_preset.py --validate && python3 -m unittest -q test_presets
+      - run: cd examples/osm-postgis && /usr/bin/python3 materialize_preset.py --validate && /usr/bin/python3 -m unittest -q test_presets
       - name: PostGIS read-only integration fixture
         shell: bash
         run: |
@@ -98,6 +98,7 @@ jobs:
           /usr/bin/python3 tests/layer_blend_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/mvt_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/road_network_http_smoke.py target/debug/map-tile-render-gpu
+          MAP_QUARTER_EVIDENCE="$RUNNER_TEMP/quarter-synthetic" /usr/bin/python3 tests/quarter_class_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/spatial_mask_http_smoke.py target/debug/map-tile-render-gpu
           PATTERN_SKIP_UI=1 /usr/bin/python3 tests/pattern_smoke.py
           /usr/bin/python3 tests/point_image_http_smoke.py
@@ -110,6 +111,12 @@ jobs:
           name: studio-guide-browser
           path: ${{ runner.temp }}/studio-guide-shots/*.png
           if-no-files-found: warn
+      - name: Save actual native synthetic quarter-class PNGs
+        uses: actions/upload-artifact@v4
+        with:
+          name: quarter-classes-synthetic-native
+          path: ${{ runner.temp }}/quarter-synthetic/*.png
+          if-no-files-found: error
   docker:
     runs-on: ubuntu-latest
     steps:
@@ -200,7 +207,27 @@ jobs:
                has_table_privilege('map_reader','osm_demo.points','INSERT') THEN
                RAISE EXCEPTION 'invalid imported OSM data or reader privileges';
             END IF;
+            IF EXISTS (
+              SELECT 1 FROM osm_demo.areas
+              WHERE (kind='building' OR (kind='landuse' AND category IN ('residential','commercial','retail','industrial','institutional','civic','education','religious')))
+                AND (NOT (tags ? 'map:quarter_class') OR COALESCE(tags->>'map:quarter_class','') NOT IN ('noncombustible','urban_type','rural','unknown'))
+            ) THEN RAISE EXCEPTION 'missing/invalid derived quarter evidence'; END IF;
+            IF EXISTS (
+              SELECT 1 FROM osm_demo.areas WHERE tags->>'map:quarter_class'='noncombustible'
+                AND NOT COALESCE((
+                  (tags->>'map:quarter_basis'='explicit_fireproof_tag'
+                   AND (lower(btrim(tags->>'fireproof')) IN ('yes','true','1') OR lower(btrim(tags->>'building:fireproof')) IN ('yes','true','1'))
+                   AND COALESCE(lower(btrim(tags->>'fireproof')),'') IN ('','yes','true','1')
+                   AND COALESCE(lower(btrim(tags->>'building:fireproof')),'') IN ('','yes','true','1'))
+                  OR (tags->>'map:quarter_basis' LIKE 'material_proxy:%'
+                      AND lower(btrim(tags->>'building:material')) IN ('brick','stone','concrete','reinforced_concrete','masonry','concrete_block')
+                      AND COALESCE(btrim(tags->>'fireproof'),'')='' AND COALESCE(btrim(tags->>'building:fireproof'),'')='')
+                ),false)
+            ) THEN RAISE EXCEPTION 'orange class lacks source evidence'; END IF;
           END $$;
+          SELECT kind,tags->>'map:quarter_class' AS quarter_class,tags->>'map:quarter_basis' AS basis,count(*)
+            FROM osm_demo.areas WHERE tags ? 'map:quarter_class'
+            GROUP BY 1,2,3 ORDER BY 1,2,3;
           INSERT INTO osm_demo.points (id,name,kind,category,geom,tags,label_priority) VALUES ('ci-sentinel','Preserve fixture record','other','',ST_SetSRID(ST_MakePoint(0,0),3857),'{}'::jsonb,0);
           SQL
           docker compose -p "$project" run --rm importer | tee /tmp/osm-import-repeat.log

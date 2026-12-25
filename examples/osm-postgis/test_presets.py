@@ -2,7 +2,8 @@
 """Lightweight source-integrity, style and SVG library tests; no geodata calls."""
 import copy,json,re,unittest,xml.etree.ElementTree as ET
 from pathlib import Path
-from prepare_osm import thematic,classify,priority
+from prepare_osm import (thematic,classify,priority,quarter_classification,quarter_tags,
+                         settlement_contexts,contained_settlement,QUARTER_CLASS,QUARTER_BASIS)
 from materialize_preset import HERE,PRESETS,flattened,load,materialize,read
 
 class Presets(unittest.TestCase):
@@ -47,7 +48,7 @@ class Presets(unittest.TestCase):
         base=copy.deepcopy(self.base);buildings=next(l for l in base['layers'] if l['id']=='buildings')
         buildings['style']['generalization']={'aggregate_buildings':True};buildings['style']['building_aggregation']={'min_scale_denominator':95000}
         places=next(l for l in base['layers'] if l['id']=='places');places['style']['point_declutter']={'priority_field':'label_priority','buffer_px':7};places['style']['label']['font_weight']='bold';places['style']['label']['priority_field']='label_priority'
-        cfg=materialize(base,load('russian-topo'));layers={l['id']:l for l in cfg['layers']};self.assertEqual(layers['buildings']['style']['building_aggregation'],buildings['style']['building_aggregation']);self.assertEqual(layers['buildings']['style']['generalization'],buildings['style']['generalization']);self.assertEqual(layers['places']['style']['label']['font_weight'],'bold');self.assertEqual(layers['places']['style']['label']['priority_field'],'label_priority');self.assertEqual(layers['places']['style']['point_declutter'],places['style']['point_declutter']);self.assertGreaterEqual(layers['buildings']['min_zoom'],next(l['min_zoom'] for l in self.base['layers'] if l['id']=='buildings'))
+        cfg=materialize(base,load('russian-topo'));layers={l['id']:l for l in cfg['layers']};self.assertTrue(layers['buildings']['style']['building_aggregation']['separate_feature_fill']);self.assertEqual(next(l for l in materialize(base,load('osm-overview'))['layers'] if l['id']=='buildings')['style']['building_aggregation'],buildings['style']['building_aggregation']);self.assertEqual(layers['buildings']['style']['generalization'],buildings['style']['generalization']);self.assertEqual(layers['places']['style']['label']['font_weight'],'bold');self.assertEqual(layers['places']['style']['label']['priority_field'],'label_priority');self.assertEqual(layers['places']['style']['point_declutter'],places['style']['point_declutter']);self.assertGreaterEqual(layers['buildings']['min_zoom'],next(l['min_zoom'] for l in self.base['layers'] if l['id']=='buildings'))
     def test_soviet_color_semantics_follow_reference(self):
         ru={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
         def rgb(id,field):return ''.join(f'{round(x*255):02x}' for x in ru[id]['style'][field][:3])
@@ -60,8 +61,11 @@ class Presets(unittest.TestCase):
         self.assertEqual(white['opacity'],1);self.assertEqual((white['min_zoom'],white['max_zoom']),(10,22))
         self.assertEqual((shade['min_zoom'],shade['max_zoom']),(10,22));self.assertEqual(shade['opacity'],.2)
         self.assertEqual(shade['hillshade']['blend'],'overlay');self.assertEqual(russian['hillshade']['opacity'],.67)
-        for id in ('relief','hillshade','landuse','green','forest','natural-areas'):
+        for id in ('relief','hillshade','green','forest','natural-areas'):
             self.assertEqual(russian[id]['max_zoom'],9,id)
+        self.assertEqual(russian['landuse']['max_zoom'],14)
+        self.assertEqual(russian['landuse']['style']['feature_zoom']['default_range'],[15,22])
+        self.assertEqual(russian['landuse']['style']['feature_zoom']['categories']['farmland'],[8,9])
         self.assertEqual(russian['water']['max_zoom'],22)
         for slug in PRESETS:
             other={n['id'] for n in flattened(load(slug)['nodes'])}
@@ -73,6 +77,57 @@ class Presets(unittest.TestCase):
         ring=read(HERE/'data'/'paper-background.geojson')['features'][0]['geometry']['coordinates'][0]
         self.assertEqual((min(p[0] for p in ring),max(p[0] for p in ring)),(-180,180))
         self.assertEqual((min(p[1] for p in ring),max(p[1] for p in ring)),(-85.0511287798066,85.0511287798066))
+    def test_quarter_evidence_priority_and_no_invented_classes(self):
+        cases=[
+            ({'building:fireproof':'yes','place':'village'},'noncombustible','explicit_fireproof_tag'),
+            ({'building:material':'concrete','place':'town'},'noncombustible','material_proxy:concrete'),
+            ({'building:material':'brick','fireproof':'no','place':'village'},'rural','direct_place:village'),
+            ({'building:fireproof':'yes','fireproof':'no','building:material':'stone'},'unknown','unclassified'),
+            ({'building:fireproof':'yes','building:material':'wood;brick'},'unknown','unclassified'),
+            ({'building:material':'brick;wood'},'unknown','unclassified'),
+            ({'place':'town'},'urban_type','direct_place:town'),
+            ({'place':'urban_type_settlement'},'urban_type','direct_place:urban_type_settlement'),
+            ({'place':'hamlet'},'rural','direct_place:hamlet'),
+            ({'place':'city','name':'Monaco'},'unknown','unclassified'),
+            ({'building':'yes','name':'Concrete Village'},'unknown','unclassified'),
+        ]
+        for tags,cls,basis in cases:
+            self.assertEqual(quarter_classification(tags),(cls,basis),tags)
+        self.assertEqual(quarter_classification({'place':'city'},'rural'),('unknown','unclassified'))
+        self.assertEqual(quarter_classification({},'urban_type'),('urban_type','contained_place_polygon'))
+        self.assertNotIn(QUARTER_CLASS,thematic({'other_tags':'"map:quarter_class"=>"noncombustible"'}))
+        self.assertEqual(quarter_tags({'landuse':'farmland'},'landuse','farmland',{}),{'landuse':'farmland'})
+        q=quarter_tags({'landuse':'residential'},'landuse','residential',{})
+        self.assertEqual((q[QUARTER_CLASS],q[QUARTER_BASIS]),('unknown','unclassified'))
+        ru={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
+        for id in ('landuse','buildings'):
+            f=ru[id]['style']['feature_fill']
+            self.assertEqual(f['field'],'tags.map:quarter_class')
+            self.assertEqual(set(f['categories']),{'noncombustible','urban_type','rural','unknown'})
+            self.assertEqual(len({tuple(c) for c in f['categories'].values()}),4)
+        self.assertTrue(ru['buildings']['style']['building_aggregation']['separate_feature_fill'])
+    def test_real_geometry_containment_no_nearest_or_crossing_inference(self):
+        try:from osgeo import ogr
+        except ImportError:self.skipTest('GDAL Python geometry bindings unavailable')
+        def box(x0,y0,x1,y1):
+            return {'type':'Polygon','coordinates':[[[x0,y0],[x1,y0],[x1,y1],[x0,y1],[x0,y0]]]}
+        def context(place,geometry):
+            return {'type':'Feature','properties':{'place':place},'geometry':geometry}
+        town=box(0,0,10,10);village=box(20,0,30,10)
+        contexts=settlement_contexts([context('town',town),context('village',village),
+                                      context('village',{'type':'Point','coordinates':[40,0]})])
+        self.assertEqual(len(contexts),2)
+        self.assertEqual(contained_settlement(box(1,1,2,2),contexts),'urban_type')
+        self.assertEqual(contained_settlement(box(21,1,22,2),contexts),'rural')
+        self.assertIsNone(contained_settlement(box(9,1,11,2),contexts))
+        self.assertIsNone(contained_settlement(box(39,1,40,2),contexts))
+        ambiguous=settlement_contexts([context('town',town),context('village',box(2,2,8,8))])
+        self.assertIsNone(contained_settlement(box(3,3,4,4),ambiguous))
+        # A hole in a mapped settlement is not a classified area.
+        holed=box(0,0,10,10);holed['coordinates'].append([[3,3],[3,7],[7,7],[7,3],[3,3]])
+        self.assertIsNone(contained_settlement(box(4,4,5,5),settlement_contexts([context('town',holed)])))
+        built=quarter_tags({'building':'yes'},'building','yes',box(21,1,22,2),contexts)
+        self.assertEqual((built[QUARTER_CLASS],built[QUARTER_BASIS]),('rural','contained_place_polygon'))
     def test_russian_road_masks(self):
         ru={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
         masks=[ru[id]['style']['spatial_mask'] for id in ('minor-roads','secondary-roads','major-roads')]

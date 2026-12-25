@@ -44,6 +44,96 @@ def classify(layer,p):
         if tag(k):return k,tag(k)
     return 'other',''
 
+# A cartographic class, not an engineering assessment or a legal settlement
+# status. Only whitelisted source attributes can supply positive evidence.
+BUILT_UP=frozenset(('residential','commercial','retail','industrial','institutional','civic','education','religious'))
+MASONRY=frozenset(('brick','stone','concrete','reinforced_concrete','masonry','concrete_block'))
+COMBUSTIBLE=frozenset(('wood','timber','plywood','osb','chipboard','wooden','log','straw','straw_bale','thatch','reed','bamboo','plastic'))
+POSITIVE=frozenset(('yes','true','1'))
+QUARTER_CLASS='map:quarter_class'
+QUARTER_BASIS='map:quarter_basis'
+
+def normalized_tag(value):
+    return str(value or '').strip().casefold()
+
+def settlement_class(place):
+    place=normalized_tag(place)
+    if place in ('town','urban_type_settlement','urban-type_settlement','urban-type settlement'):
+        return 'urban_type'
+    if place in ('village','hamlet'):
+        return 'rural'
+    return None
+
+def quarter_classification(tags, inherited=None):
+    material=normalized_tag(tags.get('building:material'))
+    explicit=[normalized_tag(tags.get(k)) for k in ('building:fireproof','fireproof') if normalized_tag(tags.get(k))]
+    # A negative, nonstandard or contradictory source tag blocks the material
+    # proxy. Explicit positive tags inconsistent with known combustible
+    # materials also do not produce orange.
+    combustible=any(normalized_tag(v) in COMBUSTIBLE for v in material.split(';'))
+    if explicit and all(v in POSITIVE for v in explicit) and not combustible:
+        return 'noncombustible','explicit_fireproof_tag'
+    if not explicit and material in MASONRY:
+        return 'noncombustible','material_proxy:'+material
+    direct=settlement_class(tags.get('place'))
+    if direct:
+        return direct,'direct_place:'+normalized_tag(tags.get('place'))
+    # A direct but unrecognized place tag (e.g. city) cannot be overridden
+    # by a smaller/overlapping polygon. No proximity-based inheritance.
+    if inherited in ('urban_type','rural') and not normalized_tag(tags.get('place')):
+        return inherited,'contained_place_polygon'
+    return 'unknown','unclassified'
+
+def settlement_contexts(features):
+    """Only explicit area boundaries with a supported place tag; never place nodes."""
+    candidates=[]
+    for f in features:
+        tags=thematic(f.get('properties') or {})
+        category=settlement_class(tags.get('place'))
+        if not category:continue
+        kind,_=classify('multipolygons',tags)
+        geometry=f.get('geometry')
+        if kind in ('place','boundary','landuse') and geometry and geometry.get('type') in ('Polygon','MultiPolygon'):
+            candidates.append((category,geometry))
+            if len(candidates)>64:
+                print('Settlement polygons exceed 64-context limit; use direct tags only',file=sys.stderr)
+                return []
+    if not candidates:return []
+    try:
+        from osgeo import ogr
+    except ImportError:
+        print('GDAL Python bindings unavailable; use direct settlement tags only',file=sys.stderr)
+        return []
+    results=[]
+    for category,geometry in candidates:
+        shape=ogr.CreateGeometryFromJson(json.dumps(geometry))
+        if shape and not shape.IsEmpty() and shape.IsValid():
+            b=shape.GetEnvelope()
+            # Do not infer across an antimeridian-spanning geometry.
+            if b[1]-b[0]<180:
+                results.append((category,shape,b))
+    return results
+
+def contained_settlement(geometry,contexts):
+    if not contexts or geometry.get('type') not in ('Polygon','MultiPolygon'):return None
+    from osgeo import ogr
+    shape=ogr.CreateGeometryFromJson(json.dumps(geometry))
+    if not shape or shape.IsEmpty() or not shape.IsValid():return None
+    x0,x1,y0,y1=shape.GetEnvelope()
+    found={category for category,area,b in contexts if b[0]<=x0<=x1<=b[1] and b[2]<=y0<=y1<=b[3] and area.Contains(shape)}
+    # Different explicitly overlapping place categories are ambiguous.
+    return next(iter(found)) if len(found)==1 else None
+
+def quarter_tags(tags,kind,category,geometry,contexts=()):
+    if kind!='building' and not (kind=='landuse' and category in BUILT_UP):
+        return tags
+    result=dict(tags)
+    cls,basis=quarter_classification(tags)
+    if cls=='unknown' and not normalized_tag(tags.get('place')):
+        cls,basis=quarter_classification(tags,contained_settlement(geometry,contexts))
+    result[QUARTER_CLASS]=cls;result[QUARTER_BASIS]=basis
+    return result
+
 def priority(kind,category,name,tags):
     if kind=='place' and category in ('city','town'):return 100
     if kind=='amenity' and category in ('hospital','clinic'):return 98
@@ -66,7 +156,12 @@ def extract(source,out):
         raw=out/(layer+'.geojson')
         subprocess.run(['ogr2ogr','-f','GeoJSON',str(raw),str(source),layer,'-lco','RFC7946=YES'],check=True)
         data=json.loads(raw.read_text());features=data['features'];assert 0<len(features)<=100_000,'unexpected OSM layer size'
+        contexts=settlement_contexts(features) if layer=='multipolygons' else []
+        if len(contexts)*len(features)>250_000:
+            print('Settlement containment budget exceeded; use direct tags only',file=sys.stderr)
+            contexts=[]
         ids=set()
+        quarter_counts={}
         with (out/(target+'.csv')).open('w',newline='',encoding='utf-8') as file:
             writer=csv.writer(file)
             for f in features:
@@ -77,7 +172,14 @@ def extract(source,out):
                 else:identifier=('r'+str(p['osm_id'])) if p.get('osm_id') else ('w'+str(p['osm_way_id']))
                 assert identifier not in ids,identifier;ids.add(identifier)
                 tags=thematic(p);kind,category=classify(layer,tags)
+                if layer=='multipolygons':
+                    tags=quarter_tags(tags,kind,category,g,contexts)
+                    if QUARTER_CLASS in tags:
+                        key=(kind,tags[QUARTER_CLASS],tags[QUARTER_BASIS])
+                        quarter_counts[key]=quarter_counts.get(key,0)+1
                 name=tags.get('name') or tags.get('name:ru') or tags.get('name:en') or (tags.get('ref','') if kind in ('road','rail') else '')
                 writer.writerow([identifier,name,kind,category,json.dumps(g,separators=(',',':')),json.dumps(tags,ensure_ascii=False,separators=(',',':')),priority(kind,category,name,tags)])
         print(f'{target}: {len(ids)} actual OSM geometries')
+        for (kind,cls,basis),count in sorted(quarter_counts.items()):
+            print(f'  quarter evidence {kind}: {cls} / {basis}: {count}')
 if __name__=='__main__':extract(sys.argv[1],sys.argv[2])

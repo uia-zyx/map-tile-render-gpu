@@ -47,7 +47,7 @@ export function buildingAggregationState(style:Style,zoom:number,layer:Pick<Laye
  if(!layerAtZoom(layer,zoom))return 'layer-zoom';
  if(!style.generalize)return 'generalize-off';
  if(style.fill[3]<=0)return 'transparent-fill';
- if(style.pattern||style.hatch||style.casing||style.dash||style.feature_fill||style.spatial_mask)return 'complex-style';
+ if(style.pattern||style.hatch||style.casing||style.dash||style.spatial_mask||(style.feature_fill&&(!a.separate_feature_fill||Object.keys(style.feature_fill.categories).length>8)))return 'complex-style';
  if(zoom<a.min_zoom||zoom>a.max_zoom)return 'rule-zoom';
  if(a.min_scale_denominator!=null&&nominalScale(zoom,a.reference_latitude)<a.min_scale_denominator)return 'denominator';
  return 'eligible';
@@ -122,7 +122,7 @@ export function normalizeStyle(raw:unknown):Style|null{
  else if(o.building_aggregation&&typeof o.building_aggregation==='object'&&!Array.isArray(o.building_aggregation)){
   const a={...defaultBuildingAggregation,...o.building_aggregation} as BuildingAggregation;
   const bounded=(n:number,min:number,max:number)=>Number.isFinite(n)&&n>=min&&n<=max;
-  if(Object.keys(o.building_aggregation).every(k=>k in defaultBuildingAggregation||k==='min_scale_denominator')&&Number.isInteger(a.min_zoom)&&Number.isInteger(a.max_zoom)&&bounded(a.min_zoom,0,22)&&bounded(a.max_zoom,a.min_zoom,22)&&[.5,1,2].includes(a.cell_px)&&bounded(a.gap_px,0,4)&&bounded(a.max_footprint_px,2,16)&&bounded(a.barrier_width_px,0,8)&&bounded(a.reference_latitude,-85,85)&&(a.min_scale_denominator===undefined||a.min_scale_denominator===null||bounded(a.min_scale_denominator,100,500000000)))value.building_aggregation=a;
+  if(Object.keys(o.building_aggregation).every(k=>k in defaultBuildingAggregation||k==='min_scale_denominator'||k==='separate_feature_fill')&&(a.separate_feature_fill===undefined||typeof a.separate_feature_fill==='boolean')&&Number.isInteger(a.min_zoom)&&Number.isInteger(a.max_zoom)&&bounded(a.min_zoom,0,22)&&bounded(a.max_zoom,a.min_zoom,22)&&[.5,1,2].includes(a.cell_px)&&bounded(a.gap_px,0,4)&&bounded(a.max_footprint_px,2,16)&&bounded(a.barrier_width_px,0,8)&&bounded(a.reference_latitude,-85,85)&&(a.min_scale_denominator===undefined||a.min_scale_denominator===null||bounded(a.min_scale_denominator,100,500000000)))value.building_aggregation=a;
  }
  if(o.point_declutter===null)value.point_declutter=null;
  else if(o.point_declutter&&typeof o.point_declutter==='object'&&!Array.isArray(o.point_declutter)){

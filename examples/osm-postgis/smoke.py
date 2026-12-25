@@ -31,8 +31,14 @@ print('All four automatically provisioned editable styles share the Monaco catal
 # and explicitly request off-zoom layers to exercise the server visibility gate.
 ru='/api/projects/example-russian-topo'
 russian={l['id']:l for l in json.loads(request(ru+'/layers'))}
-for id in ('relief','hillshade','landuse','green','forest','natural-areas'):
+for id in ('relief','hillshade','green','forest','natural-areas'):
  assert russian[id]['max_zoom']==9,id
+assert russian['landuse']['max_zoom']==14 and russian['landuse']['style']['feature_zoom']['default_range']==[15,22]
+assert russian['landuse']['style']['feature_zoom']['categories']['farmland']==[8,9]
+for id in ('landuse','buildings'):
+ assert russian[id]['style']['feature_fill']['field']=='tags.map:quarter_class'
+assert russian['buildings']['style']['building_aggregation']['separate_feature_fill'] is True
+assert layers['buildings']['style'].get('feature_fill') is None
 for id in ('paper-background','hillshade-light'):
  assert russian[id]['min_zoom']==10 and russian[id]['max_zoom']==22 and russian[id]['visible']
 assert abs(russian['hillshade']['opacity']-.67)<1e-6 and abs(russian['hillshade-light']['opacity']-.2)<1e-6
@@ -48,7 +54,7 @@ def base_image(z,x,y):
  return Image.open(io.BytesIO(request(f'{ru}/composite/{z}/{x}/{y}.png?'+terrain_q))).convert('RGBA')
 out=os.getenv('MAP_SOVIET_ZOOM_EVIDENCE')
 if out: Path(out).mkdir(parents=True,exist_ok=True)
-for zz in (8,9,10,16,22):
+for zz in (8,9,10,12,16,22):
  xx,yy=coordinate(zz)
  img=base_image(zz,xx,yy)
  assert img.size==(256,256)
@@ -79,6 +85,20 @@ xx,yy=coordinate(10);url=base+f'{ru}/composite/10/{xx}/{yy}.png?'+terrain_q
 with urllib.request.urlopen(url,timeout=120) as a, urllib.request.urlopen(url,timeout=120) as b:
  assert b.headers.get('X-Map-Cache')=='HIT' and a.read()==b.read()
 print('Russian preset: colored real DSM z8/9, opaque white + achromatic light relief z10/16/22, all Mercator edges and warm cache PASS')
+# Actual Monaco geometry on the detailed building layer. The source may have
+# only unknown categories: do not require or fabricate absent class colors.
+xx,yy=coordinate(18);actual=layer_tile('buildings',18,xx,yy)
+assert actual.getchannel('A').getbbox()
+palette=russian['buildings']['style']['feature_fill']['categories']
+present={name:0 for name in palette}
+for pixel in actual.getdata():
+ if pixel[3]==255:
+  for name,color in palette.items():
+   if all(abs(pixel[k]-round(color[k]*255))<=1 for k in range(3)):present[name]+=1
+assert sum(present.values())>0,present
+print('Actual Monaco detailed quarter-class fill pixels (one z18 tile, not region counts):',present)
+if out:actual.save(Path(out)/'actual-monaco-building-classes-z18.png')
+
 
 z=15;n=2**z;lon,lat=7.4245,43.7384
 x=int((lon+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)

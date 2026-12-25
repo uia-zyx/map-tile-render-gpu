@@ -27,7 +27,7 @@ def keys(obj,allowed,required=()):
 
 def validate_style(s):
     basic={'fill','stroke','point','width','radius','generalize'}
-    check(keys(s,basic|{'label','dash','casing','symbol','hatch','pattern','civil_symbols','civil_symbols_monochrome','civil_symbols_fallback','feature_zoom','road_attributes','line_options','road_options','point_outline','feature_fill','spatial_mask'},basic),'invalid style keys')
+    check(keys(s,basic|{'label','dash','casing','symbol','hatch','pattern','civil_symbols','civil_symbols_monochrome','civil_symbols_fallback','feature_zoom','road_attributes','line_options','road_options','point_outline','feature_fill','spatial_mask','building_aggregation'},basic),'invalid style keys')
     check(all(rgba(s[k]) for k in ('fill','stroke','point')),'invalid RGBA')
     check(number(s['width'],0,64) and number(s['radius'],0,64) and type(s['generalize']) is bool,'invalid size/generalize')
     for k in ('civil_symbols','civil_symbols_monochrome','civil_symbols_fallback','road_attributes'):
@@ -49,6 +49,15 @@ def validate_style(s):
             f=source.get('filter')
             if f is not None:check(keys(f,('field','op','values'),('field','values')) and text(f['field']) and f.get('op','in') in ('in','not_in') and isinstance(f['values'],list) and 1<=len(f['values'])<=64 and all(text(v) for v in f['values']),'invalid mask filter')
         check(any(src.get('operation','include')=='include' for src in m['sources']),'mask needs included source')
+    if 'building_aggregation' in s:
+        a=s['building_aggregation'];required={'min_zoom','max_zoom','cell_px','gap_px','max_footprint_px','barrier_width_px','reference_latitude'}
+        check(keys(a,required|{'min_scale_denominator','separate_feature_fill'},required)
+              and type(a['min_zoom']) is int and type(a['max_zoom']) is int and 0<=a['min_zoom']<=a['max_zoom']<=22
+              and a['cell_px'] in (.5,1,2) and type(a['cell_px']) in (int,float) and number(a['gap_px'],0,4)
+              and number(a['max_footprint_px'],2,16) and number(a['barrier_width_px'],0,8)
+              and number(a['reference_latitude'],-85,85)
+              and (a.get('min_scale_denominator') is None or number(a['min_scale_denominator'],100,500_000_000))
+              and type(a.get('separate_feature_fill',False)) is bool,'invalid building aggregation')
     if 'feature_fill' in s:
         check('pattern' not in s,'categorical fill and pattern are mutually exclusive')
         f=s['feature_fill'];key=lambda k:isinstance(k,str) and 0<len(k.encode('utf-8'))<=128 and all(ord(c)>=32 and not 127<=ord(c)<=159 for c in k)

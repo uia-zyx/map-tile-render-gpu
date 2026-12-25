@@ -449,14 +449,15 @@ impl Style {
     fn outline_extent(&self) -> f64 {
         self.point_outline.as_ref().map_or(0., PointOutline::extent)
     }
+    fn item_fill_category<'a>(&self, item: &'a Item) -> Option<&'a str> {
+        let rule = self.feature_fill.as_ref()?;
+        let key = feature_property(&item.properties, &rule.field)?.as_str()?;
+        rule.categories.contains_key(key).then_some(key)
+    }
     fn item_fill(&self, item: &Item) -> [f32; 4] {
         self.feature_fill
             .as_ref()
-            .and_then(|f| {
-                feature_property(&item.properties, &f.field)
-                    .and_then(|v| v.as_str())
-                    .and_then(|v| f.categories.get(v))
-            })
+            .and_then(|f| self.item_fill_category(item).and_then(|v| f.categories.get(v)))
             .copied()
             .unwrap_or(self.fill)
     }
@@ -560,7 +561,9 @@ impl Style {
     fn aggregate(&self, z: u8) -> Option<&BuildingAggregation> {
         self.building_aggregation.as_ref().filter(|r| {
             self.generalize
-                && self.feature_fill.is_none()
+                && self.feature_fill.as_ref().is_none_or(|f| {
+                    r.separate_feature_fill && f.categories.len() <= 8
+                })
                 && self.spatial_mask.is_none()
                 && self.pattern.is_none()
                 && self.fill[3] > 0.
@@ -1106,10 +1109,49 @@ impl Scene {
                 && i.visible_at(style, tile.z)
         };
         let nearby = (rules.gap_px + 2. * rules.cell_px) * m;
+        let categorical = style.feature_fill.is_some() && rules.separate_feature_fill;
         let mut grouped = std::collections::HashSet::new();
-        let mut grid: Option<BuildingGrid> = None;
+        let mut grids = BTreeMap::<Option<&str>, (BuildingGrid, [f32; 4])>::new();
         let mut checks = 0usize;
+        // When the user explicitly opts in, any visible competing class in
+        // the morphological neighborhood prevents a synthetic closure. This
+        // is deliberately conservative; mixed-source footprints stay exact.
+        let mut safe = std::collections::HashSet::new();
+        if categorical {
+            for item in items.iter().copied().filter(|i| eligible(i)) {
+                if style.item_fill(item)[3] <= 0. {
+                    continue;
+                }
+                let class = style.item_fill_category(item);
+                let lo = item.bounds.lower();
+                let hi = item.bounds.upper();
+                let envelope = AABB::from_corners(
+                    [lo[0] - nearby, lo[1] - nearby],
+                    [hi[0] + nearby, hi[1] + nearby],
+                );
+                let mut competing = false;
+                for i in self.tree.locate_in_envelope_intersecting(&envelope) {
+                    checks += 1;
+                    if checks > 2_000_000 {
+                        bail!("building aggregation neighbor budget exceeded");
+                    }
+                    if i.order != item.order && i.building && i.visible_at(style, tile.z)
+                        && style.item_fill_category(i) != class
+                    {
+                        competing = true;
+                        break;
+                    }
+                }
+                if !competing {
+                    safe.insert(item.order);
+                }
+            }
+        }
         for item in items.iter().copied().filter(|i| eligible(i)) {
+            if categorical && !safe.contains(&item.order) {
+                continue;
+            }
+            let class = style.item_fill_category(item);
             let lo = item.bounds.lower();
             let hi = item.bounds.upper();
             let envelope = AABB::from_corners(
@@ -1122,7 +1164,9 @@ impl Scene {
                 if checks > 2_000_000 {
                     bail!("building aggregation neighbor budget exceeded");
                 }
-                if i.order != item.order && eligible(i) {
+                if i.order != item.order && eligible(i)
+                    && (!categorical || (safe.contains(&i.order) && style.item_fill_category(i) == class))
+                {
                     has_neighbor = true;
                     break;
                 }
@@ -1133,7 +1177,9 @@ impl Scene {
             let Shape::Polygon { tri, .. } = &item.shape else {
                 continue;
             };
-            let grid = grid.get_or_insert_with(|| BuildingGrid::new(rules, style.width));
+            let (grid, _) = grids.entry(class).or_insert_with(|| {
+                (BuildingGrid::new(rules, style.width), style.item_fill(item))
+            });
             for t in tri.chunks_exact(3) {
                 grid.triangle(
                     [tile.pixel(t[0]), tile.pixel(t[1]), tile.pixel(t[2])],
@@ -1142,60 +1188,59 @@ impl Scene {
             }
             grouped.insert(item.order);
         }
-        let Some(mut grid) = grid else {
-            return Ok(grouped);
-        };
-        if rules.barrier_width_px > 0. {
-            for i in items {
-                let kind = i.properties.get("kind").and_then(|v| v.as_str());
-                let barrier = matches!(kind, Some("road" | "water" | "waterway"))
-                    || ["highway", "waterway", "water"].iter().any(|k| {
-                        i.properties
-                            .get(*k)
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.is_empty() && s != "no")
-                    })
-                    || i.properties.get("natural").and_then(|v| v.as_str()) == Some("water");
-                if !barrier {
-                    continue;
-                }
-                match &i.shape {
-                    Shape::Line(points) => {
-                        for seg in points.windows(2) {
-                            grid.line_barrier(
-                                tile.pixel(seg[0]),
-                                tile.pixel(seg[1]),
-                                rules.barrier_width_px,
-                            )?;
-                        }
+        for (_, (mut grid, fill)) in grids {
+            if rules.barrier_width_px > 0. {
+                for i in items {
+                    let kind = i.properties.get("kind").and_then(|v| v.as_str());
+                    let barrier = matches!(kind, Some("road" | "water" | "waterway"))
+                        || ["highway", "waterway", "water"].iter().any(|k| {
+                            i.properties
+                                .get(*k)
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty() && s != "no")
+                        })
+                        || i.properties.get("natural").and_then(|v| v.as_str()) == Some("water");
+                    if !barrier {
+                        continue;
                     }
-                    Shape::Polygon { tri, .. } => {
-                        for t in tri.chunks_exact(3) {
-                            grid.triangle(
-                                [tile.pixel(t[0]), tile.pixel(t[1]), tile.pixel(t[2])],
-                                true,
-                            )?;
+                    match &i.shape {
+                        Shape::Line(points) => {
+                            for seg in points.windows(2) {
+                                grid.line_barrier(
+                                    tile.pixel(seg[0]),
+                                    tile.pixel(seg[1]),
+                                    rules.barrier_width_px,
+                                )?;
+                            }
                         }
+                        Shape::Polygon { tri, .. } => {
+                            for t in tri.chunks_exact(3) {
+                                grid.triangle(
+                                    [tile.pixel(t[0]), tile.pixel(t[1]), tile.pixel(t[2])],
+                                    true,
+                                )?;
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-        }
-        let (fills, edges) = grid.contours();
-        for [a, b, c, d] in fills {
-            triangle(mesh, [a, b], [c, b], [a, d], style.fill);
-            triangle(mesh, [c, b], [c, d], [a, d], style.fill);
-            if mesh.len() > MAX_VERTICES {
-                bail!("building aggregate fill exceeds vertex budget");
-            }
-        }
-        if style.width > 0. && style.stroke[3] > 0. {
-            let bounds = tile.bounds();
-            let world = |p: [f64; 2]| [bounds[0] + p[0] * m, bounds[3] - p[1] * m];
-            for [a, b] in edges {
-                line(mesh, &[world(a), world(b)], tile, style);
+            let (fills, edges) = grid.contours();
+            for [a, b, c, d] in fills {
+                triangle(mesh, [a, b], [c, b], [a, d], fill);
+                triangle(mesh, [c, b], [c, d], [a, d], fill);
                 if mesh.len() > MAX_VERTICES {
-                    bail!("building aggregate outline exceeds vertex budget");
+                    bail!("building aggregate fill exceeds vertex budget");
+                }
+            }
+            if style.width > 0. && style.stroke[3] > 0. {
+                let bounds = tile.bounds();
+                let world = |p: [f64; 2]| [bounds[0] + p[0] * m, bounds[3] - p[1] * m];
+                for [a, b] in edges {
+                    line(mesh, &[world(a), world(b)], tile, style);
+                    if mesh.len() > MAX_VERTICES {
+                        bail!("building aggregate outline exceeds vertex budget");
+                    }
                 }
             }
         }
@@ -4014,6 +4059,60 @@ mod building_contour_integration {
                 .len(),
             3
         );
+    }
+    #[test]
+    fn categorical_contours_only_join_same_class_when_explicitly_enabled() {
+        let with_class = |x, y, class| {
+            let mut f = rect(x, y, 4., 4., "building");
+            f["properties"]["tags"] = serde_json::json!({"map:quarter_class": class});
+            f
+        };
+        let features = [
+            with_class(250.1, 270.1, "rural"),
+            with_class(256.1, 270.1, "rural"),
+            with_class(250.1, 290.1, "noncombustible"),
+            with_class(256.1, 290.1, "urban_type"),
+            with_class(280.1, 310.1, "unknown"),
+            with_class(286.1, 310.1, "unknown"),
+        ];
+        let scene = Scene::new(
+            serde_json::json!({"type":"FeatureCollection","features":features})
+                .to_string().parse().unwrap(),
+        ).unwrap();
+        let mut style = Style {
+            width: 0.,
+            fill: [0.5, 0.5, 0.5, 1.],
+            feature_fill: Some(FeatureFill {
+                field: "tags.map:quarter_class".into(),
+                categories: BTreeMap::from([
+                    ("rural".into(), [0., 1., 0., 1.]),
+                    ("noncombustible".into(), [1., 0., 0., 1.]),
+                    ("urban_type".into(), [1., 1., 0., 1.]),
+                    ("unknown".into(), [0.5, 0.5, 0.5, 1.]),
+                ]),
+            }),
+            building_aggregation: Some(BuildingAggregation {
+                separate_feature_fill: true,
+                ..BuildingAggregation::default()
+            }),
+            ..Style::default()
+        };
+        let left = Tile::new(1, 0, 1).unwrap();
+        let right = Tile::new(1, 1, 1).unwrap();
+        let l = crate::gpu::cpu(&scene.vertices(left, &style).unwrap());
+        let r = crate::gpu::cpu(&scene.vertices(right, &style).unwrap());
+        let sample = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            buf[(y * 256 + x) * 4..(y * 256 + x) * 4 + 4].try_into().unwrap()
+        };
+        assert_eq!(sample(&l, 255, 16), [0, 255, 0, 255]);
+        assert_eq!(sample(&r, 1, 16), [0, 255, 0, 255]);
+        assert_eq!(sample(&l, 255, 36)[3], 0);
+        assert_eq!(sample(&r, 1, 36), [255, 255, 0, 255]);
+        assert_eq!(sample(&r, 29, 56), sample(&r, 25, 56));
+        assert_eq!(sample(&r, 29, 56)[3], 255);
+        style.building_aggregation.as_mut().unwrap().separate_feature_fill = false;
+        let old = crate::gpu::cpu(&scene.vertices(left, &style).unwrap());
+        assert_eq!(sample(&old, 255, 16)[3], 0);
     }
     #[test]
     fn actual_monaco_buildings_optional_benchmark() {

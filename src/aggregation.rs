@@ -21,6 +21,10 @@ pub struct BuildingAggregation {
     /// Optional nominal OGC 0.28mm pixel scale denominator at fixed latitude.
     pub min_scale_denominator: Option<f64>,
     pub reference_latitude: f64,
+    /// Explicit opt-in: aggregate recognized FeatureFill classes separately.
+    /// Mixed neighborhoods retain their individual footprints.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub separate_feature_fill: bool,
 }
 impl Default for BuildingAggregation {
     fn default() -> Self {
@@ -33,6 +37,7 @@ impl Default for BuildingAggregation {
             barrier_width_px: 1.5,
             min_scale_denominator: None,
             reference_latitude: 0.,
+            separate_feature_fill: false,
         }
     }
 }

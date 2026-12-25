@@ -7,7 +7,7 @@ connection strings, new file paths, SQL or a new geometry catalog.
 
 | Preset | Design |
 |---|---|
-| `russian-topo.json` | Civilian Soviet-inspired map: near-black outlines, dark blue hydrography, turquoise water, brown elevation contours, orange primary roads/built fabric, muted yellow-green vegetation at z0–9; at z10–22, opaque white paper with gentle neutral DSM shading. |
+| `russian-topo.json` | Civilian Soviet-inspired map: near-black outlines, dark blue hydrography, turquoise water, brown elevation contours, orange primary roads/built fabric, muted vegetation at z0–9; at z10–22, opaque white paper with gentle DSM shading. Built-up quarters at z10–14 and individual buildings use evidence-based orange, yellow, green or neutral gray. |
 | `osm-overview.json` | Ordinary street-map-inspired style: restrained pastels, pink-grey buildings, white minor streets, warm high-class road fills, muted blue water; contours/height labels/hillshade hidden. |
 | `usgs-civil.json` | USGS-inspired civil topography: green vegetation, blue hydrography, brown relief, strong dark local roads and red major roads, charcoal point marks. |
 | `european-topo.json` | European hiking/topo inspired by IGN and Swiss mapping: stronger shaded relief, orange-brown contours, green woodland, neutral building fills, clear warm road hierarchy. |
@@ -52,8 +52,8 @@ selector; the server normalizes assets into `MAP_PATTERNS_DIR` at startup.
 
 The Russian preset alone activates `paper-background` and `hillshade-light`,
 which use the existing vector fill and DSM overlay render paths. At z0–9
-color relief and landcover are enabled; at z10–22 the white world rectangle
-and 20% hillshade replace the color base. The other three presets retain their
+color relief and natural landcover are enabled; at z10–22 the white world rectangle
+and 20% hillshade replace the color base. At z10–14, only the configured built-up categories of the landuse layer remain as cartographic foreground; countryside landcover stays off. The other three presets retain their
 original 26 nodes. Existing saved projects are deliberately preserved: create
 a fresh Russian preset project in the project picker to use the new default.
 
@@ -78,6 +78,15 @@ separate major, secondary, local routes and walking paths without inventing
 surface or legal access data. OSM-like retains a faint hypsometric base,
 because the example does not have a complete polygon land/water background;
 no external standard OSM tiles or copied CartoCSS are used.
+
+Russian quarter colors use the derived, auditable `tags.map:quarter_class`
+attribute and its `tags.map:quarter_basis` evidence: orange explicit positive
+fireproof tags or a documented masonry/concrete proxy (not a certified rating),
+yellow actual town/urban-type settlement tags, green actual village/hamlet,
+neutral gray unknown. Only explicit settlement polygon containment can supply
+settlement context; no nearest point, city-name or nearby-material inference.
+Detailed buildings use the same palette and dark outlines. The explicit
+`separate_feature_fill` aggregation option retains mixed-class boundaries.
 
 ## Civilian SVG asset library
 

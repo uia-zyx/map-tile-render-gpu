@@ -117,6 +117,8 @@ describe('cartographic client invariants',()=>{
   expect(normalizeStyle({...style,building_aggregation:{cell_px:1.5}})?.building_aggregation).toBeUndefined();
   expect(normalizeStyle({...style,building_aggregation:{reference_latitude:90}})?.building_aggregation).toBeUndefined();
   expect(mergeBasicStyle(base,normalizeStyle(style)!).building_aggregation).toEqual(base.building_aggregation);
+  expect(normalizeStyle({...style,building_aggregation:{separate_feature_fill:true}})?.building_aggregation?.separate_feature_fill).toBe(true);
+  expect(normalizeStyle({...style,building_aggregation:{separate_feature_fill:'yes'}})?.building_aggregation).toBeUndefined();
  });
  it('normalizes and preserves priority and collision spacing',()=>{
   const base=normalizeStyle({...style,point_declutter:{priority_field:'importance',buffer_px:12}})!;
@@ -148,6 +150,9 @@ describe('cartographic client invariants',()=>{
   expect(buildingAggregationState({...base,fill:[0,0,0,0]},12,layer)).toBe('transparent-fill');
   expect(buildingAggregationState({...base,dash:[2,2]},12,layer)).toBe('complex-style');
   expect(buildingAggregationState({...base,building_aggregation:null},12,layer)).toBe('none');
+  const categorical={...base,feature_fill:{field:'tags.map:quarter_class',categories:{rural:[0,1,0,1] as [number,number,number,number]}}};
+  expect(buildingAggregationState(categorical,12,layer)).toBe('complex-style');
+  expect(buildingAggregationState({...categorical,building_aggregation:{...base.building_aggregation!,separate_feature_fill:true}},12,layer)).toBe('eligible');
   expect(buildingAggregationState({...base,generalization:{...defaultGeneralization,max_zoom:0,aggregate_buildings:false}},12,layer)).toBe('eligible');
   for(const cell_px of [.5,1,2])for(let i=0;i<=8;i++){const gap_px=i*.5;const effective=buildingClosingGap({cell_px,gap_px});expect(effective).toBeLessThanOrEqual(gap_px);expect(gap_px-effective).toBeLessThan(2*cell_px);expect(Number.isInteger(effective/(2*cell_px))).toBe(true)}
   expect(buildingClosingGap({cell_px:1,gap_px:1})).toBe(0);

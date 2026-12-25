@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Actual native PNG palette/aggregation fixture. Synthetic data, not Monaco evidence."""
+import io,json,math,os,pathlib,socket,subprocess,sys,tempfile,time,urllib.parse,urllib.request
+from PIL import Image
+repo=pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(repo/'examples/osm-postgis'))
+from prepare_osm import quarter_tags
+from materialize_preset import flattened,load
+binary=pathlib.Path(sys.argv[1]).resolve()
+nodes={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
+style=nodes['buildings']['style']
+land_style=nodes['landuse']['style']
+z=12;n=2**z;origin=20037508.342789244
+x=int((7.4245+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(43.7384)))/math.pi)/2*n)
+meters=2*origin/n/256
+west=-origin+x*256*meters;north=origin-y*256*meters
+def point(px,py):
+    mx=west+px*meters;my=north-py*meters
+    return [mx/origin*180,math.degrees(math.atan(math.sinh(my*math.pi/origin)))]
+def rect(px,py,w,h,tags,kind='building',cat='yes'):
+    geom={'type':'Polygon','coordinates':[[point(px,py),point(px+w,py),point(px+w,py+h),point(px,py+h),point(px,py)]]}
+    return {'type':'Feature','properties':{'kind':kind,'category':cat,'tags':quarter_tags(tags,kind,cat,geom)},'geometry':geom}
+def write(path,features):
+    path.write_text(json.dumps({'type':'FeatureCollection','features':features}),encoding='utf-8')
+classes=[('noncombustible',{'building:fireproof':'yes'}),('urban_type',{'place':'town'}),
+         ('rural',{'place':'village'}),('unknown',{'fireproof':'yes','building:fireproof':'no','building:material':'stone'})]
+features=[]
+for i,(category,tags) in enumerate(classes):
+    py=20+i*25
+    for px in (20.1,26.1):
+        f=rect(px,py+.1,4,4,tags);assert f['properties']['tags']['map:quarter_class']==category
+        features.append(f)
+# Different classes with the identical gap must never become one colored group.
+features.extend((rect(80.1,20.1,4,4,classes[0][1]),rect(86.1,20.1,4,4,classes[1][1]),
+                 rect(92.1,20.1,4,4,classes[1][1])))
+# Same-class closure spanning a native tile seam, and a competing class seam.
+features.extend((rect(250.1,150.1,4,4,classes[2][1]),rect(256.1,150.1,4,4,classes[2][1]),
+                 rect(250.1,180.1,4,4,classes[0][1]),rect(256.1,180.1,4,4,classes[1][1])))
+quarters=[rect(120+i*25,40,18,18,tags,'landuse','residential') for i,(_,tags) in enumerate(classes)]
+quarters.append(rect(120,80,18,18,{},'landuse','farmland'))
+def layer(id,path,s,min_zoom,max_zoom):
+    return {'id':id,'kind':'geojson','title':id,'path':path,'style':s,'min_zoom':min_zoom,'max_zoom':max_zoom}
+def png(base,id,zz,xx,yy,override=None):
+    query={'renderer':'cpu'}
+    if override is not None:query['style']=json.dumps(override,separators=(',',':'))
+    with urllib.request.urlopen(f'{base}/tiles/{id}/{zz}/{xx}/{yy}.png?'+urllib.parse.urlencode(query),timeout=90) as r:
+        return Image.open(io.BytesIO(r.read())).convert('RGBA')
+def expected(c):
+    return tuple(round(v*255) for v in c)
+def same_color(px,color):
+    assert max(abs(a-b) for a,b in zip(px,expected(color)))<=1,(px,color)
+with tempfile.TemporaryDirectory() as d:
+    root=pathlib.Path(d)
+    write(root/'buildings.geojson',features);write(root/'quarters.geojson',quarters)
+    (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[
+        layer('buildings','buildings.geojson',style,12,22),layer('landuse','quarters.geojson',land_style,5,14)]}))
+    with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+    base=f'http://127.0.0.1:{port}'
+    env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') and 'OPENAI' not in k}
+    env.update(MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_AI_ENABLE='0',MAP_CONFIG=str(root/'config.json'))
+    proc=subprocess.Popen([str(binary)],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    try:
+        for i in range(160):
+            if proc.poll() is not None:raise AssertionError('renderer exited')
+            try:
+                with urllib.request.urlopen(base+'/healthz',timeout=2) as r:assert json.load(r)['status']=='ok'
+                break
+            except OSError:time.sleep(.2)
+        else:raise AssertionError('startup timeout')
+        image=png(base,'buildings',z,x,y)
+        raw_style=json.loads(json.dumps(style));raw_style['building_aggregation']['separate_feature_fill']=False
+        raw=png(base,'buildings',z,x,y,raw_style)
+        for i,(category,_) in enumerate(classes):
+            py=22+i*25;color=style['feature_fill']['categories'][category]
+            same_color(raw.getpixel((22,py)),color)
+            # Same-class cells fill the two-pixel gap, but opt-out leaves it empty.
+            same_color(image.getpixel((25,py)),color)
+            assert raw.getpixel((25,py))[3]==0
+        # The mixed neighbor is a barrier: even nearby same-class footprints
+        # are not allowed to bridge the differently classified building.
+        assert image.getpixel((85,22))[3]==0
+        same_color(image.getpixel((82,22)),style['feature_fill']['categories']['noncombustible'])
+        same_color(image.getpixel((88,22)),style['feature_fill']['categories']['urban_type'])
+        right=png(base,'buildings',z,x+1,y)
+        same_color(image.getpixel((255,152)),style['feature_fill']['categories']['rural'])
+        same_color(right.getpixel((0,152)),style['feature_fill']['categories']['rural'])
+        assert image.getpixel((255,182))[3]==0
+        same_color(right.getpixel((1,182)),style['feature_fill']['categories']['urban_type'])
+        # z13 is below the fixed 1:95k denominator threshold: exact gap remains.
+        detailed=png(base,'buildings',z+1,x*2,y*2)
+        assert detailed.getpixel((50,44))[3]==0
+        area=png(base,'landuse',z,x,y)
+        for i,(category,_) in enumerate(classes):
+            same_color(area.getpixel((129+i*25,49)),land_style['feature_fill']['categories'][category])
+        assert area.getpixel((129,89))[3]==0,'farmland remains off on the white-paper scales'
+        # An actual combined tile retains class colors alongside the separate polygon layer.
+        query=urllib.parse.urlencode(dict(layers='landuse,buildings',renderer='cpu',buffer=4,priorities='0,1'))
+        with urllib.request.urlopen(f'{base}/composite/{z}/{x}/{y}.png?'+query,timeout=90) as r:
+            combined=Image.open(io.BytesIO(r.read())).convert('RGBA')
+        for point,reference in (((25,22),image),((129,49),area)):
+            assert max(abs(a-b) for a,b in zip(combined.getpixel(point),reference.getpixel(point)))<=1
+        if out:=os.getenv('MAP_QUARTER_EVIDENCE'):
+            p=pathlib.Path(out);p.mkdir(parents=True,exist_ok=True)
+            image.save(p/'synthetic-classes-z12.png');raw.save(p/'synthetic-classes-unaggregated-z12.png')
+            area.save(p/'synthetic-quarters-z12.png');combined.save(p/'synthetic-combined-z12.png')
+        print('Actual native PNG synthetic quarter palette: 4 classes, opt-in same-class closure, mixed classes and seams preserved, scale threshold and farmland gate PASS')
+    finally:
+        proc.terminate()
+        try:proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:proc.kill();proc.wait()
