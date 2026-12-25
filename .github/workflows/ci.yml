@@ -86,6 +86,7 @@ jobs:
           cargo build --locked --features ai-provider
           /usr/bin/python3 tests/postgis_zoom_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_ai_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/style_expressions_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/workspace_browser_fixture.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/feature_info_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/project_dem_http_smoke.py target/debug/map-tile-render-gpu

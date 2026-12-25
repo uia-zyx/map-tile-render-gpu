@@ -75,6 +75,14 @@ with tempfile.TemporaryDirectory() as work:
       if found:return found
    find(draft['nodes'],'park')['visible']=False;ok(base,other,'PUT',draft)
    assert call(base,info(other,'park'))[0]==400 and names(info(p,'park'))==['Map park']
+   # Expressions can create a visible symbol from transparent base paint,
+   # then hide that exact feature without leaking its properties in a hit.
+   places=find(draft['nodes'],'places');places['style']['point']=[0,0,0,0];places['style']['radius']=0
+   places['style']['expressions']={'point':{'op':'literal','value':[1,0,0,1]},'radius':{'op':'literal','value':10}}
+   ok(base,other,'PUT',draft);assert names(info(other,'places'))==['Visible café']
+   places['style']['expressions']['opacity']={'op':'match','input':{'kind':'field','field':'name'},'branches':[{'key':'Visible café','value':0}],'fallback':1}
+   ok(base,other,'PUT',draft);assert names(info(other,'places'))==[] and names(info(p,'places'))==['Visible café']
+   print('FEATURE INFO EXPRESSION PASS: dynamic visible symbol and opacity-hidden PostGIS feature excluded; project isolated')
    print('FEATURE INFO PASS: WMS 1.1.1/1.3.0, UTM/GK axes, pixel PNG, PostGIS inherited filter, GeoJSON hole/feature zoom, 24 paginated rows, hidden/secret exclusion and project isolation')
    out.mkdir(parents=True,exist_ok=True)
    subprocess.run(['node',str(repo/'tests/feature_info_browser_smoke.mjs'),base,str(out)],check=True,timeout=100)

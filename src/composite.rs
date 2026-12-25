@@ -594,6 +594,7 @@ async fn shared_tile_preview(
             base.point_declutter = None;
             base.point[3] = 0.;
             base.radius = 0.;
+            base.clear_point_expressions();
             if let Some(r) = &mut base.generalization {
                 r.point_cell_px = 0.;
             }

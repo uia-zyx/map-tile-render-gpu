@@ -1,3 +1,4 @@
+import {normalizeStyleExpressions,validExpressionStyle} from "./styleExpressionDomain";
 import {translate,getLanguage} from "./i18n";
 import {normalizeBlendMode} from "./blendDomain";
 import type {Bounds,ExportCaps,FontFace,Layer,Renderer,Rgba,Style,Template,TileRange,Generalization,FeatureZoom,PointDeclutter,BuildingAggregation,PointAssetStyle,LineOptions,RoadOptions,ScaleRange} from './types';
@@ -181,6 +182,8 @@ export function normalizeStyle(raw:unknown):Style|null{
  if(o.pattern===null)value.pattern=null;
  else if(o.pattern&&typeof o.pattern==='object'){const p=o.pattern as NonNullable<Style['pattern']>;if(typeof p.asset_id==='string'&&/^[0-9a-f]{64}$/.test(p.asset_id)&&Number.isFinite(p.size)&&p.size>=2&&p.size<=128&&Number.isFinite(p.gap)&&p.gap>=0&&p.gap<=128&&Number.isFinite(p.angle)&&p.angle>=0&&p.angle<=360&&Number.isFinite(p.opacity)&&p.opacity>=0&&p.opacity<=1)value.pattern={asset_id:p.asset_id,size:p.size,gap:p.gap,angle:p.angle,opacity:p.opacity};}
  if(value.pattern&&(value.feature_fill||value.spatial_mask))return null;
+ if(o.expressions===null)value.expressions=null;else if(o.expressions!==undefined){const expression=normalizeStyleExpressions(o.expressions);if(!expression)return null;value.expressions=expression;}
+ if(!validExpressionStyle(value))return null;
  return value;
 }
 export function normalizeLayers(raw:unknown,previous:Layer[]):Layer[]{
@@ -209,7 +212,7 @@ export function topoStyle(l:Layer):Style{
 /** AI/topographic presets change the basic six fields only. Keep explicit
  * advanced symbology valid when the basic line width changes. */
 export function mergeBasicStyle(old:Style,next:Style):Style {
- return {...old,...next,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,spatial_mask:old.spatial_mask,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
+ return {...old,...next,expressions:old.expressions,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,spatial_mask:old.spatial_mask,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
 }
 export function readTemplates(scope=''):Template[]{try{const raw=JSON.parse(localStorage.getItem(STYLE_KEY+(scope?':'+scope:''))||'[]');if(!Array.isArray(raw))return [];return raw.slice(0,100).flatMap(t=>{const style=normalizeStyle(t?.style);return style&&typeof t.name==='string'&&t.name.trim()?[{name:t.name.slice(0,80),style}]:[]});}catch{return [];}}
 export function saveTemplates(t:Template[],scope=""){try{localStorage.setItem(STYLE_KEY+(scope?":"+scope:""),JSON.stringify(t.slice(0,100)));return true;}catch{return false;}}

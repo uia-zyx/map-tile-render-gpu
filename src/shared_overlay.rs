@@ -4,7 +4,7 @@
 use crate::{
     blend::BlendMode,
     declutter::expanded,
-    geometry::{point_symbol, Scene, Style},
+    geometry::{point_symbol, point_symbol_resolved, ResolvedGeometry, Scene, Style},
     gpu::cpu_viewport,
     labels::{self, Candidate},
     marker::MarkerLayout,
@@ -22,6 +22,8 @@ const MAX_SHARED_CHECKS: usize = 2_000_000;
 
 pub(crate) struct SharedFeature {
     pub point: Option<[f64; 2]>,
+    /// Copy-only resolved feature paint; no source properties retained.
+    pub point_paint: Option<ResolvedGeometry>,
     pub civil_glyph: Option<&'static crate::civil_symbols::Glyph>,
     pub anchor: [f64; 2],
     pub key: u64,
@@ -61,7 +63,7 @@ impl CollectedFeatures {
         let marks = meta.point_parts > 0
             && (style.civil_symbols
                 || marker.map_or(
-                    style.radius > 0. && style.point[3] > 0.,
+                    style.may_draw_points(),
                     MarkerLayout::visible,
                 ));
         // Pure background layers need neither a features scan nor retention.
@@ -272,7 +274,11 @@ pub fn paint_collected(
                 } else if layer.marker.is_some() {
                     points.push(p);
                 } else {
-                    point_symbol(&mut mesh, tile.pixel(p), layer.style, tile.size());
+                    if let Some(paint)=&f.point_paint {
+                        point_symbol_resolved(&mut mesh,tile.pixel(p),layer.style,paint,tile.size());
+                    } else {
+                        point_symbol(&mut mesh, tile.pixel(p), layer.style,tile.size());
+                    }
                     if mesh.len() > 1_000_000 {
                         bail!("shared overlay point vertex budget exceeded");
                     }

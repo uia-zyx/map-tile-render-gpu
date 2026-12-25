@@ -353,3 +353,19 @@
 /* Read-only object inspection stays beside the map rather than covering it. */
 .object-inspector{position:absolute;z-index:25;top:12px;right:64px;width:min(320px,calc(100% - 76px));max-height:calc(100% - 82px);overflow:auto;background:var(--panel,#fff);color:var(--text,#182536);border:1px solid var(--border,#ccd4de);border-radius:14px;box-shadow:0 12px 35px #0f172a30;padding:12px;box-sizing:border-box;font-size:13px}
 .object-inspector header,.object-inspector nav,.object-pagination{display:flex;align-items:center;justify-content:space-between;gap:8px}.object-inspector header strong,.object-inspector nav button{display:flex;align-items:center;gap:6px}.object-inspector nav{margin:.5rem 0}.object-inspector nav button,.object-results button{flex:1;background:transparent;color:inherit;border:1px solid var(--border,#ccd4de);padding:8px;border-radius:8px;cursor:pointer}.object-inspector nav .active,.object-results .active,.object-table .active{background:#287bde20;border-color:#287bde}.object-results{display:grid;gap:4px;max-height:124px;overflow:auto}.object-details h3{margin:12px 0 6px}.object-details dl{margin:0}.object-details dl>div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:10px;padding:6px 0;border-bottom:1px solid var(--border,#ccd4de)}.object-details dt,.object-details dd{margin:0;overflow-wrap:anywhere}.object-details dt{opacity:.7}.object-table{max-height:180px;overflow:auto;border:1px solid var(--border,#ccd4de);border-radius:7px}.object-table table{border-collapse:collapse;min-width:100%;font-size:12px}.object-table td,.object-table th{border-bottom:1px solid var(--border,#ccd4de);max-width:180px;overflow-wrap:anywhere;padding:6px;text-align:left}.object-page-controls .field{margin:6px 0}.object-pagination{margin:5px 0}@media(max-width:720px){.object-inspector{top:auto;bottom:62px;right:8px;width:min(310px,calc(100% - 16px));max-height:44%}}
+/* Data-driven style rules and configured legend entries */
+.expression-editor .expression-rule,.expression-condition{min-width:0;border:1px solid var(--border, #d7dce2);border-radius:8px;padding:8px;margin:6px 0}
+.expression-row-head{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.expression-row-head strong{flex:1;min-width:0}
+.expression-row-head button{padding:5px}
+.expression-input,.expression-scalar,.expression-output{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;min-width:0}
+.expression-input>*,.expression-scalar>*,.expression-output>*{min-width:0}
+.expression-input input,.expression-input select,.expression-scalar input,.expression-scalar select,.expression-output input{max-width:100%;min-width:0}
+.expression-output output{font-size:11px}
+.legend-rule-layer,.legend-rules{width:100%;min-width:0}
+.legend-rules section{border-top:1px solid var(--border,#d7dce2);padding:5px 0;margin-top:5px}
+.legend-rules section>strong{font-size:11px;overflow-wrap:anywhere}
+.legend-rule-entry{display:flex;align-items:center;gap:8px;font-size:12px;padding:4px 0;overflow-wrap:anywhere}
+.legend-rule-color{flex:0 0 22px;height:15px;display:inline-block;border:1px solid #888;border-radius:3px}
+.legend-rule-number{min-width:45px;font-variant-numeric:tabular-nums;font-weight:600;flex-shrink:0}
+@media(max-width:480px){.expression-input,.expression-scalar,.expression-output{grid-template-columns:minmax(0,1fr)}}

@@ -1,0 +1,93 @@
+import type {Rgba,Style} from './types';
+/** The native renderer is authoritative. This typed model mirrors only its
+ * bounded, non-executable expression subset; it is not MapLibre JSON syntax. */
+export type ExpressionScalar=string|number|boolean|null;
+export type ExpressionInput={kind:'field';field:string}|{kind:'zoom'};
+export type ExpressionCompare='eq'|'ne'|'lt'|'lte'|'gt'|'gte'|'is_null'|'is_not_null';
+export type ExpressionCondition={input:ExpressionInput;op:ExpressionCompare;value?:ExpressionScalar};
+export type ExpressionValue=number|Rgba;
+export type StyleExpression<T extends ExpressionValue=ExpressionValue>=
+ |{op:'literal';value:T}
+ |{op:'case';branches:{mode:'all'|'any';conditions:ExpressionCondition[];value:T}[];fallback:T}
+ |{op:'match';input:ExpressionInput;branches:{key:ExpressionScalar;value:T}[];fallback:T}
+ |{op:'step'|'interpolate';input:ExpressionInput;stops:{at:number;value:T}[];fallback:T};
+export type StyleExpressions={fill?:StyleExpression<Rgba>;stroke?:StyleExpression<Rgba>;point?:StyleExpression<Rgba>;width?:StyleExpression<number>;radius?:StyleExpression<number>;opacity?:StyleExpression<number>};
+export type ExpressionProperty=keyof StyleExpressions;
+export const expressionProperties:ExpressionProperty[]=['fill','stroke','point','width','radius','opacity'];
+export const expressionLimit=16,conditionLimit=8,totalExpressionLimit=128;
+export const expressionPropertyLabels:Record<ExpressionProperty,string>={fill:'Заливка',stroke:'Контур',point:'Маркер',width:'Толщина, px',radius:'Радиус, px',opacity:'Непрозрачность объекта'};
+export const expressionOps:StyleExpression['op'][]=['literal','case','match','step','interpolate'];
+export const expressionOpLabels:Record<StyleExpression['op'],string>={literal:'Постоянное значение',case:'По условиям (case)',match:'По значениям (match)',step:'Ступенчатая шкала (step)',interpolate:'Плавная шкала (interpolate)'};
+const own=(o:object,k:string)=>Object.prototype.hasOwnProperty.call(o,k);
+const record=(o:unknown,keys:string[]):o is Record<string,unknown>=>!!o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).every(k=>keys.includes(k));
+const text=(v:unknown,empty=false):v is string=>typeof v==='string'&&(empty||v.trim().length>0)&&new TextEncoder().encode(v).length<=128&&!/[\u0000-\u001f\u007f-\u009f]/.test(v);
+const number=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&Math.abs(v)<=1e12;
+const color=(v:unknown):v is Rgba=>Array.isArray(v)&&v.length===4&&v.every(n=>number(n)&&n>=0&&n<=1);
+export const colorProperty=(p:ExpressionProperty):boolean=>p==='fill'||p==='stroke'||p==='point';
+export const expressionScalar=(v:unknown):v is ExpressionScalar=>v===null||typeof v==='boolean'||number(v)||text(v,true);
+export const expressionInput=(v:unknown):v is ExpressionInput=>record(v,['kind','field'])&&(v.kind==='zoom'&&!own(v,'field')||v.kind==='field'&&text(v.field)&&v.field.split('.').length<=4&&v.field.split('.').every(p=>p.trim().length>0&&new TextEncoder().encode(p).length<=64&&/^[\p{L}\p{N}_: -]+$/u.test(p)));
+const compares:ExpressionCompare[]=['eq','ne','lt','lte','gt','gte','is_null','is_not_null'];
+export function expressionCondition(v:unknown):v is ExpressionCondition{
+ if(!record(v,['input','op','value'])||!expressionInput(v.input)||!compares.includes(v.op as ExpressionCompare))return false;
+ if(v.op==='is_null'||v.op==='is_not_null')return !own(v,'value');
+ if(['lt','lte','gt','gte'].includes(v.op as string))return number(v.value)||(typeof v.value==='string'&&numeric(v.value)!==undefined&&Math.abs(numeric(v.value)!)<=1e12);
+ return own(v,'value')&&expressionScalar(v.value);
+}
+export function normalizeStyleExpressions(v:unknown):StyleExpressions|null{
+ if(!record(v,expressionProperties)||Object.keys(v).length===0)return null;
+ const output:Partial<Record<ExpressionProperty,StyleExpression>>={};let total=0;
+ for(const p of expressionProperties){
+  if(!own(v,p))continue;
+  const e=v[p],valid=(value:unknown):value is ExpressionValue=>colorProperty(p)?color(value):number(value)&&value>=0&&value<=(p==='opacity'?1:64);
+  if(!record(e,['op','value','input','branches','stops','fallback']))return null;
+  if(e.op==='literal'){
+   if(!record(e,['op','value'])||!valid(e.value))return null;
+  }else if(e.op==='case'){
+   if(!record(e,['op','branches','fallback'])||!valid(e.fallback)||!Array.isArray(e.branches)||e.branches.length<1||e.branches.length>expressionLimit||!e.branches.every(b=>record(b,['mode','conditions','value'])&&['all','any'].includes(b.mode as string)&&Array.isArray(b.conditions)&&b.conditions.length>=1&&b.conditions.length<=conditionLimit&&b.conditions.every(expressionCondition)&&valid(b.value)))return null;
+  }else if(e.op==='match'){
+   if(!record(e,['op','input','branches','fallback'])||!expressionInput(e.input)||!valid(e.fallback)||!Array.isArray(e.branches)||e.branches.length<1||e.branches.length>expressionLimit||!e.branches.every(b=>record(b,['key','value'])&&expressionScalar(b.key)&&valid(b.value))||new Set(e.branches.map(b=>JSON.stringify(b.key))).size!==e.branches.length)return null;
+  }else if(e.op==='step'||e.op==='interpolate'){
+   if(!record(e,['op','input','stops','fallback'])||!expressionInput(e.input)||!valid(e.fallback)||!Array.isArray(e.stops)||e.stops.length<(e.op==='interpolate'?2:1)||e.stops.length>expressionLimit||!e.stops.every((stop,i,all)=>record(stop,['at','value'])&&number(stop.at)&&valid(stop.value)&&(i===0||stop.at>all[i-1].at)))return null;
+  }else return null;
+  const expression=structuredClone(e) as StyleExpression;total+=expression.op==='literal'?1:expression.op==='case'?expression.branches.reduce((n,b)=>n+1+b.conditions.length,0):expression.op==='match'?expression.branches.length:expression.stops.length;if(total>totalExpressionLimit)return null;output[p]=expression;
+ }
+ return output as StyleExpressions;
+}
+/** Incompatible advanced features are deliberately not silently discarded. */
+export function expressionConflicts(s:Style):string[]{
+ const fields:[unknown,string][]=[[s.feature_fill,'Категориальная заливка'],[s.pattern,'Узор'],[s.spatial_mask,'Пространственная маска'],[s.hatch,'Штриховка полигона'],[s.casing,'Обводка линии'],[s.line_options,'Расширенные настройки линий'],[s.road_attributes||s.road_options,'Оформление дорог по OSM-тегам'],[s.building_aggregation||s.generalization?.aggregate_buildings,'Группировка полигонов'],[s.point_asset,'Изображение знака'],[s.civil_symbols,'Автоматические гражданские условные знаки']];
+ return fields.filter(([value])=>!!value).map(([,label])=>label);
+}
+export function hasExpressions(s:Style):boolean{return !!s.expressions&&Object.keys(s.expressions).length>0;}
+export function validExpressionStyle(s:Style):boolean{return !s.expressions||normalizeStyleExpressions(s.expressions)!==null&&(!hasExpressions(s)||expressionConflicts(s).length===0);}
+export function defaultExpressionValue(s:Style,p:ExpressionProperty):ExpressionValue{return p==='opacity'?1:structuredClone(s[p]);}
+function inputValue(input:ExpressionInput,props:Record<string,unknown>,zoom:number):unknown{
+ if(input.kind==='zoom')return zoom;
+ if(own(props,input.field))return props[input.field];
+ let current:unknown=props;
+ for(const part of input.field.split('.')){if(!current||typeof current!=='object'||Array.isArray(current)||!own(current,part))return undefined;current=(current as Record<string,unknown>)[part];}
+ return current;
+}
+function numeric(v:unknown):number|undefined {if(typeof v==='number')return Number.isFinite(v)?v:undefined;if(typeof v==='string'&&new TextEncoder().encode(v).length<=64&&!/[\u0000-\u001f\u007f-\u009f]/.test(v)&&v.trim()&&/^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(v.trim())){const n=Number(v);return Number.isFinite(n)?n:undefined;}return undefined;}
+function matches(c:ExpressionCondition,props:Record<string,unknown>,zoom:number){
+ const value=inputValue(c.input,props,zoom);
+ if(c.op==='is_null')return value===null||value===undefined;
+ if(c.op==='is_not_null')return value!==null&&value!==undefined;
+ if(value===undefined||value!==null&&typeof value==='object')return false;
+ if(c.op==='eq'||c.op==='ne')return (value===c.value)===(c.op==='eq');
+ const n=numeric(value),k=numeric(c.value);if(n===undefined||k===undefined)return false;
+ return c.op==='lt'?n<k:c.op==='lte'?n<=k:c.op==='gt'?n>k:n>=k;
+}
+function mix<T extends ExpressionValue>(a:T,b:T,t:number):T{return (typeof a==='number'&&typeof b==='number'?a+(b-a)*t:(a as Rgba).map((x,i)=>x+((b as Rgba)[i]-x)*t)) as T;}
+/** For UI legend examples only; actual map pixels always come from native. */
+export function evaluateExpression<T extends ExpressionValue>(e:StyleExpression<T>,props:Record<string,unknown>,zoom:number):T{
+ if(e.op==='literal')return e.value;
+ if(e.op==='case'){for(const b of e.branches)if(b.mode==='all'?b.conditions.every(c=>matches(c,props,zoom)):b.conditions.some(c=>matches(c,props,zoom)))return b.value;return e.fallback;}
+ const value=inputValue(e.input,props,zoom);
+ if(e.op==='match')return e.branches.find(b=>value===b.key)?.value??e.fallback;
+ const n=numeric(value);if(n===undefined)return e.fallback;
+ if(e.op==='step'){let result=e.fallback;for(const stop of e.stops){if(n<stop.at)break;result=stop.value;}return result;}
+ const first=e.stops[0],last=e.stops[e.stops.length-1];if(n<=first.at)return first.value;if(n>=last.at)return last.value;
+ for(let i=1;i<e.stops.length;i++){const a=e.stops[i-1],b=e.stops[i];if(n<=b.at)return mix(a.value,b.value,(n-a.at)/(b.at-a.at));}return e.fallback;
+}
+export function expressionUsesOnlyZoom(e:StyleExpression):boolean{return e.op==='literal'||(e.op==='case'?e.branches.every(b=>b.conditions.every(c=>c.input.kind==='zoom')):e.input.kind==='zoom');}

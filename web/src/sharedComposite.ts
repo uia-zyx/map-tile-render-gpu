@@ -10,7 +10,7 @@ export const sharedLayerLimit=(advertised?:number)=>Number.isInteger(advertised)
 export function possibleSharedOverlay(l:Layer){
  const s=l.override??l.style;if(!s)return false;
  if(s.label)return true;
- return !['LineString','Polygon'].includes(l.geometry_type??'Unknown')&&(s.civil_symbols|| (s.point_asset?s.point_asset.opacity>0:s.radius>0&&s.point[3]>0));
+ return !['LineString','Polygon'].includes(l.geometry_type??'Unknown')&&(s.civil_symbols||!!s.expressions?.point||!!s.expressions?.radius|| (s.point_asset?s.point_asset.opacity>0:s.radius>0&&s.point[3]>0));
 }
 export function sharedSelection(layers:Layer[],priority:Record<string,number>,buffer:number,advertised?:number,previewLimit?:number):{config:SharedComposite|null;reason:string}{
  const active=layers.filter(l=>l.visible&&l.opacity>0);
