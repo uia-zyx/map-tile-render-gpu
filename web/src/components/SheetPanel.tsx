@@ -114,7 +114,7 @@ export function SheetPanel(p:Props){
      <input type="radio" name="sheet-template" value={t.id} checked={template===t.id} onChange={()=>chooseTemplate(t.id)}/>
      <span><strong>{labels[t.id].title}</strong><small>{labels[t.id].subtitle}</small></span>
     </label>)}</div>
-    {selected&&<p className="small muted">{labels[selected.id].description}</p>
+    {selected&&<p className="small muted">{labels[selected.id].description}</p>}
     {caps.series_modes&&<><label className="field">Разграфка листа<select aria-label="Тип листа" value={series} onChange={e=>setSeries(e.target.value as SheetSeriesMode)}>{caps.series_modes.map(mode=><option key={mode} value={mode}>{mode==='auto'?'По картографической серии (где доступно)':'Произвольный метрический лист'}</option>)}</select></label>
      <p className="small muted">{series==='auto'?'Сервер выбирает лист серии по центру и масштабу, если серия поддерживается. Реальная плотность печати может быть ниже указанной, чтобы сохранить номинальный масштаб и границы листа.':'Свободные границы вокруг центра по масштабу и заданному DPI; без официальной номенклатуры.'}</p></>}
     <fieldset className="sheet-subfields"><legend>2 · Координаты и масштаб</legend>
