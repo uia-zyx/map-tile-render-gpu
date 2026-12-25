@@ -3,22 +3,51 @@ set -eu
 case "${1:-}" in
   --*-info|--help|--version) exec /usr/local/bin/map-entrypoint "$@" ;;
 esac
-[ ! -L /generations/active ] || exit 1
+invalid() {
+    echo "No validated active regional generation: $1. Run the separate import first (docker compose -f compose.import.yml run --rm --build importer)." >&2
+    exit 1
+}
+[ -f /generations/active ] && [ ! -L /generations/active ] || invalid "active pointer missing or invalid"
 g=$(cat /generations/active)
-case "$g" in ''|*[!0-9a-f]*) echo "Invalid active region generation" >&2; exit 1 ;; esac
-[ "${#g}" = 16 ] || exit 1
-[ ! -L "/generations/$g" ] || exit 1
-[ ! -L "/generations/$g/style" ] || exit 1
-[ ! -L "/generations/$g/vector" ] || exit 1
-[ ! -L "/generations/$g/raster" ] || exit 1
-[ -z "$(find "/generations/$g" -type l -print -quit)" ] || exit 1
+case "$g" in ''|*[!0-9a-f]*) invalid "invalid active pointer" ;; esac
+[ "${#g}" = 16 ] || invalid "invalid active pointer length"
+[ -d "/generations/$g" ] && [ ! -L "/generations/$g" ] || invalid "generation directory missing or invalid"
+[ ! -L "/generations/$g/style" ] || invalid "style symlink"
+[ ! -L "/generations/$g/vector" ] || invalid "vector symlink"
+[ ! -L "/generations/$g/raster" ] || invalid "raster symlink"
+[ -z "$(find "/generations/$g" -type l -print -quit)" ] || invalid "generation contains symlinks"
 if [ -d "/generations/$g/style" ]; then
   MAP_CONFIG="/generations/$g/style/config.json"
 else
   # Explicitly migrated older named volume, without rewriting user files.
   MAP_CONFIG="/generations/$g/config.json"
 fi
-[ -f "$MAP_CONFIG" ] && [ ! -L "$MAP_CONFIG" ] || exit 1
+[ -f "$MAP_CONFIG" ] && [ ! -L "$MAP_CONFIG" ] || invalid "style config missing"
+# Validate the importer-published commit metadata only; never open the PBF,
+# contact source services, or change the database from the renderer.
+if ! /usr/bin/python3 - "$g" "$MAP_CONFIG" <<'PY'
+import json,re,sys
+from pathlib import Path
+g,config=sys.argv[1:]
+root=Path("/generations")/g
+try:
+    manifest=json.loads((root/"manifest.json").read_text())
+    source=json.loads((root/"source.json").read_text())
+    digest=(root/"source.sha256").read_text().strip()
+    registry=json.loads((root/"dem-registry.json").read_text())
+    style=json.loads(Path(config).read_text())
+    if not (re.fullmatch(r"[a-f0-9]{64}",digest)
+            and manifest["generation"]==g
+            and manifest["snapshot"]["sha256"]==digest
+            and source["sha256"]==digest
+            and isinstance(registry,list)
+            and isinstance(style.get("layers"),list) and style["layers"]):
+        raise ValueError("generation metadata mismatch")
+except (OSError,ValueError,TypeError,KeyError,AttributeError):
+    sys.exit(1)
+PY
+then invalid "committed manifest or provenance is missing or inconsistent"
+fi
 export MAP_CONFIG
 export MAP_SHEET_SOURCE_PROVENANCE="/generations/$g/source.json"
 MAP_SHEET_PROVENANCE_SHA256=$(cat "/generations/$g/source.sha256")

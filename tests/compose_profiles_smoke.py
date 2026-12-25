@@ -19,6 +19,7 @@ env=dict(os.environ,MAP_RENDER_IMAGE="map-profile-smoke:test",
          MAP_DRM_DEVICE="/dev/dri/renderD129",MAP_AUTO_DRM_VENDOR="intel",
          DISPLAY=":0",MAP_WSLG_GPU_NAME="NVIDIA")
 env.pop("COMPOSE_PROFILES",None)
+env.pop("COMPOSE_PROJECT_NAME",None)
 # Non-secret dummy interpolation values. Compose config does not create paths.
 env.update(OSM_PBF="C:/GIS with spaces/region.osm.pbf",POSTGRES_PASSWORD="compose-config-only",MAP_READER_PASSWORD="compose-config-only-password",MAP_CUDA_IMAGE="map-cuda-smoke:test",MAP_CPU_THREADS="3")
 
@@ -68,7 +69,7 @@ print("Compose CLI:",subprocess.check_output([*cli,"version","--short"],text=Tru
 def validate(root_dir,example):
     file=root_dir/"compose.yml"
     default=config(file)["services"]
-    expected={"renderer","db","importer"} if example else {"renderer"}
+    expected={"renderer","db"} if example else {"renderer"}
     assert active_service_names(file)==expected
     assert environment(default["renderer"])["MAP_RENDERER"]=="auto"
     assert environment(default["renderer"])["MAP_POSTGIS_QUERY_CACHE_TTL_SECS"]=="17"
@@ -110,7 +111,7 @@ def validate(root_dir,example):
         assert environment(renderer)["MAP_MVT_ENABLE"]=="1"
         assert not renderer.get("privileged",False)
         if example:
-            assert renderer["depends_on"]["importer"]["condition"]=="service_completed_successfully"
+            assert set(renderer["depends_on"])=={"db"} and renderer["depends_on"]["db"]["condition"]=="service_healthy"
         assert any(v["target"]=="/app/projects" for v in renderer["volumes"])
     for service,spec in all_services.items():
         if not service.startswith("renderer"):continue
@@ -122,6 +123,8 @@ def validate(root_dir,example):
             assert mount["type"]=="bind" and Path(mount["source"])==root_dir/"store"/folder
             assert bool(mount.get("read_only",False))==ro and not mount["bind"]["create_host_path"]
         if example:
+            assert "/data/source.osm.pbf" not in mounts and "/manual-dem" not in mounts
+            assert set(spec["depends_on"])=={"db"} and spec["depends_on"]["db"]["condition"]=="service_healthy"
             mount=mounts["/generations"]
             assert mount["type"]=="bind" and Path(mount["source"])==root_dir/"store/generations"
             assert mount["read_only"] and not mount["bind"]["create_host_path"]
@@ -161,7 +164,17 @@ def validate(root_dir,example):
         assert environment(all_services[service])["MAP_CPU_THREADS"]=="3"
     assert environment(default["renderer"])["MAP_CPU_THREADS"]=="3"
     if example:
-        mounts={v["target"]:v for v in default["importer"]["volumes"]}
+        import_file=root_dir/"compose.import.yml"
+        import_config=config(import_file)
+        imported=import_config["services"]
+        serving=config(file)
+        assert set(imported)=={"db","importer"} and active_service_names(import_file)=={"db","importer"}
+        assert imported["db"]==default["db"]
+        assert import_config["name"]==serving["name"]=="map-regional"
+        assert import_config["networks"]==serving["networks"]
+        assert import_config["volumes"]==serving["volumes"]
+        assert set(rock for rock in imported["importer"]["depends_on"])=={"db"}
+        mounts={v["target"]:v for v in imported["importer"]["volumes"]}
         assert mounts["/generations"]["type"]=="bind" and not mounts["/generations"].get("read_only")
         assert Path(mounts["/generations"]["source"])==root_dir/"store/generations"
         assert set(config(file).get("volumes",{}))=={"regional_database"}
@@ -169,15 +182,15 @@ def validate(root_dir,example):
         assert mounts["/data/source.osm.pbf"]["read_only"]
         assert not mounts["/data/source.osm.pbf"]["bind"]["create_host_path"]
         assert mounts["/data/source.osm.pbf"]["source"].replace("\\","/").endswith("GIS with spaces/region.osm.pbf")
-        assert environment(default["importer"])["IMPORT_MODE"]=="append"
-        assert environment(default["importer"])["OSM_MAX_PBF_GIB"]=="2"
-        assert environment(default["importer"])["OSM_JOB_TIMEOUT_SECS"]=="10800"
-        assert environment(default["importer"])["OSM_NODE_STORE"]=="auto"
+        assert environment(imported["importer"])["IMPORT_MODE"]=="append"
+        assert environment(imported["importer"])["OSM_MAX_PBF_GIB"]=="2"
+        assert environment(imported["importer"])["OSM_JOB_TIMEOUT_SECS"]=="10800"
+        assert environment(imported["importer"])["OSM_NODE_STORE"]=="auto"
         assert environment(default["renderer"])["MAP_AI_ENABLE"]=="0"
         assert environment(default["renderer"])["MAP_CPU_THREADS"]=="3"
-    print(("Regional" if example else "Root")+": one Compose, profile and cache/role/opt-in checks PASS")
+    print(("Regional split import/server" if example else "Root")+": profile and cache/role/opt-in checks PASS")
 
 assert sorted(p.relative_to(root).as_posix() for p in root.glob("compose*.yml"))==["compose.yml"]
-assert sorted(p.relative_to(root).as_posix() for p in (root/"examples").glob("compose*.yml"))==["examples/compose.yml"]
+assert sorted(p.relative_to(root).as_posix() for p in (root/"examples").glob("compose*.yml"))==["examples/compose.import.yml","examples/compose.yml"]
 validate(root,False)
 validate(root/"examples",True)

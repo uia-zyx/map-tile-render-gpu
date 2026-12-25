@@ -1,6 +1,6 @@
 # Региональная карта: ваши OSM PBF + настоящий рельеф
 
-Пример использует один Compose, PostgreSQL/PostGIS, osm2pgsql Flex и собственный серверный Rust-рендер. Геоданные не привязаны к конкретному городу. Выберите свой **текущий полный OSM PBF** (не дифф .osc, не история, не векторный тайл MVT).
+Пример имеет два независимых Compose: `compose.import.yml` (PostgreSQL/PostGIS + osm2pgsql) и `compose.yml` (тот же PostGIS + Rust renderer). Геоданные не привязаны к конкретному городу. Выберите свой **текущий полный OSM PBF** (не дифф .osc, не история, не векторный тайл MVT).
 
 ## Быстрый запуск
 
@@ -17,19 +17,61 @@ DEM_ACCEPT_COPERNICUS_LICENSE=1
 
 В `POSTGRES_PASSWORD` задайте собственный сильный пароль; для `MAP_READER_PASSWORD` используйте случайные 20–128 символов из букв, цифр, `_`, `-`. Уникальные рабочие пароли не входят в репозиторий. Замените демонстрационные до первого запуска, особенно на многопользовательской машине. `OSM_SHA256` опционально фиксирует контрольную сумму исходного PBF; фактический SHA256 всегда проверяется и записывается. Windows Docker Desktop должен иметь доступ к диску/каталогу с PBF. Пример не создаёт отсутствующие пути автоматически.
 
-Из корня репозитория один запуск сам проверит доступное устройство и выберет поддержанный режим (строгий GPU — через соответствующий явный mode):
+### 1. Импорт данных — только при необходимости
+
+Из папки `examples` (один и тот же `.env` для обоих файлов):
 
 ```sh
+docker compose -f compose.import.yml run --rm --build importer
+```
+
+Команда завершается после импорта, PostGIS остаётся запущенным. Для фоновой
+загрузки (например, через графический интерфейс Docker Desktop):
+
+```sh
+docker compose -f compose.import.yml up -d --build
+docker compose -f compose.import.yml logs -f importer
+```
+
+Дождитесь `Ready generation` или `SKIP: verified input already present` и
+успешного завершения importer. Импортёр не запускает сервер.
+
+### 2. Сервер — запускается независимо, без PBF
+
+```sh
+docker compose up -d --build renderer
+# NVIDIA CUDA (профиль с реальным аппаратным CUDA):
+docker compose up -d --build renderer-cuda
+# На последующих запусках ранее собранного CUDA-образа:
+docker compose up -d --no-build renderer-cuda
+```
+
+Выберите только один renderer, поскольку все профили используют один порт.
+Обычный запуск сервера больше не имеет зависимости от importer и не
+открывает входной PBF, не запускает загрузку DEM и не пересобирает БД.
+Если активное поколение ещё не подготовлено, сервер завершается с сообщением
+`No validated active regional generation`. После успешного импорта можно
+сменить местоположение исходного PBF; управляемый снимок остаётся в store.
+
+Из корня репозитория можно использовать launcher (проверяет GPU отдельно
+и автоматически подключает `.env.local`, если файл существует):
+
+```sh
+python tools/start_renderer.py --example --import-only
 python tools/start_renderer.py --example
+# явный аппаратный CUDA, без тихого отката на CPU:
+python tools/start_renderer.py --example --mode cuda
 ```
 
-Или из папки `examples` (обычный Compose, без дополнительных host GPU mappings):
-
-```sh
-docker compose up -d --build
-```
-
-Studio: http://localhost:8082/ . Первый запуск готовит БД и, когда разрешено и технически возможно, DEM; карта остаётся доступной без рельефа при превышении автоматических ограничений области. Проверить прогресс: `docker compose logs -f importer`. Изменение PBF требует перезапуска импорта; не подменяйте файлы во время работы.
+Studio: http://localhost:8082/. Оба Compose используют один проект
+`map-regional` (или заданный `COMPOSE_PROJECT_NAME`), тот же контейнер db,
+именованный том PostgreSQL `regional_database`, сеть и host store. Не
+меняйте имя проекта между двумя командами. Предупреждение Compose об
+«orphan» другого файла нормально; не используйте `--remove-orphans`,
+`COMPOSE_REMOVE_ORPHANS=true` или `down -v`. Ни один из двух запусков
+не удаляет другой контейнер, том или карту. Если используете `.env.local`
+с plain Compose, добавьте `--env-file .env --env-file .env.local` перед
+`run` / `up` в обеих командах.
 
 ## Добавление и замена
 
@@ -42,7 +84,8 @@ Studio: http://localhost:8082/ . Первый запуск готовит БД �
 ```sh
 docker compose --profile '*' stop renderer renderer-cpu renderer-nvidia renderer-drm renderer-wslg renderer-cuda
 # отредактируйте OSM_PBF и IMPORT_MODE в .env
-docker compose up -d --build --force-recreate importer renderer
+docker compose -f compose.import.yml run --rm --build importer
+docker compose up -d --build renderer
 ```
 
 Если импорт новой карты завершился ошибкой, верните предыдущий PBF и параметры, запустите снова. При принудительном завершении контейнера в момент загрузки может остаться незавершённое поколение; импорт остановится с явным сообщением, старые данные сохранятся. Не запускайте `down -v` для исправления ошибки. Создайте отдельный `COMPOSE_PROJECT_NAME`, если хотите независимое хранилище, и смените порт при необходимости. Операторские пользовательские данные не удаляются.
@@ -83,6 +126,8 @@ DEM_MODE=off
 ```
 
 ```sh
+python tools/start_renderer.py --example --import-only
+# после завершения импорта — сервер с нужным профилем
 python tools/start_renderer.py --example
 ```
 
@@ -124,7 +169,7 @@ examples/
         vector/heights.geojson
 ```
 
-Импортёр пишет только `store/generations`; renderer читает его без права изменения и сохраняет проекты и общие символы в отдельные writable каталоги. Для собственных файлов в доверенном серверном конфиге используйте пути `/app/store/vector/…`, `/app/store/raster/…`, `/app/store/style/…`; проектные загрузки из Studio продолжают сохраняться внутри соответствующего проекта. Рабочие файлы, пользовательские данные и секреты игнорируются Git. Docker не создаёт отсутствующие bind-пути; каталоги уже находятся в репозитории. На Linux выставьте `MAP_UID=$(id -u)`, `MAP_GID=$(id -g)` в shell или в `.env.local`, чтобы importer/renderer работали от владельца каталога (по умолчанию 1000:1000). Windows Docker Desktop — используйте штатный доступ к папке с репозиторием. Автоматического chown/chmod, удаления пользовательских каталогов и слияния старых томов нет. Для ручного Compose с локальными overrides: `docker compose --env-file .env --env-file .env.local up -d --build`.
+Импортёр пишет только `store/generations`; renderer читает его без права изменения и сохраняет проекты и общие символы в отдельные writable каталоги. Для собственных файлов в доверенном серверном конфиге используйте пути `/app/store/vector/…`, `/app/store/raster/…`, `/app/store/style/…`; проектные загрузки из Studio продолжают сохраняться внутри соответствующего проекта. Рабочие файлы, пользовательские данные и секреты игнорируются Git. Docker не создаёт отсутствующие bind-пути; каталоги уже находятся в репозитории. На Linux выставьте `MAP_UID=$(id -u)`, `MAP_GID=$(id -g)` в shell или в `.env.local`, чтобы importer/renderer работали от владельца каталога (по умолчанию 1000:1000). Windows Docker Desktop — используйте штатный доступ к папке с репозиторием. Автоматического chown/chmod, удаления пользовательских каталогов и слияния старых томов нет. Для ручного Compose с локальными overrides используйте одинаковые `--env-file .env --env-file .env.local` в обеих командах (импорт и сервер).
 
 **Обновление старой версии:** остановите renderer и importer, сохраните копию старых томов и БД. Скопируйте содержимое прежнего `regional_generations` в пустой `store/generations` с указателем active и всеми файлами; старый формат поколения ещё читается. Перенесите содержимое `regional_projects` отдельно в пустой `store/projects`; старые общие паттерны из `store/projects/.patterns` можно скопировать в пустой `store/symbols` (вложенные проектные .patterns остаются в проектах). Не удаляйте старый том до проверки фактической карты. Используйте прежние пароли из локальной конфигурации, а не новые публичные defaults. Если существующий DB указывает на поколение, отсутствующее в host store, импорт остановится с явной ошибкой. Для отдельной новой региональной карты используйте отдельное Compose project name и отдельные пустые bind-папки через `MAP_GENERATIONS_HOST_DIR`, `MAP_PROJECTS_HOST_DIR`, `MAP_SYMBOLS_HOST_DIR`; каталоги должны существовать заранее. PostgreSQL сохраняется в прежнем named volume и не копируется в store.
 
