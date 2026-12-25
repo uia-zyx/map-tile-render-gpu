@@ -42,7 +42,7 @@ export type ProjectStyleDefinition={id:string;title:string;style:Style};
 export type ProjectPalette={id:string;title:string;colors:Rgba[]};
 export type ProjectDraft={title:string;view?:HomeView;sources:ProjectSource[];nodes:ProjectNode[];style_library?:ProjectStyleDefinition[];palettes?:ProjectPalette[]};
 export type ProjectSummary={id:string;title:string};
-export type ActiveProject={id:string;active:ProjectDraft;applied:boolean};
+export type ActiveProject={id:string;active:ProjectDraft;applied:boolean;revision?:string|null};
 
 export type HillshadeMode='regular'|'combined'|'multidirectional'|'igor';
 export type HillshadeSettings={mode:HillshadeMode;blend?:'grayscale'|'overlay';algorithm:'horn'|'zevenbergen_thorne';azimuth?:number;altitude?:number;z_factor:number;scale?:number;compute_edges:boolean};

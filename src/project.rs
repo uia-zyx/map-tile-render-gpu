@@ -21,6 +21,11 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+#[path = "project_history.rs"]
+mod history;
+pub use history::{expected_header,valid_revision,RevisionConflict};
+pub fn project_history_enabled()->bool{history::enabled()}
+
 const BODY_LIMIT: usize = 256 * 1024;
 const MAX_PROJECTS: usize = 128;
 const MAX_STYLES: usize = 128;
@@ -728,22 +733,61 @@ impl ProjectStore {
     }
     /// Store only configurations already fully validated by the live runtime.
     /// Existing draft.json remains a separate, non-executable editing surface.
-    pub fn write_active(&self, key: &str, draft: &ProjectDraft) -> Result<()> {
+    pub fn write_active(&self,key:&str,draft:&ProjectDraft)->Result<()>{
+        self.write_active_versioned(key,draft,None,None).map(|_|())
+    }
+    pub fn write_active_versioned(&self,key:&str,draft:&ProjectDraft,expected:Option<&str>,rollback:Option<&str>)->Result<Option<String>>{
         draft.validate()?;
-        let _lock = self
-            .inner
-            .writer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("storage lock poisoned"))?;
-        let assets = draft
-            .sources
-            .iter()
-            .any(|s| matches!(s, ProjectSource::Asset { .. }));
-        let p = self
-            .project(key, !assets)?
-            .context("missing project assets")?;
-        self.validate_assets(&p, draft)?;
-        write_json(self.root()?, &p.join("active.json"), draft)
+        let _lock=self.inner.writer.lock().map_err(|_|anyhow!("storage lock poisoned"))?;
+        let assets=draft.sources.iter().any(|s|matches!(s,ProjectSource::Asset{..}));
+        let p=self.project(key,!assets)?.context("missing project assets")?;
+        self.validate_assets(&p,draft)?;
+        // Reject an oversized active draft before preparing a journal entry.
+        ensure!(serde_json::to_vec_pretty(draft)?.len()<=BODY_LIMIT,"stored document exceeds limit");
+        if !history::enabled(){
+            ensure!(expected.is_none()&&rollback.is_none(),"revision history disabled");
+            write_json(self.root()?,&p.join("active.json"),draft)?;
+            return Ok(None);
+        }
+        let active=self.read_active(key)?;
+        let mut journal=history::Journal::load(self.root()?,&p,active.as_ref())?;
+        journal.require(expected)?;
+        let reason=if rollback.is_some(){"rollback"}else if active.is_some(){"save"}else{"initial"};
+        let revision=journal.prepare(self.root()?,&p,draft,reason,rollback)?;
+        write_json(self.root()?,&p.join("active.json"),draft)?;
+        #[cfg(unix)]
+        if let Err(e)=File::open(&p).and_then(|f|f.sync_all()){
+            tracing::warn!(error=%e,"revision directory sync failed after active replacement");
+        }
+        Ok(Some(revision))
+    }
+    fn history_read<T,F>(&self,key:&str,f:F)->Result<Option<T>> where F:FnOnce(history::Journal)->Result<T>{
+        if !history::enabled(){return Ok(None);}
+        let _lock=self.inner.writer.lock().map_err(|_|anyhow!("storage lock poisoned"))?;
+        let Some(project)=self.project(key,false)? else{return Ok(None);};
+        let Some(active)=self.read_active(key)? else{return Ok(None);};
+        let journal=history::Journal::load(self.root()?,&project,Some(&active))?;
+        f(journal).map(Some)
+    }
+    pub fn active_revision(&self,key:&str)->Result<Option<String>>{
+        self.history_read(key,|h|Ok(h.head())).map(|v|v.flatten())
+    }
+    pub fn read_active_revision(&self,key:&str)->Result<Option<(ProjectDraft,Option<String>)>> {
+        let _lock=self.inner.writer.lock().map_err(|_|anyhow!("storage lock poisoned"))?;
+        let Some(active)=self.read_active(key)? else{return Ok(None);};
+        let revision=if history::enabled(){
+            let p=self.project(key,false)?.context("missing project")?;
+            // A damaged history file never prevents reading/rendering the active project.
+            history::Journal::load(self.root()?,&p,Some(&active)).ok().and_then(|h|h.head())
+        }else{None};
+        Ok(Some((active,revision)))
+    }
+    pub fn revision_list(&self,key:&str)->Result<Option<Value>>{self.history_read(key,|h|Ok(h.list()))}
+    pub fn revision_diff(&self,key:&str,id:&str)->Result<Option<Value>>{
+        self.history_read(key,|h|h.diff(id)).map(|v|v.flatten())
+    }
+    pub fn revision_draft(&self,key:&str,id:&str)->Result<Option<ProjectDraft>>{
+        self.history_read(key,|h|h.draft(id)).map(|v|v.flatten())
     }
     fn validate_assets(&self, project: &Path, draft: &ProjectDraft) -> Result<()> {
         for src in &draft.sources {
