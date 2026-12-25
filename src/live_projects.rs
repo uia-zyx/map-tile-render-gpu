@@ -727,14 +727,23 @@ async fn scoped_wms_caps(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiR
     s.get(&k).await?;
     Ok(wms::large_capabilities().await)
 }
-async fn scoped_wmts(State(s):State<Service>,AxPath(k):AxPath<String>,headers:axum::http::HeaderMap,q:wmts::Kvp)->ApiResult<Response>{
-    Ok(no_store(wmts::wmts_at(s.get(&k).await?,q,&headers,&format!("/api/projects/{k}")).await))
+async fn scoped_wmts(State(s):State<Service>,AxPath(k):AxPath<String>,headers:axum::http::HeaderMap,q:wmts::Kvp)->Response{
+    match s.get(&k).await {
+        Ok(app)=>no_store(wmts::wmts_at(app,q,&headers,&format!("/api/projects/{k}")).await),
+        Err(err)=>wmts::scope_wmts_error(err)
+    }
 }
-async fn scoped_ogc_landing(State(s):State<Service>,AxPath(k):AxPath<String>,headers:axum::http::HeaderMap,axum::extract::RawQuery(q):axum::extract::RawQuery)->ApiResult<Response>{
-    Ok(no_store(wmts::ogc_at(s.get(&k).await?,"",&headers,&format!("/api/projects/{k}"),q.as_deref()).await))
+async fn scoped_ogc_landing(State(s):State<Service>,AxPath(k):AxPath<String>,headers:axum::http::HeaderMap,axum::extract::RawQuery(q):axum::extract::RawQuery)->Response{
+    match s.get(&k).await{
+        Ok(app)=>no_store(wmts::ogc_at(app,"",&headers,&format!("/api/projects/{k}"),q.as_deref()).await),
+        Err(err)=>wmts::scope_ogc_error(err)
+    }
 }
-async fn scoped_ogc_path(State(s):State<Service>,AxPath((k,path)):AxPath<(String,String)>,headers:axum::http::HeaderMap,axum::extract::RawQuery(q):axum::extract::RawQuery)->ApiResult<Response>{
-    Ok(no_store(wmts::ogc_at(s.get(&k).await?,&path,&headers,&format!("/api/projects/{k}"),q.as_deref()).await))
+async fn scoped_ogc_path(State(s):State<Service>,AxPath((k,path)):AxPath<(String,String)>,headers:axum::http::HeaderMap,axum::extract::RawQuery(q):axum::extract::RawQuery)->Response{
+    match s.get(&k).await {
+        Ok(app)=>no_store(wmts::ogc_at(app,&path,&headers,&format!("/api/projects/{k}"),q.as_deref()).await),
+        Err(err)=>wmts::scope_ogc_error(err)
+    }
 }
 async fn scoped_wms(
     State(s): State<Service>,

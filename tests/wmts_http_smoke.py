@@ -96,12 +96,16 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert actual==ok(pref+'/tiles/same/2/2/2.png')[1]==api(pref)
                 assert actual!=expected
             assert ok(wmts('/api/projects/alpha'))[1]!=ok(wmts('/api/projects/beta'))[1]
-            assert ok(wmts())[1]==expected and call(wmts('/api/projects/absent'))[0]==404
-            assert call('/api/projects/absent/ogc')[0]==404
+            assert ok(wmts())[1]==expected
+            code,h,raw=call(wmts('/api/projects/absent'));assert code==404 and h.get_content_type()=='application/xml'
+            assert ET.fromstring(raw).find('o:Exception',ns).attrib['locator']=='PROJECT'
+            code,h,raw=call('/api/projects/absent/ogc');assert code==404 and json.loads(raw)['code']==404
             # Actual GDAL WMTS client: discovery and native RGBA map retrieval.
-            # QGIS uses the same standard KVP/XML layout; no QGIS GUI claimed.
+            # GDAL does not automatically infer max zoom from TileMatrixSetLimits;
+            # select the explicitly advertised native matrix 2.
+            # No QGIS GUI claimed.
             url=base+'/wmts?SERVICE=WMTS&REQUEST=GetCapabilities'
-            ds=f'WMTS:{url},layer=same,tilematrixset=WebMercatorQuad'
+            ds=f'WMTS:{url},layer=same,tilematrixset=WebMercatorQuad,tilematrix=2'
             info=subprocess.run(['gdalinfo','-json',ds],capture_output=True,text=True,timeout=60)
             assert info.returncode==0,info.stderr
             i=json.loads(info.stdout);assert i['driverShortName']=='WMTS' and i['size']==[1024,1024],i

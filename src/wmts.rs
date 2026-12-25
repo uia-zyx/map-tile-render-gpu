@@ -34,6 +34,12 @@ fn xml_response(body:String,status:StatusCode)->Response {
 fn exception(code:&str,locator:&str,message:&str,status:StatusCode)->Response {
     xml_response(format!(r#"<?xml version="1.0" encoding="UTF-8"?><ows:ExceptionReport xmlns:ows="http://www.opengis.net/ows/1.1" version="1.0.0" xml:lang="en"><ows:Exception exceptionCode="{code}" locator="{locator}"><ows:ExceptionText>{}</ows:ExceptionText></ows:Exception></ows:ExceptionReport>"#,xml(message)),status)
 }
+pub(super) fn scope_wmts_error(err:ApiError)->Response{
+    exception("InvalidParameterValue","PROJECT","Unknown or unavailable saved project",err.0)
+}
+pub(super) fn scope_ogc_error(err:ApiError)->Response{
+    ogc_error(err.0,"Unknown or unavailable saved project")
+}
 fn invalid(locator:&str,message:&str)->Response {
     exception("InvalidParameterValue",locator,message,StatusCode::BAD_REQUEST)
 }
@@ -151,7 +157,7 @@ fn tileset(l:&Layer,base:&str)->Value{
         "tileMatrixSetLimits":limits(l),
         "links":[links(href.clone(),"self","application/json"),
             links(format!("{base}/tileMatrixSets/{MATRIX}"),"http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme","application/json"),
-            links(format!("{href}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"),"item","image/png")]})
+            json!({"href":format!("{href}/{{tileMatrix}}/{{tileRow}}/{{tileCol}}"),"rel":"item","type":"image/png","templated":true})]})
 }
 fn matrix_set()->Value{
     let matrices=(0..=MAX_ZOOM).map(|z|{

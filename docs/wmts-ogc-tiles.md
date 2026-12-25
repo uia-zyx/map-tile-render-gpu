@@ -10,6 +10,8 @@ In QGIS, create a **WMS/WMTS** connection using `http://localhost:8080/wmts`. Fo
 - GetTile: `/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=<id>&STYLE=default&FORMAT=image%2Fpng&TILEMATRIXSET=WebMercatorQuad&TILEMATRIX=4&TILEROW=5&TILECOL=9`
 - Same project-specific KVP requests: prefix `/api/projects/<slug>`.
 
+Some clients (including GDAL WMTS) default to the highest global matrix rather than reading the layer's highest allowed limit. Select a supported zoom explicitly, for example GDAL connection option `tilematrix=2` for a layer whose upper limit is 2. Out-of-limit requests are rejected as specified.
+
 Rows increase down and columns right, using the exact same integer indices as XYZ (`row=y`, `column=x`). The 23 matrix levels (0–22), 256-pixel tiles, true Web Mercator world extent, nominal 0.28 mm pixel scale denominator, top-left corner and per-layer matrix limits are exposed in XML. A layer's actual data bounds may be unknown and are not fabricated. Unknown layers/styles/formats/matrices or out-of-range tile indices return OWS ExceptionReport XML, not placeholder PNGs. Only `default` means the currently saved style. Each response is the exact layer XYZ tile, not a blended composite: composition opacity/blend are handled in composite map requests.
 
 For HTTPS behind a trusted reverse proxy set `MAP_TILEJSON_ORIGIN=https://your-host` and preserve the configured Host. Advertised absolute service links use the same validated origin policy as TileJSON and do not trust unverified forwarding headers.
