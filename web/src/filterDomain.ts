@@ -1,3 +1,4 @@
+import {translate} from "./i18n";
 /** Visual typed filters mirror catalog::FilterExpr. No SQL fragments or raw
  * operators can enter requests. Stored unknown trees are never replaced silently. */
 export type FilterColumn={name:string;kind:'integer'|'number'|'boolean'|'text'|'uuid'|'geometry'|'unsupported';operators:string[];pg_type?:string;nullable?:boolean};
@@ -58,7 +59,7 @@ export function buildFilter(draft:FilterDraft,columns:FilterColumn[]):TypedFilte
   let value:FilterScalar=d.input;
   if(column.kind==='integer'||column.kind==='number'){
    const raw=d.input.trim();
-   if(!/^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(raw)||!Number.isFinite(Number(raw))||column.kind==='integer'&&!Number.isSafeInteger(Number(raw)))throw Error('Введите корректное '+(column.kind==='integer'?'целое число.':'число.'));
+   if(!/^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(raw)||!Number.isFinite(Number(raw))||column.kind==='integer'&&!Number.isSafeInteger(Number(raw)))throw Error(column.kind==='integer'?'Введите корректное целое число.':'Введите корректное число.');
    value=Number(raw);
   }else if(column.kind==='boolean'){
    if(d.input!=='true'&&d.input!=='false')throw Error('Выберите «Да» или «Нет».');
@@ -83,7 +84,7 @@ export function moveFilterChild(group:Extract<FilterDraft,{kind:'group'}>,index:
 }
 export function filterSummary(raw:unknown):string{
  try{const d=restoreFilter(raw);function format(n:FilterDraft):string{
-  if(n.kind==='group')return '('+n.children.map(format).join(n.mode==='and'?' И ':' ИЛИ ')+')';
-  return n.column+' '+operatorLabels[n.op]+(isNullOp(n.op)?'':' «'+n.input+'»');
- }return format(d);}catch{return 'Сохранённое сложное условие (сохранено без изменений).';}
+  if(n.kind==='group')return '('+n.children.map(format).join(n.mode==='and'?translate(' И '):translate(' ИЛИ '))+')';
+  return n.column+' '+translate(operatorLabels[n.op])+(isNullOp(n.op)?'':' «'+n.input+'»');
+ }return format(d);}catch{return translate('Сохранённое сложное условие (сохранено без изменений).');}
 }

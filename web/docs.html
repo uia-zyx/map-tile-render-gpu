@@ -28,7 +28,7 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{text-align:le
 @media(max-width:600px){body{padding:10px 12px 24px}header{gap:7px}.brand{font-size:14px}.brand-mark{width:32px;height:32px;border-radius:8px}header .studio-back{padding:6px 9px;font-size:12px}section,.hero{padding:14px;margin-top:12px}th,td{font-size:12px;padding:7px}.guide-grid{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 </style></head>
-<body><header><strong class="brand"><span class="brand-mark" aria-hidden="true"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="m3 8 9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg></span><span>Map Tile <i>Studio</i></span></strong><a class="studio-back" href="/studio" data-studio>Открыть карту →</a></header><main>
+<body><header><strong class="brand"><span class="brand-mark" aria-hidden="true"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="m3 8 9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg></span><span>Map Tile <i>Studio</i></span></strong><div><a href="/docs?lang=en" id="docs-other-language" lang="en">English</a> · <a class="studio-back" href="/studio" data-studio>Открыть карту →</a></div></header><main>
 <section class="hero"><span class="eyebrow">РУКОВОДСТВО · MAP TILE STUDIO</span><h1>От данных до готовой карты</h1><p>Понятная инструкция по инструментам студии. Найдите нужное действие, откройте его пошаговое описание прямо в программе, а затем переходите к работе. Ниже — техническая справка движка Rust / wgpu, API и ограничения сервера.</p><div class="hero-actions"><a href="#guide">Что хотите сделать?</a><a href="#api">Справочник API</a></div></section>
 <section class="quick-guide" id="guide"><span class="eyebrow">РАБОТА В СТУДИИ</span><h2>Что хотите сделать?</h2><p>Каждый пункт открывает реальный инструмент через гид внутри программы. Проект из которого вы пришли, сохраняется в ссылке.</p>
 <label class="guide-search">Найти действие<input type="search" id="guide-search" placeholder="Например, SVG, GeoJSON, экспорт…"></label><p class="guide-count" id="guide-count" role="status">Основные действия</p>
@@ -109,13 +109,15 @@ unzip -p map.zip manifest.json</code></pre><a href="https://github.com/uia-zyx/m
 (function(){
  try{var theme=localStorage.getItem('map-tile-gpu.theme');if(theme==='dark'||theme==='light')document.documentElement.dataset.theme=theme;}catch(_){}
  var project=new URLSearchParams(location.search).get('project')||'';
- if(/^[A-Za-z0-9_-]{1,80}$/.test(project)&&project!=='status'){
-  document.querySelectorAll('a[data-studio]').forEach(function(link){
-   var url=new URL(link.getAttribute('href'),location.origin);
-   url.searchParams.set('project',project);
-   link.setAttribute('href',url.pathname+url.search);
-  });
- }
+ var valid=/^[A-Za-z0-9_-]{1,80}$/.test(project)&&project!=='status';
+ document.querySelectorAll('a[data-studio]').forEach(function(link){
+  var url=new URL(link.getAttribute('href'),location.origin);
+  if(valid)url.searchParams.set('project',project);
+  url.searchParams.set('lang','ru');
+  link.setAttribute('href',url.pathname+url.search);
+ });
+ var other=document.getElementById('docs-other-language');
+ if(valid&&other){var url=new URL(other.href,location.origin);url.searchParams.set('project',project);other.href=url.pathname+url.search;}
  var input=document.getElementById('guide-search'),cards=Array.from(document.querySelectorAll('.guide-card')),count=document.getElementById('guide-count'),empty=document.getElementById('guide-empty');
  function normalize(value){return value.toLocaleLowerCase('ru').replace(/ё/g,'е').trim();}
  input.addEventListener('input',function(){

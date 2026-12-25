@@ -642,8 +642,23 @@ impl App {
         }
     }
 }
-async fn docs() -> Html<&'static str> {
-    Html(include_str!("../web/docs.html"))
+fn docs_content(language: Option<&str>) -> &'static str {
+    match language {
+        Some("en") => include_str!("../web/docs.en.html"),
+        _ => include_str!("../web/docs.html"),
+    }
+}
+async fn docs(Query(params): Query<HashMap<String, String>>) -> Html<&'static str> {
+    Html(docs_content(params.get("lang").map(String::as_str)))
+}
+
+#[cfg(test)]
+#[test]
+fn docs_language_selects_only_supported_static_pages() {
+    assert!(docs_content(None).contains("<html lang=\"ru\">"));
+    assert!(docs_content(Some("en")).contains("<html lang=\"en\">"));
+    assert!(docs_content(Some("en")).contains("From data to a finished map"));
+    assert!(docs_content(Some("../unknown")).contains("<html lang=\"ru\">"));
 }
 async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
     let store = s.patterns.clone();

@@ -29,7 +29,7 @@ export function parseProjectionRegistry(raw:unknown):ProjectionRecord[]{
 export function familyProjections(registry:ProjectionRecord[],f:ProjectionFamily){
  return registry.filter(p=>p.family===f).sort((a,b)=>(a.zone??0)-(b.zone??0)||a.crs.localeCompare(b.crs));
 }
-export function projectionChoice(p:ProjectionRecord){return (p.zone===null?'':('Зона '+p.zone+' · '))+p.crs+' · '+p.projection;}
+export function projectionChoice(p:ProjectionRecord,t:(key:string,values?:Record<string,string|number>)=>string=(key,values)=>key.replace('{zone}',String(values?.zone??''))){return (p.zone===null?'':(t('Зона {zone}',{zone:p.zone})+' · '))+p.crs+' · '+p.projection;}
 export function geographicBounds(b:Bounds|null):Bounds|null{
  if(!validBounds(b))return null;
  const lon=(x:number)=>x/HALF*180,lat=(y:number)=>Math.atan(Math.sinh(y/HALF*Math.PI))*180/Math.PI;

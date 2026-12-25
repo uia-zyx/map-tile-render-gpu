@@ -80,6 +80,8 @@ try{
  const guideButton='.guide-launch';
  const activeTab=value=>'Array.from(document.querySelectorAll(".workspace-nav button")).some(el=>el.getAttribute("aria-current")==="page"&&el.textContent.toLowerCase().includes('+JSON.stringify(value.toLowerCase())+'))';
  await send('Page.enable');await send('Runtime.enable');
+ // Existing Russian selectors run with an explicit browser preference. Do not overwrite a later user switch.
+ await send('Page.addScriptToEvaluateOnNewDocument',{source:"try{if(!localStorage.getItem('map-tile-gpu.language'))localStorage.setItem('map-tile-gpu.language','ru')}catch{}"});
  await viewport(1440,900);
  await navigate('/studio?guide=export');
  await until(guideOpen+' && '+title('Выгрузить карту'),'export deep link opens guide');

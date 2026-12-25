@@ -340,3 +340,8 @@
 @media(max-width:850px){.workspace-export .inspector-header{display:none}}
 
 .renderer-active{display:grid;gap:4px;padding:8px;background:var(--surface);border:1px solid var(--line);border-radius:8px;min-width:0;font-size:12px}.renderer-active small{overflow-wrap:anywhere;color:var(--muted)}.renderer-active .tag{justify-self:start}
+
+/* Compact locale picker is available in every workspace without resetting state. */
+.topbar-right .studio-language{width:53px;flex:none;min-height:36px;font-size:12px;padding:5px 4px;background:var(--panel)}
+@media(max-width:850px){.topbar-right .studio-language{width:43px;min-height:32px;font-size:11px;padding:3px 1px}.topbar .brand small{display:none}}
+@media(max-width:410px){.topbar .health-pill{display:none}.topbar-right .studio-language{width:39px}.workspace-nav>button{line-height:1.15;overflow-wrap:anywhere}}

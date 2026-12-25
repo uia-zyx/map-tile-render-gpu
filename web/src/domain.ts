@@ -1,3 +1,4 @@
+import {translate,getLanguage} from "./i18n";
 import {normalizeBlendMode} from "./blendDomain";
 import type {Bounds,ExportCaps,FontFace,Layer,Renderer,Rgba,Style,Template,TileRange,Generalization,FeatureZoom,PointDeclutter,BuildingAggregation,PointAssetStyle,LineOptions,RoadOptions,ScaleRange} from './types';
 export const HALF=20037508.342789244,WORLD=HALF*2,MAX_ZOOM=22;
@@ -27,14 +28,14 @@ export const scaleIncludes=(r:ScaleRange,n:number)=>{
  const above=(v:number)=>n-v>Number.EPSILON*8*Math.max(Math.abs(n),Math.abs(v));
  return (r.min_scale_denominator==null||above(r.min_scale_denominator))&&(r.max_scale_denominator==null||!above(r.max_scale_denominator));
 };
-export const formatScale=(n:number)=>'1:'+n.toLocaleString('ru-RU',{maximumFractionDigits:3});
+export const formatScale=(n:number)=>'1:'+n.toLocaleString(getLanguage()==='en'?'en-US':'ru-RU',{maximumFractionDigits:3});
 export function scaleRangeLabel(r:ScaleRange):string {
- if(!validScaleRange(r))return 'Нет общего диапазона';
+ if(!validScaleRange(r))return translate('Нет общего диапазона');
  const {min_scale_denominator:near,max_scale_denominator:far}=r;
- if(near==null&&far==null)return 'На всех масштабах';
- if(near==null)return 'Не дальше '+formatScale(far!);
- if(far==null)return 'Дальше '+formatScale(near);
- return 'Дальше '+formatScale(near)+' · не дальше '+formatScale(far);
+ if(near==null&&far==null)return translate('На всех масштабах');
+ if(near==null)return translate('Не дальше ')+formatScale(far!);
+ if(far==null)return translate('Дальше ')+formatScale(near);
+ return translate('Дальше ')+formatScale(near)+translate(' · не дальше ')+formatScale(far);
 }
 export const layerAtZoom=(l:Pick<Layer,'min_zoom'|'max_zoom'>&ScaleRange,z:number)=>z>=l.min_zoom&&z<=l.max_zoom&&scaleIncludes(l,tileScaleDenominator(z));
 export const nominalScale=(zoom:number,latitude:number)=>WORLD/(256*2**zoom)*Math.cos(latitude*Math.PI/180)/.00028;

@@ -1,3 +1,4 @@
+import {useTranslation} from '../i18n';
 import {useEffect,useState,lazy,Suspense,useRef} from 'react';
 import {Bot,FileText,Settings,Send,ShieldCheck,Check,Trash2} from 'lucide-react';
 import {getJson,postJson} from '../api';
@@ -45,6 +46,7 @@ function normalizedResult(raw:ChatResult,ids:string[]):ChatResult{
  return {...raw,proposals,groups}
 }
 export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,prefix=""}:Props){
+ const {t}=useTranslation();
  const [status,setStatus]=useState<SettingsStatus|null>(null),[config,setConfig]=useState<Config>(defaultConfig),[key,setKey]=useState(''),[configBusy,setConfigBusy]=useState(false),[settingsMessage,setSettingsMessage]=useState(''),[settingsExpanded,setSettingsExpanded]=useState(false),[remember,setRemember]=useState(false),[savedKey,setSavedKey]=useState(false),[settingsLoaded,setSettingsLoaded]=useState(false);
  const restored=useRef(false);
  const [chosen,setChosen]=useState<string[]>([]),[message,setMessage]=useState(''),[turns,setTurns]=useState<Turn[]>([]),[busy,setBusy]=useState(false),[chatError,setChatError]=useState('');
@@ -131,66 +133,66 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,pr
   onPatch(p.layer_id,patch);
   setTurns(t=>t.map((item,i)=>i===turnIndex?{...item,applied:[...(item.applied??[]),p.layer_id]}:item));
  }
- const title=(id:string)=>layers.find(l=>l.id===id)?.title??'Слой недоступен';
- return <section className="assistant-panel" aria-label="ИИ ассистент">
-  <header className="assistant-heading"><Bot size={23}/><div className="assistant-heading-content"><h2>ИИ-ассистент карты</h2><p role="status">{status?.enabled?(status.configured?.model||'Серверная модель'):!settingsLoaded?'Подключение…':'Не настроен'}{savedKey?' · Ключ сохранён':''}</p></div><button type="button" className="secondary assistant-settings-button" aria-label="Настройки ИИ" aria-expanded={settingsExpanded} aria-controls="assistant-provider-settings" onClick={toggleSettings}><Settings size={17}/><span>Настройки</span></button></header>
-  {settingsMessage&&!settingsExpanded&&<p className="assistant-status" role="status">{settingsMessage}</p>}
-  {settingsExpanded&&<section className="assistant-section assistant-provider" id="assistant-provider-settings" aria-label="Подключение модели">
-   <h3>Подключение модели</h3>
-   {!settingsLoaded?<p className="assistant-note">Проверяем разрешение сервера…</p>:!status?.configuration_allowed?<><p className="assistant-note">Настройка через браузер закрыта. Включите <code>MAP_AI_ENABLE=auto</code> и <code>MAP_AI_UI_CONFIG=1</code>, перезапустите сервер и откройте Studio на localhost.</p><details className="assistant-config-help"><summary>Подробнее</summary><p className="small muted">Нужна сборка ai-provider, локальный Host и same-origin соединение. Для Docker NAT администратор может явно задать доверенный адрес <code>MAP_AI_UI_TRUSTED_PROXY_IP</code>. Или используйте серверные <code>MAP_AI_BASE_URL</code>, <code>MAP_AI_MODEL</code>, <code>MAP_AI_API_KEY</code>.</p></details>{localAuthority()&&<button type="button" className="secondary" onClick={clearLocal}><Trash2 size={15}/> Удалить локальные настройки</button>}</>:<div className="assistant-fields">
+ const title=(id:string)=>layers.find(l=>l.id===id)?.title??t('Слой недоступен');
+ return <section className="assistant-panel" aria-label={t("ИИ ассистент")}>
+  <header className="assistant-heading"><Bot size={23}/><div className="assistant-heading-content"><h2>{t("ИИ-ассистент карты")}</h2><p role="status">{status?.enabled?(status.configured?.model||t("Серверная модель")):!settingsLoaded?t("Подключение…"):t("Не настроен")}{savedKey?" "+t("· Ключ сохранён"):''}</p></div><button type="button" className="secondary assistant-settings-button" aria-label={t("Настройки ИИ")} aria-expanded={settingsExpanded} aria-controls="assistant-provider-settings" onClick={toggleSettings}><Settings size={17}/><span>{t("Настройки")}</span></button></header>
+  {settingsMessage&&!settingsExpanded&&<p className="assistant-status" role="status">{t(settingsMessage)}</p>}
+  {settingsExpanded&&<section className="assistant-section assistant-provider" id="assistant-provider-settings" aria-label={t("Подключение модели")}>
+   <h3>{t("Подключение модели")}</h3>
+   {!settingsLoaded?<p className="assistant-note">{t("Проверяем разрешение сервера…")}</p>:!status?.configuration_allowed?<><p className="assistant-note">{t("Настройка через браузер закрыта. Включите")+" "}<code>MAP_AI_ENABLE=auto</code>{" "+t("и")+" "}<code>MAP_AI_UI_CONFIG=1</code>{t(", перезапустите сервер и откройте Studio на localhost.")}</p><details className="assistant-config-help"><summary>{t("Подробнее")}</summary><p className="small muted">{t("Нужна сборка ai-provider, локальный Host и same-origin соединение. Для Docker NAT администратор может явно задать доверенный адрес")+" "}<code>MAP_AI_UI_TRUSTED_PROXY_IP</code>{t(". Или используйте серверные")+" "}<code>MAP_AI_BASE_URL</code>, <code>MAP_AI_MODEL</code>, <code>MAP_AI_API_KEY</code>.</p></details>{localAuthority()&&<button type="button" className="secondary" onClick={clearLocal}><Trash2 size={15}/>{" "+t("Удалить локальные настройки")}</button>}</>:<div className="assistant-fields">
     <fieldset disabled={configBusy}>
-     <label className="field">Провайдер<select aria-label="Провайдер ИИ" value={config.router} onChange={e=>setConfig(c=>({...c,router:e.target.value as Config['router'],token_field:e.target.value==='openrouter'?'max_tokens':'max_completion_tokens'}))}><option value="openai">OpenAI</option><option value="openrouter">OpenRouter</option></select></label>
-     <label className="field">Модель<input aria-label="Модель ИИ" value={config.model} onChange={e=>setConfig(c=>({...c,model:e.target.value}))} maxLength={160} placeholder="ID модели от провайдера"/></label>
-     <label className="field">API-ключ<input aria-label="API-ключ ИИ" type="password" autoComplete="new-password" spellCheck={false} value={key} onChange={e=>setKey(e.target.value)} maxLength={4096} placeholder={savedKey?'Ключ сохранён · введите новый для изменения':status?.key_set?'Ключ в памяти сервера · введите новый':'Вставьте ключ'}/></label>
-     {localAuthority()&&<><label className="checkbox-row"><input type="checkbox" checked={remember} onChange={e=>setRemember(e.target.checked)}/> Запомнить ключ на этом компьютере</label>{remember&&<p className="assistant-note">Ключ будет храниться в браузере без шифрования; его могут прочитать скрипты этого сайта или человек с доступом к профилю. Используйте только на доверенном компьютере.</p>}</>}
-     <details className="assistant-config-help"><summary>Дополнительные параметры</summary><div className="assistant-grid">
-      <label className="field">Таймаут, сек<input type="number" min={5} max={60} value={config.timeout_seconds} onChange={e=>setConfig(c=>({...c,timeout_seconds:Number(e.target.value)}))}/></label>
-      <label className="field">Лимит токенов<input type="number" min={128} max={2048} value={config.max_tokens} onChange={e=>setConfig(c=>({...c,max_tokens:Number(e.target.value)}))}/></label>
-      <label className="field">Запросов/мин<input type="number" min={1} max={30} value={config.rate_limit} onChange={e=>setConfig(c=>({...c,rate_limit:Number(e.target.value)}))}/></label>
-      <label className="field">Формат<select value={config.format} onChange={e=>setConfig(c=>({...c,format:e.target.value as Config['format']}))}><option value="json_schema">JSON Schema</option><option value="json_object">JSON Object</option></select></label>
-      <label className="field">Поле лимита<select value={config.token_field} onChange={e=>setConfig(c=>({...c,token_field:e.target.value as Config['token_field']}))}><option value="max_completion_tokens">completion tokens</option><option value="max_tokens">legacy max_tokens</option></select></label>
+     <label className="field">{t("Провайдер")}<select aria-label={t("Провайдер ИИ")} value={config.router} onChange={e=>setConfig(c=>({...c,router:e.target.value as Config['router'],token_field:e.target.value==='openrouter'?'max_tokens':'max_completion_tokens'}))}><option value="openai">OpenAI</option><option value="openrouter">OpenRouter</option></select></label>
+     <label className="field">{t("Модель")}<input aria-label={t("Модель ИИ")} value={config.model} onChange={e=>setConfig(c=>({...c,model:e.target.value}))} maxLength={160} placeholder={t("ID модели от провайдера")}/></label>
+     <label className="field">{t("API-ключ")}<input aria-label={t("API-ключ ИИ")} type="password" autoComplete="new-password" spellCheck={false} value={key} onChange={e=>setKey(e.target.value)} maxLength={4096} placeholder={savedKey?t("Ключ сохранён · введите новый для изменения"):status?.key_set?t("Ключ в памяти сервера · введите новый"):t("Вставьте ключ")}/></label>
+     {localAuthority()&&<><label className="checkbox-row"><input type="checkbox" checked={remember} onChange={e=>setRemember(e.target.checked)}/>{" "+t("Запомнить ключ на этом компьютере")}</label>{remember&&<p className="assistant-note">{t("Ключ будет храниться в браузере без шифрования; его могут прочитать скрипты этого сайта или человек с доступом к профилю. Используйте только на доверенном компьютере.")}</p>}</>}
+     <details className="assistant-config-help"><summary>{t("Дополнительные параметры")}</summary><div className="assistant-grid">
+      <label className="field">{t("Таймаут, сек")}<input type="number" min={5} max={60} value={config.timeout_seconds} onChange={e=>setConfig(c=>({...c,timeout_seconds:Number(e.target.value)}))}/></label>
+      <label className="field">{t("Лимит токенов")}<input type="number" min={128} max={2048} value={config.max_tokens} onChange={e=>setConfig(c=>({...c,max_tokens:Number(e.target.value)}))}/></label>
+      <label className="field">{t("Запросов/мин")}<input type="number" min={1} max={30} value={config.rate_limit} onChange={e=>setConfig(c=>({...c,rate_limit:Number(e.target.value)}))}/></label>
+      <label className="field">{t("Формат")}<select value={config.format} onChange={e=>setConfig(c=>({...c,format:e.target.value as Config['format']}))}><option value="json_schema">JSON Schema</option><option value="json_object">JSON Object</option></select></label>
+      <label className="field">{t("Поле лимита")}<select value={config.token_field} onChange={e=>setConfig(c=>({...c,token_field:e.target.value as Config['token_field']}))}><option value="max_completion_tokens">completion tokens</option><option value="max_tokens">legacy max_tokens</option></select></label>
      </div></details>
-     <div className="field-action"><button className="primary wide" disabled={!key.trim()||!validConfig(config)} onClick={()=>void configure()}>{status?.enabled?'Изменить':'Подключить'}</button><button className="secondary" onClick={()=>void configure(true)}><Trash2 size={15}/> Удалить</button></div>
+     <div className="field-action"><button className="primary wide" disabled={!key.trim()||!validConfig(config)} onClick={()=>void configure()}>{status?.enabled?t("Изменить"):t("Подключить")}</button><button className="secondary" onClick={()=>void configure(true)}><Trash2 size={15}/>{" "+t("Удалить")}</button></div>
     </fieldset>
-    <p className="assistant-note"><ShieldCheck size={13}/> Ключ не сохраняется в проектах. Проверка модели и возможные расходы только при отправке запроса.</p>
+    <p className="assistant-note"><ShieldCheck size={13}/>{" "+t("Ключ не сохраняется в проектах. Проверка модели и возможные расходы только при отправке запроса.")}</p>
    </div>}
-   {settingsMessage&&<p className="assistant-status" role="status">{settingsMessage}</p>}
+   {settingsMessage&&<p className="assistant-status" role="status">{t(settingsMessage)}</p>}
   </section>}
   {onProjectApply&&<ProjectStylePanel prefix={prefix} layers={layers} status={status} configBusy={configBusy} onApply={onProjectApply}/>}
-  <details className="assistant-section assistant-extra" open={!onProjectApply?true:undefined}><summary>Референс PDF и отдельные слои</summary><div className="assistant-fields">
+  <details className="assistant-section assistant-extra" open={!onProjectApply?true:undefined}><summary>{t("Референс PDF и отдельные слои")}</summary><div className="assistant-fields">
   <details className="assistant-section">
-   <summary><FileText size={15}/> PDF-референс · локальный разбор</summary>
+   <summary><FileText size={15}/>{" "+t("PDF-референс · локальный разбор")}</summary>
    <div className="assistant-fields">
-    <input aria-label="PDF референс" type="file" accept="application/pdf,.pdf" disabled={pdfBusy||busy} onChange={e=>{setFile(e.target.files?.[0]??null);setPdf(null);setIncludeReference(false);setIncludeImages(false)}}/>
-    <button className="secondary wide" disabled={!file||pdfBusy||busy} onClick={()=>void parsePdf()}>{pdfBusy?'Извлечение…':'Разобрать PDF локально'}</button>
-    {pdfError&&<p role="alert" className="assistant-status">{pdfError}</p>}
-    {pdf&&<><p className="assistant-note">Локально: {pdf.extracted_pages} из {pdf.pages} стр.{pdf.pages_truncated?' · остальные страницы не разобраны':''}{pdf.text_truncated?' · текст сокращён':''}. В модель ничего не отправлено.</p>
-     {pdf.images.map(i=><figure key={i.page} className="assistant-pdf"><img src={i.data_url} alt={'Предпросмотр PDF, страница '+i.page}/><figcaption>Страница {i.page}</figcaption></figure>)}
-     {pdf.image_warning&&<p className="assistant-note">Некоторые изображения недоступны.</p>}
-     <label className="field">Извлечённый текст<textarea aria-label="Извлечённый текст PDF" readOnly rows={5} value={pdf.text}/></label>
-     {!pdf.text.trim()&&<p className="assistant-note">Текст не извлечён. Для сканированных документов пока нет локального OCR. Если vision разрешён сервером, можно отдельно передать показанные изображения для визуального анализа.</p>}
-     <label className="checkbox-row"><input type="checkbox" checked={includeReference} disabled={busy||!pdf.text.trim()} onChange={e=>setIncludeReference(e.target.checked)}/> Передать извлечённый текст PDF при следующем запросе</label>
-     <label className="checkbox-row"><input type="checkbox" checked={includeImages} disabled={busy||!status?.pdf_vision||!status.configured||!pdf.vision_supported||!pdf.images.length} onChange={e=>setIncludeImages(e.target.checked)}/> Передать показанные изображения страниц PDF при следующем запросе</label><p className="assistant-note">На изображениях могут оставаться конфиденциальные надписи и координаты. Перед отправкой проверьте содержимое страниц.</p>
-     <p className="assistant-note">{status?.pdf_vision&&status.configured&&pdf.vision_supported?'Отметьте только если разрешаете передачу именно показанных растров внешнему провайдеру выбранной модели. Это отдельное разрешение от отправки текста. Модель должна поддерживать vision и выбранный формат ответа; запрос может тарифицироваться.':'Визуальный анализ отключён сервером или модель не настроена. Изображения остаются локальными.'} Оба разрешения действуют только на следующий запрос; исходный PDF и его метаданные не отправляются. Ответы, полученные с референсом, остаются в локальном диалоге и не включаются в последующую отправку истории.</p>
+    <input aria-label={t("PDF референс")} type="file" accept="application/pdf,.pdf" disabled={pdfBusy||busy} onChange={e=>{setFile(e.target.files?.[0]??null);setPdf(null);setIncludeReference(false);setIncludeImages(false)}}/>
+    <button className="secondary wide" disabled={!file||pdfBusy||busy} onClick={()=>void parsePdf()}>{pdfBusy?t("Извлечение…"):t("Разобрать PDF локально")}</button>
+    {pdfError&&<p role="alert" className="assistant-status">{t(pdfError)}</p>}
+    {pdf&&<><p className="assistant-note">{t("Локально: {count} из {total} стр.", {count:pdf.extracted_pages,total:pdf.pages})}{pdf.pages_truncated?" "+t("· остальные страницы не разобраны"):''}{pdf.text_truncated?" "+t("· текст сокращён"):''}{t(". В модель ничего не отправлено.")}</p>
+     {pdf.images.map(i=><figure key={i.page} className="assistant-pdf"><img src={i.data_url} alt={t("Предпросмотр PDF, страница {page}", {page:i.page})}/><figcaption>{t("Страница {page}", {page:i.page})}</figcaption></figure>)}
+     {pdf.image_warning&&<p className="assistant-note">{t("Некоторые изображения недоступны.")}</p>}
+     <label className="field">{t("Извлечённый текст")}<textarea aria-label={t("Извлечённый текст PDF")} readOnly rows={5} value={pdf.text}/></label>
+     {!pdf.text.trim()&&<p className="assistant-note">{t("Текст не извлечён. Для сканированных документов пока нет локального OCR. Если vision разрешён сервером, можно отдельно передать показанные изображения для визуального анализа.")}</p>}
+     <label className="checkbox-row"><input type="checkbox" checked={includeReference} disabled={busy||!pdf.text.trim()} onChange={e=>setIncludeReference(e.target.checked)}/>{" "+t("Передать извлечённый текст PDF при следующем запросе")}</label>
+     <label className="checkbox-row"><input type="checkbox" checked={includeImages} disabled={busy||!status?.pdf_vision||!status.configured||!pdf.vision_supported||!pdf.images.length} onChange={e=>setIncludeImages(e.target.checked)}/>{" "+t("Передать показанные изображения страниц PDF при следующем запросе")}</label><p className="assistant-note">{t("На изображениях могут оставаться конфиденциальные надписи и координаты. Перед отправкой проверьте содержимое страниц.")}</p>
+     <p className="assistant-note">{status?.pdf_vision&&status.configured&&pdf.vision_supported?t("Отметьте только если разрешаете передачу именно показанных растров внешнему провайдеру выбранной модели. Это отдельное разрешение от отправки текста. Модель должна поддерживать vision и выбранный формат ответа; запрос может тарифицироваться."):t("Визуальный анализ отключён сервером или модель не настроена. Изображения остаются локальными.")}{" "+t("Оба разрешения действуют только на следующий запрос; исходный PDF и его метаданные не отправляются. Ответы, полученные с референсом, остаются в локальном диалоге и не включаются в последующую отправку истории.")}</p>
     </>}
    </div>
   </details>
-  <div className="assistant-section"><strong>Слои для обсуждения ({selectedLayers.length}/8)</strong>
-   <div className="assistant-layers">{layers.map(l=><label key={l.id} className="checkbox-row"><input type="checkbox" checked={chosen.includes(l.id)} disabled={!chosen.includes(l.id)&&chosen.length>=8} onChange={()=>toggle(l.id)}/><span>{l.title}<small>{kindLabel[l.kind]||l.kind}</small></span></label>)}</div>
+  <div className="assistant-section"><strong>{t("Слои для обсуждения ({count}/8)", {count:selectedLayers.length})}</strong>
+   <div className="assistant-layers">{layers.map(l=><label key={l.id} className="checkbox-row"><input type="checkbox" checked={chosen.includes(l.id)} disabled={!chosen.includes(l.id)&&chosen.length>=8} onChange={()=>toggle(l.id)}/><span>{l.title}<small>{kindLabel[l.kind]?t(kindLabel[l.kind]):l.kind}</small></span></label>)}</div>
   </div>
   <div className="assistant-chat" aria-live="polite">
-   {turns.length===0&&<p className="assistant-note">Напишите: «Сделай лес приглушённым, выдели дороги и предложи группы слоёв».</p>}
-   {turns.map((t,i)=><article key={i} className={'chat-turn '+t.role}><strong>{t.role==='user'?'Вы':'ИИ'}</strong><p>{t.text}</p>
-    {t.result&&<><small>Предложения не применены автоматически.</small>{t.result.proposals.map(p=><div key={p.layer_id} className="assistant-proposal"><strong>{title(p.layer_id)}</strong>{p.style&&<span className="assistant-preview-colors">{[p.style.fill,p.style.stroke,p.style.point].map((c,j)=><i key={j} style={{background:'rgba('+c.slice(0,3).map(v=>Math.round(v*255)).join(',')+','+c[3]+')'}}/>)} ширина {p.style.width}px · радиус {p.style.radius}px</span>}{p.visible!==null&&<span>Видимость: {p.visible?'да':'нет'}</span>}{p.opacity!==null&&<span>Непрозрачность {Math.round(p.opacity*100)}%</span>}<button className="secondary wide" disabled={t.applied?.includes(p.layer_id)||!layers.some(l=>l.id===p.layer_id)} onClick={()=>apply(i,p)}>{t.applied?.includes(p.layer_id)?<><Check size={14}/> Применено к просмотру</>:'Применить к просмотру'}</button></div>)}
-    {t.result.groups.length>0&&<div className="assistant-proposal"><strong>Предложенные группы (только просмотр)</strong>{t.result.groups.map((g,j)=><p key={j}>{g.title}: {g.layer_ids.map(title).join(', ')}</p>)}</div>}</>}
+   {turns.length===0&&<p className="assistant-note">{t("Напишите: «Сделай лес приглушённым, выдели дороги и предложи группы слоёв».")}</p>}
+   {turns.map((turn,i)=><article key={i} className={'chat-turn '+turn.role}><strong>{turn.role==='user'?t("Вы"):t("ИИ")}</strong><p>{turn.text}</p>
+    {turn.result&&<><small>{t("Предложения не применены автоматически.")}</small>{turn.result.proposals.map(p=><div key={p.layer_id} className="assistant-proposal"><strong>{title(p.layer_id)}</strong>{p.style&&<span className="assistant-preview-colors">{[p.style.fill,p.style.stroke,p.style.point].map((c,j)=><i key={j} style={{background:'rgba('+c.slice(0,3).map(v=>Math.round(v*255)).join(',')+','+c[3]+')'}}/>)}{" "+t("ширина {width}px · радиус {radius}px",{width:p.style.width,radius:p.style.radius})}</span>}{p.visible!==null&&<span>{t("Видимость:")+" "}{p.visible?t("да"):t("нет")}</span>}{p.opacity!==null&&<span>{t("Непрозрачность {value}%", {value:Math.round(p.opacity*100)})}</span>}<button className="secondary wide" disabled={turn.applied?.includes(p.layer_id)||!layers.some(l=>l.id===p.layer_id)} onClick={()=>apply(i,p)}>{turn.applied?.includes(p.layer_id)?<><Check size={14}/>{" "+t("Применено к просмотру")}</>:t("Применить к просмотру")}</button></div>)}
+    {turn.result.groups.length>0&&<div className="assistant-proposal"><strong>{t("Предложенные группы (только просмотр)")}</strong>{turn.result.groups.map((g,j)=><p key={j}>{g.title}: {g.layer_ids.map(title).join(', ')}</p>)}</div>}</>}
    </article>)}
   </div>
-  {chatError&&<p className="assistant-status" role="alert">{chatError}</p>}
-  <label className="field">Сообщение<textarea rows={3} maxLength={2000} value={message} onChange={e=>setMessage(e.target.value)} placeholder="Опишите задачу"/></label>
-  <p className="assistant-note">Внешний запрос: текст, короткая история диалога, параметры выбранных слоёв; может тарифицироваться. Не вводите секреты.</p>
-  <button className="primary wide" disabled={!status?.enabled||busy||configBusy||pdfBusy||!selectedLayers.length||!message.trim()} onClick={()=>void send()}><Send size={15}/>{busy?'Запрос выполняется…':'Отправить ИИ (внешний запрос)'}</button>
-  <button className="text-button" disabled={busy||!turns.length} onClick={()=>{setTurns([]);setChatError('')}}>Очистить локальный диалог</button>
+  {chatError&&<p className="assistant-status" role="alert">{t(chatError)}</p>}
+  <label className="field">{t("Сообщение")}<textarea rows={3} maxLength={2000} value={message} onChange={e=>setMessage(e.target.value)} placeholder={t("Опишите задачу")}/></label>
+  <p className="assistant-note">{t("Внешний запрос: текст, короткая история диалога, параметры выбранных слоёв; может тарифицироваться. Не вводите секреты.")}</p>
+  <button className="primary wide" disabled={!status?.enabled||busy||configBusy||pdfBusy||!selectedLayers.length||!message.trim()} onClick={()=>void send()}><Send size={15}/>{busy?t("Запрос выполняется…"):t("Отправить ИИ (внешний запрос)")}</button>
+  <button className="text-button" disabled={busy||!turns.length} onClick={()=>{setTurns([]);setChatError('')}}>{t("Очистить локальный диалог")}</button>
  </div></details>
- {(active||agentVisited)&&<Suspense fallback={<p className="small muted">Загрузка инструментов агента…</p>}><GisAgentPanel prefix={prefix} active={active} layers={layers}/></Suspense>}
+ {(active||agentVisited)&&<Suspense fallback={<p className="small muted">{t("Загрузка инструментов агента…")}</p>}><GisAgentPanel prefix={prefix} active={active} layers={layers}/></Suspense>}
  </section>
 }

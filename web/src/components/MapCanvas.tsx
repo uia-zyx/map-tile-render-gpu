@@ -1,3 +1,4 @@
+import {useTranslation,translateIssue} from "../i18n";
 import {useEffect,useRef,useState,forwardRef,useImperativeHandle} from 'react';
 import OLMap from 'ol/Map';
 import View from 'ol/View';
@@ -29,6 +30,7 @@ type TileStats={loading:number;loaded:number;mvtLoaded:number;errors:number;last
 export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void;fitTerrain:(extent:Bounds)=>void};
 type Props={vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
+ const {t,language,setLanguage}=useTranslation();
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
  const reliefLayer=useRef<ImageLayer<ImageStatic>|null>(null);
  const sources=useRef(new Map<string,{layer:TileLayer<XYZ>;url:string;epoch:number;refresh:()=>void;off:()=>void}>());
@@ -92,7 +94,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
         const revoke=()=>{if(!urls.delete(obj))return;tile.removeEventListener('change',onRetire);image.removeEventListener('load',revoke);image.removeEventListener('error',revoke);URL.revokeObjectURL(obj);};
         urls.set(obj,revoke);
         try{tile.addEventListener('change',onRetire);image.addEventListener('load',revoke,{once:true});image.addEventListener('error',revoke,{once:true});image.src=obj;}catch(error){revoke();throw error;}
-       }catch(error){if(current()){if(l.id==='@shared'){counters.current.lastError=error instanceof Error?error.message:'Тайл недоступен';publish();}tile.setState(TileState.ERROR);}}
+       }catch(error){if(current()){if(l.id==='@shared'){counters.current.lastError=error instanceof Error?error.message:t("Тайл недоступен");publish();}tile.setState(TileState.ERROR);}}
        finally{if(pending.get(tile)===ctrl){pending.delete(tile);if(tile.getState()===TileState.EMPTY)retire(tile as ImageTile);}}
       };
       if(l.id==='@shared'){const lane=(nextLane++)%lanes.length;lanes[lane]=lanes[lane].then(run,run);}
@@ -170,20 +172,20 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  useImperativeHandle(ref,()=>({extent:()=>{const m=map.current;return m?clampBounds(m.getView().calculateExtent(m.getSize())):null;},currentView:()=>{const v=map.current?.getView(),center=v?.getCenter();if(!v||!center)return null;const [lon,lat]=toLonLat(center);return {lon,lat,zoom:Math.round(v.getZoom()??zoom)};},zoom:()=>Math.round(map.current?.getView().getZoom()??zoom),home,select:()=>callbacks.current.onSelecting(true),fitTerrain:extent=>map.current?.getView().fit(extent,{size:map.current.getSize(),padding:[65,40,65,40],maxZoom:19,duration:250})}));
  const shiftZoom=(delta:number)=>{const v=map.current?.getView();if(v)v.animate({zoom:Math.min(22,Math.max(0,(v.getZoom()??zoom)+delta)),duration:150});};
  const noLayers=!props.contours&&!(props.terrainPreview&&(props.terrainOpacity??.85)>0)&&!props.layers.some(l=>l.visible&&l.opacity>0&&layerAtZoom(l,zoom));
- return <section className={'map-panel'+(props.paper?' paper':'')} aria-label="Интерактивная карта">
-  <div id="map" ref={host} className={'map-canvas'+(props.selecting?' selecting':'')} tabIndex={0} aria-label="Карта EPSG:3857"/>
-  <div className="map-top"><div className="map-chip"><span className="status-dot"/><strong id="zoomLabel">z{zoom}</strong><span title="Номинальный масштаб XYZ, пиксель 0,28 мм">1:{Math.round(tileScaleDenominator(zoom)).toLocaleString("ru-RU")}</span><span>EPSG:3857</span></div><div className="map-chip tile-chip" id="tileStatus" role="status">{stats.loading?'Загрузка · '+stats.loading:props.vector?'MVT · '+stats.mvtLoaded+' · PNG · '+stats.loaded:'PNG · '+stats.loaded+' получено'}{stats.errors>0&&<span className="danger-text"> · ошибок {stats.errors}</span>}</div>{props.contours&&<div className="map-chip">Горизонтали · {props.contours.interval} м</div>}{props.terrainPreview&&<div className="map-chip" aria-label="Наложение рельефа"><Mountain size={14}/> Отмывка рельефа</div>}</div>
+ return <section className={'map-panel'+(props.paper?' paper':'')} aria-label={t("Интерактивная карта")}>
+  <div id="map" ref={host} className={'map-canvas'+(props.selecting?' selecting':'')} tabIndex={0} aria-label={t("Карта EPSG:3857")}/>
+  <div className="map-top"><div className="map-chip"><span className="status-dot"/><strong id="zoomLabel">z{zoom}</strong><span title={t("Номинальный масштаб XYZ, пиксель 0,28 мм")}>1:{Math.round(tileScaleDenominator(zoom)).toLocaleString(language==="en"?"en-US":"ru-RU")}</span><span>EPSG:3857</span></div><div className="map-chip tile-chip" id="tileStatus" role="status">{stats.loading?t("Загрузка · ")+stats.loading:props.vector?'MVT · '+stats.mvtLoaded+' · PNG · '+stats.loaded:'PNG · '+stats.loaded+t(" получено")}{stats.errors>0&&<span className="danger-text"> {t("· ошибок")} {stats.errors}</span>}</div>{props.contours&&<div className="map-chip">{t("Горизонтали ·")} {props.contours.interval} {t("м")}</div>}{props.terrainPreview&&<div className="map-chip" aria-label={t("Наложение рельефа")}><Mountain size={14}/> {t("Отмывка рельефа")}</div>}</div>
   <div className="map-controls">
-   <div className="tool-stack"><button title="Приблизить" aria-label="Приблизить" onClick={()=>shiftZoom(1)}><Plus/></button><button title="Отдалить" aria-label="Отдалить" onClick={()=>shiftZoom(-1)}><Minus/></button></div>
-   <div className="tool-stack"><button title="Исходный вид" aria-label="Исходный вид" onClick={home}><Home/></button><button title="Выбрать прямоугольник" id="regionTool" aria-label="Выбрать область" aria-pressed={props.selecting} onClick={()=>props.onSelecting(!props.selecting)}><SquareDashed/></button></div>
+   <div className="tool-stack"><button title={t("Приблизить")} aria-label={t("Приблизить")} onClick={()=>shiftZoom(1)}><Plus/></button><button title={t("Отдалить")} aria-label={t("Отдалить")} onClick={()=>shiftZoom(-1)}><Minus/></button></div>
+   <div className="tool-stack"><button title={t("Исходный вид")} aria-label={t("Исходный вид")} onClick={home}><Home/></button><button title={t("Выбрать прямоугольник")} id="regionTool" aria-label={t("Выбрать область")} aria-pressed={props.selecting} onClick={()=>props.onSelecting(!props.selecting)}><SquareDashed/></button></div>
   </div>
-  {props.selecting&&<div className="map-instruction"><LocateFixed size={16}/> Протяните прямоугольник на карте <button onClick={()=>props.onSelecting(false)}>Отмена</button></div>}
-  {props.vector&&stats.lastError&&!vectorPlan?.reason&&<div className="map-tile-error" role="alert">MVT: {stats.lastError}. Замена вектора на PNG не выполнялась.</div>}
-  {props.vector&&vectorPlan?.reason&&!props.selecting&&<div className="map-empty" role="alert"><Layers3 size={27}/><strong>Векторный режим недоступен</strong><span>{vectorPlan.reason}</span></div>}
-  {props.single&&props.shared&&stats.lastError&&<div className="map-tile-error" role="alert">Единый тайл: {stats.lastError}. Раздельные запросы не выполняются.</div>}
-  {props.single&&props.singleReason&&!noLayers&&!props.selecting&&<div className="map-empty" role="alert"><Layers3 size={27}/><strong>Единая карта недоступна</strong><span>{props.singleReason} Раздельные запросы не выполняются.</span></div>}
-  {noLayers&&!props.selecting&&!vectorPlan?.reason&&<div className="map-empty"><Layers3 size={27}/><strong>{props.loading?'Загрузка каталога':props.error?'Каталог недоступен':'На этом масштабе нет видимых слоёв'}</strong><span>{props.error||'Включите слои или измените масштаб.'}</span></div>}
-  {props.attribution&&<div className="map-attribution" aria-label="Источники карты">{props.attribution.includes('OpenStreetMap')&&props.attribution.includes('Copernicus')?<details><summary>© OpenStreetMap contributors · Copernicus DEM</summary><div>{props.attribution}</div></details>:props.attribution}</div>}
-  <div className="map-coords" id="coords">{Math.abs(coords[1]).toFixed(5)}° {coords[1]<0?'ю.ш.':'с.ш.'} · {Math.abs(coords[0]).toFixed(5)}° {coords[0]<0?'з.д.':'в.д.'}</div>
+  {props.selecting&&<div className="map-instruction"><LocateFixed size={16}/> {t("Протяните прямоугольник на карте")} <button onClick={()=>props.onSelecting(false)}>{t("Отмена")}</button></div>}
+  {props.vector&&stats.lastError&&!vectorPlan?.reason&&<div className="map-tile-error" role="alert">MVT: {translateIssue(t,stats.lastError)}{t(". Замена вектора на PNG не выполнялась.")}</div>}
+  {props.vector&&vectorPlan?.reason&&!props.selecting&&<div className="map-empty" role="alert"><Layers3 size={27}/><strong>{t("Векторный режим недоступен")}</strong><span>{vectorPlan.reason}</span></div>}
+  {props.single&&props.shared&&stats.lastError&&<div className="map-tile-error" role="alert">{t("Единый тайл:")} {translateIssue(t,stats.lastError)}{t(". Раздельные запросы не выполняются.")}</div>}
+  {props.single&&props.singleReason&&!noLayers&&!props.selecting&&<div className="map-empty" role="alert"><Layers3 size={27}/><strong>{t("Единая карта недоступна")}</strong><span>{props.singleReason} {t("Раздельные запросы не выполняются.")}</span></div>}
+  {noLayers&&!props.selecting&&!vectorPlan?.reason&&<div className="map-empty"><Layers3 size={27}/><strong>{props.loading?t("Загрузка каталога"):props.error?t("Каталог недоступен"):t("На этом масштабе нет видимых слоёв")}</strong><span>{(props.error?t(props.error):"")||t("Включите слои или измените масштаб.")}</span></div>}
+  {props.attribution&&<div className="map-attribution" aria-label={t("Источники карты")}>{props.attribution.includes('OpenStreetMap')&&props.attribution.includes('Copernicus')?<details><summary>© OpenStreetMap contributors · Copernicus DEM</summary><div>{props.attribution}</div></details>:props.attribution}</div>}
+  <div className="map-coords" id="coords">{Math.abs(coords[1]).toFixed(5)}° {coords[1]<0?t("ю.ш."):t("с.ш.")} · {Math.abs(coords[0]).toFixed(5)}° {coords[0]<0?t("з.д."):t("в.д.")}</div>
  </section>;
 });

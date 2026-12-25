@@ -1,3 +1,4 @@
+import {translate} from "./i18n";
 import {normalizeBlendMode} from "./blendDomain";
 import type {BlendMode,Layer,Renderer,Style} from './types';
 import {hex,tileUrl,layerAtZoom} from './domain';
@@ -14,12 +15,12 @@ export function possibleSharedOverlay(l:Layer){
 export function sharedSelection(layers:Layer[],priority:Record<string,number>,buffer:number,advertised?:number,previewLimit?:number):{config:SharedComposite|null;reason:string}{
  const active=layers.filter(l=>l.visible&&l.opacity>0);
  const max=Number.isInteger(previewLimit)&&previewLimit!>0?Math.min(previewLimit!,MAX_COMPOSITE_LAYERS):sharedLayerLimit(advertised);
- if(!active.length||active.length>max)return {config:null,reason:`Включите от 1 до ${max} слоёв; остальные отключите.`};
+ if(!active.length||active.length>max)return {config:null,reason:translate("Включите от 1 до {max} слоёв; остальные отключите.",{max})};
  const changedBlend=(l:Layer)=>normalizeBlendMode(l.blend_mode)!==normalizeBlendMode(l.serverBlendMode);
  const dirty=active.some(l=>l.override!=null||l.serverOpacity===undefined||l.opacity!==l.serverOpacity||changedBlend(l));
- if(dirty&&!previewLimit)return {config:null,reason:'Сохраните стили, прозрачность и смешивание в проекте или отмените несохранённые изменения.'};
+ if(dirty&&!previewLimit)return {config:null,reason:translate('Сохраните стили, прозрачность и смешивание в проекте или отмените несохранённые изменения.')};
  const values=active.map((l,i)=>Object.prototype.hasOwnProperty.call(priority,l.id)?priority[l.id]:i);
- if(!Number.isFinite(buffer)||buffer<0||buffer>32||values.some(v=>!Number.isInteger(v)||v< -1000||v>1000))return {config:null,reason:'Отступ 0–32 px, приоритеты –1000…1000.'};
+ if(!Number.isFinite(buffer)||buffer<0||buffer>32||values.some(v=>!Number.isInteger(v)||v< -1000||v>1000))return {config:null,reason:translate('Отступ 0–32 px, приоритеты –1000…1000.')};
  const config:SharedComposite={layers:active.map(l=>l.id),priorities:values,buffer};
  // Short saved requests retain GET and the same cache entry. Large maps and
  // drafts use bounded JSON. No style is persisted by the preview endpoint.

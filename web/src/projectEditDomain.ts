@@ -1,3 +1,4 @@
+import {translate} from "./i18n";
 import {validHillshadeSettings} from './hillshadeDomain';
 import {isBlendMode} from "./blendDomain";
 import type {ProjectDraft,ProjectNode,ProjectSource,Style,Layer,Catalog,ScaleRange} from './types';
@@ -19,7 +20,7 @@ export function assetTitle(asset:AssetRef):string{
  const basename=asset.path.split('/').pop()??asset.path;
  const name=basename.replace(/-[0-9a-f]{16}(?=\.[^.]+$)/,'');
  const revision=basename.match(/-([0-9a-f]{16})(?=\.[^.]+$)/)?.[1];
- return name+' · '+(assetKind(asset)==='vector'?'Вектор':'Снимок')+' · '+(asset.size_bytes/1024/1024).toFixed(2)+' МБ'+(revision?' · '+revision.slice(0,6):'');
+ return name+' · '+(assetKind(asset)==='vector'?translate('Вектор'):translate('Снимок'))+' · '+(asset.size_bytes/1024/1024).toFixed(2) +translate(' МБ')+(revision?' · '+revision.slice(0,6):'');
 }
 export function suggestedSourceId(path:string,sources:ProjectSource[]):string{
  const stem=(path.split('/').pop()??'dataset').replace(/-[0-9a-f]{16}(?=\.[^.]+$)/,'').replace(/\.[^.]+$/,'').replace(/[^a-zA-Z0-9_-]/g,'_').slice(0,40)||'dataset';
@@ -88,7 +89,7 @@ export function duplicateNode(nodes:ProjectNode[],id:string):{nodes:ProjectNode[
   if(mask)copy.style.spatial_mask={...mask,sources:mask.sources.map(s=>({...s,layer_id:ids.get(s.layer_id)??s.layer_id}))};
   return {...copy,id:nextId};
  };
- const copy=clone(found.node);copy.title=copy.title+' — копия';
+ const copy=clone(found.node);copy.title=copy.title +translate(' — копия');
  return {nodes:addNode(nodes,found.parent,copy),id:copy.id};
 }
 export function bindingFor(source:ProjectSource|undefined,inputs:ActiveInputs|null):{source_id:string;table_id:string}|null{
