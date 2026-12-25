@@ -4,8 +4,18 @@ import type {ProjectDraft,ProjectNode,ProjectSource,Style,Layer,Catalog,ScaleRan
 import {validScaleRange,intersectScaleRanges} from "./domain";
 export type ActiveInputs={configured:Layer[];catalog:Catalog};
 export type AssetRef={path:string;size_bytes:number};
-export type UploadedAsset=AssetRef&{created:boolean;metadata:{kind:'vector';feature_count:number;geometry_type:string;crs:string}|{kind:'raster';width:number;height:number;bands:number;bounds_wgs84:number[]}};
-export const DATASET_FORMATS='.geojson,.tif,.tiff';
+export type UploadedAsset=AssetRef&{created:boolean;metadata:{kind:'vector';feature_count:number;geometry_type:string;crs:string;imported_from?:{format:'geopackage';layer:string;source_crs:string;source_sha256:string}}|{kind:'raster';width:number;height:number;bands:number;bounds_wgs84:number[]}};
+export const DATASET_FORMATS='.geojson,.gpkg,.tif,.tiff';
+export const isGeoPackage=(filename:string)=>/\.gpkg$/i.test(filename);
+export type GeoPackageCatalog={layers:{name:string;geometry_type:string;source_epsg:number}[];unsupported_layers:number};
+export function parseGeoPackageCatalog(value:unknown):GeoPackageCatalog{
+ const v=value as GeoPackageCatalog|null;
+ if(!v||!Array.isArray(v.layers)||v.layers.length<1||v.layers.length>64||!Number.isInteger(v.unsupported_layers)||v.unsupported_layers<0||v.unsupported_layers+v.layers.length>64||
+    v.layers.some(l=>!l||typeof l.name!=='string'||!l.name||new TextEncoder().encode(l.name).length>200||
+      typeof l.geometry_type!=='string'||!l.geometry_type||!Number.isInteger(l.source_epsg)||l.source_epsg<1||l.source_epsg>999999)||
+    new Set(v.layers.map(l=>l.name)).size!==v.layers.length)throw Error('Некорректный список слоёв GeoPackage.');
+ return v;
+}
 export function assetKind(asset:AssetRef):'vector'|'raster'|null{
  if(asset.size_bytes<1)return null;
  if(asset.path.startsWith('data/')&&/\.geojson$/i.test(asset.path)&&asset.size_bytes<=8*1024*1024)return 'vector';
@@ -13,7 +23,7 @@ export function assetKind(asset:AssetRef):'vector'|'raster'|null{
  return null;
 }
 export function uploadLimit(filename:string):number{
- return /\.geojson$/i.test(filename)?8*1024*1024:/\.tiff?$/i.test(filename)?32*1024*1024:0;
+ return /\.geojson$/i.test(filename)?8*1024*1024:/\.tiff?$/i.test(filename)||isGeoPackage(filename)?32*1024*1024:0;
 }
 export function assetTitle(asset:AssetRef):string{
  const basename=asset.path.split('/').pop()??asset.path;

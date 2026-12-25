@@ -85,6 +85,7 @@ jobs:
           /usr/bin/python3 tests/project_store_http_smoke.py target/debug/map-tile-render-gpu config.json
           /usr/bin/python3 tests/project_scope_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_data_upload_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/project_gpkg_upload_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/hillshade_controls_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_cache_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/shared_composite_http_smoke.py target/debug/map-tile-render-gpu
@@ -138,6 +139,29 @@ jobs:
           curl -f localhost:8080/layers
           curl -f localhost:8080/ | grep -q 'id="root"'
           curl -f localhost:8080/docs | grep -q "Документация движка"
+      - name: Actual Debian GeoPackage import
+        run: |
+          set -euo pipefail
+          docker compose exec -T renderer sh -eu -c '
+            d=$(mktemp -d)
+            trap "rm -rf $d" EXIT
+            printf "%s" "{\"type\":\"Point\",\"coordinates\":[0,0]}" > "$d/point.geojson"
+            ogr2ogr -f GPKG -nln parks -t_srs EPSG:3857 "$d/data.gpkg" "$d/point.geojson"
+            cat "$d/data.gpkg"
+          ' > "$RUNNER_TEMP/map-ci.gpkg"
+          curl -fsS -X POST -H 'Content-Type: application/json' --data '{"title":"GeoPackage CI","clone_configured":false}' localhost:8080/api/projects/gpkg-ci
+          curl -fsS -X POST -H 'Content-Type: application/octet-stream' --data-binary @"$RUNNER_TEMP/map-ci.gpkg" 'localhost:8080/api/projects/gpkg-ci/assets/inspect?name=ci.gpkg' | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["layers"]==[{"name":"parks","geometry_type":"POINT","source_epsg":3857}]'
+          curl -fsS -X POST -H 'Content-Type: application/octet-stream' --data-binary @"$RUNNER_TEMP/map-ci.gpkg" 'localhost:8080/api/projects/gpkg-ci/assets/import?name=ci.gpkg&layer=parks' > "$RUNNER_TEMP/map-gpkg.json"
+          python3 - "$RUNNER_TEMP/map-gpkg.json" <<'PY'
+          import json,sys
+          p=sys.argv[1]
+          x=json.load(open(p))
+          assert x["created"] and x["metadata"]["feature_count"]==1 and x["metadata"]["imported_from"]["source_crs"]=="EPSG:3857"
+          json.dump({"title":"GeoPackage CI","sources":[{"kind":"asset","id":"parks","path":x["path"]}],"nodes":[{"kind":"layer","id":"parks","title":"Parks","source_id":"parks","style":{"point":[1,0,0,1]}}]},open(p,"w"))
+          PY
+          curl -fsS -X PUT -H 'Content-Type: application/json' --data-binary @"$RUNNER_TEMP/map-gpkg.json" localhost:8080/api/projects/gpkg-ci
+          curl -fsS 'localhost:8080/api/projects/gpkg-ci/tiles/parks/0/0/0.png?renderer=cpu' > "$RUNNER_TEMP/map-gpkg.png"
+          python3 -c 'from pathlib import Path; import sys; assert Path(sys.argv[1]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")' "$RUNNER_TEMP/map-gpkg.png"
       - name: Actual one-file CPU launcher switch
         run: |
           MAP_UID=$(id -u) MAP_GID=$(id -g) /usr/bin/python3 tools/start_renderer.py --mode cpu --skip-build

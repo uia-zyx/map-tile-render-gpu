@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {effectiveScaleRange,addNode,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,suggestedSourceId} from './projectEditDomain';
+import {effectiveScaleRange,addNode,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,parseGeoPackageCatalog,isGeoPackage,suggestedSourceId} from './projectEditDomain';
 import type {ProjectDraft,ProjectNode} from './types';
 describe('project structure',()=>{
  const leaf:ProjectNode={kind:'layer',id:'road',title:'Дороги',source_id:'roads',style:defaultStyle(),visible:true,opacity:1,min_zoom:0,max_zoom:22};
@@ -55,5 +55,19 @@ describe('project file library',()=>{
   expect(uploadLimit('map.zip')).toBe(0);
   expect(assetTitle({path:'images/uploads/photo-1234567890abcdef.tif',size_bytes:100})).toContain('photo.tif · Снимок');
   expect(suggestedSourceId('data/uploads/parks-1234567890abcdef.geojson',[{kind:'asset',id:'parks',path:'data/parks.geojson'}])).toBe('parks_2');
+ });
+});
+
+describe('GeoPackage inspect result',()=>{
+ it('permits a bounded container and normalized GeoJSON only',()=>{
+  expect(isGeoPackage('layers.GPKG')).toBe(true);
+  expect(uploadLimit('layers.gpkg')).toBe(32*1024*1024);
+  expect(assetKind({path:'data/uploads/layers.gpkg',size_bytes:100})).toBeNull();
+ });
+ it('keeps real layer names and refuses malformed/duplicate lists',()=>{
+  const l={name:'Парки 3857',geometry_type:'POLYGON',source_epsg:3857};
+  expect(parseGeoPackageCatalog({layers:[l],unsupported_layers:1}).layers[0]).toEqual(l);
+  for(const value of [null,{layers:[],unsupported_layers:0},{layers:[l,l],unsupported_layers:0},{layers:[{...l,source_epsg:0}],unsupported_layers:0},{layers:[l],unsupported_layers:64}])
+   expect(()=>parseGeoPackageCatalog(value)).toThrow();
  });
 });

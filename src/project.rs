@@ -967,21 +967,20 @@ async fn scoped_list_assets(
 #[serde(deny_unknown_fields)]
 struct UploadQuery {
     name: String,
+    layer: Option<String>,
 }
-async fn upload_dataset(
-    State(s): State<ProjectStore>,
-    AxPath(key): AxPath<String>,
-    Query(query): Query<UploadQuery>,
-    req: Request,
-) -> Reply<Value> {
-    use crate::project_upload::{self, Format};
-    require_active(&s, &key).await?;
-    let format = Format::from_name(&query.name).map_err(|_| {
+fn upload_format(name: &str) -> std::result::Result<crate::project_upload::Format, ApiError> {
+    crate::project_upload::Format::from_name(name).map_err(|_| {
         ApiError(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "supported files: .geojson and georeferenced .tif/.tiff",
+            "supported files: .geojson, .gpkg vector and georeferenced .tif/.tiff",
         )
-    })?;
+    })
+}
+async fn dataset_body(
+    req: Request,
+    limit: usize,
+) -> std::result::Result<axum::body::Bytes, ApiError> {
     if req
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
@@ -993,15 +992,9 @@ async fn upload_dataset(
             "use application/octet-stream",
         ));
     }
-    let _permit = s
-        .inner
-        .upload_permits
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "dataset import busy"))?;
-    let data = tokio::time::timeout(
+    tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        axum::body::to_bytes(req.into_body(), format.limit()),
+        axum::body::to_bytes(req.into_body(), limit),
     )
     .await
     .map_err(|_| ApiError(StatusCode::REQUEST_TIMEOUT, "dataset upload timeout"))?
@@ -1010,15 +1003,86 @@ async fn upload_dataset(
             StatusCode::PAYLOAD_TOO_LARGE,
             "dataset exceeds upload limit",
         )
-    })?;
-    let (data, meta) = project_upload::validate(format, data).await.map_err(|e| {
-        tracing::debug!(error=%e,"dataset validation failed");
-        ApiError(
+    })
+}
+fn dataset_error(e: anyhow::Error) -> ApiError {
+    tracing::debug!(error=%e,"dataset validation failed");
+    ApiError(StatusCode::BAD_REQUEST,
+        "invalid dataset: check selected vector layer, geometry, CRS, image bands and supported size")
+}
+async fn inspect_dataset(
+    State(s): State<ProjectStore>,
+    AxPath(key): AxPath<String>,
+    Query(query): Query<UploadQuery>,
+    req: Request,
+) -> Reply<Value> {
+    use crate::project_upload::{self, Format};
+    require_active(&s, &key).await?;
+    let format = upload_format(&query.name)?;
+    if format != Format::Geopackage || query.layer.is_some() {
+        return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            "invalid GeoJSON or GeoTIFF: check geometry, CRS, image bands and supported size",
+            "inspect a vector GeoPackage before selecting a layer",
+        ));
+    }
+    let _permit = s
+        .inner
+        .upload_permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "dataset import busy"))?;
+    let data = dataset_body(req, format.limit()).await?;
+    let catalog = project_upload::inspect_gpkg(&data)
+        .await
+        .map_err(dataset_error)?;
+    Ok(Json(
+        serde_json::to_value(catalog).map_err(|e| failed(e.into()))?,
+    ))
+}
+async fn upload_dataset(
+    State(s): State<ProjectStore>,
+    AxPath(key): AxPath<String>,
+    Query(query): Query<UploadQuery>,
+    req: Request,
+) -> Reply<Value> {
+    use crate::project_upload::{self, Format};
+    require_active(&s, &key).await?;
+    let format = upload_format(&query.name)?;
+    if (format == Format::Geopackage) != query.layer.is_some() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "select exactly one layer for GeoPackage only",
+        ));
+    }
+    let _permit = s
+        .inner
+        .upload_permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "dataset import busy"))?;
+    let data = dataset_body(req, format.limit()).await?;
+    let (data, meta) = project_upload::validate(format, data, query.layer.as_deref())
+        .await
+        .map_err(dataset_error)?;
+    let name = if let Some(layer) = query.layer {
+        // Preserve part of both dataset and selected layer names in the
+        // human-readable stem; the actual filename is server sanitized.
+        format!(
+            "{}-{}.geojson",
+            query
+                .name
+                .rsplit_once('.')
+                .map(|x| x.0)
+                .unwrap_or_default()
+                .chars()
+                .take(15)
+                .collect::<String>(),
+            layer.chars().take(16).collect::<String>()
         )
-    })?;
-    let path = format.asset_path(&query.name, &data);
+    } else {
+        query.name
+    };
+    let path = format.asset_path(&name, &data);
     let size = data.len();
     let result = blocking(s, move |s| {
         let created = s.persist_upload(&key, &path, &data).map_err(|e| {
@@ -1074,6 +1138,7 @@ pub fn active_storage_router(store: ProjectStore) -> Router {
     Router::new()
         .route("/api/projects/{id}/assets", get(scoped_list_assets))
         .route("/api/projects/{id}/assets/import", post(upload_dataset))
+        .route("/api/projects/{id}/assets/inspect", post(inspect_dataset))
         .route("/api/projects/{id}/styles", get(scoped_list_styles))
         .route(
             "/api/projects/{id}/styles/{name}",
