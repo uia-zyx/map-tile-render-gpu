@@ -25,3 +25,5 @@ pub mod spatial_mask;
 mod project_upload;
 
 pub mod cuda;
+
+pub mod style_expr;

@@ -355,6 +355,45 @@ try{
  console.log('WORKSPACE LOCALIZATION PASS: live RU→EN preserved unsaved drag, native save and EN CRUD, three workspaces, guide search, native English docs, reload persistence, mobile fit, back to RU.');
 
 
+ // No-code data-dependent style expressions on the existing real PostGIS layer.
+ await viewport(1440,900);
+ await navigate('/studio?project='+project+'&workspace=map&lang=ru');
+ await until('!!document.querySelector('+JSON.stringify('[data-node-id="'+leaf.id+'"] .layer-name')+')','expression layer ready');
+ await click('[data-node-id="'+leaf.id+'"] .layer-name');
+ await until('!!document.querySelector(".expression-editor")','native expression capability');
+ const beforeExpression=await digest();
+ await clickText('.expression-editor summary','Правила оформления');
+ await choose('Свойство правила','point');
+ await clickText('.expression-editor button','Добавить выражение');
+ await choose('Способ вычисления','match');
+ await until('!!document.querySelector(\'select[aria-label="Поле выражения"] option[value="id"]\')','actual PostGIS attribute metadata');
+ await choose('Поле выражения','id');
+ await enter('input[aria-label="Ключ категории 1"]','B');
+ await evaluate(`(()=>{const e=document.querySelector('input[aria-label="Результат 1 цвет"]');const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;set.call(e,'#ff0000');e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
+ await choose('Свойство правила','radius');
+ await clickText('.expression-editor button','Добавить выражение');
+ await choose('Способ вычисления','interpolate');
+ await enter('input[aria-label="Результат 1"]','3');
+ await enter('input[aria-label="Результат 2"]','12');
+ await screenshot('workspace-style-expression-editor');
+ await until('document.querySelector(".editor-actions button.primary")?.disabled===false','valid typed rule ready');
+ await clickText('.editor-actions button','Применить');
+ await until('document.querySelector(".studio-project-title .pending")!==null','expression applied as a draft');
+ await click('button[aria-label="Сохранить настройки проекта"]');
+ await until('document.querySelector(".studio-project-title .pending")===null','expression saved');
+ const expressionSaved=projectNode((await readProject()).nodes,'Точки региона').style.expressions;
+ assert.equal(expressionSaved.point.op,'match');assert.equal(expressionSaved.point.input.field,'id');assert.equal(expressionSaved.point.branches[0].key,'B');assert.deepEqual(expressionSaved.point.branches[0].value,[1,0,0,1]);
+ assert.equal(expressionSaved.radius.op,'interpolate');assert.deepEqual(expressionSaved.radius.stops.map(r=>r.value),[3,12]);
+ assert.notEqual(await digest(),beforeExpression,'native saved point PNG changes with expressions');
+ await navigate('/studio?project='+project+'&workspace=map&lang=ru');
+ await until(mapRendered,'native expression composite after reload');
+ await click('button[aria-label="Условные знаки"]');
+ await until('!!document.querySelector(".legend-rules") && document.querySelector(".legend-rules").textContent.includes("id =")','actual rule legend');
+ await screenshot('workspace-style-expression-legend');
+ await click('button[aria-label="Закрыть инструмент карты"]');
+ await screenshot('workspace-style-expression-map');
+ assert.ok(await evaluate(noOverflow));
+ console.log('WORKSPACE STYLE EXPRESSIONS PASS: actual PostGIS field, match color, zoom radius interpolation, persisted project PNG changed, reload and configured legend.');
  // Actual project DEM upload, GDAL-derived raster/contour assets, one persistent activation.
  const demFile=process.argv[4];
  if(demFile){

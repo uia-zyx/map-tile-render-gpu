@@ -1,0 +1,364 @@
+//! Bounded, purely typed feature-paint expressions. No executable expressions,
+//! SQL, arbitrary field traversal or recursive expression trees are accepted.
+use anyhow::{bail, ensure, Result};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Number, Value};
+use geojson::JsonObject;
+
+const MAX_BRANCHES: usize = 16;
+const MAX_CONDITIONS: usize = 8;
+const MAX_ROWS: usize = 128;
+const MAX_SCALAR_NUMBER: f64 = 1e12;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Input {
+    Field { field: String },
+    Zoom,
+}
+#[derive(Clone, Copy)]
+enum InputValue<'a> {
+    Missing,
+    Property(&'a Value),
+    Zoom(u8),
+}
+impl Input {
+    fn validate(&self) -> Result<()> {
+        if let Self::Field { field } = self {
+            ensure!(
+                !field.trim().is_empty() && field.len() <= 128
+                    && field.split('.').count() <= 4
+                    && field.split('.').all(|part| !part.trim().is_empty()
+                        && part.len() <= 64
+                        && part.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '-' | ' '))),
+                "invalid expression field path"
+            );
+        }
+        Ok(())
+    }
+    fn value<'a>(&self, props: &'a JsonObject, z: u8) -> InputValue<'a> {
+        match self {
+            Self::Zoom => InputValue::Zoom(z),
+            Self::Field { field } => crate::geometry::feature_property(props, field)
+                .map_or(InputValue::Missing, InputValue::Property),
+        }
+    }
+}
+
+fn scalar(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) => true,
+        Value::String(s) => s.len() <= 128 && !s.chars().any(char::is_control),
+        Value::Number(n) => n.as_f64().is_some_and(|v|v.is_finite() && v.abs()<=MAX_SCALAR_NUMBER),
+        _ => false,
+    }
+}
+fn numeric(value: &Value) -> Option<f64> {
+    value.as_f64()
+        .or_else(|| {
+            let value = value.as_str()?;
+            if value.len() > 64 || value.chars().any(char::is_control) {
+                return None;
+            }
+            value.trim().parse::<f64>().ok()
+        })
+        .filter(|v| v.is_finite())
+}
+fn integer(n: &Number) -> Option<i128> {
+    n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from))
+}
+fn number_eq(a: &Number, b: &Number) -> bool {
+    // Preserve exact integer equality for large IDs; numerically equal
+    // integer/float variants (e.g. 1 and 1.0) still have the same scalar type.
+    match (integer(a), integer(b)) {
+        (Some(a), Some(b)) => a == b,
+        (Some(i), None) => b.as_f64().is_some_and(|v| v.is_finite() && v.fract() == 0. && v as i128 == i),
+        (None, Some(i)) => a.as_f64().is_some_and(|v| v.is_finite() && v.fract() == 0. && v as i128 == i),
+        (None, None) => a.as_f64() == b.as_f64(),
+    }
+}
+fn scalar_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => number_eq(a, b),
+        (Value::Null, Value::Null) => true,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        _ => false,
+    }
+}
+impl InputValue<'_> {
+    fn is_null(self) -> bool {
+        matches!(self, Self::Missing | Self::Property(Value::Null))
+    }
+    fn equals(self, rhs: &Value) -> bool {
+        match self {
+            Self::Missing => false,
+            Self::Property(lhs) => scalar_eq(lhs, rhs),
+            Self::Zoom(z) => rhs.as_f64() == Some(f64::from(z)),
+        }
+    }
+    fn comparable(self) -> bool {
+        !matches!(self, Self::Missing | Self::Property(Value::Array(_) | Value::Object(_)))
+    }
+    fn number(self) -> Option<f64> {
+        match self {
+            Self::Property(value) => numeric(value),
+            Self::Zoom(z) => Some(f64::from(z)),
+            Self::Missing => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConditionOp { Eq, Ne, Lt, Lte, Gt, Gte, IsNull, IsNotNull }
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Condition {
+    input: Input,
+    op: ConditionOp,
+    // Preserve explicit JSON null rather than conflating it with a missing
+    // field in the condition definition. is_null takes no value at all.
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    value: Option<Value>,
+}
+fn present_value<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+impl Condition {
+    fn validate(&self) -> Result<()> {
+        self.input.validate()?;
+        match self.op {
+            ConditionOp::IsNull | ConditionOp::IsNotNull => {
+                ensure!(self.value.is_none(), "null tests do not take a value");
+            }
+            ConditionOp::Eq | ConditionOp::Ne => {
+                ensure!(self.value.as_ref().is_some_and(scalar), "comparison requires a bounded scalar value");
+            }
+            _ => {
+                ensure!(self.value.as_ref().is_some_and(|v| scalar(v) && numeric(v).is_some_and(|n|n.abs()<=MAX_SCALAR_NUMBER)),
+                    "ordered comparison requires a finite numeric value");
+            }
+        }
+        Ok(())
+    }
+    fn applies(&self, props: &JsonObject, z: u8) -> bool {
+        let v = self.input.value(props, z);
+        match self.op {
+            ConditionOp::IsNull => v.is_null(),
+            ConditionOp::IsNotNull => !v.is_null(),
+            ConditionOp::Eq => self.value.as_ref().is_some_and(|q| v.equals(q)),
+            ConditionOp::Ne => v.comparable() && self.value.as_ref().is_some_and(|q| !v.equals(q)),
+            op => {
+                let Some((a,b))=v.number().zip(self.value.as_ref().and_then(numeric)) else { return false; };
+                match op {
+                    ConditionOp::Lt => a < b,
+                    ConditionOp::Lte => a <= b,
+                    ConditionOp::Gt => a > b,
+                    ConditionOp::Gte => a >= b,
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode { All, Any }
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaseBranch<T> {
+    conditions: Vec<Condition>,
+    mode: Mode,
+    value: T,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchBranch<T> { key: Value, value: T }
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stop<T> { at: f64, value: T }
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Expression<T> {
+    Literal { value: T },
+    Case { branches: Vec<CaseBranch<T>>, fallback: T },
+    Match { input: Input, branches: Vec<MatchBranch<T>>, fallback: T },
+    Step { input: Input, stops: Vec<Stop<T>>, fallback: T },
+    Interpolate { input: Input, stops: Vec<Stop<T>>, fallback: T },
+}
+pub(crate) trait ExpressionValue: Copy {
+    fn interpolate(a: Self,b: Self,t:f64) -> Self;
+}
+impl ExpressionValue for f64 {
+    fn interpolate(a: Self,b: Self,t:f64) -> Self { a+(b-a)*t }
+}
+impl ExpressionValue for [f32;4] {
+    fn interpolate(a: Self,b: Self,t:f64) -> Self {
+        std::array::from_fn(|i| (f64::from(a[i])+(f64::from(b[i])-f64::from(a[i]))*t) as f32)
+    }
+}
+impl<T:ExpressionValue> Expression<T> {
+    fn validate(&self,valid:impl Fn(T)->bool) -> Result<usize> {
+        let rows = match self {
+            Self::Literal{value} => { ensure!(valid(*value),"expression value out of range"); 1 }
+            Self::Case{branches,fallback} => {
+                ensure!((1..=MAX_BRANCHES).contains(&branches.len()) && valid(*fallback),"invalid case branches or fallback");
+                let mut count=branches.len();
+                for b in branches {
+                    ensure!((1..=MAX_CONDITIONS).contains(&b.conditions.len()) && valid(b.value),"invalid case conditions or value");
+                    count+=b.conditions.len();
+                    for c in &b.conditions { c.validate()?; }
+                }
+                count
+            }
+            Self::Match{input,branches,fallback} => {
+                input.validate()?;
+                ensure!((1..=MAX_BRANCHES).contains(&branches.len()) && valid(*fallback),"invalid match branches or fallback");
+                for (i,b) in branches.iter().enumerate() {
+                    ensure!(scalar(&b.key) && valid(b.value),"invalid match key or value");
+                    ensure!(!branches[..i].iter().any(|a| scalar_eq(&a.key,&b.key)),"duplicate expression match key");
+                }
+                branches.len()
+            }
+            Self::Step{input,stops,fallback}|Self::Interpolate{input,stops,fallback} => {
+                input.validate()?;
+                let minimum=if matches!(self,Self::Interpolate{..}){2}else{1};
+                ensure!((minimum..=MAX_BRANCHES).contains(&stops.len()) && valid(*fallback),"invalid expression stops or fallback");
+                for (i,s) in stops.iter().enumerate(){
+                    ensure!(s.at.is_finite() && s.at.abs()<=MAX_SCALAR_NUMBER && valid(s.value) && (i==0 || stops[i-1].at<s.at),
+                        "expression stops must be strictly increasing and finite");
+                }
+                stops.len()
+            }
+        };
+        Ok(rows)
+    }
+    pub(crate) fn evaluate(&self,props:&JsonObject,z:u8) -> T {
+        match self {
+            Self::Literal{value} => *value,
+            Self::Case{branches,fallback} => branches.iter().find(|b| match b.mode {
+                Mode::All => b.conditions.iter().all(|c|c.applies(props,z)),
+                Mode::Any => b.conditions.iter().any(|c|c.applies(props,z)),
+            }).map_or(*fallback,|b|b.value),
+            Self::Match{input,branches,fallback} => {
+                let v=input.value(props,z);
+                branches.iter().find(|b|v.equals(&b.key)).map_or(*fallback,|b|b.value)
+            }
+            Self::Step{input,stops,fallback} => {
+                let Some(v)=input.value(props,z).number() else {return *fallback;};
+                let index=stops.partition_point(|stop|stop.at<=v);
+                index.checked_sub(1).map_or(*fallback,|i|stops[i].value)
+            }
+            Self::Interpolate{input,stops,fallback} => {
+                let Some(v)=input.value(props,z).number() else {return *fallback;};
+                let Some(first)=stops.first() else {return *fallback;};
+                let idx=stops.partition_point(|s|s.at<=v);
+                if idx==0 {return first.value;}
+                if idx==stops.len(){return stops[idx-1].value;}
+                let (a,b)=(&stops[idx-1],&stops[idx]);
+                let d=b.at-a.at;
+                let t=if d.is_finite() {(v-a.at)/d}else{
+                    let scale=a.at.abs().max(b.at.abs());
+                    (v/scale-a.at/scale)/(b.at/scale-a.at/scale)
+                };
+                T::interpolate(a.value,b.value,t.clamp(0.,1.))
+            }
+        }
+    }
+    pub(crate) fn max_output(&self, f:impl Fn(T)->f64) -> f64 {
+        match self {
+            Self::Literal{value} => f(*value),
+            Self::Case{branches,fallback} => branches.iter().map(|b|f(b.value)).fold(f(*fallback),f64::max),
+            Self::Match{branches,fallback,..} => branches.iter().map(|b|f(b.value)).fold(f(*fallback),f64::max),
+            Self::Step{stops,fallback,..}|Self::Interpolate{stops,fallback,..} =>
+                stops.iter().map(|s|f(s.value)).fold(f(*fallback),f64::max),
+        }
+    }
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StyleExpressions {
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub fill:Option<Expression<[f32;4]>>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub stroke:Option<Expression<[f32;4]>>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub point:Option<Expression<[f32;4]>>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub width:Option<Expression<f64>>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub radius:Option<Expression<f64>>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub opacity:Option<Expression<f64>>,
+}
+impl StyleExpressions {
+    pub fn is_empty(&self)->bool {
+        self.fill.is_none() && self.stroke.is_none() && self.point.is_none()
+        && self.width.is_none() && self.radius.is_none() && self.opacity.is_none()
+    }
+    pub(crate) fn affects_surfaces(&self)->bool {
+        self.fill.is_some() || self.stroke.is_some() || self.width.is_some() || self.opacity.is_some()
+    }
+    pub fn validate(&self)->Result<()> {
+        ensure!(!self.is_empty(),"empty style expression set");
+        let rgba=|v:[f32;4]|v.iter().all(|x|(0.0..=1.0).contains(x));
+        let size=|v:f64|(0.0..=64.0).contains(&v);
+        let mut rows=0;
+        for expr in [&self.fill,&self.stroke,&self.point].into_iter().flatten(){rows+=expr.validate(rgba)?;}
+        for expr in [&self.width,&self.radius].into_iter().flatten(){rows+=expr.validate(size)?;}
+        if let Some(expr)=&self.opacity { rows+=expr.validate(|v|(0.0..=1.0).contains(&v))?; }
+        if rows>MAX_ROWS { bail!("style expression row budget exceeded"); }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn expr(value:Value)->Expression<f64>{serde_json::from_value(value).unwrap()}
+    #[test]
+    fn typed_match_missing_and_numeric_stops() {
+        let m=expr(json!({"op":"match","input":{"kind":"field","field":"tag.kind"},"branches":[
+            {"key":null,"value":1},{"key":1,"value":2},{"key":"1","value":3}],"fallback":4}));
+        assert_eq!(m.validate(|_|true).unwrap(),3);
+        let p=|v:Value|json!({"tag":{"kind":v}}).as_object().unwrap().clone();
+        assert_eq!(m.evaluate(&JsonObject::new(),0),4.);
+        assert_eq!(m.evaluate(&p(Value::Null),0),1.);
+        assert_eq!(m.evaluate(&p(json!(1.0)),0),2.);
+        assert_eq!(m.evaluate(&p(json!("1")),0),3.);
+        let exact=json!({"tag.kind":"1","tag":{"kind":1}}).as_object().unwrap().clone();
+        assert_eq!(m.evaluate(&exact,0),3.);
+        let s=expr(json!({"op":"step","input":{"kind":"zoom"},"stops":[{"at":5,"value":2},{"at":9,"value":7}],"fallback":1}));
+        assert_eq!(s.evaluate(&exact,4),1.);assert_eq!(s.evaluate(&exact,5),2.);assert_eq!(s.evaluate(&exact,9),7.);
+        let i=expr(json!({"op":"interpolate","input":{"kind":"field","field":"price"},"stops":[{"at":0,"value":4},{"at":10,"value":14}],"fallback":2}));
+        assert_eq!(i.evaluate(&json!({"price":"5"}).as_object().unwrap().clone(),0),9.);
+        assert_eq!(i.evaluate(&json!({"price":-1}).as_object().unwrap().clone(),0),4.);
+        assert_eq!(i.evaluate(&JsonObject::new(),0),2.);
+    }
+    #[test]
+    fn case_null_and_rejection() {
+        let c=expr(json!({"op":"case","branches":[
+            {"conditions":[{"input":{"kind":"field","field":"n"},"op":"ne","value":0}],"mode":"all","value":3},
+            {"conditions":[{"input":{"kind":"field","field":"n"},"op":"is_null"}],"mode":"any","value":2}
+        ],"fallback":1}));
+        assert!(c.validate(|v|(0. ..=10.).contains(&v)).is_ok());
+        assert_eq!(c.evaluate(&JsonObject::new(),0),2.);
+        assert_eq!(c.evaluate(&json!({"n":1}).as_object().unwrap().clone(),0),3.);
+        assert_eq!(c.evaluate(&json!({"n":0}).as_object().unwrap().clone(),0),1.);
+        let explicit=expr(json!({"op":"case","branches":[{"conditions":[{"input":{"kind":"field","field":"n"},"op":"eq","value":null}],"mode":"all","value":8}],"fallback":1}));
+        assert!(explicit.validate(|_|true).is_ok());
+        assert_eq!(explicit.evaluate(&json!({"n":null}).as_object().unwrap().clone(),0),8.);
+        assert_eq!(explicit.evaluate(&JsonObject::new(),0),1.);
+        for bad in [
+            json!({"op":"case","branches":[{"conditions":[{"input":{"kind":"zoom"},"op":"eq"}],"mode":"all","value":1}],"fallback":0}),
+            json!({"op":"match","input":{"kind":"field","field":"a..b"},"branches":[{"key":1,"value":1}],"fallback":0}),
+            json!({"op":"match","input":{"kind":"zoom"},"branches":[{"key":1,"value":1},{"key":1.0,"value":2}],"fallback":0}),
+            json!({"op":"step","input":{"kind":"zoom"},"stops":[{"at":2,"value":1},{"at":1,"value":2}],"fallback":0})
+        ]{ assert!(expr(bad).validate(|_|true).is_err()); }
+        let wrong:StyleExpressions=serde_json::from_value(json!({"radius":{"op":"literal","value":65}})).unwrap();
+        assert!(wrong.validate().is_err());
+        assert!(serde_json::from_value::<StyleExpressions>(json!({"fill":{"op":"eval","value":"code"}})).is_err());
+    }
+}

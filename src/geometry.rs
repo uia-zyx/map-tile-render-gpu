@@ -12,6 +12,7 @@ pub use crate::marker::{PointAssetStyle, PointOutline};
 use crate::pattern::PatternStyle;
 use crate::shared_overlay::{SharedFeature, SHARED_QUERY_PADDING};
 use crate::spatial_mask::{MaskOperator, MaskSource, SpatialMask, MAX_BUFFER_PX};
+use crate::style_expr::StyleExpressions;
 use crate::tile::{project, Tile, SIZE};
 use anyhow::{bail, Result};
 use geojson::{GeoJson, Geometry, Value};
@@ -250,6 +251,8 @@ impl FeatureFill {
 pub struct Style {
     pub fill: [f32; 4],
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub expressions: Option<StyleExpressions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub feature_fill: Option<FeatureFill>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spatial_mask: Option<SpatialMask>,
@@ -300,6 +303,7 @@ impl Default for Style {
     fn default() -> Self {
         Self {
             fill: [0.18, 0.55, 0.39, 0.85],
+            expressions: None,
             feature_fill: None,
             spatial_mask: None,
             point_outline: None,
@@ -328,7 +332,75 @@ impl Default for Style {
         }
     }
 }
+/// Small, owned per-feature paint values; never clone the expression tree,
+/// feature attributes or labels for an individual geometry.
+#[derive(Clone, Copy, Debug)]
+pub struct ResolvedGeometry {
+    pub fill: [f32;4],
+    pub stroke: [f32;4],
+    pub point: [f32;4],
+    pub width: f64,
+    pub radius: f64,
+    pub point_outline_color: Option<[f32;4]>,
+}
+impl ResolvedGeometry {
+    pub fn point_visible(&self) -> bool { self.radius > 0. && self.point[3] > 0. }
+    pub fn outline_extent(&self, style:&Style) -> f64 {
+        if self.point_outline_color.is_some_and(|c|c[3]>0.) {
+            style.point_outline.as_ref().map_or(0.,|o|o.width)
+        } else {0.}
+    }
+}
 impl Style {
+    fn base_geometry(&self) -> ResolvedGeometry {
+        ResolvedGeometry{fill:self.fill,stroke:self.stroke,point:self.point,width:self.width,
+            radius:self.radius,point_outline_color:self.point_outline.as_ref().map(|o|o.color)}
+    }
+    /// Pure geometry paint resolution, independent of tile traversal or data
+    /// acquisition. Expression opacity deliberately excludes label text.
+    pub fn resolved_for_properties(&self, props:&geojson::JsonObject, z:u8) -> ResolvedGeometry {
+        let mut v=self.base_geometry();
+        if let Some(r)=&self.feature_fill {
+            v.fill=feature_property(props,&r.field).and_then(|v|v.as_str())
+                .and_then(|key|r.categories.get(key)).copied().unwrap_or(v.fill);
+        }
+        let Some(e)=&self.expressions else {return v};
+        if let Some(x)=&e.fill {v.fill=x.evaluate(props,z);}
+        if let Some(x)=&e.stroke {v.stroke=x.evaluate(props,z);}
+        if let Some(x)=&e.point {v.point=x.evaluate(props,z);}
+        if let Some(x)=&e.width {v.width=x.evaluate(props,z);}
+        if let Some(x)=&e.radius {v.radius=x.evaluate(props,z);}
+        if let Some(x)=&e.opacity {
+            let opacity=x.evaluate(props,z) as f32;
+            v.fill[3]*=opacity;v.stroke[3]*=opacity;v.point[3]*=opacity;
+            if let Some(c)=&mut v.point_outline_color {c[3]*=opacity;}
+        }
+        v
+    }
+    fn maximum_radius(&self) -> f64 {
+        self.expressions.as_ref().and_then(|e|e.radius.as_ref())
+            .map_or(self.radius,|e|self.radius.max(e.max_output(|v|v)))
+    }
+    fn maximum_width(&self) -> f64 {
+        self.expressions.as_ref().and_then(|e|e.width.as_ref())
+            .map_or(self.width,|e|self.width.max(e.max_output(|v|v)))
+    }
+    pub(crate) fn may_draw_points(&self) -> bool {
+        let Some(e)=&self.expressions else {return self.radius>0. && self.point[3]>0.};
+        let radius=e.radius.as_ref().map_or(self.radius,|v|v.max_output(|v|v));
+        let color=e.point.as_ref().map_or(f64::from(self.point[3]),|v|v.max_output(|c|f64::from(c[3])));
+        let opacity=e.opacity.as_ref().map_or(1.,|v|v.max_output(|v|v));
+        radius>0. && color>0. && opacity>0.
+    }
+    /// Shared composition paints point symbols above the geometry base pass.
+    /// Remove their expressions too, so no expression may resurrect a point.
+    pub fn clear_point_expressions(&mut self) {
+        if let Some(e)=&mut self.expressions {
+            e.point=None;
+            e.radius=None;
+            if e.is_empty(){self.expressions=None;}
+        }
+    }
     pub fn validate(&self) -> Result<()> {
         for c in self.fill.into_iter().chain(self.stroke).chain(self.point) {
             if !c.is_finite() || !(0.0..=1.0).contains(&c) {
@@ -341,6 +413,19 @@ impl Style {
             || !(0.0..=64.0).contains(&self.radius)
         {
             bail!("style widths/radii must be 0..64 px")
+        }
+        if let Some(e)=&self.expressions {
+            e.validate()?;
+            anyhow::ensure!(
+                self.feature_fill.is_none() && self.spatial_mask.is_none()
+                && self.pattern.is_none() && self.point_asset.is_none()
+                && self.hatch.is_none() && self.casing.is_none()
+                && self.line_options.is_none() && self.road_options.is_none()
+                && !self.road_attributes && !self.civil_symbols
+                && self.building_aggregation.is_none()
+                && !self.generalization.as_ref().is_some_and(|g|g.aggregate_buildings),
+                "style expressions cannot be combined with advanced paint, masks, aggregation or automatic symbol rules"
+            );
         }
         if let Some(mask) = &self.spatial_mask {
             mask.validate()?;
@@ -429,6 +514,7 @@ impl Style {
                     min_zoom <= g.max_zoom && (g.aggregate_buildings || g.point_cell_px > 0.)
                 });
         !gated
+            && self.expressions.is_none()
             && self.spatial_mask.is_none()
             && self.feature_fill.is_none()
             && self.point_outline.is_none()
@@ -467,9 +553,9 @@ impl Style {
             .as_ref()
             .is_some_and(|s| matches!(s.anchor, SymbolAnchor::Bottom))
         {
-            self.radius * 2.
+            self.maximum_radius() * 2.
         } else {
-            self.radius
+            self.maximum_radius()
         };
         let extent = self
             .point_asset
@@ -503,7 +589,7 @@ impl Style {
             )
         });
         let stroke =
-            (self.casing.as_ref().map_or(self.width, |c| c.width) * factor).min(64.) / 2. * miter;
+            (self.casing.as_ref().map_or(self.maximum_width(), |c| c.width) * factor).min(64.) / 2. * miter;
         (extent + self.outline_extent()).max(stroke)
             + 6.
             + thinning
@@ -561,6 +647,7 @@ impl Style {
     fn aggregate(&self, z: u8) -> Option<&BuildingAggregation> {
         self.building_aggregation.as_ref().filter(|r| {
             self.generalize
+                && self.expressions.is_none()
                 && self.feature_fill.as_ref().is_none_or(|f| {
                     r.separate_feature_fill && f.categories.len() <= 8
                 })
@@ -631,7 +718,7 @@ fn agent_column_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 63
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || c==b'_')
 }
-fn feature_property<'a>(
+pub(crate) fn feature_property<'a>(
     props: &'a geojson::JsonObject,
     field: &str,
 ) -> Option<&'a serde_json::Value> {
@@ -1032,18 +1119,21 @@ impl Scene {
         p: [f64; 2],
         height: i32,
         marker: Option<&MarkerLayout>,
+        resolved: Option<&ResolvedGeometry>,
     ) -> [f64; 2] {
         let mut p = labels::world_pixel(z, p);
+        let radius=resolved.map_or(style.radius,|v|if v.point_visible(){v.radius}else{0.});
+        let outline=resolved.map_or(style.outline_extent(),|v|if v.point_visible(){v.outline_extent(style)}else{0.});
         let extent = if style
             .symbol
             .as_ref()
             .is_some_and(|s| matches!(s.anchor, SymbolAnchor::Bottom))
         {
-            style.radius * 2.
+            radius * 2.
         } else {
-            style.radius
+            radius
         };
-        let top = marker.map_or(-extent - style.outline_extent(), |m| {
+        let top = marker.map_or(-extent - outline, |m| {
             if m.visible() {
                 (m.top() - style.outline_extent()).min(0.)
             } else {
@@ -1140,8 +1230,11 @@ impl Scene {
                 continue;
             }
             let marker = glyph.map(|g| &g.layout).or(marker);
+            let resolved=style.expressions.as_ref().map(|_|style.resolved_for_properties(&item.properties,tile.z));
+            let radius=resolved.as_ref().map_or(style.radius,|v|v.radius);
+            let outline=resolved.as_ref().map_or(style.outline_extent(),|v|v.outline_extent(style));
             let point_visible = marker.map_or(
-                style.radius > 0. && style.point[3] > 0.,
+                resolved.as_ref().map_or(style.radius > 0. && style.point[3] > 0.,ResolvedGeometry::point_visible),
                 MarkerLayout::visible,
             );
             let anchor = labels::world_pixel(tile.z, p);
@@ -1156,9 +1249,9 @@ impl Scene {
                         .as_ref()
                         .is_some_and(|s| matches!(s.anchor, SymbolAnchor::Bottom))
                     {
-                        center[1] -= style.radius;
+                        center[1] -= radius;
                     }
-                    let radius = style.radius + style.outline_extent();
+                    let radius = radius + outline;
                     boxes.push(AABB::from_corners(
                         [center[0] - radius, center[1] - radius],
                         [center[0] + radius, center[1] + radius],
@@ -1180,7 +1273,7 @@ impl Scene {
                     if let Some(layout) = layouts[&value].clone() {
                         text = value;
                         let c = Candidate::new(
-                            Self::point_label_anchor(style, tile.z, p, layout.height, marker),
+                            Self::point_label_anchor(style, tile.z, p, layout.height, marker,resolved.as_ref()),
                             0.,
                             text.clone(),
                             priority,
@@ -1400,6 +1493,7 @@ impl Scene {
                 }
                 result.push(SharedFeature {
                     point: None,
+                    point_paint: None,
                     civil_glyph: None,
                     anchor: c.anchor,
                     key: c.key,
@@ -1426,8 +1520,11 @@ impl Scene {
                 continue;
             }
             let marker = civil_glyph.map(|g| &g.layout).or(marker);
+            let resolved=style.expressions.as_ref().map(|_|style.resolved_for_properties(&i.properties,tile.z));
+            let radius=resolved.as_ref().map_or(style.radius,|v|v.radius);
+            let outline=resolved.as_ref().map_or(style.outline_extent(),|v|v.outline_extent(style));
             let mark_visible = marker.map_or(
-                style.radius > 0. && style.point[3] > 0.,
+                resolved.as_ref().map_or(style.radius > 0. && style.point[3] > 0.,ResolvedGeometry::point_visible),
                 MarkerLayout::visible,
             );
             let anchor = labels::world_pixel(tile.z, p);
@@ -1442,9 +1539,9 @@ impl Scene {
                         .as_ref()
                         .is_some_and(|s| matches!(s.anchor, SymbolAnchor::Bottom))
                     {
-                        center[1] -= style.radius;
+                        center[1] -= radius;
                     }
-                    let r = style.radius + style.outline_extent();
+                    let r = radius + outline;
                     boxes.push(AABB::from_corners(
                         [center[0] - r, center[1] - r],
                         [center[0] + r, center[1] + r],
@@ -1474,6 +1571,7 @@ impl Scene {
             }
             result.push(SharedFeature {
                 point: mark_visible.then_some(p),
+                point_paint: resolved,
                 civil_glyph,
                 anchor,
                 key: i.stable_key,
@@ -1498,7 +1596,11 @@ impl Scene {
         let mut items: Vec<_> = self
             .tree
             .locate_in_envelope_intersecting(&AABB::from_corners([a, b], [c, d]))
+            .take(if style.expressions.is_some(){100_001}else{usize::MAX})
             .collect();
+        if style.expressions.is_some() && items.len()>100_000 {
+            bail!("style expression feature budget exceeded");
+        }
         items.retain(|i| {
             i.visible_at(style, tile.z)
                 && !((style.point_asset.is_some() || style.civil_symbols)
@@ -1527,6 +1629,9 @@ impl Scene {
             let mut selected = BTreeMap::<(i64, i64), (u64, usize)>::new();
             for i in &items {
                 if let Shape::Point(p) = i.shape {
+                    if style.expressions.is_some() && !style.resolved_for_properties(&i.properties,tile.z).point_visible() {
+                        continue;
+                    }
                     let key = point_cell(p, tile.z, size);
                     let candidate = (i.stable_key, i.order);
                     selected
@@ -1551,7 +1656,8 @@ impl Scene {
         } else {
             std::collections::HashSet::new()
         };
-        if style.feature_fill.is_none()
+        if style.expressions.as_ref().is_none_or(|e|!e.affects_surfaces())
+            && style.feature_fill.is_none()
             && style.spatial_mask.is_none()
             && style.building_aggregation.is_none()
             && style.generalize
@@ -1654,10 +1760,26 @@ impl Scene {
             }
         }
         let mut hatch_work = 0usize;
+        // One style copy per tile, not per feature; the legacy path borrows
+        // the unchanged effective style and emits the same vertex sequence.
+        let mut resolved_style=style.expressions.as_ref().map(|_|{
+            let mut s=style.clone();
+            s.expressions=None;
+            s
+        });
         for item in items {
             if grouped.contains(&item.order) {
                 continue;
             }
+            if let Some(appearance)=&mut resolved_style {
+                let v=style.resolved_for_properties(&item.properties,tile.z);
+                appearance.fill=v.fill;appearance.stroke=v.stroke;appearance.point=v.point;
+                appearance.width=v.width;appearance.radius=v.radius;
+                if let (Some(outline),Some(color))=(&mut appearance.point_outline,v.point_outline_color) {
+                    outline.color=color;
+                }
+            }
+            let style=resolved_style.as_ref().unwrap_or(style);
             match &item.shape {
                 Shape::Point(p) => point_symbol(&mut mesh, tile.pixel(*p), style),
                 Shape::Line(l) => {
@@ -2122,8 +2244,9 @@ impl Scene {
             };
             match &item.shape {
                 Shape::Point(p) => {
+                    let resolved=style.expressions.as_ref().map(|_|style.resolved_for_properties(&item.properties,tile.z));
                     add(
-                        Self::point_label_anchor(style, tile.z, *p, layout.height, marker),
+                        Self::point_label_anchor(style, tile.z, *p, layout.height, marker,resolved.as_ref()),
                         0.,
                         0,
                     )?;
@@ -2452,9 +2575,12 @@ fn clipped_triangle(out: &mut Vec<Vertex>, a: [f64; 2], b: [f64; 2], c: [f64; 2]
         triangle(out, poly[0], poly[i], poly[i + 1], color)
     }
 }
-pub(crate) fn point_symbol(out: &mut Vec<Vertex>, mut p: [f64; 2], s: &Style) {
-    let r = s.radius;
-    if r <= 0. || s.point[3] <= 0. {
+pub(crate) fn point_symbol(out: &mut Vec<Vertex>, p: [f64; 2], s: &Style) {
+    point_symbol_resolved(out,p,s,&s.base_geometry());
+}
+pub(crate) fn point_symbol_resolved(out: &mut Vec<Vertex>, mut p: [f64; 2], s: &Style,paint:&ResolvedGeometry) {
+    let r = paint.radius;
+    if !paint.point_visible() {
         return;
     }
     let shape = s.symbol.as_ref().map_or(SymbolShape::Circle, |v| v.shape);
@@ -2464,16 +2590,17 @@ pub(crate) fn point_symbol(out: &mut Vec<Vertex>, mut p: [f64; 2], s: &Style) {
     {
         p[1] -= r;
     }
-    let outer = r + s.outline_extent();
+    let outline = paint.outline_extent(s);
+    let outer = r + outline;
     if p[0] < -outer || p[1] < -outer || p[0] > SIZE as f64 + outer || p[1] > SIZE as f64 + outer {
         return;
     }
-    if let Some(o) = &s.point_outline {
-        if o.extent() > 0. {
-            point_shape(out, p, outer, shape, o.color);
+    if let Some(color) = paint.point_outline_color {
+        if outline > 0. {
+            point_shape(out, p, outer, shape, color);
         }
     }
-    point_shape(out, p, r, shape, s.point);
+    point_shape(out, p, r, shape, paint.point);
 }
 fn point_shape(out: &mut Vec<Vertex>, p: [f64; 2], r: f64, shape: SymbolShape, color: [f32; 4]) {
     let corners: &[[f64; 2]] = match shape {
@@ -4352,5 +4479,45 @@ mod contour_metadata_tests {
         assert!(scene(a.clone(),serde_json::json!({"ELEV":20.,"index":false,"interval_m":10.})).declared_contour_metadata().is_none());
         assert!(scene(a.clone(),serde_json::json!({"ELEV":20.})).declared_contour_metadata().is_none());
         assert!(scene(a,serde_json::json!({"ELEV":20.,"index":false,"interval_m":5.})).declared_contour_metadata().unwrap().vertical_datum.is_none());
+    }
+}
+
+#[cfg(test)]
+mod expression_geometry_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn expression_point_anchor_and_shared_base_are_consistent() {
+        let mut style: Style=serde_json::from_value(json!({
+            "radius":0,"point":[0,0,0,0],
+            "point_outline":{"color":[1,1,1,1],"width":2},
+            "symbol":{"anchor":"bottom"},
+            "expressions":{
+                "radius":{"op":"interpolate","input":{"kind":"field","field":"rank"},"stops":[{"at":0,"value":4},{"at":10,"value":32}],"fallback":3},
+                "point":{"op":"literal","value":[1,0,0,1]},
+                "opacity":{"op":"case","branches":[{"mode":"all","conditions":[{"input":{"kind":"field","field":"hidden"},"op":"eq","value":true}],"value":0}],"fallback":1}
+            }
+        })).unwrap();
+        style.validate().unwrap();
+        assert!(style.query_padding_for_zoom(5)>=64.+2.);
+        let props=json!({"rank":10}).as_object().unwrap().clone();
+        let hidden=json!({"rank":10,"hidden":true}).as_object().unwrap().clone();
+        let visible=style.resolved_for_properties(&props,5);
+        let invisible=style.resolved_for_properties(&hidden,5);
+        assert!(visible.point_visible() && !invisible.point_visible());
+        assert_eq!(visible.radius,32.);
+        assert_eq!(visible.outline_extent(&style),2.);
+        assert_eq!(invisible.point_outline_color.unwrap()[3],0.);
+        let a=Scene::point_label_anchor(&style,5,[0.,0.],12,None,Some(&visible));
+        let b=Scene::point_label_anchor(&style,5,[0.,0.],12,None,Some(&invisible));
+        assert_eq!(b[1]-a[1],66.); // resolved bottom anchor and outline, not the static zero radius
+        // Labels still get an anchor even when geometry opacity is zero.
+        assert_eq!(a[0],b[0]);
+        style.clear_point_expressions();
+        assert!(!style.resolved_for_properties(&props,5).point_visible());
+        assert!(style.expressions.as_ref().unwrap().opacity.is_some());
+        style.validate().unwrap();
+        assert!(!style.mvt_supported(5));
     }
 }

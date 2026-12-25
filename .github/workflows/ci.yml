@@ -64,6 +64,7 @@ jobs:
           /usr/bin/python3 tests/project_ai_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/workspace_browser_fixture.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/project_dem_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/style_expressions_http_smoke.py target/debug/map-tile-render-gpu
       - run: 'cargo test --locked --features ai-provider ai::'
       - run: 'cargo test --locked --features ai-provider ai_chat::'
       - run: 'cargo test --locked --features ai-provider pdf_reference::'

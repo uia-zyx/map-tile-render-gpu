@@ -349,3 +349,20 @@
 .project-terrain-panel>details:not([open]) summary{margin-bottom:0}
 .data-workspace .workspace-heading>.field-action{justify-content:flex-end;flex-wrap:wrap}
 @media(max-width:600px){.data-workspace .workspace-heading>.field-action>button{padding:6px 8px;font-size:11px}}
+
+/* Data-driven style rules and configured legend entries */
+.expression-editor .expression-rule,.expression-condition{min-width:0;border:1px solid var(--border, #d7dce2);border-radius:8px;padding:8px;margin:6px 0}
+.expression-row-head{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.expression-row-head strong{flex:1;min-width:0}
+.expression-row-head button{padding:5px}
+.expression-input,.expression-scalar,.expression-output{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;min-width:0}
+.expression-input>*,.expression-scalar>*,.expression-output>*{min-width:0}
+.expression-input input,.expression-input select,.expression-scalar input,.expression-scalar select,.expression-output input{max-width:100%;min-width:0}
+.expression-output output{font-size:11px}
+.legend-rule-layer,.legend-rules{width:100%;min-width:0}
+.legend-rules section{border-top:1px solid var(--border,#d7dce2);padding:5px 0;margin-top:5px}
+.legend-rules section>strong{font-size:11px;overflow-wrap:anywhere}
+.legend-rule-entry{display:flex;align-items:center;gap:8px;font-size:12px;padding:4px 0;overflow-wrap:anywhere}
+.legend-rule-color{flex:0 0 22px;height:15px;display:inline-block;border:1px solid #888;border-radius:3px}
+.legend-rule-number{min-width:45px;font-variant-numeric:tabular-nums;font-weight:600;flex-shrink:0}
+@media(max-width:480px){.expression-input,.expression-scalar,.expression-output{grid-template-columns:minmax(0,1fr)}}
