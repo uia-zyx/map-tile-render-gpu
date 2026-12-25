@@ -1,0 +1,52 @@
+name: Large local DEM window
+on:
+  push:
+    paths:
+      - 'src/terrain.rs'
+      - 'tests/large_dem_window_smoke.py'
+      - '.github/workflows/large-dem-window.yml'
+  pull_request:
+    paths:
+      - 'src/terrain.rs'
+      - 'tests/large_dem_window_smoke.py'
+      - '.github/workflows/large-dem-window.yml'
+jobs:
+  local-cog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build actual default CPU image (Bookworm GDAL)
+        run: docker build -t map-dem-window-ci .
+      - name: Create large physical COG with five internal overviews and nodata
+        run: |
+          mkdir -p "$RUNNER_TEMP/map-large-dem"
+          docker run --rm --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/map-large-dem:/fixture" -v "$PWD/tests/large_dem_window_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-dem-window-ci /proof.py --make-fixtures /fixture
+      - name: Actual GDAL small-area and overview source reads, exact pixels and RSS
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/map-large-dem:/fixture" -v "$PWD/tests/large_dem_window_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-dem-window-ci /proof.py --oracle /fixture
+      - name: Actual HTTP subset, derivative, project and unified native XYZ/WMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/map-large-dem"
+          mkdir -p "$root/projects"
+          name="map-large-dem-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker logs "$name" --tail 80 || true; docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" --user "$(id -u):$(id -g)" -p 127.0.0.1:18084:8080 \
+            -v "$root:/fixture:ro" -v "$root/projects:/projects" \
+            -e MAP_RENDERER=cpu -e MAP_AI_ENABLE=0 -e MAP_DEM_CONFIG=/fixture/registry-large.json -e MAP_PROJECTS_DIR=/projects \
+            map-dem-window-ci
+          for i in {1..60}; do curl -fsS localhost:18084/healthz >/dev/null && break; sleep 1; done
+          curl -fsS localhost:18084/healthz
+          docker run --rm --network host --user "$(id -u):$(id -g)" -v "$root:/fixture" -v "$PWD/tests/large_dem_window_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-dem-window-ci /proof.py http://127.0.0.1:18084 /fixture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: large-local-dem-window-evidence
+          path: |
+            ${{ runner.temp }}/map-large-dem/*-debug.log
+            ${{ runner.temp }}/map-large-dem/windows.json
+            ${{ runner.temp }}/map-large-dem/*-http.tif
+            ${{ runner.temp }}/map-large-dem/window-project-composite.png
+          if-no-files-found: warn

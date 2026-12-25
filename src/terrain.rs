@@ -25,6 +25,9 @@ const MAX_CELLS: usize = 1_000_000;
 const MAX_COMMAND_STDOUT: u64 = 1024 * 1024;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_LOCAL_WINDOW_INPUT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_LOCAL_SOURCE_DIMENSION: u64 = 262_144;
+const MAX_LOCAL_SOURCE_CELLS: u64 = 16_000_000_000;
 const PROJECT_DEM_BYTES: usize = 32 * 1024 * 1024;
 // Operator DEM tools and project import/derivation share one processing slot.
 static PROCESSOR: Semaphore = Semaphore::const_new(1);
@@ -58,6 +61,9 @@ struct Dem {
     title: String,
     path: PathBuf,
     target_epsg: u32,
+    // Explicit operator declaration; legacy small sources remain compatible.
+    #[serde(default)]
+    units: Option<String>,
 }
 struct Terrain {
     sources: HashMap<String, Dem>,
@@ -72,7 +78,7 @@ fn safe_id(id: &str) -> bool {
 fn valid_utm(epsg: u32) -> bool {
     (32601..=32660).contains(&epsg) || (32701..=32760).contains(&epsg)
 }
-fn local_path(root: &Path, path: &Path) -> anyhow::Result<PathBuf> {
+fn local_path(root: &Path, path: &Path, window_enabled: bool) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(
         !path.is_absolute()
             && path
@@ -94,9 +100,13 @@ fn local_path(root: &Path, path: &Path) -> anyhow::Result<PathBuf> {
         "DEM must be GeoTIFF"
     );
     anyhow::ensure!(
-        canonical.metadata()?.len() <= MAX_INPUT_BYTES,
+        canonical.metadata()?.len() <= if window_enabled { MAX_LOCAL_WINDOW_INPUT_BYTES } else { MAX_INPUT_BYTES },
         "DEM file exceeds size limit"
     );
+    let mut magic=[0u8;4];
+    use std::io::Read;
+    std::fs::File::open(&canonical)?.read_exact(&mut magic)?;
+    anyhow::ensure!(physical_tiff(&magic),"DEM must be a physical GeoTIFF");
     Ok(canonical)
 }
 pub fn router() -> anyhow::Result<Router> {
@@ -119,10 +129,11 @@ pub fn router() -> anyhow::Result<Router> {
                     && ids.insert(dem.id.clone())
                     && !dem.title.is_empty()
                     && dem.title.len() <= 256
-                    && valid_utm(dem.target_epsg),
+                    && valid_utm(dem.target_epsg)
+                    && dem.units.as_deref().is_none_or(|u|u=="metres"),
                 "invalid DEM ID/title/UTM or duplicate source"
             );
-            dem.path = local_path(parent, &dem.path)?;
+            dem.path = local_path(parent, &dem.path, dem.units.as_deref()==Some("metres"))?;
         }
     }
     Ok(router_with(list))
@@ -147,14 +158,14 @@ async fn status(State(s): State<Arc<Terrain>>) -> Json<Value> {
     let mut sources: Vec<_> = s
         .sources
         .values()
-        .map(|d| json!({"id":d.id,"title":d.title,"target_epsg":d.target_epsg}))
+        .map(|d| json!({"id":d.id,"title":d.title,"target_epsg":d.target_epsg,"window_enabled":d.units.as_deref()==Some("metres")}))
         .collect();
     sources.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     Json(
         json!({"enabled": !sources.is_empty(), "sources": sources, "max_cells":MAX_CELLS,
         "max_bytes": MAX_BYTES, "max_seconds": TIME_LIMIT.as_secs(), "download_only":true,
-        "tools":["contours","spots","hillshade","slope","aspect","color_relief","tri"],
-        "preview_tools":["hillshade","contours"]}),
+        "tools":["contours","spots","hillshade","slope","aspect","color_relief","tri","subset"],
+        "preview_tools":["hillshade","contours"], "window":{"supported":true,"max_source_bytes":MAX_LOCAL_WINDOW_INPUT_BYTES,"max_cells":MAX_CELLS,"resolution_m_min":1,"resolution_m_max":2000,"units":"metres","tool":"subset"}}),
     )
 }
 #[derive(Clone, Copy, Deserialize, Debug, PartialEq, Eq)]
@@ -167,6 +178,7 @@ enum Tool {
     Aspect,
     ColorRelief,
     Tri,
+    Subset,
 }
 impl Tool {
     fn name(self) -> &'static str {
@@ -178,6 +190,7 @@ impl Tool {
             Self::Aspect => "aspect",
             Self::ColorRelief => "color_relief",
             Self::Tri => "tri",
+            Self::Subset => "subset",
         }
     }
     fn vector(self) -> bool {
@@ -196,11 +209,21 @@ struct Request {
     prominence_m: Option<f64>,
     spacing_cells: Option<usize>,
     hillshade: Option<HillshadeSettings>,
+    bounds_wgs84: Option<[f64;4]>,
+    resolution_m: Option<f64>,
 }
 impl Request {
     fn validate(&self) -> Result<()> {
         if !safe_id(&self.dem_id) {
             return Err(bad("invalid DEM ID"));
+        }
+        match (self.bounds_wgs84,self.resolution_m) {
+            (None,None) if self.tool!=Tool::Subset=>{},
+            (Some([w,s,e,n]),Some(r)) if w.is_finite()&&s.is_finite()&&e.is_finite()&&n.is_finite()
+                && (-180.0..=180.0).contains(&w)&&(-180.0..=180.0).contains(&e)&&w<e
+                &&(-80.0..=84.0).contains(&s)&&(-80.0..=84.0).contains(&n)&&s<n
+                &&(1.0..=2000.0).contains(&r)=>{},
+            _=>return Err(bad("local DEM window requires ordered WGS84 bounds and resolution_m 1..2000")),
         }
         if self.tool == Tool::Contours {
             if !self.interval_m.is_some_and(|x| (1.0..=1000.0).contains(&x))
@@ -255,6 +278,9 @@ async fn render(s: Arc<Terrain>, r: Request, preview: bool) -> Result<Response> 
         .get(&r.dem_id)
         .ok_or(TerrainError(StatusCode::NOT_FOUND, "unknown DEM"))?
         .clone();
+    if r.bounds_wgs84.is_some() && dem.units.as_deref()!=Some("metres") {
+        return Err(bad("DEM window requires an operator source declared units=metres"));
+    }
     let _permit = terrain_permit()?;
     let tool = r.tool;
     let id = dem.id.clone();
@@ -426,6 +452,105 @@ fn validate_source(meta: &Value, epsg: u32) -> Result<(usize, usize)> {
     Ok((w, h))
 }
 
+// Large sources are never decoded as one grid. The operator opt-in requires
+// physical tiled GeoTIFF, known numeric units, and internal overviews down to
+// <=1M cells; no external overviews/PAM/URLs or user-provided VRT are opened.
+fn validate_window_source(meta:&Value, epsg:u32, bounds:[f64;4])->Result<()> {
+    let (w,h)=(meta["size"][0].as_u64().unwrap_or(0),meta["size"][1].as_u64().unwrap_or(0));
+    if w<3||h<3||w>MAX_LOCAL_SOURCE_DIMENSION||h>MAX_LOCAL_SOURCE_DIMENSION
+        ||w.checked_mul(h).is_none_or(|n|n>MAX_LOCAL_SOURCE_CELLS)
+        ||meta["driverShortName"]!="GTiff"||meta["coordinateSystem"]["wkt"].as_str().is_none_or(str::is_empty)
+        ||meta["bands"].as_array().is_none_or(|b|b.len()!=1) {
+        return Err(bad("local DEM window requires bounded physical GeoTIFF with one band and known CRS"));
+    }
+    let gt:[f64;6]=serde_json::from_value(meta["geoTransform"].clone()).map_err(|_|bad("invalid DEM transform"))?;
+    let det=gt[1]*gt[5]-gt[2]*gt[4];
+    if gt.iter().any(|v|!v.is_finite())||!det.is_finite()||det==0.0 {
+        return Err(bad("invalid DEM transform"));
+    }
+    let b=&meta["bands"][0];
+    if !b["type"].as_str().is_some_and(|t|matches!(t,"UInt16"|"Int16"|"UInt32"|"Int32"|"Float32"|"Float64"))
+        || !b["colorInterpretation"].as_str().is_some_and(|c|matches!(c,"Gray"|"Undefined"))
+        || b.get("unit").is_some_and(|u|!u.as_str().is_some_and(|u|matches!(u.to_ascii_lowercase().as_str(),""|"m"|"metre"|"meter"|"metres"|"meters")))
+        || b.get("scale").is_some_and(|v|v.as_f64()!=Some(1.0))
+        || b.get("offset").is_some_and(|v|v.as_f64()!=Some(0.0))
+        || b.get("mask").is_some_and(|m|m["flags"].as_array().is_none_or(|flags|flags.iter().any(|f|!matches!(f.as_str(),Some("NODATA"|"ALL_VALID")))))
+        || b.get("noDataValue").is_some_and(|v|v.as_str()!=Some("NaN")&&v.as_f64().is_none_or(|x|!x.is_finite())) {
+        return Err(bad("local DEM window requires unscaled numeric metres and explicit valid nodata, not imagery"));
+    }
+    if w*h>MAX_CELLS as u64 {
+        let block=&b["block"];
+        if (0..2).any(|i|block[i].as_u64().is_none_or(|x|!(16..=1024).contains(&x))){
+            return Err(bad("large DEM requires internal tiles no larger than 1024 pixels"));
+        }
+        let overviews=b["overviews"].as_array().ok_or_else(||bad("large DEM requires internal overviews"))?;
+        let mut previous=(w,h);
+        let mut coarse=false;
+        if overviews.len()>24 {return Err(bad("too many DEM overviews"));}
+        for o in overviews {
+            let (x,y)=(o["size"][0].as_u64().unwrap_or(0),o["size"][1].as_u64().unwrap_or(0));
+            if x==0||y==0||x>previous.0||y>previous.1||(x,y)==previous {
+                return Err(bad("invalid DEM overview pyramid"));
+            }
+            coarse|=x*y<=MAX_CELLS as u64;
+            previous=(x,y);
+        }
+        if !coarse {return Err(bad("large DEM requires a coarse internal overview within 1000000 cells"));}
+    }
+    let [west,south,east,north]=bounds;
+    let center=-183.0+(epsg%100)as f64*6.0;
+    let northern=epsg<32700;
+    let (lat_min,lat_max)=if northern{(0.0,84.0)}else{(-80.0,0.0)};
+    // Keep the existing local UTM neighborhood rule; the entire source may
+    // span several zones, but all requested corners must fit this one.
+    if ![west,east].iter().all(|x|(*x-center).abs()<=6.0)
+        || south<lat_min||north>lat_max {
+        return Err(bad("DEM window outside configured local UTM neighborhood"));
+    }
+    Ok(())
+}
+
+async fn info_driver(path:&Path,driver:&str)->Result<Value>{
+    let out=command("gdalinfo",&["-json".into(),"-nomd".into(),"-noct".into(),"-norat".into(),"-nogcp".into(),
+        "-if".into(),driver.into(),string_path(path)?]).await?;
+    serde_json::from_slice(&out).map_err(|_|bad("invalid GDAL metadata"))
+}
+
+// A VRT generated by our own process is used only as a plan. The output
+// dimensions and requested spacing are checked before any numerical samples
+// are read. GDAL then reads only the needed source tiles/overview blocks.
+async fn metric_window(dem:&Dem,meta:&Value,bounds:[f64;4],res:f64,dir:&Path)->Result<(usize,usize)> {
+    validate_window_source(meta,dem.target_epsg,bounds)?;
+    let plan=dir.join("window.vrt");
+    let metric=dir.join("metric.tif");
+    let mut args=vec!["-q".into(),"-of".into(),"VRT".into(),"-if".into(),"GTiff".into(),
+        "-t_srs".into(),format!("EPSG:{}",dem.target_epsg),"-novshift".into(),"-te_srs".into(),"EPSG:4326".into(),"-te".into()];
+    args.extend(bounds.into_iter().map(|x|x.to_string()));
+    args.extend(["-tr".into(),res.to_string(),res.to_string(),"-tap".into(),"-r".into(),"bilinear".into(),
+        "-ovr".into(),"AUTO".into(),"-wm".into(),"64".into(),"-dstnodata".into(),NODATA.to_string(),"-ot".into(),"Float32".into(),
+        string_path(&dem.path)?,string_path(&plan)?]);
+    command("gdalwarp",&args).await?;
+    if tokio::fs::metadata(&plan).await.map_err(|_|failed())?.len()>MAX_COMMAND_STDOUT {
+        return Err(bad("DEM window plan exceeds metadata budget"));
+    }
+    let info=info_driver(&plan,"VRT").await?;
+    let (w,h)=dimensions(&info).map_err(|_|bad("DEM window exceeds 1000000 output cells; reduce area or increase resolution"))?;
+    let t:[f64;6]=serde_json::from_value(info["geoTransform"].clone()).map_err(|_|failed())?;
+    if (t[1]-res).abs()>1e-8||(t[5]+res).abs()>1e-8||t[2]!=0.0||t[4]!=0.0 {
+        return Err(bad("DEM plan changed requested metric resolution"));
+    }
+    command("gdal_translate",&["-q".into(),"-if".into(),"VRT".into(),"-of".into(),"GTiff".into(),
+        "-co".into(),"TILED=YES".into(),"-co".into(),"COMPRESS=DEFLATE".into(),"-co".into(),"PREDICTOR=3".into(),
+        string_path(&plan)?,string_path(&metric)?]).await?;
+    if tokio::fs::metadata(&metric).await.map_err(|_|failed())?.len()>MAX_BYTES {
+        return Err(bad("DEM window exceeds output byte limit"));
+    }
+    let result=info_driver(&metric,"GTiff").await?;
+    if dimensions(&result)?!=(w,h)||result["bands"][0]["noDataValue"].as_f64()!=Some(NODATA){
+        return Err(failed());
+    }
+    Ok((w,h))
+}
 fn terrain_permit() -> Result<tokio::sync::SemaphorePermit<'static>> {
     PROCESSOR.try_acquire().map_err(|_| {
         TerrainError(StatusCode::TOO_MANY_REQUESTS, "terrain processor busy")
@@ -629,12 +754,12 @@ pub(crate) async fn derive_project_dem(
     let source=tokio::task::spawn_blocking(move||resolve_store.resolve_dem_asset(&resolve_key,&asset_path))
         .await.map_err(|_|failed())?.map_err(|_|TerrainError(StatusCode::NOT_FOUND,"unknown project DEM"))?;
     let r=Request{dem_id:"project-dem".into(),tool:request.tool,interval_m:if request.tool==Tool::Contours{Some(request.interval_m.unwrap_or(10.0))}else{request.interval_m},
-        offset_m:request.offset_m,index_every:request.index_every,neighborhood:None,prominence_m:None,spacing_cells:None,hillshade:None};
+        offset_m:request.offset_m,index_every:request.index_every,neighborhood:None,prominence_m:None,spacing_cells:None,hillshade:None,bounds_wgs84:None,resolution_m:None};
     r.validate()?;
     let _permit=terrain_permit()?;
     let asset=tokio::time::timeout(TIME_LIMIT,async {
         let checked=validate_project_dem(&source).await?;
-        let dem=Dem{id:"project-dem".into(),title:"Project DEM".into(),path:source,target_epsg:checked.epsg};
+        let dem=Dem{id:"project-dem".into(),title:"Project DEM".into(),path:source,target_epsg:checked.epsg,units:Some("metres".into())};
         let name=if r.tool==Tool::Contours{"dem-contours.geojson"}else{"dem-color-relief.tif"};
         let output=process(&dem,r,false).await?;
         map_tile_render_gpu::project::ProjectStore::prepare_terrain_result(name,output.bytes).await
@@ -908,36 +1033,53 @@ struct TerrainOutput {
 
 async fn process(dem: &Dem, r: Request, preview: bool) -> Result<TerrainOutput> {
     let source = string_path(&dem.path)?;
+    // No persistent DEM window cache. Fail if the operator file changes
+    // while reading; do not silently mix versions or serve an old elevation.
+    let canonical=tokio::fs::canonicalize(&dem.path).await.map_err(|_|bad("DEM source unavailable"))?;
+    if canonical!=dem.path{return Err(bad("DEM source path changed; re-register source"));}
+    let before=tokio::fs::metadata(&dem.path).await.map_err(|_|failed())?;
+    let modified=before.modified().map_err(|_|bad("DEM source modification time unavailable"))?;
+    let limit=if dem.units.as_deref()==Some("metres"){MAX_LOCAL_WINDOW_INPUT_BYTES}else{MAX_INPUT_BYTES};
+    if !before.is_file()||before.len()>limit{return Err(bad("DEM source exceeds configured size limit"));}
     let meta = info(&dem.path).await?;
-    let (w, h) = validate_source(&meta, dem.target_epsg)?;
     let dir = tempfile::tempdir().map_err(|_| failed())?;
     let metric = dir.path().join("metric.tif");
-    // Preserve cell budget; metric pixel spacing is calculated by GDAL. No client-supplied path or CRS.
-    command(
-        "gdalwarp",
-        &[
-            "-q".into(),
-            "-of".into(),
-            "GTiff".into(),
-            "-t_srs".into(),
-            format!("EPSG:{}", dem.target_epsg),
-            "-novshift".into(),
-            "-ts".into(),
-            w.to_string(),
-            h.to_string(),
-            "-r".into(),
-            "bilinear".into(),
-            "-dstnodata".into(),
-            NODATA.to_string(),
-            "-ot".into(),
-            "Float32".into(),
-            source,
-            string_path(&metric)?,
-        ],
-    )
-    .await?;
+    let (w,h)=if let (Some(bounds),Some(res))=(r.bounds_wgs84,r.resolution_m) {
+        if dem.units.as_deref()!=Some("metres"){return Err(bad("DEM window requires units=metres"));}
+        metric_window(dem,&meta,bounds,res,dir.path()).await?
+    } else {
+        let (w,h)=validate_source(&meta,dem.target_epsg)?;
+        // Legacy full-grid export retains its exact bounded behavior.
+        command(
+            "gdalwarp",
+            &[
+                "-q".into(),"-of".into(),"GTiff".into(),
+                "-t_srs".into(),format!("EPSG:{}", dem.target_epsg),"-novshift".into(),
+                "-ts".into(),w.to_string(),h.to_string(),"-r".into(),"bilinear".into(),
+                "-dstnodata".into(),NODATA.to_string(),"-ot".into(),"Float32".into(),
+                source,string_path(&metric)?,
+            ],
+        ).await?;
+        (w,h)
+    };
+    let after=tokio::fs::metadata(&dem.path).await.map_err(|_|failed())?;
+    if before.len()!=after.len()||after.modified().ok()!=Some(modified)||tokio::fs::canonicalize(&dem.path).await.ok().as_ref()!=Some(&dem.path){
+        return Err(bad("DEM source changed while reading; retry"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.ino()!=after.ino()||before.dev()!=after.dev(){
+            return Err(bad("DEM source changed while reading; retry"));
+        }
+    }
     let xyz = dir.path().join("grid.xyz");
     let grid = read_grid(&metric, &xyz).await?;
+    if r.tool==Tool::Subset {
+        let bytes=tokio::fs::read(&metric).await.map_err(|_|failed())?;
+        if bytes.len() as u64>MAX_BYTES{return Err(bad("DEM subset exceeds byte limit"));}
+        return Ok(TerrainOutput{bytes,extent:None});
+    }
     let out = if r.tool.vector() {
         dir.path().join("result.geojson")
     } else {
