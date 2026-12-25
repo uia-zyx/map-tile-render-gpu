@@ -48,6 +48,22 @@ impl Format {
             Self::Geotiff => RASTER_BYTES,
         }
     }
+    /// Raw elevations have a distinct, server-generated namespace. Normal
+    /// image imports can never produce this type of project asset.
+    pub(crate) fn dem_asset_path(name: &str, data: &[u8]) -> Result<String> {
+        ensure!(Self::from_name(name)? == Self::Geotiff, "DEM requires a GeoTIFF filename");
+        ensure!(!data.is_empty() && data.len() <= RASTER_BYTES, "invalid DEM size");
+        ensure!(
+            [b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"]
+                .iter()
+                .any(|magic| data.starts_with(*magic)),
+            "not a TIFF dataset"
+        );
+        Ok(Self::Geotiff
+            .asset_path(name, data)
+            .replacen("images/uploads/", "images/dem/", 1))
+    }
+
     pub(crate) fn asset_path(self, name: &str, data: &[u8]) -> String {
         let hash: String = Sha256::digest(data)
             .iter()

@@ -10,7 +10,7 @@ import {getJson} from '../api';
 import {normalizeStyle} from '../domain';
 import {ScaleVisibilityOptions} from './ScaleVisibilityOptions';
 import {moveProjectSibling} from '../projectDomain';
-import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,bindingFor,removeNode,duplicateNode,newNodeId,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,effectiveScaleRange,configuredLayer,assetKind,assetTitle,uploadLimit,suggestedSourceId,DATASET_FORMATS,type UploadedAsset,type ActiveInputs,type AssetRef} from '../projectEditDomain';
+import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,bindingFor,removeNode,duplicateNode,newNodeId,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,effectiveScaleRange,configuredLayer,assetKind,assetTitle,isDemPath,projectLayerIsHillshade,uploadLimit,suggestedSourceId,DATASET_FORMATS,type UploadedAsset,type ActiveInputs,type AssetRef} from '../projectEditDomain';
 import type {ProjectDraft,ProjectNode,ProjectSource,Style} from '../types';
 export type StructureIntent={kind:'group'|'layer';parent:string|null}|{kind:'edit';id:string;focus?:'filter'|'properties'};
 type Props={prefix:string;zoom:number;initial:ProjectDraft;mode:'data'|'node';intent?:StructureIntent;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>;onDirty?:(dirty:boolean)=>void};
@@ -68,7 +68,7 @@ export function ProjectStructureEditor(p:Props){
   else {
    const source=draft.sources.find(s=>s.id===nodeSource);if(!source)return;
    const base=source.kind==='configured'?inputs?.configured.find(l=>l.id===source.layer_id):undefined;
-   node={kind:'layer',id:nodeId,title:nodeTitle.trim(),source_id:source.id,style:stripUnscopedAssets(normalizeStyle(base?.style)??defaultStyle()),visible:base?.visible??true,opacity:base?.opacity??1,blend_mode:base?.blend_mode??"normal",min_zoom:base?.min_zoom??0,max_zoom:base?.max_zoom??22,min_scale_denominator:base?.min_scale_denominator,max_scale_denominator:base?.max_scale_denominator};
+   node={kind:'layer',id:nodeId,title:nodeTitle.trim(),source_id:source.id,style:stripUnscopedAssets(normalizeStyle(base?.style)??defaultStyle()),visible:base?.visible??true,opacity:base?.opacity??1,blend_mode:base?.blend_mode??"normal",min_zoom:base?.min_zoom??0,max_zoom:base?.max_zoom??22,min_scale_denominator:base?.min_scale_denominator,max_scale_denominator:base?.max_scale_denominator,...(source.kind==='asset'&&isDemPath(source.path)?{hillshade:defaultHillshadeSettings(),blend_mode:'soft-light' as const,opacity:.65}:{})};
   }
   void apply({...draft,nodes:addNode(draft.nodes,parent||null,node)});
  }
@@ -129,8 +129,8 @@ export function ProjectStructureEditor(p:Props){
     <details className="inspector-section"><summary>{t("Видимость по масштабу и композиция")}</summary>{leaf&&<><div className="section-title">{t("Масштабы видимости слоя")}</div>{zoomBounds?<><div className="field-grid"><label className="field">{t("От приближения")}<select aria-label={t("Минимальный масштаб слоя")} value={leaf.min_zoom} onChange={e=>setLayerZoom('min_zoom',Number(e.target.value))}>{zoomChoices(zoomBounds[0],Math.min(zoomBounds[1],leaf.max_zoom)).map(z=><option key={z} value={z}>z{z}</option>)}</select></label><label className="field">{t("До приближения")}<select aria-label={t("Максимальный масштаб слоя")} value={leaf.max_zoom} onChange={e=>setLayerZoom('max_zoom',Number(e.target.value))}>{zoomChoices(Math.max(zoomBounds[0],leaf.min_zoom),zoomBounds[1]).map(z=><option key={z} value={z}>z{z}</option>)}</select></label></div><p className="small muted">{t("Диапазон источника: z")}{zoomBounds[0]}–{zoomBounds[1]}.</p></>:<p className="small warning-text">{t("Не удалось определить допустимые масштабы источника.")}</p>}</>}
     {leaf&&<CompositionOptions value={leaf.blend_mode} opacity={leaf.opacity} disabled={busy} onChange={patch=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>n.kind==='layer'?{...n,...patch}:n)}))}/>}
     <ScaleVisibilityOptions range={current.node} effective={effective} zoom={p.zoom} onChange={patch=>{setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>({...n,...patch}))}));setError('');}}/>
-    {leaf&&base?.kind==='hillshade'&&<>
-     <HillshadeOptions value={leaf.hillshade??base.hillshade??defaultHillshadeSettings()} disabled={busy} onChange={hillshade=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>n.kind==='layer'?{...n,hillshade}:n)}))}/>
+    {leaf&&projectLayerIsHillshade(leaf,draft,inputs)&&<>
+     <HillshadeOptions value={leaf.hillshade??base?.hillshade??defaultHillshadeSettings()} disabled={busy} onChange={hillshade=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>n.kind==='layer'?{...n,hillshade}:n)}))}/>
      {leaf.hillshade&&<button className="secondary wide" disabled={busy} onClick={()=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>{if(n.kind!=='layer')return n;const {hillshade:_,...rest}=n;return rest;})}))}>{t("Восстановить настройки источника")}</button>}
      <p className="small muted">{t("Поместите отмывку над цветным рельефом и настройте композицию: например, мягкий свет или умножение.")}</p>
     </>}

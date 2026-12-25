@@ -355,6 +355,13 @@ impl ProjectDraft {
         visit(&self.nodes, 1, &mut 0, &mut HashSet::new(), &sources)
     }
 }
+/// Opaque validated derived raster/vector output; only the ordinary
+/// project uploader can construct it.
+pub struct PreparedTerrainAsset {
+    path: String,
+    bytes: axum::body::Bytes,
+    metadata: Value,
+}
 #[derive(Clone)]
 pub struct ProjectStore {
     inner: Arc<Inner>,
@@ -450,6 +457,38 @@ impl ProjectStore {
         checked_file(root, &p)?;
         Ok(p)
     }
+    /// Raw elevation assets must retain their imported content-addressed
+    /// identity; ordinary imagery cannot be relabeled as a DEM by a draft.
+    pub fn resolve_dem_asset(&self, key: &str, path: &str) -> Result<PathBuf> {
+        use sha2::{Digest, Sha256};
+        let filename=path.strip_prefix("images/dem/").context("not a project DEM asset")?;
+        ensure!(!filename.contains('/'), "invalid project DEM namespace");
+        let (stem, hash)=filename.strip_suffix(".tif").and_then(|v|v.rsplit_once('-')).context("invalid project DEM asset name")?;
+        ensure!(!stem.is_empty() && hash.len()==16 && hash.bytes().all(|v|v.is_ascii_hexdigit() && !v.is_ascii_uppercase()), "invalid project DEM content address");
+        let file=self.resolve_asset(key,path)?;
+        let mut reader=File::open(&file)?;
+        let size=reader.metadata()?.len();
+        ensure!((4..=crate::project_upload::RASTER_BYTES as u64).contains(&size),"project DEM size limit exceeded");
+        let mut magic=[0u8;4];
+        reader.read_exact(&mut magic)?;
+        ensure!([b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"].iter().any(|m|magic==**m),"not a physical GeoTIFF");
+        let mut digest=Sha256::new();
+        digest.update(magic);
+        let mut buffer=[0u8;64*1024];
+        let mut remaining=size-4;
+        while remaining>0 {
+            let count=reader.read(&mut buffer[..remaining.min(64*1024) as usize])?;
+            ensure!(count>0,"project DEM changed during read");
+            digest.update(&buffer[..count]);
+            remaining-=count as u64;
+        }
+        let mut extra=[0u8;1];
+        ensure!(reader.read(&mut extra)?==0,"project DEM changed during read");
+        let actual=digest.finalize().iter().take(8).map(|b|format!("{b:02x}")).collect::<String>();
+        ensure!(actual==hash,"project DEM content address does not match");
+        Ok(file)
+    }
+
     /// Only generated content-addressed paths are accepted. User names never
     /// control directories; the existing project writer serializes quota checks
     /// and publication. Existing files are never replaced.
@@ -457,7 +496,7 @@ impl ProjectStore {
         use crate::project_upload::{PROJECT_BYTES, PROJECT_FILES};
         asset_ref(path)?;
         ensure!(
-            path.starts_with("data/uploads/") || path.starts_with("images/uploads/"),
+            path.starts_with("data/uploads/") || path.starts_with("images/uploads/") || path.starts_with("images/dem/"),
             "invalid upload path"
         );
         let _guard = self
@@ -496,7 +535,7 @@ impl ProjectStore {
         }
         let all = assets(root, &project)?;
         let uploaded = all.iter().filter(|a| {
-            a.path.starts_with("data/uploads/") || a.path.starts_with("images/uploads/")
+            a.path.starts_with("data/uploads/") || a.path.starts_with("images/uploads/") || a.path.starts_with("images/dem/")
         });
         let (count, bytes) = uploaded.fold((0, 0u64), |(n, b), a| {
             (n + 1, b.saturating_add(a.size_bytes))
@@ -513,6 +552,34 @@ impl ProjectStore {
         tmp.persist_noclobber(target).map_err(|e| e.error)?;
         Ok(true)
     }
+    /// Raw DEM writes are only called by the native terrain service after its
+    /// strict physical elevation validation. The storage layer constructs the
+    /// content-addressed path and applies the same project upload quota.
+    pub fn persist_dem_upload(&self, key: &str, name: &str, data: &[u8]) -> Result<(String, bool)> {
+        let path = crate::project_upload::Format::dem_asset_path(name, data)?;
+        let created = self.persist_upload(key, &path, data)?;
+        Ok((path, created))
+    }
+    pub fn validate_dem_filename(name: &str) -> Result<()> {
+        ensure!(crate::project_upload::Format::from_name(name)? == crate::project_upload::Format::Geotiff,
+            "DEM requires a GeoTIFF filename");
+        Ok(())
+    }
+    /// Prepare a terrain result with the ordinary project vector/image
+    /// validator, including its geometry, raster and byte budgets.
+    pub async fn prepare_terrain_result(name: &str, bytes: Vec<u8>) -> Result<PreparedTerrainAsset> {
+        let format = crate::project_upload::Format::from_name(name)?;
+        let (bytes, metadata) = crate::project_upload::validate(format, bytes.into()).await?;
+        let path = format.asset_path(name, &bytes);
+        Ok(PreparedTerrainAsset {path, bytes, metadata: serde_json::to_value(metadata)?})
+    }
+    /// Publish only a validated result, using the same serialized writer as
+    /// ordinary uploads. This never updates the active project document.
+    pub fn persist_terrain_result(&self, key: &str, asset: PreparedTerrainAsset) -> Result<Value> {
+        let created = self.persist_upload(key, &asset.path, &asset.bytes)?;
+        Ok(json!({"path":asset.path,"size_bytes":asset.bytes.len(),"created":created,"metadata":asset.metadata}))
+    }
+
     /// Private namespace for project pattern assets. Callers must select an
     /// existing validated project; this never resolves user-controlled paths.
     pub fn pattern_root(&self, key: &str) -> Result<PathBuf> {

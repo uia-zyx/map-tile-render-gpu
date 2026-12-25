@@ -1,10 +1,13 @@
 """Isolated native PostGIS/Chromium fixture; never modifies production data."""
 import json,os,pathlib,socket,subprocess,sys,tempfile,time,urllib.request
+from terrain_smoke import fixtures as dem_fixtures
 binary=pathlib.Path(sys.argv[1]).resolve();output=pathlib.Path(sys.argv[2]).resolve()
 repo=pathlib.Path(__file__).resolve().parents[1]
 assert os.environ.get("MAP_TILE_TEST_POSTGIS_DSN"),"read-only CI fixture connection required"
 with tempfile.TemporaryDirectory() as work:
  root=pathlib.Path(work)
+ # Reuse the documented deterministic 41×41 UTM numeric elevation fixture.
+ dem_fixtures(root/"dem")
  cfg={"renderer":"cpu","view":{"lon":37.6,"lat":55.7,"zoom":14},"layers":[{"id":"places","title":"Места · тест","kind":"postgis","style":{"point":[.2,.3,.8,1],"radius":8}}],"catalog":{"sources":[{"id":"fixture-db","title":"Тестовый PostGIS","dsn_env":"MAP_TILE_TEST_POSTGIS_DSN","tables":[{"id":"places","schema":"map_tile_test","table":"places","geometry_column":"geom"}]}],"trees":[{"source_id":"fixture-db","table_id":"places","nodes":[{"kind":"layer","layer_id":"places"}]}]}}
  (root/"config.json").write_text(json.dumps(cfg))
  with socket.socket() as sock:sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
@@ -22,7 +25,7 @@ with tempfile.TemporaryDirectory() as work:
     if proc.poll() is not None:raise RuntimeError("native renderer exited")
     time.sleep(.15)
    else:raise RuntimeError("native renderer readiness")
-   subprocess.run(["node",str(repo/"tests/project_workspace_browser_smoke.mjs"),base,str(output)],check=True,timeout=420)
+   subprocess.run(["node",str(repo/"tests/project_workspace_browser_smoke.mjs"),base,str(output),str(root/"dem/fixture.tif")],check=True,timeout=420)
   except Exception:
    print(log.read_text(errors="replace")[-6000:],file=sys.stderr);raise
   finally:

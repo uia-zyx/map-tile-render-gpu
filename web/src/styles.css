@@ -345,3 +345,7 @@
 .topbar-right .studio-language{width:53px;flex:none;min-height:36px;font-size:12px;padding:5px 4px;background:var(--panel)}
 @media(max-width:850px){.topbar-right .studio-language{width:43px;min-height:32px;font-size:11px;padding:3px 1px}.topbar .brand small{display:none}}
 @media(max-width:410px){.topbar .health-pill{display:none}.topbar-right .studio-language{width:39px}.workspace-nav>button{line-height:1.15;overflow-wrap:anywhere}}
+.project-terrain-panel{min-width:0;gap:10px}
+.project-terrain-panel>details:not([open]) summary{margin-bottom:0}
+.data-workspace .workspace-heading>.field-action{justify-content:flex-end;flex-wrap:wrap}
+@media(max-width:600px){.data-workspace .workspace-heading>.field-action>button{padding:6px 8px;font-size:11px}}

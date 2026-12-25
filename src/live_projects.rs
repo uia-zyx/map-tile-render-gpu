@@ -108,7 +108,7 @@ enum Source {
     Configured(usize),
     Catalog(String, String),
     Local(Arc<Scene>),
-    Raster(PathBuf),
+    Raster(PathBuf, Kind),
 }
 fn local_scene(store: &ProjectStore, k: &str, path: &str, budget: &mut u64) -> Result<Arc<Scene>> {
     // Limit this first slice to GeoJSON decoded directly (no GDAL / VSI / external drivers).
@@ -171,7 +171,11 @@ fn build(
                     let file = if let Some(file) = local_rasters.get(path) {
                         file.clone()
                     } else {
-                        let file = store.resolve_asset(k, path)?;
+                        let file = if path.starts_with("images/dem/") {
+                            store.resolve_dem_asset(k, path)?
+                        } else {
+                            store.resolve_asset(k, path)?
+                        };
                         let size = std::fs::metadata(&file)?.len();
                         anyhow::ensure!(
                             size <= 32 * 1024 * 1024 && size <= raster_budget,
@@ -181,7 +185,7 @@ fn build(
                         local_rasters.insert(path.clone(), file.clone());
                         file
                     };
-                    (id, Source::Raster(file))
+                    (id, Source::Raster(file, if path.starts_with("images/dem/") { Kind::Hillshade } else { Kind::Raster }))
                 } else {
                     let scene = if let Some(scene) = local_scenes.get(path) {
                         scene.clone()
@@ -303,13 +307,13 @@ fn build(
                                 None,
                             )
                         }
-                        Source::Raster(path) => {
+                        Source::Raster(path, kind) => {
                             anyhow::ensure!(
                                 inherited.is_empty(),
                                 "local raster filters are not supported"
                             );
                             (
-                                Kind::Raster,
+                                *kind,
                                 Some(path.clone()),
                                 None,
                                 None,
@@ -336,13 +340,15 @@ fn build(
                     };
                     anyhow::ensure!(
                         hillshade.is_none() || matches!(kind, Kind::Hillshade),
-                        "hillshade settings require a configured hillshade layer"
+                        "hillshade settings require a hillshade source"
                     );
                     // An absent override inherits the operator's configured values.
                     // Each activation creates a fresh scoped tile cache.
                     let effective_hillshade = hillshade.clone().or_else(|| {
                         if let Source::Configured(i) = input {
                             base.layers[*i].cfg.hillshade.clone()
+                        } else if matches!(kind, Kind::Hillshade) {
+                            Some(HillshadeSettings::default())
                         } else {
                             None
                         }
@@ -851,6 +857,25 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
     Ok(())
 }
 
+async fn scoped_dem_import(
+    State(s): State<Service>,
+    AxPath(key): AxPath<String>,
+    Query(query): Query<terrain::ProjectDemUpload>,
+    req: axum::extract::Request,
+) -> ApiResult<Json<Value>> {
+    // The active project must already exist; an import only creates assets.
+    s.get(&key).await?;
+    terrain::import_project_dem(s.store.clone(),key,query,req).await.map_err(Into::into)
+}
+async fn scoped_terrain_derive(
+    State(s): State<Service>,
+    AxPath(key): AxPath<String>,
+    Json(request): Json<terrain::ProjectTerrainRequest>,
+) -> ApiResult<Json<Value>> {
+    s.get(&key).await?;
+    terrain::derive_project_dem(s.store.clone(),key,request).await.map_err(Into::into)
+}
+
 pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
     let s = Arc::new(Projects {
         store,
@@ -867,6 +892,8 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
                 .put(activate)
                 .layer(DefaultBodyLimit::max(256 * 1024)),
         )
+        .route("/api/projects/{slug}/terrain/dem/import", post(scoped_dem_import))
+        .route("/api/projects/{slug}/terrain/derive", post(scoped_terrain_derive).layer(DefaultBodyLimit::max(4096)))
         .route("/api/projects/{slug}/healthz", get(scoped_health))
         .route("/api/projects/{slug}/sources", get(scoped_sources))
         .route(

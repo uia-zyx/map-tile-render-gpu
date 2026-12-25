@@ -354,6 +354,52 @@ try{
  await screenshot('workspace-docs-english-mobile');
  console.log('WORKSPACE LOCALIZATION PASS: live RU→EN preserved unsaved drag, native save and EN CRUD, three workspaces, guide search, native English docs, reload persistence, mobile fit, back to RU.');
 
+
+ // Actual project DEM upload, GDAL-derived raster/contour assets, one persistent activation.
+ const demFile=process.argv[4];
+ if(demFile){
+  await viewport(1440,900);
+  await navigate('/studio?project='+project+'&workspace=data&lang=ru');
+  await until('!!Array.from(document.querySelectorAll(".workspace-heading button")).find(b=>b.textContent.includes("Создать рельеф")&&!b.disabled)','project terrain entry');
+  await clickText('.workspace-heading button','Создать рельеф');
+  await until('!!document.querySelector("dialog[open] .project-terrain-panel input[type=file]")','actual upload control in terrain dialog');
+  await send('DOM.enable');const doc=await send('DOM.getDocument');const input=await send('DOM.querySelector',{nodeId:doc.root.nodeId,selector:'.project-terrain-panel input[type=file]'});
+  assert.ok(input.nodeId);await send('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[demFile]});
+  await until('!!document.querySelector(".project-terrain-panel input[type=file]")?.files.length','actual chosen file');
+  await clickText('.project-terrain-panel label.checkbox-row','числовые высоты в метрах');
+  await until('Array.from(document.querySelectorAll(".project-terrain-panel button")).some(b=>b.textContent.includes("Добавить модель высот")&&!b.disabled)','explicit numeric metres confirmation');
+  await clickText('.project-terrain-panel button','Добавить модель высот');
+  await until(`document.querySelector('select[aria-label="Модель высот проекта"]')?.value.startsWith("images/dem/") && !document.querySelector(".project-terrain-panel [role=alert]")`,'validated numeric DEM stored');
+  await screenshot('workspace-terrain-create-desktop');
+  await until('Array.from(document.querySelectorAll(".project-terrain-panel button")).some(e=>e.textContent.includes("Создать рельеф и сохранить")&&!e.disabled)','terrain creation ready');
+  await clickText('.project-terrain-panel button','Создать рельеф и сохранить');
+  await waitFor(()=>evaluate('!document.querySelector("dialog[open] .project-terrain-panel") && Array.from(document.querySelectorAll(".tree-group-name")).some(e=>e.textContent.includes("Рельеф из ЦМР"))'),'project terrain saved and map opened',800);
+  const terrain=await readProject(),group=projectNode(terrain.nodes,'Рельеф из ЦМР');
+  assert.equal(group.children.length,3);assert.deepEqual(group.children.map(n=>n.title),['Цветной рельеф','Теневой рельеф','Горизонтали']);
+  const [relief,shadow,isolines]=group.children;
+  assert.equal(terrain.sources.filter(s=>s.kind==='asset'&&s.path.startsWith('images/dem/')).length,1,'original numeric elevation model reused once');
+  assert.equal(shadow.hillshade.mode,'regular');assert.equal(shadow.hillshade.azimuth,315);assert.equal(shadow.blend_mode,'soft-light');assert.equal(isolines.style.label.field,'ELEV');
+  assert.ok(terrain.view.lon>7&&terrain.view.lon<10&&terrain.view.lat>43&&terrain.view.lat<45,'native saved view fitted to DEM');
+  const kinds=await evaluate('fetch('+JSON.stringify(projectPath+'/layers')+').then(r=>r.json()).then(ls=>Object.fromEntries(ls.map(l=>[l.id,l.kind])))');
+  assert.deepEqual([kinds[relief.id],kinds[shadow.id],kinds[isolines.id]],['raster','hillshade','geojson']);
+  await until(mapRendered,'terrain native composite PNG displayed');
+  await screenshot('workspace-terrain-map-desktop');
+  await click('[data-node-id="'+shadow.id+'"] .layer-name');await clickText('.selected-layer-actions button','Свойства');
+  await until('!!document.querySelector('+JSON.stringify(modal)+')','hillshade layer properties');
+  await clickText(modal+' summary','Видимость по масштабу и композиция');
+  await until(`!!document.querySelector('input[aria-label="Азимут света, °"]')`,'editable native DEM hillshade settings');
+  await enter('input[aria-label="Азимут света, °"]','45');
+  await screenshot('workspace-terrain-hillshade-settings');
+  await until('document.querySelector('+JSON.stringify(modal+' .structure-footer button.primary')+')?.disabled===false','hillshade edit ready to save');
+  await clickText(modal+' .structure-footer button','Сохранить изменения');
+  await until('!document.querySelector('+JSON.stringify(modal)+')','updated hillshade saved');
+  assert.equal(projectNode((await readProject()).nodes,'Теневой рельеф').hillshade.azimuth,45);
+  await navigate('/studio?project='+project);
+  await until('Array.from(document.querySelectorAll(".tree-group-name")).some(e=>e.textContent.includes("Рельеф из ЦМР")) && '+mapRendered,'terrain persisted and native composite visible after reload');
+  await viewport(390,844);assert.ok(await evaluate(noOverflow));
+  await screenshot('workspace-terrain-map-mobile');
+  console.log('WORKSPACE PROJECT DEM PASS: actual numeric GeoTIFF upload, native GDAL derivations, one saved DEM source, composite PNG, editable real hillshade azimuth, contour labels, reload and mobile.');
+ }else console.log('WORKSPACE PROJECT DEM SKIPPED: no local numeric fixture supplied');
  assert.deepEqual(exceptions,[],'no unhandled Chromium exceptions');
  console.log('WORKSPACE BROWSER PASS: real native project create, actual PostGIS fields, groups, layer, right-click menu, native cross-group drag, save/reload, typed OR filter changes native PNG, duplicate/delete preserves source, desktop/mobile three workspaces.');
 } catch(error){console.error(stderr);try{await diagnose?.();}catch{}throw error;}

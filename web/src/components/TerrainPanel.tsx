@@ -3,6 +3,8 @@ import {localText,type LocalText} from '../i18n/exportMessages';
 import {useEffect,useRef,useState} from 'react';
 import {Download,MapPin,Mountain,RefreshCw,X} from 'lucide-react';
 import {optionalJson} from '../api';
+import {ProjectTerrainPanel} from './ProjectTerrainPanel';
+import type {HomeView,ProjectDraft} from '../types';
 import {HillshadeOptions} from './HillshadeOptions';
 import {defaultHillshadeSettings,validHillshadeSettings} from '../hillshadeDomain';
 import {download,clampBounds} from '../domain';
@@ -23,8 +25,8 @@ const tools:Record<Tool,{label:string;description:string;vector?:boolean}>={
  tri:{label:'Расчленённость рельефа (TRI)',description:'Индекс различий высот в окрестности, в метрах.'}
 };
 const within=(n:number,min:number,max:number)=>Number.isFinite(n)&&n>=min&&n<=max;
-type Props={single:boolean;contours:ContourPreview|null;onContours:(value:ContourPreview)=>void;onClearContours:()=>void;onFitContours:()=>void;preview:TerrainPreview|null;opacity:number;onPreview:(value:TerrainPreview)=>void;onOpacity:(value:number)=>void;onClear:()=>void;onFit:()=>void};
-export function TerrainPanel({single,contours,onContours,onClearContours,onFitContours,preview,opacity,onPreview,onOpacity,onClear,onFit}:Props){
+type Props={prefix?:string;project?:ProjectDraft|null;canCreate?:boolean;onProjectApply?:(next:ProjectDraft,view?:HomeView)=>Promise<void>;single:boolean;contours:ContourPreview|null;onContours:(value:ContourPreview)=>void;onClearContours:()=>void;onFitContours:()=>void;preview:TerrainPreview|null;opacity:number;onPreview:(value:TerrainPreview)=>void;onOpacity:(value:number)=>void;onClear:()=>void;onFit:()=>void};
+export function TerrainPanel({prefix,project,canCreate=false,onProjectApply,single,contours,onContours,onClearContours,onFitContours,preview,opacity,onPreview,onOpacity,onClear,onFit}:Props){
  const {t:tr,language}=useTranslation();
  const [info,setInfo]=useState<TerrainStatus|null>(null),[loading,setLoading]=useState(true),[error,setError]=useState<LocalText>(''),[dem,setDem]=useState(''),[tool,setTool]=useState<Tool>('contours'),[interval,setInterval]=useState(10),[offset,setOffset]=useState(0),[indexEvery,setIndexEvery]=useState(5),[neighborhood,setNeighborhood]=useState(2),[prominence,setProminence]=useState(2),[spacing,setSpacing]=useState(5),[busy,setBusy]=useState(false),[message,setMessage]=useState('');
  const [shade,setShade]=useState(()=>defaultHillshadeSettings(true));
@@ -68,6 +70,8 @@ export function TerrainPanel({single,contours,onContours,onClearContours,onFitCo
   }catch(e){if(!ctrl.signal.aborted){setMessage('');setError({key:'Ошибка расчёта: {detail}',values:{detail:e instanceof Error?e.message:'неизвестно'}});}}finally{if(!ctrl.signal.aborted)setBusy(false);}
  }
  return <div className="export-pane">
+  {project&&prefix&&onProjectApply&&<ProjectTerrainPanel prefix={prefix} project={project} canCreate={canCreate} onApply={onProjectApply}/>}
+  <details className="inspector-section" open={!project||undefined}><summary>{tr("Дополнительный анализ рельефа")}</summary><div className="export-pane">
   <div className="section-title"><Mountain size={18}/>{" "+tr("Анализ рельефа")}</div>
   {single&&<p className="notice">{tr("Единый PNG показывает зарегистрированные слои рельефа. Для временного наложения результата анализа выберите «Многослойная карта / JSON» в настройках режима карты.")}</p>}
   <p className="small muted">{tr("Расчёт из реальной цифровой модели высот (ЦМР), зарегистрированной администратором. Высоты — в метрах.")}</p>
@@ -92,5 +96,6 @@ export function TerrainPanel({single,contours,onContours,onClearContours,onFitCo
   </div>}
   <button className="secondary wide" disabled={loading||busy} onClick={()=>void refresh()}><RefreshCw size={15}/>{" "+tr("Обновить источники")}</button>
   {error&&<div className="notice" role="alert">{localText(tr,error,language)}</div>}{message&&<div className="notice" role="status">{tr(message)}</div>}
+  </div></details>
  </div>
 }

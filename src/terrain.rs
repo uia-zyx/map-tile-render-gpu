@@ -1,4 +1,4 @@
-//! Bounded offline DEM derivation. Only operator-registered local rasters are accepted.
+//! Bounded offline DEM derivation for operator-registered and validated project assets.
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, State},
@@ -19,18 +19,26 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::Command, sync::Semaphore};
 
 const MAX_CELLS: usize = 1_000_000;
 const MAX_COMMAND_STDOUT: u64 = 1024 * 1024;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+const PROJECT_DEM_BYTES: usize = 32 * 1024 * 1024;
+// Operator DEM tools and project import/derivation share one processing slot.
+static PROCESSOR: Semaphore = Semaphore::const_new(1);
 const NODATA: f64 = -999_999.0;
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 type Result<T> = std::result::Result<T, TerrainError>;
 
 #[derive(Debug)]
-struct TerrainError(StatusCode, &'static str);
+pub(crate) struct TerrainError(StatusCode, &'static str);
+impl From<TerrainError> for super::ApiError {
+    fn from(value: TerrainError) -> Self {
+        super::ApiError(value.0, value.1.into())
+    }
+}
 impl IntoResponse for TerrainError {
     fn into_response(self) -> Response {
         (self.0, Json(json!({"error": self.1}))).into_response()
@@ -53,7 +61,6 @@ struct Dem {
 }
 struct Terrain {
     sources: HashMap<String, Dem>,
-    permit: Semaphore,
 }
 fn safe_id(id: &str) -> bool {
     !id.is_empty()
@@ -123,7 +130,6 @@ pub fn router() -> anyhow::Result<Router> {
 fn router_with(list: Vec<Dem>) -> Router {
     let state = Arc::new(Terrain {
         sources: list.into_iter().map(|d| (d.id.clone(), d)).collect(),
-        permit: Semaphore::new(1),
     });
     Router::new()
         .route("/terrain/status", get(status))
@@ -249,10 +255,7 @@ async fn render(s: Arc<Terrain>, r: Request, preview: bool) -> Result<Response> 
         .get(&r.dem_id)
         .ok_or(TerrainError(StatusCode::NOT_FOUND, "unknown DEM"))?
         .clone();
-    let _permit = s
-        .permit
-        .try_acquire()
-        .map_err(|_| TerrainError(StatusCode::TOO_MANY_REQUESTS, "terrain processor busy"))?;
+    let _permit = terrain_permit()?;
     let tool = r.tool;
     let id = dem.id.clone();
     let data = tokio::time::timeout(TIME_LIMIT, process(&dem, r, preview))
@@ -306,6 +309,7 @@ async fn command(program: &'static str, args: &[String]) -> Result<Vec<u8>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .env("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
+        .env("GDAL_PAM_ENABLED", "NO")
         .env("GDAL_CACHEMAX", "64")
         .env("GDAL_NUM_THREADS", "1")
         .env("PROJ_NETWORK", "OFF")
@@ -346,6 +350,9 @@ async fn info(path: &Path) -> Result<Value> {
             "-nomd".into(),
             "-noct".into(),
             "-norat".into(),
+            "-nogcp".into(),
+            "-if".into(),
+            "GTiff".into(),
             string_path(path)?,
         ],
     )
@@ -418,6 +425,226 @@ fn validate_source(meta: &Value, epsg: u32) -> Result<(usize, usize)> {
     }
     Ok((w, h))
 }
+
+fn terrain_permit() -> Result<tokio::sync::SemaphorePermit<'static>> {
+    PROCESSOR.try_acquire().map_err(|_| {
+        TerrainError(StatusCode::TOO_MANY_REQUESTS, "terrain processor busy")
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectDemUpload {
+    name: String,
+    units: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectTerrainRequest {
+    asset_path: String,
+    tool: Tool,
+    interval_m: Option<f64>,
+    offset_m: Option<f64>,
+    index_every: Option<u32>,
+}
+#[derive(Debug)]
+struct ProjectDemMetadata {
+    width: usize,
+    height: usize,
+    bounds: [f64; 4],
+    epsg: u32,
+    nodata: Option<f64>,
+    min: f64,
+    max: f64,
+}
+
+fn project_dem_metadata(meta: &Value) -> Result<ProjectDemMetadata> {
+    let coords = meta["wgs84Extent"]["coordinates"][0]
+        .as_array().ok_or_else(|| bad("DEM geographic extent missing"))?;
+    if coords.len() < 4 { return Err(bad("DEM geographic extent missing")); }
+    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for p in coords {
+        let lon = p[0].as_f64().filter(|x| (-180.0..=180.0).contains(x)).ok_or_else(|| bad("invalid DEM longitude"))?;
+        let lat = p[1].as_f64().filter(|x| (-80.0..=84.0).contains(x)).ok_or_else(|| bad("DEM outside local UTM latitude range"))?;
+        bounds[0] = bounds[0].min(lon);
+        bounds[1] = bounds[1].min(lat);
+        bounds[2] = bounds[2].max(lon);
+        bounds[3] = bounds[3].max(lat);
+    }
+    if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] || bounds[2]-bounds[0] > 12.0 {
+        return Err(bad("DEM must cover one bounded local UTM neighborhood"));
+    }
+    let lon = (bounds[0] + bounds[2]) / 2.0;
+    let lat = (bounds[1] + bounds[3]) / 2.0;
+    let zone = (((lon + 180.0) / 6.0).floor() as u32 + 1).clamp(1,60);
+    let epsg = if lat >= 0.0 {32600+zone} else {32700+zone};
+    let (width,height)=validate_source(meta,epsg)?;
+    let t: [f64;6] = serde_json::from_value(meta["geoTransform"].clone()).map_err(|_| bad("invalid DEM geotransform"))?;
+    let det=t[1]*t[5]-t[2]*t[4];
+    if !det.is_finite() || det==0.0 { return Err(bad("invalid DEM geotransform")); }
+    let band=&meta["bands"][0];
+    // Ordinary byte/int8 images and palette/alpha rasters are ambiguous:
+    // numeric elevation data are explicitly declared through this endpoint.
+    if !band["type"].as_str().is_some_and(|t| matches!(t,"UInt16"|"Int16"|"UInt32"|"Int32"|"Float32"|"Float64"))
+        || !band["colorInterpretation"].as_str().is_some_and(|c| matches!(c,"Gray"|"Undefined"))
+        || band.get("unit").is_some_and(|v| !v.is_string())
+        || band.get("scale").is_some_and(|v| v.as_f64()!=Some(1.0))
+        || band.get("offset").is_some_and(|v| v.as_f64()!=Some(0.0)) {
+        return Err(bad("DEM requires one numeric elevation band in unscaled metres, not ordinary imagery"));
+    }
+    // Explicit, physical nodata is the only supported source mask here.
+    // Otherwise an image mask can disagree with the elevations read by GDAL.
+    if band.get("mask").is_some_and(|m| m["flags"].as_array().is_none_or(|flags|
+        flags.iter().any(|f| !matches!(f.as_str(),Some("NODATA"|"ALL_VALID"))))) {
+        return Err(bad("unsupported DEM mask; use an explicit nodata value"));
+    }
+    let nodata=match band.get("noDataValue") {
+        None => None,
+        Some(v) if v.as_str()==Some("NaN") => Some(f64::NAN),
+        Some(v) => Some(v.as_f64().filter(|v|v.is_finite()).ok_or_else(||bad("invalid DEM nodata value"))?),
+    };
+    Ok(ProjectDemMetadata{width,height,bounds,epsg,nodata,min:f64::INFINITY,max:f64::NEG_INFINITY})
+}
+
+fn physical_tiff(bytes: &[u8]) -> bool {
+    [b"II*\0",b"MM\0*",b"II+\0",b"MM\0+"].iter().any(|m|bytes.starts_with(*m))
+}
+
+async fn validate_project_dem(path:&Path) -> Result<ProjectDemMetadata> {
+    let mut file=tokio::fs::File::open(path).await.map_err(|_|failed())?;
+    if file.metadata().await.map_err(|_|failed())?.len()>PROJECT_DEM_BYTES as u64 {
+        return Err(bad("DEM exceeds 32 MiB upload limit"));
+    }
+    let mut magic=[0u8;4];
+    file.read_exact(&mut magic).await.map_err(|_|bad("not a physical GeoTIFF"))?;
+    if !physical_tiff(&magic){return Err(bad("not a physical GeoTIFF"));}
+    // The ENVI writer requires access to its own generated .hdr. GDAL
+    // EMPTY_DIR suppresses that reopening (and can return a two-byte "success").
+    // Isolate a byte-bounded physical TIFF in a dedicated empty input folder
+    // before allowing directory reads for this one multi-file output command.
+    // No original source sidecars can be accessed by that conversion.
+    let dir=tempfile::tempdir().map_err(|_|failed())?;
+    let input_dir=dir.path().join("input");
+    tokio::fs::create_dir(&input_dir).await.map_err(|_|failed())?;
+    let source=input_dir.join("source.tif");
+    let mut isolated=tokio::fs::File::create(&source).await.map_err(|_|failed())?;
+    isolated.write_all(&magic).await.map_err(|_|failed())?;
+    let copied=tokio::io::copy(&mut file.take(PROJECT_DEM_BYTES as u64-3),&mut isolated).await.map_err(|_|failed())?;
+    if copied+4>PROJECT_DEM_BYTES as u64{return Err(bad("DEM exceeds 32 MiB upload limit"));}
+    isolated.flush().await.map_err(|_|failed())?;
+    drop(isolated);
+    let meta=info(&source).await?;
+    let mut checked=project_dem_metadata(&meta)?;
+    // Read every physical sample, not a min/max approximation or GDAL stored
+    // statistics. Float64 in ENVI is bounded by the validated 1M cell count.
+    // This also works for rotated/geographic source grids before metric warp.
+    let data=dir.path().join("samples.bin");
+    command("gdal_translate",&[
+        "--config".into(),"GDAL_DISABLE_READDIR_ON_OPEN".into(),"FALSE".into(),
+        "-q".into(),"-if".into(),"GTiff".into(),"-of".into(),"ENVI".into(),
+        "-ot".into(),"Float64".into(),"-co".into(),"INTERLEAVE=BSQ".into(),
+        string_path(&source)?,string_path(&data)?,
+    ]).await?;
+    let hdr=dir.path().join("samples.hdr");
+    if tokio::fs::metadata(&hdr).await.map_err(|_|failed())?.len()>64*1024 {
+        return Err(bad("DEM sample metadata exceeds limit"));
+    }
+    let hdr=tokio::fs::read_to_string(&hdr).await.map_err(|_|failed())?;
+    let field=|key:&str|hdr.lines().find_map(|line|{
+        let (k,v)=line.split_once('=')?;
+        (k.trim()==key).then_some(v.trim())
+    });
+    let big_endian=match field("byte order") {Some("0")=>false,Some("1")=>true,_=>return Err(failed())};
+    if field("data type")!=Some("5") || field("header offset")!=Some("0") || field("bands")!=Some("1")
+        || field("samples").and_then(|v|v.parse::<usize>().ok())!=Some(checked.width)
+        || field("lines").and_then(|v|v.parse::<usize>().ok())!=Some(checked.height) {
+        return Err(failed());
+    }
+    let expected=(checked.width*checked.height*8) as u64;
+    let size=tokio::fs::metadata(&data).await.map_err(|_|failed())?.len();
+    if size!=expected {return Err(failed());}
+    let bytes=tokio::fs::read(&data).await.map_err(|_|failed())?;
+    if bytes.len() as u64!=expected{return Err(failed());}
+    for chunk in bytes.chunks_exact(8){
+        let word:[u8;8]=chunk.try_into().map_err(|_|failed())?;
+        let z=if big_endian{f64::from_be_bytes(word)}else{f64::from_le_bytes(word)};
+        if checked.nodata.is_some_and(|nodata|z==nodata || (z.is_nan()&&nodata.is_nan())) {continue;}
+        if !(-12000.0..=10000.0).contains(&z){
+            return Err(bad("DEM elevations outside supported terrestrial metre range or invalid nodata"));
+        }
+        checked.min=checked.min.min(z);
+        checked.max=checked.max.max(z);
+    }
+    if !checked.min.is_finite() || !checked.max.is_finite() {
+        return Err(bad("DEM contains no valid elevation samples"));
+    }
+    Ok(checked)
+}
+
+pub(crate) async fn import_project_dem(
+    store: map_tile_render_gpu::project::ProjectStore,
+    key: String,
+    query: ProjectDemUpload,
+    req: axum::extract::Request,
+) -> Result<Json<Value>> {
+    if query.units!="metres" || map_tile_render_gpu::project::ProjectStore::validate_dem_filename(&query.name).is_err(){
+        return Err(bad("DEM import requires a GeoTIFF filename and explicit units=metres"));
+    }
+    if req.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok())!=Some("application/octet-stream"){
+        return Err(TerrainError(StatusCode::UNSUPPORTED_MEDIA_TYPE,"use application/octet-stream"));
+    }
+    let _permit=terrain_permit()?;
+    let bytes=tokio::time::timeout(Duration::from_secs(30),axum::body::to_bytes(req.into_body(),PROJECT_DEM_BYTES))
+        .await.map_err(|_|TerrainError(StatusCode::REQUEST_TIMEOUT,"DEM upload timeout"))?
+        .map_err(|_|TerrainError(StatusCode::PAYLOAD_TOO_LARGE,"DEM exceeds 32 MiB upload limit"))?;
+    if !physical_tiff(&bytes){return Err(bad("not a physical GeoTIFF"));}
+    let dir=tempfile::tempdir().map_err(|_|failed())?;
+    let input=dir.path().join("dem.tif");
+    tokio::fs::write(&input,&bytes).await.map_err(|_|failed())?;
+    let checked=tokio::time::timeout(TIME_LIMIT,validate_project_dem(&input)).await
+        .map_err(|_|TerrainError(StatusCode::GATEWAY_TIMEOUT,"terrain processing timed out"))??;
+    let size=bytes.len();
+    let (path,created)=tokio::task::spawn_blocking(move||store.persist_dem_upload(&key,&query.name,&bytes))
+        .await.map_err(|_|failed())?.map_err(|e|{tracing::debug!(error=%e,"DEM asset storage refused"); TerrainError(StatusCode::CONFLICT,"project data limit or asset conflict; no file was overwritten")})?;
+    Ok(Json(json!({"path":path,"size_bytes":size,"created":created,"metadata":{
+        "kind":"dem","width":checked.width,"height":checked.height,"bands":1,"bounds_wgs84":checked.bounds,
+        "target_epsg":checked.epsg,"units":"metres","min_elevation":checked.min,"max_elevation":checked.max
+    }})))
+}
+
+pub(crate) async fn derive_project_dem(
+    store:map_tile_render_gpu::project::ProjectStore,
+    key:String,
+    request:ProjectTerrainRequest,
+) -> Result<Json<Value>> {
+    if !matches!(request.tool,Tool::ColorRelief|Tool::Contours) {
+        return Err(bad("project terrain supports color_relief and contours"));
+    }
+    if !request.asset_path.starts_with("images/dem/") || request.asset_path.split('/').count()!=3 || !request.asset_path.ends_with(".tif"){
+        return Err(bad("select a project DEM asset"));
+    }
+    let resolve_store=store.clone();
+    let resolve_key=key.clone();
+    let asset_path=request.asset_path.clone();
+    let source=tokio::task::spawn_blocking(move||resolve_store.resolve_dem_asset(&resolve_key,&asset_path))
+        .await.map_err(|_|failed())?.map_err(|_|TerrainError(StatusCode::NOT_FOUND,"unknown project DEM"))?;
+    let r=Request{dem_id:"project-dem".into(),tool:request.tool,interval_m:if request.tool==Tool::Contours{Some(request.interval_m.unwrap_or(10.0))}else{request.interval_m},
+        offset_m:request.offset_m,index_every:request.index_every,neighborhood:None,prominence_m:None,spacing_cells:None,hillshade:None};
+    r.validate()?;
+    let _permit=terrain_permit()?;
+    let asset=tokio::time::timeout(TIME_LIMIT,async {
+        let checked=validate_project_dem(&source).await?;
+        let dem=Dem{id:"project-dem".into(),title:"Project DEM".into(),path:source,target_epsg:checked.epsg};
+        let name=if r.tool==Tool::Contours{"dem-contours.geojson"}else{"dem-color-relief.tif"};
+        let output=process(&dem,r,false).await?;
+        map_tile_render_gpu::project::ProjectStore::prepare_terrain_result(name,output.bytes).await
+            .map_err(|e|{tracing::debug!(error=%e,"project terrain output rejected");bad("derived data exceeds project geometry or file limits, or is empty")})
+    }).await.map_err(|_|TerrainError(StatusCode::GATEWAY_TIMEOUT,"terrain processing timed out"))??;
+    let value=tokio::task::spawn_blocking(move||store.persist_terrain_result(&key,asset))
+        .await.map_err(|_|failed())?.map_err(|e|{tracing::debug!(error=%e,"terrain result storage refused");TerrainError(StatusCode::CONFLICT,"project data limit or asset conflict; no file was overwritten")})?;
+    Ok(Json(value))
+}
+
 struct Grid {
     w: usize,
     h: usize,

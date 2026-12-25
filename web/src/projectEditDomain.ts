@@ -7,8 +7,10 @@ export type ActiveInputs={configured:Layer[];catalog:Catalog};
 export type AssetRef={path:string;size_bytes:number};
 export type UploadedAsset=AssetRef&{created:boolean;metadata:{kind:'vector';feature_count:number;geometry_type:string;crs:string}|{kind:'raster';width:number;height:number;bands:number;bounds_wgs84:number[]}};
 export const DATASET_FORMATS='.geojson,.tif,.tiff';
-export function assetKind(asset:AssetRef):'vector'|'raster'|null{
+export const isDemPath=(path:string)=>/^images\/dem\/[A-Za-z0-9_-]+-[0-9a-f]{16}\.tif$/i.test(path);
+export function assetKind(asset:AssetRef):'vector'|'raster'|'dem'|null{
  if(asset.size_bytes<1)return null;
+ if(isDemPath(asset.path)&&asset.size_bytes<=32*1024*1024)return 'dem';
  if(asset.path.startsWith('data/')&&/\.geojson$/i.test(asset.path)&&asset.size_bytes<=8*1024*1024)return 'vector';
  if(/^(data|images)\//.test(asset.path)&&/\.tiff?$/i.test(asset.path)&&asset.size_bytes<=32*1024*1024)return 'raster';
  return null;
@@ -20,7 +22,7 @@ export function assetTitle(asset:AssetRef):string{
  const basename=asset.path.split('/').pop()??asset.path;
  const name=basename.replace(/-[0-9a-f]{16}(?=\.[^.]+$)/,'');
  const revision=basename.match(/-([0-9a-f]{16})(?=\.[^.]+$)/)?.[1];
- return name+' · '+(assetKind(asset)==='vector'?translate('Вектор'):translate('Снимок'))+' · '+(asset.size_bytes/1024/1024).toFixed(2) +translate(' МБ')+(revision?' · '+revision.slice(0,6):'');
+ return name+' · '+(assetKind(asset)==='vector'?translate('Вектор'):assetKind(asset)==='dem'?translate('ЦМР'):translate('Снимок'))+' · '+(asset.size_bytes/1024/1024).toFixed(2) +translate(' МБ')+(revision?' · '+revision.slice(0,6):'');
 }
 export function suggestedSourceId(path:string,sources:ProjectSource[]):string{
  const stem=(path.split('/').pop()??'dataset').replace(/-[0-9a-f]{16}(?=\.[^.]+$)/,'').replace(/\.[^.]+$/,'').replace(/[^a-zA-Z0-9_-]/g,'_').slice(0,40)||'dataset';
@@ -110,6 +112,7 @@ export function configuredLayer(node:Extract<ProjectNode,{kind:'layer'}>,draft:P
  return source?.kind==='configured'?inputs?.configured.find(l=>l.id===source.layer_id):undefined;
 }
 type LayerNode=Extract<ProjectNode,{kind:'layer'}>;
+export function projectLayerIsHillshade(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null){const source=draft.sources.find(s=>s.id===node.source_id);return source?.kind==='asset'&&isDemPath(source.path)||configuredLayer(node,draft,inputs)?.kind==='hillshade';}
 /** A configured alias may narrow, never widen, its operator's zoom bounds. */
 export function layerZoomBounds(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null):[number,number]|null{
  const source=draft.sources.find(s=>s.id===node.source_id);
@@ -143,7 +146,7 @@ export function validateProjectTree(draft:ProjectDraft,inputs:ActiveInputs|null)
  if(flat.some(f=>!validScaleRange(f.node)))return 'Масштабы должны быть положительными. Граница приближения должна быть ближе границы отдаления.';
  if(flat.some(f=>f.node.kind==='layer'&&!validLayerZoom(f.node,layerZoomBounds(f.node,draft,inputs))))return 'Масштабы слоя должны быть целыми z0–22, в пределах разрешённого источника и от меньшего к большему.';
  if(flat.some(f=>f.node.kind==='layer'&&f.node.blend_mode!==undefined&&!isBlendMode(f.node.blend_mode)))return 'Недопустимый режим смешивания.';
- if(flat.some(f=>f.node.kind==='layer'&&f.node.hillshade!==undefined&&(configuredLayer(f.node,draft,inputs)?.kind!=='hillshade'||!validHillshadeSettings(f.node.hillshade))))return 'Недопустимые параметры отмывки рельефа.';
+ if(flat.some(f=>f.node.kind==='layer'&&f.node.hillshade!==undefined&&(!projectLayerIsHillshade(f.node,draft,inputs)||!validHillshadeSettings(f.node.hillshade))))return 'Недопустимые параметры отмывки рельефа.';
  if(flat.some(f=>!!f.node.filter&&!nodeBinding(f.node,draft,inputs)))return 'Фильтр требует одной совместимой таблицы PostGIS для всех слоёв группы.';
  return null;
 }

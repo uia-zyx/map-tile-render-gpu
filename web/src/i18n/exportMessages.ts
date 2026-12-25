@@ -9,6 +9,24 @@ export function localText(t:LocalTranslator,message:LocalText,language:'ru'|'en'
  * Preserve all unrecognized server text verbatim for troubleshooting.
  */
 const serverPhrases:readonly [string,string][]=[
+ ['DEM requires one numeric elevation band in unscaled metres, not ordinary imagery','ЦМР должна содержать один числовой канал высот в метрах без масштабирования, а не обычное изображение'],
+ ['DEM import requires a GeoTIFF filename and explicit units=metres','Для импорта ЦМР нужен GeoTIFF и явное подтверждение высот в метрах'],
+ ['DEM exceeds 32 MiB upload limit','Файл ЦМР превышает лимит 32 МиБ'],
+ ['DEM must cover one bounded local UTM neighborhood','ЦМР должна находиться в пределах одной локальной области UTM'],
+ ['DEM outside local UTM latitude range','ЦМР находится вне допустимых широт UTM'],
+ ['DEM must contain 3x3 to 1000000 cells; prepare smaller local raster','ЦМР должна содержать от 3×3 до 1 000 000 ячеек; подготовьте меньший растр'],
+ ['single-band georeferenced GeoTIFF with known CRS required','Нужен одноканальный геопривязанный GeoTIFF с известной CRS'],
+ ['DEM elevation must be unscaled numeric metres','Высоты ЦМР должны быть числовыми, в метрах и без масштабирования'],
+ ['DEM elevations outside supported terrestrial metre range or invalid nodata','Высоты выходят за допустимый диапазон или неверно задано NoData'],
+ ['DEM contains no valid elevation samples','ЦМР не содержит допустимых высот'],
+ ['unsupported DEM mask; use an explicit nodata value','Маска ЦМР не поддерживается; задайте явное значение NoData'],
+ ['not a physical GeoTIFF','Файл не является физическим GeoTIFF'],
+ ['derived data exceeds project geometry or file limits, or is empty','Производные данные пусты или превышают лимиты геометрии или файлов проекта'],
+ ['terrain processor busy','Процессор рельефа занят, повторите позже'],
+ ['unknown project DEM','Модель высот не найдена в текущем проекте'],
+ ['terrain processing timed out','Время расчёта рельефа истекло'],
+ ['project data limit or asset conflict; no file was overwritten','Лимит данных проекта или конфликт файлов, ни один файл не перезаписан'],
+
  ['Soviet-inspired layout adapted to WGS 84 / UTM; not an indexed SK-42 or GSK-2011 series.','Советское оформление адаптировано к WGS 84 / UTM; это не серия разграфки СК-42 или ГСК-2011.'],
  ['Civilian layout with explicitly selected CRS; not an official product.','Гражданское оформление с явно выбранной CRS; не официальный картографический продукт.'],
  ['Soviet-inspired layout adapted to WGS 84 / UTM outside registered SK-42 coverage; not an indexed SK-42 or GSK-2011 series.','Советское оформление адаптировано к WGS 84 / UTM вне зарегистрированного охвата СК-42; это не серия разграфки СК-42 или ГСК-2011.'],
