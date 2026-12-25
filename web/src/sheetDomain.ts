@@ -19,7 +19,7 @@ const number=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v);
 const str=(v:unknown,max:number):v is string=>typeof v==='string'&&v.length<=max&&!/[\u0000-\u001f\u007f-\u009f]/.test(v);
 const template=(v:unknown):v is SheetTemplate=>SHEET_TEMPLATES.includes(v as SheetTemplate);
 const scales=[24000,25000,50000,100000,200000];
-export const sheetProjectionFamilies=(template:SheetTemplate):ProjectionFamily[]=>template==='soviet'?['sk42','gsk2011']:template==='european'?['etrs89','utm_wgs84']:['nad83','utm_wgs84'];
+export const sheetProjectionFamilies=(template:SheetTemplate):ProjectionFamily[]=>template==='soviet'?['sk42','gsk2011','utm_wgs84']:template==='european'?['etrs89','utm_wgs84']:['nad83','utm_wgs84'];
 
 export function parseSheetCaps(raw:unknown):SheetCaps|null{
  if(!object(raw)||raw.available!==true||raw.format!=='png'||raw.max_concurrent!==1||!integer(raw.min_pixels,1000,10000)||!integer(raw.max_pixels,raw.min_pixels,10000)||!integer(raw.min_dpi,96,600)||!integer(raw.max_dpi,raw.min_dpi,600)||!integer(raw.max_layers,1,128)||!integer(raw.max_active_layers,1,raw.max_layers)||!Array.isArray(raw.orders)||raw.orders.length<1||raw.orders.length>2||!integer(raw.max_tiles,1,100000)||!integer(raw.max_seconds,1,7200)||!Array.isArray(raw.templates)||!raw.templates.length||raw.templates.length>3)return null;

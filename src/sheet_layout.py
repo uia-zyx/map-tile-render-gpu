@@ -74,6 +74,9 @@ def choose_family(family,lon,lat,zone=None):
         z=int((lon%360)//6)+1 if zone is None else int(zone)
         code=(28400 if family=="sk42" else 20900)+z
     else:
+        # EPSG UTM zones use their registered nominal 6-degree areas. The
+        # endpoint +180 belongs to zone 60 and -180 belongs to zone 1.
+        # This is not MGRS special Norway/Svalbard grid-zone lettering.
         z=min(60,max(1,int((lon+180)//6)+1)) if zone is None else int(zone)
         bases={"utm_wgs84":32600 if lat>=0 else 32700,"etrs89":25800,"nad83":26900}
         if family not in bases:raise ValueError("Unknown projection family")
@@ -92,11 +95,15 @@ def choose_crs(template,lon,lat,req):
         if requested:code=parse_crs(requested)
         else:code=choose_family(family or ("sk42" if template=="soviet" else "utm_wgs84"),lon,lat,zone)
         fam,_=family_code(code)
-        valid={"soviet":("sk42","gsk2011"),"european":("etrs89","utm_wgs84"),"american":("nad83","utm_wgs84")}
+        valid={"soviet":("sk42","gsk2011","utm_wgs84"),"european":("etrs89","utm_wgs84"),"american":("nad83","utm_wgs84")}
         if fam not in valid[template]:raise ValueError("Projection family does not match sheet template")
         if not in_area(srs(code),lon,lat):raise ValueError("Centre is outside the registered projection area")
-        return code,("Civilian layout with explicitly selected CRS; not an official product." if template!="soviet" else "")
-    if template=="soviet":return choose_family("sk42",lon,lat),""
+        return code,("Soviet-inspired layout adapted to WGS 84 / UTM; not an indexed SK-42 or GSK-2011 series." if template=="soviet" and fam=="utm_wgs84" else "Civilian layout with explicitly selected CRS; not an official product." if template!="soviet" else "")
+    if template=="soviet":
+        # Styling and coordinate reference are independent. Registered SK-42
+        # zones cover only part of the world; never invent an EPSG GK code.
+        try:return choose_family("sk42",lon,lat),""
+        except (ValueError,RuntimeError):return choose_family("utm_wgs84",lon,lat),"Soviet-inspired layout adapted to WGS 84 / UTM outside registered SK-42 coverage; not an indexed SK-42 or GSK-2011 series."
     if template=="european":
         try:return choose_family("etrs89",lon,lat),""
         except (ValueError,RuntimeError):return choose_family("utm_wgs84",lon,lat),"European metric layout adapted to WGS 84 / UTM outside registered ETRS89 coverage."
@@ -212,7 +219,7 @@ def plan(req):
     quad=None;sheet_index=None;series="custom_metric"
     glon,glat=transform(tx(wgs,geo),lon,lat)
     if req.get("series","auto")!="custom":
-        if req["template"]=="soviet":
+        if req["template"]=="soviet" and family_code(code)[0] in ("sk42","gsk2011"):
             quad,sheet_index=russian_series(glon,glat,scale)
             series="gsk2011_indexed" if family_code(code)[0]=="gsk2011" else "sk42_indexed"
         elif req["template"]=="american" and scale in (24000,25000,100000):

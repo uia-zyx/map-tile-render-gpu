@@ -99,7 +99,7 @@ pub(super) fn acquire_export_job()->ApiResult<tokio::sync::OwnedSemaphorePermit>
 pub async fn capabilities()->Json<Value>{
     let available=helper_available().await;
     Json(json!({"available":available,"templates":[
-        {"id":"soviet","title":"Советский (гражданский)","scales":[25000,50000,100000,200000],"description":"SK-42 or GSK-2011, actual Gauss-Kruger zone and civilian indexed series"},
+        {"id":"soviet","title":"Советский (гражданский)","scales":[25000,50000,100000,200000],"description":"SK-42 or GSK-2011 indexed series in registered coverage; adapted WGS 84 / UTM elsewhere"},
         {"id":"european","title":"Европейский метрический","scales":[25000,50000,100000,200000],"description":"ETRS89/UTM where the EPSG area applies; otherwise WGS 84/UTM adaptation"},
         {"id":"american","title":"Американский 7,5′","scales":[24000,25000,50000,100000,200000],"description":"7.5-minute 24K/25K and 30×60-minute 100K; other scales custom metric; NAD83/UTM where applicable, WGS 84/UTM elsewhere"}],
         "min_pixels":1000,"max_pixels":10000,"min_dpi":96,"min_actual_dpi":36,"max_dpi":600,"series_modes":["auto","custom"],"max_tiles":MAX_TILES,

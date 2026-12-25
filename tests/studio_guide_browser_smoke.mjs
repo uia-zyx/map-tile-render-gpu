@@ -212,6 +212,24 @@ try{
  assert.ok(await evaluate(`window.__styleRequests.some(r=>r.status===200&&r.body?.layers?.some(l=>l.id==='roads'&&JSON.stringify(l.style?.spatial_mask?.inside_stroke)==='[1,1,1,1]'&&l.style?.spatial_mask?.sources?.[0]?.layer_id==='forest'&&l.style?.spatial_mask?.sources?.[0]?.filter?.values?.[0]==='wood'&&JSON.stringify(l.style?.label?.halo)==='[1,1,1,1]'))`),'mask, literal filter and white halo all serialized');
  assert.ok(await evaluate('window.__styleRequests.filter(r=>r.status===200&&r.png).every(r=>r.url.includes("/composite/"))'),'single native PNG, no per-layer raster or MVT');
  await screenshot('style-mask-halo-desktop');
+ // Force real HTTP PNG responses to finish after their source is replaced.
+ // This exercises disposal between fetch and blob decode without mocking tiles.
+ await evaluate(`(()=>{window.__heldBlobs=[];window.__holdComposite=true;const original=window.fetch;
+  window.fetch=async (input,init)=>{const response=await original(input,init);
+   if(window.__holdComposite&&String(input).includes('/composite/')&&response.ok&&response.headers.get('content-type')?.includes('image/png')){
+    const getBlob=response.blob.bind(response);response.blob=async()=>{const blob=await getBlob();await new Promise(resolve=>window.__heldBlobs.push(resolve));return blob;};
+   }return response;};return true;})()`);
+ await click('.layer-main input[type=checkbox]');
+ await until('window.__heldBlobs.length>0','native composite response held during blob decode');
+ const retiredRequestCount=await evaluate('window.__styleRequests.length');
+ await click('.layer-main input[type=checkbox]');
+ await evaluate('window.__holdComposite=false;window.__heldBlobs.splice(0).forEach(resolve=>resolve());true');
+ await until('window.__styleRequests.slice('+retiredRequestCount+').some(r=>r.status===200&&r.png)','new native composite PNG after cancellation');
+ await until('document.querySelector("#tileStatus")?.textContent.includes("получено")&&!document.querySelector(".map-tile-error")','replacement composite finishes after retired responses');
+ assert.ok(await evaluate('window.__styleRequests.filter(r=>r.status===200&&r.png).every(r=>r.url.includes("/composite/"))'),'source replacement never requests split tiles');
+ assert.ok(await evaluate('!document.querySelector(".map-tile-error")'),'no stale image null error reported');
+ console.log('STUDIO COMPOSITE LIFECYCLE PASS: real native PNG blob delayed across rapid layer/source replacement; no stale error or split requests');
+
  await viewport(1440,900,2);
  await until('window.devicePixelRatio===2 && !!document.querySelector("#map canvas")','DPR2 native cartography canvas');
  await screenshot('style-map-dpr2');
@@ -292,6 +310,55 @@ try{
    await evaluate('document.querySelector(".sheet-plan").scrollIntoView({block:"center",inline:"nearest"});true');
    await screenshot('sheet-gsk2011-index-mobile');
   }
+  // Regression: Soviet styling is global, but SK42/GSK2011 CRS areas
+  // are not. Use actual Monaco coordinates with the synthetic CI layers.
+  // Every UTM zone must be present in both hemispheres of installed PROJ.
+  const globalRegistry=await evaluate("fetch('/wms/projections').then(r=>r.json())");
+  for(let z=1;z<=60;z++){
+   for(const base of [32600,32700]){
+    const record=globalRegistry.projections.find(p=>p.crs==='EPSG:'+(base+z));
+    assert.ok(record&&record.family==='utm_wgs84'&&record.zone===z,'installed UTM '+(base+z));
+    assert.equal(record.central_meridian,6*z-183);
+   }
+  }
+  await click('input[name="sheet-template"][value="european"]');
+  await click('input[name="sheet-template"][value="soviet"]');
+  await chooseByAria('Тип листа','auto');
+  await chooseByAria('Масштаб листа','25000');
+  await enter('input[aria-label="Долгота центра листа"]','7.4234712');
+  await enter('input[aria-label="Широта центра листа"]','43.7383034');
+  await enter('input[aria-label="Размер листа в пикселях"]','1000');
+  await enter('input[aria-label="Плотность DPI"]','96');
+  await click('#sheetPlan');
+  await until('!!document.querySelector(".sheet-plan") && document.querySelector("#exportSheet")?.disabled===false','Monaco Soviet auto fallback');
+  assert.ok(await evaluate('document.querySelector(".sheet-plan").textContent.includes("EPSG:32632") && document.querySelector(".sheet-plan").textContent.includes("Адаптированный метрический лист") && !document.querySelector(".sheet-plan").textContent.includes("Номенклатура")'),'Monaco Soviet style uses actual UTM32N, no fake indexed SK42');
+  await evaluate('document.querySelector(".sheet-plan").scrollIntoView({block:"center",inline:"nearest"});true');
+  await screenshot('sheet-soviet-monaco-auto-mobile');
+  await rm(join(profile,'topographic-soviet-25000-1000x1000.png'),{force:true});
+  await click('#exportSheet');
+  await waitFor(()=>evaluate('document.querySelector(".sheet-panel .notice")?.textContent.includes("Получен оригинал 1000 × 1000 px")'),'Monaco Soviet fallback original PNG',800);
+  const monacoPng=await waitFor(async()=>{try{return await readFile(join(profile,'topographic-soviet-25000-1000x1000.png'));}catch{return null;}},'physical Monaco fallback PNG',200);
+  assert.equal(monacoPng.readUInt32BE(16),1000);assert.equal(monacoPng.readUInt32BE(20),1000);
+  assert.equal(monacoPng.readUInt32BE(41),Math.round(96/.0254));
+
+  await chooseByAria('Система координат листа','utm_wgs84');
+  assert.ok(await evaluate('document.querySelectorAll(\'select[aria-label="Зона листа"] optgroup\').length===2 && document.querySelectorAll(\'select[aria-label="Зона листа"] optgroup option\').length===120'),'UTM picker has 60 zones per hemisphere');
+  await chooseByAria('Зона листа','EPSG:32632');
+  await click('#sheetPlan');
+  await until('!!document.querySelector(".sheet-plan") && document.querySelector("#exportSheet")?.disabled===false','Monaco explicit UTM32N');
+  assert.ok(await evaluate('document.querySelector(".sheet-plan").textContent.includes("EPSG:32632")'));
+  // An explicit UTM32S is invalid for this northern centre; no fallback.
+  await chooseByAria('Зона листа','EPSG:32732');
+  await click('#sheetPlan');
+  await until('document.querySelector(".sheet-panel [role=alert]")?.textContent.includes("HTTP 400")','opposite hemisphere rejected');
+  assert.equal(await evaluate('!!document.querySelector(".sheet-plan")'),false);
+  // Southern centre auto-selects UTM 32S.
+  await chooseByAria('Зона листа','');
+  await enter('input[aria-label="Широта центра листа"]','-43.7383034');
+  await click('#sheetPlan');
+  await until('!!document.querySelector(".sheet-plan") && document.querySelector("#exportSheet")?.disabled===false','southern UTM auto hemisphere');
+  assert.ok(await evaluate('document.querySelector(".sheet-plan").textContent.includes("EPSG:32732")'));
+  console.log('STUDIO GLOBAL SHEET PASS: actual 120 UTM codes, Monaco Soviet auto and explicit UTM32N, wrong hemisphere rejected, southern UTM32S.');
   console.log('STUDIO SHEET BROWSER PASS: real native plan, exact original 1000x1000 PNG downloaded, CRS/DPI display, adapted international American plan at 10000px, mobile');
  }else{
   await until('document.querySelector(".sheet-panel .notice")?.textContent.includes("сервер")','unavailable sheet capability disclosed');

@@ -64,24 +64,36 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
    if(!entry||entry.url!==identity){
     if(entry){m.removeLayer(entry.layer);entry.off();}
     if(l.id==='@shared'){counters.current.lastError=undefined;counters.current.errors=0;publish();}
-    const pending=new Map<object,AbortController>(),urls=new Set<string>(),inFlight=new Set<object>();
+    const pending=new Map<object,AbortController>(),urls=new Map<string,()=>void>(),inFlight=new Set<object>();
+    let disposed=false;
+    const retire=(tile:ImageTile)=>{if(inFlight.delete(tile)){counters.current.loading=Math.max(0,counters.current.loading-1);publish();}if(tile.getState()===TileState.LOADING)tile.setState(TileState.EMPTY);};
     const lanes:Promise<void>[]=[Promise.resolve(),Promise.resolve()];let nextLane=0;
     const source=new XYZ({url,minZoom:exact?.z??l.min_zoom,maxZoom:exact?.z??l.max_zoom,wrapX:false,transition:exact?0:120,crossOrigin:'anonymous',tileSize:256,tileLoadFunction:(tile,src)=>{
+      if(disposed){retire(tile as ImageTile);return;}
       pending.get(tile)?.abort();const ctrl=new AbortController();pending.set(tile,ctrl);
+      const current=()=>!disposed&&!ctrl.signal.aborted&&pending.get(tile)===ctrl&&tile.getState()===TileState.LOADING;
       const run=async()=>{
        try{
-        if(ctrl.signal.aborted)return;
+        if(!current())return;
         const options:RequestInit={signal:ctrl.signal,...(l.body?{method:'POST',headers:{'Content-Type':'application/json'},body:l.body}: {})};
         let response=await fetch(src,options);
-        if(response.status===503){await new Promise(r=>setTimeout(r,200));if(ctrl.signal.aborted)throw Error('cancelled');response=await fetch(src,options);}
+        if(response.status===503){await new Promise(r=>setTimeout(r,200));if(!current())return;response=await fetch(src,options);}
+        if(!current())return;
         if(!response.ok||!response.headers.get('content-type')?.includes('image/png')){const detail=await response.json().catch(()=>null);throw Error('HTTP '+response.status+(typeof detail?.error==='string'?' · '+detail.error.slice(0,200):''));}
-        const image=(tile as ImageTile).getImage() as HTMLImageElement;
-        const obj=URL.createObjectURL(await response.blob());
-        if(ctrl.signal.aborted){URL.revokeObjectURL(obj);throw Error('cancelled');}
-        urls.add(obj);const revoke=()=>{urls.delete(obj);URL.revokeObjectURL(obj);};
-        image.addEventListener('load',revoke,{once:true});image.addEventListener('error',revoke,{once:true});image.src=obj;
-       }catch(error){if(pending.get(tile)===ctrl&&!ctrl.signal.aborted){if(l.id==='@shared'){counters.current.lastError=error instanceof Error?error.message:'Тайл недоступен';publish();}tile.setState(TileState.ERROR);}}
-       finally{if(pending.get(tile)===ctrl)pending.delete(tile);}
+        const blob=await response.blob();
+        // OpenLayers may evict/dispose an ImageTile while response/blob is
+        // pending. Its image is then null; do not attach listeners to the
+        // retired object or report this cancellation as a server failure.
+        if(!current())return;
+        const image=(tile as ImageTile).getImage() as HTMLImageElement|null;
+        if(!image){retire(tile as ImageTile);return;}
+        const obj=URL.createObjectURL(blob);
+        const onRetire=()=>{if(tile.getState()===TileState.EMPTY)revoke();};
+        const revoke=()=>{if(!urls.delete(obj))return;tile.removeEventListener('change',onRetire);image.removeEventListener('load',revoke);image.removeEventListener('error',revoke);URL.revokeObjectURL(obj);};
+        urls.set(obj,revoke);
+        try{tile.addEventListener('change',onRetire);image.addEventListener('load',revoke,{once:true});image.addEventListener('error',revoke,{once:true});image.src=obj;}catch(error){revoke();throw error;}
+       }catch(error){if(current()){if(l.id==='@shared'){counters.current.lastError=error instanceof Error?error.message:'Тайл недоступен';publish();}tile.setState(TileState.ERROR);}}
+       finally{if(pending.get(tile)===ctrl){pending.delete(tile);if(tile.getState()===TileState.EMPTY)retire(tile as ImageTile);}}
       };
       if(l.id==='@shared'){const lane=(nextLane++)%lanes.length;lanes[lane]=lanes[lane].then(run,run);}
       else void run();
@@ -97,10 +109,10 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
       for(const ctrl of pending.values())ctrl.abort();pending.clear();
       counters.current.loading=Math.max(0,counters.current.loading-inFlight.size);inFlight.clear();
       for(const item of retired){const tile=item as ImageTile;if(tile.getState()===TileState.LOADING)tile.dispose();}
-      for(const obj of urls)URL.revokeObjectURL(obj);urls.clear();publish();
+      for(const revoke of urls.values())revoke();urls.clear();publish();
     };
     const tile=new TileLayer({source,visible:l.visible,opacity:l.opacity,minZoom:exact?.minZoom??l.min_zoom-.01,maxZoom:exact?.maxZoom??l.max_zoom+.01,preload:0,cacheSize:exact?32:128});
-    entry={layer:tile,url:identity,epoch:props.refreshEpoch,refresh:()=>{cancel();source.refresh();},off:()=>{unByKey(keys);cancel();tile.dispose();source.dispose();}};sources.current.set(l.id,entry);m.addLayer(tile);
+    entry={layer:tile,url:identity,epoch:props.refreshEpoch,refresh:()=>{cancel();source.refresh();},off:()=>{disposed=true;unByKey(keys);cancel();tile.dispose();source.dispose();}};sources.current.set(l.id,entry);m.addLayer(tile);
    }
    entry.layer.setVisible(l.visible&&(l.id==="@shared"||layerAtZoom(l,zoom)));entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(vectorPlan?props.layers.findIndex(x=>x.id===l.id):index);
   });
