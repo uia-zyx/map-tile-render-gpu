@@ -516,6 +516,44 @@ FROM stats
     )
 }
 
+/// Effective attribute predicate, shared by SQL and the source-cache key.
+/// `default` means unlisted/missing/non-string values are visible. Exceptions
+/// are exact strings whose zoom range has the opposite visibility.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ZoomSelection {
+    pub field: String,
+    pub default: bool,
+    pub exceptions: Vec<String>,
+}
+pub fn zoom_selection(zoom: Option<(&crate::geometry::FeatureZoom,u8)>) -> Option<ZoomSelection> {
+    let (rules,z)=zoom?;
+    let active=|r:[u8;2]| (r[0]..=r[1]).contains(&z);
+    let default=active(rules.default_range);
+    Some(ZoomSelection{
+        field:rules.field.clone(), default,
+        exceptions:rules.categories.iter().filter(|(_,r)|active(**r)!=default).map(|(k,_)|k.clone()).collect()
+    })
+}
+/// Resolve exactly as geometry::feature_property: a literal dotted column
+/// takes precedence; otherwise traverse at most three object keys. Only
+/// catalog-discovered column names can be quoted here. All keys/values are
+/// bound; never serialize a whole row (and its potentially huge geometry).
+fn zoom_property_sql(field:&str, columns:&[String], geom:&str, first_parameter:usize)->(String,Vec<String>) {
+    let column=|name:&str| columns.iter().find(|c|c.as_str()==name && name!=geom)
+        .map(|c|format!(r#"to_jsonb(t."{}")"#, c.replace('"',"\"\"")));
+    if let Some(expr)=column(field) {return (expr,vec![]);}
+    let mut keys=field.split('.');
+    let Some(mut expr)=keys.next().and_then(column) else {return ("NULL::jsonb".into(),vec![]);};
+    let nested:Vec<String>=keys.map(str::to_owned).collect();
+    if nested.len()>3 || nested.iter().any(|k|k.is_empty()) {return ("NULL::jsonb".into(),vec![]);}
+    for i in 0..nested.len() {
+        let p=first_parameter+i;
+        // -> with text keys extracts objects only (never numeric array indexes).
+        expr=format!("({expr} -> ${p}::text)");
+    }
+    (expr,nested)
+}
+
 /// Fetch a bounded WGS84 tile from a configured PostGIS table. Uses no arbitrary SQL,
 /// a read-only transaction and timeout. NoTls is intended only for a trusted private
 /// network (e.g. a local Docker Compose database), not public/remote connections.
@@ -548,7 +586,13 @@ pub async fn postgis_geojson_data(
     geometry_column: &str,
     bbox: [f64; 4],
 ) -> Result<PostgisTileData> {
-    postgis_geojson_impl(dsn, table, geometry_column, bbox, None, None, None).await
+    postgis_geojson_zoom_data(dsn, table, geometry_column, bbox, None).await
+}
+pub async fn postgis_geojson_zoom_data(
+    dsn:&str, table:&str, geometry_column:&str, bbox:[f64;4],
+    zoom:Option<(&crate::geometry::FeatureZoom,u8)>,
+)->Result<PostgisTileData>{
+    postgis_geojson_impl(dsn, table, geometry_column, bbox, None, zoom, None).await
 }
 
 /// Fetch a configured catalog table through the inherited, typed filter.
@@ -566,9 +610,8 @@ pub async fn postgis_geojson_filtered(
             .geojson,
     )
 }
-/// Catalog render query with scale selection pushed into SQL when the source
-/// explicitly provides a textual category column. Other fields still use
-/// identical renderer-side selection.
+/// Catalog render query with exact attribute-scale selection before tile budgets.
+/// The renderer retains the same check as a second line of defense.
 pub async fn postgis_geojson_filtered_zoom(
     dsn: &str,
     table: &TableRef,
@@ -645,16 +688,22 @@ async fn postgis_geojson_impl(
             .map_err(|_| anyhow!("PostGIS read-only transaction failed"))?;
         tx.batch_execute("SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;")
             .await.map_err(|_| anyhow!("PostGIS transaction configuration failed"))?;
-        let (srid, compiled, selection) = if let Some((metadata_ref,filter))=catalog_filter {
+        let selection=zoom_selection(zoom);
+        let (srid, compiled, columns) = if let Some((metadata_ref,filter))=catalog_filter {
             let metadata=catalog::inspect_table(&tx,metadata_ref).await?;
             let compiled=filter.map(|f|catalog::compile_filter(f,&metadata,9)).transpose()?;
-            let selection=zoom.and_then(|(r,z)|r.category_selection(z)).filter(|_|metadata.columns.iter().any(|c|c.name=="category"&&c.pg_type=="text"));
-            (metadata.srid,compiled,selection)
+            let columns=metadata.columns.into_iter().map(|c|c.name).collect::<Vec<_>>();
+            (metadata.srid,compiled,columns)
         }else{
             let row = tx.query_opt("SELECT srid FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3",
                 &[&schema, &table, &geom]).await.map_err(|_| anyhow!("PostGIS geometry metadata unavailable"))?
                 .context("configured PostGIS geometry column was not registered")?;
-            (row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?,None,None)
+            let columns=if selection.is_some() {
+                let rows=tx.query("SELECT a.attname::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace WHERE s.nspname=$1 AND c.relname=$2 AND a.attnum>0 AND NOT a.attisdropped", &[&schema,&table]).await.map_err(|_|anyhow!("PostGIS feature zoom columns unavailable"))?;
+                ensure!(!rows.is_empty(),"PostGIS feature zoom columns unavailable");
+                rows.iter().map(|r|r.try_get::<_,String>(0).map_err(|_|anyhow!("PostGIS invalid column metadata"))).collect::<Result<Vec<_>>>()?
+            }else{Vec::new()};
+            (row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?,None,columns)
         };
         ensure!(srid > 0, "configured PostGIS geometry must declare a positive SRID");
         ensure!(simplify_m.is_none() || srid == 3857, "PostGIS overview simplification requires EPSG:3857");
@@ -667,12 +716,20 @@ async fn postgis_geojson_impl(
             params.extend(compiled.parameters.iter().map(|v|v.as_sql()));
             predicates.push(format!("({})",compiled.predicate));
         }
-        if let Some((default,exceptions))=&selection {
-            let at=params.len()+1;
-            // Constant, validated column name; all data values remain bound.
-            predicates.push(format!(r#"(COALESCE(t."category" = ANY(${at}::text[]),false) <> ${}::bool)"#,at+1));
-            params.push(exceptions);
-            params.push(default);
+        let (property,keys)=selection.as_ref().map(|s|zoom_property_sql(&s.field,&columns,&geom,params.len()+1)).unwrap_or_default();
+        if let Some(selection)=&selection {
+            if selection.exceptions.is_empty() {
+                if !selection.default { predicates.push("FALSE".into()); }
+            }else{
+                params.extend(keys.iter().map(|k|k as &(dyn ToSql+Sync)));
+                let at=params.len()+1;
+                // The renderer only categorizes JSON strings, not numbers,
+                // booleans, arrays, objects or null. C collation preserves
+                // exact string equality even in nondeterministic DB locales.
+                predicates.push(format!(r#"(COALESCE((CASE WHEN jsonb_typeof({property})='string' THEN ({property} #>> '{{}}') END) COLLATE "C" = ANY(${at}::text[]),false) <> ${}::bool)"#,at+1));
+                params.push(&selection.exceptions);
+                params.push(&selection.default);
+            }
         }
         let predicate=predicates.join(" AND ");
         let simplify_parameter=simplify_m.as_ref().map(|tolerance| {
@@ -685,7 +742,7 @@ async fn postgis_geojson_impl(
             .await.map_err(|_| anyhow!("PostGIS tile query failed or timed out"))?;
         let n: i64 = row.try_get(0).map_err(|_| anyhow!("PostGIS invalid tile count"))?;
         let total: i64 = row.try_get(1).map_err(|_| anyhow!("PostGIS invalid tile size"))?;
-        ensure!(n <= MAX_TILE_FEATURES && total <= size_limit, "PostGIS tile exceeds feature/byte budget; zoom in");
+        ensure!(n <= MAX_TILE_FEATURES && total <= size_limit, "PostGIS tile exceeds feature/byte budget; zoom in (selected features: {n}, selected bytes: {total}; limits: {MAX_TILE_FEATURES}, {size_limit})");
         let collection: String = row.try_get(2).map_err(|_| anyhow!("PostGIS invalid GeoJSON response"))?;
         ensure!(collection.len() <= MAX_TILE_BYTES, "PostGIS tile exceeds byte budget; zoom in");
         let result = parse_postgis_tile(collection.as_bytes())?;
@@ -1056,6 +1113,51 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn exact_zoom_sql_property_uses_only_metadata_and_bound_object_keys() {
+        let cols=vec!["tags".into(), "tags.admin_level".into(), "weird\"name".into(), "geom".into()];
+        assert_eq!(zoom_property_sql("tags.admin_level",&cols,"geom",9),(r#"to_jsonb(t."tags.admin_level")"#.into(),vec![]));
+        assert_eq!(zoom_property_sql("tags.admin_level",&cols[..1],"geom",9),(r#"(to_jsonb(t."tags") -> $9::text)"#.into(),vec!["admin_level".into()]));
+        assert_eq!(zoom_property_sql("weird\"name",&cols,"geom",9),(r#"to_jsonb(t."weird""name")"#.into(),vec![]));
+        for field in ["geom","unknown","tags..a","tags.a.b.c.d"] {
+            assert_eq!(zoom_property_sql(field,&cols,"geom",9),("NULL::jsonb".into(),vec![]));
+        }
+    }
+
+    #[tokio::test]
+    async fn postgis_zoom_budget_real_fixture_if_configured() {
+        let Ok(dsn)=std::env::var("MAP_TILE_TEST_POSTGIS_DSN") else {return;};
+        let table=TableRef{id:"zoom_features".into(),schema:"map_tile_test".into(),table:"zoom_features".into(),geometry_column:"geom".into()};
+        let bbox=[30.,48.,60.,52.];
+        let rules:crate::geometry::FeatureZoom=serde_json::from_value(serde_json::json!({"field":"tags.admin_level","default_range":[7,22],"categories":{"2":[3,22]}})).unwrap();
+        let err=postgis_geojson_filtered(&dsn,&table,bbox,None).await.err().unwrap();
+        assert!(err.to_string().contains("20001"),"{err}");
+        fn ids(data:GeoJson)->Vec<String>{
+            let GeoJson::FeatureCollection(c)=data else{panic!("collection required")};
+            let mut ids=c.features.iter().map(|f|f.property("id").unwrap().as_str().unwrap().to_owned()).collect::<Vec<_>>();
+            ids.sort();ids
+        }
+        let filtered=postgis_geojson_filtered_zoom(&dsn,&table,bbox,None,Some((&rules,4))).await.unwrap();
+        assert_eq!(ids(filtered),vec!["visible-east","visible-west"]);
+        let raw=postgis_geojson_zoom_data(&dsn,"map_tile_test.zoom_features","geom",bbox,Some((&rules,4))).await.unwrap();
+        assert_eq!(ids(raw.geojson),vec!["visible-east","visible-west"]);
+        let filter=FilterExpr::Eq{column:"id".into(),value:serde_json::json!("visible-west")};
+        let selected=postgis_geojson_filtered_zoom(&dsn,&table,bbox,Some(&filter),Some((&rules,4))).await.unwrap();
+        assert_eq!(ids(selected),vec!["visible-west"]);
+        let mut other=rules.clone();other.field="category".into();
+        assert_eq!(ids(postgis_geojson_filtered_zoom(&dsn,&table,bbox,None,Some((&other,4))).await.unwrap()),vec!["other"]);
+        let literal=TableRef{table:"zoom_literal".into(),..table.clone()};
+        assert_eq!(ids(postgis_geojson_filtered_zoom(&dsn,&literal,bbox,None,Some((&rules,4))).await.unwrap()),vec!["numeric"]);
+        let detail_bbox=[54.,49.,56.,51.];
+        let unfiltered=postgis_geojson_filtered(&dsn,&table,detail_bbox,None).await.unwrap();
+        let detail=postgis_geojson_filtered_zoom(&dsn,&table,detail_bbox,None,Some((&rules,7))).await.unwrap();
+        assert_eq!(ids(detail),ids(unfiltered));
+        let mut deny=rules.clone();deny.default_range=[0,22];deny.categories.clear();deny.categories.insert("2".into(),[7,22]);
+        let literal_ids=ids(postgis_geojson_filtered_zoom(&dsn,&literal,bbox,None,Some((&deny,4))).await.unwrap());
+        assert_eq!(literal_ids,vec!["array","missing","null","other","visible-east","visible-west"]);
+        eprintln!("real indexed fixture: 20,001 hidden rows over budget without predicate; nested z4 selects exactly two; literal precedence, JSON types, raw & catalog, typed filter and detail proven");
     }
 
     #[tokio::test]
