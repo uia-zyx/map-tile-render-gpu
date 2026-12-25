@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {effectiveScaleRange,addNode,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,suggestedSourceId} from './projectEditDomain';
+import {effectiveScaleRange,addNode,moveNodeRelative,duplicateNode,newNodeId,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,suggestedSourceId} from './projectEditDomain';
 import type {ProjectDraft,ProjectNode} from './types';
 describe('project structure',()=>{
  const leaf:ProjectNode={kind:'layer',id:'road',title:'Дороги',source_id:'roads',style:defaultStyle(),visible:true,opacity:1,min_zoom:0,max_zoom:22};
@@ -14,6 +14,32 @@ describe('project structure',()=>{
   expect(validateProjectTree(draft,null)).toBeNull();
   const safe=stripUnscopedAssets({...defaultStyle(),pattern:{asset_id:'a'.repeat(64),size:18,gap:5,angle:0,opacity:1},point_asset:{asset_id:'b'.repeat(64),size:16,unit:'px',dpi:96,anchor:'center',angle:0,opacity:1}});
   expect(safe).not.toHaveProperty('pattern');expect(safe).not.toHaveProperty('point_asset');
+ });
+ it('moves nodes before/after/inside, preserving source and refusing cycles',()=>{
+  const b:ProjectNode={kind:'group',id:'b',title:'B',children:[]};
+  const nodes=[group,b];
+  const moved=moveNodeRelative(nodes,'road','b','inside');
+  expect(flatNodes(moved).find(n=>n.node.id==='road')?.parent).toBe('b');
+  expect(flatNodes(moved).find(n=>n.node.id==='road')?.node).toEqual(leaf);
+  expect(moveNodeRelative(nodes,'transport','sub','inside')).toBe(nodes);
+  expect(moveNodeRelative(nodes,'road','road','before')).toBe(nodes);
+  expect(moveNodeRelative(nodes,'transport','road','after')).toBe(nodes);
+  expect(moveNodeRelative(nodes,'b','transport','before').map(n=>n.id)).toEqual(['b','transport']);
+  expect(moveNodeRelative(nodes,'transport','b','after').map(n=>n.id)).toEqual(['b','transport']);
+ });
+ it('duplicates a subtree with unique IDs, same sources and remapped internal mask references',()=>{
+  if(leaf.kind!=='layer')throw Error('fixture');
+  const mask={...leaf,id:'mask'},masked={...leaf,id:'masked',style:{...leaf.style,spatial_mask:{sources:[{layer_id:'mask',operation:'include' as const,buffer_m:0,min_zoom:0,max_zoom:22}],invert:false}}};
+  const nodes:ProjectNode[]=[{kind:'group',id:'pair',title:'Pair',children:[mask,masked]}];
+  const copied=duplicateNode(nodes,'pair')!;
+  expect(new Set(flatNodes(copied.nodes).map(n=>n.node.id)).size).toBe(6);
+  const dup=flatNodes(copied.nodes).find(n=>n.node.id===copied.id)!.node;
+  if(dup.kind!=='group')throw Error('fixture');
+  expect(dup.children.map(n=>n.kind==='layer'&&n.source_id)).toEqual(['roads','roads']);
+  const target=dup.children[1];if(target.kind!=='layer')throw Error('fixture');
+  expect(target.style.spatial_mask?.sources[0].layer_id).toBe(dup.children[0].id);
+  expect(masked.style.spatial_mask.sources[0].layer_id).toBe('mask');
+  expect(newNodeId([{kind:'group',id:'group',title:'Group',children:[]}],'group')).toBe('group-2');
  });
  it('intersects inherited/configured scale bounds without widening source or reviving disjoint ranges',()=>{
   const bounded={...leaf,min_scale_denominator:10000};

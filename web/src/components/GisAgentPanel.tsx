@@ -20,9 +20,10 @@ export function GisAgentPanel({prefix,active,layers}:{prefix:string;active:boole
  }
  return <details className="assistant-section agent-panel"><summary><Bot size={16}/> GIS-агент · анализ данных</summary>
  <div className="assistant-fields">
- <p className="assistant-note">Инструменты ограничены настройками сервера: сведения о карте, схема PostGIS, параметризованный SQL-план и выборка разрешённых столбцов. SQL произвольного вида и изменения БД запрещены.</p>
- {!status?.enabled?<p className="assistant-status">Агент отключён. Включите MAP_AI_AGENT=1 и настройте провайдера.</p>:<>
+
+ {!status?.enabled?<p className="assistant-status">Агент отключён. MAP_AI_AGENT=1 и настроенный провайдер.</p>:<>
  <label className="field">Модель агента<select value={model} disabled={busy} onChange={e=>{setModel(e.target.value);setConsent(false);}}>{status.models.map(m=><option key={m.id} value={m.id}>{m.id} · {m.declared_context_tokens.toLocaleString('ru-RU')} токенов*</option>)}</select></label>
+ <details className="assistant-config-help"><summary>Контекст, слои и инструменты</summary>
  <p className="small muted">* Окно объявлено администратором, не подтверждается API модели. Лимит UTF-8 задаётся администратором (1–4 байта на токен); точный лимит проверяет провайдер.</p>
  <label className="field">Дополнительный контекст<textarea rows={3} value={context} onChange={e=>setContext(e.target.value)} placeholder="Документация, схема, уточнения" disabled={busy}/></label>
  <label className="field">Загрузить текстовый контекст<input type="file" accept=".txt,.md,.json,.sql,.csv,text/plain" disabled={busy} onChange={async e=>{const f=e.target.files?.[0];if(!f)return;if(f.size>4000000){setError('Файл превышает лимит контекста 4 МБ');return;}try{setContext(await f.text());setError('');}catch{setError('Не удалось прочитать файл');}}}/></label>
@@ -30,12 +31,13 @@ export function GisAgentPanel({prefix,active,layers}:{prefix:string;active:boole
  {selected&&<p className="small muted">Контекст: {used.toLocaleString('ru-RU')} / {selected.input_byte_budget.toLocaleString('ru-RU')} байт; дополнительно резерв для схемы и ответа.</p>}
  <div className="block-heading"><Database size={15}/> Слои для инструментов ({ids.length}/8)</div>
  <div className="assistant-layers">{layers.map(l=><label key={l.id} className="checkbox-row"><input type="checkbox" checked={ids.includes(l.id)} disabled={busy||!ids.includes(l.id)&&ids.length>=8} onChange={()=>{setChosen(old=>old.includes(l.id)?old.filter(x=>x!==l.id):[...old,l.id]);setConsent(false);}}/>{l.title}</label>)}</div>
- <p className="small muted">Разрешённые колонки выборки: {status.sample_columns.join(', ')||'нет; выборка отключена'}.</p>
- {!!ids.length&&<label className="checkbox-row"><input type="checkbox" checked={consent} disabled={busy} onChange={e=>setConsent(e.target.checked)}/> Разрешаю передать выбранной внешней модели метаданные и ограниченные результаты этих слоёв в следующем запросе</label>}
+ <p className="small muted">Разрешённые колонки выборки: {status.sample_columns.join(', ')||'нет; выборка отключена'}. SQL произвольного вида и изменение БД запрещены.</p></details>
+ {!!ids.length&&<label className="checkbox-row"><input type="checkbox" checked={consent} disabled={busy} onChange={e=>setConsent(e.target.checked)}/> Разрешаю передать внешней модели метаданные и ограниченные результаты выбранных слоёв. Возможна тарификация.</label>}
  <MainContainer className="gis-agent-chat" style={{height:350}}><ChatContainer><MessageList typingIndicator={busy?<TypingIndicator content="Агент анализирует…"/>:undefined}>
  {turns.map((t,i)=><Message key={i} model={{direction:t.role==='user'?'outgoing':'incoming',position:'single',type:'custom',sender:t.role==='user'?'Вы':'GIS агент'}}><Message.CustomContent><div className="agent-message"><Markdown skipHtml components={{a:({children})=><span>{children}</span>,img:()=>null}}>{t.text}</Markdown>{t.result&&<details><summary>Инструменты: {t.result.trace.length} · {t.result.complete?'завершено':'лимит шагов'}</summary>{t.result.trace.map((o,j)=><details key={j}><summary>{o.tool} · {o.layer}</summary><pre>{JSON.stringify(o.result,null,2)}</pre></details>)}</details>}</div></Message.CustomContent></Message>)}
  </MessageList></ChatContainer></MainContainer>
  <label className="field">Задание агенту<textarea rows={3} value={msg} onChange={e=>setMsg(e.target.value)} placeholder="Проанализируй схему выбранного слоя и предложи фильтр…" disabled={busy}/></label>
+ <p className="assistant-note">Текст и выбранный контекст передаются внешней модели. Не вводите секреты.</p>
  <div className="field-action"><button className="primary" disabled={busy||!msg.trim()||!selected||used+2048>selected.input_byte_budget||!!ids.length&&!consent} onClick={()=>void send()}><Send size={14}/> Отправить</button>{busy&&<button className="secondary" onClick={()=>{abort.current?.abort();setBusy(false);}}><Square size={14}/> Отменить ожидание</button>}<button aria-label="Очистить чат" className="secondary" disabled={busy} onClick={()=>{setTurns([]);setError('');}}><Trash2 size={14}/></button></div>
  </>}{error&&<p className="warning-text small" role="alert">{error}</p>}
  </div></details>;

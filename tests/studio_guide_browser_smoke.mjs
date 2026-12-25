@@ -77,7 +77,7 @@ try{
  const title=(value)=>lesson+'==='+JSON.stringify(value);
  const topicButtons='.studio-guide-topics button';
  const guideButton='.guide-launch';
- const activeTab=value=>'Array.from(document.querySelectorAll("[role=tab]")).some(el=>el.getAttribute("aria-selected")==="true"&&el.textContent.includes('+JSON.stringify(value)+'))';
+ const activeTab=value=>'Array.from(document.querySelectorAll(".workspace-nav button")).some(el=>el.getAttribute("aria-current")==="page"&&el.textContent.toLowerCase().includes('+JSON.stringify(value.toLowerCase())+'))';
  await send('Page.enable');await send('Runtime.enable');
  await viewport(1440,900);
  await navigate('/studio?guide=export');
@@ -106,11 +106,11 @@ try{
  assert.ok(await evaluate('document.querySelector(".studio-guide").scrollWidth<=document.querySelector(".studio-guide").clientWidth+1'));
  await screenshot('guide-mobile');
  await clickText('.studio-guide-lesson button','Сначала выбрать проект');
- await until('!('+guideOpen+') && !!document.querySelector(".left-dock.drawer-open")','no-project context opens real left panel');
+ await until('!('+guideOpen+') && !!document.querySelector(".data-workspace")','no-project context opens real data workspace');
  assert.ok(await evaluate('!!document.querySelector(".project-ai-launch") && !!document.querySelector(".guide-launch") && '+noOverflow));
- await navigate('/docs?project=monaco-example');
+ await navigate('/docs?project=regional-example');
  await until('document.querySelectorAll(".guide-card").length===10','standalone guide topics');
- assert.equal(await evaluate('new URL(document.querySelector(".guide-card").href).searchParams.get("project")'),'monaco-example');
+ assert.equal(await evaluate('new URL(document.querySelector(".guide-card").href).searchParams.get("project")'),'regional-example');
  assert.ok(await evaluate(noOverflow),'standalone guide mobile width');
  await screenshot('docs-mobile');
  await viewport(1440,900);
@@ -161,7 +161,7 @@ try{
  await viewport(1440,900);
  await navigate('/studio');
  await until('Array.from(document.querySelectorAll(".layer-name")).some(el=>el.textContent.includes("Здания"))','native fixture buildings');
- assert.equal(await evaluate('document.querySelector("select[aria-label=\\"Режим карты\\"]").value'),'single');
+ assert.ok(await evaluate('!!document.querySelector(".workspace-map") && !document.querySelector("select[aria-label=\\"Режим карты\\"]")'),'map tree does not contain project render settings');
  await evaluate(`(()=>{
   window.__styleRequests=[];
   const original=window.fetch;
