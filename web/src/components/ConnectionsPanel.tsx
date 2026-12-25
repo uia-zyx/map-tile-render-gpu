@@ -3,7 +3,7 @@ import {Database,RefreshCw} from 'lucide-react';
 import {useTranslation} from '../i18n';
 import type {CatalogSource} from '../types';
 type TableHealth={id:string;status:'ready'|'metadata_unavailable'|'not_checked';srid?:number;geometry_type?:string};
-type ConnectionHealth={id:string;status:'ready'|'partial'|'unavailable'|'not_configured'|'busy';query_mode:'read_only';tables:TableHealth[];elapsed_ms?:number};
+type ConnectionHealth={id:string;status:'ready'|'partial'|'unavailable'|'not_configured'|'busy';query_mode:'read_only';tables:TableHealth[];elapsed_ms?:number;checkedAt?:number};
 const connectionStatus:Record<ConnectionHealth['status']|'unchecked'|'checking'|'error',string>={
  ready:'Подключение работает',partial:'Есть ошибки таблиц',unavailable:'База недоступна',not_configured:'Подключение не настроено',
  busy:'Сервер занят',unchecked:'Не проверено',checking:'Проверяем…',error:'Проверка недоступна'
@@ -18,7 +18,7 @@ function parseStatus(value:unknown,source:CatalogSource):ConnectionHealth{
  return x;
 }
 export function ConnectionsPanel({sources,onSelect}:{sources:CatalogSource[];onSelect?:(source:string,table:string)=>void}){
- const {t}=useTranslation();
+ const {t,language}=useTranslation();
  const [checks,setChecks]=useState<Record<string,ConnectionHealth|'checking'|'error'>>({}),[working,setWorking]=useState(false);
  const controller=useRef<AbortController|null>(null);
  const fingerprint=JSON.stringify(sources.map(s=>[s.id,s.tables.map(t=>t.id)]));
@@ -33,7 +33,7 @@ export function ConnectionsPanel({sources,onSelect}:{sources:CatalogSource[];onS
     try{
      const response=await fetch('/api/catalog/connections/'+encodeURIComponent(id)+'/status',{signal:abort.signal,cache:'no-store'});
      if(!response.ok)throw Error('status unavailable');const status=parseStatus(await response.json(),source);
-     if(!abort.signal.aborted)setChecks(old=>({...old,[id]:status}));
+     if(!abort.signal.aborted)setChecks(old=>({...old,[id]:{...status,checkedAt:Date.now()}}));
     }catch{if(!abort.signal.aborted)setChecks(old=>({...old,[id]:'error'}));}
    }));
   }
@@ -48,6 +48,7 @@ export function ConnectionsPanel({sources,onSelect}:{sources:CatalogSource[];onS
     return <details key={source.id} className="inspector-section connection-card" data-source={source.id} open={sources.length<=3||undefined}>
      <summary style={{overflowWrap:'anywhere'}}><strong>{source.title}</strong> · {source.id} <span className={state==='ready'?'tag':'small muted'}>{t(connectionStatus[state])}</span></summary>
      <p className="small muted">PostGIS · {source.tables.length} {t("таблиц")} {typeof check==='object'&&typeof check.elapsed_ms==='number'?'· '+check.elapsed_ms+' ms':''}</p>
+     {typeof check==='object'&&check.checkedAt&&<p className="small muted">{t("Последняя проверка")}: {new Date(check.checkedAt).toLocaleTimeString(language==='en'?'en-US':'ru-RU')}</p>}
      <button className="secondary" disabled={working} onClick={()=>void probe([source.id])}>{t("Проверить подключение")}</button>
      <div className="structure-list">{source.tables.map(table=>{
       const health=typeof check==='object'?check.tables.find(v=>v.id===table.id):undefined;

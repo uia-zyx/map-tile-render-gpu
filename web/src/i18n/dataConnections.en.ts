@@ -25,5 +25,8 @@ export default {
  "Некорректный список слоёв GeoPackage.":"Invalid GeoPackage layer catalog.",
  "Не удалось определить слои GeoPackage":"Could not identify GeoPackage layers",
  "Файл не прошёл проверку. Проверьте выбранный слой, геометрию, координатную систему, каналы и размеры снимка.":"File validation failed. Check the selected layer, geometry, CRS, image bands and dimensions.",
- "Допустимы GeoJSON, вектор GeoPackage и геопривязанный GeoTIFF.":"GeoJSON, vector GeoPackage and georeferenced GeoTIFF are supported."
+ "Допустимы GeoJSON, вектор GeoPackage и геопривязанный GeoTIFF.":"GeoJSON, vector GeoPackage and georeferenced GeoTIFF are supported.",
+ "Выбрать таблицу":"Select table",
+ "Выберите слой":"Select a layer",
+ "Последняя проверка":"Last checked"
 };

@@ -108,6 +108,14 @@ jobs:
           for i in {1..60}; do curl -fsS localhost:18085/healthz >/dev/null && break; sleep 1; done
           curl -fsS localhost:18085/healthz >/dev/null
           docker run --rm --network host --user "$(id -u):$(id -g)" -v "$root:/fixture" -v "$PWD/tests/multi_db_gpkg_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py http://127.0.0.1:18085 /fixture
+          # Prove a ready connection cannot be cached as available when its actual DB stops.
+          docker stop "$b" >/dev/null
+          curl --max-time 12 -fsS localhost:18085/api/catalog/connections/beta-db/status | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="unavailable"'
+          curl --max-time 12 -fsS localhost:18085/api/catalog/connections/alpha-db/status | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="partial"'
+          docker start "$b" >/dev/null
+          for i in {1..60}; do docker exec "$b" pg_isready -h 127.0.0.1 -U postgres -d map_b >/dev/null 2>&1 && break; sleep 1; done
+          curl --max-time 12 -fsS localhost:18085/api/catalog/connections/beta-db/status | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="ready"'
+          echo "Actual beta database stop/restart: fresh health unavailable -> ready; alpha unaffected"
           node tests/data_connections_browser_smoke.mjs http://127.0.0.1:18085 "$root/browser" "$root/multi.gpkg"
       - uses: actions/upload-artifact@v4
         if: always()
