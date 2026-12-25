@@ -137,10 +137,10 @@ describe('cartographic client invariants',()=>{
   expect(mergeBasicStyle(base,normalizeStyle(style)!).point_asset).toEqual(base.point_asset);
  });
  it('normalizes explicit contour aggregation and fixed reference scale',()=>{
-  const base=normalizeStyle({...style,building_aggregation:{reference_latitude:54.1984,min_scale_denominator:100000}})!;
-  expect(base.building_aggregation).toEqual({...defaultBuildingAggregation,reference_latitude:54.1984,min_scale_denominator:100000});
-  expect(nominalScale(12,54.1984)).toBeGreaterThan(95000);
-  expect(nominalScale(12,54.1984)).toBeLessThan(100000);
+  const base=normalizeStyle({...style,building_aggregation:{reference_latitude:43.7384,min_scale_denominator:100000}})!;
+  expect(base.building_aggregation).toEqual({...defaultBuildingAggregation,reference_latitude:43.7384,min_scale_denominator:100000});
+  expect(nominalScale(12,43.7384)).toBeGreaterThan(95000);
+  expect(nominalScale(12,43.7384)).toBeLessThan(100000);
   expect(normalizeStyle({...style,building_aggregation:{cell_px:1.5}})?.building_aggregation).toBeUndefined();
   expect(normalizeStyle({...style,building_aggregation:{reference_latitude:90}})?.building_aggregation).toBeUndefined();
   expect(mergeBasicStyle(base,normalizeStyle(style)!).building_aggregation).toEqual(base.building_aggregation);
@@ -164,7 +164,7 @@ describe('cartographic client invariants',()=>{
   expect(mergeBasicStyle(base,normalizeStyle(style)!).generalization).toEqual(base.generalization);
  });
  it('reports explicit contour eligibility and quantized closing without mutating legacy settings',()=>{
-  const base=normalizeStyle({...style,generalization:{...defaultGeneralization,max_zoom:13,aggregate_buildings:true},building_aggregation:{...defaultBuildingAggregation,min_zoom:11,max_zoom:13,cell_px:1,gap_px:1,min_scale_denominator:95000,reference_latitude:54.1984}})!;
+  const base=normalizeStyle({...style,generalization:{...defaultGeneralization,max_zoom:13,aggregate_buildings:true},building_aggregation:{...defaultBuildingAggregation,min_zoom:11,max_zoom:13,cell_px:1,gap_px:1,min_scale_denominator:95000,reference_latitude:43.7384}})!;
   const layer={min_zoom:11,max_zoom:22,visible:true,opacity:1};
   const before=JSON.stringify(base);
   expect(buildingAggregationState(base,12,layer)).toBe('eligible');
