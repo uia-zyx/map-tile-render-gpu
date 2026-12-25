@@ -60,6 +60,7 @@ jobs:
             # Compose gate separately verifies real auto DEM + append/replace.
             echo "DEM_MODE=off"
             echo "IMPORT_MODE=append"
+            echo "OSM_RENDER_MODE=derived"
             echo "COMPOSE_PROJECT_NAME=full-region-ci"
             echo "MAP_UID=$(id -u)"
             echo "MAP_GID=$(id -g)"

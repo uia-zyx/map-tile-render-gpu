@@ -27,7 +27,7 @@ jobs:
           export COMPOSE_PROJECT_NAME="region-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           export OSM_PBF="$dir/first.osm.pbf" DEM_ACCEPT_COPERNICUS_LICENSE=1 OSM_CACHE_MB=128 OSM_THREADS=2
           export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
-          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18082 IMPORT_MODE=append DEM_MODE=auto MAP_MVT_ENABLE=1
+          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18082 IMPORT_MODE=append OSM_RENDER_MODE=derived DEM_MODE=auto MAP_MVT_ENABLE=1
           trap 'docker compose logs --tail=80 db importer renderer || true; docker compose --profile "*" down -v || true' EXIT
           docker compose config --quiet
           docker compose up --build -d
