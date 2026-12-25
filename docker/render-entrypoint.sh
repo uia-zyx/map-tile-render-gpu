@@ -27,6 +27,8 @@ unset MAP_PROJECTS_DIR MAP_PATTERNS_DIR MAP_DEM_CONFIG MAP_EXAMPLE_SEED_PRESETS
 unset MAP_AI_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY MAP_DB_DSN MAP_MONACO_DSN
 export MAP_BIND="0.0.0.0:$port"
 export MAP_CONFIG=/app/demo/config.json MAP_WEB_DIST=/app/web/dist
+# Prebuilt, root-owned immutable builtins only; POST upload is rejected.
+export MAP_PATTERNS_DIR=/app/demo/patterns
 export MAP_RENDERER=cpu MAP_REQUIRE_HARDWARE_GPU=0 MAP_PUBLIC_VIEWER=1
 export MAP_AI_ENABLE=0 MAP_MVT_ENABLE=0
 # Keep the 0.1 CPU / 512 MiB service bounded; native render permits and PNG

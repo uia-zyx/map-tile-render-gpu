@@ -47,8 +47,13 @@ jobs:
             -e PORT=18091 -e RENDER_EXTERNAL_HOSTNAME=sample-ci.onrender.com \
             -p 127.0.0.1:18091:18091 map-render-public-ci
           docker inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.ReadonlyRootfs}}' "$name" | grep -x '100000000 536870912 536870912 true'
-          for i in {1..120}; do curl --max-time 2 -fsS localhost:18091/healthz >/dev/null && break; sleep 1; done
+          for i in {1..120}; do
+            curl --max-time 2 -fsS localhost:18091/healthz >/dev/null && break
+            docker inspect --format '{{.State.Running}}' "$name" | grep -x true >/dev/null || exit 1
+            sleep 1
+          done
           curl -fsS localhost:18091/healthz >/dev/null
+          docker exec "$name" sh -c 'test ! -w /app/demo/patterns && test ! -w /app/demo/patterns/.trusted-builtins'
           /usr/bin/python3 tests/render_public_demo_smoke.py http://localhost:18091 sample-ci.onrender.com "$RUNNER_TEMP/render-public-demo/monaco-composite.png"
           node tests/render_public_demo_browser.mjs http://localhost:18091 "$RUNNER_TEMP/render-public-demo/render-public-map.png"
           docker inspect --format '{{.State.Running}} {{.State.OOMKilled}}' "$name" | grep -x 'true false'

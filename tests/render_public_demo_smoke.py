@@ -50,7 +50,12 @@ health = info('/healthz')
 assert health['status'] == 'ok' and health['public_viewer'] is True
 assert health['backend'] == 'cpu' and not health['hardware_confirmed'] and not health['gpu_available']
 assert 'OpenStreetMap' in health['attribution'] and 'Copernicus' in health['attribution']
-assert not health['style_features']['pattern'] and not health['style_features']['point_asset']
+assert health['style_features']['pattern'] and health['style_features']['point_asset']
+# Real preset uses a bundled forest symbol. The installed library is read-only.
+symbols = info('/builtin-symbols')['symbols']
+assert symbols and any(symbol['id'] == 'forest-tree' for symbol in symbols)
+asset_headers, asset_png = ok('/patterns/' + symbols[0]['asset_id'])
+assert asset_headers['Content-Type'].startswith('image/png') and asset_png.startswith(b'\x89PNG\r\n\x1a\n')
 assert not health['style_features']['vector_mvt']
 assert info('/api/projects')['enabled'] is False
 ai = info('/ai/style/status')
