@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {buildSheetRequest,centerFromBounds,parseCenter,parseSheetCaps,parseSheetPlan,pngDimensions,pngPrintResolution,validSheetTitle} from './sheetDomain';
+import {buildSheetRequest,centerFromBounds,parseCenter,parseSheetCaps,parseSheetPlan,pngDimensions,pngPrintResolution,validPdfFile,validSheetTitle} from './sheetDomain';
 import type {Layer} from './types';
 const caps=parseSheetCaps({available:true,format:'png',templates:[
  {id:'soviet',title:'Советский',scales:[25000,50000,100000,200000],description:'Пулково'},
@@ -35,6 +35,23 @@ describe('cartographic sheets',()=>{
   expect(buildSheetRequest({...args,shared:{...shared,preview:[{id:'water',opacity:.8}]}}).request).toBeNull();
   expect(validSheetTitle('a'.repeat(121))).toBe(false);
   expect(validSheetTitle('Тула')).toBe(true);
+ });
+ it('requires an advertised hybrid PDF capability and preserves PNG by default',()=>{
+  expect(buildSheetRequest({...args,format:'pdf'}).request).toBeNull();
+  expect(parseSheetCaps({...caps,formats:['pdf']})).toBeNull();
+  expect(parseSheetCaps({...caps,formats:['png','zip']})).toBeNull();
+  const pdfCaps=parseSheetCaps({...caps,formats:['png','pdf']})!;
+  const request=buildSheetRequest({...args,caps:pdfCaps,format:'pdf',legendPage:true}).request!;
+  expect(request.format).toBe('pdf');expect(request.legend_page).toBe(true);
+  expect(buildSheetRequest({...args,caps:pdfCaps}).request?.format).toBeUndefined();
+  const plan={template:'soviet',crs:'EPSG:28407',projection:'Пулково',scale:25000,dpi:300,pixels:10000,map_rect:[1000,1000,8000,8000],projected_bbox:[1,2,3,4],ground_width_m:16933.3,ground_height_m:16933.3,source_zoom:16,tile_count:64,warning:'',legend_layers:['Гидрография'],render_layers:['water']};
+  expect(parseSheetPlan(plan,request,pdfCaps)).toBeNull();
+  expect(parseSheetPlan({...plan,output_format:'pdf',legend_page:false},request,pdfCaps)).toBeNull();
+  expect(parseSheetPlan({...plan,output_format:'pdf',legend_page:true},request,pdfCaps)).not.toBeNull();
+  const enc=new TextEncoder();
+  expect(validPdfFile(enc.encode('%PDF-1.7'),enc.encode('xref\n%%EOF\n'))).toBe(true);
+  expect(validPdfFile(enc.encode('%PDF-1.7'),enc.encode('broken'))).toBe(false);
+  expect(validPdfFile(enc.encode('<html>'),enc.encode('%%EOF'))).toBe(false);
  });
  it('requires server plan to match the requested size, scale and DPI',()=>{
   const req=buildSheetRequest(args).request!;
