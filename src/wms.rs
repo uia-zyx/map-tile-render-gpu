@@ -182,7 +182,7 @@ fn parse_map(
     // northing,easting; 1.1.1 uses conventional projected x,y.
     let bbox=if version=="1.3.0" && north_east(crs){[bbox[1],bbox[0],bbox[3],bbox[2]]}else{bbox};
     let [a,b,c,d]=bbox;
-    let limit=if crs==3857{ORIGIN+.001}else{1e9};
+    let limit=if crs==3857{ORIGIN+0.001}else{1e9};
     if !bbox.iter().all(|v|v.is_finite()&&v.abs()<=limit)||a>=c||b>=d{return Err(err("BBOX must be ordered in the requested projected CRS"));}
     let bbox=if crs==3857{bbox.map(|v|v.clamp(-ORIGIN,ORIGIN))}else{bbox};
     if bbox[0]>=bbox[2]||bbox[1]>=bbox[3]{return Err(err("BBOX has zero area"));}
