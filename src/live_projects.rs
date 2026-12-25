@@ -705,6 +705,7 @@ async fn scoped_composite_preview(
         composite::composite_preview(State(s.get(&k).await?), AxPath((z, x, y)), Json(req)).await?,
     ))
 }
+async fn scoped_attributes(State(s):State<Service>,AxPath((k,id)):AxPath<(String,String)>,Query(q):Query<inspector::Page>)->ApiResult<Response>{inspector::page(s.get(&k).await?,id,q).await}
 async fn scoped_wms_projections(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Json<Value>>{
     s.get(&k).await?;wms::projections().await
 }
@@ -917,6 +918,7 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         )
         .route("/api/projects/{slug}/mvt/{id}/{z}/{x}/{y}", get(scoped_mvt))
         .route("/api/projects/{slug}/wms", get(scoped_wms))
+        .route("/api/projects/{slug}/layers/{id}/attributes",get(scoped_attributes))
         .route("/api/projects/{slug}/wms/capabilities",get(scoped_wms_caps))
         .route("/api/projects/{slug}/wms/projections",get(scoped_wms_projections))
         .route("/api/projects/{slug}/wms/plan",post(scoped_wms_plan).layer(DefaultBodyLimit::max(16 * 1024)))

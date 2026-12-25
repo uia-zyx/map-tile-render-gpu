@@ -18,6 +18,7 @@ mod tile_cache;
 use map_tile_render_gpu::scale_visibility;
 mod web;
 mod wms;
+mod inspector;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path as AxPath, Query, State},
@@ -698,7 +699,7 @@ async fn label_font_preview(Query(face): Query<labels::FontFace>) -> ApiResult<R
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
     Json(s.layers.iter().map(|l|{
         let c=&l.cfg;
-        let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"blend_mode":c.blend_mode,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom,"min_scale_denominator":c.min_scale_denominator,"max_scale_denominator":c.max_scale_denominator,"mvt_eligible":mvt::supported(l)});
+        let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"blend_mode":c.blend_mode,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom,"min_scale_denominator":c.min_scale_denominator,"max_scale_denominator":c.max_scale_denominator,"mvt_eligible":mvt::supported(l),"queryable":inspector::queryable(l)});
         if matches!(c.kind,Kind::Hillshade){val["hillshade"]=serde_json::to_value(c.hillshade.clone().unwrap_or_default()).unwrap();}
         if !matches!(c.kind,Kind::Raster|Kind::Hillshade){val["style"]=serde_json::to_value(&c.style).unwrap();}
         if let Some(scene)=&l.scene {
@@ -891,6 +892,7 @@ async fn main() -> Result<()> {
         .route("/legend", get(discovery::root_legend))
         .route("/builtin-symbols", get(builtin_symbols))
         .route("/wms", get(wms::wms))
+        .route("/layers/{id}/attributes", get(inspector::root_page))
         .route("/wms/capabilities", get(wms::large_capabilities))
         .route("/wms/projections", get(wms::projections))
         .route("/wms/plan", post(wms::extent_plan).layer(DefaultBodyLimit::max(16 * 1024)))

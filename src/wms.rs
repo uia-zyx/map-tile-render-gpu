@@ -96,12 +96,13 @@ fn capabilities(s: &Shared, v: &str, path: &str, large:bool,projections:&[String
         .unwrap_or_default();
     let mut list = String::new();
     for l in &s.layers {
-        list.push_str(&format!(r#"<Layer queryable="0"><Name>{}</Name><Title>{}</Title><Style><Name>default</Name><Title>Configured style</Title></Style></Layer>"#,xml(&l.cfg.id),xml(&l.cfg.title)));
+        list.push_str(&format!(r#"<Layer queryable="{}"><Name>{}</Name><Title>{}</Title><Style><Name>default</Name><Title>Configured style</Title></Style></Layer>"#,u8::from(super::inspector::queryable(l)),xml(&l.cfg.id),xml(&l.cfg.title)));
     }
     let path = xml(path);
     let endpoint = format!(
         r#"<DCPType><HTTP><Get><OnlineResource xlink:type="simple" xlink:href="{path}?"/></Get></HTTP></DCPType>"#
     );
+    let info=if s.layers.iter().any(super::inspector::queryable){format!("<GetFeatureInfo><Format>application/json</Format><Format>application/geo+json</Format>{endpoint}</GetFeatureInfo>")}else{String::new()};
     let max_dim=if large {MAX_DIM} else {SMALL_MAX_DIM};
     let dimensions=if old {String::new()} else {format!("<MaxWidth>{max_dim}</MaxWidth><MaxHeight>{max_dim}</MaxHeight>")};
     let projection_tags=projections.iter().map(|p|format!("<{crs}>{}</{crs}>",xml(p))).collect::<Vec<_>>().join("");
@@ -120,7 +121,7 @@ fn capabilities(s: &Shared, v: &str, path: &str, large:bool,projections:&[String
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <{root}{namespace} xmlns:xlink="http://www.w3.org/1999/xlink" version="{v}">
 <Service><Name>{name}</Name><Title>Map Tile Render GPU</Title><OnlineResource xlink:type="simple" xlink:href="{path}?"/><Fees>none</Fees><AccessConstraints>none</AccessConstraints>{dimensions}</Service>
-<Capability><Request><GetCapabilities><Format>{format}</Format>{endpoint}</GetCapabilities><GetMap><Format>image/png</Format>{endpoint}</GetMap></Request><Exception><Format>{exception_format}</Format></Exception>
+<Capability><Request><GetCapabilities><Format>{format}</Format>{endpoint}</GetCapabilities><GetMap><Format>image/png</Format>{endpoint}</GetMap>{info}</Request><Exception><Format>{exception_format}</Format></Exception>
 <Layer queryable="0"><Title>Configured layers</Title>{projection_tags}{geographic}{bounds}{attribution}{list}</Layer></Capability></{root}>"#
         ),
         StatusCode::OK,
@@ -684,6 +685,43 @@ async fn render_large(s:Shared,req:MapRequest,gpu:bool)->ApiResult<Response>{
         .body(Body::from_stream(stream)).map_err(|e|super::fail(e.into()))
 }
 
+/// WMS pixel indices are zero-based, from the top left. The map request is
+/// parsed once so CRS axes, BBOX and native source zoom match GetMap.
+fn info_pixel(req:&MapRequest,q:&HashMap<String,String>,version:&str)->Result<([f64;2],[f64;2]),(&'static str,&'static str)>{
+    let (a,b,other_a,other_b)=if version=="1.1.1"{("X","Y","I","J")}else{("I","J","X","Y")};
+    let err=("InvalidPoint","pixel coordinates must use the requested WMS version and be inside the map");
+    if q.contains_key(other_a)||q.contains_key(other_b){return Err(err);}
+    let x=q.get(a).and_then(|v|v.parse::<u32>().ok()).filter(|v|*v<req.width).ok_or(err)?;
+    let y=q.get(b).and_then(|v|v.parse::<u32>().ok()).filter(|v|*v<req.height).ok_or(err)?;
+    let dx=(req.bbox[2]-req.bbox[0])/req.width as f64;let dy=(req.bbox[3]-req.bbox[1])/req.height as f64;
+    Ok(([req.bbox[0]+(x as f64+0.5)*dx,req.bbox[3]-(y as f64+0.5)*dy],[dx,dy]))
+}
+async fn feature_info(s:Shared,req:MapRequest,q:&HashMap<String,String>,version:&str)->Response{
+    let error=|code,msg:&str|exception(version,code,msg,StatusCode::BAD_REQUEST);
+    let (point,resolution)=match info_pixel(&req,q,version){Ok(p)=>p,Err((code,msg))=>return error(code,msg)};
+    let format=q.get("INFO_FORMAT").map(String::as_str).unwrap_or("");
+    if !matches!(format,"application/json"|"application/geo+json"){return error("InvalidFormat","INFO_FORMAT must be application/json or application/geo+json");}
+    let ids=q.get("QUERY_LAYERS").map(|v|v.split(',').map(str::trim).map(str::to_owned).collect::<Vec<_>>()).unwrap_or_default();
+    if req.layers.iter().collect::<std::collections::BTreeSet<_>>().len()!=req.layers.len()||ids.is_empty()||ids.len()>MAX_LAYERS||ids.iter().any(|id|!req.layers.contains(id))||ids.iter().collect::<std::collections::BTreeSet<_>>().len()!=ids.len(){return error("LayerNotDefined","QUERY_LAYERS must be unique members of LAYERS");}
+    if ids.iter().any(|id|!super::inspector::queryable(&s.layers[s.ids[id]])){return error("LayerNotQueryable","one or more requested layers cannot be inspected");}
+    let limit=match q.get("FEATURE_COUNT").map(|v|v.parse::<usize>()).unwrap_or(Ok(1)){Ok(n)if (1..=50).contains(&n)=>n,_=>return error("InvalidParameterValue","FEATURE_COUNT must be 1..50")};
+    let tolerance=match q.get("INFO_TOLERANCE").map(|v|v.parse::<f64>()).unwrap_or(Ok(4.)){Ok(n)if (0. ..=16.).contains(&n)=>n,_=>return error("InvalidParameterValue","INFO_TOLERANCE must be 0..16 pixels")};
+    let scale=super::scale_visibility::wms(req.bbox,req.width,req.height);
+    let prepared:ApiResult<(u8,[f64;2],[f64;2])>=async {
+        if req.crs==3857{let p=if req.width>SMALL_MAX_DIM||req.height>SMALL_MAX_DIM{plan_large(&req)?}else{plan(&req)};Ok((p.z,point,resolution))}
+        else{
+            let raw=super::sheets::invoke("projected_info",&json!({"crs":format!("EPSG:{}",req.crs),"bbox":req.bbox,"width":req.width,"height":req.height,"point":point,"resolution":resolution}),None,Duration::from_secs(20)).await?;
+            let v:Value=serde_json::from_slice(&raw).map_err(|e|super::fail(e.into()))?;let p=checked_native_plan(v["plan"].clone())?;
+            let xy=serde_json::from_value(v["point"].clone()).map_err(|e|super::fail(e.into()))?;let res=serde_json::from_value(v["resolution"].clone()).map_err(|e|super::fail(e.into()))?;Ok((p.z,xy,res))
+        }
+    }.await;
+    let (z,xy,res)=match prepared{Ok(v)=>v,Err(e)=>return exception(version,"NoApplicableCode",&e.1,e.0)};
+    // Preserve map stack ordering; the frontmost requested layer wins first.
+    let ordered=req.layers.iter().filter(|id|ids.contains(id)).cloned().collect::<Vec<_>>();
+    match tokio::time::timeout(Duration::from_secs(30),super::inspector::hit(&s,&ordered,z,scale,xy,res,tolerance,limit,req.shared.is_some(),format)).await{
+        Ok(Ok(response))=>response,Ok(Err(e))=>exception(version,"NoApplicableCode",&e.1,e.0),Err(_)=>exception(version,"NoApplicableCode","feature information timed out",StatusCode::GATEWAY_TIMEOUT)
+    }
+}
 pub async fn wms(
     State(s): State<Shared>,
     Query(q): Query<HashMap<String, String>>,
@@ -741,11 +779,12 @@ pub(super) async fn wms_at(
             StatusCode::BAD_REQUEST,
         ));
     }
-    if !request.eq_ignore_ascii_case("GetMap") {
+    let info=request.eq_ignore_ascii_case("GetFeatureInfo");
+    if !request.eq_ignore_ascii_case("GetMap") && !info {
         return Ok(exception(
             version,
             "OperationNotSupported",
-            "only GetCapabilities and GetMap are supported",
+            "only GetCapabilities, GetMap and GetFeatureInfo are supported",
             StatusCode::BAD_REQUEST,
         ));
     }
@@ -761,6 +800,7 @@ pub(super) async fn wms_at(
             StatusCode::BAD_REQUEST,
         ));
     }
+    if info{return Ok(feature_info(s,req,&q,version).await);}
     let gpu = match s.use_gpu(q.get("RENDERER").map(|s| s.as_str())) {
         Ok(g) => g,
         Err(e) => return Ok(exception(version, "NoApplicableCode", &e.1, e.0)),

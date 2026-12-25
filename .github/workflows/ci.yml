@@ -50,9 +50,15 @@ jobs:
             ('Q',ST_Transform(ST_GeomFromText('POLYGON((12.40 41.90,12.41 41.90,12.41 41.91,12.40 41.91,12.40 41.90))',4326),3857));
           CREATE INDEX overview_polygons_geom_idx ON map_tile_test.overview_polygons USING gist (geom);
           CREATE TABLE map_tile_test.overview_wgs84 AS SELECT id,ST_Transform(geom,4326)::geometry(Polygon,4326) AS geom FROM map_tile_test.overview_polygons;
+          CREATE TABLE map_tile_test.inspect_places (name text NOT NULL, category text NOT NULL, secret text, geom geometry(Point,3857) NOT NULL);
+          INSERT INTO map_tile_test.inspect_places VALUES
+            ('Visible café','show','NEVER_SEND_SECRET',ST_Transform(ST_SetSRID(ST_MakePoint(37.6,55.7),4326),3857)),
+            ('Filtered private','hide','NEVER_SEND_SECRET',ST_Transform(ST_SetSRID(ST_MakePoint(37.6,55.7),4326),3857));
+          CREATE INDEX inspect_places_geom_idx ON map_tile_test.inspect_places USING gist (geom);
+          INSERT INTO map_tile_test.inspect_places SELECT 'Page '||i,'show','NEVER_SEND_SECRET',ST_Transform(ST_SetSRID(ST_MakePoint(38.0+i*0.001,55.7),4326),3857) FROM generate_series(1,23) i;
           CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
-          GRANT SELECT ON map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84 TO map_reader;
+          GRANT SELECT ON map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.inspect_places TO map_reader;
           GRANT SELECT ON public.pg_stat_statements TO map_reader;
           SQL
           export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"
@@ -63,6 +69,7 @@ jobs:
           cargo build --locked --features ai-provider
           /usr/bin/python3 tests/project_ai_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/workspace_browser_fixture.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
+          /usr/bin/python3 tests/feature_info_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/project_dem_http_smoke.py target/debug/map-tile-render-gpu
       - run: 'cargo test --locked --features ai-provider ai::'
       - run: 'cargo test --locked --features ai-provider ai_chat::'

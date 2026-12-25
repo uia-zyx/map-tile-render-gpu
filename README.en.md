@@ -144,3 +144,9 @@ See the [GitHub Actions runs](https://github.com/uia-zyx/map-tile-render-gpu/act
 Produced using Copernicus WorldDEM-30 © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH 2014–2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30.
 
 The independent cartographic styling is not an official map product. User and third-party data retain their own attribution, licenses, and geographic metadata.
+
+### Object inspector (read only)
+
+In Map & styles, open Map objects and click an object geometry. Table pages up to 50 records of the saved layer filter at all scales. Map queries observe saved visibility, scale and PostGIS/feature visibility predicates. Highlight geometry is bounded to 1024 coordinates and may be absent for large shapes. This first geometric query excludes labels, shared-placement points, grouped/masked objects and raster pixels; it is not a final PNG color picker. WMS 1.3.0 `GetFeatureInfo` uses `CRS`, `I`, `J`; 1.1.1 uses `SRS`, `X`, `Y`. Copy the GetMap parameters and add `QUERY_LAYERS`, `INFO_FORMAT=application/geo+json` (or `application/json`), `FEATURE_COUNT=1..50`. Scoped table endpoint: `GET /api/projects/<project>/layers/<id>/attributes?offset=0&limit=20`. Root equivalents omit the project prefix. Public viewer is disabled.
+
+Operator process/container environment `MAP_FEATURE_INFO_COLUMNS` allows up to 16 simple scalar column names; defaults: `name,category,class,kind,ref,osm_id,ele,ELEV,highway,building,natural,waterway`. Nested values, record IDs and other attributes are omitted; strings max 256 characters, response max 2 MiB. Never include sensitive column names. PostGIS pages are read-only and time bounded, with the saved filter; pages are not a single transaction snapshot.

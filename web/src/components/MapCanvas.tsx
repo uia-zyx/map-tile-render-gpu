@@ -13,7 +13,7 @@ import VectorSource from 'ol/source/Vector';
 import Feature from 'ol/Feature';
 import GeoJSON from 'ol/format/GeoJSON';
 import {fromExtent} from 'ol/geom/Polygon';
-import {Fill,Stroke,Text,Style as OlStyle} from 'ol/style';
+import {Fill,Stroke,Text,Circle as CircleStyle,Style as OlStyle} from 'ol/style';
 import {fromLonLat,toLonLat} from 'ol/proj';
 import {DragBox,DragPan,defaults as interactions} from 'ol/interaction';
 import {always} from 'ol/events/condition';
@@ -28,10 +28,11 @@ import {vectorPreviewPlan,vectorZoomWindow} from '../vectorPreviewDomain';
 import {createMvtPreviewLayer} from '../mvtPreviewLayer';
 type TileStats={loading:number;loaded:number;mvtLoaded:number;errors:number;lastError?:string};
 export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void;fitTerrain:(extent:Bounds)=>void};
-type Props={vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
+type Props={inspect?:boolean;onInspect?:(coordinate:number[],resolution:number)=>void;inspectedFeature?:unknown;inspectFit?:boolean;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const {t,language,setLanguage}=useTranslation();
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
+ const highlight=useRef<VectorSource|null>(null);
  const reliefLayer=useRef<ImageLayer<ImageStatic>|null>(null);
  const sources=useRef(new Map<string,{layer:TileLayer<XYZ>;url:string;epoch:number;refresh:()=>void;off:()=>void}>());
  const vectorSources=useRef(new Map<string,ReturnType<typeof createMvtPreviewLayer>&{identity:string}>());
@@ -43,16 +44,20 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
   if(!host.current)return;
   const source=new VectorSource(),overlay=new VectorLayer({source,style:new OlStyle({fill:new Fill({color:'rgba(30,112,231,.12)'}),stroke:new Stroke({color:'#2563eb',width:2,lineDash:[7,4]})}),zIndex:10000});
   region.current=source;
+  const hs=new VectorSource(),hi=new VectorLayer({source:hs,zIndex:10001,style:new OlStyle({fill:new Fill({color:"rgba(249,115,22,.20)"}),stroke:new Stroke({color:"#f97316",width:3}),image:new CircleStyle({radius:8,fill:new Fill({color:"rgba(249,115,22,.35)"}),stroke:new Stroke({color:"#f97316",width:3})})})});highlight.current=hs;
   const view=new View({center:fromLonLat([callbacks.current.home.lon,callbacks.current.home.lat]),zoom:callbacks.current.home.zoom,minZoom:0,maxZoom:22,constrainResolution:true,multiWorld:false,extent:[-HALF,-HALF,HALF,HALF],showFullExtent:true});
-  const m=new OLMap({target:host.current,layers:[overlay],view,maxTilesLoading:6,controls:controls({zoom:false,rotate:false,attribution:false}).extend([new ScaleLine({units:'metric'})]),interactions:interactions({altShiftDragRotate:false,pinchRotate:false})});
+  const m=new OLMap({target:host.current,layers:[overlay,hi],view,maxTilesLoading:6,controls:controls({zoom:false,rotate:false,attribution:false}).extend([new ScaleLine({units:'metric'})]),interactions:interactions({altShiftDragRotate:false,pinchRotate:false})});
   map.current=m;
   const drag=new DragBox({condition:always,className:'ol-region-box'});drag.setActive(false);m.addInteraction(drag);box.current=drag;
   const extentKey=drag.on('boxend',()=>{const b=clampBounds(drag.getGeometry().getExtent());if(b)callbacks.current.onSelect(b);callbacks.current.onSelecting(false);});
+  const inspectKey=m.on("singleclick",ev=>{const p=callbacks.current;const res=view.getResolution();if(p.inspect&&!p.selecting&&res)p.onInspect?.(ev.coordinate,res);});
   const pointerKey=m.on('pointermove',ev=>{setCoords(toLonLat(ev.coordinate));});
   const motionKey=m.on('moveend',()=>{const z=Math.round(view.getZoom()??2);setZoom(z);callbacks.current.onZoom(z);setCoords(toLonLat(view.getCenter()??[0,0]));});
   const resize=new ResizeObserver(()=>m.updateSize());resize.observe(host.current);
-  return()=>{resize.disconnect();unByKey([extentKey,pointerKey,motionKey]);for(const l of sources.current.values()){m.removeLayer(l.layer);l.off();}sources.current.clear();for(const l of vectorSources.current.values()){m.removeLayer(l.layer);l.off();}vectorSources.current.clear();m.setTarget(undefined);m.dispose();map.current=null;cancelAnimationFrame(raf.current);};
+  return()=>{resize.disconnect();unByKey([extentKey,pointerKey,motionKey,inspectKey]);for(const l of sources.current.values()){m.removeLayer(l.layer);l.off();}sources.current.clear();for(const l of vectorSources.current.values()){m.removeLayer(l.layer);l.off();}vectorSources.current.clear();m.setTarget(undefined);m.dispose();map.current=null;cancelAnimationFrame(raf.current);};
  },[]);
+ useEffect(()=>{const src=highlight.current;src?.clear();if(src&&props.inspectedFeature){try{src.addFeatures(new GeoJSON().readFeatures(props.inspectedFeature,{dataProjection:'EPSG:4326',featureProjection:'EPSG:3857'}));const extent=src.getExtent();if(props.inspectFit&&extent&&src.getFeatures().length&&map.current)map.current.getView().fit(extent,{maxZoom:Math.max(14,map.current.getView().getZoom()??14),padding:[60,60,60,60],duration:180});}catch{/* Unavailable geometry stays unhighlighted. */}}},[props.inspectedFeature,props.inspectFit]);
+ useEffect(()=>{if(host.current)host.current.style.cursor=props.inspect?'crosshair':'';},[props.inspect]);
  useEffect(()=>{
   const m=map.current;if(!m)return;
   const configured:({id:string;url:string;visible:boolean;opacity:number;min_zoom:number;max_zoom:number;body?:string})[]=props.single
