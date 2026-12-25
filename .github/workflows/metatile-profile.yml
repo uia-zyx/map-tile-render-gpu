@@ -1,0 +1,54 @@
+name: Native metatile render and profile
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'validation/metatile-*'
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin osmium-tool python3-pil fonts-dejavu-core fonts-dejavu-extra fonts-liberation2
+      - name: Acquire verified real public vector and DEM snapshot
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/metatile-profile"
+          mkdir -p "$dir/evidence"
+          url=https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf
+          pbf="$dir/tula.osm.pbf"
+          verified=0
+          for attempt in 1 2; do
+            if ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 180 --max-filesize 73400320 --header 'Cache-Control: no-cache' --output "$pbf" "$url?verify=$GITHUB_RUN_ID-$attempt" ||
+               ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 30 --max-filesize 4096 --header 'Cache-Control: no-cache' --output "$pbf.md5" "$url.md5?verify=$GITHUB_RUN_ID-$attempt"; then
+              continue
+            fi
+            md5=$(python3 -c 'import re,sys; b=open(sys.argv[1],"rb").read(); m=re.search(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])",b); print(m.group().decode().lower() if m else "INVALID")' "$pbf.md5")
+            if [[ "$(md5sum "$pbf" | cut -d' ' -f1)" == "$md5" ]]; then verified=1; break; fi
+          done
+          test "$verified" = 1
+          dem=Copernicus_DSM_COG_10_N54_00_E037_00_DEM
+          curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 180 --max-filesize 67108864 --output "$dir/dem.tif" "https://copernicus-dem-30m.s3.amazonaws.com/$dem/$dem.tif"
+          echo "be28e96ff8f3f1ad3c2269cdae1a3f34b8daa0c09efb822d7c1367440b2c635e  $dir/dem.tif" | sha256sum -c -
+          printf 'OSM public source: %s\nPublished MD5: %s\nCopernicus source: %s\n' "$url" "$md5" "https://copernicus-dem-30m.s3.amazonaws.com/$dem/$dem.tif" > "$dir/evidence/data-sources.txt"
+          osmium fileinfo -e "$pbf" >> "$dir/evidence/data-sources.txt"
+          /usr/bin/python3 tests/cpu_render_profile.py prepare "$pbf" "$dir/dem.tif" "$dir/map"
+      - name: Release build and actual expanded metatile API/parity/profile
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/metatile-profile"
+          cargo build --locked --release --bin map-tile-render-gpu
+          /usr/bin/python3 tests/metatile_http_smoke.py target/release/map-tile-render-gpu "$dir/evidence" --real "$dir/map"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-metatile-evidence
+          path: ${{ runner.temp }}/metatile-profile/evidence
+          if-no-files-found: warn

@@ -1659,7 +1659,7 @@ impl Scene {
                 continue;
             }
             match &item.shape {
-                Shape::Point(p) => point_symbol(&mut mesh, tile.pixel(*p), style),
+                Shape::Point(p) => point_symbol(&mut mesh, tile.pixel(*p), style, tile.size()),
                 Shape::Line(l) => {
                     if !style.road_attributes {
                         let start = mesh.len();
@@ -1708,6 +1708,7 @@ impl Scene {
                                 tile.pixel(q[1]),
                                 tile.pixel(q[2]),
                                 fill,
+                                tile.size(),
                             )
                         }
                         mark_mask(
@@ -1782,6 +1783,7 @@ impl Scene {
                     tile.pixel(q[1]),
                     tile.pixel(q[2]),
                     [1.; 4],
+                    tile.size(),
                 );
                 if mesh.len() > MAX_VERTICES {
                     bail!("spatial mask vertex budget exceeded");
@@ -1834,6 +1836,7 @@ impl Scene {
                         tile.pixel(q[1]),
                         tile.pixel(q[2]),
                         [1.; 4],
+                        tile.size(),
                     );
                     if mesh.len() > MAX_VERTICES {
                         bail!("pattern coverage vertex budget exceeded");
@@ -2001,8 +2004,8 @@ impl Scene {
             s,
             style.declutter(tile.z).map_or(0., |r| r.buffer_px),
             labels::tile_origin(tile),
-            SIZE as usize,
-            SIZE as usize,
+            tile.size() as usize,
+            tile.size() as usize,
             rgba,
         )
     }
@@ -2402,8 +2405,8 @@ fn triangle(out: &mut Vec<Vertex>, a: [f64; 2], b: [f64; 2], c: [f64; 2], color:
     out.extend([v(a, color), v(b, color), v(c, color)])
 }
 // Clip large polygon triangles in f64 before converting to the GPU's f32 clip coordinates.
-fn clipped_triangle(out: &mut Vec<Vertex>, a: [f64; 2], b: [f64; 2], c: [f64; 2], color: [f32; 4]) {
-    let max = SIZE as f64;
+fn clipped_triangle(out: &mut Vec<Vertex>, a: [f64; 2], b: [f64; 2], c: [f64; 2], color: [f32; 4], size: u32) {
+    let max = size as f64;
     if [a, b, c]
         .iter()
         .all(|p| p[0] >= 0. && p[0] <= max && p[1] >= 0. && p[1] <= max)
@@ -2452,7 +2455,7 @@ fn clipped_triangle(out: &mut Vec<Vertex>, a: [f64; 2], b: [f64; 2], c: [f64; 2]
         triangle(out, poly[0], poly[i], poly[i + 1], color)
     }
 }
-pub(crate) fn point_symbol(out: &mut Vec<Vertex>, mut p: [f64; 2], s: &Style) {
+pub(crate) fn point_symbol(out: &mut Vec<Vertex>, mut p: [f64; 2], s: &Style, size: u32) {
     let r = s.radius;
     if r <= 0. || s.point[3] <= 0. {
         return;
@@ -2465,20 +2468,20 @@ pub(crate) fn point_symbol(out: &mut Vec<Vertex>, mut p: [f64; 2], s: &Style) {
         p[1] -= r;
     }
     let outer = r + s.outline_extent();
-    if p[0] < -outer || p[1] < -outer || p[0] > SIZE as f64 + outer || p[1] > SIZE as f64 + outer {
+    if p[0] < -outer || p[1] < -outer || p[0] > size as f64 + outer || p[1] > size as f64 + outer {
         return;
     }
     if let Some(o) = &s.point_outline {
         if o.extent() > 0. {
-            point_shape(out, p, outer, shape, o.color);
+            point_shape(out, p, outer, shape, o.color, size);
         }
     }
-    point_shape(out, p, r, shape, s.point);
+    point_shape(out, p, r, shape, s.point, size);
 }
-fn point_shape(out: &mut Vec<Vertex>, p: [f64; 2], r: f64, shape: SymbolShape, color: [f32; 4]) {
+fn point_shape(out: &mut Vec<Vertex>, p: [f64; 2], r: f64, shape: SymbolShape, color: [f32; 4], size: u32) {
     let corners: &[[f64; 2]] = match shape {
         SymbolShape::Circle => {
-            circle(out, p, r, color);
+            circle(out, p, r, color, size);
             return;
         }
         SymbolShape::Square => &[[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]],
@@ -2527,7 +2530,7 @@ fn hatch_triangle(
 ) -> Result<()> {
     // Limit stripes by tile-clipped extent rather than full geographic
     // polygon size (important for continent-sized polygons at high zoom).
-    let max = SIZE as f64;
+    let max = tile.size() as f64;
     let mut poly = t.to_vec();
     for (n, c) in [
         ([1., 0.], 0.),
@@ -2569,13 +2572,13 @@ fn hatch_triangle(
     }
     Ok(())
 }
-fn circle(out: &mut Vec<Vertex>, p: [f64; 2], r: f64, color: [f32; 4]) {
+fn circle(out: &mut Vec<Vertex>, p: [f64; 2], r: f64, color: [f32; 4], size: u32) {
     if r <= 0.
         || color[3] <= 0.
         || p[0] < -r
         || p[1] < -r
-        || p[0] > SIZE as f64 + r
-        || p[1] > SIZE as f64 + r
+        || p[0] > size as f64 + r
+        || p[1] > size as f64 + r
     {
         return;
     }
@@ -2592,16 +2595,16 @@ fn circle(out: &mut Vec<Vertex>, p: [f64; 2], r: f64, color: [f32; 4]) {
     }
 }
 // Liang-Barsky clips very long line segments before conversion to f32.
-fn clip(mut a: [f64; 2], mut b: [f64; 2], pad: f64) -> Option<([f64; 2], [f64; 2])> {
+fn clip(mut a: [f64; 2], mut b: [f64; 2], pad: f64, size: u32) -> Option<([f64; 2], [f64; 2])> {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let mut lo: f64 = 0.;
     let mut hi: f64 = 1.;
     for (p, q) in [
         (-dx, a[0] + pad),
-        (dx, SIZE as f64 + pad - a[0]),
+        (dx, size as f64 + pad - a[0]),
         (-dy, a[1] + pad),
-        (dy, SIZE as f64 + pad - a[1]),
+        (dy, size as f64 + pad - a[1]),
     ] {
         if p == 0. {
             if q < 0. {
@@ -2881,7 +2884,7 @@ fn road_arrows(
             continue;
         }
         // Skip invisible repetitions mathematically rather than stepping along huge ways.
-        if let Some((c, e)) = clip(a, b, 10.) {
+        if let Some((c, e)) = clip(a, b, 10., tile.size()) {
             let from = (c[0] - a[0]).hypot(c[1] - a[1]);
             let to = (e[0] - a[0]).hypot(e[1] - a[1]);
             let start = next.max(length + from);
@@ -3000,7 +3003,7 @@ fn line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style) {
         return;
     }
     for seg in p.windows(2) {
-        if let Some((a, b)) = clip(tile.pixel(seg[0]), tile.pixel(seg[1]), r + 1.) {
+        if let Some((a, b)) = clip(tile.pixel(seg[0]), tile.pixel(seg[1]), r + 1., tile.size()) {
             let Some(d) = direction(a, b) else {
                 continue;
             };
@@ -3020,7 +3023,7 @@ fn line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style) {
     // line options avoid full-disc overdraw at every intermediate vertex.
     let Some(o) = s.line_options.as_ref() else {
         for p in p {
-            circle(out, tile.pixel(*p), r, s.stroke);
+            circle(out, tile.pixel(*p), r, s.stroke, tile.size());
             if out.len() > MAX_VERTICES {
                 return;
             }
@@ -3035,7 +3038,7 @@ fn line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style) {
     let closed = px.first() == px.last();
     let pad = r * o.miter_limit.max(1.5) + 1.;
     let near = |p: [f64; 2]| {
-        p[0] >= -pad && p[1] >= -pad && p[0] <= SIZE as f64 + pad && p[1] <= SIZE as f64 + pad
+        p[0] >= -pad && p[1] >= -pad && p[0] <= tile.size() as f64 + pad && p[1] <= tile.size() as f64 + pad
     };
     for w in px.windows(3) {
         if near(w[1]) {
@@ -3109,7 +3112,7 @@ fn dashed_line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style, das
         .as_ref()
         .map_or(r + 1., |o| r * o.miter_limit.max(1.5) + 1.);
     let origin = labels::tile_origin(tile);
-    let search = [-pad, -pad, SIZE as f64 + pad, SIZE as f64 + pad];
+    let search = [-pad, -pad, tile.size() as f64 + pad, tile.size() as f64 + pad];
     let mut distance: f64 = 0.;
     let mut previous_dir: Option<[f64; 2]> = None;
     for (segment_index, seg) in p.windows(2).enumerate() {

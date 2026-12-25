@@ -9,6 +9,7 @@ mod export;
 mod sheets;
 mod live_projects;
 mod masks;
+mod metatile;
 mod mvt;
 mod pdf_reference;
 mod request_guard;
@@ -908,6 +909,8 @@ async fn main() -> Result<()> {
         )
         .route("/tiles/{id}/{z}/{x}/{y}", get(tile))
         .route("/mvt/{id}/{z}/{x}/{y}", get(mvt::tile))
+        .route("/metatiles/capabilities", get(metatile::capabilities))
+        .route("/metatiles/{z}/{x}/{y}", get(metatile::render))
         .route(
             "/composite/{z}/{x}/{y}",
             get(composite::composite_xyz)

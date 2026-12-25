@@ -8,23 +8,48 @@ pub struct Tile {
     pub z: u8,
     pub x: u32,
     pub y: u32,
+    // Number of adjacent native XYZ tiles on each axis. Ordinary Tiles
+    // always have span=1; an expanded viewport preserves their zoom/scale.
+    span: u8,
 }
 impl Tile {
     pub fn new(z: u8, x: u32, y: u32) -> Result<Self> {
         if z > MAX_ZOOM || x >= 1u32 << z || y >= 1u32 << z {
             bail!("XYZ outside supported range")
         }
-        Ok(Self { z, x, y })
+        Ok(Self { z, x, y, span: 1 })
     }
+    /// An aligned square native metatile. This is not a zoom change or a
+    /// HiDPI tile: each 256px crop covers exactly its ordinary XYZ footprint.
+    pub fn metatile(z: u8, x: u32, y: u32, span: u8) -> Result<Self> {
+        let single = Self::new(z, x, y)?;
+        if !matches!(span, 1 | 2 | 4) {
+            bail!("metatile span must be 1, 2 or 4")
+        }
+        let side = u32::from(span);
+        let world = 1u32 << z;
+        if x % side != 0 || y % side != 0
+            || x.checked_add(side).is_none_or(|v| v > world)
+            || y.checked_add(side).is_none_or(|v| v > world) {
+            bail!("metatile origin must be aligned and fit the native XYZ world")
+        }
+        Ok(Self { span, ..single })
+    }
+    pub fn span(self) -> u8 { self.span }
+    pub fn size(self) -> u32 { SIZE * u32::from(self.span) }
+    pub fn is_metatile(self) -> bool { self.span != 1 }
+    fn anchor_tile(self) -> Self { Self { span: 1, ..self } }
     pub fn bounds(self) -> [f64; 4] {
         let span = 2.0 * ORIGIN / (1u32 << self.z) as f64;
         let x = -ORIGIN + self.x as f64 * span;
         let y = ORIGIN - self.y as f64 * span;
-        [x, y - span, x + span, y]
+        let viewport = span * f64::from(self.span);
+        [x, y - viewport, x + viewport, y]
     }
     pub fn padded_bounds(self, px: f64) -> [f64; 4] {
         let [a, b, c, d] = self.bounds();
-        let pad = (c - a) * px / SIZE as f64;
+        let [left, _, right, _] = self.anchor_tile().bounds();
+        let pad = (right - left) * px / SIZE as f64;
         [a - pad, b - pad, c + pad, d + pad]
     }
     pub fn lonlat_bounds(self, px: f64) -> [f64; 4] {
@@ -34,7 +59,9 @@ impl Tile {
         [p[0].max(-180.), p[1], q[0].min(180.), q[1]]
     }
     pub fn pixel(self, p: [f64; 2]) -> [f64; 2] {
-        let [a, b, c, d] = self.bounds();
+        // Retain the native 256px coordinate conversion. A metatile
+        // merely allows coordinates beyond its north-west native tile.
+        let [a, b, c, d] = self.anchor_tile().bounds();
         [
             (p[0] - a) / (c - a) * SIZE as f64,
             (d - p[1]) / (d - b) * SIZE as f64,
@@ -68,6 +95,29 @@ pub fn unproject(p: [f64; 2]) -> [f64; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_metatile_has_same_zoom_pixel_grid_and_bounded_alignment() {
+        let t=Tile::metatile(4,4,6,2).unwrap();
+        let a=Tile::new(4,4,6).unwrap();
+        let b=Tile::new(4,5,7).unwrap();
+        assert_eq!(t.size(),512);
+        assert_eq!(t.z,a.z);
+        assert_ne!(t,a);
+        let [x0,_,_,y1]=a.bounds();
+        let [_,y0,x1,_]=b.bounds();
+        for (actual,expected) in t.bounds().into_iter().zip([x0,y0,x1,y1]) {
+            assert!((actual-expected).abs()<1e-8);
+        }
+        let p=[x1,y0];let pixel=t.pixel(p);
+        assert!((pixel[0]-512.).abs()<1e-6 && (pixel[1]-512.).abs()<1e-6);
+        let pad=t.padded_bounds(10.);
+        let single=a.padded_bounds(10.);
+        assert_eq!(pad[0],single[0]);assert_eq!(pad[3],single[3]);
+        assert!(Tile::metatile(0,0,0,2).is_err());
+        assert!(Tile::metatile(4,5,6,2).is_err());
+        assert!(Tile::metatile(4,12,12,8).is_err());
+        assert_eq!(Tile::metatile(4,5,7,1).unwrap(),b);
+    }
     #[test]
     fn xyz_bounds() {
         let t = Tile::new(0, 0, 0).unwrap();

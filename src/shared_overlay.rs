@@ -5,10 +5,10 @@ use crate::{
     blend::BlendMode,
     declutter::expanded,
     geometry::{point_symbol, Scene, Style},
-    gpu::cpu,
+    gpu::cpu_viewport,
     labels::{self, Candidate},
     marker::MarkerLayout,
-    tile::{Tile, SIZE},
+    tile::Tile,
 };
 use anyhow::{bail, Result};
 use image::RgbaImage;
@@ -191,7 +191,7 @@ pub fn paint_shared(
             marker: l.marker,
         })
         .collect();
-    validate_paint(&paint, buffer, rgba)?;
+    validate_paint(&paint, tile, buffer, rgba)?;
     let mut remaining = MAX_SHARED_FEATURES;
     let mut collected = Vec::with_capacity(layers.len());
     for l in layers {
@@ -205,13 +205,16 @@ pub fn paint_shared(
     }
     paint_collected(&paint, collected, tile, buffer, rgba)
 }
-fn validate_paint(layers: &[OverlayPaint<'_>], buffer: f64, rgba: &[u8]) -> Result<()> {
+fn validate_paint(layers: &[OverlayPaint<'_>], tile: Tile, buffer: f64, rgba: &[u8]) -> Result<()> {
     if layers.len() > MAX_SHARED_OVERLAY_LAYERS
         || !buffer.is_finite()
         || !(0. ..=32.).contains(&buffer)
-        || rgba.len() != SIZE as usize * SIZE as usize * 4
+        || rgba.len() != tile.size() as usize * tile.size() as usize * 4
     {
         bail!("invalid shared overlay size, buffer or layer count");
+    }
+    if tile.is_metatile() && layers.iter().any(|l| l.marker.is_some() || l.style.civil_symbols) {
+        bail!("image and civil symbols are not supported on expanded CPU viewports")
     }
     let mut ids = BTreeSet::new();
     for l in layers {
@@ -228,7 +231,7 @@ pub fn paint_collected(
     buffer: f64,
     rgba: &mut [u8],
 ) -> Result<usize> {
-    validate_paint(layers, buffer, rgba)?;
+    validate_paint(layers, tile, buffer, rgba)?;
     if collected.len() != layers.len() {
         bail!("shared overlay metadata does not match candidates");
     }
@@ -269,7 +272,7 @@ pub fn paint_collected(
                 } else if layer.marker.is_some() {
                     points.push(p);
                 } else {
-                    point_symbol(&mut mesh, tile.pixel(p), layer.style);
+                    point_symbol(&mut mesh, tile.pixel(p), layer.style, tile.size());
                     if mesh.len() > 1_000_000 {
                         bail!("shared overlay point vertex budget exceeded");
                     }
@@ -280,9 +283,9 @@ pub fn paint_collected(
             }
         }
         let mut layer_rgba = if mesh.is_empty() {
-            vec![0; SIZE as usize * SIZE as usize * 4]
+            vec![0; tile.size() as usize * tile.size() as usize * 4]
         } else {
-            cpu(&mesh)
+            cpu_viewport(&mesh, tile.size())?
         };
         if let Some((m, pixels)) = layer.marker {
             for p in points {
@@ -319,8 +322,8 @@ pub fn paint_collected(
                 s,
                 0.,
                 labels::tile_origin(tile),
-                SIZE as usize,
-                SIZE as usize,
+                tile.size() as usize,
+                tile.size() as usize,
                 &mut layer_rgba,
             )?;
         }
@@ -347,6 +350,36 @@ mod tests {
             }),
             ..Style::default()
         }
+    }
+    #[test]
+    fn expanded_shared_label_and_point_pass_matches_native_crops() {
+        let expanded=Tile::metatile(5,16,10,2).unwrap();
+        let [left,_,_,top]=expanded.bounds();
+        let metres=crate::generalization::metres_per_px(expanded.z);
+        let features=[(248.,120.,2.,"Запад"),(270.,120.,1.,"Восток"),
+            (265.,273.,3.,"Юг"),(420.,420.,1.,"Лес")].into_iter().map(|(x,y,p,name)|{
+            let coordinates=crate::tile::unproject([left+x*metres,top-y*metres]);
+            serde_json::json!({"type":"Feature","properties":{"name":name,"importance":p},
+                "geometry":{"type":"Point","coordinates":coordinates}})
+        }).collect::<Vec<_>>();
+        let scene=Scene::new(serde_json::json!({"type":"FeatureCollection","features":features}).to_string().parse().unwrap()).unwrap();
+        let style=Style{point:[0.2,0.5,0.8,1.],radius:4.,
+            symbol:Some(crate::geometry::SymbolStyle{shape:crate::geometry::SymbolShape::Square,..Default::default()}),
+            label:Some(LabelStyle{priority_field:Some("importance".into()),halo_width:2.,..Default::default()}),
+            ..Default::default()};
+        let layers=[OverlayLayer{id:"points",priority:1,opacity:1.,scene:&scene,style:&style,marker:None}];
+        let mut wide=vec![0;512*512*4];
+        assert!(paint_shared(&layers,expanded,4.,&mut wide).unwrap()>0);
+        for dy in 0..2usize { for dx in 0..2usize {
+            let tile=Tile::new(expanded.z,expanded.x+dx as u32,expanded.y+dy as u32).unwrap();
+            let mut local=vec![0;256*256*4];
+            paint_shared(&layers,tile,4.,&mut local).unwrap();
+            for y in 0..256 {
+                let offset=((dy*256+y)*512+dx*256)*4;
+                assert_eq!(&wide[offset..offset+256*4],&local[y*256*4..(y+1)*256*4],
+                    "native crop {dx},{dy} row {y}");
+            }
+        }}
     }
     #[test]
     fn collected_budget_and_inactive_labels_are_explicit() {
