@@ -158,16 +158,54 @@ struct Prepared {
 // opacity and raster/pattern coverage are separate compositing boundaries.
 const BATCH_VERTICES: usize = 4_000_000;
 
+// Optional bounded timing diagnostics for the CPU benchmark. Logs only
+// timings/counts, never project/layer names, source paths or coordinates.
+// No background profiling and no extra source reads.
+use std::time::{Duration, Instant};
+fn profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MAP_CPU_PROFILE").as_deref() == Ok("1"))
+}
+fn ms(d: Duration) -> f64 { d.as_secs_f64() * 1000. }
+#[derive(Default)]
+struct Stages {
+    source_wait: Duration,
+    raster_source: Duration,
+    raster_wait: Duration,
+    prefetched_rasters: usize,
+    candidate_collect: Duration,
+    geometry: Duration,
+    base_raster: Duration,
+    isolated: Duration,
+    decode_blend: Duration,
+    overlay: Duration,
+}
+impl Stages {
+    fn report(&self, total: Duration, painted: usize) {
+        tracing::info!(
+            source_wait_ms=ms(self.source_wait), raster_source_ms=ms(self.raster_source),
+            raster_wait_ms=ms(self.raster_wait), prefetched_rasters=self.prefetched_rasters,
+            candidate_ms=ms(self.candidate_collect), geometry_ms=ms(self.geometry),
+            base_raster_ms=ms(self.base_raster), isolated_ms=ms(self.isolated),
+            decode_blend_ms=ms(self.decode_blend), overlay_ms=ms(self.overlay),
+            total_ms=ms(total), painted, "CPU_COMPOSITE_PROFILE"
+        );
+    }
+}
+
+
 async fn flush_vertices(
     s: &Shared,
     batch: &mut Vec<Vertex>,
     rgba: &mut [u8],
     gpu: bool,
     masks: &[Coverage],
+    stages: &mut Stages,
 ) -> ApiResult<()> {
     if batch.is_empty() {
         return Ok(());
     }
+    let started = Instant::now();
     let permit = s
         .permits
         .clone()
@@ -192,6 +230,7 @@ async fn flush_vertices(
     .map_err(|e| fail(e.into()))?
     .map_err(fail)?;
     shared_overlay::composite_rgba(rgba, &buf, 1.);
+    stages.base_raster += started.elapsed();
     Ok(())
 }
 
@@ -202,9 +241,10 @@ async fn append_vertices(
     rgba: &mut [u8],
     gpu: bool,
     masks: &[Coverage],
+    stages: &mut Stages,
 ) -> ApiResult<()> {
     if batch.len().saturating_add(vertices.len()) > BATCH_VERTICES {
-        flush_vertices(s, batch, rgba, gpu, masks).await?;
+        flush_vertices(s, batch, rgba, gpu, masks, stages).await?;
     }
     if batch.is_empty() {
         *batch = vertices;
@@ -221,8 +261,10 @@ async fn append_roads(
     rgba: &mut [u8],
     gpu: bool,
     masks: &[Coverage],
+    stages: &mut Stages,
 ) -> ApiResult<()> {
     if !roads.is_empty() {
+        let started = Instant::now();
         let network = std::mem::take(roads);
         let permit = s
             .permits
@@ -236,7 +278,8 @@ async fn append_roads(
         })
         .await
         .map_err(|e| fail(e.into()))?;
-        append_vertices(s, batch, vertices, rgba, gpu, masks).await?;
+        stages.geometry += started.elapsed();
+        append_vertices(s, batch, vertices, rgba, gpu, masks, stages).await?;
     }
     Ok(())
 }
@@ -297,16 +340,33 @@ async fn isolated_vector(
 // A prefetched source must progress independently while the previous mesh
 // waits for its render permit. Pausing an in-flight future that owns a permit
 // could deadlock concurrent WMS jobs. Abort on drop (including HTTP timeout).
-struct SourceTask(tokio::task::JoinHandle<ApiResult<Option<Arc<Scene>>>>);
-impl SourceTask {
-    async fn join(mut self) -> ApiResult<Option<Arc<Scene>>> {
+struct SourceTask<T>(tokio::task::JoinHandle<ApiResult<T>>);
+impl<T> SourceTask<T> {
+    async fn join(mut self) -> ApiResult<T> {
         (&mut self.0).await.map_err(|e| fail(e.into()))?
     }
 }
-impl Drop for SourceTask {
+impl<T> Drop for SourceTask<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+// Raster work already has the project-wide semaphore and time/temp budgets.
+// On a CPU machine with at least four available workers, start it in the
+// existing two-item ordered source buffer instead of waiting until paint.
+// No new queue, cache policy, source path or GDAL option. Keep constrained
+// public/demo and small CPU machines on the original serial path.
+fn raster_prefetch_policy(gpu: bool, public_viewer: bool, cpus: usize, disabled: bool) -> bool {
+    !gpu && !public_viewer && cpus >= 4 && !disabled
+}
+fn raster_prefetch_enabled(gpu: bool) -> bool {
+    let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    // Respect an explicitly smaller CPU worker budget, too.
+    let cpus = std::env::var("MAP_CPU_THREADS").ok().and_then(|v|v.parse::<usize>().ok())
+        .filter(|n|*n>0).map_or(available, |n|n.min(available));
+    raster_prefetch_policy(gpu, request_guard::public_viewer_enabled(), cpus,
+        std::env::var("MAP_CPU_RASTER_PREFETCH").as_deref() == Ok("0"))
 }
 
 /// WMS caller owns a bounded admission slot. Its requested scale can differ
@@ -335,13 +395,16 @@ async fn shared_tile_preview(
     if indices.len() != opt.priorities.len() {
         return Err(bad("invalid shared layer count"));
     }
+    let profile_started = Instant::now();
+    let mut stages = Stages::default();
     let mut rgba = vec![0; SIZE as usize * SIZE as usize * 4];
     let mut prepared = Vec::new();
     let mut roads = RoadNetworkMesh::default();
     let mut batch = Vec::<Vertex>::new();
     let mut atlas = masks::MaskAtlas::default();
     let mut remaining = MAX_SHARED_FEATURES;
-    // Overlap at most two source requests (including parsing) while keeping
+    let prefetch_rasters = raster_prefetch_enabled(gpu);
+    // Overlap at most two source requests (including parsing or raster data) while keeping
     // the configured paint order and the global eight-permit work bound.
     let requests = indices
         .into_iter()
@@ -368,31 +431,60 @@ async fn shared_tile_preview(
             let blend_mode = draft
                 .and_then(|v| v.blend_mode)
                 .unwrap_or(layer.cfg.blend_mode);
-            let scene = if matches!(layer.cfg.kind, Kind::Raster | Kind::Hillshade) {
-                None
+            let (scene, prefetched_raster) = if matches!(layer.cfg.kind, Kind::Raster | Kind::Hillshade) {
+                if prefetch_rasters {
+                    // A detached-in-progress source must complete independently
+                    // of buffered polling, or a later permit wait could deadlock.
+                    // SourceTask aborts on drop; GDAL kill_on_drop and the
+                    // existing tile_wait_scale permit lifetime remain in force.
+                    let source = s.clone();
+                    let raster = SourceTask(tokio::spawn(async move {
+                        let started = Instant::now();
+                        let bytes = source.tile_wait_scale(idx, tile, gpu, scale).await?;
+                        Ok((bytes, started.elapsed()))
+                    })).join().await?;
+                    (None, Some(raster))
+                } else {(None, None)}
             } else if let Some(local) = &layer.scene {
-                Some(local.clone())
+                (Some(local.clone()), None)
             } else {
                 let source = s.clone();
                 let query_style = style.clone();
-                SourceTask(tokio::spawn(async move {
-                    Ok(Some(prepare_scene(&source, idx, tile, &query_style).await?))
-                }))
-                .join()
-                .await?
+                let scene = SourceTask(tokio::spawn(async move {
+                    prepare_scene(&source, idx, tile, &query_style).await
+                })).join().await?;
+                (Some(scene), None)
             };
-            Ok::<_, ApiError>((idx, priority, scene, style, opacity, blend_mode))
+            Ok::<_, ApiError>((idx, priority, scene, prefetched_raster, style, opacity, blend_mode))
         })
         .buffered(2);
     futures_util::pin_mut!(pending);
-    while let Some(prepared_source) = pending.next().await {
-        let (idx, priority, scene, style, opacity, blend_mode) = prepared_source?;
+    loop {
+        let started = Instant::now();
+        let next = pending.next().await;
+        stages.source_wait += started.elapsed();
+        let Some(prepared_source) = next else { break; };
+        let (idx, priority, scene, prefetched_raster, style, opacity, blend_mode) = prepared_source?;
         let cfg = &s.layers[idx].cfg;
         let raster_bytes = if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) {
-            append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
-            flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
-            Some(s.tile_wait_scale(idx, tile, gpu, scale).await?)
+            append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages).await?;
+            flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages).await?;
+            if let Some((bytes, elapsed)) = prefetched_raster {
+                // Source_wait is the exclusive wait on the ordered buffer;
+                // sum of individual raster-source durations may overlap.
+                stages.raster_source += elapsed;
+                stages.prefetched_rasters += 1;
+                Some(bytes)
+            } else {
+                let started = Instant::now();
+                let bytes = s.tile_wait_scale(idx, tile, gpu, scale).await?;
+                let elapsed = started.elapsed();
+                stages.raster_source += elapsed;
+                stages.raster_wait += elapsed;
+                Some(bytes)
+            }
         } else {
+            let started = Instant::now();
             let mask_id = atlas
                 .resolve(s, idx, tile, style.spatial_mask.as_ref(), true)
                 .await?;
@@ -408,6 +500,8 @@ async fn shared_tile_preview(
             } else {
                 None
             };
+            stages.geometry += started.elapsed();
+            let started = Instant::now();
             // Collect the bounded candidates while this one complete source is
             // available. The retained overlay state contains no Arc<Scene>, so
             // dynamic source geometry is released after each base pass. Keep
@@ -434,6 +528,7 @@ async fn shared_tile_preview(
             .await
             .map_err(|e| fail(e.into()))?
             .map_err(fail)?;
+            stages.candidate_collect += started.elapsed();
             // Prepare once, reuse same complete source for both geometry and
             // overlay. No duplicate dynamic SQL; independent tile cache stays untouched.
             let mut base = style.clone();
@@ -465,6 +560,7 @@ async fn shared_tile_preview(
             }
             if opacity == 1. && blend_mode.is_normal() && RoadNetworkMesh::can_group(&scene, &base)
             {
+                let started = Instant::now();
                 let permit = s
                     .permits
                     .clone()
@@ -480,10 +576,12 @@ async fn shared_tile_preview(
                 .await
                 .map_err(|e| fail(e.into()))?
                 .map_err(fail)?;
+                stages.geometry += started.elapsed();
                 None
             } else {
-                append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
+                append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages).await?;
                 if opacity == 1. && blend_mode.is_normal() && base.pattern.is_none() {
+                    let started = Instant::now();
                     let permit = s
                         .permits
                         .clone()
@@ -497,14 +595,17 @@ async fn shared_tile_preview(
                     .await
                     .map_err(|e| fail(e.into()))?
                     .map_err(fail)?;
-                    append_vertices(s, &mut batch, vertices, &mut rgba, gpu, &atlas.coverage)
+                    stages.geometry += started.elapsed();
+                    append_vertices(s, &mut batch, vertices, &mut rgba, gpu, &atlas.coverage, &mut stages)
                         .await?;
                 } else {
-                    flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
+                    flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages).await?;
+                    let started = Instant::now();
                     let layer =
                         isolated_vector(s, scene, tile, base, gpu, mask_id, &atlas.coverage)
                             .await?;
                     blend_mode.rgba(&mut rgba, &layer, opacity);
+                    stages.isolated += started.elapsed();
                 }
                 None
             }
@@ -512,6 +613,7 @@ async fn shared_tile_preview(
         let Some(bytes) = raster_bytes else {
             continue;
         };
+        let started = Instant::now();
         let layer = image::load_from_memory(bytes.as_ref())
             .map_err(|e| fail(e.into()))?
             .to_rgba8();
@@ -519,17 +621,19 @@ async fn shared_tile_preview(
             return Err(bad("source tile has wrong dimensions"));
         }
         blend_mode.rgba(&mut rgba, layer.as_raw(), opacity);
+        stages.decode_blend += started.elapsed();
     }
-    append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
-    flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
+    append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages).await?;
+    flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages).await?;
     let buffer = opt.buffer;
+    let started = Instant::now();
     let overlay_permit = s
         .permits
         .clone()
         .acquire_owned()
         .await
         .map_err(|_| bad("shared overlay renderer closed"))?;
-    tokio::task::spawn_blocking(move || -> Result<image::RgbaImage> {
+    let (image, painted) = tokio::task::spawn_blocking(move || -> Result<(image::RgbaImage, usize)> {
         let _permit = overlay_permit;
         let collected: Vec<_> = prepared
             .iter_mut()
@@ -549,12 +653,15 @@ async fn shared_tile_preview(
                     .map(|(layout, asset)| (layout, &asset.pixels)),
             })
             .collect();
-        shared_overlay::paint_collected(&layers, collected, tile, buffer, &mut rgba)?;
-        image::RgbaImage::from_raw(SIZE, SIZE, rgba).context("shared tile dimensions")
+        let painted = shared_overlay::paint_collected(&layers, collected, tile, buffer, &mut rgba)?;
+        Ok((image::RgbaImage::from_raw(SIZE, SIZE, rgba).context("shared tile dimensions")?, painted))
     })
     .await
     .map_err(|e| fail(e.into()))?
-    .map_err(fail)
+    .map_err(fail)?;
+    stages.overlay += started.elapsed();
+    if !gpu && profile_enabled() { stages.report(profile_started.elapsed(), painted); }
+    Ok(image)
 }
 
 pub(super) async fn composite_xyz(
@@ -727,7 +834,12 @@ async fn render_png(
     let bytes = tokio::task::spawn_blocking(move || {
         // Cancellation must not release a still-running PNG encoder's slot.
         let _admission = admission;
-        png(img.as_raw()).map(Arc::new)
+        let started = Instant::now();
+        let result = png(img.as_raw()).map(Arc::new);
+        if !gpu && profile_enabled() {
+            tracing::info!(png_ms=ms(started.elapsed()), "CPU_PNG_PROFILE");
+        }
+        result
     })
     .await
     .map_err(|e| fail(e.into()))?
@@ -754,6 +866,15 @@ fn composite_response(bytes: Vec<u8>, hit: bool) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn raster_prefetch_policy_keeps_small_cpu_public_and_gpu_serial() {
+        assert!(raster_prefetch_policy(false, false, 4, false));
+        assert!(raster_prefetch_policy(false, false, 8, false));
+        assert!(!raster_prefetch_policy(false, false, 2, false));
+        assert!(!raster_prefetch_policy(false, true, 8, false));
+        assert!(!raster_prefetch_policy(true, false, 8, false));
+        assert!(!raster_prefetch_policy(false, false, 8, true));
+    }
     #[test]
     fn limits_validate() {
         assert!(SharedOptions::parse(32, None, None).is_ok());

@@ -1,0 +1,71 @@
+name: CPU render paired profile
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'validation/cpu-render-*'
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin osmium-tool python3-pil fonts-dejavu-core fonts-dejavu-extra fonts-liberation2
+      - name: Acquire verified real public vector and DEM snapshot
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/cpu-profile"
+          mkdir -p "$dir/evidence"
+          url=https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf
+          pbf="$dir/tula.osm.pbf"
+          verified=0
+          for attempt in 1 2; do
+            if ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 180 --max-filesize 73400320 --header 'Cache-Control: no-cache' --output "$pbf" "$url?verify=$GITHUB_RUN_ID-$attempt" ||
+               ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 30 --max-filesize 4096 --header 'Cache-Control: no-cache' --output "$pbf.md5" "$url.md5?verify=$GITHUB_RUN_ID-$attempt"; then
+              continue
+            fi
+            md5=$(python3 -c 'import re,sys; b=open(sys.argv[1],"rb").read(); m=re.search(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])",b); print(m.group().decode().lower() if m else "INVALID")' "$pbf.md5")
+            if [[ "$(md5sum "$pbf" | cut -d' ' -f1)" == "$md5" ]]; then verified=1; break; fi
+          done
+          test "$verified" = 1
+          dem=Copernicus_DSM_COG_10_N54_00_E037_00_DEM
+          curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 180 --max-filesize 67108864 --output "$dir/dem.tif" "https://copernicus-dem-30m.s3.amazonaws.com/$dem/$dem.tif"
+          echo "be28e96ff8f3f1ad3c2269cdae1a3f34b8daa0c09efb822d7c1367440b2c635e  $dir/dem.tif" | sha256sum -c -
+          printf 'OSM public source: %s\nPublished MD5: %s\nCopernicus source: %s\n' "$url" "$md5" "https://copernicus-dem-30m.s3.amazonaws.com/$dem/$dem.tif" > "$dir/evidence/data-sources.txt"
+          osmium fileinfo -e "$pbf" >> "$dir/evidence/data-sources.txt"
+          /usr/bin/python3 tests/cpu_render_profile.py prepare "$pbf" "$dir/dem.tif" "$dir/map"
+      - name: Same release build, reference halo oracle and candidate
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/cpu-profile"
+          cargo build --locked --release --bin map-tile-render-gpu
+          cp target/release/map-tile-render-gpu "$dir/candidate"
+          cargo test --locked --release --lib labels::tests::halo_reference_benchmark -- --ignored --nocapture 2>&1 | tee "$dir/evidence/halo-reference-profile.txt"
+          # The comparison is against the exact former label implementation,
+          # with all other candidate code, toolchain, flags and profiling equal.
+          # The benchmark disables raster prefetch only on the baseline, and
+          # requires the candidate's normal >=4-worker policy to activate.
+          cp src/labels.rs "$dir/candidate-labels.rs"
+          trap 'cp "$dir/candidate-labels.rs" src/labels.rs' EXIT
+          git show 4e193e9874da3a4c9ccb235fca06ed85e7bee128:src/labels.rs > src/labels.rs
+          cargo build --locked --release --bin map-tile-render-gpu
+          cp target/release/map-tile-render-gpu "$dir/baseline"
+          cp "$dir/candidate-labels.rs" src/labels.rs
+          trap - EXIT
+      - name: Actual native XYZ cold/warm and WMS exact paired benchmark
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/cpu-profile"
+          /usr/bin/python3 tests/cpu_render_profile.py benchmark "$dir/baseline" "$dir/candidate" "$dir/map" "$dir/evidence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cpu-render-paired-evidence
+          path: ${{ runner.temp }}/cpu-profile/evidence
+          if-no-files-found: warn
