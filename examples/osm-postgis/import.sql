@@ -58,9 +58,9 @@ ANALYZE osm_demo.areas;
 -- population, proximity or single-building inference. Unknown footprints
 -- count in the denominator; union prevents overlapping footprints inflating area.
 CREATE FUNCTION osm_demo.quarter_material_majority(total_area double precision,proven_area double precision,proven_count bigint)
-RETURNS boolean LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $
+RETURNS boolean LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $majority$
  SELECT proven_count>=2 AND total_area>0 AND proven_area>=total_area*0.60
-$;
+$majority$;
 WITH eligible AS MATERIALIZED (
  SELECT id,geom FROM osm_demo.areas
  WHERE kind='landuse' AND category IN ('residential','commercial','retail','industrial','institutional','civic','education','religious')
