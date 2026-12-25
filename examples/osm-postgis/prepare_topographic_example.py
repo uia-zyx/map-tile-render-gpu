@@ -42,10 +42,11 @@ def collection(features):
 
 def generate(out, interval, preset="russian-topo"):
     source=HERE/'data'
-    config=materialize(read(HERE/'config.json'), load(preset))
+    base_config=read(HERE/'config.json')
+    config=materialize(base_config, load(preset))
     config['builtin_preset']=preset
     data=out/'data';data.mkdir()
-    for name in ('monaco-dem.tif','monaco-coastline.geojson','monaco-elevation-points.geojson','ATTRIBUTION.txt'):
+    for name in ('monaco-dem.tif','monaco-coastline.geojson','monaco-elevation-points.geojson','paper-background.geojson','ATTRIBUTION.txt'):
         shutil.copyfile(source/name,data/name)
     with tempfile.TemporaryDirectory() as work:
         work=Path(work)
@@ -98,9 +99,18 @@ def generate(out, interval, preset="russian-topo"):
             for key in ('dsn_env','table','geometry_column'):layer.pop(key,None)
             layer.update(kind='geojson',path='data/'+layer['id']+'.geojson')
     # Landcover over tinted terrain; shade above both, below hydro/contours/roads.
-    layers=config['layers'];shade=layers.pop(1);layers.insert(next(i for i,l in enumerate(layers) if l['id']=='water'),shade)
+    layers=config['layers']
+    for id in ('hillshade','hillshade-light'):
+        shade=layers.pop(next(i for i,l in enumerate(layers) if l['id']==id))
+        layers.insert(next(i for i,l in enumerate(layers) if l['id']=='water'),shade)
     config['renderer']='cpu'
     write(out/'config.json',config)
+    # The shared gallery seeds all four projects against the original source
+    # bounds, rather than inheriting the selected preset's narrowed zooms.
+    source_bounds={l['id']:(l.get('min_zoom',0),l.get('max_zoom',22)) for l in base_config['layers']}
+    for layer in config['layers']:
+        layer['min_zoom'],layer['max_zoom']=source_bounds[layer['id']]
+    write(out/'config.seed.json',config)
     write(out/'dem-registry.json',read(HERE/'dem-registry.json'))
     write(out/'manifest.json',{'contour_interval_m':interval,'index_interval_m':interval*5,'counts':counts,'source':'Pinned Monaco OSM PBF and Copernicus GLO30 DSM','note':'Derived DSM elevations, not surveyed or an official Soviet sheet.'})
     print(json.dumps(counts,ensure_ascii=False))

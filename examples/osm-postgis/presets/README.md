@@ -1,13 +1,13 @@
 # Monaco · 4 civilian cartographic presets
 
-All four use the **same 19 configured layers** from the actual Monaco PBF and
+All four use the **same 26 configured map layers** from the actual Monaco PBF and
 Copernicus DSM example. Every preset is an editable JSON **ProjectDraft**
 with configured source aliases; it does not contain database secrets,
 connection strings, new file paths, SQL or a new geometry catalog.
 
 | Preset | Design |
 |---|---|
-| `russian-topo.json` | Civilian Soviet-inspired map: near-black outlines, dark blue hydrography, turquoise water, brown elevation contours, orange primary roads/built fabric, muted yellow-green vegetation. |
+| `russian-topo.json` | Civilian Soviet-inspired map: near-black outlines, dark blue hydrography, turquoise water, brown elevation contours, orange primary roads/built fabric, muted yellow-green vegetation at z0–9; at z10–22, opaque white paper with gentle neutral DSM shading. |
 | `osm-overview.json` | Ordinary street-map-inspired style: restrained pastels, pink-grey buildings, white minor streets, warm high-class road fills, muted blue water; contours/height labels/hillshade hidden. |
 | `usgs-civil.json` | USGS-inspired civil topography: green vegetation, blue hydrography, brown relief, strong dark local roads and red major roads, charcoal point marks. |
 | `european-topo.json` | European hiking/topo inspired by IGN and Swiss mapping: stronger shaded relief, orange-brown contours, green woodland, neutral building fills, clear warm road hierarchy. |
@@ -26,7 +26,7 @@ MAP_EXAMPLE_CONFIG=config.russian-topo.json docker compose up --build -d
 
 The materializer writes `config.<preset>.json` alongside the original config,
 so relative DEM/vector paths remain unchanged in the example's read-only
-Docker mount. It validates all 19 layer references, refuses source/geometry
+Docker mount. It validates configured layer references, refuses source/geometry
 replacement, checks style parameters and prevents widening the configured
 source zoom intervals. Running again with identical data is idempotent;
 `--force` replaces a differing generated config, never the base config.
@@ -49,6 +49,13 @@ For standalone configuration the materializer adds the `builtin_preset`
 selector; the server normalizes assets into `MAP_PATTERNS_DIR` at startup.
 
 ## Scale and labels
+
+The Russian preset alone activates `paper-background` and `hillshade-light`,
+which use the existing vector fill and DSM overlay render paths. At z0–9
+color relief and landcover are enabled; at z10–22 the white world rectangle
+and 20% hillshade replace the color base. The other three presets retain their
+original 26 nodes. Existing saved projects are deliberately preserved: create
+a fresh Russian preset project in the project picker to use the new default.
 
 For each style, local streets and paths appear later than major roads;
 settlement labels outrank detailed POIs; index contours appear earlier and

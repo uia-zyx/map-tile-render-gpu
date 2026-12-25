@@ -56,10 +56,11 @@ def main():
         ('monaco-topographic-overview',(7.432,43.739),15,4,4,None),
         ('monaco-topographic-detail',(7.427444,43.739848),18,4,3,None),
         ('monaco-topographic-street-detail',(7.427101,43.739600),19,4,3,None),
-        ('monaco-terrain',(7.422,43.744),15,4,3,{'relief','hillshade','contours','index-contours','coastline','water','heights'}),
-        ('monaco-relief-color',(7.422,43.744),15,4,3,{'relief','coastline','water'}),
+        ('monaco-terrain',(7.422,43.744),15,4,3,{'relief','hillshade','paper-background','hillshade-light','contours','index-contours','coastline','water','heights'}),
+        ('monaco-relief-color',(7.422,43.744),9,4,3,{'relief','coastline','water'}),
     ]:
         if a.detail_only and name not in ("monaco-topographic-detail","monaco-topographic-street-detail"):continue
+        if name=='monaco-relief-color' and not any(l['id']=='paper-background' and l['visible'] for l in layers):z=15
         image=render(base,[l for l in layers if not select or l['id'] in select],center,z,nx,ny,shared=select is None)
         image.save(a.out/(name+'.png'))
         print('Saved',name,flush=True)

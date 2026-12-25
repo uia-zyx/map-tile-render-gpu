@@ -193,7 +193,7 @@ jobs:
           grep -q 'SKIP: database already contains user data' /tmp/osm-import-repeat.log
           docker compose -p "$project" exec -T db psql -XAt -U postgres -d monaco_demo -c "SELECT count(*) FROM osm_demo.points" | grep -qx 4245
           docker compose -p "$project" exec -T db psql -XAt -U postgres -d monaco_demo -c "SELECT name FROM osm_demo.points WHERE id='ci-sentinel'" | grep -qx 'Preserve fixture record'
-          /usr/bin/python3 smoke.py http://localhost:18081
+          MAP_SOVIET_ZOOM_EVIDENCE="$RUNNER_TEMP/soviet-zoom" /usr/bin/python3 smoke.py http://localhost:18081
           /usr/bin/python3 mvt_smoke.py http://localhost:18081
           /usr/bin/python3 restart_smoke.py http://localhost:18081 before "$RUNNER_TEMP/monaco-restart.json"
           docker compose -p "$project" restart renderer
@@ -206,3 +206,10 @@ jobs:
           /usr/bin/python3 restart_smoke.py http://localhost:18081 after "$RUNNER_TEMP/monaco-restart.json"
           docker compose --profile '*' -p "$project" ps --services --status running | grep -x renderer-cpu
           docker compose -p "$project" exec -T db psql -XAt -U postgres -d monaco_demo -c "SELECT name FROM osm_demo.points WHERE id='ci-sentinel'" | grep -qx 'Preserve fixture record'
+
+      - name: Save actual Soviet zoom comparison renders
+        uses: actions/upload-artifact@v4
+        with:
+          name: soviet-zoom-native-png
+          path: ${{ runner.temp }}/soviet-zoom/*.png
+          if-no-files-found: error

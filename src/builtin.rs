@@ -625,8 +625,18 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
 /// unchanged. Narrowed base aliases can only narrow the preset further.
 pub(super) fn project_draft(preset: Preset, base: &Shared, title: String) -> Result<ProjectDraft> {
     let mut draft = preset.draft()?;
+    // The white-paper and gentle-DEM aliases are only present in the
+    // Russian example draft. The other three styles use the unchanged catalogue.
+    let omitted = if preset == Preset::RussianTopo {
+        0
+    } else {
+        ["paper-background", "hillshade-light"]
+            .into_iter()
+            .filter(|id| base.ids.contains_key(*id))
+            .count()
+    };
     anyhow::ensure!(
-        draft.sources.len() == base.layers.len(),
+        draft.sources.len() == base.layers.len() - omitted,
         "civil preset requires the Monaco configured catalogue"
     );
     for src in &draft.sources {

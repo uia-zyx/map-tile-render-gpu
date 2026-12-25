@@ -13,7 +13,8 @@ class Presets(unittest.TestCase):
         self.assertEqual(tags,{'name':'Station','public_transport':'stop_position','ref':'A 8','height':'25'})
         self.assertEqual(classify('points',tags),('public_transport','stop_position'))
         self.assertGreater(priority('place','city','Monaco',{}),priority('natural','tree','',{}))
-        self.assertEqual(len(self.base['layers']),26)
+        self.assertEqual(len(self.base['layers']),28)
+        self.assertEqual(sum(l.get('visible',True) for l in self.base['layers']),26)
         self.assertEqual(classify('multipolygons',{'leisure':'swimming_pool'}),('water','swimming_pool'))
         self.assertEqual(next(l['style']['fill'][3] for l in self.base['layers'] if l['id']=='other-areas'),0)
         for l in self.base['layers']:
@@ -51,6 +52,27 @@ class Presets(unittest.TestCase):
         ru={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
         def rgb(id,field):return ''.join(f'{round(x*255):02x}' for x in ru[id]['style'][field][:3])
         self.assertEqual(rgb('water','fill'),'aed8de');self.assertEqual(rgb('contours','stroke'),'946340');self.assertEqual(rgb('major-roads','stroke'),'faa34c');self.assertEqual(rgb('green','fill'),'c4d69f');self.assertEqual(rgb('coastline','stroke'),'36728b')
+    def test_russian_zoom_paper_and_relief(self):
+        extras={'paper-background','hillshade-light'}
+        russian={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
+        white=russian['paper-background'];shade=russian['hillshade-light']
+        self.assertEqual(white['style']['fill'],[1,1,1,1]);self.assertEqual(white['style']['stroke'][3],0)
+        self.assertEqual(white['opacity'],1);self.assertEqual((white['min_zoom'],white['max_zoom']),(10,22))
+        self.assertEqual((shade['min_zoom'],shade['max_zoom']),(10,22));self.assertEqual(shade['opacity'],.2)
+        self.assertEqual(shade['hillshade']['blend'],'overlay');self.assertEqual(russian['hillshade']['opacity'],.67)
+        for id in ('relief','hillshade','landuse','green','forest','natural-areas'):
+            self.assertEqual(russian[id]['max_zoom'],9,id)
+        self.assertEqual(russian['water']['max_zoom'],22)
+        for slug in PRESETS:
+            other={n['id'] for n in flattened(load(slug)['nodes'])}
+            if slug!='russian-topo':
+                self.assertFalse(other & extras)
+                cfg={l['id']:l for l in materialize(self.base,load(slug))['layers']}
+                self.assertFalse(any(cfg[id]['visible'] for id in extras))
+                self.assertEqual(cfg['relief']['max_zoom'],22)
+        ring=read(HERE/'data'/'paper-background.geojson')['features'][0]['geometry']['coordinates'][0]
+        self.assertEqual((min(p[0] for p in ring),max(p[0] for p in ring)),(-180,180))
+        self.assertEqual((min(p[1] for p in ring),max(p[1] for p in ring)),(-85.0511287798066,85.0511287798066))
     def test_russian_road_masks(self):
         ru={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
         masks=[ru[id]['style']['spatial_mask'] for id in ('minor-roads','secondary-roads','major-roads')]

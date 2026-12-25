@@ -1,5 +1,6 @@
 """Actual example HTTP map and data-source smoke (requires Pillow)."""
-import io,json,math,sys,urllib.request,urllib.parse,zipfile,uuid
+import io,json,math,os,sys,urllib.request,urllib.parse,zipfile,uuid
+from pathlib import Path
 from PIL import Image
 base=sys.argv[1].rstrip('/')
 def request(url,data=None,method=None):
@@ -20,9 +21,65 @@ for preset in ['russian-topo','osm-overview','usgs-civil','european-topo']:
  project='example-'+preset
  assert project in projects,project
  local=json.loads(request('/api/projects/'+project+'/layers'))
- assert [l['id'] for l in local]==list(layers)
+ expected=list(layers) if preset=='russian-topo' else [id for id in layers if id not in ('paper-background','hillshade-light')]
+ assert [l['id'] for l in local]==expected
  assert next(l for l in local if l['id']=='buildings')['source_id']=='monaco'
 print('All four automatically provisioned editable styles share the Monaco catalogue')
+
+# The Russian example alone switches the actual server-composed base at z10.
+# Render the background independently of foreground water/buildings/roads,
+# and explicitly request off-zoom layers to exercise the server visibility gate.
+ru='/api/projects/example-russian-topo'
+russian={l['id']:l for l in json.loads(request(ru+'/layers'))}
+for id in ('relief','hillshade','landuse','green','forest','natural-areas'):
+ assert russian[id]['max_zoom']==9,id
+for id in ('paper-background','hillshade-light'):
+ assert russian[id]['min_zoom']==10 and russian[id]['max_zoom']==22 and russian[id]['visible']
+assert russian['hillshade']['opacity']==.67 and russian['hillshade-light']['opacity']==.2
+assert not layers['paper-background']['visible'] and not layers['hillshade-light']['visible']
+terrain_ids=['paper-background','relief','hillshade','hillshade-light']
+terrain_q=urllib.parse.urlencode(dict(layers=','.join(terrain_ids),renderer='cpu',priorities='0,1,2,3',buffer=4))
+def coordinate(z,lon=7.4245,lat=43.7384):
+ n=2**z
+ return int((lon+180)/360*n),int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)
+def layer_tile(id,z,x,y):
+ return Image.open(io.BytesIO(request(f'{ru}/tiles/{id}/{z}/{x}/{y}.png?renderer=cpu'))).convert('RGBA')
+def base_image(z,x,y):
+ return Image.open(io.BytesIO(request(f'{ru}/composite/{z}/{x}/{y}.png?'+terrain_q))).convert('RGBA')
+out=os.getenv('MAP_SOVIET_ZOOM_EVIDENCE')
+if out: Path(out).mkdir(parents=True,exist_ok=True)
+for zz in (8,9,10,16,22):
+ xx,yy=coordinate(zz)
+ img=base_image(zz,xx,yy)
+ assert img.size==(256,256)
+ if zz<=9:
+  assert layer_tile('paper-background',zz,xx,yy).getchannel('A').getbbox() is None
+  assert layer_tile('hillshade-light',zz,xx,yy).getchannel('A').getbbox() is None
+  assert any(a and max(r,g,b)-min(r,g,b)>8 for r,g,b,a in img.getdata()),zz
+ else:
+  assert layer_tile('relief',zz,xx,yy).getchannel('A').getbbox() is None
+  assert layer_tile('hillshade',zz,xx,yy).getchannel('A').getbbox() is None
+  paper=layer_tile('paper-background',zz,xx,yy)
+  assert paper.getextrema()==((255,255),)*4,(zz,paper.getextrema())
+  assert all(a==255 and r==g==b and r>=215 for r,g,b,a in img.getdata()),zz
+  if zz==16:
+   assert img.getchannel('R').getextrema()[0]<255,'real DSM should cast a visible gentle shadow'
+ if out:
+  img.save(Path(out)/f'soviet-background-z{zz}.png')
+  visible=[l['id'] for l in russian.values() if l['visible'] and l['min_zoom']<=zz<=l['max_zoom']]
+  query=urllib.parse.urlencode(dict(layers=','.join(visible),renderer='cpu',priorities=','.join(str(i) for i in range(len(visible))),buffer=4))
+  full=Image.open(io.BytesIO(request(f'{ru}/composite/{zz}/{xx}/{yy}.png?'+query))).convert('RGBA')
+  full.save(Path(out)/f'soviet-map-z{zz}.png')
+# The paper is a cartographic world polygon, not DEM data: it covers
+# the extreme WebMercator edges even where the example has no geography.
+n=2**22;_,cy=coordinate(22)
+for xx,yy in ((0,0),(n-1,0),(0,n-1),(n-1,n-1),(0,cy),(n-1,cy)):
+ assert layer_tile('paper-background',22,xx,yy).getextrema()==((255,255),)*4,(xx,yy)
+xx,yy=coordinate(10);url=base+f'{ru}/composite/10/{xx}/{yy}.png?'+terrain_q
+with urllib.request.urlopen(url,timeout=120) as a, urllib.request.urlopen(url,timeout=120) as b:
+ assert b.headers.get('X-Map-Cache')=='HIT' and a.read()==b.read()
+print('Russian preset: colored real DSM z8/9, opaque white + achromatic light relief z10/16/22, all Mercator edges and warm cache PASS')
+
 z=15;n=2**z;lon,lat=7.4245,43.7384
 x=int((lon+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)
 for layer in ['relief','buildings']:

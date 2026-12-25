@@ -8,6 +8,11 @@
   "sources": [
     {
       "kind": "configured",
+      "id": "paper-background",
+      "layer_id": "paper-background"
+    },
+    {
+      "kind": "configured",
       "id": "relief",
       "layer_id": "relief"
     },
@@ -15,6 +20,11 @@
       "kind": "configured",
       "id": "hillshade",
       "layer_id": "hillshade"
+    },
+    {
+      "kind": "configured",
+      "id": "hillshade-light",
+      "layer_id": "hillshade-light"
     },
     {
       "kind": "configured",
@@ -145,6 +155,39 @@
       "children": [
         {
           "kind": "layer",
+          "id": "paper-background",
+          "title": "Белая бумага · z10–22",
+          "source_id": "paper-background",
+          "style": {
+            "fill": [
+              1,
+              1,
+              1,
+              1
+            ],
+            "stroke": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "point": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "width": 0,
+            "radius": 0,
+            "generalize": false
+          },
+          "visible": true,
+          "opacity": 1,
+          "min_zoom": 10,
+          "max_zoom": 22
+        },
+        {
+          "kind": "layer",
           "id": "relief",
           "title": "Цветной рельеф · Copernicus DSM",
           "source_id": "relief",
@@ -174,7 +217,7 @@
           "visible": true,
           "opacity": 1,
           "min_zoom": 0,
-          "max_zoom": 22
+          "max_zoom": 9
         },
         {
           "kind": "layer",
@@ -207,6 +250,47 @@
           "visible": true,
           "opacity": 0.67,
           "min_zoom": 0,
+          "max_zoom": 9,
+          "hillshade": {
+            "mode": "multidirectional",
+            "algorithm": "horn",
+            "blend": "overlay",
+            "z_factor": 0.95,
+            "compute_edges": true,
+            "scale": 0.73
+          }
+        },
+        {
+          "kind": "layer",
+          "id": "hillshade-light",
+          "title": "Лёгкая отмывка · Copernicus DSM",
+          "source_id": "hillshade-light",
+          "style": {
+            "fill": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "stroke": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "point": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "width": 0,
+            "radius": 0,
+            "generalize": true
+          },
+          "visible": true,
+          "opacity": 0.2,
+          "min_zoom": 10,
           "max_zoom": 22,
           "hillshade": {
             "mode": "multidirectional",
@@ -357,7 +441,7 @@
           "visible": true,
           "opacity": 1,
           "min_zoom": 5,
-          "max_zoom": 22
+          "max_zoom": 9
         },
         {
           "kind": "layer",
@@ -443,7 +527,7 @@
           "visible": true,
           "opacity": 1,
           "min_zoom": 5,
-          "max_zoom": 22
+          "max_zoom": 9
         },
         {
           "kind": "layer",
@@ -493,7 +577,7 @@
           "visible": true,
           "opacity": 1,
           "min_zoom": 5,
-          "max_zoom": 22
+          "max_zoom": 9
         },
         {
           "kind": "layer",
@@ -522,32 +606,6 @@
             ],
             "radius": 0,
             "generalize": true,
-            "label": {
-              "field": "name",
-              "size": 10,
-              "color": [
-                0.09,
-                0.09,
-                0.09,
-                1.0
-              ],
-              "halo": [
-                1.0,
-                0.9765,
-                0.9255,
-                0.95
-              ],
-              "halo_width": 1.1,
-              "placement": "polygon",
-              "suffix": "",
-              "repeat_distance": 0,
-              "min_zoom": 17,
-              "max_zoom": 22,
-              "priority_field": "label_priority",
-              "font_family": "liberation_sans",
-              "font_weight": "regular",
-              "font_slant": "normal"
-            },
             "feature_zoom": {
               "field": "category",
               "default_range": [
@@ -585,7 +643,7 @@
           "visible": true,
           "opacity": 1,
           "min_zoom": 9,
-          "max_zoom": 22
+          "max_zoom": 9
         },
         {
           "kind": "layer",

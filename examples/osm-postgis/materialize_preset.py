@@ -10,6 +10,8 @@ from pathlib import Path
 
 HERE=Path(__file__).resolve().parent
 PRESETS=("russian-topo","osm-overview","usgs-civil","european-topo")
+# These two hidden configured sources are optional only for non-Russian drafts.
+PAPER_LAYERS={"paper-background","hillshade-light"}
 
 def check(ok,msg):
     if not ok: raise ValueError(msg)
@@ -106,10 +108,18 @@ def materialize(base,draft):
     check(draft['view']==base['view'],'presets cannot relocate the example')
     ids=[l['id'] for l in base['layers']]
     check(len(ids)==len(set(ids)) and len(ids)>0,'duplicate/empty base layers')
-    check(draft['sources']==[{'kind':'configured','id':id,'layer_id':id} for id in ids],'preset cannot replace or widen source catalog')
-    nodes=flattened(draft['nodes']);check([n['id'] for n in nodes]==ids,'preset layer ordering or membership changed')
+    # Only the two known example paper aliases may be omitted. Other
+    # presets keep their original 26 sources and never activate the extras.
+    regular_ids=[id for id in ids if id not in PAPER_LAYERS]
+    configured=lambda names:[{'kind':'configured','id':id,'layer_id':id} for id in names]
+    check(draft['sources'] in (configured(ids),configured(regular_ids)),'preset cannot replace or widen source catalog')
+    selected=[s['id'] for s in draft['sources']]
+    nodes=flattened(draft['nodes']);check([n['id'] for n in nodes]==selected,'preset layer ordering or membership changed')
     config=copy.deepcopy(base)
-    for layer,node in zip(config['layers'],nodes):
+    for layer in config['layers']:
+        if layer['id'] not in selected:layer['visible']=False
+    kept=[layer for layer in config['layers'] if layer['id'] in selected]
+    for layer,node in zip(kept,nodes):
         id=layer['id'];check(node['source_id']==id and node['title']==layer['title'],'preset cannot remap source/title')
         check(type(node['visible']) is bool and number(node['opacity'],0,1),'invalid visibility or opacity')
         check(type(node['min_zoom']) is int and type(node['max_zoom']) is int and layer.get('min_zoom',0)<=node['min_zoom']<=node['max_zoom']<=layer.get('max_zoom',22),'preset cannot widen configured zoom range')
@@ -152,7 +162,9 @@ def main():
         draft=load(args.preset);config=materialize(base,draft)
         if args.draft:
             result=copy.deepcopy(draft)
-            for layer,node in zip(config['layers'],flattened(result['nodes'])):
+            by_id={layer['id']:layer for layer in config['layers']}
+            for node in flattened(result['nodes']):
+                layer=by_id[node['id']]
                 if layer['kind'] not in ('raster','hillshade'):node['style']=layer['style']
             dest=HERE/('draft.'+args.preset+'.json')
         else:result=config;result['builtin_preset']=args.preset;dest=HERE/('config.'+args.preset+'.json')

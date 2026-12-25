@@ -30,9 +30,9 @@ VIEWS = (
     ('z19', (7.4271, 43.7396), 19, 'Монте-Карло', 'Входы, деревья, локальные объекты и подписи'),
 )
 TERRAIN_VIEWS = (
-    ('terrain-color', ('relief', 'water', 'coastline'), 'Цвет высот'),
-    ('terrain-shade', ('relief', 'hillshade', 'water', 'coastline'), 'Цвет + отмывка'),
-    ('terrain-contours', ('relief', 'hillshade', 'water', 'coastline', 'contours', 'index-contours', 'heights'), 'Отмывка + горизонтали'),
+    ('terrain-color', ('relief', 'water', 'coastline'), 'Цвет высот · z9'),
+    ('terrain-shade', ('paper-background', 'hillshade-light', 'water', 'coastline'), 'Белый фон + отмывка · z15'),
+    ('terrain-contours', ('paper-background', 'hillshade-light', 'water', 'coastline', 'contours', 'index-contours', 'heights'), 'Отмывка + горизонтали · z15'),
 )
 NAMES = {'russian-topo': 'Русская топография', 'osm-overview': 'OSM-inspired',
          'usgs-civil': 'USGS-inspired', 'european-topo': 'Европейский'}
@@ -84,7 +84,7 @@ def render_scope(base, preset, raw, assets):
     if preset == 'russian-topo':
         for name, ids, _ in TERRAIN_VIEWS:
             selected = [layer for layer in layers if layer['id'] in ids]
-            im = render(base, selected, (7.422, 43.744), 15, 3, 2)
+            im = render(base, selected, (7.422, 43.744), 9 if name=='terrain-color' else 15, 3, 2)
             write_render(im, name, raw, assets)
             print(f'PASS {name}', flush=True)
     return credit
@@ -96,7 +96,7 @@ def run_preset(binary, source, preset, raw, assets, seeded=False):
         port = sock.getsockname()[1]
     base = f'http://127.0.0.1:{port}'
     env = {k: v for k, v in os.environ.items() if not k.startswith('MAP_')}
-    env.update(MAP_CONFIG=str(source / 'config.json'), MAP_DEM_CONFIG=str(source / 'dem-registry.json'),
+    env.update(MAP_CONFIG=str(source / ('config.seed.json' if seeded else 'config.json')), MAP_DEM_CONFIG=str(source / 'dem-registry.json'),
                MAP_PATTERNS_DIR=str(source / 'patterns'), MAP_PROJECTS_DIR=str(source / 'projects'),
                MAP_BIND=f'127.0.0.1:{port}', MAP_RENDERER='cpu', MAP_AI_ENABLE='0',
                MAP_EXAMPLE_SEED_PRESETS='1' if seeded else '0')
