@@ -186,9 +186,10 @@ try{
  saved=await readProject();assert.ok(!projectNode(saved.nodes,'Точки региона — копия'));assert.deepEqual(saved.sources,original.sources,'layer deletion never deletes data source');
  await click('button[aria-label="Добавить слой в Группа A"]');
  await until('!!document.querySelector('+JSON.stringify(modal)+')','create disposable child of group A');
+ await until('!!document.querySelector('+JSON.stringify('select[aria-label="Источник слоя"] option[value="'+source.id+'"]')+')','source options loaded for disposable child');
  await choose('Источник слоя',source.id);
  await enter('input[aria-label="Название узла"]','Временный слой');
- await clickText(modal+' .structure-footer button','Добавить слой');
+ await readyCreate();{const before=await countPuts();await clickText(modal+' .structure-footer button','Добавить слой');await checkPut(before);}
  await until('Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Временный слой")) && !document.querySelector('+JSON.stringify(modal)+')','disposable child created');
  await openRight('Настройки группы Группа A');await clickText('.tree-context-menu button','Удалить группу');
  await until('!Array.from(document.querySelectorAll(".tree-group-name")).some(e=>e.textContent.includes("Группа A"))','group and child deleted');
