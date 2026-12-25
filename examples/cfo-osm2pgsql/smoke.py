@@ -16,7 +16,7 @@ def tile(z,lon,lat):
     return int((lon+180)/360*n), int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)
 health=json.loads(get('/healthz'))
 assert 'OpenStreetMap' in health['attribution']
-assert ('GEO2day' if source=='tula' else 'Monaco fixture') in health['attribution']
+assert ('OpenStreetMap France' if source=='tula' else 'Monaco fixture') in health['attribution']
 layers={entry['id']:entry for entry in json.loads(get('/layers'))}
 assert layers['buildings']['source_id']=='cfo'
 assert layers['paper-background']['min_zoom']==10

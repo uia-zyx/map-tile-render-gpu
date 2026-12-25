@@ -7,23 +7,24 @@
 
 ## Данные и запуск
 
-По умолчанию Тульская область: [GEO2day](https://geo2day.com/russia/central_federal_district/tula_oblast.html), снимок OSM до 23.12.2026 00:00 UTC, около 34.36 МБ. Для полного ЦФО (~853 МБ сжатого PBF на момент оценки, объём меняется) используется другой снимок: [Geofabrik](https://download.geofabrik.de/russia/central-fed-district.html).
+По умолчанию Тульская область: [OpenStreetMap France](https://download.openstreetmap.fr/extracts/russia/central_federal_district/), около 34 МБ; снимок обновляется. Прежний кандидат GEO2day отклонён: 25.12.2026 дважды получен другой MD5, чем опубликован поставщиком. Для полного ЦФО (~853 МБ сжатого PBF на момент оценки, объём меняется) используется другой снимок: [Geofabrik](https://download.geofabrik.de/russia/central-fed-district.html).
 Используйте только проверенный публичный источник с ODbL, сохраните URL, дату
 и опубликованную контрольную сумму. Пример для Тульской области на Linux:
 
 ```sh
 cd examples/cfo-osm2pgsql
-curl --fail --location --output tula_oblast.pbf https://geo2day.com/russia/central_federal_district/tula_oblast.pbf
-curl --fail --location --output tula_oblast.pbf.md5 https://geo2day.com/russia/central_federal_district/tula_oblast.md5
-test "$(head -c 32 tula_oblast.pbf.md5)" = "$(md5sum tula_oblast.pbf | cut -d' ' -f1)"
+curl --fail --location --output tula_oblast.osm.pbf https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf
+curl --fail --location --output tula_oblast.osm.pbf.md5 https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf.md5
+expected=$(python3 -c 'import re; m=re.search(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])",open("tula_oblast.osm.pbf.md5","rb").read()); print(m.group().decode().lower() if m else "INVALID")')
+test "$expected" = "$(md5sum tula_oblast.osm.pbf | cut -d' ' -f1)" || { echo "Checksum mismatch; stop"; exit 1; }
 # Проверить заголовок, географию и состав (при наличии osmium-tool):
-osmium fileinfo -e tula_oblast.pbf
+osmium fileinfo -e tula_oblast.osm.pbf
 umask 077
 cat > .env <<EOF
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
 MAP_READER_PASSWORD=$(openssl rand -hex 24)
-OSM_PBF=./tula_oblast.pbf
-OSM_SHA256=$(sha256sum tula_oblast.pbf | cut -d' ' -f1)
+OSM_PBF=./tula_oblast.osm.pbf
+OSM_SHA256=$(sha256sum tula_oblast.osm.pbf | cut -d' ' -f1)
 OSM_CACHE_MB=1024
 OSM_THREADS=4
 MAP_RENDERER=auto
@@ -96,6 +97,6 @@ docker compose logs -f importer
 Compose без переданного GPU допустим CPU; аппаратный GPU требует корректного
 устройства/драйвера хоста (см. корневой README). GPU не проверен данным примером.
 
-CI пытается получить актуальный публичный PBF Тульской области с опубликованным MD5; не скачивает полный ЦФО. При недоступности поставщика применяется **маленький настоящий PBF Монако** из существующей fixture, явно как диагностика, не российский регион. Проверка — тот же импортёр и конфигурация, PostGIS, права доступа, сохранение исходных тегов/идемпотентность и реальные PNG. Результат с Монако не подтверждает полный импорт Тульской области.
+CI пытается получить актуальный публичный PBF Тульской области с опубликованным MD5; не скачивает полный ЦФО. При недоступности источника или несовпадении его контрольной суммы применяется **маленький настоящий PBF Монако** из существующей fixture, явно как диагностика, не российский регион. Проверка — тот же импортёр и конфигурация, PostGIS, права доступа, сохранение исходных тегов/идемпотентность и реальные PNG. Результат с Монако не подтверждает полный импорт Тульской области.
 Документация osm2pgsql: https://osm2pgsql.org/doc/manual.html;
 версия пакета: https://packages.debian.org/en/trixie/osm2pgsql.

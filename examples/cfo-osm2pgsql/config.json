@@ -5,12 +5,12 @@
     "lat": 54.19,
     "zoom": 9
   },
-  "attribution": "© OpenStreetMap contributors (ODbL 1.0, https://www.openstreetmap.org/copyright); GEO2day, https://geo2day.com/russia/central_federal_district/tula_oblast.html. Рельеф не подключён.",
+  "attribution": "© OpenStreetMap contributors (ODbL 1.0, https://www.openstreetmap.org/copyright); OpenStreetMap France, https://download.openstreetmap.fr/extracts/russia/central_federal_district/. Рельеф не подключён.",
   "catalog": {
     "sources": [
       {
         "id": "cfo",
-        "title": "Тульская область · OpenStreetMap / GEO2day",
+        "title": "Тульская область · OpenStreetMap France",
         "dsn_env": "MAP_CFO_DSN",
         "tables": [
           {

@@ -1,4 +1,4 @@
 .env
-*.osm.pbf
-*.osm.pbf.md5
+*.pbf
+*.pbf.md5
 config.local.json

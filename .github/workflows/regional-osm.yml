@@ -19,35 +19,43 @@ jobs:
         working-directory: examples/cfo-osm2pgsql
     steps:
       - uses: actions/checkout@v4
-      - name: Acquire verified public Tula extract; explicit diagnostic fallback
+      - name: Acquire verified public Tula extract from OpenStreetMap France
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/cfo"
-          url=https://geo2day.com/russia/central_federal_district/tula_oblast
+          url=https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf
           pbf="$RUNNER_TEMP/cfo/tula_oblast.pbf"
           source=tula
-          fetched=0
+          verified=0
           for attempt in 1 2; do
-            if ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 120 --max-filesize 73400320 --header 'Cache-Control: no-cache' --output "$pbf" "$url.pbf?verify=$GITHUB_RUN_ID-$attempt" ||
+            if ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 120 --max-filesize 73400320 --header 'Cache-Control: no-cache' --output "$pbf" "$url?verify=$GITHUB_RUN_ID-$attempt" ||
                ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 30 --max-filesize 4096 --header 'Cache-Control: no-cache' --output "$pbf.md5" "$url.md5?verify=$GITHUB_RUN_ID-$attempt"; then
               continue
             fi
-            fetched=1
             md5=$(python3 -c 'import re,sys; b=open(sys.argv[1],"rb").read(); m=re.search(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])",b); print(m.group().decode().lower() if m else "INVALID")' "$pbf.md5")
             actual=$(md5sum "$pbf" | cut -d' ' -f1)
-            echo "GEO2day attempt $attempt expected=$md5 actual=$actual bytes=$(stat -c%s "$pbf")"
-            if [[ "$md5" == "$actual" ]]; then break; fi
-            if [[ "$attempt" == 2 ]]; then echo "::error::Publisher checksum mismatch; refusing unverified data"; exit 1; fi
+            echo "OpenStreetMap France attempt $attempt expected=$md5 actual=$actual bytes=$(stat -c%s "$pbf")"
+            if [[ "$md5" == "$actual" ]]; then verified=1; break; fi
+            echo "::warning::Publisher checksum mismatch; discarding unverified PBF"
             sleep 2
           done
-          if [[ "$fetched" == 0 ]]; then
+          if [[ "$verified" == 0 ]]; then
             source=diagnostic-monaco
             pbf="$(realpath ../osm-postgis/data/monaco-261222.osm.pbf)"
-            echo "::warning::Tula provider unavailable; ONLY Monaco diagnostic will be tested"
-          elif [[ "$md5" != "$actual" ]]; then echo "::error::Publisher checksum mismatch; refusing unverified data"; exit 1
+            echo "::warning::Tula provider inaccessible or checksum not verified; ONLY Monaco diagnostic will be tested"
           fi
           sha=$(sha256sum "$pbf" | cut -d' ' -f1)
-          echo "Input=$source sha256=$sha"
+          echo "Input=$source sha256=$sha" | tee "$RUNNER_TEMP/cfo/source-evidence.txt"
+          if [[ "$source" == tula ]]; then
+            echo "Source=https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf" | tee -a "$RUNNER_TEMP/cfo/source-evidence.txt"
+            echo "Published MD5=$md5 verified, bytes=$(stat -c%s "$pbf")" | tee -a "$RUNNER_TEMP/cfo/source-evidence.txt"
+            if curl --fail --location --max-redirs 0 --proto '=https' --connect-timeout 15 --max-time 30 --max-filesize 4096 --output "$RUNNER_TEMP/cfo/state.txt" "${url%.osm.pbf}.state.txt"; then
+              echo "Provider current state observed (independent from PBF header):" >> "$RUNNER_TEMP/cfo/source-evidence.txt"
+              grep -E '^(sequenceNumber|timestamp)=' "$RUNNER_TEMP/cfo/state.txt" >> "$RUNNER_TEMP/cfo/source-evidence.txt" || true
+            fi
+          fi
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool
+          osmium fileinfo -e "$pbf" | tee -a "$RUNNER_TEMP/cfo/source-evidence.txt"
           pwd_admin=$(openssl rand -hex 24)
           pwd_reader=$(openssl rand -hex 24)
           echo "::add-mask::$pwd_admin"
@@ -120,6 +128,7 @@ jobs:
           /usr/bin/python3 smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$(cat "$RUNNER_TEMP/cfo/sites.json")" "$RUNNER_TEMP/cfo/evidence"
           cp "$RUNNER_TEMP/cfo/database-evidence.txt" "$RUNNER_TEMP/cfo/evidence/"
           cp "$RUNNER_TEMP/cfo/sites.json" "$RUNNER_TEMP/cfo/evidence/"
+          cp "$RUNNER_TEMP/cfo/source-evidence.txt" "$RUNNER_TEMP/cfo/evidence/"
           printf '%s\n' "$REGIONAL_SOURCE" > "$RUNNER_TEMP/cfo/evidence/source.txt"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -128,6 +137,7 @@ jobs:
           path: |
             ${{ runner.temp }}/cfo/evidence/
             ${{ runner.temp }}/cfo/database-evidence.txt
+            ${{ runner.temp }}/cfo/source-evidence.txt
           if-no-files-found: warn
       - name: Cleanup diagnostic project
         if: always()
