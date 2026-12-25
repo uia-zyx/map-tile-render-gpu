@@ -1,0 +1,127 @@
+name: Data catalog and selected GeoPackage import
+on:
+  push:
+    paths:
+      - 'src/catalog.rs'
+      - 'src/project.rs'
+      - 'src/project_upload.rs'
+      - 'src/gpkg_inspect.py'
+      - 'src/gpkg_convert.py'
+      - 'web/src/components/ConnectionsPanel.tsx'
+      - 'web/src/components/ProjectStructureEditor.tsx'
+      - 'tests/project_gpkg_upload_smoke.py'
+      - 'tests/multi_db_gpkg_smoke.py'
+      - 'tests/data_connections_browser_smoke.mjs'
+      - '.github/workflows/data-catalog-import.yml'
+  pull_request:
+    paths:
+      - 'src/catalog.rs'
+      - 'src/project.rs'
+      - 'src/project_upload.rs'
+      - 'src/gpkg_inspect.py'
+      - 'src/gpkg_convert.py'
+      - 'web/src/components/ConnectionsPanel.tsx'
+      - 'web/src/components/ProjectStructureEditor.tsx'
+      - 'tests/project_gpkg_upload_smoke.py'
+      - 'tests/multi_db_gpkg_smoke.py'
+      - 'tests/data_connections_browser_smoke.mjs'
+      - '.github/workflows/data-catalog-import.yml'
+jobs:
+  data-catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build actual default CPU image with Debian GDAL
+        run: docker build -t map-data-catalog-ci .
+      - name: Actual Debian GeoPackage isolated conversion, malicious inputs, limits, restart
+        run: |
+          docker run --rm --network none -v "$PWD/tests/project_gpkg_upload_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py /usr/local/bin/map-tile-render-gpu
+      - name: Two actual isolated PostGIS databases, unavailable aliases and file data
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/map-data-catalog"
+          mkdir -p "$root/projects"
+          net="map-data-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          a="$net-a"; b="$net-b"; render="$net-render"
+          cleanup() {
+            docker logs "$render" --tail 60 || true
+            docker rm -f "$render" "$a" "$b" >/dev/null 2>&1 || true
+            docker network rm "$net" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker network create "$net" >/dev/null
+          admin_a=$(openssl rand -hex 16); admin_b=$(openssl rand -hex 16)
+          read_a=$(openssl rand -hex 16); read_b=$(openssl rand -hex 16)
+          for v in "$admin_a" "$admin_b" "$read_a" "$read_b"; do echo "::add-mask::$v"; done
+          docker run -d --name "$a" --network "$net" --network-alias alpha -e POSTGRES_PASSWORD="$admin_a" -e POSTGRES_DB=map_a postgis/postgis:16-3.7 >/dev/null
+          docker run -d --name "$b" --network "$net" --network-alias beta -e POSTGRES_PASSWORD="$admin_b" -e POSTGRES_DB=map_b postgis/postgis:16-3.7 >/dev/null
+          for pair in "$a:map_a" "$b:map_b"; do
+            container="${pair%:*}"; db="${pair#*:}"
+            for i in {1..60}; do docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d "$db" >/dev/null 2>&1 && break; sleep 1; done
+            docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d "$db"
+          done
+          docker exec -i "$a" psql -X -v ON_ERROR_STOP=1 -v rp="$read_a" -U postgres -d map_a <<'SQL'
+          CREATE EXTENSION IF NOT EXISTS postgis;
+          CREATE SCHEMA geography;
+          CREATE TABLE geography.features(id text PRIMARY KEY,name text,rank int,geom geometry(Point,3857) NOT NULL);
+          INSERT INTO geography.features VALUES('a','Alpha only',1,ST_Transform(ST_SetSRID(ST_MakePoint(-60,0),4326),3857));
+          CREATE INDEX features_geom ON geography.features USING gist(geom);
+          CREATE ROLE map_reader LOGIN PASSWORD :'rp';
+          ALTER ROLE map_reader SET default_transaction_read_only=on;
+          GRANT USAGE ON SCHEMA geography TO map_reader;
+          GRANT SELECT ON geography.features TO map_reader;
+          DO $$ BEGIN IF has_table_privilege('map_reader','geography.features','INSERT') THEN RAISE EXCEPTION 'reader has write privilege'; END IF; END $$;
+          SQL
+          docker exec -i "$b" psql -X -v ON_ERROR_STOP=1 -v rp="$read_b" -U postgres -d map_b <<'SQL'
+          CREATE EXTENSION IF NOT EXISTS postgis;
+          CREATE SCHEMA geography;
+          CREATE TABLE geography.features(id text PRIMARY KEY,name text,rank int,geom geometry(Point,4326) NOT NULL);
+          INSERT INTO geography.features VALUES('b','Beta only',2,ST_SetSRID(ST_MakePoint(60,0),4326));
+          CREATE INDEX features_geom ON geography.features USING gist(geom);
+          CREATE ROLE map_reader LOGIN PASSWORD :'rp';
+          ALTER ROLE map_reader SET default_transaction_read_only=on;
+          GRANT USAGE ON SCHEMA geography TO map_reader;
+          GRANT SELECT ON geography.features TO map_reader;
+          DO $$ BEGIN IF has_table_privilege('map_reader','geography.features','INSERT') THEN RAISE EXCEPTION 'reader has write privilege'; END IF; END $$;
+          SQL
+          cat >"$root/base.geojson" <<'JSON'
+          {"type":"Point","coordinates":[0,0]}
+          JSON
+          cat >"$root/config.json" <<'JSON'
+          {"renderer":"cpu","layers":[{"id":"base","title":"Fixture reference","kind":"geojson","path":"base.geojson"}],"catalog":{"sources":[
+            {"id":"alpha-db","title":"Database Alpha","dsn_env":"MAP_DATA_DSN_A","tables":[{"id":"points","schema":"geography","table":"features","geometry_column":"geom"},{"id":"broken","schema":"geography","table":"absent","geometry_column":"geom"}]},
+            {"id":"beta-db","title":"Database Beta","dsn_env":"MAP_DATA_DSN_B","tables":[{"id":"points","schema":"geography","table":"features","geometry_column":"geom"}]},
+            {"id":"missing-db","title":"Missing connection","dsn_env":"MAP_DATA_DSN_MISSING","tables":[{"id":"points","schema":"geography","table":"features","geometry_column":"geom"}]},
+            {"id":"offline-db","title":"Offline connection","dsn_env":"MAP_DATA_DSN_OFFLINE","tables":[{"id":"points","schema":"geography","table":"features","geometry_column":"geom"}]}],"trees":[]}}
+          JSON
+          docker run -d --name "$render" --network "$net" --user "$(id -u):$(id -g)" -p 127.0.0.1:18085:8080 \
+            -v "$root:/fixture:ro" -v "$root/projects:/projects" -e HOME=/tmp -e MAP_RENDERER=cpu -e MAP_AI_ENABLE=0 \
+            -e MAP_CONFIG=/fixture/config.json -e MAP_PROJECTS_DIR=/projects \
+            -e MAP_DATA_DSN_A="host=alpha dbname=map_a user=map_reader password=$read_a sslmode=disable" \
+            -e MAP_DATA_DSN_B="host=beta dbname=map_b user=map_reader password=$read_b sslmode=disable" \
+            -e MAP_DATA_DSN_OFFLINE="host=127.0.0.1 port=1 dbname=offline user=map_reader sslmode=disable" map-data-catalog-ci
+          for i in {1..60}; do curl -fsS localhost:18085/healthz >/dev/null && break; sleep 1; done
+          curl -fsS localhost:18085/healthz >/dev/null
+          docker run --rm --network host --user "$(id -u):$(id -g)" -v "$root:/fixture" -v "$PWD/tests/multi_db_gpkg_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py http://127.0.0.1:18085 /fixture
+          # Prove a ready connection cannot be cached as available when its actual DB stops.
+          docker stop "$b" >/dev/null
+          curl --max-time 12 -fsS localhost:18085/api/catalog/connections/beta-db/status | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="unavailable"'
+          curl --max-time 12 -fsS localhost:18085/api/catalog/connections/alpha-db/status | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="partial"'
+          docker start "$b" >/dev/null
+          for i in {1..60}; do docker exec "$b" pg_isready -h 127.0.0.1 -U postgres -d map_b >/dev/null 2>&1 && break; sleep 1; done
+          curl --max-time 12 -fsS localhost:18085/api/catalog/connections/beta-db/status | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="ready"'
+          echo "Actual beta database stop/restart: fresh health unavailable -> ready; alpha unaffected"
+          node tests/data_connections_browser_smoke.mjs http://127.0.0.1:18085 "$root/browser" "$root/multi.gpkg"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: data-catalog-import-evidence
+          path: |
+            ${{ runner.temp }}/map-data-catalog/browser/*.png
+            ${{ runner.temp }}/map-data-catalog/multi-db-gpkg-native.png
+          if-no-files-found: warn
