@@ -114,7 +114,9 @@ jobs:
           RENDER_GROUP_ID=109 docker compose -f examples/osm-postgis/compose.yml -f examples/osm-postgis/compose.gpu.amd-intel.yml config --quiet
           docker compose -f compose.yml -f compose.gpu.wslg-gl.yml config --quiet
           docker compose -f examples/osm-postgis/compose.yml -f examples/osm-postgis/compose.gpu.wslg-gl.yml config --quiet
-      - run: MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build -d
+      - run: |
+          printf '%s\n' 'RUST_LOG=map_tile_render_gpu::project=debug' > .env
+          MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build -d
       - run: |
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
           curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["backend"]=="cpu" and not x["hardware_confirmed"]'
@@ -142,6 +144,7 @@ jobs:
       - name: Actual Debian GeoPackage import
         run: |
           set -euo pipefail
+          trap 'docker compose logs --tail=80 renderer || true' ERR
           docker compose exec -T renderer sh -eu -c '
             d=$(mktemp -d)
             trap "rm -rf $d" EXIT
@@ -149,9 +152,25 @@ jobs:
             ogr2ogr -f GPKG -nln parks -t_srs EPSG:3857 "$d/data.gpkg" "$d/point.geojson"
             cat "$d/data.gpkg"
           ' > "$RUNNER_TEMP/map-ci.gpkg"
-          curl -fsS -X POST -H 'Content-Type: application/json' --data '{"title":"GeoPackage CI","clone_configured":false}' localhost:8080/api/projects/gpkg-ci
-          curl -fsS -X POST -H 'Content-Type: application/octet-stream' --data-binary @"$RUNNER_TEMP/map-ci.gpkg" 'localhost:8080/api/projects/gpkg-ci/assets/inspect?name=ci.gpkg' | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["layers"]==[{"name":"parks","geometry_type":"POINT","source_epsg":3857}]'
-          curl -fsS -X POST -H 'Content-Type: application/octet-stream' --data-binary @"$RUNNER_TEMP/map-ci.gpkg" 'localhost:8080/api/projects/gpkg-ci/assets/import?name=ci.gpkg&layer=parks' > "$RUNNER_TEMP/map-gpkg.json"
+          # Diagnose both stages inside the actual Bookworm image under the
+          # same resource/env limits, with only this synthetic CI fixture.
+          docker compose exec -T renderer sh -eu -c 'cat > /tmp/ci-source.gpkg; chmod 444 /tmp/ci-source.gpkg' < "$RUNNER_TEMP/map-ci.gpkg"
+          docker compose exec -T renderer python3 --version
+          docker compose exec -T renderer ogr2ogr --version
+          docker compose exec -T renderer python3 -I -S -c 'import sqlite3; print("SQLite",sqlite3.sqlite_version); print("GPKG magic",open("/tmp/ci-source.gpkg","rb").read(100)[68:72])'
+          limits=$(printf 'import resource\nresource.setrlimit(resource.RLIMIT_AS, (768*1024*1024, 768*1024*1024))\nresource.setrlimit(resource.RLIMIT_CPU, (15, 15))\n')
+          env_args=(env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp TMPDIR=/tmp CPL_TMPDIR=/tmp GDAL_CONFIG_FILE=/tmp/ci-disabled.conf GDAL_DRIVER_PATH=disable GDAL_CACHEMAX=64 GDAL_NUM_THREADS=1 GDAL_PAM_ENABLED=NO GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR OGR_SQLITE_LOAD_EXTENSIONS= OGR_SQLITE_CACHE=8 OGR2OGR_USE_ARROW_API=NO PROJ_NETWORK=OFF CPL_VSIL_CURL_ALLOWED_EXTENSIONS=.unsupported)
+          echo 'Bookworm embedded SQLite preflight'
+          docker compose exec -T renderer "${env_args[@]}" python3 -I -S -c "$limits"$'\n'"$(cat src/gpkg_inspect.py)" /tmp/ci-source.gpkg
+          echo 'Bookworm restricted GDAL conversion'
+          docker compose exec -T renderer "${env_args[@]}" python3 -I -S -c "$limits"$'\n'"import os,sys; os.execvp('ogr2ogr',['ogr2ogr',*sys.argv[1:]])" -f GeoJSON -if GPKG -oo LIST_ALL_TABLES=NO -s_srs EPSG:3857 -t_srs EPSG:4326 -lco RFC7946=YES -lco WRITE_BBOX=NO -nln data -limit 100001 -nomd -noNativeData /vsistdout/ /tmp/ci-source.gpkg parks
+          docker compose exec -T renderer rm -f /tmp/ci-source.gpkg
+          echo 'Create HTTP project'
+          curl -fsS --fail-with-body -X POST -H 'Content-Type: application/json' --data '{"title":"GeoPackage CI","clone_configured":false}' localhost:8080/api/projects/gpkg-ci
+          echo 'Inspect HTTP GeoPackage'
+          curl -fsS --fail-with-body -X POST -H 'Content-Type: application/octet-stream' --data-binary @"$RUNNER_TEMP/map-ci.gpkg" 'localhost:8080/api/projects/gpkg-ci/assets/inspect?name=ci.gpkg' | tee "$RUNNER_TEMP/map-gpkg-catalog.json" | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["layers"]==[{"name":"parks","geometry_type":"POINT","source_epsg":3857}]'
+          echo 'Import selected HTTP GeoPackage layer'
+          curl -fsS --fail-with-body -X POST -H 'Content-Type: application/octet-stream' --data-binary @"$RUNNER_TEMP/map-ci.gpkg" 'localhost:8080/api/projects/gpkg-ci/assets/import?name=ci.gpkg&layer=parks' > "$RUNNER_TEMP/map-gpkg.json"
           python3 - "$RUNNER_TEMP/map-gpkg.json" <<'PY'
           import json,sys
           p=sys.argv[1]
