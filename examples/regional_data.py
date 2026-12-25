@@ -70,13 +70,38 @@ def checked_bbox(value) -> list[float]:
     if not isinstance(value, list) or len(value) != 4 or any(type(v) not in (int, float) or not math.isfinite(v) for v in value):
         raise ValueError("Invalid or missing geographic extent")
     west, south, east, north = map(float, value)
-    if not (-180 <= west < east <= 180 and -80 <= south < north <= 84):
-        raise ValueError("Region must be a nonempty non-antimeridian extent inside UTM latitude coverage (-80..84)")
-    # A regional example is not a planet importer. Refuse wrapped or very
-    # wide areas before any DEM/network or database work.
-    if east - west > 12 or north - south > 12:
-        raise ValueError("Region exceeds 12° span; split into separate regional projects")
+    if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
+        raise ValueError("Expected a nonempty WGS84 bounding rectangle (west < east, south < north)")
     return [west, south, east, north]
+
+
+def checked_dem_bbox(value) -> list[float]:
+    """Only the selected terrain AOI needs a bounded local UTM projection.
+    A raw vector/PBF extent never goes through this restriction."""
+    west, south, east, north = checked_bbox(value)
+    if not (-80 <= south < north <= 84):
+        raise ValueError("DEM extent outside UTM latitude coverage (-80..84)")
+    if east-west>12 or north-south>12:
+        raise ValueError("DEM extent exceeds 12° span; set REGION_BBOX to a smaller local area")
+    return [west,south,east,north]
+
+
+def plan_terrain(bbox,settings,explicit=False):
+    """No network or GDAL work until the selected terrain plan is bounded.
+    Automatic (not manual/explicit-invalid) constraints leave usable vector
+    data and an explicit recorded no-relief reason, never invented height."""
+    mode=settings["dem_mode"]
+    if mode=="off":return settings,None
+    try:
+        checked_dem_bbox(bbox)
+        if mode=="auto":
+            dem_tiles(bbox,settings["max_tiles"])
+    except ValueError as exc:
+        if mode!="auto" or explicit:raise
+        return {**settings,"dem_mode":"off"},str(exc)
+    if mode=="auto" and not settings["copernicus_license"]:
+        return {**settings,"dem_mode":"off"},"Copernicus licence not accepted; set DEM_ACCEPT_COPERNICUS_LICENSE=1 to enable real automatic relief"
+    return settings,None
 
 
 def union_bbox(a, b):
@@ -191,7 +216,7 @@ def merge_snapshots(old: Path, new: Path, output: Path) -> dict:
 
 
 def dem_tiles(bbox, max_tiles: int) -> list[tuple[int, int, str]]:
-    west, south, east, north = checked_bbox(bbox)
+    west, south, east, north = checked_dem_bbox(bbox)
     result = []
     for lat in range(math.floor(south), math.ceil(north)):
         for lon in range(math.floor(west), math.ceil(east)):
@@ -342,6 +367,7 @@ def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, do
     mode=settings["dem_mode"]
     if mode=="off":
         return {"mode":"off","reason":"explicitly disabled by operator"}
+    checked_dem_bbox(bbox)
     gdal,osr=_gdal()
     work=data/"dem-work";work.mkdir()
     sources=[];paths=[]

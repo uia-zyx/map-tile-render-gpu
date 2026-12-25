@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import osmium
-from regional_data import checked_bbox,dem_tiles,inspect_pbf,merge_snapshots,prepare_dem,sha256,union_bbox
+from regional_data import checked_bbox,checked_dem_bbox,plan_terrain,dem_tiles,inspect_pbf,merge_snapshots,prepare_dem,sha256,union_bbox
 from osmium.osm.mutable import Node
 
 class Data(unittest.TestCase):
@@ -41,10 +41,38 @@ class Data(unittest.TestCase):
         self.assertEqual(meta["bbox_basis"],"osmium actual node extent (header absent)")
         self.assertEqual(dem_tiles([10,48,11,49],1),[(48,10,"Copernicus_DSM_COG_10_N48_00_E010_00_DEM")])
         self.assertEqual(union_bbox([10,48,11,49],[11,48,12,50]),[10,48,12,50])
-        for bad in ([179,-1,-179,1],[-179,-1,179,1],[0,85,1,86],[0,0,13,1]):
-            with self.assertRaises(ValueError):checked_bbox(bad)
+        with self.assertRaises(ValueError):checked_bbox([179,-1,-179,1])
+        for wide in ([-179,-1,179,1],[0,85,1,86],[0,0,13,1]):
+            self.assertEqual(checked_bbox(wide),wide)
+            with self.assertRaises(ValueError):checked_dem_bbox(wide)
         with self.assertRaises(ValueError):dem_tiles([10,48,12,50],3)
         with self.assertRaises(ValueError):inspect_pbf(p,"0"*64)
+    def test_wide_snapshot_and_relief_plan(self):
+        path=self.root/"wide.osm.pbf"
+        with osmium.SimpleWriter(str(path)) as writer:
+            for i,coords in enumerate(((37.59,54.17),(51.6,54.22)),1):
+                writer.add_node(Node(id=i,version=1,location=coords,tags={"place":"town","name":f"Wide test {i}"}))
+        meta=inspect_pbf(path)
+        self.assertAlmostEqual(meta["actual_node_bbox"][2]-meta["actual_node_bbox"][0],14.01)
+        self.assertEqual(meta["counts"]["nodes"],2)
+        opts={"dem_mode":"auto","copernicus_license":True,"max_tiles":16}
+        effective,reason=plan_terrain(meta["region_bbox"],opts)
+        self.assertEqual(effective["dem_mode"],"off")
+        self.assertIn("12°",reason)
+        self.assertEqual(opts["dem_mode"],"auto")
+        self.assertEqual(plan_terrain([37.59,54.17,37.65,54.22],opts,True),(opts,None))
+        with self.assertRaisesRegex(ValueError,"12°"):
+            plan_terrain(meta["region_bbox"],opts,True)
+        with self.assertRaisesRegex(ValueError,"12°"):
+            plan_terrain(meta["region_bbox"],{**opts,"dem_mode":"manual"})
+        self.assertEqual(plan_terrain(meta["region_bbox"],{**opts,"dem_mode":"off"})[1],None)
+        effective,reason=plan_terrain([37.59,54.17,37.65,54.22],{**opts,"copernicus_license":False})
+        self.assertEqual(effective["dem_mode"],"off")
+        self.assertIn("licence",reason)
+        effective,reason=plan_terrain([0,40,5,45],{**opts,"max_tiles":16})
+        self.assertEqual(effective["dem_mode"],"off")
+        self.assertIn("25",reason)
+
     def test_no_fake_dem(self):
         path=self.root/"data";path.mkdir()
         def missing(*_):raise ValueError("unavailable real DEM")

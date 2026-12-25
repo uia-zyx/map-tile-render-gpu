@@ -77,7 +77,8 @@ def configure_generation(g, folder, bbox, terrain):
     draft=json.loads((HERE/"config.json").read_text())
     w,s,e,n=bbox
     span=max(e-w,n-s)
-    draft["view"]={"lon":(w+e)/2,"lat":(s+n)/2,"zoom":max(2,min(19,int(math.floor(math.log2(360/span)))) )}
+    # Web Mercator display remains bounded even for polar/worldwide source extents.
+    draft["view"]={"lon":(w+e)/2,"lat":max(-85.05112878,min(85.05112878,(s+n)/2)),"zoom":max(0,min(19,int(math.floor(math.log2(360/span)))) )}
     for table in draft["catalog"]["sources"][0]["tables"]:table["schema"]="map_region_"+g
     layers=[]
     # Relative paths are rooted at the generated style/config.json.
@@ -97,6 +98,7 @@ def configure_generation(g, folder, bbox, terrain):
     draft["layers"]=layers
     if terrain["mode"]=="auto":draft["attribution"]+="; "+COPERNICUS_NOTICE
     elif terrain["mode"]=="manual":draft["attribution"]+="; "+terrain["sources"][0]["attribution"]
+    elif terrain.get("requested_mode")=="auto":draft["attribution"]+="; Рельеф отключен автоматически (ограничения области или согласия; см. manifest.json и лог импорта)"
     write_json(folder/"style"/"config.json",draft)
     write_json(folder/"dem-registry.json", [{"id":"regional-dem","title":"Рельеф региона","path":"raster/dem.tif","target_epsg":terrain["target_epsg"]}] if terrain["mode"]!="off" else [])
     shutil.copyfile(HERE/"paper-background.geojson",folder/"vector"/"paper-background.geojson")
@@ -184,6 +186,7 @@ def main():
     threads=bounded_int(os.environ.get("OSM_THREADS","4"),"OSM_THREADS",1,64)
     source=inspect_pbf(SOURCE,os.environ.get("OSM_SHA256",""))
     requested_bbox=os.environ.get("REGION_BBOX","").strip()
+    override=None
     if requested_bbox:
         try: override=checked_bbox([float(x) for x in requested_bbox.split(",")])
         except (ValueError,TypeError) as exc:raise ValueError("REGION_BBOX must be west,south,east,north in WGS84") from exc
@@ -209,7 +212,8 @@ def main():
                 known_entry=next((v for v in old["inputs"] if v["sha256"]==source["sha256"]),None)
                 known=known_entry is not None
                 same_extent=known and known_entry["region_bbox"]==source["region_bbox"]
-                if same_extent and settings==old["settings"] and (mode=="append" or len(old["inputs"])==1):
+                if override is not None and known and old.get("bbox")==override:same_extent=True
+                if same_extent and settings==old["settings"] and (mode=="append" or len(old["inputs"])==1) and (override is None or old.get("bbox")==override) and (override is not None or old.get("bbox_basis")!="explicit REGION_BBOX"):
                     publish_pointer(old["generation"])
                     print("SKIP: verified input already present; no rebuild",flush=True);return
             folder.mkdir(mode=0o755)
@@ -226,9 +230,18 @@ def main():
                 if len(inputs)>128:raise ValueError("Too many snapshot inputs; start a new region")
                 bbox=inputs[0]["region_bbox"]
                 for inp in inputs[1:]:bbox=union_bbox(bbox,inp["region_bbox"])
-                print("Planned active extent:",bbox,"DEM mode:",settings["dem_mode"],flush=True)
-                if settings["dem_mode"]=="auto":
-                    cells=dem_tiles(bbox,settings["max_tiles"])
+                source_union=bbox
+                # Explicit AOI selects the displayed/terrain area for the
+                # merged snapshot without clipping a single vector object.
+                if override is not None:bbox=override
+                print("Planned active extent:",bbox,"Full snapshot selected input extent:",source_union,"DEM mode:",settings["dem_mode"],flush=True)
+                effective_settings,dem_fallback=plan_terrain(bbox,settings,explicit=override is not None)
+                if dem_fallback:
+                    print("WARNING: automatic DEM unavailable for selected extent: "+dem_fallback+
+                          ". Importing the complete vector snapshot without relief; no heights fabricated. "
+                          "Set REGION_BBOX or use DEM_MODE=off. Re-run with selected DEM area to enable relief.",flush=True)
+                if effective_settings["dem_mode"]=="auto":
+                    cells=dem_tiles(bbox,effective_settings["max_tiles"])
                     print("Selected DEM cells:",[name for _,_,name in cells],flush=True)
                 for kind in ("style","vector","raster"):(folder/kind).mkdir()
                 staged=folder/"vector"/"source.osm.pbf"
@@ -240,12 +253,15 @@ def main():
                 if mode=="replace" or not old:
                     if snapshot["sha256"]!=source["sha256"]:raise RuntimeError("Input changed during staging")
                 elif sha256(SOURCE)!=source["sha256"]:raise RuntimeError("Input changed during merge")
-                terrain=prepare_dem(bbox,folder/"raster",settings,manual)
+                terrain=prepare_dem(bbox,folder/"raster",effective_settings,manual)
+                if dem_fallback:terrain.update(requested_mode=settings["dem_mode"],reason=dem_fallback)
+                terrain["bbox"]=bbox
                 for vector in (folder/"raster").glob("*.geojson"):
                     vector.rename(folder/"vector"/vector.name)
                 configure_generation(g,folder,bbox,terrain)
                 payload={"source_id":"regional","sha256":snapshot["sha256"],"pbf_bytes":snapshot["pbf_bytes"],
                          "replication_timestamp":snapshot["replication_timestamp"],"timestamp_basis":"PBF replication header",
+                         "actual_node_bbox":snapshot["actual_node_bbox"],"selected_render_bbox":bbox,
                          "import_method":"osm2pgsql 2.1.1 Flex / PostGIS"}
                 write_json(folder/"source.json",payload)
                 (folder/"source.sha256").write_text(snapshot["sha256"]+"\n")
@@ -265,7 +281,7 @@ def main():
                 cur.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO region_reader; GRANT SELECT ON ALL TABLES IN SCHEMA {} TO region_reader").format(sql.Identifier(schemas(g)[3]),sql.Identifier(schemas(g)[3])))
                 cur.execute(sql.SQL("SELECT (SELECT count(*) FROM {}.points)+(SELECT count(*) FROM {}.lines)+(SELECT count(*) FROM {}.areas)").format(*([sql.Identifier(schemas(g)[3])]*3)))
                 if not cur.fetchone()[0]:raise RuntimeError("No renderable geometry after import")
-                state={"generation":g,"inputs":inputs,"snapshot":snapshot,"bbox":bbox,"settings":settings,"terrain":terrain,"merge":merge_stats,"inventory":inventory(cur,g)}
+                state={"generation":g,"inputs":inputs,"snapshot":snapshot,"bbox":bbox,"selected_input_union_bbox":source_union,"bbox_basis":"explicit REGION_BBOX" if override is not None else "union of input selected extents","settings":settings,"terrain":terrain,"merge":merge_stats,"inventory":inventory(cur,g)}
                 write_json(folder/"manifest.json",state);flex.unlink()
                 cur.execute("INSERT INTO region_control.active VALUES (true,%s,%s) ON CONFLICT(singleton) DO UPDATE SET magic=EXCLUDED.magic,manifest=EXCLUDED.manifest",(MAGIC,Json(state)))
                 cur.execute("DELETE FROM region_control.staged WHERE generation=%s",(g,))
