@@ -1,5 +1,6 @@
 """Public HTTP proof for the real regional Compose service; no mocked database."""
 import json
+import math
 from pathlib import Path
 import sys
 import urllib.request
@@ -26,13 +27,13 @@ def active(project_id):
     assert response["id"] == project_id and response["applied"] is True, response
     return response["active"]
 
-def layer(nodes):
+def layer(nodes, layer_id=None):
     for node in nodes:
         if node.get("children"):
-            found = layer(node["children"])
+            found = layer(node["children"], layer_id)
             if found:
                 return found
-        elif "opacity" in node:
+        elif "opacity" in node and (layer_id is None or node["id"] == layer_id):
             return node
 
 projects = request("/api/projects")
@@ -61,7 +62,12 @@ if mode == "edit":
     first["opacity"] = 0.63
     request("/api/projects/" + project_id, draft)
     actual = active(project_id)
-    assert actual["title"] == draft["title"] and layer(actual["nodes"])["opacity"] == 0.63
+    assert actual["title"] == draft["title"], (actual["title"], draft["title"])
+    stored_layer = layer(actual["nodes"], first["id"])
+    assert stored_layer is not None, first["id"]
+    # Rust stores opacity as f32; JSON serialization can expose the binary32
+    # representation. The expected user edit is 0.63, not a decimal bitstring.
+    assert math.isclose(stored_layer["opacity"], 0.63, abs_tol=1e-6, rel_tol=0), stored_layer
     drafts[project_id] = actual
     for other in ids - {project_id}:
         assert active(other) == drafts[other], other
