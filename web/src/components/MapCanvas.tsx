@@ -23,15 +23,19 @@ import type {Bounds,HomeView,Layer,Renderer} from '../types';
 import {clampBounds,HALF,tileUrl,layerAtZoom,tileScaleDenominator} from '../domain';
 import {compositeBody,compositeTileUrl,type SharedComposite} from '../sharedComposite';
 import type {TerrainPreview,ContourPreview} from '../terrainPreviewDomain';
-type TileStats={loading:number;loaded:number;errors:number;lastError?:string};
+import {vectorPreviewPlan,vectorZoomWindow} from '../vectorPreviewDomain';
+import {createMvtPreviewLayer} from '../mvtPreviewLayer';
+type TileStats={loading:number;loaded:number;mvtLoaded:number;errors:number;lastError?:string};
 export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void;fitTerrain:(extent:Bounds)=>void};
-type Props={single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
+type Props={vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
  const reliefLayer=useRef<ImageLayer<ImageStatic>|null>(null);
  const sources=useRef(new Map<string,{layer:TileLayer<XYZ>;url:string;epoch:number;refresh:()=>void;off:()=>void}>());
- const counters=useRef<TileStats>({loading:0,loaded:0,errors:0}),raf=useRef(0),[stats,setStats]=useState(counters.current),[zoom,setZoom]=useState(props.home.zoom),[coords,setCoords]=useState([props.home.lon,props.home.lat]);
+ const vectorSources=useRef(new Map<string,ReturnType<typeof createMvtPreviewLayer>&{identity:string}>());
+ const counters=useRef<TileStats>({loading:0,loaded:0,mvtLoaded:0,errors:0}),raf=useRef(0),[stats,setStats]=useState(counters.current),[zoom,setZoom]=useState(props.home.zoom),[coords,setCoords]=useState([props.home.lon,props.home.lat]);
  const callbacks=useRef(props);callbacks.current=props;
+ const vectorPlan=props.vector?vectorPreviewPlan(props.layers,props.vectorEnabled===true,zoom):null;
  const publish=()=>{if(!raf.current)raf.current=requestAnimationFrame(()=>{raf.current=0;setStats({...counters.current});});};
  useEffect(()=>{
   if(!host.current)return;
@@ -45,24 +49,24 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
   const pointerKey=m.on('pointermove',ev=>{setCoords(toLonLat(ev.coordinate));});
   const motionKey=m.on('moveend',()=>{const z=Math.round(view.getZoom()??2);setZoom(z);callbacks.current.onZoom(z);setCoords(toLonLat(view.getCenter()??[0,0]));});
   const resize=new ResizeObserver(()=>m.updateSize());resize.observe(host.current);
-  return()=>{resize.disconnect();unByKey([extentKey,pointerKey,motionKey]);for(const l of sources.current.values())l.off();sources.current.clear();m.setTarget(undefined);m.dispose();map.current=null;cancelAnimationFrame(raf.current);};
+  return()=>{resize.disconnect();unByKey([extentKey,pointerKey,motionKey]);for(const l of sources.current.values()){m.removeLayer(l.layer);l.off();}sources.current.clear();for(const l of vectorSources.current.values()){m.removeLayer(l.layer);l.off();}vectorSources.current.clear();m.setTarget(undefined);m.dispose();map.current=null;cancelAnimationFrame(raf.current);};
  },[]);
  useEffect(()=>{
   const m=map.current;if(!m)return;
   const configured:({id:string;url:string;visible:boolean;opacity:number;min_zoom:number;max_zoom:number;body?:string})[]=props.single
    ?(props.shared?[{id:'@shared',url:compositeTileUrl(props.shared,props.renderer,props.prefix),body:compositeBody(props.shared,props.renderer),visible:true,opacity:1,min_zoom:0,max_zoom:22}]:[])
-   :props.layers.map(l=>({...l,url:tileUrl(l,props.renderer,false,props.prefix)}));
+   :(vectorPlan?(vectorPlan.reason?[]:vectorPlan.rasters):props.layers).map(l=>({...l,url:tileUrl(l,props.renderer,false,props.prefix)}));
   const desired=new Set(configured.map(l=>l.id));
-  for(const [id,value] of sources.current){if(!desired.has(id)){value.off();m.removeLayer(value.layer);sources.current.delete(id);}}
+  for(const [id,value] of sources.current){if(!desired.has(id)){m.removeLayer(value.layer);value.off();sources.current.delete(id);}}
   configured.forEach((l,index)=>{
-   const url=l.url, identity=url+'\n'+(l.body??'');
+   const url=l.url, exact=props.vector?vectorZoomWindow(zoom):null, identity=url+'\n'+(l.body??'')+(exact?'\nvector-png:'+exact.z+':'+props.refreshEpoch:'');
    let entry=sources.current.get(l.id);
    if(!entry||entry.url!==identity){
-    if(entry){entry.off();m.removeLayer(entry.layer);}
+    if(entry){m.removeLayer(entry.layer);entry.off();}
     if(l.id==='@shared'){counters.current.lastError=undefined;counters.current.errors=0;publish();}
     const pending=new Map<object,AbortController>(),urls=new Set<string>(),inFlight=new Set<object>();
     const lanes:Promise<void>[]=[Promise.resolve(),Promise.resolve()];let nextLane=0;
-    const source=new XYZ({url,minZoom:l.min_zoom,maxZoom:l.max_zoom,wrapX:false,transition:120,crossOrigin:'anonymous',tileSize:256,tileLoadFunction:(tile,src)=>{
+    const source=new XYZ({url,minZoom:exact?.z??l.min_zoom,maxZoom:exact?.z??l.max_zoom,wrapX:false,transition:exact?0:120,crossOrigin:'anonymous',tileSize:256,tileLoadFunction:(tile,src)=>{
       pending.get(tile)?.abort();const ctrl=new AbortController();pending.set(tile,ctrl);
       const run=async()=>{
        try{
@@ -95,22 +99,45 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
       for(const item of retired){const tile=item as ImageTile;if(tile.getState()===TileState.LOADING)tile.dispose();}
       for(const obj of urls)URL.revokeObjectURL(obj);urls.clear();publish();
     };
-    const tile=new TileLayer({source,visible:l.visible,opacity:l.opacity,minZoom:l.min_zoom-.01,maxZoom:l.max_zoom+.01,preload:0,cacheSize:128});
-    entry={layer:tile,url:identity,epoch:props.refreshEpoch,refresh:()=>{cancel();source.refresh();},off:()=>{unByKey(keys);cancel();}};sources.current.set(l.id,entry);m.addLayer(tile);
+    const tile=new TileLayer({source,visible:l.visible,opacity:l.opacity,minZoom:exact?.minZoom??l.min_zoom-.01,maxZoom:exact?.maxZoom??l.max_zoom+.01,preload:0,cacheSize:exact?32:128});
+    entry={layer:tile,url:identity,epoch:props.refreshEpoch,refresh:()=>{cancel();source.refresh();},off:()=>{unByKey(keys);cancel();tile.dispose();source.dispose();}};sources.current.set(l.id,entry);m.addLayer(tile);
    }
-   entry.layer.setVisible(l.visible&&(l.id==="@shared"||layerAtZoom(l,zoom)));entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(index);
+   entry.layer.setVisible(l.visible&&(l.id==="@shared"||layerAtZoom(l,zoom)));entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(vectorPlan?props.layers.findIndex(x=>x.id===l.id):index);
   });
- },[props.layers,props.renderer,props.prefix,props.shared,props.single,zoom]);
+ },[props.layers,props.renderer,props.prefix,props.shared,props.single,props.vector,props.vectorEnabled,props.refreshEpoch,zoom]);
  useEffect(()=>{
-  const m=map.current,preview=props.terrainPreview;if(!m||!preview)return;
+  const m=map.current;if(!m)return;
+  // Every vector mode generation gets a fresh exact-zoom source. No interim
+  // parent/child tiles and no fallback to PNG on a failed vector request.
+  const selected=vectorPlan&&!vectorPlan.reason?vectorPlan.vectors:[];
+  const desired=new Set(selected.map(l=>l.id));
+  for(const [id,entry] of vectorSources.current)if(!desired.has(id)){m.removeLayer(entry.layer);entry.off();vectorSources.current.delete(id);}
+  selected.forEach(l=>{
+   const identity=JSON.stringify([props.prefix,zoom,props.refreshEpoch,l.style]);
+   let entry=vectorSources.current.get(l.id);
+   if(!entry||entry.identity!==identity){
+    if(entry){m.removeLayer(entry.layer);entry.off();}
+    const created=createMvtPreviewLayer(l,zoom,props.prefix??'',{
+     start:()=>{counters.current.loading++;publish();},
+     settle:error=>{counters.current.loading=Math.max(0,counters.current.loading-1);if(error){counters.current.errors++;counters.current.lastError=error;}else counters.current.mvtLoaded++;publish();},
+     retire:n=>{counters.current.loading=Math.max(0,counters.current.loading-n);publish();},
+    });
+    entry={...created,identity};vectorSources.current.set(l.id,entry);m.addLayer(entry.layer);
+   }
+   entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(props.layers.findIndex(x=>x.id===l.id));
+  });
+ },[props.layers,props.prefix,props.vector,props.vectorEnabled,props.refreshEpoch,zoom]);
+ useEffect(()=>{counters.current.loaded=0;counters.current.mvtLoaded=0;counters.current.errors=0;counters.current.lastError=undefined;publish();},[props.single,props.vector,props.refreshEpoch,props.vector?zoom:undefined]);
+ useEffect(()=>{
+  const m=map.current,preview=props.terrainPreview;if(!m||!preview||vectorPlan?.reason)return;
   const url=URL.createObjectURL(preview.blob);
   const source=new ImageStatic({url,imageExtent:preview.extent,projection:'EPSG:3857'});
   const layer=new ImageLayer({source,zIndex:9000,opacity:callbacks.current.terrainOpacity??.85});
   reliefLayer.current=layer;m.addLayer(layer);
   return()=>{m.removeLayer(layer);layer.dispose();source.dispose();URL.revokeObjectURL(url);if(reliefLayer.current===layer)reliefLayer.current=null;};
- },[props.terrainPreview]);
+ },[props.terrainPreview,vectorPlan?.reason]);
  useEffect(()=>{
-  const m=map.current,contours=props.contours;if(!m||!contours)return;
+  const m=map.current,contours=props.contours;if(!m||!contours||vectorPlan?.reason)return;
   const source=new VectorSource({features:new GeoJSON().readFeatures(contours.geojson,{dataProjection:'EPSG:4326',featureProjection:'EPSG:3857'})});
   const thin=new OlStyle({stroke:new Stroke({color:'rgba(133,86,52,.7)',width:1})});
   const major=new Map<string,OlStyle>();
@@ -121,7 +148,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
    return major.get(elevation)!;
   }});
   m.addLayer(layer);return()=>{m.removeLayer(layer);layer.dispose();source.dispose();};
- },[props.contours]);
+ },[props.contours,vectorPlan?.reason]);
  useEffect(()=>{reliefLayer.current?.setOpacity(props.terrainOpacity??.85);},[props.terrainOpacity]);
  useEffect(()=>{for(const entry of sources.current.values())if(entry.epoch!==props.refreshEpoch){entry.epoch=props.refreshEpoch;entry.refresh();}},[props.refreshEpoch]);
  useEffect(()=>{const v=map.current?.getView();if(!v)return;v.setCenter(fromLonLat([props.home.lon,props.home.lat]));v.setZoom(props.home.zoom);},[props.home]);
@@ -133,15 +160,17 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const noLayers=!props.contours&&!(props.terrainPreview&&(props.terrainOpacity??.85)>0)&&!props.layers.some(l=>l.visible&&l.opacity>0&&layerAtZoom(l,zoom));
  return <section className={'map-panel'+(props.paper?' paper':'')} aria-label="Интерактивная карта">
   <div id="map" ref={host} className={'map-canvas'+(props.selecting?' selecting':'')} tabIndex={0} aria-label="Карта EPSG:3857"/>
-  <div className="map-top"><div className="map-chip"><span className="status-dot"/><strong id="zoomLabel">z{zoom}</strong><span title="Номинальный масштаб XYZ, пиксель 0,28 мм">1:{Math.round(tileScaleDenominator(zoom)).toLocaleString("ru-RU")}</span><span>EPSG:3857</span></div><div className="map-chip tile-chip" id="tileStatus" role="status">{stats.loading?'Загрузка · '+stats.loading:'PNG · '+stats.loaded+' получено'}{stats.errors>0&&<span className="danger-text"> · ошибок {stats.errors}</span>}</div>{props.contours&&<div className="map-chip">Горизонтали · {props.contours.interval} м</div>}{props.terrainPreview&&<div className="map-chip" aria-label="Наложение рельефа"><Mountain size={14}/> Отмывка рельефа</div>}</div>
+  <div className="map-top"><div className="map-chip"><span className="status-dot"/><strong id="zoomLabel">z{zoom}</strong><span title="Номинальный масштаб XYZ, пиксель 0,28 мм">1:{Math.round(tileScaleDenominator(zoom)).toLocaleString("ru-RU")}</span><span>EPSG:3857</span></div><div className="map-chip tile-chip" id="tileStatus" role="status">{stats.loading?'Загрузка · '+stats.loading:props.vector?'MVT · '+stats.mvtLoaded+' · PNG · '+stats.loaded:'PNG · '+stats.loaded+' получено'}{stats.errors>0&&<span className="danger-text"> · ошибок {stats.errors}</span>}</div>{props.contours&&<div className="map-chip">Горизонтали · {props.contours.interval} м</div>}{props.terrainPreview&&<div className="map-chip" aria-label="Наложение рельефа"><Mountain size={14}/> Отмывка рельефа</div>}</div>
   <div className="map-controls">
    <div className="tool-stack"><button title="Приблизить" aria-label="Приблизить" onClick={()=>shiftZoom(1)}><Plus/></button><button title="Отдалить" aria-label="Отдалить" onClick={()=>shiftZoom(-1)}><Minus/></button></div>
    <div className="tool-stack"><button title="Исходный вид" aria-label="Исходный вид" onClick={home}><Home/></button><button title="Выбрать прямоугольник" id="regionTool" aria-label="Выбрать область" aria-pressed={props.selecting} onClick={()=>props.onSelecting(!props.selecting)}><SquareDashed/></button></div>
   </div>
   {props.selecting&&<div className="map-instruction"><LocateFixed size={16}/> Протяните прямоугольник на карте <button onClick={()=>props.onSelecting(false)}>Отмена</button></div>}
+  {props.vector&&stats.lastError&&!vectorPlan?.reason&&<div className="map-tile-error" role="alert">MVT: {stats.lastError}. Замена вектора на PNG не выполнялась.</div>}
+  {props.vector&&vectorPlan?.reason&&!props.selecting&&<div className="map-empty" role="alert"><Layers3 size={27}/><strong>Векторный режим недоступен</strong><span>{vectorPlan.reason}</span></div>}
   {props.single&&props.shared&&stats.lastError&&<div className="map-tile-error" role="alert">Единый тайл: {stats.lastError}. Раздельные запросы не выполняются.</div>}
   {props.single&&props.singleReason&&!noLayers&&!props.selecting&&<div className="map-empty" role="alert"><Layers3 size={27}/><strong>Единая карта недоступна</strong><span>{props.singleReason} Раздельные запросы не выполняются.</span></div>}
-  {noLayers&&!props.selecting&&<div className="map-empty"><Layers3 size={27}/><strong>{props.loading?'Загрузка каталога':props.error?'Каталог недоступен':'На этом масштабе нет видимых слоёв'}</strong><span>{props.error||'Включите слои или измените масштаб.'}</span></div>}
+  {noLayers&&!props.selecting&&!vectorPlan?.reason&&<div className="map-empty"><Layers3 size={27}/><strong>{props.loading?'Загрузка каталога':props.error?'Каталог недоступен':'На этом масштабе нет видимых слоёв'}</strong><span>{props.error||'Включите слои или измените масштаб.'}</span></div>}
   {props.attribution&&<div className="map-attribution" aria-label="Источники карты">{props.attribution.includes('OpenStreetMap')&&props.attribution.includes('Copernicus')?<details><summary>© OpenStreetMap contributors · Copernicus DEM</summary><div>{props.attribution}</div></details>:props.attribution}</div>}
   <div className="map-coords" id="coords">{Math.abs(coords[1]).toFixed(5)}° {coords[1]<0?'ю.ш.':'с.ш.'} · {Math.abs(coords[0]).toFixed(5)}° {coords[0]<0?'з.д.':'в.д.'}</div>
  </section>;

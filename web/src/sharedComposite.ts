@@ -1,6 +1,7 @@
 import {normalizeBlendMode} from "./blendDomain";
 import type {BlendMode,Layer,Renderer,Style} from './types';
 import {hex,tileUrl,layerAtZoom} from './domain';
+import {mvtLayerEligible,mvtTileUrl} from './vectorPreviewDomain';
 export type PreviewLayer={id:string;opacity?:number;blend_mode?:BlendMode;style?:Style};
 export type SharedComposite={layers:string[];priorities:number[];buffer:number;preview?:PreviewLayer[]};
 export const MAX_SHARED_LAYERS=32,LEGACY_SHARED_LAYERS=8,MAX_COMPOSITE_LAYERS=128;
@@ -56,19 +57,19 @@ export function rasterMapStyle(layers:Layer[],renderer:Renderer,prefix:string,or
 /**
  * External MapLibre GL style: true geometry-only vector sources for server
  * eligible basic layers, unchanged raster XYZ for advanced or raster/DEM
- * layers. The in-app OpenLayers preview remains explicitly layered PNG.
+ * layers. The in-app OpenLayers MVT mode uses the same saved profile.
  */
 export function vectorMapStyle(layers:Layer[],renderer:Renderer,prefix:string,origin=location.origin,attribution?:string){
  const active=exportedLayers(layers),sources:Record<string,unknown>={},styleLayers:Record<string,unknown>[]=[],fallback:string[]=[];
  for(const {l,z} of active){
   const style=l.style;
-  if(!l.mvtEligible||!style||l.override||normalizeBlendMode(l.blend_mode)!=='normal'||normalizeBlendMode(l.serverBlendMode)!=='normal'||['raster','hillshade'].includes(l.kind)){
+  if(!mvtLayerEligible(l)||!style){
    sources[l.id]={type:'raster',tiles:[origin+tileUrl(l,renderer,false,prefix)],tileSize:256,...z,scheme:'xyz',...(attribution?{attribution}:{})};
    styleLayers.push({id:l.id,type:'raster',source:l.id,minzoom:z.minzoom,maxzoom:z.maxzoom+1,paint:{'raster-opacity':l.opacity}});
    if(!['raster','hillshade'].includes(l.kind))fallback.push(l.id);
    continue;
   }
-  sources[l.id]={type:'vector',tiles:[origin+prefix+'/mvt/'+encodeURIComponent(l.id)+'/{z}/{x}/{y}.pbf'],...z,scheme:'xyz',...(attribution?{attribution}:{})};
+  sources[l.id]={type:'vector',tiles:[origin+mvtTileUrl(l.id,prefix)],...z,scheme:'xyz',...(attribution?{attribution}:{})};
   const common={source:l.id,'source-layer':'data',minzoom:z.minzoom,maxzoom:z.maxzoom+1};
   if(style.fill[3]>0)styleLayers.push({...common,id:l.id+':fill',type:'fill',filter:['==',['geometry-type'],'Polygon'],paint:{'fill-color':hex(style.fill),'fill-opacity':style.fill[3]*l.opacity}});
   if(style.width>0&&style.stroke[3]>0)styleLayers.push({...common,id:l.id+':line',type:'line',filter:['any',['==',['geometry-type'],'Polygon'],['==',['geometry-type'],'LineString']],layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':hex(style.stroke),'line-width':style.width,'line-opacity':style.stroke[3]*l.opacity}});
