@@ -232,7 +232,8 @@ pub(crate) mod provider {
     };
     use tokio::sync::Semaphore;
 
-    const RESPONSE_BYTES: usize = 64 * 1024;
+    pub(crate) const RESPONSE_BYTES: usize = 1024 * 1024;
+    pub(crate) const MAX_COMPLETION_TOKENS: u32 = 131_072;
     pub(crate) fn basic_style_schema() -> Value {
         let color = json!({"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"}});
         json!({"type":"object","additionalProperties":false,
@@ -251,6 +252,8 @@ pub(crate) mod provider {
         Unavailable,
         InvalidOutput,
         Refusal,
+        ResponseTooLarge,
+        CompletionTruncated,
     }
     impl ProviderError {
         pub fn api(self) -> ApiError {
@@ -270,6 +273,8 @@ pub(crate) mod provider {
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "AI style provider declined the request",
                 ),
+                Self::ResponseTooLarge => (StatusCode::BAD_GATEWAY, "AI provider response exceeded the 1 MiB safety limit"),
+                Self::CompletionTruncated => (StatusCode::BAD_GATEWAY, "AI provider completion was truncated; adjust model or completion budget"),
             };
             error(status, msg)
         }
@@ -286,6 +291,23 @@ pub(crate) mod provider {
             Err(())
         }
     }
+    fn completion_tokens(raw: Option<&str>) -> Result<u32, ()> {
+        match raw.map(str::trim) {
+            None | Some("" | "auto" | "0") => Ok(0),
+            Some(v) => v.parse::<u32>().ok()
+                .filter(|n| (1..=MAX_COMPLETION_TOKENS).contains(n)).ok_or(()),
+        }
+    }
+
+    fn reasoning_effort(raw: Option<&str>) -> Result<Option<&'static str>, ()> {
+        match raw.map(str::trim) {
+            None | Some("" | "auto") => Ok(None),
+            Some("low") => Ok(Some("low")),
+            Some("medium") => Ok(Some("medium")),
+            Some("high") => Ok(Some("high")),
+            _ => Err(()),
+        }
+    }
     #[derive(Clone, Copy)]
     pub(crate) enum Format {
         Schema,
@@ -299,6 +321,7 @@ pub(crate) mod provider {
         model: String,
         timeout: Duration,
         max_tokens: u32,
+        reasoning_effort: Option<&'static str>,
         legacy_tokens: bool,
         format: Format,
         permits: Semaphore,
@@ -310,8 +333,18 @@ pub(crate) mod provider {
             let base = env::var("MAP_AI_BASE_URL").map_err(|_| ())?;
             let model = env::var("MAP_AI_MODEL").map_err(|_| ())?;
             let key = env::var("MAP_AI_API_KEY").map_err(|_| ())?;
-            let timeout = Duration::from_secs(env_num("MAP_AI_TIMEOUT_SECS", 20, 5, 60)? as u64);
-            let tokens = env_num("MAP_AI_MAX_COMPLETION_TOKENS", 768, 128, 2048)?;
+            let timeout = Duration::from_secs(env_num("MAP_AI_TIMEOUT_SECS", 60, 5, 180)? as u64);
+            let tokens_raw = match env::var("MAP_AI_MAX_COMPLETION_TOKENS") {
+                Ok(v) => Some(v),
+                Err(env::VarError::NotPresent) => None,
+                Err(_) => return Err(()),
+            };
+            let tokens = completion_tokens(tokens_raw.as_deref())?;
+            let reasoning = match env::var("MAP_AI_REASONING_EFFORT") {
+                Ok(v) => Some(v),
+                Err(env::VarError::NotPresent) => None,
+                Err(_) => return Err(()),
+            };
             let rate = env_num("MAP_AI_REQUESTS_PER_MINUTE", 6, 1, 30)? as usize;
             let legacy_tokens = match env::var("MAP_AI_TOKEN_FIELD").as_deref() {
                 Ok("max_tokens") => true,
@@ -336,7 +369,7 @@ pub(crate) mod provider {
                 legacy_tokens,
                 format,
                 rate,
-            )
+            )?.with_reasoning(reasoning.as_deref())
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -356,6 +389,7 @@ pub(crate) mod provider {
                 || model.len() > 160
                 || key.trim().is_empty()
                 || key.len() > 4_096
+                || max_tokens > MAX_COMPLETION_TOKENS
             {
                 return Err(());
             }
@@ -392,6 +426,7 @@ pub(crate) mod provider {
                 model,
                 timeout,
                 max_tokens,
+                reasoning_effort: None,
                 legacy_tokens,
                 format,
                 permits: Semaphore::new(1),
@@ -400,6 +435,10 @@ pub(crate) mod provider {
             })
         }
 
+        pub(crate) fn with_reasoning(mut self, raw: Option<&str>) -> Result<Self, ()> {
+            self.reasoning_effort = reasoning_effort(raw)?;
+            Ok(self)
+        }
         pub(crate) fn info(&self) -> Value {
             let router = match self.endpoint.host_str() {
                 Some("api.openai.com") => "openai",
@@ -407,7 +446,7 @@ pub(crate) mod provider {
                 _ => "server_configured",
             };
             json!({"router":router,"model":self.model,"timeout_seconds":self.timeout.as_secs(),
-                "max_tokens":self.max_tokens,"format":match self.format{Format::Schema=>"json_schema",Format::Object=>"json_object"},
+                "max_tokens":if self.max_tokens==0 { None } else { Some(self.max_tokens) },"completion_mode":if self.max_tokens==0 {"auto"} else {"bounded"},"reasoning_effort":self.reasoning_effort,"response_bytes":RESPONSE_BYTES,"format":match self.format{Format::Schema=>"json_schema",Format::Object=>"json_object"},
                 "rate_limit":self.rate_limit,"token_field":if self.legacy_tokens{"max_tokens"}else{"max_completion_tokens"}})
         }
         fn request(&self, description: &str, kind: &str, current: &Style) -> Value {
@@ -434,13 +473,20 @@ pub(crate) mod provider {
                 "stream":false,
                 "store":false
             });
-            req[if self.legacy_tokens {
-                "max_tokens"
-            } else {
-                "max_completion_tokens"
-            }] = json!(self.max_tokens);
+            // Automatic completion mode delegates output length to the
+            // configured model/provider, without inserting a hidden 768 cap.
+            if self.max_tokens != 0 {
+                req[if self.legacy_tokens { "max_tokens" } else { "max_completion_tokens" }] = json!(self.max_tokens);
+            }
             if self.endpoint.host_str() == Some("openrouter.ai") {
                 req["provider"] = json!({"require_parameters":true,"data_collection":"deny","allow_fallbacks":false});
+                if let Some(effort) = self.reasoning_effort {
+                    req["reasoning"] = json!({"effort":effort});
+                }
+            } else if let Some(effort) = self.reasoning_effort {
+                // Explicit operator opt-in for OpenAI-compatible endpoints.
+                // Unsupported models fail normally; no hidden retry/fallback.
+                req["reasoning_effort"] = json!(effort);
             }
             req
         }
@@ -552,7 +598,7 @@ pub(crate) mod provider {
                     .content_length()
                     .is_some_and(|n| n > RESPONSE_BYTES as u64)
                 {
-                    return Err(ProviderError::InvalidOutput);
+                    return Err(ProviderError::ResponseTooLarge);
                 }
                 let mut bytes = Vec::new();
                 while let Some(chunk) = response.chunk().await.map_err(|e| {
@@ -563,7 +609,7 @@ pub(crate) mod provider {
                     }
                 })? {
                     if chunk.len() > RESPONSE_BYTES - bytes.len() {
-                        return Err(ProviderError::InvalidOutput);
+                        return Err(ProviderError::ResponseTooLarge);
                     }
                     bytes.extend_from_slice(&chunk);
                 }
@@ -590,6 +636,9 @@ pub(crate) mod provider {
             .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
         {
             return Err(ProviderError::Refusal);
+        }
+        if choices[0].get("finish_reason").and_then(Value::as_str) == Some("length") {
+            return Err(ProviderError::CompletionTruncated);
         }
         if choices[0].get("finish_reason").and_then(Value::as_str) != Some("stop")
             || message.get("role").and_then(Value::as_str) != Some("assistant")
@@ -694,6 +743,38 @@ pub(crate) mod provider {
             .unwrap();
             (provider, state, task)
         }
+        #[test]
+        fn automatic_completion_and_explicit_provider_reasoning() {
+            assert_eq!(completion_tokens(None), Ok(0));
+            assert_eq!(completion_tokens(Some("auto")), Ok(0));
+            assert_eq!(completion_tokens(Some("")), Ok(0));
+            assert_eq!(completion_tokens(Some("16384")), Ok(16384));
+            assert!(completion_tokens(Some("131073")).is_err());
+            assert!(completion_tokens(Some("-1")).is_err());
+            let make = |base: &str, tokens, legacy| Provider::new(
+                base, "test-model".into(), KEY, false,
+                Duration::from_secs(2), tokens, legacy, Format::Schema, 1
+            ).unwrap();
+            let openai = make("https://api.openai.com/v1", 0, false);
+            let req = openai.structured_request("test", "Return JSON", json!({}), json!({"type":"object"}));
+            assert!(req.get("max_completion_tokens").is_none());
+            assert!(req.get("max_tokens").is_none());
+            assert!(req.get("reasoning_effort").is_none());
+            assert_eq!(openai.info()["completion_mode"], "auto");
+            assert!(openai.info()["max_tokens"].is_null());
+            let openai = openai.with_reasoning(Some("high")).unwrap();
+            let req = openai.structured_request("test", "Return JSON", json!({}), json!({"type":"object"}));
+            assert_eq!(req["reasoning_effort"], "high");
+            assert!(req.get("max_completion_tokens").is_none());
+            let router = make("https://openrouter.ai/api/v1", 32768, true).with_reasoning(Some("medium")).unwrap();
+            let req = router.structured_request("test", "Return JSON", json!({}), json!({"type":"object"}));
+            assert_eq!(req["max_tokens"], 32768);
+            assert_eq!(req["reasoning"]["effort"], "medium");
+            assert!(req.get("reasoning_effort").is_none());
+            assert_eq!(req["provider"]["data_collection"], "deny");
+            assert!(make("https://api.openai.com/v1", 0, false).with_reasoning(Some("unsupported")).is_err());
+        }
+
         #[tokio::test]
         async fn mocked_provider_request_and_rate_limit() {
             let (provider, state, server) =
@@ -914,7 +995,7 @@ pub(crate) mod provider {
                     StatusCode::OK,
                     "x".repeat(RESPONSE_BYTES + 1),
                     false,
-                    ProviderError::InvalidOutput,
+                    ProviderError::ResponseTooLarge,
                 ),
             ] {
                 let (provider, state, server) = fixture(status, body, redirect).await;
@@ -970,7 +1051,7 @@ pub(crate) mod provider {
             incomplete["choices"][0]["finish_reason"] = json!("length");
             assert!(matches!(
                 parse_output(incomplete.to_string().as_bytes()),
-                Err(ProviderError::InvalidOutput)
+                Err(ProviderError::CompletionTruncated)
             ));
             let mut tools = reply(valid());
             tools["choices"][0]["message"]["tool_calls"] = json!([{"id":"fixture"}]);

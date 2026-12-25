@@ -627,6 +627,10 @@ struct Item {
     polygon_anchor: Option<[f64; 2]>,
 }
 // Exact keys win; nested JSONB thematic fields can be used without flattening.
+fn agent_column_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 63
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c==b'_')
+}
 fn feature_property<'a>(
     props: &'a geojson::JsonObject,
     field: &str,
@@ -702,6 +706,31 @@ const MAX_VERTICES: usize = 4_000_000;
 #[cfg(test)]
 mod mvt_geometry_tests {
     use super::*;
+    #[test]
+    fn agent_local_vector_schema_and_scalar_sample_never_return_raw_geometries() {
+        let scene=Scene::new(serde_json::from_value::<GeoJson>(serde_json::json!({
+            "type":"FeatureCollection","features":[
+                {"type":"Feature","id":"private-id","properties":{"category":"road","secret":"never-send-me","nested":{"x":"private-nested"},"long":"x".repeat(300)},"geometry":{"type":"MultiPoint","coordinates":[[10,10],[11,11]]}},
+                {"type":"Feature","properties":{"category":"park","secret":"never-send-me"},"geometry":{"type":"Point","coordinates":[20,20]}}
+            ]
+        })).unwrap()).unwrap();
+        let profile=scene.agent_file_profile();
+        assert_eq!(profile["geometry"]["feature_count"],2);
+        assert!(profile["schema_sample_only"].as_bool().unwrap());
+        assert!(!profile.to_string().contains("never-send-me"));
+        assert!(!profile.to_string().contains("private-id"));
+        let cols=["category".into(),"nested".into(),"long".into()];
+        let sample=scene.agent_file_sample(&cols,20).unwrap();
+        assert_eq!(sample["rows"].as_array().unwrap().len(),2,"multipart shares one feature property record");
+        for row in sample["rows"].as_array().unwrap() {
+            assert!(row[1].is_null());
+            if let Some(long)=row[2].as_str(){assert_eq!(long.chars().count(),256);}
+        }
+        assert!(!sample.to_string().contains("never-send-me"));
+        assert!(!sample.to_string().contains("private-nested"));
+        assert!(scene.agent_file_sample(&[],20).is_err());
+        assert!(scene.agent_file_sample(&cols,21).is_err());
+    }
     #[test]
     fn geometry_only_profile_preserves_visibility_and_strips_source_data() {
         let scene=Scene::new(serde_json::from_value::<GeoJson>(serde_json::json!({
@@ -843,6 +872,62 @@ impl Scene {
     }
     pub fn metadata(&self) -> SceneMetadata {
         self.metadata
+    }
+
+    /// Bounded schema hints from the already loaded, authorized local vector
+    /// scene. No filesystem access, geometry coordinates, feature IDs or raw
+    /// values are exposed. These are sample hints, not a complete schema.
+    pub fn agent_file_profile(&self) -> serde_json::Value {
+        let mut fields = BTreeMap::<String, std::collections::BTreeSet<&'static str>>::new();
+        let mut inspected = 0usize;
+        for item in self.tree.iter().take(128) {
+            inspected += 1;
+            for (name, value) in item.properties.iter().take(128) {
+                if !agent_column_name(name) || (!fields.contains_key(name) && fields.len() >= 64) {
+                    continue;
+                }
+                let kind = match value {
+                    serde_json::Value::Null => "null",
+                    serde_json::Value::Bool(_) => "boolean",
+                    serde_json::Value::Number(_) => "number",
+                    serde_json::Value::String(_) => "string",
+                    serde_json::Value::Array(_) => "array",
+                    serde_json::Value::Object(_) => "object",
+                };
+                fields.entry(name.clone()).or_default().insert(kind);
+            }
+        }
+        let fields = fields.into_iter().map(|(name, types)| serde_json::json!({"name":name,"types":types})).collect::<Vec<_>>();
+        serde_json::json!({"geometry":self.metadata,"fields":fields,"inspected_parts":inspected,
+            "schema_sample_only":true,"coordinates_returned":false,"crs":"EPSG:4326 source (projected internally for rendering)"})
+    }
+
+    /// The caller must intersect columns with the operator and user allowlists
+    /// before invoking this local in-memory sample. Never return nested values
+    /// or coordinates; stop after a bounded number of parts and distinct rows.
+    pub fn agent_file_sample(&self, columns: &[String], limit: u32) -> Result<serde_json::Value> {
+        anyhow::ensure!((1..=20).contains(&limit) && (1..=8).contains(&columns.len())
+            && columns.iter().all(|c|agent_column_name(c))
+            && columns.iter().collect::<std::collections::BTreeSet<_>>().len()==columns.len(),
+            "invalid vector sample columns or limit");
+        let mut seen = std::collections::HashSet::new();
+        let mut rows = Vec::new();
+        let mut inspected=0usize;
+        for item in self.tree.iter().take(256) {
+            inspected += 1;
+            if !seen.insert(Arc::as_ptr(&item.properties)) {continue;}
+            let row = columns.iter().map(|name| match item.properties.get(name) {
+                Some(serde_json::Value::String(v)) => serde_json::Value::String(v.chars().take(256).collect()),
+                Some(serde_json::Value::Bool(v)) => serde_json::Value::Bool(*v),
+                Some(serde_json::Value::Number(v)) => serde_json::Value::Number(v.clone()),
+                _ => serde_json::Value::Null,
+            }).collect::<Vec<_>>();
+            rows.push(row);
+            if rows.len() == limit as usize {break;}
+        }
+        Ok(serde_json::json!({"columns":columns,"rows":rows,"limit":limit,"inspected_parts":inspected,
+            "executed":true,"sample_only":true,"cells_truncated_to_chars":256,
+            "non_scalar_values_omitted":true,"coordinates_returned":false}))
     }
 
     /// The terrain generator records ELEV, index and interval_m on every
