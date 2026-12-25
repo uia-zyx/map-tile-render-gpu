@@ -356,6 +356,11 @@ fn build(
                             dsn_env: None,
                             table,
                             geometry_column,
+                            postgis_simplify_m: if let Source::Configured(i) = input {
+                                base.layers[*i].cfg.postgis_simplify_m
+                            } else {
+                                None
+                            },
                             visible: *visible,
                             opacity: *opacity,
                             blend_mode: *blend_mode,

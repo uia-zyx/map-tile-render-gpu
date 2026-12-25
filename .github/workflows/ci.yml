@@ -44,9 +44,15 @@ jobs:
             ('A', ST_Transform(ST_SetSRID(ST_MakePoint(37.6,55.7),4326),3857)),
             ('B', ST_Transform(ST_SetSRID(ST_MakePoint(12.4,41.9),4326),3857));
           CREATE INDEX places_geom_idx ON map_tile_test.places USING gist (geom);
+          CREATE TABLE map_tile_test.overview_polygons (id text PRIMARY KEY,geom geometry(Polygon,3857) NOT NULL);
+          INSERT INTO map_tile_test.overview_polygons VALUES
+            ('P',ST_Transform(ST_GeomFromText('POLYGON((37.60 55.70,37.603 55.70001,37.606 55.70001,37.61 55.70,37.61 55.71,37.60 55.71,37.60 55.70))',4326),3857)),
+            ('Q',ST_Transform(ST_GeomFromText('POLYGON((12.40 41.90,12.41 41.90,12.41 41.91,12.40 41.91,12.40 41.90))',4326),3857));
+          CREATE INDEX overview_polygons_geom_idx ON map_tile_test.overview_polygons USING gist (geom);
+          CREATE TABLE map_tile_test.overview_wgs84 AS SELECT id,ST_Transform(geom,4326)::geometry(Polygon,4326) AS geom FROM map_tile_test.overview_polygons;
           CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
-          GRANT SELECT ON map_tile_test.places TO map_reader;
+          GRANT SELECT ON map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84 TO map_reader;
           GRANT SELECT ON public.pg_stat_statements TO map_reader;
           SQL
           export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"

@@ -472,9 +472,23 @@ fn spatial_query_filtered(
     geom: &str,
     predicate: Option<&str>,
 ) -> String {
-    // predicate originates only in catalog::compile_filter from validated metadata;
-    // user values are not interpolated into this expression.
+    spatial_query_filtered_with_simplification(schema, table, geom, predicate, None)
+}
+fn spatial_query_filtered_with_simplification(
+    schema: &str,
+    table: &str,
+    geom: &str,
+    predicate: Option<&str>,
+    simplify_parameter: Option<usize>,
+) -> String {
+    // All identifiers and predicates originate from the trusted catalog;
+    // the tolerance itself is a bound numeric SQL value. Only the returned
+    // geometry is simplified; original indexed geometry remains in WHERE.
     let filter = predicate.map(|p| format!(" AND {p}")).unwrap_or_default();
+    let geometry = match simplify_parameter {
+        Some(i) => format!(r#"ST_SimplifyPreserveTopology(t."{geom}",${i}::float8)"#),
+        None => format!(r#"t."{geom}""#),
+    };
     format!(
         r#"
 WITH search AS MATERIALIZED (
@@ -483,7 +497,7 @@ WITH search AS MATERIALIZED (
 matched AS MATERIALIZED (
   SELECT jsonb_build_object(
     'type','Feature',
-    'geometry',ST_AsGeoJSON(ST_Transform(t."{geom}",4326),9,0)::jsonb,
+    'geometry',ST_AsGeoJSON(ST_Transform({geometry},4326),9,0)::jsonb,
     'properties',to_jsonb(t)-$6::text
   ) AS feature
   FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
@@ -534,7 +548,7 @@ pub async fn postgis_geojson_data(
     geometry_column: &str,
     bbox: [f64; 4],
 ) -> Result<PostgisTileData> {
-    postgis_geojson_impl(dsn, table, geometry_column, bbox, None, None).await
+    postgis_geojson_impl(dsn, table, geometry_column, bbox, None, None, None).await
 }
 
 /// Fetch a configured catalog table through the inherited, typed filter.
@@ -575,6 +589,19 @@ pub async fn postgis_geojson_filtered_zoom_data(
     filter: Option<&FilterExpr>,
     zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
 ) -> Result<PostgisTileData> {
+    postgis_geojson_filtered_zoom_simplified_data(dsn, table, bbox, filter, zoom, None).await
+}
+
+/// Optional trusted overview geometry projection; never changes the table or
+/// its spatial/filter selection. The caller must provide EPSG:3857 metres.
+pub async fn postgis_geojson_filtered_zoom_simplified_data(
+    dsn: &str,
+    table: &TableRef,
+    bbox: [f64; 4],
+    filter: Option<&FilterExpr>,
+    zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
+    simplify_m: Option<f64>,
+) -> Result<PostgisTileData> {
     let relation = format!("{}.{}", table.schema, table.table);
     postgis_geojson_impl(
         dsn,
@@ -583,6 +610,7 @@ pub async fn postgis_geojson_filtered_zoom_data(
         bbox,
         Some((table, filter)),
         zoom,
+        simplify_m,
     )
     .await
 }
@@ -593,8 +621,13 @@ async fn postgis_geojson_impl(
     bbox: [f64; 4],
     catalog_filter: Option<(&TableRef, Option<&FilterExpr>)>,
     zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
+    simplify_m: Option<f64>,
 ) -> Result<PostgisTileData> {
     validate_bbox(bbox, true)?;
+    if let Some(tolerance) = simplify_m {
+        ensure!(catalog_filter.is_some() && tolerance.is_finite() && (0.1..=1000.).contains(&tolerance),
+                "invalid configured PostGIS overview tolerance");
+    }
     if let Some((_, Some(filter))) = catalog_filter {
         filter.validate()?;
     }
@@ -624,6 +657,7 @@ async fn postgis_geojson_impl(
             (row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?,None,None)
         };
         ensure!(srid > 0, "configured PostGIS geometry must declare a positive SRID");
+        ensure!(simplify_m.is_none() || srid == 3857, "PostGIS overview simplification requires EPSG:3857");
         let [x0,y0,x1,y1] = bbox;
         let feature_limit = MAX_TILE_FEATURES + 1;
         let size_limit = (MAX_TILE_BYTES - 1024) as i64;
@@ -641,7 +675,12 @@ async fn postgis_geojson_impl(
             params.push(default);
         }
         let predicate=predicates.join(" AND ");
-        let query=spatial_query_filtered(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()));
+        let simplify_parameter=simplify_m.as_ref().map(|tolerance| {
+            let at=params.len()+1;
+            params.push(tolerance);
+            at
+        });
+        let query=spatial_query_filtered_with_simplification(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter);
         let row=tx.query_one(&query,&params)
             .await.map_err(|_| anyhow!("PostGIS tile query failed or timed out"))?;
         let n: i64 = row.try_get(0).map_err(|_| anyhow!("PostGIS invalid tile count"))?;
@@ -896,6 +935,12 @@ mod tests {
         assert!(sql.contains("ST_Intersects(t.\"geom\",s.bounds)"));
         assert!(sql.contains("ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326)"));
         assert!(sql.contains("LIMIT $7"));
+        let reduced=spatial_query_filtered_with_simplification("public","places","geom",Some(r#"t."kind"=$9::text"#),Some(10));
+        assert!(reduced.contains(r#"ST_AsGeoJSON(ST_Transform(ST_SimplifyPreserveTopology(t."geom",$10::float8),4326)"#));
+        assert!(reduced.contains(r#"t."geom" && ST_Envelope(s.bounds)"#));
+        assert!(reduced.contains(r#"ST_Intersects(t."geom",s.bounds)"#));
+        assert!(reduced.contains(r#"t."kind"=$9::text"#));
+        assert!(!sql.contains("ST_SimplifyPreserveTopology"));
     }
 
     fn has_cli(program: &str) -> bool {
@@ -1049,5 +1094,33 @@ mod tests {
                 .await
                 .unwrap();
         assert!(matches!(rejected, GeoJson::FeatureCollection(c) if c.features.is_empty()));
+
+        // Actual read-only database query: the indexed spatial predicate and
+        // typed ID filter select the same polygon, only its overview geometry
+        // loses insignificant vertices. Detail fetch after it is unchanged.
+        let polygon = TableRef {
+            id: "overview".into(),
+            schema: "map_tile_test".into(),
+            table: "overview_polygons".into(),
+            geometry_column: "geom".into(),
+        };
+        let polygon_filter=FilterExpr::Eq {column:"id".into(),value:serde_json::json!("P")};
+        let bbox=[37.,55.,38.,56.];
+        let detail=postgis_geojson_filtered(&dsn,&polygon,bbox,Some(&polygon_filter)).await.unwrap();
+        let overview=postgis_geojson_filtered_zoom_simplified_data(&dsn,&polygon,bbox,Some(&polygon_filter),None,Some(60.)).await.unwrap().geojson;
+        fn vertices(data:&GeoJson)->usize {
+            let GeoJson::FeatureCollection(c)=data else {panic!("expected collection")};
+            assert_eq!(c.features.len(),1);
+            assert_eq!(c.features[0].property("id"),Some(&serde_json::json!("P")));
+            let geojson::Value::Polygon(rings)=&c.features[0].geometry.as_ref().unwrap().value else {panic!("expected polygon")};
+            rings.iter().map(Vec::len).sum()
+        }
+        assert!(vertices(&overview)<vertices(&detail));
+        let again=postgis_geojson_filtered(&dsn,&polygon,bbox,Some(&polygon_filter)).await.unwrap();
+        assert_eq!(detail.to_string(),again.to_string());
+        assert!(postgis_geojson_filtered_zoom_simplified_data(&dsn,&polygon,bbox,None,None,Some(f64::NAN)).await.is_err());
+        let wgs84=TableRef{table:"overview_wgs84".into(),..polygon};
+        let err=postgis_geojson_filtered_zoom_simplified_data(&dsn,&wgs84,bbox,None,None,Some(60.)).await.err().unwrap();
+        assert!(err.to_string().contains("EPSG:3857"));
     }
 }

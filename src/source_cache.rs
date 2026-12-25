@@ -23,11 +23,12 @@ struct QueryKey {
     // Exactly the bound SQL predicate, not a style hash. If metadata does not
     // support category pushdown, this conservatively keeps distinct keys.
     selection: Option<(bool, Vec<String>)>,
+    simplification: Option<u64>,
     mask_filter: Option<MaskFilter>,
 }
 
 fn same_source(a: &Layer, b: &Layer) -> bool {
-    if a.dsn.is_none() || a.dsn != b.dsn {
+    if a.dsn.is_none() || a.dsn != b.dsn || a.cfg.postgis_simplify_m != b.cfg.postgis_simplify_m {
         return false;
     }
     match (&a.catalog_leaf, &b.catalog_leaf) {
@@ -146,6 +147,7 @@ pub(super) async fn fetch(
         } else {
             None
         },
+        simplification: l.cfg.postgis_simplify_m.map(f64::to_bits),
         // Currently applied after decoding; retain as conservative cache identity.
         mask_filter: mask_filter.cloned(),
     };
@@ -168,12 +170,13 @@ pub(super) async fn fetch(
     }
     cache.queries.fetch_add(1, Ordering::Relaxed);
     let response = if let Some(binding) = &l.catalog_leaf {
-        sources::postgis_geojson_filtered_zoom_data(
+        sources::postgis_geojson_filtered_zoom_simplified_data(
             dsn,
             &binding.table,
             bbox,
             binding.filter.as_ref(),
             zoom,
+            l.cfg.postgis_simplify_m,
         )
         .await
     } else {
@@ -214,6 +217,7 @@ mod tests {
             identity: 0,
             bounds: [1, 2, 3, 4],
             selection: Some((true, vec!["forest".into()])),
+            simplification: None,
             mask_filter: None,
         };
         let same = base.clone();
@@ -231,6 +235,10 @@ mod tests {
             },
             QueryKey {
                 selection: Some((false, vec!["forest".into()])),
+                ..base.clone()
+            },
+            QueryKey {
+                simplification: Some(60.0_f64.to_bits()),
                 ..base.clone()
             },
             QueryKey {

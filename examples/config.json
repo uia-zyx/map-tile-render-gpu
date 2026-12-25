@@ -2128,7 +2128,8 @@
       "min_zoom": 5,
       "visible": true,
       "opacity": 1,
-      "max_zoom": 9
+      "max_zoom": 9,
+      "postgis_simplify_m": 60
     },
     {
       "id": "landuse",
@@ -2395,7 +2396,8 @@
       "min_zoom": 5,
       "visible": true,
       "opacity": 1,
-      "max_zoom": 11
+      "max_zoom": 11,
+      "postgis_simplify_m": 60
     },
     {
       "id": "green",
@@ -2547,7 +2549,8 @@
       "min_zoom": 5,
       "visible": true,
       "opacity": 1,
-      "max_zoom": 11
+      "max_zoom": 11,
+      "postgis_simplify_m": 60
     },
     {
       "id": "forest",
@@ -2679,7 +2682,8 @@
       "min_zoom": 9,
       "visible": true,
       "opacity": 1,
-      "max_zoom": 9
+      "max_zoom": 9,
+      "postgis_simplify_m": 60
     },
     {
       "id": "natural-areas",
@@ -2869,7 +2873,8 @@
       "min_zoom": 3,
       "visible": true,
       "opacity": 1,
-      "max_zoom": 9
+      "max_zoom": 9,
+      "postgis_simplify_m": 60
     },
     {
       "id": "other-areas",
@@ -3075,7 +3080,8 @@
       "min_zoom": 1,
       "visible": true,
       "opacity": 1,
-      "max_zoom": 9
+      "max_zoom": 9,
+      "postgis_simplify_m": 60
     },
     {
       "id": "water",
@@ -3214,7 +3220,8 @@
       "min_zoom": 1,
       "visible": true,
       "opacity": 1,
-      "max_zoom": 9
+      "max_zoom": 9,
+      "postgis_simplify_m": 60
     },
     {
       "id": "coastline",
@@ -3980,7 +3987,8 @@
       "min_zoom": 9,
       "visible": true,
       "opacity": 1,
-      "max_zoom": 9
+      "max_zoom": 9,
+      "postgis_simplify_m": 60
     },
     {
       "id": "secondary-roads",
@@ -4240,7 +4248,8 @@
             ]
           }
         }
-      }
+      },
+      "postgis_simplify_m": 60
     },
     {
       "id": "admin-boundaries",
@@ -4467,7 +4476,8 @@
       "min_zoom": 5,
       "visible": true,
       "opacity": 1,
-      "max_zoom": 9
+      "max_zoom": 9,
+      "postgis_simplify_m": 60
     },
     {
       "id": "major-roads",
@@ -4745,7 +4755,8 @@
       "min_zoom": 7,
       "visible": true,
       "opacity": 1,
-      "max_zoom": 9
+      "max_zoom": 9,
+      "postgis_simplify_m": 60
     },
     {
       "id": "railways",
@@ -5034,7 +5045,8 @@
       "min_zoom": 5,
       "visible": true,
       "opacity": 1,
-      "max_zoom": 9
+      "max_zoom": 9,
+      "postgis_simplify_m": 60
     },
     {
       "id": "misc-lines",
@@ -5254,7 +5266,8 @@
       "min_zoom": 6,
       "visible": true,
       "opacity": 1,
-      "max_zoom": 9
+      "max_zoom": 9,
+      "postgis_simplify_m": 60
     },
     {
       "id": "streams",

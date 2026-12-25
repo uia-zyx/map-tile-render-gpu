@@ -73,6 +73,10 @@ struct LayerConfig {
     table: Option<String>,
     #[serde(default)]
     geometry_column: Option<String>,
+    /// Trusted source-side overview approximation in EPSG:3857 metres.
+    /// The indexed source geometry and filter stay unchanged.
+    #[serde(default)]
+    postgis_simplify_m: Option<f64>,
     #[serde(default = "yes")]
     visible: bool,
     #[serde(default = "one")]
@@ -329,6 +333,13 @@ impl App {
             let catalog_leaf = catalog.leaf(&c.id).cloned();
             if catalog_leaf.is_some() && !matches!(c.kind, Kind::Postgis) {
                 bail!("catalog tree leaf must reference a PostGIS layer");
+            }
+            if let Some(tolerance) = c.postgis_simplify_m {
+                anyhow::ensure!(
+                    matches!(c.kind, Kind::Postgis) && catalog_leaf.is_some()
+                        && tolerance.is_finite() && (0.1..=1000.).contains(&tolerance),
+                    "postgis_simplify_m requires a configured catalog PostGIS layer and 0.1..1000 metres"
+                );
             }
             match c.kind {
                 Kind::Geojson | Kind::Vector => {
