@@ -842,6 +842,7 @@ async fn main() -> Result<()> {
     }
     let config = std::env::var("MAP_CONFIG").unwrap_or_else(|_| "config.json".into());
     validate_public_storage()?;
+    wms::configure_workers()?;
     let request_policy = request_guard::RequestPolicy::from_env()?;
     let app = Arc::new(App::new(Path::new(&config)).await?);
     // Probe the bounded installed face catalog before serving health. App::new

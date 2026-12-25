@@ -122,6 +122,7 @@ jobs:
           /usr/bin/python3 tests/http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/request_guard_http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/wms_parallel_smoke.py http://localhost:8080
+          /usr/bin/python3 tests/wms_worker_config_smoke.py target/debug/map-tile-render-gpu config.json
           /usr/bin/python3 tests/terrain_smoke.py http://localhost:8080
           /usr/bin/python3 tests/catalog_label_http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/civil_symbols_http_smoke.py http://localhost:8080
@@ -143,6 +144,7 @@ jobs:
           /usr/bin/python3 tests/point_image_http_smoke.py
           curl -fsS localhost:8080/docs | grep -q "Документация движка"
           node tests/studio_guide_browser_smoke.mjs http://localhost:8080 "$RUNNER_TEMP/studio-guide-shots"
+          node tests/studio_metatile_browser_smoke.mjs http://localhost:8080 "$RUNNER_TEMP/studio-metatile-shots"
       - name: Save actual project workspace browser screenshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -156,6 +158,13 @@ jobs:
         with:
           name: studio-guide-browser
           path: ${{ runner.temp }}/studio-guide-shots/*.png
+          if-no-files-found: warn
+      - name: Save actual Studio metatile screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-metatile-browser
+          path: ${{ runner.temp }}/studio-metatile-shots/*.png
           if-no-files-found: warn
       - name: Save actual native synthetic quarter-class PNGs
         uses: actions/upload-artifact@v4

@@ -486,5 +486,19 @@ export default {
   "Геометрия MVT отрисовывается в браузере (базовые цвета и размеры, без атрибутов и ID). Растры, отмывка и сложные стили/маски — отдельные серверные PNG. Ошибки MVT не переключают слой на PNG. На масштабе до {vectors} MVT и {total} слоёв всего.": "MVT geometry renders in the browser (basic colors and sizes, no attributes or IDs). Rasters, hillshade, complex styles and masks use separate server PNGs. MVT errors do not switch the layer to PNG. Up to {vectors} MVT and {total} total layers per zoom.",
   "Совместимых видимых слоёв: {count}": "Compatible visible layers: {count}",
   "Включите от 1 до {max} слоёв; остальные отключите.": "Enable 1 to {max} layers; disable the rest.",
-  "На одном масштабе максимум {vectors} MVT и {total} слоёв всего. Отключите часть слоёв или выберите единый PNG.": "At most {vectors} MVT and {total} total layers per zoom. Disable some layers or choose composite PNG."
+  "На одном масштабе максимум {vectors} MVT и {total} слоёв всего. Отключите часть слоёв или выберите единый PNG.": "At most {vectors} MVT and {total} total layers per zoom. Disable some layers or choose composite PNG.",
+  "Сервер не подтвердил этот размер метатайла.": "The server has not confirmed this metatile size.",
+  "Для метатайлов выберите CPU в настройках рендера.": "Select CPU in the renderer settings to use metatiles.",
+  "Сначала выберите совместимые видимые слои.": "First select compatible visible layers.",
+  "Для метатайлов сохраните изменения проекта.": "Save project changes before using metatiles.",
+  "Для метатайлов допускается до 32 слоёв.": "Metatiles allow up to 32 layers.",
+  "На этом масштабе выберите меньший размер метатайла.": "Select a smaller metatile size at this zoom.",
+  "Метатайл пока не поддерживает сложные знаки, маски, шаблоны и объединение объектов. Слой: {name}": "Metatiles do not yet support complex symbols, masks, patterns or feature aggregation. Layer: {name}",
+  "Размер группы тайлов": "Tile group size",
+  "Обычный тайл · 256 px": "Regular tile · 256 px",
+  "Метатайл 2×2 · 512 px (CPU)": "Metatile 2×2 · 512 px (CPU)",
+  "Метатайл 4×4 · 1024 px (CPU)": "Metatile 4×4 · 1024 px (CPU)",
+  "Одна общая карта группы; масштаб не меняется. Строгий режим: при ошибке слоя группа не рисуется.": "One shared map per group; zoom is unchanged. Strict mode: a layer error stops rendering the group.",
+  "WMS: параллельно до {small} обычных / {large} больших тайлов": "WMS: up to {small} regular / {large} large-map tiles in parallel",
+  "Метатайлы": "Metatiles"
 };
