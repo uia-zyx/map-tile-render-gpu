@@ -124,6 +124,7 @@ jobs:
           /usr/bin/python3 tests/xyz_export_partial_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_store_http_smoke.py target/debug/map-tile-render-gpu config.json
           /usr/bin/python3 tests/project_scope_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/wmts_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_data_upload_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/hillshade_controls_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_cache_http_smoke.py target/debug/map-tile-render-gpu

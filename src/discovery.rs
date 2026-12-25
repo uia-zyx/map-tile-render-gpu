@@ -3,7 +3,7 @@ use super::*;
 use axum::http::{HeaderMap, Uri};
 use serde_json::{json, Value};
 
-fn origin(headers: &HeaderMap) -> ApiResult<String> {
+pub(super) fn origin(headers: &HeaderMap) -> ApiResult<String> {
     // All HTTP requests pass RequestPolicy. TLS reverse proxies can declare an
     // explicit origin. Do not trust X-Forwarded-* headers.
     if let Some(value) = std::env::var("MAP_TILEJSON_ORIGIN")
