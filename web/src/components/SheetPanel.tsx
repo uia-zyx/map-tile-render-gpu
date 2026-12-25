@@ -4,14 +4,16 @@ import type {Bounds,Layer,Renderer} from '../types';
 import {download} from '../domain';
 import {optionalJson,postJson} from '../api';
 import type {SharedComposite} from '../sharedComposite';
-import {buildSheetRequest,centerFromBounds,parseCenter,parseSheetCaps,parseSheetPlan,pngDimensions,pngPrintResolution,type SheetCaps,type SheetPlan,type SheetTemplate,type SheetOrder} from '../sheetDomain';
+import {buildSheetRequest,centerFromBounds,parseCenter,parseSheetCaps,parseSheetPlan,pngDimensions,pngPrintResolution,sheetProjectionFamilies,type SheetCaps,type SheetPlan,type SheetTemplate,type SheetOrder,type SheetSeriesMode,type SheetSeries} from '../sheetDomain';
+import {familyNames,familyProjections,projectionChoice,type ProjectionFamily,type ProjectionRecord} from '../projectionDomain';
 
-type Props={active:boolean;prefix:string;bounds:Bounds|null;layers:Layer[];renderer:Renderer;single:boolean;shared?:SharedComposite|null};
-const labels:Record<SheetTemplate,{title:string;subtitle:string}>={
- soviet:{title:'Советский',subtitle:'По мотивам топографических листов СССР'},
- european:{title:'Европейский',subtitle:'Современный топографический лист'},
- american:{title:'Американский',subtitle:'Оформление USGS 7,5′'}
+type Props={active:boolean;prefix:string;bounds:Bounds|null;layers:Layer[];renderer:Renderer;single:boolean;shared?:SharedComposite|null;projections?:ProjectionRecord[]};
+const labels:Record<SheetTemplate,{title:string;subtitle:string;description:string}>={
+ soviet:{title:'Советский',subtitle:'По мотивам топографических листов СССР',description:'СК-42 или современная ГСК-2011, историческая разграфка при доступном охвате.'},
+ european:{title:'Европейский',subtitle:'Современный топографический лист',description:'ETRS89/UTM в зоне применимости; иначе адаптация WGS 84/UTM.'},
+ american:{title:'Американский',subtitle:'По мотивам USGS · 7,5′ или метрический лист',description:'NAD83/UTM в зоне применимости; вне неё — адаптированный WGS 84/UTM.'}
 };
+const seriesLabels:Record<SheetSeries,string>={sk42_indexed:'Разграфка СК-42',gsk2011_indexed:'Разграфка ГСК-2011',us_7_5:'Квадрангл 7,5′ (по мотивам USGS)',us_30_60:'Квадрангл 30′ × 60′ (по мотивам USGS)',custom_metric:'Адаптированный метрический лист'};
 const fmt=(n:number)=>n.toLocaleString('ru-RU',{maximumFractionDigits:2});
 const scaleLabel=(n:number)=>'1:'+n.toLocaleString('ru-RU');
 const initialCenter=(b:Bounds|null)=>centerFromBounds(b)?.map(v=>v.toFixed(7))??['',''];
@@ -32,6 +34,8 @@ function SheetSchematic({plan,title}:{plan:SheetPlan;title:string}){
 export function SheetPanel(p:Props){
  const [caps,setCaps]=useState<SheetCaps|null>(null),[checking,setChecking]=useState(true),[capError,setCapError]=useState('');
  const [template,setTemplate]=useState<SheetTemplate>('soviet'),[scale,setScale]=useState(25000),[pixels,setPixels]=useState('10000'),[dpi,setDpi]=useState('300'),[title,setTitle]=useState(''),[order,setOrder]=useState<SheetOrder>('saved');
+ const [projectionFamily,setProjectionFamily]=useState<ProjectionFamily|'auto'>('auto'),[projectionCrs,setProjectionCrs]=useState(''),[series,setSeries]=useState<SheetSeriesMode>('auto');
+ const registry=p.projections??[];
  const [center,setCenter]=useState<string[]>(()=>initialCenter(p.bounds));
  const [plan,setPlan]=useState<{signature:string;value:SheetPlan}|null>(null),[busy,setBusy]=useState<'plan'|'render'|null>(null),[status,setStatus]=useState(''),[error,setError]=useState('');
  const controller=useRef<AbortController|null>(null),lastSignature=useRef('');
@@ -43,15 +47,15 @@ export function SheetPanel(p:Props){
    if(ctrl.signal.aborted)return;
    const parsed=parseSheetCaps(raw);
    if(!parsed){setCapError('Этот сервер не предоставляет оригинальные картографические листы. WMS и XYZ остаются доступны.');return;}
-   setCaps(parsed);setOrder('saved');
+   setCaps(parsed);setOrder('saved');setProjectionFamily('auto');setProjectionCrs('');setSeries(parsed.series_modes?.includes('auto')?'auto':parsed.series_modes?.[0]??'auto');
    const t=parsed.templates.find(t=>t.id==='soviet')??parsed.templates[0];
    setTemplate(t.id);setScale(t.scales.includes(25000)?25000:t.scales[0]);
    setPixels(String(parsed.max_pixels));setDpi(String(Math.min(parsed.max_dpi,Math.max(parsed.min_dpi,300))));
   }).catch(e=>{if(!ctrl.signal.aborted)setCapError('Не удалось получить возможности экспорта: '+msg(e));}).finally(()=>{if(!ctrl.signal.aborted)setChecking(false);});
   return()=>{ctrl.abort();controller.current?.abort();};
  },[endpoint]);
- const selected=caps?.templates.find(t=>t.id===template);
- const resolved=useMemo(()=>buildSheetRequest({caps,template,center:parseCenter(center[0],center[1]),pixels:Number(pixels),scale,dpi:Number(dpi),title,layers:p.layers,renderer:p.renderer,single:p.single,shared:p.shared,order}),[caps,template,center,pixels,scale,dpi,title,p.layers,p.renderer,p.single,p.shared,order]);
+ const selected=caps?.templates.find(t=>t.id===template),families=sheetProjectionFamilies(template).filter(f=>registry.some(q=>q.family===f)),zoneChoices=projectionFamily==='auto'?[]:familyProjections(registry,projectionFamily),selectedZone=zoneChoices.find(q=>q.crs===projectionCrs);
+ const resolved=useMemo(()=>buildSheetRequest({caps,template,center:parseCenter(center[0],center[1]),pixels:Number(pixels),scale,dpi:Number(dpi),title,layers:p.layers,renderer:p.renderer,single:p.single,shared:p.shared,order,projectionFamily,projectionCrs,registry,series}),[caps,template,center,pixels,scale,dpi,title,p.layers,p.renderer,p.single,p.shared,order,projectionFamily,projectionCrs,registry,series]);
  const signature=resolved.request?JSON.stringify(resolved.request):'';
  const readyPlan=plan?.signature===signature?plan.value:null;
  useEffect(()=>{
@@ -62,7 +66,7 @@ export function SheetPanel(p:Props){
  },[signature]);
  function chooseTemplate(id:SheetTemplate){
   const t=caps?.templates.find(t=>t.id===id);if(!t)return;
-  setTemplate(id);if(!t.scales.includes(scale))setScale(t.scales.includes(25000)?25000:t.scales[0]);
+  setTemplate(id);setProjectionFamily('auto');setProjectionCrs('');if(!t.scales.includes(scale))setScale(t.scales.includes(25000)?25000:t.scales[0]);
  }
  function cancel(){
   const wasRendering=busy==='render';controller.current?.abort();controller.current=null;setBusy(null);
@@ -74,7 +78,7 @@ export function SheetPanel(p:Props){
   try{
    const r=await postJson<unknown>(endpoint+'/plan',resolved.request,ctrl.signal);
    if(ctrl.signal.aborted||controller.current!==ctrl)return;
-   const verified=parseSheetPlan(r,resolved.request,caps);
+   const verified=parseSheetPlan(r,resolved.request,caps,registry);
    if(!verified)throw Error('Сервер вернул неполный или несогласованный план.');
    setPlan({signature,value:verified});setStatus('Параметры листа подтверждены сервером.');
   }catch(e){if(!ctrl.signal.aborted&&controller.current===ctrl){setError(msg(e));setStatus('');}}
@@ -82,7 +86,7 @@ export function SheetPanel(p:Props){
  }
  async function exportSheet(){
   if(!caps||!readyPlan||!resolved.request||busy)return;
-  const request=resolved.request,ctrl=new AbortController();controller.current=ctrl;setBusy('render');setError('');setStatus('Сервер формирует оригинальный PNG. Большой лист может занять несколько минут…');
+  const request=resolved.request,actualDpi=readyPlan.dpi,ctrl=new AbortController();controller.current=ctrl;setBusy('render');setError('');setStatus('Сервер формирует оригинальный PNG. Большой лист может занять несколько минут…');
   try{
    const response=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request),signal:ctrl.signal});
    if(!response.ok||!response.headers.get('content-type')?.includes('image/png')){
@@ -91,12 +95,12 @@ export function SheetPanel(p:Props){
    const blob=await response.blob();
    if(ctrl.signal.aborted||controller.current!==ctrl)return;
    const header=new Uint8Array(await blob.slice(0,65536).arrayBuffer());
-   const dimensions=pngDimensions(header),density=pngPrintResolution(header),expectedDensity=Math.round(request.dpi/.0254);
+   const dimensions=pngDimensions(header),density=pngPrintResolution(header),expectedDensity=Math.round(actualDpi/.0254);
    if(dimensions?.[0]!==request.pixels||dimensions?.[1]!==request.pixels)throw Error('Размер PNG не совпадает с подтверждённым планом.');
    if(density?.[0]!==expectedDensity||density?.[1]!==expectedDensity)throw Error('Физическая плотность PNG не совпадает с подтверждённым DPI.');
    if(ctrl.signal.aborted||controller.current!==ctrl)return;
    download(blob,'topographic-'+request.template+'-'+request.scale+'-'+request.pixels+'x'+request.pixels+'.png');
-   setStatus('Получен оригинал '+request.pixels+' × '+request.pixels+' px · '+request.dpi+' DPI ('+fmt(blob.size/1048576)+' МБ). Файл передан на скачивание.');
+   setStatus('Получен оригинал '+request.pixels+' × '+request.pixels+' px · '+actualDpi+' DPI ('+fmt(blob.size/1048576)+' МБ). Файл передан на скачивание.');
   }catch(e){if(!ctrl.signal.aborted&&controller.current===ctrl){setError(msg(e));setStatus('');}}
   finally{if(controller.current===ctrl){controller.current=null;setBusy(null);}}
  }
@@ -110,16 +114,24 @@ export function SheetPanel(p:Props){
      <input type="radio" name="sheet-template" value={t.id} checked={template===t.id} onChange={()=>chooseTemplate(t.id)}/>
      <span><strong>{labels[t.id].title}</strong><small>{labels[t.id].subtitle}</small></span>
     </label>)}</div>
-    {selected&&<p className="small muted">{selected.description}</p>}
+    {selected&&<p className="small muted">{labels[selected.id].description}</p>
+    {caps.series_modes&&<><label className="field">Разграфка листа<select aria-label="Тип листа" value={series} onChange={e=>setSeries(e.target.value as SheetSeriesMode)}>{caps.series_modes.map(mode=><option key={mode} value={mode}>{mode==='auto'?'По картографической серии (где доступно)':'Произвольный метрический лист'}</option>)}</select></label>
+     <p className="small muted">{series==='auto'?'Сервер выбирает лист серии по центру и масштабу, если серия поддерживается. Реальная плотность печати может быть ниже указанной, чтобы сохранить номинальный масштаб и границы листа.':'Свободные границы вокруг центра по масштабу и заданному DPI; без официальной номенклатуры.'}</p></>}
     <fieldset className="sheet-subfields"><legend>2 · Координаты и масштаб</legend>
      <div className="field-grid"><label className="field">Долгота, °<input aria-label="Долгота центра листа" type="number" step="any" min="-180" max="180" value={center[0]} onChange={e=>setCenter([e.target.value,center[1]])}/></label>
      <label className="field">Широта, °<input aria-label="Широта центра листа" type="number" step="any" min="-85.05112878" max="85.05112878" value={center[1]} onChange={e=>setCenter([center[0],e.target.value])}/></label></div>
      <p className="small muted"><MapPin size={13}/> Центр WGS 84. Сервер выбирает корректную зону проекции для шаблона и территории. Оформление USGS вне США адаптируется к местной поддерживаемой системе координат; это не официальный лист USGS.</p>
+     {families.length>0&&<><label className="field">Система координат листа<select aria-label="Система координат листа" value={projectionFamily} onChange={e=>{setProjectionFamily(e.target.value as ProjectionFamily|'auto');setProjectionCrs('');}}><option value="auto">Автоматически по шаблону и территории</option>{families.map(f=><option key={f} value={f}>{familyNames[f]}</option>)}</select></label>
+      {projectionFamily!=='auto'&&<label className="field">Зона листа<select aria-label="Зона листа" value={projectionCrs} onChange={e=>setProjectionCrs(e.target.value)}><option value="">Автоматически по области</option>{zoneChoices.map(q=><option key={q.crs} value={q.crs}>{projectionChoice(q)}</option>)}</select></label>}
+      {selectedZone&&<p className="small muted">{selectedZone.area.name} · долгота {selectedZone.area.west}°…{selectedZone.area.east}°{selectedZone.area.west>selectedZone.area.east?' (через антимеридиан)':''}</p>}</>}
      <label className="field">Масштаб печати<select aria-label="Масштаб листа" value={scale} onChange={e=>setScale(Number(e.target.value))}>{selected?.scales.map(s=><option key={s} value={s}>{scaleLabel(s)}</option>)}</select></label>
+     <div className="sheet-presets" role="group" aria-label="Пресеты масштаба">{selected?.scales.map(s=><button type="button" className="secondary" key={s} aria-label={'Масштаб '+scaleLabel(s)} aria-pressed={scale===s} onClick={()=>setScale(s)}>{scaleLabel(s)}</button>)}</div>
+     {template==='american'&&<small className="muted">{series==='auto'&&[24000,25000].includes(scale)?'Формат 7,5′: лист строится по границам квадрангла.':series==='auto'&&scale===100000?'Формат 30′ × 60′: лист строится по границам квадрангла.':'Метрический формат по мотивам USGS; не официальный квадрангл.'}</small>}
     </fieldset>
     <fieldset className="sheet-subfields"><legend>3 · Размер оригинала</legend>
-     <div className="field-grid"><label className="field">Сторона PNG, px<input aria-label="Размер листа в пикселях" type="number" min={caps.min_pixels} max={caps.max_pixels} step="1" value={pixels} onChange={e=>setPixels(e.target.value)}/></label><label className="field">Плотность, DPI<input aria-label="Плотность DPI" type="number" min={caps.min_dpi} max={caps.max_dpi} step="1" value={dpi} onChange={e=>setDpi(e.target.value)}/></label></div>
-     <div className="sheet-size-note"><strong>{pixels||'—'} × {pixels||'—'} px</strong>{Number(pixels)>0&&Number(dpi)>0&&<small>Размер бумаги ≈ {fmt(Number(pixels)/Number(dpi)*25.4)} × {fmt(Number(pixels)/Number(dpi)*25.4)} мм</small>}</div>
+     <div className="sheet-presets" role="group" aria-label="Пресеты разрешения">{[2000,4000,6000,8000,10000].filter(n=>n>=caps.min_pixels&&n<=caps.max_pixels).map(n=><button type="button" className="secondary" key={n} aria-label={'Разрешение листа '+n+' пикселей'} aria-pressed={Number(pixels)===n} onClick={()=>setPixels(String(n))}>{n/1000}K</button>)}</div>
+     <div className="field-grid"><label className="field">Сторона PNG, px<input aria-label="Размер листа в пикселях" type="number" min={caps.min_pixels} max={caps.max_pixels} step="1" value={pixels} onChange={e=>setPixels(e.target.value)}/></label><label className="field">{caps.series_modes&&series==='auto'?'Макс. плотность, DPI':'Плотность, DPI'}<input aria-label="Плотность DPI" type="number" min={caps.min_dpi} max={caps.max_dpi} step="1" value={dpi} onChange={e=>setDpi(e.target.value)}/></label></div>
+     <div className="sheet-size-note"><strong>{pixels||'—'} × {pixels||'—'} px</strong>{Number(pixels)>0&&Number(dpi)>0&&<small>{readyPlan?'Подтверждённый размер бумаги':'Размер бумаги при указанном DPI'} ≈ {fmt(Number(pixels)/(readyPlan?.dpi??Number(dpi))*25.4)} × {fmt(Number(pixels)/(readyPlan?.dpi??Number(dpi))*25.4)} мм</small>}</div>
      <label className="field">Название листа<input aria-label="Название картографического листа" value={title} maxLength={120} placeholder="Топографический лист" onChange={e=>setTitle(e.target.value)}/></label>
      <p className="small muted">До {caps.max_pixels} × {caps.max_pixels} px. Сервер рисует оформление листа в выходном разрешении; PNG остаётся растром, а чёткость объектов карты зависит от детализации источников. До {caps.max_layers} выбранных слоёв, до {caps.max_active_layers} активных на масштабе и {fmt(caps.max_tiles)} тайлов.</p>
      <label className="field">Порядок отрисовки<select aria-label="Порядок слоёв листа" value={order} onChange={e=>setOrder(e.target.value as SheetOrder)}>{caps.orders.map(o=><option key={o.id} value={o.id}>{o.id==='civil'?'Гидрография первой (гражданский)':'Сохранённый порядок проекта'}</option>)}</select></label>
@@ -131,7 +143,7 @@ export function SheetPanel(p:Props){
    <button id="sheetPlan" type="button" className="secondary wide" disabled={!resolved.request||!!busy} onClick={checkPlan}><SquareDashed size={16}/> Проверить параметры листа</button>
    {readyPlan&&<section className="sheet-plan" aria-label="Подтверждённый план листа">
     <strong className="sheet-plan-heading"><CheckCircle2 size={16}/> План подтверждён</strong>
-    <dl><dt>Проекция</dt><dd>{readyPlan.crs} · {readyPlan.projection}</dd><dt>Оригинал</dt><dd>{readyPlan.pixels} × {readyPlan.pixels} px</dd><dt>Масштаб</dt><dd>{scaleLabel(readyPlan.scale)} при {readyPlan.dpi} DPI</dd><dt>Область карты</dt><dd>{fmt(readyPlan.ground_width_m/1000)} × {fmt(readyPlan.ground_height_m/1000)} км</dd><dt>Границы в CRS, м</dt><dd>{readyPlan.projected_bbox.map(fmt).join('; ')}</dd><dt>Детализация</dt><dd>XYZ z{readyPlan.source_zoom} · {fmt(readyPlan.tile_count)} тайлов</dd></dl>
+    <dl><dt>Проекция</dt><dd>{readyPlan.crs} · {readyPlan.projection}</dd>{registry.find(q=>q.crs===readyPlan.crs)?.zone!=null&&<><dt>Зона</dt><dd>{registry.find(q=>q.crs===readyPlan.crs)?.zone}</dd></>}{readyPlan.series&&<><dt>Серия</dt><dd>{seriesLabels[readyPlan.series]}</dd></>}{readyPlan.sheet_index&&<><dt>Номенклатура</dt><dd>{readyPlan.sheet_index}</dd></>}{readyPlan.geographic_bounds&&<><dt>Границы серии, °</dt><dd>{readyPlan.geographic_bounds.map(v=>v.toFixed(6)).join('; ')}</dd></>}<dt>Оригинал</dt><dd>{readyPlan.pixels} × {readyPlan.pixels} px</dd><dt>Масштаб</dt><dd>{scaleLabel(readyPlan.scale)} при {readyPlan.dpi} DPI{readyPlan.requested_dpi!=null&&readyPlan.requested_dpi!==readyPlan.dpi&&' (запрошено '+readyPlan.requested_dpi+')'}</dd><dt>Область карты</dt><dd>{fmt(readyPlan.ground_width_m/1000)} × {fmt(readyPlan.ground_height_m/1000)} км</dd><dt>Границы в CRS, м</dt><dd>{readyPlan.projected_bbox.map(fmt).join('; ')}</dd><dt>Детализация</dt><dd>XYZ z{readyPlan.source_zoom} · {fmt(readyPlan.tile_count)} тайлов</dd></dl>
     {readyPlan.warning&&<p className="warning-text small">{readyPlan.warning}</p>}
     <SheetSchematic plan={readyPlan} title={title}/>
     {readyPlan.render_layers.length>0&&<details className="sheet-layer-order"><summary>Фактический порядок снизу вверх ({readyPlan.render_layers.length})</summary><ol>{readyPlan.render_layers.map((id,i)=><li key={i}>{p.layers.find(l=>l.id===id)?.title??id}</li>)}</ol></details>}

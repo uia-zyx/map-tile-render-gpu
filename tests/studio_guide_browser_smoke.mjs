@@ -230,10 +230,13 @@ try{
  await clickText('.studio-guide-lesson button','Открыть экспорт');
  await until('document.querySelector("#export-sheet-tab")?.getAttribute("aria-selected")==="true"','new default sheet workflow');
  assert.ok(await evaluate('document.querySelector("#export-technical-panel").hidden'));
- const sheetAvailable=await evaluate(`fetch('/exports/sheets/capabilities').then(async r=>r.ok&&(await r.json()).available===true).catch(()=>false)`);
+ const sheetCaps=await evaluate(`fetch('/exports/sheets/capabilities').then(async r=>r.ok?await r.json():null).catch(()=>null)`);
+ const sheetAvailable=sheetCaps?.available===true;
+ const chooseByAria=(label,value)=>evaluate(`(()=>{const e=Array.from(document.querySelectorAll('select')).find(e=>e.getAttribute('aria-label')===${JSON.stringify(label)});if(!e)throw Error('missing select '+${JSON.stringify(label)});e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
  if(sheetAvailable){
   await until('!!document.querySelector("#sheetPlan")','real sheet capability');
   await click('#viewRegion');
+  if(sheetCaps.series_modes?.includes('custom'))await chooseByAria('Тип листа','custom');
   await enter('input[aria-label="Размер листа в пикселях"]','1000');
   await enter('input[aria-label="Плотность DPI"]','96');
   await enter('input[aria-label="Название картографического листа"]','Проверка листа');
@@ -255,8 +258,10 @@ try{
   assert.ok(await evaluate(noOverflow));
   await screenshot('sheet-plan-mobile');
   await click('input[name="sheet-template"][value="american"]');
-  await until('document.querySelector("select[aria-label=\\"Масштаб листа\\"]").value==="24000"','American scale constrained');
-  await enter('input[aria-label="Размер листа в пикселях"]','10000');
+  await chooseByAria('Масштаб листа','24000');
+  if(sheetCaps.series_modes?.includes('auto'))await chooseByAria('Тип листа','auto');
+  await until('document.querySelector("select[aria-label=\\"Масштаб листа\\"]").value==="24000"','American quadrangle scale selected');
+  await click('button[aria-label="Разрешение листа 10000 пикселей"]');
   await enter('input[aria-label="Плотность DPI"]','300');
   await evaluate(`(()=>{const e=document.querySelector('select[aria-label="Порядок слоёв листа"]');e.value='civil';e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
   await click('#sheetPlan');
@@ -264,6 +269,16 @@ try{
   assert.ok(await evaluate('document.querySelector(".sheet-plan").textContent.includes("EPSG:32637") && document.querySelector(".sheet-plan").textContent.includes("10000 × 10000 px")'),'international USGS-inspired plan uses WGS84/UTM, not NAD83');
   assert.ok(await evaluate('Array.from(document.querySelectorAll(".sheet-plan summary")).some(el=>el.textContent.includes("Фактический порядок"))'));
   await screenshot('sheet-american-plan-mobile');
+  if(sheetCaps.series_modes?.includes('auto')){
+   await click('input[name="sheet-template"][value="soviet"]');
+   await until('!!document.querySelector("select[aria-label=\\"Система координат листа\\"] option[value=gsk2011]")','modern GSK2011 sheet option');
+   await chooseByAria('Система координат листа','gsk2011');await chooseByAria('Тип листа','auto');await chooseByAria('Масштаб листа','25000');
+   await click('button[aria-label="Разрешение листа 2000 пикселей"]');
+   await click('#sheetPlan');
+   await until('!!document.querySelector(".sheet-plan") && document.querySelector("#exportSheet")?.disabled===false','indexed GSK2011 sheet plan');
+   assert.ok(await evaluate('document.querySelector(".sheet-plan").textContent.includes("Номенклатура") && document.querySelector(".sheet-plan").textContent.includes("Разграфка ГСК-2011")'));
+   await screenshot('sheet-gsk2011-index-mobile');
+  }
   console.log('STUDIO SHEET BROWSER PASS: real native plan, exact original 1000x1000 PNG downloaded, CRS/DPI display, adapted international American plan at 10000px, mobile');
  }else{
   await until('document.querySelector(".sheet-panel .notice")?.textContent.includes("сервер")','unavailable sheet capability disclosed');
@@ -272,6 +287,92 @@ try{
  }
  await click('#export-technical-tab');
  assert.ok(await evaluate('!document.querySelector("#export-technical-panel").hidden && !!document.querySelector("#exportWms")'));
+ // WMS remains standard one-BBOX GetMap, not a sheet or a ZIP. The actual
+ // native capability must authorize any dimension above 2048.
+ await viewport(1440,900);
+ const wmsAvailable=await evaluate(`fetch('/wms/capabilities').then(async r=>r.ok&&(await r.json()).available===true).catch(()=>false)`);
+ const wmsWidth='input[aria-label="Ширина WMS, px"]',wmsHeight='input[aria-label="Высота WMS, px"]';
+ if(wmsAvailable){
+  await until(`document.querySelector(${JSON.stringify(wmsWidth)})?.max==="10000"`,'native 10k WMS limits');
+  await click('#viewRegion');
+  await until('Array.from(document.querySelectorAll(".region-grid input")).every(e=>e.value.trim()!=="")','selected WMS region');
+  const current=await evaluate('Array.from(document.querySelectorAll(".region-grid input")).map(e=>Number(e.value))');
+  const cx=(current[0]+current[2])/2,cy=(current[1]+current[3])/2,sourceMpp=2*20037508.342789244/(256*2**17);
+  if(!await evaluate('document.querySelector(".region-grid")?.closest("details")?.open'))await clickText('.export-pane summary','Координаты области');
+  async function exactRegion(width,height){
+   const b=[cx-width*sourceMpp/2,cy-height*sourceMpp/2,cx+width*sourceMpp/2,cy+height*sourceMpp/2];
+   for(let i=0;i<4;i++)await enter('.region-grid label:nth-child('+(i+1)+') input',String(b[i]));
+   await clickText('.export-pane button','Применить границы');
+   return b;
+  }
+  const exact=await exactRegion(2049,1024);
+  await enter(wmsWidth,'2049');await enter(wmsHeight,'1024');
+  await until('document.querySelector("#exportWms")?.disabled===false','large WMS request admissible');
+  await evaluate(`(()=>{
+   window.__wmsRequests=[];const original=window.fetch;
+   window.fetch=async (input,init)=>{
+    const u=new URL(String(input),location.href),track=u.pathname.endsWith('/wms')&&u.searchParams.get('REQUEST')==='GetMap';
+    const entry=track?{url:u.href,method:init?.method??'GET'}:null;if(entry)window.__wmsRequests.push(entry);
+    const r=await original(input,init);if(entry){entry.status=r.status;entry.png=r.headers.get('content-type')?.includes('image/png');}return r;
+   };return true;
+  })()`);
+  await send('Page.setDownloadBehavior',{behavior:'allow',downloadPath:profile});
+  await click('#exportWms');
+  await waitFor(()=>evaluate('Array.from(document.querySelectorAll(".export-pane .notice")).some(e=>e.textContent.includes("Получен один WMS PNG 2049 × 1024 px"))'),'native one large WMS PNG',1000);
+  const wmsDownloaded=await waitFor(async()=>{try{return await readFile(join(profile,'map-wms-2049x1024.png'));}catch{return null;}},'physical large WMS file',200);
+  assert.deepEqual(Array.from(wmsDownloaded.subarray(0,8)),[137,80,78,71,13,10,26,10]);
+  assert.equal(wmsDownloaded.readUInt32BE(16),2049);assert.equal(wmsDownloaded.readUInt32BE(20),1024);
+  const requests=await evaluate('window.__wmsRequests');
+  assert.equal(requests.length,1);assert.equal(requests[0].method,'GET');assert.equal(requests[0].status,200);assert.equal(requests[0].png,true);
+  const query=new URL(requests[0].url).searchParams;
+  assert.equal(query.get('BBOX'),exact.join(','));assert.equal(query.get('WIDTH'),'2049');assert.equal(query.get('HEIGHT'),'1024');
+  await screenshot('wms-large-original-desktop');
+  await enter(wmsWidth,'10000');await enter(wmsHeight,'10000');await exactRegion(10000,10000);
+  await until('document.querySelector("#exportWms")?.disabled===false','exact 10k controls accepted without downloading 10k in browser');
+  await enter(wmsWidth,'10001');
+  await until('document.querySelector("#exportWms")?.disabled===true','10001 rejected');
+  await enter(wmsWidth,'10000');
+  await until('document.querySelector("#exportWms")?.disabled===false','10000 valid again');
+  const registry=await evaluate(`fetch('/wms/projections').then(r=>r.ok?r.json():null).catch(()=>null)`);
+  if(Array.isArray(registry?.projections)&&registry.projections.some(p=>p.family==='gsk2011')){
+   await until('!!document.querySelector("select[aria-label=\\"Проекция WMS\\"] option[value=gsk2011]")','actual installed GSK2011 registry option');
+   await chooseByAria('Проекция WMS','gsk2011');await chooseByAria('Версия WMS','1.3.0');
+   await enter(wmsWidth,'512');await enter(wmsHeight,'512');await exactRegion(512,512);
+   await evaluate(`(()=>{
+    const original=window.fetch;
+    window.fetch=async (input,init)=>{const u=new URL(String(input),location.href),r=await original(input,init);if(u.pathname.endsWith('/wms/plan')&&r.ok){window.__projectedWmsPlan=await r.clone().json();}return r;};return true;
+   })()`);
+   await click('#wmsProjectionPlan');
+   await until('!!document.querySelector("[aria-label=\\"Подтверждённая проекция WMS\\"]") && document.querySelector("#exportWms")?.disabled===false','native automatic WMS zone plan');
+   const autoPlan=await evaluate('window.__projectedWmsPlan');
+   assert.equal(autoPlan.zone,7);assert.equal(autoPlan.axis_order,'north_east');
+   assert.deepEqual(autoPlan.wms_bbox,[autoPlan.projected_bbox[1],autoPlan.projected_bbox[0],autoPlan.projected_bbox[3],autoPlan.projected_bbox[2]]);
+   await chooseByAria('Зона WMS',autoPlan.crs);await click('#wmsProjectionPlan');
+   await until('!!document.querySelector("[aria-label=\\"Подтверждённая проекция WMS\\"]") && document.querySelector("#exportWms")?.disabled===false','native manual WMS zone plan');
+   const manualPlan=await evaluate('window.__projectedWmsPlan');assert.equal(manualPlan.crs,autoPlan.crs);
+   await click('#exportWms');
+   await waitFor(()=>evaluate('Array.from(document.querySelectorAll(".export-pane .notice")).some(e=>e.textContent.includes("Получен один WMS PNG 512 × 512 px"))'),'projected native WMS original',1000);
+   const projectedFile=await waitFor(async()=>{try{return await readFile(join(profile,'map-wms-512x512.png'));}catch{return null;}},'physical projected PNG',200);
+   assert.equal(projectedFile.readUInt32BE(16),512);assert.equal(projectedFile.readUInt32BE(20),512);
+   const q=new URL((await evaluate('window.__wmsRequests'))[1].url).searchParams;
+   assert.equal(q.get('VERSION'),'1.3.0');assert.equal(q.get('CRS'),manualPlan.crs);assert.equal(q.get('BBOX'),manualPlan.wms_bbox.join(','));
+   await screenshot('wms-projected-gsk2011-desktop');
+   const wrong=registry.projections.find(p=>p.family==='gsk2011'&&p.zone!==7);
+   if(wrong){await chooseByAria('Зона WMS',wrong.crs);await click('#wmsProjectionPlan');await until('Array.from(document.querySelectorAll(".export-pane .notice")).some(e=>e.textContent.includes("Не удалось подтвердить зону"))','invalid manual zone rejected');assert.ok(await evaluate('document.querySelector("#exportWms").disabled'));}
+   console.log('STUDIO WMS PROJECTION BROWSER PASS: actual GSK2011 registry, auto and manual zone7, WMS1.3 north/east axis, one original PNG, wrong zone rejection');
+   await chooseByAria('Проекция WMS','mercator');await chooseByAria('Версия WMS','1.1.1');
+   await enter(wmsWidth,'10000');await enter(wmsHeight,'10000');await exactRegion(10000,10000);
+  }
+
+  await viewport(390,844);if(!await evaluate('!!document.querySelector(".right-dock.drawer-open")'))await click('button[aria-label="Инспектор"]');
+  assert.ok(await evaluate(noOverflow));await screenshot('wms-10000-controls-mobile');
+  console.log('STUDIO WMS LARGE BROWSER PASS: one exact native GET BBOX, original 2049x1024 PNG, capability-driven 10000 validation, mobile');
+ }else{
+  await until(`document.querySelector(${JSON.stringify(wmsWidth)})?.max==="2048"`,'conservative WMS fallback');
+  await enter(wmsWidth,'2049');await enter(wmsHeight,'1024');
+  assert.ok(await evaluate('document.querySelector("#exportWms").disabled'));
+  console.log('STUDIO WMS BROWSER: large capability unavailable, preserves 2048 fallback');
+ }
  assert.deepEqual(exceptions,[],'no unhandled browser exceptions');
  console.log('STUDIO GUIDE BROWSER PASS: desktop/mobile guide, search, Escape, project fallback, real export tab, docs links and no overflow');
 } catch(error){console.error(stderr);throw error;}

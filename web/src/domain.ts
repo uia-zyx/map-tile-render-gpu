@@ -220,17 +220,36 @@ export const tileCount=(t:TileRange)=>(t.x_max-t.x_min+1)*(t.y_max-t.y_min+1);
 /** WMS server limits (src/wms.rs), distinct from the limits on ZIP layer groups.
  * Estimate the source resolution selected by the server, not a render promise. */
 export const WMS_MAX_LAYERS=32,WMS_MAX_TILES=128,WMS_MAX_DIM=2048;
-export function wmsPlan(b:Bounds|null,width:number,height:number,layerCount:number){
- if(!validBounds(b)||![width,height].every(v=>Number.isInteger(v)&&v>=1&&v<=WMS_MAX_DIM)||!Number.isInteger(layerCount)||layerCount<1||layerCount>WMS_MAX_LAYERS)return null;
+export type WmsLimits={max_dim:number;max_pixels:number;max_tiles:number;max_layer_tiles:number;max_layers:number;small_max_dim:number;small_max_layer_tiles:number;max_seconds:number;large_native_resolution:boolean};
+export const WMS_LEGACY_LIMITS:WmsLimits={max_dim:WMS_MAX_DIM,max_pixels:WMS_MAX_DIM**2,max_tiles:WMS_MAX_TILES,max_layer_tiles:WMS_MAX_TILES,max_layers:WMS_MAX_LAYERS,small_max_dim:WMS_MAX_DIM,small_max_layer_tiles:WMS_MAX_TILES,max_seconds:0,large_native_resolution:false};
+/** Only advertise large WMS when the corresponding scoped server advertises
+ * its exact bounded capabilities; missing, disabled or malformed means legacy. */
+export function parseWmsLimits(raw:unknown):WmsLimits|null{
+ if(!raw||typeof raw!=='object'||Array.isArray(raw))return null;
+ const v=raw as Record<string,unknown>,n=(x:unknown,a:number,b:number):x is number=>typeof x==='number'&&Number.isInteger(x)&&x>=a&&x<=b;
+ if(v.available!==true||v.format!=='image/png'||v.large_native_resolution!==true||!Array.isArray(v.crs)||!v.crs.includes('EPSG:3857')||!Array.isArray(v.versions)||!v.versions.includes('1.1.1')||!n(v.max_dim,2048,10000)||!n(v.max_pixels,2048**2,100000000)||!n(v.max_tiles,128,4096)||!n(v.max_layer_tiles,128,65536)||!n(v.max_layers,1,32)||v.small_max_dim!==2048||!n(v.small_max_layer_tiles,1,128)||!n(v.max_seconds,1,1800))return null;
+ return {max_dim:v.max_dim,max_pixels:v.max_pixels,max_tiles:v.max_tiles,max_layer_tiles:v.max_layer_tiles,max_layers:v.max_layers,small_max_dim:v.small_max_dim,small_max_layer_tiles:v.small_max_layer_tiles,max_seconds:v.max_seconds,large_native_resolution:true};
+}
+export function wmsSizeValid(width:number,height:number,limits:WmsLimits=WMS_LEGACY_LIMITS){
+ return [width,height].every(v=>Number.isInteger(v)&&v>=1&&v<=limits.max_dim)&&width*height<=limits.max_pixels;
+}
+export type WmsPlan={zoom:number;requestedZoom:number;tiles:number;layerTiles:number;large?:true};
+export function wmsPlan(b:Bounds|null,width:number,height:number,layerCount:number,limits:WmsLimits=WMS_LEGACY_LIMITS):WmsPlan|null{
+ if(!validBounds(b)||!wmsSizeValid(width,height,limits)||!Number.isInteger(layerCount)||layerCount<1||layerCount>limits.max_layers)return null;
  const near=(v:number)=>Math.abs(v-Math.round(v))<=1e-8?Math.round(v):v;
  const resolution=Math.min((b[2]-b[0])/width,(b[3]-b[1])/height);
  const requestedZoom=clamp(Math.ceil(near(Math.log2(WORLD/(256*resolution)))),0,MAX_ZOOM);
+ const large=Math.max(width,height)>limits.small_max_dim;
+ if(large&&!limits.large_native_resolution)return null;
  for(let z=requestedZoom;z>=0;z--){
-  const n=2**z,span=WORLD/n;
-  const x0=clamp(Math.floor(near((b[0]+HALF)/span)),0,n-1),y0=clamp(Math.floor(near((HALF-b[3])/span)),0,n-1);
-  const x1=clamp(Math.max(x0,Math.ceil(near((b[2]+HALF)/span))-1),0,n-1),y1=clamp(Math.max(y0,Math.ceil(near((HALF-b[1])/span))-1),0,n-1);
+  const n=2**z,span=WORLD/n,margin=large?span/256:0;
+  // Large native rendering requires a one-source-pixel margin for sampling.
+  // Never lower its requested zoom: refuse a request beyond the work budget.
+  const x0=clamp(Math.floor(near((Math.max(-HALF,b[0]-margin)+HALF)/span)),0,n-1),y0=clamp(Math.floor(near((HALF-Math.min(HALF,b[3]+margin))/span)),0,n-1);
+  const x1=clamp(Math.max(x0,Math.ceil(near((Math.min(HALF,b[2]+margin)+HALF)/span))-1),0,n-1),y1=clamp(Math.max(y0,Math.ceil(near((HALF-Math.max(-HALF,b[1]-margin))/span))-1),0,n-1);
   const tiles=(x1-x0+1)*(y1-y0+1),layerTiles=tiles*layerCount;
-  if(layerTiles<=WMS_MAX_TILES)return {zoom:z,requestedZoom,tiles,layerTiles};
+  if(large)return tiles<=limits.max_tiles&&layerTiles<=limits.max_layer_tiles?{zoom:z,requestedZoom,tiles,layerTiles,large:true}:null;
+  if(layerTiles<=limits.small_max_layer_tiles)return {zoom:z,requestedZoom,tiles,layerTiles};
  }
  return null;
 }
@@ -239,7 +258,8 @@ export function wmsPlan(b:Bounds|null,width:number,height:number,layerCount:numb
 export function wmsFailureMessage(status:number,body:string){
  if(status===503)return 'Сервер занят отрисовкой карты. Дождитесь окончания загрузки и повторите скачивание.';
  if(status===504)return 'Истекло время отрисовки. Уменьшите область, размер PNG или число слоёв и повторите.';
- return `HTTP ${status} · ${body.slice(0,180)}`;
+ const error=body.match(/<ServiceException(?:\s[^>]*)?>([\s\S]*?)<\/ServiceException>/i)?.[1]?.replace(/<[^>]+>/g,' ').replace(/\s+/g,' ').trim()??body;
+ return `HTTP ${status} · ${error.slice(0,180)}`;
 }
 
 export function exportPart(range:TileRange,layerCount:number,maxTiles:number,index:number){

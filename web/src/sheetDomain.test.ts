@@ -44,6 +44,20 @@ describe('cartographic sheets',()=>{
   expect(parseSheetPlan({...plan,crs:'unknown'},req,caps)).toBeNull();
   expect(parseSheetPlan({...plan,map_rect:[1000,1000,10000,8000]},req,caps)).toBeNull();
  });
+ it('accepts derived DPI only for an advertised indexed series and exact chosen CRS',()=>{
+  const seriesCaps=parseSheetCaps({...caps,series_modes:['auto','custom'],min_actual_dpi:36})!;
+  const registry=[{crs:'EPSG:28407',family:'sk42' as const,zone:7,projection:'Пулково',axis_order:'north_east' as const,central_meridian:39,area:{west:36,south:0,east:42,north:80,name:'Зона 7'}}];
+  const req=buildSheetRequest({...args,caps:seriesCaps,projectionFamily:'sk42',projectionCrs:'EPSG:28407',registry,series:'auto'}).request!;
+  expect(req.series).toBe('auto');expect(req.crs).toBe('EPSG:28407');
+  const plan={template:'soviet',crs:'EPSG:28407',projection:'Пулково',scale:25000,dpi:120,requested_dpi:300,pixels:10000,map_rect:[1000,1000,8000,8000],projected_bbox:[1,2,3,4],ground_width_m:40000,ground_height_m:40000,source_zoom:16,tile_count:64,warning:'',legend_layers:['Гидрография'],render_layers:['water'],series:'sk42_indexed',sheet_index:'N-37-X',geographic_bounds:[37,55,37.5,55.25]};
+  expect(parseSheetPlan(plan,req,seriesCaps,registry)).toEqual(plan);
+  expect(parseSheetPlan({...plan,dpi:35},req,seriesCaps,registry)).toBeNull();
+  expect(parseSheetPlan({...plan,requested_dpi:299},req,seriesCaps,registry)).toBeNull();
+  expect(parseSheetPlan({...plan,crs:'EPSG:28408'},req,seriesCaps,registry)).toBeNull();
+  const custom=buildSheetRequest({...args,caps:seriesCaps,series:'custom'}).request!;
+  expect(parseSheetPlan({...plan,series:'custom_metric',sheet_index:null},custom,seriesCaps)).toBeNull();
+  expect(parseSheetPlan({...plan,dpi:300,series:'custom_metric',sheet_index:null},custom,seriesCaps)).not.toBeNull();
+ });
  it('verifies original PNG dimensions from IHDR without a canvas or image scaling',()=>{
   const b=new Uint8Array(24);b.set([137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82]);const dv=new DataView(b.buffer);dv.setUint32(16,10000);dv.setUint32(20,10000);
   expect(pngDimensions(b)).toEqual([10000,10000]);

@@ -11,11 +11,25 @@
 
 <p align="center"><a href="docs/showcase/overview.webp"><img src="docs/showcase/hero.webp" alt="Монако: рельеф, горизонтали, застройка и побережье Средиземного моря — реальный WMS-рендер" width="100%"></a></p>
 
-**От исходных геоданных к читаемой карте.** Собственный сервер отрисовки формирует XYZ-тайлы и WMS-изображения из локальных файлов или PostGIS. В браузерной студии можно организовать слои, настроить символы, генерализацию, подписи и отмывку рельефа, сохранить проект и экспортировать карту. Геометрия поддерживает CPU- и wgpu-рендер; сложные символы, подписи и GDAL-обработка выполняются на CPU.
+**От исходных геоданных к читаемой карте.** Независимый собственный Rust-движок отрисовывает XYZ-тайлы, WMS-изображения и картографические листы из локальных файлов или PostGIS. Рендер не зависит от сторонних готовых карт. В браузерной студии можно организовать слои, настроить символы, генерализацию, подписи и отмывку рельефа, сохранить проект и экспортировать карту. Геометрия поддерживает CPU- и wgpu-рендер; сложные символы, подписи и GDAL-обработка выполняются на CPU.
 
-| 26 тематических слоёв в примере | 10 536 геометрий Monaco OSM | XYZ / WMS / ZIP |
+| 26 тематических слоёв в примере | 10 536 геометрий в примере Монако | XYZ / WMS / ZIP |
 | :---: | :---: | :---: |
-| 4 пресета · 66 автоматических знаков | 15 новых WMS-панелей · горизонтали 20 / 100 м | Геореференция EPSG:3857 |
+| 4 пресета · 66 автоматических знаков | 15 новых WMS-панелей · горизонтали 20 / 100 м | Проекции, масштабы и листы |
+
+## Картографические листы и WMS
+
+В Studio откройте **Экспорт → Картографический лист**. Выберите советское, европейское или американское оформление, масштаб 1:25 000, 1:50 000, 1:100 000 или 1:200 000 (также 1:24 000 для формата 7,5′), разрешение 2K–10K. Серверная разграфка показывает номенклатуру и реальный DPI, если серия поддерживается; произвольный метрический лист не выдаётся за официальную серию. Сервер подтверждает реальную координатную зону, границы, физический масштаб и DPI, затем формирует оригинальный PNG с рамкой, координатной сеткой, легендой и масштабом. Это независимые гражданские стили, а не официальные карты государственных служб.
+
+| Реальный пример Тулы | Система координат | Подтверждённый оригинал |
+| :--- | :--- | :--- |
+| Советский лист | Пулково 1942 / Гаусс — Крюгер, зона 7 | 3000 × 3000 px |
+| Европейский адаптированный лист | WGS 84 / UTM 37N | 3000 × 3000 px |
+| Американский адаптированный квадрангл 7,5′ | WGS 84 / UTM 37N, не NAD83 | 10000 × 10000 px |
+
+[Скачать три реальных PNG из проверочного прогона](https://github.com/uia-zyx/map-tile-render-gpu/actions/runs/51757624594/artifacts/17839068899). Исходные данные и атрибуция сохранены в результатах. Для другого масштаба или координат используйте план листа в Studio.
+
+**Экспорт → WMS / XYZ** предназначен для одной выбранной области и независимых ширины/высоты PNG. При подтверждённом сервером расширенном WMS доступны размеры до 10 000 × 10 000 px; региональная проекция и зона выбираются по установленному реестру. Один GetMap возвращает одну картинку — без клиентской сборки тайлов.
 
 ## Галерея карт
 
@@ -43,7 +57,7 @@
 <table>
 <tr>
 <td width="50%" valign="top"><a href="docs/showcase/gallery/russian-topo-z15.webp"><img src="docs/showcase/gallery/russian-topo-z15.webp" alt="Русская топография — Монако с высоты · Z15" width="100%"></a><br><strong>Русская топография</strong><br>Коричневые кварталы, чёрные здания, белые дороги в застройке и оранжевые вне неё; монохромные знаки с обводкой рендерера.</td>
-<td width="50%" valign="top"><a href="docs/showcase/gallery/osm-overview-z15.webp"><img src="docs/showcase/gallery/osm-overview-z15.webp" alt="OSM-inspired — Монако с высоты · Z15" width="100%"></a><br><strong>OSM-inspired</strong><br>Контрастная транспортная и городская карта.</td>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/osm-overview-z15.webp"><img src="docs/showcase/gallery/osm-overview-z15.webp" alt="Городской контраст — Монако с высоты · Z15" width="100%"></a><br><strong>Городской контраст</strong><br>Контрастная транспортная и городская карта.</td>
 </tr>
 <tr>
 <td width="50%" valign="top"><a href="docs/showcase/gallery/usgs-civil-z15.webp"><img src="docs/showcase/gallery/usgs-civil-z15.webp" alt="USGS-inspired — Монако с высоты · Z15" width="100%"></a><br><strong>USGS-inspired</strong><br>Сдержанная природно-топографическая палитра.</td>
@@ -58,7 +72,7 @@
 <table>
 <tr>
 <td width="50%" valign="top"><a href="docs/showcase/gallery/russian-topo-z17.webp"><img src="docs/showcase/gallery/russian-topo-z17.webp" alt="Русская топография — Порт Эркюль · Z17" width="100%"></a><br><strong>Русская топография</strong></td>
-<td width="50%" valign="top"><a href="docs/showcase/gallery/osm-overview-z17.webp"><img src="docs/showcase/gallery/osm-overview-z17.webp" alt="OSM-inspired — Порт Эркюль · Z17" width="100%"></a><br><strong>OSM-inspired</strong></td>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/osm-overview-z17.webp"><img src="docs/showcase/gallery/osm-overview-z17.webp" alt="Городской контраст — Порт Эркюль · Z17" width="100%"></a><br><strong>Городской контраст</strong></td>
 </tr>
 <tr>
 <td width="50%" valign="top"><a href="docs/showcase/gallery/usgs-civil-z17.webp"><img src="docs/showcase/gallery/usgs-civil-z17.webp" alt="USGS-inspired — Порт Эркюль · Z17" width="100%"></a><br><strong>USGS-inspired</strong></td>
@@ -73,7 +87,7 @@
 <table>
 <tr>
 <td width="50%" valign="top"><a href="docs/showcase/gallery/russian-topo-z19.webp"><img src="docs/showcase/gallery/russian-topo-z19.webp" alt="Русская топография — Монте-Карло · Z19" width="100%"></a><br><strong>Русская топография</strong></td>
-<td width="50%" valign="top"><a href="docs/showcase/gallery/osm-overview-z19.webp"><img src="docs/showcase/gallery/osm-overview-z19.webp" alt="OSM-inspired — Монте-Карло · Z19" width="100%"></a><br><strong>OSM-inspired</strong></td>
+<td width="50%" valign="top"><a href="docs/showcase/gallery/osm-overview-z19.webp"><img src="docs/showcase/gallery/osm-overview-z19.webp" alt="Городской контраст — Монте-Карло · Z19" width="100%"></a><br><strong>Городской контраст</strong></td>
 </tr>
 <tr>
 <td width="50%" valign="top"><a href="docs/showcase/gallery/usgs-civil-z19.webp"><img src="docs/showcase/gallery/usgs-civil-z19.webp" alt="USGS-inspired — Монте-Карло · Z19" width="100%"></a><br><strong>USGS-inspired</strong></td>
@@ -87,9 +101,9 @@
 
 Один исходный XYZ-фрагмент для четырёх пресетов без растровой отмывки. Отдельно проверены все 80 сочетаний стиля и зума 1–20 на закреплённой выгрузке Монако.
 
-| Русская топография | OSM-inspired | USGS-inspired | Европейский |
+| Русская топография | Городской контраст | USGS-inspired | Европейский |
 | :---: | :---: | :---: | :---: |
-| [![Русская топография](docs/showcase/preset-russian-topo-z20.webp)](docs/showcase/preset-russian-topo-z20.webp) | [![OSM-inspired](docs/showcase/preset-osm-overview-z20.webp)](docs/showcase/preset-osm-overview-z20.webp) | [![USGS-inspired](docs/showcase/preset-usgs-civil-z20.webp)](docs/showcase/preset-usgs-civil-z20.webp) | [![Европейский](docs/showcase/preset-european-topo-z20.webp)](docs/showcase/preset-european-topo-z20.webp) |
+| [![Русская топография](docs/showcase/preset-russian-topo-z20.webp)](docs/showcase/preset-russian-topo-z20.webp) | [![Городской контраст](docs/showcase/preset-osm-overview-z20.webp)](docs/showcase/preset-osm-overview-z20.webp) | [![USGS-inspired](docs/showcase/preset-usgs-civil-z20.webp)](docs/showcase/preset-usgs-civil-z20.webp) | [![Европейский](docs/showcase/preset-european-topo-z20.webp)](docs/showcase/preset-european-topo-z20.webp) |
 
 ### Как устроен теневой рельеф
 
@@ -296,7 +310,7 @@ Vulkan, который сообщает тип адаптера. Для Windows/
 - Редактор стиля: fill/stroke/point RGBA, толщина/радиус в пикселях, прозрачность, локальные шаблоны, порядок и видимость слоёв. Серверное конфигурирование через JSON; черновые изменения просмотра не меняют активную карту до явного сохранения проекта.
 - Упрощение линий (0.5 px), агрегация лишь явно помеченных `building` маленьких полигонов (до 2.5 px) по глобально выровненной 4 px сетке на z≤13; одиночные здания сохраняются. Это ограниченная эвристика, не топологически полная генерализация.
 - Стилизованный демонстрационный набор данных (не реальные геоданные), топографическая цветовая палитра и условный рельеф. Вдохновлён советскими картографическими принципами, не сертифицированный топографический лист. См. [ГКИНП 05-029-84 §44/48](https://files.stroyinf.ru/Data2/1/4293849/4293849307.htm) и [условные знаки 1983 г.](https://eztf.lu.lv/fileadmin/user_upload/lu_portal/projekti/gzzf/Kartes/Apzimejumi_un_informacija/symbols_25k.pdf).
-- WMS 1.1.1/1.3.0 ограниченного профиля: GetCapabilities, GetMap, EPSG:3857, PNG до 2048×2048, до 32 слоёв и не более 128 операций layer×tile (4 параллельные пространственные плитки в одном WMS, общий лимит 8 tile-задач); произвольная область в 3857 composited из XYZ. Не заявляется полный стандарт OGC: [WMS](https://www.ogc.org/standards/wms/). Панель WMS в студии допускает полный 26-слойный пример Монако, показывает оценку выбранного исходного XYZ-уровня и предупреждает, если бюджет операций снизит детализацию; итоговые размеры PNG сохраняются. Лимит ZIP по группам слоёв — отдельный.
+- WMS 1.1.1/1.3.0 ограниченного профиля: GetCapabilities, GetMap, одна область и один PNG. Обычный EPSG:3857 до 2048×2048 и 128 операций layer×tile; расширенный WMS (проверяйте GET /wms/capabilities) до 10000×10000 с отдельными ограничениями тайлов, операций и времени. GET /wms/projections перечисляет фактически доступные CRS; POST /wms/plan проверяет зону и возвращает точные проецированные границы/порядок осей для выбранной версии WMS. Большой запрос не снижает расчётную детализацию автоматически. Не заявляется полный стандарт OGC: [WMS](https://www.ogc.org/standards/wms/). Лимит ZIP по группам слоёв — отдельный.
 - Кеш обычных PNG тайлов: корневая карта до 256 записей/64 МиБ, каждый снимок активного проекта до 128 записей/16 МиБ, все проектные снимки вместе до 64 МиБ буферов (включая вытесненные снимки, ещё обслуживающие запросы). TTL 30 секунд; пользовательские варианты стиля не кешируются сервером, чтобы не вытеснять обычные тайлы. [Измерения LRU](docs/performance-cache.md). До восьми параллельных задач; остальным HTTP 503 (повторить). Невалидные координаты/стили возвращают 400.
 
 - Временный предпросмотр отмывки зарегистрированной ЦМР на карте (многослойный режим): прозрачные тени и блики, геопривязка EPSG:3857, регулировка интенсивности, переход к области и удаление. Скачивание GeoTIFF остаётся отдельным действием; предпросмотр не изменяет опубликованные тайлы. [Документация](docs/terrain.md).
@@ -329,7 +343,7 @@ curl 'http://localhost:8080/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPS
 
 [Сравнительный аудит и программа развития](docs/competitive-audit.md) — датированный срез текущего профиля и сопоставление с MapServer, QGIS, GeoServer, MapLibre и другими системами; приоритеты, критерии проверки и ограничения. Это план, а не утверждение о полной совместимости.
 
-- MVT/PBF выдаётся по опциональному geometry-only профилю; отсутствуют атрибуты/ID и расширенная стилизация MVT. Нет WMTS, WFS, GetFeatureInfo, SLD, QGIS/MapServer mapfile, внешних WMS/XYZ адаптеров, растровой GPU перепроекции, полного каталога сложных условных знаков, полноценного topology-aware dissolve/union, редактирования геометрии/трансформаций, многопроекционного WMS. GeoJSON через антимеридиан должен быть предварительно разбит согласно RFC 7946.
+- MVT/PBF выдаётся по опциональному geometry-only профилю; отсутствуют атрибуты/ID и расширенная стилизация MVT. Нет WMTS, WFS, GetFeatureInfo, SLD, QGIS/MapServer mapfile, внешних WMS/XYZ адаптеров, растровой GPU перепроекции, полного каталога сложных условных знаков, полноценного topology-aware dissolve/union, редактирования геометрии/трансформаций; WMS ограничен зарегистрированными проекциями и одной зоной на запрос. GeoJSON через антимеридиан должен быть предварительно разбит согласно RFC 7946.
 - Набор слоёв сейчас ограничен 128; локальный вектор загружается в память, PostGIS отбирается per tile. Миллионы объектов требуют MVT/пространственного SQL persistence, сегментированных индексов, кэшей и load testing; миллионы слоёв требуют каталога/пагинации, а не одного JSON. Не заявляется промышленная масштабируемость.
 - Следующие этапы: более развитые типизированные правила/map styles (поклассовые symbolizers, fallback и легенды; группы, zoom и типизированные фильтры уже доступны в активных проектах), расширенная типографика и сложные карты условных знаков, истинная картографическая генерализация и пространства с различными CRS; WMS/XYZ серверные sources, тайловый экспорт больших областей через bounded очередь; GPU compute для растра и геометрии, reusable GPU batch buffers, профилирование.
 - OpenAI-compatible style generator реализован как выключенная по умолчанию опция (см. ниже). MCP интеграция остаётся следующим этапом; внешний провайдер не вызывается без явной настройки и запроса оператора.
@@ -339,7 +353,7 @@ curl 'http://localhost:8080/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPS
 
 Расширенный редактор условных знаков: составные линии (casing + inner stroke), штриховка полигонов (глобальная фаза между XYZ, отверстия), четыре формы точечных знаков с привязкой center/bottom, перевод мм в пиксели. `MAP_CONFIG=config.civil.example.json` (локально) или `MAP_CONFIG=/app/config.civil.example.json docker compose up --build` — оригинальный демонстрационный пресет, вдохновлённый топографической картографией; не полная реализация официальных условных знаков 1983 года.
 
-В последней локальной проверке пройдены 127 Rust-тестов с AI-провайдером, 34 frontend-теста и 80 WMS-комбинаций стилей и масштабов. Браузерный E2E в этой среде не запускался из-за недоступного Chromium. [CI](https://github.com/uia-zyx/map-tile-render-gpu/actions/runs/51449380485) включает сборку и запуск корневого Compose, реальный пример Monaco с PostGIS и повторным импортом, типизированный PostGIS-фильтр на тестовой БД, программные backend Vulkan/OpenGL, HTTP XYZ/WMS/ZIP, проекты, символы, DEM и локальный mock AI/PDF. GPU здесь не физический. Для дополнительной PostGIS integration используйте отдельную тестовую БД и MAP_TILE_TEST_POSTGIS_DSN (без секретов в репозитории).
+В подтверждённом прогоне листов пройдены 84 frontend-теста, реальный браузер Chromium с оригинальным PNG и DPI, а отдельный региональный прогон сформировал реальные листы Тулы, включая 10000 × 10000. [CI интерфейса](https://github.com/uia-zyx/map-tile-render-gpu/actions/runs/51757711872), [региональный CI](https://github.com/uia-zyx/map-tile-render-gpu/actions/runs/51757624594). Тестовая инфраструктура включает сборку и запуск корневого Compose, реальный пример Monaco с PostGIS и повторным импортом, типизированный PostGIS-фильтр на тестовой БД, программные backend Vulkan/OpenGL, HTTP XYZ/WMS/ZIP, проекты, символы, DEM и локальный mock AI/PDF. GPU здесь не физический. Для дополнительной PostGIS integration используйте отдельную тестовую БД и MAP_TILE_TEST_POSTGIS_DSN (без секретов в репозитории).
 
 
 ```sh

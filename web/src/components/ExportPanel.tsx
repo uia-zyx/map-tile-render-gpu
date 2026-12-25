@@ -1,16 +1,28 @@
-import {useEffect,useMemo,useState} from 'react';
-import {Download,FileJson,Image,SquareDashed,LocateFixed,Layers3} from 'lucide-react';
+import {useEffect,useMemo,useRef,useState} from 'react';
+import {Download,FileJson,Image,SquareDashed,LocateFixed,Layers3,X} from 'lucide-react';
 import type {Bounds,ExportCaps,Layer,Renderer} from '../types';
-import {clamp,download,layerAtZoom,wmsScaleDenominator,scaleIncludes,exportPart,tileCount,tileRange,tileUrl,validBounds,validCaps,wmsPlan,wmsFailureMessage,WMS_MAX_LAYERS,WMS_MAX_DIM,WMS_MAX_TILES} from '../domain';
-import {optionalJson} from '../api';
+import {clamp,download,layerAtZoom,wmsScaleDenominator,scaleIncludes,exportPart,tileCount,tileRange,tileUrl,validBounds,validCaps,wmsPlan,wmsFailureMessage,wmsSizeValid,parseWmsLimits,WMS_LEGACY_LIMITS,type WmsLimits} from '../domain';
+import {optionalJson,postJson} from '../api';
+import {familyNames,familyProjections,projectionChoice,geographicBounds,parseProjectionRegistry,projectedWmsRequest,parseProjectedWmsPlan,type ProjectionFamily,type ProjectionRecord,type ProjectedWmsPlan,type WmsVersion} from '../projectionDomain';
 import {SheetPanel} from './SheetPanel';
+import {pngDimensions} from '../sheetDomain';
 import {applyWmsShared,compositeIsDraft,compositeTileUrl,sharedLayerLimit,type SharedComposite} from '../sharedComposite';
 type Props={single:boolean;shared?:SharedComposite|null;prefix?:string;layers:Layer[];renderer:Renderer;paper:boolean;zoom:number;bounds:Bounds|null;selecting:boolean;onBounds:(b:Bounds|null)=>void;selectRegion:()=>void;viewRegion:()=>void};
 export function ExportPanel(p:Props){
  const [format,setFormat]=useState<'sheet'|'technical'>('sheet');
  const [coords,setCoords]=useState<string[]>(['','','','']),[w,setW]=useState(1024),[h,setH]=useState(768),[caps,setCaps]=useState<ExportCaps|null>(null),[busy,setBusy]=useState(false),[status,setStatus]=useState(''),[group,setGroup]=useState(0),[part,setPart]=useState(0);
- useEffect(()=>{setCoords(p.bounds?p.bounds.map(v=>String(Math.round(v*100)/100)):['','','','']);if(p.bounds){const ratio=(p.bounds[2]-p.bounds[0])/(p.bounds[3]-p.bounds[1]);setW(ratio>=1?1024:clamp(Math.round(1024*ratio),1,2048));setH(ratio>=1?clamp(Math.round(1024/ratio),1,2048):1024);}setPart(0);},[p.bounds]);
+ const [wmsLimits,setWmsLimits]=useState<WmsLimits>(WMS_LEGACY_LIMITS),[wmsChecking,setWmsChecking]=useState(true);
+ const [projections,setProjections]=useState<ProjectionRecord[]>([]),[projectionFamily,setProjectionFamily]=useState<ProjectionFamily>('mercator'),[targetCrs,setTargetCrs]=useState(''),[version,setVersion]=useState<WmsVersion>('1.1.1');
+ const [projectedPlan,setProjectedPlan]=useState<{signature:string;value:ProjectedWmsPlan}|null>(null),[projectionBusy,setProjectionBusy]=useState(false);
+ const wmsRequest=useRef<AbortController|null>(null),projectionRequest=useRef<AbortController|null>(null),sizeTouched=useRef(false),projectionSignatureRef=useRef('');
+ useEffect(()=>{setCoords(p.bounds?p.bounds.map(String):['','','','']);if(p.bounds&&!sizeTouched.current){const ratio=(p.bounds[2]-p.bounds[0])/(p.bounds[3]-p.bounds[1]);setW(ratio>=1?1024:clamp(Math.round(1024*ratio),1,2048));setH(ratio>=1?clamp(Math.round(1024/ratio),1,2048):1024);}setPart(0);},[p.bounds]);
  useEffect(()=>{const ctrl=new AbortController();optionalJson<unknown>((p.prefix??'')+'/exports/xyz/capabilities',ctrl.signal).then(v=>setCaps(validCaps(v)?v:null)).catch(()=>setCaps(null));return()=>ctrl.abort();},[p.prefix]);
+ useEffect(()=>{
+  const ctrl=new AbortController();setWmsChecking(true);setWmsLimits(WMS_LEGACY_LIMITS);setProjections([]);setProjectionFamily('mercator');setTargetCrs('');setProjectedPlan(null);
+  optionalJson<unknown>((p.prefix??'')+'/wms/capabilities',ctrl.signal).then(raw=>{if(!ctrl.signal.aborted)setWmsLimits(parseWmsLimits(raw)??WMS_LEGACY_LIMITS);}).catch(()=>{}).finally(()=>{if(!ctrl.signal.aborted)setWmsChecking(false);});
+  optionalJson<unknown>((p.prefix??'')+'/wms/projections',ctrl.signal).then(raw=>{if(!ctrl.signal.aborted)setProjections(parseProjectionRegistry(raw));}).catch(()=>{});
+  return()=>{ctrl.abort();wmsRequest.current?.abort();wmsRequest.current=null;projectionRequest.current?.abort();projectionRequest.current=null;};
+ },[p.prefix]);
  const blocked=p.single&&(!p.shared||compositeIsDraft(p.shared)||p.shared.layers.length>32);
  const active=p.layers.filter(l=>l.visible&&l.opacity>0),xyz=p.single?active:active.filter(l=>layerAtZoom(l,p.zoom)),valid=validBounds(p.bounds),range=valid?tileRange(p.bounds!,p.zoom):null,count=range?tileCount(range):0;
  const exportLimit=caps?(p.single?sharedLayerLimit(caps.max_shared_layers):caps.max_layers):0;
@@ -19,16 +31,50 @@ export function ExportPanel(p:Props){
  const partition=useMemo(()=>caps&&range&&chosen.length?exportPart(range,chosen.length,caps.max_tiles,part):null,[caps,range?.x_min,range?.x_max,range?.y_min,range?.y_max,chosen.length,part]);
  function editCoord(i:number,value:string){const next=[...coords];next[i]=value;setCoords(next);}
  function applyCoords(){const b=coords.map(Number);if(coords.some(v=>!v.trim())||!validBounds(b)){setStatus('Укажите корректные границы EPSG:3857');return;}p.onBounds(b);setStatus('Область обновлена.');}
- const wms=wmsPlan(p.bounds,w,h,active.length);
- async function exportWms(){
-  if(blocked||!wms||!p.bounds||busy)return;setBusy(true);setStatus('Сервер формирует PNG…');
-  const q=new URLSearchParams({SERVICE:'WMS',VERSION:'1.1.1',REQUEST:'GetMap',SRS:'EPSG:3857',BBOX:p.bounds!.join(','),WIDTH:String(w),HEIGHT:String(h),LAYERS:active.map(l=>l.id).join(','),STYLES:'',FORMAT:'image/png',TRANSPARENT:p.paper?'FALSE':'TRUE'});
-  if(p.paper)q.set('BGCOLOR','0xF4EDDD');if(p.renderer!=='auto')q.set('renderer',p.renderer);if(p.shared)applyWmsShared(q,p.shared);
-  try{const r=await fetch((p.prefix??'')+'/wms?'+q);if(!r.ok||!r.headers.get('content-type')?.includes('image/png'))throw Error(wmsFailureMessage(r.status,await r.text()));download(await r.blob(),'map-wms-'+w+'x'+h+'.png');setStatus('PNG получен и передан на скачивание.');}catch(e){setStatus('Не удалось сформировать PNG: '+(e instanceof Error?e.message:'ошибка'));}finally{setBusy(false);}
+ const projected=projectionFamily!=='mercator',geo=geographicBounds(p.bounds),wms=projected?null:wmsPlan(p.bounds,w,h,active.length,wmsLimits),wmsSizeOk=wmsSizeValid(w,h,wmsLimits),largeWms=Math.max(w,h)>wmsLimits.small_max_dim;
+ const availableFamilies=(Object.keys(familyNames) as ProjectionFamily[]).filter(f=>f==='mercator'||wmsLimits.large_native_resolution&&projections.some(q=>q.family===f));
+ const zoneChoices=familyProjections(projections,projectionFamily),selectedZone=zoneChoices.find(q=>q.crs===targetCrs);
+ const projRequest=projectedWmsRequest(p.bounds,w,h,version,projectionFamily,targetCrs,projections,wmsLimits,active.length),projSignature=projRequest?JSON.stringify(projRequest):'';
+ const readyProjection=projectedPlan?.signature===projSignature?projectedPlan.value:null;
+ const projBudget=!!readyProjection&&active.length>=1&&active.length<=wmsLimits.max_layers&&readyProjection.tile_count*active.length<=wmsLimits.max_layer_tiles;
+ const renderReady=projected?projBudget:!!wms;
+ useEffect(()=>{
+  if(projectionSignatureRef.current===projSignature)return;
+  projectionSignatureRef.current=projSignature;
+  projectionRequest.current?.abort();projectionRequest.current=null;setProjectionBusy(false);setProjectedPlan(null);
+ },[projSignature]);
+ function chooseProjection(f:ProjectionFamily){setProjectionFamily(f);setTargetCrs('');setStatus('');}
+ function cancelProjection(){projectionRequest.current?.abort();projectionRequest.current=null;setProjectionBusy(false);setStatus('Проверка зоны отменена.');}
+ async function checkProjection(){
+  if(!projRequest||busy||projectionBusy)return;const ctrl=new AbortController();projectionRequest.current=ctrl;setProjectionBusy(true);setProjectedPlan(null);setStatus('Сервер рассчитывает границы в выбранной зоне…');
+  try{const raw=await postJson<unknown>((p.prefix??'')+'/wms/plan',projRequest,ctrl.signal);if(ctrl.signal.aborted||projectionRequest.current!==ctrl)return;
+   const verified=parseProjectedWmsPlan(raw,projRequest,projections,wmsLimits);if(!verified)throw Error('Сервер вернул несогласованные границы, оси CRS или лимиты.');
+   setProjectedPlan({signature:projSignature,value:verified});setStatus('Зона и BBOX подтверждены сервером.');
+  }catch(e){if(!ctrl.signal.aborted&&projectionRequest.current===ctrl)setStatus('Не удалось подтвердить зону: '+(e instanceof Error?e.message:'ошибка'));}
+  finally{if(projectionRequest.current===ctrl){projectionRequest.current=null;setProjectionBusy(false);}}
  }
- function plan(){if(blocked||!range||!xyz.length)return;const composite=p.shared?{format:'xyz-composite-plan-v1',crs:'EPSG:3857',bbox:p.bounds,zoom:p.zoom,tile_size:256,tile_range:range,tiles:count,shared_declutter:p.shared,url:compositeTileUrl(p.shared,p.renderer,p.prefix,true),note:'План общего PNG, изображения не включены.'}:null;download(new Blob([JSON.stringify(composite??{format:'xyz-render-plan-v1',crs:'EPSG:3857',bbox:p.bounds,zoom:p.zoom,tile_size:256,tile_range:range,tiles_per_layer:count,layers:xyz.map(l=>({id:l.id,title:l.title,opacity:l.opacity,url:tileUrl(l,p.renderer,true,p.prefix)})),note:'План описывает запросы, тайлы не включены.'},null,2)],{type:'application/json'}),'xyz-plan-z'+p.zoom+'.json');setStatus('План XYZ передан на скачивание; изображения не рендерились.');}
+ function cancelWms(){wmsRequest.current?.abort();wmsRequest.current=null;setBusy(false);setStatus('Ожидание файла отменено. Сервер может закончить уже начатую отрисовку.');}
+ async function exportWms(){
+  if(blocked||!renderReady||!p.bounds||busy||projectionBusy)return;
+  const ctrl=new AbortController(),width=w,height=h,bbox=projected?readyProjection!.wms_bbox.slice():[...p.bounds],ids=active.map(l=>l.id),crs=projected?readyProjection!.crs:'EPSG:3857';
+  wmsRequest.current=ctrl;setBusy(true);setStatus('Сервер формирует один PNG '+width+' × '+height+' px. Большая карта может занять несколько минут.');
+  const q=new URLSearchParams({SERVICE:'WMS',VERSION:version,REQUEST:'GetMap',[version==='1.3.0'?'CRS':'SRS']:crs,BBOX:bbox.join(','),WIDTH:String(width),HEIGHT:String(height),LAYERS:ids.join(','),STYLES:'',FORMAT:'image/png',TRANSPARENT:p.paper?'FALSE':'TRUE'});
+  if(p.paper)q.set('BGCOLOR','0xF4EDDD');if(p.renderer!=='auto')q.set('renderer',p.renderer);if(p.shared)applyWmsShared(q,p.shared);
+  try{
+   const r=await fetch((p.prefix??'')+'/wms?'+q,{signal:ctrl.signal});
+   if(!r.ok)throw Error(wmsFailureMessage(r.status,await r.text()));
+   if(!r.headers.get('content-type')?.includes('image/png'))throw Error('Сервер не вернул PNG.');
+   const blob=await r.blob();if(ctrl.signal.aborted||wmsRequest.current!==ctrl)return;
+   const dimensions=pngDimensions(new Uint8Array(await blob.slice(0,24).arrayBuffer()));
+   if(dimensions?.[0]!==width||dimensions?.[1]!==height)throw Error('Размер PNG не совпадает с запрошенными шириной и высотой.');
+   if(ctrl.signal.aborted||wmsRequest.current!==ctrl)return;
+   download(blob,'map-wms-'+width+'x'+height+'.png');setStatus('Получен один WMS PNG '+width+' × '+height+' px. Файл передан на скачивание.');
+  }catch(e){if(!ctrl.signal.aborted&&wmsRequest.current===ctrl)setStatus('Не удалось сформировать PNG: '+(e instanceof Error?e.message:'ошибка'));}
+  finally{if(wmsRequest.current===ctrl){wmsRequest.current=null;setBusy(false);}}
+ }
+ function plan(){if(busy||blocked||!range||!xyz.length)return;const composite=p.shared?{format:'xyz-composite-plan-v1',crs:'EPSG:3857',bbox:p.bounds,zoom:p.zoom,tile_size:256,tile_range:range,tiles:count,shared_declutter:p.shared,url:compositeTileUrl(p.shared,p.renderer,p.prefix,true),note:'План общего PNG, изображения не включены.'}:null;download(new Blob([JSON.stringify(composite??{format:'xyz-render-plan-v1',crs:'EPSG:3857',bbox:p.bounds,zoom:p.zoom,tile_size:256,tile_range:range,tiles_per_layer:count,layers:xyz.map(l=>({id:l.id,title:l.title,opacity:l.opacity,url:tileUrl(l,p.renderer,true,p.prefix)})),note:'План описывает запросы, тайлы не включены.'},null,2)],{type:'application/json'}),'xyz-plan-z'+p.zoom+'.json');setStatus('План XYZ передан на скачивание; изображения не рендерились.');}
  function zip(){
-  if(blocked||!caps||!partition||!chosen.length||p.shared&&!caps.shared_composite)return;
+  if(busy||blocked||!caps||!partition||!chosen.length||p.shared&&!caps.shared_composite)return;
   const request={zoom:p.zoom,tile_range:partition.range,...(partition.parts===1?{bbox:p.bounds}:{}),layers:p.shared?p.shared.layers.map(id=>({id})):chosen.map(l=>({id:l.id,style:l.override??null,opacity:l.opacity})),renderer:p.renderer,...(p.shared?{shared_declutter:{buffer:p.shared.buffer,priorities:p.shared.priorities}}:{})};
   const form=document.createElement('form');form.method='POST';form.action=(p.prefix??'')+'/exports/xyz/download';form.target='_blank';form.style.display='none';
   const field=document.createElement('input');field.type='hidden';field.name='request';field.value=JSON.stringify(request);form.appendChild(field);document.body.appendChild(form);form.submit();form.remove();
@@ -45,15 +91,26 @@ export function ExportPanel(p:Props){
   <details className="inspector-section"><summary>Координаты области · EPSG:3857</summary><div className="field-grid region-grid">{['Запад, м','Юг, м','Восток, м','Север, м'].map((l,i)=><label className="field" key={l}>{l}<input type="number" step="any" value={coords[i]} onChange={e=>editCoord(i,e.target.value)}/></label>)}</div>
   <div className="field-grid"><button className="secondary" onClick={applyCoords}>Применить границы</button><button className="text-button" onClick={()=>p.onBounds(null)}>Сбросить</button></div></details>
   <section id="export-sheet-panel" role="tabpanel" aria-labelledby="export-sheet-tab" hidden={format!=='sheet'}>
-   <SheetPanel active={format==='sheet'} prefix={p.prefix??''} bounds={p.bounds} layers={active} renderer={p.renderer} shared={p.shared} single={p.single}/>
+   <SheetPanel active={format==='sheet'} prefix={p.prefix??''} bounds={p.bounds} layers={active} renderer={p.renderer} shared={p.shared} single={p.single} projections={projections}/>
   </section>
   <section id="export-technical-panel" role="tabpanel" aria-labelledby="export-technical-tab" hidden={format!=='technical'}>
   {blocked&&<div className="notice" role="status">Экспорт единой карты требует от 1 до 32 видимых слоёв и сохранённых стилей/прозрачности. Режим не переключается автоматически.</div>}
   {!blocked&&valid&&range?<div className="export-estimate" id="regionEstimate"><span className="eyebrow"><Layers3 size={14}/> XYZ z{p.zoom}</span><strong>{(count*(p.shared?1:xyz.length)).toLocaleString('ru-RU')} <small>PNG тайлов</small></strong><span>{p.shared?`Общий PNG · ${xyz.length} слоёв`:`${count.toLocaleString('ru-RU')} на слой · ${xyz.length} слоёв на масштабе`}</span></div>:<p className="muted small" id="regionEstimate">{blocked?"Общий экспорт недоступен.":"Область не выбрана."}</p>}
-  <div className="inspector-section"><div className="section-title"><Image size={16}/> PNG · WMS</div><div className="field-grid"><label className="field">Ширина, px<input type="number" min="1" max={WMS_MAX_DIM} value={w} onChange={e=>setW(Number(e.target.value))}/></label><label className="field">Высота, px<input type="number" min="1" max={WMS_MAX_DIM} value={h} onChange={e=>setH(Number(e.target.value))}/></label></div>
-   <p className="small muted">WMS использует серверные стили и прозрачность; не включает черновики редактора. Лимит {WMS_MAX_DIM}×{WMS_MAX_DIM}, до {WMS_MAX_LAYERS} слоёв и {WMS_MAX_TILES} операций слой×тайл. {p.shared&&"Включена общая раскладка; итоговые размеры могут менять выбранный сервером уровень XYZ."}</p>
-   {wms?<p id="wmsEstimate" className="small muted">Оценка: {active.length} слоёв · 1:{Math.round(wmsScaleDenominator(p.bounds!,w,h)).toLocaleString("ru-RU")} · в диапазоне {active.filter(l=>scaleIncludes(l,wmsScaleDenominator(p.bounds!,w,h))&&wms.zoom>=l.min_zoom&&wms.zoom<=l.max_zoom).length} · XYZ z{wms.zoom} · {wms.layerTiles}/{WMS_MAX_TILES} операций.{wms.zoom<wms.requestedZoom&&<strong> Для соблюдения бюджета детализация снизится с z{wms.requestedZoom}; размер PNG не изменится, размеры знаков и надписей могут измениться при масштабировании.</strong>}</p>:active.length>WMS_MAX_LAYERS?<p id="wmsEstimate" className="small muted">Выбрано {active.length} слоёв. Отключите лишние (максимум {WMS_MAX_LAYERS}).</p>:null}
-   <button id="exportWms" className="primary wide" disabled={blocked||!wms||busy} onClick={exportWms}><Download size={16}/>{busy?'Готовим PNG…':'Скачать PNG'}</button>
+  <div className="inspector-section"><div className="section-title"><Image size={16}/> WMS · одна область, один PNG</div>
+   <label className="field">Проекция WMS<select aria-label="Проекция WMS" value={projectionFamily} onChange={e=>chooseProjection(e.target.value as ProjectionFamily)} disabled={busy||projectionBusy}>{availableFamilies.map(f=><option key={f} value={f}>{familyNames[f]}</option>)}</select></label>
+   {projected&&<><label className="field">Зона проекции<select aria-label="Зона WMS" value={targetCrs} onChange={e=>{setTargetCrs(e.target.value);setStatus('');}} disabled={busy||projectionBusy}><option value="">Автоматически по области</option>{zoneChoices.map(q=><option key={q.crs} value={q.crs}>{projectionChoice(q)}</option>)}</select></label>
+    {selectedZone&&<p className="small muted">{selectedZone.area.name} · долгота {selectedZone.area.west}°…{selectedZone.area.east}°{selectedZone.area.west>selectedZone.area.east?' (через антимеридиан)':''}</p>}
+    <p className="small muted">Весь лист должен находиться в одной допустимой зоне. Сервер проверит охват и рассчитает точный BBOX; при пересечении границы зоны уменьшите область.</p></>}
+   <label className="field">Версия WMS<select aria-label="Версия WMS" value={version} onChange={e=>setVersion(e.target.value as WmsVersion)} disabled={busy||projectionBusy}><option value="1.1.1">1.1.1 · восток, север</option><option value="1.3.0">1.3.0 · порядок осей CRS</option></select></label>
+   {geo&&<div className="small muted" aria-label="Выбранная географическая область">Область WGS 84 (запад, юг, восток, север): <strong>{geo.map(v=>v.toFixed(6)).join('; ')}</strong></div>}
+   <div className="field-grid"><label className="field">Ширина, px<input aria-label="Ширина WMS, px" type="number" min="1" max={wmsLimits.max_dim} step="1" value={w} onChange={e=>{sizeTouched.current=true;setW(Number(e.target.value));}}/></label><label className="field">Высота, px<input aria-label="Высота WMS, px" type="number" min="1" max={wmsLimits.max_dim} step="1" value={h} onChange={e=>{sizeTouched.current=true;setH(Number(e.target.value));}}/></label></div>
+   <p className="small muted">Выбранная область и размеры передаются одним GetMap. Сервер возвращает единственное изображение без нарезки или склейки в браузере. Используются сохранённые стили и прозрачность.</p>
+   <p className="small muted" id="wmsCapability">{wmsChecking?'Проверяем лимит WMS…':wmsLimits.large_native_resolution?'Сервер подтвердил большой экспорт.':'Расширенный лимит не подтверждён; используется безопасный обычный WMS.'} До {wmsLimits.max_dim} × {wmsLimits.max_dim} px, {wmsLimits.max_layers} слоёв.</p>
+   {!wmsSizeOk?<p className="small warning-text" id="wmsEstimate">Укажите целые размеры от 1 до {wmsLimits.max_dim} px, не более {wmsLimits.max_pixels.toLocaleString('ru-RU')} пикселей.</p>:active.length<1||active.length>wmsLimits.max_layers?<p className="small warning-text" id="wmsEstimate">Выбрано {active.length} слоёв. Допустимо от 1 до {wmsLimits.max_layers}.</p>:!valid?<p className="small muted" id="wmsEstimate">Выберите область на карте или текущий вид.</p>:projected?<><button id="wmsProjectionPlan" className="secondary wide" disabled={!projRequest||busy||projectionBusy} onClick={checkProjection}><SquareDashed size={16}/> Проверить зону и границы</button>
+    {readyProjection&&<section className="sheet-plan" aria-label="Подтверждённая проекция WMS"><strong className="sheet-plan-heading">Зона подтверждена</strong><dl><dt>Проекция</dt><dd>{readyProjection.crs} · {readyProjection.projection}</dd><dt>Зона</dt><dd>{readyProjection.zone??'—'}</dd><dt>Границы E/N, м</dt><dd>{readyProjection.projected_bbox.map(v=>v.toLocaleString('ru-RU',{maximumFractionDigits:3})).join('; ')}</dd><dt>BBOX WMS {version}</dt><dd>{readyProjection.wms_bbox.join('; ')} · {version==='1.3.0'&&readyProjection.axis_order==='north_east'?'север, восток':'восток, север'}</dd><dt>Масштаб</dt><dd>1:{Math.round(readyProjection.scale_denominator).toLocaleString('ru-RU')}</dd><dt>Работа</dt><dd>XYZ z{readyProjection.source_zoom} · {readyProjection.tile_count} тайлов · {readyProjection.tile_count*active.length}/{wmsLimits.max_layer_tiles} операций (оценка)</dd></dl>{readyProjection.warning&&<p className="warning-text small">{readyProjection.warning}</p>}{!projBudget&&<p className="warning-text small">Выбранные слои превышают расчётный бюджет; уменьшите их число.</p>}</section>}
+    {!readyProjection&&<p className="small muted">Сначала подтвердите серверные границы и проекцию.</p>}</>:wms?<p id="wmsEstimate" className="small muted">Оценка: {active.length} слоёв · 1:{Math.round(wmsScaleDenominator(p.bounds!,w,h)).toLocaleString("ru-RU")} · в диапазоне {active.filter(l=>scaleIncludes(l,wmsScaleDenominator(p.bounds!,w,h))&&wms.zoom>=l.min_zoom&&wms.zoom<=l.max_zoom).length} · XYZ z{wms.zoom} · {wms.large?wms.tiles+'/'+wmsLimits.max_tiles+' тайлов, '+wms.layerTiles+'/'+wmsLimits.max_layer_tiles:wms.layerTiles+'/'+wmsLimits.small_max_layer_tiles} операций слой×тайл.{wms.large?<strong> Большой WMS не снижает расчётную детализацию для соблюдения бюджета; сервер может отклонить слишком сложный запрос.</strong>:wms.zoom<wms.requestedZoom&&<strong> Для соблюдения бюджета детализация снизится с z{wms.requestedZoom}; размер PNG не изменится, размеры знаков и надписей могут измениться при масштабировании.</strong>}</p>:<p className="small warning-text" id="wmsEstimate">{largeWms?'Выбранная область, размер и слои превышают расчётный бюджет большого WMS. Уменьшите размер или область, отключите часть слоёв. Детализация не будет снижена автоматически.':'Не удалось уложить запрос в лимит WMS.'}</p>}
+   <button id="exportWms" className="primary wide" disabled={blocked||!renderReady||busy||projectionBusy} onClick={exportWms}><Download size={16}/>{busy?'Готовим PNG…':'Скачать один PNG'}</button>
+   {busy&&<button type="button" className="secondary wide" onClick={cancelWms}><X size={15}/> Отменить ожидание</button>}{projectionBusy&&<button type="button" className="secondary wide" onClick={cancelProjection}><X size={15}/> Отменить проверку</button>}
   </div>
   <div className="inspector-section"><div className="section-title"><Download size={16}/> Пакет тайлов · ZIP</div>
    {!caps?<p className="muted small">Серверный ZIP-экспорт недоступен. Можно скачать план запросов ниже.</p>:<>
@@ -61,9 +118,9 @@ export function ExportPanel(p:Props){
     {p.shared&&xyz.length>exportLimit&&<p className="small muted">Общий архив не делится по слоям. Уменьшите число слоёв до {exportLimit}.</p>}
     {groups>1&&<label className="field">Группа слоёв из {groups}<input type="number" min={1} max={groups} value={idx+1} onChange={e=>{setGroup(clamp(Math.floor(Number(e.target.value)||1)-1,0,groups-1));setPart(0);}}/></label>}
     {partition&&partition.parts>1&&<label className="field">Часть области из {partition.parts.toLocaleString('ru-RU')}<input type="number" min={1} max={partition.parts} value={Math.min(part,partition.parts-1)+1} onChange={e=>setPart(clamp(Math.floor(Number(e.target.value)||1)-1,0,partition.parts-1))}/><span className="small muted">{tileCount(partition.range)*(p.shared?1:chosen.length)} тайлов в выбранной части</span></label>}
-    <button className="primary wide" disabled={blocked||!partition||!xyz.length||!!p.shared&&!caps.shared_composite} onClick={zip}><Download size={16}/> Скачать ZIP с PNG</button>
+    <button className="primary wide" disabled={busy||blocked||!partition||!xyz.length||!!p.shared&&!caps.shared_composite} onClick={zip}><Download size={16}/> Скачать ZIP с PNG</button>
    </>}
-   <button className="secondary wide" id="exportXyz" onClick={plan} disabled={blocked||!range||!xyz.length}><FileJson size={16}/> Скачать план XYZ</button><p className="small muted">План содержит только адреса запросов. Изображения в JSON не входят.</p>
+   <button className="secondary wide" id="exportXyz" onClick={plan} disabled={busy||blocked||!range||!xyz.length}><FileJson size={16}/> Скачать план XYZ</button><p className="small muted">План содержит только адреса запросов. Изображения в JSON не входят.</p>
   </div>
   </section>
   {status&&<div className="notice" role="status">{status}</div>}

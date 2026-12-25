@@ -269,3 +269,5 @@
 .sheet-layout-card>small{font-size:10px;color:var(--muted)}
 .sheet-plan ul{padding-left:17px;margin:5px 0;max-height:100px;overflow:auto;font-size:11px}
 .sheet-layer-order{min-width:0;font-size:11px}.sheet-layer-order summary{cursor:pointer;font-weight:650}.sheet-layer-order ol{padding-left:22px;max-height:120px;overflow:auto;overflow-wrap:anywhere;margin:6px 0}
+
+.sheet-presets{display:flex;flex-wrap:wrap;gap:4px;min-width:0}.sheet-presets button{min-height:28px;font-size:11px;padding:4px 7px;flex:0 1 auto}.sheet-presets button[aria-pressed=true]{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}

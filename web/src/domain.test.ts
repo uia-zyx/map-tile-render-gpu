@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {formatScale,scaleRangeLabel,tileScaleDenominator,validScaleRange,scaleIncludes,layerAtZoom,availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan,wmsFailureMessage,pointAssetPreviewLayout,pointAssetSizeForPixels,clampPointAssetSize,pointAssetPixels,validLabelFields,buildingAggregationState,buildingClosingGap} from './domain';
+import {formatScale,scaleRangeLabel,tileScaleDenominator,validScaleRange,scaleIncludes,layerAtZoom,availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan,wmsFailureMessage,wmsSizeValid,parseWmsLimits,WMS_LEGACY_LIMITS,pointAssetPreviewLayout,pointAssetSizeForPixels,clampPointAssetSize,pointAssetPixels,validLabelFields,buildingAggregationState,buildingClosingGap} from './domain';
 const style={fill:[.1,.2,.3,.4],stroke:[0,0,0,1],point:[1,0,0,1],width:1,radius:3,generalize:true};
 describe('cartographic client invariants',()=>{
  it('normalizes categorical fill and point outlines without dropping them during basic edits',()=>{
@@ -61,12 +61,29 @@ describe('cartographic client invariants',()=>{
   for(const n of [0,2049,1.5,Infinity])expect(wmsPlan(bbox,n,512,19)).toBeNull();
   expect(wmsPlan(null,512,512,19)).toBeNull();
  });
+ it('only enables large WMS with an exact capability and keeps the old conservative fallback',()=>{
+  const raw={available:true,max_dim:10000,max_pixels:100000000,max_tiles:4096,max_layer_tiles:65536,max_layers:32,small_max_dim:2048,small_max_layer_tiles:128,max_seconds:1800,crs:['EPSG:3857'],versions:['1.1.1','1.3.0'],large_native_resolution:true,format:'image/png'};
+  const limits=parseWmsLimits(raw)!;
+  expect(limits.max_dim).toBe(10000);expect(wmsSizeValid(10000,10000,limits)).toBe(true);
+  expect(wmsSizeValid(10001,10000,limits)).toBe(false);expect(wmsSizeValid(1.5,1024,limits)).toBe(false);
+  expect(wmsSizeValid(2049,2048,WMS_LEGACY_LIMITS)).toBe(false);
+  expect(parseWmsLimits({...raw,available:false})).toBeNull();expect(parseWmsLimits({...raw,max_dim:10001})).toBeNull();expect(parseWmsLimits({...raw,large_native_resolution:false})).toBeNull();
+  const span=2*HALF/(256*2**18)*10000;
+  const bbox:[number,number,number,number]=[826895.77,5425041.64,826895.77+span,5425041.64+span];
+  const large=wmsPlan(bbox,10000,10000,6,limits)!;
+  expect(large.large).toBe(true);expect(large.zoom).toBe(large.requestedZoom);expect(large.layerTiles).toBeLessThanOrEqual(limits.max_layer_tiles);
+  // A deliberately extreme ratio must be rejected, never downgraded.
+  expect(wmsPlan([-1,-HALF,1,HALF],10000,1,32,limits)).toBeNull();
+  expect(wmsPlan(bbox,2049,1024,6)).toBeNull();
+  expect(wmsPlan(bbox,2048,2048,6,limits)).toEqual(wmsPlan(bbox,2048,2048,6));
+ });
  it('explains bounded WMS admission and timeout without raw XML',()=>{
   const xml='<ServiceExceptionReport>WMS renderer busy; retry</ServiceExceptionReport>';
   expect(wmsFailureMessage(503,xml)).toContain('повторите скачивание');
   expect(wmsFailureMessage(503,xml)).not.toContain('ServiceExceptionReport');
   expect(wmsFailureMessage(504,xml)).toContain('Уменьшите область');
   expect(wmsFailureMessage(400,'x'.repeat(300))).toBe('HTTP 400 · '+'x'.repeat(180));
+  expect(wmsFailureMessage(400,'<ServiceExceptionReport><ServiceException code="InvalidDimensionValue">Too many tiles</ServiceException></ServiceExceptionReport>')).toBe('HTTP 400 · Too many tiles');
  });
  it('partitions full-world z14 without enumerating tiles',()=>{const r=tileRange([-HALF,-HALF,HALF,HALF],14);expect(tileCount(r)).toBe(16384**2);const first=exportPart(r,4,4096,0),last=exportPart(r,4,4096,first.parts-1);expect(first.parts).toBe(262144);expect(tileCount(last.range)*4).toBeLessThanOrEqual(4096);expect(last.range.x_max).toBe(16383);expect(last.range.y_max).toBe(16383);});
  it('rejects invalid extent and enumerates exact tile cover',()=>{expect(validBounds([1,0,0,2])).toBe(false);expect(validBounds([-HALF-1,0,0,2])).toBe(false);expect(tileRange([-HALF,0,0,HALF],1)).toEqual({x_min:0,x_max:0,y_min:0,y_max:0});});
