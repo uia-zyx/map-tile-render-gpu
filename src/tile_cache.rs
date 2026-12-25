@@ -103,6 +103,7 @@ impl<K: Eq + Hash> ByteCache<K> {
         self.remove_bytes(expired.capacity());
         None
     }
+    pub(super) fn remove(&mut self,key:&K){if let Some((_,data))=self.entries.pop(key){self.remove_bytes(data.capacity());}}
     pub(super) fn put(&mut self, key: K, data: Arc<Vec<u8>>) {
         if self.ttl.is_zero() {
             return;
@@ -147,6 +148,10 @@ mod tests {
         Arc::new(vec![1; n])
     }
 
+    #[test]
+    fn exact_cache_removal_releases_only_that_entry(){
+        let global=CacheBudget::new(128);let mut cache=TilePngCache::new(8,128,global.clone());cache.put(k(1),data(32));cache.put(k(2),data(24));cache.remove(&k(1));assert!(cache.get_fresh(&k(1)).is_none());assert_eq!(cache.get_fresh(&k(2)).unwrap().len(),24);assert_eq!(global.used.load(Ordering::Relaxed),24);
+    }
     #[test]
     fn generic_source_bytes_ttl_and_disabled_cache_are_bounded() {
         let global = CacheBudget::new(128);

@@ -72,6 +72,8 @@ jobs:
             ('Filtered private','hide','NEVER_SEND_SECRET',ST_Transform(ST_SetSRID(ST_MakePoint(37.6,55.7),4326),3857));
           CREATE INDEX inspect_places_geom_idx ON map_tile_test.inspect_places USING gist (geom);
           INSERT INTO map_tile_test.inspect_places SELECT 'Page '||i,'show','NEVER_SEND_SECRET',ST_Transform(ST_SetSRID(ST_MakePoint(38.0+i*0.001,55.7),4326),3857) FROM generate_series(1,23) i;
+          CREATE TABLE map_tile_test.restricted_diagnostics (id text PRIMARY KEY,geom geometry(Point,3857) NOT NULL);
+          INSERT INTO map_tile_test.restricted_diagnostics VALUES ('private-fixture',ST_SetSRID(ST_MakePoint(0,0),3857));
           CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
           GRANT SELECT ON map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.zoom_features,map_tile_test.zoom_literal,map_tile_test.inspect_places TO map_reader;
@@ -88,6 +90,9 @@ jobs:
           /usr/bin/python3 tests/project_ai_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/workspace_browser_fixture.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/feature_info_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
+          docker exec "$container" psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c 'CREATE DATABASE map_diagnostics_second TEMPLATE map_test;'
+          export MAP_TILE_TEST_DIAGNOSTICS_SECOND_DSN="${MAP_TILE_TEST_POSTGIS_DSN/dbname=map_test/dbname=map_diagnostics_second}"
+          /usr/bin/python3 tests/partial_composite_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/project_dem_http_smoke.py target/debug/map-tile-render-gpu
       - run: 'cargo test --locked --features ai-provider ai::'
       - run: 'cargo test --locked --features ai-provider ai_chat::'

@@ -1,5 +1,7 @@
 //! Explicit composite XYZ/WMS mode; independent per-layer routes unchanged.
 use super::*;
+use super::diagnostics::{self,SourceRenderFailure};
+use map_tile_render_gpu::source_failure::{SourceFailure,SourceFailureKind};
 use futures_util::{stream, StreamExt};
 use map_tile_render_gpu::{
     geometry::{RoadNetworkMesh, Vertex},
@@ -89,6 +91,8 @@ pub(super) struct CompositePreview {
     renderer: Option<String>,
     buffer: Option<f64>,
     priorities: Option<Vec<i32>>,
+    #[serde(default)] recover_sources:bool,
+    #[serde(default)] fresh:bool,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,7 +116,7 @@ fn indices(s: &Shared, ids: &[String]) -> ApiResult<Vec<usize>> {
         })
         .collect()
 }
-async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_guard: Option<super::metatile::MetaGuard>) -> ApiResult<Arc<Scene>> {
+async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_guard: Option<super::metatile::MetaGuard>,fresh:bool,memo:Option<&source_cache::FailureMemo>) -> Result<Arc<Scene>,SourceRenderFailure> {
     let l = &s.layers[idx];
     if let Some(local) = &l.scene {
         return Ok(local.clone());
@@ -130,12 +134,12 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
             .query_padding_for_zoom(tile.z)
             .max(SHARED_QUERY_PADDING),
     );
-    let j = source_cache::fetch(
+    let j = source_cache::fetch_diagnostic(
         s,
         idx,
         bbox,
         style.feature_zoom.as_ref().map(|r| (r, tile.z)),
-        None,
+        None,fresh,memo,
     )
     .await?;
     tokio::task::spawn_blocking(move || {
@@ -145,7 +149,17 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
     })
     .await
     .map_err(|e| fail(e.into()))?
-    .map_err(fail)
+    .map_err(|e|{let kind=e.downcast_ref::<SourceFailure>().map(|f|f.0);let strict=fail(e);match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}})
+}
+#[derive(Clone,Copy,Default)]
+struct RecoveryMode{enabled:bool,fresh:bool}
+struct RenderOutcome{image:image::RgbaImage,report:Option<diagnostics::Report>}
+enum PendingSource{
+    Ready(usize,i32,Option<Arc<Scene>>,Option<(Arc<Vec<u8>>,Duration)>,Style,f32,BlendMode),
+    Omitted{idx:usize,kind:SourceFailureKind,source_idx:usize},
+}
+fn layer_issue(s:&Shared,idx:usize,source_idx:usize,kind:SourceFailureKind)->diagnostics::LayerIssue{
+    diagnostics::LayerIssue{layer_id:s.layers[idx].cfg.id.clone(),source_alias:s.layers[source_idx].catalog_leaf.as_ref().map(|b|b.source_id().to_owned()),code:kind,mask_source_id:(source_idx!=idx).then(||s.layers[source_idx].cfg.id.clone())}
 }
 struct Prepared {
     id: String,
@@ -438,6 +452,11 @@ async fn shared_tile_preview(
     scale: f64,
     meta_guard: Option<super::metatile::MetaGuard>,
 ) -> ApiResult<image::RgbaImage> {
+    Ok(shared_tile_preview_outcome(s,tile,ids,opt,gpu,overrides,scale,meta_guard,RecoveryMode::default()).await?.image)
+}
+async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&SharedOptions,gpu:bool,
+    overrides:&HashMap<usize,PreviewLayer>,scale:f64,meta_guard:Option<super::metatile::MetaGuard>,recovery:RecoveryMode)->ApiResult<RenderOutcome>{
+    if recovery.enabled&&tile.is_metatile(){return Err(bad("partial preview is only supported for ordinary XYZ tiles"));}
     let indices = indices(s, ids)?;
     if indices.len() != opt.priorities.len() {
         return Err(bad("invalid shared layer count"));
@@ -468,10 +487,12 @@ async fn shared_tile_preview(
                 && tile.z >= cfg.min_zoom
                 && tile.z <= cfg.max_zoom
                 && cfg.scale_range().includes(scale)
-        });
+        }).collect::<Vec<_>>();
+    let requested=requests.len();let mut issues=Vec::new();
+    let memo=recovery.enabled.then(||Arc::new(source_cache::FailureMemo::default()));
     let pending = stream::iter(requests)
         .map(|(idx, priority)| {
-            let meta_guard=meta_guard.clone();
+            let meta_guard=meta_guard.clone();let memo=memo.clone();
             async move {
             let layer = &s.layers[idx];
             let draft = overrides.get(&idx);
@@ -503,12 +524,19 @@ async fn shared_tile_preview(
             } else {
                 let source = s.clone();
                 let query_style = style.clone();
-                let scene = SourceTask(tokio::spawn(async move {
-                    prepare_scene(&source, idx, tile, &query_style, meta_guard).await
+                // Keep source failure identity through the ordered buffer;
+                // strict callers never omit, and unknown renderer failures
+                // remain fatal. Only the explicit preview policy may continue.
+                let result = SourceTask(tokio::spawn(async move {
+                    Ok::<_,ApiError>(prepare_scene(&source,idx,tile,&query_style,meta_guard,recovery.fresh,memo.as_deref()).await)
                 })).join().await?;
+                let scene=match result{
+                    Ok(scene)=>scene,
+                    Err(error)=>{if recovery.enabled{if let Some((kind,source_idx))=error.recoverable(){return Ok(PendingSource::Omitted{idx,kind,source_idx});}}return Err(error.strict());}
+                };
                 (Some(scene), None)
             };
-            Ok::<_, ApiError>((idx, priority, scene, prefetched_raster, style, opacity, blend_mode))
+            Ok::<_, ApiError>(PendingSource::Ready(idx, priority, scene, prefetched_raster, style, opacity, blend_mode))
             }
         })
         .buffered(2);
@@ -518,7 +546,10 @@ async fn shared_tile_preview(
         let next = pending.next().await;
         stages.source_wait += started.elapsed();
         let Some(prepared_source) = next else { break; };
-        let (idx, priority, scene, prefetched_raster, style, opacity, blend_mode) = prepared_source?;
+        let (idx, priority, scene, prefetched_raster, style, opacity, blend_mode) = match prepared_source?{
+            PendingSource::Ready(idx,priority,scene,raster,style,opacity,blend)=>(idx,priority,scene,raster,style,opacity,blend),
+            PendingSource::Omitted{idx,kind,source_idx}=>{issues.push(layer_issue(s,idx,source_idx,kind));continue;}
+        };
         let cfg = &s.layers[idx].cfg;
         let raster_bytes = if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) {
             append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
@@ -539,9 +570,14 @@ async fn shared_tile_preview(
             }
         } else {
             let started = Instant::now();
-            let mask_id = atlas
-                .resolve(s, idx, tile, style.spatial_mask.as_ref(), true)
-                .await?;
+            let mask_id=match atlas.resolve_diagnostic(s,idx,tile,style.spatial_mask.as_ref(),true,recovery.fresh,memo.as_deref()).await{
+                Ok(id)=>id,
+                Err(error)=>{if recovery.enabled{if let Some((kind,source_idx))=error.recoverable(){
+                    // A missing include/exclude/inverted mask must never draw
+                    // the target's unmasked geometry or collision candidates.
+                    issues.push(layer_issue(s,idx,source_idx,kind));continue;
+                }}return Err(error.strict());}
+            };
             let scene = scene.ok_or_else(|| bad("missing prepared vector source"))?;
             let marker = if let Some(m) = &style.point_asset {
                 let store = s.patterns.clone();
@@ -723,7 +759,8 @@ async fn shared_tile_preview(
     .map_err(fail)?;
     stages.overlay += started.elapsed();
     if !gpu && profile_enabled() { stages.report(profile_started.elapsed(), painted); }
-    Ok(image)
+    let report=if issues.is_empty(){None}else{Some(diagnostics::Report::new(diagnostics::DiagnosticTile{z:tile.z,x:tile.x,y:tile.y},requested,requested.checked_sub(issues.len()).ok_or_else(||bad("invalid partial render count"))?,issues).ok_or_else(||bad("invalid partial render report"))?)};
+    Ok(RenderOutcome{image,report})
 }
 
 pub(super) async fn composite_xyz(
@@ -796,6 +833,14 @@ pub(super) async fn composite_preview(
         }
     }
     let gpu = s.use_gpu(req.renderer.as_deref())?;
+    if req.fresh&&!req.recover_sources{return Err(bad("fresh requires recover_sources"));}
+    if req.recover_sources{
+        if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"partial preview disabled in public viewer".into()));}
+        let (bytes,hit,receipt)=render_png_outcome(&s,tile,&ids,&opts,gpu,overrides,false,None,RecoveryMode{enabled:true,fresh:req.fresh}).await?;
+        let mut response=composite_response(bytes.as_ref().clone(),hit);
+        if let Some(id)=receipt{response.headers_mut().insert("x-map-partial",header::HeaderValue::from_static("true"));response.headers_mut().insert("x-map-diagnostic",header::HeaderValue::from_str(&id).map_err(bad)?);}
+        return Ok(response);
+    }
     render_composite(&s, tile, &ids, &opts, gpu, overrides).await
 }
 
@@ -846,6 +891,11 @@ async fn render_png(
     wait: bool,
     meta_guard: Option<super::metatile::MetaGuard>,
 ) -> ApiResult<(Arc<Vec<u8>>, bool)> {
+    let (bytes,hit,receipt)=render_png_outcome(s,tile,ids,opts,gpu,overrides,wait,meta_guard,RecoveryMode::default()).await?;
+    debug_assert!(receipt.is_none());Ok((bytes,hit))
+}
+async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOptions,gpu:bool,
+    overrides:HashMap<usize,PreviewLayer>,wait:bool,meta_guard:Option<super::metatile::MetaGuard>,recovery:RecoveryMode)->ApiResult<(Arc<Vec<u8>>,bool,Option<String>)>{
     let layers = indices(s, ids)?;
     let key = if overrides.is_empty() {
         Some(tile_cache::Key::Composite {
@@ -858,9 +908,7 @@ async fn render_png(
     } else {
         None
     };
-    if let Some(data) = fresh_png(s, key.as_ref()) {
-        return Ok((data, true));
-    }
+    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()){return Ok((data,true,None));}}
     // Saved composite ZIP already waits for the bounded shared work slot;
     // interactive requests retain immediate busy rejection and 60s timeout.
     let admission = if wait {
@@ -878,20 +926,10 @@ async fn render_png(
         })?
     };
     // A previous request may have populated the cache while we waited.
-    if let Some(data) = fresh_png(s, key.as_ref()) {
-        return Ok((data, true));
-    }
-    let render = shared_tile_preview(
-        s,
-        tile,
-        ids,
-        opts,
-        gpu,
-        &overrides,
-        super::scale_visibility::xyz(tile.z),
-        meta_guard.clone(),
-    );
-    let img = if wait {
+    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()){return Ok((data,true,None));}}
+    if recovery.fresh {if let Some(k)=key.as_ref(){s.cache.lock().unwrap().remove(k);}}
+    let render = shared_tile_preview_outcome(s,tile,ids,opts,gpu,&overrides,super::scale_visibility::xyz(tile.z),meta_guard.clone(),recovery);
+    let outcome = if wait {
         render.await?
     } else {
         tokio::time::timeout(std::time::Duration::from_secs(60), render)
@@ -903,6 +941,7 @@ async fn render_png(
                 )
             })??
     };
+    let RenderOutcome{image:img,report}=outcome;
     let bytes = tokio::task::spawn_blocking(move || {
         // Cancellation must not release a still-running PNG encoder's slot.
         let _admission = admission;
@@ -917,10 +956,13 @@ async fn render_png(
     .await
     .map_err(|e| fail(e.into()))?
     .map_err(fail)?;
-    if let Some(key) = key {
-        s.cache.lock().unwrap().put(key, bytes.clone());
-    }
-    Ok((bytes, false))
+    let receipt=if let Some(report)=report{
+        // A partial PNG is never a full-tile cache entry, even with no style
+        // overrides. Discard any prior exact complete entry on observed failure.
+        if let Some(k)=key.as_ref(){s.cache.lock().unwrap().remove(k);}
+        Some(s.diagnostics.record(report))
+    }else{if let Some(key)=key{s.cache.lock().unwrap().put(key,bytes.clone());}None};
+    Ok((bytes,false,receipt))
 }
 
 fn composite_response(bytes: Vec<u8>, hit: bool) -> Response {

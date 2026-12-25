@@ -30,12 +30,12 @@ export function sharedSelection(layers:Layer[],priority:Record<string,number>,bu
  return {config,reason:''};
 }
 export function compositeIsDraft(c:SharedComposite|null|undefined){return c?.preview?.some(l=>l.style!==undefined||l.opacity!==undefined||l.blend_mode!==undefined)??false;}
-export function compositeBody(c:SharedComposite,renderer:Renderer):string|undefined{
- if(!c.preview)return undefined;
- return JSON.stringify({layers:c.preview,priorities:c.priorities,buffer:c.buffer,...(renderer!=='auto'?{renderer}:{})});
+export function compositeBody(c:SharedComposite,renderer:Renderer,recoverSources=false):string|undefined{
+ if(!c.preview&&!recoverSources)return undefined;
+ return JSON.stringify({layers:c.preview??c.layers.map(id=>({id})),priorities:c.priorities,buffer:c.buffer,...(renderer!=='auto'?{renderer}:{}),...(recoverSources?{recover_sources:true}:{})});
 }
-export function compositeTileUrl(c:SharedComposite,renderer:Renderer,prefix='',absolute=false){
- if(c.preview)return (absolute?location.origin:'')+prefix+'/composite/{z}/{x}/{y}.png';
+export function compositeTileUrl(c:SharedComposite,renderer:Renderer,prefix='',absolute=false,recoverSources=false){
+ if(c.preview||recoverSources)return (absolute?location.origin:'')+prefix+'/composite/{z}/{x}/{y}.png';
  const q=new URLSearchParams({layers:c.layers.join(','),buffer:String(c.buffer),priorities:c.priorities.join(',')});
  if(renderer!=='auto')q.set('renderer',renderer);
  return (absolute?location.origin:'')+prefix+'/composite/{z}/{x}/{y}.png?'+q;

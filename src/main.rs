@@ -20,6 +20,7 @@ use map_tile_render_gpu::scale_visibility;
 mod web;
 mod wms;
 mod inspector;
+mod diagnostics;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path as AxPath, Query, State},
@@ -172,6 +173,7 @@ struct App {
     source_cache: source_cache::SourceCache,
     source_cache_budget: Arc<CacheBudget>,
     source_groups: Vec<usize>,
+    diagnostics:diagnostics::DiagnosticStore,
 }
 type Shared = Arc<App>;
 type ApiResult<T> = std::result::Result<T, ApiError>;
@@ -399,6 +401,7 @@ impl App {
             source_cache,
             source_cache_budget,
             source_groups,
+            diagnostics:diagnostics::DiagnosticStore::default(),
             project_slug: None,
             view: conf.view,
             attribution: conf.attribution,
@@ -684,7 +687,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"partial_render_receipts":s.diagnostics.receipt_count(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn label_font_catalog() -> Json<Vec<labels::FontCatalogEntry>> {
@@ -894,6 +897,7 @@ async fn main() -> Result<()> {
         .route("/builtin-symbols", get(builtin_symbols))
         .route("/wms", get(wms::wms))
         .route("/layers/{id}/attributes", get(inspector::root_page))
+        .route("/diagnostics/{receipt}",get(diagnostics::root_receipt))
         .route("/wms/capabilities", get(wms::large_capabilities))
         .route("/wms/projections", get(wms::projections))
         .route("/wms/plan", post(wms::extent_plan).layer(DefaultBodyLimit::max(16 * 1024)))

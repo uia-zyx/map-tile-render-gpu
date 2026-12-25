@@ -26,9 +26,10 @@ import {compositeBody,compositeTileUrl,type SharedComposite} from '../sharedComp
 import type {TerrainPreview,ContourPreview} from '../terrainPreviewDomain';
 import {vectorPreviewPlan,vectorZoomWindow} from '../vectorPreviewDomain';
 import {createMvtPreviewLayer} from '../mvtPreviewLayer';
+import {parseDiagnosticReport,receiptId,type DiagnosticReport} from '../renderDiagnosticsDomain';
 type TileStats={loading:number;loaded:number;mvtLoaded:number;errors:number;lastError?:string};
 export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void;fitTerrain:(extent:Bounds)=>void};
-type Props={inspect?:boolean;onInspect?:(coordinate:number[],resolution:number)=>void;inspectedFeature?:unknown;inspectFit?:boolean;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
+type Props={recoverSources?:boolean;diagnosticFreshEpoch?:number|null;onTileDiagnostic?:(key:string,report:DiagnosticReport|null|undefined,z:number)=>void;inspect?:boolean;onInspect?:(coordinate:number[],resolution:number)=>void;inspectedFeature?:unknown;inspectFit?:boolean;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const {t,language,setLanguage}=useTranslation();
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
@@ -61,7 +62,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  useEffect(()=>{
   const m=map.current;if(!m)return;
   const configured:({id:string;url:string;visible:boolean;opacity:number;min_zoom:number;max_zoom:number;body?:string})[]=props.single
-   ?(props.shared?[{id:'@shared',url:compositeTileUrl(props.shared,props.renderer,props.prefix),body:compositeBody(props.shared,props.renderer),visible:true,opacity:1,min_zoom:0,max_zoom:22}]:[])
+   ?(props.shared?[{id:'@shared',url:compositeTileUrl(props.shared,props.renderer,props.prefix,false,props.recoverSources),body:compositeBody(props.shared,props.renderer,props.recoverSources),visible:true,opacity:1,min_zoom:0,max_zoom:22}]:[])
    :(vectorPlan?(vectorPlan.reason?[]:vectorPlan.rasters):props.layers).map(l=>({...l,url:tileUrl(l,props.renderer,false,props.prefix)}));
   const desired=new Set(configured.map(l=>l.id));
   for(const [id,value] of sources.current){if(!desired.has(id)){m.removeLayer(value.layer);value.off();sources.current.delete(id);}}
@@ -82,12 +83,27 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
       const run=async()=>{
        try{
         if(!current())return;
-        const options:RequestInit={signal:ctrl.signal,...(l.body?{method:'POST',headers:{'Content-Type':'application/json'},body:l.body}: {})};
+        const p=callbacks.current,recover=l.id==='@shared'&&p.recoverSources===true;
+        const body=l.body&&recover&&p.diagnosticFreshEpoch===p.refreshEpoch?JSON.stringify({...JSON.parse(l.body),fresh:true}):l.body;
+        const options:RequestInit={signal:ctrl.signal,...(body?{method:'POST',headers:{'Content-Type':'application/json'},body}: {})};
         let response=await fetch(src,options);
         if(response.status===503){await new Promise(r=>setTimeout(r,200));if(!current())return;response=await fetch(src,options);}
         if(!current())return;
         if(!response.ok||!response.headers.get('content-type')?.includes('image/png')){const detail=await response.json().catch(()=>null);throw Error('HTTP '+response.status+(typeof detail?.error==='string'?' · '+detail.error.slice(0,200):''));}
         const blob=await response.blob();
+        if(recover&&current()){
+         const coord=tile.getTileCoord(),partial=response.headers.get('x-map-partial')==='true';
+         if(!partial){callbacks.current.onTileDiagnostic?.(src,null,coord[0]);}
+         else{
+          // A receipt is metadata, not a second render. A failed/expired
+          // diagnostic must still display the valid partial PNG as partial.
+          let report:DiagnosticReport|undefined;const id=receiptId(response.headers.get('x-map-diagnostic'));
+          if(id){const detailCtrl=new AbortController(),cancel=()=>detailCtrl.abort();ctrl.signal.addEventListener('abort',cancel,{once:true});const timer=setTimeout(cancel,3000);
+           try{const detail=await fetch((p.prefix??'')+'/diagnostics/'+id,{signal:detailCtrl.signal,cache:'no-store'});if(detail.ok){const parsed=parseDiagnosticReport(await detail.json(),p.layers.map(l=>l.id));if(parsed&&parsed.tile.z===coord[0]&&parsed.tile.x===coord[1]&&parsed.tile.y===coord[2])report=parsed;}}catch{/* keep unmistakable partial warning even without metadata */}finally{clearTimeout(timer);ctrl.signal.removeEventListener('abort',cancel);}
+          }
+          if(current())callbacks.current.onTileDiagnostic?.(src,report,coord[0]);
+         }
+        }
         // OpenLayers may evict/dispose an ImageTile while response/blob is
         // pending. Its image is then null; do not attach listeners to the
         // retired object or report this cancellation as a server failure.
@@ -123,7 +139,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
    }
    entry.layer.setVisible(l.visible&&(l.id==="@shared"||layerAtZoom(l,zoom)));entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(vectorPlan?props.layers.findIndex(x=>x.id===l.id):index);
   });
- },[props.layers,props.renderer,props.prefix,props.shared,props.single,props.vector,props.vectorEnabled,props.refreshEpoch,zoom]);
+ },[props.layers,props.renderer,props.prefix,props.shared,props.single,props.vector,props.vectorEnabled,props.refreshEpoch,zoom,props.recoverSources]);
  useEffect(()=>{
   const m=map.current;if(!m)return;
   // Every vector mode generation gets a fresh exact-zoom source. No interim

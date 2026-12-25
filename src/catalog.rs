@@ -466,13 +466,34 @@ pub struct TableMetadata {
     pub srid: i32,
     pub columns: Vec<ColumnMetadata>,
 }
+/// Distinguish a missing configured physical relation/column from an
+/// existing relation denied by PostgreSQL. Only the former is recoverable.
+/// Called only when the normal registered-geometry lookup returned no row;
+/// healthy tile queries keep the same metadata round trips.
+pub(crate) async fn unavailable_geometry(tx:&Transaction<'_>,schema:&str,table:&str,geom:&str)->anyhow::Error{
+    use crate::source_failure::{driver_failure,DriverPhase,SourceFailure,SourceFailureKind};
+    let row=tx.query_opt(r#"SELECT pg_catalog.has_table_privilege(c.oid,'SELECT'),EXISTS(SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attname=$3 AND a.attnum>0 AND NOT a.attisdropped) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2"#,&[&schema,&table,&geom]).await;
+    match row{
+        Err(e)=>driver_failure(e,DriverPhase::Metadata,"configured relation metadata unavailable"),
+        Ok(None)=>SourceFailure(SourceFailureKind::MissingRelation).into(),
+        Ok(Some(r))=>match (r.try_get::<_,bool>(0),r.try_get::<_,bool>(1)){
+            (Ok(true),Ok(false))=>SourceFailure(SourceFailureKind::MissingRelation).into(),
+            // No SELECT permission, unsupported/unregistered geometry, invalid
+            // metadata or unknown security state remains fatal.
+            _=>anyhow!("configured geometry column is inaccessible or not registered"),
+        },
+    }
+}
 /// Query only the explicitly configured relation and geometry. No row samples,
 /// row counts, scans of arbitrary schemas, information returned by views, or writes.
 pub async fn inspect_table(tx: &Transaction<'_>, table: &TableRef) -> Result<TableMetadata> {
     identifier(&table.schema)?;
     identifier(&table.table)?;
     identifier(&table.geometry_column)?;
-    let row=tx.query_opt("SELECT srid, type FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3", &[&table.schema,&table.table,&table.geometry_column]).await.map_err(|_|anyhow!("PostGIS geometry metadata unavailable"))?.context("configured geometry column is not registered")?;
+    use crate::source_failure::{driver_failure,DriverPhase};
+    let row=match tx.query_opt("SELECT srid, type FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3", &[&table.schema,&table.table,&table.geometry_column]).await.map_err(|e|driver_failure(e,DriverPhase::Metadata,"PostGIS geometry metadata unavailable"))?{
+        Some(row)=>row,None=>return Err(unavailable_geometry(tx,&table.schema,&table.table,&table.geometry_column).await),
+    };
     let srid: i32 = row
         .try_get(0)
         .map_err(|_| anyhow!("invalid configured geometry SRID"))?;
@@ -487,7 +508,7 @@ JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
 JOIN pg_catalog.pg_type ty ON ty.oid=a.atttypid JOIN pg_catalog.pg_namespace ns ON ns.oid=ty.typnamespace
 WHERE s.nspname=$1 AND c.relname=$2 AND c.relkind IN ('r','p','m')
 AND pg_catalog.has_table_privilege(c.oid,'SELECT') AND a.attnum>0 AND NOT a.attisdropped
-ORDER BY a.attnum LIMIT $3"#, &[&table.schema,&table.table,&limit]).await.map_err(|_|anyhow!("configured PostGIS columns unavailable"))?;
+ORDER BY a.attnum LIMIT $3"#, &[&table.schema,&table.table,&limit]).await.map_err(|e|driver_failure(e,DriverPhase::Metadata,"configured PostGIS columns unavailable"))?;
     ensure!(
         !rows.is_empty() && rows.len() <= MAX_COLUMNS,
         "configured relation is inaccessible, unsupported, or exceeds column limit"

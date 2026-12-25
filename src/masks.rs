@@ -2,6 +2,8 @@
 //! Only configured vector aliases may be read. Source display style, visibility
 //! and scale do not affect its mask; the mask has its own explicit scale gate.
 use super::*;
+use super::diagnostics::SourceRenderFailure;
+use map_tile_render_gpu::source_failure::{SourceFailure,SourceFailureKind};
 use map_tile_render_gpu::{
     gpu::mask_samples,
     spatial_mask::{Coverage, MaskDefinition, MaskOperation, MaskSource, SpatialMask, MAX_MASKS},
@@ -41,6 +43,7 @@ pub(super) fn validate_layers(layers: &[Layer], ids: &HashMap<String, usize>) ->
 #[derive(Default)]
 pub(super) struct MaskAtlas {
     definitions: Vec<MaskDefinition>,
+    failed:Vec<(MaskDefinition,SourceFailureKind,usize)>,
     pub coverage: Vec<Coverage>,
 }
 impl MaskAtlas {
@@ -52,6 +55,9 @@ impl MaskAtlas {
         mask: Option<&SpatialMask>,
         wait: bool,
     ) -> ApiResult<u32> {
+        self.resolve_diagnostic(app,target,tile,mask,wait,false,None).await.map_err(SourceRenderFailure::strict)
+    }
+    pub async fn resolve_diagnostic(&mut self,app:&Shared,target:usize,tile:Tile,mask:Option<&SpatialMask>,wait:bool,fresh:bool,memo:Option<&source_cache::FailureMemo>)->Result<u32,SourceRenderFailure>{
         let Some(mask) = mask else {
             return Ok(0);
         };
@@ -60,14 +66,20 @@ impl MaskAtlas {
         if let Some(i) = self.definitions.iter().position(|v| v == &definition) {
             return Ok(i as u32 + 1);
         }
-        if self.definitions.len() >= MAX_MASKS {
-            return Err(bad("tile exceeds eight distinct spatial masks"));
+        if let Some((_,kind,source_idx))=self.failed.iter().find(|(d,_,_)|d==&definition){
+            return Err(SourceRenderFailure::Recoverable{kind:*kind,source_idx:*source_idx,strict:fail(SourceFailure(*kind).into())});
+        }
+        if self.definitions.len()+self.failed.len() >= MAX_MASKS {
+            return Err(bad("tile exceeds eight distinct spatial masks").into());
         }
         let mut includes = vec![0u8; (SIZE * SIZE) as usize];
         let mut excludes = includes.clone();
         for src in mask.sources.iter().filter(|s| s.active(tile.z)) {
             let idx = app.ids[&src.layer_id];
-            let samples = source_samples(app, idx, tile, src, wait).await?;
+            let samples = match source_samples(app,idx,tile,src,wait,fresh,memo).await{
+                Ok(samples)=>samples,
+                Err(error)=>{if let Some((kind,source_idx))=error.recoverable(){self.failed.push((definition.clone(),kind,source_idx));}return Err(error);}
+            };
             let dst = if src.operation == MaskOperation::Include {
                 &mut includes
             } else {
@@ -93,7 +105,9 @@ async fn source_samples(
     tile: Tile,
     src: &MaskSource,
     wait: bool,
-) -> ApiResult<Vec<u8>> {
+    fresh:bool,
+    memo:Option<&source_cache::FailureMemo>,
+) -> Result<Vec<u8>,SourceRenderFailure> {
     let busy = || {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -116,7 +130,7 @@ async fn source_samples(
     let local = layer.scene.clone();
     let dynamic = if local.is_none() {
         let bbox = tile.lonlat_bounds(src.padding(tile.z));
-        let data = source_cache::fetch(app, idx, bbox, None, src.filter.as_ref()).await?;
+        let data = source_cache::fetch_diagnostic(app, idx, bbox, None, src.filter.as_ref(),fresh,memo).await?;
         Some(data)
     } else {
         None
@@ -133,5 +147,5 @@ async fn source_samples(
     })
     .await
     .map_err(|e| fail(e.into()))?
-    .map_err(fail)
+    .map_err(|e|{let kind=e.downcast_ref::<SourceFailure>().map(|f|f.0);let strict=fail(e);match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}})
 }
