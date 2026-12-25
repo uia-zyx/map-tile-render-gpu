@@ -703,6 +703,16 @@ async fn scoped_wms(
         wms::wms_at(s.get(&k).await?, q, &format!("/api/projects/{k}/wms")).await?,
     ))
 }
+async fn scoped_sheet_caps(State(s): State<Service>, AxPath(k): AxPath<String>) -> ApiResult<Json<Value>> {
+    s.get(&k).await?;
+    Ok(sheets::capabilities().await)
+}
+async fn scoped_sheet_plan(State(s): State<Service>, AxPath(k): AxPath<String>, Json(req):Json<sheets::Request>) -> ApiResult<Json<Value>> {
+    sheets::plan(State(s.get(&k).await?),Json(req)).await
+}
+async fn scoped_sheet_download(State(s): State<Service>, AxPath(k): AxPath<String>, Json(req):Json<sheets::Request>) -> ApiResult<Response> {
+    sheets::download(State(s.get(&k).await?),Json(req)).await
+}
 async fn scoped_caps(
     State(s): State<Service>,
     AxPath(k): AxPath<String>,
@@ -903,6 +913,9 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
             "/api/projects/{slug}/ai/project-style",
             post(scoped_ai_project).layer(DefaultBodyLimit::max(super::ai_project::BODY_BYTES)),
         )
+        .route("/api/projects/{slug}/exports/sheets/capabilities", get(scoped_sheet_caps))
+        .route("/api/projects/{slug}/exports/sheets/plan", post(scoped_sheet_plan).layer(DefaultBodyLimit::max(32 * 1024)))
+        .route("/api/projects/{slug}/exports/sheets", post(scoped_sheet_download).layer(DefaultBodyLimit::max(32 * 1024)))
         .route(
             "/api/projects/{slug}/exports/xyz/capabilities",
             get(scoped_caps),

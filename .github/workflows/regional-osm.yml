@@ -4,15 +4,21 @@ on:
     paths:
       - 'examples/cfo-osm2pgsql/**'
       - '.github/workflows/regional-osm.yml'
+      - 'src/sheets.rs'
+      - 'src/sheet_layout.py'
+      - 'tests/sheets_http_smoke.py'
   pull_request:
     paths:
       - 'examples/cfo-osm2pgsql/**'
       - '.github/workflows/regional-osm.yml'
+      - 'src/sheets.rs'
+      - 'src/sheet_layout.py'
+      - 'tests/sheets_http_smoke.py'
   workflow_dispatch:
 jobs:
   real-regional-example:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 75
     defaults:
       run:
         shell: bash
@@ -180,6 +186,11 @@ jobs:
           cp "$RUNNER_TEMP/cfo/source-evidence.txt" "$RUNNER_TEMP/cfo/evidence/"
           printf '%s\n' "$REGIONAL_SOURCE" > "$RUNNER_TEMP/cfo/evidence/source.txt"
           /usr/bin/python3 smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$(cat "$RUNNER_TEMP/cfo/sites.json")" "$RUNNER_TEMP/cfo/evidence" "$(cat "$RUNNER_TEMP/cfo/study-sites.json")"
+      - name: Civil sheet API and full resolution evidence
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'validation/sheets-')
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 ../../tests/sheets_http_smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$RUNNER_TEMP/cfo/evidence/sheets"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
