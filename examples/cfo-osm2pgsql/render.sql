@@ -127,3 +127,39 @@ CREATE INDEX ON map_cfo.areas(kind,category);
 ANALYZE map_cfo.points;
 ANALYZE map_cfo.lines;
 ANALYZE map_cfo.areas;
+
+-- Cartographic overview z0–9: 1200px shared-label halo can cover a whole
+-- region. Query a separate physically indexed, simplified data set instead
+-- of reading every building/POI/small polygon and discarding it after SQL.
+-- Raw and detailed tables above are unchanged; no geometry class inference.
+CREATE TABLE map_cfo.overview_areas AS
+SELECT id,name,kind,category,
+ ST_Multi(ST_CollectionExtract(ST_SimplifyPreserveTopology(geom,60),3))::geometry(MultiPolygon,3857) AS geom,tags,label_priority
+FROM map_cfo.areas
+WHERE (kind='landuse' AND category='farmland' AND ST_Area(geom)>=150000)
+   OR (kind IN ('green','natural') AND ST_Area(geom)>=80000)
+   OR (kind='water' AND ST_Area(geom)>=25000)
+   OR (kind NOT IN ('landuse','green','natural','water','building','boundary') AND tags->>'admin_level' IN ('2','3','4','5','6'));
+CREATE TABLE map_cfo.overview_lines AS
+SELECT id,name,kind,category,
+ ST_Multi(ST_CollectionExtract(ST_SimplifyPreserveTopology(geom,60),2))::geometry(MultiLineString,3857) AS geom,tags,label_priority
+FROM map_cfo.lines
+WHERE (kind='road' AND category IN ('motorway','trunk','primary','secondary'))
+   OR (kind='rail' AND category='rail')
+   OR (kind='waterway' AND category='river')
+   OR kind='coastline'
+   OR (kind='boundary' AND tags->>'admin_level' IN ('2','3','4','5','6'));
+CREATE TABLE map_cfo.overview_points AS
+SELECT * FROM map_cfo.points
+WHERE kind='place' AND category IN ('country','state','region','province','city','town') AND name<>'';
+DO $$
+DECLARE t text;
+BEGIN
+ FOREACH t IN ARRAY ARRAY['overview_areas','overview_lines','overview_points'] LOOP
+  EXECUTE format('DELETE FROM map_cfo.%I WHERE ST_IsEmpty(geom)',t);
+  EXECUTE format('ALTER TABLE map_cfo.%I ADD PRIMARY KEY(id)',t);
+  EXECUTE format('CREATE INDEX ON map_cfo.%I USING gist(geom)',t);
+  EXECUTE format('CREATE INDEX ON map_cfo.%I(kind,category)',t);
+  EXECUTE format('ANALYZE map_cfo.%I',t);
+ END LOOP;
+END $$;

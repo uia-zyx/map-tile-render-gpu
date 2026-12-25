@@ -101,6 +101,8 @@ jobs:
           if [[ "$REGIONAL_SOURCE" == tula ]]; then
             count=$(docker compose -p cfo-ci exec -T db psql -XAt -U postgres -d cfo_demo -c "SELECT count(*) FROM map_cfo.areas WHERE kind='building'")
             test "$count" -gt 100000
+            docker compose -p cfo-ci exec -T db psql -X -U postgres -d cfo_demo < diagnose-original-overview.sql | tee "$RUNNER_TEMP/cfo/original-overview-budget.txt"
+            grep -E '\| t[[:space:]]*$' "$RUNNER_TEMP/cfo/original-overview-budget.txt"
             # Actual city and nearest village/hamlet with a footprint in the same neighbourhood.
             docker compose -p cfo-ci exec -T db psql -XAt -U postgres -d cfo_demo -v ON_ERROR_STOP=1 <<'SQL' > "$RUNNER_TEMP/cfo/sites.json"
           WITH city AS (
@@ -125,11 +127,13 @@ jobs:
           docker compose -p cfo-ci up -d --build renderer
           for i in {1..120}; do curl -fsS http://127.0.0.1:18082/healthz >/dev/null 2>&1 && break; sleep 2; done
           curl -fsS http://127.0.0.1:18082/healthz >/dev/null
-          /usr/bin/python3 smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$(cat "$RUNNER_TEMP/cfo/sites.json")" "$RUNNER_TEMP/cfo/evidence"
+          mkdir -p "$RUNNER_TEMP/cfo/evidence"
           cp "$RUNNER_TEMP/cfo/database-evidence.txt" "$RUNNER_TEMP/cfo/evidence/"
+          if [[ -f "$RUNNER_TEMP/cfo/original-overview-budget.txt" ]]; then cp "$RUNNER_TEMP/cfo/original-overview-budget.txt" "$RUNNER_TEMP/cfo/evidence/"; fi
           cp "$RUNNER_TEMP/cfo/sites.json" "$RUNNER_TEMP/cfo/evidence/"
           cp "$RUNNER_TEMP/cfo/source-evidence.txt" "$RUNNER_TEMP/cfo/evidence/"
           printf '%s\n' "$REGIONAL_SOURCE" > "$RUNNER_TEMP/cfo/evidence/source.txt"
+          /usr/bin/python3 smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$(cat "$RUNNER_TEMP/cfo/sites.json")" "$RUNNER_TEMP/cfo/evidence"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -138,6 +142,7 @@ jobs:
             ${{ runner.temp }}/cfo/evidence/
             ${{ runner.temp }}/cfo/database-evidence.txt
             ${{ runner.temp }}/cfo/source-evidence.txt
+            ${{ runner.temp }}/cfo/original-overview-budget.txt
           if-no-files-found: warn
       - name: Cleanup diagnostic project
         if: always()

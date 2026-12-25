@@ -1,5 +1,5 @@
 """Native HTTP map checks; data provenance is supplied by the CI runner."""
-import io,json,math,sys,urllib.parse,urllib.request
+import io,json,math,sys,urllib.error,urllib.parse,urllib.request
 from pathlib import Path
 from PIL import Image
 
@@ -9,8 +9,12 @@ sites=json.loads(sys.argv[3])
 out=Path(sys.argv[4]);out.mkdir(parents=True,exist_ok=True)
 assert source in ('tula','diagnostic-monaco')
 def get(path):
-    with urllib.request.urlopen(base+path,timeout=120) as r:
-        return r.read()
+    try:
+        with urllib.request.urlopen(base+path,timeout=120) as r:
+            return r.read()
+    except urllib.error.HTTPError as error:
+        print(path,error.code,error.read().decode(errors='replace')[:1000],flush=True)
+        raise
 def tile(z,lon,lat):
     n=2**z
     return int((lon+180)/360*n), int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)
@@ -22,7 +26,7 @@ assert layers['buildings']['source_id']=='cfo'
 assert layers['paper-background']['min_zoom']==10
 assert layers['buildings']['style']['feature_fill']['field']=='tags.map:quarter_class'
 assert not any(k in layers for k in ('relief','hillshade','contours','heights'))
-for table in ('points','lines','areas'):
+for table in ('points','lines','areas','overview_points','overview_lines','overview_areas'):
     metadata=json.loads(get('/api/catalog/cfo/'+table))
     assert metadata['srid']==3857
 def png(path):
@@ -49,8 +53,24 @@ for index,site in enumerate(sites):
     building.save(out/f'{source}-building-classes-{index}-z{z}.png')
     print(site['name'],z,'native map PASS')
 if source=='tula':
-    x,y=tile(9,sites[0]['lon'],sites[0]['lat'])
-    overview=composite(9,x,y)
-    assert any(a and max(r,g,b)-min(r,g,b)>8 for r,g,b,a in overview.getdata())
-    overview.save(out/'tula-overview-z9.png')
+    # Individual routes identify any remaining over-budget source, then the
+    # actual shared composite checks the bigger 1200px label query halo.
+    lon,lat=sites[0]['lon'],sites[0]['lat']
+    x,y=tile(9,lon,lat)
+    active=[k for k,v in layers.items() if v['visible'] and v['min_zoom']<=9<=v['max_zoom']]
+    assert all(k.startswith('overview-') or k=='paper-color' for k in active),active
+    counts={}
+    for k in active:
+        image=png(f'/tiles/{k}/9/{x}/{y}.png?renderer=cpu')
+        counts[k]=image.getchannel('A').getbbox() is not None
+    print('z9 independent layers:',counts,flush=True)
+    for k in ('overview-major-roads','overview-places','overview-forest'):
+        assert counts.get(k),k
+    for z in (5,7,9,10,12,14):
+        x,y=tile(z,lon,lat)
+        result=composite(z,x,y)
+        assert result.getchannel('A').getextrema()==(255,255),z
+        assert any(a and max(r,g,b)-min(r,g,b)>8 for r,g,b,a in result.getdata()),z
+        result.save(out/f'tula-overview-z{z}.png')
+        print('Tula composite z',z,'PASS',flush=True)
 print(source,'native CPU PNG, paper, class palette and catalogue PASS')
