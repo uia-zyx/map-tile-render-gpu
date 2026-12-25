@@ -21,6 +21,7 @@ fontdue = "=0.9.3"
 ttf-parser = { version = "=0.21.1", default-features = false }
 image = { version = "=0.25.6", default-features = false, features = ["png", "jpeg"] }
 lru = "0.12"
+libloading = "0.8.9"
 rstar = "0.12"
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"], optional = true }
 serde = { version = "1", features = ["derive"] }

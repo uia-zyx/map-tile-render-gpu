@@ -136,6 +136,15 @@ struct Layer {
     dsn: Option<String>,
     catalog_leaf: Option<LeafBinding>,
 }
+enum RasterBackend {
+    Wgpu(Gpu),
+    Cuda(map_tile_render_gpu::cuda::CudaRaster),
+}
+impl RasterBackend {
+    fn render_masked(&mut self, vertices: &[map_tile_render_gpu::geometry::Vertex], masks: &[map_tile_render_gpu::spatial_mask::Coverage]) -> Result<Vec<u8>> {
+        match self { Self::Wgpu(g) => g.render_masked(vertices,masks), Self::Cuda(g) => g.render_masked(vertices,masks) }
+    }
+}
 struct App {
     project_slug: Option<String>,
     view: Option<View>,
@@ -143,7 +152,7 @@ struct App {
     layers: Vec<Layer>,
     catalog: Arc<Catalog>,
     ids: HashMap<String, usize>,
-    gpu: Option<Arc<Mutex<Gpu>>>,
+    gpu: Option<Arc<Mutex<RasterBackend>>>,
     backend: String,
     adapter: Option<String>,
     software: bool,
@@ -193,19 +202,21 @@ impl App {
     async fn new(config_path: &Path) -> Result<Self> {
         let conf: Config = serde_json::from_slice(&std::fs::read(config_path)?)
             .context("invalid configuration")?;
-        if !matches!(conf.renderer.as_str(), "auto" | "cpu" | "gpu") {
-            bail!("renderer must be auto, cpu or gpu")
+        if !matches!(conf.renderer.as_str(), "auto" | "cpu" | "gpu" | "cuda") {
+            bail!("renderer must be auto, cpu, gpu or cuda")
         }
         let renderer = std::env::var("MAP_RENDERER").unwrap_or(conf.renderer);
-        if !matches!(renderer.as_str(), "auto" | "cpu" | "gpu") {
-            bail!("MAP_RENDERER must be auto, cpu or gpu")
+        if !matches!(renderer.as_str(), "auto" | "cpu" | "gpu" | "cuda") {
+            bail!("MAP_RENDERER must be auto, cpu, gpu or cuda")
         }
         let require_hardware = map_tile_render_gpu::gpu::hardware_required()?;
         anyhow::ensure!(
             !require_hardware || renderer != "cpu",
             "MAP_REQUIRE_HARDWARE_GPU=1 conflicts with MAP_RENDERER=cpu"
         );
-        let gpu = if renderer == "cpu" {
+        let gpu = if renderer == "cuda" {
+            Some(RasterBackend::Cuda(map_tile_render_gpu::cuda::CudaRaster::new()?))
+        } else if renderer == "cpu" {
             None
         } else {
             match Gpu::new().await {
@@ -215,7 +226,7 @@ impl App {
                     tracing::info!("only a software GPU adapter is available; selecting independent CPU renderer");
                     None
                 }
-                Ok(g) => Some(g),
+                Ok(g) => Some(RasterBackend::Wgpu(g)),
                 Err(e) if renderer == "auto" && !require_hardware => {
                     tracing::warn!(%e,"GPU not available; explicit CPU fallback");
                     None
@@ -223,16 +234,13 @@ impl App {
                 Err(e) => return Err(e),
             }
         };
-        let adapter = gpu
-            .as_ref()
-            .map(|g| format!("{} ({:?})", g.adapter.name, g.adapter.backend));
-        let software = gpu
-            .as_ref()
-            .is_some_and(|g| map_tile_render_gpu::gpu::is_software(&g.adapter));
-        let hardware_confirmed = gpu
-            .as_ref()
-            .is_some_and(|g| map_tile_render_gpu::gpu::is_hardware(&g.adapter));
-        let backend = if gpu.is_some() { "gpu" } else { "cpu" }.to_owned();
+        let (backend, adapter, software, hardware_confirmed) = match &gpu {
+            Some(RasterBackend::Cuda(g)) => ("cuda", Some(format!("{} (CUDA)", g.name)), false, true),
+            Some(RasterBackend::Wgpu(g)) => ("gpu", Some(format!("{} ({:?})", g.adapter.name, g.adapter.backend)),
+                map_tile_render_gpu::gpu::is_software(&g.adapter), map_tile_render_gpu::gpu::is_hardware(&g.adapter)),
+            None => ("cpu", None, false, false),
+        };
+        let backend=backend.to_owned();
         let catalog = Arc::new(Catalog::new(conf.catalog)?);
         let patterns = PatternStore::from_env()?;
         if conf.builtin_preset.is_some() {
@@ -777,7 +785,15 @@ async fn main() -> Result<()> {
         println!("Installed bundled pattern library");
         return Ok(());
     }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--gpu-info")) {
+    let diagnostic=std::env::args_os().nth(1);
+    if diagnostic.as_deref() == Some(std::ffi::OsStr::new("--cuda-info"))
+        || (diagnostic.as_deref() == Some(std::ffi::OsStr::new("--gpu-info"))
+            && std::env::var("MAP_RENDERER").as_deref()==Ok("cuda")) {
+        let gpu=map_tile_render_gpu::cuda::CudaRaster::new()?;
+        println!("{}",gpu.info());
+        return Ok(());
+    }
+    if diagnostic.as_deref() == Some(std::ffi::OsStr::new("--gpu-info")) {
         let gpu = Gpu::new().await?;
         println!(
             "{}",

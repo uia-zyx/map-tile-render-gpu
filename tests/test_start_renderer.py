@@ -45,6 +45,17 @@ class FakeDocker:
 
 
 class LauncherTests(unittest.TestCase):
+    def test_cuda_strict_probe_and_selection(self):
+        c=start.candidates("cuda",False,True,False)[0]
+        self.assertEqual((c.service,c.backend),("renderer-cuda","Cuda"))
+        self.assertFalse(start.inspect_probe(evidence(backend="Cuda"),c)[0])
+        r=result(stdout=json.dumps({"adapter":"RTX 4060","vendor":"0x10de","backend":"Cuda","hardware_confirmed":True,"software":False,"kernel_readback_verified":True}))
+        self.assertTrue(start.inspect_probe(r,c)[0])
+        self.assertFalse(start.inspect_probe(r,start.Candidate("renderer-nvidia","NVIDIA","nvidia"))[0])
+        cfg={"services":{"renderer":{"environment":{"MAP_RENDERER":"cuda","MAP_GPU_VENDOR":"nvidia"}}}}
+        self.assertEqual(start.selection_from_config(cfg,"auto",False),("cuda",True,"auto"))
+        self.assertEqual(start.selection_from_config(cfg,"cuda",False),("cuda",True,"auto"))
+
     def test_strict_actual_evidence_only(self):
         gpu=start.Candidate("renderer-nvidia","NVIDIA","nvidia")
         self.assertTrue(start.inspect_probe(evidence(),gpu)[0])

@@ -23,3 +23,5 @@ pub mod civil_symbols;
 pub mod spatial_mask;
 
 mod project_upload;
+
+pub mod cuda;

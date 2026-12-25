@@ -19,7 +19,7 @@ import subprocess
 import sys
 import uuid
 
-RENDERERS = frozenset({"renderer", "renderer-cpu", "renderer-nvidia", "renderer-drm", "renderer-wslg"})
+RENDERERS = frozenset({"renderer", "renderer-cpu", "renderer-nvidia", "renderer-drm", "renderer-wslg", "renderer-cuda"})
 VENDORS = {"nvidia": "0x10de", "amd": "0x1002", "intel": "0x8086"}
 PCI_TO_VENDOR = {v: k for k, v in VENDORS.items()}
 DRM_NODE = re.compile(r"/dev/dri/renderD[0-9]+\Z")
@@ -75,7 +75,7 @@ class Docker:
         # a broken driver hangs. No service ports or database dependencies.
         name = "map-gpu-probe-" + uuid.uuid4().hex[:12]
         args = ["run", "--rm", "--no-deps", "-T", "--name", name,
-                candidate.service, "--gpu-info"]
+                candidate.service, "--cuda-info" if candidate.service == "renderer-cuda" else "--gpu-info"]
         try:
             result = self.compose(args, candidate.env, timeout=90)
         except subprocess.TimeoutExpired:
@@ -116,8 +116,10 @@ def inspect_probe(result: subprocess.CompletedProcess, candidate: Candidate) -> 
     backend = info.get("backend")
     name = info.get("adapter")
     name_valid = isinstance(name, str) and 0 < len(name) <= 512 and name.isprintable()
-    if not name_valid or backend not in ("Vulkan", "Gl"):
+    if not name_valid or backend not in ("Vulkan", "Gl", "Cuda"):
         return False, "неожиданный формат фактического GPU probe"
+    if backend == "Cuda" and (candidate.service != "renderer-cuda" or vendor != VENDORS["nvidia"] or info.get("kernel_readback_verified") is not True):
+        return False, "нет проверенного CUDA kernel readback"
     if candidate.backend and backend != candidate.backend:
         return False, "probe вернул другой backend"
     if not isinstance(vendor, str) or vendor.lower() not in PCI_TO_VENDOR:
@@ -158,20 +160,22 @@ def selection_from_config(config: dict, mode: str, require_gpu: bool) -> tuple[s
     renderer = str(env.get("MAP_RENDERER", "auto"))
     vendor = str(env.get("MAP_GPU_VENDOR", "any"))
     backend = str(env.get("MAP_GPU_BACKEND", "auto"))
-    if renderer not in ("auto", "cpu", "gpu"):
-        raise LaunchError("MAP_RENDERER должен быть auto, cpu или gpu.")
+    if renderer not in ("auto", "cpu", "gpu", "cuda"):
+        raise LaunchError("MAP_RENDERER должен быть auto, cpu, gpu или cuda.")
     if vendor not in ("any", *VENDORS):
         raise LaunchError("MAP_GPU_VENDOR должен быть any, nvidia, amd или intel.")
     if backend not in ("auto", "vulkan", "gl"):
         raise LaunchError("MAP_GPU_BACKEND должен быть auto, vulkan или gl.")
     if mode == "auto":
+        if renderer == "cuda":
+            mode, strict = "cuda", True
         if renderer == "cpu":
             if strict:
                 raise LaunchError("MAP_RENDERER=cpu несовместим со строгим GPU. Выберите GPU явно либо отключите требование сами.")
             return "cpu", False, "auto"
         # MAP_RENDERER=gpu has always failed instead of falling back to CPU.
         strict = strict or renderer == "gpu"
-        if vendor != "any":
+        if vendor != "any" and mode != "cuda":
             mode = vendor
     # Explicit WSLg is an intentional request for GL; other explicit GPU
     # modes override vendor/renderer, not an already configured backend.
@@ -258,6 +262,8 @@ def candidates(mode: str, local_paths: bool, wsl: bool, allow_wslg: bool,
                drm_nodes=None, wslg_ready: bool | None = None, backend: str = "auto") -> list[Candidate]:
     if mode == "cpu":
         return []
+    if mode == "cuda":
+        return [Candidate("renderer-cuda", "NVIDIA CUDA compute", "nvidia", backend="Cuda")]
     out = []
     if mode in ("auto", "nvidia") and drm_device is None:
         out.append(Candidate("renderer-nvidia", "NVIDIA (Vulkan/OpenGL)", "nvidia"))
@@ -370,7 +376,7 @@ def stop_renderers(docker: Docker) -> None:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--example", action="store_true", help="запуск примера Monaco")
-    p.add_argument("--mode", choices=["auto", "cpu", "nvidia", "amd", "intel", "wslg-gl"], default="auto")
+    p.add_argument("--mode", choices=["auto", "cpu", "nvidia", "amd", "intel", "wslg-gl", "cuda"], default="auto")
     p.add_argument("--require-gpu", action="store_true", help="запрет CPU fallback в auto")
     p.add_argument("--allow-wslg", action="store_true", help="разрешить экспериментальный WSLg probe с X11 socket")
     p.add_argument("--drm-device", help="явный render node daemon (вместо локального поиска)")
@@ -386,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
         p.error("некорректное Compose project name")
     if args.render_gid is not None and not args.drm_device:
         p.error("--render-gid требует --drm-device")
-    if args.drm_device and args.mode in ("cpu", "wslg-gl"):
+    if args.drm_device and args.mode in ("cpu", "wslg-gl", "cuda"):
         p.error("--drm-device несовместим с выбранным режимом")
     root = Path(__file__).resolve().parents[1]
     file = root / ("examples/osm-postgis/compose.yml" if args.example else "compose.yml")
@@ -400,12 +406,12 @@ def main(argv: list[str] | None = None) -> int:
         if config.returncode:
             raise LaunchError("Compose config не прошёл проверку.")
         mode, strict, backend = selection_from_config(json.loads(config.stdout), args.mode, args.require_gpu)
-        if mode == "cpu" and args.drm_device:
+        if mode in ("cpu", "cuda") and args.drm_device:
             raise LaunchError("Профиль CPU несовместим с --drm-device; выберите GPU явно.")
         strict = strict or bool(args.drm_device)
         choices = candidates(mode, local_paths, wsl, args.allow_wslg, args.drm_device, args.render_gid, backend=backend)
         if not args.skip_build:
-            services = ["renderer"] + (["importer"] if args.example and not args.probe_only else [])
+            services = ["renderer-cuda" if mode == "cuda" else "renderer"] + (["importer"] if args.example and not args.probe_only else [])
             print("Сборка образа(ов) один раз:", ", ".join(services), flush=True)
             if docker.compose(["build", *services], capture=False).returncode:
                 raise LaunchError("Сборка Docker образа не прошла.")
