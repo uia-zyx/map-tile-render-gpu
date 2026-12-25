@@ -87,7 +87,7 @@ def validate(root_dir,example):
         assert cuda['profiles']==['gpu-cuda'] and cuda['build']['target']=='cuda'
         assert cuda['image']!=default['renderer']['image'] and cuda['ports']==default['renderer']['ports']
         assert environment(cuda)['MAP_RENDERER']=='cuda' and environment(cuda)['MAP_REQUIRE_HARDWARE_GPU']=='1'
-        assert cuda['deploy']['resources']['reservations']['devices'][0]['count']=='all'
+        assert cuda['deploy']['resources']['reservations']['devices'][0]['count'] in ('all',-1)
         assert not cuda.get('devices') and not cuda.get('privileged',False)
     for service,profile in profiles.items():
         renderer=all_services[service]

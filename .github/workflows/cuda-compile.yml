@@ -34,7 +34,7 @@ jobs:
       - name: Validate single-file CUDA profiles
         run: |
           docker compose --profile gpu-cuda config --format json > "$RUNNER_TEMP/map-cuda-compose.json"
-          python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"]["renderer-cuda"]; assert s["build"]["target"]=="cuda" and s["environment"]["MAP_RENDERER"]=="cuda" and s["deploy"]["resources"]["reservations"]["devices"][0]["count"]=="all"' "$RUNNER_TEMP/map-cuda-compose.json"
+          python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"]["renderer-cuda"]; print(s["build"]["target"],s["environment"]["MAP_RENDERER"],s["deploy"]["resources"]["reservations"]["devices"]); assert s["build"]["target"]=="cuda" and s["environment"]["MAP_RENDERER"]=="cuda" and s["deploy"]["resources"]["reservations"]["devices"][0]["count"] in ("all",-1)' "$RUNNER_TEMP/map-cuda-compose.json"
       - name: Compile real CUDA 12.5 PTX and RTX 4060 native CUBIN inside image
         run: docker build --target cuda -t map-cuda-ci .
       - name: Actual CUDA image contents and strict no-device rejection
