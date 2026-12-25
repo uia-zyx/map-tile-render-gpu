@@ -237,3 +237,35 @@
 .label-contrast-preview small{grid-column:1/-1;color:var(--muted)}
 .style-editor .field-action>input{min-width:0}
 .style-editor summary .tag{margin-left:auto}
+
+/* Topographic-sheet export: one actual server flow, separate from WMS/XYZ. */
+.export-mode-tabs{margin-top:0;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr)}
+.export-mode-tabs button{min-width:0;font-size:12px;padding:5px 6px;line-height:1.2}
+#export-sheet-panel:not([hidden]),#export-technical-panel:not([hidden]),.sheet-panel{display:grid;gap:12px;min-width:0}
+#export-sheet-panel[hidden],#export-technical-panel[hidden]{display:none}
+.sheet-fields,.sheet-subfields{border:0;padding:0;margin:0;min-width:0;display:grid;gap:8px}
+.sheet-fields legend,.sheet-subfields legend{padding:0 0 6px;font-size:12px;font-weight:700;color:var(--text)}
+.sheet-subfields{border-top:1px solid var(--line);padding-top:10px;margin-top:8px}
+.sheet-templates{display:grid;gap:5px}
+.sheet-template{display:flex;align-items:center;gap:8px;min-width:0;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--surface);cursor:pointer}
+.sheet-template.selected{background:var(--accent-soft);border-color:var(--accent)}
+.sheet-template input{flex:none;accent-color:var(--accent)}
+.sheet-template span{display:grid;gap:2px;min-width:0}
+.sheet-template small{font-size:10px;color:var(--muted);overflow-wrap:anywhere}
+.sheet-size-note{display:grid;gap:3px;padding:10px;background:var(--surface);border:1px solid var(--line);border-radius:8px;color:var(--muted);min-width:0}
+.sheet-size-note strong{font-size:19px;color:var(--text);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.sheet-plan{display:grid;gap:8px;padding:12px;min-width:0;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+.sheet-plan-heading{color:var(--green);display:flex;align-items:center;gap:5px}
+.sheet-plan dl{display:grid;grid-template-columns:minmax(66px,.85fr) minmax(0,1.5fr);gap:6px;margin:0;font-size:11px}
+.sheet-plan dt{color:var(--muted)}.sheet-plan dd{margin:0;overflow-wrap:anywhere}
+.sheet-layout-card{display:grid;gap:6px;min-width:0}
+.sheet-schematic{position:relative;aspect-ratio:1/1;width:100%;isolation:isolate;overflow:hidden;background:#fbf8ee;color:#293d36;border:1px solid #786e59;border-radius:4px;box-shadow:0 4px 10px #0001}
+.sheet-schematic-title,.sheet-schematic-footer{position:absolute;left:5%;right:5%;display:flex;justify-content:center;text-align:center;align-items:center;gap:8px;font-size:clamp(7px,2vw,10px);font-weight:650;z-index:2;overflow:hidden}
+.sheet-schematic-title{top:1.5%;white-space:nowrap;text-overflow:ellipsis}
+.sheet-schematic-footer{bottom:1.4%;justify-content:space-between}
+.sheet-schematic-footer i{height:3px;flex:0 1 36%;background:repeating-linear-gradient(90deg,#293d36 0 10px,#fff 10px 20px);border:1px solid #293d36}
+.sheet-schematic-map{position:absolute;display:grid;place-items:center;min-width:0;border:1px solid #5b694f;background:linear-gradient(90deg,transparent 95%,#a7ac9a 95%) 0 0/20% 20%,linear-gradient(0deg,#ecefdf 95%,#a7ac9a 95%) 0 0/20% 20%;overflow:hidden}
+.sheet-schematic-map span{font-size:10px;text-align:center;padding:3px;background:#fbf8ee;color:#586b58;white-space:normal;overflow-wrap:anywhere}
+.sheet-layout-card>small{font-size:10px;color:var(--muted)}
+.sheet-plan ul{padding-left:17px;margin:5px 0;max-height:100px;overflow:auto;font-size:11px}
+.sheet-layer-order{min-width:0;font-size:11px}.sheet-layer-order summary{cursor:pointer;font-weight:650}.sheet-layer-order ol{padding-left:22px;max-height:120px;overflow:auto;overflow-wrap:anywhere;margin:6px 0}

@@ -3,9 +3,11 @@ import {Download,FileJson,Image,SquareDashed,LocateFixed,Layers3} from 'lucide-r
 import type {Bounds,ExportCaps,Layer,Renderer} from '../types';
 import {clamp,download,layerAtZoom,wmsScaleDenominator,scaleIncludes,exportPart,tileCount,tileRange,tileUrl,validBounds,validCaps,wmsPlan,wmsFailureMessage,WMS_MAX_LAYERS,WMS_MAX_DIM,WMS_MAX_TILES} from '../domain';
 import {optionalJson} from '../api';
+import {SheetPanel} from './SheetPanel';
 import {applyWmsShared,compositeIsDraft,compositeTileUrl,sharedLayerLimit,type SharedComposite} from '../sharedComposite';
 type Props={single:boolean;shared?:SharedComposite|null;prefix?:string;layers:Layer[];renderer:Renderer;paper:boolean;zoom:number;bounds:Bounds|null;selecting:boolean;onBounds:(b:Bounds|null)=>void;selectRegion:()=>void;viewRegion:()=>void};
 export function ExportPanel(p:Props){
+ const [format,setFormat]=useState<'sheet'|'technical'>('sheet');
  const [coords,setCoords]=useState<string[]>(['','','','']),[w,setW]=useState(1024),[h,setH]=useState(768),[caps,setCaps]=useState<ExportCaps|null>(null),[busy,setBusy]=useState(false),[status,setStatus]=useState(''),[group,setGroup]=useState(0),[part,setPart]=useState(0);
  useEffect(()=>{setCoords(p.bounds?p.bounds.map(v=>String(Math.round(v*100)/100)):['','','','']);if(p.bounds){const ratio=(p.bounds[2]-p.bounds[0])/(p.bounds[3]-p.bounds[1]);setW(ratio>=1?1024:clamp(Math.round(1024*ratio),1,2048));setH(ratio>=1?clamp(Math.round(1024/ratio),1,2048):1024);}setPart(0);},[p.bounds]);
  useEffect(()=>{const ctrl=new AbortController();optionalJson<unknown>((p.prefix??'')+'/exports/xyz/capabilities',ctrl.signal).then(v=>setCaps(validCaps(v)?v:null)).catch(()=>setCaps(null));return()=>ctrl.abort();},[p.prefix]);
@@ -33,10 +35,19 @@ export function ExportPanel(p:Props){
   setStatus('Запрошен ZIP. Браузер начнёт скачивание после ответа сервера. Проверяйте manifest.json внутри архива: возможны частичные результаты.');
  }
  return <div className="export-pane">
-  <div className="section-title"><SquareDashed size={17}/> Область экспорта</div><p className="muted small">Выберите прямоугольник или текущий вид. Координаты в метрах EPSG:3857.</p>
+  <div className="section-title"><SquareDashed size={17}/> Экспорт карты</div>
+  <div className="tabs export-mode-tabs" role="tablist" aria-label="Формат экспорта" onKeyDown={e=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();const next=e.key==='Home'?'sheet':e.key==='End'?'technical':format==='sheet'?'technical':'sheet';setFormat(next);document.getElementById(next==='sheet'?'export-sheet-tab':'export-technical-tab')?.focus();}}>
+   <button id="export-sheet-tab" role="tab" tabIndex={format==='sheet'?0:-1} aria-selected={format==='sheet'} aria-controls="export-sheet-panel" onClick={()=>setFormat('sheet')}>Картографический лист</button>
+   <button id="export-technical-tab" role="tab" tabIndex={format==='technical'?0:-1} aria-selected={format==='technical'} aria-controls="export-technical-panel" onClick={()=>setFormat('technical')}>WMS / XYZ</button>
+  </div>
+  <p className="muted small">{format==='sheet'?'Центр листа можно выбрать из текущего вида или прямоугольника. Размер области листа зависит от масштаба, DPI и формата.':'Выберите прямоугольник или текущий вид. Координаты в метрах EPSG:3857.'}</p>
   <div className="field-grid"><button className="secondary" id="selectRegion" onClick={p.selectRegion}><SquareDashed size={16}/>{p.selecting?'Отменить':'На карте'}</button><button className="secondary" id="viewRegion" onClick={p.viewRegion}><LocateFixed size={16}/> Текущий вид</button></div>
-  <div className="field-grid region-grid">{['Запад, м','Юг, м','Восток, м','Север, м'].map((l,i)=><label className="field" key={l}>{l}<input type="number" step="any" value={coords[i]} onChange={e=>editCoord(i,e.target.value)}/></label>)}</div>
-  <div className="field-grid"><button className="secondary" onClick={applyCoords}>Применить границы</button><button className="text-button" onClick={()=>p.onBounds(null)}>Сбросить</button></div>
+  <details className="inspector-section"><summary>Координаты области · EPSG:3857</summary><div className="field-grid region-grid">{['Запад, м','Юг, м','Восток, м','Север, м'].map((l,i)=><label className="field" key={l}>{l}<input type="number" step="any" value={coords[i]} onChange={e=>editCoord(i,e.target.value)}/></label>)}</div>
+  <div className="field-grid"><button className="secondary" onClick={applyCoords}>Применить границы</button><button className="text-button" onClick={()=>p.onBounds(null)}>Сбросить</button></div></details>
+  <section id="export-sheet-panel" role="tabpanel" aria-labelledby="export-sheet-tab" hidden={format!=='sheet'}>
+   <SheetPanel active={format==='sheet'} prefix={p.prefix??''} bounds={p.bounds} layers={active} renderer={p.renderer} shared={p.shared} single={p.single}/>
+  </section>
+  <section id="export-technical-panel" role="tabpanel" aria-labelledby="export-technical-tab" hidden={format!=='technical'}>
   {blocked&&<div className="notice" role="status">Экспорт единой карты требует от 1 до 32 видимых слоёв и сохранённых стилей/прозрачности. Режим не переключается автоматически.</div>}
   {!blocked&&valid&&range?<div className="export-estimate" id="regionEstimate"><span className="eyebrow"><Layers3 size={14}/> XYZ z{p.zoom}</span><strong>{(count*(p.shared?1:xyz.length)).toLocaleString('ru-RU')} <small>PNG тайлов</small></strong><span>{p.shared?`Общий PNG · ${xyz.length} слоёв`:`${count.toLocaleString('ru-RU')} на слой · ${xyz.length} слоёв на масштабе`}</span></div>:<p className="muted small" id="regionEstimate">{blocked?"Общий экспорт недоступен.":"Область не выбрана."}</p>}
   <div className="inspector-section"><div className="section-title"><Image size={16}/> PNG · WMS</div><div className="field-grid"><label className="field">Ширина, px<input type="number" min="1" max={WMS_MAX_DIM} value={w} onChange={e=>setW(Number(e.target.value))}/></label><label className="field">Высота, px<input type="number" min="1" max={WMS_MAX_DIM} value={h} onChange={e=>setH(Number(e.target.value))}/></label></div>
@@ -54,6 +65,7 @@ export function ExportPanel(p:Props){
    </>}
    <button className="secondary wide" id="exportXyz" onClick={plan} disabled={blocked||!range||!xyz.length}><FileJson size={16}/> Скачать план XYZ</button><p className="small muted">План содержит только адреса запросов. Изображения в JSON не входят.</p>
   </div>
+  </section>
   {status&&<div className="notice" role="status">{status}</div>}
  </div>
 }
