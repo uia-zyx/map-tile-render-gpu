@@ -1,7 +1,6 @@
-# Shared settings deliberately exclude host device mappings and groups.
-# Compose v5 can merge an inherited empty sequence into an invalid null when
-# a legacy override file is also present. Each service declares only its own
-# device exposure, and CPU/NVIDIA/WSLg need no supplementary group override.
+# One Compose for the service and all explicit hardware profiles.
+# Host device exposure belongs only to its matching service. CPU remains
+# safe by default; launch a named service, never all competing profiles.
 x-renderer-common: &renderer-common
   image: "${MAP_RENDER_IMAGE:-map-tile-render-gpu:local}"
   build: .
@@ -24,6 +23,7 @@ x-renderer-common: &renderer-common
     MAP_TILEJSON_ORIGIN: "${MAP_TILEJSON_ORIGIN:-}"
     MAP_MVT_ENABLE: "${MAP_MVT_ENABLE:-0}"
     MAP_RENDERER: "${MAP_RENDERER:-auto}"
+    MAP_CPU_THREADS: "${MAP_CPU_THREADS:-auto}"
     MAP_POSTGIS_QUERY_CACHE_TTL_SECS: "${MAP_POSTGIS_QUERY_CACHE_TTL_SECS:-10}"
     MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
     MAP_GPU_VENDOR: "${MAP_GPU_VENDOR:-any}"
@@ -95,8 +95,7 @@ services:
       resources:
         reservations:
           devices:
-            # Auto selection considers all visible NVIDIA GPUs; legacy
-            # NVIDIA override remains available for a specific device ID.
+            # All visible NVIDIA GPUs; the real adapter is probed/logged.
             - driver: nvidia
               count: all
               capabilities: [gpu]

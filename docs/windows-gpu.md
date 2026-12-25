@@ -78,15 +78,13 @@ CUDA остаётся экспериментальным opt-in, не auto-defau
 ## Экспериментальная диагностика OpenGL через WSLg
 
 Для Linux-контейнера уже есть WGPU OpenGL (`MAP_GPU_BACKEND=gl`). WSLg может
-ускорять OpenGL через Mesa D3D12 и виртуальный GPU. В репозитории есть отдельный
-opt-in Compose override `compose.gpu.wslg-gl.yml` (root и регионального примера).
-Он не меняет действующий Vulkan/CPU-профиль.
+ускорять OpenGL через Mesa D3D12 и виртуальный GPU. В единственном Compose каждого приложения есть строгий профиль
+`renderer-wslg`; он не меняет действующий Vulkan/CPU-путь.
 
 Обычно launcher выбирает режим из одного `compose.yml`: `python3 tools/start_renderer.py --example`.
 Для явной диагностики WSLg без запуска приложения используйте
 `python3 tools/start_renderer.py --example --mode wslg-gl --probe-only`
-из WSL. Прямые команды с двумя файлами ниже оставлены для совместимости
-и диагностики `glxinfo`.
+из WSL. Ниже — прямые команды диагностики `glxinfo` с одним Compose.
 
 Предварительно нужны Windows с актуальным WSL2, WSLg, драйвером NVIDIA,
 Linux-контейнеры Docker Desktop с интеграцией WSL либо Docker daemon,
@@ -112,8 +110,8 @@ docker compose -f examples/compose.yml run --rm --no-deps renderer-wslg --gl-inf
 docker compose -f examples/compose.yml run --rm --no-deps renderer-wslg --gpu-info
 ```
 
-Для корневого приложения вместо двух файлов из examples используйте
-`compose.yml` и `compose.gpu.wslg-gl.yml`.
+Для корневого приложения из корня используйте один `compose.yml`
+(те же команды без `-f examples/compose.yml`).
 
 - `--gl-info` запускает `glxinfo -B`. Ищите `Accelerated: yes` и правильное
   имя D3D12 renderer. `llvmpipe`, `softpipe`, WARP или косвенная программная
@@ -122,8 +120,10 @@ docker compose -f examples/compose.yml run --rm --no-deps renderer-wslg --gpu-in
   Требует реальный адаптер запрошенного vendor и подтверждённый тип.
   Только успешный запуск с `hardware_confirmed: true`, `software: false`
   и vendor `0x10de` удовлетворяет строгому NVIDIA-профилю.
-- Если оба теста прошли, запустите соответствующий Compose через
-  `up -d --build`; проверьте `/healthz`.
+- Если оба теста прошли, запустите только нужный сервис через
+  `docker compose -f examples/compose.yml up -d renderer-wslg`
+  (для корневого приложения без `-f`); проверьте `/healthz`.
+  Для смены активного рендера безопаснее launcher.
 - Если GLX показывает ускоренный D3D12 с NVIDIA, но WGPU возвращает unknown
   vendor/type, это не обязательно отсутствие графического ускорения.
   Microsoft документирует такое поведение Mesa WSLg: PCI ID может быть

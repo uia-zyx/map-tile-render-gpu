@@ -125,12 +125,8 @@ jobs:
         run: |
           /usr/bin/python3 -m unittest discover -s tests -p test_start_renderer.py -q
           /usr/bin/python3 tests/compose_profiles_smoke.py docker compose
-      - name: Validate CPU and GPU Compose overrides
-        run: |
-          docker compose -f compose.yml -f compose.gpu.nvidia.yml config --quiet
-          RENDER_GROUP_ID=109 docker compose -f compose.yml -f compose.gpu.amd-intel.yml config --quiet
-          RENDER_GROUP_ID=44 VIDEO_GROUP_ID=44 docker compose -f compose.yml -f compose.gpu.amd-intel.yml config --quiet
-          docker compose -f compose.yml -f compose.gpu.wslg-gl.yml config --quiet
+      - name: Validate the single root Compose for all profiles
+        run: docker compose --profile '*' config --quiet
       - run: MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build -d
       - run: |
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done

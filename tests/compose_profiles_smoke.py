@@ -139,16 +139,14 @@ def validate(root_dir,example):
     mounts={v["target"]:v for v in wsl["volumes"]}
     for m in ("/usr/lib/wsl","/tmp/.X11-unix"):
         assert mounts[m]["read_only"] and not mounts[m]["bind"]["create_host_path"]
-    # Backward compatibility: old documented override pairs still target
-    # only the original renderer and keep other new profiles inactive.
-    for profile in (() if example else ("nvidia","amd-intel","wslg-gl")):
-        legacy=config(file,"-f",str(root_dir/f"compose.gpu.{profile}.yml"))["services"]
-        assert active_service_names(file,"-f",str(root_dir/f"compose.gpu.{profile}.yml"))==expected
-        assert environment(legacy["renderer"])["MAP_REQUIRE_HARDWARE_GPU"]=="1"
-        assert environment(legacy["renderer"])["MAP_POSTGIS_QUERY_CACHE_TTL_SECS"]=="17"
-        assert environment(legacy["renderer"])["MAP_MVT_ENABLE"]=="1"
-        groups=legacy["renderer"].get("group_add",[])
-        assert len(groups)==len(set(groups))
+    # Daemonless profile validation: only its named alternative plus
+    # the default services are enabled. The launcher integration test
+    # separately verifies that up targets exactly one renderer.
+    for service,profile in {**profiles,"renderer-cuda":"gpu-cuda"}.items():
+        selected=active_service_names(file,"--profile",profile)
+        assert selected==expected|{service}, (service,selected)
+        assert environment(all_services[service])["MAP_CPU_THREADS"]=="3"
+    assert environment(default["renderer"])["MAP_CPU_THREADS"]=="3"
     if example:
         mounts={v["target"]:v for v in default["importer"]["volumes"]}
         assert mounts["/data/source.osm.pbf"]["read_only"]
@@ -159,5 +157,7 @@ def validate(root_dir,example):
         assert environment(default["renderer"])["MAP_CPU_THREADS"]=="3"
     print(("Regional" if example else "Root")+": one Compose, profile and cache/role/opt-in checks PASS")
 
+assert sorted(p.relative_to(root).as_posix() for p in root.glob("compose*.yml"))==["compose.yml"]
+assert sorted(p.relative_to(root).as_posix() for p in (root/"examples").glob("compose*.yml"))==["examples/compose.yml"]
 validate(root,False)
 validate(root/"examples",True)
