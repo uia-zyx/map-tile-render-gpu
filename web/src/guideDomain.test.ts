@@ -19,11 +19,11 @@ describe('studio guide',()=>{
   expect(searchGuide('несуществующая функция xyzxyz')).toEqual([]);
  });
  it('only accepts known guide links, preserving project in docs URL',()=>{
-  expect(readGuideGoal('?project=monaco&guide=terrain')).toBe('terrain');
+  expect(readGuideGoal('?project=regional-example&guide=terrain')).toBe('terrain');
   expect(readGuideGoal('?guide=__proto__')).toBeNull();
   expect(readGuideGoal('?guide=https%3A%2F%2Fexample.com')).toBeNull();
-  expect(readGuideGoal('?project=monaco')).toBeNull();
-  expect(guideDocsHref('monaco-style')).toBe('/docs?project=monaco-style');
+  expect(readGuideGoal('?project=regional-example')).toBeNull();
+  expect(guideDocsHref('regional-style')).toBe('/docs?project=regional-style');
   expect(guideDocsHref('status')).toBe('/docs');
   expect(guideDocsHref('x&guide=ai')).toBe('/docs');
  });

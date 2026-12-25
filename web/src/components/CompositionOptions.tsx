@@ -7,9 +7,7 @@ export function CompositionOptions(p:Props){
  return <section className="inspector-section composition-options" aria-label="Композиция слоя">
   <div className="section-title"><Layers3 size={16}/> Композиция</div>
   <label className="field">Режим смешивания<select aria-label="Режим смешивания" value={value} disabled={p.disabled} onChange={e=>p.onChange({blend_mode:normalizeBlendMode(e.target.value)})}>{blendChoices.map(c=><option key={c.value} value={c.value}>{c.title}</option>)}</select></label>
-  <div className="composition-sample" aria-hidden="true"><div className="composition-sample-source" style={{mixBlendMode:value,opacity:p.opacity}}/></div>
-  <p className="small muted">{choice.description}</p>
   <label className="field">Непрозрачность слоя: {Math.round(p.opacity*100)}%<input aria-label="Непрозрачность композиции" type="range" min={0} max={1} step={.01} value={p.opacity} disabled={p.disabled} onChange={e=>p.onChange({opacity:e.target.valueAsNumber})}/></label>
-  <p className="small muted">Смешивание с нижними слоями действует на итоговый серверный PNG. Отдельные PNG не содержат подложку. В едином рендере изменения видны сразу. Сохраните параметры в проекте для WMS и ZIP.</p>
+  <details className="composition-help"><summary>Предпросмотр смешивания</summary><div className="composition-sample" aria-hidden="true"><div className="composition-sample-source" style={{mixBlendMode:value,opacity:p.opacity}}/></div><p className="small muted">{choice.description}</p><small className="muted">Действует в едином PNG.</small></details>
  </section>;
 }

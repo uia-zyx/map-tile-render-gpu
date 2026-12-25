@@ -72,12 +72,13 @@ try{
   await writeFile(join(output,name+'.png'),Buffer.from(image.data,'base64'));
  }
  const noOverflow='document.documentElement.scrollWidth<=document.documentElement.clientWidth+1';
+ const mapRendered='!!document.querySelector("#tileStatus")?.textContent.match(/PNG · [1-9][0-9]* получено/) && !document.querySelector(".map-tile-error")';
  const guideOpen='!!document.querySelector(".studio-guide[open]")';
  const lesson='document.querySelector(".studio-guide-lesson h3")?.textContent';
  const title=(value)=>lesson+'==='+JSON.stringify(value);
  const topicButtons='.studio-guide-topics button';
  const guideButton='.guide-launch';
- const activeTab=value=>'Array.from(document.querySelectorAll("[role=tab]")).some(el=>el.getAttribute("aria-selected")==="true"&&el.textContent.includes('+JSON.stringify(value)+'))';
+ const activeTab=value=>'Array.from(document.querySelectorAll(".workspace-nav button")).some(el=>el.getAttribute("aria-current")==="page"&&el.textContent.toLowerCase().includes('+JSON.stringify(value.toLowerCase())+'))';
  await send('Page.enable');await send('Runtime.enable');
  await viewport(1440,900);
  await navigate('/studio?guide=export');
@@ -106,11 +107,11 @@ try{
  assert.ok(await evaluate('document.querySelector(".studio-guide").scrollWidth<=document.querySelector(".studio-guide").clientWidth+1'));
  await screenshot('guide-mobile');
  await clickText('.studio-guide-lesson button','Сначала выбрать проект');
- await until('!('+guideOpen+') && !!document.querySelector(".left-dock.drawer-open")','no-project context opens real left panel');
+ await until('!('+guideOpen+') && !!document.querySelector(".data-workspace")','no-project context opens real data workspace');
  assert.ok(await evaluate('!!document.querySelector(".project-ai-launch") && !!document.querySelector(".guide-launch") && '+noOverflow));
- await navigate('/docs?project=monaco-example');
+ await navigate('/docs?project=regional-example');
  await until('document.querySelectorAll(".guide-card").length===10','standalone guide topics');
- assert.equal(await evaluate('new URL(document.querySelector(".guide-card").href).searchParams.get("project")'),'monaco-example');
+ assert.equal(await evaluate('new URL(document.querySelector(".guide-card").href).searchParams.get("project")'),'regional-example');
  assert.ok(await evaluate(noOverflow),'standalone guide mobile width');
  await screenshot('docs-mobile');
  await viewport(1440,900);
@@ -161,7 +162,7 @@ try{
  await viewport(1440,900);
  await navigate('/studio');
  await until('Array.from(document.querySelectorAll(".layer-name")).some(el=>el.textContent.includes("Здания"))','native fixture buildings');
- assert.equal(await evaluate('document.querySelector("select[aria-label=\\"Режим карты\\"]").value'),'single');
+ assert.ok(await evaluate('!!document.querySelector(".workspace-map") && !document.querySelector("select[aria-label=\\"Режим карты\\"]")'),'map tree does not contain project render settings');
  await evaluate(`(()=>{
   window.__styleRequests=[];
   const original=window.fetch;
@@ -183,6 +184,7 @@ try{
  await byField('Значение поля','yes');
  await clickText('.style-editor button','Добавить цвет');
  await click('button[aria-label="yes: чёрный"]');
+ await clickText('.style-editor summary','Упрощение и масштаб');
  await clickText('.style-editor summary','Видимость по классу объектов');
  await clickText('.style-editor label.checkbox-row','Масштабные правила объектов');
  await enter('input[aria-label="Поле видимости вручную"]','building');
@@ -192,6 +194,7 @@ try{
  const observed=(id,field)=>`window.__styleRequests.some(r=>r.status===200&&r.png&&r.method==='POST'&&r.url.includes('/composite/')&&r.body?.layers?.some(l=>l.id===${JSON.stringify(id)}&&l.style?.[${JSON.stringify(field)}]))`;
  await until(observed('buildings','feature_fill'),'native categorical fill POST PNG');
  assert.ok(await evaluate(`window.__styleRequests.some(r=>r.status===200&&r.body?.layers?.some(l=>l.id==='buildings'&&JSON.stringify(l.style?.feature_fill?.categories?.yes)==='[0,0,0,1]'&&l.style?.feature_zoom?.categories?.yes?.[1]===22))`),'black category and visibility serialized together');
+ await until(mapRendered,'fully loaded categorized map');
  await screenshot('style-categories-desktop');
  await clickText('.layer-name','Дороги');
  await clickText('.style-editor summary','Цвет внутри области');
@@ -211,6 +214,7 @@ try{
  await until(observed('roads','spatial_mask'),'native masked roads POST PNG');
  assert.ok(await evaluate(`window.__styleRequests.some(r=>r.status===200&&r.body?.layers?.some(l=>l.id==='roads'&&JSON.stringify(l.style?.spatial_mask?.inside_stroke)==='[1,1,1,1]'&&l.style?.spatial_mask?.sources?.[0]?.layer_id==='forest'&&l.style?.spatial_mask?.sources?.[0]?.filter?.values?.[0]==='wood'&&JSON.stringify(l.style?.label?.halo)==='[1,1,1,1]'))`),'mask, literal filter and white halo all serialized');
  assert.ok(await evaluate('window.__styleRequests.filter(r=>r.status===200&&r.png).every(r=>r.url.includes("/composite/"))'),'single native PNG, no per-layer raster or MVT');
+ await until(mapRendered,'fully loaded masked map');
  await screenshot('style-mask-halo-desktop');
  // Force real HTTP PNG responses to finish after their source is replaced.
  // This exercises disposal between fetch and blob decode without mocking tiles.

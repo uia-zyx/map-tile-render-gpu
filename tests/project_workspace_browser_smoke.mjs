@@ -1,0 +1,263 @@
+// Real built application in system Chromium via CDP (no extra npm dependencies).
+import {spawn,spawnSync} from 'node:child_process';
+import {mkdtemp,readFile,mkdir,writeFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import assert from 'node:assert/strict';
+
+const base=process.argv[2]??'http://127.0.0.1:8080';
+const output=process.argv[3]??null;
+const chrome=process.env.CHROME_PATH||['google-chrome','google-chrome-stable','chromium','chromium-browser'].map(name=>spawnSync('which',[name],{encoding:'utf8'}).stdout?.trim()).find(Boolean);
+if(!chrome){console.log('STUDIO GUIDE BROWSER SKIPPED: no system Chromium/Chrome');process.exit(0);}
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function waitFor(fn,label,attempts=180){
+ let last;
+ for(let i=0;i<attempts;i++){
+  try{const result=await fn();if(result)return result;}catch(error){last=error;}
+  await delay(150);
+ }
+ throw Error('Timed out: '+label+(last?' ('+last.message+')':''));
+}
+
+const profile=await mkdtemp(join(tmpdir(),'studio-guide-chrome-'));
+const child=spawn(chrome,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--no-first-run','--no-default-browser-check','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe']});
+let stderr='';
+child.stderr.on('data',data=>{stderr=(stderr+data.toString()).slice(-8000);});
+let socket,diagnose;
+try{
+ const port=await waitFor(async()=>{
+  if(child.exitCode!==null)throw Error('Chromium exited '+child.exitCode);
+  return Number((await readFile(join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0]);
+ },'Chromium CDP port');
+ const pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
+ const page=pages.find(item=>item.type==='page');
+ assert.ok(page?.webSocketDebuggerUrl,'Chromium page target');
+ socket=new WebSocket(page.webSocketDebuggerUrl);
+ await new Promise((resolve,reject)=>{socket.addEventListener('open',resolve,{once:true});socket.addEventListener('error',reject,{once:true});});
+ let seq=0,dragData=null;const pending=new Map(),exceptions=[],dialogMessages=[];
+ socket.addEventListener('message',event=>{
+  const message=JSON.parse(event.data);
+  if(message.method==='Input.dragIntercepted')dragData=message.params.data;
+  if(message.method==='Page.javascriptDialogOpening'){dialogMessages.push(message.params?.message??'');socket.send(JSON.stringify({id:++seq,method:'Page.handleJavaScriptDialog',params:{accept:true}}));}
+  if(message.method==='Runtime.exceptionThrown')exceptions.push(message.params?.exceptionDetails?.exception?.description??message.params?.exceptionDetails?.text??'unknown exception');
+  const promise=pending.get(message.id);
+  if(promise){pending.delete(message.id);clearTimeout(promise.timer);message.error?promise.reject(Error(JSON.stringify(message.error))):promise.resolve(message.result);}
+ });
+ function send(method,params={}){
+  return new Promise((resolve,reject)=>{
+   const id=++seq,timer=setTimeout(()=>{pending.delete(id);reject(Error('CDP timeout: '+method));},20000);
+   pending.set(id,{resolve,reject,timer});socket.send(JSON.stringify({id,method,params}));
+  });
+ }
+ async function evaluate(expression){
+  const result=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});
+  if(result.exceptionDetails)throw Error(result.exceptionDetails.exception?.description??result.exceptionDetails.text);
+  return result.result?.value;
+ }
+ const until=(expression,label)=>waitFor(()=>evaluate(expression),label);
+ const click=selector=>evaluate('(()=>{const el=document.querySelector('+JSON.stringify(selector)+');if(!el)throw Error("missing "+'+JSON.stringify(selector)+');el.click();return true;})()');
+ const clickText=(selector,needle)=>evaluate('(()=>{const el=Array.from(document.querySelectorAll('+JSON.stringify(selector)+')).find(node=>node.textContent.includes('+JSON.stringify(needle)+'));if(!el)throw Error("missing text "+'+JSON.stringify(needle)+');el.click();return true;})()');
+ function enter(selector,value){
+  return evaluate('(()=>{const el=document.querySelector('+JSON.stringify(selector)+');if(!el)throw Error("missing search");Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(el,'+JSON.stringify(value)+');el.dispatchEvent(new Event("input",{bubbles:true}));return true;})()');
+ }
+ async function viewport(width,height,deviceScaleFactor=1){
+  await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor,mobile:width<600});
+ }
+ async function navigate(path){
+  const url=base.replace(/\/$/,'')+path;await send('Page.navigate',{url});
+  await until('location.href==='+JSON.stringify(url)+' && document.readyState==="complete"','navigation '+path);
+ }
+ async function screenshot(name){
+  if(!output)return;
+  await mkdir(output,{recursive:true});await delay(200);
+  const image=await send('Page.captureScreenshot',{format:'png'});
+  await writeFile(join(output,name+'.png'),Buffer.from(image.data,'base64'));
+ }
+
+ diagnose=async()=>{console.error('Visible failure:',await evaluate('Array.from(document.querySelectorAll("dialog[open] [role=alert],dialog[open] .warning-text,.project-notice-bar")).map(e=>e.textContent).join(" | ").slice(0,1500)'));await screenshot('workspace-failure');};
+ const noOverflow='document.documentElement.scrollWidth<=document.documentElement.clientWidth+1';
+ const mapRendered='!!document.querySelector("#tileStatus")?.textContent.match(/PNG · [1-9][0-9]* получено/) && !document.querySelector(".map-tile-error")';
+ const nav=label=>clickText('.workspace-nav>button',label);
+ const choose=(label,value)=>evaluate(`(()=>{const e=Array.from(document.querySelectorAll('select')).find(e=>e.getAttribute('aria-label')===${JSON.stringify(label)});if(!e)throw Error('missing select '+${JSON.stringify(label)});e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
+ const project='workspace-ui-fixture',projectPath='/api/projects/'+project;
+ const readProject=()=>evaluate("fetch("+JSON.stringify(projectPath)+").then(r=>r.json()).then(r=>r.active)");
+ const projectNode=(nodes,title)=>{for(const n of nodes){if(n.title===title)return n;if(n.kind==='group'){const hit=projectNode(n.children,title);if(hit)return hit;}}return null;};
+ const rootNode=title=>evaluate(`Array.from(document.querySelectorAll('[data-node-id]')).find(e=>e.textContent.includes(${JSON.stringify(title)}))?.getAttribute('data-node-id')`);
+ const modal='dialog.focused-node-modal[open]';
+ const readyCreate=()=>until('document.querySelector('+JSON.stringify(modal+' .structure-footer button.primary')+')?.disabled===false','node create enabled after inputs');
+ const countPuts=()=>evaluate('window.__workspacePuts?.length??0');
+ const checkPut=async before=>{const result=await waitFor(()=>evaluate('window.__workspacePuts?.slice('+before+').find(p=>p.done)'),'actual project PUT response');assert.equal(result.status,200,'native project PUT rejected: '+(result.error??''));};
+ const openRight=async label=>{await click('button[aria-label='+JSON.stringify(label)+']');await until('!!document.querySelector(".tree-context-menu")','actual context menu');};
+ async function rect(selector){return await evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});if(!e)throw Error('missing '+${JSON.stringify(selector)});e.scrollIntoView({block:'nearest'});const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);}
+ async function rightClick(selector){const p=await rect(selector);await send('Input.dispatchMouseEvent',{type:'mousePressed',x:p.x,y:p.y,button:'right',buttons:2,clickCount:1});await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:p.x,y:p.y,button:'right',buttons:0,clickCount:1});}
+ async function dragNode(from,to){
+  const a=await rect(from),b=await rect(to);dragData=null;await send('Input.setInterceptDrags',{enabled:true});
+  await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:a.x,y:a.y,button:'none'});
+  await send('Input.dispatchMouseEvent',{type:'mousePressed',x:a.x,y:a.y,button:'left',buttons:1,clickCount:1});
+  await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:a.x+15,y:a.y+12,button:'left',buttons:1});
+  await waitFor(()=>dragData,'native browser drag intercepted');
+  await send('Input.dispatchDragEvent',{type:'dragEnter',x:b.x,y:b.y,data:dragData});
+  await send('Input.dispatchDragEvent',{type:'dragOver',x:b.x,y:b.y,data:dragData});
+  await send('Input.dispatchDragEvent',{type:'drop',x:b.x,y:b.y,data:dragData});
+  await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:b.x,y:b.y,button:'left',buttons:0,clickCount:1});
+  await send('Input.setInterceptDrags',{enabled:false});
+ }
+ await send('Page.enable');await send('Runtime.enable');
+ await viewport(1440,900);
+ await navigate('/studio?workspace=data');
+ await until('!!document.querySelector(".data-workspace button[aria-label=\\"Создать проект\\"]")','project creation page');
+ await click('button[aria-label="Создать проект"]');
+ await enter('input[aria-label="Название проекта"]','Проверка студии');
+ await enter('input[aria-label="Идентификатор проекта"]',project);
+ await clickText('.project-form button','Создать и открыть');
+ await until('new URLSearchParams(location.search).get("project")==='+JSON.stringify(project)+' && !!document.querySelector(".data-structure")','real project activated');
+ const original=await readProject(),source=original.sources.find(s=>s.kind==='configured'&&s.layer_id==='places')??original.sources[0];
+ assert.ok(source,'configured native source');
+ await until('!!document.querySelector(".data-structure .structure-node")','source list');
+ await clickText('.data-structure .structure-node',source.id);
+ await until('document.querySelector(".data-source-info")?.textContent.includes("map_tile_test.places") && document.querySelector(".source-attributes")?.textContent.includes("id")','actual PostGIS metadata and scalar fields');
+ assert.ok(await evaluate('!document.querySelector(".source-attributes")?.textContent.includes("geom")'));
+ assert.ok(await evaluate(noOverflow+' && document.querySelector(".data-workspace").scrollWidth<=document.querySelector(".data-workspace").clientWidth+1'));
+ await screenshot('workspace-data-desktop');
+ await clickText('.data-advanced summary','Настройки проекта');
+ assert.ok(await evaluate('document.querySelector(".renderer-active")?.textContent.includes("Активный: CPU") && document.querySelector(\'select[aria-label="Рендерер"] option[value="gpu"]\')?.disabled'),'actual CPU status, unavailable GPU not selectable');
+ await screenshot('workspace-renderer-cpu-desktop');
+ await clickText('.data-advanced summary','Настройки проекта');
+
+ await nav('Карта и стили');
+ await until('!!document.querySelector(".workspace-map .tree-create")','map hierarchy');
+ await evaluate(`(()=>{window.__workspacePuts=[];const original=window.fetch;window.fetch=async (input,init)=>{const entry=String(input)===${JSON.stringify(projectPath)}&&init?.method==='PUT'?{}:null;if(entry)window.__workspacePuts.push(entry);const response=await original(input,init);if(entry){entry.status=response.status;entry.done=true;if(!response.ok)entry.error=(await response.clone().text()).slice(0,200);}return response;};return true;})()`);
+ assert.ok(await evaluate('!document.querySelector(".workspace-map select[aria-label=\\"Режим карты\\"]") && !document.querySelector(".workspace-map .project-picker")'));
+ async function createGroup(name){await clickText('.tree-create button','Группа');await until('!!document.querySelector('+JSON.stringify(modal)+')','group form');await enter('input[aria-label="Название узла"]',name);await readyCreate();const before=await countPuts();await clickText(modal+' .structure-footer button','Создать группу');await checkPut(before);await until('Array.from(document.querySelectorAll(".tree-group-name")).some(e=>e.textContent.includes('+JSON.stringify(name)+')) && !document.querySelector('+JSON.stringify(modal)+')','group created');}
+ await createGroup('Группа A');await createGroup('Группа B');
+ await click('button[aria-label="Добавить слой в Группа A"]');
+ await until('!!document.querySelector('+JSON.stringify(modal)+')','group layer create form');
+ await until('!!document.querySelector('+JSON.stringify('select[aria-label="Источник слоя"] option[value="'+source.id+'"]')+')','source options loaded');
+ await choose('Источник слоя',source.id);
+ await enter('input[aria-label="Название узла"]','Точки проверка');
+ await readyCreate();{const before=await countPuts();await clickText(modal+' .structure-footer button','Добавить слой');await checkPut(before);}
+ await until('Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Точки проверка")) && !document.querySelector('+JSON.stringify(modal)+')','layer in actual project');
+ let saved=await readProject(),groupA=projectNode(saved.nodes,'Группа A'),groupB=projectNode(saved.nodes,'Группа B'),leaf=projectNode(saved.nodes,'Точки проверка');
+ assert.ok(groupA.children.some(n=>n.id===leaf.id)&&leaf.source_id===source.id);
+ await until('document.querySelector(".selected-title h2")?.textContent==="Точки проверка" && Array.from(document.querySelectorAll(".style-editor .block-heading")).some(e=>e.textContent.includes("Точки")) && !Array.from(document.querySelectorAll(".style-editor .block-heading")).some(e=>/Полигоны|Линии и границы/.test(e.textContent))','authoritative POINT metadata scopes styling');
+ await until(mapRendered,'native map fully rendered before context screenshot');
+
+ // Actual right-button event must open app menu, never browser context menu.
+ await rightClick('[data-node-id="'+leaf.id+'"] .layer-name');
+ await until('!!document.querySelector(".tree-context-menu")','right click tree action menu');
+ assert.ok(await evaluate('Array.from(document.querySelectorAll(".tree-context-menu [role=menuitem]")).some(e=>e.textContent.includes("Удалить"))'));
+ await screenshot('workspace-tree-context-desktop');
+ await clickText('.tree-context-menu button','Переименовать');
+ await until('!!document.querySelector('+JSON.stringify(modal)+')','rename dialog');
+ await enter('input[aria-label="Название выбранного узла"]','Точки региона');
+ await clickText(modal+' .structure-footer button','Сохранить изменения');
+ await until('Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Точки региона")) && !document.querySelector('+JSON.stringify(modal)+')','rename persisted');
+ assert.ok(await evaluate('document.querySelector(".selected-title h2")?.textContent==="Точки региона"'),'renamed layer remains selected');
+ await dragNode('[data-node-id="'+leaf.id+'"] .tree-grip','[data-node-id="'+groupB.id+'"]');
+ await until('document.querySelector('+JSON.stringify('[data-node-id="'+groupB.id+'"]')+')?.parentElement.querySelector('+JSON.stringify('[data-node-id="'+leaf.id+'"]')+')!==null','cross-group drag draft');
+ assert.ok(await evaluate('document.querySelector(".studio-project-title .pending")?.textContent.includes("Не сохранено")'));
+ await click('button[aria-label="Сохранить настройки проекта"]');
+ await until('document.querySelector(".studio-project-title .pending")===null','project save completed');
+ saved=await readProject();assert.ok(projectNode(saved.nodes,'Группа B').children.some(n=>n.id===leaf.id));
+ const z=14,n=2**z,lon=37.6,lat=55.7,x=Math.floor((lon+180)/360*n),y=Math.floor((1-Math.asinh(Math.tan(lat*Math.PI/180))/Math.PI)/2*n);
+ const tilePath=projectPath+'/tiles/'+leaf.id+'/'+z+'/'+x+'/'+y+'.png?renderer=cpu';
+ async function digest(){return evaluate(`fetch(${JSON.stringify(tilePath)},{cache:'no-store'}).then(async r=>{if(!r.ok||!r.headers.get('content-type')?.includes('image/png'))throw Error('native PNG unavailable');return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await r.arrayBuffer()))).map(n=>n.toString(16).padStart(2,'0')).join('')})`);}
+ const before=await digest();
+ await click('[data-node-id="'+leaf.id+'"] .layer-name');
+ await clickText('.selected-layer-actions button','Фильтр');
+ await until('!!document.querySelector(".filter-tree-condition")','real typed filter builder');
+ assert.ok(await evaluate('!document.querySelector(\'.focused-node-modal input[aria-label="Название выбранного узла"]\') && !document.querySelector(\'.focused-node-modal select[aria-label="Переместить узел"]\') && document.querySelector(".focused-node-modal .structure-footer .primary").textContent.includes("Применить фильтр")'),'focused filter only, persistent apply');
+ await choose('Атрибут фильтра','id');await enter('input[aria-label="Значение фильтра"]','B');
+ await click('button[aria-label="Добавить условие"]');
+ await choose('Логика группы','or');
+ await choose('Атрибут фильтра 2','id');await enter('input[aria-label="Значение фильтра 2"]','C');
+ await screenshot('workspace-filter-nodes-desktop');
+ await clickText(modal+' button','Применить фильтр к карте');
+ await until('!document.querySelector('+JSON.stringify(modal)+')','actual active filter applied');
+ await until('document.querySelector(".selected-title h2")?.textContent==="Точки региона"','filtered layer remains selected');
+ saved=await readProject();const filtered=projectNode(saved.nodes,'Точки региона');
+ assert.equal(filtered.filter.op,'or');assert.deepEqual(filtered.filter.children.map(c=>c.value),['B','C']);
+ assert.notEqual(await digest(),before,'native PNG changes when filter excludes A');
+ await openRight('Настройки слоя Точки региона');await clickText('.tree-context-menu button','Создать копию');
+ await until('Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Точки региона — копия"))','duplicate layer persisted');
+ saved=await readProject();const duplicate=projectNode(saved.nodes,'Точки региона — копия');assert.equal(duplicate.source_id,source.id);
+ await openRight('Настройки слоя Точки региона — копия');await clickText('.tree-context-menu button','Удалить слой');
+ await until('!Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Точки региона — копия"))','duplicate deleted after explicit confirm');
+ saved=await readProject();assert.ok(!projectNode(saved.nodes,'Точки региона — копия'));assert.deepEqual(saved.sources,original.sources,'layer deletion never deletes data source');
+ await click('button[aria-label="Добавить слой в Группа A"]');
+ await until('!!document.querySelector('+JSON.stringify(modal)+')','create disposable child of group A');
+ await choose('Источник слоя',source.id);
+ await enter('input[aria-label="Название узла"]','Временный слой');
+ await clickText(modal+' .structure-footer button','Добавить слой');
+ await until('Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Временный слой")) && !document.querySelector('+JSON.stringify(modal)+')','disposable child created');
+ await openRight('Настройки группы Группа A');await clickText('.tree-context-menu button','Удалить группу');
+ await until('!Array.from(document.querySelectorAll(".tree-group-name")).some(e=>e.textContent.includes("Группа A"))','group and child deleted');
+ assert.ok(dialogMessages.some(m=>m.includes("Группа A")&&m.includes("слоёв: 1")&&m.includes("Источники и файлы останутся")),'explicit group child deletion confirmed');
+ saved=await readProject();assert.ok(!projectNode(saved.nodes,'Временный слой'));assert.deepEqual(saved.sources,original.sources);
+
+ await navigate('/studio?project='+project);
+ await until('Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Точки региона"))','reloaded map');
+ assert.ok(await evaluate('document.querySelector('+JSON.stringify('[data-node-id="'+groupB.id+'"]')+')?.parentElement.querySelector('+JSON.stringify('[data-node-id="'+leaf.id+'"]')+')!==null'));
+ await until(mapRendered,'native map fully rendered for screenshot');
+ await screenshot('workspace-map-desktop');
+ await nav('Листы и экспорт');await until('!!document.querySelector(".workspace-export .sheet-panel")','separate export workspace');
+ assert.ok(await evaluate('!document.querySelector(".workspace-export .left-dock")&&!document.querySelector(".workspace-export .style-editor")'));
+ await screenshot('workspace-export-desktop');
+ await viewport(390,844);
+ assert.ok(await evaluate(noOverflow));
+ await screenshot('workspace-export-mobile');
+ await nav('Данные');await until('!!document.querySelector(".data-workspace")','mobile data route');
+ assert.ok(await evaluate(noOverflow+' && document.querySelector(".data-workspace").scrollWidth<=document.querySelector(".data-workspace").clientWidth+1'));
+ await screenshot('workspace-data-mobile');
+ await nav('Карта и стили');
+ await click('button[aria-label="Слои"]');
+ await until('!!document.querySelector(".workspace-map .left-dock.drawer-open")','mobile true tree');
+ assert.ok(await evaluate(noOverflow+' && document.querySelector(".tree-scroll").scrollWidth<=document.querySelector(".tree-scroll").clientWidth+1'));
+ await screenshot('workspace-map-mobile');
+ // Real local-authority provider configuration, dummy key only; no chat
+ // request or external model invocation. Project API must never contain key.
+ await viewport(1440,900);
+ await navigate('/studio?project='+project);
+ await click('button[aria-label="ИИ · оформление всей карты"]');
+ await until('!!document.querySelector("dialog.project-ai-dialog[open] input[aria-label=\\"API-ключ ИИ\\"]")','authorized local AI settings editable');
+ await choose('Провайдер ИИ','openrouter');
+ await enter('input[aria-label="Модель ИИ"]','fixture-model');
+ await enter('input[aria-label="API-ключ ИИ"]','fixture-key-not-real');
+ await clickText('.assistant-fields button','Подключить');
+ await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Подключение настроено.")','native local configure accepted');
+ assert.ok(await evaluate("!localStorage.getItem('map-tile.ai.key.v1') && !!localStorage.getItem('map-tile.ai.preferences.v1')"));
+ await click('button[aria-label="Настройки ИИ"]');
+ await enter('input[aria-label="API-ключ ИИ"]','fixture-key-not-real');
+ await clickText('.assistant-fields label.checkbox-row','Запомнить ключ на этом компьютере');
+ await clickText('.assistant-fields button','Изменить');
+ await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Ключ сохранён")','explicit browser key opt-in');
+ assert.ok(await evaluate("!!localStorage.getItem('map-tile.ai.key.v1')"));
+ assert.ok(!JSON.stringify(await readProject()).includes('fixture-key-not-real'),'AI key never appears in project');
+ await screenshot('workspace-ai-configured-desktop');
+ await navigate('/studio?project='+project);
+ await click('button[aria-label="ИИ · оформление всей карты"]');
+ await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Ключ сохранён")','retention after reload');
+ // Simulate loss of the server session without clearing browser localStorage.
+ assert.ok(await evaluate("fetch('/ai/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'reset'})}).then(r=>r.ok)"));
+ await navigate('/studio?project='+project);
+ await click('button[aria-label="ИИ · оформление всей карты"]');
+ await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Настройки восстановлены.")','key restored to authorized server session from browser');
+ assert.equal(await evaluate("fetch('/ai/settings').then(r=>r.json()).then(s=>s.key_set)"),true);
+
+ await click('button[aria-label="Настройки ИИ"]');
+ assert.equal(await evaluate('document.querySelector(\'input[aria-label="API-ключ ИИ"]\').value'),'');
+ await clickText('.assistant-fields button','Удалить');
+ await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Локальные данные удалены")','clear native local settings');
+ assert.ok(await evaluate("!localStorage.getItem('map-tile.ai.key.v1') && !localStorage.getItem('map-tile.ai.preferences.v1')"));
+ const aiStatus=await evaluate("fetch('/ai/settings').then(r=>r.json())");
+ assert.equal(aiStatus.key_set,false);
+ console.log('WORKSPACE AI PASS: native local UI configure, default key not persisted, explicit retention after reload, reset clears key, no external request.');
+ assert.deepEqual(exceptions,[],'no unhandled Chromium exceptions');
+ console.log('WORKSPACE BROWSER PASS: real native project create, actual PostGIS fields, groups, layer, right-click menu, native cross-group drag, save/reload, typed OR filter changes native PNG, duplicate/delete preserves source, desktop/mobile three workspaces.');
+} catch(error){console.error(stderr);try{await diagnose?.();}catch{}throw error;}
+finally{
+ socket?.close();child.kill('SIGTERM');
+ if(child.exitCode===null)await Promise.race([new Promise(resolve=>child.once('exit',resolve)),delay(2000)]);
+ if(child.exitCode===null)child.kill('SIGKILL');
+ await rm(profile,{recursive:true,force:true}).catch(()=>{});
+}

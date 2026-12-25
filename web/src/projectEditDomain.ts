@@ -47,6 +47,50 @@ export function moveNode(nodes:ProjectNode[],id:string,parent:string|null):Proje
  if(target.kind==='group'&&parent!==null&&flatNodes(target.children).some(n=>n.node.id===parent))return nodes;
  return addNode(removeNode(nodes,id),parent,target);
 }
+export type NodeDrop='before'|'after'|'inside';
+/** Move a whole node relative to a target without cloning data or cycles. */
+export function moveNodeRelative(nodes:ProjectNode[],sourceId:string,targetId:string,position:NodeDrop):ProjectNode[]{
+ if(sourceId===targetId)return nodes;
+ const all=flatNodes(nodes),source=all.find(f=>f.node.id===sourceId),target=all.find(f=>f.node.id===targetId);
+ if(!source||!target||source.node.kind==='group'&&flatNodes(source.node.children).some(f=>f.node.id===targetId))return nodes;
+ if(position==='inside'&&target.node.kind!=='group')return nodes;
+ const parent=position==='inside'?targetId:target.parent;
+ if(parent===sourceId)return nodes;
+ const removed=removeNode(nodes,sourceId);
+ if(position==='inside')return addNode(removed,parent,source.node);
+ function insert(list:ProjectNode[]):ProjectNode[]{
+  const index=list.findIndex(n=>n.id===targetId);
+  if(index>=0){const next=[...list];next.splice(index+(position==='after'?1:0),0,source!.node);return next;}
+  return list.map(n=>n.kind==='group'?{...n,children:insert(n.children)}:n);
+ }
+ return insert(removed);
+}
+/** New editing IDs are stable and independent from display names. */
+export function newNodeId(nodes:ProjectNode[],prefix:'group'|'layer'='layer'):string{
+ const used=new Set(flatNodes(nodes).map(n=>n.node.id));let id=prefix,i=2;
+ while(used.has(id))id=prefix+'-'+i++;
+ return id;
+}
+/** Clone a subtree without copying or deleting underlying datasets. Internal
+ * spatial mask references follow their cloned peer, external references stay. */
+export function duplicateNode(nodes:ProjectNode[],id:string):{nodes:ProjectNode[];id:string}|null{
+ const all=flatNodes(nodes),found=all.find(f=>f.node.id===id);if(!found)return null;
+ const used=new Set(all.map(f=>f.node.id)),ids=new Map<string,string>();
+ for(const {node} of flatNodes([found.node])){
+  const stem=node.id.slice(0,68)+'-copy';let next=stem,i=2;
+  while(used.has(next))next=stem+'-'+i++;
+  used.add(next);ids.set(node.id,next);
+ }
+ const clone=(node:ProjectNode):ProjectNode=>{
+  const copy=structuredClone(node),nextId=ids.get(node.id)!;
+  if(copy.kind==='group')return {...copy,id:nextId,children:copy.children.map(clone)};
+  const mask=copy.style.spatial_mask;
+  if(mask)copy.style.spatial_mask={...mask,sources:mask.sources.map(s=>({...s,layer_id:ids.get(s.layer_id)??s.layer_id}))};
+  return {...copy,id:nextId};
+ };
+ const copy=clone(found.node);copy.title=copy.title+' — копия';
+ return {nodes:addNode(nodes,found.parent,copy),id:copy.id};
+}
 export function bindingFor(source:ProjectSource|undefined,inputs:ActiveInputs|null):{source_id:string;table_id:string}|null{
  if(source?.kind==='catalog')return {source_id:source.source_id,table_id:source.table_id};
  if(source?.kind==='configured'){const l=inputs?.configured.find(l=>l.id===source.layer_id);if(l?.source_id&&l.table_id)return {source_id:l.source_id,table_id:l.table_id};}

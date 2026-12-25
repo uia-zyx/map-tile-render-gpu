@@ -1,5 +1,5 @@
-import {useEffect,useState,lazy,Suspense} from 'react';
-import {Bot,FileText,Settings,Send,ShieldCheck,Check} from 'lucide-react';
+import {useEffect,useState,lazy,Suspense,useRef} from 'react';
+import {Bot,FileText,Settings,Send,ShieldCheck,Check,Trash2} from 'lucide-react';
 import {getJson,postJson} from '../api';
 const GisAgentPanel=lazy(()=>import('./GisAgentPanel').then(m=>({default:m.GisAgentPanel})));
 import {mergeBasicStyle,normalizeStyle,kindLabel} from '../domain';
@@ -11,6 +11,20 @@ type Info={router:string;model:string;timeout_seconds:number;max_tokens:number;f
 type SettingsStatus={enabled:boolean;feature_compiled:boolean;configuration_allowed:boolean;runtime_override:boolean;key_set:boolean;persistence:string;configured:Info|null;routers:string[];model_listing:boolean;pdf_vision:boolean};
 type Config={router:'openai'|'openrouter';model:string;timeout_seconds:number;max_tokens:number;format:'json_schema'|'json_object';rate_limit:number;token_field:'max_completion_tokens'|'max_tokens'};
 const defaultConfig:Config={router:'openai',model:'',timeout_seconds:20,max_tokens:1200,format:'json_schema',rate_limit:6,token_field:'max_completion_tokens'};
+// Only the explicitly enabled local setup can read these values. The default
+// is server session memory; browser key retention requires a separate opt-in.
+const PREF_KEY='map-tile.ai.preferences.v1';
+const SAVED_KEY='map-tile.ai.key.v1';
+const localAuthority=()=>typeof location!=='undefined'&&['localhost','127.0.0.1','[::1]','::1'].includes(location.hostname);
+function validConfig(value:unknown):value is Config{
+ if(!value||typeof value!=='object')return false;
+ const c=value as Config;
+ return (c.router==='openai'||c.router==='openrouter')&&typeof c.model==='string'&&/^[A-Za-z0-9._:/-]{1,160}$/.test(c.model)&&Number.isInteger(c.timeout_seconds)&&c.timeout_seconds>=5&&c.timeout_seconds<=60&&Number.isInteger(c.max_tokens)&&c.max_tokens>=128&&c.max_tokens<=2048&&Number.isInteger(c.rate_limit)&&c.rate_limit>=1&&c.rate_limit<=30&&['json_schema','json_object'].includes(c.format)&&['max_completion_tokens','max_tokens'].includes(c.token_field);
+}
+function storedPrefs():Config|null{try{const c:unknown=JSON.parse(localStorage.getItem(PREF_KEY)||'null');if(!validConfig(c))return null;const {router,model,timeout_seconds,max_tokens,format,rate_limit,token_field}=c;return {router,model,timeout_seconds,max_tokens,format,rate_limit,token_field};}catch{return null}}
+function storedKey():string{try{const k=localStorage.getItem(SAVED_KEY)||'';return k.length<=4096?k:''}catch{return ''}}
+function clearPreferences(){try{localStorage.removeItem(PREF_KEY);localStorage.removeItem(SAVED_KEY)}catch{/* storage can be disabled */}}
+function persistPreferences(config:Config,key:string,remember:boolean):boolean{try{localStorage.setItem(PREF_KEY,JSON.stringify(config));if(remember)localStorage.setItem(SAVED_KEY,key);else localStorage.removeItem(SAVED_KEY);return true}catch{try{localStorage.removeItem(SAVED_KEY)}catch{/* unavailable */}return false}}
 type Proposal={layer_id:string;style:Style|null;visible:boolean|null;opacity:number|null};
 type Group={title:string;layer_ids:string[]};
 type ChatResult={reply:string;proposals:Proposal[];groups:Group[];preview_only:true;groups_review_only:true};
@@ -31,21 +45,54 @@ function normalizedResult(raw:ChatResult,ids:string[]):ChatResult{
  return {...raw,proposals,groups}
 }
 export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,prefix=""}:Props){
- const [status,setStatus]=useState<SettingsStatus|null>(null),[config,setConfig]=useState<Config>(defaultConfig),[key,setKey]=useState(''),[configBusy,setConfigBusy]=useState(false),[settingsMessage,setSettingsMessage]=useState(''),[settingsExpanded,setSettingsExpanded]=useState(!onProjectApply);
+ const [status,setStatus]=useState<SettingsStatus|null>(null),[config,setConfig]=useState<Config>(defaultConfig),[key,setKey]=useState(''),[configBusy,setConfigBusy]=useState(false),[settingsMessage,setSettingsMessage]=useState(''),[settingsExpanded,setSettingsExpanded]=useState(false),[remember,setRemember]=useState(false),[savedKey,setSavedKey]=useState(false),[settingsLoaded,setSettingsLoaded]=useState(false);
+ const restored=useRef(false);
  const [chosen,setChosen]=useState<string[]>([]),[message,setMessage]=useState(''),[turns,setTurns]=useState<Turn[]>([]),[busy,setBusy]=useState(false),[chatError,setChatError]=useState('');
  const [file,setFile]=useState<File|null>(null),[pdf,setPdf]=useState<PdfPreview|null>(null),[pdfBusy,setPdfBusy]=useState(false),[pdfError,setPdfError]=useState(''),[includeReference,setIncludeReference]=useState(false),[includeImages,setIncludeImages]=useState(false);
  const [initialized,setInitialized]=useState(false),[agentVisited,setAgentVisited]=useState(false);
  useEffect(()=>{if(active)setAgentVisited(true)},[active]);
- async function reloadSettings(){try{const s=await getJson<SettingsStatus>('/ai/settings');setStatus(s);if(s.configured?.router==='openai'||s.configured?.router==='openrouter'){setConfig({...s.configured,router:s.configured.router})}}catch{setStatus(null);setSettingsMessage('Настройки ассистента недоступны на этом сервере.');}}
- useEffect(()=>{if(active){setIncludeReference(false);setIncludeImages(false);void reloadSettings()}},[active]);
+ async function reloadSettings(signal:AbortSignal){
+  setConfigBusy(false);
+  try{
+   const s=await getJson<SettingsStatus>('/ai/settings',signal);
+   if(signal.aborted)return;
+   setStatus(s);setSettingsLoaded(true);
+   if(s.configured?.router==='openai'||s.configured?.router==='openrouter')setConfig({...s.configured,router:s.configured.router});
+   if(!s.configuration_allowed||!localAuthority())return;
+   const prefs=storedPrefs(),secret=storedKey();setSavedKey(!!secret);setRemember(!!secret);
+   if(!s.enabled){
+    if(prefs)setConfig(prefs);
+    setSettingsExpanded(true);
+    if(prefs&&secret&&!restored.current){
+     restored.current=true;setConfigBusy(true);
+     try{const result=await postJson<SettingsStatus>('/ai/settings',{action:'configure',...prefs,api_key:secret},signal);if(!signal.aborted){setStatus(result);setSettingsExpanded(!result.enabled);setSettingsMessage(result.enabled?'Настройки восстановлены.':'Настройте подключение.');}}
+     catch{if(!signal.aborted)setSettingsMessage('Не удалось восстановить подключение. Измените настройки.');}
+     finally{if(!signal.aborted)setConfigBusy(false);else restored.current=false}
+    }
+   }
+  }catch{if(!signal.aborted){setStatus(null);setSettingsLoaded(true);setSettingsMessage('Настройки ассистента недоступны на этом сервере.');}}
+ }
+ useEffect(()=>{if(!active)return;const ctrl=new AbortController();setIncludeReference(false);setIncludeImages(false);void reloadSettings(ctrl.signal);return()=>ctrl.abort()},[active]);
  useEffect(()=>{if(!initialized&&selected&&layers.some(l=>l.id===selected)){setChosen([selected]);setInitialized(true)}},[selected,layers,initialized]);
  const selectedLayers=chosen.flatMap(id=>layers.find(l=>l.id===id)??[]);
  const toggle=(id:string)=>setChosen(old=>old.includes(id)?old.filter(x=>x!==id):old.length<8?[...old,id]:old);
+ function clearLocal(){clearPreferences();setSavedKey(false);setRemember(false);setKey('');setConfig(defaultConfig);setSettingsMessage('Локальные настройки удалены. Серверное подключение не изменено.');}
+ function toggleSettings(){if(settingsExpanded)setKey('');setSettingsExpanded(!settingsExpanded)}
  async function configure(reset=false){
-  if(configBusy||!status?.configuration_allowed||!reset&&(!key.trim()||!config.model.trim()))return;
+  if(configBusy||!status?.configuration_allowed||!reset&&(!key.trim()||!validConfig(config)))return;
   setConfigBusy(true);setSettingsMessage('');setIncludeReference(false);setIncludeImages(false);
-  try{const result=await postJson<SettingsStatus>('/ai/settings',reset?{action:'reset'}:{action:'configure',...config,api_key:key});setStatus(result);setSettingsMessage(reset?'Возвращены настройки сервера.':'Сохранено в памяти сервера. Ключ скрыт. Проверка модели выполняется только при отправке запроса.')}
-  catch(e){setSettingsMessage(e instanceof Error?e.message:'Не удалось настроить провайдера')}
+  if(reset){clearPreferences();setSavedKey(false);setRemember(false);setKey('')}
+  try{
+   const result=await postJson<SettingsStatus>('/ai/settings',reset?{action:'reset'}:{action:'configure',...config,api_key:key});setStatus(result);
+   if(reset){setConfig(result.configured?.router==='openai'||result.configured?.router==='openrouter'?{...result.configured,router:result.configured.router}:defaultConfig);setSettingsMessage('Локальные данные удалены. Серверный сеанс сброшен.')}
+   else{
+    const saved=localAuthority()&&persistPreferences(config,key,remember);
+    setSavedKey(saved&&remember);setRemember(saved&&remember);
+    setSettingsMessage(saved||!remember?'Подключение настроено.':'Подключение настроено, но браузер не сохранил ключ.');
+    if(saved||!remember)setSettingsExpanded(false);
+   }
+  }
+  catch{setSettingsMessage(reset?'Браузер очищен. Не удалось сбросить серверный сеанс.':'Не удалось сохранить настройки. Проверьте поля и разрешение сервера.')}
   finally{setKey('');setConfigBusy(false)}
  }
  async function parsePdf(){
@@ -86,34 +133,31 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,pr
  }
  const title=(id:string)=>layers.find(l=>l.id===id)?.title??'Слой недоступен';
  return <section className="assistant-panel" aria-label="ИИ ассистент">
-  <header className="assistant-heading"><Bot size={23}/><div><h2>ИИ-ассистент карты</h2><p>Проектное оформление, анализ данных, референсы и проверяемые предложения.</p></div></header>
-  {(active||agentVisited)&&<Suspense fallback={<p className="small muted">Загрузка инструментов агента…</p>}><GisAgentPanel prefix={prefix} active={active} layers={layers}/></Suspense>}
-  <div className="assistant-note">В режиме локального референса в модель отправляются ваш текст, короткая история диалога, типы выбранных слоёв и параметры стилей. Названия и схема в режиме всего проекта передаются только при отдельном согласии ниже. Не передаются геометрия, координаты, пути и пароли. Внешний запрос может тарифицироваться. OpenRouter может передавать текст провайдеру выбранной модели. Не вводите секреты.</div>
-  <details className="assistant-section" open={settingsExpanded} onToggle={e=>setSettingsExpanded(e.currentTarget.open)}>
-   <summary><Settings size={15}/> Провайдер и ключ</summary>
-   <div className="assistant-fields">
-    <div role="status" className="assistant-status">{status?.enabled?'ИИ включён · '+(status.configured?.router??'сервер')+(status.configured?.model?' / '+status.configured.model:''):status===null?'Проверяем настройки…':'ИИ не настроен'}{status?.runtime_override?' · память сервера':''}</div>
-    {!status?.configuration_allowed&&<p className="assistant-note">Настройка ключа через браузер доступна только при явном разрешении сервера и локальном соединении. Можно использовать серверные переменные окружения.</p>}
-    <fieldset disabled={!status?.configuration_allowed||configBusy}>
-     <label className="field">Маршрутизатор<select value={config.router} onChange={e=>setConfig(c=>({...c,router:e.target.value as Config['router'],token_field:e.target.value==='openrouter'?'max_tokens':'max_completion_tokens'}))}><option value="openai">OpenAI</option><option value="openrouter">OpenRouter</option></select></label>
-     <label className="field">Модель (точный ID)<input value={config.model} onChange={e=>setConfig(c=>({...c,model:e.target.value}))} maxLength={160} placeholder="ID из каталога провайдера"/></label>
-     <label className="field">API-ключ<input type="password" autoComplete="new-password" spellCheck={false} value={key} onChange={e=>setKey(e.target.value)} maxLength={4096} placeholder={status?.key_set?'•••••••• (введите новый для изменения)':'Вставьте ключ'}/></label>
-     <div className="assistant-grid">
+  <header className="assistant-heading"><Bot size={23}/><div className="assistant-heading-content"><h2>ИИ-ассистент карты</h2><p role="status">{status?.enabled?(status.configured?.model||'Серверная модель'):!settingsLoaded?'Подключение…':'Не настроен'}{savedKey?' · Ключ сохранён':''}</p></div><button type="button" className="secondary assistant-settings-button" aria-label="Настройки ИИ" aria-expanded={settingsExpanded} aria-controls="assistant-provider-settings" onClick={toggleSettings}><Settings size={17}/><span>Настройки</span></button></header>
+  {settingsMessage&&!settingsExpanded&&<p className="assistant-status" role="status">{settingsMessage}</p>}
+  {settingsExpanded&&<section className="assistant-section assistant-provider" id="assistant-provider-settings" aria-label="Подключение модели">
+   <h3>Подключение модели</h3>
+   {!settingsLoaded?<p className="assistant-note">Проверяем разрешение сервера…</p>:!status?.configuration_allowed?<><p className="assistant-note">Настройка через браузер закрыта. Включите <code>MAP_AI_ENABLE=auto</code> и <code>MAP_AI_UI_CONFIG=1</code>, перезапустите сервер и откройте Studio на localhost.</p><details className="assistant-config-help"><summary>Подробнее</summary><p className="small muted">Нужна сборка ai-provider, локальный Host и same-origin соединение. Для Docker NAT администратор может явно задать доверенный адрес <code>MAP_AI_UI_TRUSTED_PROXY_IP</code>. Или используйте серверные <code>MAP_AI_BASE_URL</code>, <code>MAP_AI_MODEL</code>, <code>MAP_AI_API_KEY</code>.</p></details>{localAuthority()&&<button type="button" className="secondary" onClick={clearLocal}><Trash2 size={15}/> Удалить локальные настройки</button>}</>:<div className="assistant-fields">
+    <fieldset disabled={configBusy}>
+     <label className="field">Провайдер<select aria-label="Провайдер ИИ" value={config.router} onChange={e=>setConfig(c=>({...c,router:e.target.value as Config['router'],token_field:e.target.value==='openrouter'?'max_tokens':'max_completion_tokens'}))}><option value="openai">OpenAI</option><option value="openrouter">OpenRouter</option></select></label>
+     <label className="field">Модель<input aria-label="Модель ИИ" value={config.model} onChange={e=>setConfig(c=>({...c,model:e.target.value}))} maxLength={160} placeholder="ID модели от провайдера"/></label>
+     <label className="field">API-ключ<input aria-label="API-ключ ИИ" type="password" autoComplete="new-password" spellCheck={false} value={key} onChange={e=>setKey(e.target.value)} maxLength={4096} placeholder={savedKey?'Ключ сохранён · введите новый для изменения':status?.key_set?'Ключ в памяти сервера · введите новый':'Вставьте ключ'}/></label>
+     {localAuthority()&&<><label className="checkbox-row"><input type="checkbox" checked={remember} onChange={e=>setRemember(e.target.checked)}/> Запомнить ключ на этом компьютере</label>{remember&&<p className="assistant-note">Ключ будет храниться в браузере без шифрования; его могут прочитать скрипты этого сайта или человек с доступом к профилю. Используйте только на доверенном компьютере.</p>}</>}
+     <details className="assistant-config-help"><summary>Дополнительные параметры</summary><div className="assistant-grid">
       <label className="field">Таймаут, сек<input type="number" min={5} max={60} value={config.timeout_seconds} onChange={e=>setConfig(c=>({...c,timeout_seconds:Number(e.target.value)}))}/></label>
       <label className="field">Лимит токенов<input type="number" min={128} max={2048} value={config.max_tokens} onChange={e=>setConfig(c=>({...c,max_tokens:Number(e.target.value)}))}/></label>
       <label className="field">Запросов/мин<input type="number" min={1} max={30} value={config.rate_limit} onChange={e=>setConfig(c=>({...c,rate_limit:Number(e.target.value)}))}/></label>
       <label className="field">Формат<select value={config.format} onChange={e=>setConfig(c=>({...c,format:e.target.value as Config['format']}))}><option value="json_schema">JSON Schema</option><option value="json_object">JSON Object</option></select></label>
       <label className="field">Поле лимита<select value={config.token_field} onChange={e=>setConfig(c=>({...c,token_field:e.target.value as Config['token_field']}))}><option value="max_completion_tokens">completion tokens</option><option value="max_tokens">legacy max_tokens</option></select></label>
-     </div>
-     <button className="primary wide" disabled={!key.trim()||!config.model.trim()} onClick={()=>void configure()}>Сохранить в памяти</button>
-     <button className="secondary wide" disabled={!status?.runtime_override} onClick={()=>void configure(true)}>Сбросить на настройки сервера</button>
+     </div></details>
+     <div className="field-action"><button className="primary wide" disabled={!key.trim()||!validConfig(config)} onClick={()=>void configure()}>{status?.enabled?'Изменить':'Подключить'}</button><button className="secondary" onClick={()=>void configure(true)}><Trash2 size={15}/> Удалить</button></div>
     </fieldset>
-    <p className="assistant-note"><ShieldCheck size={13}/> Ключ не возвращается в браузер и не сохраняется в проектах. После перезапуска настройки из памяти исчезнут; повторно введите ключ при изменении. Модель не проверяется до явного запроса.</p>
-    {settingsMessage&&<p className="assistant-status" role="status">{settingsMessage}</p>}
-   </div>
-  </details>
+    <p className="assistant-note"><ShieldCheck size={13}/> Ключ не сохраняется в проектах. Проверка модели и возможные расходы только при отправке запроса.</p>
+   </div>}
+   {settingsMessage&&<p className="assistant-status" role="status">{settingsMessage}</p>}
+  </section>}
   {onProjectApply&&<ProjectStylePanel prefix={prefix} layers={layers} status={status} configBusy={configBusy} onApply={onProjectApply}/>}
-  <details className="assistant-section assistant-extra" open={!onProjectApply?true:undefined}><summary>Дополнительно · референс PDF и выбранные слои</summary><div className="assistant-fields">
+  <details className="assistant-section assistant-extra" open={!onProjectApply?true:undefined}><summary>Референс PDF и отдельные слои</summary><div className="assistant-fields">
   <details className="assistant-section">
    <summary><FileText size={15}/> PDF-референс · локальный разбор</summary>
    <div className="assistant-fields">
@@ -131,7 +175,7 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,pr
     </>}
    </div>
   </details>
-  <div className="assistant-section"><strong>Дополнительная локальная работа с референсом · Слои для обсуждения ({selectedLayers.length}/8)</strong>
+  <div className="assistant-section"><strong>Слои для обсуждения ({selectedLayers.length}/8)</strong>
    <div className="assistant-layers">{layers.map(l=><label key={l.id} className="checkbox-row"><input type="checkbox" checked={chosen.includes(l.id)} disabled={!chosen.includes(l.id)&&chosen.length>=8} onChange={()=>toggle(l.id)}/><span>{l.title}<small>{kindLabel[l.kind]||l.kind}</small></span></label>)}</div>
   </div>
   <div className="assistant-chat" aria-live="polite">
@@ -143,8 +187,10 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,pr
   </div>
   {chatError&&<p className="assistant-status" role="alert">{chatError}</p>}
   <label className="field">Сообщение<textarea rows={3} maxLength={2000} value={message} onChange={e=>setMessage(e.target.value)} placeholder="Опишите задачу"/></label>
+  <p className="assistant-note">Внешний запрос: текст, короткая история диалога, параметры выбранных слоёв; может тарифицироваться. Не вводите секреты.</p>
   <button className="primary wide" disabled={!status?.enabled||busy||configBusy||pdfBusy||!selectedLayers.length||!message.trim()} onClick={()=>void send()}><Send size={15}/>{busy?'Запрос выполняется…':'Отправить ИИ (внешний запрос)'}</button>
   <button className="text-button" disabled={busy||!turns.length} onClick={()=>{setTurns([]);setChatError('')}}>Очистить локальный диалог</button>
  </div></details>
+ {(active||agentVisited)&&<Suspense fallback={<p className="small muted">Загрузка инструментов агента…</p>}><GisAgentPanel prefix={prefix} active={active} layers={layers}/></Suspense>}
  </section>
 }

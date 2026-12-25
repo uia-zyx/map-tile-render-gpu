@@ -56,6 +56,7 @@ jobs:
           MAP_TILE_TEST_PG_STAT_STATEMENTS=1 MAP_POSTGIS_QUERY_CACHE_TTL_SECS=30 cargo test --locked live_projects::tests::postgis_query_cache_real_readonly_fixture_if_configured -- --nocapture
           cargo build --locked --features ai-provider
           /usr/bin/python3 tests/project_ai_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/workspace_browser_fixture.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
       - run: 'cargo test --locked --features ai-provider ai::'
       - run: 'cargo test --locked --features ai-provider ai_chat::'
       - run: 'cargo test --locked --features ai-provider pdf_reference::'
@@ -104,6 +105,13 @@ jobs:
           /usr/bin/python3 tests/point_image_http_smoke.py
           curl -fsS localhost:8080/docs | grep -q "Документация движка"
           node tests/studio_guide_browser_smoke.mjs http://localhost:8080 "$RUNNER_TEMP/studio-guide-shots"
+      - name: Save actual project workspace browser screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: project-workspace-browser
+          path: ${{ runner.temp }}/workspace-browser/*.png
+          if-no-files-found: warn
       - name: Save actual studio guide browser screenshots
         if: always()
         uses: actions/upload-artifact@v4
