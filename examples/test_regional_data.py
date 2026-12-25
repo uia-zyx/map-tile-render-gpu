@@ -2,10 +2,12 @@
 is synthetic only for tests; actual CI independently downloads public DSM.
 """
 from pathlib import Path
+import time
+from unittest.mock import patch
 import tempfile
 import unittest
 import osmium
-from regional_data import checked_bbox,checked_dem_bbox,plan_terrain,dem_tiles,inspect_pbf,merge_snapshots,prepare_dem,sha256,union_bbox
+from regional_data import checked_bbox,checked_dem_bbox,plan_terrain,dem_tiles,inspect_pbf,merge_snapshots,prepare_dem,sha256,union_bbox,flat_node_plan,required_pg_bytes,require_store_space,GIB,remaining,copy_snapshot
 from osmium.osm.mutable import Node
 
 class Data(unittest.TestCase):
@@ -72,6 +74,32 @@ class Data(unittest.TestCase):
         effective,reason=plan_terrain([0,40,5,45],{**opts,"max_tiles":16})
         self.assertEqual(effective["dem_mode"],"off")
         self.assertIn("25",reason)
+
+    def test_configurable_pbf_cap_and_disk_node_plan(self):
+        p=self.snap("one.osm.pbf")
+        with self.assertRaisesRegex(ValueError,"OSM_MAX_PBF_GIB"):
+            inspect_pbf(p,max_bytes=p.stat().st_size-1)
+        meta=inspect_pbf(p,max_bytes=p.stat().st_size)
+        self.assertEqual(meta["max_node_id"],2)
+        with self.assertRaises(ValueError):
+            merge_snapshots(p,p,self.root/"limited.osm.pbf",max_bytes=1)
+        self.assertEqual(flat_node_plan(meta,"auto",GIB),("postgres",0))
+        mode,bytes_=flat_node_plan(meta,"flat",GIB)
+        self.assertEqual(mode,"flat")
+        self.assertEqual(bytes_,3*8+64*1024**2)
+        self.assertEqual(flat_node_plan({**meta,"pbf_bytes":16*GIB},"auto",GIB)[0],"flat")
+        with self.assertRaisesRegex(ValueError,"OSM_MAX_FLAT_NODES_GIB"):
+            flat_node_plan({**meta,"max_node_id":15_000_000_000},"flat",GIB)
+        self.assertEqual(required_pg_bytes(90*GIB,32,4),2880*GIB)
+        with patch("regional_data.shutil.disk_usage") as disk:
+            disk.return_value=type("Usage",(),{"free":1024})()
+            self.assertEqual(require_store_space(self.root,256,512),1024)
+            with self.assertRaisesRegex(ValueError,"Insufficient host store space"):
+                require_store_space(self.root,600,512)
+        with self.assertRaises(TimeoutError):remaining(time.monotonic()-1)
+        copied=self.root/"copied.osm.pbf"
+        copy_snapshot(p,copied,time.monotonic()+1)
+        self.assertEqual(sha256(copied),meta["sha256"])
 
     def test_no_fake_dem(self):
         path=self.root/"data";path.mkdir()

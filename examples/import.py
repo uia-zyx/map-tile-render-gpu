@@ -11,6 +11,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import time
 import psycopg2
 from psycopg2 import sql
 from psycopg2.extras import Json
@@ -55,7 +56,7 @@ def generation_path(g):
     if path.is_symlink():raise RuntimeError("Managed generation directory may not be a symlink")
     return path
 
-def snapshot_path(folder):
+def snapshot_path(folder,max_bytes=PBF_MAX_BYTES):
     # Existing managed named-volume layout is readable after an explicit copy.
     # No automatic migration or fallback to a different generation.
     if not folder.is_dir():
@@ -63,7 +64,7 @@ def snapshot_path(folder):
     vector=folder/"vector"
     if vector.is_symlink():raise RuntimeError("Managed vector directory may not be a symlink")
     path=vector/"source.osm.pbf" if vector.is_dir() else folder/"source.osm.pbf"
-    regular(path,PBF_MAX_BYTES)
+    regular(path,max_bytes)
     return path
 
 def publish_pointer(g):
@@ -172,7 +173,7 @@ def ensure_reader(cur,password):
         if any(role[1:]):raise RuntimeError("Unexpected privileged renderer reader")
         # Existing reader belongs to the dedicated example; do not silently
         # rotate credentials. Verify the submitted password separately.
-        with psycopg2.connect(user="region_reader",password=password) as test:
+        with psycopg2.connect(user="region_reader",password=password,connect_timeout=15) as test:
             with test.cursor() as probe:probe.execute("SELECT 1")
     else:
         cur.execute(sql.SQL("CREATE ROLE region_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD {}").format(sql.Literal(password)))
@@ -182,9 +183,26 @@ def main():
     mode,manual,settings=settings_from_env()
     password=os.environ["MAP_READER_PASSWORD"]
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,128}",password):raise ValueError("Use a random 20-128 character reader password (letters, digits, _ or -)")
-    cache=bounded_int(os.environ.get("OSM_CACHE_MB","1024"),"OSM_CACHE_MB",64,65536)
+    cache=bounded_int(os.environ.get("OSM_CACHE_MB","1024"),"OSM_CACHE_MB",0,65536)
     threads=bounded_int(os.environ.get("OSM_THREADS","4"),"OSM_THREADS",1,64)
-    source=inspect_pbf(SOURCE,os.environ.get("OSM_SHA256",""))
+    max_pbf=bounded_int(os.environ.get("OSM_MAX_PBF_GIB","2"),"OSM_MAX_PBF_GIB",1,MAX_PBF_GIB)*GIB
+    job_seconds=bounded_int(os.environ.get("OSM_JOB_TIMEOUT_SECS",str(DEFAULT_JOB_SECS)),"OSM_JOB_TIMEOUT_SECS",60,MAX_JOB_SECS)
+    inspect_seconds=bounded_int(os.environ.get("OSM_INSPECT_TIMEOUT_SECS","900"),"OSM_INSPECT_TIMEOUT_SECS",60,MAX_JOB_SECS)
+    deadline=time.monotonic()+job_seconds
+    node_mode=os.environ.get("OSM_NODE_STORE","auto")
+    if node_mode not in ("auto","postgres","flat"):raise ValueError("OSM_NODE_STORE must be auto, postgres or flat")
+    max_flat=bounded_int(os.environ.get("OSM_MAX_FLAT_NODES_GIB","256"),"OSM_MAX_FLAT_NODES_GIB",1,1024)*GIB
+    reserve=bounded_int(os.environ.get("OSM_STORE_RESERVE_GIB","1"),"OSM_STORE_RESERVE_GIB",1,1024)*GIB
+    pg_floor=bounded_int(os.environ.get("OSM_PG_MIN_FREE_GIB","4"),"OSM_PG_MIN_FREE_GIB",1,16384)
+    pg_factor=bounded_int(os.environ.get("OSM_PG_SPACE_FACTOR","32"),"OSM_PG_SPACE_FACTOR",8,128)
+    pg_available=None
+    measured=os.environ.get("MAP_PG_FREE_BYTES","")
+    if measured:
+        if not re.fullmatch(r"[0-9]{1,18}",measured):raise ValueError("Invalid launcher PostgreSQL disk measurement")
+        pg_available=int(measured)
+    if (max_pbf>PBF_MAX_BYTES or node_mode=="flat") and pg_available is None:
+        raise ValueError("Large/flat-node import requires launcher PostgreSQL free-space preflight; run tools/start_renderer.py --example")
+    source=inspect_pbf(SOURCE,os.environ.get("OSM_SHA256",""),max_pbf,deadline,inspect_seconds)
     requested_bbox=os.environ.get("REGION_BBOX","").strip()
     override=None
     if requested_bbox:
@@ -198,7 +216,7 @@ def main():
     print("Checked PBF:",json.dumps({"sha256":source["sha256"],"bytes":source["pbf_bytes"],"actual_node_bbox":source["actual_node_bbox"],"selected_bbox":source["region_bbox"],"bbox_basis":source["bbox_basis"],"mode":mode},ensure_ascii=False),flush=True)
     if not ROOT.is_dir() or ROOT.is_symlink() or not os.access(ROOT,os.W_OK):raise ValueError("Managed host store/generations is missing or not writable; set MAP_UID/MAP_GID to the owner")
     g=secrets.token_hex(8);folder=generation_path(g)
-    with psycopg2.connect("") as conn:
+    with psycopg2.connect("",connect_timeout=15) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_try_advisory_lock(726592031)")
             if not cur.fetchone()[0]:raise RuntimeError("Another importer is active")
@@ -206,14 +224,15 @@ def main():
             conn.commit()
             if old:
                 old_path=generation_path(old["generation"])
-                old_snapshot=snapshot_path(old_path)
-                if sha256(old_snapshot)!=old["snapshot"]["sha256"]:raise RuntimeError("Stored managed snapshot digest mismatch")
+                old_snapshot=snapshot_path(old_path,max_pbf)
+                if sha256(old_snapshot,deadline)!=old["snapshot"]["sha256"]:raise RuntimeError("Stored managed snapshot digest mismatch")
                 ensure_reader(cur,password);conn.commit()
                 known_entry=next((v for v in old["inputs"] if v["sha256"]==source["sha256"]),None)
                 known=known_entry is not None
                 same_extent=known and known_entry["region_bbox"]==source["region_bbox"]
                 if override is not None and known and old.get("bbox")==override:same_extent=True
-                if same_extent and settings==old["settings"] and (mode=="append" or len(old["inputs"])==1) and (override is None or old.get("bbox")==override) and (override is not None or old.get("bbox_basis")!="explicit REGION_BBOX"):
+                old_selected_store="flat" if node_mode=="flat" or (node_mode=="auto" and old["snapshot"]["pbf_bytes"]>=FLAT_AUTO_THRESHOLD) else "postgres"
+                if same_extent and settings==old["settings"] and (mode=="append" or len(old["inputs"])==1) and (override is None or old.get("bbox")==override) and (override is not None or old.get("bbox_basis")!="explicit REGION_BBOX") and old.get("resources",{}).get("node_store","postgres")==old_selected_store:
                     publish_pointer(old["generation"])
                     print("SKIP: verified input already present; no rebuild",flush=True);return
             folder.mkdir(mode=0o755)
@@ -243,17 +262,36 @@ def main():
                 if effective_settings["dem_mode"]=="auto":
                     cells=dem_tiles(bbox,effective_settings["max_tiles"])
                     print("Selected DEM cells:",[name for _,_,name in cells],flush=True)
+                # Staging is additive until activation; keep the prior PBF
+                # intact. Estimate merge output conservatively, then recheck
+                # actual staged size and node store before any DB writes.
+                staged_estimate=source["pbf_bytes"]
+                if old and mode=="append":
+                    staged_estimate=old_snapshot.stat().st_size if known else min(max_pbf,old_snapshot.stat().st_size+source["pbf_bytes"])
+                require_store_space(ROOT,staged_estimate,reserve)
+                pg_required=required_pg_bytes(staged_estimate,pg_factor,pg_floor)
+                if pg_available is not None and pg_available<pg_required:
+                    raise ValueError(f"PostgreSQL volume free-space preflight needs {pg_required} bytes, measured {pg_available}; increase disk or choose a smaller source/configuration")
                 for kind in ("style","vector","raster"):(folder/kind).mkdir()
                 staged=folder/"vector"/"source.osm.pbf"
                 if old and mode=="append":
-                    if known:shutil.copyfile(old_snapshot,staged);merge_stats=None
-                    else:merge_stats=merge_snapshots(old_snapshot,SOURCE,staged)
-                else:shutil.copyfile(SOURCE,staged);merge_stats=None
-                snapshot=inspect_pbf(staged)
+                    if known:copy_snapshot(old_snapshot,staged,deadline,max_pbf);merge_stats=None
+                    else:merge_stats=merge_snapshots(old_snapshot,SOURCE,staged,max_pbf,deadline)
+                else:copy_snapshot(SOURCE,staged,deadline,max_pbf);merge_stats=None
+                snapshot=inspect_pbf(staged,max_bytes=max_pbf,deadline=deadline,inspect_seconds=inspect_seconds)
                 if mode=="replace" or not old:
                     if snapshot["sha256"]!=source["sha256"]:raise RuntimeError("Input changed during staging")
-                elif sha256(SOURCE)!=source["sha256"]:raise RuntimeError("Input changed during merge")
-                terrain=prepare_dem(bbox,folder/"raster",effective_settings,manual)
+                elif sha256(SOURCE,deadline)!=source["sha256"]:raise RuntimeError("Input changed during merge")
+                node_store,flat_estimate=flat_node_plan(snapshot,node_mode,max_flat)
+                require_store_space(ROOT,flat_estimate,reserve)
+                pg_required=required_pg_bytes(snapshot["pbf_bytes"],pg_factor,pg_floor)
+                if pg_available is not None and pg_available<pg_required:
+                    raise ValueError(f"Actual merged snapshot needs PostgreSQL free-space budget {pg_required} bytes, measured {pg_available}")
+                print("Import resource plan:",json.dumps({"pbf_limit_bytes":max_pbf,"pbf_bytes":snapshot["pbf_bytes"],"node_store":node_store,
+                      "flat_nodes_estimate_bytes":flat_estimate,"pg_required_estimate_bytes":pg_required,"pg_measured_free_bytes":pg_available,
+                      "job_timeout_secs":job_seconds}),flush=True)
+                terrain=prepare_dem(bbox,folder/"raster",effective_settings,manual,deadline=deadline)
+                require_store_space(ROOT,flat_estimate,reserve)
                 if dem_fallback:terrain.update(requested_mode=settings["dem_mode"],reason=dem_fallback)
                 terrain["bbox"]=bbox
                 for vector in (folder/"raster").glob("*.geojson"):
@@ -274,14 +312,24 @@ def main():
                 flex=folder/"flex.lua";flex.write_text(replaced((HERE/"flex.lua").read_text(),g))
                 version=subprocess.check_output(["osm2pgsql","--version"],stderr=subprocess.STDOUT,text=True)
                 if not re.search(r"\b2\.1\.1\b",version):raise RuntimeError("Unexpected osm2pgsql version")
-                subprocess.run(["osm2pgsql","--create","--slim","--middle-schema="+schemas(g)[1],
-                    "--output=flex","--style="+str(flex),"--cache="+str(cache),"--number-processes="+str(threads),str(staged)],check=True,timeout=7200)
+                command=["osm2pgsql","--create","--slim","--middle-schema="+schemas(g)[1],
+                    "--output=flex","--style="+str(flex),"--cache="+str(cache if node_store=="postgres" else 0),"--number-processes="+str(threads)]
+                flat_file=folder/"flat-nodes.bin"
+                if node_store=="flat":
+                    # Static full-snapshot rebuilds do not depend on replication
+                    # middle tables; --drop retires only this staging location file.
+                    command+=["--flat-nodes="+str(flat_file),"--drop"]
+                subprocess.run(command+[str(staged)],check=True,timeout=remaining(deadline))
+                if node_store=="flat" and flat_file.exists():
+                    raise RuntimeError("osm2pgsql did not retire temporary flat-node file as expected")
+                cur.execute("SELECT set_config('statement_timeout',%s,true)",(str(max(1,int(remaining(deadline)*1000))),))
                 cur.execute(replaced((HERE/"render.sql").read_text(),g))
+                remaining(deadline)
                 ensure_reader(cur,password)
                 cur.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO region_reader; GRANT SELECT ON ALL TABLES IN SCHEMA {} TO region_reader").format(sql.Identifier(schemas(g)[3]),sql.Identifier(schemas(g)[3])))
                 cur.execute(sql.SQL("SELECT (SELECT count(*) FROM {}.points)+(SELECT count(*) FROM {}.lines)+(SELECT count(*) FROM {}.areas)").format(*([sql.Identifier(schemas(g)[3])]*3)))
                 if not cur.fetchone()[0]:raise RuntimeError("No renderable geometry after import")
-                state={"generation":g,"inputs":inputs,"snapshot":snapshot,"bbox":bbox,"selected_input_union_bbox":source_union,"bbox_basis":"explicit REGION_BBOX" if override is not None else "union of input selected extents","settings":settings,"terrain":terrain,"merge":merge_stats,"inventory":inventory(cur,g)}
+                state={"generation":g,"inputs":inputs,"snapshot":snapshot,"bbox":bbox,"selected_input_union_bbox":source_union,"resources":{"pbf_limit_bytes":max_pbf,"node_store":node_store,"flat_nodes_estimate_bytes":flat_estimate,"pg_required_estimate_bytes":pg_required,"pg_measured_free_bytes":pg_available,"job_timeout_secs":job_seconds},"bbox_basis":"explicit REGION_BBOX" if override is not None else "union of input selected extents","settings":settings,"terrain":terrain,"merge":merge_stats,"inventory":inventory(cur,g)}
                 write_json(folder/"manifest.json",state);flex.unlink()
                 cur.execute("INSERT INTO region_control.active VALUES (true,%s,%s) ON CONFLICT(singleton) DO UPDATE SET magic=EXCLUDED.magic,manifest=EXCLUDED.manifest",(MAGIC,Json(state)))
                 cur.execute("DELETE FROM region_control.staged WHERE generation=%s",(g,))

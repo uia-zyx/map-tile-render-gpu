@@ -170,6 +170,45 @@ jobs:
           for i in {1..120}; do curl -fsS localhost:18082/healthz >/dev/null && break; sleep 2; done
           curl -fsS localhost:18082/layers | python3 -c 'import json,sys; assert {"relief","hillshade","contours"} <= {x["id"] for x in json.load(sys.stdin)}'
           echo 'Wide PBF: both vector endpoints rendered; original PBF digest and both points preserved; bounded real DEM enabled on same snapshot.'
+          # Opt-in large import mode on a deliberately low-ID small fixture:
+          # real db filesystem measurement, flat-node location store and a
+          # rendered way, not a 90 GiB planet performance claim.
+          cat > "$dir/flat.osm" <<'XML'
+          <osm version="0.6" generator="regional-flat-test">
+            <node id="1" version="1" lat="54.1900" lon="37.6200"/>
+            <node id="2" version="1" lat="54.1900" lon="37.6220"/>
+            <node id="3" version="1" lat="54.1910" lon="37.6220"/>
+            <node id="4" version="1" lat="54.1910" lon="37.6200"/>
+            <node id="5" version="1" lat="54.1930" lon="37.6230"><tag k="place" v="town"/><tag k="name" v="Flat test"/></node>
+            <way id="100" version="1"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="1"/><tag k="building" v="yes"/></way>
+          </osm>
+          XML
+          osmium cat "$dir/flat.osm" -o "$dir/flat.osm.pbf"
+          export OSM_PBF="$dir/flat.osm.pbf" DEM_MODE=off IMPORT_MODE=replace OSM_NODE_STORE=flat OSM_MAX_PBF_GIB=4 OSM_PG_MIN_FREE_GIB=1
+          unset REGION_BBOX
+          # Deliberately missing/insufficient evidence must leave current map.
+          if docker compose run --rm -T importer; then exit 1; fi
+          if docker compose run --rm -T -e MAP_PG_FREE_BYTES=1024 importer; then exit 1; fi
+          test "$(generation)" = "$bounded"
+          test "$(cat store/generations/active)" = "$bounded"
+          /usr/bin/python3 ../tools/start_renderer.py --example --mode cpu --skip-build --project-name "$COMPOSE_PROJECT_NAME"
+          flat=$(generation)
+          test "$flat" != "$bounded"
+          state | python3 -c 'import json,sys; p=json.load(sys.stdin); r=p["resources"]; assert r["node_store"]=="flat" and r["pbf_limit_bytes"]==4*1024**3 and r["pg_measured_free_bytes"]>=r["pg_required_estimate_bytes"] and r["flat_nodes_estimate_bytes"]>0'
+          test ! -e "store/generations/$flat/flat-nodes.bin"
+          cmp "$dir/flat.osm.pbf" "store/generations/$flat/vector/source.osm.pbf"
+          docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT count(*) FROM map_region_$flat.areas WHERE id='w100' AND kind='building'" | grep -qx 1
+          /usr/bin/python3 - "$RUNNER_TEMP/region-result" <<'PY'
+          import math,sys,io,urllib.request
+          from pathlib import Path
+          from PIL import Image
+          z=16;n=2**z;lon,lat=37.621,54.1905
+          x=int((lon+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)
+          with urllib.request.urlopen(f"http://localhost:18082/tiles/buildings/{z}/{x}/{y}.png?renderer=cpu") as r:img=Image.open(io.BytesIO(r.read())).convert("RGBA")
+          assert img.getchannel("A").getbbox()
+          img.save(Path(sys.argv[1])/"flat-node-building.png")
+          PY
+          echo 'Large import opt-in: actual disk preflight, temporary flat nodes, exact PBF bytes and rendered building verified.'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

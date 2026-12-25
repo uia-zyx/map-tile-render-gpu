@@ -170,6 +170,9 @@ def validate(root_dir,example):
         assert not mounts["/data/source.osm.pbf"]["bind"]["create_host_path"]
         assert mounts["/data/source.osm.pbf"]["source"].replace("\\","/").endswith("GIS with spaces/region.osm.pbf")
         assert environment(default["importer"])["IMPORT_MODE"]=="append"
+        assert environment(default["importer"])["OSM_MAX_PBF_GIB"]=="2"
+        assert environment(default["importer"])["OSM_JOB_TIMEOUT_SECS"]=="10800"
+        assert environment(default["importer"])["OSM_NODE_STORE"]=="auto"
         assert environment(default["renderer"])["MAP_AI_ENABLE"]=="0"
         assert environment(default["renderer"])["MAP_CPU_THREADS"]=="3"
     print(("Regional" if example else "Root")+": one Compose, profile and cache/role/opt-in checks PASS")

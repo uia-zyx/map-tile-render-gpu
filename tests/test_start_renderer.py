@@ -240,6 +240,29 @@ class LauncherTests(unittest.TestCase):
         self.assertIn(("--profile","*","stop","renderer-drm"),cmds)
         self.assertFalse(any("down" in c or "rm" in c or "up" in c for c in cmds))
 
+    def test_large_import_disk_probe_and_exact_oneoff(self):
+        class DiskDocker(FakeDocker):
+            def compose(self,args,env=None,capture=True,timeout=None):
+                if args==["exec","-T","db","df","-Pk","/var/lib/postgresql/data"]:
+                    self.calls.append((tuple(args),env))
+                    return result(stdout="Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/test 30000000 100 20000000 1% /var/lib/postgresql/data\n")
+                if "run" in args and "importer" in args:
+                    self.import_timeout=timeout
+                return super().compose(args,env,capture,timeout)
+        fake=DiskDocker(active=["renderer-cpu","db"])
+        self.assertEqual(start.regional_limits({"services":{"importer":{"environment":{"OSM_MAX_PBF_GIB":"128","OSM_JOB_TIMEOUT_SECS":"43200"}}}}),(True,43200))
+        start.launch(fake,start.CPU,regional=True,large_import=True,import_seconds=43200)
+        cmds=[c[0] for c in fake.calls]
+        run=next(c for c in cmds if "run" in c and "importer" in c)
+        self.assertIn("MAP_PG_FREE_BYTES=20480000000",run)
+        self.assertTrue(run[run.index("--name")+1].startswith("map-region-import-"))
+        self.assertEqual(fake.import_timeout,43500)
+        self.assertLess(cmds.index(("exec","-T","db","df","-Pk","/var/lib/postgresql/data")),cmds.index(run))
+        with self.assertRaises(start.LaunchError):
+            start.launch(FakeDocker(active=["renderer-cpu","db"]),start.CPU,regional=True,large_import=True)
+        for cfg in ({"OSM_MAX_PBF_GIB":"513"},{"OSM_JOB_TIMEOUT_SECS":"604801"},{"OSM_NODE_STORE":"unknown"}):
+            with self.assertRaises(start.LaunchError):start.regional_limits({"services":{"importer":{"environment":cfg}}})
+
     def test_regional_restart_stages_before_renderer_and_keeps_db(self):
         fake=FakeDocker(active=["renderer-cpu","db"])
         start.launch(fake,start.CPU,regional=True)

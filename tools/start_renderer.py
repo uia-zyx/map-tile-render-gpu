@@ -355,7 +355,32 @@ def restore(docker: Docker, prior: set[str], selected: Candidate, new_may_exist:
         print("Восстановление renderer не подтверждено; проверьте docker compose ps.", file=sys.stderr)
 
 
-def launch(docker: Docker, selected: Candidate, regional: bool = False) -> None:
+def regional_limits(config: dict) -> tuple[bool,int]:
+    env=config.get("services",{}).get("importer",{}).get("environment",{})
+    if isinstance(env,list):env=dict(v.split("=",1) for v in env if isinstance(v,str) and "=" in v)
+    cap=int(env.get("OSM_MAX_PBF_GIB","2"))
+    seconds=int(env.get("OSM_JOB_TIMEOUT_SECS","10800"))
+    node_mode=env.get("OSM_NODE_STORE","auto")
+    if not 1<=cap<=512 or not 60<=seconds<=604800 or node_mode not in ("auto","postgres","flat"):
+        raise LaunchError("Некорректные лимиты большого PBF (проверьте OSM_MAX_PBF_GIB, OSM_JOB_TIMEOUT_SECS, OSM_NODE_STORE).")
+    return cap>2 or node_mode=="flat",seconds
+
+
+def postgres_free_bytes(docker: Docker, selected: Candidate) -> int:
+    # Query only the filesystem capacity from the already-running database
+    # container. No DB file reads, Docker socket mount or user-supplied shell.
+    result=docker.compose(["exec","-T","db","df","-Pk","/var/lib/postgresql/data"],selected.env,timeout=30)
+    lines=result.stdout.strip().splitlines()
+    fields=lines[-1].split() if len(lines)==2 else []
+    if result.returncode or len(fields)<6 or not fields[3].isdigit():
+        raise LaunchError("Не удалось измерить свободное место тома PostGIS; большой импорт не начат.")
+    available=int(fields[3])*1024
+    if not 0<available<10**18:
+        raise LaunchError("Некорректная ёмкость тома PostGIS.")
+    return available
+
+
+def launch(docker: Docker, selected: Candidate, regional: bool = False, large_import: bool=False, import_seconds: int=10800) -> None:
     prior = active_renderers(docker, selected.env)
     obsolete = prior if regional else prior - {selected.service}
     if obsolete:
@@ -380,8 +405,21 @@ def launch(docker: Docker, selected: Candidate, regional: bool = False) -> None:
                                 selected.env, capture=False, timeout=150)
             if db.returncode:
                 raise LaunchError("PostGIS не прошёл healthcheck.")
-            imported = docker.compose(["run", "--rm", "--no-deps", "-T", "importer"],
-                                      selected.env, capture=False, timeout=7500)
+            args=["run","--rm","--no-deps","-T"]
+            name=None
+            if large_import:
+                available=postgres_free_bytes(docker,selected)
+                print("Свободно в томе PostGIS:",available,"байт (предварительная проверка, не квота).",flush=True)
+                name="map-region-import-"+uuid.uuid4().hex[:12]
+                args+=["--name",name,"-e","MAP_PG_FREE_BYTES="+str(available)]
+            try:
+                imported=docker.compose(args+["importer"],selected.env,capture=False,timeout=import_seconds+300)
+            except subprocess.TimeoutExpired:
+                if name:
+                    # Only our explicitly named transient importer, never
+                    # database, existing renderer, or a user's other container.
+                    docker.cli(["stop","--time","30",name],timeout=45)
+                raise
             if imported.returncode:
                 raise LaunchError("Импорт региона не завершён; предыдущая карта сохранена.")
             result = docker.compose(["up", "-d", "--no-build", "--no-deps", "--force-recreate",
@@ -441,7 +479,9 @@ def main(argv: list[str] | None = None) -> int:
         config = docker.compose(["config", "--format", "json"], timeout=30)
         if config.returncode:
             raise LaunchError("Compose config не прошёл проверку.")
-        mode, strict, backend = selection_from_config(json.loads(config.stdout), args.mode, args.require_gpu)
+        resolved=json.loads(config.stdout)
+        mode, strict, backend = selection_from_config(resolved, args.mode, args.require_gpu)
+        large_import,import_seconds=regional_limits(resolved) if args.example else (False,10800)
         if mode in ("cpu", "cuda") and args.drm_device:
             raise LaunchError("Профиль CPU несовместим с --drm-device; выберите GPU явно.")
         strict = strict or bool(args.drm_device)
@@ -455,7 +495,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.probe_only:
             print("Только диагностика. Сервис не запускался и не останавливался:", selected.service)
             return 0
-        launch(docker, selected, regional=args.example)
+        launch(docker, selected, regional=args.example,large_import=large_import,import_seconds=import_seconds)
         print("Адрес настроен в Compose (региональный пример по умолчанию :8082, основной :8080).")
         return 0
     except (LaunchError, ValueError, OSError, subprocess.TimeoutExpired) as e:

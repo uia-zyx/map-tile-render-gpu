@@ -22,6 +22,11 @@ import urllib.request
 
 HERE = Path(__file__).parent
 PBF_MAX_BYTES = 2 * 1024**3
+GIB = 1024**3
+MAX_PBF_GIB = 512
+DEFAULT_JOB_SECS = 10800
+MAX_JOB_SECS = 604800
+FLAT_AUTO_THRESHOLD = 16 * GIB
 DEM_TILE_MAX_BYTES = 128 * 1024**2
 DEM_TOTAL_MAX_BYTES = 2 * 1024**3
 DEM_MAX_CELLS = 16_777_216
@@ -39,9 +44,31 @@ HEX = re.compile(r"[0-9a-f]{64}\Z")
 GENERATION = re.compile(r"[a-f0-9]{16}\Z")
 
 
-def sha256(path: Path) -> str:
+def remaining(deadline, ceiling=None):
+    if deadline is None:return ceiling
+    seconds=deadline-time.monotonic()
+    if seconds<=0:raise TimeoutError("Regional import exhausted configured wall-clock budget")
+    return min(seconds,ceiling) if ceiling is not None else seconds
+
+
+def sha256(path: Path, deadline=None) -> str:
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        if deadline is None:return hashlib.file_digest(stream,"sha256").hexdigest()
+        digest=hashlib.sha256()
+        while chunk:=stream.read(8*1024**2):
+            remaining(deadline);digest.update(chunk)
+        return digest.hexdigest()
+
+
+def copy_snapshot(source,target,deadline=None,max_bytes=PBF_MAX_BYTES):
+    # Bounded streaming copy; never overwrite a prior managed generation.
+    copied=0
+    with source.open("rb") as inp,target.open("xb") as out:
+        while chunk:=inp.read(8*1024**2):
+            remaining(deadline)
+            copied+=len(chunk)
+            if copied>max_bytes:raise ValueError("PBF staging copy exceeds configured byte limit")
+            out.write(chunk)
 
 
 def regular(path: Path, limit: int) -> int:
@@ -116,12 +143,14 @@ def _header_timestamp(info) -> str | None:
     return None
 
 
-def inspect_pbf(source: Path, expected: str = "") -> dict:
-    size = regular(source, PBF_MAX_BYTES)
-    actual = sha256(source)
+def inspect_pbf(source: Path, expected: str = "", max_bytes=PBF_MAX_BYTES, deadline=None, inspect_seconds=900) -> dict:
+    if source.is_file() and source.stat().st_size>max_bytes:
+        raise ValueError(f"PBF exceeds configured OSM_MAX_PBF_GIB byte limit ({max_bytes} bytes); no partial import")
+    size = regular(source,max_bytes)
+    actual = sha256(source,deadline)
     if expected and (not HEX.fullmatch(expected.lower()) or actual != expected.lower()):
         raise ValueError("PBF SHA256 mismatch; nothing imported")
-    raw = subprocess.check_output(["osmium", "fileinfo", "-e", "-j", str(source)], timeout=900)
+    raw = subprocess.check_output(["osmium", "fileinfo", "-e", "-j", str(source)], timeout=remaining(deadline,inspect_seconds))
     if len(raw) > 1024 * 1024:
         raise ValueError("Unexpectedly large osmium metadata")
     info = json.loads(raw)
@@ -132,6 +161,8 @@ def inspect_pbf(source: Path, expected: str = "") -> dict:
     if not counts.get("nodes") or counts.get("changesets") or data.get("objects_ordered") is not True or data.get("multiple_versions") is not False:
         raise ValueError("PBF must contain nonempty ordered current OSM objects without multiple versions")
     extent = checked_bbox(data.get("bbox"))
+    max_node_id=data.get("maxid",{}).get("nodes")
+    if type(max_node_id) is not int or max_node_id<=0:raise ValueError("Invalid maximum OSM node ID")
     header_boxes = info.get("header", {}).get("boxes") or []
     if header_boxes:
         if len(header_boxes) != 1:
@@ -145,12 +176,12 @@ def inspect_pbf(source: Path, expected: str = "") -> dict:
     else:
         region, basis = extent, "osmium actual node extent (header absent)"
     return {"sha256": actual, "pbf_bytes": size, "region_bbox": region,
-            "actual_node_bbox": extent, "bbox_basis": basis, "counts": counts,
+            "actual_node_bbox": extent, "bbox_basis": basis, "counts": counts,"max_node_id":max_node_id,
             "replication_timestamp": _header_timestamp(info),
             "publisher_checksum_verified": False, "expected_sha256_verified": bool(expected)}
 
 
-def merge_snapshots(old: Path, new: Path, output: Path) -> dict:
+def merge_snapshots(old: Path, new: Path, output: Path,max_bytes=PBF_MAX_BYTES,deadline=None) -> dict:
     """Streaming union by OSM type+ID; latest version wins, equal-version
     conflicting semantics fail. A missing object is never a deletion."""
     import osmium
@@ -209,11 +240,39 @@ def merge_snapshots(old: Path, new: Path, output: Path) -> dict:
             last = chosen_key
             # SimpleWriter buffers its output; bound during writing and after
             # close, with an explicit size cap (never import a truncated file).
-            if sum(stats.values()) % 10000 == 0 and output.exists() and output.stat().st_size > PBF_MAX_BYTES:
-                raise ValueError("Merged PBF exceeds size limit")
-    regular(output, PBF_MAX_BYTES)
+            if sum(stats.values()) % 10000 == 0:
+                remaining(deadline)
+                if output.exists() and output.stat().st_size>max_bytes:
+                    raise ValueError("Merged PBF exceeds configured OSM_MAX_PBF_GIB; no partial import")
+    remaining(deadline)
+    regular(output,max_bytes)
     return stats
 
+
+
+def flat_node_plan(snapshot, mode, max_flat_bytes):
+    if mode not in ("auto","postgres","flat"):
+        raise ValueError("OSM_NODE_STORE must be auto, postgres or flat")
+    selected="flat" if mode=="flat" or (mode=="auto" and snapshot["pbf_bytes"]>=FLAT_AUTO_THRESHOLD) else "postgres"
+    # osm2pgsql 2.1.1 uses ~8 bytes per highest OSM node ID in a flat-node
+    # location file, regardless of compressed input size. Conservatively allow
+    # 64 MiB more for metadata/alignment rather than assume sparse allocation.
+    logical=(snapshot["max_node_id"]+1)*8+64*1024**2 if selected=="flat" else 0
+    if logical>max_flat_bytes:raise ValueError("Flat-node estimate exceeds OSM_MAX_FLAT_NODES_GIB")
+    return selected,logical
+
+
+def required_pg_bytes(pbf_bytes, factor, floor_gib):
+    # Preflight planning heuristic, not a filesystem quota. The full database
+    # and render indexes can grow differently depending on geometry/tags.
+    return max(pbf_bytes*factor,floor_gib*GIB)
+
+
+def require_store_space(path,needed,reserve):
+    available=shutil.disk_usage(path).free
+    if available<needed+reserve:
+        raise ValueError(f"Insufficient host store space: need {needed+reserve} bytes including reserve, available {available}")
+    return available
 
 def dem_tiles(bbox, max_tiles: int) -> list[tuple[int, int, str]]:
     west, south, east, north = checked_dem_bbox(bbox)
@@ -363,7 +422,8 @@ def sampled_heights(dem: Path, target: Path, bbox) -> int:
     return len(features)
 
 
-def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, downloader=download_tile) -> dict:
+def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, downloader=download_tile,deadline=None) -> dict:
+    remaining(deadline)
     mode=settings["dem_mode"]
     if mode=="off":
         return {"mode":"off","reason":"explicitly disabled by operator"}
@@ -376,6 +436,7 @@ def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, do
             raise ValueError("Accept Copernicus GLO30 licence explicitly or use manual/off DEM mode")
         budget=DEM_TOTAL_MAX_BYTES
         for lat,lon,name in dem_tiles(bbox,settings["max_tiles"]):
+            remaining(deadline)
             target=work/(name+".tif")
             source=downloader(name,target,budget)
             _physical_dem(target,DEM_TILE_MAX_BYTES,(lat,lon))
@@ -396,6 +457,7 @@ def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, do
         ds=None;input_path=str(vrt)
     else:
         input_path=paths[0]
+    remaining(deadline)
     epsg=utm_epsg(bbox);bounds=_projected_bounds(bbox,epsg)
     resolution=settings["resolution_m"]
     # Preserve the manual file's approximate native resolution (never
@@ -460,6 +522,7 @@ def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, do
     contour_counts=contours_from_dem(dem,data,settings["contour_interval_m"])
     height_count=sampled_heights(dem,data/"heights.geojson",bbox)
     shutil.rmtree(work)
+    remaining(deadline)
     return {"mode":mode,"sources":sources,"target_epsg":epsg,"resolution_m":resolution,
             "requested_resolution_m":settings["resolution_m"],"coverage_fraction":coverage,
             "value_range_m":value_range,"contour_interval_m":settings["contour_interval_m"],
