@@ -13,6 +13,8 @@ web/node_modules
 web/dist
 
 projects
+store
+**/.env.local
 
 # Build embeds trusted preset drafts and symbols; keep raw example datasets out.
 examples/*

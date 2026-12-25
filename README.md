@@ -220,3 +220,19 @@ MVT — опциональный профиль геометрии, а не по
 Картографическая визуализация создана собственным Rust-движком. Геоданные изображённой Тульской области: © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), ODbL 1.0; региональная выгрузка Тулы — [OpenStreetMap France](https://download.openstreetmap.fr/extracts/russia/central_federal_district/). Источники, версии и обязательная атрибуция подробно описаны в примерах. Авторство геоданных сохранено на исходных листах.
 
 Produced using Copernicus WorldDEM-30 © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH 2014–2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30.
+
+
+### Локальное дерево хранения
+
+Основной Compose монтирует `store/` рядом с репозиторием:
+
+```text
+store/
+  style/      # собственные конфигурации (MAP_CONFIG=/app/store/style/map.json)
+  raster/     # GeoTIFF и снимки (/app/store/raster/...)
+  vector/     # GeoJSON и векторные файлы (/app/store/vector/...)
+  symbols/    # общие SVG и изображения
+  projects/   # проекты Studio, стили и загруженные assets
+```
+
+Встроенный каталог `data/` содержит только исходные синтетические данные базового smoke demo, не пользовательское хранилище. Старую папку `projects/` не удаляем автоматически: после остановки renderer перенесите её пользовательское содержимое в пустой `store/projects/` либо укажите `MAP_PROJECTS_HOST_DIR=./projects`; аналогично можно указать `MAP_SYMBOLS_HOST_DIR=./projects/.patterns-demo` для сохранения старого общего каталога символов. Прочие каталоги store доступны только для чтения; проекты и символы — для записи. На Linux назначьте MAP_UID/MAP_GID по владельцу каталогов; Docker не переписывает права на хосте. См. [региональный пример и миграцию](examples/README.md).

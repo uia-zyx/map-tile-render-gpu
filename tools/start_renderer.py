@@ -48,13 +48,33 @@ class Docker:
     def __init__(self, file: Path, project: str | None = None):
         self.file = file.resolve()
         self.prefix = ["docker", "compose", "-f", str(self.file)]
+        # Load the public regional defaults first and optional ignored
+        # operator overrides second, without printing either file.
+        local = self.file.parent / ".env.local"
+        if local.is_file():
+            defaults = self.file.parent / ".env"
+            if defaults.is_file():
+                self.prefix += ["--env-file", str(defaults)]
+            self.prefix += ["--env-file", str(local)]
+        # Linux bind ownership: respect operator values in shell or either
+        # Compose env file, otherwise use the current unprivileged user.
+        self.host_ids = {}
+        if hasattr(os,"getuid") and os.getuid()!=0:
+            for name,value in (("MAP_UID",os.getuid()),("MAP_GID",os.getgid())):
+                explicitly_set = any(
+                    f.is_file() and any(re.match(r"^\s*(?:export\s+)?"+name+r"\s*[=:]",line)
+                                       for line in f.read_text(encoding="utf-8-sig").splitlines())
+                    for f in (self.file.parent/".env",local)
+                )
+                if not explicitly_set:
+                    self.host_ids[name]=str(value)
         if project:
             self.prefix += ["--project-name", project]
 
     def _run(self, argv: list[str], env: dict[str, str] | None = None,
              capture: bool = True, timeout: int | None = None) -> subprocess.CompletedProcess:
         try:
-            return subprocess.run(argv, cwd=self.file.parent, env={**os.environ, **(env or {})},
+            return subprocess.run(argv, cwd=self.file.parent, env={**self.host_ids, **os.environ, **(env or {})},
                                   text=True, encoding="utf-8", errors="replace",
                                   capture_output=capture, timeout=timeout, check=False)
         except FileNotFoundError as e:

@@ -1,6 +1,8 @@
 """Mock daemon/probe transitions; no Docker daemon or hardware assumptions."""
 import json
 import subprocess
+from tempfile import TemporaryDirectory
+import os
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -127,6 +129,22 @@ class LauncherTests(unittest.TestCase):
               patch.object(start.platform,"release",return_value="microsoft"),
               patch.dict(start.os.environ,{},clear=True)):
             self.assertEqual(start.daemon_facts(Daemon()),(True,False))
+
+    def test_local_env_overrides_and_host_uid(self):
+        with TemporaryDirectory() as td:
+            base=Path(td)
+            file=base/"compose.yml"
+            file.touch()
+            (base/".env").write_text("MAP_UID=1234\n")
+            (base/".env.local").write_text("MAP_GID=2345\n")
+            docker=start.Docker(file)
+            self.assertEqual(docker.prefix[-4:], ["--env-file",str(base/".env"),"--env-file",str(base/".env.local")])
+            self.assertEqual(docker.host_ids,{})
+            (base/".env.local").unlink()
+            docker=start.Docker(file)
+            self.assertNotIn("--env-file",docker.prefix)
+            if hasattr(os,"getuid") and os.getuid()!=0:
+                self.assertEqual(docker.host_ids,{"MAP_GID":str(os.getgid())})
 
     def test_compose_ignores_external_profiles_and_orphan_cleanup(self):
         docker=start.Docker(Path("compose.yml"))

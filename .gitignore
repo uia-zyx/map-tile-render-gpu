@@ -10,6 +10,9 @@
 
 /.env.ai
 
-/examples/.env
-/examples/inputs/*
-!/examples/inputs/.gitkeep
+!/examples/.env
+**/.env.local
+/store/*/*
+!/store/*/.gitkeep
+/examples/store/*/*
+!/examples/store/*/.gitkeep

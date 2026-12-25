@@ -61,31 +61,33 @@ jobs:
             echo "DEM_MODE=off"
             echo "IMPORT_MODE=append"
             echo "COMPOSE_PROJECT_NAME=full-region-ci"
-          } > .env
+            echo "MAP_UID=$(id -u)"
+            echo "MAP_GID=$(id -g)"
+          } > .env.local
       - name: Full generic PostGIS import, source proof and data checks
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/full-region"
           evidence="$dir/evidence"
           scripts=../tests/fixtures/regional/full
-          docker compose up -d --wait db
-          docker compose run --build --rm importer
-          generation=$(docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT manifest->>'generation' FROM region_control.active")
+          docker compose --env-file .env --env-file .env.local up -d --wait db
+          docker compose --env-file .env --env-file .env.local run --build --rm importer
+          generation=$(docker compose --env-file .env --env-file .env.local exec -T db psql -XAt -U postgres -d regional -c "SELECT manifest->>'generation' FROM region_control.active")
           [[ "$generation" =~ ^[a-f0-9]{16}$ ]]
           echo "REGIONAL_GENERATION=$generation" >> "$GITHUB_ENV"
-          docker compose run --rm --no-deps --entrypoint cat importer "/generations/$generation/source.json" > "$evidence/source-provenance.json"
-          docker compose run --rm importer | tee "$dir/repeat.log"
+          docker compose --env-file .env --env-file .env.local run --rm --no-deps --entrypoint cat importer "/generations/$generation/source.json" > "$evidence/source-provenance.json"
+          docker compose --env-file .env --env-file .env.local run --rm importer | tee "$dir/repeat.log"
           grep 'SKIP: verified input already present' "$dir/repeat.log"
-          if docker compose run --rm -e OSM_SHA256=$(printf '%064d' 0) importer; then exit 1; fi
-          docker compose run --rm --no-deps --entrypoint cat importer "/generations/$generation/source.json" | cmp - "$evidence/source-provenance.json"
+          if docker compose --env-file .env --env-file .env.local run --rm -e OSM_SHA256=$(printf '%064d' 0) importer; then exit 1; fi
+          docker compose --env-file .env --env-file .env.local run --rm --no-deps --entrypoint cat importer "/generations/$generation/source.json" | cmp - "$evidence/source-provenance.json"
           set -a; source .env; set +a
           header="$(osmium fileinfo -g header.option.osmosis_replication_timestamp "$OSM_PBF" || true)"
           python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert p["source_id"]=="regional" and p["sha256"]==sys.argv[2] and p["replication_timestamp"]==(sys.argv[3] or None); print("Verified PBF source provenance",p)' "$evidence/source-provenance.json" "$OSM_SHA256" "$header"
           managed_sql() {
-            sed -e "s/map_region/map_region_$generation/g" -e "s/region_raw/region_raw_$generation/g" -e "s/region_middle/region_middle_$generation/g" -e "s/region_meta/region_meta_$generation/g" "$1" | docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d regional "${@:2}"
+            sed -e "s/map_region/map_region_$generation/g" -e "s/region_raw/region_raw_$generation/g" -e "s/region_middle/region_middle_$generation/g" -e "s/region_meta/region_meta_$generation/g" "$1" | docker compose --env-file .env --env-file .env.local exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d regional "${@:2}"
           }
           managed_sql "$scripts/verify.sql" | tee "$evidence/database-evidence.txt"
-          count=$(docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT count(*) FROM map_region_$generation.areas WHERE kind='building'")
+          count=$(docker compose --env-file .env --env-file .env.local exec -T db psql -XAt -U postgres -d regional -c "SELECT count(*) FROM map_region_$generation.areas WHERE kind='building'")
           test "$count" -gt 100000
           managed_sql "$scripts/diagnose-original-overview.sql" | tee "$evidence/original-overview-budget.txt"
           grep -E '\| t[[:space:]]*$' "$evidence/original-overview-budget.txt"
@@ -98,11 +100,11 @@ jobs:
         run: |
           set -euo pipefail
           evidence="$RUNNER_TEMP/full-region/evidence"
-          docker compose up -d --build renderer
+          docker compose --env-file .env --env-file .env.local up -d --build renderer
           for i in {1..120}; do curl -fsS http://127.0.0.1:18082/healthz >/dev/null 2>&1 && break; sleep 2; done
           curl -fsS http://127.0.0.1:18082/healthz >/dev/null
-          docker compose exec -T renderer cat "/generations/$REGIONAL_GENERATION/source.json" | cmp - "$evidence/source-provenance.json"
-          docker compose exec -T renderer sh -c "test ! -w /generations/$REGIONAL_GENERATION/source.json"
+          docker compose --env-file .env --env-file .env.local exec -T renderer cat "/generations/$REGIONAL_GENERATION/source.json" | cmp - "$evidence/source-provenance.json"
+          docker compose --env-file .env --env-file .env.local exec -T renderer sh -c "test ! -w /generations/$REGIONAL_GENERATION/source.json"
           /usr/bin/python3 ../tests/fixtures/regional/full/smoke.py http://127.0.0.1:18082 tula "$(cat "$evidence/sites.json")" "$evidence" "$(cat "$evidence/study-sites.json")"
       - name: Civil sheet API and full resolution evidence
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'validation/sheets-') || startsWith(github.ref_name, 'validation/wms-')
@@ -112,7 +114,7 @@ jobs:
       - name: Civil sheet marginalia
         if: startsWith(github.ref_name, 'validation/collar-')
         run: |
-          cat ../src/sheet_layout.py | docker compose exec -T renderer /usr/bin/python3 - orientation_check | tee "$RUNNER_TEMP/full-region/evidence/wmm-reference.json"
+          cat ../src/sheet_layout.py | docker compose --env-file .env --env-file .env.local exec -T renderer /usr/bin/python3 - orientation_check | tee "$RUNNER_TEMP/full-region/evidence/wmm-reference.json"
           /usr/bin/python3 ../tests/collar_http_smoke.py http://127.0.0.1:18082 tula "$RUNNER_TEMP/full-region/evidence/source-provenance.json" "$RUNNER_TEMP/full-region/evidence/marginalia"
       - name: Real projected large WMS and one 10000 PNG
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'validation/wms-')
@@ -125,4 +127,4 @@ jobs:
           if-no-files-found: warn
       - name: Cleanup diagnostic project
         if: always()
-        run: docker compose logs --tail=80; docker compose --profile '*' down -v
+        run: docker compose --env-file .env --env-file .env.local logs --tail=80; docker compose --env-file .env --env-file .env.local --profile '*' down -v

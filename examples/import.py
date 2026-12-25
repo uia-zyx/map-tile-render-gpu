@@ -51,7 +51,20 @@ def replaced(text,g):
 
 def generation_path(g):
     schemas(g)
-    return ROOT/g
+    path=ROOT/g
+    if path.is_symlink():raise RuntimeError("Managed generation directory may not be a symlink")
+    return path
+
+def snapshot_path(folder):
+    # Existing managed named-volume layout is readable after an explicit copy.
+    # No automatic migration or fallback to a different generation.
+    if not folder.is_dir():
+        raise RuntimeError("Active generation missing from host store; migrate the previous named volume or use a fresh database and store")
+    vector=folder/"vector"
+    if vector.is_symlink():raise RuntimeError("Managed vector directory may not be a symlink")
+    path=vector/"source.osm.pbf" if vector.is_dir() else folder/"source.osm.pbf"
+    regular(path,PBF_MAX_BYTES)
+    return path
 
 def publish_pointer(g):
     target=ROOT/"active"
@@ -67,18 +80,26 @@ def configure_generation(g, folder, bbox, terrain):
     draft["view"]={"lon":(w+e)/2,"lat":(s+n)/2,"zoom":max(2,min(19,int(math.floor(math.log2(360/span)))) )}
     for table in draft["catalog"]["sources"][0]["tables"]:table["schema"]="map_region_"+g
     layers=[]
+    # Relative paths are rooted at the generated style/config.json.
+    # Only internally generated terrain and vector names are admitted here.
     for layer in draft["layers"]:
-        if layer.get("path","").startswith("data/"):
-            if not (folder/layer["path"]).is_file():continue
+        path=layer.get("path","")
+        if path.startswith("data/"):
+            name=Path(path).name
+            kind="raster" if name.endswith(".tif") else "vector"
+            if not (folder/kind/name).is_file():continue
+            layer["path"]="../"+kind+"/"+name
+        elif path=="paper-background.geojson":
+            layer["path"]="../vector/paper-background.geojson"
         if layer["id"]=="contours":layer["title"]+=f" · {terrain['contour_interval_m']} м"
         if layer["id"]=="index-contours":layer["title"]+=f" · {terrain['contour_interval_m']*5} м"
         layers.append(layer)
     draft["layers"]=layers
     if terrain["mode"]=="auto":draft["attribution"]+="; "+COPERNICUS_NOTICE
     elif terrain["mode"]=="manual":draft["attribution"]+="; "+terrain["sources"][0]["attribution"]
-    write_json(folder/"config.json",draft)
-    write_json(folder/"dem-registry.json", [{"id":"regional-dem","title":"Рельеф региона","path":"data/dem.tif","target_epsg":terrain["target_epsg"]}] if terrain["mode"]!="off" else [])
-    shutil.copyfile(HERE/"paper-background.geojson",folder/"paper-background.geojson")
+    write_json(folder/"style"/"config.json",draft)
+    write_json(folder/"dem-registry.json", [{"id":"regional-dem","title":"Рельеф региона","path":"raster/dem.tif","target_epsg":terrain["target_epsg"]}] if terrain["mode"]!="off" else [])
+    shutil.copyfile(HERE/"paper-background.geojson",folder/"vector"/"paper-background.geojson")
 
 def inventory(cur,g):
     names=schemas(g)
@@ -172,7 +193,7 @@ def main():
         source["region_bbox"]=override
         source["bbox_basis"]="operator override within verified actual node extent"
     print("Checked PBF:",json.dumps({"sha256":source["sha256"],"bytes":source["pbf_bytes"],"actual_node_bbox":source["actual_node_bbox"],"selected_bbox":source["region_bbox"],"bbox_basis":source["bbox_basis"],"mode":mode},ensure_ascii=False),flush=True)
-    if not ROOT.is_dir():raise ValueError("Managed generation volume is missing")
+    if not ROOT.is_dir() or ROOT.is_symlink() or not os.access(ROOT,os.W_OK):raise ValueError("Managed host store/generations is missing or not writable; set MAP_UID/MAP_GID to the owner")
     g=secrets.token_hex(8);folder=generation_path(g)
     with psycopg2.connect("") as conn:
         with conn.cursor() as cur:
@@ -182,7 +203,8 @@ def main():
             conn.commit()
             if old:
                 old_path=generation_path(old["generation"])
-                if sha256(old_path/"source.osm.pbf")!=old["snapshot"]["sha256"]:raise RuntimeError("Stored managed snapshot digest mismatch")
+                old_snapshot=snapshot_path(old_path)
+                if sha256(old_snapshot)!=old["snapshot"]["sha256"]:raise RuntimeError("Stored managed snapshot digest mismatch")
                 ensure_reader(cur,password);conn.commit()
                 known_entry=next((v for v in old["inputs"] if v["sha256"]==source["sha256"]),None)
                 known=known_entry is not None
@@ -208,17 +230,19 @@ def main():
                 if settings["dem_mode"]=="auto":
                     cells=dem_tiles(bbox,settings["max_tiles"])
                     print("Selected DEM cells:",[name for _,_,name in cells],flush=True)
-                staged=folder/"source.osm.pbf"
+                for kind in ("style","vector","raster"):(folder/kind).mkdir()
+                staged=folder/"vector"/"source.osm.pbf"
                 if old and mode=="append":
-                    if known:shutil.copyfile(old_path/"source.osm.pbf",staged);merge_stats=None
-                    else:merge_stats=merge_snapshots(old_path/"source.osm.pbf",SOURCE,staged)
+                    if known:shutil.copyfile(old_snapshot,staged);merge_stats=None
+                    else:merge_stats=merge_snapshots(old_snapshot,SOURCE,staged)
                 else:shutil.copyfile(SOURCE,staged);merge_stats=None
                 snapshot=inspect_pbf(staged)
                 if mode=="replace" or not old:
                     if snapshot["sha256"]!=source["sha256"]:raise RuntimeError("Input changed during staging")
                 elif sha256(SOURCE)!=source["sha256"]:raise RuntimeError("Input changed during merge")
-                data=folder/"data";data.mkdir()
-                terrain=prepare_dem(bbox,data,settings,manual)
+                terrain=prepare_dem(bbox,folder/"raster",settings,manual)
+                for vector in (folder/"raster").glob("*.geojson"):
+                    vector.rename(folder/"vector"/vector.name)
                 configure_generation(g,folder,bbox,terrain)
                 payload={"source_id":"regional","sha256":snapshot["sha256"],"pbf_bytes":snapshot["pbf_bytes"],
                          "replication_timestamp":snapshot["replication_timestamp"],"timestamp_basis":"PBF replication header",

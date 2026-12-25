@@ -18,10 +18,12 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.import
+    user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
     depends_on:
       db:
         condition: service_healthy
     environment:
+      HOME: /tmp
       PGHOST: db
       PGPORT: "5432"
       PGDATABASE: regional
@@ -42,29 +44,35 @@ services:
       DEM_MANUAL_ATTRIBUTION: "${DEM_MANUAL_ATTRIBUTION:-}"
     volumes:
       - type: bind
-        source: "${OSM_PBF:?Set path to regional PBF}"
+        source: "${OSM_PBF:-./store/vector/region.osm.pbf}"
         target: /data/source.osm.pbf
         read_only: true
         bind:
           create_host_path: false
       - type: bind
-        source: "${DEM_DIRECTORY:-./inputs}"
+        source: "${DEM_DIRECTORY:-./store/raster}"
         target: /manual-dem
         read_only: true
         bind:
           create_host_path: false
-      - regional_generations:/generations
+      - type: bind
+        source: "${MAP_GENERATIONS_HOST_DIR:-./store/generations}"
+        target: /generations
+        bind:
+          create_host_path: false
     restart: "no"
     security_opt: [no-new-privileges:true]
   renderer: &renderer-common
     image: "${MAP_RENDER_IMAGE:-map-tile-render-gpu:local}"
     build:
       context: ..
+    user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
     depends_on:
       importer:
         condition: service_completed_successfully
     entrypoint: ["/bin/sh","/app/example-entrypoint.sh"]
     environment: &renderer-environment
+      HOME: /tmp
       MAP_RENDERER: "${MAP_RENDERER:-auto}"
       MAP_CPU_THREADS: "${MAP_CPU_THREADS:-auto}"
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
@@ -73,7 +81,7 @@ services:
       MAP_POSTGIS_QUERY_CACHE_TTL_SECS: "${MAP_POSTGIS_QUERY_CACHE_TTL_SECS:-10}"
       MAP_MVT_ENABLE: "${MAP_MVT_ENABLE:-0}"
       MAP_PROJECTS_DIR: /app/projects
-      MAP_PATTERNS_DIR: /app/projects/.patterns
+      MAP_PATTERNS_DIR: /app/store/symbols
       MAP_REGION_DSN: "host=db port=5432 dbname=regional user=region_reader password=${MAP_READER_PASSWORD:?Set MAP_READER_PASSWORD} sslmode=disable"
       MAP_ALLOWED_HOSTS: "${MAP_ALLOWED_HOSTS:-}"
       MAP_ALLOWED_ORIGINS: "${MAP_ALLOWED_ORIGINS:-}"
@@ -96,8 +104,40 @@ services:
       MAP_AI_UI_TRUSTED_PROXY_IP: "${MAP_AI_UI_TRUSTED_PROXY_IP:-}"
       MAP_EXAMPLE_SEED_PRESETS: "${MAP_EXAMPLE_SEED_PRESETS:-0}"
     volumes:
-      - regional_generations:/generations:ro
-      - regional_projects:/app/projects
+      - type: bind
+        source: "${MAP_GENERATIONS_HOST_DIR:-./store/generations}"
+        target: /generations
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MAP_PROJECTS_HOST_DIR:-./store/projects}"
+        target: /app/projects
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./store/style
+        target: /app/store/style
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./store/vector
+        target: /app/store/vector
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./store/raster
+        target: /app/store/raster
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MAP_SYMBOLS_HOST_DIR:-./store/symbols}"
+        target: /app/store/symbols
+        bind:
+          create_host_path: false
       - ./renderer-entrypoint.sh:/app/example-entrypoint.sh:ro
     ports:
       - "127.0.0.1:${MAP_EXAMPLE_PORT:-8082}:8080"
@@ -157,8 +197,40 @@ services:
     devices:
       - /dev/dxg:/dev/dxg
     volumes:
-      - regional_generations:/generations:ro
-      - regional_projects:/app/projects
+      - type: bind
+        source: "${MAP_GENERATIONS_HOST_DIR:-./store/generations}"
+        target: /generations
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MAP_PROJECTS_HOST_DIR:-./store/projects}"
+        target: /app/projects
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./store/style
+        target: /app/store/style
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./store/vector
+        target: /app/store/vector
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./store/raster
+        target: /app/store/raster
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MAP_SYMBOLS_HOST_DIR:-./store/symbols}"
+        target: /app/store/symbols
+        bind:
+          create_host_path: false
       - ./renderer-entrypoint.sh:/app/example-entrypoint.sh:ro
       - type: bind
         source: /usr/lib/wsl
@@ -215,5 +287,3 @@ services:
               capabilities: [gpu]
 volumes:
   regional_database:
-  regional_projects:
-  regional_generations:

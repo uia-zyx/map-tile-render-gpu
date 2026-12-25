@@ -10,8 +10,33 @@ x-renderer-common: &renderer-common
   user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
   volumes:
     - type: bind
-      source: ./projects
+      source: "${MAP_PROJECTS_HOST_DIR:-./store/projects}"
       target: /app/projects
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ./store/style
+      target: /app/store/style
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ./store/vector
+      target: /app/store/vector
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ./store/raster
+      target: /app/store/raster
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: "${MAP_SYMBOLS_HOST_DIR:-./store/symbols}"
+      target: /app/store/symbols
+      bind:
+        create_host_path: false
   # Project-local env only; missing .env is normal for the demo.
   env_file:
     - path: .env
@@ -30,7 +55,7 @@ x-renderer-common: &renderer-common
     MAP_REQUIRE_HARDWARE_GPU: "${MAP_REQUIRE_HARDWARE_GPU:-0}"
     MAP_CONFIG: "${MAP_CONFIG:-/app/config.json}"
     MAP_PROJECTS_DIR: /app/projects
-    MAP_PATTERNS_DIR: /app/projects/.patterns-demo
+    MAP_PATTERNS_DIR: /app/store/symbols
     MAP_AI_ENABLE: "${MAP_AI_ENABLE:-auto}"
     MAP_AI_BASE_URL: "${MAP_AI_BASE_URL:-https://api.openai.com/v1}"
     MAP_AI_MODEL: "${MAP_AI_MODEL:-}"
@@ -145,8 +170,33 @@ services:
       - /dev/dxg:/dev/dxg
     volumes:
       - type: bind
-        source: ./projects
+        source: "${MAP_PROJECTS_HOST_DIR:-./store/projects}"
         target: /app/projects
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./store/style
+        target: /app/store/style
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./store/vector
+        target: /app/store/vector
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./store/raster
+        target: /app/store/raster
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MAP_SYMBOLS_HOST_DIR:-./store/symbols}"
+        target: /app/store/symbols
+        bind:
+          create_host_path: false
       - type: bind
         source: /usr/lib/wsl
         target: /usr/lib/wsl

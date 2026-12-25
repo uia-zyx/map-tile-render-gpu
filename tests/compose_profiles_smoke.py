@@ -112,6 +112,19 @@ def validate(root_dir,example):
         if example:
             assert renderer["depends_on"]["importer"]["condition"]=="service_completed_successfully"
         assert any(v["target"]=="/app/projects" for v in renderer["volumes"])
+    for service,spec in all_services.items():
+        if not service.startswith("renderer"):continue
+        mounts={v["target"]:v for v in spec["volumes"]}
+        for target,folder,ro in (("/app/projects","projects",False),("/app/store/style","style",True),
+                                 ("/app/store/vector","vector",True),("/app/store/raster","raster",True),
+                                 ("/app/store/symbols","symbols",False)):
+            mount=mounts[target]
+            assert mount["type"]=="bind" and Path(mount["source"])==root_dir/"store"/folder
+            assert bool(mount.get("read_only",False))==ro and not mount["bind"]["create_host_path"]
+        if example:
+            mount=mounts["/generations"]
+            assert mount["type"]=="bind" and Path(mount["source"])==root_dir/"store/generations"
+            assert mount["read_only"] and not mount["bind"]["create_host_path"]
     cpu=all_services["renderer-cpu"]
     assert environment(cpu)["MAP_RENDERER"]=="cpu"
     assert environment(cpu)["MAP_REQUIRE_HARDWARE_GPU"]=="0"
@@ -149,6 +162,10 @@ def validate(root_dir,example):
     assert environment(default["renderer"])["MAP_CPU_THREADS"]=="3"
     if example:
         mounts={v["target"]:v for v in default["importer"]["volumes"]}
+        assert mounts["/generations"]["type"]=="bind" and not mounts["/generations"].get("read_only")
+        assert Path(mounts["/generations"]["source"])==root_dir/"store/generations"
+        assert set(config(file).get("volumes",{}))=={"regional_database"}
+        assert not default["db"].get("ports")
         assert mounts["/data/source.osm.pbf"]["read_only"]
         assert not mounts["/data/source.osm.pbf"]["bind"]["create_host_path"]
         assert mounts["/data/source.osm.pbf"]["source"].replace("\\","/").endswith("GIS with spaces/region.osm.pbf")

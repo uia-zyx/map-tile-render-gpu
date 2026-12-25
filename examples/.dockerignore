@@ -1,4 +1,5 @@
-**
+# The importer builds only its reviewed scripts/templates, not local data or secrets.
+*
 !Dockerfile.import
 !import.py
 !regional_data.py
