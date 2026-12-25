@@ -325,7 +325,7 @@ def write_sheet(p, req):
             top=max(sy,my); bottom=min(sy+sh,my+mh)
             if bottom>top:
                 raw=d.ReadRaster(0,top-my,mw,bottom-top,buf_type=gdal.GDT_Byte,band_list=[1,2,3,4],buf_pixel_space=4,buf_line_space=4*mw,buf_band_space=1)
-                m=Image.frombytes("RGBA",(mw,bottom-top),raw)
+                m=Image.frombytes("RGBA",(mw,bottom-top),bytes(raw))
                 im.paste(m,(mx,top-sy),m.getchannel("A"))
                 layer=Image.new("RGBA",(n,sh),(0,0,0,0)); draw=ImageDraw.Draw(layer)
                 for a,b in grid_ops:draw.line([(a[0],a[1]-sy),(b[0],b[1]-sy)],fill=grid,width=thin)
