@@ -25,7 +25,7 @@ const number=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&M
 const color=(v:unknown):v is Rgba=>Array.isArray(v)&&v.length===4&&v.every(n=>number(n)&&n>=0&&n<=1);
 export const colorProperty=(p:ExpressionProperty):boolean=>p==='fill'||p==='stroke'||p==='point';
 export const expressionScalar=(v:unknown):v is ExpressionScalar=>v===null||typeof v==='boolean'||number(v)||text(v,true);
-export const expressionInput=(v:unknown):v is ExpressionInput=>record(v,['kind','field'])&&(v.kind==='zoom'&&!own(v,'field')||v.kind==='field'&&text(v.field)&&v.field.split('.').length<=4&&v.field.split('.').every(p=>p.length>0&&new TextEncoder().encode(p).length<=64&&/^[\p{L}\p{N}_: -]+$/u.test(p)));
+export const expressionInput=(v:unknown):v is ExpressionInput=>record(v,['kind','field'])&&(v.kind==='zoom'&&!own(v,'field')||v.kind==='field'&&text(v.field)&&v.field.split('.').length<=4&&v.field.split('.').every(p=>p.trim().length>0&&new TextEncoder().encode(p).length<=64&&/^[\p{L}\p{N}_: -]+$/u.test(p)));
 const compares:ExpressionCompare[]=['eq','ne','lt','lte','gt','gte','is_null','is_not_null'];
 export function expressionCondition(v:unknown):v is ExpressionCondition{
  if(!record(v,['input','op','value'])||!expressionInput(v.input)||!compares.includes(v.op as ExpressionCompare))return false;

@@ -173,7 +173,7 @@ try{
  saved=await readProject();assert.ok(projectNode(saved.nodes,'Группа B').children.some(n=>n.id===leaf.id));
  const z=14,n=2**z,lon=37.6,lat=55.7,x=Math.floor((lon+180)/360*n),y=Math.floor((1-Math.asinh(Math.tan(lat*Math.PI/180))/Math.PI)/2*n);
  const tilePath=projectPath+'/tiles/'+leaf.id+'/'+z+'/'+x+'/'+y+'.png?renderer=cpu';
- async function digest(){return evaluate(`fetch(${JSON.stringify(tilePath)},{cache:'no-store'}).then(async r=>{if(!r.ok||!r.headers.get('content-type')?.includes('image/png'))throw Error('native PNG unavailable');return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await r.arrayBuffer()))).map(n=>n.toString(16).padStart(2,'0')).join('')})`);}
+ async function digest(path=tilePath){return evaluate(`fetch(${JSON.stringify(path)},{cache:'no-store'}).then(async r=>{if(!r.ok||!r.headers.get('content-type')?.includes('image/png'))throw Error('native PNG unavailable');return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await r.arrayBuffer()))).map(n=>n.toString(16).padStart(2,'0')).join('')})`);}
  const before=await digest();
  await click('[data-node-id="'+leaf.id+'"] .layer-name');
  await clickText('.selected-layer-actions button','Фильтр');
@@ -361,7 +361,13 @@ try{
  await until('!!document.querySelector('+JSON.stringify('[data-node-id="'+leaf.id+'"] .layer-name')+')','expression layer ready');
  await click('[data-node-id="'+leaf.id+'"] .layer-name');
  await until('!!document.querySelector(".expression-editor")','native expression capability');
- const beforeExpression=await digest();
+ // The OR filter excludes A (the earlier digest tile); B is the actual
+ // surviving fixture point at Rome coordinates. Verify an occupied pixel.
+ const bx=(12.4+180)/360*n,by=(1-Math.asinh(Math.tan(41.9*Math.PI/180))/Math.PI)/2*n;
+ const expressionTile=projectPath+'/tiles/'+leaf.id+'/'+z+'/'+Math.floor(bx)+'/'+Math.floor(by)+'.png?renderer=cpu';
+ async function expressionPixel(){return evaluate(`fetch(${JSON.stringify(expressionTile)},{cache:'no-store'}).then(async r=>{if(!r.ok)throw Error('native expression PNG unavailable');const image=await createImageBitmap(await r.blob()),canvas=new OffscreenCanvas(256,256),ctx=canvas.getContext('2d');ctx.drawImage(image,0,0);image.close();return Array.from(ctx.getImageData(${Math.floor((bx%1)*256)},${Math.floor((by%1)*256)},1,1).data);})`);}
+ const beforeExpression=await digest(expressionTile),beforePixel=await expressionPixel();
+ assert.ok(beforePixel[3]>0,'fixture B actually visible before expression');
  await clickText('.expression-editor summary','Правила оформления');
  await choose('Свойство правила','point');
  await clickText('.expression-editor button','Добавить выражение');
@@ -384,7 +390,8 @@ try{
  const expressionSaved=projectNode((await readProject()).nodes,'Точки региона').style.expressions;
  assert.equal(expressionSaved.point.op,'match');assert.equal(expressionSaved.point.input.field,'id');assert.equal(expressionSaved.point.branches[0].key,'B');assert.deepEqual(expressionSaved.point.branches[0].value,[1,0,0,1]);
  assert.equal(expressionSaved.radius.op,'interpolate');assert.deepEqual(expressionSaved.radius.stops.map(r=>r.value),[3,12]);
- assert.notEqual(await digest(),beforeExpression,'native saved point PNG changes with expressions');
+ assert.notEqual(await digest(expressionTile),beforeExpression,'native saved point PNG changes with expressions');
+ assert.deepEqual(await expressionPixel(),[255,0,0,255],'native B center becomes red after match rule');
  await navigate('/studio?project='+project+'&workspace=map&lang=ru');
  await until(mapRendered,'native expression composite after reload');
  await click('button[aria-label="Условные знаки"]');

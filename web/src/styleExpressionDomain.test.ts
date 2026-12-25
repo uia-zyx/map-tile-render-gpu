@@ -33,6 +33,7 @@ describe('typed style rules',()=>{
   expect(normalizeStyleExpressions({width:{op:'match',input:field,branches:[{key:1,value:2},{key:1,value:3}],fallback:1}})).toBeNull();
   expect(normalizeStyleExpressions({width:{op:'step',input:zoom,stops:[{at:2,value:2},{at:1,value:3}],fallback:0}})).toBeNull();
   expect(normalizeStyleExpressions({width:{op:'match',input:{kind:'field',field:'a.b.c.d.e'},branches:[{key:'a',value:2}],fallback:1}})).toBeNull();
+  expect(normalizeStyleExpressions({width:{op:'match',input:{kind:'field',field:'a. .b'},branches:[{key:'a',value:2}],fallback:1}})).toBeNull();
   const style={...defaultStyle,expressions:{radius:{op:'literal' as const,value:6}}};
   expect(normalizeStyle(style)?.expressions).toEqual(style.expressions);
   expect(validExpressionStyle({...style,civil_symbols:true})).toBe(false);
