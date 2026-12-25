@@ -80,9 +80,10 @@ jobs:
           grep 'SKIP: verified input already present' "$dir/repeat.log"
           if docker compose --env-file .env --env-file .env.local run --rm -e OSM_SHA256=$(printf '%064d' 0) importer; then exit 1; fi
           docker compose --env-file .env --env-file .env.local run --rm --no-deps --entrypoint cat importer "/generations/$generation/source.json" | cmp - "$evidence/source-provenance.json"
-          set -a; source .env; set +a
-          header="$(osmium fileinfo -g header.option.osmosis_replication_timestamp "$OSM_PBF" || true)"
-          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert p["source_id"]=="regional" and p["sha256"]==sys.argv[2] and p["replication_timestamp"]==(sys.argv[3] or None); print("Verified PBF source provenance",p)' "$evidence/source-provenance.json" "$OSM_SHA256" "$header"
+          # Independently verify the exact downloaded file, without sourcing secrets.
+          sha="$(sha256sum "$dir/tula.osm.pbf" | cut -d' ' -f1)"
+          header="$(osmium fileinfo -g header.option.osmosis_replication_timestamp "$dir/tula.osm.pbf" || true)"
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert p["source_id"]=="regional" and p["sha256"]==sys.argv[2] and p["replication_timestamp"]==(sys.argv[3] or None); print("Verified PBF source provenance",p)' "$evidence/source-provenance.json" "$sha" "$header"
           managed_sql() {
             sed -e "s/map_region/map_region_$generation/g" -e "s/region_raw/region_raw_$generation/g" -e "s/region_middle/region_middle_$generation/g" -e "s/region_meta/region_meta_$generation/g" "$1" | docker compose --env-file .env --env-file .env.local exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d regional "${@:2}"
           }
