@@ -679,10 +679,26 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
 /// Source paths, database tables and original configured zoom limits remain
 /// unchanged. Narrowed base aliases can only narrow the preset further.
 pub(super) fn project_draft(preset: Preset, base: &Shared, title: String) -> Result<ProjectDraft> {
-    // A regional configuration has an independently derived overview/detail
-    // partition. Its source aliases are not the old fixed city example.
-    if base.ids.contains_key("paper-color") && base.ids.contains_key("mid-buildings")
-        && base.ids.contains_key("overview-major-roads") {
+    // Direct regional configurations retain logical overview/detail styles
+    // without an obsolete materialized mid-buildings source. Recognize the
+    // exact three configured catalogue bindings; preserve compatibility for
+    // already-active historical regional configs without generating them.
+    let direct = [
+        ("buildings", "planet_osm_polygon"),
+        ("overview-major-roads", "planet_osm_line"),
+        ("overview-places", "planet_osm_point"),
+    ].into_iter().all(|(id, table)| {
+        base.ids.get(id)
+            .and_then(|index| base.layers.get(*index))
+            .and_then(|layer| layer.catalog_leaf.as_ref())
+            .is_some_and(|binding| {
+                binding.table.table == table
+                    && binding.table.geometry_column == "way"
+                    && matches!(binding.source_id(), "regional" | "classic-osm")
+            })
+    });
+    if base.ids.contains_key("paper-color") && base.ids.contains_key("overview-major-roads")
+        && (direct || base.ids.contains_key("mid-buildings")) {
         return regional_draft(preset, base, title);
     }
     let mut draft = preset.draft()?;

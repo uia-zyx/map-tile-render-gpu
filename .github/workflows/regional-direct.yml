@@ -55,7 +55,7 @@ jobs:
           legacy="$RUNNER_TEMP/legacy-baseline"
           mkdir -p "$legacy"
           git fetch --depth=1 origin 4e193e9874da3a4c9ccb235fca06ed85e7bee128
-          git archive 4e193e9874da3a4c9ccb235fca06ed85e7bee128 examples | tar -x -C "$legacy"
+          git -C .. archive 4e193e9874da3a4c9ccb235fca06ed85e7bee128 examples | tar -x -C "$legacy"
           legacy_project="${COMPOSE_PROJECT_NAME}-legacy"
           (
             cd "$legacy/examples"
