@@ -89,7 +89,8 @@ export function duplicateNode(nodes:ProjectNode[],id:string):{nodes:ProjectNode[
   if(copy.kind==='group')return {...copy,id:nextId,children:copy.children.map(clone)};
   const mask=copy.style.spatial_mask;
   if(mask)copy.style.spatial_mask={...mask,sources:mask.sources.map(s=>({...s,layer_id:ids.get(s.layer_id)??s.layer_id}))};
-  return {...copy,id:nextId};
+  const {style_ref:_,...leaf}=copy;
+  return {...leaf,id:nextId};
  };
  const copy=clone(found.node);copy.title=copy.title +translate(' — копия');
  return {nodes:addNode(nodes,found.parent,copy),id:copy.id};

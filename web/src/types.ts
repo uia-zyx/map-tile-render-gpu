@@ -24,7 +24,7 @@ export type Style={fill:Rgba;expressions?:StyleExpressions|null;feature_fill?:Fe
 export type BlendMode="normal"|"multiply"|"screen"|"overlay"|"soft-light"|"darken"|"lighten";
 export type Layer=ScaleRange&{mvtEligible?:boolean;queryable?:boolean;attributesQueryable?:boolean;id:string;title:string;kind:string;visible:boolean;opacity:number;serverOpacity?:number;blend_mode?:BlendMode;serverBlendMode?:BlendMode;min_zoom:number;max_zoom:number;style:Style|null;override:Style|null;geometry_type?:string;feature_count?:number;source_id?:string;table_id?:string;filter?:unknown;hillshade?:HillshadeSettings};
 export type HomeView={lon:number;lat:number;zoom:number};
-export type Health={status:string;backend?:string;adapter?:string|null;software?:boolean;attribution?:string|null;gpu_available?:boolean;hardware_confirmed?:boolean;view?:HomeView|null;label_fonts?:FontFace[];style_features?:{style_expressions?:boolean;labels?:boolean;dash?:boolean;casing?:boolean;symbol?:boolean;hatch?:boolean;pattern?:boolean;point_asset?:boolean;point_outline?:boolean;feature_fill?:boolean;spatial_mask?:boolean;civil_symbols?:boolean;shared_overlap?:boolean;composite_batch?:boolean;composite_preview?:boolean;layer_blend?:boolean;vector_mvt?:boolean;max_composite_layers?:number;road_network?:boolean;line_options?:boolean;max_shared_layers?:number}};
+export type Health={status:string;backend?:string;adapter?:string|null;software?:boolean;attribution?:string|null;gpu_available?:boolean;hardware_confirmed?:boolean;view?:HomeView|null;label_fonts?:FontFace[];style_features?:{style_expressions?:boolean;linked_styles?:boolean;project_palettes?:boolean;labels?:boolean;dash?:boolean;casing?:boolean;symbol?:boolean;hatch?:boolean;pattern?:boolean;point_asset?:boolean;point_outline?:boolean;feature_fill?:boolean;spatial_mask?:boolean;civil_symbols?:boolean;shared_overlap?:boolean;composite_batch?:boolean;composite_preview?:boolean;layer_blend?:boolean;vector_mvt?:boolean;max_composite_layers?:number;road_network?:boolean;line_options?:boolean;max_shared_layers?:number}};
 export type Bounds=[number,number,number,number];
 export type TileRange={x_min:number;x_max:number;y_min:number;y_max:number};
 export type Template={name:string;style:Style};
@@ -36,9 +36,11 @@ export type CatalogSource={id:string;title:string;tables:CatalogTable[]};
 export type Catalog={sources:CatalogSource[];trees:{source_id:string;table_id:string;nodes:CatalogNode[]}[]};
 export type ExportCaps={format:'zip';max_tiles:number;max_layers:number;max_bytes:number;max_seconds:number;max_concurrent:number;partial_manifest:boolean;shared_composite?:boolean;max_shared_layers?:number};
 
-export type ProjectNode=ScaleRange&({kind:'group';id:string;title:string;filter?:unknown;children:ProjectNode[]}|{kind:'layer';id:string;title:string;source_id:string;style:Style;filter?:unknown;visible:boolean;opacity:number;blend_mode?:BlendMode;min_zoom:number;max_zoom:number;hillshade?:HillshadeSettings});
+export type ProjectNode=ScaleRange&({kind:'group';id:string;title:string;filter?:unknown;children:ProjectNode[]}|{kind:'layer';id:string;title:string;source_id:string;style:Style;style_ref?:string;filter?:unknown;visible:boolean;opacity:number;blend_mode?:BlendMode;min_zoom:number;max_zoom:number;hillshade?:HillshadeSettings});
 export type ProjectSource={kind:'configured';id:string;layer_id:string}|{kind:'asset';id:string;path:string}|{kind:'catalog';id:string;source_id:string;table_id:string};
-export type ProjectDraft={title:string;view?:HomeView;sources:ProjectSource[];nodes:ProjectNode[]};
+export type ProjectStyleDefinition={id:string;title:string;style:Style};
+export type ProjectPalette={id:string;title:string;colors:Rgba[]};
+export type ProjectDraft={title:string;view?:HomeView;sources:ProjectSource[];nodes:ProjectNode[];style_library?:ProjectStyleDefinition[];palettes?:ProjectPalette[]};
 export type ProjectSummary={id:string;title:string};
 export type ActiveProject={id:string;active:ProjectDraft;applied:boolean};
 

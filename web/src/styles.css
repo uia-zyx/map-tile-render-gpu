@@ -369,3 +369,15 @@
 .legend-rule-color{flex:0 0 22px;height:15px;display:inline-block;border:1px solid #888;border-radius:3px}
 .legend-rule-number{min-width:45px;font-variant-numeric:tabular-nums;font-weight:600;flex-shrink:0}
 @media(max-width:480px){.expression-input,.expression-scalar,.expression-output{grid-template-columns:minmax(0,1fr)}}
+/* Project-owned shared styles and reusable palettes. */
+.linked-style-control{display:flex;flex-direction:column;gap:7px;min-width:0}
+.linked-style-current{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-width:0}
+.linked-style-current strong{overflow-wrap:anywhere;min-width:0}
+.style-library-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.style-library-modal .structure-content{gap:10px;display:flex;flex-direction:column;min-width:0}
+.style-library-block{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;border:1px solid var(--border,#d7dce2);border-radius:8px;padding:12px;min-width:0}
+.library-swatches{display:flex;flex-wrap:wrap;gap:7px;min-width:0}
+.library-swatches i,.library-swatches .palette-swatch{display:block;width:30px;height:26px;min-width:30px;padding:0;border:1px solid #89939d;border-radius:4px}
+.palette-edit-row{display:grid;grid-template-columns:minmax(0,80px) minmax(0,1fr) auto;align-items:center;gap:8px}
+.palette-edit-row input{min-width:0;max-width:100%}
+@media(max-width:450px){.style-library-modal .field-action{flex-wrap:wrap}.style-library-modal .field-action .field{flex:1 1 100%}}
