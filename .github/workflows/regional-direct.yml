@@ -43,7 +43,7 @@ jobs:
           echo "::add-mask::$MAP_READER_PASSWORD"
           export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18084 IMPORT_MODE=replace
           classic="classic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker logs "$classic" --tail 80 2>/dev/null || true; docker rm -f "$classic" 2>/dev/null || true; docker compose logs --tail=80 db importer renderer || true; docker compose --profile "*" down -v || true' EXIT
+          trap 'docker logs --tail 80 "$classic" || true; docker rm -f "$classic" 2>/dev/null || true; docker compose logs --tail=80 db importer renderer || true; docker compose --profile "*" down -v || true' EXIT
           python3 -m unittest -v test_direct_styles
           docker compose build importer renderer
           docker compose up -d db
@@ -120,7 +120,16 @@ jobs:
             -v "$dir:/app/classic:ro" -e MAP_CONFIG=/app/classic/classic.json -e MAP_RENDERER=cpu \
             -e "MAP_DB_DSN=host=db port=5432 dbname=regional user=region_reader password=$MAP_READER_PASSWORD sslmode=disable" \
             map-tile-render-gpu:local
-          for i in {1..120}; do curl -fsS localhost:18085/healthz >/dev/null && break; sleep 2; done
+          for i in {1..120}; do
+            curl -fsS localhost:18085/healthz >/dev/null && break
+            if [[ "$(docker inspect --format '{{.State.Running}}' "$classic")" != "true" ]]; then
+              docker inspect --format '{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$classic"
+              docker logs --tail 80 "$classic"
+              exit 1
+            fi
+            sleep 2
+          done
+          curl -fsS localhost:18085/healthz >/dev/null
           /usr/bin/python3 direct_render_smoke.py http://localhost:18085 classic "$RUNNER_TEMP/direct-result"
       - uses: actions/upload-artifact@v4
         if: always()

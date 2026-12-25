@@ -21,9 +21,9 @@ def main():
     view=None
     if args.view:
         lon,lat,zoom=args.view
-        if not (all(math.isfinite(x) for x in args.view) and -180<=lon<=180 and -85.05112878<=lat<=85.05112878 and 0<=zoom<=22):
-            parser.error("--view must be valid lon lat zoom (0..22)")
-        view={"lon":lon,"lat":lat,"zoom":zoom}
+        if not (all(math.isfinite(x) for x in args.view) and -180<=lon<=180 and -85.05112878<=lat<=85.05112878 and 0<=zoom<=22 and zoom.is_integer()):
+            parser.error("--view must be valid lon lat and integer zoom (0..22)")
+        view={"lon":lon,"lat":lat,"zoom":int(zoom)}
     try:
         config=classic_styles(json.loads((ROOT/"examples/config.json").read_text()),args.schema,view)
         background=args.output.with_name(args.output.stem+"-background.geojson")

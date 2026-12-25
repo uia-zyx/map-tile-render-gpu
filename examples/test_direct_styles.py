@@ -31,9 +31,14 @@ class DirectStyleTest(unittest.TestCase):
         root=Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)/"custom.json"
-            command=[sys.executable,str(root/"tools/classic_osm_style.py"),"--output",str(path)]
+            command=[sys.executable,str(root/"tools/classic_osm_style.py"),"--output",str(path),"--view","37.62","54.19","12"]
             subprocess.run(command,check=True)
             data=json.loads(path.read_text())
+            self.assertIsInstance(data["view"]["zoom"],int)
+            self.assertEqual(data["view"]["zoom"],12)
+            fractional=Path(temp)/"fractional.json"
+            self.assertNotEqual(subprocess.run([sys.executable,str(root/"tools/classic_osm_style.py"),"--output",str(fractional),"--view","37.62","54.19","12.5"],capture_output=True).returncode,0)
+            self.assertFalse(fractional.exists())
             paper=[layer for layer in data["layers"] if layer["id"] in ("paper-color","paper-background")]
             self.assertEqual(len(paper),2)
             self.assertEqual(paper[0]["path"],paper[1]["path"])
