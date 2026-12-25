@@ -31,8 +31,11 @@ try{
  if(output)await mkdir(output,{recursive:true});
  for(const lang of ['ru','en']){
   const ru=lang==='ru',url=base.replace(/\/$/,'')+'/studio?guide=export&lang='+lang;
+  const lng=await send('Page.addScriptToEvaluateOnNewDocument',{source:'try{localStorage.setItem("map-tile-gpu.language",'+JSON.stringify(lang)+')}catch{}'});
   await send('Page.navigate',{url});
-  await until('document.querySelector(".studio-guide[open]")','export guide '+lang);
+  await until('location.href==='+JSON.stringify(url)+' && document.readyState==="complete"','navigation '+lang);
+  await until('!!document.querySelector(".studio-guide[open]")','export guide '+lang);
+  await send('Page.removeScriptToEvaluateOnNewDocument',{identifier:lng.identifier});
   await clickText('.studio-guide-lesson button',ru?'Открыть экспорт':'Open export');
   await until('!!document.querySelector("#sheetPlan")','real sheet capability');
   await click('#viewRegion');
@@ -59,4 +62,4 @@ try{
   console.log('PASS actual served Studio PDF download',lang,bytes.length);
  }
  assert.deepEqual(errors,[]);
-}finally{socket?.close();child.kill();await sleep(250);await rm(profile,{recursive:true,force:true,maxRetries:3});}
+}catch(error){if(output && socket?.readyState===WebSocket.OPEN){console.error('Browser check error:',error.message);}throw error;}finally{socket?.close();child.kill();await sleep(250);await rm(profile,{recursive:true,force:true,maxRetries:3});}
