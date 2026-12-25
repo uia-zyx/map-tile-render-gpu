@@ -4,7 +4,6 @@
 !import.py
 !regional_data.py
 !flex.lua
-!render.sql
 !empty-query.sql
 !config.json
 !paper-background.geojson

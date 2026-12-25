@@ -10,50 +10,26 @@
     "sources": [
       {
         "id": "regional",
-        "title": "Региональные данные OSM",
+        "title": "Региональные картографические данные",
         "dsn_env": "MAP_REGION_DSN",
         "tables": [
           {
             "id": "areas",
             "schema": "map_region",
-            "table": "areas",
-            "geometry_column": "geom"
+            "table": "planet_osm_polygon",
+            "geometry_column": "way"
           },
           {
             "id": "lines",
             "schema": "map_region",
-            "table": "lines",
-            "geometry_column": "geom"
+            "table": "planet_osm_line",
+            "geometry_column": "way"
           },
           {
             "id": "points",
             "schema": "map_region",
-            "table": "points",
-            "geometry_column": "geom"
-          },
-          {
-            "id": "overview_areas",
-            "schema": "map_region",
-            "table": "overview_areas",
-            "geometry_column": "geom"
-          },
-          {
-            "id": "overview_lines",
-            "schema": "map_region",
-            "table": "overview_lines",
-            "geometry_column": "geom"
-          },
-          {
-            "id": "overview_points",
-            "schema": "map_region",
-            "table": "overview_points",
-            "geometry_column": "geom"
-          },
-          {
-            "id": "mid_buildings",
-            "schema": "map_region",
-            "table": "mid_buildings",
-            "geometry_column": "geom"
+            "table": "planet_osm_point",
+            "geometry_column": "way"
           }
         ]
       }
@@ -241,161 +217,167 @@
                 }
               }
             ]
-          }
-        ]
-      },
-      {
-        "source_id": "regional",
-        "table_id": "overview_areas",
-        "nodes": [
+          },
           {
             "kind": "group",
-            "id": "overview-land-cover",
-            "title": "Землепользование и здания",
+            "id": "direct-overview-areas",
+            "title": "Обзорные объекты",
+            "filter": {
+              "op": "eq",
+              "column": "overview",
+              "value": "yes"
+            },
             "children": [
               {
-                "kind": "layer",
-                "layer_id": "overview-landuse",
-                "filter": {
-                  "op": "eq",
-                  "column": "kind",
-                  "value": "landuse"
-                }
-              },
-              {
-                "kind": "layer",
-                "layer_id": "overview-green",
-                "filter": {
-                  "op": "and",
-                  "children": [
-                    {
+                "kind": "group",
+                "id": "overview-land-cover",
+                "title": "Землепользование и здания",
+                "children": [
+                  {
+                    "kind": "layer",
+                    "layer_id": "overview-landuse",
+                    "filter": {
                       "op": "eq",
                       "column": "kind",
-                      "value": "green"
-                    },
-                    {
+                      "value": "landuse"
+                    }
+                  },
+                  {
+                    "kind": "layer",
+                    "layer_id": "overview-green",
+                    "filter": {
+                      "op": "and",
+                      "children": [
+                        {
+                          "op": "eq",
+                          "column": "kind",
+                          "value": "green"
+                        },
+                        {
+                          "op": "and",
+                          "children": [
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "forest"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "wood"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "scrub"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "heath"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "layer",
+                    "layer_id": "overview-forest",
+                    "filter": {
+                      "op": "and",
+                      "children": [
+                        {
+                          "op": "eq",
+                          "column": "kind",
+                          "value": "green"
+                        },
+                        {
+                          "op": "or",
+                          "children": [
+                            {
+                              "op": "eq",
+                              "column": "category",
+                              "value": "forest"
+                            },
+                            {
+                              "op": "eq",
+                              "column": "category",
+                              "value": "wood"
+                            },
+                            {
+                              "op": "eq",
+                              "column": "category",
+                              "value": "scrub"
+                            },
+                            {
+                              "op": "eq",
+                              "column": "category",
+                              "value": "heath"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "layer",
+                    "layer_id": "overview-water",
+                    "filter": {
+                      "op": "eq",
+                      "column": "kind",
+                      "value": "water"
+                    }
+                  },
+                  {
+                    "kind": "layer",
+                    "layer_id": "overview-natural-areas",
+                    "filter": {
+                      "op": "eq",
+                      "column": "kind",
+                      "value": "natural"
+                    }
+                  },
+                  {
+                    "kind": "layer",
+                    "layer_id": "overview-other-areas",
+                    "filter": {
                       "op": "and",
                       "children": [
                         {
                           "op": "ne",
-                          "column": "category",
-                          "value": "forest"
+                          "column": "kind",
+                          "value": "landuse"
                         },
                         {
                           "op": "ne",
-                          "column": "category",
-                          "value": "wood"
+                          "column": "kind",
+                          "value": "green"
                         },
                         {
                           "op": "ne",
-                          "column": "category",
-                          "value": "scrub"
+                          "column": "kind",
+                          "value": "water"
                         },
                         {
                           "op": "ne",
-                          "column": "category",
-                          "value": "heath"
+                          "column": "kind",
+                          "value": "building"
+                        },
+                        {
+                          "op": "ne",
+                          "column": "kind",
+                          "value": "natural"
+                        },
+                        {
+                          "op": "ne",
+                          "column": "kind",
+                          "value": "boundary"
                         }
                       ]
                     }
-                  ]
-                }
-              },
-              {
-                "kind": "layer",
-                "layer_id": "overview-forest",
-                "filter": {
-                  "op": "and",
-                  "children": [
-                    {
-                      "op": "eq",
-                      "column": "kind",
-                      "value": "green"
-                    },
-                    {
-                      "op": "or",
-                      "children": [
-                        {
-                          "op": "eq",
-                          "column": "category",
-                          "value": "forest"
-                        },
-                        {
-                          "op": "eq",
-                          "column": "category",
-                          "value": "wood"
-                        },
-                        {
-                          "op": "eq",
-                          "column": "category",
-                          "value": "scrub"
-                        },
-                        {
-                          "op": "eq",
-                          "column": "category",
-                          "value": "heath"
-                        }
-                      ]
-                    }
-                  ]
-                }
-              },
-              {
-                "kind": "layer",
-                "layer_id": "overview-water",
-                "filter": {
-                  "op": "eq",
-                  "column": "kind",
-                  "value": "water"
-                }
-              },
-              {
-                "kind": "layer",
-                "layer_id": "overview-natural-areas",
-                "filter": {
-                  "op": "eq",
-                  "column": "kind",
-                  "value": "natural"
-                }
-              },
-              {
-                "kind": "layer",
-                "layer_id": "overview-other-areas",
-                "filter": {
-                  "op": "and",
-                  "children": [
-                    {
-                      "op": "ne",
-                      "column": "kind",
-                      "value": "landuse"
-                    },
-                    {
-                      "op": "ne",
-                      "column": "kind",
-                      "value": "green"
-                    },
-                    {
-                      "op": "ne",
-                      "column": "kind",
-                      "value": "water"
-                    },
-                    {
-                      "op": "ne",
-                      "column": "kind",
-                      "value": "building"
-                    },
-                    {
-                      "op": "ne",
-                      "column": "kind",
-                      "value": "natural"
-                    },
-                    {
-                      "op": "ne",
-                      "column": "kind",
-                      "value": "boundary"
-                    }
-                  ]
-                }
+                  }
+                ]
               }
             ]
           }
@@ -776,292 +758,298 @@
               "column": "kind",
               "value": "coastline"
             }
-          }
-        ]
-      },
-      {
-        "source_id": "regional",
-        "table_id": "overview_lines",
-        "nodes": [
+          },
           {
             "kind": "group",
-            "id": "overview-transport",
-            "title": "Дороги",
+            "id": "direct-overview-lines",
+            "title": "Обзорные объекты",
+            "filter": {
+              "op": "eq",
+              "column": "overview",
+              "value": "yes"
+            },
             "children": [
               {
-                "kind": "layer",
-                "layer_id": "overview-secondary-roads",
+                "kind": "group",
+                "id": "overview-transport",
+                "title": "Дороги",
+                "children": [
+                  {
+                    "kind": "layer",
+                    "layer_id": "overview-secondary-roads",
+                    "filter": {
+                      "op": "or",
+                      "children": [
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "secondary"
+                        },
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "tertiary"
+                        },
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "secondary_link"
+                        },
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "tertiary_link"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "layer",
+                    "layer_id": "overview-major-roads",
+                    "filter": {
+                      "op": "or",
+                      "children": [
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "motorway"
+                        },
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "trunk"
+                        },
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "primary"
+                        },
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "motorway_link"
+                        },
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "trunk_link"
+                        },
+                        {
+                          "op": "eq",
+                          "column": "category",
+                          "value": "primary_link"
+                        }
+                      ]
+                    }
+                  }
+                ],
                 "filter": {
-                  "op": "or",
+                  "op": "eq",
+                  "column": "kind",
+                  "value": "road"
+                }
+              },
+              {
+                "kind": "layer",
+                "layer_id": "overview-railways",
+                "filter": {
+                  "op": "eq",
+                  "column": "kind",
+                  "value": "rail"
+                }
+              },
+              {
+                "kind": "layer",
+                "layer_id": "overview-streams",
+                "filter": {
+                  "op": "eq",
+                  "column": "kind",
+                  "value": "waterway"
+                }
+              },
+              {
+                "kind": "layer",
+                "layer_id": "overview-misc-lines",
+                "filter": {
+                  "op": "and",
                   "children": [
                     {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "secondary"
+                      "op": "ne",
+                      "column": "kind",
+                      "value": "rail"
                     },
                     {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "tertiary"
+                      "op": "ne",
+                      "column": "kind",
+                      "value": "waterway"
                     },
                     {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "secondary_link"
+                      "op": "ne",
+                      "column": "kind",
+                      "value": "barrier"
                     },
                     {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "tertiary_link"
+                      "op": "ne",
+                      "column": "kind",
+                      "value": "coastline"
+                    },
+                    {
+                      "op": "or",
+                      "children": [
+                        {
+                          "op": "ne",
+                          "column": "kind",
+                          "value": "road"
+                        },
+                        {
+                          "op": "and",
+                          "children": [
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "residential"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "service"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "unclassified"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "living_street"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "raceway"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "construction"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "footway"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "steps"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "pedestrian"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "path"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "cycleway"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "track"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "corridor"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "secondary"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "tertiary"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "secondary_link"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "tertiary_link"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "motorway"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "trunk"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "primary"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "motorway_link"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "trunk_link"
+                            },
+                            {
+                              "op": "ne",
+                              "column": "category",
+                              "value": "primary_link"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "op": "ne",
+                      "column": "kind",
+                      "value": "boundary"
                     }
                   ]
                 }
               },
               {
                 "kind": "layer",
-                "layer_id": "overview-major-roads",
+                "layer_id": "overview-admin-boundaries",
                 "filter": {
-                  "op": "or",
-                  "children": [
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "motorway"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "trunk"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "primary"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "motorway_link"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "trunk_link"
-                    },
-                    {
-                      "op": "eq",
-                      "column": "category",
-                      "value": "primary_link"
-                    }
-                  ]
-                }
-              }
-            ],
-            "filter": {
-              "op": "eq",
-              "column": "kind",
-              "value": "road"
-            }
-          },
-          {
-            "kind": "layer",
-            "layer_id": "overview-railways",
-            "filter": {
-              "op": "eq",
-              "column": "kind",
-              "value": "rail"
-            }
-          },
-          {
-            "kind": "layer",
-            "layer_id": "overview-streams",
-            "filter": {
-              "op": "eq",
-              "column": "kind",
-              "value": "waterway"
-            }
-          },
-          {
-            "kind": "layer",
-            "layer_id": "overview-misc-lines",
-            "filter": {
-              "op": "and",
-              "children": [
-                {
-                  "op": "ne",
-                  "column": "kind",
-                  "value": "rail"
-                },
-                {
-                  "op": "ne",
-                  "column": "kind",
-                  "value": "waterway"
-                },
-                {
-                  "op": "ne",
-                  "column": "kind",
-                  "value": "barrier"
-                },
-                {
-                  "op": "ne",
-                  "column": "kind",
-                  "value": "coastline"
-                },
-                {
-                  "op": "or",
-                  "children": [
-                    {
-                      "op": "ne",
-                      "column": "kind",
-                      "value": "road"
-                    },
-                    {
-                      "op": "and",
-                      "children": [
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "residential"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "service"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "unclassified"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "living_street"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "raceway"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "construction"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "footway"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "steps"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "pedestrian"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "path"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "cycleway"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "track"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "corridor"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "secondary"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "tertiary"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "secondary_link"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "tertiary_link"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "motorway"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "trunk"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "primary"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "motorway_link"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "trunk_link"
-                        },
-                        {
-                          "op": "ne",
-                          "column": "category",
-                          "value": "primary_link"
-                        }
-                      ]
-                    }
-                  ]
-                },
-                {
-                  "op": "ne",
+                  "op": "eq",
                   "column": "kind",
                   "value": "boundary"
                 }
-              ]
-            }
-          },
-          {
-            "kind": "layer",
-            "layer_id": "overview-admin-boundaries",
-            "filter": {
-              "op": "eq",
-              "column": "kind",
-              "value": "boundary"
-            }
-          },
-          {
-            "kind": "layer",
-            "layer_id": "overview-coastline",
-            "filter": {
-              "op": "eq",
-              "column": "kind",
-              "value": "coastline"
-            }
+              },
+              {
+                "kind": "layer",
+                "layer_id": "overview-coastline",
+                "filter": {
+                  "op": "eq",
+                  "column": "kind",
+                  "value": "coastline"
+                }
+              }
+            ]
           }
         ]
       },
@@ -1933,36 +1921,27 @@
                 }
               ]
             }
-          }
-        ]
-      },
-      {
-        "source_id": "regional",
-        "table_id": "overview_points",
-        "nodes": [
+          },
           {
-            "kind": "layer",
-            "layer_id": "overview-places",
+            "kind": "group",
+            "id": "direct-overview-points",
+            "title": "Обзорные объекты",
             "filter": {
               "op": "eq",
-              "column": "kind",
-              "value": "place"
-            }
-          }
-        ]
-      },
-      {
-        "source_id": "regional",
-        "table_id": "mid_buildings",
-        "nodes": [
-          {
-            "kind": "layer",
-            "layer_id": "mid-buildings",
-            "filter": {
-              "op": "eq",
-              "column": "kind",
-              "value": "building"
-            }
+              "column": "overview",
+              "value": "yes"
+            },
+            "children": [
+              {
+                "kind": "layer",
+                "layer_id": "overview-places",
+                "filter": {
+                  "op": "eq",
+                  "column": "kind",
+                  "value": "place"
+                }
+              }
+            ]
           }
         ]
       }
@@ -3459,78 +3438,8 @@
       }
     },
     {
-      "id": "mid-buildings",
-      "title": "Здания и кварталы · средний масштаб",
-      "kind": "postgis",
-      "style": {
-        "fill": [
-          0,
-          0,
-          0,
-          1
-        ],
-        "stroke": [
-          0,
-          0,
-          0,
-          1
-        ],
-        "width": 0.45,
-        "point": [
-          0.38,
-          0.22,
-          0.14,
-          1
-        ],
-        "radius": 3,
-        "generalize": true,
-        "feature_fill": {
-          "field": "tags.map:quarter_class",
-          "categories": {
-            "noncombustible": [
-              0,
-              0,
-              0,
-              1
-            ],
-            "urban_type": [
-              0,
-              0,
-              0,
-              1
-            ],
-            "rural": [
-              0,
-              0,
-              0,
-              1
-            ],
-            "unknown": [
-              0,
-              0,
-              0,
-              1
-            ]
-          }
-        },
-        "generalization": {
-          "max_zoom": 15,
-          "line_tolerance_px": 0,
-          "min_polygon_bbox_px2": 0,
-          "min_line_extent_px": 0,
-          "point_cell_px": 0,
-          "polygon_tolerance_px": 0,
-          "aggregate_buildings": false
-        }
-      },
-      "min_zoom": 12,
-      "visible": true,
-      "opacity": 1,
-      "max_zoom": 14
-    },
-    {
       "id": "buildings",
-      "title": "Здания · OSM",
+      "title": "Здания",
       "kind": "postgis",
       "style": {
         "fill": [

@@ -1,0 +1,47 @@
+import json
+from pathlib import Path
+import unittest
+from direct_styles import classic_styles,TABLES
+
+class DirectStyleTest(unittest.TestCase):
+    def setUp(self):
+        self.base=json.loads((Path(__file__).parent/"config.json").read_text())
+
+    def test_exact_three_tables_and_no_missing_leaves(self):
+        for config in (self.base,classic_styles(self.base,"osm_data")):
+            source=config["catalog"]["sources"][0]
+            self.assertEqual({t["table"] for t in source["tables"]},set(TABLES.values()))
+            self.assertTrue(all(t["geometry_column"]=="way" for t in source["tables"]))
+            leaves=[]
+            def walk(nodes):
+                for n in nodes:
+                    if n["kind"]=="group":walk(n["children"])
+                    else:leaves.append(n["layer_id"])
+            for t in config["catalog"]["trees"]:walk(t["nodes"])
+            expected={l["id"] for l in config["layers"] if l["kind"]=="postgis"}
+            self.assertEqual(set(leaves),expected)
+            self.assertEqual(len(leaves),len(expected))
+            self.assertNotIn("mid-buildings",expected)
+            self.assertIn("buildings",expected)
+            self.assertIn("overview-major-roads",expected)
+        self.assertNotIn("mid-buildings",{l["id"] for l in self.base["layers"]})
+
+    def test_classic_schema_only_safe_identifiers(self):
+        for value in ("x;DROP TABLE a","pg_catalog","pg_test","information_schema","a.b"):
+            with self.assertRaises(ValueError):classic_styles(self.base,value)
+
+    def test_classic_filter_columns_are_standard_scalar_fields(self):
+        config=classic_styles(self.base)
+        filters=[]
+        def walk(v):
+            if isinstance(v,dict):
+                if "column" in v:filters.append(v["column"])
+                for x in v.values():walk(x)
+            elif isinstance(v,list):
+                for x in v:walk(x)
+        walk(config["catalog"]["trees"])
+        self.assertLessEqual(set(filters),{"way_area","natural","landuse","leisure","waterway","building","highway","railway","boundary","admin_level","place","amenity","tourism","man_made"})
+        self.assertNotIn("kind",filters)
+        self.assertNotIn("category",filters)
+
+if __name__=="__main__":unittest.main()

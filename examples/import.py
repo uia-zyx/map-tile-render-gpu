@@ -36,7 +36,7 @@ def settings_from_env():
         raise ValueError("Manual DEM requires DEM_FILE and explicit attribution")
     p=Path("/manual-dem")/manual if dm=="manual" else None
     if p:regular(p,DEM_TOTAL_MAX_BYTES)
-    return mode,p,{"dem_mode":dm,"copernicus_license":e.get("DEM_ACCEPT_COPERNICUS_LICENSE","0")=="1",
+    return mode,p,{"render_mode":"direct","dem_mode":dm,"copernicus_license":e.get("DEM_ACCEPT_COPERNICUS_LICENSE","0")=="1",
        "max_tiles":bounded_int(e.get("DEM_MAX_TILES","16"),"DEM_MAX_TILES",1,64),
        "resolution_m":bounded_int(e.get("DEM_RESOLUTION_M","30"),"DEM_RESOLUTION_M",30,1000),
        "contour_interval_m":bounded_int(e.get("DEM_CONTOUR_INTERVAL_M","20"),"DEM_CONTOUR_INTERVAL_M",5,1000),
@@ -181,6 +181,11 @@ def ensure_reader(cur,password):
 
 def main():
     mode,manual,settings=settings_from_env()
+    phase_start=time.monotonic();timings={}
+    def phase(name):
+        nonlocal phase_start
+        now=time.monotonic();timings[name]=round(now-phase_start,3);phase_start=now
+        print("Import stage "+name+": "+str(timings[name])+"s",flush=True)
     password=os.environ["MAP_READER_PASSWORD"]
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,128}",password):raise ValueError("Use a random 20-128 character reader password (letters, digits, _ or -)")
     cache=bounded_int(os.environ.get("OSM_CACHE_MB","1024"),"OSM_CACHE_MB",0,65536)
@@ -203,6 +208,7 @@ def main():
     if (max_pbf>PBF_MAX_BYTES or node_mode=="flat") and pg_available is None:
         raise ValueError("Large/flat-node import requires launcher PostgreSQL free-space preflight; run tools/start_renderer.py --example")
     source=inspect_pbf(SOURCE,os.environ.get("OSM_SHA256",""),max_pbf,deadline,inspect_seconds)
+    phase("inspect_source")
     requested_bbox=os.environ.get("REGION_BBOX","").strip()
     override=None
     if requested_bbox:
@@ -221,6 +227,7 @@ def main():
             cur.execute("SELECT pg_try_advisory_lock(726592031)")
             if not cur.fetchone()[0]:raise RuntimeError("Another importer is active")
             old=read_state(cur)
+            print("New generations use the direct three-table vector mode",flush=True)
             conn.commit()
             if old:
                 old_path=generation_path(old["generation"])
@@ -232,9 +239,11 @@ def main():
                 same_extent=known and known_entry["region_bbox"]==source["region_bbox"]
                 if override is not None and known and old.get("bbox")==override:same_extent=True
                 old_selected_store="flat" if node_mode=="flat" or (node_mode=="auto" and old["snapshot"]["pbf_bytes"]>=FLAT_AUTO_THRESHOLD) else "postgres"
-                if same_extent and settings==old["settings"] and (mode=="append" or len(old["inputs"])==1) and (override is None or old.get("bbox")==override) and (override is not None or old.get("bbox_basis")!="explicit REGION_BBOX") and old.get("resources",{}).get("node_store","postgres")==old_selected_store:
+                if same_extent and all(settings.get(k)==old["settings"].get(k) for k in settings if k!="render_mode") and (mode=="append" or old.get("render_mode")=="direct") and (mode=="append" or len(old["inputs"])==1) and (override is None or old.get("bbox")==override) and (override is not None or old.get("bbox_basis")!="explicit REGION_BBOX") and old.get("resources",{}).get("node_store","postgres")==old_selected_store:
                     publish_pointer(old["generation"])
-                    print("SKIP: verified input already present; no rebuild",flush=True);return
+                    print("SKIP: verified input already present; no rebuild",flush=True)
+                    if old.get("render_mode")!="direct":print("Existing generation retained. Use IMPORT_MODE=replace to explicitly rebuild with three direct tables.",flush=True)
+                    return
             folder.mkdir(mode=0o755)
             active_committed=False;created=False
             try:
@@ -290,6 +299,7 @@ def main():
                 print("Import resource plan:",json.dumps({"pbf_limit_bytes":max_pbf,"pbf_bytes":snapshot["pbf_bytes"],"node_store":node_store,
                       "flat_nodes_estimate_bytes":flat_estimate,"pg_required_estimate_bytes":pg_required,"pg_measured_free_bytes":pg_available,
                       "job_timeout_secs":job_seconds}),flush=True)
+                phase("stage_snapshot")
                 terrain=prepare_dem(bbox,folder/"raster",effective_settings,manual,deadline=deadline)
                 require_store_space(ROOT,flat_estimate,reserve)
                 if dem_fallback:terrain.update(requested_mode=settings["dem_mode"],reason=dem_fallback)
@@ -297,10 +307,11 @@ def main():
                 for vector in (folder/"raster").glob("*.geojson"):
                     vector.rename(folder/"vector"/vector.name)
                 configure_generation(g,folder,bbox,terrain)
+                phase("prepare_terrain_and_config")
                 payload={"source_id":"regional","sha256":snapshot["sha256"],"pbf_bytes":snapshot["pbf_bytes"],
                          "replication_timestamp":snapshot["replication_timestamp"],"timestamp_basis":"PBF replication header",
                          "actual_node_bbox":snapshot["actual_node_bbox"],"selected_render_bbox":bbox,
-                         "import_method":"osm2pgsql 2.1.1 Flex / PostGIS"}
+                         "import_method":"osm2pgsql 2.1.1 Flex / PostGIS (direct three tables)"}
                 write_json(folder/"source.json",payload)
                 (folder/"source.sha256").write_text(snapshot["sha256"]+"\n")
                 # Schema names are generated internally. Preserve all old
@@ -319,23 +330,30 @@ def main():
                     # Static full-snapshot rebuilds do not depend on replication
                     # middle tables; --drop retires only this staging location file.
                     command+=["--flat-nodes="+str(flat_file),"--drop"]
+                if node_store!="flat":command+=["--drop"]
+                print("Starting osm2pgsql (direct three tables)",flush=True)
                 subprocess.run(command+[str(staged)],check=True,timeout=remaining(deadline))
                 if node_store=="flat" and flat_file.exists():
                     raise RuntimeError("osm2pgsql did not retire temporary flat-node file as expected")
+                phase("osm2pgsql")
                 cur.execute("SELECT set_config('statement_timeout',%s,true)",(str(max(1,int(remaining(deadline)*1000))),))
-                cur.execute(replaced((HERE/"render.sql").read_text(),g))
+                print("Direct mode: no geometry copies or global derivation SQL",flush=True)
+                phase("render_preparation")
                 remaining(deadline)
                 ensure_reader(cur,password)
                 cur.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO region_reader; GRANT SELECT ON ALL TABLES IN SCHEMA {} TO region_reader").format(sql.Identifier(schemas(g)[3]),sql.Identifier(schemas(g)[3])))
-                cur.execute(sql.SQL("SELECT (SELECT count(*) FROM {}.points)+(SELECT count(*) FROM {}.lines)+(SELECT count(*) FROM {}.areas)").format(*([sql.Identifier(schemas(g)[3])]*3)))
+                tables=("planet_osm_point","planet_osm_line","planet_osm_polygon")
+                probes=[sql.SQL("EXISTS (SELECT 1 FROM {}.{} LIMIT 1)").format(sql.Identifier(schemas(g)[3]),sql.Identifier(t)) for t in tables]
+                cur.execute(sql.SQL("SELECT {}").format(sql.SQL(" OR ").join(probes)))
                 if not cur.fetchone()[0]:raise RuntimeError("No renderable geometry after import")
-                state={"generation":g,"inputs":inputs,"snapshot":snapshot,"bbox":bbox,"selected_input_union_bbox":source_union,"resources":{"pbf_limit_bytes":max_pbf,"node_store":node_store,"flat_nodes_estimate_bytes":flat_estimate,"pg_required_estimate_bytes":pg_required,"pg_measured_free_bytes":pg_available,"job_timeout_secs":job_seconds},"bbox_basis":"explicit REGION_BBOX" if override is not None else "union of input selected extents","settings":settings,"terrain":terrain,"merge":merge_stats,"inventory":inventory(cur,g)}
+                phase("reader_and_validation")
+                state={"render_mode":"direct","stage_seconds":timings,"generation":g,"inputs":inputs,"snapshot":snapshot,"bbox":bbox,"selected_input_union_bbox":source_union,"resources":{"pbf_limit_bytes":max_pbf,"node_store":node_store,"flat_nodes_estimate_bytes":flat_estimate,"pg_required_estimate_bytes":pg_required,"pg_measured_free_bytes":pg_available,"job_timeout_secs":job_seconds},"bbox_basis":"explicit REGION_BBOX" if override is not None else "union of input selected extents","settings":settings,"terrain":terrain,"merge":merge_stats,"inventory":inventory(cur,g)}
                 write_json(folder/"manifest.json",state);flex.unlink()
                 cur.execute("INSERT INTO region_control.active VALUES (true,%s,%s) ON CONFLICT(singleton) DO UPDATE SET magic=EXCLUDED.magic,manifest=EXCLUDED.manifest",(MAGIC,Json(state)))
                 cur.execute("DELETE FROM region_control.staged WHERE generation=%s",(g,))
                 conn.commit();active_committed=True
                 publish_pointer(g)
-                print("Ready generation",g,"bounds",bbox,"terrain",terrain.get("coverage_fraction"),flush=True)
+                print("Ready generation",g,"mode","direct","bounds",bbox,"terrain",terrain.get("coverage_fraction"),"stage_seconds",json.dumps(timings),flush=True)
                 # Retire only old managed data. A stale renderer should be
                 # stopped before importing; launcher does so.
                 if old:cleanup_generation(conn,old["generation"],old["inventory"])

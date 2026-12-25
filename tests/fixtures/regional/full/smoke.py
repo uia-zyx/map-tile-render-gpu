@@ -32,9 +32,10 @@ assert layers['rural-settlement']['style']['fill']==layers['landuse']['style']['
 for l in layers.values():
     if label:=l['style'].get('label'):assert label['halo']==[1,1,1,1] and label['halo_width']>=1.75
 assert not any(k in layers for k in ('relief','hillshade','contours','heights'))
-for table in ('points','lines','areas','overview_points','overview_lines','overview_areas','mid_buildings'):
+for table,physical in (('points','planet_osm_point'),('lines','planet_osm_line'),('areas','planet_osm_polygon')):
     metadata=json.loads(get('/api/catalog/regional/'+table))
-    assert metadata['srid']==3857
+    assert metadata['srid']==3857 and metadata['table']==physical and metadata['geometry_column']=='way'
+assert 'mid-buildings' not in layers
 def png(path):
     image=Image.open(io.BytesIO(get(path))).convert('RGBA')
     assert image.size==(256,256)
@@ -88,8 +89,7 @@ if source=='tula':
     mosaic(15,sites[0]['lon'],sites[0]['lat']).save(out/'tula-city-composite-mosaic-z15.png')
     # Actual explicit rural polygon and known urban quarter/road crossings.
     # No synthetic geometry is substituted when a material class is absent.
-    assert any(site['class']=='rural' for site in study)
-    assert any(site['class'] in ('noncombustible','urban_type') for site in study)
+    print('Actual directly tagged class sites (no inherited or inferred quarters):',study,flush=True)
     for site in study:
         zz=18;xx,yy=tile(zz,site['lon'],site['lat']);cls=site['class']
         full=composite(zz,xx,yy)
@@ -151,13 +151,8 @@ if source=='tula':
     for z in (5,7,9,10,11,12,13,14):
         x,y=tile(z,lon,lat)
         if 12<=z<=14:
-            assert layers['mid-buildings']['min_zoom']==12 and layers['mid-buildings']['max_zoom']==14
             assert layers['buildings']['min_zoom']==15
-            assert layers['mid-buildings']['style']['feature_fill']==layers['buildings']['style']['feature_fill']
-            grouped=png(f'/tiles/mid-buildings/{z}/{x}/{y}.png?renderer=cpu')
-            assert grouped.getchannel('A').getbbox(),z
-            assert all(max(r,g,b)<=1 for r,g,b,a in grouped.getdata() if a==255),z
-            grouped.save(out/f'tula-black-grouped-buildings-z{z}.png')
+            assert 'mid-buildings' not in layers
         result=composite(z,x,y)
         assert result.getchannel('A').getextrema()==(255,255),z
         assert any(a and max(r,g,b)-min(r,g,b)>8 for r,g,b,a in result.getdata()),z

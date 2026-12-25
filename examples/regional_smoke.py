@@ -12,8 +12,10 @@ assert 'Copernicus' in health['attribution']
 layers={entry['id']:entry for entry in json.loads(get('/layers'))}
 assert {'relief','hillshade','hillshade-light','contours','index-contours','heights','buildings'}<=layers.keys()
 assert layers['buildings']['source_id']=='regional'
-for table in ('areas','lines','points','overview_areas','overview_lines','overview_points','mid_buildings'):
-    assert json.loads(get('/api/catalog/regional/'+table))['srid']==3857
+for table,physical in (('areas','planet_osm_polygon'),('lines','planet_osm_line'),('points','planet_osm_point')):
+    meta=json.loads(get('/api/catalog/regional/'+table))
+    assert meta['srid']==3857 and meta['table']==physical and meta['geometry_column']=='way'
+assert 'mid-buildings' not in layers
 def png(raw):
     im=Image.open(io.BytesIO(raw)).convert('RGBA');assert im.size==(256,256);return im
 z=15;n=2**z

@@ -88,12 +88,8 @@ jobs:
             sed -e "s/map_region/map_region_$generation/g" -e "s/region_raw/region_raw_$generation/g" -e "s/region_middle/region_middle_$generation/g" -e "s/region_meta/region_meta_$generation/g" "$1" | docker compose --env-file .env --env-file .env.local exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d regional "${@:2}"
           }
           managed_sql "$scripts/verify.sql" | tee "$evidence/database-evidence.txt"
-          count=$(docker compose --env-file .env --env-file .env.local exec -T db psql -XAt -U postgres -d regional -c "SELECT count(*) FROM map_region_$generation.areas WHERE kind='building'")
+          count=$(docker compose --env-file .env --env-file .env.local exec -T db psql -XAt -U postgres -d regional -c "SELECT count(*) FROM map_region_$generation.planet_osm_polygon WHERE kind='building'")
           test "$count" -gt 100000
-          managed_sql "$scripts/diagnose-original-overview.sql" | tee "$evidence/original-overview-budget.txt"
-          grep -E '\| t[[:space:]]*$' "$evidence/original-overview-budget.txt"
-          managed_sql "$scripts/diagnose-original-midscale.sql" | tee "$evidence/original-midscale-budget.txt"
-          grep -E 'buildings[[:space:]]*\|.*\| t[[:space:]]*$' "$evidence/original-midscale-budget.txt"
           managed_sql "$scripts/sites.sql" -At > "$evidence/sites.json"
           managed_sql "$scripts/study-sites.sql" -At > "$evidence/study-sites.json"
           python3 -c 'import json,sys; assert len(json.load(open(sys.argv[1])))==2' "$evidence/sites.json"
