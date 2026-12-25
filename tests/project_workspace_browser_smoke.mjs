@@ -270,7 +270,7 @@ try{
  await choose('Язык интерфейса','en');
  await until('document.documentElement.lang==="en" && document.querySelector(".workspace-nav").textContent.includes("Map & styles")','English map workspace');
  assert.ok(await evaluate(noOverflow));
- await nav('Data');await until('document.querySelector(".workspace-heading h1")?.textContent==="Data" && document.querySelector(".data-structure .structure-node")','English data workspace');
+ await nav('Data');await until('document.querySelector(".workspace-heading h1")?.textContent==="Data" && !!document.querySelector(".data-structure .structure-node")','English data workspace');
  assert.ok(await evaluate('document.querySelector(".data-workspace").textContent.includes("Project sources") && document.querySelector(".data-advanced").textContent.includes("Project settings")'));
  await screenshot('workspace-data-english');
  await nav('Map & styles');
