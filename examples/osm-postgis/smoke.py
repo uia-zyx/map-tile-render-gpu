@@ -35,7 +35,7 @@ for id in ('relief','hillshade','landuse','green','forest','natural-areas'):
  assert russian[id]['max_zoom']==9,id
 for id in ('paper-background','hillshade-light'):
  assert russian[id]['min_zoom']==10 and russian[id]['max_zoom']==22 and russian[id]['visible']
-assert russian['hillshade']['opacity']==.67 and russian['hillshade-light']['opacity']==.2
+assert abs(russian['hillshade']['opacity']-.67)<1e-6 and abs(russian['hillshade-light']['opacity']-.2)<1e-6
 assert not layers['paper-background']['visible'] and not layers['hillshade-light']['visible']
 terrain_ids=['paper-background','relief','hillshade','hillshade-light']
 terrain_q=urllib.parse.urlencode(dict(layers=','.join(terrain_ids),renderer='cpu',priorities='0,1,2,3',buffer=4))
