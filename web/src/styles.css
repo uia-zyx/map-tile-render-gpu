@@ -249,8 +249,8 @@
 .sheet-templates{display:grid;gap:5px}
 .sheet-template{display:flex;align-items:center;gap:8px;min-width:0;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--surface);cursor:pointer}
 .sheet-template.selected{background:var(--accent-soft);border-color:var(--accent)}
-.sheet-template input{flex:none;accent-color:var(--accent)}
-.sheet-template span{display:grid;gap:2px;min-width:0}
+.sheet-templates .sheet-template input[type=radio]{flex:0 0 16px;width:16px;min-width:16px;max-width:16px;height:16px;padding:0;accent-color:var(--accent)}
+.sheet-template span{display:grid;gap:2px;flex:1 1 0;min-width:0;overflow-wrap:anywhere}
 .sheet-template small{font-size:10px;color:var(--muted);overflow-wrap:anywhere}
 .sheet-size-note{display:grid;gap:3px;padding:10px;background:var(--surface);border:1px solid var(--line);border-radius:8px;color:var(--muted);min-width:0}
 .sheet-size-note strong{font-size:19px;color:var(--text);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}

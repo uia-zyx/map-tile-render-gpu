@@ -235,6 +235,11 @@ try{
  const chooseByAria=(label,value)=>evaluate(`(()=>{const e=Array.from(document.querySelectorAll('select')).find(e=>e.getAttribute('aria-label')===${JSON.stringify(label)});if(!e)throw Error('missing select '+${JSON.stringify(label)});e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
  if(sheetAvailable){
   await until('!!document.querySelector("#sheetPlan")','real sheet capability');
+  const noSheetOverflow=`(()=>{const dock=document.querySelector('.right-dock'),scroll=dock?.querySelector('.inspector-scroll');if(!dock||!scroll||dock.scrollWidth>dock.clientWidth+1||scroll.scrollWidth>scroll.clientWidth+1)return false;
+    return Array.from(document.querySelectorAll('.sheet-template')).every(card=>{const radio=card.querySelector('input[type=radio]'),text=card.querySelector('span'),r=card.getBoundingClientRect(),t=text?.getBoundingClientRect();return radio&&radio.getBoundingClientRect().width<=20&&t&&t.right<=r.right+1&&t.width>50;});
+   })()`;
+  assert.ok(await evaluate(noSheetOverflow),'desktop sheet cards fit inspector, radio has explicit size');
+  await screenshot('sheet-template-desktop');
   await click('#viewRegion');
   if(sheetCaps.series_modes?.includes('custom'))await chooseByAria('Тип листа','custom');
   await enter('input[aria-label="Размер листа в пикселях"]','1000');
@@ -244,6 +249,8 @@ try{
   await click('#sheetPlan');
   await until('!!document.querySelector(".sheet-plan") && document.querySelector("#exportSheet")?.disabled===false','native sheet plan');
   assert.ok(await evaluate('document.querySelector(".sheet-plan").textContent.includes("EPSG:") && document.querySelector(".sheet-plan").textContent.includes("1000 × 1000 px") && document.querySelector(".sheet-plan").textContent.includes("96 DPI")'));
+  await evaluate('document.querySelector(".sheet-plan").scrollIntoView({block:"center",inline:"nearest"});true');
+  assert.ok(await evaluate(noSheetOverflow),'confirmed desktop sheet plan fits inspector');
   await screenshot('sheet-plan-desktop');
   await send('Page.setDownloadBehavior',{behavior:'allow',downloadPath:profile});
   await click('#exportSheet');
@@ -256,6 +263,10 @@ try{
   if(!await evaluate('!!document.querySelector(".right-dock.drawer-open")'))await click('button[aria-label="Инспектор"]');
   await until('!!document.querySelector(".right-dock.drawer-open")','sheet mobile inspector');
   assert.ok(await evaluate(noOverflow));
+  assert.ok(await evaluate(noSheetOverflow),'mobile sheet cards and full inspector have no horizontal overflow');
+  await evaluate('document.querySelector(".inspector-scroll").scrollTop=0;true');
+  await screenshot('sheet-template-mobile');
+  await evaluate('document.querySelector(".sheet-plan").scrollIntoView({block:"center",inline:"nearest"});true');
   await screenshot('sheet-plan-mobile');
   await click('input[name="sheet-template"][value="american"]');
   await chooseByAria('Масштаб листа','24000');
@@ -277,6 +288,8 @@ try{
    await click('#sheetPlan');
    await until('!!document.querySelector(".sheet-plan") && document.querySelector("#exportSheet")?.disabled===false','indexed GSK2011 sheet plan');
    assert.ok(await evaluate('document.querySelector(".sheet-plan").textContent.includes("Номенклатура") && document.querySelector(".sheet-plan").textContent.includes("Разграфка ГСК-2011")'));
+   assert.ok(await evaluate(noSheetOverflow),'indexed sheet plan fits mobile inspector');
+   await evaluate('document.querySelector(".sheet-plan").scrollIntoView({block:"center",inline:"nearest"});true');
    await screenshot('sheet-gsk2011-index-mobile');
   }
   console.log('STUDIO SHEET BROWSER PASS: real native plan, exact original 1000x1000 PNG downloaded, CRS/DPI display, adapted international American plan at 10000px, mobile');
@@ -356,6 +369,7 @@ try{
    assert.equal(projectedFile.readUInt32BE(16),512);assert.equal(projectedFile.readUInt32BE(20),512);
    const q=new URL((await evaluate('window.__wmsRequests'))[1].url).searchParams;
    assert.equal(q.get('VERSION'),'1.3.0');assert.equal(q.get('CRS'),manualPlan.crs);assert.equal(q.get('BBOX'),manualPlan.wms_bbox.join(','));
+   await evaluate('document.querySelector("#wmsProjectionPlan")?.nextElementSibling?.scrollIntoView({block:"center",inline:"nearest"});true');
    await screenshot('wms-projected-gsk2011-desktop');
    const wrong=registry.projections.find(p=>p.family==='gsk2011'&&p.zone!==7);
    if(wrong){await chooseByAria('Зона WMS',wrong.crs);await click('#wmsProjectionPlan');await until('Array.from(document.querySelectorAll(".export-pane .notice")).some(e=>e.textContent.includes("Не удалось подтвердить зону"))','invalid manual zone rejected');assert.ok(await evaluate('document.querySelector("#exportWms").disabled'));}
@@ -365,7 +379,7 @@ try{
   }
 
   await viewport(390,844);if(!await evaluate('!!document.querySelector(".right-dock.drawer-open")'))await click('button[aria-label="Инспектор"]');
-  assert.ok(await evaluate(noOverflow));await screenshot('wms-10000-controls-mobile');
+  assert.ok(await evaluate(noOverflow));await evaluate('document.querySelector("#wmsCapability").scrollIntoView({block:"center",inline:"nearest"});true');await screenshot('wms-10000-controls-mobile');
   console.log('STUDIO WMS LARGE BROWSER PASS: one exact native GET BBOX, original 2049x1024 PNG, capability-driven 10000 validation, mobile');
  }else{
   await until(`document.querySelector(${JSON.stringify(wmsWidth)})?.max==="2048"`,'conservative WMS fallback');
