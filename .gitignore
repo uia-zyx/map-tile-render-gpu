@@ -9,3 +9,7 @@
 *.pyc
 
 /.env.ai
+
+/examples/.env
+/examples/inputs/*
+!/examples/inputs/.gitkeep
