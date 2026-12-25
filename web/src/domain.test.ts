@@ -19,6 +19,16 @@ describe('cartographic client invariants',()=>{
   expect(normalizeStyle({...style,spatial_mask:{...spatial_mask,sources:[{...spatial_mask.sources[0],buffer_m:101}]}})).toBeNull();
   expect(normalizeStyle({...style,spatial_mask:{...spatial_mask,sources:[{...spatial_mask.sources[0],operation:'exclude'}]}})).toBeNull();
  });
+ it('round-trips explicit black categories, nested conditions with literal commas, and opaque halo',()=>{
+  const feature_fill={field:'tags.class',categories:{'small, mixed':[0,0,0,1]}};
+  const feature_zoom={field:'tags.class',default_range:[0,0],categories:{'small, mixed':[10,22]}};
+  const spatial_mask={sources:[{layer_id:'zones',operation:'include',filter:{field:'tags.class',op:'in',values:['small, mixed','suburb']},buffer_m:0,min_zoom:10,max_zoom:22}],invert:false,inside_stroke:[1,1,1,1]};
+  const label={field:'name',size:14,color:[0,0,0,1],halo:[1,1,1,1],halo_width:2,placement:'point',suffix:'',repeat_distance:0,min_zoom:0,max_zoom:22};
+  const result=normalizeStyle({...style,feature_fill,feature_zoom,spatial_mask,label})!;
+  expect(result).toMatchObject({feature_fill,feature_zoom,spatial_mask,label});
+  expect(normalizeStyle(JSON.parse(JSON.stringify(result)))).toEqual(result);
+  expect(normalizeStyle({...result,spatial_mask:{...spatial_mask,sources:[{...spatial_mask.sources[0],filter:{...spatial_mask.sources[0].filter,values:['']}}]}})).toBeNull();
+ });
  it('uses MapServer scale boundaries and keeps optional metadata through reload',()=>{
   const n=tileScaleDenominator(12);
   expect(scaleIncludes({min_scale_denominator:n},n)).toBe(false);
