@@ -129,6 +129,7 @@ jobs:
           /usr/bin/python3 tests/xyz_export_partial_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_store_http_smoke.py target/debug/map-tile-render-gpu config.json
           /usr/bin/python3 tests/project_scope_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/project_history_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/project-history-shots"
           /usr/bin/python3 tests/project_data_upload_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/hillshade_controls_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_cache_http_smoke.py target/debug/map-tile-render-gpu
@@ -149,6 +150,13 @@ jobs:
         with:
           name: project-workspace-browser
           path: ${{ runner.temp }}/workspace-browser/*.png
+          if-no-files-found: warn
+      - name: Save actual project history browser screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: project-history-browser
+          path: ${{ runner.temp }}/project-history-shots/*.png
           if-no-files-found: warn
       - name: Save actual studio guide browser screenshots
         if: always()
