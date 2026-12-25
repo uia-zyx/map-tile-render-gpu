@@ -22,6 +22,14 @@ BEGIN
  OR cfo_meta.quarter('{"place":"village"}',NULL)->>'map:quarter_class'<>'rural'
  OR cfo_meta.quarter('{"place":"city"}','rural')->>'map:quarter_class'<>'unknown' THEN
     RAISE EXCEPTION 'quarter provenance violation'; END IF;
+ IF NOT cfo_meta.quarter_material_majority(100,60,2) OR cfo_meta.quarter_material_majority(100,59.9,3)
+ OR cfo_meta.quarter_material_majority(100,100,1) OR cfo_meta.quarter_material_majority(0,0,2) THEN
+    RAISE EXCEPTION 'material majority threshold violation'; END IF;
+ IF EXISTS (SELECT 1 FROM map_cfo.areas WHERE tags->>'map:quarter_basis'='contained_buildings_material_majority'
+    AND (kind<>'landuse' OR tags->>'map:quarter_class'<>'noncombustible' OR tags->>'map:quarter_source_class'<>'unknown'
+      OR (tags->>'map:quarter_material_proven_count')::bigint<2 OR (tags->>'map:quarter_material_area_fraction')::numeric<0.60
+      OR tags ?| ARRAY['building:material','building:fireproof','fireproof'])) THEN
+    RAISE EXCEPTION 'quarter lacks material majority evidence'; END IF;
  IF EXISTS (SELECT 1 FROM map_cfo.overview_areas WHERE kind='building') OR
     EXISTS (SELECT 1 FROM map_cfo.overview_points WHERE kind<>'place' OR name='') THEN
     RAISE EXCEPTION 'overview selection violation'; END IF;

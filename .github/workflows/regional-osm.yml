@@ -118,8 +118,42 @@ jobs:
           SELECT json_agg(json_build_object('name',name,'lon',ST_X(ST_Transform(geom,4326)),'lat',ST_Y(ST_Transform(geom,4326))) ORDER BY i) FROM sites;
           SQL
             python3 -c 'import json,sys; assert len(json.load(open(sys.argv[1])))==2' "$RUNNER_TEMP/cfo/sites.json"
+            # Select actual mapped rural area and an interior road segment in each
+            # proven colored urban quarter class that has a public road.
+            docker compose -p cfo-ci exec -T db psql -XAt -U postgres -d cfo_demo -v ON_ERROR_STOP=1 <<'SQL' > "$RUNNER_TEMP/cfo/study-sites.json"
+          WITH urban AS (
+            SELECT DISTINCT ON (q.tags->>'map:quarter_class')
+              q.tags->>'map:quarter_class' AS cls,coalesce(nullif(q.name,''),q.id) AS name,
+              CASE WHEN r.category IN ('motorway','trunk','primary') THEN 'major-roads' ELSE 'secondary-roads' END AS layer,
+              ST_LineInterpolatePoint(r.segment,0.5) AS geom
+            FROM map_cfo.areas q
+            CROSS JOIN LATERAL (
+              SELECT l.category,p.geom AS segment
+              FROM map_cfo.lines l CROSS JOIN LATERAL ST_Dump(ST_CollectionExtract(ST_Intersection(l.geom,q.geom),2)) p
+              WHERE l.kind='road' AND l.category IN ('motorway','trunk','primary','secondary','tertiary')
+                AND l.geom && q.geom AND ST_Length(p.geom)>150
+              ORDER BY ST_Length(p.geom) DESC LIMIT 1
+            ) r
+            WHERE q.kind='landuse' AND q.tags->>'map:quarter_class' IN ('noncombustible','urban_type')
+            ORDER BY q.tags->>'map:quarter_class',ST_Length(r.segment) DESC,q.id
+          ), rural AS (
+            SELECT 'rural'::text AS cls,coalesce(nullif(q.name,''),q.id) AS name,
+              'rural-settlement'::text AS layer,ST_PointOnSurface(b.geom) AS geom
+            FROM map_cfo.areas q CROSS JOIN LATERAL (
+              SELECT geom FROM map_cfo.areas a
+              WHERE a.kind='building' AND a.geom && q.geom AND ST_Covers(q.geom,a.geom)
+              ORDER BY a.id LIMIT 1
+            ) b
+            WHERE q.kind IN ('place','boundary') AND q.tags->>'place' IN ('village','hamlet')
+            ORDER BY q.id LIMIT 1
+          ), selected AS (SELECT * FROM urban UNION ALL SELECT * FROM rural)
+          SELECT coalesce(json_agg(json_build_object('class',cls,'name',name,'layer',layer,
+              'lon',ST_X(ST_Transform(geom,4326)),'lat',ST_Y(ST_Transform(geom,4326))) ORDER BY cls),'[]') FROM selected;
+          SQL
+            cat "$RUNNER_TEMP/cfo/study-sites.json"
           else
             echo '[{"name":"Monaco diagnostic","lon":7.4245,"lat":43.7384}]' > "$RUNNER_TEMP/cfo/sites.json"
+            echo '[]' > "$RUNNER_TEMP/cfo/study-sites.json"
           fi
           cat "$RUNNER_TEMP/cfo/sites.json"
       - name: Actual Rust renderer and map PNG evidence
@@ -134,9 +168,10 @@ jobs:
           if [[ -f "$RUNNER_TEMP/cfo/original-overview-budget.txt" ]]; then cp "$RUNNER_TEMP/cfo/original-overview-budget.txt" "$RUNNER_TEMP/cfo/evidence/"; fi
           if [[ -f "$RUNNER_TEMP/cfo/original-midscale-budget.txt" ]]; then cp "$RUNNER_TEMP/cfo/original-midscale-budget.txt" "$RUNNER_TEMP/cfo/evidence/"; fi
           cp "$RUNNER_TEMP/cfo/sites.json" "$RUNNER_TEMP/cfo/evidence/"
+          cp "$RUNNER_TEMP/cfo/study-sites.json" "$RUNNER_TEMP/cfo/evidence/"
           cp "$RUNNER_TEMP/cfo/source-evidence.txt" "$RUNNER_TEMP/cfo/evidence/"
           printf '%s\n' "$REGIONAL_SOURCE" > "$RUNNER_TEMP/cfo/evidence/source.txt"
-          /usr/bin/python3 smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$(cat "$RUNNER_TEMP/cfo/sites.json")" "$RUNNER_TEMP/cfo/evidence"
+          /usr/bin/python3 smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$(cat "$RUNNER_TEMP/cfo/sites.json")" "$RUNNER_TEMP/cfo/evidence" "$(cat "$RUNNER_TEMP/cfo/study-sites.json")"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

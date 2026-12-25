@@ -614,8 +614,19 @@ impl Candidate {
         key: u64,
         layout: std::sync::Arc<TextLayout>,
     ) -> Self {
-        // Quarter-pixel anchored placement independent of tile origin.
-        let anchor = anchor.map(|p| (p * 4.).round() / 4.);
+        // Horizontal glyph masks have already been antialiased by fontdue.
+        // Align their top-left to the global pixel grid so a second bilinear
+        // resample does not soften small stems. Odd-sized masks need a
+        // half-pixel centre, even-sized masks an integer centre. Rotation
+        // retains quarter-pixel placement and the existing inverse sampling.
+        // The global grid (not local tile origin) keeps adjacent tiles exact.
+        let anchor = if angle.abs() <= f64::EPSILON {
+            let half = [layout.width as f64 / 2., layout.height as f64 / 2.];
+            [(anchor[0] - half[0]).round() + half[0],
+             (anchor[1] - half[1]).round() + half[1]]
+        } else {
+            anchor.map(|p| (p * 4.).round() / 4.)
+        };
         let (sin, cos) = angle.sin_cos();
         let width = (cos.abs() * layout.width as f64 + sin.abs() * layout.height as f64) / 2. + 2.;
         let height = (sin.abs() * layout.width as f64 + cos.abs() * layout.height as f64) / 2. + 2.;
@@ -809,6 +820,33 @@ fn blend(dst: &mut [u8], color: [f32; 4], coverage: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn horizontal_fractional_anchors_preserve_original_antialiased_glyph_mask() {
+        let s = LabelStyle {
+            size: 12.,
+            color: [0., 0., 0., 1.],
+            halo_width: 0.,
+            ..LabelStyle::default()
+        };
+        // Include Cyrillic and both odd and even mask dimensions.
+        for value in ["Тула", "Лес", "Гостеевка", "АБ"] {
+            let layout = std::sync::Arc::new(TextLayout::new(value, &s).unwrap().unwrap());
+            let (mask, halo) = layout.masks(&s).unwrap();
+            let c = Candidate::new([67.25, 45.75], 0., value.into(), 1., 1, layout.clone());
+            let left = c.anchor[0] - layout.width as f64 / 2.;
+            let top = c.anchor[1] - layout.height as f64 / 2.;
+            assert_eq!(left.fract(), 0.);
+            assert_eq!(top.fract(), 0.);
+            let mut rgba = vec![0u8; 160 * 100 * 4];
+            paint(&c, &s, [0., 0.], 160, 100, &mut rgba, &mask, &halo);
+            for y in 0..layout.height as usize {
+                for x in 0..layout.width as usize {
+                    let actual = rgba[((top as usize + y) * 160 + left as usize + x) * 4 + 3];
+                    assert_eq!(actual, mask[y * layout.width as usize + x], "{value} {x} {y}");
+                }
+            }
+        }
+    }
     #[test]
     fn installed_faces_are_real_distinct_and_cyrillic() {
         let faces = available_fonts();

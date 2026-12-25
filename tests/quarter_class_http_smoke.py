@@ -13,6 +13,8 @@ style=json.loads(json.dumps(nodes['buildings']['style']))
 # real Monaco smoke uses the original outlined Russian preset unchanged.
 style['width']=0
 land_style=nodes['landuse']['style']
+road_style=nodes['major-roads']['style']
+rural_style=nodes['rural-settlement']['style']
 z=12;n=2**z;origin=20037508.342789244
 x=int((7.4245+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(43.7384)))/math.pi)/2*n)
 meters=2*origin/n/256
@@ -33,7 +35,7 @@ for i,(category,tags) in enumerate(classes):
     for px in (20.1,26.1):
         f=rect(px,py+.1,4,4,tags);assert f['properties']['tags']['map:quarter_class']==category
         features.append(f)
-# Different classes with the identical gap must never become one colored group.
+# Different source classes with identical black ink must still never become a merged group.
 features.extend((rect(80.1,20.1,4,4,classes[0][1]),rect(86.1,20.1,4,4,classes[1][1]),
                  rect(92.1,20.1,4,4,classes[1][1])))
 # Same-class closure spanning a native tile seam, and a competing class seam.
@@ -41,6 +43,9 @@ features.extend((rect(250.1,150.1,4,4,classes[2][1]),rect(256.1,150.1,4,4,classe
                  rect(250.1,180.1,4,4,classes[0][1]),rect(256.1,180.1,4,4,classes[1][1])))
 quarters=[rect(120+i*25,40,18,18,tags,'landuse','residential') for i,(_,tags) in enumerate(classes)]
 quarters.append(rect(120,80,18,18,{},'landuse','farmland'))
+quarters.append(rect(248,40,26,18,classes[0][1],'landuse','residential'))
+rural=[rect(20,120,28,20,{'place':'village'},'place','village')]
+road=[{'type':'Feature','properties':{'kind':'road','category':'primary','tags':{'highway':'primary'}},'geometry':{'type':'LineString','coordinates':[point(110,49.5),point(285,49.5)]}}]
 def layer(id,path,s,min_zoom,max_zoom):
     return {'id':id,'kind':'geojson','title':id,'path':path,'style':s,'min_zoom':min_zoom,'max_zoom':max_zoom}
 def png(base,id,zz,xx,yy,override=None):
@@ -55,8 +60,9 @@ def same_color(px,color):
 with tempfile.TemporaryDirectory() as d:
     root=pathlib.Path(d)
     write(root/'buildings.geojson',features);write(root/'quarters.geojson',quarters)
+    write(root/'rural.geojson',rural);write(root/'road.geojson',road)
     (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[
-        layer('buildings','buildings.geojson',style,12,22),layer('landuse','quarters.geojson',land_style,5,14)]}))
+        layer('buildings','buildings.geojson',style,12,22),layer('landuse','quarters.geojson',land_style,5,22),layer('rural-settlement','rural.geojson',rural_style,10,22),layer('road','road.geojson',road_style,5,22)]}))
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     base=f'http://127.0.0.1:{port}'
     env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') and 'OPENAI' not in k}
@@ -100,7 +106,20 @@ with tempfile.TemporaryDirectory() as d:
         for i,(category,_) in enumerate(classes):
             same_color(area.getpixel((129+i*25,49)),land_style['feature_fill']['categories'][category])
         assert area.getpixel((129,89))[3]==0,'farmland remains off on the white-paper scales'
-        # An actual combined tile retains class colors alongside the separate polygon layer.
+        # Exact same Russian road style: white core only in the two proven
+        # urban fill classes, including both sides of the world-pixel seam.
+        masked=png(base,'road',z,x,y);masked_right=png(base,'road',z,x+1,y)
+        unmasked_style=json.loads(json.dumps(road_style));unmasked_style.pop('spatial_mask')
+        plain=png(base,'road',z,x,y,unmasked_style);plain_right=png(base,'road',z,x+1,y,unmasked_style)
+        for img,raw,p in ((masked,plain,(129,49)),(masked,plain,(154,49)),(masked,plain,(255,49)),(masked_right,plain_right,(0,49))):
+            assert min(img.getpixel(p)[:3])>=245 and img.getpixel(p)[3]>=240,(img.getpixel(p),p)
+            assert img.getpixel(p)!=raw.getpixel(p),p
+        for img,raw,p in ((masked,plain,(115,49)),(masked,plain,(179,49)),(masked,plain,(204,49)),(masked_right,plain_right,(24,49))):
+            assert img.getpixel(p)==raw.getpixel(p),p
+        rural_png=png(base,'rural-settlement',z,x,y)
+        same_color(rural_png.getpixel((34,130)),rural_style['fill'])
+        assert rural_png.getpixel((60,130))[3]==0
+        # An actual combined tile retains black footprints alongside separately colored quarter polygons.
         query=urllib.parse.urlencode(dict(layers='landuse,buildings',renderer='cpu',buffer=4,priorities='0,1'))
         with urllib.request.urlopen(f'{base}/composite/{z}/{x}/{y}.png?'+query,timeout=90) as r:
             combined=Image.open(io.BytesIO(r.read())).convert('RGBA')
@@ -110,7 +129,8 @@ with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(out);p.mkdir(parents=True,exist_ok=True)
             image.save(p/'synthetic-classes-z12.png');raw.save(p/'synthetic-classes-unaggregated-z12.png')
             area.save(p/'synthetic-quarters-z12.png');combined.save(p/'synthetic-combined-z12.png')
-        print('Actual native PNG synthetic quarter palette: 4 classes, opt-in same-class closure, mixed classes and seams preserved, scale threshold and farmland gate PASS')
+            masked.save(p/'synthetic-white-road-proven-quarters-left.png');masked_right.save(p/'synthetic-white-road-proven-quarters-right.png');rural_png.save(p/'synthetic-rural-polygon-z12.png')
+        print('Actual native PNG synthetic quarter palette: 4 quarter colors, black footprints, opt-in same-class closure, mixed classes/seams/scale/farmland gate PASS')
     finally:
         proc.terminate()
         try:proc.wait(timeout=10)

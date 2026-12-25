@@ -14,7 +14,7 @@ class Presets(unittest.TestCase):
         self.assertEqual(tags,{'name':'Station','public_transport':'stop_position','ref':'A 8','height':'25'})
         self.assertEqual(classify('points',tags),('public_transport','stop_position'))
         self.assertGreater(priority('place','city','Monaco',{}),priority('natural','tree','',{}))
-        self.assertEqual(len(self.base['layers']),28)
+        self.assertEqual(len(self.base['layers']),29)
         self.assertEqual(sum(l.get('visible',True) for l in self.base['layers']),26)
         self.assertEqual(classify('multipolygons',{'leisure':'swimming_pool'}),('water','swimming_pool'))
         self.assertEqual(next(l['style']['fill'][3] for l in self.base['layers'] if l['id']=='other-areas'),0)
@@ -54,17 +54,18 @@ class Presets(unittest.TestCase):
         def rgb(id,field):return ''.join(f'{round(x*255):02x}' for x in ru[id]['style'][field][:3])
         self.assertEqual(rgb('water','fill'),'aed8de');self.assertEqual(rgb('contours','stroke'),'946340');self.assertEqual(rgb('major-roads','stroke'),'faa34c');self.assertEqual(rgb('green','fill'),'c4d69f');self.assertEqual(rgb('coastline','stroke'),'36728b')
     def test_russian_zoom_paper_and_relief(self):
-        extras={'paper-background','hillshade-light'}
+        extras={'paper-background','hillshade-light','rural-settlement'}
         russian={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
         white=russian['paper-background'];shade=russian['hillshade-light']
         self.assertEqual(white['style']['fill'],[1,1,1,1]);self.assertEqual(white['style']['stroke'][3],0)
         self.assertEqual(white['opacity'],1);self.assertEqual((white['min_zoom'],white['max_zoom']),(10,22))
         self.assertEqual((shade['min_zoom'],shade['max_zoom']),(10,22));self.assertEqual(shade['opacity'],.2)
         self.assertEqual(shade['hillshade']['blend'],'overlay');self.assertEqual(russian['hillshade']['opacity'],.67)
-        for id in ('relief','hillshade','green','forest','natural-areas'):
+        for id in ('relief','hillshade','natural-areas'):
             self.assertEqual(russian[id]['max_zoom'],9,id)
-        self.assertEqual(russian['landuse']['max_zoom'],14)
-        self.assertEqual(russian['landuse']['style']['feature_zoom']['default_range'],[15,22])
+        for id in ('green','forest'):self.assertEqual(russian[id]['max_zoom'],22,id)
+        self.assertEqual(russian['landuse']['max_zoom'],22)
+        self.assertEqual(russian['landuse']['style']['feature_zoom']['default_range'],[0,0])
         self.assertEqual(russian['landuse']['style']['feature_zoom']['categories']['farmland'],[8,9])
         self.assertEqual(russian['water']['max_zoom'],22)
         for slug in PRESETS:
@@ -104,8 +105,27 @@ class Presets(unittest.TestCase):
             f=ru[id]['style']['feature_fill']
             self.assertEqual(f['field'],'tags.map:quarter_class')
             self.assertEqual(set(f['categories']),{'noncombustible','urban_type','rural','unknown'})
-            self.assertEqual(len({tuple(c) for c in f['categories'].values()}),4)
+            self.assertEqual(len({tuple(c) for c in f['categories'].values()}),4 if id=='landuse' else 1)
+            if id=='buildings':self.assertEqual(set(tuple(c) for c in f['categories'].values()),{(0,0,0,1)})
         self.assertTrue(ru['buildings']['style']['building_aggregation']['separate_feature_fill'])
+    def test_black_buildings_light_rural_and_crisp_labels(self):
+        ru={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
+        self.assertEqual(ru['buildings']['style']['fill'],[0,0,0,1])
+        self.assertEqual(ru['buildings']['style']['stroke'],[0,0,0,1])
+        palette=ru['landuse']['style']['feature_fill']['categories']
+        self.assertEqual(palette['unknown'],[1,1,1,1])
+        self.assertEqual(ru['landuse']['style']['stroke'][3],0)
+        rural=ru['rural-settlement']
+        self.assertEqual(rural['style']['fill'],palette['rural'])
+        self.assertEqual(rural['style']['feature_zoom']['field'],'tags.place')
+        self.assertEqual(rural['style']['feature_zoom']['categories'],{'village':[10,22],'hamlet':[10,22]})
+        for layer in ru.values():
+            label=layer['style'].get('label')
+            if label:
+                self.assertEqual(label['halo'],[1,1,1,1])
+                self.assertGreaterEqual(label['halo_width'],1.75)
+                self.assertGreaterEqual(label['size'],11)
+        for layer in ru['landuse']['style']['feature_zoom']['categories'].values():self.assertIn(layer,([8,9],[10,22]))
     def test_real_geometry_containment_no_nearest_or_crossing_inference(self):
         try:from osgeo import ogr
         except ImportError:self.skipTest('GDAL Python geometry bindings unavailable')
@@ -134,9 +154,10 @@ class Presets(unittest.TestCase):
         for mask in masks:
             self.assertEqual(mask['inside_stroke'],[1,1,1,1])
             self.assertEqual(mask['sources'][0]['layer_id'],'landuse')
-            self.assertIn('residential',mask['sources'][0]['filter']['values'])
-            self.assertEqual(mask['sources'][1]['layer_id'],'buildings')
-            self.assertEqual(mask['sources'][1]['buffer_m'],20)
+            self.assertEqual(mask['sources'][0]['filter'],{'field':'tags.map:quarter_class','op':'in','values':['noncombustible','urban_type']})
+            self.assertEqual(len(mask['sources']),1)
+            self.assertEqual((mask['sources'][0]['min_zoom'],mask['sources'][0]['max_zoom']),(10,22))
+            self.assertEqual(mask['sources'][0]['buffer_m'],0)
         self.assertEqual(masks[0],masks[1]);self.assertEqual(masks[1],masks[2])
         self.assertNotIn('spatial_mask',ru['paths']['style'])
     def test_rejects_source_remap_widened_zooms_and_unsafe_style_data(self):

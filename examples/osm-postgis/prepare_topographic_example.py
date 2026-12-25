@@ -64,6 +64,9 @@ def generate(out, interval, preset="russian-topo"):
                 counts[layer_id]=len(selected)
             assigned={f['properties']['id']:0 for f in rows}
             for layer_id,conditions in filters(tree['nodes']):
+                # The optional Russian settlement background is a genuine
+                # source polygon overlay, not a second partition assignment.
+                if layer_id=='rural-settlement':continue
                 for f in rows:
                     if all(matches(condition,f['properties']) for condition in conditions):
                         assigned[f['properties']['id']]+=1

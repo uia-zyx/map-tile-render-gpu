@@ -28,6 +28,11 @@
     },
     {
       "kind": "configured",
+      "id": "rural-settlement",
+      "layer_id": "rural-settlement"
+    },
+    {
+      "kind": "configured",
       "id": "landuse",
       "layer_id": "landuse"
     },
@@ -193,21 +198,21 @@
           "source_id": "relief",
           "style": {
             "fill": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "stroke": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "point": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "width": 0,
@@ -226,21 +231,21 @@
           "source_id": "hillshade",
           "style": {
             "fill": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "stroke": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "point": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "width": 0,
@@ -310,23 +315,73 @@
       "children": [
         {
           "kind": "layer",
+          "id": "rural-settlement",
+          "title": "Территория сёл и деревень",
+          "source_id": "rural-settlement",
+          "style": {
+            "fill": [
+              0.7686274509803922,
+              0.8392156862745098,
+              0.6235294117647059,
+              1
+            ],
+            "stroke": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "width": 0,
+            "point": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "radius": 0,
+            "generalize": true,
+            "feature_zoom": {
+              "field": "tags.place",
+              "default_range": [
+                0,
+                0
+              ],
+              "categories": {
+                "village": [
+                  10,
+                  22
+                ],
+                "hamlet": [
+                  10,
+                  22
+                ]
+              }
+            }
+          },
+          "visible": true,
+          "opacity": 1,
+          "min_zoom": 10,
+          "max_zoom": 22
+        },
+        {
+          "kind": "layer",
           "id": "landuse",
           "title": "Землепользование · OSM",
           "source_id": "landuse",
           "style": {
             "fill": [
-              0.66,
-              0.66,
-              0.66,
-              0.48
+              1,
+              1,
+              1,
+              1
             ],
             "stroke": [
-              0.35,
-              0.35,
-              0.35,
-              0.48
+              0,
+              0,
+              0,
+              0
             ],
-            "width": 0.5,
+            "width": 0,
             "point": [
               0.38,
               0.22,
@@ -338,41 +393,41 @@
             "feature_zoom": {
               "field": "category",
               "default_range": [
-                15,
-                22
+                0,
+                0
               ],
               "categories": {
                 "residential": [
                   10,
-                  14
+                  22
                 ],
                 "commercial": [
-                  12,
-                  14
+                  10,
+                  22
                 ],
                 "industrial": [
                   10,
-                  14
+                  22
                 ],
                 "retail": [
-                  12,
-                  14
+                  10,
+                  22
                 ],
                 "institutional": [
-                  12,
-                  14
+                  10,
+                  22
                 ],
                 "civic": [
-                  12,
-                  14
+                  10,
+                  22
                 ],
                 "education": [
-                  12,
-                  14
+                  10,
+                  22
                 ],
                 "religious": [
-                  12,
-                  14
+                  10,
+                  22
                 ],
                 "farmland": [
                   8,
@@ -387,25 +442,25 @@
                   0.95,
                   0.49,
                   0.11,
-                  0.55
+                  0.8
                 ],
                 "urban_type": [
                   0.96,
                   0.79,
                   0.19,
-                  0.55
+                  0.8
                 ],
                 "rural": [
-                  0.38,
-                  0.69,
-                  0.36,
-                  0.55
+                  0.7686274509803922,
+                  0.8392156862745098,
+                  0.6235294117647059,
+                  1
                 ],
                 "unknown": [
-                  0.66,
-                  0.66,
-                  0.66,
-                  0.55
+                  1,
+                  1,
+                  1,
+                  1
                 ]
               }
             }
@@ -413,7 +468,7 @@
           "visible": true,
           "opacity": 1,
           "min_zoom": 5,
-          "max_zoom": 14
+          "max_zoom": 22
         },
         {
           "kind": "layer",
@@ -499,7 +554,7 @@
           "visible": true,
           "opacity": 1,
           "min_zoom": 5,
-          "max_zoom": 9
+          "max_zoom": 22
         },
         {
           "kind": "layer",
@@ -549,7 +604,7 @@
           "visible": true,
           "opacity": 1,
           "min_zoom": 5,
-          "max_zoom": 9
+          "max_zoom": 22
         },
         {
           "kind": "layer",
@@ -646,20 +701,20 @@
             "generalize": true,
             "label": {
               "field": "name",
-              "size": 10,
+              "size": 12,
               "color": [
                 0.09,
                 0.09,
                 0.09,
-                1.0
+                1
               ],
               "halo": [
-                1.0,
-                0.9765,
-                0.9255,
-                0.95
+                1,
+                1,
+                1,
+                1
               ],
-              "halo_width": 1.1,
+              "halo_width": 1.75,
               "placement": "polygon",
               "suffix": "",
               "repeat_distance": 0,
@@ -667,7 +722,7 @@
               "max_zoom": 22,
               "priority_field": "label_priority",
               "font_family": "liberation_sans",
-              "font_weight": "regular",
+              "font_weight": "bold",
               "font_slant": "normal"
             },
             "feature_zoom": {
@@ -917,7 +972,7 @@
             "generalize": true,
             "label": {
               "field": "ELEV",
-              "size": 11,
+              "size": 12,
               "color": [
                 0.43,
                 0.25,
@@ -925,12 +980,12 @@
                 1
               ],
               "halo": [
-                1.0,
-                0.9686,
-                0.902,
-                0.94
+                1,
+                1,
+                1,
+                1
               ],
-              "halo_width": 1.5,
+              "halo_width": 1.75,
               "placement": "line",
               "suffix": " м",
               "repeat_distance": 460,
@@ -960,16 +1015,16 @@
           "source_id": "buildings",
           "style": {
             "fill": [
-              0.66,
-              0.66,
-              0.66,
+              0,
+              0,
+              0,
               1
             ],
             "stroke": [
-              0.12,
-              0.12,
-              0.12,
-              0.95
+              0,
+              0,
+              0,
+              1
             ],
             "width": 0.45,
             "point": [
@@ -982,7 +1037,7 @@
             "generalize": true,
             "label": {
               "field": "name",
-              "size": 10,
+              "size": 12,
               "color": [
                 0.09,
                 0.09,
@@ -991,11 +1046,11 @@
               ],
               "halo": [
                 1,
-                0.98,
-                0.93,
+                1,
+                1,
                 1
               ],
-              "halo_width": 1.1,
+              "halo_width": 1.75,
               "placement": "polygon",
               "suffix": "",
               "repeat_distance": 0,
@@ -1003,34 +1058,34 @@
               "max_zoom": 22,
               "priority_field": "label_priority",
               "font_family": "liberation_sans",
-              "font_weight": "regular",
+              "font_weight": "bold",
               "font_slant": "normal"
             },
             "feature_fill": {
               "field": "tags.map:quarter_class",
               "categories": {
                 "noncombustible": [
-                  0.95,
-                  0.49,
-                  0.11,
+                  0,
+                  0,
+                  0,
                   1
                 ],
                 "urban_type": [
-                  0.96,
-                  0.79,
-                  0.19,
+                  0,
+                  0,
+                  0,
                   1
                 ],
                 "rural": [
-                  0.38,
-                  0.69,
-                  0.36,
+                  0,
+                  0,
+                  0,
                   1
                 ],
                 "unknown": [
-                  0.66,
-                  0.66,
-                  0.66,
+                  0,
+                  0,
+                  0,
                   1
                 ]
               }
@@ -1097,20 +1152,20 @@
             },
             "label": {
               "field": "name",
-              "size": 10,
+              "size": 12,
               "color": [
                 0.09,
                 0.09,
                 0.09,
-                1.0
+                1
               ],
               "halo": [
-                1.0,
-                0.9765,
-                0.9255,
-                0.95
+                1,
+                1,
+                1,
+                1
               ],
-              "halo_width": 1.15,
+              "halo_width": 1.75,
               "placement": "line",
               "suffix": "",
               "repeat_distance": 240,
@@ -1118,7 +1173,7 @@
               "max_zoom": 22,
               "priority_field": "label_priority",
               "font_family": "liberation_sans",
-              "font_weight": "regular",
+              "font_weight": "bold",
               "font_slant": "normal"
             },
             "feature_zoom": {
@@ -1198,29 +1253,15 @@
                   "layer_id": "landuse",
                   "operation": "include",
                   "filter": {
-                    "field": "category",
+                    "field": "tags.map:quarter_class",
                     "op": "in",
                     "values": [
-                      "residential",
-                      "commercial",
-                      "retail",
-                      "industrial",
-                      "institutional",
-                      "civic",
-                      "education",
-                      "religious"
+                      "noncombustible",
+                      "urban_type"
                     ]
                   },
                   "buffer_m": 0,
-                  "min_zoom": 5,
-                  "max_zoom": 22
-                },
-                {
-                  "layer_id": "buildings",
-                  "operation": "include",
-                  "filter": null,
-                  "buffer_m": 20,
-                  "min_zoom": 14,
+                  "min_zoom": 10,
                   "max_zoom": 22
                 }
               ],
@@ -1384,27 +1425,27 @@
             },
             "label": {
               "field": "name",
-              "size": 11,
+              "size": 12,
               "color": [
                 0.09,
                 0.09,
                 0.09,
-                1.0
+                1
               ],
               "halo": [
-                1.0,
-                0.9686,
-                0.902,
-                0.94
+                1,
+                1,
+                1,
+                1
               ],
-              "halo_width": 1.35,
+              "halo_width": 1.75,
               "placement": "line",
               "suffix": "",
               "repeat_distance": 430,
               "min_zoom": 15,
               "max_zoom": 22,
               "font_family": "liberation_sans",
-              "font_weight": "regular",
+              "font_weight": "bold",
               "font_slant": "normal"
             },
             "feature_zoom": {
@@ -1472,29 +1513,15 @@
                   "layer_id": "landuse",
                   "operation": "include",
                   "filter": {
-                    "field": "category",
+                    "field": "tags.map:quarter_class",
                     "op": "in",
                     "values": [
-                      "residential",
-                      "commercial",
-                      "retail",
-                      "industrial",
-                      "institutional",
-                      "civic",
-                      "education",
-                      "religious"
+                      "noncombustible",
+                      "urban_type"
                     ]
                   },
                   "buffer_m": 0,
-                  "min_zoom": 5,
-                  "max_zoom": 22
-                },
-                {
-                  "layer_id": "buildings",
-                  "operation": "include",
-                  "filter": null,
-                  "buffer_m": 20,
-                  "min_zoom": 14,
+                  "min_zoom": 10,
                   "max_zoom": 22
                 }
               ],
@@ -1550,27 +1577,27 @@
             },
             "label": {
               "field": "name",
-              "size": 12,
+              "size": 13,
               "color": [
                 0.09,
                 0.09,
                 0.09,
-                1.0
+                1
               ],
               "halo": [
-                1.0,
-                0.9686,
-                0.902,
-                0.94
+                1,
+                1,
+                1,
+                1
               ],
-              "halo_width": 1.35,
+              "halo_width": 1.75,
               "placement": "line",
               "suffix": "",
               "repeat_distance": 380,
               "min_zoom": 12,
               "max_zoom": 22,
               "font_family": "liberation_sans",
-              "font_weight": "regular",
+              "font_weight": "bold",
               "font_slant": "normal"
             },
             "feature_zoom": {
@@ -1646,29 +1673,15 @@
                   "layer_id": "landuse",
                   "operation": "include",
                   "filter": {
-                    "field": "category",
+                    "field": "tags.map:quarter_class",
                     "op": "in",
                     "values": [
-                      "residential",
-                      "commercial",
-                      "retail",
-                      "industrial",
-                      "institutional",
-                      "civic",
-                      "education",
-                      "religious"
+                      "noncombustible",
+                      "urban_type"
                     ]
                   },
                   "buffer_m": 0,
-                  "min_zoom": 5,
-                  "max_zoom": 22
-                },
-                {
-                  "layer_id": "buildings",
-                  "operation": "include",
-                  "filter": null,
-                  "buffer_m": 20,
-                  "min_zoom": 14,
+                  "min_zoom": 10,
                   "max_zoom": 22
                 }
               ],
@@ -1719,7 +1732,7 @@
             ],
             "casing": {
               "color": [
-                1.0,
+                1,
                 0.949,
                 0.8549,
                 0.95
@@ -1780,9 +1793,9 @@
           "source_id": "barriers",
           "style": {
             "fill": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "stroke": [
@@ -1846,9 +1859,9 @@
           "source_id": "misc-lines",
           "style": {
             "fill": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "stroke": [
@@ -1868,20 +1881,20 @@
             "generalize": true,
             "label": {
               "field": "name",
-              "size": 10,
+              "size": 12,
               "color": [
                 0.09,
                 0.09,
                 0.09,
-                1.0
+                1
               ],
               "halo": [
-                1.0,
-                0.9765,
-                0.9255,
-                0.95
+                1,
+                1,
+                1,
+                1
               ],
-              "halo_width": 1.1,
+              "halo_width": 1.75,
               "placement": "line",
               "suffix": "",
               "repeat_distance": 220,
@@ -1889,7 +1902,7 @@
               "max_zoom": 22,
               "priority_field": "label_priority",
               "font_family": "liberation_sans",
-              "font_weight": "regular",
+              "font_weight": "bold",
               "font_slant": "normal"
             },
             "feature_zoom": {
@@ -1987,7 +2000,7 @@
             "generalize": true,
             "label": {
               "field": "name",
-              "size": 10,
+              "size": 12,
               "color": [
                 0.2,
                 0.4314,
@@ -1995,12 +2008,12 @@
                 1
               ],
               "halo": [
-                1.0,
-                0.9765,
-                0.9255,
-                0.95
+                1,
+                1,
+                1,
+                1
               ],
-              "halo_width": 1.1,
+              "halo_width": 1.75,
               "placement": "line",
               "suffix": "",
               "repeat_distance": 220,
@@ -2057,15 +2070,15 @@
           "source_id": "trees",
           "style": {
             "fill": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "stroke": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "width": 0,
@@ -2073,7 +2086,7 @@
               0.08,
               0.08,
               0.08,
-              1.0
+              1
             ],
             "radius": 1.5,
             "generalize": true,
@@ -2089,7 +2102,7 @@
             "civil_symbols_monochrome": true,
             "point_outline": {
               "color": [
-                1.0,
+                1,
                 0.98,
                 0.93,
                 0.95
@@ -2109,15 +2122,15 @@
           "source_id": "detail-points",
           "style": {
             "fill": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "stroke": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "width": 0,
@@ -2125,26 +2138,26 @@
               0.08,
               0.08,
               0.08,
-              1.0
+              1
             ],
             "radius": 1.45,
             "generalize": true,
             "label": {
               "field": "name",
-              "size": 9,
+              "size": 11,
               "color": [
                 0.09,
                 0.09,
                 0.09,
-                1.0
+                1
               ],
               "halo": [
-                1.0,
-                0.9765,
-                0.9255,
-                0.95
+                1,
+                1,
+                1,
+                1
               ],
-              "halo_width": 1.15,
+              "halo_width": 1.75,
               "placement": "point",
               "suffix": "",
               "repeat_distance": 0,
@@ -2152,7 +2165,7 @@
               "max_zoom": 22,
               "priority_field": "label_priority",
               "font_family": "liberation_sans",
-              "font_weight": "regular",
+              "font_weight": "bold",
               "font_slant": "normal"
             },
             "feature_zoom": {
@@ -2213,7 +2226,7 @@
             "civil_symbols_monochrome": true,
             "point_outline": {
               "color": [
-                1.0,
+                1,
                 0.98,
                 0.93,
                 0.95
@@ -2233,15 +2246,15 @@
           "source_id": "local-poi",
           "style": {
             "fill": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "stroke": [
-              0.0,
-              0.0,
-              0.0,
+              0,
+              0,
+              0,
               0
             ],
             "width": 0,
@@ -2249,26 +2262,26 @@
               0.08,
               0.08,
               0.08,
-              1.0
+              1
             ],
             "radius": 2.1,
             "generalize": true,
             "label": {
               "field": "name",
-              "size": 10,
+              "size": 12,
               "color": [
                 0.09,
                 0.09,
                 0.09,
-                1.0
+                1
               ],
               "halo": [
-                1.0,
-                0.9765,
-                0.9255,
-                0.95
+                1,
+                1,
+                1,
+                1
               ],
-              "halo_width": 1.15,
+              "halo_width": 1.75,
               "placement": "point",
               "suffix": "",
               "repeat_distance": 0,
@@ -2276,7 +2289,7 @@
               "max_zoom": 22,
               "priority_field": "label_priority",
               "font_family": "liberation_sans",
-              "font_weight": "regular",
+              "font_weight": "bold",
               "font_slant": "normal"
             },
             "feature_zoom": {
@@ -2349,7 +2362,7 @@
             "civil_symbols_monochrome": true,
             "point_outline": {
               "color": [
-                1.0,
+                1,
                 0.98,
                 0.93,
                 0.95
@@ -2392,7 +2405,7 @@
               0.08,
               0.08,
               0.08,
-              1.0
+              1
             ],
             "radius": 1.9,
             "generalize": true,
@@ -2402,20 +2415,20 @@
             },
             "label": {
               "field": "ELEV",
-              "size": 11,
+              "size": 12,
               "color": [
                 0.09,
                 0.09,
                 0.09,
-                1.0
+                1
               ],
               "halo": [
-                1.0,
-                0.9686,
-                0.902,
-                0.94
+                1,
+                1,
+                1,
+                1
               ],
-              "halo_width": 1.35,
+              "halo_width": 1.75,
               "placement": "point",
               "suffix": " м",
               "repeat_distance": 0,
@@ -2427,7 +2440,7 @@
             },
             "point_outline": {
               "color": [
-                1.0,
+                1,
                 0.98,
                 0.93,
                 0.95
@@ -2463,7 +2476,7 @@
               0.08,
               0.08,
               0.08,
-              1.0
+              1
             ],
             "radius": 2,
             "generalize": true,
@@ -2473,20 +2486,20 @@
             },
             "label": {
               "field": "name",
-              "size": 14,
+              "size": 16,
               "color": [
                 0.09,
                 0.09,
                 0.09,
-                1.0
+                1
               ],
               "halo": [
-                1.0,
-                0.9686,
-                0.902,
-                0.94
+                1,
+                1,
+                1,
+                1
               ],
-              "halo_width": 1.35,
+              "halo_width": 2,
               "placement": "point",
               "suffix": "",
               "repeat_distance": 0,
@@ -2559,7 +2572,7 @@
             },
             "point_outline": {
               "color": [
-                1.0,
+                1,
                 0.98,
                 0.93,
                 0.95
@@ -2595,7 +2608,7 @@
               0.08,
               0.08,
               0.08,
-              1.0
+              1
             ],
             "radius": 2,
             "generalize": true,
@@ -2605,27 +2618,27 @@
             },
             "label": {
               "field": "name",
-              "size": 10,
+              "size": 12,
               "color": [
                 0.09,
                 0.09,
                 0.09,
-                1.0
+                1
               ],
               "halo": [
-                1.0,
-                0.9686,
-                0.902,
-                0.94
+                1,
+                1,
+                1,
+                1
               ],
-              "halo_width": 1.15,
+              "halo_width": 1.75,
               "placement": "point",
               "suffix": "",
               "repeat_distance": 0,
               "min_zoom": 18,
               "max_zoom": 22,
               "font_family": "liberation_sans",
-              "font_weight": "regular",
+              "font_weight": "bold",
               "font_slant": "normal"
             },
             "civil_symbols": true,
@@ -2694,7 +2707,7 @@
             "civil_symbols_monochrome": true,
             "point_outline": {
               "color": [
-                1.0,
+                1,
                 0.98,
                 0.93,
                 0.95

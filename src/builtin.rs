@@ -560,7 +560,9 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
             Preset::UsgsCivil => FontFamily::LiberationSans,
             Preset::EuropeanTopo => FontFamily::LiberationSerif,
         };
-        label.font_weight = if id == "places" {
+        label.font_weight = if id == "places"
+            || (preset == Preset::RussianTopo && matches!(label.font_family, FontFamily::LiberationSans))
+        {
             FontWeight::Bold
         } else {
             FontWeight::Regular
@@ -625,12 +627,12 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
 /// unchanged. Narrowed base aliases can only narrow the preset further.
 pub(super) fn project_draft(preset: Preset, base: &Shared, title: String) -> Result<ProjectDraft> {
     let mut draft = preset.draft()?;
-    // The white-paper and gentle-DEM aliases are only present in the
-    // Russian example draft. The other three styles use the unchanged catalogue.
+    // The white-paper, gentle-DEM and rural-settlement aliases are only present
+    // in the Russian example draft. The other three styles remain unchanged.
     let omitted = if preset == Preset::RussianTopo {
         0
     } else {
-        ["paper-background", "hillshade-light"]
+        ["paper-background", "hillshade-light", "rural-settlement"]
             .into_iter()
             .filter(|id| base.ids.contains_key(*id))
             .count()

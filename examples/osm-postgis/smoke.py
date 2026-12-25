@@ -21,7 +21,7 @@ for preset in ['russian-topo','osm-overview','usgs-civil','european-topo']:
  project='example-'+preset
  assert project in projects,project
  local=json.loads(request('/api/projects/'+project+'/layers'))
- expected=list(layers) if preset=='russian-topo' else [id for id in layers if id not in ('paper-background','hillshade-light')]
+ expected=list(layers) if preset=='russian-topo' else [id for id in layers if id not in ('paper-background','hillshade-light','rural-settlement')]
  assert [l['id'] for l in local]==expected
  assert next(l for l in local if l['id']=='buildings')['source_id']=='monaco'
 print('All four automatically provisioned editable styles share the Monaco catalogue')
@@ -31,9 +31,10 @@ print('All four automatically provisioned editable styles share the Monaco catal
 # and explicitly request off-zoom layers to exercise the server visibility gate.
 ru='/api/projects/example-russian-topo'
 russian={l['id']:l for l in json.loads(request(ru+'/layers'))}
-for id in ('relief','hillshade','green','forest','natural-areas'):
+for id in ('relief','hillshade','natural-areas'):
  assert russian[id]['max_zoom']==9,id
-assert russian['landuse']['max_zoom']==14 and russian['landuse']['style']['feature_zoom']['default_range']==[15,22]
+for id in ('green','forest'):assert russian[id]['max_zoom']==22,id
+assert russian['landuse']['max_zoom']==22 and russian['landuse']['style']['feature_zoom']['default_range']==[0,0]
 assert russian['landuse']['style']['feature_zoom']['categories']['farmland']==[8,9]
 for id in ('landuse','buildings'):
  assert russian[id]['style']['feature_fill']['field']=='tags.map:quarter_class'
@@ -85,19 +86,17 @@ xx,yy=coordinate(10);url=base+f'{ru}/composite/10/{xx}/{yy}.png?'+terrain_q
 with urllib.request.urlopen(url,timeout=120) as a, urllib.request.urlopen(url,timeout=120) as b:
  assert b.headers.get('X-Map-Cache')=='HIT' and a.read()==b.read()
 print('Russian preset: colored real DSM z8/9, opaque white + achromatic light relief z10/16/22, all Mercator edges and warm cache PASS')
-# Actual Monaco geometry on the detailed building layer. The source may have
-# only unknown categories: do not require or fabricate absent class colors.
+# Actual Monaco geometry: every opaque building footprint is black, even
+# if the underlying source class is unknown. Colors belong to quarters.
 xx,yy=coordinate(18);actual=layer_tile('buildings',18,xx,yy)
 assert actual.getchannel('A').getbbox()
-palette=russian['buildings']['style']['feature_fill']['categories']
-present={name:0 for name in palette}
-for pixel in actual.getdata():
- if pixel[3]==255:
-  for name,color in palette.items():
-   if all(abs(pixel[k]-round(color[k]*255))<=1 for k in range(3)):present[name]+=1
-assert sum(present.values())>0,present
-print('Actual Monaco detailed quarter-class fill pixels (one z18 tile, not region counts):',present)
-if out:actual.save(Path(out)/'actual-monaco-building-classes-z18.png')
+assert sum(1 for r,g,b,a in actual.getdata() if a==255 and max(r,g,b)<=1)>0
+assert all(max(r,g,b)<=1 for r,g,b,a in actual.getdata() if a==255)
+assert all(tuple(c)==(0,0,0,1) for c in russian['buildings']['style']['feature_fill']['categories'].values())
+assert russian['landuse']['style']['feature_fill']['categories']['unknown']==[1,1,1,1]
+assert russian['rural-settlement']['style']['fill']==russian['landuse']['style']['feature_fill']['categories']['rural']
+print('Actual Monaco detailed black footprints and quarter color separation PASS')
+if out:actual.save(Path(out)/'actual-monaco-black-buildings-z18.png')
 
 
 z=15;n=2**z;lon,lat=7.4245,43.7384

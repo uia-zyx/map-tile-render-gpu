@@ -11,7 +11,7 @@ from pathlib import Path
 HERE=Path(__file__).resolve().parent
 PRESETS=("russian-topo","osm-overview","usgs-civil","european-topo")
 # These two hidden configured sources are optional only for non-Russian drafts.
-PAPER_LAYERS={"paper-background","hillshade-light"}
+PAPER_LAYERS={"paper-background","hillshade-light","rural-settlement"}
 
 def check(ok,msg):
     if not ok: raise ValueError(msg)
@@ -117,7 +117,7 @@ def materialize(base,draft):
     check(draft['view']==base['view'],'presets cannot relocate the example')
     ids=[l['id'] for l in base['layers']]
     check(len(ids)==len(set(ids)) and len(ids)>0,'duplicate/empty base layers')
-    # Only the two known example paper aliases may be omitted. Other
+    # Only these known Russian example aliases may be omitted. Other
     # presets keep their original 26 sources and never activate the extras.
     regular_ids=[id for id in ids if id not in PAPER_LAYERS]
     configured=lambda names:[{'kind':'configured','id':id,'layer_id':id} for id in names]

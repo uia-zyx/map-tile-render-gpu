@@ -222,6 +222,11 @@ jobs:
                   OR (tags->>'map:quarter_basis' LIKE 'material_proxy:%'
                       AND lower(btrim(tags->>'building:material')) IN ('brick','stone','concrete','reinforced_concrete','masonry','concrete_block')
                       AND COALESCE(btrim(tags->>'fireproof'),'')='' AND COALESCE(btrim(tags->>'building:fireproof'),'')='')
+                  OR (kind='landuse' AND tags->>'map:quarter_basis'='contained_buildings_material_majority'
+                      AND tags->>'map:quarter_source_class'='unknown'
+                      AND (tags->>'map:quarter_material_proven_count')::bigint>=2
+                      AND (tags->>'map:quarter_material_area_fraction')::numeric>=0.60
+                      AND NOT (tags ?| ARRAY['building:material','building:fireproof','fireproof']))
                 ),false)
             ) THEN RAISE EXCEPTION 'orange class lacks source evidence'; END IF;
           END $$;

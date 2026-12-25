@@ -6,6 +6,7 @@ from PIL import Image
 base=sys.argv[1]
 source=sys.argv[2]
 sites=json.loads(sys.argv[3])
+study=json.loads(sys.argv[5]) if len(sys.argv)>5 else []
 out=Path(sys.argv[4]);out.mkdir(parents=True,exist_ok=True)
 assert source in ('tula','diagnostic-monaco')
 def get(path):
@@ -25,6 +26,11 @@ layers={entry['id']:entry for entry in json.loads(get('/layers'))}
 assert layers['buildings']['source_id']=='cfo'
 assert layers['paper-background']['min_zoom']==10
 assert layers['buildings']['style']['feature_fill']['field']=='tags.map:quarter_class'
+assert set(tuple(c) for c in layers['buildings']['style']['feature_fill']['categories'].values())=={(0,0,0,1)}
+assert layers['landuse']['max_zoom']==22 and layers['landuse']['style']['feature_fill']['categories']['unknown']==[1,1,1,1]
+assert layers['rural-settlement']['style']['fill']==layers['landuse']['style']['feature_fill']['categories']['rural']
+for l in layers.values():
+    if label:=l['style'].get('label'):assert label['halo']==[1,1,1,1] and label['halo_width']>=1.75
 assert not any(k in layers for k in ('relief','hillshade','contours','heights'))
 for table in ('points','lines','areas','overview_points','overview_lines','overview_areas','mid_buildings'):
     metadata=json.loads(get('/api/catalog/cfo/'+table))
@@ -33,10 +39,17 @@ def png(path):
     image=Image.open(io.BytesIO(get(path))).convert('RGBA')
     assert image.size==(256,256)
     return image
+def visible_at(z):return [k for k,v in layers.items() if v['visible'] and v['min_zoom']<=z<=v['max_zoom']]
 def composite(z,x,y):
-    visible=[k for k,v in layers.items() if v['visible'] and v['min_zoom']<=z<=v['max_zoom']]
+    visible=visible_at(z)
     q=urllib.parse.urlencode(dict(layers=','.join(visible),renderer='cpu',priorities=','.join(map(str,range(len(visible)))),buffer=4))
     return png(f'/composite/{z}/{x}/{y}.png?'+q)
+def same_wms(z,x,y,expected):
+    visible=visible_at(z);origin=20037508.342789244;span=2*origin/2**z
+    bbox=[-origin+x*span,origin-(y+1)*span,-origin+(x+1)*span,origin-y*span]
+    query=urllib.parse.urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX=','.join(map(str,bbox)),WIDTH=256,HEIGHT=256,LAYERS=','.join(visible),STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',DECLUTTER='shared',BUFFER=4,PRIORITIES=','.join(map(str,range(len(visible)))),renderer='cpu'))
+    assert png('/wms?'+query).tobytes()==expected.tobytes()
+    print('Exact single server composite XYZ/WMS RGBA parity at z'+str(z),flush=True)
 assert len(sites)==(2 if source=='tula' else 1)
 for index,site in enumerate(sites):
     lon,lat=site['lon'],site['lat']
@@ -44,15 +57,46 @@ for index,site in enumerate(sites):
     x,y=tile(z,lon,lat)
     building=png(f'/tiles/buildings/{z}/{x}/{y}.png?renderer=cpu')
     assert building.getchannel('A').getbbox(),site
+    assert any(a==255 and max(r,g,b)<=1 for r,g,b,a in building.getdata()),site
+    assert all(max(r,g,b)<=1 for r,g,b,a in building.getdata() if a==255),site
     paper=png(f'/tiles/paper-background/{z}/{x}/{y}.png?renderer=cpu')
     assert paper.getextrema()==((255,255),)*4
     full=composite(z,x,y)
     assert full.getchannel('A').getextrema()==(255,255)
     assert full.getchannel('R').getextrema()[0]<240
+    same_wms(z,x,y,full)
     full.save(out/f'{source}-map-{index}-z{z}.png')
-    building.save(out/f'{source}-building-classes-{index}-z{z}.png')
+    building.save(out/f'{source}-black-buildings-{index}-z{z}.png')
     print(site['name'],z,'native map PASS')
 if source=='tula':
+    # Actual explicit rural polygon and known urban quarter/road crossings.
+    # No synthetic geometry is substituted when a material class is absent.
+    assert any(site['class']=='rural' for site in study)
+    assert any(site['class'] in ('noncombustible','urban_type') for site in study)
+    for site in study:
+        zz=18;xx,yy=tile(zz,site['lon'],site['lat']);cls=site['class']
+        full=composite(zz,xx,yy)
+        same_wms(zz,xx,yy,full)
+        full.save(out/f'tula-real-{cls}-combined-z{zz}.png')
+        if cls=='rural':
+            im=png(f'/tiles/rural-settlement/{zz}/{xx}/{yy}.png?renderer=cpu')
+            expected=tuple(round(v*255) for v in layers['rural-settlement']['style']['fill'])
+            assert any(all(abs(a-b)<=1 for a,b in zip(p,expected)) for p in im.getdata()),site
+            im.save(out/'tula-real-rural-area-z18.png')
+        else:
+            layer=site['layer'];style=layers[layer]['style'];assert style['spatial_mask']['sources'][0]['filter']['field']=='tags.map:quarter_class'
+            path=f'/tiles/{layer}/{zz}/{xx}/{yy}.png?'
+            masked=png(path+'renderer=cpu')
+            override=dict(style);override.pop('spatial_mask')
+            plain=png(path+urllib.parse.urlencode(dict(renderer='cpu',style=json.dumps(override))))
+            quarters=png(f'/tiles/landuse/{zz}/{xx}/{yy}.png?renderer=cpu')
+            target=tuple(round(v*255) for v in layers['landuse']['style']['feature_fill']['categories'][cls])
+            count=sum(1 for m,p,q in zip(masked.getdata(),plain.getdata(),quarters.getdata())
+                      if m!=p and min(m[:3])>=235 and m[3]>=220 and all(abs(a-b)<=3 for a,b in zip(q,target)))
+            assert count>0,(site,count)
+            masked.save(out/f'tula-real-{cls}-white-roads-z18.png')
+            quarters.save(out/f'tula-real-{cls}-quarter-z18.png')
+            print('Actual white road core pixels over proven colored quarter:',cls,count,flush=True)
     # Individual routes identify any remaining over-budget source, then the
     # actual shared composite checks the bigger 1200px label query halo.
     lon,lat=sites[0]['lon'],sites[0]['lat']
@@ -74,7 +118,8 @@ if source=='tula':
             assert layers['mid-buildings']['style']['feature_fill']==layers['buildings']['style']['feature_fill']
             grouped=png(f'/tiles/mid-buildings/{z}/{x}/{y}.png?renderer=cpu')
             assert grouped.getchannel('A').getbbox(),z
-            grouped.save(out/f'tula-class-grouped-buildings-z{z}.png')
+            assert all(max(r,g,b)<=1 for r,g,b,a in grouped.getdata() if a==255),z
+            grouped.save(out/f'tula-black-grouped-buildings-z{z}.png')
         result=composite(z,x,y)
         assert result.getchannel('A').getextrema()==(255,255),z
         assert any(a and max(r,g,b)-min(r,g,b)>8 for r,g,b,a in result.getdata()),z
