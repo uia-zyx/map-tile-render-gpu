@@ -142,7 +142,7 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
         None,fresh,memo,
     )
     .await?;
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> Result<Arc<Scene>> {
         let _permit = source_permit;
         let _meta_guard = meta_guard;
         Ok(Arc::new(Scene::new(j)?))
