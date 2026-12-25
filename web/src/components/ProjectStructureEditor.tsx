@@ -1,6 +1,7 @@
 import {useTranslation,translateIssue} from "../i18n";
 import {useEffect,useRef,useState} from 'react';
 import {Database,Layers3,Trash2,X,ChevronUp,ChevronDown,Upload} from 'lucide-react';
+import {ConnectionsPanel} from './ConnectionsPanel';
 import {CompositionOptions} from './CompositionOptions';
 import {HillshadeOptions} from './HillshadeOptions';
 import {FilterTreeBuilder} from './FilterTreeBuilder';
@@ -10,7 +11,7 @@ import {getJson} from '../api';
 import {normalizeStyle} from '../domain';
 import {ScaleVisibilityOptions} from './ScaleVisibilityOptions';
 import {moveProjectSibling} from '../projectDomain';
-import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,bindingFor,removeNode,duplicateNode,newNodeId,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,effectiveScaleRange,configuredLayer,assetKind,assetTitle,isDemPath,projectLayerIsHillshade,uploadLimit,suggestedSourceId,DATASET_FORMATS,type UploadedAsset,type ActiveInputs,type AssetRef} from '../projectEditDomain';
+import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,bindingFor,removeNode,duplicateNode,newNodeId,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,effectiveScaleRange,configuredLayer,assetKind,assetTitle,isDemPath,projectLayerIsHillshade,uploadLimit,suggestedSourceId,DATASET_FORMATS,isGeoPackage,parseGeoPackageCatalog,type GeoPackageCatalog,type UploadedAsset,type ActiveInputs,type AssetRef} from '../projectEditDomain';
 import type {ProjectDraft,ProjectNode,ProjectSource,Style} from '../types';
 export type StructureIntent={kind:'group'|'layer';parent:string|null}|{kind:'edit';id:string;focus?:'filter'|'properties'};
 type Props={prefix:string;zoom:number;initial:ProjectDraft;mode:'data'|'node';intent?:StructureIntent;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>;onDirty?:(dirty:boolean)=>void};
@@ -20,7 +21,10 @@ export function ProjectStructureEditor(p:Props){
  const ref=useRef<HTMLDialogElement>(null),[draft,setDraft]=useState<ProjectDraft>(p.initial),[inputs,setInputs]=useState<ActiveInputs|null>(null),[assets,setAssets]=useState<AssetRef[]>([]),[loadError,setLoadError]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
  const [sourceKind,setSourceKind]=useState<ProjectSource['kind']>('configured'),[sourceId,setSourceId]=useState(''),[choice,setChoice]=useState(''),[table,setTable]=useState(''),[nodeKind]=useState<ProjectNode['kind']>(p.intent?.kind==='group'?'group':'layer'),[nodeTitle,setNodeTitle]=useState(''),[nodeSource,setNodeSource]=useState(''),[parent,setParent]=useState(p.intent&&p.intent.kind!=='edit'?p.intent.parent??'':''),[selected]=useState(p.intent?.kind==='edit'?p.intent.id:'');
  const [uploadFile,setUploadFile]=useState<File|null>(null),[uploadBusy,setUploadBusy]=useState(false),[uploadMessage,setUploadMessage]=useState<UploadedAsset|null>(null),[uploadError,setUploadError]=useState(''),fileInput=useRef<HTMLInputElement>(null);
- const [dataSource,setDataSource]=useState('');
+ const [gpkgCatalog,setGpkgCatalog]=useState<GeoPackageCatalog|null>(null),[gpkgLayer,setGpkgLayer]=useState('');
+ const gpkg=!!uploadFile&&isGeoPackage(uploadFile.name);
+ const validUpload=!!uploadFile&&uploadFile.size>0&&uploadFile.size<=uploadLimit(uploadFile.name);
+ const [dataSource,setDataSource]=useState(''),sourceAliasInput=useRef<HTMLInputElement>(null);
  const [metadata,setMetadata]=useState<{path:string;data:Meta}|null>(null),[metaError,setMetaError]=useState(''),[filterDraft,setFilterDraft]=useState<FilterDraft|null>(null),[filterOwner,setFilterOwner]=useState(''),[restoreError,setRestoreError]=useState('');
  useEffect(()=>{if(p.mode!=='node')return;const dialog=ref.current;dialog?.showModal();return()=>dialog?.close();},[p.mode]);
  const dirty=JSON.stringify(draft)!==JSON.stringify(p.initial);
@@ -36,21 +40,33 @@ export function ProjectStructureEditor(p:Props){
  const conditionError=currentFilter&&meta?filterError(currentFilter,meta.columns):'';
  const inherited:Array<{title:string;filter:unknown}>=[];for(let parentId=current?.parent;parentId;){const ancestor=flat.find(f=>f.node.id===parentId);if(!ancestor)break;if(ancestor.node.filter!=null)inherited.unshift({title:ancestor.node.title,filter:ancestor.node.filter});parentId=ancestor.parent;}
 
+ function uploadIssue(status:number){
+  const messages:Record<number,string>={400:"Файл не прошёл проверку. Проверьте выбранный слой, геометрию, координатную систему, каналы и размеры снимка.",404:"Проект не найден.",408:"Время загрузки истекло.",409:"Достигнут лимит файлов проекта или обнаружен конфликт. Данные не перезаписаны.",413:"Файл слишком большой.",415:"Допустимы GeoJSON, вектор GeoPackage и геопривязанный GeoTIFF.",429:"Импорт занят. Повторите позже."};
+  return messages[status]??("Не удалось загрузить файл · HTTP "+status);
+ }
+ async function inspectGeoPackage(){
+  if(!uploadFile||!gpkg||!validUpload||uploadBusy)return;
+  setUploadBusy(true);setUploadError('');setUploadMessage(null);setGpkgCatalog(null);setGpkgLayer('');
+  try{
+   const res=await fetch(p.prefix+'/assets/inspect?name='+encodeURIComponent(uploadFile.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:uploadFile});
+   if(!res.ok)throw Error(uploadIssue(res.status));
+   const catalog=parseGeoPackageCatalog(await res.json());setGpkgCatalog(catalog);
+   setGpkgLayer(catalog.layers.length===1?catalog.layers[0].name:'');
+  }catch(e){setUploadError(e instanceof Error?e.message:"Не удалось определить слои GeoPackage");}
+  finally{setUploadBusy(false);}
+ }
  async function uploadDataset(){
-  if(!uploadFile||uploadBusy)return;
-  const limit=uploadLimit(uploadFile.name);
-  if(!limit||!uploadFile.size||uploadFile.size>limit){setUploadError("Выберите GeoJSON до 8 МБ или GeoTIFF до 32 МБ.");return;}
+  if(!uploadFile||uploadBusy||!validUpload||gpkg&&!gpkgCatalog?.layers.some(l=>l.name===gpkgLayer))return;
   setUploadBusy(true);setUploadError('');setUploadMessage(null);
   try{
-   const res=await fetch(p.prefix+'/assets/import?name='+encodeURIComponent(uploadFile.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:uploadFile});
-   if(!res.ok){const messages:Record<number,string>={400:"Файл не прошёл проверку. Проверьте геометрию, координатную систему, каналы и размеры снимка.",404:"Проект не найден.",408:"Время загрузки истекло.",409:"Достигнут лимит файлов проекта или обнаружен конфликт. Данные не перезаписаны.",413:"Файл слишком большой.",415:"Допустимы GeoJSON и геопривязанный GeoTIFF.",429:"Импорт занят. Повторите позже."};throw Error(messages[res.status]??("Не удалось загрузить файл · HTTP "+res.status));}
+   const res=await fetch(p.prefix+'/assets/import?name='+encodeURIComponent(uploadFile.name)+(gpkg?'&layer='+encodeURIComponent(gpkgLayer):''),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:uploadFile});
+   if(!res.ok)throw Error(uploadIssue(res.status));
    const item:UploadedAsset=await res.json();
    if(!assetKind(item)||!item.metadata)throw Error("Некорректный ответ сервера");
    setAssets(previous=>[...previous.filter(a=>a.path!==item.path),item].sort((a,b)=>a.path.localeCompare(b.path)));
    setSourceKind('asset');setChoice(item.path);setSourceId(suggestedSourceId(item.path,draft.sources));setTable('');
-   const meta=item.metadata;
    setUploadMessage(item);
-   setUploadFile(null);if(fileInput.current)fileInput.current.value='';
+   if(!gpkg){setUploadFile(null);if(fileInput.current)fileInput.current.value='';}
   }catch(e){setUploadError(e instanceof Error?e.message:"Не удалось загрузить файл");}
   finally{setUploadBusy(false);}
  }
@@ -100,18 +116,22 @@ export function ProjectStructureEditor(p:Props){
       {loadError&&<div className="notice warning">{translateIssue(t,loadError)}</div>}
       <div className="structure-list">{draft.sources.map(s=><div key={s.id} className="structure-row"><button className={'structure-node'+(dataSource===s.id?' selected':'')} onClick={()=>setDataSource(s.id)}><span><strong>{sourceLabel(s)}</strong><small>{s.id} · {s.kind==='configured'?t("Слой сервера · ")+s.layer_id:s.kind==='catalog'?'PostGIS · '+s.source_id+'/'+s.table_id:t("Файл · ")+s.path.split('/').pop()}</small></span></button><button aria-label={t("Удалить источник ")+s.id} disabled={used(s.id)} onClick={()=>setDraft(d=>({...d,sources:d.sources.filter(x=>x.id!==s.id)}))}><Trash2 size={14}/></button></div>)}</div>
       {sourceInfo&&<div className="data-source-info"><h3>{sourceLabel(sourceInfo)}</h3><p className="small muted">{t("Используется в")} {flat.filter(f=>f.node.kind==='layer'&&f.node.source_id===sourceInfo.id).length} {t("слое(ях).")}</p>{binding?metaError?<p className="notice warning">{translateIssue(t,metaError)}</p>:meta?<><dl className="metadata-grid"><dt>{t("Таблица")}</dt><dd>{meta.schema}.{meta.table}</dd><dt>{t("Геометрия")}</dt><dd>{meta.geometry_type??t("Не определена")}</dd><dt>{t("Координаты")}</dt><dd>EPSG:{meta.srid??'—'}</dd><dt>{t("Поле геометрии")}</dt><dd>{meta.geometry_column??'—'}</dd></dl><h4>{t("Доступные поля для условий")}</h4>{filterable(meta.columns).length?<ul className="source-attributes">{filterable(meta.columns).map(c=><li key={c.name}><strong>{c.name}</strong><span>{({integer:t("Целое число"),number:t("Число"),boolean:t("Да / нет"),text:t("Текст"),uuid:t("Идентификатор")} as Record<string,string>)[c.kind]??c.kind}</span></li>)}</ul>:<p className="small muted">{t("Скалярные поля для фильтра не найдены.")}</p>}</>:<p className="small muted">{t("Получаем сведения о таблице…")}</p>:sourceInfo.kind==='asset'?<p className="small muted">{t("Файл:")} {sourceInfo.path.split('/').pop()}. {assets.find(a=>a.path===sourceInfo.path)?assetTitle(assets.find(a=>a.path===sourceInfo.path)!):t("Файл сохранён в библиотеке проекта.")}</p>:<p className="small muted">{t("Слой локальной серверной карты. SQL-подключение не требуется.")}</p>}</div>}
-      </section><section className="inspector-section"><div className="section-title"><Upload size={15}/> {t("Добавить данные")}</div><details className="inspector-section" open><summary><Upload size={15}/> {t("Загрузить файл в библиотеку")}</summary>
-       <p className="small muted">{t("Вектор GeoJSON (WGS84, до 8 МБ), снимок GeoTIFF с координатной системой (8 бит, до 32 МБ). JPG/PNG без привязки и архивы не поддерживаются.")}</p>
-       <label className="field">{t("Файл")}<input ref={fileInput} aria-label={t("Файл данных проекта")} type="file" accept={DATASET_FORMATS} disabled={uploadBusy} onChange={e=>{setUploadFile(e.target.files?.[0]??null);setUploadError('');setUploadMessage(null);}}/></label>
-       <button className="secondary wide" disabled={!uploadFile||uploadBusy||!uploadLimit(uploadFile.name)||uploadFile.size===0||uploadFile.size>uploadLimit(uploadFile.name)} onClick={()=>void uploadDataset()}>{uploadBusy?t("Проверяем и загружаем…"):t("Загрузить в библиотеку")}</button>
+      </section><section className="inspector-section"><div className="section-title"><Upload size={15}/> {t("Добавить данные")}</div>
+      {inputs&&<ConnectionsPanel sources={inputs.catalog.sources} onSelect={(sid,tid)=>{setSourceKind("catalog");setChoice(sid);setTable(tid);setSourceId(suggestedSourceId(sid+"-"+tid,draft.sources));requestAnimationFrame(()=>sourceAliasInput.current?.focus());}}/><details className="inspector-section" open><summary><Upload size={15}/> {t("Загрузить файл в библиотеку")}</summary>
+       <p className="small muted">{t("GeoJSON (WGS84, до 8 МБ), вектор GeoPackage (один выбранный слой, до 32 МБ), снимок GeoTIFF с координатной системой (8 бит, до 32 МБ). JPG/PNG без геопривязки сначала преобразуйте в GeoTIFF.")}</p>
+       <label className="field">{t("Файл")}<input ref={fileInput} aria-label={t("Файл данных проекта")} type="file" accept={DATASET_FORMATS} disabled={uploadBusy} onChange={e=>{setUploadFile(e.target.files?.[0]??null);setGpkgCatalog(null);setGpkgLayer('');setUploadError('');setUploadMessage(null);}}/></label>
+       {gpkg&&!gpkgCatalog?<button className="secondary wide" disabled={uploadBusy||!validUpload} onClick={()=>void inspectGeoPackage()}>{uploadBusy?t("Проверяем GeoPackage…"):t("Найти векторные слои")}</button>:<>
+       {gpkg&&gpkgCatalog&&<><label className="field">{t("Векторный слой GeoPackage")}<select aria-label={t("Векторный слой GeoPackage")} value={gpkgLayer} disabled={uploadBusy} onChange={e=>{setGpkgLayer(e.target.value);setUploadError('');setUploadMessage(null);}}><option value="">{t("Выберите слой")}</option>{gpkgCatalog.layers.map(l=><option key={l.name} value={l.name}>{l.name} · {l.geometry_type} · EPSG:{l.source_epsg}</option>)}</select></label>
+       <p className="small muted">{t("Выбранный слой преобразуется в WGS84 GeoJSON (до 8 МБ). Исходный контейнер не сохраняется.")} {gpkgCatalog.unsupported_layers>0?t("Недоступно слоёв: {count}.",{count:gpkgCatalog.unsupported_layers}):''}</p></>}
+       <button className="secondary wide" disabled={!validUpload||uploadBusy||gpkg&&!gpkgLayer} onClick={()=>void uploadDataset()}>{uploadBusy?t("Проверяем и загружаем…"):t("Загрузить в библиотеку")}</button></>}
        {uploadFile&&(!uploadLimit(uploadFile.name)||uploadFile.size>uploadLimit(uploadFile.name)||!uploadFile.size)&&<p className="small warning-text">{t("Файл не соответствует допустимому формату или размеру.")}</p>}
-       {uploadMessage&&<p role="status" className="small muted">{t(uploadMessage.created?"Файл сохранён. ":"Файл уже есть в библиотеке. ")}{uploadMessage.metadata.kind==="vector"?uploadMessage.metadata.feature_count+t(" объектов · ")+uploadMessage.metadata.geometry_type:uploadMessage.metadata.width+" × "+uploadMessage.metadata.height+t(" пикселей")}{t(". Добавьте источник и используйте его в любом числе слоёв.")}</p>}
+       {uploadMessage&&<p role="status" className="small muted">{t(uploadMessage.created?"Файл сохранён. ":"Файл уже есть в библиотеке. ")}{uploadMessage.metadata.kind==="vector"?uploadMessage.metadata.feature_count+t(" объектов · ")+uploadMessage.metadata.geometry_type:uploadMessage.metadata.width+" × "+uploadMessage.metadata.height+t(" пикселей")}{uploadMessage.metadata.kind==="vector"&&uploadMessage.metadata.imported_from&&<> · {uploadMessage.metadata.imported_from.layer} · {uploadMessage.metadata.imported_from.source_crs} → EPSG:4326</>}{t(". Добавьте источник и используйте его в любом числе слоёв.")}</p>}
        {uploadError&&<p role="alert" className="notice warning">{translateIssue(t,uploadError)}</p>}
       </details>
       <label className="field">{t("Тип источника")}<select aria-label={t("Тип источника")} value={sourceKind} onChange={e=>{setSourceKind(e.target.value as ProjectSource['kind']);setChoice('');setTable('');}}><option value="configured">{t("Слой серверной карты")}</option><option value="catalog">{t("PostGIS из каталога")}</option><option value="asset">{t("Файл из библиотеки проекта")}</option></select></label>
       <label className="field">{t("Данные")}<select aria-label={t("Разрешённый источник")} value={choice} onChange={e=>{setChoice(e.target.value);setTable('');if(e.target.value)setSourceId(suggestedSourceId(e.target.value,draft.sources));}}><option value="">{t("Выберите")}</option>{sourceKind==='configured'?inputs?.configured.map(l=><option key={l.id} value={l.id}>{l.title} ({l.id})</option>):sourceKind==='catalog'?inputs?.catalog.sources.map(s=><option key={s.id} value={s.id}>{s.title}</option>):assets.map(a=><option key={a.path} value={a.path}>{assetTitle(a)}</option>)}</select></label>
       {sourceKind==='catalog'&&<label className="field">{t("Таблица")}<select aria-label={t("Таблица PostGIS")} value={table} onChange={e=>{setTable(e.target.value);if(e.target.value)setSourceId(suggestedSourceId(e.target.value,draft.sources));}}><option value="">{t("Выберите таблицу")}</option>{availableTable.map(t=><option key={t.id} value={t.id}>{t.schema}.{t.table}</option>)}</select></label>}
-      <label className="field">{t("Имя источника")}<input aria-label={t("Алиас источника")} value={sourceId} onChange={e=>setSourceId(e.target.value)} maxLength={80}/></label>
+      <label className="field">{t("Имя источника")}<input ref={sourceAliasInput} aria-label={t("Алиас источника")} value={sourceId} onChange={e=>setSourceId(e.target.value)} maxLength={80}/></label>
       <button className="secondary wide" disabled={uploadBusy||!inputs||!choice||sourceTaken||!validProjectId(sourceId)||sourceKind==='catalog'&&!table||draft.sources.length>=128} onClick={addSource}>{t("Добавить источник")}</button>
     </section>
    </div></>}

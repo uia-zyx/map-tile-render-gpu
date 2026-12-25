@@ -1,7 +1,7 @@
-//! Strict first-slice ingestion: single-file RFC 7946 and physical GeoTIFF only.
+//! Bounded local ingestion: RFC 7946, selected GeoPackage vector and physical GeoTIFF.
 //! No archives, URL resolution, external sidecars or user-specified GDAL options.
 use anyhow::{ensure, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -20,6 +20,7 @@ const INFO_BYTES: usize = 512 * 1024;
 pub(crate) enum Format {
     Geojson,
     Geotiff,
+    Geopackage,
 }
 impl Format {
     pub(crate) fn from_name(name: &str) -> Result<Self> {
@@ -38,14 +39,15 @@ impl Format {
             .as_deref()
         {
             Some("geojson") => Ok(Self::Geojson),
+            Some("gpkg") => Ok(Self::Geopackage),
             Some("tif" | "tiff") => Ok(Self::Geotiff),
-            _ => anyhow::bail!("only GeoJSON and GeoTIFF supported"),
+            _ => anyhow::bail!("only GeoJSON, vector GeoPackage and GeoTIFF supported"),
         }
     }
     pub(crate) fn limit(self) -> usize {
         match self {
             Self::Geojson => VECTOR_BYTES,
-            Self::Geotiff => RASTER_BYTES,
+            Self::Geotiff | Self::Geopackage => RASTER_BYTES,
         }
     }
     /// Raw elevations have a distinct, server-generated namespace. Normal
@@ -86,7 +88,9 @@ impl Format {
         let stem = stem.trim_matches('_');
         let stem = if stem.is_empty() { "dataset" } else { stem };
         match self {
-            Self::Geojson => format!("data/uploads/{stem}-{}.geojson", &hash[..16]),
+            Self::Geojson | Self::Geopackage => {
+                format!("data/uploads/{stem}-{}.geojson", &hash[..16])
+            }
             Self::Geotiff => format!("images/uploads/{stem}-{}.tif", &hash[..16]),
         }
     }
@@ -98,6 +102,8 @@ pub(crate) enum DatasetMetadata {
         feature_count: usize,
         geometry_type: &'static str,
         crs: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        imported_from: Option<GeoPackageProvenance>,
     },
     Raster {
         width: u64,
@@ -221,7 +227,217 @@ fn vector_metadata(data: &[u8]) -> Result<DatasetMetadata> {
         feature_count: m.feature_count,
         geometry_type: m.geometry_type,
         crs: "EPSG:4326",
+        imported_from: None,
     })
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct GeoPackageLayer {
+    name: String,
+    geometry_type: String,
+    source_epsg: u32,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct GeoPackageCatalog {
+    layers: Vec<GeoPackageLayer>,
+    unsupported_layers: usize,
+}
+#[derive(Debug, Serialize)]
+pub(crate) struct GeoPackageProvenance {
+    format: &'static str,
+    layer: String,
+    source_crs: String,
+    source_sha256: String,
+}
+
+/// Own the entire input in a private local temporary directory. Never pass a
+/// user filename/URL to a format driver. GDAL's dynamic plugins and network
+/// projection downloads are disabled; this is a restricted adapter, not an OS
+/// sandbox for native GDAL/SQLite.
+async fn gpkg_temp(data: &[u8]) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
+    ensure!(
+        data.len() >= 100
+            && data.len() <= RASTER_BYTES
+            && data.starts_with(b"SQLite format 3\0")
+            && &data[68..72] == b"GPKG",
+        "not a physical GeoPackage"
+    );
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("source.gpkg");
+    tokio::fs::write(&path, data).await?;
+    let mut permissions = tokio::fs::metadata(&path).await?.permissions();
+    permissions.set_readonly(true);
+    tokio::fs::set_permissions(&path, permissions).await?;
+    Ok((temp, path))
+}
+
+fn gpkg_command(temp: &std::path::Path, gdal_bindings: bool) -> Command {
+    // Limit both CPU time and process address space before importing anything.
+    // Python and GDAL are already part of the Linux renderer image.
+    let mut command = Command::new("/usr/bin/python3");
+    command.arg("-I");
+    if !gdal_bindings { command.arg("-S"); }
+    command
+        .arg("-c")
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
+        )
+        .env("HOME", temp)
+        .env("TMPDIR", temp)
+        .env("CPL_TMPDIR", temp)
+        .env("GDAL_CONFIG_FILE", temp.join("disabled.conf"))
+        .env("GDAL_DRIVER_PATH", "disable")
+        .env("GDAL_CACHEMAX", "64")
+        .env("GDAL_NUM_THREADS", "1")
+        .env("OPENBLAS_NUM_THREADS","1")
+        .env("OMP_NUM_THREADS","1")
+        .env("MKL_NUM_THREADS","1")
+        .env("GDAL_PAM_ENABLED", "NO")
+        .env("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
+        .env("OGR_SQLITE_LOAD_EXTENSIONS", "")
+        .env("OGR_SQLITE_CACHE", "8")
+        // GDAL 3.8+ Arrow fast path can fail reprojection of batches with
+        // null geometries. Use the classic, checked feature iterator; older
+        // GDAL versions already use it.
+        .env("OGR2OGR_USE_ARROW_API", "NO")
+        .env("PROJ_NETWORK", "OFF")
+        .env("CPL_VSIL_CURL_ALLOWED_EXTENSIONS", ".unsupported")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+const PROCESS_LIMITS: &str = "import resource\nresource.setrlimit(resource.RLIMIT_AS, (768*1024*1024, 768*1024*1024))\nresource.setrlimit(resource.RLIMIT_CPU, (15, 15))\n";
+
+async fn gpkg_output(command: &mut Command, max: usize) -> Result<Vec<u8>> {
+    let mut child = command.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("GeoPackage command stdout unavailable")?;
+    let mut buf = Vec::new();
+    let status = timeout(Duration::from_secs(20), async {
+        stdout.take(max as u64 + 1).read_to_end(&mut buf).await?;
+        ensure!(buf.len() <= max, "GeoPackage command output exceeds limit");
+        Ok::<_, anyhow::Error>(child.wait().await?)
+    })
+    .await??;
+    ensure!(
+        status.success(),
+        "GeoPackage inspection or conversion failed"
+    );
+    Ok(buf)
+}
+
+async fn inspect_gpkg_path(
+    temp: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<GeoPackageCatalog> {
+    let mut command = gpkg_command(temp,false);
+    command
+        .arg(format!(
+            "{PROCESS_LIMITS}{}",
+            include_str!("gpkg_inspect.py")
+        ))
+        .arg(path);
+    let output = gpkg_output(&mut command, INFO_BYTES).await?;
+    let catalog: GeoPackageCatalog = serde_json::from_slice(&output)?;
+    ensure!(
+        !catalog.layers.is_empty() && catalog.layers.len() <= 64,
+        "invalid GeoPackage layer catalog"
+    );
+    Ok(catalog)
+}
+
+pub(crate) async fn inspect_gpkg(data: &[u8]) -> Result<GeoPackageCatalog> {
+    let (temp, path) = gpkg_temp(data).await?;
+    inspect_gpkg_path(temp.path(), &path).await
+}
+
+/// RFC7946 export may split a geometry at the date line; permit the same
+/// geometry family, but never silently accept an unrelated declared type.
+fn declared_geometry_matches(doc: &Value, declared: &str) -> Result<()> {
+    ensure!(
+        doc["type"] == "FeatureCollection",
+        "invalid converted feature collection"
+    );
+    let features = doc["features"]
+        .as_array()
+        .context("missing converted features")?;
+    for f in features {
+        let geometry = f.get("geometry").context("missing converted geometry")?;
+        if geometry.is_null() || declared == "GEOMETRY" {
+            continue;
+        }
+        let kind = geometry["type"]
+            .as_str()
+            .context("missing converted geometry type")?;
+        let same_family = match declared {
+            "POINT" | "MULTIPOINT" => matches!(kind, "Point" | "MultiPoint"),
+            "LINESTRING" | "MULTILINESTRING" => matches!(kind, "LineString" | "MultiLineString"),
+            "POLYGON" | "MULTIPOLYGON" => matches!(kind, "Polygon" | "MultiPolygon"),
+            "GEOMETRYCOLLECTION" => kind == "GeometryCollection",
+            _ => false,
+        };
+        ensure!(
+            same_family,
+            "converted geometry conflicts with declared GeoPackage geometry type"
+        );
+    }
+    Ok(())
+}
+
+async fn normalize_gpkg(
+    data: axum::body::Bytes,
+    layer: &str,
+) -> Result<(axum::body::Bytes, DatasetMetadata)> {
+    let (temp, path) = gpkg_temp(&data).await?;
+    let catalog = inspect_gpkg_path(temp.path(), &path).await?;
+    let selected = catalog
+        .layers
+        .into_iter()
+        .find(|item| item.name == layer)
+        .context("select an eligible GeoPackage layer")?;
+    let source_crs = format!("EPSG:{}", selected.source_epsg);
+    let mut command = gpkg_command(temp.path(),true);
+    command
+        .arg(format!("{PROCESS_LIMITS}{}",include_str!("gpkg_convert.py")))
+        .arg(&path).arg(&selected.name).arg(&source_crs);
+    let output = gpkg_output(&mut command, VECTOR_BYTES).await?;
+    let source_sha256 = Sha256::digest(&data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        let mut doc: Value = serde_json::from_slice(&output)?;
+        declared_geometry_matches(&doc, &selected.geometry_type)?;
+        let provenance = GeoPackageProvenance {
+            format: "geopackage",
+            layer: selected.name,
+            source_crs,
+            source_sha256,
+        };
+        // A non-geometry foreign member records the original selected table,
+        // declared source CRS and container checksum in the immutable asset.
+        doc.as_object_mut()
+            .context("GeoPackage output is not an object")?
+            .insert("map_tile_import".into(), serde_json::to_value(&provenance)?);
+        let normalized = serde_json::to_vec(&doc)?;
+        ensure!(
+            normalized.len() <= VECTOR_BYTES,
+            "normalized vector exceeds limit"
+        );
+        let mut meta = vector_metadata(&normalized)?;
+        if let DatasetMetadata::Vector { imported_from, .. } = &mut meta {
+            *imported_from = Some(provenance);
+        }
+        Ok((axum::body::Bytes::from(normalized), meta))
+    })
+    .await?
 }
 async fn raster_metadata(data: &[u8]) -> Result<DatasetMetadata> {
     ensure!(
@@ -321,15 +537,26 @@ async fn raster_metadata(data: &[u8]) -> Result<DatasetMetadata> {
         bounds_wgs84: bounds,
     })
 }
-pub(crate) async fn validate(
+pub(crate) async fn validate(format:Format,data:axum::body::Bytes)->Result<(axum::body::Bytes,DatasetMetadata)>{
+    validate_selected(format,data,None).await
+}
+pub(crate) async fn validate_selected(
     format: Format,
     data: axum::body::Bytes,
+    layer: Option<&str>,
 ) -> Result<(axum::body::Bytes, DatasetMetadata)> {
     ensure!(
         !data.is_empty() && data.len() <= format.limit(),
         "invalid upload size"
     );
+    ensure!(
+        layer.is_none() || format == Format::Geopackage,
+        "layer applies only to GeoPackage"
+    );
     match format {
+        Format::Geopackage => {
+            normalize_gpkg(data, layer.context("select a GeoPackage layer")?).await
+        }
         Format::Geojson => {
             tokio::task::spawn_blocking(move || {
                 let meta = vector_metadata(&data)?;
@@ -358,10 +585,15 @@ mod tests {
             "a.zip",
             "a.png",
             "a.vrt",
-            "a.gpkg",
         ] {
             assert!(Format::from_name(name).is_err(), "{name}");
         }
+        let gpkg = Format::from_name("Survey.GPKG").unwrap();
+        assert_eq!(gpkg, Format::Geopackage);
+        assert_eq!(gpkg.limit(), RASTER_BYTES);
+        assert!(gpkg
+            .asset_path("Survey.gpkg", b"normalized")
+            .ends_with(".geojson"));
         let bytes = b"{\"type\":\"Point\",\"coordinates\":[30,45]}";
         let f = Format::from_name("Точки.GEOJSON").unwrap();
         let path = f.asset_path("Точки.GEOJSON", bytes);
@@ -385,6 +617,16 @@ mod tests {
         ] {
             assert!(vector_metadata(invalid.as_bytes()).is_err(), "{invalid}");
         }
+    }
+    #[test]
+    fn gpkg_converted_geometry_family_is_checked() {
+        let doc = serde_json::json!({"type":"FeatureCollection","features":[
+            {"geometry":{"type":"MultiPolygon"}},{"geometry":null}
+        ]});
+        assert!(declared_geometry_matches(&doc, "POLYGON").is_ok());
+        assert!(declared_geometry_matches(&doc, "GEOMETRY").is_ok());
+        assert!(declared_geometry_matches(&doc, "POINT").is_err());
+        assert!(declared_geometry_matches(&doc, "GEOMETRYCOLLECTION").is_err());
     }
     #[tokio::test]
     async fn raster_validation_requires_georeferencing() {

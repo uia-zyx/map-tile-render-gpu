@@ -930,6 +930,57 @@ fn preview_bound_filter(
     }
     Ok(filter)
 }
+// An explicit per-alias probe: no caller DSN, host, port, table name or SQL.
+// One unavailable database does not take down the manifest, renderer, or
+// other aliases. Only allowlisted table metadata is inspected in read-only
+// transactions, and PostgreSQL errors/connection details never leave here.
+async fn connection_status(
+    State(catalog):State<Arc<Catalog>>,
+    Path(sid):Path<String>,
+)->std::result::Result<Json<Value>,CatalogError>{
+    if std::env::var("MAP_PUBLIC_VIEWER").as_deref()==Ok("1"){
+        return Err(CatalogError(StatusCode::FORBIDDEN,"connection probes unavailable in public viewer".into()));
+    }
+    let source=catalog.config.sources.iter().find(|s|s.id==sid)
+        .ok_or_else(||CatalogError(StatusCode::NOT_FOUND,"unknown configured connection".into()))?;
+    let not_checked=||source.tables.iter().map(|t|json!({"id":t.id,"status":"not_checked"})).collect::<Vec<_>>();
+    let result=|status:&str,tables:Vec<Value>|Json(json!({
+        "id":source.id,"status":status,"query_mode":"read_only","tables":tables
+    }));
+    let Ok(dsn)=catalog.dsn(source) else {return Ok(result("not_configured",not_checked()));};
+    let Ok(_permit)=catalog.permits.try_acquire() else {return Ok(result("busy",not_checked()));};
+    let started=tokio::time::Instant::now();
+    let deadline=started+METADATA_TIMEOUT;
+    let Ok(Ok((mut client,connection)))=tokio::time::timeout_at(deadline,tokio_postgres::connect(&dsn,NoTls)).await
+        else{return Ok(result("unavailable",not_checked()));};
+    let task=tokio::spawn(async move{let _=connection.await;});
+    let mut tables=Vec::with_capacity(source.tables.len());
+    for table in &source.tables{
+        if tokio::time::Instant::now()>=deadline{
+            tables.push(json!({"id":table.id,"status":"not_checked"}));
+            continue;
+        }
+        let one=tokio::time::timeout_at(deadline,async{
+            let tx=client.build_transaction().read_only(true).start().await.map_err(|_|anyhow!("metadata unavailable"))?;
+            tx.batch_execute("SET LOCAL statement_timeout = '2s'; SET LOCAL lock_timeout = '500ms'; SET LOCAL search_path = pg_catalog, public; SET LOCAL idle_in_transaction_session_timeout = '3s';").await.map_err(|_|anyhow!("metadata unavailable"))?;
+            let meta=inspect_table(&tx,table).await;
+            // Keep each table isolated in its own transaction so an invalid
+            // relation does not poison subsequent valid table probes.
+            tx.rollback().await.map_err(|_|anyhow!("metadata unavailable"))?;
+            meta
+        }).await;
+        tables.push(match one{
+            Ok(Ok(meta))=>json!({"id":table.id,"status":"ready","srid":meta.srid,"geometry_type":meta.geometry_type}),
+            Ok(Err(_))=>json!({"id":table.id,"status":"metadata_unavailable"}),
+            Err(_)=>json!({"id":table.id,"status":"not_checked"}),
+        });
+    }
+    drop(client);task.abort();
+    let status=if tables.iter().all(|t|t["status"]=="ready"){"ready"}else{"partial"};
+    let mut response=result(status,tables);
+    response.0["elapsed_ms"]=json!(started.elapsed().as_millis().min(u128::from(u64::MAX))as u64);
+    Ok(response)
+}
 async fn manifest(State(catalog): State<Arc<Catalog>>) -> Json<Value> {
     Json(catalog.public_manifest())
 }
@@ -964,6 +1015,7 @@ async fn preview(
 pub fn router(catalog: Arc<Catalog>) -> Router {
     Router::new()
         .route("/api/catalog", get(manifest))
+        .route("/api/catalog/connections/{source_id}/status",get(connection_status))
         .route("/api/catalog/{source_id}/{table_id}", get(metadata))
         .route(
             "/api/catalog/{source_id}/{table_id}/query-preview",

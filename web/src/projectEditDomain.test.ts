@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {effectiveScaleRange,addNode,moveNodeRelative,duplicateNode,newNodeId,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,suggestedSourceId} from './projectEditDomain';
+import {effectiveScaleRange,addNode,moveNodeRelative,duplicateNode,newNodeId,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,parseGeoPackageCatalog,suggestedSourceId} from './projectEditDomain';
 import type {ProjectDraft,ProjectNode} from './types';
 describe('project structure',()=>{
  const leaf:ProjectNode={kind:'layer',id:'road',title:'Дороги',source_id:'roads',style:defaultStyle(),visible:true,opacity:1,min_zoom:0,max_zoom:22};
@@ -79,6 +79,9 @@ describe('project file library',()=>{
   expect(assetKind({path:'data/too-big.geojson',size_bytes:8*1024*1024+1})).toBeNull();
   expect(uploadLimit('map.TIFF')).toBe(32*1024*1024);
   expect(uploadLimit('map.zip')).toBe(0);
+  expect(uploadLimit('map.GPKG')).toBe(32*1024*1024);
+  expect(parseGeoPackageCatalog({layers:[{name:'parks',geometry_type:'POLYGON',source_epsg:3857}],unsupported_layers:0}).layers[0].name).toBe('parks');
+  expect(()=>parseGeoPackageCatalog({layers:[{name:'parks',geometry_type:'POLYGON',source_epsg:0}],unsupported_layers:0})).toThrow();
   expect(assetTitle({path:'images/uploads/photo-1234567890abcdef.tif',size_bytes:100})).toContain('photo.tif · Снимок');
   expect(suggestedSourceId('data/uploads/parks-1234567890abcdef.geojson',[{kind:'asset',id:'parks',path:'data/parks.geojson'}])).toBe('parks_2');
  });
