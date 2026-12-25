@@ -134,6 +134,15 @@ with tempfile.TemporaryDirectory() as d:
         ok(b,prefix,active,'PUT')
         assert len(decode(ok(b,prefix+path)[1]))==4
         assert ok(b,path)[1]==raw
+        # The effective scale interval hides geometry before cached source reads or encoding.
+        denom=40075016.685578488/(256*(2**z)*0.00028)
+        active['nodes'][0]['max_scale_denominator']=denom/2
+        ok(b,prefix,active,'PUT')
+        assert ok(b,prefix+path)[1]==b''
+        assert ok(b,path)[1]==raw
+        active['nodes'][0]['max_scale_denominator']=denom
+        ok(b,prefix,active,'PUT')
+        assert len(decode(ok(b,prefix+path)[1]))==4
         # The source mask, hidden geometry and other project scopes remain
         # inaccessible even with opt-in MVT.
         assert request(b,'/api/projects/absent'+path)[0]==404

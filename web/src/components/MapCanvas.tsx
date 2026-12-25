@@ -20,7 +20,7 @@ import {defaults as controls,ScaleLine} from 'ol/control';
 import {unByKey} from 'ol/Observable';
 import {Plus,Minus,Home,SquareDashed,LocateFixed,Layers3,Mountain} from 'lucide-react';
 import type {Bounds,HomeView,Layer,Renderer} from '../types';
-import {clampBounds,HALF,tileUrl} from '../domain';
+import {clampBounds,HALF,tileUrl,layerAtZoom,tileScaleDenominator} from '../domain';
 import {compositeBody,compositeTileUrl,type SharedComposite} from '../sharedComposite';
 import type {TerrainPreview,ContourPreview} from '../terrainPreviewDomain';
 type TileStats={loading:number;loaded:number;errors:number;lastError?:string};
@@ -98,9 +98,9 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
     const tile=new TileLayer({source,visible:l.visible,opacity:l.opacity,minZoom:l.min_zoom-.01,maxZoom:l.max_zoom+.01,preload:0,cacheSize:128});
     entry={layer:tile,url:identity,epoch:props.refreshEpoch,refresh:()=>{cancel();source.refresh();},off:()=>{unByKey(keys);cancel();}};sources.current.set(l.id,entry);m.addLayer(tile);
    }
-   entry.layer.setVisible(l.visible);entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(index);
+   entry.layer.setVisible(l.visible&&(l.id==="@shared"||layerAtZoom(l,zoom)));entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(index);
   });
- },[props.layers,props.renderer,props.prefix,props.shared,props.single]);
+ },[props.layers,props.renderer,props.prefix,props.shared,props.single,zoom]);
  useEffect(()=>{
   const m=map.current,preview=props.terrainPreview;if(!m||!preview)return;
   const url=URL.createObjectURL(preview.blob);
@@ -130,10 +130,10 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const home=()=>{const v=map.current?.getView();if(v)v.animate({center:fromLonLat([props.home.lon,props.home.lat]),zoom:props.home.zoom,duration:180});};
  useImperativeHandle(ref,()=>({extent:()=>{const m=map.current;return m?clampBounds(m.getView().calculateExtent(m.getSize())):null;},currentView:()=>{const v=map.current?.getView(),center=v?.getCenter();if(!v||!center)return null;const [lon,lat]=toLonLat(center);return {lon,lat,zoom:Math.round(v.getZoom()??zoom)};},zoom:()=>Math.round(map.current?.getView().getZoom()??zoom),home,select:()=>callbacks.current.onSelecting(true),fitTerrain:extent=>map.current?.getView().fit(extent,{size:map.current.getSize(),padding:[65,40,65,40],maxZoom:19,duration:250})}));
  const shiftZoom=(delta:number)=>{const v=map.current?.getView();if(v)v.animate({zoom:Math.min(22,Math.max(0,(v.getZoom()??zoom)+delta)),duration:150});};
- const noLayers=!props.contours&&!(props.terrainPreview&&(props.terrainOpacity??.85)>0)&&!props.layers.some(l=>l.visible&&l.opacity>0&&zoom>=l.min_zoom&&zoom<=l.max_zoom);
+ const noLayers=!props.contours&&!(props.terrainPreview&&(props.terrainOpacity??.85)>0)&&!props.layers.some(l=>l.visible&&l.opacity>0&&layerAtZoom(l,zoom));
  return <section className={'map-panel'+(props.paper?' paper':'')} aria-label="Интерактивная карта">
   <div id="map" ref={host} className={'map-canvas'+(props.selecting?' selecting':'')} tabIndex={0} aria-label="Карта EPSG:3857"/>
-  <div className="map-top"><div className="map-chip"><span className="status-dot"/><strong id="zoomLabel">z{zoom}</strong><span>EPSG:3857</span></div><div className="map-chip tile-chip" id="tileStatus" role="status">{stats.loading?'Загрузка · '+stats.loading:'PNG · '+stats.loaded+' получено'}{stats.errors>0&&<span className="danger-text"> · ошибок {stats.errors}</span>}</div>{props.contours&&<div className="map-chip">Горизонтали · {props.contours.interval} м</div>}{props.terrainPreview&&<div className="map-chip" aria-label="Наложение рельефа"><Mountain size={14}/> Отмывка рельефа</div>}</div>
+  <div className="map-top"><div className="map-chip"><span className="status-dot"/><strong id="zoomLabel">z{zoom}</strong><span title="Номинальный масштаб XYZ, пиксель 0,28 мм">1:{Math.round(tileScaleDenominator(zoom)).toLocaleString("ru-RU")}</span><span>EPSG:3857</span></div><div className="map-chip tile-chip" id="tileStatus" role="status">{stats.loading?'Загрузка · '+stats.loading:'PNG · '+stats.loaded+' получено'}{stats.errors>0&&<span className="danger-text"> · ошибок {stats.errors}</span>}</div>{props.contours&&<div className="map-chip">Горизонтали · {props.contours.interval} м</div>}{props.terrainPreview&&<div className="map-chip" aria-label="Наложение рельефа"><Mountain size={14}/> Отмывка рельефа</div>}</div>
   <div className="map-controls">
    <div className="tool-stack"><button title="Приблизить" aria-label="Приблизить" onClick={()=>shiftZoom(1)}><Plus/></button><button title="Отдалить" aria-label="Отдалить" onClick={()=>shiftZoom(-1)}><Minus/></button></div>
    <div className="tool-stack"><button title="Исходный вид" aria-label="Исходный вид" onClick={home}><Home/></button><button title="Выбрать прямоугольник" id="regionTool" aria-label="Выбрать область" aria-pressed={props.selecting} onClick={()=>props.onSelecting(!props.selecting)}><SquareDashed/></button></div>

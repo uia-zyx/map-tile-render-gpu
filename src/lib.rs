@@ -12,6 +12,7 @@ pub mod catalog;
 pub mod labels;
 pub mod marker;
 pub mod project;
+pub mod scale_visibility;
 pub mod shared_overlay;
 
 pub mod pattern;

@@ -318,7 +318,18 @@ pub(super) async fn shared_tile(
     opt: &SharedOptions,
     gpu: bool,
 ) -> ApiResult<image::RgbaImage> {
-    shared_tile_preview(s, tile, ids, opt, gpu, &HashMap::new()).await
+    shared_tile_at_scale(s, tile, ids, opt, gpu, super::scale_visibility::xyz(tile.z)).await
+}
+
+pub(super) async fn shared_tile_at_scale(
+    s: &Shared,
+    tile: Tile,
+    ids: &[String],
+    opt: &SharedOptions,
+    gpu: bool,
+    scale: f64,
+) -> ApiResult<image::RgbaImage> {
+    shared_tile_preview(s, tile, ids, opt, gpu, &HashMap::new(), scale).await
 }
 
 async fn shared_tile_preview(
@@ -328,6 +339,7 @@ async fn shared_tile_preview(
     opt: &SharedOptions,
     gpu: bool,
     overrides: &HashMap<usize, PreviewLayer>,
+    scale: f64,
 ) -> ApiResult<image::RgbaImage> {
     let indices = indices(s, ids)?;
     if indices.len() != opt.priorities.len() {
@@ -353,6 +365,7 @@ async fn shared_tile_preview(
                 > 0.
                 && tile.z >= cfg.min_zoom
                 && tile.z <= cfg.max_zoom
+                && cfg.scale_range().includes(scale)
         });
     let pending = stream::iter(requests)
         .map(|(idx, priority)| async move {
@@ -362,7 +375,9 @@ async fn shared_tile_preview(
                 .and_then(|v| v.style.clone())
                 .unwrap_or_else(|| layer.cfg.style.clone());
             let opacity = draft.and_then(|v| v.opacity).unwrap_or(layer.cfg.opacity);
-            let blend_mode = draft.and_then(|v| v.blend_mode).unwrap_or(layer.cfg.blend_mode);
+            let blend_mode = draft
+                .and_then(|v| v.blend_mode)
+                .unwrap_or(layer.cfg.blend_mode);
             let scene = if matches!(layer.cfg.kind, Kind::Raster | Kind::Hillshade) {
                 None
             } else if let Some(local) = &layer.scene {
@@ -386,7 +401,7 @@ async fn shared_tile_preview(
         let raster_bytes = if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) {
             append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
             flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage).await?;
-            Some(s.tile_wait(idx, tile, gpu).await?)
+            Some(s.tile_wait_scale(idx, tile, gpu, scale).await?)
         } else {
             let mask_id = atlas
                 .resolve(s, idx, tile, style.spatial_mask.as_ref(), true)
@@ -458,7 +473,8 @@ async fn shared_tile_preview(
                     marker,
                 });
             }
-            if opacity == 1. && blend_mode.is_normal() && RoadNetworkMesh::can_group(&scene, &base) {
+            if opacity == 1. && blend_mode.is_normal() && RoadNetworkMesh::can_group(&scene, &base)
+            {
                 let permit = s
                     .permits
                     .clone()
@@ -658,7 +674,15 @@ async fn render_composite(
     })?;
     let img = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        shared_tile_preview(s, tile, ids, opts, gpu, &overrides),
+        shared_tile_preview(
+            s,
+            tile,
+            ids,
+            opts,
+            gpu,
+            &overrides,
+            super::scale_visibility::xyz(tile.z),
+        ),
     )
     .await
     .map_err(|_| {

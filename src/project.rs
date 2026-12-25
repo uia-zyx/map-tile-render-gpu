@@ -145,6 +145,10 @@ pub enum ProjectNode {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filter: Option<FilterExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_scale_denominator: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_scale_denominator: Option<f64>,
         children: Vec<ProjectNode>,
     },
     Layer {
@@ -166,6 +170,10 @@ pub enum ProjectNode {
         min_zoom: u8,
         #[serde(default = "max_zoom")]
         max_zoom: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_scale_denominator: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_scale_denominator: Option<f64>,
     },
 }
 fn yes() -> bool {
@@ -279,6 +287,8 @@ impl ProjectDraft {
                         id: name,
                         title: name_title,
                         filter,
+                        min_scale_denominator,
+                        max_scale_denominator,
                         children,
                     } => {
                         id(name)?;
@@ -287,6 +297,14 @@ impl ProjectDraft {
                         if let Some(f) = filter {
                             f.validate()?;
                         }
+                        ensure!(
+                            crate::scale_visibility::ScaleRange::new(
+                                *min_scale_denominator,
+                                *max_scale_denominator
+                            )
+                            .valid(),
+                            "invalid group scale denominator range"
+                        );
                         visit(children, depth + 1, count, ids, sources)?;
                     }
                     ProjectNode::Layer {
@@ -299,12 +317,22 @@ impl ProjectDraft {
                         opacity,
                         min_zoom,
                         max_zoom,
+                        min_scale_denominator,
+                        max_scale_denominator,
                         ..
                     } => {
                         id(name)?;
                         title(name_title)?;
                         ensure!(ids.insert(name), "duplicate node id");
                         ensure!(sources.contains(source_id.as_str()), "unknown draft source");
+                        ensure!(
+                            crate::scale_visibility::ScaleRange::new(
+                                *min_scale_denominator,
+                                *max_scale_denominator
+                            )
+                            .valid(),
+                            "invalid layer scale denominator range"
+                        );
                         style.validate()?;
                         if let Some(settings) = hillshade {
                             settings.validate()?;

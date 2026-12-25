@@ -49,7 +49,13 @@ pub(super) async fn tile(
     if !supported(layer) {
         return Err(bad("layer is not supported by the geometry-only MVT profile; use PNG or a compatible saved style"));
     }
-    if z < layer.cfg.min_zoom || z > layer.cfg.max_zoom {
+    if z < layer.cfg.min_zoom
+        || z > layer.cfg.max_zoom
+        || !layer
+            .cfg
+            .scale_range()
+            .includes(super::scale_visibility::xyz(z))
+    {
         return Ok(response(Vec::new()));
     }
     // Share existing global render admission; keep the permit across source,

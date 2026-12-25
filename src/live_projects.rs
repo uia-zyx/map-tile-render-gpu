@@ -97,6 +97,8 @@ fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
                     blend_mode: c.blend_mode,
                     min_zoom: c.min_zoom,
                     max_zoom: c.max_zoom,
+                    min_scale_denominator: c.min_scale_denominator,
+                    max_scale_denominator: c.max_scale_denominator,
                 }
             })
             .collect(),
@@ -200,18 +202,33 @@ fn build(
         src: &HashMap<&str, Source>,
         nodes: &[ProjectNode],
         ancestors: &[FilterExpr],
+        scales: crate::scale_visibility::ScaleRange,
         out: &mut Vec<Layer>,
     ) -> Result<()> {
         for node in nodes {
             match node {
                 ProjectNode::Group {
-                    filter, children, ..
+                    filter,
+                    children,
+                    min_scale_denominator,
+                    max_scale_denominator,
+                    ..
                 } => {
                     let mut next = ancestors.to_vec();
                     if let Some(f) = filter {
                         next.push(f.clone())
                     }
-                    visit(base, src, children, &next, out)?;
+                    visit(
+                        base,
+                        src,
+                        children,
+                        &next,
+                        scales.intersect(crate::scale_visibility::ScaleRange::new(
+                            *min_scale_denominator,
+                            *max_scale_denominator,
+                        )),
+                        out,
+                    )?;
                 }
                 ProjectNode::Layer {
                     id,
@@ -225,7 +242,13 @@ fn build(
                     blend_mode,
                     min_zoom,
                     max_zoom,
+                    min_scale_denominator,
+                    max_scale_denominator,
                 } => {
+                    let mut effective = scales.intersect(crate::scale_visibility::ScaleRange::new(
+                        *min_scale_denominator,
+                        *max_scale_denominator,
+                    ));
                     let mut inherited = ancestors.to_vec();
                     if let Some(f) = filter {
                         inherited.push(f.clone())
@@ -237,6 +260,7 @@ fn build(
                     {
                         Source::Configured(i) => {
                             let l = &base.layers[*i];
+                            effective = effective.intersect(l.cfg.scale_range());
                             let binding = if let Some(mut b) = l.catalog_leaf.clone() {
                                 if let Some(f) = b.filter.take() {
                                     inherited.insert(0, f)
@@ -337,6 +361,8 @@ fn build(
                             blend_mode: *blend_mode,
                             min_zoom: *min_zoom,
                             max_zoom: *max_zoom,
+                            min_scale_denominator: effective.min,
+                            max_scale_denominator: effective.max,
                             style: style.clone(),
                             hillshade: effective_hillshade,
                         },
@@ -349,7 +375,14 @@ fn build(
         }
         Ok(())
     }
-    visit(base, &src, &draft.nodes, &[], &mut layers)?;
+    visit(
+        base,
+        &src,
+        &draft.nodes,
+        &[],
+        Default::default(),
+        &mut layers,
+    )?;
     let patterns = match store.optional_pattern_root(k)? {
         Some(path) => PatternStore::at(&path)?,
         None => PatternStore::disabled(),
@@ -984,6 +1017,140 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         rgba(&b)
+    }
+    #[tokio::test]
+    async fn scale_denominator_projects_wms_source_cache_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = crate::scale_visibility::xyz(0);
+        std::fs::write(dir.path().join("data.geojson"), polygon().to_string()).unwrap();
+        std::fs::write(dir.path().join("scale-config.json"),json!({"renderer":"cpu","layers":[{"id":"same","title":"Same","kind":"geojson","path":"data.geojson","style":{"fill":[0.,1.,0.,1.]},"min_scale_denominator":n*0.7,"max_scale_denominator":n*0.95}]}).to_string()).unwrap();
+        let base = Arc::new(
+            App::new(&dir.path().join("scale-config.json"))
+                .await
+                .unwrap(),
+        );
+        let root = dir.path().join("projects");
+        let store = ProjectStore::new(Some(root.clone())).unwrap();
+        let routes = router(store, base.clone());
+        assert_eq!(
+            call(
+                &routes,
+                "POST",
+                "/api/projects/scale",
+                Some(create_body("Scale"))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let mut d = get_active(&routes, "scale").await;
+        let mut leaf = d["nodes"][0].clone();
+        leaf["min_scale_denominator"] = json!(n * 0.6);
+        d["nodes"] = json!([{"kind":"group","id":"limits","title":"Limits","max_scale_denominator":n*0.9,"children":[leaf]}]);
+        let (st, b) = call(&routes, "PUT", "/api/projects/scale", Some(d)).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let meta = value(
+            &call(&routes, "GET", "/api/projects/scale/layers", None)
+                .await
+                .1,
+        );
+        let same_scale =
+            |v: &Value, expected: f64| assert!((v.as_f64().unwrap() / expected - 1.).abs() < 1e-12);
+        // The leaf attempts a broader range, but the source min and group max win.
+        same_scale(&meta[0]["min_scale_denominator"], n * 0.7);
+        same_scale(&meta[0]["max_scale_denominator"], n * 0.9);
+        let mut rejected = get_active(&routes, "scale").await;
+        rejected["nodes"][0]["max_scale_denominator"] = json!(-1.);
+        assert_eq!(
+            call(&routes, "PUT", "/api/projects/scale", Some(rejected))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let xyz = "/api/projects/scale/tiles/same/1/0/0.png?renderer=cpu";
+        let fully_transparent = |b: &[u8]| {
+            image::load_from_memory(b)
+                .unwrap()
+                .to_rgba8()
+                .pixels()
+                .all(|p| p[3] == 0)
+        };
+        let (st, b) = call(&routes, "GET", xyz, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(fully_transparent(&b)); // hidden XYZ must not cache blank for the WMS
+        assert_eq!(read_tile(&routes, "scale").await[3], 0);
+        let preview_path = "/api/projects/scale/composite/1/0/0.png";
+        let preview_body = json!({"layers":[{"id":"same","opacity":0.5}],"renderer":"cpu","buffer":4,"priorities":[0]});
+        let (st, hidden_preview) =
+            call(&routes, "POST", preview_path, Some(preview_body.clone())).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&hidden_preview)
+        );
+        assert!(fully_transparent(&hidden_preview));
+        let shared_path = "/api/projects/scale/composite/1/0/0.png?renderer=cpu&layers=same";
+        let (st, hidden_saved) = call(&routes, "GET", shared_path, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(fully_transparent(&hidden_saved));
+
+        let wms = |size| {
+            format!("/api/projects/scale/wms?SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1&SRS=EPSG:3857&BBOX=-20037508.34,-20037508.34,20037508.34,20037508.34&WIDTH={size}&HEIGHT={size}&LAYERS=same&FORMAT=image/png&STYLES=&TRANSPARENT=TRUE&renderer=cpu")
+        };
+        // Source z1 nominal denominator is outside the leaf range, but the
+        // 320x320 output denominator is 0.8*z0, within the project range.
+        let (st, b) = call(&routes, "GET", &wms(320), None).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(
+            image::load_from_memory(&b)
+                .unwrap()
+                .to_rgba8()
+                .get_pixel(160, 160)
+                .0,
+            [0, 255, 0, 255]
+        );
+        let (st, shared) = call(
+            &routes,
+            "GET",
+            &format!("{}&DECLUTTER=shared", wms(320)),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&shared));
+        assert_eq!(
+            image::load_from_memory(&shared)
+                .unwrap()
+                .to_rgba8()
+                .get_pixel(160, 160)
+                .0,
+            [0, 255, 0, 255]
+        );
+        let (st, b) = call(&routes, "GET", xyz, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(fully_transparent(&b)); // no cache leak
+        let (st, hidden_saved) = call(&routes, "GET", shared_path, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(fully_transparent(&hidden_saved));
+        let (st, hidden_preview) = call(&routes, "POST", preview_path, Some(preview_body)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(fully_transparent(&hidden_preview));
+
+        for size in [256, 512] {
+            let (st, b) = call(&routes, "GET", &wms(size), None).await;
+            assert_eq!(st, StatusCode::OK);
+            assert!(fully_transparent(&b));
+        }
+        let (st,_)=call(&routes,"POST","/api/projects/scale/exports/xyz",Some(json!({"zoom":1,"tile_range":{"x_min":0,"x_max":0,"y_min":0,"y_max":0},"layers":[{"id":"same"}],"renderer":"cpu"}))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let fresh = router(ProjectStore::new(Some(root)).unwrap(), base);
+        let stored = get_active(&fresh, "scale").await;
+        same_scale(&stored["nodes"][0]["max_scale_denominator"], n * 0.9);
+        same_scale(
+            &stored["nodes"][0]["children"][0]["min_scale_denominator"],
+            n * 0.6,
+        );
+        assert_eq!(read_tile(&fresh, "scale").await[3], 0);
     }
     #[tokio::test]
     async fn trusted_presets_materialize_scoped_symbols_and_render() {

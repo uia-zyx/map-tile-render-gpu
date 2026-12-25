@@ -1,5 +1,5 @@
 import {normalizeBlendMode} from "./blendDomain";
-import type {Bounds,ExportCaps,FontFace,Layer,Renderer,Rgba,Style,Template,TileRange,Generalization,FeatureZoom,PointDeclutter,BuildingAggregation,PointAssetStyle,LineOptions,RoadOptions} from './types';
+import type {Bounds,ExportCaps,FontFace,Layer,Renderer,Rgba,Style,Template,TileRange,Generalization,FeatureZoom,PointDeclutter,BuildingAggregation,PointAssetStyle,LineOptions,RoadOptions,ScaleRange} from './types';
 export const HALF=20037508.342789244,WORLD=HALF*2,MAX_ZOOM=22;
 export const clamp=(n:number,min:number,max:number)=>Math.max(min,Math.min(max,n));
 export const STYLE_KEY='map-tile-gpu.styles.v1';
@@ -16,14 +16,35 @@ export function availableFonts(raw:unknown):FontFace[]{
 
 
 export const defaultBuildingAggregation:BuildingAggregation={min_zoom:0,max_zoom:13,cell_px:1,gap_px:2,max_footprint_px:8,barrier_width_px:1.5,reference_latitude:0};
+export const tileScaleDenominator=(zoom:number)=>WORLD/(256*2**zoom)/.00028;
+export const validScaleRange=(r:ScaleRange)=>[r.min_scale_denominator,r.max_scale_denominator].every(v=>v==null||Number.isFinite(v)&&v>0)&&(r.min_scale_denominator==null||r.max_scale_denominator==null||r.min_scale_denominator<r.max_scale_denominator);
+export const intersectScaleRanges=(a:ScaleRange,b:ScaleRange):ScaleRange=>({
+ min_scale_denominator:a.min_scale_denominator==null?b.min_scale_denominator:b.min_scale_denominator==null?a.min_scale_denominator:Math.max(a.min_scale_denominator,b.min_scale_denominator),
+ max_scale_denominator:a.max_scale_denominator==null?b.max_scale_denominator:b.max_scale_denominator==null?a.max_scale_denominator:Math.min(a.max_scale_denominator,b.max_scale_denominator),
+});
+export const wmsScaleDenominator=(b:Bounds,w:number,h:number)=>Math.sqrt((b[2]-b[0])/w)*Math.sqrt((b[3]-b[1])/h)/.00028;
+export const scaleIncludes=(r:ScaleRange,n:number)=>{
+ const above=(v:number)=>n-v>Number.EPSILON*8*Math.max(Math.abs(n),Math.abs(v));
+ return (r.min_scale_denominator==null||above(r.min_scale_denominator))&&(r.max_scale_denominator==null||!above(r.max_scale_denominator));
+};
+export const formatScale=(n:number)=>'1:'+n.toLocaleString('ru-RU',{maximumFractionDigits:3});
+export function scaleRangeLabel(r:ScaleRange):string {
+ if(!validScaleRange(r))return 'Нет общего диапазона';
+ const {min_scale_denominator:near,max_scale_denominator:far}=r;
+ if(near==null&&far==null)return 'На всех масштабах';
+ if(near==null)return 'Не дальше '+formatScale(far!);
+ if(far==null)return 'Дальше '+formatScale(near);
+ return 'Дальше '+formatScale(near)+' · не дальше '+formatScale(far);
+}
+export const layerAtZoom=(l:Pick<Layer,'min_zoom'|'max_zoom'>&ScaleRange,z:number)=>z>=l.min_zoom&&z<=l.max_zoom&&scaleIncludes(l,tileScaleDenominator(z));
 export const nominalScale=(zoom:number,latitude:number)=>WORLD/(256*2**zoom)*Math.cos(latitude*Math.PI/180)/.00028;
 /** Matches geometry.rs::Style::aggregate, plus the studio layer's visibility gate.
  * This reports rule eligibility, never claims particular features were grouped. */
-export function buildingAggregationState(style:Style,zoom:number,layer:Pick<Layer,'min_zoom'|'max_zoom'|'visible'|'opacity'>){
+export function buildingAggregationState(style:Style,zoom:number,layer:Pick<Layer,'min_zoom'|'max_zoom'|'visible'|'opacity'>&ScaleRange){
  const a=style.building_aggregation;
  if(!a)return 'none';
  if(!layer.visible||layer.opacity<=0)return 'hidden';
- if(zoom<layer.min_zoom||zoom>layer.max_zoom)return 'layer-zoom';
+ if(!layerAtZoom(layer,zoom))return 'layer-zoom';
  if(!style.generalize)return 'generalize-off';
  if(style.fill[3]<=0)return 'transparent-fill';
  if(style.pattern||style.hatch||style.casing||style.dash||style.feature_fill||style.spatial_mask)return 'complex-style';
@@ -167,7 +188,7 @@ export function normalizeLayers(raw:unknown,previous:Layer[]):Layer[]{
  const next:Layer[]=raw.flatMap(o=>{
   if(!o||typeof o.id!=='string'||!o.id||seen.has(o.id)||typeof o.title!=='string')return [];
   seen.add(o.id);const p=prior.get(o.id),style=normalizeStyle(o.style),min=clamp(Number.isInteger(o.min_zoom)?o.min_zoom:0,0,MAX_ZOOM),max=clamp(Number.isInteger(o.max_zoom)?o.max_zoom:MAX_ZOOM,min,MAX_ZOOM);
-  return [{mvtEligible:o.mvt_eligible===true,id:o.id,title:o.title,kind:typeof o.kind==='string'?o.kind:'unknown',visible:p?.visible??o.visible!==false,opacity:p?.opacity??clamp(Number.isFinite(o.opacity)?o.opacity:1,0,1),serverOpacity:clamp(Number.isFinite(o.opacity)?o.opacity:1,0,1),blend_mode:p?.blend_mode??normalizeBlendMode(o.blend_mode),serverBlendMode:normalizeBlendMode(o.blend_mode),min_zoom:min,max_zoom:max,style,override:style?p?.override??null:null,geometry_type:typeof o.geometry_type==='string'?o.geometry_type:undefined,feature_count:Number.isSafeInteger(o.feature_count)&&o.feature_count>=0?o.feature_count:undefined,source_id:typeof o.source_id==='string'?o.source_id:undefined,table_id:typeof o.table_id==='string'?o.table_id:undefined,filter:o.filter}];
+  return [{mvtEligible:o.mvt_eligible===true,id:o.id,title:o.title,kind:typeof o.kind==='string'?o.kind:'unknown',visible:p?.visible??o.visible!==false,opacity:p?.opacity??clamp(Number.isFinite(o.opacity)?o.opacity:1,0,1),serverOpacity:clamp(Number.isFinite(o.opacity)?o.opacity:1,0,1),blend_mode:p?.blend_mode??normalizeBlendMode(o.blend_mode),serverBlendMode:normalizeBlendMode(o.blend_mode),min_zoom:min,max_zoom:max,min_scale_denominator:Number.isFinite(o.min_scale_denominator)&&o.min_scale_denominator>0?o.min_scale_denominator:undefined,max_scale_denominator:Number.isFinite(o.max_scale_denominator)&&o.max_scale_denominator>0?o.max_scale_denominator:undefined,style,override:style?p?.override??null:null,geometry_type:typeof o.geometry_type==='string'?o.geometry_type:undefined,feature_count:Number.isSafeInteger(o.feature_count)&&o.feature_count>=0?o.feature_count:undefined,source_id:typeof o.source_id==='string'?o.source_id:undefined,table_id:typeof o.table_id==='string'?o.table_id:undefined,filter:o.filter}];
  });
  const index=new Map(previous.map((l,i)=>[l.id,i]));return next.sort((a,b)=>(index.get(a.id)??1e9)-(index.get(b.id)??1e9));
 }

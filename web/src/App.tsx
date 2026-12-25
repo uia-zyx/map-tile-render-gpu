@@ -122,7 +122,7 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
    </div>
   </div>
   {assistantOpen&&<dialog className="project-ai-dialog" ref={assistantDialog} aria-label="ИИ · оформление проекта" onCancel={e=>{e.preventDefault();setAssistantOpen(false)}}><header className="project-ai-dialog-head"><strong>ИИ · оформление проекта</strong><button className="icon-btn" aria-label="Закрыть ИИ" onClick={()=>setAssistantOpen(false)}><X size={18}/></button></header><div className="project-ai-dialog-scroll"><Suspense fallback={<p className="notice" role="status">Загрузка ИИ-редактора…</p>}><AssistantPanel key={scope||"demo"} prefix={prefix} active={true} layers={layers} selected={selected} onPatch={patch} onProjectApply={applyAiProject}/></Suspense></div></dialog>}
-  {structure&&project&&<ProjectStructureEditor prefix={prefix} initial={mergeProjectLayers(project,layers)} onClose={()=>setStructure(false)} onApply={applyStructure}/>}
+  {structure&&project&&<ProjectStructureEditor zoom={zoom} prefix={prefix} initial={mergeProjectLayers(project,layers)} onClose={()=>setStructure(false)} onApply={applyStructure}/>}
   <footer className="statusbar"><span><Box size={13}/> XYZ PNG · 256×256 · EPSG:3857</span><span className="backend-label">{health?.software?'Программный адаптер (не аппаратный GPU)':health?.adapter||health?.backend||'Адаптер не определён'}</span><span className="status-docs">WMS 1.1.1 / 1.3.0</span></footer>
  </div>;
 }

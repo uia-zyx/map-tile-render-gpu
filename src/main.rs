@@ -14,6 +14,7 @@ mod request_guard;
 mod source_cache;
 mod terrain;
 mod tile_cache;
+use map_tile_render_gpu::scale_visibility;
 mod web;
 mod wms;
 use anyhow::{bail, Context, Result};
@@ -82,9 +83,18 @@ struct LayerConfig {
     #[serde(default = "max_zoom")]
     max_zoom: u8,
     #[serde(default)]
+    min_scale_denominator: Option<f64>,
+    #[serde(default)]
+    max_scale_denominator: Option<f64>,
+    #[serde(default)]
     style: Style,
     #[serde(default)]
     hillshade: Option<HillshadeSettings>,
+}
+impl LayerConfig {
+    fn scale_range(&self) -> scale_visibility::ScaleRange {
+        scale_visibility::ScaleRange::new(self.min_scale_denominator, self.max_scale_denominator)
+    }
 }
 fn yes() -> bool {
     true
@@ -266,6 +276,9 @@ impl App {
             {
                 bail!("invalid zoom or opacity")
             }
+            if !c.scale_range().valid() {
+                bail!("invalid layer scale denominator range");
+            }
             if let Some(preset) = conf.builtin_preset {
                 if !matches!(c.kind, Kind::Raster | Kind::Hillshade) {
                     builtin::style(preset, &c.id, &mut c.style)?;
@@ -392,17 +405,27 @@ impl App {
         style: Option<Style>,
         gpu: bool,
     ) -> ApiResult<Arc<Vec<u8>>> {
-        self.tile_admitted(id, tile, style, gpu, false, None).await
+        self.tile_admitted(
+            id,
+            tile,
+            style,
+            gpu,
+            false,
+            None,
+            scale_visibility::xyz(tile.z),
+        )
+        .await
     }
-    // WMS has a bounded, timed work queue. Waiting here (rather than returning
-    // a transient 503) allows it to share the same global tile budget with XYZ.
-    async fn tile_wait(
+    // WMS and shared tiles share the global tile budget.
+    async fn tile_wait_scale(
         self: &Arc<Self>,
         id: usize,
         tile: Tile,
         gpu: bool,
+        scale: f64,
     ) -> ApiResult<Arc<Vec<u8>>> {
-        self.tile_admitted(id, tile, None, gpu, true, None).await
+        self.tile_admitted(id, tile, None, gpu, true, None, scale)
+            .await
     }
     async fn tile_admitted(
         self: &Arc<Self>,
@@ -412,8 +435,13 @@ impl App {
         gpu: bool,
         wait: bool,
         prepared_scene: Option<Arc<Scene>>,
+        scale: f64,
     ) -> ApiResult<Arc<Vec<u8>>> {
         let l = &self.layers[id];
+        // Eligibility is per request, so do not read/write the tile cache when hidden.
+        if !l.cfg.scale_range().includes(scale) {
+            return Ok(transparent_tile());
+        }
         let key = tile_cache::Key::Layer(id, tile, gpu);
         if style.is_none() {
             if let Some(data) = self.cache.lock().unwrap().get_fresh(&key) {
@@ -633,7 +661,7 @@ async fn label_font_preview(Query(face): Query<labels::FontFace>) -> ApiResult<R
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
     Json(s.layers.iter().map(|l|{
         let c=&l.cfg;
-        let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"blend_mode":c.blend_mode,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom,"mvt_eligible":mvt::supported(l)});
+        let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"blend_mode":c.blend_mode,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom,"min_scale_denominator":c.min_scale_denominator,"max_scale_denominator":c.max_scale_denominator,"mvt_eligible":mvt::supported(l)});
         if matches!(c.kind,Kind::Hillshade){val["hillshade"]=serde_json::to_value(c.hillshade.clone().unwrap_or_default()).unwrap();}
         if !matches!(c.kind,Kind::Raster|Kind::Hillshade){val["style"]=serde_json::to_value(&c.style).unwrap();}
         if let Some(scene)=&l.scene {

@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,suggestedSourceId} from './projectEditDomain';
+import {effectiveScaleRange,addNode,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,suggestedSourceId} from './projectEditDomain';
 import type {ProjectDraft,ProjectNode} from './types';
 describe('project structure',()=>{
  const leaf:ProjectNode={kind:'layer',id:'road',title:'Дороги',source_id:'roads',style:defaultStyle(),visible:true,opacity:1,min_zoom:0,max_zoom:22};
@@ -14,6 +14,17 @@ describe('project structure',()=>{
   expect(validateProjectTree(draft,null)).toBeNull();
   const safe=stripUnscopedAssets({...defaultStyle(),pattern:{asset_id:'a'.repeat(64),size:18,gap:5,angle:0,opacity:1},point_asset:{asset_id:'b'.repeat(64),size:16,unit:'px',dpi:96,anchor:'center',angle:0,opacity:1}});
   expect(safe).not.toHaveProperty('pattern');expect(safe).not.toHaveProperty('point_asset');
+ });
+ it('intersects inherited/configured scale bounds without widening source or reviving disjoint ranges',()=>{
+  const bounded={...leaf,min_scale_denominator:10000};
+  const d:ProjectDraft={title:'Карта',sources:[{id:'roads',kind:'configured',layer_id:'base'}],nodes:[{kind:'group',id:'transport',title:'Транспорт',max_scale_denominator:20000,children:[bounded]}]};
+  const inputs={configured:[{id:'base',title:'base',kind:'geojson',visible:true,opacity:1,min_zoom:0,max_zoom:22,min_scale_denominator:12000,max_scale_denominator:30000,style:defaultStyle(),override:null}],catalog:{sources:[],trees:[]}} as Parameters<typeof layerZoomBounds>[2];
+  expect(effectiveScaleRange('road',d,inputs)).toEqual({min_scale_denominator:12000,max_scale_denominator:20000});
+  expect(validateProjectTree(d,inputs)).toBeNull();
+  const disjoint={...d,nodes:updateNode(d.nodes,'transport',n=>({...n,max_scale_denominator:8000}))};
+  expect(effectiveScaleRange('road',disjoint,inputs)).toEqual({min_scale_denominator:12000,max_scale_denominator:8000});
+  expect(validateProjectTree(disjoint,inputs)).toBeNull(); // valid individual ranges, never visible
+  expect(validateProjectTree({...d,nodes:updateNode(d.nodes,'road',n=>({...n,min_scale_denominator:-1}))},inputs)).toContain('Масштабы должны');
  });
  it('narrows configured-source layer zooms inclusively and preserves unrelated tree/styles',()=>{
   if(leaf.kind!=='layer')throw Error('fixture');

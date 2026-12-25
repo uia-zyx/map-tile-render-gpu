@@ -1,6 +1,7 @@
 import {validHillshadeSettings} from './hillshadeDomain';
 import {isBlendMode} from "./blendDomain";
-import type {ProjectDraft,ProjectNode,ProjectSource,Style,Layer,Catalog} from './types';
+import type {ProjectDraft,ProjectNode,ProjectSource,Style,Layer,Catalog,ScaleRange} from './types';
+import {validScaleRange,intersectScaleRanges} from "./domain";
 export type ActiveInputs={configured:Layer[];catalog:Catalog};
 export type AssetRef={path:string;size_bytes:number};
 export type UploadedAsset=AssetRef&{created:boolean;metadata:{kind:'vector';feature_count:number;geometry_type:string;crs:string}|{kind:'raster';width:number;height:number;bands:number;bounds_wgs84:number[]}};
@@ -75,6 +76,18 @@ export function layerZoomBounds(node:LayerNode,draft:ProjectDraft,inputs:ActiveI
 export function validLayerZoom(node:LayerNode,bounds:[number,number]|null):boolean{
  return !!bounds&&Number.isInteger(node.min_zoom)&&Number.isInteger(node.max_zoom)&&node.min_zoom>=bounds[0]&&node.max_zoom<=bounds[1]&&node.min_zoom<=node.max_zoom;
 }
+/** The renderer intersects group, leaf, and configured source restrictions. */
+export function effectiveScaleRange(id:string,draft:ProjectDraft,inputs:ActiveInputs|null):ScaleRange{
+ const flat=flatNodes(draft.nodes),node=flat.find(f=>f.node.id===id);
+ if(!node)return {};
+ let result:ScaleRange=node.node, parent=node.parent;
+ while(parent!==null){const p=flat.find(f=>f.node.id===parent);if(!p)break;result=intersectScaleRanges(result,p.node);parent=p.parent;}
+ if(node.node.kind==='layer'){
+  const source=draft.sources.find(s=>s.id===(node.node as LayerNode).source_id);
+  if(source?.kind==='configured'){const base=inputs?.configured.find(l=>l.id===source.layer_id);if(base)result=intersectScaleRanges(result,base);}
+ }
+ return result;
+}
 export function validateProjectTree(draft:ProjectDraft,inputs:ActiveInputs|null):string|null{
  const flat=flatNodes(draft.nodes),sources=new Set(draft.sources.map(s=>s.id));
  if(!draft.title.trim()||new TextEncoder().encode(draft.title).length>256)return 'Введите название проекта.';
@@ -82,6 +95,7 @@ export function validateProjectTree(draft:ProjectDraft,inputs:ActiveInputs|null)
  if(sources.size!==draft.sources.length||draft.sources.some(s=>!validProjectId(s.id)))return 'Идентификаторы источников должны быть уникальными.';
  if(new Set(flat.map(f=>f.node.id)).size!==flat.length||flat.some(f=>!validProjectId(f.node.id)||!f.node.title.trim()))return 'Идентификаторы узлов должны быть уникальными; название обязательно.';
  if(flat.some(f=>f.node.kind==='layer'&&!sources.has(f.node.source_id)))return 'Слой ссылается на отсутствующий источник.';
+ if(flat.some(f=>!validScaleRange(f.node)))return 'Масштабы должны быть положительными. Граница приближения должна быть ближе границы отдаления.';
  if(flat.some(f=>f.node.kind==='layer'&&!validLayerZoom(f.node,layerZoomBounds(f.node,draft,inputs))))return 'Масштабы слоя должны быть целыми z0–22, в пределах разрешённого источника и от меньшего к большему.';
  if(flat.some(f=>f.node.kind==='layer'&&f.node.blend_mode!==undefined&&!isBlendMode(f.node.blend_mode)))return 'Недопустимый режим смешивания.';
  if(flat.some(f=>f.node.kind==='layer'&&f.node.hillshade!==undefined&&(configuredLayer(f.node,draft,inputs)?.kind!=='hillshade'||!validHillshadeSettings(f.node.hillshade))))return 'Недопустимые параметры отмывки рельефа.';

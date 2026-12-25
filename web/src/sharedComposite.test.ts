@@ -1,5 +1,6 @@
 import {describe,it,expect} from 'vitest';
 import type {Layer} from './types';
+import {tileScaleDenominator} from './domain';
 import {sharedSelection,compositeBody,compositeIsDraft,rasterMapStyle,vectorMapStyle,compositeTileUrl,applyWmsShared,possibleSharedOverlay,sharedLayerLimit,roadNetworkGroups} from './sharedComposite';
 const layer=(id:string):Layer=>({id,title:id,kind:'geojson',opacity:1,serverOpacity:1,visible:true,min_zoom:0,max_zoom:22,style:null,override:null});
 describe('shared composition',()=>{
@@ -66,6 +67,19 @@ describe('shared composition',()=>{
   expect(style.layers.map(l=>l.id)).toEqual(['dem','basic:fill','basic:line','basic:circle','masked']);
   expect(style.layers[1]).toMatchObject({'source-layer':'data',type:'fill',minzoom:14,paint:{'fill-color':'#ff0000','fill-opacity':.5}});
   expect(style.metadata['map-tile-studio:raster-fallback']).toEqual(['masked']);
+ });
+ it('bounds external MVT and PNG source and style zoom to effective denominators, omitting impossible intervals',()=>{
+  const bounded={...layer('bounded'),min_scale_denominator:tileScaleDenominator(14),max_scale_denominator:tileScaleDenominator(11)};
+  const vector={...bounded,mvtEligible:true,style:{fill:[1,0,0,1],stroke:[0,0,0,1],point:[0,0,1,1],width:1,radius:2,generalize:false}} as Layer;
+  const impossible={...bounded,id:'impossible',min_scale_denominator:tileScaleDenominator(11)};
+  const mixed=vectorMapStyle([vector,impossible],'cpu','/api/projects/m','http://localhost:8080');
+  expect(mixed.sources.bounded).toMatchObject({type:'vector',minzoom:11,maxzoom:13});
+  expect(mixed.layers.every(l=>l.minzoom===11&&l.maxzoom===14)).toBe(true);
+  expect(mixed.sources).not.toHaveProperty('impossible');
+  const png=rasterMapStyle([bounded,impossible],'cpu','','http://localhost:8080');
+  expect(png.sources.bounded).toMatchObject({minzoom:11,maxzoom:13});
+  expect(png.layers[0]).toMatchObject({minzoom:11,maxzoom:14});
+  expect(png.sources).not.toHaveProperty('impossible');
  });
  it('groups only adjacent saved opaque road layers and preserves intervening layers',()=>{
  const road=(id:string)=>({...layer(id),style:{fill:[0,0,0,0],stroke:[0,0,0,1],point:[0,0,0,0],width:1,radius:0,generalize:false,road_attributes:true}} as Layer);

@@ -382,6 +382,7 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
         )
     })?;
     let p = plan(&req);
+    let scale = super::scale_visibility::wms(req.bbox, req.width, req.height);
     let mut mosaic = RgbaImage::new((p.x1 - p.x0 + 1) * SIZE, (p.y1 - p.y0 + 1) * SIZE);
     // Process a bounded number of independent spatial tiles at once. Within
     // each tile, preserve requested layer order and exactly the same blend.
@@ -412,8 +413,10 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
             jobs.spawn(async move {
                 let tile = Tile::new(p.z, x, y).map_err(super::bad)?;
                 if let Some(shared) = shared {
-                    let out =
-                        super::composite::shared_tile(&s, tile, &shared.0, &shared.1, gpu).await?;
+                    let out = super::composite::shared_tile_at_scale(
+                        &s, tile, &shared.0, &shared.1, gpu, scale,
+                    )
+                    .await?;
                     return Ok::<_, super::ApiError>((x, y, out));
                 }
                 let mut out = RgbaImage::new(SIZE, SIZE);
@@ -421,7 +424,11 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
                 while i < layers.len() {
                     let (idx, opacity) = layers[i];
                     let cfg = &s.layers[idx].cfg;
-                    if opacity == 0. || p.z < cfg.min_zoom || p.z > cfg.max_zoom {
+                    if opacity == 0.
+                        || p.z < cfg.min_zoom
+                        || p.z > cfg.max_zoom
+                        || !cfg.scale_range().includes(scale)
+                    {
                         i += 1;
                         continue;
                     }
@@ -438,7 +445,12 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
                         while end < layers.len() {
                             let (idx, a) = layers[end];
                             let c = &s.layers[idx].cfg;
-                            if a == 0. || p.z < c.min_zoom || p.z > c.max_zoom || road(end) {
+                            if a == 0.
+                                || p.z < c.min_zoom
+                                || p.z > c.max_zoom
+                                || !c.scale_range().includes(scale)
+                                || road(end)
+                            {
                                 end += 1;
                             } else {
                                 break;
@@ -452,12 +464,15 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
                             .collect();
                         let opts = super::composite::SharedOptions::parse(ids.len(), None, None)
                             .map_err(super::bad)?;
-                        let img = super::composite::shared_tile(&s, tile, &ids, &opts, gpu).await?;
+                        let img = super::composite::shared_tile_at_scale(
+                            &s, tile, &ids, &opts, gpu, scale,
+                        )
+                        .await?;
                         for (dst, src) in out.pixels_mut().zip(img.pixels()) {
                             composite(dst, *src, 1.);
                         }
                     } else {
-                        let bytes = s.tile_wait(idx, tile, gpu).await?;
+                        let bytes = s.tile_wait_scale(idx, tile, gpu, scale).await?;
                         let img = image::load_from_memory(bytes.as_ref())
                             .map_err(|e| super::fail(e.into()))?
                             .to_rgba8();

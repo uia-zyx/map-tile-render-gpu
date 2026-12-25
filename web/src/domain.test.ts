@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan,wmsFailureMessage,pointAssetPreviewLayout,pointAssetSizeForPixels,clampPointAssetSize,pointAssetPixels,validLabelFields,buildingAggregationState,buildingClosingGap} from './domain';
+import {formatScale,scaleRangeLabel,tileScaleDenominator,validScaleRange,scaleIncludes,layerAtZoom,availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan,wmsFailureMessage,pointAssetPreviewLayout,pointAssetSizeForPixels,clampPointAssetSize,pointAssetPixels,validLabelFields,buildingAggregationState,buildingClosingGap} from './domain';
 const style={fill:[.1,.2,.3,.4],stroke:[0,0,0,1],point:[1,0,0,1],width:1,radius:3,generalize:true};
 describe('cartographic client invariants',()=>{
  it('normalizes categorical fill and point outlines without dropping them during basic edits',()=>{
@@ -18,6 +18,28 @@ describe('cartographic client invariants',()=>{
   expect(mergeBasicStyle(base,normalizeStyle(style)!)).toMatchObject({spatial_mask});
   expect(normalizeStyle({...style,spatial_mask:{...spatial_mask,sources:[{...spatial_mask.sources[0],buffer_m:101}]}})).toBeNull();
   expect(normalizeStyle({...style,spatial_mask:{...spatial_mask,sources:[{...spatial_mask.sources[0],operation:'exclude'}]}})).toBeNull();
+ });
+ it('uses MapServer scale boundaries and keeps optional metadata through reload',()=>{
+  const n=tileScaleDenominator(12);
+  expect(scaleIncludes({min_scale_denominator:n},n)).toBe(false);
+  expect(scaleIncludes({max_scale_denominator:n},n)).toBe(true);
+  expect(scaleIncludes({min_scale_denominator:n,max_scale_denominator:n*2},n*1.1)).toBe(true);
+  expect(scaleIncludes({min_scale_denominator:n,max_scale_denominator:n*2},n*2.1)).toBe(false);
+  expect(validScaleRange({min_scale_denominator:0})).toBe(false);
+  expect(validScaleRange({min_scale_denominator:n,max_scale_denominator:n})).toBe(false);
+  const a=normalizeLayers([{id:'a',title:'A',kind:'vector',min_scale_denominator:n,max_scale_denominator:n*2}],[])[0];
+  expect(layerAtZoom(a,12)).toBe(false);expect(layerAtZoom(a,11)).toBe(true);
+ });
+ it('describes the near/far gates in user-facing map language',()=>{
+  const text=(s:string)=>s.replace(/\s/g,' ');
+  expect(text(formatScale(25000))).toBe('1:25 000');
+  expect(scaleRangeLabel({})).toBe('На всех масштабах');
+  expect(text(scaleRangeLabel({min_scale_denominator:10000}))).toBe('Дальше 1:10 000');
+  expect(text(scaleRangeLabel({max_scale_denominator:50000}))).toBe('Не дальше 1:50 000');
+  expect(text(scaleRangeLabel({min_scale_denominator:10000,max_scale_denominator:50000}))).toBe('Дальше 1:10 000 · не дальше 1:50 000');
+  expect(scaleRangeLabel({min_scale_denominator:50000,max_scale_denominator:10000})).toBe('Нет общего диапазона');
+  expect(scaleIncludes({min_scale_denominator:10000,max_scale_denominator:50000},10000)).toBe(false);
+  expect(scaleIncludes({min_scale_denominator:10000,max_scale_denominator:50000},50000)).toBe(true);
  });
  it('supports full Monaco WMS and estimates bounded server source zoom',()=>{
   const bbox:[number,number,number,number]=[826895.7719890364,5425041.6455121,827201.520102177,5425347.393625241];

@@ -7,10 +7,11 @@ import {buildFilter,filterError,filterSummary,newCondition,restoreFilter,type Fi
 import {defaultHillshadeSettings} from '../hillshadeDomain';
 import {getJson} from '../api';
 import {normalizeStyle} from '../domain';
+import {ScaleVisibilityOptions} from './ScaleVisibilityOptions';
 import {moveProjectSibling} from '../projectDomain';
-import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,removeNode,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,configuredLayer,assetKind,assetTitle,uploadLimit,suggestedSourceId,DATASET_FORMATS,type UploadedAsset,type ActiveInputs,type AssetRef} from '../projectEditDomain';
+import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,removeNode,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,effectiveScaleRange,configuredLayer,assetKind,assetTitle,uploadLimit,suggestedSourceId,DATASET_FORMATS,type UploadedAsset,type ActiveInputs,type AssetRef} from '../projectEditDomain';
 import type {ProjectDraft,ProjectNode,ProjectSource,Style} from '../types';
-type Props={prefix:string;initial:ProjectDraft;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>};
+type Props={prefix:string;zoom:number;initial:ProjectDraft;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>};
 type Meta={columns:FilterColumn[]};
 export function ProjectStructureEditor(p:Props){
  const ref=useRef<HTMLDialogElement>(null),[draft,setDraft]=useState<ProjectDraft>(p.initial),[inputs,setInputs]=useState<ActiveInputs|null>(null),[assets,setAssets]=useState<AssetRef[]>([]),[loadError,setLoadError]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
@@ -60,7 +61,7 @@ export function ProjectStructureEditor(p:Props){
   else {
    const source=draft.sources.find(s=>s.id===nodeSource);if(!source)return;
    const base=source.kind==='configured'?inputs?.configured.find(l=>l.id===source.layer_id):undefined;
-   node={kind:'layer',id:nodeId,title:nodeTitle.trim(),source_id:source.id,style:stripUnscopedAssets(normalizeStyle(base?.style)??defaultStyle()),visible:base?.visible??true,opacity:base?.opacity??1,blend_mode:base?.blend_mode??"normal",min_zoom:base?.min_zoom??0,max_zoom:base?.max_zoom??22};
+   node={kind:'layer',id:nodeId,title:nodeTitle.trim(),source_id:source.id,style:stripUnscopedAssets(normalizeStyle(base?.style)??defaultStyle()),visible:base?.visible??true,opacity:base?.opacity??1,blend_mode:base?.blend_mode??"normal",min_zoom:base?.min_zoom??0,max_zoom:base?.max_zoom??22,min_scale_denominator:base?.min_scale_denominator,max_scale_denominator:base?.max_scale_denominator};
   }
   setDraft(d=>({...d,nodes:addNode(d.nodes,parent||null,node)}));setSelected(nodeId);setNodeId('');setNodeTitle('');setError('');
  }
@@ -71,6 +72,7 @@ export function ProjectStructureEditor(p:Props){
  }
  const leaf=current?.node.kind==='layer'?current.node:null,zoomBounds=leaf?layerZoomBounds(leaf,draft,inputs):null;
  const base=leaf?configuredLayer(leaf,draft,inputs):undefined;
+ const effective=current?effectiveScaleRange(current.node.id,draft,inputs):{};
  const zoomChoices=(lo:number,hi:number)=>Array.from({length:Math.max(0,hi-lo+1)},(_,i)=>lo+i);
  function setLayerZoom(key:'min_zoom'|'max_zoom',zoom:number){
   if(!leaf||!zoomBounds||!Number.isInteger(zoom)||zoom<zoomBounds[0]||zoom>zoomBounds[1]||key==='min_zoom'&&zoom>leaf.max_zoom||key==='max_zoom'&&zoom<leaf.min_zoom)return;
@@ -116,6 +118,7 @@ export function ProjectStructureEditor(p:Props){
     <div className="field-grid"><button className="secondary" aria-label="Отрисовать узел выше" disabled={moveProjectSibling(draft.nodes,current.node.id,1)===draft.nodes} onClick={()=>setDraft(d=>({...d,nodes:moveProjectSibling(d.nodes,current.node.id,1)}))}><ChevronUp size={15}/> Выше</button><button className="secondary" aria-label="Отрисовать узел ниже" disabled={moveProjectSibling(draft.nodes,current.node.id,-1)===draft.nodes} onClick={()=>setDraft(d=>({...d,nodes:moveProjectSibling(d.nodes,current.node.id,-1)}))}><ChevronDown size={15}/> Ниже</button></div><p className="small muted">Порядок меняется среди соседних узлов. Группа перемещается целиком; слой остаётся в своей группе и сохраняет наследуемые фильтры.</p>
     {leaf&&<><div className="section-title">Масштабы видимости слоя</div>{zoomBounds?<><div className="field-grid"><label className="field">Минимальный масштаб слоя<select aria-label="Минимальный масштаб слоя" value={leaf.min_zoom} onChange={e=>setLayerZoom('min_zoom',Number(e.target.value))}>{zoomChoices(zoomBounds[0],Math.min(zoomBounds[1],leaf.max_zoom)).map(z=><option key={z} value={z}>z{z}</option>)}</select></label><label className="field">Максимальный масштаб слоя<select aria-label="Максимальный масштаб слоя" value={leaf.max_zoom} onChange={e=>setLayerZoom('max_zoom',Number(e.target.value))}>{zoomChoices(Math.max(zoomBounds[0],leaf.min_zoom),zoomBounds[1]).map(z=><option key={z} value={z}>z{z}</option>)}</select></label></div><p className="small muted">Слой виден от z{leaf.min_zoom} до z{leaf.max_zoom} включительно; допустимо источником z{zoomBounds[0]}–{zoomBounds[1]}. При меньшем z карта более обзорная. Применяется к XYZ, WMS и ZIP после активации.</p></>:<p className="small warning-text">Не удалось определить допустимые масштабы источника.</p>}</>}
     {leaf&&<CompositionOptions value={leaf.blend_mode} opacity={leaf.opacity} disabled={busy} onChange={patch=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>n.kind==='layer'?{...n,...patch}:n)}))}/>}
+    <ScaleVisibilityOptions range={current.node} effective={effective} zoom={p.zoom} onChange={patch=>{setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>({...n,...patch}))}));setError('');}}/>
     {leaf&&base?.kind==='hillshade'&&<>
      <HillshadeOptions value={leaf.hillshade??base.hillshade??defaultHillshadeSettings()} disabled={busy} onChange={hillshade=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>n.kind==='layer'?{...n,hillshade}:n)}))}/>
      {leaf.hillshade&&<button className="secondary wide" disabled={busy} onClick={()=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>{if(n.kind!=='layer')return n;const {hillshade:_,...rest}=n;return rest;})}))}>Восстановить настройки источника</button>}

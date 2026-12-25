@@ -1,7 +1,7 @@
 import {useMemo,useState} from 'react';
 import {Database,Layers3,ChevronDown,ChevronUp,RefreshCw,Search,Image,Square,MapPin,FolderOpen} from 'lucide-react';
 import type {Catalog, CatalogNode,Layer} from '../types';
-import {hex,kindLabel} from '../domain';
+import {hex,kindLabel,layerAtZoom} from '../domain';
 type TreeProps={projectNodes?:CatalogNode[];layers:Layer[];catalog:Catalog|null;selected:string|null;onSelect:(id:string)=>void;onPatch:(id:string,p:Partial<Layer>)=>void;onOrder:(id:string,delta:number)=>void;canOrder?:(id:string,delta:number)=>boolean;onRefresh:()=>void;onToggleMany:(ids:string[],visible:boolean)=>void;loading:boolean;error?:string;zoom:number};
 function ids(nodes:CatalogNode[]):string[]{return nodes.flatMap(n=>n.kind==='layer'?[n.layer_id]:ids(n.children))}
 export function LayerTree(p:TreeProps){
@@ -12,7 +12,7 @@ export function LayerTree(p:TreeProps){
  const fallback=useMemo(()=>{const groups=new Map<string,Layer[]>();for(const l of p.layers){const v=groups.get(l.kind)||[];v.push(l);groups.set(l.kind,v);}return groups;},[p.layers]);
  function leaf(id:string,filter?:unknown){
   const found=known.get(id);if(!found||placed.has(id)||!matches(found.l))return null;
-  placed.add(id);const {l,i}=found,style=l.override||l.style,visible=l.visible,atZoom=p.zoom>=l.min_zoom&&p.zoom<=l.max_zoom;
+  placed.add(id);const {l,i}=found,style=l.override||l.style,visible=l.visible,atZoom=layerAtZoom(l,p.zoom);
   return <div key={id} className={'layer-row'+(p.selected===id?' selected':'')+(!atZoom?' outside-zoom':'')}>
    <div className="layer-main"><input type="checkbox" checked={visible} aria-label={'Видимость: '+l.title} onChange={e=>p.onPatch(id,{visible:e.target.checked})}/>
     <button className="layer-name" onClick={()=>p.onSelect(id)} title={l.id}><span className="layer-symbol" style={style?{background:hex(style.fill[3]>.05?style.fill:style.stroke[3]>.05?style.stroke:style.point),borderColor:hex(style.stroke)}:{}}>{!style?<Image size={13}/>:l.geometry_type?.toLowerCase().includes('point')?<MapPin size={12}/>:<Square size={13}/>}</span><span><strong>{l.title}</strong><small>{l.id}{l.feature_count!==undefined?' · '+l.feature_count.toLocaleString('ru-RU')+' объектов':''}{filter?' · фильтр':''}{!atZoom?' · вне масштаба':''}</small></span></button><span className="order-number" title="Порядок отрисовки">{i+1}</span>

@@ -195,8 +195,16 @@ fn plan(app: &Shared, req: ExportRequest) -> ApiResult<Plan> {
         }
         let idx = *app.ids.get(&layer.id).ok_or_else(|| bad("unknown layer"))?;
         let cfg = &app.layers[idx].cfg;
-        if shared.is_none() && (req.zoom < cfg.min_zoom || req.zoom > cfg.max_zoom) {
-            return Err(bad("layer unavailable at requested zoom"));
+        if shared.is_none()
+            && (req.zoom < cfg.min_zoom
+                || req.zoom > cfg.max_zoom
+                || !cfg
+                    .scale_range()
+                    .includes(super::scale_visibility::xyz(req.zoom)))
+        {
+            return Err(bad(
+                "layer unavailable at requested zoom or scale denominator",
+            ));
         }
         if layer
             .opacity
