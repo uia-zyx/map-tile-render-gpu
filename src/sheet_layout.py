@@ -386,6 +386,98 @@ def orientation_selftest():
         raise ValueError("WMM2025 reference sample failed")
     print(json.dumps(dict(convergence=[a,b,c],magnetic=m),ensure_ascii=False))
 
+def write_sheet_pdf(p,req,d,ops,grid_ops,quadpoly,fonts,metrics,paper,grid,ink,accent,label,thin):
+    """Hybrid print PDF: native projected map strip images; real drawn PDF
+    paths and text. The map is *not* falsely advertised as vector geometry."""
+    import cairo
+    n=p["pixels"];mx,my,mw,mh=p["map_rect"];unit=72.0/p["dpi"]
+    surface=cairo.PDFSurface("sheet.pdf",n*unit,n*unit)
+    surface.set_metadata(cairo.PDF_METADATA_TITLE,label)
+    surface.set_metadata(cairo.PDF_METADATA_SUBJECT,
+        f"Hybrid cartographic sheet: projected raster map + vector collar; {p['crs']}; 1:{p['scale']}; {p['dpi']} DPI; "+str(req.get("attribution") or ""))
+    surface.set_metadata(cairo.PDF_METADATA_KEYWORDS,"Hybrid PDF; saved map; raster map; vector marginalia; "+str(p["projected_bbox"]))
+    def color(ctx,c):
+        if len(c)==4:ctx.set_source_rgba(*(x/255 for x in c))
+        else:ctx.set_source_rgb(*(x/255 for x in c))
+    def path(ctx,pts):
+        ctx.new_path();ctx.move_to(*pts[0])
+        for pt in pts[1:]:ctx.line_to(*pt)
+    def line(ctx,pts,c,w):
+        path(ctx,pts);color(ctx,c);ctx.set_line_width(w);ctx.stroke()
+    def rect(ctx,b,fill,outline,w):
+        x,y,r,bottom=b;ctx.new_path();ctx.rectangle(x,y,r-x,bottom-y)
+        if fill:
+            color(ctx,fill)
+            if outline:ctx.fill_preserve()
+            else:ctx.fill()
+        if outline:color(ctx,outline);ctx.set_line_width(w);ctx.stroke()
+    def text(ctx,x,y,t,fo,c,anchor,halo=0):
+        # Use the same FreeType face and Pillow anchor metrics used to reserve
+        # collision-free boxes. Cairo emits embedded, searchable text.
+        f=fonts[fo];family="DejaVu Serif" if "Serif" in f.path else "DejaVu Sans"
+        ctx.save();ctx.select_font_face(family,cairo.FONT_SLANT_NORMAL,cairo.FONT_WEIGHT_BOLD if "Bold" in f.path else cairo.FONT_WEIGHT_NORMAL)
+        ctx.set_font_size(f.size)
+        a,b,r,bottom=metrics.textbbox((x,y),t,font=f,anchor=anchor)
+        e=ctx.text_extents(t)
+        if e.width<=0 or e.height<=0:ctx.restore();return
+        sx=(r-a)/e.width;sy=(bottom-b)/e.height
+        if not (0<sx<3 and 0<sy<3):ctx.restore();return
+        ctx.translate(a,b);ctx.scale(sx,sy);ctx.move_to(-e.x_bearing,-e.y_bearing)
+        if halo:
+            ctx.text_path(t);color(ctx,paper);ctx.set_line_width(halo*2);ctx.set_line_join(cairo.LINE_JOIN_ROUND);ctx.stroke()
+            ctx.move_to(-e.x_bearing,-e.y_bearing)
+        color(ctx,c);ctx.show_text(t);ctx.restore()
+    def page():
+        ctx=cairo.Context(surface);ctx.scale(unit,unit);color(ctx,paper);ctx.paint();return ctx
+    ctx=page();ctx.save()
+    if quadpoly:path(ctx,quadpoly);ctx.close_path()
+    else:ctx.rectangle(mx,my,mw,mh)
+    ctx.clip()
+    # Read bounded strips rather than allocating a 100MP RGB(A) page. Cairo
+    # stores each strip as a compressed PDF image at native output density.
+    for start in range(0,mh,128):
+        # A few identical rows overlap neighbouring strips. PDF viewers
+        # quantise image transforms independently; overlap prevents white
+        # hairlines between two abutting image rectangles at arbitrary zoom.
+        y=max(0,start-3);sh=min(mh,start+128+3)-y
+        raw=d.ReadRaster(0,y,mw,sh,buf_type=gdal.GDT_Byte,band_list=[1,2,3,4],buf_pixel_space=4,buf_line_space=4*mw,buf_band_space=1)
+        tile=Image.frombytes("RGBA",(mw,sh),bytes(raw));rgb=Image.new("RGB",(mw,sh),paper)
+        rgb.paste(tile,(0,0),tile.getchannel("A"))
+        arr=bytearray(rgb.tobytes("raw","BGRX" if sys.byteorder=="little" else "XRGB"))
+        raster=cairo.ImageSurface.create_for_data(arr,cairo.FORMAT_RGB24,mw,sh)
+        ctx.set_source_surface(raster,mx,my+y);ctx.get_source().set_filter(cairo.FILTER_NEAREST);ctx.paint()
+    for a,b in grid_ops:line(ctx,[a,b],grid,thin)
+    ctx.restore()
+    for op in ops:
+        if op[0]=="line":_,pts,c,w=op;line(ctx,pts,c,w)
+        elif op[0]=="rect":_,b,fill,outline,w=op;rect(ctx,b,fill,outline,w)
+        else:_,x,y,t,fo,c,anchor,halo=op;text(ctx,x,y,t,fo,c,anchor,halo)
+    ctx.show_page()
+    if req.get("legend_page"):
+        # A separate page avoids moving, shrinking or falsifying the map's
+        # physical scale. Swatches identify saved layers, not a purported
+        # exhaustive legend of categorized/conditional map symbols.
+        sov=req["template"]=="soviet";ctx=page()
+        text(ctx,n*.5,n*.045,"Слои карты" if sov else "Map layer key","title",accent,"mt")
+        text(ctx,n*.5,n*.09,"Условные образцы сохранённых слоёв; не полная легенда объектов" if sov else "Representative saved-layer swatches; not an exhaustive feature legend","body",ink,"mt")
+        text(ctx,n*.5,n*.12,f"{p['crs']}   •   1 : {p['scale']:,}".replace(","," "),"heading",ink,"mt")
+        entries=req["legend"]
+        for i,item in enumerate(entries):
+            col,row=divmod(i,16);x=n*(.055+.47*col);y=n*(.175+.044*row)
+            c=item.get("color",[.6,.6,.6,1]);swatch=tuple(round(max(0,min(1,k))*255) for k in c[:4]);w=max(1,n*.0005)
+            rect(ctx,(x,y,x+n*.034,y+n*.025),swatch,ink,w)
+            title=str(item["title"])
+            maxwidth=n*.375
+            while title and fonts["body"].getlength(title)>maxwidth:title=title[:-1]
+            if title!=item["title"] and title:title=title[:-1]+"…"
+            text(ctx,x+n*.045,y,title,"body",ink,"lt")
+        if req.get("attribution"):
+            source=str(req["attribution"])
+            while source and fonts["micro"].getlength(source)>n*.90:source=source[:-1]
+            text(ctx,n*.5,n*.96,source,"micro",ink,"mt")
+        ctx.show_page()
+    surface.finish()
+
 def write_sheet(p, req):
     vrt(p)
     n=p["pixels"]; mx,my,mw,mh=p["map_rect"]; x0,y0,x1,y1=p["projected_bbox"]; mpp=p["mpp"]
@@ -669,6 +761,10 @@ def write_sheet(p, req):
         # does not need to print its non-data relief status in the collar.
         displayed=source.removesuffix(" Рельеф не подключён.")
         txt(n//2,int(n*.994),fit(displayed,"micro",n*.96),"micro",ink,"mb")
+    if req.get("output_format")=="pdf":
+        write_sheet_pdf(p,req,d,ops,grid_ops,quadpoly,fonts,metrics,paper,grid,ink,accent,label,thin)
+        d=None
+        return
     # Each strip contains at most 64×10000×4 bytes for image data.
     with open("sheet.png","wb") as f:
         f.write(b"\x89PNG\r\n\x1a\n")
@@ -746,6 +842,10 @@ if __name__=="__main__":
     try:
         mode=sys.argv[1]
         if mode=="check":print("ok")
+        elif mode=="check_pdf":
+            import cairo
+            if not cairo.HAS_PDF_SURFACE:raise ValueError("PDF backend unavailable")
+            print("ok")
         elif mode=="orientation_check":orientation_selftest()
         elif mode=="plan":print(json.dumps(plan(json.load(sys.stdin)),ensure_ascii=False))
         elif mode=="registry":print(json.dumps(registry(),ensure_ascii=False))

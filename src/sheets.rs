@@ -42,6 +42,8 @@ pub struct Request {
     #[serde(default)] family:Option<String>,
     #[serde(default)] zone:Option<u8>,
     #[serde(default)] series:Option<String>,
+    #[serde(default)] format:Option<String>,
+    #[serde(default)] legend_page:bool,
 }
 impl Request {
     fn validate(&self)->ApiResult<()> {
@@ -67,14 +69,18 @@ impl Request {
         }
         if self.order.as_deref().is_some_and(|o| !matches!(o,"saved"|"civil")) || self.priorities.as_ref().is_some_and(|v|v.len()!=self.layers.len()){return Err(bad("invalid sheet order or layer priorities"));}
         if self.series.as_deref().is_some_and(|x|!matches!(x,"auto"|"custom")) || self.crs.as_ref().is_some_and(|x|x.len()>16) || self.family.as_ref().is_some_and(|x|x.len()>32) {return Err(bad("invalid sheet projection or series selection"));}
+        if self.format.as_deref().is_some_and(|x|!matches!(x,"png"|"pdf")) || self.legend_page && self.format.as_deref()!=Some("pdf") {
+            return Err(bad("unsupported sheet output format or legend page"));
+        }
         Ok(())
     }
+    fn pdf(&self)->bool { self.format.as_deref()==Some("pdf") }
 }
 pub(super) async fn invoke(mode:&str,input:&Value,cwd:Option<&Path>,duration:Duration)->ApiResult<Vec<u8>> {
     let mut cmd=Command::new(PYTHON);
     cmd.arg("-c").arg(SCRIPT).arg(mode).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     if let Some(dir)=cwd {cmd.current_dir(dir);}
-    let mut child=cmd.spawn().map_err(|e|{tracing::warn!(error=%e,"sheet helper unavailable");ApiError(StatusCode::SERVICE_UNAVAILABLE,"sheet export requires Python 3, GDAL and Pillow".into())})?;
+    let mut child=cmd.spawn().map_err(|e|{tracing::warn!(error=%e,"sheet helper unavailable");ApiError(StatusCode::SERVICE_UNAVAILABLE,"sheet export requires Python 3, GDAL and Pillow (Cairo for PDF)".into())})?;
     if let Some(mut stdin)=child.stdin.take(){
         stdin.write_all(&serde_json::to_vec(input).map_err(|e|fail(e.into()))?).await.map_err(|e|fail(e.into()))?;
     }
@@ -93,17 +99,21 @@ pub(super) async fn invoke(mode:&str,input:&Value,cwd:Option<&Path>,duration:Dur
 pub(super) async fn helper_available()->bool {
     !super::request_guard::public_viewer_enabled() && invoke("check",&json!({}),None,Duration::from_secs(8)).await.is_ok()
 }
+async fn pdf_available()->bool {
+    invoke("check_pdf",&json!({}),None,Duration::from_secs(8)).await.is_ok()
+}
 pub(super) fn acquire_export_job()->ApiResult<tokio::sync::OwnedSemaphorePermit>{
     JOB.get_or_init(||Arc::new(Semaphore::new(1))).clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"another large export is active; retry".into()))
 }
 pub async fn capabilities()->Json<Value>{
     let available=helper_available().await;
+    let formats=if available && pdf_available().await {vec!["png","pdf"]}else{vec!["png"]};
     Json(json!({"available":available,"templates":[
         {"id":"soviet","title":"Советский (гражданский)","scales":[25000,50000,100000,200000],"description":"SK-42 or GSK-2011 indexed series in registered coverage; adapted WGS 84 / UTM elsewhere"},
         {"id":"european","title":"Европейский метрический","scales":[25000,50000,100000,200000],"description":"ETRS89/UTM where the EPSG area applies; otherwise WGS 84/UTM adaptation"},
         {"id":"american","title":"Американский 7,5′","scales":[24000,25000,50000,100000,200000],"description":"7.5-minute 24K/25K and 30×60-minute 100K; other scales custom metric; NAD83/UTM where applicable, WGS 84/UTM elsewhere"}],
         "min_pixels":1000,"max_pixels":10000,"min_dpi":96,"min_actual_dpi":36,"max_dpi":600,"series_modes":["auto","custom"],"max_tiles":MAX_TILES,
-        "max_layers":MAX_SELECTED,"max_active_layers":composite::MAX_SHARED_LAYERS,"orders":[{"id":"saved","title":"Порядок проекта","description":"No reordering"},{"id":"civil","title":"Гражданский порядок","description":"Known civil source IDs: background and land tint, hydrography, remaining thematic objects, points/places; shared labels above"}],"max_seconds":MAX_SECONDS,"max_concurrent":1,"format":"png"}))
+        "max_layers":MAX_SELECTED,"max_active_layers":composite::MAX_SHARED_LAYERS,"orders":[{"id":"saved","title":"Порядок проекта","description":"No reordering"},{"id":"civil","title":"Гражданский порядок","description":"Known civil source IDs: background and land tint, hydrography, remaining thematic objects, points/places; shared labels above"}],"max_seconds":MAX_SECONDS,"max_concurrent":1,"format":"png","formats":formats}))
 }
 #[derive(Deserialize)]
 struct NativePlan { source_zoom:u8,tile_count:u64,tile_range:[u32;4] }
@@ -126,6 +136,7 @@ async fn prepare(app:&Shared,req:&Request)->ApiResult<Prepared>{
     if super::request_guard::public_viewer_enabled(){
         return Err(ApiError(StatusCode::FORBIDDEN,"sheet export is available in local operator mode".into()));
     }
+    if req.pdf() && !pdf_available().await {return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"PDF sheet export requires Python Cairo PDF support".into()));}
     let gpu=app.use_gpu(req.renderer.as_deref())?;
     for id in &req.layers {if !app.ids.contains_key(id){return Err(bad("unknown project layer"));}}
     let wire=serde_json::to_value(req).map_err(|e|fail(e.into()))?;
@@ -167,6 +178,7 @@ async fn prepare(app:&Shared,req:&Request)->ApiResult<Prepared>{
     if legend.is_empty(){return Err(bad("no selected layers visible at required native source zoom"));}
     plan["legend_layers"]=json!(legend.iter().map(|v|v["title"].clone()).collect::<Vec<_>>());
     plan["render_layers"]=json!(&active);
+    if req.pdf(){plan["output_format"]=json!("pdf");plan["legend_page"]=json!(req.legend_page);}
     Ok(Prepared{plan,native,gpu,opts,legend,active})
 }
 pub async fn plan(State(app):State<Shared>,Json(req):Json<Request>)->ApiResult<Json<Value>>{
@@ -213,7 +225,8 @@ pub async fn download(State(app):State<Shared>,Json(req):Json<Request>)->ApiResu
     let _project=app.export_permits.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"another project export is active; retry".into()))?;
     let _wms=app.wms_permits.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"WMS renderer busy; retry".into()))?;
     let temp=tempfile::tempdir().map_err(|e|fail(e.into()))?;
-    let file=temp.path().join("sheet.png");
+    let (ext,mime)=if req.pdf(){("pdf","application/pdf")}else{("png","image/png")};
+    let file=temp.path().join(format!("sheet.{ext}"));
     let result=timeout(Duration::from_secs(MAX_SECONDS),async{
         let [x0,y0,x1,y1]=prepared.native.tile_range;
         let z=prepared.native.source_zoom;
@@ -238,14 +251,14 @@ pub async fn download(State(app):State<Shared>,Json(req):Json<Request>)->ApiResu
         drop(rendered);
         if count!=prepared.native.tile_count{return Err(bad("incomplete sheet render"));}
         let manifest=json!({"plan":prepared.plan,"template":req.template,"title":req.title,
-            "attribution":app.attribution,"legend":prepared.legend,
+            "attribution":app.attribution,"legend":prepared.legend,"output_format":ext,"legend_page":req.legend_page,
             "source_provenance":source_provenance(&app,&prepared.active),"contours":contours(&app,&prepared.active)});
         invoke("render",&manifest,Some(temp.path()),Duration::from_secs(600)).await?;
         Ok::<(),ApiError>(())
     }).await;
     result.map_err(|_|ApiError(StatusCode::GATEWAY_TIMEOUT,"sheet export exceeded time budget".into()))??;
     let size=tokio::fs::metadata(&file).await.map_err(|e|fail(e.into()))?.len();
-    if size==0 || size>MAX_OUTPUT_BYTES{return Err(bad("sheet PNG exceeds output byte budget"));}
+    if size==0 || size>MAX_OUTPUT_BYTES{return Err(bad("sheet file exceeds output byte budget"));}
     let reader=tokio::fs::File::open(&file).await.map_err(|e|fail(e.into()))?;
     // The tempdir and global job slot live through download/end-of-stream.
     let stream=stream::unfold(Some((reader,temp,_job,_project,_wms)),|state|async move{
@@ -257,9 +270,9 @@ pub async fn download(State(app):State<Shared>,Json(req):Json<Request>)->ApiResu
             Err(e)=>Some((Err(e),None)),
         }
     });
-    Response::builder().header(header::CONTENT_TYPE,"image/png")
+    Response::builder().header(header::CONTENT_TYPE,mime)
         .header(header::CONTENT_LENGTH,size.to_string())
-        .header(header::CONTENT_DISPOSITION,format!("attachment; filename=\"sheet-{}-{}.png\"",req.template,req.pixels))
+        .header(header::CONTENT_DISPOSITION,format!("attachment; filename=\"sheet-{}-{}.{}\"",req.template,req.pixels,ext))
         .header(header::CACHE_CONTROL,"no-store").body(Body::from_stream(stream)).map_err(|e|fail(e.into()))
 }
 #[cfg(test)]
@@ -279,6 +292,6 @@ mod tests{
     }
     #[test]fn request_limits(){
         let mut r:Request=serde_json::from_value(json!({"template":"american","center":[37.64,54.2],"pixels":10000,"scale":24000,"dpi":300,"layers":["roads"]})).unwrap();
-        assert!(r.validate().is_ok());r.scale=50000;assert!(r.validate().is_ok());r.scale=12345;assert!(r.validate().is_err());r.scale=24000;r.pixels=10001;assert!(r.validate().is_err());r.pixels=10000;r.layers.push("roads".into());assert!(r.validate().is_err());
+        assert!(r.validate().is_ok());r.format=Some("pdf".into());r.legend_page=true;assert!(r.validate().is_ok());r.format=Some("png".into());assert!(r.validate().is_err());r.legend_page=false;r.format=Some("zip".into());assert!(r.validate().is_err());r.format=None;r.scale=50000;assert!(r.validate().is_ok());r.scale=12345;assert!(r.validate().is_err());r.scale=24000;r.pixels=10001;assert!(r.validate().is_err());r.pixels=10000;r.layers.push("roads".into());assert!(r.validate().is_err());
     }
 }

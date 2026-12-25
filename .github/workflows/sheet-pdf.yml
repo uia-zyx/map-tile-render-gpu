@@ -1,0 +1,42 @@
+name: Hybrid sheet PDF
+on:
+  push:
+    paths:
+      - 'src/sheets.rs'
+      - 'src/sheet_layout.py'
+      - 'web/src/components/SheetPanel.tsx'
+      - 'web/src/sheetDomain.ts'
+      - 'tests/sheet_pdf*'
+      - '.github/workflows/sheet-pdf.yml'
+      - 'Dockerfile'
+  workflow_dispatch:
+jobs:
+  pdf:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: System PDF inspection and helper regression
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-gdal python3-pil python3-cairo fonts-dejavu-core fonts-dejavu-extra poppler-utils
+          /usr/bin/python3 tests/sheet_pdf_helper.py
+      - name: Build actual renderer and Studio runtime
+        run: docker build --target default --tag map-hybrid-sheet-pdf:ci .
+      - name: Exercise actual Rust sheet API and browser
+        run: |
+          set -euo pipefail
+          docker run --detach --name map-hybrid-pdf -p 127.0.0.1:8080:8080 -e MAP_RENDERER=cpu map-hybrid-sheet-pdf:ci
+          trap 'docker logs map-hybrid-pdf || true; docker rm -f map-hybrid-pdf >/dev/null || true' EXIT
+          for i in {1..60}; do curl -fsS localhost:8080/healthz >/dev/null && break; sleep 2; done
+          curl -fsS localhost:8080/healthz
+          SHEET_CENTER='[37.6,55.75]' /usr/bin/python3 tests/sheet_pdf_http_smoke.py
+          node tests/sheet_pdf_browser_smoke.mjs http://127.0.0.1:8080 "$RUNNER_TEMP/sheet-pdf"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hybrid-sheet-pdf-browser
+          path: ${{ runner.temp }}/sheet-pdf/*
+          if-no-files-found: warn

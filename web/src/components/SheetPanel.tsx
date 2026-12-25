@@ -6,7 +6,7 @@ import type {Bounds,Layer,Renderer} from '../types';
 import {download} from '../domain';
 import {optionalJson,postJson} from '../api';
 import type {SharedComposite} from '../sharedComposite';
-import {buildSheetRequest,centerFromBounds,parseCenter,parseSheetCaps,parseSheetPlan,pngDimensions,pngPrintResolution,sheetProjectionFamilies,type SheetCaps,type SheetPlan,type SheetTemplate,type SheetOrder,type SheetSeriesMode,type SheetSeries} from '../sheetDomain';
+import {buildSheetRequest,centerFromBounds,parseCenter,parseSheetCaps,parseSheetPlan,pngDimensions,pngPrintResolution,validPdfFile,sheetProjectionFamilies,type SheetCaps,type SheetPlan,type SheetFormat,type SheetTemplate,type SheetOrder,type SheetSeriesMode,type SheetSeries} from '../sheetDomain';
 import {familyNames,familyProjections,projectionChoice,type ProjectionFamily,type ProjectionRecord} from '../projectionDomain';
 
 type Props={active:boolean;prefix:string;bounds:Bounds|null;layers:Layer[];renderer:Renderer;single:boolean;shared?:SharedComposite|null;projections?:ProjectionRecord[]};
@@ -29,15 +29,16 @@ function SheetSchematic({plan,title}:{plan:SheetPlan;title:string}){
   <div className="sheet-schematic" aria-label={tr("Схема рамки картографического листа")}>
    <div className="sheet-schematic-title">{title.trim()||tr("Топографический лист")}</div>
    <div className="sheet-schematic-map" style={box}><span>{tr("Область карты")}</span></div>
-   <div className="sheet-schematic-footer"><span>{scaleLabel(plan.scale,language)}</span><i/><span>{tr("Легенда")}</span></div>
+   <div className="sheet-schematic-footer"><span>{scaleLabel(plan.scale,language)}</span><i/><span>{tr(plan.output_format==='pdf'?"Оформление":"Легенда")}</span></div>
   </div>
-  <small>{tr("Схема размещения рамки и полей, не изображение карты. Карта, сетка, подписи и легенда формируются сервером в оригинальном PNG.")}</small>
+  <small>{tr(plan.output_format==='pdf'?"Схема расположения полей, не изображение карты. Первый лист PDF имеет подтверждённый физический размер; условные образцы слоёв могут быть вынесены на отдельную страницу.":"Схема размещения рамки и полей, не изображение карты. Карта, сетка, подписи и легенда формируются сервером в оригинальном PNG.")}</small>
  </div>;
 }
 export function SheetPanel(p:Props){
  const {t:tr,language}=useTranslation();
  const [caps,setCaps]=useState<SheetCaps|null>(null),[checking,setChecking]=useState(true),[capError,setCapError]=useState<LocalText>('');
  const [template,setTemplate]=useState<SheetTemplate>('soviet'),[scale,setScale]=useState(25000),[pixels,setPixels]=useState('10000'),[dpi,setDpi]=useState('300'),[title,setTitle]=useState(''),[order,setOrder]=useState<SheetOrder>('saved');
+ const [format,setFormat]=useState<SheetFormat>('png'),[legendPage,setLegendPage]=useState(true);
  const [projectionFamily,setProjectionFamily]=useState<ProjectionFamily|'auto'>('auto'),[projectionCrs,setProjectionCrs]=useState(''),[series,setSeries]=useState<SheetSeriesMode>('auto');
  const registry=p.projections??[];
  const [center,setCenter]=useState<string[]>(()=>initialCenter(p.bounds));
@@ -51,7 +52,7 @@ export function SheetPanel(p:Props){
    if(ctrl.signal.aborted)return;
    const parsed=parseSheetCaps(raw);
    if(!parsed){setCapError("Этот сервер не предоставляет оригинальные картографические листы. WMS и XYZ остаются доступны.");return;}
-   setCaps(parsed);setOrder('saved');setProjectionFamily('auto');setProjectionCrs('');setSeries(parsed.series_modes?.includes('auto')?'auto':parsed.series_modes?.[0]??'auto');
+   setCaps(parsed);setFormat('png');setLegendPage(true);setOrder('saved');setProjectionFamily('auto');setProjectionCrs('');setSeries(parsed.series_modes?.includes('auto')?'auto':parsed.series_modes?.[0]??'auto');
    const t=parsed.templates.find(t=>t.id==='soviet')??parsed.templates[0];
    setTemplate(t.id);setScale(t.scales.includes(25000)?25000:t.scales[0]);
    setPixels(String(parsed.max_pixels));setDpi(String(Math.min(parsed.max_dpi,Math.max(parsed.min_dpi,300))));
@@ -59,7 +60,7 @@ export function SheetPanel(p:Props){
   return()=>{ctrl.abort();controller.current?.abort();};
  },[endpoint]);
  const selected=caps?.templates.find(t=>t.id===template),families=sheetProjectionFamilies(template).filter(f=>registry.some(q=>q.family===f)),zoneChoices=projectionFamily==='auto'?[]:familyProjections(registry,projectionFamily),selectedZone=zoneChoices.find(q=>q.crs===projectionCrs);
- const resolved=useMemo(()=>buildSheetRequest({caps,template,center:parseCenter(center[0],center[1]),pixels:Number(pixels),scale,dpi:Number(dpi),title,layers:p.layers,renderer:p.renderer,single:p.single,shared:p.shared,order,projectionFamily,projectionCrs,registry,series}),[caps,template,center,pixels,scale,dpi,title,p.layers,p.renderer,p.single,p.shared,order,projectionFamily,projectionCrs,registry,series]);
+ const resolved=useMemo(()=>buildSheetRequest({caps,template,center:parseCenter(center[0],center[1]),pixels:Number(pixels),scale,dpi:Number(dpi),title,layers:p.layers,renderer:p.renderer,single:p.single,shared:p.shared,order,projectionFamily,projectionCrs,registry,series,format,legendPage}),[caps,template,center,pixels,scale,dpi,title,p.layers,p.renderer,p.single,p.shared,order,projectionFamily,projectionCrs,registry,series,format,legendPage]);
  const signature=resolved.request?JSON.stringify(resolved.request):'';
  const readyPlan=plan?.signature===signature?plan.value:null;
  useEffect(()=>{
@@ -90,15 +91,23 @@ export function SheetPanel(p:Props){
  }
  async function exportSheet(){
   if(!caps||!readyPlan||!resolved.request||busy)return;
-  const request=resolved.request,actualDpi=readyPlan.dpi,ctrl=new AbortController();controller.current=ctrl;setBusy('render');setError('');setStatus('Сервер формирует оригинальный PNG. Большой лист может занять несколько минут…');
+  const request=resolved.request,actualDpi=readyPlan.dpi,ctrl=new AbortController();controller.current=ctrl;setBusy('render');setError('');const isPdf=request.format==='pdf';setStatus(isPdf?'Сервер формирует гибридный PDF…':'Сервер формирует оригинальный PNG. Большой лист может занять несколько минут…');
   try{
    const response=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request),signal:ctrl.signal});
-   if(!response.ok||!response.headers.get('content-type')?.includes('image/png')){
-    const detail=await response.json().catch(()=>null);throw Error('HTTP '+response.status+(typeof detail?.error==='string'?' · '+detail.error.slice(0,240):' · не получен PNG'));
+   if(!response.ok||!response.headers.get('content-type')?.includes(isPdf?'application/pdf':'image/png')){
+    const detail=await response.json().catch(()=>null);throw Error('HTTP '+response.status+(typeof detail?.error==='string'?' · '+detail.error.slice(0,240):(isPdf?' · PDF не получен':' · не получен PNG')));
    }
    const blob=await response.blob();
    if(ctrl.signal.aborted||controller.current!==ctrl)return;
    const header=new Uint8Array(await blob.slice(0,65536).arrayBuffer());
+   if(isPdf){
+    const tail=new Uint8Array(await blob.slice(Math.max(0,blob.size-4096)).arrayBuffer());
+    if(!validPdfFile(header,tail))throw Error('Сервер вернул неполный PDF.');
+    if(ctrl.signal.aborted||controller.current!==ctrl)return;
+    download(blob,'topographic-'+request.template+'-'+request.scale+'-'+request.pixels+'.pdf');
+    setStatus({key:'Получен PDF · {dpi} DPI · {pages} стр. ({size} МБ). Файл передан на скачивание.',values:{dpi:actualDpi,pages:request.legend_page?2:1,size:Math.round(blob.size/1048576*100)/100}});
+    return;
+   }
    const dimensions=pngDimensions(header),density=pngPrintResolution(header),expectedDensity=Math.round(actualDpi/.0254);
    if(dimensions?.[0]!==request.pixels||dimensions?.[1]!==request.pixels)throw Error('Размер PNG не совпадает с подтверждённым планом.');
    if(density?.[0]!==expectedDensity||density?.[1]!==expectedDensity)throw Error('Физическая плотность PNG не совпадает с подтверждённым DPI.');
@@ -110,7 +119,7 @@ export function SheetPanel(p:Props){
  }
  return <div className="sheet-panel">
   <div className="section-title"><FileText size={17}/>{" "+tr("Картографический лист")}</div>
-  <p className="small muted">{tr("Единый серверный PNG на бумаге: рамка, координатная сетка, выноски, легенда и масштаб. Авторское оформление по мотивам картографических традиций, не официальный топографический документ.")}</p>
+  <p className="small muted">{tr(format==='pdf'?"Серверный печатный PDF с картой, векторной рамкой, координатной сеткой, выносками и масштабом. Авторское оформление по мотивам картографических традиций, не официальный топографический документ.":"Единый серверный PNG на бумаге: рамка, координатная сетка, выноски, легенда и масштаб. Авторское оформление по мотивам картографических традиций, не официальный топографический документ.")}</p>
   {checking?<p role="status" className="small muted">{tr("Проверяем возможности сервера…")}</p>:!caps?<div className="notice" role="status">{localText(tr,capError,language)}</div>:<>
    <fieldset className="sheet-fields" disabled={!!busy}>
     <legend>{tr("1 · Формат карты")}</legend>
@@ -133,11 +142,13 @@ export function SheetPanel(p:Props){
      {template==='american'&&<small className="muted">{series==='auto'&&[24000,25000].includes(scale)?tr("Формат 7,5′: лист строится по границам квадрангла."):series==='auto'&&scale===100000?tr("Формат 30′ × 60′: лист строится по границам квадрангла."):tr("Метрический формат по мотивам USGS; не официальный квадрангл.")}</small>}
     </fieldset>
     <fieldset className="sheet-subfields"><legend>{tr("3 · Размер оригинала")}</legend>
+     {caps.formats?.includes('pdf')&&<><label className="field">{tr("Формат файла листа")}<select aria-label={tr("Формат файла листа")} value={format} onChange={e=>setFormat(e.target.value as SheetFormat)}><option value="png">PNG · {tr("Растровый лист")}</option><option value="pdf">PDF · {tr("Векторное оформление")}</option></select></label>
+       {format==='pdf'&&<><p className="small muted">{tr("Гибридный PDF: карта в исходном растровом разрешении, координатная сетка, рамка и текст векторные. Геометрия объектов карты не векторная. Печатайте в масштабе 100%.")}</p><label className="small"><input type="checkbox" checked={legendPage} onChange={e=>setLegendPage(e.target.checked)}/> {tr("Слои карты отдельной страницей")}</label></>}</>}
      <div className="sheet-presets" role="group" aria-label={tr("Пресеты разрешения")}>{[2000,4000,6000,8000,10000].filter(n=>n>=caps.min_pixels&&n<=caps.max_pixels).map(n=><button type="button" className="secondary" key={n} aria-label={tr("Разрешение листа {pixels} пикселей",{pixels:n})} aria-pressed={Number(pixels)===n} onClick={()=>setPixels(String(n))}>{n/1000}K</button>)}</div>
-     <div className="field-grid"><label className="field">{tr("Сторона PNG, px")}<input aria-label={tr("Размер листа в пикселях")} type="number" min={caps.min_pixels} max={caps.max_pixels} step="1" value={pixels} onChange={e=>setPixels(e.target.value)}/></label><label className="field">{caps.series_modes&&series==='auto'?tr("Макс. плотность, DPI"):tr("Плотность, DPI")}<input aria-label={tr("Плотность DPI")} type="number" min={caps.min_dpi} max={caps.max_dpi} step="1" value={dpi} onChange={e=>setDpi(e.target.value)}/></label></div>
+     <div className="field-grid"><label className="field">{tr(format==='pdf'?"Сторона листа, px":"Сторона PNG, px")}<input aria-label={tr("Размер листа в пикселях")} type="number" min={caps.min_pixels} max={caps.max_pixels} step="1" value={pixels} onChange={e=>setPixels(e.target.value)}/></label><label className="field">{caps.series_modes&&series==='auto'?tr("Макс. плотность, DPI"):tr("Плотность, DPI")}<input aria-label={tr("Плотность DPI")} type="number" min={caps.min_dpi} max={caps.max_dpi} step="1" value={dpi} onChange={e=>setDpi(e.target.value)}/></label></div>
      <div className="sheet-size-note"><strong>{pixels||'—'} × {pixels||'—'} px</strong>{Number(pixels)>0&&Number(dpi)>0&&<small>{readyPlan?tr("Подтверждённый размер бумаги"):tr("Размер бумаги при указанном DPI")} ≈ {fmt(Number(pixels)/(readyPlan?.dpi??Number(dpi))*25.4,language)} × {fmt(Number(pixels)/(readyPlan?.dpi??Number(dpi))*25.4,language)}{" "+tr("мм")}</small>}</div>
      <label className="field">{tr("Название листа")}<input aria-label={tr("Название картографического листа")} value={title} maxLength={120} placeholder={tr("Топографический лист")} onChange={e=>setTitle(e.target.value)}/></label>
-     <p className="small muted">{tr("До")+" "}{caps.max_pixels} × {caps.max_pixels}{" "+tr("px. Сервер рисует оформление листа в выходном разрешении; PNG остаётся растром, а чёткость объектов карты зависит от детализации источников. До")+" "}{caps.max_layers}{" "+tr("выбранных слоёв, до")+" "}{caps.max_active_layers}{" "+tr("активных на масштабе и")+" "}{fmt(caps.max_tiles,language)}{" "+tr("тайлов.")}</p>
+     <p className="small muted">{tr("До")+" "}{caps.max_pixels} × {caps.max_pixels}{" "+tr(format==='pdf'?"px. Чёткость растрового изображения карты зависит от исходных данных; оформление PDF остаётся векторным. До":"px. Сервер рисует оформление листа в выходном разрешении; PNG остаётся растром, а чёткость объектов карты зависит от детализации источников. До")+" "}{caps.max_layers}{" "+tr("выбранных слоёв, до")+" "}{caps.max_active_layers}{" "+tr("активных на масштабе и")+" "}{fmt(caps.max_tiles,language)}{" "+tr("тайлов.")}</p>
      <label className="field">{tr("Порядок отрисовки")}<select aria-label={tr("Порядок слоёв листа")} value={order} onChange={e=>setOrder(e.target.value as SheetOrder)}>{caps.orders.map(o=><option key={o.id} value={o.id}>{o.id==='civil'?tr("Гидрография первой (гражданский)"):tr("Сохранённый порядок проекта")}</option>)}</select></label>
      <p className="small muted">{order==='civil'?tr("Известные тематические слои группируются: фон, гидрография, остальные объекты, точки и подписи. Порядок внутри групп сохраняется. Произвольные слои не классифицируются по названию."):tr("Лист повторяет сохранённый порядок проекта. При необходимости измените его в каталоге и сохраните настройки.")}</p>
      <details className="sheet-layer-order"><summary>{tr("Сохранённый порядок (")}{p.layers.length})</summary><ol>{p.layers.map(l=><li key={l.id}>{l.title}</li>)}</ol></details>
@@ -153,7 +164,7 @@ export function SheetPanel(p:Props){
     {readyPlan.render_layers.length>0&&<details className="sheet-layer-order"><summary>{tr("Фактический порядок снизу вверх (")}{readyPlan.render_layers.length})</summary><ol>{readyPlan.render_layers.map((id,i)=><li key={i}>{p.layers.find(l=>l.id===id)?.title??id}</li>)}</ol></details>}
     {readyPlan.legend_layers.length>0&&<details><summary>{tr("Слои легенды (")}{readyPlan.legend_layers.length})</summary><ul>{readyPlan.legend_layers.map((l,i)=><li key={i}>{l}</li>)}</ul></details>}
    </section>}
-   <button id="exportSheet" className="primary wide" type="button" disabled={!readyPlan||!resolved.request||!!busy} onClick={exportSheet}><Download size={17}/> {busy==='render'?tr("Формируем PNG…"):tr("Скачать оригинальный PNG")}</button>
+   <button id="exportSheet" className="primary wide" type="button" disabled={!readyPlan||!resolved.request||!!busy} onClick={exportSheet}><Download size={17}/> {busy==='render'?tr(format==='pdf'?"Формируем PDF…":"Формируем PNG…"):tr(format==='pdf'?"Скачать гибридный PDF":"Скачать оригинальный PNG")}</button>
    {busy&&<button type="button" className="secondary wide" onClick={cancel}><X size={15}/>{" "+tr("Отменить ожидание")}</button>}
    {status&&<p className="notice" role="status" aria-live="polite">{localText(tr,status,language)}</p>}
    {error&&<p className="warning-text small" role="alert">{serverDiagnostic(tr(error),language)}</p>}
