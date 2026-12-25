@@ -40,7 +40,7 @@ export type ProjectNode=ScaleRange&({kind:'group';id:string;title:string;filter?
 export type ProjectSource={kind:'configured';id:string;layer_id:string}|{kind:'asset';id:string;path:string}|{kind:'catalog';id:string;source_id:string;table_id:string};
 export type ProjectDraft={title:string;view?:HomeView;sources:ProjectSource[];nodes:ProjectNode[]};
 export type ProjectSummary={id:string;title:string};
-export type ActiveProject={id:string;active:ProjectDraft;applied:boolean};
+export type ActiveProject={id:string;active:ProjectDraft;applied:boolean;revision?:string|null};
 
 export type HillshadeMode='regular'|'combined'|'multidirectional'|'igor';
 export type HillshadeSettings={mode:HillshadeMode;blend?:'grayscale'|'overlay';algorithm:'horn'|'zevenbergen_thorne';azimuth?:number;altitude?:number;z_factor:number;scale?:number;compute_edges:boolean};

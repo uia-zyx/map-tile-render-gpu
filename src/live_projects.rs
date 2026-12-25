@@ -5,7 +5,7 @@ use super::*;
 use axum::extract::Form;
 use map_tile_render_gpu::{
     catalog::FilterExpr,
-    project::{ProjectDraft, ProjectNode, ProjectSource, ProjectStore, ProjectView},
+    project::{ProjectDraft, ProjectNode, ProjectSource, ProjectStore, ProjectView,RevisionConflict,expected_header,valid_revision,project_history_enabled},
 };
 use serde_json::{json, Value};
 use std::io::Read;
@@ -489,11 +489,18 @@ impl Projects {
         Ok(app)
     }
     async fn activate(
+        &self,key:&str,draft:ProjectDraft,create:bool,preset:Option<builtin::Preset>,
+    )->ApiResult<Value>{
+        self.activate_checked(key,draft,create,preset,None,None).await
+    }
+    async fn activate_checked(
         &self,
         key: &str,
         mut draft: ProjectDraft,
         create: bool,
         preset: Option<builtin::Preset>,
+        expected: Option<String>,
+        rollback: Option<String>,
     ) -> ApiResult<Value> {
         slug(key)?;
         if !self.store.enabled() {
@@ -509,6 +516,11 @@ impl Projects {
             let existing=store.read_active(&k).map_err(fail)?.is_some();
             if create&&existing{return Err(ApiError(StatusCode::CONFLICT,"project already exists".into()))}
             if !create&&!existing{return Err(unknown())}
+            if let Some(expected)=expected.as_deref(){
+                if store.active_revision(&k).map_err(fail)?.as_deref()!=Some(expected){
+                    return Err(revision_conflict());
+                }
+            }
             // Validate and build before any persistent mutation. Errors are
             // sanitized; filesystem/DB secrets must not reach HTTP clients.
             let mut app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(|e|{
@@ -527,8 +539,8 @@ impl Projects {
                 builtin::apply_draft(preset,&mut draft,&base).map_err(fail)?;
                 app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(fail)?;
             }
-            store.write_active(&k,&draft).map_err(fail)?;
-            Ok((app,json!({"id":k,"active":draft,"applied":true})))
+            let revision=store.write_active_versioned(&k,&draft,expected.as_deref(),rollback.as_deref()).map_err(history_error)?;
+            Ok((app,json!({"id":k,"active":draft,"applied":true,"revision":revision})))
         }).await.map_err(|e|fail(e.into()))??;
         cache.put(key.to_owned(), app);
         Ok(value)
@@ -578,9 +590,13 @@ async fn create(
 async fn activate(
     State(s): State<Service>,
     AxPath(k): AxPath<String>,
+    headers: axum::http::HeaderMap,
     Json(draft): Json<ProjectDraft>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(s.activate(&k, draft, false, None).await?))
+    let expected=headers.get(header::IF_MATCH).map(|h|{
+        h.to_str().ok().and_then(expected_header).map(str::to_owned).ok_or_else(||bad("invalid project revision"))
+    }).transpose()?;
+    Ok(Json(s.activate_checked(&k,draft,false,None,expected,None).await?))
 }
 async fn active(State(s): State<Service>, AxPath(k): AxPath<String>) -> ApiResult<Json<Value>> {
     slug(&k)?;
@@ -589,13 +605,56 @@ async fn active(State(s): State<Service>, AxPath(k): AxPath<String>) -> ApiResul
     }
     let store = s.store.clone();
     let value = tokio::task::spawn_blocking(move || -> ApiResult<Value> {
-        let d = store.read_active(&k).map_err(fail)?.ok_or_else(unknown)?;
-        Ok(json!({"id":k,"active":d,"applied":true}))
+        let (d,revision)=store.read_active_revision(&k).map_err(fail)?.ok_or_else(unknown)?;
+        Ok(json!({"id":k,"active":d,"applied":true,"revision":revision}))
     })
     .await
     .map_err(|e| fail(e.into()))??;
     Ok(Json(value))
 }
+fn revision_conflict()->ApiError{
+    ApiError(StatusCode::CONFLICT,"project changed on server; refresh project history".into())
+}
+fn history_error(e:anyhow::Error)->ApiError{
+    if e.downcast_ref::<RevisionConflict>().is_some(){revision_conflict()}else{fail(e)}
+}
+fn history_guard()->ApiResult<()>{
+    if project_history_enabled(){Ok(())}else{
+        Err(ApiError(StatusCode::FORBIDDEN,"project history is available only in the trusted local studio".into()))
+    }
+}
+async fn revision_list(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Json<Value>> {
+    history_guard()?;slug(&k)?;
+    if !s.store.enabled(){return Err(unavailable());}
+    let store=s.store.clone();
+    let value=tokio::task::spawn_blocking(move||store.revision_list(&k).map_err(fail)?.ok_or_else(unknown))
+        .await.map_err(|e|fail(e.into()))??;
+    Ok(Json(value))
+}
+fn revision_missing()->ApiError{ApiError(StatusCode::NOT_FOUND,"unknown project revision".into())}
+async fn revision_diff(State(s):State<Service>,AxPath((k,id)):AxPath<(String,String)>)->ApiResult<Json<Value>>{
+    history_guard()?;slug(&k)?;
+    if !s.store.enabled(){return Err(unavailable());}
+    if !valid_revision(&id){return Err(bad("invalid project revision"));}
+    let store=s.store.clone();
+    let value=tokio::task::spawn_blocking(move||store.revision_diff(&k,&id).map_err(fail)?.ok_or_else(revision_missing))
+        .await.map_err(|e|fail(e.into()))??;
+    Ok(Json(value))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rollback { expected_revision:String }
+async fn revision_rollback(State(s):State<Service>,AxPath((k,id)):AxPath<(String,String)>,Json(req):Json<Rollback>)->ApiResult<Json<Value>>{
+    history_guard()?;slug(&k)?;
+    if !s.store.enabled(){return Err(unavailable());}
+    if !valid_revision(&id)||!valid_revision(&req.expected_revision){return Err(bad("invalid project revision"));}
+    let store=s.store.clone();let key=k.clone();let target=id.clone();
+    let draft=tokio::task::spawn_blocking(move||store.revision_draft(&key,&target).map_err(fail)?.ok_or_else(revision_missing))
+        .await.map_err(|e|fail(e.into()))??;
+    let applied=s.activate_checked(&k,draft,false,None,Some(req.expected_revision),Some(id)).await?;
+    Ok(Json(json!({"id":k,"applied":true,"revision":applied["revision"]})))
+}
+
 async fn scoped_sources(
     State(s): State<Service>,
     AxPath(k): AxPath<String>,
@@ -904,6 +963,9 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
                 .put(activate)
                 .layer(DefaultBodyLimit::max(256 * 1024)),
         )
+        .route("/api/projects/{slug}/history",get(revision_list))
+        .route("/api/projects/{slug}/history/{revision}/diff",get(revision_diff))
+        .route("/api/projects/{slug}/history/{revision}/rollback",post(revision_rollback).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects/{slug}/terrain/dem/import", post(scoped_dem_import))
         .route("/api/projects/{slug}/terrain/derive", post(scoped_terrain_derive).layer(DefaultBodyLimit::max(4096)))
         .route("/api/projects/{slug}/healthz", get(scoped_health))
