@@ -23,12 +23,13 @@ import {Plus,Minus,Home,SquareDashed,LocateFixed,Layers3,Mountain} from 'lucide-
 import type {Bounds,HomeView,Layer,Renderer} from '../types';
 import {clampBounds,HALF,tileUrl,layerAtZoom,tileScaleDenominator} from '../domain';
 import {compositeBody,compositeTileUrl,type SharedComposite} from '../sharedComposite';
+import {browserMetatileLoader,metatileUrl,type MetaSpan} from '../metatileDomain';
 import type {TerrainPreview,ContourPreview} from '../terrainPreviewDomain';
 import {vectorPreviewPlan,vectorZoomWindow} from '../vectorPreviewDomain';
 import {createMvtPreviewLayer} from '../mvtPreviewLayer';
 type TileStats={loading:number;loaded:number;mvtLoaded:number;errors:number;lastError?:string};
 export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void;fitTerrain:(extent:Bounds)=>void};
-type Props={vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
+type Props={metaSpan?:MetaSpan;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const {t,language,setLanguage}=useTranslation();
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
@@ -55,13 +56,14 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  },[]);
  useEffect(()=>{
   const m=map.current;if(!m)return;
+  const metaSpan=props.single?props.metaSpan??1:1;
   const configured:({id:string;url:string;visible:boolean;opacity:number;min_zoom:number;max_zoom:number;body?:string})[]=props.single
-   ?(props.shared?[{id:'@shared',url:compositeTileUrl(props.shared,props.renderer,props.prefix),body:compositeBody(props.shared,props.renderer),visible:true,opacity:1,min_zoom:0,max_zoom:22}]:[])
+   ?(props.shared?[{id:'@shared',url:metaSpan!==1?metatileUrl(props.shared,metaSpan,props.prefix):compositeTileUrl(props.shared,props.renderer,props.prefix),body:metaSpan!==1?undefined:compositeBody(props.shared,props.renderer),visible:true,opacity:1,min_zoom:0,max_zoom:22}]:[])
    :(vectorPlan?(vectorPlan.reason?[]:vectorPlan.rasters):props.layers).map(l=>({...l,url:tileUrl(l,props.renderer,false,props.prefix)}));
   const desired=new Set(configured.map(l=>l.id));
   for(const [id,value] of sources.current){if(!desired.has(id)){m.removeLayer(value.layer);value.off();sources.current.delete(id);}}
   configured.forEach((l,index)=>{
-   const url=l.url, exact=props.vector?vectorZoomWindow(zoom):null, identity=url+'\n'+(l.body??'')+(exact?'\nvector-png:'+exact.z+':'+props.refreshEpoch:'');
+   const url=l.url, exact=props.vector||metaSpan!==1?vectorZoomWindow(zoom):null, identity=url+'\n'+(l.body??'')+(exact?'\nexact-png:'+exact.z+':'+props.refreshEpoch:'');
    let entry=sources.current.get(l.id);
    if(!entry||entry.url!==identity){
     if(entry){m.removeLayer(entry.layer);entry.off();}
@@ -70,6 +72,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
     let disposed=false;
     const retire=(tile:ImageTile)=>{if(inFlight.delete(tile)){counters.current.loading=Math.max(0,counters.current.loading-1);publish();}if(tile.getState()===TileState.LOADING)tile.setState(TileState.EMPTY);};
     const lanes:Promise<void>[]=[Promise.resolve(),Promise.resolve()];let nextLane=0;
+    const groupLoader=metaSpan!==1&&l.id==='@shared'?browserMetatileLoader(url,metaSpan):null;
     const source=new XYZ({url,minZoom:exact?.z??l.min_zoom,maxZoom:exact?.z??l.max_zoom,wrapX:false,transition:exact?0:120,crossOrigin:'anonymous',tileSize:256,tileLoadFunction:(tile,src)=>{
       if(disposed){retire(tile as ImageTile);return;}
       pending.get(tile)?.abort();const ctrl=new AbortController();pending.set(tile,ctrl);
@@ -77,12 +80,18 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
       const run=async()=>{
        try{
         if(!current())return;
-        const options:RequestInit={signal:ctrl.signal,...(l.body?{method:'POST',headers:{'Content-Type':'application/json'},body:l.body}: {})};
-        let response=await fetch(src,options);
-        if(response.status===503){await new Promise(r=>setTimeout(r,200));if(!current())return;response=await fetch(src,options);}
-        if(!current())return;
-        if(!response.ok||!response.headers.get('content-type')?.includes('image/png')){const detail=await response.json().catch(()=>null);throw Error('HTTP '+response.status+(typeof detail?.error==='string'?' · '+detail.error.slice(0,200):''));}
-        const blob=await response.blob();
+        let blob:Blob;
+        if(groupLoader){
+         const [z,x,y]=tile.getTileCoord();
+         blob=await groupLoader.tile(z,x,y,ctrl.signal);
+        }else{
+         const options:RequestInit={signal:ctrl.signal,...(l.body?{method:'POST',headers:{'Content-Type':'application/json'},body:l.body}: {})};
+         let response=await fetch(src,options);
+         if(response.status===503){await new Promise(r=>setTimeout(r,200));if(!current())return;response=await fetch(src,options);}
+         if(!current())return;
+         if(!response.ok||!response.headers.get('content-type')?.includes('image/png')){const detail=await response.json().catch(()=>null);throw Error('HTTP '+response.status+(typeof detail?.error==='string'?' · '+detail.error.slice(0,200):''));}
+         blob=await response.blob();
+        }
         // OpenLayers may evict/dispose an ImageTile while response/blob is
         // pending. Its image is then null; do not attach listeners to the
         // retired object or report this cancellation as a server failure.
@@ -97,7 +106,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
        }catch(error){if(current()){if(l.id==='@shared'){counters.current.lastError=error instanceof Error?error.message:t("Тайл недоступен");publish();}tile.setState(TileState.ERROR);}}
        finally{if(pending.get(tile)===ctrl){pending.delete(tile);if(tile.getState()===TileState.EMPTY)retire(tile as ImageTile);}}
       };
-      if(l.id==='@shared'){const lane=(nextLane++)%lanes.length;lanes[lane]=lanes[lane].then(run,run);}
+      if(l.id==='@shared'&&!groupLoader){const lane=(nextLane++)%lanes.length;lanes[lane]=lanes[lane].then(run,run);}
       else void run();
     }});
     const settle=(tile:object,error:boolean)=>{if(!inFlight.delete(tile))return;counters.current.loading=Math.max(0,counters.current.loading-1);if(error)counters.current.errors++;else counters.current.loaded++;publish();};
@@ -108,7 +117,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
       // Retire canceled loads as EMPTY (dispose unlistens image then releases),
       // after clearing accounting so cancellation is never a tile error/retry.
       const retired=new Set([...pending.keys(),...inFlight]);
-      for(const ctrl of pending.values())ctrl.abort();pending.clear();
+      for(const ctrl of pending.values())ctrl.abort();pending.clear();groupLoader?.clear();
       counters.current.loading=Math.max(0,counters.current.loading-inFlight.size);inFlight.clear();
       for(const item of retired){const tile=item as ImageTile;if(tile.getState()===TileState.LOADING)tile.dispose();}
       for(const revoke of urls.values())revoke();urls.clear();publish();
@@ -118,7 +127,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
    }
    entry.layer.setVisible(l.visible&&(l.id==="@shared"||layerAtZoom(l,zoom)));entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(vectorPlan?props.layers.findIndex(x=>x.id===l.id):index);
   });
- },[props.layers,props.renderer,props.prefix,props.shared,props.single,props.vector,props.vectorEnabled,props.refreshEpoch,zoom]);
+ },[props.layers,props.renderer,props.prefix,props.shared,props.single,props.vector,props.vectorEnabled,props.metaSpan,props.refreshEpoch,zoom]);
  useEffect(()=>{
   const m=map.current;if(!m)return;
   // Every vector mode generation gets a fresh exact-zoom source. No interim
@@ -174,7 +183,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const noLayers=!props.contours&&!(props.terrainPreview&&(props.terrainOpacity??.85)>0)&&!props.layers.some(l=>l.visible&&l.opacity>0&&layerAtZoom(l,zoom));
  return <section className={'map-panel'+(props.paper?' paper':'')} aria-label={t("Интерактивная карта")}>
   <div id="map" ref={host} className={'map-canvas'+(props.selecting?' selecting':'')} tabIndex={0} aria-label={t("Карта EPSG:3857")}/>
-  <div className="map-top"><div className="map-chip"><span className="status-dot"/><strong id="zoomLabel">z{zoom}</strong><span title={t("Номинальный масштаб XYZ, пиксель 0,28 мм")}>1:{Math.round(tileScaleDenominator(zoom)).toLocaleString(language==="en"?"en-US":"ru-RU")}</span><span>EPSG:3857</span></div><div className="map-chip tile-chip" id="tileStatus" role="status">{stats.loading?t("Загрузка · ")+stats.loading:props.vector?'MVT · '+stats.mvtLoaded+' · PNG · '+stats.loaded:'PNG · '+stats.loaded+t(" получено")}{stats.errors>0&&<span className="danger-text"> {t("· ошибок")} {stats.errors}</span>}</div>{props.contours&&<div className="map-chip">{t("Горизонтали ·")} {props.contours.interval} {t("м")}</div>}{props.terrainPreview&&<div className="map-chip" aria-label={t("Наложение рельефа")}><Mountain size={14}/> {t("Отмывка рельефа")}</div>}</div>
+  <div className="map-top"><div className="map-chip"><span className="status-dot"/><strong id="zoomLabel">z{zoom}</strong><span title={t("Номинальный масштаб XYZ, пиксель 0,28 мм")}>1:{Math.round(tileScaleDenominator(zoom)).toLocaleString(language==="en"?"en-US":"ru-RU")}</span><span>EPSG:3857</span></div><div className="map-chip tile-chip" id="tileStatus" role="status">{stats.loading?t("Загрузка · ")+stats.loading:props.vector?'MVT · '+stats.mvtLoaded+' · PNG · '+stats.loaded:'PNG · '+stats.loaded+t(" получено")}{stats.errors>0&&<span className="danger-text"> {t("· ошибок")} {stats.errors}</span>}</div>{props.single&&props.shared&&props.metaSpan&&props.metaSpan>1&&<div className="map-chip">{t("Метатайлы")} {props.metaSpan}×{props.metaSpan}</div>}{props.contours&&<div className="map-chip">{t("Горизонтали ·")} {props.contours.interval} {t("м")}</div>}{props.terrainPreview&&<div className="map-chip" aria-label={t("Наложение рельефа")}><Mountain size={14}/> {t("Отмывка рельефа")}</div>}</div>
   <div className="map-controls">
    <div className="tool-stack"><button title={t("Приблизить")} aria-label={t("Приблизить")} onClick={()=>shiftZoom(1)}><Plus/></button><button title={t("Отдалить")} aria-label={t("Отдалить")} onClick={()=>shiftZoom(-1)}><Minus/></button></div>
    <div className="tool-stack"><button title={t("Исходный вид")} aria-label={t("Исходный вид")} onClick={home}><Home/></button><button title={t("Выбрать прямоугольник")} id="regionTool" aria-label={t("Выбрать область")} aria-pressed={props.selecting} onClick={()=>props.onSelecting(!props.selecting)}><SquareDashed/></button></div>
