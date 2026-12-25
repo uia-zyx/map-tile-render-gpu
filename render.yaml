@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: map-tile-studio-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile.render
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeployTrigger: "off"

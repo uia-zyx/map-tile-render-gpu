@@ -158,10 +158,25 @@ pub(crate) fn same_origin(headers: &HeaderMap) -> bool {
     }
 }
 
+pub(crate) fn public_viewer_enabled() -> bool {
+    std::env::var("MAP_PUBLIC_VIEWER").as_deref() == Ok("1")
+}
+
+// This mode is only for a public sample. A transient root composite preview
+// may render user-selected visible styles without persisting any operator data.
+fn is_root_composite_preview(path: &str) -> bool {
+    path.strip_prefix("/composite/")
+        .is_some_and(|suffix| {
+            let parts: Vec<_> = suffix.split('/').collect();
+            parts.len() == 3 && parts.iter().all(|part| !part.is_empty())
+        })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RequestPolicy {
     hosts: Vec<Host>,
     origins: Vec<Origin>,
+    public_viewer: bool,
 }
 impl RequestPolicy {
     pub(crate) fn from_env() -> anyhow::Result<Arc<Self>> {
@@ -174,7 +189,10 @@ impl RequestPolicy {
         }
         let hosts = read("MAP_ALLOWED_HOSTS")?;
         let origins = read("MAP_ALLOWED_ORIGINS")?;
-        Self::new(&hosts,&origins).map(Arc::new).map_err(|_|anyhow::anyhow!("invalid MAP_ALLOWED_HOSTS or MAP_ALLOWED_ORIGINS; use explicit comma-separated hosts/origins (no wildcard)"))
+        Self::new(&hosts,&origins).map(|mut policy| {
+            policy.public_viewer = public_viewer_enabled();
+            Arc::new(policy)
+        }).map_err(|_|anyhow::anyhow!("invalid MAP_ALLOWED_HOSTS or MAP_ALLOWED_ORIGINS; use explicit comma-separated hosts/origins (no wildcard)"))
     }
     fn new(additional_hosts: &str, additional_origins: &str) -> Result<Self, ()> {
         if additional_hosts.len() > 8192 || additional_origins.len() > 8192 {
@@ -214,7 +232,7 @@ impl RequestPolicy {
                 return Err(());
             }
         }
-        Ok(Self { hosts, origins })
+        Ok(Self { hosts, origins, public_viewer: false })
     }
     fn check(&self, req: &Request) -> Result<(), (StatusCode, &'static str)> {
         let bad = (StatusCode::BAD_REQUEST, "Invalid or missing Host/Origin");
@@ -240,7 +258,24 @@ impl RequestPolicy {
                 "Host is not allowed. Configure MAP_ALLOWED_HOSTS on the server.",
             ));
         }
-        if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        let read = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+        if self.public_viewer {
+            let path = req.uri().path();
+            // The public free-plan viewer is a small interactive XYZ sample,
+            // not a public WMS/ZIP batch renderer or arbitrary analysis API.
+            if path == "/wms"
+                || (path.starts_with("/api/projects/") && path.ends_with("/wms"))
+                || path.starts_with("/mvt/")
+                || (!read
+                    && (*req.method() != Method::POST || !is_root_composite_preview(path)))
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Public sample is read-only; run the local studio for saved projects, WMS, ZIP, MVT or analysis.",
+                ));
+            }
+        }
+        if read {
             return Ok(());
         }
         let cross = (
@@ -347,6 +382,40 @@ mod tests {
         Router::new()
             .route("/", any(|| async { StatusCode::OK }))
             .layer(axum::middleware::from_fn_with_state(policy, guard))
+    }
+    #[test]
+    fn public_viewer_only_allows_reads_and_transient_root_preview() {
+        let host = "sample.onrender.com";
+        let origin = "https://sample.onrender.com";
+        let mut policy = RequestPolicy::new(host, origin).unwrap();
+        assert!(!policy.public_viewer);
+        policy.public_viewer = true;
+        for (method, path, allowed) in [
+            (Method::GET, "/", true),
+            (Method::GET, "/docs", true),
+            (Method::GET, "/tiles/buildings/14/1/1.png", true),
+            (Method::GET, "/composite/14/1/1.png", true),
+            (Method::POST, "/composite/14/1/1.png", true),
+            (Method::POST, "/composite/14/1", false),
+            (Method::POST, "/api/projects/demo/composite/14/1/1.png", false),
+            (Method::POST, "/patterns", false),
+            (Method::PUT, "/api/projects/demo", false),
+            (Method::POST, "/api/projects/demo/assets/import", false),
+            (Method::POST, "/exports/xyz", false),
+            (Method::POST, "/terrain/derive", false),
+            (Method::POST, "/ai/project-style", false),
+            (Method::GET, "/wms", false),
+            (Method::GET, "/mvt/buildings/14/1/1.pbf", false),
+        ] {
+            let req = Request::builder().method(method).uri(path)
+                .header(header::HOST, host).header(header::ORIGIN, origin)
+                .body(Body::empty()).unwrap();
+            assert_eq!(policy.check(&req).is_ok(), allowed, "{path}");
+        }
+        let cross = Request::builder().method(Method::POST).uri("/composite/14/1/1.png")
+            .header(header::HOST, host).header(header::ORIGIN, "https://wrong.example")
+            .body(Body::empty()).unwrap();
+        assert!(policy.check(&cross).is_err());
     }
     #[tokio::test]
     async fn scoped_and_error_responses_are_not_shared_cached() {

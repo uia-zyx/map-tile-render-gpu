@@ -366,6 +366,8 @@ impl App {
         }
         masks::validate_layers(&layers, &ids)?;
         let source_groups = source_cache::source_groups(&layers);
+        let public_viewer = request_guard::public_viewer_enabled();
+        let cache_bytes = (if public_viewer { 16 } else { 64 }) * tile_cache::MIB;
         let source_cache_budget = CacheBudget::new(source_cache::ALL_SOURCE_BYTES);
         let source_cache = source_cache::SourceCache::new(
             source_cache::configured_ttl()?,
@@ -386,15 +388,15 @@ impl App {
             adapter,
             software,
             hardware_confirmed,
-            permits: Arc::new(Semaphore::new(8)),
+            permits: Arc::new(Semaphore::new(if public_viewer { 2 } else { 8 })),
             wms_permits: Arc::new(Semaphore::new(2)),
             ai: ai::AiService::from_env(),
             patterns,
             export_permits: Arc::new(Semaphore::new(1)),
             cache: Mutex::new(TilePngCache::new(
                 256,
-                64 * tile_cache::MIB,
-                CacheBudget::new(64 * tile_cache::MIB),
+                cache_bytes,
+                CacheBudget::new(cache_bytes),
             )),
         })
     }
@@ -645,7 +647,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"style_features":{"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn label_font_catalog() -> Json<Vec<labels::FontCatalogEntry>> {
@@ -722,6 +724,44 @@ async fn tile(
     let data = s.tile(idx, t, style, gpu).await?;
     Ok(image_response((*data).clone()))
 }
+// Public images may include an already-normalized bundled library, but
+// runtime must never populate or mutate it. Check the entire small tree
+// before App::new can call builtin::install. Ordinary local mode is unchanged.
+fn validate_public_storage() -> Result<()> {
+    if !request_guard::public_viewer_enabled() {
+        return Ok(());
+    }
+    if std::env::var_os("MAP_PROJECTS_DIR").is_some_and(|path| !path.is_empty()) {
+        bail!("public viewer requires project storage to be disabled");
+    }
+    let Some(path) = std::env::var_os("MAP_PATTERNS_DIR").filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    let mut pending = vec![PathBuf::from(path)];
+    let mut count = 0;
+    while let Some(path) = pending.pop() {
+        count += 1;
+        if count > 512 {
+            bail!("public viewer bundled pattern tree exceeds the read-only limit");
+        }
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() || !metadata.permissions().readonly() {
+            bail!("public viewer pattern assets must be immutable and not symlinks");
+        }
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(&path)? {
+                pending.push(entry?.path());
+                if pending.len() + count > 512 {
+                    bail!("public viewer bundled pattern tree exceeds the read-only limit");
+                }
+            }
+        } else if !metadata.is_file() {
+            bail!("public viewer pattern tree must contain files or directories only");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -729,6 +769,13 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    // Packaging step: normalize only server-bundled public assets once into
+    // a build directory, without opening the HTTP listener or loading data.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--install-builtin-patterns")) {
+        builtin::install(&PatternStore::from_env()?)?;
+        println!("Installed bundled pattern library");
+        return Ok(());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--gpu-info")) {
         let gpu = Gpu::new().await?;
         println!(
@@ -746,6 +793,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let config = std::env::var("MAP_CONFIG").unwrap_or_else(|_| "config.json".into());
+    validate_public_storage()?;
     let request_policy = request_guard::RequestPolicy::from_env()?;
     let app = Arc::new(App::new(Path::new(&config)).await?);
     // Probe the bounded installed face catalog before serving health. App::new
@@ -755,6 +803,9 @@ async fn main() -> Result<()> {
     let catalog_router = catalog::router(app.catalog.clone());
     let pattern_router = pattern::router(app.patterns.clone());
     let project_store = map_tile_render_gpu::project::ProjectStore::from_env()?;
+    if request_guard::public_viewer_enabled() && project_store.enabled() {
+        bail!("public viewer requires project storage to be disabled");
+    }
     if std::env::var("MAP_EXAMPLE_SEED_PRESETS").as_deref() == Ok("1") {
         live_projects::seed_example_presets(project_store.clone(), app.clone()).await?;
     }
