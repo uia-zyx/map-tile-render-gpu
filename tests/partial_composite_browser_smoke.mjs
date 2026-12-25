@@ -54,7 +54,7 @@ try{
   if(result.exceptionDetails)throw Error(result.exceptionDetails.exception?.description??result.exceptionDetails.text);
   return result.result?.value;
  }
- const until=(expression,label)=>waitFor(()=>evaluate(expression),label);
+ const until=(expression,label)=>waitFor(()=>evaluate('Boolean('+expression+')'),label);
  const click=selector=>evaluate('(()=>{const el=document.querySelector('+JSON.stringify(selector)+');if(!el)throw Error("missing "+'+JSON.stringify(selector)+');el.click();return true;})()');
  const clickText=(selector,needle)=>evaluate('(()=>{const el=Array.from(document.querySelectorAll('+JSON.stringify(selector)+')).find(node=>node.textContent.includes('+JSON.stringify(needle)+'));if(!el)throw Error("missing text "+'+JSON.stringify(needle)+');el.click();return true;})()');
  function enter(selector,value){
@@ -74,6 +74,7 @@ try{
   await writeFile(join(output,name+'.png'),Buffer.from(image.data,'base64'));
  }
 
+ diagnose=async()=>{console.error('Visible diagnostic fixture:',await evaluate('({status:document.querySelector("#tileStatus")?.textContent,summary:document.querySelector(".render-diagnostics")?.textContent?.slice(0,800),badges:document.querySelectorAll(".layer-diagnostic-badge").length})'));await screenshot('diagnostics-browser-failure');};
  const start=process.argv[4],ready=process.argv[5];
  await send('Page.enable');await send('Runtime.enable');await viewport(1440,900);await navigate('/studio?project=diagnostics-browser&lang=ru');
  await until(`document.querySelector('.render-diagnostics')?.textContent.includes('Карта отрисована частично') && document.querySelector('[data-node-id="offline"] .layer-diagnostic-badge') && document.querySelector('[data-node-id="masked"] .layer-diagnostic-badge')`,'actual Russian partial map + two inline badges');
@@ -85,4 +86,4 @@ try{
  await evaluate(`(()=>{window.__retryBodies=[];const old=window.fetch;window.fetch=function(url,opts){if(String(url).includes('/composite/')&&opts?.body){try{window.__retryBodies.push(JSON.parse(opts.body));}catch{}}return old.apply(this,arguments);};return true;})()`);
  await clickText('.render-diagnostics button','Retry request');await until(`window.__retryBodies.some(x=>x.recover_sources===true&&x.fresh===true)`,'explicit retry bypasses both caches');await until(`!document.querySelector('.render-diagnostics') && !document.querySelector('.layer-diagnostic-badge') && /PNG · [1-9][0-9]* received/.test(document.querySelector('#tileStatus')?.textContent??'')`,'recovered tile after explicit retry');await screenshot('diagnostics-en-recovered');
  assert.equal(exceptions.length,0,exceptions.join('\n'));console.log('PARTIAL COMPOSITE BROWSER PASS: actual RU/EN partial-map layer and source/mask diagnostics, exact retry recovers restored PostGIS connection');
-}catch(e){console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await delay(200);await rm(profile,{recursive:true,force:true}).catch(()=>{});}
+}catch(e){console.error(stderr,e);try{await diagnose?.();}catch{}throw e;}finally{socket?.close();child.kill();await delay(200);await rm(profile,{recursive:true,force:true}).catch(()=>{});}
