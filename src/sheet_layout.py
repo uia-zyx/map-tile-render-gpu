@@ -29,39 +29,81 @@ def transform(t, x, y):
         raise ValueError("Non-finite projection")
     return p[:2]
 
-def in_area(s, lon, lat):
-    a = s.GetAreaOfUse()
-    return a and a.west_lon_degree <= lon <= a.east_lon_degree and a.south_lat_degree <= lat <= a.north_lat_degree
+def lon_near(lon,centre):
+    return centre+((lon-centre+180)%360)-180
 
-def choose_crs(template, lon, lat):
-    zone = min(60, max(1, int((lon+180)//6)+1))
-    wgs = (32600 if lat >= 0 else 32700) + zone
-    if template == "soviet":
-        z = int(lon//6)+1
-        if not 1 <= z <= 32:
-            raise ValueError("SK-42 Gauss-Kruger zone is unavailable here")
-        code = 28400+z
-        if not in_area(srs(code), lon, lat):
-            raise ValueError("Centre lies outside the EPSG area of the SK-42 zone")
-        return code, ""
-    if template == "european":
-        if lat >= 0 and 1 <= zone <= 60:
-            try:
-                code = 25800+zone
-                if in_area(srs(code), lon, lat):
-                    return code, ""
-            except Exception:
-                pass
-        return wgs, "European metric layout adapted to WGS 84 / UTM outside registered ETRS89 coverage."
-    if template == "american":
-        if -168 <= lon <= -52 and 15 <= lat <= 72:
-            try:
-                code = 26900+zone
-                if in_area(srs(code), lon, lat):
-                    return code, "Civilian 7.5-minute sheet inspired by USGS; not an official USGS map."
-            except Exception:
-                pass
-        return wgs, "7.5-minute format adapted to WGS 84 / UTM outside NAD83 coverage; not an official USGS map."
+def in_area(s, lon, lat):
+    a=s.GetAreaOfUse()
+    if not a or not a.south_lat_degree-1e-8<=lat<=a.north_lat_degree+1e-8:return False
+    west,east=a.west_lon_degree,a.east_lon_degree
+    if west>east:east+=360
+    value=lon_near(lon,(west+east)/2)
+    return west-1e-8<=value<=east+1e-8
+
+def family_code(code):
+    if code==3857:return "mercator",None
+    for base,lo,hi,family in ((28400,4,32,"sk42"),(20900,4,32,"gsk2011"),(32600,1,60,"utm_wgs84"),
+                              (32700,1,60,"utm_wgs84"),(25800,28,38,"etrs89"),(26900,1,23,"nad83")):
+        if base+lo<=code<=base+hi:return family,code-base
+    raise ValueError("Unsupported projected EPSG CRS")
+
+def parse_crs(value):
+    if not isinstance(value,str) or not value.startswith("EPSG:") or not value[5:].isdigit():
+        raise ValueError("Use a supported EPSG CRS")
+    code=int(value[5:]);family_code(code);return code
+
+def projection_entry(code):
+    family,zone=family_code(code);s=srs(code);a=s.GetAreaOfUse()
+    axis="north_east" if s.GetAxisName(None,0).lower().startswith("north") else "east_north"
+    return dict(crs=f"EPSG:{code}",family=family,zone=zone,projection=s.GetName(),axis_order=axis,
+                central_meridian=s.GetProjParm("central_meridian") if zone else None,
+                area=dict(west=a.west_lon_degree,south=a.south_lat_degree,east=a.east_lon_degree,north=a.north_lat_degree,name=a.name))
+
+def registry():
+    result=[projection_entry(3857)]
+    for base,lo,hi in ((28400,4,32),(20900,4,32),(32600,1,60),(32700,1,60),(25800,28,38),(26900,1,23)):
+        for zone in range(lo,hi+1):
+            try:result.append(projection_entry(base+zone))
+            except (RuntimeError,ValueError):pass
+    return {"projections":result}
+
+def choose_family(family,lon,lat,zone=None):
+    if family=="mercator":return 3857
+    if family in ("sk42","gsk2011"):
+        z=int((lon%360)//6)+1 if zone is None else int(zone)
+        code=(28400 if family=="sk42" else 20900)+z
+    else:
+        z=min(60,max(1,int((lon+180)//6)+1)) if zone is None else int(zone)
+        bases={"utm_wgs84":32600 if lat>=0 else 32700,"etrs89":25800,"nad83":26900}
+        if family not in bases:raise ValueError("Unknown projection family")
+        code=bases[family]+z
+    actual,_=family_code(code)
+    if actual!=family:raise ValueError("Unsupported zone in selected family")
+    if not in_area(srs(code),lon,lat):raise ValueError("Centre is outside the registered projection area")
+    return code
+
+def choose_crs(template,lon,lat,req):
+    requested=req.get("crs")
+    family=req.get("family")
+    zone=req.get("zone")
+    if requested or family or zone is not None:
+        if requested and (family or zone is not None):raise ValueError("Choose exact CRS or family/zone, not both")
+        if requested:code=parse_crs(requested)
+        else:code=choose_family(family or ("sk42" if template=="soviet" else "utm_wgs84"),lon,lat,zone)
+        fam,_=family_code(code)
+        valid={"soviet":("sk42","gsk2011"),"european":("etrs89","utm_wgs84"),"american":("nad83","utm_wgs84")}
+        if fam not in valid[template]:raise ValueError("Projection family does not match sheet template")
+        if not in_area(srs(code),lon,lat):raise ValueError("Centre is outside the registered projection area")
+        return code,("Civilian layout with explicitly selected CRS; not an official product." if template!="soviet" else "")
+    if template=="soviet":return choose_family("sk42",lon,lat),""
+    if template=="european":
+        try:return choose_family("etrs89",lon,lat),""
+        except (ValueError,RuntimeError):return choose_family("utm_wgs84",lon,lat),"European metric layout adapted to WGS 84 / UTM outside registered ETRS89 coverage."
+    if template=="american":
+        if -168<=lon<=-52 and 15<=lat<=72:
+            try:return choose_family("nad83",lon,lat),"Civilian layout inspired by USGS; not an official USGS map."
+            except (ValueError,RuntimeError):pass
+        return choose_family("utm_wgs84",lon,lat),"USGS-inspired layout adapted to WGS 84 / UTM outside NAD83 coverage; not an official USGS map."
     raise ValueError("Unknown template")
 
 def edge_samples(bbox, steps=32):
@@ -75,73 +117,156 @@ def ring(bbox, steps=64):
 def bounds(points):
     return [min(p[0] for p in points),min(p[1] for p in points),max(p[0] for p in points),max(p[1] for p in points)]
 
-def plan(req):
-    lon, lat = req["center"]
-    n, dpi, scale = req["pixels"], req["dpi"], req["scale"]
-    code, warning = choose_crs(req["template"],lon,lat)
-    target=srs(code); geo=target.CloneGeogCS(); geo.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-    merc=srs(3857); wgs=srs(4326)
-    wgs_to_proj=tx(wgs,target); proj_to_merc=tx(target,merc); proj_to_wgs=tx(target,wgs)
-    gx,gy=transform(wgs_to_proj,lon,lat)
-    mpp=scale*.0254/dpi
-    # Pixel dimensions preserve exact physical scale, no stretching. After a
-    # quadrangle fit, extra paper remains outside the map, never as stretched pixels.
-    maxw, maxh=int(n*.84),int(n*.72)
-    quad=None
-    if req["template"]=="american":
-        glon,glat=transform(tx(wgs,geo),lon,lat)
-        a,b=math.floor(glon*8)/8,math.floor(glat*8)/8
-        quad=[a,b,a+.125,b+.125]
-        qp=[transform(tx(geo,target),x,y) for x,y in ring(quad)]
-        qbox=bounds(qp)
-        gx,gy=(qbox[0]+qbox[2])/2,(qbox[1]+qbox[3])/2
-        w,h=math.ceil((qbox[2]-qbox[0])/mpp),math.ceil((qbox[3]-qbox[1])/mpp)
-        if w>maxw or h>maxh:
-            raise ValueError("7.5-minute quadrangle does not fit the page at selected scale/DPI; increase pixels or lower DPI")
+def validate_footprint(target,bb):
+    code=int(target.GetAuthorityCode(None));fam,zone=family_code(code)
+    geo=target.CloneGeogCS();geo.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    pgeo=tx(target,geo);pwgs=tx(target,srs(4326))
+    centre=target.GetProjParm("central_meridian") if zone else 0
+    for x,y in edge_samples(bb,128):
+        lon,lat=transform(pwgs,x,y)
+        if not in_area(target,lon,lat):raise ValueError("Selected rectangle crosses the registered projection extent")
+        if zone:
+            glon,_=transform(pgeo,x,y)
+            if abs(lon_near(glon,centre)-centre)>3.00000001:
+                raise ValueError("Selected rectangle crosses the nominal 6-degree zone boundary")
+    return centre
+
+def native_projection_plan(code,bb,w,h,pad_pixels=1):
+    if not all(math.isfinite(x) for x in bb) or not bb[0]<bb[2] or not bb[1]<bb[3]:
+        raise ValueError("Invalid projected map bounds")
+    target=srs(code);centre=validate_footprint(target,bb)
+    pwgs=tx(target,srs(4326));wm=tx(srs(4326),srs(3857))
+    def merc_point(x,y):
+        if code==3857:return x,y
+        lon,lat=transform(pwgs,x,y)
+        lon=lon_near(lon,centre)
+        if lon < -180-1e-8 or lon > 180+1e-8 or not -85.05112878<=lat<=85.05112878:
+            raise ValueError("Requested rectangle crosses a Web Mercator wrap or latitude limit")
+        lon=min(180,max(-180,lon))
+        return transform(wm,lon,lat)
+    mercbb=bounds([merc_point(x,y) for x,y in edge_samples(bb,128)])
+    if mercbb[2]-mercbb[0]>ORIGIN*1.95 and code!=3857:raise ValueError("Unsupported wrapped projected footprint")
+    dx=(bb[2]-bb[0])/w;dy=(bb[3]-bb[1])/h
+    if code==3857:minimum=min(dx,dy)
     else:
-        w,h=maxw,maxh
-    bb=[gx-w*mpp/2,gy-h*mpp/2,gx+w*mpp/2,gy+h*mpp/2]
-    corners=[transform(proj_to_wgs,x,y) for x,y in edge_samples(bb)]
-    if not all(-179.999 < x < 179.999 and -80 < y < 83.99 for x,y in corners):
-        raise ValueError("Sheet crosses the dateline or supported Mercator latitude")
-    if max(x for x,y in corners)-min(x for x,y in corners)>30:
-        raise ValueError("Sheet crosses an unsupported discontinuity")
-    # Refuse extrapolation beyond EPSG area. The registry bounding box is
-    # necessary but not a claim of national coverage or surveying accuracy.
-    if not all(in_area(target,x,y) for x,y in corners):
-        raise ValueError("Sheet crosses the registered projection extent; select a smaller extent or a different centre")
-    mercbb=bounds([transform(proj_to_merc,x,y) for x,y in edge_samples(bb)])
-    # Sample the local Jacobian over the complete map. The minimum singular
-    # value bounds source pixels needed per projected target pixel under local
-    # rotation/scale; use a safety cushion. Never intentionally upscale.
-    minimum=float("inf")
-    for i in range(9):
-        for j in range(9):
-            x=bb[0]+(bb[2]-bb[0])*i/8
-            y=bb[1]+(bb[3]-bb[1])*j/8
-            p=transform(proj_to_merc,x,y); q=transform(proj_to_merc,x+mpp,y); r=transform(proj_to_merc,x,y+mpp)
-            a,b=q[0]-p[0],r[0]-p[0]; c,d=q[1]-p[1],r[1]-p[1]
-            t=a*a+b*b+c*c+d*d; det=(a*d-b*c)**2
-            sigma=math.sqrt(max(0,(t-math.sqrt(max(0,t*t-4*det)))/2))
-            minimum=min(minimum,sigma)
-    z=max(0,math.ceil(math.log2(2*ORIGIN/(256*minimum*.995))-1e-10))
-    if z>MAX_ZOOM:
-        raise ValueError("Required source resolution exceeds maximum XYZ zoom")
-    span=2*ORIGIN/(2**z); res=span/256
-    x0=math.floor((mercbb[0]+ORIGIN)/span-res/span*2)
-    x1=math.floor((mercbb[2]+ORIGIN)/span+res/span*2)
-    y0=math.floor((ORIGIN-mercbb[3])/span-res/span*2)
-    y1=math.floor((ORIGIN-mercbb[1])/span+res/span*2)
-    if min(x0,y0)<0 or max(x1,y1)>=2**z:
-        raise ValueError("Sheet exceeds valid XYZ coverage")
+        minimum=float("inf")
+        for i in range(9):
+            for j in range(9):
+                x=bb[0]+(bb[2]-bb[0])*i/8;y=bb[1]+(bb[3]-bb[1])*j/8
+                p=merc_point(x,y);q=merc_point(x+(dx if x+dx<=bb[2] else -dx),y);r=merc_point(x,y+(dy if y+dy<=bb[3] else -dy))
+                a,b=q[0]-p[0],r[0]-p[0];c,d=q[1]-p[1],r[1]-p[1]
+                t=a*a+b*b+c*c+d*d;det=(a*d-b*c)**2
+                sigma=math.sqrt(max(0,(t-math.sqrt(max(0,t*t-4*det)))/2))
+                minimum=min(minimum,sigma)
+        minimum*=.995
+    if not math.isfinite(minimum) or minimum<=0:raise ValueError("Invalid native pixel resolution")
+    z=max(0,math.ceil(math.log2(2*ORIGIN/(256*minimum))-1e-10))
+    if z>MAX_ZOOM:raise ValueError("Required source resolution exceeds maximum XYZ zoom")
+    span=2*ORIGIN/(2**z);res=span/256
+    n=2**z
+    ix=lambda x:max(0,min(n-1,x))
+    x0=ix(math.floor((mercbb[0]+ORIGIN)/span-pad_pixels/256))
+    x1=ix(math.ceil((mercbb[2]+ORIGIN)/span+pad_pixels/256)-1)
+    y0=ix(math.floor((ORIGIN-mercbb[3])/span-pad_pixels/256))
+    y1=ix(math.ceil((ORIGIN-mercbb[1])/span+pad_pixels/256)-1)
     count=(x1-x0+1)*(y1-y0+1)
-    if count>MAX_TILES:
-        raise ValueError(f"Native source needs {count} tiles, limit {MAX_TILES}; choose a smaller sheet")
+    if count>MAX_TILES:raise ValueError(f"Native source needs {count} tiles, limit {MAX_TILES}; choose a smaller extent")
+    info=projection_entry(code)
+    return dict(crs=info["crs"],projection=info["projection"],family=info["family"],zone=info["zone"],axis_order=info["axis_order"],
+                central_meridian=info["central_meridian"],geographic_crs=target.CloneGeogCS().GetName(),
+                projected_bbox=bb,source_zoom=z,tile_count=count,tile_range=[x0,y0,x1,y1],
+                source_mercator_mpp=res,scale_denominator=math.sqrt(dx*dy)/.00028)
+
+def roman(n):
+    out=""
+    for v,l in ((10,"X"),(9,"IX"),(5,"V"),(4,"IV"),(1,"I")):
+        while n>=v:out+=l;n-=v
+    return out
+
+def russian_series(lon,lat,scale):
+    if not 0<=lat<84:raise ValueError("Northern civil indexed sheet outside supported latitude")
+    lon=((lon+180)%360)-180
+    row=int(lat//4);col=int((lon+180)//6)
+    name=chr(ord("A")+row)+"-"+str(col+1);west=-180+6*col;north=4*(row+1)
+    n={200000:6,100000:12,50000:24,25000:48}[scale]
+    r=min(n-1,max(0,int((north-lat)*n/4)));c=min(n-1,max(0,int((lon-west)*n/6)))
+    mult=4 if lat>=76 else (2 if lat>=60 else 1);c0=(c//mult)*mult
+    if c0+mult>n:raise ValueError("High-latitude combined indexed sheet crosses one projection zone; choose custom extent")
+    def index(col):
+        if scale==200000:return name+"-"+roman(r*6+col+1)
+        group=n//12;root=name+"-"+str((r//group)*12+(col//group)+1)
+        if scale==100000:return root
+        sub=group//2;root+="-"+("АБВГ"[(r%group)//sub*2+(col%group)//sub])
+        if scale==25000:root+="-"+("абвг"[(r%2)*2+col%2])
+        return root
+    quad=[west+c0*6/n,north-(r+1)*4/n,west+(c0+mult)*6/n,north-r*4/n]
+    return quad," / ".join(index(k) for k in range(c0,c0+mult))
+
+def plan(req):
+    lon,lat=req["center"];n,requested_dpi,scale=req["pixels"],req["dpi"],req["scale"]
+    code,warning=choose_crs(req["template"],lon,lat,req)
+    target=srs(code);geo=target.CloneGeogCS();geo.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    wgs=srs(4326);gx,gy=transform(tx(wgs,target),lon,lat)
+    dpi=requested_dpi;maxw,maxh=int(n*.84),int(n*.72)
+    quad=None;sheet_index=None;series="custom_metric"
+    glon,glat=transform(tx(wgs,geo),lon,lat)
+    if req.get("series","auto")!="custom":
+        if req["template"]=="soviet":
+            quad,sheet_index=russian_series(glon,glat,scale)
+            series="gsk2011_indexed" if family_code(code)[0]=="gsk2011" else "sk42_indexed"
+        elif req["template"]=="american" and scale in (24000,25000,100000):
+            dlon,dlat=(1,.5) if scale==100000 else (.125,.125)
+            a,b=math.floor(glon/dlon)*dlon,math.floor(glat/dlat)*dlat
+            quad=[a,b,a+dlon,b+dlat];series="us_30_60" if scale==100000 else "us_7_5"
+    if quad:
+        qp=[transform(tx(geo,target),x,y) for x,y in ring(quad,128)]
+        qbox=bounds(qp);gx,gy=(qbox[0]+qbox[2])/2,(qbox[1]+qbox[3])/2
+        qw,qh=qbox[2]-qbox[0],qbox[3]-qbox[1]
+        fit_dpi=math.floor(min(maxw*scale*.0254/qw,maxh*scale*.0254/qh)-1e-8)
+        dpi=min(requested_dpi,fit_dpi)
+        if dpi<36:raise ValueError("Series extent does not fit at usable physical DPI; increase pixels or choose custom extent")
+        if dpi<requested_dpi:
+            warning=(warning+" " if warning else "")+f"Actual print DPI reduced to {dpi} to preserve the indexed extent and exact scale."
+        mpp=scale*.0254/dpi
+        w,h=math.ceil(qw/mpp),math.ceil(qh/mpp)
+        if w>maxw or h>maxh:raise ValueError("Indexed sheet does not fit the requested page dimensions")
+    else:
+        mpp=scale*.0254/dpi;w,h=maxw,maxh
+        if req["template"]=="american":warning=(warning+" " if warning else "")+"Custom metric extent; not an official 7.5-minute quadrangle."
+        if req["template"]=="soviet":warning=(warning+" " if warning else "")+"Custom metric extent; not indexed series."
+        if req["template"]=="european":warning=(warning+" " if warning else "")+"Generic European metric layout; no single national sheet grid is claimed."
+    bb=[gx-w*mpp/2,gy-h*mpp/2,gx+w*mpp/2,gy+h*mpp/2]
+    base=native_projection_plan(code,bb,w,h,2)
     rect=[(n-w)//2,int(n*.12)+(maxh-h)//2,w,h]
-    return dict(template=req["template"],crs=f"EPSG:{code}",projection=target.GetName(),scale=scale,dpi=dpi,pixels=n,
-                map_rect=rect,projected_bbox=bb,ground_width_m=w*mpp,ground_height_m=h*mpp,
-                source_zoom=z,tile_count=count,tile_range=[x0,y0,x1,y1],warning=warning,quad=quad,
-                grid_units="metres",geographic_crs=geo.GetName(),mpp=mpp,source_mercator_mpp=res)
+    return dict(base,template=req["template"],scale=scale,dpi=dpi,requested_dpi=requested_dpi,pixels=n,map_rect=rect,
+                ground_width_m=w*mpp,ground_height_m=h*mpp,warning=warning,quad=quad,
+                geographic_bounds=quad,sheet_index=sheet_index,series=series,
+                grid_units="metres",mpp=mpp)
+
+def wms_plan(req):
+    w,h=req["width"],req["height"];bb=req["bbox"];source=req.get("bbox_crs","EPSG:3857")
+    if source not in ("EPSG:3857","EPSG:4326"):raise ValueError("Input extent must use EPSG:3857 or longitude/latitude EPSG:4326")
+    if not all(math.isfinite(x) for x in bb) or bb[0]>=bb[2] or bb[1]>=bb[3]:raise ValueError("Invalid input extent")
+    if source=="EPSG:3857" and not all(abs(v)<=ORIGIN+.001 for v in bb):raise ValueError("Input extent outside EPSG:3857")
+    if source=="EPSG:4326" and not(-180<=bb[0]<bb[2]<=180 and -85.05112878<=bb[1]<bb[3]<=85.05112878):raise ValueError("Input extent crosses unsupported longitude/latitude bounds")
+    src=srs(int(source[5:]));wgs=srs(4326)
+    lon,lat=transform(tx(src,wgs),(bb[0]+bb[2])/2,(bb[1]+bb[3])/2)
+    requested=req.get("target_crs");family=req.get("family");zone=req.get("zone")
+    if requested and (family or zone is not None):raise ValueError("Choose exact CRS or family/zone, not both")
+    code=parse_crs(requested) if requested else choose_family(family or "mercator",lon,lat,zone)
+    target=srs(code)
+    if src.IsSame(target):projected=bb
+    else:
+        conv=tx(src,target)
+        projected=bounds([transform(conv,x,y) for x,y in edge_samples(bb,128)])
+    if code==3857 and w<=2048 and h<=2048:
+        base=projection_entry(code);base["projected_bbox"]=projected
+    else:base=native_projection_plan(code,projected,w,h)
+    version=req.get("version","1.3.0")
+    e0,n0,e1,n1=projected
+    base["wms_bbox"]=[n0,e0,n1,e1] if version=="1.3.0" and base["axis_order"]=="north_east" else projected
+    base["warning"]="" if code==3857 else "Projected bounding rectangle of selected extent; must fit a single valid projection zone."
+    return base
 
 def vrt(p):
     z=p["source_zoom"]; x0,y0,x1,y1=p["tile_range"]
@@ -192,22 +317,39 @@ def write_sheet(p, req):
     bold_path="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"; serif="/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
     sz=lambda ratio:max(10,round(n*ratio))
     fonts={k:ImageFont.truetype(path,sz(ratio)) for k,path,ratio in [
-        ("title",serif if sov else bold_path,.034),("heading",bold_path,.018),("body",font_path,.012),
-        ("small",font_path,.009),("tick",font_path,.010)]}
+        ("title",serif if sov else bold_path,.027),("heading",bold_path,.015),("body",font_path,.012),
+        ("small",font_path,.009),("tick",font_path,.010),("footnote",font_path,.0075)]}
     # Layout instructions retained as ordinary drawing operations, re-evaluated
     # against each strip. Grid sits over actual reprojected pixels, not on a
     # pretending-to-be-geographic background.
     ops=[]
     def line(points,fill=ink,width=1): ops.append(("line",points,fill,width))
     def rect(b,fill=None,outline=ink,width=1): ops.append(("rect",b,fill,outline,width))
-    def txt(x,y,text,font="body",fill=ink,anchor="lt"): ops.append(("text",x,y,str(text),font,fill,anchor))
+    text_boxes=[]; omitted=0
+    metrics=ImageDraw.Draw(Image.new("RGB",(1,1)))
+    def fit(text,font,max_width):
+        text=str(text)
+        if fonts[font].getlength(text)<=max_width:return text
+        while text and fonts[font].getlength(text+"…")>max_width:text=text[:-1]
+        return text+"…" if text else ""
+    def txt(x,y,text,font="body",fill=ink,anchor="lt",halo=0):
+        nonlocal omitted
+        text=str(text)
+        if not text:return False
+        box=metrics.textbbox((x,y),text,font=fonts[font],anchor=anchor,stroke_width=halo)
+        # Every actual glyph bounding box guarded across mandatory collar text,
+        # projected ticks, geographic ticks, corner labels, and legend rows.
+        pad=max(.5,n*.00025)
+        if min(box[:2])<0 or max(box[2:])>n or any(box[0]<b[2]+pad and box[2]>b[0]-pad and box[1]<b[3]+pad and box[3]>b[1]-pad for b in text_boxes):
+            omitted+=1;return False
+        text_boxes.append(box);ops.append(("text",x,y,text,font,fill,anchor,halo));return True
     thick=max(1,n//1800); thin=max(1,n//3500)
     label=req.get("title") or ("Гражданский топографический лист" if sov else ("European metric topographic sheet" if not usa else "Civil topographic quadrangle"))
-    display_label=label
-    while display_label and fonts["title"].getlength(display_label)>n*.84:display_label=display_label[:-1]
-    txt(n//2,int(n*.031),display_label,"title",accent,"mt")
-    txt(n//2,int(n*.073),f"1 : {p['scale']:,}".replace(","," ")+"  •  "+p["projection"],"heading",ink,"mt")
-    txt(n//2,int(n*.095),p["crs"]+"  |  "+p["geographic_crs"]+"  |  "+str(p["dpi"])+" dpi","small",ink,"mt")
+    if p.get("sheet_index"):label=p["sheet_index"]+" · "+label
+    # Independent title/scale/CRS lanes above the geographic tick lane.
+    txt(n//2,int(n*.018),fit(label,"title",n*.84),"title",accent,"mt")
+    txt(n//2,int(n*.052),fit(f"1 : {p['scale']:,}".replace(","," ")+"  •  "+p["projection"],"heading",n*.84),"heading",ink,"mt")
+    txt(n//2,int(n*.075),fit(p["crs"]+"  |  "+p["geographic_crs"]+"  |  "+str(p["dpi"])+" dpi","small",n*.84),"small",ink,"mt")
     step=nice_step(max(p["ground_width_m"],p["ground_height_m"]))
     grid_ops=[]
     for e in range(math.ceil(x0/step)*step,math.floor(x1/step)*step+1,step):
@@ -226,10 +368,25 @@ def write_sheet(p, req):
         txt(mx+mw+sz(.006),y,str(north),"tick",accent,"lm")
     # A true geographic tick is the crossing of a meridian/parallel with
     # the projected rectangle, determined in the actual geographic datum.
-    gb=bounds([transform(proj_to_geo,x,y) for x,y in edge_samples(p["projected_bbox"])])
+    gb=p["quad"] if p["quad"] else bounds([transform(proj_to_geo,x,y) for x,y in edge_samples(p["projected_bbox"])])
     gstep=next(k for k in (1/60,2/60,5/60,10/60,.25,.5,1,2,5,10) if k>=max(gb[2]-gb[0],gb[3]-gb[1])/8)
     def deg(v,axis): return f"{abs(v):.4f}°"+(("E" if v>=0 else "W") if axis==0 else ("N" if v>=0 else "S"))
     def crossing(axis,v):
+        # A geographic series has actual meridian/parallel edges, not the
+        # projected bounding rectangle. Place ticks on its true curved frame.
+        if p["quad"]:
+            qa,qb,qc,qd=p["quad"]
+            if axis==0:
+                for lat,dy,anchor in ((qb,1,"mt"),(qd,-1,"mb")):
+                    xp,yp=to_px(*transform(geo_to_proj,v,lat))
+                    line([(xp,yp),(xp,yp+dy*sz(.003))],ink,thin)
+                    txt(xp,yp+dy*sz(.020),deg(v,axis),"small",ink,anchor)
+            else:
+                for lon,dx,anchor in ((qa,1,"lt"),(qc,-1,"rt")):
+                    xp,yp=to_px(*transform(geo_to_proj,lon,v))
+                    line([(xp,yp),(xp+dx*sz(.003),yp)],ink,thin)
+                    txt(xp+dx*sz(.004),yp-sz(.007),deg(v,axis),"small",ink,anchor,thin)
+            return
         # Use linear interpolation on dense points along the actual frame.
         edges=[((x0,y0),(x1,y0)),((x0,y1),(x1,y1)),((x0,y0),(x0,y1)),((x1,y0),(x1,y1))]
         for side,(a,b) in enumerate(edges):
@@ -249,27 +406,41 @@ def write_sheet(p, req):
                         txt(xp,yp-sz(.020),deg(v,axis),"small",ink,"mb")
                     # East/west side geographic labels are inward near the
                     # border, so don't overlap full northing metre numbers.
-                    elif side==2: txt(xp+sz(.004),yp-sz(.007),deg(v,axis),"small",ink,"lt")
-                    else: txt(xp-sz(.004),yp-sz(.007),deg(v,axis),"small",ink,"rt")
+                    elif side==2:
+                        line([(xp,yp),(xp+sz(.003),yp)],ink,thin)
+                        txt(xp+sz(.004),yp-sz(.007),deg(v,axis),"small",ink,"lt",thin)
+                    else:
+                        line([(xp,yp),(xp-sz(.003),yp)],ink,thin)
+                        txt(xp-sz(.004),yp-sz(.007),deg(v,axis),"small",ink,"rt",thin)
                     break
                 prev,gprev=cur,gv
     for axis in (0,1):
         for i in range(math.ceil(gb[axis]/gstep),math.floor(gb[axis+2]/gstep)+1):
             crossing(axis,i*gstep)
     rect((mx,my,mx+mw,my+mh),None,ink,thick)
-    if quadpoly:line(quadpoly+[quadpoly[0]],ink,thick)
-    # Label the actual quadrangle vertices (geographic datum is printed).
+    if quadpoly:
+        line(quadpoly+[quadpoly[0]],ink,thick)
+        # Outer decorative neatline follows the actual geographic quadrangle.
+        cx,cy=mx+mw/2,my+mh/2;factor=1+2*sz(.0015)/min(mw,mh)
+        outer=[(cx+(x-cx)*factor,cy+(y-cy)*factor) for x,y in quadpoly]
+        line(outer+[outer[0]],ink,thin)
+    else:
+        gap=sz(.0015);rect((mx-gap,my-gap,mx+mw+gap,my+mh+gap),None,ink,thin)
+    # Actual quadrangle corners: anchor inward, use a pale halo, and suppress
+    # duplicate corner text if an adjacent tick already occupies the lane.
     if p["quad"]:
-        for x,y in ((p["quad"][0],p["quad"][1]),(p["quad"][2],p["quad"][1]),(p["quad"][2],p["quad"][3]),(p["quad"][0],p["quad"][3])):
+        qa,qb,qc,qd=p["quad"]
+        for x,y,anchor,dx,dy in ((qa,qb,"lb",1,-1),(qc,qb,"rb",-1,-1),(qc,qd,"rt",-1,1),(qa,qd,"lt",1,1)):
             xp,yp=to_px(*transform(geo_to_proj,x,y))
-            txt(xp,yp,deg(x,0)+" "+deg(y,1),"small",ink,"mm")
-    foot=int(n*.887)
+            txt(xp+dx*sz(.005),yp+dy*sz(.005),deg(x,0)+" "+deg(y,1),"small",ink,anchor,thin)
+    foot=int(n*.873)
     txt(n*.08,foot,"Масштаб по проекции" if sov else "Projected scale", "heading",accent)
-    bar_step=nice_step(p["ground_width_m"]/3)
+    bar_limit=max(1,min(p["ground_width_m"]/4,n*.26*mpp))
+    bar_step=max(k*10**power for power in range(8) for k in (1,2,5) if k*10**power<=bar_limit)
     bar=bar_step/mpp; left=n*.08; top=foot+sz(.029)
     for i in range(4):rect((left+i*bar/4,top,left+(i+1)*bar/4,top+sz(.008)),ink if i%2==0 else paper,ink,thin)
     txt(left,top+sz(.012),"0","small",ink,"mt");txt(left+bar,top+sz(.012),f"{bar_step/1000:g} km","small",ink,"mt")
-    txt(n*.08,foot+sz(.061),f"Grid {step:g} m | native XYZ z{p['source_zoom']}","small")
+    txt(n*.08,foot+sz(.057),f"Grid {step:g} m | native XYZ z{p['source_zoom']}","small")
     # North arrow explicitly grid north; true north can differ.
     nx=n*.44; ny=foot+sz(.058)
     line([(nx,ny),(nx,ny-sz(.043)),(nx-sz(.008),ny-sz(.030))],accent,thick)
@@ -280,9 +451,9 @@ def write_sheet(p, req):
     # or unverified feature counts. Show swatches from configured styles.
     layers=req["legend"]
     for i,layer in enumerate(layers):
-        col=i//6; row=i%6
+        col=i//5; row=i%5
         if col>=3: break
-        lx=n*.51+col*n*.142; ly=foot+sz(.023)+row*sz(.012)
+        lx=n*.51+col*n*.142; ly=foot+sz(.021)+row*sz(.013)
         marker=layer.get("feature_fill") or {}
         values=list(marker.get("categories",{}).values())
         # Categorical style sample: all configured colors in metadata; up to
@@ -300,24 +471,21 @@ def write_sheet(p, req):
         else:
             rgba=layer["color"]; rgb=tuple(round(255*(1-rgba[3])+255*rgba[c]*rgba[3]) for c in range(3))
             rect((lx,ly+sz(.001),lx+sz(.008),ly+sz(.008)),rgb,ink,thin)
-        title=layer["title"]
-        limit=n*.128
-        while title and fonts["small"].getlength(title)>limit:title=title[:-1]
-        txt(lx+sz(.010),ly,title,"small")
-    if len(layers)>18:txt(n*.51,foot+sz(.096),f"+ {len(layers)-18} more layers (full metadata in PNG)","small")
-    source=req.get("attribution") or "Source attribution not configured"
-    while source and fonts["small"].getlength(source)>n*.84:source=source[:-1]
-    txt(n//2,int(n*.984),source,"small",ink,"mb")
+        txt(lx+sz(.010),ly,fit(layer["title"],"small",n*.128),"small")
+    if len(layers)>15:txt(n*.51,foot+sz(.086),f"+ {len(layers)-15} more layers (PNG metadata)","footnote")
     notice="Civilian inspired layout • not an official/historical product"
     if p["warning"]:notice+=" • geographic adaptation"
-    txt(n//2,int(n*.969),notice,"small",ink,"mb")
+    txt(n//2,int(n*.974),fit(notice,"footnote",n*.84),"footnote",ink,"mb")
+    source=req.get("attribution") or "Source attribution not configured"
+    txt(n//2,int(n*.990),fit(source,"footnote",n*.94),"footnote",ink,"mb")
     # Each strip contains at most 64×10000×4 bytes for image data.
     with open("sheet.png","wb") as f:
         f.write(b"\x89PNG\r\n\x1a\n")
         png_chunk(f,b"IHDR",struct.pack(">IIBBBBB",n,n,8,2,0,0,0))
         ppm=round(p["dpi"]/.0254);png_chunk(f,b"pHYs",struct.pack(">IIB",ppm,ppm,1))
         meta=dict(p,legend=req["legend"],attribution=req.get("attribution"),title=label,
-                  notes="Civilian layout. No elevation data implied. Map scale is projected, not uniform geodesic scale.")
+                  notes="Civilian layout. No elevation data implied. Map scale is projected, not uniform geodesic scale.",
+                  layout_text_boxes=text_boxes,layout_labels_omitted=omitted)
         png_chunk(f,b"iTXt",b"Map sheet\0\0\0\0\0"+json.dumps(meta,ensure_ascii=False,separators=(",",":")).encode())
         compressor=zlib.compressobj(5)
         for sy in range(0,n,64):
@@ -342,11 +510,38 @@ def write_sheet(p, req):
                     _,(a,b,c,e),fill,outline,w=op
                     if b-w<=sy+sh and e+w>=sy:dr.rectangle((a,b-sy,c,e-sy),fill=fill,outline=outline,width=w)
                 else:
-                    _,x,y,t,fo,c,anchor=op
-                    if y-fonts[fo].size*2<=sy+sh and y+fonts[fo].size*2>=sy:dr.text((x,y-sy),t,font=fonts[fo],fill=c,anchor=anchor)
+                    _,x,y,t,fo,c,anchor,halo=op
+                    if y-fonts[fo].size*2<=sy+sh and y+fonts[fo].size*2>=sy:dr.text((x,y-sy),t,font=fonts[fo],fill=c,anchor=anchor,stroke_width=halo,stroke_fill=paper)
             # Numpy isn't needed; use the C implementation of byte slicing
             # plus compress raw rows. Filter 0 avoids slow per-byte Python.
             data=im.tobytes(); stride=n*3
+            chunk=compressor.compress(b"".join(b"\0"+data[i:i+stride] for i in range(0,len(data),stride)))
+            if chunk:png_chunk(f,b"IDAT",chunk)
+        chunk=compressor.flush()
+        if chunk:png_chunk(f,b"IDAT",chunk)
+        png_chunk(f,b"IEND",b"")
+    d=None
+
+def write_wms(req):
+    # The VRT contains final native composite tiles; no map collar, no
+    # geodetic reprojection/axis change. GDAL maps requested BBOX to exact
+    # output pixel centres; the source has an extra one-pixel crop gutter.
+    p=req["plan"];vrt(p)
+    _,_,w,h=p["map_rect"];d=gdal.Open("map.tif")
+    with open("map.png","wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+        png_chunk(f,b"IHDR",struct.pack(">IIBBBBB",w,h,8,6,0,0,0))
+        meta=dict(crs=p["crs"],bbox=p["projected_bbox"],width=w,height=h,
+                  source_zoom=p["source_zoom"],tile_count=req["tile_count"],scale_denominator=req["scale"])
+        png_chunk(f,b"iTXt",b"WMS extent\0\0\0\0\0"+json.dumps(meta,separators=(",",":")).encode())
+        compressor=zlib.compressobj(5)
+        for sy in range(0,h,64):
+            sh=min(64,h-sy)
+            raw=d.ReadRaster(0,sy,w,sh,buf_type=gdal.GDT_Byte,band_list=[1,2,3,4],buf_pixel_space=4,buf_line_space=4*w,buf_band_space=1)
+            im=Image.frombytes("RGBA",(w,sh),bytes(raw))
+            if not req["transparent"]:
+                im=Image.alpha_composite(Image.new("RGBA",(w,sh),tuple(req["background"])+(255,)),im)
+            data=im.tobytes();stride=w*4
             chunk=compressor.compress(b"".join(b"\0"+data[i:i+stride] for i in range(0,len(data),stride)))
             if chunk:png_chunk(f,b"IDAT",chunk)
         chunk=compressor.flush()
@@ -359,8 +554,13 @@ if __name__=="__main__":
         mode=sys.argv[1]
         if mode=="check":print("ok")
         elif mode=="plan":print(json.dumps(plan(json.load(sys.stdin)),ensure_ascii=False))
+        elif mode=="registry":print(json.dumps(registry(),ensure_ascii=False))
+        elif mode=="wms_plan":print(json.dumps(wms_plan(json.load(sys.stdin)),ensure_ascii=False))
+        elif mode=="projected_plan":
+            req=json.load(sys.stdin);print(json.dumps(native_projection_plan(parse_crs(req["crs"]),req["bbox"],req["width"],req["height"]),ensure_ascii=False))
         elif mode=="render":
             req=json.load(sys.stdin);write_sheet(req["plan"],req)
+        elif mode=="wms":write_wms(json.load(sys.stdin))
         else:raise ValueError("Invalid mode")
     except (ValueError,RuntimeError) as e:
         print(str(e)[:500],file=sys.stderr);sys.exit(2)

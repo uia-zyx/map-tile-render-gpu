@@ -3,6 +3,8 @@
 //! using pixel-centre coordinates, then sampled with premultiplied alpha.
 use super::{ApiResult, Shared};
 use axum::{
+    body::{Body, Bytes},
+    Json,
     extract::{Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
@@ -12,9 +14,20 @@ use map_tile_render_gpu::{
     blend::BlendMode,
     tile::{Tile, MAX_ZOOM, ORIGIN, SIZE},
 };
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, io, time::Duration};
+use futures_util::{stream, StreamExt};
+use serde_json::{json, Value};
+use serde::{Deserialize,Serialize};
+use tokio::sync::OnceCell;
+use tokio::io::AsyncReadExt;
 
-const MAX_DIM: u32 = 2048;
+const SMALL_MAX_DIM: u32 = 2048;
+const MAX_DIM: u32 = 10000;
+const MAX_LARGE_TILES: usize = 4096;
+const MAX_LARGE_LAYER_TILES: usize = 65536;
+const MAX_LARGE_SECONDS: u64 = 1800;
+const MAX_LARGE_TILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_LARGE_PNG_BYTES: u64 = 450 * 1024 * 1024;
 const MAX_TILES: usize = 128;
 const MAX_LAYERS: usize = 32;
 const WMS_TILE_WORKERS: usize = 4;
@@ -53,7 +66,7 @@ fn exception(version: &str, code: &str, text: &str, status: StatusCode) -> Respo
         status,
     )
 }
-fn capabilities(s: &Shared, v: &str, path: &str) -> Response {
+fn capabilities(s: &Shared, v: &str, path: &str, large:bool,projections:&[String]) -> Response {
     let old = v == "1.1.1";
     let root = if old {
         "WMT_MS_Capabilities"
@@ -89,6 +102,9 @@ fn capabilities(s: &Shared, v: &str, path: &str) -> Response {
     let endpoint = format!(
         r#"<DCPType><HTTP><Get><OnlineResource xlink:type="simple" xlink:href="{path}?"/></Get></HTTP></DCPType>"#
     );
+    let max_dim=if large {MAX_DIM} else {SMALL_MAX_DIM};
+    let dimensions=if old {String::new()} else {format!("<MaxWidth>{max_dim}</MaxWidth><MaxHeight>{max_dim}</MaxHeight>")};
+    let projection_tags=projections.iter().map(|p|format!("<{crs}>{}</{crs}>",xml(p))).collect::<Vec<_>>().join("");
     let format = if old {
         "application/vnd.ogc.wms_xml"
     } else {
@@ -103,9 +119,9 @@ fn capabilities(s: &Shared, v: &str, path: &str) -> Response {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <{root}{namespace} xmlns:xlink="http://www.w3.org/1999/xlink" version="{v}">
-<Service><Name>{name}</Name><Title>Map Tile Render GPU</Title><OnlineResource xlink:type="simple" xlink:href="{path}?"/><Fees>none</Fees><AccessConstraints>none</AccessConstraints></Service>
+<Service><Name>{name}</Name><Title>Map Tile Render GPU</Title><OnlineResource xlink:type="simple" xlink:href="{path}?"/><Fees>none</Fees><AccessConstraints>none</AccessConstraints>{dimensions}</Service>
 <Capability><Request><GetCapabilities><Format>{format}</Format>{endpoint}</GetCapabilities><GetMap><Format>image/png</Format>{endpoint}</GetMap></Request><Exception><Format>{exception_format}</Format></Exception>
-<Layer queryable="0"><Title>Configured layers</Title><{crs}>EPSG:3857</{crs}>{geographic}{bounds}{attribution}{list}</Layer></Capability></{root}>"#
+<Layer queryable="0"><Title>Configured layers</Title>{projection_tags}{geographic}{bounds}{attribution}{list}</Layer></Capability></{root}>"#
         ),
         StatusCode::OK,
     )
@@ -113,6 +129,7 @@ fn capabilities(s: &Shared, v: &str, path: &str) -> Response {
 
 #[derive(Debug)]
 struct MapRequest {
+    crs:u32,
     bbox: [f64; 4],
     width: u32,
     height: u32,
@@ -136,24 +153,18 @@ fn parse_hex(s: &str) -> Option<[u8; 3]> {
         u8::from_str_radix(&s[4..], 16).ok()?,
     ])
 }
+fn parse_supported_crs(s:&str)->Option<u32>{
+    let code=s.strip_prefix("EPSG:")?.parse::<u32>().ok()?;
+    (code==3857 || (28404..=28432).contains(&code) || (20904..=20932).contains(&code) || (32601..=32660).contains(&code) || (32701..=32760).contains(&code) || (25828..=25838).contains(&code) || (26901..=26923).contains(&code)).then_some(code)
+}
+fn north_east(code:u32)->bool{(28404..=28432).contains(&code)||(20904..=20932).contains(&code)}
 fn parse_map(
     q: &HashMap<String, String>,
     version: &str,
 ) -> Result<MapRequest, (&'static str, &'static str)> {
     let err = |s| ("InvalidParameterValue", s);
-    let crs = q
-        .get(if version == "1.1.1" { "SRS" } else { "CRS" })
-        .map(String::as_str);
-    if crs != Some("EPSG:3857") {
-        return Err((
-            if version == "1.1.1" {
-                "InvalidSRS"
-            } else {
-                "InvalidCRS"
-            },
-            "only EPSG:3857 is supported",
-        ));
-    }
+    let crs_name=q.get(if version=="1.1.1"{"SRS"}else{"CRS"}).map(String::as_str);
+    let Some(crs)=crs_name.and_then(parse_supported_crs) else {return Err((if version=="1.1.1"{"InvalidSRS"}else{"InvalidCRS"},"unsupported projected EPSG CRS"));};
     if q.get("FORMAT").map(|v| v.to_ascii_lowercase()).as_deref() != Some("image/png") {
         return Err(("InvalidFormat", "only image/png is supported"));
     }
@@ -167,24 +178,19 @@ fn parse_map(
     let bbox: [f64; 4] = vals
         .try_into()
         .map_err(|_| err("BBOX must contain four numbers"))?;
-    let [a, b, c, d] = bbox;
-    if !bbox
-        .iter()
-        .all(|v| v.is_finite() && v.abs() <= ORIGIN + 0.001)
-        || a >= c
-        || b >= d
-    {
-        return Err(err("BBOX must be ordered and inside Web Mercator"));
-    }
-    let bbox = bbox.map(|v| v.clamp(-ORIGIN, ORIGIN));
-    if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
-        return Err(err("BBOX has zero area"));
-    }
+    // WMS 1.3.0 follows the EPSG axis order. The GK definitions are
+    // northing,easting; 1.1.1 uses conventional projected x,y.
+    let bbox=if version=="1.3.0" && north_east(crs){[bbox[1],bbox[0],bbox[3],bbox[2]]}else{bbox};
+    let [a,b,c,d]=bbox;
+    let limit=if crs==3857{ORIGIN+.001}else{1e9};
+    if !bbox.iter().all(|v|v.is_finite()&&v.abs()<=limit)||a>=c||b>=d{return Err(err("BBOX must be ordered in the requested projected CRS"));}
+    let bbox=if crs==3857{bbox.map(|v|v.clamp(-ORIGIN,ORIGIN))}else{bbox};
+    if bbox[0]>=bbox[2]||bbox[1]>=bbox[3]{return Err(err("BBOX has zero area"));}
     let dim = |key: &str| {
         q.get(key)
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|v| *v > 0 && *v <= MAX_DIM)
-            .ok_or(err("WIDTH and HEIGHT must be 1..2048"))
+            .ok_or(err("WIDTH and HEIGHT must be 1..10000"))
     };
     let width = dim("WIDTH")?;
     let height = dim("HEIGHT")?;
@@ -238,6 +244,7 @@ fn parse_map(
         _ => return Err(err("DECLUTTER must be shared when supplied")),
     };
     Ok(MapRequest {
+        crs,
         bbox,
         width,
         height,
@@ -374,47 +381,12 @@ fn map_image(mosaic: RgbaImage, req: MapRequest, p: Plan) -> Result<Vec<u8>, ima
     )?;
     Ok(data)
 }
-async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
-    let permit = s.wms_permits.clone().try_acquire_owned().map_err(|_| {
-        super::ApiError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "WMS renderer busy; retry".into(),
-        )
-    })?;
-    let p = plan(&req);
-    let scale = super::scale_visibility::wms(req.bbox, req.width, req.height);
-    let mut mosaic = RgbaImage::new((p.x1 - p.x0 + 1) * SIZE, (p.y1 - p.y0 + 1) * SIZE);
-    // Process a bounded number of independent spatial tiles at once. Within
-    // each tile, preserve requested layer order and exactly the same blend.
-    // Joining out of order cannot change pixels because tile windows are disjoint.
-    let layers: Vec<(usize, f32)> = req
-        .layers
-        .iter()
-        .map(|id| {
-            let idx = *s.ids.get(id).ok_or_else(|| super::bad("unknown layer"))?;
-            Ok((idx, s.layers[idx].cfg.opacity))
-        })
-        .collect::<ApiResult<_>>()?;
-    let layers = std::sync::Arc::new(layers);
-    let shared = req
-        .shared
-        .clone()
-        .map(|o| std::sync::Arc::new((req.layers.clone(), o)));
-    let mut positions = (p.y0..=p.y1).flat_map(|y| (p.x0..=p.x1).map(move |x| (x, y)));
-    let mut jobs = tokio::task::JoinSet::new();
-    loop {
-        while jobs.len() < WMS_TILE_WORKERS {
-            let Some((x, y)) = positions.next() else {
-                break;
-            };
-            let s = s.clone();
-            let layers = layers.clone();
-            let shared = shared.clone();
-            jobs.spawn(async move {
+// Exactly the legacy single-tile composition used by both paths.
+async fn render_tile_at_scale(s:&Shared,p:Plan,x:u32,y:u32,layers:&[(usize,f32)],shared:Option<&(Vec<String>,super::composite::SharedOptions)>,gpu:bool,scale:f64)->ApiResult<(u32,u32,RgbaImage)> {
                 let tile = Tile::new(p.z, x, y).map_err(super::bad)?;
                 if let Some(shared) = shared {
                     let out = super::composite::shared_tile_at_scale(
-                        &s, tile, &shared.0, &shared.1, gpu, scale,
+                        s, tile, &shared.0, &shared.1, gpu, scale,
                     )
                     .await?;
                     return Ok::<_, super::ApiError>((x, y, out));
@@ -465,7 +437,7 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
                         let opts = super::composite::SharedOptions::parse(ids.len(), None, None)
                             .map_err(super::bad)?;
                         let img = super::composite::shared_tile_at_scale(
-                            &s, tile, &ids, &opts, gpu, scale,
+                            s, tile, &ids, &opts, gpu, scale,
                         )
                         .await?;
                         for (dst, src) in out.pixels_mut().zip(img.pixels()) {
@@ -486,7 +458,45 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
                     i = end;
                 }
                 Ok::<_, super::ApiError>((x, y, out))
-            });
+}
+
+async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
+    let permit = s.wms_permits.clone().try_acquire_owned().map_err(|_| {
+        super::ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WMS renderer busy; retry".into(),
+        )
+    })?;
+    let p = plan(&req);
+    let scale = super::scale_visibility::wms(req.bbox, req.width, req.height);
+    let mut mosaic = RgbaImage::new((p.x1 - p.x0 + 1) * SIZE, (p.y1 - p.y0 + 1) * SIZE);
+    // Process a bounded number of independent spatial tiles at once. Within
+    // each tile, preserve requested layer order and exactly the same blend.
+    // Joining out of order cannot change pixels because tile windows are disjoint.
+    let layers: Vec<(usize, f32)> = req
+        .layers
+        .iter()
+        .map(|id| {
+            let idx = *s.ids.get(id).ok_or_else(|| super::bad("unknown layer"))?;
+            Ok((idx, s.layers[idx].cfg.opacity))
+        })
+        .collect::<ApiResult<_>>()?;
+    let layers = std::sync::Arc::new(layers);
+    let shared = req
+        .shared
+        .clone()
+        .map(|o| std::sync::Arc::new((req.layers.clone(), o)));
+    let mut positions = (p.y0..=p.y1).flat_map(|y| (p.x0..=p.x1).map(move |x| (x, y)));
+    let mut jobs = tokio::task::JoinSet::new();
+    loop {
+        while jobs.len() < WMS_TILE_WORKERS {
+            let Some((x, y)) = positions.next() else {
+                break;
+            };
+            let s = s.clone();
+            let layers = layers.clone();
+            let shared = shared.clone();
+            jobs.spawn(async move {render_tile_at_scale(&s,p,x,y,&layers,shared.as_deref(),gpu,scale).await});
         }
         let Some(result) = jobs.join_next().await else {
             break;
@@ -508,6 +518,172 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
     .map_err(|e| super::fail(e.into()))?;
     Ok(super::image_response(bytes))
 }
+
+/// A large map must have native source resolution at least as fine as the
+/// smallest output pixel axis. Unlike the legacy small-map budget planner,
+/// this never reduces zoom to fit the budget.
+fn plan_large(req:&MapRequest)->ApiResult<Plan>{
+    let [a,b,c,d]=req.bbox;
+    let resolution=((c-a)/req.width as f64).min((d-b)/req.height as f64);
+    let z=near_integer((2.*ORIGIN/(SIZE as f64*resolution)).log2()).ceil().max(0.);
+    if !z.is_finite() || z>f64::from(MAX_ZOOM){return Err(super::bad("requested resolution exceeds native XYZ zoom limit"));}
+    let z=z as u8;let n=1u32<<z;let span=2.*ORIGIN/n as f64;
+    let index=|v:f64|v.clamp(0.,(n-1) as f64) as u32;
+    // One source pixel of adjacent data for bilinear crop; clamp at the
+    // valid world edge. Does not change the requested output bbox.
+    let pad=1./SIZE as f64;
+    let x0=index(near_integer((a+ORIGIN)/span-pad).floor());
+    let x1=index((near_integer((c+ORIGIN)/span+pad).ceil()-1.).max(x0 as f64));
+    let y0=index(near_integer((ORIGIN-d)/span-pad).floor());
+    let y1=index((near_integer((ORIGIN-b)/span+pad).ceil()-1.).max(y0 as f64));
+    let p=Plan{z,x0,x1,y0,y1};
+    if p.count()>MAX_LARGE_TILES{return Err(super::bad(format!("large WMS requires {} native tiles; limit {MAX_LARGE_TILES}",p.count())));}
+    Ok(p)
+}
+static REGISTRY: OnceCell<Vec<Value>>=OnceCell::const_new();
+async fn projection_registry()->ApiResult<&'static Vec<Value>>{
+    REGISTRY.get_or_try_init(||async{
+        let bytes=super::sheets::invoke("registry",&json!({}),None,Duration::from_secs(30)).await?;
+        let root:Value=serde_json::from_slice(&bytes).map_err(|e|super::fail(e.into()))?;
+        let arr=root["projections"].as_array().ok_or_else(||super::bad("projection registry unavailable"))?;
+        let valid=arr.iter().filter(|e|e["crs"].as_str().and_then(parse_supported_crs).is_some()).cloned().collect::<Vec<_>>();
+        if valid.is_empty(){return Err(super::bad("projection registry empty"));}
+        Ok(valid)
+    }).await
+}
+async fn projection_names()->Vec<String>{
+    match projection_registry().await{
+        Ok(v)=>v.iter().filter_map(|e|e["crs"].as_str().map(str::to_owned)).collect(),
+        Err(_)=>vec!["EPSG:3857".to_owned()],
+    }
+}
+pub async fn projections()->ApiResult<Json<Value>>{
+    Ok(Json(json!({"projections":projection_registry().await?})))
+}
+#[derive(Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtentRequest{
+    bbox:[f64;4],bbox_crs:String,
+    #[serde(default)] target_crs:Option<String>,
+    #[serde(default)] family:Option<String>,
+    #[serde(default)] zone:Option<u8>,
+    #[serde(default)] layer_count:Option<usize>,
+    width:u32,height:u32,version:String,
+}
+#[derive(Deserialize)]
+struct NativeProjectionPlan{source_zoom:u8,tile_count:usize,tile_range:[u32;4]}
+fn checked_native_plan(v:Value)->ApiResult<Plan>{
+    let n:NativeProjectionPlan=serde_json::from_value(v).map_err(|e|super::fail(e.into()))?;
+    let [x0,y0,x1,y1]=n.tile_range;let z=n.source_zoom;
+    Tile::new(z,x0,y0).map_err(super::bad)?;Tile::new(z,x1,y1).map_err(super::bad)?;
+    if x0>x1||y0>y1{return Err(super::bad("invalid projected tile range"));}
+    let p=Plan{z,x0,x1,y0,y1};
+    if p.count()!=n.tile_count||p.count()>MAX_LARGE_TILES{return Err(super::bad("projected map exceeds native tile budget"));}
+    Ok(p)
+}
+async fn projected_tile_plan(req:&MapRequest)->ApiResult<Plan>{
+    let bytes=super::sheets::invoke("projected_plan",&json!({"crs":format!("EPSG:{}",req.crs),"bbox":req.bbox,"width":req.width,"height":req.height}),None,Duration::from_secs(20)).await?;
+    checked_native_plan(serde_json::from_slice(&bytes).map_err(|e|super::fail(e.into()))?)
+}
+pub async fn extent_plan(Json(req):Json<ExtentRequest>)->ApiResult<Json<Value>>{
+    if req.width==0||req.height==0||req.width>MAX_DIM||req.height>MAX_DIM||
+        !matches!(req.version.as_str(),"1.1.1"|"1.3.0")||
+        !matches!(req.bbox_crs.as_str(),"EPSG:3857"|"EPSG:4326")||
+        req.target_crs.as_ref().is_some_and(|x|parse_supported_crs(x).is_none())||
+        req.family.as_ref().is_some_and(|x|!matches!(x.as_str(),"mercator"|"sk42"|"gsk2011"|"utm_wgs84"|"etrs89"|"nad83"))||
+        req.layer_count.is_some_and(|n|n==0||n>MAX_LAYERS){
+        return Err(super::bad("invalid WMS extent, dimensions or projection"));
+    }
+    let bytes=super::sheets::invoke("wms_plan",&serde_json::to_value(&req).map_err(|e|super::fail(e.into()))?,None,Duration::from_secs(20)).await?;
+    let mut result:Value=serde_json::from_slice(&bytes).map_err(|e|super::fail(e.into()))?;
+    let count=req.layer_count.unwrap_or(1);
+    if result["crs"]=="EPSG:3857" && req.width<=SMALL_MAX_DIM && req.height<=SMALL_MAX_DIM{
+        let bbox:[f64;4]=serde_json::from_value(result["projected_bbox"].clone()).map_err(|e|super::fail(e.into()))?;
+        let legacy=MapRequest{crs:3857,bbox,width:req.width,height:req.height,layers:vec!["layer".into();count],transparent:true,background:[255;3],shared:None};
+        let p=plan(&legacy);
+        result["source_zoom"]=json!(p.z);result["tile_count"]=json!(p.count());result["tile_range"]=json!([p.x0,p.y0,p.x1,p.y1]);
+        result["scale_denominator"]=json!(super::scale_visibility::wms(bbox,req.width,req.height));
+    }else{
+        let p=checked_native_plan(result.clone())?;
+        if p.count().saturating_mul(count)>MAX_LARGE_LAYER_TILES{
+            return Err(super::bad("projected WMS plan exceeds conservative selected layer-tile budget"));
+        }
+    }
+    Ok(Json(result))
+}
+pub async fn large_capabilities()->Json<Value>{
+    let available=super::sheets::helper_available().await;
+    let crs=if available{projection_names().await}else{vec!["EPSG:3857".into()]};
+    Json(json!({"available":available,
+        "max_dim":MAX_DIM,"max_pixels":100_000_000u64,"max_tiles":MAX_LARGE_TILES,
+        "max_layer_tiles":MAX_LARGE_LAYER_TILES,"max_layers":MAX_LAYERS,"small_max_dim":SMALL_MAX_DIM,
+        "small_max_layer_tiles":MAX_TILES,"max_seconds":MAX_LARGE_SECONDS,
+        "crs":crs,"versions":["1.1.1","1.3.0"],"large_native_resolution":true,
+        "format":"image/png"}))
+}
+async fn render_large(s:Shared,req:MapRequest,gpu:bool)->ApiResult<Response>{
+    let p=if req.crs==3857{plan_large(&req)?}else{projected_tile_plan(&req).await?};
+    let scale=super::scale_visibility::wms(req.bbox,req.width,req.height);
+    let layers:Vec<(usize,f32)>=req.layers.iter().map(|id|{
+        let idx=*s.ids.get(id).ok_or_else(||super::bad("unknown layer"))?;
+        Ok((idx,s.layers[idx].cfg.opacity))
+    }).collect::<ApiResult<_>>()?;
+    let active=layers.iter().filter(|(idx,opacity)|{
+        let cfg=&s.layers[*idx].cfg;
+        *opacity>0. && p.z>=cfg.min_zoom && p.z<=cfg.max_zoom && cfg.scale_range().includes(scale)
+    }).count().max(1);
+    if p.count().saturating_mul(active)>MAX_LARGE_LAYER_TILES{
+        return Err(super::bad("large WMS exceeds active layer-tile budget; reduce extent, dimensions or layers"));
+    }
+    if !super::sheets::helper_available().await{return Err(super::ApiError(StatusCode::SERVICE_UNAVAILABLE,"large WMS requires local Python GDAL/Pillow".into()));}
+    let job=super::sheets::acquire_export_job()?;
+    let project=s.export_permits.clone().try_acquire_owned().map_err(|_|super::ApiError(StatusCode::SERVICE_UNAVAILABLE,"another project export is active; retry".into()))?;
+    let wms=s.wms_permits.clone().try_acquire_owned().map_err(|_|super::ApiError(StatusCode::SERVICE_UNAVAILABLE,"WMS renderer busy; retry".into()))?;
+    let shared=req.shared.clone().map(|o|(req.layers.clone(),o));
+    let temp=tempfile::tempdir().map_err(|e|super::fail(e.into()))?;
+    let mut rendered=stream::iter((p.y0..=p.y1).flat_map(|y|(p.x0..=p.x1).map(move|x|(x,y))))
+        .map(|(x,y)|{
+            let s=&s;let layers=&layers;let shared=shared.as_ref();let dir=temp.path();
+            async move{
+                let (_,_,img)=render_tile_at_scale(s,p,x,y,layers,shared,gpu,scale).await?;
+                let data=tokio::task::spawn_blocking(move||super::png(img.as_raw())).await.map_err(|e|super::fail(e.into()))?.map_err(super::fail)?;
+                let len=data.len() as u64;
+                tokio::fs::write(dir.join(format!("tile-{x}-{y}.png")),data).await.map_err(|e|super::fail(e.into()))?;
+                Ok::<u64,super::ApiError>(len)
+            }
+        }).buffer_unordered(2);
+    let mut bytes=0u64;let mut count=0usize;
+    while let Some(r)=rendered.next().await{
+        bytes=bytes.saturating_add(r?);count+=1;
+        if bytes>MAX_LARGE_TILE_BYTES{return Err(super::bad("large WMS exceeds temporary tile byte budget"));}
+        if count%100==0{tracing::info!(count,total=p.count(),"large WMS rendered tiles");}
+    }
+    drop(rendered);
+    if count!=p.count(){return Err(super::bad("incomplete large WMS rendering"));}
+    // GDAL VRT is disk-backed; exact requested bounds and dimensions go into
+    // a single native-resolution image, not a rescaled smaller WMS response.
+    let wire=json!({"plan":{"source_zoom":p.z,"tile_range":[p.x0,p.y0,p.x1,p.y1],
+        "crs":format!("EPSG:{}",req.crs),"projected_bbox":req.bbox,"map_rect":[0,0,req.width,req.height]},
+        "tile_count":p.count(),"scale":scale,"transparent":req.transparent,"background":req.background});
+    super::sheets::invoke("wms",&wire,Some(temp.path()),Duration::from_secs(600)).await?;
+    let path=temp.path().join("map.png");
+    let size=tokio::fs::metadata(&path).await.map_err(|e|super::fail(e.into()))?.len();
+    if size==0 || size>MAX_LARGE_PNG_BYTES{return Err(super::bad("large WMS PNG exceeds output byte budget"));}
+    let file=tokio::fs::File::open(&path).await.map_err(|e|super::fail(e.into()))?;
+    let stream=stream::unfold(Some((file,temp,job,project,wms)),|state|async move{
+        let (mut file,temp,job,project,wms)=state?;
+        let mut buf=vec![0u8;256*1024];
+        match file.read(&mut buf).await{
+            Ok(0)=>None,
+            Ok(n)=>{buf.truncate(n);Some((Ok::<Bytes,io::Error>(Bytes::from(buf)),Some((file,temp,job,project,wms))))},
+            Err(e)=>Some((Err(e),None)),
+        }
+    });
+    Response::builder().header(header::CONTENT_TYPE,"image/png")
+        .header(header::CONTENT_LENGTH,size.to_string()).header(header::CACHE_CONTROL,"no-store")
+        .body(Body::from_stream(stream)).map_err(|e|super::fail(e.into()))
+}
+
 pub async fn wms(
     State(s): State<Shared>,
     Query(q): Query<HashMap<String, String>>,
@@ -553,7 +729,9 @@ pub(super) async fn wms_at(
         } else {
             "1.3.0"
         };
-        return Ok(capabilities(&s, negotiated, path));
+        let large=super::sheets::helper_available().await;
+        let supported=if large{projection_names().await}else{vec!["EPSG:3857".to_owned()]};
+        return Ok(capabilities(&s, negotiated, path,large,&supported));
     }
     if !matches!(version, "1.1.1" | "1.3.0") {
         return Ok(exception(
@@ -587,7 +765,10 @@ pub(super) async fn wms_at(
         Ok(g) => g,
         Err(e) => return Ok(exception(version, "NoApplicableCode", &e.1, e.0)),
     };
-    match tokio::time::timeout(Duration::from_secs(60), render(s, req, gpu)).await {
+    let large=req.crs!=3857 || req.width>SMALL_MAX_DIM || req.height>SMALL_MAX_DIM;
+    let limit=Duration::from_secs(if large {MAX_LARGE_SECONDS} else {60});
+    let result=if large {tokio::time::timeout(limit,render_large(s,req,gpu)).await} else {tokio::time::timeout(limit,render(s,req,gpu)).await};
+    match result {
         Ok(Ok(response)) => Ok(response),
         Ok(Err(e)) => Ok(exception(version, "NoApplicableCode", &e.1, e.0)),
         Err(_) => Ok(exception(
@@ -626,8 +807,10 @@ mod tests {
         let p = plan(&req);
         assert_eq!(p.count(), 1);
         assert_eq!(p.z, 0);
-        q.insert("WIDTH".into(), "2049".into());
+        q.insert("WIDTH".into(), "10001".into());
         assert!(parse_map(&q, "1.3.0").is_err());
+        q.insert("WIDTH".into(), "2049".into());
+        assert!(parse_map(&q, "1.3.0").is_ok());
         q.insert("WIDTH".into(), "2048".into());
         q.insert("HEIGHT".into(), "1".into());
         q.insert("LAYERS".into(), "a,b,c,d,e,f,g,h".into());
@@ -660,6 +843,7 @@ mod tests {
         let y = 5122;
         let span = 2. * ORIGIN / (1u32 << z) as f64;
         let req = MapRequest {
+            crs:3857,
             bbox: [
                 -ORIGIN + x as f64 * span,
                 ORIGIN - (y + 2) as f64 * span,
@@ -680,6 +864,29 @@ mod tests {
         );
     }
     #[test]
+    fn projected_axis_conventions(){
+        let mut a=q();a.insert("CRS".into(),"EPSG:20907".into());a.insert("BBOX".into(),"6000000,7410000,6001000,7411000".into());
+        let v=parse_map(&a,"1.3.0").unwrap();assert_eq!(v.crs,20907);assert_eq!(v.bbox,[7410000.,6000000.,7411000.,6001000.]);
+        a.insert("SRS".into(),"EPSG:28407".into());a.insert("BBOX".into(),"7410000,6000000,7411000,6001000".into());
+        assert_eq!(parse_map(&a,"1.1.1").unwrap().bbox,v.bbox);
+        a.insert("CRS".into(),"EPSG:32637".into());assert_eq!(parse_map(&a,"1.3.0").unwrap().bbox,v.bbox);
+        a.insert("CRS".into(),"EPSG:4326".into());assert!(parse_map(&a,"1.3.0").is_err());
+    }
+    #[test]
+    fn large_native_resolution_and_budget() {
+        let z=19u8;let span=2.*ORIGIN/(1u32<<z) as f64;
+        let x=317000u32;let y=167000u32;
+        let mut req=MapRequest{crs:3857,bbox:[-ORIGIN+x as f64*span,ORIGIN-(y+40) as f64*span,-ORIGIN+(x+40) as f64*span,ORIGIN-y as f64*span],width:10240,height:10240,layers:vec!["world".into()],transparent:true,background:[255;3],shared:None};
+        // 10000 output pixels fit the slightly wider exact native coverage;
+        // planner never silently selects lower than z19.
+        req.width=10000;req.height=10000;
+        let p=plan_large(&req).ok().unwrap();assert_eq!(p.z,z);assert_eq!(p.count(),42*42);
+        req.width=10000;req.height=10000;req.bbox=[0.,0.,1e-8,1e-8];
+        assert!(plan_large(&req).is_err());
+        req.bbox=[-ORIGIN,-ORIGIN,ORIGIN,ORIGIN];req.height=1;
+        assert!(plan_large(&req).is_ok());
+    }
+    #[test]
     fn alpha_and_crop() {
         let tiny = RgbaImage::from_fn(2, 1, |x, _| {
             if x == 0 {
@@ -698,6 +905,7 @@ mod tests {
         assert!((bg[2] as i16 - 170).abs() < 2);
         let img = RgbaImage::from_fn(SIZE, SIZE, |x, y| Rgba([x as u8, y as u8, 0, 255]));
         let req = MapRequest {
+            crs:3857,
             bbox: [0., 0., ORIGIN, ORIGIN],
             width: 2,
             height: 2,

@@ -694,6 +694,16 @@ async fn scoped_composite_preview(
         composite::composite_preview(State(s.get(&k).await?), AxPath((z, x, y)), Json(req)).await?,
     ))
 }
+async fn scoped_wms_projections(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Json<Value>>{
+    s.get(&k).await?;wms::projections().await
+}
+async fn scoped_wms_plan(State(s):State<Service>,AxPath(k):AxPath<String>,Json(req):Json<wms::ExtentRequest>)->ApiResult<Json<Value>>{
+    s.get(&k).await?;wms::extent_plan(Json(req)).await
+}
+async fn scoped_wms_caps(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Json<Value>>{
+    s.get(&k).await?;
+    Ok(wms::large_capabilities().await)
+}
 async fn scoped_wms(
     State(s): State<Service>,
     AxPath(k): AxPath<String>,
@@ -875,6 +885,9 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         )
         .route("/api/projects/{slug}/mvt/{id}/{z}/{x}/{y}", get(scoped_mvt))
         .route("/api/projects/{slug}/wms", get(scoped_wms))
+        .route("/api/projects/{slug}/wms/capabilities",get(scoped_wms_caps))
+        .route("/api/projects/{slug}/wms/projections",get(scoped_wms_projections))
+        .route("/api/projects/{slug}/wms/plan",post(scoped_wms_plan).layer(DefaultBodyLimit::max(16 * 1024)))
         .route(
             "/api/projects/{slug}/builtin-symbols",
             get(scoped_builtin_symbols),

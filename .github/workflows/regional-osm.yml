@@ -7,6 +7,8 @@ on:
       - 'src/sheets.rs'
       - 'src/sheet_layout.py'
       - 'tests/sheets_http_smoke.py'
+      - 'tests/large_wms_http_smoke.py'
+      - 'src/wms.rs'
   pull_request:
     paths:
       - 'examples/cfo-osm2pgsql/**'
@@ -14,6 +16,8 @@ on:
       - 'src/sheets.rs'
       - 'src/sheet_layout.py'
       - 'tests/sheets_http_smoke.py'
+      - 'tests/large_wms_http_smoke.py'
+      - 'src/wms.rs'
   workflow_dispatch:
 jobs:
   real-regional-example:
@@ -187,10 +191,17 @@ jobs:
           printf '%s\n' "$REGIONAL_SOURCE" > "$RUNNER_TEMP/cfo/evidence/source.txt"
           /usr/bin/python3 smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$(cat "$RUNNER_TEMP/cfo/sites.json")" "$RUNNER_TEMP/cfo/evidence" "$(cat "$RUNNER_TEMP/cfo/study-sites.json")"
       - name: Civil sheet API and full resolution evidence
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'validation/sheets-')
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'validation/sheets-') || startsWith(github.ref_name, 'validation/wms-')
+        env:
+          SHEET_MATRIX: ${{ startsWith(github.ref_name, 'validation/wms-') && '1' || '0' }}
         run: |
           set -euo pipefail
           /usr/bin/python3 ../../tests/sheets_http_smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$RUNNER_TEMP/cfo/evidence/sheets"
+      - name: Actual projected large WMS and one 10000 PNG
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'validation/wms-')
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 ../../tests/large_wms_http_smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$RUNNER_TEMP/cfo/evidence/wms"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

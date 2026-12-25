@@ -38,20 +38,24 @@ pub struct Request {
     buffer:Option<f64>,
     #[serde(default)]
     order:Option<String>,
+    #[serde(default)] crs:Option<String>,
+    #[serde(default)] family:Option<String>,
+    #[serde(default)] zone:Option<u8>,
+    #[serde(default)] series:Option<String>,
 }
 impl Request {
     fn validate(&self)->ApiResult<()> {
         let scale_ok=match self.template.as_str(){
             "soviet"=>matches!(self.scale,25000|50000|100000|200000),
-            "european"=>matches!(self.scale,25000|50000|100000),
-            "american"=>self.scale==24000,
+            "european"=>matches!(self.scale,25000|50000|100000|200000),
+            "american"=>matches!(self.scale,24000|25000|50000|100000|200000),
             _=>false,
         };
         if !scale_ok || !(1000..=10000).contains(&self.pixels) || !(96..=600).contains(&self.dpi) {
             return Err(bad("unsupported sheet template, scale, pixels or DPI"));
         }
         let [lon,lat]=self.center;
-        if !lon.is_finite() || !lat.is_finite() || !(-179.9..=179.9).contains(&lon) || !(-79.9..=83.9).contains(&lat) {
+        if !lon.is_finite() || !lat.is_finite() || !(-180. ..=180.).contains(&lon) || !(-79.9..=83.9).contains(&lat) {
             return Err(bad("centre must be geographic longitude/latitude"));
         }
         if self.title.as_ref().is_some_and(|s|s.chars().count()>120 || s.chars().any(char::is_control)) {
@@ -62,10 +66,11 @@ impl Request {
             return Err(bad("sheet requires 1..96 distinct saved layers"));
         }
         if self.order.as_deref().is_some_and(|o| !matches!(o,"saved"|"civil")) || self.priorities.as_ref().is_some_and(|v|v.len()!=self.layers.len()){return Err(bad("invalid sheet order or layer priorities"));}
+        if self.series.as_deref().is_some_and(|x|!matches!(x,"auto"|"custom")) || self.crs.as_ref().is_some_and(|x|x.len()>16) || self.family.as_ref().is_some_and(|x|x.len()>32) {return Err(bad("invalid sheet projection or series selection"));}
         Ok(())
     }
 }
-async fn invoke(mode:&str,input:&Value,cwd:Option<&Path>,duration:Duration)->ApiResult<Vec<u8>> {
+pub(super) async fn invoke(mode:&str,input:&Value,cwd:Option<&Path>,duration:Duration)->ApiResult<Vec<u8>> {
     let mut cmd=Command::new(PYTHON);
     cmd.arg("-c").arg(SCRIPT).arg(mode).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     if let Some(dir)=cwd {cmd.current_dir(dir);}
@@ -77,21 +82,27 @@ async fn invoke(mode:&str,input:&Value,cwd:Option<&Path>,duration:Duration)->Api
     if !out.status.success(){
         let msg=String::from_utf8_lossy(&out.stderr);
         tracing::warn!(mode,error=%msg,"sheet helper failed");
-        if out.status.code()==Some(2) && mode=="plan" {
+        if out.status.code()==Some(2) && matches!(mode,"plan"|"wms_plan"|"projected_plan") {
             return Err(bad(msg.lines().last().unwrap_or("invalid sheet extent").chars().take(500).collect::<String>()));
         }
         return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"sheet projection/layout failed; check server logs".into()));
     }
-    if out.stdout.len()>128*1024{return Err(bad("sheet helper response too large"));}
+    if out.stdout.len()>256*1024{return Err(bad("sheet helper response too large"));}
     Ok(out.stdout)
 }
+pub(super) async fn helper_available()->bool {
+    !super::request_guard::public_viewer_enabled() && invoke("check",&json!({}),None,Duration::from_secs(8)).await.is_ok()
+}
+pub(super) fn acquire_export_job()->ApiResult<tokio::sync::OwnedSemaphorePermit>{
+    JOB.get_or_init(||Arc::new(Semaphore::new(1))).clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"another large export is active; retry".into()))
+}
 pub async fn capabilities()->Json<Value>{
-    let available=!super::request_guard::public_viewer_enabled() && invoke("check",&json!({}),None,Duration::from_secs(8)).await.is_ok();
+    let available=helper_available().await;
     Json(json!({"available":available,"templates":[
-        {"id":"soviet","title":"Советский (гражданский)","scales":[25000,50000,100000,200000],"description":"SK-42, Gauss-Kruger zone within its registered area; independent civilian layout"},
-        {"id":"european","title":"Европейский метрический","scales":[25000,50000,100000],"description":"ETRS89/UTM where the EPSG area applies; otherwise WGS 84/UTM adaptation"},
-        {"id":"american","title":"Американский 7,5′","scales":[24000],"description":"Actual 7.5-minute quadrangle, NAD83/UTM where applicable, WGS 84/UTM adaptation elsewhere"}],
-        "min_pixels":1000,"max_pixels":10000,"min_dpi":96,"max_dpi":600,"max_tiles":MAX_TILES,
+        {"id":"soviet","title":"Советский (гражданский)","scales":[25000,50000,100000,200000],"description":"SK-42 or GSK-2011, actual Gauss-Kruger zone and civilian indexed series"},
+        {"id":"european","title":"Европейский метрический","scales":[25000,50000,100000,200000],"description":"ETRS89/UTM where the EPSG area applies; otherwise WGS 84/UTM adaptation"},
+        {"id":"american","title":"Американский 7,5′","scales":[24000,25000,50000,100000,200000],"description":"7.5-minute 24K/25K and 30×60-minute 100K; other scales custom metric; NAD83/UTM where applicable, WGS 84/UTM elsewhere"}],
+        "min_pixels":1000,"max_pixels":10000,"min_dpi":96,"min_actual_dpi":36,"max_dpi":600,"series_modes":["auto","custom"],"max_tiles":MAX_TILES,
         "max_layers":MAX_SELECTED,"max_active_layers":composite::MAX_SHARED_LAYERS,"orders":[{"id":"saved","title":"Порядок проекта","description":"No reordering"},{"id":"civil","title":"Гражданский порядок","description":"Known civil source IDs: background and land tint, hydrography, remaining thematic objects, points/places; shared labels above"}],"max_seconds":MAX_SECONDS,"max_concurrent":1,"format":"png"}))
 }
 #[derive(Deserialize)]
@@ -131,7 +142,7 @@ async fn prepare(app:&Shared,req:&Request)->ApiResult<Prepared>{
     for (i,id) in req.layers.iter().enumerate(){
         let cfg=&app.layers[app.ids[id]].cfg;
         if native.source_zoom<cfg.min_zoom || native.source_zoom>cfg.max_zoom || cfg.opacity<=0. ||
-           !cfg.scale_range().includes(super::scale_visibility::xyz(native.source_zoom)){continue;}
+           !cfg.scale_range().includes(f64::from(req.scale)){continue;}
         active.push((i,id.clone()));
     }
     if active.is_empty() || active.len()>composite::MAX_SHARED_LAYERS {return Err(bad("sheet needs 1..32 layers active at native source zoom"));}
@@ -163,8 +174,9 @@ pub async fn plan(State(app):State<Shared>,Json(req):Json<Request>)->ApiResult<J
 }
 pub async fn download(State(app):State<Shared>,Json(req):Json<Request>)->ApiResult<Response>{
     let prepared=prepare(&app,&req).await?;
-    let _job=JOB.get_or_init(||Arc::new(Semaphore::new(1))).clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"another sheet export is active; retry".into()))?;
+    let _job=acquire_export_job()?;
     let _project=app.export_permits.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"another project export is active; retry".into()))?;
+    let _wms=app.wms_permits.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"WMS renderer busy; retry".into()))?;
     let temp=tempfile::tempdir().map_err(|e|fail(e.into()))?;
     let file=temp.path().join("sheet.png");
     let result=timeout(Duration::from_secs(MAX_SECONDS),async{
@@ -172,12 +184,13 @@ pub async fn download(State(app):State<Shared>,Json(req):Json<Request>)->ApiResu
         let z=prepared.native.source_zoom;
         let mut rendered=stream::iter((y0..=y1).flat_map(|y|(x0..=x1).map(move|x|(x,y))))
             .map(|(x,y)|{
-                let app=&app;let ids=&prepared.active;let opts=&prepared.opts;let dir=temp.path();let gpu=prepared.gpu;
+                let app=&app;let ids=&prepared.active;let opts=&prepared.opts;let dir=temp.path();let gpu=prepared.gpu;let scale=f64::from(req.scale);
                 async move {
                     let tile=Tile::new(z,x,y).map_err(bad)?;
-                    let (data,_)=composite::saved_composite_png(app,tile,ids,opts,gpu).await?;
+                    let img=composite::shared_tile_at_scale(app,tile,ids,opts,gpu,scale).await?;
+                    let data=tokio::task::spawn_blocking(move||super::png(img.as_raw())).await.map_err(|e|fail(e.into()))?.map_err(fail)?;
                     let len=data.len() as u64;
-                    tokio::fs::write(dir.join(format!("tile-{x}-{y}.png")),data.as_slice()).await.map_err(|e|fail(e.into()))?;
+                    tokio::fs::write(dir.join(format!("tile-{x}-{y}.png")),data).await.map_err(|e|fail(e.into()))?;
                     Ok::<u64,ApiError>(len)
                 }
             }).buffer_unordered(2);
@@ -199,12 +212,12 @@ pub async fn download(State(app):State<Shared>,Json(req):Json<Request>)->ApiResu
     if size==0 || size>MAX_OUTPUT_BYTES{return Err(bad("sheet PNG exceeds output byte budget"));}
     let reader=tokio::fs::File::open(&file).await.map_err(|e|fail(e.into()))?;
     // The tempdir and global job slot live through download/end-of-stream.
-    let stream=stream::unfold(Some((reader,temp,_job,_project)),|state|async move{
-        let (mut reader,temp,job,project)=state?;
+    let stream=stream::unfold(Some((reader,temp,_job,_project,_wms)),|state|async move{
+        let (mut reader,temp,job,project,wms)=state?;
         let mut buf=vec![0u8;256*1024];
         match reader.read(&mut buf).await {
             Ok(0)=>None,
-            Ok(n)=>{buf.truncate(n);Some((Ok::<Bytes,io::Error>(Bytes::from(buf)),Some((reader,temp,job,project))))},
+            Ok(n)=>{buf.truncate(n);Some((Ok::<Bytes,io::Error>(Bytes::from(buf)),Some((reader,temp,job,project,wms))))},
             Err(e)=>Some((Err(e),None)),
         }
     });
@@ -218,6 +231,6 @@ mod tests{
     use super::*;
     #[test]fn request_limits(){
         let mut r:Request=serde_json::from_value(json!({"template":"american","center":[37.64,54.2],"pixels":10000,"scale":24000,"dpi":300,"layers":["roads"]})).unwrap();
-        assert!(r.validate().is_ok());r.scale=50000;assert!(r.validate().is_err());r.scale=24000;r.pixels=10001;assert!(r.validate().is_err());r.pixels=10000;r.layers.push("roads".into());assert!(r.validate().is_err());
+        assert!(r.validate().is_ok());r.scale=50000;assert!(r.validate().is_ok());r.scale=12345;assert!(r.validate().is_err());r.scale=24000;r.pixels=10001;assert!(r.validate().is_err());r.pixels=10000;r.layers.push("roads".into());assert!(r.validate().is_err());
     }
 }
