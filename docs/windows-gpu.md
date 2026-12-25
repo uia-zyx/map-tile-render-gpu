@@ -5,6 +5,76 @@ Docker Desktop на Windows с WSL2 предоставляет NVIDIA GPU-PV п�
 контейнеру доступен графический Vulkan. Не устанавливайте Linux-драйвер NVIDIA
 в WSL: графический драйвер предоставляет Windows.
 
+## CUDA compute: новый экспериментальный режим NVIDIA без WSLg
+
+Для RTX 4060 под Windows/Docker Desktop используйте Docker Desktop с WSL2 и
+рабочим CUDA GPU-PV. Проверка официального nbody подтверждает только CUDA
+доступ, не качество или скорость именно картографического рендера.
+
+Из корня репозитория (один Compose, отдельная сборка CUDA; старый CPU и WGPU
+режимы остаются доступны):
+
+```powershell
+python tools/start_renderer.py --mode cuda --probe-only
+python tools/start_renderer.py --mode cuda --skip-build
+```
+
+Альтернатива без launcher для нового, ещё не запущенного Compose проекта:
+
+```powershell
+docker compose build renderer-cuda
+docker compose run --rm --no-deps renderer-cuda --cuda-info
+docker compose up -d renderer-cuda
+```
+
+Не запускайте `docker compose --profile gpu-cuda up` без указания сервиса:
+старый и новый renderer имеют общий порт. Launcher сам сначала проверяет
+физический CUDA kernel, затем безопасно переключает работающий сервис. Для
+текущего регионального примера Tula подставьте
+`docker compose -f examples/cfo-osm2pgsql/compose.yml` в три команды после
+настройки его PBF и .env; если прежний renderer занимает порт, остановите
+только его после успешного probe, не удаляйте БД/volumes.
+
+`--cuda-info` должен вернуть `backend:"Cuda"`,
+`hardware_confirmed:true`, `kernel_readback_verified:true`, реальное имя
+адаптера, UUID, версию драйвера и compute capability (RTX 4060: 8.9).
+HTTP `/healthz` должен показать `backend:"cuda"` и реальный адаптер.
+Проверить реальные, непустые XYZ/composite/WMS на стандартном корневом демо,
+с точным сравнением RGBA с CPU, можно командой:
+
+```powershell
+python tests/cuda_http_smoke.py http://localhost:8080
+```
+
+Тесту нужен Pillow. Он сообщает измерения HTTP/cache, не утверждает
+ускорение ядра. `MAP_CUDA_DEVICE=0` — ordinal среди видимых NVIDIA GPU.
+`MAP_RENDERER=cuda` всегда строгий: отсутствующий драйвер, несовместимый
+GPU/JIT, ошибочный kernel readback либо превышение бюджета приводят к явной
+ошибке; никакой скрытой подмены на WGPU/CPU. Явный HTTP `renderer=cpu`
+оставлен как независимый reference. CUDA profile предоставляет NVIDIA GPU
+посредством Docker device reservation count all, compute/utility; не
+монтирует WSLg или X11 и не включает graphics. Образ CUDA 12.5.1 собирает
+`sm_89` CUBIN без JIT для RTX 4060, `compute_75` PTX для прочих GPU ≥7.5;
+требуется совместимый установленный Windows/NVIDIA driver.
+
+Сервер использует тот же pipeline и общую геометрию: CUDA обрабатывает
+треугольники, четыре MSAA сэмпла, упорядоченную alpha-композицию и mask
+coverage в одном kernel. PostGIS/GDAL, подготовки mesh/масок, подписи,
+декораторы и PNG кодирование пока CPU. На одну пачку ограничены 4 млн
+вершин, 8 coverage masks, 125 000 bin references (максимум 128 млн sample
+predicates), GPU allocation и readback; запрещено усечение/перестановка
+мешей либо бесконтрольный CPU fallback. Контекст корректно push/pop на
+вызывающем blocking thread, mutex сериализует запросы. Буферы пока
+выделяются и освобождаются для каждого batch; driver-level зависание не
+может быть безопасно отменено приложением, не обещаем hard timeout.
+
+GitHub Actions компилирует реальные PTX/CUBIN, сравнивает ту же арифметику
+CUDA kernel в host oracle с независимым Rust CPU renderer и проверяет
+строгий отказ CUDA-образа без GPU. Физический CUDA GPU на CI отсутствует;
+описанные команды обязательны для подтверждения запуска на RTX 4060.
+Пока hardware parity и измерение скорости на реальных данных не получены,
+CUDA остаётся экспериментальным opt-in, не auto-default.
+
 ## Экспериментальная диагностика OpenGL через WSLg
 
 Для Linux-контейнера уже есть WGPU OpenGL (`MAP_GPU_BACKEND=gl`). WSLg может
@@ -107,7 +177,7 @@ CUDA в WSL2 — официально поддерживаемый вычисл�
 не переключатель WGPU и не OpenGL-CUDA interop (последний не поддерживается
 NVIDIA под WSL).
 
-Предлагаемая архитектура:
+Архитектурный план (дальнейшие оптимизации и физические тесты):
 
 1. Выделить интерфейс `render_masked(vertices, masks)` с WGPU, CPU и
    опциональной CUDA реализациями. Переиспользовать CPU PostGIS/GDAL,
@@ -157,7 +227,7 @@ docker run --rm --gpus all nvcr.io/nvidia/k8s/cuda-sample:nbody nbody -gpu -benc
 выполняется, сначала исправляется WSL2 GPU-PV на Windows; другой GPU backend
 внутри контейнера не создаст отсутствующее устройство.
 
-Конкретный PoC для текущего кода:
+Первоначальный PoC-план для текущего кода:
 
 - На границе Rust/CUDA использовать текущий `#[repr(C)] Vertex` ровно 32 байта
   (offsets: pos=0, color=8, inside_color=24, mask_id=28), с проверками layout
@@ -211,7 +281,6 @@ docker run --rm --gpus all nvcr.io/nvidia/k8s/cuda-sample:nbody nbody -gpu -benc
   benchmark холодного и тёплого рендера, memory limits и error paths.
   Нельзя подтверждать ускорение на основании только CPU-тестов.
 
-В текущей проверочной Linux среде нет `nvcc`, CUDA runtime/Driver API
-libraries, `nvidia-smi`, `/dev/nvidia*` или `/dev/dxg`. Поэтому ни CUDA
-kernel, ни физический DX12/WSLg backend здесь не запускались. Не выдаём
-план за работающий GPU renderer и не включаем CUDA по умолчанию.
+Физический GPU в GitHub Actions не доступен. CUDA kernel компилируется
+из исходника, но запуск на реальном NVIDIA и измерение производительности
+должны быть подтверждены указанным hardware smoke; CUDA не включён по умолчанию.

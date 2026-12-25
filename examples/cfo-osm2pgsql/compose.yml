@@ -40,14 +40,14 @@ services:
       - cfo_provenance:/provenance
     restart: "no"
     security_opt: [no-new-privileges:true]
-  renderer:
+  renderer: &regional-renderer
     image: "${MAP_RENDER_IMAGE:-map-tile-render-gpu:local}"
     build:
       context: ../..
     depends_on:
       importer:
         condition: service_completed_successfully
-    environment:
+    environment: &regional-environment
       MAP_RENDERER: "${MAP_RENDERER:-auto}"
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
       MAP_REQUIRE_HARDWARE_GPU: "${MAP_REQUIRE_HARDWARE_GPU:-0}"
@@ -75,6 +75,27 @@ services:
       - "127.0.0.1:${MAP_EXAMPLE_PORT:-8082}:8080"
     restart: unless-stopped
     security_opt: [no-new-privileges:true]
+  renderer-cuda:
+    <<: *regional-renderer
+    profiles: [gpu-cuda]
+    image: "${MAP_CUDA_IMAGE:-map-tile-render-gpu:cuda-local}"
+    build:
+      context: ../..
+      target: cuda
+    environment:
+      <<: *regional-environment
+      MAP_RENDERER: cuda
+      MAP_GPU_VENDOR: nvidia
+      MAP_REQUIRE_HARDWARE_GPU: "1"
+      MAP_CUDA_DEVICE: "${MAP_CUDA_DEVICE:-0}"
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
 volumes:
   cfo_database:
   cfo_projects:

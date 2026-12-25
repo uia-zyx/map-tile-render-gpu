@@ -81,7 +81,14 @@ def validate(root_dir,example):
     all_services=config(file,"--profile","*")["services"]
     profiles={"renderer-cpu":"cpu","renderer-nvidia":"gpu-nvidia",
               "renderer-drm":"gpu-drm","renderer-wslg":"gpu-wslg"}
-    assert set(all_services)==expected|profiles.keys()
+    assert set(all_services)==expected|profiles.keys()|({"renderer-cuda"} if not example else set())
+    if not example:
+        cuda=all_services['renderer-cuda']
+        assert cuda['profiles']==['gpu-cuda'] and cuda['build']['target']=='cuda'
+        assert cuda['image']!=default['renderer']['image'] and cuda['ports']==default['renderer']['ports']
+        assert environment(cuda)['MAP_RENDERER']=='cuda' and environment(cuda)['MAP_REQUIRE_HARDWARE_GPU']=='1'
+        assert cuda['deploy']['resources']['reservations']['devices'][0]['count']=='all'
+        assert not cuda.get('devices') and not cuda.get('privileged',False)
     for service,profile in profiles.items():
         renderer=all_services[service]
         assert renderer["profiles"]==[profile]

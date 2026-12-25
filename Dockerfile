@@ -13,7 +13,7 @@ COPY examples/osm-postgis/presets examples/osm-postgis/presets
 COPY web web
 ARG MAP_FEATURES="ai-provider"
 RUN cargo build --release --locked --features "$MAP_FEATURES"
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 vulkan-tools mesa-vulkan-drivers libegl1 libgl1 libglvnd0 libgl1-mesa-dri mesa-utils fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 fonts-noto-core gdal-bin python3-gdal python3-pil python3-pip poppler-utils ca-certificates curl && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home renderer
 WORKDIR /app
 # Hash-pinned pure Python NOAA WMM2025 legacy-C port; no runtime network calls.
@@ -31,3 +31,16 @@ USER renderer
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
 ENTRYPOINT ["/usr/local/bin/map-entrypoint"]
+
+# Opt-in CUDA image. The default stage below does not depend on NVCC.
+FROM nvidia/cuda:12.5.1-devel-ubuntu22.04 AS cuda-kernel
+WORKDIR /build
+COPY src/cuda_kernel.cu ./cuda_kernel.cu
+RUN nvcc --version && nvcc --ptx --gpu-architecture=compute_75 --fmad=false --prec-div=true --prec-sqrt=true -O3 cuda_kernel.cu -o map-raster.ptx && nvcc --cubin --gpu-architecture=sm_89 --fmad=false --prec-div=true --prec-sqrt=true -O3 cuda_kernel.cu -o map-raster-sm89.cubin && test -s map-raster.ptx && test -s map-raster-sm89.cubin
+
+FROM runtime AS cuda
+COPY --from=cuda-kernel /build/map-raster.ptx /build/map-raster-sm89.cubin /usr/local/share/map-tile-render-gpu/
+ENV MAP_RENDERER=cuda MAP_GPU_VENDOR=nvidia MAP_REQUIRE_HARDWARE_GPU=1 NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+# Preserve the existing lightweight default image and its unchanged behavior.
+FROM runtime AS default

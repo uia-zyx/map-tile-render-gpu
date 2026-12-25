@@ -1201,6 +1201,7 @@ dependencies = [
  "futures-util",
  "geojson",
  "image",
+ "libloading",
  "lru",
  "reqwest",
  "resvg",
