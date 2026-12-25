@@ -62,6 +62,8 @@ fn combine(mut filters: Vec<FilterExpr>) -> Result<Option<FilterExpr>> {
 pub(super) fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
     ProjectDraft {
         title,
+        style_library: Vec::new(),
+        palettes: Vec::new(),
         view: base.view.map(|v| ProjectView {
             lon: v.lon,
             lat: v.lat,
@@ -84,6 +86,7 @@ pub(super) fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
                     id: c.id.clone(),
                     title: c.title.clone(),
                     source_id: c.id.clone(),
+                    style_ref: None,
                     style: {
                         let mut style = c.style.clone();
                         style.pattern = None;
@@ -239,6 +242,7 @@ fn build(
                     title,
                     source_id,
                     style,
+                    style_ref,
                     hillshade,
                     filter,
                     visible,
@@ -339,6 +343,10 @@ fn build(
                         }
                     };
                     anyhow::ensure!(
+                        style_ref.is_none() || !matches!(kind, Kind::Raster | Kind::Hillshade),
+                        "linked styles require a vector layer"
+                    );
+                    anyhow::ensure!(
                         hillshade.is_none() || matches!(kind, Kind::Hillshade),
                         "hillshade settings require a hillshade source"
                     );
@@ -398,6 +406,7 @@ fn build(
         Some(path) => PatternStore::at(&path)?,
         None => PatternStore::disabled(),
     };
+    draft.validate_library_assets(&patterns)?;
     for layer in &layers {
         let style = &layer.cfg.style;
         if style.pattern.is_some() || style.point_asset.is_some() || style.civil_symbols {
@@ -500,7 +509,7 @@ impl Projects {
         if !self.store.enabled() {
             return Err(unavailable());
         }
-        draft.validate().map_err(bad)?;
+        draft.materialize_linked_styles().map_err(bad)?;
         let mut cache = self.snapshots.lock().await;
         let base = self.base.clone();
         let store = self.store.clone();
@@ -572,6 +581,8 @@ async fn create(
             view: None,
             sources: vec![],
             nodes: vec![],
+            style_library: vec![],
+            palettes: vec![],
         }
     };
     Ok(Json(s.activate(&k, draft, true, req.preset).await?))

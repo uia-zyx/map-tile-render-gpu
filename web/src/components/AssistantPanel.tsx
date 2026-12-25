@@ -33,7 +33,7 @@ type Group={title:string;layer_ids:string[]};
 type ChatResult={reply:string;proposals:Proposal[];groups:Group[];preview_only:true;groups_review_only:true};
 type Turn={role:'user'|'assistant';text:string;result?:ChatResult;applied?:string[];referenceDerived?:boolean};
 type PdfPreview={pages:number;extracted_pages:number;text:string;text_truncated:boolean;pages_truncated:boolean;images:{page:number;width:number;height:number;data_url:string}[];image_warning:boolean;local_only:true;sent_to_model:false;vision_supported:boolean};
-type Props={prefix?:string;active:boolean;layers:Layer[];selected:string|null;onPatch:(id:string,patch:Partial<Layer>)=>void;onProjectApply?:(rows:ProjectProposal[],expected:string,save:boolean)=>Promise<void>};
+type Props={prefix?:string;active:boolean;layers:Layer[];selected:string|null;onPatch:(id:string,patch:Partial<Layer>)=>void|boolean;onProjectApply?:(rows:ProjectProposal[],expected:string,save:boolean)=>Promise<void>};
 const basic=(s:Style)=>({fill:s.fill,stroke:s.stroke,point:s.point,width:s.width,radius:s.radius,generalize:s.generalize});
 function normalizedResult(raw:ChatResult,ids:string[]):ChatResult{
  if(raw?.preview_only!==true||raw?.groups_review_only!==true||typeof raw.reply!=='string'||!Array.isArray(raw.proposals)||!Array.isArray(raw.groups)||raw.proposals.length>8||raw.groups.length>4)throw Error('Неверный формат предложения');
@@ -132,7 +132,7 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,pr
   if(p.style&&(layer.override??layer.style))patch.override=mergeBasicStyle((layer.override??layer.style)!,p.style);
   if(p.visible!==null)patch.visible=p.visible;
   if(p.opacity!==null)patch.opacity=p.opacity;
-  onPatch(p.layer_id,patch);
+  if(onPatch(p.layer_id,patch)===false){setChatError("ИИ не изменяет связанный стиль автоматически. Отвяжите слой или явно редактируйте общий стиль.");return;}
   setTurns(t=>t.map((item,i)=>i===turnIndex?{...item,applied:[...(item.applied??[]),p.layer_id]}:item));
  }
  const title=(id:string)=>layers.find(l=>l.id===id)?.title??t('Слой недоступен');

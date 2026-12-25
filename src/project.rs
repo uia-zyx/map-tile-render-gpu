@@ -13,7 +13,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -29,6 +29,9 @@ const MAX_SCAN: usize = 4096;
 const MAX_NODES: usize = 128;
 const MAX_DEPTH: usize = 8;
 const MAX_TITLE: usize = 256;
+const MAX_LINKED_STYLES: usize = 64;
+const MAX_PALETTES: usize = 32;
+const MAX_PALETTE_COLORS: usize = 32;
 type Reply<T> = std::result::Result<Json<T>, ApiError>;
 #[derive(Debug)]
 struct ApiError(StatusCode, &'static str);
@@ -94,6 +97,23 @@ impl StyleTemplate {
         self.style.validate()
     }
 }
+/// A reusable project-local vector appearance. Definitions never reference
+/// definitions or carry layer-specific geometry/mask dependencies.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedStyle {
+    pub id: String,
+    pub title: String,
+    pub style: Style,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPalette {
+    pub id: String,
+    pub title: String,
+    pub colors: Vec<[f32;4]>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectDraft {
@@ -104,6 +124,10 @@ pub struct ProjectDraft {
     pub sources: Vec<ProjectSource>,
     #[serde(default)]
     pub nodes: Vec<ProjectNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub style_library: Vec<LinkedStyle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub palettes: Vec<ProjectPalette>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,6 +180,10 @@ pub enum ProjectNode {
         title: String,
         source_id: String,
         style: Style,
+        /// Materialized style snapshot must equal its referenced definition.
+        /// This allows older render paths to keep reading ordinary Style.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style_ref: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hillshade: Option<HillshadeSettings>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +264,25 @@ impl ProjectDraft {
     pub fn validate(&self) -> Result<()> {
         title(&self.title)?;
         ensure!(self.sources.len() <= MAX_NODES, "too many sources");
+        ensure!(self.style_library.len() <= MAX_LINKED_STYLES, "too many linked style definitions");
+        ensure!(self.palettes.len() <= MAX_PALETTES, "too many project palettes");
+        let mut definitions: HashMap<&str, Value> = HashMap::new();
+        for entry in &self.style_library {
+            id(&entry.id)?;
+            title(&entry.title)?;
+            entry.style.validate()?;
+            ensure!(entry.style.spatial_mask.is_none(), "linked style definitions cannot contain layer-specific spatial masks");
+            ensure!(definitions.insert(&entry.id, serde_json::to_value(&entry.style)?).is_none(), "duplicate linked style id");
+        }
+        let mut palette_ids = HashSet::new();
+        for palette in &self.palettes {
+            id(&palette.id)?;
+            title(&palette.title)?;
+            ensure!(palette_ids.insert(&palette.id), "duplicate project palette id");
+            ensure!((1..=MAX_PALETTE_COLORS).contains(&palette.colors.len())
+                && palette.colors.iter().flatten().all(|v| (0.0..=1.0).contains(v)),
+                "project palette requires 1..32 valid RGBA colors");
+        }
         if let Some(v) = &self.view {
             ensure!(
                 v.lon.is_finite()
@@ -277,6 +324,7 @@ impl ProjectDraft {
             count: &mut usize,
             ids: &mut HashSet<&'a str>,
             sources: &HashSet<&str>,
+            definitions: &HashMap<&str, Value>,
         ) -> Result<()> {
             ensure!(depth <= MAX_DEPTH, "draft group depth exceeded");
             for n in nodes {
@@ -305,13 +353,14 @@ impl ProjectDraft {
                             .valid(),
                             "invalid group scale denominator range"
                         );
-                        visit(children, depth + 1, count, ids, sources)?;
+                        visit(children, depth + 1, count, ids, sources, definitions)?;
                     }
                     ProjectNode::Layer {
                         id: name,
                         title: name_title,
                         source_id,
                         style,
+                        style_ref,
                         hillshade,
                         filter,
                         opacity,
@@ -334,6 +383,15 @@ impl ProjectDraft {
                             "invalid layer scale denominator range"
                         );
                         style.validate()?;
+                        if let Some(reference) = style_ref {
+                            id(reference)?;
+                            let definition=definitions.get(reference.as_str()).context("linked style definition not found")?;
+                            // Compare the typed canonical values, including defaults,
+                            // rather than raw JSON ordering. A stale per-layer edit
+                            // cannot silently change any other layer's appearance.
+                            ensure!(definition==&serde_json::to_value(style)?,"linked style snapshot differs from its definition; update every linked layer or unlink first");
+                            ensure!(hillshade.is_none(),"linked vector styles cannot be combined with hillshade options");
+                        }
                         if let Some(settings) = hillshade {
                             settings.validate()?;
                         }
@@ -352,7 +410,48 @@ impl ProjectDraft {
             }
             Ok(())
         }
-        visit(&self.nodes, 1, &mut 0, &mut HashSet::new(), &sources)
+        visit(&self.nodes, 1, &mut 0, &mut HashSet::new(), &sources, &definitions)?;
+        if !self.style_library.is_empty() || !self.palettes.is_empty() {
+            ensure!(serde_json::to_vec_pretty(self)?.len() <= BODY_LIMIT, "project style library document exceeds storage budget");
+        }
+        Ok(())
+    }
+
+    /// Reject mismatches before copying canonical definitions. Callers must
+    /// update every reference explicitly in a single document replacement.
+    pub fn materialize_linked_styles(&mut self) -> Result<()> {
+        self.validate()?;
+        let definitions: HashMap<&str,&Style> = self.style_library.iter().map(|e|(e.id.as_str(),&e.style)).collect();
+        fn visit(nodes:&mut [ProjectNode], definitions:&HashMap<&str,&Style>) -> Result<()> {
+            for node in nodes {
+                match node {
+                    ProjectNode::Group{children,..}=>visit(children,definitions)?,
+                    ProjectNode::Layer{style,style_ref:Some(reference),..}=>{
+                        *style=(**definitions.get(reference.as_str()).context("linked style definition not found")?).clone();
+                    }
+                    ProjectNode::Layer{..}=>{}
+                }
+            }
+            Ok(())
+        }
+        visit(&mut self.nodes,&definitions)
+    }
+
+    fn library_has_assets(&self) -> bool {
+        self.style_library.iter().any(|e|e.style.pattern.is_some() || e.style.point_asset.is_some())
+    }
+    /// Validate every definition, including currently unused styles, in the
+    /// existing project's symbol store. No global-store or other-project fallback.
+    pub fn validate_library_assets(&self, patterns:&crate::pattern::PatternStore) -> Result<()> {
+        let mut ids=HashSet::new();
+        for entry in &self.style_library {
+            if let Some(p)=&entry.style.pattern {ids.insert(p.asset_id.as_str());}
+            if let Some(p)=&entry.style.point_asset {ids.insert(p.asset_id.as_str());}
+        }
+        for id in ids {
+            patterns.get(id).context("linked style project symbol asset unavailable")?;
+        }
+        Ok(())
     }
 }
 /// Opaque validated derived raster/vector output; only the ordinary
@@ -881,10 +980,10 @@ async fn get_project(State(s): State<ProjectStore>, AxPath(key): AxPath<String>)
 async fn save_draft(
     State(s): State<ProjectStore>,
     AxPath(key): AxPath<String>,
-    Json(draft): Json<ProjectDraft>,
+    Json(mut draft): Json<ProjectDraft>,
 ) -> Reply<Value> {
     project_id(&key).map_err(|_| invalid())?;
-    draft.validate().map_err(|_| invalid())?;
+    draft.materialize_linked_styles().map_err(|_| invalid())?;
     blocking(s, move |s| {
         let _lock = s
             .inner
@@ -896,12 +995,18 @@ async fn save_draft(
         let requires_assets = draft
             .sources
             .iter()
-            .any(|src| matches!(src, ProjectSource::Asset { .. }));
+            .any(|src| matches!(src, ProjectSource::Asset { .. })) || draft.library_has_assets();
         let project = s
             .project(&key, !requires_assets)
             .map_err(failed)?
             .ok_or_else(invalid)?;
         s.validate_assets(&project, &draft).map_err(|_| invalid())?;
+        if draft.library_has_assets(){
+            let root=project.join(".patterns");
+            checked_dir(s.root().map_err(failed)?,&root).map_err(|_|invalid())?;
+            let patterns=crate::pattern::PatternStore::at(&root).map_err(|_|invalid())?;
+            draft.validate_library_assets(&patterns).map_err(|_|invalid())?;
+        }
         write_json(
             s.root().map_err(failed)?,
             &project.join("draft.json"),

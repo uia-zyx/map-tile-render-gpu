@@ -797,7 +797,10 @@ pub(super) fn apply_draft(preset: Preset, draft: &mut ProjectDraft, base: &Share
         for n in nodes {
             match n {
                 ProjectNode::Group { children, .. } => visit(preset, children, base)?,
-                ProjectNode::Layer { id, style: s, .. } => {
+                ProjectNode::Layer { id, style: s, style_ref, .. } => {
+                    // Presets change only independent styles. Shared style
+                    // definitions and their materialized leaves are user-owned.
+                    if style_ref.is_some() {continue;}
                     let k = base.layers[*base.ids.get(id).context("unknown configured layer")?]
                         .cfg
                         .kind;
@@ -840,8 +843,9 @@ pub(super) fn upgrade_russian_road_masks(draft: &mut ProjectDraft) -> Result<boo
                     id,
                     source_id,
                     style,
+                    style_ref,
                     ..
-                } if id == source_id => {
+                } if id == source_id && style_ref.is_none() => {
                     let old = match id.as_str() {
                         "minor-roads" => [1., 0.9686, 0.9059, 1.],
                         "secondary-roads" => [0.949, 0.7176, 0.498, 1.],
@@ -932,6 +936,39 @@ mod tests {
         assert!(!upgrade_russian_road_masks(&mut draft)?);
         Ok(())
     }
+    #[test]
+    fn russian_mask_migration_never_changes_a_linked_snapshot() -> Result<()> {
+        fn link(nodes:&mut [ProjectNode]) -> Option<Style> {
+            for node in nodes {
+                match node {
+                    ProjectNode::Group{children,..}=>{
+                        if let Some(style)=link(children){return Some(style);}
+                    }
+                    ProjectNode::Layer{id,style,style_ref,..} if id=="minor-roads"=>{
+                        style.stroke=[1.,0.9686,0.9059,1.];
+                        style.spatial_mask=None;
+                        *style_ref=Some("shared-road".into());
+                        return Some(style.clone());
+                    }
+                    _=>{}
+                }
+            }
+            None
+        }
+        let mut draft=Preset::RussianTopo.draft()?;
+        let original=link(&mut draft.nodes).context("missing linked road fixture")?;
+        draft.style_library.push(map_tile_render_gpu::project::LinkedStyle{
+            id:"shared-road".into(),title:"Shared road".into(),style:original.clone()
+        });
+        draft.validate()?;
+        let _=upgrade_russian_road_masks(&mut draft)?;
+        // A migration that changed even one linked leaf would fail the
+        // canonical-snapshot validator, not silently rewrite the library.
+        draft.validate()?;
+        assert_eq!(serde_json::to_value(&draft.style_library[0].style)?,serde_json::to_value(original)?);
+        Ok(())
+    }
+
     #[test]
     fn legacy_full_upload_root_can_refresh_library_without_hash_rewrite() -> Result<()> {
         let root = tempfile::tempdir()?;
