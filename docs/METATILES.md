@@ -87,3 +87,7 @@ GitHub Actions `Native metatile render and profile` (ручной запуск
 пользователя или большие PostGIS-проекты.
 
 © OpenStreetMap contributors (ODbL), Copernicus DEM.
+
+## WMS parallelism
+
+Set `MAP_WMS_TILE_WORKERS=auto` (default) or an integer 1–4 in the root/example environment before starting the renderer. Automatic mode uses available CPU parallelism, capped at 4 independent spatial tiles per ordinary WMS and 2 per large/projected WMS. An explicit number sets both to the same limit. Invalid settings prevent server startup. This controls tile concurrency, not the CPU raster worker count (`MAP_CPU_THREADS`). The existing shared render permits and WMS/export request limits still apply across all projects; layer order and output resolution are unchanged. Lower counts can be useful on memory-constrained hosts. The actual configured counts appear in `GET /wms/capabilities` as `tile_workers` and successful maps include `X-Map-Wms-Workers`; these are maximum in-flight tile jobs per request, not a guarantee of CPU utilization or throughput. WMS never silently switches to the metatile endpoint, and these options are not HiDPI.

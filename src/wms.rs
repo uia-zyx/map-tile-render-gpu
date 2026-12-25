@@ -30,7 +30,40 @@ const MAX_LARGE_TILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_LARGE_PNG_BYTES: u64 = 450 * 1024 * 1024;
 const MAX_TILES: usize = 128;
 const MAX_LAYERS: usize = 32;
-const WMS_TILE_WORKERS: usize = 4;
+const MAX_WMS_TILE_WORKERS: usize = 4;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct WorkerCounts { small:usize, large:usize }
+static WMS_WORKERS: std::sync::OnceLock<WorkerCounts> = std::sync::OnceLock::new();
+fn resolve_workers(value:&str, available:usize)->Result<WorkerCounts,&'static str>{
+    if value.trim().eq_ignore_ascii_case("auto"){
+        let n=available.clamp(1,MAX_WMS_TILE_WORKERS);
+        return Ok(WorkerCounts{small:n,large:n.min(2)});
+    }
+    let n=value.trim().parse::<usize>().ok().filter(|n|(1..=MAX_WMS_TILE_WORKERS).contains(n))
+        .ok_or("MAP_WMS_TILE_WORKERS must be auto or an integer from 1 to 4")?;
+    Ok(WorkerCounts{small:n,large:n})
+}
+fn available_workers()->usize{
+    std::thread::available_parallelism().map(|n|n.get()).unwrap_or(1)
+}
+pub(super) fn configure_workers()->anyhow::Result<()> {
+    let value=match std::env::var("MAP_WMS_TILE_WORKERS"){
+        Ok(value)=>value,
+        Err(std::env::VarError::NotPresent)=>"auto".to_owned(),
+        Err(e)=>return Err(e.into()),
+    };
+    let counts=resolve_workers(&value,available_workers()).map_err(anyhow::Error::msg)?;
+    WMS_WORKERS.set(counts).map_err(|_|anyhow::anyhow!("WMS tile workers already configured"))?;
+    tracing::info!(small=counts.small,large=counts.large,"configured WMS tile workers");
+    Ok(())
+}
+fn workers()->WorkerCounts {
+    *WMS_WORKERS.get_or_init(||resolve_workers("auto",available_workers()).expect("valid automatic WMS worker count"))
+}
+fn worker_header(n:usize)->header::HeaderValue {
+    header::HeaderValue::from_static(match n {1=>"1",2=>"2",3=>"3",4=>"4",_=>unreachable!("bounded WMS worker count")})
+}
 
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -488,8 +521,9 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
         .map(|o| std::sync::Arc::new((req.layers.clone(), o)));
     let mut positions = (p.y0..=p.y1).flat_map(|y| (p.x0..=p.x1).map(move |x| (x, y)));
     let mut jobs = tokio::task::JoinSet::new();
+    let worker_count=workers().small;
     loop {
-        while jobs.len() < WMS_TILE_WORKERS {
+        while jobs.len() < worker_count {
             let Some((x, y)) = positions.next() else {
                 break;
             };
@@ -516,7 +550,9 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
     .await
     .map_err(|e| super::fail(e.into()))?
     .map_err(|e| super::fail(e.into()))?;
-    Ok(super::image_response(bytes))
+    let mut response=super::image_response(bytes);
+    response.headers_mut().insert("x-map-wms-workers", worker_header(worker_count));
+    Ok(response)
 }
 
 /// A large map must have native source resolution at least as fine as the
@@ -619,7 +655,7 @@ pub async fn large_capabilities()->Json<Value>{
         "max_layer_tiles":MAX_LARGE_LAYER_TILES,"max_layers":MAX_LAYERS,"small_max_dim":SMALL_MAX_DIM,
         "small_max_layer_tiles":MAX_TILES,"max_seconds":MAX_LARGE_SECONDS,
         "crs":crs,"versions":["1.1.1","1.3.0"],"large_native_resolution":true,
-        "format":"image/png"}))
+        "format":"image/png","tile_workers":{"small":workers().small,"large":workers().large,"maximum":MAX_WMS_TILE_WORKERS}}))
 }
 async fn render_large(s:Shared,req:MapRequest,gpu:bool)->ApiResult<Response>{
     let p=if req.crs==3857{plan_large(&req)?}else{projected_tile_plan(&req).await?};
@@ -641,6 +677,7 @@ async fn render_large(s:Shared,req:MapRequest,gpu:bool)->ApiResult<Response>{
     let wms=s.wms_permits.clone().try_acquire_owned().map_err(|_|super::ApiError(StatusCode::SERVICE_UNAVAILABLE,"WMS renderer busy; retry".into()))?;
     let shared=req.shared.clone().map(|o|(req.layers.clone(),o));
     let temp=tempfile::tempdir().map_err(|e|super::fail(e.into()))?;
+    let worker_count=workers().large;
     let mut rendered=stream::iter((p.y0..=p.y1).flat_map(|y|(p.x0..=p.x1).map(move|x|(x,y))))
         .map(|(x,y)|{
             let s=&s;let layers=&layers;let shared=shared.as_ref();let dir=temp.path();
@@ -651,7 +688,7 @@ async fn render_large(s:Shared,req:MapRequest,gpu:bool)->ApiResult<Response>{
                 tokio::fs::write(dir.join(format!("tile-{x}-{y}.png")),data).await.map_err(|e|super::fail(e.into()))?;
                 Ok::<u64,super::ApiError>(len)
             }
-        }).buffer_unordered(2);
+        }).buffer_unordered(worker_count);
     let mut bytes=0u64;let mut count=0usize;
     while let Some(r)=rendered.next().await{
         bytes=bytes.saturating_add(r?);count+=1;
@@ -681,6 +718,7 @@ async fn render_large(s:Shared,req:MapRequest,gpu:bool)->ApiResult<Response>{
     });
     Response::builder().header(header::CONTENT_TYPE,"image/png")
         .header(header::CONTENT_LENGTH,size.to_string()).header(header::CACHE_CONTROL,"no-store")
+        .header("x-map-wms-workers",worker_header(worker_count))
         .body(Body::from_stream(stream)).map_err(|e|super::fail(e.into()))
 }
 
@@ -799,6 +837,18 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (k.into(), v))
         .collect()
+    }
+    #[test]
+    fn bounded_worker_configuration() {
+        assert_eq!(resolve_workers("auto",0).unwrap(),WorkerCounts{small:1,large:1});
+        assert_eq!(resolve_workers(" AUTO ",3).unwrap(),WorkerCounts{small:3,large:2});
+        assert_eq!(resolve_workers("auto",64).unwrap(),WorkerCounts{small:4,large:2});
+        for n in 1..=4 {
+            assert_eq!(resolve_workers(&n.to_string(),1).unwrap(),WorkerCounts{small:n,large:n});
+        }
+        for invalid in ["","0","5","-1","1.5","9999999999999999999999","automatic"] {
+            assert!(resolve_workers(invalid,4).is_err());
+        }
     }
     #[test]
     fn parsing_and_budget() {

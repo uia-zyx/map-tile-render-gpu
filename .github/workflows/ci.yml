@@ -109,6 +109,7 @@ jobs:
           /usr/bin/python3 tests/http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/request_guard_http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/wms_parallel_smoke.py http://localhost:8080
+          /usr/bin/python3 tests/wms_worker_config_smoke.py target/debug/map-tile-render-gpu config.json
           /usr/bin/python3 tests/terrain_smoke.py http://localhost:8080
           /usr/bin/python3 tests/catalog_label_http_smoke.py http://localhost:8080
           /usr/bin/python3 tests/civil_symbols_http_smoke.py http://localhost:8080
