@@ -58,8 +58,8 @@ try{
  function enter(selector,value){
   return evaluate('(()=>{const el=document.querySelector('+JSON.stringify(selector)+');if(!el)throw Error("missing search");Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(el,'+JSON.stringify(value)+');el.dispatchEvent(new Event("input",{bubbles:true}));return true;})()');
  }
- async function viewport(width,height){
-  await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<600});
+ async function viewport(width,height,deviceScaleFactor=1){
+  await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor,mobile:width<600});
  }
  async function navigate(path){
   const url=base.replace(/\/$/,'')+path;await send('Page.navigate',{url});
@@ -154,6 +154,73 @@ try{
  await clickText('.svg-history button','Отменить');
  await until('JSON.stringify('+lineCoords+')==='+JSON.stringify(JSON.stringify(before)),'undo vertex edit');
  console.log('STUDIO SVG VERTEX BROWSER PASS: real canvas line, grips, numeric X change, other points unchanged and undo');
+
+ // Actual rendering endpoint: no simulated network responses. Local demo
+ // GeoJSON declares building=yes and forest natural=wood. Edits remain
+ // transient drafts; the user's server configuration is not persisted.
+ await viewport(1440,900);
+ await navigate('/studio');
+ await until('Array.from(document.querySelectorAll(".layer-name")).some(el=>el.textContent.includes("Здания"))','native fixture buildings');
+ assert.equal(await evaluate('document.querySelector("select[aria-label=\\"Режим карты\\"]").value'),'single');
+ await evaluate(`(()=>{
+  window.__styleRequests=[];
+  const original=window.fetch;
+  window.fetch=async (input,init)=>{
+   const url=String(input),body=init?.body,entry={url,method:init?.method??'GET',body:typeof body==='string'?JSON.parse(body):null};
+   const mapTile=/\\/(composite|tiles|mvt)\\//.test(url);
+   if(mapTile)window.__styleRequests.push(entry);
+   const response=await original(input,init);
+   if(mapTile){entry.status=response.status;entry.png=response.headers.get('content-type')?.includes('image/png');}
+   return response;
+  };return true;
+ })()`);
+ const setSelect=(label,value)=>evaluate(`(()=>{const element=Array.from(document.querySelectorAll('.style-editor label.field')).find(el=>el.textContent.startsWith(${JSON.stringify(label)}))?.querySelector('select');if(!element)throw Error('Missing select '+${JSON.stringify(label)});element.value=${JSON.stringify(value)};element.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
+ const byField=(name,value)=>evaluate(`(()=>{const label=Array.from(document.querySelectorAll('.style-editor label.field')).find(el=>el.textContent.trim()===${JSON.stringify(name)});const input=label?.querySelector('input');if(!input)throw Error('Missing field '+${JSON.stringify(name)});Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(value)});input.dispatchEvent(new Event('input',{bubbles:true}));return true;})()`);
+ await clickText('.layer-name','Здания');
+ await clickText('.style-editor summary','Цвета по значениям поля');
+ await clickText('.style-editor label.checkbox-row','Разные цвета по классу');
+ await enter('input[aria-label="Поле цвета вручную"]','building');
+ await byField('Значение поля','yes');
+ await clickText('.style-editor button','Добавить цвет');
+ await click('button[aria-label="yes: чёрный"]');
+ await clickText('.style-editor summary','Видимость по классу объектов');
+ await clickText('.style-editor label.checkbox-row','Масштабные правила объектов');
+ await enter('input[aria-label="Поле видимости вручную"]','building');
+ await byField('Новая категория','yes');
+ await clickText('.style-editor button','Добавить правило');
+ await clickText('.style-editor .editor-actions button','Применить');
+ const observed=(id,field)=>`window.__styleRequests.some(r=>r.status===200&&r.png&&r.method==='POST'&&r.url.includes('/composite/')&&r.body?.layers?.some(l=>l.id===${JSON.stringify(id)}&&l.style?.[${JSON.stringify(field)}]))`;
+ await until(observed('buildings','feature_fill'),'native categorical fill POST PNG');
+ assert.ok(await evaluate(`window.__styleRequests.some(r=>r.status===200&&r.body?.layers?.some(l=>l.id==='buildings'&&JSON.stringify(l.style?.feature_fill?.categories?.yes)==='[0,0,0,1]'&&l.style?.feature_zoom?.categories?.yes?.[1]===22))`),'black category and visibility serialized together');
+ await screenshot('style-categories-desktop');
+ await clickText('.layer-name','Дороги');
+ await clickText('.style-editor summary','Цвет внутри области');
+ await clickText('.style-editor label.checkbox-row','Менять цвет внутри маски');
+ await setSelect('Полигональный слой','forest');
+ await clickText('.style-editor label.checkbox-row','Условие по атрибуту');
+ await enter('input[aria-label="Поле маски вручную"]','natural');
+ await enter('input[aria-label="Значение маски 1"]','wood');
+ await click('button[aria-label="Линии внутри: белый"]');
+ await clickText('.style-editor summary','Подписи объектов');
+ await clickText('.style-editor label.checkbox-row','Показывать подписи');
+ await enter('input[aria-label="Поле подписи вручную"]','highway');
+ await click('button[aria-label="Текст: чёрный"]');
+ await click('button[aria-label="Ореол: белый"]');
+ assert.ok(await evaluate('document.querySelectorAll(".label-contrast-preview>div").length===2'));
+ await clickText('.style-editor .editor-actions button','Применить');
+ await until(observed('roads','spatial_mask'),'native masked roads POST PNG');
+ assert.ok(await evaluate(`window.__styleRequests.some(r=>r.status===200&&r.body?.layers?.some(l=>l.id==='roads'&&JSON.stringify(l.style?.spatial_mask?.inside_stroke)==='[1,1,1,1]'&&l.style?.spatial_mask?.sources?.[0]?.layer_id==='forest'&&l.style?.spatial_mask?.sources?.[0]?.filter?.values?.[0]==='wood'&&JSON.stringify(l.style?.label?.halo)==='[1,1,1,1]'))`),'mask, literal filter and white halo all serialized');
+ assert.ok(await evaluate('window.__styleRequests.filter(r=>r.status===200&&r.png).every(r=>r.url.includes("/composite/"))'),'single native PNG, no per-layer raster or MVT');
+ await screenshot('style-mask-halo-desktop');
+ await viewport(1440,900,2);
+ await until('window.devicePixelRatio===2 && !!document.querySelector("#map canvas")','DPR2 native cartography canvas');
+ await screenshot('style-map-dpr2');
+ await viewport(390,844);
+ if(!await evaluate('!!document.querySelector(".right-dock.drawer-open")'))await click('button[aria-label="Инспектор"]');
+ await until('!!document.querySelector(".right-dock.drawer-open")','mobile style inspector accessible');
+ assert.ok(await evaluate(noOverflow),'mobile style screen has no document overflow');
+ await screenshot('style-mobile');
+ console.log('STUDIO CARTOGRAPHY BROWSER PASS: actual GeoJSON attributes, categorical black fill, visibility, masked white lines, white halo, native composite POST 200 PNG and mobile width');
  assert.deepEqual(exceptions,[],'no unhandled browser exceptions');
  console.log('STUDIO GUIDE BROWSER PASS: desktop/mobile guide, search, Escape, project fallback, real export tab, docs links and no overflow');
 } catch(error){console.error(stderr);throw error;}

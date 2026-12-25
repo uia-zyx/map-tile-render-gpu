@@ -223,3 +223,17 @@
  .studio-guide-topics button svg{display:none}.studio-guide-lesson{padding:11px}.studio-guide-lesson h3{font-size:17px}
 }
 @media(max-width:360px){.topbar .brand strong span{display:none}.topbar .brand{gap:4px}.topbar-right{gap:3px}.topbar{padding:0 6px}}
+
+/* Universal cartographic editing controls: concise swatches and contrast samples. */
+.color-picker{min-width:0;display:grid;gap:4px}
+.color-quick{display:flex;flex-wrap:wrap;gap:4px;min-width:0}
+.color-quick button{min-height:26px;font-size:10px;padding:3px 6px;flex:0 1 auto}
+.color-quick i{display:block;width:11px;height:11px;flex-shrink:0;border:1px solid var(--muted);border-radius:3px}
+.color-quick .transparent-swatch{background:conic-gradient(#a8b1bc 25%,#fff 0 50%,#a8b1bc 0 75%,#fff 0) 0 0/6px 6px}
+.label-contrast-preview{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;min-width:0}
+.label-contrast-preview>div{display:grid;place-items:center;min-height:61px;padding:5px;border:1px solid var(--line);border-radius:8px;overflow:hidden;text-align:center;overflow-wrap:anywhere}
+.label-preview-light{background:#e2d9ad}
+.label-preview-dark{background:#618b63}
+.label-contrast-preview small{grid-column:1/-1;color:var(--muted)}
+.style-editor .field-action>input{min-width:0}
+.style-editor summary .tag{margin-left:auto}
