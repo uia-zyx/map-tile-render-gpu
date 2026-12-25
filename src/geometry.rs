@@ -983,7 +983,7 @@ impl Scene {
                 Shape::Polygon { rings, .. } => rings.iter().flatten().for_each(&mut visit),
             }
             if count > MAX_VERTICES {
-                bail!("source has too many vertices")
+                return Err(anyhow::Error::new(crate::source_failure::SourceFailure(crate::source_failure::SourceFailureKind::FeatureBudget)).context("source has too many vertices"));
             }
             if lo[0].is_finite() {
                 parts[match &shape {

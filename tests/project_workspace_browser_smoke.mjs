@@ -381,6 +381,7 @@ try{
  await choose('Способ вычисления','interpolate');
  await enter('input[aria-label="Результат 1"]','3');
  await enter('input[aria-label="Результат 2"]','12');
+ await evaluate('document.querySelector(".expression-editor .expression-rule")?.scrollIntoView({block:"center"});true');
  await screenshot('workspace-style-expression-editor');
  await until('document.querySelector(".editor-actions button.primary")?.disabled===false','valid typed rule ready');
  await clickText('.editor-actions button','Применить');
@@ -396,7 +397,9 @@ try{
  await until(mapRendered,'native expression composite after reload');
  await click('button[aria-label="Условные знаки"]');
  await until('!!document.querySelector(".legend-rules") && document.querySelector(".legend-rules").textContent.includes("id =")','actual rule legend');
+ const legendWidth='(()=>{const a=document.querySelector(".legend-rule-layer"),r=a?.closest(".legend-row");return !!a&&!!r&&a.clientWidth>=r.clientWidth*.9&&a.clientWidth>180&&a.scrollWidth<=a.clientWidth+1;})()'; assert.ok(await evaluate(legendWidth),'dynamic rule legend spans both desktop grid columns');
  await screenshot('workspace-style-expression-legend');
+ await viewport(390,844); assert.ok(await evaluate(noOverflow+' && '+legendWidth),'dynamic rule legend spans both mobile columns without overflow'); await screenshot('workspace-style-expression-legend-mobile'); await viewport(1440,900);
  await click('button[aria-label="Закрыть инструмент карты"]');
  await screenshot('workspace-style-expression-map');
  assert.ok(await evaluate(noOverflow));

@@ -666,6 +666,7 @@ async fn postgis_geojson_impl(
     zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
     simplify_m: Option<f64>,
 ) -> Result<PostgisTileData> {
+    use crate::source_failure::{driver_failure,DriverPhase,SourceFailure,SourceFailureKind};
     validate_bbox(bbox, true)?;
     if let Some(tolerance) = simplify_m {
         ensure!(catalog_filter.is_some() && tolerance.is_finite() && (0.1..=1000.).contains(&tolerance),
@@ -677,29 +678,30 @@ async fn postgis_geojson_impl(
     let (schema, table, geom) = table_parts(table, geometry_column)?;
     let (mut client, connection) = timeout(PG_TIMEOUT, tokio_postgres::connect(dsn, NoTls))
         .await
-        .map_err(|_| anyhow!("PostGIS connection timed out"))?
-        .map_err(|_| anyhow!("PostGIS connection failed"))?;
+        .map_err(|_| SourceFailure(SourceFailureKind::ConnectionUnavailable))?
+        .map_err(|e| driver_failure(e,DriverPhase::Connect,"PostGIS connection failed"))?;
     // Never log a driver error, because it can contain connection details.
     let task = tokio::spawn(async move {
         let _ = connection.await;
     });
     let outcome = timeout(PG_TIMEOUT, async {
         let tx = client.build_transaction().read_only(true).start().await
-            .map_err(|_| anyhow!("PostGIS read-only transaction failed"))?;
+            .map_err(|e| driver_failure(e,DriverPhase::Metadata,"PostGIS read-only transaction failed"))?;
         tx.batch_execute("SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;")
-            .await.map_err(|_| anyhow!("PostGIS transaction configuration failed"))?;
+            .await.map_err(|e| driver_failure(e,DriverPhase::Metadata,"PostGIS transaction configuration failed"))?;
         let selection=zoom_selection(zoom);
         let (srid, compiled, columns) = if let Some((metadata_ref,filter))=catalog_filter {
             let metadata=catalog::inspect_table(&tx,metadata_ref).await?;
-            let compiled=filter.map(|f|catalog::compile_filter(f,&metadata,9)).transpose()?;
+            let compiled=filter.map(|f|catalog::compile_filter(f,&metadata,9)).transpose().map_err(|_|SourceFailure(SourceFailureKind::InvalidFilter))?;
             let columns=metadata.columns.into_iter().map(|c|c.name).collect::<Vec<_>>();
             (metadata.srid,compiled,columns)
         }else{
-            let row = tx.query_opt("SELECT srid FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3",
-                &[&schema, &table, &geom]).await.map_err(|_| anyhow!("PostGIS geometry metadata unavailable"))?
-                .context("configured PostGIS geometry column was not registered")?;
+            let row = match tx.query_opt("SELECT srid FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3",
+                &[&schema, &table, &geom]).await.map_err(|e|driver_failure(e,DriverPhase::Metadata,"PostGIS geometry metadata unavailable"))?{
+                Some(row)=>row,None=>return Err(catalog::unavailable_geometry(&tx,&schema,&table,&geom).await),
+            };
             let columns=if selection.is_some() {
-                let rows=tx.query("SELECT a.attname::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace WHERE s.nspname=$1 AND c.relname=$2 AND a.attnum>0 AND NOT a.attisdropped", &[&schema,&table]).await.map_err(|_|anyhow!("PostGIS feature zoom columns unavailable"))?;
+                let rows=tx.query("SELECT a.attname::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace WHERE s.nspname=$1 AND c.relname=$2 AND a.attnum>0 AND NOT a.attisdropped", &[&schema,&table]).await.map_err(|e|driver_failure(e,DriverPhase::Metadata,"PostGIS feature zoom columns unavailable"))?;
                 ensure!(!rows.is_empty(),"PostGIS feature zoom columns unavailable");
                 rows.iter().map(|r|r.try_get::<_,String>(0).map_err(|_|anyhow!("PostGIS invalid column metadata"))).collect::<Result<Vec<_>>>()?
             }else{Vec::new()};
@@ -739,19 +741,19 @@ async fn postgis_geojson_impl(
         });
         let query=spatial_query_filtered_with_simplification(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter);
         let row=tx.query_one(&query,&params)
-            .await.map_err(|_| anyhow!("PostGIS tile query failed or timed out"))?;
+            .await.map_err(|e| driver_failure(e,DriverPhase::Query,"PostGIS tile query failed or timed out"))?;
         let n: i64 = row.try_get(0).map_err(|_| anyhow!("PostGIS invalid tile count"))?;
         let total: i64 = row.try_get(1).map_err(|_| anyhow!("PostGIS invalid tile size"))?;
-        ensure!(n <= MAX_TILE_FEATURES && total <= size_limit, "PostGIS tile exceeds feature/byte budget; zoom in (selected features: {n}, selected bytes: {total}; limits: {MAX_TILE_FEATURES}, {size_limit})");
+        if n>MAX_TILE_FEATURES || total>size_limit{return Err(anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)).context(format!("PostGIS tile exceeds feature/byte budget; zoom in (selected features: {n}, selected bytes: {total}; limits: {MAX_TILE_FEATURES}, {size_limit})")));}
         let collection: String = row.try_get(2).map_err(|_| anyhow!("PostGIS invalid GeoJSON response"))?;
-        ensure!(collection.len() <= MAX_TILE_BYTES, "PostGIS tile exceeds byte budget; zoom in");
+        if collection.len()>MAX_TILE_BYTES{return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());}
         let result = parse_postgis_tile(collection.as_bytes())?;
-        tx.commit().await.map_err(|_| anyhow!("PostGIS transaction completion failed"))?;
+        tx.commit().await.map_err(|e| driver_failure(e,DriverPhase::Query,"PostGIS transaction completion failed"))?;
         Ok::<PostgisTileData, anyhow::Error>(PostgisTileData { geojson: result, bytes: collection.into_bytes() })
     }).await;
     drop(client);
     task.abort();
-    outcome.map_err(|_| anyhow!("PostGIS tile query timed out"))?
+    outcome.map_err(|_| SourceFailure(SourceFailureKind::QueryTimeout))?
 }
 
 fn raster_args(

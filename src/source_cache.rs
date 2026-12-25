@@ -1,6 +1,7 @@
 //! Short-lived cache of validated PostGIS query bytes. Private to one immutable
 //! active project snapshot. Never used by metadata, preview or AI database APIs.
-use super::{bad, fail, sources, tile_cache, ApiResult, Layer, Shared};
+use super::{bad, fail, sources, tile_cache, ApiResult, Layer, Shared, diagnostics::SourceRenderFailure};
+use map_tile_render_gpu::source_failure::{SourceFailure,SourceFailureKind};
 use map_tile_render_gpu::{geometry::FeatureZoom, spatial_mask::MaskFilter};
 use std::{
     collections::HashMap,
@@ -27,6 +28,19 @@ struct QueryKey {
     mask_filter: Option<MaskFilter>,
 }
 
+/// Per-composite, not persistent. A bad connection should not consume a
+/// full timeout for every layer in a 128-layer map. Other failures are only
+/// shared for the exact query key (including bbox, filter and zoom semantics).
+#[derive(Default)]
+pub(super) struct FailureMemo{
+    connections:Mutex<HashMap<usize,SourceFailureKind>>,
+    queries:Mutex<HashMap<QueryKey,SourceFailureKind>>,
+}
+impl FailureMemo{
+    fn get(&self,key:&QueryKey,connection:usize)->Option<SourceFailureKind>{self.connections.lock().unwrap().get(&connection).copied().or_else(||self.queries.lock().unwrap().get(key).copied())}
+    fn put(&self,key:QueryKey,connection:usize,kind:SourceFailureKind){if kind==SourceFailureKind::ConnectionUnavailable{self.connections.lock().unwrap().insert(connection,kind);}else{self.queries.lock().unwrap().insert(key,kind);}}
+}
+fn known_failure(kind:SourceFailureKind,idx:usize)->SourceRenderFailure{SourceRenderFailure::Recoverable{kind,source_idx:idx,strict:fail(SourceFailure(kind).into())}}
 fn same_source(a: &Layer, b: &Layer) -> bool {
     if a.dsn.is_none() || a.dsn != b.dsn || a.cfg.postgis_simplify_m != b.cfg.postgis_simplify_m {
         return false;
@@ -133,6 +147,14 @@ pub(super) async fn fetch(
     zoom: Option<(&FeatureZoom, u8)>,
     mask_filter: Option<&MaskFilter>,
 ) -> ApiResult<geojson::GeoJson> {
+    fetch_diagnostic(app,idx,bbox,zoom,mask_filter,false,None).await.map_err(SourceRenderFailure::strict)
+}
+/// Same source selection/cache namespace as strict rendering. Only this
+/// internal path retains the typed failure; a fresh retry bypasses both reads.
+pub(super) async fn fetch_diagnostic(
+    app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,
+    mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,
+)->Result<geojson::GeoJson,SourceRenderFailure>{
     let l = &app.layers[idx];
     let dsn = l
         .dsn
@@ -147,10 +169,12 @@ pub(super) async fn fetch(
         // Currently applied after decoding; retain as conservative cache identity.
         mask_filter: mask_filter.cloned(),
     };
-    if !cache.ttl.is_zero() {
+    let connection=if memo.is_some(){app.layers.iter().position(|layer|layer.dsn.as_deref()==Some(dsn)).unwrap_or(idx)}else{idx};
+    if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh{cache.entries.lock().unwrap().remove(&key);}return Err(known_failure(kind,idx));}
+    if !fresh && !cache.ttl.is_zero() {
         if let Some(bytes) = cache.lookup(&key) {
             cache.hits.fetch_add(1, Ordering::Relaxed);
-            return sources::parse_postgis_tile(&bytes).map_err(fail);
+            return sources::parse_postgis_tile(&bytes).map_err(|e|SourceRenderFailure::Fatal(fail(e)));
         }
     }
     let lock = (!cache.ttl.is_zero()).then(|| cache.join(&key));
@@ -158,10 +182,11 @@ pub(super) async fn fetch(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
-    if lock.is_some() {
+    if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh{cache.entries.lock().unwrap().remove(&key);}return Err(known_failure(kind,idx));}
+    if !fresh && lock.is_some() {
         if let Some(bytes) = cache.lookup(&key) {
             cache.hits.fetch_add(1, Ordering::Relaxed);
-            return sources::parse_postgis_tile(&bytes).map_err(fail);
+            return sources::parse_postgis_tile(&bytes).map_err(|e|SourceRenderFailure::Fatal(fail(e)));
         }
     }
     cache.queries.fetch_add(1, Ordering::Relaxed);
@@ -193,7 +218,11 @@ pub(super) async fn fetch(
     };
     let data = response.map_err(|e| {
         cache.failures.fetch_add(1, Ordering::Relaxed);
-        fail(anyhow::anyhow!("PostGIS layer {}: {}", l.cfg.id, e))
+        if fresh {cache.entries.lock().unwrap().remove(&key);}
+        let kind=e.downcast_ref::<SourceFailure>().map(|failure|failure.0);
+        if let (Some(memo),Some(kind))=(memo,kind){memo.put(key.clone(),connection,kind);}
+        let strict=fail(anyhow::anyhow!("PostGIS layer {}: {}", l.cfg.id, e));
+        match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}
     })?;
     cache.completed.fetch_add(1, Ordering::Relaxed);
     if lock.is_some() {
@@ -207,6 +236,12 @@ mod tests {
     use super::*;
     use map_tile_render_gpu::spatial_mask::MaskOperator;
 
+    #[test]
+    fn failure_memo_is_exact_except_confirmed_connection_unavailable(){
+        let memo=FailureMemo::default();let a=QueryKey{identity:0,bounds:[1,2,3,4],selection:None,simplification:None,mask_filter:None};let b=QueryKey{identity:1,..a.clone()};
+        memo.put(a.clone(),5,SourceFailureKind::InvalidFilter);assert_eq!(memo.get(&a,5),Some(SourceFailureKind::InvalidFilter));assert_eq!(memo.get(&b,5),None);
+        memo.put(b.clone(),5,SourceFailureKind::ConnectionUnavailable);assert_eq!(memo.get(&a,5),Some(SourceFailureKind::ConnectionUnavailable));assert_eq!(memo.get(&b,6),None);assert_eq!(FailureMemo::default().get(&a,5),None);
+    }
     #[test]
     fn exact_key_separates_bounds_selection_and_mask_and_joins_same_flight() {
         let cache = SourceCache::new(Duration::from_secs(10), tile_cache::CacheBudget::new(1024));

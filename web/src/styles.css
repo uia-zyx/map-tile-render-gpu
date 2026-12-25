@@ -362,7 +362,7 @@
 .expression-input>*,.expression-scalar>*,.expression-output>*{min-width:0}
 .expression-input input,.expression-input select,.expression-scalar input,.expression-scalar select,.expression-output input{max-width:100%;min-width:0}
 .expression-output output{font-size:11px}
-.legend-rule-layer,.legend-rules{width:100%;min-width:0}
+.legend-rule-layer,.legend-rules{width:100%;min-width:0}.studio-legend .legend-rule-layer{grid-column:1/-1}
 .legend-rules section{border-top:1px solid var(--border,#d7dce2);padding:5px 0;margin-top:5px}
 .legend-rules section>strong{font-size:11px;overflow-wrap:anywhere}
 .legend-rule-entry{display:flex;align-items:center;gap:8px;font-size:12px;padding:4px 0;overflow-wrap:anywhere}

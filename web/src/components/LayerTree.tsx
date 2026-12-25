@@ -6,7 +6,9 @@ import type {CatalogNode,Layer} from '../types';
 import {hex,kindLabel,layerAtZoom} from '../domain';
 import {mvtLayerEligible} from '../vectorPreviewDomain';
 import type {NodeDrop} from '../projectEditDomain';
-type TreeProps={vectorBadges?:boolean;projectNodes?:CatalogNode[];layers:Layer[];selected:string|null;onSelect:(id:string)=>void;onPatch:(id:string,p:Partial<Layer>)=>void;onOrder:(id:string,delta:number)=>void;canOrder?:(id:string,delta:number)=>boolean;onRefresh:()=>void;onToggleMany:(ids:string[],visible:boolean)=>void;onAddGroup:(parent:string|null)=>void;onAddLayer:(parent:string|null)=>void;onEditNode:(id:string)=>void;onNodeAction:(id:string,action:'copy'|'delete')=>void;onDropNode:(source:string,target:string,position:NodeDrop)=>void;dragEnabled:boolean;onData:()=>void;editable:boolean;loading:boolean;error?:string;zoom:number};
+import {LayerDiagnosticsBadge} from './RenderDiagnostics';
+import type {LayerIssue} from '../renderDiagnosticsDomain';
+type TreeProps={diagnosticIssues?:ReadonlyMap<string,LayerIssue[]>;vectorBadges?:boolean;projectNodes?:CatalogNode[];layers:Layer[];selected:string|null;onSelect:(id:string)=>void;onPatch:(id:string,p:Partial<Layer>)=>void;onOrder:(id:string,delta:number)=>void;canOrder?:(id:string,delta:number)=>boolean;onRefresh:()=>void;onToggleMany:(ids:string[],visible:boolean)=>void;onAddGroup:(parent:string|null)=>void;onAddLayer:(parent:string|null)=>void;onEditNode:(id:string)=>void;onNodeAction:(id:string,action:'copy'|'delete')=>void;onDropNode:(source:string,target:string,position:NodeDrop)=>void;dragEnabled:boolean;onData:()=>void;editable:boolean;loading:boolean;error?:string;zoom:number};
 function ids(nodes:CatalogNode[]):string[]{return nodes.flatMap(n=>n.kind==='layer'?[n.layer_id]:ids(n.children))}
 export function LayerTree(p:TreeProps){
  const {t,language,setLanguage}=useTranslation();
@@ -28,6 +30,7 @@ export function LayerTree(p:TreeProps){
   return <div key={id} data-node-id={id} className={'layer-row'+(p.selected===id?' selected':'')+(!atZoom?' outside-zoom':'')+dropClass(id)} onContextMenu={e=>openMenu(e,id,'layer',l.title)} onDragOver={e=>dragTarget(e,id,false)} onDrop={e=>dropTarget(e,id,false)}>
    <div className="layer-main">{dragHandle(id,l.title)}<input type="checkbox" checked={l.visible} aria-label={t("Видимость: ")+l.title} onChange={e=>p.onPatch(id,{visible:e.target.checked})}/>
     <button className="layer-name" onClick={()=>p.onSelect(id)} title={l.title}><span className="layer-symbol" style={style?{background:hex(style.fill[3]>.05?style.fill:style.stroke[3]>.05?style.stroke:style.point),borderColor:hex(style.stroke)}:{}}>{!style?<Image size={13}/>:l.geometry_type?.toLowerCase().includes('point')?<MapPin size={12}/>:<Square size={13}/>}</span><span><strong>{l.title}</strong><small>{t(kindLabel[l.kind]||l.kind)}{filter?t(" · фильтр"):''}{!atZoom?t(" · вне масштаба"):''}</small></span></button>
+    {p.diagnosticIssues?.has(id)&&<LayerDiagnosticsBadge issues={p.diagnosticIssues.get(id)!}/>}
     {p.vectorBadges&&l.visible&&l.opacity>0&&atZoom&&<span className="tag" title={mvtLayerEligible(l)?t("Вектор отрисовывается в браузере"):t("Отдельный серверный PNG")}>{mvtLayerEligible(l)?'MVT':'PNG'}</span>}
     {p.editable&&<button className="tree-action" aria-label={t("Настройки слоя ")+l.title} title={t("Действия слоя")} onClick={e=>openMenu(e,id,'layer',l.title)}><MoreHorizontal size={16}/></button>}
    </div>
