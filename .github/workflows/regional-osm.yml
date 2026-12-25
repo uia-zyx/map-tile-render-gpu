@@ -26,16 +26,25 @@ jobs:
           url=https://geo2day.com/russia/central_federal_district/tula_oblast
           pbf="$RUNNER_TEMP/cfo/tula_oblast.pbf"
           source=tula
-          if curl --fail --location --retry 2 --connect-timeout 15 --max-time 120 --max-filesize 73400320 --output "$pbf" "$url.pbf" &&
-             curl --fail --location --retry 2 --connect-timeout 15 --max-time 30 --max-filesize 4096 --output "$pbf.md5" "$url.md5"; then
-            md5=$(head -c 32 "$pbf.md5")
-            [[ "$md5" =~ ^[[:xdigit:]]{32}$ ]]
-            test "$md5" = "$(md5sum "$pbf" | cut -d' ' -f1)"
-            echo "Verified GEO2day Tula MD5=$md5, bytes=$(stat -c%s "$pbf")"
-          else
+          fetched=0
+          for attempt in 1 2; do
+            if ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 120 --max-filesize 73400320 --header 'Cache-Control: no-cache' --output "$pbf" "$url.pbf?verify=$GITHUB_RUN_ID-$attempt" ||
+               ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 30 --max-filesize 4096 --header 'Cache-Control: no-cache' --output "$pbf.md5" "$url.md5?verify=$GITHUB_RUN_ID-$attempt"; then
+              continue
+            fi
+            fetched=1
+            md5=$(python3 -c 'import re,sys; b=open(sys.argv[1],"rb").read(); m=re.search(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])",b); print(m.group().decode().lower() if m else "INVALID")' "$pbf.md5")
+            actual=$(md5sum "$pbf" | cut -d' ' -f1)
+            echo "GEO2day attempt $attempt expected=$md5 actual=$actual bytes=$(stat -c%s "$pbf")"
+            if [[ "$md5" == "$actual" ]]; then break; fi
+            if [[ "$attempt" == 2 ]]; then echo "::error::Publisher checksum mismatch; refusing unverified data"; exit 1; fi
+            sleep 2
+          done
+          if [[ "$fetched" == 0 ]]; then
             source=diagnostic-monaco
             pbf="$(realpath ../osm-postgis/data/monaco-261222.osm.pbf)"
             echo "::warning::Tula provider unavailable; ONLY Monaco diagnostic will be tested"
+          elif [[ "$md5" != "$actual" ]]; then echo "::error::Publisher checksum mismatch; refusing unverified data"; exit 1
           fi
           sha=$(sha256sum "$pbf" | cut -d' ' -f1)
           echo "Input=$source sha256=$sha"
