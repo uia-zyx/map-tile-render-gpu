@@ -23,7 +23,7 @@ const profile=await mkdtemp(join(tmpdir(),'studio-guide-chrome-'));
 const child=spawn(chrome,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--no-first-run','--no-default-browser-check','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe']});
 let stderr='';
 child.stderr.on('data',data=>{stderr=(stderr+data.toString()).slice(-8000);});
-let socket;
+let socket,diagnose;
 try{
  const port=await waitFor(async()=>{
   if(child.exitCode!==null)throw Error('Chromium exited '+child.exitCode);
@@ -34,11 +34,11 @@ try{
  assert.ok(page?.webSocketDebuggerUrl,'Chromium page target');
  socket=new WebSocket(page.webSocketDebuggerUrl);
  await new Promise((resolve,reject)=>{socket.addEventListener('open',resolve,{once:true});socket.addEventListener('error',reject,{once:true});});
- let seq=0,dragData=null;const pending=new Map(),exceptions=[];
+ let seq=0,dragData=null;const pending=new Map(),exceptions=[],dialogMessages=[];
  socket.addEventListener('message',event=>{
   const message=JSON.parse(event.data);
   if(message.method==='Input.dragIntercepted')dragData=message.params.data;
-  if(message.method==='Page.javascriptDialogOpening'){socket.send(JSON.stringify({id:++seq,method:'Page.handleJavaScriptDialog',params:{accept:true}}));}
+  if(message.method==='Page.javascriptDialogOpening'){dialogMessages.push(message.params?.message??'');socket.send(JSON.stringify({id:++seq,method:'Page.handleJavaScriptDialog',params:{accept:true}}));}
   if(message.method==='Runtime.exceptionThrown')exceptions.push(message.params?.exceptionDetails?.exception?.description??message.params?.exceptionDetails?.text??'unknown exception');
   const promise=pending.get(message.id);
   if(promise){pending.delete(message.id);clearTimeout(promise.timer);message.error?promise.reject(Error(JSON.stringify(message.error))):promise.resolve(message.result);}
@@ -74,6 +74,7 @@ try{
   await writeFile(join(output,name+'.png'),Buffer.from(image.data,'base64'));
  }
 
+ diagnose=async()=>{console.error('Visible failure:',await evaluate('Array.from(document.querySelectorAll("dialog[open] [role=alert],dialog[open] .warning-text,.project-notice-bar")).map(e=>e.textContent).join(" | ").slice(0,1500)'));await screenshot('workspace-failure');};
  const noOverflow='document.documentElement.scrollWidth<=document.documentElement.clientWidth+1';
  const nav=label=>clickText('.workspace-nav>button',label);
  const choose=(label,value)=>evaluate(`(()=>{const e=Array.from(document.querySelectorAll('select')).find(e=>e.getAttribute('aria-label')===${JSON.stringify(label)});if(!e)throw Error('missing select '+${JSON.stringify(label)});e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
@@ -82,6 +83,9 @@ try{
  const projectNode=(nodes,title)=>{for(const n of nodes){if(n.title===title)return n;if(n.kind==='group'){const hit=projectNode(n.children,title);if(hit)return hit;}}return null;};
  const rootNode=title=>evaluate(`Array.from(document.querySelectorAll('[data-node-id]')).find(e=>e.textContent.includes(${JSON.stringify(title)}))?.getAttribute('data-node-id')`);
  const modal='dialog.focused-node-modal[open]';
+ const readyCreate=()=>until('document.querySelector('+JSON.stringify(modal+' .structure-footer button.primary')+')?.disabled===false','node create enabled after inputs');
+ const countPuts=()=>evaluate('window.__workspacePuts?.length??0');
+ const checkPut=async before=>{const result=await waitFor(()=>evaluate('window.__workspacePuts?.slice('+before+').find(p=>p.done)'),'actual project PUT response');assert.equal(result.status,200,'native project PUT rejected: '+(result.error??''));};
  const openRight=async label=>{await click('button[aria-label='+JSON.stringify(label)+']');await until('!!document.querySelector(".tree-context-menu")','actual context menu');};
  async function rect(selector){return await evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});if(!e)throw Error('missing '+${JSON.stringify(selector)});e.scrollIntoView({block:'nearest'});const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);}
  async function rightClick(selector){const p=await rect(selector);await send('Input.dispatchMouseEvent',{type:'mousePressed',x:p.x,y:p.y,button:'right',buttons:2,clickCount:1});await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:p.x,y:p.y,button:'right',buttons:0,clickCount:1});}
@@ -116,14 +120,16 @@ try{
  await screenshot('workspace-data-desktop');
  await nav('Карта и стили');
  await until('!!document.querySelector(".workspace-map .tree-create")','map hierarchy');
+ await evaluate(`(()=>{window.__workspacePuts=[];const original=window.fetch;window.fetch=async (input,init)=>{const entry=String(input)===${JSON.stringify(projectPath)}&&init?.method==='PUT'?{}:null;if(entry)window.__workspacePuts.push(entry);const response=await original(input,init);if(entry){entry.status=response.status;entry.done=true;if(!response.ok)entry.error=(await response.clone().text()).slice(0,200);}return response;};return true;})()`);
  assert.ok(await evaluate('!document.querySelector(".workspace-map select[aria-label=\\"Режим карты\\"]") && !document.querySelector(".workspace-map .project-picker")'));
- async function createGroup(name){await clickText('.tree-create button','Группа');await until('!!document.querySelector('+JSON.stringify(modal)+')','group form');await enter('input[aria-label="Название узла"]',name);await clickText(modal+' .structure-footer button','Создать группу');await until('Array.from(document.querySelectorAll(".tree-group-name")).some(e=>e.textContent.includes('+JSON.stringify(name)+')) && !document.querySelector('+JSON.stringify(modal)+')','group created');}
+ async function createGroup(name){await clickText('.tree-create button','Группа');await until('!!document.querySelector('+JSON.stringify(modal)+')','group form');await enter('input[aria-label="Название узла"]',name);await readyCreate();const before=await countPuts();await clickText(modal+' .structure-footer button','Создать группу');await checkPut(before);await until('Array.from(document.querySelectorAll(".tree-group-name")).some(e=>e.textContent.includes('+JSON.stringify(name)+')) && !document.querySelector('+JSON.stringify(modal)+')','group created');}
  await createGroup('Группа A');await createGroup('Группа B');
  await click('button[aria-label="Добавить слой в Группа A"]');
  await until('!!document.querySelector('+JSON.stringify(modal)+')','group layer create form');
+ await until('!!document.querySelector('+JSON.stringify('select[aria-label="Источник слоя"] option[value="'+source.id+'"]')+')','source options loaded');
  await choose('Источник слоя',source.id);
  await enter('input[aria-label="Название узла"]','Точки проверка');
- await clickText(modal+' .structure-footer button','Добавить слой');
+ await readyCreate();{const before=await countPuts();await clickText(modal+' .structure-footer button','Добавить слой');await checkPut(before);}
  await until('Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Точки проверка")) && !document.querySelector('+JSON.stringify(modal)+')','layer in actual project');
  let saved=await readProject(),groupA=projectNode(saved.nodes,'Группа A'),groupB=projectNode(saved.nodes,'Группа B'),leaf=projectNode(saved.nodes,'Точки проверка');
  assert.ok(groupA.children.some(n=>n.id===leaf.id)&&leaf.source_id===source.id);
@@ -137,6 +143,7 @@ try{
  await enter('input[aria-label="Название выбранного узла"]','Точки региона');
  await clickText(modal+' .structure-footer button','Сохранить изменения');
  await until('Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Точки региона")) && !document.querySelector('+JSON.stringify(modal)+')','rename persisted');
+ assert.ok(await evaluate('document.querySelector(".selected-title h2")?.textContent==="Точки региона"'),'renamed layer remains selected');
  await dragNode('[data-node-id="'+leaf.id+'"] .tree-grip','[data-node-id="'+groupB.id+'"]');
  await until('document.querySelector('+JSON.stringify('[data-node-id="'+groupB.id+'"]')+')?.parentElement.querySelector('+JSON.stringify('[data-node-id="'+leaf.id+'"]')+')!==null','cross-group drag draft');
  assert.ok(await evaluate('document.querySelector(".studio-project-title .pending")?.textContent.includes("Не сохранено")'));
@@ -157,6 +164,7 @@ try{
  await screenshot('workspace-filter-nodes-desktop');
  await clickText(modal+' button','Применить фильтр к карте');
  await until('!document.querySelector('+JSON.stringify(modal)+')','actual active filter applied');
+ await until('document.querySelector(".selected-title h2")?.textContent==="Точки региона"','filtered layer remains selected');
  saved=await readProject();const filtered=projectNode(saved.nodes,'Точки региона');
  assert.equal(filtered.filter.op,'or');assert.deepEqual(filtered.filter.children.map(c=>c.value),['B','C']);
  assert.notEqual(await digest(),before,'native PNG changes when filter excludes A');
@@ -166,6 +174,17 @@ try{
  await openRight('Настройки слоя Точки региона — копия');await clickText('.tree-context-menu button','Удалить слой');
  await until('!Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Точки региона — копия"))','duplicate deleted after explicit confirm');
  saved=await readProject();assert.ok(!projectNode(saved.nodes,'Точки региона — копия'));assert.deepEqual(saved.sources,original.sources,'layer deletion never deletes data source');
+ await click('button[aria-label="Добавить слой в Группа A"]');
+ await until('!!document.querySelector('+JSON.stringify(modal)+')','create disposable child of group A');
+ await choose('Источник слоя',source.id);
+ await enter('input[aria-label="Название узла"]','Временный слой');
+ await clickText(modal+' .structure-footer button','Добавить слой');
+ await until('Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Временный слой")) && !document.querySelector('+JSON.stringify(modal)+')','disposable child created');
+ await openRight('Настройки группы Группа A');await clickText('.tree-context-menu button','Удалить группу');
+ await until('!Array.from(document.querySelectorAll(".tree-group-name")).some(e=>e.textContent.includes("Группа A"))','group and child deleted');
+ assert.ok(dialogMessages.some(m=>m.includes("Группа A")&&m.includes("слоёв: 1")&&m.includes("Источники и файлы останутся")),'explicit group child deletion confirmed');
+ saved=await readProject();assert.ok(!projectNode(saved.nodes,'Временный слой'));assert.deepEqual(saved.sources,original.sources);
+
  await navigate('/studio?project='+project);
  await until('Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Точки региона"))','reloaded map');
  assert.ok(await evaluate('document.querySelector('+JSON.stringify('[data-node-id="'+groupB.id+'"]')+')?.parentElement.querySelector('+JSON.stringify('[data-node-id="'+leaf.id+'"]')+')!==null'));
@@ -207,6 +226,13 @@ try{
  await navigate('/studio?project='+project);
  await click('button[aria-label="ИИ · оформление всей карты"]');
  await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Ключ сохранён")','retention after reload');
+ // Simulate loss of the server session without clearing browser localStorage.
+ assert.ok(await evaluate("fetch('/ai/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'reset'})}).then(r=>r.ok)"));
+ await navigate('/studio?project='+project);
+ await click('button[aria-label="ИИ · оформление всей карты"]');
+ await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Настройки восстановлены.")','key restored to authorized server session from browser');
+ assert.equal(await evaluate("fetch('/ai/settings').then(r=>r.json()).then(s=>s.key_set)"),true);
+
  await click('button[aria-label="Настройки ИИ"]');
  assert.equal(await evaluate('document.querySelector(\'input[aria-label="API-ключ ИИ"]\').value'),'');
  await clickText('.assistant-fields button','Удалить');
@@ -217,7 +243,7 @@ try{
  console.log('WORKSPACE AI PASS: native local UI configure, default key not persisted, explicit retention after reload, reset clears key, no external request.');
  assert.deepEqual(exceptions,[],'no unhandled Chromium exceptions');
  console.log('WORKSPACE BROWSER PASS: real native project create, actual PostGIS fields, groups, layer, right-click menu, native cross-group drag, save/reload, typed OR filter changes native PNG, duplicate/delete preserves source, desktop/mobile three workspaces.');
-} catch(error){console.error(stderr);throw error;}
+} catch(error){console.error(stderr);try{await diagnose?.();}catch{}throw error;}
 finally{
  socket?.close();child.kill('SIGTERM');
  if(child.exitCode===null)await Promise.race([new Promise(resolve=>child.once('exit',resolve)),delay(2000)]);

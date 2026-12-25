@@ -183,6 +183,7 @@ try{
  await byField('Значение поля','yes');
  await clickText('.style-editor button','Добавить цвет');
  await click('button[aria-label="yes: чёрный"]');
+ await clickText('.style-editor summary','Упрощение и масштаб');
  await clickText('.style-editor summary','Видимость по классу объектов');
  await clickText('.style-editor label.checkbox-row','Масштабные правила объектов');
  await enter('input[aria-label="Поле видимости вручную"]','building');
