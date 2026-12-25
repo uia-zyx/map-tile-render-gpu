@@ -42,5 +42,19 @@ export default {
  "Отметьте цветной рельеф, теневой рельеф и горизонтали. Настройте сечение и освещение, затем нажмите «Создать рельеф и сохранить».":"Select color relief, hillshade and contours. Set contour interval and lighting, then click Create and save terrain.",
  "Новая группа появляется в карте: параметры освещения, прозрачность, смешивание и порядок можно менять в свойствах слоёв. PNG, WMS и экспорт используют эту группу.":"The new group appears on the map. Edit lighting, opacity, blending and order in layer properties. PNG, WMS and exports use this group.",
  "Для ЦМР, зарегистрированных администратором, есть «Дополнительный анализ рельефа»: скачивание и временный предпросмотр.":"For operator-registered DEMs, Additional terrain analysis provides download and temporary preview.",
- "Высоты не вычисляются из фотографий. Производные файлы хранятся в проекте, динамическая отмывка использует исходную ЦМР. Временный анализ не входит в единый серверный PNG.":"Elevations are not inferred from photographs. Derived files are stored in the project; dynamic hillshade uses the original DEM. Temporary analysis is not part of composite server PNG."
+ "Высоты не вычисляются из фотографий. Производные файлы хранятся в проекте, динамическая отмывка использует исходную ЦМР. Временный анализ не входит в единый серверный PNG.":"Elevations are not inferred from photographs. Derived files are stored in the project; dynamic hillshade uses the original DEM. Temporary analysis is not part of composite server PNG.",
+ "Выделенный фрагмент ЦМР":"Selected DEM window",
+ "Числовой GeoTIFF в метрах с координатами и NoData. Его можно загрузить в проект для цветного рельефа, отмывки и горизонталей.":"Numeric GeoTIFF in metres with coordinates and NoData. Import it into a project to create color relief, hillshade and contours.",
+ "Область ЦМР":"DEM area",
+ "Рассчитывать только выбранную область":"Process only the selected area",
+ "Текущая область карты":"Current map extent",
+ "Выделенная область карты":"Selected map area",
+ "Запад, °":"West, °",
+ "Юг, °":"South, °",
+ "Восток, °":"East, °",
+ "Север, °":"North, °",
+ "Размер ячейки, м":"Cell size, m",
+ "Сервер проверяет точный размер в выбранной UTM-зоне. Область не уменьшается автоматически; при превышении лимита сократите область или увеличьте размер ячейки.":"The server checks the exact size in the configured UTM zone. The area is not reduced automatically; if the limit is exceeded, reduce the area or increase cell size.",
+ "Выбранная область · до":"Selected area · up to",
+ "Скачайте выделенный GeoTIFF и выберите его в «Рельеф проекта из ЦМР», чтобы создать три слоя.":"Download the selected GeoTIFF and choose it in Project terrain from DEM to create the three layers."
 };

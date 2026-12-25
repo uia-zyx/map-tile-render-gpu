@@ -4,11 +4,15 @@ on:
     paths:
       - 'src/terrain.rs'
       - 'tests/large_dem_window_smoke.py'
+      - 'tests/large_dem_window_browser_smoke.mjs'
+      - 'web/src/components/TerrainPanel.tsx'
       - '.github/workflows/large-dem-window.yml'
   pull_request:
     paths:
       - 'src/terrain.rs'
       - 'tests/large_dem_window_smoke.py'
+      - 'tests/large_dem_window_browser_smoke.mjs'
+      - 'web/src/components/TerrainPanel.tsx'
       - '.github/workflows/large-dem-window.yml'
 jobs:
   local-cog:
@@ -16,6 +20,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Build actual default CPU image (Bookworm GDAL)
         run: docker build -t map-dem-window-ci .
       - name: Create large physical COG with five internal overviews and nodata
@@ -40,6 +47,7 @@ jobs:
           for i in {1..60}; do curl -fsS localhost:18084/healthz >/dev/null && break; sleep 1; done
           curl -fsS localhost:18084/healthz
           docker run --rm --network host --user "$(id -u):$(id -g)" -v "$root:/fixture" -v "$PWD/tests/large_dem_window_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-dem-window-ci /proof.py http://127.0.0.1:18084 /fixture
+          node tests/large_dem_window_browser_smoke.mjs http://127.0.0.1:18084 "$root/browser" "$root/windows.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -49,4 +57,6 @@ jobs:
             ${{ runner.temp }}/map-large-dem/windows.json
             ${{ runner.temp }}/map-large-dem/*-http.tif
             ${{ runner.temp }}/map-large-dem/window-project-composite.png
+            ${{ runner.temp }}/map-large-dem/browser/*.png
+            ${{ runner.temp }}/map-large-dem/browser/*.tif
           if-no-files-found: warn
