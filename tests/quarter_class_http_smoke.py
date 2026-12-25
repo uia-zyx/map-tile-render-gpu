@@ -8,7 +8,10 @@ from prepare_osm import quarter_tags
 from materialize_preset import flattened,load
 binary=pathlib.Path(sys.argv[1]).resolve()
 nodes={n['id']:n for n in flattened(load('russian-topo')['nodes'])}
-style=nodes['buildings']['style']
+style=json.loads(json.dumps(nodes['buildings']['style']))
+# Measure exact fill topology without antialiased boundary strokes; the
+# real Monaco smoke uses the original outlined Russian preset unchanged.
+style['width']=0
 land_style=nodes['landuse']['style']
 z=12;n=2**z;origin=20037508.342789244
 x=int((7.4245+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(43.7384)))/math.pi)/2*n)
@@ -79,6 +82,7 @@ with tempfile.TemporaryDirectory() as d:
         # The mixed neighbor is a barrier: even nearby same-class footprints
         # are not allowed to bridge the differently classified building.
         assert image.getpixel((85,22))[3]==0
+        assert image.crop((78,18,98,27)).tobytes()==raw.crop((78,18,98,27)).tobytes()
         same_color(image.getpixel((82,22)),style['feature_fill']['categories']['noncombustible'])
         same_color(image.getpixel((88,22)),style['feature_fill']['categories']['urban_type'])
         right=png(base,'buildings',z,x+1,y)
@@ -86,6 +90,9 @@ with tempfile.TemporaryDirectory() as d:
         same_color(right.getpixel((0,152)),style['feature_fill']['categories']['rural'])
         assert image.getpixel((255,182))[3]==0
         same_color(right.getpixel((1,182)),style['feature_fill']['categories']['urban_type'])
+        raw_right=png(base,'buildings',z,x+1,y,raw_style)
+        assert image.crop((247,178,256,187)).tobytes()==raw.crop((247,178,256,187)).tobytes()
+        assert right.crop((0,178,9,187)).tobytes()==raw_right.crop((0,178,9,187)).tobytes()
         # z13 is below the fixed 1:95k denominator threshold: exact gap remains.
         detailed=png(base,'buildings',z+1,x*2,y*2)
         assert detailed.getpixel((50,44))[3]==0
