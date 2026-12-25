@@ -111,18 +111,177 @@ fn over(dst: &mut [f32; 4], src: [f32; 4]) {
     }
 }
 
+// One process-wide budget for *all* raster calls, including callers running
+// on the server's blocking pool. A caller waits only for its first slot and
+// reserves additional available slots atomically; it never waits while holding
+// a ticket for helpers. Existing per-request source/GDAL/render admission stays
+// unchanged. This budget does not govern unrelated GPU or GDAL native threads.
+use std::sync::{Condvar, Mutex, OnceLock};
+
+const MAX_CPU_WORKERS: usize = 16;
+const MAX_TILE_WORKERS: usize = 4;
+const PARALLEL_MIN_PIXELS: u64 = 256 * 256 * 4;
+
+fn worker_limit(detected: usize, setting: Option<&str>) -> usize {
+    let available = detected.clamp(1, MAX_CPU_WORKERS);
+    setting
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(available)
+        .clamp(1, available)
+}
+
+struct CpuBudget {
+    total: usize,
+    free: Mutex<usize>,
+    ready: Condvar,
+}
+impl CpuBudget {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            free: Mutex::new(total),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, desired: usize) -> CpuTicket<'_> {
+        let mut free = self.free.lock().unwrap();
+        while *free == 0 {
+            free = self.ready.wait(free).unwrap();
+        }
+        let count = desired.clamp(1, self.total).min(*free);
+        *free -= count;
+        CpuTicket { budget: self, count }
+    }
+}
+struct CpuTicket<'a> {
+    budget: &'a CpuBudget,
+    count: usize,
+}
+impl Drop for CpuTicket<'_> {
+    fn drop(&mut self) {
+        let mut free = self.budget.free.lock().unwrap();
+        *free += self.count;
+        debug_assert!(*free <= self.budget.total);
+        self.budget.ready.notify_all();
+    }
+}
+
+fn cpu_budget() -> &'static CpuBudget {
+    static BUDGET: OnceLock<CpuBudget> = OnceLock::new();
+    BUDGET.get_or_init(|| {
+        let detected = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1);
+        let setting = std::env::var("MAP_CPU_THREADS").ok();
+        CpuBudget::new(worker_limit(detected, setting.as_deref()))
+    })
+}
+
+/// Thread creation and re-checking triangle bboxes per band are not free.
+/// Estimate work from up to 64 evenly spaced triangles; many tiny triangles
+/// or small meshes stay on the original serial fast path. Worker selection
+/// is only a performance heuristic and cannot change geometry coverage.
+fn desired_workers(vertices: &[Vertex], budget: usize) -> usize {
+    let triangles = vertices.len() / 3;
+    if budget < 2 || triangles < 4 {
+        return 1;
+    }
+    let sample_count = triangles.min(64);
+    let mut sampled_pixels = 0u64;
+    let size = SIZE as f32;
+    for i in 0..sample_count {
+        let at = (i * triangles / sample_count) * 3;
+        let t = &vertices[at..at + 3];
+        let px = |v: &Vertex| [(v.pos[0] + 1.) * size / 2., (1. - v.pos[1]) * size / 2.];
+        let [a, b, c] = [px(&t[0]), px(&t[1]), px(&t[2])];
+        let width = a[0].max(b[0]).max(c[0]).ceil().clamp(0., size)
+            - a[0].min(b[0]).min(c[0]).floor().clamp(0., size);
+        let height = a[1].max(b[1]).max(c[1]).ceil().clamp(0., size)
+            - a[1].min(b[1]).min(c[1]).floor().clamp(0., size);
+        sampled_pixels += (width * height) as u64;
+    }
+    let average = sampled_pixels / sample_count as u64;
+    let estimated = average.saturating_mul(triangles as u64);
+    if average < 128 || estimated < PARALLEL_MIN_PIXELS {
+        return 1;
+    }
+    (estimated / (PARALLEL_MIN_PIXELS / 2))
+        .clamp(2, budget.min(MAX_TILE_WORKERS) as u64) as usize
+}
+
 pub fn cpu(vertices: &[Vertex]) -> Vec<u8> {
     cpu_masked(vertices, &[])
 }
 
 pub fn cpu_masked(vertices: &[Vertex], masks: &[Coverage]) -> Vec<u8> {
-    raster::<false>(vertices, masks).0
+    let budget = cpu_budget();
+    let ticket = budget.acquire(desired_workers(vertices, budget.total));
+    // The RAII ticket (caller + helper slots) lives through painting,
+    // resolving and all scoped joins.
+    raster_with_workers(vertices, masks, ticket.count)
 }
 
 fn raster<const TRACK: bool>(vertices: &[Vertex], masks: &[Coverage]) -> (Vec<u8>, RasterWork) {
     let size = SIZE as usize;
-    let mut work = RasterWork::default();
     let mut image = vec![[0f32; 4]; size * size * 4];
+    let work = paint_band::<TRACK>(vertices, masks, &mut image, 0);
+    let mut rgba = vec![0u8; size * size * 4];
+    resolve_band(&image, &mut rgba);
+    (rgba, work)
+}
+
+/// Disjoint row bands share the immutable triangle list/masks. Each band
+/// replays triangles in original order and writes only its slice of the
+/// existing multisample/RGBA allocation. Global pixel coordinates are used
+/// for edge predicates and mask lookups; no extra per-band image is allocated.
+fn raster_with_workers(vertices: &[Vertex], masks: &[Coverage], workers: usize) -> Vec<u8> {
+    let size = SIZE as usize;
+    let workers = workers.clamp(1, MAX_TILE_WORKERS.min(size));
+    if workers == 1 {
+        return raster::<false>(vertices, masks).0;
+    }
+    let rows = size.div_ceil(workers);
+    let mut image = vec![[0f32; 4]; size * size * 4];
+    let mut rgba = vec![0u8; size * size * 4];
+    let stride = rows * size * 4;
+    let run_band = |samples: &mut [[f32; 4]], output: &mut [u8], first_y| {
+        paint_band::<false>(vertices, masks, samples, first_y);
+        resolve_band(samples, output);
+    };
+    let launched = std::thread::scope(|scope| {
+        let mut bands = image.chunks_mut(stride).zip(rgba.chunks_mut(stride));
+        let (first_samples, first_output) = bands.next().expect("nonempty tile");
+        // Even when a helper fails to start (OS pressure), scope joins any
+        // earlier helpers before the same buffers are reset and rendered serially.
+        for (i, (samples, output)) in bands.enumerate() {
+            let run = &run_band;
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || run(samples, output, (i + 1) * rows))
+                .is_err()
+            {
+                return false;
+            }
+        }
+        run_band(first_samples, first_output, 0);
+        true
+    });
+    if !launched {
+        image.fill([0.; 4]);
+        run_band(&mut image, &mut rgba, 0);
+    }
+    rgba
+}
+
+fn paint_band<const TRACK: bool>(
+    vertices: &[Vertex],
+    masks: &[Coverage],
+    image: &mut [[f32; 4]],
+    first_y: usize,
+) -> RasterWork {
+    let size = SIZE as usize;
+    let last_y = first_y + image.len() / (size * 4);
+    let mut work = RasterWork::default();
     for t in vertices.chunks_exact(3) {
         let px = |v: &Vertex| {
             [
@@ -142,9 +301,11 @@ fn raster<const TRACK: bool>(vertices: &[Vertex], masks: &[Coverage]) -> (Vec<u8
         }
         let mnx = a[0].min(b[0]).min(c[0]).floor().clamp(0., SIZE as f32) as usize;
         let mxx = a[0].max(b[0]).max(c[0]).ceil().clamp(0., SIZE as f32) as usize;
-        let mny = a[1].min(b[1]).min(c[1]).floor().clamp(0., SIZE as f32) as usize;
-        let mxy = a[1].max(b[1]).max(c[1]).ceil().clamp(0., SIZE as f32) as usize;
-        if mnx == mxx || mny == mxy {
+        let mny = (a[1].min(b[1]).min(c[1]).floor().clamp(0., SIZE as f32) as usize)
+            .max(first_y);
+        let mxy = (a[1].max(b[1]).max(c[1]).ceil().clamp(0., SIZE as f32) as usize)
+            .min(last_y);
+        if mnx >= mxx || mny >= mxy {
             continue;
         }
         let alpha = t[0].color[3];
@@ -197,8 +358,8 @@ fn raster<const TRACK: bool>(vertices: &[Vertex], masks: &[Coverage]) -> (Vec<u8
                     // branch or color re-calculation.
                     if mask.is_none() {
                         for y in by..end_y {
-                            let start = (y * size + bx) * 4;
-                            let end = (y * size + end_x) * 4;
+                            let start = ((y - first_y) * size + bx) * 4;
+                            let end = ((y - first_y) * size + end_x) * 4;
                             for dst in &mut image[start..end] {
                                 over(dst, src);
                             }
@@ -207,7 +368,8 @@ fn raster<const TRACK: bool>(vertices: &[Vertex], masks: &[Coverage]) -> (Vec<u8
                     }
                 }
                 for y in by..end_y {
-                    let row = &mut image[y * size * 4..(y + 1) * size * 4];
+                    let local_y = y - first_y;
+                    let row = &mut image[local_y * size * 4..(local_y + 1) * size * 4];
                     for x in bx..end_x {
                         let src = if let Some(mask) = mask {
                             let f = mask[y * size + x] as f32 / 255.;
@@ -233,21 +395,27 @@ fn raster<const TRACK: bool>(vertices: &[Vertex], masks: &[Coverage]) -> (Vec<u8
             }
         }
     }
-    let mut rgba = Vec::with_capacity(size * size * 4);
-    for samples in image.chunks_exact(4) {
+    work
+}
+
+fn resolve_band(image: &[[f32; 4]], rgba: &mut [u8]) {
+    for (samples, pixel) in image.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
         for i in 0..4 {
             let x = samples.iter().map(|p| p[i]).sum::<f32>() * 0.25;
-            rgba.push((x.clamp(0., 1.) * 255.).round() as u8)
+            pixel[i] = (x.clamp(0., 1.) * 255.).round() as u8;
         }
     }
-    unpremultiply(&mut rgba);
-    (rgba, work)
+    unpremultiply(rgba);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{hint::black_box, time::Instant};
+
+    // The existing CI command runs both ignored benchmarks. Serialize them
+    // even when the Rust test harness schedules multiple tests concurrently.
+    static BENCH_TIMING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     // Exact original rasterizer, retained only in tests as a byte oracle.
     // The compile-time counter is disabled for timing runs.
@@ -466,13 +634,14 @@ mod tests {
     #[test]
     #[ignore = "run in separate optimized same-build benchmark; no timing threshold"]
     fn cpu_block_measured_comparison() {
+        let _timing = BENCH_TIMING.lock().unwrap();
         for (name, mesh) in [("skinny", skinny_mesh()), ("broad", broad_mesh())] {
             let (old, old_tests) = reference::<true>(&mesh, &[]);
             let (new, work) = raster::<true>(&mesh, &[]);
             assert_eq!(old, new);
             assert!(work.sample_tests * 2 < old_tests);
             black_box(reference::<false>(&mesh, &[]));
-            black_box(cpu(&mesh));
+            black_box(raster::<false>(&mesh, &[]));
             let (mut before, mut after) = (Vec::new(), Vec::new());
             // Alternate order to limit warm-cache and scheduling bias.
             for i in 0..5 {
@@ -483,7 +652,7 @@ mod tests {
                 };
                 let mut run_after = || {
                     let start = Instant::now();
-                    black_box(cpu(black_box(&mesh)));
+                    black_box(raster::<false>(black_box(&mesh), &[]));
                     after.push(start.elapsed());
                 };
                 if i % 2 == 0 {
@@ -504,4 +673,135 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn bounded_worker_configuration_and_tickets() {
+        assert_eq!(worker_limit(0, None), 1);
+        assert_eq!(worker_limit(48, None), MAX_CPU_WORKERS);
+        assert_eq!(worker_limit(6, Some("999")), 6);
+        assert_eq!(worker_limit(6, Some("1")), 1);
+        assert_eq!(worker_limit(6, Some("0")), 1);
+        assert_eq!(worker_limit(6, Some("auto")), 6);
+        assert_eq!(worker_limit(6, Some("invalid")), 6);
+        let budget = CpuBudget::new(4);
+        let a = budget.acquire(3);
+        // Additional helpers are granted only if immediately available.
+        let b = budget.acquire(4);
+        assert_eq!((a.count, b.count), (3, 1));
+        assert_eq!(*budget.free.lock().unwrap(), 0);
+        drop(b);
+        drop(a);
+        assert_eq!(*budget.free.lock().unwrap(), 4);
+        // Several render callers competing for tickets must never exceed
+        // the process total, including the calling thread of each render.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let (budget, active, peak) = (&budget, &active, &peak);
+                scope.spawn(move || {
+                    let ticket = budget.acquire(3);
+                    let n = active.fetch_add(ticket.count, Ordering::SeqCst) + ticket.count;
+                    peak.fetch_max(n, Ordering::SeqCst);
+                    assert!(n <= budget.total);
+                    std::thread::yield_now();
+                    active.fetch_sub(ticket.count, Ordering::SeqCst);
+                    drop(ticket);
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= 4);
+        assert_eq!(*budget.free.lock().unwrap(), 4);
+        assert_eq!(desired_workers(&broad_mesh(), 1), 1);
+        assert_eq!(desired_workers(&broad_mesh(), 4), 4);
+        let tiny = triangle([[2., 2.], [3., 2.], [2., 3.]], [1., 0., 0., 1.], 0);
+        assert_eq!(desired_workers(&tiny.repeat(2000), 4), 1);
+    }
+
+    #[test]
+    fn row_bands_exact_for_mask_alpha_and_crossing_edges() {
+        let mut mesh = broad_mesh();
+        // Noninteger sample-aligned boundaries intersect bands of 64, 86,
+        // and 128 rows. Include reversed winding, translucent overlapping
+        // and global masks with both intermediate and endpoint coverage.
+        add(&mut mesh, [[-7., 64.125], [265., 192.875], [80., 257.]],
+            [0.2, 0.8, 0.3, 0.45], 1);
+        add(&mut mesh, [[12., 128.625], [233., 85.375], [290., 244.]],
+            [0.7, 0.1, 0.9, 0.6], 2);
+        add(&mut mesh, [[0.375, 0.125], [256.375, 256.125], [0.375, 256.125]],
+            [0.8, 0.1, 0.4, 0.5], 0);
+        mesh.extend(skinny_mesh().into_iter().take(6));
+        let mask = masks();
+        let serial = raster_with_workers(&mesh, &mask, 1);
+        assert_eq!(serial, reference::<false>(&mesh, &mask).0);
+        for n in 2..=4 {
+            assert_eq!(raster_with_workers(&mesh, &mask, n), serial, "{n} row workers changed RGBA");
+        }
+        // Tile seam: world geometry overlaps both adjacent x ranges; mask
+        // coordinates remain global within each tile, not band-local.
+        let mut world = Vec::new();
+        add(&mut world, [[200., -10.], [320., 266.], [290., 70.]], [0.21, 0.4, 0.7, 0.32], 0);
+        add(&mut world, [[200., 201.], [310., 180.], [270., 1.]], [0.9, 0.2, 0.1, 0.8], 1);
+        for _ in 0..2 {
+            let serial = raster_with_workers(&world, &mask, 1);
+            assert_eq!(raster_with_workers(&world, &mask, 3), serial);
+            for v in &mut world {
+                v.pos[0] -= 2.;
+            }
+        }
+        assert_eq!(raster_with_workers(&[], &[], 4), raster_with_workers(&[], &[], 1));
+    }
+
+    #[test]
+    #[ignore = "run in separate optimized same-build benchmark; no timing threshold"]
+    fn cpu_parallel_measured_comparison() {
+        let _timing = BENCH_TIMING.lock().unwrap();
+        let detected = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let workers = detected.clamp(1, MAX_TILE_WORKERS);
+        println!("CPU row-band benchmark: available_parallelism={detected}; workers={workers} (including caller)");
+        // Repeat the same exact optimized triangle workload, so the timings
+        // compare serial block raster to parallel block raster, not the
+        // previous unoptimized oracle. Each iteration has one tile only.
+        for (name, mesh) in [
+            ("skinny", skinny_mesh().repeat(3)),
+            ("broad", broad_mesh().repeat(4)),
+        ] {
+            let serial = raster_with_workers(&mesh, &[], 1);
+            let parallel = raster_with_workers(&mesh, &[], workers);
+            assert_eq!(serial, parallel);
+            assert!(desired_workers(&mesh, workers) == workers);
+            if workers == 1 {
+                println!("CPU row-band fixture {name}: exact RGBA; single available worker, no parallel speed claim");
+                continue;
+            }
+            black_box(raster_with_workers(&mesh, &[], 1));
+            black_box(raster_with_workers(&mesh, &[], workers));
+            let (mut before, mut after) = (Vec::new(), Vec::new());
+            for i in 0..7 {
+                let mut run_before = || {
+                    let start = Instant::now();
+                    black_box(raster_with_workers(black_box(&mesh), &[], 1));
+                    before.push(start.elapsed());
+                };
+                let mut run_after = || {
+                    let start = Instant::now();
+                    black_box(raster_with_workers(black_box(&mesh), &[], workers));
+                    after.push(start.elapsed());
+                };
+                if i % 2 == 0 {
+                    run_before();
+                    run_after();
+                } else {
+                    run_after();
+                    run_before();
+                }
+            }
+            before.sort();
+            after.sort();
+            let b = before[3].as_secs_f64() * 1000.;
+            let a = after[3].as_secs_f64() * 1000.;
+            println!("CPU row-band fixture {name}: exact RGBA; triangles {}; 1→{workers} workers; same-build optimized median 7 runs: {b:.3} ms -> {a:.3} ms", mesh.len()/3);
+        }
+    }
+
 }
