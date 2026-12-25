@@ -750,6 +750,16 @@ if __name__=="__main__":
         elif mode=="plan":print(json.dumps(plan(json.load(sys.stdin)),ensure_ascii=False))
         elif mode=="registry":print(json.dumps(registry(),ensure_ascii=False))
         elif mode=="wms_plan":print(json.dumps(wms_plan(json.load(sys.stdin)),ensure_ascii=False))
+        elif mode=="projected_info":
+            req=json.load(sys.stdin);code=parse_crs(req["crs"]);bb=req["bbox"]
+            plan=native_projection_plan(code,bb,req["width"],req["height"])
+            x,y=req["point"];dx,dy=req["resolution"]
+            if not bb[0]<=x<=bb[2] or not bb[1]<=y<=bb[3]:raise ValueError("Pixel is outside map")
+            t=tx(srs(code),srs(3857));p=transform(t,x,y)
+            # Local output-pixel resolution for geometry tolerance; projected
+            # map location itself is exact, not a Mercator BBOX approximation.
+            q=transform(t,x+(dx if x+dx<=bb[2] else -dx),y);r=transform(t,x,y+(dy if y+dy<=bb[3] else -dy))
+            a=math.hypot(q[0]-p[0],q[1]-p[1]);b=math.hypot(r[0]-p[0],r[1]-p[1]);print(json.dumps(dict(plan=plan,point=p,resolution=[a,b])))
         elif mode=="projected_plan":
             req=json.load(sys.stdin);print(json.dumps(native_projection_plan(parse_crs(req["crs"]),req["bbox"],req["width"],req["height"]),ensure_ascii=False))
         elif mode=="render":

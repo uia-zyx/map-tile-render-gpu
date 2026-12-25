@@ -558,6 +558,22 @@ impl Style {
         }
         s
     }
+    fn inspection_point_supported(&self,z:u8,shared:bool)->bool{
+        !shared && self.declutter(z).is_none() && self.point_asset.is_none() && self.symbol.is_none()
+            && self.rules(z).is_none_or(|r|r.point_cell_px<=0.) && self.point_outline.is_none()
+    }
+    /// Whether this style has any geometry supported by source hit-testing at
+    /// this zoom. An unknown source geometry type stays conservative; actual
+    /// feature visibility is checked while inspecting the indexed geometry.
+    pub fn inspection_possible(&self,z:u8,metadata:Option<SceneMetadata>,shared:bool)->bool{
+        if self.spatial_mask.is_some()||self.aggregate(z).is_some(){return false;}
+        let s=self.styled_at_zoom(z);
+        let stroke=s.width>0.&&s.stroke[3]>0.||s.casing.as_ref().is_some_and(|c|c.width>0.&&c.color[3]>0.);
+        let fill=s.fill[3]>0.||s.feature_fill.as_ref().is_some_and(|f|f.categories.values().any(|c|c[3]>0.))||s.pattern.is_some()||s.hatch.as_ref().is_some_and(|h|h.color[3]>0.);
+        (metadata.is_none_or(|m|m.point_parts>0)&&s.inspection_point_supported(z,shared)&&s.radius>0.&&s.point[3]>0.)
+         ||(metadata.is_none_or(|m|m.line_parts>0)&&stroke)
+         ||(metadata.is_none_or(|m|m.polygon_parts>0)&&(fill||stroke))
+    }
     fn aggregate(&self, z: u8) -> Option<&BuildingAggregation> {
         self.building_aggregation.as_ref().filter(|r| {
             self.generalize
@@ -701,6 +717,35 @@ pub struct DeclaredContourMetadata {
 pub struct Scene {
     tree: RTree<Item>,
     metadata: SceneMetadata,
+}
+/// Only caller-approved scalar fields; no IDs, nested tag dictionaries,
+/// foreign members or arbitrary raw source properties.
+fn inspection_feature(item:&Item, columns:&[String])->geojson::Feature {
+    let properties=columns.iter().filter_map(|name|item.properties.get(name).and_then(|v|match v {
+        serde_json::Value::String(s)=>Some(serde_json::Value::String(s.chars().take(256).collect())),
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) | serde_json::Value::Null=>Some(v.clone()),_=>None
+    }).map(|v|(name.clone(),v))).collect();
+    let count=match &item.shape{Shape::Point(_)=>1,Shape::Line(l)=>l.len(),Shape::Polygon{rings,..}=>rings.iter().map(Vec::len).sum()};
+    let ll=|p:&[f64;2]|crate::tile::unproject(*p).to_vec();
+    let geometry=(count<=1024).then(||Geometry::new(match &item.shape{Shape::Point(p)=>Value::Point(ll(p)),Shape::Line(p)=>Value::LineString(p.iter().map(ll).collect()),Shape::Polygon{rings,..}=>Value::Polygon(rings.iter().map(|r|r.iter().map(ll).collect()).collect())}));
+    geojson::Feature{bbox:None,geometry,id:None,properties:Some(properties),foreign_members:None}
+}
+#[cfg(test)]
+mod inspector_geometry_tests {
+ use super::*;
+ #[test]
+ fn geometry_hit_holes_features_and_scalar_allowlist(){
+  let input=serde_json::json!({"type":"FeatureCollection","features":[
+   {"type":"Feature","id":"private","properties":{"name":"area","category":"visible","secret":"never","nested":{"password":"never"}},"geometry":{"type":"Polygon","coordinates":[[[-1.,-1.],[1.,-1.],[1.,1.],[-1.,1.],[-1.,-1.]],[[0.2,0.2],[0.8,0.2],[0.8,0.8],[0.2,0.8],[0.2,0.2]]]}},
+   {"type":"Feature","properties":{"name":"hidden","category":"hide"},"geometry":{"type":"Point","coordinates":[0.,0.]}},
+   {"type":"Feature","properties":{"name":"point"},"geometry":{"type":"Point","coordinates":[0.,0.]}}
+  ]});
+  let scene=Scene::new(input.to_string().parse().unwrap()).unwrap();let style:Style=serde_json::from_value(serde_json::json!({"width":0,"generalize":false,"feature_zoom":{"field":"category","default_range":[0,22],"categories":{"hide":[0,0]}}})).unwrap();
+  let columns=vec!["name".to_owned(),"nested".to_owned()];let hits=scene.inspect_at(&style,12,[0.,0.],[20.,20.],0.,&columns,10,false).unwrap();assert_eq!(hits.len(),2);let raw=serde_json::to_string(&hits).unwrap();assert!(raw.contains("area")&&raw.contains("point"));assert!(!raw.contains("hidden")&&!raw.contains("secret")&&!raw.contains("private")&&!raw.contains("nested"));
+  let hole=project(&[0.5,0.5]).unwrap();assert!(scene.inspect_at(&style,12,hole,[20.,20.],0.,&columns,10,false).unwrap().is_empty());
+  assert_eq!(scene.inspect_at(&style,12,[0.,0.],[20.,20.],0.,&columns,10,true).unwrap().len(),1);
+  let (page,more)=scene.inspect_page(&columns,1,1).unwrap();assert_eq!(page.len(),1);assert!(more);
+ }
 }
 const MAX_VERTICES: usize = 4_000_000;
 #[cfg(test)]
@@ -928,6 +973,62 @@ impl Scene {
         Ok(serde_json::json!({"columns":columns,"rows":rows,"limit":limit,"inspected_parts":inspected,
             "executed":true,"sample_only":true,"cells_truncated_to_chars":256,
             "non_scalar_values_omitted":true,"coordinates_returned":false}))
+    }
+
+    pub fn inspection_possible(&self,style:&Style,z:u8,shared:bool)->bool{
+        style.inspection_possible(z,Some(self.metadata),shared)
+    }
+    /// Read-only, indexed source geometry hit-testing. This is not a pixel
+    /// color picker; labels do not count as geometry. Styles whose visibility
+    /// depends on a spatial mask or another object's placement fail closed.
+    pub fn inspect_at(&self, style: &Style, z:u8, xy:[f64;2], resolution:[f64;2],
+                      tolerance:f64, columns:&[String], limit:usize, shared:bool) -> Result<Vec<geojson::Feature>> {
+        style.validate()?;
+        anyhow::ensure!(z<=22 && xy.iter().all(|v|v.is_finite()) && resolution.iter().all(|v|v.is_finite()&&*v>0.)
+            && (0. ..=16.).contains(&tolerance) && (1..=50).contains(&limit),"invalid inspector search");
+        if style.spatial_mask.is_some() || style.aggregate(z).is_some(){return Ok(vec![]);}
+        let source_resolution=metres_per_px(z);
+        let styled=style.styled_at_zoom(z);
+        let half_stroke=styled.casing.as_ref().map_or(styled.width, |c| c.width).max(0.)/2.;
+        let padding=(half_stroke.max(styled.radius+styled.outline_extent())*source_resolution).min(source_resolution*128.);
+        let search=AABB::from_corners([xy[0]-resolution[0]*tolerance-padding,xy[1]-resolution[1]*tolerance-padding],
+            [xy[0]+resolution[0]*tolerance+padding,xy[1]+resolution[1]*tolerance+padding]);
+        let local=|p:[f64;2]|[(p[0]-xy[0])/resolution[0],(p[1]-xy[1])/resolution[1]];
+        let segment=|a:[f64;2],b:[f64;2]|{let [x,y]=local(a);let [u,v]=local(b);let d=[u-x,v-y];let n=d[0]*d[0]+d[1]*d[1];let t=if n>0.{(-(x*d[0]+y*d[1])/n).clamp(0.,1.)}else{0.};(x+t*d[0]).hypot(y+t*d[1])};
+        let edge=|p:&[[f64;2]]|p.windows(2).map(|w|segment(w[0],w[1])).fold(f64::INFINITY,f64::min);
+        let contains=|ring:&[[f64;2]]|{let mut inside=false;for w in ring.windows(2){let [a,b]=w[0];let [c,d]=w[1];if (b>xy[1])!=(d>xy[1]) && xy[0]<(c-a)*(xy[1]-b)/(d-b)+a{inside=!inside;}}inside};
+        let stroke=styled.width>0. && styled.stroke[3]>0. || styled.casing.as_ref().is_some_and(|c|c.width>0.&&c.color[3]>0.);
+        let stroke_tolerance=tolerance+half_stroke*source_resolution/resolution[0].min(resolution[1]);
+        let point_supported=styled.inspection_point_supported(z,shared);
+        let mut hits=Vec::new();let mut inspected=0usize;let mut coords=0usize;
+        for item in self.tree.locate_in_envelope_intersecting(&search){
+            inspected+=1;anyhow::ensure!(inspected<=20_000,"inspector candidate budget exceeded; zoom in");
+            if !item.visible_at(&styled,z){continue;}
+            let distance=match &item.shape{
+                Shape::Point(p) if point_supported && styled.radius>0. && styled.point[3]>0. => {let [x,y]=local(*p);let dist=x.hypot(y);if dist>tolerance+styled.radius*source_resolution/resolution[0].min(resolution[1]){continue;}dist},
+                Shape::Line(points) if stroke=>{coords=coords.saturating_add(points.len());anyhow::ensure!(coords<=1_000_000,"inspector coordinate budget exceeded; zoom in");let simplified=simplify_line(points,styled.line_tolerance(z)*source_resolution);let d=edge(&simplified);if d>stroke_tolerance{continue;}d},
+                Shape::Polygon{rings,..}=>{coords=coords.saturating_add(rings.iter().map(Vec::len).sum::<usize>());anyhow::ensure!(coords<=1_000_000,"inspector coordinate budget exceeded; zoom in");
+                    let simplified=styled.rules(z).and_then(|r|simplify_polygon(rings,r.polygon_tolerance_px*source_resolution));
+                    let single=simplified.map(|r|vec![r]);let rings=single.as_deref().unwrap_or(rings);
+                    let fill=styled.item_fill(item)[3]>0. || styled.pattern.is_some() || styled.hatch.as_ref().is_some_and(|h|h.color[3]>0.);
+                    if fill && rings.first().is_some_and(|r|contains(r)) && !rings.iter().skip(1).any(|r|contains(r)){0.}else if stroke{let d=rings.iter().map(|r|edge(r)).fold(f64::INFINITY,f64::min);if d>stroke_tolerance{continue;}d}else{continue;}
+                },_=>continue};
+            hits.push((distance,item));
+        }
+        hits.sort_by(|(a,i),(b,j)|a.total_cmp(b).then_with(||j.order.cmp(&i.order)));
+        let mut seen=std::collections::HashSet::new();Ok(hits.into_iter().filter(|(_,i)|seen.insert(Arc::as_ptr(&i.properties))).take(limit).map(|(_,i)|inspection_feature(i,columns)).collect())
+    }
+
+    /// A page of distinct source records in source order. No hidden or nested
+    /// attributes are serialized. Geometry is omitted for large shapes rather
+    /// than silently truncated; a source page is not a count or global scan API.
+    pub fn inspect_page(&self, columns:&[String],offset:usize,limit:usize)->Result<(Vec<geojson::Feature>,bool)> {
+        anyhow::ensure!(offset<=10_000 && (1..=50).contains(&limit),"invalid inspector page");
+        anyhow::ensure!(self.tree.size()<=250_000,"local attribute page exceeds source part budget");
+        let mut items=self.tree.iter().collect::<Vec<_>>();items.sort_unstable_by_key(|i|i.order);
+        let mut seen=std::collections::HashSet::new();
+        let mut page=items.into_iter().filter(|i|seen.insert(Arc::as_ptr(&i.properties))).skip(offset).take(limit+1).map(|i|inspection_feature(i,columns)).collect::<Vec<_>>();
+        let more=page.len()>limit;page.truncate(limit);Ok((page,more))
     }
 
     /// The terrain generator records ELEV, index and interval_m on every

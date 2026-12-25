@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as work:
     catalog={'sources':[{'id':'fixture','title':'fixture','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':[{'id':'features','schema':'map_tile_test','table':'zoom_features','geometry_column':'geom'}]}],'trees':[{'source_id':'fixture','table_id':'features','nodes':[{'kind':'layer','layer_id':i} for i in ('zoom','category','unfiltered')]}]}
     (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers,'catalog':catalog}))
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
-    base=f'http://127.0.0.1:{port}';env={**os.environ,'MAP_CONFIG':str(root/'config.json'),'MAP_RENDERER':'cpu','MAP_BIND':f'127.0.0.1:{port}','MAP_PROJECTS_DIR':str(root/'projects'),'MAP_POSTGIS_QUERY_CACHE_TTL_SECS':'30'}
+    base=f'http://127.0.0.1:{port}';env={**os.environ,'MAP_CONFIG':str(root/'config.json'),'MAP_RENDERER':'cpu','MAP_BIND':f'127.0.0.1:{port}','MAP_PROJECTS_DIR':str(root/'projects'),'MAP_POSTGIS_QUERY_CACHE_TTL_SECS':'30','MAP_FEATURE_INFO_COLUMNS':'id,category'}
     with (root/'renderer.log').open('w+') as log:
         proc=subprocess.Popen([str(binary)],cwd=root,env=env,stdout=log,stderr=log)
         try:
@@ -54,6 +54,15 @@ with tempfile.TemporaryDirectory() as work:
             bbox=f'{-O+9*step},{O-6*step},{-O+11*step},{O-5*step}'
             q=dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX=bbox,WIDTH=512,HEIGHT=256,STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',renderer='cpu')
             same(png('/wms?'+urlencode({**q,'LAYERS':'zoom'})),png('/wms?'+urlencode({**q,'LAYERS':'oracle'})))
+            # The inspector must use the exact same nested feature visibility
+            # pushdown before its bounded candidate query, not expose the
+            # 20,001 hidden objects or fail on their raw feature cap.
+            px=step/256;mx=37*O/180;my=O*math.log(math.tan(math.pi/4+math.radians(50)/2))/math.pi
+            click_bbox=','.join(map(str,[mx-64.5*px,my-64.5*px,mx+64.5*px,my+64.5*px]))
+            info={**q,'REQUEST':'GetFeatureInfo','BBOX':click_bbox,'WIDTH':129,'HEIGHT':129,'LAYERS':'zoom','QUERY_LAYERS':'zoom','X':64,'Y':64,'INFO_FORMAT':'application/geo+json','FEATURE_COUNT':20,'INFO_TOLERANCE':0}
+            picked=json.loads(get('/wms?'+urlencode(info)))
+            assert picked['source_zoom']==4 and [f['properties']['id'] for f in picked['features']]==['visible-west'],picked
+            print('PASS: inspector z4 nested feature filter hides 20,001 objects before candidate limit')
             x=int((55+180)/360*128);y=int((1-math.asinh(math.tan(math.radians(50)))/math.pi)/2*128)
             same(png(f'/tiles/zoom/7/{x}/{y}.png'),png(f'/tiles/unfiltered/7/{x}/{y}.png'))
             print('PASS: actual z4 adjacent XYZ, composite, WMS equal to local geometry oracle; different field cache isolation; raw cap retained; z7 detail unchanged')

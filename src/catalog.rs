@@ -910,6 +910,38 @@ pub async fn agent_sample(
     task.abort();
     result?
 }
+/// Operator-facing paginated data view of an active catalog leaf. No raw
+/// SQL, free-form relation, arbitrary columns or total row counts. Physical
+/// row position is stable for an unchanged table, not a transactional cursor.
+pub async fn inspect_page(catalog:&Catalog,binding:&LeafBinding,allowed:&[String],offset:u32,limit:u32)->Result<(Vec<geojson::Feature>,bool)> {
+    ensure!(offset<=10_000 && (1..=50).contains(&limit) && allowed.len()<=16,"invalid attribute page");
+    let _permit=catalog.permits.try_acquire().context("PostGIS catalog busy")?;
+    let dsn=catalog.leaf_dsn(binding)?;
+    let (mut client,connection)=timeout(METADATA_TIMEOUT,tokio_postgres::connect(&dsn,NoTls)).await.map_err(|_|anyhow!("attribute connection timed out"))?.map_err(|_|anyhow!("attribute connection failed"))?;
+    let task=tokio::spawn(async move{let _=connection.await;});
+    let result=timeout(METADATA_TIMEOUT,async {
+        let tx=client.build_transaction().read_only(true).start().await.map_err(|_|anyhow!("attribute transaction failed"))?;
+        tx.batch_execute("SET LOCAL statement_timeout = '4s'; SET LOCAL lock_timeout = '1s'; SET LOCAL search_path = pg_catalog, public; SET LOCAL idle_in_transaction_session_timeout = '6s';").await.map_err(|_|anyhow!("attribute transaction setup failed"))?;
+        let table=inspect_table(&tx,&binding.table).await?;
+        let mut projection=vec![];
+        for c in allowed {identifier(c)?;if let Some(meta)=table.columns.iter().find(|m|m.name==*c && !matches!(m.kind,ColumnKind::Geometry|ColumnKind::Unsupported)){
+            let _=meta;let val=format!(r#"to_jsonb(left(t."{c}"::text,256))"#);
+            projection.push(format!("'{c}',{val}"));
+        }}
+        let props=format!("jsonb_build_object({})",projection.join(","));
+        let compiled=binding.filter.as_ref().map(|f|compile_filter(f,&table,1)).transpose()?;
+        let predicate=compiled.as_ref().map_or(String::new(),|c|format!(" AND ({})",c.predicate));
+        let mut params:Vec<&(dyn ToSql+Sync)>=compiled.as_ref().map(|c|c.parameters.iter().map(BoundValue::as_sql).collect()).unwrap_or_default();
+        let count=i64::from(limit)+1;let skip=i64::from(offset);params.push(&count);let count_at=params.len();params.push(&skip);let skip_at=params.len();
+        let g=&table.geometry_column;
+        // Geometry is optional and bounded, independent of attribute values.
+        let sql=format!(r#"SELECT jsonb_build_object('type','Feature','properties',{props},'geometry',CASE WHEN ST_NPoints(t."{g}")<=1024 THEN ST_AsGeoJSON(ST_Transform(t."{g}",4326),9,0)::jsonb ELSE NULL END)::text FROM "{}"."{}" AS t WHERE t."{g}" IS NOT NULL AND NOT ST_IsEmpty(t."{g}"){predicate} ORDER BY t.tableoid,t.ctid LIMIT ${count_at}::bigint OFFSET ${skip_at}::bigint"#,table.schema,table.table);
+        let rows=tx.query(&sql,&params).await.map_err(|_|anyhow!("attribute page query failed or timed out"))?;
+        let mut page=Vec::new();let mut bytes=0usize;for row in rows{let raw:String=row.try_get(0).map_err(|_|anyhow!("invalid attribute row"))?;bytes+=raw.len();ensure!(bytes<=2*1024*1024,"attribute page exceeds byte budget; reduce page size");page.push(serde_json::from_str::<geojson::Feature>(&raw).map_err(|_|anyhow!("invalid geometry in attribute row"))?);}
+        let more=page.len()>limit as usize;page.truncate(limit as usize);tx.commit().await.map_err(|_|anyhow!("attribute transaction completion failed"))?;Ok::<_,anyhow::Error>((page,more))
+    }).await;
+    drop(client);task.abort();result.map_err(|_|anyhow!("attribute page timed out"))?
+}
 fn preview_bound_filter(
     binding: &LeafBinding,
     extra: Option<FilterExpr>,
