@@ -22,7 +22,7 @@ dem=gdal.GetDriverByName("GTiff").Create(str(DATA/"test-dem.tif"),n,n,1,gdal.GDT
 dem.SetGeoTransform(gt);dem.SetProjection(srs.ExportToWkt());dem.GetRasterBand(1).SetNoDataValue(-9999);dem.GetRasterBand(1).WriteArray(a);dem.FlushCache();dem=None
 rgb=gdal.GetDriverByName("GTiff").Create(str(DATA/"test-relief.tif"),n,n,3,gdal.GDT_Byte,options=["COMPRESS=DEFLATE"])
 rgb.SetGeoTransform(gt);rgb.SetProjection(srs.ExportToWkt())
-for band,values in enumerate((a*.2+118,a*.15+126,a*.08+100),1):
+for band,values in enumerate((a*.2+178,a*.15+126,a*.08+100),1):
  rgb.GetRasterBand(band).WriteArray(values.astype(np.uint8));rgb.GetRasterBand(band).SetColorInterpretation(gdal.GCI_RedBand+band-1)
 rgb.FlushCache();rgb=None
 features=[]
