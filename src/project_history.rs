@@ -64,7 +64,8 @@ impl Journal {
         ensure!(self.version==1&&self.entries.len()<=LIMIT,"invalid revision journal");
         let mut last=0;
         for r in self.entries.iter().chain(self.pending.iter()) {
-            ensure!(r.sequence>last&&r.sequence<self.next&&r.digest==digest(&r.draft)?,"invalid revision journal");
+            ensure!(r.sequence>last&&r.sequence<self.next,"invalid revision sequence");
+            ensure!(r.digest==digest(&r.draft)?,"invalid revision digest");
             ensure!(matches!(r.reason.as_str(),"initial"|"save"|"rollback"|"recovered"),"invalid revision journal");
             ensure!(r.restored_from.as_deref().is_none_or(valid_revision),"invalid revision journal");
             last=r.sequence;
@@ -193,6 +194,21 @@ mod tests{
         assert!(after.require(Some(&initial)).unwrap_err().downcast_ref::<RevisionConflict>().is_some());
         assert_eq!(after.draft(&initial)?.unwrap().title,"original");
         assert_eq!(after.diff(&initial)?.unwrap()["metadata"],json!(["title"]));
+        Ok(())
+    }
+    #[test]
+    fn canonical_json_digest_survives_numeric_roundtrip()->Result<()>{
+        // Preset styles contain f32 colors, sizes and opacity; ProjectDraft
+        // views include f64 coordinates. The JSON float_roundtrip feature
+        // preserves their exact representation when journaling and reopening.
+        let mut values=Vec::new();
+        for n in 1..8192 {
+            let f=n as f32/8191.0;
+            values.push(json!([f, f64::from(f), n as f64/97.0]));
+        }
+        let original=json!({"colors":values,"view":[55.756278445332199,37.617515441234567]});
+        let read:Value=serde_json::from_slice(&serde_json::to_vec(&original)?)?;
+        assert_eq!(digest(&original)?,digest(&read)?);
         Ok(())
     }
     #[test]
