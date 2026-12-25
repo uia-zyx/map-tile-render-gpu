@@ -554,6 +554,10 @@ impl TextLayout {
         }))
     }
     fn masks(&self, s: &LabelStyle) -> Result<(Vec<u8>, Vec<u8>)> {
+        let kernel = HaloKernel::for_style(s);
+        self.masks_with_kernel(s, kernel.as_ref())
+    }
+    fn masks_with_kernel(&self, s: &LabelStyle, kernel: Option<&HaloKernel>) -> Result<(Vec<u8>, Vec<u8>)> {
         let font = font(s.face())?;
         let w = self.width as usize;
         let h = self.height as usize;
@@ -568,32 +572,79 @@ impl TextLayout {
                 }
             }
         }
-        let mut halo = vec![0u8; w * h];
-        if s.halo_width > 0. && s.halo[3] > 0. {
-            let radius = s.halo_width.ceil() as i32;
-            // Small, antialiased morphological dilation around actual glyphs.
-            for y in 0..h as i32 {
-                for x in 0..w as i32 {
-                    let mut a = 0f32;
-                    for dy in -radius..=radius {
-                        for dx in -radius..=radius {
-                            let xx = x + dx;
-                            let yy = y + dy;
-                            if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
-                                continue;
-                            }
-                            let k =
-                                (s.halo_width + 0.5 - (dx as f32).hypot(dy as f32)).clamp(0., 1.);
-                            a = a.max(text[yy as usize * w + xx as usize] as f32 * k);
-                        }
-                    }
-                    halo[y as usize * w + x as usize] = a.round() as u8;
-                }
-            }
-        }
+        let halo = kernel.map_or_else(|| vec![0; text.len()], |k| k.dilate(&text, w, h));
         Ok((text, halo))
     }
 }
+// Exactly the existing antialiased morphological maximum, but sparse and
+// with the small finite radial kernel prepared once for a label paint pass.
+// Round is monotone on these finite nonnegative values, so
+// round(max(a * k)) == max(round(a * k)). Zero sources and weights cannot
+// contribute. No change to glyph rasterization, placement or compositing.
+struct HaloTap {
+    dx: i32,
+    dy: i32,
+    alpha: [u8; 256],
+}
+struct HaloKernel {
+    radius: i32,
+    taps: Vec<HaloTap>,
+}
+impl HaloKernel {
+    fn for_style(s: &LabelStyle) -> Option<Self> {
+        (s.halo_width > 0. && s.halo[3] > 0.).then(|| Self::new(s.halo_width))
+    }
+    fn new(width: f32) -> Self {
+        debug_assert!(width.is_finite() && (0. ..=3.).contains(&width));
+        let radius = width.ceil() as i32;
+        let mut taps = Vec::new();
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                let k = (width + 0.5 - (dx as f32).hypot(dy as f32)).clamp(0., 1.);
+                if k > 0. {
+                    taps.push(HaloTap {
+                        dx,
+                        dy,
+                        alpha: std::array::from_fn(|a| (a as f32 * k).round() as u8),
+                    });
+                }
+            }
+        }
+        Self { radius, taps }
+    }
+    fn dilate(&self, text: &[u8], w: usize, h: usize) -> Vec<u8> {
+        debug_assert_eq!(text.len(), w * h);
+        let mut halo = vec![0u8; text.len()];
+        // The layout has a margin of ceil(halo_width)+2 px. Real glyph
+        // coverage is ordinarily interior; clipped synthetic masks still
+        // use the explicit boundary path below.
+        for (y, row) in text.chunks_exact(w).enumerate() {
+            for (x, alpha) in row.iter().copied().enumerate() {
+                if alpha == 0 { continue; }
+                let x = x as i32;
+                let y = y as i32;
+                if x >= self.radius && y >= self.radius
+                    && x + self.radius < w as i32 && y + self.radius < h as i32 {
+                    for tap in &self.taps {
+                        let j = (y + tap.dy) as usize * w + (x + tap.dx) as usize;
+                        halo[j] = halo[j].max(tap.alpha[alpha as usize]);
+                    }
+                } else {
+                    for tap in &self.taps {
+                        let xx = x + tap.dx;
+                        let yy = y + tap.dy;
+                        if xx >= 0 && yy >= 0 && xx < w as i32 && yy < h as i32 {
+                            let j = yy as usize * w + xx as usize;
+                            halo[j] = halo[j].max(tap.alpha[alpha as usize]);
+                        }
+                    }
+                }
+            }
+        }
+        halo
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Candidate {
     pub anchor: [f64; 2],
@@ -715,6 +766,8 @@ pub(crate) fn paint_candidates_with_buffer(
     // Only need glyph masks for winning, visible labels. Reuse repeated
     // names within this tile, no permanent unbounded string/bitmap cache.
     let mut masks = BTreeMap::<String, (Vec<u8>, Vec<u8>)>::new();
+    // Same exact style for all visible labels in this pass; reuse its kernel.
+    let halo_kernel = HaloKernel::for_style(s);
     use rstar::Envelope;
     for entry in tree.locate_in_envelope_intersecting(&view) {
         let c = &candidates[entry.index];
@@ -740,7 +793,7 @@ pub(crate) fn paint_candidates_with_buffer(
             continue;
         }
         if !masks.contains_key(&c.text) {
-            masks.insert(c.text.clone(), c.layout.masks(s)?);
+            masks.insert(c.text.clone(), c.layout.masks_with_kernel(s, halo_kernel.as_ref())?);
         }
         let (text, halo) = &masks[&c.text];
         paint(c, s, origin, width, height, rgba, text, halo);
@@ -819,6 +872,112 @@ fn blend(dst: &mut [u8], color: [f32; 4], coverage: f32) {
 
 #[cfg(test)]
 mod tests {
+    // Exact former destination-driven implementation. Kept only in tests,
+    // never selected by production and independent from the new kernel.
+    fn legacy_halo(text: &[u8], w: usize, h: usize, width: f32) -> Vec<u8> {
+        let mut halo = vec![0u8; w * h];
+        let radius = width.ceil() as i32;
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let mut a = 0f32;
+                for dy in -radius..=radius {
+                    for dx in -radius..=radius {
+                        let xx = x + dx;
+                        let yy = y + dy;
+                        if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
+                            continue;
+                        }
+                        let k = (width + 0.5 - (dx as f32).hypot(dy as f32)).clamp(0., 1.);
+                        a = a.max(text[yy as usize * w + xx as usize] as f32 * k);
+                    }
+                }
+                halo[y as usize * w + x as usize] = a.round() as u8;
+            }
+        }
+        halo
+    }
+    #[test]
+    fn sparse_halo_matches_exact_reference_for_fractional_widths_and_clipped_masks() {
+        let mut rng = 0x879a31cdu32;
+        // Arbitrary coverage (including saturated dense masks), single-pixel
+        // images, clipped edges, and maximum allowed layout dimensions.
+        for (w, h) in [(1usize, 1usize), (2, 7), (17, 9), (384, 64)] {
+            for sparse in [false, true] {
+                let mut text = vec![0u8; w * h];
+                for a in &mut text {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    *a = if sparse && rng % 4 != 0 { 0 } else { rng as u8 };
+                }
+                text[0] = 255;
+                text[w*h-1] = 173;
+                for width in [0.01, 0.125, 0.5, 0.99, 1., 1.01, 1.5, 2., 2.25, 2.999, 3.] {
+                    let k = HaloKernel::new(width);
+                    assert_eq!(k.dilate(&text, w, h), legacy_halo(&text, w, h, width),
+                        "width={width}, dimensions={w}x{h}, sparse={sparse}");
+                }
+            }
+        }
+        let clear = vec![0u8; 31 * 9];
+        assert_eq!(HaloKernel::new(1.75).dilate(&clear,31,9), clear);
+    }
+    #[test]
+    fn actual_font_masks_and_halo_match_reference() {
+        for face in available_fonts().into_iter().take(6) {
+            for width in [0.25, 1., 1.75, 3.] {
+                let style = LabelStyle { font_family: face.font_family, font_weight: face.font_weight,
+                    font_slant: face.font_slant, size: 15.5, halo_width: width, halo: [1.,1.,1.,1.],
+                    ..LabelStyle::default() };
+                for text in ["Тула", "улица Металлургов", "р. Упа", "Hill 216.5"] {
+                    if let Some(layout) = TextLayout::new(text, &style).unwrap() {
+                        let (mask, halo) = layout.masks(&style).unwrap();
+                        assert_eq!(halo,legacy_halo(&mask, layout.width as usize, layout.height as usize,width));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    #[ignore = "release diagnostic: wall time is reported, not asserted"]
+    fn halo_reference_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let style = LabelStyle { size: 15., halo_width: 2., halo: [1.,1.,1.,1.], ..LabelStyle::default() };
+        let names = ["Тула", "Советская улица", "Красноармейский проспект", "улица Ленина",
+            "улица Металлургов", "Площадь Победы", "Улица Октябрьская", "Улица Болдина",
+            "Центральный парк", "река Упа", "Хлебная площадь", "Городской сквер",
+            "Улица Демидовская", "Набережная", "Садовая улица", "Петровский парк"];
+        let masks: Vec<_> = names.into_iter().filter_map(|name|TextLayout::new(name,&style).unwrap())
+            .map(|layout|{ let (text,_) = layout.masks_with_kernel(&style,None).unwrap();
+                (text,layout.width as usize,layout.height as usize) }).collect();
+        let k = HaloKernel::new(style.halo_width);
+        let old_work:usize=masks.iter().map(|(_,w,h)| {
+            (-k.radius..=k.radius).flat_map(|dy|(-k.radius..=k.radius).map(move |dx|(dx,dy)))
+                .map(|(dx,dy)|w.saturating_sub(dx.unsigned_abs() as usize)*h.saturating_sub(dy.unsigned_abs() as usize)).sum::<usize>()
+        }).sum();
+        let new_work:usize=masks.iter().map(|(v,_,_)|v.iter().filter(|a|**a>0).count()*k.taps.len()).sum();
+        for (text,w,h) in &masks {
+            assert_eq!(legacy_halo(text,*w,*h,style.halo_width),k.dilate(text,*w,*h));
+        }
+        let mut reference=Vec::new();let mut sparse=Vec::new();
+        for i in 0..9 {
+            for fast in [i%2==0,i%2!=0] {
+                let start=Instant::now();
+                for _ in 0..16 {
+                    for (text,w,h) in &masks {
+                        black_box(if fast {k.dilate(black_box(text),*w,*h)}
+                         else {legacy_halo(black_box(text),*w,*h,style.halo_width)});
+                    }
+                }
+                (if fast {&mut sparse} else {&mut reference}).push(start.elapsed().as_secs_f64()*1000.);
+            }
+        }
+        reference.sort_by(f64::total_cmp); sparse.sort_by(f64::total_cmp);
+        eprintln!("CPU_HALO_PROFILE masks={} reference_neighbor_samples={} sparse_upper_bound={} reference_p50_ms={:.3} reference_p95_ms={:.3} sparse_p50_ms={:.3} sparse_p95_ms={:.3}",
+            masks.len(),old_work,new_work,reference[4],reference[8],sparse[4],sparse[8]);
+        assert!(new_work < old_work);
+    }
+
     use super::*;
     #[test]
     fn horizontal_fractional_anchors_preserve_original_antialiased_glyph_mask() {
