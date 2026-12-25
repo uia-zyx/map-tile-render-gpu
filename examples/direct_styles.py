@@ -74,7 +74,7 @@ def classic_styles(draft, schema="public", view=None):
     layers=[]
     for layer in draft["layers"]:
         key=layer["id"]
-        if key=="paper-color":
+        if key in ("paper-color","paper-background"):
             layers.append(layer); continue
         if key not in specs:
             continue

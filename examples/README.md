@@ -174,7 +174,7 @@ python tools/classic_osm_style.py --schema public --output store/style/osm-direc
 Для внешней БД используйте отдельную роль только с SELECT на трёх указанных
 таблицах, и только доверенную частную сеть (для локального PostgreSQL на
 Docker Desktop обычно `host.docker.internal`). Генератор создаёт новый
-JSON, не исполняет SQL, не перезаписывает существующий файл. Ожидается
+JSON и небольшой статический файл бумажного фона рядом с ним, не исполняет SQL и не перезаписывает существующие файлы. Ожидается
 обычная схема **pgsql default.style** osm2pgsql с колонкой `way`,
 текстовыми тегами (highway, place, natural, building и др.) и числовой
 `way_area`. Hstore tags может присутствовать, но фильтры не требуют его.

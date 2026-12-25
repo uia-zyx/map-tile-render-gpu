@@ -26,8 +26,26 @@ def main():
         view={"lon":lon,"lat":lat,"zoom":zoom}
     try:
         config=classic_styles(json.loads((ROOT/"examples/config.json").read_text()),args.schema,view)
-        # Exclusive create: do not overwrite the user's current style.
-        with args.output.open("x",encoding="utf-8") as f:json.dump(config,f,ensure_ascii=False,indent=2);f.write("\n")
+        background=args.output.with_name(args.output.stem+"-background.geojson")
+        for layer in config["layers"]:
+            if layer["id"] in ("paper-color","paper-background"):
+                layer["path"]=background.name
+        # The static paper mask is an original bundled asset, not a fourth
+        # database table. Keep it alongside the generated config. Never
+        # overwrite either an existing style or an existing asset.
+        if args.output.exists() or args.output.is_symlink() or background.exists() or background.is_symlink():
+            raise FileExistsError("Output style or paper asset already exists")
+        created=[]
+        try:
+            with background.open("xb") as f:
+                created.append(background)
+                f.write((ROOT/"examples/paper-background.geojson").read_bytes())
+            with args.output.open("x",encoding="utf-8") as f:
+                created.append(args.output)
+                json.dump(config,f,ensure_ascii=False,indent=2);f.write("\n")
+        except Exception:
+            for path in reversed(created):path.unlink()
+            raise
     except (ValueError,OSError) as exc:parser.error(str(exc))
-    print("Created style:",args.output)
+    print("Created style:",args.output,"and paper asset:",background)
 if __name__=="__main__":main()

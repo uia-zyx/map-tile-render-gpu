@@ -337,7 +337,13 @@ def main():
                     raise RuntimeError("osm2pgsql did not retire temporary flat-node file as expected")
                 phase("osm2pgsql")
                 cur.execute("SELECT set_config('statement_timeout',%s,true)",(str(max(1,int(remaining(deadline)*1000))),))
-                print("Direct mode: no geometry copies or global derivation SQL",flush=True)
+                # osm2pgsql keeps its small properties table even with
+                # --slim --drop. This is a new, unique managed staging
+                # schema, never an externally supplied/classic database.
+                # Full snapshots never use replication or the properties
+                # table; retain source/version provenance in manifest.json.
+                cur.execute(sql.SQL("DROP TABLE IF EXISTS {}.osm2pgsql_properties RESTRICT").format(sql.Identifier(schemas(g)[1])))
+                print("Direct mode: no geometry copies or global derivation SQL; temporary import metadata retired",flush=True)
                 phase("render_preparation")
                 remaining(deadline)
                 ensure_reader(cur,password)
@@ -346,8 +352,12 @@ def main():
                 probes=[sql.SQL("EXISTS (SELECT 1 FROM {}.{} LIMIT 1)").format(sql.Identifier(schemas(g)[3]),sql.Identifier(t)) for t in tables]
                 cur.execute(sql.SQL("SELECT {}").format(sql.SQL(" OR ").join(probes)))
                 if not cur.fetchone()[0]:raise RuntimeError("No renderable geometry after import")
+                managed_inventory=inventory(cur,g)
+                expected={(schemas(g)[3],name) for name in tables}
+                physical={(schema,name) for schema,name,kind in managed_inventory["relations"] if kind=="r"}
+                if physical!=expected:raise RuntimeError("Unexpected physical tables in direct staging generation")
                 phase("reader_and_validation")
-                state={"render_mode":"direct","stage_seconds":timings,"generation":g,"inputs":inputs,"snapshot":snapshot,"bbox":bbox,"selected_input_union_bbox":source_union,"resources":{"pbf_limit_bytes":max_pbf,"node_store":node_store,"flat_nodes_estimate_bytes":flat_estimate,"pg_required_estimate_bytes":pg_required,"pg_measured_free_bytes":pg_available,"job_timeout_secs":job_seconds},"bbox_basis":"explicit REGION_BBOX" if override is not None else "union of input selected extents","settings":settings,"terrain":terrain,"merge":merge_stats,"inventory":inventory(cur,g)}
+                state={"render_mode":"direct","stage_seconds":timings,"generation":g,"inputs":inputs,"snapshot":snapshot,"bbox":bbox,"selected_input_union_bbox":source_union,"resources":{"pbf_limit_bytes":max_pbf,"node_store":node_store,"flat_nodes_estimate_bytes":flat_estimate,"pg_required_estimate_bytes":pg_required,"pg_measured_free_bytes":pg_available,"job_timeout_secs":job_seconds},"bbox_basis":"explicit REGION_BBOX" if override is not None else "union of input selected extents","settings":settings,"terrain":terrain,"merge":merge_stats,"inventory":managed_inventory}
                 write_json(folder/"manifest.json",state);flex.unlink()
                 cur.execute("INSERT INTO region_control.active VALUES (true,%s,%s) ON CONFLICT(singleton) DO UPDATE SET magic=EXCLUDED.magic,manifest=EXCLUDED.manifest",(MAGIC,Json(state)))
                 cur.execute("DELETE FROM region_control.staged WHERE generation=%s",(g,))

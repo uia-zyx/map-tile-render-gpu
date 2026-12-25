@@ -26,6 +26,24 @@ class DirectStyleTest(unittest.TestCase):
             self.assertIn("overview-major-roads",expected)
         self.assertNotIn("mid-buildings",{l["id"] for l in self.base["layers"]})
 
+    def test_classic_cli_copies_paper_asset_without_overwriting(self):
+        import subprocess,sys,tempfile
+        root=Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/"custom.json"
+            command=[sys.executable,str(root/"tools/classic_osm_style.py"),"--output",str(path)]
+            subprocess.run(command,check=True)
+            data=json.loads(path.read_text())
+            paper=[layer for layer in data["layers"] if layer["id"] in ("paper-color","paper-background")]
+            self.assertEqual(len(paper),2)
+            self.assertEqual(paper[0]["path"],paper[1]["path"])
+            asset=path.parent/paper[0]["path"]
+            self.assertEqual(asset.read_bytes(),(root/"examples/paper-background.geojson").read_bytes())
+            original=path.read_bytes()
+            self.assertNotEqual(subprocess.run(command,capture_output=True).returncode,0)
+            self.assertEqual(path.read_bytes(),original)
+            self.assertTrue(asset.exists())
+
     def test_classic_schema_only_safe_identifiers(self):
         for value in ("x;DROP TABLE a","pg_catalog","pg_test","information_schema","a.b"):
             with self.assertRaises(ValueError):classic_styles(self.base,value)

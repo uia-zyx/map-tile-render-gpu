@@ -117,7 +117,7 @@ jobs:
           if docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c 'SELECT 1 FROM classic_fixture.planet_osm_roads LIMIT 1'; then exit 1; fi
           python3 ../tools/classic_osm_style.py --schema classic_fixture --output "$dir/classic.json" --view 37.62 54.19 12
           docker run -d --name "$classic" --network "${COMPOSE_PROJECT_NAME}_default" -p 127.0.0.1:18085:8080 \
-            -v "$dir/classic.json:/app/classic.json:ro" -e MAP_CONFIG=/app/classic.json -e MAP_RENDERER=cpu \
+            -v "$dir:/app/classic:ro" -e MAP_CONFIG=/app/classic/classic.json -e MAP_RENDERER=cpu \
             -e "MAP_DB_DSN=host=db port=5432 dbname=regional user=region_reader password=$MAP_READER_PASSWORD sslmode=disable" \
             map-tile-render-gpu:local
           for i in {1..120}; do curl -fsS localhost:18085/healthz >/dev/null && break; sleep 2; done
