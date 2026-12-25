@@ -286,7 +286,9 @@ try{
  await nav('Sheets & export');await until('!!document.querySelector(".workspace-export .sheet-panel")','English export workspace');
  assert.ok(await evaluate(noOverflow+' && document.querySelector(".workspace-export").textContent.includes("Sheets")'));
  await screenshot('workspace-export-english');
- await viewport(390,844);await click('button[aria-label="Inspector"]');
+ await viewport(390,844);
+ // Export navigation already opens the inspector, so avoid toggling it closed.
+ if(!await evaluate('!!document.querySelector(".workspace-export .right-dock.drawer-open")'))await click('button[aria-label="Inspector"]');
  await until('!!document.querySelector(".workspace-export .right-dock.drawer-open")','English mobile export drawer');
  assert.ok(await evaluate(noOverflow+' && document.querySelector(".right-dock").scrollWidth<=document.querySelector(".right-dock").clientWidth+1'));
  await screenshot('workspace-export-english-mobile');
