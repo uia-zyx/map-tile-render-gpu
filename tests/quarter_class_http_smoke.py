@@ -44,7 +44,8 @@ features.extend((rect(250.1,150.1,4,4,classes[2][1]),rect(256.1,150.1,4,4,classe
 quarters=[rect(120+i*25,40,18,18,tags,'landuse','residential') for i,(_,tags) in enumerate(classes)]
 quarters.append(rect(120,80,18,18,{},'landuse','farmland'))
 quarters.append(rect(248,40,26,18,classes[0][1],'landuse','residential'))
-rural=[rect(20,120,28,20,{'place':'village'},'place','village')]
+rural=[rect(20,120,28,20,{'place':'village'},'place','village'),rect(124,46,8,7,{'place':'village'},'place','village')]
+features.append(rect(30.1,126.1,4,4,{'place':'village'}))
 road=[{'type':'Feature','properties':{'kind':'road','category':'primary','tags':{'highway':'primary'}},'geometry':{'type':'LineString','coordinates':[point(110,49.5),point(285,49.5)]}}]
 def layer(id,path,s,min_zoom,max_zoom):
     return {'id':id,'kind':'geojson','title':id,'path':path,'style':s,'min_zoom':min_zoom,'max_zoom':max_zoom}
@@ -111,19 +112,19 @@ with tempfile.TemporaryDirectory() as d:
         masked=png(base,'road',z,x,y);masked_right=png(base,'road',z,x+1,y)
         unmasked_style=json.loads(json.dumps(road_style));unmasked_style.pop('spatial_mask')
         plain=png(base,'road',z,x,y,unmasked_style);plain_right=png(base,'road',z,x+1,y,unmasked_style)
-        for img,raw,p in ((masked,plain,(129,49)),(masked,plain,(154,49)),(masked,plain,(255,49)),(masked_right,plain_right,(0,49))):
+        for img,raw,p in ((masked,plain,(135,49)),(masked,plain,(154,49)),(masked,plain,(255,49)),(masked_right,plain_right,(0,49))):
             assert min(img.getpixel(p)[:3])>=245 and img.getpixel(p)[3]>=240,(img.getpixel(p),p)
             assert img.getpixel(p)!=raw.getpixel(p),p
-        for img,raw,p in ((masked,plain,(115,49)),(masked,plain,(179,49)),(masked,plain,(204,49)),(masked_right,plain_right,(24,49))):
+        for img,raw,p in ((masked,plain,(115,49)),(masked,plain,(129,49)),(masked,plain,(179,49)),(masked,plain,(204,49)),(masked_right,plain_right,(24,49))):
             assert img.getpixel(p)==raw.getpixel(p),p
         rural_png=png(base,'rural-settlement',z,x,y)
         same_color(rural_png.getpixel((34,130)),rural_style['fill'])
         assert rural_png.getpixel((60,130))[3]==0
         # An actual combined tile retains black footprints alongside separately colored quarter polygons.
-        query=urllib.parse.urlencode(dict(layers='landuse,buildings',renderer='cpu',buffer=4,priorities='0,1'))
+        query=urllib.parse.urlencode(dict(layers='landuse,rural-settlement,buildings',renderer='cpu',buffer=4,priorities='0,1,2'))
         with urllib.request.urlopen(f'{base}/composite/{z}/{x}/{y}.png?'+query,timeout=90) as r:
             combined=Image.open(io.BytesIO(r.read())).convert('RGBA')
-        for point,reference in (((25,22),image),((129,49),area)):
+        for point,reference in (((25,22),image),((135,49),area),((129,49),rural_png),((32,128),image),((40,130),rural_png)):
             assert max(abs(a-b) for a,b in zip(combined.getpixel(point),reference.getpixel(point)))<=1
         if out:=os.getenv('MAP_QUARTER_EVIDENCE'):
             p=pathlib.Path(out);p.mkdir(parents=True,exist_ok=True)

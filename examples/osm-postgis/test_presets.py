@@ -117,6 +117,9 @@ class Presets(unittest.TestCase):
         self.assertEqual(ru['landuse']['style']['stroke'][3],0)
         rural=ru['rural-settlement']
         self.assertEqual(rural['style']['fill'],palette['rural'])
+        ordered=[n['id'] for n in flattened(load('russian-topo')['nodes'])]
+        self.assertLess(ordered.index('landuse'),ordered.index('rural-settlement'))
+        self.assertLess(ordered.index('rural-settlement'),ordered.index('buildings'))
         self.assertEqual(rural['style']['feature_zoom']['field'],'tags.place')
         self.assertEqual(rural['style']['feature_zoom']['categories'],{'village':[10,22],'hamlet':[10,22]})
         for layer in ru.values():
@@ -155,7 +158,12 @@ class Presets(unittest.TestCase):
             self.assertEqual(mask['inside_stroke'],[1,1,1,1])
             self.assertEqual(mask['sources'][0]['layer_id'],'landuse')
             self.assertEqual(mask['sources'][0]['filter'],{'field':'tags.map:quarter_class','op':'in','values':['noncombustible','urban_type']})
-            self.assertEqual(len(mask['sources']),1)
+            self.assertEqual(len(mask['sources']),2)
+            self.assertEqual(mask['sources'][1]['layer_id'],'rural-settlement')
+            self.assertEqual(mask['sources'][1]['operation'],'exclude')
+            self.assertEqual(mask['sources'][1]['filter'],{'field':'tags.place','op':'in','values':['village','hamlet']})
+            self.assertEqual((mask['sources'][1]['min_zoom'],mask['sources'][1]['max_zoom']),(10,22))
+            self.assertEqual(mask['sources'][1]['buffer_m'],0)
             self.assertEqual((mask['sources'][0]['min_zoom'],mask['sources'][0]['max_zoom']),(10,22))
             self.assertEqual(mask['sources'][0]['buffer_m'],0)
         self.assertEqual(masks[0],masks[1]);self.assertEqual(masks[1],masks[2])

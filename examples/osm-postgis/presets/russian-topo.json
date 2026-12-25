@@ -28,13 +28,13 @@
     },
     {
       "kind": "configured",
-      "id": "rural-settlement",
-      "layer_id": "rural-settlement"
+      "id": "landuse",
+      "layer_id": "landuse"
     },
     {
       "kind": "configured",
-      "id": "landuse",
-      "layer_id": "landuse"
+      "id": "rural-settlement",
+      "layer_id": "rural-settlement"
     },
     {
       "kind": "configured",
@@ -315,56 +315,6 @@
       "children": [
         {
           "kind": "layer",
-          "id": "rural-settlement",
-          "title": "Территория сёл и деревень",
-          "source_id": "rural-settlement",
-          "style": {
-            "fill": [
-              0.7686274509803922,
-              0.8392156862745098,
-              0.6235294117647059,
-              1
-            ],
-            "stroke": [
-              0,
-              0,
-              0,
-              0
-            ],
-            "width": 0,
-            "point": [
-              0,
-              0,
-              0,
-              0
-            ],
-            "radius": 0,
-            "generalize": true,
-            "feature_zoom": {
-              "field": "tags.place",
-              "default_range": [
-                0,
-                0
-              ],
-              "categories": {
-                "village": [
-                  10,
-                  22
-                ],
-                "hamlet": [
-                  10,
-                  22
-                ]
-              }
-            }
-          },
-          "visible": true,
-          "opacity": 1,
-          "min_zoom": 10,
-          "max_zoom": 22
-        },
-        {
-          "kind": "layer",
           "id": "landuse",
           "title": "Землепользование · OSM",
           "source_id": "landuse",
@@ -468,6 +418,56 @@
           "visible": true,
           "opacity": 1,
           "min_zoom": 5,
+          "max_zoom": 22
+        },
+        {
+          "kind": "layer",
+          "id": "rural-settlement",
+          "title": "Территория сёл и деревень",
+          "source_id": "rural-settlement",
+          "style": {
+            "fill": [
+              0.7686274509803922,
+              0.8392156862745098,
+              0.6235294117647059,
+              1
+            ],
+            "stroke": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "width": 0,
+            "point": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "radius": 0,
+            "generalize": true,
+            "feature_zoom": {
+              "field": "tags.place",
+              "default_range": [
+                0,
+                0
+              ],
+              "categories": {
+                "village": [
+                  10,
+                  22
+                ],
+                "hamlet": [
+                  10,
+                  22
+                ]
+              }
+            }
+          },
+          "visible": true,
+          "opacity": 1,
+          "min_zoom": 10,
           "max_zoom": 22
         },
         {
@@ -1263,6 +1263,21 @@
                   "buffer_m": 0,
                   "min_zoom": 10,
                   "max_zoom": 22
+                },
+                {
+                  "layer_id": "rural-settlement",
+                  "operation": "exclude",
+                  "filter": {
+                    "field": "tags.place",
+                    "op": "in",
+                    "values": [
+                      "village",
+                      "hamlet"
+                    ]
+                  },
+                  "buffer_m": 0,
+                  "min_zoom": 10,
+                  "max_zoom": 22
                 }
               ],
               "invert": false,
@@ -1523,6 +1538,21 @@
                   "buffer_m": 0,
                   "min_zoom": 10,
                   "max_zoom": 22
+                },
+                {
+                  "layer_id": "rural-settlement",
+                  "operation": "exclude",
+                  "filter": {
+                    "field": "tags.place",
+                    "op": "in",
+                    "values": [
+                      "village",
+                      "hamlet"
+                    ]
+                  },
+                  "buffer_m": 0,
+                  "min_zoom": 10,
+                  "max_zoom": 22
                 }
               ],
               "invert": false,
@@ -1678,6 +1708,21 @@
                     "values": [
                       "noncombustible",
                       "urban_type"
+                    ]
+                  },
+                  "buffer_m": 0,
+                  "min_zoom": 10,
+                  "max_zoom": 22
+                },
+                {
+                  "layer_id": "rural-settlement",
+                  "operation": "exclude",
+                  "filter": {
+                    "field": "tags.place",
+                    "op": "in",
+                    "values": [
+                      "village",
+                      "hamlet"
                     ]
                   },
                   "buffer_m": 0,

@@ -50,6 +50,21 @@ def same_wms(z,x,y,expected):
     query=urllib.parse.urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX=','.join(map(str,bbox)),WIDTH=256,HEIGHT=256,LAYERS=','.join(visible),STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',DECLUTTER='shared',BUFFER=4,PRIORITIES=','.join(map(str,range(len(visible)))),renderer='cpu'))
     assert png('/wms?'+query).tobytes()==expected.tobytes()
     print('Exact single server composite XYZ/WMS RGBA parity at z'+str(z),flush=True)
+def mosaic(z,lon,lat,radius=1):
+    cx,cy=tile(z,lon,lat)
+    side=2*radius+1
+    image=Image.new('RGBA',(side*256,side*256))
+    for j in range(side):
+        for i in range(side):
+            # Each source image is the final server-composited PNG, never a
+            # stack of per-layer/client images. Mosaic is evidence only.
+            image.paste(composite(z,cx-radius+i,cy-radius+j),(i*256,j*256))
+    return image
+def exact_pixels(image,color,tolerance=2):
+    return sum(1 for p in image.getdata() if all(abs(a-b)<=tolerance for a,b in zip(p,color)))
+def quarter_on_white(cls):
+    r,g,b,a=layers['landuse']['style']['feature_fill']['categories'][cls]
+    return (round((r*a+1-a)*255),round((g*a+1-a)*255),round((b*a+1-a)*255),255)
 assert len(sites)==(2 if source=='tula' else 1)
 for index,site in enumerate(sites):
     lon,lat=site['lon'],site['lat']
@@ -69,6 +84,8 @@ for index,site in enumerate(sites):
     building.save(out/f'{source}-black-buildings-{index}-z{z}.png')
     print(site['name'],z,'native map PASS')
 if source=='tula':
+    # Whole urban center evidence: every constituent tile is a server PNG.
+    mosaic(15,sites[0]['lon'],sites[0]['lat']).save(out/'tula-city-composite-mosaic-z15.png')
     # Actual explicit rural polygon and known urban quarter/road crossings.
     # No synthetic geometry is substituted when a material class is absent.
     assert any(site['class']=='rural' for site in study)
@@ -77,14 +94,32 @@ if source=='tula':
         zz=18;xx,yy=tile(zz,site['lon'],site['lat']);cls=site['class']
         full=composite(zz,xx,yy)
         same_wms(zz,xx,yy,full)
-        full.save(out/f'tula-real-{cls}-combined-z{zz}.png')
+        suffix='quarter' if site['layer']=='landuse' else 'combined'
+        full.save(out/f'tula-real-{cls}-{suffix}-z{zz}.png')
         if cls=='rural':
             im=png(f'/tiles/rural-settlement/{zz}/{xx}/{yy}.png?renderer=cpu')
             expected=tuple(round(v*255) for v in layers['rural-settlement']['style']['fill'])
-            assert any(all(abs(a-b)<=1 for a,b in zip(p,expected)) for p in im.getdata()),site
+            assert exact_pixels(im,expected)>0,site
+            green_count=exact_pixels(full,expected)
+            black_count=exact_pixels(full,(0,0,0,255))
+            assert green_count>0 and black_count>0,(site,green_count,black_count)
+            print('Actual rural composite: green pixels',green_count,'black footprint ink pixels',black_count,flush=True)
             im.save(out/'tula-real-rural-area-z18.png')
+            wide=mosaic(18,site['lon'],site['lat'])
+            assert exact_pixels(wide,expected)>0 and exact_pixels(wide,(0,0,0,255))>0
+            wide.save(out/'tula-real-rural-composite-mosaic-z18.png')
+        elif site['layer']=='landuse':
+            # Real orange class may exist without a matching road crossing.
+            # Show only actual fill and conserved black footprints.
+            target=quarter_on_white(cls)
+            wide=mosaic(18,site['lon'],site['lat'])
+            count=exact_pixels(wide,target,3)
+            assert count>0 and exact_pixels(wide,(0,0,0,255))>0,(site,count)
+            wide.save(out/f'tula-real-{cls}-quarter-composite-mosaic-z18.png')
+            print('Actual orange material-majority quarter visible in composite:',count,'pixels',flush=True)
         else:
             layer=site['layer'];style=layers[layer]['style'];assert style['spatial_mask']['sources'][0]['filter']['field']=='tags.map:quarter_class'
+            assert style['spatial_mask']['sources'][1]['layer_id']=='rural-settlement' and style['spatial_mask']['sources'][1]['operation']=='exclude'
             path=f'/tiles/{layer}/{zz}/{xx}/{yy}.png?'
             masked=png(path+'renderer=cpu')
             override=dict(style);override.pop('spatial_mask')
@@ -97,6 +132,9 @@ if source=='tula':
             masked.save(out/f'tula-real-{cls}-white-roads-z18.png')
             quarters.save(out/f'tula-real-{cls}-quarter-z18.png')
             print('Actual white road core pixels over proven colored quarter:',cls,count,flush=True)
+            wide=mosaic(17,site['lon'],site['lat'])
+            assert exact_pixels(wide,quarter_on_white(cls),3)>0 and exact_pixels(wide,(0,0,0,255))>0
+            wide.save(out/f'tula-real-{cls}-road-composite-mosaic-z17.png')
     # Individual routes identify any remaining over-budget source, then the
     # actual shared composite checks the bigger 1200px label query halo.
     lon,lat=sites[0]['lon'],sites[0]['lat']

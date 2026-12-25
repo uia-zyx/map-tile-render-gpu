@@ -46,6 +46,15 @@
             "children": [
               {
                 "kind": "layer",
+                "layer_id": "landuse",
+                "filter": {
+                  "op": "eq",
+                  "column": "kind",
+                  "value": "landuse"
+                }
+              },
+              {
+                "kind": "layer",
                 "layer_id": "rural-settlement",
                 "filter": {
                   "op": "or",
@@ -61,15 +70,6 @@
                       "value": "boundary"
                     }
                   ]
-                }
-              },
-              {
-                "kind": "layer",
-                "layer_id": "landuse",
-                "filter": {
-                  "op": "eq",
-                  "column": "kind",
-                  "value": "landuse"
                 }
               },
               {
@@ -1504,64 +1504,6 @@
       "max_zoom": 22
     },
     {
-      "id": "rural-settlement",
-      "title": "Территория сёл и деревень",
-      "kind": "postgis",
-      "min_zoom": 10,
-      "max_zoom": 22,
-      "visible": false,
-      "opacity": 1,
-      "style": {
-        "fill": [
-          0.7686274509803922,
-          0.8392156862745098,
-          0.6235294117647059,
-          1
-        ],
-        "stroke": [
-          0,
-          0,
-          0,
-          0
-        ],
-        "width": 0,
-        "point": [
-          0,
-          0,
-          0,
-          0
-        ],
-        "radius": 0,
-        "generalize": true,
-        "feature_zoom": {
-          "field": "tags.place",
-          "default_range": [
-            0,
-            0
-          ],
-          "categories": {
-            "village": [
-              10,
-              22
-            ],
-            "hamlet": [
-              10,
-              22
-            ]
-          }
-        },
-        "generalization": {
-          "max_zoom": 15,
-          "line_tolerance_px": 0,
-          "min_polygon_bbox_px2": 1,
-          "min_line_extent_px": 0,
-          "point_cell_px": 0,
-          "polygon_tolerance_px": 0,
-          "aggregate_buildings": false
-        }
-      }
-    },
-    {
       "id": "landuse",
       "title": "Землепользование · OSM",
       "kind": "postgis",
@@ -1700,6 +1642,64 @@
         }
       },
       "min_zoom": 5
+    },
+    {
+      "id": "rural-settlement",
+      "title": "Территория сёл и деревень",
+      "kind": "postgis",
+      "min_zoom": 10,
+      "max_zoom": 22,
+      "visible": false,
+      "opacity": 1,
+      "style": {
+        "fill": [
+          0.7686274509803922,
+          0.8392156862745098,
+          0.6235294117647059,
+          1
+        ],
+        "stroke": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "width": 0,
+        "point": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "radius": 0,
+        "generalize": true,
+        "feature_zoom": {
+          "field": "tags.place",
+          "default_range": [
+            0,
+            0
+          ],
+          "categories": {
+            "village": [
+              10,
+              22
+            ],
+            "hamlet": [
+              10,
+              22
+            ]
+          }
+        },
+        "generalization": {
+          "max_zoom": 15,
+          "line_tolerance_px": 0,
+          "min_polygon_bbox_px2": 1,
+          "min_line_extent_px": 0,
+          "point_cell_px": 0,
+          "polygon_tolerance_px": 0,
+          "aggregate_buildings": false
+        }
+      }
     },
     {
       "id": "green",
