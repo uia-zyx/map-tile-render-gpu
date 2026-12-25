@@ -20,9 +20,9 @@ pub(super) const ALL_SOURCE_BYTES: usize = 32 * tile_cache::MIB;
 struct QueryKey {
     identity: usize,
     bounds: [u64; 4],
-    // Exactly the bound SQL predicate, not a style hash. If metadata does not
-    // support category pushdown, this conservatively keeps distinct keys.
-    selection: Option<(bool, Vec<String>)>,
+    // Exactly the effective attribute predicate, including its field/path.
+    // Identical predicates at different zooms may safely share source bytes.
+    selection: Option<sources::ZoomSelection>,
     simplification: Option<u64>,
     mask_filter: Option<MaskFilter>,
 }
@@ -142,11 +142,7 @@ pub(super) async fn fetch(
     let key = QueryKey {
         identity: app.source_groups[idx],
         bounds: bbox.map(f64::to_bits),
-        selection: if l.catalog_leaf.is_some() {
-            zoom.and_then(|(r, z)| r.category_selection(z))
-        } else {
-            None
-        },
+        selection: sources::zoom_selection(zoom),
         simplification: l.cfg.postgis_simplify_m.map(f64::to_bits),
         // Currently applied after decoding; retain as conservative cache identity.
         mask_filter: mask_filter.cloned(),
@@ -180,7 +176,7 @@ pub(super) async fn fetch(
         )
         .await
     } else {
-        sources::postgis_geojson_data(
+        sources::postgis_geojson_zoom_data(
             dsn,
             l.cfg
                 .table
@@ -191,12 +187,13 @@ pub(super) async fn fetch(
                 .as_deref()
                 .ok_or_else(|| bad("missing vector geometry column"))?,
             bbox,
+            zoom,
         )
         .await
     };
     let data = response.map_err(|e| {
         cache.failures.fetch_add(1, Ordering::Relaxed);
-        fail(e)
+        fail(anyhow::anyhow!("PostGIS layer {}: {}", l.cfg.id, e))
     })?;
     cache.completed.fetch_add(1, Ordering::Relaxed);
     if lock.is_some() {
@@ -216,7 +213,7 @@ mod tests {
         let base = QueryKey {
             identity: 0,
             bounds: [1, 2, 3, 4],
-            selection: Some((true, vec!["forest".into()])),
+            selection: Some(sources::ZoomSelection {field:"category".into(), default:true, exceptions:vec!["forest".into()]}),
             simplification: None,
             mask_filter: None,
         };
@@ -234,7 +231,11 @@ mod tests {
                 ..base.clone()
             },
             QueryKey {
-                selection: Some((false, vec!["forest".into()])),
+                selection: Some(sources::ZoomSelection {field:"category".into(), default:false, exceptions:vec!["forest".into()]}),
+                ..base.clone()
+            },
+            QueryKey {
+                selection: Some(sources::ZoomSelection {field:"tags.category".into(), default:true, exceptions:vec!["forest".into()]}),
                 ..base.clone()
             },
             QueryKey {

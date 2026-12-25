@@ -18,6 +18,20 @@ for table,physical in (('areas','planet_osm_polygon'),('lines','planet_osm_line'
 assert 'mid-buildings' not in layers
 def png(raw):
     im=Image.open(io.BytesIO(raw)).convert('RGBA');assert im.size==(256,256);return im
+# The actual Tula extract's generated direct-table settings must also serve
+# overview zooms from the existing active generation, including adjacent tiles.
+for low_z in (4,7):
+    n_low=2**low_z
+    tx=int((37.62+180)/360*n_low);ty=int((1-math.asinh(math.tan(math.radians(54.19)))/math.pi)/2*n_low)
+    ids=[id for id,v in layers.items() if v['visible'] and v['min_zoom']<=low_z<=v['max_zoom']]
+    low_q=urllib.parse.urlencode(dict(layers=','.join(ids),renderer='cpu',priorities=','.join(map(str,range(len(ids)))),buffer=4))
+    span_low=2*20037508.342789244/n_low
+    for low_x in (tx,tx+1):
+        actual=png(get(f'/composite/{low_z}/{low_x}/{ty}.png?'+low_q))
+        low_bbox=[-20037508.342789244+low_x*span_low,20037508.342789244-(ty+1)*span_low,-20037508.342789244+(low_x+1)*span_low,20037508.342789244-ty*span_low]
+        low_wms=urllib.parse.urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX=','.join(map(str,low_bbox)),WIDTH=256,HEIGHT=256,LAYERS=','.join(ids),STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',DECLUTTER='shared',BUFFER=4,PRIORITIES=','.join(map(str,range(len(ids)))),renderer='cpu'))
+        assert actual.tobytes()==png(get('/wms?'+low_wms)).tobytes(),(low_z,low_x)
+print('Actual small Tula extract adjacent z4/z7 composite and WMS exact parity; generation unchanged')
 z=15;n=2**z
 x=int((37.62+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(54.19)))/math.pi)/2*n)
 visible=[id for id,v in layers.items() if v['visible'] and v['min_zoom']<=z<=v['max_zoom']]
