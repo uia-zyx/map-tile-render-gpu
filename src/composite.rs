@@ -309,18 +309,8 @@ impl Drop for SourceTask {
     }
 }
 
-/// Caller owns one of the bounded WMS admission slots (direct XYZ or one WMS
-/// request). Per-layer base work still goes through the normal render permits.
-pub(super) async fn shared_tile(
-    s: &Shared,
-    tile: Tile,
-    ids: &[String],
-    opt: &SharedOptions,
-    gpu: bool,
-) -> ApiResult<image::RgbaImage> {
-    shared_tile_at_scale(s, tile, ids, opt, gpu, super::scale_visibility::xyz(tile.z)).await
-}
-
+/// WMS caller owns a bounded admission slot. Its requested scale can differ
+/// from XYZ, so this path intentionally does not use the saved composite PNG cache.
 pub(super) async fn shared_tile_at_scale(
     s: &Shared,
     tile: Tile,
@@ -648,6 +638,36 @@ async fn render_composite(
     gpu: bool,
     overrides: HashMap<usize, PreviewLayer>,
 ) -> ApiResult<Response> {
+    let (bytes, hit) = render_png(s, tile, ids, opts, gpu, overrides, false).await?;
+    Ok(composite_response(bytes.as_ref().clone(), hit))
+}
+
+/// ZIP uses only saved styles and the same exact XYZ scale/key as saved
+/// composite GET/POST. The streaming export caller retains its deadline and
+/// cancellation; never call this from WMS or any path with draft overrides.
+pub(super) async fn saved_composite_png(
+    s: &Shared,
+    tile: Tile,
+    ids: &[String],
+    opts: &SharedOptions,
+    gpu: bool,
+) -> ApiResult<(Arc<Vec<u8>>, bool)> {
+    render_png(s, tile, ids, opts, gpu, HashMap::new(), true).await
+}
+
+fn fresh_png(s: &Shared, key: Option<&tile_cache::Key>) -> Option<Arc<Vec<u8>>> {
+    key.and_then(|k| s.cache.lock().unwrap().get_fresh(k))
+}
+
+async fn render_png(
+    s: &Shared,
+    tile: Tile,
+    ids: &[String],
+    opts: &SharedOptions,
+    gpu: bool,
+    overrides: HashMap<usize, PreviewLayer>,
+    wait: bool,
+) -> ApiResult<(Arc<Vec<u8>>, bool)> {
     let layers = indices(s, ids)?;
     let key = if overrides.is_empty() {
         Some(tile_cache::Key::Composite {
@@ -660,45 +680,62 @@ async fn render_composite(
     } else {
         None
     };
-    if let Some(data) = key
-        .as_ref()
-        .and_then(|k| s.cache.lock().unwrap().get_fresh(k))
-    {
-        return Ok(composite_response(data.as_ref().clone(), true));
+    if let Some(data) = fresh_png(s, key.as_ref()) {
+        return Ok((data, true));
     }
-    let _admission = s.wms_permits.clone().try_acquire_owned().map_err(|_| {
-        ApiError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "shared renderer busy; retry".into(),
-        )
-    })?;
-    let img = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        shared_tile_preview(
-            s,
-            tile,
-            ids,
-            opts,
-            gpu,
-            &overrides,
-            super::scale_visibility::xyz(tile.z),
-        ),
-    )
+    // Saved composite ZIP already waits for the bounded shared work slot;
+    // interactive requests retain immediate busy rejection and 60s timeout.
+    let admission = if wait {
+        s.wms_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| bad("shared renderer closed"))?
+    } else {
+        s.wms_permits.clone().try_acquire_owned().map_err(|_| {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shared renderer busy; retry".into(),
+            )
+        })?
+    };
+    // A previous request may have populated the cache while we waited.
+    if let Some(data) = fresh_png(s, key.as_ref()) {
+        return Ok((data, true));
+    }
+    let render = shared_tile_preview(
+        s,
+        tile,
+        ids,
+        opts,
+        gpu,
+        &overrides,
+        super::scale_visibility::xyz(tile.z),
+    );
+    let img = if wait {
+        render.await?
+    } else {
+        tokio::time::timeout(std::time::Duration::from_secs(60), render)
+            .await
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "shared rendering time limit".into(),
+                )
+            })??
+    };
+    let bytes = tokio::task::spawn_blocking(move || {
+        // Cancellation must not release a still-running PNG encoder's slot.
+        let _admission = admission;
+        png(img.as_raw()).map(Arc::new)
+    })
     .await
-    .map_err(|_| {
-        ApiError(
-            StatusCode::GATEWAY_TIMEOUT,
-            "shared rendering time limit".into(),
-        )
-    })??;
-    let bytes = tokio::task::spawn_blocking(move || png(img.as_raw()))
-        .await
-        .map_err(|e| fail(e.into()))?
-        .map_err(fail)?;
+    .map_err(|e| fail(e.into()))?
+    .map_err(fail)?;
     if let Some(key) = key {
-        s.cache.lock().unwrap().put(key, Arc::new(bytes.clone()));
+        s.cache.lock().unwrap().put(key, bytes.clone());
     }
-    Ok(composite_response(bytes, false))
+    Ok((bytes, false))
 }
 
 fn composite_response(bytes: Vec<u8>, hit: bool) -> Response {

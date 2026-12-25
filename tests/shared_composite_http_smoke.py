@@ -87,6 +87,46 @@ def check_zip(base,prefix,tiles):
         if prefix:assert manifest['project']==prefix.rsplit('/',1)[1]
     req['layers'][0]['opacity']=.5;assert call(base,prefix+'/exports/xyz','POST',req)[0]==400
 
+def warm_saved_group(base,prefix,buffer=11):
+    # This buffer has not yet been rendered in this scope. A saved ZIP of two
+    # tiles must populate the *same* final PNG cache used by the XYZ route.
+    ids=['low','high','line'];priorities=[0,10,0]
+    req={'zoom':1,'tile_range':{'x_min':0,'x_max':1,'y_min':1,'y_max':1},
+         'layers':[{'id':k} for k in ids],'renderer':'cpu',
+         'shared_declutter':{'buffer':buffer,'priorities':priorities}}
+    def archive(expect):
+        _,raw=ok(base,prefix+'/exports/xyz','POST',req)
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            assert z.testzip() is None
+            manifest=json.loads(z.read('manifest.json'))
+            assert manifest['complete'] and manifest['expected_tiles']==2
+            assert manifest['composite_cache']==expect,manifest['composite_cache']
+            return [z.read(f'composite/1/{x}/1.png') for x in [0,1]]
+    tiles=archive({'hits':0,'rendered':2})
+    q=urllib.parse.urlencode(dict(layers=','.join(ids),priorities=','.join(map(str,priorities)),buffer=buffer,renderer='cpu'))
+    for x,png in enumerate(tiles):
+        h,actual=ok(base,f'{prefix}/composite/1/{x}/1.png?'+q)
+        assert h['X-Map-Cache']=='HIT' and actual==png
+    assert archive({'hits':2,'rendered':0})==tiles
+    # A draft alteration must not use or overwrite the saved cache.
+    preview={'layers':[{'id':'low'},{'id':'high'},{'id':'line','opacity':0}],
+             'renderer':'cpu','buffer':buffer,'priorities':priorities}
+    h,draft=ok(base,f'{prefix}/composite/1/0/1.png','POST',preview)
+    assert h['X-Map-Cache']=='MISS' and draft!=tiles[0]
+    h,saved=ok(base,f'{prefix}/composite/1/0/1.png?'+q)
+    assert h['X-Map-Cache']=='HIT' and saved==tiles[0]
+    # Ordered layer IDs, priorities and exact buffer are part of the key.
+    for changes in [
+        {'layers':'high,low,line','priorities':'10,0,0'},
+        {'priorities':'0,11,0'},
+        {'buffer':buffer+1}
+    ]:
+        alt=dict(layers=','.join(ids),priorities=','.join(map(str,priorities)),buffer=buffer,renderer='cpu')
+        alt.update(changes)
+        h,_=ok(base,f'{prefix}/composite/1/0/1.png?'+urllib.parse.urlencode(alt))
+        assert h['X-Map-Cache']=='MISS',changes
+    return tiles
+
 with tempfile.TemporaryDirectory() as d:
     root=pathlib.Path(d);make(root)
     with server(root) as b:
@@ -100,6 +140,7 @@ with tempfile.TemporaryDirectory() as d:
         assert has(wide,2) and has(wide,1) and not has(wide,0)
         same(wide,request_wms(b,'','low,high,line','0,10,0'))
         check_zip(b,'',tiles)
+        warm_saved_group(b,'')
         reversed_=stitch([comp(b,'',x,'high,low,line','10,0,0') for x in [0,1]])
         same(wide,reversed_)
         flipped=stitch([comp(b,'',x,priorities='10,0,0') for x in [0,1]])
@@ -154,9 +195,14 @@ with tempfile.TemporaryDirectory() as d:
             for node in draft['nodes']:
                 if node['id']=='high':node['style']['point']=color;node['style']['label']['color']=color
             ok(b,'/api/projects/'+slug,'PUT',draft)
+        # Both separate saved projects must start with two misses even if
+        # root and the other project have exactly these coordinates/IDs.
+        alpha_cached=warm_saved_group(b,'/api/projects/alpha')
+        beta_cached=warm_saved_group(b,'/api/projects/beta')
+        assert stitch(alpha_cached).tobytes()!=stitch(beta_cached).tobytes()
         a=[comp(b,'/api/projects/alpha',x) for x in [0,1]];btiles=[comp(b,'/api/projects/beta',x) for x in [0,1]]
         same(stitch(a),wide);assert stitch(btiles).tobytes()!=wide.tobytes();assert not has(stitch(btiles),2)
         same(stitch(btiles),request_wms(b,'/api/projects/beta','low,high,line','0,10,0'));check_zip(b,'/api/projects/beta',btiles)
         assert call(b,'/api/projects/missing/composite/1/0/1.png?layers=high')[0]==404
         same(stitch([comp(b,'',x) for x in [0,1]]),wide)
-print('Shared composition: adjacent XYZ/WMS/ZIP parity, explicit priority, ordered base layers, 32 sources/16 overlays, inactive and empty candidates, bounded ZIP, invalid input and scoped isolation PASS')
+print('Shared composition: adjacent XYZ/WMS/ZIP parity, explicit priority, ordered base layers, 32 sources/16 overlays, inactive and empty candidates, bounded ZIP, saved ZIP↔XYZ cache hits/byte parity, draft and scoped isolation, invalid input PASS')

@@ -1,7 +1,7 @@
 //! Bounded streaming XYZ export. Each ZIP member is one real PNG rendered by
 //! App::tile; individual layers retain their configured/override styles.
 //! Optional shared mode archives just the composited PNG, never independent layers.
-use super::{bad, composite, fail, png, ApiError, ApiResult, Kind, Shared};
+use super::{bad, composite, ApiError, ApiResult, Kind, Shared};
 use axum::{
     body::{Body, Bytes},
     extract::{Form, State},
@@ -400,7 +400,7 @@ impl Zip {
     }
 }
 enum Render {
-    Data(std::sync::Arc<Vec<u8>>),
+    Data(std::sync::Arc<Vec<u8>>, Option<bool>),
     Failed(String),
     Deadline,
     Disconnected,
@@ -425,7 +425,7 @@ async fn render(
         };
         match result {
             Err(_) => return Render::Deadline,
-            Ok(Ok(data)) => return Render::Data(data),
+            Ok(Ok(data)) => return Render::Data(data, None),
             Ok(Err(err)) if err.0 == StatusCode::SERVICE_UNAVAILABLE && attempt < 5 => {
                 tokio::select! {
                     _ = tx.closed() => return Render::Disconnected,
@@ -453,17 +453,11 @@ async fn render_composite(
     let result = tokio::select! {
         biased;
         _ = tx.closed() => return Render::Disconnected,
-        value = timeout_at(deadline, async {
-            let _slot = app.wms_permits.clone().acquire_owned().await
-                .map_err(|_| bad("shared renderer closed"))?;
-            let img = composite::shared_tile(app, tile, ids, opt, gpu).await?;
-            tokio::task::spawn_blocking(move || png(img.as_raw()).map(std::sync::Arc::new))
-                .await.map_err(|e| fail(e.into()))?.map_err(fail)
-        }) => value,
+        value = timeout_at(deadline, composite::saved_composite_png(app, tile, ids, opt, gpu)) => value,
     };
     match result {
         Err(_) => Render::Deadline,
-        Ok(Ok(data)) => Render::Data(data),
+        Ok(Ok((data, hit))) => Render::Data(data, Some(hit)),
         Ok(Err(err)) => Render::Failed(err.1),
     }
 }
@@ -473,6 +467,8 @@ async fn run_export(app: Shared, plan: Plan, tx: Sender<Bytes>) {
     let mut zip = Zip::default();
     let mut written = 0u64;
     let mut failed = 0u64;
+    let mut composite_cache_hits = 0u64;
+    let mut composite_cache_rendered = 0u64;
     let mut failures = Vec::new();
     let mut stop: Option<&str> = None;
     let shared_ids: Vec<String> = plan.layers.iter().map(|(_, l)| l.id.clone()).collect();
@@ -526,7 +522,7 @@ async fn run_export(app: Shared, plan: Plan, tx: Sender<Bytes>) {
                             failures.push(json!({"path":path,"error":message.chars().take(200).collect::<String>()}));
                         }
                     }
-                    Render::Data(data) => {
+                    Render::Data(data, shared_cache_hit) => {
                         if u64::from(zip.offset) + data.len() as u64 + 30 + path.len() as u64
                             > MAX_BYTES - ZIP_RESERVE
                         {
@@ -538,6 +534,11 @@ async fn run_export(app: Shared, plan: Plan, tx: Sender<Bytes>) {
                             Ok(Ok(())) => {
                                 zip.commit(entry);
                                 written += 1;
+                                match shared_cache_hit {
+                                    Some(true) => composite_cache_hits += 1,
+                                    Some(false) => composite_cache_rendered += 1,
+                                    None => {}
+                                }
                             }
                             Ok(Err(_)) => return,
                             Err(_) => {
@@ -594,6 +595,12 @@ async fn run_export(app: Shared, plan: Plan, tx: Sender<Bytes>) {
     });
     if plan.shared.is_none() {
         manifest.as_object_mut().unwrap().remove("shared_declutter");
+    } else {
+        // Count only successfully archived composite PNG members.
+        manifest["composite_cache"] = json!({
+            "hits": composite_cache_hits,
+            "rendered": composite_cache_rendered
+        });
     }
     let data = serde_json::to_vec_pretty(&manifest).expect("serializable manifest");
     let (entry, bytes) = zip.member("manifest.json".into(), &data);
