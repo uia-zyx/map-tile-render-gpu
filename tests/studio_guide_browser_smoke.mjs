@@ -10,9 +10,9 @@ const output=process.argv[3]??null;
 const chrome=process.env.CHROME_PATH||['google-chrome','google-chrome-stable','chromium','chromium-browser'].map(name=>spawnSync('which',[name],{encoding:'utf8'}).stdout?.trim()).find(Boolean);
 if(!chrome){console.log('STUDIO GUIDE BROWSER SKIPPED: no system Chromium/Chrome');process.exit(0);}
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-async function waitFor(fn,label){
+async function waitFor(fn,label,attempts=180){
  let last;
- for(let i=0;i<180;i++){
+ for(let i=0;i<attempts;i++){
   try{const result=await fn();if(result)return result;}catch(error){last=error;}
   await delay(150);
  }
@@ -221,6 +221,57 @@ try{
  assert.ok(await evaluate(noOverflow),'mobile style screen has no document overflow');
  await screenshot('style-mobile');
  console.log('STUDIO CARTOGRAPHY BROWSER PASS: actual GeoJSON attributes, categorical black fill, visibility, masked white lines, white halo, native composite POST 200 PNG and mobile width');
+
+ // The native sheet capability is authoritative. When available, exercise
+ // the real server plan and original PNG download (small bounded CI sheet).
+ await viewport(1440,900);
+ await navigate('/studio?guide=export');
+ await until(guideOpen+' && '+title('Выгрузить карту'),'export guide opens');
+ await clickText('.studio-guide-lesson button','Открыть экспорт');
+ await until('document.querySelector("#export-sheet-tab")?.getAttribute("aria-selected")==="true"','new default sheet workflow');
+ assert.ok(await evaluate('document.querySelector("#export-technical-panel").hidden'));
+ const sheetAvailable=await evaluate(`fetch('/exports/sheets/capabilities').then(async r=>r.ok&&(await r.json()).available===true).catch(()=>false)`);
+ if(sheetAvailable){
+  await until('!!document.querySelector("#sheetPlan")','real sheet capability');
+  await click('#viewRegion');
+  await enter('input[aria-label="Размер листа в пикселях"]','1000');
+  await enter('input[aria-label="Плотность DPI"]','96');
+  await enter('input[aria-label="Название картографического листа"]','Проверка листа');
+  await until('document.querySelector("#sheetPlan")?.disabled===false','valid sheet request');
+  await click('#sheetPlan');
+  await until('!!document.querySelector(".sheet-plan") && document.querySelector("#exportSheet")?.disabled===false','native sheet plan');
+  assert.ok(await evaluate('document.querySelector(".sheet-plan").textContent.includes("EPSG:") && document.querySelector(".sheet-plan").textContent.includes("1000 × 1000 px") && document.querySelector(".sheet-plan").textContent.includes("96 DPI")'));
+  await screenshot('sheet-plan-desktop');
+  await send('Page.setDownloadBehavior',{behavior:'allow',downloadPath:profile});
+  await click('#exportSheet');
+  await waitFor(()=>evaluate('document.querySelector(".sheet-panel .notice")?.textContent.includes("Получен оригинал 1000 × 1000 px")'),'real sheet original download',800);
+  const downloaded=await waitFor(async()=>{try{return await readFile(join(profile,'topographic-soviet-25000-1000x1000.png'));}catch{return null;}},'physical PNG download',200);
+  assert.deepEqual(Array.from(downloaded.subarray(0,8)),[137,80,78,71,13,10,26,10]);
+  assert.equal(downloaded.readUInt32BE(16),1000);assert.equal(downloaded.readUInt32BE(20),1000);
+  assert.equal(downloaded.subarray(37,41).toString('ascii'),'pHYs');assert.equal(downloaded.readUInt32BE(41),Math.round(96/.0254));assert.equal(downloaded.readUInt32BE(45),Math.round(96/.0254));assert.equal(downloaded[49],1);
+  await viewport(390,844);
+  if(!await evaluate('!!document.querySelector(".right-dock.drawer-open")'))await click('button[aria-label="Инспектор"]');
+  await until('!!document.querySelector(".right-dock.drawer-open")','sheet mobile inspector');
+  assert.ok(await evaluate(noOverflow));
+  await screenshot('sheet-plan-mobile');
+  await click('input[name="sheet-template"][value="american"]');
+  await until('document.querySelector("select[aria-label=\\"Масштаб листа\\"]").value==="24000"','American scale constrained');
+  await enter('input[aria-label="Размер листа в пикселях"]','10000');
+  await enter('input[aria-label="Плотность DPI"]','300');
+  await evaluate(`(()=>{const e=document.querySelector('select[aria-label="Порядок слоёв листа"]');e.value='civil';e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
+  await click('#sheetPlan');
+  await until('!!document.querySelector(".sheet-plan") && document.querySelector("#exportSheet")?.disabled===false','adapted American quadrangle plan in Moscow');
+  assert.ok(await evaluate('document.querySelector(".sheet-plan").textContent.includes("EPSG:32637") && document.querySelector(".sheet-plan").textContent.includes("10000 × 10000 px")'),'international USGS-inspired plan uses WGS84/UTM, not NAD83');
+  assert.ok(await evaluate('Array.from(document.querySelectorAll(".sheet-plan summary")).some(el=>el.textContent.includes("Фактический порядок"))'));
+  await screenshot('sheet-american-plan-mobile');
+  console.log('STUDIO SHEET BROWSER PASS: real native plan, exact original 1000x1000 PNG downloaded, CRS/DPI display, adapted international American plan at 10000px, mobile');
+ }else{
+  await until('document.querySelector(".sheet-panel .notice")?.textContent.includes("сервер")','unavailable sheet capability disclosed');
+  assert.equal(await evaluate('!!document.querySelector("#exportSheet")'),false);
+  console.log('STUDIO SHEET BROWSER: native capability unavailable; no fabricated export, technical mode remains');
+ }
+ await click('#export-technical-tab');
+ assert.ok(await evaluate('!document.querySelector("#export-technical-panel").hidden && !!document.querySelector("#exportWms")'));
  assert.deepEqual(exceptions,[],'no unhandled browser exceptions');
  console.log('STUDIO GUIDE BROWSER PASS: desktop/mobile guide, search, Escape, project fallback, real export tab, docs links and no overflow');
 } catch(error){console.error(stderr);throw error;}
