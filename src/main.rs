@@ -19,6 +19,7 @@ mod tile_cache;
 use map_tile_render_gpu::scale_visibility;
 mod web;
 mod wms;
+mod wmts;
 mod inspector;
 mod diagnostics;
 use anyhow::{bail, Context, Result};
@@ -897,6 +898,9 @@ async fn main() -> Result<()> {
         .route("/legend", get(discovery::root_legend))
         .route("/builtin-symbols", get(builtin_symbols))
         .route("/wms", get(wms::wms))
+        .route("/wmts", get(wmts::wmts))
+        .route("/ogc", get(wmts::ogc_landing))
+        .route("/ogc/{*path}", get(wmts::ogc_path))
         .route("/layers/{id}/attributes", get(inspector::root_page))
         .route("/diagnostics/{receipt}",get(diagnostics::root_receipt))
         .route("/wms/capabilities", get(wms::large_capabilities))

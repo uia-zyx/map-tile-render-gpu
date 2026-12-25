@@ -264,6 +264,8 @@ impl RequestPolicy {
             // The public free-plan viewer is a small interactive XYZ sample,
             // not a public WMS/ZIP batch renderer or arbitrary analysis API.
             if path == "/wms"
+                || path == "/wmts" || path == "/ogc" || path.starts_with("/ogc/")
+                || (path.starts_with("/api/projects/") && (path.ends_with("/wmts") || path.ends_with("/ogc") || path.contains("/ogc/")))
                 || (path.starts_with("/api/projects/") && path.ends_with("/wms"))
                 || path.starts_with("/mvt/")
                 || (!read
@@ -405,6 +407,9 @@ mod tests {
             (Method::POST, "/terrain/derive", false),
             (Method::POST, "/ai/project-style", false),
             (Method::GET, "/wms", false),
+            (Method::GET, "/wmts", false),
+            (Method::GET, "/ogc/collections", false),
+            (Method::GET, "/api/projects/demo/wmts", false),
             (Method::GET, "/mvt/buildings/14/1/1.pbf", false),
         ] {
             let req = Request::builder().method(method).uri(path)

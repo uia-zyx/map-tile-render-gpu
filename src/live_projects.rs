@@ -740,6 +740,24 @@ async fn scoped_wms_caps(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiR
     s.get(&k).await?;
     Ok(wms::large_capabilities().await)
 }
+async fn scoped_wmts(State(s):State<Service>,AxPath(k):AxPath<String>,headers:axum::http::HeaderMap,q:wmts::Kvp)->Response{
+    match s.get(&k).await {
+        Ok(app)=>no_store(wmts::wmts_at(app,q,&headers,&format!("/api/projects/{k}")).await),
+        Err(err)=>wmts::scope_wmts_error(err)
+    }
+}
+async fn scoped_ogc_landing(State(s):State<Service>,AxPath(k):AxPath<String>,headers:axum::http::HeaderMap,axum::extract::RawQuery(q):axum::extract::RawQuery)->Response{
+    match s.get(&k).await{
+        Ok(app)=>no_store(wmts::ogc_at(app,"",&headers,&format!("/api/projects/{k}"),q.as_deref()).await),
+        Err(err)=>wmts::scope_ogc_error(err)
+    }
+}
+async fn scoped_ogc_path(State(s):State<Service>,AxPath((k,path)):AxPath<(String,String)>,headers:axum::http::HeaderMap,axum::extract::RawQuery(q):axum::extract::RawQuery)->Response{
+    match s.get(&k).await {
+        Ok(app)=>no_store(wmts::ogc_at(app,&path,&headers,&format!("/api/projects/{k}"),q.as_deref()).await),
+        Err(err)=>wmts::scope_ogc_error(err)
+    }
+}
 async fn scoped_wms(
     State(s): State<Service>,
     AxPath(k): AxPath<String>,
@@ -944,6 +962,9 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         .route("/api/projects/{slug}/metatiles/capabilities", get(scoped_metatile_caps))
         .route("/api/projects/{slug}/metatiles/{z}/{x}/{y}", get(scoped_metatile))
         .route("/api/projects/{slug}/wms", get(scoped_wms))
+        .route("/api/projects/{slug}/wmts", get(scoped_wmts))
+        .route("/api/projects/{slug}/ogc", get(scoped_ogc_landing))
+        .route("/api/projects/{slug}/ogc/{*path}", get(scoped_ogc_path))
         .route("/api/projects/{slug}/layers/{id}/attributes",get(scoped_attributes))
         .route("/api/projects/{slug}/diagnostics/{receipt}",get(scoped_receipt))
         .route("/api/projects/{slug}/wms/capabilities",get(scoped_wms_caps))
