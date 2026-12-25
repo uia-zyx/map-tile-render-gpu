@@ -27,3 +27,34 @@ old/new runs. Wall-clock timings are informative only, not a CI threshold or
 a measurement of whole-map latency. Standard Cargo tests separately validate
 masked, translucent, clipped, reversed-winding, seam and mixed meshes. The
 existing native HTTP and real Monaco Docker smoke tests run in the same CI.
+
+## CPU parallelism
+
+The renderer now also splits substantial triangle work into disjoint row bands
+(maximum four per tile). Every band visits the original ordered triangle list,
+uses global tile coordinates for edge tests and masks, and resolves its own
+pixels within the existing buffers. Tiny or low-density meshes remain serial.
+
+`MAP_CPU_THREADS` is a **process-wide total of active raster threads**, including
+the caller and any helpers (not a number of helpers per request). Default / auto
+uses Rust's available CPU estimate, capped at 16; a numeric setting is clamped
+to 1..available CPUs and that cap. `MAP_CPU_THREADS=1` forces serial rasterization.
+Invalid nonnumeric settings use auto. To override within Docker, set this
+environment variable in the renderer service's environment. No Compose change
+is required for automatic selection.
+
+Concurrent requests acquire one available slot and reserve only immediately
+available additional slots, so they cannot each spawn a full pool. Existing
+WMS/sheet tile concurrency, database permits and GDAL/GPU work limits are
+unchanged; this budget governs CPU triangle painting/resolving, not all other
+native libraries. There are no additional per-band frame buffers. If the OS
+cannot start a helper, the tile is rerendered serially.
+
+The same standalone benchmark also compares the already optimized serial block
+raster against row bands on the same fixtures, reporting detected CPUs and
+actual worker count, with median timings only (no timing assertion). Cargo
+tests force 1, 2, 3 and 4 workers and compare exact RGBA, including masked,
+translucent and seam geometry. The real HTTP smoke compares exact XYZ and
+multi-tile WMS PNG bytes with `MAP_CPU_THREADS=1` and `4` (the latter respects
+detected CPU availability). Whole-map speed also depends on geometry, source
+I/O, styling, PNG encoding and machine load.

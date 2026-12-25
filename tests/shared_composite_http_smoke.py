@@ -1,7 +1,7 @@
 """Real loopback server smoke for optional shared point/label arrangement.
 No external data; adjacent CPU XYZ, aligned WMS, shared ZIP and project scope.
 """
-import contextlib, io, json, os, pathlib, socket, subprocess, sys, tempfile, time
+import contextlib, io, json, math, os, pathlib, socket, subprocess, sys, tempfile, time
 import urllib.error, urllib.request, urllib.parse, zipfile
 from PIL import Image
 
@@ -47,10 +47,11 @@ def make(root):
     layers.extend({'id':f'extra-{i}','kind':'geojson','title':f'Extra {i}','path':'high.geojson','style':point([1,0,0,1])} for i in range(16))
     (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers}))
 @contextlib.contextmanager
-def server(root):
+def server(root,cpu_threads=None):
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') and 'OPENAI' not in k}
     env.update(MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_AI_ENABLE='0',MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'))
+    if cpu_threads is not None:env['MAP_CPU_THREADS']=str(cpu_threads)
     proc=subprocess.Popen([str(binary)],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     try:
         for _ in range(120):
@@ -206,3 +207,35 @@ with tempfile.TemporaryDirectory() as d:
         assert call(b,'/api/projects/missing/composite/1/0/1.png?layers=high')[0]==404
         same(stitch([comp(b,'',x) for x in [0,1]]),wide)
 print('Shared composition: adjacent XYZ/WMS/ZIP parity, explicit priority, ordered base layers, 32 sources/16 overlays, inactive and empty candidates, bounded ZIP, saved ZIP↔XYZ cache hits/byte parity, draft and scoped isolation, invalid input PASS')
+
+# Real HTTP parity for a heavy overlapping triangle workload under distinct
+# process worker limits. The unit/optimized benchmark forces 1..4 actual
+# bands; this smoke also checks the public configuration and WMS/XYZ paths.
+with tempfile.TemporaryDirectory() as d:
+    root=pathlib.Path(d)
+    def lonlat(x,y):
+        gx=(1+x/256)/4;gy=(1+y/256)/4  # XYZ z2/x1/y1
+        return [360*gx-180,math.degrees(math.atan(math.sinh(math.pi*(1-2*gy))))]
+    features=[]
+    for i in range(24):
+        shift=(i%7)*.4
+        ring=[lonlat(8+shift,10),lonlat(247,12+shift),
+              lonlat(242-shift,247),lonlat(11,243-shift)]
+        ring.append(ring[0])
+        features.append(feature('fill-'+str(i),i,{'type':'Polygon','coordinates':[ring]}))
+    (root/'heavy.geojson').write_text(json.dumps(collection(*features)))
+    layer={'id':'heavy','title':'Heavy','kind':'geojson','path':'heavy.geojson',
+           'style':{'fill':[.25,.5,.75,.19],'stroke':[.8,.1,.2,.3],'width':2,'generalize':False}}
+    (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[layer]}))
+    xyz='/composite/2/1/1.png?layers=heavy&renderer=cpu'
+    wms='/wms?'+urllib.parse.urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',
+        SRS='EPSG:3857',BBOX=f'{-O/2},0,0,{O/2}',WIDTH=512,HEIGHT=512,LAYERS='heavy',
+        STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',DECLUTTER='shared',renderer='cpu'))
+    with server(root,1) as serial:
+        one=[ok(serial,path)[1] for path in [xyz,wms]]
+    with server(root,4) as multi:
+        many=[ok(multi,path)[1] for path in [xyz,wms]]
+    assert one==many,'CPU worker setting changed native saved XYZ/WMS PNG bytes'
+    assert rgba(one[0]).size==(256,256) and rgba(one[1]).size==(512,512)
+    assert rgba(one[0]).getpixel((128,128))[3]>0, 'heavy fixture unexpectedly empty'
+print('CPU MAP_CPU_THREADS=1/4: native heavy composite XYZ and multi-tile WMS exact PNG parity PASS (worker cap respects detected CPUs)')
