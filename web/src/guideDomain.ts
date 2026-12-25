@@ -66,16 +66,21 @@ export const GUIDE_LESSONS:readonly GuideLesson[]=[
  ],note:'Не вставляйте секреты в сообщение. По умолчанию ничего не отправляется и не сохраняется автоматически.'}
 ];
 const normalize=(value:string)=>value.toLocaleLowerCase('ru').replace(/ё/g,'е').trim();
-export function searchGuide(query:string):GuideLesson[]{
+export function searchGuide(query:string,t:(key:string)=>string=value=>value):GuideLesson[]{
  const words=normalize(query).split(/\s+/).filter(Boolean);
- return GUIDE_LESSONS.filter(lesson=>{const haystack=normalize([lesson.title,lesson.description,lesson.keywords,...lesson.steps,lesson.note??''].join(' '));return words.every(word=>haystack.includes(word));});
+ return GUIDE_LESSONS.map(lesson=>({source:lesson,localized:{...lesson,title:t(lesson.title),description:t(lesson.description),keywords:t(lesson.keywords),steps:lesson.steps.map(step=>t(step)),...(lesson.note?{note:t(lesson.note)}:{})}})).filter(({source,localized})=>{
+  const haystack=normalize([source,localized].flatMap(lesson=>[lesson.title,lesson.description,lesson.keywords,...lesson.steps,lesson.note??'']).join(' '));return words.every(word=>haystack.includes(word));
+ }).map(({localized})=>localized);
 }
 export function readGuideGoal(search:string):GuideGoal|null{
  const value=new URLSearchParams(search).get('guide');
  return GUIDE_LESSONS.find(lesson=>lesson.id===value)?.id??null;
 }
-export function guideDocsHref(scope:string):string{
- return /^[A-Za-z0-9_-]{1,80}$/.test(scope)&&scope!=='status'?'/docs?'+new URLSearchParams({project:scope}):'/docs';
+export function guideDocsHref(scope:string,language:'ru'|'en'='ru'):string{
+ const params=new URLSearchParams();
+ if(/^[A-Za-z0-9_-]{1,80}$/.test(scope)&&scope!=='status')params.set('project',scope);
+ if(language==='en')params.set('lang','en');
+ return '/docs'+(params.size?'?'+params:'');
 }
 export type GuideContext={hasProject:boolean;hasLayer:boolean;hasVector:boolean};
 export function guideAction(lesson:GuideLesson,context:GuideContext):{target:GuideTarget;label:string;reason?:string}{

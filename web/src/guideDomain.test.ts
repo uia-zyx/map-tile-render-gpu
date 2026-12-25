@@ -1,5 +1,7 @@
 /// <reference types="vite/client" />
 import docs from '../docs.html?raw';
+import docsEn from '../docs.en.html?raw';
+import {formatTranslation} from './i18n';
 import {describe,expect,it} from 'vitest';
 import {GUIDE_LESSONS,guideAction,guideDocsHref,readGuideGoal,searchGuide} from './guideDomain';
 
@@ -45,4 +47,24 @@ it('keeps the existing documentation anchors and maps every quick link to a real
  expect(targets).toEqual(GUIDE_LESSONS.map(lesson=>lesson.id));
  expect(docs).toContain('id="guide-search"');
  expect(docs).toContain('Документация движка');
+});
+
+it('localizes every guide step and searches both languages without mutating workflow IDs',()=>{
+ const t=(key:string)=>formatTranslation(key,{},'en');
+ const en=searchGuide('',t);
+ expect(en.map(lesson=>lesson.id)).toEqual(GUIDE_LESSONS.map(lesson=>lesson.id));
+ expect(en.map(lesson=>lesson.target)).toEqual(GUIDE_LESSONS.map(lesson=>lesson.target));
+ for(const item of en){
+  expect([item.title,item.description,item.keywords,...item.steps,item.note??''].join(' ')).not.toMatch(/[А-Яа-яЁё]/);
+  const action=guideAction(item,{hasProject:true,hasLayer:true,hasVector:true});
+  expect(t(action.label)).not.toMatch(/[А-Яа-яЁё]/);
+ }
+ expect(searchGuide('draw symbol',t).map(item=>item.id)).toContain('drawing');
+ expect(searchGuide('выгрузить карту',t).map(item=>item.id)).toContain('export');
+ expect(guideDocsHref('regional-style','en')).toBe('/docs?project=regional-style&lang=en');
+ expect(guideDocsHref('status','en')).toBe('/docs?lang=en');
+ expect(docsEn).toContain('<html lang="en">');
+ for(const id of ['start','api','sources','style','projects','export','ai','hillshade','terrain-preview','scale-denominator','limits'])expect(docsEn).toContain('id="'+id+'"');
+ const targets=[...docsEn.matchAll(/class="guide-card" href="\/studio\?guide=([^"]+)"/g)].map(match=>match[1]);
+ expect(targets).toEqual(GUIDE_LESSONS.map(lesson=>lesson.id));
 });

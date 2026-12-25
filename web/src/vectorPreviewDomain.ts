@@ -1,3 +1,4 @@
+import {translate} from "./i18n";
 import {normalizeBlendMode} from './blendDomain';
 import {layerAtZoom} from './domain';
 import type {Layer} from './types';
@@ -12,7 +13,7 @@ export function mvtLayerEligible(l:Layer){
 export function vectorPreviewPlan(layers:Layer[],enabled:boolean,zoom?:number){
  const active=layers.filter(l=>l.visible&&l.opacity>0),visible=zoom===undefined?active:active.filter(l=>layerAtZoom(l,zoom));
  const vectors=visible.filter(mvtLayerEligible),rasters=visible.filter(l=>!mvtLayerEligible(l));
- const reason=!enabled?'Векторные тайлы выключены на сервере.':active.some(l=>l.override)?'Сохраните изменения стилей или выберите единый PNG для черновика.':active.some(l=>normalizeBlendMode(l.blend_mode)!=='normal'||normalizeBlendMode(l.serverBlendMode)!=='normal')?'Для смешивания слоёв используйте единый серверный PNG.':!active.some(mvtLayerEligible)?'Нет совместимых сохранённых векторных слоёв. Выберите многослойный PNG.':zoom!==undefined&&(vectors.length>MAX_VECTOR_PREVIEW_LAYERS||visible.length>MAX_MIXED_PREVIEW_LAYERS)?`На одном масштабе максимум ${MAX_VECTOR_PREVIEW_LAYERS} MVT и ${MAX_MIXED_PREVIEW_LAYERS} слоёв всего. Отключите часть слоёв или выберите единый PNG.`:'';
+ const reason=!enabled?translate('Векторные тайлы выключены на сервере.'):active.some(l=>l.override)?translate('Сохраните изменения стилей или выберите единый PNG для черновика.'):active.some(l=>normalizeBlendMode(l.blend_mode)!=='normal'||normalizeBlendMode(l.serverBlendMode)!=='normal')?translate('Для смешивания слоёв используйте единый серверный PNG.'):!active.some(mvtLayerEligible)?translate('Нет совместимых сохранённых векторных слоёв. Выберите многослойный PNG.'):zoom!==undefined&&(vectors.length>MAX_VECTOR_PREVIEW_LAYERS||visible.length>MAX_MIXED_PREVIEW_LAYERS)?translate("На одном масштабе максимум {vectors} MVT и {total} слоёв всего. Отключите часть слоёв или выберите единый PNG.",{vectors:MAX_VECTOR_PREVIEW_LAYERS,total:MAX_MIXED_PREVIEW_LAYERS}):'';
  return {reason,vectors,rasters,visible};
 }
 /** An exact integer-zoom source is recreated on zoom/revision changes. Its

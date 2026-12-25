@@ -1,0 +1,144 @@
+<h1 align="center">Map Tile Studio</h1>
+<p align="center"><strong>Map Tile Render GPU — independent Rust cartographic renderer and browser Studio</strong></p>
+<p align="center">Rust · wgpu · CUDA · PostGIS · GDAL · OpenLayers · React</p>
+<p align="center"><a href="README.md">Русский README</a> · <a href="#quick-start">Quick start</a> · <a href="#regional-example">Regional example</a> · <a href="#workspace-guide">Workspace guide</a> · <a href="#api">API</a></p>
+
+<p align="center"><img src="docs/showcase/topographic/sheets/tula-scale-sequence.gif" width="640" alt="Four real server-rendered Soviet-inspired sheets at 1:25,000 to 1:200,000"></p>
+
+The independent Rust engine combines thematic layers into one server-rendered PNG: vector geometry, imagery, rasters, hillshade, symbols and labels. Create a project in React Studio, connect data, design map styles without writing code, and export one region or an original framed print sheet. The engine does not need externally rendered basemap tiles to generate its own maps.
+
+## Highlights
+
+- One server-rendered PNG by default; optional separate PNG/MVT + JSON workflows.
+- XYZ, WMS 1.1.1/1.3.0, bounded large PNG and streaming ZIP exports; exact original map sheets at up to 10K where capabilities allow.
+- Three workspaces for data, map styling, and sheet/export controls.
+- Project-scoped source management, file upload for supported GeoJSON/GeoTIFF, typed PostGIS catalog and filters, styling by geometry, masks, symbols, labels, scale and opacity.
+- Terrain sources and hillshade, contours and elevation analysis; temporary analysis previews and persistent registered sources are different.
+- CPU fallback and supported hardware GPU paths; automatic launcher selects a working configured backend. Physical performance must be verified on the target machine.
+- Optional AI style proposals with explicit external-request controls, disabled by default.
+- Russian and English Studio interface and in-app guide; project titles, source data, attribution and map rendering are not automatically translated.
+
+The [Russian README gallery](README.md#галерея-картографических-листов) embeds 12 real 2000×2000 Tula sheets (Soviet, European and American-inspired designs at four scales) and actual WMS/Studio screenshots. These are independent civil styles, not official topographic maps. The historical Tula gallery predates the generic DEM workflow; it does not demonstrate terrain elevation for that source dataset. Original PNGs and projection/DPI values are recorded in the [gallery manifest](docs/showcase/topographic/sheets/manifest.json).
+
+## Quick start
+
+Requirements: Docker Compose 2.24.4+ and Python 3.10+. Clone this repository and run the launcher from its root:
+
+**Linux / WSL2 / macOS**
+
+```sh
+python3 tools/start_renderer.py
+```
+
+**Windows PowerShell**
+
+```powershell
+py -3 tools/start_renderer.py
+```
+
+Open the address printed by the launcher (normally <http://localhost:8080/studio>). The interactive guide is in Studio; for the English native documentation, open <http://localhost:8080/docs?lang=en>. Change the Studio language using the global language control, which preserves your project and edits.
+
+```sh
+# CPU only
+python3 tools/start_renderer.py --mode cpu
+# Require a confirmed hardware GPU, no silent CPU fallback
+python3 tools/start_renderer.py --require-gpu
+# Diagnostics without starting
+python3 tools/start_renderer.py --probe-only
+# Stop the current profile
+python3 tools/start_renderer.py --stop
+```
+
+There is one Compose in the root and one under `examples/`. CPU, WGPU NVIDIA/DRM, WSLg and CUDA profiles are selected after hardware checks. Automatic mode can use CPU; strict GPU mode fails if a supported hardware adapter is unavailable. Do not start all GPU profiles simultaneously: renderer services share the configured port. Direct `docker compose up --build` starts the basic profile and does not perform the launcher's automatic hardware selection. Projects and PostgreSQL volumes are preserved while switching.
+
+## Regional example
+
+The example uses a current **complete OSM PBF snapshot**, PostgreSQL/PostGIS, osm2pgsql Flex and the same Rust engine. There is no fixed region.
+
+1. Put your PBF in `examples/store/vector/region.osm.pbf`, or set `OSM_PBF` in the ignored `examples/.env.local` (absolute Windows paths use forward slashes).
+2. The tracked `examples/.env` contains public demo settings. Set your own strong `POSTGRES_PASSWORD` and random `MAP_READER_PASSWORD` in the ignored `.env.local`; do not commit secrets. Docker Desktop must be allowed to read the PBF directory.
+3. Choose `IMPORT_MODE=append` to merge snapshots by type and ID, keeping newest versions; absence is not treated as removal. `replace` activates the new snapshot after complete successful preparation. Do not edit the PBF during import.
+4. Choose `DEM_MODE=auto` to retrieve real Copernicus GLO30 data for the region. Read the [Copernicus DEM license](https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Data/DEM/resources/license/License-COPDEM-30.pdf), and set `DEM_ACCEPT_COPERNICUS_LICENSE=1` only if you accept it. `manual` uses an existing local georeferenced GeoTIFF with mandatory source attribution; `off` disables terrain explicitly. Automatic terrain import fails on incomplete coverage rather than synthesizing elevations.
+
+```dotenv
+# examples/.env.local
+OSM_PBF=C:/GIS/my-region.osm.pbf
+IMPORT_MODE=append
+DEM_MODE=auto
+DEM_ACCEPT_COPERNICUS_LICENSE=1
+```
+
+From the repository root:
+
+```sh
+python3 tools/start_renderer.py --example
+# Windows: py -3 tools/start_renderer.py --example
+```
+
+Studio defaults to <http://localhost:8082/> after successful preparation. Check initial import progress with `docker compose logs -f importer` from the `examples` directory. Stop the example via `python3 tools/start_renderer.py --example --stop` before changing the region. If import fails, retain previous data, restore a known-good input/configuration and retry; do not delete volumes or use `down -v` as a repair.
+
+See [the current regional example configuration](examples/README.md) for precise import limits, manual DEM paths, storage, backup/migration and local secret handling. Files and project data reside in the example's `store` directory, while PostgreSQL uses a separate named volume. Live renderer output reflects the prepared data, not a third-party basemap.
+
+## Workspace guide
+
+### 1. Data
+
+- Create or open a project, choose an allowed source and add it to the project. Upload supported files to the project library first; then add a layer using that source.
+- PostGIS metadata and typed fields are available from the permitted catalog. SQL previews show parameterized templates, not executed queries or exposed credentials.
+- Configure the render mode and view the active actually available renderer in Project settings. Selecting a render preference in Studio does not reconfigure Docker.
+- Save changes explicitly. The source and project layer are separate: deleting a layer never deletes its underlying source.
+
+### 2. Map & styles
+
+- Use + to add groups and layers. Right-click a tree node or use ⋯ for context actions. Drag node handles between siblings or into groups, or use explicit move actions.
+- Select a layer to edit geometry-specific controls. Configure fill, line and point styles, categorized colors, masks, opacity, blend, labels and scale ranges.
+- Add typed AND/OR filters and apply them to the map. Apply style changes for preview, then save project settings to publish them to server tiles.
+- Draw SVG symbols/patterns or upload supported assets. Registered permanent DEM/hillshade is rendered into server PNG; temporary terrain analysis overlays require a multilayer map mode. Use the legend only when needed.
+- The combined server PNG mode is the main workflow. Separate PNG or optional MVT + PNG modes are for compatible layers and JSON styles.
+
+### 3. Sheets & export
+
+- Select a rectangle with On map or use Current view.
+- **Map sheet:** choose cartographic template, scale, grid, CRS, zone, square 2K–10K resolution, DPI and ordering. Verify parameters on the server and download the original PNG. Map extent, actual DPI, sheet index and projection depend on the selected region and template. Soviet and USGS-inspired international layouts do not claim official historical or national indexing outside valid areas.
+- **WMS / XYZ:** for one image, choose BBOX, exact width and height, projection and a valid zone; verify projected bounds and download one PNG. The browser does not slice or stitch the output. Large WMS is offered only when the server confirms the capability. For tile sets, download a PNG ZIP, inspect `manifest.json` and check `complete: true`. The JSON plan contains request addresses, not images.
+- Large exports may take minutes. Cancellation stops the browser wait; server work already started may continue.
+
+### Optional AI
+
+AI styling is off by default. Configure a trusted local OpenAI-compatible provider on the server; see [AI documentation](docs/GIS_AGENT.md). Local browser configuration additionally requires explicit operator permission, and API-key retention in browser storage is opt-in. The project never stores that key. Review context before sending an external request, and review proposals before applying and saving. Never publish AI endpoints or credentials without appropriate access control.
+
+## API
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /healthz` | Actual renderer backend and hardware/software availability |
+| `GET /layers`, `GET /api/catalog` | Configured map layers and permitted sources |
+| `GET /tiles/{layer}/{z}/{x}/{y}.png` | 256×256 XYZ tile |
+| `GET /wms?SERVICE=WMS&REQUEST=GetCapabilities` | WMS capabilities |
+| `GET /wms?SERVICE=WMS&REQUEST=GetMap&...` | One PNG for selected BBOX and dimensions |
+| `GET /wms/capabilities`, `GET /wms/projections`, `POST /wms/plan` | Size limits, registered CRS/zones and validated bounds |
+| `GET /exports/sheets/capabilities`, `POST /exports/sheets/plan`, `POST /exports/sheets` | Sheet support, validated plan and original PNG |
+| `POST /exports/xyz` | Streaming XYZ PNG ZIP with manifest |
+| `GET /api/projects`, `GET/POST/PUT /api/projects/{slug}` | Active project list, access, create, update |
+
+For project tiles, WMS or exports, use the same path under `/api/projects/{slug}`. See details in the [storage specification](docs/PROJECT_STORAGE.md), [XYZ export contract](docs/xyz-export.md), [scale denominator reference](docs/scale-denominator.md) and [request security documentation](docs/request-security.md).
+
+## Testing and limits
+
+```sh
+cargo test --locked
+cd web
+npm ci
+npm test
+npm run build
+```
+
+See the [GitHub Actions runs](https://github.com/uia-zyx/map-tile-render-gpu/actions) for actual native HTTP, Docker, real regional, and browser validation. GPU capability probes and software paths are not proof of physical adapter performance on every host. Large exports have work, memory and time budgets. The root demo uses synthetic geodata; the regional example uses your acquired data and optionally real DEM. Raster warp and hillshade use GDAL on CPU. Compatible vector operations may be accelerated by supported GPU backends. MVT is optional and is not a replacement for arbitrary complex vector/raster styles.
+
+## Data attribution
+
+© [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), ODbL 1.0.
+
+Produced using Copernicus WorldDEM-30 © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH 2014–2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30.
+
+The independent cartographic styling is not an official map product. User and third-party data retain their own attribution, licenses, and geographic metadata.

@@ -103,8 +103,14 @@ try{
   await send('Input.setInterceptDrags',{enabled:false});
  }
  await send('Page.enable');await send('Runtime.enable');
+
  await viewport(1440,900);
  await navigate('/studio?workspace=data');
+ await until('!!document.querySelector(".studio-language")','initial language from browser');
+ assert.equal(await evaluate('document.documentElement.lang'),await evaluate('navigator.language.toLowerCase().startsWith("ru")?"ru":"en"'));
+ assert.equal(await evaluate("localStorage.getItem('map-tile-gpu.language')"),null);
+ await evaluate('(()=>{const e=document.querySelector(".studio-language");e.value="ru";e.dispatchEvent(new Event("change",{bubbles:true}));return true;})()');
+ await until('document.documentElement.lang==="ru" && localStorage.getItem("map-tile-gpu.language")==="ru"','explicit Russian preference');
  await until('!!document.querySelector(".data-workspace button[aria-label=\\"Создать проект\\"]")','project creation page');
  await click('button[aria-label="Создать проект"]');
  await enter('input[aria-label="Название проекта"]','Проверка студии');
@@ -156,8 +162,14 @@ try{
  await dragNode('[data-node-id="'+leaf.id+'"] .tree-grip','[data-node-id="'+groupB.id+'"]');
  await until('document.querySelector('+JSON.stringify('[data-node-id="'+groupB.id+'"]')+')?.parentElement.querySelector('+JSON.stringify('[data-node-id="'+leaf.id+'"]')+')!==null','cross-group drag draft');
  assert.ok(await evaluate('document.querySelector(".studio-project-title .pending")?.textContent.includes("Не сохранено")'));
- await click('button[aria-label="Сохранить настройки проекта"]');
- await until('document.querySelector(".studio-project-title .pending")===null','project save completed');
+ await choose('Язык интерфейса','en');
+ await until('document.documentElement.lang==="en" && document.querySelector(".studio-project-title .pending")?.textContent.includes("Unsaved")','language switches without losing the dragged draft');
+ assert.ok(await evaluate('document.querySelector('+JSON.stringify('[data-node-id="'+groupB.id+'"]')+')?.parentElement.querySelector('+JSON.stringify('[data-node-id="'+leaf.id+'"]')+')!==null'));
+ await screenshot('workspace-map-english-unsaved');
+ await click('button[aria-label="Save project settings"]');
+ await until('document.querySelector(".studio-project-title .pending")===null','English project save completed');
+ await choose('Interface language','ru');
+ await until('document.documentElement.lang==="ru"','Russian restored without reloading');
  saved=await readProject();assert.ok(projectNode(saved.nodes,'Группа B').children.some(n=>n.id===leaf.id));
  const z=14,n=2**z,lon=37.6,lat=55.7,x=Math.floor((lon+180)/360*n),y=Math.floor((1-Math.asinh(Math.tan(lat*Math.PI/180))/Math.PI)/2*n);
  const tilePath=projectPath+'/tiles/'+leaf.id+'/'+z+'/'+x+'/'+y+'.png?renderer=cpu';
@@ -253,6 +265,64 @@ try{
  const aiStatus=await evaluate("fetch('/ai/settings').then(r=>r.json())");
  assert.equal(aiStatus.key_set,false);
  console.log('WORKSPACE AI PASS: native local UI configure, default key not persisted, explicit retention after reload, reset clears key, no external request.');
+ // Full bilingual user path: English data, map, actual group CRUD, export and guide; reload persists preference.
+ await click('button[aria-label="Закрыть ИИ"]');
+ await choose('Язык интерфейса','en');
+ await until('document.documentElement.lang==="en" && document.querySelector(".workspace-nav").textContent.includes("Map & styles")','English map workspace');
+ assert.ok(await evaluate(noOverflow));
+ await nav('Data');await until('document.querySelector(".workspace-heading h1")?.textContent==="Data" && !!document.querySelector(".data-structure .structure-node")','English data workspace');
+ assert.ok(await evaluate('document.querySelector(".data-workspace").textContent.includes("Project sources") && document.querySelector(".data-advanced").textContent.includes("Project settings")'));
+ await screenshot('workspace-data-english');
+ await nav('Map & styles');
+ await until('!!document.querySelector(".tree-create")','English layer hierarchy');
+ await clickText('.tree-create button','Group');await until('!!document.querySelector('+JSON.stringify(modal)+')','English new group');
+ await enter('input[aria-label="Item name"]','English group fixture');await readyCreate();
+ await clickText(modal+' .structure-footer button','Create group');
+ await until('Array.from(document.querySelectorAll(".tree-group-name")).some(e=>e.textContent.includes("English group fixture")) && !document.querySelector('+JSON.stringify(modal)+')','English group actually created');
+ assert.ok(projectNode((await readProject()).nodes,'English group fixture'));
+ await openRight('Group settings English group fixture');await clickText('.tree-context-menu button','Delete');
+ await until('!Array.from(document.querySelectorAll(".tree-group-name")).some(e=>e.textContent.includes("English group fixture"))','English group actually removed');
+ assert.ok(!projectNode((await readProject()).nodes,'English group fixture'));
+ await nav('Sheets & export');await until('!!document.querySelector(".workspace-export .sheet-panel")','English export workspace');
+ assert.ok(await evaluate(noOverflow+' && document.querySelector(".workspace-export").textContent.includes("Sheets")'));
+ await screenshot('workspace-export-english');
+ await viewport(390,844);
+ // Export navigation already opens the inspector, so avoid toggling it closed.
+ if(!await evaluate('!!document.querySelector(".workspace-export .right-dock.drawer-open")'))await click('button[aria-label="Inspector"]');
+ await until('!!document.querySelector(".workspace-export .right-dock.drawer-open")','English mobile export drawer');
+ assert.ok(await evaluate(noOverflow+' && document.querySelector(".right-dock").scrollWidth<=document.querySelector(".right-dock").clientWidth+1'));
+ await screenshot('workspace-export-english-mobile');
+ await click('button[aria-label="Close inspector"]');
+ await viewport(1440,900);
+ await click('button[aria-label="Guide and documentation"]');
+ await until('document.querySelector(".studio-guide[open] h2")?.textContent==="Studio guide"','English interactive guide');
+ await enter('input[aria-label="Search guide"]','GeoJSON');
+ await until('document.querySelector(".studio-guide-lesson")?.textContent.includes("GeoJSON")','English guide search');
+ await screenshot('workspace-guide-english');
+ await click('button[aria-label="Close guide"]');
+ await navigate('/studio?project='+project+'&workspace=data');
+ await until('document.documentElement.lang==="en" && document.querySelector(".workspace-heading h1")?.textContent==="Data"','English retained after reload');
+ await viewport(390,844);assert.ok(await evaluate(noOverflow+' && document.querySelector(".data-workspace").scrollWidth<=document.querySelector(".data-workspace").clientWidth+1'));
+ await screenshot('workspace-data-english-mobile');
+ await nav('Map & styles');await click('button[aria-label="Layers"]');
+ await until('!!document.querySelector(".workspace-map .left-dock.drawer-open")','English mobile layer tree');
+ assert.ok(await evaluate(noOverflow+' && document.querySelector(".tree-scroll").scrollWidth<=document.querySelector(".tree-scroll").clientWidth+1'));
+ await screenshot('workspace-map-english-mobile');
+ await nav('Data');await until('document.querySelector(".workspace-heading h1")?.textContent==="Data"','English mobile data page');
+ await choose('Interface language','ru');
+ await until('document.documentElement.lang==="ru" && document.querySelector(".workspace-heading h1")?.textContent==="Данные"','language switched back to Russian');
+ await navigate('/studio?project='+project);
+ await until('document.documentElement.lang==="ru" && document.querySelector(".workspace-nav").textContent.includes("Карта и стили")','Russian retained after reload');
+ assert.ok(await evaluate(noOverflow));
+ const englishDocs=await evaluate("fetch('/docs?lang=en',{cache:'no-store'}).then(async r=>{const d=new DOMParser().parseFromString(await r.text(),'text/html');return {status:r.status,lang:d.documentElement.lang,heading:d.querySelector('h1')?.textContent,cards:d.querySelectorAll('.guide-card').length};})");
+ assert.deepEqual(englishDocs,{status:200,lang:'en',heading:'From data to a finished map',cards:10},'native English documentation available');
+ await navigate('/docs?lang=en&project='+project);
+ await until('document.documentElement.lang==="en" && document.querySelector("h1")?.textContent==="From data to a finished map"','English docs rendered in browser');
+ assert.equal(await evaluate('Array.from(document.querySelectorAll(".guide-card")).filter(a=>new URL(a.href).searchParams.get("lang")==="en"&&new URL(a.href).searchParams.get("project")==='+JSON.stringify(project)+').length'),10,'all documentation guide links preserve locale and selected project');
+ assert.ok(await evaluate(noOverflow));
+ await screenshot('workspace-docs-english-mobile');
+ console.log('WORKSPACE LOCALIZATION PASS: live RU→EN preserved unsaved drag, native save and EN CRUD, three workspaces, guide search, native English docs, reload persistence, mobile fit, back to RU.');
+
  assert.deepEqual(exceptions,[],'no unhandled Chromium exceptions');
  console.log('WORKSPACE BROWSER PASS: real native project create, actual PostGIS fields, groups, layer, right-click menu, native cross-group drag, save/reload, typed OR filter changes native PNG, duplicate/delete preserves source, desktop/mobile three workspaces.');
 } catch(error){console.error(stderr);try{await diagnose?.();}catch{}throw error;}
