@@ -163,6 +163,39 @@ mod tests {
     }
 
     #[test]
+    fn composite_saved_key_cannot_alias_order_scope_or_expired_entries() {
+        let global = CacheBudget::new(1024);
+        let mut a = TilePngCache::new(8, 128, global.clone());
+        let mut b = TilePngCache::new(8, 128, global.clone());
+        let make = |layers: Vec<usize>, priorities: Vec<i32>, buffer: f64, gpu: bool| {
+            Key::Composite {
+                tile: Tile::new(4, 1, 2).unwrap(),
+                gpu,
+                layers,
+                priorities,
+                buffer_bits: buffer.to_bits(),
+            }
+        };
+        let key = make(vec![1, 2], vec![0, 10], 4., false);
+        a.put(key.clone(), data(32));
+        assert!(a.get_fresh(&key).is_some());
+        assert!(b.get_fresh(&key).is_none());
+        for distinct in [
+            make(vec![2, 1], vec![10, 0], 4., false),
+            make(vec![1, 2], vec![0, 11], 4., false),
+            make(vec![1, 2], vec![0, 10], 4.5, false),
+            make(vec![1, 2], vec![0, 10], 4., true),
+        ] {
+            assert!(a.get_fresh(&distinct).is_none());
+        }
+        // Advance the stored insertion timestamp deterministically. Reading
+        // a hit cannot prolong the existing 30-second freshness lifetime.
+        a.entries.get_mut(&key).unwrap().0 = Instant::now() - TTL;
+        assert!(a.get_fresh(&key).is_none());
+        assert_eq!(global.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn full_wms_budget_fits_and_eviction_is_lru() {
         let global = CacheBudget::new(ALL_PROJECT_BYTES);
         let mut c = TilePngCache::new(PROJECT_ENTRIES, PROJECT_BYTES, global.clone());
