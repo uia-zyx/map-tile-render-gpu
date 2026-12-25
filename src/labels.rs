@@ -476,8 +476,8 @@ pub(crate) fn tile_search_rect(tile: Tile) -> [f64; 4] {
     [
         x - LABEL_QUERY_PADDING,
         y - LABEL_QUERY_PADDING,
-        x + SIZE as f64 + LABEL_QUERY_PADDING,
-        y + SIZE as f64 + LABEL_QUERY_PADDING,
+        x + tile.size() as f64 + LABEL_QUERY_PADDING,
+        y + tile.size() as f64 + LABEL_QUERY_PADDING,
     ]
 }
 pub(crate) fn point_in_rect(p: [f64; 2], r: [f64; 4]) -> bool {

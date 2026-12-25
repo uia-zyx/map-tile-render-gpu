@@ -183,6 +183,9 @@ fn cpu_budget() -> &'static CpuBudget {
 /// or small meshes stay on the original serial fast path. Worker selection
 /// is only a performance heuristic and cannot change geometry coverage.
 fn desired_workers(vertices: &[Vertex], budget: usize) -> usize {
+    desired_workers_sized(vertices, budget, SIZE as usize)
+}
+fn desired_workers_sized(vertices: &[Vertex], budget: usize, target: usize) -> usize {
     let triangles = vertices.len() / 3;
     if budget < 2 || triangles < 4 {
         return 1;
@@ -190,15 +193,16 @@ fn desired_workers(vertices: &[Vertex], budget: usize) -> usize {
     let sample_count = triangles.min(64);
     let mut sampled_pixels = 0u64;
     let size = SIZE as f32;
+    let limit = target as f32;
     for i in 0..sample_count {
         let at = (i * triangles / sample_count) * 3;
         let t = &vertices[at..at + 3];
         let px = |v: &Vertex| [(v.pos[0] + 1.) * size / 2., (1. - v.pos[1]) * size / 2.];
         let [a, b, c] = [px(&t[0]), px(&t[1]), px(&t[2])];
-        let width = a[0].max(b[0]).max(c[0]).ceil().clamp(0., size)
-            - a[0].min(b[0]).min(c[0]).floor().clamp(0., size);
-        let height = a[1].max(b[1]).max(c[1]).ceil().clamp(0., size)
-            - a[1].min(b[1]).min(c[1]).floor().clamp(0., size);
+        let width = a[0].max(b[0]).max(c[0]).ceil().clamp(0., limit)
+            - a[0].min(b[0]).min(c[0]).floor().clamp(0., limit);
+        let height = a[1].max(b[1]).max(c[1]).ceil().clamp(0., limit)
+            - a[1].min(b[1]).min(c[1]).floor().clamp(0., limit);
         sampled_pixels += (width * height) as u64;
     }
     let average = sampled_pixels / sample_count as u64;
@@ -222,10 +226,24 @@ pub fn cpu_masked(vertices: &[Vertex], masks: &[Coverage]) -> Vec<u8> {
     raster_with_workers(vertices, masks, ticket.count)
 }
 
+/// Expanded CPU viewport; vertices retain the native 256px clip mapping,
+/// so coordinates beyond that native tile are painted at the same scale.
+/// Mask buffers remain native-size only and are intentionally not accepted.
+pub fn cpu_viewport(vertices: &[Vertex], size: u32) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(matches!(size, 256 | 512 | 1024), "unsupported CPU viewport size");
+    if size == SIZE { return Ok(cpu(vertices)); }
+    let size = size as usize;
+    let budget = cpu_budget();
+    let ticket = budget.acquire(desired_workers_sized(vertices, budget.total, size));
+    Ok(raster_with_workers_sized(vertices, &[], ticket.count, size))
+}
+
 fn raster<const TRACK: bool>(vertices: &[Vertex], masks: &[Coverage]) -> (Vec<u8>, RasterWork) {
-    let size = SIZE as usize;
+    raster_sized::<TRACK>(vertices, masks, SIZE as usize)
+}
+fn raster_sized<const TRACK: bool>(vertices: &[Vertex], masks: &[Coverage], size: usize) -> (Vec<u8>, RasterWork) {
     let mut image = vec![[0f32; 4]; size * size * 4];
-    let work = paint_band::<TRACK>(vertices, masks, &mut image, 0);
+    let work = paint_band::<TRACK>(vertices, masks, &mut image, 0, size);
     let mut rgba = vec![0u8; size * size * 4];
     resolve_band(&image, &mut rgba);
     (rgba, work)
@@ -236,17 +254,19 @@ fn raster<const TRACK: bool>(vertices: &[Vertex], masks: &[Coverage]) -> (Vec<u8
 /// existing multisample/RGBA allocation. Global pixel coordinates are used
 /// for edge predicates and mask lookups; no extra per-band image is allocated.
 fn raster_with_workers(vertices: &[Vertex], masks: &[Coverage], workers: usize) -> Vec<u8> {
-    let size = SIZE as usize;
+    raster_with_workers_sized(vertices, masks, workers, SIZE as usize)
+}
+fn raster_with_workers_sized(vertices: &[Vertex], masks: &[Coverage], workers: usize, size: usize) -> Vec<u8> {
     let workers = workers.clamp(1, MAX_TILE_WORKERS.min(size));
     if workers == 1 {
-        return raster::<false>(vertices, masks).0;
+        return raster_sized::<false>(vertices, masks, size).0;
     }
     let rows = size.div_ceil(workers);
     let mut image = vec![[0f32; 4]; size * size * 4];
     let mut rgba = vec![0u8; size * size * 4];
     let stride = rows * size * 4;
     let run_band = |samples: &mut [[f32; 4]], output: &mut [u8], first_y| {
-        paint_band::<false>(vertices, masks, samples, first_y);
+        paint_band::<false>(vertices, masks, samples, first_y, size);
         resolve_band(samples, output);
     };
     let launched = std::thread::scope(|scope| {
@@ -278,8 +298,8 @@ fn paint_band<const TRACK: bool>(
     masks: &[Coverage],
     image: &mut [[f32; 4]],
     first_y: usize,
+    size: usize,
 ) -> RasterWork {
-    let size = SIZE as usize;
     let last_y = first_y + image.len() / (size * 4);
     let mut work = RasterWork::default();
     for t in vertices.chunks_exact(3) {
@@ -299,11 +319,11 @@ fn paint_band<const TRACK: bool>(
         if area < 0. {
             std::mem::swap(&mut b, &mut c)
         }
-        let mnx = a[0].min(b[0]).min(c[0]).floor().clamp(0., SIZE as f32) as usize;
-        let mxx = a[0].max(b[0]).max(c[0]).ceil().clamp(0., SIZE as f32) as usize;
-        let mny = (a[1].min(b[1]).min(c[1]).floor().clamp(0., SIZE as f32) as usize)
+        let mnx = a[0].min(b[0]).min(c[0]).floor().clamp(0., size as f32) as usize;
+        let mxx = a[0].max(b[0]).max(c[0]).ceil().clamp(0., size as f32) as usize;
+        let mny = (a[1].min(b[1]).min(c[1]).floor().clamp(0., size as f32) as usize)
             .max(first_y);
-        let mxy = (a[1].max(b[1]).max(c[1]).ceil().clamp(0., SIZE as f32) as usize)
+        let mxy = (a[1].max(b[1]).max(c[1]).ceil().clamp(0., size as f32) as usize)
             .min(last_y);
         if mnx >= mxx || mny >= mxy {
             continue;
@@ -412,6 +432,36 @@ fn resolve_band(image: &[[f32; 4]], rgba: &mut [u8]) {
 mod tests {
     use super::*;
     use std::{hint::black_box, time::Instant};
+
+    #[test]
+    fn expanded_cpu_viewport_is_native_scale_and_crop_parity() {
+        let coords = [
+            [[20.,20.],[490.,30.],[220.,490.]],
+            [[250.,0.],[510.,250.],[250.,510.]],
+            [[0.,256.],[512.,256.],[0.,512.]],
+        ];
+        let colors = [[0.8,0.2,0.1,0.8],[0.2,0.6,0.8,0.5],[0.4,0.7,0.2,1.]];
+        let mut mesh=Vec::new();
+        for (tri,color) in coords.into_iter().zip(colors) { add(&mut mesh,tri,color,0); }
+        let wide=cpu_viewport(&mesh,512).unwrap();
+        assert_eq!(wide.len(),512*512*4);
+        assert_eq!(wide,raster_with_workers_sized(&mesh,&[],1,512));
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let mut local=Vec::new();
+                for (tri,color) in coords.into_iter().zip(colors) {
+                    let shifted=tri.map(|p|[p[0]-dx as f32*256.,p[1]-dy as f32*256.]);
+                    add(&mut local,shifted,color,0);
+                }
+                let one=cpu(&local);
+                for y in 0..256 {
+                    let src=((dy*256+y)*512+dx*256)*4;
+                    assert_eq!(&wide[src..src+256*4],&one[y*256*4..(y+1)*256*4]);
+                }
+            }
+        }
+        assert!(cpu_viewport(&[],2048).is_err());
+    }
 
     // The existing CI command runs both ignored benchmarks. Serialize them
     // even when the Rust test harness schedules multiple tests concurrently.

@@ -459,10 +459,20 @@ impl Gpu {
         Ok(rgba)
     }
 }
-pub use crate::cpu_raster::{cpu, cpu_masked, unpremultiply};
+pub use crate::cpu_raster::{cpu, cpu_masked, cpu_viewport, unpremultiply};
 pub fn png(rgba: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     PngEncoder::new(&mut out).write_image(rgba, SIZE, SIZE, ColorType::Rgba8.into())?;
+    Ok(out)
+}
+/// Encode a bounded square viewport, preserving the existing PNG encoder
+/// and byte format on native 256px tiles.
+pub fn png_viewport(rgba: &[u8], size: u32) -> Result<Vec<u8>> {
+    anyhow::ensure!(matches!(size, 256 | 512 | 1024)
+        && rgba.len() == size as usize * size as usize * 4, "invalid viewport PNG size");
+    if size == SIZE { return png(rgba); }
+    let mut out = Vec::new();
+    PngEncoder::new(&mut out).write_image(rgba, size, size, ColorType::Rgba8.into())?;
     Ok(out)
 }
 /// Four-bit coverage of a union of polygon triangles. This deliberately
