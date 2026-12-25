@@ -43,10 +43,11 @@ jobs:
           echo "::add-mask::$MAP_READER_PASSWORD"
           export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18084 IMPORT_MODE=replace
           classic="classic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker logs --tail 80 "$classic" || true; docker rm -f "$classic" 2>/dev/null || true; docker compose logs --tail=80 db importer renderer || true; docker compose --profile "*" down -v || true' EXIT
+          trap 'docker logs --tail 80 "$classic" || true; docker rm -f "$classic" 2>/dev/null || true; docker compose -f compose.import.yml logs --tail=80 db importer || true; docker compose logs --tail=80 renderer || true; docker compose --profile "*" down -v || true; docker compose -f compose.import.yml down -v || true' EXIT
           python3 -m unittest -v test_direct_styles
-          docker compose build importer renderer
-          docker compose up -d db
+          docker compose -f compose.import.yml build importer
+          docker compose build renderer
+          docker compose -f compose.import.yml up -d db
           state() { docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT manifest FROM region_control.active'; }
           generation() { state | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])'; }
           # Benchmark the prior released importer from immutable Git history
@@ -71,7 +72,7 @@ jobs:
             docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT pg_database_size(current_database())' > "$RUNNER_TEMP/direct-result/legacy-db-bytes.txt"
           )
           beginning=$(date +%s%N)
-          docker compose run --rm -T importer
+          docker compose -f compose.import.yml run --rm -T importer
           elapsed=$(( ($(date +%s%N)-beginning)/1000000 ))
           echo "$elapsed" > "$RUNNER_TEMP/direct-result/direct-import-ms.txt"
           direct=$(generation)
@@ -99,7 +100,7 @@ jobs:
           grep -Ei 'index scan|bitmap index scan' "$RUNNER_TEMP/direct-result/query-plan.txt"
           docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "SELECT id FROM map_region_$direct.planet_osm_point LIMIT 1"
           if docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "DELETE FROM map_region_$direct.planet_osm_point WHERE false"; then exit 1; fi
-          docker compose run --rm -T importer
+          docker compose -f compose.import.yml run --rm -T importer
           test "$(generation)" = "$direct"
           docker compose up -d --no-deps renderer
           for i in {1..120}; do curl -fsS localhost:18084/healthz >/dev/null && break; sleep 2; done
@@ -111,7 +112,7 @@ jobs:
           # Independent genuine classic default.style import (not custom Flex
           # compatibility columns). Leave its planet_osm_roads untouched.
           docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS hstore; CREATE SCHEMA classic_fixture; CREATE SCHEMA classic_middle;'
-          docker compose run --rm -T --entrypoint osm2pgsql importer --create --slim --drop --output=pgsql --hstore --multi-geometry --output-pgsql-schema=classic_fixture --middle-schema=classic_middle --style=/usr/share/osm2pgsql/default.style --cache=128 --number-processes=2 /data/source.osm.pbf
+          docker compose -f compose.import.yml run --rm -T --entrypoint osm2pgsql importer --create --slim --drop --output=pgsql --hstore --multi-geometry --output-pgsql-schema=classic_fixture --middle-schema=classic_middle --style=/usr/share/osm2pgsql/default.style --cache=128 --number-processes=2 /data/source.osm.pbf
           docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'GRANT USAGE ON SCHEMA classic_fixture TO region_reader; GRANT SELECT ON classic_fixture.planet_osm_point, classic_fixture.planet_osm_line, classic_fixture.planet_osm_polygon TO region_reader;'
           # The renderer cannot query roads, even if it mistakenly tried.
           if docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c 'SELECT 1 FROM classic_fixture.planet_osm_roads LIMIT 1'; then exit 1; fi

@@ -1,0 +1,75 @@
+# Import lifecycle only. Same project, db service, volume and network as compose.yml.
+name: "${COMPOSE_PROJECT_NAME:-map-regional}"
+services:
+  db:
+    image: postgis/postgis:16-3.7
+    environment:
+      POSTGRES_DB: regional
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD}"
+    volumes:
+      - regional_database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d regional"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+    restart: unless-stopped
+  importer:
+    build:
+      context: .
+      dockerfile: Dockerfile.import
+    user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      HOME: /tmp
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: regional
+      PGUSER: postgres
+      PGPASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+      MAP_READER_PASSWORD: "${MAP_READER_PASSWORD:?Set MAP_READER_PASSWORD}"
+      IMPORT_MODE: "${IMPORT_MODE:-append}"
+      OSM_SHA256: "${OSM_SHA256:-}"
+      REGION_BBOX: "${REGION_BBOX:-}"
+      OSM_CACHE_MB: "${OSM_CACHE_MB:-1024}"
+      OSM_THREADS: "${OSM_THREADS:-4}"
+      OSM_MAX_PBF_GIB: "${OSM_MAX_PBF_GIB:-2}"
+      OSM_JOB_TIMEOUT_SECS: "${OSM_JOB_TIMEOUT_SECS:-10800}"
+      OSM_INSPECT_TIMEOUT_SECS: "${OSM_INSPECT_TIMEOUT_SECS:-900}"
+      OSM_NODE_STORE: "${OSM_NODE_STORE:-auto}"
+      OSM_MAX_FLAT_NODES_GIB: "${OSM_MAX_FLAT_NODES_GIB:-256}"
+      OSM_STORE_RESERVE_GIB: "${OSM_STORE_RESERVE_GIB:-1}"
+      OSM_PG_MIN_FREE_GIB: "${OSM_PG_MIN_FREE_GIB:-4}"
+      OSM_PG_SPACE_FACTOR: "${OSM_PG_SPACE_FACTOR:-32}"
+      DEM_MODE: "${DEM_MODE:-auto}"
+      DEM_ACCEPT_COPERNICUS_LICENSE: "${DEM_ACCEPT_COPERNICUS_LICENSE:-0}"
+      DEM_MAX_TILES: "${DEM_MAX_TILES:-16}"
+      DEM_RESOLUTION_M: "${DEM_RESOLUTION_M:-30}"
+      DEM_CONTOUR_INTERVAL_M: "${DEM_CONTOUR_INTERVAL_M:-20}"
+      DEM_FILE: "${DEM_FILE:-}"
+      DEM_MANUAL_ATTRIBUTION: "${DEM_MANUAL_ATTRIBUTION:-}"
+    volumes:
+      - type: bind
+        source: "${OSM_PBF:-./store/vector/region.osm.pbf}"
+        target: /data/source.osm.pbf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEM_DIRECTORY:-./store/raster}"
+        target: /manual-dem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MAP_GENERATIONS_HOST_DIR:-./store/generations}"
+        target: /generations
+        bind:
+          create_host_path: false
+    restart: "no"
+    security_opt: [no-new-privileges:true]
+volumes:
+  regional_database:

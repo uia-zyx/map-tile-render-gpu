@@ -366,10 +366,10 @@ def regional_limits(config: dict) -> tuple[bool,int]:
     return cap>2 or node_mode=="flat",seconds
 
 
-def postgres_free_bytes(docker: Docker, selected: Candidate) -> int:
+def postgres_free_bytes(docker: Docker) -> int:
     # Query only the filesystem capacity from the already-running database
     # container. No DB file reads, Docker socket mount or user-supplied shell.
-    result=docker.compose(["exec","-T","db","df","-Pk","/var/lib/postgresql/data"],selected.env,timeout=30)
+    result=docker.compose(["exec","-T","db","df","-Pk","/var/lib/postgresql/data"],timeout=30)
     lines=result.stdout.strip().splitlines()
     fields=lines[-1].split() if len(lines)==2 else []
     if result.returncode or len(fields)<6 or not fields[3].isdigit():
@@ -380,9 +380,34 @@ def postgres_free_bytes(docker: Docker, selected: Candidate) -> int:
     return available
 
 
-def launch(docker: Docker, selected: Candidate, regional: bool = False, large_import: bool=False, import_seconds: int=10800) -> None:
+def import_region(server: Docker, importer: Docker, large_import: bool=False, import_seconds: int=10800) -> None:
+    # Separate explicit lifecycle. Never stop or replace a running renderer
+    # implicitly; its active generation might be retired on successful import.
+    if active_renderers(server):
+        raise LaunchError("Перед импортом остановите renderer: --example --stop.")
+    db=importer.compose(["up","-d","--wait","--wait-timeout","120","db"],capture=False,timeout=150)
+    if db.returncode:
+        raise LaunchError("PostGIS не прошёл healthcheck.")
+    name="map-region-import-"+uuid.uuid4().hex[:12]
+    args=["run","--rm","--no-deps","-T","--name",name]
+    if large_import:
+        available=postgres_free_bytes(importer)
+        print("Свободно в томе PostGIS:",available,"байт (предварительная проверка, не квота).",flush=True)
+        args+=["-e","MAP_PG_FREE_BYTES="+str(available)]
+    try:
+        imported=importer.compose(args+["importer"],capture=False,timeout=import_seconds+300)
+    except subprocess.TimeoutExpired:
+        # Stop only the uniquely named one-off that this invocation created.
+        importer.cli(["stop","--time","30",name],timeout=45)
+        raise
+    if imported.returncode:
+        raise LaunchError("Импорт региона не завершён; предыдущая карта сохранена.")
+    print("Импорт завершён. PostGIS оставлен запущенным. Запустите сервер отдельно (--example).")
+
+
+def launch(docker: Docker, selected: Candidate) -> None:
     prior = active_renderers(docker, selected.env)
-    obsolete = prior if regional else prior - {selected.service}
+    obsolete = prior - {selected.service}
     if obsolete:
         print("Переключение рендера; останавливается только:", ", ".join(sorted(obsolete)), flush=True)
         try:
@@ -394,40 +419,10 @@ def launch(docker: Docker, selected: Candidate, regional: bool = False, large_im
             restore(docker, prior, selected, new_may_exist=False)
             raise
     try:
-        # Explicit service selection auto-enables that service's profile, not
-        # all profiles with competing published ports. Example dependencies
-        # (PostGIS/importer) are normal compose-managed services.
-        if regional:
-            # Import into the new generation while all existing renderer
-            # processes are stopped. A failed import leaves the old pointer
-            # valid; restart the previously selected renderer on failure.
-            db = docker.compose(["up", "-d", "--wait", "--wait-timeout", "120", "db"],
-                                selected.env, capture=False, timeout=150)
-            if db.returncode:
-                raise LaunchError("PostGIS не прошёл healthcheck.")
-            args=["run","--rm","--no-deps","-T"]
-            name=None
-            if large_import:
-                available=postgres_free_bytes(docker,selected)
-                print("Свободно в томе PostGIS:",available,"байт (предварительная проверка, не квота).",flush=True)
-                name="map-region-import-"+uuid.uuid4().hex[:12]
-                args+=["--name",name,"-e","MAP_PG_FREE_BYTES="+str(available)]
-            try:
-                imported=docker.compose(args+["importer"],selected.env,capture=False,timeout=import_seconds+300)
-            except subprocess.TimeoutExpired:
-                if name:
-                    # Only our explicitly named transient importer, never
-                    # database, existing renderer, or a user's other container.
-                    docker.cli(["stop","--time","30",name],timeout=45)
-                raise
-            if imported.returncode:
-                raise LaunchError("Импорт региона не завершён; предыдущая карта сохранена.")
-            result = docker.compose(["up", "-d", "--no-build", "--no-deps", "--force-recreate",
-                                     "--wait", "--wait-timeout", "300", selected.service],
-                                    selected.env, capture=False, timeout=360)
-        else:
-            result = docker.compose(["up", "-d", "--no-build", "--wait", "--wait-timeout", "300", selected.service],
-                                    selected.env, capture=False, timeout=360)
+        # Both server Compose files contain only rendering dependencies; the
+        # regional DB service is shared and the importer is never invoked here.
+        result = docker.compose(["up", "-d", "--no-build", "--wait", "--wait-timeout", "300", selected.service],
+                                selected.env, capture=False, timeout=360)
         if result.returncode:
             raise LaunchError("Запуск выбранного renderer не прошёл healthcheck.")
         if active_renderers(docker, selected.env) != {selected.service}:
@@ -449,7 +444,8 @@ def stop_renderers(docker: Docker) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--example", action="store_true", help="запуск регионального примера")
+    p.add_argument("--example", action="store_true", help="запуск сервера регионального примера (без импорта)")
+    p.add_argument("--import-only", action="store_true", help="явный импорт региона без запуска renderer; требует --example")
     p.add_argument("--mode", choices=["auto", "cpu", "nvidia", "amd", "intel", "wslg-gl", "cuda"], default="auto")
     p.add_argument("--require-gpu", action="store_true", help="запрет CPU fallback в auto")
     p.add_argument("--allow-wslg", action="store_true", help="разрешить экспериментальный WSLg probe с X11 socket")
@@ -460,6 +456,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--skip-build", action="store_true", help="использовать ранее собранный образ")
     p.add_argument("--project-name", help="явное имя существующего Compose проекта")
     args = p.parse_args(argv)
+    if args.import_only and (not args.example or args.stop or args.probe_only or args.require_gpu or args.mode != "auto" or args.drm_device or args.allow_wslg):
+        p.error("--import-only требует --example и не совмещается с выбором/диагностикой renderer")
     if args.stop and (args.probe_only or args.require_gpu or args.mode != "auto" or args.drm_device or args.allow_wslg):
         p.error("--stop не совмещается с выбором/диагностикой GPU")
     if args.project_name and not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", args.project_name):
@@ -472,6 +470,16 @@ def main(argv: list[str] | None = None) -> int:
     file = root / ("examples/compose.yml" if args.example else "compose.yml")
     docker = Docker(file, args.project_name)
     try:
+        if args.import_only:
+            importer = Docker(root / "examples/compose.import.yml", args.project_name)
+            config = importer.compose(["config", "--format", "json"], timeout=30)
+            if config.returncode:
+                raise LaunchError("Compose config импортёра не прошёл проверку.")
+            large_import, import_seconds = regional_limits(json.loads(config.stdout))
+            if not args.skip_build and importer.compose(["build", "importer"],capture=False).returncode:
+                raise LaunchError("Сборка Docker образа импортёра не прошла.")
+            import_region(docker, importer, large_import, import_seconds)
+            return 0
         wsl, local_paths = daemon_facts(docker)
         if args.stop:
             stop_renderers(docker)
@@ -481,13 +489,12 @@ def main(argv: list[str] | None = None) -> int:
             raise LaunchError("Compose config не прошёл проверку.")
         resolved=json.loads(config.stdout)
         mode, strict, backend = selection_from_config(resolved, args.mode, args.require_gpu)
-        large_import,import_seconds=regional_limits(resolved) if args.example else (False,10800)
         if mode in ("cpu", "cuda") and args.drm_device:
             raise LaunchError("Профиль CPU несовместим с --drm-device; выберите GPU явно.")
         strict = strict or bool(args.drm_device)
         choices = candidates(mode, local_paths, wsl, args.allow_wslg, args.drm_device, args.render_gid, backend=backend)
         if not args.skip_build:
-            services = ["renderer-cuda" if mode == "cuda" else "renderer"] + (["importer"] if args.example and not args.probe_only else [])
+            services = ["renderer-cuda" if mode == "cuda" else "renderer"]
             print("Сборка образа(ов) один раз:", ", ".join(services), flush=True)
             if docker.compose(["build", *services], capture=False).returncode:
                 raise LaunchError("Сборка Docker образа не прошла.")
@@ -495,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.probe_only:
             print("Только диагностика. Сервис не запускался и не останавливался:", selected.service)
             return 0
-        launch(docker, selected, regional=args.example,large_import=large_import,import_seconds=import_seconds)
+        launch(docker, selected)
         print("Адрес настроен в Compose (региональный пример по умолчанию :8082, основной :8080).")
         return 0
     except (LaunchError, ValueError, OSError, subprocess.TimeoutExpired) as e:

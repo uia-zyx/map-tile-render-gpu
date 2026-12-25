@@ -49,7 +49,7 @@ python3 tools/start_renderer.py --probe-only
 python3 tools/start_renderer.py --stop
 ```
 
-There is one Compose in the root and one under `examples/`. CPU, WGPU NVIDIA/DRM, WSLg and CUDA profiles are selected after hardware checks. Automatic mode can use CPU; strict GPU mode fails if a supported hardware adapter is unavailable. Do not start all GPU profiles simultaneously: renderer services share the configured port. Direct `docker compose up --build` starts the basic profile and does not perform the launcher's automatic hardware selection. Projects and PostgreSQL volumes are preserved while switching.
+There is one root Compose. The regional example has two separate files: `examples/compose.import.yml` for importing, and `examples/compose.yml` for serving. Both share the same project, PostgreSQL service, named volume, network and host store. CPU, WGPU NVIDIA/DRM, WSLg and CUDA profiles are selected after hardware checks. Automatic mode can use CPU; strict GPU mode fails if a supported hardware adapter is unavailable. Do not start all GPU profiles simultaneously: renderer services share the configured port. Direct `docker compose up --build` starts the basic profile and does not perform the launcher's automatic hardware selection. Projects and PostgreSQL volumes are preserved while switching.
 
 ## Regional example
 
@@ -71,11 +71,13 @@ DEM_ACCEPT_COPERNICUS_LICENSE=1
 From the repository root:
 
 ```sh
+python3 tools/start_renderer.py --example --import-only
 python3 tools/start_renderer.py --example
-# Windows: py -3 tools/start_renderer.py --example
+# Windows: py -3 tools/start_renderer.py --example --import-only
+#          py -3 tools/start_renderer.py --example
 ```
 
-Studio defaults to <http://localhost:8082/> after successful preparation. Check initial import progress with `docker compose logs -f importer` from the `examples` directory. Stop the example via `python3 tools/start_renderer.py --example --stop` before changing the region. If import fails, retain previous data, restore a known-good input/configuration and retry; do not delete volumes or use `down -v` as a repair.
+Studio defaults to <http://localhost:8082/> after successful preparation. The server-only invocation never starts the importer or reads the input PBF. Alternatively run `docker compose -f compose.import.yml run --rm --build importer` and then `docker compose up -d --build renderer` from `examples`. For a detached named import, use `docker compose -f compose.import.yml up -d --build` and `docker compose -f compose.import.yml logs -f importer`. Stop the example via `python3 tools/start_renderer.py --example --stop` before changing the region. If import fails, retain previous data, restore a known-good input/configuration and retry; do not delete volumes or use `down -v` as a repair.
 
 See [the current regional example configuration](examples/README.md) for precise import limits, manual DEM paths, storage, backup/migration and local secret handling. Files and project data reside in the example's `store` directory, while PostgreSQL uses a separate named volume. Live renderer output reflects the prepared data, not a third-party basemap.
 

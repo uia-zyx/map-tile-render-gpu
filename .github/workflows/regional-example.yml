@@ -28,15 +28,43 @@ jobs:
           export OSM_PBF="$dir/first.osm.pbf" DEM_ACCEPT_COPERNICUS_LICENSE=1 OSM_CACHE_MB=128 OSM_THREADS=2
           export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
           export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18082 IMPORT_MODE=append DEM_MODE=auto MAP_MVT_ENABLE=1
-          trap 'docker compose logs --tail=80 db importer renderer || true; docker compose --profile "*" down -v || true' EXIT
+          trap 'docker compose -f compose.import.yml logs --tail=80 db importer || true; docker compose logs --tail=80 renderer || true; docker compose --profile "*" down -v || true; docker compose -f compose.import.yml down -v || true' EXIT
           docker compose config --quiet
-          docker compose up --build -d
-          docker compose run --rm --no-deps -T --entrypoint python3 importer -m unittest -v test_regional_data
-          for i in {1..120}; do curl -fsS localhost:18082/healthz >/dev/null && break; sleep 2; done
-          curl -fsS localhost:18082/healthz
+          docker compose -f compose.import.yml config --quiet
+          docker compose build renderer
+          # Serving without an activated generation fails clearly and never imports.
+          if docker compose run --rm --no-deps -T renderer > "$dir/unready.log" 2>&1; then exit 1; fi
+          grep -q 'No validated active regional generation' "$dir/unready.log"
+          docker compose -f compose.import.yml run --rm --build -T importer
+          docker compose -f compose.import.yml run --rm --no-deps -T --entrypoint python3 importer -m unittest -v test_regional_data
           state() { docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT manifest FROM region_control.active'; }
           generation() { state | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])'; }
           first=$(generation)
+          original_db=$(docker compose -f compose.import.yml ps -q db)
+          test -n "$original_db"
+          original_volume=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$original_db")
+          test -n "$original_volume"
+          original_network=$(docker inspect --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$original_db")
+          test -n "$original_network"
+          # The import-only source path no longer exists. Server Compose and
+          # launcher must not bind, read, recreate or invoke an importer.
+          mv "$dir/first.osm.pbf" "$dir/first.saved.osm.pbf"
+          test ! -e "$OSM_PBF"
+          docker compose up -d --no-build renderer
+          for i in {1..120}; do curl -fsS localhost:18082/healthz >/dev/null && break; sleep 2; done
+          curl -fsS localhost:18082/healthz
+          test "$(docker compose ps -q db)" = "$original_db"
+          test "$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$(docker compose ps -q db)")" = "$original_volume"
+          test "$(docker inspect --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$(docker compose ps -q db)")" = "$original_network"
+          test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=importer")"
+          test "$(generation)" = "$first"
+          # Repeated server start remains a serve-only operation.
+          docker compose up -d --no-build renderer
+          test "$(docker compose ps -q db)" = "$original_db"
+          test "$(generation)" = "$first"
+          test ! -e "$OSM_PBF"
+          test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=importer")"
+          echo "Split Compose reused exact database container, volume and network; server started and restarted without input PBF or importer."
           test "$(cat store/generations/active)" = "$first"
           test -s "store/generations/$first/vector/source.osm.pbf"
           test -s "store/generations/$first/vector/contours.geojson"
@@ -60,11 +88,12 @@ jobs:
           PY
           /usr/bin/python3 regional_smoke.py http://localhost:18082 "$RUNNER_TEMP/region-result/first.png"
           /usr/bin/python3 regional_mvt_smoke.py http://localhost:18082
+          mv "$dir/first.saved.osm.pbf" "$dir/first.osm.pbf"
           docker compose stop renderer
-          docker compose run --rm -T importer
+          docker compose -f compose.import.yml run --rm -T importer
           test "$(generation)" = "$first"
           export OSM_PBF="$dir/second.osm.pbf"
-          docker compose run --rm -T importer
+          docker compose -f compose.import.yml run --rm -T importer
           append=$(generation)
           test "$append" != "$first"
           test "$(cat store/generations/active)" = "$append"
@@ -78,11 +107,11 @@ jobs:
           assert b["terrain"]["coverage_fraction"]>=.995
           assert b["snapshot"]["counts"]["nodes"]>a["snapshot"]["counts"]["nodes"]
           PY
-          docker compose run --rm -T importer
+          docker compose -f compose.import.yml run --rm -T importer
           test "$(generation)" = "$append"
           # Invalid expected checksum and missing manual DEM must never activate.
-          if OSM_SHA256=0000000000000000000000000000000000000000000000000000000000000000 docker compose run --rm -T importer; then exit 1; fi
-          if DEM_MODE=manual DEM_FILE=missing.tif DEM_MANUAL_ATTRIBUTION=Fixture docker compose run --rm -T importer; then exit 1; fi
+          if OSM_SHA256=0000000000000000000000000000000000000000000000000000000000000000 docker compose -f compose.import.yml run --rm -T importer; then exit 1; fi
+          if DEM_MODE=manual DEM_FILE=missing.tif DEM_MANUAL_ATTRIBUTION=Fixture docker compose -f compose.import.yml run --rm -T importer; then exit 1; fi
           test "$(generation)" = "$append"
           # A trusted test-only Flex mount deliberately fails AFTER real
           # osm2pgsql commits staging. This proves activation rollback and
@@ -91,16 +120,16 @@ jobs:
           # importer fails after osm2pgsql completes and must clean staging.
           sed '/^function osm2pgsql.process_node(o)/,$d' flex.lua > "$dir/failing-flex.lua"
           printf '%s\n' 'function osm2pgsql.process_node(o) end' 'function osm2pgsql.process_way(o) end' 'function osm2pgsql.process_relation(o) end' >> "$dir/failing-flex.lua"
-          if IMPORT_MODE=replace DEM_MODE=off docker compose run --rm -T -v "$dir/failing-flex.lua:/app/flex.lua:ro" importer; then exit 1; fi
+          if IMPORT_MODE=replace DEM_MODE=off docker compose -f compose.import.yml run --rm -T -v "$dir/failing-flex.lua:/app/flex.lua:ro" importer; then exit 1; fi
           test "$(generation)" = "$append"
           docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT count(*) FROM region_control.staged' | grep -qx 0
           # Explicit override must be bounded by actual node extent.
-          if REGION_BBOX=0,0,1,1 docker compose run --rm -T importer; then exit 1; fi
+          if REGION_BBOX=0,0,1,1 docker compose -f compose.import.yml run --rm -T importer; then exit 1; fi
           test "$(generation)" = "$append"
           # Test cleanup preserves unrelated operator-owned tables.
           docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U postgres -d regional -c "CREATE TABLE public.keep_me (data text); INSERT INTO public.keep_me VALUES ('preserve');"
           export IMPORT_MODE=replace
-          docker compose run --rm -T importer
+          docker compose -f compose.import.yml run --rm -T importer
           replace=$(generation)
           test "$(cat store/generations/active)" = "$replace"
           test ! -e "store/generations/$append"
@@ -109,20 +138,26 @@ jobs:
           # A same-source explicit display/DEM extent changes only the
           # operator-selected coverage, not the original PBF digest/range.
           region_bbox=$(state | python3 -c 'import json,sys; w,s,e,n=json.load(sys.stdin)["inputs"][0]["actual_node_bbox"]; pad=.05; print(",".join(map(str,[w+pad*(e-w),s+pad*(n-s),e-pad*(e-w),n-pad*(n-s)])))')
-          REGION_BBOX="$region_bbox" docker compose run --rm -T importer
+          REGION_BBOX="$region_bbox" docker compose -f compose.import.yml run --rm -T importer
           state | python3 -c 'import json,sys; p=json.load(sys.stdin); i=p["inputs"][0]; assert i["bbox_basis"].startswith("operator override") and i["actual_node_bbox"]!=i["region_bbox"] and p["bbox"]==list(map(float,sys.argv[1].split(",")))' "$region_bbox"
           docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT data FROM public.keep_me' | grep -qx preserve
           # Actual old generation schemas removed on normal success.
           docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT count(*) FROM pg_namespace WHERE nspname IN ('map_region_$first','map_region_$append')" | grep -qx 0
           # Reset source to A, restoring coverage of the validated city map.
           export OSM_PBF="$dir/first.osm.pbf"
-          docker compose run --rm -T importer
+          docker compose -f compose.import.yml run --rm -T importer
           docker compose up -d --no-deps --force-recreate renderer
           for i in {1..120}; do curl -fsS localhost:18082/healthz >/dev/null && break; sleep 2; done
           /usr/bin/python3 regional_smoke.py http://localhost:18082 "$RUNNER_TEMP/region-result/replaced.png"
           cmp "$RUNNER_TEMP/region-result/first.png" "$RUNNER_TEMP/region-result/replaced.png"
-          # Exact configured regional CPU launcher switches services, not volumes.
+          # Exact configured regional CPU launcher switches services only.
+          before_switch=$(generation)
+          mv "$dir/first.osm.pbf" "$dir/first.saved.osm.pbf"
           /usr/bin/python3 ../tools/start_renderer.py --example --mode cpu --skip-build --project-name "$COMPOSE_PROJECT_NAME"
+          test "$(generation)" = "$before_switch"
+          test ! -e "$OSM_PBF"
+          test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=importer")"
+          mv "$dir/first.saved.osm.pbf" "$dir/first.osm.pbf"
           docker compose --profile '*' ps --services --status running | grep -x renderer-cpu
           test "$(docker compose exec -T renderer-cpu cat /app/projects/.host-store-smoke)" = persisted
           /usr/bin/python3 regional_smoke.py http://localhost:18082 "$RUNNER_TEMP/region-result/restarted.png"
@@ -138,7 +173,7 @@ jobs:
           osmium cat "$dir/wide.osm" -o "$dir/wide.osm.pbf"
           docker compose --profile '*' stop renderer-cpu
           export OSM_PBF="$dir/wide.osm.pbf" DEM_MODE=auto IMPORT_MODE=replace
-          docker compose run --rm -T importer
+          docker compose -f compose.import.yml run --rm -T importer
           wide=$(generation)
           state | python3 -c 'import json,sys; p=json.load(sys.stdin); assert p["snapshot"]["actual_node_bbox"][2]-p["snapshot"]["actual_node_bbox"][0]>12 and p["terrain"]["mode"]=="off" and p["terrain"]["requested_mode"]=="auto" and "12°" in p["terrain"]["reason"]'
           test ! -e "store/generations/$wide/raster/dem.tif"
@@ -162,12 +197,12 @@ jobs:
           # Append same wide snapshot with a small explicit region in Tula:
           # real local DEM, no destructive re-extraction of the east node.
           export IMPORT_MODE=append REGION_BBOX=37.59,54.17,37.65,54.22
-          docker compose run --rm -T importer
+          docker compose -f compose.import.yml run --rm -T importer
           bounded=$(generation)
           state | python3 -c 'import json,sys; p=json.load(sys.stdin); assert p["bbox"]==[37.59,54.17,37.65,54.22] and p["snapshot"]["actual_node_bbox"][2]>51 and p["terrain"]["mode"]=="auto" and p["terrain"]["coverage_fraction"]>=.995'
           cmp "$dir/wide.osm.pbf" "store/generations/$bounded/vector/source.osm.pbf"
           docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT count(*) FROM map_region_$bounded.planet_osm_point WHERE name IN ('West test','East test')" | grep -qx 2
-          docker compose run --rm -T importer
+          docker compose -f compose.import.yml run --rm -T importer
           test "$(generation)" = "$bounded"
           docker compose up -d --no-deps --force-recreate renderer
           for i in {1..120}; do curl -fsS localhost:18082/healthz >/dev/null && break; sleep 2; done
@@ -190,10 +225,12 @@ jobs:
           export OSM_PBF="$dir/flat.osm.pbf" DEM_MODE=off IMPORT_MODE=replace OSM_NODE_STORE=flat OSM_MAX_PBF_GIB=4 OSM_PG_MIN_FREE_GIB=1
           unset REGION_BBOX
           # Deliberately missing/insufficient evidence must leave current map.
-          if docker compose run --rm -T importer; then exit 1; fi
-          if docker compose run --rm -T -e MAP_PG_FREE_BYTES=1024 importer; then exit 1; fi
+          if docker compose -f compose.import.yml run --rm -T importer; then exit 1; fi
+          if docker compose -f compose.import.yml run --rm -T -e MAP_PG_FREE_BYTES=1024 importer; then exit 1; fi
           test "$(generation)" = "$bounded"
           test "$(cat store/generations/active)" = "$bounded"
+          /usr/bin/python3 ../tools/start_renderer.py --example --stop --project-name "$COMPOSE_PROJECT_NAME"
+          /usr/bin/python3 ../tools/start_renderer.py --example --import-only --skip-build --project-name "$COMPOSE_PROJECT_NAME"
           /usr/bin/python3 ../tools/start_renderer.py --example --mode cpu --skip-build --project-name "$COMPOSE_PROJECT_NAME"
           flat=$(generation)
           test "$flat" != "$bounded"

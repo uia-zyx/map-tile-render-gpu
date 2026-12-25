@@ -124,9 +124,10 @@ CPU — независимый путь рендера. wgpu используе�
 
 ## Запуск
 
-Необходимы Docker Compose 2.24.4+ и Python 3.10+. В корне и в
-`examples/` ровно по одному `compose.yml`. CPU, WGPU NVIDIA/DRM,
-WSLg и CUDA выбираются из его профилей. Для автоматической проверки
+Необходимы Docker Compose 2.24.4+ и Python 3.10+. В корне один `compose.yml`.
+Региональный пример использует два файла: `examples/compose.import.yml`
+для импорта и `examples/compose.yml` для независимого запуска сервера.
+CPU, WGPU NVIDIA/DRM, WSLg и CUDA выбираются из серверных профилей. Для автоматической проверки
 устройств и безопасного переключения используйте launcher; не запускайте
 все профили одновременно, так как рендереры используют общий порт.
 
@@ -135,6 +136,7 @@ Linux / WSL2:
 ```sh
 python3 tools/start_renderer.py
 # Региональный пример — предварительно заполните examples/.env:
+python3 tools/start_renderer.py --example --import-only
 python3 tools/start_renderer.py --example
 ```
 
@@ -142,6 +144,7 @@ Windows PowerShell:
 
 ```powershell
 py -3 tools/start_renderer.py
+py -3 tools/start_renderer.py --example --import-only
 py -3 tools/start_renderer.py --example
 ```
 
@@ -156,7 +159,7 @@ python3 tools/start_renderer.py --require-gpu
 python3 tools/start_renderer.py --probe-only
 ```
 
-Launcher выбирает подходящий профиль одного Compose проекта после реальной проверки адаптера. Автоматический режим допускает CPU при отсутствии аппаратного адаптера; строгий GPU-режим сообщает об ошибке. Проекты и PostGIS volumes не удаляются при переключении. Обычный `docker compose up --build` запускает безопасный базовый профиль; не запускайте все GPU-профили одновременно.
+Launcher выбирает подходящий профиль одного Compose проекта после реальной проверки адаптера. Автоматический режим допускает CPU при отсутствии аппаратного адаптера; строгий GPU-режим сообщает об ошибке. Проекты и PostGIS volumes не удаляются при переключении. Обычный `docker compose up --build` запускает базовый серверный профиль без импорта; не запускайте все GPU-профили одновременно.
 
 - [Региональный пример: ваш PBF, PostGIS, автоматический DEM и стили](examples/README.md)
 - [Windows / WSL2 и GPU-диагностика](docs/windows-gpu.md)

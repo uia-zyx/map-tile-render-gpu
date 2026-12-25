@@ -249,43 +249,55 @@ class LauncherTests(unittest.TestCase):
                 if "run" in args and "importer" in args:
                     self.import_timeout=timeout
                 return super().compose(args,env,capture,timeout)
-        fake=DiskDocker(active=["renderer-cpu","db"])
+        server=FakeDocker(active=["db"])
+        importer=DiskDocker(active=["db"])
         self.assertEqual(start.regional_limits({"services":{"importer":{"environment":{"OSM_MAX_PBF_GIB":"128","OSM_JOB_TIMEOUT_SECS":"43200"}}}}),(True,43200))
-        start.launch(fake,start.CPU,regional=True,large_import=True,import_seconds=43200)
-        cmds=[c[0] for c in fake.calls]
+        start.import_region(server,importer,large_import=True,import_seconds=43200)
+        cmds=[c[0] for c in importer.calls]
         run=next(c for c in cmds if "run" in c and "importer" in c)
         self.assertIn("MAP_PG_FREE_BYTES=20480000000",run)
         self.assertTrue(run[run.index("--name")+1].startswith("map-region-import-"))
-        self.assertEqual(fake.import_timeout,43500)
+        self.assertEqual(importer.import_timeout,43500)
         self.assertLess(cmds.index(("exec","-T","db","df","-Pk","/var/lib/postgresql/data")),cmds.index(run))
+        self.assertFalse(any("up" in c[0] or "stop" in c[0] for c in server.calls))
+        self.assertEqual(importer.active,{"db"})
         with self.assertRaises(start.LaunchError):
-            start.launch(FakeDocker(active=["renderer-cpu","db"]),start.CPU,regional=True,large_import=True)
+            start.import_region(server,FakeDocker(active=["db"]),large_import=True)
         for cfg in ({"OSM_MAX_PBF_GIB":"513"},{"OSM_JOB_TIMEOUT_SECS":"604801"},{"OSM_NODE_STORE":"unknown"}):
             with self.assertRaises(start.LaunchError):start.regional_limits({"services":{"importer":{"environment":cfg}}})
 
-    def test_regional_restart_stages_before_renderer_and_keeps_db(self):
+    def test_regional_server_never_imports_and_keeps_db(self):
         fake=FakeDocker(active=["renderer-cpu","db"])
-        start.launch(fake,start.CPU,regional=True)
+        start.launch(fake,start.CPU)
         cmds=[c[0] for c in fake.calls]
-        stop=cmds.index(("--profile","*","stop","renderer-cpu"))
-        stage=cmds.index(("run","--rm","--no-deps","-T","importer"))
-        deploy=next(i for i,c in enumerate(cmds) if "--force-recreate" in c)
-        self.assertLess(stop,stage)
-        self.assertLess(stage,deploy)
+        self.assertFalse(any("importer" in c or "stop" in c or "run" in c for c in cmds))
         self.assertEqual(fake.active,{"renderer-cpu","db"})
 
-    def test_failed_regional_import_restores_previous_renderer(self):
-        class FailedImporter(FakeDocker):
-            def compose(self,args,env=None,capture=True,timeout=None):
-                if "run" in args and "importer" in args:
-                    self.calls.append((tuple(args),env))
-                    return result(1)
-                return super().compose(args,env,capture,timeout)
-        fake=FailedImporter(active=["renderer-nvidia","db"])
+    def test_import_only_refuses_running_renderer_without_touching_importer(self):
+        server=FakeDocker(active=["renderer-nvidia","db"])
+        importer=FakeDocker(active=["db"])
         with self.assertRaises(start.LaunchError):
-            start.launch(fake,start.CPU,regional=True)
-        self.assertEqual(fake.active,{"renderer-nvidia","db"})
-        self.assertFalse(any("--force-recreate" in c[0] for c in fake.calls))
+            start.import_region(server,importer)
+        self.assertEqual(server.active,{"renderer-nvidia","db"})
+        self.assertEqual(importer.calls,[])
+
+    def test_main_import_only_uses_import_file_and_never_probes_gpu(self):
+        server=FakeDocker(active=["db"])
+        importer=FakeDocker(active=["db"])
+        old=importer.compose
+        def compose(args,*a,**kw):
+            if args[0]=="config":return result(stdout=json.dumps({"services":{"db":{},"importer":{"environment":{}}}}))
+            return old(args,*a,**kw)
+        importer.compose=compose
+        with (patch.object(start,"Docker",side_effect=[server,importer]) as factory,
+              patch.object(start,"daemon_facts") as probe,
+              patch.object(start,"choose") as choose):
+            self.assertEqual(start.main(["--example","--import-only"]),0)
+        self.assertEqual([x.args[0].name for x in factory.call_args_list],["compose.yml","compose.import.yml"])
+        probe.assert_not_called();choose.assert_not_called()
+        self.assertIn((("build","importer"),None),importer.calls)
+        self.assertTrue(any("run" in c[0] and "importer" in c[0] for c in importer.calls))
+        self.assertFalse(any("up" in c[0] for c in server.calls))
 
     def test_same_renderer_does_not_stop(self):
         fake=FakeDocker(active=["renderer-cpu","db"])
