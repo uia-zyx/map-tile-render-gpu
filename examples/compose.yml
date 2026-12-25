@@ -58,7 +58,8 @@ services:
       MAP_AI_PDF_VISION: "${MAP_AI_PDF_VISION:-0}"
       MAP_AI_UI_CONFIG: "${MAP_AI_UI_CONFIG:-0}"
       MAP_AI_UI_TRUSTED_PROXY_IP: "${MAP_AI_UI_TRUSTED_PROXY_IP:-}"
-      MAP_EXAMPLE_SEED_PRESETS: "${MAP_EXAMPLE_SEED_PRESETS:-0}"
+      # Populate selectable example projects only when they are missing; explicit 0 disables it.
+      MAP_EXAMPLE_SEED_PRESETS: "${MAP_EXAMPLE_SEED_PRESETS:-1}"
     volumes:
       - type: bind
         source: "${MAP_GENERATIONS_HOST_DIR:-./store/generations}"
