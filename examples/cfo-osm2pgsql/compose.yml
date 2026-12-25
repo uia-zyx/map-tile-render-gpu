@@ -1,0 +1,76 @@
+services:
+  db:
+    image: postgis/postgis:16-3.7
+    environment:
+      POSTGRES_DB: cfo_demo
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD}"
+    volumes:
+      - cfo_database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d cfo_demo"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+    restart: unless-stopped
+  importer:
+    build:
+      context: .
+      dockerfile: Dockerfile.import
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: cfo_demo
+      PGUSER: postgres
+      PGPASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+      MAP_READER_PASSWORD: "${MAP_READER_PASSWORD:?Set MAP_READER_PASSWORD}"
+      OSM_SHA256: "${OSM_SHA256:?Set SHA256 of verified source PBF}"
+      OSM_CACHE_MB: "${OSM_CACHE_MB:-1024}"
+      OSM_THREADS: "${OSM_THREADS:-4}"
+    volumes:
+      - type: bind
+        source: "${OSM_PBF:?Set path to regional PBF}"
+        target: /data/source.osm.pbf
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: "no"
+    security_opt: [no-new-privileges:true]
+  renderer:
+    image: "${MAP_RENDER_IMAGE:-map-tile-render-gpu:local}"
+    build:
+      context: ../..
+    depends_on:
+      importer:
+        condition: service_completed_successfully
+    environment:
+      MAP_RENDERER: "${MAP_RENDERER:-auto}"
+      MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
+      MAP_REQUIRE_HARDWARE_GPU: "${MAP_REQUIRE_HARDWARE_GPU:-0}"
+      MAP_CONFIG: /app/cfo/config.json
+      MAP_PROJECTS_DIR: /app/projects
+      MAP_PATTERNS_DIR: /app/projects/.patterns
+      MAP_CFO_DSN: "host=db port=5432 dbname=cfo_demo user=cfo_reader password=${MAP_READER_PASSWORD:?Set MAP_READER_PASSWORD} sslmode=disable"
+      MAP_ALLOWED_HOSTS: "${MAP_ALLOWED_HOSTS:-}"
+      MAP_ALLOWED_ORIGINS: "${MAP_ALLOWED_ORIGINS:-}"
+      MAP_AI_ENABLE: "0"
+      MAP_EXAMPLE_SEED_PRESETS: "0"
+    volumes:
+      - type: bind
+        source: "${OSM_CONFIG:-./config.json}"
+        target: /app/cfo/config.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./paper-background.geojson:/app/cfo/paper-background.geojson:ro
+      - cfo_projects:/app/projects
+    ports:
+      - "127.0.0.1:${MAP_EXAMPLE_PORT:-8082}:8080"
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+volumes:
+  cfo_database:
+  cfo_projects:

@@ -1,0 +1,125 @@
+name: Regional osm2pgsql example
+on:
+  push:
+    paths:
+      - 'examples/cfo-osm2pgsql/**'
+      - '.github/workflows/regional-osm.yml'
+  pull_request:
+    paths:
+      - 'examples/cfo-osm2pgsql/**'
+      - '.github/workflows/regional-osm.yml'
+  workflow_dispatch:
+jobs:
+  real-regional-example:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+        working-directory: examples/cfo-osm2pgsql
+    steps:
+      - uses: actions/checkout@v4
+      - name: Acquire verified public Tula extract; explicit diagnostic fallback
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cfo"
+          url=https://geo2day.com/russia/central_federal_district/tula_oblast
+          pbf="$RUNNER_TEMP/cfo/tula_oblast.pbf"
+          source=tula
+          if curl --fail --location --retry 2 --connect-timeout 15 --max-time 120 --max-filesize 73400320 --output "$pbf" "$url.pbf" &&
+             curl --fail --location --retry 2 --connect-timeout 15 --max-time 30 --max-filesize 4096 --output "$pbf.md5" "$url.md5"; then
+            md5=$(head -c 32 "$pbf.md5")
+            [[ "$md5" =~ ^[[:xdigit:]]{32}$ ]]
+            test "$md5" = "$(md5sum "$pbf" | cut -d' ' -f1)"
+            echo "Verified GEO2day Tula MD5=$md5, bytes=$(stat -c%s "$pbf")"
+          else
+            source=diagnostic-monaco
+            pbf="$(realpath ../osm-postgis/data/monaco-261222.osm.pbf)"
+            echo "::warning::Tula provider unavailable; ONLY Monaco diagnostic will be tested"
+          fi
+          sha=$(sha256sum "$pbf" | cut -d' ' -f1)
+          echo "Input=$source sha256=$sha"
+          pwd_admin=$(openssl rand -hex 24)
+          pwd_reader=$(openssl rand -hex 24)
+          echo "::add-mask::$pwd_admin"
+          echo "::add-mask::$pwd_reader"
+          {
+            echo "POSTGRES_PASSWORD=$pwd_admin"
+            echo "MAP_READER_PASSWORD=$pwd_reader"
+            echo "OSM_PBF=$pbf"
+            echo "OSM_SHA256=$sha"
+            echo "OSM_CACHE_MB=1024"
+            echo "OSM_THREADS=4"
+            echo "MAP_RENDERER=cpu"
+            echo "MAP_EXAMPLE_PORT=18082"
+            echo "OSM_CONFIG=./config.local.json"
+          } > .env
+          echo "REGIONAL_SOURCE=$source" >> "$GITHUB_ENV"
+          python3 - "$source" <<'PY'
+          import json,sys
+          from pathlib import Path
+          config=json.loads(Path('config.json').read_text())
+          if sys.argv[1]=='diagnostic-monaco':
+              config['view']={'lon':7.4245,'lat':43.7384,'zoom':15}
+              config['attribution']='© OpenStreetMap contributors (ODbL 1.0); Monaco fixture diagnostic, not Tula'
+              config['catalog']['sources'][0]['title']='Monaco fixture diagnostic'
+          Path('config.local.json').write_text(json.dumps(config))
+          PY
+      - name: Actual osm2pgsql Flex and PostGIS import, repeat and size
+        run: |
+          set -euo pipefail
+          docker compose -p cfo-ci up -d --wait db
+          docker compose -p cfo-ci run --build --rm importer
+          docker compose -p cfo-ci run --rm importer | tee "$RUNNER_TEMP/cfo/repeat.log"
+          grep 'SKIP: verified snapshot already imported' "$RUNNER_TEMP/cfo/repeat.log"
+          if docker compose -p cfo-ci run --rm -e OSM_SHA256=$(printf '%064d' 0) importer; then
+            echo "Bad digest unexpectedly accepted"; exit 1
+          fi
+          docker compose -p cfo-ci exec -T db psql -X -U postgres -d cfo_demo < verify.sql | tee "$RUNNER_TEMP/cfo/database-evidence.txt"
+          # Reader can SELECT the catalogue but cannot query raw data or write.
+          set -a; source .env; set +a
+          docker compose -p cfo-ci exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U cfo_reader -d cfo_demo -v ON_ERROR_STOP=1 -c 'SELECT id FROM map_cfo.areas LIMIT 1'
+          if docker compose -p cfo-ci exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U cfo_reader -d cfo_demo -v ON_ERROR_STOP=1 -c 'SELECT tags FROM cfo_raw.nodes LIMIT 1'; then exit 1; fi
+          if docker compose -p cfo-ci exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U cfo_reader -d cfo_demo -v ON_ERROR_STOP=1 -c 'DELETE FROM map_cfo.areas WHERE false'; then exit 1; fi
+          if [[ "$REGIONAL_SOURCE" == tula ]]; then
+            count=$(docker compose -p cfo-ci exec -T db psql -XAt -U postgres -d cfo_demo -c "SELECT count(*) FROM map_cfo.areas WHERE kind='building'")
+            test "$count" -gt 100000
+            # Actual city and nearest village/hamlet with a footprint in the same neighbourhood.
+            docker compose -p cfo-ci exec -T db psql -XAt -U postgres -d cfo_demo -v ON_ERROR_STOP=1 <<'SQL' > "$RUNNER_TEMP/cfo/sites.json"
+          WITH city AS (
+            SELECT name,geom FROM map_cfo.points WHERE kind='place' AND category='city' AND name='Тула' LIMIT 1
+          ), village AS (
+            SELECT p.name,ST_PointOnSurface(b.geom) AS geom FROM map_cfo.points p
+            CROSS JOIN LATERAL (SELECT geom FROM map_cfo.areas a WHERE a.kind='building' AND ST_DWithin(a.geom,p.geom,400) ORDER BY a.geom<->p.geom LIMIT 1) b
+            WHERE p.kind='place' AND p.category IN ('village','hamlet') AND p.name<>'' AND ST_DWithin(p.geom,(SELECT geom FROM city),50000)
+            ORDER BY p.geom<->(SELECT geom FROM city) LIMIT 1
+          ), sites AS (SELECT 0 AS i,* FROM city UNION ALL SELECT 1,* FROM village)
+          SELECT json_agg(json_build_object('name',name,'lon',ST_X(ST_Transform(geom,4326)),'lat',ST_Y(ST_Transform(geom,4326))) ORDER BY i) FROM sites;
+          SQL
+            python3 -c 'import json,sys; assert len(json.load(open(sys.argv[1])))==2' "$RUNNER_TEMP/cfo/sites.json"
+          else
+            echo '[{"name":"Monaco diagnostic","lon":7.4245,"lat":43.7384}]' > "$RUNNER_TEMP/cfo/sites.json"
+          fi
+          cat "$RUNNER_TEMP/cfo/sites.json"
+      - name: Actual Rust renderer and map PNG evidence
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-pil
+          docker compose -p cfo-ci up -d --build renderer
+          for i in {1..120}; do curl -fsS http://127.0.0.1:18082/healthz >/dev/null 2>&1 && break; sleep 2; done
+          curl -fsS http://127.0.0.1:18082/healthz >/dev/null
+          /usr/bin/python3 smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$(cat "$RUNNER_TEMP/cfo/sites.json")" "$RUNNER_TEMP/cfo/evidence"
+          cp "$RUNNER_TEMP/cfo/database-evidence.txt" "$RUNNER_TEMP/cfo/evidence/"
+          cp "$RUNNER_TEMP/cfo/sites.json" "$RUNNER_TEMP/cfo/evidence/"
+          printf '%s\n' "$REGIONAL_SOURCE" > "$RUNNER_TEMP/cfo/evidence/source.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regional-osm2pgsql-evidence
+          path: |
+            ${{ runner.temp }}/cfo/evidence/
+            ${{ runner.temp }}/cfo/database-evidence.txt
+          if-no-files-found: warn
+      - name: Cleanup diagnostic project
+        if: always()
+        run: docker compose -p cfo-ci logs --tail=80; docker compose -p cfo-ci down -v

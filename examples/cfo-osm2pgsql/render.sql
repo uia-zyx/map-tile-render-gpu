@@ -1,0 +1,129 @@
+-- Raw data stays restricted. Renderer sees presentation-only indexed tables.
+CREATE FUNCTION cfo_meta.theme(t jsonb) RETURNS jsonb
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+ SELECT coalesce(jsonb_object_agg(key,left(value,256)), '{}') FROM jsonb_each_text(t)
+ WHERE key=ANY(ARRAY['name','name:ru','name:en','name:fr','ref','highway','railway','waterway','barrier','natural','landuse','leisure','amenity','tourism','historic','man_made','building','building:levels','building:part','building:material','building:fireproof','fireproof','height','ele','population','aeroway','public_transport','shop','office','healthcare','emergency','sport','military','boundary','place','power','water','wetland','surface','smoothness','tracktype','lanes','maxspeed','bridge','tunnel','layer','lit','oneway','access','wheelchair','route','crossing','shelter','entrance','religion','denomination','roof:shape','roof:levels','embankment','cutting','intermittent','width','tidal','construction','service','network','cycleway','footway','aerialway','traffic_calming','historic:period','admin_level','junction','motorroad','maxweight','maxheight','maxwidth','vehicle','motor_vehicle','bicycle','foot','sidewalk','cycleway:left','cycleway:right','lanes:forward','lanes:backward','turn:lanes','seasonal','ford','toll','access:conditional','service:vehicle','designation','incline','segregated','sidewalk:left','sidewalk:right']) AND value<>''
+$$;
+
+CREATE FUNCTION cfo_meta.classify(layer text,t jsonb) RETURNS text[]
+LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
+DECLARE k text; v text; n text:=t->>'natural'; l text:=t->>'landuse'; e text:=t->>'leisure';
+BEGIN
+ IF layer='points' THEN
+   IF t->>'highway' IN ('bus_stop','elevator','platform','traffic_signals') THEN RETURN ARRAY['transport',t->>'highway']; END IF;
+   FOREACH k IN ARRAY ARRAY['place','amenity','tourism','historic','railway','natural','man_made','building','leisure','landuse','highway','barrier','public_transport','shop','office','healthcare','emergency','aeroway','power','entrance','sport'] LOOP
+     v:=nullif(t->>k,''); IF v IS NOT NULL THEN RETURN ARRAY[k,v]; END IF;
+   END LOOP;
+ ELSIF layer='lines' THEN
+   IF n='coastline' THEN RETURN ARRAY['coastline','coastline']; END IF;
+   FOREACH k IN ARRAY ARRAY['highway','railway','waterway','barrier','aerialway','aeroway','power','man_made','natural','boundary','public_transport','leisure','route'] LOOP
+     v:=nullif(t->>k,''); IF v IS NOT NULL THEN RETURN ARRAY[CASE k WHEN 'highway' THEN 'road' WHEN 'railway' THEN 'rail' ELSE k END,v]; END IF;
+   END LOOP;
+ ELSE
+   IF nullif(t->>'building','') IS NOT NULL AND t->>'building'<>'no' THEN RETURN ARRAY['building',t->>'building']; END IF;
+   IF nullif(t->>'building:part','') IS NOT NULL AND t->>'building:part'<>'no' THEN RETURN ARRAY['building_part',t->>'building:part']; END IF;
+   IF n IN ('water','bay','wetland') OR l IN ('reservoir','basin') OR t->>'waterway'='riverbank' OR e='swimming_pool' OR t->>'amenity'='fountain' THEN
+      RETURN ARRAY['water',coalesce(n,l,t->>'waterway',e,t->>'amenity')]; END IF;
+   IF n IN ('wood','grassland','scrub','heath','shrubbery') OR l IN ('forest','grass','meadow','recreation_ground','orchard') OR e IN ('park','garden','nature_reserve','golf_course') THEN
+      RETURN ARRAY['green',coalesce(n,l,e)]; END IF;
+   FOREACH k IN ARRAY ARRAY['landuse','natural','amenity','leisure','tourism','historic','aeroway','man_made','railway','sport','boundary','place','power','public_transport','shop','office'] LOOP
+      v:=nullif(t->>k,''); IF v IS NOT NULL THEN RETURN ARRAY[k,v]; END IF;
+   END LOOP;
+ END IF;
+ RETURN ARRAY['other',''];
+END $$;
+
+CREATE FUNCTION cfo_meta.settlement(v text) RETURNS text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+ SELECT CASE lower(trim(v)) WHEN 'town' THEN 'urban_type' WHEN 'urban_type_settlement' THEN 'urban_type'
+ WHEN 'urban-type_settlement' THEN 'urban_type' WHEN 'urban-type settlement' THEN 'urban_type'
+ WHEN 'village' THEN 'rural' WHEN 'hamlet' THEN 'rural' END
+$$;
+
+CREATE FUNCTION cfo_meta.quarter(t jsonb, inherited text) RETURNS jsonb
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
+DECLARE m text:=lower(trim(coalesce(t->>'building:material',''))); a text:=lower(trim(coalesce(t->>'building:fireproof','')));
+ b text:=lower(trim(coalesce(t->>'fireproof',''))); p text:=lower(trim(coalesce(t->>'place',''))); cls text; basis text;
+BEGIN
+ IF (a<>'' OR b<>'') AND a IN ('','yes','true','1') AND b IN ('','yes','true','1') AND NOT EXISTS
+  (SELECT 1 FROM unnest(string_to_array(m,';')) AS material(v) WHERE trim(v) IN ('wood','timber','plywood','osb','chipboard','wooden','log','straw','straw_bale','thatch','reed','bamboo','plastic'))
+ THEN cls:='noncombustible'; basis:='explicit_fireproof_tag';
+ ELSIF a='' AND b='' AND m IN ('brick','stone','concrete','reinforced_concrete','masonry','concrete_block')
+ THEN cls:='noncombustible'; basis:='material_proxy:'||m;
+ ELSIF cfo_meta.settlement(p) IS NOT NULL THEN cls:=cfo_meta.settlement(p); basis:='direct_place:'||p;
+ ELSIF p='' AND inherited IN ('urban_type','rural') THEN cls:=inherited; basis:='contained_place_polygon';
+ ELSE cls:='unknown'; basis:='unclassified'; END IF;
+ RETURN jsonb_build_object('map:quarter_class',cls,'map:quarter_basis',basis);
+END $$;
+
+CREATE FUNCTION cfo_meta.priority(kind text,category text,name text) RETURNS integer
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+ SELECT CASE
+ WHEN kind='place' AND category IN ('city','town') THEN 100
+ WHEN kind='amenity' AND category IN ('hospital','clinic') THEN 98
+ WHEN kind='railway' AND category IN ('station','halt') THEN 96
+ WHEN kind IN ('natural','man_made') AND category IN ('peak','spring','water_well','water_tower','lighthouse') THEN 92
+ WHEN kind='place' THEN 75 WHEN kind='road' THEN CASE category WHEN 'motorway' THEN 94 WHEN 'trunk' THEN 90 WHEN 'primary' THEN 85 WHEN 'secondary' THEN 75 WHEN 'tertiary' THEN 65 WHEN 'residential' THEN 44 ELSE 28 END
+ WHEN category IN ('bench','waste_basket','bollard','kerb','tree','street_lamp','crossing','give_way') THEN 6
+ WHEN name<>'' THEN 40 ELSE 15 END
+$$;
+
+CREATE TABLE map_cfo.points AS
+SELECT 'n'||node_id AS id, coalesce(tags->>'name:ru',tags->>'name',tags->>'name:en','') AS name,
+  class[1] AS kind,class[2] AS category,geom::geometry(Point,3857) AS geom,cfo_meta.theme(tags) AS tags,
+  cfo_meta.priority(class[1],class[2],coalesce(tags->>'name:ru',tags->>'name','')) AS label_priority
+FROM cfo_raw.nodes CROSS JOIN LATERAL (SELECT cfo_meta.classify('points',tags) AS class) x
+WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom);
+
+CREATE TABLE map_cfo.lines AS
+WITH raw AS (
+ SELECT 'w'||way_id AS id,tags,ST_Multi(geom) AS geom FROM cfo_raw.ways WHERE area_geom IS NULL OR tags?'boundary'
+ UNION ALL SELECT 'r'||relation_id,tags,line_geom FROM cfo_raw.relations WHERE line_geom IS NOT NULL
+)
+SELECT id,coalesce(tags->>'name:ru',tags->>'name',tags->>'name:en',tags->>'ref','') AS name,
+  class[1] AS kind,class[2] AS category,geom::geometry(MultiLineString,3857) AS geom,cfo_meta.theme(tags) AS tags,
+  cfo_meta.priority(class[1],class[2],coalesce(tags->>'name:ru',tags->>'name','')) AS label_priority
+FROM raw CROSS JOIN LATERAL (SELECT cfo_meta.classify('lines',tags) AS class) x
+WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom);
+
+CREATE TABLE map_cfo.areas AS
+WITH raw AS (
+ SELECT 'w'||way_id AS id,tags,ST_Multi(area_geom) AS geom FROM cfo_raw.ways WHERE area_geom IS NOT NULL
+ UNION ALL SELECT 'r'||relation_id,tags,area_geom FROM cfo_raw.relations WHERE area_geom IS NOT NULL
+)
+SELECT id,coalesce(tags->>'name:ru',tags->>'name',tags->>'name:en','') AS name,
+  class[1] AS kind,class[2] AS category,
+  ST_Multi(ST_CollectionExtract(CASE WHEN ST_IsValid(geom) THEN geom ELSE ST_MakeValid(geom) END,3))::geometry(MultiPolygon,3857) AS geom,
+  cfo_meta.theme(tags) AS tags,cfo_meta.priority(class[1],class[2],coalesce(tags->>'name:ru',tags->>'name','')) AS label_priority
+FROM raw CROSS JOIN LATERAL (SELECT cfo_meta.classify('areas',tags) AS class) x
+WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom);
+DELETE FROM map_cfo.areas WHERE ST_IsEmpty(geom);
+
+-- Only actual complete, valid settlement polygons; not nearby settlement nodes.
+CREATE TEMP TABLE settlement_context ON COMMIT DROP AS
+SELECT geom,cfo_meta.settlement(tags->>'place') AS cls FROM map_cfo.areas
+WHERE kind IN ('place','boundary','landuse') AND cfo_meta.settlement(tags->>'place') IS NOT NULL AND ST_IsValid(geom);
+CREATE INDEX ON settlement_context USING gist(geom);
+ANALYZE settlement_context;
+-- Direct evidence first; containment consulted only for absent direct place and unknown.
+UPDATE map_cfo.areas SET tags=tags||cfo_meta.quarter(tags,NULL)
+WHERE kind='building' OR (kind='landuse' AND category IN ('residential','commercial','retail','industrial','institutional','civic','education','religious'));
+UPDATE map_cfo.areas a SET tags=a.tags||cfo_meta.quarter(a.tags,(
+ SELECT CASE WHEN count(DISTINCT s.cls)=1 THEN min(s.cls) ELSE NULL END FROM settlement_context s
+ WHERE s.geom && a.geom AND ST_Contains(s.geom,a.geom)
+))
+WHERE a.tags->>'map:quarter_class'='unknown' AND coalesce(trim(a.tags->>'place'),'')=''
+  AND EXISTS (SELECT 1 FROM settlement_context s WHERE s.geom && a.geom AND ST_Contains(s.geom,a.geom));
+
+ALTER TABLE map_cfo.points ADD PRIMARY KEY(id);
+ALTER TABLE map_cfo.lines ADD PRIMARY KEY(id);
+ALTER TABLE map_cfo.areas ADD PRIMARY KEY(id);
+CREATE INDEX ON map_cfo.points USING gist(geom);
+CREATE INDEX ON map_cfo.lines USING gist(geom);
+CREATE INDEX ON map_cfo.areas USING gist(geom);
+CREATE INDEX ON map_cfo.points(kind,category);
+CREATE INDEX ON map_cfo.lines(kind,category);
+CREATE INDEX ON map_cfo.areas(kind,category);
+ANALYZE map_cfo.points;
+ANALYZE map_cfo.lines;
+ANALYZE map_cfo.areas;
