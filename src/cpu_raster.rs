@@ -1,0 +1,507 @@
+//! CPU triangle rasterizer. Preserve four-sample MSAA, sample positions,
+//! top-left ownership, triangle order and premultiplied source-over.
+//! Large triangle bounding boxes are classified in 8x8 blocks. Conservative
+//! affine-edge extrema reject or accept a block without per-sample tests;
+//! all near-boundary blocks take the original exact sample path.
+use crate::{geometry::Vertex, spatial_mask::Coverage, tile::SIZE};
+
+const BLOCK: usize = 8;
+const SAMPLES: [(f32, f32); 4] = [
+    (0.375, 0.125),
+    (0.875, 0.375),
+    (0.125, 0.625),
+    (0.625, 0.875),
+];
+
+pub fn unpremultiply(rgba: &mut [u8]) {
+    for p in rgba.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut p[..3] {
+                *c = (((*c as u32) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+}
+#[inline]
+fn edge(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
+    (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+}
+
+#[inline]
+fn test(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> bool {
+    let e = edge(a, b, p);
+    e > 0. || (e == 0. && (b[1] < a[1] || (a[1] == b[1] && b[0] > a[0])))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockClass {
+    Outside,
+    Inside,
+    Partial,
+}
+
+#[derive(Default, Debug)]
+struct RasterWork {
+    sample_tests: u64,
+    extrema_tests: u64,
+    outside_blocks: u64,
+    inside_blocks: u64,
+}
+
+/// All sample positions are contained in the rectangle `lo..hi`.
+/// The edge function is affine and monotone in each coordinate. Evaluate
+/// its extrema using the same operations as the exact per-sample predicate,
+/// but require a conservative margin before accepting/rejecting. This also
+/// leaves zero/near-zero edges and non-finite arithmetic to the original
+/// top-left path instead of relying on an epsilon to decide ownership.
+#[inline]
+fn classify<const TRACK: bool>(
+    triangle: [[f32; 2]; 3],
+    lo: [f32; 2],
+    hi: [f32; 2],
+    work: &mut RasterWork,
+) -> BlockClass {
+    let mut inside = true;
+    for (a, b) in [
+        (triangle[0], triangle[1]),
+        (triangle[1], triangle[2]),
+        (triangle[2], triangle[0]),
+    ] {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let near = [
+            if dy >= 0. { hi[0] } else { lo[0] },
+            if dx >= 0. { lo[1] } else { hi[1] },
+        ];
+        let far = [
+            if dy >= 0. { lo[0] } else { hi[0] },
+            if dx >= 0. { hi[1] } else { lo[1] },
+        ];
+        let magnitude = dx.abs() * (lo[1] - a[1]).abs().max((hi[1] - a[1]).abs())
+            + dy.abs() * (lo[0] - a[0]).abs().max((hi[0] - a[0]).abs());
+        let margin = 8. * f32::EPSILON * magnitude + 1e-5;
+        let high = edge(a, b, far);
+        if TRACK {
+            work.extrema_tests += 1;
+        }
+        if high.is_finite() && margin.is_finite() && high < -margin {
+            return BlockClass::Outside;
+        }
+        let low = edge(a, b, near);
+        if TRACK {
+            work.extrema_tests += 1;
+        }
+        inside &= low.is_finite() && margin.is_finite() && low > margin;
+    }
+    if inside {
+        BlockClass::Inside
+    } else {
+        BlockClass::Partial
+    }
+}
+
+#[inline]
+fn over(dst: &mut [f32; 4], src: [f32; 4]) {
+    // Same channel arithmetic as the original sample painter. No mixing
+    // order changes, nor a fused multiply-add that could change rounding.
+    let inv = 1. - src[3];
+    for j in 0..4 {
+        dst[j] = src[j] + dst[j] * inv;
+    }
+}
+
+pub fn cpu(vertices: &[Vertex]) -> Vec<u8> {
+    cpu_masked(vertices, &[])
+}
+
+pub fn cpu_masked(vertices: &[Vertex], masks: &[Coverage]) -> Vec<u8> {
+    raster::<false>(vertices, masks).0
+}
+
+fn raster<const TRACK: bool>(vertices: &[Vertex], masks: &[Coverage]) -> (Vec<u8>, RasterWork) {
+    let size = SIZE as usize;
+    let mut work = RasterWork::default();
+    let mut image = vec![[0f32; 4]; size * size * 4];
+    for t in vertices.chunks_exact(3) {
+        let px = |v: &Vertex| {
+            [
+                (v.pos[0] + 1.) * SIZE as f32 / 2.,
+                (1. - v.pos[1]) * SIZE as f32 / 2.,
+            ]
+        };
+        let a = px(&t[0]);
+        let mut b = px(&t[1]);
+        let mut c = px(&t[2]);
+        let area = edge(a, b, c);
+        if area.abs() < 1e-8 {
+            continue;
+        }
+        if area < 0. {
+            std::mem::swap(&mut b, &mut c)
+        }
+        let mnx = a[0].min(b[0]).min(c[0]).floor().clamp(0., SIZE as f32) as usize;
+        let mxx = a[0].max(b[0]).max(c[0]).ceil().clamp(0., SIZE as f32) as usize;
+        let mny = a[1].min(b[1]).min(c[1]).floor().clamp(0., SIZE as f32) as usize;
+        let mxy = a[1].max(b[1]).max(c[1]).ceil().clamp(0., SIZE as f32) as usize;
+        if mnx == mxx || mny == mxy {
+            continue;
+        }
+        let alpha = t[0].color[3];
+        let src = [
+            t[0].color[0] * alpha,
+            t[0].color[1] * alpha,
+            t[0].color[2] * alpha,
+            alpha,
+        ];
+        let mask = t[0]
+            .mask_id
+            .checked_sub(1)
+            .and_then(|i| masks.get(i as usize));
+        let inside = t[0].inside_color.map(|c| c as f32 / 255.);
+        let inside_alpha = alpha * inside[3];
+        let inside = [
+            inside[0] * inside_alpha,
+            inside[1] * inside_alpha,
+            inside[2] * inside_alpha,
+            inside_alpha,
+        ];
+        let blocked = mxx - mnx >= BLOCK && mxy - mny >= BLOCK
+            && (mxx - mnx) * (mxy - mny) >= 256;
+        let stride = if blocked { BLOCK } else { size };
+        for by in (mny..mxy).step_by(stride) {
+            let end_y = (by + stride).min(mxy);
+            for bx in (mnx..mxx).step_by(stride) {
+                let end_x = (bx + stride).min(mxx);
+                let class = if blocked {
+                    classify::<TRACK>(
+                        [a, b, c],
+                        [bx as f32 + 0.125, by as f32 + 0.125],
+                        [end_x as f32 - 0.125, end_y as f32 - 0.125],
+                        &mut work,
+                    )
+                } else {
+                    BlockClass::Partial
+                };
+                if class == BlockClass::Outside {
+                    if TRACK {
+                        work.outside_blocks += 1;
+                    }
+                    continue;
+                }
+                if class == BlockClass::Inside {
+                    if TRACK {
+                        work.inside_blocks += 1;
+                    }
+                    // Whole rows of an unmasked block need no pixel/sample
+                    // branch or color re-calculation.
+                    if mask.is_none() {
+                        for y in by..end_y {
+                            let start = (y * size + bx) * 4;
+                            let end = (y * size + end_x) * 4;
+                            for dst in &mut image[start..end] {
+                                over(dst, src);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                for y in by..end_y {
+                    let row = &mut image[y * size * 4..(y + 1) * size * 4];
+                    for x in bx..end_x {
+                        let src = if let Some(mask) = mask {
+                            let f = mask[y * size + x] as f32 / 255.;
+                            std::array::from_fn(|i| src[i] + (inside[i] - src[i]) * f)
+                        } else {
+                            src
+                        };
+                        for (dst, (dx, dy)) in row[x * 4..(x + 1) * 4].iter_mut().zip(SAMPLES) {
+                            if class == BlockClass::Inside {
+                                over(dst, src);
+                            } else {
+                                if TRACK {
+                                    work.sample_tests += 1;
+                                }
+                                let p = [x as f32 + dx, y as f32 + dy];
+                                if test(a, b, p) && test(b, c, p) && test(c, a, p) {
+                                    over(dst, src);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut rgba = Vec::with_capacity(size * size * 4);
+    for samples in image.chunks_exact(4) {
+        for i in 0..4 {
+            let x = samples.iter().map(|p| p[i]).sum::<f32>() * 0.25;
+            rgba.push((x.clamp(0., 1.) * 255.).round() as u8)
+        }
+    }
+    unpremultiply(&mut rgba);
+    (rgba, work)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    // Exact original rasterizer, retained only in tests as a byte oracle.
+    // The compile-time counter is disabled for timing runs.
+    fn reference<const TRACK: bool>(vertices: &[Vertex], masks: &[Coverage]) -> (Vec<u8>, u64) {
+        let mut sample_tests = 0u64;
+        let mut image = vec![[0f32; 4]; SIZE as usize * SIZE as usize * 4];
+        let edge = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| {
+            (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+        };
+        let top_left = |a: [f32; 2], b: [f32; 2]| b[1] < a[1] || (a[1] == b[1] && b[0] > a[0]);
+        for t in vertices.chunks_exact(3) {
+            let px = |v: &Vertex| {
+                [
+                    (v.pos[0] + 1.) * SIZE as f32 / 2.,
+                    (1. - v.pos[1]) * SIZE as f32 / 2.,
+                ]
+            };
+            let a = px(&t[0]);
+            let mut b = px(&t[1]);
+            let mut c = px(&t[2]);
+            let area = edge(a, b, c);
+            if area.abs() < 1e-8 {
+                continue;
+            }
+            if area < 0. {
+                std::mem::swap(&mut b, &mut c)
+            }
+            let mnx = a[0].min(b[0]).min(c[0]).floor().clamp(0., SIZE as f32) as usize;
+            let mxx = a[0].max(b[0]).max(c[0]).ceil().clamp(0., SIZE as f32) as usize;
+            let mny = a[1].min(b[1]).min(c[1]).floor().clamp(0., SIZE as f32) as usize;
+            let mxy = a[1].max(b[1]).max(c[1]).ceil().clamp(0., SIZE as f32) as usize;
+            let test = |a, b, p| {
+                let e = edge(a, b, p);
+                e > 0. || (e == 0. && top_left(a, b))
+            };
+            let alpha = t[0].color[3];
+            let src = [
+                t[0].color[0] * alpha,
+                t[0].color[1] * alpha,
+                t[0].color[2] * alpha,
+                alpha,
+            ];
+            let mask = t[0]
+                .mask_id
+                .checked_sub(1)
+                .and_then(|i| masks.get(i as usize));
+            let inside = t[0].inside_color.map(|c| c as f32 / 255.);
+            let inside_alpha = alpha * inside[3];
+            let inside = [
+                inside[0] * inside_alpha,
+                inside[1] * inside_alpha,
+                inside[2] * inside_alpha,
+                inside_alpha,
+            ];
+            for y in mny..mxy {
+                for x in mnx..mxx {
+                    let src = if let Some(mask) = mask {
+                        let f = mask[y * SIZE as usize + x] as f32 / 255.;
+                        std::array::from_fn(|i| src[i] + (inside[i] - src[i]) * f)
+                    } else {
+                        src
+                    };
+                    for (k, (dx, dy)) in [
+                        (0.375, 0.125),
+                        (0.875, 0.375),
+                        (0.125, 0.625),
+                        (0.625, 0.875),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if TRACK { sample_tests += 1; }
+                        let p = [x as f32 + dx, y as f32 + dy];
+                        if test(a, b, p) && test(b, c, p) && test(c, a, p) {
+                            let dst = &mut image[(y * SIZE as usize + x) * 4 + k];
+                            for j in 0..4 {
+                                dst[j] = src[j] + dst[j] * (1. - src[3])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut rgba = Vec::with_capacity(SIZE as usize * SIZE as usize * 4);
+        for samples in image.chunks_exact(4) {
+            for i in 0..4 {
+                let x = samples.iter().map(|p| p[i]).sum::<f32>() * 0.25;
+                rgba.push((x.clamp(0., 1.) * 255.).round() as u8)
+            }
+        }
+        unpremultiply(&mut rgba);
+        (rgba, sample_tests)
+    }
+    
+    fn vertex(x: f32, y: f32, color: [f32; 4], mask_id: u32) -> Vertex {
+        Vertex {
+            pos: [x * 2. / SIZE as f32 - 1., 1. - y * 2. / SIZE as f32],
+            color,
+            inside_color: [210, 40, 185, 110],
+            mask_id,
+        }
+    }
+
+    fn triangle(coords: [[f32; 2]; 3], color: [f32; 4], mask_id: u32) -> [Vertex; 3] {
+        coords.map(|p| vertex(p[0], p[1], color, mask_id))
+    }
+
+    fn add(mesh: &mut Vec<Vertex>, coords: [[f32; 2]; 3], color: [f32; 4], mask_id: u32) {
+        mesh.extend(triangle(coords, color, mask_id));
+    }
+
+    fn masks() -> Vec<Coverage> {
+        let size = SIZE as usize;
+        vec![
+            (0..size * size).map(|p| ((p % size + 3 * (p / size)) % 256) as u8)
+                .collect::<Vec<_>>().into(),
+            (0..size * size).map(|p| if (p % size) < size / 2 { 0 } else { 255 })
+                .collect::<Vec<_>>().into(),
+        ]
+    }
+
+    fn same(vertices: &[Vertex], masks: &[Coverage]) {
+        let old = reference::<false>(vertices, masks).0;
+        let new = cpu_masked(vertices, masks);
+        assert_eq!(old.len(), new.len());
+        let mismatch = old.iter().zip(&new).position(|(a, b)| a != b);
+        assert_eq!(mismatch, None, "CPU pixel bytes differ at {mismatch:?}");
+    }
+
+    #[test]
+    fn exact_boundary_winding_alpha_mask_and_clipped() {
+        let mut mesh = Vec::new();
+        // Full-tile opaque triangles share a diagonal, then translucent,
+        // opposite-winding, partly off-tile, masked and degenerate cases.
+        add(&mut mesh, [[0., 0.], [256., 0.], [0., 256.]], [0.2, 0.5, 0.8, 1.], 0);
+        add(&mut mesh, [[256., 0.], [256., 256.], [0., 256.]], [0.2, 0.5, 0.8, 1.], 0);
+        add(&mut mesh, [[-19., 2.], [249., 312.], [222., -40.]], [0.9, 0.1, 0.3, 0.37], 1);
+        add(&mut mesh, [[20., 254.], [260., 20.], [280., 40.]], [0.6, 0.8, 0.2, 0.69], 2);
+        // An edge goes through exact sample positions and block boundaries.
+        add(&mut mesh, [[0.375, 0.125], [256.375, 256.125], [0.375, 256.125]], [0.8, 0.1, 0.4, 0.5], 0);
+        add(&mut mesh, [[31.125, 31.625], [31.875, 31.625], [31.125, 32.375]], [0.4, 0.8, 0.5, 0.45], 2);
+        add(&mut mesh, [[-50., 1.], [-49., 256.], [-40., 128.]], [0.5, 0.4, 0.3, 1.], 0);
+        add(&mut mesh, [[2., 2.], [4., 4.], [6., 6.]], [0.5, 0.4, 0.3, 1.], 0);
+        add(&mut mesh, [[125., 125.], [129., 125.], [128., 129.]], [0.5, 0.4, 0.3, 0.], 3);
+        same(&mesh, &masks());
+        // Verify geometry crossing adjacent XYZ tile bounds. Each raster
+        // is compared to the exact original for that tile-local transform.
+        let mut world = Vec::new();
+        add(&mut world, [[200., -10.], [320., 266.], [290., 70.]], [0.21, 0.4, 0.7, 0.32], 0);
+        add(&mut world, [[200., 201.], [310., 180.], [270., 1.]], [0.9, 0.2, 0.1, 0.8], 1);
+        same(&world, &masks());
+        for v in &mut world {
+            v.pos[0] -= 2.;
+        }
+        same(&world, &masks());
+    }
+
+    #[test]
+    fn exact_deterministic_mixed_mesh() {
+        let mut state = 0x34ad_5c99u32;
+        let mut rand = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as f32 / 16_777_216.
+        };
+        let mut mesh = Vec::new();
+        for i in 0..24 {
+            let coords = std::array::from_fn(|_| [rand() * 360. - 52., rand() * 360. - 52.]);
+            let color = std::array::from_fn(|_| rand());
+            let mut t = triangle(coords, color, i % 3);
+            if i % 2 == 0 {
+                t.swap(1, 2);
+            }
+            mesh.extend(t);
+        }
+        same(&mesh, &masks());
+    }
+
+    fn skinny_mesh() -> Vec<Vertex> {
+        let mut mesh = Vec::new();
+        for i in 0..40 {
+            let d = (i % 5) as f32 * 0.25;
+            let coords = if i % 2 == 0 {
+                [[-3., -1. + d], [262., 255. + d], [261., 259. + d]]
+            } else {
+                [[-3., 255. + d], [262., 1. + d], [261., -3. + d]]
+            };
+            add(&mut mesh, coords, [0.3, 0.7, 0.15, 0.45], 0);
+        }
+        mesh
+    }
+
+    fn broad_mesh() -> Vec<Vertex> {
+        let mut mesh = Vec::new();
+        for i in 0..4 {
+            let color = [0.12 + i as f32 * 0.17, 0.6, 0.4, if i == 0 { 1. } else { 0.32 }];
+            add(&mut mesh, [[0., 0.], [256., 0.], [0., 256.]], color, 0);
+            add(&mut mesh, [[256., 0.], [256., 256.], [0., 256.]], color, 0);
+        }
+        mesh
+    }
+
+    // Functional test uses only two representative skinny triangles and two
+    // broad triangles. The full optimized benchmark is a separate CI step.
+    #[test]
+    fn deterministic_work_reduction() {
+        for (mesh, count) in [(skinny_mesh(), 6), (broad_mesh(), 6)] {
+            let vertices = &mesh[..count];
+            let (old, old_tests) = reference::<true>(vertices, &[]);
+            let (new, work) = raster::<true>(vertices, &[]);
+            assert_eq!(old, new);
+            assert!(work.sample_tests * 2 < old_tests, "{work:?} vs {old_tests}");
+            assert!(work.extrema_tests > 0 && work.outside_blocks > 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "run in separate optimized same-build benchmark; no timing threshold"]
+    fn cpu_block_measured_comparison() {
+        for (name, mesh) in [("skinny", skinny_mesh()), ("broad", broad_mesh())] {
+            let (old, old_tests) = reference::<true>(&mesh, &[]);
+            let (new, work) = raster::<true>(&mesh, &[]);
+            assert_eq!(old, new);
+            assert!(work.sample_tests * 2 < old_tests);
+            black_box(reference::<false>(&mesh, &[]));
+            black_box(cpu(&mesh));
+            let (mut before, mut after) = (Vec::new(), Vec::new());
+            // Alternate order to limit warm-cache and scheduling bias.
+            for i in 0..5 {
+                let mut run_before = || {
+                    let start = Instant::now();
+                    black_box(reference::<false>(black_box(&mesh), &[]));
+                    before.push(start.elapsed());
+                };
+                let mut run_after = || {
+                    let start = Instant::now();
+                    black_box(cpu(black_box(&mesh)));
+                    after.push(start.elapsed());
+                };
+                if i % 2 == 0 {
+                    run_before();
+                    run_after();
+                } else {
+                    run_after();
+                    run_before();
+                }
+            }
+            before.sort();
+            after.sort();
+            let b = before[2].as_secs_f64() * 1000.;
+            let a = after[2].as_secs_f64() * 1000.;
+            println!(
+                "CPU triangle fixture {name}: exact RGBA; baseline sample predicates {old_tests}; new sample predicates {}, extra block extrema {}, rejected {}, accepted {}; same-build optimized median 5 runs: {b:.3} ms -> {a:.3} ms",
+                work.sample_tests, work.extrema_tests, work.outside_blocks, work.inside_blocks,
+            );
+        }
+    }
+}

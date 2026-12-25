@@ -459,113 +459,11 @@ impl Gpu {
         Ok(rgba)
     }
 }
-pub fn unpremultiply(rgba: &mut [u8]) {
-    for p in rgba.chunks_exact_mut(4) {
-        let a = p[3] as u32;
-        if a > 0 && a < 255 {
-            for c in &mut p[..3] {
-                *c = (((*c as u32) * 255 + a / 2) / a).min(255) as u8;
-            }
-        }
-    }
-}
+pub use crate::cpu_raster::{cpu, cpu_masked, unpremultiply};
 pub fn png(rgba: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     PngEncoder::new(&mut out).write_image(rgba, SIZE, SIZE, ColorType::Rgba8.into())?;
     Ok(out)
-}
-// Independent CPU rasterizer using four samples per pixel and premultiplied source-over.
-// Top-left edge rule avoids dark seams between triangles in one polygon.
-pub fn cpu(vertices: &[Vertex]) -> Vec<u8> {
-    cpu_masked(vertices, &[])
-}
-pub fn cpu_masked(vertices: &[Vertex], masks: &[Coverage]) -> Vec<u8> {
-    let mut image = vec![[0f32; 4]; SIZE as usize * SIZE as usize * 4];
-    let edge = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| {
-        (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
-    };
-    let top_left = |a: [f32; 2], b: [f32; 2]| b[1] < a[1] || (a[1] == b[1] && b[0] > a[0]);
-    for t in vertices.chunks_exact(3) {
-        let px = |v: &Vertex| {
-            [
-                (v.pos[0] + 1.) * SIZE as f32 / 2.,
-                (1. - v.pos[1]) * SIZE as f32 / 2.,
-            ]
-        };
-        let a = px(&t[0]);
-        let mut b = px(&t[1]);
-        let mut c = px(&t[2]);
-        let area = edge(a, b, c);
-        if area.abs() < 1e-8 {
-            continue;
-        }
-        if area < 0. {
-            std::mem::swap(&mut b, &mut c)
-        }
-        let mnx = a[0].min(b[0]).min(c[0]).floor().clamp(0., SIZE as f32) as usize;
-        let mxx = a[0].max(b[0]).max(c[0]).ceil().clamp(0., SIZE as f32) as usize;
-        let mny = a[1].min(b[1]).min(c[1]).floor().clamp(0., SIZE as f32) as usize;
-        let mxy = a[1].max(b[1]).max(c[1]).ceil().clamp(0., SIZE as f32) as usize;
-        let test = |a, b, p| {
-            let e = edge(a, b, p);
-            e > 0. || (e == 0. && top_left(a, b))
-        };
-        let alpha = t[0].color[3];
-        let src = [
-            t[0].color[0] * alpha,
-            t[0].color[1] * alpha,
-            t[0].color[2] * alpha,
-            alpha,
-        ];
-        let mask = t[0]
-            .mask_id
-            .checked_sub(1)
-            .and_then(|i| masks.get(i as usize));
-        let inside = t[0].inside_color.map(|c| c as f32 / 255.);
-        let inside_alpha = alpha * inside[3];
-        let inside = [
-            inside[0] * inside_alpha,
-            inside[1] * inside_alpha,
-            inside[2] * inside_alpha,
-            inside_alpha,
-        ];
-        for y in mny..mxy {
-            for x in mnx..mxx {
-                let src = if let Some(mask) = mask {
-                    let f = mask[y * SIZE as usize + x] as f32 / 255.;
-                    std::array::from_fn(|i| src[i] + (inside[i] - src[i]) * f)
-                } else {
-                    src
-                };
-                for (k, (dx, dy)) in [
-                    (0.375, 0.125),
-                    (0.875, 0.375),
-                    (0.125, 0.625),
-                    (0.625, 0.875),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let p = [x as f32 + dx, y as f32 + dy];
-                    if test(a, b, p) && test(b, c, p) && test(c, a, p) {
-                        let dst = &mut image[(y * SIZE as usize + x) * 4 + k];
-                        for j in 0..4 {
-                            dst[j] = src[j] + dst[j] * (1. - src[3])
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut rgba = Vec::with_capacity(SIZE as usize * SIZE as usize * 4);
-    for samples in image.chunks_exact(4) {
-        for i in 0..4 {
-            let x = samples.iter().map(|p| p[i]).sum::<f32>() * 0.25;
-            rgba.push((x.clamp(0., 1.) * 255.).round() as u8)
-        }
-    }
-    unpremultiply(&mut rgba);
-    rgba
 }
 /// Four-bit coverage of a union of polygon triangles. This deliberately
 /// skips already covered samples, saving work for overlapping building buffers.

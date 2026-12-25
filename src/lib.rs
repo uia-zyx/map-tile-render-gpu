@@ -3,6 +3,7 @@ pub mod blend;
 pub mod declutter;
 pub mod generalization;
 pub mod geometry;
+mod cpu_raster;
 pub mod gpu;
 pub mod hillshade;
 pub mod sources;
