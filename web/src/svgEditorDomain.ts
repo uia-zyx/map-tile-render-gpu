@@ -52,6 +52,41 @@ export function resizeShape(s:Shape,width:number,height:number):Shape{
  return normalizeShape({...s,points:s.points.map(p=>[round(b.cx+(b.w?(p[0]-b.cx)*w/b.w:0)),round(b.cy+(b.h?(p[1]-b.cy)*h/b.h:0))])})??s;
 }
 export const rotateShape=(s:Shape,angle:number)=>normalizeShape({...s,angle})??s;
+/** Line/path vertices are edited in visible canvas coordinates. When bounds
+ * change, compensate the rotation center shift so untouched points stay put. */
+export const hasVertices=(s:Shape)=>s.kind==='line'||s.kind==='path';
+export function vertexPosition(s:Shape,index:number):Point{
+ return rotatePoint(s.points[index],center(s),s.angle);
+}
+function withVertices(s:Shape,points:Point[]):Shape|null{
+ const oldCenter=center(s),newCenter=center({...s,points});
+ const delta:Point=[oldCenter[0]-newCenter[0],oldCenter[1]-newCenter[1]];
+ const rotatedDelta=rotatePoint(delta,[0,0],s.angle);
+ // New center is different; translate the entire local model by (I-R)delta.
+ const shift:Point=[delta[0]-rotatedDelta[0],delta[1]-rotatedDelta[1]];
+ const moved:Point[]=points.map(p=>[round(p[0]+shift[0]),round(p[1]+shift[1])]);
+ return normalizeShape({...s,points:moved});
+}
+export function moveVertex(s:Shape,index:number,target:Point):Shape|null{
+ if(!hasVertices(s)||!Number.isInteger(index)||index<0||index>=s.points.length||!target.every(finite))return null;
+ const local=rotatePoint(target,center(s),-s.angle);
+ return withVertices(s,s.points.map((p,i)=>i===index?local:p));
+}
+export function insertVertex(s:Shape,index:number):{shape:Shape;index:number}|null{
+ if(s.kind!=='path'||!Number.isInteger(index)||index<0||index>=s.points.length||s.points.length>=MAX_PATH_POINTS)return null;
+ // At the last node of an open path, split the preceding segment instead.
+ const before=index===s.points.length-1&&!s.fill?index-1:index;
+ const after=(before+1)%s.points.length,a=s.points[before],b=s.points[after];
+ const point:Point=[round((a[0]+b[0])/2),round((a[1]+b[1])/2)];
+ if((a[0]===point[0]&&a[1]===point[1])||(b[0]===point[0]&&b[1]===point[1]))return null;
+ const next=before+1,points=[...s.points.slice(0,next),point,...s.points.slice(next)];
+ const shape=withVertices(s,points);return shape?{shape,index:next}:null;
+}
+export function removeVertex(s:Shape,index:number):Shape|null{
+ if(s.kind!=='path'||!Number.isInteger(index)||index<0||index>=s.points.length||s.points.length<=(s.fill?3:2))return null;
+ return withVertices(s,s.points.filter((_,i)=>i!==index));
+}
+
 export function reorder(doc:Document,id:number,delta:-1|1){const i=doc.findIndex(s=>s.id===id),j=i+delta;if(i<0||j<0||j>=doc.length)return doc;const out=[...doc];[out[i],out[j]]=[out[j],out[i]];return out;}
 export function createHistory(present:Document=[]):History{return {past:[],present,future:[]};}
 export function commitHistory(history:History,next:Document):History{

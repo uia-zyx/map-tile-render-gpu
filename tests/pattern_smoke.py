@@ -33,18 +33,67 @@ def server(conf,store,engine='cpu'):
    assert health['style_features']['pattern'];yield base,health
   finally:p.terminate();p.wait(timeout=20)
 
+def vertex_ui(page,canvas,dialog,w):
+ # Real built-editor gesture: rotated open path, isolated endpoint move, history,
+ # insertion/removal, keyboard and precise coordinate controls, editable import.
+ page.get_by_label('Фигура').select_option('path')
+ canvas.scroll_into_view_if_needed();box=canvas.bounding_box();x,y=box['x'],box['y']
+ page.mouse.move(x+45,y+45);page.mouse.down()
+ for dx,dy in [(100,60),(140,120),(180,140)]:page.mouse.move(x+dx,y+dy)
+ page.mouse.up()
+ dialog.get_by_label('Список фигур').get_by_role('button').filter(has_text='Свободный контур').click()
+ dialog.get_by_label('Поворот, °',exact=True).fill('20')
+ dialog.get_by_role('button',name='Вершины',exact=True).click()
+ vertex=dialog.get_by_label('Вершина SVG');vertex.select_option('0')
+ points=canvas.locator('[data-vertex-index]');count=points.count();assert count>=3
+ path=canvas.locator('[data-shape-id] > path').first
+ original=path.get_attribute('d')
+ canvas.scroll_into_view_if_needed();grip=canvas.locator('[data-vertex-index="0"] circle').first.bounding_box()
+ gx,gy=grip['x']+grip['width']/2,grip['y']+grip['height']/2
+ if w<850:
+  cdp=page.context.new_cdp_session(page);assert page.evaluate('navigator.maxTouchPoints>0')
+  cdp.send('Input.dispatchTouchEvent',{'type':'touchStart','touchPoints':[{'x':gx,'y':gy}]})
+  cdp.send('Input.dispatchTouchEvent',{'type':'touchMove','touchPoints':[{'x':gx+12,'y':gy+7}]})
+  cdp.send('Input.dispatchTouchEvent',{'type':'touchEnd','touchPoints':[]});cdp.detach()
+ else:
+  page.mouse.move(gx,gy);page.mouse.down();page.mouse.move(gx+12,gy+7,steps=4);page.mouse.up()
+ page.wait_for_function("(old)=>document.querySelector('.svg-edit-canvas [data-shape-id] > path')?.getAttribute('d')!==old",arg=original)
+ edited=path.get_attribute('d');assert edited!=original and points.count()==count
+ dialog.get_by_role('button',name='Отменить',exact=True).click();assert path.get_attribute('d')==original
+ dialog.get_by_role('button',name='Повторить',exact=True).click();assert path.get_attribute('d')==edited
+ vertex.select_option('0');dialog.get_by_role('button',name='Добавить точку',exact=True).click();assert points.count()==count+1
+ dialog.get_by_role('button',name='Удалить точку',exact=True).click();assert points.count()==count and path.get_attribute('d')==edited
+ x_input=dialog.get_by_label('X вершины',exact=True);target=float(x_input.input_value())+1
+ x_input.fill(str(target));assert abs(float(x_input.input_value())-target)<.04
+ canvas.scroll_into_view_if_needed();canvas.focus();page.keyboard.press('ArrowRight')
+ assert abs(float(x_input.input_value())-(target+1))<.04
+ final_d=path.get_attribute('d');final_transform=path.get_attribute('transform')
+ with page.expect_download() as result:dialog.get_by_role('button',name='Скачать SVG',exact=True).click()
+ exported=result.value.path().read_bytes();assert b'rotate(20 ' in exported and b' onload=' not in exported
+ field=dialog.get_by_label('Редактируемый SVG',exact=True)
+ field.set_input_files({'name':'edited.svg','mimeType':'image/svg+xml','buffer':exported})
+ dialog.get_by_role('status').filter(has_text='Редактируемый SVG открыт').wait_for()
+ assert path.get_attribute('d')==final_d and path.get_attribute('transform')==final_transform
+ bad=b'<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><path stroke="#000000" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M1 1 L3 3" onload="window.__svgInjected=1"/></svg>'
+ field.set_input_files({'name':'bad.svg','mimeType':'image/svg+xml','buffer':bad})
+ dialog.get_by_role('status').filter(has_text='SVG не входит в редактируемый набор').wait_for()
+ assert path.get_attribute('d')==final_d and not page.evaluate('window.__svgInjected')
+ assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
+ print('REAL SVG vertices: rotated pointer/touch, undo/redo, insert/remove, keyboard, editable round-trip',w,'OK',flush=True)
+
 def ui(base):
  from playwright.sync_api import sync_playwright
  with sync_playwright() as pw:
   browser=pw.chromium.launch(executable_path=os.environ.get('PATTERN_CHROMIUM','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage'])
   for w,h in [(1366,800),(390,844)]:
-   page=browser.new_page(viewport={'width':w,'height':h},color_scheme='light');errors=[];page.on('pageerror',lambda e:errors.append(str(e)));page.set_default_timeout(120000)
+   page=browser.new_page(viewport={'width':w,'height':h},color_scheme='light',has_touch=w<850);errors=[];page.on('pageerror',lambda e:errors.append(str(e)));page.set_default_timeout(120000)
    page.goto(base,wait_until='domcontentloaded');page.locator('#health[data-status=ok]').wait_for();page.wait_for_function("document.querySelectorAll('.layer-row').length>=6");page.wait_for_function("document.querySelector('#tileStatus')?.innerText.includes('PNG') && /[1-9]\\d* получено/.test(document.querySelector('#tileStatus').innerText)",timeout=120000)
    if w<850:page.get_by_role('button',name='Слои',exact=True).first.click()
    page.locator('.layer-name').filter(has_text='Лес и парки').click()
    page.get_by_role('button',name='Создать / загрузить узор').click();dialog=page.get_by_role('dialog',name='Редактор узора');assert dialog.is_visible()
    page.get_by_role('button',name='Очистить').click();canvas=page.get_by_label('Холст узора');r=canvas.bounding_box();page.mouse.move(r['x']+20,r['y']+20);page.mouse.down();page.mouse.move(r['x']+100,r['y']+110,steps=6);page.mouse.up()
    page.get_by_label('Фигура').select_option('line');page.mouse.move(r['x']+105,r['y']+40);page.mouse.down();page.mouse.move(r['x']+200,r['y']+180,steps=6);page.mouse.up()
+   vertex_ui(page,canvas,dialog,w)
    with page.expect_response(lambda r:r.url.endswith('/patterns') and r.status==200,timeout=30000):page.get_by_role('button',name='Проверить и сохранить').click()
    page.get_by_alt_text('Проверенный узор').wait_for();page.wait_for_function("document.querySelector('img[alt=\"Проверенный узор\"]').naturalWidth>0")
    page.screenshot(path=str(shots/f'modal-{w}.png'));assert page.evaluate('document.documentElement.scrollWidth===innerWidth')

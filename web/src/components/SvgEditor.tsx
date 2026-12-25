@@ -2,9 +2,9 @@ import {useRef,useState} from 'react';
 import type {PointerEvent,KeyboardEvent} from 'react';
 import {MousePointer2,Square,Circle,Pencil,Minus,Undo2,Redo2,Copy,Trash2,ArrowUp,ArrowDown,Download,Upload,Grid3X3,RotateCw} from 'lucide-react';
 import type {Shape,ShapeStyle,Tool,Point,History,Document} from '../svgEditorDomain';
-import {EDGE,INITIAL_STYLE,MAX_HISTORY,MAX_SHAPES,MAX_PATH_POINTS,MAX_TOTAL_POINTS,MAX_SVG_BYTES,bounds,center,clamp,countPoints,makeShape,normalizeShape,normalizedAngle,rotatePoint,translateShape,resizeShape,rotateShape,reorder,commitHistory,undoHistory,redoHistory,shapeAttributes,shapesSvg,parseEditableSvg} from '../svgEditorDomain';
+import {EDGE,INITIAL_STYLE,MAX_HISTORY,MAX_SHAPES,MAX_PATH_POINTS,MAX_TOTAL_POINTS,MAX_SVG_BYTES,bounds,center,clamp,hasVertices,vertexPosition,moveVertex,insertVertex,removeVertex,countPoints,makeShape,normalizeShape,normalizedAngle,rotatePoint,translateShape,resizeShape,rotateShape,reorder,commitHistory,undoHistory,redoHistory,shapeAttributes,shapesSvg,parseEditableSvg} from '../svgEditorDomain';
 const toolLabels:Record<Tool,string>={select:'Выбрать / переместить',rect:'Прямоугольник',circle:'Круг',ellipse:'Эллипс',line:'Линия',path:'Свободный контур'};
-type Drag={type:'draw';tool:Exclude<Tool,'select'>;id:number;start:Point;points:Point[];style:ShapeStyle}|{type:'move'|'resize'|'rotate';base:Shape;start:Point};
+type Drag={type:'draw';tool:Exclude<Tool,'select'>;id:number;start:Point;points:Point[];style:ShapeStyle}|{type:'move'|'resize'|'rotate';base:Shape;start:Point}|{type:'vertex';base:Shape;start:Point;index:number};
 function ShapeView({shape,hit=false}:{shape:Shape;hit?:boolean}){
  const attrs=shapeAttributes(shape);
  if(hit){attrs.stroke='transparent';attrs.strokeWidth=Math.max(6,shape.width);attrs.fill=shape.kind==='rect'||shape.kind==='ellipse'||shape.fill?'transparent':'none';}
@@ -16,19 +16,31 @@ function Numeric({name,value,min=0,max=64,step=.5,onChange,disabled=false}:{name
 }
 export function SvgEditor({history,onHistory,disabled}:{history:History;onHistory:(h:History)=>void;disabled:boolean}){
  const shapes=history.present,[tool,setTool]=useState<Tool>('circle'),[selected,setSelected]=useState<number|null>(null),[defaults,setDefaults]=useState<ShapeStyle>(INITIAL_STYLE),[grid,setGrid]=useState(true),[snap,setSnap]=useState(false),[zoom,setZoom]=useState(1),[message,setMessage]=useState('');
+ const [vertexMode,setVertexMode]=useState(false),[vertexIndex,setVertexIndex]=useState(0);
  const [draft,setDraft]=useState<Shape|null>(null),drag=useRef<Drag|null>(null),working=useRef<Shape|null>(null),nextId=useRef(2),fileRef=useRef<HTMLInputElement>(null);
  const active=shapes.find(s=>s.id===selected),b=active?bounds(active):null,style=active&&tool==='select'?active:defaults;
+ const editingVertices=tool==='select'&&vertexMode&&!!active&&hasVertices(active);
+ const chosenIndex=active?clamp(vertexIndex,0,active.points.length-1):0;
+ const shownVertexShape=draft&&draft.id===active?.id?draft:active;
+ const chosenPoint=editingVertices&&shownVertexShape?vertexPosition(shownVertexShape,chosenIndex):null;
+ const resetVertices=()=>{setVertexMode(false);setVertexIndex(0);};
  const allocate=()=>{const max=Math.max(0,...shapes.map(s=>s.id),nextId.current-1);nextId.current=max+2;return max+1;};
  const commit=(next:Document)=>{const h=commitHistory(history,next);if(h!==history){onHistory(h);setMessage('');}};
  const edit=(change:Partial<Shape>)=>{if(!active)return;const next=normalizeShape({...active,...change});if(next)commit(shapes.map(s=>s.id===active.id?next:s));};
  const editStyle=(change:Partial<ShapeStyle>)=>{if(tool==='select'&&active){edit(change);return;}const next={...defaults,...change};if(next.stroke||next.fill)setDefaults(next);};
  const replace=(shape:Shape)=>commit(shapes.map(s=>s.id===shape.id?shape:s));
- const switchTool=(t:Tool)=>{setTool(t);setMessage('');if(t!=='select')setSelected(null);};
+ const switchTool=(t:Tool)=>{setTool(t);setMessage('');resetVertices();if(t!=='select')setSelected(null);};
+ function changeVertex(p:Point){if(!editingVertices||!active)return;const next=moveVertex(active,chosenIndex,p);
+  if(next)replace(next);else setMessage('Точка за пределами допустимой фигуры.');}
+ function addVertex(){if(!editingVertices||!active||countPoints(shapes)>=MAX_TOTAL_POINTS)return;
+  const next=insertVertex(active,chosenIndex);if(next){replace(next.shape);setVertexIndex(next.index);}else setMessage('Нельзя добавить точку на этом отрезке.');}
+ function deleteVertex(){if(!editingVertices||!active)return;const next=removeVertex(active,chosenIndex);
+  if(next){replace(next);setVertexIndex(Math.min(chosenIndex,next.points.length-1));}else setMessage('Нельзя удалить точку: фигура должна оставаться корректной.');}
  const undo=()=>{const h=undoHistory(history);if(h!==history)onHistory(h);};
  const redo=()=>{const h=redoHistory(history);if(h!==history)onHistory(h);};
- const remove=()=>{if(active){commit(shapes.filter(s=>s.id!==active.id));setSelected(null);}};
+ const remove=()=>{if(active){commit(shapes.filter(s=>s.id!==active.id));setSelected(null);resetVertices();}};
  function duplicate(){if(!active)return;if(shapes.length>=MAX_SHAPES||countPoints(shapes)+active.points.length>MAX_TOTAL_POINTS){setMessage('Достигнут предел фигур или точек.');return;}
-  const copy={...translateShape(active,3,3),id:allocate()};commit([...shapes,copy]);setSelected(copy.id);setTool('select');
+  const copy={...translateShape(active,3,3),id:allocate()};commit([...shapes,copy]);setSelected(copy.id);setTool('select');resetVertices();
  }
  function pointer(e:PointerEvent<SVGSVGElement>):Point{
   const ctm=e.currentTarget.getScreenCTM();
@@ -48,10 +60,19 @@ export function SvgEditor({history,onHistory,disabled}:{history:History;onHistor
    const id=allocate();drag.current={type:'draw',tool,id,start:point,points:[point],style};setWorking(null);
   }else{
    const target=e.target as Element,handle=target.closest('[data-handle]')?.getAttribute('data-handle');
-   const id=Number(target.closest('[data-shape-id]')?.getAttribute('data-shape-id'));
-   const shape=handle&&active?active:shapes.find(s=>s.id===id);
-   if(!shape){setSelected(null);return;}
-   setSelected(shape.id);drag.current={type:handle==='resize'?'resize':handle==='rotate'?'rotate':'move',base:shape,start:point};setWorking(shape);
+   const vertexGrip=target.closest('[data-vertex-index]')?.getAttribute('data-vertex-index');
+   if(vertexGrip!=null&&editingVertices&&active){
+    const index=Number(vertexGrip);if(!Number.isInteger(index)||index<0||index>=active.points.length)return;
+    setVertexIndex(index);drag.current={type:'vertex',base:active,start:point,index};setWorking(active);
+   }else{
+    const id=Number(target.closest('[data-shape-id]')?.getAttribute('data-shape-id'));
+    const shape=handle&&active?active:shapes.find(s=>s.id===id);
+    if(!shape){setSelected(null);resetVertices();return;}
+    // Point editing must not accidentally translate the whole selected path.
+    if(editingVertices&&shape.id===active?.id){e.currentTarget.focus();return;}
+    if(shape.id!==selected)resetVertices();
+    setSelected(shape.id);drag.current={type:handle==='resize'?'resize':handle==='rotate'?'rotate':'move',base:shape,start:point};setWorking(shape);
+   }
   }
   e.currentTarget.focus();e.currentTarget.setPointerCapture(e.pointerId);
  }
@@ -63,6 +84,10 @@ export function SvgEditor({history,onHistory,disabled}:{history:History;onHistor
     if(d.points.length>=Math.min(MAX_PATH_POINTS,MAX_TOTAL_POINTS-countPoints(shapes)))return;
     d.points=[...d.points,point];setWorking(makeShape(d.tool,d.id,d.points,d.style));
    }else setWorking(makeShape(d.tool,d.id,[d.start,point],d.style));
+  }else if(d.type==='vertex'){
+   const original=vertexPosition(d.base,d.index),q=(v:number)=>snap?clamp(Math.round(v/4)*4,0,EDGE):clamp(v,0,EDGE);
+   const next=moveVertex(d.base,d.index,[q(original[0]+point[0]-d.start[0]),q(original[1]+point[1]-d.start[1])]);
+   if(next)setWorking(next);
   }else if(d.type==='move')setWorking(translateShape(d.base,point[0]-d.start[0],point[1]-d.start[1]));
   else if(d.type==='resize'){const c=center(d.base),local=rotatePoint(point,c,-d.base.angle);setWorking(resizeShape(d.base,2*Math.abs(local[0]-c[0]),2*Math.abs(local[1]-c[1])));}
   else{const c=center(d.base),bearing=(p:Point)=>Math.atan2(p[1]-c[1],p[0]-c[0])*180/Math.PI;const angle=normalizedAngle(d.base.angle+bearing(point)-bearing(d.start));setWorking(rotateShape(d.base,snap?Math.round(angle/15)*15:angle));}
@@ -76,13 +101,17 @@ export function SvgEditor({history,onHistory,disabled}:{history:History;onHistor
   if(disabled||drag.current)return;if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();e.shiftKey?redo():undo();return;}
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='y'){e.preventDefault();redo();return;}
   if(!active)return;
-  if(e.key==='Delete'||e.key==='Backspace'){e.preventDefault();remove();return;}
+  if(editingVertices&&e.key==='Escape'){e.preventDefault();e.stopPropagation();resetVertices();return;}
+  if(e.key==='Delete'||e.key==='Backspace'){e.preventDefault();editingVertices?deleteVertex():remove();return;}
   const n=e.shiftKey?4:1,dirs:Record<string,Point>={ArrowLeft:[-n,0],ArrowRight:[n,0],ArrowUp:[0,-n],ArrowDown:[0,n]};
-  if(dirs[e.key]){e.preventDefault();replace(translateShape(active,...dirs[e.key]));}
+  if(dirs[e.key]){e.preventDefault();const [dx,dy]=dirs[e.key];
+   if(editingVertices){const p=vertexPosition(active,chosenIndex);changeVertex([p[0]+dx,p[1]+dy]);}
+   else replace(translateShape(active,dx,dy));
+  }
  }
  async function importFile(file:File|null){
   if(!file)return;try{if(file.size>MAX_SVG_BYTES)throw Error('SVG превышает 64 КиБ.');
-   const doc=parseEditableSvg(await file.text());commit(doc);nextId.current=Math.max(nextId.current,doc.length+1);setSelected(null);setTool('select');setMessage('Редактируемый SVG открыт. Можно отменить импорт.');
+   const doc=parseEditableSvg(await file.text());commit(doc);nextId.current=Math.max(nextId.current,doc.length+1);setSelected(null);setTool('select');resetVertices();setMessage('Редактируемый SVG открыт. Можно отменить импорт.');
   }catch(e){setMessage(e instanceof Error?e.message:'Не удалось открыть SVG.');}finally{if(fileRef.current)fileRef.current.value='';}
  }
  function exportFile(){try{const blob=new Blob([shapesSvg(shapes)],{type:'image/svg+xml'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='map-symbol.svg';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){setMessage(e instanceof Error?e.message:'Не удалось сохранить SVG.');}}
@@ -108,15 +137,20 @@ export function SvgEditor({history,onHistory,disabled}:{history:History;onHistor
      <label className="field">Масштаб<select value={zoom} onChange={e=>setZoom(Number(e.target.value))}><option value={1}>100%</option><option value={1.5}>150%</option><option value={2}>200%</option></select></label>
     </div>
     <div className="svg-scroll-viewport">
-     <svg className="pattern-canvas svg-edit-canvas" style={{width:240*zoom,height:240*zoom,cursor:tool==='select'?'move':'crosshair'}} tabIndex={0} aria-label="Холст узора" viewBox="0 0 64 64" onPointerDown={start} onPointerMove={move} onPointerUp={end} onPointerCancel={cancel} onKeyDown={keyboard}>
+     <svg className="pattern-canvas svg-edit-canvas" style={{width:240*zoom,height:240*zoom,cursor:tool==='select'?(editingVertices?'default':'move'):'crosshair'}} tabIndex={0} aria-label="Холст узора" viewBox="0 0 64 64" onPointerDown={start} onPointerMove={move} onPointerUp={end} onPointerCancel={cancel} onKeyDown={keyboard}>
       {grid&&<g pointerEvents="none" stroke="#90a4ae" strokeWidth=".2" opacity=".65">{Array.from({length:15},(_,i)=>(i+1)*4).map(n=><path key={n} d={`M${n} 0V64 M0 ${n}H64`} />)}</g>}
       {previewShapes.map(s=><g key={s.id} data-shape-id={s.id}><ShapeView shape={s}/>{tool==='select'&&<ShapeView shape={s} hit/>}</g>)}
-      {selection&&selectionBounds&&<g transform={`rotate(${selection.angle} ${selectionBounds.cx} ${selectionBounds.cy})`}><rect x={selectionBounds.x0-.5} y={selectionBounds.y0-.5} width={Math.max(1,selectionBounds.w+1)} height={Math.max(1,selectionBounds.h+1)} fill="none" stroke="#14839a" strokeWidth=".5" strokeDasharray="1.5 1" pointerEvents="none"/>
+      {selection&&selectionBounds&&<g transform={`rotate(${selection.angle} ${selectionBounds.cx} ${selectionBounds.cy})`}>
+       {editingVertices?selection.points.map((p,i)=>({p,i})).sort((a,b)=>Number(a.i===chosenIndex)-Number(b.i===chosenIndex)).map(({p,i})=><g key={i} data-vertex-index={i} aria-hidden="true" style={{cursor:'move'}}>
+        <circle cx={p[0]} cy={p[1]} r="2.8" fill="transparent"/>
+        <circle cx={p[0]} cy={p[1]} r={i===chosenIndex?1.5:1.05} fill={i===chosenIndex?'#14839a':'#fff'} stroke="#14839a" strokeWidth=".55" pointerEvents="none"><title>Вершина {i+1}</title></circle>
+       </g>):<><rect x={selectionBounds.x0-.5} y={selectionBounds.y0-.5} width={Math.max(1,selectionBounds.w+1)} height={Math.max(1,selectionBounds.h+1)} fill="none" stroke="#14839a" strokeWidth=".5" strokeDasharray="1.5 1" pointerEvents="none"/>
        <rect data-handle="resize" x={selectionBounds.x1-1.6} y={selectionBounds.y1-1.6} width={3.2} height={3.2} fill="#fff" stroke="#14839a" strokeWidth=".6" style={{cursor:'nwse-resize'}}><title>Изменить размер от центра</title></rect>
        <circle data-handle="resize" cx={selectionBounds.x1} cy={selectionBounds.y1} r="3" fill="transparent" style={{cursor:'nwse-resize'}}/>
        <line x1={selectionBounds.cx} y1={selectionBounds.y0} x2={selectionBounds.cx} y2={selectionBounds.y0>=8?selectionBounds.y0-5:selectionBounds.y1+5} stroke="#14839a" strokeWidth=".6" pointerEvents="none"/>
        <circle data-handle="rotate" cx={selectionBounds.cx} cy={selectionBounds.y0>=8?selectionBounds.y0-5:selectionBounds.y1+5} r="1.8" fill="#14839a" style={{cursor:'grab'}}><title>Повернуть фигуру</title></circle>
        <circle data-handle="rotate" cx={selectionBounds.cx} cy={selectionBounds.y0>=8?selectionBounds.y0-5:selectionBounds.y1+5} r="3.5" fill="transparent" style={{cursor:'grab'}}/>
+       </>}
       </g>}
      </svg>
     </div>
@@ -129,14 +163,23 @@ export function SvgEditor({history,onHistory,disabled}:{history:History;onHistor
      <div className="svg-paint-row"><label className="checkbox-row"><input type="checkbox" checked={!!style.fill} disabled={disabled||!style.stroke||tool==='line'||tool==='select'&&active?.kind==='line'} onChange={e=>toggleFill(e.target.checked)}/> Заливка</label><input type="color" aria-label="Цвет заливки SVG" disabled={disabled||!style.fill} value={style.fill??'#427044'} onChange={e=>editStyle({fill:e.target.value})}/></div>
      {tool==='select'&&active&&b&&<><div className="field-grid"><Numeric name="Центр X" value={b.cx} disabled={disabled} onChange={x=>replace(translateShape(active,x-b.cx,0))}/><Numeric name="Центр Y" value={b.cy} disabled={disabled} onChange={y=>replace(translateShape(active,0,y-b.cy))}/><Numeric name="Ширина" value={b.w} min={0} disabled={disabled||b.w===0} onChange={w=>replace(resizeShape(active,w,b.h))}/><Numeric name="Высота" value={b.h} min={0} disabled={disabled||b.h===0} onChange={h=>replace(resizeShape(active,b.w,h))}/></div><div className="svg-angle"><Numeric name="Поворот, °" value={active.angle} max={359.99} step={1} disabled={disabled} onChange={angle=>edit({angle})}/><button type="button" className="secondary" disabled={disabled} aria-label="Повернуть на 90 градусов" onClick={()=>replace(rotateShape(active,active.angle+90))}><RotateCw size={16}/></button></div></>}
     </section>
+    {tool==='select'&&active&&hasVertices(active)&&<section className="style-block"><div className="block-heading">Точки линии / контура</div>
+     <button type="button" className="secondary wide" disabled={disabled} aria-pressed={editingVertices} onClick={()=>{setVertexMode(!editingVertices);setVertexIndex(0);setMessage('');}}>Вершины</button>
+     {editingVertices&&chosenPoint&&<>
+      <label className="field">Вершина<select aria-label="Вершина SVG" value={chosenIndex} disabled={disabled} onChange={e=>setVertexIndex(Number(e.target.value))}>{active.points.map((_,i)=><option key={i} value={i}>{i+1} из {active.points.length}</option>)}</select></label>
+      <div className="field-grid"><Numeric name="X вершины" value={chosenPoint[0]} min={-EDGE} max={2*EDGE} step={.1} disabled={disabled} onChange={x=>changeVertex([x,chosenPoint[1]])}/><Numeric name="Y вершины" value={chosenPoint[1]} min={-EDGE} max={2*EDGE} step={.1} disabled={disabled} onChange={y=>changeVertex([chosenPoint[0],y])}/></div>
+      {active.kind==='path'&&<div className="svg-tools"><button type="button" className="secondary" disabled={disabled||active.points.length>=MAX_PATH_POINTS||countPoints(shapes)>=MAX_TOTAL_POINTS} onClick={addVertex}>Добавить точку</button><button type="button" className="secondary" disabled={disabled||active.points.length<=(active.fill?3:2)} onClick={deleteVertex}>Удалить точку</button></div>}
+      <p className="small muted">Перетаскивайте точки или задавайте X/Y с учётом поворота. Стрелки перемещают выбранную точку, Shift — крупный шаг. Для контура можно разделить соседний отрезок или удалить точку.</p>
+     </>}
+    </section>}
     <section className="style-block"><div className="block-heading">Фигуры и порядок</div>
-     <div className="svg-layer-list" aria-label="Список фигур">{[...shapes].reverse().map(s=><button type="button" className="secondary" key={s.id} aria-pressed={selected===s.id&&tool==='select'} disabled={disabled} onClick={()=>{setSelected(s.id);setTool('select');}}><svg viewBox="0 0 64 64" width="24" height="24" aria-hidden="true"><ShapeView shape={s}/></svg><span>{toolLabels[s.kind]} {shapes.indexOf(s)+1}</span></button>)}</div>
+     <div className="svg-layer-list" aria-label="Список фигур">{[...shapes].reverse().map(s=><button type="button" className="secondary" key={s.id} aria-pressed={selected===s.id&&tool==='select'} disabled={disabled} onClick={()=>{setSelected(s.id);setTool('select');resetVertices();}}><svg viewBox="0 0 64 64" width="24" height="24" aria-hidden="true"><ShapeView shape={s}/></svg><span>{toolLabels[s.kind]} {shapes.indexOf(s)+1}</span></button>)}</div>
      <div className="svg-tools svg-layer-actions"><button type="button" className="secondary" disabled={disabled||!active||shapes.at(-1)?.id===active.id} onClick={()=>active&&commit(reorder(shapes,active.id,1))} aria-label="Поднять фигуру"><ArrowUp size={15}/></button><button type="button" className="secondary" disabled={disabled||!active||shapes[0]?.id===active.id} onClick={()=>active&&commit(reorder(shapes,active.id,-1))} aria-label="Опустить фигуру"><ArrowDown size={15}/></button><button type="button" className="secondary" disabled={disabled||!active} onClick={duplicate} aria-label="Дублировать фигуру"><Copy size={15}/></button><button type="button" className="secondary" disabled={disabled||!active} onClick={remove} aria-label="Удалить фигуру"><Trash2 size={15}/></button></div>
     </section>
    </aside>
   </div>
-  <div className="svg-doc-actions"><button type="button" className="secondary" disabled={disabled||!shapes.length} onClick={()=>{commit([]);setSelected(null);}}>Очистить</button><button type="button" className="secondary" disabled={disabled} onClick={()=>fileRef.current?.click()}><Upload size={15}/> Открыть редактируемый SVG</button><input ref={fileRef} type="file" accept=".svg,image/svg+xml" aria-label="Редактируемый SVG" className="svg-hidden-input" onChange={e=>void importFile(e.target.files?.[0]??null)}/><button type="button" className="secondary" disabled={disabled||!shapes.length} onClick={exportFile}><Download size={15}/> Скачать SVG</button></div>
+  <div className="svg-doc-actions"><button type="button" className="secondary" disabled={disabled||!shapes.length} onClick={()=>{commit([]);setSelected(null);resetVertices();}}>Очистить</button><button type="button" className="secondary" disabled={disabled} onClick={()=>fileRef.current?.click()}><Upload size={15}/> Открыть редактируемый SVG</button><input ref={fileRef} type="file" accept=".svg,image/svg+xml" aria-label="Редактируемый SVG" className="svg-hidden-input" onChange={e=>void importFile(e.target.files?.[0]??null)}/><button type="button" className="secondary" disabled={disabled||!shapes.length} onClick={exportFile}><Download size={15}/> Скачать SVG</button></div>
   {message&&<p role="status" className="small">{message}</p>}
-  <p className="small muted">История: до {MAX_HISTORY} действий. Перемещение стрелками, Delete — удалить, Ctrl/⌘+Z — отменить. Импорт редактируемого набора сохраняет фигуры, цвет, контур и поворот; другие статические SVG можно загрузить отдельно. Видимая область — 64×64, выход за края обрезается.</p>
+  <p className="small muted">История: до {MAX_HISTORY} действий. Стрелки и Delete действуют на фигуру или выбранную вершину, Ctrl/⌘+Z — отменить. Импорт редактируемого набора сохраняет фигуры, цвет, контур и поворот; другие статические SVG можно загрузить отдельно. Видимая область — 64×64, выход за края обрезается.</p>
  </div>;
 }
