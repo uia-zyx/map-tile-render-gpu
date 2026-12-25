@@ -102,12 +102,45 @@ jobs:
           if docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "DELETE FROM map_region_$direct.planet_osm_point WHERE false"; then exit 1; fi
           docker compose -f compose.import.yml run --rm -T importer
           test "$(generation)" = "$direct"
+          # No opt-in variable: a newly imported region must already offer
+          # four separate ready-to-select projects in the Studio API.
+          unset MAP_EXAMPLE_SEED_PRESETS
+          original_db=$(docker compose ps -q db)
+          test -n "$original_db"
+          original_volume=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$original_db")
+          test -n "$original_volume"
+          renderer_ready() {
+            for i in {1..120}; do curl -fsS localhost:18084/healthz >/dev/null && break; sleep 2; done
+            curl -fsS localhost:18084/healthz >/dev/null
+          }
+          same_region() {
+            test "$(docker compose ps -q db)" = "$original_db"
+            test "$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$original_db")" = "$original_volume"
+            test "$(generation)" = "$direct"
+            test "$(cat store/generations/active)" = "$direct"
+            test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=importer")"
+          }
           docker compose up -d --no-deps renderer
-          for i in {1..120}; do curl -fsS localhost:18084/healthz >/dev/null && break; sleep 2; done
+          renderer_ready
           /usr/bin/python3 direct_render_smoke.py http://localhost:18084 direct "$RUNNER_TEMP/direct-result"
+          /usr/bin/python3 seeded_projects_smoke.py http://localhost:18084 edit "$dir/edited-projects.json"
           docker compose restart renderer
-          for i in {1..120}; do curl -fsS localhost:18084/healthz >/dev/null && break; sleep 2; done
+          renderer_ready
+          /usr/bin/python3 seeded_projects_smoke.py http://localhost:18084 retained "$dir/edited-projects.json"
           /usr/bin/python3 direct_render_smoke.py http://localhost:18084 direct "$RUNNER_TEMP/direct-result"
+          same_region
+
+          # Opt-out with a separate empty project/symbol store. Recreate only
+          # renderer; data generation, database container and volume stay put.
+          mkdir -p "$dir/optout-projects" "$dir/optout-symbols"
+          MAP_EXAMPLE_SEED_PRESETS=0 MAP_PROJECTS_HOST_DIR="$dir/optout-projects" MAP_SYMBOLS_HOST_DIR="$dir/optout-symbols" docker compose up -d --no-deps --force-recreate renderer
+          renderer_ready
+          /usr/bin/python3 seeded_projects_smoke.py http://localhost:18084 empty "$dir/edited-projects.json"
+          same_region
+          docker compose up -d --no-deps --force-recreate renderer
+          renderer_ready
+          /usr/bin/python3 seeded_projects_smoke.py http://localhost:18084 retained "$dir/edited-projects.json"
+          same_region
 
           # Independent genuine classic default.style import (not custom Flex
           # compatibility columns). Leave its planet_osm_roads untouched.
