@@ -8,10 +8,11 @@ import type {Layer,Style} from '../types';
 import {ProjectStylePanel} from './ProjectStylePanel';
 import type {ProjectProposal} from '../projectAiDomain';
 
-type Info={router:string;model:string;timeout_seconds:number;max_tokens:number;format:'json_schema'|'json_object';rate_limit:number;token_field:'max_completion_tokens'|'max_tokens'};
+type Effort='auto'|'low'|'medium'|'high';
+type Info={router:string;model:string;timeout_seconds:number;max_tokens:number|null;reasoning_effort?:Effort|null;format:'json_schema'|'json_object';rate_limit:number;token_field:'max_completion_tokens'|'max_tokens'};
 type SettingsStatus={enabled:boolean;feature_compiled:boolean;configuration_allowed:boolean;runtime_override:boolean;key_set:boolean;persistence:string;configured:Info|null;routers:string[];model_listing:boolean;pdf_vision:boolean};
-type Config={router:'openai'|'openrouter';model:string;timeout_seconds:number;max_tokens:number;format:'json_schema'|'json_object';rate_limit:number;token_field:'max_completion_tokens'|'max_tokens'};
-const defaultConfig:Config={router:'openai',model:'',timeout_seconds:20,max_tokens:1200,format:'json_schema',rate_limit:6,token_field:'max_completion_tokens'};
+type Config={router:'openai'|'openrouter';model:string;timeout_seconds:number;max_tokens:number|null;reasoning_effort:Effort;format:'json_schema'|'json_object';rate_limit:number;token_field:'max_completion_tokens'|'max_tokens'};
+const defaultConfig:Config={router:'openai',model:'',timeout_seconds:60,max_tokens:null,reasoning_effort:'auto',format:'json_schema',rate_limit:6,token_field:'max_completion_tokens'};
 // Only the explicitly enabled local setup can read these values. The default
 // is server session memory; browser key retention requires a separate opt-in.
 const PREF_KEY='map-tile.ai.preferences.v1';
@@ -20,9 +21,10 @@ const localAuthority=()=>typeof location!=='undefined'&&['localhost','127.0.0.1'
 function validConfig(value:unknown):value is Config{
  if(!value||typeof value!=='object')return false;
  const c=value as Config;
- return (c.router==='openai'||c.router==='openrouter')&&typeof c.model==='string'&&/^[A-Za-z0-9._:/-]{1,160}$/.test(c.model)&&Number.isInteger(c.timeout_seconds)&&c.timeout_seconds>=5&&c.timeout_seconds<=60&&Number.isInteger(c.max_tokens)&&c.max_tokens>=128&&c.max_tokens<=2048&&Number.isInteger(c.rate_limit)&&c.rate_limit>=1&&c.rate_limit<=30&&['json_schema','json_object'].includes(c.format)&&['max_completion_tokens','max_tokens'].includes(c.token_field);
+ return (c.router==='openai'||c.router==='openrouter')&&typeof c.model==='string'&&/^[A-Za-z0-9._:/-]{1,160}$/.test(c.model)&&Number.isInteger(c.timeout_seconds)&&c.timeout_seconds>=5&&c.timeout_seconds<=180&&(c.max_tokens===null||typeof c.max_tokens==='number'&&Number.isInteger(c.max_tokens)&&c.max_tokens>=1&&c.max_tokens<=131072)&&['auto','low','medium','high'].includes(c.reasoning_effort)&&Number.isInteger(c.rate_limit)&&c.rate_limit>=1&&c.rate_limit<=30&&['json_schema','json_object'].includes(c.format)&&['max_completion_tokens','max_tokens'].includes(c.token_field);
 }
-function storedPrefs():Config|null{try{const c:unknown=JSON.parse(localStorage.getItem(PREF_KEY)||'null');if(!validConfig(c))return null;const {router,model,timeout_seconds,max_tokens,format,rate_limit,token_field}=c;return {router,model,timeout_seconds,max_tokens,format,rate_limit,token_field};}catch{return null}}
+function configFrom(info:Info|null):Config {if(!info||(info.router!=='openai'&&info.router!=='openrouter'))return defaultConfig;return {router:info.router,model:info.model,timeout_seconds:info.timeout_seconds,max_tokens:info.max_tokens||null,reasoning_effort:info.reasoning_effort??'auto',format:info.format,rate_limit:info.rate_limit,token_field:info.token_field};}
+function storedPrefs():Config|null{try{const raw=JSON.parse(localStorage.getItem(PREF_KEY)||'null');if(!raw||typeof raw!=='object')return null;const c={...raw,max_tokens:raw.max_tokens||null,reasoning_effort:raw.reasoning_effort??'auto'};if(!validConfig(c))return null;return configFrom(c);}catch{return null}}
 function storedKey():string{try{const k=localStorage.getItem(SAVED_KEY)||'';return k.length<=4096?k:''}catch{return ''}}
 function clearPreferences(){try{localStorage.removeItem(PREF_KEY);localStorage.removeItem(SAVED_KEY)}catch{/* storage can be disabled */}}
 function persistPreferences(config:Config,key:string,remember:boolean):boolean{try{localStorage.setItem(PREF_KEY,JSON.stringify(config));if(remember)localStorage.setItem(SAVED_KEY,key);else localStorage.removeItem(SAVED_KEY);return true}catch{try{localStorage.removeItem(SAVED_KEY)}catch{/* unavailable */}return false}}
@@ -59,7 +61,7 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,pr
    const s=await getJson<SettingsStatus>('/ai/settings',signal);
    if(signal.aborted)return;
    setStatus(s);setSettingsLoaded(true);
-   if(s.configured?.router==='openai'||s.configured?.router==='openrouter')setConfig({...s.configured,router:s.configured.router});
+   if(s.configured?.router==='openai'||s.configured?.router==='openrouter')setConfig(configFrom(s.configured));
    if(!s.configuration_allowed||!localAuthority())return;
    const prefs=storedPrefs(),secret=storedKey();setSavedKey(!!secret);setRemember(!!secret);
    if(!s.enabled){
@@ -86,7 +88,7 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,pr
   if(reset){clearPreferences();setSavedKey(false);setRemember(false);setKey('')}
   try{
    const result=await postJson<SettingsStatus>('/ai/settings',reset?{action:'reset'}:{action:'configure',...config,api_key:key});setStatus(result);
-   if(reset){setConfig(result.configured?.router==='openai'||result.configured?.router==='openrouter'?{...result.configured,router:result.configured.router}:defaultConfig);setSettingsMessage('Локальные данные удалены. Серверный сеанс сброшен.')}
+   if(reset){setConfig(configFrom(result.configured));setSettingsMessage('Локальные данные удалены. Серверный сеанс сброшен.')}
    else{
     const saved=localAuthority()&&persistPreferences(config,key,remember);
     setSavedKey(saved&&remember);setRemember(saved&&remember);
@@ -146,11 +148,12 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,pr
      <label className="field">{t("API-ключ")}<input aria-label={t("API-ключ ИИ")} type="password" autoComplete="new-password" spellCheck={false} value={key} onChange={e=>setKey(e.target.value)} maxLength={4096} placeholder={savedKey?t("Ключ сохранён · введите новый для изменения"):status?.key_set?t("Ключ в памяти сервера · введите новый"):t("Вставьте ключ")}/></label>
      {localAuthority()&&<><label className="checkbox-row"><input type="checkbox" checked={remember} onChange={e=>setRemember(e.target.checked)}/>{" "+t("Запомнить ключ на этом компьютере")}</label>{remember&&<p className="assistant-note">{t("Ключ будет храниться в браузере без шифрования; его могут прочитать скрипты этого сайта или человек с доступом к профилю. Используйте только на доверенном компьютере.")}</p>}</>}
      <details className="assistant-config-help"><summary>{t("Дополнительные параметры")}</summary><div className="assistant-grid">
-      <label className="field">{t("Таймаут, сек")}<input type="number" min={5} max={60} value={config.timeout_seconds} onChange={e=>setConfig(c=>({...c,timeout_seconds:Number(e.target.value)}))}/></label>
-      <label className="field">{t("Лимит токенов")}<input type="number" min={128} max={2048} value={config.max_tokens} onChange={e=>setConfig(c=>({...c,max_tokens:Number(e.target.value)}))}/></label>
+      <label className="field">{t("Таймаут, сек")}<input type="number" min={5} max={180} value={config.timeout_seconds} onChange={e=>setConfig(c=>({...c,timeout_seconds:Number(e.target.value)}))}/></label>
+      <label className="field">{t("Бюджет ответа")}<input aria-label={t("Бюджет ответа")} type="number" min={1} max={131072} value={config.max_tokens??""} placeholder={t("Авто")} onChange={e=>setConfig(c=>({...c,max_tokens:e.target.value===""?null:Number(e.target.value)}))}/><small>{t("Пусто — без заданного лимита; действует лимит модели.")}</small></label>
+      <label className="field">{t("Уровень рассуждения")}<select aria-label={t("Уровень рассуждения")} value={config.reasoning_effort} onChange={e=>setConfig(c=>({...c,reasoning_effort:e.target.value as Effort}))}><option value="auto">{t("Авто")}</option><option value="low">{t("Низкий")}</option><option value="medium">{t("Средний")}</option><option value="high">{t("Высокий")}</option></select><small>{t("Выбирайте явно только для поддерживающих моделей: высокий уровень может увеличить стоимость и время.")}</small></label>
       <label className="field">{t("Запросов/мин")}<input type="number" min={1} max={30} value={config.rate_limit} onChange={e=>setConfig(c=>({...c,rate_limit:Number(e.target.value)}))}/></label>
       <label className="field">{t("Формат")}<select value={config.format} onChange={e=>setConfig(c=>({...c,format:e.target.value as Config['format']}))}><option value="json_schema">JSON Schema</option><option value="json_object">JSON Object</option></select></label>
-      <label className="field">{t("Поле лимита")}<select value={config.token_field} onChange={e=>setConfig(c=>({...c,token_field:e.target.value as Config['token_field']}))}><option value="max_completion_tokens">completion tokens</option><option value="max_tokens">legacy max_tokens</option></select></label>
+      <label className="field">{t("Поле лимита")}<select value={config.token_field} disabled={config.max_tokens===null} onChange={e=>setConfig(c=>({...c,token_field:e.target.value as Config['token_field']}))}><option value="max_completion_tokens">completion tokens</option><option value="max_tokens">legacy max_tokens</option></select></label>
      </div></details>
      <div className="field-action"><button className="primary wide" disabled={!key.trim()||!validConfig(config)} onClick={()=>void configure()}>{status?.enabled?t("Изменить"):t("Подключить")}</button><button className="secondary" onClick={()=>void configure(true)}><Trash2 size={15}/>{" "+t("Удалить")}</button></div>
     </fieldset>
@@ -193,6 +196,6 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,pr
   <button className="primary wide" disabled={!status?.enabled||busy||configBusy||pdfBusy||!selectedLayers.length||!message.trim()} onClick={()=>void send()}><Send size={15}/>{busy?t("Запрос выполняется…"):t("Отправить ИИ (внешний запрос)")}</button>
   <button className="text-button" disabled={busy||!turns.length} onClick={()=>{setTurns([]);setChatError('')}}>{t("Очистить локальный диалог")}</button>
  </div></details>
- {(active||agentVisited)&&<Suspense fallback={<p className="small muted">{t("Загрузка инструментов агента…")}</p>}><GisAgentPanel prefix={prefix} active={active} layers={layers}/></Suspense>}
+ {(active||agentVisited)&&<Suspense fallback={<p className="small muted">{t("Загрузка инструментов агента…")}</p>}><GisAgentPanel prefix={prefix} active={active} layers={layers} referenceText={pdf?.text??""} providerIdentity={JSON.stringify([status?.enabled,status?.configured?.router,status?.configured?.model,status?.configured?.reasoning_effort,status?.configured?.max_tokens])}/></Suspense>}
  </section>
 }

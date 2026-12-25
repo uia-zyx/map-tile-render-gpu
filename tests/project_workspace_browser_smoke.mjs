@@ -235,10 +235,30 @@ try{
  await until('!!document.querySelector("dialog.project-ai-dialog[open] input[aria-label=\\"API-ключ ИИ\\"]")','authorized local AI settings editable');
  await choose('Провайдер ИИ','openrouter');
  await enter('input[aria-label="Модель ИИ"]','fixture-model');
+ assert.equal(await evaluate(`document.querySelector('input[aria-label="Бюджет ответа"]').value`),'');
+ await choose('Уровень рассуждения','high');
  await enter('input[aria-label="API-ключ ИИ"]','fixture-key-not-real');
  await clickText('.assistant-fields button','Подключить');
  await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Подключение настроено.")','native local configure accepted');
  assert.ok(await evaluate("!localStorage.getItem('map-tile.ai.key.v1') && !!localStorage.getItem('map-tile.ai.preferences.v1')"));
+ const autoSettings=await evaluate("fetch('/ai/settings').then(r=>r.json()).then(s=>s.configured)");
+ assert.equal(autoSettings.max_tokens,null);assert.equal(autoSettings.completion_mode,'auto');assert.equal(autoSettings.reasoning_effort,'high');
+ await click('.agent-panel > summary');
+ await until('document.querySelector(".agent-panel")?.textContent.includes("Получатель данных:")','GIS agent refresh after configure');
+ await click('.agent-panel .assistant-config-help > summary');
+ await clickText('.agent-panel button','Выбрать доступные слои');
+ await until('Array.from(document.querySelectorAll(".agent-panel label.checkbox-row")).some(e=>e.textContent.includes("Разрешаю передачу выбранных метаданных"))','selected project metadata consent shown');
+ await enter('.agent-panel textarea[placeholder="Проанализируй схему выбранного слоя и предложи фильтр…"]','Fixture only, do not send');
+ assert.ok(await evaluate('document.querySelector(".agent-panel button.primary").disabled'));
+ await clickText('.agent-panel label.checkbox-row','Разрешаю передачу выбранных метаданных');
+ assert.ok(await evaluate('!document.querySelector(".agent-panel button.primary").disabled'));
+ await clickText('.agent-panel label.checkbox-row','category');
+ await until('Array.from(document.querySelectorAll(".agent-panel label.checkbox-row")).some(e=>e.textContent.includes("Отдельно разрешаю отправить значения"))','separate scalar consent');
+ await clickText('.agent-panel label.checkbox-row','Отдельно разрешаю отправить значения');
+ await clickText('.agent-panel button','Снять выбор');
+ assert.ok(await evaluate('!Array.from(document.querySelectorAll(".agent-panel label.checkbox-row")).some(e=>e.textContent.includes("Отдельно разрешаю отправить значения"))'),'row consent reset when scope cleared');
+ await click('.agent-panel > summary');
+
  await click('button[aria-label="Настройки ИИ"]');
  await enter('input[aria-label="API-ключ ИИ"]','fixture-key-not-real');
  await clickText('.assistant-fields label.checkbox-row','Запомнить ключ на этом компьютере');
@@ -256,6 +276,9 @@ try{
  await click('button[aria-label="ИИ · оформление всей карты"]');
  await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Настройки восстановлены.")','key restored to authorized server session from browser');
  assert.equal(await evaluate("fetch('/ai/settings').then(r=>r.json()).then(s=>s.key_set)"),true);
+ const restoredAI=await evaluate("fetch('/ai/settings').then(r=>r.json()).then(s=>s.configured)");
+ assert.equal(restoredAI.max_tokens,null);assert.equal(restoredAI.reasoning_effort,'high');
+
 
  await click('button[aria-label="Настройки ИИ"]');
  assert.equal(await evaluate('document.querySelector(\'input[aria-label="API-ключ ИИ"]\').value'),'');
@@ -264,12 +287,19 @@ try{
  assert.ok(await evaluate("!localStorage.getItem('map-tile.ai.key.v1') && !localStorage.getItem('map-tile.ai.preferences.v1')"));
  const aiStatus=await evaluate("fetch('/ai/settings').then(r=>r.json())");
  assert.equal(aiStatus.key_set,false);
- console.log('WORKSPACE AI PASS: native local UI configure, default key not persisted, explicit retention after reload, reset clears key, no external request.');
+ console.log('WORKSPACE AI PASS: auto completion, high reasoning, separate GIS metadata and row consent, local UI configure, explicit key retention and reset; no external request.');
  // Full bilingual user path: English data, map, actual group CRUD, export and guide; reload persists preference.
  await click('button[aria-label="Закрыть ИИ"]');
  await choose('Язык интерфейса','en');
  await until('document.documentElement.lang==="en" && document.querySelector(".workspace-nav").textContent.includes("Map & styles")','English map workspace');
  assert.ok(await evaluate(noOverflow));
+ await click('button[aria-label="AI · style the entire map"]');
+ await until('!!document.querySelector(\'dialog.project-ai-dialog[open] input[aria-label="Completion budget"]\')','English AI automatic budget');
+ assert.equal(await evaluate('document.querySelector(\'input[aria-label="Completion budget"]\').placeholder'),'Automatic');
+ assert.ok(await evaluate('!!document.querySelector(\'select[aria-label="Reasoning effort"]\')'));
+ await screenshot('workspace-ai-automatic-english');
+ await click('button[aria-label="Close AI"]');
+
  await nav('Data');await until('document.querySelector(".workspace-heading h1")?.textContent==="Data" && !!document.querySelector(".data-structure .structure-node")','English data workspace');
  assert.ok(await evaluate('document.querySelector(".data-workspace").textContent.includes("Project sources") && document.querySelector(".data-advanced").textContent.includes("Project settings")'));
  await screenshot('workspace-data-english');

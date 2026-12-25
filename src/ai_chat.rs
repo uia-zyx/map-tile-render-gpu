@@ -134,7 +134,10 @@ pub enum SettingsChange {
         model: String,
         api_key: String,
         timeout_seconds: u32,
-        max_tokens: u32,
+        #[serde(default)]
+        max_tokens: Option<u32>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
         format: ResponseFormat,
         rate_limit: usize,
         token_field: TokenField,
@@ -172,6 +175,7 @@ pub async fn change_settings(
                 api_key,
                 timeout_seconds,
                 max_tokens,
+                reasoning_effort,
                 format,
                 rate_limit,
                 token_field,
@@ -181,8 +185,8 @@ pub async fn change_settings(
                     || !model
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
-                    || !(5..=60).contains(&timeout_seconds)
-                    || !(128..=2048).contains(&max_tokens)
+                    || !(5..=180).contains(&timeout_seconds)
+                    || max_tokens.is_some_and(|n| n > ai::provider::MAX_COMPLETION_TOKENS)
                     || !(1..=30).contains(&rate_limit)
                 {
                     return Err(error(StatusCode::BAD_REQUEST, "invalid model or AI limits"));
@@ -203,11 +207,12 @@ pub async fn change_settings(
                         &api_key,
                         false,
                         std::time::Duration::from_secs(timeout_seconds as u64),
-                        max_tokens,
+                        max_tokens.unwrap_or(0),
                         matches!(token_field, TokenField::MaxTokens),
                         format,
                         rate_limit,
                     )
+                    .and_then(|p| p.with_reasoning(reasoning_effort.as_deref()))
                     .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid AI provider settings"))?,
                 )
             }
