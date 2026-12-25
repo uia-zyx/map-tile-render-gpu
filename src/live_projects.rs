@@ -696,6 +696,17 @@ async fn scoped_composite(
         composite::composite_xyz(State(s.get(&k).await?), AxPath((z, x, y)), Query(q)).await?,
     ))
 }
+async fn scoped_metatile_caps(State(s): State<Service>, AxPath(k): AxPath<String>) -> ApiResult<Json<Value>> {
+    s.get(&k).await?;
+    Ok(super::metatile::capabilities().await)
+}
+async fn scoped_metatile(
+    State(s): State<Service>,
+    AxPath((k,z,x,y)): AxPath<(String,u8,u32,String)>,
+    Query(q): Query<super::metatile::QuerySpec>,
+) -> ApiResult<Response> {
+    Ok(no_store(super::metatile::render(State(s.get(&k).await?),AxPath((z,x,y)),Query(q)).await?))
+}
 async fn scoped_composite_preview(
     State(s): State<Service>,
     AxPath((k, z, x, y)): AxPath<(String, u8, u32, String)>,
@@ -916,6 +927,8 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
             get(scoped_tile),
         )
         .route("/api/projects/{slug}/mvt/{id}/{z}/{x}/{y}", get(scoped_mvt))
+        .route("/api/projects/{slug}/metatiles/capabilities", get(scoped_metatile_caps))
+        .route("/api/projects/{slug}/metatiles/{z}/{x}/{y}", get(scoped_metatile))
         .route("/api/projects/{slug}/wms", get(scoped_wms))
         .route("/api/projects/{slug}/wms/capabilities",get(scoped_wms_caps))
         .route("/api/projects/{slug}/wms/projections",get(scoped_wms_projections))

@@ -3,6 +3,7 @@ use super::*;
 use futures_util::{stream, StreamExt};
 use map_tile_render_gpu::{
     geometry::{RoadNetworkMesh, Vertex},
+    gpu::{cpu_viewport, png_viewport},
     marker::MarkerLayout,
     pattern::Asset,
     shared_overlay::{
@@ -111,7 +112,7 @@ fn indices(s: &Shared, ids: &[String]) -> ApiResult<Vec<usize>> {
         })
         .collect()
 }
-async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style) -> ApiResult<Arc<Scene>> {
+async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_guard: Option<super::metatile::MetaGuard>) -> ApiResult<Arc<Scene>> {
     let l = &s.layers[idx];
     if let Some(local) = &l.scene {
         return Ok(local.clone());
@@ -139,6 +140,7 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style) -> Api
     .await?;
     tokio::task::spawn_blocking(move || {
         let _permit = source_permit;
+        let _meta_guard = meta_guard;
         Ok(Arc::new(Scene::new(j)?))
     })
     .await
@@ -169,6 +171,9 @@ fn profile_enabled() -> bool {
 fn ms(d: Duration) -> f64 { d.as_secs_f64() * 1000. }
 #[derive(Default)]
 struct Stages {
+    // Every expanded blocking job retains this shared slot even if an HTTP
+    // deadline/cancellation drops the async request before the job returns.
+    meta_guard: Option<super::metatile::MetaGuard>,
     source_wait: Duration,
     raster_source: Duration,
     raster_wait: Duration,
@@ -201,6 +206,7 @@ async fn flush_vertices(
     gpu: bool,
     masks: &[Coverage],
     stages: &mut Stages,
+    size: u32,
 ) -> ApiResult<()> {
     if batch.is_empty() {
         return Ok(());
@@ -215,15 +221,20 @@ async fn flush_vertices(
     let vertices = std::mem::take(batch);
     let dev = s.gpu.clone();
     let masks = masks.to_vec();
+    let meta_guard = stages.meta_guard.clone();
     let buf = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let _permit = permit;
+        let _meta_guard = meta_guard;
         if gpu {
             dev.context("GPU unavailable")?
                 .lock()
                 .map_err(|_| anyhow::anyhow!("GPU mutex poisoned"))?
                 .render_masked(&vertices, &masks)
-        } else {
+        } else if size == SIZE {
             Ok(cpu_masked(&vertices, &masks))
+        } else {
+            anyhow::ensure!(masks.is_empty(), "expanded CPU masks are unsupported");
+            Ok(cpu_viewport(&vertices, size)?)
         }
     })
     .await
@@ -242,9 +253,10 @@ async fn append_vertices(
     gpu: bool,
     masks: &[Coverage],
     stages: &mut Stages,
+    size: u32,
 ) -> ApiResult<()> {
     if batch.len().saturating_add(vertices.len()) > BATCH_VERTICES {
-        flush_vertices(s, batch, rgba, gpu, masks, stages).await?;
+        flush_vertices(s, batch, rgba, gpu, masks, stages, size).await?;
     }
     if batch.is_empty() {
         *batch = vertices;
@@ -262,6 +274,7 @@ async fn append_roads(
     gpu: bool,
     masks: &[Coverage],
     stages: &mut Stages,
+    size: u32,
 ) -> ApiResult<()> {
     if !roads.is_empty() {
         let started = Instant::now();
@@ -272,14 +285,16 @@ async fn append_roads(
             .acquire_owned()
             .await
             .map_err(|_| bad("road renderer closed"))?;
+        let meta_guard=stages.meta_guard.clone();
         let vertices = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _meta_guard=meta_guard;
             network.finish()
         })
         .await
         .map_err(|e| fail(e.into()))?;
         stages.geometry += started.elapsed();
-        append_vertices(s, batch, vertices, rgba, gpu, masks, stages).await?;
+        append_vertices(s, batch, vertices, rgba, gpu, masks, stages, size).await?;
     }
     Ok(())
 }
@@ -294,6 +309,7 @@ async fn isolated_vector(
     gpu: bool,
     mask_id: u32,
     masks: &[Coverage],
+    meta_guard: Option<super::metatile::MetaGuard>,
 ) -> ApiResult<Vec<u8>> {
     let permit = s
         .permits
@@ -306,6 +322,7 @@ async fn isolated_vector(
     let masks = masks.to_vec();
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let _permit = permit;
+        let _meta_guard=meta_guard;
         let mut fill = None;
         if let Some(p) = &style.pattern {
             let asset = store.get(&p.asset_id)?;
@@ -317,12 +334,15 @@ async fn isolated_vector(
         }
         let vertices = scene.vertices_masked(tile, &style, mask_id)?;
         let rgba = if vertices.is_empty() {
-            vec![0; SIZE as usize * SIZE as usize * 4]
+            vec![0; tile.size() as usize * tile.size() as usize * 4]
         } else if gpu {
             dev.context("GPU unavailable")?
                 .lock()
                 .map_err(|_| anyhow::anyhow!("GPU mutex poisoned"))?
                 .render_masked(&vertices, &masks)?
+        } else if tile.is_metatile() {
+            anyhow::ensure!(masks.is_empty(), "expanded CPU masks are unsupported");
+            cpu_viewport(&vertices, tile.size())?
         } else {
             cpu_masked(&vertices, &masks)
         };
@@ -369,6 +389,32 @@ fn raster_prefetch_enabled(gpu: bool) -> bool {
         std::env::var("MAP_CPU_RASTER_PREFETCH").as_deref() == Ok("0"))
 }
 
+// The first expanded viewport supports physical raster/hillshade and
+// native vector geometry/labels. Never silently substitute separate tiles
+// for features whose buffer implementation is still native-size only.
+fn validate_metatile_style(style: &Style, zoom:u8) -> ApiResult<()> {
+    if style.spatial_mask.is_some() || style.pattern.is_some() || style.point_asset.is_some()
+        || style.civil_symbols || (style.generalize && style.building_aggregation.as_ref().is_some_and(|r|r.active(zoom))) {
+        return Err(bad("expanded CPU metatiles do not yet support spatial masks, image patterns, image/civil symbols or building aggregation"));
+    }
+    Ok(())
+}
+async fn raster_source(s: &Shared, idx: usize, tile: Tile, gpu: bool, scale: f64) -> ApiResult<Arc<Vec<u8>>> {
+    if !tile.is_metatile() { return s.tile_wait_scale(idx, tile, gpu, scale).await; }
+    // A native expanded GDAL warp at exactly the same world pixel scale,
+    // including the existing hillshade halo. Never stitch per-tile PNGs.
+    let layer=&s.layers[idx];
+    let path=layer.cfg.path.as_ref().ok_or_else(||bad("missing raster source"))?;
+    let _permit=s.permits.clone().acquire_owned().await.map_err(|_|bad("shared raster renderer closed"))?;
+    let data=match layer.cfg.kind {
+        Kind::Raster=>sources::raster_tile(path,tile.bounds(),tile.size()).await,
+        Kind::Hillshade=>sources::hillshade_tile_with_settings(path,tile.bounds(),tile.size(),
+            &layer.cfg.hillshade.clone().unwrap_or_default()).await,
+        _=>return Err(bad("not a raster source")),
+    }.map_err(fail)?;
+    Ok(Arc::new(data))
+}
+
 /// WMS caller owns a bounded admission slot. Its requested scale can differ
 /// from XYZ, so this path intentionally does not use the saved composite PNG cache.
 pub(super) async fn shared_tile_at_scale(
@@ -379,7 +425,7 @@ pub(super) async fn shared_tile_at_scale(
     gpu: bool,
     scale: f64,
 ) -> ApiResult<image::RgbaImage> {
-    shared_tile_preview(s, tile, ids, opt, gpu, &HashMap::new(), scale).await
+    shared_tile_preview(s, tile, ids, opt, gpu, &HashMap::new(), scale, None).await
 }
 
 async fn shared_tile_preview(
@@ -390,14 +436,17 @@ async fn shared_tile_preview(
     gpu: bool,
     overrides: &HashMap<usize, PreviewLayer>,
     scale: f64,
+    meta_guard: Option<super::metatile::MetaGuard>,
 ) -> ApiResult<image::RgbaImage> {
     let indices = indices(s, ids)?;
     if indices.len() != opt.priorities.len() {
         return Err(bad("invalid shared layer count"));
     }
+    if tile.is_metatile() && (gpu || meta_guard.is_none()) { return Err(bad("expanded viewport requires CPU and bounded admission")); }
     let profile_started = Instant::now();
-    let mut stages = Stages::default();
-    let mut rgba = vec![0; SIZE as usize * SIZE as usize * 4];
+    let mut stages = Stages {meta_guard:meta_guard.clone(), ..Default::default()};
+    let size = tile.size();
+    let mut rgba = vec![0; size as usize * size as usize * 4];
     let mut prepared = Vec::new();
     let mut roads = RoadNetworkMesh::default();
     let mut batch = Vec::<Vertex>::new();
@@ -421,12 +470,15 @@ async fn shared_tile_preview(
                 && cfg.scale_range().includes(scale)
         });
     let pending = stream::iter(requests)
-        .map(|(idx, priority)| async move {
+        .map(|(idx, priority)| {
+            let meta_guard=meta_guard.clone();
+            async move {
             let layer = &s.layers[idx];
             let draft = overrides.get(&idx);
             let style = draft
                 .and_then(|v| v.style.clone())
                 .unwrap_or_else(|| layer.cfg.style.clone());
+            if tile.is_metatile() { validate_metatile_style(&style,tile.z)?; }
             let opacity = draft.and_then(|v| v.opacity).unwrap_or(layer.cfg.opacity);
             let blend_mode = draft
                 .and_then(|v| v.blend_mode)
@@ -439,8 +491,9 @@ async fn shared_tile_preview(
                     // existing tile_wait_scale permit lifetime remain in force.
                     let source = s.clone();
                     let raster = SourceTask(tokio::spawn(async move {
+                        let _meta_guard=meta_guard;
                         let started = Instant::now();
-                        let bytes = source.tile_wait_scale(idx, tile, gpu, scale).await?;
+                        let bytes = raster_source(&source, idx, tile, gpu, scale).await?;
                         Ok((bytes, started.elapsed()))
                     })).join().await?;
                     (None, Some(raster))
@@ -451,11 +504,12 @@ async fn shared_tile_preview(
                 let source = s.clone();
                 let query_style = style.clone();
                 let scene = SourceTask(tokio::spawn(async move {
-                    prepare_scene(&source, idx, tile, &query_style).await
+                    prepare_scene(&source, idx, tile, &query_style, meta_guard).await
                 })).join().await?;
                 (Some(scene), None)
             };
             Ok::<_, ApiError>((idx, priority, scene, prefetched_raster, style, opacity, blend_mode))
+            }
         })
         .buffered(2);
     futures_util::pin_mut!(pending);
@@ -467,8 +521,8 @@ async fn shared_tile_preview(
         let (idx, priority, scene, prefetched_raster, style, opacity, blend_mode) = prepared_source?;
         let cfg = &s.layers[idx].cfg;
         let raster_bytes = if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) {
-            append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages).await?;
-            flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages).await?;
+            append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
+            flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
             if let Some((bytes, elapsed)) = prefetched_raster {
                 // Source_wait is the exclusive wait on the ordered buffer;
                 // sum of individual raster-source durations may overlap.
@@ -477,7 +531,7 @@ async fn shared_tile_preview(
                 Some(bytes)
             } else {
                 let started = Instant::now();
-                let bytes = s.tile_wait_scale(idx, tile, gpu, scale).await?;
+                let bytes = raster_source(s, idx, tile, gpu, scale).await?;
                 let elapsed = started.elapsed();
                 stages.raster_source += elapsed;
                 stages.raster_wait += elapsed;
@@ -515,8 +569,10 @@ async fn shared_tile_preview(
             let candidate_scene = scene.clone();
             let candidate_style = style.clone();
             let candidate_marker = marker.as_ref().map(|(layout, _)| layout.clone());
+            let guard=stages.meta_guard.clone();
             let features = tokio::task::spawn_blocking(move || {
                 let _permit = candidate_permit;
+                let _meta_guard=guard;
                 CollectedFeatures::collect(
                     &candidate_scene,
                     tile,
@@ -568,8 +624,10 @@ async fn shared_tile_preview(
                     .await
                     .map_err(|_| bad("road renderer closed"))?;
                 let mut network = std::mem::take(&mut roads);
+                let guard=stages.meta_guard.clone();
                 roads = tokio::task::spawn_blocking(move || -> Result<RoadNetworkMesh> {
                     let _permit = permit;
+                    let _meta_guard=guard;
                     network.append_scene_masked(&scene, tile, &base, mask_id)?;
                     Ok(network)
                 })
@@ -579,7 +637,7 @@ async fn shared_tile_preview(
                 stages.geometry += started.elapsed();
                 None
             } else {
-                append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages).await?;
+                append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
                 if opacity == 1. && blend_mode.is_normal() && base.pattern.is_none() {
                     let started = Instant::now();
                     let permit = s
@@ -588,21 +646,23 @@ async fn shared_tile_preview(
                         .acquire_owned()
                         .await
                         .map_err(|_| bad("composite renderer closed"))?;
+                    let guard=stages.meta_guard.clone();
                     let vertices = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
+                        let _meta_guard=guard;
                         scene.vertices_masked(tile, &base, mask_id)
                     })
                     .await
                     .map_err(|e| fail(e.into()))?
                     .map_err(fail)?;
                     stages.geometry += started.elapsed();
-                    append_vertices(s, &mut batch, vertices, &mut rgba, gpu, &atlas.coverage, &mut stages)
+                    append_vertices(s, &mut batch, vertices, &mut rgba, gpu, &atlas.coverage, &mut stages, size)
                         .await?;
                 } else {
-                    flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages).await?;
+                    flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
                     let started = Instant::now();
                     let layer =
-                        isolated_vector(s, scene, tile, base, gpu, mask_id, &atlas.coverage)
+                        isolated_vector(s, scene, tile, base, gpu, mask_id, &atlas.coverage, stages.meta_guard.clone())
                             .await?;
                     blend_mode.rgba(&mut rgba, &layer, opacity);
                     stages.isolated += started.elapsed();
@@ -617,14 +677,14 @@ async fn shared_tile_preview(
         let layer = image::load_from_memory(bytes.as_ref())
             .map_err(|e| fail(e.into()))?
             .to_rgba8();
-        if layer.dimensions() != (SIZE, SIZE) {
+        if layer.dimensions() != (size, size) {
             return Err(bad("source tile has wrong dimensions"));
         }
         blend_mode.rgba(&mut rgba, layer.as_raw(), opacity);
         stages.decode_blend += started.elapsed();
     }
-    append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages).await?;
-    flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages).await?;
+    append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
+    flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
     let buffer = opt.buffer;
     let started = Instant::now();
     let overlay_permit = s
@@ -633,8 +693,10 @@ async fn shared_tile_preview(
         .acquire_owned()
         .await
         .map_err(|_| bad("shared overlay renderer closed"))?;
+    let guard=stages.meta_guard.clone();
     let (image, painted) = tokio::task::spawn_blocking(move || -> Result<(image::RgbaImage, usize)> {
         let _permit = overlay_permit;
+        let _meta_guard=guard;
         let collected: Vec<_> = prepared
             .iter_mut()
             .map(|p| std::mem::take(&mut p.features))
@@ -654,7 +716,7 @@ async fn shared_tile_preview(
             })
             .collect();
         let painted = shared_overlay::paint_collected(&layers, collected, tile, buffer, &mut rgba)?;
-        Ok((image::RgbaImage::from_raw(SIZE, SIZE, rgba).context("shared tile dimensions")?, painted))
+        Ok((image::RgbaImage::from_raw(size, size, rgba).context("shared viewport dimensions")?, painted))
     })
     .await
     .map_err(|e| fail(e.into()))?
@@ -745,7 +807,7 @@ async fn render_composite(
     gpu: bool,
     overrides: HashMap<usize, PreviewLayer>,
 ) -> ApiResult<Response> {
-    let (bytes, hit) = render_png(s, tile, ids, opts, gpu, overrides, false).await?;
+    let (bytes, hit) = render_png(s, tile, ids, opts, gpu, overrides, false, None).await?;
     Ok(composite_response(bytes.as_ref().clone(), hit))
 }
 
@@ -759,7 +821,15 @@ pub(super) async fn saved_composite_png(
     opts: &SharedOptions,
     gpu: bool,
 ) -> ApiResult<(Arc<Vec<u8>>, bool)> {
-    render_png(s, tile, ids, opts, gpu, HashMap::new(), true).await
+    render_png(s, tile, ids, opts, gpu, HashMap::new(), true, None).await
+}
+
+/// Native aligned meta viewport on the existing saved-composite cache. Its
+/// Tile hash includes span, so 256/512/1024 never share a PNG cache key.
+pub(super) async fn saved_metatile_png(
+    s: &Shared, tile: Tile, ids: &[String], opts: &SharedOptions, guard: super::metatile::MetaGuard,
+) -> ApiResult<(Arc<Vec<u8>>, bool)> {
+    render_png(s, tile, ids, opts, false, HashMap::new(), false, Some(guard)).await
 }
 
 fn fresh_png(s: &Shared, key: Option<&tile_cache::Key>) -> Option<Arc<Vec<u8>>> {
@@ -774,6 +844,7 @@ async fn render_png(
     gpu: bool,
     overrides: HashMap<usize, PreviewLayer>,
     wait: bool,
+    meta_guard: Option<super::metatile::MetaGuard>,
 ) -> ApiResult<(Arc<Vec<u8>>, bool)> {
     let layers = indices(s, ids)?;
     let key = if overrides.is_empty() {
@@ -818,6 +889,7 @@ async fn render_png(
         gpu,
         &overrides,
         super::scale_visibility::xyz(tile.z),
+        meta_guard.clone(),
     );
     let img = if wait {
         render.await?
@@ -834,8 +906,9 @@ async fn render_png(
     let bytes = tokio::task::spawn_blocking(move || {
         // Cancellation must not release a still-running PNG encoder's slot.
         let _admission = admission;
+        let _meta_guard=meta_guard;
         let started = Instant::now();
-        let result = png(img.as_raw()).map(Arc::new);
+        let result = png_viewport(img.as_raw(), img.width()).map(Arc::new);
         if !gpu && profile_enabled() {
             tracing::info!(png_ms=ms(started.elapsed()), "CPU_PNG_PROFILE");
         }
