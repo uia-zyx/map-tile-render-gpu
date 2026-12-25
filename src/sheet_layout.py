@@ -3,6 +3,7 @@ not as an exposed CGI. Only fixed EPSG IDs and relative temporary files.
 A disk-backed GDAL VRT + warped TIFF and short Pillow strips keep 100MP
 exports from requiring a full-page RGBA allocation."""
 import json, math, sys, struct, zlib, binascii, os
+from datetime import datetime, date, timezone
 from osgeo import osr, gdal
 from PIL import Image, ImageDraw, ImageFont
 
@@ -302,6 +303,82 @@ def png_chunk(f, kind, data):
     f.write(struct.pack(">I",len(data)));f.write(kind);f.write(data)
     f.write(struct.pack(">I",binascii.crc32(data,binascii.crc32(kind))&0xffffffff))
 
+
+def meridian_convergence(target, source_geo, lon, lat):
+    """Grid north clockwise from true north, in degrees. Project the local
+    true meridian with a centred finite difference; the physical grid is E/N.
+    Positive east of central meridian in the northern hemisphere."""
+    t=tx(source_geo,target);delta=1e-5
+    a=transform(t,lon,lat-delta);b=transform(t,lon,lat+delta)
+    dx,dy=b[0]-a[0],b[1]-a[1]
+    if not math.hypot(dx,dy)>0:raise ValueError("Degenerate north direction")
+    return -math.degrees(math.atan2(dx,dy))
+
+def wmm_model():
+    # Version and wheel digest are pinned in Docker. Validate against NOAA's
+    # published rounded WMM2025 points before printing any magnetic number.
+    from pygeomag import GeoMag
+    model=GeoMag(coefficients_file="wmm/WMM_2025.COF")
+    points=((2025.,0,80,0,1.28,6523.2),(2025.,0,0,120,-.16,39677.9),
+            (2027.5,100,-80,-120,67.93,15927.0))
+    for year,h,lat,lon,d,field in points:
+        r=model.calculate(glat=lat,glon=lon,alt=h,time=year)
+        if abs(r.d-d)>.011 or abs(r.h-field)>.2:raise ValueError("WMM2025 NOAA reference did not match")
+    return model
+
+def magnetic_sample(lon,lat,day,model=None):
+    year=day.year+(day-date(day.year,1,1)).days/(date(day.year+1,1,1)-date(day.year,1,1)).days
+    result=dict(model="WMM2025",date=day.isoformat(),decimal_year=year,
+                longitude_deg=lon,latitude_deg=lat,altitude_m=0,
+                altitude_reference="WGS 84 ellipsoid reference, not measured ground elevation")
+    if not 2025.0<=year<2030.0:
+        return dict(result,available=False,reason="WMM2025 epoch expired or not yet valid")
+    try:
+        g=model or wmm_model()
+        r=g.calculate(glat=lat,glon=lon,alt=0,time=year)
+        if not math.isfinite(r.d) or not math.isfinite(r.h) or r.h<6000:
+            return dict(result,available=False,h_nt=r.h if math.isfinite(r.h) else None,
+                        reason="Magnetic caution/blackout zone or invalid model field; direction not printed")
+        annual=None
+        if year+1<2030.0:
+            nxt=g.calculate(glat=lat,glon=lon,alt=0,time=year+1)
+            annual=(nxt.d-r.d+180)%360-180
+        return dict(result,available=True,declination_deg=r.d,h_nt=r.h,
+                    uncertainty_deg=math.sqrt(.26**2+(5417/r.h)**2),
+                    uncertainty_basis="NOAA WMM2025, one standard deviation; does not include local anomalies",
+                    next_year_change_deg=annual,validation="NOAA published WMM2025 reference points")
+    except Exception:
+        # A standalone installation can intentionally omit the licensed model.
+        # Missing/failed model is not a zero declination.
+        return dict(result,available=False,reason="WMM2025 software or validation unavailable")
+
+def orientation(p,day=None):
+    target=srs(int(p["crs"][5:]));geo=target.CloneGeogCS();geo.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    wgs=srs(4326);x0,y0,x1,y1=p["projected_bbox"];cx,cy=(x0+x1)/2,(y0+y1)/2
+    glon,glat=transform(tx(target,geo),cx,cy);wl,wa=transform(tx(target,wgs),cx,cy)
+    gamma=meridian_convergence(target,geo,glon,glat)
+    wgs_gamma=meridian_convergence(target,wgs,wl,wa)
+    day=day or datetime.now(timezone.utc).date()
+    mag=magnetic_sample(wl,wa,day)
+    if mag["available"]:mag["grid_direction_deg"]=mag["declination_deg"]-wgs_gamma
+    return dict(convergence_deg=gamma,grid_north_clockwise_from_true_deg=gamma,
+                true_north_clockwise_from_grid_deg=-gamma,center_projected=[cx,cy],
+                center_geographic=[glon,glat],center_wgs84=[wl,wa],
+                geographic_datum=geo.GetName(),magnetic=mag,render_date=day.isoformat())
+
+def orientation_selftest():
+    # PROJ transverse Mercator: west/east signs and zero on central meridian.
+    target=srs(32637);geo=srs(4326)
+    a=meridian_convergence(target,geo,37.64088,54.19825)
+    b=meridian_convergence(target,geo,40.35912,54.19825)
+    c=meridian_convergence(target,geo,39,54.19825)
+    if not abs(a-(-1.10238001675))<.0001 or not abs(b-1.10238001675)<.0001 or abs(c)>.0001:
+        raise ValueError("PROJ reference convergence check failed")
+    g=wmm_model();m=magnetic_sample(37.64088,54.19825,date(2026,12,25),g)
+    if not m.get("available") or not 11.3<m["declination_deg"]<11.5 or not .39<m["uncertainty_deg"]<.42:
+        raise ValueError("WMM2025 reference sample failed")
+    print(json.dumps(dict(convergence=[a,b,c],magnetic=m),ensure_ascii=False))
+
 def write_sheet(p, req):
     vrt(p)
     n=p["pixels"]; mx,my,mw,mh=p["map_rect"]; x0,y0,x1,y1=p["projected_bbox"]; mpp=p["mpp"]
@@ -318,14 +395,14 @@ def write_sheet(p, req):
     sz=lambda ratio:max(10,round(n*ratio))
     fonts={k:ImageFont.truetype(path,sz(ratio)) for k,path,ratio in [
         ("title",serif if sov else bold_path,.027),("heading",bold_path,.015),("body",font_path,.012),
-        ("small",font_path,.009),("tick",font_path,.010),("footnote",font_path,.0075)]}
+        ("small",font_path,.009),("tick",font_path,.010),("footnote",font_path,.0075),("micro",font_path,.0065)]}
     # Layout instructions retained as ordinary drawing operations, re-evaluated
     # against each strip. Grid sits over actual reprojected pixels, not on a
     # pretending-to-be-geographic background.
     ops=[]
     def line(points,fill=ink,width=1): ops.append(("line",points,fill,width))
     def rect(b,fill=None,outline=ink,width=1): ops.append(("rect",b,fill,outline,width))
-    text_boxes=[]; omitted=0
+    text_boxes=[]; text_lines=[]; omitted=0
     metrics=ImageDraw.Draw(Image.new("RGB",(1,1)))
     def fit(text,font,max_width):
         text=str(text)
@@ -342,14 +419,14 @@ def write_sheet(p, req):
         pad=max(.5,n*.00025)
         if min(box[:2])<0 or max(box[2:])>n or any(box[0]<b[2]+pad and box[2]>b[0]-pad and box[1]<b[3]+pad and box[3]>b[1]-pad for b in text_boxes):
             omitted+=1;return False
-        text_boxes.append(box);ops.append(("text",x,y,text,font,fill,anchor,halo));return True
+        text_boxes.append(box);text_lines.append(text);ops.append(("text",x,y,text,font,fill,anchor,halo));return True
     thick=max(1,n//1800); thin=max(1,n//3500)
     label=req.get("title") or ("Гражданский топографический лист" if sov else ("European metric topographic sheet" if not usa else "Civil topographic quadrangle"))
     if p.get("sheet_index"):label=p["sheet_index"]+" · "+label
     # Independent title/scale/CRS lanes above the geographic tick lane.
     txt(n//2,int(n*.018),fit(label,"title",n*.84),"title",accent,"mt")
     txt(n//2,int(n*.052),fit(f"1 : {p['scale']:,}".replace(","," ")+"  •  "+p["projection"],"heading",n*.84),"heading",ink,"mt")
-    txt(n//2,int(n*.075),fit(p["crs"]+"  |  "+p["geographic_crs"]+"  |  "+str(p["dpi"])+" dpi","small",n*.84),"small",ink,"mt")
+    txt(n//2,int(n*.075),fit(p["crs"]+"  |  "+p["geographic_crs"],"small",n*.84),"small",ink,"mt")
     step=nice_step(max(p["ground_width_m"],p["ground_height_m"]))
     grid_ops=[]
     for e in range(math.ceil(x0/step)*step,math.floor(x1/step)*step+1,step):
@@ -433,51 +510,158 @@ def write_sheet(p, req):
         for x,y,anchor,dx,dy in ((qa,qb,"lb",1,-1),(qc,qb,"rb",-1,-1),(qc,qd,"rt",-1,1),(qa,qd,"lt",1,1)):
             xp,yp=to_px(*transform(geo_to_proj,x,y))
             txt(xp+dx*sz(.005),yp+dy*sz(.005),deg(x,0)+" "+deg(y,1),"small",ink,anchor,thin)
-    foot=int(n*.873)
-    txt(n*.08,foot,"Масштаб по проекции" if sov else "Projected scale", "heading",accent)
-    bar_limit=max(1,min(p["ground_width_m"]/4,n*.26*mpp))
-    bar_step=max(k*10**power for power in range(8) for k in (1,2,5) if k*10**power<=bar_limit)
-    bar=bar_step/mpp; left=n*.08; top=foot+sz(.029)
-    for i in range(4):rect((left+i*bar/4,top,left+(i+1)*bar/4,top+sz(.008)),ink if i%2==0 else paper,ink,thin)
-    txt(left,top+sz(.012),"0","small",ink,"mt");txt(left+bar,top+sz(.012),f"{bar_step/1000:g} km","small",ink,"mt")
-    txt(n*.08,foot+sz(.057),f"Grid {step:g} m | native XYZ z{p['source_zoom']}","small")
-    # North arrow explicitly grid north; true north can differ.
-    nx=n*.44; ny=foot+sz(.058)
-    line([(nx,ny),(nx,ny-sz(.043)),(nx-sz(.008),ny-sz(.030))],accent,thick)
-    line([(nx,ny-sz(.043)),(nx+sz(.008),ny-sz(.030))],accent,thick)
-    txt(nx,ny+sz(.006),"Grid N","small",accent,"mt")
-    txt(n*.51,foot,"Слои" if sov else "Map layers","heading",accent)
-    # Legend is literal selected configured layer titles, not invented symbols
-    # or unverified feature counts. Show swatches from configured styles.
-    layers=req["legend"]
-    for i,layer in enumerate(layers):
-        col=i//5; row=i%5
-        if col>=3: break
-        lx=n*.51+col*n*.142; ly=foot+sz(.021)+row*sz(.013)
-        marker=layer.get("feature_fill") or {}
-        values=list(marker.get("categories",{}).values())
-        # Categorical style sample: all configured colors in metadata; up to
-        # six swatches in the small printed layer key. No claim of occurrence.
-        if values:
-            vals=values[:6]; sw=sz(.008)/len(vals)
-            for k,rgba in enumerate(vals):
-                alpha=rgba[3]*layer.get("opacity",1)
-                rgb=tuple(round(255*(1-alpha)+255*rgba[c]*alpha) for c in range(3))
-                rect((lx+k*sw,ly+sz(.001),lx+(k+1)*sw,ly+sz(.008)),rgb,ink,thin)
-        elif any(k in layer["id"] for k in ("road","stream","rail","line","path","barrier","boundary")) and "stroke" in layer:
-            rgba=layer["stroke"];alpha=rgba[3]*layer.get("opacity",1)
-            rgb=tuple(round(255*(1-alpha)+255*rgba[c]*alpha) for c in range(3))
-            line([(lx,ly+sz(.005)),(lx+sz(.008),ly+sz(.005))],rgb,thick)
+    # Actual civil collar. Each template uses its own arrangement; optional
+    # source/contour/magnetic fields are omitted entirely when absent.
+    orient=orientation(p);mag=orient["magnetic"]
+    provenance=req.get("source_provenance") or {}
+    stamp=provenance.get("replication_timestamp")
+    if stamp:
+        try:datetime.fromisoformat(stamp.replace("Z","+00:00"))
+        except (ValueError,TypeError):stamp=None
+    records=req.get("contours") or []
+    intervals=sorted({r["interval_m"] for r in records if isinstance(r.get("interval_m"),(int,float)) and 1<=r["interval_m"]<=1000})
+    declared_datums={r.get("vertical_datum") for r in records}
+    datum=next(iter(declared_datums)) if len(declared_datums)==1 and None not in declared_datums else None
+    scale_text=f"1 : {p['scale']:,}".replace(","," ")
+    foot=int(n*.875)
+    def row(x,y,text,width=.26,font="footnote",fill=ink,anchor="lt"):
+        return txt(n*x,n*y,fit(text,font,n*width),font,fill,anchor)
+    def heading(x,text,width=.26):
+        row(x,.875,text,width,"heading",accent)
+    def angle(v):
+        return f"{v:+.2f}°"
+    def metric_limit(width):
+        m=max(.001,min(p["ground_width_m"]/3,n*width*mpp))
+        return max((k*10**power for power in range(-3,9) for k in (1,2,5) if k*10**power<=m),default=m)
+    def scale_bar(x,y,length_m,label,maxwidth=.24):
+        width=length_m/mpp
+        # exact length in projected metres; never stretch to match a design.
+        if width>n*maxwidth+1e-6:return
+        left=n*x;top=n*y;h=max(3,n*.0048)
+        for i in range(4):rect((left+i*width/4,top,left+(i+1)*width/4,top+h),ink if i%2==0 else paper,ink,thin)
+        txt(left,top+h+sz(.003),"0","micro",ink,"mt")
+        txt(left+width,top+h+sz(.003),label,"micro",ink,"mt")
+    def metric_bar(x,y,width=.23):
+        length=metric_limit(width)
+        label=f"{length/1000:g} км" if length>=1000 and sov else (f"{length/1000:g} km" if length>=1000 else f"{length:g} "+("м" if sov else "m"))
+        scale_bar(x,y,length,label,width)
+    def imperial_bar(x,y,width=.23):
+        limit=n*width*mpp
+        if limit>=1609.344:
+            v=max(k*10**power for power in range(-2,6) for k in (1,2,5) if k*10**power*1609.344<=limit)
+            scale_bar(x,y,v*1609.344,f"{v:g} mi",width)
         else:
-            rgba=layer["color"]; rgb=tuple(round(255*(1-rgba[3])+255*rgba[c]*rgba[3]) for c in range(3))
-            rect((lx,ly+sz(.001),lx+sz(.008),ly+sz(.008)),rgb,ink,thin)
-        txt(lx+sz(.010),ly,fit(layer["title"],"small",n*.128),"small")
-    if len(layers)>15:txt(n*.51,foot+sz(.086),f"+ {len(layers)-15} more layers (PNG metadata)","footnote")
-    notice="Civilian inspired layout • not an official/historical product"
+            v=max(k*10**power for power in range(-2,8) for k in (1,2,5) if k*10**power*.3048<=limit)
+            scale_bar(x,y,v*.3048,f"{v:g} ft",width)
+    def arrow(cx,cy,angle_deg,colour,dashed=False,length=None):
+        a=math.radians(angle_deg);length=length or n*.041
+        dx,dy=math.sin(a)*length,-math.cos(a)*length
+        t=(cx+dx,cy+dy)
+        if dashed:
+            for i in range(4):
+                first=i/4;last=first+.15
+                line([(cx+dx*first,cy+dy*first),(cx+dx*last,cy+dy*last)],colour,thin)
+        else:line([(cx,cy),t],colour,thick)
+        h=n*.006;w=n*.003
+        back=(t[0]-h*math.sin(a),t[1]+h*math.cos(a))
+        line([(back[0]-w*math.cos(a),back[1]-w*math.sin(a)),t,(back[0]+w*math.cos(a),back[1]+w*math.sin(a))],colour,thin)
+    def north_panel(x,diagram_x,rus=False):
+        heading(x,"Ориентирование" if rus else "North directions",.21)
+        row(x,.891,("Сближение γ " if rus else "Grid convergence γ ")+angle(orient["convergence_deg"]),.215)
+        if mag["available"]:
+            row(x,.904,("Склонение δ " if rus else "Magnetic decl. δ ")+angle(mag["declination_deg"])+f" ±{mag['uncertainty_deg']:.2f}°",.215)
+            if mag["next_year_change_deg"] is not None:row(x,.916,("Прогноз Δδ / год " if rus else "Next year Δδ ")+angle(mag["next_year_change_deg"]),.215)
+            row(x,.928,f"WMM2025 • {mag['date']}",.215)
+            row(x,.940,("h=0 м WGS84, эллипсоид" if rus else "h=0 m WGS84 ellipsoid"),.215,"micro")
+        else:
+            row(x,.904,("Истинный север: " if rus else "True north from grid: ")+angle(orient["true_north_clockwise_from_grid_deg"]),.215)
+        # Actual centre used for convergence and model; not a claimed survey.
+        wl,wa=orient["center_wgs84"]
+        row(x,.952 if mag["available"] else .918,f"{wa:.4f}°, {wl:.4f}° WGS84",.215,"micro")
+        cx=n*diagram_x
+        wide=mag["available"] and abs(mag["grid_direction_deg"])>45
+        cy=n*(.927 if wide else .949);length=n*(.022 if wide else .041)
+        arrow(cx,cy,0,(90,90,90),True,length)
+        arrow(cx,cy,orient["true_north_clockwise_from_grid_deg"],ink,False,length)
+        if mag["available"]:arrow(cx,cy,mag["grid_direction_deg"],accent,False,length)
+        row(diagram_x-.031,.892,"И" if rus else "TN",.026,"micro",ink,"mt")
+        row(diagram_x,.892,"С" if rus else "GN",.026,"micro",(90,90,90),"mt")
+        if mag["available"]:row(diagram_x+.031,.892,"М" if rus else "MN",.026,"micro",accent,"mt")
+    def source_panel(x,width=.25,y=.875):
+        # Only the actual verified source vintage is printed. Digest,
+        # importer/backend details and catalogue aliases stay in metadata.
+        if not stamp:return
+        heading_text="Сведения об источнике" if sov else ("Map source" if usa else "Source cartographique")
+        row(x,y,heading_text,width,"heading",accent)
+        dt=datetime.fromisoformat(stamp.replace("Z","+00:00"))
+        vintage=dt.strftime("%Y-%m-%d %H:%M UTC")
+        row(x,y+.017,("Снимок данных: " if sov else "Data snapshot: ")+vintage,width,"footnote")
+        return y+.030
+    def contour_rows(x,y,width=.25):
+        # Only actual uniform source metadata; omit unknown datum completely.
+        if intervals:
+            values=", ".join(f"{i:g}" for i in intervals)
+            row(x,y,("Сечение горизонталей: " if sov else "Contour interval: ")+values+(" м" if sov else " m"),width,"micro")
+            y+=.012
+        if datum:
+            row(x,y,("Высоты: " if sov else "Vertical datum: ")+datum,width,"micro")
+    def slope_chart(x,y,width=.23,height=.035):
+        if len(intervals)!=1:return
+        # Horizontal spacing d=interval/tan(slope) in metres, not terrain
+        # slope measurements. Axis is logarithmic so the small chart remains
+        # legible at the selected paper resolution.
+        interval=intervals[0];angles=(1,2,3,5,10,20)
+        distances=[interval/math.tan(math.radians(v)) for v in angles]
+        left,top=n*x,n*y;ww,hh=n*width,n*height
+        lo,hi=math.log10(distances[-1]),math.log10(distances[0])
+        coords=[(left+i*ww/(len(angles)-1),top+hh*(1-(math.log10(d)-lo)/(hi-lo))) for i,d in enumerate(distances)]
+        line([(left,top),(left,top+hh),(left+ww,top+hh)],ink,thin);line(coords,accent,thick)
+        for i,v in enumerate(angles):txt(left+i*ww/(len(angles)-1),top+hh+sz(.002),str(v)+"°","micro",ink,"mt")
+        txt(left+ww/2,top-sz(.002),fit("Заложения, м (лог.)" if sov else "Contour spacing m (log)","micro",ww),"micro",ink,"mb")
+    def adjacent_diagram(x,y):
+        if not p["quad"]:return
+        qa,qb,qc,qd=p["quad"];dx=qc-qa;dy=qd-qb
+        left,top=n*x,n*y;side=n*.017
+        for r in range(3):
+            for col in range(3):
+                rect((left+col*side,top+r*side,left+(col+1)*side,top+(r+1)*side),
+                     (214,226,217) if (r,col)==(1,1) else paper,ink,thin)
+        row(x+.061,y,"Adjoining geographic cells",.18,"micro")
+        # Cell centre coordinates are actual indexing, not fabricated names.
+        row(x+.061,y+.014,deg((qa+qc)/2,0)+", "+deg((qb+qd)/2,1),.16,"micro")
+    if sov:
+        north_panel(.055,.302,True)
+        centre=.50 if stamp or intervals else .67
+        row(centre,.875,scale_text,.28,"heading",accent,"mt")
+        row(centre,.892,f"В 1 см {p['scale']/100:g} м",.28,"footnote",ink,"mt")
+        metric_bar(centre-.115,.910,.23)
+        contour_rows(centre-.115,.936,.24)
+        source_panel(.69,.26)
+        if len(intervals)==1:slope_chart(.72,.920,.18,.026)
+    elif usa:
+        north_panel(.055,.302)
+        centre=.50 if stamp or p["quad"] or intervals else .67
+        row(centre,.875,scale_text,.28,"heading",accent,"mt")
+        metric_bar(centre-.115,.894,.23);imperial_bar(centre-.115,.921,.23);contour_rows(centre-.115,.946,.24)
+        ry=source_panel(.69,.27)
+        if p["quad"]:adjacent_diagram(.70,.923 if ry else .900)
+    else:
+        heading(.055,"Échelle / Scale",.25)
+        row(.055,.892,scale_text,.25,"heading",accent)
+        row(.055,.913,f"1 cm = {p['scale']/100:g} m",.25,"footnote")
+        metric_bar(.055,.931,.23)
+        north_panel(.37 if stamp or intervals else .50,.617 if stamp or intervals else .747)
+        source_panel(.72,.25)
+        contour_rows(.72,.938,.25)
+    notice="Гражданское оформление · не официальное издание" if sov else ("US-inspired civilian collar · not an official USGS product" if usa else "IGN-inspired metric collar · not an official national sheet")
     if p["warning"]:notice+=" • geographic adaptation"
-    txt(n//2,int(n*.974),fit(notice,"footnote",n*.84),"footnote",ink,"mb")
-    source=req.get("attribution") or "Source attribution not configured"
-    txt(n//2,int(n*.990),fit(source,"footnote",n*.94),"footnote",ink,"mb")
+    txt(n//2,int(n*.977),fit(notice,"micro",n*.94),"micro",ink,"mb")
+    source=req.get("attribution")
+    if source:
+        # Preserve the complete attribution in metadata; the known example
+        # does not need to print its non-data relief status in the collar.
+        displayed=source.removesuffix(" Рельеф не подключён.")
+        txt(n//2,int(n*.994),fit(displayed,"micro",n*.96),"micro",ink,"mb")
     # Each strip contains at most 64×10000×4 bytes for image data.
     with open("sheet.png","wb") as f:
         f.write(b"\x89PNG\r\n\x1a\n")
@@ -485,7 +669,9 @@ def write_sheet(p, req):
         ppm=round(p["dpi"]/.0254);png_chunk(f,b"pHYs",struct.pack(">IIB",ppm,ppm,1))
         meta=dict(p,legend=req["legend"],attribution=req.get("attribution"),title=label,
                   notes="Civilian layout. No elevation data implied. Map scale is projected, not uniform geodesic scale.",
-                  layout_text_boxes=text_boxes,layout_labels_omitted=omitted)
+                  orientation=orient,source_provenance=req.get("source_provenance"),contours=records,
+                  contour_interval_m=intervals[0] if len(intervals)==1 else None,vertical_datum=datum,
+                  layout_text_boxes=text_boxes,layout_texts=text_lines,layout_labels_omitted=omitted)
         png_chunk(f,b"iTXt",b"Map sheet\0\0\0\0\0"+json.dumps(meta,ensure_ascii=False,separators=(",",":")).encode())
         compressor=zlib.compressobj(5)
         for sy in range(0,n,64):
@@ -553,6 +739,7 @@ if __name__=="__main__":
     try:
         mode=sys.argv[1]
         if mode=="check":print("ok")
+        elif mode=="orientation_check":orientation_selftest()
         elif mode=="plan":print(json.dumps(plan(json.load(sys.stdin)),ensure_ascii=False))
         elif mode=="registry":print(json.dumps(registry(),ensure_ascii=False))
         elif mode=="wms_plan":print(json.dumps(wms_plan(json.load(sys.stdin)),ensure_ascii=False))

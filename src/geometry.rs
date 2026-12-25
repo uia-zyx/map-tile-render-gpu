@@ -689,6 +689,11 @@ pub struct SceneMetadata {
     pub line_parts: usize,
     pub polygon_parts: usize,
 }
+#[derive(Clone, Debug, Serialize)]
+pub struct DeclaredContourMetadata {
+    pub interval_m: f64,
+    pub vertical_datum: Option<String>,
+}
 pub struct Scene {
     tree: RTree<Item>,
     metadata: SceneMetadata,
@@ -839,6 +844,34 @@ impl Scene {
     pub fn metadata(&self) -> SceneMetadata {
         self.metadata
     }
+
+    /// The terrain generator records ELEV, index and interval_m on every
+    /// contour line. Only consistent actual feature metadata is accepted;
+    /// arbitrary line geometry or guessed elevation differences aren't a
+    /// contour source. Datum is explicitly declared or unknown.
+    pub fn declared_contour_metadata(&self)->Option<DeclaredContourMetadata>{
+        if self.metadata.geometry_type!="LineString" || self.tree.size()==0{return None;}
+        let mut interval:Option<f64>=None;
+        let mut datum:Option<String>=None;
+        let mut datum_known=true;
+        for item in self.tree.iter(){
+            let p=&item.properties;
+            p.get("ELEV").and_then(|v|v.as_f64()).filter(|v|v.is_finite())?;
+            p.get("index").and_then(|v|v.as_bool())?;
+            let n=p.get("interval_m").and_then(|v|v.as_f64()).filter(|v|v.is_finite()&&(1.0..=1000.0).contains(v))?;
+            if interval.is_some_and(|x|(x-n).abs()>1e-8){return None;}
+            interval=Some(n);
+            match p.get("vertical_datum").and_then(|v|v.as_str()).filter(|d|!d.is_empty()&&d.chars().count()<=120&&!d.chars().any(char::is_control)){
+                Some(v) if datum_known => {
+                    if datum.as_deref().is_some_and(|d|d!=v){datum_known=false;datum=None;}
+                    else{datum=Some(v.to_owned());}
+                }
+                _=>{datum_known=false;datum=None;}
+            }
+        }
+        Some(DeclaredContourMetadata{interval_m:interval?,vertical_datum:datum})
+    }
+
     /// Bounded visible geometry for MVT. Source attributes and ids are never
     /// serialized to the client or to the GDAL staging file. Scene parts are
     /// individual geometric features (multipart identity is not retained).
@@ -4215,5 +4248,24 @@ mod image_marker_integration {
         assert!(render(&expected, Tile::new(1, 1, 1).unwrap())
             .chunks_exact(4)
             .any(|p| p[0] == 220 && p[1] == 40 && p[2] == 20 && p[3] == 255));
+    }
+}
+
+#[cfg(test)]
+mod contour_metadata_tests {
+    use super::*;
+    #[test]
+    fn actual_contour_metadata_only(){
+        let scene=|a:serde_json::Value,b:serde_json::Value|Scene::new(serde_json::from_value(serde_json::json!({"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":a,"geometry":{"type":"LineString","coordinates":[[1,1],[2,2]]}},
+            {"type":"Feature","properties":b,"geometry":{"type":"LineString","coordinates":[[2,2],[3,3]]}}
+        ]})).unwrap()).unwrap();
+        let a=serde_json::json!({"ELEV":10.,"index":false,"interval_m":5.,"vertical_datum":"Declared test datum"});
+        let b=serde_json::json!({"ELEV":15.,"index":true,"interval_m":5.,"vertical_datum":"Declared test datum"});
+        let m=scene(a.clone(),b).declared_contour_metadata().unwrap();
+        assert_eq!(m.interval_m,5.);assert_eq!(m.vertical_datum.as_deref(),Some("Declared test datum"));
+        assert!(scene(a.clone(),serde_json::json!({"ELEV":20.,"index":false,"interval_m":10.})).declared_contour_metadata().is_none());
+        assert!(scene(a.clone(),serde_json::json!({"ELEV":20.})).declared_contour_metadata().is_none());
+        assert!(scene(a,serde_json::json!({"ELEV":20.,"index":false,"interval_m":5.})).declared_contour_metadata().unwrap().vertical_datum.is_none());
     }
 }

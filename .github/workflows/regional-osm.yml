@@ -7,6 +7,7 @@ on:
       - 'src/sheets.rs'
       - 'src/sheet_layout.py'
       - 'tests/sheets_http_smoke.py'
+      - 'tests/collar_http_smoke.py'
       - 'tests/large_wms_http_smoke.py'
       - 'src/wms.rs'
   pull_request:
@@ -16,6 +17,7 @@ on:
       - 'src/sheets.rs'
       - 'src/sheet_layout.py'
       - 'tests/sheets_http_smoke.py'
+      - 'tests/collar_http_smoke.py'
       - 'tests/large_wms_http_smoke.py'
       - 'src/wms.rs'
   workflow_dispatch:
@@ -97,11 +99,19 @@ jobs:
           set -euo pipefail
           docker compose -p cfo-ci up -d --wait db
           docker compose -p cfo-ci run --build --rm importer
+          docker compose -p cfo-ci run --rm --no-deps --entrypoint cat importer /provenance/source.json > "$RUNNER_TEMP/cfo/source-provenance.json"
           docker compose -p cfo-ci run --rm importer | tee "$RUNNER_TEMP/cfo/repeat.log"
+          docker compose -p cfo-ci run --rm --no-deps --entrypoint cat importer /provenance/source.json > "$RUNNER_TEMP/cfo/source-provenance-repeat.json"
+          cmp "$RUNNER_TEMP/cfo/source-provenance.json" "$RUNNER_TEMP/cfo/source-provenance-repeat.json"
           grep 'SKIP: verified snapshot already imported' "$RUNNER_TEMP/cfo/repeat.log"
           if docker compose -p cfo-ci run --rm -e OSM_SHA256=$(printf '%064d' 0) importer; then
             echo "Bad digest unexpectedly accepted"; exit 1
           fi
+          docker compose -p cfo-ci run --rm --no-deps --entrypoint cat importer /provenance/source.json > "$RUNNER_TEMP/cfo/source-provenance-bad-digest.json"
+          cmp "$RUNNER_TEMP/cfo/source-provenance.json" "$RUNNER_TEMP/cfo/source-provenance-bad-digest.json"
+          set -a; source .env; set +a
+          header="$(osmium fileinfo -g header.option.osmosis_replication_timestamp "$OSM_PBF" || true)"
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert p["source_id"]=="cfo" and p["sha256"]==sys.argv[2] and p["replication_timestamp"]==(sys.argv[3] or None); print("Verified PBF source provenance",p)' "$RUNNER_TEMP/cfo/source-provenance.json" "$OSM_SHA256" "$header"
           docker compose -p cfo-ci exec -T db psql -X -U postgres -d cfo_demo < verify.sql | tee "$RUNNER_TEMP/cfo/database-evidence.txt"
           # Reader can SELECT the catalogue but cannot query raw data or write.
           set -a; source .env; set +a
@@ -182,6 +192,9 @@ jobs:
           for i in {1..120}; do curl -fsS http://127.0.0.1:18082/healthz >/dev/null 2>&1 && break; sleep 2; done
           curl -fsS http://127.0.0.1:18082/healthz >/dev/null
           mkdir -p "$RUNNER_TEMP/cfo/evidence"
+          docker compose -p cfo-ci exec -T renderer cat /app/cfo/provenance/source.json > "$RUNNER_TEMP/cfo/evidence/source-provenance.json"
+          cmp "$RUNNER_TEMP/cfo/source-provenance.json" "$RUNNER_TEMP/cfo/evidence/source-provenance.json"
+          docker compose -p cfo-ci exec -T renderer sh -c 'test ! -w /app/cfo/provenance/source.json'
           cp "$RUNNER_TEMP/cfo/database-evidence.txt" "$RUNNER_TEMP/cfo/evidence/"
           if [[ -f "$RUNNER_TEMP/cfo/original-overview-budget.txt" ]]; then cp "$RUNNER_TEMP/cfo/original-overview-budget.txt" "$RUNNER_TEMP/cfo/evidence/"; fi
           if [[ -f "$RUNNER_TEMP/cfo/original-midscale-budget.txt" ]]; then cp "$RUNNER_TEMP/cfo/original-midscale-budget.txt" "$RUNNER_TEMP/cfo/evidence/"; fi
@@ -190,6 +203,12 @@ jobs:
           cp "$RUNNER_TEMP/cfo/source-evidence.txt" "$RUNNER_TEMP/cfo/evidence/"
           printf '%s\n' "$REGIONAL_SOURCE" > "$RUNNER_TEMP/cfo/evidence/source.txt"
           /usr/bin/python3 smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$(cat "$RUNNER_TEMP/cfo/sites.json")" "$RUNNER_TEMP/cfo/evidence" "$(cat "$RUNNER_TEMP/cfo/study-sites.json")"
+      - name: Actual civil sheet marginalia and WMM2025 reference proof
+        if: startsWith(github.ref_name, 'validation/collar-')
+        run: |
+          set -euo pipefail
+          cat ../../src/sheet_layout.py | docker compose -p cfo-ci exec -T renderer /usr/bin/python3 - orientation_check | tee "$RUNNER_TEMP/cfo/evidence/wmm-reference.json"
+          /usr/bin/python3 ../../tests/collar_http_smoke.py http://127.0.0.1:18082 "$REGIONAL_SOURCE" "$RUNNER_TEMP/cfo/source-provenance.json" "$RUNNER_TEMP/cfo/evidence/marginalia"
       - name: Civil sheet API and full resolution evidence
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'validation/sheets-') || startsWith(github.ref_name, 'validation/wms-')
         env:

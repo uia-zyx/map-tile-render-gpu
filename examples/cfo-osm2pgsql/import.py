@@ -1,5 +1,8 @@
 """One snapshot, explicit digest, no drop/append/overwrite on an occupied DB."""
 import hashlib
+import json
+from datetime import datetime
+import tempfile
 import os
 from pathlib import Path
 import re
@@ -14,6 +17,33 @@ def required_int(name, lo, hi):
     if not lo <= val <= hi:
         raise ValueError(f"{name} must be in [{lo}, {hi}]")
     return str(val)
+
+def publish_provenance(source, expected):
+    """Only after the exact digest is verified and DB is ready. Missing
+    header date stays null; source state or publication date is not guessed."""
+    timestamp = None
+    try:
+        raw = subprocess.check_output(["osmium", "fileinfo", "-g",
+                                       "header.option.osmosis_replication_timestamp", str(source)],
+                                      text=True, stderr=subprocess.DEVNULL, timeout=15).strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", raw):
+            datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            timestamp = raw
+    except (OSError,ValueError,subprocess.SubprocessError):
+        pass
+    payload = {"source_id":"cfo","sha256":expected,"pbf_bytes":source.stat().st_size,
+               "replication_timestamp":timestamp,"timestamp_basis":"PBF replication header",
+               "import_method":"osm2pgsql 2.1.1 Flex / PostGIS"}
+    target=Path("/provenance/source.json")
+    tmp=None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=target.parent,delete=False) as out:
+            tmp=Path(out.name);json.dump(payload,out,ensure_ascii=False);out.write("\n")
+        tmp.chmod(0o644);tmp.replace(target)
+        print("Verified source provenance",json.dumps(payload),flush=True)
+    except OSError as exc:
+        if tmp:tmp.unlink(missing_ok=True)
+        print("Source provenance unavailable:",type(exc).__name__,flush=True)
 
 def main():
     source = Path("/data/source.osm.pbf")
@@ -42,7 +72,8 @@ def main():
             if cur.fetchone()[0]:
                 cur.execute("SELECT sha256,status FROM cfo_meta.import_state")
                 if cur.fetchall() == [(expected, "ready")]:
-                    print("SKIP: verified snapshot already imported; nothing changed", flush=True)
+                    publish_provenance(source, expected)
+                    print("SKIP: verified snapshot already imported; database unchanged", flush=True)
                     return
                 raise RuntimeError("Existing snapshot differs or incomplete import; choose a NEW database volume, preserve old volume")
             cur.execute((HERE / "empty-query.sql").read_text())
@@ -67,6 +98,7 @@ def main():
                         "GRANT SELECT ON ALL TABLES IN SCHEMA map_cfo TO cfo_reader;"
                         "UPDATE cfo_meta.import_state SET status='ready'")
             conn.commit()
+            publish_provenance(source, expected)
             print("Ready: indexed cartographic layers, private raw OSM and slim middle tables retained", flush=True)
 
 if __name__ == "__main__":

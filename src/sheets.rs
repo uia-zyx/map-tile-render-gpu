@@ -172,6 +172,41 @@ async fn prepare(app:&Shared,req:&Request)->ApiResult<Prepared>{
 pub async fn plan(State(app):State<Shared>,Json(req):Json<Request>)->ApiResult<Json<Value>>{
     Ok(Json(prepare(&app,&req).await?.plan))
 }
+
+fn digest(s:&str)->bool{s.len()==64&&s.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'))}
+fn provenance_matches(bytes:&[u8],expected:&str,aliases:&HashSet<&str>)->Option<Value>{
+    if bytes.len()>8192||!digest(expected){return None;}
+    let v:Value=serde_json::from_slice(bytes).ok()?;
+    let source=v["source_id"].as_str()?;
+    if !aliases.contains(source)||v["sha256"].as_str()?!=expected{return None;}
+    let basis=v["timestamp_basis"].as_str()?;
+    if basis!="PBF replication header"{return None;}
+    let timestamp=v["replication_timestamp"].as_str().filter(|t|{
+        let b=t.as_bytes();
+        b.len()==20&&b.iter().enumerate().all(|(i,c)|match i{4|7=>*c==b'-',10=>*c==b'T',13|16=>*c==b':',19=>*c==b'Z',_=>c.is_ascii_digit()})
+    });
+    let method=v["import_method"].as_str().filter(|x|x.len()<=120&&!x.chars().any(char::is_control));
+    Some(json!({"source_id":source,"sha256":expected,"pbf_bytes":v["pbf_bytes"].as_u64(),
+                "replication_timestamp":timestamp,"timestamp_basis":basis,"import_method":method}))
+}
+fn source_provenance(app:&Shared,active:&[String])->Option<Value>{
+    let aliases=active.iter().filter_map(|id|app.layers[app.ids[id]].catalog_leaf.as_ref().map(|leaf|leaf.source_id())).collect::<HashSet<_>>();
+    let path=std::env::var("MAP_SHEET_SOURCE_PROVENANCE").ok()?;
+    let expected=std::env::var("MAP_SHEET_PROVENANCE_SHA256").ok()?;
+    let file=std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len()>8192{return None;}
+    use std::io::Read;
+    let mut bytes=Vec::new();file.take(8193).read_to_end(&mut bytes).ok()?;
+    provenance_matches(&bytes,&expected,&aliases)
+}
+fn contours(app:&Shared,active:&[String])->Vec<Value>{
+    active.iter().filter_map(|id|{
+        let layer=&app.layers[app.ids[id]];
+        let info=layer.scene.as_ref()?.declared_contour_metadata()?;
+        Some(json!({"layer_id":id,"title":layer.cfg.title,"interval_m":info.interval_m,"vertical_datum":info.vertical_datum}))
+    }).collect()
+}
+
 pub async fn download(State(app):State<Shared>,Json(req):Json<Request>)->ApiResult<Response>{
     let prepared=prepare(&app,&req).await?;
     let _job=acquire_export_job()?;
@@ -203,7 +238,8 @@ pub async fn download(State(app):State<Shared>,Json(req):Json<Request>)->ApiResu
         drop(rendered);
         if count!=prepared.native.tile_count{return Err(bad("incomplete sheet render"));}
         let manifest=json!({"plan":prepared.plan,"template":req.template,"title":req.title,
-            "attribution":app.attribution,"legend":prepared.legend});
+            "attribution":app.attribution,"legend":prepared.legend,
+            "source_provenance":source_provenance(&app,&prepared.active),"contours":contours(&app,&prepared.active)});
         invoke("render",&manifest,Some(temp.path()),Duration::from_secs(600)).await?;
         Ok::<(),ApiError>(())
     }).await;
@@ -229,6 +265,18 @@ pub async fn download(State(app):State<Shared>,Json(req):Json<Request>)->ApiResu
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[test]fn source_provenance_same_digest_and_alias_only(){
+        let sha="a".repeat(64);let aliases=HashSet::from(["cfo"]);
+        let v=json!({"source_id":"cfo","sha256":sha,"pbf_bytes":123,"replication_timestamp":"2026-12-25T00:16:21Z",
+                     "timestamp_basis":"PBF replication header","import_method":"osm2pgsql"});
+        let data=serde_json::to_vec(&v).unwrap();
+        assert_eq!(provenance_matches(&data,&sha,&aliases).unwrap()["replication_timestamp"],"2026-12-25T00:16:21Z");
+        assert!(provenance_matches(&data,&"b".repeat(64),&aliases).is_none());
+        assert!(provenance_matches(&data,&sha,&HashSet::from(["other"])).is_none());
+        let mut unknown=v;unknown["replication_timestamp"]=json!(null);
+        assert!(provenance_matches(&serde_json::to_vec(&unknown).unwrap(),&sha,&aliases).unwrap()["replication_timestamp"].is_null());
+    }
     #[test]fn request_limits(){
         let mut r:Request=serde_json::from_value(json!({"template":"american","center":[37.64,54.2],"pixels":10000,"scale":24000,"dpi":300,"layers":["roads"]})).unwrap();
         assert!(r.validate().is_ok());r.scale=50000;assert!(r.validate().is_ok());r.scale=12345;assert!(r.validate().is_err());r.scale=24000;r.pixels=10001;assert!(r.validate().is_err());r.pixels=10000;r.layers.push("roads".into());assert!(r.validate().is_err());

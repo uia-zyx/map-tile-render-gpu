@@ -14,8 +14,11 @@ COPY web web
 ARG MAP_FEATURES="ai-provider"
 RUN cargo build --release --locked --features "$MAP_FEATURES"
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 vulkan-tools mesa-vulkan-drivers libegl1 libgl1 libglvnd0 libgl1-mesa-dri mesa-utils fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 fonts-noto-core gdal-bin python3-gdal python3-pil poppler-utils ca-certificates curl && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home renderer
+RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 vulkan-tools mesa-vulkan-drivers libegl1 libgl1 libglvnd0 libgl1-mesa-dri mesa-utils fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 fonts-noto-core gdal-bin python3-gdal python3-pil python3-pip poppler-utils ca-certificates curl && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home renderer
 WORKDIR /app
+# Hash-pinned pure Python NOAA WMM2025 legacy-C port; no runtime network calls.
+RUN printf '%s\n' 'pygeomag==1.1.0 --hash=sha256:b08fc5de7ca545721e511f62a342d415a4d76e695fec28ef9ef255e994e6727b' > /tmp/map-wmm-requirements.txt && /usr/bin/python3 -m pip install --no-deps --only-binary=:all: --require-hashes --no-cache-dir --target /opt/map-python -r /tmp/map-wmm-requirements.txt && rm /tmp/map-wmm-requirements.txt
+ENV PYTHONPATH=/opt/map-python
 RUN install -d -o renderer -g renderer /app/projects
 COPY --from=build /app/target/release/map-tile-render-gpu /usr/local/bin/map-tile-render-gpu
 COPY --from=web-build /app/web/dist /app/web/dist

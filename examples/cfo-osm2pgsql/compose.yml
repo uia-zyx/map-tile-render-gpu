@@ -37,6 +37,7 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      - cfo_provenance:/provenance
     restart: "no"
     security_opt: [no-new-privileges:true]
   renderer:
@@ -58,6 +59,8 @@ services:
       MAP_ALLOWED_ORIGINS: "${MAP_ALLOWED_ORIGINS:-}"
       MAP_AI_ENABLE: "0"
       MAP_EXAMPLE_SEED_PRESETS: "0"
+      MAP_SHEET_SOURCE_PROVENANCE: /app/cfo/provenance/source.json
+      MAP_SHEET_PROVENANCE_SHA256: "${OSM_SHA256:?Set SHA256 of verified source PBF}"
     volumes:
       - type: bind
         source: "${OSM_CONFIG:-./config.json}"
@@ -67,6 +70,7 @@ services:
           create_host_path: false
       - ./paper-background.geojson:/app/cfo/paper-background.geojson:ro
       - cfo_projects:/app/projects
+      - cfo_provenance:/app/cfo/provenance:ro
     ports:
       - "127.0.0.1:${MAP_EXAMPLE_PORT:-8082}:8080"
     restart: unless-stopped
@@ -74,3 +78,4 @@ services:
 volumes:
   cfo_database:
   cfo_projects:
+  cfo_provenance:
