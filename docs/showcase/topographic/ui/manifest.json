@@ -1,0 +1,90 @@
+{
+  "source_run": 51772803058,
+  "artifact_id": 17842744087,
+  "source_commit": "a13aab69402328e1b13688b84e27dbc9dec5b2ed",
+  "sample": "Actual Chromium screenshots of built application, native CPU renderer, synthetic demo layers, actual plan endpoints. Animation is screenshot sequence, not a recording.",
+  "assets": [
+    {
+      "file": "sheet-template-desktop.webp",
+      "size": [
+        1440,
+        900
+      ],
+      "source_sha256": "68c9f9d5eaf05fdb57413482c627cda29b4eb7a809928fe941ae4db755088d9a",
+      "sha256": "c28cae4bb12a5941ebbb094c60819ec0536c8df1f69502697633dffc5a0975f3"
+    },
+    {
+      "file": "sheet-plan-desktop.webp",
+      "size": [
+        1440,
+        900
+      ],
+      "source_sha256": "9106af9c2ba690b217868503f1e86d493959a2bee9b0ecd0008dabc0ca3b408d",
+      "sha256": "2a8afd460102111f90d383db99e85076f72a5d673b58d63b1482f113e150881b"
+    },
+    {
+      "file": "wms-projected-gsk2011-desktop.webp",
+      "size": [
+        1440,
+        900
+      ],
+      "source_sha256": "18ffebb4298496dc4846fc232821e31c9c1b131ba0d072e04c09f6adf7d30a47",
+      "sha256": "555bdd563846feb049b2de9dfce2e3dc07b023da0457f325a6128fa62a64b1d4"
+    },
+    {
+      "file": "style-categories-desktop.webp",
+      "size": [
+        1440,
+        900
+      ],
+      "source_sha256": "56a4f7cf9db67645c9a1cf304abecd8fbb6239d60724119dbf0826398e8e1066",
+      "sha256": "d58242120b05330055c2823bb00c7d1d0d990b3d78f93afb2e4c2488890b0b5d"
+    },
+    {
+      "file": "vertex-editor-desktop.webp",
+      "size": [
+        1440,
+        900
+      ],
+      "source_sha256": "b132bd80d63fae132817ae2c59e12d5039fe9f0b6edee95e3e0515b521a9e6af",
+      "sha256": "314950c2a4ad6bf2a57e57cd60b4e2c212b939c311d0d7dbf08da6b9d211d761"
+    },
+    {
+      "file": "guide-desktop.webp",
+      "size": [
+        1440,
+        900
+      ],
+      "source_sha256": "9ac404aa6871a3e15c361633ab2e7bb5ec9fd7d351ed2c63260838eb5f7a7d6b",
+      "sha256": "6886271c14d9121c02f9d00993ae7a40058316f237822deee4bba9a71378ad17"
+    },
+    {
+      "file": "sheet-template-mobile.webp",
+      "size": [
+        390,
+        844
+      ],
+      "source_sha256": "f7930473657cd03c7ecc6791e4c0f9ec653e9fbb120873455fa2e4f92ecdfd4e",
+      "sha256": "b2a48daa80eab918a92bdafc83de33808e56247bb16845d1aa2d7f6b7fac0f6d"
+    },
+    {
+      "file": "sheet-gsk2011-index-mobile.webp",
+      "size": [
+        390,
+        844
+      ],
+      "source_sha256": "f059fd4b073b8f73cf06597c977690584d16ff9d26ba1632eb05f9c40fa92cc7",
+      "sha256": "6a445d46c28ceff90b4f98d9657c065838236be1d40c8af78f37e8d574d6d88d"
+    }
+  ],
+  "animation": {
+    "file": "studio-workflow.gif",
+    "frames": 6,
+    "duration_ms_per_frame": 1900,
+    "size": [
+      1040,
+      704
+    ],
+    "sha256": "ff1e610a334c7a27152e2bdc5f69064bd8ef2cee2c620d0e489b773819bd2e3e"
+  }
+}

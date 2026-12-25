@@ -1,0 +1,211 @@
+{
+  "source_run": "https://github.com/uia-zyx/map-tile-render-gpu/actions/runs/51765193657",
+  "source_artifact": 17843018514,
+  "description": "All 12 2000×2000 native RGB outputs, lossless WebP; PNG originals contain print DPI & plan metadata. GIF is reduced actual frame sequence.",
+  "assets": [
+    {
+      "asset": "sheets/soviet-25000.webp",
+      "source": "tula-sheet-soviet-1-25000-2000.png",
+      "source_sha256": "ea8609b21beb7377b7d2ed2898109318d9590777834bc9f0590bdc8ad9fb2795",
+      "asset_sha256": "afead8006d41bac17a70c598d3aa3d736cc47606f29ddf3c9c60de98322c70df",
+      "pixels": [
+        2000,
+        2000
+      ],
+      "lossless_rgb": true,
+      "dpi": 97,
+      "scale": 25000,
+      "crs": "EPSG:28407",
+      "index": "N-37-64-А-г",
+      "series": "sk42_indexed",
+      "bytes": 1299076
+    },
+    {
+      "asset": "sheets/european-25000.webp",
+      "source": "tula-sheet-european-1-25000-2000.png",
+      "source_sha256": "1342d58a3b845496e217a26059477db8e0ed2ab8670e4272a0a18876700a0b14",
+      "asset_sha256": "34dbcc20ccb73d58be0d87805c1620e16a5736aee7c188520844eb8aed82239d",
+      "pixels": [
+        2000,
+        2000
+      ],
+      "lossless_rgb": true,
+      "dpi": 300,
+      "scale": 25000,
+      "crs": "EPSG:32637",
+      "index": null,
+      "series": "custom_metric",
+      "bytes": 1471406
+    },
+    {
+      "asset": "sheets/american-25000.webp",
+      "source": "tula-sheet-american-1-25000-2000.png",
+      "source_sha256": "04b2c06a87e4cb1a794bc03969daa39a6e464c4054b2e4292de1d8f08fd13230",
+      "asset_sha256": "c1f5d2ecefff82c198b55461cb83207dc966b9e2b1005ce97cc0e1c61f086dbf",
+      "pixels": [
+        2000,
+        2000
+      ],
+      "lossless_rgb": true,
+      "dpi": 65,
+      "scale": 25000,
+      "crs": "EPSG:32637",
+      "index": null,
+      "series": "us_7_5",
+      "bytes": 946522
+    },
+    {
+      "asset": "sheets/soviet-50000.webp",
+      "source": "tula-sheet-soviet-1-50000-2000.png",
+      "source_sha256": "65ac3a85043b0771571d42a07831c992529c9eb874aebf4a061280bedb7ea3bc",
+      "asset_sha256": "aa2970059efd57dfe37d92cf9d42df46394899f32aba67bf81c38e143c229d92",
+      "pixels": [
+        2000,
+        2000
+      ],
+      "lossless_rgb": true,
+      "dpi": 96,
+      "scale": 50000,
+      "crs": "EPSG:28407",
+      "index": "N-37-64-А",
+      "series": "sk42_indexed",
+      "bytes": 1655088
+    },
+    {
+      "asset": "sheets/european-50000.webp",
+      "source": "tula-sheet-european-1-50000-2000.png",
+      "source_sha256": "b5414420bcb18dd5a438fefdd04dde3270cd9dee543c0dc82f56352f41ef8840",
+      "asset_sha256": "9d70ba84048cf7c551fe97fd95623aa12a5197dbf12be5798e7df41a20be9d7c",
+      "pixels": [
+        2000,
+        2000
+      ],
+      "lossless_rgb": true,
+      "dpi": 300,
+      "scale": 50000,
+      "crs": "EPSG:32637",
+      "index": null,
+      "series": "custom_metric",
+      "bytes": 2028628
+    },
+    {
+      "asset": "sheets/american-50000.webp",
+      "source": "tula-sheet-american-1-50000-2000.png",
+      "source_sha256": "d4e9396ecdce9f6d39f29ec502c44d1245b414d6ddc5b52c30a045b4f5f598af",
+      "asset_sha256": "4086472af64f78744d1b75b416d7fd66b94ac557201c7fe5daebeb0ff9bcce0c",
+      "pixels": [
+        2000,
+        2000
+      ],
+      "lossless_rgb": true,
+      "dpi": 300,
+      "scale": 50000,
+      "crs": "EPSG:32637",
+      "index": null,
+      "series": "custom_metric",
+      "bytes": 2027954
+    },
+    {
+      "asset": "sheets/soviet-100000.webp",
+      "source": "tula-sheet-soviet-1-100000-2000.png",
+      "source_sha256": "915eef9beea9e283c9c21c552264ca904291d9178b5aaa2eeeb6f229f89036f5",
+      "asset_sha256": "15501aec588bf052a9c7bc23053cb889da51506f4764141e35d5f622ec00a8f6",
+      "pixels": [
+        2000,
+        2000
+      ],
+      "lossless_rgb": true,
+      "dpi": 97,
+      "scale": 100000,
+      "crs": "EPSG:28407",
+      "index": "N-37-64",
+      "series": "sk42_indexed",
+      "bytes": 1640762
+    },
+    {
+      "asset": "sheets/european-100000.webp",
+      "source": "tula-sheet-european-1-100000-2000.png",
+      "source_sha256": "54fec261826b5de707f34e21b0543a33e53d4d2290444467198e29844c688fe0",
+      "asset_sha256": "6d5c505218d505765a0cd03cc8e1a4bbb7db1a18d800c38cce1ccf109beddb38",
+      "pixels": [
+        2000,
+        2000
+      ],
+      "lossless_rgb": true,
+      "dpi": 300,
+      "scale": 100000,
+      "crs": "EPSG:32637",
+      "index": null,
+      "series": "custom_metric",
+      "bytes": 2097070
+    },
+    {
+      "asset": "sheets/american-100000.webp",
+      "source": "tula-sheet-american-1-100000-2000.png",
+      "source_sha256": "f17bf0764a9e90e83a9aa24d4a4f124399222f5f396e37ce9498e64408cad115",
+      "asset_sha256": "3055af818c8bd85fa04c2c29caf9fb91f9b2f08be408edd1570a8189b8d90b06",
+      "pixels": [
+        2000,
+        2000
+      ],
+      "lossless_rgb": true,
+      "dpi": 64,
+      "scale": 100000,
+      "crs": "EPSG:32637",
+      "index": null,
+      "series": "us_30_60",
+      "bytes": 2289982
+    },
+    {
+      "asset": "sheets/soviet-200000.webp",
+      "source": "tula-sheet-soviet-1-200000-2000.png",
+      "source_sha256": "5adec3c6d05b580562844f847283accf85e0dbd225b72b8df2a258c5d5f804cf",
+      "asset_sha256": "b19cfba898c03a433e59a04a0aae2c08a4c2b8da481017d3e28eacecb5b8f239",
+      "pixels": [
+        2000,
+        2000
+      ],
+      "lossless_rgb": true,
+      "dpi": 96,
+      "scale": 200000,
+      "crs": "EPSG:28407",
+      "index": "N-37-XIV",
+      "series": "sk42_indexed",
+      "bytes": 1477926
+    },
+    {
+      "asset": "sheets/european-200000.webp",
+      "source": "tula-sheet-european-1-200000-2000.png",
+      "source_sha256": "f1373e97634adc84ec9cd996d22d4844bd9ebe778207b44b38dffd5def5bb1b1",
+      "asset_sha256": "246b0799f0b8507c41b8a67db6f578b9e05550dacaaf20c25c4d81405803e739",
+      "pixels": [
+        2000,
+        2000
+      ],
+      "lossless_rgb": true,
+      "dpi": 300,
+      "scale": 200000,
+      "crs": "EPSG:32637",
+      "index": null,
+      "series": "custom_metric",
+      "bytes": 2091724
+    },
+    {
+      "asset": "sheets/american-200000.webp",
+      "source": "tula-sheet-american-1-200000-2000.png",
+      "source_sha256": "8945eecb06de5eadafd7aa7fb44be6aaae0bf4c4f170bb08c9b8771844447cfa",
+      "asset_sha256": "b33a5bcfd9fe0ac85f8b5bf78793fbfc7abc16f153374bef395aa4cb3b82023e",
+      "pixels": [
+        2000,
+        2000
+      ],
+      "lossless_rgb": true,
+      "dpi": 300,
+      "scale": 200000,
+      "crs": "EPSG:32637",
+      "index": null,
+      "series": "custom_metric",
+      "bytes": 2090876
+    }
+  ]
+}
