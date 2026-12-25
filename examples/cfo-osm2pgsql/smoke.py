@@ -26,7 +26,7 @@ assert layers['buildings']['source_id']=='cfo'
 assert layers['paper-background']['min_zoom']==10
 assert layers['buildings']['style']['feature_fill']['field']=='tags.map:quarter_class'
 assert not any(k in layers for k in ('relief','hillshade','contours','heights'))
-for table in ('points','lines','areas','overview_points','overview_lines','overview_areas'):
+for table in ('points','lines','areas','overview_points','overview_lines','overview_areas','mid_buildings'):
     metadata=json.loads(get('/api/catalog/cfo/'+table))
     assert metadata['srid']==3857
 def png(path):
@@ -66,8 +66,15 @@ if source=='tula':
     print('z9 independent layers:',counts,flush=True)
     for k in ('overview-major-roads','overview-places','overview-forest'):
         assert counts.get(k),k
-    for z in (5,7,9,10,12,14):
+    for z in (5,7,9,10,11,12,13,14):
         x,y=tile(z,lon,lat)
+        if 12<=z<=14:
+            assert layers['mid-buildings']['min_zoom']==12 and layers['mid-buildings']['max_zoom']==14
+            assert layers['buildings']['min_zoom']==15
+            assert layers['mid-buildings']['style']['feature_fill']==layers['buildings']['style']['feature_fill']
+            grouped=png(f'/tiles/mid-buildings/{z}/{x}/{y}.png?renderer=cpu')
+            assert grouped.getchannel('A').getbbox(),z
+            grouped.save(out/f'tula-class-grouped-buildings-z{z}.png')
         result=composite(z,x,y)
         assert result.getchannel('A').getextrema()==(255,255),z
         assert any(a and max(r,g,b)-min(r,g,b)>8 for r,g,b,a in result.getdata()),z

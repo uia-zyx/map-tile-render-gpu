@@ -163,3 +163,30 @@ BEGIN
   EXECUTE format('ANALYZE map_cfo.%I',t);
  END LOOP;
 END $$;
+
+-- Midscale z12–14: group actual building footprints in deterministic
+-- EPSG:3857 500m cells by their existing class. A union only dissolves
+-- touching/overlapping same-class geometry; no inter-building gap is filled
+-- and no different classes are merged. Individual raw footprints are unchanged.
+CREATE TABLE map_cfo.mid_buildings AS
+WITH assigned AS (
+ SELECT id,geom,
+  floor(ST_X(ST_PointOnSurface(geom))/500)::bigint AS gx,
+  floor(ST_Y(ST_PointOnSurface(geom))/500)::bigint AS gy,
+  coalesce(tags->>'map:quarter_class','unknown') AS cls
+ FROM map_cfo.areas WHERE kind='building'
+), grouped AS (
+ SELECT gx,gy,cls,count(*)::integer AS member_count,
+  ST_UnaryUnion(ST_Collect(geom ORDER BY id)) AS geom
+ FROM assigned GROUP BY gx,gy,cls
+)
+SELECT 'grid:'||gx||':'||gy||':'||cls AS id,''::text AS name,
+ 'building'::text AS kind,'grouped_footprints'::text AS category,
+ ST_Multi(ST_CollectionExtract(geom,3))::geometry(MultiPolygon,3857) AS geom,
+ jsonb_build_object('map:quarter_class',cls,'map:quarter_basis','same_class_group') AS tags,
+ 15::integer AS label_priority,member_count
+FROM grouped;
+ALTER TABLE map_cfo.mid_buildings ADD PRIMARY KEY(id);
+CREATE INDEX ON map_cfo.mid_buildings USING gist(geom);
+CREATE INDEX ON map_cfo.mid_buildings(kind,category);
+ANALYZE map_cfo.mid_buildings;

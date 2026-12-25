@@ -103,6 +103,8 @@ jobs:
             test "$count" -gt 100000
             docker compose -p cfo-ci exec -T db psql -X -U postgres -d cfo_demo < diagnose-original-overview.sql | tee "$RUNNER_TEMP/cfo/original-overview-budget.txt"
             grep -E '\| t[[:space:]]*$' "$RUNNER_TEMP/cfo/original-overview-budget.txt"
+            docker compose -p cfo-ci exec -T db psql -X -U postgres -d cfo_demo < diagnose-original-midscale.sql | tee "$RUNNER_TEMP/cfo/original-midscale-budget.txt"
+            grep -E 'buildings[[:space:]]*\|.*\| t[[:space:]]*$' "$RUNNER_TEMP/cfo/original-midscale-budget.txt"
             # Actual city and nearest village/hamlet with a footprint in the same neighbourhood.
             docker compose -p cfo-ci exec -T db psql -XAt -U postgres -d cfo_demo -v ON_ERROR_STOP=1 <<'SQL' > "$RUNNER_TEMP/cfo/sites.json"
           WITH city AS (
@@ -130,6 +132,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cfo/evidence"
           cp "$RUNNER_TEMP/cfo/database-evidence.txt" "$RUNNER_TEMP/cfo/evidence/"
           if [[ -f "$RUNNER_TEMP/cfo/original-overview-budget.txt" ]]; then cp "$RUNNER_TEMP/cfo/original-overview-budget.txt" "$RUNNER_TEMP/cfo/evidence/"; fi
+          if [[ -f "$RUNNER_TEMP/cfo/original-midscale-budget.txt" ]]; then cp "$RUNNER_TEMP/cfo/original-midscale-budget.txt" "$RUNNER_TEMP/cfo/evidence/"; fi
           cp "$RUNNER_TEMP/cfo/sites.json" "$RUNNER_TEMP/cfo/evidence/"
           cp "$RUNNER_TEMP/cfo/source-evidence.txt" "$RUNNER_TEMP/cfo/evidence/"
           printf '%s\n' "$REGIONAL_SOURCE" > "$RUNNER_TEMP/cfo/evidence/source.txt"
@@ -143,6 +146,7 @@ jobs:
             ${{ runner.temp }}/cfo/database-evidence.txt
             ${{ runner.temp }}/cfo/source-evidence.txt
             ${{ runner.temp }}/cfo/original-overview-budget.txt
+            ${{ runner.temp }}/cfo/original-midscale-budget.txt
           if-no-files-found: warn
       - name: Cleanup diagnostic project
         if: always()

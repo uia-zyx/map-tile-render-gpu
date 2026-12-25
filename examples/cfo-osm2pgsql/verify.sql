@@ -27,6 +27,14 @@ BEGIN
     RAISE EXCEPTION 'overview selection violation'; END IF;
  IF NOT EXISTS (SELECT 1 FROM map_cfo.overview_lines WHERE kind='road') THEN
     RAISE EXCEPTION 'overview has no road network'; END IF;
+ IF EXISTS (
+   SELECT 1 FROM
+    (SELECT tags->>'map:quarter_class' AS cls,count(*) AS n FROM map_cfo.areas WHERE kind='building' GROUP BY 1) a
+    FULL JOIN
+    (SELECT tags->>'map:quarter_class' AS cls,sum(member_count) AS n FROM map_cfo.mid_buildings GROUP BY 1) b USING(cls)
+   WHERE a.n IS DISTINCT FROM b.n
+ ) OR EXISTS (SELECT 1 FROM map_cfo.mid_buildings WHERE member_count<=0 OR geom IS NULL OR ST_IsEmpty(geom) OR NOT ST_IsValid(geom)) THEN
+    RAISE EXCEPTION 'midscale class membership or geometry mismatch'; END IF;
  IF EXISTS (SELECT 1 FROM map_cfo.areas WHERE tags?'map:quarter_class' AND tags->>'map:quarter_class' NOT IN ('noncombustible','urban_type','rural','unknown')) THEN RAISE EXCEPTION 'invalid derived category'; END IF;
 END $$;
 SELECT pg_database_size(current_database()) AS actual_database_bytes,pg_size_pretty(pg_database_size(current_database())) AS actual_database_size;
@@ -35,5 +43,6 @@ UNION ALL SELECT 'render points',count(*) FROM map_cfo.points UNION ALL SELECT '
 SELECT kind,tags->>'map:quarter_class' AS class,tags->>'map:quarter_basis' AS basis,count(*)
 FROM map_cfo.areas WHERE tags?'map:quarter_class' GROUP BY 1,2,3 ORDER BY 1,2,3;
 SELECT 'overview areas' AS layer,count(*) FROM map_cfo.overview_areas UNION ALL SELECT 'overview lines',count(*) FROM map_cfo.overview_lines UNION ALL SELECT 'overview points',count(*) FROM map_cfo.overview_points;
+SELECT tags->>'map:quarter_class' AS class,count(*) AS grid_groups,sum(member_count) AS original_footprints FROM map_cfo.mid_buildings GROUP BY 1 ORDER BY 1;
 SELECT schemaname,relname,pg_total_relation_size(quote_ident(schemaname)||'.'||quote_ident(relname)) AS table_bytes
 FROM pg_stat_user_tables WHERE schemaname IN ('cfo_raw','cfo_middle','map_cfo') ORDER BY 1,2;
