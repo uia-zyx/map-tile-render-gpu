@@ -17,7 +17,7 @@ export function useObjectInspector(prefix:string,layers:Layer[],zoom:number,shar
  const [open,setOpen]=useState(false),[mode,setMode]=useState<'hit'|'table'>('hit'),[result,setResult]=useState<Result|null>(null),[selected,setSelected]=useState<InspectorFeature|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(false),[table,setTable]=useState('');
  const ctrl=useRef<AbortController|null>(null);
  const queryable=layers.filter(l=>l.queryable&&l.visible&&l.opacity>0&&layerAtZoom(l,zoom));
- const tables=layers.filter(l=>l.queryable&&l.visible&&l.opacity>0&&(l.kind!=='postgis'||(l.source_id&&l.table_id)));
+ const tables=layers.filter(l=>l.attributesQueryable&&l.visible&&l.opacity>0&&(l.kind!=='postgis'||(l.source_id&&l.table_id)));
  function reset(){ctrl.current?.abort();ctrl.current=null;setResult(null);setSelected(null);setBusy(false);setError(false);}
  useEffect(()=>{reset();return()=>ctrl.current?.abort();},[prefix,epoch,blocked,mode]);
  useEffect(()=>{if(!tables.some(l=>l.id===table))setTable(tables[0]?.id??'');},[table,tables.map(l=>l.id).join(',')]);

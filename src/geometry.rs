@@ -558,6 +558,22 @@ impl Style {
         }
         s
     }
+    fn inspection_point_supported(&self,z:u8,shared:bool)->bool{
+        !shared && self.declutter(z).is_none() && self.point_asset.is_none() && self.symbol.is_none()
+            && self.rules(z).is_none_or(|r|r.point_cell_px<=0.) && self.point_outline.is_none()
+    }
+    /// Whether this style has any geometry supported by source hit-testing at
+    /// this zoom. An unknown source geometry type stays conservative; actual
+    /// feature visibility is checked while inspecting the indexed geometry.
+    pub fn inspection_possible(&self,z:u8,metadata:Option<SceneMetadata>,shared:bool)->bool{
+        if self.spatial_mask.is_some()||self.aggregate(z).is_some(){return false;}
+        let s=self.styled_at_zoom(z);
+        let stroke=s.width>0.&&s.stroke[3]>0.||s.casing.as_ref().is_some_and(|c|c.width>0.&&c.color[3]>0.);
+        let fill=s.fill[3]>0.||s.feature_fill.as_ref().is_some_and(|f|f.categories.values().any(|c|c[3]>0.))||s.pattern.is_some()||s.hatch.as_ref().is_some_and(|h|h.color[3]>0.);
+        (metadata.is_none_or(|m|m.point_parts>0)&&s.inspection_point_supported(z,shared)&&s.radius>0.&&s.point[3]>0.)
+         ||(metadata.is_none_or(|m|m.line_parts>0)&&stroke)
+         ||(metadata.is_none_or(|m|m.polygon_parts>0)&&(fill||stroke))
+    }
     fn aggregate(&self, z: u8) -> Option<&BuildingAggregation> {
         self.building_aggregation.as_ref().filter(|r| {
             self.generalize
@@ -959,6 +975,9 @@ impl Scene {
             "non_scalar_values_omitted":true,"coordinates_returned":false}))
     }
 
+    pub fn inspection_possible(&self,style:&Style,z:u8,shared:bool)->bool{
+        style.inspection_possible(z,Some(self.metadata),shared)
+    }
     /// Read-only, indexed source geometry hit-testing. This is not a pixel
     /// color picker; labels do not count as geometry. Styles whose visibility
     /// depends on a spatial mask or another object's placement fail closed.
@@ -980,8 +999,7 @@ impl Scene {
         let contains=|ring:&[[f64;2]]|{let mut inside=false;for w in ring.windows(2){let [a,b]=w[0];let [c,d]=w[1];if (b>xy[1])!=(d>xy[1]) && xy[0]<(c-a)*(xy[1]-b)/(d-b)+a{inside=!inside;}}inside};
         let stroke=styled.width>0. && styled.stroke[3]>0. || styled.casing.as_ref().is_some_and(|c|c.width>0.&&c.color[3]>0.);
         let stroke_tolerance=tolerance+half_stroke*source_resolution/resolution[0].min(resolution[1]);
-        let point_supported=!shared && styled.declutter(z).is_none() && styled.point_asset.is_none() && styled.symbol.is_none()
-            && styled.rules(z).is_none_or(|r|r.point_cell_px<=0.) && styled.point_outline.is_none();
+        let point_supported=styled.inspection_point_supported(z,shared);
         let mut hits=Vec::new();let mut inspected=0usize;let mut coords=0usize;
         for item in self.tree.locate_in_envelope_intersecting(&search){
             inspected+=1;anyhow::ensure!(inspected<=20_000,"inspector candidate budget exceeded; zoom in");
@@ -1006,6 +1024,7 @@ impl Scene {
     /// than silently truncated; a source page is not a count or global scan API.
     pub fn inspect_page(&self, columns:&[String],offset:usize,limit:usize)->Result<(Vec<geojson::Feature>,bool)> {
         anyhow::ensure!(offset<=10_000 && (1..=50).contains(&limit),"invalid inspector page");
+        anyhow::ensure!(self.tree.size()<=250_000,"local attribute page exceeds source part budget");
         let mut items=self.tree.iter().collect::<Vec<_>>();items.sort_unstable_by_key(|i|i.order);
         let mut seen=std::collections::HashSet::new();
         let mut page=items.into_iter().filter(|i|seen.insert(Arc::as_ptr(&i.properties))).skip(offset).take(limit+1).map(|i|inspection_feature(i,columns)).collect::<Vec<_>>();

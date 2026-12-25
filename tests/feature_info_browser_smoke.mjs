@@ -75,12 +75,12 @@ try{
  }
 
  await send('Page.enable');await send('Runtime.enable');await viewport(1440,900);await navigate('/studio?project=inspector-ui&lang=en');
- await until('!!document.querySelector("[aria-label=\"Map objects\"]") && document.querySelector("#tileStatus")?.textContent.includes("PNG")','native map ready');
+ await until(`!!document.querySelector('button[aria-label="Map objects"]') && document.querySelector('#zoomLabel')?.textContent==='z14' && /PNG · [1-9][0-9]* received/.test(document.querySelector('#tileStatus')?.textContent??'')`,'native map ready');
  await click('button[aria-label="Map objects"]');await until('!!document.querySelector(".object-inspector")','inspector open');
  const rect=await evaluate('(()=>{const r=document.querySelector(".map-canvas").getBoundingClientRect();return {x:r.x+r.width/2-80,y:r.y+r.height/2};})()');
  await send('Input.dispatchMouseEvent',{type:'mousePressed',x:rect.x,y:rect.y,button:'left',buttons:1,clickCount:1});await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:rect.x,y:rect.y,button:'left',buttons:0,clickCount:1});
  await until('document.querySelector(".object-details")?.textContent.includes("Map park")','actual map click and selected geometry');await screenshot('feature-info-desktop');
- await clickText('.object-inspector nav button','Table');await until('!!document.querySelector("[aria-label=\"Attribute layer\"]")','attribute mode');
+ await clickText('.object-inspector nav button','Table');await until(`!!document.querySelector('[aria-label="Attribute layer"]')`,'attribute mode');
  await evaluate(`(()=>{const el=document.querySelector('[aria-label="Attribute layer"]');el.value="places";el.dispatchEvent(new Event("change",{bubbles:true}));return true;})()`);
  await clickText('.object-inspector button','Show attributes');await until('document.querySelector(".object-table")?.textContent.includes("Visible café")','real PostGIS attribute data');
  await click('button[aria-label="Next page"]');await until('document.querySelector(".object-pagination")?.textContent.includes("21–24")','real paginated attributes');await click('button[aria-label="Select object 21"]');await screenshot('feature-table-desktop');

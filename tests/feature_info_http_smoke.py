@@ -75,9 +75,9 @@ with tempfile.TemporaryDirectory() as work:
       if found:return found
    find(draft['nodes'],'park')['visible']=False;ok(base,other,'PUT',draft)
    assert call(base,info(other,'park'))[0]==400 and names(info(p,'park'))==['Map park']
+   print('FEATURE INFO PASS: WMS 1.1.1/1.3.0, UTM/GK axes, pixel PNG, PostGIS inherited filter, GeoJSON hole/feature zoom, 24 paginated rows, hidden/secret exclusion and project isolation')
    out.mkdir(parents=True,exist_ok=True)
    subprocess.run(['node',str(repo/'tests/feature_info_browser_smoke.mjs'),base,str(out)],check=True,timeout=100)
-   print('FEATURE INFO PASS: WMS 1.1.1/1.3.0, UTM/GK axes, pixel PNG, PostGIS inherited filter, GeoJSON hole/feature zoom, 24 paginated rows, hidden/secret exclusion and project isolation')
   except Exception:
    print(log.read_text(errors='replace')[-6000:],file=sys.stderr);raise
   finally:

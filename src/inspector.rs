@@ -12,12 +12,16 @@ fn columns()->Vec<String>{
         if !out.iter().any(|a|a==c){out.push(c.to_owned());}if out.len()>16{return vec![];}
     }out
 }
-pub(super) fn queryable(l:&Layer)->bool{
+fn base_queryable(l:&Layer)->bool{
     !request_guard::public_viewer_enabled() && !columns().is_empty() && l.cfg.visible && l.cfg.opacity>0.
       && !matches!(l.cfg.kind,Kind::Raster|Kind::Hillshade) && l.cfg.style.spatial_mask.is_none()
-      && (l.scene.is_some()||l.dsn.is_some())
 }
-fn available(l:&Layer,z:u8,scale:f64)->bool{queryable(l)&&(l.cfg.min_zoom..=l.cfg.max_zoom).contains(&z)&&l.cfg.scale_range().includes(scale)}
+pub(super) fn attributes_queryable(l:&Layer)->bool{base_queryable(l)&&(l.scene.is_some()||l.catalog_leaf.is_some())}
+fn possible(l:&Layer,z:u8,shared:bool)->bool{l.scene.as_ref().map_or_else(||l.cfg.style.inspection_possible(z,None,shared),|s|s.inspection_possible(&l.cfg.style,z,shared))}
+pub(super) fn queryable(l:&Layer)->bool{
+    base_queryable(l) && (l.scene.is_some()||l.dsn.is_some()) && (l.cfg.min_zoom..=l.cfg.max_zoom).any(|z|possible(l,z,false))
+}
+fn available(l:&Layer,z:u8,scale:f64,shared:bool)->bool{queryable(l)&&(l.cfg.min_zoom..=l.cfg.max_zoom).contains(&z)&&l.cfg.scale_range().includes(scale)&&possible(l,z,shared)}
 fn feature(l:&Layer,mut item:Feature)->Value{
     item.id=None;item.foreign_members=None;let mut value=serde_json::to_value(item).unwrap_or_else(|_|json!({"type":"Feature","geometry":null,"properties":{}}));
     value["layer_id"]=json!(l.cfg.id);value["layer_title"]=json!(l.cfg.title);value
@@ -35,7 +39,7 @@ pub(super) async fn hit(app:&Shared,ids:&[String],z:u8,scale:f64,xy:[f64;2],reso
     let cols=columns();let mut result=Vec::new();let mut skipped=Vec::new();
     for id in ids.iter().rev(){
         let idx=*app.ids.get(id).ok_or_else(||bad("unknown query layer"))?;let l=&app.layers[idx];
-        if !available(l,z,scale){skipped.push(id.clone());continue;}
+        if !available(l,z,scale,shared){skipped.push(id.clone());continue;}
         let style=l.cfg.style.clone();let local=l.scene.clone();let dynamic=if local.is_some(){None}else{
             // Same indexed bbox predicate and saved filter as the render path;
             // no caller SQL or table name. Bounded query around pointer only.
@@ -60,7 +64,7 @@ pub(super) async fn page(app:Shared,id:String,q:Page)->ApiResult<Response>{
     if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"attribute table is disabled in public viewer".into()));}
     if q.offset>10_000 || !(1..=50).contains(&q.limit){return Err(bad("page must have offset 0..10000 and limit 1..50"));}
     let idx=*app.ids.get(&id).ok_or_else(||ApiError(StatusCode::NOT_FOUND,"unknown layer".into()))?;let l=&app.layers[idx];
-    if !queryable(l){return Err(bad("layer is not queryable"));}let cols=columns();
+    if !attributes_queryable(l){return Err(bad("layer attributes are not queryable"));}let cols=columns();
     let _permit=app.permits.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"renderer busy; retry".into()))?;
     let (items,has_more)=if let Some(scene)=&l.scene{let scene=scene.clone();let cols=cols.clone();let offset=q.offset as usize;let limit=q.limit as usize;tokio::task::spawn_blocking(move||{let _permit=_permit;scene.inspect_page(&cols,offset,limit)}).await.map_err(|e|fail(e.into()))?.map_err(fail)?}
     else if let Some(binding)=&l.catalog_leaf{catalog::inspect_page(&app.catalog,binding,&cols,q.offset,q.limit).await.map_err(fail)?}else{return Err(bad("attribute pagination requires a configured catalog source"));};

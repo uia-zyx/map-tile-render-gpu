@@ -699,7 +699,7 @@ async fn label_font_preview(Query(face): Query<labels::FontFace>) -> ApiResult<R
 async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
     Json(s.layers.iter().map(|l|{
         let c=&l.cfg;
-        let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"blend_mode":c.blend_mode,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom,"min_scale_denominator":c.min_scale_denominator,"max_scale_denominator":c.max_scale_denominator,"mvt_eligible":mvt::supported(l),"queryable":inspector::queryable(l)});
+        let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"blend_mode":c.blend_mode,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom,"min_scale_denominator":c.min_scale_denominator,"max_scale_denominator":c.max_scale_denominator,"mvt_eligible":mvt::supported(l),"queryable":inspector::queryable(l),"attributes_queryable":inspector::attributes_queryable(l)});
         if matches!(c.kind,Kind::Hillshade){val["hillshade"]=serde_json::to_value(c.hillshade.clone().unwrap_or_default()).unwrap();}
         if !matches!(c.kind,Kind::Raster|Kind::Hillshade){val["style"]=serde_json::to_value(&c.style).unwrap();}
         if let Some(scene)=&l.scene {
