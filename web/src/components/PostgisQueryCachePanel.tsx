@@ -8,14 +8,15 @@ export function PostgisQueryCachePanel({prefix,cache,layers,onChanged}:{prefix:s
  const {language}=useTranslation(),ru=language==='ru';
  const available=layers.filter(l=>l.kind==='postgis');
  const [selected,setSelected]=useState(''),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');
+ const parent=cache?.parent;
  const selectedId=available.some(l=>l.id===selected)?selected:available[0]?.id??'';
  const mib=(n?:number)=>typeof n==='number'?(n/1048576).toFixed(2):'—';
  async function clear(){
-  if(!cache?.enabled||!selectedId||busy)return;
+  if(!(cache?.enabled||parent?.enabled)||!selectedId||busy)return;
   setBusy(true);setNotice('');
   try{
-   const result=await postJson<{removed:number;complete:boolean}>(prefix+'/query-cache/clear/'+encodeURIComponent(selectedId),{});
-   setNotice((ru?'Удалено ответов: ':'Query results removed: ')+result.removed);onChanged();
+   const result=await postJson<{removed:number;parent_blocks_removed?:number;complete:boolean}>(prefix+'/query-cache/clear/'+encodeURIComponent(selectedId),{});
+   setNotice((ru?'Удалено ответов: ':'Query results removed: ')+result.removed+(parent?.enabled?(ru?' · блоки: ':' · blocks: ')+(result.parent_blocks_removed??0):''));onChanged();
   }catch{setNotice(ru?'Не удалось очистить кеш источника.':'Could not clear source query cache.');}
   finally{setBusy(false);}
  }
@@ -26,12 +27,19 @@ export function PostgisQueryCachePanel({prefix,cache,layers,onChanged}:{prefix:s
    {cache.disk_miss_reuse&&<small>{ru?'Повтор SQL при смене стиля не нужен; срок PNG ограничен возрастом ответа.':'Disk miss may reuse queries; PNG age is capped by the source result.'}</small>}
    <small>{ru?'Запросы / попадания':'Queries / hits'}: {cache.queries_started??0} / {cache.hits??0} · TTL {cache.ttl_seconds??0} s</small>
    <small>{ru?'Проект / лимит':'Project / quota'}: {mib(cache.bytes)} / {mib(cache.max_bytes_per_scope)} MiB · {ru?'Источник':'Source'} ≤ {mib(cache.max_bytes_per_source)} MiB</small>
-   {available.length>0&&<>
+  </>}
+  {parent?.enabled&&<div data-testid="parent-vector-cache">
+   <strong>{ru?'Векторные блоки на диске':'Persistent vector blocks'}</strong>
+   <span className="tag">{parent.disk?.available?(ru?'Диск доступен':'Disk ready'):(ru?'Диск недоступен · онлайн':'Disk unavailable · live')} · z{parent.parent_zoom}–{parent.max_zoom}</span>
+   <small>{ru?'Диск / лимит':'Disk / quota'}: {mib(parent.disk?.bytes)} / {mib(parent.disk?.quota_bytes)} MiB · {parent.disk?.entries??0} {ru?'блоков':'blocks'}</small>
+   <small>RAM: {mib(parent.ram_bytes)} MiB · {ru?'Попадания / SQL':'Hits / SQL loads'}: {parent.hits??0} / {parent.loads_started??0} · TTL {parent.ttl_seconds??0} s</small>
+   {parent.coverage&&<details><summary>{ru?'Покрытие слоёв':'Layer coverage'}: {parent.coverage.complete?(ru?'готово':'ready'):(ru?'частичное':'partial')}</summary><small>z{parent.coverage.tile[0]} · {parent.coverage.tile[1]}/{parent.coverage.tile[2]}</small>{parent.coverage.layers.map(row=><small key={row.id} className="renderer-active">{layers.find(l=>l.id===row.id)?.title??row.id} · {ru?({ready:'Готово',pending:'Ожидает',unsupported:'Не поддерживается',fallback:'Запрос БД'} as Record<string,string>)[row.status]??row.status:row.status}</small>)}</details>}
+  </div>}
+  {(cache?.enabled||parent?.enabled)&&available.length>0&&<>
     <label className="field">{ru?'Источник выбранного слоя':'Source of selected layer'}<select value={selectedId} disabled={busy} onChange={e=>{setSelected(e.target.value);setNotice('');}}>{available.map(l=><option key={l.id} value={l.id}>{l.title}</option>)}</select></label>
     <button className="secondary wide" disabled={busy||!selectedId} onClick={clear}><Trash2 size={15}/> {ru?'Очистить кеш запросов источника':'Clear source query cache'}</button>
-    <small>{ru?'Готовые PNG не удаляются.':'Rendered PNGs are not removed.'}</small>
+    <small>{parent?.enabled?(ru?'Сбрасываются и векторные блоки источника.':'Source vector blocks are also refreshed.'):(ru?'Готовые PNG не удаляются.':'Rendered PNGs are not removed.')}</small>
    </>}
    {notice&&<small role="status">{notice}</small>}
-  </>}
  </div>;
 }

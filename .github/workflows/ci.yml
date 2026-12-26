@@ -74,10 +74,25 @@ jobs:
           INSERT INTO map_tile_test.inspect_places SELECT 'Page '||i,'show','NEVER_SEND_SECRET',ST_Transform(ST_SetSRID(ST_MakePoint(38.0+i*0.001,55.7),4326),3857) FROM generate_series(1,23) i;
           CREATE TABLE map_tile_test.restricted_diagnostics (id text PRIMARY KEY,geom geometry(Point,3857) NOT NULL);
           INSERT INTO map_tile_test.restricted_diagnostics VALUES ('private-fixture',ST_SetSRID(ST_MakePoint(0,0),3857));
+          -- Small native-geometry fixture for hierarchical source reuse; no new
+          -- importer indexes. Dense/ambiguous blocks must fall back to SQL.
+          CREATE TABLE map_tile_test.parent_base (id text,name text,tags jsonb,geom geometry(Point,3857));
+          INSERT INTO map_tile_test.parent_base VALUES
+            ('a','Тула','{"class":"base"}',ST_Transform(ST_SetSRID(ST_MakePoint(37.603,54.203),4326),3857)),
+            ('b','Берег','{"class":"detail"}',ST_Transform(ST_SetSRID(ST_MakePoint(37.6031,54.2031),4326),3857)),
+            ('c','Лес','{"class":3}',ST_Transform(ST_SetSRID(ST_MakePoint(37.60308,54.20312),4326),3857));
+          CREATE TABLE map_tile_test.parent_detail AS SELECT id,name,tags,geom FROM map_tile_test.parent_base WHERE id='b';
+          CREATE TABLE map_tile_test.parent_wgs84 AS SELECT id,name,tags,ST_Transform(geom,4326)::geometry(Point,4326) AS geom FROM map_tile_test.parent_base;
+          CREATE TABLE map_tile_test.parent_cross (id text,geom geometry(LineString,3857));
+          INSERT INTO map_tile_test.parent_cross VALUES ('road',ST_Transform(ST_GeomFromText('LINESTRING(37.50 54.2031,37.71 54.2031)',4326),3857));
+          CREATE TABLE map_tile_test.parent_dense (id text,geom geometry(Point,3857));
+          INSERT INTO map_tile_test.parent_dense SELECT 'dense-'||i,ST_Transform(ST_SetSRID(ST_MakePoint(37.56,54.20),4326),3857) FROM generate_series(1,8001)i;
+          INSERT INTO map_tile_test.parent_dense VALUES ('target',ST_Transform(ST_SetSRID(ST_MakePoint(37.6031,54.2031),4326),3857));
           CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
           GRANT SELECT ON map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.zoom_features,map_tile_test.zoom_literal,map_tile_test.inspect_places TO map_reader;
           GRANT SELECT ON public.pg_stat_statements TO map_reader;
+          GRANT SELECT ON map_tile_test.parent_base,map_tile_test.parent_detail,map_tile_test.parent_wgs84,map_tile_test.parent_cross,map_tile_test.parent_dense TO map_reader;
           SQL
           export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"
           cargo test --locked sources::tests::postgis_integration_if_configured -- --nocapture
@@ -89,6 +104,7 @@ jobs:
           MAP_TILE_TEST_PG_STAT_STATEMENTS=1 MAP_POSTGIS_QUERY_CACHE_TTL_SECS=30 cargo test --locked live_projects::tests::postgis_query_cache_real_readonly_fixture_if_configured -- --nocapture
           cargo build --locked --features ai-provider
           /usr/bin/python3 tests/postgis_zoom_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/postgis_parent_cache_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/observability_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/wmts_http_smoke.py target/debug/map-tile-render-gpu --postgis
           /usr/bin/python3 tests/project_ai_http_smoke.py target/debug/map-tile-render-gpu

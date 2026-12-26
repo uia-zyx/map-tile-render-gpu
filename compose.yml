@@ -15,6 +15,11 @@ x-renderer-common: &renderer-common
       bind:
         create_host_path: false
     - type: bind
+      source: "${MAP_PARENT_CACHE_HOST_DIR:-./store/cache}"
+      target: /app/store/cache
+      bind:
+        create_host_path: false
+    - type: bind
       source: ./store/style
       target: /app/store/style
       read_only: true
@@ -64,6 +69,11 @@ x-renderer-common: &renderer-common
     MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB: "${MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB:-8}"
     MAP_POSTGIS_QUERY_CACHE_EPOCH: "${MAP_POSTGIS_QUERY_CACHE_EPOCH:-}"
     MAP_POSTGIS_QUERY_CACHE_DISK_MISS_REUSE: "${MAP_POSTGIS_QUERY_CACHE_DISK_MISS_REUSE:-0}"
+    MAP_POSTGIS_PARENT_ZOOM: "${MAP_POSTGIS_PARENT_ZOOM:-off}"
+    MAP_POSTGIS_PARENT_MAX_ZOOM: "${MAP_POSTGIS_PARENT_MAX_ZOOM:-20}"
+    MAP_POSTGIS_PARENT_TTL_SECS: "${MAP_POSTGIS_PARENT_TTL_SECS:-300}"
+    MAP_POSTGIS_PARENT_DISK_DIR: "${MAP_POSTGIS_PARENT_DISK_DIR:-/app/store/cache/vector-parent-v1}"
+    MAP_POSTGIS_PARENT_DISK_MAX_MIB: "${MAP_POSTGIS_PARENT_DISK_MAX_MIB:-512}"
     MAP_POSTGIS_POOL: "${MAP_POSTGIS_POOL:-1}"
     MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
     MAP_GPU_VENDOR: "${MAP_GPU_VENDOR:-any}"
@@ -197,6 +207,11 @@ services:
       - type: bind
         source: "${MAP_PROJECTS_HOST_DIR:-./store/projects}"
         target: /app/projects
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MAP_PARENT_CACHE_HOST_DIR:-./store/cache}"
+        target: /app/store/cache
         bind:
           create_host_path: false
       - type: bind

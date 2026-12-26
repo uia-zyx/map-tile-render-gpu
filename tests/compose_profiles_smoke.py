@@ -124,7 +124,7 @@ def validate(root_dir,example):
         mounts={v["target"]:v for v in spec["volumes"]}
         for target,folder,ro in (("/app/projects","projects",False),("/app/store/style","style",True),
                                  ("/app/store/vector","vector",True),("/app/store/raster","raster",True),
-                                 ("/app/store/symbols","symbols",False)):
+                                 ("/app/store/symbols","symbols",False),("/app/store/cache","cache",False)):
             mount=mounts[target]
             assert mount["type"]=="bind" and Path(mount["source"])==root_dir/"store"/folder
             assert bool(mount.get("read_only",False))==ro and not mount["bind"]["create_host_path"]

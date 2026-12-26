@@ -14,6 +14,8 @@ mod mvt;
 mod pdf_reference;
 mod request_guard;
 mod source_cache;
+mod parent_vector_cache;
+mod parent_vector_disk;
 mod terrain;
 mod tile_cache;
 use map_tile_render_gpu::{scale_visibility, observability};
@@ -490,7 +492,7 @@ impl App {
         }
         let key = tile_cache::Key::Layer(id, tile, gpu);
         let cache_started=std::time::Instant::now();
-        if style.is_none() {
+        if style.is_none() && !self.source_cache.parent.enabled() {
             let mut cache=self.cache.lock().unwrap();
             // Explicit refresh must discard stale per-raster bytes, not just
             // bypass the final composite. Failed reads never write.
@@ -564,12 +566,12 @@ impl App {
                     let local = prepared_scene.or_else(|| l.scene.clone());
                     let dynamic = if local.is_none() {
                         let bbox = tile.lonlat_bounds(s.query_padding_for_zoom(tile.z));
-                        let j = source_cache::fetch(
+                        let j = source_cache::fetch_diagnostic_with_tile(
                             self,
                             id,
                             bbox,
                             s.feature_zoom.as_ref().map(|r| (r, tile.z)),
-                            None,
+                            None,fresh,None,Some(tile),
                         )
                         .await?;
                         Some(j)
@@ -686,7 +688,7 @@ impl App {
             }
         };
         let data = result;
-        if style.is_none() {
+        if style.is_none() && !self.source_cache.parent.enabled() {
             self.cache.lock().unwrap().put(key, data.clone());
         }
         Ok(data)

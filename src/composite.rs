@@ -135,12 +135,12 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
             .max(SHARED_QUERY_PADDING),
     );
     let source_started=Instant::now();
-    let j = source_cache::fetch_diagnostic(
+    let j = source_cache::fetch_diagnostic_with_tile(
         s,
         idx,
         bbox,
         style.feature_zoom.as_ref().map(|r| (r, tile.z)),
-        None,fresh,memo,
+        None,fresh,memo,Some(tile),
     )
     .await?;
     observability::layer_stage("vector_source",&l.cfg.id,idx,source_started.elapsed(),"ok");
@@ -504,6 +504,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 && tile.z <= cfg.max_zoom
                 && cfg.scale_range().includes(scale)
         }).collect::<Vec<_>>();
+    if !recovery.fresh {let _=tokio::time::timeout(std::time::Duration::from_secs(8),s.source_cache.parent.prefetch(s,tile)).await;}
     let requested=requests.len();let mut issues=Vec::new();
     let memo=(recovery.enabled||recovery.track_source_age).then(||Arc::new(source_cache::FailureMemo::default()));
     let pending = stream::iter(requests)
@@ -928,7 +929,7 @@ async fn render_png(
 async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOptions,gpu:bool,
     overrides:HashMap<usize,PreviewLayer>,wait:bool,meta_guard:Option<super::metatile::MetaGuard>,mut recovery:RecoveryMode)->ApiResult<(Arc<Vec<u8>>,bool,Option<String>)>{
     let layers = indices(s, ids)?;
-    let key = if overrides.is_empty() {
+    let key = if overrides.is_empty() && !s.source_cache.parent.enabled() {
         Some(tile_cache::Key::Composite {
             tile,
             gpu,
