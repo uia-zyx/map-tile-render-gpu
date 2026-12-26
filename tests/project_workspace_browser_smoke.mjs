@@ -515,7 +515,7 @@ try{
  assert.deepEqual((await readProject()).sources,beforeTemplate.sources,'template import does not add any source');
  assert.deepEqual((await readProject()).nodes,beforeTemplate.nodes,'template import does not add/change layers');
  await clickText('.style-template-card button.primary','В черновик');
- await until('!document.querySelector("dialog.style-template-modal[open]") && document.querySelector(".style-editor .tag.pending")','copy creates undoable draft only');
+ await until('!document.querySelector("dialog.style-template-modal[open]") && !!document.querySelector(".style-editor .tag.pending")','copy creates undoable draft only');
  await clickText('.editor-actions button','Применить');
  await until(`document.querySelector('button[aria-label="Сохранить настройки проекта"]')?.disabled===false`,'converted style draft applied');
  await click('button[aria-label="Сохранить настройки проекта"]');
