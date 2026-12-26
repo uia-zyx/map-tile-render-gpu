@@ -1,0 +1,18 @@
+.style-template-modal{width:min(720px,94vw);max-height:min(85dvh,760px);border:1px solid var(--line,#46545e);border-radius:14px;background:var(--panel,#fff);color:var(--text,#1d2735);padding:16px;box-shadow:0 12px 48px #0005;overflow:auto}
+.style-template-modal::backdrop{background:#0007}
+.style-template-modal header,.style-template-modal footer,.style-template-tabs,.style-template-actions,.style-template-search,.style-template-save{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.style-template-modal header{justify-content:space-between;margin-bottom:12px}
+.style-template-modal h2{display:flex;align-items:center;gap:8px;font-size:1.1rem;margin:0}
+.style-template-tabs{margin-bottom:10px}
+.style-template-search{flex-wrap:nowrap;margin-bottom:12px}
+.style-template-search input,.style-template-save input{flex:1;min-width:0}
+.style-template-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:10px;max-height:47dvh;overflow:auto;padding:2px}
+.style-template-card{min-width:0;border:1px solid var(--line,#b7c2ce);border-radius:9px;padding:8px;display:grid;gap:7px;align-content:start}
+.style-template-card strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.86rem}
+.template-sample{display:block;width:100%;height:68px;background:var(--surface,#e4eaee);border:1px solid var(--line,#b7c2ce);border-radius:6px;color:#77869c}
+.style-template-actions .primary{flex:1;min-width:0;font-size:.78rem;padding:6px 8px}
+.style-template-actions .icon-btn{width:30px;height:30px}
+.style-template-modal footer{justify-content:space-between;margin-top:12px;padding-top:12px;border-top:1px solid var(--line,#b7c2ce)}
+.style-template-save{flex:1;min-width:0}
+.style-template-note,.style-template-status{display:block;margin:8px 0 0;font-size:.75rem}
+@media(max-width:520px){.style-template-modal{padding:10px}.style-template-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.style-template-card{padding:6px}.style-template-actions{gap:4px}.style-template-actions .primary{flex-basis:100%}.style-template-save{flex-basis:100%}.style-template-tabs button{font-size:.8rem}}

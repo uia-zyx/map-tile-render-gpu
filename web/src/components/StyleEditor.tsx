@@ -4,7 +4,7 @@ import {useTranslation} from '../i18n';
 import {useEffect,useRef,useState,useReducer} from 'react';
 import {Palette,RotateCcw,Check,Save,Type,MapPin,MoveHorizontal,Square,SlidersHorizontal,Undo2,Redo2} from 'lucide-react';
 import type {LabelStyle,Layer,Rgba,Style,Template,MaskSource,SpatialMask,ProjectPalette} from '../types';
-import {availableFonts,DEFAULT_FONT,fontKey,normalizeFont,clamp,hex,normalizeStyle,validLabelFields,rgba,topoStyle,mergeBasicStyle} from '../domain';
+import {availableFonts,DEFAULT_FONT,fontKey,normalizeFont,clamp,hex,normalizeStyle,validLabelFields,rgba} from '../domain';
 import {PatternOptions} from './PatternOptions';
 import {PointAssetOptions} from './PointAssetOptions';
 import {GeneralizationOptions} from './GeneralizationOptions';
@@ -20,7 +20,8 @@ import {PaletteSwatches} from './ProjectStyleLibrary';
 import {hasExpressions,validExpressionStyle} from '../styleExpressionDomain';
 import {FontCatalogDialog,fontDisplayName} from './FontCatalogDialog';
 import {styleDraftReducer,styleHistory} from '../styleDraftHistory';
-type Props={sharedEditing?:boolean;palettes?:ProjectPalette[];expressionSupport?:boolean;symbolPassSupport?:boolean;spatialMaskSupport?:boolean;layers?:Layer[];lineOptionsSupport?:boolean;pointOutlineSupport?:boolean;featureFillSupport?:boolean;layer:Layer;zoom:number;onApply:(s:Style|null)=>void;onDirty?:(dirty:boolean)=>void;templates:Template[];onSaveTemplate:(t:Template)=>boolean;labelSupport:boolean;dashSupport:boolean;casingSupport:boolean;symbolSupport:boolean;hatchSupport:boolean;patternSupport?:boolean;pointAssetSupport?:boolean;civilSymbolSupport?:boolean;patternPrefix?:string;labelFonts?:unknown};
+import {StyleTemplateGallery} from './StyleTemplateGallery';
+type Props={sharedEditing?:boolean;palettes?:ProjectPalette[];expressionSupport?:boolean;symbolPassSupport?:boolean;spatialMaskSupport?:boolean;layers?:Layer[];lineOptionsSupport?:boolean;pointOutlineSupport?:boolean;featureFillSupport?:boolean;layer:Layer;zoom:number;onApply:(s:Style|null)=>void;onDirty?:(dirty:boolean)=>void;templates:Template[];projectTemplates?:Template[];onSaveTemplate:(t:Template)=>boolean;onDeleteTemplate:(name:string)=>boolean;onImportTemplates:(t:Template[])=>boolean;labelSupport:boolean;dashSupport:boolean;casingSupport:boolean;symbolSupport:boolean;hatchSupport:boolean;patternSupport?:boolean;pointAssetSupport?:boolean;civilSymbolSupport?:boolean;patternPrefix?:string;labelFonts?:unknown};
 const countKey=(count:number,language:string,one:string,few:string,many:string)=>{const rule=new Intl.PluralRules(language).select(count);return rule==='one'?one:rule==='few'?few:many;};
 const labelDefault:LabelStyle={field:'name',size:14,color:[.12,.16,.19,1],halo:[1,1,1,1],halo_width:1.5,placement:'auto',suffix:'',repeat_distance:256,min_zoom:0,max_zoom:22};
 const cssColor=(c:Rgba)=>'rgba('+c.slice(0,3).map(v=>Math.round(v*255)).join(',')+','+c[3]+')';
@@ -34,12 +35,12 @@ function LabelContrastPreview({label}:{label:LabelStyle}){
 function NumberField({name,value,min,max,step=.25,onChange}:{name:string;value:number;min:number;max:number;step?:number;onChange:(n:number)=>void}){return <label className="field">{name}<input type="number" min={min} max={max} step={step} value={value} onChange={e=>{if(e.target.value!==''&&Number.isFinite(Number(e.target.value)))onChange(clamp(Number(e.target.value),min,max));}}/></label>}
 export function StyleEditor(p:Props){
  const {t,language}=useTranslation();
- const source=p.layer.style, [history,dispatchDraft]=useReducer(styleDraftReducer,p.layer.override??source,styleHistory),[template,setTemplate]=useState(''),[name,setName]=useState(''),[message,setMessage]=useState(''),[fontCatalogOpen,setFontCatalogOpen]=useState(false);
+ const source=p.layer.style, [history,dispatchDraft]=useReducer(styleDraftReducer,p.layer.override??source,styleHistory),[templateGalleryOpen,setTemplateGalleryOpen]=useState(false),[message,setMessage]=useState(''),[fontCatalogOpen,setFontCatalogOpen]=useState(false);
  // Parent update caused by our own Apply/Reset must not erase its feedback.
  // External style refreshes/persistence still clear stale local notices.
  const draft=history.present;
  const ownAction=useRef<{id:string;source:Style|null;override:Style|null}|null>(null);
- useEffect(()=>{const own=ownAction.current;const preserve=own?.id===p.layer.id&&own.source===p.layer.style&&own.override===p.layer.override;ownAction.current=null;dispatchDraft({kind:'reset',style:p.layer.override??p.layer.style});if(!preserve)setMessage('');setName('');setTemplate('');},[p.layer.id,p.layer.override,p.layer.style]);
+ useEffect(()=>{const own=ownAction.current;const preserve=own?.id===p.layer.id&&own.source===p.layer.style&&own.override===p.layer.override;ownAction.current=null;dispatchDraft({kind:'reset',style:p.layer.override??p.layer.style});if(!preserve)setMessage('');setTemplateGalleryOpen(false);},[p.layer.id,p.layer.override,p.layer.style]);
  const dirty=JSON.stringify(draft)!==JSON.stringify(p.layer.override??source);
  useEffect(()=>{p.onDirty?.(dirty);return()=>p.onDirty?.(false);},[dirty,p.onDirty]);
  function commitOverride(s:Style|null,notice:string){ownAction.current=s===p.layer.override?null:{id:p.layer.id,source:p.layer.style,override:s};p.onApply(s);setMessage(notice);}
@@ -58,9 +59,11 @@ export function StyleEditor(p:Props){
  const expressionActive=hasExpressions(draft),advancedActive=expressionActive||symbolPassActive,invalidExpression=!validExpressionStyle(draft)||!validSymbolPassStyle(draft)||symbolPassActive&&(!eligiblePass||!p.symbolPassSupport);
  function clean(s:Style){const n=normalizeStyle(s);if(!n||p.sharedEditing&&!!s.spatial_mask||invalidExpression||(!p.expressionSupport&&hasExpressions(s))||(s.spatial_mask&&n.spatial_mask?.sources.some(src=>src.layer_id===p.layer.id||!p.layers?.some(l=>l.id===src.layer_id&&!["raster","hillshade"].includes(l.kind))))||(p.pointAssetSupport&&s.point_asset&&!n.point_asset)||unsupportedFont||(s.building_aggregation&&!n.building_aggregation)||(s.point_declutter&&!n.point_declutter)||(s.generalization&&!n.generalization)||(p.labelSupport&&s.label&&!n.label)||(p.dashSupport&&s.dash&&!n.dash)||(p.casingSupport&&s.casing&&!n.casing)||(p.symbolSupport&&s.symbol&&!n.symbol)||(p.hatchSupport&&s.hatch&&!n.hatch)||(p.patternSupport&&s.pattern&&!n.pattern))return null;if(!p.labelSupport)delete n.label;if(!p.dashSupport)delete n.dash;if(!p.casingSupport)delete n.casing;if(!p.symbolSupport)delete n.symbol;if(!p.hatchSupport)delete n.hatch;if(!p.patternSupport)delete n.pattern;if(!p.pointAssetSupport)delete n.point_asset;if(!p.civilSymbolSupport&&s.civil_symbols!==p.layer.style?.civil_symbols)return null;return n;}
  function apply(){const s=clean(draft!);if(!s){setMessage(unsupportedFont?'Выбранный шрифт недоступен на сервере. Выберите доступное начертание.':'Проверьте значения стиля');return;}commitOverride(s,'Стиль применён к карте. Сохраните проект для экспорта.');}
- function saveTemplate(){const t=clean(draft!);if(!t||!name.trim()){setMessage('Введите имя шаблона и проверьте стиль');return;}const ok=p.onSaveTemplate({name:name.trim().slice(0,80),style:t});setMessage(ok?'Локальный шаблон сохранён':'Не удалось сохранить в браузере');if(ok)setName('');}
+
  return <div className="style-editor" onKeyDown={e=>{if(e.target instanceof HTMLElement&&['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)||!(e.ctrlKey||e.metaKey)||e.altKey)return;if(e.key.toLowerCase()==='z'||e.key.toLowerCase()==='y'){e.preventDefault();setMessage('');dispatchDraft({kind:e.shiftKey||e.key.toLowerCase()==='y'?'redo':'undo'});}}}>
   <div className="section-title style-history-toolbar"><Palette size={17}/>{" "+t("Оформление геометрии")+" "}{dirty&&<span className="tag pending">{t("Черновик")}</span>}<div className="style-history-buttons"><button type="button" className="icon-btn" disabled={!history.past.length} aria-label={t("Отменить правку стиля")} title={t("Отменить правку стиля")} onClick={()=>{setMessage('');dispatchDraft({kind:'undo'});}}><Undo2 size={15}/></button><button type="button" className="icon-btn" disabled={!history.future.length} aria-label={t("Повторить правку стиля")} title={t("Повторить правку стиля")} onClick={()=>{setMessage('');dispatchDraft({kind:'redo'});}}><Redo2 size={15}/></button></div></div>
+  <button type="button" className="secondary wide" onClick={()=>setTemplateGalleryOpen(true)}><Save size={16}/> {t("Галерея шаблонов")}</button>
+  {templateGalleryOpen&&<StyleTemplateGallery draft={draft} geometryType={p.layer.geometry_type} templates={p.templates} projectTemplates={p.projectTemplates} capabilities={{symbol:p.symbolSupport,dash:p.dashSupport,casing:p.casingSupport,hatch:p.hatchSupport}} validate={clean} onSave={p.onSaveTemplate} onImport={p.onImportTemplates} onDelete={p.onDeleteTemplate} onChoose={replaceDraft} onClose={()=>setTemplateGalleryOpen(false)}/>}
   <FeatureFilterOptions style={draft} layer={p.layer} prefix={p.patternPrefix} onChange={edit}/>
   {!symbolPassActive&&!!p.palettes?.length&&<PaletteSwatches palettes={p.palettes} style={draft} onChange={edit} point={point} line={line} polygon={polygon}/>}
   {!symbolPassActive&&(p.expressionSupport||expressionActive)&&<StyleExpressionOptions style={draft} layer={p.layer} prefix={p.patternPrefix} point={point} line={line} polygon={polygon} onChange={edit}/>}
@@ -99,11 +102,6 @@ export function StyleEditor(p:Props){
    </>}
   </details>
 
-  <details className="inspector-section template-box"><summary><Save size={16}/>{" "+t("Шаблоны стиля")}</summary>
-   <button className="secondary wide" disabled={symbolPassActive} onClick={()=>replaceDraft(mergeBasicStyle(draft,topoStyle(p.layer)))}>{t("Топографический (по мотивам)")}</button>
-   <label className="field">{t("Сохранённые шаблоны")}<select aria-label={t("Сохранённые шаблоны")} value={template} onChange={e=>{setTemplate(e.target.value);if(e.target.value!==''&&p.templates[Number(e.target.value)])replaceDraft(structuredClone(p.templates[Number(e.target.value)].style));}}><option value="">{t("Выбрать")}</option>{p.templates.map((t,i)=><option key={i} value={i}>{t.name}</option>)}</select></label>
-   <div className="field-action"><input aria-label={t("Имя шаблона")} placeholder={t("Имя стиля")} maxLength={80} value={name} onChange={e=>setName(e.target.value)}/><button className="secondary" onClick={saveTemplate} disabled={!name.trim()||invalidLabelFields||invalidExpression}>{t("Сохранить")}</button></div>
-  </details>
   <div className="editor-actions"><button className="secondary" onClick={()=>{if(p.sharedEditing){dispatchDraft({kind:'reset',style:p.layer.override??source});setMessage('');}else{commitOverride(null,'Восстановлен стиль сервера');dispatchDraft({kind:'reset',style:source});}}}><RotateCcw size={15}/>{" "+t(p.sharedEditing?"Сбросить черновик":"Сбросить")}</button><button className="primary" onClick={apply} disabled={!dirty||invalidLabelFields||invalidExpression||(!p.expressionSupport&&expressionActive)}><Check size={16}/>{" "+t(p.sharedEditing?"Применить общий стиль":"Применить")}</button></div>
   {message&&<div className="notice" role="status">{t(message)}</div>}
  </div>

@@ -498,6 +498,44 @@ try{
  assert.deepEqual(projectNode(sharedDraft.nodes,'Точки региона').style.point,[1,0,0,1]);
  assert.equal(projectNode(sharedDraft.nodes,'Места · тест').style_ref,styleId);
  console.log('WORKSPACE LINKED STYLES PASS: native two-layer linked update, project palette no implicit recolor, actual PNG changes, English/reload, explicit disconnect preserving copy.');
+ // Template gallery: real PostGIS layer retains source/filter while MapLibre
+ // style JSON is imported as a browser-local copy, not a new tile layer/source.
+ await click('[data-node-id="'+leaf.id+'"] .layer-name');
+ await until('!!document.querySelector(".style-editor")','independent style editor ready');
+ await clickText('.style-editor button','Галерея шаблонов');
+ await until('!!document.querySelector("dialog.style-template-modal[open]")','template gallery open');
+ await screenshot('workspace-style-template-gallery');
+ const beforeTemplate=await readProject(), templateLeaf=projectNode(beforeTemplate.nodes,'Точки региона');
+ const mlPath=join(profile,'template-maplibre.json');
+ await writeFile(mlPath,JSON.stringify({version:8,sources:{tiles:{type:"vector",url:"https://example.invalid/tiles"}},layers:[{id:"imported-green",type:"circle",source:"tiles","source-layer":"does-not-exist",paint:{"circle-color":"#00ff00","circle-radius":9}},{id:"ignored",type:"raster",source:"tiles"}]}));
+ await send('DOM.enable');const td=await send('DOM.getDocument');const ti=await send('DOM.querySelector',{nodeId:td.root.nodeId,selector:'dialog.style-template-modal input[type=file]'});
+ assert.ok(ti.nodeId);await send('DOM.setFileInputFiles',{nodeId:ti.nodeId,files:[mlPath]});
+ await until('document.querySelector(".style-template-status")?.textContent.includes("импортировано 1") && Array.from(document.querySelectorAll(".style-template-card")).some(e=>e.textContent.includes("ML · imported-green"))','MapLibre templates converted with unsupported layer count');
+ await screenshot('workspace-style-template-maplibre');
+ assert.deepEqual((await readProject()).sources,beforeTemplate.sources,'template import does not add any source');
+ assert.deepEqual((await readProject()).nodes,beforeTemplate.nodes,'template import does not add/change layers');
+ await clickText('.style-template-card button.primary','В черновик');
+ await until('!document.querySelector("dialog.style-template-modal[open]") && document.querySelector(".style-editor .tag.pending")','copy creates undoable draft only');
+ await clickText('.editor-actions button','Применить');
+ await until(`document.querySelector('button[aria-label="Сохранить настройки проекта"]')?.disabled===false`,'converted style draft applied');
+ await click('button[aria-label="Сохранить настройки проекта"]');
+ await until('document.querySelector(".studio-project-title .pending")===null','converted style saved');
+ const afterTemplate=await readProject(),painted=projectNode(afterTemplate.nodes,'Точки региона');
+ assert.equal(painted.source_id,templateLeaf.source_id);assert.deepEqual(painted.filter,templateLeaf.filter);
+ assert.deepEqual(painted.style.point,[0,1,0,1]);assert.equal(painted.style.radius,9);
+ assert.deepEqual(afterTemplate.sources,beforeTemplate.sources);
+ assert.deepEqual(await expressionPixel(),[0,255,0,255],'native PostGIS point rendered imported color');
+ await navigate('/studio?project='+project+'&lang=en');await viewport(390,844);
+ await until('!!document.querySelector(".layer-name")','template project reload');
+ if(!await evaluate('!!document.querySelector(".workspace-map .right-dock.drawer-open")'))await click('button[aria-label="Inspector"]');
+ await click('[data-node-id="'+leaf.id+'"] .layer-name');
+ await until('!!document.querySelector(".style-editor")','template layer selected after reload');
+ await clickText('.style-editor button','Style templates');
+ await clickText('.style-template-tabs button','My templates');
+ await until('Array.from(document.querySelectorAll(".style-template-card")).some(e=>e.textContent.includes("ML · imported-green"))','browser template persists after reload');
+ assert.ok(await evaluate(noOverflow+' && document.querySelector(".style-template-modal").scrollWidth<=document.querySelector(".style-template-modal").clientWidth+1'));
+ await screenshot('workspace-style-template-mobile');await click('dialog.style-template-modal button[aria-label="Close"]');
+ console.log('WORKSPACE STYLE TEMPLATES PASS: actual MapLibre JSON import, no source or layer changes, native PostGIS color, copy/save, persistence, EN/mobile.');
  // Actual project DEM upload, GDAL-derived raster/contour assets, one persistent activation.
  const demFile=process.argv[4];
  if(demFile){

@@ -218,8 +218,40 @@ export function mergeBasicStyle(old:Style,next:Style):Style {
  if(hasSymbolPasses(old))return structuredClone(old);
  return {...old,...next,feature_filter:old.feature_filter,expressions:old.expressions,symbol_passes:old.symbol_passes,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,spatial_mask:old.spatial_mask,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
 }
-export function readTemplates(scope=''):Template[]{try{const raw=JSON.parse(localStorage.getItem(STYLE_KEY+(scope?':'+scope:''))||'[]');if(!Array.isArray(raw))return [];return raw.slice(0,100).flatMap(t=>{const style=normalizeStyle(t?.style);return style&&typeof t.name==='string'&&t.name.trim()?[{name:t.name.slice(0,80),style}]:[]});}catch{return [];}}
-export function saveTemplates(t:Template[],scope=""){try{localStorage.setItem(STYLE_KEY+(scope?":"+scope:""),JSON.stringify(t.slice(0,100)));return true;}catch{return false;}}
+// V2 stores portable templates once per browser origin and asset-dependent
+// templates per project. One JSON write is atomic with respect to storage quota.
+const TEMPLATE_STORE_KEY=STYLE_KEY+'.library.v2';
+const portableTemplate=(t:Template)=>!t.style.spatial_mask&&!t.style.pattern&&!t.style.point_asset;
+type TemplateStore={global:Template[];scoped:Record<string,Template[]>};
+function parseTemplates(raw:unknown):Template[]{
+ if(!Array.isArray(raw))return [];
+ return raw.slice(0,100).flatMap(t=>{const style=normalizeStyle(t?.style);return style&&typeof t.name==='string'&&t.name.trim()?[{name:t.name.slice(0,80),style,...(['point','line','polygon','any'].includes(t.geometry)?{geometry:t.geometry}:{})}]:[]});
+}
+function storeTemplates():TemplateStore{
+ const v=JSON.parse(localStorage.getItem(TEMPLATE_STORE_KEY)||'null');
+ const scoped:Record<string,Template[]>=Object.create(null);
+ if(v&&typeof v==='object'&&v.scoped&&typeof v.scoped==='object'&&!Array.isArray(v.scoped))for(const [k,val] of Object.entries(v.scoped))if(typeof k==='string'&&k.length<=100)scoped[k]=parseTemplates(val).filter(t=>!portableTemplate(t));
+ return {global:parseTemplates(v?.global).filter(portableTemplate),scoped};
+}
+function scopedTemplates(store:TemplateStore,scope:string){
+ if(Object.hasOwn(store.scoped,scope))return store.scoped[scope];
+ return parseTemplates(JSON.parse(localStorage.getItem(STYLE_KEY+(scope?':'+scope:''))||'[]'));
+}
+export function readTemplates(scope=''):Template[]{try{
+ const store=storeTemplates(),names=new Set<string>(),result:Template[]=[];
+ for(const item of [...store.global,...scopedTemplates(store,scope)]){
+  let name=item.name,i=2;
+  while(names.has(name)){const end=' ('+i+++')';name=item.name.slice(0,80-end.length)+end;}names.add(name);result.push({...item,name});
+ }
+ return result;
+ }catch{return [];}}
+export function saveTemplates(t:Template[],scope=""){try{
+ if(t.length>200||new Set(t.map(v=>v.name)).size!==t.length)return false;
+ const store=storeTemplates(),global=t.filter(portableTemplate),scoped=t.filter(v=>!portableTemplate(v));
+ if(global.length>100||scoped.length>100)return false;
+ store.global=global;store.scoped[scope]=scoped;
+ localStorage.setItem(TEMPLATE_STORE_KEY,JSON.stringify(store));return true;
+ }catch{return false;}}
 export function tileUrl(l:Layer,renderer:Renderer,absolute=false,prefix=""){const q=new URLSearchParams();if(renderer!=='auto')q.set('renderer',renderer);if(l.override)q.set('style',JSON.stringify(l.override));return (absolute?location.origin:'')+prefix+'/tiles/'+encodeURIComponent(l.id)+'/{z}/{x}/{y}.png'+(q.size?'?'+q:'');}
 export function validBounds(b:unknown):b is Bounds{return Array.isArray(b)&&b.length===4&&b.every(v=>Number.isFinite(v)&&v>=-HALF&&v<=HALF)&&b[0]<b[2]&&b[1]<b[3];}
 export function clampBounds(b:number[]):Bounds|null{const v=b.map(n=>clamp(n,-HALF,HALF));return validBounds(v)?v:null;}
