@@ -1,0 +1,74 @@
+name: PostGIS processed scene paired Tula profile
+on:
+  push:
+    branches:
+      - 'validation/postgis-scene-cache-*'
+      - 'validation/urgent-performance-combined-*'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool
+      - name: Native exact source cache preview benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/tula-scene-cache"
+          mkdir -p "$dir/source" "$dir/evidence"
+          src=https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf
+          curl --fail --retry 2 --max-time 180 --max-filesize 67108864 "$src" -o "$dir/source/tula.osm.pbf"
+          curl --fail --retry 2 --max-time 60 "$src.md5" -o "$dir/source/tula.md5"
+          echo "$(grep -Eo '^[a-fA-F0-9]{32}' "$dir/source/tula.md5")  $dir/source/tula.osm.pbf" | md5sum -c
+          osmium extract --bbox 37.59,54.17,37.65,54.22 --strategy complete_ways -o "$dir/source/region.osm.pbf" "$dir/source/tula.osm.pbf"
+          sha256sum "$dir/source/tula.osm.pbf" "$dir/source/region.osm.pbf" > "$dir/evidence/fixture-sha256.txt"
+          cd examples
+          export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
+          export COMPOSE_PROJECT_NAME="scene-cache-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export OSM_PBF="$dir/source/region.osm.pbf" OSM_SHA256="$(sha256sum "$dir/source/region.osm.pbf" | cut -d' ' -f1)"
+          export DEM_MODE=off IMPORT_MODE=replace OSM_CACHE_MB=128 OSM_THREADS=2
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          echo "::add-mask::$MAP_READER_PASSWORD"
+          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18086 MAP_EXAMPLE_SEED_PRESETS=0
+          export MAP_POSTGIS_QUERY_CACHE_MODE=read-write MAP_POSTGIS_QUERY_CACHE_TTL_SECS=30 MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB=32 MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB=128 MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB=16 MAP_POSTGIS_PARENT_ZOOM=off MAP_DISK_TILE_CACHE_MODE=off MAP_RASTER_SOURCE_CACHE_DIR=
+          export MAP_POSTGIS_AUTO_BATCH=1 MAP_LOG_LEVEL=debug MAP_LOG_FORMAT=json
+          override="$dir/statistics.yml"
+          cat > "$override" <<'SQL'
+          services:
+            db:
+              command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
+          SQL
+          importer() { docker compose -f compose.import.yml -f "$override" "$@"; }
+          server() { docker compose -f compose.yml -f "$override" "$@"; }
+          trap 'server logs --tail=80 db renderer || true; importer logs --tail=80 importer || true; server down -v || true; importer down -v || true' EXIT
+          importer build importer
+          server build renderer
+          importer up -d --wait db
+          importer exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'
+          importer run --rm -T importer
+          db_id="$(server ps -q db)"
+          phase=0
+          for mode in off on on off; do
+            phase=$((phase+1))
+            export MAP_POSTGIS_SCENE_CACHE_MIB=$([[ "$mode" == on ]] && echo 24 || echo 0)
+            server up -d --no-deps --force-recreate renderer
+            for i in {1..120}; do curl -fsS localhost:18086/healthz >/dev/null 2>&1 && break; sleep 2; done
+            curl -fsS localhost:18086/healthz >/dev/null
+            if [[ "$phase" == 1 ]]; then
+              curl -fsS -X POST -H 'Content-Type: application/json' --data '{"title":"Native scene cache fixture","preset":"soviet-civil"}' http://localhost:18086/api/projects/ci-soviet-civil > "$dir/project-created.json"
+              python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["applied"]' "$dir/project-created.json"
+            fi
+            test "$(server ps -q db)" = "$db_id"
+            /usr/bin/python3 ../tests/postgis_scene_cache_profile.py http://localhost:18086 "$mode" "$dir/evidence" --phase "$phase" --db "$db_id" --renderer "$(server ps -q renderer)"
+          done
+          /usr/bin/python3 ../tests/postgis_scene_cache_profile.py http://localhost:18086 compare "$dir/evidence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: real-tula-processed-scene-profile
+          path: ${{ runner.temp }}/tula-scene-cache/evidence/

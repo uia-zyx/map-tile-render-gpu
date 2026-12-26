@@ -10,7 +10,9 @@ def xy(z):return int((lon+180)/360*(1<<z)),int((1-math.asinh(math.tan(math.radia
 def stats(table,operation=None):
     sql=f"SELECT COALESCE(sum(calls),0)::bigint FROM pg_stat_statements WHERE query LIKE '%WITH search AS MATERIALIZED%' AND query LIKE '%{table}%' AND query NOT LIKE '%pg_stat_statements%'"
     if operation=='parent':sql+=" AND query LIKE '%ST_XMin(Box3D%'"
-    elif operation=='group':sql+=" AND query LIKE '%_query_members%'"
+    # pg_stat_statements normalizes the literal '_query_members' key to
+    # a parameter. Count the speculative CTE structure, not literal values.
+    elif operation=='group':sql+=" AND query LIKE '%native_rows AS MATERIALIZED%' AND query NOT LIKE '%ST_XMin(Box3D%'"
     return int(subprocess.check_output(['docker','exec',db,'psql','-XAt','-U','postgres','-d','map_test','-c',sql],text=True).strip())
 
 def req(base,path,body=None,method=None):
@@ -80,9 +82,12 @@ with tempfile.TemporaryDirectory() as work:
         # exact two leaf queries preserve every matching geometry and pixels.
         first=health(base,group);before=stats('byte_dense_lines','group');p,rid,partial,elapsed=render(base,group,18,['a','b']);assert p==line_oracle and not partial
         after=health(base,group);assert after['batch_queries_started']-first['batch_queries_started']==1 and after['batch_fallbacks']-first['batch_fallbacks']==1,after
+        await_pred(lambda:stats('byte_dense_lines','group')==before+1,2)
         assert stats('byte_dense_lines','group')-before==1
+        assert sum(e.get('request_id')==rid and e.get('stage')=='postgis_query' and e.get('outcome')=='ok' for e in events(root))==3
         e=await_pred(lambda:next((e for e in events(root) if e.get('request_id')==rid and e.get('message')=='postgis_budget'),None));assert e['operation']=='group_batch' and e['bytes_measured'] and e['selected_features']==2897 and e['selected_bytes']>6291456,e
         before=stats('byte_dense_lines','group');p,rid,partial,repeat=render(base,group,18,['a','b']);assert p==line_oracle and not partial and stats('byte_dense_lines','group')==before
+        assert sum(e.get('request_id')==rid and e.get('stage')=='postgis_query' and e.get('outcome')=='ok' for e in events(root))==2
         assert health(base,group)['batch_budget_cooldown_skips']>=1
         print('DENSE NATIVE: ordinary 20001 -> visible exact polygon oracle, union rejected by bytes then no second union; ms',round(ms,2),round(elapsed,2),round(repeat,2),'union bytes',e['selected_bytes'],flush=True)
     with server(root,tight=1,parent='1,4,8,12,16') as base:

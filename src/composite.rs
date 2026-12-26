@@ -137,20 +137,21 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
     let source_started=Instant::now();
     let j = if let Some(settings)=&l.cfg.vector_mbtiles{
         let path=l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?;
-        super::vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?
-    }else{source_cache::fetch_group_diagnostic_with_tile(s,idx,bbox,style.feature_zoom.as_ref().map(|r| (r, tile.z)),None,fresh,memo,Some(tile),group,Some(style)).await?};
+        super::scene_cache::FetchedVector::plain(super::vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?)
+    }else{source_cache::fetch_vector_diagnostic_with_tile(s,idx,bbox,style.feature_zoom.as_ref().map(|r| (r, tile.z)),None,fresh,memo,Some(tile),group,Some(style)).await?};
     observability::layer_stage("vector_source",&l.cfg.id,idx,source_started.elapsed(),"ok");
     let decode=Instant::now();
-    let overlay=l.overlay.clone();
-    let result=tokio::task::spawn_blocking(move || -> Result<Arc<Scene>> {
+    let overlay=l.overlay.clone();let cache=s.source_cache.clone();
+    let result=tokio::task::spawn_blocking(move || -> Result<(Arc<Scene>,&'static str)> {
         let _permit = source_permit;
         let _meta_guard = meta_guard;
-        Ok(Arc::new(super::merge_drawing_scene(Scene::new(j)?,overlay.as_ref())?))
+        if overlay.is_some(){Ok((Arc::new(super::merge_drawing_scene(Scene::new(j.into_json()?)?,overlay.as_ref())?),"bypass"))}
+        else{cache.scenes.prepare(j,!fresh)}
     })
     .await
     .map_err(|e| fail(e.into()))?;
-    observability::layer_stage("scene_decode",&l.cfg.id,idx,decode.elapsed(),if result.is_ok(){"ok"}else{"error"});
-    result.map_err(|e|{let kind=e.downcast_ref::<SourceFailure>().map(|f|f.0);let strict=fail(e);match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}})
+    observability::layer_stage("scene_decode",&l.cfg.id,idx,decode.elapsed(),result.as_ref().map(|(_,status)|*status).unwrap_or("error"));
+    result.map(|(scene,_)|scene).map_err(|e|{let kind=e.downcast_ref::<SourceFailure>().map(|f|f.0);let strict=fail(e);match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}})
 }
 #[derive(Clone,Copy,Default)]
 struct RecoveryMode{enabled:bool,fresh:bool,fresh_raster:bool,track_source_age:bool}

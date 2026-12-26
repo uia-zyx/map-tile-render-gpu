@@ -7,6 +7,7 @@ mod cpu_raster;
 pub mod gpu;
 pub mod hillshade;
 pub mod sources;
+mod postgis_wkb;
 pub mod source_failure;
 mod pg_pool;
 pub mod tile;

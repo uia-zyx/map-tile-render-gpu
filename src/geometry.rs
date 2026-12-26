@@ -1162,6 +1162,22 @@ impl Scene {
         for (tree,shift) in [(&self.tree,0),(&overlay.tree,offset)] {for i in tree.iter(){total=total.saturating_add(vertices(i));if total>MAX_VERTICES{return Err(anyhow::Error::new(crate::source_failure::SourceFailure(crate::source_failure::SourceFailureKind::FeatureBudget)).context("source has too many vertices"));}let mut item=i.clone();item.order=item.order.saturating_add(shift);items.push(item);}}
         Ok(Self{tree:RTree::bulk_load(items),metadata:SceneMetadata{geometry_type:if a.geometry_type=="Unknown"{b.geometry_type}else{a.geometry_type},feature_count:a.feature_count+b.feature_count,point_parts:a.point_parts+b.point_parts,line_parts:a.line_parts+b.line_parts,polygon_parts:a.polygon_parts+b.polygon_parts}})
     }
+    /// Conservative retained heap charge for a processed scene. Includes all
+    /// ring/triangle capacities, recursively allocated attributes and generous
+    /// per-item R-tree/allocator overhead (shared multipart properties charged
+    /// once per part, deliberately overcounted). Active renders own their Arc
+    /// outside cache retention accounting, just like the PNG/source caches.
+    pub fn cache_allocation_upper_bound(&self)->usize {
+        fn cost(v:&serde_json::Value)->usize{match v{
+            serde_json::Value::String(s)=>s.capacity(),
+            serde_json::Value::Array(a)=>a.iter().fold(a.capacity().saturating_mul(64),|n,v|n.saturating_add(cost(v))),
+            serde_json::Value::Object(o)=>o.iter().fold(256usize,|n,(k,v)|n.saturating_add(256).saturating_add(k.capacity()).saturating_add(cost(v))),_=>0}}
+        self.tree.iter().fold(4096usize,|n,i|{
+            let shape=match &i.shape{Shape::Point(_)=>0,Shape::Line(l)=>l.capacity().saturating_mul(16),Shape::Polygon{rings,tri}=>rings.iter().fold(rings.capacity().saturating_mul(24).saturating_add(tri.capacity().saturating_mul(16)),|n,r|n.saturating_add(r.capacity().saturating_mul(16)))};
+            let attributes=i.properties.iter().fold(256usize,|n,(k,v)|n.saturating_add(256).saturating_add(k.capacity()).saturating_add(cost(v)));
+            n.saturating_add(1024).saturating_add(shape).saturating_add(attributes)
+        })
+    }
     pub fn metadata(&self) -> SceneMetadata {
         self.metadata
     }
