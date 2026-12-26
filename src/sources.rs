@@ -874,6 +874,7 @@ async fn raster_impl(
     bounds: [f64; 4],
     size: u32,
     hillshade: Option<&crate::hillshade::HillshadeSettings>,
+    fresh:bool,
 ) -> Result<Vec<u8>> {
     // Validate before creating temporary files or calling GDAL.
     let shade_flags = hillshade.map(|settings| settings.flags()).transpose()?;
@@ -896,6 +897,25 @@ async fn raster_impl(
     } else {
         (bounds, size)
     };
+    let cache=crate::raster_cache::cache();
+    let revision=cache.and_then(|_|crate::raster_cache::revision(&path));
+    let smooth=hillshade.is_some_and(|s|s.blend==crate::hillshade::HillshadeBlend::Overlay);
+    let keys=cache.zip(revision.as_ref()).map(|(c,rev)|{
+        let raw=c.key(rev,&serde_json::to_vec(&("EPSG:3857",warp_bounds.map(f64::to_bits),warp_size,dem,smooth)).unwrap());
+        let final_key=c.key(&raw,&serde_json::to_vec(&("PNG",size,hillshade)).unwrap());
+        (c,raw,final_key)
+    });
+    let lock=keys.as_ref().map(|(c,raw,_)|c.lock(raw));
+    let _guard=match &lock{Some(lock)=>Some(lock.lock().await),None=>None};
+    // Recheck identity after the wait; never cache a window under a stale revision.
+    ensure!(revision.is_none()||crate::raster_cache::revision(&path)==revision,"raster source changed during cached read");
+    if let Some((c,raw,output))=&keys{
+        if fresh{c.forget(raw);c.forget(output);}
+        else if let Some(png)=c.get(output){ensure!(crate::raster_cache::revision(&path)==revision,"raster source changed during cached read");return Ok((*png).clone());}
+    }
+    let raw_hit=if fresh{None}else{keys.as_ref().and_then(|(c,raw,_)|c.get(raw))};
+    if let Some(bytes)=&raw_hit{tokio::fs::write(&warped,bytes.as_slice()).await?;}else{
+    if let Some(c)=cache{c.warp();}
     raster_gdal(
         "gdalwarp",
         raster_args(
@@ -909,6 +929,8 @@ async fn raster_impl(
         temp.path(),
     )
     .await?;
+    }
+    if let Some(c)=cache{c.derive();}
     let source = if let Some(shade_flags) = shade_flags {
         let shade = temp.path().join("shade.tif");
         let mut args = vec![
@@ -922,7 +944,7 @@ async fn raster_impl(
         raster_gdal("gdaldem", args, temp.path()).await?;
         shade
     } else {
-        warped
+        warped.clone()
     };
     let png = temp.path().join("tile.png");
     let mut translate = vec![arg("-of"), arg("PNG")];
@@ -954,16 +976,28 @@ async fn raster_impl(
                 overlay.len() <= MAX_TILE_BYTES as usize,
                 "overlay tile exceeds byte budget"
             );
+            if let Some((c,raw,output))=&keys {
+                ensure!(crate::raster_cache::revision(&path)==revision,"raster source changed during cached render");
+                if raw_hit.is_none(){if let Ok(bytes)=read_limited(&warped,MAX_TILE_BYTES){c.put(raw,&bytes);}}
+                c.put(output,&overlay);
+            }
             return Ok(overlay);
         }
     }
+    if let Some((c,raw,output))=&keys {
+        ensure!(crate::raster_cache::revision(&path)==revision,"raster source changed during cached render");
+        if raw_hit.is_none(){if let Ok(bytes)=read_limited(&warped,MAX_TILE_BYTES){c.put(raw,&bytes);}}
+        c.put(output,&data);
+    }
     Ok(data)
 }
+pub async fn raster_tile_fresh(path:&Path,bounds:[f64;4],size:u32,fresh:bool)->Result<Vec<u8>>{raster_impl(path,bounds,size,None,fresh).await}
+pub async fn hillshade_tile_fresh(path:&Path,bounds:[f64;4],size:u32,settings:&crate::hillshade::HillshadeSettings,fresh:bool)->Result<Vec<u8>>{raster_impl(path,bounds,size,Some(settings),fresh).await}
 
 /// Reproject/resample a local raster to the exact Web Mercator tile and encode PNG.
 /// Source must have usable georeferencing; no synthetic image is produced on failure.
 pub async fn raster_tile(path: &Path, bounds: [f64; 4], size: u32) -> Result<Vec<u8>> {
-    raster_impl(path, bounds, size, None).await
+    raster_impl(path, bounds, size, None,false).await
 }
 
 /// Generate the legacy multidirectional hillshade.
@@ -980,7 +1014,7 @@ pub async fn hillshade_tile_with_settings(
     size: u32,
     settings: &crate::hillshade::HillshadeSettings,
 ) -> Result<Vec<u8>> {
-    raster_impl(path, bounds, size, Some(settings)).await
+    raster_impl(path, bounds, size, Some(settings),false).await
 }
 
 #[cfg(test)]

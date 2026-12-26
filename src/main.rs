@@ -491,7 +491,8 @@ impl App {
         }
         let key = tile_cache::Key::Layer(id, tile, gpu);
         let cache_started=std::time::Instant::now();
-        if style.is_none() {
+        let source_cached=matches!(l.cfg.kind,Kind::Raster|Kind::Hillshade)&&map_tile_render_gpu::raster_cache::configured();
+        if style.is_none() && !source_cached {
             let mut cache=self.cache.lock().unwrap();
             // Explicit refresh must discard stale per-raster bytes, not just
             // bypass the final composite. Failed reads never write.
@@ -549,14 +550,14 @@ impl App {
             match l.cfg.kind {
                 Kind::Raster => {
                     let started=std::time::Instant::now();
-                    let result=sources::raster_tile(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE).await;
+                    let result=sources::raster_tile_fresh(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,fresh).await;
                     observability::layer_stage("raster_source",&l.cfg.id,id,started.elapsed(),if result.is_ok(){"ok"}else{"error"});
                     if let Err(ref error)=result{observability::source_failed(&l.cfg.id,id,observability::source_error(error));}
                     Arc::new(result.map_err(|e|diagnostics::SourceRenderFailure::from_source(e,id))?)
                 },
                 Kind::Hillshade => {
                     let started=std::time::Instant::now();
-                    let result=sources::hillshade_tile_with_settings(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,&l.cfg.hillshade.clone().unwrap_or_default()).await;
+                    let result=sources::hillshade_tile_fresh(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,&l.cfg.hillshade.clone().unwrap_or_default(),fresh).await;
                     observability::layer_stage("hillshade_source",&l.cfg.id,id,started.elapsed(),if result.is_ok(){"ok"}else{"error"});
                     if let Err(ref error)=result{observability::source_failed(&l.cfg.id,id,observability::source_error(error));}
                     Arc::new(result.map_err(|e|diagnostics::SourceRenderFailure::from_source(e,id))?)
@@ -687,7 +688,7 @@ impl App {
             }
         };
         let data = result;
-        if style.is_none() {
+        if style.is_none() && !source_cached {
             self.cache.lock().unwrap().put(key, data.clone());
         }
         Ok(data)
@@ -734,7 +735,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":{"linked_styles":true,"project_palettes":true,"style_expressions":true,"symbol_passes":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":{"linked_styles":true,"project_palettes":true,"style_expressions":true,"symbol_passes":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn label_font_catalog() -> Json<Vec<labels::FontCatalogEntry>> {

@@ -254,3 +254,22 @@ store/
 В режиме единой карты студия явно включает `recover_sources: true` в POST `/api/projects/<project>/composite/{z}/{x}/{y}.png` (корневой путь без префикса проекта). При недоступном подключении PostGIS, отсутствующей настроенной таблице/колонке геометрии, несовместимом сохранённом фильтре или превышении лимита источника сервер рисует остальные слои одним PNG в исходном порядке. Если необходимая маска не получена, зависимый слой не рисуется вообще, в том числе при инверсии. Некорректный запрос, запрещённый доступ, неизвестная ошибка, неподдерживаемая проекция или неопознанная ошибка GDAL остаются строгой ошибкой, а не скрытой потерей данных. Отсутствующий или пустой настроенный локальный растр и явное превышение времени GDAL получают отдельные безопасные коды; в интерактивном просмотре остальные слои сохраняются. Ошибки прав доступа, неподдерживаемые пути и форматы, неизвестные ошибки декодирования и ограничения временного хранилища не маскируются. Сервер может стартовать с отсутствующим либо пустым предварительно настроенным растровым файлом; загрузка новых файлов проекта по-прежнему строго валидируется. Повторный запрос с `fresh: true` также удаляет старый PNG отдельного растрового слоя. PostGIS повторяет только известный сбой соединения один раз с паузой 100 мс в прежнем 15-секундном лимите; запросы не перезапускаются, драйвер соединения остановится при отмене запроса.
 
 Частичный ответ помечен `X-Map-Partial: true`, `X-Map-Diagnostic: <id>` и `Cache-Control: no-store`; он не попадает в кэш полного тайла. `GET /api/projects/<project>/diagnostics/<id>` возвращает безопасные коды ошибок и идентификаторы слоёв/источников только активного проекта (до 32 отчётов, 60 секунд). В UI видны предупреждение, ошибки рядом со слоями, зависимая маска и кнопка «Повторить запрос»; `fresh: true` в повторном POST обходит точный кэш PNG и запросов PostGIS. Если все активные слои отказали, выдаётся прозрачный PNG с явным признаком полной неудачи, а не успешная пустая карта. Обычный GET, WMS, XYZ ZIP и метатайлы остаются строгими; экспорт не получает частичные PNG от студии. Публичный пример отключает восстановление.
+
+### Independent local raster window cache (opt-in)
+
+`MAP_RASTER_SOURCE_CACHE_DIR` must be a dedicated private directory (0700).
+Set `MAP_RASTER_SOURCE_CACHE_EPOCH` to an operator-controlled data/engine revision,
+`MAP_RASTER_SOURCE_CACHE_TTL_SECS` (1–86400, default 300), and
+`MAP_RASTER_SOURCE_CACHE_MAX_MIB` (32–16384, default 512).
+The cache retains exact GDAL-warped standalone GeoTIFF/COG windows and
+derived PNGs separately. Illumination changes reuse the eligible elevation
+window unless warp options differ; layer order/opacity never enter the raw key.
+A changed local inode/size/mtime/ctime invalidates the source revision.
+Sidecar-bearing rasters, other formats and non-Unix hosts bypass source caching.
+Explicit fresh rendering refreshes the selected source window and output.
+Bump the epoch on GDAL/PROJ upgrades or external data dependency changes.
+The selected source cache replaces complete composite/layer PNG cache lookups
+for raster-containing renders so old unversioned PNGs cannot hide source edits.
+`/healthz` exposes aggregate counts without source paths. Public viewer is
+excluded. Derived contour/elevation-vector indexing and analysis-tool windows
+remain separate work; this cache does not invent elevation from RGB imagery.
