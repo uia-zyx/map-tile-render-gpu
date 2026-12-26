@@ -8,6 +8,8 @@ use map_tile_render_gpu::{
     project::{ProjectDraft, ProjectNode, ProjectView},
 };
 use serde_json::{json, Value};
+#[path = "builtin_urban_style.rs"]
+mod urban_style;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -16,13 +18,19 @@ pub enum Preset {
     OsmOverview,
     UsgsCivil,
     EuropeanTopo,
+    CityLight,
+    CityNight,
 }
 impl Preset {
-    pub const ALL: [Self; 4] = [
+    pub const LEGACY: [Self; 4] = [
         Self::RussianTopo,
         Self::OsmOverview,
         Self::UsgsCivil,
         Self::EuropeanTopo,
+    ];
+    pub const ALL: [Self; 6] = [
+        Self::RussianTopo,Self::OsmOverview,Self::UsgsCivil,Self::EuropeanTopo,
+        Self::CityLight,Self::CityNight,
     ];
     pub fn slug(self) -> &'static str {
         match self {
@@ -30,6 +38,8 @@ impl Preset {
             Self::OsmOverview => "osm-overview",
             Self::UsgsCivil => "usgs-civil",
             Self::EuropeanTopo => "european-topo",
+            Self::CityLight => "city-light",
+            Self::CityNight => "city-night",
         }
     }
     pub fn title(self) -> &'static str {
@@ -38,6 +48,8 @@ impl Preset {
             Self::OsmOverview => "Уличная карта OSM-inspired",
             Self::UsgsCivil => "Американская топография USGS-inspired",
             Self::EuropeanTopo => "Европейская топография",
+            Self::CityLight => "Светлая карта",
+            Self::CityNight => "Тёмная карта",
         }
     }
     fn draft(self) -> Result<ProjectDraft> {
@@ -48,6 +60,7 @@ impl Preset {
             Self::EuropeanTopo => {
                 include_str!("../examples/presets/european-topo.json")
             }
+            Self::CityLight | Self::CityNight => bail!("city presets require a matching regional catalogue"),
         })?)
     }
     fn poi(self) -> &'static str {
@@ -56,6 +69,7 @@ impl Preset {
             Self::OsmOverview => "civil-point-osm",
             Self::UsgsCivil => "civil-point-usgs",
             Self::EuropeanTopo => "civil-point-european",
+            Self::CityLight | Self::CityNight => "civil-point-osm",
         }
     }
 }
@@ -544,6 +558,7 @@ fn entry(id: &str) -> Result<&'static Entry> {
         .context("unknown bundled symbol")
 }
 pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
+    if urban_style::urban(preset){return urban_style::paint(preset,id,style);}
     use labels::{FontFamily, FontSlant, FontWeight};
     if let Some(label) = style.label.as_mut() {
         label.font_family = match preset {
@@ -559,6 +574,7 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
             Preset::OsmOverview => FontFamily::DejaVuSans,
             Preset::UsgsCivil => FontFamily::LiberationSans,
             Preset::EuropeanTopo => FontFamily::LiberationSerif,
+            Preset::CityLight | Preset::CityNight => unreachable!("city paint selected above"),
         };
         label.font_weight = if id == "places"
             || (preset == Preset::RussianTopo && matches!(label.font_family, FontFamily::LiberationSans))
@@ -623,6 +639,29 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
     style.validate()
 }
 fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<ProjectDraft> {
+    if urban_style::urban(preset) {
+        // A palette can only provide opaque neutral backgrounds where the
+        // existing operator catalogue supplies both native paper partitions.
+        for (alias,lo,hi) in [("paper-color",0u8,9u8),("paper-background",10u8,22u8)] {
+            let layer=&base.layers[*base.ids.get(alias).context("neutral map preset needs both paper layers")?].cfg;
+            anyhow::ensure!(!matches!(layer.kind,Kind::Raster|Kind::Hillshade) && layer.min_zoom<=lo && layer.max_zoom>=hi,
+                "neutral map preset requires the native regional paper zoom partitions");
+        }
+        let mut draft=super::live_projects::config_from_base(base,title);
+        for node in &mut draft.nodes {
+            let ProjectNode::Layer{id,style,visible,opacity,..}=node else {continue;};
+            *visible=urban_style::visibility(id,*visible);
+            let canonical=id.strip_prefix("overview-").unwrap_or(id);
+            if matches!(canonical,"paper-color"|"paper-background"|"landuse"|"rural-settlement"|"green"|"forest"|"water"|"major-roads"|"secondary-roads"|"minor-roads"|"places"|"buildings"){*opacity=1.;}
+            if matches!(canonical,"admin-boundaries"){*opacity=0.65;}
+            if !matches!(base.layers[*base.ids.get(id).context("unknown configured layer")?].cfg.kind,Kind::Raster|Kind::Hillshade) {
+                urban_style::paint(preset,id,style)?;
+            }
+        }
+        draft.validate()?;
+        return Ok(draft);
+    }
+
     fn collect(nodes: &[ProjectNode], out: &mut HashMap<String, ProjectNode>) {
         for node in nodes {
             match node {
@@ -1037,7 +1076,7 @@ mod tests {
         assert!(list(&b)?["symbols"].as_array().unwrap().is_empty());
         let restarted = PatternStore::at(&root.path().join("a"))?;
         assert_eq!(list(&a)?, list(&restarted)?);
-        for p in Preset::ALL {
+        for p in Preset::LEGACY {
             let mut s = Style::default();
             style(p, "poi", &mut s)?;
             assert!(s.civil_symbols && s.point_asset.is_none());

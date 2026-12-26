@@ -127,3 +127,34 @@ These are **original styles inspired by general cartographic conventions**,
 not exact, certified replicas of the named services or official topographic
 map sheets. No official marks or source artwork are redistributed. All
 actual geodata attribution from the operator configuration is preserved.
+
+## Neutral light and dark maps (direct regional catalogue)
+
+Two additional selectable presets, **Светлая карта / Light map** (`city-light`)
+and **Тёмная карта / Dark map** (`city-night`), are implemented as explicit
+appearance palettes in `src/builtin_urban_style.rs`. Create a new project from
+one of them via the same preset picker or the scoped project API. They require
+the matching configured regional catalogue (including its two vector paper
+background aliases), and are not installed into an arbitrary source catalogue.
+The original four seeded projects and every previously saved project are
+untouched; the new palettes are opt-in.
+
+* Light: warm off-white ground, sage green parks and woodland, muted blue
+  water, grey building footprints and a warm, graded road hierarchy.
+* Dark: deep slate ground, cooler forest/water, quiet mid-tone buildings
+  and subdued warm arterial roads with pale labels. No neon test colors.
+
+Both palettes retain the source aliases, tables, queries, source-derived
+feature zoom and generalization. The prior default's categorical fill and
+road color masks are appearance, so these two new presets intentionally use
+uniform building/land colors and independent road casings. Roads increase in
+width with zoom, settlement names are prominent, minor street names appear
+later and repeat less often. Terrain, miscellaneous linework and the densest
+point-detail layers are off by default, but are still present and may be
+enabled individually; no geographic data is removed.
+
+Native CI produces the exact old and new styles at identical geographic
+extents in real Tula data (z14/15/16), preserving the returned PNG bytes and
+a source/extent/hash manifest. The same test independently checks exact XYZ
+and WMS pixels on an aligned tile, visible major roads/buildings, identical
+configured bindings/ranges and that old saved projects remain unchanged.

@@ -1142,7 +1142,7 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
         snapshots: AsyncMutex::new(LruCache::new(NonZeroUsize::new(RESIDENT).unwrap())),
         cache_budget: CacheBudget::new(tile_cache::ALL_PROJECT_BYTES),
     };
-    for preset in builtin::Preset::ALL {
+    for preset in builtin::Preset::LEGACY {
         let key = format!("example-{}", preset.slug());
         if let Some(mut existing) = service.store.read_active(&key)? {
             // Refresh only the known example's immutable bundled catalog.
@@ -1572,7 +1572,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(seeded.active_projects().unwrap().len(), 4);
-        for preset in builtin::Preset::ALL {
+        for preset in builtin::Preset::LEGACY {
             let key = format!("example-{}", preset.slug());
             let mut active = seeded.read_active(&key).unwrap().unwrap();
             assert_eq!(active.title, preset.title());
@@ -1582,7 +1582,7 @@ mod tests {
         seed_example_presets(seeded.clone(), base.clone())
             .await
             .unwrap();
-        for preset in builtin::Preset::ALL {
+        for preset in builtin::Preset::LEGACY {
             let key = format!("example-{}", preset.slug());
             assert_eq!(
                 seeded.read_active(&key).unwrap().unwrap().title,
