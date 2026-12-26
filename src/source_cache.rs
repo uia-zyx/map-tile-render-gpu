@@ -156,6 +156,7 @@ pub(super) async fn fetch_diagnostic(
     mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,
 )->Result<geojson::GeoJson,SourceRenderFailure>{
     let l = &app.layers[idx];
+    let source_started = std::time::Instant::now();
     let dsn = l
         .dsn
         .as_deref()
@@ -170,22 +171,26 @@ pub(super) async fn fetch_diagnostic(
         mask_filter: mask_filter.cloned(),
     };
     let connection=if memo.is_some(){app.layers.iter().position(|layer|layer.dsn.as_deref()==Some(dsn)).unwrap_or(idx)}else{idx};
-    if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh{cache.entries.lock().unwrap().remove(&key);}return Err(known_failure(kind,idx));}
+    if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh{cache.entries.lock().unwrap().remove(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
     if !fresh && !cache.ttl.is_zero() {
         if let Some(bytes) = cache.lookup(&key) {
             cache.hits.fetch_add(1, Ordering::Relaxed);
+            super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"cache_hit");
             return sources::parse_postgis_tile(&bytes).map_err(|e|SourceRenderFailure::Fatal(fail(e)));
         }
     }
     let lock = (!cache.ttl.is_zero()).then(|| cache.join(&key));
+    let lock_wait=super::observability::Stage::start("postgis_cache_wait");
     let _guard = match &lock {
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
-    if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh{cache.entries.lock().unwrap().remove(&key);}return Err(known_failure(kind,idx));}
+    lock_wait.finish("ok");
+    if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh{cache.entries.lock().unwrap().remove(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
     if !fresh && lock.is_some() {
         if let Some(bytes) = cache.lookup(&key) {
             cache.hits.fetch_add(1, Ordering::Relaxed);
+            super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"cache_hit");
             return sources::parse_postgis_tile(&bytes).map_err(|e|SourceRenderFailure::Fatal(fail(e)));
         }
     }
@@ -221,10 +226,13 @@ pub(super) async fn fetch_diagnostic(
         if fresh {cache.entries.lock().unwrap().remove(&key);}
         let kind=e.downcast_ref::<SourceFailure>().map(|failure|failure.0);
         if let (Some(memo),Some(kind))=(memo,kind){memo.put(key.clone(),connection,kind);}
-        let strict=fail(anyhow::anyhow!("PostGIS layer {}: {}", l.cfg.id, e));
+        super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"error");
+        super::observability::source_failed(&l.cfg.id,idx,super::observability::source_error(&e));
+        let strict=fail(e);
         match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}
     })?;
     cache.completed.fetch_add(1, Ordering::Relaxed);
+    super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),if fresh{"fresh"}else{"cache_miss"});
     if lock.is_some() {
         cache.entries.lock().unwrap().put(key, Arc::new(data.bytes));
     }

@@ -676,15 +676,18 @@ async fn postgis_geojson_impl(
         filter.validate()?;
     }
     let (schema, table, geom) = table_parts(table, geometry_column)?;
+    let connect_stage = crate::observability::Stage::start("postgis_connect");
     let (mut client, connection) = timeout(PG_TIMEOUT, tokio_postgres::connect(dsn, NoTls))
         .await
         .map_err(|_| SourceFailure(SourceFailureKind::ConnectionUnavailable))?
         .map_err(|e| driver_failure(e,DriverPhase::Connect,"PostGIS connection failed"))?;
+    connect_stage.finish("ok");
     // Never log a driver error, because it can contain connection details.
     let task = tokio::spawn(async move {
         let _ = connection.await;
     });
     let outcome = timeout(PG_TIMEOUT, async {
+        let metadata_stage = crate::observability::Stage::start("postgis_metadata");
         let tx = client.build_transaction().read_only(true).start().await
             .map_err(|e| driver_failure(e,DriverPhase::Metadata,"PostGIS read-only transaction failed"))?;
         tx.batch_execute("SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;")
@@ -740,14 +743,19 @@ async fn postgis_geojson_impl(
             at
         });
         let query=spatial_query_filtered_with_simplification(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter);
+        metadata_stage.finish("ok");
+        let query_stage=crate::observability::Stage::start("postgis_query");
         let row=tx.query_one(&query,&params)
             .await.map_err(|e| driver_failure(e,DriverPhase::Query,"PostGIS tile query failed or timed out"))?;
+        query_stage.finish("ok");
         let n: i64 = row.try_get(0).map_err(|_| anyhow!("PostGIS invalid tile count"))?;
         let total: i64 = row.try_get(1).map_err(|_| anyhow!("PostGIS invalid tile size"))?;
         if n>MAX_TILE_FEATURES || total>size_limit{return Err(anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)).context(format!("PostGIS tile exceeds feature/byte budget; zoom in (selected features: {n}, selected bytes: {total}; limits: {MAX_TILE_FEATURES}, {size_limit})")));}
         let collection: String = row.try_get(2).map_err(|_| anyhow!("PostGIS invalid GeoJSON response"))?;
         if collection.len()>MAX_TILE_BYTES{return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());}
+        let decode_stage=crate::observability::Stage::start("postgis_decode");
         let result = parse_postgis_tile(collection.as_bytes())?;
+        decode_stage.finish("ok");
         tx.commit().await.map_err(|e| driver_failure(e,DriverPhase::Query,"PostGIS transaction completion failed"))?;
         Ok::<PostgisTileData, anyhow::Error>(PostgisTileData { geojson: result, bytes: collection.into_bytes() })
     }).await;

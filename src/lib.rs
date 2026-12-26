@@ -28,3 +28,5 @@ mod project_upload;
 pub mod cuda;
 
 pub mod style_expr;
+
+pub mod observability;

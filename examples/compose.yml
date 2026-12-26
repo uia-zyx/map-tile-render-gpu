@@ -29,6 +29,8 @@ services:
       MAP_RENDERER: "${MAP_RENDERER:-auto}"
       MAP_CPU_THREADS: "${MAP_CPU_THREADS:-auto}"
       MAP_WMS_TILE_WORKERS: "${MAP_WMS_TILE_WORKERS:-auto}"
+      MAP_LOG_LEVEL: "${MAP_LOG_LEVEL:-info}"
+      MAP_LOG_FORMAT: "${MAP_LOG_FORMAT:-text}"
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
       MAP_GPU_VENDOR: "${MAP_GPU_VENDOR:-any}"
       MAP_REQUIRE_HARDWARE_GPU: "${MAP_REQUIRE_HARDWARE_GPU:-0}"
@@ -100,6 +102,11 @@ services:
     ports:
       - "127.0.0.1:${MAP_EXAMPLE_PORT:-8082}:8080"
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     security_opt: [no-new-privileges:true]
   renderer-cpu:
     <<: *renderer-common

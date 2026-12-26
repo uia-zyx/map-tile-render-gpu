@@ -288,10 +288,12 @@ fn download(app: Shared, req: ExportRequest) -> ApiResult<Response<Body>> {
     } else {
         "xyz"
     };
-    tokio::spawn(async move {
+    tokio::spawn(super::observability::inherited(async move {
         let _permit = permit;
+        let stage=super::observability::Stage::start("xyz_export");
         run_export(app, plan, tx).await;
-    });
+        stage.finish("finished");
+    }));
     let body = Body::from_stream(stream::unfold(rx, |mut rx| async move {
         rx.recv()
             .await

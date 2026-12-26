@@ -62,7 +62,7 @@ fn disabled() -> ApiError {
 }
 fn failed(e: anyhow::Error) -> ApiError {
     // Never return local paths, private environment values, SQL or file contents.
-    tracing::warn!(error=%e,"project storage operation failed");
+    tracing::warn!("project storage operation failed");
     ApiError(
         StatusCode::INTERNAL_SERVER_ERROR,
         "project storage operation failed",
@@ -757,7 +757,7 @@ impl ProjectStore {
         write_json(self.root()?,&p.join("active.json"),draft)?;
         #[cfg(unix)]
         if let Err(e)=File::open(&p).and_then(|f|f.sync_all()){
-            tracing::warn!(error=%e,"revision directory sync failed after active replacement");
+            tracing::warn!("revision directory sync failed after active replacement");
         }
         Ok(Some(revision))
     }
@@ -1222,7 +1222,7 @@ async fn dataset_body(
     })
 }
 fn dataset_error(e: anyhow::Error) -> ApiError {
-    tracing::debug!(error=%e,"dataset validation failed");
+    tracing::debug!("dataset validation failed");
     ApiError(StatusCode::BAD_REQUEST,
         "invalid dataset: check selected vector layer, geometry, CRS, image bands and supported size")
 }
@@ -1302,7 +1302,7 @@ async fn upload_dataset(
     let size = data.len();
     let result = blocking(s, move |s| {
         let created = s.persist_upload(&key, &path, &data).map_err(|e| {
-            tracing::debug!(error=%e,"dataset storage refused");
+            tracing::debug!("dataset storage refused");
             ApiError(
                 StatusCode::CONFLICT,
                 "project data limit or asset conflict; no file was overwritten",

@@ -591,7 +591,7 @@ pub async fn import(State(s): State<PatternStore>, headers: HeaderMap, data: Byt
     {
         Ok(Ok(meta)) => Json(meta).into_response(),
         Ok(Err(e)) => {
-            tracing::warn!(error=%e,"pattern import rejected");
+            tracing::warn!("pattern import rejected");
             error(
                 StatusCode::BAD_REQUEST,
                 "invalid, unsupported or oversized pattern",

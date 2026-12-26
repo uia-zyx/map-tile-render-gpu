@@ -533,8 +533,8 @@ impl Projects {
             }
             // Validate and build before any persistent mutation. Errors are
             // sanitized; filesystem/DB secrets must not reach HTTP clients.
-            let mut app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(|e|{
-                tracing::warn!(error=%e,"project activation invalid");
+            let mut app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(|_e|{
+                tracing::warn!("project activation invalid");
                 bad("invalid active project: check configured aliases, local GeoJSON/GeoTIFF, project symbol assets, filters and zoom limits")
             })?;
             if create && !app.patterns.enabled() {
@@ -940,8 +940,8 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
             {
                 match service.activate(&key, existing, false, None).await {
                     Ok(_) => tracing::info!(project=%key,"default Russian road colors upgraded"),
-                    Err(ApiError(_, message)) => {
-                        tracing::warn!(project=%key,%message,"kept existing project unchanged")
+                    Err(ApiError(_, _message)) => {
+                        tracing::warn!(project=observability::safe_id(&key),"kept existing project unchanged")
                     }
                 }
             }
