@@ -382,3 +382,7 @@ GeoTIFF слоёв внутри проекта. Исходные фильтры,
 Настройки проекта не изменяют исходную базу и не требуют импорта.
 
 English: dynamic local sources can be edited over z0–22 in the project; native fixed vector-tile coverage stays enforced, group zooms are inherited, and one visibility control switches between zoom and precise physical 1:N bounds. Legacy dual restrictions remain effective until explicit confirmation. Set MAP_PROJECT_EDITABLE_SOURCE_ZOOM=0 to retain operator source bounds.
+
+### Optional native Panorama sheet export
+
+For a licensed Linux SDK and a prepared civilian SITX/RSC/FRM sheet, see [Panorama SDK sheet export](../docs/PANORAMA_SDK_SHEET_EXPORT.md). This optional local tool is separate from the ordinary Studio hybrid PDF.

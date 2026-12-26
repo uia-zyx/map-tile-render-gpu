@@ -1,0 +1,26 @@
+name: Panorama optional bridge contract (no licensed SDK)
+on:
+  push:
+    paths:
+      - 'tools/panorama_sheet.py'
+      - 'tests/test_panorama_sheet.py'
+      - '.github/workflows/panorama-sheet-contract.yml'
+  pull_request:
+    paths:
+      - 'tools/panorama_sheet.py'
+      - 'tests/test_panorama_sheet.py'
+      - '.github/workflows/panorama-sheet-contract.yml'
+  workflow_dispatch:
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s tests -p test_panorama_sheet.py -v
+      - name: Explicit unconfigured runtime check
+        run: |
+          set -eu
+          if env -u PANORAMA_SDK_PYTHON_DIR -u PANORAMA_GIS_ACCESS_LIBRARY python3 tools/panorama_sheet.py --check; then
+            echo "Unconfigured runtime unexpectedly available"
+            exit 1
+          fi
