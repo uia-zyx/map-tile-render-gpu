@@ -16,6 +16,25 @@ const MAX_FEATURES: usize = 100_000;
 const MAX_RING: usize = 10_000;
 const MAX_CELLS: u64 = 16_777_216;
 const INFO_BYTES: usize = 512 * 1024;
+/// Fixed, trusted validation reasons used by the redacted upload log.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DatasetLimit {
+    Features,
+    ConvertedBytes,
+}
+impl DatasetLimit {
+    pub(crate) fn code(self) -> &'static str {
+        match self { Self::Features => "feature_budget", Self::ConvertedBytes => "converted_byte_budget" }
+    }
+    pub(crate) fn message(self) -> &'static str {
+        match self { Self::Features => "too many features", Self::ConvertedBytes => "GeoPackage command output exceeds limit" }
+    }
+}
+impl std::fmt::Display for DatasetLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.message()) }
+}
+impl std::error::Error for DatasetLimit {}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Format {
     Geojson,
@@ -211,7 +230,7 @@ fn vector_metadata(data: &[u8]) -> Result<DatasetMetadata> {
     match doc["type"].as_str() {
         Some("FeatureCollection") => {
             let features = doc["features"].as_array().context("features missing")?;
-            ensure!(features.len() <= MAX_FEATURES, "too many features");
+            if features.len() > MAX_FEATURES { return Err(DatasetLimit::Features.into()); }
             for f in features {
                 feature(f, &mut n)?;
             }
@@ -322,7 +341,7 @@ async fn gpkg_output(command: &mut Command, max: usize) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let status = timeout(Duration::from_secs(20), async {
         stdout.take(max as u64 + 1).read_to_end(&mut buf).await?;
-        ensure!(buf.len() <= max, "GeoPackage command output exceeds limit");
+        if buf.len() > max { return Err(DatasetLimit::ConvertedBytes.into()); }
         Ok::<_, anyhow::Error>(child.wait().await?)
     })
     .await??;

@@ -2,7 +2,7 @@
 //! driver error text, SQL, file paths or data values. Detailed stages are
 //! opt-in DEBUG. Request IDs are assigned by this process, not clients.
 use std::{
-    fmt::{self, Write},
+    fmt,
     future::Future,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},

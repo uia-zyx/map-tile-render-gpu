@@ -750,7 +750,10 @@ async fn postgis_geojson_impl(
         query_stage.finish("ok");
         let n: i64 = row.try_get(0).map_err(|_| anyhow!("PostGIS invalid tile count"))?;
         let total: i64 = row.try_get(1).map_err(|_| anyhow!("PostGIS invalid tile size"))?;
-        if n>MAX_TILE_FEATURES || total>size_limit{return Err(anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)).context(format!("PostGIS tile exceeds feature/byte budget; zoom in (selected features: {n}, selected bytes: {total}; limits: {MAX_TILE_FEATURES}, {size_limit})")));}
+        if n>MAX_TILE_FEATURES || total>size_limit{
+            tracing::warn!(target: crate::observability::TARGET,request_id=crate::observability::request_id(),
+                selected_features=n,selected_bytes=total,feature_limit=MAX_TILE_FEATURES,byte_limit=size_limit,error_class="feature_budget","postgis_budget");
+            return Err(anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)).context(format!("PostGIS tile exceeds feature/byte budget; zoom in (selected features: {n}, selected bytes: {total}; limits: {MAX_TILE_FEATURES}, {size_limit})")));}
         let collection: String = row.try_get(2).map_err(|_| anyhow!("PostGIS invalid GeoJSON response"))?;
         if collection.len()>MAX_TILE_BYTES{return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());}
         let decode_stage=crate::observability::Stage::start("postgis_decode");
