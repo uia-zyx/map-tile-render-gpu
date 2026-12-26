@@ -13,7 +13,7 @@ def obj(base,path,body=None,method=None):return json.loads(req(base,path,body,me
 def server(root,mode,parent=False,ttl=30):
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_TILE_TEST_POSTGIS_DSN'}
-    env.update(MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_POSTGIS_QUERY_CACHE_TTL_SECS=str(ttl),MAP_POSTGIS_SCENE_CACHE_MIB=str(mode),MAP_DISK_TILE_CACHE_MODE='off',MAP_POSTGIS_PARENT_ZOOM='14' if parent else 'off',MAP_POSTGIS_PARENT_DISK_DIR=str(root/'parent-cache'),MAP_POSTGIS_PARENT_DISK_MAX_MIB='16')
+    env.update(MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_POSTGIS_QUERY_CACHE_TTL_SECS=str(ttl),MAP_POSTGIS_SCENE_CACHE_MIB=str(mode),MAP_DISK_TILE_CACHE_MODE='off',MAP_POSTGIS_PARENT_ZOOM='14' if parent else 'off',MAP_POSTGIS_PARENT_DISK_DIR=str(root/'parent-cache'),MAP_POSTGIS_PARENT_DISK_MAX_MIB='16',MAP_POSTGIS_QUERY_CACHE_EPOCH='scene-fixture-1')
     with (root/'server.log').open('w+') as log:
         proc=subprocess.Popen([str(binary)],cwd=root,env=env,stdout=log,stderr=log)
         try:
