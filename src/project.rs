@@ -60,9 +60,9 @@ fn disabled() -> ApiError {
         "project storage is disabled",
     )
 }
-fn failed(e: anyhow::Error) -> ApiError {
+fn failed(_e: anyhow::Error) -> ApiError {
     // Never return local paths, private environment values, SQL or file contents.
-    tracing::warn!(error=%e,"project storage operation failed");
+    tracing::warn!("project storage operation failed");
     ApiError(
         StatusCode::INTERNAL_SERVER_ERROR,
         "project storage operation failed",
@@ -257,7 +257,7 @@ fn asset_ref(s: &str) -> Result<()> {
         ),
         "images" => matches!(
             ext.as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff"
+            "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "mbtiles"
         ),
         "config" => ext == "json",
         _ => false,
@@ -756,8 +756,8 @@ impl ProjectStore {
         let revision=journal.prepare(self.root()?,&p,draft,reason,rollback)?;
         write_json(self.root()?,&p.join("active.json"),draft)?;
         #[cfg(unix)]
-        if let Err(e)=File::open(&p).and_then(|f|f.sync_all()){
-            tracing::warn!(error=%e,"revision directory sync failed after active replacement");
+        if let Err(_e)=File::open(&p).and_then(|f|f.sync_all()){
+            tracing::warn!("revision directory sync failed after active replacement");
         }
         Ok(Some(revision))
     }
@@ -1189,7 +1189,7 @@ fn upload_format(name: &str) -> std::result::Result<crate::project_upload::Forma
     crate::project_upload::Format::from_name(name).map_err(|_| {
         ApiError(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "supported files: .geojson, .gpkg vector and georeferenced .tif/.tiff",
+            "supported files: .geojson, .gpkg vector, georeferenced .tif/.tiff and raster .mbtiles",
         )
     })
 }
@@ -1222,7 +1222,9 @@ async fn dataset_body(
     })
 }
 fn dataset_error(e: anyhow::Error) -> ApiError {
-    tracing::debug!(error=%e,"dataset validation failed");
+    let (error_class,reason)=e.downcast_ref::<crate::project_upload::DatasetLimit>()
+        .map(|limit|(limit.code(),limit.message())).unwrap_or(("invalid_dataset","dataset validation failed"));
+    tracing::debug!(request_id=crate::observability::request_id(),error_class,reason,"dataset validation failed");
     ApiError(StatusCode::BAD_REQUEST,
         "invalid dataset: check selected vector layer, geometry, CRS, image bands and supported size")
 }
@@ -1301,8 +1303,8 @@ async fn upload_dataset(
     let path = format.asset_path(&name, &data);
     let size = data.len();
     let result = blocking(s, move |s| {
-        let created = s.persist_upload(&key, &path, &data).map_err(|e| {
-            tracing::debug!(error=%e,"dataset storage refused");
+        let created = s.persist_upload(&key, &path, &data).map_err(|_e| {
+            tracing::debug!("dataset storage refused");
             ApiError(
                 StatusCode::CONFLICT,
                 "project data limit or asset conflict; no file was overwritten",

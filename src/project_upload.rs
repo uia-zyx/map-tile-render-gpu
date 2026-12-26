@@ -1,5 +1,5 @@
 //! Bounded local ingestion: RFC 7946, selected GeoPackage vector and physical GeoTIFF.
-//! No archives, URL resolution, external sidecars or user-specified GDAL options.
+//! Only explicitly validated flat raster MBTiles; no URL resolution, external sidecars or user-specified GDAL options.
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,11 +16,31 @@ const MAX_FEATURES: usize = 100_000;
 const MAX_RING: usize = 10_000;
 const MAX_CELLS: u64 = 16_777_216;
 const INFO_BYTES: usize = 512 * 1024;
+/// Fixed, trusted validation reasons used by the redacted upload log.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DatasetLimit {
+    Features,
+    ConvertedBytes,
+}
+impl DatasetLimit {
+    pub(crate) fn code(self) -> &'static str {
+        match self { Self::Features => "feature_budget", Self::ConvertedBytes => "converted_byte_budget" }
+    }
+    pub(crate) fn message(self) -> &'static str {
+        match self { Self::Features => "too many features", Self::ConvertedBytes => "GeoPackage command output exceeds limit" }
+    }
+}
+impl std::fmt::Display for DatasetLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.message()) }
+}
+impl std::error::Error for DatasetLimit {}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Format {
     Geojson,
     Geotiff,
     Geopackage,
+    Mbtiles,
 }
 impl Format {
     pub(crate) fn from_name(name: &str) -> Result<Self> {
@@ -40,14 +60,15 @@ impl Format {
         {
             Some("geojson") => Ok(Self::Geojson),
             Some("gpkg") => Ok(Self::Geopackage),
+            Some("mbtiles") => Ok(Self::Mbtiles),
             Some("tif" | "tiff") => Ok(Self::Geotiff),
-            _ => anyhow::bail!("only GeoJSON, vector GeoPackage and GeoTIFF supported"),
+            _ => anyhow::bail!("only GeoJSON, vector GeoPackage, GeoTIFF and raster MBTiles supported"),
         }
     }
     pub(crate) fn limit(self) -> usize {
         match self {
             Self::Geojson => VECTOR_BYTES,
-            Self::Geotiff | Self::Geopackage => RASTER_BYTES,
+            Self::Geotiff | Self::Geopackage | Self::Mbtiles => RASTER_BYTES,
         }
     }
     /// Raw elevations have a distinct, server-generated namespace. Normal
@@ -92,6 +113,7 @@ impl Format {
                 format!("data/uploads/{stem}-{}.geojson", &hash[..16])
             }
             Self::Geotiff => format!("images/uploads/{stem}-{}.tif", &hash[..16]),
+            Self::Mbtiles => format!("images/uploads/{stem}-{}.mbtiles", &hash[..16]),
         }
     }
 }
@@ -104,6 +126,13 @@ pub(crate) enum DatasetMetadata {
         crs: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
         imported_from: Option<GeoPackageProvenance>,
+    },
+    RasterTiles {
+        tile_count: u32,
+        min_zoom: u8,
+        max_zoom: u8,
+        format: String,
+        bounds_wgs84: [f64; 4],
     },
     Raster {
         width: u64,
@@ -211,7 +240,7 @@ fn vector_metadata(data: &[u8]) -> Result<DatasetMetadata> {
     match doc["type"].as_str() {
         Some("FeatureCollection") => {
             let features = doc["features"].as_array().context("features missing")?;
-            ensure!(features.len() <= MAX_FEATURES, "too many features");
+            if features.len() > MAX_FEATURES { return Err(DatasetLimit::Features.into()); }
             for f in features {
                 feature(f, &mut n)?;
             }
@@ -322,7 +351,7 @@ async fn gpkg_output(command: &mut Command, max: usize) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let status = timeout(Duration::from_secs(20), async {
         stdout.take(max as u64 + 1).read_to_end(&mut buf).await?;
-        ensure!(buf.len() <= max, "GeoPackage command output exceeds limit");
+        if buf.len() > max { return Err(DatasetLimit::ConvertedBytes.into()); }
         Ok::<_, anyhow::Error>(child.wait().await?)
     })
     .await??;
@@ -537,6 +566,39 @@ async fn raster_metadata(data: &[u8]) -> Result<DatasetMetadata> {
         bounds_wgs84: bounds,
     })
 }
+/// Uploaded SQLite is never handed to GDAL. Rebuild only checked flat
+/// raster tiles into a fresh, physical MBTiles archive with fixed metadata.
+async fn normalize_mbtiles(data: axum::body::Bytes) -> Result<(axum::body::Bytes, DatasetMetadata)> {
+    ensure!(data.starts_with(b"SQLite format 3\0"), "not an MBTiles archive");
+    let temp = tempfile::tempdir()?;
+    let input = temp.path().join("input.mbtiles");
+    let output = temp.path().join("normalized.mbtiles");
+    tokio::fs::write(&input, &data).await?;
+    let mut command = gpkg_command(temp.path(), true);
+    command.arg(format!("{PROCESS_LIMITS}{}", include_str!("mbtiles_normalize.py")))
+        .arg(&input).arg(&output);
+    let meta: Value = serde_json::from_slice(&gpkg_output(&mut command, 4096).await.context("MBTiles normalization failed")?)?;
+    let bounds: [f64; 4] = serde_json::from_value(meta["bounds_wgs84"].clone())?;
+    let count = meta["tile_count"].as_u64().context("missing tile count")?;
+    let min = meta["min_zoom"].as_u64().context("missing min zoom")?;
+    let max = meta["max_zoom"].as_u64().context("missing max zoom")?;
+    let format = meta["format"].as_str().context("missing raster format")?;
+    ensure!(count > 0 && count <= 4096 && min <= max && max <= 22
+        && matches!(format, "png" | "jpg") && bounds.iter().all(|n| n.is_finite())
+        && bounds[0] < bounds[2] && bounds[1] < bounds[3], "invalid MBTiles metadata");
+    ensure!(tokio::fs::metadata(&output).await?.len() <= RASTER_BYTES as u64,
+        "normalized archive exceeds size limit");
+    // Make GDAL actually open and warp the normalized output before publishing.
+    let sample: [u32; 3] = serde_json::from_value(meta["sample_xyz"].clone())?;
+    ensure!(sample[0] <= 22, "invalid sample zoom");
+    let tile = crate::tile::Tile::new(sample[0] as u8, sample[1], sample[2])?;
+    crate::sources::raster_tile(&output, tile.bounds(), 64).await?;
+    let bytes = tokio::fs::read(&output).await?;
+    Ok((bytes.into(), DatasetMetadata::RasterTiles {
+        tile_count: count as u32, min_zoom: min as u8, max_zoom: max as u8,
+        format: format.into(), bounds_wgs84: bounds,
+    }))
+}
 pub(crate) async fn validate(format:Format,data:axum::body::Bytes)->Result<(axum::body::Bytes,DatasetMetadata)>{
     validate_selected(format,data,None).await
 }
@@ -564,6 +626,7 @@ pub(crate) async fn validate_selected(
             })
             .await?
         }
+        Format::Mbtiles => normalize_mbtiles(data).await,
         Format::Geotiff => {
             let meta = raster_metadata(&data).await?;
             Ok((data, meta))
@@ -588,6 +651,10 @@ mod tests {
         ] {
             assert!(Format::from_name(name).is_err(), "{name}");
         }
+        let mbtiles = Format::from_name("tiles.MBTILES").unwrap();
+        assert_eq!(mbtiles, Format::Mbtiles);
+        assert_eq!(mbtiles.limit(), RASTER_BYTES);
+        assert!(mbtiles.asset_path("tiles.mbtiles", b"normalized").ends_with(".mbtiles"));
         let gpkg = Format::from_name("Survey.GPKG").unwrap();
         assert_eq!(gpkg, Format::Geopackage);
         assert_eq!(gpkg.limit(), RASTER_BYTES);

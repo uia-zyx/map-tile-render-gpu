@@ -381,3 +381,7 @@
 .palette-edit-row{display:grid;grid-template-columns:minmax(0,80px) minmax(0,1fr) auto;align-items:center;gap:8px}
 .palette-edit-row input{min-width:0;max-width:100%}
 @media(max-width:450px){.style-library-modal .field-action{flex-wrap:wrap}.style-library-modal .field-action .field{flex:1 1 100%}}
+
+.symbol-pass-dialog .symbol-pass-list{display:grid;gap:4px;margin:.4rem 0}.symbol-pass-list>button{display:flex;align-items:center;gap:6px;min-width:0;text-align:left;width:100%;padding:6px}.symbol-pass-list>button>span{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.symbol-pass-list i{height:16px;width:16px;border:2px solid;flex-shrink:0;border-radius:4px}.symbol-pass-list small{white-space:nowrap}.symbol-pass-list .symbol-pass-selected{border-color:var(--accent,#2563eb);box-shadow:inset 2px 0 var(--accent,#2563eb)}.symbol-pass-actions{display:flex;gap:4px;flex-wrap:wrap;margin:.4rem 0}.symbol-pass-conditions{margin-top:.5rem}.symbol-pass-conditions summary{cursor:pointer}
+
+.symbol-pass-dialog{width:min(520px,calc(100vw - 24px));max-width:100%;max-height:calc(100dvh - 24px)}.symbol-pass-dialog .structure-footer{flex-wrap:wrap}

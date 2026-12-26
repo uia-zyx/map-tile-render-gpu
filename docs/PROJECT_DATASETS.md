@@ -35,3 +35,29 @@ GeoPackage с явным выбором слоя и проверкой соде�
 NetworkLink и ZIP Shapefile со строгим перечнем sidecar-имен/путей и лимитом
 распаковки; пока это **не** возможности загрузки студии. Источники,
 настроенные серверным оператором до появления библиотеки, продолжают работать.
+
+### Raster MBTiles tiles as project layers
+
+In **Data → Upload file to library**, select a flat physical `.mbtiles`
+archive (PNG or JPEG, TMS rows in EPSG:3857, 256 × 256 pixels). Add the
+file as a source, then add a layer and change its order, opacity and blend
+mode as for raster imagery. The result uses the server renderer, including
+ordinary shared XYZ/WMS PNG; missing raster coverage is transparent.
+
+Project uploads accept at most 32 MiB input, 4096 tiles, zooms 0–22 and
+1 MiB per tile. The archive is checked read-only and rebuilt into a fresh
+flat SQLite file with lossless RGBA PNG tiles (JPEG is decoded once; no
+additional lossy compression). The normalized file must also fit 32 MiB,
+so some JPEG archives exceed the output quota. Arbitrary SQL/views,
+virtual/generated columns, duplicate coordinates, mismatched MIME,
+unsupported sizes and XYZ row schemes are rejected. The original database
+and arbitrary metadata are not passed to GDAL. Standard declared bounds
+may restrict the actual envelope; otherwise bounds are derived from
+tiles. GDAL selects/resamples available raster overviews. No tiles are
+downloaded, and archive uploads remain isolated by project.
+
+Large administrator-configured local raster MBTiles remain usable via
+ordinary configured `kind: raster` paths trusted by the operator.
+Vector MVT MBTiles and normalized/view-based MBTiles are not supported
+by this upload profile. They require a separate native tiled-vector
+adapter, not rasterization of vector attributes.

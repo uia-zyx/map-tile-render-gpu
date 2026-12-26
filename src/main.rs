@@ -16,12 +16,13 @@ mod request_guard;
 mod source_cache;
 mod terrain;
 mod tile_cache;
-use map_tile_render_gpu::scale_visibility;
+use map_tile_render_gpu::{scale_visibility, observability};
 mod web;
 mod wms;
 mod wmts;
 mod inspector;
 mod diagnostics;
+mod disk_tile_cache;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path as AxPath, Query, State},
@@ -170,6 +171,9 @@ struct App {
     ai: ai::AiService,
     patterns: PatternStore,
     export_permits: Arc<Semaphore>,
+    disk_cache: Option<Arc<disk_tile_cache::DiskCache>>,
+    disk_write_only: bool,
+    disk_tiles: Option<disk_tile_cache::Binding>,
     cache: Mutex<TilePngCache>,
     source_cache: source_cache::SourceCache,
     source_cache_budget: Arc<CacheBudget>,
@@ -188,7 +192,7 @@ fn bad(msg: impl ToString) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, msg.to_string())
 }
 fn fail(e: anyhow::Error) -> ApiError {
-    tracing::warn!(error=%e,"render failed");
+    tracing::warn!(target: observability::TARGET, request_id=observability::request_id(), error_class=observability::source_error(&e), "render failed");
     ApiError(
         StatusCode::INTERNAL_SERVER_ERROR,
         "render failed; check server logs".into(),
@@ -236,8 +240,8 @@ impl App {
                     None
                 }
                 Ok(g) => Some(RasterBackend::Wgpu(g)),
-                Err(e) if renderer == "auto" && !require_hardware => {
-                    tracing::warn!(%e,"GPU not available; explicit CPU fallback");
+                Err(_e) if renderer == "auto" && !require_hardware => {
+                    tracing::warn!("GPU not available; explicit CPU fallback");
                     None
                 }
                 Err(e) => return Err(e),
@@ -303,6 +307,9 @@ impl App {
                 }
             }
             c.style.validate()?;
+            if c.style.symbol_passes.is_some() && matches!(c.kind,Kind::Raster|Kind::Hillshade) {
+                bail!("symbol passes require vector layers");
+            }
             if let Some(settings) = &c.hillshade {
                 if !matches!(c.kind, Kind::Hillshade) {
                     bail!("hillshade settings require a hillshade layer");
@@ -350,7 +357,10 @@ impl App {
                 Kind::Geojson | Kind::Vector => {
                     let p = c.path.as_deref().context("vector path required")?;
                     let j = sources::load_vector(p, None).await?;
-                    scene = Some(Arc::new(Scene::new(j)?));
+                    let parsed=Scene::new(j)?;
+                    anyhow::ensure!(c.style.symbol_passes.is_none()||parsed.metadata().point_parts==0,
+                        "symbol passes require line/polygon geometry without point parts");
+                    scene = Some(Arc::new(parsed));
                 }
                 Kind::Postgis => {
                     if let Some(binding) = &catalog_leaf {
@@ -373,9 +383,7 @@ impl App {
                     }
                 }
                 Kind::Raster | Kind::Hillshade => {
-                    if !c.path.as_deref().context("raster path required")?.is_file() {
-                        bail!("raster source file missing")
-                    }
+                    sources::validate_configured_raster(c.path.as_deref().context("raster path required")?)?;
                 }
             }
             ids.insert(c.id.clone(), layers.len());
@@ -392,6 +400,8 @@ impl App {
         masks::validate_layers(&layers, &ids)?;
         let source_groups = source_cache::source_groups(&layers);
         let public_viewer = request_guard::public_viewer_enabled();
+        let disk_cache=disk_tile_cache::DiskCache::configured(config_path,public_viewer)?;
+        let disk_write_only=!public_viewer&&std::env::var("MAP_DISK_TILE_CACHE_MODE").is_ok_and(|v|v=="write");
         let cache_bytes = (if public_viewer { 16 } else { 64 }) * tile_cache::MIB;
         let source_cache_budget = CacheBudget::new(source_cache::ALL_SOURCE_BYTES);
         let source_cache = source_cache::SourceCache::new(
@@ -399,6 +409,9 @@ impl App {
             source_cache_budget.clone(),
         );
         Ok(Self {
+            disk_cache,
+            disk_write_only,
+            disk_tiles:None,
             source_cache,
             source_cache_budget,
             source_groups,
@@ -441,8 +454,9 @@ impl App {
             false,
             None,
             scale_visibility::xyz(tile.z),
+            false,
         )
-        .await
+        .await.map_err(diagnostics::SourceRenderFailure::strict)
     }
     // WMS and shared tiles share the global tile budget.
     async fn tile_wait_scale(
@@ -452,8 +466,12 @@ impl App {
         gpu: bool,
         scale: f64,
     ) -> ApiResult<Arc<Vec<u8>>> {
-        self.tile_admitted(id, tile, None, gpu, true, None, scale)
-            .await
+        self.tile_admitted(id, tile, None, gpu, true, None, scale, false)
+            .await.map_err(diagnostics::SourceRenderFailure::strict)
+    }
+    async fn tile_wait_scale_diagnostic(self:&Arc<Self>,id:usize,tile:Tile,gpu:bool,scale:f64,fresh:bool)
+        -> std::result::Result<Arc<Vec<u8>>,diagnostics::SourceRenderFailure>{
+        self.tile_admitted(id,tile,None,gpu,true,None,scale,fresh).await
     }
     async fn tile_admitted(
         self: &Arc<Self>,
@@ -464,18 +482,26 @@ impl App {
         wait: bool,
         prepared_scene: Option<Arc<Scene>>,
         scale: f64,
-    ) -> ApiResult<Arc<Vec<u8>>> {
+        fresh:bool,
+    ) -> std::result::Result<Arc<Vec<u8>>,diagnostics::SourceRenderFailure> {
         let l = &self.layers[id];
         // Eligibility is per request, so do not read/write the tile cache when hidden.
         if !l.cfg.scale_range().includes(scale) {
             return Ok(transparent_tile());
         }
         let key = tile_cache::Key::Layer(id, tile, gpu);
+        let cache_started=std::time::Instant::now();
         if style.is_none() {
-            if let Some(data) = self.cache.lock().unwrap().get_fresh(&key) {
+            let mut cache=self.cache.lock().unwrap();
+            // Explicit refresh must discard stale per-raster bytes, not just
+            // bypass the final composite. Failed reads never write.
+            if fresh{cache.remove(&key);}
+            else if let Some(data)=cache.get_fresh(&key){
+                observability::layer_stage("tile_cache",&l.cfg.id,id,cache_started.elapsed(),"hit");
                 return Ok(data);
             }
         }
+        observability::layer_stage("tile_cache",&l.cfg.id,id,cache_started.elapsed(),if style.is_none()&&!fresh{"miss"}else{"bypass"});
         // A mask may read another source; resolve BEFORE taking the target
         // render permit to avoid recursive semaphore admission.
         let s = style.clone().unwrap_or_else(|| l.cfg.style.clone());
@@ -493,6 +519,7 @@ impl App {
                 "renderer busy; retry".into(),
             )
         };
+        let queue=observability::Stage::start("tile_queue");
         let permit = if wait {
             self.permits
                 .clone()
@@ -505,30 +532,35 @@ impl App {
                 .try_acquire_owned()
                 .map_err(|_| busy())?
         };
+        queue.finish("ok");
         let result = if tile.z < l.cfg.min_zoom || tile.z > l.cfg.max_zoom {
             transparent_tile()
         } else {
+            if s.symbol_passes.is_some() &&
+                (matches!(l.cfg.kind, Kind::Raster | Kind::Hillshade)
+                    || l.scene.as_ref().is_some_and(|scene|scene.metadata().point_parts>0)) {
+                return Err(bad("symbol passes require line/polygon geometry without point parts").into());
+            }
             if (s.pattern.is_some() || s.point_asset.is_some() || s.civil_symbols)
                 && matches!(l.cfg.kind, Kind::Raster | Kind::Hillshade)
             {
-                return Err(bad("image symbol requires vector layer"));
+                return Err(bad("image symbol requires vector layer").into());
             }
             match l.cfg.kind {
-                Kind::Raster => Arc::new(
-                    sources::raster_tile(l.cfg.path.as_ref().unwrap(), tile.bounds(), SIZE)
-                        .await
-                        .map_err(fail)?,
-                ),
-                Kind::Hillshade => Arc::new(
-                    sources::hillshade_tile_with_settings(
-                        l.cfg.path.as_ref().unwrap(),
-                        tile.bounds(),
-                        SIZE,
-                        &l.cfg.hillshade.clone().unwrap_or_default(),
-                    )
-                    .await
-                    .map_err(fail)?,
-                ),
+                Kind::Raster => {
+                    let started=std::time::Instant::now();
+                    let result=sources::raster_tile(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE).await;
+                    observability::layer_stage("raster_source",&l.cfg.id,id,started.elapsed(),if result.is_ok(){"ok"}else{"error"});
+                    if let Err(ref error)=result{observability::source_failed(&l.cfg.id,id,observability::source_error(error));}
+                    Arc::new(result.map_err(|e|diagnostics::SourceRenderFailure::from_source(e,id))?)
+                },
+                Kind::Hillshade => {
+                    let started=std::time::Instant::now();
+                    let result=sources::hillshade_tile_with_settings(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,&l.cfg.hillshade.clone().unwrap_or_default()).await;
+                    observability::layer_stage("hillshade_source",&l.cfg.id,id,started.elapsed(),if result.is_ok(){"ok"}else{"error"});
+                    if let Err(ref error)=result{observability::source_failed(&l.cfg.id,id,observability::source_error(error));}
+                    Arc::new(result.map_err(|e|diagnostics::SourceRenderFailure::from_source(e,id))?)
+                },
                 _ => {
                     let local = prepared_scene.or_else(|| l.scene.clone());
                     let dynamic = if local.is_none() {
@@ -570,8 +602,13 @@ impl App {
                     } else {
                         None
                     };
-                    tokio::task::spawn_blocking(move || -> Result<Arc<Vec<u8>>> {
+                    let render_id=observability::request_id();
+                    let layer_id=l.cfg.id.clone();
+                    let backend=if gpu{self.backend.clone()}else{"cpu".to_owned()};
+                    let blocking_started=std::time::Instant::now();
+                    let result=tokio::task::spawn_blocking(move || -> Result<Arc<Vec<u8>>> {
                         let _permit = permit;
+                        let geometry_started=std::time::Instant::now();
                         let scene = match local {
                             Some(s) => s,
                             None => Arc::new(Scene::new(
@@ -588,6 +625,7 @@ impl App {
                             geometry_style.fill[3] = 0.;
                         }
                         let verts = scene.vertices_masked(tile, &geometry_style, mask_id)?;
+                        observability::blocking_stage(render_id,"geometry",&layer_id,id,&backend,geometry_started.elapsed());
                         let labels_active =
                             s.label.as_ref().is_some_and(|label| label.active(tile.z));
                         if verts.is_empty()
@@ -598,6 +636,7 @@ impl App {
                         {
                             return Ok(transparent_tile());
                         }
+                        let raster_started=std::time::Instant::now();
                         let mut rgba = if verts.is_empty() {
                             vec![0; SIZE as usize * SIZE as usize * 4]
                         } else if gpu {
@@ -608,6 +647,8 @@ impl App {
                         } else {
                             cpu_masked(&verts, &atlas.coverage)
                         };
+                        observability::blocking_stage(render_id,"rasterize",&layer_id,id,&backend,raster_started.elapsed());
+                        let labels_started=std::time::Instant::now();
                         if let Some(ref mut fill) = base {
                             pattern::overlay(fill, &rgba);
                             std::mem::swap(fill, &mut rgba);
@@ -629,14 +670,19 @@ impl App {
                             marker_layout.as_ref(),
                             &mut rgba,
                         )?;
+                        observability::blocking_stage(render_id,"labels_symbols",&layer_id,id,&backend,labels_started.elapsed());
                         if verts.is_empty() && painted == 0 && marked == 0 && base.is_none() {
                             return Ok(transparent_tile());
                         }
-                        Ok(Arc::new(png(&rgba)?))
+                        let encode_started=std::time::Instant::now();
+                        let bytes=png(&rgba)?;
+                        observability::blocking_stage(render_id,"png_encode",&layer_id,id,&backend,encode_started.elapsed());
+                        Ok(Arc::new(bytes))
                     })
                     .await
-                    .map_err(|e| fail(e.into()))?
-                    .map_err(fail)?
+                    .map_err(|e| fail(e.into()))?;
+                    observability::layer_stage("tile_render",&l.cfg.id,id,blocking_started.elapsed(),if result.is_ok(){"ok"}else{"error"});
+                    result.map_err(fail)?
                 }
             }
         };
@@ -688,7 +734,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"partial_render_receipts":s.diagnostics.receipt_count(),"style_features":{"linked_styles":true,"project_palettes":true,"style_expressions":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":{"linked_styles":true,"project_palettes":true,"style_expressions":true,"symbol_passes":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn label_font_catalog() -> Json<Vec<labels::FontCatalogEntry>> {
@@ -805,11 +851,7 @@ fn validate_public_storage() -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    observability::init()?;
     // Packaging step: normalize only server-bundled public assets once into
     // a build directory, without opening the HTTP listener or loading data.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--install-builtin-patterns")) {
@@ -941,7 +983,8 @@ async fn main() -> Result<()> {
         .layer(axum::middleware::from_fn_with_state(
             request_policy,
             request_guard::guard,
-        ));
+        ))
+        .layer(axum::middleware::from_fn(observability::request));
     // Dockerfile deliberately binds internally to 0.0.0.0 and Compose
     // publishes only the loopback host port. Native default is loopback.
     let addr = std::env::var("MAP_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());

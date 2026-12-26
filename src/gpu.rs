@@ -141,8 +141,8 @@ fn linux_diagnostics() {
     // Never force an ICD or hide a host-provided override. A manifest is
     // not proof that the driver library or a hardware adapter is available.
     for variable in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES"] {
-        if let Some(value) = std::env::var_os(variable) {
-            tracing::info!(variable, paths=?value, "Vulkan loader override is set");
+        if std::env::var_os(variable).is_some() {
+            tracing::info!(variable, "Vulkan loader override is set");
         }
     }
     if wsl || dxg {
@@ -208,7 +208,7 @@ impl Gpu {
                     return Ok(gpu);
                 }
                 Err(error) => {
-                    tracing::warn!(adapter=%adapter_description(&info), %error, "WGPU adapter initialization failed");
+                    tracing::warn!(adapter=%adapter_description(&info), "WGPU adapter initialization failed");
                     errors.push(format!("{}: {error:#}", adapter_description(&info)));
                 }
             }

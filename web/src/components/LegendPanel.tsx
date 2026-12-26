@@ -4,6 +4,7 @@ import {useState,useId} from 'react';
 const patternUrl=(id:string)=>'/patterns/'+encodeURIComponent(id);
 import type {Layer,Rgba} from '../types';
 import {layerAtZoom} from '../domain';
+import {hasSymbolPasses} from '../symbolPassDomain';
 import {expressionPropertyLabels,expressionOpLabels,expressionUsesOnlyZoom,evaluateExpression,hasExpressions,type ExpressionValue,type ExpressionInput,type ExpressionCondition,type ExpressionProperty,type StyleExpression} from '../styleExpressionDomain';
 const rgba=(v:Rgba)=>'rgba('+v.slice(0,3).map(n=>Math.round(n*255)).join(',')+','+v[3]+')';
 function AssetSample({prefix,id,alt,opacity=1,angle=0}:{prefix:string;id:string;alt:string;opacity?:number;angle?:number}){
@@ -51,12 +52,16 @@ function RuleLegend({layer,zoom}:{layer:Layer;zoom:number}){
   </section>;
  })}</div>;
 }
+function PassLegend({layer,zoom}:{layer:Layer;zoom:number}){
+ const {t}=useTranslation(),s=layer.override??layer.style,type=layer.geometry_type?.toLowerCase()??'';
+ return <div className="legend-rules">{s?.symbol_passes?.filter(p=>zoom>=p.min_zoom&&zoom<=p.max_zoom).map((p,i)=><div className="legend-rule-entry" key={i}><svg viewBox="0 0 42 20" width="42" height="20" aria-label={t("Образец оформления")}>{type.includes('line')?<path d="M3 15 L39 5" stroke={rgba(p.stroke)} strokeWidth={Math.min(10,p.width)} strokeDasharray={p.dash?.map(n=>Math.min(n,14)).join(' ')}/>:<rect x="3" y="3" width="36" height="14" fill={rgba(p.fill)} stroke={rgba(p.stroke)} strokeWidth={Math.min(4,p.width)} strokeDasharray={p.dash?.map(n=>Math.min(n,14)).join(' ')}/>}</svg><span>{p.title} · z{p.min_zoom}–{p.max_zoom}{p.conditions.length>0?' · '+t("Условия")+': '+p.conditions.length:''}</span></div>)}</div>;
+}
 export function LegendPanel({layers,zoom,prefix}:{layers:Layer[];zoom:number;prefix:string}){
  const {t}=useTranslation();
  const visible=layers.filter(l=>l.visible&&l.opacity>0&&layerAtZoom(l,zoom)).reverse();
  return <section className="studio-legend" aria-label={t("Условные знаки")}>
   {!visible.length&&<p className="small muted">{t("На этом масштабе нет видимых слоёв.")}</p>}
-  {visible.map(l=>{const style=l.override??l.style;return <div className="legend-row" key={l.id}>{style&&hasExpressions(style)?<div className="legend-rule-layer"><strong>{l.title}</strong><RuleLegend layer={l} zoom={zoom}/></div>:<><div className="legend-sample" style={{opacity:l.opacity}}><Sample layer={l} prefix={prefix}/></div><strong>{l.title}</strong></>}</div>})}
+  {visible.map(l=>{const style=l.override??l.style;return <div className="legend-row" key={l.id}>{style&&hasSymbolPasses(style)?<div className="legend-rule-layer"><strong>{l.title}</strong><PassLegend layer={l} zoom={zoom}/></div>:style&&hasExpressions(style)?<div className="legend-rule-layer"><strong>{l.title}</strong><RuleLegend layer={l} zoom={zoom}/></div>:<><div className="legend-sample" style={{opacity:l.opacity}}><Sample layer={l} prefix={prefix}/></div><strong>{l.title}</strong></>}</div>})}
   <p className="small muted">{t("Образцы стилей. Знаки по атрибутам и растры смотрите на карте.")}</p>
   <a href={prefix+'/legend'} target="_blank" rel="noreferrer" className="legend-link">{t("Легенда сервера")+" "}<ExternalLink size={13}/></a>
  </section>;

@@ -46,9 +46,16 @@ services:
       MAP_RENDERER: "${MAP_RENDERER:-auto}"
       MAP_CPU_THREADS: "${MAP_CPU_THREADS:-auto}"
       MAP_WMS_TILE_WORKERS: "${MAP_WMS_TILE_WORKERS:-auto}"
+      MAP_LOG_LEVEL: "${MAP_LOG_LEVEL:-info}"
+      MAP_LOG_FORMAT: "${MAP_LOG_FORMAT:-text}"
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
       MAP_GPU_VENDOR: "${MAP_GPU_VENDOR:-any}"
       MAP_REQUIRE_HARDWARE_GPU: "${MAP_REQUIRE_HARDWARE_GPU:-0}"
+      MAP_DISK_TILE_CACHE_MODE: "${MAP_DISK_TILE_CACHE_MODE:-off}"
+      MAP_DISK_TILE_CACHE_EPOCH: "${MAP_DISK_TILE_CACHE_EPOCH:-}"
+      MAP_DISK_TILE_CACHE_DIR: "${MAP_DISK_TILE_CACHE_DIR:-/app/projects/.tile-cache-v1}"
+      MAP_DISK_TILE_CACHE_MAX_MIB: "${MAP_DISK_TILE_CACHE_MAX_MIB:-512}"
+      MAP_DISK_TILE_CACHE_TTL_SECS: "${MAP_DISK_TILE_CACHE_TTL_SECS:-30}"
       MAP_POSTGIS_QUERY_CACHE_TTL_SECS: "${MAP_POSTGIS_QUERY_CACHE_TTL_SECS:-10}"
       MAP_MVT_ENABLE: "${MAP_MVT_ENABLE:-0}"
       MAP_PROJECTS_DIR: /app/projects
@@ -117,6 +124,11 @@ services:
     ports:
       - "127.0.0.1:${MAP_EXAMPLE_PORT:-8082}:8080"
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     security_opt: [no-new-privileges:true]
   renderer-cpu:
     <<: *renderer-common

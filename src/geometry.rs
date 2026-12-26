@@ -12,7 +12,7 @@ pub use crate::marker::{PointAssetStyle, PointOutline};
 use crate::pattern::PatternStyle;
 use crate::shared_overlay::{SharedFeature, SHARED_QUERY_PADDING};
 use crate::spatial_mask::{MaskOperator, MaskSource, SpatialMask, MAX_BUFFER_PX};
-use crate::style_expr::StyleExpressions;
+use crate::style_expr::{StyleExpressions,SymbolPass};
 use crate::tile::{project, Tile, SIZE};
 use anyhow::{bail, Result};
 use geojson::{GeoJson, Geometry, Value};
@@ -253,6 +253,8 @@ pub struct Style {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expressions: Option<StyleExpressions>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_passes: Option<Vec<SymbolPass>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub feature_fill: Option<FeatureFill>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spatial_mask: Option<SpatialMask>,
@@ -304,6 +306,7 @@ impl Default for Style {
         Self {
             fill: [0.18, 0.55, 0.39, 0.85],
             expressions: None,
+            symbol_passes: None,
             feature_fill: None,
             spatial_mask: None,
             point_outline: None,
@@ -382,8 +385,9 @@ impl Style {
             .map_or(self.radius,|e|self.radius.max(e.max_output(|v|v)))
     }
     fn maximum_width(&self) -> f64 {
-        self.expressions.as_ref().and_then(|e|e.width.as_ref())
-            .map_or(self.width,|e|self.width.max(e.max_output(|v|v)))
+        let width=self.expressions.as_ref().and_then(|e|e.width.as_ref())
+            .map_or(self.width,|e|self.width.max(e.max_output(|v|v)));
+        self.symbol_passes.as_ref().map_or(width,|p|p.iter().map(|r|r.width).fold(width,f64::max))
     }
     pub(crate) fn may_draw_points(&self) -> bool {
         let Some(e)=&self.expressions else {return self.radius>0. && self.point[3]>0.};
@@ -413,6 +417,19 @@ impl Style {
             || !(0.0..=64.0).contains(&self.radius)
         {
             bail!("style widths/radii must be 0..64 px")
+        }
+        if let Some(passes)=&self.symbol_passes {
+            anyhow::ensure!((1..=8).contains(&passes.len()),"symbol passes require 1..8 ordered rules");
+            for pass in passes {pass.validate()?;}
+            anyhow::ensure!(serde_json::to_vec(passes)?.len()<=12*1024,"symbol pass document exceeds 12 KiB");
+            anyhow::ensure!(self.expressions.is_none() && self.feature_fill.is_none()
+                && self.spatial_mask.is_none() && self.pattern.is_none() && self.point_asset.is_none()
+                && self.hatch.is_none() && self.casing.is_none()
+                && self.line_options.is_none() && self.road_options.is_none() && !self.road_attributes
+                && !self.civil_symbols && self.point_outline.is_none() && self.point_declutter.is_none()
+                && self.symbol.is_none() && self.building_aggregation.is_none()
+                && !self.generalization.as_ref().is_some_and(|g|g.aggregate_buildings),
+                "symbol passes require plain line/polygon paint; advanced paint, masks and aggregation are incompatible");
         }
         if let Some(e)=&self.expressions {
             e.validate()?;
@@ -515,6 +532,7 @@ impl Style {
                 });
         !gated
             && self.expressions.is_none()
+            && self.symbol_passes.is_none()
             && self.spatial_mask.is_none()
             && self.feature_fill.is_none()
             && self.point_outline.is_none()
@@ -652,7 +670,7 @@ impl Style {
     /// this zoom. An unknown source geometry type stays conservative; actual
     /// feature visibility is checked while inspecting the indexed geometry.
     pub fn inspection_possible(&self,z:u8,metadata:Option<SceneMetadata>,shared:bool)->bool{
-        if self.spatial_mask.is_some()||self.aggregate(z).is_some(){return false;}
+        if self.spatial_mask.is_some()||self.symbol_passes.is_some()||self.aggregate(z).is_some(){return false;}
         let s=self.styled_at_zoom(z);
         if s.expressions.is_some(){
             return (metadata.is_none_or(|m|m.point_parts>0)&&s.inspection_point_supported(z,shared)&&s.may_draw_points())
@@ -1095,7 +1113,7 @@ impl Scene {
         style.validate()?;
         anyhow::ensure!(z<=22 && xy.iter().all(|v|v.is_finite()) && resolution.iter().all(|v|v.is_finite()&&*v>0.)
             && (0. ..=16.).contains(&tolerance) && (1..=50).contains(&limit),"invalid inspector search");
-        if style.spatial_mask.is_some() || style.aggregate(z).is_some(){return Ok(vec![]);}
+        if style.spatial_mask.is_some() || style.symbol_passes.is_some() || style.aggregate(z).is_some(){return Ok(vec![]);}
         let source_resolution=metres_per_px(z);
         let styled=style.styled_at_zoom(z);
         let half_stroke=styled.casing.as_ref().map_or(styled.maximum_width(), |c| c.width).max(0.)/2.;
@@ -1713,6 +1731,10 @@ impl Scene {
     /// mask_id is a one-based entry in the render's coverage atlas; zero is unmasked.
     pub fn vertices_masked(&self, tile: Tile, style: &Style, mask_id: u32) -> Result<Vec<Vertex>> {
         style.validate()?;
+        if let Some(passes)=&style.symbol_passes {
+            anyhow::ensure!(mask_id==0 && self.metadata.point_parts==0,"symbol passes support line/polygon geometry without masks only");
+            return self.symbol_pass_vertices(tile,style,passes);
+        }
         let mask = style.spatial_mask.as_ref();
         let [a, b, c, d] = tile.padded_bounds(style.geometry_padding());
         let effective = style.styled_at_zoom(tile.z);
@@ -1992,6 +2014,66 @@ impl Scene {
             }
             if mesh.len() > MAX_VERTICES {
                 bail!("tile exceeds vertex budget")
+            }
+        }
+        Ok(mesh)
+    }
+    /// One source query and deterministic feature order. Every pass is drawn
+    /// across all its matching features before the next pass starts. Labels
+    /// remain in the existing separate overlay and are not repeated per pass.
+    fn symbol_pass_vertices(&self,tile:Tile,style:&Style,passes:&[SymbolPass])->Result<Vec<Vertex>> {
+        let [a,b,c,d]=tile.padded_bounds(style.geometry_padding());
+        let mut items=self.tree.locate_in_envelope_intersecting(&AABB::from_corners([a,b],[c,d]))
+            .take(100_001).collect::<Vec<_>>();
+        anyhow::ensure!(items.len()<=100_000,"symbol pass feature budget exceeded");
+        items.retain(|i|i.visible_at(style,tile.z));
+        items.sort_unstable_by_key(|i|i.order);
+        let mut paint=style.clone();
+        paint.symbol_passes=None;
+        let mut mesh=Vec::new();
+        let mut coordinate_work=0usize;
+        for pass in passes {
+            if tile.z<pass.min_zoom || tile.z>pass.max_zoom {continue;}
+            paint.fill=pass.fill;paint.stroke=pass.stroke;paint.width=pass.width;paint.dash=pass.dash;
+            let line_tol=paint.line_tolerance(tile.z)*metres_per_px(tile.z);
+            let fill=paint.fill[3]>0.;
+            let stroke=paint.width>0. && paint.stroke[3]>0.;
+            if !fill && !stroke {continue;}
+            for item in &items {
+                if !pass.matches(&item.properties,tile.z) {continue;}
+                let count=match &item.shape {
+                    Shape::Line(points)=>points.len(),
+                    Shape::Polygon{rings,tri}=>rings.iter().map(Vec::len).sum::<usize>().saturating_add(tri.len()),
+                    Shape::Point(_)=>0,
+                };
+                coordinate_work=coordinate_work.saturating_add(count);
+                anyhow::ensure!(coordinate_work<=12_000_000,"symbol pass coordinate budget exceeded");
+                match &item.shape {
+                    Shape::Line(points) => if stroke {line(&mut mesh,&simplify_line(points,line_tol),tile,&paint);},
+                    Shape::Polygon{rings,tri} => {
+                        let reduced=paint.rules(tile.z).filter(|_|paint.dash.is_none())
+                            .and_then(|r|simplify_polygon(rings,r.polygon_tolerance_px*metres_per_px(tile.z)))
+                            .and_then(|ring|{
+                                let flat=ring[..ring.len()-1].iter().flat_map(|p|*p).collect::<Vec<_>>();
+                                let indices=earcutr::earcut(&flat,&[],2).ok()?;
+                                if indices.is_empty(){return None;}
+                                Some((vec![ring.clone()],indices.into_iter().map(|i|ring[i]).collect::<Vec<_>>()))
+                            });
+                        let (rings,tri)=reduced.as_ref().map_or((rings,tri),|(r,t)|(r,t));
+                        if fill {
+                            for q in tri.chunks_exact(3){
+                                clipped_triangle(&mut mesh,tile.pixel(q[0]),tile.pixel(q[1]),tile.pixel(q[2]),paint.fill,tile.size());
+                                anyhow::ensure!(mesh.len()<=MAX_VERTICES,"symbol pass vertex budget exceeded");
+                            }
+                        }
+                        if stroke {for ring in rings {
+                            line(&mut mesh,ring,tile,&paint);
+                            anyhow::ensure!(mesh.len()<=MAX_VERTICES,"symbol pass vertex budget exceeded");
+                        }}
+                    }
+                    Shape::Point(_)=>unreachable!("point source rejected before pass rendering"),
+                }
+                anyhow::ensure!(mesh.len()<=MAX_VERTICES,"symbol pass vertex budget exceeded");
             }
         }
         Ok(mesh)

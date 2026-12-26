@@ -80,14 +80,14 @@ pub(super) async fn invoke(mode:&str,input:&Value,cwd:Option<&Path>,duration:Dur
     let mut cmd=Command::new(PYTHON);
     cmd.arg("-c").arg(SCRIPT).arg(mode).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     if let Some(dir)=cwd {cmd.current_dir(dir);}
-    let mut child=cmd.spawn().map_err(|e|{tracing::warn!(error=%e,"sheet helper unavailable");ApiError(StatusCode::SERVICE_UNAVAILABLE,"sheet export requires Python 3, GDAL and Pillow (Cairo for PDF)".into())})?;
+    let mut child=cmd.spawn().map_err(|_e|{tracing::warn!("sheet helper unavailable");ApiError(StatusCode::SERVICE_UNAVAILABLE,"sheet export requires Python 3, GDAL and Pillow (Cairo for PDF)".into())})?;
     if let Some(mut stdin)=child.stdin.take(){
         stdin.write_all(&serde_json::to_vec(input).map_err(|e|fail(e.into()))?).await.map_err(|e|fail(e.into()))?;
     }
     let out=timeout(duration,child.wait_with_output()).await.map_err(|_|ApiError(StatusCode::GATEWAY_TIMEOUT,"sheet helper time limit".into()))?.map_err(|e|fail(e.into()))?;
     if !out.status.success(){
         let msg=String::from_utf8_lossy(&out.stderr);
-        tracing::warn!(mode,error=%msg,"sheet helper failed");
+        tracing::warn!(mode,exit_code=?out.status.code(),"sheet helper failed");
         if out.status.code()==Some(2) && matches!(mode,"plan"|"wms_plan"|"projected_plan") {
             return Err(bad(msg.lines().last().unwrap_or("invalid sheet extent").chars().take(500).collect::<String>()));
         }

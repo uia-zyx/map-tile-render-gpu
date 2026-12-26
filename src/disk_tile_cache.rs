@@ -1,0 +1,393 @@
+//! Opt-in persistent complete composite PNG cache. A private, marked
+//! directory is owned by one renderer process; no arbitrary path cleanup.
+//! Age is insertion time (not time of most recent read).
+use super::{tile_cache::Key, App};
+use anyhow::{anyhow, ensure, Context, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64,Ordering}},
+    time::{Duration, SystemTime},
+};
+const MAGIC: &str = "Map Tile Studio: complete tile cache v1\n";
+const MARKER: &str = ".map-cache-format";
+const LOCK: &str = ".map-cache-lock";
+const TMP_PREFIX: &str = ".map-tmp-";
+const MAX_ENTRIES: usize = 8192;
+const MAX_FILE: u64 = 5 * 1024 * 1024;
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+const HEADER_BYTES: u64 = 32;
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes { write!(&mut out, "{b:02x}").unwrap(); }
+    out
+}
+fn hash(bytes: &[u8]) -> String { hex(&Sha256::digest(bytes)) }
+fn part(h: &mut Sha256, data: &[u8]) {
+    h.update((data.len() as u64).to_le_bytes());
+    h.update(data);
+}
+fn digest_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = [0; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 { break; }
+        hash.update(&buf[..n]);
+    }
+    Ok(hex(&hash.finalize()))
+}
+fn hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn owned_entry(s: &str) -> bool {
+    s.strip_suffix(".bin").and_then(|x| x.split_once('.')).is_some_and(|(a,b)| hex64(a) && hex64(b))
+}
+fn owned_temp(s: &str) -> bool {
+    s.strip_prefix(TMP_PREFIX).is_some_and(|p| p.len() == 12 && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+fn fresh(at: SystemTime, ttl: Duration) -> bool {
+    at.elapsed().is_ok_and(|age| age < ttl)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode { Write, ReadWrite }
+impl Mode {
+    fn label(self) -> &'static str { match self { Self::Write => "write", Self::ReadWrite => "read-write" } }
+}
+#[derive(Clone)]
+struct Entry { size:u64, at:SystemTime }
+#[derive(Default)]
+struct Index {
+    entries: HashMap<String,Entry>,
+    bytes:u64,
+    hits:u64, misses:u64, writes:u64, errors:u64,
+}
+
+pub(super) struct DiskCache {
+    root:PathBuf, _lock:File, namespace:String, mode:Mode, quota:u64, ttl:Duration,
+    index:Mutex<Index>, io:Arc<tokio::sync::Semaphore>, generation:AtomicU64, degraded:AtomicBool,
+}
+#[derive(Clone)]
+pub(super) struct Binding {
+    cache:Arc<DiskCache>, scope:String,
+}
+impl DiskCache {
+    /// Invalid settings are explicit startup errors; an unavailable cache
+    /// directory or a second process degrades to the existing online path.
+    pub(super) fn configured(config:&Path, public:bool)->Result<Option<Arc<Self>>> {
+        let mode = match std::env::var("MAP_DISK_TILE_CACHE_MODE").unwrap_or_else(|_|"off".into()).as_str() {
+            "off"=>return Ok(None),
+            "write"=>Mode::Write, "read-write"=>Mode::ReadWrite,
+            _=>return Err(anyhow!("MAP_DISK_TILE_CACHE_MODE must be off, write or read-write")),
+        };
+        if public { return Ok(None); }
+        let epoch=std::env::var("MAP_DISK_TILE_CACHE_EPOCH").unwrap_or_default();
+        ensure!(!epoch.is_empty() && epoch.len()<=128 && !epoch.chars().any(char::is_control),
+            "enabled disk tile cache requires MAP_DISK_TILE_CACHE_EPOCH (1..128 characters)");
+        let quota = configured_number("MAP_DISK_TILE_CACHE_MAX_MIB",512,16,16384)? * 1024*1024;
+        let ttl = Duration::from_secs(configured_number("MAP_DISK_TILE_CACHE_TTL_SECS",30,1,86400)?);
+        let path=PathBuf::from(std::env::var("MAP_DISK_TILE_CACHE_DIR").context("MAP_DISK_TILE_CACHE_DIR required")?);
+        let result=(||->Result<Self>{
+            // The namespace binds an exact engine build and base configuration.
+            // No credential values are serialized into the cache metadata.
+            let mut identity=Sha256::new();
+            let executable=digest_file(&std::env::current_exe()?)?;
+            let configuration=digest_file(config)?;
+            for bytes in [epoch.as_bytes(), executable.as_bytes(), configuration.as_bytes()] {
+                part(&mut identity,bytes);
+            }
+            Self::open(path, hex(&identity.finalize()), mode, quota, ttl)
+        })();
+        match result {
+            Ok(cache)=>Ok(Some(Arc::new(cache))),
+            Err(_)=> {
+                tracing::warn!("persistent tile cache unavailable; online rendering retained");
+                Ok(None)
+            }
+        }
+    }
+    fn open(root:PathBuf, namespace:String, mode:Mode, quota:u64, ttl:Duration)->Result<Self> {
+        if !root.exists() {
+            let mut builder=fs::DirBuilder::new();
+            #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
+            builder.create(&root)?;
+        }
+        let m=fs::symlink_metadata(&root)?;
+        ensure!(m.is_dir()&&!m.file_type().is_symlink(),"cache directory must not be a symlink");
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(m.permissions().mode()&0o077==0,"cache directory must be private (0700)");
+        }
+        let root=root.canonicalize()?;
+        let marker=root.join(MARKER);
+        if !marker.exists() {
+            ensure!(fs::read_dir(&root)?.next().is_none(),"unmarked cache directory must be empty");
+            let mut f=OpenOptions::new().create_new(true).write(true).open(&marker)?;
+            f.write_all(MAGIC.as_bytes())?; f.sync_all()?;
+        }
+        let marker_meta=fs::symlink_metadata(&marker)?;
+        ensure!(marker_meta.is_file()&&!marker_meta.file_type().is_symlink()&&marker_meta.len()==MAGIC.len() as u64,
+            "invalid cache marker");
+        ensure!(fs::read_to_string(&marker)?==MAGIC,"unknown cache format");
+        let lp=root.join(LOCK);
+        if let Ok(meta)=fs::symlink_metadata(&lp) {
+            ensure!(meta.is_file()&&!meta.file_type().is_symlink(),"invalid cache lock file");
+        }
+        let lock=OpenOptions::new().create(true).read(true).write(true).truncate(false).open(lp)?;
+        lock.try_lock().map_err(|_|anyhow!("cache already in use"))?;
+        let mut state=Index::default();
+        for (i,item) in fs::read_dir(&root)?.enumerate() {
+            ensure!(i<2*MAX_ENTRIES+64,"cache directory entry bound exceeded");
+            let item=item?;
+            let name=item.file_name();
+            let Some(name)=name.to_str() else {continue};
+            let meta=fs::symlink_metadata(item.path())?;
+            if !meta.is_file() || meta.file_type().is_symlink() { continue; }
+            if owned_temp(name) {
+                // A killed process may leave one uncommitted managed tempfile.
+                fs::remove_file(item.path())?; continue
+            }
+            if !owned_entry(name) {continue}
+            let at=meta.modified()?;
+            if meta.len()<HEADER_BYTES+8 || meta.len()>MAX_FILE || !fresh(at,ttl) {
+                fs::remove_file(item.path())?; continue
+            }
+            state.bytes=state.bytes.checked_add(meta.len()).context("disk cache size overflow")?;
+            state.entries.insert(name.to_owned(),Entry{size:meta.len(),at});
+        }
+        let cache=Self{root,_lock:lock,namespace,mode,quota,ttl,index:Mutex::new(state),io:Arc::new(tokio::sync::Semaphore::new(4)),generation:AtomicU64::new(0),degraded:AtomicBool::new(false)};
+        {
+            let mut i=cache.index.lock().unwrap();
+            while i.bytes>quota || i.entries.len()>MAX_ENTRIES {
+                ensure!(cache.evict(&mut i),"could not enforce disk cache quota");
+            }
+        }
+        Ok(cache)
+    }
+    pub(super) fn bind(self:&Arc<Self>, app:&App, draft:&map_tile_render_gpu::project::ProjectDraft, revision:Option<&str>)->Option<Binding> {
+        // A non-versioned/damaged project is never admitted to persistent storage.
+        let revision=revision?;
+        let project=app.project_slug.as_ref()?;
+        let mut h=Sha256::new();
+        for v in [self.namespace.as_str(),project.as_str(),revision,app.backend.as_str(),app.adapter.as_deref().unwrap_or("")] {
+            part(&mut h,v.as_bytes());
+        }
+        // Canonical JSON includes materialized style, filters and complete
+        // layer order. Revisions survive restarts, while saves/rollbacks rotate.
+        let bytes=serde_json::to_vec(&serde_json::to_value(draft).ok()?).ok()?;
+        part(&mut h,&bytes);
+        for layer in &app.layers {
+            if let Some(dsn)=layer.dsn.as_deref() {
+                let db:tokio_postgres::Config=dsn.parse().ok()?;
+                db.get_user()?; // implicit OS roles are not a stable persistent namespace
+                // Distinguish endpoints, roles, schemas/options; never hash
+                // password values or expose a connection string.
+                let visible_identity=format!("{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                    db.get_hosts(),db.get_hostaddrs(),db.get_ports(),db.get_user(),db.get_dbname(),db.get_options());
+                part(&mut h,visible_identity.as_bytes());
+            }
+            if let Some(path)=&layer.cfg.path {
+                let meta=fs::metadata(path).ok()?;
+                part(&mut h,format!("{:?}|{}|{:?}",path,meta.len(),meta.modified().ok()?).as_bytes());
+            }
+        }
+        Some(Binding{cache:self.clone(),scope:hex(&h.finalize())})
+    }
+    fn delete(&self,i:&mut Index,name:&str)->bool {
+        let Some(entry)=i.entries.get(name) else {return true};
+        match fs::remove_file(self.root.join(name)) {
+            Ok(())=>{},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(_)=>{i.errors+=1; self.degraded.store(true,Ordering::Relaxed); return false}
+        }
+        i.bytes-=entry.size;
+        i.entries.remove(name);
+        true
+    }
+    fn evict(&self,i:&mut Index)->bool {
+        let oldest=i.entries.iter().min_by_key(|(_,e)|e.at).map(|(n,_)|n.clone());
+        oldest.is_some_and(|n|self.delete(i,&n))
+    }
+    fn get(&self, name:&str)->Option<Arc<Vec<u8>>> {
+        let mut i=self.index.lock().ok()?;
+        if self.degraded.load(Ordering::Relaxed){return None;}
+        let Some(entry)=i.entries.get(name).cloned() else {i.misses+=1; return None};
+        if !fresh(entry.at,self.ttl) {
+            self.delete(&mut i,name); i.misses+=1; return None;
+        }
+        let result=(||->Result<Vec<u8>>{
+            let path=self.root.join(name);
+            let meta=fs::symlink_metadata(&path)?;
+            ensure!(meta.is_file()&&!meta.file_type().is_symlink()&&meta.len()==entry.size,"invalid cache file");
+            let mut bytes=Vec::new();
+            File::open(path)?.take(MAX_FILE+1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() as u64==entry.size,"cache size mismatch");
+            let payload=bytes.get(HEADER_BYTES as usize..).context("cache header")?;
+            ensure!(payload.starts_with(PNG_MAGIC),"cache PNG signature");
+            let mut check=Sha256::new();
+            part(&mut check,name.as_bytes()); check.update(payload);
+            ensure!(&bytes[..HEADER_BYTES as usize]==&check.finalize()[..],"cache checksum mismatch");
+            Ok(payload.to_vec())
+        })();
+        match result {
+            Ok(data)=>{i.hits+=1; Some(Arc::new(data))},
+            Err(_)=>{i.errors+=1; self.delete(&mut i,name); i.misses+=1; None}
+        }
+    }
+    fn put(&self,name:&str,generation:u64,bytes:&[u8]) {
+        let Ok(mut i)=self.index.lock() else {return;};
+        let size=bytes.len() as u64 + HEADER_BYTES;
+        if generation!=self.generation.load(Ordering::Relaxed) || size>MAX_FILE || size>self.quota || !bytes.starts_with(PNG_MAGIC){return;}
+        if !self.delete(&mut i,name){return;}
+        // Reserve before allocating temp space; never exceed managed quota.
+        while i.entries.len()>=MAX_ENTRIES || i.bytes>self.quota-size {
+            if !self.evict(&mut i){return;}
+        }
+        let result=(||->Result<Entry>{
+            let mut f=tempfile::Builder::new().prefix(TMP_PREFIX).rand_bytes(12).tempfile_in(&self.root)?;
+            let mut digest=Sha256::new(); part(&mut digest,name.as_bytes()); digest.update(bytes);
+            f.write_all(&digest.finalize())?;f.write_all(bytes)?;f.as_file().sync_all()?;
+            let at=f.as_file().metadata()?.modified()?;
+            f.persist_noclobber(self.root.join(name)).map_err(|_|anyhow!("cache entry collision"))?;
+            Ok(Entry{size,at})
+        })();
+        match result {
+            Ok(entry)=>{i.bytes+=size;i.entries.insert(name.to_owned(),entry);i.writes+=1;},
+            Err(_)=>i.errors+=1,
+        }
+    }
+}
+fn configured_number(name:&str, default:u64,min:u64,max:u64)->Result<u64>{
+    let value=std::env::var(name).map(|v|v.parse::<u64>()).unwrap_or(Ok(default)).map_err(|_|anyhow!("invalid {name}"))?;
+    ensure!((min..=max).contains(&value),"invalid {name} range"); Ok(value)
+}
+impl Binding {
+    fn name(&self,key:&Key)->String {
+        // Key includes viewport span, renderer, draw order, priorities and
+        // collision buffer. Binary fingerprint prevents schema drift.
+        format!("{}.{}.bin",self.scope,hash(format!("{key:?}").as_bytes()))
+    }
+    pub(super) fn write_only(&self)->bool { self.cache.mode==Mode::Write }
+    pub(super) fn generation(&self)->u64 {
+        self.cache.generation.load(Ordering::Relaxed)
+    }
+    pub(super) async fn lookup(&self,key:&Key)->Option<Arc<Vec<u8>>> {
+        if self.write_only(){return None;}
+        let name=self.name(key);let cache=self.cache.clone();
+        let permit=cache.io.clone().try_acquire_owned().ok()?;
+        tokio::task::spawn_blocking(move||{let _permit=permit;cache.get(&name)}).await.ok().flatten()
+    }
+    pub(super) async fn store(&self,key:&Key,ticket:u64,bytes:Arc<Vec<u8>>) {
+        let name=self.name(key);let cache=self.cache.clone();
+        let Ok(permit)=cache.io.clone().try_acquire_owned() else{return;};
+        let _=tokio::task::spawn_blocking(move||{let _permit=permit;cache.put(&name,ticket,&bytes)}).await;
+    }
+    pub(super) async fn forget(&self,key:&Key) {
+        let name=self.name(key);let cache=self.cache.clone();
+        let _=tokio::task::spawn_blocking(move||{
+            if let Ok(mut i)=cache.index.lock(){cache.generation.fetch_add(1,Ordering::Relaxed);cache.delete(&mut i,&name);}
+        }).await;
+    }
+    pub(super) async fn clear(&self)->Option<(usize,usize)> {
+        let binding=self.clone();
+        let permit=binding.cache.io.clone().try_acquire_owned().ok()?;
+        tokio::task::spawn_blocking(move||{
+            let _permit=permit;
+            let mut i=binding.cache.index.lock().ok()?;
+            binding.cache.generation.fetch_add(1,Ordering::Relaxed);
+            let names=i.entries.keys().filter(|n|n.starts_with(binding.scope.as_str())).cloned().collect::<Vec<_>>();
+            let removed=names.iter().filter(|n|binding.cache.delete(&mut i,n)).count();
+            Some((removed,names.len()-removed))
+        }).await.ok().flatten()
+    }
+    pub(super) fn stats(&self)->Value {
+        let Ok(i)=self.cache.index.try_lock() else {return json!({"mode":self.cache.mode.label(),"enabled":true,"busy":true})};
+        let (entries,bytes)=i.entries.iter().filter(|(n,e)|n.starts_with(self.scope.as_str())&&fresh(e.at,self.cache.ttl))
+            .fold((0usize,0u64),|(n,b),(_,e)|(n+1,b+e.size));
+        json!({"enabled":true,"mode":self.cache.mode.label(),"ttl_seconds":self.cache.ttl.as_secs(),
+            "quota_bytes":self.cache.quota,"project_entries":entries,"project_bytes":bytes,
+            "managed_bytes":i.bytes,"degraded":self.cache.degraded.load(Ordering::Relaxed),"hits":i.hits,"misses":i.misses,"writes":i.writes,"errors":i.errors})
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use map_tile_render_gpu::tile::Tile;
+    fn key(x:u32)->Key{
+        Key::Composite{tile:Tile::new(4,x,1).unwrap(),gpu:false,layers:vec![0,1],priorities:vec![0,1],buffer_bits:4f64.to_bits()}
+    }
+    fn cache(path:&Path,quota:u64,ttl:Duration,mode:Mode)->Arc<DiskCache>{
+        Arc::new(DiskCache::open(path.into(),"test".into(),mode,quota,ttl).unwrap())
+    }
+    fn bind(cache:&Arc<DiskCache>, char:char)->Binding{
+        Binding{cache:cache.clone(),scope:char.to_string().repeat(64)}
+    }
+    fn png()->Arc<Vec<u8>>{
+        Arc::new(map_tile_render_gpu::gpu::png(&vec![0;256*256*4]).unwrap())
+    }
+    #[tokio::test]
+    async fn restart_scope_quota_corruption_and_invalidation(){
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("cache");
+        let data=png();
+        let max=(data.len() as u64+HEADER_BYTES)*2;
+        let c=cache(&path,max,Duration::from_secs(60),Mode::ReadWrite);
+        let a=bind(&c,'a'); let b=bind(&c,'b');
+        assert!(DiskCache::open(path.clone(),"test".into(),Mode::ReadWrite,max,Duration::from_secs(60)).is_err());
+        a.store(&key(1),a.generation(),data.clone()).await;
+        b.store(&key(1),b.generation(),data.clone()).await;
+        assert_eq!(&*a.lookup(&key(1)).await.unwrap(),&*data);
+        assert!(a.lookup(&key(2)).await.is_none());
+        assert_eq!(a.stats()["project_entries"],1);
+        drop((a,b,c));
+        let c=cache(&path,max,Duration::from_secs(60),Mode::ReadWrite);
+        let a=bind(&c,'a');let b=bind(&c,'b');
+        assert_eq!(&*a.lookup(&key(1)).await.unwrap(),&*data);
+        let old=a.generation();
+        assert_eq!(a.clear().await,Some((1,0)));
+        a.store(&key(1),old,data.clone()).await;
+        assert!(a.lookup(&key(1)).await.is_none());
+        assert!(b.lookup(&key(1)).await.is_some());
+        a.store(&key(2),a.generation(),data.clone()).await;
+        a.store(&key(3),a.generation(),data.clone()).await;
+        assert!(c.index.lock().unwrap().bytes<=max);
+        assert_eq!(c.index.lock().unwrap().entries.len(),2);
+        let name=a.name(&key(3)); let file=path.join(&name);
+        let mut corrupted=fs::read(&file).unwrap(); corrupted[40]^=1;fs::write(&file,corrupted).unwrap();
+        assert!(a.lookup(&key(3)).await.is_none());
+        let ticket=a.generation();a.store(&key(4),ticket,data.clone()).await;
+        a.forget(&key(4)).await;
+        a.store(&key(4),ticket,data.clone()).await;
+        assert!(a.lookup(&key(4)).await.is_none());
+        assert!(c.index.lock().unwrap().errors>=1);
+    }
+    #[tokio::test]
+    async fn write_only_and_expiry(){
+        let d=tempfile::tempdir().unwrap();let path=d.path().join("cache");
+        let c=cache(&path,1024*1024,Duration::from_millis(5),Mode::Write);
+        let b=bind(&c,'a');
+        b.store(&key(1),b.generation(),png()).await;
+        assert!(b.lookup(&key(1)).await.is_none());
+        assert_eq!(c.index.lock().unwrap().entries.len(),1);
+        drop((b,c));
+        std::thread::sleep(Duration::from_millis(30));
+        let c=cache(&path,1024*1024,Duration::from_millis(5),Mode::ReadWrite);
+        assert!(bind(&c,'a').lookup(&key(1)).await.is_none());
+        assert!(c.index.lock().unwrap().entries.is_empty());
+    }
+    #[test]
+    fn unmanaged_dir_never_cleaned(){
+        let d=tempfile::tempdir().unwrap();
+        let file=d.path().join("unrelated-user-file");
+        fs::write(&file,"untouched").unwrap();
+        assert!(DiskCache::open(d.path().into(),"test".into(),Mode::ReadWrite,1024,Duration::from_secs(1)).is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(),"untouched");
+    }
+}

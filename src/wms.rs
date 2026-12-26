@@ -495,12 +495,14 @@ async fn render_tile_at_scale(s:&Shared,p:Plan,x:u32,y:u32,layers:&[(usize,f32)]
 }
 
 async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
+    let queue=super::observability::Stage::start("wms_admission");
     let permit = s.wms_permits.clone().try_acquire_owned().map_err(|_| {
         super::ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
             "WMS renderer busy; retry".into(),
         )
     })?;
+    queue.finish("ok");
     let p = plan(&req);
     let scale = super::scale_visibility::wms(req.bbox, req.width, req.height);
     let mut mosaic = RgbaImage::new((p.x1 - p.x0 + 1) * SIZE, (p.y1 - p.y0 + 1) * SIZE);
@@ -520,6 +522,7 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
         .shared
         .clone()
         .map(|o| std::sync::Arc::new((req.layers.clone(), o)));
+    let tile_stage=super::observability::Stage::start("wms_tiles");
     let mut positions = (p.y0..=p.y1).flat_map(|y| (p.x0..=p.x1).map(move |x| (x, y)));
     let mut jobs = tokio::task::JoinSet::new();
     let worker_count=workers().small;
@@ -531,7 +534,7 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
             let s = s.clone();
             let layers = layers.clone();
             let shared = shared.clone();
-            jobs.spawn(async move {render_tile_at_scale(&s,p,x,y,&layers,shared.as_deref(),gpu,scale).await});
+            jobs.spawn(super::observability::inherited(async move {render_tile_at_scale(&s,p,x,y,&layers,shared.as_deref(),gpu,scale).await}));
         }
         let Some(result) = jobs.join_next().await else {
             break;
@@ -544,6 +547,8 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
             ((y - p.y0) * SIZE).into(),
         );
     }
+    tile_stage.finish("ok");
+    let png_stage=super::observability::Stage::start("wms_resample_png");
     let bytes = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         map_image(mosaic, req, p)
@@ -551,6 +556,7 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
     .await
     .map_err(|e| super::fail(e.into()))?
     .map_err(|e| super::fail(e.into()))?;
+    png_stage.finish("ok");
     let mut response=super::image_response(bytes);
     response.headers_mut().insert("x-map-wms-workers", worker_header(worker_count));
     Ok(response)
@@ -679,6 +685,7 @@ async fn render_large(s:Shared,req:MapRequest,gpu:bool)->ApiResult<Response>{
     let shared=req.shared.clone().map(|o|(req.layers.clone(),o));
     let temp=tempfile::tempdir().map_err(|e|super::fail(e.into()))?;
     let worker_count=workers().large;
+    let tile_stage=super::observability::Stage::start("large_wms_tiles");
     let mut rendered=stream::iter((p.y0..=p.y1).flat_map(|y|(p.x0..=p.x1).map(move|x|(x,y))))
         .map(|(x,y)|{
             let s=&s;let layers=&layers;let shared=shared.as_ref();let dir=temp.path();
@@ -697,13 +704,16 @@ async fn render_large(s:Shared,req:MapRequest,gpu:bool)->ApiResult<Response>{
         if count%100==0{tracing::info!(count,total=p.count(),"large WMS rendered tiles");}
     }
     drop(rendered);
+    tile_stage.finish("ok");
     if count!=p.count(){return Err(super::bad("incomplete large WMS rendering"));}
     // GDAL VRT is disk-backed; exact requested bounds and dimensions go into
     // a single native-resolution image, not a rescaled smaller WMS response.
     let wire=json!({"plan":{"source_zoom":p.z,"tile_range":[p.x0,p.y0,p.x1,p.y1],
         "crs":format!("EPSG:{}",req.crs),"projected_bbox":req.bbox,"map_rect":[0,0,req.width,req.height]},
         "tile_count":p.count(),"scale":scale,"transparent":req.transparent,"background":req.background});
+    let png_stage=super::observability::Stage::start("large_wms_warp_png");
     super::sheets::invoke("wms",&wire,Some(temp.path()),Duration::from_secs(600)).await?;
+    png_stage.finish("ok");
     let path=temp.path().join("map.png");
     let size=tokio::fs::metadata(&path).await.map_err(|e|super::fail(e.into()))?.len();
     if size==0 || size>MAX_LARGE_PNG_BYTES{return Err(super::bad("large WMS PNG exceeds output byte budget"));}

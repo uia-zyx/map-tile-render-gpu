@@ -15,6 +15,13 @@ pub(super) enum SourceRenderFailure {
 }
 impl From<super::ApiError> for SourceRenderFailure{fn from(e:super::ApiError)->Self{Self::Fatal(e)}}
 impl SourceRenderFailure {
+    // Retain typed source errors before reducing them to the same sanitized
+    // strict HTTP failure. All other errors still abort the composite.
+    pub fn from_source(e:anyhow::Error,source_idx:usize)->Self{
+        let kind=e.downcast_ref::<map_tile_render_gpu::source_failure::SourceFailure>().map(|f|f.0);
+        let strict=super::fail(e);
+        match kind{Some(kind)=>Self::Recoverable{kind,source_idx,strict},None=>Self::Fatal(strict)}
+    }
     pub fn strict(self)->super::ApiError{match self{Self::Recoverable{strict,..}|Self::Fatal(strict)=>strict}}
     pub fn recoverable(&self)->Option<(SourceFailureKind,usize)>{match self{Self::Recoverable{kind,source_idx,..}=>Some((*kind,*source_idx)),Self::Fatal(_)=>None}}
 }

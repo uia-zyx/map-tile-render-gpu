@@ -88,15 +88,19 @@ jobs:
           MAP_TILE_TEST_PG_STAT_STATEMENTS=1 MAP_POSTGIS_QUERY_CACHE_TTL_SECS=30 cargo test --locked live_projects::tests::postgis_query_cache_real_readonly_fixture_if_configured -- --nocapture
           cargo build --locked --features ai-provider
           /usr/bin/python3 tests/postgis_zoom_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/observability_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/wmts_http_smoke.py target/debug/map-tile-render-gpu --postgis
           /usr/bin/python3 tests/project_ai_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/style_expressions_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/symbol_passes_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/linked_styles_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/workspace_browser_fixture.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/feature_info_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           docker exec "$container" psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c 'CREATE DATABASE map_diagnostics_second TEMPLATE map_test;'
           export MAP_TILE_TEST_DIAGNOSTICS_SECOND_DSN="${MAP_TILE_TEST_POSTGIS_DSN/dbname=map_test/dbname=map_diagnostics_second}"
           /usr/bin/python3 tests/partial_composite_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
+          /usr/bin/python3 tests/raster_failure_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/postgis_connect_retry_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_dem_http_smoke.py target/debug/map-tile-render-gpu
       - run: 'cargo test --locked --features ai-provider ai::'
       - run: 'cargo test --locked --features ai-provider ai_chat::'
@@ -138,6 +142,7 @@ jobs:
           /usr/bin/python3 tests/project_data_upload_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/hillshade_controls_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_cache_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/disk_tile_cache_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/shared_composite_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/composite_preview_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/layer_blend_http_smoke.py target/debug/map-tile-render-gpu

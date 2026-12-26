@@ -5,8 +5,8 @@ import type {ProjectDraft,ProjectNode,ProjectSource,Style,Layer,Catalog,ScaleRan
 import {validScaleRange,intersectScaleRanges} from "./domain";
 export type ActiveInputs={configured:Layer[];catalog:Catalog};
 export type AssetRef={path:string;size_bytes:number};
-export type UploadedAsset=AssetRef&{created:boolean;metadata:{kind:'vector';feature_count:number;geometry_type:string;crs:string;imported_from?:{format:'geopackage';layer:string;source_crs:string;source_sha256:string}}|{kind:'raster';width:number;height:number;bands:number;bounds_wgs84:number[]}};
-export const DATASET_FORMATS='.geojson,.gpkg,.tif,.tiff';
+export type UploadedAsset=AssetRef&{created:boolean;metadata:{kind:'vector';feature_count:number;geometry_type:string;crs:string;imported_from?:{format:'geopackage';layer:string;source_crs:string;source_sha256:string}}|{kind:'raster';width:number;height:number;bands:number;bounds_wgs84:number[]}|{kind:'raster_tiles';tile_count:number;min_zoom:number;max_zoom:number;format:string;bounds_wgs84:number[]}};
+export const DATASET_FORMATS='.geojson,.gpkg,.tif,.tiff,.mbtiles';
 export const isGeoPackage=(filename:string)=>/\.gpkg$/i.test(filename);
 export type GeoPackageCatalog={layers:{name:string;geometry_type:string;source_epsg:number}[];unsupported_layers:number};
 export function parseGeoPackageCatalog(value:unknown):GeoPackageCatalog{
@@ -24,16 +24,17 @@ export function assetKind(asset:AssetRef):'vector'|'raster'|'dem'|null{
  if(isDemPath(asset.path)&&asset.size_bytes<=32*1024*1024)return 'dem';
  if(asset.path.startsWith('data/')&&/\.geojson$/i.test(asset.path)&&asset.size_bytes<=8*1024*1024)return 'vector';
  if(/^(data|images)\//.test(asset.path)&&/\.tiff?$/i.test(asset.path)&&asset.size_bytes<=32*1024*1024)return 'raster';
+ if(asset.path.startsWith('images/uploads/')&&/\.mbtiles$/i.test(asset.path)&&asset.size_bytes<=32*1024*1024)return 'raster';
  return null;
 }
 export function uploadLimit(filename:string):number{
- return /\.geojson$/i.test(filename)?8*1024*1024:/\.tiff?$/i.test(filename)||isGeoPackage(filename)?32*1024*1024:0;
+ return /\.geojson$/i.test(filename)?8*1024*1024:/\.(tiff?|mbtiles)$/i.test(filename)||isGeoPackage(filename)?32*1024*1024:0;
 }
 export function assetTitle(asset:AssetRef):string{
  const basename=asset.path.split('/').pop()??asset.path;
  const name=basename.replace(/-[0-9a-f]{16}(?=\.[^.]+$)/,'');
  const revision=basename.match(/-([0-9a-f]{16})(?=\.[^.]+$)/)?.[1];
- return name+' · '+(assetKind(asset)==='vector'?translate('Вектор'):assetKind(asset)==='dem'?translate('ЦМР'):translate('Снимок'))+' · '+(asset.size_bytes/1024/1024).toFixed(2) +translate(' МБ')+(revision?' · '+revision.slice(0,6):'');
+ return name+' · '+(assetKind(asset)==='vector'?translate('Вектор'):assetKind(asset)==='dem'?translate('ЦМР'):/\.mbtiles$/i.test(asset.path)?translate('Растровые тайлы'):translate('Снимок'))+' · '+(asset.size_bytes/1024/1024).toFixed(2) +translate(' МБ')+(revision?' · '+revision.slice(0,6):'');
 }
 export function suggestedSourceId(path:string,sources:ProjectSource[]):string{
  const stem=(path.split('/').pop()??'dataset').replace(/-[0-9a-f]{16}(?=\.[^.]+$)/,'').replace(/\.[^.]+$/,'').replace(/[^a-zA-Z0-9_-]/g,'_').slice(0,40)||'dataset';

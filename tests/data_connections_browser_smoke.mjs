@@ -111,6 +111,22 @@ try{
   const active=await (await fetch(base+'/api/projects/ui')).json();
   return active.active?.sources?.length===3;
  },'actual project sources persisted');
+ if(process.argv[5]){
+  await until('!!document.querySelector(".data-structure input[type=file]")','data workspace remains open');
+  const doc=await send('DOM.getDocument',{depth:2});
+  const input=await send('DOM.querySelector',{nodeId:doc.root.nodeId,selector:'.data-structure input[type=file]'});
+  await send('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[process.argv[5]]});
+  await until('Array.from(document.querySelectorAll(".data-structure button")).some(b=>b.textContent.includes("Загрузить в библиотеку")&&!b.disabled)','actual MBTiles input');
+  await clickText('.data-structure button','Загрузить в библиотеку');
+  await until('Array.from(document.querySelectorAll(".data-structure p[role=status]")).some(e=>e.textContent.includes("3 тайлов")&&e.textContent.includes("z1–1"))','actual raster archive imported');
+  await screenshot('mbtiles-import-desktop');
+  await clickText('.data-structure button','Добавить источник');
+  await clickText('.data-structure button','Сохранить данные');
+  await waitFor(async()=>{
+   const state=await (await fetch(base+'/api/projects/ui')).json();
+   return state.active?.sources?.some(s=>s.kind==='asset'&&s.path.endsWith('.mbtiles'));
+  },'actual raster archive source persisted');
+ }
  const data=await (await fetch(base+'/api/projects/ui')).json();
  assert.deepEqual(data.active.sources.filter(s=>s.kind==='catalog').map(s=>s.source_id).sort(),['alpha-db','beta-db']);
  assert.ok(data.active.sources.find(s=>s.kind==='asset').path.endsWith('.geojson'));

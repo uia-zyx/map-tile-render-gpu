@@ -3,6 +3,7 @@
 //! All vector output uses WGS84 longitude/latitude; raster tile bounds use EPSG:3857.
 
 use crate::catalog::{self, FilterExpr, TableRef};
+use crate::source_failure::{SourceFailure,SourceFailureKind};
 use anyhow::{anyhow, ensure, Context, Result};
 use geojson::GeoJson;
 use std::{
@@ -24,6 +25,11 @@ const MAX_RASTER_SIZE: u32 = 2048;
 const MAX_RASTER_TEMP_BYTES: usize = 256 * 1024 * 1024;
 const GDAL_TIMEOUT: Duration = Duration::from_secs(30);
 const PG_TIMEOUT: Duration = Duration::from_secs(15);
+const PG_RETRY_DELAY: Duration = Duration::from_millis(100);
+// Tokio JoinHandle detaches on drop; keep the driver bound to the query future.
+struct AbortConnection(tokio::task::JoinHandle<()>);
+impl Drop for AbortConnection { fn drop(&mut self){ self.0.abort(); } }
+
 const MAX_MERCATOR: f64 = 20_037_508.342_789_244;
 
 fn local_file(path: &Path) -> Result<PathBuf> {
@@ -111,7 +117,7 @@ fn arg(value: impl ToString) -> OsString {
 /// Spawn GDAL/OGR without a shell, with limited diagnostic output, low parallelism,
 /// and cancellation on timeout. Errors intentionally don't leak configured paths.
 async fn gdal(program: &str, args: Vec<OsString>, tmp: &Path, max_temp: usize) -> Result<()> {
-    gdal_run(program, args, tmp, max_temp, false).await
+    gdal_run(program, args, tmp, max_temp, false, false).await
 }
 async fn gdal_run(
     program: &str,
@@ -119,6 +125,7 @@ async fn gdal_run(
     tmp: &Path,
     max_temp: usize,
     reject_diagnostic: bool,
+    raster_deadline: bool,
 ) -> Result<()> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -192,7 +199,7 @@ async fn gdal_run(
         tokio::select! { result = wait => result, result = monitor => result }
     })
     .await
-    .map_err(|_| anyhow!("{program} exceeded time limit"))?
+    .map_err(|_| if raster_deadline {SourceFailure(SourceFailureKind::RasterTimeout).into()} else {anyhow!("{program} exceeded time limit")})?
     .map_err(|_| anyhow!("{program} failed or exceeded temporary size budget"))?;
     ensure!(
         result.0.success() && !(reject_diagnostic && result.1),
@@ -366,7 +373,7 @@ pub async fn encode_mvt(tile: crate::tile::Tile, geometry: &GeoJson) -> Result<V
         arg("-dsco"),
         arg(format!("TEMPORARY_DB={}", db.display())),
     ];
-    gdal_run("ogr2ogr", args, temp.path(), MAX_MVT_TEMP, true).await?;
+    gdal_run("ogr2ogr", args, temp.path(), MAX_MVT_TEMP, true, false).await?;
     let tile_file = output.join("0/0/0.pbf");
     match tokio::fs::metadata(&tile_file).await {
         Ok(meta) => {
@@ -682,15 +689,26 @@ async fn postgis_geojson_impl(
         filter.validate()?;
     }
     let (schema, table, geom) = table_parts(table, geometry_column)?;
-    let (mut client, connection) = timeout(PG_TIMEOUT, tokio_postgres::connect(dsn, NoTls))
-        .await
+    let connect_stage = crate::observability::Stage::start("postgis_connect");
+    // One short reattempt only for a typed transport/database-unavailable
+    // failure, under the same 15s total connect budget. No retry for auth,
+    // permission, malformed DSN, protocol or a potentially expensive query.
+    let (mut client, connection) = timeout(PG_TIMEOUT, async {
+        let first = tokio_postgres::connect(dsn, NoTls).await;
+        if first.as_ref().err().is_some_and(|e|crate::source_failure::classify_driver(e,DriverPhase::Connect)==Some(SourceFailureKind::ConnectionUnavailable)) {
+            tokio::time::sleep(PG_RETRY_DELAY).await;
+            tokio_postgres::connect(dsn, NoTls).await
+        }else{first}
+    }).await
         .map_err(|_| SourceFailure(SourceFailureKind::ConnectionUnavailable))?
         .map_err(|e| driver_failure(e,DriverPhase::Connect,"PostGIS connection failed"))?;
+    connect_stage.finish("ok");
     // Never log a driver error, because it can contain connection details.
-    let task = tokio::spawn(async move {
+    let task = AbortConnection(tokio::spawn(async move {
         let _ = connection.await;
-    });
+    }));
     let outcome = timeout(PG_TIMEOUT, async {
+        let metadata_stage = crate::observability::Stage::start("postgis_metadata");
         let tx = client.build_transaction().read_only(true).start().await
             .map_err(|e| driver_failure(e,DriverPhase::Metadata,"PostGIS read-only transaction failed"))?;
         tx.batch_execute("SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;")
@@ -746,19 +764,27 @@ async fn postgis_geojson_impl(
             at
         });
         let query=spatial_query_filtered_with_simplification(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter);
+        metadata_stage.finish("ok");
+        let query_stage=crate::observability::Stage::start("postgis_query");
         let row=tx.query_one(&query,&params)
             .await.map_err(|e| driver_failure(e,DriverPhase::Query,"PostGIS tile query failed or timed out"))?;
+        query_stage.finish("ok");
         let n: i64 = row.try_get(0).map_err(|_| anyhow!("PostGIS invalid tile count"))?;
         let total: i64 = row.try_get(1).map_err(|_| anyhow!("PostGIS invalid tile size"))?;
-        if n>MAX_TILE_FEATURES || total>size_limit{return Err(anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)).context(format!("PostGIS tile exceeds feature/byte budget; zoom in (selected features: {n}, selected bytes: {total}; limits: {MAX_TILE_FEATURES}, {size_limit})")));}
+        if n>MAX_TILE_FEATURES || total>size_limit{
+            tracing::warn!(target: crate::observability::TARGET,request_id=crate::observability::request_id(),
+                selected_features=n,selected_bytes=total,feature_limit=MAX_TILE_FEATURES,byte_limit=size_limit,error_class="feature_budget","postgis_budget");
+            return Err(anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)).context(format!("PostGIS tile exceeds feature/byte budget; zoom in (selected features: {n}, selected bytes: {total}; limits: {MAX_TILE_FEATURES}, {size_limit})")));}
         let collection: String = row.try_get(2).map_err(|_| anyhow!("PostGIS invalid GeoJSON response"))?;
         if collection.len()>MAX_TILE_BYTES{return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());}
+        let decode_stage=crate::observability::Stage::start("postgis_decode");
         let result = parse_postgis_tile(collection.as_bytes())?;
+        decode_stage.finish("ok");
         tx.commit().await.map_err(|e| driver_failure(e,DriverPhase::Query,"PostGIS transaction completion failed"))?;
         Ok::<PostgisTileData, anyhow::Error>(PostgisTileData { geojson: result, bytes: collection.into_bytes() })
     }).await;
     drop(client);
-    task.abort();
+    drop(task);
     outcome.map_err(|_| SourceFailure(SourceFailureKind::QueryTimeout))?
 }
 
@@ -798,6 +824,43 @@ fn raster_args(
     args
 }
 
+// These are physical local datasets only. A missing file with an unsupported
+// path/scheme is not a recoverable data outage. Do not infer errors from GDAL
+// stderr or redact arbitrary fatal errors into this typed classification.
+fn is_local_raster_path(path:&Path)->bool {
+    let name=path.to_string_lossy();
+    !name.contains("://") && !name.starts_with("/vsi") && matches!(extension(path).as_deref(),
+        Some("tif"|"tiff"|"img"|"jp2"|"asc"|"png"|"jpg"|"jpeg"|"webp"|"gpkg"|"mbtiles"))
+}
+fn raster_path(path:&Path)->Result<PathBuf>{
+    let resolved=path.canonicalize().map_err(|e|{
+        if e.kind()==std::io::ErrorKind::NotFound && is_local_raster_path(path) {
+            SourceFailure(SourceFailureKind::RasterUnavailable).into()
+        }else{anyhow!("configured raster source file is unavailable")}
+    })?;
+    ensure!(is_local_raster_path(&resolved),"unsupported configured raster format");
+    let meta=std::fs::metadata(&resolved).map_err(|e|{
+        if e.kind()==std::io::ErrorKind::NotFound {SourceFailure(SourceFailureKind::RasterUnavailable).into()}
+        else{anyhow!("configured raster source metadata unavailable")}
+    })?;
+    ensure!(meta.is_file(),"configured raster source must be a regular local file");
+    if meta.len()==0 {return Err(SourceFailure(SourceFailureKind::RasterEmpty).into());}
+    Ok(resolved)
+}
+/// A configured raster may be temporarily absent at startup. Other path,
+/// file-type and permission failures remain fatal. Project uploads keep their
+/// separate strict validation and asset ownership checks.
+pub fn validate_configured_raster(path:&Path)->Result<()>{
+    match raster_path(path){
+        Ok(_)=>Ok(()),
+        Err(e) if matches!(e.downcast_ref::<SourceFailure>().map(|f|f.0),Some(SourceFailureKind::RasterUnavailable|SourceFailureKind::RasterEmpty))=>Ok(()),
+        Err(e)=>Err(e),
+    }
+}
+async fn raster_gdal(program:&str,args:Vec<OsString>,tmp:&Path)->Result<()>{
+    gdal_run(program,args,tmp,MAX_RASTER_TEMP_BYTES,false,true).await
+}
+
 async fn raster_impl(
     path: &Path,
     bounds: [f64; 4],
@@ -812,26 +875,7 @@ async fn raster_impl(
         (1..=MAX_RASTER_SIZE).contains(&size),
         "tile dimension must be 1..={MAX_RASTER_SIZE}"
     );
-    let path = local_file(path)?;
-    ensure!(
-        matches!(
-            extension(&path).as_deref(),
-            Some(
-                "tif"
-                    | "tiff"
-                    | "img"
-                    | "jp2"
-                    | "asc"
-                    | "png"
-                    | "jpg"
-                    | "jpeg"
-                    | "webp"
-                    | "gpkg"
-                    | "mbtiles"
-            )
-        ),
-        "unsupported configured raster format"
-    );
+    let path = raster_path(path)?;
     let temp = tempfile::tempdir()?;
     let warped = temp.path().join("warped.tif");
     // Render a one-pixel elevation halo for continuous hillshade gradients
@@ -844,7 +888,7 @@ async fn raster_impl(
     } else {
         (bounds, size)
     };
-    gdal(
+    raster_gdal(
         "gdalwarp",
         raster_args(
             &path,
@@ -855,7 +899,6 @@ async fn raster_impl(
             hillshade.is_some_and(|s| s.blend == crate::hillshade::HillshadeBlend::Overlay),
         ),
         temp.path(),
-        MAX_RASTER_TEMP_BYTES,
     )
     .await?;
     let source = if let Some(shade_flags) = shade_flags {
@@ -868,7 +911,7 @@ async fn raster_impl(
             arg("GTiff"),
         ];
         args.extend(shade_flags.into_iter().map(arg));
-        gdal("gdaldem", args, temp.path(), MAX_RASTER_TEMP_BYTES).await?;
+        raster_gdal("gdaldem", args, temp.path()).await?;
         shade
     } else {
         warped
@@ -879,11 +922,10 @@ async fn raster_impl(
         translate.extend([arg("-srcwin"), arg(1), arg(1), arg(size), arg(size)]);
     }
     translate.extend([source.as_os_str().to_owned(), png.as_os_str().to_owned()]);
-    gdal(
+    raster_gdal(
         "gdal_translate",
         translate,
         temp.path(),
-        MAX_RASTER_TEMP_BYTES,
     )
     .await?;
     let data = read_limited(&png, MAX_TILE_BYTES)?;
@@ -975,6 +1017,34 @@ mod tests {
         fs::write(&file, b"broken").unwrap();
         assert!(load_geojson(&file).is_err());
         assert!(load_geojson(Path::new("https://example.com/data.geojson")).is_err());
+    }
+
+    #[test]
+    fn raster_unavailability_is_typed_but_security_and_invalid_paths_are_not(){
+        let d=tempfile::tempdir().unwrap();
+        let missing=d.path().join("missing.tif");
+        let kind=|path:&Path|raster_path(path).unwrap_err().downcast_ref::<SourceFailure>().map(|f|f.0);
+        assert_eq!(kind(&missing),Some(SourceFailureKind::RasterUnavailable));
+        assert!(validate_configured_raster(&missing).is_ok());
+        fs::write(&missing,[]).unwrap();
+        assert_eq!(kind(&missing),Some(SourceFailureKind::RasterEmpty));
+        assert!(validate_configured_raster(&missing).is_ok());
+        let directory=d.path().join("directory.tif");fs::create_dir(&directory).unwrap();
+        for path in [&directory,&d.path().join("unknown.vrt"),Path::new("/vsicurl/https://example.invalid/a.tif")]{
+            assert_eq!(kind(path),None);assert!(validate_configured_raster(path).is_err());
+        }
+        fs::write(&missing,b"nonempty").unwrap();
+        assert_eq!(raster_path(&missing).unwrap(),missing.canonicalize().unwrap());
+    }
+    #[tokio::test]
+    async fn cancellation_aborts_owned_connection_task(){
+        let (opened,ready)=tokio::sync::oneshot::channel();
+        let (closed,done)=tokio::sync::oneshot::channel::<()>();
+        let guard=AbortConnection(tokio::spawn(async move{
+            let _marker=closed;opened.send(()).unwrap();std::future::pending::<()>().await;
+        }));
+        ready.await.unwrap();drop(guard);
+        assert!(timeout(Duration::from_secs(1),done).await.unwrap().is_err());
     }
 
     #[test]

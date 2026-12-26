@@ -55,7 +55,7 @@ export function normalizeStyleExpressions(v:unknown):StyleExpressions|null{
 }
 /** Incompatible advanced features are deliberately not silently discarded. */
 export function expressionConflicts(s:Style):string[]{
- const fields:[unknown,string][]=[[s.feature_fill,'Категориальная заливка'],[s.pattern,'Узор'],[s.spatial_mask,'Пространственная маска'],[s.hatch,'Штриховка полигона'],[s.casing,'Обводка линии'],[s.line_options,'Расширенные настройки линий'],[s.road_attributes||s.road_options,'Оформление дорог по OSM-тегам'],[s.building_aggregation||s.generalization?.aggregate_buildings,'Группировка полигонов'],[s.point_asset,'Изображение знака'],[s.civil_symbols,'Автоматические гражданские условные знаки']];
+ const fields:[unknown,string][]=[[s.symbol_passes,'Проходы символов'],[s.feature_fill,'Категориальная заливка'],[s.pattern,'Узор'],[s.spatial_mask,'Пространственная маска'],[s.hatch,'Штриховка полигона'],[s.casing,'Обводка линии'],[s.line_options,'Расширенные настройки линий'],[s.road_attributes||s.road_options,'Оформление дорог по OSM-тегам'],[s.building_aggregation||s.generalization?.aggregate_buildings,'Группировка полигонов'],[s.point_asset,'Изображение знака'],[s.civil_symbols,'Автоматические гражданские условные знаки']];
  return fields.filter(([value])=>!!value).map(([,label])=>label);
 }
 export function hasExpressions(s:Style):boolean{return !!s.expressions&&Object.keys(s.expressions).length>0;}

@@ -80,6 +80,9 @@ describe('project file library',()=>{
   expect(uploadLimit('map.TIFF')).toBe(32*1024*1024);
   expect(uploadLimit('map.zip')).toBe(0);
   expect(uploadLimit('map.GPKG')).toBe(32*1024*1024);
+  expect(uploadLimit('map.MBTILES')).toBe(32*1024*1024);
+  expect(assetKind({path:'images/uploads/tiles-1234567890abcdef.mbtiles',size_bytes:100})).toBe('raster');
+  expect(assetKind({path:'images/uploads/tiles.mbtiles',size_bytes:32*1024*1024+1})).toBeNull();
   expect(parseGeoPackageCatalog({layers:[{name:'parks',geometry_type:'POLYGON',source_epsg:3857}],unsupported_layers:0}).layers[0].name).toBe('parks');
   expect(()=>parseGeoPackageCatalog({layers:[{name:'parks',geometry_type:'POLYGON',source_epsg:0}],unsupported_layers:0})).toThrow();
   expect(assetTitle({path:'images/uploads/photo-1234567890abcdef.tif',size_bytes:100})).toContain('photo.tif · Снимок');

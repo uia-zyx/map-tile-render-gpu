@@ -730,7 +730,7 @@ pub(crate) async fn import_project_dem(
         .map_err(|_|TerrainError(StatusCode::GATEWAY_TIMEOUT,"terrain processing timed out"))??;
     let size=bytes.len();
     let (path,created)=tokio::task::spawn_blocking(move||store.persist_dem_upload(&key,&query.name,&bytes))
-        .await.map_err(|_|failed())?.map_err(|e|{tracing::debug!(error=%e,"DEM asset storage refused"); TerrainError(StatusCode::CONFLICT,"project data limit or asset conflict; no file was overwritten")})?;
+        .await.map_err(|_|failed())?.map_err(|_e|{tracing::debug!("DEM asset storage refused"); TerrainError(StatusCode::CONFLICT,"project data limit or asset conflict; no file was overwritten")})?;
     Ok(Json(json!({"path":path,"size_bytes":size,"created":created,"metadata":{
         "kind":"dem","width":checked.width,"height":checked.height,"bands":1,"bounds_wgs84":checked.bounds,
         "target_epsg":checked.epsg,"units":"metres","min_elevation":checked.min,"max_elevation":checked.max
@@ -763,10 +763,10 @@ pub(crate) async fn derive_project_dem(
         let name=if r.tool==Tool::Contours{"dem-contours.geojson"}else{"dem-color-relief.tif"};
         let output=process(&dem,r,false).await?;
         map_tile_render_gpu::project::ProjectStore::prepare_terrain_result(name,output.bytes).await
-            .map_err(|e|{tracing::debug!(error=%e,"project terrain output rejected");bad("derived data exceeds project geometry or file limits, or is empty")})
+            .map_err(|_e|{tracing::debug!("project terrain output rejected");bad("derived data exceeds project geometry or file limits, or is empty")})
     }).await.map_err(|_|TerrainError(StatusCode::GATEWAY_TIMEOUT,"terrain processing timed out"))??;
     let value=tokio::task::spawn_blocking(move||store.persist_terrain_result(&key,asset))
-        .await.map_err(|_|failed())?.map_err(|e|{tracing::debug!(error=%e,"terrain result storage refused");TerrainError(StatusCode::CONFLICT,"project data limit or asset conflict; no file was overwritten")})?;
+        .await.map_err(|_|failed())?.map_err(|_e|{tracing::debug!("terrain result storage refused");TerrainError(StatusCode::CONFLICT,"project data limit or asset conflict; no file was overwritten")})?;
     Ok(Json(value))
 }
 
