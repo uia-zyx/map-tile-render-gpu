@@ -82,6 +82,7 @@ jobs:
           export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"
           cargo test --locked sources::tests::postgis_integration_if_configured -- --nocapture
           cargo test --locked sources::tests::postgis_zoom_budget_real_fixture_if_configured -- --nocapture
+          cargo test --locked pg_pool::tests::actual_reset_and_reuse_if_configured -- --nocapture
           cargo test --locked catalog::tests::metadata_and_preview_real_readonly_fixture_if_configured -- --nocapture
           cargo test --locked live_projects::tests::project_catalog_real_readonly_fixture_if_configured -- --nocapture
           MAP_TILE_TEST_PG_STAT_STATEMENTS=1 MAP_POSTGIS_QUERY_CACHE_TTL_SECS=30 cargo test --locked live_projects::tests::postgis_query_cache_real_readonly_fixture_if_configured -- --nocapture
@@ -98,6 +99,7 @@ jobs:
           /usr/bin/python3 tests/partial_composite_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/raster_failure_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_connect_retry_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/postgis_pool_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_dem_http_smoke.py target/debug/map-tile-render-gpu
       - run: 'cargo test --locked --features ai-provider ai::'
       - run: 'cargo test --locked --features ai-provider ai_chat::'

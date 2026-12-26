@@ -1,0 +1,74 @@
+name: PostGIS pool paired regional profile
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'validation/postgis-pool-*'
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin osmium-tool python3-pil fonts-dejavu-core fonts-dejavu-extra fonts-liberation2
+      - name: Exact release candidate and previous source connection path
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/pg-pool-profile";mkdir -p "$dir/evidence"
+          cargo build --locked --release --bin map-tile-render-gpu
+          cp target/release/map-tile-render-gpu "$dir/candidate"
+          for file in catalog sources lib; do cp "src/$file.rs" "$dir/$file.rs"; done
+          trap 'for f in catalog sources lib; do cp "$dir/$f.rs" "src/$f.rs"; done' EXIT
+          for file in catalog sources lib; do git show "2353a79bf3b289f16d95191beb1a990600464300:src/$file.rs" > "src/$file.rs"; done
+          cargo build --locked --release --bin map-tile-render-gpu
+          cp target/release/map-tile-render-gpu "$dir/baseline"
+          for file in catalog sources lib; do cp "$dir/$file.rs" "src/$file.rs"; done
+          trap - EXIT
+      - name: Import verified small real Tula extract and native release pairs
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/pg-pool-profile"
+          url=https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf
+          pbf="$dir/tula.osm.pbf"
+          verified=0
+          for attempt in 1 2; do
+            if ! curl --fail --retry 2 --max-time 180 --max-filesize 73400320 --header 'Cache-Control: no-cache' "$url?verify=$GITHUB_RUN_ID-$attempt" -o "$pbf" ||
+               ! curl --fail --retry 2 --max-time 30 --max-filesize 4096 --header 'Cache-Control: no-cache' "$url.md5?verify=$GITHUB_RUN_ID-$attempt" -o "$pbf.md5"; then continue; fi
+            md5=$(grep -Eo '[a-fA-F0-9]{32}' "$pbf.md5" | head -1)
+            if [[ "$(md5sum "$pbf" | cut -d' ' -f1)" == "$md5" ]]; then verified=1;break;fi
+          done
+          test "$verified" = 1
+          osmium extract --bbox 37.59,54.17,37.65,54.22 --strategy complete_ways -o "$dir/profile-region.osm.pbf" "$pbf"
+          sha256sum "$dir/profile-region.osm.pbf" > "$dir/evidence/source-sha256.txt"
+          cd examples
+          export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
+          export COMPOSE_PROJECT_NAME="pg-pool-profile-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export OSM_PBF="$dir/profile-region.osm.pbf" DEM_MODE=off OSM_CACHE_MB=128 OSM_THREADS=2 IMPORT_MODE=replace
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          echo "::add-mask::$MAP_READER_PASSWORD"
+          cat > "$dir/pg-profile.yml" <<'SQL'
+          services:
+            db:
+              ports:
+                - "127.0.0.1:55432:5432"
+          SQL
+          compose() { docker compose -f compose.import.yml -f "$dir/pg-profile.yml" "$@"; }
+          trap 'compose logs --tail 80 db; compose down -v || true' EXIT
+          compose build importer
+          compose run --rm -T importer
+          generation=$(cat store/generations/active)
+          export MAP_REGION_DSN="host=127.0.0.1 port=55432 dbname=regional user=region_reader password=$MAP_READER_PASSWORD sslmode=disable"
+          /usr/bin/python3 ../tests/postgis_pool_profile.py "$dir/baseline" "$dir/candidate" "store/generations/$generation/style/config.json" "$dir/evidence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: postgis-pool-paired-profile
+          path: ${{ runner.temp }}/pg-pool-profile/evidence
+          if-no-files-found: warn
