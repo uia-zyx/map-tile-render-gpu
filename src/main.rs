@@ -17,6 +17,7 @@ mod mvt;
 mod pdf_reference;
 mod request_guard;
 mod source_cache;
+mod scene_cache;
 mod parent_vector_cache;
 mod parent_native_geos;
 mod parent_vector_disk;
@@ -601,10 +602,10 @@ impl App {
                     let dynamic = if local.is_none() {
                         if let Some(settings)=&l.cfg.vector_mbtiles {
                             let path=l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?;
-                            Some(vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?)
+                            Some(scene_cache::FetchedVector::plain(vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?))
                         }else{
                         let bbox = tile.lonlat_bounds(s.query_padding_for_zoom(tile.z));
-                        let j = source_cache::fetch_group_diagnostic_with_tile(
+                        let j = source_cache::fetch_vector_diagnostic_with_tile(
                             self,
                             id,
                             bbox,
@@ -646,12 +647,17 @@ impl App {
                     let layer_id=l.cfg.id.clone();
                     let backend=if gpu{self.backend.clone()}else{"cpu".to_owned()};
                     let blocking_started=std::time::Instant::now();
+                    let scene_cache=self.source_cache.clone();
                     let result=tokio::task::spawn_blocking(move || -> Result<Arc<Vec<u8>>> {
                         let _permit = permit;
                         let geometry_started=std::time::Instant::now();
                         let scene = match local {
                             Some(s) => s,
-                            None => Arc::new(merge_drawing_scene(Scene::new(dynamic.context("missing dynamic vector source")?)?,overlay.as_ref())?),
+                            None => {
+                                let payload=dynamic.context("missing dynamic vector source")?;
+                                if overlay.is_some(){Arc::new(merge_drawing_scene(Scene::new(payload.into_json()?)?,overlay.as_ref())?)}
+                                else{scene_cache.scenes.prepare(payload,!fresh)?.0}
+                            },
                         };
                         let (mut base, mut geometry_style) = (None, s.clone());
                         if let Some(p) = &s.pattern {

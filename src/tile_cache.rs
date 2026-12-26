@@ -44,14 +44,14 @@ impl CacheBudget {
     }
     pub(super) fn limit(&self)->usize { self.limit }
     pub(super) fn used(&self)->usize { self.used.load(Ordering::Relaxed) }
-    fn reserve(&self, n: usize) -> bool {
+    pub(super) fn reserve(&self, n: usize) -> bool {
         self.used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(n).filter(|sum| *sum <= self.limit)
             })
             .is_ok()
     }
-    fn release(&self, n: usize) {
+    pub(super) fn release(&self, n: usize) {
         let old = self.used.fetch_sub(n, Ordering::Relaxed);
         debug_assert!(old >= n);
     }

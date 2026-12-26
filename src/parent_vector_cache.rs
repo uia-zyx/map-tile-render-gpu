@@ -267,11 +267,11 @@ impl ParentCache{
         if !disk.store(key.prefix.clone(),key.revision,key.name.clone(),block.clone()).await{self.reject(key,"disk_unavailable_or_expired");return None;}
         let b=self.insert_ram(key,block)?;self.cooldown.lock().unwrap().accept(key);self.complete.fetch_add(1,Ordering::Relaxed);Some(b)
     }
-    fn selected(&self,key:&Key,block:Arc<Vec<u8>>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>,split:bool)->Option<(GeoJson,Instant)>{
+    fn selected(&self,key:&Key,block:Arc<Vec<u8>>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>,split:bool)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
         let coverage=key.bbox();
         let result=block.get(8..).and_then(|b|read(b,bbox,coverage==bbox,selection));
         let at=self.ready(key,&block,if result.is_none(){Some("child_exact_query")}else{None});
-        let result=result.zip(at).map(|((j,count),at)|{self.geometry_proofs.fetch_add(count as u64,Ordering::Relaxed);(j,at)});
+        let result=result.zip(at).map(|((j,count),at)|{self.geometry_proofs.fetch_add(count as u64,Ordering::Relaxed);(j,at,block)});
         if result.is_some(){self.hits.fetch_add(1,Ordering::Relaxed);if split{self.adaptive_hits.fetch_add(1,Ordering::Relaxed);}}
         else{self.fallback.fetch_add(1,Ordering::Relaxed);}
         result
@@ -284,7 +284,7 @@ impl ParentCache{
             }
         }else{self.obtain(app,idx,key).await}
     }
-    pub(super) async fn fetch(&self,app:&Shared,idx:usize,tile:Tile,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,Instant)>{
+    pub(super) async fn fetch(&self,app:&Shared,idx:usize,tile:Tile,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
         let c=self.config?;
         let key=self.key(app,idx,tile)?;
         if !c.multiband(){
