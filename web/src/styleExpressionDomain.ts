@@ -66,7 +66,7 @@ export function normalizeStyleExpressions(v:unknown):StyleExpressions|null{
 }
 /** Incompatible advanced features are deliberately not silently discarded. */
 export function expressionConflicts(s:Style):string[]{
- const fields:[unknown,string][]=[[s.symbol_passes,'Проходы символов'],[s.feature_fill,'Категориальная заливка'],[s.pattern,'Узор'],[s.spatial_mask,'Пространственная маска'],[s.hatch,'Штриховка полигона'],[s.casing,'Обводка линии'],[s.line_options,'Расширенные настройки линий'],[s.road_attributes||s.road_options,'Стиль по дорожным атрибутам'],[s.building_aggregation||s.generalization?.aggregate_buildings,'Группировка полигонов'],[s.point_asset,'Изображение знака'],[s.civil_symbols,'Автоматический символ по классу']];
+ const fields:[unknown,string][]=[[s.symbol_passes,'Проходы символов'],[s.symbol?.components?.length,'Составной знак'],[s.feature_fill,'Категориальная заливка'],[s.pattern,'Узор'],[s.spatial_mask,'Пространственная маска'],[s.hatch,'Штриховка полигона'],[s.casing,'Обводка линии'],[s.line_options,'Расширенные настройки линий'],[s.road_attributes||s.road_options,'Стиль по дорожным атрибутам'],[s.building_aggregation||s.generalization?.aggregate_buildings,'Группировка полигонов'],[s.point_asset,'Изображение знака'],[s.civil_symbols,'Автоматический символ по классу']];
  return fields.filter(([value])=>!!value).map(([,label])=>label);
 }
 export function hasExpressions(s:Style):boolean{return !!s.expressions&&Object.keys(s.expressions).length>0;}

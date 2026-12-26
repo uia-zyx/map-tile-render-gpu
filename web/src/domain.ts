@@ -147,10 +147,12 @@ export function normalizeStyle(raw:unknown):Style|null{
   value.feature_zoom={field:f.field,default_range:[...f.default_range],categories:Object.fromEntries(Object.entries(f.categories).map(([k,r])=>[k,[...r]]))};
  }
  if(o.line_options===null)value.line_options=null;else if(o.line_options!==undefined){
-  if(!o.line_options||typeof o.line_options!=='object'||Array.isArray(o.line_options)||Object.keys(o.line_options).some(k=>!(k in defaultLineOptions)))return null;
+  if(!o.line_options||typeof o.line_options!=='object'||Array.isArray(o.line_options)||Object.keys(o.line_options).some(k=>!(k in defaultLineOptions)&&k!=='dash_pattern'))return null;
   const r={...defaultLineOptions,...o.line_options} as LineOptions;
   if(!['butt','round','square'].includes(r.cap)||!['round','bevel','miter'].includes(r.join)||!Number.isFinite(r.miter_limit)||r.miter_limit<1||r.miter_limit>4||!Array.isArray(r.width_stops)||r.width_stops.length>12||r.width_stops.some((v,i)=>!Array.isArray(v)||v.length!==2||!Number.isInteger(v[0])||v[0]<0||v[0]>22||!Number.isFinite(v[1])||v[1]<.25||v[1]>2||i>0&&v[0]<=r.width_stops[i-1][0]))return null;
-  value.line_options={...r,width_stops:r.width_stops.map(v=>[...v])};
+  const dash=r.dash_pattern;
+  if(dash!=null&&(!dash||typeof dash!=='object'||Array.isArray(dash)||Object.keys(dash).some(k=>!['segments','offset'].includes(k))||!Array.isArray(dash.segments)||dash.segments.length<2||dash.segments.length>8||dash.segments.length%2!==0||!dash.segments.every(n=>Number.isFinite(n)&&n>=.5&&n<=256)||!Number.isFinite(dash.offset)||Math.abs(dash.offset)>2048))return null;
+  value.line_options={...r,width_stops:r.width_stops.map(v=>[...v]),...(dash?{dash_pattern:{offset:dash.offset,segments:[...dash.segments]}}:{})};
  }
  if(o.road_options===null)value.road_options=null;else if(o.road_options!==undefined){
   if(!o.road_options||typeof o.road_options!=='object'||Array.isArray(o.road_options)||Object.keys(o.road_options).some(k=>!(k in defaultRoadOptions)))return null;
@@ -170,7 +172,12 @@ export function normalizeStyle(raw:unknown):Style|null{
  if(o.casing===null)value.casing=null;
  else if(o.casing&&typeof o.casing==='object'){const c=o.casing as NonNullable<Style['casing']>;if(rgba(c.color)&&size(c.width)&&c.width>=value.width)value.casing={color:[...c.color],width:c.width};}
  if(o.symbol===null)value.symbol=null;
- else if(o.symbol&&typeof o.symbol==='object'){const s=o.symbol as NonNullable<Style['symbol']>;if(['circle','square','triangle','diamond'].includes(s.shape)&&['center','bottom'].includes(s.anchor))value.symbol={shape:s.shape,anchor:s.anchor};}
+ else if(o.symbol&&typeof o.symbol==='object'){
+  const s=o.symbol as NonNullable<Style['symbol']>,shape=(v:unknown)=>typeof v==='string'&&['circle','square','triangle','diamond'].includes(v),range=(n:unknown,a:number,b:number)=>typeof n==='number'&&Number.isFinite(n)&&n>=a&&n<=b;
+  if(Array.isArray(s)||Object.keys(s).some(k=>!['shape','anchor','components'].includes(k))||!shape(s.shape)||!['center','bottom'].includes(s.anchor))return null;
+  if(s.components!==undefined&&(!Array.isArray(s.components)||s.components.length>8||s.components.some(c=>!c||typeof c!=='object'||Array.isArray(c)||Object.keys(c).some(k=>!['shape','radius','color','offset','angle'].includes(k))||!shape(c.shape)||!range(c.radius,1,32)||!rgba(c.color)||!Array.isArray(c.offset)||c.offset.length!==2||!c.offset.every(n=>range(n,-32,32))||!range(c.angle,0,360))))return null;
+  value.symbol={shape:s.shape,anchor:s.anchor,...(s.components?.length?{components:s.components.map(c=>({...c,color:[...c.color],offset:[...c.offset]}))}:{})};
+ }
  if(o.hatch===null)value.hatch=null;
  else if(o.hatch&&typeof o.hatch==='object'){const h=o.hatch as NonNullable<Style['hatch']>;if(rgba(h.color)&&Number.isFinite(h.spacing)&&h.spacing>=2&&h.spacing<=64&&Number.isFinite(h.width)&&h.width>=.5&&h.width<=8&&h.width<=h.spacing&&Number.isFinite(h.angle)&&h.angle>=0&&h.angle<=180)value.hatch={color:[...h.color],spacing:h.spacing,width:h.width,angle:h.angle};}
  if(o.civil_symbols!==undefined){if(typeof o.civil_symbols!=='boolean')return null;if(o.civil_symbols===true)value.civil_symbols=true;}
@@ -186,6 +193,8 @@ export function normalizeStyle(raw:unknown):Style|null{
  if(o.feature_filter===null)value.feature_filter=null;else if(o.feature_filter!==undefined){const filter=normalizeFeatureFilter(o.feature_filter);if(!filter)return null;value.feature_filter=filter;}
  if(o.expressions===null)value.expressions=null;else if(o.expressions!==undefined){const expression=normalizeStyleExpressions(o.expressions);if(!expression)return null;value.expressions=expression;}
  if(o.symbol_passes===null)value.symbol_passes=null;else if(o.symbol_passes!==undefined){const passes=normalizeSymbolPasses(o.symbol_passes);if(!passes)return null;value.symbol_passes=passes;}
+ if(value.symbol?.components?.length&&(value.expressions||value.point_asset||value.civil_symbols||value.point_outline))return null;
+ if(value.line_options?.dash_pattern&&(value.dash||value.road_attributes))return null;
  if(!validExpressionStyle(value)||!validSymbolPassStyle(value))return null;
  return value;
 }
