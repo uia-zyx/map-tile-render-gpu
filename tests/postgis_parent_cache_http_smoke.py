@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as work:
  def layer(id,table,style,minz=0,maxz=22,visible=True):return dict(id=id,title=id,kind='postgis',dsn_env='MAP_TILE_TEST_POSTGIS_DSN',table='map_tile_test.'+table,geometry_column='geom',style=style,min_zoom=minz,max_zoom=maxz,visible=visible)
  base_style={'point':[1,0,0,1],'radius':5,'generalize':False,'feature_zoom':{'field':'tags.class','default_range':[14,20],'categories':{'detail':[16,18]}}}
  detail_style={'point':[0,0,1,1],'radius':8,'generalize':False,'label':{'field':'name','size':14}}
- layers=[layer('base','parent_base',base_style),layer('detail','parent_detail',detail_style,16,18),layer('wgs','parent_wgs84',base_style),layer('cross','parent_cross',{'stroke':[1,0,0,1],'width':4,'generalize':False},visible=False),layer('dense','parent_dense',{'point':[0,1,0,1],'radius':5,'generalize':False},visible=False)]
+ layers=[layer('base','parent_base',base_style),layer('detail','parent_detail',detail_style,16,18),layer('wgs','parent_wgs84',base_style),layer('cross','parent_cross',{'stroke':[1,0,0,1],'width':4,'generalize':False},visible=False),layer('geom','parent_geom',{'fill':[0,0.7,0,0.5],'stroke':[1,0,0,1],'width':2,'generalize':False},visible=False),layer('geom_wgs','parent_geom4326',{'fill':[0,0,1,0.3],'stroke':[0,0,1,1],'width':2,'generalize':False},visible=False),layer('near','parent_near',{'stroke':[1,0,0,1],'width':4,'generalize':False},visible=False),layer('dense','parent_dense',{'point':[0,1,0,1],'radius':5,'generalize':False},visible=False)]
  # Keep hidden/off-zoom detail enabled; it must preload without painting.
  (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers,'catalog':{'sources':[{'id':'fixture','title':'Fixture','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':[{'id':'points','schema':'map_tile_test','table':'parent_base','geometry_column':'geom'},{'id':'dense','schema':'map_tile_test','table':'parent_dense','geometry_column':'geom'}]}]}}))
  with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -76,13 +76,36 @@ with tempfile.TemporaryDirectory() as work:
    assert stats()==before and health()['loads_started']==0 and health()['disk']['hits']>=3,health()
    for z,ids,data in pairs:assert render(base,z,ids,True)==data,('fresh PNG mismatch',z)
    assert stats()>before
-   # Uncertain crossing and parent density must use exact child SQL, never
-   # return a clipped/partial collection. A fresh exact render is oracle.
-   for name in ('cross','dense'):
+   # Ordinary native crossings, hole exclusion and multi-geometries now
+   # have a conservative 2D GEOS proof, not rounded GeoJSON clipping.
+   ids=['cross','geom','geom_wgs'];before=stats();prev=health();cross=render(base,18,ids);after=stats();current=health()
+   assert alpha(cross) and after-before==3 and current['loads_started']-prev['loads_started']==3 and current['complete_blocks']-prev['complete_blocks']==3,(before,after,prev,current)
+   assert current['native_geometry_proofs']-prev['native_geometry_proofs']>=11 and current['fallbacks']==prev['fallbacks'],current
+   before=stats();cross17=render(base,17,ids);assert alpha(cross17) and stats()==before
+   crossq={**q,'LAYERS':','.join(ids)};cross_wms=get(base,'/wms?'+urllib.parse.urlencode(crossq));assert stats()==before
+   # Cold process must reuse the persisted native EWKB plus renderer JSON.
+   proc.terminate();proc.wait(10);proc=boot();before=stats();assert health()['ram_entries']==0
+   assert render(base,18,ids)==cross and render(base,17,ids)==cross17 and get(base,'/wms?'+urllib.parse.urlencode(crossq))==cross_wms
+   assert stats()==before and health()['loads_started']==0 and health()['disk']['hits']>=3,health()
+   exact=render(base,18,ids,True);assert exact==cross and render(base,17,ids,True)==cross17
+   # WMS blends individually rendered layers, whereas XYZ composite has a
+   # different blend pipeline. Compare the same WMS request against direct
+   # SQL with the parent band moved beyond z18 (same canonical ordering).
+   # A fresh process has no derived RAM PNG or source-query entries.
+   proc.terminate();proc.wait(10);env['MAP_POSTGIS_PARENT_ZOOM']='20';proc=boot()
+   assert health()['parent_zoom']==20 and health()['ram_entries']==0,health()
+   before=stats();before_exact=stats(True)
+   exact_wms=get(base,'/wms?'+urllib.parse.urlencode(crossq))
+   assert alpha(exact_wms) and exact_wms==cross_wms,'crossing cached WMS/direct-SQL WMS complete PNG bytes'
+   assert stats()-before==3 and stats(True)-before_exact==3 and health()['loads_started']==0 and health()['hits']==0,(before,stats(),before_exact,stats(True),health())
+   proc.terminate();proc.wait(10);env['MAP_POSTGIS_PARENT_ZOOM']='14';proc=boot()
+   print('PARENT NATIVE CROSSING PASS: 3 parent spatial reads, zero child SQL at z17/18 and WMS; cold disk restart zero SQL; direct-SQL XYZ exact PNG bytes and independent WMS 3 exact child SQLs, exact complete WMS PNG bytes')
+   # Boundary-only uncertainty and parent density remain exact SQL fallbacks.
+   for name in ('near','dense'):
     before=stats(True);previous=health();cached=render(base,18,[name]);after=stats(True);current=health();assert alpha(cached),(name,current)
     assert after-before==1,(name,before,after,current)
     assert current['loads_started']==previous['loads_started']+1 and current['fallbacks']==previous['fallbacks']+1,(name,previous,current)
-    assert current['complete_blocks']==previous['complete_blocks']+(name=='cross'),(name,previous,current)
+    assert current['complete_blocks']==previous['complete_blocks']+(name=='near'),(name,previous,current)
     if name=='dense':
      before=stats(True);previous=health();assert render(base,18,[name])==cached;current=health()
      assert stats(True)-before==1 and current['loads_started']==previous['loads_started'] and current['cooldown_skips']>previous['cooldown_skips'] and current['fallbacks']==previous['fallbacks']+1 and current['complete_blocks']==previous['complete_blocks'],(previous,current)
@@ -161,7 +184,7 @@ with tempfile.TemporaryDirectory() as work:
    before=stats();assert alpha(render(base,18,['good','active'],scope=fair));assert stats()==before,fair_health()
    print('PARENT COVERAGE PASS: live epoch/TTL invalidation; bounded dense cooldown; later latent and active-not-painted source reached behind nine dense aliases')
    print('DURABLE PARENT CACHE PASS: cold disk restart zero SQL and exact PNG/WMS; paint-only save zero SQL; filter/new hidden layer load; durable refresh generation and epoch rotation')
-   print('PARENT CACHE PASS: three full native blocks including latent z16–18 layer; zero spatial SELECTs at z15–20 and WMS; byte-exact fresh PNG; ambiguous crossing and dense block fallback',health())
+   print('PARENT CACHE PASS: three full native blocks including latent z16–18 layer; zero spatial SELECTs at z15–20 and WMS; byte-exact fresh PNG; ambiguous boundary and dense block fallback',health())
   except Exception:
    log.seek(0);print(log.read()[-10000:]);raise
   finally:

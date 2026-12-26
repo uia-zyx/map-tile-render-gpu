@@ -17,6 +17,7 @@ mod pdf_reference;
 mod request_guard;
 mod source_cache;
 mod parent_vector_cache;
+mod parent_native_geos;
 mod parent_vector_disk;
 mod terrain;
 mod tile_cache;
