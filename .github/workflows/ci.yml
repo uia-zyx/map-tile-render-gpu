@@ -59,6 +59,15 @@ jobs:
           ALTER TABLE map_tile_test.overview_polygons ADD COLUMN props text DEFAULT 'attribute';
           CREATE INDEX overview_polygons_geom_idx ON map_tile_test.overview_polygons USING gist (geom);
           CREATE TABLE map_tile_test.overview_wgs84 AS SELECT id,ST_Transform(geom,4326)::geometry(Polygon,4326) AS geom FROM map_tile_test.overview_polygons;
+          CREATE TABLE map_tile_test.wkb_mixed (id text PRIMARY KEY, props jsonb, geom geometry(Geometry,4326) NOT NULL);
+          INSERT INTO map_tile_test.wkb_mixed VALUES
+            ('point','{"nested":{"flag":true},"zero":0}',ST_GeomFromText('POINT(37.1234567894 -55.1234567897)',4326)),
+            ('tiny','{"null":null}',ST_GeomFromText('POINT(0.0000000004 -0.0000000006)',4326)),
+            ('collection','{"labels":["a","b"],"number":17}',ST_GeomFromText('GEOMETRYCOLLECTION(POINT(1 2),MULTILINESTRING((1 2,3 4),(5 6,7 8)),MULTIPOLYGON(((1 2,2 2,2 3,1 2))))',4326)),
+            ('line','{}',ST_GeomFromText('LINESTRING(1 2,3 4)',4326)),
+            ('multipoint','{}',ST_GeomFromText('MULTIPOINT((1 2),(3 4))',4326));
+          CREATE TABLE map_tile_test.wkb_z (id text PRIMARY KEY,geom geometry(PointZ,4326) NOT NULL);
+          INSERT INTO map_tile_test.wkb_z VALUES ('3d',ST_GeomFromText('POINT Z(1 1 5)',4326));
           CREATE TABLE map_tile_test.zoom_features (id text PRIMARY KEY, tags jsonb, category text, geom geometry(Point,3857) NOT NULL);
           INSERT INTO map_tile_test.zoom_features
           SELECT 'hidden-'||i,'{"admin_level":"4"}'::jsonb,'4',ST_Transform(ST_SetSRID(ST_MakePoint(37.25,50.25),4326),3857)
@@ -129,7 +138,7 @@ jobs:
           CREATE INDEX query_group_geom_idx ON map_tile_test.query_group USING gist (geom);
           CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
-          GRANT SELECT ON map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.zoom_features,map_tile_test.zoom_literal,map_tile_test.inspect_places,map_tile_test.parsed_features TO map_reader;
+          GRANT SELECT ON map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.zoom_features,map_tile_test.zoom_literal,map_tile_test.inspect_places,map_tile_test.parsed_features,map_tile_test.wkb_mixed,map_tile_test.wkb_z TO map_reader;
           GRANT SELECT ON public.pg_stat_statements,map_tile_test.query_group TO map_reader;
           GRANT SELECT ON map_tile_test.parent_base,map_tile_test.parent_detail,map_tile_test.parent_wgs84,map_tile_test.parent_cross,map_tile_test.parent_dense,map_tile_test.parent_geom,map_tile_test.parent_geom4326,map_tile_test.parent_near,map_tile_test.parent_invalid TO map_reader;
           SQL
@@ -137,6 +146,7 @@ jobs:
           cargo test --locked sources::tests::postgis_integration_if_configured -- --nocapture
           cargo test --locked sources::tests::postgis_zoom_budget_real_fixture_if_configured -- --nocapture
           cargo test --locked pg_pool::tests::actual_reset_and_reuse_if_configured -- --nocapture
+          cargo test --locked sources::tests::postgis_wkb_transport_real_fixture_if_configured -- --nocapture
           cargo test --locked sources::tests::postgis_bbox_plan_real_fixture_if_configured -- --nocapture
           cargo test --locked parent_vector_cache::coverage_tests::native_geometry_predicate_real_if_configured -- --nocapture
           cargo test --locked catalog::tests::metadata_and_preview_real_readonly_fixture_if_configured -- --nocapture
