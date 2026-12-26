@@ -101,6 +101,72 @@ try{
  await until('!!document.querySelector("#tileStatus")?.textContent.match(/PNG · [1-9][0-9]* получено/) && !document.querySelector(".map-tile-error")','native PNG loading completes');
  assert.ok(await evaluate(`!document.querySelector('#tileStatus').classList.contains('active') && !!document.querySelector('.selected-title .tag')?.textContent.includes('Редактируемый')`),'loaded maps show no persistent progress chip and neutral editable badge');
  await screenshot('drawing-point-actual');
+ const menu='[aria-label="Формы и кривые"][aria-expanded]';
+ assert.ok(!await evaluate(present(menu)),'point layer has no incompatible advanced shapes');
+ const projectState=async()=>await (await fetch(base+'/api/projects/browser')).json();
+ const createShapeLayer=async(title,kind)=>{
+  await until(enabled(button),'create shape layer available');await click(button);
+  await until(present(titleInput),'shape layer form');await enter(titleInput,title);
+  await evaluate(`(()=>{const e=document.querySelector('[aria-label="Геометрия рисуемого слоя"]');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(e,${JSON.stringify(kind)});e.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await click('.drawing-flyout button[type=submit]');
+  await until(enabled(menu),'selected shape layer compatible');
+  const p=await projectState();return p.active.nodes.find(n=>n.title===title).source_id;
+ };
+ const openShapes=async(expected)=>{
+  await until(enabled(menu),'advanced tools enabled');await click(menu);
+  await until(present('#drawing-shape-panel'),'shape flyout open');
+  const buttons=await evaluate(`[...document.querySelectorAll('#drawing-shape-panel button')].map(e=>[e.dataset.drawingTool,e.textContent.trim(),e.title,e.getAttribute('aria-label')])`);
+  assert.deepEqual(buttons.map(b=>b[0]),expected);
+  assert.ok(buttons.every(b=>b[1]===''&&b[2]&&b[3]),'icon-only compatible flyout');
+ };
+ const drawAt=async(clicks)=>{
+  const rect=await evaluate(`(()=>{const r=document.querySelector('.ol-viewport').getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};})()`);
+  for(const [fx,fy] of clicks){
+   const x=rect.x+rect.w*fx,y=rect.y+rect.h*fy;
+   await send('Input.dispatchMouseEvent',{type:'mouseMoved',x,y});
+   await send('Input.dispatchMouseEvent',{type:'mousePressed',x,y,button:'left',clickCount:1});
+   await send('Input.dispatchMouseEvent',{type:'mouseReleased',x,y,button:'left',clickCount:1});
+   await delay(110);
+  }
+ };
+ const revision=async id=>(await projectState()).active.sources.find(s=>s.id===id).revision;
+ const arcId=await createShapeLayer('Browser arc','line');
+ await openShapes(['arc']);await click('[data-drawing-tool="arc"]');await until(present(cancelButton),'arc active');
+ await drawAt([[.43,.57],[.54,.57],[.65,.57]]);
+ await until(enabled(menu),'invalid arc cancelled');
+ assert.equal(await revision(arcId),0,'collinear arc never reaches storage');
+ await openShapes(['arc']);await click('[data-drawing-tool="arc"]');await until(present(cancelButton),'valid arc active');
+ await drawAt([[.43,.57],[.54,.41],[.65,.57]]);
+ await waitFor(async()=>await revision(arcId)===1,'native arc persisted');
+ await until(enabled(menu),'arc saved');
+ await screenshot('drawing-arc-actual');
+ const polygonId=await createShapeLayer('Browser shapes','polygon'),polygonTools=['circle','ellipse','rectangle','rotated_rectangle','hexagon'];
+ await openShapes(polygonTools);await screenshot('drawing-shape-flyout');
+ await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape'});await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape'});
+ await until('!document.querySelector("#drawing-shape-panel")','escape closed shape group');
+ const specs=[
+  ['circle',[[.33,.34],[.39,.34]]],
+  ['ellipse',[[.56,.34],[.65,.39]]],
+  ['rectangle',[[.30,.60],[.41,.70]]],
+  ['rotated_rectangle',[[.55,.60],[.64,.53],[.71,.66]]],
+  ['hexagon',[[.75,.34],[.81,.34]]],
+ ];
+ for(let i=0;i<specs.length;i++){
+  const [tool,clicks]=specs[i];await openShapes(polygonTools);await click('[data-drawing-tool="'+tool+'"]');
+  await until(present(cancelButton),'shape active '+tool);await drawAt(clicks);
+  await waitFor(async()=>await revision(polygonId)===i+1,'persisted actual '+tool);
+  await until(enabled(menu),'shape saved '+tool);
+ }
+ await until('!!document.querySelector("#tileStatus")?.textContent.match(/PNG · [1-9][0-9]* получено/) && !document.querySelector(".map-tile-error")','native shapes rendered');
+ await screenshot('drawing-shapes-actual');
+ await viewport(390,844);
+ await openShapes(polygonTools);
+ assert.ok(await evaluate(`(()=>{const e=document.querySelector('#drawing-shape-panel'),r=e.getBoundingClientRect();return r.left>=0&&r.right<=window.innerWidth&&r.top>=0&&r.bottom<=window.innerHeight&&[...e.querySelectorAll('button')].every(b=>b.getBoundingClientRect().height>=42);})()`),'mobile icon tools fit screen and have touch-sized targets');
+ await screenshot('drawing-shape-flyout-mobile');
+ await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape'});await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape'});
+ assert.equal(await evaluate('location.search.includes("workspace=")'),false);
+ assert.deepEqual(exceptions,[]);
+ console.log('DRAWING SHAPES BROWSER PASS: compatible icon-only flyouts, Escape, collinear arc rejection, actual pointer persisted arc + circle/ellipse/box/rotated box/hexagon.');
  console.log('DRAWING BROWSER PASS: on-map create, actual OpenLayers pointer event and persisted native drawing, no tab navigation');
 } finally {
  if(socket)socket.close();

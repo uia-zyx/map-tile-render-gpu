@@ -12,12 +12,13 @@ import VectorLayer from 'ol/layer/Vector';
 import VectorSource from 'ol/source/Vector';
 import Feature from 'ol/Feature';
 import GeoJSON from 'ol/format/GeoJSON';
-import {fromExtent} from 'ol/geom/Polygon';
+import Polygon,{fromExtent} from 'ol/geom/Polygon';
+import LineString from 'ol/geom/LineString';
 import {Fill,Stroke,Text,Circle as CircleStyle,Style as OlStyle} from 'ol/style';
 import {fromLonLat,toLonLat} from 'ol/proj';
 import {DragBox,DragPan,defaults as interactions} from 'ol/interaction';
-import Draw from 'ol/interaction/Draw';
-import {always} from 'ol/events/condition';
+import Draw,{type GeometryFunction} from 'ol/interaction/Draw';
+import {always,never} from 'ol/events/condition';
 import {defaults as controls,ScaleLine} from 'ol/control';
 import {unByKey} from 'ol/Observable';
 import {Plus,Minus,Home,SquareDashed,LocateFixed,Layers3,Mountain,LoaderCircle,AlertTriangle} from 'lucide-react';
@@ -30,9 +31,10 @@ import {vectorPreviewPlan,vectorZoomWindow} from '../vectorPreviewDomain';
 import {createMvtPreviewLayer} from '../mvtPreviewLayer';
 import {parseDiagnosticReport,receiptId,type DiagnosticReport} from '../renderDiagnosticsDomain';
 import {fetchSharedTile} from '../sharedTileFetch';
+import {buildProjectedShape,shapePointCount,shapeTools,type DrawingTool} from '../drawingShapes';
 type TileStats={loading:number;loaded:number;mvtLoaded:number;errors:number;lastError?:string};
 export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void;fitTerrain:(extent:Bounds)=>void};
-type Props={drawing?:DrawingGeometry;onDraw?:(geometry:unknown)=>void;onDrawCancel?:()=>void;metaSpan?:MetaSpan;recoverSources?:boolean;diagnosticFreshEpoch?:number|null;onTileDiagnostic?:(key:string,report:DiagnosticReport|null|undefined,z:number)=>void;inspect?:boolean;onInspect?:(coordinate:number[],resolution:number)=>void;inspectedFeature?:unknown;inspectFit?:boolean;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
+type Props={drawing?:DrawingGeometry;drawTool?:DrawingTool;onDrawInvalid?:()=>void;onDraw?:(geometry:unknown)=>void;onDrawCancel?:()=>void;metaSpan?:MetaSpan;recoverSources?:boolean;diagnosticFreshEpoch?:number|null;onTileDiagnostic?:(key:string,report:DiagnosticReport|null|undefined,z:number)=>void;inspect?:boolean;onInspect?:(coordinate:number[],resolution:number)=>void;inspectedFeature?:unknown;inspectFit?:boolean;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const {t,language,setLanguage}=useTranslation();
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
@@ -62,13 +64,26 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  },[]);
  useEffect(()=>{
   const m=map.current;if(!m||!props.drawing)return;
-  const type=({point:'Point',line:'LineString',polygon:'Polygon'} as const)[props.drawing],draw=new Draw({type,stopClick:true});
+  const tool=props.drawTool??'free';
+  if(tool!=='free'&&!shapeTools(props.drawing).includes(tool)){callbacks.current.onDrawInvalid?.();return;}
+  let validShape=tool==='free';
+  const geometryFunction:GeometryFunction|undefined=tool==='free'?undefined:(coordinates,geometry)=>{
+    // Draw LineString mode supplies fixed controls plus the current hover
+    // vertex; finishDrawing removes its duplicate terminal preview vertex.
+    const controls=coordinates as number[][];
+    const shape=buildProjectedShape(tool,controls);validShape=!!shape;
+    const a=controls[0]??[0,0];
+    if(tool==='arc'){const line=geometry instanceof LineString?geometry:new LineString([]);line.setCoordinates(shape?.type==='LineString'?shape.coordinates:[a,a]);return line;}
+    const polygon=geometry instanceof Polygon?geometry:new Polygon([]);polygon.setCoordinates(shape?.type==='Polygon'?shape.coordinates:[[a,a,a,a]]);return polygon;
+  };
+  const type=tool==='free'?({point:'Point',line:'LineString',polygon:'Polygon'} as const)[props.drawing]:'LineString';
+  const draw=new Draw({type,stopClick:true,...(tool==='free'?{}:{geometryFunction,minPoints:shapePointCount(tool),maxPoints:shapePointCount(tool),freehandCondition:never,snapTolerance:1})});
   m.addInteraction(draw);
-  const key=draw.on('drawend',e=>{const geometry=e.feature.getGeometry();if(geometry)callbacks.current.onDraw?.(new GeoJSON().writeGeometryObject(geometry,{featureProjection:'EPSG:3857',dataProjection:'EPSG:4326'}));});
+  const key=draw.on('drawend',e=>{const geometry=e.feature.getGeometry();if(!geometry||!validShape){callbacks.current.onDrawInvalid?.();return;}callbacks.current.onDraw?.(new GeoJSON().writeGeometryObject(geometry,{featureProjection:'EPSG:3857',dataProjection:'EPSG:4326'}));});
   const keyboard=(e:KeyboardEvent)=>{if((e.target as HTMLElement|null)?.closest('input,textarea,select,[contenteditable=true]'))return;if(e.key==='Escape'){e.preventDefault();draw.abortDrawing();callbacks.current.onDrawCancel?.();}else if(e.key==='Backspace'){e.preventDefault();draw.removeLastPoint();}};
   window.addEventListener('keydown',keyboard);
   return()=>{window.removeEventListener('keydown',keyboard);unByKey(key);draw.abortDrawing();m.removeInteraction(draw);};
- },[props.drawing]);
+ },[props.drawing,props.drawTool]);
  useEffect(()=>{const src=highlight.current;src?.clear();if(src&&props.inspectedFeature){try{src.addFeatures(new GeoJSON().readFeatures(props.inspectedFeature,{dataProjection:'EPSG:4326',featureProjection:'EPSG:3857'}));const extent=src.getExtent();if(props.inspectFit&&extent&&src.getFeatures().length&&map.current)map.current.getView().fit(extent,{maxZoom:Math.max(14,map.current.getView().getZoom()??14),padding:[60,60,60,60],duration:180});}catch{/* Unavailable geometry stays unhighlighted. */}}},[props.inspectedFeature,props.inspectFit]);
  useEffect(()=>{if(host.current)host.current.style.cursor=props.inspect||props.drawing?'crosshair':'';},[props.inspect,props.drawing]);
  useEffect(()=>{
