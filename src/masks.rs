@@ -17,7 +17,7 @@ fn check_sources(
 ) -> Result<()> {
     mask.validate()?;
     anyhow::ensure!(
-        !matches!(layers[target].cfg.kind, Kind::Raster | Kind::Hillshade) && layers[target].cfg.vector_mbtiles.is_none(),
+        !matches!(layers[target].cfg.kind, Kind::Raster | Kind::Hillshade) && layers[target].cfg.vector_mbtiles.is_none() && layers[target].overlay.is_none(),
         "spatial mask requires a vector target"
     );
     for src in &mask.sources {
@@ -25,7 +25,7 @@ fn check_sources(
             .get(&src.layer_id)
             .context("unknown spatial mask source layer")?;
         anyhow::ensure!(
-            i != target && !matches!(layers[i].cfg.kind, Kind::Raster | Kind::Hillshade) && layers[i].cfg.vector_mbtiles.is_none(),
+            i != target && !matches!(layers[i].cfg.kind, Kind::Raster | Kind::Hillshade) && layers[i].cfg.vector_mbtiles.is_none() && layers[i].overlay.is_none(),
             "spatial mask requires another vector source layer"
         );
     }

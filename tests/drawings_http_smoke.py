@@ -86,6 +86,32 @@ with tempfile.TemporaryDirectory() as d:
         project(b,"browser")
         if len(sys.argv)>2:
             subprocess.run(["node",str(repo/"tests/drawings_browser_smoke.mjs"),b,sys.argv[2]],cwd=repo,check=True)
+            browser=json.loads(ok(b,"/api/projects/browser"))["active"]; browser_saved={}
+            browser_db=ogr.Open(str(root/"projects/browser/drawings.gpkg")); assert browser_db
+            for title,counts in [("Browser arc",None),("Browser shapes",[65,65,5,5,7])]:
+                key=next(node["id"] for node in browser["nodes"] if node["title"]==title)
+                source=next(source for source in browser["sources"] if source["id"]==key)
+                layer=browser_db.GetLayerByName(key.replace("-","_"))
+                assert layer and layer.GetSpatialRef().GetAuthorityCode(None)=="4326"
+                assert layer.GetFeatureCount()==(1 if counts is None else len(counts))
+                for i,feature in enumerate(layer):
+                    g=feature.GetGeometryRef();assert g.IsValid() and not g.IsEmpty()
+                    if counts is None:
+                        assert g.GetGeometryName()=="LINESTRING" and 3<g.GetPointCount()<=75
+                    else:
+                        assert g.GetGeometryName()=="POLYGON" and g.GetGeometryRef(0).GetPointCount()==counts[i],(title,i,g.ExportToWkt())
+                bprefix="/api/projects/browser"
+                raw=ok(b,bprefix+"/tiles/"+key+"/0/0/0.png?renderer=cpu");assert png(raw).getbbox()
+                params=urllib.parse.urlencode(dict(SERVICE="WMS",VERSION="1.1.1",REQUEST="GetMap",SRS="EPSG:3857",BBOX="-20037508.342789244,-20037508.342789244,20037508.342789244,20037508.342789244",WIDTH=256,HEIGHT=256,LAYERS=key,STYLES="",FORMAT="image/png",TRANSPARENT="TRUE",renderer="cpu"))
+                wms=png(ok(b,bprefix+"/wms?"+params))
+                assert all(a==c or not a[3] and not c[3] for a,c in zip(png(raw).getdata(),wms.getdata())),title
+                browser_saved[key]=raw
+            browser_db=None
+            print("DRAWING SHAPES NATIVE PASS: real projected browser controls persist valid arc and five polygon shapes to GeoPackage; exact WMS/XYZ pixels.")
+
     with server(root) as b:
         for key,data in saved.items():assert tile(b,key)==data,key
+        if len(sys.argv)>2:
+            for key,data in browser_saved.items():assert ok(b,"/api/projects/browser/tiles/"+key+"/0/0/0.png?renderer=cpu")==data,key
+            print("DRAWING SHAPES RESTART PASS: bytes identical after native server restart")
     print("DRAWINGS NATIVE PASS: real point/line/polygon GeoPackage EPSG:4326, strict invalid/stale, style WMS color, scoped native XYZ/cache, persisted restart")

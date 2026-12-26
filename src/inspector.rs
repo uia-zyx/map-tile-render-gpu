@@ -16,7 +16,7 @@ fn base_queryable(l:&Layer)->bool{
     !request_guard::public_viewer_enabled() && !columns().is_empty() && l.cfg.visible && l.cfg.opacity>0.
       && !matches!(l.cfg.kind,Kind::Raster|Kind::Hillshade) && l.cfg.style.spatial_mask.is_none()
 }
-pub(super) fn attributes_queryable(l:&Layer)->bool{base_queryable(l)&&(l.scene.is_some()||l.catalog_leaf.is_some())}
+pub(super) fn attributes_queryable(l:&Layer)->bool{base_queryable(l)&&(l.scene.is_some()||l.catalog_leaf.is_some()&&l.overlay.is_none())}
 fn possible(l:&Layer,z:u8,shared:bool)->bool{l.scene.as_ref().map_or_else(||l.cfg.style.inspection_possible(z,None,shared),|s|s.inspection_possible(&l.cfg.style,z,shared))}
 pub(super) fn queryable(l:&Layer)->bool{
     base_queryable(l) && (l.scene.is_some()||l.dsn.is_some()) && (l.cfg.min_zoom..=l.cfg.max_zoom).any(|z|possible(l,z,false))
@@ -40,7 +40,7 @@ pub(super) async fn hit(app:&Shared,ids:&[String],z:u8,scale:f64,xy:[f64;2],reso
     for id in ids.iter().rev(){
         let idx=*app.ids.get(id).ok_or_else(||bad("unknown query layer"))?;let l=&app.layers[idx];
         if !available(l,z,scale,shared){skipped.push(id.clone());continue;}
-        let style=l.cfg.style.clone();let local=l.scene.clone();let dynamic=if local.is_some(){None}else{
+        let style=l.cfg.style.clone();let local=l.scene.clone();let overlay=l.overlay.clone();let dynamic=if local.is_some(){None}else{
             // Same indexed bbox predicate and saved filter as the render path;
             // no caller SQL or table name. Bounded query around pointer only.
             let padding=map_tile_render_gpu::generalization::metres_per_px(z)*128.;
@@ -51,7 +51,7 @@ pub(super) async fn hit(app:&Shared,ids:&[String],z:u8,scale:f64,xy:[f64;2],reso
             Some(source_cache::fetch(app,idx,bbox,style.feature_zoom.as_ref().map(|r|(r,z)),None).await?)
         };
         let remaining=limit-result.len();let c=cols.clone();
-        let (hits,returned)=tokio::task::spawn_blocking(move||->Result<_>{let scene=match local{Some(scene)=>scene,None=>Arc::new(Scene::new(dynamic.context("missing inspector source")?)?)};let hits=scene.inspect_at(&style,z,xy,resolution,tolerance,&c,remaining,shared)?;Ok((hits,permit))}).await.map_err(|e|fail(e.into()))?.map_err(fail)?;permit=returned;
+        let (hits,returned)=tokio::task::spawn_blocking(move||->Result<_>{let scene=match local{Some(scene)=>scene,None=>Arc::new(super::merge_drawing_scene(Scene::new(dynamic.context("missing inspector source")?)?,overlay.as_ref())?)};let hits=scene.inspect_at(&style,z,xy,resolution,tolerance,&c,remaining,shared)?;Ok((hits,permit))}).await.map_err(|e|fail(e.into()))?.map_err(fail)?;permit=returned;
         result.extend(hits.into_iter().map(|f|feature(l,f)));if result.len()>=limit{break;}
     }
     response(json!({"type":"FeatureCollection","features":result,"skipped_layers":skipped,"query_mode":"geometry","coordinate_crs":"EPSG:4326","source_zoom":z,"columns":cols,"shared_points_excluded":shared}),format)

@@ -6,8 +6,8 @@ export function declaredDrawingLayers(draft:ProjectDraft|null,layers:Layer[]):La
  if(!draft)return layers;
  const kinds={point:'Point',line:'LineString',polygon:'Polygon'} as const;
  const sourceTypes=new Map<string,string>(),types=new Map<string,string>();
- for(const source of draft.sources)if(source.kind==='drawing')sourceTypes.set(source.id,kinds[source.geometry]);
- if(!sourceTypes.size)return layers;
+ for(const source of draft.sources)if(source.kind==='drawing'){if(source.host_layer_id)types.set(source.host_layer_id,kinds[source.geometry]);else sourceTypes.set(source.id,kinds[source.geometry]);}
+ if(!sourceTypes.size&&!types.size)return layers;
  const visit=(nodes:ProjectNode[])=>{for(const node of nodes){if(node.kind==='group')visit(node.children);else{const type=sourceTypes.get(node.source_id);if(type)types.set(node.id,type);}}};
  visit(draft.nodes);
  return layers.map(layer=>{

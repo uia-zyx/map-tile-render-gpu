@@ -149,10 +149,13 @@ fn auto() -> String {
 struct Layer {
     cfg: LayerConfig,
     scene: Option<Arc<Scene>>,
+    overlay: Option<(Arc<Scene>, map_tile_render_gpu::project::DrawingGeometry)>,
     dsn: Option<String>,
     catalog_leaf: Option<LeafBinding>,
     cache_source_alias: String,
 }
+fn drawing_geometry_name(kind:map_tile_render_gpu::project::DrawingGeometry)->&'static str{use map_tile_render_gpu::project::DrawingGeometry::*;match kind{Point=>"Point",Line=>"LineString",Polygon=>"Polygon"}}
+fn merge_drawing_scene(scene:Scene,overlay:Option<&(Arc<Scene>,map_tile_render_gpu::project::DrawingGeometry)>)->Result<Scene>{match overlay{Some((local,kind))=>scene.joined_drawing(local,drawing_geometry_name(*kind)),None=>Ok(scene)}}
 enum RasterBackend {
     Wgpu(Gpu),
     Cuda(map_tile_render_gpu::cuda::CudaRaster),
@@ -410,6 +413,7 @@ impl App {
                 cfg: c,
                 cache_source_alias,
                 scene,
+                overlay:None,
                 dsn,
                 catalog_leaf,
             });
@@ -579,6 +583,7 @@ impl App {
                 },
                 _ => {
                     let local = prepared_scene.or_else(|| l.scene.clone());
+                    let overlay=l.overlay.clone();
                     let dynamic = if local.is_none() {
                         if let Some(settings)=&l.cfg.vector_mbtiles {
                             let path=l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?;
@@ -632,9 +637,7 @@ impl App {
                         let geometry_started=std::time::Instant::now();
                         let scene = match local {
                             Some(s) => s,
-                            None => Arc::new(Scene::new(
-                                dynamic.context("missing dynamic vector source")?,
-                            )?),
+                            None => Arc::new(merge_drawing_scene(Scene::new(dynamic.context("missing dynamic vector source")?)?,overlay.as_ref())?),
                         };
                         let (mut base, mut geometry_style) = (None, s.clone());
                         if let Some(p) = &s.pattern {
@@ -782,6 +785,8 @@ async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
             val["geometry_parts"]=serde_json::json!({"points":metadata.point_parts,"lines":metadata.line_parts,"polygons":metadata.polygon_parts});
         }
         if let Some(m)=&c.vector_mbtiles{val["vector_tile_layer"]=serde_json::json!(m.layer);val["vector_tile_fields"]=serde_json::json!(m.metadata.as_ref().map(|v|&v.fields));}
+        val["local_additions_eligible"]=serde_json::json!(l.overlay.is_none() && c.vector_mbtiles.is_none() && !matches!(c.kind,Kind::Raster|Kind::Hillshade) && c.style.spatial_mask.is_none() && (l.scene.is_some()||l.catalog_leaf.as_ref().is_some_and(|b|b.filter.is_none())) && !s.layers.iter().any(|other|other.cfg.style.spatial_mask.as_ref().is_some_and(|m|m.sources.iter().any(|src|src.layer_id==c.id))));
+        if let Some((_,kind))=&l.overlay {val["geometry_type"]=serde_json::json!(drawing_geometry_name(*kind));val["local_additions"]=serde_json::json!(true);}
         if let Some(binding)=&l.catalog_leaf{
             val["source_id"]=serde_json::json!(binding.source_id());
             val["table_id"]=serde_json::json!(binding.table.id);

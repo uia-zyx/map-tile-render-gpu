@@ -460,3 +460,6 @@
 .drawing-flyout input,.drawing-flyout select{width:100%;min-width:0}
 @media(max-width:850px){.drawing-toolbar{left:9px;top:48px;max-width:calc(100% - 60px)}.drawing-group button{width:42px;height:42px;min-height:42px}.drawing-readonly{width:44px;height:44px}}
 @media(prefers-reduced-motion:reduce){.map-tile-indicator .spinning{animation:none}}
+.drawing-shape-flyout{margin-top:46px;flex:none}
+.drawing-ellipse-icon{transform:scaleX(1.3) scaleY(.8)}
+@media(max-width:850px){.drawing-shape-flyout{margin-top:50px}}

@@ -7,6 +7,8 @@ on:
       - validation/post-drawing-four-stages-20261226
       - validation/postgis-parent-final-20261226
       - validation/docker-final-integration-20261226
+      - validation/advanced-drawing-shapes-20261226
+      - validation/hybrid-shapes-integration-20261226
 jobs:
   drawing-native:
     runs-on: ubuntu-latest

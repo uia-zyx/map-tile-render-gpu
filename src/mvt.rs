@@ -6,6 +6,7 @@ pub(super) fn enabled() -> bool {
     std::env::var("MAP_MVT_ENABLE").as_deref() == Ok("1")
 }
 pub(super) fn supported(l: &Layer) -> bool {
+    if l.overlay.is_some(){return false;}
     enabled()
         && !matches!(l.cfg.kind, Kind::Raster | Kind::Hillshade) && l.cfg.vector_mbtiles.is_none()
         && l.cfg.visible

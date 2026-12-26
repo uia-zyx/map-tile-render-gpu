@@ -341,7 +341,7 @@ mod tests {
         fn source(dsn:&str,table:&str,geom:&str,alias:&str,color:[f32;4])->Layer{
             let cfg=serde_json::from_value(serde_json::json!({"id":"layer","title":"Test","kind":"postgis","table":table,
                 "geometry_column":geom,"style":{"fill":color}})).unwrap();
-            Layer{cfg,scene:None,dsn:Some(dsn.into()),catalog_leaf:None,cache_source_alias:alias.into()}
+            Layer{cfg,scene:None,overlay:None,dsn:Some(dsn.into()),catalog_leaf:None,cache_source_alias:alias.into()}
         }
         let red=[1.,0.,0.,1.];let blue=[0.,0.,1.,1.];
         let a=source("host=alpha dbname=maps user=reader","public.features","geom","source",red);

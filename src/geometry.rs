@@ -736,7 +736,7 @@ impl Style {
         }
     }
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Shape {
     Point([f64; 2]),
     Line(Vec<[f64; 2]>),
@@ -745,7 +745,7 @@ enum Shape {
         tri: Vec<[f64; 2]>,
     },
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Item {
     order: usize,
     building: bool,
@@ -1046,6 +1046,18 @@ impl Scene {
                 polygon_parts: parts[2],
             },
         })
+    }
+    /// Join bounded immutable base and local geometry before symbolization.
+    /// Append order is distinct and the base scene/query cache is never mutated.
+    pub fn joined_drawing(&self,overlay:&Scene,kind:&str)->Result<Self>{
+        let a=self.metadata();let b=overlay.metadata();
+        anyhow::ensure!([a,b].iter().all(|m|m.geometry_type==kind||m.geometry_type=="Unknown"),"local additions require homogeneous source geometry");
+        let mut items=Vec::with_capacity(self.tree.size()+overlay.tree.size());
+        let offset=self.tree.iter().map(|i|i.order).max().map_or(0,|n|n.saturating_add(1));
+        let vertices=|i:&Item|match &i.shape{Shape::Point(_)=>1,Shape::Line(l)=>l.len(),Shape::Polygon{rings,..}=>rings.iter().map(Vec::len).sum()};
+        let mut total=0usize;
+        for (tree,shift) in [(&self.tree,0),(&overlay.tree,offset)] {for i in tree.iter(){total=total.saturating_add(vertices(i));if total>MAX_VERTICES{return Err(anyhow::Error::new(crate::source_failure::SourceFailure(crate::source_failure::SourceFailureKind::FeatureBudget)).context("source has too many vertices"));}let mut item=i.clone();item.order=item.order.saturating_add(shift);items.push(item);}}
+        Ok(Self{tree:RTree::bulk_load(items),metadata:SceneMetadata{geometry_type:if a.geometry_type=="Unknown"{b.geometry_type}else{a.geometry_type},feature_count:a.feature_count+b.feature_count,point_parts:a.point_parts+b.point_parts,line_parts:a.line_parts+b.line_parts,polygon_parts:a.polygon_parts+b.polygon_parts}})
     }
     pub fn metadata(&self) -> SceneMetadata {
         self.metadata

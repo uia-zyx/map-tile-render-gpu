@@ -1,0 +1,16 @@
+export default {
+ 'Формы и кривые':'Shapes and curves',
+ 'Круг':'Circle',
+ 'Эллипс':'Ellipse',
+ 'Прямоугольник':'Rectangle',
+ 'Повернутый прямоугольник':'Rotated rectangle',
+ 'Правильный шестиугольник':'Regular hexagon',
+ 'Дуга через три точки':'Three-point arc',
+ 'Круг: центр и точка на окружности (EPSG:3857)':'Circle: center and point on circumference (EPSG:3857)',
+ 'Эллипс: центр и угол габаритов (EPSG:3857)':'Ellipse: center and bounding corner (EPSG:3857)',
+ 'Прямоугольник: два противоположных угла':'Rectangle: two opposite corners',
+ 'Повернутый прямоугольник: начальный угол, конец стороны, ширина':'Rotated rectangle: first corner, end of side, width',
+ 'Правильный шестиугольник: центр и вершина (EPSG:3857)':'Regular hexagon: center and vertex (EPSG:3857)',
+ 'Дуга: начало, промежуточная точка, конец (EPSG:3857)':'Arc: start, intermediate point, end (EPSG:3857)',
+ 'Форма вырождена или выходит за карту. Измените точки.':'Degenerate shape or outside the map. Adjust the points.',
+};
