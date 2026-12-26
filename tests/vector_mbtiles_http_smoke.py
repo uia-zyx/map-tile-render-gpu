@@ -1,0 +1,113 @@
+"""Synthetic MVT fixture, real native renderer. The fixture's raw data is not
+an external source and contains no protected/reference map content."""
+import gzip, io, json, pathlib, sqlite3, subprocess, sys, tempfile
+from PIL import Image
+from metatile_http_smoke import Native,bbox,xyz,wms,meta
+
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+Z,X,Y=2,1,1
+
+def varint(n):
+ out=bytearray()
+ while n>127:out.append((n&127)|128);n>>=7
+ out.append(n);return bytes(out)
+def vi(f,v):return varint(f<<3)+varint(v)
+def msg(f,data):return varint((f<<3)|2)+varint(len(data))+data
+def packed(f,nums):return msg(f,b''.join(map(varint,nums)))
+def zig(n):return (n<<1)^(n>>63)
+def geom(parts,kind):
+ out=[];x=y=0
+ for part in parts:
+  if kind==1:
+   out.append((len(part)<<3)|1);points=part
+  else:
+   out.append(9);points=part[:1]
+  for a,b in points:out.extend([zig(a-x),zig(b-y)]);x,y=a,b
+  if kind!=1:
+   out.append(((len(part)-1)<<3)|2)
+   for a,b in part[1:]:out.extend([zig(a-x),zig(b-y)]);x,y=a,b
+  if kind==3:out.append(15)
+ return out
+
+def feature(kind,parts,tag):return packed(2,tag)+vi(3,kind)+packed(4,geom(parts,kind))
+def layer(name,features):
+ keys=['kind','rank','secret'];values=[msg(1,b'keep'),vi(5,3),msg(1,b'never expose secret'),msg(1,b'drop'),vi(5,1)]
+ return msg(1,name.encode())+b''.join(msg(2,f) for f in features)+b''.join(msg(3,k.encode()) for k in keys)+b''.join(msg(4,v) for v in values)+vi(5,4096)+vi(15,2)
+
+def fixture_blob():
+ keep=[0,0,1,1,2,2];drop=[0,3,1,1];low=[0,0,1,4]
+ point=feature(1,[[(2800,800)]],keep)
+ line=feature(2,[[(400,2400),(2000,2400)]],keep)
+ polygon=feature(3,[[(256,256),(1536,256),(1536,1536),(256,1536)],[(512,512),(512,1024),(1024,1024),(1024,512)]],keep)
+ return msg(3,layer('selected',[point,line,polygon,feature(1,[[(3500,3500)]],drop),feature(1,[[(2800,2800)]],low)]))+msg(3,layer('ignored',[feature(1,[[(3500,800)]],keep)]))
+
+def make_archive(path):
+ with sqlite3.connect(path) as db:
+  db.executescript('CREATE TABLE metadata(name TEXT PRIMARY KEY,value TEXT);CREATE TABLE tiles(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_data BLOB,PRIMARY KEY(zoom_level,tile_column,tile_row));')
+  db.executemany('INSERT INTO metadata VALUES(?,?)',[('name','vector fixture'),('format','pbf'),('minzoom','2'),('maxzoom','2'),('json',json.dumps({'vector_layers':[{'id':'selected','fields':{'kind':'String','rank':'Number','secret':'String'}},{'id':'ignored','fields':{}}]}))])
+  raw=fixture_blob()
+  db.executemany('INSERT INTO tiles VALUES(?,?,?,?)',[(Z,X,(1<<Z)-1-Y,gzip.compress(raw)),(Z,2,1,raw),(Z,2,2,b'broken bytes')])
+
+def helper(path,mode,*args):
+ return subprocess.run(['python3','-I',str(ROOT/'src/vector_mbtiles.py'),mode,str(path),'selected','["kind","rank"]',*map(str,args)],capture_output=True,timeout=10)
+
+def helper_checks(work):
+ path=work/'native.mbtiles';make_archive(path)
+ r=helper(path,'inspect');assert r.returncode==0,r.stderr;assert json.loads(r.stdout)=={'min_zoom':2,'max_zoom':2,'fields':{'kind':'String','rank':'Number'}}
+ r=helper(path,'tile',Z,X,Y);assert r.returncode==0,r.stderr;data=json.loads(r.stdout)
+ assert len(data['features'])==5 and {f['geometry']['type'] for f in data['features']}=={'Point','LineString','Polygon'};assert 'secret' not in r.stdout.decode()
+ assert len(next(f for f in data['features'] if f['geometry']['type']=='Polygon')['geometry']['coordinates'])==2
+ assert json.loads(helper(path,'tile',Z,X,2).stdout)['features']==[],'TMS inversion must use correct row'
+ assert len(json.loads(helper(path,'tile',Z,2,2).stdout)['features'])==5,'raw PBF should decode'
+ assert helper(path,'tile',Z,2,Y).returncode!=0,'corrupt bytes must fail'
+ bad=work/'view.mbtiles'
+ with sqlite3.connect(bad) as db:db.executescript('CREATE TABLE metadata(name,value);CREATE TABLE storage(zoom_level,tile_column,tile_row,tile_data);CREATE VIEW tiles AS SELECT * FROM storage;')
+ assert helper(bad,'inspect').returncode!=0
+ unindexed=work/'unindexed.mbtiles'
+ with sqlite3.connect(unindexed) as db:db.executescript('CREATE TABLE metadata(name,value);CREATE TABLE tiles(zoom_level,tile_column,tile_row,tile_data);')
+ assert helper(unindexed,'inspect').returncode!=0
+ # Strict malformed MVT command/ring/attribute checks on disposable archive.
+ for name,blob in [('bad_command',msg(3,layer('selected',[vi(3,1)+packed(4,[8])]))),('bad_tags',msg(3,layer('selected',[feature(1,[[(100,100)]],[999,0])]))),('bad_hole',msg(3,layer('selected',[feature(3,[[(256,256),(256,1024),(1024,1024),(1024,256)]],[0,0])]))),('gzip_tail',gzip.compress(fixture_blob())+b'extra')]:
+  variant=work/(name+'.mbtiles');make_archive(variant)
+  with sqlite3.connect(variant) as db:db.execute('UPDATE tiles SET tile_data=? WHERE zoom_level=? AND tile_column=? AND tile_row=?',(blob,Z,X,2))
+  assert helper(variant,'tile',Z,X,Y).returncode!=0,name
+ return path
+
+def run_native(binary,work):
+ path=helper_checks(work);a,b,c,d=bbox(Z,X,Y)
+ Image.new('RGB',(16,16),(237,226,210)).save(work/'background.png')
+ subprocess.run(['gdal_translate','-q','-of','GTiff','-a_srs','EPSG:3857','-a_ullr',str(a),str(d),str(c),str(b),str(work/'background.png'),str(work/'background.tif')],check=True)
+ style={'fill':[0,1,0,1],'stroke':[0,0,1,1],'width':3,'point':[1,0,0,1],'radius':6,'generalize':False}
+ cfg={'renderer':'cpu','layers':[{'id':'background','title':'Ground','kind':'raster','path':'background.tif'},{'id':'mvt','title':'Configured native MVT','kind':'vector','path':path.name,'vector_mbtiles':{'layer':'selected','fields':['kind','rank'],'filter':{'op':'eq','column':'kind','value':'keep'}},'style':style}]}
+ (work/'config.json').write_text(json.dumps(cfg));server=Native(binary,work,work/'server.log',work/'projects')
+ try:
+  layers=server.json('/layers');v=next(l for l in layers if l['id']=='mvt');assert v['vector_tile_layer']=='selected' and v['vector_tile_fields']=={'kind':'String','rank':'Number'} and v['min_zoom']==2 and v['max_zoom']==2 and not v['mvt_eligible'] and not v['queryable']
+  native=server.get(f'/tiles/mvt/{Z}/{X}/{Y}.png')[0];im=Image.open(io.BytesIO(native)).convert('RGBA')
+  assert im.getpixel((175,50))[:3]==(255,0,0),'actual point symbol'
+  assert im.getpixel((75,150))[:3]==(0,0,255),'actual line symbol'
+  assert im.getpixel((80,45))[:3]==(0,255,0),'actual polygon fill'
+  assert im.getpixel((45,45))[3]==0,'hole must remain transparent'
+  assert im.getpixel((219,219))[3]==0,'filtered point must not draw'
+  assert im.getpixel((219,50))[3]==0,'unselected layer must not draw'
+  assert im.getpixel((175,175))[:3]==(255,0,0),'typed low-rank reference'
+  mixed=server.get(xyz(['background','mvt'],Z,X,Y))[0];mix=Image.open(io.BytesIO(mixed)).convert('RGBA')
+  assert mix.getpixel((45,45))[:3]==(237,226,210) and mix.getpixel((175,50))[:3]==(255,0,0),'raster and vector must share one composite PNG'
+  wms_data=server.get(wms(['background','mvt'],Z,X,Y))[0];assert Image.open(io.BytesIO(wms_data)).convert('RGBA').tobytes()==mix.tobytes(),'native WMS one-tile parity'
+  # Draft style changes act on actual geometry, never prepainted pixels.
+  new={**style,'point':[1,0,1,1]}
+  code,h,data,_=server.call(f'/composite/{Z}/{X}/{Y}.png',{'layers':[{'id':'mvt','style':new}],'renderer':'cpu'},'POST');assert code==200 and Image.open(io.BytesIO(data)).convert('RGBA').getpixel((175,50))[:3]==(255,0,255)
+  empty=server.get(f'/tiles/mvt/{Z}/{X}/2.png')[0];assert Image.open(io.BytesIO(empty)).convert('RGBA').getchannel('A').getextrema()==(0,0)
+  assert server.call(f'/composite/{Z}/2/{Y}.png',{'layers':[{'id':'mvt'}],'renderer':'cpu','recover_sources':True},'POST')[0]>=400,'corrupt untyped failure must not masquerade as partial success'
+  assert server.call(meta(['mvt'],Z,0,0))[0]>=400
+  p='/api/projects/native-mvt';server.json(p,{'title':'Vector tile project','clone_configured':False},'POST')
+  draft={'title':'Vector tile project','sources':[{'kind':'configured','id':'mvt-source','layer_id':'mvt'}],'nodes':[{'kind':'layer','id':'selected','title':'Filtered points','source_id':'mvt-source','style':new,'visible':True,'opacity':1,'min_zoom':2,'max_zoom':2,'filter':{'op':'gte','column':'rank','value':2}}]}
+  server.json(p,draft,'PUT');scope=server.get(p+xyz(['selected'],Z,X,Y))[0];s=Image.open(io.BytesIO(scope)).convert('RGBA');assert s.getpixel((175,50))[:3]==(255,0,255) and s.getpixel((175,175))[3]==0
+  draft['nodes'][0]['filter']={'op':'eq','column':'secret','value':'never expose secret'};assert server.call(p,draft,'PUT')[0]>=400,'unselected attribute filter must fail'
+  print('VECTOR MBTILES PASS: read-only indexed native gzip/raw PBF, TMS inversion, selected scalar fields/typed filter, point/line/polygon/hole, exact WMS+XYZ raster composition, live style preview, project inheritance, missing/corrupt, strict meta')
+ finally:server.close()
+
+if __name__=='__main__':
+ with tempfile.TemporaryDirectory() as work:
+  path=pathlib.Path(work)
+  if len(sys.argv)>1:run_native(pathlib.Path(sys.argv[1]).resolve(),path)
+  else:helper_checks(path);print('VECTOR MBTILES HELPER PASS')

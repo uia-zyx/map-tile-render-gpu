@@ -184,6 +184,9 @@ impl DiskCache {
         let bytes=serde_json::to_vec(&serde_json::to_value(draft).ok()?).ok()?;
         part(&mut h,&bytes);
         for layer in &app.layers {
+            // Vector MBTiles is a configured immutable-at-runtime source.
+            // Persisted namespaces need a dedicated source revision contract.
+            if layer.cfg.vector_mbtiles.is_some(){return None;}
             if let Some(dsn)=layer.dsn.as_deref() {
                 let db:tokio_postgres::Config=dsn.parse().ok()?;
                 db.get_user()?; // implicit OS roles are not a stable persistent namespace

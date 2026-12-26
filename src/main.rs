@@ -23,6 +23,7 @@ mod wmts;
 mod inspector;
 mod diagnostics;
 mod disk_tile_cache;
+mod vector_mbtiles;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path as AxPath, Query, State},
@@ -82,6 +83,8 @@ struct LayerConfig {
     /// The indexed source geometry and filter stay unchanged.
     #[serde(default)]
     postgis_simplify_m: Option<f64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    vector_mbtiles:Option<vector_mbtiles::Settings>,
     #[serde(default = "yes")]
     visible: bool,
     #[serde(default = "one")]
@@ -353,14 +356,24 @@ impl App {
                     "postgis_simplify_m requires a configured catalog PostGIS layer and 0.1..1000 metres"
                 );
             }
+            if c.vector_mbtiles.is_some() && (!matches!(c.kind,Kind::Vector)||c.dsn_env.is_some()||c.table.is_some()||c.geometry_column.is_some()) {bail!("vector_mbtiles requires kind vector and a configured local path");}
             match c.kind {
                 Kind::Geojson | Kind::Vector => {
                     let p = c.path.as_deref().context("vector path required")?;
-                    let j = sources::load_vector(p, None).await?;
-                    let parsed=Scene::new(j)?;
-                    anyhow::ensure!(c.style.symbol_passes.is_none()||parsed.metadata().point_parts==0,
-                        "symbol passes require line/polygon geometry without point parts");
-                    scene = Some(Arc::new(parsed));
+                    if let Some(settings)=&mut c.vector_mbtiles{
+                        settings.inspect(p).await?;
+                        let meta=settings.metadata.as_ref().context("missing vector MBTiles metadata")?;
+                        c.min_zoom=c.min_zoom.max(meta.min_zoom);c.max_zoom=c.max_zoom.min(meta.max_zoom);
+                        anyhow::ensure!(c.min_zoom<=c.max_zoom,"configured vector MBTiles zoom range has no native coverage");
+                    }else{
+                        // A vector MBTiles must never fall back to whole-file OGR extraction.
+                        anyhow::ensure!(!p.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("mbtiles")),"vector MBTiles requires explicit vector_mbtiles layer selection");
+                        let j = sources::load_vector(p, None).await?;
+                        let parsed=Scene::new(j)?;
+                        anyhow::ensure!(c.style.symbol_passes.is_none()||parsed.metadata().point_parts==0,
+                            "symbol passes require line/polygon geometry without point parts");
+                        scene = Some(Arc::new(parsed));
+                    }
                 }
                 Kind::Postgis => {
                     if let Some(binding) = &catalog_leaf {
@@ -564,6 +577,10 @@ impl App {
                 _ => {
                     let local = prepared_scene.or_else(|| l.scene.clone());
                     let dynamic = if local.is_none() {
+                        if let Some(settings)=&l.cfg.vector_mbtiles {
+                            let path=l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?;
+                            Some(vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?)
+                        }else{
                         let bbox = tile.lonlat_bounds(s.query_padding_for_zoom(tile.z));
                         let j = source_cache::fetch(
                             self,
@@ -574,6 +591,7 @@ impl App {
                         )
                         .await?;
                         Some(j)
+                        }
                     } else {
                         None
                     };
@@ -759,6 +777,7 @@ async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
             val["feature_count"]=serde_json::json!(metadata.feature_count);
             val["geometry_parts"]=serde_json::json!({"points":metadata.point_parts,"lines":metadata.line_parts,"polygons":metadata.polygon_parts});
         }
+        if let Some(m)=&c.vector_mbtiles{val["vector_tile_layer"]=serde_json::json!(m.layer);val["vector_tile_fields"]=serde_json::json!(m.metadata.as_ref().map(|v|&v.fields));}
         if let Some(binding)=&l.catalog_leaf{
             val["source_id"]=serde_json::json!(binding.source_id());
             val["table_id"]=serde_json::json!(binding.table.id);
