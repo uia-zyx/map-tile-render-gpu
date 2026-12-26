@@ -20,6 +20,11 @@ class Provider(BaseHTTPRequestHandler):
    if n==0:d=decision("project_info")
    elif n==1:
     assert obs[0]["result"]["selected_count"]==1 and obs[0]["result"]["ordered_layers"][0]["alias"]=="L1"
+    tree=obs[0]["result"]["saved_tree"]
+    assert tree["title"]=="tool-project" and tree["selected_source_count"]==1 and len(tree["nodes"])==1
+    group=tree["nodes"][0];assert group["kind"]=="group" and group["alias"]=="G1" and group["filter"]["value"]=="d"
+    child=group["children"][0];assert len(group["children"])==1 and child["alias"]=="L1" and child["source"]=="S1"
+    assert "source_id" not in json.dumps(tree) and "places"!=child["alias"]
     d=decision("inspect_style","L1")
    elif n==2:
     result=obs[1]["result"];assert result["effective_style"]["label"]["field"]=="id"
@@ -59,14 +64,25 @@ class Provider(BaseHTTPRequestHandler):
    else:
     assert not obs[0]["result"]["valid"]
     d=decision("finish",reply="Rejected.")
-  elif msg=="Browser style proposal":
+  elif msg in ("Advanced style proposal","Browser style proposal"):
    if not n:d=decision("inspect_style","L1")
    elif n==1:
     assert obs[0]["result"]["effective_style"]["label"]["field"]=="id"
-    d=decision("propose_style","L1",proposal_json=proposal)
+    d=decision("propose_style_patch","L1",proposal_json={"changes":{"point":[1,0,0,1],"radius":6,"label":{"size":20},"point_outline":{"width":2}},"visible":None,"opacity":None})
    else:
-    assert obs[1]["result"]["valid"]
-    d=decision("finish",reply="Review the red marker draft.")
+    result=obs[1]["result"];assert result["valid"] and result["unspecified_fields_preserved"]
+    patch=result["proposal"]["style_patch"]
+    assert patch["label"]["field"]=="id" and patch["label"]["size"]==20
+    assert patch["point_outline"]["color"]==[1,1,1,1] and patch["point_outline"]["width"]==2
+    assert "base_style_fields" not in result["proposal"],"base snapshot must remain browser-only"
+    d=decision("finish",reply="Review the advanced red marker draft.")
+  elif msg in ("Invalid advanced property","Unknown style property","Guessed asset","Guessed mask"):
+   if not n:
+    changes={"label":{"size":100}} if msg=="Invalid advanced property" else {"unknown_widget":True} if msg=="Unknown style property" else {"point_asset":{"asset_id":"f"*64}} if msg=="Guessed asset" else {"spatial_mask":{"sources":[{"layer_id":"other","operation":"include"}]}}
+    d=decision("propose_style_patch","L1",proposal_json={"changes":changes,"visible":None,"opacity":None})
+   else:
+    assert not obs[0]["result"]["valid"]
+    d=decision("finish",reply="Rejected unsafe or invalid advanced style.")
   else:raise AssertionError(msg)
   body=json.dumps({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json.dumps(d)}}]}).encode()
   self.send_response(200);self.send_header("Content-type","application/json");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
@@ -118,9 +134,18 @@ def main(root):
    for msg,extra in [("Validate without sample consent",{}),("Unapproved predicate",{"sample_consent":True,"sample_columns":["id"]}),("Invalid query",{}),("Invalid proposal",{})]:
     value=ok(path,{**common,"message":msg,**extra});assert value["complete"] and not value["proposals"]
    assert ok("/api/projects/tool-project")==before
+   advanced=ok(path,{**common,"message":"Advanced style proposal"})
+   p=advanced["proposals"][0]
+   assert advanced["complete"] and p["mode"]=="style_patch" and p["style"] is None
+   assert p["style_patch"]["label"]["size"]==20 and p["base_style_fields"]["label"]["size"]==12
+   assert p["base_style_fields"]["point_outline"]["width"]==1
+   assert ok("/api/projects/tool-project")==before
+   for msg in ("Invalid advanced property","Unknown style property","Guessed asset","Guessed mask"):
+    result=ok(path,{**common,"message":msg});assert result["complete"] and not result["proposals"]
+   assert ok("/api/projects/tool-project")==before
    outdir.mkdir(parents=True,exist_ok=True)
    subprocess.run(["node",str(pathlib.Path(__file__).with_name("ai_agent_project_tools_browser_smoke.mjs")),base,str(outdir)],timeout=180,check=True)
-   print("GIS AGENT PROJECT TOOLS PASS: real inherited PostGIS filter, typed query projection, bounded observed counts/no rows, no unapproved execution, selected style inspection, review-only proposal, explicit browser draft")
+   print("GIS AGENT PROJECT TOOLS PASS: saved selected-only tree/source aliases, real inherited PostGIS filter, typed query projection, bounded observed counts/no rows, no unapproved execution, native recursive style patch, guessed asset/mask rejection, review-only proposal, explicit browser draft")
   except Exception:
    print(log.read_text(errors="replace")[-6000:],file=sys.stderr);raise
   finally:proc.terminate();proc.wait(timeout=10);provider.shutdown();provider.server_close()

@@ -1096,7 +1096,19 @@ async fn scoped_ai_agent(
     headers: axum::http::HeaderMap,
     Json(req): Json<super::ai_agent::AgentRequest>,
 ) -> ApiResult<Json<Value>> {
-    super::ai_agent::run(State(s.get(&k).await?), headers, Json(req)).await
+    let app=s.get(&k).await?;
+    // Serialize the saved tree from the same project while the activation
+    // lock prevents replacement of the effective snapshot. No lock is held
+    // during provider calls or model-selected tools.
+    let cache=s.snapshots.lock().await;
+    if !cache.peek(&k).is_some_and(|active|Arc::ptr_eq(active,&app)){
+        return Err(ApiError(StatusCode::CONFLICT,"active project changed; refresh GIS agent scope".into()));
+    }
+    let store=s.store.clone();let key=k.clone();
+    let draft=tokio::task::spawn_blocking(move||store.read_active(&key))
+        .await.map_err(|e|fail(e.into()))?.map_err(fail)?.ok_or_else(unknown)?;
+    drop(cache);
+    super::ai_agent::run_scoped(app,headers,req,draft).await
 }
 /// Operator-enabled regional example provisioning. The existing project API
 /// validates each draft, installs its own symbols, and writes active.json.
