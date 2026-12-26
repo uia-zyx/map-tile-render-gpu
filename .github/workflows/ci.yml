@@ -137,6 +137,7 @@ jobs:
           /usr/bin/python3 tests/project_data_upload_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/hillshade_controls_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_cache_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/disk_tile_cache_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/shared_composite_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/composite_preview_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/layer_blend_http_smoke.py target/debug/map-tile-render-gpu

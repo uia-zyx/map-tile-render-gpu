@@ -413,8 +413,8 @@ fn validate_metatile_style(style: &Style, zoom:u8) -> ApiResult<()> {
     }
     Ok(())
 }
-async fn raster_source(s: &Shared, idx: usize, tile: Tile, gpu: bool, scale: f64) -> ApiResult<Arc<Vec<u8>>> {
-    if !tile.is_metatile() { return s.tile_wait_scale(idx, tile, gpu, scale).await; }
+async fn raster_source(s: &Shared, idx: usize, tile: Tile, gpu: bool, scale: f64, fresh:bool) -> ApiResult<Arc<Vec<u8>>> {
+    if !tile.is_metatile() && !fresh { return s.tile_wait_scale(idx, tile, gpu, scale).await; }
     // A native expanded GDAL warp at exactly the same world pixel scale,
     // including the existing hillshade halo. Never stitch per-tile PNGs.
     let layer=&s.layers[idx];
@@ -514,7 +514,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                     let raster = SourceTask(tokio::spawn(async move {
                         let _meta_guard=meta_guard;
                         let started = Instant::now();
-                        let bytes = raster_source(&source, idx, tile, gpu, scale).await?;
+                        let bytes = raster_source(&source, idx, tile, gpu, scale,recovery.fresh).await?;
                         Ok((bytes, started.elapsed()))
                     })).join().await?;
                     (None, Some(raster))
@@ -562,7 +562,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 Some(bytes)
             } else {
                 let started = Instant::now();
-                let bytes = raster_source(s, idx, tile, gpu, scale).await?;
+                let bytes = raster_source(s, idx, tile, gpu, scale,recovery.fresh).await?;
                 let elapsed = started.elapsed();
                 stages.raster_source += elapsed;
                 stages.raster_wait += elapsed;
@@ -878,8 +878,10 @@ pub(super) async fn saved_metatile_png(
     render_png(s, tile, ids, opts, false, HashMap::new(), false, Some(guard)).await
 }
 
-fn fresh_png(s: &Shared, key: Option<&tile_cache::Key>) -> Option<Arc<Vec<u8>>> {
-    key.and_then(|k| s.cache.lock().unwrap().get_fresh(k))
+async fn fresh_png(s: &Shared, key: Option<&tile_cache::Key>) -> Option<Arc<Vec<u8>>> {
+    let k=key?;
+    if let Some(disk)=&s.disk_tiles{return disk.lookup(k).await;}
+    s.cache.lock().unwrap().get_fresh(k)
 }
 
 async fn render_png(
@@ -896,7 +898,7 @@ async fn render_png(
     debug_assert!(receipt.is_none());Ok((bytes,hit))
 }
 async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOptions,gpu:bool,
-    overrides:HashMap<usize,PreviewLayer>,wait:bool,meta_guard:Option<super::metatile::MetaGuard>,recovery:RecoveryMode)->ApiResult<(Arc<Vec<u8>>,bool,Option<String>)>{
+    overrides:HashMap<usize,PreviewLayer>,wait:bool,meta_guard:Option<super::metatile::MetaGuard>,mut recovery:RecoveryMode)->ApiResult<(Arc<Vec<u8>>,bool,Option<String>)>{
     let layers = indices(s, ids)?;
     let key = if overrides.is_empty() {
         Some(tile_cache::Key::Composite {
@@ -909,7 +911,10 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     } else {
         None
     };
-    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()){return Ok((data,true,None));}}
+    let persistent=key.as_ref().and_then(|k|s.disk_tiles.as_ref().map(|disk|(disk,k)));
+    if key.is_some() && s.project_slug.is_some() && s.disk_write_only {recovery.fresh=true;}
+    if persistent.is_some_and(|(disk,_)|disk.write_only()){recovery.fresh=true;}
+    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await{return Ok((data,true,None));}}
     // Saved composite ZIP already waits for the bounded shared work slot;
     // interactive requests retain immediate busy rejection and 60s timeout.
     let admission = if wait {
@@ -927,8 +932,13 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         })?
     };
     // A previous request may have populated the cache while we waited.
-    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()){return Ok((data,true,None));}}
-    if recovery.fresh {if let Some(k)=key.as_ref(){s.cache.lock().unwrap().remove(k);}}
+    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await{return Ok((data,true,None));}}
+    if recovery.fresh {if let Some(k)=key.as_ref(){s.cache.lock().unwrap().remove(k);}
+        if let Some((disk,k))=persistent{disk.forget(k).await;}
+    }
+    let ticket=persistent.map(|(disk,_)|disk.generation());
+    // Disk misses must fetch source data rather than renew the TTL of a stale RAM hit.
+    if persistent.is_some(){recovery.fresh=true;}
     let render = shared_tile_preview_outcome(s,tile,ids,opts,gpu,&overrides,super::scale_visibility::xyz(tile.z),meta_guard.clone(),recovery);
     let outcome = if wait {
         render.await?
@@ -961,8 +971,12 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         // A partial PNG is never a full-tile cache entry, even with no style
         // overrides. Discard any prior exact complete entry on observed failure.
         if let Some(k)=key.as_ref(){s.cache.lock().unwrap().remove(k);}
+        if let Some((disk,k))=persistent{disk.forget(k).await;}
         Some(s.diagnostics.record(report))
-    }else{if let Some(key)=key{s.cache.lock().unwrap().put(key,bytes.clone());}None};
+    }else{
+        if let (Some((disk,k)),Some(ticket))=(persistent,ticket){disk.store(k,ticket,bytes.clone()).await;}
+        else if let Some(key)=key{s.cache.lock().unwrap().put(key,bytes.clone());}
+        None};
     Ok((bytes,false,receipt))
 }
 

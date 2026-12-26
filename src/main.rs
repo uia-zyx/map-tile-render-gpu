@@ -22,6 +22,7 @@ mod wms;
 mod wmts;
 mod inspector;
 mod diagnostics;
+mod disk_tile_cache;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path as AxPath, Query, State},
@@ -170,6 +171,9 @@ struct App {
     ai: ai::AiService,
     patterns: PatternStore,
     export_permits: Arc<Semaphore>,
+    disk_cache: Option<Arc<disk_tile_cache::DiskCache>>,
+    disk_write_only: bool,
+    disk_tiles: Option<disk_tile_cache::Binding>,
     cache: Mutex<TilePngCache>,
     source_cache: source_cache::SourceCache,
     source_cache_budget: Arc<CacheBudget>,
@@ -392,6 +396,8 @@ impl App {
         masks::validate_layers(&layers, &ids)?;
         let source_groups = source_cache::source_groups(&layers);
         let public_viewer = request_guard::public_viewer_enabled();
+        let disk_cache=disk_tile_cache::DiskCache::configured(config_path,public_viewer)?;
+        let disk_write_only=!public_viewer&&std::env::var("MAP_DISK_TILE_CACHE_MODE").is_ok_and(|v|v=="write");
         let cache_bytes = (if public_viewer { 16 } else { 64 }) * tile_cache::MIB;
         let source_cache_budget = CacheBudget::new(source_cache::ALL_SOURCE_BYTES);
         let source_cache = source_cache::SourceCache::new(
@@ -399,6 +405,9 @@ impl App {
             source_cache_budget.clone(),
         );
         Ok(Self {
+            disk_cache,
+            disk_write_only,
+            disk_tiles:None,
             source_cache,
             source_cache_budget,
             source_groups,
@@ -688,7 +697,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"partial_render_receipts":s.diagnostics.receipt_count(),"style_features":{"linked_styles":true,"project_palettes":true,"style_expressions":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"style_features":{"linked_styles":true,"project_palettes":true,"style_expressions":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn label_font_catalog() -> Json<Vec<labels::FontCatalogEntry>> {

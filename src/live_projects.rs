@@ -445,6 +445,9 @@ fn build(
     // has its OWN private LRU: equal layer identifiers cannot leak tile bytes.
     let source_groups = source_cache::source_groups(&layers);
     Ok(Arc::new(App {
+        disk_cache:base.disk_cache.clone(),
+        disk_write_only:base.disk_write_only,
+        disk_tiles:None,
         source_cache: source_cache::SourceCache::new(
             base.source_cache.ttl(),
             base.source_cache_budget.clone(),
@@ -475,6 +478,12 @@ fn build(
         )),
     }))
 }
+fn bind_disk_tiles(app:&mut Shared,draft:&ProjectDraft,revision:Option<&str>){
+    if let Some(owned)=Arc::get_mut(app){
+        let cache=owned.disk_cache.clone();
+        owned.disk_tiles=cache.and_then(|cache|cache.bind(owned,draft,revision));
+    }
+}
 impl Projects {
     async fn get(&self, key: &str) -> ApiResult<Shared> {
         slug(key)?;
@@ -490,8 +499,12 @@ impl Projects {
         let k = key.to_owned();
         let cache_budget = self.cache_budget.clone();
         let app = tokio::task::spawn_blocking(move || {
-            let draft = store.read_active(&k).map_err(fail)?.ok_or_else(unknown)?;
-            build(&base, &store, &k, &draft, cache_budget).map_err(fail)
+            let (draft,revision) = if base.disk_cache.is_some(){
+                store.read_active_revision(&k).map_err(fail)?.ok_or_else(unknown)?
+            }else{(store.read_active(&k).map_err(fail)?.ok_or_else(unknown)?,None)};
+            let mut app=build(&base, &store, &k, &draft, cache_budget).map_err(fail)?;
+            bind_disk_tiles(&mut app,&draft,revision.as_deref());
+            Ok::<_,ApiError>(app)
         })
         .await
         .map_err(|e| fail(e.into()))??;
@@ -550,6 +563,7 @@ impl Projects {
                 app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(fail)?;
             }
             let revision=store.write_active_versioned(&k,&draft,expected.as_deref(),rollback.as_deref()).map_err(history_error)?;
+            bind_disk_tiles(&mut app,&draft,revision.as_deref());
             Ok((app,json!({"id":k,"active":draft,"applied":true,"revision":revision})))
         }).await.map_err(|e|fail(e.into()))??;
         cache.put(key.to_owned(), app);
@@ -719,6 +733,13 @@ async fn scoped_health(
     AxPath(k): AxPath<String>,
 ) -> ApiResult<Json<Value>> {
     Ok(super::health(State(s.get(&k).await?)).await)
+}
+async fn scoped_disk_cache_clear(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Response>{
+    if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"disk cache management disabled".into()));}
+    let app=s.get(&k).await?;
+    let binding=app.disk_tiles.as_ref().ok_or_else(||ApiError(StatusCode::CONFLICT,"persistent project cache unavailable".into()))?;
+    let (removed,failed)=binding.clear().await.ok_or_else(||fail(anyhow::anyhow!("persistent cache clear failed")))?;
+    Ok(no_store(Json(json!({"removed":removed,"failed":failed,"complete":failed==0})).into_response()))
 }
 async fn scoped_layers(
     State(s): State<Service>,
@@ -1000,6 +1021,7 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         .route("/api/projects/{slug}/terrain/dem/import", post(scoped_dem_import))
         .route("/api/projects/{slug}/terrain/derive", post(scoped_terrain_derive).layer(DefaultBodyLimit::max(4096)))
         .route("/api/projects/{slug}/healthz", get(scoped_health))
+        .route("/api/projects/{slug}/cache/clear", post(scoped_disk_cache_clear))
         .route("/api/projects/{slug}/sources", get(scoped_sources))
         .route(
             "/api/projects/{slug}/available-sources",
