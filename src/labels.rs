@@ -53,6 +53,24 @@ pub enum FontFamily {
     DejaVuSansMono,
     LiberationMono,
     NotoSerif,
+    #[serde(rename = "historical_ch122")]
+    HistoricalCh122,
+    #[serde(rename = "historical_t132")]
+    HistoricalT132,
+    #[serde(rename = "historical_p131")]
+    HistoricalP131,
+    #[serde(rename = "historical_p152")]
+    HistoricalP152,
+    #[serde(rename = "historical_d432")]
+    HistoricalD432,
+    #[serde(rename = "historical_do431")]
+    HistoricalDo431,
+    #[serde(rename = "historical_d231")]
+    HistoricalD231,
+    #[serde(rename = "historical_bm431")]
+    HistoricalBm431,
+    #[serde(rename = "historical_d431")]
+    HistoricalD431,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,7 +93,7 @@ pub struct FontFace {
     pub font_weight: FontWeight,
     pub font_slant: FontSlant,
 }
-const FAMILIES: [FontFamily; 10] = [
+const FAMILIES: [FontFamily; 19] = [
     FontFamily::DejaVuSans,
     FontFamily::DejaVuSerif,
     FontFamily::LiberationSans,
@@ -86,6 +104,15 @@ const FAMILIES: [FontFamily; 10] = [
     FontFamily::DejaVuSansMono,
     FontFamily::LiberationMono,
     FontFamily::NotoSerif,
+    FontFamily::HistoricalCh122,
+    FontFamily::HistoricalT132,
+    FontFamily::HistoricalP131,
+    FontFamily::HistoricalP152,
+    FontFamily::HistoricalD432,
+    FontFamily::HistoricalDo431,
+    FontFamily::HistoricalD231,
+    FontFamily::HistoricalBm431,
+    FontFamily::HistoricalD431,
 ];
 const WEIGHTS: [FontWeight; 2] = [FontWeight::Regular, FontWeight::Bold];
 const SLANTS: [FontSlant; 2] = [FontSlant::Normal, FontSlant::Italic];
@@ -316,7 +343,7 @@ fn label_value(value:&serde_json::Value,suffix:&str)->Option<String>{
         let text = text + suffix;
         (text.chars().count() <= MAX_TEXT_CHARS).then_some(text)
 }
-// Finite caches: at most 10*4 allowlisted faces. Outline parsing is only
+// Finite caches: at most 19*4 allowlisted face slots. Outline parsing is only
 // necessary for the faces a map actually uses, not to advertise the catalog.
 type FontSlot = OnceLock<std::result::Result<Font, String>>;
 const FONT_COUNT: usize = FAMILIES.len() * WEIGHTS.len() * SLANTS.len();
@@ -330,7 +357,119 @@ fn font_index(face: FontFace) -> usize {
 fn font_slot(face: FontFace) -> &'static FontSlot {
     &FONTS.get_or_init(|| std::array::from_fn(|_| OnceLock::new()))[font_index(face)]
 }
+// Historical fonts are operator-provided files only. The fixed basename and
+// native face prevent projects from supplying font paths or requesting a
+// manufactured bold/italic variant. Bytes are frozen for this process.
+fn historical_face(family: FontFamily) -> Option<(&'static str, FontWeight, FontSlant)> {
+    Some(match family {
+        FontFamily::HistoricalCh122 => ("Ch122.ttf", FontWeight::Bold, FontSlant::Normal),
+        FontFamily::HistoricalT132 => ("T132.ttf", FontWeight::Bold, FontSlant::Normal),
+        FontFamily::HistoricalP131 => ("P131.ttf", FontWeight::Regular, FontSlant::Normal),
+        FontFamily::HistoricalP152 => ("P152.ttf", FontWeight::Bold, FontSlant::Normal),
+        FontFamily::HistoricalD432 => ("D432.ttf", FontWeight::Bold, FontSlant::Italic),
+        FontFamily::HistoricalDo431 => ("Do431.ttf", FontWeight::Regular, FontSlant::Italic),
+        FontFamily::HistoricalD231 => ("D231.ttf", FontWeight::Regular, FontSlant::Normal),
+        FontFamily::HistoricalBm431 => ("Bm431.ttf", FontWeight::Regular, FontSlant::Italic),
+        FontFamily::HistoricalD431 => ("D431.ttf", FontWeight::Regular, FontSlant::Italic),
+        _ => return None,
+    })
+}
+type HistoricalSlot=OnceLock<std::result::Result<Vec<u8>,String>>;
+static HISTORICAL_BYTES:OnceLock<[HistoricalSlot;FONT_COUNT]>=OnceLock::new();
+fn read_historical_font(root:&std::path::Path, basename:&str)->Result<Vec<u8>> {
+    use std::io::Read;
+    // Operator-supplied directory, never user/request-controlled; reject
+    // symlink directories/files and irregular files before reading bytes.
+    let meta=std::fs::symlink_metadata(root).context("historical font directory unavailable")?;
+    anyhow::ensure!(meta.is_dir()&&!meta.file_type().is_symlink(),"invalid historical font directory");
+    let path=root.join(basename);
+    let meta=std::fs::symlink_metadata(&path).context("historical font file unavailable")?;
+    anyhow::ensure!(meta.is_file()&&!meta.file_type().is_symlink()&&meta.len()<=MAX_FONT_BYTES,"invalid historical font file");
+    let file=std::fs::File::open(path)?;
+    let mut bytes=Vec::new();
+    file.take(MAX_FONT_BYTES+1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(!bytes.is_empty()&&bytes.len() as u64<=MAX_FONT_BYTES,"historical font exceeds size budget");
+    Ok(bytes)
+}
+fn historical_data(face:FontFace)->Result<&'static [u8]> {
+    let (basename,weight,slant)=historical_face(face.font_family).context("not a historical face")?;
+    anyhow::ensure!(face.font_weight==weight&&face.font_slant==slant,"historical font has one exact weight/slant");
+    HISTORICAL_BYTES.get_or_init(||std::array::from_fn(|_|OnceLock::new()))[font_index(face)]
+        .get_or_init(||{
+            let root=std::env::var_os("MAP_HISTORICAL_FONT_DIR").map(std::path::PathBuf::from)
+                .unwrap_or_else(||std::path::PathBuf::from("store/style/fonts/historical"));
+            read_historical_font(&root,basename).map_err(|e|e.to_string())
+        }).as_ref().map(Vec::as_slice).map_err(|e|anyhow::anyhow!("requested historical font {basename}: {e}"))
+}
+/// SHA-256 from the official TopoFonts 1.1.9 archive, downloaded through
+/// the publisher link. The binaries are not redistributed. Only an exact
+/// hash match is identified as this verified release; other valid mounted
+/// files remain local choices rather than claiming historical provenance.
+fn official_historical_version(face:FontFace)->Option<&'static str>{
+    use sha2::{Digest,Sha256};
+    let (basename,_,_)=historical_face(face.font_family)?;
+    let expected=match basename {
+        "Bm431.ttf"=>"39263deac2728a26783581da0e6694c252df6fbd18c09085bc8f9c9434f87355",
+        "Ch122.ttf"=>"44daf50dafc7a4598a0a083d4f99ee68c15ede3307a117061cec4164d6af06ec",
+        "D231.ttf"=>"88704c6b4f14d54e3af42cb19dd53803d09d6b70617cb5c6897057849a387208",
+        "D431.ttf"=>"941a0d6c8ce53ea5477b07a655e67f10519f313186a84f6296e5cb83962eb428",
+        "D432.ttf"=>"b51501d7354f62197082c4e227fcb6eda552814b732c5648ce2fe18d5343221c",
+        "Do431.ttf"=>"88e8c81780c7d5812eb7a47c873348c32e8d2abe4648171c5adb1258d610cce9",
+        "P131.ttf"=>"c05feae45f64263187c088996c2f38de30c08b1371e644a615722e8aa4e532db",
+        "P152.ttf"=>"fedbeaedbdeeaf91e1c5c04d2471f300c029be328361b3a17002b4b58b4ca292",
+        "T132.ttf"=>"0914db33fff9c244b6ce5c4311cf50b9d797e85d4cccab15ad5b941580ce8461",
+        _=>return None,
+    };
+    let bytes=historical_data(face).ok()?;
+    let actual=Sha256::digest(bytes);
+    let actual=actual.iter().map(|b|format!("{b:02x}")).collect::<String>();
+    (actual==expected).then_some("TopoFonts 1.1.9 / 5.1")
+}
+/// Persistent image caches also include the exact frozen local font bytes;
+/// substituting a file at restart can never reuse stale historical labels.
+pub fn historical_font_fingerprint()->&'static [u8;32] {
+    use sha2::{Digest,Sha256};
+    static DIGEST:OnceLock<[u8;32]>=OnceLock::new();
+    DIGEST.get_or_init(||{
+        let mut h=Sha256::new();
+        for family in FAMILIES {
+            if let Some((basename,font_weight,font_slant))=historical_face(family) {
+                h.update(basename.as_bytes());
+                if let Ok(bytes)=historical_data(FontFace{font_family:family,font_weight,font_slant}) {
+                    h.update((bytes.len() as u64).to_le_bytes());h.update(bytes);
+                }else{h.update(0u64.to_le_bytes());}
+            }
+        }
+        h.finalize().into()
+    })
+}
+#[derive(Clone,Copy,Debug)]
+pub enum HistoricalRole { MajorCity,Town,Village,Secondary,SecondaryBold,Water,Terrain,Station,SettlementItalic,Elevation }
+/// Resolve a built-in preset once, selecting actual installed historical
+/// files only when complete. The fallback is an ordinary named open font,
+/// never advertised as a Panorama file; explicit historical styles remain strict.
+pub fn historical_font(role:HistoricalRole)->FontFace {
+    use HistoricalRole::*;
+    let (family,fallback,weight,slant)=match role {
+        MajorCity=>(FontFamily::HistoricalCh122,FontFamily::DejaVuSansCondensed,FontWeight::Bold,FontSlant::Normal),
+        Town|Village|Elevation=>(FontFamily::HistoricalT132,FontFamily::LiberationSerif,FontWeight::Bold,FontSlant::Normal),
+        Secondary=>(FontFamily::HistoricalP131,FontFamily::LiberationSans,FontWeight::Regular,FontSlant::Normal),
+        SecondaryBold=>(FontFamily::HistoricalP152,FontFamily::LiberationSans,FontWeight::Bold,FontSlant::Normal),
+        Water=>(FontFamily::HistoricalBm431,FontFamily::LiberationSerif,FontWeight::Regular,FontSlant::Italic),
+        Terrain=>(FontFamily::HistoricalD431,FontFamily::LiberationSerif,FontWeight::Regular,FontSlant::Italic),
+        Station=>(FontFamily::HistoricalD231,FontFamily::LiberationSerif,FontWeight::Regular,FontSlant::Normal),
+        SettlementItalic=>(FontFamily::HistoricalD432,FontFamily::LiberationSerif,FontWeight::Bold,FontSlant::Italic),
+    };
+    let selected=FontFace{font_family:family,font_weight:weight,font_slant:slant};
+    if official_historical_version(selected).is_some()&&font(selected).is_ok(){return selected;}
+    if matches!(role,SettlementItalic){
+        let stem=FontFace{font_family:FontFamily::HistoricalDo431,font_weight:FontWeight::Regular,font_slant:FontSlant::Italic};
+        if official_historical_version(stem).is_some()&&font(stem).is_ok(){return stem;}
+    }
+    FontFace{font_family:fallback,font_weight:weight,font_slant:slant}
+}
 fn font_data(face: FontFace) -> Result<Vec<u8>> {
+    if historical_face(face.font_family).is_some(){return Ok(historical_data(face)?.to_vec());}
     use std::io::Read;
     let (dirs, stem, suffixes): (&[&str], &str, [&str; 4]) = match face.font_family {
         FontFamily::DejaVuSans => (
@@ -383,6 +522,7 @@ fn font_data(face: FontFace) -> Result<Vec<u8>> {
             "NotoSans",
             ["-Regular", "-Italic", "-Bold", "-BoldItalic"],
         ),
+        _ => unreachable!("historical faces resolved above"),
     };
     let suffix = suffixes[face.font_weight as usize * 2 + face.font_slant as usize];
     let file = dirs.iter().find_map(|dir|std::fs::File::open(format!("/usr/share/fonts/truetype/{dir}/{stem}{suffix}.ttf")).ok())
@@ -455,7 +595,7 @@ pub fn available_fonts() -> Vec<FontFace> {
                             font_weight,
                             font_slant,
                         };
-                        if catalog_face(face) {
+                        if catalog_face(face) && (historical_face(face.font_family).is_none() || font(face).is_ok()) {
                             result.push(face);
                         }
                     }
@@ -478,6 +618,10 @@ pub struct FontCatalogEntry {
     pub package: &'static str,
     pub license: &'static str,
     pub scripts: [&'static str; 2],
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub installed_name: Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub verified_release: Option<&'static str>,
 }
 fn font_metadata(face: FontFace) -> FontCatalogEntry {
     let (family_name, category, package, license) = match face.font_family {
@@ -531,6 +675,15 @@ fn font_metadata(face: FontFace) -> FontCatalogEntry {
         ),
         FontFamily::NotoSans => ("Noto Sans", "sans", "fonts-noto-core", "SIL OFL 1.1"),
         FontFamily::NotoSerif => ("Noto Serif", "serif", "fonts-noto-core", "SIL OFL 1.1"),
+        FontFamily::HistoricalCh122 => ("Local Ч-122", "condensed", "Operator-provided Ch122.ttf", "Verify publisher license; not bundled"),
+        FontFamily::HistoricalT132 => ("Local Т-132", "condensed", "Operator-provided T132.ttf", "Verify publisher license; not bundled"),
+        FontFamily::HistoricalP131 => ("Local Р-131", "sans", "Operator-provided P131.ttf", "Verify publisher license; not bundled"),
+        FontFamily::HistoricalP152 => ("Local Р-152", "sans", "Operator-provided P152.ttf", "Verify publisher license; not bundled"),
+        FontFamily::HistoricalD432 => ("Local Д-432", "sans", "Operator-provided D432.ttf", "Verify publisher license; not bundled"),
+        FontFamily::HistoricalDo431 => ("Local До-431", "sans", "Operator-provided Do431.ttf", "Verify publisher license; not bundled"),
+        FontFamily::HistoricalD231 => ("Local Д-231", "serif", "Operator-provided D231.ttf", "Verify publisher license; not bundled"),
+        FontFamily::HistoricalBm431 => ("Local Бм-431", "serif", "Operator-provided Bm431.ttf", "Verify publisher license; not bundled"),
+        FontFamily::HistoricalD431 => ("Local Д-431", "sans", "Operator-provided D431.ttf", "Verify publisher license; not bundled"),
     };
     FontCatalogEntry {
         face,
@@ -539,12 +692,14 @@ fn font_metadata(face: FontFace) -> FontCatalogEntry {
         package,
         license,
         scripts: ["Latn", "Cyrl"],
+        verified_release: official_historical_version(face),
+        installed_name: historical_face(face.font_family).and_then(|_|font(face).ok()?.name().filter(|n|!n.is_empty()&&n.chars().count()<=96&&!n.chars().any(char::is_control)).map(str::to_owned)),
     }
 }
 pub fn font_catalog() -> Vec<FontCatalogEntry> {
     available_fonts().into_iter().map(font_metadata).collect()
 }
-/// Fixed text/size, exact renderer font, bounded cache (40 previews max).
+/// Fixed text/size, exact renderer font, bounded cache (49 installed faces max).
 /// Requests cannot supply arbitrary text, paths, fonts, dimensions or URLs.
 pub fn font_preview(face: FontFace) -> Result<Vec<u8>> {
     let slot =

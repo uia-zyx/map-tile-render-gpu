@@ -21,6 +21,14 @@ describe('server font library',()=>{
   expect(filterFontCatalog(all,'кириллица','all','bold','all')).toEqual(all.slice(1));
   expect(filterFontCatalog(all,'без совпадений','all','all','all')).toEqual([]);
  });
+ it('strictly admits a mounted historical face with the actual internal name and no fabricated variants',()=>{
+  const face:FontFace={font_family:'historical_ch122',font_weight:'bold',font_slant:'normal'};
+  expect(normalizeFont(face,false)).toEqual(face);
+  expect(normalizeFont({...face,font_weight:'regular'},false)).toBeNull();
+  const entry={face,family_name:'Local Ч-122',category:'condensed',package:'Operator-provided Ch122.ttf',license:'Verify publisher license; not bundled',scripts:['Latn','Cyrl'],installed_name:'DejaVu Sans Condensed Bold'};
+  expect(normalizeFontCatalog([entry],[face])[0].installed_name).toBe(entry.installed_name);
+  expect(normalizeFontCatalog([entry],[])).toEqual([]);
+ });
  it('retains all forty possible installed faces, not just the first twenty',()=>{
   const families:FontFace['font_family'][]=['dejavu_sans','dejavu_serif','liberation_sans','liberation_serif','noto_sans','dejavu_sans_condensed','dejavu_serif_condensed','dejavu_sans_mono','liberation_mono','noto_serif'];
   const all=families.flatMap(font_family=>(['regular','bold'] as const).flatMap(font_weight=>(['normal','italic'] as const).map(font_slant=>({font_family,font_weight,font_slant}))));

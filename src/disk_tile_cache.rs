@@ -183,6 +183,7 @@ impl DiskCache {
         // layer order. Revisions survive restarts, while saves/rollbacks rotate.
         let bytes=serde_json::to_vec(&serde_json::to_value(draft).ok()?).ok()?;
         part(&mut h,&bytes);
+        part(&mut h,map_tile_render_gpu::labels::historical_font_fingerprint());
         // Operator source generation must rotate persistent PNGs as well.
         if app.layers.iter().any(|layer|layer.dsn.is_some()){part(&mut h,&app.source_cache.source_epoch());}
         for layer in &app.layers {

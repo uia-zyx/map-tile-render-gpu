@@ -14,6 +14,12 @@ jobs:
       - run: npm ci --prefix web && npm test --prefix web && npm run build --prefix web
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 poppler-utils python3-pil
       - run: cargo test --locked
+      - name: Optional local historical font native slot oracle (open-source fixture, not original font)
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/historical-font-fixture"
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf "$RUNNER_TEMP/historical-font-fixture/Ch122.ttf"
+          MAP_TEST_HISTORICAL_FONT_FIXTURE=1 MAP_HISTORICAL_FONT_DIR="$RUNNER_TEMP/historical-font-fixture" cargo test --locked --test historical_fonts -- --nocapture
       - name: Optimized CPU raster byte-oracle and work benchmark
         run: |
           rustc --edition=2021 -O --test tools/bench_cpu_raster.rs -o "$RUNNER_TEMP/cpu-raster-bench"

@@ -8,6 +8,8 @@ use crate::{
 use anyhow::Result;
 use image::RgbaImage;
 use std::sync::OnceLock;
+#[path="historical_symbols.rs"]
+pub(crate) mod historical;
 
 pub(crate) const MAX_EXTENT: f64 = 24.;
 struct Rule {
@@ -305,7 +307,7 @@ pub(crate) fn for_properties_theme(
 
 /// Public finite legend shown by the editor; threshold is on global XYZ zoom.
 pub fn legend() -> serde_json::Value {
-    serde_json::json!({"symbols":RULES.iter().map(|r|serde_json::json!({"id":r.id,"categories":r.categories,"min_zoom":r.min_zoom,"nominal_size_px":r.size,"priority":r.rank})).collect::<Vec<_>>()})
+    serde_json::json!({"historical_symbols":historical::legend(),"symbols":RULES.iter().map(|r|serde_json::json!({"id":r.id,"categories":r.categories,"min_zoom":r.min_zoom,"nominal_size_px":r.size,"priority":r.rank})).collect::<Vec<_>>()})
 }
 
 #[cfg(test)]

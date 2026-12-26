@@ -12,6 +12,9 @@ on:
       - 'tests/collar_http_smoke.py'
       - 'tests/large_wms_http_smoke.py'
       - 'src/wms.rs'
+      - 'src/builtin.rs'
+      - 'src/builtin_heritage_style.rs'
+      - 'src/builtin_historical_catalog.rs'
 jobs:
   full-region:
     runs-on: ubuntu-latest
@@ -103,6 +106,8 @@ jobs:
           docker compose --env-file .env --env-file .env.local exec -T renderer cat "/generations/$REGIONAL_GENERATION/source.json" | cmp - "$evidence/source-provenance.json"
           docker compose --env-file .env --env-file .env.local exec -T renderer sh -c "test ! -w /generations/$REGIONAL_GENERATION/source.json"
           /usr/bin/python3 ../tests/fixtures/regional/full/smoke.py http://127.0.0.1:18082 tula "$(cat "$evidence/sites.json")" "$evidence" "$(cat "$evidence/study-sites.json")"
+          docker compose --env-file .env --env-file .env.local exec -T db psql -XqAt -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$REGIONAL_GENERATION" -f - < historical_catalog_probe.sql > "$evidence/historical-catalog-fields.json"
+          /usr/bin/python3 historical_catalog_smoke.py http://127.0.0.1:18082 "$evidence/historical-catalog" "$evidence/historical-catalog-fields.json" "$evidence/study-sites.json"
       - name: Civil sheet API and full resolution evidence
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'validation/sheets-') || startsWith(github.ref_name, 'validation/wms-')
         env:

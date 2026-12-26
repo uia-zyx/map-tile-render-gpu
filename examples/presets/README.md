@@ -191,3 +191,150 @@ The WMS denominator is not local ground scale; print frame/graticule remain
 the independent existing sheet export. A second real PBF-only test proves
 that the same style works without inventing contours. Existing projects and
 the four legacy auto-seeded presets remain unchanged.
+
+### Hydrography and historical names
+
+The optional Soviet-inspired preset reads actual waterway classes: river,
+canal, stream, ditch and drain receive distinct thin blue widths. Recognized
+Flex line names use `tags.name` (not the fallback `ref`); classic osm2pgsql
+uses the actual `name` column. A missing default name tag is deliberately not
+replaced with a guessed label. River labels use the existing global-phase
+line anchoring and tangent, lifted to the actual overview/detail zoom ranges.
+Named water polygons use compact blue italic type. On the detail-place source,
+four disjoint paint classes preserve the configured source filters and zoom
+rules: major/other settlements, towns, villages/hamlets and localities/neighbourhoods use distinct roles and size hierarchy. Locally installed exact verified TopoFonts files are selected when available; otherwise named open fonts are retained. See [Historical fonts](../../docs/HISTORICAL_FONTS.md). The same row is not
+rendered by two classes. DEM altitude labels explicitly require a numeric
+`ELEV`; the no-DEM example does not add a height source. All of these choices
+are regular editable layer styles/typed filters, not editor-wide conventions.
+
+The native smoke probes actual source categories and names in a read-only
+PostGIS transaction, compares the same real river geometry and exact bounds
+with/without its actual label, and checks adjacent native WMS/XYZ parity.
+
+### Extended historical civilian profile
+
+`historical-civil-catalog.json` is loaded by the Rust preset builder, not a
+standalone demonstration or a dead legend. Its 91 distinct regional
+layer/category entries drive five area profiles (settlement and cultivated
+land, greenery, woodland, exposed ground and ordinary civic areas), four
+ordered line profiles (railways, paths, administrative divisions, public
+transport platforms/recreation tracks/tree rows), three existing road
+hierarchies and three only-tagged hatch overlays. Dimensions are native
+screen pixels, with explicit zoom visibility and configured source filters.
+It is an original interpretation of the supplied 1983 1:200 000/1:500 000
+reference tables (PDF pages 11–13, 21–24), not certified to those tables or
+1:50 000 dimensions. Existing hydrography, numerical DEM spot elevations and
+real settlement names remain intact. Human settlements and village polygons
+are warm cream/beige, separate from the green woodland classes; footprints
+use dark ink, with no manufactured settlement boundaries.
+
+The regional Flex contract uses only its actual scalar `kind`/`category` and
+retained `tags.admin_level`; classic osm2pgsql uses its explicit `landuse`,
+`highway`, `railway`, `admin_level` column contracts where meaningful, without
+pretending its multiple vegetation columns equal the Flex category. The
+original configured source alias, layer zoom boundaries and administrator
+filter stay in force. Known category-specific paint zooms are editable; tagged
+farmland can remain visible at detail levels. Optional area hatches query only
+classes that match the original source. Line passes reuse one source query.
+Unknown/unmapped soil subclasses, species, vegetation density, electrical
+railway attributes and source-excluded classes are not invented. The civil
+profile deliberately does not implement protective, passability, tactical,
+defensive or military signs. The separate point/label catalogs and later fonts
+can be integrated independently.
+
+`historical_catalog_probe.sql` executes only read-only queries against the
+imported source and records every declared category as present or absent.
+`historical_catalog_smoke.py` checks the materialized runtime profile, renders
+actual bounded feature samples and compares the same named village polygon
+and black footprints before/after at exact native bounds. No test creates
+extra geometry, copies the map reference geography, or asserts missing source
+features have been rendered. Existing projects are never updated by this
+optional preset.
+
+### Compact historical-inspired point marks
+
+The fresh Soviet-inspired project selects the original compact geometric
+point profile (editor: **Points → Automatic symbol by feature class →
+Compact geometric signs**). Fifteen neutral everyday-object classes use dark
+9–12 px silhouettes and a thin 0.8 px white alpha outline. This is a new,
+non-certified presentation inspired by historic cartography, not a copied
+official or tactical legend. Marker size is constant above each class's
+zoom threshold; existing source/detail gates remain in force. Circles,
+stems, rings, crosses, simple roof/rail/pedestal outlines are original
+geometry rather than picture-style POI logos.
+
+A real scalar OSM tag or nested `tags` value must match the specific
+allowlisted pair. Names, category/kind alone and proximity are not used to
+guess a point. Unknown objects get no fallback. Explicit military/bunker
+tags are excluded. Points are never derived from polygon or line centroids.
+The managed `planet_osm_point` local/detail queries are narrowed with typed
+project predicates intersected with their original configured catalogue
+filters; classic direct table style uses common scalar point tag columns
+and still needs only the three configured planet_osm geometry tables.
+Existing projects and original geographical data remain untouched.
+
+CI reads actual imported point-tag counts (including zero counts) and renders
+one actual representative for each present class with an exact id predicate,
+compares prior dot paint to the tiny silhouette and exact native WMS/XYZ
+output. A neutral dark preview background merely magnifies the actual
+rendered RGBA silhouette and reveals its non-rectangular white halo.
+Class absence is never represented by invented geography.
+
+## Swiss-inspired and USGS-inspired topography
+
+Two further optional project presets use the same verified regional
+catalogue and existing paper/detail partitions: **European topography ·
+Swiss-inspired** (`swiss-topo`) and **American topography · USGS-inspired**
+(`us-topo`). They do not replace the legacy `european-topo`, `usgs-civil`,
+or saved projects. Both work with the available registered actual regional
+data, and a fresh project can be created from the picker or the equivalent
+project POST request.
+
+| Design | Swiss-inspired | USGS-inspired |
+|---|---|---|
+| Typography | Open DejaVu Sans Condensed, serif water/relief labels | Open Liberation Sans, Noto Serif italic water names |
+| Land & settlement | Warm pale paper, patterned woodland at detail, subtle neutral built areas | White paper, solid woodland tint, pale pink developed areas, black structures |
+| Transportation | Warm cased primary/secondary routes; fine cased local routes; long railroad marks and dashed paths | Red arterial routes, pale cased secondary routes, thin single dark local roads, short-dot paths and distinct railway rhythm |
+| Elevation | Brown thick index contours and upper-left (315°) real DEM illumination | Brown thick index contours, no default hypsometric tint or shade |
+| Hydrography | Saturated blue water/streams and sparse blue wetland hatch | Blue water/streams and denser blue wetland hatch |
+| Points | Circular settlement marks, diamond spot-height marks, colored original category symbols | Square settlement marks, circle spot-height marks, original monochrome category symbols |
+
+The paint conventions are original approximations of civilian series, not
+copies of official artwork or certified national map products. Switzerland's
+National Map 1:25,000 is a specific European design reference, not a single
+European standard. USGS US Topo and historical civilian map legends supply the
+American design inspiration. No proprietary national typeface, route-number
+shield, survey grid, or official map symbol asset is copied. The style uses
+installed redistributable fonts and the repository's original assets. Actual
+elevations remain **metres** in both profiles; no assumed conversion to US
+units or surveying datum, and no inferred water, geology, or road surface
+attributes. The two profiles do not generate rock hachures, glacier geometry
+or specialized US public-land survey features from unrelated tags.
+
+The extra wetland layer uses exactly the existing registered water source and
+adds an actual `category = wetland` (regional Flex import) or
+`natural = wetland` (classic source) condition. If no rows exist it is
+transparent. Geographic bbox, source filters, scale visibility constraints
+and data storage remain unchanged; all styling and threshold settings are
+editable within the project. Real DEM shading and contours are only available
+when the operator imports a numeric DEM. The native integration fixture
+renders a real checksummed Tula extract (Russia) with and without Copernicus
+DEM, at identical 512×512 extent/zoom, before and after each profile; it is
+**not** a geographic US or Swiss demo. Exact WMS/XYZ parity and existing
+project preservation are tested. See `examples/global_topo_smoke.py`.
+
+Primary reference documents (design guidance, not bundled map assets):
+
+- [swisstopo National Map 1:25,000](https://www.swisstopo.admin.ch/en/national-map-1-25000)
+- [swisstopo Map Content](https://www.swisstopo.admin.ch/en/map-content)
+- [swisstopo conventional signs](https://www.swisstopo.admin.ch/dam/en/sd-web/JZtdYEQKyDSy/Symbols_EN.pdf)
+- [USGS US Topo Cartographic Specifications](https://www.usgs.gov/ngp-standards-and-specifications/us-topo-cartographic-specifications)
+- [USGS Topographic Map Symbols](https://www.usgs.gov/educational-resources/topographic-map-symbols)
+
+**RU:** Два независимых дополнительных оформления: швейцарский национальный
+стиль как европейский ориентир и гражданское оформление по мотивам USGS.
+Это авторские интерпретации (не официальные карты), работающие на реальных
+подключённых геоданных; прежние шаблоны и проекты сохраняются. Швейцарская
+карта использует реальный теневой рельеф, американская — обычные горизонтали
+и плоскую зелёную растительность; данные высот остаются в метрах. Болота
+отображаются только при наличии соответствующего исходного признака.

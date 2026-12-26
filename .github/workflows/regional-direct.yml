@@ -7,6 +7,9 @@ on:
       - ".github/workflows/regional-direct.yml"
       - "src/catalog.rs"
       - "src/sources.rs"
+      - "src/builtin.rs"
+      - "src/builtin_heritage_style.rs"
+      - "src/builtin_historical_catalog.rs"
   pull_request:
     paths:
       - "examples/**"
@@ -14,6 +17,9 @@ on:
       - ".github/workflows/regional-direct.yml"
       - "src/catalog.rs"
       - "src/sources.rs"
+      - "src/builtin.rs"
+      - "src/builtin_heritage_style.rs"
+      - "src/builtin_historical_catalog.rs"
 permissions:
   contents: read
 jobs:
@@ -174,7 +180,13 @@ jobs:
             FROM map_region_$direct.planet_osm_polygon WHERE kind='water' AND category='wetland'
             ORDER BY ST_Area(way) DESC LIMIT 1))
             FROM map_region_$direct.planet_osm_polygon WHERE kind='water' AND category='wetland'" > "$RUNNER_TEMP/direct-result/wetland-actual.json"
-          /usr/bin/python3 soviet_style_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/soviet-style" no "$RUNNER_TEMP/direct-result/wetland-actual.json"
+          docker compose exec -T db psql -XqAt -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$direct" -f - < historical_labels_probe.sql > "$RUNNER_TEMP/direct-result/historical-fields.json"
+          /usr/bin/python3 soviet_style_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/soviet-style" no "$RUNNER_TEMP/direct-result/wetland-actual.json" "$RUNNER_TEMP/direct-result/historical-fields.json"
+          docker compose exec -T db psql -XqAt -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$direct" -f - < historical_catalog_probe.sql > "$RUNNER_TEMP/direct-result/historical-catalog-fields.json"
+          /usr/bin/python3 historical_catalog_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/historical-catalog" "$RUNNER_TEMP/direct-result/historical-catalog-fields.json"
+          docker compose exec -T db psql -XAt -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$direct" < historical_symbol_evidence.sql > "$RUNNER_TEMP/direct-result/historical-point-actual.json"
+          /usr/bin/python3 soviet_point_symbols_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/historical-point-symbols" "$RUNNER_TEMP/direct-result/historical-point-actual.json"
+          /usr/bin/python3 global_topo_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/global-topo" no "$RUNNER_TEMP/direct-result/wetland-actual.json"
           same_region
 
           # Independent genuine classic default.style import (not custom Flex
@@ -190,7 +202,7 @@ jobs:
           test -n "$render_image"
           docker image inspect "$render_image" >/dev/null
           docker run --pull never -d --name "$classic" --network "${COMPOSE_PROJECT_NAME}_default" -p 127.0.0.1:18085:8080 \
-            -v "$dir:/app/classic:ro" -e MAP_CONFIG=/app/classic/classic.json -e MAP_RENDERER=cpu \
+            -v "$dir:/app/classic:ro" -e MAP_CONFIG=/app/classic/classic.json -e MAP_RENDERER=cpu -e MAP_PROJECTS_DIR=/tmp/classic-projects \
             -e "MAP_DB_DSN=host=db port=5432 dbname=regional user=region_reader password=$MAP_READER_PASSWORD sslmode=disable" \
             "$render_image"
           for i in {1..120}; do
@@ -204,6 +216,8 @@ jobs:
           done
           curl -fsS localhost:18085/healthz >/dev/null
           /usr/bin/python3 direct_render_smoke.py http://localhost:18085 classic "$RUNNER_TEMP/direct-result"
+          docker compose exec -T db psql -XAt -U postgres -d regional -v ON_ERROR_STOP=1 < historical_symbol_classic_evidence.sql > "$RUNNER_TEMP/direct-result/historical-classic-actual.json"
+          /usr/bin/python3 soviet_point_symbols_smoke.py http://localhost:18085 "$RUNNER_TEMP/direct-result/historical-classic-symbols" "$RUNNER_TEMP/direct-result/historical-classic-actual.json" osm_id
       - uses: actions/upload-artifact@v4
         if: always()
         with:

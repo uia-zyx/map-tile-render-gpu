@@ -1,0 +1,636 @@
+{
+  "version": 1,
+  "reference": "Original civilian graphic interpretation of the user reference, 1983 tables 1:200000/1:500000; not official dimensions or exact symbols.",
+  "areas": [
+    {
+      "layer": "landuse",
+      "classic_field": "landuse",
+      "restricted": false,
+      "kinds": [],
+      "classes": [
+        {
+          "keys": [
+            "residential"
+          ],
+          "color": "f6edda",
+          "min_zoom": 10
+        },
+        {
+          "keys": [
+            "commercial",
+            "retail"
+          ],
+          "color": "e8d8c0",
+          "min_zoom": 12
+        },
+        {
+          "keys": [
+            "industrial"
+          ],
+          "color": "e3d9ce",
+          "min_zoom": 12
+        },
+        {
+          "keys": [
+            "institutional",
+            "civic",
+            "education",
+            "religious"
+          ],
+          "color": "eee4cf",
+          "min_zoom": 13
+        },
+        {
+          "keys": [
+            "farmland"
+          ],
+          "color": "f4ebcb",
+          "min_zoom": 8
+        },
+        {
+          "keys": [
+            "farmyard"
+          ],
+          "color": "e9dfbc",
+          "min_zoom": 13
+        },
+        {
+          "keys": [
+            "allotments"
+          ],
+          "color": "d8e2af",
+          "min_zoom": 14
+        },
+        {
+          "keys": [
+            "cemetery"
+          ],
+          "color": "d9e3be",
+          "min_zoom": 14
+        },
+        {
+          "keys": [
+            "vineyard"
+          ],
+          "color": "d6e0a1",
+          "min_zoom": 13
+        },
+        {
+          "keys": [
+            "plant_nursery"
+          ],
+          "color": "cfe09c",
+          "min_zoom": 14
+        }
+      ]
+    },
+    {
+      "layer": "green",
+      "classic_field": null,
+      "restricted": false,
+      "kinds": [],
+      "classes": [
+        {
+          "keys": [
+            "grass",
+            "meadow",
+            "grassland"
+          ],
+          "color": "e2ebbd",
+          "min_zoom": 10
+        },
+        {
+          "keys": [
+            "park",
+            "golf_course",
+            "recreation_ground"
+          ],
+          "color": "d5e5ad",
+          "min_zoom": 12
+        },
+        {
+          "keys": [
+            "garden"
+          ],
+          "color": "d2e5ad",
+          "min_zoom": 14
+        },
+        {
+          "keys": [
+            "orchard"
+          ],
+          "color": "c3dca0",
+          "min_zoom": 12
+        },
+        {
+          "keys": [
+            "nature_reserve"
+          ],
+          "color": "d1e4ba",
+          "min_zoom": 8
+        },
+        {
+          "keys": [
+            "shrubbery"
+          ],
+          "color": "c7dba1",
+          "min_zoom": 12
+        }
+      ]
+    },
+    {
+      "layer": "forest",
+      "classic_field": null,
+      "restricted": false,
+      "kinds": [],
+      "classes": [
+        {
+          "keys": [
+            "forest",
+            "wood"
+          ],
+          "color": "bed99a",
+          "min_zoom": 7
+        },
+        {
+          "keys": [
+            "scrub"
+          ],
+          "color": "d3e2ab",
+          "min_zoom": 10
+        },
+        {
+          "keys": [
+            "heath"
+          ],
+          "color": "e1e7ba",
+          "min_zoom": 11
+        }
+      ]
+    },
+    {
+      "layer": "natural-areas",
+      "classic_field": null,
+      "restricted": true,
+      "kinds": [
+        "natural"
+      ],
+      "classes": [
+        {
+          "keys": [
+            "bare_rock"
+          ],
+          "color": "e3dcd1",
+          "min_zoom": 11
+        },
+        {
+          "keys": [
+            "scree",
+            "shingle"
+          ],
+          "color": "e8ddcb",
+          "min_zoom": 11
+        },
+        {
+          "keys": [
+            "sand",
+            "beach"
+          ],
+          "color": "f2e3b8",
+          "min_zoom": 10
+        },
+        {
+          "keys": [
+            "glacier"
+          ],
+          "color": "e6f4f3",
+          "min_zoom": 6
+        }
+      ]
+    },
+    {
+      "layer": "other-areas",
+      "classic_field": null,
+      "restricted": true,
+      "kinds": [
+        "amenity",
+        "leisure"
+      ],
+      "classes": [
+        {
+          "keys": [
+            "school",
+            "college",
+            "university"
+          ],
+          "color": "eee5ca",
+          "min_zoom": 15
+        },
+        {
+          "keys": [
+            "library",
+            "community_centre",
+            "marketplace"
+          ],
+          "color": "e8e0ca",
+          "min_zoom": 16
+        },
+        {
+          "keys": [
+            "hospital",
+            "clinic"
+          ],
+          "color": "ebe1d3",
+          "min_zoom": 15
+        },
+        {
+          "keys": [
+            "stadium",
+            "sports_centre",
+            "playground"
+          ],
+          "color": "dce7b9",
+          "min_zoom": 15
+        }
+      ]
+    }
+  ],
+  "lines": [
+    {
+      "layer": "railways",
+      "classic_field": "railway",
+      "kinds": [],
+      "passes": [
+        {
+          "title": "Main railway",
+          "keys": [
+            "rail"
+          ],
+          "color": "302c25",
+          "width": 1.25,
+          "dash": null,
+          "min_zoom": 7
+        },
+        {
+          "title": "Main railway • light divisions",
+          "keys": [
+            "rail"
+          ],
+          "color": "f8f6e8",
+          "width": 0.52,
+          "dash": [
+            3,
+            3
+          ],
+          "min_zoom": 10
+        },
+        {
+          "title": "Narrow gauge",
+          "keys": [
+            "narrow_gauge"
+          ],
+          "color": "453f35",
+          "width": 0.9,
+          "dash": [
+            5,
+            2
+          ],
+          "min_zoom": 11
+        },
+        {
+          "title": "Urban rail",
+          "keys": [
+            "tram",
+            "light_rail",
+            "subway",
+            "funicular",
+            "monorail"
+          ],
+          "color": "6d6456",
+          "width": 0.72,
+          "dash": [
+            2,
+            2
+          ],
+          "min_zoom": 13
+        },
+        {
+          "title": "Inactive railway",
+          "keys": [
+            "abandoned",
+            "disused"
+          ],
+          "color": "8f7863",
+          "width": 0.65,
+          "dash": [
+            3,
+            4
+          ],
+          "min_zoom": 15
+        },
+        {
+          "title": "Rail under construction",
+          "keys": [
+            "construction"
+          ],
+          "color": "9b8a73",
+          "width": 0.65,
+          "dash": [
+            2,
+            3
+          ],
+          "min_zoom": 15
+        }
+      ]
+    },
+    {
+      "layer": "paths",
+      "classic_field": "highway",
+      "kinds": [],
+      "passes": [
+        {
+          "title": "Field and forest track",
+          "keys": [
+            "track"
+          ],
+          "color": "695a44",
+          "width": 0.8,
+          "dash": [
+            5,
+            3
+          ],
+          "min_zoom": 14
+        },
+        {
+          "title": "Footpath",
+          "keys": [
+            "path",
+            "footway"
+          ],
+          "color": "76654e",
+          "width": 0.58,
+          "dash": [
+            2,
+            3
+          ],
+          "min_zoom": 16
+        },
+        {
+          "title": "Cycleway",
+          "keys": [
+            "cycleway"
+          ],
+          "color": "6d8061",
+          "width": 0.62,
+          "dash": [
+            4,
+            2
+          ],
+          "min_zoom": 15
+        },
+        {
+          "title": "Steps",
+          "keys": [
+            "steps"
+          ],
+          "color": "786c57",
+          "width": 0.65,
+          "dash": [
+            1,
+            2
+          ],
+          "min_zoom": 17
+        },
+        {
+          "title": "Pedestrian area and corridor",
+          "keys": [
+            "pedestrian",
+            "corridor"
+          ],
+          "color": "7e705a",
+          "width": 0.6,
+          "dash": [
+            2,
+            2
+          ],
+          "min_zoom": 17
+        }
+      ]
+    },
+    {
+      "layer": "admin-boundaries",
+      "classic_field": "admin_level",
+      "kinds": [],
+      "passes": [
+        {
+          "title": "Broad administrative boundary",
+          "keys": [
+            "2",
+            "3",
+            "4"
+          ],
+          "color": "84708a",
+          "width": 1.0,
+          "dash": [
+            8,
+            4
+          ],
+          "min_zoom": 5
+        },
+        {
+          "title": "Regional administrative boundary",
+          "keys": [
+            "5",
+            "6"
+          ],
+          "color": "9a8299",
+          "width": 0.8,
+          "dash": [
+            6,
+            3
+          ],
+          "min_zoom": 8
+        },
+        {
+          "title": "Local administrative boundary",
+          "keys": [
+            "7",
+            "8"
+          ],
+          "color": "a28fa1",
+          "width": 0.62,
+          "dash": [
+            4,
+            3
+          ],
+          "min_zoom": 11
+        },
+        {
+          "title": "Neighbourhood boundary",
+          "keys": [
+            "9",
+            "10",
+            "11"
+          ],
+          "color": "b2a1ab",
+          "width": 0.5,
+          "dash": [
+            2,
+            3
+          ],
+          "min_zoom": 14
+        }
+      ]
+    },
+    {
+      "layer": "misc-lines",
+      "classic_field": null,
+      "kinds": [
+        "public_transport",
+        "leisure",
+        "natural"
+      ],
+      "passes": [
+        {
+          "title": "Public transport platform",
+          "keys": [
+            "platform"
+          ],
+          "color": "62584a",
+          "width": 0.7,
+          "dash": null,
+          "min_zoom": 16
+        },
+        {
+          "title": "Recreation track",
+          "keys": [
+            "track"
+          ],
+          "color": "87765e",
+          "width": 0.6,
+          "dash": [
+            3,
+            2
+          ],
+          "min_zoom": 16
+        },
+        {
+          "title": "Tree row",
+          "keys": [
+            "tree_row"
+          ],
+          "color": "7a9a60",
+          "width": 0.62,
+          "dash": [
+            1,
+            3
+          ],
+          "min_zoom": 16
+        }
+      ]
+    }
+  ],
+  "roads": [
+    {
+      "layer": "major-roads",
+      "keys": [
+        "motorway",
+        "trunk",
+        "primary",
+        "motorway_link",
+        "trunk_link",
+        "primary_link"
+      ],
+      "color": "e9ba72",
+      "edge": "69543b",
+      "width": 2.6,
+      "casing": 0.9,
+      "overview_scale": 0.55,
+      "label_min_zoom": 13
+    },
+    {
+      "layer": "secondary-roads",
+      "keys": [
+        "secondary",
+        "tertiary",
+        "secondary_link",
+        "tertiary_link"
+      ],
+      "color": "f6e2b4",
+      "edge": "786549",
+      "width": 1.9,
+      "casing": 0.75,
+      "overview_scale": 0.55,
+      "label_min_zoom": 15
+    },
+    {
+      "layer": "minor-roads",
+      "keys": [
+        "residential",
+        "service",
+        "unclassified",
+        "living_street",
+        "raceway",
+        "construction"
+      ],
+      "color": "fffaf0",
+      "edge": "8b7b62",
+      "width": 1.25,
+      "casing": 0.62,
+      "overview_scale": 0.55,
+      "label_min_zoom": 17
+    }
+  ],
+  "patterns": [
+    {
+      "layer": "green",
+      "id": "orchard",
+      "title": "Сады",
+      "keys": [
+        "orchard"
+      ],
+      "color": "819c61",
+      "spacing": 8,
+      "width": 0.6,
+      "angle": 45,
+      "min_zoom": 14
+    },
+    {
+      "layer": "forest",
+      "id": "scrub",
+      "title": "Кустарник и вереск",
+      "keys": [
+        "scrub",
+        "heath"
+      ],
+      "color": "91a777",
+      "spacing": 10,
+      "width": 0.5,
+      "angle": 135,
+      "min_zoom": 14
+    },
+    {
+      "layer": "natural-areas",
+      "id": "sand",
+      "title": "Пески",
+      "keys": [
+        "sand",
+        "beach"
+      ],
+      "color": "c6b27d",
+      "spacing": 11,
+      "width": 0.5,
+      "angle": 30,
+      "min_zoom": 15
+    }
+  ],
+  "not_inferred": [
+    "forest species/height/density without actual tags",
+    "ground subclasses and land cover not mapped by the source",
+    "electrification and railway track count not imported by the Flex schema",
+    "unmapped classic multi-column areas",
+    "protective/passability and tactical/defensive categories excluded",
+    "absent actual places, names or elevations never created",
+    "categories excluded by an existing configured source (e.g. regional bridleway) are not silently added"
+  ]
+}
