@@ -71,7 +71,7 @@ for p,old_project in profiles.items():
         if p=='swiss-topo':
             for id in ('hillshade','hillshade-light'):
                 assert nodes[id]['hillshade']['mode']=='regular' and nodes[id]['hillshade']['azimuth']==315
-    assert new['minor-roads']['style'].get('casing') is not None if p=='swiss-topo' else new['minor-roads']['style'].get('casing') is None
+    assert (new['minor-roads']['style'].get('casing') is not None)==(p=='swiss-topo'),(p,new['minor-roads']['style'])
     assert new['forest']['style'].get('pattern') is not None if p=='swiss-topo' else new['forest']['style'].get('pattern') is None
     assert new['places']['style']['label']['font_family']==('dejavu_sans_condensed' if p=='swiss-topo' else 'liberation_sans')
     assert new['places']['style']['symbol']['shape']==('circle' if p=='swiss-topo' else 'square')

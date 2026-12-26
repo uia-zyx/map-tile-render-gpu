@@ -76,6 +76,7 @@ pub(super) fn paint(p:Preset,id:&str,s:&mut Style)->Result<()> {
     };
     if let Some((ink,edge,width,outer))=road{
         s.stroke=ink;s.width=if overview{width*0.52}else{width};
+        s.casing=None;
         if swiss||canonical!="minor-roads" {s.casing=Some(CasingStyle{color:edge,width:s.width+if overview{0.42}else{outer}});}
         s.line_options=Some(LineOptions{width_stops:if overview{
             vec![[1.,0.35],[5.,0.56],[7.,0.82],[9.,1.]]
