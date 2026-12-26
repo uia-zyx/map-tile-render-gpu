@@ -576,6 +576,7 @@ fn entry(id: &str) -> Result<&'static Entry> {
         .context("unknown bundled symbol")
 }
 pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
+    if preset == Preset::RussianTopo { russian_rural_color(id, style); }
     if urban_style::urban(preset){return urban_style::paint(preset,id,style);}
     if preset==Preset::SovietCivil{return heritage_style::paint(id,style);}
     if global_topo::global_topo(preset){return global_topo::paint(preset,id,style);}
@@ -793,6 +794,9 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
                 }
             }
         }
+        // Existing imported generations may still contain the former stock green
+        // rural paint. Only replace its exact known values, never other land use.
+        if preset == Preset::RussianTopo { russian_rural_color(id, current); }
         // Retain original regional style for Russian maps, but register the
         // reusable library through apply_draft below on activation.
         if preset == Preset::OsmOverview && matches!(canonical, "relief" | "hillshade" | "hillshade-light" | "contours" | "index-contours" | "heights") {
@@ -966,6 +970,45 @@ pub(super) fn apply_draft(preset: Preset, draft: &mut ProjectDraft, base: &Share
     visit(preset, &mut draft.nodes, base)?;
     draft.validate()
 }
+const OLD_RURAL_GREEN: [f32;4]=[196./255.,214./255.,159./255.,1.];
+const RURAL_PAPER: [f32;4]=[245./255.,235./255.,214./255.,1.];
+
+/// Narrow stock palette change. Leave all explicit style components, category
+/// rules for non-rural classes, and arbitrary user colors alone.
+fn russian_rural_color(id:&str,style:&mut Style)->bool {
+    if style.expressions.is_some()||style.polygon_fills.is_some()||style.symbol_passes.is_some()
+        ||style.spatial_mask.is_some()||style.pattern.is_some()||style.hatch.is_some(){return false}
+    match id.strip_prefix("overview-").unwrap_or(id) {
+        "rural-settlement" if style.fill==OLD_RURAL_GREEN&&style.feature_fill.is_none()=>{
+            style.fill=RURAL_PAPER;true
+        },
+        "landuse"=>{
+            let Some(fill)=style.feature_fill.as_mut().filter(|f|f.field=="tags.map:quarter_class") else{return false};
+            let Some(color)=fill.categories.get_mut("rural") else{return false};
+            if *color==OLD_RURAL_GREEN{*color=RURAL_PAPER;true}else{false}
+        },
+        _=>false,
+    }
+}
+/// Used only for the existing stock example-russian-topo key. Linked style
+/// snapshots and custom source aliases remain untouched.
+pub(super) fn upgrade_russian_rural_colors(draft:&mut ProjectDraft)->bool {
+    use map_tile_render_gpu::project::ProjectSource;
+    let configured:std::collections::HashSet<String>=draft.sources.iter().filter_map(|s|match s{
+        ProjectSource::Configured{id,layer_id} if id==layer_id=>Some(id.clone()),_=>None
+    }).collect();
+    fn visit(nodes:&mut [ProjectNode],configured:&std::collections::HashSet<String>)->bool {
+        let mut changed=false;
+        for node in nodes{match node{
+            ProjectNode::Group{children,..}=>changed|=visit(children,configured),
+            ProjectNode::Layer{id,source_id,style,style_ref,..} if id==source_id&&style_ref.is_none()&&configured.contains(id)=>{
+                changed|=russian_rural_color(id,style);
+            },_=>{}
+        }}
+        changed
+    }
+    visit(&mut draft.nodes,&configured)
+}
 /// Upgrade only the unchanged stroke of an existing automatically seeded Russian
 /// project. A modified stroke or an explicit mask is user-owned and left alone.
 pub(super) fn upgrade_russian_road_masks(draft: &mut ProjectDraft) -> Result<bool> {
@@ -1049,6 +1092,30 @@ pub(super) fn available(base: &Shared) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn russian_rural_color_migration_keeps_forest_footprints_and_custom_paints() -> Result<()> {
+        fn visit(nodes:&mut [ProjectNode],f:&mut impl FnMut(&str,&mut Style)){
+            for n in nodes{match n{ProjectNode::Group{children,..}=>visit(children,f),ProjectNode::Layer{id,style,..}=>f(id,style)}}
+        }
+        let mut draft=Preset::RussianTopo.draft()?;
+        let expected=serde_json::to_value(&draft)?;
+        visit(&mut draft.nodes,&mut |id,s|match id{
+            "rural-settlement"=>s.fill=OLD_RURAL_GREEN,
+            "landuse"=>*s.feature_fill.as_mut().unwrap().categories.get_mut("rural").unwrap()=OLD_RURAL_GREEN,
+            _=>{}
+        });
+        assert!(upgrade_russian_rural_colors(&mut draft));
+        assert_eq!(serde_json::to_value(&draft)?,expected,"only former stock fills changed");
+        assert!(!upgrade_russian_rural_colors(&mut draft));
+        let mut custom=Style::default();custom.fill=[0.1,0.2,0.3,1.];
+        assert!(!russian_rural_color("rural-settlement",&mut custom));
+        assert_eq!(custom.fill,[0.1,0.2,0.3,1.]);
+        for id in ["overview-rural-settlement","rural-settlement"]{
+            let mut s=Style::default();s.fill=OLD_RURAL_GREEN;assert!(russian_rural_color(id,&mut s));assert_eq!(s.fill,RURAL_PAPER);
+            s.fill=OLD_RURAL_GREEN;assert!(!russian_rural_color("forest",&mut s));
+        }
+        draft.validate()
+    }
     #[test]
     fn russian_mask_migration_preserves_user_colors_and_is_idempotent() -> Result<()> {
         fn roads(nodes: &mut [ProjectNode], f: &mut impl FnMut(&str, &mut Style)) {

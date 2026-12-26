@@ -117,6 +117,8 @@ class Presets(unittest.TestCase):
         self.assertEqual(ru['landuse']['style']['stroke'][3],0)
         rural=ru['rural-settlement']
         self.assertEqual(rural['style']['fill'],palette['rural'])
+        self.assertEqual([round(c*255) for c in palette['rural']],[245,235,214,255])
+        self.assertGreater(ru['forest']['style']['fill'][1],ru['forest']['style']['fill'][0])
         ordered=[n['id'] for n in flattened(load('russian-topo')['nodes'])]
         self.assertLess(ordered.index('landuse'),ordered.index('rural-settlement'))
         self.assertLess(ordered.index('rural-settlement'),ordered.index('buildings'))

@@ -1219,11 +1219,14 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
             if let Some(path) = service.store.optional_pattern_root(&key)? {
                 builtin::install(&PatternStore::at(&path)?)?;
             }
-            if preset == builtin::Preset::RussianTopo
-                && builtin::upgrade_russian_road_masks(&mut existing)?
-            {
+            let changed=if preset == builtin::Preset::RussianTopo {
+                let roads=builtin::upgrade_russian_road_masks(&mut existing)?;
+                let rural=builtin::upgrade_russian_rural_colors(&mut existing);
+                roads||rural
+            } else {false};
+            if changed {
                 match service.activate(&key, existing, false, None).await {
-                    Ok(_) => tracing::info!(project=%key,"default Russian road colors upgraded"),
+                    Ok(_) => tracing::info!(project=%key,"default Russian style colors upgraded"),
                     Err(ApiError(_, _message)) => {
                         tracing::warn!(project=observability::safe_id(&key),"kept existing project unchanged")
                     }
@@ -1643,11 +1646,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(seeded.active_projects().unwrap().len(), 4);
+        fn rural_paint(nodes:&mut [ProjectNode],old:bool){
+            for node in nodes{match node{
+                ProjectNode::Group{children,..}=>rural_paint(children,old),
+                ProjectNode::Layer{id,style,..} if id=="rural-settlement"=>{
+                    if old{style.fill=[196./255.,214./255.,159./255.,1.];}
+                    else{assert_eq!(style.fill,[245./255.,235./255.,214./255.,1.]);}
+                },
+                ProjectNode::Layer{id,style,..} if id=="landuse"=>{
+                    let color=style.feature_fill.as_mut().unwrap().categories.get_mut("rural").unwrap();
+                    if old{*color=[196./255.,214./255.,159./255.,1.];}
+                    else{assert_eq!(*color,[245./255.,235./255.,214./255.,1.]);}
+                },
+                _=>{}
+            }}
+        }
         for preset in builtin::Preset::LEGACY {
             let key = format!("example-{}", preset.slug());
             let mut active = seeded.read_active(&key).unwrap().unwrap();
             assert_eq!(active.title, preset.title());
             active.title = format!("Edited {}", preset.slug());
+            if preset==builtin::Preset::RussianTopo {rural_paint(&mut active.nodes,true);}
             seeded.write_active(&key, &active).unwrap();
         }
         seed_example_presets(seeded.clone(), base.clone())
@@ -1655,10 +1674,9 @@ mod tests {
             .unwrap();
         for preset in builtin::Preset::LEGACY {
             let key = format!("example-{}", preset.slug());
-            assert_eq!(
-                seeded.read_active(&key).unwrap().unwrap().title,
-                format!("Edited {}", preset.slug())
-            );
+            let mut active=seeded.read_active(&key).unwrap().unwrap();
+            assert_eq!(active.title,format!("Edited {}", preset.slug()));
+            if preset==builtin::Preset::RussianTopo {rural_paint(&mut active.nodes,false);}
         }
         let root = dir.path().join("projects");
         let routes = router(ProjectStore::new(Some(root.clone())).unwrap(), base.clone());
