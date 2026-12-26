@@ -19,6 +19,13 @@ describe('project isolated UI',()=>{
   expect(empty.map(l=>l.geometry_type)).toEqual(['Unknown','Unknown','Unknown']);
  });
 
+ it('preserves existing source binding and does not create a second paint layer for local additions',()=>{
+  const draft:ProjectDraft={title:'Hybrid',sources:[{id:'src',kind:'catalog',source_id:'city',table_id:'places'},{id:'drawing',kind:'drawing',geometry:'point',revision:1,host_layer_id:'a'}],nodes:[{kind:'layer',id:'a',title:'A',source_id:'src',style,visible:true,opacity:1,min_zoom:0,max_zoom:22}]};
+  const layer:Layer={id:'a',title:'A',kind:'postgis',style,override:null,visible:true,opacity:1,min_zoom:0,max_zoom:22,source_id:'city',table_id:'places',localAdditions:true};
+  const layers=declaredDrawingLayers(draft,[layer]);expect(layers).toHaveLength(1);expect(layers[0].geometry_type).toBe('Point');expect(layers[0].feature_count).toBeUndefined();
+  expect(projectMetadataRef(draft,layers[0])?.source_id).toBe('city');expect(mergeProjectLayers(draft,layers).sources).toEqual(draft.sources);
+ });
+
  it('preserves filters/source aliases while saving active styles and group ordering',()=>{
   const d:ProjectDraft={title:'p',sources:[{id:'src',kind:'configured',layer_id:'old'}],nodes:[{kind:'group',id:'g',title:'G',filter:{op:'eq',column:'x',value:1},children:[{kind:'layer',id:'a',title:'A',source_id:'src',style,visible:true,opacity:1,min_zoom:0,max_zoom:20}]}]};
   const l:Layer={id:'a',title:'A',kind:'vector',style,override:{...style,width:5},visible:false,opacity:.2,min_zoom:0,max_zoom:20};

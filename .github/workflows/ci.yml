@@ -104,6 +104,11 @@ jobs:
           /usr/bin/python3 tests/postgis_connect_retry_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_pool_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_disk_query_cache_smoke.py target/debug/map-tile-render-gpu
+          before_drawing=$(docker exec "$container" psql -XAt -U postgres -d map_test -c "SELECT md5(string_agg(id||':'||encode(ST_AsEWKB(geom),'hex'),',' ORDER BY id)) FROM map_tile_test.places;")
+          /usr/bin/python3 tests/hybrid_drawings_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
+          after_drawing=$(docker exec "$container" psql -XAt -U postgres -d map_test -c "SELECT md5(string_agg(id||':'||encode(ST_AsEWKB(geom),'hex'),',' ORDER BY id)) FROM map_tile_test.places;")
+          test -n "$before_drawing" && test "$before_drawing" = "$after_drawing"
+          echo 'HYBRID DRAWING DATABASE ORACLE PASS: original PostGIS rows and geometry digest unchanged'
           /usr/bin/python3 tests/project_dem_http_smoke.py target/debug/map-tile-render-gpu
       - run: 'cargo test --locked --features ai-provider ai::'
       - run: 'cargo test --locked --features ai-provider ai_chat::'
