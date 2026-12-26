@@ -175,6 +175,7 @@ jobs:
             ORDER BY ST_Area(way) DESC LIMIT 1))
             FROM map_region_$direct.planet_osm_polygon WHERE kind='water' AND category='wetland'" > "$RUNNER_TEMP/direct-result/wetland-actual.json"
           /usr/bin/python3 soviet_style_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/soviet-style" no "$RUNNER_TEMP/direct-result/wetland-actual.json"
+          /usr/bin/python3 global_topo_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/global-topo" no "$RUNNER_TEMP/direct-result/wetland-actual.json"
           same_region
 
           # Independent genuine classic default.style import (not custom Flex

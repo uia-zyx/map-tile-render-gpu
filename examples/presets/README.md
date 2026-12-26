@@ -191,3 +191,62 @@ The WMS denominator is not local ground scale; print frame/graticule remain
 the independent existing sheet export. A second real PBF-only test proves
 that the same style works without inventing contours. Existing projects and
 the four legacy auto-seeded presets remain unchanged.
+
+## Swiss-inspired and USGS-inspired topography
+
+Two further optional project presets use the same verified regional
+catalogue and existing paper/detail partitions: **European topography ·
+Swiss-inspired** (`swiss-topo`) and **American topography · USGS-inspired**
+(`us-topo`). They do not replace the legacy `european-topo`, `usgs-civil`,
+or saved projects. Both work with the available registered actual regional
+data, and a fresh project can be created from the picker or the equivalent
+project POST request.
+
+| Design | Swiss-inspired | USGS-inspired |
+|---|---|---|
+| Typography | Open DejaVu Sans Condensed, serif water/relief labels | Open Liberation Sans, Noto Serif italic water names |
+| Land & settlement | Warm pale paper, patterned woodland at detail, subtle neutral built areas | White paper, solid woodland tint, pale pink developed areas, black structures |
+| Transportation | Warm cased primary/secondary routes; fine cased local routes; long railroad marks and dashed paths | Red arterial routes, pale cased secondary routes, thin single dark local roads, short-dot paths and distinct railway rhythm |
+| Elevation | Brown thick index contours and upper-left (315°) real DEM illumination | Brown thick index contours, no default hypsometric tint or shade |
+| Hydrography | Saturated blue water/streams and sparse blue wetland hatch | Blue water/streams and denser blue wetland hatch |
+| Points | Circular settlement marks, diamond spot-height marks, colored original category symbols | Square settlement marks, circle spot-height marks, original monochrome category symbols |
+
+The paint conventions are original approximations of civilian series, not
+copies of official artwork or certified national map products. Switzerland's
+National Map 1:25,000 is a specific European design reference, not a single
+European standard. USGS US Topo and historical civilian map legends supply the
+American design inspiration. No proprietary national typeface, route-number
+shield, survey grid, or official map symbol asset is copied. The style uses
+installed redistributable fonts and the repository's original assets. Actual
+elevations remain **metres** in both profiles; no assumed conversion to US
+units or surveying datum, and no inferred water, geology, or road surface
+attributes. The two profiles do not generate rock hachures, glacier geometry
+or specialized US public-land survey features from unrelated tags.
+
+The extra wetland layer uses exactly the existing registered water source and
+adds an actual `category = wetland` (regional Flex import) or
+`natural = wetland` (classic source) condition. If no rows exist it is
+transparent. Geographic bbox, source filters, scale visibility constraints
+and data storage remain unchanged; all styling and threshold settings are
+editable within the project. Real DEM shading and contours are only available
+when the operator imports a numeric DEM. The native integration fixture
+renders a real checksummed Tula extract (Russia) with and without Copernicus
+DEM, at identical 512×512 extent/zoom, before and after each profile; it is
+**not** a geographic US or Swiss demo. Exact WMS/XYZ parity and existing
+project preservation are tested. See `examples/global_topo_smoke.py`.
+
+Primary reference documents (design guidance, not bundled map assets):
+
+- [swisstopo National Map 1:25,000](https://www.swisstopo.admin.ch/en/national-map-1-25000)
+- [swisstopo Map Content](https://www.swisstopo.admin.ch/en/map-content)
+- [swisstopo conventional signs](https://www.swisstopo.admin.ch/dam/en/sd-web/JZtdYEQKyDSy/Symbols_EN.pdf)
+- [USGS US Topo Cartographic Specifications](https://www.usgs.gov/ngp-standards-and-specifications/us-topo-cartographic-specifications)
+- [USGS Topographic Map Symbols](https://www.usgs.gov/educational-resources/topographic-map-symbols)
+
+**RU:** Два независимых дополнительных оформления: швейцарский национальный
+стиль как европейский ориентир и гражданское оформление по мотивам USGS.
+Это авторские интерпретации (не официальные карты), работающие на реальных
+подключённых геоданных; прежние шаблоны и проекты сохраняются. Швейцарская
+карта использует реальный теневой рельеф, американская — обычные горизонтали
+и плоскую зелёную растительность; данные высот остаются в метрах. Болота
+отображаются только при наличии соответствующего исходного признака.
