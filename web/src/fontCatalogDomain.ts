@@ -16,7 +16,7 @@ const names:Record<FontFace['font_family'],string>={
 };
 export const categoryLabels={sans:'Без засечек',serif:'С засечками',condensed:'Узкий',mono:'Моноширинный'} as const;
 export type FontCategory=keyof typeof categoryLabels;
-export type FontCatalogEntry={face:FontFace;family_name:string;category:FontCategory;package:string;license:string;scripts:['Latn','Cyrl'];installed_name?:string};
+export type FontCatalogEntry={face:FontFace;family_name:string;category:FontCategory;package:string;license:string;scripts:['Latn','Cyrl'];installed_name?:string;verified_release?:string};
 export function fontDisplayName(f:FontFace){return names[f.font_family]+' · '+(f.font_weight==='bold'?'Полужирный':'Обычный')+(f.font_slant==='italic'?' · Курсив':'');}
 export function normalizeFontCatalog(value:unknown,available:FontFace[]):FontCatalogEntry[]{
  if(!Array.isArray(value))return [];
@@ -27,7 +27,7 @@ export function normalizeFontCatalog(value:unknown,available:FontFace[]):FontCat
   const e=raw as Record<string,unknown>,face=normalizeFont(e.face,false);if(!face)continue;
   const key=fontKey(face);
   if(!allowed.has(key)||seen.has(key)||e.family_name!==names[face.font_family]||typeof e.category!=='string'||!Object.hasOwn(categoryLabels,e.category)||!text(e.package)||!text(e.license)||!Array.isArray(e.scripts)||e.scripts.length!==2||!e.scripts.includes('Latn')||!e.scripts.includes('Cyrl'))continue;
-  seen.add(key);entries.push({face,family_name:names[face.font_family],category:e.category as FontCategory,package:e.package,license:e.license,scripts:['Latn','Cyrl'],...(text(e.installed_name)&&!/[\u0000-\u001f\u007f-\u009f]/.test(e.installed_name)?{installed_name:e.installed_name}:{})});
+  seen.add(key);entries.push({face,family_name:names[face.font_family],category:e.category as FontCategory,package:e.package,license:e.license,scripts:['Latn','Cyrl'],...(text(e.installed_name)&&!/[\u0000-\u001f\u007f-\u009f]/.test(e.installed_name)?{installed_name:e.installed_name}:{}),...(e.verified_release==='TopoFonts 1.1.9 / 5.1'?{verified_release:e.verified_release}:{})});
  }
  return entries;
 }

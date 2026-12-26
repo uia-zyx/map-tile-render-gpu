@@ -14,7 +14,7 @@ function FontCard({entry,selected,onSelect}:{entry:FontCatalogEntry;selected:boo
   <span className="font-card-title"><strong>{fontDisplayName(entry.face).split(' · ').map((part,i)=>i?t(part):part).join(' · ')}</strong>{selected&&<Check size={18}/>}</span>
   <span className="font-card-preview"><img src={fontPreviewUrl(entry.face)} alt={t("Москва · Atlas 123")} onLoad={()=>setStatus('ready')} onError={()=>setStatus('error')}/>{status==='error'&&<small>{t("Предпросмотр недоступен")}</small>}</span>
   <span className="font-card-meta">{t(categoryLabels[entry.category])}{" "+t("· Латиница / Кириллица")}</span>
-  <small>{entry.installed_name?entry.installed_name+" · ":null}{entry.license} · {entry.package}</small>
+  <small>{entry.installed_name?entry.installed_name+" · ":null}{entry.verified_release?entry.verified_release+" · https://gisinfo.ru/products/rulfonts.htm":entry.license} · {entry.package}</small>
  </button>;
 }
 export function FontCatalogDialog({faces,selected,close,onSelect}:{faces:FontFace[];selected:string;close:()=>void;onSelect:(f:FontFace)=>void}){

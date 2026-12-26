@@ -11,7 +11,9 @@ fn installed_historical_slot_fixture_has_native_glyphs_and_no_fake_faces(){
     let entry=font_catalog().into_iter().find(|e|e.face==exact).unwrap();
     assert!(entry.installed_name.unwrap().contains("DejaVu"));
     let fallback=historical_font(HistoricalRole::Water);assert_eq!(fallback.font_family,FontFamily::LiberationSerif);
-    assert_eq!(historical_font(HistoricalRole::MajorCity),exact);
+    assert!(entry.verified_release.is_none());
+    assert_eq!(historical_font(HistoricalRole::MajorCity).font_family,FontFamily::DejaVuSansCondensed);
+    // A valid but differently sourced file cannot be silently identified as the verified release.
     let preview=font_preview(exact).unwrap();
     assert_eq!(preview,font_preview(FontFace{font_family:FontFamily::DejaVuSansCondensed,..exact}).unwrap());
     let a=image::load_from_memory(&preview).unwrap().to_rgba8();assert!(a.pixels().filter(|p|p[3]>128).count()>200);

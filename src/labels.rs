@@ -401,6 +401,30 @@ fn historical_data(face:FontFace)->Result<&'static [u8]> {
             read_historical_font(&root,basename).map_err(|e|e.to_string())
         }).as_ref().map(Vec::as_slice).map_err(|e|anyhow::anyhow!("requested historical font {basename}: {e}"))
 }
+/// SHA-256 from the official TopoFonts 1.1.9 archive, downloaded through
+/// the publisher link. The binaries are not redistributed. Only an exact
+/// hash match is identified as this verified release; other valid mounted
+/// files remain local choices rather than claiming historical provenance.
+fn official_historical_version(face:FontFace)->Option<&'static str>{
+    use sha2::{Digest,Sha256};
+    let (basename,_,_)=historical_face(face.font_family)?;
+    let expected=match basename {
+        "Bm431.ttf"=>"39263deac2728a26783581da0e6694c252df6fbd18c09085bc8f9c9434f87355",
+        "Ch122.ttf"=>"44daf50dafc7a4598a0a083d4f99ee68c15ede3307a117061cec4164d6af06ec",
+        "D231.ttf"=>"88704c6b4f14d54e3af42cb19dd53803d09d6b70617cb5c6897057849a387208",
+        "D431.ttf"=>"941a0d6c8ce53ea5477b07a655e67f10519f313186a84f6296e5cb83962eb428",
+        "D432.ttf"=>"b51501d7354f62197082c4e227fcb6eda552814b732c5648ce2fe18d5343221c",
+        "Do431.ttf"=>"88e8c81780c7d5812eb7a47c873348c32e8d2abe4648171c5adb1258d610cce9",
+        "P131.ttf"=>"c05feae45f64263187c088996c2f38de30c08b1371e644a615722e8aa4e532db",
+        "P152.ttf"=>"fedbeaedbdeeaf91e1c5c04d2471f300c029be328361b3a17002b4b58b4ca292",
+        "T132.ttf"=>"0914db33fff9c244b6ce5c4311cf50b9d797e85d4cccab15ad5b941580ce8461",
+        _=>return None,
+    };
+    let bytes=historical_data(face).ok()?;
+    let actual=Sha256::digest(bytes);
+    let actual=actual.iter().map(|b|format!("{b:02x}")).collect::<String>();
+    (actual==expected).then_some("TopoFonts 1.1.9 / 5.1")
+}
 /// Persistent image caches also include the exact frozen local font bytes;
 /// substituting a file at restart can never reuse stale historical labels.
 pub fn historical_font_fingerprint()->&'static [u8;32] {
@@ -437,10 +461,10 @@ pub fn historical_font(role:HistoricalRole)->FontFace {
         SettlementItalic=>(FontFamily::HistoricalD432,FontFamily::LiberationSerif,FontWeight::Bold,FontSlant::Italic),
     };
     let selected=FontFace{font_family:family,font_weight:weight,font_slant:slant};
-    if font(selected).is_ok(){return selected;}
+    if official_historical_version(selected).is_some()&&font(selected).is_ok(){return selected;}
     if matches!(role,SettlementItalic){
         let stem=FontFace{font_family:FontFamily::HistoricalDo431,font_weight:FontWeight::Regular,font_slant:FontSlant::Italic};
-        if font(stem).is_ok(){return stem;}
+        if official_historical_version(stem).is_some()&&font(stem).is_ok(){return stem;}
     }
     FontFace{font_family:fallback,font_weight:weight,font_slant:slant}
 }
@@ -596,6 +620,8 @@ pub struct FontCatalogEntry {
     pub scripts: [&'static str; 2],
     #[serde(skip_serializing_if="Option::is_none")]
     pub installed_name: Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub verified_release: Option<&'static str>,
 }
 fn font_metadata(face: FontFace) -> FontCatalogEntry {
     let (family_name, category, package, license) = match face.font_family {
@@ -650,14 +676,14 @@ fn font_metadata(face: FontFace) -> FontCatalogEntry {
         FontFamily::NotoSans => ("Noto Sans", "sans", "fonts-noto-core", "SIL OFL 1.1"),
         FontFamily::NotoSerif => ("Noto Serif", "serif", "fonts-noto-core", "SIL OFL 1.1"),
         FontFamily::HistoricalCh122 => ("Local Ч-122", "condensed", "Operator-provided Ch122.ttf", "Verify publisher license; not bundled"),
-        FontFamily::HistoricalT132 => ("Local Т-132", "serif", "Operator-provided T132.ttf", "Verify publisher license; not bundled"),
+        FontFamily::HistoricalT132 => ("Local Т-132", "condensed", "Operator-provided T132.ttf", "Verify publisher license; not bundled"),
         FontFamily::HistoricalP131 => ("Local Р-131", "sans", "Operator-provided P131.ttf", "Verify publisher license; not bundled"),
         FontFamily::HistoricalP152 => ("Local Р-152", "sans", "Operator-provided P152.ttf", "Verify publisher license; not bundled"),
-        FontFamily::HistoricalD432 => ("Local Д-432", "serif", "Operator-provided D432.ttf", "Verify publisher license; not bundled"),
-        FontFamily::HistoricalDo431 => ("Local До-431", "serif", "Operator-provided Do431.ttf", "Verify publisher license; not bundled"),
+        FontFamily::HistoricalD432 => ("Local Д-432", "sans", "Operator-provided D432.ttf", "Verify publisher license; not bundled"),
+        FontFamily::HistoricalDo431 => ("Local До-431", "sans", "Operator-provided Do431.ttf", "Verify publisher license; not bundled"),
         FontFamily::HistoricalD231 => ("Local Д-231", "serif", "Operator-provided D231.ttf", "Verify publisher license; not bundled"),
         FontFamily::HistoricalBm431 => ("Local Бм-431", "serif", "Operator-provided Bm431.ttf", "Verify publisher license; not bundled"),
-        FontFamily::HistoricalD431 => ("Local Д-431", "serif", "Operator-provided D431.ttf", "Verify publisher license; not bundled"),
+        FontFamily::HistoricalD431 => ("Local Д-431", "sans", "Operator-provided D431.ttf", "Verify publisher license; not bundled"),
     };
     FontCatalogEntry {
         face,
@@ -666,6 +692,7 @@ fn font_metadata(face: FontFace) -> FontCatalogEntry {
         package,
         license,
         scripts: ["Latn", "Cyrl"],
+        verified_release: official_historical_version(face),
         installed_name: historical_face(face.font_family).and_then(|_|font(face).ok()?.name().filter(|n|!n.is_empty()&&n.chars().count()<=96&&!n.chars().any(char::is_control)).map(str::to_owned)),
     }
 }
