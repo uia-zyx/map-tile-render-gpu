@@ -14,6 +14,7 @@ on:
       - validation/style-integration-20261226
       - validation/manual-sql-where-20261226
       - validation/style-sql-final-20261226
+      - validation/style-sql-ai-final-20261226
 jobs:
   drawing-native:
     runs-on: ubuntu-latest

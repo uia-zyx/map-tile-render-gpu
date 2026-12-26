@@ -114,6 +114,7 @@ x-renderer-common: &renderer-common
     MAP_AI_AGENT_MAX_STEPS: "${MAP_AI_AGENT_MAX_STEPS:-6}"
     MAP_AI_AGENT_TIMEOUT_SECS: "${MAP_AI_AGENT_TIMEOUT_SECS:-120}"
     MAP_AI_PDF_VISION: "${MAP_AI_PDF_VISION:-0}"
+    MAP_AI_MAP_VISION: "${MAP_AI_MAP_VISION:-0}"
     MAP_AI_UI_CONFIG: "${MAP_AI_UI_CONFIG:-0}"
     MAP_AI_UI_TRUSTED_PROXY_IP: "${MAP_AI_UI_TRUSTED_PROXY_IP:-}"
     # Only selected configured connection variable is passed, never all host env.
