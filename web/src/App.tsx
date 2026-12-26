@@ -89,7 +89,9 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
    else optionalJson<Catalog>('/api/catalog',ctrl.signal).then(result=>{if(!ctrl.signal.aborted)setCatalog(result&&Array.isArray(result.sources)&&Array.isArray(result.trees)?result:null);}).catch(()=>{if(!ctrl.signal.aborted)setCatalog(null);});
  }catch(e){if(!ctrl.signal.aborted)setLoadError("Не удалось обновить каталог. Последние известные слои сохранены.");}finally{if(!ctrl.signal.aborted)setLoading(false);}},[prefix,scope]);
  useEffect(()=>{void refreshHealth();void refreshLayers();const timer=setInterval(refreshHealth,20000);return()=>{clearInterval(timer);layerRequest.current?.abort();healthRequest.current?.abort();};},[refreshHealth,refreshLayers]);
- useEffect(()=>{if(loading)return;if(!selected||!layers.some(l=>l.id===selected)){setSelected(layers.at(-1)?.id??null);}},[layers,selected,loading]);
+ // A late catalogue response must not overwrite an already selected valid
+ // layer. Resolve against the latest state rather than a captured selection.
+ useEffect(()=>{if(!loading)setSelected(current=>current&&layers.some(l=>l.id===current)?current:layers.at(-1)?.id??null);},[layers,loading]);
  const current=layers.find(l=>l.id===selected),diag=layers.find(l=>l.id===diagnosticLayer);
  const effectiveProject=project?{...project,...(draftTree?{nodes:draftTree}:{}),...(draftResources??{})}:null;
  const linked=current&&effectiveProject?sharedStyle(effectiveProject,current.id):undefined;

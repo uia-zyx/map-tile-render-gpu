@@ -74,10 +74,14 @@ try{
   await writeFile(join(output,name+'.png'),Buffer.from(image.data,'base64'));
  }
 
+ diagnose=async()=>{try{await screenshot('workspace-layout-failure');console.error('UI failure state',await evaluate("(()=>({health:document.querySelector('#health')?.dataset.status,title:document.querySelector('.selected-title h2')?.textContent,project:document.querySelector('.studio-project-title')?.textContent,rows:[...document.querySelectorAll('.layer-name')].map(e=>e.textContent),passButton:!!document.querySelector('.symbol-pass-editor button'),modal:document.querySelector('dialog[open]')?.getAttribute('aria-label')}))()"),exceptions);}catch(e){console.error('Diagnostic unavailable',e.message);}};
  await send('Page.enable');await send('Runtime.enable');await viewport(1440,900);
  await navigate('/studio?project=browserpasses&workspace=map&lang=ru');
- await until(`!!document.querySelector('[data-node-id="roads"] .layer-name')`,'line layer ready');
+ await until("document.querySelector('#health')?.dataset.status==='ok'&&!!document.querySelector('.studio-project-title .studio-save')",'native project and health loaded');
+ await until("fetch('/api/projects/browserpasses/layers',{cache:'no-store'}).then(r=>r.ok?r.json():[]).then(ls=>Array.isArray(ls)&&ls.some(l=>l.id==='roads'&&l.title==='Crossings'))",'native project /layers ready');
+ await until("(()=>{const e=document.querySelector('[data-node-id=\"roads\"] .layer-name');return e?.textContent.includes('Crossings')&&e.getBoundingClientRect().width>0})()",'visible line layer ready');
  await click('[data-node-id="roads"] .layer-name');
+ await until("document.querySelector('.selected-title h2')?.textContent==='Crossings'",'selected line layer remains selected after native load');
  await until('!!document.querySelector(".symbol-pass-editor button")','compact pass entry');
  assert.ok(await evaluate('!document.querySelector(".symbol-pass-dialog")'));
  await click('.symbol-pass-editor button');
@@ -158,7 +162,9 @@ try{
  await until('document.querySelector(".left-dock").getBoundingClientRect().width==='+resized,'resize survives reload');
  await until("fetch('/api/projects/browserpasses/layers',{cache:'no-store'}).then(r=>r.ok?r.json():[]).then(ls=>Array.isArray(ls)&&ls.some(l=>l.id==='roads'&&l.title==='Crossings'))",'native project /layers ready after reload');
  await until("(()=>{const e=document.querySelector('[data-node-id=\"roads\"] .layer-name');return e?.textContent.includes('Crossings')&&e.getBoundingClientRect().width>0})()",'visible named native layer loaded after persisted layout');
+ await until("document.querySelector('#health')?.dataset.status==='ok'&&!!document.querySelector('.studio-project-title .studio-save')",'native project and health loaded after reload');
  await click('[data-node-id="roads"] .layer-name');
+ await until("document.querySelector('.selected-title h2')?.textContent==='Crossings'",'selected line layer remains selected after reload');
  await until('!!document.querySelector(".zoom-range") && !!document.querySelector(".style-history-buttons")','selected layer zoom overview and local history');
  // Change a pass, undo and redo only the editor draft; no project write.
  await click('.symbol-pass-editor button');
@@ -188,4 +194,4 @@ try{
  assert.ok(await evaluate("(()=>{const m=document.querySelector('.map-viewport').getBoundingClientRect(),a=document.querySelector('.object-inspector').getBoundingClientRect();return a.top>=m.bottom-1&&a.width>=m.width-1&&document.documentElement.scrollWidth<=document.documentElement.clientWidth+1;})()"),'bottom panel does not cover map or overflow page');
  await screenshot('workspace-bottom-actual-attributes');
  assert.deepEqual(exceptions,[]);console.log('WORKSPACE LAYOUT BROWSER PASS: physical drag, keyboard resize, collapse without map remount, persisted widths, mobile Escape and focus, real source quick-add, actual attribute table bottom dock, style draft undo/redo.');
-}catch(e){console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await delay(200);await rm(profile,{recursive:true,force:true}).catch(()=>{});}
+}catch(e){await diagnose?.();console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await delay(200);await rm(profile,{recursive:true,force:true}).catch(()=>{});}
