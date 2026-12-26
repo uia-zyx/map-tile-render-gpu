@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {effectiveScaleRange,addNode,moveNodeRelative,duplicateNode,newNodeId,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,parseGeoPackageCatalog,suggestedSourceId} from './projectEditDomain';
+import {effectiveScaleRange,querySourceForParent,queryGroupTreeError,addNode,moveNodeRelative,duplicateNode,newNodeId,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,parseGeoPackageCatalog,suggestedSourceId} from './projectEditDomain';
 import type {ProjectDraft,ProjectNode} from './types';
 describe('project structure',()=>{
  const leaf:ProjectNode={kind:'layer',id:'road',title:'Дороги',source_id:'roads',style:defaultStyle(),visible:true,opacity:1,min_zoom:0,max_zoom:22};
@@ -14,6 +14,19 @@ describe('project structure',()=>{
   expect(validateProjectTree(draft,null)).toBeNull();
   const safe=stripUnscopedAssets({...defaultStyle(),pattern:{asset_id:'a'.repeat(64),size:18,gap:5,angle:0,opacity:1},point_asset:{asset_id:'b'.repeat(64),size:16,unit:'px',dpi:96,anchor:'center',angle:0,opacity:1}});
   expect(safe).not.toHaveProperty('pattern');expect(safe).not.toHaveProperty('point_asset');
+ });
+ it('binds query groups even when empty, inherits aliases and rejects cross-source or nested query groups',()=>{
+  const bound:ProjectNode={kind:'group',id:'query',title:'Query',query_source_id:'roads',children:[]};
+  const empty={...draft,nodes:[bound]};
+  expect(nodeBinding(bound,empty,null)).toEqual({source_id:'public-gis',table_id:'roads'});
+  expect(validateProjectTree(empty,null)).toBeNull();
+  const added=addNode(empty.nodes,'query',{kind:'group',id:'nested',title:'Nested',children:[leaf]});
+  expect(querySourceForParent(added,'nested')).toBe('roads');
+  expect(validateProjectTree({...empty,nodes:added},null)).toBeNull();
+  const wrong=addNode(added,'nested',{...leaf,id:'wrong',source_id:'different'});
+  expect(queryGroupTreeError(wrong)).toContain('источник');
+  expect(queryGroupTreeError(addNode(added,'nested',{...bound,id:'second'}))).toContain('вкладывать');
+  expect(queryGroupTreeError(moveNode(added,'road',null))).toBeNull();
  });
  it('moves nodes before/after/inside, preserving source and refusing cycles',()=>{
   const b:ProjectNode={kind:'group',id:'b',title:'B',children:[]};

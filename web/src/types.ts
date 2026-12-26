@@ -32,7 +32,7 @@ export type Health={postgis_query_cache?:PostgisQueryCacheStatus;disk_tile_cache
 export type Bounds=[number,number,number,number];
 export type TileRange={x_min:number;x_max:number;y_min:number;y_max:number};
 export type Template={name:string;style:Style};
-export type GroupNode={kind:'group';id:string;title:string;filter?:unknown;children:CatalogNode[]};
+export type GroupNode={kind:'group';id:string;title:string;query_source_id?:string;filter?:unknown;children:CatalogNode[]};
 export type LeafNode={kind:'layer';layer_id:string;filter?:unknown};
 export type CatalogNode=GroupNode|LeafNode;
 export type CatalogTable={id:string;schema:string;table:string;geometry_column:string};
@@ -40,7 +40,7 @@ export type CatalogSource={id:string;title:string;tables:CatalogTable[]};
 export type Catalog={sources:CatalogSource[];trees:{source_id:string;table_id:string;nodes:CatalogNode[]}[]};
 export type ExportCaps={format:'zip';max_tiles:number;max_layers:number;max_bytes:number;max_seconds:number;max_concurrent:number;partial_manifest:boolean;shared_composite?:boolean;max_shared_layers?:number};
 
-export type ProjectNode=ScaleRange&({kind:'group';id:string;title:string;filter?:unknown;children:ProjectNode[]}|{kind:'layer';id:string;title:string;source_id:string;style:Style;style_ref?:string;filter?:unknown;visible:boolean;opacity:number;blend_mode?:BlendMode;min_zoom:number;max_zoom:number;hillshade?:HillshadeSettings});
+export type ProjectNode=ScaleRange&({kind:'group';id:string;title:string;query_source_id?:string;filter?:unknown;children:ProjectNode[]}|{kind:'layer';id:string;title:string;source_id:string;style:Style;style_ref?:string;filter?:unknown;visible:boolean;opacity:number;blend_mode?:BlendMode;min_zoom:number;max_zoom:number;hillshade?:HillshadeSettings});
 export type DrawingGeometry='point'|'line'|'polygon';
 export type DrawingSource={kind:'drawing';id:string;geometry:DrawingGeometry;revision:number;host_layer_id?:string};
 export type ProjectSource=DrawingSource|{kind:'configured';id:string;layer_id:string}|{kind:'asset';id:string;path:string}|{kind:'catalog';id:string;source_id:string;table_id:string};

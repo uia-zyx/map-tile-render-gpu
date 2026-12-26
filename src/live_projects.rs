@@ -225,17 +225,22 @@ fn build(
         nodes: &[ProjectNode],
         ancestors: &[FilterExpr],
         scales: crate::scale_visibility::ScaleRange,
+        query_group: Option<&str>,
         out: &mut Vec<Layer>,
     ) -> Result<()> {
         for node in nodes {
             match node {
                 ProjectNode::Group {
-                    filter,
+                    id, query_source_id, filter,
                     children,
                     min_scale_denominator,
                     max_scale_denominator,
                     ..
                 } => {
+                    if let Some(alias)=query_source_id {
+                        let input=src.get(alias.as_str()).context("unknown query group source")?;
+                        anyhow::ensure!(matches!(input,Source::Catalog(..))||matches!(input,Source::Configured(i) if base.layers[*i].catalog_leaf.is_some()),"query group requires a catalog-bound PostGIS source");
+                    }
                     let mut next = ancestors.to_vec();
                     if let Some(f) = filter {
                         next.push(f.clone())
@@ -250,6 +255,7 @@ fn build(
                             *min_scale_denominator,
                             *max_scale_denominator,
                         )),
+                        query_source_id.as_ref().map(|_|id.as_str()).or(query_group),
                         out,
                     )?;
                 }
@@ -425,6 +431,7 @@ fn build(
                         dsn,
                         catalog_leaf,
                         cache_source_alias: source_id.clone(),
+                        query_group: query_group.map(str::to_owned),
                     });
                 }
             }
@@ -438,6 +445,7 @@ fn build(
         &draft.nodes,
         &[],
         Default::default(),
+        None,
         &mut layers,
     )?;
     let patterns = match store.optional_pattern_root(k)? {

@@ -51,6 +51,63 @@ impl FailureMemo{
     fn put(&self,key:QueryKey,connection:usize,kind:SourceFailureKind){if kind==SourceFailureKind::ConnectionUnavailable{self.connections.lock().unwrap().insert(connection,kind);}else{self.queries.lock().unwrap().insert(key,kind);}}
 }
 fn known_failure(kind:SourceFailureKind,idx:usize)->SourceRenderFailure{SourceRenderFailure::Recoverable{kind,source_idx:idx,strict:fail(SourceFailure(kind).into())}}
+/// Request-scoped group union. No persistent group payload: each partition is
+/// written through the existing quota/epoch/generation-fenced leaf cache.
+pub(super) struct GroupBatch {
+    pub(super) members: Vec<usize>,
+    bbox:[u64;4],
+    raw:tokio::sync::OnceCell<Option<(geojson::GeoJson,u64,Instant)>>,
+}
+impl GroupBatch {
+    pub(super) fn new(members:Vec<usize>,bbox:[f64;4])->Self{
+        Self{members,bbox:bbox.map(f64::to_bits),raw:tokio::sync::OnceCell::new()}
+    }
+    async fn member(&self,app:&Shared,idx:usize,bbox:[f64;4])->Option<(geojson::GeoJson,u64,Instant)>{
+        if bbox.map(f64::to_bits)!=self.bbox{return None;}
+        let position=self.members.iter().position(|v|*v==idx)?;
+        let cache=&app.source_cache;
+        let (raw,ticket,at)=self.raw.get_or_init(||async{
+            let layer=&app.layers[idx];
+            let binding=layer.catalog_leaf.as_ref()?;
+            let dsn=layer.dsn.as_deref()?;
+            let filters=self.members.iter().map(|i|{
+                let other=&app.layers[*i];
+                let ob=other.catalog_leaf.as_ref()?;
+                if other.query_group!=layer.query_group||other.cache_source_alias!=layer.cache_source_alias||other.dsn.as_deref()!=Some(dsn)||ob.table!=binding.table||ob.source_id()!=binding.source_id(){return None;}
+                Some(ob.filter.clone())
+            }).collect::<Option<Vec<_>>>()?;
+            let ticket=cache.generation.load(Ordering::Relaxed);
+            let at=Instant::now();
+            cache.queries.fetch_add(1,Ordering::Relaxed);
+            let data=match sources::postgis_group_geojson(dsn,&binding.table,bbox,&filters).await{
+                Ok(v)=>v,
+                Err(_)=>{cache.failures.fetch_add(1,Ordering::Relaxed);return None;}
+            };
+            cache.completed.fetch_add(1,Ordering::Relaxed);
+            // Reject malformed membership before any child can consume it.
+            let geojson::GeoJson::FeatureCollection(c)=&data.geojson else{return None;};
+            if c.features.iter().any(|f|member_flags(f,self.members.len()).is_none()){return None;}
+            Some((data.geojson,ticket,at))
+        }).await.as_ref()?;
+        let geojson::GeoJson::FeatureCollection(c)=raw else{return None;};
+        let mut selected=Vec::new();
+        for f in &c.features{
+            if member_flags(f,self.members.len())?[position].as_bool()? {
+                let mut feature=f.clone();
+                if let Some(fields)=feature.foreign_members.as_mut(){fields.remove("_query_members");if fields.is_empty(){feature.foreign_members=None;}}
+                selected.push(feature);
+            }
+        }
+        let mut j=geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:selected,foreign_members:None});
+        super::parent_vector_cache::canonicalize(&mut j);
+        Some((j,*ticket,*at))
+    }
+}
+fn member_flags(f:&geojson::Feature,len:usize)->Option<&Vec<serde_json::Value>>{
+    let values=f.foreign_members.as_ref()?.get("_query_members")?.as_array()?;
+    (values.len()==len&&values.iter().all(|v|v.is_boolean())).then_some(values)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct SourceIdentity { pub(super) source:[u8;32], pub(super) filter:[u8;32] }
 fn digest(bytes: impl AsRef<[u8]>) -> [u8;32] { let value=Sha256::digest(bytes.as_ref()); let mut out=[0;32]; out.copy_from_slice(&value); out }
@@ -182,6 +239,13 @@ impl SourceCache {
         let source=key.source;
         entries.put_scoped(key,data,self.policy.source_bytes,|k|k.source==source);
     }
+    fn store_at(&self,key:QueryKey,ticket:u64,data:Arc<Vec<u8>>,at:Instant){
+        if !self.writable(){return;}
+        let mut entries=self.entries.lock().unwrap();
+        if self.generation.load(Ordering::Relaxed)!=ticket{return;}
+        let source=key.source;
+        entries.put_scoped_at(key,data,self.policy.source_bytes,|k|k.source==source,at);
+    }
     pub(super) fn stats(&self) -> serde_json::Value {
         let entries=self.entries.lock().unwrap();
         serde_json::json!({
@@ -229,6 +293,9 @@ pub(super) async fn fetch_diagnostic(
     fetch_diagnostic_with_tile(app,idx,bbox,zoom,mask_filter,fresh,memo,None).await
 }
 pub(super) async fn fetch_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>)->Result<geojson::GeoJson,SourceRenderFailure>{
+    fetch_group_diagnostic_with_tile(app,idx,bbox,zoom,mask_filter,fresh,memo,tile,None).await
+}
+pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>,group:Option<&GroupBatch>)->Result<geojson::GeoJson,SourceRenderFailure>{
     let l = &app.layers[idx];
     let source_started = std::time::Instant::now();
     let dsn = l
@@ -238,7 +305,7 @@ pub(super) async fn fetch_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4
     let cache = &app.source_cache;
     let identity=app.source_identities[idx].ok_or_else(||bad("missing vector source identity"))?;
     let key = QueryKey {
-        source:identity.source,filter:identity.filter,epoch:cache.policy.epoch,attribute_contract:ALL_NON_GEOMETRY_V1,
+        source:identity.source,filter:identity.filter,epoch:cache.policy.epoch,attribute_contract:if l.query_group.is_some(){2}else{ALL_NON_GEOMETRY_V1},
         bounds: bbox.map(f64::to_bits),
         selection: sources::zoom_selection(zoom),
         simplification: l.cfg.postgis_simplify_m.map(f64::to_bits),
@@ -279,6 +346,21 @@ pub(super) async fn fetch_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4
         }
     }
     if fresh||!cache.readable(){cache.forget(&key);}
+    if !fresh&&zoom.is_none()&&mask_filter.is_none()&&l.overlay.is_none()&&l.cfg.postgis_simplify_m.is_none(){
+        if let Some(group)=group{
+            if let Some((j,ticket,at))=group.member(app,idx,bbox).await{
+                // Cache stores are age-capped to the original shared query
+                // start by refusing a delayed partition after existing TTL.
+                if at.elapsed()<cache.ttl(){
+                    let bytes=serde_json::to_vec(&j).map_err(|e|SourceRenderFailure::Fatal(fail(e.into())))?;
+                    cache.store_at(key,ticket,Arc::new(bytes),at);
+                }
+                if let Some(memo)=memo{memo.record_oldest_hit(at);}
+                super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"group_query_member");
+                return Ok(j);
+            }
+        }
+    }
     let ticket=cache.generation.load(Ordering::Relaxed);
     cache.queries.fetch_add(1, Ordering::Relaxed);
     let response = if let Some(binding) = &l.catalog_leaf {
@@ -318,7 +400,7 @@ pub(super) async fn fetch_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4
         match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}
     })?;
     // Same deterministic order as parent selection; default mode unchanged.
-    if cache.parent.enabled(){super::parent_vector_cache::canonicalize(&mut data.geojson);data.bytes=serde_json::to_vec(&data.geojson).map_err(|e|SourceRenderFailure::Fatal(fail(e.into())))?;}
+    if cache.parent.enabled()||l.query_group.is_some(){super::parent_vector_cache::canonicalize(&mut data.geojson);data.bytes=serde_json::to_vec(&data.geojson).map_err(|e|SourceRenderFailure::Fatal(fail(e.into())))?;}
     cache.completed.fetch_add(1, Ordering::Relaxed);
     super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),if fresh{"fresh"}else{"cache_miss"});
     cache.store(key,ticket,Arc::new(data.bytes));
@@ -341,7 +423,7 @@ mod tests {
         fn source(dsn:&str,table:&str,geom:&str,alias:&str,color:[f32;4])->Layer{
             let cfg=serde_json::from_value(serde_json::json!({"id":"layer","title":"Test","kind":"postgis","table":table,
                 "geometry_column":geom,"style":{"fill":color}})).unwrap();
-            Layer{cfg,scene:None,overlay:None,dsn:Some(dsn.into()),catalog_leaf:None,cache_source_alias:alias.into()}
+            Layer{cfg,scene:None,overlay:None,dsn:Some(dsn.into()),catalog_leaf:None,cache_source_alias:alias.into(),query_group:None}
         }
         let red=[1.,0.,0.,1.];let blue=[0.,0.,1.,1.];
         let a=source("host=alpha dbname=maps user=reader","public.features","geom","source",red);

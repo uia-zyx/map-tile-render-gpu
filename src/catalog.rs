@@ -639,7 +639,7 @@ pub fn compile_filter(
 ) -> Result<CompiledFilter> {
     filter.validate()?;
     ensure!(
-        (1..=16).contains(&first_parameter),
+        (1..=1024).contains(&first_parameter),
         "invalid initial parameter index"
     );
     let mut parameters = Vec::new();

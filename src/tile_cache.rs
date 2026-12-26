@@ -120,6 +120,10 @@ impl<K: Eq + Hash> ByteCache<K> {
     /// Enforce a second quota for one source without evicting other sources
     /// solely to satisfy that source's smaller limit.
     pub(super) fn put_scoped(&mut self,key:K,data:Arc<Vec<u8>>,limit:usize,predicate:impl Fn(&K)->bool) where K:Clone {
+        self.put_scoped_at(key,data,limit,predicate,Instant::now())
+    }
+    pub(super) fn put_scoped_at(&mut self,key:K,data:Arc<Vec<u8>>,limit:usize,predicate:impl Fn(&K)->bool,at:Instant) where K:Clone {
+        if at.elapsed()>=self.ttl{return;}
         self.remove(&key);
         let n=data.capacity();
         if self.ttl.is_zero()||n>limit{return;}
@@ -129,10 +133,13 @@ impl<K: Eq + Hash> ByteCache<K> {
             let Some((old,size))=oldest else{return};
             self.remove(&old);group_bytes-=size;
         }
-        self.put(key,data);
+        self.put_at(key,data,at);
     }
     pub(super) fn put(&mut self, key: K, data: Arc<Vec<u8>>) {
-        if self.ttl.is_zero() {
+        self.put_at(key,data,Instant::now());
+    }
+    fn put_at(&mut self, key:K,data:Arc<Vec<u8>>,at:Instant){
+        if at.elapsed()>=self.ttl {
             return;
         }
         if let Some((_, old)) = self.entries.pop(&key) {
@@ -155,7 +162,7 @@ impl<K: Eq + Hash> ByteCache<K> {
             }
         }
         self.bytes += n;
-        let evicted = self.entries.put(key, (Instant::now(), data));
+        let evicted = self.entries.put(key, (at, data));
         debug_assert!(evicted.is_none());
     }
 }

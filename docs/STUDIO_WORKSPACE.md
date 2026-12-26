@@ -23,3 +23,7 @@
 Правила проекта закреплены в `AGENTS.md`. Названия общих инструментов описывают действие и тип геометрии, а не конкретную тему карты. Тематические названия остаются у выбранных шаблонов, источников и условных знаков. Ограничения конкретного алгоритма указываются коротко и точно. Длинные пояснения — в раскрываемой справке; обязательные предупреждения, лицензии и согласие на передачу данных остаются видимыми. RU/EN должны совпадать по смыслу. Данные, идентификаторы и API не переименовываются.
 
 Project rules are in `AGENTS.md`. General tools describe actions and geometry, not a particular map theme. Thematic names remain with selected presets, sources and symbols. Actual algorithm restrictions are stated briefly and accurately. Detailed help belongs in disclosures; essential warnings, licensing and data-transfer consent stay visible. RU and EN must match in meaning. Data, identifiers and API contracts remain unchanged.
+
+## Группы запросов / Query groups
+
+Создайте группу с общим источником PostGIS из каталога. Общий запрос редактируется в свойствах группы; дочерние слои получают источник автоматически и сохраняют собственные фильтры и оформление. [Руководство и аудит возможностей / Guide and style gap audit](query-groups.md).

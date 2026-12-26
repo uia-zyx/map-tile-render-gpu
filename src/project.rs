@@ -179,6 +179,10 @@ pub enum ProjectNode {
     Group {
         id: String,
         title: String,
+        /// Optional shared, catalog-bound source. Descendants retain the same
+        /// explicit source alias for backwards-compatible moves out of a group.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query_source_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filter: Option<FilterExpr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -338,6 +342,7 @@ impl ProjectDraft {
             ids: &mut HashSet<&'a str>,
             sources: &HashSet<&str>,
             definitions: &HashMap<&str, Value>,
+            query_source: Option<&str>,
         ) -> Result<()> {
             ensure!(depth <= MAX_DEPTH, "draft group depth exceeded");
             for n in nodes {
@@ -347,6 +352,7 @@ impl ProjectDraft {
                     ProjectNode::Group {
                         id: name,
                         title: name_title,
+                        query_source_id,
                         filter,
                         min_scale_denominator,
                         max_scale_denominator,
@@ -366,7 +372,11 @@ impl ProjectDraft {
                             .valid(),
                             "invalid group scale denominator range"
                         );
-                        visit(children, depth + 1, count, ids, sources, definitions)?;
+                        if let Some(alias)=query_source_id {
+                            ensure!(query_source.is_none(), "query groups cannot be nested");
+                            ensure!(sources.contains(alias.as_str()), "unknown query group source");
+                        }
+                        visit(children, depth + 1, count, ids, sources, definitions, query_source_id.as_deref().or(query_source))?;
                     }
                     ProjectNode::Layer {
                         id: name,
@@ -387,6 +397,7 @@ impl ProjectDraft {
                         title(name_title)?;
                         ensure!(ids.insert(name), "duplicate node id");
                         ensure!(sources.contains(source_id.as_str()), "unknown draft source");
+                        ensure!(query_source.is_none_or(|alias|alias==source_id.as_str()),"query group children must use its source");
                         ensure!(
                             crate::scale_visibility::ScaleRange::new(
                                 *min_scale_denominator,
@@ -423,7 +434,7 @@ impl ProjectDraft {
             }
             Ok(())
         }
-        visit(&self.nodes, 1, &mut 0, &mut HashSet::new(), &sources, &definitions)?;
+        visit(&self.nodes, 1, &mut 0, &mut HashSet::new(), &sources, &definitions, None)?;
         // A hosted drawing is private to one existing node; it is not a second
         // paint layer or a reusable source. An orphan is retained for history.
         let mut hosts=HashSet::new();

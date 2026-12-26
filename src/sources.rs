@@ -495,6 +495,10 @@ fn spatial_query_filtered_with_simplification(
     spatial_query_with_native_bounds(schema,table,geom,predicate,simplify_parameter,false)
 }
 fn spatial_query_with_native_bounds(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool)->String{
+    spatial_query_with_members(schema,table,geom,predicate,simplify_parameter,native_bounds,None)
+}
+fn spatial_query_with_members(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>)->String{
+    let membership=members.map(|v|format!(", '_query_members', jsonb_build_array({v})")).unwrap_or_default();
     let filter = predicate.map(|p| format!(" AND {p}")).unwrap_or_default();
     // Native 2D topology is separate from unchanged full renderer GeoJSON.
     // Validity is evaluated once per raw parent fill; flags=0 avoids notices.
@@ -517,7 +521,7 @@ matched AS MATERIALIZED (
   SELECT jsonb_build_object(
     'type','Feature',
     'geometry',ST_AsGeoJSON(ST_Transform({geometry},4326),9,0)::jsonb,
-    'properties',to_jsonb(t)-$6::text{native}
+    'properties',to_jsonb(t)-$6::text{native}{membership}
   ) AS feature
   FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
   WHERE t."{geom}" && ST_Envelope(s.bounds)
@@ -613,7 +617,7 @@ pub async fn postgis_geojson_zoom_data(
     dsn:&str, table:&str, geometry_column:&str, bbox:[f64;4],
     zoom:Option<(&crate::geometry::FeatureZoom,u8)>,
 )->Result<PostgisTileData>{
-    postgis_geojson_impl(dsn, table, geometry_column, bbox, None, zoom, None,false).await
+    postgis_geojson_impl(dsn, table, geometry_column, bbox, None, zoom, None,false,None).await
 }
 
 /// Fetch a configured catalog table through the inherited, typed filter.
@@ -674,14 +678,23 @@ pub async fn postgis_geojson_filtered_zoom_simplified_data(
         bbox,
         Some((table, filter)),
         zoom,
-        simplify_m,false,
+        simplify_m,false,None,
     )
     .await
 }
 /// Bounded raw parent read. Native envelope, validity and EWKB are internal; no
 /// simplification or feature-zoom predicate is applied. Static catalog filters remain.
 pub async fn postgis_parent_data(dsn:&str,table:&str,geom:&str,bbox:[f64;4],catalog_filter:Option<(&TableRef,Option<&FilterExpr>)>)->Result<PostgisTileData>{
-    postgis_geojson_impl(dsn,table,geom,bbox,catalog_filter,None,None,true).await
+    postgis_geojson_impl(dsn,table,geom,bbox,catalog_filter,None,None,true,None).await
+}
+/// Read a bounded union of exact, typed child predicates in one native indexed
+/// spatial SELECT. SQL, not JSON comparisons in Rust, computes membership
+/// (including SQL NULL, text collation, UUID and numeric semantics). The
+/// caller must remove the private feature member before public rendering.
+pub async fn postgis_group_geojson(dsn:&str,table:&TableRef,bbox:[f64;4],filters:&[Option<FilterExpr>])->Result<PostgisTileData>{
+    ensure!((2..=8).contains(&filters.len()),"invalid query group batch size");
+    let relation=format!("{}.{}",table.schema,table.table);
+    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,None)),None,None,false,Some(filters)).await
 }
 async fn postgis_geojson_impl(
     dsn: &str,
@@ -692,6 +705,7 @@ async fn postgis_geojson_impl(
     zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
     simplify_m: Option<f64>,
     native_bounds:bool,
+    group_filters:Option<&[Option<FilterExpr>]>,
 ) -> Result<PostgisTileData> {
     use crate::source_failure::{driver_failure,DriverPhase,SourceFailure,SourceFailureKind};
     validate_bbox(bbox, true)?;
@@ -726,11 +740,18 @@ async fn postgis_geojson_impl(
         tx.batch_execute("SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;")
             .await.map_err(|e| driver_failure(e,DriverPhase::Metadata,"PostGIS transaction configuration failed"))?;
         let selection=zoom_selection(zoom);
-        let (srid, compiled, columns) = if let Some((metadata_ref,filter))=catalog_filter {
+        let (srid, compiled, columns, members) = if let Some((metadata_ref,filter))=catalog_filter {
             let metadata=catalog::inspect_table(&tx,metadata_ref).await?;
             let compiled=filter.map(|f|catalog::compile_filter(f,&metadata,9)).transpose().map_err(|_|SourceFailure(SourceFailureKind::InvalidFilter))?;
+            let mut first=9+compiled.as_ref().map_or(0,|c|c.parameters.len());
+            let mut members=Vec::new();
+            for member in group_filters.into_iter().flatten(){
+                let c=member.as_ref().map(|f|catalog::compile_filter(f,&metadata,first)).transpose().map_err(|_|SourceFailure(SourceFailureKind::InvalidFilter))?;
+                first+=c.as_ref().map_or(0,|v|v.parameters.len());
+                members.push(c);
+            }
             let columns=metadata.columns.into_iter().map(|c|c.name).collect::<Vec<_>>();
-            (metadata.srid,compiled,columns)
+            (metadata.srid,compiled,columns,members)
         }else{
             let row = match tx.query_opt("SELECT srid FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3",
                 &[&schema, &table, &geom]).await.map_err(|e|driver_failure(e,DriverPhase::Metadata,"PostGIS geometry metadata unavailable"))?{
@@ -741,20 +762,28 @@ async fn postgis_geojson_impl(
                 ensure!(!rows.is_empty(),"PostGIS feature zoom columns unavailable");
                 rows.iter().map(|r|r.try_get::<_,String>(0).map_err(|_|anyhow!("PostGIS invalid column metadata"))).collect::<Result<Vec<_>>>()?
             }else{Vec::new()};
-            (row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?,None,columns)
+            (row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?,None,columns,Vec::new())
         };
         ensure!(srid > 0, "configured PostGIS geometry must declare a positive SRID");
         ensure!(simplify_m.is_none() || srid == 3857, "PostGIS overview simplification requires EPSG:3857");
         let [x0,y0,x1,y1] = bbox;
         if native_bounds {ensure!(matches!(srid,4326|3857),"parent cache requires native 4326 or 3857");}
-        let feature_limit = if native_bounds {8001}else{MAX_TILE_FEATURES + 1};
-        let size_limit = if native_bounds {6*1024*1024}else{(MAX_TILE_BYTES - 1024) as i64};
+        let feature_limit = if native_bounds||group_filters.is_some() {8001}else{MAX_TILE_FEATURES + 1};
+        let size_limit = if native_bounds||group_filters.is_some() {6*1024*1024}else{(MAX_TILE_BYTES - 1024) as i64};
         let mut params:Vec<&(dyn ToSql+Sync)>=vec![&x0,&y0,&x1,&y1,&srid,&geom,&feature_limit,&size_limit];
         let mut predicates=Vec::new();
         if let Some(compiled)=&compiled {
             params.extend(compiled.parameters.iter().map(|v|v.as_sql()));
             predicates.push(format!("({})",compiled.predicate));
         }
+        let membership:Vec<String>=members.iter().map(|c|{
+            if let Some(c)=c {
+                params.extend(c.parameters.iter().map(|v|v.as_sql()));
+                format!("({}) IS TRUE",c.predicate)
+            }else{"TRUE".into()}
+        }).collect();
+        if !membership.is_empty(){predicates.push(format!("({})",membership.join(" OR ")));}
+        let membership_sql=membership.join(",");
         let (property,keys)=selection.as_ref().map(|s|zoom_property_sql(&s.field,&columns,&geom,params.len()+1)).unwrap_or_default();
         if let Some(selection)=&selection {
             if selection.exceptions.is_empty() {
@@ -776,7 +805,7 @@ async fn postgis_geojson_impl(
             params.push(tolerance);
             at
         });
-        let query=spatial_query_with_native_bounds(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,native_bounds);
+        let query=spatial_query_with_members(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,native_bounds,(!membership.is_empty()).then_some(membership_sql.as_str()));
         metadata_stage.finish("ok");
         let query_stage=crate::observability::Stage::start("postgis_query");
         let row=tx.query_one(&query,&params)

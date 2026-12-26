@@ -1,7 +1,7 @@
 import {useTranslation} from "../i18n";
 import {useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
-import {ChevronDown,ChevronUp,RefreshCw,Search,Image,FolderOpen,FolderPlus,Plus,MoreHorizontal,GripVertical,SlidersHorizontal} from 'lucide-react';
+import {ChevronDown,ChevronUp,RefreshCw,Search,Image,FolderOpen,FolderPlus,Plus,MoreHorizontal,GripVertical,SlidersHorizontal,Database} from 'lucide-react';
 import type {CatalogNode,Layer,Rgba} from '../types';
 import {kindLabel,layerAtZoom} from '../domain';
 import {mvtLayerEligible} from '../vectorPreviewDomain';
@@ -55,7 +55,7 @@ export function LayerTree(p:TreeProps){
   if(needle&&!matchGroup&&!content.length)return null;
   const expanded=!!needle||!collapsed.has(n.id);
   return <section className="editable-tree-group" key={n.id}>
-   <div data-node-id={n.id} className={"tree-group-row"+dropClass(n.id)} onContextMenu={e=>openMenu(e,n.id,'group',n.title)} onDragOver={e=>dragTarget(e,n.id,true)} onDrop={e=>dropTarget(e,n.id,true)}>{dragHandle(n.id,n.title)}<button className="tree-group-name" aria-expanded={expanded} onClick={()=>setCollapsed(v=>{const next=new Set(v);if(next.has(n.id))next.delete(n.id);else next.add(n.id);return next;})}><ChevronDown size={14} className={!expanded?'collapsed-chevron':''}/><FolderOpen size={16}/><strong>{n.title}</strong></button>
+   <div data-node-id={n.id} className={"tree-group-row"+dropClass(n.id)} onContextMenu={e=>openMenu(e,n.id,'group',n.title)} onDragOver={e=>dragTarget(e,n.id,true)} onDrop={e=>dropTarget(e,n.id,true)}>{dragHandle(n.id,n.title)}<button className="tree-group-name" aria-expanded={expanded} onClick={()=>setCollapsed(v=>{const next=new Set(v);if(next.has(n.id))next.delete(n.id);else next.add(n.id);return next;})}><ChevronDown size={14} className={!expanded?'collapsed-chevron':''}/>{n.query_source_id?<Database size={16} aria-label={t("Группа запроса")}/>:<FolderOpen size={16}/>}<strong>{n.title}</strong></button>
     {!!members.length&&<input type="checkbox" checked={on} aria-label={t("Видимость группы ")+n.title} onChange={()=>p.onToggleMany(members,!on)}/>}
     {p.editable&&<><button className="tree-action" aria-label={t("Добавить слой в ")+n.title} title={t("Добавить слой")} onClick={()=>p.onAddLayer(n.id)}><Plus size={16}/></button><button className="tree-action" aria-label={t("Настройки группы ")+n.title} title={t("Действия группы")} onClick={e=>openMenu(e,n.id,'group',n.title)}><MoreHorizontal size={16}/></button></>}
    </div>

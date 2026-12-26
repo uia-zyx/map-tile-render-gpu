@@ -112,8 +112,25 @@ export function bindingFor(source:ProjectSource|undefined,inputs:ActiveInputs|nu
  if(source?.kind==='configured'){const l=inputs?.configured.find(l=>l.id===source.layer_id);if(l?.source_id&&l.table_id)return {source_id:l.source_id,table_id:l.table_id};}
  return null;
 }
+/** Source inherited by a new/moved descendant, including nested regular folders. */
+export function querySourceForParent(nodes:ProjectNode[],parent:string|null):string|undefined{
+ const flat=flatNodes(nodes);for(let id=parent;id!==null;){const entry=flat.find(e=>e.node.id===id);if(!entry)return undefined;if(entry.node.kind==='group'&&entry.node.query_source_id)return entry.node.query_source_id;id=entry.parent;}
+ return undefined;
+}
+/** Enforce the same explicit alias, not merely a coincidentally identical table. */
+export function queryGroupTreeError(nodes:ProjectNode[]):string|null{
+ function visit(list:ProjectNode[],source?:string):string|null{
+  for(const node of list){if(node.kind==='group'){
+   if(source&&node.query_source_id)return 'Группы запросов нельзя вкладывать друг в друга.';
+   const error=visit(node.children,node.query_source_id??source);if(error)return error;
+  }else if(source&&node.source_id!==source)return 'Все слои группы запроса должны использовать её источник.';}
+  return null;
+ }
+ return visit(nodes);
+}
 export function nodeBinding(node:ProjectNode|undefined,draft:ProjectDraft,inputs:ActiveInputs|null){
  if(!node)return null;
+ if(node.kind==='group'){const entry=flatNodes(draft.nodes).find(f=>f.node.id===node.id),source=node.query_source_id??querySourceForParent(draft.nodes,entry?.parent??null);if(source)return bindingFor(draft.sources.find(s=>s.id===source),inputs);}
  const leaves=node.kind==='layer'?[node]:flatNodes(node.children).flatMap(n=>n.node.kind==='layer'?[n.node]:[]);
  if(!leaves.length)return null;
  const bindings=leaves.map(l=>bindingFor(draft.sources.find(s=>s.id===l.source_id),inputs));
@@ -156,6 +173,8 @@ export function validateProjectTree(draft:ProjectDraft,inputs:ActiveInputs|null)
  if(sources.size!==draft.sources.length||draft.sources.some(s=>!validProjectId(s.id)))return 'Идентификаторы источников должны быть уникальными.';
  if(new Set(flat.map(f=>f.node.id)).size!==flat.length||flat.some(f=>!validProjectId(f.node.id)||!f.node.title.trim()))return 'Идентификаторы узлов должны быть уникальными; название обязательно.';
  if(flat.some(f=>f.node.kind==='layer'&&!sources.has(f.node.source_id)))return 'Слой ссылается на отсутствующий источник.';
+ const groupError=queryGroupTreeError(draft.nodes);if(groupError)return groupError;
+ if(flat.some(f=>f.node.kind==='group'&&f.node.query_source_id&&!bindingFor(draft.sources.find(s=>s.id===(f.node.kind==='group'?f.node.query_source_id:undefined)),inputs)))return 'Группе запроса нужен источник PostGIS из каталога.';
  if(flat.some(f=>!validScaleRange(f.node)))return 'Масштабы должны быть положительными. Граница приближения должна быть ближе границы отдаления.';
  if(flat.some(f=>f.node.kind==='layer'&&!validLayerZoom(f.node,layerZoomBounds(f.node,draft,inputs))))return 'Масштабы слоя должны быть целыми z0–22, в пределах разрешённого источника и от меньшего к большему.';
  if(flat.some(f=>f.node.kind==='layer'&&f.node.blend_mode!==undefined&&!isBlendMode(f.node.blend_mode)))return 'Недопустимый режим смешивания.';

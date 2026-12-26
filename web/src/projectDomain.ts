@@ -58,7 +58,7 @@ export function moveProjectLayer(draft:ProjectDraft,layers:Layer[],id:string,del
  return [...layers].sort((a,b)=>(order.get(a.id)??Number.MAX_SAFE_INTEGER)-(order.get(b.id)??Number.MAX_SAFE_INTEGER));
 }
 export function projectTree(nodes:ProjectNode[]):CatalogNode[]{
- return nodes.map(n=>n.kind==='group'?{kind:'group',id:n.id,title:n.title,filter:n.filter,children:projectTree(n.children)}:{kind:'layer',layer_id:n.id,filter:n.filter});
+ return nodes.map(n=>n.kind==='group'?{kind:'group',id:n.id,title:n.title,query_source_id:n.query_source_id,filter:n.filter,children:projectTree(n.children)}:{kind:'layer',layer_id:n.id,filter:n.filter});
 }
 
 export function projectOrder(nodes:ProjectNode[]):string[]{return nodes.flatMap(n=>n.kind==='group'?projectOrder(n.children):[n.id]);}

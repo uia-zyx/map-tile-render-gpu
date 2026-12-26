@@ -114,10 +114,14 @@ jobs:
           CREATE TABLE map_tile_test.parent_dense (id text,geom geometry(Point,3857));
           INSERT INTO map_tile_test.parent_dense SELECT 'dense-'||i,ST_Transform(ST_SetSRID(ST_MakePoint(37.56,54.20),4326),3857) FROM generate_series(1,8001)i;
           INSERT INTO map_tile_test.parent_dense VALUES ('target',ST_Transform(ST_SetSRID(ST_MakePoint(37.6031,54.2031),4326),3857));
+          CREATE TABLE map_tile_test.query_group (id text PRIMARY KEY, category text, enabled boolean, score integer, note text, geom geometry(Point,3857) NOT NULL);
+          INSERT INTO map_tile_test.query_group SELECT id,category,enabled,score,note,ST_Transform(ST_SetSRID(ST_MakePoint(lon,lat),4326),3857)
+            FROM (VALUES ('a','red',true,1,'note',-95.0,-25.0),('b','blue',true,5,NULL,-15.0,-25.0),('c','red',false,8,NULL,65.0,-25.0),('d',NULL,true,9,NULL,125.0,25.0)) AS f(id,category,enabled,score,note,lon,lat);
+          CREATE INDEX query_group_geom_idx ON map_tile_test.query_group USING gist (geom);
           CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
           GRANT SELECT ON map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.zoom_features,map_tile_test.zoom_literal,map_tile_test.inspect_places,map_tile_test.parsed_features TO map_reader;
-          GRANT SELECT ON public.pg_stat_statements TO map_reader;
+          GRANT SELECT ON public.pg_stat_statements,map_tile_test.query_group TO map_reader;
           GRANT SELECT ON map_tile_test.parent_base,map_tile_test.parent_detail,map_tile_test.parent_wgs84,map_tile_test.parent_cross,map_tile_test.parent_dense,map_tile_test.parent_geom,map_tile_test.parent_geom4326,map_tile_test.parent_near,map_tile_test.parent_invalid TO map_reader;
           SQL
           export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"
@@ -130,6 +134,7 @@ jobs:
           cargo test --locked live_projects::tests::project_catalog_real_readonly_fixture_if_configured -- --nocapture
           MAP_TILE_TEST_PG_STAT_STATEMENTS=1 MAP_POSTGIS_QUERY_CACHE_TTL_SECS=30 cargo test --locked live_projects::tests::postgis_query_cache_real_readonly_fixture_if_configured -- --nocapture
           cargo build --locked --features ai-provider
+          /usr/bin/python3 tests/query_group_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser" "$container"
           /usr/bin/python3 tests/postgis_zoom_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_parent_cache_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/observability_http_smoke.py target/debug/map-tile-render-gpu

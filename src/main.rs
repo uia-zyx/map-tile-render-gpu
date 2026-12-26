@@ -154,6 +154,7 @@ struct Layer {
     dsn: Option<String>,
     catalog_leaf: Option<LeafBinding>,
     cache_source_alias: String,
+    query_group: Option<String>,
 }
 fn drawing_geometry_name(kind:map_tile_render_gpu::project::DrawingGeometry)->&'static str{use map_tile_render_gpu::project::DrawingGeometry::*;match kind{Point=>"Point",Line=>"LineString",Polygon=>"Polygon"}}
 fn merge_drawing_scene(scene:Scene,overlay:Option<&(Arc<Scene>,map_tile_render_gpu::project::DrawingGeometry)>)->Result<Scene>{match overlay{Some((local,kind))=>scene.joined_drawing(local,drawing_geometry_name(*kind)),None=>Ok(scene)}}
@@ -413,6 +414,7 @@ impl App {
             layers.push(Layer {
                 cfg: c,
                 cache_source_alias,
+                query_group: None,
                 scene,
                 overlay:None,
                 dsn,
