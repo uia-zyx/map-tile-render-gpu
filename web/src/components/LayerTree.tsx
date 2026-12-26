@@ -1,14 +1,26 @@
 import {useTranslation} from "../i18n";
 import {useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
-import {ChevronDown,ChevronUp,RefreshCw,Search,Image,Square,MapPin,FolderOpen,FolderPlus,Plus,MoreHorizontal,GripVertical} from 'lucide-react';
-import type {CatalogNode,Layer} from '../types';
-import {hex,kindLabel,layerAtZoom} from '../domain';
+import {ChevronDown,ChevronUp,RefreshCw,Search,Image,FolderOpen,FolderPlus,Plus,MoreHorizontal,GripVertical,SlidersHorizontal} from 'lucide-react';
+import type {CatalogNode,Layer,Rgba} from '../types';
+import {kindLabel,layerAtZoom} from '../domain';
 import {mvtLayerEligible} from '../vectorPreviewDomain';
 import type {NodeDrop} from '../projectEditDomain';
 import {LayerDiagnosticsBadge} from './RenderDiagnostics';
 import type {LayerIssue} from '../renderDiagnosticsDomain';
-type TreeProps={diagnosticIssues?:ReadonlyMap<string,LayerIssue[]>;vectorBadges?:boolean;projectNodes?:CatalogNode[];layers:Layer[];selected:string|null;onSelect:(id:string)=>void;onPatch:(id:string,p:Partial<Layer>)=>void;onOrder:(id:string,delta:number)=>void;canOrder?:(id:string,delta:number)=>boolean;onRefresh:()=>void;onToggleMany:(ids:string[],visible:boolean)=>void;onAddGroup:(parent:string|null)=>void;onAddLayer:(parent:string|null)=>void;onEditNode:(id:string)=>void;onNodeAction:(id:string,action:'copy'|'delete')=>void;onDropNode:(source:string,target:string,position:NodeDrop)=>void;dragEnabled:boolean;onData:()=>void;editable:boolean;loading:boolean;error?:string;zoom:number};
+type TreeProps={prefix?:string;diagnosticIssues?:ReadonlyMap<string,LayerIssue[]>;vectorBadges?:boolean;projectNodes?:CatalogNode[];layers:Layer[];selected:string|null;onSelect:(id:string)=>void;onPatch:(id:string,p:Partial<Layer>)=>void;onOrder:(id:string,delta:number)=>void;canOrder?:(id:string,delta:number)=>boolean;onRefresh:()=>void;onToggleMany:(ids:string[],visible:boolean)=>void;onAddGroup:(parent:string|null)=>void;onAddLayer:(parent:string|null)=>void;onEditNode:(id:string)=>void;onNodeAction:(id:string,action:'copy'|'delete')=>void;onDropNode:(source:string,target:string,position:NodeDrop)=>void;dragEnabled:boolean;onData:()=>void;editable:boolean;loading:boolean;error?:string;zoom:number};
+const color=(c:Rgba)=>'rgba('+c.slice(0,3).map(n=>Math.round(n*255)).join(',')+','+c[3]+')';
+function LayerPaintSwatch({layer,zoom,prefix}:{layer:Layer;zoom:number;prefix:string}){
+ const {t}=useTranslation(),s=layer.override??layer.style,type=layer.geometry_type?.toLowerCase()??'';
+ if(!s)return <span className="layer-symbol" title={t("Растр")}><Image size={13}/></span>;
+ if(s.civil_symbols||s.expressions)return <span className="layer-symbol dynamic-paint" title={t("По классу")}><SlidersHorizontal size={13}/></span>;
+ const asset=s.point_asset??s.pattern;
+ if(asset&&/^[a-f0-9]{64}$/.test(asset.asset_id))return <span className="layer-symbol" title={t("Образец оформления")}><img alt="" src={prefix+'/patterns/'+asset.asset_id} style={{opacity:asset.opacity,transform:'rotate('+asset.angle+'deg)'}}/></span>;
+ const point=type.includes('point'),line=type.includes('line'),passes=s.symbol_passes?.filter(p=>zoom>=p.min_zoom&&zoom<=p.max_zoom);
+ return <span className="layer-symbol" title={t("Образец оформления")}><svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true">
+ {passes?.length?passes.map((p,i)=>line?<path key={i} d="M3 19 L21 5" stroke={color(p.stroke)} strokeWidth={Math.min(10,p.width)} strokeDasharray={p.dash?.map(x=>Math.min(x,7)).join(' ')}/>:<rect key={i} x="3" y="4" width="18" height="16" fill={color(p.fill)} stroke={color(p.stroke)} strokeWidth={Math.min(3,p.width)}/>):s.symbol_passes?null:point?<circle cx="12" cy="12" r={Math.min(8,s.radius)} fill={color(s.point)} stroke={s.point_outline?color(s.point_outline.color):'none'} strokeWidth={s.point_outline?Math.min(3,s.point_outline.width):0}/>:line?<>{s.casing&&<path d="M3 19 L21 5" stroke={color(s.casing.color)} strokeWidth={Math.min(10,s.casing.width)} strokeLinecap="round"/>}<path d="M3 19 L21 5" stroke={color(s.stroke)} strokeWidth={Math.min(8,s.width)} strokeDasharray={s.dash?.map(x=>Math.min(x,7)).join(' ')} strokeLinecap="round"/></>:s.feature_fill&&Object.keys(s.feature_fill.categories).length?<>{Object.values(s.feature_fill.categories).slice(0,3).map((c,i)=><rect key={i} x={3+6*i} y="4" width="6" height="16" fill={color(c)}/>)}</>:<rect x="3" y="4" width="18" height="16" fill={color(s.fill)} stroke={color(s.stroke)} strokeWidth={Math.min(3,s.width)}/>}
+ </svg></span>;
+}
 function ids(nodes:CatalogNode[]):string[]{return nodes.flatMap(n=>n.kind==='layer'?[n.layer_id]:ids(n.children))}
 export function LayerTree(p:TreeProps){
  const {t,language,setLanguage}=useTranslation();
@@ -26,10 +38,10 @@ export function LayerTree(p:TreeProps){
  const known=new Map(p.layers.map((l,i)=>[l.id,{l,i}]));
  function leaf(id:string,filter?:unknown,force=false){
   const found=known.get(id);if(!found||!force&&!matches(found.l))return null;
-  const {l,i}=found,style=l.override||l.style,atZoom=layerAtZoom(l,p.zoom);
+  const {l,i}=found,atZoom=layerAtZoom(l,p.zoom);
   return <div key={id} data-node-id={id} className={'layer-row'+(p.selected===id?' selected':'')+(!atZoom?' outside-zoom':'')+dropClass(id)} onContextMenu={e=>openMenu(e,id,'layer',l.title)} onDragOver={e=>dragTarget(e,id,false)} onDrop={e=>dropTarget(e,id,false)}>
    <div className="layer-main">{dragHandle(id,l.title)}<input type="checkbox" checked={l.visible} aria-label={t("Видимость: ")+l.title} onChange={e=>p.onPatch(id,{visible:e.target.checked})}/>
-    <button className="layer-name" onClick={()=>p.onSelect(id)} title={l.title}><span className="layer-symbol" style={style?{background:hex(style.fill[3]>.05?style.fill:style.stroke[3]>.05?style.stroke:style.point),borderColor:hex(style.stroke)}:{}}>{!style?<Image size={13}/>:l.geometry_type?.toLowerCase().includes('point')?<MapPin size={12}/>:<Square size={13}/>}</span><span><strong>{l.title}</strong><small>{t(kindLabel[l.kind]||l.kind)}{filter?t(" · фильтр"):''}{!atZoom?t(" · вне масштаба"):''}</small></span></button>
+    <button className="layer-name" onClick={()=>p.onSelect(id)} title={l.title}><LayerPaintSwatch layer={l} zoom={p.zoom} prefix={p.prefix??''}/><span><strong>{l.title}</strong><small>{t(kindLabel[l.kind]||l.kind)}{filter?t(" · фильтр"):''}{!atZoom?t(" · вне масштаба"):''}</small></span></button>
     {p.diagnosticIssues?.has(id)&&<LayerDiagnosticsBadge issues={p.diagnosticIssues.get(id)!}/>}
     {p.vectorBadges&&l.visible&&l.opacity>0&&atZoom&&<span className="tag" title={mvtLayerEligible(l)?t("Вектор отрисовывается в браузере"):t("Отдельный серверный PNG")}>{mvtLayerEligible(l)?'MVT':'PNG'}</span>}
     {p.editable&&<button className="tree-action" aria-label={t("Настройки слоя ")+l.title} title={t("Действия слоя")} onClick={e=>openMenu(e,id,'layer',l.title)}><MoreHorizontal size={16}/></button>}

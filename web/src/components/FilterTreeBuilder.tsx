@@ -26,15 +26,15 @@ export function FilterTreeBuilder({columns,value,onChange,labelSuffix='',disable
   const field=fields.find(f=>f.name===node.column),ops=field?.operators.filter(isComparisonOp)??[];
   return <div className="filter-tree-condition" key={path.join('.')}>
     {actions}
-    <label className="field">{t("Поле")}<select disabled={disabled} aria-label={label(t("Атрибут"))} value={node.column} onChange={e=>{const f=fields.find(c=>c.name===e.target.value);if(f)change({...node,column:f.name,op:f.operators.find(isComparisonOp)??'eq',input:''});}}>
+    <label className="field filter-column">{t("Поле")}<select disabled={disabled} aria-label={label(t("Атрибут"))} value={node.column} onChange={e=>{const f=fields.find(c=>c.name===e.target.value);if(f)change({...node,column:f.name,op:f.operators.find(isComparisonOp)??'eq',input:''});}}>
       {!fields.some(f=>f.name===node.column)&&<option value={node.column}>{node.column?t("Недоступно: ")+node.column:t("Выберите атрибут")}</option>}
       {fields.map(f=><option key={f.name} value={f.name}>{f.name} · {({integer:t("целое"),number:t("число"),boolean:t("да/нет"),text:t("текст"),uuid:"ID"} as Record<string,string>)[f.kind]??f.kind}</option>)}
     </select></label>
-    <label className="field">{t("Оператор")}<select disabled={disabled||!field} aria-label={label(t("Оператор"))} value={node.op} onChange={e=>change({...node,op:e.target.value as ComparisonOp})}>
+    <label className="field filter-operator">{t("Оператор")}<select disabled={disabled||!field} aria-label={label(t("Оператор"))} value={node.op} onChange={e=>change({...node,op:e.target.value as ComparisonOp})}>
       {!ops.includes(node.op)&&<option value={node.op}>{t("Недоступно:")} {t(operatorLabels[node.op])}</option>}
       {ops.map(op=><option key={op} value={op}>{t(operatorLabels[op])}</option>)}
     </select></label>
-    {!isNullOp(node.op)&&<label className="field">{t("Значение")}{field?.kind==='boolean'?<select disabled={disabled} aria-label={label(t("Значение"))} value={node.input} onChange={e=>change({...node,input:e.target.value})}><option value="">{t("Выберите")}</option><option value="true">{t("Да")}</option><option value="false">{t("Нет")}</option></select>:<input disabled={disabled} aria-label={label(t("Значение"))} value={node.input} inputMode={field?.kind==='integer'?'numeric':field?.kind==='number'?'decimal':'text'} maxLength={512} onChange={e=>change({...node,input:e.target.value})}/>}</label>}
+    {!isNullOp(node.op)&&<label className="field filter-value">{t("Значение")}{field?.kind==='boolean'?<select disabled={disabled} aria-label={label(t("Значение"))} value={node.input} onChange={e=>change({...node,input:e.target.value})}><option value="">{t("Выберите")}</option><option value="true">{t("Да")}</option><option value="false">{t("Нет")}</option></select>:<input disabled={disabled} aria-label={label(t("Значение"))} value={node.input} inputMode={field?.kind==='integer'?'numeric':field?.kind==='number'?'decimal':'text'} maxLength={512} onChange={e=>change({...node,input:e.target.value})}/>}</label>}
     {!path.length&&<div className="field-grid"><button type="button" className="secondary" aria-label={t("Добавить условие")} disabled={!room(2,depth+1)} onClick={()=>change({kind:'group',mode:'and',children:[node,newCondition(fields)]})}><Plus size={14}/> {t("Условие")}</button><button type="button" className="secondary" aria-label={t("Добавить группу условий")} disabled={!room(3,depth+2)} onClick={()=>change({kind:'group',mode:'and',children:[node,{kind:'group',mode:'and',children:[newCondition(fields)]}]})}><Plus size={14}/> {t("Группа")}</button></div>}
   </div>;
  }
