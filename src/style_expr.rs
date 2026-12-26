@@ -4,6 +4,7 @@ use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Number, Value};
 use geojson::JsonObject;
+use std::borrow::Cow;
 
 const MAX_BRANCHES: usize = 16;
 const MAX_CONDITIONS: usize = 8;
@@ -14,25 +15,88 @@ const MAX_SCALAR_NUMBER: f64 = 1e12;
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Input {
     Field { field: String },
+    ParsedField { field: String, format: FieldFormat, #[serde(default, skip_serializing_if="Option::is_none")] json_path: Option<String> },
     Zoom,
 }
-#[derive(Clone, Copy)]
+/// Explicit, bounded coercion; never mutates the source record. A failed
+/// conversion becomes JSON null, not zero or an empty string.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum FieldFormat { Number, String, Boolean }
+
+pub(crate) fn validate_field_path(field:&str) -> Result<()> {
+    ensure!(
+        !field.trim().is_empty() && field.len() <= 128
+            && field.split('.').count() <= 4
+            && field.split('.').all(|part| !part.trim().is_empty()
+                && part.len() <= 64
+                && part.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '-' | ' '))),
+        "invalid expression field path"
+    );
+    Ok(())
+}
+const MAX_JSON_TEXT:usize=4096;
+const MAX_STRING_FIELD:usize=4096;
+fn extract_json<'a>(value:&'a Value,path:&str)->Option<&'a Value>{
+    crate::geometry::feature_property(value.as_object()?,path)
+}
+fn converted(value:&Value,format:FieldFormat)->Option<Value>{
+    use FieldFormat::*;
+    match format {
+        Number=>match value {
+            Value::Number(_) => Some(value.clone()),
+            Value::String(s) if s.len()<=64 && !s.chars().any(char::is_control)=>{
+                let s=s.trim();
+                if let Ok(n)=s.parse::<i64>(){return Some(n.into());}
+                if let Ok(n)=s.parse::<u64>(){return Some(n.into());}
+                // An overflowing integral identifier must not silently round.
+                let unsigned=s.trim_start_matches(['+','-']);
+                if !unsigned.is_empty() && unsigned.bytes().all(|b|b.is_ascii_digit()){return None;}
+                serde_json::Number::from_f64(s.parse::<f64>().ok()?).map(Value::Number)
+            }
+            _=>None,
+        },
+        String=>match value {
+            Value::String(s) if s.len()<=MAX_STRING_FIELD && !s.chars().any(char::is_control)=>Some(Value::String(s.clone())),
+            Value::Number(n)=>Some(Value::String(n.to_string())),
+            Value::Bool(v)=>Some(Value::String(v.to_string())),
+            _=>None,
+        },
+        Boolean=>match value {
+            Value::Bool(v)=>Some(Value::Bool(*v)),
+            Value::Number(n)=>match n.as_f64() {Some(0.)=>Some(Value::Bool(false)),Some(1.)=>Some(Value::Bool(true)),_=>None},
+            Value::String(s) if s.len()<=16 && !s.chars().any(char::is_control)=>match s.trim().to_ascii_lowercase().as_str(){
+                "true"|"yes"|"1"=>Some(Value::Bool(true)), "false"|"no"|"0"=>Some(Value::Bool(false)), _=>None
+            },
+            _=>None,
+        },
+    }
+}
+pub(crate) fn parse_field(props:&JsonObject,field:&str,format:FieldFormat,json_path:Option<&str>)->Value{
+    let Some(value)=crate::geometry::feature_property(props,field) else{return Value::Null;};
+    let result=if let Some(path)=json_path {
+        match value {
+            Value::String(s) if s.len()<=MAX_JSON_TEXT => serde_json::from_str::<Value>(s).ok().and_then(|v| extract_json(&v,path).and_then(|v|converted(v,format))),
+            Value::Object(_)=>extract_json(value,path).and_then(|v|converted(v,format)),
+            _=>None,
+        }
+    } else {converted(value,format)};
+    result.unwrap_or(Value::Null)
+}
 enum InputValue<'a> {
     Missing,
-    Property(&'a Value),
+    Property(Cow<'a, Value>),
     Zoom(u8),
 }
 impl Input {
-    fn validate(&self) -> Result<()> {
-        if let Self::Field { field } = self {
-            ensure!(
-                !field.trim().is_empty() && field.len() <= 128
-                    && field.split('.').count() <= 4
-                    && field.split('.').all(|part| !part.trim().is_empty()
-                        && part.len() <= 64
-                        && part.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '-' | ' '))),
-                "invalid expression field path"
-            );
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self {
+            Self::Field{field}=>validate_field_path(field)?,
+            Self::ParsedField{field,json_path,..}=>{
+                validate_field_path(field)?;
+                if let Some(path)=json_path{validate_field_path(path)?;}
+            },
+            Self::Zoom=>(),
         }
         Ok(())
     }
@@ -40,7 +104,8 @@ impl Input {
         match self {
             Self::Zoom => InputValue::Zoom(z),
             Self::Field { field } => crate::geometry::feature_property(props, field)
-                .map_or(InputValue::Missing, InputValue::Property),
+                .map_or(InputValue::Missing, |v|InputValue::Property(Cow::Borrowed(v))),
+            Self::ParsedField{field,format,json_path}=>InputValue::Property(Cow::Owned(parse_field(props,field,*format,json_path.as_deref()))),
         }
     }
 }
@@ -87,23 +152,23 @@ fn scalar_eq(a: &Value, b: &Value) -> bool {
     }
 }
 impl InputValue<'_> {
-    fn is_null(self) -> bool {
-        matches!(self, Self::Missing | Self::Property(Value::Null))
+    fn is_null(&self) -> bool {
+        match self { Self::Missing=>true,Self::Property(v)=>v.is_null(),Self::Zoom(_)=>false }
     }
-    fn equals(self, rhs: &Value) -> bool {
+    fn equals(&self, rhs: &Value) -> bool {
         match self {
             Self::Missing => false,
-            Self::Property(lhs) => scalar_eq(lhs, rhs),
-            Self::Zoom(z) => rhs.as_f64() == Some(f64::from(z)),
+            Self::Property(lhs) => scalar_eq(lhs.as_ref(), rhs),
+            Self::Zoom(z) => rhs.as_f64() == Some(f64::from(*z)),
         }
     }
-    fn comparable(self) -> bool {
-        !matches!(self, Self::Missing | Self::Property(Value::Array(_) | Value::Object(_)))
+    fn comparable(&self) -> bool {
+        match self {Self::Missing=>false,Self::Property(v)=>!v.is_array()&&!v.is_object(),Self::Zoom(_)=>true}
     }
-    fn number(self) -> Option<f64> {
+    fn number(&self) -> Option<f64> {
         match self {
-            Self::Property(value) => numeric(value),
-            Self::Zoom(z) => Some(f64::from(z)),
+            Self::Property(value) => numeric(value.as_ref()),
+            Self::Zoom(z) => Some(f64::from(*z)),
             Self::Missing => None,
         }
     }
@@ -126,7 +191,7 @@ fn present_value<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<
     Value::deserialize(d).map(Some)
 }
 impl Condition {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         self.input.validate()?;
         match self.op {
             ConditionOp::IsNull | ConditionOp::IsNotNull => {
@@ -142,7 +207,7 @@ impl Condition {
         }
         Ok(())
     }
-    fn applies(&self, props: &JsonObject, z: u8) -> bool {
+    pub(crate) fn applies(&self, props: &JsonObject, z: u8) -> bool {
         let v = self.input.value(props, z);
         match self.op {
             ConditionOp::IsNull => v.is_null(),
@@ -209,6 +274,24 @@ impl SymbolPass {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode { All, Any }
+/// Native display filter, intentionally evaluated after source acquisition.
+/// It never changes catalog/authorization predicates or SQL query cache keys.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureFilter { pub mode:Mode, pub conditions:Vec<Condition> }
+impl FeatureFilter {
+    pub fn validate(&self)->Result<()> {
+        ensure!((1..=MAX_CONDITIONS).contains(&self.conditions.len()),"display filter requires 1..8 conditions");
+        for condition in &self.conditions{condition.validate()?;}
+        Ok(())
+    }
+    pub(crate) fn matches(&self,props:&JsonObject,z:u8)->bool {
+        match self.mode {
+            Mode::All=>self.conditions.iter().all(|c|c.applies(props,z)),
+            Mode::Any=>self.conditions.iter().any(|c|c.applies(props,z)),
+        }
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaseBranch<T> {
@@ -362,6 +445,31 @@ mod tests {
     use super::*;
     use serde_json::json;
     fn expr(value:Value)->Expression<f64>{serde_json::from_value(value).unwrap()}
+    #[test]
+    fn parsed_attributes_are_explicit_bounded_and_non_mutating(){
+        let props=json!({"literal.n":" 20 ", "literal":{"n":"5"}, "enabled":"YES",
+            "payload":"{\"detail\":{\"height\":\"12.5\"},\"detail.height\":\"18\"}",
+            "object":{"flag":"no"}, "bad":"not a number", "arr":[1], "null":null,
+            "large":"18446744073709551615", "overflow":"1e999"}).as_object().unwrap().clone();
+        let original=props.clone();
+        assert_eq!(parse_field(&props,"literal.n",FieldFormat::Number,None),json!(20));
+        assert_eq!(parse_field(&props,"enabled",FieldFormat::Boolean,None),json!(true));
+        assert_eq!(parse_field(&props,"payload",FieldFormat::Number,Some("detail.height")),json!(18));
+        assert_eq!(parse_field(&props,"object",FieldFormat::Boolean,Some("flag")),json!(false));
+        assert_eq!(parse_field(&props,"large",FieldFormat::Number,None),json!(u64::MAX));
+        for key in ["missing","null","bad","arr","overflow"]{
+            assert_eq!(parse_field(&props,key,FieldFormat::Number,None),Value::Null);
+        }
+        assert_eq!(parse_field(&props,"payload",FieldFormat::Number,Some("invalid")),Value::Null);
+        assert_eq!(props,original);
+        let parsed=expr(json!({"op":"match","input":{"kind":"parsed_field","field":"literal.n","format":"number"},"branches":[{"key":20,"value":7}],"fallback":1}));
+        assert!(parsed.validate(|_|true).is_ok());
+        assert_eq!(parsed.evaluate(&props,0),7.);
+        let invalid=expr(json!({"op":"match","input":{"kind":"parsed_field","field":"literal.n","format":"number","json_path":"a..b"},"branches":[{"key":20,"value":7}],"fallback":1}));
+        assert!(invalid.validate(|_|true).is_err());
+        let filter:FeatureFilter=serde_json::from_value(json!({"mode":"all","conditions":[{"input":{"kind":"parsed_field","field":"enabled","format":"boolean"},"op":"eq","value":true}]})).unwrap();
+        assert!(filter.validate().is_ok()&&filter.matches(&props,0)&&!filter.matches(&JsonObject::new(),0));
+    }
     #[test]
     fn typed_match_missing_and_numeric_stops() {
         let m=expr(json!({"op":"match","input":{"kind":"field","field":"tag.kind"},"branches":[

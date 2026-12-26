@@ -11,7 +11,9 @@ export function MaskAttributeField({source,prefix='',value,onChange,label='Ат�
  const {t,language}=useTranslation();
  const path=source?.source_id&&source?.table_id?(prefix?prefix+'/catalog/':'/api/catalog/')+encodeURIComponent(source.source_id)+'/'+encodeURIComponent(source.table_id):'';
  const [metadata,setMetadata]=useState<{path:string;columns:FilterColumn[]}|null>(null),[error,setError]=useState(''),[manual,setManual]=useState(false);
- const fields=metadata?.path===path?previewable(metadata.columns):[];
+ const fields=metadata?.path===path?[
+  ...previewable(metadata.columns),...metadata.columns.filter(f=>['json','jsonb'].includes(f.pg_type??''))
+ ]:(source?.field_hints??[]).map(f=>({name:f.name,kind:f.types.join(' / '),pg_type:undefined}));
  useEffect(()=>{setMetadata(null);setError('');setManual(false);if(!path)return;const ctrl=new AbortController();getJson<{id:string;columns:FilterColumn[]}>(path,ctrl.signal).then(result=>{
   if(ctrl.signal.aborted)return;
   if(result.id!==source?.table_id||!Array.isArray(result.columns))throw Error('Некорректная схема источника');
@@ -23,6 +25,6 @@ export function MaskAttributeField({source,prefix='',value,onChange,label='Ат�
   {custom&&<label className="field">{t("Поле атрибутов")}<input aria-label={t(manualLabel)} maxLength={maxLength} value={value} placeholder={t("category или tags.landuse")} onChange={e=>{setManual(true);onChange(e.target.value);}}/></label>}
   {path&&!metadata&&!error&&<p className="small muted">{t("Получаем атрибуты выбранного слоя…")}</p>}
   {error&&<p className="small muted">{t(error)}</p>}
-  {!path&&<p className="small muted">{t("Для этого источника нет схемы PostGIS. Укажите точное имя свойства объекта, например tags.landuse.")}</p>}
+  {!path&&!fields.length&&<p className="small muted">{t("Для этого источника нет схемы PostGIS. Укажите точное имя свойства объекта, например tags.landuse.")}</p>}
  </>;
 }

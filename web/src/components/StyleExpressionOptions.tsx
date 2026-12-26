@@ -4,7 +4,7 @@ import {useTranslation} from '../i18n';
 import {hex,rgba} from '../domain';
 import type {Layer,Rgba,Style} from '../types';
 import {MaskAttributeField} from './MaskAttributeField';
-import {colorProperty,defaultExpressionValue,expressionConflicts,expressionLimit,conditionLimit,expressionOpLabels,expressionOps,expressionProperties,expressionPropertyLabels,hasExpressions,normalizeStyleExpressions,validExpressionStyle,type ExpressionCompare,type ExpressionCondition,type ExpressionInput,type ExpressionProperty,type ExpressionScalar,type ExpressionValue,type StyleExpression,type StyleExpressions} from '../styleExpressionDomain';
+import {colorProperty,defaultExpressionValue,expressionConflicts,expressionLimit,conditionLimit,expressionOpLabels,expressionOps,expressionProperties,expressionPropertyLabels,hasExpressions,normalizeStyleExpressions,validExpressionStyle,type FieldFormat,type ExpressionCompare,type ExpressionCondition,type ExpressionInput,type ExpressionProperty,type ExpressionScalar,type ExpressionValue,type StyleExpression,type StyleExpressions} from '../styleExpressionDomain';
 
 type Props={style:Style;layer:Layer;prefix?:string;point:boolean;line:boolean;polygon:boolean;onChange:(style:Partial<Style>)=>void};
 const defaultInput:ExpressionInput={kind:'field',field:''};
@@ -20,9 +20,14 @@ function createExpression(op:StyleExpression['op'],value:ExpressionValue):StyleE
 function InputEditor({input,layer,prefix,label,onChange}:{input:ExpressionInput;layer:Layer;prefix?:string;label:string;onChange:(value:ExpressionInput)=>void}){
  const {t}=useTranslation();
  return <div className="expression-input">
-  <label className="field">{t("Данные правила")}<select aria-label={label} value={input.kind} onChange={e=>onChange(e.target.value==='zoom'?{kind:'zoom'}:{kind:'field',field:''})}><option value="field">{t("Атрибут объекта")}</option><option value="zoom">{t("Масштаб z")}</option></select></label>
-  {input.kind==='field'&&<MaskAttributeField source={layer} prefix={prefix} value={input.field} label={t("Поле выражения")} manualLabel={t("Поле выражения вручную")} maxLength={128} onChange={field=>onChange({kind:'field',field})}/>}
+  <label className="field">{t("Данные правила")}<select aria-label={label} value={input.kind} onChange={e=>onChange(e.target.value==='zoom'?{kind:'zoom'}:e.target.value==='parsed_field'?{kind:'parsed_field',field:input.kind==='zoom'?'':input.field,format:'number'}:{kind:'field',field:input.kind==='zoom'?'':input.field})}><option value="field">{t("Атрибут объекта")}</option><option value="parsed_field">{t("Преобразованный атрибут")}</option><option value="zoom">{t("Масштаб z")}</option></select></label>
+  {input.kind!=='zoom'&&<MaskAttributeField source={layer} prefix={prefix} value={input.field} label={t("Поле выражения")} manualLabel={t("Поле выражения вручную")} maxLength={128} onChange={field=>onChange({...input,field})}/>}
+  {input.kind==='parsed_field'&&<FieldFormatEditor format={input.format} path={input.json_path} onChange={(format,json_path)=>onChange({kind:'parsed_field',field:input.field,format,...(json_path?{json_path}:{})})}/>}
  </div>;
+}
+export function FieldFormatEditor({format,path,onChange}:{format:FieldFormat;path?:string;onChange:(format:FieldFormat,path?:string)=>void}){
+ const {t}=useTranslation();
+ return <><label className="field">{t("Преобразовать в")}<select value={format} onChange={e=>onChange(e.target.value as FieldFormat,path)}><option value="number">{t("Число")}</option><option value="string">{t("Текст")}</option><option value="boolean">{t("Да / нет")}</option></select></label><label className="field">{t("Путь внутри JSON (необязательно)")}<input value={path??''} placeholder="details.height" maxLength={128} onChange={e=>onChange(format,e.target.value||undefined)}/></label><small className="muted">{t("Ошибка преобразования → NULL")}</small></>;
 }
 function OutputEditor({property,value,label,onChange}:{property:ExpressionProperty;value:ExpressionValue;label:string;onChange:(value:ExpressionValue)=>void}){
  const {t}=useTranslation();

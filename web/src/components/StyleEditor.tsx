@@ -1,3 +1,5 @@
+import {FeatureFilterOptions} from './FeatureFilterOptions';
+import {FieldFormatEditor} from './StyleExpressionOptions';
 import {useTranslation} from '../i18n';
 import {useEffect,useRef,useState} from 'react';
 import {Palette,RotateCcw,Check,Save,Type,MapPin,MoveHorizontal,Square,SlidersHorizontal} from 'lucide-react';
@@ -57,6 +59,7 @@ export function StyleEditor(p:Props){
  function saveTemplate(){const t=clean(draft!);if(!t||!name.trim()){setMessage('Введите имя шаблона и проверьте стиль');return;}const ok=p.onSaveTemplate({name:name.trim().slice(0,80),style:t});setMessage(ok?'Локальный шаблон сохранён':'Не удалось сохранить в браузере');if(ok)setName('');}
  return <div className="style-editor">
   <div className="section-title"><Palette size={17}/>{" "+t("Оформление геометрии")+" "}{dirty&&<span className="tag pending">{t("Черновик")}</span>}</div>
+  <FeatureFilterOptions style={draft} layer={p.layer} prefix={p.patternPrefix} onChange={edit}/>
   {!symbolPassActive&&!!p.palettes?.length&&<PaletteSwatches palettes={p.palettes} style={draft} onChange={edit} point={point} line={line} polygon={polygon}/>}
   {!symbolPassActive&&(p.expressionSupport||expressionActive)&&<StyleExpressionOptions style={draft} layer={p.layer} prefix={p.patternPrefix} point={point} line={line} polygon={polygon} onChange={edit}/>}
   {(symbolPassActive||p.symbolPassSupport&&eligiblePass)&&<SymbolPassOptions style={draft} layer={p.layer} prefix={p.patternPrefix} polygon={polygon} eligible={eligiblePass&&!!p.symbolPassSupport} palettes={p.palettes} onChange={edit}/>}
@@ -77,6 +80,8 @@ export function StyleEditor(p:Props){
    {!p.labelSupport?<p className="muted small">{t("Сервер не подтвердил поддержку надписей.")}</p>:<>
     <label className="checkbox-row"><input type="checkbox" checked={!!label} onChange={e=>edit({label:e.target.checked?structuredClone(labelDefault):null})}/>{t("Показывать подписи")}</label>
     {label&&<><MaskAttributeField source={p.layer} prefix={p.patternPrefix} value={label.field} label={t("Поле подписи")} manualLabel={t("Поле подписи вручную")} maxLength={129} onChange={field=>editLabel({field})}/>
+    <label className="checkbox-row"><input type="checkbox" checked={!!label.field_format} onChange={e=>editLabel({field_format:e.target.checked?'string':undefined,json_path:undefined})}/>{t("Преобразовать поле подписи")}</label>
+    {label.field_format&&<FieldFormatEditor format={label.field_format} path={label.json_path} onChange={(field_format,json_path)=>editLabel({field_format,json_path})}/>}
     {fonts.length>0?<label className="field">{t("Шрифт и начертание")}<select value={chosenKey} onChange={e=>{const f=fonts.find(x=>fontKey(x)===e.target.value);if(f)editLabel(f);}}>{unsupportedFont&&<option value={chosenKey} disabled>{t("Недоступное начертание")}</option>}{fonts.map(f=><option key={fontKey(f)} value={fontKey(f)}>{fontDisplayName(f).split(" · ").map((part,i)=>i?t(part):part).join(" · ")}</option>)}</select></label>:<p className="small muted">{p.labelFonts===undefined?(t("Сервер не предоставил каталог; доступен прежний DejaVu Sans.")):(t("Нет доступных шрифтов с кириллицей на сервере."))}</p>}
     {fonts.length>0&&<><button type="button" className="secondary wide" onClick={()=>setFontCatalogOpen(true)}><Type size={15}/>{" "+t("Библиотека шрифтов ·")+" "}{fonts.length}</button>{fontCatalogOpen&&<FontCatalogDialog faces={fonts} selected={chosenKey} close={()=>setFontCatalogOpen(false)} onSelect={face=>{editLabel(face);setFontCatalogOpen(false);}}/>}</>}
     {unsupportedFont&&<p className="warning-text small">{t("Выбранный шрифт недоступен; стиль не будет отправлен с подменой.")}</p>}

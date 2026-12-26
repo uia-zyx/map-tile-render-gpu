@@ -757,6 +757,7 @@ async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
             let metadata=scene.metadata();
             val["geometry_type"]=serde_json::json!(metadata.geometry_type);
             val["feature_count"]=serde_json::json!(metadata.feature_count);
+            if !request_guard::public_viewer_enabled() { val["field_hints"]=scene.agent_file_profile()["fields"].clone(); }
             val["geometry_parts"]=serde_json::json!({"points":metadata.point_parts,"lines":metadata.line_parts,"polygons":metadata.polygon_parts});
         }
         if let Some(binding)=&l.catalog_leaf{

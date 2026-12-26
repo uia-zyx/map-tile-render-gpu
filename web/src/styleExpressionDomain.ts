@@ -2,7 +2,9 @@ import type {Rgba,Style} from './types';
 /** The native renderer is authoritative. This typed model mirrors only its
  * bounded, non-executable expression subset; it is not MapLibre JSON syntax. */
 export type ExpressionScalar=string|number|boolean|null;
-export type ExpressionInput={kind:'field';field:string}|{kind:'zoom'};
+export type FieldFormat='number'|'string'|'boolean';
+export type ExpressionInput={kind:'field';field:string}|{kind:'parsed_field';field:string;format:FieldFormat;json_path?:string}|{kind:'zoom'};
+export type FeatureFilter={mode:'all'|'any';conditions:ExpressionCondition[]};
 export type ExpressionCompare='eq'|'ne'|'lt'|'lte'|'gt'|'gte'|'is_null'|'is_not_null';
 export type ExpressionCondition={input:ExpressionInput;op:ExpressionCompare;value?:ExpressionScalar};
 export type ExpressionValue=number|Rgba;
@@ -25,7 +27,16 @@ const number=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&M
 const color=(v:unknown):v is Rgba=>Array.isArray(v)&&v.length===4&&v.every(n=>number(n)&&n>=0&&n<=1);
 export const colorProperty=(p:ExpressionProperty):boolean=>p==='fill'||p==='stroke'||p==='point';
 export const expressionScalar=(v:unknown):v is ExpressionScalar=>v===null||typeof v==='boolean'||number(v)||text(v,true);
-export const expressionInput=(v:unknown):v is ExpressionInput=>record(v,['kind','field'])&&(v.kind==='zoom'&&!own(v,'field')||v.kind==='field'&&text(v.field)&&v.field.split('.').length<=4&&v.field.split('.').every(p=>p.trim().length>0&&new TextEncoder().encode(p).length<=64&&/^[\p{L}\p{N}_: -]+$/u.test(p)));
+export const fieldFormat=(v:unknown):v is FieldFormat=>['number','string','boolean'].includes(v as string);
+export const fieldPath=(v:unknown):v is string=>text(v)&&v.split('.').length<=4&&v.split('.').every(p=>p.trim().length>0&&new TextEncoder().encode(p).length<=64&&/^[\p{L}\p{N}_: -]+$/u.test(p));
+export const expressionInput=(v:unknown):v is ExpressionInput=>record(v,['kind','field','format','json_path'])&&(
+ v.kind==='zoom'&&Object.keys(v).length===1||
+ v.kind==='field'&&record(v,['kind','field'])&&fieldPath(v.field)||
+ v.kind==='parsed_field'&&fieldPath(v.field)&&fieldFormat(v.format)&&(!own(v,'json_path')||fieldPath(v.json_path)));
+export function normalizeFeatureFilter(v:unknown):FeatureFilter|null{
+ return record(v,['mode','conditions'])&&['all','any'].includes(v.mode as string)&&Array.isArray(v.conditions)&&v.conditions.length>=1&&v.conditions.length<=conditionLimit&&v.conditions.every(expressionCondition)?structuredClone(v) as FeatureFilter:null;
+}
+
 const compares:ExpressionCompare[]=['eq','ne','lt','lte','gt','gte','is_null','is_not_null'];
 export function expressionCondition(v:unknown):v is ExpressionCondition{
  if(!record(v,['input','op','value'])||!expressionInput(v.input)||!compares.includes(v.op as ExpressionCompare))return false;
@@ -61,13 +72,35 @@ export function expressionConflicts(s:Style):string[]{
 export function hasExpressions(s:Style):boolean{return !!s.expressions&&Object.keys(s.expressions).length>0;}
 export function validExpressionStyle(s:Style):boolean{return !s.expressions||normalizeStyleExpressions(s.expressions)!==null&&(!hasExpressions(s)||expressionConflicts(s).length===0);}
 export function defaultExpressionValue(s:Style,p:ExpressionProperty):ExpressionValue{return p==='opacity'?1:structuredClone(s[p]);}
-function inputValue(input:ExpressionInput,props:Record<string,unknown>,zoom:number):unknown{
- if(input.kind==='zoom')return zoom;
- if(own(props,input.field))return props[input.field];
+function property(props:Record<string,unknown>,field:string):unknown{
+ if(own(props,field))return props[field];
  let current:unknown=props;
- for(const part of input.field.split('.')){if(!current||typeof current!=='object'||Array.isArray(current)||!own(current,part))return undefined;current=(current as Record<string,unknown>)[part];}
+ for(const part of field.split('.')){if(!current||typeof current!=='object'||Array.isArray(current)||!own(current,part))return undefined;current=(current as Record<string,unknown>)[part];}
  return current;
 }
+function inputValue(input:ExpressionInput,props:Record<string,unknown>,zoom:number):unknown{
+ if(input.kind==='zoom')return zoom;
+ let v=property(props,input.field);
+ if(input.kind==='field')return v;
+ if(input.json_path){
+  if(typeof v==='string'&&new TextEncoder().encode(v).length<=4096){try{v=JSON.parse(v);}catch{return null;}}
+  if(!v||typeof v!=='object'||Array.isArray(v))return null;
+  v=property(v as Record<string,unknown>,input.json_path);
+ }
+ if(input.format==='number')return numeric(v)??null;
+ if(input.format==='string'){
+  if(typeof v==='string'&&new TextEncoder().encode(v).length<=4096&&!/[\u0000-\u001f\u007f-\u009f]/.test(v))return v;
+  if(typeof v==='number'&&Number.isFinite(v)||typeof v==='boolean')return String(v);
+  return null;
+ }
+ if(typeof v==='boolean')return v;
+ if(v===0||v===1)return v===1;
+ if(typeof v==='string'&&new TextEncoder().encode(v).length<=16&&!/[\u0000-\u001f\u007f-\u009f]/.test(v)){
+  const s=v.trim().toLowerCase();if(['true','yes','1'].includes(s))return true;if(['false','no','0'].includes(s))return false;
+ }
+ return null;
+}
+
 function numeric(v:unknown):number|undefined {if(typeof v==='number')return Number.isFinite(v)?v:undefined;if(typeof v==='string'&&new TextEncoder().encode(v).length<=64&&!/[\u0000-\u001f\u007f-\u009f]/.test(v)&&v.trim()&&/^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(v.trim())){const n=Number(v);return Number.isFinite(n)?n:undefined;}return undefined;}
 function matches(c:ExpressionCondition,props:Record<string,unknown>,zoom:number){
  const value=inputValue(c.input,props,zoom);

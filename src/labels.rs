@@ -94,6 +94,10 @@ fn default_value<T: Default + PartialEq>(value: &T) -> bool {
 #[serde(default, deny_unknown_fields)]
 pub struct LabelStyle {
     pub field: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_format: Option<crate::style_expr::FieldFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json_path: Option<String>,
     #[serde(skip_serializing_if = "default_value")]
     pub font_family: FontFamily,
     #[serde(skip_serializing_if = "default_value")]
@@ -117,6 +121,8 @@ impl Default for LabelStyle {
     fn default() -> Self {
         Self {
             field: "name".into(),
+            field_format: None,
+            json_path: None,
             font_family: FontFamily::default(),
             font_weight: FontWeight::default(),
             font_slant: FontSlant::default(),
@@ -156,6 +162,11 @@ impl LabelStyle {
         {
             bail!("invalid label style (field, size 8..32, halo 0..3, repeat 0 or 96..1024, valid colors/zoom)");
         }
+        if let Some(path)=&self.json_path {
+            anyhow::ensure!(self.field_format.is_some(),"label JSON path requires explicit format");
+            crate::style_expr::validate_field_path(path)?;
+        }
+        if self.field_format.is_some(){crate::style_expr::validate_field_path(&self.field)?;}
         font(self.face())?;
         Ok(())
     }
@@ -168,6 +179,14 @@ impl LabelStyle {
     }
     pub fn active(&self, z: u8) -> bool {
         (self.min_zoom..=self.max_zoom).contains(&z) && self.color[3] > 0.
+    }
+    pub(crate) fn text_for_properties(&self,props:&geojson::JsonObject)->Option<String>{
+        if let Some(format)=self.field_format{
+            let value=crate::style_expr::parse_field(props,&self.field,format,self.json_path.as_deref());
+            if let serde_json::Value::Bool(b)=value{return self.text(&serde_json::Value::String(b.to_string()));}
+            return self.text(&value);
+        }
+        crate::geometry::feature_property(props,&self.field).and_then(|v|self.text(v))
     }
     pub(crate) fn text(&self, value: &serde_json::Value) -> Option<String> {
         let text = match value {
