@@ -10,10 +10,12 @@ use std::sync::OnceLock;
 
 use crate::tile::{Tile, MAX_ZOOM, ORIGIN, SIZE};
 
-// Labels are bounded to 384 × 192 px, with <=32 px fonts, <=3 px halo,
-// <=8 px box padding and <=32 px per-axis displacement. Combined point
-// marker displacement and rotated collision extents fit this global halo.
+// Legacy query extent is unchanged. Wider layouts/offsets can exceed its
+// bound, so extended appearance uses a larger independent halo and a
+// conservative compound halo (point preselection + label selection).
 pub const LABEL_QUERY_PADDING: f64 = 768.;
+const EXTENDED_LABEL_PADDING: f64=1024.;
+const EXTENDED_COMPOUND_PADDING: f64=2048.;
 const MAX_TEXT_CHARS: usize = 96;
 const MAX_WIDTH: i32 = 384;
 const MAX_HEIGHT: i32 = 64;
@@ -252,6 +254,15 @@ impl LabelStyle {
         use crate::style_expr::FieldFormat;
         crate::style_expr::parse_field(props,field?,FieldFormat::Number,None)
             .as_f64().filter(|v|v.is_finite()&&(min..=max).contains(v))
+    }
+    pub(crate) fn query_padding(&self)->f64{
+        if !self.extra_lines.is_empty()||self.background.is_some()||self.offset_px!=[0.,0.]
+            ||self.angle_deg!=0.||self.angle_field.is_some(){
+            EXTENDED_LABEL_PADDING
+        }else{LABEL_QUERY_PADDING}
+    }
+    pub(crate) fn source_padding(&self)->f64{
+        if self.query_padding()>LABEL_QUERY_PADDING{EXTENDED_COMPOUND_PADDING}else{LABEL_QUERY_PADDING}
     }
     pub(crate) fn displaced(&self,p:[f64;2])->[f64;2]{
         [p[0]+self.offset_px[0],p[1]+self.offset_px[1]]
@@ -589,13 +600,13 @@ pub fn world_pixel(z: u8, p: [f64; 2]) -> [f64; 2] {
 pub(crate) fn tile_origin(tile: Tile) -> [f64; 2] {
     [tile.x as f64 * SIZE as f64, tile.y as f64 * SIZE as f64]
 }
-pub(crate) fn tile_search_rect(tile: Tile) -> [f64; 4] {
+pub(crate) fn tile_search_rect(tile: Tile, padding:f64) -> [f64; 4] {
     let [x, y] = tile_origin(tile);
     [
-        x - LABEL_QUERY_PADDING,
-        y - LABEL_QUERY_PADDING,
-        x + tile.size() as f64 + LABEL_QUERY_PADDING,
-        y + tile.size() as f64 + LABEL_QUERY_PADDING,
+        x - padding,
+        y - padding,
+        x + tile.size() as f64 + padding,
+        y + tile.size() as f64 + padding,
     ]
 }
 pub(crate) fn point_in_rect(p: [f64; 2], r: [f64; 4]) -> bool {
@@ -1137,6 +1148,9 @@ mod tests {
           "offset_px":[5.,-7.],"angle_deg":15.,"size_field":"text.size","angle_field":"bearing"
         })).unwrap();
         style.validate().unwrap();
+        assert_eq!(style.query_padding(),1024.);
+        assert_eq!(style.source_padding(),2048.);
+        assert_eq!(LabelStyle::default().source_padding(),768.);
         let props=serde_json::json!({"name":"Город","height":"72.5","meta":"{\"open\":true}","text":{"size":"22"},"bearing":-25.})
             .as_object().unwrap().clone();
         assert_eq!(style.text_for_properties(&props).as_deref(),Some("Город\n72.5 m\ntrue"));

@@ -6,7 +6,7 @@ use crate::declutter::{self, PointCandidate, POINT_ICON_QUERY_PADDING, POINT_TEX
 pub use crate::generalization::Generalization;
 use crate::generalization::{metres_per_px, point_cell, simplify_line, simplify_polygon};
 pub use crate::labels::LabelStyle;
-use crate::labels::{self, Candidate, Placement, TextLayout, LABEL_QUERY_PADDING, MAX_CANDIDATES};
+use crate::labels::{self, Candidate, Placement, TextLayout, MAX_CANDIDATES};
 use crate::marker::MarkerLayout;
 pub use crate::marker::{PointAssetStyle, PointOutline};
 use crate::pattern::PatternStyle;
@@ -623,8 +623,8 @@ impl Style {
     }
     /// Source-query halo must match the renderer's label collision neighborhood.
     pub fn query_padding(&self) -> f64 {
-        let base = if self.label.is_some() {
-            LABEL_QUERY_PADDING.max(self.geometry_padding())
+        let base = if let Some(label)=&self.label {
+            label.source_padding().max(self.geometry_padding())
         } else {
             self.geometry_padding()
         };
@@ -635,9 +635,10 @@ impl Style {
         }
     }
     pub fn query_padding_for_zoom(&self, z: u8) -> f64 {
-        let text = self.label.as_ref().is_some_and(|s| s.active(z));
-        let base = if text {
-            LABEL_QUERY_PADDING.max(self.geometry_padding())
+        let label=self.label.as_ref().filter(|s|s.active(z));
+        let text = label.is_some();
+        let base = if let Some(label)=label {
+            label.source_padding().max(self.geometry_padding())
         } else {
             self.geometry_padding()
         };
@@ -1361,8 +1362,8 @@ impl Scene {
         let label = style.label.as_ref().filter(|s| {
             s.active(tile.z) && matches!(s.placement, Placement::Auto | Placement::Point)
         });
-        let pad = if label.is_some() {
-            POINT_TEXT_QUERY_PADDING
+        let pad = if let Some(label)=label {
+            label.source_padding().max(POINT_TEXT_QUERY_PADDING)
         } else if marker.is_some() || style.civil_symbols {
             512.
         } else {
@@ -1632,7 +1633,9 @@ impl Scene {
             bail!("point image layout required for shared selection");
         }
         let labels = self.label_candidates_with_marker(tile, style, marker, false)?;
-        let [a, b, c, d] = tile.padded_bounds(SHARED_QUERY_PADDING);
+        let shared_padding=style.label.as_ref().filter(|s|s.active(tile.z))
+            .map_or(SHARED_QUERY_PADDING,|s|s.source_padding().max(SHARED_QUERY_PADDING));
+        let [a, b, c, d] = tile.padded_bounds(shared_padding);
         let bounds = AABB::from_corners([a, b], [c, d]);
         let mut point_labels = BTreeMap::new();
         let mut result = Vec::new();
@@ -2372,9 +2375,10 @@ impl Scene {
         let Some(s) = style.label.as_ref().filter(|s| s.active(tile.z)) else {
             return Ok(Vec::new());
         };
-        let [a, b, c, d] = tile.padded_bounds(LABEL_QUERY_PADDING);
+        let padding=s.query_padding();
+        let [a, b, c, d] = tile.padded_bounds(padding);
         let bounds = AABB::from_corners([a, b], [c, d]);
-        let search = labels::tile_search_rect(tile);
+        let search = labels::tile_search_rect(tile,padding);
         let mut candidates = Vec::new();
         let point_visibility = if preselect_points {
             self.point_visibility_with_marker(tile, style, marker)?

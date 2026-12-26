@@ -33,7 +33,9 @@ Example label extension:
 
 All defaults are absent from old JSON; old single-line output remains on its
 existing exact glyph layout path. Collision and painting share the same world
-pixel bounding box, including rotation/background/displacement, and cache masks
+pixel bounding box, including rotation/background/displacement. Extended label
+appearance widens its spatial query halo to cover collision neighbors; legacy
+styles retain their existing query bounds. Label masks are cached
 by both text and resolved size. Both CPU/GPU geometry use this CPU label pass.
 This stage does not implement curved glyph-by-glyph text, arbitrary HTML,
 parallel alternative placements, text per-line font/style or rule-tree text
