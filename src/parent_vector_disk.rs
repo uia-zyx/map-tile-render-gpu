@@ -31,7 +31,7 @@ impl BlockState{pub(super) fn reason(self)->Option<&'static str>{match self{Self
 #[derive(Clone)]struct Entry{size:u64,access:Instant,modified:SystemTime,source_ms:Option<u64>}
 #[derive(Default)]struct Index{files:HashMap<String,Entry>,revisions:HashMap<String,u64>,bytes:u64}
 pub(super) struct ParentDisk{root:PathBuf,_lock:File,quota:u64,ttl:Duration,index:Mutex<Index>,io:Arc<tokio::sync::Semaphore>,failed:AtomicBool,hits:AtomicU64,writes:AtomicU64,errors:AtomicU64}
-impl ParentDisk{
+// Explicitly unlock at final owner drop. A concurrently forked subprocess may\n// briefly inherit the file description until exec; close alone can then leave\n// flock held even though all ParentDisk owners have finished.\nimpl Drop for ParentDisk { fn drop(&mut self) { let _ = self._lock.unlock(); } }\nimpl ParentDisk{
     #[cfg(test)]pub(super) fn test_open(root:PathBuf,quota:u64,ttl:Duration)->Arc<Self>{Arc::new(Self::open(root,quota,ttl).unwrap())}
     pub(super) fn configured(ttl:Duration)->Result<Option<Arc<Self>>>{
         let path=PathBuf::from(std::env::var("MAP_POSTGIS_PARENT_DISK_DIR").context("enabled parent cache requires MAP_POSTGIS_PARENT_DISK_DIR")?);
@@ -93,7 +93,7 @@ impl ParentDisk{
     fn block()->Vec<u8>{let mut b=now_ms().unwrap().to_le_bytes().to_vec();b.extend([1,0,0,0,0]);b}
     #[test]fn checksum_restart_quota_and_durable_refresh_fence(){
         let t=tempfile::tempdir().unwrap();let root=t.path().join("vectors");let ttl=Duration::from_secs(30);let prefix=source_prefix(Some("one"),&[1;32]);let tile=map_tile_render_gpu::tile::Tile::new(14,1,1).unwrap();let name=block_name(&prefix,&[2;32],&[3;32],0,tile);let data=block();
-        let d=ParentDisk::open(root.clone(),100,ttl).unwrap();assert!(d.put(&prefix,0,&name,&data));assert_eq!(&*d.get(&prefix,0,&name).unwrap(),&data);drop(d);
+        let d=ParentDisk::open(root.clone(),100,ttl).unwrap();assert!(ParentDisk::open(root.clone(),100,ttl).is_err(),"a live owner excludes a second opener");assert!(d.put(&prefix,0,&name,&data));assert_eq!(&*d.get(&prefix,0,&name).unwrap(),&data);drop(d);
         let d=ParentDisk::open(root.clone(),100,ttl).unwrap();assert_eq!(&*d.get(&prefix,0,&name).unwrap(),&data);
         assert_eq!(d.invalidate(&prefix).unwrap(),1);assert!(!d.put(&prefix,0,&name,&data));drop(d);
         let d=ParentDisk::open(root.clone(),100,ttl).unwrap();assert_eq!(d.revision(&prefix),Some(1));assert!(d.get(&prefix,0,&name).is_none());let a=block_name(&prefix,&[2;32],&[3;32],1,tile);assert!(d.put(&prefix,1,&a,&data));
