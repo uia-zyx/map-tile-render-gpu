@@ -213,6 +213,28 @@ for lx,ly in [(round((ax+O)/span)-1,round((O-ay)/span)-1),(round((ax+O)/span),ro
     xyz=png(request(prefix(key)+f'/composite/{z}/{lx}/{ly}.png?'+p),256)
     assert xyz.tobytes()==png(wms(key,b,256,['streams']),256).tobytes()
 print('Actual named river label differs from identical no-label render; adjacent native parity OK')
+# Opt-in proper per-glyph curved layout on the same recorded actual river.
+curve_key='ci-soviet-river-follow-curve';curve=js(prefix(curve_key),{'title':'CI real curved river text','preset':'soviet-civil'})['active']
+curve_label=next(n for n in curve['nodes'] if n['id']=='streams')['style']['label'];curve_label['line_layout']='follow_curve';curve_label['max_turn_deg']=45
+assert json.loads(request(prefix(curve_key),curve,'PUT'))['applied']
+raw=wms(curve_key,rb,size,['streams']);curved=save('real-river-follow-curve',raw,size,actual_name=actual_fields['actual_named_river']['name'],bbox_3857=rb,native_zoom=z)
+assert curved.getchannel('A').getbbox() and curved.tobytes()!=with_label.tobytes() and curved.tobytes()!=without.tobytes(),'actual shaped text must differ from tangent and no-label controls'
+assert wms(curve_key,rb,size,['streams'])==raw,'warm actual curved WMS changed bytes'
+# Expanded viewport uses the same native z and global phase, with no
+# fabricated marker or geometry. Both crop and direct WMS must agree.
+lx=round((ax+O)/span)-1;ly=round((O-ay)/span)-1;mx=lx//2*2;my=ly//2*2
+meta_args=dict(layers='streams',renderer='cpu',priorities='0',buffer=4,span=2)
+meta_url=prefix(curve_key)+f'/metatiles/{z}/{mx}/{my}.png?'+urllib.parse.urlencode(meta_args)
+meta_raw=request(meta_url);meta=png(meta_raw,512);assert request(meta_url)==meta_raw
+for dx in range(2):
+    for dy in range(2):
+        xx=mx+dx;yy=my+dy;b=[-O+xx*span,O-(yy+1)*span,-O+(xx+1)*span,O-yy*span]
+        q=urllib.parse.urlencode(dict(layers='streams',renderer='cpu',priorities='0',buffer=4))
+        xyz=png(request(prefix(curve_key)+f'/composite/{z}/{xx}/{yy}.png?'+q),256)
+        assert xyz.tobytes()==png(wms(curve_key,b,256,['streams']),256).tobytes()
+        assert xyz.tobytes()==meta.crop((dx*256,dy*256,(dx+1)*256,(dy+1)*256)).tobytes()
+print('Actual carved path text: tangent/control differ, cold/warm WMS bytes stable, 4 adjacent XYZ/metatile crops exact')
+
 # Show only actual wetland hatch, or explicitly prove absence on the fixture.
 if wetland['count']==0:
     raw=wms(key,bbox,256,['preset-wetland-water'])

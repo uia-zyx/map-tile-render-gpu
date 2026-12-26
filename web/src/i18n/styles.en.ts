@@ -1,5 +1,10 @@
 // English translations: style, scale and symbol controls.
 export default {
+  "Подпись на линии": "Line label placement",
+  "По касательной": "Tangent",
+  "По изгибу линии": "Follow curve",
+  "Максимальный изгиб, °": "Maximum turn, °",
+  "Изгиб доступен для одной строки без фона и ручного поворота.": "Curve mode requires one text line, no background and no custom rotation.",
   "цвет": "color",
   "альфа": "alpha",
   "Быстрые цвета:": "Quick colors:",

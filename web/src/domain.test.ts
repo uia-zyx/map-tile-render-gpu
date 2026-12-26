@@ -206,6 +206,13 @@ describe('cartographic client invariants',()=>{
   for(const change of valid){expect(validLabelFields({...label,...change})).toBe(true);expect(normalizeStyle({...style,label:{...label,...change}})?.label).toMatchObject(change)}
   for(const change of invalid){expect(validLabelFields({...label,...change})).toBe(false);expect(normalizeStyle({...style,label:{...label,...change}})?.label).toBeUndefined()}
  });
+ it('round-trips optional curved lines without changing legacy tangent labels',()=>{
+  const label={field:'name',placement:'line',size:14,color:[0,0,0,1],halo:[1,1,1,1],halo_width:1,suffix:'',repeat_distance:256,min_zoom:0,max_zoom:22};
+  expect(normalizeStyle({...style,label})?.label).not.toHaveProperty('line_layout');
+  const curve={...label,line_layout:'follow_curve',max_turn_deg:30};
+  expect(normalizeStyle({...style,label:curve})?.label).toMatchObject({line_layout:'follow_curve',max_turn_deg:30});
+  for(const bad of [{max_turn_deg:61},{placement:'auto'},{angle_deg:20},{extra_lines:[{field:'x'}]},{background:{color:[1,1,1,1],padding:1}}])expect(normalizeStyle({...style,label:{...curve,...bad}})?.label).toBeUndefined();
+ });
  it('validates actual compound/symbol/hatch options and preserves them for basic style proposals',()=>{
   const base=normalizeStyle({...style,casing:{color:[0,0,0,1],width:3},symbol:{shape:'diamond',anchor:'bottom'},hatch:{color:[.3,.3,.3,1],spacing:8,width:1,angle:45}})!;
   expect(base.symbol?.shape).toBe('diamond');expect(base.hatch?.spacing).toBe(8);expect(base.casing?.width).toBe(3);

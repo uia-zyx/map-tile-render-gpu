@@ -2497,6 +2497,8 @@ impl Scene {
         // Keep only a tile-local bounded layout cache. Layout doesn't depend
         // on which tile was requested; shared multiparts reuse text metrics.
         let mut layouts = BTreeMap::<(String,u32), Option<Arc<TextLayout>>>::new();
+        let mut curve_runs=BTreeMap::<(String,u32),Option<Arc<labels::CurveRun>>>::new();
+        let mut shaped_glyphs=0usize;
         let mut inspected = 0usize;
         for item in self.tree.locate_in_envelope_intersecting(&bounds) {
             inspected += 1;
@@ -2547,16 +2549,6 @@ impl Scene {
             };
             let size=s.size_for(&item.properties);
             let rotation=s.angle_for(&item.properties);
-            let layout_key=(text.clone(),size.to_bits());
-            if !layouts.contains_key(&layout_key) {
-                if layouts.len() >= MAX_CANDIDATES {
-                    bail!("label text budget exceeded");
-                }
-                layouts.insert(layout_key.clone(), TextLayout::new_sized(&text, s,size)?.map(Arc::new));
-            }
-            let Some(layout) = layouts[&layout_key].clone() else {
-                continue;
-            };
             let priority = if let Some(rules) = style
                 .declutter(tile.z)
                 .filter(|_| matches!(item.shape, Shape::Point(_)))
@@ -2570,7 +2562,43 @@ impl Scene {
                     .unwrap_or(0.)
             };
             let key = hash_bytes(label_rank_key(item.stable_key,s,&item.properties), text.as_bytes());
-            let mut add = |anchor: [f64; 2], angle: f64, part: u64| -> Result<()> {
+            if s.line_layout==labels::LineLabelLayout::FollowCurve {
+                let Shape::Line(points)=&item.shape else{continue;};
+                let layout_key=(text.clone(),size.to_bits());
+                if !curve_runs.contains_key(&layout_key){
+                    if curve_runs.len()>=MAX_CANDIDATES{bail!("curved label text budget exceeded");}
+                    let run=labels::CurveRun::shape(&text,s,size)?;
+                    shaped_glyphs=shaped_glyphs.saturating_add(run.as_ref().map_or(0,labels::CurveRun::glyph_count));
+                    anyhow::ensure!(shaped_glyphs<=100_000,"curved label shaped glyph budget exceeded");
+                    curve_runs.insert(layout_key.clone(),run.map(Arc::new));
+                }
+                let Some(run)=curve_runs[&layout_key].as_ref()else{continue;};
+                let tol=if style.rules(tile.z).is_some(){style.line_tolerance(tile.z)*metres_per_px(tile.z)}else{0.};
+                let simplified=simplify_line(points,tol);
+                let Some(path)=labels::CurvePath::new(&simplified,tile.z)else{continue;};
+                // Reuse the existing global complete-feature anchor phase and
+                // clipped search, but sample actual per-cluster path tangents.
+                line_label_anchors(&simplified,tile.z,search,run.width as f64,s.repeat_distance,&mut |_anchor,_angle,part,distance|{
+                    if let Some(curve)=path.place(run,distance,s){
+                        if candidates.len()>=MAX_CANDIDATES{bail!("curved label candidate budget exceeded");}
+                        let mut candidate=Candidate::new_curve(curve,text.clone(),priority,hash_bytes(key,&part.to_le_bytes()),run);
+                        candidate.owner=Some(item.order);candidates.push(candidate);
+                    }
+                    Ok(())
+                })?;
+                continue;
+            }
+            let layout_key=(text.clone(),size.to_bits());
+            if !layouts.contains_key(&layout_key) {
+                if layouts.len() >= MAX_CANDIDATES {
+                    bail!("label text budget exceeded");
+                }
+                layouts.insert(layout_key.clone(), TextLayout::new_sized(&text, s,size)?.map(Arc::new));
+            }
+            let Some(layout) = layouts[&layout_key].clone() else {
+                continue;
+            };
+            let mut add = |anchor: [f64; 2], angle: f64, part: u64, _distance:f64| -> Result<()> {
                 let anchor=s.displaced(anchor);
                 let angle=angle+rotation;
                 if labels::point_in_rect(anchor, search) {
@@ -2597,11 +2625,12 @@ impl Scene {
                         Self::point_label_anchor(style, tile.z, *p, layout.height, marker,resolved.as_ref()),
                         0.,
                         0,
+                        0.,
                     )?;
                 }
                 Shape::Polygon { .. } => {
                     if let Some(p) = item.polygon_anchor {
-                        add(labels::world_pixel(tile.z, p), 0., 0)?;
+                        add(labels::world_pixel(tile.z, p), 0., 0, 0.)?;
                     }
                 }
                 Shape::Line(points) => {
@@ -2722,7 +2751,7 @@ fn line_label_anchors<F>(
     add: &mut F,
 ) -> Result<()>
 where
-    F: FnMut([f64; 2], f64, u64) -> Result<()>,
+    F: FnMut([f64; 2], f64, u64, f64) -> Result<()>,
 {
     let length = |p: &[[f64; 2]]| {
         let a = labels::world_pixel(z, p[0]);
@@ -2781,7 +2810,7 @@ where
                     && t > text_width / 2.
                 {
                     let u = (t - distance) / d;
-                    add([a[0] + u * dx, a[1] + u * dy], angle, n)?;
+                    add([a[0] + u * dx, a[1] + u * dy], angle, n, t)?;
                 }
                 n += 1;
                 if !repeated {
@@ -3924,6 +3953,16 @@ mod label_seam_tests {
             merged.extend_from_slice(&b[i..end]);
         }
         (a, b, merged)
+    }
+    #[test]
+    fn curved_scene_keeps_global_line_phase_and_no_duplicate_candidates(){
+        let coords=vec![ll(BOUNDARY-145.,Y-32.),ll(BOUNDARY-65.,Y-26.),ll(BOUNDARY-25.,Y-12.),ll(BOUNDARY,Y),ll(BOUNDARY+28.,Y+16.),ll(BOUNDARY+65.,Y+26.),ll(BOUNDARY+145.,Y+31.)];
+        let scene=scene(vec![json!({"type":"Feature","geometry":{"type":"LineString","coordinates":coords},"properties":{"name":"Северная река","priority":10}})]);
+        let mut style=style();let l=style.label.as_mut().unwrap();l.placement=Placement::Line;l.line_layout=labels::LineLabelLayout::FollowCurve;l.max_turn_deg=Some(40.);l.repeat_distance=0.;l.size=18.;
+        let (left,right)=tiles();let c=scene.label_candidates(left,&style).unwrap();let r=scene.label_candidates(right,&style).unwrap();assert_eq!(c.len(),1);assert_eq!(r.len(),1);assert_eq!(c[0].key,r[0].key);
+        let (a,b,merged)=stitched(&scene,&style);assert!(a.chunks_exact(4).any(|p|p[3]>0)&&b.chunks_exact(4).any(|p|p[3]>0));
+        let mut wide=vec![0;SIZE as usize*SIZE as usize*8];labels::paint_candidates(c,style.label.as_ref().unwrap(),labels::tile_origin(left),2*SIZE as usize,SIZE as usize,&mut wide).unwrap();assert_eq!(merged,wide);
+        let mut tangent=style.clone();let l=tangent.label.as_mut().unwrap();l.line_layout=labels::LineLabelLayout::Tangent;l.max_turn_deg=None;assert_ne!(stitched(&scene,&tangent).2,merged);
     }
     #[test]
     fn cyrillic_label_crosses_seam_byte_exact_against_global_render() {

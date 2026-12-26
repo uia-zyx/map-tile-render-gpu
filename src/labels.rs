@@ -23,6 +23,10 @@ const MAX_MULTILINE_HEIGHT: i32 = 192;
 pub(crate) const MAX_CANDIDATES: usize = 8192;
 const MAX_COLLISION_CHECKS: usize = 2_000_000;
 const MAX_FONT_BYTES: u64 = 4 * 1024 * 1024;
+#[path="labels_curve.rs"]
+mod curved;
+pub(crate) use curved::{CurvePath,CurveRun};
+use curved::{CurvePlacement,CurveMaskCache};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +37,10 @@ pub enum Placement {
     Line,
     Polygon,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum LineLabelLayout {#[default] Tangent, FollowCurve}
+
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +179,10 @@ pub struct LabelStyle {
     pub halo: [f32; 4],
     pub halo_width: f32,
     pub placement: Placement,
+    #[serde(skip_serializing_if="default_value")]
+    pub line_layout: LineLabelLayout,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub max_turn_deg: Option<f64>,
     pub suffix: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority_field: Option<String>,
@@ -199,6 +211,8 @@ impl Default for LabelStyle {
             halo: [1., 1., 1., 0.95],
             halo_width: 1.5,
             placement: Placement::Auto,
+            line_layout: LineLabelLayout::Tangent,
+            max_turn_deg: None,
             suffix: String::new(),
             priority_field: None,
             repeat_distance: 256.,
@@ -230,6 +244,11 @@ impl LabelStyle {
         {
             bail!("invalid label style (field, size 8..32, halo 0..3, repeat 0 or 96..1024, valid colors/zoom)");
         }
+        anyhow::ensure!(self.max_turn_deg.is_none_or(|v|v.is_finite()&&(5. ..=60.).contains(&v)),"line label maximum turn must be 5..60 degrees");
+        if self.line_layout==LineLabelLayout::FollowCurve {
+            anyhow::ensure!(self.placement==Placement::Line&&self.extra_lines.is_empty()&&self.background.is_none()&&self.angle_deg==0.&&self.angle_field.is_none(),
+                "curved labels require line placement, a single line, no background and no custom rotation");
+        }else{anyhow::ensure!(self.max_turn_deg.is_none(),"maximum turn is only for curved line labels");}
         anyhow::ensure!(self.extra_lines.len()<=2, "at most two additional label lines");
         for line in &self.extra_lines {
             anyhow::ensure!(field(&line.field) && line.suffix.chars().count()<=16
@@ -283,7 +302,7 @@ impl LabelStyle {
             .as_f64().filter(|v|v.is_finite()&&(min..=max).contains(v))
     }
     pub(crate) fn query_padding(&self)->f64{
-        if !self.extra_lines.is_empty()||self.background.is_some()||self.offset_px!=[0.,0.]
+        if self.line_layout==LineLabelLayout::FollowCurve||!self.extra_lines.is_empty()||self.background.is_some()||self.offset_px!=[0.,0.]
             ||self.angle_deg!=0.||self.angle_field.is_some(){
             EXTENDED_LABEL_PADDING
         }else{LABEL_QUERY_PADDING}
@@ -538,11 +557,18 @@ fn font_data(face: FontFace) -> Result<Vec<u8>> {
     }
     Ok(data)
 }
+// Shape and rasterize from the same frozen allowlisted bytes, so glyph IDs
+// remain valid even if an operator later replaces a font on disk.
+static FONT_BYTES:OnceLock<[OnceLock<std::result::Result<Vec<u8>,String>>;FONT_COUNT]>=OnceLock::new();
+fn frozen_font_data(face:FontFace)->Result<&'static [u8]>{
+    FONT_BYTES.get_or_init(||std::array::from_fn(|_|OnceLock::new()))[font_index(face)]
+        .get_or_init(||font_data(face).map_err(|e|e.to_string())).as_ref().map(Vec::as_slice).map_err(|e|anyhow::anyhow!("{e}"))
+}
 fn font(face: FontFace) -> Result<&'static Font> {
     font_slot(face)
         .get_or_init(|| {
             let read = || -> Result<Font> {
-                let loaded = Font::from_bytes(font_data(face)?, FontSettings::default())
+                let loaded = Font::from_bytes(frozen_font_data(face)?.to_vec(), FontSettings::default())
                     .map_err(anyhow::Error::msg)?;
                 if basic_label_chars().any(|ch| loaded.lookup_glyph_index(ch) == 0) {
                     bail!("font lacks required basic Latin or Cyrillic glyphs");
@@ -963,6 +989,7 @@ pub(crate) struct Candidate {
     pub owner: Option<usize>,
     pub layout: std::sync::Arc<TextLayout>,
     pub bounds: AABB<[f64; 2]>,
+    curve: Option<CurvePlacement>,
 }
 impl Candidate {
     pub(crate) fn new(
@@ -1001,7 +1028,12 @@ impl Candidate {
                 [anchor[0] - width, anchor[1] - height],
                 [anchor[0] + width, anchor[1] + height],
             ),
+            curve:None,
         }
+    }
+    pub(crate) fn new_curve(curve:CurvePlacement,text:String,priority:f64,key:u64,run:&CurveRun)->Self{
+        let layout=std::sync::Arc::new(TextLayout{glyphs:Vec::new(),width:run.width,height:run.height,size:run.size});
+        Self{anchor:curve.anchor,angle:curve.angle,text,priority,key,owner:None,layout,bounds:curve.bounds,curve:Some(curve)}
     }
     fn order(&self, other: &Self) -> std::cmp::Ordering {
         // Higher configured priority wins. A complete stable tie-break (not
@@ -1076,6 +1108,7 @@ pub(crate) fn paint_candidates_with_buffer(
     let mut masks = BTreeMap::<(String,u32), (Vec<u8>, Vec<u8>)>::new();
     // Same exact style for all visible labels in this pass; reuse its kernel.
     let halo_kernel = HaloKernel::for_style(s);
+    let mut curve_cache=CurveMaskCache::default();
     use rstar::Envelope;
     for entry in tree.locate_in_envelope_intersecting(&view) {
         let c = &candidates[entry.index];
@@ -1099,6 +1132,10 @@ pub(crate) fn paint_candidates_with_buffer(
         }
         if blocked {
             continue;
+        }
+        if let Some(curve)=&c.curve {
+            curve.paint(c.layout.size,s,origin,width,height,rgba,&mut curve_cache,halo_kernel.as_ref())?;
+            rendered+=1;continue;
         }
         let mask_key=(c.text.clone(),c.layout.size.to_bits());
         if !masks.contains_key(&mask_key) {
