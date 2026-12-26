@@ -89,14 +89,18 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
  const refreshHealth=useCallback(async()=>{healthRequest.current?.abort();const ctrl=new AbortController();healthRequest.current=ctrl;try{const info=await getJson<Health>(prefix+'/healthz',ctrl.signal);if(!info||typeof info.status!=='string')throw Error("Неизвестный ответ");setHealth(info);setHealthError(info.status==='ok'?'':'Сервер не готов');if(info.gpu_available===false)setRenderer(r=>r==='gpu'?'auto':r);if(!initialHome.current&&isHome(info.view)){initialHome.current=true;setHome(info.view);setZoom(info.view.zoom);}}catch(e){if(!ctrl.signal.aborted)setHealthError("Сервер недоступен");}},[prefix]);
  const refreshLayers=useCallback(async()=>{layerRequest.current?.abort();const ctrl=new AbortController();layerRequest.current=ctrl;setLoading(true);setLoadError('');try{
    const data=await getJson<unknown>(prefix+'/layers',ctrl.signal);if(!Array.isArray(data))throw Error("Некорректный список");
-   setLayers(previous=>normalizeLayers(data,previous));setRefreshEpoch(x=>x+1);
+   if(ctrl.signal.aborted||layerRequest.current!==ctrl)return;
+   // Reconcile selection against this accepted server response, not a
+   // previously rendered layer array. A structure save may already select
+   // a new layer while an old render/effect is still pending.
+   const authoritativeIds=[...new Set(data.flatMap(o=>o&&typeof o.id==='string'&&o.id&&typeof o.title==='string'?[o.id as string]:[]))];
+   setLayers(previous=>normalizeLayers(data,previous));
+   setSelected(current=>current&&authoritativeIds.includes(current)?current:authoritativeIds.at(-1)??null);
+   setRefreshEpoch(x=>x+1);
    if(scope){const active=await getJson<ActiveProject>(prefix,ctrl.signal);if(!ctrl.signal.aborted&&active.applied){setProject(active.active);setRevision(active.revision??null);}setCatalog(null);}
    else optionalJson<Catalog>('/api/catalog',ctrl.signal).then(result=>{if(!ctrl.signal.aborted)setCatalog(result&&Array.isArray(result.sources)&&Array.isArray(result.trees)?result:null);}).catch(()=>{if(!ctrl.signal.aborted)setCatalog(null);});
  }catch(e){if(!ctrl.signal.aborted)setLoadError("Не удалось обновить каталог. Последние известные слои сохранены.");}finally{if(!ctrl.signal.aborted)setLoading(false);}},[prefix,scope]);
  useEffect(()=>{void refreshHealth();void refreshLayers();const timer=setInterval(refreshHealth,20000);return()=>{clearInterval(timer);layerRequest.current?.abort();healthRequest.current?.abort();};},[refreshHealth,refreshLayers]);
- // A late catalogue response must not overwrite an already selected valid
- // layer. Resolve against the latest state rather than a captured selection.
- useEffect(()=>{if(!loading)setSelected(current=>current&&layers.some(l=>l.id===current)?current:layers.at(-1)?.id??null);},[layers,loading]);
  const editorLayers=declaredDrawingLayers(project,layers);
  const current=editorLayers.find(l=>l.id===selected),diag=layers.find(l=>l.id===diagnosticLayer);
  const effectiveProject=project?{...project,...(draftTree?{nodes:draftTree}:{}),...(draftResources??{})}:null;
