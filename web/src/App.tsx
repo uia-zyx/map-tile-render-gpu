@@ -1,8 +1,8 @@
 import {useTranslation,translateIssue} from "./i18n";
 import {lazy,Suspense,useCallback,useEffect,useRef,useState,type CSSProperties} from 'react';
 import {Activity,BookOpen,Database,Layers3,Map,PanelRightOpen,Sun,Moon,Download,Palette,RefreshCw,X,Box,Mountain,Save,Settings2,Filter,ScanSearch,History} from 'lucide-react';
-import type {Bounds,Catalog,Health,HomeView,Layer,Renderer,Style,Template,ProjectDraft,ActiveProject} from './types';
-import {getJson,optionalJson,putJson} from './api';
+import type {Bounds,Catalog,Health,HomeView,Layer,Renderer,Style,Template,ProjectDraft,ActiveProject,DrawingGeometry,DrawingSource} from './types';
+import {getJson,optionalJson,putJson,postJson} from './api';
 import {ProjectHistory} from "./components/ProjectHistory";
 import {DiskCachePanel} from "./components/DiskCachePanel";
 import {ProjectPicker} from './components/ProjectPicker';
@@ -13,6 +13,7 @@ import {moveNodeRelative,flatNodes,duplicateNode,removeNode,type NodeDrop} from 
 import type {ProjectNode} from './types';
 import {kindLabel,normalizeLayers,readTemplates,saveTemplates,topoStyle,mergeBasicStyle} from './domain';
 import {MapCanvas,type MapApi} from './components/MapCanvas';
+import {DrawingToolbar} from './components/DrawingToolbar';
 import {ObjectInspector,useObjectInspector} from './components/ObjectInspector';
 import {RenderDiagnostics} from './components/RenderDiagnostics';
 import {noteDiagnostic,summarizeDiagnostics,type DiagnosticMap,type DiagnosticReport} from './renderDiagnosticsDomain';
@@ -53,6 +54,7 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
  const prefix=scope?'/api/projects/'+encodeURIComponent(scope):'';
  const [project,setProject]=useState<ProjectDraft|null>(null),[saving,setSaving]=useState(false),[projectNotice,setProjectNotice]=useState(''),[structure,setStructure]=useState<StructureIntent|null>(null),[assistantOpen,setAssistantOpen]=useState(false),[workspace,setWorkspace]=useState<Workspace>(readWorkspace),[mapDirty,setMapDirty]=useState(false),[dataDirty,setDataDirty]=useState(false),[styleDirty,setStyleDirty]=useState(false),[dataRevision,setDataRevision]=useState(0),[draftTree,setDraftTree]=useState<ProjectNode[]|null>(null),[diagnosticLayer,setDiagnosticLayer]=useState('');
  const [revision,setRevision]=useState<string|null>(null),[historyOpen,setHistoryOpen]=useState(false);
+ const [drawing,setDrawing]=useState(false),[pendingDraw,setPendingDraw]=useState<{geometry:unknown;name:string;note:string}|null>(null),[drawName,setDrawName]=useState(''),[drawNote,setDrawNote]=useState('');
  const assistantDialog=useRef<HTMLDialogElement>(null),toolDialog=useRef<HTMLDialogElement>(null),guideButton=useRef<HTMLButtonElement>(null),leftDock=useRef<HTMLDivElement>(null),rightDock=useRef<HTMLDivElement>(null);
  const [styleLibraryOpen,setStyleLibraryOpen]=useState(false),[sharedEdit,setSharedEdit]=useState<string|null>(null),[draftResources,setDraftResources]=useState<Pick<ProjectDraft,'style_library'|'palettes'>|null>(null);
  const [guide,setGuide]=useState<GuideGoal|null>(()=>readGuideGoal(location.search));
@@ -110,6 +112,30 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
 
  const inspection=useObjectInspector(prefix,layers,zoom,mapMode==='single',mapDirty||dataDirty||styleDirty||saving||workspace!=="map",refreshEpoch);
  const unsaved=!!project&&mapDirty||dataDirty||styleDirty;
+ const drawingLeaf=project&&selected?projectLeaf(project.nodes,selected):undefined;
+ const drawingSource=project?.sources.find((s):s is DrawingSource=>s.kind==='drawing'&&s.id===drawingLeaf?.source_id);
+ const canDraw=!!project&&!!revision&&!unsaved&&!saving;
+ useEffect(()=>{if(!canDraw)setDrawing(false);},[canDraw]);
+ useEffect(()=>{setDrawing(false);setPendingDraw(null);setDrawName('');setDrawNote('');},[selected,workspace]);
+ async function createDrawing(title:string,geometry:DrawingGeometry){
+  if(!canDraw||!revision)return;setSaving(true);setProjectNotice('');
+  try{
+   const id='draw-'+Array.from(crypto.getRandomValues(new Uint8Array(8)),v=>v.toString(16).padStart(2,'0')).join('');
+   const result=await postJson<ActiveProject>(prefix+'/drawings',{id,title,geometry,expected_revision:revision});
+   if(!result.applied||result.id!==scope)throw Error('Project activation not confirmed');
+   setProject(result.active);setRevision(result.revision??null);setSelected(id);setRefreshEpoch(x=>x+1);setDataRevision(x=>x+1);setLoading(true);void refreshLayers();docks.ensure('right');setProjectNotice('Рисуемый слой создан в GeoPackage.');
+  }catch(e){setProjectNotice(e instanceof Error?e.message:String(e));}finally{setSaving(false);}
+ }
+ async function appendDrawing(value:{geometry:unknown;name:string;note:string}){
+  if(!canDraw||!revision||!drawingSource)return;
+  setDrawing(false);setPendingDraw(value);setSaving(true);setProjectNotice('');
+  try{
+   const result=await postJson<ActiveProject>(prefix+'/drawings/'+drawingSource.id+'/features',{expected_revision:revision,expected_data_revision:drawingSource.revision,feature:value.geometry,name:value.name,note:value.note});
+   if(!result.applied||result.id!==scope)throw Error('Drawing activation not confirmed');
+   setProject(result.active);setRevision(result.revision??null);setPendingDraw(null);setRefreshEpoch(x=>x+1);setDataRevision(x=>x+1);void refreshLayers();setProjectNotice('Объект сохранён в GeoPackage.');
+  }catch(e){setProjectNotice(e instanceof Error?e.message:String(e));}finally{setSaving(false);}
+ }
+
  useEffect(()=>{if(!unsaved)return;const warn=(e:BeforeUnloadEvent)=>{e.preventDefault();e.returnValue='';};window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);},[unsaved]);
  function go(next:Workspace){if(next===workspace)return true;if(saving)return false;if(workspace==='data'&&dataDirty&&!window.confirm(t("Покинуть данные без сохранения изменений привязок?")))return false;if(workspace==='map'&&styleDirty&&!window.confirm(t("Выйти из редактора без применения текущего стиля?")))return false;const view=mapRef.current?.currentView()??home;if(isHome(view))setHome(view);const url=new URL(location.href);if(next==='map')url.searchParams.delete('workspace');else url.searchParams.set('workspace',next);history.pushState(null,'',url);setWorkspace(next);setDrawer(null);setSharedEdit(null);setDataDirty(false);setStyleDirty(false);return true;}
  function selectProject(id:string){if(saving)return;if(unsaved&&!window.confirm(t("Переключить проект без сохранения изменений?")))return;onScope(id);}
@@ -230,7 +256,7 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
    {drawer&&<button className="drawer-backdrop" aria-label={t("Закрыть панель")} onClick={()=>setDrawer(null)}/>}
    {workspace==='map'&&<div id="studio-dock-left" ref={leftDock} tabIndex={-1} role={docks.mobile&&drawer==='layers'?'dialog':undefined} aria-modal={docks.mobile&&drawer==='layers'?true:undefined} aria-labelledby={docks.mobile&&drawer==='layers'?'studio-left-heading':undefined} className={'left-dock'+(drawer==='layers'?' drawer-open':'')}><div className="drawer-heading"><strong id="studio-left-heading">{t("Слои карты")}</strong><button className="icon-btn" onClick={()=>setDrawer(null)} aria-label={t("Закрыть слои")}><X size={18}/></button></div><LayerTree prefix={prefix} diagnosticIssues={recoverSources?renderDiagnosticSummary.layers:undefined} vectorBadges={vectorBadges} projectNodes={effectiveProject?projectTree(mergeProjectLayers(effectiveProject,layers).nodes):undefined} editable={!!project&&!saving} onData={()=>go('data')} onAddGroup={parent=>addNode('group',parent)} onAddLayer={parent=>addNode('layer',parent)} onEditNode={id=>editNode(id)} onNodeAction={nodeAction} onDropNode={dropNode} dragEnabled={!!project&&!saving&&!styleDirty} canOrder={scope?(id,delta)=>!!effectiveProject&&moveProjectLayer(effectiveProject,layers,id,delta)!==layers:undefined} layers={layers} selected={selected} onSelect={selectLayer} onPatch={patch} onOrder={order} onRefresh={()=>{if((mapDirty||styleDirty)&&!window.confirm(t("Обновить слои без сохранения изменений?")))return;setMapDirty(false);setStyleDirty(false);setGeometryInfo(null);setDraftTree(null);setLayers([]);void refreshLayers();void refreshHealth();}} onToggleMany={all} loading={loading} error={loadError} zoom={zoom}/></div>}
    {workspace==='map'&&docks.layout.leftOpen&&<DockSeparator side="left" width={docks.effective.left} onResize={n=>docks.resize('left',n)}/>}
-   <main className={'map-main'+(workspace==='map'&&inspection.open?' has-object-panel':'')}><div className="map-viewport"><MapCanvas metaSpan={metaSpan} recoverSources={recoverSources} diagnosticFreshEpoch={diagnosticFreshEpoch} onTileDiagnostic={noteTileDiagnostic} inspect={inspection.open&&!inspection.blocked} onInspect={inspection.hit} inspectedFeature={inspection.selected} inspectFit={inspection.mode==='table'} vector={mapMode==='vector'} vectorEnabled={vectorEnabled} single={sharedEnabled} singleReason={metaProblem||selection.reason} contours={sharedEnabled?null:contours} terrainPreview={sharedEnabled?null:terrainPreview} terrainOpacity={terrainOpacity} shared={metaProblem?null:shared} prefix={prefix} ref={mapRef} attribution={health?.attribution} layers={layers} renderer={renderer} paper={paper} home={home} bounds={bounds} selecting={selecting} onSelect={b=>{setBounds(b);openExport();}} onSelecting={setSelecting} onZoom={z=>{setZoom(z);setDiagnosticFreshEpoch(null);}} refreshEpoch={refreshEpoch} loading={loading} error={loadError}/>
+   <main className={'map-main'+(workspace==='map'&&inspection.open?' has-object-panel':'')}><div className="map-viewport"><MapCanvas drawing={drawing&&drawingSource?drawingSource.geometry:undefined} onDraw={geometry=>{void appendDrawing({geometry,name:drawName,note:drawNote});}} onDrawCancel={()=>setDrawing(false)} metaSpan={metaSpan} recoverSources={recoverSources} diagnosticFreshEpoch={diagnosticFreshEpoch} onTileDiagnostic={noteTileDiagnostic} inspect={inspection.open&&!inspection.blocked} onInspect={inspection.hit} inspectedFeature={inspection.selected} inspectFit={inspection.mode==='table'} vector={mapMode==='vector'} vectorEnabled={vectorEnabled} single={sharedEnabled} singleReason={metaProblem||selection.reason} contours={sharedEnabled?null:contours} terrainPreview={sharedEnabled?null:terrainPreview} terrainOpacity={terrainOpacity} shared={metaProblem?null:shared} prefix={prefix} ref={mapRef} attribution={health?.attribution} layers={layers} renderer={renderer} paper={paper} home={home} bounds={bounds} selecting={selecting} onSelect={b=>{setBounds(b);openExport();}} onSelecting={setSelecting} onZoom={z=>{setZoom(z);setDiagnosticFreshEpoch(null);}} refreshEpoch={refreshEpoch} loading={loading} error={loadError}/> {workspace==='map'&&project&&<DrawingToolbar enabled={canDraw} busy={saving} selected={!!selected} source={drawingSource} drawing={drawing} pending={!!pendingDraw} onCreate={(title,type)=>void createDrawing(title,type)} onDraw={()=>{setSelecting(false);setDrawing(true);}} onCancel={()=>setDrawing(false)} onRetry={()=>{if(pendingDraw)void appendDrawing(pendingDraw);}} name={drawName} note={drawNote} onName={setDrawName} onNote={setDrawNote}/>}
     {recoverSources&&<RenderDiagnostics summary={renderDiagnosticSummary} layers={layers} onRetry={retryRenderDiagnostics} onSelect={selectLayer}/>}
     <div className="map-mobile-bottom">{workspace==="map"?<><button className="secondary" onClick={()=>setDrawer('layers')}><Layers3 size={17}/> {t("Слои")}</button><button className="primary" onClick={()=>setDrawer('inspector')}><Palette size={17}/> {t("Стиль")}</button><button className="secondary" aria-label={t("Объекты карты")} aria-pressed={inspection.open} onClick={inspection.toggle}><ScanSearch size={17}/></button><button className="secondary" aria-label={t("Рельеф карты")} onClick={()=>setMapTool("terrain")}><Mountain size={17}/></button><button className="secondary" aria-label={t("Условные знаки")} onClick={()=>setMapTool("legend")}><Layers3 size={17}/></button></>:<button className="primary" onClick={()=>setDrawer('inspector')}><Download size={17}/> {t("Экспорт")}</button>}</div>
    </div>{workspace==="map"&&inspection.open&&<ObjectInspector model={inspection}/>}</main>

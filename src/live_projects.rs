@@ -5,7 +5,7 @@ use super::*;
 use axum::extract::Form;
 use map_tile_render_gpu::{
     catalog::FilterExpr,
-    project::{ProjectDraft, ProjectNode, ProjectSource, ProjectStore, ProjectView,RevisionConflict,expected_header,valid_revision,project_history_enabled},
+    project::{ProjectDraft, ProjectNode, ProjectSource, ProjectStore, ProjectView,DrawingGeometry,valid_drawing_id,RevisionConflict,expected_header,valid_revision,project_history_enabled},
 };
 use serde_json::{json, Value};
 use std::io::Read;
@@ -111,6 +111,7 @@ enum Source {
     Configured(usize),
     Catalog(String, String),
     Local(Arc<Scene>),
+    Drawing(Arc<Scene>,DrawingGeometry),
     Raster(PathBuf, Kind),
 }
 fn local_scene(store: &ProjectStore, k: &str, path: &str, budget: &mut u64) -> Result<Arc<Scene>> {
@@ -165,6 +166,15 @@ fn build(
             } => {
                 base.catalog.project_binding(source_id, table_id, None)?;
                 (id, Source::Catalog(source_id.clone(), table_id.clone()))
+            }
+            ProjectSource::Drawing { id, geometry, revision } => {
+                let package=store.drawing_path(k,false)?;
+                let value=drawings::invoke(&package,&json!({"op":"read","id":id,"geometry":geometry,"revision":revision}))?;
+                let data=serde_json::to_vec(&value)?;
+                anyhow::ensure!(data.len() as u64<=budget,"drawing snapshot exceeds project budget");
+                budget-=data.len() as u64;
+                let parsed=String::from_utf8(data)?.parse::<geojson::GeoJson>()?;
+                (id,Source::Drawing(Arc::new(Scene::new(parsed)?),*geometry))
             }
             ProjectSource::Asset { id, path } => {
                 let ext = path.to_ascii_lowercase();
@@ -327,7 +337,7 @@ fn build(
                                 None,
                             )
                         }
-                        Source::Local(scene) => {
+                        Source::Local(scene) | Source::Drawing(scene,_) => {
                             anyhow::ensure!(
                                 inherited.is_empty(),
                                 "local GeoJSON filters are not yet supported"
@@ -344,7 +354,7 @@ fn build(
                         }
                     };
                     anyhow::ensure!(style.symbol_passes.is_none() ||
-                        (!matches!(kind,Kind::Raster|Kind::Hillshade)&&scene.as_ref().is_none_or(|v|v.metadata().point_parts==0)),
+                        (!matches!(input,Source::Drawing(_,DrawingGeometry::Point)) && !matches!(kind,Kind::Raster|Kind::Hillshade)&&scene.as_ref().is_none_or(|v|v.metadata().point_parts==0)),
                         "symbol passes require line/polygon geometry without point parts");
                     anyhow::ensure!(
                         style_ref.is_none() || !matches!(kind, Kind::Raster | Kind::Hillshade),
@@ -573,6 +583,81 @@ impl Projects {
         cache.put(key.to_owned(), app);
         Ok(value)
     }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateDrawing {
+    id:String, title:String, geometry:DrawingGeometry, expected_revision:String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppendDrawing {
+    expected_revision:String, expected_data_revision:u32, feature:Value,
+    #[serde(default)] name:String, #[serde(default)] note:String,
+}
+enum DrawingChange { Create(CreateDrawing), Append(String,AppendDrawing) }
+fn drawing_error(error:anyhow::Error)->ApiError {
+    match error.downcast_ref::<drawings::DrawingError>().map(|e|e.0) {
+        Some(2)=>bad("invalid drawing geometry, title, attributes or drawing size limit"),
+        Some(3)=>ApiError(StatusCode::CONFLICT,"drawing revision conflict; reload project or retry the prepared edit".into()),
+        Some(4)=>ApiError(StatusCode::NOT_FOUND,"unknown managed drawing".into()),
+        _=>{tracing::warn!("managed drawing storage unavailable");ApiError(StatusCode::SERVICE_UNAVAILABLE,"managed GeoPackage unavailable; check local storage and GDAL".into())}
+    }
+}
+async fn change_drawing(s:Service,k:String,change:DrawingChange)->ApiResult<Json<Value>>{
+    slug(&k)?;
+    if !s.store.enabled() || request_guard::public_viewer_enabled(){return Err(unavailable());}
+    let mut cache=s.snapshots.lock().await;
+    let base=s.base.clone();
+    let store=s.store.clone();
+    let budget=s.cache_budget.clone();
+    let key=k.clone();
+    let (app,value)=tokio::task::spawn_blocking(move||->ApiResult<(Shared,Value)>{
+        let (mut draft,head)=store.read_active_revision(&key).map_err(fail)?.ok_or_else(unknown)?;
+        let expected=match &change{DrawingChange::Create(r)=>&r.expected_revision,DrawingChange::Append(_,r)=>&r.expected_revision};
+        if !valid_revision(expected){return Err(bad("valid project revision required"));}
+        if head.as_deref()!=Some(expected.as_str()){return Err(revision_conflict());}
+        let (request,id,create)=match change{
+            DrawingChange::Create(r)=>{
+                if !valid_drawing_id(&r.id){return Err(bad("invalid drawing identifier"));}
+                let id=r.id.clone();
+                draft.sources.push(ProjectSource::Drawing{id:id.clone(),geometry:r.geometry,revision:0});
+                draft.nodes.push(ProjectNode::Layer{id:id.clone(),title:r.title.clone(),source_id:id.clone(),
+                    style:Style::default(),style_ref:None,hillshade:None,filter:None,visible:true,opacity:1.,
+                    blend_mode:Default::default(),min_zoom:0,max_zoom:map_tile_render_gpu::tile::MAX_ZOOM,
+                    min_scale_denominator:None,max_scale_denominator:None});
+                (json!({"op":"create","id":id,"geometry":r.geometry,"title":r.title}),id,true)
+            }
+            DrawingChange::Append(id,r)=>{
+                if !valid_drawing_id(&id){return Err(bad("invalid drawing identifier"));}
+                let source=draft.sources.iter_mut().find(|source|matches!(source,ProjectSource::Drawing{id:source_id,..} if source_id==&id)).ok_or_else(||ApiError(StatusCode::NOT_FOUND,"unknown managed drawing".into()))?;
+                let ProjectSource::Drawing{geometry,revision,..}=source else{unreachable!()};
+                if *revision!=r.expected_data_revision || *revision>=500{return Err(ApiError(StatusCode::CONFLICT,"drawing revision is stale or full".into()));}
+                let request=json!({"op":"append","id":id,"geometry":geometry,"revision":*revision,"feature":r.feature,"name":r.name,"note":r.note});
+                *revision+=1;
+                (request,id,false)
+            }
+        };
+        // Validate complete project settings before touching the local package.
+        draft.materialize_linked_styles().map_err(bad)?;
+        draft.validate().map_err(bad)?;
+        let package=store.drawing_path(&key,create).map_err(drawing_error)?;
+        drawings::invoke(&package,&request).map_err(drawing_error)?;
+        // The native renderer sees only this immutable feature revision. Old
+        // in-flight App snapshots cannot publish into the new revision namespace.
+        let mut app=build(&base,&store,&key,&draft,budget).map_err(|_|bad("drawing cannot be rendered with the current project settings"))?;
+        let revision=store.write_active_versioned(&key,&draft,head.as_deref(),None).map_err(history_error)?;
+        bind_disk_tiles(&mut app,&draft,revision.as_deref());
+        Ok((app,json!({"id":key,"active":draft,"applied":true,"revision":revision,"drawing_id":id})))
+    }).await.map_err(|e|fail(e.into()))??;
+    cache.put(k,app);
+    Ok(Json(value))
+}
+async fn create_drawing(State(s):State<Service>,AxPath(k):AxPath<String>,Json(r):Json<CreateDrawing>)->ApiResult<Json<Value>>{
+    change_drawing(s,k,DrawingChange::Create(r)).await
+}
+async fn append_drawing(State(s):State<Service>,AxPath((k,id)):AxPath<(String,String)>,Json(r):Json<AppendDrawing>)->ApiResult<Json<Value>>{
+    change_drawing(s,k,DrawingChange::Append(id,r)).await
 }
 async fn list(State(s): State<Service>) -> ApiResult<Json<Value>> {
     if !s.store.enabled() {
@@ -1019,6 +1104,8 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
                 .put(activate)
                 .layer(DefaultBodyLimit::max(256 * 1024)),
         )
+        .route("/api/projects/{slug}/drawings",post(create_drawing).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/projects/{slug}/drawings/{id}/features",post(append_drawing).layer(DefaultBodyLimit::max(128*1024)))
         .route("/api/projects/{slug}/history",get(revision_list))
         .route("/api/projects/{slug}/history/{revision}/diff",get(revision_diff))
         .route("/api/projects/{slug}/history/{revision}/rollback",post(revision_rollback).layer(DefaultBodyLimit::max(1024)))

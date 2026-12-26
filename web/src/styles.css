@@ -442,3 +442,13 @@
 .source-tree .structure-row>button{min-height:36px}
 .source-tree .structure-row>button:not(.structure-node){min-width:36px}
 @media(max-width:850px){.compact-inspector-section>summary,.tree-context-menu button{min-height:44px}.workspace-map .layer-name,.workspace-map .tree-action{min-height:40px;height:40px}.workspace-map .tree-action{width:40px}.data-workspace .workspace-heading h1{font-size:20px}.compact-upload-help>summary{min-height:44px}}
+
+/* Contextual drawing group, directly on the map. */
+.drawing-toolbar{position:absolute;z-index:11;left:8px;top:48px;display:grid;gap:6px;max-width:calc(100% - 65px);font-size:12px}
+.drawing-tools,.drawing-flyout{display:flex;flex-wrap:wrap;gap:6px;align-items:center;background:var(--panel,#fff);border:1px solid var(--border,#d4dde8);border-radius:8px;padding:5px;box-shadow:0 2px 8px #0001}
+.drawing-tools button{display:inline-flex;align-items:center;gap:4px;min-height:32px;padding:4px 8px}
+.drawing-mode{display:flex;align-items:center;gap:3px;padding:3px 4px}
+.drawing-flyout{display:grid;min-width:170px;width:min(250px,100%);padding:10px}
+.drawing-flyout label{display:grid;gap:3px;font-size:12px}
+.drawing-flyout input,.drawing-flyout select{width:100%;min-width:0}
+@media(max-width:850px){.drawing-toolbar{top:48px;max-width:calc(100% - 60px)}.drawing-tools button{min-height:38px}}

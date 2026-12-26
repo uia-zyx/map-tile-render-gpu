@@ -39,7 +39,9 @@ export type Catalog={sources:CatalogSource[];trees:{source_id:string;table_id:st
 export type ExportCaps={format:'zip';max_tiles:number;max_layers:number;max_bytes:number;max_seconds:number;max_concurrent:number;partial_manifest:boolean;shared_composite?:boolean;max_shared_layers?:number};
 
 export type ProjectNode=ScaleRange&({kind:'group';id:string;title:string;filter?:unknown;children:ProjectNode[]}|{kind:'layer';id:string;title:string;source_id:string;style:Style;style_ref?:string;filter?:unknown;visible:boolean;opacity:number;blend_mode?:BlendMode;min_zoom:number;max_zoom:number;hillshade?:HillshadeSettings});
-export type ProjectSource={kind:'configured';id:string;layer_id:string}|{kind:'asset';id:string;path:string}|{kind:'catalog';id:string;source_id:string;table_id:string};
+export type DrawingGeometry='point'|'line'|'polygon';
+export type DrawingSource={kind:'drawing';id:string;geometry:DrawingGeometry;revision:number};
+export type ProjectSource=DrawingSource|{kind:'configured';id:string;layer_id:string}|{kind:'asset';id:string;path:string}|{kind:'catalog';id:string;source_id:string;table_id:string};
 export type ProjectStyleDefinition={id:string;title:string;style:Style};
 export type ProjectPalette={id:string;title:string;colors:Rgba[]};
 export type ProjectDraft={title:string;view?:HomeView;sources:ProjectSource[];nodes:ProjectNode[];style_library?:ProjectStyleDefinition[];palettes?:ProjectPalette[]};

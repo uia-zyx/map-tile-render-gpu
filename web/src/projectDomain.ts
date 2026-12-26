@@ -61,7 +61,7 @@ export function projectMetadataRef(draft:ProjectDraft|null,layer:Layer){
   return null;
  }
  const hit=visit(draft.nodes,[]);if(!hit)return null;
- const source=draft.sources.find(s=>s.id===hit.node.source_id);if(!source||source.kind==='asset')return null;
+ const source=draft.sources.find(s=>s.id===hit.node.source_id);if(!source||source.kind==='asset'||source.kind==='drawing')return null;
  if(source.kind==='catalog'&&(source.source_id!==layer.source_id||source.table_id!==layer.table_id))return null;
  return {source_id:layer.source_id,table_id:layer.table_id,filters:hit.filters,configured:source.kind==='configured'};
 }
