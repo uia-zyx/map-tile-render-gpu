@@ -119,4 +119,14 @@ try{
  await screenshot('query-group-mobile-en');
  console.log('QUERY GROUP BROWSER PASS: group creation, empty group typed filter, inherited two layers and individual filters, RU/EN and compact mobile');
 } catch(error){console.error(stderr);throw error;}
-finally {socket?.close();child.kill();await rm(profile,{recursive:true,force:true});}
+finally {
+ socket?.close();
+ // Chromium writes profiles during shutdown; wait for its process/stdio to
+ // close before deleting the private test fixture, and retry transient races.
+ if(child.exitCode===null&&child.signalCode===null){
+  const closed=new Promise(resolve=>{child.once('close',resolve);child.kill();});
+  const timer=setTimeout(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');},3000);
+  try{await closed;}finally{clearTimeout(timer);}
+ }
+ await rm(profile,{recursive:true,force:true,maxRetries:8,retryDelay:150});
+}
