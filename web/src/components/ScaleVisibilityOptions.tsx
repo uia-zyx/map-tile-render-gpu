@@ -39,6 +39,6 @@ export function ScaleVisibilityOptions({range,effective,zoom,onChange}:Props){
    <div className="scale-effective"><small>{t("Итоговый диапазон с учётом группы и источника")}</small><strong>{!valid?(t("Проверьте границы масштаба")):localRange(effective)}</strong></div>
   </div>
   {!valid&&<p className="small warning-text">{t("Введите положительные значения. Граница приближения должна быть ближе границы отдаления (например, 1:10 000 и 1:50 000).")}</p>}
-  <p className="small muted scale-note">{t("Настройки действуют вместе с видимостью и уровнем карты z. При экспорте PNG масштаб определяется размером выбранной области и изображения, для тайлов — уровнем z.")}</p>
+  <p className="small muted scale-note">{t("Для PNG масштаб зависит от области и размера, для тайлов — от z.")}</p>
  </section>;
 }

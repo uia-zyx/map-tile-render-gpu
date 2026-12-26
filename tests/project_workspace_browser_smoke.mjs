@@ -147,6 +147,10 @@ try{
  assert.ok(groupA.children.some(n=>n.id===leaf.id)&&leaf.source_id===source.id);
  await until('document.querySelector(".selected-title h2")?.textContent==="Точки проверка" && Array.from(document.querySelectorAll(".style-editor .block-heading")).some(e=>e.textContent.includes("Точки")) && !Array.from(document.querySelectorAll(".style-editor .block-heading")).some(e=>/Полигоны|Линии и границы/.test(e.textContent))','authoritative POINT metadata scopes styling');
  await until(mapRendered,'native map fully rendered before context screenshot');
+ await until('Array.from(document.querySelectorAll(".style-editor label")).some(e=>e.textContent.includes("Автоматический символ по классу"))','neutral automatic symbol label in native point editor');
+ assert.ok(await evaluate('!Array.from(document.querySelectorAll(".style-editor label")).some(e=>/гражданск|топографическ/i.test(e.textContent))'));
+ await screenshot('workspace-neutral-symbol-ru');
+
 
  // Actual right-button event must open app menu, never browser context menu.
  await rightClick('[data-node-id="'+leaf.id+'"] .layer-name');
@@ -165,6 +169,10 @@ try{
  await choose('Язык интерфейса','en');
  await until('document.documentElement.lang==="en" && document.querySelector(".studio-project-title .pending")?.textContent.includes("Unsaved")','language switches without losing the dragged draft');
  assert.ok(await evaluate('document.querySelector('+JSON.stringify('[data-node-id="'+groupB.id+'"]')+')?.parentElement.querySelector('+JSON.stringify('[data-node-id="'+leaf.id+'"]')+')!==null'));
+ await click('[data-node-id="'+leaf.id+'"] .layer-name');
+ await until('Array.from(document.querySelectorAll(".style-editor label")).some(e=>e.textContent.includes("Automatic symbol by feature class"))','neutral automatic symbol label in English native point editor');
+ assert.ok(await evaluate('!Array.from(document.querySelectorAll(".style-editor label")).some(e=>/civilian|topographic/i.test(e.textContent))'));
+ await screenshot('workspace-neutral-symbol-en');
  await screenshot('workspace-map-english-unsaved');
  await click('button[aria-label="Save project settings"]');
  await until('document.querySelector(".studio-project-title .pending")===null','English project save completed');

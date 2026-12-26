@@ -40,7 +40,7 @@ export function ConnectionsPanel({sources,onSelect}:{sources:CatalogSource[];onS
   if(controller.current===abort){controller.current=null;setWorking(false);}
  }
  return <section className="inspector-section connections-panel"><div className="section-title"><Database size={16}/> {t("Подключения к базам данных")} ({sources.length})</div>
-  <p className="small muted">{t("Доступны подключения, настроенные администратором сервера. Используются только разрешённые таблицы и запросы на чтение; пароли не передаются в проект.")}</p>
+  <p className="small muted">{t("Подключения сервера: разрешённые таблицы, только чтение. Пароли не входят в проект.")}</p>
   {!sources.length?<p className="notice">{t("Нет настроенных подключений PostGIS. Добавьте алиас и разрешённые таблицы в конфигурацию сервера.")}</p>:<>
    <button className="secondary wide" disabled={working} onClick={()=>void probe(sources.map(s=>s.id))}><RefreshCw size={15}/> {working?t("Проверяем подключения…"):t("Проверить все подключения")}</button>
    {sources.map(source=>{

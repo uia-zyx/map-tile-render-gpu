@@ -93,6 +93,6 @@ export function StyleExpressionOptions({style,layer,prefix,point,line,polygon,on
  </>}
  </>}
  {!valid&&<p className="warning-text small" role="alert">{t("Проверьте поля, значения, уникальность категорий и порядок порогов.")}</p>}
- {active&&normalizeStyleExpressions(expressions)&&<small className="muted">{t("До 16 ветвей или порогов на свойство; максимум 128 строк на стиль. Резерв используется, когда условие не выполнено или число недоступно. Прозрачность объекта влияет на геометрию, не на подписи.")}</small>}
+ {active&&normalizeStyleExpressions(expressions)&&<small className="muted">{t("До 16 ветвей/порогов на свойство, 128 строк на стиль. Резерв при несовпадении или отсутствии числа. Прозрачность — без подписей.")}</small>}
  </details>;
 }
