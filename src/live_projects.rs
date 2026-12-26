@@ -342,6 +342,9 @@ fn build(
                             )
                         }
                     };
+                    anyhow::ensure!(style.symbol_passes.is_none() ||
+                        (!matches!(kind,Kind::Raster|Kind::Hillshade)&&scene.as_ref().is_none_or(|v|v.metadata().point_parts==0)),
+                        "symbol passes require line/polygon geometry without point parts");
                     anyhow::ensure!(
                         style_ref.is_none() || !matches!(kind, Kind::Raster | Kind::Hillshade),
                         "linked styles require a vector layer"

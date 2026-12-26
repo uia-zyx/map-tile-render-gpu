@@ -303,6 +303,9 @@ impl App {
                 }
             }
             c.style.validate()?;
+            if c.style.symbol_passes.is_some() && matches!(c.kind,Kind::Raster|Kind::Hillshade) {
+                bail!("symbol passes require vector layers");
+            }
             if let Some(settings) = &c.hillshade {
                 if !matches!(c.kind, Kind::Hillshade) {
                     bail!("hillshade settings require a hillshade layer");
@@ -350,7 +353,10 @@ impl App {
                 Kind::Geojson | Kind::Vector => {
                     let p = c.path.as_deref().context("vector path required")?;
                     let j = sources::load_vector(p, None).await?;
-                    scene = Some(Arc::new(Scene::new(j)?));
+                    let parsed=Scene::new(j)?;
+                    anyhow::ensure!(c.style.symbol_passes.is_none()||parsed.metadata().point_parts==0,
+                        "symbol passes require line/polygon geometry without point parts");
+                    scene = Some(Arc::new(parsed));
                 }
                 Kind::Postgis => {
                     if let Some(binding) = &catalog_leaf {
@@ -508,6 +514,11 @@ impl App {
         let result = if tile.z < l.cfg.min_zoom || tile.z > l.cfg.max_zoom {
             transparent_tile()
         } else {
+            if s.symbol_passes.is_some() &&
+                (matches!(l.cfg.kind, Kind::Raster | Kind::Hillshade)
+                    || l.scene.as_ref().is_some_and(|scene|scene.metadata().point_parts>0)) {
+                return Err(bad("symbol passes require line/polygon geometry without point parts"));
+            }
             if (s.pattern.is_some() || s.point_asset.is_some() || s.civil_symbols)
                 && matches!(l.cfg.kind, Kind::Raster | Kind::Hillshade)
             {
@@ -688,7 +699,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"partial_render_receipts":s.diagnostics.receipt_count(),"style_features":{"linked_styles":true,"project_palettes":true,"style_expressions":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"partial_render_receipts":s.diagnostics.receipt_count(),"style_features":{"linked_styles":true,"project_palettes":true,"style_expressions":true,"symbol_passes":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn label_font_catalog() -> Json<Vec<labels::FontCatalogEntry>> {

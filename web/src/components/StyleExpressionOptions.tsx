@@ -41,7 +41,7 @@ function ScalarEditor({value,label,numberOnly=false,onChange}:{value:ExpressionS
  </div>;
 }
 const compareLabels:Record<ExpressionCompare,string>={eq:'Равно',ne:'Не равно',lt:'Меньше',lte:'Меньше или равно',gt:'Больше',gte:'Больше или равно',is_null:'Пусто (NULL)',is_not_null:'Не пусто (NULL)'};
-function ConditionEditor({condition,layer,prefix,index,onChange,onRemove}:{condition:ExpressionCondition;layer:Layer;prefix?:string;index:number;onChange:(c:ExpressionCondition)=>void;onRemove?:()=>void}){
+export function ConditionEditor({condition,layer,prefix,index,onChange,onRemove}:{condition:ExpressionCondition;layer:Layer;prefix?:string;index:number;onChange:(c:ExpressionCondition)=>void;onRemove?:()=>void}){
  const {t}=useTranslation();const ordered=['lt','lte','gt','gte'].includes(condition.op),isNull=condition.op==='is_null'||condition.op==='is_not_null';
  return <div className="expression-condition">
  <InputEditor input={condition.input} layer={layer} prefix={prefix} label={t("Источник условия {index}",{index})} onChange={input=>onChange({...condition,input})}/>

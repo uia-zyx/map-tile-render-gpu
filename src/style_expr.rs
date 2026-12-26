@@ -162,6 +162,50 @@ impl Condition {
         }
     }
 }
+/// A non-recursive and independently styled pass across the whole feature set.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassMode { All, Any, None }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolPass {
+    pub title: String,
+    pub min_zoom: u8,
+    pub max_zoom: u8,
+    pub mode: PassMode,
+    pub conditions: Vec<Condition>,
+    pub fill: [f32;4],
+    pub stroke: [f32;4],
+    pub width: f64,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub dash: Option<[f64;2]>,
+}
+impl SymbolPass {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(!self.title.trim().is_empty() && self.title.len()<=128
+            && !self.title.chars().any(char::is_control), "invalid symbol pass title");
+        ensure!(self.min_zoom<=self.max_zoom && self.max_zoom<=22, "invalid symbol pass zoom range");
+        ensure!(self.conditions.len()<=MAX_CONDITIONS &&
+            (!self.conditions.is_empty() || matches!(self.mode,PassMode::All)),
+            "symbol pass allows at most 8 conditions; empty conditions require all");
+        for c in &self.conditions { c.validate()?; }
+        ensure!(self.fill.into_iter().chain(self.stroke).all(|c|c.is_finite()&&(0. ..=1.).contains(&c))
+            && self.width.is_finite()&&(0. ..=64.).contains(&self.width), "invalid symbol pass paint");
+        ensure!(self.dash.is_none_or(|d|d.into_iter().all(|n|n.is_finite()&&(0.5..=256.).contains(&n))),
+            "invalid symbol pass dash");
+        Ok(())
+    }
+    pub(crate) fn matches(&self, props:&JsonObject,z:u8) -> bool {
+        if z<self.min_zoom || z>self.max_zoom {return false;}
+        match self.mode {
+            PassMode::All=>self.conditions.iter().all(|c|c.applies(props,z)),
+            PassMode::Any=>self.conditions.iter().any(|c|c.applies(props,z)),
+            PassMode::None=>!self.conditions.iter().any(|c|c.applies(props,z)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode { All, Any }
