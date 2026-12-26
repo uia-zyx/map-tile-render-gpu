@@ -135,7 +135,7 @@ Linux / WSL2:
 
 **Самый простой запуск:** Windows — двойной щелчок по `start.cmd`; Linux/WSL — `./start.sh`. Выберите основную карту или готовый регион, затем Авто, CPU, WGPU или CUDA. Нужны Docker и Python 3.10+; браузер открывается только после успешной проверки сервера. Уже собранные образы используются без пересборки. Импорт региона выполняется отдельно, только при необходимости.
 
-Дополнительно подготовить оригинальные картографические шрифты и редактируемые источники стилей/знаков без ручной распаковки: `docker compose -f compose.assets.yml run --rm --build prepare-assets` (по умолчанию `examples/store`; `--scope root` для основного `store`). Windows — `prepare-assets.cmd`, Linux — `./prepare-assets.sh`. Это явная отдельная операция, не обычный запуск сервера; существующие файлы не заменяются. [Подробнее](docs/HISTORICAL_FONTS.md).
+Дополнительно подготовить оригинальные картографические шрифты и редактируемые источники стилей/знаков без ручной распаковки: `docker compose -f tools/compose.assets.yml run --rm --build prepare-assets` (по умолчанию `examples/store`; `--scope root` для основного `store`). Windows — `prepare-assets.cmd`, Linux — `./prepare-assets.sh`. Это явная отдельная операция, не обычный запуск сервера; существующие файлы не заменяются. [Подробнее](docs/HISTORICAL_FONTS.md).
 
 ```sh
 python3 tools/start_renderer.py

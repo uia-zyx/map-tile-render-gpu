@@ -1,11 +1,11 @@
 # Standalone opt-in one-shot helper. No database or renderer dependencies.
-# From the repository root: docker compose -f compose.assets.yml run --rm --build prepare-assets
+# From the repository root: docker compose -f tools/compose.assets.yml run --rm --build prepare-assets
 name: rustmap-assets
 services:
   prepare-assets:
     image: rustmap-studio:assets-local
     build:
-      context: .
+      context: ..
       dockerfile: docker/Dockerfile.assets
     user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
     read_only: true
@@ -15,12 +15,12 @@ services:
       - /tmp:rw,nosuid,nodev,noexec,size=32m
     volumes:
       - type: bind
-        source: ./store/style
+        source: ../store/style
         target: /app/store/style
         bind:
           create_host_path: false
       - type: bind
-        source: ./examples/store/style
+        source: ../examples/store/style
         target: /app/examples/store/style
         bind:
           create_host_path: false

@@ -29,7 +29,7 @@ Docker откройте нужный адрес вручную. Импорт р�
 
 ## Необязательная подготовка ресурсов / Optional asset preparation
 
-`docker compose -f compose.assets.yml run --rm --build prepare-assets` — отдельная одноразовая установка проверенных оригинальных шрифтов и исходников встроенной библиотеки в `examples/store/style`. `--scope root` выбирает основное хранилище; `--scope both` — оба. Из `examples` укажите `-f ../compose.assets.yml`. Без этой явной команды renderer не скачивает оригинальные шрифты. На Linux с нестандартными UID/GID перед командой задайте `MAP_UID=$(id -u) MAP_GID=$(id -g)` или пользуйтесь `./prepare-assets.sh`; на Windows — `prepare-assets.cmd`. [Инструкция и условия правообладателя](HISTORICAL_FONTS.md).
+`docker compose -f tools/compose.assets.yml run --rm --build prepare-assets` — отдельная одноразовая установка проверенных оригинальных шрифтов и исходников встроенной библиотеки в `examples/store/style`. `--scope root` выбирает основное хранилище; `--scope both` — оба. Из `examples` укажите `-f ../tools/compose.assets.yml`. Без этой явной команды renderer не скачивает оригинальные шрифты. На Linux с нестандартными UID/GID перед командой задайте `MAP_UID=$(id -u) MAP_GID=$(id -g)` или пользуйтесь `./prepare-assets.sh`; на Windows — `prepare-assets.cmd`. [Инструкция и условия правообладателя](HISTORICAL_FONTS.md).
 
 ## Хранение / storage
 
