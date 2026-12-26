@@ -53,10 +53,15 @@ response=js(prefix(key),{'title':'Civilian historic topography','preset':'soviet
 assert response['applied'] and response['id']==key
 draft=response['active'];nodes={n['id']:n for n in draft['nodes']}
 assert [s['layer_id'] for s in draft['sources']]==[l['id'] for l in root_layers]
-assert all(nodes[id].get('filter') is None for id in root if id!='places')
+assert all(nodes[id].get('filter') is None for id in root if id not in ('places','natural-areas','overview-natural-areas','other-areas','misc-lines'))
 extra={'preset-wetland-water':'water','preset-wetland-overview-water':'overview-water'}
 place_extra={'preset-places-villages':{'village','hamlet'},'preset-places-localities':{'suburb','quarter','neighbourhood','locality','isolated_dwelling'}}
-assert set(nodes)==set(root)|set(extra)|set(place_extra)
+surface_extra={'preset-surface-orchard':'green','preset-surface-scrub':'forest','preset-surface-sand':'natural-areas'}
+assert set(nodes)==set(root)|set(extra)|set(place_extra)|set(surface_extra)
+for alias,parent in surface_extra.items():
+    assert nodes[alias]['source_id']==parent and nodes[alias]['style']['hatch']['spacing']>0
+    assert nodes[alias]['style'].get('label') is None
+    assert nodes[alias]['min_zoom']>=nodes[parent]['min_zoom']
 assert {c['value'] for c in nodes['places']['filter']['children']}==set.union(*place_extra.values())
 assert all(c['op']=='ne' and c['column']=='category' for c in nodes['places']['filter']['children'])
 for alias,classes in place_extra.items():
@@ -83,7 +88,7 @@ layers=js(prefix(key)+'/layers');new={l['id']:l for l in layers}
 for id,old in root.items():
     for field in ('id','kind','source_id','table_id','min_zoom','max_zoom','min_scale_denominator','max_scale_denominator'):
         assert old.get(field)==new[id].get(field),(id,field)
-    if 'style' in old:assert old['style'].get('feature_zoom')==new[id]['style'].get('feature_zoom'),id
+    if 'style' in old and id.removeprefix('overview-') not in ('landuse','green','forest','natural-areas','other-areas'):assert old['style'].get('feature_zoom')==new[id]['style'].get('feature_zoom'),id
 for alias,source in extra.items():
     assert new[alias]['source_id']==root[source]['source_id'] and new[alias]['table_id']==root[source]['table_id']
 assert all(not new[id]['visible'] for id in ('relief','hillshade','hillshade-light') if id in new)

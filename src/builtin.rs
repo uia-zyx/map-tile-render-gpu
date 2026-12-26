@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 mod urban_style;
 #[path = "builtin_heritage_style.rs"]
 mod heritage_style;
+#[path = "builtin_historical_catalog.rs"]
+mod historical_catalog;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -670,7 +672,8 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
             // Only recognized configured water bindings can receive an extra
             // hatch leaf. The ordinary water source is untouched and the
             // overlay is constrained by its original filter plus actual tag.
-            let mut nodes=Vec::with_capacity(draft.nodes.len()+2);
+            let profile=historical_catalog::load()?;
+            let mut nodes=Vec::with_capacity(draft.nodes.len()+7);
             for mut node in draft.nodes.drain(..) {
                 // The classification fields are known only for the two
                 // supported OSM catalogue contracts; arbitrary sources keep
@@ -679,9 +682,11 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
                     base.ids.get(id).and_then(|i|base.layers[*i].catalog_leaf.as_ref())
                 }else{None};
                 let mut places=Vec::new();
+                let mut surfaces=Vec::new();
                 if let Some(b)=binding.filter(|b|matches!(b.source_id(),"regional"|"classic-osm")) {
                     if matches!(b.table.table.as_str(),"planet_osm_line"|"planet_osm_polygon") {
                         heritage_style::hydrography(&mut node,b.source_id())?;
+                        surfaces=profile.apply(&mut node,b.source_id(),&b.table.table)?;
                     }else if b.table.table=="planet_osm_point" {
                         places=heritage_style::place_partition(&mut node,b.source_id())?;
                     }
@@ -699,6 +704,7 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
                 nodes.extend(places.into_iter().rev());
                 nodes.push(node);
                 if let Some(overlay)=overlay{nodes.push(overlay);}
+                nodes.extend(surfaces);
             }
             draft.nodes=nodes;
         }
@@ -886,6 +892,11 @@ pub(super) fn apply_draft(preset: Preset, draft: &mut ProjectDraft, base: &Share
             match n {
                 ProjectNode::Group { children, .. } => visit(preset, children, base)?,
                 ProjectNode::Layer { id, source_id, style: s, style_ref, .. } => {
+                    if historical_catalog::surface_alias(id,source_id) {
+                        anyhow::ensure!(base.ids.contains_key(source_id)&&style_ref.is_none(),"unexpected historical surface alias");
+                        s.validate()?;
+                        continue;
+                    }
                     if matches!(id.as_str(),"preset-places-villages"|"preset-places-localities") {
                         anyhow::ensure!(source_id=="places"&&base.ids.contains_key(source_id)&&style_ref.is_none(),"unexpected preset place alias");
                         s.validate()?;

@@ -182,6 +182,8 @@ jobs:
             FROM map_region_$direct.planet_osm_polygon WHERE kind='water' AND category='wetland'" > "$RUNNER_TEMP/direct-result/wetland-actual.json"
           docker compose exec -T db psql -XqAt -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$direct" -f - < historical_labels_probe.sql > "$RUNNER_TEMP/direct-result/historical-fields.json"
           /usr/bin/python3 soviet_style_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/soviet-style" no "$RUNNER_TEMP/direct-result/wetland-actual.json" "$RUNNER_TEMP/direct-result/historical-fields.json"
+          docker compose exec -T db psql -XqAt -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$direct" -f - < historical_catalog_probe.sql > "$RUNNER_TEMP/direct-result/historical-catalog-fields.json"
+          /usr/bin/python3 historical_catalog_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/historical-catalog" "$RUNNER_TEMP/direct-result/historical-catalog-fields.json"
           same_region
 
           # Independent genuine classic default.style import (not custom Flex

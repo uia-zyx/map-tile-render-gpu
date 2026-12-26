@@ -39,8 +39,8 @@ pub(super) fn paint(id:&str,s:&mut Style)->Result<()> {
     let paper=rgba(0xfaf8eb,1.);let dark=rgba(0x28251f,1.);
     let surface=match canonical{
         "paper-color"|"paper-background"=>Some((paper,[0.;4],0.)),
-        "landuse"=>Some((rgba(0xf3e7c7,1.),[0.;4],0.)),
-        "rural-settlement"=>Some((rgba(0xf2dfa4,1.),rgba(0xc9ae71,0.65),0.25)),
+        "landuse"=>Some((rgba(0xf6edda,1.),[0.;4],0.)),
+        "rural-settlement"=>Some((rgba(0xf5ebd6,1.),rgba(0xc8bca7,0.55),0.25)),
         "green"=>Some((rgba(0xd8e6ab,1.),rgba(0xb4cb8a,0.65),0.27)),
         "forest"=>Some((rgba(0xbfd993,1.),rgba(0x8eaf67,0.7),0.32)),
         "natural-areas"=>Some((rgba(0xece7cc,0.78),[0.;4],0.)),
@@ -238,6 +238,15 @@ mod tests{
         let mut w=Style::default();paint("water",&mut w).unwrap();assert!(w.fill[2]>w.fill[0]);
         // Hydrography and ordinary forest stay separate: no generic hatch on water.
         assert!(w.hatch.is_none());paint("forest",&mut a).unwrap();assert!(a.fill[1]>a.fill[0]);
+        // Both normal and overview settlement aliases use warm paper, never
+        // green vegetation or the original quarter-material mask.
+        for id in ["rural-settlement","overview-rural-settlement","landuse","overview-landuse"] {
+            let mut village=Style::default();paint(id,&mut village).unwrap();
+            assert!(village.fill[0]>village.fill[1]&&village.fill[1]>village.fill[2]);
+            assert!(village.fill[0]>0.92&&village.fill[1]>0.88&&village.feature_fill.is_none());
+            assert!((village.fill[0]-a.fill[0])>0.15);
+        }
+        let mut bldg=Style::default();paint("buildings",&mut bldg).unwrap();assert!(bldg.fill[..3].iter().all(|c|*c<0.2));
         let water:ProjectNode=serde_json::from_value(json!({"kind":"layer","id":"water","source_id":"water","title":"Water","style":w,"visible":true,"opacity":1,"min_zoom":10,"max_zoom":22,
             "filter":{"op":"is_not_null","column":"id"}})).unwrap();
         let overlay=wetland_overlay(&water,"category").unwrap();let value=serde_json::to_value(&overlay).unwrap();

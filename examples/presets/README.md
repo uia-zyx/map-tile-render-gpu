@@ -211,3 +211,43 @@ are regular editable layer styles/typed filters, not editor-wide conventions.
 The native smoke probes actual source categories and names in a read-only
 PostGIS transaction, compares the same real river geometry and exact bounds
 with/without its actual label, and checks adjacent native WMS/XYZ parity.
+
+### Extended historical civilian profile
+
+`historical-civil-catalog.json` is loaded by the Rust preset builder, not a
+standalone demonstration or a dead legend. Its 91 distinct regional
+layer/category entries drive five area profiles (settlement and cultivated
+land, greenery, woodland, exposed ground and ordinary civic areas), four
+ordered line profiles (railways, paths, administrative divisions, public
+transport platforms/recreation tracks/tree rows), three existing road
+hierarchies and three only-tagged hatch overlays. Dimensions are native
+screen pixels, with explicit zoom visibility and configured source filters.
+It is an original interpretation of the supplied 1983 1:200 000/1:500 000
+reference tables (PDF pages 11–13, 21–24), not certified to those tables or
+1:50 000 dimensions. Existing hydrography, numerical DEM spot elevations and
+real settlement names remain intact. Human settlements and village polygons
+are warm cream/beige, separate from the green woodland classes; footprints
+use dark ink, with no manufactured settlement boundaries.
+
+The regional Flex contract uses only its actual scalar `kind`/`category` and
+retained `tags.admin_level`; classic osm2pgsql uses its explicit `landuse`,
+`highway`, `railway`, `admin_level` column contracts where meaningful, without
+pretending its multiple vegetation columns equal the Flex category. The
+original configured source alias, layer zoom boundaries and administrator
+filter stay in force. Known category-specific paint zooms are editable; tagged
+farmland can remain visible at detail levels. Optional area hatches query only
+classes that match the original source. Line passes reuse one source query.
+Unknown/unmapped soil subclasses, species, vegetation density, electrical
+railway attributes and source-excluded classes are not invented. The civil
+profile deliberately does not implement protective, passability, tactical,
+defensive or military signs. The separate point/label catalogs and later fonts
+can be integrated independently.
+
+`historical_catalog_probe.sql` executes only read-only queries against the
+imported source and records every declared category as present or absent.
+`historical_catalog_smoke.py` checks the materialized runtime profile, renders
+actual bounded feature samples and compares the same named village polygon
+and black footprints before/after at exact native bounds. No test creates
+extra geometry, copies the map reference geography, or asserts missing source
+features have been rendered. Existing projects are never updated by this
+optional preset.
