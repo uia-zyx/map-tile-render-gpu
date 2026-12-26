@@ -56,7 +56,9 @@ try{
  }
  const until=(expression,label)=>waitFor(()=>evaluate(expression),label);
  const click=selector=>evaluate('(()=>{const el=document.querySelector('+JSON.stringify(selector)+');if(!el)throw Error("missing "+'+JSON.stringify(selector)+');el.click();return true;})()');
- const clickText=(selector,needle)=>evaluate('(()=>{const el=Array.from(document.querySelectorAll('+JSON.stringify(selector)+')).find(node=>node.textContent.includes('+JSON.stringify(needle)+'));if(!el)throw Error("missing text "+'+JSON.stringify(needle)+');el.click();return true;})()');
+ // A status/provider refresh can replace the controls between a separate
+ // visibility poll and a CDP click; wait and click in the same page evaluation.
+ const clickText=(selector,needle)=>until('(()=>{const el=Array.from(document.querySelectorAll('+JSON.stringify(selector)+')).find(node=>!node.disabled&&node.textContent.includes('+JSON.stringify(needle)+'));if(!el)return false;el.click();return true;})()','click '+needle);
  function enter(selector,value){
   return evaluate('(()=>{const el=document.querySelector('+JSON.stringify(selector)+');if(!el)throw Error("missing search");Object.getOwnPropertyDescriptor(el instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype,"value").set.call(el,'+JSON.stringify(value)+');el.dispatchEvent(new Event("input",{bubbles:true}));return true;})()');
  }
