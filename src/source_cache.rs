@@ -1,5 +1,6 @@
-//! Short-lived cache of validated PostGIS query bytes. Private to one immutable
-//! active project snapshot. Never used by metadata, preview or AI database APIs.
+//! Short-lived validated PostGIS query bytes, isolated per resident project.
+//! Query identity is stable across saved style revisions; never used by metadata,
+//! preview or AI database APIs.
 use super::{bad, fail, sources, tile_cache, ApiResult, Layer, Shared, diagnostics::SourceRenderFailure};
 use map_tile_render_gpu::source_failure::{SourceFailure,SourceFailureKind};
 use map_tile_render_gpu::{geometry::FeatureZoom, spatial_mask::MaskFilter};
@@ -12,14 +13,20 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Mutex as AsyncMutex;
+use sha2::{Digest,Sha256};
 
 const SOURCE_CAP: usize = 128;
 const SOURCE_BYTES: usize = 8 * tile_cache::MIB;
-pub(super) const ALL_SOURCE_BYTES: usize = 32 * tile_cache::MIB;
+const ALL_NON_GEOMETRY_V1:u8=1;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct QueryKey {
-    identity: usize,
+    source: [u8;32],
+    filter: [u8;32],
+    epoch: [u8;32],
+    // Current SQL returns all non-geometry attributes. If projection/subset
+    // support is added, its exact identity must replace this contract marker.
+    attribute_contract:u8,
     bounds: [u64; 4],
     // Exactly the effective attribute predicate, including its field/path.
     // Identical predicates at different zooms may safely share source bytes.
@@ -41,97 +48,146 @@ impl FailureMemo{
     fn put(&self,key:QueryKey,connection:usize,kind:SourceFailureKind){if kind==SourceFailureKind::ConnectionUnavailable{self.connections.lock().unwrap().insert(connection,kind);}else{self.queries.lock().unwrap().insert(key,kind);}}
 }
 fn known_failure(kind:SourceFailureKind,idx:usize)->SourceRenderFailure{SourceRenderFailure::Recoverable{kind,source_idx:idx,strict:fail(SourceFailure(kind).into())}}
-fn same_source(a: &Layer, b: &Layer) -> bool {
-    if a.dsn.is_none() || a.dsn != b.dsn || a.cfg.postgis_simplify_m != b.cfg.postgis_simplify_m {
-        return false;
-    }
-    match (&a.catalog_leaf, &b.catalog_leaf) {
-        (Some(a), Some(b)) => {
-            a.source_id() == b.source_id() && a.table == b.table && a.filter == b.filter
-        }
-        (None, None) => {
-            a.cfg.table == b.cfg.table && a.cfg.geometry_column == b.cfg.geometry_column
-        }
-        _ => false,
-    }
+#[derive(Clone, Copy)]
+pub(super) struct SourceIdentity { source:[u8;32], filter:[u8;32] }
+fn digest(bytes: impl AsRef<[u8]>) -> [u8;32] { let value=Sha256::digest(bytes.as_ref()); let mut out=[0;32]; out.copy_from_slice(&value); out }
+/// Length-delimited serialization and SHA-256 preserve the full exact DSN
+/// (role, DB, options), configured and project source alias, table/geometry
+/// and effective inherited predicate WITHOUT retaining credentials in keys.
+pub(super) fn source_identities(layers:&[Layer])->anyhow::Result<Vec<Option<SourceIdentity>>> {
+    layers.iter().map(|l| {
+        let Some(dsn)=l.dsn.as_deref() else{return Ok(None)};
+        let (source,filter)=match &l.catalog_leaf{
+            Some(b)=>(serde_json::to_vec(&("catalog",&l.cache_source_alias,dsn,b.source_id(),&b.table))?,
+                      serde_json::to_vec(&b.filter)?),
+            None=>(serde_json::to_vec(&("configured",&l.cache_source_alias,dsn,&l.cfg.table,&l.cfg.geometry_column))?,
+                   b"null".to_vec()),
+        };
+        Ok(Some(SourceIdentity{source:digest(source),filter:digest(filter)}))
+    }).collect()
 }
-pub(super) fn source_groups(layers: &[Layer]) -> Vec<usize> {
-    layers
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            layers[..i]
-                .iter()
-                .position(|candidate| same_source(l, candidate))
-                .unwrap_or(i)
-        })
-        .collect()
-}
-
-pub(super) fn configured_ttl() -> anyhow::Result<Duration> {
-    let secs = match std::env::var("MAP_POSTGIS_QUERY_CACHE_TTL_SECS") {
-        Ok(v) => v
-            .parse::<u64>()
-            .map_err(|_| anyhow::anyhow!("invalid MAP_POSTGIS_QUERY_CACHE_TTL_SECS (0..30)"))?,
-        Err(std::env::VarError::NotPresent) => 10,
-        Err(_) => anyhow::bail!("invalid MAP_POSTGIS_QUERY_CACHE_TTL_SECS (0..30)"),
+fn env_u64(name:&str,default:u64,min:u64,max:u64)->anyhow::Result<u64>{
+    let value=match std::env::var(name){
+        Ok(v)=>v.parse::<u64>().map_err(|_|anyhow::anyhow!("invalid {name}"))?,
+        Err(std::env::VarError::NotPresent)=>default,
+        Err(_)=>anyhow::bail!("invalid {name}"),
     };
-    anyhow::ensure!(secs <= 30, "MAP_POSTGIS_QUERY_CACHE_TTL_SECS must be 0..30");
-    Ok(Duration::from_secs(secs))
+    anyhow::ensure!((min..=max).contains(&value),"invalid {name} range {min}..{max}");
+    Ok(value)
 }
-
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Mode{Off,Write,ReadWrite}
+impl Mode{
+    fn parse(value:&str)->anyhow::Result<Self>{match value{
+        "off"=>Ok(Self::Off),"write"=>Ok(Self::Write),"read-write"=>Ok(Self::ReadWrite),
+        _=>anyhow::bail!("MAP_POSTGIS_QUERY_CACHE_MODE must be off, write or read-write")
+    }}
+    fn name(self)->&'static str{match self{Self::Off=>"off",Self::Write=>"write",Self::ReadWrite=>"read-write"}}
+}
+#[derive(Clone)]
+struct Policy{ttl:Duration,mode:Mode,scope_bytes:usize,source_bytes:usize,epoch:[u8;32]}
+impl Policy{
+    fn defaults(ttl:Duration)->Self{Self{ttl,mode:if ttl.is_zero(){Mode::Off}else{Mode::ReadWrite},
+        scope_bytes:SOURCE_BYTES,source_bytes:SOURCE_BYTES,epoch:digest(b"")}}
+    fn configured()->anyhow::Result<(Self,usize)>{
+        let ttl=Duration::from_secs(env_u64("MAP_POSTGIS_QUERY_CACHE_TTL_SECS",10,0,30)?);
+        let mode=Mode::parse(&match std::env::var("MAP_POSTGIS_QUERY_CACHE_MODE"){
+            Ok(v)=>v,Err(std::env::VarError::NotPresent)=>"read-write".into(),Err(_)=>anyhow::bail!("invalid MAP_POSTGIS_QUERY_CACHE_MODE"),
+        })?;
+        let global=env_u64("MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB",32,1,512)? as usize*tile_cache::MIB;
+        let scope=env_u64("MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB",8,1,128)? as usize*tile_cache::MIB;
+        let source=env_u64("MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB",8,1,128)? as usize*tile_cache::MIB;
+        anyhow::ensure!(source<=scope&&scope<=global,"query cache quotas must satisfy source <= project <= global");
+        let epoch=match std::env::var("MAP_POSTGIS_QUERY_CACHE_EPOCH"){
+            Ok(v)=>v,Err(std::env::VarError::NotPresent)=>String::new(),Err(_)=>anyhow::bail!("invalid MAP_POSTGIS_QUERY_CACHE_EPOCH"),
+        };
+        anyhow::ensure!(epoch.len()<=128&&!epoch.chars().any(|c|c.is_control()),"invalid MAP_POSTGIS_QUERY_CACHE_EPOCH");
+        Ok((Self{ttl,mode:if ttl.is_zero(){Mode::Off}else{mode},scope_bytes:scope,source_bytes:source,epoch:digest(epoch)},global))
+    }
+}
 pub(super) struct SourceCache {
-    ttl: Duration,
+    policy:Policy,
+    budget:Arc<tile_cache::CacheBudget>,
     entries: Mutex<tile_cache::ByteCache<QueryKey>>,
     inflight: Mutex<HashMap<QueryKey, Weak<AsyncMutex<()>>>>,
+    generation:AtomicU64,
     hits: AtomicU64,
     queries: AtomicU64,
     completed: AtomicU64,
     failures: AtomicU64,
+    invalidations:AtomicU64,
+    removed:AtomicU64,
 }
 impl SourceCache {
-    pub(super) fn new(ttl: Duration, budget: Arc<tile_cache::CacheBudget>) -> Self {
-        Self {
-            ttl,
-            entries: Mutex::new(tile_cache::ByteCache::with_ttl(
-                SOURCE_CAP,
-                SOURCE_BYTES,
-                budget,
-                ttl,
-            )),
-            inflight: Mutex::new(HashMap::new()),
-            hits: AtomicU64::new(0),
-            queries: AtomicU64::new(0),
-            completed: AtomicU64::new(0),
-            failures: AtomicU64::new(0),
-        }
+    pub(super) fn new(ttl: Duration, budget: Arc<tile_cache::CacheBudget>) -> Arc<Self> {
+        Self::with_policy(Policy::defaults(ttl),budget)
     }
-    pub(super) fn ttl(&self) -> Duration {
-        self.ttl
+    fn with_policy(policy:Policy,budget:Arc<tile_cache::CacheBudget>)->Arc<Self>{
+        Arc::new(Self{
+            entries:Mutex::new(tile_cache::ByteCache::with_ttl(SOURCE_CAP,policy.scope_bytes,budget.clone(),policy.ttl)),
+            policy,budget,inflight:Mutex::new(HashMap::new()),generation:AtomicU64::new(0),
+            hits:AtomicU64::new(0),queries:AtomicU64::new(0),completed:AtomicU64::new(0),
+            failures:AtomicU64::new(0),invalidations:AtomicU64::new(0),removed:AtomicU64::new(0)
+        })
     }
+    pub(super) fn configured()->anyhow::Result<(Arc<Self>,Arc<tile_cache::CacheBudget>)>{
+        let (policy,global)=Policy::configured()?;
+        let budget=tile_cache::CacheBudget::new(global);
+        Ok((Self::with_policy(policy,budget.clone()),budget))
+    }
+    #[cfg(test)]
+    pub(super) fn write_only_for_test(ttl:Duration,budget:Arc<tile_cache::CacheBudget>)->Arc<Self>{
+        let mut policy=Policy::defaults(ttl);policy.mode=Mode::Write;Self::with_policy(policy,budget)
+    }
+    pub(super) fn fork(&self)->Arc<Self>{Self::with_policy(self.policy.clone(),self.budget.clone())}
+    pub(super) fn ttl(&self) -> Duration {self.policy.ttl}
+    fn readable(&self)->bool{self.policy.mode==Mode::ReadWrite&&!self.policy.ttl.is_zero()}
+    fn writable(&self)->bool{self.policy.mode!=Mode::Off&&!self.policy.ttl.is_zero()}
     fn lookup(&self, key: &QueryKey) -> Option<Arc<Vec<u8>>> {
-        self.entries.lock().unwrap().get_fresh(key)
+        if self.readable(){self.entries.lock().unwrap().get_fresh(key)}else{None}
     }
     fn join(&self, key: &QueryKey) -> Arc<AsyncMutex<()>> {
         let mut map = self.inflight.lock().unwrap();
         map.retain(|_, v| v.strong_count() > 0);
-        if let Some(lock) = map.get(key).and_then(Weak::upgrade) {
-            return lock;
-        }
+        if let Some(lock) = map.get(key).and_then(Weak::upgrade) { return lock; }
         let lock = Arc::new(AsyncMutex::new(()));
         map.insert(key.clone(), Arc::downgrade(&lock));
         lock
     }
+    fn forget(&self,key:&QueryKey){self.entries.lock().unwrap().remove(key);}
+    pub(super) fn invalidate_source(&self,identity:SourceIdentity)->usize{
+        let mut entries=self.entries.lock().unwrap();
+        // Keep removal and generation change atomic with store(). Older
+        // in-flight queries (even from former style revisions) cannot refill.
+        self.generation.fetch_add(1,Ordering::Relaxed);
+        let count=entries.remove_where(|key|key.source==identity.source);
+        self.invalidations.fetch_add(1,Ordering::Relaxed);
+        self.removed.fetch_add(count as u64,Ordering::Relaxed);
+        count
+    }
+    fn store(&self,key:QueryKey,ticket:u64,data:Arc<Vec<u8>>){
+        if !self.writable(){return;}
+        let mut entries=self.entries.lock().unwrap();
+        if self.generation.load(Ordering::Relaxed)!=ticket{return;}
+        let source=key.source;
+        entries.put_scoped(key,data,self.policy.source_bytes,|k|k.source==source);
+    }
     pub(super) fn stats(&self) -> serde_json::Value {
+        let entries=self.entries.lock().unwrap();
         serde_json::json!({
-            "enabled": !self.ttl.is_zero(), "ttl_seconds": self.ttl.as_secs(),
+            "enabled": self.writable(), "mode": self.policy.mode.name(), "ttl_seconds": self.policy.ttl.as_secs(),
             "hits": self.hits.load(Ordering::Relaxed),
             "queries_started": self.queries.load(Ordering::Relaxed),
             "queries_completed": self.completed.load(Ordering::Relaxed),
             "query_failures": self.failures.load(Ordering::Relaxed),
+            "invalidations":self.invalidations.load(Ordering::Relaxed),
+            "removed_entries":self.removed.load(Ordering::Relaxed),
+            "entries":entries.len(),"bytes":entries.bytes(),
             "max_entries_per_scope": SOURCE_CAP,
-            "max_bytes_per_scope": SOURCE_BYTES,
-            "max_bytes_all_scopes": ALL_SOURCE_BYTES
+            "max_bytes_per_source":self.policy.source_bytes,
+            "max_bytes_per_scope": self.policy.scope_bytes,
+            "max_bytes_all_scopes": self.budget.limit(),
+            "bytes_all_scopes":self.budget.used()
         })
     }
 }
@@ -139,7 +195,7 @@ impl SourceCache {
 /// All render paths have an owned render permit before entering this method.
 /// Same-source duplicate misses serialize behind a bounded set of weak locks;
 /// no cache lock is held during I/O or parsing. Failed/cancelled requests are
-/// never inserted. Bypassed mode uses no sharing or storage.
+/// never inserted. Off does not store; write-only never reads or coalesces.
 pub(super) async fn fetch(
     app: &Shared,
     idx: usize,
@@ -162,8 +218,9 @@ pub(super) async fn fetch_diagnostic(
         .as_deref()
         .ok_or_else(|| bad("missing vector source"))?;
     let cache = &app.source_cache;
+    let identity=app.source_identities[idx].ok_or_else(||bad("missing vector source identity"))?;
     let key = QueryKey {
-        identity: app.source_groups[idx],
+        source:identity.source,filter:identity.filter,epoch:cache.policy.epoch,attribute_contract:ALL_NON_GEOMETRY_V1,
         bounds: bbox.map(f64::to_bits),
         selection: sources::zoom_selection(zoom),
         simplification: l.cfg.postgis_simplify_m.map(f64::to_bits),
@@ -171,22 +228,22 @@ pub(super) async fn fetch_diagnostic(
         mask_filter: mask_filter.cloned(),
     };
     let connection=if memo.is_some(){app.layers.iter().position(|layer|layer.dsn.as_deref()==Some(dsn)).unwrap_or(idx)}else{idx};
-    if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh{cache.entries.lock().unwrap().remove(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
-    if !fresh && !cache.ttl.is_zero() {
+    if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh||!cache.readable(){cache.forget(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
+    if !fresh && cache.readable() {
         if let Some(bytes) = cache.lookup(&key) {
             cache.hits.fetch_add(1, Ordering::Relaxed);
             super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"cache_hit");
             return sources::parse_postgis_tile(&bytes).map_err(|e|SourceRenderFailure::Fatal(fail(e)));
         }
     }
-    let lock = (!cache.ttl.is_zero()).then(|| cache.join(&key));
+    let lock = cache.readable().then(|| cache.join(&key));
     let lock_wait=super::observability::Stage::start("postgis_cache_wait");
     let _guard = match &lock {
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
     lock_wait.finish("ok");
-    if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh{cache.entries.lock().unwrap().remove(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
+    if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh||!cache.readable(){cache.forget(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
     if !fresh && lock.is_some() {
         if let Some(bytes) = cache.lookup(&key) {
             cache.hits.fetch_add(1, Ordering::Relaxed);
@@ -194,6 +251,8 @@ pub(super) async fn fetch_diagnostic(
             return sources::parse_postgis_tile(&bytes).map_err(|e|SourceRenderFailure::Fatal(fail(e)));
         }
     }
+    if fresh||!cache.readable(){cache.forget(&key);}
+    let ticket=cache.generation.load(Ordering::Relaxed);
     cache.queries.fetch_add(1, Ordering::Relaxed);
     let response = if let Some(binding) = &l.catalog_leaf {
         sources::postgis_geojson_filtered_zoom_simplified_data(
@@ -223,7 +282,7 @@ pub(super) async fn fetch_diagnostic(
     };
     let data = response.map_err(|e| {
         cache.failures.fetch_add(1, Ordering::Relaxed);
-        if fresh {cache.entries.lock().unwrap().remove(&key);}
+        if fresh||!cache.readable(){cache.forget(&key);}
         let kind=e.downcast_ref::<SourceFailure>().map(|failure|failure.0);
         if let (Some(memo),Some(kind))=(memo,kind){memo.put(key.clone(),connection,kind);}
         super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"error");
@@ -233,9 +292,7 @@ pub(super) async fn fetch_diagnostic(
     })?;
     cache.completed.fetch_add(1, Ordering::Relaxed);
     super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),if fresh{"fresh"}else{"cache_miss"});
-    if lock.is_some() {
-        cache.entries.lock().unwrap().put(key, Arc::new(data.bytes));
-    }
+    cache.store(key,ticket,Arc::new(data.bytes));
     Ok(data.geojson)
 }
 
@@ -246,15 +303,62 @@ mod tests {
 
     #[test]
     fn failure_memo_is_exact_except_confirmed_connection_unavailable(){
-        let memo=FailureMemo::default();let a=QueryKey{identity:0,bounds:[1,2,3,4],selection:None,simplification:None,mask_filter:None};let b=QueryKey{identity:1,..a.clone()};
+        let memo=FailureMemo::default();let a=QueryKey{source:[0;32],filter:[0;32],epoch:[0;32],attribute_contract:ALL_NON_GEOMETRY_V1,bounds:[1,2,3,4],selection:None,simplification:None,mask_filter:None};let b=QueryKey{source:[1;32],..a.clone()};
         memo.put(a.clone(),5,SourceFailureKind::InvalidFilter);assert_eq!(memo.get(&a,5),Some(SourceFailureKind::InvalidFilter));assert_eq!(memo.get(&b,5),None);
         memo.put(b.clone(),5,SourceFailureKind::ConnectionUnavailable);assert_eq!(memo.get(&a,5),Some(SourceFailureKind::ConnectionUnavailable));assert_eq!(memo.get(&b,6),None);assert_eq!(FailureMemo::default().get(&a,5),None);
+    }
+    #[test]
+    fn exact_source_identity_includes_connection_role_table_geometry_and_alias_not_paint(){
+        fn source(dsn:&str,table:&str,geom:&str,alias:&str,color:[f32;4])->Layer{
+            let cfg=serde_json::from_value(serde_json::json!({"id":"layer","title":"Test","kind":"postgis","table":table,
+                "geometry_column":geom,"style":{"fill":color}})).unwrap();
+            Layer{cfg,scene:None,dsn:Some(dsn.into()),catalog_leaf:None,cache_source_alias:alias.into()}
+        }
+        let red=[1.,0.,0.,1.];let blue=[0.,0.,1.,1.];
+        let a=source("host=alpha dbname=maps user=reader","public.features","geom","source",red);
+        let b=source("host=alpha dbname=maps user=reader","public.features","geom","source",blue);
+        let identities=source_identities(&[a,b,
+            source("host=beta dbname=maps user=reader","public.features","geom","source",red),
+            source("host=alpha dbname=maps user=other","public.features","geom","source",red),
+            source("host=alpha dbname=maps2 user=reader","public.features","geom","source",red),
+            source("host=alpha dbname=maps user=reader","public.other","geom","source",red),
+            source("host=alpha dbname=maps user=reader","public.features","geometry","source",red),
+            source("host=alpha dbname=maps user=reader","public.features","geom","alias",red)
+        ]).unwrap().into_iter().map(Option::unwrap).collect::<Vec<_>>();
+        assert_eq!(identities[0].source,identities[1].source);
+        for id in &identities[2..]{assert_ne!(identities[0].source,id.source);}
+    }
+    #[test]
+    fn source_quota_and_targeted_clear_fence_inflight_stores(){
+        let mut policy=Policy::defaults(Duration::from_secs(10));policy.scope_bytes=64;policy.source_bytes=24;
+        let cache=SourceCache::with_policy(policy,tile_cache::CacheBudget::new(64));
+        let key=QueryKey{source:[1;32],filter:[0;32],epoch:[0;32],attribute_contract:ALL_NON_GEOMETRY_V1,
+            bounds:[1,2,3,4],selection:None,simplification:None,mask_filter:None};
+        let same=QueryKey{bounds:[2,2,3,4],..key.clone()};
+        let other=QueryKey{source:[2;32],..key.clone()};
+        cache.store(other.clone(),0,Arc::new(vec![2;16]));
+        cache.store(key.clone(),0,Arc::new(vec![1;16]));
+        cache.store(same.clone(),0,Arc::new(vec![3;16]));
+        assert!(cache.lookup(&key).is_none());
+        assert!(cache.lookup(&same).is_some());
+        assert!(cache.lookup(&other).is_some());
+        assert_eq!(cache.invalidate_source(SourceIdentity{source:key.source,filter:key.filter}),1);
+        cache.store(same.clone(),0,Arc::new(vec![3;16]));
+        assert!(cache.lookup(&same).is_none(),"old in-flight query refilled invalidated source");
+        assert!(cache.lookup(&other).is_some(),"targeted clear removed another source");
+        cache.store(same.clone(),cache.generation.load(Ordering::Relaxed),Arc::new(vec![3;16]));
+        assert!(cache.lookup(&same).is_some());
+        assert_eq!(cache.stats()["bytes"],32);
+        let fork=cache.fork();assert!(fork.lookup(&same).is_none(),"scope leaked");
+        let write=SourceCache::write_only_for_test(Duration::from_secs(10),tile_cache::CacheBudget::new(64));
+        write.store(key.clone(),0,Arc::new(vec![4;16]));
+        assert!(write.lookup(&key).is_none());assert_eq!(write.stats()["entries"],1);
     }
     #[test]
     fn exact_key_separates_bounds_selection_and_mask_and_joins_same_flight() {
         let cache = SourceCache::new(Duration::from_secs(10), tile_cache::CacheBudget::new(1024));
         let base = QueryKey {
-            identity: 0,
+            source: [0;32],filter:[0;32],epoch:[0;32],attribute_contract:ALL_NON_GEOMETRY_V1,
             bounds: [1, 2, 3, 4],
             selection: Some(sources::ZoomSelection {field:"category".into(), default:true, exceptions:vec!["forest".into()]}),
             simplification: None,
@@ -266,9 +370,12 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b));
         for other in [
             QueryKey {
-                identity: 1,
+                source: [1;32],
                 ..base.clone()
             },
+            QueryKey {filter:[1;32],..base.clone()},
+            QueryKey {epoch:[1;32],..base.clone()},
+            QueryKey {attribute_contract:2,..base.clone()},
             QueryKey {
                 bounds: [1, 2, 3, 5],
                 ..base.clone()

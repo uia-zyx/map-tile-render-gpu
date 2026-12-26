@@ -141,6 +141,25 @@ try{
  await until('document.querySelector(".connections-panel")?.textContent.includes("Database connections")','English catalog');
  assert.ok(await evaluate('document.querySelector(".connections-panel").textContent.includes("Check all connections")'));
  assert.ok(await evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1'));
+ // The existing native multi-source fixture has real PostGIS layers.
+ const cacheProject=base+'/api/projects/multi';
+ const source=await fetch(cacheProject+'/composite/0/0/0.png',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({layers:[{id:'a'}],renderer:'cpu',recover_sources:true,fresh:true})});
+ assert.ok(source.ok&&!source.headers.get('X-Map-Partial'));
+ const before=(await (await fetch(cacheProject+'/healthz')).json()).postgis_query_cache.invalidations;
+ await viewport(390,844);
+ await evaluate("localStorage.setItem('map-tile-gpu.language','ru');true");
+ await navigate('/studio?project=multi&workspace=data');
+ await until('!!document.querySelector(".data-advanced summary")','query cache settings');
+ await clickText('.data-advanced summary','Настройки проекта');
+ await until('!!document.querySelector("[data-testid=project-query-cache] select")','query cache source selector');
+ await evaluate('document.querySelector("[data-testid=project-query-cache]").scrollIntoView({block:"start"});true');
+ await screenshot('query-cache-ru-mobile');
+ await clickText('[data-testid=project-query-cache] button','Очистить кеш запросов источника');
+ await until('document.querySelector("[data-testid=project-query-cache] [role=status]")?.textContent.includes("Удалено ответов:")','query cache targeted clear feedback');
+ const after=(await (await fetch(cacheProject+'/healthz')).json()).postgis_query_cache.invalidations;
+ assert.equal(after,before+1);
+ assert.ok(await evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1'));
+ console.log('ACTUAL POSTGIS QUERY CACHE UI targeted source clear: PASS');
  assert.deepEqual(exceptions,[]);
  console.log('ACTUAL STUDIO independent PostGIS aliases, failed connection, selected GPKG import, save project, desktop/mobile RU/EN: PASS');
 }finally{
