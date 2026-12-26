@@ -20,7 +20,8 @@ Each accepted block is bounded to 8,000 features, 6 MiB SQL response and
 32 MiB shared source-cache budget. The immutable encoded native envelopes
 are indexed by xmin. Child selection is exact only where each eligible
 geometry envelope is wholly inside the query rectangle or definitely
-disjoint; ambiguous crossings or numerical boundary cases fall back to SQL.
+disjoint, or the native 2D topology proof below succeeds. Numerical ambiguity,
+invalid/unsupported geometry and exceeded proof budgets use exact SQL.
 A request whose query rectangle equals the original parent coverage needs
 no further spatial predicate. No approximation or clipping of rounded
 GeoJSON is used to infer child membership. Raw parent query failure or
@@ -86,14 +87,45 @@ remain freshly built. Default mode is unchanged. The parent hit propagates origi
 the existing render lineage hook; enabling persisted final PNGs with parent
 blocks requires testing all lineage paths, including standalone layers.
 
-## Next stages (not implemented here)
+## Native line/polygon crossing proof (v2 parent payload)
 
-- Exact native geometry intersection index, including crossing roads and
-  polygons, with parity and native precision verification. Do not treat
-  rounded WGS84 GeoJSON as native topology. Current ambiguous cases fall back.
-- Whole-territory configurable bands (z1–6 overview, z7–10, z11–14 detailed
-  shards), budgeted subdivision, cancellable prefetch, per-source coverage
-  report. Low-resolution overview is not a full-resolution child source.
+The raw parent SQL carries original 2D native EWKB (base64 on the wire, binary
+in the block), native envelope, PostGIS validity flag and GEOS version. The
+renderer still uses the **same complete original renderer GeoJSON** selected
+by child SQL; it never clips/simplifies native geometry for the output. Points
+use the existing envelope proof; valid XY lines/polygons/multi-geometries may
+use the [GEOS C API](https://libgeos.org/usage/c_api/) on original EWKB. A fixed
+system `libgeos_c` library must provide supported GEOS 3.11–3.14 and reentrant
+rectangle/predicate APIs; server GEOS must report the same supported major
+family. Unknown versions, missing symbols, invalid or non-XY/curved/collection
+geometries never receive a positive local proof. Each candidate is checked
+again for native SRID, type, dimension and validity.
+
+The exact native search rectangle lies between a conservative inner and outer
+rectangle (1 mm EPSG:3857 or 1e-9 degrees EPSG:4326). Native geometry intersecting
+inner is included; geometry disjoint from outer is excluded. Boundary-only
+intersection, any predicate error or uncertain case falls back to original
+indexed PostGIS query for the entire child. Up to 256 topology proofs / 2 MiB
+EWKB per child and 512 KiB per feature; above bounds fall back. Existing
+8,000-feature / 6 MiB parent response / 8 MiB compact block limits include
+EWKB now; larger parents may fall back earlier, never silently truncate.
+Health counters `native_geometry_proofs` and `local_geos_version` distinguish
+actual geometry proof from simple envelope-based cache hits.
+
+Managed disk marker/checksum/quota/generation/TTL are unchanged. The v2 block
+key includes the new format, so v1 blocks cannot be mistaken for native EWKB;
+old managed files expire/evict normally and the first v2 request refills the
+block. No database reimport or new database index. Actual supported GEOS pair
+is reported by the native fixture; other supported-version combinations use
+the conservative predicate with SQL fallback, not an unrestricted promise of
+all geometries or all DB/GEOS versions.
+
+## Next stages (not implemented here)
+- Whole-territory configurable bands (z1–6 overview, z7–10 intermediate,
+  z11–14 detailed shards with descendants to z20), budgeted adaptive subdivision
+  into finer complete raw shards and cancellable prefetch with per-source
+  coverage report. An overview/simplified layer has a separate exact query key
+  and is never treated as full-resolution source coverage for finer children.
   Never fetch a whole planet's raw geometry at z1.
 - Explicit full-region asynchronous preparation with progress and cancellation,
   automatic finer block subdivision after density limits, and UI controls.

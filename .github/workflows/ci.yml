@@ -92,6 +92,25 @@ jobs:
           CREATE TABLE map_tile_test.parent_wgs84 AS SELECT id,name,tags,ST_Transform(geom,4326)::geometry(Point,4326) AS geom FROM map_tile_test.parent_base;
           CREATE TABLE map_tile_test.parent_cross (id text,geom geometry(LineString,3857));
           INSERT INTO map_tile_test.parent_cross VALUES ('road',ST_Transform(ST_GeomFromText('LINESTRING(37.50 54.2031,37.71 54.2031)',4326),3857));
+          -- Exact original 2D topology: crossing line/polygon, holes and
+          -- multi-geometries; the enclosing donut must NOT match the child.
+          CREATE TABLE map_tile_test.parent_geom (id text,geom geometry(Geometry,3857));
+          INSERT INTO map_tile_test.parent_geom SELECT id,ST_Transform(ST_GeomFromText(wkt,4326),3857) FROM (VALUES
+            ('road','LINESTRING(37.50 54.2031,37.71 54.2031)'),
+            ('cross_poly','POLYGON((37.59 54.195,37.615 54.195,37.615 54.211,37.59 54.211,37.59 54.195),(37.6029 54.2029,37.6029 54.2033,37.6032 54.2033,37.6032 54.2029,37.6029 54.2029))'),
+            ('donut','POLYGON((37.58 54.19,37.63 54.19,37.63 54.22,37.58 54.22,37.58 54.19),(37.592 54.195,37.592 54.211,37.614 54.211,37.614 54.195,37.592 54.195))'),
+            ('multi','MULTIPOLYGON(((37.6028 54.2028,37.603 54.2028,37.603 54.2030,37.6028 54.2030,37.6028 54.2028)),((37.62 54.215,37.625 54.215,37.625 54.218,37.62 54.218,37.62 54.215)))'),
+            ('multi_line','MULTILINESTRING((37.59 54.20335,37.62 54.20335),(37.62 54.215,37.625 54.218))')
+          ) AS f(id,wkt);
+          CREATE TABLE map_tile_test.parent_geom4326 AS SELECT id,ST_Transform(geom,4326)::geometry(Geometry,4326) AS geom FROM map_tile_test.parent_geom;
+          CREATE TABLE map_tile_test.parent_near (id text,geom geometry(LineString,3857));
+          -- z18 x158453 y83917, 1200 px padded native west bound. This line
+          -- is inside by 0.1 mm, but not inside the conservative 1 mm inner.
+          INSERT INTO map_tile_test.parent_near VALUES
+            ('boundary',ST_GeomFromText('LINESTRING(4185127.945912647 7208000,4185127.945912647 7209400)',3857)),
+            ('visible',ST_Transform(ST_GeomFromText('LINESTRING(37.50 54.2031,37.71 54.2031)',4326),3857));
+          CREATE TABLE map_tile_test.parent_invalid (id text,geom geometry(Polygon,3857));
+          INSERT INTO map_tile_test.parent_invalid VALUES ('bowtie',ST_Transform(ST_GeomFromText('POLYGON((37.6028 54.2028,37.6034 54.2034,37.6028 54.2034,37.6034 54.2028,37.6028 54.2028))',4326),3857));
           CREATE TABLE map_tile_test.parent_dense (id text,geom geometry(Point,3857));
           INSERT INTO map_tile_test.parent_dense SELECT 'dense-'||i,ST_Transform(ST_SetSRID(ST_MakePoint(37.56,54.20),4326),3857) FROM generate_series(1,8001)i;
           INSERT INTO map_tile_test.parent_dense VALUES ('target',ST_Transform(ST_SetSRID(ST_MakePoint(37.6031,54.2031),4326),3857));
@@ -99,13 +118,14 @@ jobs:
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
           GRANT SELECT ON map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.zoom_features,map_tile_test.zoom_literal,map_tile_test.inspect_places,map_tile_test.parsed_features TO map_reader;
           GRANT SELECT ON public.pg_stat_statements TO map_reader;
-          GRANT SELECT ON map_tile_test.parent_base,map_tile_test.parent_detail,map_tile_test.parent_wgs84,map_tile_test.parent_cross,map_tile_test.parent_dense TO map_reader;
+          GRANT SELECT ON map_tile_test.parent_base,map_tile_test.parent_detail,map_tile_test.parent_wgs84,map_tile_test.parent_cross,map_tile_test.parent_dense,map_tile_test.parent_geom,map_tile_test.parent_geom4326,map_tile_test.parent_near,map_tile_test.parent_invalid TO map_reader;
           SQL
           export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"
           cargo test --locked sources::tests::postgis_integration_if_configured -- --nocapture
           cargo test --locked sources::tests::postgis_zoom_budget_real_fixture_if_configured -- --nocapture
           cargo test --locked pg_pool::tests::actual_reset_and_reuse_if_configured -- --nocapture
           cargo test --locked sources::tests::postgis_bbox_plan_real_fixture_if_configured -- --nocapture
+          cargo test --locked parent_vector_cache::coverage_tests::native_geometry_predicate_real_if_configured -- --nocapture
           cargo test --locked catalog::tests::metadata_and_preview_real_readonly_fixture_if_configured -- --nocapture
           cargo test --locked live_projects::tests::project_catalog_real_readonly_fixture_if_configured -- --nocapture
           MAP_TILE_TEST_PG_STAT_STATEMENTS=1 MAP_POSTGIS_QUERY_CACHE_TTL_SECS=30 cargo test --locked live_projects::tests::postgis_query_cache_real_readonly_fixture_if_configured -- --nocapture
@@ -233,6 +253,7 @@ jobs:
       - run: |
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
           curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["backend"]=="cpu" and not x["hardware_confirmed"]'
+          curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; v=json.load(sys.stdin)["postgis_query_cache"]["parent"]["local_geos_version"]; assert v and v[0]==3 and 11<=v[1]<=14; print("Docker native GEOS C API:",v)'
           curl -fsS localhost:8080/ai/style/status | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["feature_compiled"] and not x["enabled"]'
           docker compose exec -T renderer sh -c 'test -w /app/projects && test -w /app/store/symbols && command -v glxinfo'
           # Exercise the actual final image entrypoint as the configured

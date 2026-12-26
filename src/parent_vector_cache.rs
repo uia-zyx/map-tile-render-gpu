@@ -1,11 +1,13 @@
 //! Opt-in bounded raw PostGIS parent blocks. Native envelope proof only: a
-//! child intersecting an ambiguous feature falls back to the exact SQL predicate.
+//! child intersecting an ambiguous feature uses native EWKB inner/outer proof or exact SQL.
 //! No rounded lon/lat clipping, no simplified data, no partial parent entries.
 use super::{sources,tile_cache::{ByteCache,CacheBudget,MIB},Shared,parent_vector_disk::{self,ParentDisk,BlockState},source_cache::SourceIdentity};
 use map_tile_render_gpu::tile::{Tile,ORIGIN};
 use geojson::{GeoJson,Feature};
 use std::{collections::{HashMap,HashSet},sync::{Arc,Mutex,Weak,atomic::{AtomicU64,AtomicUsize,Ordering}},time::{Duration,Instant}};
 use tokio::sync::Mutex as AsyncMutex;
+use super::parent_native_geos;
+use base64::{engine::general_purpose::STANDARD,Engine};
 use lru::LruCache;
 use std::num::NonZeroUsize;
 use map_tile_render_gpu::source_failure::{SourceFailure,SourceFailureKind};
@@ -17,9 +19,11 @@ const COOLDOWN:Duration=Duration::from_secs(10);
 const MAX_COOLDOWNS:usize=256;
 const PREFETCH_BUDGET:Duration=Duration::from_secs(8);
 const PREFETCH_ONE:Duration=Duration::from_secs(2);
-// Native envelope (4 f64s), exact encoded feature offset and length (2 u32s).
-const HEADER:usize=5;
-const ROW:usize=40;
+// Payload v2: native SRID tag, server GEOS version (3 bytes), count.
+// Each row: native envelope, full renderer JSON offset/length, native EWKB
+// offset/length, server-valid 2D linear flag and three reserved bytes.
+const HEADER:usize=8;
+const ROW:usize=52;
 #[derive(Clone,Copy,Debug)]
 pub(super) struct Settings{pub parent:u8,pub max:u8,pub ttl:Duration}
 pub(super) fn settings()->anyhow::Result<Option<Settings>>{
@@ -41,7 +45,7 @@ fn ancestor(tile:Tile,z:u8)->Option<Tile>{
     Tile::new(z,x,y).ok()
 }
 fn native_bbox(bounds:[f64;4],srid:u8)->Option<([f64;4],f64)>{
-    if srid==1{return Some((bounds,1e-12));}
+    if srid==1{return Some((bounds,1e-9));}
     // Same analytic spherical Mercator as PROJ, but require a conservative
     // 1 mm clearance at every boundary before trusting the local test.
     if srid!=2||bounds[1]<= -89.||bounds[3]>=89.{return None;}
@@ -52,21 +56,26 @@ fn feature_bytes(f:&Feature)->Vec<u8>{serde_json::to_vec(f).expect("parsed finit
 pub(super) fn canonicalize(j:&mut GeoJson){if let GeoJson::FeatureCollection(c)=j{c.features.sort_by_cached_key(feature_bytes);}}
 fn build(mut data:sources::PostgisTileData,at:u64)->Option<Vec<u8>>{
     let srid=match data.native_srid{4326=>1,3857=>2,_=>return None};
-    let GeoJson::FeatureCollection(c)=&mut data.geojson else{return None};
-    if c.features.len()>8000{return None;}
+    let geos=data.native_geos.as_deref().and_then(parent_native_geos::version).unwrap_or([0;3]);
+    let GeoJson::FeatureCollection(c)=&mut data.geojson else{return None};if c.features.len()>8000{return None;}
     let mut rows=Vec::with_capacity(c.features.len());
     for mut feature in c.features.drain(..){
         let meta=feature.foreign_members.take()?;
         let bounds:[f64;4]=serde_json::from_value(meta.get("_native_bounds")?.clone()).ok()?;
         if !bounds.iter().all(|v|v.is_finite())||bounds[0]>bounds[2]||bounds[1]>bounds[3]||feature.geometry.is_none(){return None;}
-        rows.push((bounds,feature_bytes(&feature)));
+        let valid=meta.get("_native_valid")?.as_bool()?;
+        let ewkb=match meta.get("_native_ewkb")?{serde_json::Value::Null=>Vec::new(),serde_json::Value::String(raw)=>STANDARD.decode(raw).ok()?,_=>return None};
+        rows.push((bounds,feature_bytes(&feature),ewkb,valid));
     }
     rows.sort_unstable_by(|a,b|a.0[0].total_cmp(&b.0[0]));
-    let mut block=Vec::new();block.extend(at.to_le_bytes());block.push(srid);block.extend((rows.len() as u32).to_le_bytes());
+    let mut block=Vec::new();block.extend(at.to_le_bytes());block.push(srid);block.extend(geos);block.extend((rows.len() as u32).to_le_bytes());
     let mut offset=HEADER+ROW*rows.len();
-    for (bbox,feature) in &rows{for v in bbox{block.extend(v.to_le_bytes());}block.extend((offset as u32).to_le_bytes());block.extend((feature.len() as u32).to_le_bytes());offset+=feature.len();if offset>BLOCK_BYTES{return None;}}
-    block.reserve_exact(offset+8-block.len());for(_,feature)in rows{block.extend(feature);}
-    Some(block)
+    for (bbox,feature,ewkb,valid) in &rows{for v in bbox{block.extend(v.to_le_bytes());}
+        block.extend((offset as u32).to_le_bytes());block.extend((feature.len() as u32).to_le_bytes());offset=offset.checked_add(feature.len())?;
+        block.extend((offset as u32).to_le_bytes());block.extend((ewkb.len() as u32).to_le_bytes());offset=offset.checked_add(ewkb.len())?;
+        block.extend([u8::from(*valid),0,0,0]);if offset>BLOCK_BYTES{return None;}
+    }
+    block.reserve_exact(offset+8-block.len());for(_,feature,ewkb,_)in rows{block.extend(feature);block.extend(ewkb);}Some(block)
 }
 fn feature_visible(f:&Feature,selection:Option<&sources::ZoomSelection>)->bool{
     let Some(s)=selection else{return true;};
@@ -78,29 +87,34 @@ fn feature_visible(f:&Feature,selection:Option<&sources::ZoomSelection>)->bool{
     let exception=property.and_then(|v|v.as_str()).is_some_and(|v|s.exceptions.iter().any(|e|e==v));
     s.default!=exception
 }
-fn read(block:&[u8],bbox:[f64;4],complete:bool,selection:Option<&sources::ZoomSelection>)->Option<GeoJson>{
-    let (b,e)=native_bbox(bbox,*block.first()?)?;
-    let count=u32::from_le_bytes(block.get(1..5)?.try_into().ok()?) as usize;if count>8000{return None;}
+fn read(block:&[u8],bbox:[f64;4],complete:bool,selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,usize)>{
+    let tag=*block.first()?;let (b,e)=native_bbox(bbox,tag)?;let srid=if tag==1{4326}else{3857};let server:[u8;3]=block.get(1..4)?.try_into().ok()?;
+    let count=u32::from_le_bytes(block.get(4..8)?.try_into().ok()?) as usize;if count>8000{return None;}
     let row_at=|i:usize|block.get(HEADER+i*ROW..HEADER+(i+1)*ROW);
     let coord=|row:&[u8],i:usize|f64::from_le_bytes(row[i*8..i*8+8].try_into().unwrap());
-    // Sorted xmin is an index over the encoded native envelopes. Exclude
-    // everything right of the child without decoding any attributes/geometry.
+    let word=|row:&[u8],at:usize|u32::from_le_bytes(row[at..at+4].try_into().unwrap()) as usize;
+    let slice=|start:usize,len:usize|block.get(start..start.checked_add(len)?);
     let end=if complete{count}else{let(mut lo,mut hi)=(0,count);while lo<hi{let mid=(lo+hi)/2;if coord(row_at(mid)?,0)<=b[2]+e{lo=mid+1;}else{hi=mid;}}lo};
-    let mut encoded=Vec::new();
+    let mut encoded=Vec::new();let mut proof=None;let mut proven=0;
     for i in 0..end{let row=row_at(i)?;let a=[coord(row,0),coord(row,1),coord(row,2),coord(row,3)];
         if !complete&&(a[2]<b[0]-e||a[3]<b[1]-e||a[1]>b[3]+e){continue;}
-        let start=u32::from_le_bytes(row[32..36].try_into().ok()?) as usize;let len=u32::from_le_bytes(row[36..40].try_into().ok()?) as usize;
-        let bytes=block.get(start..start.checked_add(len)?)?;
-        let f:Feature=serde_json::from_slice(bytes).ok()?;
-        if !feature_visible(&f,selection){continue;}
-        // If a nonempty feature's exact native bbox is fully inside the
-        // rectangle it necessarily intersects. A crossing envelope is not
-        // enough to prove intersection: use the original SQL, never guess.
-        if !complete&&!(a[0]>b[0]+e&&a[1]>b[1]+e&&a[2]<b[2]-e&&a[3]<b[3]-e){return None;}
+        let bytes=slice(word(row,32),word(row,36))?;
+        let f:Feature=serde_json::from_slice(bytes).ok()?;if !feature_visible(&f,selection){continue;}
+        if !complete{
+            // A server-validated nonempty 2D linear feature wholly inside
+            // certainly intersects. Unsupported/invalid potentially relevant
+            // features fall back even if their envelope is wholly inside.
+            if row[48]!=1{return None;}
+            if !(a[0]>b[0]+e&&a[1]>b[1]+e&&a[2]<b[2]-e&&a[3]<b[3]-e){
+                let ewkb=slice(word(row,40),word(row,44))?;if ewkb.is_empty(){return None;}
+                if proof.is_none(){proof=Some(parent_native_geos::Proof::new(server,srid,b,e)?);}
+                let intersects=proof.as_mut()?.classify(ewkb,a)?;proven+=1;if !intersects{continue;}
+            }
+        }
         encoded.push((bytes,f));
     }
     encoded.sort_unstable_by(|a,b|a.0.cmp(b.0));
-    Some(GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:encoded.into_iter().map(|(_,f)|f).collect(),foreign_members:None}))
+    Some((GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:encoded.into_iter().map(|(_,f)|f).collect(),foreign_members:None}),proven))
 }
 #[derive(Clone)]struct CoverageRow{id:String,key:Option<Key>,status:&'static str,reason:Option<&'static str>,source_ms:Option<u64>}
 #[derive(Clone)]struct Coverage{tile:Tile,rows:Vec<CoverageRow>,at:Instant}
@@ -117,7 +131,7 @@ fn failure_reason(error:&anyhow::Error)->&'static str{match error.downcast_ref::
 pub(super) struct ParentCache{
     config:Option<Settings>,disk:Option<Arc<ParentDisk>>,blocks:Mutex<ByteCache<Key>>,inflight:Mutex<HashMap<Key,Weak<AsyncMutex<()>>>>,
     coverage:Mutex<Option<Coverage>>,coverage_owner:AtomicUsize,cooldown:Mutex<Cooldowns>,cursor:Mutex<LruCache<Tile,usize>>,
-    hits:AtomicU64,ram_hits:AtomicU64,loads:AtomicU64,complete:AtomicU64,fallback:AtomicU64,prefetch:AtomicU64,cooldown_skips:AtomicU64,
+    hits:AtomicU64,ram_hits:AtomicU64,loads:AtomicU64,complete:AtomicU64,fallback:AtomicU64,prefetch:AtomicU64,cooldown_skips:AtomicU64,geometry_proofs:AtomicU64,
 }
 impl ParentCache{
     pub(super) fn configured(budget:Arc<CacheBudget>,public:bool)->anyhow::Result<Self>{
@@ -130,7 +144,7 @@ impl ParentCache{
     }
     pub(super) fn disabled(budget:Arc<CacheBudget>)->Self{Self::new(budget,None,None)}
     fn new(budget:Arc<CacheBudget>,config:Option<Settings>,disk:Option<Arc<ParentDisk>>)->Self{
-        Self{config,disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES,budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0)}
+        Self{config,disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES,budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0)}
     }
     pub(super) fn fork(&self,budget:Arc<CacheBudget>)->Self{Self::new(budget,self.config,self.disk.clone())}
     pub(super) fn enabled(&self)->bool{self.config.is_some()}
@@ -148,7 +162,7 @@ impl ParentCache{
     pub(super) fn stats(&self)->serde_json::Value{
         let (ram_entries,ram_bytes)={let blocks=self.blocks.lock().unwrap();(blocks.len(),blocks.bytes())};let coverage=self.coverage.lock().unwrap().clone();
         let plan=coverage.as_ref().map(|plan|{let rows=plan.rows.iter().map(|r|{let(status,reason)=self.live_row(r);(status,serde_json::json!({"id":r.id,"status":status,"reason":reason}))}).collect::<Vec<_>>();serde_json::json!({"tile":[u32::from(plan.tile.z),plan.tile.x,plan.tile.y],"checked_seconds_ago":plan.at.elapsed().as_secs(),"complete":!rows.is_empty()&&rows.iter().all(|(status,_)|*status=="ready"),"layers":rows.into_iter().map(|(_,j)|j).collect::<Vec<_>>()})});
-        serde_json::json!({"enabled":self.enabled(),"parent_zoom":self.config.map(|x|x.parent),"max_zoom":self.config.map(|x|x.max),"ttl_seconds":self.config.map(|x|x.ttl.as_secs()),"hits":self.hits.load(Ordering::Relaxed),"ram_hits":self.ram_hits.load(Ordering::Relaxed),"loads_started":self.loads.load(Ordering::Relaxed),"complete_blocks":self.complete.load(Ordering::Relaxed),"fallbacks":self.fallback.load(Ordering::Relaxed),"prefetch_sources":self.prefetch.load(Ordering::Relaxed),"cooldown_skips":self.cooldown_skips.load(Ordering::Relaxed),"cooldown_seconds":COOLDOWN.as_secs(),"ram_entries":ram_entries,"ram_bytes":ram_bytes,"max_bytes_per_scope":MAX_BYTES,"max_entries_per_scope":MAX_ENTRIES,"disk":self.disk.as_ref().map(|d|d.stats()).unwrap_or_else(||serde_json::json!({"available":false})),"coverage":plan})
+        serde_json::json!({"enabled":self.enabled(),"parent_zoom":self.config.map(|x|x.parent),"max_zoom":self.config.map(|x|x.max),"ttl_seconds":self.config.map(|x|x.ttl.as_secs()),"hits":self.hits.load(Ordering::Relaxed),"ram_hits":self.ram_hits.load(Ordering::Relaxed),"loads_started":self.loads.load(Ordering::Relaxed),"complete_blocks":self.complete.load(Ordering::Relaxed),"fallbacks":self.fallback.load(Ordering::Relaxed),"prefetch_sources":self.prefetch.load(Ordering::Relaxed),"cooldown_skips":self.cooldown_skips.load(Ordering::Relaxed),"cooldown_seconds":COOLDOWN.as_secs(),"native_geometry_proofs":self.geometry_proofs.load(Ordering::Relaxed),"local_geos_version":parent_native_geos::local_version(),"ram_entries":ram_entries,"ram_bytes":ram_bytes,"max_bytes_per_scope":MAX_BYTES,"max_entries_per_scope":MAX_ENTRIES,"disk":self.disk.as_ref().map(|d|d.stats()).unwrap_or_else(||serde_json::json!({"available":false})),"coverage":plan})
     }
     fn join(&self,k:&Key)->Arc<AsyncMutex<()>>{let mut map=self.inflight.lock().unwrap();map.retain(|_,v|v.strong_count()>0);if let Some(lock)=map.get(k).and_then(Weak::upgrade){return lock;}let lock=Arc::new(AsyncMutex::new(()));map.insert(k.clone(),Arc::downgrade(&lock));lock}
     fn ram(&self,k:&Key)->Option<Arc<Vec<u8>>>{let b=self.blocks.lock().unwrap().get_fresh(k)?;let ms=parent_vector_disk::source_timestamp(&b)?;if self.current(k,ms,true)!=BlockState::Current{self.blocks.lock().unwrap().remove(k);return None;}self.ram_hits.fetch_add(1,Ordering::Relaxed);Some(b)}
@@ -189,7 +203,7 @@ impl ParentCache{
         let key=self.key(app,idx,tile)?;let coverage=key.parent.lonlat_bounds(PADDING);
         if !contains(coverage,bbox){self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
         let result=if let Some(block)=self.obtain(app,idx,&key).await{
-            let result=block.get(8..).and_then(|b|read(b,bbox,coverage==bbox,selection));let at=self.ready(&key,&block,if result.is_none(){Some("child_exact_query")}else{None});result.zip(at)
+            let result=block.get(8..).and_then(|b|read(b,bbox,coverage==bbox,selection));let at=self.ready(&key,&block,if result.is_none(){Some("child_exact_query")}else{None});result.zip(at).map(|((j,count),at)|{self.geometry_proofs.fetch_add(count as u64,Ordering::Relaxed);(j,at)})
         }else{None};
         if result.is_some(){self.hits.fetch_add(1,Ordering::Relaxed);}else{self.fallback.fetch_add(1,Ordering::Relaxed);}result
     }
@@ -246,6 +260,22 @@ impl ParentCache{
     use super::*;
     fn block()->Arc<Vec<u8>>{let mut b=parent_vector_disk::now_ms().unwrap().to_le_bytes().to_vec();b.extend([1,0,0,0,0]);Arc::new(b)}
     fn key(prefix:String,filter:u8,revision:u64,tile:Tile)->Key{let name=parent_vector_disk::block_name(&prefix,&[filter;32],&[3;32],revision,tile);Key{prefix,name,revision,parent:tile}}
+    #[tokio::test]async fn native_geometry_predicate_real_if_configured(){
+        let Ok(dsn)=std::env::var("MAP_TILE_TEST_POSTGIS_DSN")else{return};
+        let child=Tile::new(18,158453,83917).unwrap();let parent=Tile::new(14,child.x>>4,child.y>>4).unwrap();let bbox=child.lonlat_bounds(PADDING);let coverage=parent.lonlat_bounds(PADDING);
+        let local=parent_native_geos::local_version().expect("native CI GEOS C API required for topology proof");
+        for table in ["map_tile_test.parent_geom","map_tile_test.parent_geom4326"]{
+            let data=sources::postgis_parent_data(&dsn,table,"geom",coverage,None).await.unwrap();let server=data.native_geos.clone().expect("PostGIS GEOS version");
+            let block=build(data,parent_vector_disk::now_ms().unwrap()).unwrap();let (selected,count)=read(&block[8..],bbox,false,None).expect("ordinary native topology must be provable");
+            assert!(count>=5,"must prove both inclusion and hole exclusion: {count}");let mut exact=sources::postgis_geojson_data(&dsn,table,"geom",bbox).await.unwrap().geojson;canonicalize(&mut exact);
+            let GeoJson::FeatureCollection(c)=&selected else{panic!("features")};let mut ids=c.features.iter().map(|f|f.properties.as_ref().unwrap()["id"].as_str().unwrap()).collect::<Vec<_>>();ids.sort_unstable();assert_eq!(ids,vec!["cross_poly","multi","multi_line","road"]);
+            assert_eq!(serde_json::to_vec(&selected).unwrap(),serde_json::to_vec(&exact).unwrap(),"complete renderer geometries and typed attrs must match exact child SQL");
+            println!("NATIVE GEOS EXACT: {table} PostGIS GEOS {server}, renderer {local:?}, {count} local decisions, all 4 exact IDs/full geometry; donut excluded");
+        }
+        let data=sources::postgis_parent_data(&dsn,"map_tile_test.parent_near","geom",coverage,None).await.unwrap();let block=build(data,parent_vector_disk::now_ms().unwrap()).unwrap();assert!(read(&block[8..],bbox,false,None).is_none(),"near boundary must use exact child SQL");
+        match sources::postgis_parent_data(&dsn,"map_tile_test.parent_invalid","geom",coverage,None).await{Ok(data)=>{let block=build(data,parent_vector_disk::now_ms().unwrap()).unwrap();assert!(read(&block[8..],bbox,false,None).is_none(),"server-invalid child geometry cannot be accepted by local proof");},Err(_)=>{/* parent invalid query rejected; original exact child SQL retained */}}
+        println!("NATIVE GEOS FALLBACK: near-boundary and invalid rejected");
+    }
     #[tokio::test]async fn managed_eviction_expiry_revision_and_cooldown_are_live(){
         let t=tempfile::tempdir().unwrap();let ttl=Duration::from_secs(30);let disk=ParentDisk::test_open(t.path().join("vectors"),100,ttl);let c=ParentCache::new(CacheBudget::new(1024),Some(Settings{parent:14,max:20,ttl}),Some(disk.clone()));let tile=Tile::new(14,1,1).unwrap();let prefix=parent_vector_disk::source_prefix(Some("one"),&[1;32]);let a=key(prefix.clone(),1,0,tile);let b=key(prefix.clone(),2,0,tile);let third=key(prefix.clone(),3,0,tile);let raw=block();let ms=parent_vector_disk::source_timestamp(&raw).unwrap();
         assert!(disk.store(a.prefix.clone(),a.revision,a.name.clone(),raw.clone()).await);assert!(c.insert_ram(&a,raw.clone()).is_some());

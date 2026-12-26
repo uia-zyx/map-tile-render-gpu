@@ -20,7 +20,7 @@ fn owned_temp(s:&str)->bool{s.strip_prefix(TEMP).is_some_and(|p|p.len()==12&&p.b
 fn checksum(name:&str,data:&[u8])->[u8;32]{let mut h=Sha256::new();h.update((name.len() as u64).to_le_bytes());h.update(name.as_bytes());h.update(data);{let value=h.finalize();let mut out=[0;32];out.copy_from_slice(&value);out}}
 pub(super) fn source_prefix(project:Option<&str>,source:&[u8;32])->String{hash(&[b"parent-source-v1",if project.is_some(){b"project"}else{b"server"},project.unwrap_or_default().as_bytes(),source])}
 pub(super) fn block_name(prefix:&str,filter:&[u8;32],epoch:&[u8;32],revision:u64,tile:map_tile_render_gpu::tile::Tile)->String{
-    format!("{}.{}.bin",prefix,hash(&[b"raw-native-envelope-1200-v1",filter,epoch,&revision.to_le_bytes(),&[tile.z],&tile.x.to_le_bytes(),&tile.y.to_le_bytes()]))
+    format!("{}.{}.bin",prefix,hash(&[b"raw-native-ewkb-1200-v2",filter,epoch,&revision.to_le_bytes(),&[tile.z],&tile.x.to_le_bytes(),&tile.y.to_le_bytes()]))
 }
 pub(super) fn now_ms()->Option<u64>{SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis().try_into().ok()}
 pub(super) fn source_timestamp(bytes:&[u8])->Option<u64>{Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?))}

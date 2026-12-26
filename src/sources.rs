@@ -496,7 +496,10 @@ fn spatial_query_filtered_with_simplification(
 }
 fn spatial_query_with_native_bounds(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool)->String{
     let filter = predicate.map(|p| format!(" AND {p}")).unwrap_or_default();
-    let native=if native_bounds {format!(r#", '_native_bounds', jsonb_build_array(ST_XMin(Box3D(t."{geom}")),ST_YMin(Box3D(t."{geom}")),ST_XMax(Box3D(t."{geom}")),ST_YMax(Box3D(t."{geom}")))"#)}else{String::new()};
+    // Native 2D topology is separate from unchanged full renderer GeoJSON.
+    // Validity is evaluated once per raw parent fill; flags=0 avoids notices.
+    let native=if native_bounds {format!(r#", '_native_bounds', jsonb_build_array(ST_XMin(Box3D(t."{geom}")),ST_YMin(Box3D(t."{geom}")),ST_XMax(Box3D(t."{geom}")),ST_YMax(Box3D(t."{geom}"))), '_native_valid', CASE WHEN ST_NDims(t."{geom}")=2 AND GeometryType(t."{geom}") IN ('POINT','LINESTRING','POLYGON','MULTIPOINT','MULTILINESTRING','MULTIPOLYGON') THEN ST_IsValid(t."{geom}",0) ELSE false END, '_native_ewkb', CASE WHEN ST_NDims(t."{geom}")=2 AND GeometryType(t."{geom}") IN ('LINESTRING','POLYGON','MULTIPOINT','MULTILINESTRING','MULTIPOLYGON') THEN replace(encode(ST_AsEWKB(t."{geom}"),'base64'),chr(10),'') ELSE NULL END"#)}else{String::new()};
+    let geos=if native_bounds {", postgis_geos_version()"}else{""};
     let geometry = match simplify_parameter {
         Some(i) => format!(r#"ST_SimplifyPreserveTopology(t."{geom}",${i}::float8)"#),
         None => format!(r#"t."{geom}""#),
@@ -526,7 +529,7 @@ stats AS (
 )
 SELECT n, total,
   (SELECT jsonb_build_object('type','FeatureCollection','features',COALESCE(jsonb_agg(feature),'[]'::jsonb))::text
-    FROM matched WHERE stats.n < $7 AND stats.total <= $8) AS collection
+    FROM matched WHERE stats.n < $7 AND stats.total <= $8) AS collection{geos}
 FROM stats
 "#
     )
@@ -577,6 +580,7 @@ pub struct PostgisTileData {
     pub geojson: GeoJson,
     pub bytes: Vec<u8>,
     pub native_srid: i32,
+    pub native_geos: Option<String>,
 }
 
 pub fn parse_postgis_tile(bytes: &[u8]) -> Result<GeoJson> {
@@ -674,7 +678,7 @@ pub async fn postgis_geojson_filtered_zoom_simplified_data(
     )
     .await
 }
-/// Bounded raw parent read. The extra native envelope is only internal; no
+/// Bounded raw parent read. Native envelope, validity and EWKB are internal; no
 /// simplification or feature-zoom predicate is applied. Static catalog filters remain.
 pub async fn postgis_parent_data(dsn:&str,table:&str,geom:&str,bbox:[f64;4],catalog_filter:Option<(&TableRef,Option<&FilterExpr>)>)->Result<PostgisTileData>{
     postgis_geojson_impl(dsn,table,geom,bbox,catalog_filter,None,None,true).await
@@ -790,7 +794,7 @@ async fn postgis_geojson_impl(
         let result = parse_postgis_tile(collection.as_bytes())?;
         decode_stage.finish("ok");
         tx.commit().await.map_err(|e| driver_failure(e,DriverPhase::Query,"PostGIS transaction completion failed"))?;
-        Ok::<PostgisTileData, anyhow::Error>(PostgisTileData { geojson: result, bytes: collection.into_bytes(), native_srid:srid })
+        Ok::<PostgisTileData, anyhow::Error>(PostgisTileData { geojson: result, bytes: collection.into_bytes(), native_srid:srid, native_geos:if native_bounds{row.try_get(3).ok()}else{None} })
     }).await;
     match outcome {
         Ok(Ok(data))=>{
