@@ -1,5 +1,5 @@
-<h1 align="center">Map Tile Studio</h1>
-<p align="center"><strong>Map Tile Render GPU — независимый картографический сервер и студия на Rust</strong></p>
+<h1 align="center">RustMap Studio</h1>
+<p align="center"><strong>Независимый картографический сервер и студия на Rust</strong></p>
 <p align="center">Rust · wgpu · PostGIS · GDAL · OpenLayers · React</p>
 <p align="center"><a href="README.en.md" lang="en">English documentation</a></p>
 <p align="center">
