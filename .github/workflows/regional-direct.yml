@@ -156,7 +156,8 @@ jobs:
           p=json.load(open(sys.argv[1]))
           q=p["postgis_query_cache"]; assert q["enabled"] and q["mode"]=="read-write" and q["ttl_seconds"]==30 and q["disk_miss_reuse"]
           assert q["parent"]["enabled"] and q["parent"]["parent_zoom"]==1 and q["parent"]["max_zoom"]==20
-          assert [(b["min_zoom"],b["max_zoom"]) for b in q["parent"]["bands"]]==[(1,3),(4,7),(8,11),(12,13),(14,20)]
+          assert [(b["min_zoom"],b["max_zoom"]) for b in q["parent"]["bands"]]==[(1,3),(4,7),(8,11),(12,15),(16,20)]
+          assert q["parent"]["interactive_policy"]=="background" and q["tight_polygon_bounds"]
           assert q["auto_batch"]
           assert q["parent"]["disk"]["available"]
           assert p["disk_tile_cache"]["enabled"] and p["disk_tile_cache"]["mode"]=="read-write"

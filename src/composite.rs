@@ -501,7 +501,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 && tile.z <= cfg.max_zoom
                 && cfg.scale_range().includes(scale)
         }).collect::<Vec<_>>();
-    if !recovery.fresh && s.source_cache.parent.affects_render(s) {let _=tokio::time::timeout(std::time::Duration::from_secs(9),s.source_cache.parent.prefetch(s,tile,&requests)).await;}
+    if !recovery.fresh && s.source_cache.parent.affects_render(s) && !s.source_cache.parent.background() {let _=tokio::time::timeout(std::time::Duration::from_secs(9),s.source_cache.parent.prefetch(s,tile,&requests)).await;}
     let requested=requests.len();let mut issues=Vec::new();
     let memo=(recovery.enabled||recovery.track_source_age).then(||Arc::new(source_cache::FailureMemo::default()));
     // Compatible catalog-bound visible layers can share a native spatial
@@ -518,7 +518,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
             if style.spatial_mask.is_some()||source_cache::overview_bbox_threshold(style,tile.z,l.cfg.postgis_simplify_m).is_some(){continue;}
             let bounds=tile.lonlat_bounds(style.query_padding_for_zoom(tile.z).max(SHARED_QUERY_PADDING));
             let zoom=style.feature_zoom.as_ref().map(|r|(r,tile.z));
-            if let Some(key)=source_cache::GroupKey::for_layer(l,bounds,zoom,s.source_cache.auto_batch()){
+            if let Some(key)=source_cache::GroupKey::for_layer(l,bounds,if s.source_cache.tight_bounds_enabled(){source_cache::tight_polygon_bounds(style,tile,bounds,l.cfg.postgis_simplify_m)}else{None},zoom,s.source_cache.auto_batch()){
                 eligible.entry(key).or_default().push(*idx);
             }
         }
@@ -1052,6 +1052,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         if let (Some((disk,k)),Some(ticket))=(persistent,ticket){disk.store_with_age(k,ticket,bytes.clone(),oldest_query_hit).await;}
         else if let Some(key)=key{s.cache.lock().unwrap().put(key,bytes.clone());}
         None};
+    if receipt.is_none()&&!recovery.fresh{super::parent_vector_cache::ParentCache::schedule_background(s,tile);}
     Ok((bytes,false,receipt))
 }
 

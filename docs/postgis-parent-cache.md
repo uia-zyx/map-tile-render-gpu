@@ -160,3 +160,42 @@ Health adds `bands`, `adaptive_loads`, `adaptive_hits`,
 `uncovered_fallbacks`, and `probe_timeouts` under
 `postgis_query_cache.parent`. Distinguish wide-request fallbacks and incomplete
 dense regions from verified child reuse. No new indexes or database import.
+
+## Interactive priority (examples/default Compose)
+
+`MAP_POSTGIS_PARENT_INTERACTIVE_POLICY=background` makes cold parent misses
+fall back immediately to the exact visible-source query. Existing complete
+blocks still use the same local native geometry membership proof. The parent
+cache is filled opportunistically after a successful complete composite: one
+process-wide idle worker, no HTTP queue slot, one bounded 1.5-second native
+read per wake, no waiting for a renderer permit. If foreground is busy,
+background work is skipped; a new foreground job can preempt an in-flight optional read. `eager` keeps the historical synchronous policy
+for controlled preparation/testing. Dense rejected blocks have 120-second
+cooldown (source revision fences it), and a later idle descendant may attempt
+a smaller complete block. No partial parent block is considered valid.
+
+Example hierarchy starts `1,4,8,12,16`, inclusive non-overlapping bands
+1–3, 4–7, 8–11, 12–15, 16–20. Only layers whose current saved visibility and
+zoom/scale range intersect **that band** are planned; latent layers in the
+same band are allowed, z16-only layers cannot enter z4. No full-world preload;
+low bands may have no complete raw blocks. Direct exact leaf reads and style
+filters are always independent of speculative density/byte caps.
+
+A union that actually exceeds its 8,000-feature/6 MiB budget is bypassed for
+120 seconds for the same authorized source/filter/BBOX identity and briefly
+(10s) for the same predicate family and comparable extent. This is only an
+optimization hint; direct leaf reads remain complete and expensive unions do
+not repeat on every preview. Logs distinguish `parent_probe`, `group_batch`,
+`direct_tile`; count-first speculative rejection does not serialize geometry,
+so `bytes_measured=false` on those logs.
+
+`MAP_POSTGIS_TIGHT_POLYGON_BOUNDS=1` (disable with 0 for comparison) avoids
+unused 1200px shared-symbol halos when labels are inactive and the source
+transaction verifies a declared EPSG:3857 polygon/multipolygon column.
+Conservative 256/512/1024 px paint footprint includes style aggregation and
+simplification margin; full qualifying geometries are returned unchanged.
+Point, mixed, unknown, label-active, masked or source-simplified cases retain
+the original bounds. No row truncation, no changes to source tables, no
+new indexes. Truly oversized **visible** ordinary reads still return a typed
+budget error under the ordinary 20,000/32 MiB cap; larger bounded geometry
+transport/processing is a separate stage.

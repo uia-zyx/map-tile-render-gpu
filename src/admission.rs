@@ -208,6 +208,9 @@ pub(crate) fn global() -> Arc<Admission> {
 }
 pub(crate) fn active_limit() -> usize { global().config.active }
 pub(crate) fn snapshot() -> Value { global().snapshot() }
+/// Background parent fill must never enter or wait in the HTTP admission queue.
+/// Foreground keeps priority; this is a snapshot, not an admission lease.
+pub(crate) fn background_idle()->bool {let a=global();let s=a.state.lock().unwrap();s.active==0&&s.interactive.is_empty()&&s.bulk.is_empty()}
 
 tokio::task_local! { static ACTIVE_LEASE: Arc<Lease>; }
 /// An export producer outlives the HTTP handler. Retain the same admission

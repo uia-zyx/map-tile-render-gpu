@@ -1,0 +1,110 @@
+"""Disposable native PostGIS: 20k+ off-screen polygons, 2,895 big line
+features, exact union fallback, concurrent preview and background-band policy.
+No external DB or user data. Do not rely on timing alone: assert SQL counts,
+cache counters, request-correlated logs, nonpartial and exact PNG.
+"""
+import concurrent.futures,contextlib,json,math,os,pathlib,socket,subprocess,sys,tempfile,time,urllib.request
+binary=pathlib.Path(sys.argv[1]).resolve();db=sys.argv[2];lon,lat=37.6031,54.2031
+
+def xy(z):return int((lon+180)/360*(1<<z)),int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*(1<<z))
+def stats(table,operation=None):
+    sql=f"SELECT COALESCE(sum(calls),0)::bigint FROM pg_stat_statements WHERE query LIKE '%WITH search AS MATERIALIZED%' AND query LIKE '%{table}%' AND query NOT LIKE '%pg_stat_statements%'"
+    if operation=='parent':sql+=" AND query LIKE '%ST_XMin(Box3D%'"
+    elif operation=='group':sql+=" AND query LIKE '%_query_members%'"
+    return int(subprocess.check_output(['docker','exec',db,'psql','-XAt','-U','postgres','-d','map_test','-c',sql],text=True).strip())
+
+def req(base,path,body=None,method=None):
+    q=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),method=method,headers={'Content-Type':'application/json'})
+    with urllib.request.urlopen(q,timeout=60) as r:return r.headers,r.read()
+
+def obj(base,path,body=None,method=None):return json.loads(req(base,path,body,method)[1])
+def health(base,scope):return obj(base,scope+'/healthz')['postgis_query_cache']
+def render(base,scope,z,ids,fresh=False):
+    x,y=xy(z);body={'renderer':'cpu','layers':[{'id':i,'opacity':1} for i in ids],'recover_sources':True,'fresh':fresh}
+    started=time.perf_counter();h,png=req(base,scope+f'/composite/{z}/{x}/{y}.png',body);assert h.get('x-map-cache')=='MISS';return png,int(h['x-map-request-id']),bool(h.get('x-map-partial')),1000*(time.perf_counter()-started)
+def events(root):
+    return [v['fields'] for line in (root/'server.log').read_text().splitlines() if line.startswith('{') for v in [json.loads(line)] if v.get('target')=='map_observability']
+def await_pred(fn,seconds=4):
+    end=time.monotonic()+seconds
+    while time.monotonic()<end:
+        v=fn()
+        if v:return v
+        time.sleep(.05)
+    raise AssertionError('condition did not resolve')
+@contextlib.contextmanager
+def server(root,tight=1,parent='off',batch=1):
+    with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+    base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_TILE_TEST_POSTGIS_DSN'}
+    env.update(MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_POSTGIS_QUERY_CACHE_TTL_SECS='0',MAP_POSTGIS_AUTO_BATCH=str(batch),MAP_POSTGIS_TIGHT_POLYGON_BOUNDS=str(tight),MAP_DISK_TILE_CACHE_MODE='off',MAP_POSTGIS_PARENT_ZOOM=parent,MAP_POSTGIS_PARENT_INTERACTIVE_POLICY='background',MAP_POSTGIS_PARENT_DISK_DIR=str(root/'parent-cache'),MAP_POSTGIS_PARENT_DISK_MAX_MIB='32',MAP_POSTGIS_QUERY_CACHE_EPOCH='hotfix-fixture',MAP_RENDER_MAX_ACTIVE='2',MAP_RENDER_QUEUE_WAIT_MS='2000',MAP_LOG_LEVEL='debug',MAP_LOG_FORMAT='json')
+    env.pop('RUST_LOG',None)
+    with (root/'server.log').open('w+') as log:
+        proc=subprocess.Popen([str(binary)],cwd=root,env=env,stdout=log,stderr=log)
+        try:
+            for _ in range(150):
+                assert proc.poll() is None
+                try:
+                    if obj(base,'/healthz')['status']=='ok':break
+                except OSError:pass
+                time.sleep(.15)
+            else:raise AssertionError('renderer readiness')
+            yield base
+        except BaseException:
+            log.seek(0); print(log.read()[-15000:]);raise
+        finally:proc.terminate();proc.wait(timeout=10)
+
+def install(base,scope,sources,nodes):
+    obj(base,scope,{'title':scope.split('/')[-1],'clone_configured':False},'POST');obj(base,scope,{'title':scope.split('/')[-1],'sources':sources,'nodes':nodes},'PUT')
+def source(id,table):return {'kind':'catalog','id':id,'source_id':'fixture','table_id':table}
+def node(id,src,style,minz=0,maxz=22,value=None):
+    n={'kind':'layer','id':id,'title':id,'source_id':src,'style':style,'min_zoom':minz,'max_zoom':maxz}
+    if value is not None:n['filter']={'op':'eq','column':'category','value':value}
+    return n
+
+with tempfile.TemporaryDirectory() as work:
+    root=pathlib.Path(work);tables=('halo_dense_poly','byte_dense_lines','parent_base','parent_detail')
+    cfg={'renderer':'cpu','layers':[], 'catalog':{'sources':[{'id':'fixture','title':'Fixture','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':[{'id':t,'schema':'map_tile_test','table':t,'geometry_column':'geom'} for t in tables]}]}}
+    (root/'config.json').write_text(json.dumps(cfg));poly={'fill':[0,0.7,0,1.0],'stroke':[1,0,0,1],'width':2,'generalize':False};line={'stroke':[1,0,0,1],'width':3,'generalize':False};blue={**line,'stroke':[0,0,1,1]};point={'point':[1,0,0,1],'radius':5,'generalize':False}
+    scope='/api/projects/huge-halo';oracle_scope='/api/projects/halo-oracle';group='/api/projects/byte-group';band='/api/projects/bands'
+    with server(root,tight=0,batch=0) as base:
+        install(base,scope,[source('src','halo_dense_poly')],[node('poly','src',poly,16,20)])
+        install(base,oracle_scope,[source('src','halo_dense_poly')],[node('poly','src',poly,16,20,'target')])
+        p,rid,partial,_=render(base,scope,18,['poly']);assert partial
+        e=await_pred(lambda:next((e for e in events(root) if e.get('request_id')==rid and e.get('message')=='postgis_budget'),None));assert e['operation']=='direct_tile' and e['selected_features']==20001 and e['feature_limit']==20000,e
+        oracle=render(base,oracle_scope,18,['poly'])[0]
+        install(base,group,[source('src','byte_dense_lines')],[node('a','src',line,value='a'),node('b','src',blue,value='b')]);line_oracle=render(base,group,18,['a','b'])[0]
+        assert oracle!=p
+    with server(root,tight=1,batch=1) as base:
+        p,rid,partial,ms=render(base,scope,18,['poly']);assert p==oracle and not partial
+        await_pred(lambda:any(e.get('request_id')==rid and e.get('message')=='postgis_geometry_only_bounds' for e in events(root)))
+        # True 2,895 nontrivial native lines exceed speculative byte budget;
+        # exact two leaf queries preserve every matching geometry and pixels.
+        first=health(base,group);before=stats('byte_dense_lines','group');p,rid,partial,elapsed=render(base,group,18,['a','b']);assert p==line_oracle and not partial
+        after=health(base,group);assert after['batch_queries_started']-first['batch_queries_started']==1 and after['batch_fallbacks']-first['batch_fallbacks']==1,after
+        assert stats('byte_dense_lines','group')-before==1
+        e=await_pred(lambda:next((e for e in events(root) if e.get('request_id')==rid and e.get('message')=='postgis_budget'),None));assert e['operation']=='group_batch' and e['bytes_measured'] and e['selected_features']==2897 and e['selected_bytes']>6291456,e
+        before=stats('byte_dense_lines','group');p,rid,partial,repeat=render(base,group,18,['a','b']);assert p==line_oracle and not partial and stats('byte_dense_lines','group')==before
+        assert health(base,group)['batch_budget_cooldown_skips']>=1
+        print('DENSE NATIVE: ordinary 20001 -> visible exact polygon oracle, union rejected by bytes then no second union; ms',round(ms,2),round(elapsed,2),round(repeat,2),'union bytes',e['selected_bytes'],flush=True)
+    with server(root,tight=1,parent='1,4,8,12,16') as base:
+        install(base,band,[source('poly','halo_dense_poly'),source('point','parent_base'),source('latent','parent_detail')],[node('overview','point',point,1,7),node('poly','poly',poly,16,20),node('latent','latent',point,19,20)])
+        result=render(base,band,4,['overview']);assert not result[2]
+        ph=lambda:health(base,band)['parent']
+        await_pred(lambda:ph().get('coverage') and ph()['coverage']['tile'][0]==4)
+        coverage=ph()['coverage'];assert {r['id'] for r in coverage['layers']}=={'overview'},coverage
+        await_pred(lambda:ph()['background_finished']>=1)
+        # All concurrent requests remain exact and complete. No speculative
+        # parent SQL appears under any foreground request id.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results=list(pool.map(lambda _:render(base,band,18,['poly']),range(4)))
+        assert all(p==oracle and not partial for p,_,partial,_ in results)
+        rids={rid for _,rid,_,_ in results};rows=events(root)
+        assert not any(e.get('request_id') in rids and (e.get('operation')=='parent_probe' or e.get('message')=='parent_block_rejected') for e in rows),rows[-20:]
+        assert ph()['interactive_policy']=='background' and ph()['foreground_exact_fallbacks']>=5,ph()
+        # Once foreground is idle, parent plan only includes same-band
+        # visible/future-visible sources; dense probe may reject safely.
+        if not ph().get('coverage') or ph()['coverage']['tile'][0]!=16:
+            assert render(base,band,18,['poly'])[0]==oracle
+        await_pred(lambda:ph().get('coverage') and ph()['coverage']['tile'][0]==16)
+        assert {r['id'] for r in ph()['coverage']['layers']}=={'poly','latent'},ph()
+        assert ph()['background_started']>=1
+        print('BACKGROUND PRIORITY PASS: four concurrent nonpartial exact previews, no foreground parent SQL, correct band-local latent visibility. HTTP ms',[round(r[3],2) for r in results],flush=True)
