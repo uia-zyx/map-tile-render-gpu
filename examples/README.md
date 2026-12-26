@@ -117,34 +117,65 @@ docker compose up -d --no-deps --force-recreate renderer
 планировщик вправе выбрать последовательное чтение; это не отключение BBOX.
 
 Новых индексов, таблиц для рендера или DDL в импортёре нет.
-В обоих Compose файлах один и тот же профиль PostgreSQL, без отключения
-`fsync`, `synchronous_commit`, `full_page_writes` или autovacuum.
-Настройки можно переопределить в `.env.local`:
+В обоих Compose файлах один и тот же автоматический профиль PostgreSQL.
+При запуске контейнер измеряет доступную RAM Linux/WSL и учитывает
+ограничения cgroup v1/v2, CPU affinity и CPU quota. Настройки передаются
+настоящему процессу PostgreSQL, а не только выводятся в журнал.
+`fsync`, `synchronous_commit`, `full_page_writes` и autovacuum не отключаются.
 
-| Параметр | По умолчанию | Назначение |
-|---|---:|---|
-| `REGION_PG_SHARED_BUFFERS` | 256MB | Общий буфер PostgreSQL |
-| `REGION_PG_EFFECTIVE_CACHE_SIZE` | 1GB | Оценка кеша планировщика (не выделяет RAM) |
-| `REGION_PG_WORK_MEM` | 4MB | Память **на операцию/worker**, не на весь сервер |
-| `REGION_PG_MAINTENANCE_WORK_MEM` | 128MB | Обслуживание уже существующих индексов и VACUUM |
-| `REGION_PG_RANDOM_PAGE_COST` | 2.0 | Умеренная стоимость случайного I/O; для HDD можно вернуть 4.0 |
-| `REGION_PG_EFFECTIVE_IO_CONCURRENCY` | 16 | Предварительное чтение при bitmap scan; для HDD можно поставить 1 |
-| `REGION_PG_SHM_SIZE` | 128m | Размер /dev/shm внутри контейнера, в том числе для параллельных операций |
+| RAM, доступная внутри Docker | shared_buffers | effective_cache_size | work_mem (на операцию) | maintenance_work_mem | OSM_CACHE_MB |
+|---:|---:|---:|---:|---:|---:|
+| 4 ГиБ | 512MB | 1536MB | 1MB | 128MB | 512 |
+| 8 ГиБ | 1024MB | 3072MB | 2MB | 256MB | 1024 |
+| 16 ГиБ | 2048MB | 6144MB | 4MB | 512MB | 2048 |
+| 32 ГиБ | 4096MB | 12288MB | 8MB | 512MB | 4096 |
 
-Для тесной Docker VM начните с shared_buffers=128MB, effective_cache_size=512MB
-и maintenance_work_mem=64MB. Считайте реальную память **Docker VM**,
-а не только RAM Windows; оставляйте запас для Rust-рендера, osm2pgsql,
-одновременных SQL операций и ОС. Для большой VM значения можно увеличить
-после наблюдения за нагрузкой: это не универсальный обещанный прирост.
+`effective_cache_size` — оценка планировщика, а не дополнительно выделенная RAM.
+`work_mem` выделяется **на операцию/worker**, поэтому не задаём десятки мегабайт
+на каждый запрос. Автоматический импортёр также ограничивает потоки половиной
+доступных CPU (1–8); параллельность SQL ограничена отдельно.
+Для компьютера с SSD явно задайте `REGION_PG_STORAGE=ssd` в .env:
+`random_page_cost=1.1`, `effective_io_concurrency=100`. Без этой подсказки
+используется generic (2.0/16); HDD — hdd (4.0/2). Тип диска не угадывается:
+в Docker/WSL определить физический носитель достоверно невозможно.
+
+Все числовые настройки `REGION_PG_*` поддерживают индивидуальные
+переопределения значений вместо `auto`, кроме фиксируемого Compose размера /dev/shm. `REGION_PG_PROFILE=legacy` возвращает
+прежние основные настройки; `REGION_PG_SHM_SIZE=512m` — предел tmpfs,
+не предварительно выделенная память. `OSM_CACHE_MB` и `OSM_THREADS` можно
+задать вручную. Эти значения не гарантируют конкретный прирост в любой
+нагрузке; actual RAM Docker Desktop может быть заметно меньше RAM Windows.
+
+Журнал вычисленных значений: `docker compose logs db`.
+Вычисленный профиль: `docker compose exec db sh /app/resource-profile.sh profile`.
+Реальные настройки СУБД: `docker compose exec db psql -U postgres -d regional -c "SHOW shared_buffers"`.
+
+English: automatic profile uses container-visible RAM, cgroup memory limits,
+CPU affinity/quota, and bounded per-operation memory. Set
+`REGION_PG_STORAGE=ssd` for explicitly known SSD storage; overrides in
+.env take precedence. Actual values can be checked using the commands above.
 
 Чтобы применить новые значения в **существующем** example, остановите
 активный renderer при удобном окне обслуживания и выполните
-`docker compose up -d db` из examples, затем запустите renderer как обычно.
-Compose при изменении команды пересоздаст только контейнер db с прежним
+`docker compose up -d --force-recreate db` из examples, затем запустите renderer как обычно.
+Compose при изменении конфигурации пересоздаст только контейнер db с прежним
 именованным томом; потребуется краткое окно недоступности БД.
 Не запускайте импорт, `down -v` или команды очистки. Прежние проекты и
 активное поколение сохраняются. При использовании `.env.local` передайте
 те же два `--env-file`, как в разделе выше.
+
+### Кеш векторных данных
+
+Для детальной карты можно включить `MAP_POSTGIS_PARENT_ZOOM=14` и оставить
+`MAP_POSTGIS_PARENT_MAX_ZOOM=20`. Этот родительский векторный кеш хранится
+в `store/cache`, переиспользуется на дочерних уровнях, и автоматически
+связан с активным импортированным поколением. Лимит диска —
+`MAP_POSTGIS_PARENT_DISK_MAX_MIB`, срок актуальности — `MAP_POSTGIS_PARENT_TTL_SECS`.
+Это не ускорение низких масштабов z1–13; по умолчанию этот тяжёлый
+кеш остаётся отключаемым и не меняет настройки самой PostgreSQL.
+Для обычных запросов сохраняется короткий RAM-кеш
+`MAP_POSTGIS_QUERY_CACHE_TTL_SECS`. При крупных изменениях данных извне
+смените epoch и перезапустите renderer; обычный импорт делает это сам.
 
 ## Добавление и замена
 

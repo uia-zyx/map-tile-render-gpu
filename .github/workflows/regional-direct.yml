@@ -93,21 +93,17 @@ jobs:
           PY
           # Real DB settings (and unchanged durability) on the same volume.
           docker compose exec -T db psql -XAt -U postgres -d regional -c "
-          SELECT current_setting('shared_buffers')='256MB'
-            AND current_setting('effective_cache_size')='1GB'
-            AND current_setting('work_mem')='4MB'
-            AND current_setting('maintenance_work_mem')='128MB'
-            AND current_setting('random_page_cost')::float8=2.0
-            AND current_setting('effective_io_concurrency')='16'
-            AND current_setting('fsync')='on'
+          SELECT current_setting('fsync')='on'
             AND current_setting('full_page_writes')='on'
             AND current_setting('synchronous_commit')='on'
             AND current_setting('autovacuum')='on'" | grep -qx t
+          docker compose exec -T db sh /app/resource-profile.sh profile | tee "$RUNNER_TEMP/direct-result/db-profile.txt"
           docker compose exec -T db psql -XAt -U postgres -d regional -c "
           SELECT name,setting,COALESCE(unit,'') FROM pg_settings WHERE name IN
             ('shared_buffers','effective_cache_size','work_mem','maintenance_work_mem',
              'random_page_cost','effective_io_concurrency','fsync','full_page_writes',
              'synchronous_commit','autovacuum') ORDER BY name" | tee "$RUNNER_TEMP/direct-result/db-settings.txt"
+          python3 verify_postgres_profile.py "$RUNNER_TEMP/direct-result/db-profile.txt" "$RUNNER_TEMP/direct-result/db-settings.txt"
           # Parameterized BBOX in the native source CRS; actual existing way
           # index, no added indexes. Full engine CTE checked by Rust CI.
           docker compose exec -T db psql -XAt -U postgres -d regional -c "
@@ -125,7 +121,8 @@ jobs:
           grep -Ei 'index scan|bitmap index scan' "$RUNNER_TEMP/direct-result/query-plan.txt"
           docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "SELECT id FROM map_region_$direct.planet_osm_point LIMIT 1"
           if docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "DELETE FROM map_region_$direct.planet_osm_point WHERE false"; then exit 1; fi
-          docker compose -f compose.import.yml run --rm -T importer
+          OSM_CACHE_MB=auto OSM_THREADS=auto docker compose -f compose.import.yml run --rm -T importer | tee "$RUNNER_TEMP/direct-result/import-auto-profile.txt"
+          grep -q 'Importer resource profile: effective_memory_mib=' "$RUNNER_TEMP/direct-result/import-auto-profile.txt"
           test "$(generation)" = "$direct"
           # No opt-in variable: a newly imported region must already offer
           # four separate ready-to-select projects in the Studio API.

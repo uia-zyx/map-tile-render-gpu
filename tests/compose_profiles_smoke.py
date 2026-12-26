@@ -219,10 +219,19 @@ def validate(root_dir,example):
         assert set(imported)=={"db","importer"} and active_service_names(import_file)=={"db","importer"}
         assert imported["db"]==default["db"]
         assert str(default["db"]["shm_size"]) in ("201326592", "192m", "192M")
-        assert default["db"]["command"]==["postgres","-c","shared_buffers=192MB",
-            "-c","effective_cache_size=2GB","-c","work_mem=6MB",
-            "-c","maintenance_work_mem=96MB","-c","random_page_cost=2.5",
-            "-c","effective_io_concurrency=8"]
+        assert default["db"]["entrypoint"]==["/bin/sh","/app/resource-profile.sh"]
+        assert default["db"]["command"]==["postgres"]
+        db_env=environment(default["db"])
+        for key,value in {
+            "REGION_PG_SHARED_BUFFERS":"192MB","REGION_PG_EFFECTIVE_CACHE_SIZE":"2GB",
+            "REGION_PG_WORK_MEM":"6MB","REGION_PG_MAINTENANCE_WORK_MEM":"96MB",
+            "REGION_PG_RANDOM_PAGE_COST":"2.5","REGION_PG_EFFECTIVE_IO_CONCURRENCY":"8",
+            "REGION_PG_PROFILE":"auto","REGION_PG_STORAGE":"generic",
+            "REGION_PG_AUTOVACUUM_WORK_MEM":"auto"}.items():
+            assert db_env[key]==value,(key,db_env[key])
+        profile_mount=[v for v in default["db"]["volumes"] if v["target"]=="/app/resource-profile.sh"]
+        assert len(profile_mount)==1 and profile_mount[0]["read_only"]
+        assert Path(profile_mount[0]["source"])==root_dir/"resource-profile.sh"
         assert import_config["name"]==serving["name"]=="map-regional"
         assert import_config["networks"]==serving["networks"]
         assert import_config["volumes"]==serving["volumes"]

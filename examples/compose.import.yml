@@ -3,29 +3,30 @@ name: "${COMPOSE_PROJECT_NAME:-map-regional}"
 services:
   db:
     image: postgis/postgis:16-3.7
-    # Keep the db service identical in both lifecycle Compose files. These
-    # are ordinary PostgreSQL settings, not import-time indexes or DDL.
-    shm_size: "${REGION_PG_SHM_SIZE:-128m}"
-    command:
-      - postgres
-      - -c
-      - "shared_buffers=${REGION_PG_SHARED_BUFFERS:-256MB}"
-      - -c
-      - "effective_cache_size=${REGION_PG_EFFECTIVE_CACHE_SIZE:-1GB}"
-      - -c
-      - "work_mem=${REGION_PG_WORK_MEM:-4MB}"
-      - -c
-      - "maintenance_work_mem=${REGION_PG_MAINTENANCE_WORK_MEM:-128MB}"
-      - -c
-      - "random_page_cost=${REGION_PG_RANDOM_PAGE_COST:-2.0}"
-      - -c
-      - "effective_io_concurrency=${REGION_PG_EFFECTIVE_IO_CONCURRENCY:-16}"
+    # The same resource-aware startup in both lifecycle Compose files.
+    # /dev/shm is a maximum size, not preallocated RAM.
+    shm_size: "${REGION_PG_SHM_SIZE:-512m}"
+    entrypoint: ["/bin/sh", "/app/resource-profile.sh"]
+    command: ["postgres"]
     environment:
+      REGION_PG_PROFILE: "${REGION_PG_PROFILE:-auto}"
+      REGION_PG_STORAGE: "${REGION_PG_STORAGE:-generic}"
+      REGION_PG_SHARED_BUFFERS: "${REGION_PG_SHARED_BUFFERS:-auto}"
+      REGION_PG_EFFECTIVE_CACHE_SIZE: "${REGION_PG_EFFECTIVE_CACHE_SIZE:-auto}"
+      REGION_PG_WORK_MEM: "${REGION_PG_WORK_MEM:-auto}"
+      REGION_PG_MAINTENANCE_WORK_MEM: "${REGION_PG_MAINTENANCE_WORK_MEM:-auto}"
+      REGION_PG_AUTOVACUUM_WORK_MEM: "${REGION_PG_AUTOVACUUM_WORK_MEM:-auto}"
+      REGION_PG_RANDOM_PAGE_COST: "${REGION_PG_RANDOM_PAGE_COST:-auto}"
+      REGION_PG_EFFECTIVE_IO_CONCURRENCY: "${REGION_PG_EFFECTIVE_IO_CONCURRENCY:-auto}"
+      REGION_PG_MAX_PARALLEL_WORKERS: "${REGION_PG_MAX_PARALLEL_WORKERS:-auto}"
+      REGION_PG_MAX_PARALLEL_WORKERS_PER_GATHER: "${REGION_PG_MAX_PARALLEL_WORKERS_PER_GATHER:-auto}"
+      REGION_PG_MAX_PARALLEL_MAINTENANCE_WORKERS: "${REGION_PG_MAX_PARALLEL_MAINTENANCE_WORKERS:-auto}"
       POSTGRES_DB: regional
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD}"
     volumes:
       - regional_database:/var/lib/postgresql/data
+      - ./resource-profile.sh:/app/resource-profile.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d regional"]
       interval: 3s
@@ -51,8 +52,8 @@ services:
       IMPORT_MODE: "${IMPORT_MODE:-append}"
       OSM_SHA256: "${OSM_SHA256:-}"
       REGION_BBOX: "${REGION_BBOX:-}"
-      OSM_CACHE_MB: "${OSM_CACHE_MB:-1024}"
-      OSM_THREADS: "${OSM_THREADS:-4}"
+      OSM_CACHE_MB: "${OSM_CACHE_MB:-auto}"
+      OSM_THREADS: "${OSM_THREADS:-auto}"
       OSM_MAX_PBF_GIB: "${OSM_MAX_PBF_GIB:-2}"
       OSM_JOB_TIMEOUT_SECS: "${OSM_JOB_TIMEOUT_SECS:-10800}"
       OSM_INSPECT_TIMEOUT_SECS: "${OSM_INSPECT_TIMEOUT_SECS:-900}"
