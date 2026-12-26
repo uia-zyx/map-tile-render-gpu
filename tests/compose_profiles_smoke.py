@@ -18,6 +18,10 @@ env=dict(os.environ,MAP_RENDER_IMAGE="map-profile-smoke:test",
          RENDER_GROUP_ID="44",VIDEO_GROUP_ID="44",
          MAP_DRM_DEVICE="/dev/dri/renderD129",MAP_AUTO_DRM_VENDOR="intel",
          DISPLAY=":0",MAP_WSLG_GPU_NAME="NVIDIA")
+env.update(REGION_PG_SHM_SIZE="192m", REGION_PG_SHARED_BUFFERS="192MB",
+           REGION_PG_EFFECTIVE_CACHE_SIZE="2GB", REGION_PG_WORK_MEM="6MB",
+           REGION_PG_MAINTENANCE_WORK_MEM="96MB", REGION_PG_RANDOM_PAGE_COST="2.5",
+           REGION_PG_EFFECTIVE_IO_CONCURRENCY="8")
 env.pop("COMPOSE_PROFILES",None)
 env.pop("COMPOSE_PROJECT_NAME",None)
 # Non-secret dummy interpolation values. Compose config does not create paths.
@@ -170,6 +174,11 @@ def validate(root_dir,example):
         serving=config(file)
         assert set(imported)=={"db","importer"} and active_service_names(import_file)=={"db","importer"}
         assert imported["db"]==default["db"]
+        assert str(default["db"]["shm_size"]) in ("201326592", "192m", "192M")
+        assert default["db"]["command"]==["postgres","-c","shared_buffers=192MB",
+            "-c","effective_cache_size=2GB","-c","work_mem=6MB",
+            "-c","maintenance_work_mem=96MB","-c","random_page_cost=2.5",
+            "-c","effective_io_concurrency=8"]
         assert import_config["name"]==serving["name"]=="map-regional"
         assert import_config["networks"]==serving["networks"]
         assert import_config["volumes"]==serving["volumes"]

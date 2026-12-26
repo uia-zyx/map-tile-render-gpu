@@ -3,6 +3,23 @@ name: "${COMPOSE_PROJECT_NAME:-map-regional}"
 services:
   db:
     image: postgis/postgis:16-3.7
+    # Keep the db service identical in both lifecycle Compose files. These
+    # are ordinary PostgreSQL settings, not import-time indexes or DDL.
+    shm_size: "${REGION_PG_SHM_SIZE:-128m}"
+    command:
+      - postgres
+      - -c
+      - "shared_buffers=${REGION_PG_SHARED_BUFFERS:-256MB}"
+      - -c
+      - "effective_cache_size=${REGION_PG_EFFECTIVE_CACHE_SIZE:-1GB}"
+      - -c
+      - "work_mem=${REGION_PG_WORK_MEM:-4MB}"
+      - -c
+      - "maintenance_work_mem=${REGION_PG_MAINTENANCE_WORK_MEM:-128MB}"
+      - -c
+      - "random_page_cost=${REGION_PG_RANDOM_PAGE_COST:-2.0}"
+      - -c
+      - "effective_io_concurrency=${REGION_PG_EFFECTIVE_IO_CONCURRENCY:-16}"
     environment:
       POSTGRES_DB: regional
       POSTGRES_USER: postgres

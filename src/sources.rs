@@ -461,8 +461,10 @@ fn table_parts(table: &str, geom: &str) -> Result<(String, String, String)> {
 
 /// Only validated identifiers are interpolated. The envelope and limits always
 /// use bound SQL parameters. ST_Intersects confirms the indexed bbox match.
-/// A densified WGS84 envelope is transformed once into the actual source CRS,
-/// so GiST/SP-GiST indexes on the original geometry column remain usable.
+/// The WGS84 envelope is transformed once into the actual source CRS, so
+/// GiST/SP-GiST indexes on the original geometry column remain usable.
+/// WGS84 and Web Mercator are axis-aligned in this longitude/latitude box;
+/// other projections keep the prior densification of curved boundaries.
 fn spatial_query(schema: &str, table: &str, geom: &str) -> String {
     spatial_query_filtered(schema, table, geom, None)
 }
@@ -492,7 +494,11 @@ fn spatial_query_filtered_with_simplification(
     format!(
         r#"
 WITH search AS MATERIALIZED (
-  SELECT ST_Transform(ST_Segmentize(ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326),0.25),$5::integer) AS bounds
+  SELECT ST_Transform(
+    CASE WHEN $5::integer IN (4326,3857)
+      THEN ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326)
+      ELSE ST_Segmentize(ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326),0.25)
+    END,$5::integer) AS bounds
 ),
 matched AS MATERIALIZED (
   SELECT jsonb_build_object(
@@ -1160,6 +1166,78 @@ mod tests {
         let literal_ids=ids(postgis_geojson_filtered_zoom(&dsn,&literal,bbox,None,Some((&deny,4))).await.unwrap());
         assert_eq!(literal_ids,vec!["array","missing","null","other","visible-east","visible-west"]);
         eprintln!("real indexed fixture: 20,001 hidden rows over budget without predicate; nested z4 selects exactly two; literal precedence, JSON types, raw & catalog, typed filter and detail proven");
+    }
+
+    #[tokio::test]
+    async fn postgis_bbox_plan_real_fixture_if_configured() {
+        let Ok(dsn)=std::env::var("MAP_TILE_TEST_POSTGIS_DSN") else {
+            eprintln!("skipping: configured PostGIS fixture required");
+            return;
+        };
+        let (mut client,connection)=tokio_postgres::connect(&dsn,NoTls).await.unwrap();
+        let task=tokio::spawn(async move{let _=connection.await;});
+        let tx=client.build_transaction().read_only(true).start().await.unwrap();
+        tx.batch_execute("SET LOCAL statement_timeout = '10s'; SET LOCAL search_path = pg_catalog, public;").await.unwrap();
+        // Densification is unnecessary only for these axis-aligned systems.
+        // PROJ transformations into a different CRS still see the original
+        // sampled outline. Use actual PostGIS to prove geometric equivalence.
+        let row=tx.query_one(r#"
+            WITH inputs(srid) AS (VALUES (4326),(3857),(32637)), boxes AS (
+              SELECT srid,ST_MakeEnvelope(32,48,46,57,4326) AS box FROM inputs
+            ), pairs AS (
+              SELECT srid,ST_Transform(ST_Segmentize(box,0.25),srid) AS legacy,
+              ST_Transform(CASE WHEN srid IN (4326,3857) THEN box
+                   ELSE ST_Segmentize(box,0.25) END,srid) AS optimized FROM boxes
+            )
+            SELECT bool_and(ST_Equals(legacy,optimized)),
+                bool_and(CASE WHEN srid IN (4326,3857) THEN ST_NPoints(optimized)=5
+                     AND ST_NPoints(legacy)>5 ELSE ST_NPoints(optimized)=ST_NPoints(legacy) END)
+            FROM pairs
+        "#,&[]).await.unwrap();
+        assert!(row.get::<_,bool>(0) && row.get::<_,bool>(1));
+        let query=spatial_query("map_tile_test","zoom_features","geom");
+        let legacy=query.replace(
+            r#"ST_Transform(
+    CASE WHEN $5::integer IN (4326,3857)
+      THEN ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326)
+      ELSE ST_Segmentize(ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326),0.25)
+    END,$5::integer)"#,
+            "ST_Transform(ST_Segmentize(ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326),0.25),$5::integer)"
+        );
+        assert_ne!(query,legacy);
+        let point=crate::tile::project(&[55.,50.]).unwrap();
+        let origin=crate::tile::ORIGIN;
+        let size_limit=(MAX_TILE_BYTES-1024) as i64;
+        let limit=MAX_TILE_FEATURES+1;
+        let srid=3857i32;
+        let geom="geom";
+        for z in [9u8,12,16] {
+            let count=f64::from(1u32<<z);
+            let x=((point[0]+origin)/(2.*origin)*count).floor() as u32;
+            let y=((origin-point[1])/(2.*origin)*count).floor() as u32;
+            let tile=crate::tile::Tile::new(z,x,y).unwrap();
+            // The broad shared symbol halo is deliberately retained. This
+            // remains selective because 20,001 fixture rows are far away.
+            let [w,s,e,n]=tile.lonlat_bounds(crate::shared_overlay::SHARED_QUERY_PADDING);
+            let params: [&(dyn ToSql+Sync);8]=[&w,&s,&e,&n,&srid,&geom,&limit,&size_limit];
+            let optimized=tx.query_one(&query,&params).await.unwrap();
+            let previous=tx.query_one(&legacy,&params).await.unwrap();
+            assert_eq!(optimized.get::<_,i64>(0),1);
+            assert_eq!(optimized.get::<_,i64>(0),previous.get::<_,i64>(0));
+            assert_eq!(optimized.get::<_,i64>(1),previous.get::<_,i64>(1));
+            assert_eq!(optimized.get::<_,String>(2),previous.get::<_,String>(2));
+            let explain=format!("EXPLAIN (ANALYZE, BUFFERS) {query}");
+            let plan=tx.query(&explain,&params).await.unwrap().into_iter()
+                .map(|r|r.get::<_,String>(0)).collect::<Vec<_>>().join("\n");
+            let lowered=plan.to_ascii_lowercase();
+            assert!(lowered.contains("index scan") && lowered.contains("zoom_features_geom_idx")
+                && lowered.contains("index cond") && lowered.contains("buffers:"),"{plan}");
+            assert!(!lowered.contains("seq scan on zoom_features"),"{plan}");
+            eprintln!("actual full tile SQL z{z}, exact old/new GeoJSON, existing GiST:\n{plan}");
+        }
+        tx.commit().await.unwrap();
+        drop(client);
+        task.abort();
     }
 
     #[tokio::test]

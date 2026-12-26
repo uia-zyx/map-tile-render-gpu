@@ -91,12 +91,37 @@ jobs:
               print(mode,"real import ms",(p/(mode+"-import-ms.txt")).read_text().strip(),
                          "database bytes",(p/(mode+"-db-bytes.txt")).read_text().strip())
           PY
-          # Actual query predicate and spatial index on untouched way column.
+          # Real DB settings (and unchanged durability) on the same volume.
           docker compose exec -T db psql -XAt -U postgres -d regional -c "
-          EXPLAIN (ANALYZE, BUFFERS) SELECT osm_id FROM map_region_$direct.planet_osm_line
-          WHERE way && ST_Transform(ST_MakeEnvelope(37.620,54.190,37.621,54.191,4326),3857)
-            AND ST_Intersects(way,ST_Transform(ST_MakeEnvelope(37.620,54.190,37.621,54.191,4326),3857))
-            AND kind='road' AND category='residential'" | tee "$RUNNER_TEMP/direct-result/query-plan.txt"
+          SELECT current_setting('shared_buffers')='256MB'
+            AND current_setting('effective_cache_size')='1GB'
+            AND current_setting('work_mem')='4MB'
+            AND current_setting('maintenance_work_mem')='128MB'
+            AND current_setting('random_page_cost')::float8=2.0
+            AND current_setting('effective_io_concurrency')='16'
+            AND current_setting('fsync')='on'
+            AND current_setting('full_page_writes')='on'
+            AND current_setting('synchronous_commit')='on'
+            AND current_setting('autovacuum')='on'" | grep -qx t
+          docker compose exec -T db psql -XAt -U postgres -d regional -c "
+          SELECT name,setting,COALESCE(unit,'') FROM pg_settings WHERE name IN
+            ('shared_buffers','effective_cache_size','work_mem','maintenance_work_mem',
+             'random_page_cost','effective_io_concurrency','fsync','full_page_writes',
+             'synchronous_commit','autovacuum') ORDER BY name" | tee "$RUNNER_TEMP/direct-result/db-settings.txt"
+          # Parameterized BBOX in the native source CRS; actual existing way
+          # index, no added indexes. Full engine CTE checked by Rust CI.
+          docker compose exec -T db psql -XAt -U postgres -d regional -c "
+          PREPARE bbox_probe(float8,float8,float8,float8,int,text,text) AS
+          WITH search AS MATERIALIZED (
+            SELECT ST_Transform(CASE WHEN \$5::integer IN (4326,3857)
+              THEN ST_MakeEnvelope(\$1::float8,\$2::float8,\$3::float8,\$4::float8,4326)
+              ELSE ST_Segmentize(ST_MakeEnvelope(\$1::float8,\$2::float8,\$3::float8,\$4::float8,4326),0.25)
+              END,\$5::integer) AS bounds
+          )
+          SELECT osm_id FROM map_region_$direct.planet_osm_line AS t CROSS JOIN search AS s
+          WHERE t.way && ST_Envelope(s.bounds) AND ST_Intersects(t.way,s.bounds)
+            AND kind=\$6 AND category=\$7;
+          EXPLAIN (ANALYZE, BUFFERS) EXECUTE bbox_probe(37.620,54.190,37.621,54.191,3857,'road','residential')" | tee "$RUNNER_TEMP/direct-result/query-plan.txt"
           grep -Ei 'index scan|bitmap index scan' "$RUNNER_TEMP/direct-result/query-plan.txt"
           docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "SELECT id FROM map_region_$direct.planet_osm_point LIMIT 1"
           if docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "DELETE FROM map_region_$direct.planet_osm_point WHERE false"; then exit 1; fi
