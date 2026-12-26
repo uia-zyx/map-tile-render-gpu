@@ -413,8 +413,8 @@ fn validate_metatile_style(style: &Style, zoom:u8) -> ApiResult<()> {
     }
     Ok(())
 }
-async fn raster_source(s: &Shared, idx: usize, tile: Tile, gpu: bool, scale: f64) -> ApiResult<Arc<Vec<u8>>> {
-    if !tile.is_metatile() { return s.tile_wait_scale(idx, tile, gpu, scale).await; }
+async fn raster_source(s: &Shared, idx: usize, tile: Tile, gpu: bool, scale: f64, fresh:bool) -> Result<Arc<Vec<u8>>,SourceRenderFailure> {
+    if !tile.is_metatile() { return s.tile_wait_scale_diagnostic(idx,tile,gpu,scale,fresh).await; }
     // A native expanded GDAL warp at exactly the same world pixel scale,
     // including the existing hillshade halo. Never stitch per-tile PNGs.
     let layer=&s.layers[idx];
@@ -424,8 +424,8 @@ async fn raster_source(s: &Shared, idx: usize, tile: Tile, gpu: bool, scale: f64
         Kind::Raster=>sources::raster_tile(path,tile.bounds(),tile.size()).await,
         Kind::Hillshade=>sources::hillshade_tile_with_settings(path,tile.bounds(),tile.size(),
             &layer.cfg.hillshade.clone().unwrap_or_default()).await,
-        _=>return Err(bad("not a raster source")),
-    }.map_err(fail)?;
+        _=>return Err(bad("not a raster source").into()),
+    }.map_err(|e|SourceRenderFailure::from_source(e,idx))?;
     Ok(Arc::new(data))
 }
 
@@ -514,10 +514,13 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                     let raster = SourceTask(tokio::spawn(async move {
                         let _meta_guard=meta_guard;
                         let started = Instant::now();
-                        let bytes = raster_source(&source, idx, tile, gpu, scale).await?;
-                        Ok((bytes, started.elapsed()))
+                        let result=raster_source(&source,idx,tile,gpu,scale,recovery.fresh).await.map(|bytes|(bytes,started.elapsed()));
+                        Ok::<_,ApiError>(result)
                     })).join().await?;
-                    (None, Some(raster))
+                    match raster {
+                        Ok(bytes)=>(None,Some(bytes)),
+                        Err(error)=>{if recovery.enabled{if let Some((kind,source_idx))=error.recoverable(){return Ok(PendingSource::Omitted{idx,kind,source_idx});}}return Err(error.strict());}
+                    }
                 } else {(None, None)}
             } else if let Some(local) = &layer.scene {
                 (Some(local.clone()), None)
@@ -552,9 +555,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
         };
         let cfg = &s.layers[idx].cfg;
         let raster_bytes = if matches!(cfg.kind, Kind::Raster | Kind::Hillshade) {
-            append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
-            flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
-            if let Some((bytes, elapsed)) = prefetched_raster {
+            let bytes=if let Some((bytes, elapsed)) = prefetched_raster {
                 // Source_wait is the exclusive wait on the ordered buffer;
                 // sum of individual raster-source durations may overlap.
                 stages.raster_source += elapsed;
@@ -562,12 +563,21 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 Some(bytes)
             } else {
                 let started = Instant::now();
-                let bytes = raster_source(s, idx, tile, gpu, scale).await?;
+                let bytes = match raster_source(s,idx,tile,gpu,scale,recovery.fresh).await{
+                    Ok(bytes)=>bytes,
+                    Err(error)=>{if recovery.enabled{if let Some((kind,source_idx))=error.recoverable(){issues.push(layer_issue(s,idx,source_idx,kind));continue;}}return Err(error.strict());}
+                };
                 let elapsed = started.elapsed();
                 stages.raster_source += elapsed;
                 stages.raster_wait += elapsed;
                 Some(bytes)
-            }
+            };
+            // A failed raster is not a compositing boundary. In serial mode
+            // retain the prior batch/network so the remaining healthy layers
+            // render exactly as if the failed layer had never been selected.
+            append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
+            flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
+            bytes
         } else {
             let started = Instant::now();
             let mask_id=match atlas.resolve_diagnostic(s,idx,tile,style.spatial_mask.as_ref(),true,recovery.fresh,memo.as_deref()).await{

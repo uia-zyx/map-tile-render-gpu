@@ -373,9 +373,7 @@ impl App {
                     }
                 }
                 Kind::Raster | Kind::Hillshade => {
-                    if !c.path.as_deref().context("raster path required")?.is_file() {
-                        bail!("raster source file missing")
-                    }
+                    sources::validate_configured_raster(c.path.as_deref().context("raster path required")?)?;
                 }
             }
             ids.insert(c.id.clone(), layers.len());
@@ -441,8 +439,9 @@ impl App {
             false,
             None,
             scale_visibility::xyz(tile.z),
+            false,
         )
-        .await
+        .await.map_err(diagnostics::SourceRenderFailure::strict)
     }
     // WMS and shared tiles share the global tile budget.
     async fn tile_wait_scale(
@@ -452,8 +451,12 @@ impl App {
         gpu: bool,
         scale: f64,
     ) -> ApiResult<Arc<Vec<u8>>> {
-        self.tile_admitted(id, tile, None, gpu, true, None, scale)
-            .await
+        self.tile_admitted(id, tile, None, gpu, true, None, scale, false)
+            .await.map_err(diagnostics::SourceRenderFailure::strict)
+    }
+    async fn tile_wait_scale_diagnostic(self:&Arc<Self>,id:usize,tile:Tile,gpu:bool,scale:f64,fresh:bool)
+        -> std::result::Result<Arc<Vec<u8>>,diagnostics::SourceRenderFailure>{
+        self.tile_admitted(id,tile,None,gpu,true,None,scale,fresh).await
     }
     async fn tile_admitted(
         self: &Arc<Self>,
@@ -464,7 +467,8 @@ impl App {
         wait: bool,
         prepared_scene: Option<Arc<Scene>>,
         scale: f64,
-    ) -> ApiResult<Arc<Vec<u8>>> {
+        fresh:bool,
+    ) -> std::result::Result<Arc<Vec<u8>>,diagnostics::SourceRenderFailure> {
         let l = &self.layers[id];
         // Eligibility is per request, so do not read/write the tile cache when hidden.
         if !l.cfg.scale_range().includes(scale) {
@@ -472,9 +476,11 @@ impl App {
         }
         let key = tile_cache::Key::Layer(id, tile, gpu);
         if style.is_none() {
-            if let Some(data) = self.cache.lock().unwrap().get_fresh(&key) {
-                return Ok(data);
-            }
+            let mut cache=self.cache.lock().unwrap();
+            // Explicit refresh must also discard stale per-raster bytes, not
+            // merely bypass the final composite. Failed reads never write.
+            if fresh{cache.remove(&key);}
+            else if let Some(data)=cache.get_fresh(&key){return Ok(data);}
         }
         // A mask may read another source; resolve BEFORE taking the target
         // render permit to avoid recursive semaphore admission.
@@ -511,13 +517,13 @@ impl App {
             if (s.pattern.is_some() || s.point_asset.is_some() || s.civil_symbols)
                 && matches!(l.cfg.kind, Kind::Raster | Kind::Hillshade)
             {
-                return Err(bad("image symbol requires vector layer"));
+                return Err(bad("image symbol requires vector layer").into());
             }
             match l.cfg.kind {
                 Kind::Raster => Arc::new(
                     sources::raster_tile(l.cfg.path.as_ref().unwrap(), tile.bounds(), SIZE)
                         .await
-                        .map_err(fail)?,
+                        .map_err(|e|diagnostics::SourceRenderFailure::from_source(e,id))?,
                 ),
                 Kind::Hillshade => Arc::new(
                     sources::hillshade_tile_with_settings(
@@ -527,7 +533,7 @@ impl App {
                         &l.cfg.hillshade.clone().unwrap_or_default(),
                     )
                     .await
-                    .map_err(fail)?,
+                    .map_err(|e|diagnostics::SourceRenderFailure::from_source(e,id))?,
                 ),
                 _ => {
                     let local = prepared_scene.or_else(|| l.scene.clone());
