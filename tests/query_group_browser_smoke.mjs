@@ -84,6 +84,8 @@ try{
   await until('!!document.querySelector(".filter-tree-condition")','actual filter metadata');
   await choose('Атрибут фильтра',column);
   if(column==='enabled')await choose('Значение фильтра',value);else await enter('input[aria-label="Значение фильтра"]',value);
+  await until('Array.from(document.querySelectorAll('+JSON.stringify(modal+' button')+')).some(e=>e.textContent.includes("Применить фильтр к карте")&&!e.disabled)','filter apply enabled');
+  if(column==='enabled')await screenshot('query-group-shared-filter-ru');
   await clickText(modal+' button','Применить фильтр к карте');await close();
  }
  await send('Page.enable');await send('Runtime.enable');await viewport(1440,900);
@@ -112,7 +114,9 @@ try{
  await screenshot('query-group-map-ru');
  await choose('Язык интерфейса','en');await until('document.documentElement.lang==="en"','English');
  await viewport(390,844);await until('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1','mobile no horizontal overflow');
+ await click('#mobileToggle');await until('document.querySelector("#studio-dock-left")?.classList.contains("drawer-open")','mobile layer drawer open');
+ await until('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1','mobile drawer no horizontal overflow');
  await screenshot('query-group-mobile-en');
- console.log('QUERY GROUP BROWSER PASS: actual group creation, empty group typed filter, inherited two layers and individual filters, RU/EN and compact mobile');
+ console.log('QUERY GROUP BROWSER PASS: group creation, empty group typed filter, inherited two layers and individual filters, RU/EN and compact mobile');
 } catch(error){console.error(stderr);throw error;}
 finally {socket?.close();child.kill();await rm(profile,{recursive:true,force:true});}

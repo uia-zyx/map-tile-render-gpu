@@ -93,7 +93,17 @@ with tempfile.TemporaryDirectory() as d:
         start=stats(b);paint=shared(b,style=edit);color(paint,(-95,-25),(0,255,0,255));assert stats(b)['queries_completed']==start['queries_completed'],stats(b)
         # Different inherited query generates different cache keys, affects all siblings.
         current=obj(b,P);changed=current['active'];changed['nodes'][0]['filter']=eq('enabled',False)
-        obj(b,P,'PUT',changed,current['revision']);after=shared(b);color(after,(-95,-25),(0,0,0,0));color(after,(65,-25),(255,0,0,255));color(after,(125,25),(0,0,0,0))
+        obj(b,P,'PUT',changed,current['revision']);start=stats(b);after=shared(b)
+        assert stats(b)['queries_completed']-start['queries_completed']==1
+        color(after,(-95,-25),(0,0,0,0));color(after,(125,25),(0,0,0,0))
+        # C matches both predicates: both isolated leaf colours must be present
+        # and the later/higher-priority blue wins the shared collision. Compare
+        # the complete image with the independent ordinary-group SQL oracle.
+        color(call(b,P+'/tiles/red/0/0/0.png?renderer=cpu')[1],(65,-25),(255,0,0,255))
+        color(call(b,P+'/tiles/blue/0/0/0.png?renderer=cpu')[1],(65,-25),(0,0,255,255))
+        color(after,(65,-25),(0,0,255,255))
+        ordinary=obj(b,'/api/projects/plain');plain_after=copy.deepcopy(changed);plain_after['nodes'][0].pop('query_source_id')
+        obj(b,'/api/projects/plain','PUT',plain_after,ordinary['revision']);assert after==shared(b,'/api/projects/plain')
         ui={'title':'Query group browser','sources':[source],'nodes':[],'view':{'lon':0,'lat':0,'zoom':0}}
         install(b,'/api/projects/query-browser',ui)
         if len(sys.argv)>2:subprocess.run(['node',str(ROOT/'tests/query_group_browser_smoke.mjs'),b,sys.argv[2]],cwd=ROOT,check=True,timeout=120)
