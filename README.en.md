@@ -1,5 +1,5 @@
-<h1 align="center">Map Tile Studio</h1>
-<p align="center"><strong>Map Tile Render GPU — independent Rust cartographic renderer and browser Studio</strong></p>
+<h1 align="center">RustMap Studio</h1>
+<p align="center"><strong>Independent Rust cartographic renderer and browser Studio</strong></p>
 <p align="center">Rust · wgpu · CUDA · PostGIS · GDAL · OpenLayers · React</p>
 <p align="center"><a href="README.md">Русский README</a> · <a href="#quick-start">Quick start</a> · <a href="#regional-example">Regional example</a> · <a href="#workspace-guide">Workspace guide</a> · <a href="#api">API</a></p>
 

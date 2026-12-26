@@ -411,6 +411,7 @@ try{
  const rootTile=projectPath+'/tiles/'+rootLayer.id+'/'+z+'/'+x+'/'+y+'.png?renderer=cpu';
  await click('[data-node-id="'+rootLayer.id+'"] .layer-name');
  await until('!!document.querySelector(".linked-style-control")','project style library capability');
+ if(!await evaluate('document.querySelector(".linked-style-control")?.open'))await click('.linked-style-control>summary');
  await clickText('.linked-style-control button','Стили и палитры проекта');
  const library='dialog.style-library-modal[open]';
  await until('!!document.querySelector('+JSON.stringify(library)+')','style library modal');
@@ -423,6 +424,7 @@ try{
  await until('Array.from(document.querySelectorAll(".style-library-modal button")).some(b=>b.textContent.includes("Слой уже связан"))','root layer linked');
  await click('button[aria-label="Закрыть библиотеку стилей"]');
  await click('[data-node-id="'+leaf.id+'"] .layer-name');
+ if(!await evaluate('document.querySelector(".linked-style-control")?.open'))await click('.linked-style-control>summary');
  await clickText('.linked-style-control button','Стили и палитры проекта');
  await until('!!document.querySelector('+JSON.stringify(library)+')','second layer style library');
  await choose('Общий стиль проекта',styleId);
@@ -450,6 +452,7 @@ try{
  const baseRoot=await digest(rootTile),baseLeaf=await digest(expressionTile);
  await click('[data-node-id="'+leaf.id+'"] .layer-name');
  await until('!!document.querySelector(".linked-style-control") && !document.querySelector(".style-editor")','ordinary editor disabled for linked layer');
+ if(!await evaluate('document.querySelector(".linked-style-control")?.open'))await click('.linked-style-control>summary');
  await clickText('.linked-style-control button','Редактировать общий стиль');
  await until('!!document.querySelector(".style-editor")','explicit shared edit opens geometry editor');
  await clickText('.style-editor summary','Цвета из палитры проекта');
@@ -478,6 +481,7 @@ try{
  await choose('Interface language','ru');
  await click('[data-node-id="'+leaf.id+'"] .layer-name');
  await until('!!document.querySelector(".linked-style-control")','linked layer after reload');
+ if(!await evaluate('document.querySelector(".linked-style-control")?.open'))await click('.linked-style-control>summary');
  await clickText('.linked-style-control button','Отвязать с сохранением копии');
  await click('button[aria-label="Сохранить настройки проекта"]');
  await until('document.querySelector(".studio-project-title .pending")===null','disconnect saved');

@@ -9,13 +9,12 @@ const colorCss=(c:Rgba)=>'rgba('+c.slice(0,3).map(v=>Math.round(v*255)).join(','
 const newId=(prefix:string)=>prefix+'-'+Array.from(crypto.getRandomValues(new Uint8Array(12)),b=>b.toString(16).padStart(2,'0')).join('');
 export function SharedStyleControl({draft,layer,editing,onManage,onEdit,onDisconnect,disabled}:{draft:ProjectDraft;layer:Layer;editing:boolean;onManage:()=>void;onEdit:()=>void;onDisconnect:()=>void;disabled:boolean}){
  const {t}=useTranslation(),def=sharedStyle(draft,layer.id);
- return <section className="inspector-section linked-style-control" aria-label={t("Связанный стиль")}>
- <div className="section-title"><Link2 size={16}/> {t("Связанный стиль")}</div>
+ return <details className="inspector-section linked-style-control compact-inspector-section" aria-label={t("Связанный стиль")}><summary><Link2 size={16}/><span>{t("Связанный стиль")}</span><small title={def?.title}>{def?.title??t("Независимый стиль")}</small></summary>
  {def?<><div className="linked-style-current"><strong>{def.title}</strong><span className="tag">{t("Связано слоёв: {count}",{count:linkedLayerIds(draft,def.id).length})}</span></div>
  {editing?<p className="notice warning">{t("Вы редактируете общий стиль. Применение изменит все связанные слои.")}</p>:<button className="secondary wide" disabled={disabled} onClick={onEdit}>{t("Редактировать общий стиль")}</button>}
- <button type="button" className="text-button" disabled={disabled} onClick={onDisconnect}><Unlink size={14}/> {t("Отвязать с сохранением копии")}</button></>:<span className="muted small">{t("Независимый стиль")}</span>}
+ <button type="button" className="text-button" disabled={disabled} onClick={onDisconnect}><Unlink size={14}/> {t("Отвязать с сохранением копии")}</button></>:null}
  <button type="button" className="secondary wide" disabled={disabled} onClick={onManage}><Palette size={15}/> {t("Стили и палитры проекта")}</button>
- </section>;
+ </details>;
 }
 type Props={draft:ProjectDraft;layer?:Layer;stylesEnabled:boolean;palettesEnabled:boolean;onChange:(draft:ProjectDraft)=>void;onClose:()=>void};
 export function ProjectStyleLibrary({draft,layer,stylesEnabled,palettesEnabled,onChange,onClose}:Props){
