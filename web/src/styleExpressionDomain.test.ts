@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {evaluateExpression,normalizeStyleExpressions,validExpressionStyle,type StyleExpression} from './styleExpressionDomain';
+import {evaluateExpression,normalizeStyleExpressions,validExpressionStyle,type StyleExpression,type RulePredicate} from './styleExpressionDomain';
 import {normalizeStyle,mergeBasicStyle} from './domain';
 const defaultStyle=normalizeStyle({fill:[.1,.2,.3,.4],stroke:[0,0,0,1],point:[1,0,0,1],width:1,radius:3,generalize:false})!;
 const field={kind:'field',field:'tags.class'} as const, zoom={kind:'zoom'} as const;
@@ -18,6 +18,26 @@ describe('typed style rules',()=>{
   expect(evaluateExpression(e,{},9)).toBe(2);
   expect(evaluateExpression(e,{tags:{class:[1]}},9)).toBe(1);
   expect(normalizeStyleExpressions({width:e})).not.toBeNull();
+ });
+ it('validates nested AND, OR, NOT and evaluates zoom, stop, continue and ELSE',()=>{
+  const pred=(k:string,v:string|number|boolean):RulePredicate=>({kind:'condition',condition:{input:{kind:'field',field:k},op:'eq',value:v}});
+  const tree:RulePredicate={kind:'all',children:[pred('a',1),{kind:'any',children:[pred('b',true),{kind:'not',child:pred('c','blocked')}]}]};
+  const e:StyleExpression<number>={op:'rules',fallback:1,rules:[
+   {min_zoom:2,max_zoom:4,predicate:tree,stop:false,value:5},{min_zoom:3,max_zoom:8,predicate:pred('a',1),stop:true,value:9}
+  ]};
+  const props={a:1,b:false,c:'open'};
+  expect([1,2,3,4,5,9].map(z=>evaluateExpression(e,props,z))).toEqual([1,5,9,9,9,1]);
+  expect(evaluateExpression(e,{},3)).toBe(1);
+  expect(evaluateExpression(e,{a:1,b:false,c:'blocked'},2)).toBe(1);
+  const stopped={...e,rules:[{...e.rules[0],stop:true},e.rules[1]]};
+  expect(evaluateExpression(stopped,props,3)).toBe(5);
+  expect(normalizeStyleExpressions({width:e})).toEqual({width:e});
+  let deep=pred('a',1);for(let i=0;i<4;i++)deep={kind:'not',child:deep};
+  for(const predicate of [deep,{kind:'any',children:[]},{kind:'any',children:Array(4).fill({kind:'all',children:Array(8).fill(pred('a',1))})}]){
+   expect(normalizeStyleExpressions({width:{...e,rules:[{...e.rules[0],predicate}]}})).toBeNull();
+  }
+  expect(normalizeStyleExpressions({width:{...e,rules:[{...e.rules[0],min_zoom:6}]}})).toBeNull();
+  expect(normalizeStyleExpressions({width:{...e,rules:[{...e.rules[0],stop:'false'}]}})).toBeNull();
  });
  it('steps and interpolates with exact clamping and numeric fallback',()=>{
   const e:StyleExpression<number>={op:'step',input:field,stops:[{at:4,value:1},{at:8,value:9}],fallback:0};

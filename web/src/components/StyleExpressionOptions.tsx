@@ -1,18 +1,22 @@
 import {useState} from 'react';
+import './RuleTreeEditor.css';
 import {ChevronDown,ChevronUp,GitBranch,Plus,Trash2} from 'lucide-react';
 import {useTranslation} from '../i18n';
 import {hex,rgba} from '../domain';
 import type {Layer,Rgba,Style} from '../types';
 import {MaskAttributeField} from './MaskAttributeField';
-import {colorProperty,defaultExpressionValue,expressionConflicts,expressionLimit,conditionLimit,expressionOpLabels,expressionOps,expressionProperties,expressionPropertyLabels,hasExpressions,normalizeStyleExpressions,validExpressionStyle,type FieldFormat,type ExpressionCompare,type ExpressionCondition,type ExpressionInput,type ExpressionProperty,type ExpressionScalar,type ExpressionValue,type StyleExpression,type StyleExpressions} from '../styleExpressionDomain';
+import {colorProperty,defaultExpressionValue,expressionConflicts,expressionLimit,conditionLimit,expressionOpLabels,expressionOps,expressionProperties,expressionPropertyLabels,hasExpressions,normalizeStyleExpressions,validExpressionStyle,rulePredicateDepth,type RulePredicate,type PaintRule,type FieldFormat,type ExpressionCompare,type ExpressionCondition,type ExpressionInput,type ExpressionProperty,type ExpressionScalar,type ExpressionValue,type StyleExpression,type StyleExpressions} from '../styleExpressionDomain';
 
 type Props={style:Style;layer:Layer;prefix?:string;point:boolean;line:boolean;polygon:boolean;onChange:(style:Partial<Style>)=>void};
 const defaultInput:ExpressionInput={kind:'field',field:''};
 const defaultCondition:ExpressionCondition={input:defaultInput,op:'eq',value:''};
+const newPredicate=():RulePredicate=>({kind:'condition',condition:{input:{kind:'zoom'},op:'gte',value:0}});
+const newRule=(value:ExpressionValue):PaintRule=>({min_zoom:0,max_zoom:22,predicate:newPredicate(),stop:true,value:structuredClone(value)});
 function createExpression(op:StyleExpression['op'],value:ExpressionValue):StyleExpression{
  switch(op){
   case 'literal':return{op,value};
   case 'case':return{op,branches:[{mode:'all',conditions:[structuredClone(defaultCondition)],value}],fallback:value};
+  case 'rules':return{op,rules:[newRule(value)],fallback:value};
   case 'match':return{op,input:{...defaultInput},branches:[{key:'',value}],fallback:value};
   case 'step':case 'interpolate':return{op,input:{kind:'zoom'},stops:[{at:0,value},{at:14,value}],fallback:value};
  }
@@ -46,13 +50,31 @@ function ScalarEditor({value,label,numberOnly=false,onChange}:{value:ExpressionS
  </div>;
 }
 const compareLabels:Record<ExpressionCompare,string>={eq:'Равно',ne:'Не равно',lt:'Меньше',lte:'Меньше или равно',gt:'Больше',gte:'Больше или равно',is_null:'Пусто (NULL)',is_not_null:'Не пусто (NULL)'};
-export function ConditionEditor({condition,layer,prefix,index,onChange,onRemove}:{condition:ExpressionCondition;layer:Layer;prefix?:string;index:number;onChange:(c:ExpressionCondition)=>void;onRemove?:()=>void}){
+export function ConditionEditor({condition,layer,prefix,index,onChange,onRemove}:{condition:ExpressionCondition;layer:Layer;prefix?:string;index:number|string;onChange:(c:ExpressionCondition)=>void;onRemove?:()=>void}){
  const {t}=useTranslation();const ordered=['lt','lte','gt','gte'].includes(condition.op),isNull=condition.op==='is_null'||condition.op==='is_not_null';
  return <div className="expression-condition">
  <InputEditor input={condition.input} layer={layer} prefix={prefix} label={t("Источник условия {index}",{index})} onChange={input=>onChange({...condition,input})}/>
  <label className="field">{t("Сравнение")}<select aria-label={t("Оператор условия {index}",{index})} value={condition.op} onChange={e=>{const op=e.target.value as ExpressionCompare;if(op==='is_null'||op==='is_not_null'){const {value:_,...rest}=condition;onChange({...rest,op});}else onChange({...condition,op,value:['lt','lte','gt','gte'].includes(op)?typeof condition.value==='number'?condition.value:0:('value' in condition?condition.value!: '')});}}>{Object.entries(compareLabels).map(([v,label])=><option key={v} value={v}>{t(label)}</option>)}</select></label>
  {!isNull&&<ScalarEditor label={t("Значение условия {index}",{index})} value={('value' in condition?condition.value!: '')} numberOnly={ordered} onChange={value=>onChange({...condition,value})}/>}
  {onRemove&&<button type="button" className="text-button" onClick={onRemove}><Trash2 size={14}/>{' '+t("Удалить условие")}</button>}
+ </div>;
+}
+const predicateKinds={condition:'Условие',all:'AND · все',any:'OR · любое',not:'NOT · отрицание'} as const;
+const predicateHeight=(p:RulePredicate):number=>p.kind==='condition'?1:p.kind==='not'?1+predicateHeight(p.child):1+Math.max(...p.children.map(predicateHeight));
+function PredicateEditor({predicate,layer,prefix,path,depth,onChange,onRemove}:{predicate:RulePredicate;layer:Layer;prefix?:string;path:number[];depth:number;onChange:(p:RulePredicate)=>void;onRemove?:()=>void}){
+ const {t}=useTranslation(),id=path.join('.');
+ const setKind=(kind:RulePredicate['kind'])=>{
+  if(kind===predicate.kind)return;
+  if(kind==='condition'){onChange(predicate.kind==='not'&&predicate.child.kind==='condition'?predicate.child:newPredicate());return;}
+  if(kind==='not'){onChange({kind,child:predicate});return;}
+  onChange({kind,children:predicate.kind==='all'||predicate.kind==='any'?predicate.children:predicate.kind==='not'?[predicate.child]:[predicate]});
+ };
+ return <div className="rule-predicate" data-rule-path={id}>
+  <div className="expression-row-head"><label className="field">{t("Логика {index}",{index:id})}<select aria-label={t("Логика {index}",{index:id})} value={predicate.kind} onChange={e=>setKind(e.target.value as RulePredicate['kind'])}>{Object.entries(predicateKinds).filter(([k])=>(depth<rulePredicateDepth||k==='condition')&&(k!=='not'||predicate.kind==='not'||depth+predicateHeight(predicate)<=rulePredicateDepth)).map(([k,label])=><option key={k} value={k}>{t(label)}</option>)}</select></label>{onRemove&&<button type="button" className="secondary" aria-label={t("Удалить условие")+" "+id} onClick={onRemove}><Trash2 size={13}/></button>}</div>
+  {predicate.kind==='condition'?<ConditionEditor condition={predicate.condition} layer={layer} prefix={prefix} index={id} onChange={condition=>onChange({kind:'condition',condition})}/>:predicate.kind==='not'?<PredicateEditor predicate={predicate.child} layer={layer} prefix={prefix} path={[...path,1]} depth={depth+1} onChange={child=>onChange({kind:'not',child})}/>:<>
+   {predicate.children.map((child,i)=><PredicateEditor key={i} predicate={child} layer={layer} prefix={prefix} path={[...path,i+1]} depth={depth+1} onChange={p=>onChange({...predicate,children:predicate.children.map((v,k)=>k===i?p:v)})} onRemove={predicate.children.length>1?()=>onChange({...predicate,children:predicate.children.filter((_,k)=>k!==i)}):undefined}/>)}
+   <button type="button" className="text-button" disabled={predicate.children.length>=conditionLimit} onClick={()=>onChange({...predicate,children:[...predicate.children,newPredicate()]})}><Plus size={14}/>{' '+t("Добавить условие")}</button>
+  </>}
  </div>;
 }
 function move<T>(rows:T[],from:number,to:number){const next=[...rows];[next[from],next[to]]=[next[to],next[from]];return next;}
@@ -71,7 +93,7 @@ export function StyleExpressionOptions({style,layer,prefix,point,line,polygon,on
  <div className="field-action"><label className="field">{t("Способ вычисления")}<select aria-label={t("Способ вычисления")} value={current.op} onChange={e=>set(createExpression(e.target.value as StyleExpression['op'],current.op==='literal'?current.value:current.fallback))}>{expressionOps.map(op=><option key={op} value={op}>{t(expressionOpLabels[op])}</option>)}</select></label><button type="button" className="secondary" aria-label={t("Удалить выражение")} onClick={()=>set(null)}><Trash2 size={15}/></button></div>
  {current.op==='literal'?output(current.value,t("Результат выражения"),value=>set({...current,value})):
  <>
- {current.op!=='case'&&<InputEditor input={current.input} layer={layer} prefix={prefix} label={t("Источник выражения")} onChange={input=>set({...current,input})}/>}
+ {current.op!=='case'&&current.op!=='rules'&&<InputEditor input={current.input} layer={layer} prefix={prefix} label={t("Источник выражения")} onChange={input=>set({...current,input})}/>}
  {current.op==='case'&&<>
  {current.branches.map((b,i)=><div className="expression-rule" key={i}>
   <div className="expression-row-head"><strong>{t("Условие {index}",{index:i+1})}</strong><button type="button" className="secondary" aria-label={t("Поднять правило")} disabled={!i} onClick={()=>set({...current,branches:move(current.branches,i,i-1)})}><ChevronUp size={13}/></button><button type="button" className="secondary" aria-label={t("Опустить правило")} disabled={i===current.branches.length-1} onClick={()=>set({...current,branches:move(current.branches,i,i+1)})}><ChevronDown size={13}/></button><button type="button" className="secondary" aria-label={t("Удалить правило {index}",{index:i+1})} disabled={current.branches.length===1} onClick={()=>set({...current,branches:current.branches.filter((_,k)=>k!==i)})}><Trash2 size={13}/></button></div>
@@ -81,6 +103,19 @@ export function StyleExpressionOptions({style,layer,prefix,point,line,polygon,on
   {output(b.value,t("Результат {index}",{index:i+1}),value=>set({...current,branches:current.branches.map((row,k)=>k===i?{...row,value}:row)}))}
  </div>)}
  <button type="button" className="secondary wide" disabled={current.branches.length>=expressionLimit} onClick={()=>set({...current,branches:[...current.branches,{mode:'all',conditions:[structuredClone(defaultCondition)],value:structuredClone(current.fallback)}]})}><Plus size={15}/>{' '+t("Добавить ветвь условия")}</button>
+ </>}
+ {current.op==='rules'&&<>
+  {current.rules.map((r,i)=>{
+   const update=(patch:Partial<PaintRule>)=>set({...current,rules:current.rules.map((v,k)=>k===i?{...v,...patch}:v)});
+   return <div className="expression-rule" key={i}>
+    <div className="expression-row-head"><strong>{t("Правило {index}",{index:i+1})}</strong><button type="button" className="secondary" aria-label={t("Поднять правило")} disabled={!i} onClick={()=>set({...current,rules:move(current.rules,i,i-1)})}><ChevronUp size={13}/></button><button type="button" className="secondary" aria-label={t("Опустить правило")} disabled={i===current.rules.length-1} onClick={()=>set({...current,rules:move(current.rules,i,i+1)})}><ChevronDown size={13}/></button><button type="button" className="secondary" aria-label={t("Удалить правило {index}",{index:i+1})} disabled={current.rules.length===1} onClick={()=>set({...current,rules:current.rules.filter((_,k)=>k!==i)})}><Trash2 size={13}/></button></div>
+    <div className="expression-input"><label className="field">{t("Мин. z")}<input type="number" aria-label={t("Мин. z")+" "+(i+1)} min={0} max={22} value={Number.isFinite(r.min_zoom)?r.min_zoom:''} onChange={e=>update({min_zoom:e.target.valueAsNumber})}/></label><label className="field">{t("Макс. z")}<input type="number" aria-label={t("Макс. z")+" "+(i+1)} min={0} max={22} value={Number.isFinite(r.max_zoom)?r.max_zoom:''} onChange={e=>update({max_zoom:e.target.valueAsNumber})}/></label></div>
+    <PredicateEditor predicate={r.predicate} layer={layer} prefix={prefix} path={[i+1]} depth={1} onChange={predicate=>update({predicate})}/>
+    {output(r.value,t("Результат {index}",{index:i+1}),value=>update({value}))}
+    <label className="field">{t("После совпадения")}<select aria-label={t("После совпадения")+" "+(i+1)} value={r.stop?'stop':'continue'} onChange={e=>update({stop:e.target.value==='stop'})}><option value="stop">{t("Остановить")}</option><option value="continue">{t("Продолжить")}</option></select></label>
+   </div>;
+  })}
+  <button type="button" className="secondary wide" disabled={current.rules.length>=expressionLimit} onClick={()=>set({...current,rules:[...current.rules,newRule(current.fallback)]})}><Plus size={15}/>{' '+t("Добавить правило")}</button>
  </>}
  {current.op==='match'&&<>
  {current.branches.map((b,i)=><div className="expression-rule" key={i}><div className="expression-row-head"><strong>{t("Категория {index}",{index:i+1})}</strong><button type="button" className="secondary" aria-label={t("Удалить правило {index}",{index:i+1})} disabled={current.branches.length===1} onClick={()=>set({...current,branches:current.branches.filter((_,k)=>k!==i)})}><Trash2 size={14}/></button></div>
@@ -94,7 +129,7 @@ export function StyleExpressionOptions({style,layer,prefix,point,line,polygon,on
  {output(stop.value,t("Результат {index}",{index:i+1}),value=>set({...current,stops:current.stops.map((row,k)=>k===i?{...row,value}:row)}))}</div>)}
  <button type="button" className="secondary wide" disabled={current.stops.length>=expressionLimit} onClick={()=>set({...current,stops:[...current.stops,{at:(current.stops.at(-1)?.at??0)+1,value:structuredClone(current.fallback)}]})}><Plus size={15}/>{' '+t("Добавить порог")}</button>
  </>}
- <div className="expression-rule expression-fallback">{output(current.fallback,t("Резервное значение"),fallback=>set({...current,fallback}))}</div>
+ <div className="expression-rule expression-fallback">{output(current.fallback,current.op==='rules'?t("Иначе (ELSE)"):t("Резервное значение"),fallback=>set({...current,fallback}))}</div>
  </>}
  </>}
  {!valid&&<p className="warning-text small" role="alert">{t("Проверьте поля, значения, уникальность категорий и порядок порогов.")}</p>}

@@ -412,6 +412,32 @@ try{
  await screenshot('workspace-style-expression-map');
  assert.ok(await evaluate(noOverflow));
  console.log('WORKSPACE STYLE EXPRESSIONS PASS: actual PostGIS field, match color, zoom radius interpolation, persisted project PNG changed, reload and configured legend.');
+ // Author the nested Boolean rule in the same actual inspector. No direct PUT
+ // injection: the select/input events are the same controls as the user sees.
+ await click('[data-node-id="'+leaf.id+'"] .layer-name');
+ await until('!!document.querySelector(".expression-editor")','nested rule editor visible');
+ if(!await evaluate('document.querySelector(".expression-editor")?.open'))await click('.expression-editor summary');
+ await choose('Свойство правила','point');
+ await choose('Способ вычисления','rules');
+ await choose('Логика 1','all');
+ await clickText('.rule-predicate[data-rule-path="1"] button','Добавить условие');
+ await choose('Логика 1.2','not');
+ await choose('Оператор условия 1.2.1','lt');
+ await evaluate(`(()=>{const e=document.querySelector('input[aria-label="Результат 1 цвет"]');const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;set.call(e,'#00ff00');e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
+ await evaluate('document.querySelector(".rule-predicate")?.scrollIntoView({block:"start"});true');
+ await screenshot('workspace-style-rule-tree');
+ await until('document.querySelector(".editor-actions button.primary")?.disabled===false','valid nested rule ready');
+ await clickText('.editor-actions button','Применить');
+ await until('document.querySelector(".studio-project-title .pending")!==null','nested rule applied');
+ await click('button[aria-label="Сохранить настройки проекта"]');
+ await until('document.querySelector(".studio-project-title .pending")===null','nested rule saved');
+ const treeSaved=projectNode((await readProject()).nodes,'Точки региона').style.expressions.point;
+ assert.equal(treeSaved.op,'rules');assert.equal(treeSaved.rules[0].predicate.kind,'all');
+ assert.equal(treeSaved.rules[0].predicate.children[1].kind,'not');
+ assert.equal(treeSaved.rules[0].predicate.children[1].child.condition.op,'lt');
+ assert.deepEqual(await expressionPixel(),[0,255,0,255],'native nested rule green B center');
+ console.log('WORKSPACE RULE TREE PASS: visual AND + NOT authoring, saved native PostGIS PNG.');
+
  // Linked shared style and palette: edit a single definition explicitly,
  // save both real PostGIS layers and ensure two actual native tiles change.
  const rootLayer=projectNode((await readProject()).nodes,'Места · тест');

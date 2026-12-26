@@ -1,5 +1,6 @@
 //! Bounded, purely typed feature-paint expressions. No executable expressions,
-//! SQL, arbitrary field traversal or recursive expression trees are accepted.
+//! SQL or arbitrary field traversal are accepted. Rule predicates support a
+//! small explicitly bounded Boolean tree; executable trees remain forbidden.
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Number, Value};
@@ -10,6 +11,8 @@ const MAX_BRANCHES: usize = 16;
 const MAX_CONDITIONS: usize = 8;
 const MAX_ROWS: usize = 128;
 const MAX_SCALAR_NUMBER: f64 = 1e12;
+const MAX_PREDICATE_DEPTH: usize = 4;
+const MAX_PREDICATE_NODES: usize = 32;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -305,11 +308,60 @@ pub struct MatchBranch<T> { key: Value, value: T }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stop<T> { at: f64, value: T }
+/// A small, typed Boolean rule tree. It only uses the same comparisons and
+/// missing-value semantics as the existing case expression. NOT negates the
+/// child's Boolean result, including false comparisons on missing attributes.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RulePredicate {
+    Condition { condition: Condition },
+    All { children: Vec<RulePredicate> },
+    Any { children: Vec<RulePredicate> },
+    Not { child: Box<RulePredicate> },
+}
+impl RulePredicate {
+    fn validate(&self, depth:usize, count:&mut usize) -> Result<()> {
+        *count+=1;
+        ensure!(depth<=MAX_PREDICATE_DEPTH && *count<=MAX_PREDICATE_NODES,
+            "rule predicate depth/node budget exceeded");
+        match self {
+            Self::Condition{condition}=>condition.validate()?,
+            Self::All{children}|Self::Any{children}=>{
+                ensure!((1..=MAX_CONDITIONS).contains(&children.len()),"rule group requires 1..8 children");
+                for child in children {child.validate(depth+1,count)?;}
+            }
+            Self::Not{child}=>child.validate(depth+1,count)?,
+        }
+        Ok(())
+    }
+    fn matches(&self,props:&JsonObject,z:u8)->bool {
+        match self {
+            Self::Condition{condition}=>condition.applies(props,z),
+            Self::All{children}=>children.iter().all(|c|c.matches(props,z)),
+            Self::Any{children}=>children.iter().any(|c|c.matches(props,z)),
+            Self::Not{child}=>!child.matches(props,z),
+        }
+    }
+}
+/// Rules evaluate in authored order. Continue replaces the current result but
+/// permits a later matching rule to override it; stop returns immediately.
+/// The ELSE value is used only when no rule matches. Zoom is the same native
+/// render zoom used by every established style expression.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaintRule<T> {
+    min_zoom:u8,
+    max_zoom:u8,
+    predicate:RulePredicate,
+    stop:bool,
+    value:T,
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Expression<T> {
     Literal { value: T },
     Case { branches: Vec<CaseBranch<T>>, fallback: T },
+    Rules { rules: Vec<PaintRule<T>>, fallback: T },
     Match { input: Input, branches: Vec<MatchBranch<T>>, fallback: T },
     Step { input: Input, stops: Vec<Stop<T>>, fallback: T },
     Interpolate { input: Input, stops: Vec<Stop<T>>, fallback: T },
@@ -336,6 +388,18 @@ impl<T:ExpressionValue> Expression<T> {
                     ensure!((1..=MAX_CONDITIONS).contains(&b.conditions.len()) && valid(b.value),"invalid case conditions or value");
                     count+=b.conditions.len();
                     for c in &b.conditions { c.validate()?; }
+                }
+                count
+            }
+            Self::Rules{rules,fallback}=>{
+                ensure!((1..=MAX_BRANCHES).contains(&rules.len()) && valid(*fallback),"invalid style rules or ELSE value");
+                let mut count=rules.len();
+                for rule in rules {
+                    ensure!(rule.min_zoom<=rule.max_zoom && rule.max_zoom<=22 && valid(rule.value),
+                        "invalid rule zoom range or paint value");
+                    let mut nodes=0;
+                    rule.predicate.validate(1,&mut nodes)?;
+                    count+=nodes;
                 }
                 count
             }
@@ -368,6 +432,16 @@ impl<T:ExpressionValue> Expression<T> {
                 Mode::All => b.conditions.iter().all(|c|c.applies(props,z)),
                 Mode::Any => b.conditions.iter().any(|c|c.applies(props,z)),
             }).map_or(*fallback,|b|b.value),
+            Self::Rules{rules,fallback}=>{
+                let mut result=*fallback;
+                for rule in rules {
+                    if (rule.min_zoom..=rule.max_zoom).contains(&z) && rule.predicate.matches(props,z) {
+                        result=rule.value;
+                        if rule.stop {break;}
+                    }
+                }
+                result
+            }
             Self::Match{input,branches,fallback} => {
                 let v=input.value(props,z);
                 branches.iter().find(|b|v.equals(&b.key)).map_or(*fallback,|b|b.value)
@@ -397,6 +471,7 @@ impl<T:ExpressionValue> Expression<T> {
         match self {
             Self::Literal{value} => f(*value),
             Self::Case{branches,fallback} => branches.iter().map(|b|f(b.value)).fold(f(*fallback),f64::max),
+            Self::Rules{rules,fallback} => rules.iter().map(|r|f(r.value)).fold(f(*fallback),f64::max),
             Self::Match{branches,fallback,..} => branches.iter().map(|b|f(b.value)).fold(f(*fallback),f64::max),
             Self::Step{stops,fallback,..}|Self::Interpolate{stops,fallback,..} =>
                 stops.iter().map(|s|f(s.value)).fold(f(*fallback),f64::max),
@@ -488,6 +563,36 @@ mod tests {
         assert_eq!(i.evaluate(&json!({"price":"5"}).as_object().unwrap().clone(),0),9.);
         assert_eq!(i.evaluate(&json!({"price":-1}).as_object().unwrap().clone(),0),4.);
         assert_eq!(i.evaluate(&JsonObject::new(),0),2.);
+    }
+    #[test]
+    fn rule_tree_order_else_zoom_and_limits(){
+        let c=|field:&str,value:Value|json!({"kind":"condition","condition":{"input":{"kind":"field","field":field},"op":"eq","value":value}});
+        let p=json!({"kind":"all","children":[c("a",json!(1)),{"kind":"any","children":[c("b",json!(true)),{"kind":"not","child":c("c",json!("blocked"))}]}]});
+        let make=|stop:bool| expr(json!({"op":"rules","rules":[
+            {"min_zoom":2,"max_zoom":4,"predicate":p,"stop":stop,"value":5},
+            {"min_zoom":3,"max_zoom":8,"predicate":c("a",json!(1)),"stop":true,"value":9}
+        ],"fallback":1}));
+        let props=json!({"a":1,"b":false,"c":"open"}).as_object().unwrap().clone();
+        let e=make(false);
+        assert!(e.validate(|v|(0. ..=10.).contains(&v)).is_ok());
+        assert_eq!(e.evaluate(&props,1),1.);
+        assert_eq!(e.evaluate(&props,2),5.);
+        assert_eq!(e.evaluate(&props,3),9.);
+        assert_eq!(make(true).evaluate(&props,4),5.);
+        assert_eq!(make(true).evaluate(&props,5),9.);
+        assert_eq!(e.evaluate(&JsonObject::new(),3),1.);
+        assert_eq!(e.max_output(|v|v),9.);
+        let invalid=|predicate:Value,min_zoom:u8,max_zoom:u8|expr(json!({"op":"rules","rules":[
+            {"min_zoom":min_zoom,"max_zoom":max_zoom,"predicate":predicate,"stop":true,"value":4}
+        ],"fallback":0}));
+        assert!(invalid(json!({"kind":"all","children":[]}),0,22).validate(|_|true).is_err());
+        assert!(invalid(c("a",json!(1)),9,8).validate(|_|true).is_err());
+        assert!(invalid(c("a",json!(1)),0,23).validate(|_|true).is_err());
+        let mut deep=c("a",json!(1));
+        for _ in 0..4 {deep=json!({"kind":"not","child":deep});}
+        assert!(invalid(deep,0,22).validate(|_|true).is_err());
+        let branch=json!({"kind":"all","children":vec![c("a",json!(1));8]});
+        assert!(invalid(json!({"kind":"any","children":vec![branch;4]}),0,22).validate(|_|true).is_err());
     }
     #[test]
     fn case_null_and_rejection() {
