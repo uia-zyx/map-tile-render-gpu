@@ -181,6 +181,7 @@ export default {
   "Файл сохранён в библиотеке проекта.": "File stored in the project library.",
   "Слой локальной серверной карты. SQL-подключение не требуется.": "Local server map layer. No SQL connection required.",
   "Добавить данные": "Add data",
+  "Поддерживаемые форматы": "Supported formats",
   "Загрузить файл в библиотеку": "Upload file to library",
   "Вектор GeoJSON (WGS84, до 8 МБ), снимок GeoTIFF с координатной системой (8 бит, до 32 МБ). JPG/PNG без привязки и архивы не поддерживаются.": "GeoJSON vector (WGS84, up to 8 MB), georeferenced GeoTIFF image (8-bit, up to 32 MB). Unreferenced JPG/PNG and archives are not supported.",
   "Файл": "File",
