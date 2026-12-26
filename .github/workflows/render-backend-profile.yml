@@ -1,0 +1,101 @@
+name: CPU and software Vulkan shared blend paired profile
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'validation/render-alpha-*'
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin osmium-tool python3-pil fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 mesa-vulkan-drivers
+      - name: Acquire verified real public vector and DEM snapshot
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/cpu-profile"
+          mkdir -p "$dir/evidence"
+          url=https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf
+          pbf="$dir/tula.osm.pbf"
+          verified=0
+          for attempt in 1 2; do
+            if ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 180 --max-filesize 73400320 --header 'Cache-Control: no-cache' --output "$pbf" "$url?verify=$GITHUB_RUN_ID-$attempt" ||
+               ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 30 --max-filesize 4096 --header 'Cache-Control: no-cache' --output "$pbf.md5" "$url.md5?verify=$GITHUB_RUN_ID-$attempt"; then
+              continue
+            fi
+            md5=$(python3 -c 'import re,sys; b=open(sys.argv[1],"rb").read(); m=re.search(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])",b); print(m.group().decode().lower() if m else "INVALID")' "$pbf.md5")
+            if [[ "$(md5sum "$pbf" | cut -d' ' -f1)" == "$md5" ]]; then verified=1; break; fi
+          done
+          test "$verified" = 1
+          dem=Copernicus_DSM_COG_10_N54_00_E037_00_DEM
+          curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 180 --max-filesize 67108864 --output "$dir/dem.tif" "https://copernicus-dem-30m.s3.amazonaws.com/$dem/$dem.tif"
+          echo "be28e96ff8f3f1ad3c2269cdae1a3f34b8daa0c09efb822d7c1367440b2c635e  $dir/dem.tif" | sha256sum -c -
+          printf 'OSM public source: %s\nPublished MD5: %s\nCopernicus source: %s\n' "$url" "$md5" "https://copernicus-dem-30m.s3.amazonaws.com/$dem/$dem.tif" > "$dir/evidence/data-sources.txt"
+          osmium fileinfo -e "$pbf" >> "$dir/evidence/data-sources.txt"
+          /usr/bin/python3 tests/cpu_render_profile.py prepare "$pbf" "$dir/dem.tif" "$dir/map"
+      - name: Release build, exact alpha oracle and paired reference binary
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/cpu-profile"
+          cargo build --locked --release --bin map-tile-render-gpu
+          cp target/release/map-tile-render-gpu "$dir/candidate"
+          cargo test --locked --release --lib blend::tests::alpha_edge_exhaustive_and_mixed_reference_parity -- --nocapture
+          cargo test --locked --release --lib blend::tests::alpha_edge_release_profile -- --ignored --nocapture 2>&1 | tee "$dir/evidence/alpha-edge-pair.txt"
+          # Both binaries identical except blend.rs; do not benchmark against
+          # a stale historic checkout, differing Cargo flags or source maps.
+          cp src/blend.rs "$dir/candidate-blend.rs"
+          trap 'cp "$dir/candidate-blend.rs" src/blend.rs' EXIT
+          git show cbc24089c9c7f09da8f52b6120a64c2d724f4c6f:src/blend.rs > src/blend.rs
+          cargo build --locked --release --bin map-tile-render-gpu
+          cp target/release/map-tile-render-gpu "$dir/baseline"
+          cp "$dir/candidate-blend.rs" src/blend.rs
+          trap - EXIT
+      - name: Actual CPU and explicitly software Vulkan paired mixed fixture
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/cpu-profile"
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          export XDG_RUNTIME_DIR="$dir/xdg"; mkdir -m 700 "$XDG_RUNTIME_DIR"
+          /usr/bin/python3 tests/render_backend_profile.py pair "$dir/baseline" "$dir/candidate" "$dir/map/config.json" "$dir/evidence/mixed" --software
+      - name: Small real regional PostGIS import, paired native server requests
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/cpu-profile"
+          osmium extract --bbox 37.59,54.17,37.65,54.22 --strategy complete_ways -o "$dir/profile-region.osm.pbf" "$dir/tula.osm.pbf"
+          cd examples
+          export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
+          export COMPOSE_PROJECT_NAME="render-profile-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export OSM_PBF="$dir/profile-region.osm.pbf" DEM_MODE=off OSM_CACHE_MB=128 OSM_THREADS=2 IMPORT_MODE=replace
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          echo "::add-mask::$MAP_READER_PASSWORD"
+          cat > "$dir/pg-profile.yml" <<'YAML'
+          services:
+            db:
+              ports:
+                - "127.0.0.1:55432:5432"
+          YAML
+          compose() { docker compose -f compose.import.yml -f "$dir/pg-profile.yml" "$@"; }
+          trap 'compose logs --tail 80 db; compose down -v || true' EXIT
+          compose build importer
+          compose run --rm -T importer
+          generation=$(cat store/generations/active)
+          export MAP_REGION_DSN="host=127.0.0.1 port=55432 dbname=regional user=region_reader password=$MAP_READER_PASSWORD sslmode=disable"
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          export XDG_RUNTIME_DIR="$dir/xdg"
+          /usr/bin/python3 ../tests/render_backend_profile.py pair "$dir/baseline" "$dir/candidate" "store/generations/$generation/style/config.json" "$dir/evidence/postgis" --region --software --lon 37.62 --lat 54.19
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: renderer-alpha-paired-evidence
+          path: ${{ runner.temp }}/cpu-profile/evidence
+          if-no-files-found: warn
