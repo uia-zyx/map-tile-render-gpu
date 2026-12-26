@@ -568,8 +568,8 @@ try{
  if(demFile){
   await viewport(1440,900);
   await navigate('/studio?project='+project+'&workspace=data&lang=ru');
-  await until('!!Array.from(document.querySelectorAll(".workspace-heading button")).find(b=>b.textContent.includes("Создать рельеф")&&!b.disabled)','project terrain entry');
-  await clickText('.workspace-heading button','Создать рельеф');
+  await until('!!Array.from(document.querySelectorAll(".data-terrain-section button")).find(b=>b.textContent.includes("Создать рельеф")&&!b.disabled)','project terrain entry');
+  await clickText('.data-terrain-section button','Создать рельеф');
   await until('!!document.querySelector("dialog[open] .project-terrain-panel input[type=file]")','actual upload control in terrain dialog');
   await send('DOM.enable');const doc=await send('DOM.getDocument');const input=await send('DOM.querySelector',{nodeId:doc.root.nodeId,selector:'.project-terrain-panel input[type=file]'});
   assert.ok(input.nodeId);await send('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[demFile]});
