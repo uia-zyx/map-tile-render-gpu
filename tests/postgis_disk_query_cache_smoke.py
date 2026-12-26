@@ -12,6 +12,7 @@ TILE=PATH+'/composite/0/0/0.png'
 URL=TILE+'?layers=a&renderer=cpu'
 FRESH={'layers':[{'id':'a'}],'renderer':'cpu','recover_sources':True,'fresh':True}
 TTL=8
+RESTART_TTL=120  # CI renderer startup may exceed the short age-cap test window.
 
 def call(b,p,method='GET',body=None):
     req=Request(b+p,method=method,headers={'Content-Type':'application/json'},
@@ -37,7 +38,7 @@ def revise(b,draft,color=None,filter_id=None):
     obj(b,PATH,'PUT',draft)
 
 @contextlib.contextmanager
-def renderer(root,reuse='1',diskmode='read-write',epoch='same',querymode='read-write',source_epoch=''):
+def renderer(root,reuse='1',diskmode='read-write',epoch='same',querymode='read-write',source_epoch='',ttl=TTL):
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     b=f'http://127.0.0.1:{port}'
     env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
@@ -45,7 +46,7 @@ def renderer(root,reuse='1',diskmode='read-write',epoch='same',querymode='read-w
                MAP_AI_ENABLE='0',MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),
                MAP_DISK_TILE_CACHE_MODE=diskmode,MAP_DISK_TILE_CACHE_EPOCH=epoch,
                MAP_DISK_TILE_CACHE_DIR=str(root/'projects'/'.tile-cache-v1'),
-               MAP_DISK_TILE_CACHE_MAX_MIB='16',MAP_DISK_TILE_CACHE_TTL_SECS=str(TTL),
+               MAP_DISK_TILE_CACHE_MAX_MIB='16',MAP_DISK_TILE_CACHE_TTL_SECS=str(ttl),
                MAP_POSTGIS_QUERY_CACHE_MODE=querymode,MAP_POSTGIS_QUERY_CACHE_TTL_SECS='30',
                MAP_POSTGIS_QUERY_CACHE_DISK_MISS_REUSE=reuse,MAP_POSTGIS_QUERY_CACHE_EPOCH=source_epoch)
     with (root/'renderer.log').open('a+') as log:
@@ -105,16 +106,34 @@ with tempfile.TemporaryDirectory() as work:
         time.sleep(.8);revise(b,draft,color=[0,1,0,1],filter_id='A')
         green=paint(b);color(green,(0,255,0,255));assert q(b)['queries_completed']==3 and q(b)['hits']==3,q(b)
         assert disk(b)['project_entries']==1,disk(b)
-        last=max(f.stat().st_mtime for f in files());assert paint(b,'HIT')==green
-    # Restart while still within original age: persisted same bytes and no DB query;
-    # after original age expires, restart must not rejuvenate existing entry.
-    with renderer(root) as b:
+        assert paint(b,'HIT')==green
+    # Independent restart window: the 8s natural-expiry case above has already
+    # proved the old query age is not renewed. A busy runner can take >8s simply
+    # to start the renderer, so use a separate namespace and a sufficiently long
+    # positive TTL for the persisted-HIT test. Test expiry deterministically
+    # afterwards by aging only the known managed fixture file while stopped.
+    with renderer(root,epoch='restart',ttl=RESTART_TTL) as b:
+        revise(b,draft,color=[1,0,0,1]);before=set(files())
+        red_again=paint(b);color(red_again,(255,0,0,255))
+        assert q(b)['queries_completed']==1,q(b)
+        fresh_files=set(files())-before;assert len(fresh_files)==1,fresh_files
+        original_mtime=next(iter(fresh_files)).stat().st_mtime
+        time.sleep(.8);before=set(files())
+        revise(b,draft,color=[0,1,0,1]);assert paint(b)==green
+        assert q(b)['queries_completed']==1 and q(b)['hits']==1,q(b)
+        reused_files=set(files())-before;assert len(reused_files)==1,reused_files
+        entry=next(iter(reused_files))
+        assert entry.stat().st_mtime<=original_mtime+.050
+    with renderer(root,epoch='restart',ttl=RESTART_TTL) as b:
         assert paint(b,'HIT')==green
         assert q(b)['queries_completed']==0,q(b)
-    time.sleep(max(0,last+TTL+.3-time.time()))
-    with renderer(root) as b:
+    assert entry.parent==root/'projects'/'.tile-cache-v1' and entry.is_file() and not entry.is_symlink()
+    stamp=entry.stat();expired=time.time()-RESTART_TTL-1
+    os.utime(entry,(stamp.st_atime,expired))
+    with renderer(root,epoch='restart',ttl=RESTART_TTL) as b:
         assert paint(b)==green and q(b)['queries_completed']==1,q(b)
-    with renderer(root,source_epoch='data-v2') as b:
+        assert disk(b)['project_entries']==1 and paint(b,'HIT')==green
+    with renderer(root,epoch='restart',ttl=RESTART_TTL,source_epoch='data-v2') as b:
         assert paint(b)==green and q(b)['queries_completed']==1,q(b)
     with renderer(root,reuse='0',epoch='conservative') as b:
         assert q(b)['disk_miss_reuse'] is False

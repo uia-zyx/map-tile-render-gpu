@@ -206,7 +206,12 @@ with tempfile.TemporaryDirectory() as d:
                 page.goto(base+'/?project=a')
                 page.locator('#health[data-status=ok]').wait_for()
                 page.locator('.layer-name').filter(has_text='Отмывка').click()
+                summary=page.locator('.compact-inspector-section.composition-options > summary')
+                summary.wait_for(state='visible')
+                assert not summary.locator('..').evaluate('(e)=>e.open')
+                summary.click()
                 control=page.get_by_label('Режим смешивания',exact=True)
+                assert control.is_visible()
                 assert control.input_value()=='lighten'
                 assert control.locator('option').count()==7
                 with page.expect_response(lambda r:r.request.method=='POST' and '/composite/' in r.url and r.status==200 and any(v.get('id')=='shade' and v.get('blend_mode')=='soft-light' for v in json.loads(r.request.post_data or '{}').get('layers',[])),timeout=90000) as preview:
@@ -227,7 +232,12 @@ with tempfile.TemporaryDirectory() as d:
                 page.locator('#health[data-status=ok]').wait_for()
                 page.locator('#mobileToggle').click()
                 page.locator('.layer-name').filter(has_text='Отмывка').click()
+                summary=page.locator('.compact-inspector-section.composition-options > summary')
+                summary.wait_for(state='visible')
+                assert not summary.locator('..').evaluate('(e)=>e.open')
+                summary.click()
                 control=page.get_by_label('Режим смешивания',exact=True)
+                assert control.is_visible()
                 assert control.input_value()=='soft-light'
                 assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
                 page.screenshot(path=str(shots/'layer-blend-mobile.png'))
