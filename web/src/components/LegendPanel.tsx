@@ -4,8 +4,9 @@ import {useState,useId} from 'react';
 const patternUrl=(id:string)=>'/patterns/'+encodeURIComponent(id);
 import type {Layer,Rgba} from '../types';
 import {layerAtZoom} from '../domain';
+import {PolygonFillSwatch} from './PolygonFillOptions';
 import {hasSymbolPasses} from '../symbolPassDomain';
-import {expressionPropertyLabels,expressionOpLabels,expressionUsesOnlyZoom,evaluateExpression,hasExpressions,type ExpressionValue,type ExpressionInput,type ExpressionCondition,type ExpressionProperty,type StyleExpression} from '../styleExpressionDomain';
+import {expressionPropertyLabels,expressionOpLabels,expressionUsesOnlyZoom,evaluateExpression,hasExpressions,type ExpressionValue,type ExpressionInput,type ExpressionCondition,type ExpressionProperty,type StyleExpression,type RulePredicate} from '../styleExpressionDomain';
 const rgba=(v:Rgba)=>'rgba('+v.slice(0,3).map(n=>Math.round(n*255)).join(',')+','+v[3]+')';
 function AssetSample({prefix,id,alt,opacity=1,angle=0}:{prefix:string;id:string;alt:string;opacity?:number;angle?:number}){
  const [failed,setFailed]=useState(false);
@@ -16,6 +17,7 @@ function Sample({layer,prefix}:{layer:Layer;prefix:string}){
  const {t}=useTranslation();
  const patternId=useId(),s=layer.override??layer.style,type=layer.geometry_type?.toLowerCase()??'';
  if(!s)return <span className="legend-no-sample">{layer.kind==='hillshade'?t("Рельеф"):t("Растр")}</span>;
+ if(s.polygon_fills&&(!type||type.includes('polygon')))return <PolygonFillSwatch fills={s.polygon_fills}/>;
  if(s.point_asset)return <AssetSample key={s.point_asset.asset_id} prefix={prefix} id={s.point_asset.asset_id} alt={t("Знак")} opacity={s.point_asset.opacity} angle={s.point_asset.angle}/>;
  if(s.civil_symbols)return <span className="legend-no-sample">{t("По классу")}</span>;
  if(s.pattern)return <AssetSample key={s.pattern.asset_id} prefix={prefix} id={s.pattern.asset_id} alt={t("Узор")} opacity={s.pattern.opacity} angle={s.pattern.angle}/>;
@@ -41,11 +43,12 @@ function RuleLegend({layer,zoom}:{layer:Layer;zoom:number}){
  const {t}=useTranslation(),style=layer.override??layer.style;
  const input=(i:ExpressionInput)=>i.kind==='zoom'?'z':i.field;
  const condition=(c:ExpressionCondition)=>input(c.input)+' '+({eq:'=',ne:'≠',lt:'<',lte:'≤',gt:'>',gte:'≥',is_null:'NULL',is_not_null:'NOT NULL'}[c.op])+('value' in c?' '+scalarLabel(c.value):'');
+ const predicate=(p:RulePredicate):string=>p.kind==='condition'?condition(p.condition):p.kind==='not'?'NOT ('+predicate(p.child)+')':'('+p.children.map(predicate).join(p.kind==='all'?' AND ':' OR ')+')';
  if(!style?.expressions)return null;
  return <div className="legend-rules">{Object.entries(style.expressions).map(([key,expr])=>{
   const p=key as ExpressionProperty,e=expr as StyleExpression;
-  const rows:{label:string;value:ExpressionValue}[]=e.op==='literal'?[{label:t("Постоянное значение"),value:e.value}]:e.op==='case'?e.branches.map(b=>({label:b.conditions.map(condition).join(' '+(b.mode==='all'?t("И"):t("ИЛИ"))+' '),value:b.value})):e.op==='match'?e.branches.map(b=>({label:input(e.input)+' = '+scalarLabel(b.key),value:b.value})):e.stops.map(stop=>({label:input(e.input)+(e.op==='step'?' ≥ ':' = ')+stop.at,value:stop.value}));
-  if(e.op!=='literal')rows.push({label:t("Резервное значение"),value:e.fallback});
+  const rows:{label:string;value:ExpressionValue}[]=e.op==='literal'?[{label:t("Постоянное значение"),value:e.value}]:e.op==='case'?e.branches.map(b=>({label:b.conditions.map(condition).join(' '+(b.mode==='all'?t("И"):t("ИЛИ"))+' '),value:b.value})):e.op==='rules'?e.rules.filter(r=>zoom>=r.min_zoom&&zoom<=r.max_zoom).map(r=>({label:predicate(r.predicate)+' · z'+r.min_zoom+'–'+r.max_zoom+' · '+t(r.stop?'Остановить':'Продолжить'),value:r.value})):e.op==='match'?e.branches.map(b=>({label:input(e.input)+' = '+scalarLabel(b.key),value:b.value})):e.stops.map(stop=>({label:input(e.input)+(e.op==='step'?' ≥ ':' = ')+stop.at,value:stop.value}));
+  if(e.op!=='literal')rows.push({label:t(e.op==='rules'?"Иначе (ELSE)":"Резервное значение"),value:e.fallback});
   return <section key={p}><strong>{t(expressionPropertyLabels[p])} · {t(expressionOpLabels[e.op])}</strong>
    {e.op!=='literal'&&expressionUsesOnlyZoom(e)&&<div className="legend-rule-entry"><RuleSymbol property={p} value={evaluateExpression(e,{},zoom)}/><b>z{zoom}</b></div>}
    {rows.map((row,i)=><div className="legend-rule-entry" key={i}><RuleSymbol property={p} value={row.value}/><span>{row.label}</span></div>)}

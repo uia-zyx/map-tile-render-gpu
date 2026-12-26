@@ -1,3 +1,5 @@
+import {normalizePolygonFills,validPolygonFillStyle} from "./polygonFillDomain";
+import {validRasterDisplay} from "./rasterDisplayDomain";
 import {normalizeSymbolPasses,validSymbolPassStyle,hasSymbolPasses} from "./symbolPassDomain";
 import {normalizeStyleExpressions,validExpressionStyle,normalizeFeatureFilter,fieldPath,fieldFormat} from "./styleExpressionDomain";
 import {translate,getLanguage} from "./i18n";
@@ -91,10 +93,22 @@ export function pointAssetPreviewLayout(p:Pick<PointAssetStyle,'size'|'unit'|'dp
  return {width,height,frameWidth,frameHeight,left:anchorX-width/2,top:anchorY+offsetY,anchorX,anchorY,origin:p.anchor==='bottom'?'50% 100%':'50% 50%'};
 }
 /** Match native LabelStyle's UTF-8 bytes, Unicode scalar and control limits. */
-export function validLabelFields(label:Pick<NonNullable<Style['label']>,'field'|'suffix'|'priority_field'|'field_format'|'json_path'>):boolean{
+export function validLabelFields(label:Pick<NonNullable<Style['label']>,'field'|'suffix'|'priority_field'|'field_format'|'json_path'|'extra_lines'|'background'|'offset_px'|'angle_deg'|'size_field'|'angle_field'>):boolean{
  const safe=(v:string)=>!/[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]/u.test(v);
  const field=(v:unknown)=>typeof v==='string'&&v.trim().length>0&&new TextEncoder().encode(v).length<=128&&safe(v);
- return (label.field_format===undefined?label.json_path===undefined:fieldFormat(label.field_format)&&fieldPath(label.field)&&(label.json_path===undefined||fieldPath(label.json_path)))&&field(label.field)&&typeof label.suffix==='string'&&Array.from(label.suffix).length<=16&&safe(label.suffix)&&(label.priority_field===undefined||label.priority_field===null||field(label.priority_field));
+ const suffix=(v:unknown)=>typeof v==='string'&&Array.from(v).length<=16&&safe(v);
+ const bounded=(v:unknown,min:number,max:number)=>typeof v==='number'&&Number.isFinite(v)&&v>=min&&v<=max;
+ const rgba=(v:unknown)=>Array.isArray(v)&&v.length===4&&v.every(n=>bounded(n,0,1));
+ const line=(v:unknown)=>{if(!v||typeof v!=='object')return false;const l=v as Record<string,unknown>;return field(l.field)&&(l.suffix===undefined||suffix(l.suffix))&&(l.field_format===undefined?l.json_path===undefined:fieldFormat(l.field_format)&&fieldPath(l.field)&&(l.json_path===undefined||fieldPath(l.json_path)));};
+ const extra=label.extra_lines;
+ const bg=label.background;
+ return (label.field_format===undefined?label.json_path===undefined:fieldFormat(label.field_format)&&fieldPath(label.field)&&(label.json_path===undefined||fieldPath(label.json_path)))&&field(label.field)&&suffix(label.suffix)&&(label.priority_field===undefined||label.priority_field===null||field(label.priority_field))
+ &&(extra===undefined||Array.isArray(extra)&&extra.length<=2&&extra.every(line))
+ &&(bg===undefined||!!bg&&typeof bg==='object'&&rgba(bg.color)&&bounded(bg.padding,0,8))
+ &&(label.offset_px===undefined||Array.isArray(label.offset_px)&&label.offset_px.length===2&&label.offset_px.every(v=>bounded(v,-32,32)))
+ &&(label.angle_deg===undefined||bounded(label.angle_deg,-180,180))
+ &&(label.size_field===undefined||fieldPath(label.size_field))
+ &&(label.angle_field===undefined||fieldPath(label.angle_field));
 }
 export function normalizeStyle(raw:unknown):Style|null{
  if(!raw||typeof raw!=='object')return null;
@@ -147,10 +161,12 @@ export function normalizeStyle(raw:unknown):Style|null{
   value.feature_zoom={field:f.field,default_range:[...f.default_range],categories:Object.fromEntries(Object.entries(f.categories).map(([k,r])=>[k,[...r]]))};
  }
  if(o.line_options===null)value.line_options=null;else if(o.line_options!==undefined){
-  if(!o.line_options||typeof o.line_options!=='object'||Array.isArray(o.line_options)||Object.keys(o.line_options).some(k=>!(k in defaultLineOptions)))return null;
+  if(!o.line_options||typeof o.line_options!=='object'||Array.isArray(o.line_options)||Object.keys(o.line_options).some(k=>!(k in defaultLineOptions)&&k!=='dash_pattern'))return null;
   const r={...defaultLineOptions,...o.line_options} as LineOptions;
   if(!['butt','round','square'].includes(r.cap)||!['round','bevel','miter'].includes(r.join)||!Number.isFinite(r.miter_limit)||r.miter_limit<1||r.miter_limit>4||!Array.isArray(r.width_stops)||r.width_stops.length>12||r.width_stops.some((v,i)=>!Array.isArray(v)||v.length!==2||!Number.isInteger(v[0])||v[0]<0||v[0]>22||!Number.isFinite(v[1])||v[1]<.25||v[1]>2||i>0&&v[0]<=r.width_stops[i-1][0]))return null;
-  value.line_options={...r,width_stops:r.width_stops.map(v=>[...v])};
+  const dash=r.dash_pattern;
+  if(dash!=null&&(!dash||typeof dash!=='object'||Array.isArray(dash)||Object.keys(dash).some(k=>!['segments','offset'].includes(k))||!Array.isArray(dash.segments)||dash.segments.length<2||dash.segments.length>8||dash.segments.length%2!==0||!dash.segments.every(n=>Number.isFinite(n)&&n>=.5&&n<=256)||!Number.isFinite(dash.offset)||Math.abs(dash.offset)>2048))return null;
+  value.line_options={...r,width_stops:r.width_stops.map(v=>[...v]),...(dash?{dash_pattern:{offset:dash.offset,segments:[...dash.segments]}}:{})};
  }
  if(o.road_options===null)value.road_options=null;else if(o.road_options!==undefined){
   if(!o.road_options||typeof o.road_options!=='object'||Array.isArray(o.road_options)||Object.keys(o.road_options).some(k=>!(k in defaultRoadOptions)))return null;
@@ -165,12 +181,17 @@ export function normalizeStyle(raw:unknown):Style|null{
  else if(o.label&&typeof o.label==='object'){
   const l=o.label as unknown as NonNullable<Style['label']>;
   const f=normalizeFont(l);if(!f||((l.field_format!==undefined||l.json_path!==undefined)&&!validLabelFields(l)))return null;
-  if(validLabelFields(l)&&rgba(l.color)&&rgba(l.halo)&&['auto','point','line','polygon'].includes(l.placement)&&Number.isFinite(l.size)&&l.size>=8&&l.size<=32&&Number.isFinite(l.halo_width)&&l.halo_width>=0&&l.halo_width<=3&&Number.isFinite(l.repeat_distance)&&(l.repeat_distance===0||l.repeat_distance>=96&&l.repeat_distance<=1024)&&Number.isInteger(l.min_zoom)&&Number.isInteger(l.max_zoom)&&l.min_zoom>=0&&l.max_zoom<=22&&l.min_zoom<=l.max_zoom)value.label={...(f.font_family!==DEFAULT_FONT.font_family?{font_family:f.font_family}:{}),...(f.font_weight!==DEFAULT_FONT.font_weight?{font_weight:f.font_weight}:{}),...(f.font_slant!==DEFAULT_FONT.font_slant?{font_slant:f.font_slant}:{}),field:l.field,...(l.field_format?{field_format:l.field_format}:{}),...(l.json_path?{json_path:l.json_path}:{}),size:l.size,color:[...l.color],halo:[...l.halo],halo_width:l.halo_width,placement:l.placement,suffix:l.suffix,...(typeof l.priority_field==="string"&&l.priority_field.trim()?{priority_field:l.priority_field}:{}),repeat_distance:l.repeat_distance,min_zoom:l.min_zoom,max_zoom:l.max_zoom};
+  if(validLabelFields(l)&&rgba(l.color)&&rgba(l.halo)&&['auto','point','line','polygon'].includes(l.placement)&&Number.isFinite(l.size)&&l.size>=8&&l.size<=32&&Number.isFinite(l.halo_width)&&l.halo_width>=0&&l.halo_width<=3&&Number.isFinite(l.repeat_distance)&&(l.repeat_distance===0||l.repeat_distance>=96&&l.repeat_distance<=1024)&&Number.isInteger(l.min_zoom)&&Number.isInteger(l.max_zoom)&&l.min_zoom>=0&&l.max_zoom<=22&&l.min_zoom<=l.max_zoom)value.label={...(f.font_family!==DEFAULT_FONT.font_family?{font_family:f.font_family}:{}),...(f.font_weight!==DEFAULT_FONT.font_weight?{font_weight:f.font_weight}:{}),...(f.font_slant!==DEFAULT_FONT.font_slant?{font_slant:f.font_slant}:{}),field:l.field,...(l.field_format?{field_format:l.field_format}:{}),...(l.json_path?{json_path:l.json_path}:{}),...(l.extra_lines?.length?{extra_lines:l.extra_lines.map(x=>({field:x.field,...(x.field_format?{field_format:x.field_format}:{}),...(x.json_path?{json_path:x.json_path}:{}),...(x.suffix?{suffix:x.suffix}:{})}))}:{}),...(l.background?{background:{color:[...l.background.color],padding:l.background.padding}}:{}),...(l.offset_px?.some(v=>v!==0)?{offset_px:[...l.offset_px]}:{}),...(l.angle_deg?{angle_deg:l.angle_deg}:{}),...(l.size_field?{size_field:l.size_field}:{}),...(l.angle_field?{angle_field:l.angle_field}:{}),size:l.size,color:[...l.color],halo:[...l.halo],halo_width:l.halo_width,placement:l.placement,suffix:l.suffix,...(typeof l.priority_field==="string"&&l.priority_field.trim()?{priority_field:l.priority_field}:{}),repeat_distance:l.repeat_distance,min_zoom:l.min_zoom,max_zoom:l.max_zoom};
  }
  if(o.casing===null)value.casing=null;
  else if(o.casing&&typeof o.casing==='object'){const c=o.casing as NonNullable<Style['casing']>;if(rgba(c.color)&&size(c.width)&&c.width>=value.width)value.casing={color:[...c.color],width:c.width};}
  if(o.symbol===null)value.symbol=null;
- else if(o.symbol&&typeof o.symbol==='object'){const s=o.symbol as NonNullable<Style['symbol']>;if(['circle','square','triangle','diamond'].includes(s.shape)&&['center','bottom'].includes(s.anchor))value.symbol={shape:s.shape,anchor:s.anchor};}
+ else if(o.symbol&&typeof o.symbol==='object'){
+  const s=o.symbol as NonNullable<Style['symbol']>,shape=(v:unknown)=>typeof v==='string'&&['circle','square','triangle','diamond'].includes(v),range=(n:unknown,a:number,b:number)=>typeof n==='number'&&Number.isFinite(n)&&n>=a&&n<=b;
+  if(Array.isArray(s)||Object.keys(s).some(k=>!['shape','anchor','components'].includes(k))||!shape(s.shape)||!['center','bottom'].includes(s.anchor))return null;
+  if(s.components!==undefined&&(!Array.isArray(s.components)||s.components.length>8||s.components.some(c=>!c||typeof c!=='object'||Array.isArray(c)||Object.keys(c).some(k=>!['shape','radius','color','offset','angle'].includes(k))||!shape(c.shape)||!range(c.radius,1,32)||!rgba(c.color)||!Array.isArray(c.offset)||c.offset.length!==2||!c.offset.every(n=>range(n,-32,32))||!range(c.angle,0,360))))return null;
+  value.symbol={shape:s.shape,anchor:s.anchor,...(s.components?.length?{components:s.components.map(c=>({...c,color:[...c.color],offset:[...c.offset]}))}:{})};
+ }
  if(o.hatch===null)value.hatch=null;
  else if(o.hatch&&typeof o.hatch==='object'){const h=o.hatch as NonNullable<Style['hatch']>;if(rgba(h.color)&&Number.isFinite(h.spacing)&&h.spacing>=2&&h.spacing<=64&&Number.isFinite(h.width)&&h.width>=.5&&h.width<=8&&h.width<=h.spacing&&Number.isFinite(h.angle)&&h.angle>=0&&h.angle<=180)value.hatch={color:[...h.color],spacing:h.spacing,width:h.width,angle:h.angle};}
  if(o.civil_symbols!==undefined){if(typeof o.civil_symbols!=='boolean')return null;if(o.civil_symbols===true)value.civil_symbols=true;}
@@ -186,7 +207,10 @@ export function normalizeStyle(raw:unknown):Style|null{
  if(o.feature_filter===null)value.feature_filter=null;else if(o.feature_filter!==undefined){const filter=normalizeFeatureFilter(o.feature_filter);if(!filter)return null;value.feature_filter=filter;}
  if(o.expressions===null)value.expressions=null;else if(o.expressions!==undefined){const expression=normalizeStyleExpressions(o.expressions);if(!expression)return null;value.expressions=expression;}
  if(o.symbol_passes===null)value.symbol_passes=null;else if(o.symbol_passes!==undefined){const passes=normalizeSymbolPasses(o.symbol_passes);if(!passes)return null;value.symbol_passes=passes;}
- if(!validExpressionStyle(value)||!validSymbolPassStyle(value))return null;
+ if(o.polygon_fills===null)value.polygon_fills=null;else if(o.polygon_fills!==undefined){const fills=normalizePolygonFills(o.polygon_fills);if(!fills)return null;value.polygon_fills=fills;}
+ if(value.symbol?.components?.length&&(value.expressions||value.point_asset||value.civil_symbols||value.point_outline))return null;
+ if(value.line_options?.dash_pattern&&(value.dash||value.road_attributes))return null;
+ if(!validExpressionStyle(value)||!validSymbolPassStyle(value)||!validPolygonFillStyle(value))return null;
  return value;
 }
 export function normalizeLayers(raw:unknown,previous:Layer[]):Layer[]{
@@ -195,7 +219,7 @@ export function normalizeLayers(raw:unknown,previous:Layer[]):Layer[]{
  const next:Layer[]=raw.flatMap(o=>{
   if(!o||typeof o.id!=='string'||!o.id||seen.has(o.id)||typeof o.title!=='string')return [];
   seen.add(o.id);const p=prior.get(o.id),style=normalizeStyle(o.style),min=clamp(Number.isInteger(o.min_zoom)?o.min_zoom:0,0,MAX_ZOOM),max=clamp(Number.isInteger(o.max_zoom)?o.max_zoom:MAX_ZOOM,min,MAX_ZOOM);
-  return [{localAdditionsEligible:o.local_additions_eligible===true,localAdditions:o.local_additions===true,mvtEligible:o.mvt_eligible===true,queryable:o.queryable===true,attributesQueryable:o.attributes_queryable===true,id:o.id,title:o.title,kind:typeof o.kind==='string'?o.kind:'unknown',visible:p?.visible??o.visible!==false,opacity:p?.opacity??clamp(Number.isFinite(o.opacity)?o.opacity:1,0,1),serverOpacity:clamp(Number.isFinite(o.opacity)?o.opacity:1,0,1),blend_mode:p?.blend_mode??normalizeBlendMode(o.blend_mode),serverBlendMode:normalizeBlendMode(o.blend_mode),min_zoom:min,max_zoom:max,min_scale_denominator:Number.isFinite(o.min_scale_denominator)&&o.min_scale_denominator>0?o.min_scale_denominator:undefined,max_scale_denominator:Number.isFinite(o.max_scale_denominator)&&o.max_scale_denominator>0?o.max_scale_denominator:undefined,style,override:style?p?.override??null:null,geometry_type:typeof o.geometry_type==='string'?o.geometry_type:undefined,vector_tile_layer:typeof o.vector_tile_layer==='string'?o.vector_tile_layer:undefined,vector_tile_fields:o.vector_tile_fields&&typeof o.vector_tile_fields==='object'&&!Array.isArray(o.vector_tile_fields)?Object.fromEntries(Object.entries(o.vector_tile_fields).filter(([k,v])=>k.length<=128&&typeof v==='string'&&['String','Number','Boolean'].includes(v))) as Record<string,string>:undefined,field_hints:Array.isArray(o.field_hints)?o.field_hints.slice(0,64).filter((f:unknown):f is {name:string;types:string[]}=>!!f&&typeof f==="object"&&typeof (f as {name?:unknown}).name==="string"&&Array.isArray((f as {types?:unknown}).types)):undefined,feature_count:Number.isSafeInteger(o.feature_count)&&o.feature_count>=0?o.feature_count:undefined,source_id:typeof o.source_id==='string'?o.source_id:undefined,table_id:typeof o.table_id==='string'?o.table_id:undefined,filter:o.filter}];
+  return [{localAdditionsEligible:o.local_additions_eligible===true,localAdditions:o.local_additions===true,mvtEligible:o.mvt_eligible===true,queryable:o.queryable===true,attributesQueryable:o.attributes_queryable===true,id:o.id,title:o.title,kind:typeof o.kind==='string'?o.kind:'unknown',visible:p?.visible??o.visible!==false,opacity:p?.opacity??clamp(Number.isFinite(o.opacity)?o.opacity:1,0,1),serverOpacity:clamp(Number.isFinite(o.opacity)?o.opacity:1,0,1),blend_mode:p?.blend_mode??normalizeBlendMode(o.blend_mode),serverBlendMode:normalizeBlendMode(o.blend_mode),min_zoom:min,max_zoom:max,min_scale_denominator:Number.isFinite(o.min_scale_denominator)&&o.min_scale_denominator>0?o.min_scale_denominator:undefined,max_scale_denominator:Number.isFinite(o.max_scale_denominator)&&o.max_scale_denominator>0?o.max_scale_denominator:undefined,style,override:style?p?.override??null:null,geometry_type:typeof o.geometry_type==='string'?o.geometry_type:undefined,vector_tile_layer:typeof o.vector_tile_layer==='string'?o.vector_tile_layer:undefined,vector_tile_fields:o.vector_tile_fields&&typeof o.vector_tile_fields==='object'&&!Array.isArray(o.vector_tile_fields)?Object.fromEntries(Object.entries(o.vector_tile_fields).filter(([k,v])=>k.length<=128&&typeof v==='string'&&['String','Number','Boolean'].includes(v))) as Record<string,string>:undefined,field_hints:Array.isArray(o.field_hints)?o.field_hints.slice(0,64).filter((f:unknown):f is {name:string;types:string[]}=>!!f&&typeof f==="object"&&typeof (f as {name?:unknown}).name==="string"&&Array.isArray((f as {types?:unknown}).types)):undefined,feature_count:Number.isSafeInteger(o.feature_count)&&o.feature_count>=0?o.feature_count:undefined,source_id:typeof o.source_id==='string'?o.source_id:undefined,table_id:typeof o.table_id==='string'?o.table_id:undefined,filter:o.filter,raster_display:o.raster_display&&validRasterDisplay(o.raster_display)?o.raster_display:undefined}];
  });
  const index=new Map(previous.map((l,i)=>[l.id,i]));return next.sort((a,b)=>(index.get(a.id)??1e9)-(index.get(b.id)??1e9));
 }
@@ -216,10 +240,42 @@ export function topoStyle(l:Layer):Style{
  * advanced symbology valid when the basic line width changes. */
 export function mergeBasicStyle(old:Style,next:Style):Style {
  if(hasSymbolPasses(old))return structuredClone(old);
- return {...old,...next,feature_filter:old.feature_filter,expressions:old.expressions,symbol_passes:old.symbol_passes,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,spatial_mask:old.spatial_mask,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
+ return {...old,...next,feature_filter:old.feature_filter,expressions:old.expressions,symbol_passes:old.symbol_passes,polygon_fills:old.polygon_fills,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,spatial_mask:old.spatial_mask,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
 }
-export function readTemplates(scope=''):Template[]{try{const raw=JSON.parse(localStorage.getItem(STYLE_KEY+(scope?':'+scope:''))||'[]');if(!Array.isArray(raw))return [];return raw.slice(0,100).flatMap(t=>{const style=normalizeStyle(t?.style);return style&&typeof t.name==='string'&&t.name.trim()?[{name:t.name.slice(0,80),style}]:[]});}catch{return [];}}
-export function saveTemplates(t:Template[],scope=""){try{localStorage.setItem(STYLE_KEY+(scope?":"+scope:""),JSON.stringify(t.slice(0,100)));return true;}catch{return false;}}
+// V2 stores portable templates once per browser origin and asset-dependent
+// templates per project. One JSON write is atomic with respect to storage quota.
+const TEMPLATE_STORE_KEY=STYLE_KEY+'.library.v2';
+const portableTemplate=(t:Template)=>!t.style.spatial_mask&&!t.style.pattern&&!t.style.point_asset;
+type TemplateStore={global:Template[];scoped:Record<string,Template[]>};
+function parseTemplates(raw:unknown):Template[]{
+ if(!Array.isArray(raw))return [];
+ return raw.slice(0,100).flatMap(t=>{const style=normalizeStyle(t?.style);return style&&typeof t.name==='string'&&t.name.trim()?[{name:t.name.slice(0,80),style,...(['point','line','polygon','any'].includes(t.geometry)?{geometry:t.geometry}:{})}]:[]});
+}
+function storeTemplates():TemplateStore{
+ const v=JSON.parse(localStorage.getItem(TEMPLATE_STORE_KEY)||'null');
+ const scoped:Record<string,Template[]>=Object.create(null);
+ if(v&&typeof v==='object'&&v.scoped&&typeof v.scoped==='object'&&!Array.isArray(v.scoped))for(const [k,val] of Object.entries(v.scoped))if(typeof k==='string'&&k.length<=100)scoped[k]=parseTemplates(val).filter(t=>!portableTemplate(t));
+ return {global:parseTemplates(v?.global).filter(portableTemplate),scoped};
+}
+function scopedTemplates(store:TemplateStore,scope:string){
+ if(Object.hasOwn(store.scoped,scope))return store.scoped[scope];
+ return parseTemplates(JSON.parse(localStorage.getItem(STYLE_KEY+(scope?':'+scope:''))||'[]'));
+}
+export function readTemplates(scope=''):Template[]{try{
+ const store=storeTemplates(),names=new Set<string>(),result:Template[]=[];
+ for(const item of [...store.global,...scopedTemplates(store,scope)]){
+  let name=item.name,i=2;
+  while(names.has(name)){const end=' ('+i+++')';name=item.name.slice(0,80-end.length)+end;}names.add(name);result.push({...item,name});
+ }
+ return result;
+ }catch{return [];}}
+export function saveTemplates(t:Template[],scope=""){try{
+ if(t.length>200||new Set(t.map(v=>v.name)).size!==t.length)return false;
+ const store=storeTemplates(),global=t.filter(portableTemplate),scoped=t.filter(v=>!portableTemplate(v));
+ if(global.length>100||scoped.length>100)return false;
+ store.global=global;store.scoped[scope]=scoped;
+ localStorage.setItem(TEMPLATE_STORE_KEY,JSON.stringify(store));return true;
+ }catch{return false;}}
 export function tileUrl(l:Layer,renderer:Renderer,absolute=false,prefix=""){const q=new URLSearchParams();if(renderer!=='auto')q.set('renderer',renderer);if(l.override)q.set('style',JSON.stringify(l.override));return (absolute?location.origin:'')+prefix+'/tiles/'+encodeURIComponent(l.id)+'/{z}/{x}/{y}.png'+(q.size?'?'+q:'');}
 export function validBounds(b:unknown):b is Bounds{return Array.isArray(b)&&b.length===4&&b.every(v=>Number.isFinite(v)&&v>=-HALF&&v<=HALF)&&b[0]<b[2]&&b[1]<b[3];}
 export function clampBounds(b:number[]):Bounds|null{const v=b.map(n=>clamp(n,-HALF,HALF));return validBounds(v)?v:null;}

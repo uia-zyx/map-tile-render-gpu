@@ -412,6 +412,32 @@ try{
  await screenshot('workspace-style-expression-map');
  assert.ok(await evaluate(noOverflow));
  console.log('WORKSPACE STYLE EXPRESSIONS PASS: actual PostGIS field, match color, zoom radius interpolation, persisted project PNG changed, reload and configured legend.');
+ // Author the nested Boolean rule in the same actual inspector. No direct PUT
+ // injection: the select/input events are the same controls as the user sees.
+ await click('[data-node-id="'+leaf.id+'"] .layer-name');
+ await until('!!document.querySelector(".expression-editor")','nested rule editor visible');
+ if(!await evaluate('document.querySelector(".expression-editor")?.open'))await click('.expression-editor summary');
+ await choose('Свойство правила','point');
+ await choose('Способ вычисления','rules');
+ await choose('Логика 1','all');
+ await clickText('.rule-predicate[data-rule-path="1"] button','Добавить условие');
+ await choose('Логика 1.2','not');
+ await choose('Оператор условия 1.2.1','lt');
+ await evaluate(`(()=>{const e=document.querySelector('input[aria-label="Результат 1 цвет"]');const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;set.call(e,'#00ff00');e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
+ await evaluate('document.querySelector(".rule-predicate")?.scrollIntoView({block:"start"});true');
+ await screenshot('workspace-style-rule-tree');
+ await until('document.querySelector(".editor-actions button.primary")?.disabled===false','valid nested rule ready');
+ await clickText('.editor-actions button','Применить');
+ await until('document.querySelector(".studio-project-title .pending")!==null','nested rule applied');
+ await click('button[aria-label="Сохранить настройки проекта"]');
+ await until('document.querySelector(".studio-project-title .pending")===null','nested rule saved');
+ const treeSaved=projectNode((await readProject()).nodes,'Точки региона').style.expressions.point;
+ assert.equal(treeSaved.op,'rules');assert.equal(treeSaved.rules[0].predicate.kind,'all');
+ assert.equal(treeSaved.rules[0].predicate.children[1].kind,'not');
+ assert.equal(treeSaved.rules[0].predicate.children[1].child.condition.op,'lt');
+ assert.deepEqual(await expressionPixel(),[0,255,0,255],'native nested rule green B center');
+ console.log('WORKSPACE RULE TREE PASS: visual AND + NOT authoring, saved native PostGIS PNG.');
+
  // Linked shared style and palette: edit a single definition explicitly,
  // save both real PostGIS layers and ensure two actual native tiles change.
  const rootLayer=projectNode((await readProject()).nodes,'Места · тест');
@@ -498,6 +524,44 @@ try{
  assert.deepEqual(projectNode(sharedDraft.nodes,'Точки региона').style.point,[1,0,0,1]);
  assert.equal(projectNode(sharedDraft.nodes,'Места · тест').style_ref,styleId);
  console.log('WORKSPACE LINKED STYLES PASS: native two-layer linked update, project palette no implicit recolor, actual PNG changes, English/reload, explicit disconnect preserving copy.');
+ // Template gallery: real PostGIS layer retains source/filter while MapLibre
+ // style JSON is imported as a browser-local copy, not a new tile layer/source.
+ await click('[data-node-id="'+leaf.id+'"] .layer-name');
+ await until('!!document.querySelector(".style-editor")','independent style editor ready');
+ await clickText('.style-editor button','Галерея шаблонов');
+ await until('!!document.querySelector("dialog.style-template-modal[open]")','template gallery open');
+ await screenshot('workspace-style-template-gallery');
+ const beforeTemplate=await readProject(), templateLeaf=projectNode(beforeTemplate.nodes,'Точки региона');
+ const mlPath=join(profile,'template-maplibre.json');
+ await writeFile(mlPath,JSON.stringify({version:8,sources:{tiles:{type:"vector",url:"https://example.invalid/tiles"}},layers:[{id:"imported-green",type:"circle",source:"tiles","source-layer":"does-not-exist",paint:{"circle-color":"#00ff00","circle-radius":9}},{id:"ignored",type:"raster",source:"tiles"}]}));
+ await send('DOM.enable');const td=await send('DOM.getDocument');const ti=await send('DOM.querySelector',{nodeId:td.root.nodeId,selector:'dialog.style-template-modal input[type=file]'});
+ assert.ok(ti.nodeId);await send('DOM.setFileInputFiles',{nodeId:ti.nodeId,files:[mlPath]});
+ await until('document.querySelector(".style-template-status")?.textContent.includes("импортировано 1") && Array.from(document.querySelectorAll(".style-template-card")).some(e=>e.textContent.includes("ML · imported-green"))','MapLibre templates converted with unsupported layer count');
+ await screenshot('workspace-style-template-maplibre');
+ assert.deepEqual((await readProject()).sources,beforeTemplate.sources,'template import does not add any source');
+ assert.deepEqual((await readProject()).nodes,beforeTemplate.nodes,'template import does not add/change layers');
+ await clickText('.style-template-card button.primary','В черновик');
+ await until('!document.querySelector("dialog.style-template-modal[open]") && !!document.querySelector(".style-editor .tag.pending")','copy creates undoable draft only');
+ await clickText('.editor-actions button','Применить');
+ await until(`document.querySelector('button[aria-label="Сохранить настройки проекта"]')?.disabled===false`,'converted style draft applied');
+ await click('button[aria-label="Сохранить настройки проекта"]');
+ await until('document.querySelector(".studio-project-title .pending")===null','converted style saved');
+ const afterTemplate=await readProject(),painted=projectNode(afterTemplate.nodes,'Точки региона');
+ assert.equal(painted.source_id,templateLeaf.source_id);assert.deepEqual(painted.filter,templateLeaf.filter);
+ assert.deepEqual(painted.style.point,[0,1,0,1]);assert.equal(painted.style.radius,9);
+ assert.deepEqual(afterTemplate.sources,beforeTemplate.sources);
+ assert.deepEqual(await expressionPixel(),[0,255,0,255],'native PostGIS point rendered imported color');
+ await navigate('/studio?project='+project+'&lang=en');await viewport(390,844);
+ await until('!!document.querySelector(".layer-name")','template project reload');
+ if(!await evaluate('!!document.querySelector(".workspace-map .right-dock.drawer-open")'))await click('button[aria-label="Inspector"]');
+ await click('[data-node-id="'+leaf.id+'"] .layer-name');
+ await until('!!document.querySelector(".style-editor")','template layer selected after reload');
+ await clickText('.style-editor button','Style templates');
+ await clickText('.style-template-tabs button','My templates');
+ await until('Array.from(document.querySelectorAll(".style-template-card")).some(e=>e.textContent.includes("ML · imported-green"))','browser template persists after reload');
+ assert.ok(await evaluate(noOverflow+' && document.querySelector(".style-template-modal").scrollWidth<=document.querySelector(".style-template-modal").clientWidth+1'));
+ await screenshot('workspace-style-template-mobile');await click('dialog.style-template-modal button[aria-label="Close"]');
+ console.log('WORKSPACE STYLE TEMPLATES PASS: actual MapLibre JSON import, no source or layer changes, native PostGIS color, copy/save, persistence, EN/mobile.');
  // Actual project DEM upload, GDAL-derived raster/contour assets, one persistent activation.
  const demFile=process.argv[4];
  if(demFile){
@@ -527,6 +591,14 @@ try{
   assert.deepEqual([kinds[relief.id],kinds[shadow.id],kinds[isolines.id]],['raster','hillshade','geojson']);
   await until(mapRendered,'terrain native composite PNG displayed');
   await screenshot('workspace-terrain-map-desktop');
+  await click('[data-node-id="'+relief.id+'"] .layer-name');await clickText('.selected-layer-actions button','Свойства');
+  await until(`!!document.querySelector('input[aria-label="Гамма изображения"]')`,'native raster appearance controls');
+  await enter('input[aria-label="Гамма изображения"]','1.8');
+  await screenshot('workspace-raster-appearance-desktop');
+  await until('document.querySelector('+JSON.stringify(modal+' .structure-footer button.primary')+')?.disabled===false','raster edits ready');
+  await clickText(modal+' .structure-footer button','Сохранить изменения');
+  await until('!document.querySelector('+JSON.stringify(modal)+')','raster appearance saved');
+  assert.equal(projectNode((await readProject()).nodes,'Цветной рельеф').raster_display.gamma,1.8);
   await click('[data-node-id="'+shadow.id+'"] .layer-name');await clickText('.selected-layer-actions button','Свойства');
   await until('!!document.querySelector('+JSON.stringify(modal)+')','hillshade layer properties');
   await clickText(modal+' summary','Видимость по масштабу и композиция');

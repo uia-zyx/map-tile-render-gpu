@@ -1,0 +1,17 @@
+export default {
+ "Составная подпись и оформление":"Composed label and appearance",
+ "Строка {n}":"Line {n}",
+ "Удалить строку":"Remove line",
+ "+ Добавить строку":"+ Add line",
+ "Поле строки":"Line field",
+ "Поле строки вручную":"Enter line field manually",
+ "Фон подписи":"Label background",
+ "Цвет фона подписи":"Label background color",
+ "Поля фона, px":"Background padding, px",
+ "Смещение X, px":"X offset, px",
+ "Смещение Y, px":"Y offset, px",
+ "Поворот подписи, °":"Label rotation, °",
+ "Поле размера (8–32 px)":"Size field (8–32 px)",
+ "Поле поворота (−180…180°)":"Rotation field (−180…180°)",
+ "Числовые поля заменяют размер и поворот; для линии поворот добавляется к её направлению.":"Numeric fields override size and rotation; on line labels, rotation is added to the line direction.",
+};

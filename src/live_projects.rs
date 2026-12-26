@@ -94,6 +94,7 @@ pub(super) fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
                         style
                     },
                     hillshade: c.hillshade.clone(),
+                    raster_display:c.raster_display.clone(),
                     filter: None,
                     visible: c.visible,
                     opacity: c.opacity,
@@ -266,6 +267,7 @@ fn build(
                     style,
                     style_ref,
                     hillshade,
+                    raster_display,
                     filter,
                     visible,
                     opacity,
@@ -390,6 +392,8 @@ fn build(
                         hillshade.is_none() || matches!(kind, Kind::Hillshade),
                         "hillshade settings require a hillshade source"
                     );
+                    anyhow::ensure!(raster_display.is_none()||matches!(kind,Kind::Raster),"raster display settings require a raster source");
+                    let effective_raster_display=raster_display.clone().or_else(|| if let Source::Configured(i)=input{base.layers[*i].cfg.raster_display.clone()}else{None});
                     // An absent override inherits the operator's configured values.
                     // Each activation creates a fresh scoped tile cache.
                     let effective_hillshade = hillshade.clone().or_else(|| {
@@ -425,6 +429,7 @@ fn build(
                             max_scale_denominator: effective.max,
                             style: style.clone(),
                             hillshade: effective_hillshade,
+                            raster_display:effective_raster_display,
                         },
                         scene,
                         overlay,
@@ -455,7 +460,7 @@ fn build(
     draft.validate_library_assets(&patterns)?;
     for layer in &layers {
         let style = &layer.cfg.style;
-        if style.pattern.is_some() || style.point_asset.is_some() || style.civil_symbols {
+        if style.pattern.is_some() || style.point_asset.is_some() || style.civil_symbols || style.polygon_fills.is_some() {
             anyhow::ensure!(
                 !matches!(layer.cfg.kind, Kind::Raster | Kind::Hillshade),
                 "image symbols require vector layers"
@@ -667,7 +672,7 @@ async fn change_drawing(s:Service,k:String,change:DrawingChange)->ApiResult<Json
                 let id=r.id.clone();
                 draft.sources.push(ProjectSource::Drawing{id:id.clone(),geometry:r.geometry,revision:0,host_layer_id:None});
                 draft.nodes.push(ProjectNode::Layer{id:id.clone(),title:r.title.clone(),source_id:id.clone(),
-                    style:Style::default(),style_ref:None,hillshade:None,filter:None,visible:true,opacity:1.,
+                    style:Style::default(),style_ref:None,hillshade:None,raster_display:None,filter:None,visible:true,opacity:1.,
                     blend_mode:Default::default(),min_zoom:0,max_zoom:map_tile_render_gpu::tile::MAX_ZOOM,
                     min_scale_denominator:None,max_scale_denominator:None});
                 (json!({"op":"create","id":id,"geometry":r.geometry,"title":r.title}),id,true)

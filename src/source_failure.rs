@@ -15,6 +15,7 @@ pub enum SourceFailureKind {
     RasterUnavailable,
     RasterEmpty,
     RasterTimeout,
+    RasterBandsUnavailable,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct SourceFailure(pub SourceFailureKind);
@@ -29,6 +30,7 @@ impl fmt::Display for SourceFailure {
             SourceFailureKind::RasterUnavailable=>"configured raster source file unavailable",
             SourceFailureKind::RasterEmpty=>"configured raster source file is empty",
             SourceFailureKind::RasterTimeout=>"configured raster source processing timed out",
+            SourceFailureKind::RasterBandsUnavailable=>"selected raster data bands are unavailable",
         })
     }
 }

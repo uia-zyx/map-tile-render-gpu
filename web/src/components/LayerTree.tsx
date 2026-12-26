@@ -4,6 +4,7 @@ import {createPortal} from 'react-dom';
 import {ChevronDown,ChevronUp,RefreshCw,Search,Image,FolderOpen,FolderPlus,Plus,MoreHorizontal,GripVertical,SlidersHorizontal,Database} from 'lucide-react';
 import type {CatalogNode,Layer,Rgba} from '../types';
 import {kindLabel,layerAtZoom} from '../domain';
+import {PolygonFillSwatch} from './PolygonFillOptions';
 import {mvtLayerEligible} from '../vectorPreviewDomain';
 import type {NodeDrop} from '../projectEditDomain';
 import {LayerDiagnosticsBadge} from './RenderDiagnostics';
@@ -13,6 +14,7 @@ const color=(c:Rgba)=>'rgba('+c.slice(0,3).map(n=>Math.round(n*255)).join(',')+'
 function LayerPaintSwatch({layer,zoom,prefix}:{layer:Layer;zoom:number;prefix:string}){
  const {t}=useTranslation(),s=layer.override??layer.style,type=layer.geometry_type?.toLowerCase()??'';
  if(!s)return <span className="layer-symbol" title={t("Растр")}><Image size={13}/></span>;
+ if(s.polygon_fills&&(!type||type.includes('polygon')))return <span className="layer-symbol" title={t("Образец оформления")}><PolygonFillSwatch fills={s.polygon_fills} width={19} height={16}/></span>;
  if(s.civil_symbols||s.expressions)return <span className="layer-symbol dynamic-paint" title={t("По классу")}><SlidersHorizontal size={13}/></span>;
  const asset=s.point_asset??s.pattern;
  if(asset&&/^[a-f0-9]{64}$/.test(asset.asset_id))return <span className="layer-symbol" title={t("Образец оформления")}><img alt="" src={prefix+'/patterns/'+asset.asset_id} style={{opacity:asset.opacity,transform:'rotate('+asset.angle+'deg)'}}/></span>;

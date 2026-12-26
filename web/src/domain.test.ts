@@ -226,3 +226,14 @@ describe('automatic civil symbol mode',()=>{
   expect(normalizeStyle({...style,civil_symbols:false})?.civil_symbols).toBeUndefined();
  });
 });
+
+describe('composed label appearance',()=>{
+ it('round-trips multiline fields, background, numeric fields and displacement without legacy changes',()=>{
+  const base={fill:[.1,.2,.3,1],stroke:[0,0,0,1],point:[0,0,0,1],width:1,radius:3,generalize:false};
+  const label={field:'name',placement:'auto',font_family:'dejavu_sans',size:14,color:[0,0,0,1],halo:[1,1,1,1],halo_width:1,suffix:'',repeat_distance:0,min_zoom:0,max_zoom:22,extra_lines:[{field:'height',field_format:'number',suffix:' m'},{field:'meta',field_format:'string',json_path:'owner'}],background:{color:[1,1,1,.8],padding:4},offset_px:[-12,9],angle_deg:20,size_field:'size',angle_field:'heading'};
+  const n=normalizeStyle({...base,label})!;
+  expect(n.label).toMatchObject({extra_lines:label.extra_lines,background:label.background,offset_px:label.offset_px,angle_deg:20,size_field:'size',angle_field:'heading'});
+  expect(normalizeStyle(JSON.parse(JSON.stringify(n)))).toEqual(n);
+  for(const change of [{offset_px:[33,0]},{angle_deg:181},{extra_lines:[{field:'a'},{field:'b'},{field:'c'}]},{background:{color:[0,0,0,1],padding:9}},{size_field:'../bad'}])expect(normalizeStyle({...base,label:{...label,...change}})?.label).toBeUndefined();
+ });
+});

@@ -914,16 +914,41 @@ async fn raster_gdal(program:&str,args:Vec<OsString>,tmp:&Path)->Result<()>{
     gdal_run(program,args,tmp,MAX_RASTER_TEMP_BYTES,false,true).await
 }
 
+// Inspect only the bounded, already warped local dataset; avoid arbitrary paths,
+// unbounded metadata and statistics. The alpha band produced by gdalwarp is not
+// selectable as a data band; -b mask copies the actual dataset alpha.
+async fn validate_display_bands(warped:&Path,bands:[u8;3])->Result<()> {
+    let mut child=Command::new("gdalinfo").args(["-json","-nomd","-noct","-norat","-nogcp"])
+        .arg(warped).env("PROJ_NETWORK","OFF").env("GDAL_PAM_ENABLED","NO")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()
+        .context("GDAL band metadata unavailable")?;
+    let mut buf=Vec::new();
+    let out=child.stdout.take().context("missing GDAL band metadata")?;
+    let status=timeout(GDAL_TIMEOUT,async {
+        out.take(1024*1024+1).read_to_end(&mut buf).await?;
+        ensure!(buf.len()<=1024*1024,"GDAL band metadata exceeds budget");
+        Ok::<_,anyhow::Error>(child.wait().await?)
+    }).await.map_err(|_|SourceFailure(SourceFailureKind::RasterTimeout))??;
+    ensure!(status.success(),"GDAL band metadata unavailable");
+    let meta:serde_json::Value=serde_json::from_slice(&buf)?;
+    let defined=meta["bands"].as_array().context("GDAL band metadata unavailable")?;
+    if !(defined.len()<=65&&defined.last().is_some_and(|b|b["colorInterpretation"]=="Alpha")&&bands.iter().all(|n|defined.get(*n as usize-1).is_some_and(|b|b["colorInterpretation"]!="Alpha" && b["colorInterpretation"]!="Palette"))){return Err(SourceFailure(SourceFailureKind::RasterBandsUnavailable).into());}
+    Ok(())
+}
 async fn raster_impl(
     path: &Path,
     bounds: [f64; 4],
     size: u32,
     hillshade: Option<&crate::hillshade::HillshadeSettings>,
+    display: Option<&crate::raster_display::RasterDisplaySettings>,
     fresh:bool,
 ) -> Result<Vec<u8>> {
     // Validate before creating temporary files or calling GDAL.
     let shade_flags = hillshade.map(|settings| settings.flags()).transpose()?;
     let dem = shade_flags.is_some();
+    ensure!(display.is_none()||!dem,"raster display settings require a raster source");
+    if let Some(s)=display{s.validate()?;}
+    let display=display.filter(|s|!s.identity());
     validate_bbox(bounds, false)?;
     ensure!(
         (1..=MAX_RASTER_SIZE).contains(&size),
@@ -947,7 +972,8 @@ async fn raster_impl(
     let smooth=hillshade.is_some_and(|s|s.blend==crate::hillshade::HillshadeBlend::Overlay);
     let keys=cache.zip(revision.as_ref()).map(|(c,rev)|{
         let raw=c.key(rev,&serde_json::to_vec(&("EPSG:3857",warp_bounds.map(f64::to_bits),warp_size,dem,smooth)).unwrap());
-        let final_key=c.key(&raw,&serde_json::to_vec(&("PNG",size,hillshade)).unwrap());
+        let derived=match display {Some(s)=>serde_json::to_vec(&("PNG/raster-display-v1",size,s)).unwrap(),None=>serde_json::to_vec(&("PNG",size,hillshade)).unwrap()};
+        let final_key=c.key(&raw,&derived);
         (c,raw,final_key)
     });
     let lock=keys.as_ref().map(|(c,raw,_)|c.lock(raw));
@@ -996,6 +1022,17 @@ async fn raster_impl(
     if dem {
         translate.extend([arg("-srcwin"), arg(1), arg(1), arg(size), arg(size)]);
     }
+    if let Some(settings)=display {
+        if let Some(bands)=settings.bands {
+            validate_display_bands(&warped,bands).await?;
+            for band in bands{translate.extend([arg("-b"),arg(band)]);}
+            translate.extend([arg("-b"),arg("mask"),arg("-colorinterp"),arg("red,green,blue,alpha"),arg("-ot"),arg("Byte")]);
+            for band in 1..=3 {
+                // Explicit fixed physical range; clamp, don't infer statistics from each tile.
+                translate.extend([arg(format!("-scale_{band}")),arg(settings.black),arg(settings.white),arg(0),arg(255),arg(format!("-exponent_{band}")),arg(1)]);
+            }
+        }
+    }
     translate.extend([source.as_os_str().to_owned(), png.as_os_str().to_owned()]);
     raster_gdal(
         "gdal_translate",
@@ -1014,6 +1051,7 @@ async fn raster_impl(
         (width, height) == (size, size),
         "GDAL produced an unexpected tile dimension"
     );
+    let data=if let Some(settings)=display{let bytes=settings.transform_png(&data,size)?;ensure!(bytes.len()<=MAX_TILE_BYTES,"raster display tile exceeds byte budget");bytes}else{data};
     if let Some(settings) = hillshade {
         if settings.blend == crate::hillshade::HillshadeBlend::Overlay {
             let overlay = crate::hillshade::overlay_png(&data, (size, size), settings)?;
@@ -1036,13 +1074,14 @@ async fn raster_impl(
     }
     Ok(data)
 }
-pub async fn raster_tile_fresh(path:&Path,bounds:[f64;4],size:u32,fresh:bool)->Result<Vec<u8>>{raster_impl(path,bounds,size,None,fresh).await}
-pub async fn hillshade_tile_fresh(path:&Path,bounds:[f64;4],size:u32,settings:&crate::hillshade::HillshadeSettings,fresh:bool)->Result<Vec<u8>>{raster_impl(path,bounds,size,Some(settings),fresh).await}
+pub async fn raster_tile_fresh(path:&Path,bounds:[f64;4],size:u32,fresh:bool)->Result<Vec<u8>>{raster_impl(path,bounds,size,None,None,fresh).await}
+pub async fn raster_tile_with_display(path:&Path,bounds:[f64;4],size:u32,settings:Option<&crate::raster_display::RasterDisplaySettings>,fresh:bool)->Result<Vec<u8>>{raster_impl(path,bounds,size,None,settings,fresh).await}
+pub async fn hillshade_tile_fresh(path:&Path,bounds:[f64;4],size:u32,settings:&crate::hillshade::HillshadeSettings,fresh:bool)->Result<Vec<u8>>{raster_impl(path,bounds,size,Some(settings),None,fresh).await}
 
 /// Reproject/resample a local raster to the exact Web Mercator tile and encode PNG.
 /// Source must have usable georeferencing; no synthetic image is produced on failure.
 pub async fn raster_tile(path: &Path, bounds: [f64; 4], size: u32) -> Result<Vec<u8>> {
-    raster_impl(path, bounds, size, None,false).await
+    raster_impl(path, bounds, size, None,None,false).await
 }
 
 /// Generate the legacy multidirectional hillshade.
@@ -1059,7 +1098,7 @@ pub async fn hillshade_tile_with_settings(
     size: u32,
     settings: &crate::hillshade::HillshadeSettings,
 ) -> Result<Vec<u8>> {
-    raster_impl(path, bounds, size, Some(settings),false).await
+    raster_impl(path, bounds, size, Some(settings),None,false).await
 }
 
 #[cfg(test)]

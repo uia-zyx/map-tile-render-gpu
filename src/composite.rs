@@ -432,7 +432,7 @@ async fn raster_source(s: &Shared, idx: usize, tile: Tile, gpu: bool, scale: f64
     let _permit=s.permits.clone().acquire_owned().await.map_err(|_|bad("shared raster renderer closed"))?;
     let started=Instant::now();
     let data=match layer.cfg.kind {
-        Kind::Raster=>sources::raster_tile_fresh(path,tile.bounds(),tile.size(),fresh).await,
+        Kind::Raster=>sources::raster_tile_with_display(path,tile.bounds(),tile.size(),layer.cfg.raster_display.as_ref(),fresh).await,
         Kind::Hillshade=>sources::hillshade_tile_fresh(path,tile.bounds(),tile.size(),
             &layer.cfg.hillshade.clone().unwrap_or_default(),fresh).await,
         _=>return Err(bad("not a raster source").into()),

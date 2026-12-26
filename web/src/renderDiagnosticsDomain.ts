@@ -1,5 +1,5 @@
 /** Bounded, structured diagnostic receipts, never render raw driver text. */
-export const failureCodes=['connection_unavailable','query_timeout','missing_relation','invalid_filter','feature_budget','raster_unavailable','raster_empty','raster_timeout'] as const;
+export const failureCodes=['connection_unavailable','query_timeout','missing_relation','invalid_filter','feature_budget','raster_unavailable','raster_empty','raster_timeout','raster_bands_unavailable'] as const;
 export type SourceFailureCode=typeof failureCodes[number];
 export type LayerIssue={layer_id:string;source_alias:string|null;code:SourceFailureCode;mask_source_id:string|null};
 export type DiagnosticReport={tile:{z:number;x:number;y:number};requested:number;rendered:number;issues:LayerIssue[];all_failed:boolean};
@@ -35,4 +35,4 @@ export function summarizeDiagnostics(reports:DiagnosticMap,active:readonly strin
  }
  return {layers,partialTiles,allFailedTiles,unknownTiles,expiredTiles};
 }
-export const failureMessage:Record<SourceFailureCode,string>={connection_unavailable:'Источник данных недоступен. Проверьте подключение.',query_timeout:'Источник не ответил вовремя. Повторите запрос.',missing_relation:'Таблица или колонка геометрии не найдена. Проверьте источник слоя.',invalid_filter:'Фильтр не соответствует полям источника. Проверьте условия.',feature_budget:'Слишком много объектов для этого масштаба. Приблизьте карту или сузьте фильтр.',raster_unavailable:'Файл растрового источника недоступен. Проверьте подключение к хранилищу.',raster_empty:'Файл растрового источника пуст. Восстановите данные.',raster_timeout:'Растровый источник не обработан вовремя. Повторите запрос.'};
+export const failureMessage:Record<SourceFailureCode,string>={connection_unavailable:'Источник данных недоступен. Проверьте подключение.',query_timeout:'Источник не ответил вовремя. Повторите запрос.',missing_relation:'Таблица или колонка геометрии не найдена. Проверьте источник слоя.',invalid_filter:'Фильтр не соответствует полям источника. Проверьте условия.',feature_budget:'Слишком много объектов для этого масштаба. Приблизьте карту или сузьте фильтр.',raster_unavailable:'Файл растрового источника недоступен. Проверьте подключение к хранилищу.',raster_empty:'Файл растрового источника пуст. Восстановите данные.',raster_timeout:'Растровый источник не обработан вовремя. Повторите запрос.',raster_bands_unavailable:'Каналы растра недоступны. Проверьте номера каналов.'};

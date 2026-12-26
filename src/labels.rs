@@ -10,13 +10,16 @@ use std::sync::OnceLock;
 
 use crate::tile::{Tile, MAX_ZOOM, ORIGIN, SIZE};
 
-// A label is at most 384 px wide, has <=32 px font size and <=3 px
-// halo. Even with the point offset and rotation, all candidates which
-// can suppress a label on a tile are inside this fixed global halo.
+// Legacy query extent is unchanged. Wider layouts/offsets can exceed its
+// bound, so extended appearance uses a larger independent halo and a
+// conservative compound halo (point preselection + label selection).
 pub const LABEL_QUERY_PADDING: f64 = 768.;
+const EXTENDED_LABEL_PADDING: f64=1024.;
+const EXTENDED_COMPOUND_PADDING: f64=2048.;
 const MAX_TEXT_CHARS: usize = 96;
 const MAX_WIDTH: i32 = 384;
 const MAX_HEIGHT: i32 = 64;
+const MAX_MULTILINE_HEIGHT: i32 = 192;
 pub(crate) const MAX_CANDIDATES: usize = 8192;
 const MAX_COLLISION_CHECKS: usize = 2_000_000;
 const MAX_FONT_BYTES: u64 = 4 * 1024 * 1024;
@@ -90,6 +93,26 @@ fn default_value<T: Default + PartialEq>(value: &T) -> bool {
     value == &T::default()
 }
 
+/// An extra field on its own centered line. Missing or invalid values omit
+/// only that line, not the primary label.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelLine {
+    pub field: String,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub field_format: Option<crate::style_expr::FieldFormat>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub json_path: Option<String>,
+    #[serde(default, skip_serializing_if="String::is_empty")]
+    pub suffix: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelBackground {
+    pub color: [f32;4],
+    pub padding: f32,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LabelStyle {
@@ -105,6 +128,18 @@ pub struct LabelStyle {
     #[serde(skip_serializing_if = "default_value")]
     pub font_slant: FontSlant,
     pub size: f32,
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    pub extra_lines: Vec<LabelLine>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub background: Option<LabelBackground>,
+    #[serde(skip_serializing_if="default_value")]
+    pub offset_px: [f64;2],
+    #[serde(skip_serializing_if="default_value")]
+    pub angle_deg: f64,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub size_field: Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub angle_field: Option<String>,
     pub color: [f32; 4],
     pub halo: [f32; 4],
     pub halo_width: f32,
@@ -127,6 +162,12 @@ impl Default for LabelStyle {
             font_weight: FontWeight::default(),
             font_slant: FontSlant::default(),
             size: 14.,
+            extra_lines: Vec::new(),
+            background: None,
+            offset_px: [0.,0.],
+            angle_deg: 0.,
+            size_field: None,
+            angle_field: None,
             color: [0.12, 0.16, 0.18, 1.],
             halo: [1., 1., 1., 0.95],
             halo_width: 1.5,
@@ -162,6 +203,27 @@ impl LabelStyle {
         {
             bail!("invalid label style (field, size 8..32, halo 0..3, repeat 0 or 96..1024, valid colors/zoom)");
         }
+        anyhow::ensure!(self.extra_lines.len()<=2, "at most two additional label lines");
+        for line in &self.extra_lines {
+            anyhow::ensure!(field(&line.field) && line.suffix.chars().count()<=16
+                && !line.suffix.chars().any(char::is_control), "invalid additional label field/suffix");
+            if let Some(path)=&line.json_path {
+                anyhow::ensure!(line.field_format.is_some(),"label JSON path requires explicit format");
+                crate::style_expr::validate_field_path(path)?;
+            }
+            if line.field_format.is_some(){crate::style_expr::validate_field_path(&line.field)?;}
+        }
+        anyhow::ensure!(self.offset_px.iter().all(|v|v.is_finite()&&(-32. ..=32.).contains(v))
+            && self.angle_deg.is_finite() && (-180. ..=180.).contains(&self.angle_deg),
+            "invalid label displacement/rotation");
+        if let Some(bg)=&self.background {
+            anyhow::ensure!(bg.padding.is_finite()&&(0. ..=8.).contains(&bg.padding)
+                && bg.color.iter().all(|v|v.is_finite()&&(0. ..=1.).contains(v)),
+                "invalid label background");
+        }
+        for f in [&self.size_field,&self.angle_field].into_iter().flatten(){
+            crate::style_expr::validate_field_path(f)?;
+        }
         if let Some(path)=&self.json_path {
             anyhow::ensure!(self.field_format.is_some(),"label JSON path requires explicit format");
             crate::style_expr::validate_field_path(path)?;
@@ -180,7 +242,52 @@ impl LabelStyle {
     pub fn active(&self, z: u8) -> bool {
         (self.min_zoom..=self.max_zoom).contains(&z) && self.color[3] > 0.
     }
+    /// Resolve bounded numeric attributes; missing/out-of-range values keep
+    /// the layer defaults rather than hiding or distorting the feature.
+    pub(crate) fn size_for(&self, props:&geojson::JsonObject)->f32{
+        self.number_for(props,self.size_field.as_deref(),8.,32.).map(|v|v as f32).unwrap_or(self.size)
+    }
+    pub(crate) fn angle_for(&self,props:&geojson::JsonObject)->f64{
+        self.number_for(props,self.angle_field.as_deref(),-180.,180.).unwrap_or(self.angle_deg).to_radians()
+    }
+    fn number_for(&self, props:&geojson::JsonObject,field:Option<&str>,min:f64,max:f64)->Option<f64>{
+        use crate::style_expr::FieldFormat;
+        crate::style_expr::parse_field(props,field?,FieldFormat::Number,None)
+            .as_f64().filter(|v|v.is_finite()&&(min..=max).contains(v))
+    }
+    pub(crate) fn query_padding(&self)->f64{
+        if !self.extra_lines.is_empty()||self.background.is_some()||self.offset_px!=[0.,0.]
+            ||self.angle_deg!=0.||self.angle_field.is_some(){
+            EXTENDED_LABEL_PADDING
+        }else{LABEL_QUERY_PADDING}
+    }
+    pub(crate) fn source_padding(&self)->f64{
+        if self.query_padding()>LABEL_QUERY_PADDING{EXTENDED_COMPOUND_PADDING}else{LABEL_QUERY_PADDING}
+    }
+    pub(crate) fn displaced(&self,p:[f64;2])->[f64;2]{
+        [p[0]+self.offset_px[0],p[1]+self.offset_px[1]]
+    }
+    pub(crate) fn append_lines(&self,primary:Option<String>,props:&geojson::JsonObject)->Option<String>{
+        let mut lines=Vec::new();
+        if let Some(t)=primary {lines.push(t);}
+        for line in &self.extra_lines {
+            let value=if let Some(format)=line.field_format {
+                crate::style_expr::parse_field(props,&line.field,format,line.json_path.as_deref())
+            }else{
+                crate::geometry::feature_property(props,&line.field).cloned().unwrap_or(serde_json::Value::Null)
+            };
+            let value=if line.field_format.is_some() && value.is_boolean(){
+                serde_json::Value::String(value.to_string())
+            }else{value};
+            if let Some(t)=label_value(&value,&line.suffix){lines.push(t);}
+        }
+        let text=lines.join("\n");
+        (!text.is_empty()&&text.chars().count()<=MAX_TEXT_CHARS).then_some(text)
+    }
     pub(crate) fn text_for_properties(&self,props:&geojson::JsonObject)->Option<String>{
+        self.append_lines(self.primary_text_for_properties(props),props)
+    }
+    pub(crate) fn primary_text_for_properties(&self,props:&geojson::JsonObject)->Option<String>{
         if let Some(format)=self.field_format{
             let value=crate::style_expr::parse_field(props,&self.field,format,self.json_path.as_deref());
             if let serde_json::Value::Bool(b)=value{return self.text(&serde_json::Value::String(b.to_string()));}
@@ -189,6 +296,10 @@ impl LabelStyle {
         crate::geometry::feature_property(props,&self.field).and_then(|v|self.text(v))
     }
     pub(crate) fn text(&self, value: &serde_json::Value) -> Option<String> {
+        label_value(value,&self.suffix)
+    }
+}
+fn label_value(value:&serde_json::Value,suffix:&str)->Option<String>{
         let text = match value {
             serde_json::Value::String(s) => s.trim().to_owned(),
             serde_json::Value::Number(n) => {
@@ -202,9 +313,8 @@ impl LabelStyle {
         if text.is_empty() || text.chars().any(char::is_control) {
             return None;
         }
-        let text = text + &self.suffix;
+        let text = text + suffix;
         (text.chars().count() <= MAX_TEXT_CHARS).then_some(text)
-    }
 }
 // Finite caches: at most 10*4 allowlisted faces. Outline parsing is only
 // necessary for the faces a map actually uses, not to advertise the catalog.
@@ -490,13 +600,13 @@ pub fn world_pixel(z: u8, p: [f64; 2]) -> [f64; 2] {
 pub(crate) fn tile_origin(tile: Tile) -> [f64; 2] {
     [tile.x as f64 * SIZE as f64, tile.y as f64 * SIZE as f64]
 }
-pub(crate) fn tile_search_rect(tile: Tile) -> [f64; 4] {
+pub(crate) fn tile_search_rect(tile: Tile, padding:f64) -> [f64; 4] {
     let [x, y] = tile_origin(tile);
     [
-        x - LABEL_QUERY_PADDING,
-        y - LABEL_QUERY_PADDING,
-        x + tile.size() as f64 + LABEL_QUERY_PADDING,
-        y + tile.size() as f64 + LABEL_QUERY_PADDING,
+        x - padding,
+        y - padding,
+        x + tile.size() as f64 + padding,
+        y + tile.size() as f64 + padding,
     ]
 }
 pub(crate) fn point_in_rect(p: [f64; 2], r: [f64; 4]) -> bool {
@@ -515,11 +625,34 @@ pub(crate) struct TextLayout {
     glyphs: Vec<Glyph>,
     pub width: i32,
     pub height: i32,
+    size: f32,
 }
 impl TextLayout {
     pub(crate) fn new(text: &str, s: &LabelStyle) -> Result<Option<Self>> {
+        Self::new_sized(text,s,s.size)
+    }
+    pub(crate) fn new_sized(text:&str,s:&LabelStyle,size:f32)->Result<Option<Self>>{
+        let lines:Vec<&str>=text.split('\n').collect();
+        if lines.len()==1 {return Self::single_line(text,s,size);}
+        if lines.len()>3||text.chars().count()>MAX_TEXT_CHARS {return Ok(None);}
+        let mut parts=Vec::new();
+        for line in lines{
+            let Some(layout)=Self::single_line(line,s,size)? else{return Ok(None);};
+            parts.push(layout);
+        }
+        let width=parts.iter().map(|p|p.width).max().unwrap_or(0);
+        let height=parts.iter().map(|p|p.height).sum::<i32>();
+        if !(1..=MAX_MULTILINE_HEIGHT).contains(&height){return Ok(None);}
+        let mut glyphs=Vec::new();let mut top=0;
+        for mut part in parts{
+            for g in &mut part.glyphs {g.x+=(width-part.width)/2;g.y+=top;}
+            top+=part.height;glyphs.extend(part.glyphs);
+        }
+        Ok(Some(Self{glyphs,width,height,size}))
+    }
+    fn single_line(text:&str,s:&LabelStyle,size:f32)->Result<Option<Self>>{
         let font = font(s.face())?;
-        let (size, halo) = (s.size, s.halo_width);
+        let halo = s.halo_width;
         let mut pen = 0f32;
         let mut previous = None;
         let mut glyphs = Vec::new();
@@ -554,7 +687,7 @@ impl TextLayout {
         if glyphs.is_empty() {
             return Ok(None);
         }
-        let pad = halo.ceil() as i32 + 2;
+        let pad = halo.ceil() as i32 + 2 + s.background.as_ref().map_or(0,|bg|bg.padding.ceil() as i32);
         let width = hi[0] - lo[0] + 2 * pad;
         let height = hi[1] - lo[1] + 2 * pad;
         // An over-budget string is omitted (not clipped or partially
@@ -570,6 +703,7 @@ impl TextLayout {
             glyphs,
             width,
             height,
+            size,
         }))
     }
     fn masks(&self, s: &LabelStyle) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -582,7 +716,7 @@ impl TextLayout {
         let h = self.height as usize;
         let mut text = vec![0u8; w * h];
         for g in &self.glyphs {
-            let (m, bitmap) = font.rasterize(g.ch, s.size);
+            let (m, bitmap) = font.rasterize(g.ch, self.size);
             debug_assert_eq!((m.width, m.height), (g.width, g.height));
             for y in 0..g.height {
                 for x in 0..g.width {
@@ -784,7 +918,7 @@ pub(crate) fn paint_candidates_with_buffer(
     let mut rendered = 0usize;
     // Only need glyph masks for winning, visible labels. Reuse repeated
     // names within this tile, no permanent unbounded string/bitmap cache.
-    let mut masks = BTreeMap::<String, (Vec<u8>, Vec<u8>)>::new();
+    let mut masks = BTreeMap::<(String,u32), (Vec<u8>, Vec<u8>)>::new();
     // Same exact style for all visible labels in this pass; reuse its kernel.
     let halo_kernel = HaloKernel::for_style(s);
     use rstar::Envelope;
@@ -811,10 +945,11 @@ pub(crate) fn paint_candidates_with_buffer(
         if blocked {
             continue;
         }
-        if !masks.contains_key(&c.text) {
-            masks.insert(c.text.clone(), c.layout.masks_with_kernel(s, halo_kernel.as_ref())?);
+        let mask_key=(c.text.clone(),c.layout.size.to_bits());
+        if !masks.contains_key(&mask_key) {
+            masks.insert(mask_key.clone(), c.layout.masks_with_kernel(s, halo_kernel.as_ref())?);
         }
-        let (text, halo) = &masks[&c.text];
+        let (text, halo) = &masks[&mask_key];
         paint(c, s, origin, width, height, rgba, text, halo);
         rendered += 1;
     }
@@ -863,6 +998,12 @@ fn paint(
                     + (at(ix, iy + 1) * (1. - tx) + at(ix + 1, iy + 1) * tx) * ty
             };
             let idx = (y * width + x) * 4;
+            // A rotated screen-space plate, antialiased at its true edges.
+            // It is already part of the layout's collision rectangle.
+            if let Some(bg)=&s.background{
+                let coverage=((u+0.5).min(w as f64-0.5-u).min(v+0.5).min(h as f64-0.5-v)+0.5).clamp(0.,1.) as f32;
+                blend(&mut rgba[idx..idx+4],bg.color,coverage);
+            }
             // Both existing render backends output straight RGBA.
             blend(&mut rgba[idx..idx + 4], s.halo, sample(halo));
             blend(&mut rgba[idx..idx + 4], s.color, sample(text));
@@ -998,6 +1139,45 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn composed_fields_and_numeric_attributes_are_bounded_and_typed(){
+        let style:LabelStyle=serde_json::from_value(serde_json::json!({
+          "field":"name","extra_lines":[{"field":"height","field_format":"number","suffix":" m"},
+            {"field":"meta","field_format":"boolean","json_path":"open"}],
+          "background":{"color":[1.,0.9,0.8,1.],"padding":4.},
+          "offset_px":[5.,-7.],"angle_deg":15.,"size_field":"text.size","angle_field":"bearing"
+        })).unwrap();
+        style.validate().unwrap();
+        assert_eq!(style.query_padding(),1024.);
+        assert_eq!(style.source_padding(),2048.);
+        assert_eq!(LabelStyle::default().source_padding(),768.);
+        let props=serde_json::json!({"name":"Город","height":"72.5","meta":"{\"open\":true}","text":{"size":"22"},"bearing":-25.})
+            .as_object().unwrap().clone();
+        assert_eq!(style.text_for_properties(&props).as_deref(),Some("Город\n72.5 m\ntrue"));
+        assert_eq!(style.size_for(&props),22.);
+        assert!((style.angle_for(&props)-(-25f64).to_radians()).abs()<1e-10);
+        let invalid=serde_json::json!({"name":"Город","height":"nope","bearing":500,"text":{"size":100}})
+            .as_object().unwrap().clone();
+        assert_eq!(style.text_for_properties(&invalid).as_deref(),Some("Город"));
+        assert_eq!(style.size_for(&invalid),style.size);
+        assert_eq!(style.angle_for(&invalid),style.angle_deg.to_radians());
+        let layout=TextLayout::new_sized("Город\n72.5 m\ntrue",&style,22.).unwrap().unwrap();
+        assert!(layout.height>TextLayout::new_sized("Город",&style,22.).unwrap().unwrap().height);
+        assert!(layout.masks(&style).unwrap().0.iter().any(|a|*a>0));
+        for value in [
+           serde_json::json!({"offset_px":[33,0]}),
+           serde_json::json!({"angle_deg":181}),
+           serde_json::json!({"size_field":"../invalid"}),
+           serde_json::json!({"background":{"color":[0,0,0,1],"padding":9}}),
+           serde_json::json!({"extra_lines":[{"field":"a"},{"field":"b"},{"field":"c"}]})
+        ] {
+           assert!(serde_json::from_value::<LabelStyle>(value).unwrap().validate().is_err());
+        }
+        let legacy=serde_json::to_value(LabelStyle::default()).unwrap();
+        for field in ["extra_lines","background","offset_px","angle_deg","size_field","angle_field"]{
+           assert!(legacy.get(field).is_none());
+        }
+    }
     #[test]
     fn horizontal_fractional_anchors_preserve_original_antialiased_glyph_mask() {
         let s = LabelStyle {

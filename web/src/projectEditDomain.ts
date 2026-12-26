@@ -1,4 +1,5 @@
 import {translate} from "./i18n";
+import {validRasterDisplay} from "./rasterDisplayDomain";
 import {validHillshadeSettings} from './hillshadeDomain';
 import {isBlendMode} from "./blendDomain";
 import type {ProjectDraft,ProjectNode,ProjectSource,Style,Layer,Catalog,ScaleRange} from './types';
@@ -143,6 +144,7 @@ export function configuredLayer(node:Extract<ProjectNode,{kind:'layer'}>,draft:P
 }
 type LayerNode=Extract<ProjectNode,{kind:'layer'}>;
 export function projectLayerIsHillshade(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null){const source=draft.sources.find(s=>s.id===node.source_id);return source?.kind==='asset'&&isDemPath(source.path)||configuredLayer(node,draft,inputs)?.kind==='hillshade';}
+export function projectLayerIsRaster(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null){const source=draft.sources.find(s=>s.id===node.source_id);return !!source&&(source.kind==='asset'&&!isDemPath(source.path)&&/\.(tiff?|mbtiles)$/i.test(source.path)||configuredLayer(node,draft,inputs)?.kind==='raster');}
 /** A configured alias may narrow, never widen, its operator's zoom bounds. */
 export function layerZoomBounds(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null):[number,number]|null{
  const source=draft.sources.find(s=>s.id===node.source_id);
@@ -179,6 +181,7 @@ export function validateProjectTree(draft:ProjectDraft,inputs:ActiveInputs|null)
  if(flat.some(f=>f.node.kind==='layer'&&!validLayerZoom(f.node,layerZoomBounds(f.node,draft,inputs))))return 'Масштабы слоя должны быть целыми z0–22, в пределах разрешённого источника и от меньшего к большему.';
  if(flat.some(f=>f.node.kind==='layer'&&f.node.blend_mode!==undefined&&!isBlendMode(f.node.blend_mode)))return 'Недопустимый режим смешивания.';
  if(flat.some(f=>f.node.kind==='layer'&&f.node.hillshade!==undefined&&(!projectLayerIsHillshade(f.node,draft,inputs)||!validHillshadeSettings(f.node.hillshade))))return 'Недопустимые параметры отмывки рельефа.';
+ if(flat.some(f=>f.node.kind==='layer'&&f.node.raster_display!==undefined&&(!projectLayerIsRaster(f.node,draft,inputs)||!validRasterDisplay(f.node.raster_display))))return 'Недопустимые параметры изображения.';
  if(flat.some(f=>!!f.node.filter&&!nodeBinding(f.node,draft,inputs)))return 'Фильтр требует одной совместимой таблицы PostGIS для всех слоёв группы.';
  return null;
 }

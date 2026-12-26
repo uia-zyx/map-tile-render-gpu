@@ -249,6 +249,39 @@ def main(root):
     with renderer(root) as base:
         assert ok(base,shared_path())==shared, "style expression project persists after restart"
         same(rgba(shared),rgba(ok(base,wms_path())))
+        def test(field,op,value):
+            return {"kind":"condition","condition":{"input":{"kind":"field","field":field},"op":op,"value":value}}
+        def rule(predicate,value,stop=True,min_zoom=0,max_zoom=22):
+            return {"min_zoom":min_zoom,"max_zoom":max_zoom,"predicate":predicate,"stop":stop,"value":value}
+        draft=json.loads(ok(base,PREFIX))["active"]
+        areas_tree={"op":"rules","rules":[
+            rule({"kind":"all","children":[test("kind","eq","park"),{"kind":"any","children":[test("kind","eq","park"),test("kind","eq","other")]}]},[1,0,1,1],False),
+            rule({"kind":"all","children":[test("kind","eq","park"),{"kind":"not","child":test("kind","eq","water")}]},[1,0,0,1],max_zoom=2),
+            rule(test("kind","eq","water"),[0,1,0,1]),
+            rule(test("kind","eq",None),[1,1,0,1])],
+            "fallback":[0,0,1,1]}
+        radius_tree={"op":"rules","rules":[
+            rule(test("score","gte",10),14),rule(test("score","gte",8),12),
+            rule(test("score","gte",5),9),rule(test("score","eq",0),4)],"fallback":5}
+        for node in draft["nodes"]:
+            if node["id"]=="areas":node["style"]["expressions"]["fill"]=areas_tree
+            if node["id"]=="marks":node["style"]["expressions"]["radius"]=radius_tree
+        ok(base,PREFIX,"PUT",draft)
+        # Exact same z2 paint from a different evaluator and shared point
+        # radius/collision padding; different active rule selected at z3.
+        tree_png=ok(base,shared_path());same(rgba(tree_png),rgba(shared))
+        same(rgba(tree_png),rgba(ok(base,wms_path())))
+        assert tile(base,"areas",3,4,4).getpixel((70,80))==(255,0,255,255)
+        assert tile(base,"marks").getpixel((255,184))[3]>0
+        layers={l["id"]:l for l in json.loads(ok(base,PREFIX+"/layers"))}
+        assert layers["areas"]["style"]["expressions"]["fill"]==areas_tree
+        bad=json.loads(json.dumps(draft));bad["nodes"][0]["style"]["expressions"]["fill"]["rules"][0]["min_zoom"]=23
+        assert request(base,PREFIX,"PUT",bad)[0] in (400,422)
+        assert ok(base,shared_path())==tree_png
+    with renderer(root) as base:
+        assert ok(base,shared_path())==tree_png, "rule tree persists"
+        same(rgba(tree_png),rgba(ok(base,wms_path())))
+    print("STYLE RULE TREE PASS: nested Boolean predicates, continue/stop, ELSE and zoom bounds, conservative radius/declutter, pixel parity and restart.")
     print("STYLE EXPRESSIONS HTTP PASS: real category/null/missing polygon fill + opacity, case numeric attributes, zoom step lines, interpolated point radii, hidden point/outline and shared collision/base suppression, tile-edge padding, persisted project, XYZ/WMS parity and invalid rejection.")
 
 
