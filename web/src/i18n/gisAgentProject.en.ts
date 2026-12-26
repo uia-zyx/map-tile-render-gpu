@@ -1,0 +1,17 @@
+export default {
+ "Весь активный проект":"Entire active project",
+ "Доступ к слоям: {count}/{total}":"Layer access: {count}/{total}",
+ "Схема, действующие стили, проверка типизированных запросов и ограниченная выборка. Предложения требуют ручного применения.":"Schema, effective styles, typed query checks and bounded sampling. Proposals require explicit application.",
+ "Разрешаю передачу выбранной структуры, стилей, условий запросов и дополнительного контекста указанному провайдеру.":"I approve sending the selected structure, styles, query predicates and additional context to the specified provider.",
+ "Основной стиль; расширенные настройки сохранены. Проект не сохраняется автоматически.":"Basic style; advanced settings preserved. The project is not saved automatically.",
+ "Применить к черновику":"Apply to draft",
+ "Применено к черновику":"Applied to draft",
+ "Слой изменился":"Layer changed",
+ "Слой изменился. Запросите новое предложение.":"The layer changed. Request a new proposal.",
+ "Основной стиль недоступен.":"Basic style unavailable.",
+ "Связанный стиль нельзя изменять автоматически.":"A linked style cannot be changed automatically.",
+ "Неверные предложения агента":"Invalid agent proposals",
+ "Неверное предложение агента":"Invalid agent proposal",
+ "Неверный основной стиль":"Invalid basic style",
+ "Пустой или неверный стиль агента":"Empty or invalid agent style",
+};

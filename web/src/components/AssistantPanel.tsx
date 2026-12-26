@@ -196,6 +196,6 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,pr
   <button className="primary wide" disabled={!status?.enabled||busy||configBusy||pdfBusy||!selectedLayers.length||!message.trim()} onClick={()=>void send()}><Send size={15}/>{busy?t("Запрос выполняется…"):t("Отправить ИИ (внешний запрос)")}</button>
   <button className="text-button" disabled={busy||!turns.length} onClick={()=>{setTurns([]);setChatError('')}}>{t("Очистить локальный диалог")}</button>
  </div></details>
- {(active||agentVisited)&&<Suspense fallback={<p className="small muted">{t("Загрузка инструментов агента…")}</p>}><GisAgentPanel prefix={prefix} active={active} layers={layers} referenceText={pdf?.text??""} providerIdentity={JSON.stringify([status?.enabled,status?.configured?.router,status?.configured?.model,status?.configured?.reasoning_effort,status?.configured?.max_tokens])}/></Suspense>}
+ {(active||agentVisited)&&<Suspense fallback={<p className="small muted">{t("Загрузка инструментов агента…")}</p>}><GisAgentPanel prefix={prefix} active={active} layers={layers} referenceText={pdf?.text??""} onPatch={onPatch} providerIdentity={JSON.stringify([status?.enabled,status?.configured?.router,status?.configured?.model,status?.configured?.reasoning_effort,status?.configured?.max_tokens])}/></Suspense>}
  </section>
 }

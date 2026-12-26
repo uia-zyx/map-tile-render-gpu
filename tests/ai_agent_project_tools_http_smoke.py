@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Real selected PostGIS query/tool execution and review-only draft; loopback mock only."""
+import json,os,pathlib,socket,subprocess,sys,tempfile,threading,time
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+from urllib.request import Request,urlopen
+from urllib.error import HTTPError
+binary=pathlib.Path(sys.argv[1]).resolve();outdir=pathlib.Path(sys.argv[2]).resolve()
+repo=pathlib.Path(__file__).resolve().parents[1]
+seen=[];proposal={"style":{"fill":[0,0,0,0],"stroke":[0,0,0,1],"point":[1,0,0,1],"width":1,"radius":6,"generalize":False},"visible":True,"opacity":None}
+def decision(action,layer=None,columns=None,filter=None,proposal_json=None,reply=""):
+ return {"action":action,"layer":layer,"columns":columns or [],"filter_json":json.dumps(filter) if filter is not None else None,"limit":10,"reply":reply,"proposal_json":json.dumps(proposal_json) if proposal_json is not None else None}
+class Provider(BaseHTTPRequestHandler):
+ def do_POST(self):
+  raw=json.loads(self.rfile.read(int(self.headers["content-length"])))
+  data=json.loads(raw["messages"][1]["content"]);seen.append(data)
+  text=json.dumps(data);assert "fixture-only-tool-key" not in text and "MAP_TILE_TEST_POSTGIS_DSN" not in text
+  assert "password=" not in text and "/tmp/" not in text and "UNSELECTED-LAYER-SECRET" not in text
+  msg=data["message"];obs=data["observations"];n=len(obs)
+  if msg=="Inspect project and check query":
+   if n==0:d=decision("project_info")
+   elif n==1:
+    assert obs[0]["result"]["selected_count"]==1 and obs[0]["result"]["ordered_layers"][0]["alias"]=="L1"
+    d=decision("inspect_style","L1")
+   elif n==2:
+    result=obs[1]["result"];assert result["effective_style"]["label"]["field"]=="id"
+    assert result["effective_style"]["point_outline"]["width"]==1
+    assert result["inherited_filter"] is not None and result["proposal_scope"]["review_only"] is True
+    d=decision("query_check","L1",["id"],{"op":"eq","column":"id","value":"d"})
+   elif n==3:
+    result=obs[2]["result"];assert result["valid"] and result["preview"]["executed"] is False
+    assert result["execution"]["executed"] is True and result["execution"]["observed_rows"]==0 and not result["execution"]["rows_returned"],result
+    d=decision("query_check","L1",["id"],{"op":"eq","column":"id","value":"a"})
+   elif n==4:
+    result=obs[3]["result"];assert result["execution"]["observed_rows"]==1 and result["execution"]["sample_only"]
+    d=decision("propose_style","L1",proposal_json=proposal)
+   else:
+    assert obs[4]["result"]["valid"] and obs[4]["result"]["review_only"]
+    assert "layer_id" not in obs[4]["result"]["proposal"]
+    d=decision("finish",reply="Verified inherited filter, one bounded sample row, and draft proposal.")
+  elif msg=="Validate without sample consent":
+   if not n:d=decision("query_check","L1",["id"],{"op":"eq","column":"id","value":"a"})
+   else:
+    assert obs[0]["result"]["valid"] and not obs[0]["result"]["execution"]["executed"]
+    assert "observed_rows" not in obs[0]["result"]["execution"]
+    d=decision("finish",reply="Validated only; no row execution.")
+  elif msg=="Unapproved predicate":
+   if not n:d=decision("query_check","L1",["id"],{"op":"eq","column":"score","value":"20"})
+   else:
+    assert obs[0]["result"]["valid"] and not obs[0]["result"]["execution"]["executed"]
+    assert "approved" in obs[0]["result"]["execution"]["reason"]
+    d=decision("finish",reply="No execution on unapproved field.")
+  elif msg=="Invalid query":
+   if not n:d=decision("query_check","L1",["not_a_column"],{"op":"eq","column":"id","value":"a"})
+   else:
+    assert not obs[0]["result"]["valid"] and not obs[0]["result"]["execution"]["executed"]
+    d=decision("finish",reply="Invalid projection.")
+  elif msg=="Invalid proposal":
+   if not n:d=decision("propose_style","L1",proposal_json={"style":{"point":[1,0,0,1]},"visible":True,"opacity":2})
+   else:
+    assert not obs[0]["result"]["valid"]
+    d=decision("finish",reply="Rejected.")
+  elif msg=="Browser style proposal":
+   if not n:d=decision("inspect_style","L1")
+   elif n==1:
+    assert obs[0]["result"]["effective_style"]["label"]["field"]=="id"
+    d=decision("propose_style","L1",proposal_json=proposal)
+   else:
+    assert obs[1]["result"]["valid"]
+    d=decision("finish",reply="Review the red marker draft.")
+  else:raise AssertionError(msg)
+  body=json.dumps({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json.dumps(d)}}]}).encode()
+  self.send_response(200);self.send_header("Content-type","application/json");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+ def log_message(self,*a):pass
+
+def main(root):
+ provider=ThreadingHTTPServer(("127.0.0.1",0),Provider);threading.Thread(target=provider.serve_forever,daemon=True).start()
+ with socket.socket() as sock:sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+ base=f"http://127.0.0.1:{port}";env={k:v for k,v in os.environ.items() if not k.startswith("MAP_")}
+ env.update(MAP_TILE_TEST_POSTGIS_DSN=os.environ["MAP_TILE_TEST_POSTGIS_DSN"],MAP_CONFIG=str(root/"config.json"),MAP_RENDERER="cpu",MAP_BIND=f"127.0.0.1:{port}",MAP_PROJECTS_DIR=str(root/"projects"),MAP_WEB_DIST=str(repo/"web/dist"),MAP_AI_ENABLE="1",MAP_AI_AGENT="1",MAP_AI_ALLOW_HTTP="1",MAP_AI_BASE_URL=f"http://127.0.0.1:{provider.server_port}/v1",MAP_AI_API_KEY="fixture-only-tool-key",MAP_AI_MODEL="fixture",MAP_AI_AGENT_MODELS="fixture=131072",MAP_AI_REQUESTS_PER_MINUTE="30",MAP_AI_AGENT_COLUMNS="id",MAP_AI_AGENT_MAX_STEPS="10")
+ style={"point":[0,0,1,1],"radius":4,"generalize":False,"label":{"field":"id","size":12,"placement":"point"},"point_outline":{"color":[1,1,1,1],"width":1}}
+ cfg={"renderer":"cpu","view":{"lon":45,"lat":-33,"zoom":2},"layers":[{"id":"places","title":"Places fixture","kind":"postgis","style":style}],
+ "catalog":{"sources":[{"id":"fixture","title":"Fixture PostGIS","dsn_env":"MAP_TILE_TEST_POSTGIS_DSN","tables":[{"id":"features","schema":"map_tile_test","table":"parsed_features","geometry_column":"geom"}]}],
+ "trees":[{"source_id":"fixture","table_id":"features","nodes":[{"kind":"layer","layer_id":"places"}]}]}}
+ (root/"config.json").write_text(json.dumps(cfg));log=root/"server.log"
+ with log.open("wb") as stream:
+  proc=subprocess.Popen([str(binary)],env=env,cwd=root,stdout=stream,stderr=subprocess.STDOUT)
+  try:
+   def call(path,payload=None,method=None,headers=None):
+    req=Request(base+path,data=None if payload is None else json.dumps(payload).encode(),method=method,headers={"Content-Type":"application/json",**(headers or {})})
+    try:
+     with urlopen(req,timeout=90) as r:return r.status,json.load(r)
+    except HTTPError as e:return e.code,e.read().decode(errors="replace")
+   def ok(path,payload=None,method=None):
+    rc,v=call(path,payload,method);assert rc==200,(path,rc,v);return v
+   for _ in range(150):
+    try:rc,st=call("/ai/agent/status");break
+    except OSError:time.sleep(.15)
+   else:raise RuntimeError("server not ready")
+   assert st["enabled"] and st["draft_proposals"] and "query_check" in st["tools"]
+   src=[{"kind":"catalog","id":"source","source_id":"fixture","table_id":"features"}]
+   leaf={"kind":"layer","id":"places","title":"Places fixture","source_id":"source","style":style}
+   group={"kind":"group","id":"group","title":"Group","filter":{"op":"ne","column":"id","value":"d"},"children":[leaf]}
+   other={**leaf,"id":"other","title":"UNSELECTED-LAYER-SECRET"}
+   for project in ("tool-project","tool-browser","other-project"):
+    path="/api/projects/"+project
+    ok(path,{"title":project,"clone_configured":False})
+    if project!="other-project":ok(path,{"title":project,"sources":src,"nodes":[group]+([other] if project=="tool-project" else [])},method="PUT")
+   path="/api/projects/tool-project/ai/agent";before=ok("/api/projects/tool-project")
+   common={"model":"fixture","expected_router":st["router"],"layers":["places"],"consent":True}
+   req={**common,"message":"Inspect project and check query","sample_consent":True,"sample_columns":["id"]}
+   assert call(path,{**req,"consent":False})[0]==403
+   assert call("/api/projects/other-project/ai/agent",req)[0]==400
+   assert not seen
+   result=ok(path,req);assert result["complete"] and result["read_only"] and result["preview_only"]
+   assert result["proposals"][0]["layer_id"]=="places" and result["proposals"][0]["style"]["point"]==[1,0,0,1]
+   assert len(result["trace"])==5 and "UNSELECTED-LAYER-SECRET" not in json.dumps(result)
+   assert ok("/api/projects/tool-project")==before,"agent must not write"
+   for msg,extra in [("Validate without sample consent",{}),("Unapproved predicate",{"sample_consent":True,"sample_columns":["id"]}),("Invalid query",{}),("Invalid proposal",{})]:
+    value=ok(path,{**common,"message":msg,**extra});assert value["complete"] and not value["proposals"]
+   assert ok("/api/projects/tool-project")==before
+   outdir.mkdir(parents=True,exist_ok=True)
+   subprocess.run(["node",str(pathlib.Path(__file__).with_name("ai_agent_project_tools_browser_smoke.mjs")),base,str(outdir)],timeout=180,check=True)
+   print("GIS AGENT PROJECT TOOLS PASS: real inherited PostGIS filter, typed query projection, bounded observed counts/no rows, no unapproved execution, selected style inspection, review-only proposal, explicit browser draft")
+  except Exception:
+   print(log.read_text(errors="replace")[-6000:],file=sys.stderr);raise
+  finally:proc.terminate();proc.wait(timeout=10);provider.shutdown();provider.server_close()
+if __name__=="__main__":
+ with tempfile.TemporaryDirectory(prefix="agent-project-tools-") as work:main(pathlib.Path(work))
