@@ -69,6 +69,7 @@ pub(super) fn source_groups(layers: &[Layer]) -> Vec<usize> {
 }
 
 pub(super) fn configured_ttl() -> anyhow::Result<Duration> {
+    super::parent_vector_cache::settings()?;
     let secs = match std::env::var("MAP_POSTGIS_QUERY_CACHE_TTL_SECS") {
         Ok(v) => v
             .parse::<u64>()
@@ -82,6 +83,7 @@ pub(super) fn configured_ttl() -> anyhow::Result<Duration> {
 
 pub(super) struct SourceCache {
     ttl: Duration,
+    pub(super) parent:super::parent_vector_cache::ParentCache,
     entries: Mutex<tile_cache::ByteCache<QueryKey>>,
     inflight: Mutex<HashMap<QueryKey, Weak<AsyncMutex<()>>>>,
     hits: AtomicU64,
@@ -93,6 +95,7 @@ impl SourceCache {
     pub(super) fn new(ttl: Duration, budget: Arc<tile_cache::CacheBudget>) -> Self {
         Self {
             ttl,
+            parent:super::parent_vector_cache::ParentCache::new(budget.clone()),
             entries: Mutex::new(tile_cache::ByteCache::with_ttl(
                 SOURCE_CAP,
                 SOURCE_BYTES,
@@ -125,6 +128,7 @@ impl SourceCache {
     pub(super) fn stats(&self) -> serde_json::Value {
         serde_json::json!({
             "enabled": !self.ttl.is_zero(), "ttl_seconds": self.ttl.as_secs(),
+            "parent":self.parent.stats(),
             "hits": self.hits.load(Ordering::Relaxed),
             "queries_started": self.queries.load(Ordering::Relaxed),
             "queries_completed": self.completed.load(Ordering::Relaxed),
@@ -149,12 +153,18 @@ pub(super) async fn fetch(
 ) -> ApiResult<geojson::GeoJson> {
     fetch_diagnostic(app,idx,bbox,zoom,mask_filter,false,None).await.map_err(SourceRenderFailure::strict)
 }
+pub(super) async fn fetch_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,tile:map_tile_render_gpu::tile::Tile)->ApiResult<geojson::GeoJson>{
+    fetch_diagnostic_with_tile(app,idx,bbox,zoom,mask_filter,false,None,Some(tile)).await.map_err(SourceRenderFailure::strict)
+}
 /// Same source selection/cache namespace as strict rendering. Only this
 /// internal path retains the typed failure; a fresh retry bypasses both reads.
 pub(super) async fn fetch_diagnostic(
     app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,
     mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,
 )->Result<geojson::GeoJson,SourceRenderFailure>{
+    fetch_diagnostic_with_tile(app,idx,bbox,zoom,mask_filter,fresh,memo,None).await
+}
+pub(super) async fn fetch_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>)->Result<geojson::GeoJson,SourceRenderFailure>{
     let l = &app.layers[idx];
     let source_started = std::time::Instant::now();
     let dsn = l
@@ -172,14 +182,14 @@ pub(super) async fn fetch_diagnostic(
     };
     let connection=if memo.is_some(){app.layers.iter().position(|layer|layer.dsn.as_deref()==Some(dsn)).unwrap_or(idx)}else{idx};
     if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh{cache.entries.lock().unwrap().remove(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
-    if !fresh && !cache.ttl.is_zero() {
+    if !fresh && !cache.ttl.is_zero() && !cache.parent.enabled() {
         if let Some(bytes) = cache.lookup(&key) {
             cache.hits.fetch_add(1, Ordering::Relaxed);
             super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"cache_hit");
             return sources::parse_postgis_tile(&bytes).map_err(|e|SourceRenderFailure::Fatal(fail(e)));
         }
     }
-    let lock = (!cache.ttl.is_zero()).then(|| cache.join(&key));
+    let lock = (!cache.ttl.is_zero() && !cache.parent.enabled()).then(|| cache.join(&key));
     let lock_wait=super::observability::Stage::start("postgis_cache_wait");
     let _guard = match &lock {
         Some(lock) => Some(lock.lock().await),
@@ -192,6 +202,12 @@ pub(super) async fn fetch_diagnostic(
             cache.hits.fetch_add(1, Ordering::Relaxed);
             super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"cache_hit");
             return sources::parse_postgis_tile(&bytes).map_err(|e|SourceRenderFailure::Fatal(fail(e)));
+        }
+    }
+    if let Some(tile)=tile{
+        if let Some(j)=cache.parent.fetch(app,idx,tile,bbox,key.selection.as_ref(),fresh).await{
+            super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"parent_cache_hit");
+            return Ok(j);
         }
     }
     cache.queries.fetch_add(1, Ordering::Relaxed);
@@ -221,7 +237,7 @@ pub(super) async fn fetch_diagnostic(
         )
         .await
     };
-    let data = response.map_err(|e| {
+    let mut data = response.map_err(|e| {
         cache.failures.fetch_add(1, Ordering::Relaxed);
         if fresh {cache.entries.lock().unwrap().remove(&key);}
         let kind=e.downcast_ref::<SourceFailure>().map(|failure|failure.0);
@@ -231,6 +247,9 @@ pub(super) async fn fetch_diagnostic(
         let strict=fail(e);
         match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}
     })?;
+    // Opt-in deterministic ordering on both the exact and parent paths. The
+    // baseline mode retains historical database row order.
+    if cache.parent.enabled(){super::parent_vector_cache::canonicalize(&mut data.geojson);data.bytes=serde_json::to_vec(&data.geojson).map_err(|e|SourceRenderFailure::Fatal(fail(e.into())))?;}
     cache.completed.fetch_add(1, Ordering::Relaxed);
     super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),if fresh{"fresh"}else{"cache_miss"});
     if lock.is_some() {

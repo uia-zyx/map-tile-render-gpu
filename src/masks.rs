@@ -130,7 +130,7 @@ async fn source_samples(
     let local = layer.scene.clone();
     let dynamic = if local.is_none() {
         let bbox = tile.lonlat_bounds(src.padding(tile.z));
-        let data = source_cache::fetch_diagnostic(app, idx, bbox, None, src.filter.as_ref(),fresh,memo).await?;
+        let data = source_cache::fetch_diagnostic_with_tile(app, idx, bbox, None, src.filter.as_ref(),fresh,memo,Some(tile)).await?;
         Some(data)
     } else {
         None
