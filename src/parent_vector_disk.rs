@@ -31,7 +31,11 @@ impl BlockState{pub(super) fn reason(self)->Option<&'static str>{match self{Self
 #[derive(Clone)]struct Entry{size:u64,access:Instant,modified:SystemTime,source_ms:Option<u64>}
 #[derive(Default)]struct Index{files:HashMap<String,Entry>,revisions:HashMap<String,u64>,bytes:u64}
 pub(super) struct ParentDisk{root:PathBuf,_lock:File,quota:u64,ttl:Duration,index:Mutex<Index>,io:Arc<tokio::sync::Semaphore>,failed:AtomicBool,hits:AtomicU64,writes:AtomicU64,errors:AtomicU64}
-// Explicitly unlock at final owner drop. A concurrently forked subprocess may\n// briefly inherit the file description until exec; close alone can then leave\n// flock held even though all ParentDisk owners have finished.\nimpl Drop for ParentDisk { fn drop(&mut self) { let _ = self._lock.unlock(); } }\nimpl ParentDisk{
+// Explicitly unlock at final owner drop. A concurrently forked subprocess may
+// briefly inherit the file description until exec; close alone can then leave
+// flock held even though all ParentDisk owners have finished.
+impl Drop for ParentDisk { fn drop(&mut self) { let _ = self._lock.unlock(); } }
+impl ParentDisk{
     #[cfg(test)]pub(super) fn test_open(root:PathBuf,quota:u64,ttl:Duration)->Arc<Self>{Arc::new(Self::open(root,quota,ttl).unwrap())}
     pub(super) fn configured(ttl:Duration)->Result<Option<Arc<Self>>>{
         let path=PathBuf::from(std::env::var("MAP_POSTGIS_PARENT_DISK_DIR").context("enabled parent cache requires MAP_POSTGIS_PARENT_DISK_DIR")?);
