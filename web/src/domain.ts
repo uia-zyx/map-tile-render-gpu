@@ -91,10 +91,22 @@ export function pointAssetPreviewLayout(p:Pick<PointAssetStyle,'size'|'unit'|'dp
  return {width,height,frameWidth,frameHeight,left:anchorX-width/2,top:anchorY+offsetY,anchorX,anchorY,origin:p.anchor==='bottom'?'50% 100%':'50% 50%'};
 }
 /** Match native LabelStyle's UTF-8 bytes, Unicode scalar and control limits. */
-export function validLabelFields(label:Pick<NonNullable<Style['label']>,'field'|'suffix'|'priority_field'|'field_format'|'json_path'>):boolean{
+export function validLabelFields(label:Pick<NonNullable<Style['label']>,'field'|'suffix'|'priority_field'|'field_format'|'json_path'|'extra_lines'|'background'|'offset_px'|'angle_deg'|'size_field'|'angle_field'>):boolean{
  const safe=(v:string)=>!/[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]/u.test(v);
  const field=(v:unknown)=>typeof v==='string'&&v.trim().length>0&&new TextEncoder().encode(v).length<=128&&safe(v);
- return (label.field_format===undefined?label.json_path===undefined:fieldFormat(label.field_format)&&fieldPath(label.field)&&(label.json_path===undefined||fieldPath(label.json_path)))&&field(label.field)&&typeof label.suffix==='string'&&Array.from(label.suffix).length<=16&&safe(label.suffix)&&(label.priority_field===undefined||label.priority_field===null||field(label.priority_field));
+ const suffix=(v:unknown)=>typeof v==='string'&&Array.from(v).length<=16&&safe(v);
+ const bounded=(v:unknown,min:number,max:number)=>typeof v==='number'&&Number.isFinite(v)&&v>=min&&v<=max;
+ const rgba=(v:unknown)=>Array.isArray(v)&&v.length===4&&v.every(n=>bounded(n,0,1));
+ const line=(v:unknown)=>{if(!v||typeof v!=='object')return false;const l=v as Record<string,unknown>;return field(l.field)&&(l.suffix===undefined||suffix(l.suffix))&&(l.field_format===undefined?l.json_path===undefined:fieldFormat(l.field_format)&&fieldPath(l.field)&&(l.json_path===undefined||fieldPath(l.json_path)));};
+ const extra=label.extra_lines;
+ const bg=label.background;
+ return (label.field_format===undefined?label.json_path===undefined:fieldFormat(label.field_format)&&fieldPath(label.field)&&(label.json_path===undefined||fieldPath(label.json_path)))&&field(label.field)&&suffix(label.suffix)&&(label.priority_field===undefined||label.priority_field===null||field(label.priority_field))
+ &&(extra===undefined||Array.isArray(extra)&&extra.length<=2&&extra.every(line))
+ &&(bg===undefined||!!bg&&typeof bg==='object'&&rgba(bg.color)&&bounded(bg.padding,0,8))
+ &&(label.offset_px===undefined||Array.isArray(label.offset_px)&&label.offset_px.length===2&&label.offset_px.every(v=>bounded(v,-32,32)))
+ &&(label.angle_deg===undefined||bounded(label.angle_deg,-180,180))
+ &&(label.size_field===undefined||fieldPath(label.size_field))
+ &&(label.angle_field===undefined||fieldPath(label.angle_field));
 }
 export function normalizeStyle(raw:unknown):Style|null{
  if(!raw||typeof raw!=='object')return null;
@@ -165,7 +177,7 @@ export function normalizeStyle(raw:unknown):Style|null{
  else if(o.label&&typeof o.label==='object'){
   const l=o.label as unknown as NonNullable<Style['label']>;
   const f=normalizeFont(l);if(!f||((l.field_format!==undefined||l.json_path!==undefined)&&!validLabelFields(l)))return null;
-  if(validLabelFields(l)&&rgba(l.color)&&rgba(l.halo)&&['auto','point','line','polygon'].includes(l.placement)&&Number.isFinite(l.size)&&l.size>=8&&l.size<=32&&Number.isFinite(l.halo_width)&&l.halo_width>=0&&l.halo_width<=3&&Number.isFinite(l.repeat_distance)&&(l.repeat_distance===0||l.repeat_distance>=96&&l.repeat_distance<=1024)&&Number.isInteger(l.min_zoom)&&Number.isInteger(l.max_zoom)&&l.min_zoom>=0&&l.max_zoom<=22&&l.min_zoom<=l.max_zoom)value.label={...(f.font_family!==DEFAULT_FONT.font_family?{font_family:f.font_family}:{}),...(f.font_weight!==DEFAULT_FONT.font_weight?{font_weight:f.font_weight}:{}),...(f.font_slant!==DEFAULT_FONT.font_slant?{font_slant:f.font_slant}:{}),field:l.field,...(l.field_format?{field_format:l.field_format}:{}),...(l.json_path?{json_path:l.json_path}:{}),size:l.size,color:[...l.color],halo:[...l.halo],halo_width:l.halo_width,placement:l.placement,suffix:l.suffix,...(typeof l.priority_field==="string"&&l.priority_field.trim()?{priority_field:l.priority_field}:{}),repeat_distance:l.repeat_distance,min_zoom:l.min_zoom,max_zoom:l.max_zoom};
+  if(validLabelFields(l)&&rgba(l.color)&&rgba(l.halo)&&['auto','point','line','polygon'].includes(l.placement)&&Number.isFinite(l.size)&&l.size>=8&&l.size<=32&&Number.isFinite(l.halo_width)&&l.halo_width>=0&&l.halo_width<=3&&Number.isFinite(l.repeat_distance)&&(l.repeat_distance===0||l.repeat_distance>=96&&l.repeat_distance<=1024)&&Number.isInteger(l.min_zoom)&&Number.isInteger(l.max_zoom)&&l.min_zoom>=0&&l.max_zoom<=22&&l.min_zoom<=l.max_zoom)value.label={...(f.font_family!==DEFAULT_FONT.font_family?{font_family:f.font_family}:{}),...(f.font_weight!==DEFAULT_FONT.font_weight?{font_weight:f.font_weight}:{}),...(f.font_slant!==DEFAULT_FONT.font_slant?{font_slant:f.font_slant}:{}),field:l.field,...(l.field_format?{field_format:l.field_format}:{}),...(l.json_path?{json_path:l.json_path}:{}),...(l.extra_lines?.length?{extra_lines:l.extra_lines.map(x=>({field:x.field,...(x.field_format?{field_format:x.field_format}:{}),...(x.json_path?{json_path:x.json_path}:{}),...(x.suffix?{suffix:x.suffix}:{})}))}:{}),...(l.background?{background:{color:[...l.background.color],padding:l.background.padding}}:{}),...(l.offset_px?.some(v=>v!==0)?{offset_px:[...l.offset_px]}:{}),...(l.angle_deg?{angle_deg:l.angle_deg}:{}),...(l.size_field?{size_field:l.size_field}:{}),...(l.angle_field?{angle_field:l.angle_field}:{}),size:l.size,color:[...l.color],halo:[...l.halo],halo_width:l.halo_width,placement:l.placement,suffix:l.suffix,...(typeof l.priority_field==="string"&&l.priority_field.trim()?{priority_field:l.priority_field}:{}),repeat_distance:l.repeat_distance,min_zoom:l.min_zoom,max_zoom:l.max_zoom};
  }
  if(o.casing===null)value.casing=null;
  else if(o.casing&&typeof o.casing==='object'){const c=o.casing as NonNullable<Style['casing']>;if(rgba(c.color)&&size(c.width)&&c.width>=value.width)value.casing={color:[...c.color],width:c.width};}

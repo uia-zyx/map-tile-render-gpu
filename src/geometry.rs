@@ -1371,7 +1371,7 @@ impl Scene {
         let [a, b, c, d] = tile.padded_bounds(pad);
         let bounds = AABB::from_corners([a, b], [c, d]);
         let mut candidates = Vec::new();
-        let mut layouts = BTreeMap::<String, Option<Arc<TextLayout>>>::new();
+        let mut layouts = BTreeMap::<(String,u32), Option<Arc<TextLayout>>>::new();
         let mut inspected = 0usize;
         for item in self.tree.locate_in_envelope_intersecting(&bounds) {
             inspected += 1;
@@ -1419,24 +1419,28 @@ impl Scene {
             }
             let priority = Self::point_priority(item, style, rules);
             let mut text = String::new();
+            let mut rank_key=item.stable_key;
             if let Some(s) = label {
                 if let Some(value) =
                     s.text_for_properties(&item.properties)
                 {
-                    if !layouts.contains_key(&value) {
+                    let size=s.size_for(&item.properties);
+                    rank_key=label_rank_key(item.stable_key,s,&item.properties);
+                    let layout_key=(value.clone(),size.to_bits());
+                    if !layouts.contains_key(&layout_key) {
                         if layouts.len() >= MAX_CANDIDATES {
                             bail!("point label text budget exceeded");
                         }
-                        layouts.insert(value.clone(), TextLayout::new(&value, s)?.map(Arc::new));
+                        layouts.insert(layout_key.clone(), TextLayout::new_sized(&value, s,size)?.map(Arc::new));
                     }
-                    if let Some(layout) = layouts[&value].clone() {
+                    if let Some(layout) = layouts[&layout_key].clone() {
                         text = value;
                         let c = Candidate::new(
-                            Self::point_label_anchor(style, tile.z, p, layout.height, marker,resolved.as_ref()),
-                            0.,
+                            s.displaced(Self::point_label_anchor(style, tile.z, p, layout.height, marker,resolved.as_ref())),
+                            s.angle_for(&item.properties),
                             text.clone(),
                             priority,
-                            item.stable_key,
+                            rank_key,
                             layout,
                         );
                         boxes.push(c.bounds);
@@ -1450,7 +1454,7 @@ impl Scene {
                 }
                 candidates.push(PointCandidate {
                     id: item.order,
-                    key: item.stable_key,
+                    key: rank_key,
                     priority,
                     anchor,
                     text,
@@ -1733,7 +1737,7 @@ impl Scene {
                 point_paint: resolved,
                 civil_glyph,
                 anchor,
-                key: i.stable_key,
+                key: if label.is_some(){style.label.as_ref().map_or(i.stable_key,|s|label_rank_key(i.stable_key,s,&i.properties))}else{i.stable_key},
                 priority,
                 text: label.as_ref().map_or_else(String::new, |v| v.text.clone()),
                 boxes,
@@ -2379,7 +2383,7 @@ impl Scene {
         };
         // Keep only a tile-local bounded layout cache. Layout doesn't depend
         // on which tile was requested; shared multiparts reuse text metrics.
-        let mut layouts = BTreeMap::<String, Option<Arc<TextLayout>>>::new();
+        let mut layouts = BTreeMap::<(String,u32), Option<Arc<TextLayout>>>::new();
         let mut inspected = 0usize;
         for item in self.tree.locate_in_envelope_intersecting(&bounds) {
             inspected += 1;
@@ -2412,7 +2416,7 @@ impl Scene {
                 continue;
             }
             let mut selected_text =
-                s.text_for_properties(&item.properties);
+                s.primary_text_for_properties(&item.properties);
             if style.road_attributes && s.field == "name" && s.field_format.is_none() {
                 let reference = road_tag(item, "ref");
                 if !reference.is_empty() {
@@ -2425,16 +2429,19 @@ impl Scene {
                     selected_text = s.text(&serde_json::Value::String(label)).or(selected_text);
                 }
             }
-            let Some(text) = selected_text else {
+            let Some(text) = s.append_lines(selected_text,&item.properties) else {
                 continue;
             };
-            if !layouts.contains_key(&text) {
+            let size=s.size_for(&item.properties);
+            let rotation=s.angle_for(&item.properties);
+            let layout_key=(text.clone(),size.to_bits());
+            if !layouts.contains_key(&layout_key) {
                 if layouts.len() >= MAX_CANDIDATES {
                     bail!("label text budget exceeded");
                 }
-                layouts.insert(text.clone(), TextLayout::new(&text, s)?.map(Arc::new));
+                layouts.insert(layout_key.clone(), TextLayout::new_sized(&text, s,size)?.map(Arc::new));
             }
-            let Some(layout) = layouts[&text].clone() else {
+            let Some(layout) = layouts[&layout_key].clone() else {
                 continue;
             };
             let priority = if let Some(rules) = style
@@ -2449,8 +2456,10 @@ impl Scene {
                     .and_then(numeric_property)
                     .unwrap_or(0.)
             };
-            let key = hash_bytes(item.stable_key, text.as_bytes());
+            let key = hash_bytes(label_rank_key(item.stable_key,s,&item.properties), text.as_bytes());
             let mut add = |anchor: [f64; 2], angle: f64, part: u64| -> Result<()> {
+                let anchor=s.displaced(anchor);
+                let angle=angle+rotation;
                 if labels::point_in_rect(anchor, search) {
                     if candidates.len() >= MAX_CANDIDATES {
                         bail!("label candidate budget exceeded");
@@ -2501,6 +2510,13 @@ impl Scene {
         }
         Ok(candidates)
     }
+}
+fn label_rank_key(key:u64,s:&LabelStyle,props:&geojson::JsonObject)->u64 {
+    // When otherwise identical features carry distinct dynamic typography,
+    // ensure collision ties do not depend on source row traversal order.
+    if s.size_field.is_some()||s.angle_field.is_some(){
+        hash_bytes(hash_bytes(key,&s.size_for(props).to_bits().to_le_bytes()),&s.angle_for(props).to_bits().to_le_bytes())
+    }else{key}
 }
 fn hash_bytes(mut key: u64, bytes: &[u8]) -> u64 {
     for b in bytes {
@@ -3798,6 +3814,39 @@ mod label_seam_tests {
         // Same pixels regardless of tile request order.
         assert_eq!(render(&s, right, &style), b);
         assert_eq!(render(&s, left, &style), a);
+    }
+    #[test]
+    fn composed_rotated_background_and_size_field_are_byte_exact_at_seam(){
+        let mut a=point(BOUNDARY,Y,"Озеро",10);
+        let mut b=point(BOUNDARY,Y+140.,"Озеро",10);
+        a["properties"]["height"]=json!(72);
+        a["properties"]["size"]=json!(13);
+        b["properties"]["height"]=json!(72);
+        b["properties"]["size"]=json!(22);
+        let s=scene(vec![a,b]);
+        let mut style=style();
+        let base=stitched(&s,&style).2;
+        let label=style.label.as_mut().unwrap();
+        label.extra_lines=vec![labels::LabelLine{field:"height".into(),field_format:None,json_path:None,suffix:" m".into()}];
+        label.background=Some(labels::LabelBackground{color:[1.,0.,0.,1.],padding:5.});
+        label.offset_px=[1.,-8.];
+        label.angle_deg=25.;
+        label.size_field=Some("size".into());
+        let (a,b,merged)=stitched(&s,&style);
+        assert_ne!(base,merged);
+        assert!(a.chunks_exact(4).any(|p|p[0]==255&&p[1]==0&&p[3]==255));
+        assert!(b.chunks_exact(4).any(|p|p[0]==255&&p[1]==0&&p[3]==255));
+        let (left,right)=tiles();
+        let candidates=s.label_candidates(left,&style).unwrap();
+        assert_eq!(candidates.len(),2);
+        assert!(candidates.iter().all(|c|c.text=="Озеро\n72 m"));
+        assert_ne!(candidates[0].layout.height,candidates[1].layout.height);
+        let mut wide=vec![0;SIZE as usize*SIZE as usize*8];
+        labels::paint_candidates(candidates,style.label.as_ref().unwrap(),
+            labels::tile_origin(left),2*SIZE as usize,SIZE as usize,&mut wide).unwrap();
+        assert_eq!(wide,merged);
+        assert_eq!(render(&s,right,&style),b);
+        assert_eq!(render(&s,left,&style),a);
     }
     #[test]
     fn alternate_face_is_byte_exact_at_tile_seam_and_visually_distinct() {
