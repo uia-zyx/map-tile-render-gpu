@@ -876,6 +876,11 @@ pub(super) fn project_draft(preset: Preset, base: &Shared, title: String) -> Res
     Ok(draft)
 }
 pub(super) fn apply_draft(preset: Preset, draft: &mut ProjectDraft, base: &Shared) -> Result<()> {
+    // These regional drafts are fully painted during project_draft, including
+    // source-aware field mappings, class partitions and the optional wetland
+    // overlay. The later asset-install phase must not erase that materialized
+    // paint by rerunning the generic reset. None requires deferred SVG paint.
+    if urban_style::urban(preset) || preset==Preset::SovietCivil {return draft.validate();}
     fn visit(preset: Preset, nodes: &mut [ProjectNode], base: &Shared) -> Result<()> {
         for n in nodes {
             match n {
