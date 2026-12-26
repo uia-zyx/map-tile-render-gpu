@@ -271,7 +271,7 @@ export default {
   "Выбрать доступные слои": "Select available layers",
   "Снять выбор": "Clear selection",
   "За запрос доступно до {limit} слоёв.": "Up to {limit} layers per request.",
-  "Агент может описывать схему PostGIS, геометрию вектора и параметры GeoTIFF, строить шаблоны запросов. Изменение данных и произвольный SQL запрещены.": "The agent can describe PostGIS schemas, vector geometry and GeoTIFF metadata, and build query templates. Arbitrary SQL and data modifications are prohibited.",
+  "Анализ схемы PostGIS, векторов и GeoTIFF, шаблоны запросов. Только чтение, без произвольного SQL.": "Analyze PostGIS schema, vectors and GeoTIFF; query templates. Read-only, no arbitrary SQL.",
   "Значения из данных (необязательно)": "Data values (optional)",
   "До 20 строк, только выбранные колонки, разрешённые администратором; без геометрии и растровых пикселей.": "Up to 20 rows, only selected administrator-approved columns; no geometry or raster pixels.",
   "Нет разрешённых колонок; выборка отключена.": "No approved columns; sampling is disabled.",

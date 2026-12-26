@@ -12,7 +12,7 @@ pub use crate::marker::{PointAssetStyle, PointOutline};
 use crate::pattern::PatternStyle;
 use crate::shared_overlay::{SharedFeature, SHARED_QUERY_PADDING};
 use crate::spatial_mask::{MaskOperator, MaskSource, SpatialMask, MAX_BUFFER_PX};
-use crate::style_expr::{StyleExpressions,SymbolPass};
+use crate::style_expr::{StyleExpressions,SymbolPass,FeatureFilter};
 use crate::tile::{project, Tile, SIZE};
 use anyhow::{bail, Result};
 use geojson::{GeoJson, Geometry, Value};
@@ -253,6 +253,8 @@ pub struct Style {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expressions: Option<StyleExpressions>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_filter: Option<FeatureFilter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol_passes: Option<Vec<SymbolPass>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature_fill: Option<FeatureFill>,
@@ -306,6 +308,7 @@ impl Default for Style {
         Self {
             fill: [0.18, 0.55, 0.39, 0.85],
             expressions: None,
+            feature_filter: None,
             symbol_passes: None,
             feature_fill: None,
             spatial_mask: None,
@@ -418,6 +421,7 @@ impl Style {
         {
             bail!("style widths/radii must be 0..64 px")
         }
+        if let Some(filter)=&self.feature_filter {filter.validate()?;}
         if let Some(passes)=&self.symbol_passes {
             anyhow::ensure!((1..=8).contains(&passes.len()),"symbol passes require 1..8 ordered rules");
             for pass in passes {pass.validate()?;}
@@ -781,6 +785,7 @@ fn numeric_property(value: &serde_json::Value) -> Option<f64> {
 }
 impl Item {
     fn visible_at(&self, style: &Style, z: u8) -> bool {
+        if style.feature_filter.as_ref().is_some_and(|f|!f.matches(&self.properties,z)){return false;}
         if style
             .feature_zoom
             .as_ref()
@@ -1404,7 +1409,7 @@ impl Scene {
             let mut text = String::new();
             if let Some(s) = label {
                 if let Some(value) =
-                    feature_property(&item.properties, &s.field).and_then(|v| s.text(v))
+                    s.text_for_properties(&item.properties)
                 {
                     if !layouts.contains_key(&value) {
                         if layouts.len() >= MAX_CANDIDATES {
@@ -2395,8 +2400,8 @@ impl Scene {
                 continue;
             }
             let mut selected_text =
-                feature_property(&item.properties, &s.field).and_then(|v| s.text(v));
-            if style.road_attributes && s.field == "name" {
+                s.text_for_properties(&item.properties);
+            if style.road_attributes && s.field == "name" && s.field_format.is_none() {
                 let reference = road_tag(item, "ref");
                 if !reference.is_empty() {
                     let name = selected_text.as_deref().unwrap_or("");

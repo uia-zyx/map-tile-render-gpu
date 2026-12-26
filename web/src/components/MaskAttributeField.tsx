@@ -11,7 +11,9 @@ export function MaskAttributeField({source,prefix='',value,onChange,label='Ат�
  const {t,language}=useTranslation();
  const path=source?.source_id&&source?.table_id?(prefix?prefix+'/catalog/':'/api/catalog/')+encodeURIComponent(source.source_id)+'/'+encodeURIComponent(source.table_id):'';
  const [metadata,setMetadata]=useState<{path:string;columns:FilterColumn[]}|null>(null),[error,setError]=useState(''),[manual,setManual]=useState(false);
- const fields=metadata?.path===path?previewable(metadata.columns):[];
+ const fields=metadata?.path===path?[
+  ...previewable(metadata.columns),...metadata.columns.filter(f=>['json','jsonb'].includes(f.pg_type??''))
+ ]:(source?.field_hints??Object.entries(source?.vector_tile_fields??{}).map(([name,type])=>({name,types:[type]}))).map(f=>({name:f.name,kind:f.types.join(' / '),pg_type:undefined}));
  useEffect(()=>{setMetadata(null);setError('');setManual(false);if(!path)return;const ctrl=new AbortController();getJson<{id:string;columns:FilterColumn[]}>(path,ctrl.signal).then(result=>{
   if(ctrl.signal.aborted)return;
   if(result.id!==source?.table_id||!Array.isArray(result.columns))throw Error('Некорректная схема источника');
@@ -20,9 +22,9 @@ export function MaskAttributeField({source,prefix='',value,onChange,label='Ат�
  const custom=manual||!fields.some(f=>f.name===value);
  return <>
   {fields.length>0&&<label className="field">{t(label)}<select aria-label={t(label)} value={custom?'':value} onChange={e=>{if(e.target.value){setManual(false);onChange(e.target.value);}else setManual(true);}}><option value="">{t("Другое поле (например, вложенный тег)")}</option>{fields.map(f=><option key={f.name} value={f.name}>{f.name} · {f.pg_type??f.kind}</option>)}</select></label>}
-  {custom&&<label className="field">{t("Поле атрибутов")}<input aria-label={t(manualLabel)} maxLength={maxLength} value={value} placeholder={t("category или tags.landuse")} onChange={e=>{setManual(true);onChange(e.target.value);}}/></label>}
+  {custom&&<label className="field">{t("Поле атрибутов")}<input aria-label={t(manualLabel)} maxLength={maxLength} value={value} placeholder={t("name или details.height")} onChange={e=>{setManual(true);onChange(e.target.value);}}/></label>}
   {path&&!metadata&&!error&&<p className="small muted">{t("Получаем атрибуты выбранного слоя…")}</p>}
   {error&&<p className="small muted">{t(error)}</p>}
-  {!path&&<p className="small muted">{t("Для этого источника нет схемы PostGIS. Укажите точное имя свойства объекта, например tags.landuse.")}</p>}
+  {!path&&!fields.length&&<p className="small muted">{t("Список полей недоступен. Укажите точное имя свойства.")}</p>}
  </>;
 }

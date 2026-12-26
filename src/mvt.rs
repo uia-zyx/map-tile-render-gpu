@@ -7,7 +7,7 @@ pub(super) fn enabled() -> bool {
 }
 pub(super) fn supported(l: &Layer) -> bool {
     enabled()
-        && !matches!(l.cfg.kind, Kind::Raster | Kind::Hillshade)
+        && !matches!(l.cfg.kind, Kind::Raster | Kind::Hillshade) && l.cfg.vector_mbtiles.is_none()
         && l.cfg.visible
         && l.cfg.opacity > 0.
         && l.cfg.blend_mode.is_normal()

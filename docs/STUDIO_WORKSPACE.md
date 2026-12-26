@@ -17,3 +17,9 @@
 ## Границы этапа
 
 Не добавлены выдуманные фоновые задачи или показатели. В этом этапе нет многооконных документных вкладок, отдельного менеджера заданий/журнала запросов, сравнения двух реальных рендеров и свободного PDF-компоновщика. Для этих возможностей нужны отдельные проверенные этапы; действующая визуализация, данные, экспорт, фильтры, история, проходы и диагностика сохраняются.
+
+## Правила универсального интерфейса / Universal UI rules
+
+Правила проекта закреплены в `AGENTS.md`. Названия общих инструментов описывают действие и тип геометрии, а не конкретную тему карты. Тематические названия остаются у выбранных шаблонов, источников и условных знаков. Ограничения конкретного алгоритма указываются коротко и точно. Длинные пояснения — в раскрываемой справке; обязательные предупреждения, лицензии и согласие на передачу данных остаются видимыми. RU/EN должны совпадать по смыслу. Данные, идентификаторы и API не переименовываются.
+
+Project rules are in `AGENTS.md`. General tools describe actions and geometry, not a particular map theme. Thematic names remain with selected presets, sources and symbols. Actual algorithm restrictions are stated briefly and accurately. Detailed help belongs in disclosures; essential warnings, licensing and data-transfer consent stay visible. RU and EN must match in meaning. Data, identifiers and API contracts remain unchanged.

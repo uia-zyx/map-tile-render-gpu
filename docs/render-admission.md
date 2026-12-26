@@ -1,0 +1,53 @@
+# Очередь рендера / Render admission
+
+Для всех проектов работает одна ограниченная очередь. Интерактивные запросы
+XYZ, MVT, composite, metatiles, малые WMS, WMTS и OGC Tiles имеют приоритет
+над экспортом ZIP, листами PNG/PDF и крупным WMS (более 2048 пикселей по
+любой стороне, либо проекция отлична от EPSG:3857). Страница healthz и
+запросы возможностей не занимают очередь.
+
+| Переменная .env | По умолчанию | Диапазон |
+| --- | ---: | ---: |
+| MAP_RENDER_MAX_ACTIVE | 2 | 1–4 |
+| MAP_RENDER_MAX_QUEUED | 32 | 2–128 |
+| MAP_RENDER_QUEUE_WAIT_MS | 5000 | 100–60000 |
+| MAP_RENDER_INTERACTIVE_BURST | 4 | 1–16 |
+
+Один слот максимум для крупных задач; при двух и более слотах хотя бы
+один доступен интерактивным задачам. Крупные задачи занимают не более
+половины очереди. Внутри каждого класса строго FIFO; после заданного числа
+допущенных интерактивных задач ожидающая крупная задача допускается, если
+есть свободный крупный слот. При одном активном слоте резерва нет.
+
+Переполнение: HTTP 429 + `X-Map-Error-Code: render_queue_full`.
+Истекло ожидание очереди: HTTP 503 + `render_queue_timeout`.
+Оба ответа имеют `Retry-After: 1` и `Cache-Control: no-store`.
+WMS/WMTS сохраняют XML-исключения. Существующие ограничения источников,
+таймеры рендера и экспортов, собственные форматы отчётов о неполном ZIP и
+строгая проверка полноты PNG/PDF сохраняются; они не превращаются в
+успешный пустой тайл. Слоты не прерывают исполняющуюся нативную работу:
+отключение ожидающего HTTP-клиента удаляет его из очереди, а уже допущенный
+рендер сохраняет слот, пока обработчик/производитель не завершится.
+Уже действующие внутренние таймеры и ограничения нативных операций
+остаются; timeout очереди не является гарантией немедленной отмены GPU/GDAL.
+
+`GET /healthz` и healthz проекта: объект `render_admission` содержит
+активные/крупные задачи, обе очереди, лимиты, число допусков,
+отказов, истечений ожидания, отменённых ожиданий, суммарное время ожидания.
+DEBUG логирует допуск, WARN — отказ с request_id, классом и длительностью.
+Нет URL, координат, SQL, паролей и клиентских идентификаторов.
+
+## English
+
+The process-wide bounded scheduler prioritizes interactive tile/map requests
+over ZIP, sheet and large/projected WMS exports, with FIFO within each class,
+a single bulk slot, half the pending queue reserved against bulk flooding,
+and a bounded interactive burst before eligible bulk work. Configure the
+four settings above in the root/example `.env`; invalid ranges fail startup.
+At least one interactive slot is reserved when the active limit is two or
+more. Queue saturation returns 429; expiry returns 503; retry after one
+second and honor the typed error header. Queued client disconnects remove
+waiting work; active native work is not falsely claimed to be cancelled.
+Global admission counters are shown in `/healthz` for operations and
+diagnostics. Existing rendering/time/budget guards and complete/partial
+export semantics remain unchanged.

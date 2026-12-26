@@ -275,11 +275,15 @@ fn build(
                     let input = src
                         .get(source_id.as_str())
                         .context("unknown project source")?;
-                    let (kind, path, dsn, table, geometry_column, catalog_leaf, scene) = match input
+                    let (kind, path, dsn, table, geometry_column, catalog_leaf, scene, vector_mbtiles) = match input
                     {
                         Source::Configured(i) => {
                             let l = &base.layers[*i];
                             effective = effective.intersect(l.cfg.scale_range());
+                            let vector_mbtiles=if let Some(mut settings)=l.cfg.vector_mbtiles.clone(){
+                                let mut filters=inherited.clone();if let Some(f)=settings.filter.take(){filters.insert(0,f);}
+                                settings.filter=combine(filters)?;settings.validate_filter()?;Some(settings)
+                            }else{None};
                             let binding = if let Some(mut b) = l.catalog_leaf.clone() {
                                 if let Some(f) = b.filter.take() {
                                     inherited.insert(0, f)
@@ -288,8 +292,8 @@ fn build(
                                 Some(b)
                             } else {
                                 anyhow::ensure!(
-                                    inherited.is_empty(),
-                                    "filters require a catalog-bound PostGIS source"
+                                    inherited.is_empty()||vector_mbtiles.is_some(),
+                                    "filters require a catalog-bound PostGIS or configured vector MBTiles source"
                                 );
                                 None
                             };
@@ -306,6 +310,7 @@ fn build(
                                 l.cfg.geometry_column.clone(),
                                 binding,
                                 l.scene.clone(),
+                                vector_mbtiles,
                             )
                         }
                         Source::Catalog(s, t) => {
@@ -320,6 +325,7 @@ fn build(
                                 None,
                                 Some(binding),
                                 None,
+                                None,
                             )
                         }
                         Source::Raster(path, kind) => {
@@ -330,6 +336,7 @@ fn build(
                             (
                                 *kind,
                                 Some(path.clone()),
+                                None,
                                 None,
                                 None,
                                 None,
@@ -350,6 +357,7 @@ fn build(
                                 None,
                                 None,
                                 Some(scene.clone()),
+                                None,
                             )
                         }
                     };
@@ -384,6 +392,7 @@ fn build(
                             dsn_env: None,
                             table,
                             geometry_column,
+                            vector_mbtiles,
                             postgis_simplify_m: if let Source::Configured(i) = input {
                                 base.layers[*i].cfg.postgis_simplify_m
                             } else {

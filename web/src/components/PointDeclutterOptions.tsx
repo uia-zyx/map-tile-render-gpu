@@ -11,7 +11,7 @@ export function PointDeclutterOptions({style,onChange,point}:{style:Style;onChan
  {point&&<label className="field">{t("Числовое поле важности (больше = выше приоритет)")}<input maxLength={128} placeholder="priority" value={d.priority_field??''} onChange={e=>update({priority_field:e.target.value||null})}/></label>}
  <NumberRule name={t("Расстояние между габаритами, px")} value={d.buffer_px} min={0} max={32} step={1} change={buffer_px=>update({buffer_px})}/>
  <div className="field-grid"><NumberRule name={t("Мин. z")} value={d.min_zoom} min={0} max={d.max_zoom} step={1} change={min_zoom=>update({min_zoom:Math.round(min_zoom)})}/><NumberRule name={t("Макс. z")} value={d.max_zoom} min={d.min_zoom} max={22} step={1} change={max_zoom=>update({max_zoom:Math.round(max_zoom)})}/></div>
- <p className="small muted">{point?(t("Значок и его подпись выбираются вместе, лишние точки скрываются.")+" "):''}{t("Расстояние применяется между надписями. Отдельно запрошенные слои выбираются независимо. Размеры значков и шрифта уже заданы в пикселях карты.")}</p>
+ <p className="small muted">{point?(t("Значок и его подпись выбираются вместе, лишние точки скрываются.")+" "):''}{t("Расстояние между подписями в пикселях карты. Отдельные слои рассчитываются независимо.")}</p>
  </>}
  </div>;
 }

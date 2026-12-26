@@ -54,7 +54,7 @@ export default {
  "Восток, °":"East, °",
  "Север, °":"North, °",
  "Размер ячейки, м":"Cell size, m",
- "Сервер проверяет точный размер в выбранной UTM-зоне. Область не уменьшается автоматически; при превышении лимита сократите область или увеличьте размер ячейки.":"The server checks the exact size in the configured UTM zone. The area is not reduced automatically; if the limit is exceeded, reduce the area or increase cell size.",
+ "Размер проверяется в UTM-зоне. При превышении лимита уменьшите область или увеличьте ячейку.": "Size is checked in the UTM zone. Reduce area or increase cell size if over limit.",
  "Выбранная область · до":"Selected area · up to",
  "Скачайте выделенный GeoTIFF и выберите его в «Рельеф проекта из ЦМР», чтобы создать три слоя.":"Download the selected GeoTIFF and choose it in Project terrain from DEM to create the three layers."
 };

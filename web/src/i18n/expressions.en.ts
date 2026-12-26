@@ -34,7 +34,7 @@ export default {
  "Добавить порог":"Add stop",
  "Резервное значение":"Fallback value",
  "Проверьте поля, значения, уникальность категорий и порядок порогов.":"Check fields, values, category uniqueness and stop order.",
- "До 16 ветвей или порогов на свойство; максимум 128 строк на стиль. Резерв используется, когда условие не выполнено или число недоступно. Прозрачность объекта влияет на геометрию, не на подписи.":"Up to 16 branches or stops per property; up to 128 evaluation rows per style. Fallback applies when no condition matches or a number is unavailable. Feature opacity affects geometry, not labels.",
+ "До 16 ветвей/порогов на свойство, 128 строк на стиль. Резерв при несовпадении или отсутствии числа. Прозрачность — без подписей.": "Up to 16 branches/stops per property, 128 rows per style. Fallback on mismatch or missing number. Opacity excludes labels.",
  "Постоянное значение":"Constant value",
  "Непрозрачность объекта":"Feature opacity",
  "По условиям (case)":"By condition (case)",

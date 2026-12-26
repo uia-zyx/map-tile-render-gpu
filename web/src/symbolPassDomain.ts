@@ -21,7 +21,7 @@ export function normalizeSymbolPasses(raw:unknown):SymbolPass[]|null{
  return new TextEncoder().encode(JSON.stringify(output)).length<=12*1024?output:null;
 }
 export function symbolPassConflicts(s:Style):string[]{
- const fields:[unknown,string][]=[[s.expressions,'Правила оформления'],[s.feature_fill,'Категориальная заливка'],[s.spatial_mask,'Пространственная маска'],[s.pattern,'Узор'],[s.hatch,'Штриховка полигона'],[s.casing,'Обводка линии'],[s.line_options,'Расширенные настройки линий'],[s.road_options||s.road_attributes,'Оформление дорог по OSM-тегам'],[s.symbol||s.point_outline||s.point_declutter||s.point_asset||s.civil_symbols,'Символы точек'],[s.building_aggregation||s.generalization?.aggregate_buildings,'Группировка полигонов']];
+ const fields:[unknown,string][]=[[s.expressions,'Правила оформления'],[s.feature_fill,'Категориальная заливка'],[s.spatial_mask,'Пространственная маска'],[s.pattern,'Узор'],[s.hatch,'Штриховка полигона'],[s.casing,'Обводка линии'],[s.line_options,'Расширенные настройки линий'],[s.road_options||s.road_attributes,'Стиль по дорожным атрибутам'],[s.symbol||s.point_outline||s.point_declutter||s.point_asset||s.civil_symbols,'Символы точек'],[s.building_aggregation||s.generalization?.aggregate_buildings,'Группировка полигонов']];
  return fields.filter(([v])=>!!v).map(([,label])=>label);
 }
 export function hasSymbolPasses(s:Style):boolean{return Array.isArray(s.symbol_passes)&&s.symbol_passes.length>0;}

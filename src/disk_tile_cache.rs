@@ -186,6 +186,9 @@ impl DiskCache {
         // Operator source generation must rotate persistent PNGs as well.
         if app.layers.iter().any(|layer|layer.dsn.is_some()){part(&mut h,&app.source_cache.source_epoch());}
         for layer in &app.layers {
+            // Vector MBTiles is a configured immutable-at-runtime source.
+            // Persisted namespaces need a dedicated source revision contract.
+            if layer.cfg.vector_mbtiles.is_some(){return None;}
             if let Some(dsn)=layer.dsn.as_deref() {
                 let db:tokio_postgres::Config=dsn.parse().ok()?;
                 db.get_user()?; // implicit OS roles are not a stable persistent namespace

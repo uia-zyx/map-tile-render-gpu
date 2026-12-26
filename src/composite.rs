@@ -135,14 +135,10 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
             .max(SHARED_QUERY_PADDING),
     );
     let source_started=Instant::now();
-    let j = source_cache::fetch_diagnostic(
-        s,
-        idx,
-        bbox,
-        style.feature_zoom.as_ref().map(|r| (r, tile.z)),
-        None,fresh,memo,
-    )
-    .await?;
+    let j = if let Some(settings)=&l.cfg.vector_mbtiles{
+        let path=l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?;
+        super::vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?
+    }else{source_cache::fetch_diagnostic(s,idx,bbox,style.feature_zoom.as_ref().map(|r| (r, tile.z)),None,fresh,memo).await?};
     observability::layer_stage("vector_source",&l.cfg.id,idx,source_started.elapsed(),"ok");
     let decode=Instant::now();
     let result=tokio::task::spawn_blocking(move || -> Result<Arc<Scene>> {
@@ -515,7 +511,10 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
             let style = draft
                 .and_then(|v| v.style.clone())
                 .unwrap_or_else(|| layer.cfg.style.clone());
-            if tile.is_metatile() { validate_metatile_style(&style,tile.z)?; }
+            if tile.is_metatile() {
+                if layer.cfg.vector_mbtiles.is_some(){return Err(bad("vector MBTiles requires native XYZ tiles; expanded metatiles are unsupported"));}
+                validate_metatile_style(&style,tile.z)?;
+            }
             let opacity = draft.and_then(|v| v.opacity).unwrap_or(layer.cfg.opacity);
             let blend_mode = draft
                 .and_then(|v| v.blend_mode)

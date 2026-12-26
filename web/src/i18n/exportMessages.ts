@@ -28,10 +28,10 @@ const serverPhrases:readonly [string,string][]=[
  ['project data limit or asset conflict; no file was overwritten','Лимит данных проекта или конфликт файлов, ни один файл не перезаписан'],
 
  ['Soviet-inspired layout adapted to WGS 84 / UTM; not an indexed SK-42 or GSK-2011 series.','Советское оформление адаптировано к WGS 84 / UTM; это не серия разграфки СК-42 или ГСК-2011.'],
- ['Civilian layout with explicitly selected CRS; not an official product.','Гражданское оформление с явно выбранной CRS; не официальный картографический продукт.'],
+ ['Civilian layout with explicitly selected CRS; not an official product.','Оформление с выбранной CRS; не официальный картографический продукт.'],
  ['Soviet-inspired layout adapted to WGS 84 / UTM outside registered SK-42 coverage; not an indexed SK-42 or GSK-2011 series.','Советское оформление адаптировано к WGS 84 / UTM вне зарегистрированного охвата СК-42; это не серия разграфки СК-42 или ГСК-2011.'],
  ['European metric layout adapted to WGS 84 / UTM outside registered ETRS89 coverage.','Европейское метрическое оформление адаптировано к WGS 84 / UTM вне зарегистрированного охвата ETRS89.'],
- ['Civilian layout inspired by USGS; not an official USGS map.','Гражданское оформление по мотивам USGS; не официальная карта USGS.'],
+ ['Civilian layout inspired by USGS; not an official USGS map.','Оформление по мотивам USGS; не официальная карта USGS.'],
  ['USGS-inspired layout adapted to WGS 84 / UTM outside NAD83 coverage; not an official USGS map.','Оформление по мотивам USGS адаптировано к WGS 84 / UTM вне охвата NAD83; не официальная карта USGS.'],
  ['Custom metric extent; not an official 7.5-minute quadrangle.','Произвольная метрическая область; не официальный квадрангл 7,5′.'],
  ['Custom metric extent; not indexed series.','Произвольная метрическая область; не лист серии разграфки.'],
@@ -48,7 +48,7 @@ const serverPhrases:readonly [string,string][]=[
  ['Unsupported projected EPSG CRS','Проецированная CRS EPSG не поддерживается']
 ];
 export function serverDiagnostic(value:string,language:'ru'|'en'):string{
- if(language==='en')return value;
+ if(language==='en')return value.replaceAll('Civilian layout with explicitly selected CRS; not an official product.','Layout with explicitly selected CRS; not an official product.').replaceAll('Civilian layout inspired by USGS; not an official USGS map.','Layout inspired by USGS; not an official USGS map.');
  let translated=value;
  for(const [en,ru] of serverPhrases)translated=translated.replaceAll(en,ru);
  return translated.replace(/Actual print DPI reduced to (\d+) to preserve the indexed extent and exact scale\./g,'Фактический DPI снижен до $1 для сохранения границ листа и точного масштаба.')

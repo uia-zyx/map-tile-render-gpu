@@ -3,7 +3,7 @@ export default {
  " тайлов · ":" tiles · ",
 
  "Подключения к базам данных":"Database connections",
- "Доступны подключения, настроенные администратором сервера. Используются только разрешённые таблицы и запросы на чтение; пароли не передаются в проект.":"Connections are configured by the server operator. Only allowlisted tables and read-only queries are used; passwords are not stored in the project.",
+ "Подключения сервера: разрешённые таблицы, только чтение. Пароли не входят в проект.": "Server connections: allowed tables, read-only. Passwords stay out of the project.",
  "Нет настроенных подключений PostGIS. Добавьте алиас и разрешённые таблицы в конфигурацию сервера.":"No PostGIS connections are configured. Add an alias and allowlisted tables in the server configuration.",
  "Проверить все подключения":"Check all connections",
  "Проверяем подключения…":"Checking connections…",
@@ -19,7 +19,8 @@ export default {
  "Таблица доступна":"Table available",
  "Недоступна таблица, геометрия или CRS":"Table, geometry or CRS unavailable",
  "Таблица не проверена":"Table not checked",
- "GeoJSON до 8 МБ; GeoPackage (один векторный слой), GeoTIFF и растровый MBTiles до 32 МБ. MBTiles: PNG/JPEG, TMS, 256 px, до 4096 тайлов.":"GeoJSON up to 8 MB; GeoPackage (one vector layer), GeoTIFF and raster MBTiles up to 32 MB. MBTiles: PNG/JPEG, TMS, 256 px, up to 4096 tiles.",
+ "Векторный MBTiles: настроенный источник сервера.": "Vector MBTiles: configured server source.",
+ "GeoJSON ≤ 8 МБ; GPKG (один слой), GeoTIFF, растровый MBTiles ≤ 32 МБ. MBTiles: PNG/JPEG, TMS, 256 px, ≤ 4096 тайлов.": "GeoJSON ≤ 8 MB; GPKG (one layer), GeoTIFF, raster MBTiles ≤ 32 MB. MBTiles: PNG/JPEG, TMS, 256 px, ≤ 4096 tiles.",
  "Проверяем GeoPackage…":"Checking GeoPackage…",
  "Найти векторные слои":"Find vector layers",
  "Векторный слой GeoPackage":"GeoPackage vector layer",

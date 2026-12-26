@@ -123,7 +123,7 @@ export function SvgEditor({history,onHistory,disabled}:{history:History;onHistor
  const toggleFill=(checked:boolean)=>{editStyle({fill:checked?style.fill??'#427044':null});};
  const toggleStroke=(checked:boolean)=>{editStyle({stroke:checked?style.stroke??'#243d36':null});};
  return <div className="svg-editor">
-  <p className="small muted">{t("Выберите инструмент и рисуйте мышью или пальцем. Для изменения существующей фигуры включите выбор или нажмите её в списке слоёв. Доступно до {limit} фигур.",{limit:MAX_SHAPES})}</p>
+  <p className="small muted">{t("Выберите инструмент и рисуйте. Для изменения выберите фигуру на холсте или в списке. До {limit} фигур.",{limit:MAX_SHAPES})}</p>
   <div className="svg-editor-toolbar">
    <label className="field">{t("Фигура")}<select value={tool} disabled={disabled} onChange={e=>switchTool(e.target.value as Tool)}>{Object.entries(toolLabels).map(([v,n])=><option key={v} value={v}>{t(n)}</option>)}</select></label>
    <div className="svg-tools" aria-label={t("Инструменты рисования")}>
@@ -171,7 +171,7 @@ export function SvgEditor({history,onHistory,disabled}:{history:History;onHistor
       <label className="field">{t("Вершина")}<select aria-label={t("Вершина SVG")} value={chosenIndex} disabled={disabled} onChange={e=>setVertexIndex(Number(e.target.value))}>{active.points.map((_,i)=><option key={i} value={i}>{t("{index} из {count}",{index:i+1,count:active.points.length})}</option>)}</select></label>
       <div className="field-grid"><Numeric name={t("X вершины")} value={chosenPoint[0]} min={-EDGE} max={2*EDGE} step={.1} disabled={disabled} onChange={x=>changeVertex([x,chosenPoint[1]])}/><Numeric name={t("Y вершины")} value={chosenPoint[1]} min={-EDGE} max={2*EDGE} step={.1} disabled={disabled} onChange={y=>changeVertex([chosenPoint[0],y])}/></div>
       {active.kind==='path'&&<div className="svg-tools"><button type="button" className="secondary" disabled={disabled||active.points.length>=MAX_PATH_POINTS||countPoints(shapes)>=MAX_TOTAL_POINTS} onClick={addVertex}>{t("Добавить точку")}</button><button type="button" className="secondary" disabled={disabled||active.points.length<=(active.fill?3:2)} onClick={deleteVertex}>{t("Удалить точку")}</button></div>}
-      <p className="small muted">{t("Перетаскивайте точки или задавайте X/Y с учётом поворота. Стрелки перемещают выбранную точку, Shift — крупный шаг. Для контура можно разделить соседний отрезок или удалить точку.")}</p>
+      <p className="small muted">{t("Точки: перетаскивание, X/Y или стрелки (Shift — крупный шаг). Контур: разделить отрезок или удалить точку.")}</p>
      </>}
     </section>}
     <section className="style-block"><div className="block-heading">{t("Фигуры и порядок")}</div>
@@ -182,6 +182,6 @@ export function SvgEditor({history,onHistory,disabled}:{history:History;onHistor
   </div>
   <div className="svg-doc-actions"><button type="button" className="secondary" disabled={disabled||!shapes.length} onClick={()=>{commit([]);setSelected(null);resetVertices();}}>{t("Очистить")}</button><button type="button" className="secondary" disabled={disabled} onClick={()=>fileRef.current?.click()}><Upload size={15}/>{" "+t("Открыть редактируемый SVG")}</button><input ref={fileRef} type="file" accept=".svg,image/svg+xml" aria-label={t("Редактируемый SVG")} className="svg-hidden-input" onChange={e=>void importFile(e.target.files?.[0]??null)}/><button type="button" className="secondary" disabled={disabled||!shapes.length} onClick={exportFile}><Download size={15}/>{" "+t("Скачать SVG")}</button></div>
   {message&&<p role="status" className="small">{t(message)}</p>}
-  <p className="small muted">{t("История: до {count} действий. Стрелки и Delete действуют на фигуру или выбранную вершину, Ctrl/⌘+Z — отменить. Импорт редактируемого набора сохраняет фигуры, цвет, контур и поворот; другие статические SVG можно загрузить отдельно. Видимая область — 64×64, выход за края обрезается.",{count:MAX_HISTORY})}</p>
+  <p className="small muted">{t("История до {count} действий, стрелки/Delete — правка, Ctrl/⌘+Z — отмена. Холст 64×64, края обрезаются. Импорт набора сохраняет фигуры и стиль; другой SVG можно загрузить отдельно.",{count:MAX_HISTORY})}</p>
  </div>;
 }

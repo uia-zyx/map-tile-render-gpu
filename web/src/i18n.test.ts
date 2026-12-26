@@ -31,6 +31,19 @@ describe('Studio localization',()=>{
   }
   expect(errors).toEqual([]);
  });
+ it('keeps universal symbol, style and layer action labels neutral',()=>{
+  const generic=['./components/StyleEditor.tsx','./components/PatternOptions.tsx','./components/BuildingAggregationOptions.tsx','./components/GeneralizationOptions.tsx','./components/ProjectPicker.tsx','./components/SheetPanel.tsx'];
+  for(const file of generic){
+   const source=components[file];expect(source).toBeTruthy();
+   expect(source,`${file}: theme-specific generic label`).not.toMatch(/Автоматические гражданские|Гражданские условные знаки|Чёрные топографические|гражданских символов|Гидрография первой \(гражданский\)|полигонов \(только здания\)/i);
+  }
+  expect(english['Автоматический символ по классу']).toBe('Automatic symbol by feature class');
+  expect(english['Монохромные символы']).toBe('Monochrome symbols');
+  expect(english['Библиотека символов']).toBe('Symbol library');
+  expect(english['Общий контур полигонов']).toBe('Common polygon outline');
+  expect(english['Только объекты с признаком здания.']).toBe('Only features tagged as buildings.');
+  for(const file of ['./components/BuildingAggregationOptions.tsx','./components/GeneralizationOptions.tsx'])expect(components[file]).toContain('Только объекты с признаком здания.');
+ });
  it('switches subscribers without changing data and interpolates user titles verbatim',()=>{
   const initial=getLanguage(),changes:string[]=[];const off=subscribeLanguage(()=>changes.push(getLanguage()));
   try{setLanguage('en');expect(formatTranslation('Данные')).toBe('Data');

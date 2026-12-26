@@ -288,7 +288,9 @@ fn download(app: Shared, req: ExportRequest) -> ApiResult<Response<Body>> {
     } else {
         "xyz"
     };
+    let admission = super::admission::retain();
     tokio::spawn(super::observability::inherited(async move {
+        let _admission = admission;
         let _permit = permit;
         let stage=super::observability::Stage::start("xyz_export");
         run_export(app, plan, tx).await;
