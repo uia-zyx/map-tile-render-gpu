@@ -1,4 +1,5 @@
 mod drawings;
+mod place_search;
 mod admission;
 mod ai;
 mod ai_agent;
@@ -1031,6 +1032,7 @@ async fn main() -> Result<()> {
         .merge(catalog_router)
         .merge(pattern_router)
         .merge(terrain::router()?)
+        .merge(place_search::router().await)
         .merge(web::router()?)
         .merge(map_tile_render_gpu::project::active_storage_router(
             project_store.clone(),

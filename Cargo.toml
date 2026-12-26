@@ -6,7 +6,7 @@ rust-version = "1.89"
 
 [features]
 default = []
-ai-provider = ["dep:reqwest"]
+ai-provider = []
 
 [dependencies]
 anyhow = "1"
@@ -23,7 +23,7 @@ image = { version = "=0.25.6", default-features = false, features = ["png", "jpe
 lru = "0.12"
 libloading = "0.8.9"
 rstar = "0.12"
-reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"], optional = true }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11.3"

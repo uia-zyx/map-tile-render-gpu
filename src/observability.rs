@@ -80,6 +80,7 @@ fn operation(path: Option<&str>, method: &Method) -> &'static str {
         "ai" => "ai",
         "catalog" | "layers" | "diagnostics" | "tilejson" | "legend" => "catalog",
         "terrain" => "terrain",
+        "search" => "place_search",
         "healthz" => "health",
         "api" => "project",
         _ => "other",
@@ -223,6 +224,13 @@ pub fn init() -> anyhow::Result<()> {
         Ok(value) if !value.trim().is_empty()=>EnvFilter::try_new(value).map_err(|_|anyhow::anyhow!("invalid RUST_LOG filter"))?,
         _=>EnvFilter::try_new(format!("warn,map_tile_render_gpu={level},map_observability={level}"))?,
     };
+    // Geocoder query parameters are private. Disable dependency wire tracing
+    // (including overrides in RUST_LOG) whenever address search is configured.
+    let filter=if std::env::var("MAP_NOMINATIM_ENDPOINT").is_ok_and(|s|!s.trim().is_empty()) {
+        // A more specific operator RUST_LOG target could override a broad
+        // dependency filter; use the bounded application log level instead.
+        EnvFilter::try_new(format!("off,map_tile_render_gpu={level},map_observability={level}"))?
+    } else {filter};
     match std::env::var("MAP_LOG_FORMAT").unwrap_or_else(|_|"text".into()).as_str(){
         "text"=>tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(false).try_init().map_err(|_|anyhow::anyhow!("initialize logging"))?,
         "json"=>tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).event_format(JsonEvent).try_init().map_err(|_|anyhow::anyhow!("initialize logging"))?,
