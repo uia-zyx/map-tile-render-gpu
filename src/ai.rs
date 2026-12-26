@@ -523,12 +523,21 @@ pub(crate) mod provider {
             schema: Value,
             images: Vec<String>,
         ) -> Result<String, ProviderError> {
+            self.structured_images_bounded(name,system,data,schema,images,2).await
+        }
+        /// Separate server-rendered, consented map inspection allows up to 3
+        /// reviewed images without changing the existing PDF page limit.
+        pub(crate) async fn structured_with_map_images(&self,name:&str,system:&str,data:Value,schema:Value,images:Vec<String>)->Result<String,ProviderError>{
+            if images.is_empty(){return Err(ProviderError::InvalidOutput);}
+            self.structured_images_bounded(name,system,data,schema,images,3).await
+        }
+        async fn structured_images_bounded(&self,name:&str,system:&str,data:Value,schema:Value,images:Vec<String>,limit:usize)->Result<String,ProviderError>{
             if images.is_empty() {
                 return self.structured(name, system, data, schema).await;
             }
             // Defense in depth: caller has checked/re-encoded pixels; do not
             // construct provider content for arbitrary URLs or large payloads.
-            if images.len() > 2
+            if images.len() > limit
                 || images
                     .iter()
                     .any(|url| !url.starts_with("data:image/png;base64,") || url.len() > 2_796_230)

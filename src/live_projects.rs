@@ -1111,6 +1111,29 @@ async fn scoped_ai_agent(
 ) -> ApiResult<Json<Value>> {
     super::ai_agent::run(State(s.get(&k).await?), headers, Json(req)).await
 }
+/// Get an immutable renderer snapshot and the corresponding saved revision
+/// while activation is serialized by the same snapshot lock. No draft style
+/// substitution or cross-project token lookup is allowed.
+async fn qa_snapshot(s:&Service,k:&str,expected:&str)->ApiResult<Shared>{
+    if !valid_revision(expected){return Err(bad("valid saved project revision required"));}
+    let app=s.get(k).await?;
+    let cache=s.snapshots.lock().await;
+    if cache.peek(k).is_none_or(|current|!Arc::ptr_eq(current,&app)){return Err(revision_conflict());}
+    let store=s.store.clone();let key=k.to_owned();
+    let current=tokio::task::spawn_blocking(move||store.active_revision(&key).map_err(fail)).await.map_err(|e|fail(e.into()))??;
+    if current.as_deref()!=Some(expected){return Err(revision_conflict());}
+    drop(cache);Ok(app)
+}
+async fn scoped_map_vision_preview(State(s):State<Service>,AxPath(k):AxPath<String>,headers:axum::http::HeaderMap,Json(req):Json<super::ai_map_vision::PreviewRequest>)->ApiResult<Response>{
+    if !super::ai_map_vision::configured()||!ai_chat::same_origin(&headers){return Err(ApiError(StatusCode::FORBIDDEN,"map vision requires server opt-in and same-origin project access".into()));}
+    let app=qa_snapshot(&s,&k,&req.expected_revision).await?;
+    Ok(no_store(super::ai_map_vision::preview(app,k,headers,req).await?.into_response()))
+}
+async fn scoped_map_vision_analyze(State(s):State<Service>,AxPath(k):AxPath<String>,headers:axum::http::HeaderMap,Json(req):Json<super::ai_map_vision::AnalyzeRequest>)->ApiResult<Response>{
+    if !super::ai_map_vision::configured()||!ai_chat::same_origin(&headers){return Err(ApiError(StatusCode::FORBIDDEN,"map vision requires server opt-in and same-origin project access".into()));}
+    let app=qa_snapshot(&s,&k,&req.expected_revision).await?;
+    Ok(no_store(super::ai_map_vision::analyze(app,k,headers,req).await?.into_response()))
+}
 /// Operator-enabled regional example provisioning. The existing project API
 /// validates each draft, installs its own symbols, and writes active.json.
 pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> Result<()> {
@@ -1265,6 +1288,8 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
             "/api/projects/{slug}/ai/chat",
             post(scoped_ai_chat).layer(DefaultBodyLimit::max(ai_chat::chat_body_limit())),
         )
+        .route("/api/projects/{slug}/ai/map-vision/preview",post(scoped_map_vision_preview).layer(DefaultBodyLimit::max(super::ai_map_vision::BODY_BYTES)))
+        .route("/api/projects/{slug}/ai/map-vision/analyze",post(scoped_map_vision_analyze).layer(DefaultBodyLimit::max(super::ai_map_vision::BODY_BYTES)))
         .route(
             "/api/projects/{slug}/ai/project-style",
             post(scoped_ai_project).layer(DefaultBodyLimit::max(super::ai_project::BODY_BYTES)),

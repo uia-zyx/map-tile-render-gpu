@@ -3,6 +3,7 @@ mod admission;
 mod ai;
 mod ai_agent;
 mod ai_chat;
+mod ai_map_vision;
 mod ai_project;
 mod builtin;
 mod composite;

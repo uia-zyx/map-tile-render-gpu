@@ -98,7 +98,7 @@ fn settings_payload(s: &Shared, allowed: bool) -> Value {
         "configuration_allowed":allowed,"runtime_override":runtime,
         "key_set":s.ai.enabled(),"persistence":"memory",
         "configured":info,"routers":["openai","openrouter"],
-        "model_listing":false,"pdf_vision":s.ai.enabled() && vision_configured()})
+        "model_listing":false,"map_vision":s.ai.enabled() && super::ai_map_vision::configured(),"pdf_vision":s.ai.enabled() && vision_configured()})
 }
 pub async fn settings(
     State(s): State<Shared>,
@@ -379,7 +379,7 @@ fn validate_visual(visual: &VisualReferenceInput, enabled: bool) -> ApiResult<()
 /// Only decode bounded PNG rasters; never fetch URLs, read files or forward
 /// arbitrary client PNG chunks. Decode to pixels and re-encode so ancillary
 /// metadata (EXIF, text, profiles, etc.) is not sent to the model.
-fn normalize_png(bytes: &[u8]) -> ApiResult<Vec<u8>> {
+pub(crate) fn normalize_png(bytes: &[u8]) -> ApiResult<Vec<u8>> {
     use image::{ImageEncoder, ImageFormat, ImageReader};
     use std::io::Cursor;
     let bad = || {

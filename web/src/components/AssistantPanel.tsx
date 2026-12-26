@@ -6,11 +6,12 @@ const GisAgentPanel=lazy(()=>import('./GisAgentPanel').then(m=>({default:m.GisAg
 import {mergeBasicStyle,normalizeStyle,kindLabel} from '../domain';
 import type {Layer,Style} from '../types';
 import {ProjectStylePanel} from './ProjectStylePanel';
+import {MapVisionPanel,type MapVisionView} from './MapVisionPanel';
 import type {ProjectProposal} from '../projectAiDomain';
 
 type Effort='auto'|'low'|'medium'|'high';
 type Info={router:string;model:string;timeout_seconds:number;max_tokens:number|null;reasoning_effort?:Effort|null;format:'json_schema'|'json_object';rate_limit:number;token_field:'max_completion_tokens'|'max_tokens'};
-type SettingsStatus={enabled:boolean;feature_compiled:boolean;configuration_allowed:boolean;runtime_override:boolean;key_set:boolean;persistence:string;configured:Info|null;routers:string[];model_listing:boolean;pdf_vision:boolean};
+type SettingsStatus={enabled:boolean;feature_compiled:boolean;configuration_allowed:boolean;runtime_override:boolean;key_set:boolean;persistence:string;configured:Info|null;routers:string[];model_listing:boolean;pdf_vision:boolean;map_vision?:boolean};
 type Config={router:'openai'|'openrouter';model:string;timeout_seconds:number;max_tokens:number|null;reasoning_effort:Effort;format:'json_schema'|'json_object';rate_limit:number;token_field:'max_completion_tokens'|'max_tokens'};
 const defaultConfig:Config={router:'openai',model:'',timeout_seconds:60,max_tokens:null,reasoning_effort:'auto',format:'json_schema',rate_limit:6,token_field:'max_completion_tokens'};
 // Only the explicitly enabled local setup can read these values. The default
@@ -33,7 +34,7 @@ type Group={title:string;layer_ids:string[]};
 type ChatResult={reply:string;proposals:Proposal[];groups:Group[];preview_only:true;groups_review_only:true};
 type Turn={role:'user'|'assistant';text:string;result?:ChatResult;applied?:string[];referenceDerived?:boolean};
 type PdfPreview={pages:number;extracted_pages:number;text:string;text_truncated:boolean;pages_truncated:boolean;images:{page:number;width:number;height:number;data_url:string}[];image_warning:boolean;local_only:true;sent_to_model:false;vision_supported:boolean};
-type Props={prefix?:string;active:boolean;layers:Layer[];selected:string|null;onPatch:(id:string,patch:Partial<Layer>)=>void|boolean;onProjectApply?:(rows:ProjectProposal[],expected:string,save:boolean)=>Promise<void>};
+type Props={prefix?:string;active:boolean;layers:Layer[];selected:string|null;onPatch:(id:string,patch:Partial<Layer>)=>void|boolean;onProjectApply?:(rows:ProjectProposal[],expected:string,save:boolean)=>Promise<void>;getMapVision?:()=>MapVisionView|null};
 const basic=(s:Style)=>({fill:s.fill,stroke:s.stroke,point:s.point,width:s.width,radius:s.radius,generalize:s.generalize});
 function normalizedResult(raw:ChatResult,ids:string[]):ChatResult{
  if(raw?.preview_only!==true||raw?.groups_review_only!==true||typeof raw.reply!=='string'||!Array.isArray(raw.proposals)||!Array.isArray(raw.groups)||raw.proposals.length>8||raw.groups.length>4)throw Error('Неверный формат предложения');
@@ -47,7 +48,7 @@ function normalizedResult(raw:ChatResult,ids:string[]):ChatResult{
  const groups=raw.groups.map(g=>{if(typeof g.title!=='string'||!Array.isArray(g.layer_ids)||!g.layer_ids.length||new Set(g.layer_ids).size!==g.layer_ids.length||g.layer_ids.some(id=>!ids.includes(id)))throw Error('Неверные параметры группы');return g});
  return {...raw,proposals,groups}
 }
-export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,prefix=""}:Props){
+export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,getMapVision,prefix=""}:Props){
  const {t}=useTranslation();
  const [status,setStatus]=useState<SettingsStatus|null>(null),[config,setConfig]=useState<Config>(defaultConfig),[key,setKey]=useState(''),[configBusy,setConfigBusy]=useState(false),[settingsMessage,setSettingsMessage]=useState(''),[settingsExpanded,setSettingsExpanded]=useState(false),[remember,setRemember]=useState(false),[savedKey,setSavedKey]=useState(false),[settingsLoaded,setSettingsLoaded]=useState(false);
  const restored=useRef(false);
@@ -161,6 +162,7 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,pr
    </div>}
    {settingsMessage&&<p className="assistant-status" role="status">{t(settingsMessage)}</p>}
   </section>}
+  {getMapVision&&<MapVisionPanel prefix={prefix} enabled={status?.map_vision===true&&!configBusy} target={status?.configured??null} getView={getMapVision}/>}
   {onProjectApply&&<ProjectStylePanel prefix={prefix} layers={layers} status={status} configBusy={configBusy} onApply={onProjectApply}/>}
   <details className="assistant-section assistant-extra" open={!onProjectApply?true:undefined}><summary>{t("Референс PDF и отдельные слои")}</summary><div className="assistant-fields">
   <details className="assistant-section">

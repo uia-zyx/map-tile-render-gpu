@@ -140,6 +140,7 @@ jobs:
           /usr/bin/python3 tests/observability_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/wmts_http_smoke.py target/debug/map-tile-render-gpu --postgis
           /usr/bin/python3 tests/project_ai_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/map_vision_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/style_expressions_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/parsed_fields_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/label_appearance_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
