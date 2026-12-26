@@ -289,10 +289,23 @@ fn rejection(work: Work, why: Reject) -> Response {
 }
 pub(crate) async fn guard(State(queue): State<Arc<Admission>>, req: Request, next: Next) -> Response {
     let Some(work) = classify(&req) else { return next.run(req).await; };
+    // Only numeric, validated XYZ from already matched rendering routes;
+    // never retain the actual URI or any query/body in telemetry.
+    let path=scoped(req.uri().path());
+    let mut reversed=path.rsplit('/');
+    if matches!(path.split('/').next(),Some("tiles"|"composite"|"metatiles"|"mvt")){
+        if let (Some(y),Some(x),Some(z))=(reversed.next(),reversed.next(),reversed.next()){
+            if let (Ok(z),Ok(x),Ok(y))=(z.parse::<u8>(),x.parse::<u32>(),y.trim_end_matches(".png").trim_end_matches(".pbf").parse::<u32>()){
+                if let Ok(tile)=map_tile_render_gpu::tile::Tile::new(z,x,y){super::observability::tile_context(tile);}
+            }
+        }
+    }
     let start = Instant::now();
+    let queue_stage=super::observability::Stage::start("render_http_queue");
     let lease = match queue.acquire(work.class).await {
-        Ok(lease) => lease,
+        Ok(lease) => {queue_stage.finish("ok");lease},
         Err(why) => {
+            queue_stage.finish(why.code());super::observability::record_error(why.code());
             tracing::warn!(target: super::observability::TARGET, request_id=super::observability::request_id(),
                 class=work.class.name(), outcome=why.code(), queue_wait_ms=super::observability::milliseconds(start.elapsed()), "render_rejected");
             return rejection(work, why);

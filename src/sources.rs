@@ -856,12 +856,15 @@ async fn postgis_geojson_impl(
         let properties=catalog_filter.is_some().then_some(columns.as_slice());
         let query=spatial_query_projected(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,native_bounds,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter);
         metadata_stage.finish("ok");
+        let query_started=std::time::Instant::now();
         let query_stage=crate::observability::Stage::start("postgis_query");
         let row=tx.query_one(&query,&params)
             .await.map_err(|e| driver_failure(e,DriverPhase::Query,"PostGIS tile query failed or timed out"))?;
         query_stage.finish("ok");
         let n: i64 = row.try_get(0).map_err(|_| anyhow!("PostGIS invalid tile count"))?;
         let total: i64 = row.try_get(1).map_err(|_| anyhow!("PostGIS invalid tile size"))?;
+        let operation=if native_bounds{"parent_probe"}else if group_filters.is_some(){"group_batch"}else{"direct_tile"};
+        crate::observability::postgis_result(operation,n.max(0) as u64,total.max(0) as u64,true,query_started.elapsed(),if n>=feature_limit||total>size_limit{"budget"}else{"ok"});
         if n>=feature_limit || total>size_limit{
             tracing::warn!(target: crate::observability::TARGET,request_id=crate::observability::request_id(),
                 selected_features=n,selected_bytes=total,feature_limit=feature_limit-1,byte_limit=size_limit,error_class="feature_budget","postgis_budget");

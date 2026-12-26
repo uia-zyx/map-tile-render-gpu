@@ -119,8 +119,9 @@ fn indices(s: &Shared, ids: &[String]) -> ApiResult<Vec<usize>> {
 async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_guard: Option<super::metatile::MetaGuard>,fresh:bool,memo:Option<&source_cache::FailureMemo>,group:Option<&source_cache::GroupBatch>) -> Result<Arc<Scene>,SourceRenderFailure> {
     let l = &s.layers[idx];
     if let Some(local) = &l.scene {
-        return Ok(local.clone());
+        observability::cache_event("scene","hit","local_scene");return Ok(local.clone());
     }
+    observability::cache_event("scene","miss","dynamic_decode");
     // Keep an owned render permit across dynamic source fetch/scene decoding.
     // Dropping an HTTP request cannot release a still-running blocking parse.
     let source_permit = s
@@ -134,11 +135,12 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
             .query_padding_for_zoom(tile.z)
             .max(SHARED_QUERY_PADDING),
     );
+    observability::source_query_bounds(&l.cfg.id,idx,tile,bbox);
     let source_started=Instant::now();
     let j = if let Some(settings)=&l.cfg.vector_mbtiles{
         let path=l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?;
         super::vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?
-    }else{source_cache::fetch_group_diagnostic_with_tile(s,idx,bbox,style.feature_zoom.as_ref().map(|r| (r, tile.z)),None,fresh,memo,Some(tile),group,Some(style)).await?};
+    }else{observability::source_scope(&l.cfg.id,idx,source_cache::fetch_group_diagnostic_with_tile(s,idx,bbox,style.feature_zoom.as_ref().map(|r| (r, tile.z)),None,fresh,memo,Some(tile),group,Some(style))).await?};
     observability::layer_stage("vector_source",&l.cfg.id,idx,source_started.elapsed(),"ok");
     let decode=Instant::now();
     let overlay=l.overlay.clone();
@@ -160,6 +162,7 @@ enum PendingSource{
     Omitted{idx:usize,kind:SourceFailureKind,source_idx:usize},
 }
 fn layer_issue(s:&Shared,idx:usize,source_idx:usize,kind:SourceFailureKind)->diagnostics::LayerIssue{
+    observability::omitted_layer(&s.layers[idx].cfg.id,idx,observability::source_kind(kind));
     diagnostics::LayerIssue{layer_id:s.layers[idx].cfg.id.clone(),source_alias:s.layers[source_idx].catalog_leaf.as_ref().map(|b|b.source_id().to_owned()),code:kind,mask_source_id:(source_idx!=idx).then(||s.layers[source_idx].cfg.id.clone())}
 }
 struct Prepared {
@@ -200,6 +203,7 @@ struct Stages {
     decode_blend: Duration,
     overlay: Duration,
 }
+impl Drop for Stages{fn drop(&mut self){observability::composite_timing(observability::CompositeTiming{source_wait:self.source_wait,geometry:self.geometry,raster:self.base_raster,isolated:self.isolated,blend:self.decode_blend,overlay:self.overlay});}}
 impl Stages {
     fn report(&self, total: Duration, painted: usize) {
         tracing::info!(
@@ -243,6 +247,7 @@ async fn flush_vertices(
         .await
         .map_err(|_| bad("composite renderer closed"))?;
     let vertices = std::mem::take(batch);
+    let vertex_count=vertices.len();
     let dev = s.gpu.clone();
     let masks = masks.to_vec();
     let meta_guard = stages.meta_guard.clone();
@@ -266,6 +271,7 @@ async fn flush_vertices(
     .map_err(fail)?;
     shared_overlay::composite_rgba(rgba, &buf, 1.);
     stages.base_raster += started.elapsed();
+    tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),vertices=vertex_count,backend=if gpu{s.backend.as_str()}else{"cpu"},duration_ms=ms(started.elapsed()),"render_batch");
     Ok(())
 }
 
@@ -465,6 +471,7 @@ async fn shared_tile_preview(
     scale: f64,
     meta_guard: Option<super::metatile::MetaGuard>,
 ) -> ApiResult<image::RgbaImage> {
+    observability::render_unit(tile,if gpu{s.backend.as_str()}else{"cpu"},ids.len(),overrides.len());
     Ok(shared_tile_preview_outcome(s,tile,ids,opt,gpu,overrides,scale,meta_guard,RecoveryMode::default()).await?.image)
 }
 async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&SharedOptions,gpu:bool,
@@ -502,7 +509,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 && cfg.scale_range().includes(scale)
         }).collect::<Vec<_>>();
     if !recovery.fresh && s.source_cache.parent.affects_render(s) {let _=tokio::time::timeout(std::time::Duration::from_secs(9),s.source_cache.parent.prefetch(s,tile,&requests)).await;}
-    let requested=requests.len();let mut issues=Vec::new();
+    let requested=requests.len();observability::eligible_layers(requested);let mut issues=Vec::new();
     let memo=(recovery.enabled||recovery.track_source_age).then(||Arc::new(source_cache::FailureMemo::default()));
     // Compatible catalog-bound visible layers can share a native spatial
     // SELECT even without an authored group. Exact bbox, effective zoom
@@ -568,6 +575,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                     }
                 } else {(None, None)}
             } else if let Some(local) = &layer.scene {
+                observability::cache_event("scene","hit","local_scene");
                 (Some(local.clone()), None)
             } else {
                 let source = s.clone();
@@ -728,6 +736,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 .map_err(|e| fail(e.into()))?
                 .map_err(fail)?;
                 stages.geometry += started.elapsed();
+                observability::layer_stage("composite_layer_geometry",&cfg.id,idx,started.elapsed(),"ok");
                 None
             } else {
                 append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
@@ -740,6 +749,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                         .await
                         .map_err(|_| bad("composite renderer closed"))?;
                     let guard=stages.meta_guard.clone();
+                    let scene_metadata=scene.metadata();
                     let vertices = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         let _meta_guard=guard;
@@ -749,6 +759,8 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                     .map_err(|e| fail(e.into()))?
                     .map_err(fail)?;
                     stages.geometry += started.elapsed();
+                    let telemetry=observability::context();observability::geometry_work(telemetry.as_deref(),observability::request_id(),&cfg.id,idx,scene_metadata.feature_count,scene_metadata.point_parts,scene_metadata.line_parts,scene_metadata.polygon_parts,vertices.len(),if gpu{s.backend.as_str()}else{"cpu"},started.elapsed());
+                    observability::layer_stage("composite_layer_geometry",&cfg.id,idx,started.elapsed(),"ok");
                     append_vertices(s, &mut batch, vertices, &mut rgba, gpu, &atlas.coverage, &mut stages, size)
                         .await?;
                 } else {
@@ -759,12 +771,13 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                             .await?;
                     blend_mode.rgba(&mut rgba, &layer, opacity);
                     stages.isolated += started.elapsed();
+                    observability::layer_stage("isolated_layer",&cfg.id,idx,started.elapsed(),"ok");
                 }
                 None
             }
         };
         let Some(bytes) = raster_bytes else {
-            continue;
+            observability::rendered_layer();continue;
         };
         let started = Instant::now();
         let layer = image::load_from_memory(bytes.as_ref())
@@ -774,7 +787,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
             return Err(bad("source tile has wrong dimensions"));
         }
         blend_mode.rgba(&mut rgba, layer.as_raw(), opacity);
-        stages.decode_blend += started.elapsed();
+        stages.decode_blend += started.elapsed();observability::rendered_layer();
     }
     append_roads(s, &mut roads, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
     flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
@@ -958,6 +971,7 @@ async fn render_png(
 async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOptions,gpu:bool,
     overrides:HashMap<usize,PreviewLayer>,wait:bool,meta_guard:Option<super::metatile::MetaGuard>,mut recovery:RecoveryMode)->ApiResult<(Arc<Vec<u8>>,bool,Option<String>)>{
     let layers = indices(s, ids)?;
+    observability::render_unit(tile,if gpu{s.backend.as_str()}else{"cpu"},ids.len(),overrides.len());
     let raster_source_cached=map_tile_render_gpu::raster_cache::configured()&&layers.iter().any(|&i|matches!(s.layers[i].cfg.kind,Kind::Raster|Kind::Hillshade));
     // Both independent source caches retain their own source revisions/TTL.
     // Never let an unversioned composite cache mask a refreshed source.
@@ -978,28 +992,25 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     let cache_started=Instant::now();
     if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await{
         tracing::debug!(target: observability::TARGET,request_id=observability::request_id(),stage="composite_cache",outcome="hit",duration_ms=ms(cache_started.elapsed()),"stage");
-        return Ok((data,true,None));}}
+        observability::cache_event("png","hit",if persistent.is_some(){"disk"}else{"ram"});
+        observability::output_size(data.len());return Ok((data,true,None));}}
     tracing::debug!(target: observability::TARGET,request_id=observability::request_id(),stage="composite_cache",outcome=if recovery.fresh||key.is_none(){"bypass"}else{"miss"},duration_ms=ms(cache_started.elapsed()),"stage");
+    if !overrides.is_empty(){observability::cache_event("png","bypass","draft_override");}
+    else if recovery.fresh{observability::cache_event("png","bypass","fresh");}
+    else if s.source_cache.parent.affects_render(s){observability::cache_event("png","bypass","parent_source_cache");}
+    else if raster_source_cached{observability::cache_event("png","bypass","raster_source_cache");}
+    else{observability::cache_event("png","miss",if persistent.is_some(){"disk"}else{"ram"});}
     // Saved composite ZIP already waits for the bounded shared work slot;
     // interactive requests retain immediate busy rejection and 60s timeout.
     let queue=observability::Stage::start("composite_queue");
     let admission = if wait {
-        s.wms_permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| bad("shared renderer closed"))?
+        s.wms_permits.clone().acquire_owned().await.map_err(|_|bad("shared renderer closed"))
     } else {
-        s.wms_permits.clone().try_acquire_owned().map_err(|_| {
-            ApiError(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "shared renderer busy; retry".into(),
-            )
-        })?
+        s.wms_permits.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"shared renderer busy; retry".into()))
     };
-    queue.finish("ok");
+    let admission=match admission{Ok(p)=>{queue.finish("ok");p},Err(e)=>{queue.finish("busy");observability::record_error("renderer_busy");return Err(e);}};
     // A previous request may have populated the cache while we waited.
-    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await{return Ok((data,true,None));}}
+    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await{observability::cache_event("png","hit",if persistent.is_some(){"disk"}else{"ram"});observability::output_size(data.len());return Ok((data,true,None));}}
     if recovery.fresh {if let Some(k)=key.as_ref(){s.cache.lock().unwrap().remove(k);}
         if let Some((disk,k))=persistent{disk.forget(k).await;}
     }
@@ -1052,6 +1063,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         if let (Some((disk,k)),Some(ticket))=(persistent,ticket){disk.store_with_age(k,ticket,bytes.clone(),oldest_query_hit).await;}
         else if let Some(key)=key{s.cache.lock().unwrap().put(key,bytes.clone());}
         None};
+    observability::output_size(bytes.len());
     Ok((bytes,false,receipt))
 }
 

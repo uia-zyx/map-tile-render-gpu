@@ -69,6 +69,10 @@ with tempfile.TemporaryDirectory() as work:
                 warm=call(path);assert warm[0]==200 and warm[2]==cold[2]
                 fresh=call(f"/composite/{z}/{x}/{y}.png",{"layers":[{"id":"places"}],"renderer":"cpu","recover_sources":True,"fresh":True})
                 assert fresh[0]==200 and fresh[2].startswith(b"\x89PNG")
+                draft=call(f"/composite/{z}/{x}/{y}.png",{"layers":[{"id":"places","style":point}],"renderer":"cpu","recover_sources":True})
+                assert draft[0]==200
+                partial=call(f"/composite/{z}/{x}/{y}.png",{"layers":[{"id":"places"},{"id":"missing"}],"renderer":"cpu","recover_sources":True})
+                assert partial[0]==200
                 # Distinct ordinary layer route exercises blocking geometry,
                 # labels/raster/PNG stages and cache hit.
                 individual=call(f"/tiles/places/{z}/{x}/{y}.png?renderer=cpu")
@@ -87,7 +91,7 @@ with tempfile.TemporaryDirectory() as work:
                 samples=[call(path)[3] for _ in range(count)]
                 health=json.loads(call("/healthz")[2])["observability"]
                 assert health["requests_completed"]>=count+6 and health["server_errors"]>=1 and health["client_errors"]>=1
-                ids={"cold":cold[1],"warm":warm[1],"fresh":fresh[1],"individual":individual[1],"failed":failed[1],"wms":wms[1]}
+                ids={"cold":cold[1],"warm":warm[1],"fresh":fresh[1],"individual":individual[1],"failed":failed[1],"wms":wms[1],"draft":draft[1],"partial":partial[1]}
                 assert len(set(ids.values()))==len(ids)
             finally:proc.terminate();proc.wait(timeout=10)
         raw=log.read_text()
@@ -107,6 +111,18 @@ with tempfile.TemporaryDirectory() as work:
             assert any(r.get("operation")=="wms" and r.get("status")==200 for r in records(ids["wms"]))
             assert "wms_tiles" in stages(ids["wms"]) and "tile_cache" in stages(ids["wms"]),stages(ids["wms"])
             assert any(r.get("message")=="composite_stages" and r.get("backend")=="cpu" for r in records(ids["cold"]))
+            def complete(rid):return next(r for r in records(rid) if r.get("message")=="request_complete")
+            c=complete(ids["cold"]);assert (c["tile_z"],c["tile_x"],c["tile_y"],c["backend"])==(z,x,y,"cpu"),c
+            assert c["postgis_queries"]>=1 and c["postgis_rows"]>0 and c["postgis_bytes"]>0 and c["geometry_ms"]>=0 and c["queue_wait_ms"]>=0,c
+            assert any(r.get("message")=="render_unit" and "bbox_min_x_m" in r for r in records(ids["cold"]))
+            assert any(r.get("message")=="postgis_result" and r.get("query_mode")=="direct_tile" and r["selected_features"]>0 and r["bytes_measured"] for r in records(ids["cold"]))
+            assert any(r.get("message")=="source_query_bounds" and r.get("layer")=="places" for r in records(ids["cold"]))
+            assert complete(ids["warm"])["png_cache"]=="hit"
+            d=complete(ids["draft"]);assert d["png_cache"]=="bypass" and d["png_bypass_reason"]=="draft_override" and d["draft_overrides"]==1,d
+            p=complete(ids["partial"]);assert p["outcome"]=="partial" and p["layers_omitted"]==1 and p["error_class"]=="missing_relation",p
+            assert complete(ids["failed"])["error_class"]=="missing_relation"
+            assert any(r.get("message")=="geometry_work" and r.get("vertices",0)>0 for r in records(ids["individual"]))
+
             assert all(isinstance(r["duration_ms"],(float,int)) and r["duration_ms"]>=0 for r in fields if "duration_ms" in r)
             # Sanitized representative records are usable evidence, rather
             # than dumping all logs. No query/credentials/coordinates.

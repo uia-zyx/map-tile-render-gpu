@@ -56,8 +56,11 @@ with tempfile.TemporaryDirectory() as tmp:
                MAP_CONFIG=str(root / "config.json"), MAP_BIND=f"127.0.0.1:{port}",
                MAP_RENDERER="cpu", MAP_RENDER_MAX_ACTIVE="2", MAP_RENDER_MAX_QUEUED="2",
                MAP_RENDER_QUEUE_WAIT_MS="2500", MAP_RENDER_INTERACTIVE_BURST="2",
+               MAP_LOG_LEVEL="debug", MAP_LOG_FORMAT="json",
                MAP_DISK_TILE_CACHE_MODE="off", MAP_POSTGIS_PARENT_ZOOM="14",
                MAP_POSTGIS_PARENT_DISK_DIR=str(root/"parent-cache"), MAP_POSTGIS_QUERY_CACHE_EPOCH="admission-local-fixture")
+    env.pop("RUST_LOG",None)
+    rejected_ids={}
     base = f"http://127.0.0.1:{port}"
     def call(path, payload=None):
         data = json.dumps(payload).encode() if payload is not None else None
@@ -90,6 +93,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert headers["Retry-After"] == "1"
         assert headers["X-Map-Error-Code"] == code
         assert json.loads(raw)["code"] == code
+        rejected_ids.setdefault(code,[]).append(int(headers["X-Map-Request-Id"]))
     with (root / "server.log").open("wb") as log:
         proc = subprocess.Popen([str(binary)], cwd=root, env=env, stdout=log, stderr=log)
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=5)
@@ -108,6 +112,9 @@ with tempfile.TemporaryDirectory() as tmp:
             sock.close()
             until(lambda: health()["cancelled_queued"] == 1, 2)
             assert health()["queued_interactive"] == 0
+            timeout_tile=pool.submit(call,"/tiles/fast/1/1/1.png")
+            until(lambda: health()["queued_interactive"] == 1)
+            check_rejection(timeout_tile.result(timeout=8),503,"render_queue_timeout")
             bulk_wait = pool.submit(call, "/exports/xyz", payload("fast"))
             until(lambda: health()["queued_bulk"] == 1)
             fast_wait = pool.submit(call, "/tiles/fast/0/0/0.png")
@@ -140,5 +147,15 @@ with tempfile.TemporaryDirectory() as tmp:
             pool.shutdown(wait=True, cancel_futures=True)
             proc.terminate()
             proc.wait(timeout=10)
+            log.flush()
+            if not sys.exc_info()[0]:
+                rows=[json.loads(line)["fields"] for line in (root/"server.log").read_text().splitlines() if line.strip() and line.startswith("{")]
+                for code,ids in rejected_ids.items():
+                    for rid in ids:
+                        record=next(r for r in rows if r.get("request_id")==rid and r.get("message")=="request_complete")
+                        assert record["error_class"]==code,(record,code)
+                        if code=="render_queue_timeout":
+                            assert record["queue_wait_ms"]>=2400,record
+                            if record["operation"]=="tile":assert (record["tile_z"],record["tile_x"],record["tile_y"])==(1,1,1),record
             if sys.exc_info()[0]:
                 print((root / "server.log").read_text(errors="replace")[-8000:])

@@ -208,7 +208,8 @@ fn bad(msg: impl ToString) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, msg.to_string())
 }
 fn fail(e: anyhow::Error) -> ApiError {
-    tracing::warn!(target: observability::TARGET, request_id=observability::request_id(), error_class=observability::source_error(&e), "render failed");
+    observability::record_error(observability::source_error(&e));
+    tracing::warn!(target: observability::TARGET, request_id=observability::request_id(), error_class=observability::source_error(&e), error_detail=observability::error_detail(&e), "render failed");
     ApiError(
         StatusCode::INTERNAL_SERVER_ERROR,
         "render failed; check server logs".into(),
@@ -515,10 +516,14 @@ impl App {
         fresh:bool,
     ) -> std::result::Result<Arc<Vec<u8>>,diagnostics::SourceRenderFailure> {
         let l = &self.layers[id];
+        let primary=observability::layer_is_primary();
+        let cache_level=if primary{"png"}else{"layer_png"};
+        if primary{observability::render_unit(tile,if gpu{self.backend.as_str()}else{"cpu"},1,if style.is_some(){1}else{0});}
         // Eligibility is per request, so do not read/write the tile cache when hidden.
         if !l.cfg.scale_range().includes(scale) {
             return Ok(transparent_tile());
         }
+        if primary{observability::eligible_layers(1);}
         let key = tile_cache::Key::Layer(id, tile, gpu);
         let cache_started=std::time::Instant::now();
         // Each independent raw-source cache must bypass the older unversioned
@@ -532,10 +537,15 @@ impl App {
             if fresh{cache.remove(&key);}
             else if let Some(data)=cache.get_fresh(&key){
                 observability::layer_stage("tile_cache",&l.cfg.id,id,cache_started.elapsed(),"hit");
+                observability::cache_event(cache_level,"hit","ram");if primary{observability::rendered_layer();}
                 return Ok(data);
             }
         }
         observability::layer_stage("tile_cache",&l.cfg.id,id,cache_started.elapsed(),if style.is_none()&&!fresh&&!source_cached{"miss"}else{"bypass"});
+        if style.is_some(){observability::cache_event(cache_level,"bypass","draft_override");}
+        else if fresh{observability::cache_event(cache_level,"bypass","fresh");}
+        else if source_cached{observability::cache_event(cache_level,"bypass",if self.source_cache.parent.affects_render(self){"parent_source_cache"}else{"raster_source_cache"});}
+        else{observability::cache_event(cache_level,"miss","ram");}
         // A mask may read another source; resolve BEFORE taking the target
         // render permit to avoid recursive semaphore admission.
         let s = style.clone().unwrap_or_else(|| l.cfg.style.clone());
@@ -555,18 +565,11 @@ impl App {
         };
         let queue=observability::Stage::start("tile_queue");
         let permit = if wait {
-            self.permits
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| busy())?
+            self.permits.clone().acquire_owned().await.map_err(|_|busy())
         } else {
-            self.permits
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| busy())?
+            self.permits.clone().try_acquire_owned().map_err(|_|busy())
         };
-        queue.finish("ok");
+        let permit=match permit{Ok(p)=>{queue.finish("ok");p},Err(e)=>{queue.finish("busy");observability::record_error("renderer_busy");return Err(e.into());}};
         let result = if tile.z < l.cfg.min_zoom || tile.z > l.cfg.max_zoom {
             transparent_tile()
         } else {
@@ -596,7 +599,9 @@ impl App {
                     Arc::new(result.map_err(|e|diagnostics::SourceRenderFailure::from_source(e,id))?)
                 },
                 _ => {
+                    let prepared=prepared_scene.is_some();
                     let local = prepared_scene.or_else(|| l.scene.clone());
+                    observability::cache_event("scene",if local.is_some(){"hit"}else{"miss"},if prepared{"prepared_scene"}else if local.is_some(){"local_scene"}else{"dynamic_decode"});
                     let overlay=l.overlay.clone();
                     let dynamic = if local.is_none() {
                         if let Some(settings)=&l.cfg.vector_mbtiles {
@@ -604,13 +609,14 @@ impl App {
                             Some(vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?)
                         }else{
                         let bbox = tile.lonlat_bounds(s.query_padding_for_zoom(tile.z));
-                        let j = source_cache::fetch_group_diagnostic_with_tile(
+                        observability::source_query_bounds(&l.cfg.id,id,tile,bbox);
+                        let j = observability::source_scope(&l.cfg.id,id,source_cache::fetch_group_diagnostic_with_tile(
                             self,
                             id,
                             bbox,
                             s.feature_zoom.as_ref().map(|r| (r, tile.z)),
                             None,fresh,None,Some(tile),None,Some(&s),
-                        )
+                        ))
                         .await?;
                         Some(j)
                         }
@@ -643,16 +649,20 @@ impl App {
                         None
                     };
                     let render_id=observability::request_id();
+                    let telemetry=observability::context();
                     let layer_id=l.cfg.id.clone();
                     let backend=if gpu{self.backend.clone()}else{"cpu".to_owned()};
                     let blocking_started=std::time::Instant::now();
                     let result=tokio::task::spawn_blocking(move || -> Result<Arc<Vec<u8>>> {
                         let _permit = permit;
-                        let geometry_started=std::time::Instant::now();
+                        observability::blocking_stage(telemetry.as_deref(),render_id,"blocking_wait",&layer_id,id,&backend,blocking_started.elapsed());
+                        let scene_started=std::time::Instant::now();
                         let scene = match local {
                             Some(s) => s,
                             None => Arc::new(merge_drawing_scene(Scene::new(dynamic.context("missing dynamic vector source")?)?,overlay.as_ref())?),
                         };
+                        observability::blocking_stage(telemetry.as_deref(),render_id,"scene_decode",&layer_id,id,&backend,scene_started.elapsed());
+                        let geometry_started=std::time::Instant::now();
                         let (mut base, mut geometry_style) = (None, s.clone());
                         if let Some(p) = &s.pattern {
                             let asset = asset.as_ref().context("missing pattern asset")?;
@@ -663,7 +673,8 @@ impl App {
                             geometry_style.fill[3] = 0.;
                         }
                         let verts = scene.vertices_masked(tile, &geometry_style, mask_id)?;
-                        observability::blocking_stage(render_id,"geometry",&layer_id,id,&backend,geometry_started.elapsed());
+                        observability::blocking_stage(telemetry.as_deref(),render_id,"geometry",&layer_id,id,&backend,geometry_started.elapsed());
+                        let m=scene.metadata();observability::geometry_work(telemetry.as_deref(),render_id,&layer_id,id,m.feature_count,m.point_parts,m.line_parts,m.polygon_parts,verts.len(),&backend,geometry_started.elapsed());
                         let labels_active =
                             s.label.as_ref().is_some_and(|label| label.active(tile.z));
                         if verts.is_empty()
@@ -685,7 +696,7 @@ impl App {
                         } else {
                             cpu_masked(&verts, &atlas.coverage)
                         };
-                        observability::blocking_stage(render_id,"rasterize",&layer_id,id,&backend,raster_started.elapsed());
+                        observability::blocking_stage(telemetry.as_deref(),render_id,"rasterize",&layer_id,id,&backend,raster_started.elapsed());
                         let labels_started=std::time::Instant::now();
                         if let Some(ref mut fill) = base {
                             pattern::overlay(fill, &rgba);
@@ -708,13 +719,13 @@ impl App {
                             marker_layout.as_ref(),
                             &mut rgba,
                         )?;
-                        observability::blocking_stage(render_id,"labels_symbols",&layer_id,id,&backend,labels_started.elapsed());
+                        observability::blocking_stage(telemetry.as_deref(),render_id,"labels_symbols",&layer_id,id,&backend,labels_started.elapsed());
                         if verts.is_empty() && painted == 0 && marked == 0 && base.is_none() {
                             return Ok(transparent_tile());
                         }
                         let encode_started=std::time::Instant::now();
                         let bytes=png(&rgba)?;
-                        observability::blocking_stage(render_id,"png_encode",&layer_id,id,&backend,encode_started.elapsed());
+                        observability::blocking_stage(telemetry.as_deref(),render_id,"png_encode",&layer_id,id,&backend,encode_started.elapsed());
                         Ok(Arc::new(bytes))
                     })
                     .await
@@ -725,6 +736,7 @@ impl App {
             }
         };
         let data = result;
+        if primary{observability::rendered_layer();}
         if style.is_none() && !source_cached {
             self.cache.lock().unwrap().put(key, data.clone());
         }
@@ -816,6 +828,7 @@ struct TileQuery {
     renderer: Option<String>,
 }
 fn image_response(data: Vec<u8>) -> Response {
+    observability::output_size(data.len());
     (
         [
             (header::CONTENT_TYPE, "image/png"),
@@ -853,6 +866,7 @@ async fn tile(
         .transpose()?;
     let gpu = s.use_gpu(q.renderer.as_deref())?;
     let data = s.tile(idx, t, style, gpu).await?;
+    observability::output_size(data.len());
     Ok(image_response((*data).clone()))
 }
 // Public images may include an already-normalized bundled library, but
