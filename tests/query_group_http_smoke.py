@@ -24,10 +24,10 @@ def wms(b,path=P):
     return call(b,path+'/wms?'+q)[1]
 
 @contextlib.contextmanager
-def server(root,mode):
+def server(root,mode,manual=False,public=False):
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     b=f'http://127.0.0.1:{port}'; env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
-    env.update(MAP_TILE_TEST_POSTGIS_DSN=DSN,MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_AI_ENABLE='0',MAP_POSTGIS_QUERY_CACHE_MODE=mode,MAP_POSTGIS_QUERY_CACHE_TTL_SECS='30',MAP_DISK_TILE_CACHE_MODE='off',MAP_POSTGIS_PARENT_ZOOM='off')
+    env.update(MAP_TILE_TEST_POSTGIS_DSN=DSN,MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_AI_ENABLE='0',MAP_POSTGIS_QUERY_CACHE_MODE=mode,MAP_POSTGIS_QUERY_CACHE_TTL_SECS='30',MAP_DISK_TILE_CACHE_MODE='off',MAP_POSTGIS_PARENT_ZOOM='off',MAP_MANUAL_SQL='1' if manual else '0',MAP_PUBLIC_VIEWER='1' if public else '0')
     with (root/'server.log').open('a+') as log:
         proc=subprocess.Popen([str(BIN)],cwd=root,env=env,stdout=log,stderr=log)
         try:
@@ -62,6 +62,9 @@ with tempfile.TemporaryDirectory() as d:
         return int(subprocess.check_output(['docker','exec',sys.argv[3],'psql','-XAt','-U','postgres','-d','map_test','-c',sql],text=True).strip())
     with server(root,'off') as b:
         active=install(b,P,draft)
+        req={'source_alias':'source','sql':'SELECT * FROM map_tile_test.query_group WHERE enabled = true'}
+        assert obj(b,P+'/available-sources')['manual_sql'] is False
+        call(b,P+'/manual-query/validate','POST',req,want=403)
         plain=copy.deepcopy(draft);del plain['nodes'][0]['query_source_id'];install(b,'/api/projects/plain',plain)
         start=stats(b);native=count_native();raw=shared(b);end=stats(b)
         if native is not None:assert count_native()-native==1
@@ -86,13 +89,38 @@ with tempfile.TemporaryDirectory() as d:
         # More complex feature-zoom styles stay on ordinary SQL (no silent filtering).
         edit=[{'id':'red','style':{'point':red,'radius':5,'feature_zoom':{'field':'category','default_range':[1,22],'categories':{'red':[0,22]}}}},{'id':'blue','style':{'point':blue,'radius':5,'feature_zoom':{'field':'category','default_range':[0,22],'categories':{}}}}]
         start=stats(b);assert shared(b,style=edit)==shared(b,'/api/projects/plain',edit);assert stats(b)['queries_completed']-start['queries_completed']==2
-    with server(root,'read-write') as b:
+    with server(root,'read-write',manual=True) as b:
         start=stats(b);assert shared(b)==raw;end=stats(b);assert end['queries_completed']-start['queries_completed']==1 and end['entries']==2,end
         # Changed style but same query and bounds must reuse exact leaf partitions.
         edit=[{'id':'red','style':{'point':[0,1,0,1],'radius':5}},{'id':'blue'}]
         start=stats(b);paint=shared(b,style=edit);color(paint,(-95,-25),(0,255,0,255));assert stats(b)['queries_completed']==start['queries_completed'],stats(b)
-        # Different inherited query generates different cache keys, affects all siblings.
-        current=obj(b,P);changed=current['active'];changed['nodes'][0]['filter']=eq('enabled',False)
+        # SQL-WHERE preview uses metadata only, never raw SQL or a spatial SELECT.
+        assert obj(b,P+'/available-sources')['manual_sql'] is True
+        endpoint=P+'/manual-query/validate'
+        current=obj(b,P);start=stats(b);native=count_native()
+        req={'source_alias':'source','sql':"WITH q AS (SELECT * FROM map_tile_test.query_group WHERE enabled = false) SELECT * FROM q WHERE id IN ('c','d') AND NOT (score < 0)"}
+        checked=obj(b,endpoint,'POST',req)
+        assert checked['executed'] is False and checked['template']['executed'] is False and checked['geometry_column']=='geom'
+        assert '$1::boolean' in checked['template']['sql'] and "'c'" not in checked['template']['sql']
+        assert checked['filter']=={'op':'and','children':[eq('enabled',False),{'op':'or','children':[eq('id','c'),eq('id','d')]},{'op':'gte','column':'score','value':0}]},checked
+        assert stats(b)['queries_completed']==start['queries_completed']
+        if native is not None:assert count_native()==native
+        for sql in [
+            'SELECT * FROM map_tile_test.query_group; DROP TABLE map_tile_test.query_group',
+            'SELECT * FROM pg_catalog.pg_shadow',
+            'SELECT * FROM map_tile_test.query_group UNION SELECT * FROM map_tile_test.parent_dense',
+            'WITH q AS (DELETE FROM map_tile_test.query_group RETURNING *) SELECT * FROM q',
+            'SELECT * FROM map_tile_test.query_group FOR UPDATE',
+            'SELECT * FROM map_tile_test.query_group WHERE pg_sleep(1) IS NULL',
+            'SELECT * FROM map_tile_test.query_group WHERE id = (SELECT id FROM map_tile_test.parent_dense LIMIT 1)',
+            'SELECT * FROM map_tile_test.query_group WHERE unknown = 1',
+            "SELECT * FROM map_tile_test.query_group WHERE score = 'not integer'",
+        ]:call(b,endpoint,'POST',{'source_alias':'source','sql':sql},want=400)
+        call(b,endpoint,'POST',{**req,'source_alias':'unknown'},want=400)
+        assert obj(b,P)['revision']==current['revision']
+        # Apply the validated typed AST, then the native renderer must use only
+        # the source’s original geometry and grouped exact SQL selection.
+        changed=current['active'];changed['nodes'][0]['filter']=checked['filter']
         obj(b,P,'PUT',changed,current['revision']);start=stats(b);after=shared(b)
         assert stats(b)['queries_completed']-start['queries_completed']==1
         color(after,(-95,-25),(0,0,0,0));color(after,(125,25),(0,0,0,0))
@@ -107,4 +135,7 @@ with tempfile.TemporaryDirectory() as d:
         ui={'title':'Query group browser','sources':[source],'nodes':[],'view':{'lon':0,'lat':0,'zoom':0}}
         install(b,'/api/projects/query-browser',ui)
         if len(sys.argv)>2:subprocess.run(['node',str(ROOT/'tests/query_group_browser_smoke.mjs'),b,sys.argv[2]],cwd=ROOT,check=True,timeout=120)
+    with server(root,'read-write',manual=True,public=True) as b:
+        call(b,P+'/manual-query/validate','POST',{'source_alias':'source','sql':'SELECT * FROM map_tile_test.query_group'},want=403)
+    print('MANUAL SQL-WHERE PASS: explicit private opt-in, disabled/public rejected, validated CTE typed predicate, hostile SQL blocked, no caller SQL execution or project mutation, native grouped rendering')
     print('QUERY GROUP PASS: native shared SQL, exact independent PNG/WMS, typed NULL/group predicates, source confinement, dense fallback, cache partitions and group filter invalidation')

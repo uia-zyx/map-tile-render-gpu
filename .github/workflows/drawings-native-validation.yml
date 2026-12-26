@@ -11,6 +11,7 @@ on:
       - validation/hybrid-shapes-integration-20261226
       - validation/postgis-parent-native-geos-final-20261226
       - validation/query-groups-20261226
+      - validation/manual-sql-where-20261226
 jobs:
   drawing-native:
     runs-on: ubuntu-latest

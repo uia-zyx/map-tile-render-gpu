@@ -832,6 +832,14 @@ async fn discover(
     task.abort();
     metadata.map_err(|_| unavailable())?
 }
+/// SQL-WHERE text is parsed into typed predicates, never sent to PostGIS.
+pub async fn project_manual_query(catalog:&Catalog,binding:&LeafBinding,sql:&str)->std::result::Result<Value,(StatusCode,String)>{
+    let filter=crate::manual_query::parse(sql,&binding.table).map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?;
+    let table=discover(catalog,binding.source_id(),&binding.table.id).await.map_err(|e|(e.0,e.1))?;
+    let effective=preview_bound_filter(binding,filter.clone(),100).map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?;
+    let template=preview_query(&table,effective.as_ref(),100).map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?;
+    Ok(json!({"filter":filter,"template":template,"executed":false,"geometry_column":table.geometry_column}))
+}
 /// Reuse the same bounded, read-only discovery for a project source editor.
 pub async fn project_metadata(
     catalog: &Catalog,
