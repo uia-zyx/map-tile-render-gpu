@@ -2,6 +2,8 @@
 //! multi-user authorization. Configured data aliases are shared read-only;
 //! render snapshots and cache namespaces are independent per project.
 use super::*;
+#[path = "template_refresh.rs"]
+mod template_refresh;
 use axum::extract::Form;
 use map_tile_render_gpu::{
     catalog::FilterExpr,
@@ -570,7 +572,7 @@ impl Projects {
     async fn activate(
         &self,key:&str,draft:ProjectDraft,create:bool,preset:Option<builtin::Preset>,
     )->ApiResult<Value>{
-        self.activate_checked(key,draft,create,preset,None,None).await
+        self.activate_checked(key,draft,create,preset,None,None,false).await
     }
     async fn activate_checked(
         &self,
@@ -580,6 +582,7 @@ impl Projects {
         preset: Option<builtin::Preset>,
         expected: Option<String>,
         rollback: Option<String>,
+        install_template_assets: bool,
     ) -> ApiResult<Value> {
         slug(key)?;
         if !self.store.enabled() {
@@ -600,7 +603,15 @@ impl Projects {
                     return Err(revision_conflict());
                 }
             }
-            // Validate and build before any persistent mutation. Errors are
+            // A confirmed template refresh may reference only immutable bundled
+            // symbols. The revision is checked under the activation lock first;
+            // only then install assets, without modifying active.json.
+            if install_template_assets {
+                draft.validate().map_err(bad)?;
+                let root=store.prepare_pattern_root(&k).map_err(fail)?;
+                builtin::install(&PatternStore::at(&root).map_err(fail)?).map_err(fail)?;
+            }
+            // Validate and build before active project mutation. Errors are
             // sanitized; filesystem/DB secrets must not reach HTTP clients.
             let mut app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(|_e|{
                 tracing::warn!("project activation invalid");
@@ -794,7 +805,7 @@ async fn activate(
     let expected=headers.get(header::IF_MATCH).map(|h|{
         h.to_str().ok().and_then(expected_header).map(str::to_owned).ok_or_else(||bad("invalid project revision"))
     }).transpose()?;
-    Ok(Json(s.activate_checked(&k,draft,false,None,expected,None).await?))
+    Ok(Json(s.activate_checked(&k,draft,false,None,expected,None,false).await?))
 }
 async fn active(State(s): State<Service>, AxPath(k): AxPath<String>) -> ApiResult<Json<Value>> {
     slug(&k)?;
@@ -849,7 +860,7 @@ async fn revision_rollback(State(s):State<Service>,AxPath((k,id)):AxPath<(String
     let store=s.store.clone();let key=k.clone();let target=id.clone();
     let draft=tokio::task::spawn_blocking(move||store.revision_draft(&key,&target).map_err(fail)?.ok_or_else(revision_missing))
         .await.map_err(|e|fail(e.into()))??;
-    let applied=s.activate_checked(&k,draft,false,None,Some(req.expected_revision),Some(id)).await?;
+    let applied=s.activate_checked(&k,draft,false,None,Some(req.expected_revision),Some(id),false).await?;
     Ok(Json(json!({"id":k,"applied":true,"revision":applied["revision"]})))
 }
 
@@ -1278,6 +1289,8 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
                 .put(activate)
                 .layer(DefaultBodyLimit::max(256 * 1024)),
         )
+        .route("/api/projects/{slug}/template-preview",post(template_refresh::preview).layer(DefaultBodyLimit::max(2048)))
+        .route("/api/projects/{slug}/template-apply",post(template_refresh::apply).layer(DefaultBodyLimit::max(256*1024)))
         .route("/api/projects/{slug}/drawings",post(create_drawing).layer(DefaultBodyLimit::max(4096)))
         .route("/api/projects/{slug}/drawings/overlay",post(enable_local_drawing).layer(DefaultBodyLimit::max(4096)))
         .route("/api/projects/{slug}/drawings/{id}/features",post(append_drawing).layer(DefaultBodyLimit::max(128*1024)))
@@ -1748,6 +1761,45 @@ mod tests {
             .0,
             StatusCode::NOT_FOUND
         );
+        // Native route: preview is read-only, apply only a selected stock fill,
+        // retains all other properties and rejects stale revisions.
+        let prior=value(&call(&routes,"GET","/api/projects/plain",None).await.1);
+        let rev=prior["revision"].as_str().unwrap();
+        let ppath="/api/projects/plain/template-preview";
+        let (st,body)=call(&routes,"POST",ppath,Some(json!({"preset":"russian-topo","expected_revision":rev}))).await;
+        assert_eq!(st,StatusCode::OK,"{}",String::from_utf8_lossy(&body));
+        let preview=value(&body);
+        assert_eq!(preview["revision"],rev);
+        assert_eq!(value(&call(&routes,"GET","/api/projects/plain",None).await.1),prior);
+        let item=preview["layers"].as_array().unwrap().iter().find(|x|x["id"]=="rural-settlement").unwrap();
+        let change=item["changes"].as_array().unwrap().iter().find(|x|x["property"]=="style.fill").unwrap();
+        let replacement=change["after"].clone();
+        let apply_path="/api/projects/plain/template-apply";
+        let body=json!({"preset":"russian-topo","expected_revision":rev,"selected":[{"layer_id":"rural-settlement","property":"style.fill"}]});
+        let (st,bytes)=call(&routes,"POST",apply_path,Some(body.clone())).await;
+        assert_eq!(st,StatusCode::OK,"{}",String::from_utf8_lossy(&bytes));
+        let applied=value(&bytes);
+        let mut expected=prior["active"].clone();
+        let changed=expected["nodes"].as_array_mut().unwrap().iter_mut().find(|x|x["id"]=="rural-settlement").unwrap();
+        changed["style"]["fill"]=replacement;
+        assert_eq!(applied["active"],expected);
+        assert_ne!(applied["revision"],prior["revision"]);
+        assert_eq!(call(&routes,"POST",apply_path,Some(body)).await.0,StatusCode::CONFLICT);
+        assert_eq!(value(&call(&routes,"GET","/api/projects/plain",None).await.1),applied);
+        // Selecting a bundled marker property installs trusted assets only in
+        // this existing project; the source and all other styles stay intact.
+        let rev=applied["revision"].as_str().unwrap();
+        let marker_before=call(&routes,"GET","/api/projects/plain/tiles/poi/18/131072/131072.png?renderer=cpu",None).await;
+        assert_eq!(marker_before.0,StatusCode::OK);
+        let marker_body=json!({"preset":"russian-topo","expected_revision":rev,"selected":[{"layer_id":"poi","property":"style.civil_symbols"}]});
+        let (st,bytes)=call(&routes,"POST",apply_path,Some(marker_body)).await;
+        assert_eq!(st,StatusCode::OK,"{}",String::from_utf8_lossy(&bytes));
+        let marker_active=value(&bytes);
+        let mut marker_expected=applied["active"].clone();
+        marker_expected["nodes"].as_array_mut().unwrap().iter_mut().find(|x|x["id"]=="poi").unwrap()["style"]["civil_symbols"]=json!(true);
+        assert_eq!(marker_active["active"],marker_expected);
+        assert_eq!(value(&call(&routes,"GET","/api/projects/plain/builtin-symbols",None).await.1)["symbols"].as_array().unwrap().len(),84);
+        assert_ne!(call(&routes,"GET","/api/projects/plain/tiles/poi/18/131072/131072.png?renderer=cpu",None).await.1,marker_before.1);
         let ru = "/api/projects/ru/tiles/poi/18/131072/131072.png?renderer=cpu";
         let osm = "/api/projects/osm/tiles/poi/18/131072/131072.png?renderer=cpu";
         let (st, first) = call(&routes, "GET", ru, None).await;
