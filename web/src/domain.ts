@@ -1,3 +1,4 @@
+import {normalizePolygonFills,validPolygonFillStyle} from "./polygonFillDomain";
 import {normalizeSymbolPasses,validSymbolPassStyle,hasSymbolPasses} from "./symbolPassDomain";
 import {normalizeStyleExpressions,validExpressionStyle,normalizeFeatureFilter,fieldPath,fieldFormat} from "./styleExpressionDomain";
 import {translate,getLanguage} from "./i18n";
@@ -186,7 +187,8 @@ export function normalizeStyle(raw:unknown):Style|null{
  if(o.feature_filter===null)value.feature_filter=null;else if(o.feature_filter!==undefined){const filter=normalizeFeatureFilter(o.feature_filter);if(!filter)return null;value.feature_filter=filter;}
  if(o.expressions===null)value.expressions=null;else if(o.expressions!==undefined){const expression=normalizeStyleExpressions(o.expressions);if(!expression)return null;value.expressions=expression;}
  if(o.symbol_passes===null)value.symbol_passes=null;else if(o.symbol_passes!==undefined){const passes=normalizeSymbolPasses(o.symbol_passes);if(!passes)return null;value.symbol_passes=passes;}
- if(!validExpressionStyle(value)||!validSymbolPassStyle(value))return null;
+ if(o.polygon_fills===null)value.polygon_fills=null;else if(o.polygon_fills!==undefined){const fills=normalizePolygonFills(o.polygon_fills);if(!fills)return null;value.polygon_fills=fills;}
+ if(!validExpressionStyle(value)||!validSymbolPassStyle(value)||!validPolygonFillStyle(value))return null;
  return value;
 }
 export function normalizeLayers(raw:unknown,previous:Layer[]):Layer[]{
@@ -216,7 +218,7 @@ export function topoStyle(l:Layer):Style{
  * advanced symbology valid when the basic line width changes. */
 export function mergeBasicStyle(old:Style,next:Style):Style {
  if(hasSymbolPasses(old))return structuredClone(old);
- return {...old,...next,feature_filter:old.feature_filter,expressions:old.expressions,symbol_passes:old.symbol_passes,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,spatial_mask:old.spatial_mask,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
+ return {...old,...next,feature_filter:old.feature_filter,expressions:old.expressions,symbol_passes:old.symbol_passes,polygon_fills:old.polygon_fills,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,spatial_mask:old.spatial_mask,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
 }
 export function readTemplates(scope=''):Template[]{try{const raw=JSON.parse(localStorage.getItem(STYLE_KEY+(scope?':'+scope:''))||'[]');if(!Array.isArray(raw))return [];return raw.slice(0,100).flatMap(t=>{const style=normalizeStyle(t?.style);return style&&typeof t.name==='string'&&t.name.trim()?[{name:t.name.slice(0,80),style}]:[]});}catch{return [];}}
 export function saveTemplates(t:Template[],scope=""){try{localStorage.setItem(STYLE_KEY+(scope?":"+scope:""),JSON.stringify(t.slice(0,100)));return true;}catch{return false;}}

@@ -447,7 +447,7 @@ fn build(
     draft.validate_library_assets(&patterns)?;
     for layer in &layers {
         let style = &layer.cfg.style;
-        if style.pattern.is_some() || style.point_asset.is_some() || style.civil_symbols {
+        if style.pattern.is_some() || style.point_asset.is_some() || style.civil_symbols || style.polygon_fills.is_some() {
             anyhow::ensure!(
                 !matches!(layer.cfg.kind, Kind::Raster | Kind::Hillshade),
                 "image symbols require vector layers"

@@ -1,4 +1,7 @@
 pub use crate::aggregation::BuildingAggregation;
+#[path = "polygon_fill.rs"]
+mod polygon_fill;
+pub use polygon_fill::PolygonFill;
 use crate::aggregation::Grid as BuildingGrid;
 use crate::civil_symbols::{self, Glyph};
 pub use crate::declutter::PointDeclutter;
@@ -250,6 +253,8 @@ impl FeatureFill {
 #[serde(default, deny_unknown_fields)]
 pub struct Style {
     pub fill: [f32; 4],
+    #[serde(default,skip_serializing_if = "Option::is_none")]
+    pub polygon_fills: Option<Vec<PolygonFill>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expressions: Option<StyleExpressions>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -307,6 +312,7 @@ impl Default for Style {
     fn default() -> Self {
         Self {
             fill: [0.18, 0.55, 0.39, 0.85],
+            polygon_fills: None,
             expressions: None,
             feature_filter: None,
             symbol_passes: None,
@@ -422,6 +428,15 @@ impl Style {
             bail!("style widths/radii must be 0..64 px")
         }
         if let Some(filter)=&self.feature_filter {filter.validate()?;}
+        if let Some(fills)=&self.polygon_fills {
+            anyhow::ensure!((1..=polygon_fill::MAX_POLYGON_FILLS).contains(&fills.len()),"polygon fills require 1..4 ordered components");
+            for fill in fills {fill.validate()?;}
+            anyhow::ensure!(self.expressions.is_none() && self.symbol_passes.is_none()
+                && self.feature_fill.is_none() && self.spatial_mask.is_none()
+                && self.pattern.is_none() && self.hatch.is_none() && self.building_aggregation.is_none()
+                && !self.generalization.as_ref().is_some_and(|g|g.aggregate_buildings),
+                "polygon fill stack cannot be combined with expressions, symbol passes, categorical/image/base hatch fills, masks or aggregation");
+        }
         if let Some(passes)=&self.symbol_passes {
             anyhow::ensure!((1..=8).contains(&passes.len()),"symbol passes require 1..8 ordered rules");
             for pass in passes {pass.validate()?;}
@@ -537,6 +552,7 @@ impl Style {
         !gated
             && self.expressions.is_none()
             && self.symbol_passes.is_none()
+            && self.polygon_fills.is_none()
             && self.spatial_mask.is_none()
             && self.feature_fill.is_none()
             && self.point_outline.is_none()
@@ -674,7 +690,7 @@ impl Style {
     /// this zoom. An unknown source geometry type stays conservative; actual
     /// feature visibility is checked while inspecting the indexed geometry.
     pub fn inspection_possible(&self,z:u8,metadata:Option<SceneMetadata>,shared:bool)->bool{
-        if self.spatial_mask.is_some()||self.symbol_passes.is_some()||self.aggregate(z).is_some(){return false;}
+        if self.spatial_mask.is_some()||self.symbol_passes.is_some()||self.polygon_fills.is_some()||self.aggregate(z).is_some(){return false;}
         let s=self.styled_at_zoom(z);
         if s.expressions.is_some(){
             return (metadata.is_none_or(|m|m.point_parts>0)&&s.inspection_point_supported(z,shared)&&s.may_draw_points())
@@ -1130,7 +1146,7 @@ impl Scene {
         style.validate()?;
         anyhow::ensure!(z<=22 && xy.iter().all(|v|v.is_finite()) && resolution.iter().all(|v|v.is_finite()&&*v>0.)
             && (0. ..=16.).contains(&tolerance) && (1..=50).contains(&limit),"invalid inspector search");
-        if style.spatial_mask.is_some() || style.symbol_passes.is_some() || style.aggregate(z).is_some(){return Ok(vec![]);}
+        if style.spatial_mask.is_some() || style.symbol_passes.is_some() || style.polygon_fills.is_some() || style.aggregate(z).is_some(){return Ok(vec![]);}
         let source_resolution=metres_per_px(z);
         let styled=style.styled_at_zoom(z);
         let half_stroke=styled.casing.as_ref().map_or(styled.maximum_width(), |c| c.width).max(0.)/2.;
@@ -1825,6 +1841,7 @@ impl Scene {
             && style.building_aggregation.is_none()
             && style.generalize
             && style.pattern.is_none()
+            && style.polygon_fills.is_none()
             && style.fill[3] > 0.
             && style.hatch.is_none()
             && style.casing.is_none()
@@ -1923,6 +1940,7 @@ impl Scene {
             }
         }
         let mut hatch_work = 0usize;
+        let mut polygon_fill_work=0usize;
         // One style copy per tile, not per feature; the legacy path borrows
         // the unchanged effective style and emits the same vertex sequence.
         let mut resolved_style=style.expressions.as_ref().map(|_|{
@@ -1963,6 +1981,7 @@ impl Scene {
                         .rules(tile.z)
                         .filter(|_| {
                             style.pattern.is_none()
+                                && style.polygon_fills.is_none()
                                 && style.hatch.is_none()
                                 && style.casing.is_none()
                                 && style.dash.is_none()
@@ -1984,7 +2003,9 @@ impl Scene {
                         });
                     let (rings, tri) = reduced.as_ref().map_or((rings, tri), |(r, t)| (r, t));
                     let fill = style.item_fill(item);
-                    if fill[3] > 0. {
+                    if let Some(components)=&style.polygon_fills {
+                        polygon_fill::draw_stack(&mut mesh,tri,tile,components,&mut polygon_fill_work,&mut hatch_work)?;
+                    } else if fill[3] > 0. {
                         let start = mesh.len();
                         for q in tri.chunks_exact(3) {
                             clipped_triangle(

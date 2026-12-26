@@ -319,8 +319,8 @@ impl App {
                 }
             }
             c.style.validate()?;
-            if c.style.symbol_passes.is_some() && matches!(c.kind,Kind::Raster|Kind::Hillshade) {
-                bail!("symbol passes require vector layers");
+            if (c.style.symbol_passes.is_some() || c.style.polygon_fills.is_some()) && matches!(c.kind,Kind::Raster|Kind::Hillshade) {
+                bail!("symbol passes and polygon fills require vector layers");
             }
             if let Some(settings) = &c.hillshade {
                 if !matches!(c.kind, Kind::Hillshade) {
@@ -566,7 +566,7 @@ impl App {
                     || l.scene.as_ref().is_some_and(|scene|scene.metadata().point_parts>0)) {
                 return Err(bad("symbol passes require line/polygon geometry without point parts").into());
             }
-            if (s.pattern.is_some() || s.point_asset.is_some() || s.civil_symbols)
+            if (s.pattern.is_some() || s.point_asset.is_some() || s.civil_symbols || s.polygon_fills.is_some())
                 && matches!(l.cfg.kind, Kind::Raster | Kind::Hillshade)
             {
                 return Err(bad("image symbol requires vector layer").into());
@@ -762,7 +762,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
     ))
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
-    let style_features=serde_json::json!({"linked_styles":true,"project_palettes":true,"style_expressions":true,"symbol_passes":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS});
+    let style_features=serde_json::json!({"linked_styles":true,"project_palettes":true,"style_expressions":true,"symbol_passes":true,"polygon_fills":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS});
     let mut health=serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":style_features});
     health["render_admission"] = admission::snapshot();
     Json(health)

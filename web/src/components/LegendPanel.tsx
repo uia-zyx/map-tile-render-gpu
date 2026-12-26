@@ -4,6 +4,7 @@ import {useState,useId} from 'react';
 const patternUrl=(id:string)=>'/patterns/'+encodeURIComponent(id);
 import type {Layer,Rgba} from '../types';
 import {layerAtZoom} from '../domain';
+import {PolygonFillSwatch} from './PolygonFillOptions';
 import {hasSymbolPasses} from '../symbolPassDomain';
 import {expressionPropertyLabels,expressionOpLabels,expressionUsesOnlyZoom,evaluateExpression,hasExpressions,type ExpressionValue,type ExpressionInput,type ExpressionCondition,type ExpressionProperty,type StyleExpression} from '../styleExpressionDomain';
 const rgba=(v:Rgba)=>'rgba('+v.slice(0,3).map(n=>Math.round(n*255)).join(',')+','+v[3]+')';
@@ -16,6 +17,7 @@ function Sample({layer,prefix}:{layer:Layer;prefix:string}){
  const {t}=useTranslation();
  const patternId=useId(),s=layer.override??layer.style,type=layer.geometry_type?.toLowerCase()??'';
  if(!s)return <span className="legend-no-sample">{layer.kind==='hillshade'?t("Рельеф"):t("Растр")}</span>;
+ if(s.polygon_fills&&(!type||type.includes('polygon')))return <PolygonFillSwatch fills={s.polygon_fills}/>;
  if(s.point_asset)return <AssetSample key={s.point_asset.asset_id} prefix={prefix} id={s.point_asset.asset_id} alt={t("Знак")} opacity={s.point_asset.opacity} angle={s.point_asset.angle}/>;
  if(s.civil_symbols)return <span className="legend-no-sample">{t("По классу")}</span>;
  if(s.pattern)return <AssetSample key={s.pattern.asset_id} prefix={prefix} id={s.pattern.asset_id} alt={t("Узор")} opacity={s.pattern.opacity} angle={s.pattern.angle}/>;
