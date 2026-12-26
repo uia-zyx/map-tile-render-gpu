@@ -7,8 +7,9 @@ binary=pathlib.Path(sys.argv[1]).resolve();container=sys.argv[2];O=20037508.3427
 lon,lat=37.6031,54.2031
 
 def xy(z):return int((lon+180)/360*(1<<z)),int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*(1<<z))
-def stats():
+def stats(exact_only=False):
  sql="SELECT COALESCE(sum(calls),0) FROM pg_stat_statements WHERE query LIKE '%WITH search AS MATERIALIZED%' AND query NOT LIKE '%pg_stat_statements%'"
+ if exact_only:sql+=" AND query NOT LIKE '%ST_XMin(Box3D%'"
  return int(subprocess.check_output(['docker','exec',container,'psql','-XAt','-U','postgres','-d','map_test','-c',sql]).strip())
 
 def call(base,path,body=None):
@@ -68,7 +69,15 @@ with tempfile.TemporaryDirectory() as work:
    # Uncertain crossing and parent density must use exact child SQL, never
    # return a clipped/partial collection. A fresh exact render is oracle.
    for name in ('cross','dense'):
-    before=stats();cached=render(base,18,[name]);after=stats();assert alpha(cached),(name,health());assert after-before==2,(name,before,after,health());assert cached==render(base,18,[name],True)
+    before=stats(True);previous=health();cached=render(base,18,[name]);after=stats(True);current=health();assert alpha(cached),(name,current)
+    assert after-before==1,(name,before,after,current)
+    assert current['loads_started']==previous['loads_started']+1 and current['fallbacks']==previous['fallbacks']+1,(name,previous,current)
+    assert current['complete_blocks']==previous['complete_blocks']+(name=='cross'),(name,previous,current)
+    assert cached==render(base,18,[name],True)
+    if name=='dense':
+     before=stats(True);previous=health();assert render(base,18,[name])==cached;current=health()
+     assert stats(True)-before==1 and current['loads_started']==previous['loads_started']+1 and current['fallbacks']==previous['fallbacks']+1 and current['complete_blocks']==previous['complete_blocks'],(previous,current)
+     log.seek(0);assert 'postgis_budget' in log.read() and 'selected_features=8001' in pathlib.Path(root/'server.log').read_text()
    assert health()['fallbacks']>=2,health()
    print('PARENT CACHE PASS: three full native blocks including latent z16–18 layer; zero spatial SELECTs at z15–20 and WMS; byte-exact fresh PNG; ambiguous crossing and dense block fallback',health())
   except Exception:
