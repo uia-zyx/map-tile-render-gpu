@@ -52,7 +52,7 @@ impl FailureMemo{
 }
 fn known_failure(kind:SourceFailureKind,idx:usize)->SourceRenderFailure{SourceRenderFailure::Recoverable{kind,source_idx:idx,strict:fail(SourceFailure(kind).into())}}
 #[derive(Clone, Copy)]
-pub(super) struct SourceIdentity { source:[u8;32], filter:[u8;32] }
+pub(super) struct SourceIdentity { pub(super) source:[u8;32], pub(super) filter:[u8;32] }
 fn digest(bytes: impl AsRef<[u8]>) -> [u8;32] { let value=Sha256::digest(bytes.as_ref()); let mut out=[0;32]; out.copy_from_slice(&value); out }
 /// Length-delimited serialization and SHA-256 preserve the full exact DSN
 /// (role, DB, options), configured and project source alias, table/geometry
@@ -110,6 +110,7 @@ impl Policy{
     }
 }
 pub(super) struct SourceCache {
+    pub(super) parent:super::parent_vector_cache::ParentCache,
     policy:Policy,
     budget:Arc<tile_cache::CacheBudget>,
     entries: Mutex<tile_cache::ByteCache<QueryKey>>,
@@ -124,12 +125,12 @@ pub(super) struct SourceCache {
 }
 impl SourceCache {
     pub(super) fn new(ttl: Duration, budget: Arc<tile_cache::CacheBudget>) -> Arc<Self> {
-        Self::with_policy(Policy::defaults(ttl),budget)
+        Self::with_policy(Policy::defaults(ttl),budget.clone(),super::parent_vector_cache::ParentCache::disabled(budget))
     }
-    fn with_policy(policy:Policy,budget:Arc<tile_cache::CacheBudget>)->Arc<Self>{
+    fn with_policy(policy:Policy,budget:Arc<tile_cache::CacheBudget>,parent:super::parent_vector_cache::ParentCache)->Arc<Self>{
         Arc::new(Self{
             entries:Mutex::new(tile_cache::ByteCache::with_ttl(SOURCE_CAP,policy.scope_bytes,budget.clone(),policy.ttl)),
-            policy,budget,inflight:Mutex::new(HashMap::new()),generation:AtomicU64::new(0),
+            policy,budget,parent,inflight:Mutex::new(HashMap::new()),generation:AtomicU64::new(0),
             hits:AtomicU64::new(0),queries:AtomicU64::new(0),completed:AtomicU64::new(0),
             failures:AtomicU64::new(0),invalidations:AtomicU64::new(0),removed:AtomicU64::new(0)
         })
@@ -137,13 +138,14 @@ impl SourceCache {
     pub(super) fn configured()->anyhow::Result<(Arc<Self>,Arc<tile_cache::CacheBudget>)>{
         let (policy,global)=Policy::configured()?;
         let budget=tile_cache::CacheBudget::new(global);
-        Ok((Self::with_policy(policy,budget.clone()),budget))
+        let parent=super::parent_vector_cache::ParentCache::configured(budget.clone(),super::request_guard::public_viewer_enabled())?;
+        Ok((Self::with_policy(policy,budget.clone(),parent),budget))
     }
     #[cfg(test)]
     pub(super) fn write_only_for_test(ttl:Duration,budget:Arc<tile_cache::CacheBudget>)->Arc<Self>{
-        let mut policy=Policy::defaults(ttl);policy.mode=Mode::Write;Self::with_policy(policy,budget)
+        let mut policy=Policy::defaults(ttl);policy.mode=Mode::Write;Self::with_policy(policy,budget.clone(),super::parent_vector_cache::ParentCache::disabled(budget))
     }
-    pub(super) fn fork(&self)->Arc<Self>{Self::with_policy(self.policy.clone(),self.budget.clone())}
+    pub(super) fn fork(&self)->Arc<Self>{Self::with_policy(self.policy.clone(),self.budget.clone(),self.parent.fork(self.budget.clone()))}
     pub(super) fn ttl(&self) -> Duration {self.policy.ttl}
     fn readable(&self)->bool{self.policy.mode==Mode::ReadWrite&&!self.policy.ttl.is_zero()}
     fn writable(&self)->bool{self.policy.mode!=Mode::Off&&!self.policy.ttl.is_zero()}
@@ -183,6 +185,7 @@ impl SourceCache {
     pub(super) fn stats(&self) -> serde_json::Value {
         let entries=self.entries.lock().unwrap();
         serde_json::json!({
+            "parent":self.parent.stats(),
             "enabled": self.writable(), "mode": self.policy.mode.name(), "ttl_seconds": self.policy.ttl.as_secs(),
             "disk_miss_reuse":self.disk_miss_reuse(),
             "hits": self.hits.load(Ordering::Relaxed),
@@ -214,12 +217,18 @@ pub(super) async fn fetch(
 ) -> ApiResult<geojson::GeoJson> {
     fetch_diagnostic(app,idx,bbox,zoom,mask_filter,false,None).await.map_err(SourceRenderFailure::strict)
 }
+pub(super) async fn fetch_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,tile:map_tile_render_gpu::tile::Tile)->ApiResult<geojson::GeoJson>{
+    fetch_diagnostic_with_tile(app,idx,bbox,zoom,mask_filter,false,None,Some(tile)).await.map_err(SourceRenderFailure::strict)
+}
 /// Same source selection/cache namespace as strict rendering. Only this
 /// internal path retains the typed failure; a fresh retry bypasses both reads.
 pub(super) async fn fetch_diagnostic(
     app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,
     mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,
 )->Result<geojson::GeoJson,SourceRenderFailure>{
+    fetch_diagnostic_with_tile(app,idx,bbox,zoom,mask_filter,fresh,memo,None).await
+}
+pub(super) async fn fetch_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>)->Result<geojson::GeoJson,SourceRenderFailure>{
     let l = &app.layers[idx];
     let source_started = std::time::Instant::now();
     let dsn = l
@@ -236,8 +245,15 @@ pub(super) async fn fetch_diagnostic(
         // Currently applied after decoding; retain as conservative cache identity.
         mask_filter: mask_filter.cloned(),
     };
+    if fresh&&cache.parent.enabled(){if cache.parent.invalidate(app,identity).await.is_err(){tracing::warn!("parent source refresh unavailable; exact online query retained");}}
     let connection=if memo.is_some(){app.layers.iter().position(|layer|layer.dsn.as_deref()==Some(dsn)).unwrap_or(idx)}else{idx};
     if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh||!cache.readable(){cache.forget(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
+    // Disk-first parent blocks are independent of exact result cache mode.
+    // Neither a parent hit nor an uncertain membership enters exact cache.
+    if !fresh {if let Some(tile)=tile{if let Some((j,at))=cache.parent.fetch(app,idx,tile,bbox,key.selection.as_ref()).await{
+        if let Some(memo)=memo{memo.record_oldest_hit(at);}
+        super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"parent_cache_hit");return Ok(j);
+    }}}
     if !fresh && cache.readable() {
         if let Some((bytes,at)) = cache.lookup_timed(&key) {
             if let Some(memo)=memo{memo.record_oldest_hit(at);}
@@ -291,7 +307,7 @@ pub(super) async fn fetch_diagnostic(
         )
         .await
     };
-    let data = response.map_err(|e| {
+    let mut data = response.map_err(|e| {
         cache.failures.fetch_add(1, Ordering::Relaxed);
         if fresh||!cache.readable(){cache.forget(&key);}
         let kind=e.downcast_ref::<SourceFailure>().map(|failure|failure.0);
@@ -301,6 +317,8 @@ pub(super) async fn fetch_diagnostic(
         let strict=fail(e);
         match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}
     })?;
+    // Same deterministic order as parent selection; default mode unchanged.
+    if cache.parent.enabled(){super::parent_vector_cache::canonicalize(&mut data.geojson);data.bytes=serde_json::to_vec(&data.geojson).map_err(|e|SourceRenderFailure::Fatal(fail(e.into())))?;}
     cache.completed.fetch_add(1, Ordering::Relaxed);
     super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),if fresh{"fresh"}else{"cache_miss"});
     cache.store(key,ticket,Arc::new(data.bytes));
@@ -342,7 +360,7 @@ mod tests {
     #[test]
     fn source_quota_and_targeted_clear_fence_inflight_stores(){
         let mut policy=Policy::defaults(Duration::from_secs(10));policy.scope_bytes=64;policy.source_bytes=24;
-        let cache=SourceCache::with_policy(policy,tile_cache::CacheBudget::new(64));
+        let budget=tile_cache::CacheBudget::new(64);let cache=SourceCache::with_policy(policy,budget.clone(),super::super::parent_vector_cache::ParentCache::disabled(budget));
         let key=QueryKey{source:[1;32],filter:[0;32],epoch:[0;32],attribute_contract:ALL_NON_GEOMETRY_V1,
             bounds:[1,2,3,4],selection:None,simplification:None,mask_filter:None};
         let same=QueryKey{bounds:[2,2,3,4],..key.clone()};

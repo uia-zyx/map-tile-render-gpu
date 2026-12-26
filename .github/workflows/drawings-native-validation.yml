@@ -5,6 +5,7 @@ on:
       - validation/editable-drawings-20261226
       - validation/editable-drawings-integration-20261226
       - validation/post-drawing-four-stages-20261226
+      - validation/postgis-parent-final-20261226
 jobs:
   drawing-native:
     runs-on: ubuntu-latest

@@ -71,12 +71,12 @@ pub(super) async fn tile(
     let dynamic = if local.is_none() {
         let bbox = t.lonlat_bounds(sources::MVT_BUFFER_PX);
         Some(
-            source_cache::fetch(
+            source_cache::fetch_with_tile(
                 &app,
                 idx,
                 bbox,
                 layer.cfg.style.feature_zoom.as_ref().map(|r| (r, z)),
-                None,
+                None,t,
             )
             .await?,
         )

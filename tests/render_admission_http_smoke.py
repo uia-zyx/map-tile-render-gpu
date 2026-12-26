@@ -56,7 +56,8 @@ with tempfile.TemporaryDirectory() as tmp:
                MAP_CONFIG=str(root / "config.json"), MAP_BIND=f"127.0.0.1:{port}",
                MAP_RENDERER="cpu", MAP_RENDER_MAX_ACTIVE="2", MAP_RENDER_MAX_QUEUED="2",
                MAP_RENDER_QUEUE_WAIT_MS="2500", MAP_RENDER_INTERACTIVE_BURST="2",
-               MAP_DISK_TILE_CACHE_MODE="off")
+               MAP_DISK_TILE_CACHE_MODE="off", MAP_POSTGIS_PARENT_ZOOM="14",
+               MAP_POSTGIS_PARENT_DISK_DIR=str(root/"parent-cache"), MAP_POSTGIS_QUERY_CACHE_EPOCH="admission-local-fixture")
     base = f"http://127.0.0.1:{port}"
     def call(path, payload=None):
         data = json.dumps(payload).encode() if payload is not None else None

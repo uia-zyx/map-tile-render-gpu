@@ -3,6 +3,10 @@ on:
   push:
     paths:
       - 'src/catalog.rs'
+      - 'src/live_projects.rs'
+      - 'src/source_cache.rs'
+      - 'src/parent_vector_cache.rs'
+      - 'src/parent_vector_disk.rs'
       - 'src/project.rs'
       - 'src/project_upload.rs'
       - 'src/gpkg_inspect.py'
@@ -18,6 +22,10 @@ on:
   pull_request:
     paths:
       - 'src/catalog.rs'
+      - 'src/live_projects.rs'
+      - 'src/source_cache.rs'
+      - 'src/parent_vector_cache.rs'
+      - 'src/parent_vector_disk.rs'
       - 'src/project.rs'
       - 'src/project_upload.rs'
       - 'src/gpkg_inspect.py'

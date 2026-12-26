@@ -492,7 +492,11 @@ fn spatial_query_filtered_with_simplification(
     // All identifiers and predicates originate from the trusted catalog;
     // the tolerance itself is a bound numeric SQL value. Only the returned
     // geometry is simplified; original indexed geometry remains in WHERE.
+    spatial_query_with_native_bounds(schema,table,geom,predicate,simplify_parameter,false)
+}
+fn spatial_query_with_native_bounds(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool)->String{
     let filter = predicate.map(|p| format!(" AND {p}")).unwrap_or_default();
+    let native=if native_bounds {format!(r#", '_native_bounds', jsonb_build_array(ST_XMin(Box3D(t."{geom}")),ST_YMin(Box3D(t."{geom}")),ST_XMax(Box3D(t."{geom}")),ST_YMax(Box3D(t."{geom}")))"#)}else{String::new()};
     let geometry = match simplify_parameter {
         Some(i) => format!(r#"ST_SimplifyPreserveTopology(t."{geom}",${i}::float8)"#),
         None => format!(r#"t."{geom}""#),
@@ -510,7 +514,7 @@ matched AS MATERIALIZED (
   SELECT jsonb_build_object(
     'type','Feature',
     'geometry',ST_AsGeoJSON(ST_Transform({geometry},4326),9,0)::jsonb,
-    'properties',to_jsonb(t)-$6::text
+    'properties',to_jsonb(t)-$6::text{native}
   ) AS feature
   FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
   WHERE t."{geom}" && ST_Envelope(s.bounds)
@@ -572,6 +576,7 @@ fn zoom_property_sql(field:&str, columns:&[String], geom:&str, first_parameter:u
 pub struct PostgisTileData {
     pub geojson: GeoJson,
     pub bytes: Vec<u8>,
+    pub native_srid: i32,
 }
 
 pub fn parse_postgis_tile(bytes: &[u8]) -> Result<GeoJson> {
@@ -604,7 +609,7 @@ pub async fn postgis_geojson_zoom_data(
     dsn:&str, table:&str, geometry_column:&str, bbox:[f64;4],
     zoom:Option<(&crate::geometry::FeatureZoom,u8)>,
 )->Result<PostgisTileData>{
-    postgis_geojson_impl(dsn, table, geometry_column, bbox, None, zoom, None).await
+    postgis_geojson_impl(dsn, table, geometry_column, bbox, None, zoom, None,false).await
 }
 
 /// Fetch a configured catalog table through the inherited, typed filter.
@@ -665,9 +670,14 @@ pub async fn postgis_geojson_filtered_zoom_simplified_data(
         bbox,
         Some((table, filter)),
         zoom,
-        simplify_m,
+        simplify_m,false,
     )
     .await
+}
+/// Bounded raw parent read. The extra native envelope is only internal; no
+/// simplification or feature-zoom predicate is applied. Static catalog filters remain.
+pub async fn postgis_parent_data(dsn:&str,table:&str,geom:&str,bbox:[f64;4],catalog_filter:Option<(&TableRef,Option<&FilterExpr>)>)->Result<PostgisTileData>{
+    postgis_geojson_impl(dsn,table,geom,bbox,catalog_filter,None,None,true).await
 }
 async fn postgis_geojson_impl(
     dsn: &str,
@@ -677,6 +687,7 @@ async fn postgis_geojson_impl(
     catalog_filter: Option<(&TableRef, Option<&FilterExpr>)>,
     zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
     simplify_m: Option<f64>,
+    native_bounds:bool,
 ) -> Result<PostgisTileData> {
     use crate::source_failure::{driver_failure,DriverPhase,SourceFailure,SourceFailureKind};
     validate_bbox(bbox, true)?;
@@ -731,8 +742,9 @@ async fn postgis_geojson_impl(
         ensure!(srid > 0, "configured PostGIS geometry must declare a positive SRID");
         ensure!(simplify_m.is_none() || srid == 3857, "PostGIS overview simplification requires EPSG:3857");
         let [x0,y0,x1,y1] = bbox;
-        let feature_limit = MAX_TILE_FEATURES + 1;
-        let size_limit = (MAX_TILE_BYTES - 1024) as i64;
+        if native_bounds {ensure!(matches!(srid,4326|3857),"parent cache requires native 4326 or 3857");}
+        let feature_limit = if native_bounds {8001}else{MAX_TILE_FEATURES + 1};
+        let size_limit = if native_bounds {6*1024*1024}else{(MAX_TILE_BYTES - 1024) as i64};
         let mut params:Vec<&(dyn ToSql+Sync)>=vec![&x0,&y0,&x1,&y1,&srid,&geom,&feature_limit,&size_limit];
         let mut predicates=Vec::new();
         if let Some(compiled)=&compiled {
@@ -760,7 +772,7 @@ async fn postgis_geojson_impl(
             params.push(tolerance);
             at
         });
-        let query=spatial_query_filtered_with_simplification(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter);
+        let query=spatial_query_with_native_bounds(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,native_bounds);
         metadata_stage.finish("ok");
         let query_stage=crate::observability::Stage::start("postgis_query");
         let row=tx.query_one(&query,&params)
@@ -768,17 +780,17 @@ async fn postgis_geojson_impl(
         query_stage.finish("ok");
         let n: i64 = row.try_get(0).map_err(|_| anyhow!("PostGIS invalid tile count"))?;
         let total: i64 = row.try_get(1).map_err(|_| anyhow!("PostGIS invalid tile size"))?;
-        if n>MAX_TILE_FEATURES || total>size_limit{
+        if n>=feature_limit || total>size_limit{
             tracing::warn!(target: crate::observability::TARGET,request_id=crate::observability::request_id(),
-                selected_features=n,selected_bytes=total,feature_limit=MAX_TILE_FEATURES,byte_limit=size_limit,error_class="feature_budget","postgis_budget");
-            return Err(anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)).context(format!("PostGIS tile exceeds feature/byte budget; zoom in (selected features: {n}, selected bytes: {total}; limits: {MAX_TILE_FEATURES}, {size_limit})")));}
+                selected_features=n,selected_bytes=total,feature_limit=feature_limit-1,byte_limit=size_limit,error_class="feature_budget","postgis_budget");
+            return Err(anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)).context(format!("PostGIS tile exceeds feature/byte budget; zoom in (selected features: {n}, selected bytes: {total}; limits: {}, {size_limit})",feature_limit-1)));}
         let collection: String = row.try_get(2).map_err(|_| anyhow!("PostGIS invalid GeoJSON response"))?;
         if collection.len()>MAX_TILE_BYTES{return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());}
         let decode_stage=crate::observability::Stage::start("postgis_decode");
         let result = parse_postgis_tile(collection.as_bytes())?;
         decode_stage.finish("ok");
         tx.commit().await.map_err(|e| driver_failure(e,DriverPhase::Query,"PostGIS transaction completion failed"))?;
-        Ok::<PostgisTileData, anyhow::Error>(PostgisTileData { geojson: result, bytes: collection.into_bytes() })
+        Ok::<PostgisTileData, anyhow::Error>(PostgisTileData { geojson: result, bytes: collection.into_bytes(), native_srid:srid })
     }).await;
     match outcome {
         Ok(Ok(data))=>{

@@ -595,6 +595,7 @@ impl Projects {
                 }
             }
         }
+        app.source_cache.parent.reconcile(&app);
         cache.put(key.to_owned(), app);
         Ok(value)
     }
@@ -665,6 +666,11 @@ async fn change_drawing(s:Service,k:String,change:DrawingChange)->ApiResult<Json
         bind_disk_tiles(&mut app,&draft,revision.as_deref());
         Ok((app,json!({"id":key,"active":draft,"applied":true,"revision":revision,"drawing_id":id})))
     }).await.map_err(|e|fail(e.into()))??;
+    // Drawing data and project/PNG revisions are freshly built above. Only
+    // immutable PostGIS query/parent data can cross this local drawing edit.
+    let mut app=app;
+    if let Some(previous)=cache.peek(&k){if let Some(owned)=Arc::get_mut(&mut app){owned.source_cache=previous.source_cache.clone();}}
+    app.source_cache.parent.reconcile(&app);
     cache.put(k,app);
     Ok(Json(value))
 }
@@ -843,8 +849,9 @@ async fn scoped_query_cache_clear(State(s):State<Service>,AxPath((k,id)):AxPath<
     let app=s.get(&k).await?;
     let idx=*app.ids.get(&id).ok_or_else(||ApiError(StatusCode::NOT_FOUND,"unknown project layer".into()))?;
     let identity=app.source_identities[idx].ok_or_else(||bad("selected layer has no PostGIS source"))?;
+    let parents=app.source_cache.parent.invalidate(&app,identity).await.map_err(fail)?;
     let removed=app.source_cache.invalidate_source(identity);
-    Ok(no_store(Json(json!({"removed":removed,"complete":true})).into_response()))
+    Ok(no_store(Json(json!({"removed":removed,"parent_blocks_removed":parents,"complete":true})).into_response()))
 }
 async fn scoped_disk_cache_clear(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Response>{
     if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"disk cache management disabled".into()));}

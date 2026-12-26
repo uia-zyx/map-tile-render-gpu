@@ -35,13 +35,14 @@ def features(rows):return dict(type='FeatureCollection',features=rows)
 def feature(kind,coords,props=None):return dict(type='Feature',geometry=dict(type=kind,coordinates=coords),properties=props or {})
 
 class Native:
-    def __init__(self,binary,work,log,projects=None):
+    def __init__(self,binary,work,log,projects=None,extra_env=None):
         with socket.socket() as sock:sock.bind(('127.0.0.1',0));self.port=sock.getsockname()[1]
         self.base=f'http://127.0.0.1:{self.port}';self.log=log
         env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
         env.update(MAP_CONFIG=str(work/'config.json'),MAP_RENDERER='cpu',MAP_CPU_THREADS='4',MAP_CPU_PROFILE='1',
             MAP_BIND=f'127.0.0.1:{self.port}',RUST_LOG='info')
         if projects is not None:env['MAP_PROJECTS_DIR']=str(projects)
+        if extra_env:env.update(extra_env)
         self.stream=log.open('wb')
         self.p=subprocess.Popen([str(binary)],cwd=work,env=env,stdout=self.stream,stderr=subprocess.STDOUT)
         try:
