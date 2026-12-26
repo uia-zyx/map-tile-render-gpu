@@ -191,3 +191,23 @@ The WMS denominator is not local ground scale; print frame/graticule remain
 the independent existing sheet export. A second real PBF-only test proves
 that the same style works without inventing contours. Existing projects and
 the four legacy auto-seeded presets remain unchanged.
+
+### Hydrography and historical names
+
+The optional Soviet-inspired preset reads actual waterway classes: river,
+canal, stream, ditch and drain receive distinct thin blue widths. Recognized
+Flex line names use `tags.name` (not the fallback `ref`); classic osm2pgsql
+uses the actual `name` column. A missing default name tag is deliberately not
+replaced with a guessed label. River labels use the existing global-phase
+line anchoring and tangent, lifted to the actual overview/detail zoom ranges.
+Named water polygons use compact blue italic type. On the detail-place source,
+three disjoint paint classes preserve the configured source filters and zoom
+rules: major/other settlements in bold serif, villages/hamlets regular serif,
+and localities/neighbourhoods in compact italic serif. The same row is not
+rendered by two classes. DEM altitude labels explicitly require a numeric
+`ELEV`; the no-DEM example does not add a height source. All of these choices
+are regular editable layer styles/typed filters, not editor-wide conventions.
+
+The native smoke probes actual source categories and names in a read-only
+PostGIS transaction, compares the same real river geometry and exact bounds
+with/without its actual label, and checks adjacent native WMS/XYZ parity.

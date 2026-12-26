@@ -9,20 +9,24 @@ from collections import Counter
 from pathlib import Path
 from PIL import Image
 
-base,out,dem_arg,wetland_file=sys.argv[1:]
+base,out,dem_arg,wetland_file,actual_fields_file=sys.argv[1:]
 assert dem_arg in ('yes','no')
 dem=dem_arg=='yes'
 out=Path(out);out.mkdir(parents=True,exist_ok=True)
 wetland=json.loads(Path(wetland_file).read_text())
+actual_fields=json.loads(Path(actual_fields_file).read_text())
+assert actual_fields['waterways']['river']['named']>0
+assert actual_fields['settlements']['city']['named']>0
+assert actual_fields['actual_named_river']['name'] and actual_fields['actual_named_river']['length_m']>0
 assert isinstance(wetland['count'],int) and wetland['count']>=0
 assert (wetland['center'] is None)==(wetland['count']==0)
 O=20037508.342789244
 center=(37.62,54.19)
 cx=O*center[0]/180;cy=O*math.asinh(math.tan(math.radians(center[1])))/math.pi
 
-def request(path,body=None):
+def request(path,body=None,method=None):
     raw=None if body is None else json.dumps(body).encode()
-    req=urllib.request.Request(base+path,data=raw,method='GET' if raw is None else 'POST',
+    req=urllib.request.Request(base+path,data=raw,method=method or ('GET' if raw is None else 'POST'),
                                headers={'Content-Type':'application/json'})
     with urllib.request.urlopen(req,timeout=180) as response:return response.read()
 def js(path,body=None):return json.loads(request(path,body))
@@ -49,9 +53,26 @@ response=js(prefix(key),{'title':'Civilian historic topography','preset':'soviet
 assert response['applied'] and response['id']==key
 draft=response['active'];nodes={n['id']:n for n in draft['nodes']}
 assert [s['layer_id'] for s in draft['sources']]==[l['id'] for l in root_layers]
-assert all(nodes[id].get('filter') is None for id in root)
+assert all(nodes[id].get('filter') is None for id in root if id!='places')
 extra={'preset-wetland-water':'water','preset-wetland-overview-water':'overview-water'}
-assert set(nodes)==set(root)|set(extra)
+place_extra={'preset-places-villages':{'village','hamlet'},'preset-places-localities':{'suburb','quarter','neighbourhood','locality','isolated_dwelling'}}
+assert set(nodes)==set(root)|set(extra)|set(place_extra)
+assert {c['value'] for c in nodes['places']['filter']['children']}==set.union(*place_extra.values())
+assert all(c['op']=='ne' and c['column']=='category' for c in nodes['places']['filter']['children'])
+for alias,classes in place_extra.items():
+    n=nodes[alias];assert n['source_id']=='places' and n['filter']['op']=='or'
+    assert {c['value'] for c in n['filter']['children']}==classes
+    assert all(c['op']=='eq' and c['column']=='category' for c in n['filter']['children'])
+    assert n['style']['label']['size']<nodes['places']['style']['label']['size']
+assert nodes['preset-places-localities']['style']['label']['font_slant']=='italic'
+assert nodes['places']['style']['label']['font_weight']=='bold'
+order=list(nodes);assert order.index('preset-places-localities')<order.index('preset-places-villages')<order.index('places')
+for alias in ('overview-streams','streams'):
+    l=nodes[alias]['style']['label'];assert l['field']=='tags.name' and l['placement']=='line' and l['font_slant']=='italic'
+    assert l['min_zoom'] <= (9 if alias.startswith('overview') else 13)
+    width=nodes[alias]['style']['expressions']['width'];assert width['input']['field']=='category'
+    widths={b['key']:b['value'] for b in width['branches']};assert widths['river']>widths['stream']>widths['ditch']
+assert nodes['water']['style']['label']['placement']=='polygon'
 for alias,source in extra.items():
     leaf=nodes[alias]
     assert leaf['source_id']==source and leaf['filter']=={'op':'eq','column':'category','value':'wetland'}
@@ -67,6 +88,7 @@ for alias,source in extra.items():
     assert new[alias]['source_id']==root[source]['source_id'] and new[alias]['table_id']==root[source]['table_id']
 assert all(not new[id]['visible'] for id in ('relief','hillshade','hillshade-light') if id in new)
 if dem:
+    assert nodes['heights']['style']['label']['field']=='ELEV' and nodes['heights']['style']['label']['field_format']=='number'
     assert new['contours']['visible'] and new['index-contours']['visible']
     assert new['index-contours']['style']['width']>new['contours']['style']['width']
 assert js(prefix(key)+'/healthz')['attribution']==health['attribution']
@@ -90,7 +112,7 @@ def visible(layers,z=None):
 
 before=js(prefix(orig)+'/layers')
 evidence={'source_attribution':health['attribution'],'real_dem_available':dem,
-          'wetland_actual_row_count':wetland['count'],'requested_center_lonlat':center,'view_alignment':'nearest native tile corner, bounded to four spatial tiles',
+          'wetland_actual_row_count':wetland['count'],'actual_database_fields':actual_fields,'requested_center_lonlat':center,'view_alignment':'nearest native tile corner, bounded to four spatial tiles',
           'note':'WMS nominal denominator uses 0.28 mm pixel in EPSG:3857; not local ground scale or certified historical sheet.',
           'views':[]}
 def save(name,raw,size,**metadata):
@@ -136,6 +158,28 @@ assert actual.tobytes()==expected.tobytes()
 for layer in ('buildings','major-roads')+ (('contours',) if dem else ()):
     img=png(request(prefix(key)+f'/tiles/{layer}/{z}/{x}/{y}.png?renderer=cpu'),256)
     assert img.getchannel('A').getbbox(),(layer,'actual geometry')
+# Read-only actual source evidence, with a second disposable project that
+# changes only the river label. The same geometry/BBOX/zoom/paint is rendered
+# both times, so pixel differences prove real label paint (not altered water).
+control='ci-soviet-river-no-label'
+c=js(prefix(control),{'title':'CI actual river label control','preset':'soviet-civil'})['active']
+next(n for n in c['nodes'] if n['id']=='streams')['style'].pop('label')
+response=json.loads(request(prefix(control),c,'PUT'));assert response['applied']
+rx,ry=actual_fields['actual_named_river']['center'];z=14;span=2*O/2**z
+ax=-O+round((rx+O)/span)*span;ay=O-round((O-ry)/span)*span
+rb=[ax-span,ay-span,ax+span,ay+span];size=512
+without=save('real-river-no-label',wms(control,rb,size,['streams']),size,actual_name=actual_fields['actual_named_river']['name'],bbox_3857=rb,native_zoom=z)
+with_label=save('real-river-with-label',wms(key,rb,size,['streams']),size,actual_name=actual_fields['actual_named_river']['name'],bbox_3857=rb,native_zoom=z)
+assert without.getchannel('A').getbbox() and with_label.getchannel('A').getbbox()
+assert without.tobytes()!=with_label.tobytes(),'actual named river label must alter native pixels'
+# Shared-overlay WMS and independent XYZ check on the two adjacent child
+# tiles. The renderer's global anchor phase must remain independent of crop.
+for lx,ly in [(round((ax+O)/span)-1,round((O-ay)/span)-1),(round((ax+O)/span),round((O-ay)/span)-1)]:
+    b=[-O+lx*span,O-(ly+1)*span,-O+(lx+1)*span,O-ly*span]
+    p=urllib.parse.urlencode(dict(layers='streams',renderer='cpu',priorities='0',buffer=4))
+    xyz=png(request(prefix(key)+f'/composite/{z}/{lx}/{ly}.png?'+p),256)
+    assert xyz.tobytes()==png(wms(key,b,256,['streams']),256).tobytes()
+print('Actual named river label differs from identical no-label render; adjacent native parity OK')
 # Show only actual wetland hatch, or explicitly prove absence on the fixture.
 if wetland['count']==0:
     raw=wms(key,bbox,256,['preset-wetland-water'])

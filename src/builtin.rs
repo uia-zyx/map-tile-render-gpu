@@ -671,7 +671,21 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
             // hatch leaf. The ordinary water source is untouched and the
             // overlay is constrained by its original filter plus actual tag.
             let mut nodes=Vec::with_capacity(draft.nodes.len()+2);
-            for node in draft.nodes.drain(..) {
+            for mut node in draft.nodes.drain(..) {
+                // The classification fields are known only for the two
+                // supported OSM catalogue contracts; arbitrary sources keep
+                // their existing fields and filters.
+                let binding=if let ProjectNode::Layer{id,..}=&node {
+                    base.ids.get(id).and_then(|i|base.layers[*i].catalog_leaf.as_ref())
+                }else{None};
+                let mut places=Vec::new();
+                if let Some(b)=binding.filter(|b|matches!(b.source_id(),"regional"|"classic-osm")) {
+                    if matches!(b.table.table.as_str(),"planet_osm_line"|"planet_osm_polygon") {
+                        heritage_style::hydrography(&mut node,b.source_id())?;
+                    }else if b.table.table=="planet_osm_point" {
+                        places=heritage_style::place_partition(&mut node,b.source_id())?;
+                    }
+                }
                 let overlay=if let ProjectNode::Layer{id,..}=&node {
                     if matches!(id.as_str(),"water"|"overview-water"){
                         base.ids.get(id).and_then(|i|base.layers[*i].catalog_leaf.as_ref()).and_then(|b|{
@@ -680,6 +694,9 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
                         }).map(|column|heritage_style::wetland_overlay(&node,column)).transpose()?
                     }else{None}
                 }else{None};
+                // Composite priority follows persisted paint order: small
+                // localities first, villages next, major settlements last.
+                nodes.extend(places.into_iter().rev());
                 nodes.push(node);
                 if let Some(overlay)=overlay{nodes.push(overlay);}
             }
@@ -864,6 +881,11 @@ pub(super) fn apply_draft(preset: Preset, draft: &mut ProjectDraft, base: &Share
             match n {
                 ProjectNode::Group { children, .. } => visit(preset, children, base)?,
                 ProjectNode::Layer { id, source_id, style: s, style_ref, .. } => {
+                    if matches!(id.as_str(),"preset-places-villages"|"preset-places-localities") {
+                        anyhow::ensure!(source_id=="places"&&base.ids.contains_key(source_id)&&style_ref.is_none(),"unexpected preset place alias");
+                        s.validate()?;
+                        continue;
+                    }
                     if preset==Preset::SovietCivil && matches!(id.as_str(),"preset-wetland-water"|"preset-wetland-overview-water") {
                         anyhow::ensure!(id.strip_prefix("preset-wetland-")==Some(source_id.as_str())
                             && matches!(source_id.as_str(),"water"|"overview-water")

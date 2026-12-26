@@ -93,7 +93,8 @@ jobs:
             FROM map_region_$first.planet_osm_polygon WHERE kind='water' AND category='wetland'
             ORDER BY ST_Area(way) DESC LIMIT 1))
             FROM map_region_$first.planet_osm_polygon WHERE kind='water' AND category='wetland'" > "$RUNNER_TEMP/region-result/wetland-actual.json"
-          /usr/bin/python3 soviet_style_smoke.py http://localhost:18082 "$RUNNER_TEMP/region-result/soviet-style" yes "$RUNNER_TEMP/region-result/wetland-actual.json"
+          docker compose exec -T db psql -XqAt -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$first" -f - < historical_labels_probe.sql > "$RUNNER_TEMP/region-result/historical-fields.json"
+          /usr/bin/python3 soviet_style_smoke.py http://localhost:18082 "$RUNNER_TEMP/region-result/soviet-style" yes "$RUNNER_TEMP/region-result/wetland-actual.json" "$RUNNER_TEMP/region-result/historical-fields.json"
           /usr/bin/python3 regional_mvt_smoke.py http://localhost:18082
           mv "$dir/first.saved.osm.pbf" "$dir/first.osm.pbf"
           docker compose stop renderer
