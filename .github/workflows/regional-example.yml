@@ -256,6 +256,15 @@ jobs:
           img.save(Path(sys.argv[1])/"flat-node-building.png")
           PY
           echo 'Large import opt-in: actual disk preflight, temporary flat nodes, exact PBF bytes and rendered building verified.'
+          # Full real Tula oblast (not the small city extract or synthetic data):
+          # compare actual SQL execution plans and retained output at coarse zoom.
+          /usr/bin/python3 ../tools/start_renderer.py --example --stop --project-name "$COMPOSE_PROJECT_NAME"
+          export OSM_PBF="$dir/tula.osm.pbf" DEM_MODE=off IMPORT_MODE=replace OSM_NODE_STORE=postgres
+          docker compose -f compose.import.yml run --rm -T importer
+          oblast=$(generation)
+          docker compose up -d --no-deps --force-recreate renderer
+          for i in {1..120}; do curl -fsS localhost:18082/healthz >/dev/null && break; sleep 2; done
+          /usr/bin/python3 overview_performance_smoke.py "$oblast" http://localhost:18082 "$RUNNER_TEMP/region-result"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

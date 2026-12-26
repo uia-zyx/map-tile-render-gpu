@@ -48,6 +48,9 @@ jobs:
           INSERT INTO map_tile_test.overview_polygons VALUES
             ('P',ST_Transform(ST_GeomFromText('POLYGON((37.60 55.70,37.603 55.70001,37.606 55.70001,37.61 55.70,37.61 55.71,37.60 55.71,37.60 55.70))',4326),3857)),
             ('Q',ST_Transform(ST_GeomFromText('POLYGON((12.40 41.90,12.41 41.90,12.41 41.91,12.40 41.91,12.40 41.90))',4326),3857));
+          INSERT INTO map_tile_test.overview_polygons VALUES
+            ('S', ST_Transform(ST_MakeEnvelope(37.62,55.70,37.6201,55.7001,4326),3857));
+          ALTER TABLE map_tile_test.overview_polygons ADD COLUMN props text DEFAULT 'attribute';
           CREATE INDEX overview_polygons_geom_idx ON map_tile_test.overview_polygons USING gist (geom);
           CREATE TABLE map_tile_test.overview_wgs84 AS SELECT id,ST_Transform(geom,4326)::geometry(Polygon,4326) AS geom FROM map_tile_test.overview_polygons;
           CREATE TABLE map_tile_test.zoom_features (id text PRIMARY KEY, tags jsonb, category text, geom geometry(Point,3857) NOT NULL);
