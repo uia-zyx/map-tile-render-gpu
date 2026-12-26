@@ -1,0 +1,15 @@
+export default {
+ "Поиск по источникам":"Search sources",
+ "Нет подключённых источников":"No connected sources",
+ "Источники не найдены":"No matching sources",
+ "Источник используется слоями":"Source is used by layers",
+ "Страницы источников":"Source pages",
+ "Страницы файлов":"File pages",
+ "Предыдущая страница":"Previous page",
+ "Следующая страница":"Next page",
+ "Нет загруженных файлов":"No uploaded files",
+ "Загрузить файл":"Upload file",
+ "Выбрать файл":"Select file",
+ "Слой сервера":"Server layer",
+ "Только чтение":"Read only",
+};

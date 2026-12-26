@@ -127,6 +127,7 @@ try{
  await screenshot('workspace-data-desktop');
  await clickText('.data-advanced summary','Настройки проекта');
  assert.ok(await evaluate('document.querySelector(".renderer-active")?.textContent.includes("Активный: CPU") && document.querySelector(\'select[aria-label="Рендерер"] option[value="gpu"]\')?.disabled'),'actual CPU status, unavailable GPU not selectable');
+ await evaluate('document.querySelector(".data-project-settings").scrollIntoView({block:"start"});true');
  await screenshot('workspace-renderer-cpu-desktop');
  await clickText('.data-advanced summary','Настройки проекта');
 
