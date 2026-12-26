@@ -38,15 +38,18 @@ docker compose -f compose.import.yml logs -f importer
 
 ### 2. Сервер — запускается независимо, без PBF
 
+Из корня репозитория запустите `start.cmd` (Windows) или `./start.sh` (Linux/WSL), выберите **Региональный пример**, затем нужный рендер. Готовые образы используются повторно; импорт не запускается. Прямой Compose остаётся доступен:
+
 ```sh
-docker compose up -d --build renderer
-# NVIDIA CUDA (профиль с реальным аппаратным CUDA):
-docker compose up -d --build renderer-cuda
-# На последующих запусках ранее собранного CUDA-образа:
-docker compose up -d --no-build renderer-cuda
+# Собрать только нужный образ один раз (взаимоисключающие варианты):
+docker compose build renderer-cpu
+docker compose build renderer-cuda
+# Запустить нужный уже собранный образ (старый renderer предварительно остановить):
+docker compose up -d --no-build renderer-cpu
+# или docker compose up -d --no-build renderer-cuda
 ```
 
-Выберите только один renderer, поскольку все профили используют один порт.
+Выберите только один renderer, поскольку все профили используют один порт. Лучше переключать с помощью меню или launcher: они останавливают только прежний renderer после проверки нового. Разные теги CPU/WGPU/CUDA не заменяют друг друга.
 Обычный запуск сервера больше не имеет зависимости от importer и не
 открывает входной PBF, не запускает загрузку DEM и не пересобирает БД.
 Если активное поколение ещё не подготовлено, сервер завершается с сообщением
