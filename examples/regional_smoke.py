@@ -1,5 +1,5 @@
 """Actual regional renderer through Compose HTTP entry point."""
-import io,json,math,sys,urllib.parse,urllib.request
+import io,json,math,sys,urllib.parse,urllib.request,urllib.error
 from pathlib import Path
 from PIL import Image
 base=sys.argv[1]
@@ -55,7 +55,10 @@ assert {p['id'] for p in listing['presets']}=={'russian-topo','osm-overview','us
 for preset in listing['presets']:
     key='regional-style-'+uuid.uuid4().hex[:8]
     req=urllib.request.Request(base+'/api/projects/'+key,data=json.dumps({'title':preset['title'],'preset':preset['id']}).encode(),headers={'Content-Type':'application/json'},method='POST')
-    with urllib.request.urlopen(req,timeout=120) as r:assert json.load(r)['applied']
+    try:
+        with urllib.request.urlopen(req,timeout=120) as r:assert json.load(r)['applied']
+    except urllib.error.HTTPError as e:
+        raise AssertionError((preset['id'],e.code,e.read()[:512])) from e
     active=json.loads(get('/api/projects/'+key))['active']
     assert {v['layer_id'] for v in active['sources']}==set(layers)
     assert len(json.loads(get('/api/projects/'+key+'/builtin-symbols'))['symbols'])==84

@@ -686,7 +686,13 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
                 }
             }
             if !matches!(base.layers[*base.ids.get(id).context("unknown configured layer")?].cfg.kind,Kind::Raster|Kind::Hillshade) {
-                if heritage{heritage_style::paint(id,style)?;}else if global{global_topo::paint(preset,id,style)?;}else{urban_style::paint(preset,id,style)?;}
+                if heritage{heritage_style::paint(id,style)?;}else if global{
+                    global_topo::paint(preset,id,style)?;
+                    // Project creation first validates the primitive draft
+                    // with no project symbol store. The trusted bundled
+                    // pattern is assigned by apply_draft after install.
+                    style.pattern=None;
+                }else{urban_style::paint(preset,id,style)?;}
             }
         }
         if heritage || global {

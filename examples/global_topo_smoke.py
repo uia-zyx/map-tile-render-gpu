@@ -4,7 +4,7 @@ The fixture is geographically Russian, not Swiss or American. This test checks
 source confinement, actual available terrain/vegetation/roads and matched
 before/after image differences, not national-series certification.
 """
-import hashlib,io,json,math,sys,urllib.parse,urllib.request
+import hashlib,io,json,math,sys,urllib.parse,urllib.request,urllib.error
 from collections import Counter
 from pathlib import Path
 from PIL import Image
@@ -22,7 +22,10 @@ def request(path,body=None):
     raw=None if body is None else json.dumps(body).encode()
     req=urllib.request.Request(base+path,data=raw,method='GET' if raw is None else 'POST',
                                headers={'Content-Type':'application/json'})
-    with urllib.request.urlopen(req,timeout=180) as response:return response.read()
+    try:
+        with urllib.request.urlopen(req,timeout=180) as response:return response.read()
+    except urllib.error.HTTPError as error:
+        raise AssertionError((path,error.code,error.read()[:512])) from error
 def js(path,body=None):return json.loads(request(path,body))
 def prefix(key):return '/api/projects/'+key
 def png(raw,size):
