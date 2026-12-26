@@ -2,7 +2,7 @@ import {useEffect,useRef,useState} from 'react';
 import {Plus,PenLine,Lock,X,RefreshCw,SlidersHorizontal} from 'lucide-react';
 import {useTranslation} from '../i18n';
 import type {DrawingGeometry,DrawingSource} from '../types';
-type Props={enabled:boolean;busy:boolean;selected:boolean;source?:DrawingSource;drawing:boolean;pending:boolean;onCreate:(title:string,type:DrawingGeometry)=>void;onDraw:()=>void;onCancel:()=>void;onRetry:()=>void;name:string;note:string;onName:(v:string)=>void;onNote:(v:string)=>void};
+type Props={canEnable?:boolean;onEnable?:()=>void;enabled:boolean;busy:boolean;selected:boolean;source?:DrawingSource;drawing:boolean;pending:boolean;onCreate:(title:string,type:DrawingGeometry)=>void;onDraw:()=>void;onCancel:()=>void;onRetry:()=>void;name:string;note:string;onName:(v:string)=>void;onNote:(v:string)=>void};
 export function DrawingToolbar(p:Props){
  const {t}=useTranslation(),[open,setOpen]=useState(false),[attributes,setAttributes]=useState(false),[title,setTitle]=useState(''),[type,setType]=useState<DrawingGeometry>('point');
  const createButton=useRef<HTMLButtonElement>(null),attributeButton=useRef<HTMLButtonElement>(null),titleInput=useRef<HTMLInputElement>(null);
@@ -19,7 +19,7 @@ export function DrawingToolbar(p:Props){
     <button type="button" disabled={p.drawing?false:!p.enabled||p.busy||p.pending} onClick={p.drawing?p.onCancel:p.onDraw} aria-pressed={p.drawing} aria-label={drawLabel} title={drawLabel}>{p.drawing?<X size={19} aria-hidden="true"/>:<PenLine size={19} aria-hidden="true"/>}</button>
     <button ref={attributeButton} type="button" disabled={p.busy||p.pending} onClick={()=>{setOpen(false);setAttributes(!attributes);}} aria-expanded={attributes} aria-controls={attributes?'drawing-attributes-panel':undefined} aria-label={t('Атрибуты объекта')} title={t('Атрибуты объекта')}><SlidersHorizontal size={19} aria-hidden="true"/></button>
     {p.pending&&<button type="button" disabled={p.busy||!p.enabled} onClick={p.onRetry} aria-label={t('Повторить сохранение')} title={t('Повторить сохранение')}><RefreshCw size={18} aria-hidden="true"/></button>}
-   </div>:p.selected?<div className="drawing-group drawing-readonly" role="img" aria-label={t('Только чтение')} title={t('Только чтение')}><Lock size={17} aria-hidden="true"/></div>:null}
+   </div>:p.canEnable?<div className="drawing-group"><button type="button" disabled={!p.enabled||p.busy||p.pending} onClick={p.onEnable} aria-label={t("Добавить объекты")} title={t("Добавить объекты")}><PenLine size={19} aria-hidden="true"/></button></div>:p.selected?<div className="drawing-group drawing-readonly" role="img" aria-label={t('Только чтение')} title={t('Только чтение')}><Lock size={17} aria-hidden="true"/></div>:null}
   </div>
   {open&&<form id="drawing-create-panel" className="drawing-flyout" onSubmit={e=>{e.preventDefault();const clean=title.trim();if(clean){p.onCreate(clean,type);setOpen(false);setTitle('');}}}>
    <label>{t('Название слоя')}<input ref={titleInput} aria-label={t('Название рисуемого слоя')} value={title} onChange={e=>setTitle(e.target.value)} maxLength={100} required/></label>

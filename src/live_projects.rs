@@ -146,6 +146,7 @@ fn build(
 ) -> Result<Shared> {
     draft.validate()?;
     let mut src = HashMap::new();
+    let mut overlays:HashMap<&str,(Arc<Scene>,DrawingGeometry)>=HashMap::new();
     let mut budget = ASSET_MAX;
     let mut local_scenes: HashMap<String, Arc<Scene>> = HashMap::new();
     let mut local_rasters: HashMap<String, PathBuf> = HashMap::new();
@@ -167,14 +168,16 @@ fn build(
                 base.catalog.project_binding(source_id, table_id, None)?;
                 (id, Source::Catalog(source_id.clone(), table_id.clone()))
             }
-            ProjectSource::Drawing { id, geometry, revision } => {
+            ProjectSource::Drawing { id, geometry, revision,host_layer_id } => {
                 let package=store.drawing_path(k,false)?;
                 let value=drawings::invoke(&package,&json!({"op":"read","id":id,"geometry":geometry,"revision":revision}))?;
                 let data=serde_json::to_vec(&value)?;
                 anyhow::ensure!(data.len() as u64<=budget,"drawing snapshot exceeds project budget");
                 budget-=data.len() as u64;
                 let parsed=String::from_utf8(data)?.parse::<geojson::GeoJson>()?;
-                (id,Source::Drawing(Arc::new(Scene::new(parsed)?),*geometry))
+                let scene=Arc::new(Scene::new(parsed)?);
+                if let Some(host)=host_layer_id{overlays.insert(host,(scene.clone(),*geometry));}
+                (id,Source::Drawing(scene,*geometry))
             }
             ProjectSource::Asset { id, path } => {
                 let ext = path.to_ascii_lowercase();
@@ -218,6 +221,7 @@ fn build(
     fn visit(
         base: &Shared,
         src: &HashMap<&str, Source>,
+        overlays:&HashMap<&str,(Arc<Scene>,DrawingGeometry)>,
         nodes: &[ProjectNode],
         ancestors: &[FilterExpr],
         scales: crate::scale_visibility::ScaleRange,
@@ -239,6 +243,7 @@ fn build(
                     visit(
                         base,
                         src,
+                        overlays,
                         children,
                         &next,
                         scales.intersect(crate::scale_visibility::ScaleRange::new(
@@ -275,7 +280,7 @@ fn build(
                     let input = src
                         .get(source_id.as_str())
                         .context("unknown project source")?;
-                    let (kind, path, dsn, table, geometry_column, catalog_leaf, scene) = match input
+                    let (kind, path, dsn, table, geometry_column, catalog_leaf, mut scene) = match input
                     {
                         Source::Configured(i) => {
                             let l = &base.layers[*i];
@@ -353,6 +358,13 @@ fn build(
                             )
                         }
                     };
+                    let overlay=overlays.get(id.as_str()).cloned();
+                    if let Some((local,geometry))=&overlay {
+                        anyhow::ensure!(!matches!(kind,Kind::Raster|Kind::Hillshade) && (scene.is_some()||catalog_leaf.is_some()),"local additions require a configured vector or catalog source");
+                        anyhow::ensure!(catalog_leaf.as_ref().is_none_or(|b|b.filter.is_none()) && style.spatial_mask.is_none(),"local additions do not support source filters or spatial masks");
+                        if let Some(base_scene)=&scene{scene=Some(Arc::new(base_scene.joined_drawing(local,super::drawing_geometry_name(*geometry))?));}
+                        anyhow::ensure!(*geometry!=DrawingGeometry::Point||style.symbol_passes.is_none(),"symbol passes do not support points");
+                    }
                     anyhow::ensure!(style.symbol_passes.is_none() ||
                         (!matches!(input,Source::Drawing(_,DrawingGeometry::Point)) && !matches!(kind,Kind::Raster|Kind::Hillshade)&&scene.as_ref().is_none_or(|v|v.metadata().point_parts==0)),
                         "symbol passes require line/polygon geometry without point parts");
@@ -400,6 +412,7 @@ fn build(
                             hillshade: effective_hillshade,
                         },
                         scene,
+                        overlay,
                         dsn,
                         catalog_leaf,
                         cache_source_alias: source_id.clone(),
@@ -412,6 +425,7 @@ fn build(
     visit(
         base,
         &src,
+        &overlays,
         &draft.nodes,
         &[],
         Default::default(),
@@ -601,7 +615,13 @@ struct AppendDrawing {
     expected_revision:String, expected_data_revision:u32, feature:Value,
     #[serde(default)] name:String, #[serde(default)] note:String,
 }
-enum DrawingChange { Create(CreateDrawing), Append(String,AppendDrawing) }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnableLocalDrawing { id:String,layer_id:String,geometry:DrawingGeometry,expected_revision:String }
+enum DrawingChange { Create(CreateDrawing), Append(String,AppendDrawing), Enable(EnableLocalDrawing) }
+fn host_layer<'a>(nodes:&'a [ProjectNode],id:&str)->Option<&'a ProjectNode>{for n in nodes {match n{ProjectNode::Layer{id:key,..} if key==id=>return Some(n),ProjectNode::Group{children,..}=>if let Some(found)=host_layer(children,id){return Some(found)},_=>{}}}None}
+fn known_drawing_geometry(s:&str)->Option<DrawingGeometry>{match s.to_ascii_lowercase().as_str(){"point"|"multipoint"=>Some(DrawingGeometry::Point),"linestring"|"multilinestring"=>Some(DrawingGeometry::Line),"polygon"|"multipolygon"=>Some(DrawingGeometry::Polygon),_=>None}}
+
 fn drawing_error(error:anyhow::Error)->ApiError {
     match error.downcast_ref::<drawings::DrawingError>().map(|e|e.0) {
         Some(2)=>bad("invalid drawing geometry, title, attributes or drawing size limit"),
@@ -620,22 +640,30 @@ async fn change_drawing(s:Service,k:String,change:DrawingChange)->ApiResult<Json
     let key=k.clone();
     let (app,value)=tokio::task::spawn_blocking(move||->ApiResult<(Shared,Value)>{
         let (mut draft,head)=store.read_active_revision(&key).map_err(fail)?.ok_or_else(unknown)?;
-        let expected=match &change{DrawingChange::Create(r)=>&r.expected_revision,DrawingChange::Append(_,r)=>&r.expected_revision};
+        let expected=match &change{DrawingChange::Create(r)=>&r.expected_revision,DrawingChange::Append(_,r)=>&r.expected_revision,DrawingChange::Enable(r)=>&r.expected_revision};
         if !valid_revision(expected){return Err(bad("valid project revision required"));}
         if head.as_deref()!=Some(expected.as_str()){return Err(revision_conflict());}
         let (request,id,create)=match change{
             DrawingChange::Create(r)=>{
                 if !valid_drawing_id(&r.id){return Err(bad("invalid drawing identifier"));}
                 let id=r.id.clone();
-                draft.sources.push(ProjectSource::Drawing{id:id.clone(),geometry:r.geometry,revision:0});
+                draft.sources.push(ProjectSource::Drawing{id:id.clone(),geometry:r.geometry,revision:0,host_layer_id:None});
                 draft.nodes.push(ProjectNode::Layer{id:id.clone(),title:r.title.clone(),source_id:id.clone(),
                     style:Style::default(),style_ref:None,hillshade:None,filter:None,visible:true,opacity:1.,
                     blend_mode:Default::default(),min_zoom:0,max_zoom:map_tile_render_gpu::tile::MAX_ZOOM,
                     min_scale_denominator:None,max_scale_denominator:None});
                 (json!({"op":"create","id":id,"geometry":r.geometry,"title":r.title}),id,true)
             }
+            DrawingChange::Enable(r)=>{
+                if !valid_drawing_id(&r.id){return Err(bad("invalid drawing identifier"));}
+                let Some(ProjectNode::Layer{title,..})=host_layer(&draft.nodes,&r.layer_id) else{return Err(ApiError(StatusCode::NOT_FOUND,"unknown layer".into()));};
+                let title=title.clone(); let id=r.id.clone();
+                draft.sources.push(ProjectSource::Drawing{id:id.clone(),geometry:r.geometry,revision:0,host_layer_id:Some(r.layer_id)});
+                (json!({"op":"create","id":id,"geometry":r.geometry,"title":title}),id,true)
+            }
             DrawingChange::Append(id,r)=>{
                 if !valid_drawing_id(&id){return Err(bad("invalid drawing identifier"));}
+                if draft.sources.iter().any(|source|matches!(source,ProjectSource::Drawing{id:source_id,host_layer_id:Some(host),..} if source_id==&id && host_layer(&draft.nodes,host).is_none())){return Err(ApiError(StatusCode::NOT_FOUND,"local additions layer no longer exists".into()));}
                 let source=draft.sources.iter_mut().find(|source|matches!(source,ProjectSource::Drawing{id:source_id,..} if source_id==&id)).ok_or_else(||ApiError(StatusCode::NOT_FOUND,"unknown managed drawing".into()))?;
                 let ProjectSource::Drawing{geometry,revision,..}=source else{unreachable!()};
                 if *revision!=r.expected_data_revision || *revision>=500{return Err(ApiError(StatusCode::CONFLICT,"drawing revision is stale or full".into()));}
@@ -656,8 +684,23 @@ async fn change_drawing(s:Service,k:String,change:DrawingChange)->ApiResult<Json
         bind_disk_tiles(&mut app,&draft,revision.as_deref());
         Ok((app,json!({"id":key,"active":draft,"applied":true,"revision":revision,"drawing_id":id})))
     }).await.map_err(|e|fail(e.into()))??;
+    let mut app=app;
+    if let Some(previous)=cache.peek(&k){if let Some(owned)=Arc::get_mut(&mut app){owned.source_cache=previous.source_cache.clone();}}
     cache.put(k,app);
     Ok(Json(value))
+}
+async fn enable_local_drawing(State(s):State<Service>,AxPath(k):AxPath<String>,Json(r):Json<EnableLocalDrawing>)->ApiResult<Json<Value>>{
+    slug(&k)?;if !s.store.enabled()||request_guard::public_viewer_enabled(){return Err(unavailable());}
+    let app=s.get(&k).await?;
+    let layer=app.ids.get(&r.layer_id).and_then(|i|app.layers.get(*i)).ok_or_else(||ApiError(StatusCode::NOT_FOUND,"unknown layer".into()))?;
+    if layer.overlay.is_some()||layer.cfg.style.spatial_mask.is_some()||app.layers.iter().any(|l|l.cfg.style.spatial_mask.as_ref().is_some_and(|m|m.sources.iter().any(|m|m.layer_id==r.layer_id))){return Err(bad("layer already has local additions or is involved in a spatial mask"));}
+    let geometry=if let Some(scene)=&layer.scene{known_drawing_geometry(scene.metadata().geometry_type)}else if let Some(binding)=&layer.catalog_leaf{
+        if binding.filter.is_some(){return Err(bad("local additions do not support source filters"));}
+        let meta=catalog::project_metadata(&app.catalog,binding.source_id(),&binding.table.id).await.map_err(|(status,msg)|ApiError(status,msg))?;
+        meta["geometry_type"].as_str().and_then(known_drawing_geometry)
+    }else{None};
+    if geometry!=Some(r.geometry){return Err(bad("local additions require one declared point, line or polygon geometry type"));}
+    change_drawing(s,k,DrawingChange::Enable(r)).await
 }
 async fn create_drawing(State(s):State<Service>,AxPath(k):AxPath<String>,Json(r):Json<CreateDrawing>)->ApiResult<Json<Value>>{
     change_drawing(s,k,DrawingChange::Create(r)).await
@@ -1119,6 +1162,7 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
                 .layer(DefaultBodyLimit::max(256 * 1024)),
         )
         .route("/api/projects/{slug}/drawings",post(create_drawing).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/projects/{slug}/drawings/overlay",post(enable_local_drawing).layer(DefaultBodyLimit::max(4096)))
         .route("/api/projects/{slug}/drawings/{id}/features",post(append_drawing).layer(DefaultBodyLimit::max(128*1024)))
         .route("/api/projects/{slug}/history",get(revision_list))
         .route("/api/projects/{slug}/history/{revision}/diff",get(revision_diff))

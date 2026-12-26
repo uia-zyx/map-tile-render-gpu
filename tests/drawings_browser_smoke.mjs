@@ -73,6 +73,22 @@ try{
  }
  await send('Page.enable');await send('Runtime.enable');
  await viewport(1440,900);
+ if(process.argv[4]==='hybrid'){
+  await navigate('/studio?project=hybrid-browser&lang=ru');
+  const enable='[aria-label="Добавить объекты"]',draw='[aria-label="Рисовать объект"]',cancel='[aria-label="Отменить рисование"]';
+  await until(`!!document.querySelector('${enable}')&&!document.querySelector('${enable}').disabled`,'eligible existing vector edit');
+  await screenshot('hybrid-layer-before');await click(enable);
+  await waitFor(async()=>{const r=await fetch(base+'/api/projects/hybrid-browser');const j=await r.json();return j.active?.sources.some(s=>s.kind==='drawing'&&s.host_layer_id==='local'&&s.revision===0);},'existing layer local additions enabled');
+  // The actual drawing interaction, not a direct API append.
+  await until(`!!document.querySelector('${cancel}') || !!document.querySelector('${draw}')&&!document.querySelector('${draw}').disabled`,'host drawing controls ready');
+  if(!await evaluate(`!!document.querySelector('${cancel}')`))await click(draw);
+  await until(`!!document.querySelector('${cancel}')`,'host drawing active');
+  const xy=await evaluate(`(()=>{const r=document.querySelector('.ol-viewport').getBoundingClientRect();return {x:r.x+r.width*.55,y:r.y+r.height*.50};})()`);
+  await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:xy.x,y:xy.y});await send('Input.dispatchMouseEvent',{type:'mousePressed',x:xy.x,y:xy.y,button:'left',clickCount:1});await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:xy.x,y:xy.y,button:'left',clickCount:1});
+  await waitFor(async()=>{const r=await fetch(base+'/api/projects/hybrid-browser');const j=await r.json();return j.active?.nodes.length===1&&j.active.nodes[0].source_id==='local-source'&&j.active.sources.some(s=>s.host_layer_id==='local'&&s.revision===1);},'real pointer addition persists in same existing layer');
+  await until(`document.querySelector('.selected-title .tag')?.textContent.includes('Локальные дополнения')&&!!document.querySelector('#tileStatus')?.textContent.match(/PNG · [1-9][0-9]* получено/)&&!document.querySelector('.map-tile-error')`,'native final image and neutral addition badge');
+  assert.ok(await evaluate(`document.querySelectorAll('.layer-row').length===1&&[...document.querySelectorAll('.drawing-toolbar button')].every(e=>e.textContent.trim()===''&&e.title&&e.getAttribute('aria-label'))`),'one styled layer icon-only tools');await screenshot('hybrid-local-drawing-browser');console.log('HYBRID DRAWING BROWSER PASS: existing same layer, physical pointer, persisted local additions');
+ }else{
  await navigate('/studio?project=browser&lang=ru');
  const button='[aria-label="Новый рисуемый слой"]',titleInput='[aria-label="Название рисуемого слоя"]',drawButton='[aria-label="Рисовать объект"]',cancelButton='[aria-label="Отменить рисование"]';
  const present=s=>'!!document.querySelector('+JSON.stringify(s)+')';
@@ -102,6 +118,7 @@ try{
  assert.ok(await evaluate(`!document.querySelector('#tileStatus').classList.contains('active') && !!document.querySelector('.selected-title .tag')?.textContent.includes('Редактируемый')`),'loaded maps show no persistent progress chip and neutral editable badge');
  await screenshot('drawing-point-actual');
  console.log('DRAWING BROWSER PASS: on-map create, actual OpenLayers pointer event and persisted native drawing, no tab navigation');
+ }
 } finally {
  if(socket)socket.close();
  child.kill('SIGTERM');
