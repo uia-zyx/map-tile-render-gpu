@@ -687,6 +687,14 @@ pub async fn postgis_geojson_filtered_zoom_simplified_data(
 pub async fn postgis_parent_data(dsn:&str,table:&str,geom:&str,bbox:[f64;4],catalog_filter:Option<(&TableRef,Option<&FilterExpr>)>)->Result<PostgisTileData>{
     postgis_geojson_impl(dsn,table,geom,bbox,catalog_filter,None,None,true,None).await
 }
+/// A complete overview block still selects by original native geometry and
+/// carries original EWKB for membership proofs. Only renderer output is the
+/// exact configured ST_SimplifyPreserveTopology result (same bound tolerance
+/// as the direct child query); callers fence that tolerance in block identity.
+pub async fn postgis_parent_simplified_data(dsn:&str,table:&TableRef,bbox:[f64;4],filter:Option<&FilterExpr>,simplify_m:f64)->Result<PostgisTileData>{
+    let relation=format!("{}.{}",table.schema,table.table);
+    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),None,Some(simplify_m),true,None).await
+}
 /// Read a bounded union of exact, typed child predicates in one native indexed
 /// spatial SELECT. SQL, not JSON comparisons in Rust, computes membership
 /// (including SQL NULL, text collation, UUID and numeric semantics). The

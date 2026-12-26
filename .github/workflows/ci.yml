@@ -137,6 +137,7 @@ jobs:
           /usr/bin/python3 tests/query_group_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser" "$container"
           /usr/bin/python3 tests/postgis_zoom_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_parent_cache_http_smoke.py target/debug/map-tile-render-gpu "$container"
+          /usr/bin/python3 tests/postgis_parent_multiband_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/observability_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/wmts_http_smoke.py target/debug/map-tile-render-gpu --postgis
           /usr/bin/python3 tests/project_ai_http_smoke.py target/debug/map-tile-render-gpu

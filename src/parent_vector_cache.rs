@@ -19,24 +19,61 @@ const COOLDOWN:Duration=Duration::from_secs(10);
 const MAX_COOLDOWNS:usize=256;
 const PREFETCH_BUDGET:Duration=Duration::from_secs(8);
 const PREFETCH_ONE:Duration=Duration::from_secs(2);
+const COARSE_PROBE_BUDGET:Duration=Duration::from_secs(2);
 // Payload v2: native SRID tag, server GEOS version (3 bytes), count.
 // Each row: native envelope, full renderer JSON offset/length, native EWKB
 // offset/length, server-valid 2D linear flag and three reserved bytes.
 const HEADER:usize=8;
 const ROW:usize=52;
 #[derive(Clone,Copy,Debug)]
-pub(super) struct Settings{pub parent:u8,pub max:u8,pub ttl:Duration}
+pub(super) struct Settings{pub parent:u8,pub max:u8,pub ttl:Duration,bands:u32}
+impl Settings {
+    fn parse(value:&str,max:u8,ttl:Duration)->anyhow::Result<Self>{
+        let mut bands=0u32;let mut previous=None;
+        for token in value.split(','){
+            let z=token.parse::<u8>().map_err(|_|anyhow::anyhow!("MAP_POSTGIS_PARENT_ZOOM must be off or ascending comma-separated starts in 1..20"))?;
+            anyhow::ensure!((1..=20).contains(&z)&&previous.is_none_or(|p|z>p),"parent band starts must be distinct and ascending in 1..20");
+            bands|=1u32<<z;previous=Some(z);
+        }
+        let last=previous.ok_or_else(||anyhow::anyhow!("empty parent bands"))?;
+        anyhow::ensure!(max>=last&&max<=22&&(1..=86400).contains(&ttl.as_secs()),"invalid PostGIS parent cache band or TTL (1..86400 seconds)");
+        Ok(Self{parent:bands.trailing_zeros() as u8,max,ttl,bands})
+    }
+    fn multiband(self)->bool{self.bands.count_ones()>1}
+    fn is_start(self,z:u8)->bool{z<=self.max&&self.bands&(1u32<<z)!=0}
+    fn start(self,z:u8)->Option<u8>{
+        if z>self.max||z<self.parent{return None;}
+        (self.parent..=z).rev().find(|z|self.is_start(*z))
+    }
+    fn end(self,z:u8)->Option<u8>{
+        self.start(z)?;
+        Some(((z+1)..=self.max).find(|z|self.is_start(*z)).map_or(self.max,|v|v-1))
+    }
+    /// The historical single band retains the shared 1200px halo. At low
+    /// zoom that halo could cover most of Earth, so multi-band parent probes
+    /// use a fixed smaller region and require exact bbox containment before
+    /// any active source request. Dense split blocks have smaller halos too.
+    fn padding(self,z:u8,split:bool)->u16{
+        if !self.multiband(){return PADDING as u16;}
+        if split{return self.padding(z,false).min(256);}
+        match z{0..=3=>32,4..=7=>128,8..=13=>256,_=>PADDING as u16}
+    }
+    fn band_report(self)->Vec<serde_json::Value>{
+        (self.parent..=self.max).filter(|z|self.is_start(*z)).map(|z|serde_json::json!({"min_zoom":z,"max_zoom":self.end(z),"padding_px":self.padding(z,false)})).collect()
+    }
+}
 pub(super) fn settings()->anyhow::Result<Option<Settings>>{
     let p=match std::env::var("MAP_POSTGIS_PARENT_ZOOM"){Ok(v)=>v,Err(std::env::VarError::NotPresent)=>"off".into(),Err(e)=>return Err(e.into())};
     if p=="off"{return Ok(None);}
-    let parent=p.parse::<u8>().map_err(|_|anyhow::anyhow!("MAP_POSTGIS_PARENT_ZOOM must be off or 1..20"))?;
     let max=std::env::var("MAP_POSTGIS_PARENT_MAX_ZOOM").unwrap_or_else(|_|"20".into()).parse::<u8>()?;
     let ttl=std::env::var("MAP_POSTGIS_PARENT_TTL_SECS").unwrap_or_else(|_|"300".into()).parse::<u64>()?;
-    anyhow::ensure!((1..=20).contains(&parent)&&max>=parent&&max<=22&&(1..=86400).contains(&ttl),"invalid PostGIS parent cache band or TTL (1..86400 seconds)");
-    Ok(Some(Settings{parent,max,ttl:Duration::from_secs(ttl)}))
+    Ok(Some(Settings::parse(&p,max,Duration::from_secs(ttl))?))
 }
 #[derive(Clone,Debug,Eq,PartialEq,Hash)]
-struct Key{prefix:String,name:String,revision:u64,parent:Tile}
+struct Key{prefix:String,name:String,revision:u64,parent:Tile,padding:u16,simplification:Option<u64>}
+impl Key{
+    fn bbox(&self)->[f64;4]{self.parent.lonlat_bounds(f64::from(self.padding))}
+}
 fn contains(a:[f64;4],b:[f64;4])->bool{a[0]<=b[0]&&a[1]<=b[1]&&a[2]>=b[2]&&a[3]>=b[3]}
 fn ancestor(tile:Tile,z:u8)->Option<Tile>{
     if tile.z<z{return None;}
@@ -131,7 +168,7 @@ fn failure_reason(error:&anyhow::Error)->&'static str{match error.downcast_ref::
 pub(super) struct ParentCache{
     config:Option<Settings>,disk:Option<Arc<ParentDisk>>,blocks:Mutex<ByteCache<Key>>,inflight:Mutex<HashMap<Key,Weak<AsyncMutex<()>>>>,
     coverage:Mutex<Option<Coverage>>,coverage_owner:AtomicUsize,cooldown:Mutex<Cooldowns>,cursor:Mutex<LruCache<Tile,usize>>,
-    hits:AtomicU64,ram_hits:AtomicU64,loads:AtomicU64,complete:AtomicU64,fallback:AtomicU64,prefetch:AtomicU64,cooldown_skips:AtomicU64,geometry_proofs:AtomicU64,
+    hits:AtomicU64,ram_hits:AtomicU64,loads:AtomicU64,complete:AtomicU64,fallback:AtomicU64,prefetch:AtomicU64,cooldown_skips:AtomicU64,geometry_proofs:AtomicU64,adaptive_loads:AtomicU64,adaptive_hits:AtomicU64,uncovered_fallbacks:AtomicU64,probe_timeouts:AtomicU64,
 }
 impl ParentCache{
     pub(super) fn configured(budget:Arc<CacheBudget>,public:bool)->anyhow::Result<Self>{
@@ -144,7 +181,7 @@ impl ParentCache{
     }
     pub(super) fn disabled(budget:Arc<CacheBudget>)->Self{Self::new(budget,None,None)}
     fn new(budget:Arc<CacheBudget>,config:Option<Settings>,disk:Option<Arc<ParentDisk>>)->Self{
-        Self{config,disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES,budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0)}
+        Self{config,disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES,budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0),adaptive_loads:AtomicU64::new(0),adaptive_hits:AtomicU64::new(0),uncovered_fallbacks:AtomicU64::new(0),probe_timeouts:AtomicU64::new(0)}
     }
     pub(super) fn fork(&self,budget:Arc<CacheBudget>)->Self{Self::new(budget,self.config,self.disk.clone())}
     pub(super) fn enabled(&self)->bool{self.config.is_some()}
@@ -162,7 +199,7 @@ impl ParentCache{
     pub(super) fn stats(&self)->serde_json::Value{
         let (ram_entries,ram_bytes)={let blocks=self.blocks.lock().unwrap();(blocks.len(),blocks.bytes())};let coverage=self.coverage.lock().unwrap().clone();
         let plan=coverage.as_ref().map(|plan|{let rows=plan.rows.iter().map(|r|{let(status,reason)=self.live_row(r);(status,serde_json::json!({"id":r.id,"status":status,"reason":reason}))}).collect::<Vec<_>>();serde_json::json!({"tile":[u32::from(plan.tile.z),plan.tile.x,plan.tile.y],"checked_seconds_ago":plan.at.elapsed().as_secs(),"complete":!rows.is_empty()&&rows.iter().all(|(status,_)|*status=="ready"),"layers":rows.into_iter().map(|(_,j)|j).collect::<Vec<_>>()})});
-        serde_json::json!({"enabled":self.enabled(),"parent_zoom":self.config.map(|x|x.parent),"max_zoom":self.config.map(|x|x.max),"ttl_seconds":self.config.map(|x|x.ttl.as_secs()),"hits":self.hits.load(Ordering::Relaxed),"ram_hits":self.ram_hits.load(Ordering::Relaxed),"loads_started":self.loads.load(Ordering::Relaxed),"complete_blocks":self.complete.load(Ordering::Relaxed),"fallbacks":self.fallback.load(Ordering::Relaxed),"prefetch_sources":self.prefetch.load(Ordering::Relaxed),"cooldown_skips":self.cooldown_skips.load(Ordering::Relaxed),"cooldown_seconds":COOLDOWN.as_secs(),"native_geometry_proofs":self.geometry_proofs.load(Ordering::Relaxed),"local_geos_version":parent_native_geos::local_version(),"ram_entries":ram_entries,"ram_bytes":ram_bytes,"max_bytes_per_scope":MAX_BYTES,"max_entries_per_scope":MAX_ENTRIES,"disk":self.disk.as_ref().map(|d|d.stats()).unwrap_or_else(||serde_json::json!({"available":false})),"coverage":plan})
+        serde_json::json!({"enabled":self.enabled(),"parent_zoom":self.config.map(|x|x.parent),"max_zoom":self.config.map(|x|x.max),"bands":self.config.map(|x|x.band_report()).unwrap_or_default(),"adaptive_loads":self.adaptive_loads.load(Ordering::Relaxed),"adaptive_hits":self.adaptive_hits.load(Ordering::Relaxed),"uncovered_fallbacks":self.uncovered_fallbacks.load(Ordering::Relaxed),"probe_timeouts":self.probe_timeouts.load(Ordering::Relaxed),"ttl_seconds":self.config.map(|x|x.ttl.as_secs()),"hits":self.hits.load(Ordering::Relaxed),"ram_hits":self.ram_hits.load(Ordering::Relaxed),"loads_started":self.loads.load(Ordering::Relaxed),"complete_blocks":self.complete.load(Ordering::Relaxed),"fallbacks":self.fallback.load(Ordering::Relaxed),"prefetch_sources":self.prefetch.load(Ordering::Relaxed),"cooldown_skips":self.cooldown_skips.load(Ordering::Relaxed),"cooldown_seconds":COOLDOWN.as_secs(),"native_geometry_proofs":self.geometry_proofs.load(Ordering::Relaxed),"local_geos_version":parent_native_geos::local_version(),"ram_entries":ram_entries,"ram_bytes":ram_bytes,"max_bytes_per_scope":MAX_BYTES,"max_entries_per_scope":MAX_ENTRIES,"disk":self.disk.as_ref().map(|d|d.stats()).unwrap_or_else(||serde_json::json!({"available":false})),"coverage":plan})
     }
     fn join(&self,k:&Key)->Arc<AsyncMutex<()>>{let mut map=self.inflight.lock().unwrap();map.retain(|_,v|v.strong_count()>0);if let Some(lock)=map.get(k).and_then(Weak::upgrade){return lock;}let lock=Arc::new(AsyncMutex::new(()));map.insert(k.clone(),Arc::downgrade(&lock));lock}
     fn ram(&self,k:&Key)->Option<Arc<Vec<u8>>>{let b=self.blocks.lock().unwrap().get_fresh(k)?;let ms=parent_vector_disk::source_timestamp(&b)?;if self.current(k,ms,true)!=BlockState::Current{self.blocks.lock().unwrap().remove(k);return None;}self.ram_hits.fetch_add(1,Ordering::Relaxed);Some(b)}
@@ -170,10 +207,34 @@ impl ParentCache{
     /// cannot leave an addressable old RAM block after it has removed disk data.
     fn insert_ram(&self,k:&Key,b:Arc<Vec<u8>>)->Option<Arc<Vec<u8>>>{let ms=parent_vector_disk::source_timestamp(&b)?;if self.current(k,ms,false)!=BlockState::Current{return None;}self.blocks.lock().unwrap().put(k.clone(),b.clone());if self.current(k,ms,false)!=BlockState::Current{self.blocks.lock().unwrap().remove(k);return None;}Some(b)}
     async fn lookup(&self,k:&Key)->Option<Arc<Vec<u8>>>{let disk=self.disk.as_ref()?;if disk.revision(&k.prefix)?!=k.revision{return None;}if let Some(b)=self.ram(k){return Some(b);}let b=disk.lookup(k.prefix.clone(),k.revision,k.name.clone()).await?;self.insert_ram(k,b)}
-    fn key(&self,app:&Shared,idx:usize,tile:Tile)->Option<Key>{let c=self.config?;if tile.z>c.max||app.layers[idx].cfg.postgis_simplify_m.is_some(){return None;}
-        let dsn=app.layers[idx].dsn.as_deref()?;let config:tokio_postgres::Config=dsn.parse().ok()?;config.get_user()?;
-        let identity=app.source_identities[idx]?;let parent=ancestor(tile,c.parent)?;let prefix=parent_vector_disk::source_prefix(app.project_slug.as_deref(),&identity.source);let revision=self.disk.as_ref()?.revision(&prefix)?;
-        let name=parent_vector_disk::block_name(&prefix,&identity.filter,&app.source_cache.source_epoch(),revision,parent);Some(Key{prefix,name,revision,parent})
+    fn make_key(&self,app:&Shared,idx:usize,tile:Tile,z:u8,split:bool)->Option<Key>{
+        let c=self.config?;let band=c.start(tile.z)?;if z<band||z>tile.z{return None;}
+        let l=&app.layers[idx];
+        // An overview projection changes output geometry, not native spatial
+        // membership. Only a configured catalog overview layer wholly below
+        // the detailed band may use it, and its bit-exact tolerance is part
+        // of the block identity. Legacy numeric bands remain raw-only.
+        let simplification=match l.cfg.postgis_simplify_m {
+            Some(m) if c.multiband()&&z<14&&l.cfg.max_zoom<14&&l.catalog_leaf.is_some()=>Some(m.to_bits()),
+            Some(_)=>return None,None=>None,
+        };
+        let dsn=l.dsn.as_deref()?;let config:tokio_postgres::Config=dsn.parse().ok()?;config.get_user()?;
+        let identity=app.source_identities[idx]?;let parent=ancestor(tile,z)?;
+        let padding=c.padding(z,split);
+        let prefix=parent_vector_disk::source_prefix(app.project_slug.as_deref(),&identity.source);let revision=self.disk.as_ref()?.revision(&prefix)?;
+        let name=parent_vector_disk::block_name_variant(&prefix,&identity.filter,&app.source_cache.source_epoch(),revision,parent,padding,simplification);
+        Some(Key{prefix,name,revision,parent,padding,simplification})
+    }
+    fn key(&self,app:&Shared,idx:usize,tile:Tile)->Option<Key>{
+        let c=self.config?;self.make_key(app,idx,tile,c.start(tile.z)?,false)
+    }
+    fn split_key(&self,app:&Shared,idx:usize,tile:Tile)->Option<Key>{
+        let c=self.config?;if !c.multiband(){return None;}
+        let start=c.start(tile.z)?;
+        if tile.z<=start{return None;}
+        // One deterministic subdivision along the requested path. Further
+        // descendants in the same band choose the same z+2 subdivision.
+        self.make_key(app,idx,tile,(start+2).min(tile.z),true)
     }
     fn status(&self,k:&Key,status:&'static str,reason:Option<&'static str>,source_ms:Option<u64>){if let Some(plan)=self.coverage.lock().unwrap().as_mut(){if plan.tile==k.parent{for row in &mut plan.rows{if row.key.as_ref()==Some(k){row.status=status;row.reason=reason;row.source_ms=source_ms;}}}}}
     fn reject(&self,k:&Key,reason:&'static str){if self.disk.as_ref().and_then(|d|d.revision(&k.prefix))!=Some(k.revision){return;}self.cooldown.lock().unwrap().reject(k,reason);self.status(k,"fallback",Some(reason),None);}
@@ -191,25 +252,82 @@ impl ParentCache{
         let disk=self.disk.as_ref()?;if disk.revision(&key.prefix)?!=key.revision{return None;}
         let l=&app.layers[idx];let dsn=l.dsn.as_deref()?;let at=parent_vector_disk::now_ms()?;
         self.loads.fetch_add(1,Ordering::Relaxed);
-        let bbox=key.parent.lonlat_bounds(PADDING);
-        let data=if let Some(binding)=&l.catalog_leaf{let relation=format!("{}.{}",binding.table.schema,binding.table.table);sources::postgis_parent_data(dsn,&relation,&binding.table.geometry_column,bbox,Some((&binding.table,binding.filter.as_ref()))).await}else{sources::postgis_parent_data(dsn,l.cfg.table.as_deref()?,l.cfg.geometry_column.as_deref()?,bbox,None).await};
+        let bbox=key.bbox();
+        let data=if let Some(binding)=&l.catalog_leaf{
+            let relation=format!("{}.{}",binding.table.schema,binding.table.table);
+            if let Some(tolerance)=key.simplification{
+                sources::postgis_parent_simplified_data(dsn,&binding.table,bbox,binding.filter.as_ref(),f64::from_bits(tolerance)).await
+            }else{
+                sources::postgis_parent_data(dsn,&relation,&binding.table.geometry_column,bbox,Some((&binding.table,binding.filter.as_ref()))).await
+            }
+        }else{sources::postgis_parent_data(dsn,l.cfg.table.as_deref()?,l.cfg.geometry_column.as_deref()?,bbox,None).await};
         let data=match data{Ok(d)=>d,Err(error)=>{self.reject(key,failure_reason(&error));return None;}};
         let Some(raw)=build(data,at)else{self.reject(key,"unsupported_or_block_budget");return None;};let block=Arc::new(raw);
         // Persist first. A failed disk write cannot create a RAM-only block.
         if !disk.store(key.prefix.clone(),key.revision,key.name.clone(),block.clone()).await{self.reject(key,"disk_unavailable_or_expired");return None;}
         let b=self.insert_ram(key,block)?;self.cooldown.lock().unwrap().accept(key);self.complete.fetch_add(1,Ordering::Relaxed);Some(b)
     }
+    fn selected(&self,key:&Key,block:Arc<Vec<u8>>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>,split:bool)->Option<(GeoJson,Instant)>{
+        let coverage=key.bbox();
+        let result=block.get(8..).and_then(|b|read(b,bbox,coverage==bbox,selection));
+        let at=self.ready(key,&block,if result.is_none(){Some("child_exact_query")}else{None});
+        let result=result.zip(at).map(|((j,count),at)|{self.geometry_proofs.fetch_add(count as u64,Ordering::Relaxed);(j,at)});
+        if result.is_some(){self.hits.fetch_add(1,Ordering::Relaxed);if split{self.adaptive_hits.fetch_add(1,Ordering::Relaxed);}}
+        else{self.fallback.fetch_add(1,Ordering::Relaxed);}
+        result
+    }
+    async fn probe(&self,app:&Shared,idx:usize,key:&Key,deadline:Option<tokio::time::Instant>)->Option<Arc<Vec<u8>>>{
+        if let Some(deadline)=deadline{
+            match tokio::time::timeout_at(deadline,self.obtain(app,idx,key)).await{
+                Ok(result)=>result,
+                Err(_)=>{self.probe_timeouts.fetch_add(1,Ordering::Relaxed);self.reject(key,"parent_probe_timeout");None}
+            }
+        }else{self.obtain(app,idx,key).await}
+    }
     pub(super) async fn fetch(&self,app:&Shared,idx:usize,tile:Tile,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,Instant)>{
-        let key=self.key(app,idx,tile)?;let coverage=key.parent.lonlat_bounds(PADDING);
-        if !contains(coverage,bbox){self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
-        let result=if let Some(block)=self.obtain(app,idx,&key).await{
-            let result=block.get(8..).and_then(|b|read(b,bbox,coverage==bbox,selection));let at=self.ready(&key,&block,if result.is_none(){Some("child_exact_query")}else{None});result.zip(at).map(|((j,count),at)|{self.geometry_proofs.fetch_add(count as u64,Ordering::Relaxed);(j,at)})
-        }else{None};
-        if result.is_some(){self.hits.fetch_add(1,Ordering::Relaxed);}else{self.fallback.fetch_add(1,Ordering::Relaxed);}result
+        let c=self.config?;
+        let key=self.key(app,idx,tile)?;
+        if !c.multiband(){
+            if !contains(key.bbox(),bbox){self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
+            return match self.obtain(app,idx,&key).await{
+                Some(block)=>self.selected(&key,block,bbox,selection,false),
+                None=>{self.fallback.fetch_add(1,Ordering::Relaxed);None}
+            };
+        }
+        let covered=contains(key.bbox(),bbox);
+        let split=self.split_key(app,idx,tile).filter(|k|contains(k.bbox(),bbox));
+        if !covered&&split.is_none(){
+            self.uncovered_fallbacks.fetch_add(1,Ordering::Relaxed);self.fallback.fetch_add(1,Ordering::Relaxed);return None;
+        }
+        // Prefer a complete previously persisted coarse block, then an already
+        // complete subdivision. Do not retry a dense ancestor before reusing
+        // valid split data, even after its rejection cooldown expires.
+        if covered{if let Some(block)=self.lookup(&key).await{return self.selected(&key,block,bbox,selection,false);}}
+        if let Some(split)=&split{if let Some(block)=self.lookup(split).await{return self.selected(split,block,bbox,selection,true);}}
+        let deadline=(key.parent.z<14).then(||tokio::time::Instant::now()+COARSE_PROBE_BUDGET);
+        if covered{
+            if let Some(block)=self.probe(app,idx,&key,deadline).await{return self.selected(&key,block,bbox,selection,false);}
+        }
+        // At most one additional bounded probe, only for density/unsupported
+        // raw block or previously rejected coarse preparation. Never spend a
+        // second live DB timeout on unavailable connections or exact-query
+        // errors. A local topology ambiguity still uses exact child SQL.
+        let reason=self.cooldown.lock().unwrap().get(&key);
+        let may_split=!covered||matches!(reason,Some("feature_budget"|"unsupported_or_block_budget"|"prefetch_timeout"|"parent_probe_timeout"));
+        if may_split{
+            if let Some(split)=split{
+                let end=deadline.unwrap_or_else(||tokio::time::Instant::now()+COARSE_PROBE_BUDGET);
+                if tokio::time::Instant::now()<end{
+                    self.adaptive_loads.fetch_add(1,Ordering::Relaxed);
+                    if let Some(block)=self.probe(app,idx,&split,Some(end)).await{return self.selected(&split,block,bbox,selection,true);}
+                }
+            }
+        }
+        self.fallback.fetch_add(1,Ordering::Relaxed);None
     }
     fn planned_rows(&self,app:&Shared,tile:Tile,c:Settings,previous:Option<&Coverage>)->Vec<(usize,CoverageRow)>{
-        let mut rows=Vec::new();for(idx,l)in app.layers.iter().enumerate(){
-            if !l.cfg.visible||l.cfg.opacity<=0.||l.dsn.is_none()||!(tile.z..=c.max).any(|z|z>=l.cfg.min_zoom&&z<=l.cfg.max_zoom&&l.cfg.scale_range().includes(super::scale_visibility::xyz(z))){continue;}
+        let mut rows=Vec::new();let Some(end)=c.end(tile.z)else{return rows;};for(idx,l)in app.layers.iter().enumerate(){
+            if !l.cfg.visible||l.cfg.opacity<=0.||l.dsn.is_none()||!(tile.z..=end).any(|z|z>=l.cfg.min_zoom&&z<=l.cfg.max_zoom&&l.cfg.scale_range().includes(super::scale_visibility::xyz(z))){continue;}
             let key=self.key(app,idx,tile);
             let old=previous.and_then(|p|p.rows.iter().find(|r|r.id==l.cfg.id&&r.key==key));
             let row=if let Some(old)=old{let(status,reason)=self.live_row(old);CoverageRow{id:l.cfg.id.clone(),key:key.clone(),status,reason,source_ms:if status=="ready"{old.source_ms}else{None}}}else{CoverageRow{id:l.cfg.id.clone(),status:if key.is_some(){"pending"}else{"unsupported"},key:key.clone(),reason:if key.is_some(){None}else{Some("unsupported_or_disk_unavailable")},source_ms:None}};
@@ -229,7 +347,7 @@ impl ParentCache{
     // A round-robin cursor advances before awaiting each bounded request, so
     // dense/unavailable/slow layers cannot starve the rest of the plan.
     pub(super) async fn prefetch(&self,app:&Shared,tile:Tile,scheduled:&[(usize,i32)]){
-        let Some(c)=self.config else{return};if tile.z!=c.parent||tile.is_metatile(){return;}
+        let Some(c)=self.config else{return};if !c.is_start(tile.z)||tile.is_metatile(){return;}
         let owner=Arc::as_ptr(app) as usize;let previous={let plan=self.coverage.lock().unwrap();let current=self.coverage_owner.load(Ordering::Relaxed);if current!=0&&current!=owner{return;}if current==0{self.coverage_owner.store(owner,Ordering::Relaxed);}plan.clone().filter(|p|p.tile==tile)};
         let deadline=tokio::time::Instant::now()+PREFETCH_BUDGET;
         let active_keys:HashSet<Key>=scheduled.iter().filter_map(|(idx,_)|self.key(app,*idx,tile)).collect();
@@ -259,7 +377,21 @@ impl ParentCache{
 #[cfg(test)]mod coverage_tests{
     use super::*;
     fn block()->Arc<Vec<u8>>{let mut b=parent_vector_disk::now_ms().unwrap().to_le_bytes().to_vec();b.extend([1,0,0,0,0]);Arc::new(b)}
-    fn key(prefix:String,filter:u8,revision:u64,tile:Tile)->Key{let name=parent_vector_disk::block_name(&prefix,&[filter;32],&[3;32],revision,tile);Key{prefix,name,revision,parent:tile}}
+    fn key(prefix:String,filter:u8,revision:u64,tile:Tile)->Key{let name=parent_vector_disk::block_name(&prefix,&[filter;32],&[3;32],revision,tile);Key{prefix,name,revision,parent:tile,padding:PADDING as u16,simplification:None}}
+    #[test]fn multiband_identity_and_coverage(){
+        let c=Settings::parse("1,4,8,12,14",20,Duration::from_secs(300)).unwrap();
+        assert_eq!((c.start(1),c.end(1),c.start(7),c.end(7),c.start(13),c.end(13),c.start(20)),(Some(1),Some(3),Some(4),Some(7),Some(12),Some(13),Some(14)));
+        assert_eq!(c.start(0),None);assert_eq!(c.start(21),None);
+        for invalid in ["","1,","1,1","8,4","0","21"," 4","1, 4","4,22"]{assert!(Settings::parse(invalid,20,Duration::from_secs(300)).is_err(),"{invalid}");}
+        assert_eq!((c.padding(1,false),c.padding(2,true),c.padding(4,true),c.padding(14,false),c.padding(16,true)),(32,32,128,1200,256));
+        let p=parent_vector_disk::source_prefix(None,&[1;32]);let tile=Tile::new(12,2100,1400).unwrap();
+        let k=|padding,simplification|parent_vector_disk::block_name_variant(&p,&[2;32],&[3;32],0,tile,padding,simplification);
+        assert_eq!(k(1200,None),parent_vector_disk::block_name(&p,&[2;32],&[3;32],0,tile));
+        assert_ne!(k(256,None),k(256,Some(60f64.to_bits())));
+        assert_ne!(k(256,Some(60f64.to_bits())),k(256,Some(61f64.to_bits())));
+        assert_ne!(k(32,None),k(128,None));
+        let legacy=Settings::parse("14",20,Duration::from_secs(300)).unwrap();assert_eq!(legacy.padding(14,false),1200);assert!(!legacy.multiband());
+    }
     #[tokio::test]async fn native_geometry_predicate_real_if_configured(){
         let Ok(dsn)=std::env::var("MAP_TILE_TEST_POSTGIS_DSN")else{return};
         let child=Tile::new(18,158453,83917).unwrap();let parent=Tile::new(14,child.x>>4,child.y>>4).unwrap();let bbox=child.lonlat_bounds(PADDING);let coverage=parent.lonlat_bounds(PADDING);
@@ -286,12 +418,22 @@ impl ParentCache{
             assert_eq!(serde_json::to_vec(&selected).unwrap(),serde_json::to_vec(&exact).unwrap(),"complete renderer geometries and typed attrs must match exact child SQL");
             println!("NATIVE GEOS EXACT: {table} PostGIS GEOS {server}, renderer {local:?}, {count} local decisions, all 4 exact IDs/full geometry; donut excluded");
         }
+        // An overview block keeps native membership while rendering the
+        // exact same configured simplified projection as the direct query.
+        let table=map_tile_render_gpu::catalog::TableRef{id:"overview".into(),schema:"map_tile_test".into(),table:"parent_geom".into(),geometry_column:"geom".into()};
+        let tolerance=60.;
+        let data=sources::postgis_parent_simplified_data(&dsn,&table,coverage,None,tolerance).await.unwrap();
+        let block=build(data,parent_vector_disk::now_ms().unwrap()).unwrap();
+        let (selected,count)=read(&block[8..],bbox,false,None).expect("native overview proof");
+        assert!(count>=5);
+        let mut exact=sources::postgis_geojson_filtered_zoom_simplified_data(&dsn,&table,bbox,None,None,Some(tolerance)).await.unwrap().geojson;
+        canonicalize(&mut exact);assert_eq!(serde_json::to_vec(&selected).unwrap(),serde_json::to_vec(&exact).unwrap(),"overview output and original native membership match exact configured SQL");
         let data=sources::postgis_parent_data(&dsn,"map_tile_test.parent_near","geom",coverage,None).await.unwrap();let block=build(data,parent_vector_disk::now_ms().unwrap()).unwrap();assert!(read(&block[8..],bbox,false,None).is_none(),"near boundary must use exact child SQL");
         match sources::postgis_parent_data(&dsn,"map_tile_test.parent_invalid","geom",coverage,None).await{Ok(data)=>{let block=build(data,parent_vector_disk::now_ms().unwrap()).unwrap();assert!(read(&block[8..],bbox,false,None).is_none(),"server-invalid child geometry cannot be accepted by local proof");},Err(_)=>{/* parent invalid query rejected; original exact child SQL retained */}}
         println!("NATIVE GEOS FALLBACK: near-boundary and invalid rejected");
     }
     #[tokio::test]async fn managed_eviction_expiry_revision_and_cooldown_are_live(){
-        let t=tempfile::tempdir().unwrap();let ttl=Duration::from_secs(30);let disk=ParentDisk::test_open(t.path().join("vectors"),100,ttl);let c=ParentCache::new(CacheBudget::new(1024),Some(Settings{parent:14,max:20,ttl}),Some(disk.clone()));let tile=Tile::new(14,1,1).unwrap();let prefix=parent_vector_disk::source_prefix(Some("one"),&[1;32]);let a=key(prefix.clone(),1,0,tile);let b=key(prefix.clone(),2,0,tile);let third=key(prefix.clone(),3,0,tile);let raw=block();let ms=parent_vector_disk::source_timestamp(&raw).unwrap();
+        let t=tempfile::tempdir().unwrap();let ttl=Duration::from_secs(30);let disk=ParentDisk::test_open(t.path().join("vectors"),100,ttl);let c=ParentCache::new(CacheBudget::new(1024),Some(Settings::parse("14",20,ttl).unwrap()),Some(disk.clone()));let tile=Tile::new(14,1,1).unwrap();let prefix=parent_vector_disk::source_prefix(Some("one"),&[1;32]);let a=key(prefix.clone(),1,0,tile);let b=key(prefix.clone(),2,0,tile);let third=key(prefix.clone(),3,0,tile);let raw=block();let ms=parent_vector_disk::source_timestamp(&raw).unwrap();
         assert!(disk.store(a.prefix.clone(),a.revision,a.name.clone(),raw.clone()).await);assert!(c.insert_ram(&a,raw.clone()).is_some());
         *c.coverage.lock().unwrap()=Some(Coverage{tile,at:Instant::now(),rows:vec![CoverageRow{id:"a".into(),key:Some(a.clone()),status:"ready",source_ms:Some(ms),reason:None}]});
         assert_eq!(c.stats()["coverage"]["complete"],true);assert!(c.ram(&a).is_some());
