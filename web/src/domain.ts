@@ -163,12 +163,17 @@ export function normalizeStyle(raw:unknown):Style|null{
   value.feature_zoom={field:f.field,default_range:[...f.default_range],categories:Object.fromEntries(Object.entries(f.categories).map(([k,r])=>[k,[...r]]))};
  }
  if(o.line_options===null)value.line_options=null;else if(o.line_options!==undefined){
-  if(!o.line_options||typeof o.line_options!=='object'||Array.isArray(o.line_options)||Object.keys(o.line_options).some(k=>!(k in defaultLineOptions)&&k!=='dash_pattern'))return null;
+  if(!o.line_options||typeof o.line_options!=='object'||Array.isArray(o.line_options)||Object.keys(o.line_options).some(k=>!(k in defaultLineOptions)&&k!=='dash_pattern'&&k!=='markers'))return null;
   const r={...defaultLineOptions,...o.line_options} as LineOptions;
   if(!['butt','round','square'].includes(r.cap)||!['round','bevel','miter'].includes(r.join)||!Number.isFinite(r.miter_limit)||r.miter_limit<1||r.miter_limit>4||!Array.isArray(r.width_stops)||r.width_stops.length>12||r.width_stops.some((v,i)=>!Array.isArray(v)||v.length!==2||!Number.isInteger(v[0])||v[0]<0||v[0]>22||!Number.isFinite(v[1])||v[1]<.25||v[1]>2||i>0&&v[0]<=r.width_stops[i-1][0]))return null;
   const dash=r.dash_pattern;
   if(dash!=null&&(!dash||typeof dash!=='object'||Array.isArray(dash)||Object.keys(dash).some(k=>!['segments','offset'].includes(k))||!Array.isArray(dash.segments)||dash.segments.length<2||dash.segments.length>8||dash.segments.length%2!==0||!dash.segments.every(n=>Number.isFinite(n)&&n>=.5&&n<=256)||!Number.isFinite(dash.offset)||Math.abs(dash.offset)>2048))return null;
-  value.line_options={...r,width_stops:r.width_stops.map(v=>[...v]),...(dash?{dash_pattern:{offset:dash.offset,segments:[...dash.segments]}}:{})};
+  const markers=r.markers,range=(n:unknown,a:number,b:number)=>typeof n==='number'&&Number.isFinite(n)&&n>=a&&n<=b;
+  if(markers!=null&&(!markers||typeof markers!=='object'||Array.isArray(markers)||Object.keys(markers).some(k=>!['placement','orientation','spacing_px','phase_px','min_zoom','max_zoom','components'].includes(k))
+   ||!['interval','start','end','vertices','interior'].includes(markers.placement)||!['screen','tangent','perpendicular'].includes(markers.orientation)||markers.placement==='interior'&&markers.orientation!=='screen'
+   ||!range(markers.spacing_px,8,512)||!range(markers.phase_px,-2048,2048)||!Number.isInteger(markers.min_zoom)||!Number.isInteger(markers.max_zoom)||markers.min_zoom<0||markers.max_zoom>22||markers.min_zoom>markers.max_zoom
+   ||!Array.isArray(markers.components)||markers.components.length<1||markers.components.length>8||markers.components.some(c=>!c||typeof c!=='object'||Array.isArray(c)||Object.keys(c).some(k=>!['shape','radius','color','offset','angle'].includes(k))||!['circle','square','triangle','diamond'].includes(c.shape)||!range(c.radius,1,32)||!rgba(c.color)||!Array.isArray(c.offset)||c.offset.length!==2||!c.offset.every(n=>range(n,-32,32))||!range(c.angle,0,360))))return null;
+  value.line_options={...r,width_stops:r.width_stops.map(v=>[...v]),...(dash?{dash_pattern:{offset:dash.offset,segments:[...dash.segments]}}:{}),...(markers?{markers:{...markers,components:markers.components.map(c=>({...c,color:[...c.color],offset:[...c.offset]}))}}:{})};
  }
  if(o.road_options===null)value.road_options=null;else if(o.road_options!==undefined){
   if(!o.road_options||typeof o.road_options!=='object'||Array.isArray(o.road_options)||Object.keys(o.road_options).some(k=>!(k in defaultRoadOptions)))return null;
@@ -213,6 +218,7 @@ export function normalizeStyle(raw:unknown):Style|null{
  if(o.polygon_fills===null)value.polygon_fills=null;else if(o.polygon_fills!==undefined){const fills=normalizePolygonFills(o.polygon_fills);if(!fills)return null;value.polygon_fills=fills;}
  if(value.symbol?.components?.length&&(value.expressions||value.point_asset||value.civil_symbols||value.point_outline))return null;
  if(value.line_options?.dash_pattern&&(value.dash||value.road_attributes))return null;
+ if(value.line_options?.markers&&(value.road_attributes||value.spatial_mask||value.building_aggregation||value.generalization?.aggregate_buildings))return null;
  if(!validExpressionStyle(value)||!validSymbolPassStyle(value)||!validPolygonFillStyle(value))return null;
  return value;
 }

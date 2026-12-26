@@ -1,0 +1,18 @@
+export default {
+ "Символы на геометрии":"Geometry markers",
+ "Размещать символы":"Place markers",
+ "Недоступно с маской, группировкой или атрибутами дорог.":"Unavailable with masks, aggregation or road attributes.",
+ "Размещение знаков":"Marker placement",
+ "Через интервал":"At intervals",
+ "Начало линии":"Line start",
+ "Конец линии":"Line end",
+ "Ориентация знаков":"Marker orientation",
+ "По экрану":"Screen",
+ "Вдоль касательной":"Along tangent",
+ "Поперёк линии":"Perpendicular",
+ "Интервал знаков, px":"Marker spacing, px",
+ "Фаза знаков, px":"Marker phase, px",
+ "Минимальный зум знаков":"Marker minimum zoom",
+ "Максимальный зум знаков":"Marker maximum zoom",
+ "Использовать текущий составной знак":"Copy current composite marker",
+};

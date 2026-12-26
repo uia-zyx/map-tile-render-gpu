@@ -107,6 +107,24 @@ try{
  await until('document.querySelector(".studio-project-title .pending")===null','line project saved');
  const dash=await evaluate("fetch('/api/projects/browsercomponents').then(r=>r.json()).then(p=>p.active.nodes.find(n=>n.id==='lines').style.line_options.dash_pattern)");
  assert.deepEqual(dash.segments,[8,4,2,4,3,3]);
+ await evaluate(`Array.from(document.querySelectorAll('details')).find(d=>d.querySelector(':scope > summary')?.textContent.includes('Дополнительная символика линий')).open=true;true`);
+ await evaluate('document.querySelector(".geometry-marker-options").open=true;true');
+ await clickText('.geometry-marker-options label','Размещать символы');
+ const inputNumber=async(label,value)=>evaluate(`(()=>{const e=Array.from(document.querySelectorAll('.geometry-marker-options label')).find(l=>l.textContent.includes(${JSON.stringify(label)}))?.querySelector('input[type=number]');if(!e)throw Error('Missing marker number');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('input',{bubbles:true}));return true;})()`);
+ await inputNumber('Минимальный зум знаков','2');
+ await inputNumber('Фаза знаков, px','8');
+ await until('Array.from(document.querySelectorAll(".geometry-marker-options input[type=number]")).some(e=>e.value==="8")','actual interval phase control');
+ await evaluate('document.querySelector(".geometry-marker-options").scrollIntoView({block:"start"});true');
+ await screenshot('geometry-markers-editor-ru');
+ await clickText('.editor-actions button','Применить');
+ await until('document.querySelector(".studio-project-title .pending")!==null','marker draft pending');
+ await click('button[aria-label="Сохранить настройки проекта"]');
+ await until('document.querySelector(".studio-project-title .pending")===null','marker project saved');
+ const mark=await evaluate("fetch('/api/projects/browsercomponents').then(r=>r.json()).then(p=>p.active.nodes.find(n=>n.id==='lines').style.line_options.markers)");
+ assert.equal(mark.placement,'interval');assert.equal(mark.orientation,'tangent');assert.equal(mark.phase_px,8);assert.equal(mark.min_zoom,2);assert.equal(mark.components.length,2);
+ const markerPixel=await evaluate("fetch('/api/projects/browsercomponents/tiles/lines/2/2/2.png?renderer=cpu').then(r=>r.blob()).then(async blob=>{const img=await createImageBitmap(blob),canvas=new OffscreenCanvas(256,256),ctx=canvas.getContext('2d');ctx.drawImage(img,0,0);img.close();return Array.from(ctx.getImageData(28,50,1,1).data);})");
+ assert.deepEqual(markerPixel,[31,33,36,255],'native saved marker is painted over line stroke');
+
  await navigate('/studio?project=browsercomponents&workspace=map&lang=en');
  await until("!!document.querySelector('[data-node-id=points] .layer-name')",'reload saved project');
  await click('[data-node-id="points"] .layer-name');
@@ -115,5 +133,12 @@ try{
  await until("!!document.querySelector('svg[aria-label=\"Composite marker preview\"]')",'English mobile point stack');
  assert.ok(await evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1'));
  await screenshot('point-stack-editor-en-mobile');
+ await click('[data-node-id="lines"] .layer-name');
+ await until('document.querySelector(".selected-title h2")?.textContent==="Editable lines"','saved marker line selected in mobile English');
+ await evaluate(`Array.from(document.querySelectorAll('details')).find(d=>d.querySelector(':scope > summary')?.textContent.includes('Advanced line symbology')).open=true;true`);
+ await until('document.querySelector(".geometry-marker-options")?.textContent.includes("Marker placement")','English geometry marker control');
+ await evaluate('document.querySelector(".geometry-marker-options").scrollIntoView({block:"start"});true');
+ await screenshot('geometry-markers-editor-en-mobile');
+
  assert.deepEqual(exceptions,[]);console.log('POINT LINE COMPONENTS BROWSER PASS: actual component creation, dash sequence editing, saved project/native PNG, mobile English');
 }catch(e){await diagnose?.();console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await delay(200);await rm(profile,{recursive:true,force:true}).catch(()=>{});}

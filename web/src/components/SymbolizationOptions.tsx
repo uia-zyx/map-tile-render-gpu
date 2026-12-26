@@ -3,9 +3,9 @@ import {Layers2,Shapes,Grid3X3,Plus,ChevronUp,ChevronDown,Trash2} from 'lucide-r
 import type {CasingStyle,HatchStyle,Rgba,Style,SymbolStyle,SymbolComponent} from '../types';
 import {clamp,hex,rgba} from '../domain';
 type Change=(patch:Partial<Style>)=>void;
-function Ink({label,value,onChange}:{label:string;value:Rgba;onChange:(c:Rgba)=>void}){
+export function Ink({label,value,onChange}:{label:string;value:Rgba;onChange:(c:Rgba)=>void}){
  const {t,language}=useTranslation();return <div className="color-field"><label>{label}</label><input type="color" aria-label={label+(" "+t("цвет"))} value={hex(value)} onChange={e=>onChange(rgba(e.target.value,value[3]))}/><input type="range" min="0" max="1" step=".05" aria-label={label+(" "+t("альфа"))} value={value[3]} onChange={e=>onChange([...value.slice(0,3),Number(e.target.value)] as Rgba)}/><output>{Math.round(value[3]*100)}%</output></div>}
-function Size({label,value,min,max,step=.5,onChange}:{label:string;value:number;min:number;max:number;step?:number;onChange:(v:number)=>void}){return <label className="field">{label}<input type="number" min={min} max={max} step={step} value={value} onChange={e=>{if(e.target.value!==''&&Number.isFinite(Number(e.target.value)))onChange(clamp(Number(e.target.value),min,max));}}/></label>}
+export function Size({label,value,min,max,step=.5,onChange}:{label:string;value:number;min:number;max:number;step?:number;onChange:(v:number)=>void}){return <label className="field">{label}<input type="number" min={min} max={max} step={step} value={value} onChange={e=>{if(e.target.value!==''&&Number.isFinite(Number(e.target.value)))onChange(clamp(Number(e.target.value),min,max));}}/></label>}
 export function CasingOptions({style,onChange}:{style:Style;onChange:Change}){
  const {t,language}=useTranslation();
  const c=style.casing;
@@ -15,11 +15,11 @@ export function CasingOptions({style,onChange}:{style:Style;onChange:Change}){
  </div>;
 }
 const symbolShapes=['circle','square','triangle','diamond'] as const;
-function ShapeSelect({value,onChange,label}:{value:SymbolStyle['shape'];onChange:(s:SymbolStyle['shape'])=>void;label:string}){
+export function ShapeSelect({value,onChange,label}:{value:SymbolStyle['shape'];onChange:(s:SymbolStyle['shape'])=>void;label:string}){
  const {t}=useTranslation();
  return <label className="field">{label}<select value={value} onChange={e=>onChange(e.target.value as SymbolStyle['shape'])}>{symbolShapes.map((shape,i)=><option key={shape} value={shape}>{[t("Круг"),t("Квадрат"),t("Треугольник"),t("Ромб")][i]}</option>)}</select></label>;
 }
-function StackPreview({components,anchor}:{components:SymbolComponent[];anchor:SymbolStyle['anchor']}){
+export function StackPreview({components,anchor}:{components:SymbolComponent[];anchor:SymbolStyle['anchor']}){
  const {t}=useTranslation();
  return <svg viewBox="-110 -110 220 220" width="100%" height="124" role="img" aria-label={t("Предпросмотр составного знака")} style={{background:'#edf0f4',borderRadius:6}}>
  <path d="M-5 0H5 M0 -5V5" stroke="#718094" strokeWidth="1"/>

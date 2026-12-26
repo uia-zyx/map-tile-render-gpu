@@ -2,6 +2,9 @@ pub use crate::aggregation::BuildingAggregation;
 #[path = "polygon_fill.rs"]
 mod polygon_fill;
 pub use polygon_fill::PolygonFill;
+#[path = "geometry_markers.rs"]
+mod geometry_markers;
+pub use geometry_markers::{GeometryMarkers,MarkerPlacement,MarkerOrientation};
 use crate::aggregation::Grid as BuildingGrid;
 use crate::civil_symbols::{self, Glyph};
 pub use crate::declutter::PointDeclutter;
@@ -195,6 +198,8 @@ pub struct LineOptions {
     pub width_stops: Vec<[f64; 2]>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub dash_pattern: Option<DashPattern>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub markers: Option<GeometryMarkers>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -221,12 +226,14 @@ impl Default for LineOptions {
             miter_limit: 2.,
             width_stops: vec![],
             dash_pattern: None,
+            markers: None,
         }
     }
 }
 impl LineOptions {
     fn validate(&self) -> Result<()> {
         if let Some(dash)=&self.dash_pattern{dash.validate()?;}
+        if let Some(markers)=&self.markers{markers.validate()?;}
         if !self.miter_limit.is_finite()
             || !(1. ..=4.).contains(&self.miter_limit)
             || self.width_stops.len() > 12
@@ -565,6 +572,8 @@ impl Style {
             options.validate()?;
             anyhow::ensure!(options.dash_pattern.is_none() || (self.dash.is_none() && !self.road_attributes),
                 "dash sequence is incompatible with legacy dash and road-attribute painting");
+            anyhow::ensure!(options.markers.is_none() || (!self.road_attributes && self.spatial_mask.is_none() && self.building_aggregation.is_none() && !self.generalization.as_ref().is_some_and(|g|g.aggregate_buildings)),
+                "geometry markers require individual geometry without road grouping, masks or aggregation");
         }
         if let Some(options) = &self.road_options {
             options.validate()?;
@@ -681,6 +690,7 @@ impl Style {
         };
         let extent = self.point_stack().and_then(|v|v.stack_bounds([0.,0.]))
             .map_or(extent,|b|b.lower().into_iter().chain(b.upper()).map(f64::abs).fold(extent,f64::max));
+        let extent=extent.max(self.line_options.as_ref().and_then(|o|o.markers.as_ref()).map_or(0.,GeometryMarkers::extent));
         let extent = self
             .point_asset
             .as_ref()
@@ -1922,6 +1932,7 @@ impl Scene {
             });
         }
         let mut mesh = Vec::new();
+        let geometry_markers=style.line_options.as_ref().and_then(|o|o.markers.as_ref()).filter(|m|m.active(tile.z));
         // Global pixel-aligned 4px cells avoid grouping across tile boundaries.
         // Only tagged, individually tiny buildings are eligible; isolated ones keep their geometry.
         let mut groups = std::collections::BTreeMap::<(i64, i64), Vec<(&Item, [f64; 4])>>::new();
@@ -1934,6 +1945,7 @@ impl Scene {
             && style.feature_fill.is_none()
             && style.spatial_mask.is_none()
             && style.building_aggregation.is_none()
+            && geometry_markers.is_none()
             && style.generalize
             && style.pattern.is_none()
             && style.polygon_fills.is_none()
@@ -2043,7 +2055,7 @@ impl Scene {
             s.expressions=None;
             s
         });
-        for item in items {
+        for item in &items {
             if grouped.contains(&item.order) {
                 continue;
             }
@@ -2147,6 +2159,24 @@ impl Scene {
             }
             if mesh.len() > MAX_VERTICES {
                 bail!("tile exceeds vertex budget")
+            }
+        }
+        // A separate geometry pass places symbols after all the layer's
+        // fill/stroke geometry, reusing the same source and feature filters.
+        if let Some(markers)=geometry_markers{
+            let mut budget=geometry_markers::MarkerBudget::default();
+            for item in items{
+                match &item.shape{
+                    Shape::Line(points)=>markers.draw_path(&mut mesh,tile,points,&mut budget)?,
+                    Shape::Polygon{rings,..}=>{
+                        if markers.placement==MarkerPlacement::Interior{
+                            markers.draw_interior(&mut mesh,tile,item.polygon_anchor,&mut budget)?;
+                        }else{
+                            for ring in rings{markers.draw_path(&mut mesh,tile,ring,&mut budget)?;}
+                        }
+                    }
+                    Shape::Point(_)=>{}
+                }
             }
         }
         Ok(mesh)

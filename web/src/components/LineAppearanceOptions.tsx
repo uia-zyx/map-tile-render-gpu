@@ -1,8 +1,9 @@
 import {useTranslation} from '../i18n';
 import {useState} from 'react';
+import {GeometryMarkerOptions} from './GeometryMarkerOptions';
 import type {Style,LineOptions,RoadOptions} from '../types';
 import {defaultLineOptions,defaultRoadOptions,lineWidthFactor,clamp,hex} from '../domain';
-export function LineAppearanceOptions({style,zoom,onChange}:{style:Style;zoom:number;onChange:(p:Partial<Style>)=>void}){
+export function LineAppearanceOptions({style,zoom,polygon=false,onChange}:{style:Style;zoom:number;polygon?:boolean;onChange:(p:Partial<Style>)=>void}){
  const {t,language}=useTranslation();
  const l=style.line_options??defaultLineOptions,r=style.road_options??defaultRoadOptions,[newZoom,setNewZoom]=useState(15);
  const edit=(p:Partial<LineOptions>)=>onChange({line_options:{...l,...p}}),road=(p:Partial<RoadOptions>)=>onChange({road_options:{...r,...p}});
@@ -15,6 +16,7 @@ export function LineAppearanceOptions({style,zoom,onChange}:{style:Style;zoom:nu
  {!style.road_attributes&&<details className="inspector-section" open={!!pattern||undefined}><summary>{t("Сложный штрих")}</summary><label className="checkbox-row"><input type="checkbox" checked={!!pattern} onChange={e=>onChange({dash:null,line_options:{...l,dash_pattern:e.target.checked?{segments:[...(style.dash??[8,4]),2,4],offset:0}:null}})}/>{t("Последовательность штрихов")}</label>
  {pattern&&<><div className="field-grid">{pattern.segments.map((v,i)=><label key={i} className="field">{i%2?t("Пробел, px"):t("Штрих, px")} {Math.floor(i/2)+1}<input type="number" min=".5" max="256" step=".5" value={v} onChange={e=>{const n=Number(e.target.value);if(e.target.value!==''&&Number.isFinite(n))edit({dash_pattern:{...pattern,segments:pattern.segments.map((x,j)=>j===i?clamp(n,.5,256):x)}});}}/></label>)}</div><div className="field-action"><button type="button" className="secondary" disabled={pattern.segments.length>=8} onClick={()=>edit({dash_pattern:{...pattern,segments:[...pattern.segments,3,3]}})}>{t("Добавить штрих")}</button><button type="button" className="secondary" disabled={pattern.segments.length<=2} onClick={()=>edit({dash_pattern:{...pattern,segments:pattern.segments.slice(0,-2)}})}>{t("Убрать штрих")}</button></div><label className="field">{t("Фаза штриха, px")}<input type="number" min="-2048" max="2048" step=".5" value={pattern.offset} onChange={e=>{const n=Number(e.target.value);if(e.target.value!==''&&Number.isFinite(n))edit({dash_pattern:{...pattern,offset:clamp(n,-2048,2048)}});}}/></label></>}
  </details>}
+ <GeometryMarkerOptions style={style} polygon={polygon} onChange={markers=>edit({markers})}/>
  <div className="block-heading">{t("Толщина по масштабу")}</div><p className="small muted">{t("z{zoom}: {width} px до поправок по атрибутам. Между точками — линейно.",{zoom,width:width.toFixed(2)})}</p>
  {l.width_stops.map(([z,f],i)=><div className="field-action" key={z}><span>z{z}</span><input aria-label={t("Множитель z{zoom}",{zoom:z})} type="number" min=".25" max="2" step=".05" value={f} onChange={e=>edit({width_stops:l.width_stops.map((v,j)=>j===i?[z,clamp(Number(e.target.value),.25,2)]:v)})}/><button type="button" className="secondary" onClick={()=>edit({width_stops:l.width_stops.filter(v=>v[0]!==z)})}>{t("Удалить")}</button></div>)}
  <div className="field-action"><input aria-label={t("Зум новой точки")} type="number" min="0" max="22" value={newZoom} onChange={e=>setNewZoom(Math.round(clamp(Number(e.target.value),0,22)))}/><button type="button" className="secondary" disabled={l.width_stops.length>=12||l.width_stops.some(v=>v[0]===newZoom)} onClick={()=>edit({width_stops:[...l.width_stops,[newZoom,1] as [number,number]].sort((a,b)=>a[0]-b[0])})}>{t("Добавить зум")}</button></div>
