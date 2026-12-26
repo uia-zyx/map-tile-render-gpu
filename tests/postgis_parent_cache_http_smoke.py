@@ -88,8 +88,18 @@ with tempfile.TemporaryDirectory() as work:
    assert render(base,18,ids)==cross and render(base,17,ids)==cross17 and get(base,'/wms?'+urllib.parse.urlencode(crossq))==cross_wms
    assert stats()==before and health()['loads_started']==0 and health()['disk']['hits']>=3,health()
    exact=render(base,18,ids,True);assert exact==cross and render(base,17,ids,True)==cross17
-   assert Image.open(io.BytesIO(cross_wms)).convert('RGBA').tobytes()==Image.open(io.BytesIO(exact)).convert('RGBA').tobytes(),'crossing WMS/XYZ exact pixels'
-   print('PARENT NATIVE CROSSING PASS: 3 parent spatial reads, zero child SQL at z17/18 and WMS; cold disk restart zero SQL; exact fresh PNG and WMS pixels')
+   # WMS blends individually rendered layers, whereas XYZ composite has a
+   # different blend pipeline. Compare the same WMS request against direct
+   # SQL with the parent band moved beyond z18 (same canonical ordering).
+   # A fresh process has no derived RAM PNG or source-query entries.
+   proc.terminate();proc.wait(10);env['MAP_POSTGIS_PARENT_ZOOM']='20';proc=boot()
+   assert health()['parent_zoom']==20 and health()['ram_entries']==0,health()
+   before=stats();before_exact=stats(True)
+   exact_wms=get(base,'/wms?'+urllib.parse.urlencode(crossq))
+   assert alpha(exact_wms) and exact_wms==cross_wms,'crossing cached WMS/direct-SQL WMS complete PNG bytes'
+   assert stats()-before==3 and stats(True)-before_exact==3 and health()['loads_started']==0 and health()['hits']==0,(before,stats(),before_exact,stats(True),health())
+   proc.terminate();proc.wait(10);env['MAP_POSTGIS_PARENT_ZOOM']='14';proc=boot()
+   print('PARENT NATIVE CROSSING PASS: 3 parent spatial reads, zero child SQL at z17/18 and WMS; cold disk restart zero SQL; direct-SQL XYZ exact PNG bytes and independent WMS 3 exact child SQLs, exact complete WMS PNG bytes')
    # Boundary-only uncertainty and parent density remain exact SQL fallbacks.
    for name in ('near','dense'):
     before=stats(True);previous=health();cached=render(base,18,[name]);after=stats(True);current=health();assert alpha(cached),(name,current)
