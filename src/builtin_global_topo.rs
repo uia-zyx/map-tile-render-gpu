@@ -88,9 +88,9 @@ pub(super) fn paint(p:Preset,id:&str,s:&mut Style)->Result<()> {
         "coastline"|"streams"=>{s.stroke=c(0x387eb0,0x1680ac,0.96);s.width=if overview{0.9}else{1.15};},
         "contours"=>{s.stroke=c(0xac754c,0xa36c42,0.77);s.width=if swiss{0.61}else{0.53};},
         "index-contours"=>{s.stroke=c(0x935633,0x844c2f,0.96);s.width=if swiss{1.05}else{0.95};},
-        "railways"=>{s.stroke=paper;s.width=if overview{0.7}else{0.95};s.casing=Some(CasingStyle{color:dark,width:s.width+0.7});
+        "railways"=>{s.dash=None;s.stroke=paper;s.width=if overview{0.7}else{0.95};s.casing=Some(CasingStyle{color:dark,width:s.width+0.7});
             s.line_options=Some(LineOptions{cap:LineCap::Butt,dash_pattern:Some(DashPattern{segments:if swiss{vec![6.,3.]}else{vec![3.,3.,1.,3.]},offset:0.}),..Default::default()});},
-        "paths"=>{s.stroke=c(0x6a5945,0x56514b,0.92);s.width=if swiss{0.78}else{0.7};
+        "paths"=>{s.dash=None;s.stroke=c(0x6a5945,0x56514b,0.92);s.width=if swiss{0.78}else{0.7};
             s.line_options=Some(LineOptions{cap:LineCap::Butt,dash_pattern:Some(DashPattern{segments:if swiss{vec![3.5,2.]}else{vec![1.4,2.4]},offset:0.}),..Default::default()});},
         "admin-boundaries"=>{s.stroke=c(0xbd7296,0x9670a2,0.85);s.width=0.8;s.dash=Some([6.,4.]);},
         "places"=>{s.point=dark;s.radius=if swiss{1.75}else{1.9};s.symbol=Some(SymbolStyle{shape:if swiss{SymbolShape::Circle}else{SymbolShape::Square},..Default::default()});s.point_outline=Some(PointOutline{color:paper,width:0.75});},
@@ -150,8 +150,10 @@ mod tests{
     #[test] fn distinct_topographic_conventions(){
         let mut a=Style::default();let mut b=Style::default();
         for id in ["paper-background","forest","water","landuse","major-roads","minor-roads","railways","paths","places","heights","poi","contours","index-contours"]{
-            paint(Preset::SwissTopo,id,&mut a).unwrap();paint(Preset::UsTopo,id,&mut b).unwrap();
+            paint(Preset::SwissTopo,id,&mut a).unwrap_or_else(|e|panic!("Swiss {id}: {e}"));
+            paint(Preset::UsTopo,id,&mut b).unwrap_or_else(|e|panic!("US {id}: {e}"));
             assert_ne!(serde_json::to_value(&a).unwrap(),serde_json::to_value(&b).unwrap(),"{id}");
+            if matches!(id,"paths"|"railways"){assert!(a.dash.is_none()&&b.dash.is_none());assert!(a.line_options.as_ref().unwrap().dash_pattern.is_some()&&b.line_options.as_ref().unwrap().dash_pattern.is_some());}
         }
         paint(Preset::SwissTopo,"minor-roads",&mut a).unwrap();paint(Preset::UsTopo,"minor-roads",&mut b).unwrap();
         assert!(a.casing.is_some()&&b.casing.is_none());
