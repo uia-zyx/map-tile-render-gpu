@@ -25,7 +25,7 @@ A request whose query rectangle equals the original parent coverage needs
 no further spatial predicate. No approximation or clipping of rounded
 GeoJSON is used to infer child membership. Raw parent query failure or
 density overflow never creates a usable cache entry. TTL bounds data age;
-explicit fresh render removes the associated parent block. Project snapshots
+explicit fresh render invalidates the source generation and its parent blocks. Project snapshots
 isolate source identities, roles and filters. No SQL or secrets in cache stats.
 
 ## Persistent source data (disk first)
@@ -58,10 +58,23 @@ identity. TTL uses the original source read, never the latest disk access.
 The health response `postgis_query_cache.parent` includes RAM/disk counters,
 quota, parent band and the most recent parent coverage report for **all**
 enabled eligible vector layers (ready/pending/unsupported/fallback). The
-parent render tries up to eight deferred distinct sources per request and
-reports remaining work; repeat parent requests continue preparing pending
-sources. Active layers load on demand. A ready raw block is not a guarantee
-that every child intersection is locally provable.
+report is one parent tile, not a territory-wide readiness claim. Each ready
+row retains the verified original source timestamp and disk entry identity;
+TTL expiry, source revision change, managed disk eviction or file metadata
+change makes it pending. Hot RAM reads do not reload block bytes, but verify
+that the managed disk entry still exists and touch its LRU. Paint-only saves
+keep valid coverage, while changed filters or newly enabled layers are pending
+until prepared. Older in-flight project snapshots cannot replace the newer
+coverage plan. Active layers in the paint list load on demand; all other
+eligible enabled sources (including visible but unpainted) can prefetch.
+The parent render tries up to eight distinct deferred sources per request,
+with a two-second per-source and eight-second total bound. A bounded
+10-second retry cooldown for rejected/failed parent loads stores only failure
+metadata; child queries still use exact SQL. A round-robin cursor and cooldown
+let subsequent requests prepare other eligible sources even when early ones
+are dense or unavailable. A ready raw block is not a guarantee that every
+child intersection is locally provable; such a child uses exact SQL and the
+coverage row identifies that reason.
 
 Ordinary exact query result cache remains independently configurable. In
 this persistent stage parent mode deliberately bypasses derived RAM and disk

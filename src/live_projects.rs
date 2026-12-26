@@ -576,6 +576,7 @@ impl Projects {
                 }
             }
         }
+        app.source_cache.parent.reconcile(&app);
         cache.put(key.to_owned(), app);
         Ok(value)
     }

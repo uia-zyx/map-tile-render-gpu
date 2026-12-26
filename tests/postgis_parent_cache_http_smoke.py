@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as work:
  detail_style={'point':[0,0,1,1],'radius':8,'generalize':False,'label':{'field':'name','size':14}}
  layers=[layer('base','parent_base',base_style),layer('detail','parent_detail',detail_style,16,18),layer('wgs','parent_wgs84',base_style),layer('cross','parent_cross',{'stroke':[1,0,0,1],'width':4,'generalize':False},visible=False),layer('dense','parent_dense',{'point':[0,1,0,1],'radius':5,'generalize':False},visible=False)]
  # Keep hidden/off-zoom detail enabled; it must preload without painting.
- (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers,'catalog':{'sources':[{'id':'fixture','title':'Fixture','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':[{'id':'points','schema':'map_tile_test','table':'parent_base','geometry_column':'geom'}]}]}}))
+ (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers,'catalog':{'sources':[{'id':'fixture','title':'Fixture','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':[{'id':'points','schema':'map_tile_test','table':'parent_base','geometry_column':'geom'},{'id':'dense','schema':'map_tile_test','table':'parent_dense','geometry_column':'geom'}]}]}}))
  with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
  base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_TILE_TEST_POSTGIS_DSN'}
  env.update(MAP_CONFIG=str(root/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_POSTGIS_QUERY_CACHE_TTL_SECS='0',MAP_POSTGIS_PARENT_ZOOM='14',MAP_POSTGIS_PARENT_MAX_ZOOM='20',MAP_POSTGIS_PARENT_TTL_SECS='300',MAP_POSTGIS_PARENT_DISK_DIR=str(root/'parent-cache'),MAP_POSTGIS_PARENT_DISK_MAX_MIB='16',MAP_POSTGIS_QUERY_CACHE_EPOCH='fixture-1',MAP_DISK_TILE_CACHE_MODE='off')
@@ -83,11 +83,11 @@ with tempfile.TemporaryDirectory() as work:
     assert after-before==1,(name,before,after,current)
     assert current['loads_started']==previous['loads_started']+1 and current['fallbacks']==previous['fallbacks']+1,(name,previous,current)
     assert current['complete_blocks']==previous['complete_blocks']+(name=='cross'),(name,previous,current)
-    assert cached==render(base,18,[name],True)
     if name=='dense':
      before=stats(True);previous=health();assert render(base,18,[name])==cached;current=health()
-     assert stats(True)-before==1 and current['loads_started']==previous['loads_started']+1 and current['fallbacks']==previous['fallbacks']+1 and current['complete_blocks']==previous['complete_blocks'],(previous,current)
+     assert stats(True)-before==1 and current['loads_started']==previous['loads_started'] and current['cooldown_skips']>previous['cooldown_skips'] and current['fallbacks']==previous['fallbacks']+1 and current['complete_blocks']==previous['complete_blocks'],(previous,current)
      log.seek(0);assert 'postgis_budget' in log.read() and 'selected_features=8001' in pathlib.Path(root/'server.log').read_text()
+    assert cached==render(base,18,[name],True)
    assert health()['fallbacks']>=2,health()
    # Project scope identity, inherited typed filter, latent visibility and paint revision.
    scope='/api/projects/parent-style'
@@ -98,14 +98,15 @@ with tempfile.TemporaryDirectory() as work:
    obj(scope,{'title':'Parent revision','clone_configured':False},'POST');obj(scope,draft,'PUT')
    before=stats();assert not alpha(render(base,14,['a'],scope=scope));assert stats()-before==1,project_health()
    before=stats();red=render(base,18,['a'],scope=scope);assert alpha(red) and stats()==before
-   draft['nodes'][0]['style']['point']=[0,1,0,1];obj(scope,draft,'PUT');green=render(base,18,['a'],scope=scope)
+   draft['nodes'][0]['style']['point']=[0,1,0,1];obj(scope,draft,'PUT');assert project_health()['coverage']['complete'];green=render(base,18,['a'],scope=scope)
    assert red!=green and alpha(green) and stats()==before,project_health()
-   draft['nodes'][0]['filter']['value']='a';obj(scope,draft,'PUT');before=stats();changed=render(base,18,['a'],scope=scope)
+   draft['nodes'][0]['filter']['value']='a';obj(scope,draft,'PUT');assert not project_health()['coverage']['complete'] and project_health()['coverage']['layers'][0]['status']=='pending';before=stats();changed=render(base,18,['a'],scope=scope)
    assert alpha(changed) and changed!=green and stats()-before==1,project_health()
-   draft['nodes'].append(node('b','c',[0,0,1,1],17,20));obj(scope,draft,'PUT');before=stats()
+   draft['nodes'].append(node('b','c',[0,0,1,1],17,20));obj(scope,draft,'PUT');plan=project_health()['coverage'];assert not plan['complete'] and {r['id']:r['status'] for r in plan['layers']}=={'a':'ready','b':'pending'},plan;before=stats()
    assert not alpha(render(base,14,['a','b'],scope=scope));assert stats()-before==1 and project_health()['coverage']['complete'],project_health()
    before=stats();both=render(base,18,['a','b'],scope=scope);assert alpha(both) and stats()==before
    cleared=obj(scope+'/query-cache/clear/a',{},'POST');assert cleared['complete'] and cleared['parent_blocks_removed']>=2,cleared
+   invalidated=project_health()['coverage'];assert invalidated and not invalidated['complete'] and all(row['status']=='pending' and row['reason']=='source_refreshed' for row in invalidated['layers']),invalidated
    # Refresh must fence the old source generation across restart, even though
    # style is unchanged and previous filter variants were persisted.
    proc.terminate();proc.wait(10);proc=boot();before=stats();assert render(base,18,['a','b'],scope=scope)==both;assert stats()-before==2,project_health()
@@ -113,7 +114,31 @@ with tempfile.TemporaryDirectory() as work:
    assert project_health()['disk']['hits']>=2 and project_health()['loads_started']==0,project_health()
    # Explicit source-data epoch rotation must miss independently of paint rev.
    proc.terminate();proc.wait(10);env['MAP_POSTGIS_QUERY_CACHE_EPOCH']='fixture-2';proc=boot();before=stats();assert render(base,18,['a','b'],scope=scope)==both;assert stats()-before==2,project_health()
-   proc.terminate();proc.wait(10);time.sleep(1.3);env['MAP_POSTGIS_PARENT_TTL_SECS']='1';proc=boot();before=stats();assert render(base,18,['a','b'],scope=scope)==both;assert stats()-before==2,project_health()
+   # Live coverage cannot remain ready after original source TTL expires.
+   proc.terminate();proc.wait(10);time.sleep(2.2);env['MAP_POSTGIS_PARENT_TTL_SECS']='2';proc=boot();before=stats()
+   assert not alpha(render(base,14,['a','b'],scope=scope));assert stats()-before==2 and project_health()['coverage']['complete'],project_health()
+   time.sleep(2.2);before=stats();expired=project_health()['coverage'];assert not expired['complete'] and all(row['status']=='pending' and row['reason']=='expired' for row in expired['layers']),expired
+   assert stats()==before;assert render(base,18,['a','b'],scope=scope)==both and stats()-before==2,project_health()
+   # Fairness: nine dense/distinct deferred aliases precede one valid latent
+   # source and an enabled active source not in the paint list. No source
+   # may starve a later eligible layer, even though no layer is painted.
+   proc.terminate();proc.wait(10);env['MAP_POSTGIS_PARENT_TTL_SECS']='300';proc=boot()
+   fair='/api/projects/parent-fair';sources=[];nodes=[]
+   for i in range(9):
+    alias=f'd{i}';sources.append({'kind':'catalog','id':alias,'source_id':'fixture','table_id':'dense'});nodes.append({'kind':'layer','id':alias,'title':alias,'source_id':alias,'min_zoom':16,'max_zoom':20,'style':{'point':[1,0,0,1],'radius':2}})
+   for id,low in [('good',16),('active',14)]:
+    sources.append({'kind':'catalog','id':id,'source_id':'fixture','table_id':'points'});nodes.append({'kind':'layer','id':id,'title':id,'source_id':id,'min_zoom':low,'max_zoom':20,'style':{'point':[0,0,1,1],'radius':5}})
+   obj(fair,{'title':'Fair coverage','clone_configured':False},'POST');obj(fair,{'title':'Fair coverage','sources':sources,'nodes':nodes},'PUT')
+   def fair_health():return obj(fair+'/healthz')['postgis_query_cache']['parent']
+   for _ in range(4):
+    prev=fair_health();assert not alpha(render(base,14,['good'],scope=fair));now=fair_health()
+    assert now['prefetch_sources']-prev['prefetch_sources']<=8,now
+    statuses={r['id']:r['status'] for r in now['coverage']['layers']};assert len(statuses)==11 and not now['coverage']['complete'],now
+    if statuses['good']==statuses['active']=='ready':break
+   else:raise AssertionError(('later eligible layers starved',fair_health()))
+   assert any(statuses[f'd{i}']=='fallback' for i in range(9)),statuses
+   before=stats();assert alpha(render(base,18,['good','active'],scope=fair));assert stats()==before,fair_health()
+   print('PARENT COVERAGE PASS: live epoch/TTL invalidation; bounded dense cooldown; later latent and active-not-painted source reached behind nine dense aliases')
    print('DURABLE PARENT CACHE PASS: cold disk restart zero SQL and exact PNG/WMS; paint-only save zero SQL; filter/new hidden layer load; durable refresh generation and epoch rotation')
    print('PARENT CACHE PASS: three full native blocks including latent z16–18 layer; zero spatial SELECTs at z15–20 and WMS; byte-exact fresh PNG; ambiguous crossing and dense block fallback',health())
   except Exception:

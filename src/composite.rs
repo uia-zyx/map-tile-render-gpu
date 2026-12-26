@@ -504,7 +504,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 && tile.z <= cfg.max_zoom
                 && cfg.scale_range().includes(scale)
         }).collect::<Vec<_>>();
-    if !recovery.fresh {let _=tokio::time::timeout(std::time::Duration::from_secs(8),s.source_cache.parent.prefetch(s,tile)).await;}
+    if !recovery.fresh {let _=tokio::time::timeout(std::time::Duration::from_secs(9),s.source_cache.parent.prefetch(s,tile,&requests)).await;}
     let requested=requests.len();let mut issues=Vec::new();
     let memo=(recovery.enabled||recovery.track_source_age).then(||Arc::new(source_cache::FailureMemo::default()));
     let pending = stream::iter(requests)
