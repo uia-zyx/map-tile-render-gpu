@@ -79,6 +79,7 @@ try{
  await until(`!!document.querySelector('[data-node-id="file"] .layer-name')`,'file layer ready');
  await click('[data-node-id="file"] .layer-name');
  await until('!!document.querySelector(".feature-filter-trigger")','display filter entry');
+ assert.ok(await evaluate('!document.querySelector(".feature-filter-dialog")'),'closed parser dialog must not remain mounted');
  await click('.feature-filter-trigger');
  await until('!!document.querySelector(".feature-filter-dialog[open]")','display filter open');
  assert.equal(await evaluate(`document.querySelector('.feature-filter-dialog select[aria-label="Источник условия 1"]').value`),'parsed_field');
@@ -87,7 +88,7 @@ try{
  await select('.feature-filter-dialog select[aria-label="Значение условия 1"]','false');
  await screenshot('parsed-field-editor-ru');
  await clickText('.feature-filter-dialog button','Готово');
- await until('!document.querySelector(".feature-filter-dialog[open]")','dialog closed');
+ await until('!document.querySelector(".feature-filter-dialog")','dialog closed and unmounted');
  await clickText('.editor-actions button','Применить');
  await until('document.querySelector(".studio-project-title .pending")!==null','filter draft applied');
  await click('button[aria-label="Сохранить настройки проекта"]');
