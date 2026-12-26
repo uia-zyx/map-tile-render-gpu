@@ -60,7 +60,7 @@ for id in root:
     elif id=='detail-points':assert f=={'op':'eq','column':'category','value':'survey_point'}
     elif id not in ('places','natural-areas','overview-natural-areas','other-areas','misc-lines'):assert f is None,id
 extra={'preset-wetland-water':'water','preset-wetland-overview-water':'overview-water'}
-place_extra={'preset-places-towns':{'town'},'preset-places-villages':{'village','hamlet'},'preset-places-localities':{'suburb','quarter','neighbourhood','locality','isolated_dwelling'}}
+place_extra={'preset-places-villages':{'town','village','hamlet'},'preset-places-localities':{'suburb','quarter','neighbourhood','locality','isolated_dwelling'}}
 surface_extra={'preset-surface-orchard':'green','preset-surface-scrub':'forest','preset-surface-sand':'natural-areas'}
 assert set(nodes)==set(root)|set(extra)|set(place_extra)|set(surface_extra)
 for alias,parent in surface_extra.items():
@@ -82,11 +82,10 @@ installed={entry['face']['font_family'] for entry in js('/fonts') if entry.get('
 def expect_role(alias,original,fallback):
     assert nodes[alias]['style']['label']['font_family']==(original if original in installed else fallback),(alias,original,fallback)
 expect_role('places','historical_ch122','dejavu_sans_condensed')
-expect_role('preset-places-towns','historical_t132','liberation_serif')
 expect_role('preset-places-villages','historical_t132','liberation_serif')
 expect_role('streams','historical_bm431','liberation_serif')
 if dem:expect_role('heights','historical_t132','liberation_serif')
-order=list(nodes);assert order.index('preset-places-localities')<order.index('preset-places-villages')<order.index('preset-places-towns')<order.index('places')
+order=list(nodes);assert order.index('preset-places-localities')<order.index('preset-places-villages')<order.index('places')
 for alias in ('overview-streams','streams'):
     l=nodes[alias]['style']['label'];assert l['field']=='tags.name' and l['placement']=='line' and l['font_slant']=='italic'
     assert l['min_zoom'] <= (9 if alias.startswith('overview') else 13)
@@ -130,6 +129,10 @@ def visible(layers,z=None):
     return [l['id'] for l in layers if l['visible'] and l['opacity']>0 and
             (z is None or l['min_zoom']<=z<=l['max_zoom'])]
 
+# A default preset must fit the current WMS and legacy composite layer budget
+# at every native zoom, including the DEM + complete detail-symbol case.
+for native in range(23):
+    assert len(visible(layers,native))<=32,('default Soviet preset exceeds native layer budget',native,visible(layers,native))
 before=js(prefix(orig)+'/layers')
 evidence={'source_attribution':health['attribution'],'real_dem_available':dem,
           'wetland_actual_row_count':wetland['count'],'actual_database_fields':actual_fields,'requested_center_lonlat':center,'view_alignment':'nearest native tile corner, bounded to four spatial tiles',
@@ -175,6 +178,16 @@ params=urllib.parse.urlencode(dict(layers=','.join(ids),renderer='cpu',prioritie
 actual=png(request(prefix(key)+f'/composite/{z}/{x}/{y}.png?'+params),256)
 expected=png(wms(key,bbox,256,ids),256)
 assert actual.tobytes()==expected.tobytes()
+# At z20 compact detail symbols, localities and all tagged surfaces coexist.
+# Retain the same native legacy GET/WMS oracle rather than silently relying
+# on the more permissive POST preview path for an over-budget preset.
+zz=20;xx,yy=tile_at(zz);unit=2*O/2**zz
+high_bbox=[-O+xx*unit,O-(yy+1)*unit,-O+(xx+1)*unit,O-yy*unit]
+high_ids=visible(layers,zz)
+high_params=urllib.parse.urlencode(dict(layers=','.join(high_ids),renderer='cpu',priorities=','.join(map(str,range(len(high_ids)))),buffer=4))
+high_raw=request(prefix(key)+f'/composite/{zz}/{xx}/{yy}.png?'+high_params)
+assert png(high_raw,256).tobytes()==png(wms(key,high_bbox,256,high_ids),256).tobytes()
+save('soviet-civil-z20-native',high_raw,256,project=key,bbox_3857=high_bbox,native_zoom=zz,layers=high_ids)
 for layer in ('buildings','major-roads')+ (('contours',) if dem else ()):
     img=png(request(prefix(key)+f'/tiles/{layer}/{z}/{x}/{y}.png?renderer=cpu'),256)
     assert img.getchannel('A').getbbox(),(layer,'actual geometry')

@@ -171,28 +171,28 @@ pub(super) fn hydrography(node:&mut ProjectNode,source:&str)->Result<()> {
 /// mutually exclusive, while the original catches all other known or future
 /// place types. This does not duplicate point geometry/query rows.
 pub(super) fn place_partition(node:&mut ProjectNode,source:&str)->Result<Vec<ProjectNode>>{
-    const TOWNS:&[&str]=&["town"];
-    const VILLAGES:&[&str]=&["village","hamlet"];
+    // Town, village and hamlet share the historical T-132 face. Keep them
+    // in one paint leaf to respect the native 32-layer WMS/XYZ limit.
+    const VILLAGES:&[&str]=&["town","village","hamlet"];
     const LOCALS:&[&str]=&["suburb","quarter","neighbourhood","locality","isolated_dwelling"];
     let column=if source=="regional"{"category"}else{"place"};
     let ProjectNode::Layer{id,..}=node else{return Ok(Vec::new());};
     if id!="places"{return Ok(Vec::new());}
     let mut additional=Vec::new();
     for (suffix,title,classes,size,role) in [
-        ("towns","Малые города",TOWNS,13.4,HistoricalRole::Town),
-        ("villages","Посёлки и деревни",VILLAGES,12.,HistoricalRole::Village),
+        ("villages","Малые города, посёлки и деревни",VILLAGES,12.,HistoricalRole::Town),
         ("localities","Местности и районы",LOCALS,10.5,HistoricalRole::SettlementItalic)] {
         let mut copy=node.clone();
         let ProjectNode::Layer{id,title:caption,style,filter,..}=&mut copy else{unreachable!()};
         *id=format!("preset-places-{suffix}");*caption=title.into();
         let only=FilterExpr::Or{children:classes.iter().map(|c|FilterExpr::Eq{column:column.into(),value:json!(c)}).collect()};
         *filter=Some(if let Some(old)=filter.take(){FilterExpr::And{children:vec![old,only]}}else{only});
-        style.radius=match suffix{"towns"=>1.35,"villages"=>1.2,_=>0.85};
+        style.radius=if suffix=="villages"{1.2}else{0.85};
         if let Some(l)=style.label.as_mut(){l.size=size;set_role(l,role);l.halo_width=1.0;l.repeat_distance=0.;}
         style.validate()?;additional.push(copy);
     }
     let ProjectNode::Layer{filter,style,..}=node else{unreachable!()};
-    let other=FilterExpr::And{children:TOWNS.iter().chain(VILLAGES).chain(LOCALS).map(|c|FilterExpr::Ne{column:column.into(),value:json!(c)}).collect()};
+    let other=FilterExpr::And{children:VILLAGES.iter().chain(LOCALS).map(|c|FilterExpr::Ne{column:column.into(),value:json!(c)}).collect()};
     *filter=Some(if let Some(old)=filter.take(){FilterExpr::And{children:vec![old,other]}}else{other});
     if let Some(l)=style.label.as_mut(){l.size=15.;set_role(l,HistoricalRole::MajorCity);l.repeat_distance=0.;}
     style.validate()?;
@@ -249,18 +249,18 @@ mod tests{
         let data=serde_json::to_value(&line).unwrap();assert_eq!(data["style"]["label"]["field"],"name");
         assert_eq!(data["style"]["expressions"]["width"]["input"]["field"],"waterway");
         let mut place:ProjectNode=serde_json::from_value(json!({"kind":"layer","id":"places","source_id":"places","title":"Places","style":{"label":{"field":"name"}},"visible":true,"opacity":1,"min_zoom":10,"max_zoom":22})).unwrap();
-        let copies=place_partition(&mut place,"regional").unwrap();assert_eq!(copies.len(),3);
-        let major=serde_json::to_value(&place).unwrap();let town=serde_json::to_value(&copies[0]).unwrap();let village=serde_json::to_value(&copies[1]).unwrap();let local=serde_json::to_value(&copies[2]).unwrap();
-        for n in [&major,&town,&village,&local]{assert_eq!(n["source_id"],"places");assert_eq!(n["min_zoom"],10);}
+        let copies=place_partition(&mut place,"regional").unwrap();assert_eq!(copies.len(),2);
+        let major=serde_json::to_value(&place).unwrap();let village=serde_json::to_value(&copies[0]).unwrap();let local=serde_json::to_value(&copies[1]).unwrap();
+        for n in [&major,&village,&local]{assert_eq!(n["source_id"],"places");assert_eq!(n["min_zoom"],10);}
         assert_eq!(major["style"]["label"]["font_weight"],"bold");
         assert_eq!(local["style"]["label"]["font_slant"],"italic");
-        for (node,role) in [(&major,HistoricalRole::MajorCity),(&town,HistoricalRole::Town),(&village,HistoricalRole::Village),(&local,HistoricalRole::SettlementItalic)] {
+        for (node,role) in [(&major,HistoricalRole::MajorCity),(&village,HistoricalRole::Village),(&local,HistoricalRole::SettlementItalic)] {
             let expected=historical_font(role);let actual:LabelStyle=serde_json::from_value(node["style"]["label"].clone()).unwrap();
             assert_eq!(actual.font_family,expected.font_family);assert_eq!(actual.font_weight,expected.font_weight);assert_eq!(actual.font_slant,expected.font_slant);
         }
         assert_eq!(major["filter"]["children"].as_array().unwrap().len(),8);
-        assert_eq!(town["filter"]["children"].as_array().unwrap().len(),1);
-        assert_eq!(village["filter"]["children"].as_array().unwrap().len(),2);
+        assert_eq!(historical_font(HistoricalRole::Town),historical_font(HistoricalRole::Village));
+        assert_eq!(village["filter"]["children"].as_array().unwrap().len(),3);
         assert_eq!(local["filter"]["children"].as_array().unwrap().len(),5);
     }
     #[test]

@@ -99,7 +99,7 @@ if study:
     new_area=save('village-cream-area',render(key,b,512,['rural-settlement']),b,z,actual_name=site['name'])
     assert present(old_area,old_fill[:3])>200 and present(new_area,cream[:3])>200
     assert present(new_area,old_fill[:3])==0
-    wanted={'paper-background','landuse','rural-settlement','green','forest','water','buildings','minor-roads','secondary-roads','major-roads','paths','places','preset-places-towns','preset-places-villages','preset-places-localities'}
+    wanted={'paper-background','landuse','rural-settlement','green','forest','water','buildings','minor-roads','secondary-roads','major-roads','paths','places','preset-places-villages','preset-places-localities'}
     for slug,source,label in [('',root_layers,'before'),(key,layers,'cream')]:
         ids=[l['id'] for l in source if l['id'] in wanted and l['visible'] and l['min_zoom']<=z<=l['max_zoom']]
         im=save('village-'+label+'-map',render(slug,b,512,ids),b,z,actual_name=site['name'],layers=ids)

@@ -739,7 +739,7 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
                     }else{None}
                 }else{None};
                 // Composite priority follows persisted paint order: small
-                // localities first, villages then towns, major settlements last.
+                // localities first, towns/villages next, major settlements last.
                 nodes.extend(places.into_iter().rev());
                 nodes.push(node);
                 if let Some(overlay)=overlay{nodes.push(overlay);}
@@ -937,7 +937,7 @@ pub(super) fn apply_draft(preset: Preset, draft: &mut ProjectDraft, base: &Share
                         s.validate()?;
                         continue;
                     }
-                    if preset==Preset::SovietCivil && matches!(id.as_str(),"preset-places-towns"|"preset-places-villages"|"preset-places-localities") {
+                    if preset==Preset::SovietCivil && matches!(id.as_str(),"preset-places-villages"|"preset-places-localities") {
                         anyhow::ensure!(source_id=="places"&&base.ids.contains_key(source_id)&&style_ref.is_none(),"unexpected preset place alias");
                         s.validate()?;
                         continue;

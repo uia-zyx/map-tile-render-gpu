@@ -201,8 +201,8 @@ uses the actual `name` column. A missing default name tag is deliberately not
 replaced with a guessed label. River labels use the existing global-phase
 line anchoring and tangent, lifted to the actual overview/detail zoom ranges.
 Named water polygons use compact blue italic type. On the detail-place source,
-four disjoint paint classes preserve the configured source filters and zoom
-rules: major/other settlements, towns, villages/hamlets and localities/neighbourhoods use distinct roles and size hierarchy. Locally installed exact verified TopoFonts files are selected when available; otherwise named open fonts are retained. See [Historical fonts](../../docs/HISTORICAL_FONTS.md). The same row is not
+three disjoint paint classes preserve the configured source filters and zoom
+rules: major/other settlements, towns/villages/hamlets (shared T-132 face), and localities/neighbourhoods use distinct roles and size hierarchy. The shared T-132 group keeps the default preset within the native 32-layer WMS/XYZ constraint at all zooms. Locally installed exact verified TopoFonts files are selected when available; otherwise named open fonts are retained. See [Historical fonts](../../docs/HISTORICAL_FONTS.md). The same row is not
 rendered by two classes. DEM altitude labels explicitly require a numeric
 `ELEV`; the no-DEM example does not add a height source. All of these choices
 are regular editable layer styles/typed filters, not editor-wide conventions.
