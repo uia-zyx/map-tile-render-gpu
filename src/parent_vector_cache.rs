@@ -266,7 +266,21 @@ impl ParentCache{
         let local=parent_native_geos::local_version().expect("native CI GEOS C API required for topology proof");
         for table in ["map_tile_test.parent_geom","map_tile_test.parent_geom4326"]{
             let data=sources::postgis_parent_data(&dsn,table,"geom",coverage,None).await.unwrap();let server=data.native_geos.clone().expect("PostGIS GEOS version");
-            let block=build(data,parent_vector_disk::now_ms().unwrap()).unwrap();let (selected,count)=read(&block[8..],bbox,false,None).expect("ordinary native topology must be provable");
+            let native_srid=data.native_srid;
+            eprintln!("NATIVE GEOS FIXTURE: {table} PostGIS GEOS {server:?}, renderer {local:?}, SRID {native_srid}, bbox {bbox:?}");
+            let block=build(data,parent_vector_disk::now_ms().unwrap()).unwrap();
+            let raw=&block[8..];let (native,epsilon)=native_bbox(bbox,raw[0]).unwrap();let version:[u8;3]=raw[1..4].try_into().unwrap();
+            let mut proof=parent_native_geos::Proof::new(version,native_srid,native,epsilon)
+                .unwrap_or_else(||panic!("compatible native rectangle proof required: server {version:?}, renderer {local:?}, rect {native:?}"));
+            let count=u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+            for i in 0..count{let row=&raw[HEADER+i*ROW..HEADER+(i+1)*ROW];
+                let a=std::array::from_fn(|j|f64::from_le_bytes(row[j*8..j*8+8].try_into().unwrap()));
+                let word=|at:usize|u32::from_le_bytes(row[at..at+4].try_into().unwrap()) as usize;
+                let f:Feature=serde_json::from_slice(&raw[word(32)..word(32)+word(36)]).unwrap();
+                let ewkb=&raw[word(40)..word(40)+word(44)];let decision=proof.classify(ewkb,a);
+                eprintln!("NATIVE GEOS ROW: id={:?} bounds={a:?} valid={} ewkb={} head={:02x?} proof={decision:?}",f.properties.as_ref().and_then(|p|p.get("id")),row[48],ewkb.len(),&ewkb[..ewkb.len().min(9)]);
+            }
+            let (selected,count)=read(raw,bbox,false,None).unwrap_or_else(||panic!("ordinary native topology must be provable for {table}"));
             assert!(count>=5,"must prove both inclusion and hole exclusion: {count}");let mut exact=sources::postgis_geojson_data(&dsn,table,"geom",bbox).await.unwrap().geojson;canonicalize(&mut exact);
             let GeoJson::FeatureCollection(c)=&selected else{panic!("features")};let mut ids=c.features.iter().map(|f|f.properties.as_ref().unwrap()["id"].as_str().unwrap()).collect::<Vec<_>>();ids.sort_unstable();assert_eq!(ids,vec!["cross_poly","multi","multi_line","road"]);
             assert_eq!(serde_json::to_vec(&selected).unwrap(),serde_json::to_vec(&exact).unwrap(),"complete renderer geometries and typed attrs must match exact child SQL");
