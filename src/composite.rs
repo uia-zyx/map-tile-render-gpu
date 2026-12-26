@@ -432,9 +432,9 @@ async fn raster_source(s: &Shared, idx: usize, tile: Tile, gpu: bool, scale: f64
     let _permit=s.permits.clone().acquire_owned().await.map_err(|_|bad("shared raster renderer closed"))?;
     let started=Instant::now();
     let data=match layer.cfg.kind {
-        Kind::Raster=>sources::raster_tile(path,tile.bounds(),tile.size()).await,
-        Kind::Hillshade=>sources::hillshade_tile_with_settings(path,tile.bounds(),tile.size(),
-            &layer.cfg.hillshade.clone().unwrap_or_default()).await,
+        Kind::Raster=>sources::raster_tile_fresh(path,tile.bounds(),tile.size(),fresh).await,
+        Kind::Hillshade=>sources::hillshade_tile_fresh(path,tile.bounds(),tile.size(),
+            &layer.cfg.hillshade.clone().unwrap_or_default(),fresh).await,
         _=>return Err(bad("not a raster source").into()),
     };
     observability::layer_stage("expanded_raster_source",&layer.cfg.id,idx,started.elapsed(),if data.is_ok(){"ok"}else{"error"});
@@ -929,7 +929,10 @@ async fn render_png(
 async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOptions,gpu:bool,
     overrides:HashMap<usize,PreviewLayer>,wait:bool,meta_guard:Option<super::metatile::MetaGuard>,mut recovery:RecoveryMode)->ApiResult<(Arc<Vec<u8>>,bool,Option<String>)>{
     let layers = indices(s, ids)?;
-    let key = if overrides.is_empty() && !s.source_cache.parent.affects_render(s) {
+    let raster_source_cached=map_tile_render_gpu::raster_cache::configured()&&layers.iter().any(|&i|matches!(s.layers[i].cfg.kind,Kind::Raster|Kind::Hillshade));
+    // Both independent source caches retain their own source revisions/TTL.
+    // Never let an unversioned composite cache mask a refreshed source.
+    let key = if overrides.is_empty() && !s.source_cache.parent.affects_render(s) && !raster_source_cached {
         Some(tile_cache::Key::Composite {
             tile,
             gpu,

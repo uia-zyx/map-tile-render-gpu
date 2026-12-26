@@ -31,3 +31,4 @@ pub mod cuda;
 pub mod style_expr;
 
 pub mod observability;
+pub mod raster_cache;

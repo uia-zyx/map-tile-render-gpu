@@ -127,6 +127,7 @@ jobs:
           /usr/bin/python3 tests/raster_failure_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/vector_mbtiles_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/render_admission_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/raster_source_cache_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_connect_retry_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_pool_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_disk_query_cache_smoke.py target/debug/map-tile-render-gpu
