@@ -156,9 +156,10 @@ with tempfile.TemporaryDirectory() as d:
     # Same common source zoom filter; exact JSON strings and SQL null
     # semantics remain in the native query, not Rust membership comparisons.
     common_zoom={'field':'category','default_range':[0,22],'categories':{'red':[1,22]}}
-    same_zoom=[{'id':name,'style':{'point':c,'radius':5,'feature_zoom':common_zoom}}
+    same_zoom=[{'id':name,'style':{'point':c,'radius':5,'feature_zoom':copy.deepcopy(common_zoom)}}
                for name,c in [('red',red),('blue',blue)]]
     other_zoom=copy.deepcopy(same_zoom);other_zoom[1]['style']['feature_zoom']['categories']={'blue':[1,22]}
+    assert other_zoom[0]['style']['feature_zoom']!=other_zoom[1]['style']['feature_zoom']
     root_uri='/composite/0/0/0.png?layers=configured-red,configured-blue&renderer=cpu'
     root_different='/composite/0/0/0.png?layers=configured-red,configured-other&renderer=cpu'
     diff_authority=copy.deepcopy(ordinary);diff_authority['sources'][1]['source_id']='other_fixture'
