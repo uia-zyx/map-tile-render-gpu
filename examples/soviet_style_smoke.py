@@ -49,7 +49,12 @@ response=js(prefix(key),{'title':'Civilian historic topography','preset':'soviet
 assert response['applied'] and response['id']==key
 draft=response['active'];nodes={n['id']:n for n in draft['nodes']}
 assert [s['layer_id'] for s in draft['sources']]==[l['id'] for l in root_layers]
-assert all(nodes[id].get('filter') is None for id in root)
+for id in root:
+    f=nodes[id].get('filter')
+    if id=='local-poi':
+        assert f=={'op':'or','children':[{'op':'eq','column':'category','value':v} for v in ('bus_stop','tram_stop','stop_position','platform','grave_yard')]}
+    elif id=='detail-points':assert f=={'op':'eq','column':'category','value':'survey_point'}
+    else:assert f is None,id
 extra={'preset-wetland-water':'water','preset-wetland-overview-water':'overview-water'}
 assert set(nodes)==set(root)|set(extra)
 for alias,source in extra.items():

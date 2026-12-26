@@ -66,9 +66,11 @@ def classic_styles(draft, schema="public", view=None):
         "overview-places":("points",any_of("place",["country","state","region","province","city","town"]),"place"),
         "places":("points",any_of("place",["city","town","village","hamlet","suburb","quarter","neighbourhood","locality","isolated_dwelling"]),"place"),
         "trees":("points",cond("natural","tree"),"natural"),
-        "poi":("points",either(any_of("amenity",["hospital","clinic","school","place_of_worship","fuel","pharmacy"]),
-                             any_of("railway",["station","halt"]),any_of("tourism",["museum","hotel","attraction"]),
-                             any_of("natural",["peak","spring"]),cond("man_made","water_tower")),None),
+        "poi":("points",either(any_of("amenity",["hospital","clinic","school","place_of_worship","fuel","pharmacy","bench","grave_yard","library"]),
+                             any_of("railway",["station","halt","tram_stop","level_crossing"]),any_of("tourism",["museum","hotel","attraction"]),
+                             any_of("natural",["peak","spring"]),any_of("man_made",["water_tower","water_well","survey_point"]),
+                             cond("highway","bus_stop"),cond("building","church"),cond("landuse","cemetery"),
+                             any_of("historic",["monument","memorial"])),None),
     }
     trees={key:[] for key in TABLES}
     layers=[]
@@ -89,7 +91,8 @@ def classic_styles(draft, schema="public", view=None):
         for k in ("label","point_declutter"):
             if k in style:style[k].pop("priority_field",None)
         if "civil_symbols" in style:
-            # Standard tag columns/hstore have no renderer-specific kind/category.
+            # Legacy default remains simple; the historical preset explicitly
+            # reads real scalar tag columns (and optional nested hstore tags).
             style["civil_symbols"]=False
         if key=="landuse":
             style["fill"]=[0.89,0.87,0.82,1]

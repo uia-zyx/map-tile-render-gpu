@@ -174,7 +174,7 @@ export function normalizeStyle(raw:unknown):Style|null{
   if(!Number.isFinite(r.max_width_px)||r.max_width_px<.5||r.max_width_px>18||typeof r.width_from_tags!=='boolean'||r.arrows_min_zoom!==null&&(!Number.isInteger(r.arrows_min_zoom)||r.arrows_min_zoom<0||r.arrows_min_zoom>22)||!Number.isFinite(r.bridge_extra_px)||r.bridge_extra_px<0||r.bridge_extra_px>3)return null;
   value.road_options=r;
  }
- for(const k of ['road_attributes','civil_symbols_monochrome','civil_symbols_fallback'] as const){if(o[k]!==undefined){if(typeof o[k]!=='boolean')return null;if(o[k]===true)value[k]=true;}}
+ for(const k of ['road_attributes','civil_symbols_monochrome','civil_symbols_fallback','civil_symbols_historical'] as const){if(o[k]!==undefined){if(typeof o[k]!=='boolean')return null;if(o[k]===true)value[k]=true;}}
  if(o.dash===null)value.dash=null;
  else if(Array.isArray(o.dash)&&o.dash.length===2&&o.dash.every(n=>typeof n==='number'&&Number.isFinite(n)&&n>=.5&&n<=256))value.dash=[o.dash[0],o.dash[1]];
  if(o.label===null)value.label=null;
@@ -196,6 +196,7 @@ export function normalizeStyle(raw:unknown):Style|null{
  else if(o.hatch&&typeof o.hatch==='object'){const h=o.hatch as NonNullable<Style['hatch']>;if(rgba(h.color)&&Number.isFinite(h.spacing)&&h.spacing>=2&&h.spacing<=64&&Number.isFinite(h.width)&&h.width>=.5&&h.width<=8&&h.width<=h.spacing&&Number.isFinite(h.angle)&&h.angle>=0&&h.angle<=180)value.hatch={color:[...h.color],spacing:h.spacing,width:h.width,angle:h.angle};}
  if(o.civil_symbols!==undefined){if(typeof o.civil_symbols!=='boolean')return null;if(o.civil_symbols===true)value.civil_symbols=true;}
  if(o.civil_symbols===true&&o.point_asset)return null;
+ if(value.civil_symbols_historical&&(!value.civil_symbols||!value.civil_symbols_monochrome||value.civil_symbols_fallback))return null;
  if(o.point_asset===null)value.point_asset=null;
  else if(o.point_asset&&typeof o.point_asset==='object'&&!Array.isArray(o.point_asset)){
   const p={size:20,unit:'px',dpi:96,anchor:'center',angle:0,opacity:1,...o.point_asset} as NonNullable<Style['point_asset']>,px=pointAssetPixels(p);
@@ -240,7 +241,7 @@ export function topoStyle(l:Layer):Style{
  * advanced symbology valid when the basic line width changes. */
 export function mergeBasicStyle(old:Style,next:Style):Style {
  if(hasSymbolPasses(old))return structuredClone(old);
- return {...old,...next,feature_filter:old.feature_filter,expressions:old.expressions,symbol_passes:old.symbol_passes,polygon_fills:old.polygon_fills,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,spatial_mask:old.spatial_mask,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
+ return {...old,...next,feature_filter:old.feature_filter,expressions:old.expressions,symbol_passes:old.symbol_passes,polygon_fills:old.polygon_fills,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,spatial_mask:old.spatial_mask,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,civil_symbols_historical:old.civil_symbols_historical,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
 }
 // V2 stores portable templates once per browser origin and asset-dependent
 // templates per project. One JSON write is atomic with respect to storage quota.

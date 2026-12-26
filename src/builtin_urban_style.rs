@@ -57,6 +57,7 @@ pub(super) fn paint(preset:Preset,id:&str,s:&mut Style)->Result<()> {
     s.civil_symbols=false;
     s.civil_symbols_monochrome=false;
     s.civil_symbols_fallback=false;
+    s.civil_symbols_historical=false;
     s.point_outline=None;
     s.symbol=None;
     s.casing=None;

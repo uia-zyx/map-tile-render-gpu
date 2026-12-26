@@ -17,7 +17,8 @@ fn rgba(hex:u32,a:f32)->[f32;4]{[((hex>>16)&255) as f32/255.,((hex>>8)&255) as f
 pub(super) fn visibility(id:&str,visible:bool)->bool{
     let id=id.strip_prefix("overview-").unwrap_or(id);
     match id {
-        "relief"|"hillshade"|"hillshade-light"|"local-poi"|"detail-points"|"misc-lines"|"other-areas"|"barriers"=>false,
+        "relief"|"hillshade"|"hillshade-light"|"misc-lines"|"other-areas"|"barriers"=>false,
+        "local-poi"|"detail-points"=>true,
         "paper-color"|"paper-background"=>true,
         // Existing contour and spot-height layers retain the actual DEM
         // source and their original scale gates; never create a new source.
@@ -72,13 +73,19 @@ pub(super) fn paint(id:&str,s:&mut Style)->Result<()> {
         "paths"=>{s.stroke=rgba(0x71624e,0.85);s.width=0.65;s.dash=Some([3.,2.5]);},
         "admin-boundaries"=>{s.stroke=rgba(0x8e748d,0.72);s.width=0.7;s.dash=Some([6.,4.]);},
         "places"=>{s.point=dark;s.radius=if overview{1.75}else{1.5};s.point_outline=Some(PointOutline{color:paper,width:0.75});},
-        "poi"|"local-poi"|"detail-points"=>{s.point=dark;s.radius=1.65;s.point_outline=Some(PointOutline{color:paper,width:0.65});},
+        "poi"|"local-poi"|"detail-points"|"trees"=>{
+            s.point=[0.;4];s.radius=0.;
+            s.civil_symbols=true;s.civil_symbols_monochrome=true;s.civil_symbols_fallback=false;
+            s.civil_symbols_historical=true;
+            s.point_outline=Some(PointOutline{color:[1.;4],width:0.8});
+            if let Some(declutter)=&mut s.point_declutter{declutter.buffer_px=1.5;declutter.priority_field=None;}
+        },
         "heights"=>{s.point=rgba(0x755238,1.);s.radius=1.55;s.point_outline=None;},
-        "trees"=>{s.point=rgba(0x709a50,0.88);s.radius=1.45;},
         _=>{},
     }
     s.label=labels;
     if let Some(label)=s.label.as_mut(){
+        if matches!(canonical,"poi"|"local-poi"|"detail-points"){label.priority_field=None;}
         let (size,start,repeat)=match canonical{
             "places"=>(if overview{14.5}else{13.8},0,512.),
             "major-roads"=>(11.,13,380.),
@@ -106,6 +113,18 @@ pub(super) fn paint(id:&str,s:&mut Style)->Result<()> {
     s.validate()
 }
 
+/// Narrow broad managed detail selections to classes that have an original
+/// point glyph. Configured source filters remain authoritative: runtime
+/// ANDs this project predicate with the read-only catalogue predicate.
+pub(super) fn detail_symbol_filter(id:&str)->Option<FilterExpr>{
+    let exact=|value:&str|FilterExpr::Eq{column:"category".into(),value:json!(value)};
+    match id{
+        "local-poi"=>Some(FilterExpr::Or{children:["bus_stop","tram_stop","stop_position","platform","grave_yard"].into_iter().map(exact).collect()}),
+        "detail-points"=>Some(exact("survey_point")),
+        _=>None,
+    }
+}
+
 /// Additional paint leaf, not new geographic data: the source alias is
 /// exactly the configured water layer and its existing source predicate is
 /// intersected by the runtime with the typed actual wetland predicate below.
@@ -131,6 +150,17 @@ pub(super) fn wetland_overlay(node:&ProjectNode,column:&str)->Result<ProjectNode
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn exact_original_point_mark_mode_and_narrow_detail(){
+        for id in ["poi","local-poi","detail-points","trees"]{
+            let mut s=Style::default();paint(id,&mut s).unwrap();
+            assert!(s.civil_symbols&&s.civil_symbols_monochrome&&s.civil_symbols_historical&&!s.civil_symbols_fallback);
+            assert_eq!(s.radius,0.);assert_eq!(s.point_outline.unwrap().color,[1.;4]);
+        }
+        assert!(visibility("local-poi",false)&&visibility("detail-points",false));
+        assert!(detail_symbol_filter("poi").is_none());
+        for id in ["local-poi","detail-points"]{detail_symbol_filter(id).unwrap().validate().unwrap();}
+    }
     #[test]
     fn historical_palette_retains_actual_depth_and_contour_hierarchy(){
         let mut a=Style::default();let mut b=Style::default();

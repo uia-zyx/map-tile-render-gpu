@@ -191,3 +191,32 @@ The WMS denominator is not local ground scale; print frame/graticule remain
 the independent existing sheet export. A second real PBF-only test proves
 that the same style works without inventing contours. Existing projects and
 the four legacy auto-seeded presets remain unchanged.
+
+### Compact historical-inspired point marks
+
+The fresh Soviet-inspired project selects the original compact geometric
+point profile (editor: **Points → Automatic symbol by feature class →
+Compact geometric signs**). Fifteen neutral everyday-object classes use dark
+9–12 px silhouettes and a thin 0.8 px white alpha outline. This is a new,
+non-certified presentation inspired by historic cartography, not a copied
+official or tactical legend. Marker size is constant above each class's
+zoom threshold; existing source/detail gates remain in force. Circles,
+stems, rings, crosses, simple roof/rail/pedestal outlines are original
+geometry rather than picture-style POI logos.
+
+A real scalar OSM tag or nested `tags` value must match the specific
+allowlisted pair. Names, category/kind alone and proximity are not used to
+guess a point. Unknown objects get no fallback. Explicit military/bunker
+tags are excluded. Points are never derived from polygon or line centroids.
+The managed `planet_osm_point` local/detail queries are narrowed with typed
+project predicates intersected with their original configured catalogue
+filters; classic direct table style uses common scalar point tag columns
+and still needs only the three configured planet_osm geometry tables.
+Existing projects and original geographical data remain untouched.
+
+CI reads actual imported point-tag counts (including zero counts) and renders
+one actual representative for each present class with an exact id predicate,
+compares prior dot paint to the tiny silhouette and exact native WMS/XYZ
+output. A neutral dark preview background merely magnifies the actual
+rendered RGBA silhouette and reveals its non-rectangular white halo.
+Class absence is never represented by invented geography.

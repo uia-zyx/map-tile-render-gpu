@@ -603,6 +603,7 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
             style.civil_symbols = true;
             style.civil_symbols_monochrome = preset == Preset::RussianTopo;
             style.civil_symbols_fallback = id != "trees";
+            style.civil_symbols_historical = false;
             style.point_asset = None;
             None
         }
@@ -657,7 +658,14 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
         }
         let mut draft=super::live_projects::config_from_base(base,title);
         for node in &mut draft.nodes {
-            let ProjectNode::Layer{id,style,visible,opacity,..}=node else {continue;};
+            let ProjectNode::Layer{id,style,visible,opacity,filter,..}=node else {continue;};
+            if heritage {
+                if let Some(binding)=base.ids.get(id).and_then(|i|base.layers[*i].catalog_leaf.as_ref()) {
+                    if binding.source_id()=="regional" && binding.table.table=="planet_osm_point" {
+                        *filter=heritage_style::detail_symbol_filter(id);
+                    }
+                }
+            }
             *visible=if heritage{heritage_style::visibility(id,*visible)}else{urban_style::visibility(id,*visible)};
             let canonical=id.strip_prefix("overview-").unwrap_or(id);
             if matches!(canonical,"paper-color"|"paper-background"|"landuse"|"rural-settlement"|"green"|"forest"|"water"|"major-roads"|"secondary-roads"|"minor-roads"|"places"|"buildings"){*opacity=1.;}
@@ -815,6 +823,7 @@ pub(super) fn project_draft(preset: Preset, base: &Shared, title: String) -> Res
                         style.pattern = None;
                         style.point_asset = None;
                         style.civil_symbols = false;
+                        style.civil_symbols_historical = false;
                     } else {
                         if style.feature_zoom.is_none() {
                             style.feature_zoom = cfg.style.feature_zoom.clone();
