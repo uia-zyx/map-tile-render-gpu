@@ -1,6 +1,6 @@
 //! Opt-in persistent complete composite PNG cache. A private, marked
 //! directory is owned by one renderer process; no arbitrary path cleanup.
-//! Age is insertion time (not time of most recent read).
+//! Age is insertion time or oldest reused query result (not most recent read).
 use super::{tile_cache::Key, App};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -11,7 +11,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64,Ordering}},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 const MAGIC: &str = "Map Tile Studio: complete tile cache v1\n";
 const MARKER: &str = ".map-cache-format";
@@ -183,6 +183,8 @@ impl DiskCache {
         // layer order. Revisions survive restarts, while saves/rollbacks rotate.
         let bytes=serde_json::to_vec(&serde_json::to_value(draft).ok()?).ok()?;
         part(&mut h,&bytes);
+        // Operator source generation must rotate persistent PNGs as well.
+        if app.layers.iter().any(|layer|layer.dsn.is_some()){part(&mut h,&app.source_cache.source_epoch());}
         for layer in &app.layers {
             if let Some(dsn)=layer.dsn.as_deref() {
                 let db:tokio_postgres::Config=dsn.parse().ok()?;
@@ -241,10 +243,16 @@ impl DiskCache {
             Err(_)=>{i.errors+=1; self.delete(&mut i,name); i.misses+=1; None}
         }
     }
-    fn put(&self,name:&str,generation:u64,bytes:&[u8]) {
+    fn put(&self,name:&str,generation:u64,bytes:&[u8],oldest:Option<Instant>) {
         let Ok(mut i)=self.index.lock() else {return;};
         let size=bytes.len() as u64 + HEADER_BYTES;
         if generation!=self.generation.load(Ordering::Relaxed) || size>MAX_FILE || size>self.quota || !bytes.starts_with(PNG_MAGIC){return;}
+        // The reused SQL result may already be too old for disk admission.
+        // Never extend a stale image lifetime by storing it as newly rendered.
+        let at=if let Some(oldest)=oldest{
+            let age=oldest.elapsed();if age>=self.ttl{return;}
+            let Some(at)=SystemTime::now().checked_sub(age)else{return;};Some(at)
+        }else{None};
         if !self.delete(&mut i,name){return;}
         // Reserve before allocating temp space; never exceed managed quota.
         while i.entries.len()>=MAX_ENTRIES || i.bytes>self.quota-size {
@@ -253,8 +261,16 @@ impl DiskCache {
         let result=(||->Result<Entry>{
             let mut f=tempfile::Builder::new().prefix(TMP_PREFIX).rand_bytes(12).tempfile_in(&self.root)?;
             let mut digest=Sha256::new(); part(&mut digest,name.as_bytes()); digest.update(bytes);
-            f.write_all(&digest.finalize())?;f.write_all(bytes)?;f.as_file().sync_all()?;
+            f.write_all(&digest.finalize())?;f.write_all(bytes)?;
+            if let Some(at)=at{
+                // Only touch the owned managed temp file before sync/persist.
+                // Unsupported or rounded-forward mtime fails closed.
+                f.as_file().set_times(std::fs::FileTimes::new().set_modified(at))?;
+                ensure!(f.as_file().metadata()?.modified()?<=at,"cache age could not be preserved");
+            }
+            f.as_file().sync_all()?;
             let at=f.as_file().metadata()?.modified()?;
+            if oldest.is_some(){ensure!(fresh(at,self.ttl),"cache source age expired before commit");}
             f.persist_noclobber(self.root.join(name)).map_err(|_|anyhow!("cache entry collision"))?;
             Ok(Entry{size,at})
         })();
@@ -284,10 +300,14 @@ impl Binding {
         let permit=cache.io.clone().try_acquire_owned().ok()?;
         tokio::task::spawn_blocking(move||{let _permit=permit;cache.get(&name)}).await.ok().flatten()
     }
+    #[cfg(test)]
     pub(super) async fn store(&self,key:&Key,ticket:u64,bytes:Arc<Vec<u8>>) {
+        self.store_with_age(key,ticket,bytes,None).await;
+    }
+    pub(super) async fn store_with_age(&self,key:&Key,ticket:u64,bytes:Arc<Vec<u8>>,oldest:Option<Instant>) {
         let name=self.name(key);let cache=self.cache.clone();
         let Ok(permit)=cache.io.clone().try_acquire_owned() else{return;};
-        let _=tokio::task::spawn_blocking(move||{let _permit=permit;cache.put(&name,ticket,&bytes)}).await;
+        let _=tokio::task::spawn_blocking(move||{let _permit=permit;cache.put(&name,ticket,&bytes,oldest)}).await;
     }
     pub(super) async fn forget(&self,key:&Key) {
         let name=self.name(key);let cache=self.cache.clone();
@@ -381,6 +401,27 @@ mod tests{
         let c=cache(&path,1024*1024,Duration::from_millis(5),Mode::ReadWrite);
         assert!(bind(&c,'a').lookup(&key(1)).await.is_none());
         assert!(c.index.lock().unwrap().entries.is_empty());
+    }
+    #[tokio::test]
+    async fn reused_query_age_persists_and_expired_age_is_not_admitted(){
+        let d=tempfile::tempdir().unwrap();let path=d.path().join("cache");
+        let ttl=Duration::from_secs(8);
+        let c=cache(&path,1024*1024,ttl,Mode::ReadWrite);
+        let b=bind(&c,'a');let data=png();
+        let old=Instant::now().checked_sub(Duration::from_secs(3)).unwrap();
+        b.store_with_age(&key(1),b.generation(),data.clone(),Some(old)).await;
+        let file=path.join(b.name(&key(1)));
+        let modified=fs::metadata(&file).unwrap().modified().unwrap();
+        assert!(modified.elapsed().unwrap()>=Duration::from_secs(3));
+        assert_eq!(&*b.lookup(&key(1)).await.unwrap(),&*data);
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(),modified);
+        let expired=Instant::now().checked_sub(ttl).unwrap();
+        b.store_with_age(&key(2),b.generation(),data.clone(),Some(expired)).await;
+        assert!(!path.join(b.name(&key(2))).exists());
+        drop((b,c));
+        let c=cache(&path,1024*1024,Duration::from_secs(2),Mode::ReadWrite);
+        assert!(bind(&c,'a').lookup(&key(1)).await.is_none());
+        assert!(!file.exists());
     }
     #[test]
     fn unmanaged_dir_never_cleaned(){

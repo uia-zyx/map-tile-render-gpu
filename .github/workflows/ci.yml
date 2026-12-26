@@ -103,6 +103,7 @@ jobs:
           /usr/bin/python3 tests/raster_failure_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_connect_retry_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_pool_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/postgis_disk_query_cache_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_dem_http_smoke.py target/debug/map-tile-render-gpu
       - run: 'cargo test --locked --features ai-provider ai::'
       - run: 'cargo test --locked --features ai-provider ai_chat::'

@@ -42,6 +42,8 @@ impl CacheBudget {
             limit,
         })
     }
+    pub(super) fn limit(&self)->usize { self.limit }
+    pub(super) fn used(&self)->usize { self.used.load(Ordering::Relaxed) }
     fn reserve(&self, n: usize) -> bool {
         self.used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -95,15 +97,40 @@ impl<K: Eq + Hash> ByteCache<K> {
         }
     }
     pub(super) fn get_fresh(&mut self, key: &K) -> Option<Arc<Vec<u8>>> {
+        self.get_fresh_timed(key).map(|(data,_)|data)
+    }
+    pub(super) fn get_fresh_timed(&mut self,key:&K)->Option<(Arc<Vec<u8>>,Instant)> {
         let (at, data) = self.entries.get(key)?;
         if at.elapsed() < self.ttl {
-            return Some(data.clone());
+            return Some((data.clone(),*at));
         }
         let (_, expired) = self.entries.pop(key).expect("entry exists");
         self.remove_bytes(expired.capacity());
         None
     }
     pub(super) fn remove(&mut self,key:&K){if let Some((_,data))=self.entries.pop(key){self.remove_bytes(data.capacity());}}
+    pub(super) fn bytes(&self)->usize { self.bytes }
+    pub(super) fn len(&self)->usize { self.entries.len() }
+    pub(super) fn remove_where(&mut self, predicate: impl Fn(&K)->bool)->usize where K:Clone {
+        let keys:Vec<K>=self.entries.iter().filter(|(k,_)|predicate(k)).map(|(k,_)|k.clone()).collect();
+        let count=keys.len();
+        for key in keys {self.remove(&key);}
+        count
+    }
+    /// Enforce a second quota for one source without evicting other sources
+    /// solely to satisfy that source's smaller limit.
+    pub(super) fn put_scoped(&mut self,key:K,data:Arc<Vec<u8>>,limit:usize,predicate:impl Fn(&K)->bool) where K:Clone {
+        self.remove(&key);
+        let n=data.capacity();
+        if self.ttl.is_zero()||n>limit{return;}
+        let mut group_bytes=self.entries.iter().filter(|(k,_)|predicate(k)).map(|(_,(_,v))|v.capacity()).sum::<usize>();
+        while group_bytes>limit-n {
+            let oldest=self.entries.iter().filter(|(k,_)|predicate(k)).last().map(|(k,(_,v))|(k.clone(),v.capacity()));
+            let Some((old,size))=oldest else{return};
+            self.remove(&old);group_bytes-=size;
+        }
+        self.put(key,data);
+    }
     pub(super) fn put(&mut self, key: K, data: Arc<Vec<u8>>) {
         if self.ttl.is_zero() {
             return;

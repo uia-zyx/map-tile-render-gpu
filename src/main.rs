@@ -144,6 +144,7 @@ struct Layer {
     scene: Option<Arc<Scene>>,
     dsn: Option<String>,
     catalog_leaf: Option<LeafBinding>,
+    cache_source_alias: String,
 }
 enum RasterBackend {
     Wgpu(Gpu),
@@ -175,9 +176,9 @@ struct App {
     disk_write_only: bool,
     disk_tiles: Option<disk_tile_cache::Binding>,
     cache: Mutex<TilePngCache>,
-    source_cache: source_cache::SourceCache,
+    source_cache: Arc<source_cache::SourceCache>,
     source_cache_budget: Arc<CacheBudget>,
-    source_groups: Vec<usize>,
+    source_identities: Vec<Option<source_cache::SourceIdentity>>,
     diagnostics:diagnostics::DiagnosticStore,
 }
 type Shared = Arc<App>;
@@ -387,8 +388,10 @@ impl App {
                 }
             }
             ids.insert(c.id.clone(), layers.len());
+            let cache_source_alias=catalog_leaf.as_ref().map(|b|b.source_id().to_owned()).or_else(||c.dsn_env.clone()).unwrap_or_else(||c.id.clone());
             layers.push(Layer {
                 cfg: c,
+                cache_source_alias,
                 scene,
                 dsn,
                 catalog_leaf,
@@ -398,23 +401,19 @@ impl App {
             bail!("catalog tree references unknown layer id");
         }
         masks::validate_layers(&layers, &ids)?;
-        let source_groups = source_cache::source_groups(&layers);
+        let source_identities = source_cache::source_identities(&layers)?;
         let public_viewer = request_guard::public_viewer_enabled();
         let disk_cache=disk_tile_cache::DiskCache::configured(config_path,public_viewer)?;
         let disk_write_only=!public_viewer&&std::env::var("MAP_DISK_TILE_CACHE_MODE").is_ok_and(|v|v=="write");
         let cache_bytes = (if public_viewer { 16 } else { 64 }) * tile_cache::MIB;
-        let source_cache_budget = CacheBudget::new(source_cache::ALL_SOURCE_BYTES);
-        let source_cache = source_cache::SourceCache::new(
-            source_cache::configured_ttl()?,
-            source_cache_budget.clone(),
-        );
+        let (source_cache,source_cache_budget)=source_cache::SourceCache::configured()?;
         Ok(Self {
             disk_cache,
             disk_write_only,
             disk_tiles:None,
             source_cache,
             source_cache_budget,
-            source_groups,
+            source_identities,
             diagnostics:diagnostics::DiagnosticStore::default(),
             project_slug: None,
             view: conf.view,

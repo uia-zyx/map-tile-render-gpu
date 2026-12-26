@@ -392,6 +392,7 @@ fn build(
                         scene,
                         dsn,
                         catalog_leaf,
+                        cache_source_alias: source_id.clone(),
                     });
                 }
             }
@@ -447,17 +448,14 @@ fn build(
         .or(base.view);
     // Shared device and global admission budgets are intentional. Each snapshot
     // has its OWN private LRU: equal layer identifiers cannot leak tile bytes.
-    let source_groups = source_cache::source_groups(&layers);
+    let source_identities = source_cache::source_identities(&layers)?;
     Ok(Arc::new(App {
         disk_cache:base.disk_cache.clone(),
         disk_write_only:base.disk_write_only,
         disk_tiles:None,
-        source_cache: source_cache::SourceCache::new(
-            base.source_cache.ttl(),
-            base.source_cache_budget.clone(),
-        ),
+        source_cache: base.source_cache.fork(),
         source_cache_budget: base.source_cache_budget.clone(),
-        source_groups,
+        source_identities,
         diagnostics:diagnostics::DiagnosticStore::default(),
         project_slug: Some(k.to_owned()),
         view,
@@ -570,6 +568,14 @@ impl Projects {
             bind_disk_tiles(&mut app,&draft,revision.as_deref());
             Ok((app,json!({"id":k,"active":draft,"applied":true,"revision":revision})))
         }).await.map_err(|e|fail(e.into()))??;
+        let mut app=app;
+        if !create {
+            if let Some(previous)=cache.peek(key) {
+                if let Some(owned)=Arc::get_mut(&mut app) {
+                    owned.source_cache=previous.source_cache.clone();
+                }
+            }
+        }
         cache.put(key.to_owned(), app);
         Ok(value)
     }
@@ -737,6 +743,14 @@ async fn scoped_health(
     AxPath(k): AxPath<String>,
 ) -> ApiResult<Json<Value>> {
     Ok(super::health(State(s.get(&k).await?)).await)
+}
+async fn scoped_query_cache_clear(State(s):State<Service>,AxPath((k,id)):AxPath<(String,String)>)->ApiResult<Response>{
+    if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"query cache management disabled".into()));}
+    let app=s.get(&k).await?;
+    let idx=*app.ids.get(&id).ok_or_else(||ApiError(StatusCode::NOT_FOUND,"unknown project layer".into()))?;
+    let identity=app.source_identities[idx].ok_or_else(||bad("selected layer has no PostGIS source"))?;
+    let removed=app.source_cache.invalidate_source(identity);
+    Ok(no_store(Json(json!({"removed":removed,"complete":true})).into_response()))
 }
 async fn scoped_disk_cache_clear(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Response>{
     if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"disk cache management disabled".into()));}
@@ -1026,6 +1040,7 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         .route("/api/projects/{slug}/terrain/derive", post(scoped_terrain_derive).layer(DefaultBodyLimit::max(4096)))
         .route("/api/projects/{slug}/healthz", get(scoped_health))
         .route("/api/projects/{slug}/cache/clear", post(scoped_disk_cache_clear))
+        .route("/api/projects/{slug}/query-cache/clear/{id}", post(scoped_query_cache_clear))
         .route("/api/projects/{slug}/sources", get(scoped_sources))
         .route(
             "/api/projects/{slug}/available-sources",
@@ -2011,27 +2026,56 @@ mod tests {
             }
             eprintln!("real PostGIS query cache scope {slug}: {m}");
         }
-        // Re-activation replaces the cache namespace even if the draft is unchanged.
+        // A saved style revision discards PNGs, not exact source-query values.
         let path = "/api/projects/first";
-        assert_eq!(
-            call(&routes, "PUT", path, Some(draft.clone())).await.0,
-            StatusCode::OK
-        );
-        let (_, raw) = call(&routes, "GET", &format!("{path}/healthz"), None).await;
-        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"], 0);
-        assert_eq!(
-            call(
-                &routes,
-                "GET",
-                &format!("{path}/composite/0/0/0.png?layers=a,b,c&priorities=0,1,2&renderer=cpu"),
-                None
-            )
-            .await
-            .0,
-            StatusCode::OK
-        );
-        let (_, raw) = call(&routes, "GET", &format!("{path}/healthz"), None).await;
-        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"], 2);
+        let mut styled=draft.clone();
+        styled["nodes"][0]["style"]["point"]=json!([1,1,0,1]);
+        assert_eq!(call(&routes,"PUT",path,Some(styled.clone())).await.0,StatusCode::OK);
+        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
+        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"],2);
+        let single=format!("{path}/composite/0/0/0.png?layers=a&renderer=cpu");
+        let (st,paint)=call(&routes,"GET",&single,None).await;
+        assert_eq!(st,StatusCode::OK);
+        assert!(image::load_from_memory(&paint).unwrap().to_rgba8().pixels().any(|p|p.0==[255,255,0,255]));
+        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
+        let stats=value(&raw)["postgis_query_cache"].clone();
+        assert_eq!(stats["queries_completed"],2,"style-only revision executed SQL: {stats}");
+        assert_eq!(stats["hits"],5);
+        // A new effective filter is a new query even for the same source.
+        styled["nodes"][0]["filter"]=json!({"op":"eq","column":"id","value":"C"});
+        assert_eq!(call(&routes,"PUT",path,Some(styled.clone())).await.0,StatusCode::OK);
+        let (st,empty)=call(&routes,"GET",&single,None).await;
+        assert_eq!(st,StatusCode::OK);
+        assert!(image::load_from_memory(&empty).unwrap().to_rgba8().pixels().all(|p|p[3]==0));
+        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
+        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"],3);
+        // Explicit fresh must query despite a present result and preserve exact PNG.
+        let (st,fresh)=call(&routes,"POST",&format!("{path}/composite/0/0/0.png"),Some(json!({"layers":[{"id":"a"}],"renderer":"cpu","recover_sources":true,"fresh":true}))).await;
+        assert_eq!(st,StatusCode::OK);assert_eq!(fresh,empty);
+        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
+        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"],4);
+        // Different project source alias must not reuse bytes even for the same table.
+        styled["sources"].as_array_mut().unwrap().push(json!({"kind":"catalog","id":"other","source_id":"fixture","table_id":"places"}));
+        styled["nodes"][0]["source_id"]=json!("other");
+        assert_eq!(call(&routes,"PUT",path,Some(styled.clone())).await.0,StatusCode::OK);
+        assert_eq!(call(&routes,"GET",&single,None).await.1,empty);
+        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
+        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"],5);
+        assert_eq!(value(&raw)["postgis_query_cache"]["entries"],4);
+        let (st,raw)=call(&routes,"POST",&format!("{path}/query-cache/clear/a"),Some(json!({}))).await;
+        assert_eq!(st,StatusCode::OK);assert_eq!(value(&raw)["removed"],1);
+        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
+        assert_eq!(value(&raw)["postgis_query_cache"]["entries"],3);
+        // Reset only PNG cache by reactivation. Other-source bytes were removed,
+        // old-source and other-project query bytes remain isolated and available.
+        styled["title"]=json!("after targeted query clear");
+        assert_eq!(call(&routes,"PUT",path,Some(styled)).await.0,StatusCode::OK);
+        assert_eq!(call(&routes,"GET",&single,None).await.1,empty);
+        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
+        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"],6);
+        let (_,raw)=call(&routes,"GET","/api/projects/second/healthz",None).await;
+        assert_eq!(value(&raw)["postgis_query_cache"]["entries"],2);
+        eprintln!("QUERY CACHE STYLE/REVISION/FRESH/FILTER/SOURCE INVALIDATION PASS");
         // Unknown but syntactically valid column fails at the DB metadata gate.
         // Repeat failures must make two actual attempts, not cache errors.
         let broken = "/api/projects/broken";
@@ -2127,8 +2171,8 @@ mod tests {
             let after = cached_end.unwrap();
             assert_eq!(
                 after - before,
-                6,
-                "actual server spatial SELECT count (two per new snapshot)"
+                8,
+                "actual server spatial SELECT count (four initial, four filter/fresh/alias/clear; zero for style)"
             );
             eprintln!(
                 "pg_stat_statements spatial SELECT delta: {}",
@@ -2143,6 +2187,23 @@ mod tests {
                 "pg_stat_statements disabled query-pair spatial SELECT delta: {disabled_count}"
             );
         }
+        let write_before=spatial_calls(&stats_client).await;
+        let mut write_app=App::new(&config).await.unwrap();
+        write_app.source_cache=source_cache::SourceCache::write_only_for_test(std::time::Duration::from_secs(30),write_app.source_cache_budget.clone());
+        let write_routes=router(ProjectStore::new(Some(dir.path().join("write-projects"))).unwrap(),Arc::new(write_app));
+        let write_path="/api/projects/write";
+        assert_eq!(call(&write_routes,"POST",write_path,Some(json!({"title":"write","clone_configured":false}))).await.0,StatusCode::OK);
+        assert_eq!(call(&write_routes,"PUT",write_path,Some(draft)).await.0,StatusCode::OK);
+        for (i,p) in ["0,1,2","1,0,2"].into_iter().enumerate(){
+            let (st,raw)=call(&write_routes,"GET",&format!("{write_path}/composite/0/0/0.png?layers=a,b,c&priorities={p}&renderer=cpu"),None).await;
+            assert_eq!(st,StatusCode::OK);assert_eq!(raw,cached_pngs[i]);
+        }
+        let (_,raw)=call(&write_routes,"GET",&format!("{write_path}/healthz"),None).await;
+        let stats=value(&raw)["postgis_query_cache"].clone();
+        assert_eq!(stats["mode"],"write");assert_eq!(stats["entries"],2);
+        assert_eq!(stats["queries_completed"],6);assert_eq!(stats["hits"],0);
+        if let Some(before)=write_before{assert_eq!(spatial_calls(&stats_client).await.unwrap()-before,6);}
+        eprintln!("QUERY CACHE WRITE-ONLY SQL PASS: writes two keys, reads zero, six actual queries");
     }
     #[tokio::test]
     async fn project_catalog_real_readonly_fixture_if_configured() {

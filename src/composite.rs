@@ -156,8 +156,8 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
     result.map_err(|e|{let kind=e.downcast_ref::<SourceFailure>().map(|f|f.0);let strict=fail(e);match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}})
 }
 #[derive(Clone,Copy,Default)]
-struct RecoveryMode{enabled:bool,fresh:bool}
-struct RenderOutcome{image:image::RgbaImage,report:Option<diagnostics::Report>}
+struct RecoveryMode{enabled:bool,fresh:bool,fresh_raster:bool,track_source_age:bool}
+struct RenderOutcome{image:image::RgbaImage,report:Option<diagnostics::Report>,oldest_query_hit:Option<Instant>}
 enum PendingSource{
     Ready(usize,i32,Option<Arc<Scene>>,Option<(Arc<Vec<u8>>,Duration)>,Style,f32,BlendMode),
     Omitted{idx:usize,kind:SourceFailureKind,source_idx:usize},
@@ -505,7 +505,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 && cfg.scale_range().includes(scale)
         }).collect::<Vec<_>>();
     let requested=requests.len();let mut issues=Vec::new();
-    let memo=recovery.enabled.then(||Arc::new(source_cache::FailureMemo::default()));
+    let memo=(recovery.enabled||recovery.track_source_age).then(||Arc::new(source_cache::FailureMemo::default()));
     let pending = stream::iter(requests)
         .map(|(idx, priority)| {
             let meta_guard=meta_guard.clone();let memo=memo.clone();
@@ -530,7 +530,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                     let raster = SourceTask(tokio::spawn(observability::inherited(async move {
                         let _meta_guard=meta_guard;
                         let started = Instant::now();
-                        let result=raster_source(&source,idx,tile,gpu,scale,recovery.fresh).await.map(|bytes|(bytes,started.elapsed()));
+                        let result=raster_source(&source,idx,tile,gpu,scale,recovery.fresh||recovery.fresh_raster).await.map(|bytes|(bytes,started.elapsed()));
                         Ok::<_,ApiError>(result)
                     }))).join().await?;
                     match raster {
@@ -579,7 +579,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 Some(bytes)
             } else {
                 let started = Instant::now();
-                let bytes = match raster_source(s,idx,tile,gpu,scale,recovery.fresh).await{
+                let bytes = match raster_source(s,idx,tile,gpu,scale,recovery.fresh||recovery.fresh_raster).await{
                     Ok(bytes)=>bytes,
                     Err(error)=>{if recovery.enabled{if let Some((kind,source_idx))=error.recoverable(){issues.push(layer_issue(s,idx,source_idx,kind));continue;}}return Err(error.strict());}
                 };
@@ -789,7 +789,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
     let backend=if gpu{s.backend.as_str()}else{"cpu"};
     stages.detailed_report(profile_started.elapsed(),painted,backend,issues.len(),requested);
     let report=if issues.is_empty(){None}else{Some(diagnostics::Report::new(diagnostics::DiagnosticTile{z:tile.z,x:tile.x,y:tile.y},requested,requested.checked_sub(issues.len()).ok_or_else(||bad("invalid partial render count"))?,issues).ok_or_else(||bad("invalid partial render report"))?)};
-    Ok(RenderOutcome{image,report})
+    Ok(RenderOutcome{image,report,oldest_query_hit:memo.as_ref().and_then(|m|m.oldest_hit())})
 }
 
 pub(super) async fn composite_xyz(
@@ -865,7 +865,7 @@ pub(super) async fn composite_preview(
     if req.fresh&&!req.recover_sources{return Err(bad("fresh requires recover_sources"));}
     if req.recover_sources{
         if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"partial preview disabled in public viewer".into()));}
-        let (bytes,hit,receipt)=render_png_outcome(&s,tile,&ids,&opts,gpu,overrides,false,None,RecoveryMode{enabled:true,fresh:req.fresh}).await?;
+        let (bytes,hit,receipt)=render_png_outcome(&s,tile,&ids,&opts,gpu,overrides,false,None,RecoveryMode{enabled:true,fresh:req.fresh,..Default::default()}).await?;
         let mut response=composite_response(bytes.as_ref().clone(),hit);
         if let Some(id)=receipt{response.headers_mut().insert("x-map-partial",header::HeaderValue::from_static("true"));response.headers_mut().insert("x-map-diagnostic",header::HeaderValue::from_str(&id).map_err(bad)?);}
         return Ok(response);
@@ -971,8 +971,14 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         if let Some((disk,k))=persistent{disk.forget(k).await;}
     }
     let ticket=persistent.map(|(disk,_)|disk.generation());
-    // Disk misses must fetch source data rather than renew the TTL of a stale RAM hit.
-    if persistent.is_some(){recovery.fresh=true;}
+    // Default remains conservative: a disk miss fetches all source data.
+    // Opt-in query reuse keeps raster reads fresh and caps the persistent
+    // PNG's age at the oldest actual cached query result used in this render.
+    if persistent.is_some(){
+        if !recovery.fresh && s.source_cache.disk_miss_reuse(){
+            recovery.fresh_raster=true;recovery.track_source_age=true;
+        }else{recovery.fresh=true;}
+    }
     let render = shared_tile_preview_outcome(s,tile,ids,opts,gpu,&overrides,super::scale_visibility::xyz(tile.z),meta_guard.clone(),recovery);
     let outcome = if wait {
         render.await?
@@ -986,7 +992,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
                 )
             })??
     };
-    let RenderOutcome{image:img,report}=outcome;
+    let RenderOutcome{image:img,report,oldest_query_hit}=outcome;
     let png_stage=observability::Stage::start("composite_png");
     let bytes = tokio::task::spawn_blocking(move || {
         // Cancellation must not release a still-running PNG encoder's slot.
@@ -1010,7 +1016,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         if let Some((disk,k))=persistent{disk.forget(k).await;}
         Some(s.diagnostics.record(report))
     }else{
-        if let (Some((disk,k)),Some(ticket))=(persistent,ticket){disk.store(k,ticket,bytes.clone()).await;}
+        if let (Some((disk,k)),Some(ticket))=(persistent,ticket){disk.store_with_age(k,ticket,bytes.clone(),oldest_query_hit).await;}
         else if let Some(key)=key{s.cache.lock().unwrap().put(key,bytes.clone());}
         None};
     Ok((bytes,false,receipt))
