@@ -5,9 +5,17 @@ from PIL import Image
 binary=pathlib.Path(sys.argv[1]).resolve();container=sys.argv[2]
 def xy(z):
  return int((37.6031+180)/360*(1<<z)),int((1-math.asinh(math.tan(math.radians(54.2031)))/math.pi)/2*(1<<z))
-def stats():
+def stats(dense=False):
  sql="SELECT COALESCE(sum(calls),0) FROM pg_stat_statements WHERE query LIKE '%WITH search AS MATERIALIZED%' AND query NOT LIKE '%pg_stat_statements%'"
+ if dense:sql+=" AND query LIKE '%parent_dense%'"
  return int(subprocess.check_output(['docker','exec',container,'psql','-XAt','-U','postgres','-d','map_test','-c',sql]).strip())
+def wait_exact_stats(target,dense=False):
+ end=time.monotonic()+2.
+ value=stats(dense)
+ while value<target and time.monotonic()<end:
+  time.sleep(.05);value=stats(dense)
+ assert value==target,(value,target,dense)
+ return value
 def alpha(png):return Image.open(io.BytesIO(png)).convert('RGBA').getchannel('A').getbbox()
 with tempfile.TemporaryDirectory() as work:
  root=pathlib.Path(work)
@@ -18,13 +26,16 @@ with tempfile.TemporaryDirectory() as work:
  (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers}))
  with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
  base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_TILE_TEST_POSTGIS_DSN'}
- env.update(MAP_CONFIG=str(root/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_POSTGIS_QUERY_CACHE_TTL_SECS='0',MAP_POSTGIS_PARENT_ZOOM='1,4,8,12,14',MAP_POSTGIS_PARENT_MAX_ZOOM='20',MAP_POSTGIS_PARENT_TTL_SECS='300',MAP_POSTGIS_PARENT_DISK_DIR=str(root/'parent-cache'),MAP_POSTGIS_PARENT_DISK_MAX_MIB='64',MAP_POSTGIS_QUERY_CACHE_EPOCH='multiband-fixture-1',MAP_DISK_TILE_CACHE_MODE='off')
- def get(path):
+ env.update(MAP_CONFIG=str(root/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_POSTGIS_QUERY_CACHE_TTL_SECS='0',MAP_POSTGIS_PARENT_ZOOM='1,4,8,12,14',MAP_POSTGIS_PARENT_MAX_ZOOM='20',MAP_POSTGIS_PARENT_TTL_SECS='300',MAP_POSTGIS_PARENT_DISK_DIR=str(root/'parent-cache'),MAP_POSTGIS_PARENT_DISK_MAX_MIB='64',MAP_POSTGIS_QUERY_CACHE_EPOCH='multiband-fixture-1',MAP_DISK_TILE_CACHE_MODE='off',MAP_LOG_LEVEL='debug',MAP_LOG_FORMAT='json')
+ env.pop('RUST_LOG',None)
+ def get(path,with_id=False):
   try:
-   with urllib.request.urlopen(base+path,timeout=65) as r:return r.read()
+   with urllib.request.urlopen(base+path,timeout=65) as r:
+    raw=r.read()
+    return (raw,int(r.headers['X-Map-Request-Id'])) if with_id else raw
   except urllib.error.HTTPError as e:raise AssertionError((path,e.code,e.read()[:500])) from e
- def tile(id,z):
-  x,y=xy(z);return get(f'/tiles/{id}/{z}/{x}/{y}.png?renderer=cpu')
+ def tile(id,z,with_id=False):
+  x,y=xy(z);return get(f'/tiles/{id}/{z}/{x}/{y}.png?renderer=cpu',with_id)
  def health():return json.loads(get('/healthz'))['postgis_query_cache']['parent']
  def composite(id,z):
   x,y=xy(z);return get(f'/composite/{z}/{x}/{y}.png?layers={id}&renderer=cpu')
@@ -53,8 +64,16 @@ with tempfile.TemporaryDirectory() as work:
     if z in (6,7):
      before=stats();png=tile('latent',z);assert alpha(png) and stats()==before,(z,health())
      snapshots.append(('latent',z,png))
-   before=stats();prev=health();png=tile('dense',18);assert alpha(png);p=health()
-   assert stats()-before==2 and p['adaptive_loads']==prev['adaptive_loads']+1 and p['adaptive_hits']==prev['adaptive_hits']+1 and p['complete_blocks']==prev['complete_blocks']+1,(before,stats(),prev,p)
+   before=stats();dense_before=stats(True);prev=health();png,rid=tile('dense',18,True);assert alpha(png);p=health()
+   # Native stats are exact, with a bounded visibility wait after the rejected
+   # parent transaction. Also independently require both completed spatial
+   # SQL round trips for this request, the actual budget rejection and split.
+   assert wait_exact_stats(before+2)==before+2 and wait_exact_stats(dense_before+2,True)==dense_before+2
+   assert p['adaptive_loads']==prev['adaptive_loads']+1 and p['adaptive_hits']==prev['adaptive_hits']+1 and p['complete_blocks']==prev['complete_blocks']+1 and p['loads_started']==prev['loads_started']+2,(before,stats(),prev,p)
+   log.flush();log.seek(0);events=[json.loads(line) for line in log if line.lstrip().startswith('{')];log.seek(0,os.SEEK_END)
+   fields=[e['fields'] for e in events if e.get('target')=='map_observability' and e.get('fields',{}).get('request_id')==rid]
+   assert sum(f.get('stage')=='postgis_query' and f.get('outcome')=='ok' for f in fields)==2,fields
+   assert any(f.get('message')=='postgis_budget' and f.get('selected_features')==8001 for f in fields),fields
    snapshots.append(('dense',18,png));before=stats()
    for z in (19,20):
     png=tile('dense',z);assert alpha(png) and stats()==before,(z,health());snapshots.append(('dense',z,png))

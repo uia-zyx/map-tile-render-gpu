@@ -260,7 +260,9 @@ jobs:
           # compare actual SQL execution plans and retained output at coarse zoom.
           /usr/bin/python3 ../tools/start_renderer.py --example --stop --project-name "$COMPOSE_PROJECT_NAME"
           export OSM_PBF="$dir/tula.osm.pbf" DEM_MODE=off IMPORT_MODE=replace OSM_NODE_STORE=postgres
-          docker compose -f compose.import.yml run --rm -T importer
+          # Large-mode configuration from the earlier flat-node fixture still
+          # requires the launcher's measured PostgreSQL free-space preflight.
+          /usr/bin/python3 ../tools/start_renderer.py --example --import-only --skip-build --project-name "$COMPOSE_PROJECT_NAME"
           oblast=$(generation)
           docker compose up -d --no-deps --force-recreate renderer
           for i in {1..120}; do curl -fsS localhost:18082/healthz >/dev/null && break; sleep 2; done
