@@ -12,6 +12,9 @@ on:
       - 'tests/collar_http_smoke.py'
       - 'tests/large_wms_http_smoke.py'
       - 'src/wms.rs'
+      - 'src/builtin.rs'
+      - 'src/builtin_heritage_style.rs'
+      - 'src/builtin_historical_catalog.rs'
 jobs:
   full-region:
     runs-on: ubuntu-latest

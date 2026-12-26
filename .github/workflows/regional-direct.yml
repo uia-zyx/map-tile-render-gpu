@@ -7,6 +7,9 @@ on:
       - ".github/workflows/regional-direct.yml"
       - "src/catalog.rs"
       - "src/sources.rs"
+      - "src/builtin.rs"
+      - "src/builtin_heritage_style.rs"
+      - "src/builtin_historical_catalog.rs"
   pull_request:
     paths:
       - "examples/**"
@@ -14,6 +17,9 @@ on:
       - ".github/workflows/regional-direct.yml"
       - "src/catalog.rs"
       - "src/sources.rs"
+      - "src/builtin.rs"
+      - "src/builtin_heritage_style.rs"
+      - "src/builtin_historical_catalog.rs"
 permissions:
   contents: read
 jobs:
