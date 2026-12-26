@@ -934,6 +934,7 @@ pub struct DeclaredContourMetadata {
 pub struct Scene {
     tree: RTree<Item>,
     metadata: SceneMetadata,
+    _large_source_budget:Option<Arc<crate::sources::LargeTileBudget>>,
 }
 /// Only caller-approved scalar fields; no IDs, nested tag dictionaries,
 /// foreign members or arbitrary raw source properties.
@@ -1034,7 +1035,8 @@ mod mvt_geometry_tests {
     }
 }
 impl Scene {
-    pub fn new(json: GeoJson) -> Result<Self> {
+    pub fn new(json: GeoJson) -> Result<Self> {Self::new_reserved(json,None)}
+    pub fn new_reserved(json:GeoJson,reservation:Option<Arc<crate::sources::LargeTileBudget>>)->Result<Self>{
         let feature_count = match &json {
             GeoJson::Geometry(_) => 1,
             GeoJson::Feature(f) => usize::from(f.geometry.is_some()),
@@ -1141,6 +1143,7 @@ impl Scene {
         };
         Ok(Self {
             tree: RTree::bulk_load(items),
+            _large_source_budget:reservation,
             metadata: SceneMetadata {
                 geometry_type,
                 feature_count,
@@ -1160,7 +1163,7 @@ impl Scene {
         let vertices=|i:&Item|match &i.shape{Shape::Point(_)=>1,Shape::Line(l)=>l.len(),Shape::Polygon{rings,..}=>rings.iter().map(Vec::len).sum()};
         let mut total=0usize;
         for (tree,shift) in [(&self.tree,0),(&overlay.tree,offset)] {for i in tree.iter(){total=total.saturating_add(vertices(i));if total>MAX_VERTICES{return Err(anyhow::Error::new(crate::source_failure::SourceFailure(crate::source_failure::SourceFailureKind::FeatureBudget)).context("source has too many vertices"));}let mut item=i.clone();item.order=item.order.saturating_add(shift);items.push(item);}}
-        Ok(Self{tree:RTree::bulk_load(items),metadata:SceneMetadata{geometry_type:if a.geometry_type=="Unknown"{b.geometry_type}else{a.geometry_type},feature_count:a.feature_count+b.feature_count,point_parts:a.point_parts+b.point_parts,line_parts:a.line_parts+b.line_parts,polygon_parts:a.polygon_parts+b.polygon_parts}})
+        Ok(Self{tree:RTree::bulk_load(items),_large_source_budget:self._large_source_budget.clone(),metadata:SceneMetadata{geometry_type:if a.geometry_type=="Unknown"{b.geometry_type}else{a.geometry_type},feature_count:a.feature_count+b.feature_count,point_parts:a.point_parts+b.point_parts,line_parts:a.line_parts+b.line_parts,polygon_parts:a.polygon_parts+b.polygon_parts}})
     }
     pub fn metadata(&self) -> SceneMetadata {
         self.metadata

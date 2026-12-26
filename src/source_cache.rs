@@ -365,9 +365,21 @@ pub(super) async fn fetch_diagnostic(
     fetch_diagnostic_with_tile(app,idx,bbox,zoom,mask_filter,fresh,memo,None).await
 }
 pub(super) async fn fetch_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>)->Result<geojson::GeoJson,SourceRenderFailure>{
-    fetch_group_diagnostic_with_tile(app,idx,bbox,zoom,mask_filter,fresh,memo,tile,None,None).await
+    fetch_group_diagnostic_with_tile(app,idx,bbox,zoom,mask_filter,fresh,memo,tile,None,None).await.map(|v|v.json)
 }
-pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>,group:Option<&GroupBatch>,style:Option<&map_tile_render_gpu::geometry::Style>)->Result<geojson::GeoJson,SourceRenderFailure>{
+/// Render-only payload carries a large geometry reservation across scene
+/// construction; ordinary inspector/mask/MVT callers never request it.
+pub(super) struct FetchedVector{
+    json:geojson::GeoJson,
+    reservation:Option<Arc<sources::LargeTileBudget>>,
+}
+impl FetchedVector{
+    pub(super) fn plain(json:geojson::GeoJson)->Self{Self{json,reservation:None}}
+    pub(super) fn into_scene(self)->anyhow::Result<map_tile_render_gpu::geometry::Scene>{
+        map_tile_render_gpu::geometry::Scene::new_reserved(self.json,self.reservation)
+    }
+}
+pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>,group:Option<&GroupBatch>,style:Option<&map_tile_render_gpu::geometry::Style>)->Result<FetchedVector,SourceRenderFailure>{
     let l = &app.layers[idx];
     let source_started = std::time::Instant::now();
     let dsn = l
@@ -393,14 +405,14 @@ pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:
     // Neither a parent hit nor an uncertain membership enters exact cache.
     if !fresh {if let Some(tile)=tile{if let Some((j,at))=cache.parent.fetch(app,idx,tile,bbox,key.selection.as_ref()).await{
         if let Some(memo)=memo{memo.record_oldest_hit(at);}
-        super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"parent_cache_hit");return Ok(j);
+        super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"parent_cache_hit");return Ok(FetchedVector::plain(j));
     }}}
     if !fresh && cache.readable() {
         if let Some((bytes,at)) = cache.lookup_timed(&key) {
             if let Some(memo)=memo{memo.record_oldest_hit(at);}
             cache.hits.fetch_add(1, Ordering::Relaxed);
             super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"cache_hit");
-            return sources::parse_postgis_tile(&bytes).map_err(|e|SourceRenderFailure::Fatal(fail(e)));
+            return sources::parse_postgis_tile(&bytes).map(FetchedVector::plain).map_err(|e|SourceRenderFailure::Fatal(fail(e)));
         }
     }
     let lock = cache.readable().then(|| cache.join(&key));
@@ -416,7 +428,7 @@ pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:
             if let Some(memo)=memo{memo.record_oldest_hit(at);}
             cache.hits.fetch_add(1, Ordering::Relaxed);
             super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"cache_hit");
-            return sources::parse_postgis_tile(&bytes).map_err(|e|SourceRenderFailure::Fatal(fail(e)));
+            return sources::parse_postgis_tile(&bytes).map(FetchedVector::plain).map_err(|e|SourceRenderFailure::Fatal(fail(e)));
         }
     }
     if fresh{cache.clear_timeout(&key);}
@@ -437,13 +449,16 @@ pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:
                 }
                 if let Some(memo)=memo{memo.record_oldest_hit(at);}
                 super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"group_query_member");
-                return Ok(j);
+                return Ok(FetchedVector::plain(j));
             }
         }
     }
     let ticket=cache.generation.load(Ordering::Relaxed);
     cache.queries.fetch_add(1, Ordering::Relaxed);
     let response = if let Some(binding) = &l.catalog_leaf {
+        if style.is_some() && l.overlay.is_none() && mask_filter.is_none(){
+            sources::postgis_overview_render_data(dsn,&binding.table,bbox,binding.filter.as_ref(),zoom,l.cfg.postgis_simplify_m,overview_bbox_area).await
+        }else{
         sources::postgis_overview_data(
             dsn,
             &binding.table,
@@ -454,6 +469,7 @@ pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:
             overview_bbox_area,
         )
         .await
+        }
     } else {
         sources::postgis_geojson_zoom_data(
             dsn,
@@ -484,12 +500,12 @@ pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:
     // Catalog-bound output has the same deterministic feature order in
     // independent and batched reads, including disabled auto-batch mode.
     // SQL without ORDER BY previously offered no stable row ordering.
-    if cache.parent.enabled()||l.catalog_leaf.is_some(){super::parent_vector_cache::canonicalize(&mut data.geojson);data.bytes=serde_json::to_vec(&data.geojson).map_err(|e|SourceRenderFailure::Fatal(fail(e.into())))?;}
+    if cache.parent.enabled()||l.catalog_leaf.is_some(){super::parent_vector_cache::canonicalize(&mut data.geojson);if data.cacheable{data.bytes=serde_json::to_vec(&data.geojson).map_err(|e|SourceRenderFailure::Fatal(fail(e.into())))?;}}
     cache.clear_timeout(&key);
     cache.completed.fetch_add(1, Ordering::Relaxed);
     super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),if fresh{"fresh"}else{"cache_miss"});
-    cache.store(key,ticket,Arc::new(data.bytes));
-    Ok(data.geojson)
+    if data.cacheable{cache.store(key,ticket,Arc::new(data.bytes));}
+    Ok(FetchedVector{json:data.geojson,reservation:data.large_budget})
 }
 
 #[cfg(test)]

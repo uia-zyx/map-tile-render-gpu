@@ -601,7 +601,7 @@ impl App {
                     let dynamic = if local.is_none() {
                         if let Some(settings)=&l.cfg.vector_mbtiles {
                             let path=l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?;
-                            Some(vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?)
+                            Some(source_cache::FetchedVector::plain(vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?))
                         }else{
                         let bbox = tile.lonlat_bounds(s.query_padding_for_zoom(tile.z));
                         let j = source_cache::fetch_group_diagnostic_with_tile(
@@ -651,7 +651,7 @@ impl App {
                         let geometry_started=std::time::Instant::now();
                         let scene = match local {
                             Some(s) => s,
-                            None => Arc::new(merge_drawing_scene(Scene::new(dynamic.context("missing dynamic vector source")?)?,overlay.as_ref())?),
+                            None => Arc::new(merge_drawing_scene(dynamic.context("missing dynamic vector source")?.into_scene()?,overlay.as_ref())?),
                         };
                         let (mut base, mut geometry_style) = (None, s.clone());
                         if let Some(p) = &s.pattern {
