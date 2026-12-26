@@ -34,7 +34,7 @@ fn xml_response(body:String,status:StatusCode)->Response {
 fn xml_response_type(body:String,status:StatusCode,mime:&'static str)->Response {
     (status,[(header::CONTENT_TYPE,mime),(header::CACHE_CONTROL,"no-store")],body).into_response()
 }
-fn exception(code:&str,locator:&str,message:&str,status:StatusCode)->Response {
+pub(crate) fn exception(code:&str,locator:&str,message:&str,status:StatusCode)->Response {
     xml_response(format!(r#"<?xml version="1.0" encoding="UTF-8"?><ows:ExceptionReport xmlns:ows="http://www.opengis.net/ows/1.1" version="1.0.0" xml:lang="en"><ows:Exception exceptionCode="{code}" locator="{locator}"><ows:ExceptionText>{}</ows:ExceptionText></ows:Exception></ows:ExceptionReport>"#,xml(message)),status)
 }
 pub(super) fn scope_wmts_error(err:ApiError)->Response{

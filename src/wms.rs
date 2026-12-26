@@ -21,7 +21,7 @@ use serde::{Deserialize,Serialize};
 use tokio::sync::OnceCell;
 use tokio::io::AsyncReadExt;
 
-const SMALL_MAX_DIM: u32 = 2048;
+pub(crate) const SMALL_MAX_DIM: u32 = 2048;
 const MAX_DIM: u32 = 10000;
 const MAX_LARGE_TILES: usize = 4096;
 const MAX_LARGE_LAYER_TILES: usize = 65536;
@@ -83,7 +83,7 @@ fn xml_response(body: String, status: StatusCode) -> Response {
     )
         .into_response()
 }
-fn exception(version: &str, code: &str, text: &str, status: StatusCode) -> Response {
+pub(crate) fn exception(version: &str, code: &str, text: &str, status: StatusCode) -> Response {
     let v = if version == "1.1.1" { "1.1.1" } else { "1.3.0" };
     let ns = if v == "1.3.0" {
         r#" xmlns="http://www.opengis.net/ogc""#

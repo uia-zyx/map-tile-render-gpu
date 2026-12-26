@@ -1,3 +1,4 @@
+mod admission;
 mod ai;
 mod ai_agent;
 mod ai_chat;
@@ -428,7 +429,7 @@ impl App {
             software,
             hardware_confirmed,
             permits: Arc::new(Semaphore::new(if public_viewer { 2 } else { 8 })),
-            wms_permits: Arc::new(Semaphore::new(2)),
+            wms_permits: Arc::new(Semaphore::new(admission::active_limit())),
             ai: ai::AiService::from_env(),
             patterns,
             export_permits: Arc::new(Semaphore::new(1)),
@@ -734,7 +735,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":{"linked_styles":true,"project_palettes":true,"style_expressions":true,"symbol_passes":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
+        serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"render_admission":admission::snapshot(),"style_features":{"linked_styles":true,"project_palettes":true,"style_expressions":true,"symbol_passes":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS}}),
     )
 }
 async fn label_font_catalog() -> Json<Vec<labels::FontCatalogEntry>> {
@@ -886,6 +887,7 @@ async fn main() -> Result<()> {
     let config = std::env::var("MAP_CONFIG").unwrap_or_else(|_| "config.json".into());
     validate_public_storage()?;
     wms::configure_workers()?;
+    admission::configure()?;
     let request_policy = request_guard::RequestPolicy::from_env()?;
     let app = Arc::new(App::new(Path::new(&config)).await?);
     // Probe the bounded installed face catalog before serving health. App::new
@@ -980,6 +982,7 @@ async fn main() -> Result<()> {
         ))
         .merge(map_tile_render_gpu::project::router(project_store))
         .merge(project_router)
+        .layer(axum::middleware::from_fn_with_state(admission::global(), admission::guard))
         .layer(axum::middleware::from_fn_with_state(
             request_policy,
             request_guard::guard,

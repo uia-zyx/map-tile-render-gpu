@@ -100,6 +100,7 @@ jobs:
           export MAP_TILE_TEST_DIAGNOSTICS_SECOND_DSN="${MAP_TILE_TEST_POSTGIS_DSN/dbname=map_test/dbname=map_diagnostics_second}"
           /usr/bin/python3 tests/partial_composite_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/raster_failure_http_smoke.py target/debug/map-tile-render-gpu
+          /usr/bin/python3 tests/render_admission_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_connect_retry_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/project_dem_http_smoke.py target/debug/map-tile-render-gpu
       - run: 'cargo test --locked --features ai-provider ai::'
