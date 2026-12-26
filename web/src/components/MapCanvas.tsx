@@ -16,11 +16,12 @@ import {fromExtent} from 'ol/geom/Polygon';
 import {Fill,Stroke,Text,Circle as CircleStyle,Style as OlStyle} from 'ol/style';
 import {fromLonLat,toLonLat} from 'ol/proj';
 import {DragBox,DragPan,defaults as interactions} from 'ol/interaction';
+import Draw from 'ol/interaction/Draw';
 import {always} from 'ol/events/condition';
 import {defaults as controls,ScaleLine} from 'ol/control';
 import {unByKey} from 'ol/Observable';
-import {Plus,Minus,Home,SquareDashed,LocateFixed,Layers3,Mountain} from 'lucide-react';
-import type {Bounds,HomeView,Layer,Renderer} from '../types';
+import {Plus,Minus,Home,SquareDashed,LocateFixed,Layers3,Mountain,LoaderCircle,AlertTriangle} from 'lucide-react';
+import type {Bounds,HomeView,Layer,Renderer,DrawingGeometry} from '../types';
 import {clampBounds,HALF,tileUrl,layerAtZoom,tileScaleDenominator} from '../domain';
 import {compositeBody,compositeTileUrl,type SharedComposite} from '../sharedComposite';
 import {browserMetatileLoader,metatileUrl,type MetaSpan} from '../metatileDomain';
@@ -31,7 +32,7 @@ import {parseDiagnosticReport,receiptId,type DiagnosticReport} from '../renderDi
 import {fetchSharedTile} from '../sharedTileFetch';
 type TileStats={loading:number;loaded:number;mvtLoaded:number;errors:number;lastError?:string};
 export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void;fitTerrain:(extent:Bounds)=>void};
-type Props={metaSpan?:MetaSpan;recoverSources?:boolean;diagnosticFreshEpoch?:number|null;onTileDiagnostic?:(key:string,report:DiagnosticReport|null|undefined,z:number)=>void;inspect?:boolean;onInspect?:(coordinate:number[],resolution:number)=>void;inspectedFeature?:unknown;inspectFit?:boolean;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
+type Props={drawing?:DrawingGeometry;onDraw?:(geometry:unknown)=>void;onDrawCancel?:()=>void;metaSpan?:MetaSpan;recoverSources?:boolean;diagnosticFreshEpoch?:number|null;onTileDiagnostic?:(key:string,report:DiagnosticReport|null|undefined,z:number)=>void;inspect?:boolean;onInspect?:(coordinate:number[],resolution:number)=>void;inspectedFeature?:unknown;inspectFit?:boolean;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const {t,language,setLanguage}=useTranslation();
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
@@ -53,14 +54,23 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
   map.current=m;
   const drag=new DragBox({condition:always,className:'ol-region-box'});drag.setActive(false);m.addInteraction(drag);box.current=drag;
   const extentKey=drag.on('boxend',()=>{const b=clampBounds(drag.getGeometry().getExtent());if(b)callbacks.current.onSelect(b);callbacks.current.onSelecting(false);});
-  const inspectKey=m.on("singleclick",ev=>{const p=callbacks.current;const res=view.getResolution();if(p.inspect&&!p.selecting&&res)p.onInspect?.(ev.coordinate,res);});
+  const inspectKey=m.on("singleclick",ev=>{const p=callbacks.current;const res=view.getResolution();if(p.inspect&&!p.selecting&&!p.drawing&&res)p.onInspect?.(ev.coordinate,res);});
   const pointerKey=m.on('pointermove',ev=>{setCoords(toLonLat(ev.coordinate));});
   const motionKey=m.on('moveend',()=>{const z=Math.round(view.getZoom()??2);setZoom(z);callbacks.current.onZoom(z);setCoords(toLonLat(view.getCenter()??[0,0]));});
   const resize=new ResizeObserver(()=>m.updateSize());resize.observe(host.current);
   return()=>{resize.disconnect();unByKey([extentKey,pointerKey,motionKey,inspectKey]);for(const l of sources.current.values()){m.removeLayer(l.layer);l.off();}sources.current.clear();for(const l of vectorSources.current.values()){m.removeLayer(l.layer);l.off();}vectorSources.current.clear();m.setTarget(undefined);m.dispose();map.current=null;cancelAnimationFrame(raf.current);};
  },[]);
+ useEffect(()=>{
+  const m=map.current;if(!m||!props.drawing)return;
+  const type=({point:'Point',line:'LineString',polygon:'Polygon'} as const)[props.drawing],draw=new Draw({type,stopClick:true});
+  m.addInteraction(draw);
+  const key=draw.on('drawend',e=>{const geometry=e.feature.getGeometry();if(geometry)callbacks.current.onDraw?.(new GeoJSON().writeGeometryObject(geometry,{featureProjection:'EPSG:3857',dataProjection:'EPSG:4326'}));});
+  const keyboard=(e:KeyboardEvent)=>{if((e.target as HTMLElement|null)?.closest('input,textarea,select,[contenteditable=true]'))return;if(e.key==='Escape'){e.preventDefault();draw.abortDrawing();callbacks.current.onDrawCancel?.();}else if(e.key==='Backspace'){e.preventDefault();draw.removeLastPoint();}};
+  window.addEventListener('keydown',keyboard);
+  return()=>{window.removeEventListener('keydown',keyboard);unByKey(key);draw.abortDrawing();m.removeInteraction(draw);};
+ },[props.drawing]);
  useEffect(()=>{const src=highlight.current;src?.clear();if(src&&props.inspectedFeature){try{src.addFeatures(new GeoJSON().readFeatures(props.inspectedFeature,{dataProjection:'EPSG:4326',featureProjection:'EPSG:3857'}));const extent=src.getExtent();if(props.inspectFit&&extent&&src.getFeatures().length&&map.current)map.current.getView().fit(extent,{maxZoom:Math.max(14,map.current.getView().getZoom()??14),padding:[60,60,60,60],duration:180});}catch{/* Unavailable geometry stays unhighlighted. */}}},[props.inspectedFeature,props.inspectFit]);
- useEffect(()=>{if(host.current)host.current.style.cursor=props.inspect?'crosshair':'';},[props.inspect]);
+ useEffect(()=>{if(host.current)host.current.style.cursor=props.inspect||props.drawing?'crosshair':'';},[props.inspect,props.drawing]);
  useEffect(()=>{
   const m=map.current;if(!m)return;
   const metaSpan=props.single?props.metaSpan??1:1;
@@ -202,7 +212,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const noLayers=!props.contours&&!(props.terrainPreview&&(props.terrainOpacity??.85)>0)&&!props.layers.some(l=>l.visible&&l.opacity>0&&layerAtZoom(l,zoom));
  return <section className={'map-panel'+(props.paper?' paper':'')} aria-label={t("Интерактивная карта")}>
   <div id="map" ref={host} className={'map-canvas'+(props.selecting?' selecting':'')} tabIndex={0} aria-label={t("Карта EPSG:3857")}/>
-  <div className="map-top"><div className="map-chip"><span className="status-dot"/><strong id="zoomLabel">z{zoom}</strong><span title={t("Номинальный масштаб XYZ, пиксель 0,28 мм")}>1:{Math.round(tileScaleDenominator(zoom)).toLocaleString(language==="en"?"en-US":"ru-RU")}</span><span>EPSG:3857</span></div><div className="map-chip tile-chip" id="tileStatus" role="status">{stats.loading?t("Загрузка · ")+stats.loading:props.vector?'MVT · '+stats.mvtLoaded+' · PNG · '+stats.loaded:'PNG · '+stats.loaded+t(" получено")}{stats.errors>0&&<span className="danger-text"> {t("· ошибок")} {stats.errors}</span>}</div>{props.single&&props.shared&&props.metaSpan&&props.metaSpan>1&&<div className="map-chip">{t("Метатайлы")} {props.metaSpan}×{props.metaSpan}</div>}{props.contours&&<div className="map-chip">{t("Горизонтали ·")} {props.contours.interval} {t("м")}</div>}{props.terrainPreview&&<div className="map-chip" aria-label={t("Наложение рельефа")}><Mountain size={14}/> {t("Отмывка рельефа")}</div>}</div>
+  <div className="map-top"><div className="map-chip"><span className="status-dot"/><strong id="zoomLabel">z{zoom}</strong><span title={t("Номинальный масштаб XYZ, пиксель 0,28 мм")}>1:{Math.round(tileScaleDenominator(zoom)).toLocaleString(language==="en"?"en-US":"ru-RU")}</span><span>EPSG:3857</span></div><div className={"map-tile-indicator tile-chip"+(stats.loading||stats.errors?" active":"")} id="tileStatus" role="status" aria-live="polite"><span className="studio-visually-hidden">{stats.loading?t("Загрузка · ")+stats.loading:props.vector?'MVT · '+stats.mvtLoaded+' · PNG · '+stats.loaded:'PNG · '+stats.loaded+t(" получено")}{stats.errors>0&&<> {t("· ошибок")} {stats.errors}</>}</span>{stats.loading>0&&<LoaderCircle className="spinning" size={16} aria-hidden="true"/>}{stats.errors>0&&<span className="tile-error-icon" role="img" aria-label={t("· ошибок")+" "+stats.errors} title={stats.lastError?translateIssue(t,stats.lastError):t("· ошибок")+" "+stats.errors}><AlertTriangle size={17} aria-hidden="true"/></span>}</div>{props.single&&props.shared&&props.metaSpan&&props.metaSpan>1&&<div className="map-chip">{t("Метатайлы")} {props.metaSpan}×{props.metaSpan}</div>}{props.contours&&<div className="map-chip">{t("Горизонтали ·")} {props.contours.interval} {t("м")}</div>}{props.terrainPreview&&<div className="map-chip" aria-label={t("Наложение рельефа")}><Mountain size={14}/> {t("Отмывка рельефа")}</div>}</div>
   <div className="map-controls">
    <div className="tool-stack"><button title={t("Приблизить")} aria-label={t("Приблизить")} onClick={()=>shiftZoom(1)}><Plus/></button><button title={t("Отдалить")} aria-label={t("Отдалить")} onClick={()=>shiftZoom(-1)}><Minus/></button></div>
    <div className="tool-stack"><button title={t("Исходный вид")} aria-label={t("Исходный вид")} onClick={home}><Home/></button><button title={t("Выбрать прямоугольник")} id="regionTool" aria-label={t("Выбрать область")} aria-pressed={props.selecting} onClick={()=>props.onSelecting(!props.selecting)}><SquareDashed/></button></div>

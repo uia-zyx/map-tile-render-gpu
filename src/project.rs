@@ -141,6 +141,12 @@ pub struct ProjectView {
     pub lat: f64,
     pub zoom: u8,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrawingGeometry { Point, Line, Polygon }
+pub fn valid_drawing_id(id:&str)->bool{
+    id.strip_prefix("draw-").is_some_and(|s|s.len()==16 && s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')))
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProjectSource {
@@ -153,6 +159,7 @@ pub enum ProjectSource {
         id: String,
         path: String,
     },
+    Drawing { id:String, geometry:DrawingGeometry, revision:u32 },
     Catalog {
         id: String,
         source_id: String,
@@ -162,7 +169,7 @@ pub enum ProjectSource {
 impl ProjectSource {
     fn id(&self) -> &str {
         match self {
-            Self::Asset { id, .. } | Self::Catalog { id, .. } | Self::Configured { id, .. } => id,
+            Self::Asset { id, .. } | Self::Catalog { id, .. } | Self::Configured { id, .. } | Self::Drawing { id, .. } => id,
         }
     }
 }
@@ -303,6 +310,7 @@ impl ProjectDraft {
             id(src.id())?;
             ensure!(sources.insert(src.id()), "duplicate source");
             match src {
+                ProjectSource::Drawing { id, revision, .. } => { ensure!(valid_drawing_id(id) && *revision<=500,"invalid drawing source"); }
                 ProjectSource::Asset { path, .. } => {
                     asset_ref(path)?;
                     ensure!(
@@ -560,6 +568,23 @@ impl ProjectStore {
         p.push(parts.last().unwrap());
         checked_file(root, &p)?;
         Ok(p)
+    }
+    /// Only the server-owned package in an existing active project.
+    pub fn drawing_path(&self,key:&str,create:bool)->Result<PathBuf>{
+        let _lock=self.inner.writer.lock().map_err(|_|anyhow!("storage lock poisoned"))?;
+        ensure!(self.read_active(key)?.is_some(),"missing active project");
+        let project=self.project(key,false)?.context("missing project")?;
+        let path=project.join("drawings.gpkg");
+        if !exists(&path)? {
+            ensure!(create,"missing drawing package");
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?.sync_all()?;
+        }
+        checked_file(self.root()?,&path)?;
+        for suffix in ["drawings.gpkg-journal","drawings.gpkg-wal","drawings.gpkg-shm"]{
+            let side=project.join(suffix);
+            if exists(&side)?{checked_file(self.root()?,&side)?;}
+        }
+        Ok(path)
     }
     /// Raw elevation assets must retain their imported content-addressed
     /// identity; ordinary imagery cannot be relabeled as a DEM by a draft.

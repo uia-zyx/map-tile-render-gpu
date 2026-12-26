@@ -442,3 +442,21 @@
 .source-tree .structure-row>button{min-height:36px}
 .source-tree .structure-row>button:not(.structure-node){min-width:36px}
 @media(max-width:850px){.compact-inspector-section>summary,.tree-context-menu button{min-height:44px}.workspace-map .layer-name,.workspace-map .tree-action{min-height:40px;height:40px}.workspace-map .tree-action{width:40px}.data-workspace .workspace-heading h1{font-size:20px}.compact-upload-help>summary{min-height:44px}}
+
+/* Compact icon-only drawing tools and accessible map progress. */
+.studio-visually-hidden{position:absolute!important;width:1px!important;height:1px!important;margin:-1px!important;padding:0!important;overflow:hidden!important;clip:rect(0,0,0,0);white-space:nowrap;border:0!important}
+.map-tile-indicator{position:relative;display:flex;align-items:center;justify-content:center;gap:4px;width:0;height:0;pointer-events:none}
+.map-tile-indicator.active{width:auto;height:32px;min-width:32px;padding:4px 7px;background:var(--panel);border:1px solid var(--line);border-radius:8px;box-shadow:var(--shadow);color:var(--muted);pointer-events:auto}
+.tile-error-icon{display:inline-flex;color:var(--red)}
+.drawing-toolbar{position:absolute;z-index:11;left:15px;top:56px;display:flex;align-items:flex-start;gap:6px;max-width:calc(100% - 65px);font-size:12px}
+.drawing-tools{display:grid;gap:6px;flex:none}
+.drawing-group{display:grid;background:var(--panel);border:1px solid var(--line);border-radius:9px;box-shadow:var(--shadow);overflow:hidden}
+.drawing-group button{display:grid;place-items:center;width:38px;height:38px;min-height:38px;padding:0;border:0;border-bottom:1px solid var(--line);border-radius:0;background:var(--panel);color:var(--text)}
+.drawing-group button:last-child{border-bottom:0}
+.drawing-group button[aria-pressed=true],.drawing-group button[aria-expanded=true]{background:var(--accent);color:#fff}
+.drawing-readonly{width:40px;height:40px;place-items:center;color:var(--muted)}
+.drawing-flyout{display:grid;min-width:160px;width:min(224px,100%);gap:8px;padding:9px;background:var(--panel);border:1px solid var(--line);border-radius:9px;box-shadow:var(--shadow)}
+.drawing-flyout label{display:grid;gap:3px;font-size:12px}
+.drawing-flyout input,.drawing-flyout select{width:100%;min-width:0}
+@media(max-width:850px){.drawing-toolbar{left:9px;top:48px;max-width:calc(100% - 60px)}.drawing-group button{width:42px;height:42px;min-height:42px}.drawing-readonly{width:44px;height:44px}}
+@media(prefers-reduced-motion:reduce){.map-tile-indicator .spinning{animation:none}}

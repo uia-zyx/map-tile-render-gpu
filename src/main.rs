@@ -1,3 +1,4 @@
+mod drawings;
 mod ai;
 mod ai_agent;
 mod ai_chat;

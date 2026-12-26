@@ -1,0 +1,27 @@
+name: Managed GeoPackage drawing validation
+on:
+  push:
+    branches:
+      - validation/editable-drawings-20261226
+      - validation/editable-drawings-integration-20261226
+jobs:
+  drawing-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Native fixture and real browser dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin python3-gdal python3-pil libvulkan1 fonts-dejavu-core
+      - run: npm ci --prefix web && npm run build --prefix web
+      - run: cargo build --locked
+      - name: Real drawing package, native CPU XYZ/WMS and browser pointer
+        run: /usr/bin/python3 tests/drawings_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/drawing-browser"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: drawing-browser
+          path: ${{ runner.temp }}/drawing-browser/*.png
+          if-no-files-found: warn
