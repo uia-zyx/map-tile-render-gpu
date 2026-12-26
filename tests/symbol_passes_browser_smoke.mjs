@@ -156,19 +156,24 @@ try{
  await until("fetch('/api/projects/browserpasses').then(r=>r.json()).then(p=>p.active.nodes.length==="+(originalProject.nodes.length+1)+" && p.active.nodes.at(-1).source_id==="+JSON.stringify(sourceId)+")",'persisted extra node referencing same source');
  await navigate('/studio?project=browserpasses&workspace=map&lang=en');
  await until('document.querySelector(".left-dock").getBoundingClientRect().width==='+resized,'resize survives reload');
+ await until("fetch('/api/projects/browserpasses/layers',{cache:'no-store'}).then(r=>r.ok?r.json():[]).then(ls=>Array.isArray(ls)&&ls.some(l=>l.id==='roads'&&l.title==='Crossings'))",'native project /layers ready after reload');
+ await until("(()=>{const e=document.querySelector('[data-node-id=\"roads\"] .layer-name');return e?.textContent.includes('Crossings')&&e.getBoundingClientRect().width>0})()",'visible named native layer loaded after persisted layout');
  await click('[data-node-id="roads"] .layer-name');
  await until('!!document.querySelector(".zoom-range") && !!document.querySelector(".style-history-buttons")','selected layer zoom overview and local history');
  // Change a pass, undo and redo only the editor draft; no project write.
  await click('.symbol-pass-editor button');
+ await until('!!document.querySelector(".symbol-pass-dialog[open]")','style history modal opened');
  await enter('.symbol-pass-dialog input[aria-label="Pass name"]','Temporary name');
  await clickText('.symbol-pass-dialog button','Done');
  await until("!document.querySelector('.symbol-pass-dialog')&&!document.querySelector('button[aria-label=\"Undo style edit\"]').disabled",'style undo available');
  await click('button[aria-label="Undo style edit"]');
  await click('.symbol-pass-editor button');
+ await until('!!document.querySelector(".symbol-pass-dialog[open]")','undo modal opened');
  assert.equal(await evaluate("document.querySelector('.symbol-pass-dialog input[aria-label=\"Pass name\"]').value"),'Black casing');
  await clickText('.symbol-pass-dialog button','Done');
  await click('button[aria-label="Redo style edit"]');
  await click('.symbol-pass-editor button');
+ await until('!!document.querySelector(".symbol-pass-dialog[open]")','redo modal opened');
  assert.equal(await evaluate("document.querySelector('.symbol-pass-dialog input[aria-label=\"Pass name\"]').value"),'Temporary name');
  await clickText('.symbol-pass-dialog button','Done');
  await click('button[aria-label="Undo style edit"]');
@@ -177,6 +182,7 @@ try{
  await clickText('.object-inspector nav button','Table');
  await until("!!document.querySelector('[aria-label=\"Attribute layer\"] option[value=\"areas\"]')",'actual selectable polygon source');
  await evaluate("(()=>{const e=document.querySelector('[aria-label=\"Attribute layer\"]');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(e,'areas');e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()");
+ await until("document.querySelector('[aria-label=\"Attribute layer\"]').value==='areas'&&Array.from(document.querySelectorAll('.object-inspector button')).some(b=>b.textContent.includes('Show attributes')&&!b.disabled)",'actual polygon table selected');
  await clickText('.object-inspector button','Show attributes');
  await until('document.querySelector(".object-table")?.textContent.includes("park")','actual native attributes at bottom');
  assert.ok(await evaluate("(()=>{const m=document.querySelector('.map-viewport').getBoundingClientRect(),a=document.querySelector('.object-inspector').getBoundingClientRect();return a.top>=m.bottom-1&&a.width>=m.width-1&&document.documentElement.scrollWidth<=document.documentElement.clientWidth+1;})()"),'bottom panel does not cover map or overflow page');
