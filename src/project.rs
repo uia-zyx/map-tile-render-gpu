@@ -159,7 +159,7 @@ pub enum ProjectSource {
         id: String,
         path: String,
     },
-    Drawing { id:String, geometry:DrawingGeometry, revision:u32 },
+    Drawing { id:String, geometry:DrawingGeometry, revision:u32, #[serde(default,skip_serializing_if="Option::is_none")] host_layer_id:Option<String> },
     Catalog {
         id: String,
         source_id: String,
@@ -310,7 +310,7 @@ impl ProjectDraft {
             id(src.id())?;
             ensure!(sources.insert(src.id()), "duplicate source");
             match src {
-                ProjectSource::Drawing { id, revision, .. } => { ensure!(valid_drawing_id(id) && *revision<=500,"invalid drawing source"); }
+                ProjectSource::Drawing { id, revision, host_layer_id, .. } => { ensure!(valid_drawing_id(id) && *revision<=500,"invalid drawing source"); if let Some(host)=host_layer_id { ensure!(!host.is_empty() && host.len()<=80 && host.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')), "invalid drawing host layer"); } }
                 ProjectSource::Asset { path, .. } => {
                     asset_ref(path)?;
                     ensure!(
@@ -424,6 +424,23 @@ impl ProjectDraft {
             Ok(())
         }
         visit(&self.nodes, 1, &mut 0, &mut HashSet::new(), &sources, &definitions)?;
+        // A hosted drawing is private to one existing node; it is not a second
+        // paint layer or a reusable source. An orphan is retained for history.
+        let mut hosts=HashSet::new();
+        let private:HashSet<&str>=self.sources.iter().filter_map(|s|match s{ProjectSource::Drawing{id,host_layer_id:Some(_),..}=>Some(id.as_str()),_=>None}).collect();
+        for source in &self.sources { if let ProjectSource::Drawing{host_layer_id:Some(host),..}=source {ensure!(hosts.insert(host.as_str()),"one drawing overlay per layer");} }
+        fn check_host(nodes:&[ProjectNode],sources:&[ProjectSource],hosts:&HashSet<&str>,private:&HashSet<&str>,filtered:bool)->Result<()> {
+          for n in nodes {match n {
+            ProjectNode::Group{children,filter,..}=>check_host(children,sources,hosts,private,filtered||filter.is_some())?,
+            ProjectNode::Layer{id,source_id,filter,style,..}=>{
+                ensure!(!private.contains(source_id.as_str()),"hosted drawing cannot be a separate layer");
+                if hosts.contains(id.as_str()) {ensure!(!filtered && filter.is_none() && style.spatial_mask.is_none(),"local additions do not support layer filters or spatial masks");ensure!(sources.iter().any(|s|s.id()==source_id.as_str() && matches!(s,ProjectSource::Configured{..}|ProjectSource::Catalog{..})),"local additions require a configured vector source");}
+                if let Some(mask)=&style.spatial_mask {ensure!(mask.sources.iter().all(|m|!hosts.contains(m.layer_id.as_str())),"local additions cannot be spatial mask sources");}
+            }
+          }} Ok(())
+        }
+        check_host(&self.nodes,&self.sources,&hosts,&private,false)?;
+
         if !self.style_library.is_empty() || !self.palettes.is_empty() {
             ensure!(serde_json::to_vec_pretty(self)?.len() <= BODY_LIMIT, "project style library document exceeds storage budget");
         }

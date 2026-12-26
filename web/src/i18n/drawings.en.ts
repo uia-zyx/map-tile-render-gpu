@@ -1,4 +1,5 @@
 export default {
+ 'Локальные дополнения':'Local additions','Добавить объекты':'Add features','Дополнения включены.':'Local additions enabled.',
  'Инструменты рисования':'Drawing tools','Новый рисуемый слой':'New editable drawing layer','Новый слой':'New layer',
  'Рисовать объект':'Draw feature','Отменить рисование':'Cancel drawing','Рисовать':'Draw','Отмена':'Cancel',
  'Только чтение':'Read only','Повторить сохранение':'Retry save','Название рисуемого слоя':'Drawing layer title',

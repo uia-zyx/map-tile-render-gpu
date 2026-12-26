@@ -145,10 +145,11 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
     .await?;
     observability::layer_stage("vector_source",&l.cfg.id,idx,source_started.elapsed(),"ok");
     let decode=Instant::now();
+    let overlay=l.overlay.clone();
     let result=tokio::task::spawn_blocking(move || -> Result<Arc<Scene>> {
         let _permit = source_permit;
         let _meta_guard = meta_guard;
-        Ok(Arc::new(Scene::new(j)?))
+        Ok(Arc::new(super::merge_drawing_scene(Scene::new(j)?,overlay.as_ref())?))
     })
     .await
     .map_err(|e| fail(e.into()))?;
