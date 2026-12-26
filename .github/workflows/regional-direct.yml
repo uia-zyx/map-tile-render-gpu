@@ -177,6 +177,20 @@ jobs:
           /usr/bin/python3 soviet_style_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/soviet-style" no "$RUNNER_TEMP/direct-result/wetland-actual.json"
           same_region
 
+          # Same actual imported data, same saved Soviet thematic layers,
+          # measured cache-disabled query path with automatic batching off/on.
+          MAP_POSTGIS_AUTO_BATCH=0 MAP_POSTGIS_QUERY_CACHE_MODE=off docker compose up -d --no-deps --force-recreate renderer
+          renderer_ready
+          /usr/bin/python3 auto_batch_regional_smoke.py http://localhost:18084 off "$RUNNER_TEMP/direct-result/automatic-batch"
+          same_region
+          MAP_POSTGIS_AUTO_BATCH=1 MAP_POSTGIS_QUERY_CACHE_MODE=off docker compose up -d --no-deps --force-recreate renderer
+          renderer_ready
+          /usr/bin/python3 auto_batch_regional_smoke.py http://localhost:18084 on "$RUNNER_TEMP/direct-result/automatic-batch"
+          same_region
+          docker compose up -d --no-deps --force-recreate renderer
+          renderer_ready
+          same_region
+
           # Independent genuine classic default.style import (not custom Flex
           # compatibility columns). Leave its planet_osm_roads untouched.
           docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS hstore; CREATE SCHEMA classic_fixture; CREATE SCHEMA classic_middle;'

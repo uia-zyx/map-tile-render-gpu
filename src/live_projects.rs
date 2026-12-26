@@ -2157,7 +2157,9 @@ mod tests {
             "catalog":{"sources":[{"id":"fixture","title":"Read-only fixture","dsn_env":"MAP_TILE_TEST_POSTGIS_DSN",
             "tables":[{"id":"places","schema":"map_tile_test","table":"places","geometry_column":"geom"}]}]}
         }).to_string()).unwrap();
-        let base = Arc::new(App::new(&config).await.unwrap());
+        let mut base = App::new(&config).await.unwrap();
+        base.source_cache=base.source_cache.without_auto_batch_for_test();
+        let base=Arc::new(base);
         assert!(!base.source_cache.ttl().is_zero());
         let routes = router(
             ProjectStore::new(Some(dir.path().join("projects"))).unwrap(),

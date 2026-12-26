@@ -18,6 +18,7 @@ use sha2::{Digest,Sha256};
 const SOURCE_CAP: usize = 128;
 const SOURCE_BYTES: usize = 8 * tile_cache::MIB;
 const ALL_NON_GEOMETRY_V1:u8=1;
+const CATALOG_CANONICAL_V2:u8=3;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct QueryKey {
@@ -51,19 +52,43 @@ impl FailureMemo{
     fn put(&self,key:QueryKey,connection:usize,kind:SourceFailureKind){if kind==SourceFailureKind::ConnectionUnavailable{self.connections.lock().unwrap().insert(connection,kind);}else{self.queries.lock().unwrap().insert(key,kind);}}
 }
 fn known_failure(kind:SourceFailureKind,idx:usize)->SourceRenderFailure{SourceRenderFailure::Recoverable{kind,source_idx:idx,strict:fail(SourceFailure(kind).into())}}
-/// Request-scoped group union. No persistent group payload: each partition is
-/// written through the existing quota/epoch/generation-fenced leaf cache.
+/// Plan key omits per-project source alias for ordinary batching only:
+/// exact connection/role, operator catalog identity and registered TableRef
+/// still match. Authored groups retain their stricter alias and group scope.
+#[derive(Clone,Debug,PartialEq,Eq,Hash)]
+pub(super) struct GroupKey {
+    authority:[u8;32],
+    explicit:bool,
+    bounds:[u64;4],
+    selection:Option<sources::ZoomSelection>,
+    simplification:Option<u64>,
+}
+impl GroupKey {
+    pub(super) fn for_layer(l:&Layer,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,auto:bool)->Option<Self>{
+        let binding=l.catalog_leaf.as_ref()?;
+        let dsn=l.dsn.as_deref()?;
+        let explicit=l.query_group.is_some();
+        if (!explicit&&!auto)||l.overlay.is_some(){return None;}
+        let authored=if explicit{Some((l.query_group.as_deref()?,l.cache_source_alias.as_str()))}else{None};
+        let identity=serde_json::to_vec(&(dsn,binding.source_id(),&binding.table,authored)).ok()?;
+        Some(Self{authority:digest(identity),explicit,bounds:bbox.map(f64::to_bits),
+            selection:sources::zoom_selection(zoom),simplification:l.cfg.postgis_simplify_m.map(f64::to_bits)})
+    }
+    pub(super) fn explicit(&self)->bool{self.explicit}
+}
+/// Request-scoped bounded union. No persistent group payload: each partition
+/// enters its original alias-specific quota/epoch/generation-fenced leaf cache.
 pub(super) struct GroupBatch {
     pub(super) members: Vec<usize>,
-    bbox:[u64;4],
+    key:GroupKey,
     raw:tokio::sync::OnceCell<Option<(geojson::GeoJson,u64,Instant)>>,
 }
 impl GroupBatch {
-    pub(super) fn new(members:Vec<usize>,bbox:[f64;4])->Self{
-        Self{members,bbox:bbox.map(f64::to_bits),raw:tokio::sync::OnceCell::new()}
+    pub(super) fn new(members:Vec<usize>,key:GroupKey)->Self{
+        Self{members,key,raw:tokio::sync::OnceCell::new()}
     }
-    async fn member(&self,app:&Shared,idx:usize,bbox:[f64;4])->Option<(geojson::GeoJson,u64,Instant)>{
-        if bbox.map(f64::to_bits)!=self.bbox{return None;}
+    async fn member(&self,app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>)->Option<(geojson::GeoJson,u64,Instant)>{
+        if GroupKey::for_layer(&app.layers[idx],bbox,zoom,app.source_cache.auto_batch()).as_ref()!=Some(&self.key){return None;}
         let position=self.members.iter().position(|v|*v==idx)?;
         let cache=&app.source_cache;
         let (raw,ticket,at)=self.raw.get_or_init(||async{
@@ -73,20 +98,26 @@ impl GroupBatch {
             let filters=self.members.iter().map(|i|{
                 let other=&app.layers[*i];
                 let ob=other.catalog_leaf.as_ref()?;
-                if other.query_group!=layer.query_group||other.cache_source_alias!=layer.cache_source_alias||other.dsn.as_deref()!=Some(dsn)||ob.table!=binding.table||ob.source_id()!=binding.source_id(){return None;}
+                // Defense in depth: planner proves exact common style zoom
+                // selection/bbox; never cross an authorized table/DSN/role.
+                if other.query_group!=layer.query_group||other.dsn.as_deref()!=Some(dsn)||ob.table!=binding.table||ob.source_id()!=binding.source_id()
+                    ||other.cfg.postgis_simplify_m!=layer.cfg.postgis_simplify_m||other.overlay.is_some()
+                    ||(self.key.explicit&&other.cache_source_alias!=layer.cache_source_alias){return None;}
                 Some(ob.filter.clone())
             }).collect::<Option<Vec<_>>>()?;
             let ticket=cache.generation.load(Ordering::Relaxed);
             let at=Instant::now();
             cache.queries.fetch_add(1,Ordering::Relaxed);
-            let data=match sources::postgis_group_geojson(dsn,&binding.table,bbox,&filters).await{
+            cache.batch_started.fetch_add(1,Ordering::Relaxed);
+            let data=match sources::postgis_group_geojson(dsn,&binding.table,bbox,&filters,zoom,layer.cfg.postgis_simplify_m).await{
                 Ok(v)=>v,
-                Err(_)=>{cache.failures.fetch_add(1,Ordering::Relaxed);return None;}
+                Err(_)=>{cache.failures.fetch_add(1,Ordering::Relaxed);cache.batch_fallbacks.fetch_add(1,Ordering::Relaxed);return None;}
             };
             cache.completed.fetch_add(1,Ordering::Relaxed);
             // Reject malformed membership before any child can consume it.
-            let geojson::GeoJson::FeatureCollection(c)=&data.geojson else{return None;};
-            if c.features.iter().any(|f|member_flags(f,self.members.len()).is_none()){return None;}
+            let geojson::GeoJson::FeatureCollection(c)=&data.geojson else{cache.batch_fallbacks.fetch_add(1,Ordering::Relaxed);return None;};
+            if c.features.iter().any(|f|member_flags(f,self.members.len()).is_none()){cache.batch_fallbacks.fetch_add(1,Ordering::Relaxed);return None;}
+            cache.batch_completed.fetch_add(1,Ordering::Relaxed);
             Some((data.geojson,ticket,at))
         }).await.as_ref()?;
         let geojson::GeoJson::FeatureCollection(c)=raw else{return None;};
@@ -145,10 +176,10 @@ impl Mode{
     fn name(self)->&'static str{match self{Self::Off=>"off",Self::Write=>"write",Self::ReadWrite=>"read-write"}}
 }
 #[derive(Clone)]
-struct Policy{ttl:Duration,mode:Mode,scope_bytes:usize,source_bytes:usize,epoch:[u8;32],disk_miss_reuse:bool}
+struct Policy{ttl:Duration,mode:Mode,scope_bytes:usize,source_bytes:usize,epoch:[u8;32],disk_miss_reuse:bool,auto_batch:bool}
 impl Policy{
     fn defaults(ttl:Duration)->Self{Self{ttl,mode:if ttl.is_zero(){Mode::Off}else{Mode::ReadWrite},
-        scope_bytes:SOURCE_BYTES,source_bytes:SOURCE_BYTES,epoch:digest(b""),disk_miss_reuse:false}}
+        scope_bytes:SOURCE_BYTES,source_bytes:SOURCE_BYTES,epoch:digest(b""),disk_miss_reuse:false,auto_batch:false}}
     fn configured()->anyhow::Result<(Self,usize)>{
         let ttl=Duration::from_secs(env_u64("MAP_POSTGIS_QUERY_CACHE_TTL_SECS",10,0,30)?);
         let mode=Mode::parse(&match std::env::var("MAP_POSTGIS_QUERY_CACHE_MODE"){
@@ -159,11 +190,12 @@ impl Policy{
         let source=env_u64("MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB",8,1,128)? as usize*tile_cache::MIB;
         anyhow::ensure!(source<=scope&&scope<=global,"query cache quotas must satisfy source <= project <= global");
         let disk_miss_reuse=env_u64("MAP_POSTGIS_QUERY_CACHE_DISK_MISS_REUSE",0,0,1)?!=0;
+        let auto_batch=env_u64("MAP_POSTGIS_AUTO_BATCH",1,0,1)?!=0&&!super::request_guard::public_viewer_enabled();
         let epoch=match std::env::var("MAP_POSTGIS_QUERY_CACHE_EPOCH"){
             Ok(v)=>v,Err(std::env::VarError::NotPresent)=>String::new(),Err(_)=>anyhow::bail!("invalid MAP_POSTGIS_QUERY_CACHE_EPOCH"),
         };
         anyhow::ensure!(epoch.len()<=128&&!epoch.chars().any(|c|c.is_control()),"invalid MAP_POSTGIS_QUERY_CACHE_EPOCH");
-        Ok((Self{ttl,mode:if ttl.is_zero(){Mode::Off}else{mode},scope_bytes:scope,source_bytes:source,epoch:digest(epoch),disk_miss_reuse},global))
+        Ok((Self{ttl,mode:if ttl.is_zero(){Mode::Off}else{mode},scope_bytes:scope,source_bytes:source,epoch:digest(epoch),disk_miss_reuse,auto_batch},global))
     }
 }
 pub(super) struct SourceCache {
@@ -177,6 +209,9 @@ pub(super) struct SourceCache {
     queries: AtomicU64,
     completed: AtomicU64,
     failures: AtomicU64,
+    batch_started:AtomicU64,
+    batch_completed:AtomicU64,
+    batch_fallbacks:AtomicU64,
     invalidations:AtomicU64,
     removed:AtomicU64,
 }
@@ -189,7 +224,7 @@ impl SourceCache {
             entries:Mutex::new(tile_cache::ByteCache::with_ttl(SOURCE_CAP,policy.scope_bytes,budget.clone(),policy.ttl)),
             policy,budget,parent,inflight:Mutex::new(HashMap::new()),generation:AtomicU64::new(0),
             hits:AtomicU64::new(0),queries:AtomicU64::new(0),completed:AtomicU64::new(0),
-            failures:AtomicU64::new(0),invalidations:AtomicU64::new(0),removed:AtomicU64::new(0)
+            failures:AtomicU64::new(0),batch_started:AtomicU64::new(0),batch_completed:AtomicU64::new(0),batch_fallbacks:AtomicU64::new(0),invalidations:AtomicU64::new(0),removed:AtomicU64::new(0)
         })
     }
     pub(super) fn configured()->anyhow::Result<(Arc<Self>,Arc<tile_cache::CacheBudget>)>{
@@ -204,6 +239,9 @@ impl SourceCache {
     }
     pub(super) fn fork(&self)->Arc<Self>{Self::with_policy(self.policy.clone(),self.budget.clone(),self.parent.fork(self.budget.clone()))}
     pub(super) fn ttl(&self) -> Duration {self.policy.ttl}
+    pub(super) fn auto_batch(&self)->bool{self.policy.auto_batch}
+    #[cfg(test)]
+    pub(super) fn without_auto_batch_for_test(&self)->Arc<Self>{let mut p=self.policy.clone();p.auto_batch=false;Self::with_policy(p,self.budget.clone(),self.parent.fork(self.budget.clone()))}
     fn readable(&self)->bool{self.policy.mode==Mode::ReadWrite&&!self.policy.ttl.is_zero()}
     fn writable(&self)->bool{self.policy.mode!=Mode::Off&&!self.policy.ttl.is_zero()}
     pub(super) fn disk_miss_reuse(&self)->bool{self.readable()&&self.policy.disk_miss_reuse}
@@ -256,6 +294,10 @@ impl SourceCache {
             "queries_started": self.queries.load(Ordering::Relaxed),
             "queries_completed": self.completed.load(Ordering::Relaxed),
             "query_failures": self.failures.load(Ordering::Relaxed),
+            "auto_batch":self.auto_batch(),
+            "batch_queries_started":self.batch_started.load(Ordering::Relaxed),
+            "batch_queries_completed":self.batch_completed.load(Ordering::Relaxed),
+            "batch_fallbacks":self.batch_fallbacks.load(Ordering::Relaxed),
             "invalidations":self.invalidations.load(Ordering::Relaxed),
             "removed_entries":self.removed.load(Ordering::Relaxed),
             "entries":entries.len(),"bytes":entries.bytes(),
@@ -305,7 +347,7 @@ pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:
     let cache = &app.source_cache;
     let identity=app.source_identities[idx].ok_or_else(||bad("missing vector source identity"))?;
     let key = QueryKey {
-        source:identity.source,filter:identity.filter,epoch:cache.policy.epoch,attribute_contract:if l.query_group.is_some(){2}else{ALL_NON_GEOMETRY_V1},
+        source:identity.source,filter:identity.filter,epoch:cache.policy.epoch,attribute_contract:if l.catalog_leaf.is_some(){CATALOG_CANONICAL_V2}else{ALL_NON_GEOMETRY_V1},
         bounds: bbox.map(f64::to_bits),
         selection: sources::zoom_selection(zoom),
         simplification: l.cfg.postgis_simplify_m.map(f64::to_bits),
@@ -346,9 +388,9 @@ pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:
         }
     }
     if fresh||!cache.readable(){cache.forget(&key);}
-    if !fresh&&zoom.is_none()&&mask_filter.is_none()&&l.overlay.is_none()&&l.cfg.postgis_simplify_m.is_none(){
+    if !fresh&&mask_filter.is_none()&&l.overlay.is_none(){
         if let Some(group)=group{
-            if let Some((j,ticket,at))=group.member(app,idx,bbox).await{
+            if let Some((j,ticket,at))=group.member(app,idx,bbox,zoom).await{
                 // Cache stores are age-capped to the original shared query
                 // start by refusing a delayed partition after existing TTL.
                 if at.elapsed()<cache.ttl(){
@@ -399,8 +441,10 @@ pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:
         let strict=fail(e);
         match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}
     })?;
-    // Same deterministic order as parent selection; default mode unchanged.
-    if cache.parent.enabled()||l.query_group.is_some(){super::parent_vector_cache::canonicalize(&mut data.geojson);data.bytes=serde_json::to_vec(&data.geojson).map_err(|e|SourceRenderFailure::Fatal(fail(e.into())))?;}
+    // Catalog-bound output has the same deterministic feature order in
+    // independent and batched reads, including disabled auto-batch mode.
+    // SQL without ORDER BY previously offered no stable row ordering.
+    if cache.parent.enabled()||l.catalog_leaf.is_some(){super::parent_vector_cache::canonicalize(&mut data.geojson);data.bytes=serde_json::to_vec(&data.geojson).map_err(|e|SourceRenderFailure::Fatal(fail(e.into())))?;}
     cache.completed.fetch_add(1, Ordering::Relaxed);
     super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),if fresh{"fresh"}else{"cache_miss"});
     cache.store(key,ticket,Arc::new(data.bytes));

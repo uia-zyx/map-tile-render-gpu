@@ -691,10 +691,13 @@ pub async fn postgis_parent_data(dsn:&str,table:&str,geom:&str,bbox:[f64;4],cata
 /// spatial SELECT. SQL, not JSON comparisons in Rust, computes membership
 /// (including SQL NULL, text collation, UUID and numeric semantics). The
 /// caller must remove the private feature member before public rendering.
-pub async fn postgis_group_geojson(dsn:&str,table:&TableRef,bbox:[f64;4],filters:&[Option<FilterExpr>])->Result<PostgisTileData>{
+pub async fn postgis_group_geojson(dsn:&str,table:&TableRef,bbox:[f64;4],filters:&[Option<FilterExpr>],
+    zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>)->Result<PostgisTileData>{
     ensure!((2..=8).contains(&filters.len()),"invalid query group batch size");
     let relation=format!("{}.{}",table.schema,table.table);
-    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,None)),None,None,false,Some(filters)).await
+    // Shared selection and tolerance are applied by the same SQL builder as
+    // an ordinary exact layer read. The caller proves identical contracts.
+    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,None)),zoom,simplify_m,false,Some(filters)).await
 }
 async fn postgis_geojson_impl(
     dsn: &str,
