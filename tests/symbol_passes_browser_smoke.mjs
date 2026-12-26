@@ -160,7 +160,10 @@ try{
  await screenshot('workspace-compact-inspector');
  await navigate('/studio?project=browserpasses&workspace=data&lang=en');
  const originalProject=await evaluate("fetch('/api/projects/browserpasses').then(r=>r.json()).then(p=>p.active)");
- await until('!!document.querySelector(".source-tree .structure-node")','source tree');
+ // Navigation can mount the source tree before its native layer metadata
+ // arrives. Wait for the exact visible source, not a folder or placeholder.
+ await until("fetch('/api/projects/browserpasses/layers',{cache:'no-store'}).then(r=>r.ok?r.json():[]).then(ls=>Array.isArray(ls)&&ls.some(l=>l.id==='roads'&&l.title==='Crossings'))",'native source metadata ready in Data');
+ await until("Array.from(document.querySelectorAll('.source-tree .structure-node')).some(e=>e.textContent.includes('Crossings')&&e.getBoundingClientRect().width>0)",'visible Crossings source row');
  await clickText('.source-tree .structure-node','Crossings');
  await until('Array.from(document.querySelectorAll(".source-tree-actions button")).some(b=>b.textContent.includes("Add to map")&&!b.disabled)','quick add source ready');
  await screenshot('workspace-source-tree');
