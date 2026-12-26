@@ -84,6 +84,8 @@ try{
  await evaluate(`(()=>{const e=document.querySelector('[aria-label="Название рисуемого слоя"]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,'Browser drawing');e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
  await evaluate('document.querySelector(".drawing-flyout button[type=submit]").click()');
  await until(enabled(drawButton),'created drawing selected');
+ await until(`(()=>{const e=document.querySelector('.style-editor');if(!e)return false;const headings=[...e.querySelectorAll('.block-heading')].map(h=>h.textContent.trim());return headings.includes('Точки')&&!headings.some(h=>h==='Полигоны'||h==='Линии')&&!e.textContent.includes('Смешанный или неизвестный тип геометрии.')})()`,'empty point layer uses declared geometry style controls');
+
  assert.ok(await evaluate(`(()=>{const a=document.querySelector('[aria-label="Новый рисуемый слой"]'),b=document.querySelector('[aria-label="Рисовать объект"]'),toolbar=document.querySelector('.drawing-toolbar');const x=a.getBoundingClientRect(),y=b.getBoundingClientRect();return Math.abs(x.x-y.x)<2&&y.y>x.bottom&&[...toolbar.querySelectorAll('button')].every(e=>e.textContent.trim()===''&&e.title&&e.getAttribute('aria-label'))&&!toolbar.textContent.includes('GeoPackage')})()`),'icon-only vertical drawing groups');
 
  await evaluate('document.querySelector('+JSON.stringify(drawButton)+').click()');

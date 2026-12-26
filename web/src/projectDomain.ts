@@ -1,4 +1,20 @@
 import type {ProjectDraft,ProjectNode,Layer,CatalogNode} from './types';
+/** Declared drawing geometry is known even before it has any features.
+ * This adjusts only editor/legend presentation: feature_count, geometry
+ * metadata from nonempty scenes and the native render stack remain intact. */
+export function declaredDrawingLayers(draft:ProjectDraft|null,layers:Layer[]):Layer[]{
+ if(!draft)return layers;
+ const kinds={point:'Point',line:'LineString',polygon:'Polygon'} as const;
+ const sourceTypes=new Map<string,string>(),types=new Map<string,string>();
+ for(const source of draft.sources)if(source.kind==='drawing')sourceTypes.set(source.id,kinds[source.geometry]);
+ if(!sourceTypes.size)return layers;
+ const visit=(nodes:ProjectNode[])=>{for(const node of nodes){if(node.kind==='group')visit(node.children);else{const type=sourceTypes.get(node.source_id);if(type)types.set(node.id,type);}}};
+ visit(draft.nodes);
+ return layers.map(layer=>{
+  const declared=types.get(layer.id),known=!!layer.geometry_type&&!/geometry|collection|mixed|unknown|empty/i.test(layer.geometry_type);
+  return declared&&(layer.feature_count===0||!known)&&layer.geometry_type!==declared?{...layer,geometry_type:declared}:layer;
+ });
+}
 /** Preserve source aliases, inherited filters and the positions of empty nodes.
  * Only nodes represented in the current paint stack are sorted within siblings. */
 export function mergeProjectLayers(draft:ProjectDraft,layers:Layer[]):ProjectDraft {

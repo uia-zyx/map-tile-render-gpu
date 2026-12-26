@@ -1,9 +1,24 @@
 import {describe,it,expect} from 'vitest';
-import {mergeProjectLayers,projectTree,projectMetadataRef,moveProjectLayer,moveProjectSibling,projectOrder} from './projectDomain';
+import {mergeProjectLayers,projectTree,projectMetadataRef,moveProjectLayer,moveProjectSibling,projectOrder,declaredDrawingLayers} from './projectDomain';
 import {normalizeStyle,tileUrl} from './domain';
 import type {ProjectDraft,Layer,ProjectNode} from './types';
 describe('project isolated UI',()=>{
  const style=normalizeStyle({})!;
+ it('uses the declared empty drawing geometry without inventing features or changing native metadata',()=>{
+  const geometries=['point','line','polygon'] as const;
+  const draft:ProjectDraft={title:'Draw',sources:geometries.map(geometry=>({kind:'drawing',id:geometry,geometry,revision:0})),nodes:geometries.map(id=>({kind:'layer',id,title:id,source_id:id,style,visible:true,opacity:1,min_zoom:0,max_zoom:22}))};
+  const empty:Layer[]=geometries.map(id=>({id,title:id,kind:'geojson',style,override:null,visible:true,opacity:1,min_zoom:0,max_zoom:22,geometry_type:'Unknown',feature_count:0}));
+  const external:Layer={...empty[0],id:'external'};
+  const actual:Layer={...empty[0],geometry_type:'POINT',feature_count:1};
+  const result=declaredDrawingLayers(draft,[...empty,external]);
+  expect(result.slice(0,3).map(l=>l.geometry_type)).toEqual(['Point','LineString','Polygon']);
+  expect(result.slice(0,3).map(l=>l.feature_count)).toEqual([0,0,0]);
+  expect(result[0].style).toBe(style);
+  expect(result[3]).toBe(external);
+  expect(declaredDrawingLayers(draft,[actual])[0]).toBe(actual);
+  expect(empty.map(l=>l.geometry_type)).toEqual(['Unknown','Unknown','Unknown']);
+ });
+
  it('preserves filters/source aliases while saving active styles and group ordering',()=>{
   const d:ProjectDraft={title:'p',sources:[{id:'src',kind:'configured',layer_id:'old'}],nodes:[{kind:'group',id:'g',title:'G',filter:{op:'eq',column:'x',value:1},children:[{kind:'layer',id:'a',title:'A',source_id:'src',style,visible:true,opacity:1,min_zoom:0,max_zoom:20}]}]};
   const l:Layer={id:'a',title:'A',kind:'vector',style,override:{...style,width:5},visible:false,opacity:.2,min_zoom:0,max_zoom:20};
