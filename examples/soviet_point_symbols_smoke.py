@@ -5,7 +5,7 @@ reported as absent; no invented coordinates, synthetic regional objects,
 or external tile images. The native Rust test separately checks exact tags
 and halo on test-only glyphs.
 """
-import copy,hashlib,io,json,math,sys,urllib.parse,urllib.request
+import copy,hashlib,io,json,math,sys,urllib.error,urllib.parse,urllib.request
 from pathlib import Path
 from PIL import Image,ImageDraw
 base,out,evidence_file=sys.argv[1:4]
@@ -20,7 +20,10 @@ key="ci-soviet-point-marks";P="/api/projects/"+key
 
 def req(path,method="GET",body=None):
     r=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),method=method,headers={"Content-Type":"application/json"})
-    with urllib.request.urlopen(r,timeout=180) as res:return res.read()
+    try:
+        with urllib.request.urlopen(r,timeout=180) as res:return res.read()
+    except urllib.error.HTTPError as error:
+        raise AssertionError((path,error.code,error.read()[:500])) from error
 def js(path,method="GET",body=None):return json.loads(req(path,method,body))
 def img(raw):return Image.open(io.BytesIO(raw)).convert("RGBA")
 def pixel_tile(xy,z):

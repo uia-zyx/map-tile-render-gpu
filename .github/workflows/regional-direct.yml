@@ -192,7 +192,7 @@ jobs:
           test -n "$render_image"
           docker image inspect "$render_image" >/dev/null
           docker run --pull never -d --name "$classic" --network "${COMPOSE_PROJECT_NAME}_default" -p 127.0.0.1:18085:8080 \
-            -v "$dir:/app/classic:ro" -e MAP_CONFIG=/app/classic/classic.json -e MAP_RENDERER=cpu \
+            -v "$dir:/app/classic:ro" -e MAP_CONFIG=/app/classic/classic.json -e MAP_RENDERER=cpu -e MAP_PROJECTS_DIR=/tmp/classic-projects \
             -e "MAP_DB_DSN=host=db port=5432 dbname=regional user=region_reader password=$MAP_READER_PASSWORD sslmode=disable" \
             "$render_image"
           for i in {1..120}; do
