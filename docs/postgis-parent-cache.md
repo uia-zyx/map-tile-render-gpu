@@ -96,8 +96,8 @@ by child SQL; it never clips/simplifies native geometry for the output. Points
 use the existing envelope proof; valid XY lines/polygons/multi-geometries may
 use the [GEOS C API](https://libgeos.org/usage/c_api/) on original EWKB. A fixed
 system `libgeos_c` library must provide supported GEOS 3.11–3.14 and reentrant
-rectangle/predicate APIs; server GEOS must report the same supported major
-family. Unknown versions, missing symbols, invalid or non-XY/curved/collection
+rectangle/predicate APIs; server GEOS must report supported 3.11–3.15 (including current
+PostGIS 16-3.7 GEOS 3.15.1). The local C API range remains independent. Unknown versions, missing symbols, invalid or non-XY/curved/collection
 geometries never receive a positive local proof. Each candidate is checked
 again for native SRID, type, dimension and validity.
 

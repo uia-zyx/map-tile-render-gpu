@@ -16,7 +16,12 @@ pub(super) fn version(s:&str)->Option<Version>{
     let mut v=release.split('.');let out=[v.next()?.parse().ok()?,v.next()?.parse().ok()?,v.next()?.parse().ok()?];
     if v.next().is_some(){return None;}Some(out)
 }
-fn compatible(v:Version)->bool{v[0]==3&&(11..=14).contains(&v[1])}
+fn compatible_local(v:Version)->bool{v[0]==3&&(11..=14).contains(&v[1])}
+// Server and renderer have different requirements: the rectangle C API
+// is loaded only locally; server 3.15.1 is the real PostGIS 16-3.7 fixture.
+// Both use GEOS 3 ordinary linear XY predicates, with conservative inner/
+// outer bounds and exact SQL fallback. Later unknown families stay closed.
+fn compatible_server(v:Version)->bool{v[0]==3&&(11..=15).contains(&v[1])}
 struct Api{
     _library:Library,version:Version,
     init:unsafe extern "C" fn()->Ctx,finish:unsafe extern "C" fn(Ctx),
@@ -34,7 +39,7 @@ impl Api{
         #[cfg(target_os="windows")]const NAME:&str="geos_c.dll";
         #[cfg(not(any(target_os="linux",target_os="macos",target_os="windows")))]const NAME:&str="libgeos_c.so";
         let l=Library::new(NAME).ok()?;
-        let v=*l.get::<unsafe extern "C" fn()->*const c_char>(b"GEOSversion\0").ok()?;let ptr=v();if ptr.is_null(){return None;}let version=version(CStr::from_ptr(ptr).to_str().ok()?)?;if !compatible(version){return None;}
+        let v=*l.get::<unsafe extern "C" fn()->*const c_char>(b"GEOSversion\0").ok()?;let ptr=v();if ptr.is_null(){return None;}let version=version(CStr::from_ptr(ptr).to_str().ok()?)?;if !compatible_local(version){return None;}
         macro_rules! sym{($n:literal)=>{*l.get(concat!($n,"\0").as_bytes()).ok()?}}
         Some(Self{version,init:sym!("GEOS_init_r"),finish:sym!("GEOS_finish_r"),reader:sym!("GEOSWKBReader_create_r"),read:sym!("GEOSWKBReader_read_r"),reader_free:sym!("GEOSWKBReader_destroy_r"),rectangle:sym!("GEOSGeom_createRectangle_r"),free:sym!("GEOSGeom_destroy_r"),typ:sym!("GEOSGeomTypeId_r"),srid:sym!("GEOSGetSRID_r"),dimension:sym!("GEOSGeom_getCoordinateDimension_r"),valid:sym!("GEOSisValid_r"),empty:sym!("GEOSisEmpty_r"),intersects:sym!("GEOSIntersects_r"),_library:l})
     }}
@@ -55,7 +60,7 @@ pub(super) struct Proof{
 }
 impl Proof{
     pub(super) fn new(server:Version,srid:i32,bbox:[f64;4],epsilon:f64)->Option<Self>{
-        let api=api()?;if !compatible(server)||server[0]!=api.version[0]||!matches!(srid,4326|3857)||!epsilon.is_finite()||epsilon<=0.{return None;}
+        let api=api()?;if !compatible_server(server)||server[0]!=api.version[0]||!matches!(srid,4326|3857)||!epsilon.is_finite()||epsilon<=0.{return None;}
         let [a,b,c,d]=bbox;if !bbox.iter().all(|v|v.is_finite())||a+epsilon>=c-epsilon||b+epsilon>=d-epsilon{return None;}
         unsafe{let ctx=(api.init)();if ctx.is_null(){return None;}
             let mut proof=Self{api,ctx,reader:std::ptr::null_mut(),inner:std::ptr::null_mut(),outer:std::ptr::null_mut(),srid,count:0,bytes:0};
@@ -93,5 +98,8 @@ impl Drop for Proof{fn drop(&mut self){unsafe{let a=self.api;if !self.inner.is_n
         assert_eq!(p.classify(&polygon(&[[0.,0.],[10.,10.],[0.,10.],[10.,0.],[0.,0.]]),[0.,0.,10.,10.]),None);
         let mut wrong=line(&[[0.,0.],[10.,10.]]);wrong[5..9].copy_from_slice(&4326u32.to_le_bytes());assert_eq!(p.classify(&wrong,[0.,0.,10.,10.]),None);
         assert!(Proof::new([2,0,0],3857,[0.,0.,10.,10.],0.001).is_none());
+        assert!(Proof::new([3,16,0],3857,[0.,0.,10.,10.],0.001).is_none());
+        let mut current_server=Proof::new([3,15,1],3857,[0.,0.,10.,10.],0.001).unwrap();
+        assert_eq!(current_server.classify(&line(&[[-2.,5.],[12.,5.]]),[-2.,5.,12.,5.]),Some(true));
     }
 }
