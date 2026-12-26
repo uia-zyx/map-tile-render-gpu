@@ -13,7 +13,8 @@ import {defaultHillshadeSettings} from '../hillshadeDomain';
 import {getJson} from '../api';
 import {manualAlias,normalizedManualSql} from '../manualQueryDomain';
 import {normalizeStyle} from '../domain';
-import {ScaleVisibilityOptions} from './ScaleVisibilityOptions';
+import {ProjectVisibilityOptions} from './ProjectVisibilityOptions';
+import type {VisibilityPatch} from '../visibilityDomain';
 import {moveProjectSibling} from '../projectDomain';
 import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,bindingFor,querySourceForParent,queryGroupTreeError,removeNode,duplicateNode,newNodeId,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,effectiveZoomRange,effectiveScaleRange,configuredLayer,assetKind,assetTitle,isDemPath,projectLayerIsHillshade,uploadLimit,suggestedSourceId,DATASET_FORMATS,isGeoPackage,parseGeoPackageCatalog,type GeoPackageCatalog,type UploadedAsset,type ActiveInputs,type AssetRef} from '../projectEditDomain';
 import type {ProjectDraft,ProjectNode,ProjectSource,Style} from '../types';
@@ -143,10 +144,11 @@ export function ProjectStructureEditor(p:Props){
  const effective=current?effectiveScaleRange(current.node.id,draft,inputs):{};
  const effectiveZoom=current?effectiveZoomRange(current.node.id,draft):[0,22];
  const minZoom=current?.node.min_zoom??0,maxZoom=current?.node.max_zoom??22;
- const zoomChoices=(lo:number,hi:number)=>Array.from({length:Math.max(0,hi-lo+1)},(_,i)=>lo+i);
- function setNodeZoom(key:'min_zoom'|'max_zoom',zoom:number){
-  if(!current||!zoomBounds||busy||!Number.isInteger(zoom)||zoom<zoomBounds[0]||zoom>zoomBounds[1]||key==='min_zoom'&&zoom>maxZoom||key==='max_zoom'&&zoom<minZoom)return;
-  setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>({...n,[key]:n.kind==='group'&&zoom===(key==='min_zoom'?0:22)?undefined:zoom}) as ProjectNode)}));setError('');
+ function setNodeVisibility(patch:VisibilityPatch){
+  if(!current||!zoomBounds||busy)return;
+  const lo=patch.min_zoom??minZoom,hi=patch.max_zoom??maxZoom;
+  if(!Number.isInteger(lo)||!Number.isInteger(hi)||lo<zoomBounds[0]||hi>zoomBounds[1]||lo>hi)return;
+  setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>({...n,...patch,...(n.kind==='group'&&'min_zoom' in patch&&lo===0?{min_zoom:undefined}:{}),...(n.kind==='group'&&'max_zoom' in patch&&hi===22?{max_zoom:undefined}:{})}) as ProjectNode)}));setError('');
  }
  function sourceLabel(s:ProjectSource){return s.kind==='configured'?inputs?.configured.find(l=>l.id===s.layer_id)?.title??s.layer_id:s.kind==='catalog'?((inputs?.catalog.sources.find(c=>c.id===s.source_id)?.title??s.source_id)+' · '+s.table_id):s.kind==='drawing'?t('Рисуемый слой'):s.path.split('/').pop()??s.id;}
  function used(id:string){return flat.some(f=>f.node.kind==='layer'?f.node.source_id===id:f.node.query_source_id===id);}
@@ -200,14 +202,7 @@ export function ProjectStructureEditor(p:Props){
     {(ownQuery||inheritedCurrent)&&<p className="small muted">{t("Общий запрос группы ограничивает данные; условия слоёв уточняют выборку.")}</p>}
     <div className="field-grid"><button className="secondary" aria-label={t("Отрисовать узел выше")} disabled={moveProjectSibling(draft.nodes,current.node.id,1)===draft.nodes} onClick={()=>setDraft(d=>({...d,nodes:moveProjectSibling(d.nodes,current.node.id,1)}))}><ChevronUp size={15}/> {t("Выше")}</button><button className="secondary" aria-label={t("Отрисовать узел ниже")} disabled={moveProjectSibling(draft.nodes,current.node.id,-1)===draft.nodes} onClick={()=>setDraft(d=>({...d,nodes:moveProjectSibling(d.nodes,current.node.id,-1)}))}><ChevronDown size={15}/> {t("Ниже")}</button></div><p className="small muted">{t("Порядок в текущей группе.")}</p>
     {leaf&&projectLayerIsRaster(leaf,draft,inputs)&&<RasterDisplayOptions value={leaf.raster_display??base?.raster_display??defaultRasterDisplay()} disabled={busy} onChange={raster_display=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>n.kind==='layer'?{...n,raster_display}:n)}))} onReset={leaf.raster_display?()=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>{if(n.kind!=='layer')return n;const {raster_display:_,...rest}=n;return rest;})})):undefined}/>}
-    <section className="inspector-section node-visibility" aria-label={t("Видимость")}>
-     <div className="section-title">{t("Видимость")}</div>
-     {zoomBounds?<><div className="node-zoom-controls"><label className="field">{t("От z")}<select aria-label={t("Минимальное приближение")} value={minZoom} disabled={busy} onChange={e=>setNodeZoom('min_zoom',Number(e.target.value))}>{zoomChoices(zoomBounds[0],Math.min(zoomBounds[1],maxZoom)).map(z=><option key={z} value={z}>z{z}</option>)}</select></label><span aria-hidden="true">–</span><label className="field">{t("До z")}<select aria-label={t("Максимальное приближение")} value={maxZoom} disabled={busy} onChange={e=>setNodeZoom('max_zoom',Number(e.target.value))}>{zoomChoices(Math.max(zoomBounds[0],minZoom),zoomBounds[1]).map(z=><option key={z} value={z}>z{z}</option>)}</select></label></div>
-      {(zoomBounds[0]>0||zoomBounds[1]<22)&&<small className="muted">{t("Ограничение источника: z{min}–{max}",{min:zoomBounds[0],max:zoomBounds[1]})}</small>}
-      {(effectiveZoom[0]!==minZoom||effectiveZoom[1]!==maxZoom)&&<small className="muted" role="status">{effectiveZoom[0]>effectiveZoom[1]?t("Нет общего диапазона"):t("С учётом групп: z{min}–{max}",{min:effectiveZoom[0],max:effectiveZoom[1]})}</small>}
-     </>:<small className="warning-text">{t("Не удалось определить допустимые масштабы источника.")}</small>}
-     <details className="node-scale-advanced"><summary>{t("Дополнительно · 1:N")}</summary><ScaleVisibilityOptions range={current.node} effective={effective} zoom={p.zoom} disabled={busy} onChange={patch=>{setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>({...n,...patch}))}));setError('');}}/></details>
-    </section>
+    {zoomBounds?<ProjectVisibilityOptions key={current.node.id} bounds={zoomBounds} zoomRange={[minZoom,maxZoom]} scaleRange={current.node} effectiveZoom={[effectiveZoom[0],effectiveZoom[1]]} effectiveScale={effective} zoom={p.zoom} disabled={busy} onChange={setNodeVisibility}/>:<small className="warning-text">{t("Не удалось определить допустимые масштабы источника.")}</small>}
     {leaf&&<CompositionOptions compact value={leaf.blend_mode} opacity={leaf.opacity} disabled={busy} onChange={patch=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>n.kind==='layer'?{...n,...patch}:n)}))}/>}
     {leaf&&projectLayerIsHillshade(leaf,draft,inputs)&&<details className="inspector-section"><summary>{t("Рельеф")}</summary>
      <HillshadeOptions value={leaf.hillshade??base?.hillshade??defaultHillshadeSettings()} disabled={busy} onChange={hillshade=>setDraft(d=>({...d,nodes:updateNode(d.nodes,leaf.id,n=>n.kind==='layer'?{...n,hillshade}:n)}))}/>

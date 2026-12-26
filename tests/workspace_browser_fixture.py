@@ -8,7 +8,7 @@ with tempfile.TemporaryDirectory() as work:
  root=pathlib.Path(work)
  # Reuse the documented deterministic 41×41 UTM numeric elevation fixture.
  dem_fixtures(root/"dem")
- cfg={"renderer":"cpu","view":{"lon":37.6,"lat":55.7,"zoom":14},"layers":[{"id":"places","title":"Места · тест","kind":"postgis","min_zoom":15,"max_zoom":22,"style":{"point":[.2,.3,.8,1],"radius":8}}],"catalog":{"sources":[{"id":"fixture-db","title":"Тестовый PostGIS","dsn_env":"MAP_TILE_TEST_POSTGIS_DSN","tables":[{"id":"places","schema":"map_tile_test","table":"places","geometry_column":"geom"}]}],"trees":[{"source_id":"fixture-db","table_id":"places","nodes":[{"kind":"layer","layer_id":"places"}]}]}}
+ cfg={"renderer":"cpu","view":{"lon":37.6,"lat":55.7,"zoom":14},"layers":[{"id":"places","title":"Места · тест","kind":"postgis","min_zoom":15,"max_zoom":22,"max_scale_denominator":1000000000,"style":{"point":[.2,.3,.8,1],"radius":8}}],"catalog":{"sources":[{"id":"fixture-db","title":"Тестовый PostGIS","dsn_env":"MAP_TILE_TEST_POSTGIS_DSN","tables":[{"id":"places","schema":"map_tile_test","table":"places","geometry_column":"geom"}]}],"trees":[{"source_id":"fixture-db","table_id":"places","nodes":[{"kind":"layer","layer_id":"places"}]}]}}
  (root/"config.json").write_text(json.dumps(cfg))
  with socket.socket() as sock:sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
  env=dict({k:v for k,v in os.environ.items() if not k.startswith("MAP_AI_")},MAP_CONFIG=str(root/"config.json"),MAP_RENDERER="cpu",MAP_PROJECT_EDITABLE_SOURCE_ZOOM="1",MAP_BIND=f"127.0.0.1:{port}",MAP_AI_ENABLE="auto",MAP_AI_UI_CONFIG="1",MAP_AI_AGENT="1",MAP_AI_AGENT_COLUMNS="name,category",MAP_PROJECTS_DIR=str(root/"projects"),MAP_PATTERNS_DIR=str(root/"patterns"),MAP_WEB_DIST=str(repo/"web/dist"))
