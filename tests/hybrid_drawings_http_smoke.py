@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as d:
     base_file.write_text(json.dumps({'type':'FeatureCollection','features':[{'type':'Feature','geometry':{'type':'Point','coordinates':original},'properties':{'name':'original'}}]}));base_bytes=base_file.read_bytes()
     reference_file=root/'reference.geojson';reference_file.write_text(json.dumps({'type':'FeatureCollection','features':[{'type':'Feature','geometry':{'type':'Point','coordinates':original},'properties':{'name':'original'}},{'type':'Feature','id':1,'geometry':{'type':'Point','coordinates':near},'properties':{'id':1,'name':'Local feature','note':'Local note'}}]}))
     red=[1,0,0,1];blue=[0,0,1,1]
-    (root/'config.json').write_text(json.dumps({'renderer':'cpu','view':{'lon':0,'lat':0,'zoom':2},'layers':[{'id':'base','title':'Configured point','kind':'geojson','path':'base.geojson','style':{'point':red,'radius':6}},{'id':'reference','title':'Reference single scene','kind':'geojson','path':'reference.geojson','style':{'point':red,'radius':6}}], 'catalog':{'sources':[{'id':'fixture','title':'Read only','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':[{'id':'places','schema':'map_tile_test','table':'places','geometry_column':'geom'}]}]}}))
+    (root/'config.json').write_text(json.dumps({'renderer':'cpu','view':{'lon':0,'lat':0,'zoom':2},'layers':[{'id':'base','title':'Configured point','kind':'geojson','path':'base.geojson','style':{'point':red,'radius':6}},{'id':'reference','title':'Reference single scene','kind':'geojson','path':'reference.geojson','style':{'point':red,'radius':6}}], 'catalog':{'sources':[{'id':'fixture','title':'Read only','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':[{'id':'places','schema':'map_tile_test','table':'places','geometry_column':'geom'},{'id':'halo_dense_poly','schema':'map_tile_test','table':'halo_dense_poly','geometry_column':'geom'}]}]}}))
     draft={'title':'Hybrid','sources':[{'kind':'configured','id':'local-source','layer_id':'base'},{'kind':'catalog','id':'sql-source','source_id':'fixture','table_id':'places'}], 'nodes':[{'kind':'layer','id':id,'source_id':source,'title':id,'style':{'point':red,'radius':6},'visible':True,'opacity':1} for id,source in [('local','local-source'),('sql','sql-source')]]}
     hosts=[('local','draw-'+'a'*16,original,wide),('sql','draw-'+'b'*16,(37.6,55.7),(-45.,30.))]; saved={}
     with server(root) as b:
@@ -74,6 +74,41 @@ with tempfile.TemporaryDirectory() as d:
             assert tile(b,host,'/api/projects/other')==before
             # Existing host only: no extra paint layer and no standalone overlay source.
             layers=obj(b,P+'/layers');assert len(layers)==2 and next(l for l in layers if l['id']==host)['local_additions'] is True
+        # Polygon-host source with 20,001 offscreen geometries in the old
+        # shared halo. Actual geometry-only bounded query must survive enabling
+        # and editing local additions, not revert to broad SQL or stale scene.
+        poly_scope='/api/projects/hybrid-polygon';poly_z,poly_x,poly_y=18,158453,83917
+        poly_source={'kind':'catalog','id':'poly-source','source_id':'fixture','table_id':'halo_dense_poly'}
+        poly_style={'fill':red,'stroke':[0,0,0,0],'width':0,'generalize':False}
+        poly_draft={'title':'Hybrid polygon','sources':[poly_source],'nodes':[{'kind':'layer','id':'poly','source_id':'poly-source','title':'Poly','style':poly_style,'visible':True,'opacity':1}]}
+        ps=obj(b,poly_scope,'POST',{'title':'Hybrid polygon','clone_configured':False});ps=obj(b,poly_scope,'PUT',poly_draft,ps['revision'])
+        poly_path=f'{poly_scope}/composite/{poly_z}/{poly_x}/{poly_y}.png?layers=poly&renderer=cpu';poly_xyz=f'{poly_scope}/tiles/poly/{poly_z}/{poly_x}/{poly_y}.png?renderer=cpu'
+        def poly_query():return obj(b,poly_scope+'/healthz')['postgis_query_cache']
+        def poly_px(lonlat):
+            lon,lat=lonlat;n=1<<poly_z
+            return (int(((lon+180)/360*n-poly_x)*256),int(((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n-poly_y)*256))
+        base_center=(37.6031,54.20315);added_center=(37.60235,54.20315)
+        poly_before=[call(b,path)[1] for path in (poly_xyz,poly_path)]
+        for raw in poly_before:
+            assert image(raw).getpixel(poly_px(base_center))==(255,0,0,255)
+            assert image(raw).getpixel(poly_px(added_center))==(0,0,0,0)
+        count=poly_query()['queries_completed'];hits=poly_query()['hits'];assert count>0
+        poly_id='draw-'+'d'*16
+        ps=obj(b,poly_scope+'/drawings/overlay','POST',{'id':poly_id,'layer_id':'poly','geometry':'polygon','expected_revision':ps['revision']})
+        assert [call(b,path)[1] for path in (poly_xyz,poly_path)]==poly_before
+        assert poly_query()['queries_completed']==count,poly_query()
+        polygon={'type':'Polygon','coordinates':[[[37.6022,54.2030],[37.6025,54.2030],[37.6025,54.2033],[37.6022,54.2033],[37.6022,54.2030]]]}
+        ps=obj(b,poly_scope+'/drawings/'+poly_id+'/features','POST',{'expected_revision':ps['revision'],'expected_data_revision':0,'feature':polygon,'name':'Local area','note':'Local note'})
+        for path in (poly_xyz,poly_path):
+            raw=call(b,path)[1]
+            for point in (base_center,added_center):assert image(raw).getpixel(poly_px(point))==(255,0,0,255),(path,point)
+        assert poly_query()['queries_completed']==count and poly_query()['hits']>hits,poly_query()
+        painted=ps['active'];painted['nodes'][0]['style']['fill']=[0,1,0,1];ps=obj(b,poly_scope,'PUT',painted,ps['revision'])
+        for path in (poly_xyz,poly_path):
+            raw=call(b,path)[1]
+            for point in (base_center,added_center):assert image(raw).getpixel(poly_px(point))==(0,255,0,255),(path,point)
+        assert poly_query()['queries_completed']==count,poly_query()
+        print('HYBRID POLYGON PASS: 20001 offscreen polygons remain bounded, local add and paint change reuse native data, complete XYZ/composite pixels',flush=True)
         illegal=json.loads(json.dumps(project['active']));illegal['nodes'][1]['filter']={'op':'eq','column':'id','value':'A'}
         call(b,P,'PUT',illegal,project['revision'],want=400)
         illegal=json.loads(json.dumps(project['active']));illegal['nodes'].append({**illegal['nodes'][0],'id':'duplicate-overlay','source_id':hosts[0][1]})

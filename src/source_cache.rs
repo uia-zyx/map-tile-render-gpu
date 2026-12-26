@@ -431,7 +431,13 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     let cache = &app.source_cache;
     let identity=app.source_identities[idx].ok_or_else(||bad("missing vector source identity"))?;
     let overview_bbox_area=if l.overlay.is_none(){style.zip(tile).and_then(|(style,tile)|overview_bbox_threshold(style,tile.z,l.cfg.postgis_simplify_m))}else{None};
-    let tight=if l.overlay.is_none()&&cache.tight_bounds_enabled(){style.zip(tile).and_then(|(style,tile)|tight_polygon_bounds(style,tile,bbox,l.cfg.postgis_simplify_m))}else{None};
+    // Local drawing additions are merged after the immutable native fetch.
+    // They neither change the style's paint footprint nor its source BBOX.
+    // Keep an identical candidate/key before and after a drawing revision;
+    // SQL still gates actual narrowing on verified polygon-only native metadata.
+    // Hybrid group batching, scene reuse and overview-size pruning remain
+    // separately excluded where their semantics require it.
+    let tight=if cache.tight_bounds_enabled(){style.zip(tile).and_then(|(style,tile)|tight_polygon_bounds(style,tile,bbox,l.cfg.postgis_simplify_m))}else{None};
     let key = QueryKey {
         source:identity.source,filter:identity.filter,epoch:cache.policy.epoch,attribute_contract:if l.catalog_leaf.is_some(){CATALOG_CANONICAL_V2}else{ALL_NON_GEOMETRY_V1},
         bounds: bbox.map(f64::to_bits),tight_bounds:tight.map(|b|b.map(f64::to_bits)),
