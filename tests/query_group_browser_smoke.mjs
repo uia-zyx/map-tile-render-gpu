@@ -79,7 +79,7 @@ try{
  const read=()=>evaluate("fetch('/api/projects/query-browser').then(r=>r.json()).then(r=>r.active)");
  const ready=()=>until('document.querySelector('+JSON.stringify(modal+' .structure-footer button.primary')+')?.disabled===false','save enabled');
  const close=()=>until('!document.querySelector('+JSON.stringify(modal)+')','dialog saved');
- const menu=async (label)=>{await click('button[aria-label='+JSON.stringify(label)+']');await until('!!document.querySelector(".tree-context-menu")','context menu');await clickText('.tree-context-menu button','Переименовать');await until('!!document.querySelector('+JSON.stringify(modal)+')','properties');};
+ const menu=async (label)=>{const selector='button[aria-label='+JSON.stringify(label)+']';await until('!!document.querySelector('+JSON.stringify(selector)+')','layer after native reload');await click(selector);await until('!!document.querySelector(".tree-context-menu")','context menu');await clickText('.tree-context-menu button','Переименовать');await until('!!document.querySelector('+JSON.stringify(modal)+')','properties');};
  async function filter(column,value){
   await until('!!document.querySelector(".filter-tree-condition")','actual filter metadata');
   await choose('Атрибут фильтра',column);
