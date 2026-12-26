@@ -3,7 +3,7 @@ import type {SymbolPass} from './symbolPassDomain';
 import type {PolygonFill} from './polygonFillDomain';
 export type Renderer='auto'|'cpu'|'gpu';
 export type Rgba=[number,number,number,number];
-export type FontFace={font_family:"dejavu_sans"|"dejavu_serif"|"liberation_sans"|"liberation_serif"|"noto_sans"|"dejavu_sans_condensed"|"dejavu_serif_condensed"|"dejavu_sans_mono"|"liberation_mono"|"noto_serif";font_weight:"regular"|"bold";font_slant:"normal"|"italic"};
+export type FontFace={font_family:"dejavu_sans"|"dejavu_serif"|"liberation_sans"|"liberation_serif"|"noto_sans"|"dejavu_sans_condensed"|"dejavu_serif_condensed"|"dejavu_sans_mono"|"liberation_mono"|"noto_serif"|"historical_ch122"|"historical_t132"|"historical_p131"|"historical_p152"|"historical_d432"|"historical_do431"|"historical_d231"|"historical_bm431"|"historical_d431";font_weight:"regular"|"bold";font_slant:"normal"|"italic"};
 export type LabelLine={field:string;field_format?:FieldFormat;json_path?:string;suffix?:string};
 export type LabelStyle=Partial<FontFace>&{field:string;field_format?:FieldFormat;json_path?:string;extra_lines?:LabelLine[];background?:{color:Rgba;padding:number};offset_px?:[number,number];angle_deg?:number;size_field?:string;angle_field?:string;size:number;color:Rgba;halo:Rgba;halo_width:number;placement:"auto"|"point"|"line"|"polygon";suffix:string;priority_field?:string;repeat_distance:number;min_zoom:number;max_zoom:number};
 export type CasingStyle={color:Rgba;width:number};

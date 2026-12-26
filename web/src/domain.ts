@@ -13,10 +13,12 @@ export const fontKey=(f:FontFace)=>[f.font_family,f.font_weight,f.font_slant].jo
 export function normalizeFont(raw:unknown,defaults=true):FontFace|null{
  if(!raw||typeof raw!=='object')return null;
  const v=raw as Record<string,unknown>,f={font_family:v.font_family===undefined&&defaults?DEFAULT_FONT.font_family:v.font_family,font_weight:v.font_weight===undefined&&defaults?DEFAULT_FONT.font_weight:v.font_weight,font_slant:v.font_slant===undefined&&defaults?DEFAULT_FONT.font_slant:v.font_slant};
- return ['dejavu_sans','dejavu_serif','liberation_sans','liberation_serif','noto_sans','dejavu_sans_condensed','dejavu_serif_condensed','dejavu_sans_mono','liberation_mono','noto_serif'].includes(f.font_family as string)&&['regular','bold'].includes(f.font_weight as string)&&['normal','italic'].includes(f.font_slant as string)?f as FontFace:null;
+ const historical:Record<string,string>={historical_ch122:'bold/normal',historical_t132:'bold/normal',historical_p131:'regular/normal',historical_p152:'bold/normal',historical_d432:'bold/italic',historical_do431:'regular/italic',historical_d231:'regular/normal',historical_bm431:'regular/italic',historical_d431:'regular/italic'};
+ if(typeof f.font_family==='string'&&Object.hasOwn(historical,f.font_family)&&historical[f.font_family]!==f.font_weight+'/'+f.font_slant)return null;
+ return ['dejavu_sans','dejavu_serif','liberation_sans','liberation_serif','noto_sans','dejavu_sans_condensed','dejavu_serif_condensed','dejavu_sans_mono','liberation_mono','noto_serif','historical_ch122','historical_t132','historical_p131','historical_p152','historical_d432','historical_do431','historical_d231','historical_bm431','historical_d431'].includes(f.font_family as string)&&['regular','bold'].includes(f.font_weight as string)&&['normal','italic'].includes(f.font_slant as string)?f as FontFace:null;
 }
 export function availableFonts(raw:unknown):FontFace[]{
- if(!Array.isArray(raw))return [];const seen=new Set<string>();return raw.slice(0,40).flatMap(v=>{const f=normalizeFont(v,false);if(!f||seen.has(fontKey(f)))return [];seen.add(fontKey(f));return [f];});
+ if(!Array.isArray(raw))return [];const seen=new Set<string>();return raw.slice(0,49).flatMap(v=>{const f=normalizeFont(v,false);if(!f||seen.has(fontKey(f)))return [];seen.add(fontKey(f));return [f];});
 }
 
 
