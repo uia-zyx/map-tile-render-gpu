@@ -75,6 +75,13 @@ for p,old_project in profiles.items():
     assert new['forest']['style'].get('pattern') is not None if p=='swiss-topo' else new['forest']['style'].get('pattern') is None
     assert new['places']['style']['label']['font_family']==('dejavu_sans_condensed' if p=='swiss-topo' else 'liberation_sans')
     assert new['places']['style']['symbol']['shape']==('circle' if p=='swiss-topo' else 'square')
+    # Custom railway/path rhythm must never coexist with legacy dash fields.
+    for id in ('railways','paths'):
+        style=new[id]['style']
+        assert style.get('dash') is None
+        pattern=style['line_options']['dash_pattern']['segments']
+        expected=([6,3] if p=='swiss-topo' else [3,3,1,3]) if id=='railways' else ([3.5,2] if p=='swiss-topo' else [1.4,2.4])
+        assert pattern==expected,(p,id,pattern)
     assert js(prefix(key)+'/healthz')['attribution']==health['attribution']
     layers[p]=actual
     layers[old_project]=js(prefix(old_project)+'/layers')
