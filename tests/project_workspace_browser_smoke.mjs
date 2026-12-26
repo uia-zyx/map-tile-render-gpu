@@ -255,10 +255,10 @@ try{
  await until('document.querySelector(".agent-panel")?.textContent.includes("Получатель данных:")','GIS agent refresh after configure');
  await click('.agent-panel .assistant-config-help > summary');
  await clickText('.agent-panel button','Выбрать доступные слои');
- await until('Array.from(document.querySelectorAll(".agent-panel label.checkbox-row")).some(e=>e.textContent.includes("Разрешаю передачу выбранных метаданных"))','selected project metadata consent shown');
+ await until('Array.from(document.querySelectorAll(".agent-panel label.checkbox-row")).some(e=>e.textContent.includes("Разрешаю передачу выбранной структуры, стилей, условий запросов"))','selected project metadata consent shown');
  await enter('.agent-panel textarea[placeholder="Проанализируй схему выбранного слоя и предложи фильтр…"]','Fixture only, do not send');
  assert.ok(await evaluate('document.querySelector(".agent-panel button.primary").disabled'));
- await clickText('.agent-panel label.checkbox-row','Разрешаю передачу выбранных метаданных');
+ await clickText('.agent-panel label.checkbox-row','Разрешаю передачу выбранной структуры, стилей, условий запросов');
  assert.ok(await evaluate('!document.querySelector(".agent-panel button.primary").disabled'));
  await clickText('.agent-panel label.checkbox-row','category');
  await until('Array.from(document.querySelectorAll(".agent-panel label.checkbox-row")).some(e=>e.textContent.includes("Отдельно разрешаю отправить значения"))','separate scalar consent');
