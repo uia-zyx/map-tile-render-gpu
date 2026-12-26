@@ -7,6 +7,8 @@ on:
       - 'src/project_upload.rs'
       - 'src/gpkg_inspect.py'
       - 'src/gpkg_convert.py'
+      - 'src/mbtiles_normalize.py'
+      - 'tests/project_mbtiles_upload_smoke.py'
       - 'web/src/components/ConnectionsPanel.tsx'
       - 'web/src/components/ProjectStructureEditor.tsx'
       - 'tests/project_gpkg_upload_smoke.py'
@@ -20,6 +22,8 @@ on:
       - 'src/project_upload.rs'
       - 'src/gpkg_inspect.py'
       - 'src/gpkg_convert.py'
+      - 'src/mbtiles_normalize.py'
+      - 'tests/project_mbtiles_upload_smoke.py'
       - 'web/src/components/ConnectionsPanel.tsx'
       - 'web/src/components/ProjectStructureEditor.tsx'
       - 'tests/project_gpkg_upload_smoke.py'
@@ -40,6 +44,9 @@ jobs:
       - name: Actual Debian GeoPackage isolated conversion, malicious inputs, limits, restart
         run: |
           docker run --rm --network none -v "$PWD/tests/project_gpkg_upload_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py /usr/local/bin/map-tile-render-gpu
+      - name: Actual Debian raster MBTiles import and native PNG/WMS
+        run: |
+          docker run --rm --network none -v "$PWD/tests/project_mbtiles_upload_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py /usr/local/bin/map-tile-render-gpu
       - name: Two actual isolated PostGIS databases, unavailable aliases and file data
         shell: bash
         run: |
@@ -116,7 +123,8 @@ jobs:
           for i in {1..60}; do docker exec "$b" pg_isready -h 127.0.0.1 -U postgres -d map_b >/dev/null 2>&1 && break; sleep 1; done
           curl --max-time 12 -fsS localhost:18085/api/catalog/connections/beta-db/status | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="ready"'
           echo "Actual beta database stop/restart: fresh health unavailable -> ready; alpha unaffected"
-          node tests/data_connections_browser_smoke.mjs http://127.0.0.1:18085 "$root/browser" "$root/multi.gpkg"
+          docker run --rm --network none --user "$(id -u):$(id -g)" -v "$root:/fixture" -v "$PWD/tests/project_mbtiles_upload_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py --fixture /fixture/raster.mbtiles
+          node tests/data_connections_browser_smoke.mjs http://127.0.0.1:18085 "$root/browser" "$root/multi.gpkg" "$root/raster.mbtiles"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

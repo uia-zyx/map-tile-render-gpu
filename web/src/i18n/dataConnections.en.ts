@@ -1,4 +1,7 @@
 export default {
+ "Растровые тайлы":"Raster tiles",
+ " тайлов · ":" tiles · ",
+
  "Подключения к базам данных":"Database connections",
  "Доступны подключения, настроенные администратором сервера. Используются только разрешённые таблицы и запросы на чтение; пароли не передаются в проект.":"Connections are configured by the server operator. Only allowlisted tables and read-only queries are used; passwords are not stored in the project.",
  "Нет настроенных подключений PostGIS. Добавьте алиас и разрешённые таблицы в конфигурацию сервера.":"No PostGIS connections are configured. Add an alias and allowlisted tables in the server configuration.",
@@ -16,7 +19,7 @@ export default {
  "Таблица доступна":"Table available",
  "Недоступна таблица, геометрия или CRS":"Table, geometry or CRS unavailable",
  "Таблица не проверена":"Table not checked",
- "GeoJSON (WGS84, до 8 МБ), вектор GeoPackage (один выбранный слой, до 32 МБ), снимок GeoTIFF с координатной системой (8 бит, до 32 МБ). JPG/PNG без геопривязки сначала преобразуйте в GeoTIFF.":"GeoJSON (WGS84, up to 8 MB), vector GeoPackage (one selected layer, up to 32 MB), georeferenced GeoTIFF imagery (8-bit, up to 32 MB). Convert unreferenced JPG/PNG to a real georeferenced GeoTIFF first.",
+ "GeoJSON до 8 МБ; GeoPackage (один векторный слой), GeoTIFF и растровый MBTiles до 32 МБ. MBTiles: PNG/JPEG, TMS, 256 px, до 4096 тайлов.":"GeoJSON up to 8 MB; GeoPackage (one vector layer), GeoTIFF and raster MBTiles up to 32 MB. MBTiles: PNG/JPEG, TMS, 256 px, up to 4096 tiles.",
  "Проверяем GeoPackage…":"Checking GeoPackage…",
  "Найти векторные слои":"Find vector layers",
  "Векторный слой GeoPackage":"GeoPackage vector layer",
@@ -25,7 +28,7 @@ export default {
  "Некорректный список слоёв GeoPackage.":"Invalid GeoPackage layer catalog.",
  "Не удалось определить слои GeoPackage":"Could not identify GeoPackage layers",
  "Файл не прошёл проверку. Проверьте выбранный слой, геометрию, координатную систему, каналы и размеры снимка.":"File validation failed. Check the selected layer, geometry, CRS, image bands and dimensions.",
- "Допустимы GeoJSON, вектор GeoPackage и геопривязанный GeoTIFF.":"GeoJSON, vector GeoPackage and georeferenced GeoTIFF are supported.",
+ "Допустимы GeoJSON, вектор GeoPackage, GeoTIFF и растровый MBTiles.":"GeoJSON, vector GeoPackage, GeoTIFF and raster MBTiles are supported.",
  "Выбрать таблицу":"Select table",
  "Выберите слой":"Select a layer",
  "Последняя проверка":"Last checked"

@@ -257,7 +257,7 @@ fn asset_ref(s: &str) -> Result<()> {
         ),
         "images" => matches!(
             ext.as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff"
+            "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "mbtiles"
         ),
         "config" => ext == "json",
         _ => false,
@@ -1189,7 +1189,7 @@ fn upload_format(name: &str) -> std::result::Result<crate::project_upload::Forma
     crate::project_upload::Format::from_name(name).map_err(|_| {
         ApiError(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "supported files: .geojson, .gpkg vector and georeferenced .tif/.tiff",
+            "supported files: .geojson, .gpkg vector, georeferenced .tif/.tiff and raster .mbtiles",
         )
     })
 }

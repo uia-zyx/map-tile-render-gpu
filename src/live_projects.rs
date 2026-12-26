@@ -169,7 +169,8 @@ fn build(
             ProjectSource::Asset { id, path } => {
                 let ext = path.to_ascii_lowercase();
                 if (path.starts_with("images/") || path.starts_with("data/"))
-                    && (ext.ends_with(".tif") || ext.ends_with(".tiff"))
+                    && (ext.ends_with(".tif") || ext.ends_with(".tiff")
+                        || (path.starts_with("images/uploads/") && ext.ends_with(".mbtiles")))
                 {
                     let file = if let Some(file) = local_rasters.get(path) {
                         file.clone()
