@@ -2,6 +2,8 @@ name: Data catalog and selected GeoPackage import
 on:
   push:
     paths:
+      - 'compose.yml'
+      - 'examples/compose.yml'
       - 'src/catalog.rs'
       - 'src/live_projects.rs'
       - 'src/source_cache.rs'
@@ -21,6 +23,8 @@ on:
       - '.github/workflows/data-catalog-import.yml'
   pull_request:
     paths:
+      - 'compose.yml'
+      - 'examples/compose.yml'
       - 'src/catalog.rs'
       - 'src/live_projects.rs'
       - 'src/source_cache.rs'

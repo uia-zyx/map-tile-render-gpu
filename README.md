@@ -133,6 +133,8 @@ CPU, WGPU NVIDIA/DRM, WSLg и CUDA выбираются из серверных 
 
 Linux / WSL2:
 
+**Самый простой запуск:** Windows — двойной щелчок по `start.cmd`; Linux/WSL — `./start.sh`. Выберите основную карту или готовый регион, затем Авто, CPU, WGPU или CUDA. Нужны Docker и Python 3.10+; браузер открывается только после успешной проверки сервера. Уже собранные образы используются без пересборки. Импорт региона выполняется отдельно, только при необходимости.
+
 ```sh
 python3 tools/start_renderer.py
 # Региональный пример — предварительно заполните examples/.env:
@@ -158,6 +160,8 @@ python3 tools/start_renderer.py --require-gpu
 # Диагностика, не запускающая renderer
 python3 tools/start_renderer.py --probe-only
 ```
+
+У CPU, WGPU и CUDA отдельные локальные теги: `map-tile-render-gpu:cpu-local`, `map-tile-render-gpu:wgpu-local`, `map-tile-render-gpu:cuda-local`. Авто и строгие WGPU-профили используют WGPU-тег. `--no-build` (старый `--skip-build`) запрещает сборку; отсутствующий стандартный тег можно создать из уже готового совместимого образа. Для обновления одного семейства: `python tools/start_renderer.py --mode cpu --build` (или `--mode wgpu`, `--mode cuda`). Параметры `MAP_CPU_IMAGE`, `MAP_WGPU_IMAGE`, `MAP_CUDA_IMAGE` можно переопределить отдельно; старый `MAP_RENDER_IMAGE` действует как резерв для WGPU/авто. Подробнее о папках и запуске — [здесь](docs/docker-start.md).
 
 Launcher выбирает подходящий профиль одного Compose проекта после реальной проверки адаптера. Автоматический режим допускает CPU при отсутствии аппаратного адаптера; строгий GPU-режим сообщает об ошибке. Проекты и PostGIS volumes не удаляются при переключении. Обычный `docker compose up --build` запускает базовый серверный профиль без импорта; не запускайте все GPU-профили одновременно.
 

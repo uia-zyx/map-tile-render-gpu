@@ -2,42 +2,48 @@
 # Host device exposure belongs only to its matching service. CPU remains
 # safe by default; launch a named service, never all competing profiles.
 x-renderer-common: &renderer-common
-  image: "${MAP_RENDER_IMAGE:-map-tile-render-gpu:local}"
+  image: "${MAP_WGPU_IMAGE:-${MAP_RENDER_IMAGE:-map-tile-render-gpu:wgpu-local}}"
   build: .
   ports:
     - "${MAP_HOST:-127.0.0.1}:${MAP_PORT:-8080}:8080"
   # Match the owner of the persisted host projects folder if different.
   user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
   volumes:
-    - type: bind
+    - &project-store
+      type: bind
       source: "${MAP_PROJECTS_HOST_DIR:-./store/projects}"
       target: /app/projects
       bind:
         create_host_path: false
-    - type: bind
+    - &parent-cache-store
+      type: bind
       source: "${MAP_PARENT_CACHE_HOST_DIR:-./store/cache}"
       target: /app/store/cache
       bind:
         create_host_path: false
-    - type: bind
+    - &style-store
+      type: bind
       source: ./store/style
       target: /app/store/style
       read_only: true
       bind:
         create_host_path: false
-    - type: bind
+    - &vector-store
+      type: bind
       source: ./store/vector
       target: /app/store/vector
       read_only: true
       bind:
         create_host_path: false
-    - type: bind
+    - &raster-store
+      type: bind
       source: ./store/raster
       target: /app/store/raster
       read_only: true
       bind:
         create_host_path: false
-    - type: bind
+    - &symbol-store
+      type: bind
       source: "${MAP_SYMBOLS_HOST_DIR:-./store/symbols}"
       target: /app/store/symbols
       bind:
@@ -132,9 +138,10 @@ services:
 
   # Explicit targets used by tools/start_renderer.py. The regular Compose
   # command still starts only renderer (and the required database/importer).
-  # One image tag is shared across the probes and the selected service.
+  # WGPU profiles share only their WGPU image; CPU and CUDA tags are independent.
   renderer-cpu:
     <<: *renderer-common
+    image: "${MAP_CPU_IMAGE:-map-tile-render-gpu:cpu-local}"
     profiles: [cpu]
     pull_policy: never
     environment:
@@ -171,6 +178,7 @@ services:
     build:
       context: .
       target: cuda
+    pull_policy: never
     environment:
       <<: *renderer-environment
       MAP_RENDERER: cuda
@@ -208,39 +216,12 @@ services:
     devices:
       - /dev/dxg:/dev/dxg
     volumes:
-      - type: bind
-        source: "${MAP_PROJECTS_HOST_DIR:-./store/projects}"
-        target: /app/projects
-        bind:
-          create_host_path: false
-      - type: bind
-        source: "${MAP_PARENT_CACHE_HOST_DIR:-./store/cache}"
-        target: /app/store/cache
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./store/style
-        target: /app/store/style
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./store/vector
-        target: /app/store/vector
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./store/raster
-        target: /app/store/raster
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: "${MAP_SYMBOLS_HOST_DIR:-./store/symbols}"
-        target: /app/store/symbols
-        bind:
-          create_host_path: false
+      - *project-store
+      - *parent-cache-store
+      - *style-store
+      - *vector-store
+      - *raster-store
+      - *symbol-store
       - type: bind
         source: /usr/lib/wsl
         target: /usr/lib/wsl

@@ -33,7 +33,7 @@ services:
       retries: 60
     restart: unless-stopped
   renderer: &renderer-common
-    image: "${MAP_RENDER_IMAGE:-map-tile-render-gpu:local}"
+    image: "${MAP_WGPU_IMAGE:-${MAP_RENDER_IMAGE:-map-tile-render-gpu:wgpu-local}}"
     build:
       context: ..
     user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
@@ -102,46 +102,53 @@ services:
       # Populate selectable example projects only when they are missing; explicit 0 disables it.
       MAP_EXAMPLE_SEED_PRESETS: "${MAP_EXAMPLE_SEED_PRESETS:-1}"
     volumes:
-      - type: bind
+      - &generation-store
+        type: bind
         source: "${MAP_GENERATIONS_HOST_DIR:-./store/generations}"
         target: /generations
         read_only: true
         bind:
           create_host_path: false
-      - type: bind
+      - &project-store
+        type: bind
         source: "${MAP_PROJECTS_HOST_DIR:-./store/projects}"
         target: /app/projects
         bind:
           create_host_path: false
-      - type: bind
+      - &parent-cache-store
+        type: bind
         source: "${MAP_PARENT_CACHE_HOST_DIR:-./store/cache}"
         target: /app/store/cache
         bind:
           create_host_path: false
-      - type: bind
+      - &style-store
+        type: bind
         source: ./store/style
         target: /app/store/style
         read_only: true
         bind:
           create_host_path: false
-      - type: bind
+      - &vector-store
+        type: bind
         source: ./store/vector
         target: /app/store/vector
         read_only: true
         bind:
           create_host_path: false
-      - type: bind
+      - &raster-store
+        type: bind
         source: ./store/raster
         target: /app/store/raster
         read_only: true
         bind:
           create_host_path: false
-      - type: bind
+      - &symbol-store
+        type: bind
         source: "${MAP_SYMBOLS_HOST_DIR:-./store/symbols}"
         target: /app/store/symbols
         bind:
           create_host_path: false
-      - ./renderer-entrypoint.sh:/app/example-entrypoint.sh:ro
+      - &example-entrypoint ./renderer-entrypoint.sh:/app/example-entrypoint.sh:ro
     ports:
       - "127.0.0.1:${MAP_EXAMPLE_PORT:-8082}:8080"
     restart: unless-stopped
@@ -153,6 +160,7 @@ services:
     security_opt: [no-new-privileges:true]
   renderer-cpu:
     <<: *renderer-common
+    image: "${MAP_CPU_IMAGE:-map-tile-render-gpu:cpu-local}"
     profiles: [cpu]
     pull_policy: never
     environment:
@@ -205,46 +213,14 @@ services:
     devices:
       - /dev/dxg:/dev/dxg
     volumes:
-      - type: bind
-        source: "${MAP_GENERATIONS_HOST_DIR:-./store/generations}"
-        target: /generations
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: "${MAP_PROJECTS_HOST_DIR:-./store/projects}"
-        target: /app/projects
-        bind:
-          create_host_path: false
-      - type: bind
-        source: "${MAP_PARENT_CACHE_HOST_DIR:-./store/cache}"
-        target: /app/store/cache
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./store/style
-        target: /app/store/style
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./store/vector
-        target: /app/store/vector
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./store/raster
-        target: /app/store/raster
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: "${MAP_SYMBOLS_HOST_DIR:-./store/symbols}"
-        target: /app/store/symbols
-        bind:
-          create_host_path: false
-      - ./renderer-entrypoint.sh:/app/example-entrypoint.sh:ro
+      - *generation-store
+      - *project-store
+      - *parent-cache-store
+      - *style-store
+      - *vector-store
+      - *raster-store
+      - *symbol-store
+      - *example-entrypoint
       - type: bind
         source: /usr/lib/wsl
         target: /usr/lib/wsl

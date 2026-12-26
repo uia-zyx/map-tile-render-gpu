@@ -12,11 +12,11 @@ Docker Desktop на Windows с WSL2 предоставляет NVIDIA GPU-PV п�
 доступ, не качество или скорость именно картографического рендера.
 
 Из корня репозитория (один Compose, отдельная сборка CUDA; старый CPU и WGPU
-режимы остаются доступны):
+режимы остаются доступны; отдельные локальные теги):
 
 ```powershell
 python tools/start_renderer.py --mode cuda --probe-only
-python tools/start_renderer.py --mode cuda --skip-build
+python tools/start_renderer.py --mode cuda --no-build
 ```
 
 Альтернатива без launcher для нового, ещё не запущенного Compose проекта:
@@ -24,7 +24,7 @@ python tools/start_renderer.py --mode cuda --skip-build
 ```powershell
 docker compose build renderer-cuda
 docker compose run --rm --no-deps renderer-cuda --cuda-info
-docker compose up -d renderer-cuda
+docker compose up -d --no-build renderer-cuda
 ```
 
 Не запускайте `docker compose --profile gpu-cuda up` без указания сервиса:

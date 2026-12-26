@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build once, probe actual Docker GPU exposure, and start one renderer service.
+"""Reuse or build one image, probe actual Docker GPU exposure, and start one renderer service.
 
 Compose cannot use a container-discovered device to retroactively grant
 it access. The launcher selects an explicit profile target after an actual
@@ -10,6 +10,9 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field, replace
 import json
+import http.client
+import ipaddress
+import webbrowser
 import os
 from pathlib import Path
 import platform
@@ -161,6 +164,168 @@ def compose_environment(config: dict) -> dict:
     return env
 
 
+def renderer_images(config: dict) -> dict[str, str]:
+    """Resolve effective images from all profiles; never print the full config."""
+    services = config.get("services", {})
+    try:
+        names = {family: services[service]["image"] for family, service in
+                 (("cpu", "renderer-cpu"), ("wgpu", "renderer"), ("cuda", "renderer-cuda"))}
+        if any(services[service]["image"] != names["wgpu"]
+               for service in ("renderer-nvidia", "renderer-drm", "renderer-wslg")):
+            raise LaunchError("WGPU профили должны использовать один образ MAP_WGPU_IMAGE.")
+    except (KeyError, TypeError) as e:
+        raise LaunchError("Не найдены образы CPU/WGPU/CUDA в Compose.") from e
+    if any(not isinstance(v, str) or not v or any(c.isspace() for c in v) or "@" in v for v in names.values()):
+        raise LaunchError("Для образов CPU/WGPU/CUDA нужны корректные имена с тегами.")
+    def canonical(name: str) -> str:
+        tail = name.rsplit("/", 1)[-1]
+        if ":" not in tail:
+            name += ":latest"
+        head = name.split("/", 1)[0]
+        if "/" not in name:
+            return "docker.io/library/" + name
+        if "." not in head and ":" not in head and head != "localhost":
+            return "docker.io/" + name
+        if head in ("docker.io", "index.docker.io"):
+            path = name.split("/", 1)[1]
+            return "docker.io/" + ("library/" if "/" not in path else "") + path
+        return name
+    if len({canonical(name) for name in names.values()}) != 3:
+        raise LaunchError("Задайте разные теги MAP_CPU_IMAGE, MAP_WGPU_IMAGE и MAP_CUDA_IMAGE.")
+    return names
+
+
+def image_family(service: str) -> str:
+    return "cpu" if service == "renderer-cpu" else "cuda" if service == "renderer-cuda" else "wgpu"
+
+
+def local_image_id(docker: Docker, name: str) -> str | None:
+    result = docker.cli(["image", "inspect", "--format", "{{.Id}}", name], timeout=30)
+    if not result.returncode:
+        image_id = result.stdout.strip()
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+            return image_id
+        raise LaunchError("Docker вернул некорректный ID образа.")
+    if "no such image" in (result.stderr or "").lower() or "not found" in (result.stderr or "").lower():
+        return None
+    raise LaunchError("Не удалось проверить локальный образ Docker.")
+
+
+def standard_image_id(docker: Docker, name: str) -> str | None:
+    image_id = local_image_id(docker, name)
+    if image_id is None:
+        return None
+    result = docker.cli(["image", "inspect", "--format", "{{json .Config}}", image_id], timeout=30)
+    if result.returncode:
+        raise LaunchError("Не удалось проверить совместимость локального образа.")
+    info = json.loads(result.stdout)
+    if (isinstance(info, dict) and info.get("Entrypoint") == ["/usr/local/bin/map-entrypoint"]
+            and "MAP_RENDERER=auto" in (info.get("Env") or [])):
+        return image_id
+    return None
+
+
+def ensure_image(docker: Docker, names: dict[str, str], service: str,
+                 no_build: bool = False, force_build: bool = False) -> None:
+    family = image_family(service)
+    name = names[family]
+    if not force_build and local_image_id(docker, name):
+        print("Используется готовый образ:", name, flush=True)
+        return
+    # CPU and WGPU are the same standard Docker target, with distinct tags.
+    # Retag only an absent destination; never retag CUDA or overwrite another
+    # existing family image on ordinary switches.
+    if not force_build and family != "cuda":
+        other = "wgpu" if family == "cpu" else "cpu"
+        image_id = standard_image_id(docker, names[other])
+        if image_id is None:
+            # Migration from the former default tag; only a verified standard image.
+            image_id = standard_image_id(docker, "map-tile-render-gpu:local")
+        if image_id is not None:
+            if local_image_id(docker, name) is None:
+                if docker.cli(["image", "tag", image_id, name], capture=False, timeout=30).returncode:
+                    raise LaunchError("Не удалось присвоить тег совместимому локальному образу.")
+            if local_image_id(docker, name) is None:
+                raise LaunchError("Новый тег локального образа не подтверждён.")
+            print("Локальный тег без сборки:", name, flush=True)
+            return
+    if no_build:
+        raise LaunchError("Локальный образ отсутствует: " + name + ". Запустите без --no-build либо с --build.")
+    target = {"cpu": "renderer-cpu", "wgpu": "renderer", "cuda": "renderer-cuda"}[family]
+    print("Сборка только:", target, flush=True)
+    if docker.compose(["build", target], capture=False).returncode or local_image_id(docker, name) is None:
+        raise LaunchError("Сборка Docker образа не прошла.")
+
+
+def guided_arguments() -> list[str]:
+    print("RustMap Studio · запуск")
+    print("1. Основное приложение\n2. Региональный пример (готовые данные)")
+    area = input("Выберите [1]: ").strip() or "1"
+    if area not in ("1", "2"):
+        raise LaunchError("Выберите 1 или 2.")
+    print("1. Авто\n2. CPU\n3. WGPU (строго аппаратный)\n4. CUDA (NVIDIA)")
+    mode = input("Рендер [1]: ").strip() or "1"
+    if mode not in ("1", "2", "3", "4"):
+        raise LaunchError("Выберите 1–4.")
+    return (["--example"] if area == "2" else []) + ["--mode", {"1":"auto", "2":"cpu", "3":"wgpu", "4":"cuda"}[mode], "--open"]
+
+
+def ready_ui_url(config: dict, selected: Candidate) -> str | None:
+    ports = config.get("services", {}).get(selected.service, {}).get("ports", [])
+    matching = [p for p in ports if isinstance(p, dict) and str(p.get("target")) == "8080"]
+    if len(matching) != 1:
+        return None
+    p = matching[0]
+    raw = p.get("host_ip") or "127.0.0.1"
+    try:
+        ip = ipaddress.ip_address(raw if raw != "localhost" else "127.0.0.1")
+        port = int(p.get("published"))
+    except (ValueError, TypeError):
+        return None
+    if not 1 <= port <= 65535:
+        return None
+    if ip.is_unspecified:
+        ip = ipaddress.ip_address("::1" if ip.version == 6 else "127.0.0.1")
+    host = f"[{ip}]" if ip.version == 6 else str(ip)
+    return f"http://{host}:{port}/"
+
+
+def open_ready_ui(docker: Docker, config: dict, selected: Candidate) -> None:
+    url = ready_ui_url(config, selected)
+    if not url:
+        print("Откройте адрес из docker compose ps вручную.")
+        return
+    # Never open an unrelated localhost when the selected Docker daemon is remote.
+    context = docker.cli(["context", "inspect", "--format", '{{(index .Endpoints "docker").Host}}'], timeout=20)
+    if context.returncode or not context.stdout.strip().startswith(("unix://", "npipe://")) or os.environ.get("DOCKER_HOST", "").startswith(("tcp://", "ssh://")):
+        print("Удалённый Docker: откройте опубликованный адрес вручную.")
+        return
+    from urllib.parse import urlsplit
+    uri = urlsplit(url)
+    try:
+        connection = http.client.HTTPConnection(uri.hostname, uri.port, timeout=5)
+        try:
+            connection.request("GET", "/healthz")
+            response = connection.getresponse()
+            payload = response.read(65537)
+            health = json.loads(payload) if len(payload) <= 65536 else {}
+            expected = image_family(selected.service)
+            backend = "gpu" if expected == "wgpu" else expected
+            if response.status != 200 or not isinstance(health, dict) or health.get("status") != "ok" or health.get("backend") != backend:
+                raise ValueError("health mismatch")
+        finally:
+            connection.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        print("Сервер запущен, но адрес браузера не подтверждён:", url)
+        return
+    print("Studio:", url)
+    try:
+        if not webbrowser.open(url):
+            print("Откройте Studio вручную по этому адресу.")
+    except webbrowser.Error:
+        print("Откройте Studio вручную по этому адресу.")
+
+
 def strict_from_config(config: dict, mode: str, require_gpu: bool) -> bool:
     raw = str(compose_environment(config).get("MAP_REQUIRE_HARDWARE_GPU", "0"))
     if raw not in ("0", "1"):
@@ -197,6 +362,8 @@ def selection_from_config(config: dict, mode: str, require_gpu: bool) -> tuple[s
         strict = strict or renderer == "gpu"
         if vendor != "any" and mode != "cuda":
             mode = vendor
+    if mode == "wgpu":
+        return "auto", True, backend
     # Explicit WSLg is an intentional request for GL; other explicit GPU
     # modes override vendor/renderer, not an already configured backend.
     return mode, strict, "gl" if mode == "wslg-gl" else backend
@@ -443,19 +610,32 @@ def stop_renderers(docker: Docker) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv == ["--menu"]:
+        try:
+            argv = guided_arguments()
+        except (LaunchError, EOFError, KeyboardInterrupt) as e:
+            print("Запуск отменён:", e, file=sys.stderr)
+            return 2
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--example", action="store_true", help="запуск сервера регионального примера (без импорта)")
     p.add_argument("--import-only", action="store_true", help="явный импорт региона без запуска renderer; требует --example")
-    p.add_argument("--mode", choices=["auto", "cpu", "nvidia", "amd", "intel", "wslg-gl", "cuda"], default="auto")
+    p.add_argument("--mode", choices=["auto", "cpu", "wgpu", "nvidia", "amd", "intel", "wslg-gl", "cuda"], default="auto")
     p.add_argument("--require-gpu", action="store_true", help="запрет CPU fallback в auto")
     p.add_argument("--allow-wslg", action="store_true", help="разрешить экспериментальный WSLg probe с X11 socket")
     p.add_argument("--drm-device", help="явный render node daemon (вместо локального поиска)")
     p.add_argument("--render-gid", type=int, help="явный GID устройства, в частности удалённого daemon")
     p.add_argument("--probe-only", action="store_true", help="проверить GPU без запуска/остановки renderer")
     p.add_argument("--stop", action="store_true", help="остановить только renderer этого проекта, не базу данных")
-    p.add_argument("--skip-build", action="store_true", help="использовать ранее собранный образ")
+    build = p.add_mutually_exclusive_group()
+    build.add_argument("--skip-build", "--no-build", dest="skip_build", action="store_true", help="только существующий локальный образ, без сборки")
+    build.add_argument("--build", action="store_true", help="явно обновить образ выбранного режима")
+    p.add_argument("--open", action="store_true", help="открыть Studio после проверки готовности")
+    p.add_argument("--menu", action="store_true", help="интерактивное меню (без других аргументов)")
     p.add_argument("--project-name", help="явное имя существующего Compose проекта")
     args = p.parse_args(argv)
+    if args.menu:
+        p.error("--menu используется без других аргументов")
     if args.import_only and (not args.example or args.stop or args.probe_only or args.require_gpu or args.mode != "auto" or args.drm_device or args.allow_wslg):
         p.error("--import-only требует --example и не совмещается с выбором/диагностикой renderer")
     if args.stop and (args.probe_only or args.require_gpu or args.mode != "auto" or args.drm_device or args.allow_wslg):
@@ -484,7 +664,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.stop:
             stop_renderers(docker)
             return 0
-        config = docker.compose(["config", "--format", "json"], timeout=30)
+        config = docker.compose(["--profile", "*", "config", "--format", "json"], timeout=30)
         if config.returncode:
             raise LaunchError("Compose config не прошёл проверку.")
         resolved=json.loads(config.stdout)
@@ -493,16 +673,21 @@ def main(argv: list[str] | None = None) -> int:
             raise LaunchError("Профиль CPU несовместим с --drm-device; выберите GPU явно.")
         strict = strict or bool(args.drm_device)
         choices = candidates(mode, local_paths, wsl, args.allow_wslg, args.drm_device, args.render_gid, backend=backend)
-        if not args.skip_build:
-            services = ["renderer-cuda" if mode == "cuda" else "renderer"]
-            print("Сборка образа(ов) один раз:", ", ".join(services), flush=True)
-            if docker.compose(["build", *services], capture=False).returncode:
-                raise LaunchError("Сборка Docker образа не прошла.")
+        names = renderer_images(resolved)
+        prepared = choices[0].service if choices else CPU.service
+        if choices or not strict:
+            ensure_image(docker, names, prepared, args.skip_build, args.build)
         selected = choose(docker, choices, mode, strict)
+        if image_family(selected.service) != image_family(prepared):
+            # Auto fallback may need a missing CPU tag; do not overwrite an
+            # existing CPU image or compile the same standard binary twice.
+            ensure_image(docker, names, selected.service, args.skip_build)
         if args.probe_only:
             print("Только диагностика. Сервис не запускался и не останавливался:", selected.service)
             return 0
         launch(docker, selected)
+        if args.open:
+            open_ready_ui(docker, resolved, selected)
         print("Адрес настроен в Compose (региональный пример по умолчанию :8082, основной :8080).")
         return 0
     except (LaunchError, ValueError, OSError, subprocess.TimeoutExpired) as e:

@@ -321,14 +321,36 @@ class LauncherTests(unittest.TestCase):
             self.assertTrue(created.startswith("map-gpu-probe-"))
             self.assertEqual(cleanup.call_args.args[0],["rm","-f",created])
 
+    def image_config(self):
+        services={key:{"image":"wgpu:test"} for key in start.RENDERERS}
+        services["renderer"]["environment"]={"MAP_REQUIRE_HARDWARE_GPU":"0"}
+        services["renderer-cpu"]["image"]="cpu:test"
+        services["renderer-cuda"]["image"]="cuda:test"
+        return {"services":services}
+
+    def image_docker(self, initial=None, outcomes=()):
+        config=self.image_config();names=start.renderer_images(config)
+        class Images(FakeDocker):
+            def __init__(self):
+                super().__init__(outcomes=outcomes);self.images=dict(initial or {})
+            def cli(self,args,**kw):
+                self.calls.append((tuple(args),None))
+                if args[:2]==["image","inspect"]:
+                    if args[3]=="{{json .Config}}":
+                        return result(stdout=json.dumps({"Entrypoint":["/usr/local/bin/map-entrypoint"],"Env":["MAP_RENDERER=auto"]}))
+                    name=args[-1]
+                    return result(stdout=self.images[name]) if name in self.images else result(1,stderr="No such image")
+                if args[:2]==["image","tag"]:
+                    self.images[args[-1]]=args[-2];return result()
+                return result()
+            def compose(self,args,*a,**kw):
+                if "config" in args:return result(stdout=json.dumps(config))
+                if args[0]=="build":self.images[names[start.image_family(args[-1])]]="sha256:"+"1"*64
+                return super().compose(args,*a,**kw)
+        return Images(),names
+
     def test_main_builds_once_and_probe_only_never_switches(self):
-        fake=FakeDocker(outcomes=[(True,"actual NVIDIA")])
-        config={"services":{"renderer":{"environment":{"MAP_REQUIRE_HARDWARE_GPU":"0"}}}}
-        old=fake.compose
-        def compose(args,*a,**kw):
-            if args[0]=="config": return result(stdout=json.dumps(config))
-            return old(args,*a,**kw)
-        fake.compose=compose
+        fake,_=self.image_docker(outcomes=[(True,"actual NVIDIA")])
         with (patch.object(start,"Docker",return_value=fake),
               patch.object(start,"daemon_facts",return_value=(False,True)),
               patch.object(start,"candidates",return_value=[start.Candidate("renderer-nvidia","NVIDIA","nvidia")])):
@@ -336,6 +358,66 @@ class LauncherTests(unittest.TestCase):
         builds=[c[0] for c in fake.calls if c[0]!= "probe" and "build" in c[0]]
         self.assertEqual(builds,[("build","renderer")])
         self.assertFalse(any(c[0]!="probe" and ("up" in c[0] or "stop" in c[0]) for c in fake.calls))
+
+    def test_independent_tags_reuse_and_retag_only_missing(self):
+        old="sha256:"+"2"*64;cuda="sha256:"+"3"*64
+        fake,names=self.image_docker({"wgpu:test":old,"cuda:test":cuda})
+        start.ensure_image(fake,names,"renderer-cpu",no_build=True)
+        self.assertEqual(fake.images,{"wgpu:test":old,"cpu:test":old,"cuda:test":cuda})
+        self.assertEqual(sum(c[0][:2]==("image","tag") for c in fake.calls),1)
+        fake.calls.clear();start.ensure_image(fake,names,"renderer-cpu",no_build=True)
+        self.assertFalse(any("build" in c[0] or "tag" in c[0] for c in fake.calls))
+        start.ensure_image(fake,names,"renderer-cpu",force_build=True)
+        self.assertEqual(fake.images["wgpu:test"],old)
+        self.assertEqual(fake.images["cuda:test"],cuda)
+        self.assertNotEqual(fake.images["cpu:test"],old)
+        self.assertEqual([c[0] for c in fake.calls if "build" in c[0]],[("build","renderer-cpu")])
+
+    def test_no_build_cannot_build_or_retag_cuda(self):
+        fake,names=self.image_docker({"cpu:test":"sha256:"+"2"*64})
+        with self.assertRaises(start.LaunchError):start.ensure_image(fake,names,"renderer-cuda",no_build=True)
+        self.assertFalse(any("build" in c[0] or "tag" in c[0] for c in fake.calls))
+        fake,names=self.image_docker()
+        with self.assertRaises(start.LaunchError):start.ensure_image(fake,names,"renderer-cpu",no_build=True)
+        self.assertFalse(any("build" in c[0] or "tag" in c[0] for c in fake.calls))
+
+    def test_legacy_standard_tag_migration_and_collision(self):
+        old="sha256:"+"4"*64
+        fake,names=self.image_docker({"map-tile-render-gpu:local":old})
+        start.ensure_image(fake,names,"renderer-nvidia",no_build=True)
+        self.assertEqual(fake.images["wgpu:test"],old)
+        self.assertEqual(fake.images["map-tile-render-gpu:local"],old)
+        bad=self.image_config();bad["services"]["renderer-cpu"]["image"]="wgpu:test"
+        with self.assertRaises(start.LaunchError):start.renderer_images(bad)
+
+    def test_guided_menu_and_safe_url(self):
+        with patch("builtins.input",side_effect=["2","3"]):
+            self.assertEqual(start.guided_arguments(),["--example","--mode","wgpu","--open"])
+        cfg=self.image_config();cfg["services"]["renderer-cpu"]["ports"]=[{"target":8080,"published":"8082","host_ip":"0.0.0.0"}]
+        self.assertEqual(start.ready_ui_url(cfg,start.CPU),"http://127.0.0.1:8082/")
+        cfg["services"]["renderer-cpu"]["ports"][0]["host_ip"]="http://not-a-host"
+        self.assertIsNone(start.ready_ui_url(cfg,start.CPU))
+        self.assertEqual(start.selection_from_config(cfg,"wgpu",False),("auto",True,"auto"))
+
+    def test_browser_only_after_local_ready_health(self):
+        fake,_=self.image_docker()
+        cfg=self.image_config();cfg["services"]["renderer-cpu"]["ports"]=[{"target":8080,"published":"8082","host_ip":"127.0.0.1"}]
+        response=type("Response",(),{"status":200,"read":lambda self,n:b'{"status":"ok","backend":"cpu"}'})()
+        with (patch.object(fake,"cli",return_value=result(stdout="unix:///var/run/docker.sock")),
+              patch.object(start.http.client,"HTTPConnection") as conn,
+              patch.object(start.webbrowser,"open",return_value=True) as opened,
+              patch.dict(start.os.environ,{},clear=True)):
+            conn.return_value.getresponse.return_value=response
+            start.open_ready_ui(fake,cfg,start.CPU)
+            conn.return_value.request.assert_called_once_with("GET","/healthz")
+            opened.assert_called_once_with("http://127.0.0.1:8082/")
+            opened.reset_mock();response.status=503
+            start.open_ready_ui(fake,cfg,start.CPU)
+            opened.assert_not_called()
+        with (patch.object(fake,"cli",return_value=result(stdout="ssh://remote")),
+              patch.object(start.webbrowser,"open") as opened):
+            start.open_ready_ui(fake,cfg,start.CPU)
+            opened.assert_not_called()
 
 
 if __name__=="__main__":

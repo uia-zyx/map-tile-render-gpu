@@ -175,10 +175,14 @@ jobs:
           # The renderer cannot query roads, even if it mistakenly tried.
           if docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c 'SELECT 1 FROM classic_fixture.planet_osm_roads LIMIT 1'; then exit 1; fi
           python3 ../tools/classic_osm_style.py --schema classic_fixture --output "$dir/classic.json" --view 37.62 54.19 12
-          docker run -d --name "$classic" --network "${COMPOSE_PROJECT_NAME}_default" -p 127.0.0.1:18085:8080 \
+          # Reuse the exact already-built server image, including custom WGPU/legacy tags.
+          render_image=$(docker inspect --format '{{.Config.Image}}' "$(docker compose ps -q renderer)")
+          test -n "$render_image"
+          docker image inspect "$render_image" >/dev/null
+          docker run --pull never -d --name "$classic" --network "${COMPOSE_PROJECT_NAME}_default" -p 127.0.0.1:18085:8080 \
             -v "$dir:/app/classic:ro" -e MAP_CONFIG=/app/classic/classic.json -e MAP_RENDERER=cpu \
             -e "MAP_DB_DSN=host=db port=5432 dbname=regional user=region_reader password=$MAP_READER_PASSWORD sslmode=disable" \
-            map-tile-render-gpu:local
+            "$render_image"
           for i in {1..120}; do
             curl -fsS localhost:18085/healthz >/dev/null && break
             if [[ "$(docker inspect --format '{{.State.Running}}' "$classic")" != "true" ]]; then

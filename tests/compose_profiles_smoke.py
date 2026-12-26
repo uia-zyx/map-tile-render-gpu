@@ -11,10 +11,13 @@ import sys
 
 root=Path(__file__).resolve().parents[1]
 cli=sys.argv[1:] or ["docker","compose"]
-env=dict(os.environ,MAP_RENDER_IMAGE="map-profile-smoke:test",
+env=dict(os.environ,MAP_RENDER_IMAGE="map-profile-smoke:test",MAP_CPU_IMAGE="map-cpu-smoke:test",
          MAP_RENDERER="auto",MAP_GPU_BACKEND="vulkan",MAP_GPU_VENDOR="any",
          MAP_REQUIRE_HARDWARE_GPU="0",MAP_GPU_DEVICE="/dev/null:/dev/null",
          MAP_POSTGIS_QUERY_CACHE_TTL_SECS="17", MAP_POSTGIS_POOL="0", MAP_MVT_ENABLE="1",
+         MAP_POSTGIS_PARENT_ZOOM="14", MAP_POSTGIS_PARENT_MAX_ZOOM="19",
+         MAP_POSTGIS_PARENT_TTL_SECS="90", MAP_POSTGIS_PARENT_DISK_DIR="/app/store/cache/compose-proof",
+         MAP_POSTGIS_PARENT_DISK_MAX_MIB="64", MAP_RENDER_MAX_ACTIVE="3", MAP_RENDER_MAX_QUEUED="11",
          RENDER_GROUP_ID="44",VIDEO_GROUP_ID="44",
          MAP_DRM_DEVICE="/dev/dri/renderD129",MAP_AUTO_DRM_VENDOR="intel",
          DISPLAY=":0",MAP_WSLG_GPU_NAME="NVIDIA")
@@ -22,6 +25,8 @@ env.update(REGION_PG_SHM_SIZE="192m", REGION_PG_SHARED_BUFFERS="192MB",
            REGION_PG_EFFECTIVE_CACHE_SIZE="2GB", REGION_PG_WORK_MEM="6MB",
            REGION_PG_MAINTENANCE_WORK_MEM="96MB", REGION_PG_RANDOM_PAGE_COST="2.5",
            REGION_PG_EFFECTIVE_IO_CONCURRENCY="8")
+env.pop("MAP_WGPU_IMAGE",None)
+env.pop("MAP_PARENT_CACHE_HOST_DIR",None)
 env.pop("COMPOSE_PROFILES",None)
 env.pop("COMPOSE_PROJECT_NAME",None)
 # Non-secret dummy interpolation values. Compose config does not create paths.
@@ -109,7 +114,8 @@ def validate(root_dir,example):
     for service,profile in profiles.items():
         renderer=all_services[service]
         assert renderer["profiles"]==[profile]
-        assert renderer["image"]==default["renderer"]["image"]=="map-profile-smoke:test"
+        assert default["renderer"]["image"]=="map-profile-smoke:test"
+        assert renderer["image"]==("map-cpu-smoke:test" if service=="renderer-cpu" else "map-profile-smoke:test")
         assert renderer["ports"]==default["renderer"]["ports"]
         assert renderer.get("pull_policy")=="never"
         assert environment(renderer)["MAP_POSTGIS_QUERY_CACHE_TTL_SECS"]=="17"
@@ -121,6 +127,10 @@ def validate(root_dir,example):
         assert any(v["target"]=="/app/projects" for v in renderer["volumes"])
     for service,spec in all_services.items():
         if not service.startswith("renderer"):continue
+        actual=environment(spec)
+        for key in ("MAP_POSTGIS_PARENT_ZOOM","MAP_POSTGIS_PARENT_MAX_ZOOM","MAP_POSTGIS_PARENT_TTL_SECS",
+                    "MAP_POSTGIS_PARENT_DISK_DIR","MAP_POSTGIS_PARENT_DISK_MAX_MIB","MAP_RENDER_MAX_ACTIVE","MAP_RENDER_MAX_QUEUED"):
+            assert actual[key]==env[key],(service,key,actual[key])
         mounts={v["target"]:v for v in spec["volumes"]}
         for target,folder,ro in (("/app/projects","projects",False),("/app/store/style","style",True),
                                  ("/app/store/vector","vector",True),("/app/store/raster","raster",True),
@@ -161,6 +171,38 @@ def validate(root_dir,example):
     mounts={v["target"]:v for v in wsl["volumes"]}
     for m in ("/usr/lib/wsl","/tmp/.X11-unix"):
         assert mounts[m]["read_only"] and not mounts[m]["bind"]["create_host_path"]
+    # Default tags stay independent; explicit WGPU takes precedence over legacy alias.
+    saved_images={key:env.pop(key,None) for key in ("MAP_RENDER_IMAGE","MAP_CPU_IMAGE","MAP_WGPU_IMAGE","MAP_CUDA_IMAGE")}
+    try:
+        normal=config(file,"--profile","*")["services"]
+        assert normal["renderer"]["image"]=="map-tile-render-gpu:wgpu-local"
+        assert normal["renderer-cpu"]["image"]=="map-tile-render-gpu:cpu-local"
+        assert normal["renderer-cuda"]["image"]=="map-tile-render-gpu:cuda-local"
+        assert all(normal[k]["image"]==normal["renderer"]["image"] for k in ("renderer-nvidia","renderer-drm","renderer-wslg"))
+        env.update(MAP_RENDER_IMAGE="legacy:test",MAP_WGPU_IMAGE="wgpu-explicit:test")
+        explicit=config(file,"--profile","*")["services"]
+        assert explicit["renderer"]["image"]=="wgpu-explicit:test"
+        assert explicit["renderer-cpu"]["image"]=="map-tile-render-gpu:cpu-local"
+    finally:
+        for key,value in saved_images.items():
+            env.pop(key,None)
+            if value is not None:env[key]=value
+    # Custom cache host path must apply equally to all profiles without changing
+    # its writable, non-creating mount boundary or any DB/project mount.
+    env["MAP_PARENT_CACHE_HOST_DIR"]="./store/cache-config-proof"
+    try:
+        cache_override=config(file,"--profile","*")["services"]
+        for service,spec in cache_override.items():
+            if not service.startswith("renderer"):continue
+            original={v["target"]:v for v in all_services[service]["volumes"]}
+            changed={v["target"]:v for v in spec["volumes"]}
+            assert set(original)==set(changed)
+            assert Path(changed["/app/store/cache"]["source"])==root_dir/"store/cache-config-proof"
+            assert not changed["/app/store/cache"].get("read_only",False)
+            assert not changed["/app/store/cache"]["bind"]["create_host_path"]
+            for target in original:
+                if target!="/app/store/cache":assert changed[target]==original[target]
+    finally:env.pop("MAP_PARENT_CACHE_HOST_DIR",None)
     # Daemonless profile validation: only its named alternative plus
     # the default services are enabled. The launcher integration test
     # separately verifies that up targets exactly one renderer.

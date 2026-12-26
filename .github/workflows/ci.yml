@@ -234,7 +234,7 @@ jobs:
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
           curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["backend"]=="cpu" and not x["hardware_confirmed"]'
           curl -fsS localhost:8080/ai/style/status | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["feature_compiled"] and not x["enabled"]'
-          docker compose exec -T renderer sh -c 'test -w /app/projects && test -w /app/store/symbols && command -v glxinfo'
+          docker compose exec -T renderer sh -c 'test -w /app/projects && test -w /app/store/symbols && test -w /app/store/cache && command -v glxinfo'
           # Exercise the actual final image entrypoint as the configured
           # nonroot UID, with a known software ICD rather than assuming a GPU.
           icd=$(docker compose exec -T renderer sh -c "find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit")
@@ -256,7 +256,14 @@ jobs:
           curl -f localhost:8080/docs | grep -q "Документация движка"
       - name: Actual one-file CPU launcher switch
         run: |
-          MAP_UID=$(id -u) MAP_GID=$(id -g) /usr/bin/python3 tools/start_renderer.py --mode cpu --skip-build
+          wgpu_id=$(docker image inspect --format '{{.Id}}' map-tile-render-gpu:wgpu-local)
+          MAP_UID=$(id -u) MAP_GID=$(id -g) /usr/bin/python3 tools/start_renderer.py --mode cpu --no-build
+          cpu_id=$(docker image inspect --format '{{.Id}}' map-tile-render-gpu:cpu-local)
+          test "$cpu_id" = "$wgpu_id"
+          MAP_UID=$(id -u) MAP_GID=$(id -g) /usr/bin/python3 tools/start_renderer.py --mode cpu --no-build | tee "$RUNNER_TEMP/renderer-reuse.log"
+          grep -q 'Используется готовый образ' "$RUNNER_TEMP/renderer-reuse.log"
+          test "$(docker image inspect --format '{{.Id}}' map-tile-render-gpu:wgpu-local)" = "$wgpu_id"
+          test "$(docker image inspect --format '{{.Id}}' map-tile-render-gpu:cpu-local)" = "$cpu_id"
           curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["backend"]=="cpu" and not x["hardware_confirmed"]'
           docker compose --profile '*' ps --services --status running | grep -x renderer-cpu
           /usr/bin/python3 tools/start_renderer.py --stop
