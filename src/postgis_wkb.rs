@@ -66,13 +66,40 @@ impl<'a> Decoder<'a>{
         })
     }
 }
-/// Match the established ST_AsGeoJSON(...,9) precision. Multiplication is
-/// exact enough away from decimal half-way points; use the standard decimal
-/// formatter in the narrow ambiguous interval to avoid binary double rounding.
+/// Parse the shortest round-tripping decimal representation, independently
+/// of the binary multiplication used in the ordinary fast path.
+fn shortest_parts(v:f64)->Option<(u64,i32,usize)>{
+    let text=format!("{:e}",v.abs());
+    let (mantissa,exponent)=text.split_once('e')?;
+    let digits=mantissa.replace('.',"");
+    Some((digits.parse().ok()?,exponent.parse().ok()?,digits.len()))
+}
+fn rounded_div(value:u64,divisor:u64)->u64{
+    let q=value/divisor;let r=value%divisor;
+    if r>divisor-r || (r==divisor-r&&q%2!=0){q+1}else{q}
+}
+/// Match PostGIS lwprint_double(...,9): fixed decimal precision in the
+/// ordinary range, but scientific mantissa precision for |v|<=1e-8.
+/// Resolve decimal half-way values from the shortest decimal digits rather
+/// than the binary product; both formats use nearest, ties-to-even.
 fn round_geojson(v:f64)->f64{
+    if v==0.{return 0.;}
+    if v.abs()<=1e-8{
+        if let Some((digits,exp,len))=shortest_parts(v){
+            if len<=10{return v;}
+            let n=rounded_div(digits,10u64.pow((len-10) as u32));
+            let scaled=format!("{n}e{}",exp-9).parse::<f64>().unwrap_or(v.abs());
+            return scaled.copysign(v);
+        }
+        return v;
+    }
     let scaled=v*1_000_000_000.;
     let n=if (scaled.abs().fract()-0.5).abs()<0.0001{
-        format!("{v:.9}").parse::<f64>().unwrap_or(v)
+        if let Some((digits,exp,len))=shortest_parts(v){
+            let shift=exp-len as i32+10;
+            let integer=if shift>=0{digits*10u64.pow(shift as u32)}else{rounded_div(digits,10u64.pow((-shift) as u32))};
+            (integer as f64/1_000_000_000.).copysign(v)
+        }else{scaled.round_ties_even()/1_000_000_000.}
     }else{scaled.round_ties_even()/1_000_000_000.};
     if n==0.{0.}else{n}
 }
@@ -95,6 +122,15 @@ mod tests{
             let (g,n,c)=decode(&point(37.1234567894,-55.1234567897,le)).unwrap();
             assert_eq!(g.value,Value::Point(vec![37.123456789,-55.123456790]));assert_eq!((n,c),(1,1));
         }
+    }
+    #[test]fn scientific_precision_and_decimal_ties(){
+        let (g,_,_)=decode(&point(4e-10,-6e-10,true)).unwrap();
+        assert_eq!(g.value,Value::Point(vec![4e-10,-6e-10]));
+        assert_eq!(round_geojson(1.234567890123e-9),1.234567890e-9);
+        assert_eq!(round_geojson(-9.876543210987e-9),-9.876543211e-9);
+        assert_eq!(round_geojson(37.1234567895),37.123456790);
+        assert_eq!(round_geojson(-55.1234567885),-55.123456788);
+        assert_eq!(round_geojson(-0.).to_bits(),0f64.to_bits());
     }
     #[test]fn rejects_truncation_overflow_nested_type_and_invalid_coordinate(){
         let mut bad=point(0.,0.,true);bad.pop();assert!(decode(&bad).is_err());
