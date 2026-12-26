@@ -35,7 +35,7 @@ tokio::task_local! { static REQUEST_ID: u64; static METRICS: Option<Arc<RequestT
 
 #[derive(Default)]
 struct Identity {
-    tile:Option<map_tile_render_gpu::tile::Tile>,
+    tile:Option<crate::tile::Tile>,
     multiple_tiles:bool,
     mixed_zoom:bool,
     backend:Option<&'static str>,
@@ -45,7 +45,8 @@ struct Identity {
 /// Fixed-size request totals only; no unbounded event list. Work durations
 /// may overlap across parallel layers/WMS workers and are NOT critical path.
 #[derive(Default)]
-pub(crate) struct RequestTelemetry {
+#[doc(hidden)]
+pub struct RequestTelemetry {
     operation:&'static str,
     identity:Mutex<Identity>,
     render_units:AtomicU64,layers_requested:AtomicU64,layers_eligible:AtomicU64,layers_rendered:AtomicU64,layers_omitted:AtomicU64,draft_overrides:AtomicU64,
@@ -61,7 +62,8 @@ fn add_duration(value:&AtomicU64,d:Duration){value.fetch_add(duration_us(d),Rela
 fn total_ms(value:&AtomicU64)->f64{value.load(Relaxed) as f64/1000.}
 fn counter(value:&AtomicU64)->u64{value.load(Relaxed)}
 fn metric(f:impl FnOnce(&RequestTelemetry)) {let _=METRICS.try_with(|m|{if let Some(m)=m{f(m);}});}
-pub(crate) fn context()->Option<Arc<RequestTelemetry>>{METRICS.try_with(Clone::clone).ok().flatten()}
+#[doc(hidden)]
+pub fn context()->Option<Arc<RequestTelemetry>>{METRICS.try_with(Clone::clone).ok().flatten()}
 fn backend_name(raw:&str)->&'static str{match raw{"cpu"=>"cpu","gpu"|"wgpu"=>"wgpu","cuda"=>"cuda",_=>"unknown"}}
 fn safe_error(raw:&'static str)->&'static str{
     match raw{"connection_unavailable"|"query_timeout"|"missing_relation"|"invalid_filter"|"feature_budget"|"raster_unavailable"|"raster_empty"|"raster_timeout"|"raster_bands_unavailable"|"internal_error"|"renderer_busy"|"render_timeout"|"render_queue_timeout"|"render_queue_full"=>raw,_=>"internal_error"}
@@ -87,11 +89,11 @@ impl RequestTelemetry {
 }
 /// Call only after native XYZ validation. A multi-tile WMS/export summary
 /// intentionally does not choose an arbitrary tile's x/y. DEBUG records each
-/// render unit, with no geographic bbox or URL.
-pub fn tile_context(tile:map_tile_render_gpu::tile::Tile){
+/// render unit, including its validated derived native bounds but never raw URLs.
+pub fn tile_context(tile:crate::tile::Tile){
     metric(|m|{let mut i=m.identity.lock().unwrap_or_else(|e|e.into_inner());if let Some(first)=i.tile{if (first.z,first.x,first.y)!=(tile.z,tile.x,tile.y){i.multiple_tiles=true;if first.z!=tile.z{i.mixed_zoom=true;}}else{i.tile=Some(tile);}}else{i.tile=Some(tile);}});
 }
-pub fn render_unit(tile:map_tile_render_gpu::tile::Tile,backend:&str,requested:usize,draft:usize){
+pub fn render_unit(tile:crate::tile::Tile,backend:&str,requested:usize,draft:usize){
     let backend=backend_name(backend);
     metric(|m|{
         m.render_units.fetch_add(1,Relaxed);
@@ -105,7 +107,7 @@ pub fn render_unit(tile:map_tile_render_gpu::tile::Tile,backend:&str,requested:u
     tracing::debug!(target:TARGET,request_id=request_id(),tile_z=tile.z,tile_x=tile.x,tile_y=tile.y,tile_span=tile.span(),backend,layers=requested,draft_overrides=draft,
         bbox_min_x_m=minx,bbox_min_y_m=miny,bbox_max_x_m=maxx,bbox_max_y_m=maxy,"render_unit");
 }
-pub fn source_query_bounds(layer:&str,index:usize,tile:map_tile_render_gpu::tile::Tile,bbox:[f64;4]){
+pub fn source_query_bounds(layer:&str,index:usize,tile:crate::tile::Tile,bbox:[f64;4]){
     tracing::debug!(target:TARGET,request_id=request_id(),layer=safe_id(layer),layer_index=index,
         tile_z=tile.z,tile_x=tile.x,tile_y=tile.y,requested_west=bbox[0],requested_south=bbox[1],requested_east=bbox[2],requested_north=bbox[3],"source_query_bounds");
 }
@@ -177,8 +179,8 @@ pub fn milliseconds(d: Duration) -> f64 { d.as_secs_f64() * 1000.0 }
 pub fn safe_id(s: &str) -> &str {
     if !s.is_empty() && s.len() <= 80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'_'|b'-'|b'.')) { s } else { "<redacted>" }
 }
-pub fn source_kind(kind:map_tile_render_gpu::source_failure::SourceFailureKind)->&'static str {
-    use map_tile_render_gpu::source_failure::SourceFailureKind::*;
+pub fn source_kind(kind:crate::source_failure::SourceFailureKind)->&'static str {
+    use crate::source_failure::SourceFailureKind::*;
     match kind {
         ConnectionUnavailable=>"connection_unavailable", QueryTimeout=>"query_timeout", MissingRelation=>"missing_relation",
         InvalidFilter=>"invalid_filter", FeatureBudget=>"feature_budget", RasterUnavailable=>"raster_unavailable",
@@ -186,7 +188,7 @@ pub fn source_kind(kind:map_tile_render_gpu::source_failure::SourceFailureKind)-
     }
 }
 pub fn source_error(e:&anyhow::Error)->&'static str{
-    e.downcast_ref::<map_tile_render_gpu::source_failure::SourceFailure>().map_or("internal_error",|v|source_kind(v.0))
+    e.downcast_ref::<crate::source_failure::SourceFailure>().map_or("internal_error",|v|source_kind(v.0))
 }
 /// More useful internal failures without emitting a raw driver, file, SQL
 /// or feature message. Fixed typed classes or exact owned diagnostic text.
