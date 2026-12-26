@@ -15,7 +15,9 @@ use std::{
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
-use tokio_postgres::{types::ToSql, NoTls};
+use tokio_postgres::types::ToSql;
+#[cfg(test)]
+use tokio_postgres::NoTls;
 
 const MAX_VECTOR_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILE_FEATURES: usize = 100_000;
@@ -24,11 +26,8 @@ const MAX_TILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RASTER_SIZE: u32 = 2048;
 const MAX_RASTER_TEMP_BYTES: usize = 256 * 1024 * 1024;
 const GDAL_TIMEOUT: Duration = Duration::from_secs(30);
-const PG_TIMEOUT: Duration = Duration::from_secs(15);
-const PG_RETRY_DELAY: Duration = Duration::from_millis(100);
-// Tokio JoinHandle detaches on drop; keep the driver bound to the query future.
-struct AbortConnection(tokio::task::JoinHandle<()>);
-impl Drop for AbortConnection { fn drop(&mut self){ self.0.abort(); } }
+#[cfg(test)]
+use crate::pg_pool::AbortConnection;
 
 const MAX_MERCATOR: f64 = 20_037_508.342_789_244;
 
@@ -689,28 +688,26 @@ async fn postgis_geojson_impl(
         filter.validate()?;
     }
     let (schema, table, geom) = table_parts(table, geometry_column)?;
-    let connect_stage = crate::observability::Stage::start("postgis_connect");
-    // One short reattempt only for a typed transport/database-unavailable
-    // failure, under the same 15s total connect budget. No retry for auth,
-    // permission, malformed DSN, protocol or a potentially expensive query.
-    let (mut client, connection) = timeout(PG_TIMEOUT, async {
-        let first = tokio_postgres::connect(dsn, NoTls).await;
-        if first.as_ref().err().is_some_and(|e|crate::source_failure::classify_driver(e,DriverPhase::Connect)==Some(SourceFailureKind::ConnectionUnavailable)) {
-            tokio::time::sleep(PG_RETRY_DELAY).await;
-            tokio_postgres::connect(dsn, NoTls).await
-        }else{first}
-    }).await
-        .map_err(|_| SourceFailure(SourceFailureKind::ConnectionUnavailable))?
-        .map_err(|e| driver_failure(e,DriverPhase::Connect,"PostGIS connection failed"))?;
-    connect_stage.finish("ok");
-    // Never log a driver error, because it can contain connection details.
-    let task = AbortConnection(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
-    let outcome = timeout(PG_TIMEOUT, async {
-        let metadata_stage = crate::observability::Stage::start("postgis_metadata");
-        let tx = client.build_transaction().read_only(true).start().await
-            .map_err(|e| driver_failure(e,DriverPhase::Metadata,"PostGIS read-only transaction failed"))?;
+    // Bound the entire read path to the historical connect + query budgets.
+    // Retry a stale reused socket only if BEGIN failed before any SELECT.
+    let deadline=tokio::time::Instant::now()+crate::pg_pool::QUERY_TIMEOUT*2;
+    for attempt in 0..2 {
+    let connect_stage=crate::observability::Stage::start("postgis_connect");
+    let mut lease=crate::pg_pool::acquire(dsn,deadline).await?;
+    let reused=lease.reused();
+    connect_stage.finish(if reused {"reused"} else {"ok"});
+    let mut reconnect_begin=false;
+    let query_deadline=deadline.min(tokio::time::Instant::now()+crate::pg_pool::QUERY_TIMEOUT);
+    let outcome=tokio::time::timeout_at(query_deadline,async{
+        let metadata_stage=crate::observability::Stage::start("postgis_metadata");
+        let tx=match lease.client().build_transaction().read_only(true).start().await {
+            Ok(tx)=>tx,
+            Err(e)=>{
+                reconnect_begin=reused&&crate::source_failure::classify_driver(&e,DriverPhase::Metadata)
+                    ==Some(SourceFailureKind::ConnectionUnavailable);
+                return Err(driver_failure(e,DriverPhase::Metadata,"PostGIS read-only transaction failed"));
+            }
+        };
         tx.batch_execute("SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;")
             .await.map_err(|e| driver_failure(e,DriverPhase::Metadata,"PostGIS transaction configuration failed"))?;
         let selection=zoom_selection(zoom);
@@ -783,9 +780,20 @@ async fn postgis_geojson_impl(
         tx.commit().await.map_err(|e| driver_failure(e,DriverPhase::Query,"PostGIS transaction completion failed"))?;
         Ok::<PostgisTileData, anyhow::Error>(PostgisTileData { geojson: result, bytes: collection.into_bytes() })
     }).await;
-    drop(client);
-    drop(task);
-    outcome.map_err(|_| SourceFailure(SourceFailureKind::QueryTimeout))?
+    match outcome {
+        Ok(Ok(data))=>{
+            lease.recycle(deadline).await;
+            return Ok(data);
+        },
+        Ok(Err(_)) if reconnect_begin&&attempt==0=>{
+            crate::observability::Stage::start("postgis_pool_begin_retry").finish("retry");
+            drop(lease);continue;
+        },
+        Ok(Err(error))=>return Err(error),
+        Err(_)=>return Err(SourceFailure(SourceFailureKind::QueryTimeout).into()),
+    }
+    }
+    unreachable!("bounded PostGIS attempt loop")
 }
 
 fn raster_args(

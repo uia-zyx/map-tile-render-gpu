@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as work:
     cfg=root/"cfg.json";cfg.write_text(json.dumps(config))
     def run(level,fmt,count):
         p=port();base=f"http://127.0.0.1:{p}"
-        env={**os.environ,"MAP_CONFIG":str(cfg),"MAP_RENDERER":"cpu","MAP_BIND":f"127.0.0.1:{p}","MAP_LOG_LEVEL":level,"MAP_LOG_FORMAT":fmt,"MAP_POSTGIS_QUERY_CACHE_TTL_SECS":"30"}
+        env={**os.environ,"MAP_CONFIG":str(cfg),"MAP_RENDERER":"cpu","MAP_BIND":f"127.0.0.1:{p}","MAP_LOG_LEVEL":level,"MAP_LOG_FORMAT":fmt,"MAP_POSTGIS_QUERY_CACHE_TTL_SECS":"30","MAP_POSTGIS_POOL":"1"}
         env.pop("RUST_LOG",None)
         log=root/f"{level}-{fmt}.log"
         with log.open("wb") as stream:
@@ -67,6 +67,8 @@ with tempfile.TemporaryDirectory() as work:
                 path=f"/composite/{z}/{x}/{y}.png?layers=places,dem&renderer=cpu"
                 cold=call(path);assert cold[0]==200 and cold[2].startswith(b"\x89PNG")
                 warm=call(path);assert warm[0]==200 and warm[2]==cold[2]
+                fresh=call(f"/composite/{z}/{x}/{y}.png",{"layers":[{"id":"places"}],"renderer":"cpu","recover_sources":True,"fresh":True})
+                assert fresh[0]==200 and fresh[2].startswith(b"\x89PNG")
                 # Distinct ordinary layer route exercises blocking geometry,
                 # labels/raster/PNG stages and cache hit.
                 individual=call(f"/tiles/places/{z}/{x}/{y}.png?renderer=cpu")
@@ -85,7 +87,7 @@ with tempfile.TemporaryDirectory() as work:
                 samples=[call(path)[3] for _ in range(count)]
                 health=json.loads(call("/healthz")[2])["observability"]
                 assert health["requests_completed"]>=count+6 and health["server_errors"]>=1 and health["client_errors"]>=1
-                ids={"cold":cold[1],"warm":warm[1],"individual":individual[1],"failed":failed[1],"wms":wms[1]}
+                ids={"cold":cold[1],"warm":warm[1],"fresh":fresh[1],"individual":individual[1],"failed":failed[1],"wms":wms[1]}
                 assert len(set(ids.values()))==len(ids)
             finally:proc.terminate();proc.wait(timeout=10)
         raw=log.read_text()
@@ -96,6 +98,9 @@ with tempfile.TemporaryDirectory() as work:
             def records(rid):return [r for r in fields if r.get("request_id")==rid]
             def stages(rid):return {r.get("stage") for r in records(rid)}
             assert {"postgis_connect","postgis_metadata","postgis_query","postgis_decode","postgis_source","vector_source","scene_decode","hillshade_source","composite_png","composite_queue"}<=stages(ids["cold"]),stages(ids["cold"])
+            assert {"postgis_pool_wait","postgis_pool_reset"}<=stages(ids["cold"]),stages(ids["cold"])
+            assert any(r.get("stage")=="postgis_connect" and r.get("outcome")=="reused" for r in records(ids["fresh"]))
+            assert any(r.get("stage")=="postgis_pool_reset" and r.get("outcome")=="ok" for r in records(ids["fresh"]))
             assert {"geometry","rasterize","labels_symbols","png_encode"}<=stages(ids["individual"]),stages(ids["individual"])
             assert any(r.get("cache")=="hit" and r.get("status")==200 for r in records(ids["warm"]))
             assert any(r.get("error_class")=="missing_relation" and r.get("layer")=="missing" for r in records(ids["failed"]))

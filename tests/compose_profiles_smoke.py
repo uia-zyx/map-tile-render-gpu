@@ -14,7 +14,7 @@ cli=sys.argv[1:] or ["docker","compose"]
 env=dict(os.environ,MAP_RENDER_IMAGE="map-profile-smoke:test",
          MAP_RENDERER="auto",MAP_GPU_BACKEND="vulkan",MAP_GPU_VENDOR="any",
          MAP_REQUIRE_HARDWARE_GPU="0",MAP_GPU_DEVICE="/dev/null:/dev/null",
-         MAP_POSTGIS_QUERY_CACHE_TTL_SECS="17", MAP_MVT_ENABLE="1",
+         MAP_POSTGIS_QUERY_CACHE_TTL_SECS="17", MAP_POSTGIS_POOL="0", MAP_MVT_ENABLE="1",
          RENDER_GROUP_ID="44",VIDEO_GROUP_ID="44",
          MAP_DRM_DEVICE="/dev/dri/renderD129",MAP_AUTO_DRM_VENDOR="intel",
          DISPLAY=":0",MAP_WSLG_GPU_NAME="NVIDIA")
@@ -77,6 +77,7 @@ def validate(root_dir,example):
     assert active_service_names(file)==expected
     assert environment(default["renderer"])["MAP_RENDERER"]=="auto"
     assert environment(default["renderer"])["MAP_POSTGIS_QUERY_CACHE_TTL_SECS"]=="17"
+    assert environment(default["renderer"])["MAP_POSTGIS_POOL"]=="0"
     assert environment(default["renderer"])["MAP_MVT_ENABLE"]=="1"
     # Existing base hardware mapping remains exactly as documented (root
     # only); profiled CPU/NVIDIA never inherit the host device or group.
@@ -112,6 +113,7 @@ def validate(root_dir,example):
         assert renderer["ports"]==default["renderer"]["ports"]
         assert renderer.get("pull_policy")=="never"
         assert environment(renderer)["MAP_POSTGIS_QUERY_CACHE_TTL_SECS"]=="17"
+        assert environment(renderer)["MAP_POSTGIS_POOL"]=="0"
         assert environment(renderer)["MAP_MVT_ENABLE"]=="1"
         assert not renderer.get("privileged",False)
         if example:

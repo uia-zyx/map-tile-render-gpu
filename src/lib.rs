@@ -8,6 +8,7 @@ pub mod gpu;
 pub mod hillshade;
 pub mod sources;
 pub mod source_failure;
+mod pg_pool;
 pub mod tile;
 
 pub mod catalog;

@@ -40,7 +40,7 @@ try:
   (root/'config.json').write_text(json.dumps(cfg))
   with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
   base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
-  env.update(MAP_CONFIG=str(root/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_PATTERNS_DIR=str(root/'patterns'),MAP_POSTGIS_QUERY_CACHE_TTL_SECS='0',RETRY_TEST_DSN=bad_dsn)
+  env.update(MAP_CONFIG=str(root/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_PATTERNS_DIR=str(root/'patterns'),MAP_POSTGIS_QUERY_CACHE_TTL_SECS='0',MAP_POSTGIS_POOL='0',MAP_LOG_LEVEL='debug',MAP_LOG_FORMAT='json',RETRY_TEST_DSN=bad_dsn)
   with (root/'server.log').open('wb') as log:
    proc=subprocess.Popen([str(binary)],cwd=repo,env=env,stdout=log,stderr=subprocess.STDOUT)
    try:
@@ -54,6 +54,7 @@ try:
     # No extra metadata requests occur on startup in a legacy configured source.
     code,h,b=call(base,p,'POST',body);assert code==200 and 'X-Map-Partial' not in h,'transient startup failure should recover inside same render';assert Image.open(io.BytesIO(b)).convert('RGBA').getchannel('A').getextrema()[1]>0
     assert proxy.count==2,f'one initial plus one retry expected, observed {proxy.count}'
+    first_id=int(h['X-Map-Request-Id'])
     with proxy.lock:proxy.drop=5
     code,h,b=call(base,p,'POST',body);assert code==200 and h['X-Map-Partial']=='true';assert proxy.count==4,'permanent outage must be capped at two attempts'
     code,_,data=call(base,'/diagnostics/'+h['X-Map-Diagnostic']);assert code==200 and json.loads(data)['issues'][0]['code']=='connection_unavailable'
@@ -62,4 +63,9 @@ try:
     code,h,b=call(base,p,'POST',body);assert code==200 and 'X-Map-Partial' not in h and proxy.count==7
     print('POSTGIS CONNECT RETRY PASS: one dropped startup restored, two-attempt cap during outage for partial and strict, next request healthy without restart')
    finally:proc.terminate();proc.wait(timeout=10)
+  raw=(root/'server.log').read_text()
+  assert all(s not in raw for s in ('password=','dbname=','SELECT ',bad_dsn))
+  events=[json.loads(line) for line in raw.splitlines() if line.strip()]
+  assert any(e.get('target')=='map_observability' and e['fields'].get('request_id')==first_id and e['fields'].get('stage')=='postgis_connect_retry' and e['fields'].get('outcome')=='ok' for e in events)
+  print('POSTGIS RETRY TELEMETRY PASS: fixed stage and outcome, same request ID, no DSN/SQL')
 finally:proxy.shutdown();proxy.server_close()

@@ -491,42 +491,45 @@ pub async fn inspect_table(tx: &Transaction<'_>, table: &TableRef) -> Result<Tab
     identifier(&table.table)?;
     identifier(&table.geometry_column)?;
     use crate::source_failure::{driver_failure,DriverPhase};
-    let row=match tx.query_opt("SELECT srid, type FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3", &[&table.schema,&table.table,&table.geometry_column]).await.map_err(|e|driver_failure(e,DriverPhase::Metadata,"PostGIS geometry metadata unavailable"))?{
-        Some(row)=>row,None=>return Err(unavailable_geometry(tx,&table.schema,&table.table,&table.geometry_column).await),
-    };
-    let srid: i32 = row
-        .try_get(0)
-        .map_err(|_| anyhow!("invalid configured geometry SRID"))?;
-    let geometry_type: String = row
-        .try_get(1)
-        .map_err(|_| anyhow!("invalid configured geometry type"))?;
-    ensure!(srid > 0, "configured geometry must declare positive SRID");
-    let limit = (MAX_COLUMNS + 1) as i64;
-    let rows=tx.query(r#"SELECT a.attname::text, pg_catalog.format_type(a.atttypid,a.atttypmod),ty.typname::text,ns.nspname='pg_catalog',NOT a.attnotnull
-FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace s ON s.oid=c.relnamespace
+    // One bounded catalog read on the same live read-only transaction.
+    // The geometry and permission predicates are unchanged; no metadata
+    // cache is used, so DDL, grants and source generation changes remain
+    // visible on every tile request. A missing result still uses the
+    // previous typed missing-vs-forbidden diagnostic.
+    let limit=(MAX_COLUMNS+1) as i64;
+    let rows=tx.query(r#"SELECT g.srid,g.type,a.attname::text,
+pg_catalog.format_type(a.atttypid,a.atttypmod),ty.typname::text,ns.nspname='pg_catalog',NOT a.attnotnull
+FROM public.geometry_columns g
+JOIN pg_catalog.pg_namespace s ON s.nspname=g.f_table_schema
+JOIN pg_catalog.pg_class c ON c.relnamespace=s.oid AND c.relname=g.f_table_name
 JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
 JOIN pg_catalog.pg_type ty ON ty.oid=a.atttypid JOIN pg_catalog.pg_namespace ns ON ns.oid=ty.typnamespace
-WHERE s.nspname=$1 AND c.relname=$2 AND c.relkind IN ('r','p','m')
-AND pg_catalog.has_table_privilege(c.oid,'SELECT') AND a.attnum>0 AND NOT a.attisdropped
-ORDER BY a.attnum LIMIT $3"#, &[&table.schema,&table.table,&limit]).await.map_err(|e|driver_failure(e,DriverPhase::Metadata,"configured PostGIS columns unavailable"))?;
-    ensure!(
-        !rows.is_empty() && rows.len() <= MAX_COLUMNS,
-        "configured relation is inaccessible, unsupported, or exceeds column limit"
-    );
+WHERE g.f_table_schema=$1 AND g.f_table_name=$2 AND g.f_geometry_column=$3
+AND c.relkind IN ('r','p','m') AND pg_catalog.has_table_privilege(c.oid,'SELECT')
+AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum LIMIT $4"#,
+        &[&table.schema,&table.table,&table.geometry_column,&limit]).await
+        .map_err(|e|driver_failure(e,DriverPhase::Metadata,"configured PostGIS metadata unavailable"))?;
+    let Some(first)=rows.first() else{
+        return Err(unavailable_geometry(tx,&table.schema,&table.table,&table.geometry_column).await);
+    };
+    ensure!(rows.len()<=MAX_COLUMNS,"configured relation is inaccessible, unsupported, or exceeds column limit");
+    let srid:i32=first.try_get(0).map_err(|_|anyhow!("invalid configured geometry SRID"))?;
+    let geometry_type:String=first.try_get(1).map_err(|_|anyhow!("invalid configured geometry type"))?;
+    ensure!(srid>0,"configured geometry must declare positive SRID");
     let mut columns = Vec::with_capacity(rows.len());
     for row in rows {
         let name: String = row
-            .try_get(0)
+            .try_get(2)
             .map_err(|_| anyhow!("invalid column metadata"))?;
         columns.push(ColumnMetadata::from_pg(
             name.clone(),
-            row.try_get(1)
-                .map_err(|_| anyhow!("invalid column metadata"))?,
-            row.try_get(2)
-                .map_err(|_| anyhow!("invalid column metadata"))?,
             row.try_get(3)
                 .map_err(|_| anyhow!("invalid column metadata"))?,
             row.try_get(4)
+                .map_err(|_| anyhow!("invalid column metadata"))?,
+            row.try_get(5)
+                .map_err(|_| anyhow!("invalid column metadata"))?,
+            row.try_get(6)
                 .map_err(|_| anyhow!("invalid column metadata"))?,
             name == table.geometry_column,
         ));
