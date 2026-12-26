@@ -138,7 +138,7 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
     let j = if let Some(settings)=&l.cfg.vector_mbtiles{
         let path=l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?;
         super::vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?
-    }else{source_cache::fetch_group_diagnostic_with_tile(s,idx,bbox,style.feature_zoom.as_ref().map(|r| (r, tile.z)),None,fresh,memo,Some(tile),group).await?};
+    }else{source_cache::fetch_group_diagnostic_with_tile(s,idx,bbox,style.feature_zoom.as_ref().map(|r| (r, tile.z)),None,fresh,memo,Some(tile),group,Some(style)).await?};
     observability::layer_stage("vector_source",&l.cfg.id,idx,source_started.elapsed(),"ok");
     let decode=Instant::now();
     let overlay=l.overlay.clone();
@@ -504,22 +504,31 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
     if !recovery.fresh && s.source_cache.parent.affects_render(s) {let _=tokio::time::timeout(std::time::Duration::from_secs(9),s.source_cache.parent.prefetch(s,tile,&requests)).await;}
     let requested=requests.len();let mut issues=Vec::new();
     let memo=(recovery.enabled||recovery.track_source_age).then(||Arc::new(source_cache::FailureMemo::default()));
-    // Only selected, visible-scale child layers with identical query windows.
-    // More complex style/mask geometry remains on its exact query path.
-    // At most two 6 MiB unions per composite; larger groups degrade safely.
+    // Compatible catalog-bound visible layers can share a native spatial
+    // SELECT even without an authored group. Exact bbox, effective zoom
+    // predicate, simplification and operator authority are part of the key.
+    // Prefer authored groups, then largest savings. Cap retained unions to
+    // three * 6 MiB of SQL payload; all other sources stay independent.
     let mut group_batches=HashMap::<usize,Arc<source_cache::GroupBatch>>::new();
     if !recovery.fresh{
-        let mut eligible=std::collections::BTreeMap::<(String,[u64;4]),Vec<usize>>::new();
+        let mut eligible=HashMap::<source_cache::GroupKey,Vec<usize>>::new();
         for (idx,_) in &requests{
             let l=&s.layers[*idx];
-            let Some(group)=l.query_group.as_ref() else{continue};
             let style=overrides.get(idx).and_then(|v|v.style.as_ref()).unwrap_or(&l.cfg.style);
-            if l.catalog_leaf.is_none()||l.overlay.is_some()||l.cfg.postgis_simplify_m.is_some()||style.feature_zoom.is_some()||style.spatial_mask.is_some(){continue;}
-            let bounds=tile.lonlat_bounds(style.query_padding_for_zoom(tile.z).max(SHARED_QUERY_PADDING)).map(f64::to_bits);
-            eligible.entry((group.clone(),bounds)).or_default().push(*idx);
+            if style.spatial_mask.is_some()||source_cache::overview_bbox_threshold(style,tile.z,l.cfg.postgis_simplify_m).is_some(){continue;}
+            let bounds=tile.lonlat_bounds(style.query_padding_for_zoom(tile.z).max(SHARED_QUERY_PADDING));
+            let zoom=style.feature_zoom.as_ref().map(|r|(r,tile.z));
+            if let Some(key)=source_cache::GroupKey::for_layer(l,bounds,zoom,s.source_cache.auto_batch()){
+                eligible.entry(key).or_default().push(*idx);
+            }
         }
-        for ((_,bbox),members) in eligible.into_iter().filter(|(_,v)|(2..=8).contains(&v.len())).take(2){
-            let batch=Arc::new(source_cache::GroupBatch::new(members,bbox.map(f64::from_bits)));
+        let mut groups=Vec::new();
+        for (key,members) in eligible{
+            for chunk in members.chunks(8).filter(|v|v.len()>=2){groups.push((key.clone(),chunk.to_vec()));}
+        }
+        groups.sort_by_key(|(key,members)|(!key.explicit(),std::cmp::Reverse(members.len()),members[0]));
+        for (key,members) in groups.into_iter().take(3){
+            let batch=Arc::new(source_cache::GroupBatch::new(members,key));
             for idx in &batch.members{group_batches.insert(*idx,batch.clone());}
         }
     }
@@ -673,6 +682,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
             base.label = None;
             base.point_asset = None;
             base.civil_symbols = false;
+            base.civil_symbols_historical = false;
             base.point_declutter = None;
             base.point[3] = 0.;
             base.radius = 0.;

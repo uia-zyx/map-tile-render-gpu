@@ -79,7 +79,7 @@ def run_native(binary,work):
  subprocess.run(['gdal_translate','-q','-of','GTiff','-a_srs','EPSG:3857','-a_ullr',str(a),str(d),str(c),str(b),str(work/'background.png'),str(work/'background.tif')],check=True)
  style={'fill':[0,1,0,1],'stroke':[0,0,1,1],'width':3,'point':[1,0,0,1],'radius':6,'generalize':False}
  cfg={'renderer':'cpu','layers':[{'id':'background','title':'Ground','kind':'raster','path':'background.tif'},{'id':'mvt','title':'Configured native MVT','kind':'vector','path':path.name,'vector_mbtiles':{'layer':'selected','fields':['kind','rank'],'filter':{'op':'eq','column':'kind','value':'keep'}},'style':style}]}
- (work/'config.json').write_text(json.dumps(cfg));server=Native(binary,work,work/'server.log',work/'projects',extra_env={'MAP_POSTGIS_PARENT_ZOOM':'2','MAP_POSTGIS_PARENT_TTL_SECS':'300','MAP_POSTGIS_PARENT_DISK_DIR':str(work/'parent-cache'),'MAP_POSTGIS_QUERY_CACHE_EPOCH':'native-mbt-local'})
+ (work/'config.json').write_text(json.dumps(cfg));server=Native(binary,work,work/'server.log',work/'projects',extra_env={'MAP_PROJECT_EDITABLE_SOURCE_ZOOM':'1','MAP_POSTGIS_PARENT_ZOOM':'2','MAP_POSTGIS_PARENT_TTL_SECS':'300','MAP_POSTGIS_PARENT_DISK_DIR':str(work/'parent-cache'),'MAP_POSTGIS_QUERY_CACHE_EPOCH':'native-mbt-local'})
  try:
   layers=server.json('/layers');v=next(l for l in layers if l['id']=='mvt');assert v['vector_tile_layer']=='selected' and v['vector_tile_fields']=={'kind':'String','rank':'Number'} and v['min_zoom']==2 and v['max_zoom']==2 and not v['mvt_eligible'] and not v['queryable']
   native=server.get(f'/tiles/mvt/{Z}/{X}/{Y}.png')[0];im=Image.open(io.BytesIO(native)).convert('RGBA')
@@ -103,7 +103,13 @@ def run_native(binary,work):
   assert server.call(meta(['mvt'],Z,0,0))[0]>=400
   p='/api/projects/native-mvt';server.json(p,{'title':'Vector tile project','clone_configured':False},'POST')
   draft={'title':'Vector tile project','sources':[{'kind':'configured','id':'mvt-source','layer_id':'mvt'}],'nodes':[{'kind':'layer','id':'selected','title':'Filtered points','source_id':'mvt-source','style':new,'visible':True,'opacity':1,'min_zoom':2,'max_zoom':2,'filter':{'op':'gte','column':'rank','value':2}}]}
-  server.json(p,draft,'PUT');scope=server.get(p+xyz(['selected'],Z,X,Y))[0];s=Image.open(io.BytesIO(scope)).convert('RGBA');assert s.getpixel((175,50))[:3]==(255,0,255) and s.getpixel((175,175))[3]==0
+  server.json(p,draft,'PUT')
+  available=server.json(p+'/available-sources')['configured'];fixed=next(l for l in available if l['id']=='mvt')
+  assert fixed['project_zoom_bounds']==[2,2],fixed
+  draft['nodes'][0]['min_zoom']=1
+  assert server.call(p,draft,'PUT')[0]>=400,'actual native tile zoom limit remains mandatory'
+  draft['nodes'][0]['min_zoom']=2
+  scope=server.get(p+xyz(['selected'],Z,X,Y))[0];s=Image.open(io.BytesIO(scope)).convert('RGBA');assert s.getpixel((175,50))[:3]==(255,0,255) and s.getpixel((175,175))[3]==0
   draft['nodes'][0]['filter']={'op':'eq','column':'secret','value':'never expose secret'};assert server.call(p,draft,'PUT')[0]>=400,'unselected attribute filter must fail'
   print('VECTOR MBTILES PASS: read-only indexed native gzip/raw PBF, TMS inversion, selected scalar fields/typed filter, point/line/polygon/hole, exact WMS+XYZ raster composition, live style preview, project inheritance, missing/corrupt, strict meta; parent opt-in does not mix local vector/raster with raw PostGIS or bypass their PNG cache')
  finally:server.close()

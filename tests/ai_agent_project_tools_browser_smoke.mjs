@@ -56,7 +56,9 @@ try{
  }
  const until=(expression,label)=>waitFor(()=>evaluate(expression),label);
  const click=selector=>evaluate('(()=>{const el=document.querySelector('+JSON.stringify(selector)+');if(!el)throw Error("missing "+'+JSON.stringify(selector)+');el.click();return true;})()');
- const clickText=(selector,needle)=>evaluate('(()=>{const el=Array.from(document.querySelectorAll('+JSON.stringify(selector)+')).find(node=>node.textContent.includes('+JSON.stringify(needle)+'));if(!el)throw Error("missing text "+'+JSON.stringify(needle)+');el.click();return true;})()');
+ // A status/provider refresh can replace the controls between a separate
+ // visibility poll and a CDP click; wait and click in the same page evaluation.
+ const clickText=(selector,needle)=>until('(()=>{const el=Array.from(document.querySelectorAll('+JSON.stringify(selector)+')).find(node=>!node.disabled&&node.textContent.includes('+JSON.stringify(needle)+'));if(!el)return false;el.click();return true;})()','click '+needle);
  function enter(selector,value){
   return evaluate('(()=>{const el=document.querySelector('+JSON.stringify(selector)+');if(!el)throw Error("missing search");Object.getOwnPropertyDescriptor(el instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype,"value").set.call(el,'+JSON.stringify(value)+');el.dispatchEvent(new Event("input",{bubbles:true}));return true;})()');
  }
@@ -92,6 +94,7 @@ try{
  const before=await evaluate("fetch('/api/projects/tool-browser').then(r=>r.json()).then(p=>p.active.nodes[0].children[0].style)");
  assert.deepEqual(before.point,[0,0,1,1]);
  assert.equal(before.label.field,'id');assert.equal(before.point_outline.width,1);
+ assert.ok(await evaluate('document.querySelector(".agent-proposal details summary")?.textContent.includes("Изменения стиля")'));await click('.agent-proposal details summary');
  await evaluate("document.querySelector('.agent-proposal').scrollIntoView({block:'center'});true");
  await screenshot('gis-agent-review-ru');
  await clickText('.agent-proposal button','Применить к черновику');
@@ -103,7 +106,7 @@ try{
  await click('button[aria-label="Сохранить настройки проекта"]');
  await until("fetch('/api/projects/tool-browser').then(r=>r.json()).then(p=>p.active.nodes[0].children[0].style.point[0]===1)",'user explicitly saved draft');
  const saved=await evaluate("fetch('/api/projects/tool-browser').then(r=>r.json()).then(p=>p.active.nodes[0].children[0].style)");
- assert.deepEqual(saved.point,[1,0,0,1]);assert.deepEqual(saved.label,before.label);assert.deepEqual(saved.point_outline,before.point_outline);assert.equal(before.expressions.radius.op,"rules");assert.deepEqual(saved.expressions,before.expressions);
+ assert.deepEqual(saved.point,[1,0,0,1]);assert.deepEqual(saved.label,{...before.label,size:20,extra_lines:[{field:'id',suffix:'!'}],background:{color:[1,1,1,0.5],padding:2},offset_px:[0,-24]});assert.deepEqual(saved.point_outline,{...before.point_outline,width:2});assert.equal(before.expressions.radius.op,"rules");assert.deepEqual(saved.expressions,before.expressions);
  const pixel=await evaluate("fetch('/api/projects/tool-browser/tiles/places/2/2/2.png?renderer=cpu').then(r=>r.blob()).then(async blob=>{const img=await createImageBitmap(blob),canvas=new OffscreenCanvas(256,256),ctx=canvas.getContext('2d');ctx.drawImage(img,0,0);img.close();return Array.from(ctx.getImageData(35,100,1,1).data);})");
  assert.deepEqual(pixel,[255,0,0,255]);
  await navigate('/studio?project=tool-browser&workspace=map&lang=en');
@@ -115,5 +118,5 @@ try{
  await viewport(390,844);
  assert.ok(await evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1'));
  await screenshot('gis-agent-access-en-mobile');
- assert.deepEqual(exceptions,[]);console.log('GIS AGENT BROWSER PASS: explicit scope, consent, real mock provider tool result, review-only card, manual draft, explicit save preserving advanced styles, native red marker.');
+ assert.deepEqual(exceptions,[]);console.log('GIS AGENT BROWSER PASS: explicit scope, consent, real mock provider tool result, review-only card, manual draft, explicit save of nested typed label/outline patch preserving unspecified members, native red marker.');
 }catch(e){console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await delay(200);await rm(profile,{recursive:true,force:true}).catch(()=>{});}

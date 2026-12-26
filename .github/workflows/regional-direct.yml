@@ -7,6 +7,9 @@ on:
       - ".github/workflows/regional-direct.yml"
       - "src/catalog.rs"
       - "src/sources.rs"
+      - "src/builtin.rs"
+      - "src/builtin_heritage_style.rs"
+      - "src/builtin_historical_catalog.rs"
   pull_request:
     paths:
       - "examples/**"
@@ -14,6 +17,9 @@ on:
       - ".github/workflows/regional-direct.yml"
       - "src/catalog.rs"
       - "src/sources.rs"
+      - "src/builtin.rs"
+      - "src/builtin_heritage_style.rs"
+      - "src/builtin_historical_catalog.rs"
 permissions:
   contents: read
 jobs:
@@ -93,21 +99,17 @@ jobs:
           PY
           # Real DB settings (and unchanged durability) on the same volume.
           docker compose exec -T db psql -XAt -U postgres -d regional -c "
-          SELECT current_setting('shared_buffers')='256MB'
-            AND current_setting('effective_cache_size')='1GB'
-            AND current_setting('work_mem')='4MB'
-            AND current_setting('maintenance_work_mem')='128MB'
-            AND current_setting('random_page_cost')::float8=2.0
-            AND current_setting('effective_io_concurrency')='16'
-            AND current_setting('fsync')='on'
+          SELECT current_setting('fsync')='on'
             AND current_setting('full_page_writes')='on'
             AND current_setting('synchronous_commit')='on'
             AND current_setting('autovacuum')='on'" | grep -qx t
+          docker compose exec -T db sh /app/resource-profile.sh profile | tee "$RUNNER_TEMP/direct-result/db-profile.txt"
           docker compose exec -T db psql -XAt -U postgres -d regional -c "
           SELECT name,setting,COALESCE(unit,'') FROM pg_settings WHERE name IN
             ('shared_buffers','effective_cache_size','work_mem','maintenance_work_mem',
              'random_page_cost','effective_io_concurrency','fsync','full_page_writes',
              'synchronous_commit','autovacuum') ORDER BY name" | tee "$RUNNER_TEMP/direct-result/db-settings.txt"
+          python3 verify_postgres_profile.py "$RUNNER_TEMP/direct-result/db-profile.txt" "$RUNNER_TEMP/direct-result/db-settings.txt"
           # Parameterized BBOX in the native source CRS; actual existing way
           # index, no added indexes. Full engine CTE checked by Rust CI.
           docker compose exec -T db psql -XAt -U postgres -d regional -c "
@@ -125,7 +127,8 @@ jobs:
           grep -Ei 'index scan|bitmap index scan' "$RUNNER_TEMP/direct-result/query-plan.txt"
           docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "SELECT id FROM map_region_$direct.planet_osm_point LIMIT 1"
           if docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "DELETE FROM map_region_$direct.planet_osm_point WHERE false"; then exit 1; fi
-          docker compose -f compose.import.yml run --rm -T importer
+          OSM_CACHE_MB=auto OSM_THREADS=auto docker compose -f compose.import.yml run --rm -T importer | tee "$RUNNER_TEMP/direct-result/import-auto-profile.txt"
+          grep -q 'Importer resource profile: effective_memory_mib=' "$RUNNER_TEMP/direct-result/import-auto-profile.txt"
           test "$(generation)" = "$direct"
           # No opt-in variable: a newly imported region must already offer
           # four separate ready-to-select projects in the Studio API.
@@ -147,6 +150,18 @@ jobs:
           }
           docker compose up -d --no-deps renderer
           renderer_ready
+          curl -fsS localhost:18084/api/projects/example-russian-topo/healthz > "$RUNNER_TEMP/direct-result/cache-defaults.json"
+          python3 - "$RUNNER_TEMP/direct-result/cache-defaults.json" <<'PY'
+          import json,sys
+          p=json.load(open(sys.argv[1]))
+          q=p["postgis_query_cache"]; assert q["enabled"] and q["mode"]=="read-write" and q["ttl_seconds"]==30 and q["disk_miss_reuse"]
+          assert q["parent"]["enabled"] and q["parent"]["parent_zoom"]==1 and q["parent"]["max_zoom"]==20
+          assert [(b["min_zoom"],b["max_zoom"]) for b in q["parent"]["bands"]]==[(1,3),(4,7),(8,11),(12,13),(14,20)]
+          assert q["auto_batch"]
+          assert q["parent"]["disk"]["available"]
+          assert p["disk_tile_cache"]["enabled"] and p["disk_tile_cache"]["mode"]=="read-write"
+          assert p["raster_source_cache"]["enabled"]
+          PY
           /usr/bin/python3 direct_render_smoke.py http://localhost:18084 direct "$RUNNER_TEMP/direct-result"
           /usr/bin/python3 seeded_projects_smoke.py http://localhost:18084 edit "$dir/edited-projects.json"
           docker compose restart renderer
@@ -158,8 +173,11 @@ jobs:
           # Opt-out with a separate empty project/symbol store. Recreate only
           # renderer; data generation, database container and volume stay put.
           mkdir -p "$dir/optout-projects" "$dir/optout-symbols"
-          MAP_EXAMPLE_SEED_PRESETS=0 MAP_PROJECTS_HOST_DIR="$dir/optout-projects" MAP_SYMBOLS_HOST_DIR="$dir/optout-symbols" docker compose up -d --no-deps --force-recreate renderer
+          MAP_EXAMPLE_SEED_PRESETS=0 MAP_PROJECTS_HOST_DIR="$dir/optout-projects" MAP_SYMBOLS_HOST_DIR="$dir/optout-symbols" \
+            MAP_POSTGIS_QUERY_CACHE_MODE=off MAP_POSTGIS_PARENT_ZOOM=off MAP_DISK_TILE_CACHE_MODE=off MAP_RASTER_SOURCE_CACHE_DIR= \
+            docker compose up -d --no-deps --force-recreate renderer
           renderer_ready
+          curl -fsS localhost:18084/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin); assert not p["postgis_query_cache"]["enabled"] and not p["postgis_query_cache"]["parent"]["enabled"] and not p["disk_tile_cache"]["enabled"] and not p["raster_source_cache"]["enabled"]'
           /usr/bin/python3 seeded_projects_smoke.py http://localhost:18084 empty "$dir/edited-projects.json"
           same_region
           docker compose up -d --no-deps --force-recreate renderer
@@ -174,7 +192,27 @@ jobs:
             FROM map_region_$direct.planet_osm_polygon WHERE kind='water' AND category='wetland'
             ORDER BY ST_Area(way) DESC LIMIT 1))
             FROM map_region_$direct.planet_osm_polygon WHERE kind='water' AND category='wetland'" > "$RUNNER_TEMP/direct-result/wetland-actual.json"
-          /usr/bin/python3 soviet_style_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/soviet-style" no "$RUNNER_TEMP/direct-result/wetland-actual.json"
+          docker compose exec -T db psql -XqAt -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$direct" -f - < historical_labels_probe.sql > "$RUNNER_TEMP/direct-result/historical-fields.json"
+          /usr/bin/python3 soviet_style_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/soviet-style" no "$RUNNER_TEMP/direct-result/wetland-actual.json" "$RUNNER_TEMP/direct-result/historical-fields.json"
+          docker compose exec -T db psql -XqAt -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$direct" -f - < historical_catalog_probe.sql > "$RUNNER_TEMP/direct-result/historical-catalog-fields.json"
+          /usr/bin/python3 historical_catalog_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/historical-catalog" "$RUNNER_TEMP/direct-result/historical-catalog-fields.json"
+          docker compose exec -T db psql -XAt -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$direct" < historical_symbol_evidence.sql > "$RUNNER_TEMP/direct-result/historical-point-actual.json"
+          /usr/bin/python3 soviet_point_symbols_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/historical-point-symbols" "$RUNNER_TEMP/direct-result/historical-point-actual.json"
+          /usr/bin/python3 global_topo_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/global-topo" no "$RUNNER_TEMP/direct-result/wetland-actual.json"
+          same_region
+
+          # Same actual imported data, same saved Soviet thematic layers,
+          # measured cache-disabled query path with automatic batching off/on.
+          MAP_POSTGIS_AUTO_BATCH=0 MAP_POSTGIS_QUERY_CACHE_MODE=off MAP_POSTGIS_PARENT_ZOOM=off MAP_DISK_TILE_CACHE_MODE=off MAP_RASTER_SOURCE_CACHE_DIR= docker compose up -d --no-deps --force-recreate renderer
+          renderer_ready
+          /usr/bin/python3 auto_batch_regional_smoke.py http://localhost:18084 off "$RUNNER_TEMP/direct-result/automatic-batch"
+          same_region
+          MAP_POSTGIS_AUTO_BATCH=1 MAP_POSTGIS_QUERY_CACHE_MODE=off MAP_POSTGIS_PARENT_ZOOM=off MAP_DISK_TILE_CACHE_MODE=off MAP_RASTER_SOURCE_CACHE_DIR= docker compose up -d --no-deps --force-recreate renderer
+          renderer_ready
+          /usr/bin/python3 auto_batch_regional_smoke.py http://localhost:18084 on "$RUNNER_TEMP/direct-result/automatic-batch"
+          same_region
+          docker compose up -d --no-deps --force-recreate renderer
+          renderer_ready
           same_region
 
           # Independent genuine classic default.style import (not custom Flex
@@ -190,7 +228,7 @@ jobs:
           test -n "$render_image"
           docker image inspect "$render_image" >/dev/null
           docker run --pull never -d --name "$classic" --network "${COMPOSE_PROJECT_NAME}_default" -p 127.0.0.1:18085:8080 \
-            -v "$dir:/app/classic:ro" -e MAP_CONFIG=/app/classic/classic.json -e MAP_RENDERER=cpu \
+            -v "$dir:/app/classic:ro" -e MAP_CONFIG=/app/classic/classic.json -e MAP_RENDERER=cpu -e MAP_PROJECTS_DIR=/tmp/classic-projects \
             -e "MAP_DB_DSN=host=db port=5432 dbname=regional user=region_reader password=$MAP_READER_PASSWORD sslmode=disable" \
             "$render_image"
           for i in {1..120}; do
@@ -204,6 +242,8 @@ jobs:
           done
           curl -fsS localhost:18085/healthz >/dev/null
           /usr/bin/python3 direct_render_smoke.py http://localhost:18085 classic "$RUNNER_TEMP/direct-result"
+          docker compose exec -T db psql -XAt -U postgres -d regional -v ON_ERROR_STOP=1 < historical_symbol_classic_evidence.sql > "$RUNNER_TEMP/direct-result/historical-classic-actual.json"
+          /usr/bin/python3 soviet_point_symbols_smoke.py http://localhost:18085 "$RUNNER_TEMP/direct-result/historical-classic-symbols" "$RUNNER_TEMP/direct-result/historical-classic-actual.json" osm_id
       - uses: actions/upload-artifact@v4
         if: always()
         with:

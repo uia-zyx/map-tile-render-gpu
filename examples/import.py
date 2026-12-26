@@ -188,8 +188,18 @@ def main():
         print("Import stage "+name+": "+str(timings[name])+"s",flush=True)
     password=os.environ["MAP_READER_PASSWORD"]
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,128}",password):raise ValueError("Use a random 20-128 character reader password (letters, digits, _ or -)")
-    cache=bounded_int(os.environ.get("OSM_CACHE_MB","1024"),"OSM_CACHE_MB",0,65536)
-    threads=bounded_int(os.environ.get("OSM_THREADS","4"),"OSM_THREADS",1,64)
+    cache_raw=os.environ.get("OSM_CACHE_MB","auto")
+    threads_raw=os.environ.get("OSM_THREADS","auto")
+    if "auto" in (cache_raw,threads_raw):
+        cache_auto,threads_auto,memory,cpu=subprocess.check_output(
+            ["/bin/sh",str(Path(__file__).with_name("resource-profile.sh")),"import"],
+            text=True,timeout=10).split()
+        print(f"Importer resource profile: effective_memory_mib={memory} effective_cpu_count={cpu}",flush=True)
+        if cache_raw=="auto":cache_raw=cache_auto
+        if threads_raw=="auto":threads_raw=threads_auto
+    cache=bounded_int(cache_raw,"OSM_CACHE_MB",0,65536)
+    threads=bounded_int(threads_raw,"OSM_THREADS",1,64)
+    print(f"Importer resources: OSM_CACHE_MB={cache} OSM_THREADS={threads}",flush=True)
     max_pbf=bounded_int(os.environ.get("OSM_MAX_PBF_GIB","2"),"OSM_MAX_PBF_GIB",1,MAX_PBF_GIB)*GIB
     job_seconds=bounded_int(os.environ.get("OSM_JOB_TIMEOUT_SECS",str(DEFAULT_JOB_SECS)),"OSM_JOB_TIMEOUT_SECS",60,MAX_JOB_SECS)
     inspect_seconds=bounded_int(os.environ.get("OSM_INSPECT_TIMEOUT_SECS","900"),"OSM_INSPECT_TIMEOUT_SECS",60,MAX_JOB_SECS)

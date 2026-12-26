@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {effectiveScaleRange,querySourceForParent,queryGroupTreeError,addNode,moveNodeRelative,duplicateNode,newNodeId,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,parseGeoPackageCatalog,suggestedSourceId} from './projectEditDomain';
+import {effectiveScaleRange,effectiveZoomRange,querySourceForParent,queryGroupTreeError,addNode,moveNodeRelative,duplicateNode,newNodeId,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,parseGeoPackageCatalog,suggestedSourceId} from './projectEditDomain';
 import type {ProjectDraft,ProjectNode} from './types';
 describe('project structure',()=>{
  const leaf:ProjectNode={kind:'layer',id:'road',title:'Дороги',source_id:'roads',style:defaultStyle(),visible:true,opacity:1,min_zoom:0,max_zoom:22};
@@ -101,4 +101,24 @@ describe('project file library',()=>{
   expect(assetTitle({path:'images/uploads/photo-1234567890abcdef.tif',size_bytes:100})).toContain('photo.tif · Снимок');
   expect(suggestedSourceId('data/uploads/parks-1234567890abcdef.geojson',[{kind:'asset',id:'parks',path:'data/parks.geojson'}])).toBe('parks_2');
  });
+ it('allows full dynamic source zooms only when advertised and intersects group ranges without rewriting leaves',()=>{
+  const leaf:Extract<ProjectNode,{kind:'layer'}>={kind:'layer',id:'road',title:'Дороги',source_id:'roads',style:defaultStyle(),visible:true,opacity:1,min_zoom:0,max_zoom:22};
+  const restricted={...leaf,min_zoom:15,max_zoom:22,min_scale_denominator:10000};
+  const d:ProjectDraft={title:'Карта',sources:[{id:'roads',kind:'configured',layer_id:'base'}],nodes:[{kind:'group',id:'transport',title:'Транспорт',min_zoom:15,max_zoom:17,children:[restricted]}]};
+  const fixed={configured:[{id:'base',title:'base',kind:'postgis',visible:true,opacity:1,min_zoom:15,max_zoom:22,min_scale_denominator:10000,style:defaultStyle(),override:null}],catalog:{sources:[],trees:[]}} as NonNullable<Parameters<typeof layerZoomBounds>[2]>;
+  const editable={...fixed,configured:[{...fixed.configured[0],project_zoom_bounds:[0,22] as [number,number],project_zoom_editable:true}]};
+  const widened={...d,nodes:updateNode(d.nodes,'road',n=>n.kind==='layer'?{...n,min_zoom:0,min_scale_denominator:undefined}:n)};
+  expect(layerZoomBounds(restricted,d,fixed)).toEqual([15,22]);
+  expect(layerZoomBounds(restricted,d,editable)).toEqual([0,22]);
+  expect(validateProjectTree(widened,fixed)).toContain('Масштабы слоя');
+  expect(validateProjectTree(widened,editable)).toBeNull();
+  expect(effectiveScaleRange('road',widened,editable).min_scale_denominator).toBeUndefined();
+  expect(effectiveZoomRange('road',widened)).toEqual([15,17]);
+  const disjoint={...widened,nodes:updateNode(widened.nodes,'road',n=>n.kind==='layer'?{...n,min_zoom:19}:n)};
+  expect(effectiveZoomRange('road',disjoint)).toEqual([19,17]);
+  expect(validateProjectTree(disjoint,editable)).toBeNull();
+  const invalid={...d,nodes:updateNode(d.nodes,'transport',n=>n.kind==='group'?{...n,min_zoom:18,max_zoom:17}:n)};
+  expect(validateProjectTree(invalid,editable)).toContain('Масштабы группы');
+ });
+
 });

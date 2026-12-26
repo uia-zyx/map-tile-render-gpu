@@ -49,6 +49,20 @@ class DirectStyleTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(),original)
             self.assertTrue(asset.exists())
 
+    def test_classic_point_query_keeps_actual_tags(self):
+        config=classic_styles(self.base)
+        points=next(t for t in config["catalog"]["trees"] if t["table_id"]=="points")
+        symbols=next(n for n in points["nodes"] if n["layer_id"]=="poi")
+        pairs=set()
+        def walk(v):
+            if isinstance(v,dict):
+                if v.get("op")=="eq":pairs.add((v["column"],v["value"]))
+                for x in v.values():walk(x)
+            elif isinstance(v,list):
+                for x in v:walk(x)
+        walk(symbols)
+        self.assertTrue({("man_made","water_well"),("historic","monument"),("highway","bus_stop"),("building","church"),("amenity","bench"),("landuse","cemetery")}<=pairs)
+        self.assertFalse(any("military" in p for p in pairs))
     def test_classic_schema_only_safe_identifiers(self):
         for value in ("x;DROP TABLE a","pg_catalog","pg_test","information_schema","a.b"):
             with self.assertRaises(ValueError):classic_styles(self.base,value)
@@ -63,7 +77,7 @@ class DirectStyleTest(unittest.TestCase):
             elif isinstance(v,list):
                 for x in v:walk(x)
         walk(config["catalog"]["trees"])
-        self.assertLessEqual(set(filters),{"way_area","natural","landuse","leisure","waterway","building","highway","railway","boundary","admin_level","place","amenity","tourism","man_made"})
+        self.assertLessEqual(set(filters),{"way_area","natural","landuse","leisure","waterway","building","highway","railway","boundary","admin_level","place","amenity","tourism","man_made","historic"})
         self.assertNotIn("kind",filters)
         self.assertNotIn("category",filters)
 

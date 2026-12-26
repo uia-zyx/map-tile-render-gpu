@@ -14,6 +14,12 @@ jobs:
       - run: npm ci --prefix web && npm test --prefix web && npm run build --prefix web
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 poppler-utils python3-pil
       - run: cargo test --locked
+      - name: Optional local historical font native slot oracle (open-source fixture, not original font)
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/historical-font-fixture"
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf "$RUNNER_TEMP/historical-font-fixture/Ch122.ttf"
+          MAP_TEST_HISTORICAL_FONT_FIXTURE=1 MAP_HISTORICAL_FONT_DIR="$RUNNER_TEMP/historical-font-fixture" cargo test --locked --test historical_fonts -- --nocapture
       - name: Optimized CPU raster byte-oracle and work benchmark
         run: |
           rustc --edition=2021 -O --test tools/bench_cpu_raster.rs -o "$RUNNER_TEMP/cpu-raster-bench"
@@ -48,6 +54,9 @@ jobs:
           INSERT INTO map_tile_test.overview_polygons VALUES
             ('P',ST_Transform(ST_GeomFromText('POLYGON((37.60 55.70,37.603 55.70001,37.606 55.70001,37.61 55.70,37.61 55.71,37.60 55.71,37.60 55.70))',4326),3857)),
             ('Q',ST_Transform(ST_GeomFromText('POLYGON((12.40 41.90,12.41 41.90,12.41 41.91,12.40 41.91,12.40 41.90))',4326),3857));
+          INSERT INTO map_tile_test.overview_polygons VALUES
+            ('S', ST_Transform(ST_MakeEnvelope(37.62,55.70,37.6201,55.7001,4326),3857));
+          ALTER TABLE map_tile_test.overview_polygons ADD COLUMN props text DEFAULT 'attribute';
           CREATE INDEX overview_polygons_geom_idx ON map_tile_test.overview_polygons USING gist (geom);
           CREATE TABLE map_tile_test.overview_wgs84 AS SELECT id,ST_Transform(geom,4326)::geometry(Polygon,4326) AS geom FROM map_tile_test.overview_polygons;
           CREATE TABLE map_tile_test.zoom_features (id text PRIMARY KEY, tags jsonb, category text, geom geometry(Point,3857) NOT NULL);
@@ -137,6 +146,7 @@ jobs:
           /usr/bin/python3 tests/query_group_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser" "$container"
           /usr/bin/python3 tests/postgis_zoom_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_parent_cache_http_smoke.py target/debug/map-tile-render-gpu "$container"
+          /usr/bin/python3 tests/postgis_parent_multiband_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/observability_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/wmts_http_smoke.py target/debug/map-tile-render-gpu --postgis
           /usr/bin/python3 tests/project_ai_http_smoke.py target/debug/map-tile-render-gpu

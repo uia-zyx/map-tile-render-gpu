@@ -127,6 +127,7 @@ try{
  await screenshot('workspace-data-desktop');
  await clickText('.data-advanced summary','Настройки проекта');
  assert.ok(await evaluate('document.querySelector(".renderer-active")?.textContent.includes("Активный: CPU") && document.querySelector(\'select[aria-label="Рендерер"] option[value="gpu"]\')?.disabled'),'actual CPU status, unavailable GPU not selectable');
+ await evaluate('document.querySelector(".data-project-settings").scrollIntoView({block:"start"});true');
  await screenshot('workspace-renderer-cpu-desktop');
  await clickText('.data-advanced summary','Настройки проекта');
 
@@ -146,6 +147,53 @@ try{
  let saved=await readProject(),groupA=projectNode(saved.nodes,'Группа A'),groupB=projectNode(saved.nodes,'Группа B'),leaf=projectNode(saved.nodes,'Точки проверка');
  assert.ok(groupA.children.some(n=>n.id===leaf.id)&&leaf.source_id===source.id);
  await until('document.querySelector(".selected-title h2")?.textContent==="Точки проверка" && Array.from(document.querySelectorAll(".style-editor .block-heading")).some(e=>e.textContent.includes("Точки")) && !Array.from(document.querySelectorAll(".style-editor .block-heading")).some(e=>/Полигоны|Линии и границы/.test(e.textContent))','authoritative POINT metadata scopes styling');
+ // Actual configured source starts at z15, but authorized dynamic
+ // PostGIS source editing permits z0–22 without dropping source predicates.
+ assert.equal(leaf.min_zoom,15);
+ const tileZ=14,tileN=2**tileZ,tileX=Math.floor((37.6+180)/360*tileN),tileY=Math.floor((1-Math.asinh(Math.tan(55.7*Math.PI/180))/Math.PI)/2*tileN);
+ const visibilityTile=()=>evaluate(`fetch(${JSON.stringify(projectPath+'/tiles/'+leaf.id+'/'+tileZ+'/'+tileX+'/'+tileY+'.png?renderer=cpu')},{cache:'no-store'}).then(r=>r.blob()).then(async blob=>{const img=await createImageBitmap(blob),canvas=new OffscreenCanvas(256,256),ctx=canvas.getContext('2d');ctx.drawImage(img,0,0);img.close();return ctx.getImageData(0,0,256,256).data.some((v,i)=>i%4===3&&v>0);})`);
+ assert.equal(await visibilityTile(),false,'original z15 default hides z14');
+ await clickText('.selected-layer-actions button','Свойства');
+ await until('!!document.querySelector('+JSON.stringify(modal+' select[aria-label="Единица видимости"]')+')','single visibility editor');
+ assert.equal(leaf.max_scale_denominator,1000000000,'legacy constraints both stored before editing');
+ assert.equal(await evaluate('document.querySelector('+JSON.stringify(modal+' select[aria-label="Единица видимости"]')+')?.value'),'legacy');
+ assert.ok(await evaluate('!document.querySelector('+JSON.stringify(modal+' .node-zoom-controls')+') && !!document.querySelector('+JSON.stringify(modal+' .visibility-legacy')+')'),'legacy intersection only, no duplicate controls');
+ await screenshot('workspace-visibility-legacy-ru');
+ await clickText(modal+' .structure-footer button','Отмена');
+ await until('!document.querySelector('+JSON.stringify(modal)+')','legacy inspect closed without change');
+ let legacy=projectNode((await readProject()).nodes,'Точки проверка');assert.equal(legacy.min_zoom,15);assert.equal(legacy.max_scale_denominator,1000000000);
+ await clickText('.selected-layer-actions button','Свойства');
+ await until('!!document.querySelector('+JSON.stringify(modal+' select[aria-label="Единица видимости"]')+')','legacy mode reopened');
+ await choose('Единица видимости','zoom');
+ await until('document.querySelectorAll('+JSON.stringify(modal+' .node-zoom-controls select')+').length===2','single zoom range pair');
+ assert.ok(dialogMessages.some(m=>m.includes("Сохранённое ограничение 1:N будет снято")),'explicit legacy conversion confirmation');
+ assert.ok(await evaluate('Array.from(document.querySelectorAll('+JSON.stringify(modal+' select[aria-label="Минимальное приближение"] option')+')).some(o=>o.value==="0")'));
+ assert.ok(await evaluate('!document.querySelector('+JSON.stringify(modal+' .scale-pair')+') && !document.querySelector('+JSON.stringify(modal+' .node-visibility')+')?.textContent.includes("Ограничение источника")'));
+ await choose('Минимальное приближение','0');
+ await screenshot('workspace-visibility-compact-ru');
+ await viewport(390,844);assert.ok(await evaluate(noOverflow));await screenshot('workspace-visibility-compact-mobile');
+ await viewport(1440,900);
+ await readyCreate();await clickText(modal+' .structure-footer button','Сохранить изменения');
+ await until('!document.querySelector('+JSON.stringify(modal)+')','editable zoom saved');
+ legacy=projectNode((await readProject()).nodes,'Точки проверка');assert.equal(legacy.min_zoom,0);assert.equal(legacy.max_scale_denominator,undefined);
+ assert.equal(await visibilityTile(),true,'real PostGIS z14 pixel after widening');
+ await rightClick('[data-node-id="'+groupA.id+'"]');await until('!!document.querySelector(".tree-context-menu")','group context');
+ await clickText('.tree-context-menu button','Переименовать / свойства');
+ await until('!!document.querySelector('+JSON.stringify(modal+' .node-zoom-controls')+')','group visibility controls');
+ await choose('Минимальное приближение','15');
+ await readyCreate();await clickText(modal+' .structure-footer button','Сохранить изменения');
+ await until('!document.querySelector('+JSON.stringify(modal)+')','group visibility saved');
+ assert.equal(projectNode((await readProject()).nodes,'Группа A').min_zoom,15);
+ assert.equal(await visibilityTile(),false,'inherited group z15 still hides child at z14');
+ await rightClick('[data-node-id="'+groupA.id+'"]');await until('!!document.querySelector(".tree-context-menu")','group context reset');
+ await clickText('.tree-context-menu button','Переименовать / свойства');
+ await until('!!document.querySelector('+JSON.stringify(modal+' .node-zoom-controls')+')','group visibility reset');
+ await choose('Минимальное приближение','0');
+ await readyCreate();await clickText(modal+' .structure-footer button','Сохранить изменения');
+ await until('!document.querySelector('+JSON.stringify(modal)+')','group restored');
+ assert.equal(await visibilityTile(),true,'group cleared, actual PostGIS visible');
+ await click('[data-node-id="'+leaf.id+'"] .layer-name');
+ console.log('VISIBILITY PASS: legacy intersection preserved until explicit confirmation; real source widened z15–22 to z0–22, native z14 pixel, group zoom gate and one control on mobile.');
  await until(mapRendered,'native map fully rendered before context screenshot');
  await until('Array.from(document.querySelectorAll(".style-editor label")).some(e=>e.textContent.includes("Автоматический символ по классу"))','neutral automatic symbol label in native point editor');
  assert.ok(await evaluate('!Array.from(document.querySelectorAll(".style-editor label")).some(e=>/гражданск|топографическ/i.test(e.textContent))'));
@@ -176,6 +224,26 @@ try{
  await screenshot('workspace-map-english-unsaved');
  await click('button[aria-label="Save project settings"]');
  await until('document.querySelector(".studio-project-title .pending")===null','English project save completed');
+ await clickText('.selected-layer-actions button','Properties');
+ await until('!!document.querySelector('+JSON.stringify(modal+' select[aria-label="Minimum zoom"]')+')','English zoom controls');
+ assert.ok(await evaluate('document.querySelector('+JSON.stringify(modal+' .node-visibility')+')?.textContent.includes("Visibility") && !document.querySelector('+JSON.stringify(modal+' .scale-pair')+')'));
+ await choose('Visibility unit','scale');
+ await until('!!document.querySelector('+JSON.stringify(modal+' .scale-pair')+') && !document.querySelector('+JSON.stringify(modal+' select[aria-label="Minimum zoom"]')+')','one exact 1:N pair replaces zoom controls');
+ await enter('input[aria-label="Boundary zooming in"]','25000');
+ await enter('input[aria-label="Boundary zooming out"]','100000');
+ await screenshot('workspace-visibility-scale-en');
+ await readyCreate();await clickText(modal+' .structure-footer button','Save changes');
+ await until('!document.querySelector('+JSON.stringify(modal)+')','exact scale mode saved');
+ let scaleNode=projectNode((await readProject()).nodes,'Точки региона');
+ assert.equal(scaleNode.min_scale_denominator,25000);assert.equal(scaleNode.max_scale_denominator,100000);assert.equal(scaleNode.min_zoom,0);assert.equal(scaleNode.max_zoom,22);
+ await clickText('.selected-layer-actions button','Properties');
+ await until('document.querySelector('+JSON.stringify(modal+' select[aria-label="Visibility unit"]')+')?.value==="scale"','exact scale persisted after reopen');
+ await choose('Visibility unit','zoom');
+ await until('!!document.querySelector('+JSON.stringify(modal+' select[aria-label="Minimum zoom"]')+')','explicit switch back to zoom');
+ assert.ok(dialogMessages.some(m=>m.includes("saved 1:N limit will be removed")));
+ await readyCreate();await clickText(modal+' .structure-footer button','Save changes');
+ await until('!document.querySelector('+JSON.stringify(modal)+')','single zoom mode saved');
+ scaleNode=projectNode((await readProject()).nodes,'Точки региона');assert.equal(scaleNode.min_scale_denominator,undefined);assert.equal(scaleNode.max_scale_denominator,undefined);
  await choose('Interface language','ru');
  await until('document.documentElement.lang==="ru"','Russian restored without reloading');
  saved=await readProject();assert.ok(projectNode(saved.nodes,'Группа B').children.some(n=>n.id===leaf.id));
@@ -442,7 +510,11 @@ try{
  // save both real PostGIS layers and ensure two actual native tiles change.
  const rootLayer=projectNode((await readProject()).nodes,'Места · тест');
  assert.ok(rootLayer?.id&&rootLayer.id!==leaf.id);
- const rootTile=projectPath+'/tiles/'+rootLayer.id+'/'+z+'/'+x+'/'+y+'.png?renderer=cpu';
+ // The original configured root retains its deliberate z15–22 default.
+ // Compare linked-style paint at an actual visible z15 pixel, not a hidden
+ // z14 tile of that untouched root source.
+ const rootZ=15,rootN=2**rootZ,rootX=Math.floor((lon+180)/360*rootN),rootY=Math.floor((1-Math.asinh(Math.tan(lat*Math.PI/180))/Math.PI)/2*rootN);
+ const rootTile=projectPath+'/tiles/'+rootLayer.id+'/'+rootZ+'/'+rootX+'/'+rootY+'.png?renderer=cpu';
  await click('[data-node-id="'+rootLayer.id+'"] .layer-name');
  await until('!!document.querySelector(".linked-style-control")','project style library capability');
  if(!await evaluate('document.querySelector(".linked-style-control")?.open'))await click('.linked-style-control>summary');
@@ -601,7 +673,7 @@ try{
   assert.equal(projectNode((await readProject()).nodes,'Цветной рельеф').raster_display.gamma,1.8);
   await click('[data-node-id="'+shadow.id+'"] .layer-name');await clickText('.selected-layer-actions button','Свойства');
   await until('!!document.querySelector('+JSON.stringify(modal)+')','hillshade layer properties');
-  await clickText(modal+' summary','Видимость по масштабу и композиция');
+  await clickText(modal+' summary','Рельеф');
   await until(`!!document.querySelector('input[aria-label="Азимут света, °"]')`,'editable native DEM hillshade settings');
   await enter('input[aria-label="Азимут света, °"]','45');
   await screenshot('workspace-terrain-hillshade-settings');

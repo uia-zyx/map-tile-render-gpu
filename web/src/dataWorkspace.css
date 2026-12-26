@@ -1,0 +1,106 @@
+/* One page scroll, independent of the map docks and node dialogs. */
+.data-workspace-linear{padding:14px clamp(12px,2.1vw,36px) 28px}
+.data-workspace-linear .workspace-heading,.data-workspace-linear .data-workspace-grid{max-width:none;width:100%}
+.data-workspace-linear .workspace-heading{margin-bottom:10px}
+.data-workspace-linear .data-workspace-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.data-workspace-linear .data-card{min-width:0;overflow:visible;padding:14px 16px;box-shadow:none;border-radius:12px}
+.data-workspace-linear .data-project-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.data-project-top .project-picker{max-height:none;overflow:visible;flex:1 1 270px;max-width:540px}
+.data-project-top .project-select-row{min-width:0}
+.data-project-top .project-form{max-height:none;overflow:visible}
+.data-project-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:7px;min-width:0;padding-top:20px}
+.data-workspace-linear .data-structure{overflow:visible;background:none;border:0;border-radius:0;box-shadow:none}
+.data-workspace-linear .data-structure .structure-content{display:grid;gap:12px;overflow:visible;padding:0}
+.data-draft-toolbar{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;min-width:0;padding:0 2px}
+.data-draft-toolbar .data-project-name{flex:1;max-width:540px}
+.data-draft-actions{display:flex;gap:7px;align-items:center;flex-wrap:wrap}
+.data-workflow{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0}
+.data-section-heading{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.data-section-heading h2,.data-terrain-section h2{display:flex;align-items:center;gap:8px;font-size:17px;min-width:0;overflow-wrap:anywhere;letter-spacing:-.25px}
+.data-section-heading h2 .tag{font-variant-numeric:tabular-nums}
+.data-source-search{max-width:440px}
+.data-source-list,.data-file-list,.data-connection-tables{display:grid;gap:3px;min-width:0;max-height:none;overflow:visible}
+.data-source-entry{min-width:0}
+.data-workspace-linear .data-source-row,.data-workspace-linear .data-file-row,.data-workspace-linear .data-table-row{padding:4px 8px;min-height:44px;gap:12px;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent}
+.data-workspace-linear .data-source-row.selected{background:var(--accent-soft);border-radius:8px}
+.data-source-row .structure-node{display:flex;gap:9px;min-height:38px;flex:1 1 auto!important;min-width:0}
+.data-source-row .structure-node:hover{background:var(--surface)}
+.data-source-row .data-source-icon{flex:0 0 34px;width:34px;height:34px;border-radius:8px;display:grid;place-items:center;background:var(--surface);color:var(--muted)}
+.data-source-row .data-source-name{flex:1 1 auto;min-width:0}
+.data-source-row .data-source-name strong{font-size:13px;font-weight:650}
+.data-source-row .data-source-name small{font-size:11px;color:var(--muted)}
+.data-source-row .structure-node>svg:last-child{transform:rotate(-90deg);color:var(--muted)}
+.data-source-row .structure-node>svg.expanded{transform:none}
+.data-source-row .data-source-kind{flex:0 0 auto;min-width:80px;text-align:center;justify-content:center}
+.data-source-row .data-source-usage{flex:0 1 160px;min-width:92px;color:var(--muted);font-size:11px;text-align:right}
+.data-source-row .icon-btn{flex:0 0 36px}
+.data-source-entry .data-source-info{margin:4px 0 8px 42px;padding:12px 14px;overflow:visible}
+.data-source-entry .metadata-grid{grid-template-columns:max-content minmax(0,1fr) max-content minmax(0,1fr);gap:6px 12px}
+.data-workspace-linear .source-attributes{max-height:none;overflow:visible;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 20px}
+.data-pagination{display:flex;align-items:center;justify-content:flex-end;gap:8px;color:var(--muted);font-size:12px}
+.data-pagination button{width:34px;height:34px;min-height:34px}
+.data-empty{padding:13px 10px;text-align:center;font-size:12px}
+.data-disclosure>summary{list-style:none;display:flex;align-items:center;gap:8px;min-width:0;cursor:pointer;font-size:13px;font-weight:600;min-height:32px}
+.data-disclosure>summary::-webkit-details-marker{display:none}
+.data-disclosure>summary::after{content:'›';font-size:20px;line-height:1;margin-left:auto;transform:rotate(0);color:var(--muted);flex:none}
+.data-disclosure[open]>summary::after{transform:rotate(90deg)}
+.data-workspace-linear .data-disclosure[open]>summary{margin-bottom:10px}
+.data-workspace-linear .connection-card{border:1px solid var(--line);border-radius:9px;padding:8px 10px;min-width:0}
+.connection-card>summary .connection-name{flex:1;display:grid;gap:2px;min-width:0;overflow-wrap:anywhere}
+.connection-card>summary .connection-name strong{font-size:13px}
+.connection-card>summary .connection-name small{font-weight:500;font-size:11px;color:var(--muted)}
+.connection-card>summary .connection-state{flex:none}
+.connection-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:4px 0 8px}
+.connection-toolbar button{margin-left:auto}
+.data-table-row .data-table-name,.data-file-row>div{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+.data-table-row>span{flex:0 1 auto;text-align:right;min-width:0}
+.data-table-row button,.data-file-row button{min-height:36px}
+.data-file-row>svg{color:var(--muted)}
+.data-upload-form{border-top:1px solid var(--line);display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:9px;padding-top:12px;min-width:0}
+.data-upload-form h3{display:flex;align-items:center;gap:7px;font-size:13px;grid-column:1/-1}
+.data-upload-form>.compact-upload-help{grid-column:1/-1}
+.data-upload-form>p{grid-column:1/-1}
+.data-upload-form>button{width:auto;min-height:36px}
+.data-upload-form .field{min-width:0}
+.data-upload-form input[type=file]{padding:6px;min-width:0}
+.data-add-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));align-items:end;gap:10px;min-width:0}
+.data-add-form button{min-height:36px}
+.data-workspace-linear .data-terrain-section{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.data-workspace-linear .data-layer-diagnostics{margin:0}
+.data-workspace-linear details.data-card:not([open]){display:block}
+.data-workspace-linear .data-project-settings{gap:4px}
+.data-workspace-linear .data-project-settings .data-advanced:first-child{border-top:0;padding-top:0}
+.data-workspace-linear .data-project-settings .data-advanced summary{min-height:40px}
+@media(max-width:850px){
+ .data-workspace-linear .data-card{padding:12px}
+ .data-project-actions{padding-top:0;justify-content:flex-start}
+ .data-project-top .project-picker{max-width:none}
+ .data-draft-toolbar{align-items:stretch;flex-direction:column;gap:8px}
+ .data-draft-toolbar .data-project-name{max-width:none}
+ .data-draft-actions>button{flex:1}
+ .data-source-row .data-source-usage{display:none}
+ .data-source-entry .data-source-info{margin-left:0}
+ .data-source-entry .metadata-grid{grid-template-columns:max-content minmax(0,1fr)}
+ .data-workspace-linear .source-attributes{grid-template-columns:minmax(0,1fr)}
+ .connection-card>summary .connection-state{max-width:110px;text-align:right;flex:0 1 auto;overflow-wrap:anywhere}
+ .data-upload-form{grid-template-columns:minmax(0,1fr)}
+ .data-upload-form>button{width:100%}
+}
+@media(max-width:480px){
+ .data-workspace-linear{padding:9px 8px 18px}
+ .data-workspace-linear .data-card{padding:10px;gap:9px}
+ .data-section-heading h2,.data-terrain-section h2{font-size:15px}
+ .data-section-heading button{font-size:11px;padding:6px 8px}
+ .data-workspace-linear .data-source-row,.data-workspace-linear .data-table-row,.data-workspace-linear .data-file-row{gap:6px;padding:3px 4px;min-height:44px}
+ .data-source-row .data-source-icon{width:25px;height:30px;flex-basis:25px}
+ .data-source-row .data-source-kind{min-width:0;max-width:74px;font-size:10px}
+ .data-source-row .data-source-name strong{font-size:12px}
+ .data-source-row .structure-node{gap:5px}
+ .data-table-row{flex-wrap:wrap}
+ .data-table-row>span{order:3;flex:1 1 100%;text-align:left}
+ .data-table-row>button,.data-file-row>button{font-size:11px;padding:6px}
+ .data-draft-actions button{font-size:12px}
+ .data-add-form{grid-template-columns:minmax(0,1fr)}
+}
+
+.data-workspace-linear .data-structure .data-draft-actions.structure-footer{padding:0;border:0;justify-content:flex-end}

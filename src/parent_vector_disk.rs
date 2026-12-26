@@ -22,6 +22,13 @@ pub(super) fn source_prefix(project:Option<&str>,source:&[u8;32])->String{hash(&
 pub(super) fn block_name(prefix:&str,filter:&[u8;32],epoch:&[u8;32],revision:u64,tile:map_tile_render_gpu::tile::Tile)->String{
     format!("{}.{}.bin",prefix,hash(&[b"raw-native-ewkb-1200-v2",filter,epoch,&revision.to_le_bytes(),&[tile.z],&tile.x.to_le_bytes(),&tile.y.to_le_bytes()]))
 }
+/// Distinct exact region and renderer-geometry contracts. Preserve legacy raw
+/// 1200px block names; variants never alias a full-detail native block.
+pub(super) fn block_name_variant(prefix:&str,filter:&[u8;32],epoch:&[u8;32],revision:u64,tile:map_tile_render_gpu::tile::Tile,padding:u16,simplification:Option<u64>)->String{
+    if padding==1200&&simplification.is_none(){return block_name(prefix,filter,epoch,revision,tile);}
+    let mode:&[u8]=if simplification.is_some(){b"simplified-renderer-v1"}else{b"raw-renderer-v1"};
+    format!("{}.{}.bin",prefix,hash(&[b"native-ewkb-multiband-v1",filter,epoch,&revision.to_le_bytes(),&[tile.z],&tile.x.to_le_bytes(),&tile.y.to_le_bytes(),&padding.to_le_bytes(),mode,&simplification.unwrap_or(0).to_le_bytes()]))
+}
 pub(super) fn now_ms()->Option<u64>{SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis().try_into().ok()}
 pub(super) fn source_timestamp(bytes:&[u8])->Option<u64>{Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?))}
 fn timestamp_age(ms:u64,ttl:Duration)->Option<Instant>{let age=Duration::from_millis(now_ms()?.checked_sub(ms)?);if age>=ttl{return None;}Instant::now().checked_sub(age)}
@@ -31,6 +38,10 @@ impl BlockState{pub(super) fn reason(self)->Option<&'static str>{match self{Self
 #[derive(Clone)]struct Entry{size:u64,access:Instant,modified:SystemTime,source_ms:Option<u64>}
 #[derive(Default)]struct Index{files:HashMap<String,Entry>,revisions:HashMap<String,u64>,bytes:u64}
 pub(super) struct ParentDisk{root:PathBuf,_lock:File,quota:u64,ttl:Duration,index:Mutex<Index>,io:Arc<tokio::sync::Semaphore>,failed:AtomicBool,hits:AtomicU64,writes:AtomicU64,errors:AtomicU64}
+// Explicitly unlock at final owner drop. A concurrently forked subprocess may
+// briefly inherit the file description until exec; close alone can then leave
+// flock held even though all ParentDisk owners have finished.
+impl Drop for ParentDisk { fn drop(&mut self) { let _ = self._lock.unlock(); } }
 impl ParentDisk{
     #[cfg(test)]pub(super) fn test_open(root:PathBuf,quota:u64,ttl:Duration)->Arc<Self>{Arc::new(Self::open(root,quota,ttl).unwrap())}
     pub(super) fn configured(ttl:Duration)->Result<Option<Arc<Self>>>{
@@ -93,7 +104,7 @@ impl ParentDisk{
     fn block()->Vec<u8>{let mut b=now_ms().unwrap().to_le_bytes().to_vec();b.extend([1,0,0,0,0]);b}
     #[test]fn checksum_restart_quota_and_durable_refresh_fence(){
         let t=tempfile::tempdir().unwrap();let root=t.path().join("vectors");let ttl=Duration::from_secs(30);let prefix=source_prefix(Some("one"),&[1;32]);let tile=map_tile_render_gpu::tile::Tile::new(14,1,1).unwrap();let name=block_name(&prefix,&[2;32],&[3;32],0,tile);let data=block();
-        let d=ParentDisk::open(root.clone(),100,ttl).unwrap();assert!(d.put(&prefix,0,&name,&data));assert_eq!(&*d.get(&prefix,0,&name).unwrap(),&data);drop(d);
+        let d=ParentDisk::open(root.clone(),100,ttl).unwrap();assert!(ParentDisk::open(root.clone(),100,ttl).is_err(),"a live owner excludes a second opener");assert!(d.put(&prefix,0,&name,&data));assert_eq!(&*d.get(&prefix,0,&name).unwrap(),&data);drop(d);
         let d=ParentDisk::open(root.clone(),100,ttl).unwrap();assert_eq!(&*d.get(&prefix,0,&name).unwrap(),&data);
         assert_eq!(d.invalidate(&prefix).unwrap(),1);assert!(!d.put(&prefix,0,&name,&data));drop(d);
         let d=ParentDisk::open(root.clone(),100,ttl).unwrap();assert_eq!(d.revision(&prefix),Some(1));assert!(d.get(&prefix,0,&name).is_none());let a=block_name(&prefix,&[2;32],&[3;32],1,tile);assert!(d.put(&prefix,1,&a,&data));

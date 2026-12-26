@@ -79,6 +79,10 @@ try{
  await viewport(1440,900);
  await navigate('/studio?project=ui&workspace=data');
  await until('!!document.querySelector(".data-structure .connections-panel [data-source=alpha-db]")','actual Data workspace connection list');
+ const linearLayout=`(()=>{const main=document.querySelector('.data-workspace-linear');const a=['.data-sources-section','.connections-panel','.data-files-section','.data-add-section','.data-terrain-section'].map(s=>document.querySelector(s).getBoundingClientRect());return a.every((r,i)=>r.width>=main.clientWidth*.9&&(i===0||r.top>=a[i-1].bottom-1))&&main.scrollWidth<=main.clientWidth+1&&![...main.querySelectorAll('.data-source-list,.data-connection-tables,.data-file-list')].some(e=>e.scrollHeight>e.clientHeight+1&&['auto','scroll'].includes(getComputedStyle(e).overflowY));})()`;
+ assert.ok(await evaluate(linearLayout),'ordered, full-width and no nested data list scrollers');
+ await screenshot('data-workspace-linear-desktop');
+
  await clickText('.connections-panel button','Проверить все подключения');
  await until('["Есть ошибки таблиц","Подключение работает","Подключение не настроено","База недоступна"].every(t=>document.querySelector(".connections-panel").textContent.includes(t))','independent connection statuses');
  assert.ok(await evaluate('document.querySelector("[data-source=alpha-db] [data-table=points]").textContent.includes("EPSG:3857")&&document.querySelector("[data-source=beta-db] [data-table=points]").textContent.includes("EPSG:4326")'));
@@ -87,11 +91,48 @@ try{
  await click('[data-source=alpha-db] summary');await click('[data-source=beta-db] summary');
  await evaluate('document.querySelector(".connections-panel").scrollIntoView({block:"start"});true');
  await screenshot('data-connections-desktop');
+ const aliases={};
  for(const id of ['alpha-db','beta-db']){
   await click('[data-source='+id+'] [data-table=points] button');
   await until('document.querySelector(\'select[aria-label="Разрешённый источник"]\').value==='+JSON.stringify(id),'selected database '+id);
+  aliases[id]=await evaluate(`document.querySelector('input[aria-label="Алиас источника"]').value`);
   await clickText('.data-structure button','Добавить источник');
  }
+ const betaRow='[data-source-row='+JSON.stringify(aliases['beta-db'])+']';
+ await until('!!document.querySelector('+JSON.stringify(betaRow)+')','second actual database source draft');
+ await click(betaRow+' button[aria-label='+JSON.stringify('Удалить источник '+aliases['beta-db'])+']');
+ await until('!document.querySelector('+JSON.stringify(betaRow)+')','unused source removed from draft, no data deleted');
+ await click('[data-source=beta-db] [data-table=points] button');
+ await until(`document.querySelector('select[aria-label="Разрешённый источник"]').value==="beta-db"`,'reselect same real database');
+ await clickText('.data-structure button','Добавить источник');
+ await until('!!document.querySelector('+JSON.stringify(betaRow)+')','actual database source restored');
+ // Many aliases are draft-only and must not mutate source data. Exercise
+ // pagination and search, then remove all temporary aliases before saving.
+ const tempAliases=[];
+ for(let i=0;i<5;i++){
+  await click('[data-source=alpha-db] [data-table=points] button');
+  await until('Array.from(document.querySelectorAll(".data-add-section button")).some(b=>b.textContent.includes("Добавить источник")&&!b.disabled)','new unique temporary alias ready');
+  const id=await evaluate(`document.querySelector('input[aria-label="Алиас источника"]').value`);
+  tempAliases.push(id);await clickText('.data-structure button','Добавить источник');
+ }
+ await until('document.querySelector(".data-pagination")?.textContent.includes("2 / 2")&&document.querySelectorAll(".data-source-row").length===1','second bounded source page');
+ await click('.data-sources-section button[aria-label="Предыдущая страница"]');
+ assert.equal(await evaluate('document.querySelectorAll(".data-source-row").length'),6);
+ for(const id of tempAliases){
+  const search='input[aria-label="Поиск по источникам"]';await enter(search,id);
+  const row='[data-source-row='+JSON.stringify(id)+']';
+  await until('!!document.querySelector('+JSON.stringify(row)+')','search finds exact draft alias');
+  await click(row+' button[aria-label='+JSON.stringify('Удалить источник '+id)+']');
+  await until('!document.querySelector('+JSON.stringify(row)+')','removing temporary alias');
+ }
+ await enter('input[aria-label="Поиск по источникам"]','');
+ await until('document.querySelectorAll(".data-source-row").length===2','original aliases restored');
+ const alphaRow='[data-source-row='+JSON.stringify(aliases['alpha-db'])+']';
+ await click(alphaRow+' .structure-node');
+ await until('!!document.querySelector('+JSON.stringify(alphaRow+' .source-tree-actions button')+')','source actions expanded');
+ await clickText(alphaRow+' button','Добавить на карту');
+ await until('document.querySelector('+JSON.stringify(alphaRow+' button[aria-label='+JSON.stringify('Удалить источник '+aliases['alpha-db'])+']')+')?.disabled===true','used real database source cannot be removed');
+
  const {root}=await send('DOM.getDocument',{depth:2});
  const fileInput=await send('DOM.querySelector',{nodeId:root.nodeId,selector:'.data-structure input[type=file]'});
  assert.ok(fileInput.nodeId);
@@ -129,9 +170,11 @@ try{
  }
  const data=await (await fetch(base+'/api/projects/ui')).json();
  assert.deepEqual(data.active.sources.filter(s=>s.kind==='catalog').map(s=>s.source_id).sort(),['alpha-db','beta-db']);
+ assert.ok(data.active.nodes.some(n=>n.kind==='layer'&&n.source_id===aliases['alpha-db']),'native persisted layer references the same database alias');
  assert.ok(data.active.sources.find(s=>s.kind==='asset').path.endsWith('.geojson'));
  await viewport(390,844);
  await until('!!document.querySelector(".connections-panel")','mobile catalog');
+ assert.ok(await evaluate(linearLayout),'mobile ordered full-width data workspace');
  await clickText('.connections-panel button','Проверить все подключения');
  await until('document.querySelector(".connections-panel").textContent.includes("База недоступна")','mobile connection statuses');
  assert.ok(await evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1'));

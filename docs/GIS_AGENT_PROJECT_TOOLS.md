@@ -29,8 +29,26 @@ columns. The provider destination is pinned for the request.
   **Apply to draft**; a changed layer invalidates the card. This reuses the
   existing draft and linked-style guard. Save remains a separate explicit
   project operation. Advanced rules, labels, patterns, masks and other
-  non-basic properties are retained, and remain available for inspection;
-  advanced-edit proposals and arbitrary SQL are not supported by this slice.
+  non-basic properties are retained, and remain available for inspection.
+- `propose_style_patch`: review-only recursive object merge of explicit typed
+  vector Style members. Unspecified nested parameters retain their current
+  values; arrays are explicitly replaced, nullable optional properties can be
+  removed. The actual Rust Style deserializer and renderer validator reject
+  unknown/invalid/incompatible settings. New or changed asset references and
+  mask dependency edges require manual project editing; symbol passes require
+  verified line/polygon geometry. Only canonical changed members are returned
+  for the browser draft, with the original field values for a local stale-field
+  check (not sent to the model). Linked style edits retain the existing explicit
+  unlink/shared-style guard; saving remains separately user-approved.
+- `project_info` also exposes the selected saved group hierarchy captured under
+  the immutable activation lock: group titles, typed filters, scale ranges,
+  selected source/group relationships through temporary aliases, layer titles,
+  linked-style presence and saved zoom. No coordinates, raw project source
+  objects, source paths, database env names or unselected layer details.
+
+Direct group/order/title/source-query edits and arbitrary SQL are not supported
+by this bounded review-only interface. The typed feature/style filter can be
+proposed as part of a vector Style patch, not as arbitrary SQL or a new source.
 
 Provider errors, metadata failure, unsupported source types, context/step/time
 limits and unapproved query execution are explicit. No network calls are made

@@ -12,6 +12,10 @@ use serde_json::{json, Value};
 mod urban_style;
 #[path = "builtin_heritage_style.rs"]
 mod heritage_style;
+#[path = "builtin_historical_catalog.rs"]
+mod historical_catalog;
+#[path = "builtin_global_topo.rs"]
+mod global_topo;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -23,6 +27,8 @@ pub enum Preset {
     CityLight,
     CityNight,
     SovietCivil,
+    SwissTopo,
+    UsTopo,
 }
 impl Preset {
     pub const LEGACY: [Self; 4] = [
@@ -31,9 +37,9 @@ impl Preset {
         Self::UsgsCivil,
         Self::EuropeanTopo,
     ];
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::RussianTopo,Self::OsmOverview,Self::UsgsCivil,Self::EuropeanTopo,
-        Self::CityLight,Self::CityNight,Self::SovietCivil,
+        Self::CityLight,Self::CityNight,Self::SovietCivil,Self::SwissTopo,Self::UsTopo,
     ];
     pub fn slug(self) -> &'static str {
         match self {
@@ -44,6 +50,8 @@ impl Preset {
             Self::CityLight => "city-light",
             Self::CityNight => "city-night",
             Self::SovietCivil => "soviet-civil",
+            Self::SwissTopo => "swiss-topo",
+            Self::UsTopo => "us-topo",
         }
     }
     pub fn title(self) -> &'static str {
@@ -55,6 +63,8 @@ impl Preset {
             Self::CityLight => "Светлая карта",
             Self::CityNight => "Тёмная карта",
             Self::SovietCivil => "Советская топография",
+            Self::SwissTopo => "Европейская топография · Швейцарская",
+            Self::UsTopo => "Американская топография · USGS",
         }
     }
     fn draft(self) -> Result<ProjectDraft> {
@@ -65,7 +75,7 @@ impl Preset {
             Self::EuropeanTopo => {
                 include_str!("../examples/presets/european-topo.json")
             }
-            Self::CityLight | Self::CityNight | Self::SovietCivil => bail!("preset requires a matching regional catalogue"),
+            Self::CityLight | Self::CityNight | Self::SovietCivil | Self::SwissTopo | Self::UsTopo => bail!("preset requires a matching regional catalogue"),
         })?)
     }
     fn poi(self) -> &'static str {
@@ -76,6 +86,8 @@ impl Preset {
             Self::EuropeanTopo => "civil-point-european",
             Self::CityLight | Self::CityNight => "civil-point-osm",
             Self::SovietCivil => "civil-point-russian",
+            Self::SwissTopo => "civil-point-european",
+            Self::UsTopo => "civil-point-usgs",
         }
     }
 }
@@ -566,6 +578,7 @@ fn entry(id: &str) -> Result<&'static Entry> {
 pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
     if urban_style::urban(preset){return urban_style::paint(preset,id,style);}
     if preset==Preset::SovietCivil{return heritage_style::paint(id,style);}
+    if global_topo::global_topo(preset){return global_topo::paint(preset,id,style);}
     use labels::{FontFamily, FontSlant, FontWeight};
     if let Some(label) = style.label.as_mut() {
         label.font_family = match preset {
@@ -581,7 +594,7 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
             Preset::OsmOverview => FontFamily::DejaVuSans,
             Preset::UsgsCivil => FontFamily::LiberationSans,
             Preset::EuropeanTopo => FontFamily::LiberationSerif,
-            Preset::CityLight | Preset::CityNight | Preset::SovietCivil => unreachable!("specialized paint selected above"),
+            Preset::CityLight | Preset::CityNight | Preset::SovietCivil | Preset::SwissTopo | Preset::UsTopo => unreachable!("specialized paint selected above"),
         };
         label.font_weight = if id == "places"
             || (preset == Preset::RussianTopo && matches!(label.font_family, FontFamily::LiberationSans))
@@ -603,6 +616,7 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
             style.civil_symbols = true;
             style.civil_symbols_monochrome = preset == Preset::RussianTopo;
             style.civil_symbols_fallback = id != "trees";
+            style.civil_symbols_historical = false;
             style.point_asset = None;
             None
         }
@@ -646,8 +660,9 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
     style.validate()
 }
 fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<ProjectDraft> {
-    if urban_style::urban(preset) || preset==Preset::SovietCivil {
+    if urban_style::urban(preset) || preset==Preset::SovietCivil || global_topo::global_topo(preset) {
         let heritage=preset==Preset::SovietCivil;
+        let global=global_topo::global_topo(preset);
         // A palette can only provide opaque neutral backgrounds where the
         // existing operator catalogue supplies both native paper partitions.
         for (alias,lo,hi) in [("paper-color",0u8,9u8),("paper-background",10u8,22u8)] {
@@ -657,31 +672,78 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
         }
         let mut draft=super::live_projects::config_from_base(base,title);
         for node in &mut draft.nodes {
-            let ProjectNode::Layer{id,style,visible,opacity,..}=node else {continue;};
-            *visible=if heritage{heritage_style::visibility(id,*visible)}else{urban_style::visibility(id,*visible)};
+            let ProjectNode::Layer{id,style,visible,opacity,filter,hillshade,..}=node else {continue;};
+            if heritage {
+                if let Some(binding)=base.ids.get(id).and_then(|i|base.layers[*i].catalog_leaf.as_ref()) {
+                    if binding.source_id()=="regional" && binding.table.table=="planet_osm_point" {
+                        if let Some(extra)=heritage_style::detail_symbol_filter(id) {
+                            *filter=Some(if let Some(old)=filter.take(){map_tile_render_gpu::catalog::FilterExpr::And{children:vec![old,extra]}}else{extra});
+                        }
+                    }
+                }
+            }
+            *visible=if heritage{heritage_style::visibility(id,*visible)}else if global{global_topo::visibility(preset,id,*visible)}else{urban_style::visibility(id,*visible)};
             let canonical=id.strip_prefix("overview-").unwrap_or(id);
             if matches!(canonical,"paper-color"|"paper-background"|"landuse"|"rural-settlement"|"green"|"forest"|"water"|"major-roads"|"secondary-roads"|"minor-roads"|"places"|"buildings"){*opacity=1.;}
             if matches!(canonical,"admin-boundaries"){*opacity=0.65;}
+            if global&&preset==Preset::SwissTopo&&matches!(canonical,"hillshade"|"hillshade-light") {
+                if matches!(base.layers[*base.ids.get(id).context("unknown configured layer")?].cfg.kind,Kind::Hillshade){
+                    use map_tile_render_gpu::hillshade::{HillshadeMode,HillshadeBlend};
+                    *opacity=if canonical=="hillshade-light"{0.35}else{0.20};
+                    let mut settings=hillshade.clone().unwrap_or_default();
+                    settings.mode=HillshadeMode::Regular;settings.azimuth=Some(315.);settings.altitude=Some(45.);
+                    settings.blend=HillshadeBlend::Overlay;
+                    settings.validate()?;
+                    *hillshade=Some(settings);
+                }
+            }
             if !matches!(base.layers[*base.ids.get(id).context("unknown configured layer")?].cfg.kind,Kind::Raster|Kind::Hillshade) {
-                if heritage{heritage_style::paint(id,style)?;}else{urban_style::paint(preset,id,style)?;}
+                if heritage{heritage_style::paint(id,style)?;}else if global{
+                    global_topo::paint(preset,id,style)?;
+                    // Project creation first validates the primitive draft
+                    // with no project symbol store. The trusted bundled
+                    // pattern is assigned by apply_draft after install.
+                    style.pattern=None;
+                }else{urban_style::paint(preset,id,style)?;}
             }
         }
-        if heritage {
+        if heritage || global {
             // Only recognized configured water bindings can receive an extra
             // hatch leaf. The ordinary water source is untouched and the
             // overlay is constrained by its original filter plus actual tag.
-            let mut nodes=Vec::with_capacity(draft.nodes.len()+2);
-            for node in draft.nodes.drain(..) {
+            let profile=if heritage{Some(historical_catalog::load()?)}else{None};
+            let mut nodes=Vec::with_capacity(draft.nodes.len()+7);
+            for mut node in draft.nodes.drain(..) {
+                // The classification fields are known only for the two
+                // supported OSM catalogue contracts; arbitrary sources keep
+                // their existing fields and filters.
+                let binding=if let ProjectNode::Layer{id,..}=&node {
+                    base.ids.get(id).and_then(|i|base.layers[*i].catalog_leaf.as_ref())
+                }else{None};
+                let mut places=Vec::new();
+                let mut surfaces=Vec::new();
+                if let Some((profile,b))=profile.as_ref().zip(binding.filter(|b|matches!(b.source_id(),"regional"|"classic-osm"))) {
+                    if matches!(b.table.table.as_str(),"planet_osm_line"|"planet_osm_polygon") {
+                        heritage_style::hydrography(&mut node,b.source_id())?;
+                        surfaces=profile.apply(&mut node,b.source_id(),&b.table.table)?;
+                    }else if b.table.table=="planet_osm_point" {
+                        places=heritage_style::place_partition(&mut node,b.source_id())?;
+                    }
+                }
                 let overlay=if let ProjectNode::Layer{id,..}=&node {
                     if matches!(id.as_str(),"water"|"overview-water"){
                         base.ids.get(id).and_then(|i|base.layers[*i].catalog_leaf.as_ref()).and_then(|b|{
                             if b.table.table!="planet_osm_polygon" {return None;}
                             match b.source_id(){"regional"=>Some("category"),"classic-osm"=>Some("natural"),_=>None}
-                        }).map(|column|heritage_style::wetland_overlay(&node,column)).transpose()?
+                        }).map(|column|if heritage{heritage_style::wetland_overlay(&node,column)}else{global_topo::wetland_overlay(preset,&node,column)}).transpose()?
                     }else{None}
                 }else{None};
+                // Composite priority follows persisted paint order: small
+                // localities first, towns/villages next, major settlements last.
+                nodes.extend(places.into_iter().rev());
                 nodes.push(node);
                 if let Some(overlay)=overlay{nodes.push(overlay);}
+                nodes.extend(surfaces);
             }
             draft.nodes=nodes;
         }
@@ -815,6 +877,7 @@ pub(super) fn project_draft(preset: Preset, base: &Shared, title: String) -> Res
                         style.pattern = None;
                         style.point_asset = None;
                         style.civil_symbols = false;
+                        style.civil_symbols_historical = false;
                     } else {
                         if style.feature_zoom.is_none() {
                             style.feature_zoom = cfg.style.feature_zoom.clone();
@@ -859,12 +922,27 @@ pub(super) fn project_draft(preset: Preset, base: &Shared, title: String) -> Res
     Ok(draft)
 }
 pub(super) fn apply_draft(preset: Preset, draft: &mut ProjectDraft, base: &Shared) -> Result<()> {
+    // These regional drafts are fully painted during project_draft, including
+    // source-aware field mappings, class partitions and the optional wetland
+    // overlay. The later asset-install phase must not erase that materialized
+    // paint by rerunning the generic reset. None requires deferred SVG paint.
+    if urban_style::urban(preset) || preset==Preset::SovietCivil {return draft.validate();}
     fn visit(preset: Preset, nodes: &mut [ProjectNode], base: &Shared) -> Result<()> {
         for n in nodes {
             match n {
                 ProjectNode::Group { children, .. } => visit(preset, children, base)?,
                 ProjectNode::Layer { id, source_id, style: s, style_ref, .. } => {
-                    if preset==Preset::SovietCivil && matches!(id.as_str(),"preset-wetland-water"|"preset-wetland-overview-water") {
+                    if preset==Preset::SovietCivil && historical_catalog::surface_alias(id,source_id) {
+                        anyhow::ensure!(base.ids.contains_key(source_id)&&style_ref.is_none(),"unexpected historical surface alias");
+                        s.validate()?;
+                        continue;
+                    }
+                    if preset==Preset::SovietCivil && matches!(id.as_str(),"preset-places-villages"|"preset-places-localities") {
+                        anyhow::ensure!(source_id=="places"&&base.ids.contains_key(source_id)&&style_ref.is_none(),"unexpected preset place alias");
+                        s.validate()?;
+                        continue;
+                    }
+                    if (preset==Preset::SovietCivil || global_topo::global_topo(preset)) && matches!(id.as_str(),"preset-wetland-water"|"preset-wetland-overview-water") {
                         anyhow::ensure!(id.strip_prefix("preset-wetland-")==Some(source_id.as_str())
                             && matches!(source_id.as_str(),"water"|"overview-water")
                             && base.ids.contains_key(source_id) && style_ref.is_none(),"unexpected preset wetland alias");

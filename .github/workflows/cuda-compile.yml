@@ -4,6 +4,8 @@ on:
     paths:
       - 'src/cuda.rs'
       - 'src/cuda_kernel.cu'
+      # Shared composition affects the GPU render entry point too.
+      - 'src/composite.rs'
       - 'Dockerfile'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -12,6 +14,8 @@ on:
     paths:
       - 'src/cuda.rs'
       - 'src/cuda_kernel.cu'
+      # Shared composition affects the GPU render entry point too.
+      - 'src/composite.rs'
       - 'Dockerfile'
       - 'Cargo.toml'
       - 'Cargo.lock'

@@ -369,6 +369,9 @@ pub struct Style {
     pub civil_symbols_monochrome: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub civil_symbols_fallback: bool,
+    /// Original compact historical-inspired marks, exact actual OSM tags only.
+    #[serde(skip_serializing_if="std::ops::Not::not")]
+    pub civil_symbols_historical: bool,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -403,6 +406,7 @@ impl Default for Style {
             civil_symbols: false,
             civil_symbols_monochrome: false,
             civil_symbols_fallback: false,
+            civil_symbols_historical: false,
         }
     }
 }
@@ -607,6 +611,7 @@ impl Style {
         }) {
             bail!("invalid hatch spacing, width, angle or RGBA");
         }
+        anyhow::ensure!(!self.civil_symbols_historical || (self.civil_symbols && self.civil_symbols_monochrome && !self.civil_symbols_fallback), "historical point marks require automatic monochrome signs with no fallback");
         if self.civil_symbols && self.point_asset.is_some() {
             bail!("civil symbols and a single point asset are mutually exclusive");
         }
@@ -1402,7 +1407,9 @@ impl Scene {
         p
     }
     fn civil_glyph(item: &Item, style: &Style, z: u8) -> Result<Option<&'static Glyph>> {
-        if style.civil_symbols {
+        if style.civil_symbols_historical {
+            civil_symbols::historical::for_properties(&item.properties,z)
+        } else if style.civil_symbols {
             civil_symbols::for_properties_theme(
                 &item.properties,
                 z,
@@ -1423,12 +1430,7 @@ impl Scene {
             .and_then(numeric_property)
             .unwrap_or_else(|| {
                 if style.civil_symbols {
-                    civil_symbols::for_properties_theme(
-                        &item.properties,
-                        22,
-                        style.civil_symbols_monochrome,
-                        style.civil_symbols_fallback,
-                    )
+                    Self::civil_glyph(item,style,22)
                     .ok()
                     .flatten()
                     .map_or(0., |g| g.rank)

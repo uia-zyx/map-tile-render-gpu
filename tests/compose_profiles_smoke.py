@@ -15,7 +15,7 @@ env=dict(os.environ,MAP_RENDER_IMAGE="map-profile-smoke:test",MAP_CPU_IMAGE="map
          MAP_RENDERER="auto",MAP_GPU_BACKEND="vulkan",MAP_GPU_VENDOR="any",
          MAP_REQUIRE_HARDWARE_GPU="0",MAP_GPU_DEVICE="/dev/null:/dev/null",
          MAP_POSTGIS_QUERY_CACHE_TTL_SECS="17", MAP_POSTGIS_POOL="0", MAP_MVT_ENABLE="1",
-         MAP_POSTGIS_PARENT_ZOOM="14", MAP_POSTGIS_PARENT_MAX_ZOOM="19",
+         MAP_POSTGIS_PARENT_ZOOM="1,4,8,12,14", MAP_POSTGIS_PARENT_MAX_ZOOM="19", MAP_POSTGIS_AUTO_BATCH="0",
          MAP_POSTGIS_PARENT_TTL_SECS="90", MAP_POSTGIS_PARENT_DISK_DIR="/app/store/cache/compose-proof",
          MAP_POSTGIS_PARENT_DISK_MAX_MIB="64", MAP_RENDER_MAX_ACTIVE="3", MAP_RENDER_MAX_QUEUED="11",
          RENDER_GROUP_ID="44",VIDEO_GROUP_ID="44",
@@ -128,7 +128,7 @@ def validate(root_dir,example):
     for service,spec in all_services.items():
         if not service.startswith("renderer"):continue
         actual=environment(spec)
-        for key in ("MAP_POSTGIS_PARENT_ZOOM","MAP_POSTGIS_PARENT_MAX_ZOOM","MAP_POSTGIS_PARENT_TTL_SECS",
+        for key in ("MAP_POSTGIS_AUTO_BATCH","MAP_POSTGIS_PARENT_ZOOM","MAP_POSTGIS_PARENT_MAX_ZOOM","MAP_POSTGIS_PARENT_TTL_SECS",
                     "MAP_POSTGIS_PARENT_DISK_DIR","MAP_POSTGIS_PARENT_DISK_MAX_MIB","MAP_RENDER_MAX_ACTIVE","MAP_RENDER_MAX_QUEUED"):
             assert actual[key]==env[key],(service,key,actual[key])
         mounts={v["target"]:v for v in spec["volumes"]}
@@ -219,10 +219,19 @@ def validate(root_dir,example):
         assert set(imported)=={"db","importer"} and active_service_names(import_file)=={"db","importer"}
         assert imported["db"]==default["db"]
         assert str(default["db"]["shm_size"]) in ("201326592", "192m", "192M")
-        assert default["db"]["command"]==["postgres","-c","shared_buffers=192MB",
-            "-c","effective_cache_size=2GB","-c","work_mem=6MB",
-            "-c","maintenance_work_mem=96MB","-c","random_page_cost=2.5",
-            "-c","effective_io_concurrency=8"]
+        assert default["db"]["entrypoint"]==["/bin/sh","/app/resource-profile.sh"]
+        assert default["db"]["command"]==["postgres"]
+        db_env=environment(default["db"])
+        for key,value in {
+            "REGION_PG_SHARED_BUFFERS":"192MB","REGION_PG_EFFECTIVE_CACHE_SIZE":"2GB",
+            "REGION_PG_WORK_MEM":"6MB","REGION_PG_MAINTENANCE_WORK_MEM":"96MB",
+            "REGION_PG_RANDOM_PAGE_COST":"2.5","REGION_PG_EFFECTIVE_IO_CONCURRENCY":"8",
+            "REGION_PG_PROFILE":"auto","REGION_PG_STORAGE":"generic",
+            "REGION_PG_AUTOVACUUM_WORK_MEM":"auto"}.items():
+            assert db_env[key]==value,(key,db_env[key])
+        profile_mount=[v for v in default["db"]["volumes"] if v["target"]=="/app/resource-profile.sh"]
+        assert len(profile_mount)==1 and profile_mount[0]["read_only"]
+        assert Path(profile_mount[0]["source"])==root_dir/"resource-profile.sh"
         assert import_config["name"]==serving["name"]=="map-regional"
         assert import_config["networks"]==serving["networks"]
         assert import_config["volumes"]==serving["volumes"]
