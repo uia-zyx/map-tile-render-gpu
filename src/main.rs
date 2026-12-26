@@ -604,12 +604,12 @@ impl App {
                             Some(vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?)
                         }else{
                         let bbox = tile.lonlat_bounds(s.query_padding_for_zoom(tile.z));
-                        let j = source_cache::fetch_diagnostic_with_tile(
+                        let j = source_cache::fetch_group_diagnostic_with_tile(
                             self,
                             id,
                             bbox,
                             s.feature_zoom.as_ref().map(|r| (r, tile.z)),
-                            None,fresh,None,Some(tile),
+                            None,fresh,None,Some(tile),None,Some(&s),
                         )
                         .await?;
                         Some(j)
@@ -937,6 +937,18 @@ async fn main() -> Result<()> {
     // already prepares configured label faces; other outlines are lazy.
     let font_count = labels::available_fonts().len();
     tracing::info!(font_count, backend=%app.backend,adapter=?app.adapter,software=app.software,layers=app.layers.len(),"map renderer ready");
+    // Print the effective cache controls, independent of final draft-PNG
+    // cache status. No credentials, project contents or SQL are logged.
+    let cache_status=app.source_cache.stats();
+    tracing::info!(
+        postgis_query_cache_mode=%cache_status["mode"],
+        query_cache_ttl_seconds=%cache_status["ttl_seconds"],
+        query_cache_scope_bytes=%cache_status["max_bytes_per_scope"],
+        parent_enabled=%cache_status["parent"]["enabled"],
+        parent_zoom=%cache_status["parent"]["parent_zoom"],
+        parent_max_zoom=%cache_status["parent"]["max_zoom"],
+        "PostGIS source cache; draft style overrides bypass final PNG cache"
+    );
     let catalog_router = catalog::router(app.catalog.clone());
     let pattern_router = pattern::router(app.patterns.clone());
     let project_store = map_tile_render_gpu::project::ProjectStore::from_env()?;

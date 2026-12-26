@@ -1,0 +1,146 @@
+#!/bin/sh
+# Shared, bounded resource detection for the regional database and importer.
+# No host inspection outside the container, no persistent configuration writes.
+set -eu
+read_limit() { [ -r "$1" ] && cat "$1" || true; }
+# Cap only with finite numeric limits. Values larger than visible RAM (including
+# cgroup v1's unlimited sentinel and v2 "max") cannot increase the budget.
+cap_memory() {
+  awk -v current="$1" -v limit="$2" 'BEGIN{
+    if(limit ~ /^[0-9]+$/ && limit+0>=0 && limit+0<current*1048576) print int((limit+0)/1048576);
+    else print current
+  }'
+}
+cap_cpu() {
+  awk -v current="$1" -v quota="$2" -v period="$3" 'BEGIN{
+    if(quota ~ /^[0-9]+$/ && quota+0>0 && period ~ /^[0-9]+$/ && period+0>0){
+      q=int(quota/period); if(q<1)q=1; if(q<current)current=q;
+    } print current
+  }'
+}
+# Walk visible cgroup ancestors as well as root; Docker private namespaces
+# typically expose the container's own limit directly under /sys/fs/cgroup.
+scan_limits() {
+  dir=$1
+  scan_root=$2
+  while [ "$dir" != "" ] && [ -d "$dir" ]; do
+    memory=$(cap_memory "$memory" "$(read_limit "$dir/memory.max")")
+    memory=$(cap_memory "$memory" "$(read_limit "$dir/memory.high")")
+    memory=$(cap_memory "$memory" "$(read_limit "$dir/memory.limit_in_bytes")")
+    quota=$(read_limit "$dir/cpu.max")
+    if [ -n "$quota" ]; then
+      # cpu.max has precisely two whitespace-separated fields.
+      read -r q period <<EOF
+$quota
+EOF
+      cpu=$(cap_cpu "$cpu" "$q" "${period:-}")
+    fi
+    cpu=$(cap_cpu "$cpu" "$(read_limit "$dir/cpu.cfs_quota_us")" "$(read_limit "$dir/cpu.cfs_period_us")")
+    [ "$dir" != "$scan_root" ] || break
+    dir=${dir%/*}
+    case "$dir/" in "$scan_root/"*) ;; *) break ;; esac
+  done
+}
+detect() {
+  memory=$(awk '/^MemTotal:/ && $2 ~ /^[0-9]+$/ {print int($2/1024); exit}' /proc/meminfo 2>/dev/null || true)
+  case "$memory" in ''|*[!0-9]*) memory=2048;; esac
+  cpu=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || printf '2\n')
+  case "$cpu" in ''|0|*[!0-9]*) cpu=2;; esac
+  root=/sys/fs/cgroup
+  v2=$(awk -F: '$1=="0"&&$2=="" {print $3; exit}' /proc/self/cgroup 2>/dev/null || true)
+  scan_limits "$root" "$root"
+  case "$v2" in /*) [ "$v2" = / ] || scan_limits "$root$v2" "$root";; esac
+  for controller in memory cpu cpu,cpuacct cpuacct,cpu; do
+    base="$root/$controller"
+    scan_limits "$base" "$base"
+    case "$controller" in
+      memory) path=$(awk -F: '$2 ~ /(^|,)memory(,|$)/ {print $3;exit}' /proc/self/cgroup 2>/dev/null || true);;
+      *) path=$(awk -F: '$2 ~ /(^|,)cpu(,|$)/ {print $3;exit}' /proc/self/cgroup 2>/dev/null || true);;
+    esac
+    case "$path" in /*) [ "$path" = / ] || scan_limits "$base$path" "$base";; esac
+  done
+}
+bounded() {
+  # Arguments: candidate, min, max. Inputs are already integers.
+  n=$1; [ "$n" -ge "$2" ] || n=$2; [ "$n" -le "$3" ] || n=$3
+  printf '%s\n' "$n"
+}
+pick() { if [ -z "$1" ] || [ "$1" = auto ]; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi; }
+calculate() {
+  case "$memory:$cpu" in *[!0-9:]*|:*|*:) echo "Invalid detected memory/CPU" >&2; exit 2;; esac
+  if [ "${#memory}" -gt 9 ] || [ "${#cpu}" -gt 6 ]; then
+    echo "Detected resource dimensions out of range" >&2; exit 2
+  fi
+  if [ "$memory" -lt 256 ] || [ "$cpu" -lt 1 ]; then
+    echo "Regional PostgreSQL requires at least 256 MiB and one CPU; raise Docker/WSL limits" >&2; exit 2
+  fi
+  # Cap memory input before arithmetic on enormous hosts. Effective cache is a
+  # planner estimate, not allocated. Reserve most memory for OS, importer,
+  # renderer and concurrent SQL work; work_mem is PER operation/worker.
+  budget=$(bounded "$memory" 256 32768)
+  shared="$(bounded "$((budget/8))" 32 4096)MB"
+  effective="$(bounded "$((budget*3/8))" 96 12288)MB"
+  work="$(bounded "$((budget/4096))" 1 8)MB"
+  maintenance="$(bounded "$((budget/32))" 16 512)MB"
+  autovacuum="$(bounded "$((budget/128))" 8 128)MB"
+  parallel=$(bounded "$((cpu/2))" 0 4)
+  gather=0
+  [ "$cpu" -lt 4 ] || gather=1
+  parallel_maintenance=$(bounded "$((cpu/4))" 0 2)
+  cache=$(bounded "$((budget/8))" 32 4096)
+  threads=$(bounded "$((cpu/2))" 1 8)
+  profile=${REGION_PG_PROFILE:-auto}
+  storage=${REGION_PG_STORAGE:-generic}
+  case "$profile" in
+    auto) ;;
+    legacy) shared=256MB; effective=1GB; work=4MB; maintenance=128MB; autovacuum=128MB; parallel=8; gather=2; parallel_maintenance=2;;
+    *) echo "REGION_PG_PROFILE must be auto or legacy" >&2; exit 2;;
+  esac
+  case "$storage" in
+    generic) cost=2.0; io=16;;
+    ssd) cost=1.1; io=100;;
+    hdd) cost=4.0; io=2;;
+    *) echo "REGION_PG_STORAGE must be generic, ssd or hdd" >&2; exit 2;;
+  esac
+  shared=$(pick "${REGION_PG_SHARED_BUFFERS:-auto}" "$shared")
+  effective=$(pick "${REGION_PG_EFFECTIVE_CACHE_SIZE:-auto}" "$effective")
+  work=$(pick "${REGION_PG_WORK_MEM:-auto}" "$work")
+  maintenance=$(pick "${REGION_PG_MAINTENANCE_WORK_MEM:-auto}" "$maintenance")
+  autovacuum=$(pick "${REGION_PG_AUTOVACUUM_WORK_MEM:-auto}" "$autovacuum")
+  cost=$(pick "${REGION_PG_RANDOM_PAGE_COST:-auto}" "$cost")
+  io=$(pick "${REGION_PG_EFFECTIVE_IO_CONCURRENCY:-auto}" "$io")
+  parallel=$(pick "${REGION_PG_MAX_PARALLEL_WORKERS:-auto}" "$parallel")
+  gather=$(pick "${REGION_PG_MAX_PARALLEL_WORKERS_PER_GATHER:-auto}" "$gather")
+  parallel_maintenance=$(pick "${REGION_PG_MAX_PARALLEL_MAINTENANCE_WORKERS:-auto}" "$parallel_maintenance")
+}
+print_profile() {
+  printf '%s\n' "profile=$profile" "storage=$storage" "effective_memory_mib=$memory" "effective_cpu_count=$cpu" \
+    "shared_buffers=$shared" "effective_cache_size=$effective" "work_mem=$work" \
+    "maintenance_work_mem=$maintenance" "autovacuum_work_mem=$autovacuum" \
+    "random_page_cost=$cost" "effective_io_concurrency=$io" "max_parallel_workers=$parallel" \
+    "max_parallel_workers_per_gather=$gather" "max_parallel_maintenance_workers=$parallel_maintenance" \
+    "import_cache_mib=$cache" "import_threads=$threads"
+}
+case "${1:-}" in
+  limits)
+    # Diagnostic-only synthetic resource caps; never starts PostgreSQL.
+    [ "$#" -eq 6 ] || exit 2
+    printf "%s %s\n" "$(cap_memory "$2" "$4")" "$(cap_cpu "$3" "$5" "$6")";;
+  profile)
+    if [ "$#" -eq 3 ]; then memory=$2; cpu=$3; else detect; fi
+    calculate; print_profile;;
+  import)
+    detect; calculate
+    printf '%s %s %s %s\n' "$cache" "$threads" "$memory" "$cpu";;
+  postgres)
+    detect; calculate
+    echo "Regional PostgreSQL effective profile (explicit environment overrides applied):" >&2
+    print_profile >&2
+    exec /usr/local/bin/docker-entrypoint.sh "$@" \
+      -c "shared_buffers=$shared" -c "effective_cache_size=$effective" -c "work_mem=$work" \
+      -c "maintenance_work_mem=$maintenance" -c "autovacuum_work_mem=$autovacuum" \
+      -c "random_page_cost=$cost" -c "effective_io_concurrency=$io" \
+      -c "max_parallel_workers=$parallel" -c "max_parallel_workers_per_gather=$gather" \
+      -c "max_parallel_maintenance_workers=$parallel_maintenance";;
+  *) exec /usr/local/bin/docker-entrypoint.sh "$@";;
+esac

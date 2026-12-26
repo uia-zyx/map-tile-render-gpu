@@ -51,6 +51,8 @@ fi
 export MAP_CONFIG
 # Source generation is independent of paint revisions; rotate with validated import.
 export MAP_POSTGIS_QUERY_CACHE_EPOCH="regional-$g${MAP_POSTGIS_QUERY_CACHE_EPOCH:+-$MAP_POSTGIS_QUERY_CACHE_EPOCH}"
+export MAP_DISK_TILE_CACHE_EPOCH="regional-$g${MAP_DISK_TILE_CACHE_EPOCH:+-$MAP_DISK_TILE_CACHE_EPOCH}"
+export MAP_RASTER_SOURCE_CACHE_EPOCH="regional-$g${MAP_RASTER_SOURCE_CACHE_EPOCH:+-$MAP_RASTER_SOURCE_CACHE_EPOCH}"
 export MAP_SHEET_SOURCE_PROVENANCE="/generations/$g/source.json"
 MAP_SHEET_PROVENANCE_SHA256=$(cat "/generations/$g/source.sha256")
 export MAP_SHEET_PROVENANCE_SHA256

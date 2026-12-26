@@ -22,6 +22,13 @@ pub(super) fn source_prefix(project:Option<&str>,source:&[u8;32])->String{hash(&
 pub(super) fn block_name(prefix:&str,filter:&[u8;32],epoch:&[u8;32],revision:u64,tile:map_tile_render_gpu::tile::Tile)->String{
     format!("{}.{}.bin",prefix,hash(&[b"raw-native-ewkb-1200-v2",filter,epoch,&revision.to_le_bytes(),&[tile.z],&tile.x.to_le_bytes(),&tile.y.to_le_bytes()]))
 }
+/// Distinct exact region and renderer-geometry contracts. Preserve legacy raw
+/// 1200px block names; variants never alias a full-detail native block.
+pub(super) fn block_name_variant(prefix:&str,filter:&[u8;32],epoch:&[u8;32],revision:u64,tile:map_tile_render_gpu::tile::Tile,padding:u16,simplification:Option<u64>)->String{
+    if padding==1200&&simplification.is_none(){return block_name(prefix,filter,epoch,revision,tile);}
+    let mode:&[u8]=if simplification.is_some(){b"simplified-renderer-v1"}else{b"raw-renderer-v1"};
+    format!("{}.{}.bin",prefix,hash(&[b"native-ewkb-multiband-v1",filter,epoch,&revision.to_le_bytes(),&[tile.z],&tile.x.to_le_bytes(),&tile.y.to_le_bytes(),&padding.to_le_bytes(),mode,&simplification.unwrap_or(0).to_le_bytes()]))
+}
 pub(super) fn now_ms()->Option<u64>{SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis().try_into().ok()}
 pub(super) fn source_timestamp(bytes:&[u8])->Option<u64>{Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?))}
 fn timestamp_age(ms:u64,ttl:Duration)->Option<Instant>{let age=Duration::from_millis(now_ms()?.checked_sub(ms)?);if age>=ttl{return None;}Instant::now().checked_sub(age)}

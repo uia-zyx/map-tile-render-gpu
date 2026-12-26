@@ -1,0 +1,81 @@
+name: Regional PostgreSQL automatic resource profile
+on:
+  push:
+    paths:
+      - "examples/resource-profile.sh"
+      - "examples/test_resource_profile.py"
+      - "examples/verify_postgres_profile.py"
+      - "examples/compose*.yml"
+      - "examples/.env"
+      - ".github/workflows/postgres-auto-profile.yml"
+  pull_request:
+    paths:
+      - "examples/resource-profile.sh"
+      - "examples/test_resource_profile.py"
+      - "examples/verify_postgres_profile.py"
+      - "examples/compose*.yml"
+      - "examples/.env"
+      - ".github/workflows/postgres-auto-profile.yml"
+permissions:
+  contents: read
+jobs:
+  auto-profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s examples -p test_resource_profile.py -v
+      - name: Real PostgreSQL settings under 4 GiB / 2.5 CPU Docker limits
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd examples
+          export COMPOSE_PROJECT_NAME="pg-profile-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          echo "::add-mask::$MAP_READER_PASSWORD"
+          export REGION_PG_STORAGE=ssd
+          limits="$RUNNER_TEMP/resource-limit.yml"
+          cat > "$limits" <<'EOF'
+          services:
+            db:
+              mem_limit: 4g
+              cpus: 2.5
+          EOF
+          results="$RUNNER_TEMP/profile-results"
+          mkdir -p "$results"
+          trap 'docker compose -f compose.yml -f "$limits" logs --tail=80 db || true; docker compose -f compose.yml -f "$limits" down -v || true' EXIT
+          import_compose() { docker compose -f compose.import.yml -f "$limits" "$@"; }
+          server_compose() { docker compose -f compose.yml -f "$limits" "$@"; }
+          sql() { server_compose exec -T db psql -v ON_ERROR_STOP=1 -XAt -U postgres -d regional "$@"; }
+          record_profile() {
+            local name="$1"
+            server_compose exec -T db sh /app/resource-profile.sh profile | tee "$results/$name-profile.txt"
+            sql -c "SELECT name,setting,COALESCE(unit,'') FROM pg_settings WHERE name IN
+              ('shared_buffers','effective_cache_size','work_mem','maintenance_work_mem','autovacuum_work_mem',
+              'random_page_cost','effective_io_concurrency','max_parallel_workers',
+              'max_parallel_workers_per_gather','max_parallel_maintenance_workers',
+              'fsync','full_page_writes','synchronous_commit','autovacuum') ORDER BY name" | tee "$results/$name-settings.txt"
+            python3 verify_postgres_profile.py "$results/$name-profile.txt" "$results/$name-settings.txt"
+          }
+          import_compose up -d --wait db
+          record_profile automatic
+          grep -qx 'effective_memory_mib=4096' "$results/automatic-profile.txt"
+          grep -qx 'effective_cpu_count=2' "$results/automatic-profile.txt"
+          grep -qx 'shared_buffers=512MB' "$results/automatic-profile.txt"
+          grep -qx 'random_page_cost=1.1' "$results/automatic-profile.txt"
+          sql -c "SELECT PostGIS_Full_Version()" | grep -q POSTGIS
+          sql -c "CREATE TABLE profile_sentinel (id integer primary key); INSERT INTO profile_sentinel VALUES(42);"
+          # Server lifecycle only, same named volume, explicit tuning wins.
+          export REGION_PG_SHARED_BUFFERS=192MB REGION_PG_WORK_MEM=3MB
+          server_compose up -d --wait --force-recreate db
+          record_profile override
+          grep -qx 'shared_buffers=192MB' "$results/override-profile.txt"
+          grep -qx 'work_mem=3MB' "$results/override-profile.txt"
+          sql -c "SELECT id FROM profile_sentinel" | grep -qx 42
+          sql -c "SELECT bool_and(source='command line') FROM pg_settings WHERE name IN ('shared_buffers','work_mem','effective_cache_size','random_page_cost')" | grep -qx t
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: postgres-auto-profile
+          path: ${{ runner.temp }}/profile-results/

@@ -24,10 +24,10 @@ def wms(b,path=P):
     return call(b,path+'/wms?'+q)[1]
 
 @contextlib.contextmanager
-def server(root,mode,manual=False,public=False):
+def server(root,mode,manual=False,public=False,auto=False):
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     b=f'http://127.0.0.1:{port}'; env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
-    env.update(MAP_TILE_TEST_POSTGIS_DSN=DSN,MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_AI_ENABLE='0',MAP_POSTGIS_QUERY_CACHE_MODE=mode,MAP_POSTGIS_QUERY_CACHE_TTL_SECS='30',MAP_DISK_TILE_CACHE_MODE='off',MAP_POSTGIS_PARENT_ZOOM='off',MAP_MANUAL_SQL='1' if manual else '0',MAP_PUBLIC_VIEWER='1' if public else '0')
+    env.update(MAP_TILE_TEST_POSTGIS_DSN=DSN,MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_AI_ENABLE='0',MAP_POSTGIS_QUERY_CACHE_MODE=mode,MAP_POSTGIS_QUERY_CACHE_TTL_SECS='30',MAP_DISK_TILE_CACHE_MODE='off',MAP_POSTGIS_PARENT_ZOOM='off',MAP_MANUAL_SQL='1' if manual else '0',MAP_PUBLIC_VIEWER='1' if public else '0',MAP_POSTGIS_AUTO_BATCH='1' if auto else '0')
     # Public viewer deliberately cannot start with project storage enabled.
     # Exercise its actual HTTP guard in a valid public configuration.
     if public:env.pop('MAP_PROJECTS_DIR')
@@ -52,16 +52,32 @@ red=[1,0,0,1];blue=[0,0,1,1]
 with tempfile.TemporaryDirectory() as d:
     root=pathlib.Path(d);(root/'projects').mkdir()
     (root/'base.geojson').write_text('{"type":"FeatureCollection","features":[]}')
-    (root/'config.json').write_text(json.dumps({'renderer':'cpu','view':{'lon':0,'lat':0,'zoom':0},'layers':[{'id':'base','title':'Base','kind':'geojson','path':'base.geojson','style':{'point':red,'radius':5}}], 'catalog':{'sources':[{'id':'fixture','title':'Read only','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':[{'id':t,'schema':'map_tile_test','table':t,'geometry_column':'geom'} for t in ('query_group','parent_dense')]}]}}))
+    table_refs=[{'id':t,'schema':'map_tile_test','table':t,'geometry_column':'geom'} for t in ('query_group','parent_dense','overview_polygons')]
+    configured=[{'id':id,'title':id,'kind':'postgis','style':{'point':c,'radius':5},'postgis_simplify_m':m}
+        for id,c,m in [('configured-red',red,2),('configured-blue',blue,2),('configured-other',blue,3)]]
+    configured += [{'id':id,'title':id,'kind':'postgis','style':{'fill':c,'generalize':True,
+          'generalization':{'max_zoom':13,'min_polygon_bbox_px2':1,'aggregate_buildings':False}},'postgis_simplify_m':5}
+        for id,c in [('coarse-large',red),('coarse-small',blue)]]
+    (root/'config.json').write_text(json.dumps({'renderer':'cpu','view':{'lon':0,'lat':0,'zoom':0},
+        'layers':[{'id':'base','title':'Base','kind':'geojson','path':'base.geojson','style':{'point':red,'radius':5}}]+configured,
+        'catalog':{'sources':[{'id':id,'title':id,'dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':table_refs}
+                for id in ('fixture','other_fixture')],
+            'trees':[{'source_id':'fixture','table_id':'query_group','nodes':[
+                {'kind':'layer','layer_id':id,'filter':eq('category',category)}
+                for id,category in [('configured-red','red'),('configured-blue','blue'),('configured-other','blue')]]},
+                {'source_id':'fixture','table_id':'overview_polygons','nodes':[
+                    {'kind':'layer','layer_id':id,'filter':eq('id',feature)}
+                    for id,feature in [('coarse-large','P'),('coarse-small','S')]]}]}}))
     source={'kind':'catalog','id':'source','source_id':'fixture','table_id':'query_group'}
     draft={'title':'Shared query','view':{'lon':0,'lat':0,'zoom':0},'sources':[source], 'nodes':[{'kind':'group','id':'query','title':'Shared query','query_source_id':'source','filter':eq('enabled',True),'children':[node('red',red,eq('category','red')),node('blue',blue,{'op':'and','children':[{'op':'gte','column':'score','value':5},{'op':'is_null','column':'note'}]})]}]}
     def install(b,p,data):
         r=obj(b,p,'POST',{'title':data['title'],'clone_configured':False})
         return obj(b,p,'PUT',data,r['revision'])
     def stats(b,p=P):return obj(b,p+'/healthz')['postgis_query_cache']
-    def count_native():
+    def count_native(table='query_group'):
         if len(sys.argv)<4:return None
-        sql="SELECT COALESCE(sum(calls),0) FROM pg_stat_statements WHERE query LIKE '%WITH search AS MATERIALIZED%' AND query LIKE '%map_tile_test%query_group%'"
+        assert table in ('query_group','overview_polygons')
+        sql=f"SELECT COALESCE(sum(calls),0) FROM pg_stat_statements WHERE query LIKE '%WITH search AS MATERIALIZED%' AND query LIKE '%map_tile_test%{table}%'"
         return int(subprocess.check_output(['docker','exec',sys.argv[3],'psql','-XAt','-U','postgres','-d','map_test','-c',sql],text=True).strip())
     with server(root,'off') as b:
         active=install(b,P,draft)
@@ -138,8 +154,172 @@ with tempfile.TemporaryDirectory() as d:
         ui={'title':'Query group browser','sources':[source],'nodes':[],'view':{'lon':0,'lat':0,'zoom':0}}
         install(b,'/api/projects/query-browser',ui)
         if len(sys.argv)>2:subprocess.run(['node',str(ROOT/'tests/query_group_browser_smoke.mjs'),b,sys.argv[2]],cwd=ROOT,check=True,timeout=120)
-    with server(root,'read-write',manual=True,public=True) as b:
+    # Independent queries with two separately declared project aliases, no
+    # query group authored. Same authorized table + DSN and source catalog ID.
+    ordinary_path='/api/projects/ordinary-auto'
+    ordinary=copy.deepcopy(draft);ordinary['nodes'][0].pop('query_source_id')
+    ordinary['sources'].append({**source,'id':'other-alias'})
+    ordinary['nodes'][0]['children'][1]['source_id']='other-alias'
+    # Same common source zoom filter; exact JSON strings and SQL null
+    # semantics remain in the native query, not Rust membership comparisons.
+    common_zoom={'field':'category','default_range':[0,22],'categories':{'red':[1,22]}}
+    same_zoom=[{'id':name,'style':{'point':c,'radius':5,'feature_zoom':copy.deepcopy(common_zoom)}}
+               for name,c in [('red',red),('blue',blue)]]
+    other_zoom=copy.deepcopy(same_zoom);other_zoom[1]['style']['feature_zoom']['categories']={'blue':[1,22]}
+    assert other_zoom[0]['style']['feature_zoom']!=other_zoom[1]['style']['feature_zoom']
+    root_uri='/composite/0/0/0.png?layers=configured-red,configured-blue&renderer=cpu'
+    root_different='/composite/0/0/0.png?layers=configured-red,configured-other&renderer=cpu'
+
+    # Real overview polygon source: exact coarse bbox-area SQL from the
+    # style must never accidentally be dropped by automatic membership.
+    z=10;n=1<<z
+    x=int((37.60+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(55.705)))/math.pi)/2*n)
+    root_coarse=f'/composite/{z}/{x}/{y}.png?layers=coarse-large,coarse-small&renderer=cpu'
+    diff_authority=copy.deepcopy(ordinary);diff_authority['sources'][1]['source_id']='other_fixture'
+    # Eight separate thematic layer aliases and overlapping predicates.
+    # Cache and saved PNG paths are disabled; all timings include actual
+    # native PostGIS reads, CPU source parsing and compositing.
+    heavy_path='/api/projects/auto-many-thematic'
+    heavy={'title':'Many thematic layers','view':{'lon':0,'lat':0,'zoom':0},'sources':[],'nodes':[]}
+    predicates=[eq('category','red'),eq('enabled',True),{'op':'is_null','column':'note'},eq('id','a'),
+                {'op':'gte','column':'score','value':5},eq('enabled',False),eq('id','d'),{'op':'is_null','column':'category'}]
+    for i,filter in enumerate(predicates):
+        alias='theme-src-'+str(i);heavy['sources'].append({**source,'id':alias})
+        layer=node('theme-'+str(i),[i/8,0.5,1-i/8,1],filter);layer['source_id']=alias
+        heavy['nodes'].append(layer)
+    def bench(b,expected):
+        import statistics
+        times=[];result=None
+        body={'layers':[{'id':n['id'],'opacity':1} for n in heavy['nodes']],'renderer':'cpu'}
+        for _ in range(3):
+            native=count_native();before=stats(b,heavy_path);t=time.perf_counter()
+            data=call(b,heavy_path+'/composite/0/0/0.png','POST',body)[1]
+            times.append((time.perf_counter()-t)*1000)
+            end=stats(b,heavy_path)
+            assert end['queries_started']-before['queries_started']==expected,(before,end)
+            assert end['queries_completed']-before['queries_completed']==expected,(before,end)
+            if native is not None:assert count_native()-native==expected
+            if result is None:result=data
+            else:assert result==data
+        print('Actual thematic batch benchmark',expected,'spatial SELECTs, median request ms',round(statistics.median(times),2))
+        return result,times
+    with server(root,'off',auto=False) as b:
+        install(b,ordinary_path,ordinary)
+        install(b,'/api/projects/auto-other-authority',diff_authority)
+        install(b,heavy_path,heavy)
+        independent_many,before_times=bench(b,8)
+        start=stats(b,ordinary_path);native=count_native()
+        independent=shared(b,ordinary_path)
+        assert stats(b,ordinary_path)['queries_completed']-start['queries_completed']==2
+        if native is not None:assert count_native()-native==2
+        independent_wms=wms(b,ordinary_path)
+        independent_leaf={id:call(b,ordinary_path+'/tiles/'+id+'/0/0/0.png?renderer=cpu')[1] for id in ('red','blue')}
+        independent_zoom=shared(b,ordinary_path,same_zoom)
+        independent_other_zoom=shared(b,ordinary_path,other_zoom)
+        native=count_native()
+        independent_root=call(b,root_uri)[1]
+        if native is not None:assert count_native()-native==2
+        independent_root_diff=call(b,root_different)[1]
+        coarse_native=count_native('overview_polygons');independent_coarse=call(b,root_coarse)[1]
+        if coarse_native is not None:assert count_native('overview_polygons')-coarse_native==2
+        assert Image.open(io.BytesIO(independent_coarse)).convert('RGBA').getchannel('A').getbbox()
+        independent_authority=shared(b,'/api/projects/auto-other-authority')
+    with server(root,'off',auto=True) as b:
+        assert stats(b,ordinary_path)['auto_batch'] is True
+        batched_many,after_times=bench(b,1);assert batched_many==independent_many
+        import statistics
+        print('Eight thematic layers actual native spatial queries 8→1, median speedup',round(statistics.median(before_times)/statistics.median(after_times),2))
+        start=stats(b,ordinary_path);native=count_native()
+        assert shared(b,ordinary_path)==independent
+        end=stats(b,ordinary_path)
+        assert end['queries_started']-start['queries_started']==1 and end['batch_queries_completed']==1,(start,end)
+        if native is not None:assert count_native()-native==1
+        start=stats(b,ordinary_path);native=count_native()
+        assert wms(b,ordinary_path)==independent_wms
+        assert stats(b,ordinary_path)['queries_completed']-start['queries_completed']==1
+        if native is not None:assert count_native()-native==1
+        for id,expected in independent_leaf.items():
+            assert call(b,ordinary_path+'/tiles/'+id+'/0/0/0.png?renderer=cpu')[1]==expected
+        start=stats(b,ordinary_path);native=count_native()
+        assert shared(b,ordinary_path,same_zoom)==independent_zoom
+        assert stats(b,ordinary_path)['queries_completed']-start['queries_completed']==1
+        if native is not None:assert count_native()-native==1
+        start=stats(b,ordinary_path);native=count_native()
+        assert shared(b,ordinary_path,other_zoom)==independent_other_zoom
+        assert stats(b,ordinary_path)['queries_completed']-start['queries_completed']==2
+        if native is not None:assert count_native()-native==2
+        # Root registered configured layers: common native simplification
+        # batches; different tolerance falls back to two exact SQL queries.
+        start=obj(b,'/healthz')['postgis_query_cache'];native=count_native()
+        assert call(b,root_uri)[1]==independent_root
+        end=obj(b,'/healthz')['postgis_query_cache']
+        assert end['queries_completed']-start['queries_completed']==1
+        if native is not None:assert count_native()-native==1
+        start=end;native=count_native()
+        assert call(b,root_different)[1]==independent_root_diff
+        assert obj(b,'/healthz')['postgis_query_cache']['queries_completed']-start['queries_completed']==2
+        if native is not None:assert count_native()-native==2
+        # Active coarse polygon threshold excludes batching; compare the
+        # exact image with the same independent SQL/style path.
+        start=obj(b,'/healthz')['postgis_query_cache'];coarse_native=count_native('overview_polygons')
+        assert call(b,root_coarse)[1]==independent_coarse
+        cstats=obj(b,'/healthz')['postgis_query_cache']
+        assert cstats['queries_completed']-start['queries_completed']==2
+        assert cstats['batch_queries_started']==start['batch_queries_started']
+        if coarse_native is not None:assert count_native('overview_polygons')-coarse_native==2
+        # Different separately registered authority cannot be combined, even
+        # when the actual fixture uses the same DSN and physical table.
+        p='/api/projects/auto-other-authority';native=count_native()
+        assert shared(b,p)==independent_authority
+        assert stats(b,p)['queries_completed']==2 and stats(b,p)['batch_queries_started']==0
+        if native is not None:assert count_native()-native==2
+        # Invalid sibling predicate never poisons valid layers: union falls
+        # back and the existing explicit partial-preview diagnostic omits only
+        # the invalid child. No raw membership can bypass catalog filtering.
+        broken=copy.deepcopy(ordinary)
+        broken['nodes'][0]['children'][1]['filter']=eq('unknown_column','x')
+        broken_path='/api/projects/auto-broken'
+        install(b,broken_path,broken)
+        native=count_native()
+        headers,partial=call(b,broken_path+'/composite/0/0/0.png','POST',
+             {'layers':[{'id':'red'},{'id':'blue'}],'renderer':'cpu','recover_sources':True})
+        assert headers.get('x-map-partial')=='true' and headers.get('x-map-diagnostic')
+        color(partial,(-95,-25),(255,0,0,255));color(partial,(-15,-25),(0,0,0,0))
+        bs=stats(b,broken_path)
+        assert bs['batch_fallbacks']==1 and bs['queries_started']==3 and bs['queries_completed']==1,bs
+        if native is not None:assert count_native()-native==1
+        # Dense union budget fallback; both independent source reads still valid.
+        p='/api/projects/dense-plain';assert shared(b,p)==raw_dense
+        ds=stats(b,p);assert ds['queries_started']==3 and ds['queries_completed']==2 and ds['batch_fallbacks']==1,ds
+        # Explicit groups remain supported while automatic grouping enabled.
+        start=stats(b);native=count_native();assert shared(b)==after
+        assert stats(b)['queries_completed']-start['queries_completed']==1
+        if native is not None:assert count_native()-native==1
+    with server(root,'read-write',auto=True) as b:
+        start=stats(b,ordinary_path);assert shared(b,ordinary_path)==independent
+        end=stats(b,ordinary_path)
+        assert end['queries_completed']-start['queries_completed']==1 and end['entries']==2,end
+        edited=[{'id':'red','style':{'point':[0,1,0,1],'radius':5}},{'id':'blue'}]
+        start=end;green=shared(b,ordinary_path,edited)
+        color(green,(-95,-25),(0,255,0,255))
+        assert stats(b,ordinary_path)['queries_completed']==start['queries_completed']
+        # Explicit fresh bypasses both reads and batching, preserving results.
+        native=count_native();start=stats(b,ordinary_path)
+        fresh=call(b,ordinary_path+'/composite/0/0/0.png','POST',{'layers':[{'id':'red'},{'id':'blue'}],
+            'renderer':'cpu','recover_sources':True,'fresh':True})[1]
+        assert fresh==independent
+        assert stats(b,ordinary_path)['queries_completed']-start['queries_completed']==2
+        if native is not None:assert count_native()-native==2
+        # A filter revision still gets separate correct cached source identity.
+        current=obj(b,ordinary_path);changed=copy.deepcopy(current['active'])
+        changed['nodes'][0]['filter']=eq('enabled',False)
+        obj(b,ordinary_path,'PUT',changed,current['revision'])
+        start=stats(b,ordinary_path);updated=shared(b,ordinary_path)
+        assert updated==after and stats(b,ordinary_path)['queries_completed']-start['queries_completed']==1
+    with server(root,'read-write',manual=True,public=True,auto=True) as b:
         assert obj(b,'/healthz')['public_viewer'] is True
+        assert obj(b,'/healthz')['postgis_query_cache']['auto_batch'] is False
         call(b,P+'/manual-query/validate','POST',{'source_alias':'source','sql':'SELECT * FROM map_tile_test.query_group'},want=403)
     print('MANUAL SQL-WHERE PASS: explicit private opt-in, disabled/public rejected, validated CTE typed predicate, hostile SQL blocked, no caller SQL execution or project mutation, native grouped rendering')
     print('QUERY GROUP PASS: native shared SQL, exact independent PNG/WMS, typed NULL/group predicates, source confinement, dense fallback, cache partitions and group filter invalidation')
+    print('AUTOMATIC POSTGIS BATCH PASS: ordinary aliases and configured root, actual 2→1 SQL, common zoom/simplification, exact XYZ/WMS/PNG, dense fallback, authority/zoom/tolerance boundaries, style cache and fresh')

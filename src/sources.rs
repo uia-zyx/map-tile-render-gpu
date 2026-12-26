@@ -498,12 +498,26 @@ fn spatial_query_with_native_bounds(schema:&str,table:&str,geom:&str,predicate:O
     spatial_query_with_members(schema,table,geom,predicate,simplify_parameter,native_bounds,None)
 }
 fn spatial_query_with_members(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>)->String{
+    spatial_query_projected(schema,table,geom,predicate,simplify_parameter,native_bounds,members,None,None)
+}
+fn spatial_query_projected(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<usize>)->String{
     let membership=members.map(|v|format!(", '_query_members', jsonb_build_array({v})")).unwrap_or_default();
     let filter = predicate.map(|p| format!(" AND {p}")).unwrap_or_default();
     // Native 2D topology is separate from unchanged full renderer GeoJSON.
     // Validity is evaluated once per raw parent fill; flags=0 avoids notices.
     let native=if native_bounds {format!(r#", '_native_bounds', jsonb_build_array(ST_XMin(Box3D(t."{geom}")),ST_YMin(Box3D(t."{geom}")),ST_XMax(Box3D(t."{geom}")),ST_YMax(Box3D(t."{geom}"))), '_native_valid', CASE WHEN ST_NDims(t."{geom}")=2 AND GeometryType(t."{geom}") IN ('POINT','LINESTRING','POLYGON','MULTIPOINT','MULTILINESTRING','MULTIPOLYGON') THEN ST_IsValid(t."{geom}",0) ELSE false END, '_native_ewkb', CASE WHEN ST_NDims(t."{geom}")=2 AND GeometryType(t."{geom}") IN ('LINESTRING','POLYGON','MULTIPOINT','MULTILINESTRING','MULTIPOLYGON') THEN replace(encode(ST_AsEWKB(t."{geom}"),'base64'),chr(10),'') ELSE NULL END"#)}else{String::new()};
     let geos=if native_bounds {", postgis_geos_version()"}else{""};
+    // Never call to_jsonb on the entire row when the catalog supplied
+    // column metadata: that converts the full geometry to JSON before removing
+    // it, even though a simplified geometry is already selected separately.
+    let properties=properties.map(|cols|{
+        let columns=cols.iter().filter(|c|c.as_str()!=geom).map(|c|format!(r#"t."{}""#,c.replace('"',"\"\""))).collect::<Vec<_>>();
+        if columns.is_empty(){"'{}'::jsonb".to_owned()}else{format!("(SELECT to_jsonb(props.*) FROM (SELECT {}) AS props)",columns.join(", "))}
+    }).unwrap_or_else(||"to_jsonb(t)-$6::text".to_owned());
+    // Keep $6 typed/bound even for a projected attribute row. Only the exact
+    // configured name is excluded; aliases never enter untrusted SQL.
+    let properties=format!("({properties}) - $6::text");
+    let min_bbox=min_bbox_parameter.map(|p|format!(r#" AND ((ST_XMax(Box3D(t."{geom}")) - ST_XMin(Box3D(t."{geom}"))) * (ST_YMax(Box3D(t."{geom}")) - ST_YMin(Box3D(t."{geom}"))) >= ${p}::float8 OR ST_XMin(Box3D(t."{geom}")) < -20037500 OR ST_XMax(Box3D(t."{geom}")) > 20037500)"#)).unwrap_or_default();
     let geometry = match simplify_parameter {
         Some(i) => format!(r#"ST_SimplifyPreserveTopology(t."{geom}",${i}::float8)"#),
         None => format!(r#"t."{geom}""#),
@@ -521,11 +535,11 @@ matched AS MATERIALIZED (
   SELECT jsonb_build_object(
     'type','Feature',
     'geometry',ST_AsGeoJSON(ST_Transform({geometry},4326),9,0)::jsonb,
-    'properties',to_jsonb(t)-$6::text{native}{membership}
+    'properties',{properties}{native}{membership}
   ) AS feature
   FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
   WHERE t."{geom}" && ST_Envelope(s.bounds)
-    AND ST_Intersects(t."{geom}",s.bounds){filter}
+    AND ST_Intersects(t."{geom}",s.bounds){filter}{min_bbox}
   LIMIT $7
 ),
 stats AS (
@@ -617,7 +631,7 @@ pub async fn postgis_geojson_zoom_data(
     dsn:&str, table:&str, geometry_column:&str, bbox:[f64;4],
     zoom:Option<(&crate::geometry::FeatureZoom,u8)>,
 )->Result<PostgisTileData>{
-    postgis_geojson_impl(dsn, table, geometry_column, bbox, None, zoom, None,false,None).await
+    postgis_geojson_impl(dsn, table, geometry_column, bbox, None, zoom, None,false,None,None).await
 }
 
 /// Fetch a configured catalog table through the inherited, typed filter.
@@ -678,23 +692,41 @@ pub async fn postgis_geojson_filtered_zoom_simplified_data(
         bbox,
         Some((table, filter)),
         zoom,
-        simplify_m,false,None,
+        simplify_m,false,None,None,
     )
     .await
+}
+/// Render-only coarse polygon extent pushdown; the caller must derive the
+/// threshold from the effective style. Native 3857 polygon metadata gates it.
+pub async fn postgis_overview_data(dsn:&str,table:&TableRef,bbox:[f64;4],filter:Option<&FilterExpr>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>,min_bbox_area_m2:Option<f64>)->Result<PostgisTileData>{
+    let relation=format!("{}.{}",table.schema,table.table);
+    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,false,None,min_bbox_area_m2).await
 }
 /// Bounded raw parent read. Native envelope, validity and EWKB are internal; no
 /// simplification or feature-zoom predicate is applied. Static catalog filters remain.
 pub async fn postgis_parent_data(dsn:&str,table:&str,geom:&str,bbox:[f64;4],catalog_filter:Option<(&TableRef,Option<&FilterExpr>)>)->Result<PostgisTileData>{
-    postgis_geojson_impl(dsn,table,geom,bbox,catalog_filter,None,None,true,None).await
+    postgis_geojson_impl(dsn,table,geom,bbox,catalog_filter,None,None,true,None,None).await
+}
+/// A complete overview block still selects by original native geometry and
+/// carries original EWKB for membership proofs. Only renderer output is the
+/// exact configured ST_SimplifyPreserveTopology result (same bound tolerance
+/// as the direct child query); callers fence that tolerance in block identity.
+pub async fn postgis_parent_simplified_data(dsn:&str,table:&TableRef,bbox:[f64;4],filter:Option<&FilterExpr>,simplify_m:f64)->Result<PostgisTileData>{
+    let relation=format!("{}.{}",table.schema,table.table);
+    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),None,Some(simplify_m),true,None,None).await
 }
 /// Read a bounded union of exact, typed child predicates in one native indexed
 /// spatial SELECT. SQL, not JSON comparisons in Rust, computes membership
 /// (including SQL NULL, text collation, UUID and numeric semantics). The
 /// caller must remove the private feature member before public rendering.
-pub async fn postgis_group_geojson(dsn:&str,table:&TableRef,bbox:[f64;4],filters:&[Option<FilterExpr>])->Result<PostgisTileData>{
+pub async fn postgis_group_geojson(dsn:&str,table:&TableRef,bbox:[f64;4],filters:&[Option<FilterExpr>],
+    zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>)->Result<PostgisTileData>{
     ensure!((2..=8).contains(&filters.len()),"invalid query group batch size");
     let relation=format!("{}.{}",table.schema,table.table);
-    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,None)),None,None,false,Some(filters)).await
+    // Shared selection and tolerance are applied by the same SQL builder as
+    // an ordinary exact layer read. The caller proves identical contracts and
+    // excludes an effective coarse bbox threshold.
+    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,None)),zoom,simplify_m,false,Some(filters),None).await
 }
 async fn postgis_geojson_impl(
     dsn: &str,
@@ -706,6 +738,7 @@ async fn postgis_geojson_impl(
     simplify_m: Option<f64>,
     native_bounds:bool,
     group_filters:Option<&[Option<FilterExpr>]>,
+    min_bbox_area_m2:Option<f64>,
 ) -> Result<PostgisTileData> {
     use crate::source_failure::{driver_failure,DriverPhase,SourceFailure,SourceFailureKind};
     validate_bbox(bbox, true)?;
@@ -740,7 +773,7 @@ async fn postgis_geojson_impl(
         tx.batch_execute("SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;")
             .await.map_err(|e| driver_failure(e,DriverPhase::Metadata,"PostGIS transaction configuration failed"))?;
         let selection=zoom_selection(zoom);
-        let (srid, compiled, columns, members) = if let Some((metadata_ref,filter))=catalog_filter {
+        let (srid, compiled, columns, members, text_columns, polygon_native) = if let Some((metadata_ref,filter))=catalog_filter {
             let metadata=catalog::inspect_table(&tx,metadata_ref).await?;
             let compiled=filter.map(|f|catalog::compile_filter(f,&metadata,9)).transpose().map_err(|_|SourceFailure(SourceFailureKind::InvalidFilter))?;
             let mut first=9+compiled.as_ref().map_or(0,|c|c.parameters.len());
@@ -750,8 +783,12 @@ async fn postgis_geojson_impl(
                 first+=c.as_ref().map_or(0,|v|v.parameters.len());
                 members.push(c);
             }
+            // Exact SQL text equality is equivalent to renderer JSON-string
+            // equality for native TEXT/VARCHAR (not CHAR, domains or numbers).
+            let text_columns=metadata.columns.iter().filter(|c|c.kind==catalog::ColumnKind::Text && (c.pg_type=="text"||c.pg_type.starts_with("character varying"))).map(|c|c.name.clone()).collect::<Vec<_>>();
+            let polygon_native=metadata.srid==3857 && matches!(metadata.geometry_type.to_ascii_uppercase().as_str(),"POLYGON"|"MULTIPOLYGON");
             let columns=metadata.columns.into_iter().map(|c|c.name).collect::<Vec<_>>();
-            (metadata.srid,compiled,columns,members)
+            (metadata.srid,compiled,columns,members,text_columns,polygon_native)
         }else{
             let row = match tx.query_opt("SELECT srid FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3",
                 &[&schema, &table, &geom]).await.map_err(|e|driver_failure(e,DriverPhase::Metadata,"PostGIS geometry metadata unavailable"))?{
@@ -762,7 +799,7 @@ async fn postgis_geojson_impl(
                 ensure!(!rows.is_empty(),"PostGIS feature zoom columns unavailable");
                 rows.iter().map(|r|r.try_get::<_,String>(0).map_err(|_|anyhow!("PostGIS invalid column metadata"))).collect::<Result<Vec<_>>>()?
             }else{Vec::new()};
-            (row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?,None,columns,Vec::new())
+            (row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?,None,columns,Vec::new(),Vec::new(),false)
         };
         ensure!(srid > 0, "configured PostGIS geometry must declare a positive SRID");
         ensure!(simplify_m.is_none() || srid == 3857, "PostGIS overview simplification requires EPSG:3857");
@@ -794,9 +831,17 @@ async fn postgis_geojson_impl(
                 // The renderer only categorizes JSON strings, not numbers,
                 // booleans, arrays, objects or null. C collation preserves
                 // exact string equality even in nondeterministic DB locales.
-                predicates.push(format!(r#"(COALESCE((CASE WHEN jsonb_typeof({property})='string' THEN ({property} #>> '{{}}') END) COLLATE "C" = ANY(${at}::text[]),false) <> ${}::bool)"#,at+1));
                 params.push(&selection.exceptions);
-                params.push(&selection.default);
+                if let Some(column)=text_columns.iter().find(|c|**c==selection.field && c.as_str()!=geom) {
+                    let column=column.replace('"',"\"\"");
+                    let matches=format!(r#"t."{column}"::text COLLATE "C" = ANY(${at}::text[])"#);
+                    // A positive WHERE can use a matching btree expression;
+                    // a negative default must retain NULL as visible.
+                    predicates.push(if selection.default{format!("({matches}) IS NOT TRUE")}else{format!("({matches})")});
+                }else{
+                    predicates.push(format!(r#"(COALESCE((CASE WHEN jsonb_typeof({property})='string' THEN ({property} #>> '{{}}') END) COLLATE "C" = ANY(${at}::text[]),false) <> ${}::bool)"#,at+1));
+                    params.push(&selection.default);
+                }
             }
         }
         let predicate=predicates.join(" AND ");
@@ -805,7 +850,11 @@ async fn postgis_geojson_impl(
             params.push(tolerance);
             at
         });
-        let query=spatial_query_with_members(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,native_bounds,(!membership.is_empty()).then_some(membership_sql.as_str()));
+        let min_bbox_parameter=min_bbox_area_m2.as_ref().filter(|v|polygon_native && simplify_m.is_some() && v.is_finite() && **v>0.).map(|min|{
+            let at=params.len()+1;params.push(min);at
+        });
+        let properties=catalog_filter.is_some().then_some(columns.as_slice());
+        let query=spatial_query_projected(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,native_bounds,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter);
         metadata_stage.finish("ok");
         let query_stage=crate::observability::Stage::start("postgis_query");
         let row=tx.query_one(&query,&params)
@@ -1202,6 +1251,11 @@ mod tests {
         assert!(reduced.contains(r#"ST_Intersects(t."geom",s.bounds)"#));
         assert!(reduced.contains(r#"t."kind"=$9::text"#));
         assert!(!sql.contains("ST_SimplifyPreserveTopology"));
+        let projected=spatial_query_projected("public","places","geom",None,Some(9),false,None,Some(&["id".into(),"props".into(),"geom".into()]),Some(10));
+        assert!(projected.contains(r#"SELECT to_jsonb(props.*) FROM (SELECT t."id", t."props") AS props"#));
+        assert!(!projected.contains("to_jsonb(t)"));
+        assert!(projected.contains(r#"ST_XMax(Box3D(t."geom"))"#));
+        assert!(projected.contains(">= $10::float8"));
     }
 
     fn has_cli(program: &str) -> bool {
@@ -1497,6 +1551,17 @@ mod tests {
         let again=postgis_geojson_filtered(&dsn,&polygon,bbox,Some(&polygon_filter)).await.unwrap();
         assert_eq!(detail.to_string(),again.to_string());
         assert!(postgis_geojson_filtered_zoom_simplified_data(&dsn,&polygon,bbox,None,None,Some(f64::NAN)).await.is_err());
+        // Fixture has one small polygon in the same source tile. A native
+        // threshold must only omit it, not alter the retained geometry or
+        // properties (including an actual column named like the SQL alias).
+        let all=postgis_geojson_filtered_zoom_simplified_data(&dsn,&polygon,bbox,None,None,Some(60.)).await.unwrap().geojson;
+        let retained=postgis_overview_data(&dsn,&polygon,bbox,None,None,Some(60.),Some(1_000_000.)).await.unwrap().geojson;
+        let GeoJson::FeatureCollection(all)=all else{panic!("collection required")};
+        let GeoJson::FeatureCollection(retained)=retained else{panic!("collection required")};
+        assert_eq!(all.features.len(),2);
+        assert_eq!(retained.features.len(),1);
+        assert_eq!(retained.features[0],*all.features.iter().find(|f|f.property("id")==Some(&serde_json::json!("P"))).unwrap());
+        assert_eq!(retained.features[0].property("props"),Some(&serde_json::json!("attribute")));
         let wgs84=TableRef{table:"overview_wgs84".into(),..polygon};
         let err=postgis_geojson_filtered_zoom_simplified_data(&dsn,&wgs84,bbox,None,None,Some(60.)).await.err().unwrap();
         assert!(err.to_string().contains("EPSG:3857"));

@@ -129,3 +129,34 @@ all geometries or all DB/GEOS versions.
   Never fetch a whole planet's raw geometry at z1.
 - Explicit full-region asynchronous preparation with progress and cancellation,
   automatic finer block subdivision after density limits, and UI controls.
+
+## Bounded multiband hierarchy (optional)
+
+The same variable accepts strictly increasing starts, for example
+`MAP_POSTGIS_PARENT_ZOOM=1,4,8,12,14` with
+`MAP_POSTGIS_PARENT_MAX_ZOOM=20`. Its bands are 1–3, 4–7, 8–11, 12–13,
+14–20. A single number retains the original detailed-band contract and names.
+Low bands use 32/128/256 px parent halos rather than an unbounded shared
+halo; detail retains 1200 px. A complete block must cover the exact request
+rectangle (including all style/label/search padding). A composite request with
+a large shared halo may not fit a coarse block; its exact online query is
+retained rather than performing an unnecessarily broad parent fetch.
+
+Each coarse preparation gets a two-second total deadline. A density/budget
+rejection may attempt one deterministic smaller ancestor along the requested
+path; this also has bounded coverage and must be complete before reuse.
+Neither an incomplete deposit nor geometry generalized for a different
+tolerance may serve any child. Native membership remains exact. A configured
+catalog overview whose maximum zoom is below 14 can cache the SQL renderer's
+exact simplification result with its original native membership geometry;
+the exact tolerance and region halo are in the disk identity. Detailed raw
+blocks never share this identity. The source refresh, epoch, TTL, and bounded
+disk/RAM quotas continue to apply across all bands. At each band start the
+composite still prepares enabled later-visible sources; its UI draws only
+the currently eligible layers. This is demand-driven and does not guarantee
+cache completeness for a whole country or planet.
+
+Health adds `bands`, `adaptive_loads`, `adaptive_hits`,
+`uncovered_fallbacks`, and `probe_timeouts` under
+`postgis_query_cache.parent`. Distinguish wide-request fallbacks and incomplete
+dense regions from verified child reuse. No new indexes or database import.

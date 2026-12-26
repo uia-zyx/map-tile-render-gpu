@@ -35,7 +35,7 @@ jobs:
           # Serving without an activated generation fails clearly and never imports.
           if docker compose run --rm --no-deps -T renderer > "$dir/unready.log" 2>&1; then exit 1; fi
           grep -q 'No validated active regional generation' "$dir/unready.log"
-          docker compose -f compose.import.yml run --rm --build -T importer
+          OSM_CACHE_MB=auto OSM_THREADS=auto docker compose -f compose.import.yml run --rm --build -T importer
           docker compose -f compose.import.yml run --rm --no-deps -T --entrypoint python3 importer -m unittest -v test_regional_data
           state() { docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT manifest FROM region_control.active'; }
           generation() { state | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])'; }
@@ -256,6 +256,15 @@ jobs:
           img.save(Path(sys.argv[1])/"flat-node-building.png")
           PY
           echo 'Large import opt-in: actual disk preflight, temporary flat nodes, exact PBF bytes and rendered building verified.'
+          # Full real Tula oblast (not the small city extract or synthetic data):
+          # compare actual SQL execution plans and retained output at coarse zoom.
+          /usr/bin/python3 ../tools/start_renderer.py --example --stop --project-name "$COMPOSE_PROJECT_NAME"
+          export OSM_PBF="$dir/tula.osm.pbf" DEM_MODE=off IMPORT_MODE=replace OSM_NODE_STORE=postgres
+          docker compose -f compose.import.yml run --rm -T importer
+          oblast=$(generation)
+          docker compose up -d --no-deps --force-recreate renderer
+          for i in {1..120}; do curl -fsS localhost:18082/healthz >/dev/null && break; sleep 2; done
+          /usr/bin/python3 overview_performance_smoke.py "$oblast" http://localhost:18082 "$RUNNER_TEMP/region-result"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
