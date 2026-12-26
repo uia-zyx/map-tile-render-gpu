@@ -859,7 +859,7 @@ async fn available_sources(
     s.get(&k).await?;
     let configured = super::layers(State(s.base.clone())).await.0;
     Ok(Json(
-        json!({"configured":configured,"catalog":s.base.catalog.public_manifest()}),
+        json!({"configured":configured,"catalog":s.base.catalog.public_manifest(),"manual_sql":manual_sql_enabled()}),
     ))
 }
 async fn scoped_metadata(
@@ -871,6 +871,27 @@ async fn scoped_metadata(
         .await
         .map_err(|(status, msg)| ApiError(status, msg))?;
     Ok(Json(m))
+}
+fn manual_sql_enabled()->bool{
+    !request_guard::public_viewer_enabled()&&std::env::var("MAP_MANUAL_SQL").as_deref()==Ok("1")
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManualQueryRequest{source_alias:String,sql:String}
+async fn scoped_manual_query(State(s):State<Service>,AxPath(k):AxPath<String>,Json(req):Json<ManualQueryRequest>)->ApiResult<Response>{
+    if !manual_sql_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"manual SQL-WHERE editor disabled".into()));}
+    s.get(&k).await?;
+    let draft=s.store.read_active(&k).map_err(fail)?.ok_or_else(unknown)?;
+    let source=draft.sources.iter().find(|source|match source{
+        ProjectSource::Catalog{id,..}|ProjectSource::Configured{id,..}=>id==&req.source_alias,_=>false
+    }).ok_or_else(||bad("unknown project PostGIS source alias"))?;
+    let binding=match source{
+        ProjectSource::Catalog{source_id,table_id,..}=>s.base.catalog.project_binding(source_id,table_id,None).map_err(|_|bad("unknown configured PostGIS table"))?,
+        ProjectSource::Configured{layer_id,..}=>s.base.ids.get(layer_id).and_then(|i|s.base.layers[*i].catalog_leaf.clone()).ok_or_else(||bad("selected project source has no PostGIS catalog binding"))?,
+        _=>return Err(bad("selected project source has no PostGIS catalog binding")),
+    };
+    let value=catalog::project_manual_query(&s.base.catalog,&binding,&req.sql).await.map_err(|(status,msg)|ApiError(status,msg))?;
+    Ok(no_store(Json(value).into_response()))
 }
 async fn scoped_query_preview(
     State(s): State<Service>,
@@ -1208,6 +1229,7 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
             "/api/projects/{slug}/catalog/{sid}/{tid}",
             get(scoped_metadata),
         )
+        .route("/api/projects/{slug}/manual-query/validate", post(scoped_manual_query).layer(DefaultBodyLimit::max(16*1024)))
         .route("/api/projects/{slug}/layers", get(scoped_layers))
         .route("/api/projects/{slug}/tilejson/{id}", get(scoped_tilejson))
         .route("/api/projects/{slug}/legend", get(scoped_legend))

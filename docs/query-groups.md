@@ -24,3 +24,5 @@ JSON проекта: `{"kind":"group","id":"query","title":"Query","query_source
 Следующий приоритет: завершить редактирование геометрии, затем универсальные символы и подписи. Не дублировать уже работающие средства и не обещать совместимость неподдерживаемых сочетаний; каждая новая настройка требует нативного PNG/WMS и UI-проверки.
 
 English priority: saved-object editing and precision tools; unified rule trees and attribute expressions; point and composite symbols; richer labels; raster channel/stretch/NoData rules; safe style interchange. The table is a code-based gap list, not a claim that these functions are implemented or that every competitor has them.
+
+Для частного экземпляра предусмотрен [ручной SQL-WHERE → безопасный типизированный фильтр](manual-query.md); это не произвольное выполнение SQL.

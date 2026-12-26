@@ -4,7 +4,7 @@ import {validHillshadeSettings} from './hillshadeDomain';
 import {isBlendMode} from "./blendDomain";
 import type {ProjectDraft,ProjectNode,ProjectSource,Style,Layer,Catalog,ScaleRange} from './types';
 import {validScaleRange,intersectScaleRanges} from "./domain";
-export type ActiveInputs={configured:Layer[];catalog:Catalog};
+export type ActiveInputs={configured:Layer[];catalog:Catalog;manual_sql?:boolean};
 export type AssetRef={path:string;size_bytes:number};
 export type UploadedAsset=AssetRef&{created:boolean;metadata:{kind:'vector';feature_count:number;geometry_type:string;crs:string;imported_from?:{format:'geopackage';layer:string;source_crs:string;source_sha256:string}}|{kind:'raster';width:number;height:number;bands:number;bounds_wgs84:number[]}|{kind:'raster_tiles';tile_count:number;min_zoom:number;max_zoom:number;format:string;bounds_wgs84:number[]}};
 export const DATASET_FORMATS='.geojson,.gpkg,.tif,.tiff,.mbtiles';

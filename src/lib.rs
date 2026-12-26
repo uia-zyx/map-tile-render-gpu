@@ -33,3 +33,5 @@ pub mod style_expr;
 pub mod observability;
 pub mod raster_cache;
 pub mod raster_display;
+
+pub mod manual_query;

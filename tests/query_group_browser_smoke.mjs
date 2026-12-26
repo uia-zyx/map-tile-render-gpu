@@ -110,6 +110,17 @@ try{
    await menu('Настройки слоя '+child.title);await clickText(modal+' summary','Фильтр объектов');await filter('category',category);
  }
  assert.deepEqual((await read()).nodes[0].children.map(c=>c.filter.value),['red','blue']);
+ // Manual text editing is opt-in. A typed, parameterized filter replaces
+ // the saved AST only after the actual metadata validation and Apply.
+ await menu('Настройки группы Совместный запрос');await clickText(modal+' summary','Общий запрос');
+ await until('Array.from(document.querySelectorAll('+JSON.stringify(modal+' button')+')).some(e=>e.textContent.includes("SQL-WHERE вручную"))','manual editor available');
+ await clickText(modal+' button','SQL-WHERE вручную');
+ await enter('textarea[aria-label="SQL-WHERE вручную"]',"WITH q AS (SELECT * FROM map_tile_test.query_group WHERE enabled = true) SELECT * FROM q WHERE id IN ('a','b')");
+ await clickText(modal+' button','Проверить SQL-WHERE');
+ await until('document.querySelector(".manual-query-editor")?.textContent.includes("Проверено. Исходный SQL не выполнялся.")','backend SQL-WHERE validation');
+ await screenshot('query-group-manual-query-ru');
+ await clickText(modal+' .manual-query-editor button','Применить фильтр к карте');await close();
+ assert.deepEqual((await read()).nodes[0].filter,{op:'and',children:[{op:'eq',column:'enabled',value:true},{op:'or',children:[{op:'eq',column:'id',value:'a'},{op:'eq',column:'id',value:'b'}]}]});
  await until('!!document.querySelector('+JSON.stringify('[data-node-id="group"] svg[aria-label="Группа запроса"]')+')','query icon');
  await screenshot('query-group-map-ru');
  await choose('Язык интерфейса','en');await until('document.documentElement.lang==="en"','English');

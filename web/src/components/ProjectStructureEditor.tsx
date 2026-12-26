@@ -11,6 +11,7 @@ import {FilterTreeBuilder} from './FilterTreeBuilder';
 import {buildFilter,filterError,filterSummary,newCondition,restoreFilter,filterable,type FilterColumn,type FilterDraft} from '../filterDomain';
 import {defaultHillshadeSettings} from '../hillshadeDomain';
 import {getJson} from '../api';
+import {manualAlias,normalizedManualSql} from '../manualQueryDomain';
 import {normalizeStyle} from '../domain';
 import {ScaleVisibilityOptions} from './ScaleVisibilityOptions';
 import {moveProjectSibling} from '../projectDomain';
@@ -28,6 +29,7 @@ export function ProjectStructureEditor(p:Props){
  const gpkg=!!uploadFile&&isGeoPackage(uploadFile.name);
  const validUpload=!!uploadFile&&uploadFile.size>0&&uploadFile.size<=uploadLimit(uploadFile.name);
  const [dataSource,setDataSource]=useState(''),sourceAliasInput=useRef<HTMLInputElement>(null),sourcePicker=useRef<HTMLSelectElement>(null),[sourceNotice,setSourceNotice]=useState('');
+ const [queryMode,setQueryMode]=useState<'visual'|'manual'>('visual'),[manualSql,setManualSql]=useState(''),[manualResult,setManualResult]=useState<{filter:unknown;template:{sql:string};executed:false}|null>(null),[manualBusy,setManualBusy]=useState(false),[manualEdited,setManualEdited]=useState(false),[manualError,setManualError]=useState('');
  const [metadata,setMetadata]=useState<{path:string;data:Meta}|null>(null),[metaError,setMetaError]=useState(''),[filterDraft,setFilterDraft]=useState<FilterDraft|null>(null),[filterOwner,setFilterOwner]=useState(''),[restoreError,setRestoreError]=useState('');
  useEffect(()=>{if(p.mode!=='node')return;const dialog=ref.current;dialog?.showModal();return()=>dialog?.close();},[p.mode]);
  const dirty=JSON.stringify(draft)!==JSON.stringify(p.initial);
@@ -41,6 +43,30 @@ export function ProjectStructureEditor(p:Props){
  const querySources=visibleSources.filter(s=>bindingFor(s,inputs));
  const effectiveNodeSource=inheritedSource||nodeSource;
  const meta=metadata?.path===bindingPath?metadata.data:null;
+ const sqlAlias=manualAlias(current?.node,draft),manualAvailable=!!inputs?.manual_sql&&!!sqlAlias&&!!binding&&!!meta?.schema&&!!meta?.table;
+ useEffect(()=>{setQueryMode('visual');setManualSql('');setManualResult(null);setManualEdited(false);setManualError('');},[selected,bindingPath]);
+ function openManual(){
+  if(!manualAvailable||!meta?.schema||!meta.table)return;
+  try{setManualSql(normalizedManualSql(meta.schema,meta.table,current?.node.filter));setQueryMode('manual');setManualResult(null);setManualEdited(false);setManualError('');}
+  catch(e){setManualError(e instanceof Error?e.message:'Сохранённое условие недоступно для редактирования.');}
+ }
+ async function validateManual(){
+  if(!manualAvailable||!manualSql.trim()||manualBusy)return;
+  setManualBusy(true);setManualError('');setManualResult(null);
+  try{
+   const response=await fetch(p.prefix+'/manual-query/validate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_alias:sqlAlias,sql:manualSql})});
+   const data=await response.json();if(!response.ok)throw Error(data.error??'SQL-WHERE не прошёл проверку.');
+   if(data.executed!==false||typeof data.template?.sql!=='string')throw Error('SQL-WHERE не прошёл проверку.');
+   if(data.filter!==null)restoreFilter(data.filter);
+   setManualResult(data);
+  }catch(e){setManualError(e instanceof Error?e.message:'SQL-WHERE не прошёл проверку.');}
+  finally{setManualBusy(false);}
+ }
+ function applyManual(){
+  if(!manualResult||!current||!manualAvailable)return;
+  void apply({...draft,nodes:updateNode(draft.nodes,current.node.id,n=>{const {filter:_,...rest}=n;return manualResult.filter==null?rest as ProjectNode:{...rest,filter:manualResult.filter};})});
+ }
+
  useEffect(()=>{setMetadata(null);setMetaError('');if(!bindingPath)return;const ctrl=new AbortController();getJson<Meta>(bindingPath,ctrl.signal).then(m=>{if(!ctrl.signal.aborted){if(!Array.isArray(m.columns))throw Error("Некорректные метаданные");setMetadata({path:bindingPath,data:m});}}).catch(e=>{if(!ctrl.signal.aborted)setMetaError("Метаданные таблицы недоступны: "+e.message)});return()=>ctrl.abort();},[bindingPath]);
  useEffect(()=>{setFilterOwner(current?.node.id??'');setFilterDraft(null);setRestoreError('');if(!current||!meta||!bindingPath)return;try{setFilterDraft(current.node.filter==null?newCondition(meta.columns):restoreFilter(current.node.filter));}catch(e){setRestoreError(e instanceof Error?e.message:"Сохранённое условие недоступно для редактирования.");}},[current?.node.id,current?.node.filter,meta,bindingPath]);
  const availableTable=inputs?.catalog.sources.find(s=>s.id===choice)?.tables??[],sourceTaken=draft.sources.some(s=>s.id===sourceId);
@@ -123,11 +149,11 @@ export function ProjectStructureEditor(p:Props){
  function sourceLabel(s:ProjectSource){return s.kind==='configured'?inputs?.configured.find(l=>l.id===s.layer_id)?.title??s.layer_id:s.kind==='catalog'?((inputs?.catalog.sources.find(c=>c.id===s.source_id)?.title??s.source_id)+' · '+s.table_id):s.kind==='drawing'?t('Рисуемый слой'):s.path.split('/').pop()??s.id;}
  function used(id:string){return flat.some(f=>f.node.kind==='layer'?f.node.source_id===id:f.node.query_source_id===id);}
  async function apply(next:ProjectDraft=draft){const invalid=validateProjectTree(next,inputs);if(invalid){setError(invalid);return;}setBusy(true);setError('');try{await p.onApply(next);}catch(e){setError(e instanceof Error?e.message:"Не удалось активировать проект");}finally{setBusy(false);}}
- function cancel(){if(!dirty||window.confirm(t("Отменить несохранённые изменения?"))){if(p.mode==="data"){setDraft(p.initial);setSourceNotice('');setError("");}else p.onClose();}}
+ function cancel(){if((!dirty&&!manualEdited)||window.confirm(t("Отменить несохранённые изменения?"))){if(p.mode==="data"){setDraft(p.initial);setSourceNotice('');setError("");}else p.onClose();}}
  function deleteCurrent(){if(!current)return;const count=current.node.kind==="group"?flatNodes(current.node.children).filter(f=>f.node.kind==="layer").length:1;if(!window.confirm(t("Удалить {kind} «{title}»{count} из проекта? Источники и файлы данных останутся.",{kind:t(current.node.kind==="group"?"группу":"слой"),title:current.node.title,count:current.node.kind==="group"&&count?t(" (слоёв: {count})",{count}):""})))return;void apply({...draft,nodes:removeNode(draft.nodes,current.node.id)});}
  function duplicateCurrent(){if(!current)return;const result=duplicateNode(draft.nodes,current.node.id);if(!result)return;void apply({...draft,nodes:result.nodes});}
  const content=<>
-  <header className="structure-header"><div>{p.mode!=="data"&&<div className="eyebrow"><Layers3 size={15}/> {creating?t("НОВЫЙ УЗЕЛ"):filterOnly?t("ФИЛЬТР ОБЪЕКТОВ"):current?.node.kind==="group"?t("ГРУППА"):t("СЛОЙ")}</div>}<h2>{p.mode==="data"?t("Источники проекта"):creating?(nodeKind==="group"?t("Создать группу"):t("Добавить слой")):current?.node.title??t("Свойства")}</h2></div>{p.mode==="node"&&<button className="icon-btn" aria-label={t("Закрыть редактор структуры")} disabled={busy||uploadBusy} onClick={cancel}><X size={18}/></button>}</header>
+  <header className="structure-header"><div>{p.mode!=="data"&&<div className="eyebrow"><Layers3 size={15}/> {creating?t("НОВЫЙ УЗЕЛ"):filterOnly?t("ФИЛЬТР ОБЪЕКТОВ"):current?.node.kind==="group"?t("ГРУППА"):t("СЛОЙ")}</div>}<h2>{p.mode==="data"?t("Источники проекта"):creating?(nodeKind==="group"?t("Создать группу"):t("Добавить слой")):current?.node.title??t("Свойства")}</h2></div>{p.mode==="node"&&<button className="icon-btn" aria-label={t("Закрыть редактор структуры")} disabled={busy||uploadBusy||manualBusy} onClick={cancel}><X size={18}/></button>}</header>
   <div className="structure-content">
    {p.mode==="data"&&<><label className="field data-project-name">{t("Название проекта")}<input aria-label={t("Название текущего проекта")} value={draft.title} onChange={e=>setDraft(d=>({...d,title:e.target.value}))} maxLength={100}/></label>
    <div className="structure-grid data-grid">
@@ -184,16 +210,24 @@ export function ProjectStructureEditor(p:Props){
     {!!base?.filter&&<div className="filter-constraint"><strong>{t("Условие источника")}</strong><span>{filterSummary(base.filter)}</span></div>}
     {inherited.length>0&&<div className="style-block"><strong>{t("Условия родителей (действуют вместе)")}</strong>{inherited.map((entry,i)=><p key={i} className="small" style={{overflowWrap:'anywhere'}}>{entry.title}: {filterSummary(entry.filter)}</p>)}</div>}
     {!!current.node.filter&&<div className="style-block"><p className="small" style={{overflowWrap:'anywhere'}}>{t("Текущее условие:")} {filterSummary(current.node.filter)}</p><button className="text-button" onClick={()=>void apply({...draft,nodes:updateNode(draft.nodes,current.node.id,n=>{const {filter:_,...rest}=n;return rest as ProjectNode;})})}>{t("Снять фильтр")}</button></div>}
-    {!binding?<p className="small muted">{t("Нет совместимой таблицы PostGIS для фильтра.")}</p>:metaError?<p className="notice warning">{translateIssue(t,metaError)}</p>:!meta?<p className="small muted">{t("Загружаем метаданные таблицы…")}</p>:restoreError?<p className="notice warning">{translateIssue(t,restoreError)} {t("Условие сохранено без изменений. Чтобы создать новое, сначала явно снимите старое.")}</p>:currentFilter&&<>
+    {manualAvailable&&<div className="field-grid" role="group" aria-label={t("Режим запроса")}><button type="button" className={queryMode==='visual'?'primary':'secondary'} aria-pressed={queryMode==='visual'} disabled={manualBusy||busy} onClick={()=>{if(manualEdited&&!window.confirm(t("Отменить несохранённые изменения?")))return;setQueryMode('visual');setManualEdited(false);setManualError('');}}>{t("Конструктор")}</button><button type="button" className={queryMode==='manual'?'primary':'secondary'} aria-pressed={queryMode==='manual'} disabled={manualBusy||busy||queryMode==='manual'} onClick={openManual}>{t("SQL-WHERE вручную")}</button></div>}
+    {queryMode==='manual'&&manualAvailable?<div className="style-block manual-query-editor">
+     <label className="field">{t("SELECT с условиями WHERE")}<textarea aria-label={t("SQL-WHERE вручную")} spellCheck={false} rows={6} maxLength={8192} value={manualSql} disabled={busy||manualBusy} onChange={e=>{setManualSql(e.target.value);setManualEdited(true);setManualResult(null);setManualError('');}} style={{width:'100%',fontFamily:'monospace'}}/></label>
+     <small className="muted">{t("Выбранная таблица, SELECT *, условия и один CTE. SQL преобразуется в безопасный фильтр.")}</small>
+     <button type="button" className="secondary wide" disabled={manualBusy||busy||!manualSql.trim()} onClick={()=>void validateManual()}>{t("Проверить SQL-WHERE")}</button>
+     {manualResult&&<><p role="status" className="small muted">{t("Проверено. Исходный SQL не выполнялся.")}</p><details><summary>{t("Параметризованный шаблон")}</summary><pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{manualResult.template.sql}</pre></details></>}
+     {!filterOnly&&<button className="primary wide" disabled={!manualResult||manualBusy||busy} onClick={applyManual}>{t("Применить фильтр к карте")}</button>}
+    </div>:!binding?<p className="small muted">{t("Нет совместимой таблицы PostGIS для фильтра.")}</p>:metaError?<p className="notice warning">{translateIssue(t,metaError)}</p>:!meta?<p className="small muted">{t("Загружаем метаданные таблицы…")}</p>:restoreError?<p className="notice warning">{translateIssue(t,restoreError)} {t("Условие сохранено без изменений. Чтобы создать новое, сначала явно снимите старое.")}</p>:currentFilter&&<>
       <FilterTreeBuilder columns={meta.columns} value={currentFilter} onChange={next=>{setFilterDraft(next);setError('');}} labelSuffix={t(" фильтра")} disabled={busy}/>
       {conditionError&&<p className="small warning-text">{t(conditionError)}</p>}
       {!filterOnly&&<button className="secondary wide" disabled={busy||!!conditionError} onClick={applyFilter}>{t("Применить фильтр к карте")}</button>}
       <p className="small muted">{t("Условия родителей остаются действующими.")}</p>
     </>}
+    {manualError&&<p role="alert" className="notice warning">{translateIssue(t,manualError)}</p>}
    </details>{!filterOnly&&<div className="node-destructive-actions"><button className="secondary" disabled={busy||flat.length>=128} onClick={duplicateCurrent}>{t("Создать копию")}</button><button className="secondary danger-text" disabled={busy} onClick={deleteCurrent}><Trash2 size={15}/> {t("Удалить")} {current.node.kind==="group"?t("группу"):t("слой")}</button></div>}</section>}
    {error&&<div className="notice warning" role="alert">{translateIssue(t,error)}</div>}
   </div>
-  <footer className="structure-footer"><button className="secondary" disabled={busy||uploadBusy} onClick={cancel}>{p.mode==="data"?t("Отменить изменения"):filterOnly?t("Закрыть"):t("Отмена")}</button>{filterOnly?<button className="primary" disabled={busy||!currentFilter||!meta||!binding||!!conditionError} onClick={applyFilter}>{busy?t("Сохраняем…"):t("Применить фильтр к карте")}</button>:creating?<button className="primary" disabled={busy||!inputs||flat.length>=128||!nodeTitle.trim()||nodeKind==="layer"&&!effectiveNodeSource} onClick={addLayer}>{busy?t("Сохраняем…"):!inputs&&!loadError?t("Загрузка…"):nodeKind==="group"?t("Создать группу"):t("Добавить слой")}</button>:<button className="primary" disabled={busy||uploadBusy||!inputs||!dirty} onClick={()=>void apply()}>{busy?t("Сохраняем…"):p.mode==="data"?t("Сохранить данные"):t("Сохранить изменения")}</button>}</footer>
+  <footer className="structure-footer"><button className="secondary" disabled={busy||uploadBusy||manualBusy} onClick={cancel}>{p.mode==="data"?t("Отменить изменения"):filterOnly?t("Закрыть"):t("Отмена")}</button>{filterOnly?<button className="primary" disabled={busy||manualBusy||(queryMode==='manual'&&manualAvailable?!manualResult:!currentFilter||!meta||!binding||!!conditionError)} onClick={queryMode==='manual'&&manualAvailable?applyManual:applyFilter}>{busy?t("Сохраняем…"):t("Применить фильтр к карте")}</button>:creating?<button className="primary" disabled={busy||!inputs||flat.length>=128||!nodeTitle.trim()||nodeKind==="layer"&&!effectiveNodeSource} onClick={addLayer}>{busy?t("Сохраняем…"):!inputs&&!loadError?t("Загрузка…"):nodeKind==="group"?t("Создать группу"):t("Добавить слой")}</button>:<button className="primary" disabled={busy||uploadBusy||!inputs||!dirty} onClick={()=>void apply()}>{busy?t("Сохраняем…"):p.mode==="data"?t("Сохранить данные"):t("Сохранить изменения")}</button>}</footer>
  </>;
- return p.mode==="data"?<section className="data-structure" aria-label={t("Данные проекта")}>{content}</section>:<dialog ref={ref} className="project-structure-modal focused-node-modal" aria-label={t("Редактор узла проекта")} onCancel={e=>{e.preventDefault();if(!busy&&!uploadBusy)cancel();}}>{content}</dialog>;
+ return p.mode==="data"?<section className="data-structure" aria-label={t("Данные проекта")}>{content}</section>:<dialog ref={ref} className="project-structure-modal focused-node-modal" aria-label={t("Редактор узла проекта")} onCancel={e=>{e.preventDefault();if(!busy&&!uploadBusy&&!manualBusy)cancel();}}>{content}</dialog>;
 }
