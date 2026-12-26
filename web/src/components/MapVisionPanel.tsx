@@ -5,7 +5,7 @@ import {postJson} from '../api';
 import type {Renderer} from '../types';
 export type MapVisionView={expected_revision:string;lon:number;lat:number;zoom:number;layers:string[];priorities:number[];buffer:number;renderer:Renderer};
 type Target={router:string;model:string};
-type Frame={scope:'current'|'overview'|'detail';zoom:number;bbox:number[]|null;width:number;height:number;status:string;data_url:string|null};
+type Frame={scope:'current'|'overview'|'detail';zoom:number;bbox:number[]|null;width:number;height:number;status:string;busy_retries?:number;data_url:string|null};
 type Preview={revision:string;frames:Frame[];token:string|null;expires_seconds:number;layer_count:number;local_only:true;sent_to_model:false;sample:'centered_native_square';crs:'EPSG:3857'};
 type Result={revision:string;reply:string;findings:{scope:Frame['scope'];observation:string}[];preview_only:true;sent_scopes:Frame['scope'][]};
 const scopes={current:'Текущий масштаб',overview:'Обзорный масштаб',detail:'Подробный масштаб'} as const;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Real server, independent WMS pixel oracle, loopback-only model provider."""
-import base64,contextlib,copy,io,json,os,pathlib,socket,subprocess,sys,tempfile,threading,time,urllib.parse,urllib.request,urllib.error
+import base64,concurrent.futures,contextlib,copy,io,json,os,pathlib,shutil,socket,subprocess,sys,tempfile,threading,time,urllib.parse,urllib.request,urllib.error
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from PIL import Image
 binary=pathlib.Path(sys.argv[1]).resolve();repo=pathlib.Path(__file__).resolve().parents[1];out=pathlib.Path(sys.argv[2]).resolve() if len(sys.argv)>2 else None
@@ -31,13 +31,16 @@ def fixture(root):
   (root/(name+'-private.geojson')).write_text(json.dumps({'type':'FeatureCollection','features':features}))
  layers=[{'id':'private-area','title':'Private area','kind':'geojson','path':'area-private.geojson','style':{'fill':[1,0,0,1],'stroke':[.2,0,0,1],'width':2,'generalize':False}},
  {'id':'detail-dot','title':'Private detail','kind':'geojson','path':'point-private.geojson','min_zoom':7,'style':{'point':[0,0,1,1],'radius':15,'generalize':False}},
- {'id':'broken-only-detail','title':'Unavailable source','kind':'raster','path':'missing-private.tif','visible':False,'min_zoom':7}]
+ {'id':'broken-only-detail','title':'Unavailable source','kind':'raster','path':'missing-private.tif','visible':False,'min_zoom':7},
+ {'id':'busy-raster','title':'Native contention fixture','kind':'raster','path':'busy-raster.tif','visible':False}]
+ Image.new('RGB',(16,16),(50,100,150)).save(root/'busy-source.png')
+ subprocess.run(['gdal_translate','-q','-of','GTiff','-a_srs','EPSG:3857','-a_ullr','-20037508','20037508','20037508','-20037508',str(root/'busy-source.png'),str(root/'busy-raster.tif')],check=True)
  (root/'config.json').write_text(json.dumps({'renderer':'cpu','view':{'lon':37.6,'lat':55.7,'zoom':6},'layers':layers}))
 @contextlib.contextmanager
-def renderer(root,enabled):
+def renderer(root,enabled,**extra):
  with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
  base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
- env.update(MAP_CONFIG=str(root/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_WEB_DIST=str(repo/'web/dist'),MAP_AI_ENABLE='1',MAP_AI_ALLOW_HTTP='1',MAP_AI_MAP_VISION='1' if enabled else '0',MAP_AI_BASE_URL=f'http://127.0.0.1:{provider.server_port}/v1',MAP_AI_MODEL='fixture-vision',MAP_AI_API_KEY='fixture-only-not-secret',MAP_AI_REQUESTS_PER_MINUTE='20')
+ env.update(MAP_CONFIG=str(root/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_WEB_DIST=str(repo/'web/dist'),MAP_AI_ENABLE='1',MAP_AI_ALLOW_HTTP='1',MAP_AI_MAP_VISION='1' if enabled else '0',MAP_AI_BASE_URL=f'http://127.0.0.1:{provider.server_port}/v1',MAP_AI_MODEL='fixture-vision',MAP_AI_API_KEY='fixture-only-not-secret',MAP_AI_REQUESTS_PER_MINUTE='20');env.update(extra)
  log=root/'server.log'
  with log.open('wb') as stream:
   proc=subprocess.Popen([str(binary)],cwd=root,env=env,stdout=stream,stderr=subprocess.STDOUT)
@@ -104,4 +107,29 @@ try:
     subprocess.run(['node',str(repo/'tests/map_vision_browser_smoke.mjs'),b,str(out)],check=True,timeout=150)
     assert len(seen)==3,'browser must send one consented provider request'
    print('MAP VISION PASS: native same-center WMS pixels at three zooms, explicit per-view failure, project/revision/provider/consent/replay guards, exact reviewed mock image bytes and no path/coordinate metadata')
+  # Deterministic native semaphore contention, using a fixture-only gate around
+  # the real GDAL process. The ordinary WMS retains its single bounded slot;
+  # no AI image is synthesized, and the preview retries busy without dispatch.
+  bindir=root/'fixture-bin';bindir.mkdir();real=shutil.which('gdalwarp');assert real
+  wrapper=bindir/'gdalwarp'
+  wrapper.write_text('#!/bin/sh\nfor arg in "$@"; do\n case "$arg" in\n */busy-raster.tif|busy-raster.tif) touch "$MAP_TEST_VISION_DIR/busy.started"; while [ ! -f "$MAP_TEST_VISION_DIR/busy.release" ]; do sleep 0.02; done;;\n esac\ndone\nexec '+real+' "$@"\n');wrapper.chmod(0o755)
+  with renderer(root,True,MAP_RENDER_MAX_ACTIVE='1',PATH=str(bindir)+':'+os.environ['PATH'],MAP_TEST_VISION_DIR=str(root)) as b:
+   active,_=ok(b,p);body=preview_body(active['revision']);previous=len(seen)
+   busy_q=urllib.parse.urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX='4100000,7400000,4300000,7600000',WIDTH=256,HEIGHT=256,LAYERS='busy-raster',STYLES='',FORMAT='image/png',TRANSPARENT='FALSE',RENDERER='cpu'))
+   with concurrent.futures.ThreadPoolExecutor(2) as pool:
+    wms=pool.submit(request,b,'/wms?'+busy_q)
+    try:
+     end=time.monotonic()+10
+     while not (root/'busy.started').exists() and time.monotonic()<end:time.sleep(.02)
+     assert (root/'busy.started').exists() and not wms.done(),'real WMS must hold the shared slot'
+     preview=pool.submit(ok,b,p+'/ai/map-vision/preview',body)
+     time.sleep(.45)
+     assert not wms.done(),'visual preview may not interrupt the ordinary WMS'
+    finally:(root/'busy.release').touch()
+    status,png,_=wms.result(timeout=15);assert status==200 and Image.open(io.BytesIO(png)).size==(256,256)
+    recovered,_=preview.result(timeout=65)
+   assert recovered['frames'][0]['busy_retries']>=1,recovered['frames'][0]['busy_retries']
+   assert all(f['status']=='rendered' and image(f).tobytes()==oracle(b,p,body,f).tobytes() for f in recovered['frames'])
+   assert len(seen)==previous,'local visual preview never dispatches a model request'
+   print('MAP VISION BUSY RECOVERY PASS: real native GDAL WMS retained single shared slot, preview retried bounded busy and all three native WMS images matched')
 finally:provider.shutdown();provider.server_close()

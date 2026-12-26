@@ -37,7 +37,7 @@ pub(super) struct AnalyzeRequest {
     token:String,consent:bool,expected_router:String,expected_model:String,question:String,
 }
 #[derive(Clone,Serialize)]
-struct Frame {scope:&'static str,zoom:i16,bbox:Option<[f64;4]>,width:u32,height:u32,status:&'static str,data_url:Option<String>}
+struct Frame {scope:&'static str,zoom:i16,bbox:Option<[f64;4]>,width:u32,height:u32,status:&'static str,busy_retries:u8,data_url:Option<String>}
 struct Preview {scope:String,revision:String,token:String,expires:Instant,frames:Vec<Frame>,layer_count:usize}
 fn entries()->&'static Mutex<VecDeque<Preview>>{static V:OnceLock<Mutex<VecDeque<Preview>>>=OnceLock::new();V.get_or_init(||Mutex::new(VecDeque::new()))}
 fn clean(v:&mut VecDeque<Preview>){v.retain(|p|p.expires>Instant::now());}
@@ -62,6 +62,7 @@ fn bbox_at(c:[f64;2],z:i16)->Option<[f64;4]>{
 fn validate(s:&Shared,req:&PreviewRequest)->ApiResult<[f64;2]>{
     let c=center(req.lon,req.lat).filter(|_|req.zoom<=MAX_ZOOM).ok_or_else(||err(StatusCode::BAD_REQUEST,"invalid map center or zoom"))?;
     if !matches!(req.renderer.as_str(),"auto"|"cpu"|"gpu"){return Err(err(StatusCode::BAD_REQUEST,"invalid map renderer"));}
+    s.use_gpu(Some(req.renderer.as_str()))?;
     let ids=s.layers.iter().filter(|l|l.cfg.visible&&l.cfg.opacity>0.).map(|l|l.cfg.id.as_str()).collect::<Vec<_>>();
     if !(1..=32).contains(&ids.len()){return Err(err(StatusCode::BAD_REQUEST,"map vision requires 1..32 visible saved layers"));}
     if !ids.iter().copied().eq(req.layers.iter().map(String::as_str)){return Err(err(StatusCode::CONFLICT,"saved map layers changed; save and refresh map before visual inspection"));}
@@ -76,7 +77,26 @@ fn params(req:&PreviewRequest,b:[f64;4])->HashMap<String,String>{
      ("DECLUTTER","shared".into()),("BUFFER",req.buffer.to_string()),("PRIORITIES",req.priorities.iter().map(i32::to_string).collect::<Vec<_>>().join(",")),("RENDERER",req.renderer.clone())]
         .into_iter().map(|(k,v)|(k.to_owned(),v)).collect()
 }
-async fn pixels(s:Shared,q:HashMap<String,String>)->Result<String,&'static str>{
+// Standard interactive composition and WMS share an immediate-admission
+// semaphore. Opening the inspector while browser tiles are still finishing
+// must not discard all three views in a few milliseconds. Retry only the
+// transient busy result, with a fixed <=2.7s wait budget inside the 18s view
+// deadline. This never repeats successful rendering or model requests.
+async fn retry_busy<T,F,Fut>(mut run:F)->(Result<T,&'static str>,u8)
+where F:FnMut()->Fut,Fut:std::future::Future<Output=Result<T,&'static str>>{
+    const DELAYS:[u64;5]=[100,200,400,800,1200];
+    let mut result=run().await;let mut retries=0;
+    for delay in DELAYS{
+        if result.as_ref().err().is_none_or(|code|*code!="render_busy"){return (result,retries);}
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        retries+=1;result=run().await;
+    }
+    (result,retries)
+}
+async fn pixels(s:Shared,q:HashMap<String,String>)->(Result<String,&'static str>,u8){
+    retry_busy(||pixels_once(s.clone(),q.clone())).await
+}
+async fn pixels_once(s:Shared,q:HashMap<String,String>)->Result<String,&'static str>{
     let response=super::wms::wms_at(s,q,"/map-vision").await.map_err(|_|"render_failed")?;
     if !response.status().is_success(){return Err(match response.status(){StatusCode::GATEWAY_TIMEOUT=>"render_timeout",StatusCode::SERVICE_UNAVAILABLE=>"render_busy",_=>"render_failed"});}
     let raw=axum::body::to_bytes(response.into_body(),IMAGE_LIMIT).await.map_err(|_|"image_budget")?;
@@ -90,11 +110,11 @@ pub(super) async fn preview(s:Shared,project:String,headers:HeaderMap,req:Previe
     let mut frames=Vec::new();
     for (scope,offset) in [("current",0),("overview",-1),("detail",1)]{
         let zoom=i16::from(req.zoom)+offset;let bounds=bbox_at(c,zoom);
-        let mut frame=Frame{scope,zoom,bbox:bounds,width:SIZE,height:SIZE,status:"outside_extent",data_url:None};
+        let mut frame=Frame{scope,zoom,bbox:bounds,width:SIZE,height:SIZE,status:"outside_extent",busy_retries:0,data_url:None};
         if let Some(b)=bounds{
             match tokio::time::timeout(Duration::from_secs(18),pixels(s.clone(),params(&req,b))).await{
-                Ok(Ok(url))=>{frame.status="rendered";frame.data_url=Some(url);},
-                Ok(Err(code))=>frame.status=code,
+                Ok((Ok(url),retries))=>{frame.status="rendered";frame.busy_retries=retries;frame.data_url=Some(url);},
+                Ok((Err(code),retries))=>{frame.status=code;frame.busy_retries=retries;},
                 Err(_)=>frame.status="render_timeout",
             }
         }
@@ -161,6 +181,14 @@ pub(super) async fn analyze(s:Shared,project:String,headers:HeaderMap,req:Analyz
 #[cfg(test)]
 mod tests{use super::*;
     #[test]fn centered_native_square_resolutions(){let c=center(37.6,55.7).unwrap();for z in [13,14,15]{let b=bbox_at(c,z).unwrap();assert!(((b[0]+b[2])/2.-c[0]).abs()<1e-8);assert!(((b[1]+b[3])/2.-c[1]).abs()<1e-8);assert!(((b[2]-b[0])/512.-2.*ORIGIN/(256.*(1u32<<z) as f64)).abs()<1e-8);}assert!(bbox_at(c,-1).is_none());assert!(bbox_at(center(180.,0.).unwrap(),22).is_none());}
+    #[tokio::test]async fn retry_only_transient_busy(){
+        let mut calls=0;
+        let result=retry_busy(||{calls+=1;let r=if calls<=2{Err("render_busy")}else{Ok(7)};std::future::ready(r)}).await;
+        assert_eq!(result,(Ok(7),2));assert_eq!(calls,3);
+        let mut failed=0;
+        let result=retry_busy(||{failed+=1;std::future::ready(Err::<(),_>("render_failed"))}).await;
+        assert_eq!(result,(Err("render_failed"),0));assert_eq!(failed,1);
+    }
     #[cfg(feature="ai-provider")]
     #[test]fn only_successful_scopes_valid(){assert!(validated_output(r#"{"reply":"Map","findings":[{"scope":"current","observation":"Readable"}]}"#,&["current"]).is_ok());assert!(validated_output(r#"{"reply":"Map","findings":[{"scope":"detail","observation":"Invented"}]}"#,&["current"]).is_err());}
 }
