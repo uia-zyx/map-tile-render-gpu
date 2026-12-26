@@ -1,0 +1,11 @@
+# Explicit asset preparation only. No font files or publisher installer are
+# built into this image; the user-authorized helper downloads exact data at run time.
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates innoextract \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY tools/prepare_assets.py tools/prepare_assets.py
+COPY examples/presets examples/presets
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ENTRYPOINT ["/usr/bin/python3", "/app/tools/prepare_assets.py"]
+CMD ["--scope", "examples"]

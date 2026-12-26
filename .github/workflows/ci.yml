@@ -273,6 +273,17 @@ jobs:
         run: |
           /usr/bin/python3 -m unittest discover -s tests -p test_start_renderer.py -q
           /usr/bin/python3 tests/compose_profiles_smoke.py docker compose
+      - name: Verify explicit offline asset helper and no-clobber preparation
+        run: |
+          /usr/bin/python3 -m unittest discover -s tests -p test_prepare_assets.py -q
+          docker compose -f compose.assets.yml config --quiet
+          MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose -f compose.assets.yml run --rm -T --build --no-deps prepare-assets --scope examples --without-fonts
+          MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose -f compose.assets.yml run --rm -T --no-deps prepare-assets --scope examples --without-fonts | tee "$RUNNER_TEMP/asset-prepare-rerun.log"
+          grep -q 'installed=0, identical=91, conflict=0' "$RUNNER_TEMP/asset-prepare-rerun.log"
+          test "$(find examples/store/style/builtin-library/symbols -maxdepth 1 -name '*.svg' | wc -l)" -eq 84
+          test ! -e examples/store/style/fonts/historical
+          test ! -e store/style/builtin-library
+          cmp examples/presets/historical-civil-catalog.json examples/store/style/builtin-library/historical-civil-catalog.json
       - name: Validate the single root Compose for all profiles
         run: docker compose --profile '*' config --quiet
       - run: MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build -d

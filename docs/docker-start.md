@@ -27,6 +27,10 @@ Docker откройте нужный адрес вручную. Импорт р�
 `renderer-cuda`; строгие WGPU-профили используют общий WGPU-тег. Не запускайте
 несколько renderer одновременно; launcher останавливает только прежний.
 
+## Необязательная подготовка ресурсов / Optional asset preparation
+
+`docker compose -f compose.assets.yml run --rm --build prepare-assets` — отдельная одноразовая установка проверенных оригинальных шрифтов и исходников встроенной библиотеки в `examples/store/style`. `--scope root` выбирает основное хранилище; `--scope both` — оба. Из `examples` укажите `-f ../compose.assets.yml`. Без этой явной команды renderer не скачивает оригинальные шрифты. На Linux с нестандартными UID/GID перед командой задайте `MAP_UID=$(id -u) MAP_GID=$(id -g)` или пользуйтесь `./prepare-assets.sh`; на Windows — `prepare-assets.cmd`. [Инструкция и условия правообладателя](HISTORICAL_FONTS.md).
+
 ## Хранение / storage
 
 ```text
@@ -34,7 +38,7 @@ store/                      root, or examples/store/
 ├── projects/               writable: project data, revisions, optional .tile-cache-v1
 ├── symbols/                writable: uploaded symbol library
 ├── cache/                  writable: optional raw vector parent-area cache, separate from PNG
-├── style/                  read-only: configured styles
+├── style/                  read-only: configured styles, optional fonts/historical and builtin-library
 ├── vector/                 read-only: configured vector files (regional PBF to importer)
 ├── raster/                 read-only: configured raster/DEM files
 └── generations/            examples only: validated imported data, read-only to renderer
