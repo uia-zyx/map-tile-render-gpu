@@ -1,0 +1,153 @@
+"""Civilian historical style evidence from the actual regional Tula fixture.
+
+The source is an OSM extract and (when enabled) real Copernicus DEM.
+No historical geometry is reconstructed, no tactical artwork, no artificial
+elevation/feature data, no remote hosted tile images.
+"""
+import hashlib,io,json,math,sys,urllib.parse,urllib.request
+from collections import Counter
+from pathlib import Path
+from PIL import Image
+
+base,out,dem_arg,wetland_file=sys.argv[1:]
+assert dem_arg in ('yes','no')
+dem=dem_arg=='yes'
+out=Path(out);out.mkdir(parents=True,exist_ok=True)
+wetland=json.loads(Path(wetland_file).read_text())
+assert isinstance(wetland['count'],int) and wetland['count']>=0
+assert (wetland['center'] is None)==(wetland['count']==0)
+O=20037508.342789244
+center=(37.62,54.19)
+cx=O*center[0]/180;cy=O*math.asinh(math.tan(math.radians(center[1])))/math.pi
+
+def request(path,body=None):
+    raw=None if body is None else json.dumps(body).encode()
+    req=urllib.request.Request(base+path,data=raw,method='GET' if raw is None else 'POST',
+                               headers={'Content-Type':'application/json'})
+    with urllib.request.urlopen(req,timeout=180) as response:return response.read()
+def js(path,body=None):return json.loads(request(path,body))
+def prefix(key):return '/api/projects/'+key
+def png(raw,size):
+    im=Image.open(io.BytesIO(raw)).convert('RGBA')
+    assert im.size==(size,size),im.size
+    return im
+
+root_layers=js('/layers');root={l['id']:l for l in root_layers}
+catalog=js('/api/catalog')
+health=js('/healthz');assert 'OpenStreetMap' in health['attribution']
+if dem:
+    assert 'Copernicus' in health['attribution']
+    assert {'contours','index-contours'}<=root.keys()
+else:
+    assert not {'relief','hillshade','contours','index-contours','heights'} & root.keys()
+orig='example-russian-topo';key='ci-soviet-civil'
+listing=js('/api/projects')
+assert 'soviet-civil' in {p['id'] for p in listing['presets']}
+originals={p['id']:js(prefix(p['id']))['active'] for p in listing['projects']}
+assert orig in originals and key not in originals
+response=js(prefix(key),{'title':'Civilian historic topography','preset':'soviet-civil'})
+assert response['applied'] and response['id']==key
+draft=response['active'];nodes={n['id']:n for n in draft['nodes']}
+assert [s['layer_id'] for s in draft['sources']]==[l['id'] for l in root_layers]
+assert all(nodes[id].get('filter') is None for id in root)
+extra={'preset-wetland-water':'water','preset-wetland-overview-water':'overview-water'}
+assert set(nodes)==set(root)|set(extra)
+for alias,source in extra.items():
+    leaf=nodes[alias]
+    assert leaf['source_id']==source and leaf['filter']=={'op':'eq','column':'category','value':'wetland'}
+    assert leaf['min_zoom']==nodes[source]['min_zoom'] and leaf['max_zoom']==nodes[source]['max_zoom']
+    assert leaf['style']['hatch']['angle']==0
+    assert 'hatch' not in nodes[source]['style']
+layers=js(prefix(key)+'/layers');new={l['id']:l for l in layers}
+for id,old in root.items():
+    for field in ('id','kind','source_id','table_id','min_zoom','max_zoom','min_scale_denominator','max_scale_denominator'):
+        assert old.get(field)==new[id].get(field),(id,field)
+    if 'style' in old:assert old['style'].get('feature_zoom')==new[id]['style'].get('feature_zoom'),id
+for alias,source in extra.items():
+    assert new[alias]['source_id']==root[source]['source_id'] and new[alias]['table_id']==root[source]['table_id']
+assert all(not new[id]['visible'] for id in ('relief','hillshade','hillshade-light') if id in new)
+if dem:
+    assert new['contours']['visible'] and new['index-contours']['visible']
+    assert new['index-contours']['style']['width']>new['contours']['style']['width']
+assert js(prefix(key)+'/healthz')['attribution']==health['attribution']
+assert js('/api/catalog')==catalog
+
+def wms(project,bbox,size,ids):
+    params=dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',
+                BBOX=','.join(map(str,bbox)),WIDTH=size,HEIGHT=size,LAYERS=','.join(ids),STYLES='',
+                FORMAT='image/png',TRANSPARENT='TRUE',DECLUTTER='shared',BUFFER=4,
+                PRIORITIES=','.join(map(str,range(len(ids)))),renderer='cpu')
+    return request(prefix(project)+'/wms?'+urllib.parse.urlencode(params))
+def bbox_at(x,y,metres_per_pixel,size):
+    half=metres_per_pixel*size/2
+    return [x-half,y-half,x+half,y+half]
+def tile_at(z):
+    n=2**z
+    return int((center[0]+180)/360*n),int((1-math.asinh(math.tan(math.radians(center[1])))/math.pi)/2*n)
+def visible(layers,z=None):
+    return [l['id'] for l in layers if l['visible'] and l['opacity']>0 and
+            (z is None or l['min_zoom']<=z<=l['max_zoom'])]
+
+before=js(prefix(orig)+'/layers')
+evidence={'source_attribution':health['attribution'],'real_dem_available':dem,
+          'wetland_actual_row_count':wetland['count'],'requested_center_lonlat':center,'view_alignment':'nearest native tile corner, bounded to four spatial tiles',
+          'note':'WMS nominal denominator uses 0.28 mm pixel in EPSG:3857; not local ground scale or certified historical sheet.',
+          'views':[]}
+def save(name,raw,size,**metadata):
+    im=png(raw,size)
+    file=out/(name+'.png');file.write_bytes(raw)
+    evidence['views'].append({'file':file.name,'size':size,'sha256':hashlib.sha256(raw).hexdigest(),**metadata})
+    return im
+# Two matched nominal print-scale views plus larger detailed views. Region
+# extent is limited by the actual checked PBF; do not generate missing terrain.
+views=[('scale-50000',50000*.00028,320),('scale-100000',100000*.00028,224),
+       ('z15',2*O/(2**15*256),512),('z16',2*O/(2**16*256),512)]
+for name,step,size in views:
+    # Plan source zoom exactly as the renderer does, snap center to the
+    # nearest native tile corner, and stay within the four spatial tile
+    # budget. Otherwise small WMS may reduce native zoom under load.
+    native_z=math.ceil(math.log2(2*O/(256*step))-1e-10)
+    span=2*O/2**native_z
+    ax=-O+round((cx+O)/span)*span
+    ay=O-round((O-cy)/span)*span
+    assert step*size/2<=span*(1+1e-10)
+    bbox=bbox_at(ax,ay,step,size)
+    hashes=[]
+    for label,project,source in [('before',orig,before),('soviet-civil',key,layers)]:
+        ids=visible(source,native_z) # WMS retains native zoom within the four-tile work budget
+        assert 4*len(ids)<=128,('native WMS work budget',name,label,len(ids))
+        raw=wms(project,bbox,size,ids)
+        im=save(f'{label}-{name}',raw,size,project=project,bbox_3857=bbox,nominal_denominator=step/.00028,native_zoom=native_z,layers=ids)
+        assert im.getchannel('A').getextrema()==(255,255),(label,name)
+        hist=Counter(im.getdata())
+        assert len(hist)>50 and max(hist.values())<size*size*.99,(label,name,'blank or near-empty image')
+        hashes.append(hashlib.sha256(raw).hexdigest())
+    assert hashes[0]!=hashes[1],name
+    print('Actual matched historical view',name,size,'pixels')
+
+# Independent exact native WMS/XYZ check at a populated detailed tile.
+z=15;x,y=tile_at(z);span=2*O/2**z
+bbox=[-O+x*span,O-(y+1)*span,-O+(x+1)*span,O-y*span]
+ids=visible(layers,z)
+params=urllib.parse.urlencode(dict(layers=','.join(ids),renderer='cpu',priorities=','.join(map(str,range(len(ids)))),buffer=4))
+actual=png(request(prefix(key)+f'/composite/{z}/{x}/{y}.png?'+params),256)
+expected=png(wms(key,bbox,256,ids),256)
+assert actual.tobytes()==expected.tobytes()
+for layer in ('buildings','major-roads')+ (('contours',) if dem else ()):
+    img=png(request(prefix(key)+f'/tiles/{layer}/{z}/{x}/{y}.png?renderer=cpu'),256)
+    assert img.getchannel('A').getbbox(),(layer,'actual geometry')
+# Show only actual wetland hatch, or explicitly prove absence on the fixture.
+if wetland['count']==0:
+    raw=wms(key,bbox,256,['preset-wetland-water'])
+    assert png(raw,256).getchannel('A').getbbox() is None
+    evidence['wetland_evidence']='No wetland records in the imported fixture; hatch overlay is transparent. No invented wetlands.'
+else:
+    wx,wy=wetland['center'];wbbox=bbox_at(wx,wy,2*O/(2**17*256),256)
+    raw=wms(key,wbbox,256,['preset-wetland-water'])
+    im=save('actual-wetland-hatch',raw,256,project=key,bbox_3857=wbbox,layers=['preset-wetland-water'])
+    assert im.getchannel('A').getbbox(),'actual wetland center did not render'
+    assert len({p for p in im.getdata() if p[3]})>=2,'actual hatch must introduce visible paint'
+    evidence['wetland_evidence']='Actual largest wetland representative point from imported polygon; horizontal blue hatch shown.'
+(out/'soviet-style-evidence.json').write_text(json.dumps(evidence,indent=2))
+assert {k:js(prefix(k))['active'] for k in originals}==originals
+print('SOVIET CIVIL REAL PASS:',dem_arg,'DEM; 8 matched actual map PNGs, exact native parity, actual wetland count',wetland['count'],'and stored projects unchanged.')

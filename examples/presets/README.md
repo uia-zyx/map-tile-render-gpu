@@ -158,3 +158,36 @@ extents in real Tula data (z14/15/16), preserving the returned PNG bytes and
 a source/extent/hash manifest. The same test independently checks exact XYZ
 and WMS pixels on an aligned tile, visible major roads/buildings, identical
 configured bindings/ranges and that old saved projects remain unchanged.
+
+## Soviet-inspired civilian topography / Советская топография
+
+The additional explicit preset `soviet-civil` is separate from the existing
+Russian default. Its original civilian paint is inspired by the broad visual
+hierarchy of historic reference sheets: pale cream paper, flat spring-green
+woodland, cyan hydrography, thin warm-brown contours (thicker index lines),
+dark footprints, fine dark-cased cream/ochre roads, sober paths and rail,
+compact Cyrillic-capable serif place names and readable water labels.
+
+The matched regional catalogue and original source zoom limits are retained.
+Colored relief and hillshade are off initially, so real/native contour lines
+remain visually clear; re-enable relief manually if desired. Contours and
+spot heights appear only when the imported region contains real DEM-derived
+data, and only at the already configured source zooms. No DEM means no
+fabricated terrain, elevations or contours.
+
+The wetland hatch is a separate paint leaf using the existing configured
+water alias, with an additional typed predicate `category = wetland` for the
+direct regional catalogue (or `natural = wetland` for the classic source).
+It retains the original configured water predicate and zoom range. Blue
+horizontal strokes are applied only to actual selected wetland polygons; no
+wetland records means no hatch. Water remains cyan. No tactical signs,
+historical geography, survey accuracy, military information, official
+certification or official map-symbol emulation is claimed.
+
+The actual regional CI produces paired native WMS images at nominal projected
+1:50,000 and 1:100,000 (0.28 mm pixel) and detailed z15/z16 views with source
+attribution, geographic extents, real DEM availability and exact PNG hashes.
+The WMS denominator is not local ground scale; print frame/graticule remain
+the independent existing sheet export. A second real PBF-only test proves
+that the same style works without inventing contours. Existing projects and
+the four legacy auto-seeded presets remain unchanged.

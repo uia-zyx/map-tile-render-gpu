@@ -81,15 +81,20 @@ def tile_at(z):
 cx=O*center[0]/180
 cy=O*math.asinh(math.tan(math.radians(center[1])))/math.pi
 evidence={'source':'Actual checksummed Tula regional PBF imported by direct CI; OpenStreetMap contributors ODbL 1.0',
-          'center_lonlat':center,'views':[]}
+          'requested_center_lonlat':center,'view_alignment':'exact 2x2 native tile square; no small-WMS downsampling','views':[]}
 all_layers={name:js(prefix(key)+'/layers') for name,key in keys.items()}
-for z,size in ((14,512),(15,768),(16,768)):
-    step=2*O/(2**z*256)
-    half=step*size/2
-    bbox=[cx-half,cy-half,cx+half,cy+half]
+for z,size in ((14,512),(15,512),(16,512)):
+    # Exact 2x2 native tile square around the nearest tile corner. Keeping
+    # four spatial tiles prevents the small-WMS budget from downsampling
+    # detail and silently hiding features gated to the intended zoom.
+    span=2*O/2**z
+    ax=-O+round((cx+O)/span)*span
+    ay=O-round((O-cy)/span)*span
+    bbox=[ax-span,ay-span,ax+span,ay+span]
     rendered={}
     for name,key in keys.items():
         ids=visible_at(all_layers[name],z)
+        assert 4*len(ids)<=128,('native WMS work budget',z,name,len(ids))
         raw=wms(key,bbox,size,ids)
         im=png(raw,size)
         assert im.getchannel('A').getextrema()==(255,255),(z,name,'paper must cover view')

@@ -47,11 +47,11 @@ for id in ('buildings','hillshade-light','contours'):
     assert im.getchannel('A').getbbox(),id
 out=Path(sys.argv[2]);out.parent.mkdir(parents=True,exist_ok=True);full.save(out)
 print('Real regional DEM/vector CPU composite and WMS exact RGBA parity')
-# All six selectable style palettes must instantiate on the actual regional catalogue
+# All seven selectable style palettes must instantiate on the actual regional catalogue
 # without changing its configured source aliases or detail partitions.
 import uuid
 listing=json.loads(get('/api/projects'))
-assert {p['id'] for p in listing['presets']}=={'russian-topo','osm-overview','usgs-civil','european-topo','city-light','city-night'}
+assert {p['id'] for p in listing['presets']}=={'russian-topo','osm-overview','usgs-civil','european-topo','city-light','city-night','soviet-civil'}
 for preset in listing['presets']:
     key='regional-style-'+uuid.uuid4().hex[:8]
     req=urllib.request.Request(base+'/api/projects/'+key,data=json.dumps({'title':preset['title'],'preset':preset['id']}).encode(),headers={'Content-Type':'application/json'},method='POST')
@@ -63,4 +63,4 @@ for preset in listing['presets']:
     assert scoped['overview-major-roads']['max_zoom']==layers['overview-major-roads']['max_zoom']
     assert scoped['buildings']['min_zoom']==layers['buildings']['min_zoom']
     assert png(get('/api/projects/'+key+f'/tiles/major-roads/{z}/{x}/{y}.png?renderer=cpu')).size==(256,256)
-print('Six templates use actual configured regional source aliases, symbol library and original scale gates')
+print('Seven templates use actual configured regional source aliases, symbol library and original scale gates')
