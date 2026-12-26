@@ -527,6 +527,14 @@ try{
   assert.deepEqual([kinds[relief.id],kinds[shadow.id],kinds[isolines.id]],['raster','hillshade','geojson']);
   await until(mapRendered,'terrain native composite PNG displayed');
   await screenshot('workspace-terrain-map-desktop');
+  await click('[data-node-id="'+relief.id+'"] .layer-name');await clickText('.selected-layer-actions button','Свойства');
+  await until(`!!document.querySelector('input[aria-label="Гамма изображения"]')`,'native raster appearance controls');
+  await enter('input[aria-label="Гамма изображения"]','1.8');
+  await screenshot('workspace-raster-appearance-desktop');
+  await until('document.querySelector('+JSON.stringify(modal+' .structure-footer button.primary')+')?.disabled===false','raster edits ready');
+  await clickText(modal+' .structure-footer button','Сохранить изменения');
+  await until('!document.querySelector('+JSON.stringify(modal)+')','raster appearance saved');
+  assert.equal(projectNode((await readProject()).nodes,'Цветной рельеф').raster_display.gamma,1.8);
   await click('[data-node-id="'+shadow.id+'"] .layer-name');await clickText('.selected-layer-actions button','Свойства');
   await until('!!document.querySelector('+JSON.stringify(modal)+')','hillshade layer properties');
   await clickText(modal+' summary','Видимость по масштабу и композиция');

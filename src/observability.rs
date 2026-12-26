@@ -56,6 +56,7 @@ pub fn source_error(e: &anyhow::Error) -> &'static str {
         Some(RasterUnavailable) => "raster_unavailable",
         Some(RasterEmpty) => "raster_empty",
         Some(RasterTimeout) => "raster_timeout",
+        Some(RasterBandsUnavailable) => "raster_bands_unavailable",
         // An unknown error MUST NOT be converted to a source failure.
         _ => "internal_error",
     }

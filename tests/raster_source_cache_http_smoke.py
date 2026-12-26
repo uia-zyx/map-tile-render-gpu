@@ -215,3 +215,44 @@ if os.environ.get("MAP_TILE_TEST_POSTGIS_DSN"):
    assert stats(b)["disk_hits"]>=1 and stats(b)["warps_started"]==0,stats(b)
    assert pg(b)["disk"]["hits"]>=1 and pg(b)["loads_started"]==0,pg(b)
   print("RASTER / POSTGIS PARENT CACHE PASS: mixed composition, independent source revisions and draft paint, restart source disk hits")
+
+# Independent raw/derived caches, real GDAL RGB channel selection and numeric
+# display stretch, final RGB key, source alpha, WMS and archive parity.
+with tempfile.TemporaryDirectory() as work:
+ r=pathlib.Path(work);setup_rgb(r);cfg=json.loads((r/"config.json").read_text())
+ rgb_style={"bands":[3,2,1],"black":0,"white":255,"gamma":1}
+ for name,style in [("swap",rgb_style),("stretch",{**rgb_style,"black":20,"white":220,"gamma":2}),("keyed",{**rgb_style,"transparent_rgb":[220,90,30]}),("badband",{**rgb_style,"bands":[4,2,1]})]:
+  cfg["layers"].append({"id":name,"title":name,"kind":"raster","path":"data/image.tif","raster_display":style})
+ (r/"config.json").write_text(json.dumps(cfg))
+ def center(data):return Image.open(io.BytesIO(data)).convert("RGBA").getpixel((128,128))
+ with run(r,False) as b:
+  oracle={name:get(b,tile_at(name)) for name in ("image","swap","stretch","keyed")}
+  assert center(oracle["image"])==(30,90,220,255),center(oracle["image"])
+  assert center(oracle["swap"])==(220,90,30,255),center(oracle["swap"])
+  assert center(oracle["stretch"])==(255,151,58,255),center(oracle["stretch"])
+  assert center(oracle["keyed"])[3]==0
+  outside=get(b,f"/tiles/swap/{z}/{x+20}/{y}.png?renderer=cpu");assert center(outside)[3]==0
+ with run(r) as b:
+  for name in oracle:assert rgba(get(b,tile_at(name)))==rgba(oracle[name]),name
+  status=stats(b);assert status["warps_started"]==1 and status["derivations_started"]==4,status
+  check_wms_zip(b,"swap")
+  # A new derived style after project activation must reuse the raw window.
+  project="/api/projects/raster-style-fixture"
+  get(b,project,{"title":"Raster appearance","clone_configured":True},"POST")
+  draft=json.loads(get(b,project))["active"]
+  selected=next(n for n in draft["nodes"] if n["id"]=="swap")
+  selected["raster_display"]={**rgb_style,"bands":[1,1,1]}
+  before=stats(b)
+  get(b,project,draft,"PUT")
+  assert center(get(b,project+tile_at("swap")))==(30,30,30,255)
+  after=stats(b);assert after["warps_started"]==before["warps_started"] and after["derivations_started"]==before["derivations_started"]+1,(before,after)
+  assert next(n for n in json.loads(get(b,project))["active"]["nodes"] if n["id"]=="swap")["raster_display"]["bands"]==[1,1,1]
+  req=urllib.request.Request(b+f"/composite/{z}/{x}/{y}.png",data=json.dumps({"layers":[{"id":"badband"},{"id":"swap"}],"renderer":"cpu","recover_sources":True}).encode(),headers={"Content-Type":"application/json"})
+  with urllib.request.urlopen(req,timeout=60) as response:
+   assert response.headers.get("X-Map-Partial")=="true" and center(response.read())==(220,90,30,255)
+   receipt=response.headers.get("X-Map-Diagnostic")
+  report=json.loads(get(b,"/diagnostics/"+receipt));assert report["issues"][0]["code"]=="raster_bands_unavailable",report
+ with run(r) as b:
+  assert center(get(b,project+tile_at("swap")))==(30,30,30,255)
+  assert stats(b)["warps_started"]==0,stats(b)
+ print("RASTER APPEARANCE PASS: actual GDAL channels, fixed range/gamma/key, alpha, shared raw warp, WMS/ZIP, project persistence/restart and typed bad-band diagnostic")

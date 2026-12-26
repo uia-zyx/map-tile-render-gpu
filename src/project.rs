@@ -199,6 +199,8 @@ pub enum ProjectNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hillshade: Option<HillshadeSettings>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        raster_display:Option<crate::raster_display::RasterDisplaySettings>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         filter: Option<FilterExpr>,
         #[serde(default = "yes")]
         visible: bool,
@@ -375,6 +377,7 @@ impl ProjectDraft {
                         style,
                         style_ref,
                         hillshade,
+                        raster_display,
                         filter,
                         opacity,
                         min_zoom,
@@ -405,6 +408,7 @@ impl ProjectDraft {
                             ensure!(definition==&serde_json::to_value(style)?,"linked style snapshot differs from its definition; update every linked layer or unlink first");
                             ensure!(hillshade.is_none(),"linked vector styles cannot be combined with hillshade options");
                         }
+                        if let Some(settings)=raster_display{settings.validate()?;ensure!(style_ref.is_none(),"raster display requires an independent raster layer");}
                         if let Some(settings) = hillshade {
                             settings.validate()?;
                         }

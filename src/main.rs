@@ -108,6 +108,8 @@ struct LayerConfig {
     style: Style,
     #[serde(default)]
     hillshade: Option<HillshadeSettings>,
+    #[serde(default)]
+    raster_display:Option<map_tile_render_gpu::raster_display::RasterDisplaySettings>,
 }
 impl LayerConfig {
     fn scale_range(&self) -> scale_visibility::ScaleRange {
@@ -321,6 +323,10 @@ impl App {
             c.style.validate()?;
             if c.style.symbol_passes.is_some() && matches!(c.kind,Kind::Raster|Kind::Hillshade) {
                 bail!("symbol passes require vector layers");
+            }
+            if let Some(display)=&c.raster_display{
+                anyhow::ensure!(matches!(c.kind,Kind::Raster),"raster display settings require a raster layer");
+                display.validate()?;
             }
             if let Some(settings) = &c.hillshade {
                 if !matches!(c.kind, Kind::Hillshade) {
@@ -574,7 +580,7 @@ impl App {
             match l.cfg.kind {
                 Kind::Raster => {
                     let started=std::time::Instant::now();
-                    let result=sources::raster_tile_fresh(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,fresh).await;
+                    let result=sources::raster_tile_with_display(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,l.cfg.raster_display.as_ref(),fresh).await;
                     observability::layer_stage("raster_source",&l.cfg.id,id,started.elapsed(),if result.is_ok(){"ok"}else{"error"});
                     if let Err(ref error)=result{observability::source_failed(&l.cfg.id,id,observability::source_error(error));}
                     Arc::new(result.map_err(|e|diagnostics::SourceRenderFailure::from_source(e,id))?)
@@ -762,7 +768,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
     ))
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
-    let style_features=serde_json::json!({"linked_styles":true,"project_palettes":true,"style_expressions":true,"symbol_passes":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS});
+    let style_features=serde_json::json!({"linked_styles":true,"project_palettes":true,"style_expressions":true,"raster_display":true,"symbol_passes":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS});
     let mut health=serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":style_features});
     health["render_admission"] = admission::snapshot();
     Json(health)
@@ -781,6 +787,7 @@ async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
     Json(s.layers.iter().map(|l|{
         let c=&l.cfg;
         let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"blend_mode":c.blend_mode,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom,"min_scale_denominator":c.min_scale_denominator,"max_scale_denominator":c.max_scale_denominator,"mvt_eligible":mvt::supported(l),"queryable":inspector::queryable(l),"attributes_queryable":inspector::attributes_queryable(l)});
+        if matches!(c.kind,Kind::Raster){val["raster_display"]=serde_json::to_value(c.raster_display.clone().unwrap_or_default()).unwrap();}
         if matches!(c.kind,Kind::Hillshade){val["hillshade"]=serde_json::to_value(c.hillshade.clone().unwrap_or_default()).unwrap();}
         if !matches!(c.kind,Kind::Raster|Kind::Hillshade){val["style"]=serde_json::to_value(&c.style).unwrap();}
         if let Some(scene)=&l.scene {
