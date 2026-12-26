@@ -12,6 +12,9 @@ pub enum SourceFailureKind {
     MissingRelation,
     InvalidFilter,
     FeatureBudget,
+    RasterUnavailable,
+    RasterEmpty,
+    RasterTimeout,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct SourceFailure(pub SourceFailureKind);
@@ -23,6 +26,9 @@ impl fmt::Display for SourceFailure {
             SourceFailureKind::MissingRelation=>"configured source relation or geometry column missing",
             SourceFailureKind::InvalidFilter=>"saved source filter no longer matches source columns",
             SourceFailureKind::FeatureBudget=>"configured source exceeds feature or byte budget; zoom in",
+            SourceFailureKind::RasterUnavailable=>"configured raster source file unavailable",
+            SourceFailureKind::RasterEmpty=>"configured raster source file is empty",
+            SourceFailureKind::RasterTimeout=>"configured raster source processing timed out",
         })
     }
 }
