@@ -310,3 +310,18 @@ JSON и небольшой статический файл бумажного ф
 ## Диагностика производительности
 
 [Настройки журнала, JSON и расшифровка этапов](../docs/observability.md).
+
+### Видимость слоёв и групп
+
+В свойствах слоя задаётся диапазон z0–22; точные ограничения масштаба
+1:N доступны в «Дополнительно». Группа применяет собственный диапазон
+ко всем вложенным слоям, не переписывая их настройки.
+В локальном Compose `MAP_PROJECT_EDITABLE_SOURCE_ZOOM=1` разрешает
+менять исходные настройки масштаба динамических PostGIS, GeoJSON и
+GeoTIFF слоёв внутри проекта. Исходные фильтры, бюджеты запросов и
+настоящие ограничения покрытия фиксированных векторных тайлов остаются.
+Для установки, где оператор намеренно ограничивает настроенные
+источники, укажите `MAP_PROJECT_EDITABLE_SOURCE_ZOOM=0`.
+Настройки проекта не изменяют исходную базу и не требуют импорта.
+
+English: dynamic local sources can be edited over z0–22 in the project; native fixed vector-tile coverage stays enforced, group zooms are inherited, and the precise 1:N range is under Advanced. Set MAP_PROJECT_EDITABLE_SOURCE_ZOOM=0 to retain operator source bounds.

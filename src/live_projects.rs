@@ -226,6 +226,7 @@ fn build(
         nodes: &[ProjectNode],
         ancestors: &[FilterExpr],
         scales: crate::scale_visibility::ScaleRange,
+        zooms: (u8,u8),
         query_group: Option<&str>,
         out: &mut Vec<Layer>,
     ) -> Result<()> {
@@ -234,6 +235,7 @@ fn build(
                 ProjectNode::Group {
                     id, query_source_id, filter,
                     children,
+                    min_zoom,max_zoom,
                     min_scale_denominator,
                     max_scale_denominator,
                     ..
@@ -256,6 +258,7 @@ fn build(
                             *min_scale_denominator,
                             *max_scale_denominator,
                         )),
+                        (zooms.0.max(min_zoom.unwrap_or(0)),zooms.1.min(max_zoom.unwrap_or(map_tile_render_gpu::tile::MAX_ZOOM))),
                         query_source_id.as_ref().map(|_|id.as_str()).or(query_group),
                         out,
                     )?;
@@ -292,7 +295,7 @@ fn build(
                     {
                         Source::Configured(i) => {
                             let l = &base.layers[*i];
-                            effective = effective.intersect(l.cfg.scale_range());
+                            if !source_zoom_editable(l){effective = effective.intersect(l.cfg.scale_range());}
                             let vector_mbtiles=if let Some(mut settings)=l.cfg.vector_mbtiles.clone(){
                                 let mut filters=inherited.clone();if let Some(f)=settings.filter.take(){filters.insert(0,f);}
                                 settings.filter=combine(filters)?;settings.validate_filter()?;Some(settings)
@@ -310,9 +313,11 @@ fn build(
                                 );
                                 None
                             };
-                            // Aliases cannot widen operator configured zoom bounds.
+                            // Dynamic local sources are editable only under explicit
+                            // server policy; fixed tile coverage is never widened.
+                            let (source_min,source_max)=project_source_zoom_bounds(l);
                             anyhow::ensure!(
-                                *min_zoom >= l.cfg.min_zoom && *max_zoom <= l.cfg.max_zoom,
+                                *min_zoom >= source_min && *max_zoom <= source_max,
                                 "configured alias cannot widen source zoom limits"
                             );
                             (
@@ -423,8 +428,10 @@ fn build(
                             visible: *visible,
                             opacity: *opacity,
                             blend_mode: *blend_mode,
-                            min_zoom: *min_zoom,
-                            max_zoom: *max_zoom,
+                            // Disjoint valid group/leaf ranges are intentionally
+                            // empty: no renderer path can satisfy both bounds.
+                            min_zoom: zooms.0.max(*min_zoom),
+                            max_zoom: zooms.1.min(*max_zoom),
                             min_scale_denominator: effective.min,
                             max_scale_denominator: effective.max,
                             style: style.clone(),
@@ -450,6 +457,7 @@ fn build(
         &draft.nodes,
         &[],
         Default::default(),
+        (0,map_tile_render_gpu::tile::MAX_ZOOM),
         None,
         &mut layers,
     )?;
@@ -852,12 +860,38 @@ async fn scoped_sources(
     let active = active(State(s), AxPath(k)).await?.0;
     Ok(Json(json!({"sources":active["active"]["sources"]})))
 }
+/// A private deployment may choose to treat configured dynamic layers'
+/// scale/zoom values as editable defaults rather than read-only service limits.
+/// Never widen a fixed vector/raster tile pyramid; its native coverage remains.
+fn source_zoom_editable(layer:&Layer)->bool {
+    std::env::var("MAP_PROJECT_EDITABLE_SOURCE_ZOOM").as_deref()==Ok("1")
+        && (layer.cfg.vector_mbtiles.as_ref().and_then(|v|v.metadata.as_ref()).is_some()
+            || matches!(layer.cfg.kind,Kind::Postgis)
+            || (matches!(layer.cfg.kind,Kind::Geojson|Kind::Vector) && layer.scene.is_some() && layer.cfg.vector_mbtiles.is_none())
+            || (matches!(layer.cfg.kind,Kind::Raster|Kind::Hillshade)
+                && layer.cfg.path.as_ref().and_then(|p|p.extension()).and_then(|e|e.to_str())
+                    .is_some_and(|e|matches!(e.to_ascii_lowercase().as_str(),"tif"|"tiff"))))
+}
+fn project_source_zoom_bounds(layer:&Layer)->(u8,u8) {
+    if source_zoom_editable(layer){
+        // Native vector tile coverage remains authoritative even when the
+        // operator allows project users to change the saved default range.
+        if let Some(meta)=layer.cfg.vector_mbtiles.as_ref().and_then(|v|v.metadata.as_ref()){
+            (meta.min_zoom,meta.max_zoom)
+        }else{(0,map_tile_render_gpu::tile::MAX_ZOOM)}
+    }else{(layer.cfg.min_zoom,layer.cfg.max_zoom)}
+}
 async fn available_sources(
     State(s): State<Service>,
     AxPath(k): AxPath<String>,
 ) -> ApiResult<Json<Value>> {
     s.get(&k).await?;
-    let configured = super::layers(State(s.base.clone())).await.0;
+    let mut configured = super::layers(State(s.base.clone())).await.0;
+    for (value,layer) in configured.iter_mut().zip(&s.base.layers) {
+        let (lo,hi)=project_source_zoom_bounds(layer);
+        value["project_zoom_bounds"]=json!([lo,hi]);
+        value["project_zoom_editable"]=json!(source_zoom_editable(layer));
+    }
     Ok(Json(
         json!({"configured":configured,"catalog":s.base.catalog.public_manifest(),"manual_sql":manual_sql_enabled()}),
     ))

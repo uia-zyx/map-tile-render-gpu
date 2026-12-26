@@ -151,7 +151,8 @@ export function layerZoomBounds(node:LayerNode,draft:ProjectDraft,inputs:ActiveI
  if(!source)return null;
  if(source.kind!=='configured')return [0,22];
  const base=inputs?.configured.find(l=>l.id===source.layer_id);
- return base&&Number.isInteger(base.min_zoom)&&Number.isInteger(base.max_zoom)&&base.min_zoom>=0&&base.max_zoom<=22&&base.min_zoom<=base.max_zoom?[base.min_zoom,base.max_zoom]:null;
+ const range=base?.project_zoom_bounds??(base?[base.min_zoom,base.max_zoom]:null);
+ return range&&Number.isInteger(range[0])&&Number.isInteger(range[1])&&range[0]>=0&&range[1]<=22&&range[0]<=range[1]?[range[0],range[1]]:null;
 }
 export function validLayerZoom(node:LayerNode,bounds:[number,number]|null):boolean{
  return !!bounds&&Number.isInteger(node.min_zoom)&&Number.isInteger(node.max_zoom)&&node.min_zoom>=bounds[0]&&node.max_zoom<=bounds[1]&&node.min_zoom<=node.max_zoom;
@@ -164,9 +165,16 @@ export function effectiveScaleRange(id:string,draft:ProjectDraft,inputs:ActiveIn
  while(parent!==null){const p=flat.find(f=>f.node.id===parent);if(!p)break;result=intersectScaleRanges(result,p.node);parent=p.parent;}
  if(node.node.kind==='layer'){
   const source=draft.sources.find(s=>s.id===(node.node as LayerNode).source_id);
-  if(source?.kind==='configured'){const base=inputs?.configured.find(l=>l.id===source.layer_id);if(base)result=intersectScaleRanges(result,base);}
+  if(source?.kind==='configured'){const base=inputs?.configured.find(l=>l.id===source.layer_id);if(base&&!base.project_zoom_editable)result=intersectScaleRanges(result,base);}
  }
  return result;
+}
+export function effectiveZoomRange(id:string,draft:ProjectDraft):[number,number]{
+ const flat=flatNodes(draft.nodes);let lo=0,hi=22;
+ for(let current=flat.find(e=>e.node.id===id);current;current=flat.find(e=>e.node.id===current?.parent)){
+  lo=Math.max(lo,current.node.min_zoom??0);hi=Math.min(hi,current.node.max_zoom??22);
+ }
+ return [lo,hi];
 }
 export function validateProjectTree(draft:ProjectDraft,inputs:ActiveInputs|null):string|null{
  const flat=flatNodes(draft.nodes),sources=new Set(draft.sources.map(s=>s.id));
@@ -178,6 +186,7 @@ export function validateProjectTree(draft:ProjectDraft,inputs:ActiveInputs|null)
  const groupError=queryGroupTreeError(draft.nodes);if(groupError)return groupError;
  if(flat.some(f=>f.node.kind==='group'&&f.node.query_source_id&&!bindingFor(draft.sources.find(s=>s.id===(f.node.kind==='group'?f.node.query_source_id:undefined)),inputs)))return 'Группе запроса нужен источник PostGIS из каталога.';
  if(flat.some(f=>!validScaleRange(f.node)))return 'Масштабы должны быть положительными. Граница приближения должна быть ближе границы отдаления.';
+ if(flat.some(f=>f.node.kind==='group'&&(!Number.isInteger(f.node.min_zoom??0)||!Number.isInteger(f.node.max_zoom??22)||(f.node.min_zoom??0)<0||(f.node.max_zoom??22)>22||(f.node.min_zoom??0)>(f.node.max_zoom??22))))return 'Масштабы группы должны быть целыми z0–22 и от меньшего к большему.';
  if(flat.some(f=>f.node.kind==='layer'&&!validLayerZoom(f.node,layerZoomBounds(f.node,draft,inputs))))return 'Масштабы слоя должны быть целыми z0–22, в пределах разрешённого источника и от меньшего к большему.';
  if(flat.some(f=>f.node.kind==='layer'&&f.node.blend_mode!==undefined&&!isBlendMode(f.node.blend_mode)))return 'Недопустимый режим смешивания.';
  if(flat.some(f=>f.node.kind==='layer'&&f.node.hillshade!==undefined&&(!projectLayerIsHillshade(f.node,draft,inputs)||!validHillshadeSettings(f.node.hillshade))))return 'Недопустимые параметры отмывки рельефа.';

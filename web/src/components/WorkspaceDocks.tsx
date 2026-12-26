@@ -41,6 +41,7 @@ export function useDrawerFocus(open:'layers'|'inspector'|null,mobile:boolean,lef
 }
 export function ZoomRange({min,max,current}:{min:number;max:number;current:number}){
  const {t}=useTranslation(),r=zoomTrack(min,max,current);
+ if(min>max)return <small className="muted">{t("Нет общего диапазона")}</small>;
  return <div className="zoom-range" title={t('Приближение: z{min}–{max} · текущее z{current}',{min,max,current})} aria-label={t('Приближение: z{min}–{max} · текущее z{current}',{min,max,current})}>
  <span>z{min}–{max}</span><div className="zoom-range-track" aria-hidden="true"><i style={{left:r.start+'%',width:r.width+'%'}}/><b className={!r.visible?'outside':''} style={{left:r.marker+'%'}}/></div><span>z{current}</span></div>;
 }

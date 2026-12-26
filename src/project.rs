@@ -185,6 +185,11 @@ pub enum ProjectNode {
         query_source_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filter: Option<FilterExpr>,
+        /// Optional project-local zoom gate inherited by every descendant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_zoom: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_zoom: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_scale_denominator: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -356,6 +361,8 @@ impl ProjectDraft {
                         title: name_title,
                         query_source_id,
                         filter,
+                        min_zoom,
+                        max_zoom,
                         min_scale_denominator,
                         max_scale_denominator,
                         children,
@@ -366,6 +373,9 @@ impl ProjectDraft {
                         if let Some(f) = filter {
                             f.validate()?;
                         }
+                        ensure!(min_zoom.unwrap_or(0)<=max_zoom.unwrap_or(crate::tile::MAX_ZOOM)
+                            && max_zoom.unwrap_or(crate::tile::MAX_ZOOM)<=crate::tile::MAX_ZOOM,
+                            "invalid group zoom range");
                         ensure!(
                             crate::scale_visibility::ScaleRange::new(
                                 *min_scale_denominator,
