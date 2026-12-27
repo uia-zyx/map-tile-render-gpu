@@ -221,12 +221,12 @@ impl DiskCache {
         let oldest=i.entries.iter().min_by_key(|(_,e)|e.at).map(|(n,_)|n.clone());
         oldest.is_some_and(|n|self.delete(i,&n))
     }
-    fn get(&self, name:&str)->Option<Arc<Vec<u8>>> {
-        let mut i=self.index.lock().ok()?;
-        if self.degraded.load(Ordering::Relaxed){return None;}
-        let Some(entry)=i.entries.get(name).cloned() else {i.misses+=1; return None};
+    fn get(&self, name:&str)->(Option<Arc<Vec<u8>>>,&'static str) {
+        let Ok(mut i)=self.index.lock() else{return (None,"lock_error")};
+        if self.degraded.load(Ordering::Relaxed){return (None,"degraded");}
+        let Some(entry)=i.entries.get(name).cloned() else {i.misses+=1; return (None,"missing")};
         if !fresh(entry.at,self.ttl) {
-            self.delete(&mut i,name); i.misses+=1; return None;
+            self.delete(&mut i,name); i.misses+=1; return (None,"expired");
         }
         let result=(||->Result<Vec<u8>>{
             let path=self.root.join(name);
@@ -243,25 +243,28 @@ impl DiskCache {
             Ok(payload.to_vec())
         })();
         match result {
-            Ok(data)=>{i.hits+=1; Some(Arc::new(data))},
-            Err(_)=>{i.errors+=1; self.delete(&mut i,name); i.misses+=1; None}
+            Ok(data)=>{i.hits+=1; (Some(Arc::new(data)),"hit")},
+            Err(_)=>{i.errors+=1; self.delete(&mut i,name); i.misses+=1; (None,"invalid_or_unreadable")}
         }
     }
-    fn put(&self,name:&str,generation:u64,bytes:&[u8],oldest:Option<Instant>) {
-        let Ok(mut i)=self.index.lock() else {return;};
+    fn put(&self,name:&str,generation:u64,bytes:&[u8],oldest:Option<Instant>)->&'static str {
+        let Ok(mut i)=self.index.lock() else {return "lock_error";};
         let size=bytes.len() as u64 + HEADER_BYTES;
-        if generation!=self.generation.load(Ordering::Relaxed) || size>MAX_FILE || size>self.quota || !bytes.starts_with(PNG_MAGIC){return;}
+        if generation!=self.generation.load(Ordering::Relaxed){return "generation_changed";}
+        if size>MAX_FILE || size>self.quota{return "entry_too_large";}
+        if !bytes.starts_with(PNG_MAGIC){return "invalid_png";}
         // The reused SQL result may already be too old for disk admission.
         // Never extend a stale image lifetime by storing it as newly rendered.
         let at=if let Some(oldest)=oldest{
-            let age=oldest.elapsed();if age>=self.ttl{return;}
-            let Some(at)=SystemTime::now().checked_sub(age)else{return;};Some(at)
+            let age=oldest.elapsed();if age>=self.ttl{return "expired";}
+            let Some(at)=SystemTime::now().checked_sub(age)else{return "clock_error";};Some(at)
         }else{None};
-        if !self.delete(&mut i,name){return;}
+        if !self.delete(&mut i,name){return "delete_error";}
         // Reserve before allocating temp space; never exceed managed quota.
         while i.entries.len()>=MAX_ENTRIES || i.bytes>self.quota-size {
-            if !self.evict(&mut i){return;}
+            if !self.evict(&mut i){return "disk_quota";}
         }
+        let mut failure="io_error";
         let result=(||->Result<Entry>{
             let mut f=tempfile::Builder::new().prefix(TMP_PREFIX).rand_bytes(12).tempfile_in(&self.root)?;
             let mut digest=Sha256::new(); part(&mut digest,name.as_bytes()); digest.update(bytes);
@@ -269,18 +272,20 @@ impl DiskCache {
             if let Some(at)=at{
                 // Only touch the owned managed temp file before sync/persist.
                 // Unsupported or rounded-forward mtime fails closed.
+                failure="mtime_age_unavailable";
                 f.as_file().set_times(std::fs::FileTimes::new().set_modified(at))?;
                 ensure!(f.as_file().metadata()?.modified()?<=at,"cache age could not be preserved");
+                failure="io_error";
             }
             f.as_file().sync_all()?;
             let at=f.as_file().metadata()?.modified()?;
-            if oldest.is_some(){ensure!(fresh(at,self.ttl),"cache source age expired before commit");}
+            if oldest.is_some(){failure="expired";ensure!(fresh(at,self.ttl),"cache source age expired before commit");failure="io_error";}
             f.persist_noclobber(self.root.join(name)).map_err(|_|anyhow!("cache entry collision"))?;
             Ok(Entry{size,at})
         })();
         match result {
-            Ok(entry)=>{i.bytes+=size;i.entries.insert(name.to_owned(),entry);i.writes+=1;},
-            Err(_)=>i.errors+=1,
+            Ok(entry)=>{i.bytes+=size;i.entries.insert(name.to_owned(),entry);i.writes+=1;"stored"},
+            Err(_)=>{i.errors+=1;failure},
         }
     }
 }
@@ -294,25 +299,32 @@ impl Binding {
         // collision buffer. Binary fingerprint prevents schema drift.
         format!("{}.{}.bin",self.scope,hash(format!("{key:?}").as_bytes()))
     }
+    pub(super) fn diagnostic_key(&self,key:&Key)->u64{super::observability::opaque_cache_key(&(self.scope.as_str(),key))}
     pub(super) fn ttl(&self)->Duration{self.cache.ttl}
     pub(super) fn write_only(&self)->bool { self.cache.mode==Mode::Write }
     pub(super) fn generation(&self)->u64 {
         self.cache.generation.load(Ordering::Relaxed)
     }
     pub(super) async fn lookup(&self,key:&Key)->Option<Arc<Vec<u8>>> {
-        if self.write_only(){return None;}
+        self.lookup_diagnostic(key).await.0
+    }
+    pub(super) async fn lookup_diagnostic(&self,key:&Key)->(Option<Arc<Vec<u8>>>,&'static str) {
+        if self.write_only(){return (None,"write_only");}
         let name=self.name(key);let cache=self.cache.clone();
-        let permit=cache.io.clone().try_acquire_owned().ok()?;
-        tokio::task::spawn_blocking(move||{let _permit=permit;cache.get(&name)}).await.ok().flatten()
+        let Ok(permit)=cache.io.clone().try_acquire_owned() else{return (None,"io_busy")};
+        tokio::task::spawn_blocking(move||{let _permit=permit;cache.get(&name)}).await.unwrap_or((None,"worker_error"))
     }
     #[cfg(test)]
     pub(super) async fn store(&self,key:&Key,ticket:u64,bytes:Arc<Vec<u8>>) {
         self.store_with_age(key,ticket,bytes,None).await;
     }
     pub(super) async fn store_with_age(&self,key:&Key,ticket:u64,bytes:Arc<Vec<u8>>,oldest:Option<Instant>) {
+        let _=self.store_with_age_diagnostic(key,ticket,bytes,oldest).await;
+    }
+    pub(super) async fn store_with_age_diagnostic(&self,key:&Key,ticket:u64,bytes:Arc<Vec<u8>>,oldest:Option<Instant>)->&'static str {
         let name=self.name(key);let cache=self.cache.clone();
-        let Ok(permit)=cache.io.clone().try_acquire_owned() else{return;};
-        let _=tokio::task::spawn_blocking(move||{let _permit=permit;cache.put(&name,ticket,&bytes,oldest)}).await;
+        let Ok(permit)=cache.io.clone().try_acquire_owned() else{return "io_busy"};
+        tokio::task::spawn_blocking(move||{let _permit=permit;cache.put(&name,ticket,&bytes,oldest)}).await.unwrap_or("worker_error")
     }
     pub(super) async fn forget(&self,key:&Key) {
         let name=self.name(key);let cache=self.cache.clone();

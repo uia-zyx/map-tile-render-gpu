@@ -44,3 +44,6 @@ tower = { version = "0.5", features = ["util"] }
 [profile.release]
 lto = "thin"
 strip = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

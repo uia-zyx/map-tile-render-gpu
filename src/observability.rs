@@ -33,6 +33,14 @@ static TOTAL_MS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 tokio::task_local! { static REQUEST_ID: u64; }
 
+/// Process-local opaque correlation, salted independently on startup. Never
+/// log a Debug representation of cache keys (source identities may derive
+/// from credentials), nor a stable unsalted digest of those identities.
+pub fn opaque_cache_key<T:std::hash::Hash + ?Sized>(key:&T)->u64 {
+    use std::{hash::BuildHasher,collections::hash_map::RandomState};
+    static STATE:std::sync::OnceLock<RandomState>=std::sync::OnceLock::new();
+    STATE.get_or_init(RandomState::new).hash_one(key)
+}
 pub fn request_id() -> u64 { REQUEST_ID.try_with(|v| *v).unwrap_or(0) }
 /// Tokio spawned futures do not inherit task-local values. Call this inside
 /// the parent before spawning; no task-local value is retained after completion.
