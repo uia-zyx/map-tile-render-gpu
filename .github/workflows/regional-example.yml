@@ -36,7 +36,7 @@ jobs:
           if docker compose run --rm --no-deps -T renderer > "$dir/unready.log" 2>&1; then exit 1; fi
           grep -q 'No validated active regional generation' "$dir/unready.log"
           OSM_CACHE_MB=auto OSM_THREADS=auto docker compose -f compose.import.yml run --rm --build -T importer
-          docker compose -f compose.import.yml run --rm --no-deps -T --entrypoint python3 importer -m unittest -v test_regional_data
+          docker compose -f compose.import.yml run --rm --no-deps -T --entrypoint python3 importer -m unittest -v test_regional_data test_import_auto
           state() { docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT manifest FROM region_control.active'; }
           generation() { state | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])'; }
           first=$(generation)
@@ -103,8 +103,86 @@ jobs:
           /usr/bin/python3 regional_mvt_smoke.py http://localhost:18082
           mv "$dir/first.saved.osm.pbf" "$dir/first.osm.pbf"
           docker compose stop renderer
+          # AUTO on actual imported city + real DEM: unchanged PBF does not
+          # rescan or reimport; SQL relation identity and active manifest stay.
+          auto_identity() { docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT oid FROM pg_class WHERE relnamespace='map_region_$first'::regnamespace AND relname LIKE 'planet_osm_%' AND relkind='r' ORDER BY relname"; }
+          auto_oid=$(auto_identity)
+          auto_manifest=$(sha256sum "store/generations/$first/manifest.json" | cut -d' ' -f1)
+          IMPORT_MODE=auto docker compose -f compose.import.yml run --rm -T importer | tee "$dir/auto-unchanged.log"
+          grep -q 'reused committed PBF metadata, no osmium rescan' "$dir/auto-unchanged.log"
+          grep -q 'AUTO SKIP:' "$dir/auto-unchanged.log"
+          if grep -q 'Starting osm2pgsql' "$dir/auto-unchanged.log"; then exit 1; fi
+          test "$(generation)" = "$first"
+          test "$(auto_identity)" = "$auto_oid"
+          # Delete fixture artifacts only, never tables. Restore exact bytes
+          # from committed manifest/canonical DEM, with no external DEM fetch.
+          auto_dir="store/generations/$first"
+          mkdir -p "$dir/auto-original"
+          for name in style/config.json vector/heights.geojson source.sha256; do
+            mkdir -p "$dir/auto-original/$(dirname "$name")"
+            cp "$auto_dir/$name" "$dir/auto-original/$name"
+            rm "$auto_dir/$name"
+          done
+          docker compose exec -T db psql -XAt -U postgres -d regional -c "REVOKE SELECT ON map_region_$first.planet_osm_point FROM region_reader"
+          IMPORT_MODE=auto docker compose -f compose.import.yml run --rm -T importer | tee "$dir/auto-repair.log"
+          grep -q 'restored managed reader access planet_osm_point' "$dir/auto-repair.log"
+          docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT has_table_privilege('region_reader','map_region_$first.planet_osm_point','SELECT')" | grep -qx t
+          grep -q 'repaired only missing managed files; no PostGIS reimport' "$dir/auto-repair.log"
+          if grep -q 'Starting osm2pgsql' "$dir/auto-repair.log"; then exit 1; fi
+          for name in style/config.json vector/heights.geojson source.sha256; do cmp "$auto_dir/$name" "$dir/auto-original/$name"; done
+          test "$(auto_identity)" = "$auto_oid"
+          test "$(sha256sum "$auto_dir/manifest.json" | cut -d' ' -f1)" = "$auto_manifest"
+          # A corrupted existing file or the manifest never gets overwritten.
+          cp "$auto_dir/source.json" "$dir/auto-original/source.json"
+          printf '{}' > "$auto_dir/source.json"
+          if IMPORT_MODE=auto docker compose -f compose.import.yml run --rm -T importer; then exit 1; fi
+          test "$(cat "$auto_dir/source.json")" = '{}'
+          cp "$dir/auto-original/source.json" "$auto_dir/source.json"
+          cp "$auto_dir/manifest.json" "$dir/auto-original/manifest.json"
+          printf '{}' > "$auto_dir/manifest.json"
+          if IMPORT_MODE=auto docker compose -f compose.import.yml run --rm -T importer; then exit 1; fi
+          test "$(cat "$auto_dir/manifest.json")" = '{}'
+          cp "$dir/auto-original/manifest.json" "$auto_dir/manifest.json"
+          docker compose exec -T db psql -XAt -U postgres -d regional -c "INSERT INTO region_control.staged VALUES ('0123456789abcdef')"
+          if IMPORT_MODE=auto docker compose -f compose.import.yml run --rm -T importer; then exit 1; fi
+          docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT generation FROM region_control.staged" | grep -qx 0123456789abcdef
+          docker compose exec -T db psql -XAt -U postgres -d regional -c "DELETE FROM region_control.staged WHERE generation='0123456789abcdef'"
+          if IMPORT_MODE=auto DEM_MODE=off docker compose -f compose.import.yml run --rm -T importer; then exit 1; fi
+          test "$(generation)" = "$first"
+          test "$(auto_identity)" = "$auto_oid"
+          echo 'AUTO RECONCILE PASS: real native PostGIS + DEM, no reimport, exact recovered assets, corrupt/interrupted/changed settings preserved.'
           docker compose -f compose.import.yml run --rm -T importer
           test "$(generation)" = "$first"
+          # Separate disposable project demonstrates the changed-input AUTO
+          # path without weakening the existing append/replace cleanup oracle.
+          (
+            export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME}-auto"
+            export MAP_GENERATIONS_HOST_DIR="$dir/auto-store" DEM_MODE=off IMPORT_MODE=auto
+            mkdir -p "$MAP_GENERATIONS_HOST_DIR"
+            trap 'docker compose -f compose.import.yml down -v || true' EXIT
+            docker compose -f compose.import.yml run --rm --build -T importer
+            auto_first=$(docker compose -f compose.import.yml exec -T db psql -XAt -U postgres -d regional -c "SELECT manifest->>'generation' FROM region_control.active")
+            rm "$MAP_GENERATIONS_HOST_DIR/$auto_first/vector/source.osm.pbf"
+            docker compose -f compose.import.yml run --rm -T importer | tee "$dir/auto-snapshot-repair.log"
+            grep -q 'AUTO SKIP:' "$dir/auto-snapshot-repair.log"
+            cmp "$OSM_PBF" "$MAP_GENERATIONS_HOST_DIR/$auto_first/vector/source.osm.pbf"
+            test "$(cat "$MAP_GENERATIONS_HOST_DIR/active")" = "$auto_first"
+            export OSM_PBF="$dir/second.osm.pbf"
+            docker compose -f compose.import.yml run --rm -T importer | tee "$dir/auto-new.log"
+            grep -q 'Starting osm2pgsql' "$dir/auto-new.log"
+            grep -q 'previous active generation preserved' "$dir/auto-new.log"
+            auto_second=$(docker compose -f compose.import.yml exec -T db psql -XAt -U postgres -d regional -c "SELECT manifest->>'generation' FROM region_control.active")
+            test "$auto_second" != "$auto_first"
+            test -s "$MAP_GENERATIONS_HOST_DIR/$auto_first/manifest.json"
+            test "$(cat "$MAP_GENERATIONS_HOST_DIR/active")" = "$auto_second"
+            docker compose -f compose.import.yml exec -T db psql -XAt -U postgres -d regional -c "SELECT count(*) FROM pg_namespace WHERE nspname='map_region_$auto_first'" | grep -qx 1
+            docker compose -f compose.import.yml exec -T db psql -XAt -U postgres -d regional -c 'SELECT manifest FROM region_control.active' | python3 -c 'import json,sys; p=json.load(sys.stdin); assert len(p["inputs"])==2 and p["merge"]["new_only"]>0'
+            IMPORT_MODE=auto docker compose -f compose.import.yml run --rm -T importer | tee "$dir/auto-repeat.log"
+            grep -q 'AUTO SKIP:' "$dir/auto-repeat.log"
+            if grep -q 'Starting osm2pgsql' "$dir/auto-repeat.log"; then exit 1; fi
+            test "$(cat "$MAP_GENERATIONS_HOST_DIR/active")" = "$auto_second"
+            echo 'AUTO NEW SOURCE PASS: real append, previous schema/store retained, repeat no import.'
+          )
           export OSM_PBF="$dir/second.osm.pbf"
           docker compose -f compose.import.yml run --rm -T importer
           append=$(generation)
