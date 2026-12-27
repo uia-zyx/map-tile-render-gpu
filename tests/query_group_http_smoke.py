@@ -52,7 +52,7 @@ red=[1,0,0,1];blue=[0,0,1,1]
 with tempfile.TemporaryDirectory() as d:
     root=pathlib.Path(d);(root/'projects').mkdir()
     (root/'base.geojson').write_text('{"type":"FeatureCollection","features":[]}')
-    table_refs=[{'id':t,'schema':'map_tile_test','table':t,'geometry_column':'geom'} for t in ('query_group','parent_dense','overview_polygons','wkb_dense')]
+    table_refs=[{'id':t,'schema':'map_tile_test','table':t,'geometry_column':'geom'} for t in ('query_group','parent_dense','overview_polygons','wkb_dense_lines')]
     configured=[{'id':id,'title':id,'kind':'postgis','style':{'point':c,'radius':5},'postgis_simplify_m':m}
         for id,c,m in [('configured-red',red,2),('configured-blue',blue,2),('configured-other',blue,3)]]
     configured += [{'id':id,'title':id,'kind':'postgis','style':{'fill':c,'generalize':True,
@@ -107,9 +107,13 @@ with tempfile.TemporaryDirectory() as d:
         dense['nodes'][0].pop('query_source_id');install(b,'/api/projects/dense-plain',dense);assert raw_dense==shared(b,'/api/projects/dense-plain')
         # Large ordinary exact child fallback: speculative group stays 8k;
         # its 25,001-row coarse layer succeeds completely without JSON cache.
-        large=copy.deepcopy(draft);large['sources'][0]['table_id']='wkb_dense';large['nodes'][0].pop('filter')
+        large=copy.deepcopy(draft);large['sources'][0]['table_id']='wkb_dense_lines';large['nodes'][0].pop('filter')
         large['nodes'][0]['children']=[node('red',red,{'op':'lte','column':'id','value':25001}),node('blue',blue,eq('id',25002))]
-        large['nodes'][0]['children'][1]['style']['radius']=2
+        # A dense point layer has an independent 16,384 shared-symbol
+        # candidate ceiling; the native 25,001 point oracle remains intact.
+        # This HTTP fixture exercises ordinary roads/streams without symbols.
+        large['nodes'][0]['children'][0]['style']={'stroke':red,'width':4,'point':[0,0,0,0],'radius':0,'generalize':False}
+        large['nodes'][0]['children'][1]['style']={'stroke':blue,'width':4,'point':[0,0,0,0],'radius':0,'generalize':False}
         install(b,'/api/projects/large-group',large)
         begin=time.perf_counter();raw_large=shared(b,'/api/projects/large-group');elapsed=(time.perf_counter()-begin)*1000
         ls=stats(b,'/api/projects/large-group');assert ls['queries_started']==3 and ls['queries_completed']==2 and ls['query_failures']==1,ls

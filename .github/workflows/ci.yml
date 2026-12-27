@@ -73,6 +73,10 @@ jobs:
           CREATE TABLE map_tile_test.wkb_dense (id bigint PRIMARY KEY,geom geometry(Point,4326) NOT NULL);
           INSERT INTO map_tile_test.wkb_dense
             SELECT i,ST_SetSRID(ST_MakePoint(37.60+(i%500)*0.000001,55.70+(i/500)*0.000001),4326) FROM generate_series(1,100001) i;
+          CREATE TABLE map_tile_test.wkb_dense_lines (id bigint PRIMARY KEY,geom geometry(LineString,4326) NOT NULL);
+          INSERT INTO map_tile_test.wkb_dense_lines
+            SELECT i,ST_SetSRID(ST_MakeLine(ST_MakePoint(37.60+(i%500)*0.000001,55.70+(i/500)*0.000001),ST_MakePoint(42.60+(i%500)*0.000001,55.70+(i/500)*0.000001)),4326) FROM generate_series(1,25001) i;
+          INSERT INTO map_tile_test.wkb_dense_lines VALUES (25002,ST_SetSRID(ST_MakeLine(ST_MakePoint(70,20),ST_MakePoint(75,20)),4326));
           CREATE TABLE map_tile_test.wkb_large_polygon (id text PRIMARY KEY,geom geometry(Polygon,4326) NOT NULL);
           INSERT INTO map_tile_test.wkb_large_polygon
           SELECT 'large',ST_MakePolygon(ST_AddPoint(line,ST_StartPoint(line))) FROM (SELECT ST_MakeLine(p ORDER BY i) line
@@ -160,7 +164,7 @@ jobs:
           CREATE INDEX query_group_geom_idx ON map_tile_test.query_group USING gist (geom);
           CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
-          GRANT SELECT ON map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.zoom_features,map_tile_test.zoom_literal,map_tile_test.inspect_places,map_tile_test.parsed_features,map_tile_test.wkb_mixed,map_tile_test.wkb_z,map_tile_test.wkb_dense,map_tile_test.wkb_large_polygon TO map_reader;
+          GRANT SELECT ON map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.zoom_features,map_tile_test.zoom_literal,map_tile_test.inspect_places,map_tile_test.parsed_features,map_tile_test.wkb_mixed,map_tile_test.wkb_z,map_tile_test.wkb_dense,map_tile_test.wkb_dense_lines,map_tile_test.wkb_large_polygon TO map_reader;
           GRANT SELECT ON public.pg_stat_statements,map_tile_test.query_group TO map_reader;
           GRANT SELECT ON map_tile_test.halo_dense_poly,map_tile_test.byte_dense_lines,map_tile_test.parent_base,map_tile_test.parent_detail,map_tile_test.parent_wgs84,map_tile_test.parent_cross,map_tile_test.parent_dense,map_tile_test.parent_geom,map_tile_test.parent_geom4326,map_tile_test.parent_near,map_tile_test.parent_invalid TO map_reader;
           SQL
