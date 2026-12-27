@@ -22,13 +22,14 @@ OSM_PBF=C:/GIS/my-region.osm.pbf
 # MAP_READER_PASSWORD=...
 # REGION_PG_MAX_CONNECTIONS=800  # keep only if this is your existing explicit value
 # MAP_NOMINATIM_ENDPOINT=http://host.docker.internal:8081/search
+# MAP_NOMINATIM_PUBLIC=0 # explicit local opt-in only after reading docs/place-search.md
 # MAP_AI_ENABLE=1
 # MAP_AI_BASE_URL=https://api.openai.com/v1
 # MAP_AI_MODEL=...
 # MAP_AI_API_KEY=...
 ```
 
-Публичные демонстрационные пароли в tracked `.env` только для local demo с непубликуемым портом PostgreSQL. Никогда не используйте их на общей машине и не меняйте действующие credentials автоматически. Nominatim endpoint должен быть собственным или явно разрешённым провайдером; встроенного публичного endpoint нет. Внешний AI не включается сам.
+Публичные демонстрационные пароли в tracked `.env` только для local demo с непубликуемым портом PostgreSQL. Никогда не используйте их на общей машине и не меняйте действующие credentials автоматически. Поиск через собственный или авторизованный Nominatim endpoint; публичный OSMF режим выключен по умолчанию и включается только локальным оператором после чтения [правил](https://operations.osmfoundation.org/policies/nominatim/) (см. [настройку](place-search.md)). Внешний AI не включается сам.
 
 ## Quick start (EN)
 
@@ -36,4 +37,4 @@ Root: run `start.cmd` or `./start.sh`; `.env` is optional. The regional example 
 
 The launcher automatically adds `.env.local` if it exists. For direct Compose name both env files only when the override file exists. Shell variables take precedence. CPU threads, WMS workers, PostgreSQL resource profile, and OSM import cache/threads retain their automatic settings; the launcher probes GPU availability. Existing tuned regional cache budgets and debug JSON logging remain defaults. Exact managed PostGIS disk cache stays enabled in the regional example and disabled in root; `unlimited` quota, 5120 MiB reserve, fixed 32 MiB max per entry and default TTL 86400 s. The render-active and per-DSN idle socket defaults stay fixed at 2. Opt into the experimental adaptive `auto` modes explicitly; no CPU throughput gain was established in the 2/4-worker test. To disable the raster source cache, set `MAP_RASTER_SOURCE_CACHE_DIR=` explicitly; use `MAP_POSTGIS_PARENT_ZOOM=off` for the parent vector cache.
 
-Before pulling an update, back up your existing `.env` privately outside Git and preserve your custom values (including an existing `REGION_PG_MAX_CONNECTIONS=800` override if used) in `.env.local` without overwriting existing overrides. Never replace passwords for an existing database or change its Compose project name as part of this migration. Git protects conflicting local edits; do not use destructive reset or volume deletion. No import is required to adopt the shorter configuration. Keep real credentials and API keys out of Git. The public sample credentials are for an isolated local demo only. A configured Nominatim service must be authorised or self-hosted.
+Before pulling an update, back up your existing `.env` privately outside Git and preserve your custom values (including an existing `REGION_PG_MAX_CONNECTIONS=800` override if used) in `.env.local` without overwriting existing overrides. Never replace passwords for an existing database or change its Compose project name as part of this migration. Git protects conflicting local edits; do not use destructive reset or volume deletion. No import is required to adopt the shorter configuration. Keep real credentials and API keys out of Git. The public sample credentials are for an isolated local demo only. A configured Nominatim service must be authorized or self-hosted; public OSMF mode is disabled by default and requires a deliberate local opt-in after reading [the usage policy](https://operations.osmfoundation.org/policies/nominatim/) ([configuration](place-search.md)).

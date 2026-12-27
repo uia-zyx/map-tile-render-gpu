@@ -1,15 +1,49 @@
-# Поиск адресов / Address search
+# Поиск адресов / Place search
 
-Лупа на карте → адрес или название → Enter или кнопка поиска → выбрать результат. Карта перейдёт к области результата; проект и стили не меняются. Поиск только вручную, без автодополнения.
+Нажмите значок лупы на карте → введите название общедоступного места → Enter или «Найти» → выберите результат. Карта перейдёт к области результата; проект и стили не меняются. Запрос отправляется только вручную, без автодополнения.
 
-Настройка: `MAP_NOMINATIM_ENDPOINT=https://geocoder.example.invalid/search` (замените на адрес собственного сервиса или провайдера, которого вы вправе использовать). По умолчанию пусто. После изменения пересоздайте контейнер рендера. Для собственного локального сервиса HTTP разрешён только на private/loopback IP; в контейнере loopback означает сам контейнер. Для удалённого провайдера нужен HTTPS. В Windows Docker Desktop собственный сервис на хосте можно указать как `http://host.docker.internal:8081/search` (подставьте фактический порт); сервис в той же Docker-сети — по его имени. При старте закрепляются DNS-адреса, после изменения DNS перезапустите сервер. Перенаправления, URL из браузера, прокси и link-local metadata не разрешены. Публичный OSMF Nominatim не встроен и не разрешён. [Политика публичного сервиса](https://operations.osmfoundation.org/policies/nominatim/).
+## Локальный открытый Nominatim (без ключа)
 
-Поиск передаёт только введённую строку и язык UI выбранному оператором сервису. Не вводите конфиденциальные данные; сторонний провайдер может их хранить. В логах Studio строка не записывается. Кэш результатов в памяти до 256 запросов на час, глобальный для процесса лимит одного исходящего запроса в секунду (не межсерверный). 8 результатов, ограничение ответа 128 KiB, тайм-аут 8 сек, без массовых запросов. Источник данных указан в результатах. Если провайдер не отвечает при старте или запросе, карта работает независимо.
+**Прежде чем включать: [правила публичного сервиса OSMF Nominatim](https://operations.osmfoundation.org/policies/nominatim/).** Это ограниченный общественный сервер, а не бесплатная безлимитная инфраструктура. Разработчик/оператор приложения самостоятельно принимает решение о его использовании и отвечает за соблюдение правил.
+
+Для одного локального доверенного экземпляра, например в `examples/.env.local` (при запуске через start.cmd/start.sh) или локальном `.env` рядом с выбранным compose:
+
+```dotenv
+MAP_NOMINATIM_ENDPOINT=
+MAP_NOMINATIM_PUBLIC=1
+```
+
+Пересоздайте **один** выбранный контейнер рендера. Если используете прямой Docker Compose с `.env.local`, явно передайте `--env-file .env --env-file .env.local` (файл должен существовать) либо измените только локальный `.env`. Режим **выключен по умолчанию**. API-ключ не нужен. При отключении поставьте `MAP_NOMINATIM_PUBLIC=0`. Указанный собственный endpoint имеет приоритет; нет автоматического перехода на публичный сервер при его сбое.
+
+Ограничения: только действия пользователя, максимум 1 исходящий запрос в секунду **на всё приложение** (не на отдельного пользователя), без массового поиска, автоматизации, периодических, систематических запросов или выгрузки списков. Серверный proxy идентифицирует приложение, выдерживает минимум 1.1 секунды между исходящими запросами, хранит до 1024 результатов в памяти до 24 часов и при перегрузке не повторяет запрос автоматически. При 429/503 публичного провайдера новые промахи кэша временно заблокированы; подсказка и атрибуция видны до отправки запроса. Для публичного режима необходим доступный на запись общий `MAP_PROJECTS_DIR`: эксклюзивная файловая блокировка не позволяет двум CPU/GPU процессам одного хранилища одновременно обращаться к сервису. Не удаляйте файл блокировки во время работы. Разные хранилища/машины не синхронизируются; **не включайте режим на нескольких экземплярах одного приложения или в общедоступных/масштабируемых развёртываниях**. При необходимости большего объёма используйте собственный сервер или авторизованного провайдера.
+
+## Собственный или авторизованный сервер
+
+`MAP_NOMINATIM_ENDPOINT=https://geocoder.example.invalid/search` (замените на адрес собственного сервиса или провайдера, которого вправе использовать). После изменения пересоздайте контейнер рендера. HTTP разрешён только на private/loopback IP; в контейнере loopback означает сам контейнер. Для удалённого провайдера нужен HTTPS. На Windows Docker Desktop собственный сервис на хосте можно указать как `http://host.docker.internal:8081/search` с фактическим портом; сервис в той же Docker-сети — по его имени. DNS-адреса закрепляются при старте, перенаправления, URL из браузера, прокси и link-local metadata не разрешены. Собственный режим сохраняет кэш 256 запросов на час и ограничение 1 исходящего запроса в секунду на процесс.
+
+Запрос передаёт только введённую строку и язык UI выбранному сервису. **Не вводите личные данные или конфиденциальную информацию**; провайдер может их хранить. Studio не записывает текст запроса в логи. До 8 результатов, ограничение ответа 128 KiB, тайм-аут 8 сек. Если поиск недоступен, карта работает независимо.
 
 ---
 
-Click the map search icon → type a location → press Enter or Search → pick a result. The map pans/fits the result, without saving project changes. No autocomplete.
+Click the map search icon → enter a public place or name → Enter or Search → pick a result. The map pans/fits the result, without saving project changes. No autocomplete.
 
-Set `MAP_NOMINATIM_ENDPOINT=https://geocoder.example.invalid/search` to your own or authorized Nominatim-compatible endpoint; blank disables search. Recreate the renderer after changes. HTTP is allowed only for explicitly configured private/loopback addresses; Docker loopback is the renderer container itself. Remote providers require HTTPS. For your own service on the Windows Docker Desktop host, use `http://host.docker.internal:8081/search` with the actual port; for a service on the same Docker network, use its service name. DNS is pinned at startup; restart after endpoint DNS changes. Redirects, request-selected destinations, proxies and link-local metadata are prohibited. The public OSMF service is not built in or allowed. [Public service policy](https://operations.osmfoundation.org/policies/nominatim/).
+## Local public Nominatim (no API key)
 
-Only the submitted text and UI language are shared; do not enter confidential data, as the provider may retain it. Studio does not log query text. In-memory cache: 256 queries for 1 hour; one outbound request per second per server process, not a distributed limiter. Up to 8 results, 128 KiB response, 8-second timeout; no bulk lookup. Attribution is shown with results. Maps remain available independently. [Nominatim Search API](https://nominatim.org/release-docs/latest/api/Search/).
+**Before enabling: [OSMF public Nominatim usage policy](https://operations.osmfoundation.org/policies/nominatim/).** This is a limited community service, not unlimited free infrastructure. The application developer/operator must make the deliberate, informed decision and is responsible for compliance.
+
+For one local trusted instance, e.g. `examples/.env.local` when using start.cmd/start.sh, or your local `.env` next to the selected Compose file:
+
+```dotenv
+MAP_NOMINATIM_ENDPOINT=
+MAP_NOMINATIM_PUBLIC=1
+```
+
+Recreate **one** selected renderer container. With direct Compose, explicitly include `--env-file .env --env-file .env.local` if that override file exists, or edit only your local `.env`. Public mode is **off by default**, needs no key, and can be disabled by setting `MAP_NOMINATIM_PUBLIC=0`. A separately configured custom endpoint takes priority; its failure does not fall back to the public service.
+
+Manual end-user searches only; at most 1 outbound request per second **for the entire application** (not per user). No bulk, automated, periodic, systematic requests or list extraction. The server proxy identifies the app, spaces outgoing requests at least 1.1 seconds apart, caches up to 1024 results in memory for 24 hours, and does not retry automatically. On upstream 429/503, new cache misses are temporarily blocked; policy notice and attribution are shown before sending. Public mode requires a writable shared `MAP_PROJECTS_DIR`: a lifetime file lease prevents two CPU/GPU processes sharing that store from simultaneously using the service. Never remove the lock during operation. Different stores/machines do not share the limiter; **do not enable multiple instances of the application or use this mode in public/scaled deployments**. Use an authorized provider or self-host for heavier usage.
+
+## Your own or authorized server
+
+Set `MAP_NOMINATIM_ENDPOINT=https://geocoder.example.invalid/search` to your own or authorized Nominatim-compatible endpoint. Recreate the renderer. HTTP is allowed only for explicitly configured private/loopback addresses; Docker loopback is the container itself. Remote providers require HTTPS. On Windows Docker Desktop use `http://host.docker.internal:8081/search` with the actual port for your own host service; use the service name on the same Compose network. DNS is pinned at startup. Redirects, browser-selected destinations, proxies and link-local metadata are prohibited. Custom mode keeps a 256-entry one-hour result cache and one outbound request per second per process.
+
+Only the submitted text and UI language are shared; **do not enter personal or confidential data**, as providers may retain it. Studio does not log query text. Up to 8 results, 128 KiB response, 8-second timeout. Maps remain available independently. [Nominatim Search API](https://nominatim.org/release-docs/latest/api/Search/).

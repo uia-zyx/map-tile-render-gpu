@@ -528,13 +528,13 @@ fn spatial_query_with_native_bounds(schema:&str,table:&str,geom:&str,predicate:O
 fn spatial_query_with_members(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>)->String{
     spatial_query_projected(schema,table,geom,predicate,simplify_parameter,native_bounds,members,None,None)
 }
-fn spatial_query_projected(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<usize>)->String{
+fn spatial_query_projected(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<(usize,bool)>)->String{
     spatial_query_transport(schema,table,geom,predicate,simplify_parameter,native_bounds,members,properties,min_bbox_parameter,false)
 }
-fn spatial_query_transport(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<usize>,binary:bool)->String{
-    spatial_query_transport_mode(schema,table,geom,predicate,simplify_parameter,native_bounds,members,properties,min_bbox_parameter,binary,false)
+fn spatial_query_transport(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<(usize,bool)>,binary:bool)->String{
+    spatial_query_transport_mode(schema,table,geom,predicate,simplify_parameter,native_bounds,members,properties,min_bbox_parameter,binary,false,None)
 }
-fn spatial_query_transport_mode(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<usize>,binary:bool,count_first:bool)->String{
+fn spatial_query_transport_mode(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<(usize,bool)>,binary:bool,count_first:bool,exact_bounds_parameter:Option<usize>)->String{
     // Inline the one-row envelope CTE so a custom PostgreSQL plan sees the
     // actual bounds and can choose spatial or selective attribute indexes.
     // Keep native_rows/counted/matched materialized: the envelope alone is
@@ -555,7 +555,27 @@ fn spatial_query_transport_mode(schema:&str,table:&str,geom:&str,predicate:Optio
     // Keep $6 typed/bound even for a projected attribute row. Only the exact
     // configured name is excluded; aliases never enter untrusted SQL.
     let properties=format!("({properties}) - $6::text");
-    let min_bbox=min_bbox_parameter.map(|p|format!(r#" AND ((ST_XMax(Box3D(t."{geom}")) - ST_XMin(Box3D(t."{geom}"))) * (ST_YMax(Box3D(t."{geom}")) - ST_YMin(Box3D(t."{geom}"))) >= ${p}::float8 OR ST_XMin(Box3D(t."{geom}")) < -20037500 OR ST_XMax(Box3D(t."{geom}")) > 20037500)"#)).unwrap_or_default();
+    let min_bbox=min_bbox_parameter.map(|(p,line)|{
+        let w=format!(r#"(ST_XMax(Box3D(t."{geom}")) - ST_XMin(Box3D(t."{geom}")))"#);
+        let h=format!(r#"(ST_YMax(Box3D(t."{geom}")) - ST_YMin(Box3D(t."{geom}")))"#);
+        let extent=if line{format!("({w}*{w}+{h}*{h})")}else{format!("({w} * {h})")};
+        format!(r#" AND ({extent} >= ${p}::float8 OR ST_XMin(Box3D(t."{geom}")) < -20037500 OR ST_XMax(Box3D(t."{geom}")) > 20037500)"#)
+    }).unwrap_or_default();
+    // Simplification may bridge a tight envelope even when the unsimplified
+    // path/ring never intersects it. Keep the original broad intersection,
+    // while the tighter native bbox is a safe upper bound of all vertices.
+    let intersection=if let Some(p)=exact_bounds_parameter{
+        format!(r#"ST_Intersects(t."{geom}",ST_Transform(ST_MakeEnvelope(${p}::float8,${}::float8,${}::float8,${}::float8,4326),$5::integer))"#,p+1,p+2,p+3)
+    }else{format!(r#"ST_Intersects(t."{geom}",s.bounds)"#)};
+    // Geometry crossing the canonical Web Mercator world edge can wrap or
+    // clamp during 4326 conversion; conservatively retain it. These strips
+    // are indexed bbox predicates too, not a row-by-row unbounded scan. The
+    // original exact broad intersection still limits every selected row.
+    let indexed_bounds=if exact_bounds_parameter.is_some(){format!(r#"(t."{geom}" && ST_Envelope(s.bounds)
+        OR t."{geom}" && ST_MakeEnvelope(-1e15,-1e15,-20037500,1e15,3857)
+        OR t."{geom}" && ST_MakeEnvelope(20037500,-1e15,1e15,1e15,3857)
+        OR t."{geom}" && ST_MakeEnvelope(-1e15,-1e15,1e15,-20037500,3857)
+        OR t."{geom}" && ST_MakeEnvelope(-1e15,20037500,1e15,1e15,3857))"#)}else{format!(r#"t."{geom}" && ST_Envelope(s.bounds)"#)};
     let geometry = match simplify_parameter {
         Some(i) => format!(r#"ST_SimplifyPreserveTopology(t."{geom}",${i}::float8)"#),
         None => format!(r#"t."{geom}""#),
@@ -572,7 +592,7 @@ WITH search AS NOT MATERIALIZED (
   END,$5::integer) AS bounds
 ), native_rows AS MATERIALIZED (
   SELECT t.* FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
-  WHERE t."{geom}" && ST_Envelope(s.bounds) AND ST_Intersects(t."{geom}",s.bounds){filter}{min_bbox}
+  WHERE {indexed_bounds} AND {intersection}{filter}{min_bbox}
   LIMIT $7
 ), counted AS MATERIALIZED (SELECT count(*) AS n FROM native_rows),
 matched AS MATERIALIZED (
@@ -597,8 +617,8 @@ matched AS MATERIALIZED (
     THEN ST_AsBinary(ST_Transform({geometry},4326),'NDR') ELSE NULL END AS wkb,
     ({properties})::text AS props, {member_values} AS membership
   FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
-  WHERE t."{geom}" && ST_Envelope(s.bounds)
-    AND ST_Intersects(t."{geom}",s.bounds){filter}{min_bbox}
+  WHERE {indexed_bounds}
+    AND {intersection}{filter}{min_bbox}
   LIMIT $7
 ),
 stats AS (
@@ -621,7 +641,7 @@ WITH search AS NOT MATERIALIZED (
   END,$5::integer) AS bounds
 ), native_rows AS MATERIALIZED (
   SELECT t.* FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
-  WHERE t."{geom}" && ST_Envelope(s.bounds) AND ST_Intersects(t."{geom}",s.bounds){filter}{min_bbox}
+  WHERE {indexed_bounds} AND {intersection}{filter}{min_bbox}
   LIMIT $7
 ), counted AS MATERIALIZED (SELECT count(*) AS n FROM native_rows),
 matched AS MATERIALIZED (
@@ -647,8 +667,8 @@ matched AS MATERIALIZED (
     'properties',{properties}{native}{membership}
   ) AS feature
   FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
-  WHERE t."{geom}" && ST_Envelope(s.bounds)
-    AND ST_Intersects(t."{geom}",s.bounds){filter}{min_bbox}
+  WHERE {indexed_bounds}
+    AND {intersection}{filter}{min_bbox}
   LIMIT $7
 ),
 stats AS (
@@ -809,11 +829,16 @@ pub async fn postgis_geojson_filtered_zoom_simplified_data(
     )
     .await
 }
+/// World-projected conservative upper bounds on an individual rendered part.
+/// Both values are zero when disabled; choose by verified homogeneous typmod.
+#[derive(Clone,Copy,Debug)]
+pub struct OverviewExtent {pub polygon_area_m2:f64,pub line_diagonal_sq_m2:f64}
+impl OverviewExtent {pub fn bits(self)->[u64;2]{[self.polygon_area_m2.to_bits(),self.line_diagonal_sq_m2.to_bits()]}}
 /// Render-only coarse polygon extent pushdown; the caller must derive the
 /// threshold from the effective style. Native 3857 polygon metadata gates it.
 pub async fn postgis_overview_data(dsn:&str,table:&TableRef,bbox:[f64;4],filter:Option<&FilterExpr>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>,min_bbox_area_m2:Option<f64>)->Result<PostgisTileData>{
     let relation=format!("{}.{}",table.schema,table.table);
-    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,false,None,min_bbox_area_m2,None,binary_geometry_enabled()).await
+    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,false,None,min_bbox_area_m2.map(|polygon_area_m2|OverviewExtent{polygon_area_m2,line_diagonal_sq_m2:0.}),None,binary_geometry_enabled()).await
 }
 /// Bounded raw parent read. Native envelope, validity and EWKB are internal; no
 /// simplification or feature-zoom predicate is applied. Static catalog filters remain.
@@ -842,14 +867,15 @@ pub async fn postgis_group_geojson(dsn:&str,table:&TableRef,bbox:[f64;4],filters
     postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,None)),zoom,simplify_m,false,Some(filters),None,None,binary_geometry_enabled()).await
 }
 /// Composite-only geometry paint bounds. Narrowing is applied in the same
-/// read-only transaction only after verified homogeneous polygon metadata;
+/// read-only transaction only after verified homogeneous polygon metadata (or
+/// homogeneous line metadata for explicitly simplified overview geometry);
 /// point, mixed, untyped or other projections retain the full shared halo.
-pub async fn postgis_composite_data(dsn:&str,table:&TableRef,bbox:[f64;4],tight_bbox:Option<[f64;4]>,filter:Option<&FilterExpr>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>,min_bbox_area_m2:Option<f64>)->Result<PostgisTileData>{
+pub async fn postgis_composite_data(dsn:&str,table:&TableRef,bbox:[f64;4],tight_bbox:Option<[f64;4]>,filter:Option<&FilterExpr>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>,min_bbox_area_m2:Option<OverviewExtent>)->Result<PostgisTileData>{
     let relation=format!("{}.{}",table.schema,table.table);
     postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,false,None,min_bbox_area_m2,tight_bbox,binary_geometry_enabled()).await
 }
 /// Expanded transport is exclusive to an ordinary catalog-bound render selected by the caller.
-pub async fn postgis_composite_render_data(dsn:&str,table:&TableRef,bbox:[f64;4],tight_bbox:Option<[f64;4]>,filter:Option<&FilterExpr>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>,min_bbox_area_m2:Option<f64>)->Result<PostgisTileData>{
+pub async fn postgis_composite_render_data(dsn:&str,table:&TableRef,bbox:[f64;4],tight_bbox:Option<[f64;4]>,filter:Option<&FilterExpr>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>,min_bbox_area_m2:Option<OverviewExtent>)->Result<PostgisTileData>{
     let relation=format!("{}.{}",table.schema,table.table);
     let large=std::env::var("MAP_POSTGIS_LARGE_RENDER").map_or(true,|v|v=="1");
     postgis_geojson_impl_mode(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,false,None,min_bbox_area_m2,tight_bbox,binary_geometry_enabled(),large).await
@@ -872,7 +898,7 @@ async fn postgis_geojson_impl(
     simplify_m: Option<f64>,
     native_bounds:bool,
     group_filters:Option<&[Option<FilterExpr>]>,
-    min_bbox_area_m2:Option<f64>,
+    min_bbox_area_m2:Option<OverviewExtent>,
     tight_bbox:Option<[f64;4]>,
     binary_transport:bool,
 ) -> Result<PostgisTileData> {
@@ -888,7 +914,7 @@ async fn postgis_geojson_impl_mode(
     simplify_m: Option<f64>,
     native_bounds:bool,
     group_filters:Option<&[Option<FilterExpr>]>,
-    min_bbox_area_m2:Option<f64>,
+    min_bbox_area_m2:Option<OverviewExtent>,
     tight_bbox:Option<[f64;4]>,
     binary_transport:bool,
     large_transport:bool,
@@ -927,12 +953,14 @@ async fn postgis_geojson_impl_mode(
         // A speculative union must not consume the full ordinary layer
         // deadline before falling back to exact reads. The same read-only
         // transaction and native predicates remain in force.
-        let setup=if group_filters.is_some(){"SET LOCAL statement_timeout = '2500ms'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;"}else{"SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;"};
-        tx.batch_execute(setup)
-            .await.map_err(|e| driver_failure(e,DriverPhase::Metadata,"PostGIS transaction configuration failed"))?;
+        // The catalog path pipelines SET LOCAL and its explicitly typed
+        // metadata query. Legacy raw bindings keep the previous sequential
+        // setup/search-path behavior and validation.
+        if catalog_filter.is_none(){tx.batch_execute(catalog::render_metadata_setup(group_filters.is_some()))
+            .await.map_err(|e| driver_failure(e,DriverPhase::Metadata,"PostGIS transaction configuration failed"))?;}
         let selection=zoom_selection(zoom);
-        let (srid, compiled, columns, members, text_columns, polygon_native) = if let Some((metadata_ref,filter))=catalog_filter {
-            let metadata=catalog::inspect_table(&tx,metadata_ref).await?;
+        let (srid, compiled, columns, members, text_columns, polygon_native, line_native) = if let Some((metadata_ref,filter))=catalog_filter {
+            let metadata=catalog::inspect_render_table(&tx,metadata_ref,group_filters.is_some()).await?;
             let compiled=filter.map(|f|catalog::compile_filter(f,&metadata,9)).transpose().map_err(|_|SourceFailure(SourceFailureKind::InvalidFilter))?;
             let mut first=9+compiled.as_ref().map_or(0,|c|c.parameters.len());
             let mut members=Vec::new();
@@ -945,8 +973,9 @@ async fn postgis_geojson_impl_mode(
             // equality for native TEXT/VARCHAR (not CHAR, domains or numbers).
             let text_columns=metadata.columns.iter().filter(|c|c.kind==catalog::ColumnKind::Text && (c.pg_type=="text"||c.pg_type.starts_with("character varying"))).map(|c|c.name.clone()).collect::<Vec<_>>();
             let polygon_native=metadata.srid==3857 && matches!(metadata.geometry_type.to_ascii_uppercase().as_str(),"POLYGON"|"MULTIPOLYGON");
+            let line_native=metadata.srid==3857 && matches!(metadata.geometry_type.to_ascii_uppercase().as_str(),"LINESTRING"|"MULTILINESTRING");
             let columns=metadata.columns.into_iter().map(|c|c.name).collect::<Vec<_>>();
-            (metadata.srid,compiled,columns,members,text_columns,polygon_native)
+            (metadata.srid,compiled,columns,members,text_columns,polygon_native,line_native)
         }else{
             let row = match tx.query_opt("SELECT srid,type FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3",
                 &[&schema, &table, &geom]).await.map_err(|e|driver_failure(e,DriverPhase::Metadata,"PostGIS geometry metadata unavailable"))?{
@@ -957,11 +986,12 @@ async fn postgis_geojson_impl_mode(
                 ensure!(!rows.is_empty(),"PostGIS feature zoom columns unavailable");
                 rows.iter().map(|r|r.try_get::<_,String>(0).map_err(|_|anyhow!("PostGIS invalid column metadata"))).collect::<Result<Vec<_>>>()?
             }else{Vec::new()};
-            {let srid:i32=row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?;let kind:String=row.try_get(1).map_err(|_|anyhow!("PostGIS geometry type unavailable"))?;let polygon_native=srid==3857&&matches!(kind.to_ascii_uppercase().as_str(),"POLYGON"|"MULTIPOLYGON");(srid,None,columns,Vec::new(),Vec::new(),polygon_native)}
+            {let srid:i32=row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?;let kind:String=row.try_get(1).map_err(|_|anyhow!("PostGIS geometry type unavailable"))?;let polygon_native=srid==3857&&matches!(kind.to_ascii_uppercase().as_str(),"POLYGON"|"MULTIPOLYGON");(srid,None,columns,Vec::new(),Vec::new(),polygon_native,false)}
         };
         ensure!(srid > 0, "configured PostGIS geometry must declare a positive SRID");
         ensure!(simplify_m.is_none() || srid == 3857, "PostGIS overview simplification requires EPSG:3857");
-        let tightened=polygon_native&&simplify_m.is_none()&&tight_bbox.is_some();
+        let coarse_tight=simplify_m.is_some() && (polygon_native||line_native) && tight_bbox.is_some();
+        let tightened=(polygon_native&&simplify_m.is_none()&&tight_bbox.is_some())||coarse_tight;
         let [x0,y0,x1,y1] = if tightened{tight_bbox.unwrap()}else{bbox};
         if native_bounds {ensure!(matches!(srid,4326|3857),"parent cache requires native 4326 or 3857");}
         let feature_limit = if native_bounds||group_filters.is_some() {8001}else{MAX_TILE_FEATURES + 1};
@@ -1009,18 +1039,22 @@ async fn postgis_geojson_impl_mode(
             params.push(tolerance);
             at
         });
-        let min_bbox_parameter=min_bbox_area_m2.as_ref().filter(|v|polygon_native && simplify_m.is_some() && v.is_finite() && **v>0.).map(|min|{
-            let at=params.len()+1;params.push(min);at
+        let min_extent=min_bbox_area_m2.as_ref().and_then(|v|if polygon_native {Some((&v.polygon_area_m2,false))}else if line_native {Some((&v.line_diagonal_sq_m2,true))}else{None});
+        let min_bbox_parameter=min_extent.filter(|(v,_)|simplify_m.is_some() && v.is_finite() && **v>0.).map(|(min,line)|{
+            let at=params.len()+1;params.push(min);(at,line)
+        });
+        let exact_bounds_parameter=coarse_tight.then(||{
+            let at=params.len()+1;params.extend(bbox.iter().map(|v|v as &(dyn ToSql+Sync)));at
         });
         let properties=catalog_filter.is_some().then_some(columns.as_slice());
-        let query=spatial_query_projected(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,native_bounds,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter);
+        let query=if coarse_tight{spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,native_bounds,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter,false,false,exact_bounds_parameter)}else{spatial_query_projected(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,native_bounds,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter)};
         metadata_stage.finish("ok");
         // Parent payloads keep their full native EWKB and legacy JSON contract.
         // This fast path is strictly a render transport, never an inspector or
         // a catalog permission shortcut. Unsupported geometries/budgets retry
         // the unchanged SQL within the original read-only deadline.
         if binary_transport && large_transport && catalog_filter.is_some() && !native_bounds && group_filters.is_none(){
-            let binary_sql=spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,false,None,properties,min_bbox_parameter,true,true);
+            let binary_sql=spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,false,None,properties,min_bbox_parameter,true,true,exact_bounds_parameter);
             let max_features=LARGE_MAX_FEATURES+1;
             let mut large_params=params.clone();large_params[6]=&max_features;large_params[7]=&LARGE_MAX_WIRE;
             let start=std::time::Instant::now();
@@ -1041,7 +1075,7 @@ async fn postgis_geojson_impl_mode(
                 }
             }
         }else if binary_transport && catalog_filter.is_some() && !native_bounds {
-            let binary_sql=spatial_query_transport(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,false,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter,true);
+            let binary_sql=spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,false,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter,true,false,exact_bounds_parameter);
             let start=std::time::Instant::now();
             let query_stage=crate::observability::Stage::start("postgis_query");
             let rows=tx.query(&binary_sql,&params).await.map_err(|e|driver_failure(e,DriverPhase::Query,"PostGIS binary tile query failed or timed out"))?;
@@ -1574,11 +1608,18 @@ mod tests {
         assert!(reduced.contains(r#"ST_Intersects(t."geom",s.bounds)"#));
         assert!(reduced.contains(r#"t."kind"=$9::text"#));
         assert!(!sql.contains("ST_SimplifyPreserveTopology"));
-        let projected=spatial_query_projected("public","places","geom",None,Some(9),false,None,Some(&["id".into(),"props".into(),"geom".into()]),Some(10));
+        let projected=spatial_query_projected("public","places","geom",None,Some(9),false,None,Some(&["id".into(),"props".into(),"geom".into()]),Some((10,false)));
         assert!(projected.contains(r#"SELECT to_jsonb(props.*) FROM (SELECT t."id", t."props") AS props"#));
         assert!(!projected.contains("to_jsonb(t)"));
         assert!(projected.contains(r#"ST_XMax(Box3D(t."geom"))"#));
         assert!(projected.contains(">= $10::float8"));
+        let tight=spatial_query_transport_mode("public","places","geom",None,Some(9),false,None,Some(&["id".into(),"geom".into()]),Some((10,true)),true,true,Some(11));
+        assert!(tight.contains(r#"t."geom" && ST_Envelope(s.bounds)"#));
+        assert!(tight.contains(r#"ST_Intersects(t."geom",ST_Transform(ST_MakeEnvelope($11::float8,$12::float8,$13::float8,$14::float8,4326),$5::integer))"#));
+        assert!(!tight.contains(r#"ST_Intersects(t."geom",s.bounds)"#));
+        assert!(tight.contains("ST_MakeEnvelope(20037500,-1e15,1e15,1e15,3857)"));
+        assert!(tight.contains(">= $10::float8")&&tight.contains("counted.n < $7"));
+
     }
 
     fn has_cli(program: &str) -> bool {
@@ -1817,6 +1858,59 @@ mod tests {
         let fallback=postgis_geojson_impl(&dsn,"map_tile_test.wkb_z",&geom,[-1.,-1.,2.,2.],Some((&table,None)),None,None,false,None,None,None,true).await.unwrap();
         assert_eq!(sorted(normal.geojson),sorted(fallback.geojson));
         eprintln!("WKB NATIVE PARITY AND UNSUPPORTED FALLBACK PASS; INLINE BBOX SQL EXACT PARITY PASS");
+    }
+
+    #[tokio::test]
+    async fn postgis_coarse_extent_real_fixture_if_configured(){
+        let Ok(dsn)=std::env::var("MAP_TILE_TEST_POSTGIS_DSN") else{return;};
+        let tile=crate::tile::Tile::new(8,128,128).unwrap();
+        let full=tile.lonlat_bounds(1200.);let tight=tile.lonlat_bounds(64.);
+        let m=crate::generalization::metres_per_px(tile.z);
+        let threshold=OverviewExtent{polygon_area_m2:0.95*4.*m*m,line_diagonal_sq_m2:0.95*m*m};
+        let filter=FilterExpr::Lte{column:"id".into(),value:serde_json::json!(12000)};
+        let mut style=crate::geometry::Style::default();style.generalize=true;
+        style.generalization=Some(crate::generalization::Generalization{max_zoom:12,min_polygon_bbox_px2:4.,min_line_extent_px:1.,aggregate_buildings:false,..Default::default()});
+        style.fill=[0.1,0.6,0.2,1.];style.stroke=[0.3,0.1,0.1,1.];style.width=2.;
+        for table_name in ["overview_perf_polygon","overview_perf_line"]{
+            let table=TableRef{id:table_name.into(),schema:"map_tile_test".into(),table:table_name.into(),geometry_column:"geom".into()};
+            let relation=format!("map_tile_test.{table_name}");
+            macro_rules! run{($threshold:expr,$tight:expr,$filter:expr)=>{postgis_geojson_impl_mode(&dsn,&relation,"geom",full,Some((&table,$filter)),None,Some(60.),false,None,$threshold,$tight,true,true)};}
+            let polygon=table_name.ends_with("polygon");
+            let previous_extent=polygon.then_some(OverviewExtent{polygon_area_m2:threshold.polygon_area_m2,line_diagonal_sq_m2:0.});
+            let before_rows=if polygon{12001}else{15001};
+            let mut before_ms=Vec::new();let mut after_ms=Vec::new();let mut oracle=None;
+            for _ in 0..3{
+                let start=std::time::Instant::now();let a=run!(previous_extent,None,Some(&filter)).await.unwrap();before_ms.push(start.elapsed().as_secs_f64()*1000.);
+                let start=std::time::Instant::now();let b=run!(Some(threshold),Some(tight),Some(&filter)).await.unwrap();after_ms.push(start.elapsed().as_secs_f64()*1000.);
+                let a_bytes=a.bytes.len();let b_bytes=b.bytes.len();
+                let a=crate::geometry::Scene::new_reserved(a.geojson,a.large_budget).unwrap();let b=crate::geometry::Scene::new_reserved(b.geojson,b.large_budget).unwrap();
+                assert_eq!(a.metadata().feature_count,before_rows);assert_eq!(b.metadata().feature_count,1);
+                let expected=crate::cpu_raster::cpu(&a.vertices(tile,&style).unwrap());let actual=crate::cpu_raster::cpu(&b.vertices(tile,&style).unwrap());
+                assert!(expected.chunks_exact(4).any(|p|p[3]>0));assert_eq!(actual,expected,"coarse CPU exact pixel oracle");
+                oracle=Some(expected);eprintln!("overview {table_name}: actual selected {before_rows}→1, cacheable payload {a_bytes}→{b_bytes}");
+            }
+            let exhaustive=run!(None,None,Some(&filter)).await.unwrap();let exhaustive=crate::geometry::Scene::new_reserved(exhaustive.geojson,exhaustive.large_budget).unwrap();
+            assert_eq!(exhaustive.metadata().feature_count,15001);assert_eq!(crate::cpu_raster::cpu(&exhaustive.vertices(tile,&style).unwrap()),*oracle.as_ref().unwrap());
+            // Same source, no authoring filter: the *old* broad path exceeds
+            // 100k before WKB, while the optimized path returns a full visible
+            // result with the same pixels as the independent oracle.
+            let rejected=run!(previous_extent,None,None).await.err().expect("broad result exceeds count budget");
+            assert!(rejected.downcast_ref::<crate::source_failure::SourceFailure>().is_some_and(|e|e.0==crate::source_failure::SourceFailureKind::FeatureBudget));
+            let full=run!(Some(threshold),Some(tight),None).await.unwrap();let scene=crate::geometry::Scene::new_reserved(full.geojson,full.large_budget).unwrap();
+            assert_eq!(scene.metadata().feature_count,1);assert_eq!(crate::cpu_raster::cpu(&scene.vertices(tile,&style).unwrap()),oracle.unwrap());
+            before_ms.sort_by(f64::total_cmp);after_ms.sort_by(f64::total_cmp);
+            eprintln!("OVERVIEW EXTENT NATIVE {table_name} query+transport+decode median {:.3}→{:.3}ms, actual full >100000 baseline rejected, optimized full CPU pixels exact",before_ms[1],after_ms[1]);
+            let (mut client,connection)=tokio_postgres::connect(&dsn,NoTls).await.unwrap();let driver=tokio::spawn(async move{let _=connection.await;});
+            let tx=client.build_transaction().read_only(true).start().await.unwrap();
+            let srid=3857i32;let geom="geom";let limit=LARGE_MAX_FEATURES+1;let tolerance=60.;let extent=if polygon{threshold.polygon_area_m2}else{threshold.line_diagonal_sq_m2};
+            let columns=vec!["id".into(),"geom".into()];let bbox=tile.lonlat_bounds(1200.);
+            let mut params:Vec<&(dyn ToSql+Sync)>=tight.iter().map(|v|v as &(dyn ToSql+Sync)).collect();params.extend([&srid as &(dyn ToSql+Sync),&geom,&limit,&LARGE_MAX_WIRE,&tolerance,&extent]);params.extend(bbox.iter().map(|v|v as &(dyn ToSql+Sync)));
+            let query=spatial_query_transport_mode("map_tile_test",table_name,geom,None,Some(9),false,None,Some(&columns),Some((10,!polygon)),true,true,Some(11));
+            let plan=tx.query(&format!("EXPLAIN (ANALYZE, BUFFERS) {query}"),&params).await.unwrap().into_iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>().join("\n");
+            assert!(plan.contains("Buffers:")&&plan.contains("Execution Time:"));eprintln!("OVERVIEW EXTENT NATIVE PLAN {table_name}:\n{plan}");
+            tx.commit().await.unwrap();driver.abort();
+
+        }
     }
 
     #[tokio::test]

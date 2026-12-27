@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Semaphore, time::timeout};
-use tokio_postgres::{types::ToSql, NoTls, Transaction};
+use tokio_postgres::{types::{ToSql,Type}, NoTls, Transaction};
 
 const MAX_SOURCES: usize = 16;
 const MAX_TABLES: usize = 64;
@@ -484,20 +484,10 @@ pub(crate) async fn unavailable_geometry(tx:&Transaction<'_>,schema:&str,table:&
         },
     }
 }
-/// Query only the explicitly configured relation and geometry. No row samples,
-/// row counts, scans of arbitrary schemas, information returned by views, or writes.
-pub async fn inspect_table(tx: &Transaction<'_>, table: &TableRef) -> Result<TableMetadata> {
-    identifier(&table.schema)?;
-    identifier(&table.table)?;
-    identifier(&table.geometry_column)?;
-    use crate::source_failure::{driver_failure,DriverPhase};
-    // One bounded catalog read on the same live read-only transaction.
-    // The geometry and permission predicates are unchanged; no metadata
-    // cache is used, so DDL, grants and source generation changes remain
-    // visible on every tile request. A missing result still uses the
-    // previous typed missing-vs-forbidden diagnostic.
-    let limit=(MAX_COLUMNS+1) as i64;
-    let rows=tx.query(r#"SELECT g.srid,g.type,a.attname::text,
+// Fixed SQL, explicitly known built-in parameter types. query_typed sends
+// Parse/Bind/Describe/Execute/Sync together instead of preparing in a separate
+// protocol roundtrip. PostgreSQL still checks current schema and permissions.
+const INSPECT_TABLE_SQL:&str=r#"SELECT g.srid,g.type,a.attname::text,
 pg_catalog.format_type(a.atttypid,a.atttypmod),ty.typname::text,ns.nspname='pg_catalog',NOT a.attnotnull
 FROM public.geometry_columns g
 JOIN pg_catalog.pg_namespace s ON s.nspname=g.f_table_schema
@@ -506,9 +496,45 @@ JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
 JOIN pg_catalog.pg_type ty ON ty.oid=a.atttypid JOIN pg_catalog.pg_namespace ns ON ns.oid=ty.typnamespace
 WHERE g.f_table_schema=$1 AND g.f_table_name=$2 AND g.f_geometry_column=$3
 AND c.relkind IN ('r','p','m') AND pg_catalog.has_table_privilege(c.oid,'SELECT')
-AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum LIMIT $4"#,
-        &[&table.schema,&table.table,&table.geometry_column,&limit]).await
-        .map_err(|e|driver_failure(e,DriverPhase::Metadata,"configured PostGIS metadata unavailable"))?;
+AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum LIMIT $4"#;
+/// Query only the explicitly configured relation and geometry. No row samples,
+/// row counts, scans of arbitrary schemas, information returned by views, or writes.
+pub async fn inspect_table(tx: &Transaction<'_>, table: &TableRef) -> Result<TableMetadata> {
+    identifier(&table.schema)?;
+    identifier(&table.table)?;
+    identifier(&table.geometry_column)?;
+    use crate::source_failure::{driver_failure,DriverPhase};
+    // No metadata cache: DDL, grants and generation changes stay visible on
+    // every request. Parameters are fixed TEXT/INT8, never interpolated SQL.
+    let limit=(MAX_COLUMNS+1) as i64;
+    let rows=tx.query_typed(INSPECT_TABLE_SQL,&[
+        (&table.schema,Type::TEXT),(&table.table,Type::TEXT),
+        (&table.geometry_column,Type::TEXT),(&limit,Type::INT8),
+    ]).await.map_err(|e|driver_failure(e,DriverPhase::Metadata,"configured PostGIS metadata unavailable"))?;
+    decode_table_metadata(tx,table,rows).await
+}
+
+pub(crate) const fn render_metadata_setup(grouped:bool)->&'static str{
+    if grouped{"SET LOCAL statement_timeout = '2500ms'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;"}
+    else{"SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;"}
+}
+/// Pipeline only fixed transaction setup and the live catalog read *after*
+/// BEGIN READ ONLY succeeds. The biased first poll queues SET LOCAL before
+/// the typed metadata request on the same connection. PostgreSQL executes
+/// them in wire order, and any setup failure aborts the transaction; neither
+/// result is accepted until both succeed. No user SQL or mutable metadata
+/// cache, no speculative spatial SELECT, no lease reuse on failure.
+pub(crate) async fn inspect_render_table(tx:&Transaction<'_>,table:&TableRef,grouped:bool)->Result<TableMetadata>{
+    use crate::source_failure::{driver_failure,DriverPhase};
+    let (_,metadata)=tokio::try_join!(biased;
+        async{tx.batch_execute(render_metadata_setup(grouped)).await
+            .map_err(|e|driver_failure(e,DriverPhase::Metadata,"PostGIS transaction configuration failed"))},
+        inspect_table(tx,table)
+    )?;
+    Ok(metadata)
+}
+
+async fn decode_table_metadata(tx:&Transaction<'_>,table:&TableRef,rows:Vec<tokio_postgres::Row>)->Result<TableMetadata>{
     let Some(first)=rows.first() else{
         return Err(unavailable_geometry(tx,&table.schema,&table.table,&table.geometry_column).await);
     };
@@ -1392,6 +1418,70 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE
         );
     }
+    #[tokio::test]
+    async fn metadata_and_preview_real_readonly_fixture_if_configured_roundtrips() {
+        // Same live read-only role/real PostGIS tables as the existing CI
+        // fixture. Compare the exact previous sequential protocol with the
+        // typed pipelined one, alternating order to limit warm-cache bias.
+        let Ok(dsn)=std::env::var("MAP_TILE_TEST_POSTGIS_DSN") else{eprintln!("skipping configured metadata roundtrip fixture");return;};
+        let (mut client,connection)=tokio_postgres::connect(&dsn,NoTls).await.unwrap();
+        let driver=tokio::spawn(async move{let _=connection.await;});
+        async fn old(tx:&Transaction<'_>,table:&TableRef,grouped:bool)->Result<TableMetadata>{
+            tx.batch_execute(render_metadata_setup(grouped)).await?;
+            let limit=(MAX_COLUMNS+1) as i64;
+            let rows=tx.query(INSPECT_TABLE_SQL,&[&table.schema,&table.table,&table.geometry_column,&limit]).await?;
+            decode_table_metadata(tx,table,rows).await
+        }
+        let mut baseline=Vec::new();let mut pipelined=Vec::new();
+        for (i,name) in ["places","overview_polygons","parsed_features","wkb_mixed"].into_iter().enumerate(){
+            let table=TableRef{id:name.into(),schema:"map_tile_test".into(),table:name.into(),geometry_column:"geom".into()};
+            for round in 0..8{
+                let grouped=(i+round)%2==1;
+                let mut results=Vec::new();
+                for fast in if (i+round)%2==0{[false,true]}else{[true,false]}{
+                    let tx=client.build_transaction().read_only(true).start().await.unwrap();
+                    let now=std::time::Instant::now();
+                    let metadata=if fast{inspect_render_table(&tx,&table,grouped).await.unwrap()}else{old(&tx,&table,grouped).await.unwrap()};
+                    let elapsed=now.elapsed().as_secs_f64()*1000.;
+                    if fast{pipelined.push(elapsed);}else{baseline.push(elapsed);}
+                    // Settings are checked outside the timed interval. The
+                    // pipeline may not move SQL outside the read-only tx or
+                    // accept a result before the configured setup succeeds.
+                    let settings=tx.query_one("SELECT current_setting('transaction_read_only'),current_setting('statement_timeout'),current_setting('lock_timeout'),current_setting('search_path')",&[]).await.unwrap();
+                    assert_eq!(settings.get::<_,String>(0),"on");
+                    assert_eq!(settings.get::<_,String>(1),if grouped{"2500ms"}else{"10s"});
+                    assert_eq!(settings.get::<_,String>(2),"2s");
+                    assert_eq!(settings.get::<_,String>(3),"pg_catalog, public");
+                    results.push(metadata);
+                    tx.commit().await.unwrap();
+                }
+                assert_eq!(serde_json::to_value(&results[0]).unwrap(),serde_json::to_value(&results[1]).unwrap());
+                assert!(results[0].columns.iter().zip(&results[1].columns).all(|(a,b)|a.type_name==b.type_name));
+                if name=="places"{
+                    let filter=expr(json!({"op":"eq","column":"id","value":"A"}));
+                    let a=compile_filter(&filter,&results[0],9).unwrap();let b=compile_filter(&filter,&results[1],9).unwrap();
+                    assert_eq!(a.predicate,b.predicate);
+                    assert_eq!(a.parameters.iter().map(|p|p.type_label()).collect::<Vec<_>>(),b.parameters.iter().map(|p|p.type_label()).collect::<Vec<_>>());
+                }
+            }
+        }
+        // Live missing relation/geometry remains the same typed failure, not
+        // a stale cached answer. Unknown/inaccessible metadata stays fatal.
+        for (name,geom) in [("metadata_fixture_absent","geom"),("places","metadata_fixture_absent")] {
+            let table=TableRef{id:"missing".into(),schema:"map_tile_test".into(),table:name.into(),geometry_column:geom.into()};
+            let tx=client.build_transaction().read_only(true).start().await.unwrap();
+            let err=inspect_render_table(&tx,&table,false).await.unwrap_err();
+            assert_eq!(err.downcast_ref::<crate::source_failure::SourceFailure>().unwrap().0,crate::source_failure::SourceFailureKind::MissingRelation);
+            tx.rollback().await.unwrap();
+        }
+        driver.abort();
+        baseline.sort_by(f64::total_cmp);pipelined.sort_by(f64::total_cmp);
+        let p=|v:&[f64],q:f64|v[((v.len()-1) as f64*q).round() as usize];
+        eprintln!("POSTGIS METADATA NATIVE: {} paired setup+metadata reads; sequential median {:.3}ms p90 {:.3}ms; typed pipeline median {:.3}ms p90 {:.3}ms; exact metadata, filter types, settings and missing-source parity",baseline.len(),p(&baseline,0.5),p(&baseline,0.9),p(&pipelined,0.5),p(&pipelined,0.9));
+        // No wall-clock speed assertion: CI/network scheduling is noisy.
+        // The deterministic protocol contract and exact semantics are tested.
+    }
+
     #[tokio::test]
     async fn metadata_and_preview_real_readonly_fixture_if_configured() {
         // CI fixture configured by other extension; never creates/modifies data.

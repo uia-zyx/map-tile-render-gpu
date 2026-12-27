@@ -189,13 +189,8 @@ not repeat on every preview. Logs distinguish `parent_probe`, `group_batch`,
 `direct_tile`; count-first speculative rejection does not serialize geometry,
 so `bytes_measured=false` on those logs.
 
-`MAP_POSTGIS_TIGHT_POLYGON_BOUNDS=1` (disable with 0 for comparison) avoids
-unused 1200px shared-symbol halos when labels are inactive and the source
-transaction verifies a declared EPSG:3857 polygon/multipolygon column.
-Conservative 256/512/1024 px paint footprint includes style aggregation and
-simplification margin; full qualifying geometries are returned unchanged.
-Point, mixed, unknown, label-active, masked or source-simplified cases retain
-the original bounds. No row truncation, no changes to source tables, no
-new indexes. Truly oversized **visible** ordinary reads still return a typed
-budget error under the ordinary 20,000/32 MiB cap; larger bounded geometry
-transport/processing is a separate stage.
+`MAP_POSTGIS_TIGHT_POLYGON_BOUNDS=1` keeps the existing conservative 256/512/1024 px geometry-only polygon path for detailed tiles.
+
+The shared overlay renderer needs a generous 1,200-pixel neighborhood for labels and point symbols. An explicitly simplified (`postgis_simplify_m`), generalized overview at z≤12 with no active label, spatial mask, symbol passes or aggregation may instead use a bounded geometry-only neighborhood (64/128/256/512/1024 px, according to paint footprint). The query still requires the previous exact broad native intersection: the tighter native BBOX is an additional indexed candidate condition, not geometry clipping, arbitrary row truncation, or a new spatial index. Verified EPSG:3857 polygon/multipolygon and line/multiline typmods qualify; unknown or mixed geometry and other projections keep the old bounds. World-edge features conservatively remain eligible. The existing `MAP_POSTGIS_TIGHT_POLYGON_BOUNDS=0` disables this narrowing for diagnosis (the historical option name is retained for compatibility).
+
+The existing opt-in screen-space minimum polygon bounding area and line bounding diagonal rules can be checked against the native source envelope before simplification/transfer (5% margin); the renderer still applies the full rule. Label-active layers keep their full collision halo, independent of eligible extent culling. Source cache identity includes the effective extent thresholds and query bounds. No new import, table, column or index is required, and exact detail/inspection queries and the ordinary count/byte ceilings are unchanged. Very dense actual visible geometry can still exceed explicit budgets and yields a typed layer error rather than a silently incomplete tile.

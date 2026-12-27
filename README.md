@@ -336,4 +336,4 @@ remain separate work; this cache does not invent elevation from RGB imagery.
 
 ### Поиск адресов на карте
 
-Опциональный поиск по адресу или названию через собственный либо авторизованный Nominatim-совместимый сервис. [Настройка и ограничения](docs/place-search.md).
+Опциональный ручной поиск по месту через собственный либо авторизованный Nominatim-совместимый сервис; открытый OSMF Nominatim выключен по умолчанию и допускается только после явного локального решения оператора и чтения [правил](https://operations.osmfoundation.org/policies/nominatim/). [Настройка и ограничения](docs/place-search.md).

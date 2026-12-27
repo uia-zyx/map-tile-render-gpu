@@ -195,11 +195,27 @@ with tempfile.TemporaryDirectory() as work:
    obj(final,{'title':'Final PNG lineage','clone_configured':False},'POST');obj(final,final_draft,'PUT')
    xx,yy=xy(18);path=final+f'/composite/18/{xx}/{yy}.png'
    body={'layers':[{'id':'a'},*[{'id':n['id']} for n in dormant]],'renderer':'cpu','recover_sources':True}
-   def final_tile(body=body,path=path):
-    request=urllib.request.Request(base+path,data=json.dumps(body).encode(),headers={'Content-Type':'application/json'})
+   def final_tile(body=body,path=path,prefetch=False):
+    request=urllib.request.Request(base+path,data=json.dumps(body).encode(),headers={'Content-Type':'application/json',**({'X-Map-Prefetch':'1'} if prefetch else {})})
     with urllib.request.urlopen(request,timeout=60) as response:
      assert response.headers.get('X-Map-Partial') is None
      return response.read(),response.headers.get('X-Map-Cache')
+   # Speculative saved PNG with a cold native source under explicitly eager
+   # parent policy. It must start exactly one direct spatial SELECT, not
+   # lose admission context in the spawned source and start a parent probe.
+   prefetch='/api/projects/parent-directional-prefetch'
+   obj(prefetch,{'title':'Directional source proof','clone_configured':False},'POST')
+   obj(prefetch,{'title':'Directional source proof','sources':final_draft['sources'],'nodes':[active_node]},'PUT')
+   ppath=prefetch+f'/composite/18/{xx}/{yy}.png';pbody={'layers':[{'id':'a'}],'renderer':'cpu','recover_sources':True}
+   def phealth():return obj(prefetch+'/healthz')['postgis_query_cache']['parent']
+   initial=phealth();assert initial['interactive_policy']=='eager' and initial['loads_started']==0,initial
+   before=stats();before_exact=stats(True)
+   ppng,hit=final_tile(pbody,ppath,True);assert hit=='MISS' and alpha(ppng)
+   after=phealth();assert after['loads_started']==0 and after['background_started']==0,after
+   assert stats()-before==1 and stats(True)-before_exact==1,(before,stats(),before_exact,stats(True))
+   before=stats();assert final_tile(pbody,ppath)==(ppng,'HIT') and stats()==before
+   assert final_tile({**pbody,'fresh':True},ppath)==(ppng,'MISS')
+   print('PREFETCH PARENT CONTEXT PASS: eager policy, cold native source one direct SELECT/zero parent probes, visible HIT and fresh PNG byte parity')
    saved,hit=final_tile();assert hit=='MISS' and alpha(saved)
    before=stats();assert final_tile()==(saved,'HIT') and stats()==before
    override={**body,'layers':[{'id':'a','style':{'point':[0,0,1,1],'radius':7,'generalize':False}},*body['layers'][1:]]}

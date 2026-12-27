@@ -346,8 +346,9 @@ impl ParentCache{
     pub(super) async fn fetch(&self,app:&Shared,idx:usize,tile:Tile,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
         let c=self.config?;
         let key=self.key(app,idx,tile)?;
-        if c.background{
-            // HTTP path never starts a speculative parent SQL. A ready raw
+        if c.background||super::admission::is_prefetch(){
+            // Background-policy foreground and speculative PNG paths never
+            // start additional speculative parent SQL. A ready raw
             // block can still answer the exact native membership query.
             if contains(key.bbox(),bbox){if let Some(block)=self.lookup(&key).await{return self.selected(&key,block,bbox,selection,false);}}
             if c.multiband(){if let Some(split)=self.split_key(app,idx,tile).filter(|k|contains(k.bbox(),bbox)){if let Some(block)=self.lookup(&split).await{return self.selected(&split,block,bbox,selection,true);}}}

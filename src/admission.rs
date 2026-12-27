@@ -18,9 +18,9 @@ use std::{
 use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Class { Interactive, Bulk }
+enum Class { Interactive, Bulk, Prefetch }
 impl Class {
-    fn name(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Bulk => "bulk" } }
+    fn name(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Bulk => "bulk", Self::Prefetch => "prefetch" } }
 }
 #[derive(Clone, Copy, Debug)]
 struct ResourceLimit{cpus:usize,memory_mib:Option<u64>,cgroup_seen:bool}
@@ -138,6 +138,9 @@ struct QueueState {
     bulk: VecDeque<u64>,
     active: usize,
     active_bulk: usize,
+    active_prefetch: usize,
+    prefetch_admitted:u64,
+    prefetch_skipped:u64,
     streak: usize,
     admitted: u64,
     rejected: u64,
@@ -168,7 +171,7 @@ impl QueueState {
             }
             return;
         }
-        let healthy=completed_ok&&self.active_bulk==0&&self.bulk.is_empty()&&!self.interactive.is_empty()
+        let healthy=completed_ok&&self.active_bulk==0&&self.active_prefetch==0&&self.bulk.is_empty()&&!self.interactive.is_empty()
             &&pressure.active<=4&&pressure.wait_ewma_us<3_000;
         if !healthy{
             self.healthy=0;self.window_started=None;self.probe_baseline=None;
@@ -196,7 +199,7 @@ impl QueueState {
         self.healthy=0;self.window_started=None;
     }
     fn queue(&mut self, class: Class) -> &mut VecDeque<u64> {
-        match class { Class::Interactive => &mut self.interactive, Class::Bulk => &mut self.bulk }
+        match class { Class::Interactive => &mut self.interactive, Class::Bulk => &mut self.bulk, Class::Prefetch => unreachable!("prefetch never queues") }
     }
     /// Never admit two bulk jobs. For active>=2, at least one slot is
     /// available to interactive work whenever it is waiting.
@@ -225,7 +228,10 @@ impl Admission {
     }
     fn grant(self: &Arc<Self>, state: &mut QueueState, class: Class, start: Instant) -> Arc<Lease> {
         state.active += 1;
-        if class == Class::Bulk {
+        if class == Class::Prefetch {
+            state.active_prefetch += 1;
+            state.prefetch_admitted = state.prefetch_admitted.saturating_add(1);
+        } else if class == Class::Bulk {
             state.active_bulk += 1;
             state.streak = 0;
         } else if !state.bulk.is_empty() && state.active_bulk == 0 {
@@ -242,6 +248,20 @@ impl Admission {
     }
     async fn acquire(self: &Arc<Self>, class: Class) -> Result<Arc<Lease>, Reject> {
         let start = Instant::now();
+        // Speculation never waits for a slot and never consumes the only
+        // foreground slot. Do not start during any existing request, queue,
+        // PostGIS pressure or memory pressure. At most one may be running.
+        if class==Class::Prefetch{
+            let pressure=map_tile_render_gpu::postgis_pool_pressure();
+            let memory_high=self.config.resources.unwrap_or_else(ResourceLimit::detect).memory_pressure();
+            let mut s=self.state.lock().unwrap();
+            if s.limit<2||s.active!=0||!s.interactive.is_empty()||!s.bulk.is_empty()
+                ||pressure.active>0||pressure.waiting>0||pressure.wait_ewma_us>=20_000||memory_high{
+                s.prefetch_skipped=s.prefetch_skipped.saturating_add(1);
+                return Err(Reject::PrefetchBusy);
+            }
+            return Ok(self.grant(&mut s,class,start));
+        }
         let id = {
             let mut s = self.state.lock().unwrap();
             // The common case does not allocate/queue. Existing waiting work
@@ -301,7 +321,7 @@ impl Admission {
             "max_queued": self.config.queued, "max_bulk_queued": self.config.queued / 2,
             "queue_wait_ms": self.config.wait.as_millis() as u64,
             "interactive_burst": self.config.burst, "active": s.active,
-            "active_bulk": s.active_bulk, "queued_interactive": s.interactive.len(),
+            "active_bulk": s.active_bulk, "active_prefetch":s.active_prefetch,"prefetch_admitted":s.prefetch_admitted,"prefetch_skipped":s.prefetch_skipped,"queued_interactive": s.interactive.len(),
             "queued_bulk": s.bulk.len(), "admitted": s.admitted, "rejected": s.rejected,
             "timed_out": s.timed_out, "cancelled_queued": s.cancelled, "total_queue_wait_ms": s.wait_ms,
         })
@@ -331,7 +351,8 @@ impl Drop for Lease {
         let feedback=if self.class==Class::Interactive{self.owner.config.resources.map(|r|(map_tile_render_gpu::postgis_pool_pressure(),r.memory_pressure()))}else{None};
         let mut s = self.owner.state.lock().unwrap();
         s.active -= 1;
-        if self.class == Class::Bulk { s.active_bulk -= 1;s.healthy=0;s.window_started=None;s.probe_baseline=None; }
+        if self.class == Class::Prefetch {s.active_prefetch-=1;s.healthy=0;s.window_started=None;s.probe_baseline=None;}
+        else if self.class == Class::Bulk { s.active_bulk -= 1;s.healthy=0;s.window_started=None;s.probe_baseline=None; }
         else if let Some((pressure,memory_high))=feedback{
             s.adjust(self.owner.config,pressure,memory_high,self.completed_ok.load(std::sync::atomic::Ordering::Relaxed),Instant::now());
         }
@@ -360,7 +381,7 @@ pub(crate) fn source_fanout(zoom:u8,eligible:bool)->usize{
     let queue=global();
     // Do not widen the source window while an admitted bulk WMS/export can
     // already fan out workers on the same global database pool.
-    let no_bulk=queue.state.lock().unwrap().active_bulk==0;
+    let no_bulk={let s=queue.state.lock().unwrap();s.active_bulk==0&&s.active_prefetch==0};
     fanout(queue.config,zoom,eligible&&no_bulk)
 }
 pub(crate) fn snapshot() -> Value { global().snapshot() }
@@ -372,18 +393,32 @@ tokio::task_local! { static ACTIVE_LEASE: Arc<Lease>; }
 /// An export producer outlives the HTTP handler. Retain the same admission
 /// lease there so that aborting its response body cannot release it early.
 pub(crate) fn retain() -> Option<Arc<Lease>> { ACTIVE_LEASE.try_with(Arc::clone).ok() }
+tokio::task_local! { static INHERITED_PREFETCH: bool; }
+pub(crate) fn is_prefetch()->bool{
+    ACTIVE_LEASE.try_with(|lease|lease.class==Class::Prefetch).unwrap_or(false)
+        ||INHERITED_PREFETCH.try_with(|v|*v).unwrap_or(false)
+}
+/// Tokio-spawned source jobs do not inherit task-local admission context.
+/// Propagate only the speculative bit into those independent source jobs;
+/// keep eager parent SQL and nested warmup disabled even inside their tasks.
+/// The parent request still owns the admission lease and the source job
+/// already owns its bounded source permit. No extra admission is created.
+pub(crate) fn inherited_prefetch<F:std::future::Future>(future:F)->impl std::future::Future<Output=F::Output>{
+    INHERITED_PREFETCH.scope(is_prefetch(),future)
+}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reject { Full, Timeout }
+enum Reject { Full, Timeout, PrefetchBusy }
 impl Reject {
     fn status(self) -> StatusCode {
-        match self { Self::Full => StatusCode::TOO_MANY_REQUESTS, Self::Timeout => StatusCode::SERVICE_UNAVAILABLE }
+        match self { Self::Full => StatusCode::TOO_MANY_REQUESTS, Self::Timeout => StatusCode::SERVICE_UNAVAILABLE, Self::PrefetchBusy => StatusCode::TOO_MANY_REQUESTS }
     }
     fn code(self) -> &'static str {
-        match self { Self::Full => "render_queue_full", Self::Timeout => "render_queue_timeout" }
+        match self { Self::Full => "render_queue_full", Self::Timeout => "render_queue_timeout", Self::PrefetchBusy => "prefetch_busy" }
     }
     fn message(self) -> &'static str {
-        match self { Self::Full => "Render queue is full; retry later", Self::Timeout => "Render queue wait expired; retry later" }
+        match self { Self::Full => "Render queue is full; retry later", Self::Timeout => "Render queue wait expired; retry later", Self::PrefetchBusy => "Speculative render skipped while foreground capacity is unavailable" }
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -402,6 +437,9 @@ fn classify(req: &Request) -> Option<Work> {
     match (req.method(), path) {
         (&Method::GET | &Method::HEAD, "tiles/{id}/{z}/{x}/{y}" | "mvt/{id}/{z}/{x}/{y}" |
                 "metatiles/{z}/{x}/{y}") => interactive(),
+        (&Method::GET | &Method::POST, "composite/{z}/{x}/{y}")
+            if req.headers().get("x-map-prefetch").is_some_and(|v|v=="1") =>
+                Some(Work{class:Class::Prefetch,protocol:Protocol::Json}),
         (&Method::GET | &Method::HEAD | &Method::POST, "composite/{z}/{x}/{y}") => interactive(),
         (&Method::POST, "exports/sheets" | "exports/xyz" | "exports/xyz/download") => bulk(),
         (&Method::GET | &Method::HEAD, "ogc/{*path}") => {
@@ -452,8 +490,12 @@ pub(crate) async fn guard(State(queue): State<Arc<Admission>>, req: Request, nex
     let lease = match queue.acquire(work.class).await {
         Ok(lease) => lease,
         Err(why) => {
-            tracing::warn!(target: super::observability::TARGET, request_id=super::observability::request_id(),
-                class=work.class.name(), outcome=why.code(), queue_wait_ms=super::observability::milliseconds(start.elapsed()), "render_rejected");
+            if why==Reject::PrefetchBusy{
+                tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),class=work.class.name(),outcome=why.code(),"render_prefetch_skipped");
+            }else{
+                tracing::warn!(target: super::observability::TARGET, request_id=super::observability::request_id(),
+                    class=work.class.name(), outcome=why.code(), queue_wait_ms=super::observability::milliseconds(start.elapsed()), "render_rejected");
+            }
             return rejection(work, why);
         }
     };
@@ -547,6 +589,42 @@ mod tests {
         assert_eq!(fanout(Config::default(),18,true),2);
         assert_eq!(fanout(Config{source_fanout:Some(3),..Default::default()},18,true),3);
         assert_eq!(fanout(Config{source_fanout:Some(4),..Default::default()},18,true),4);
+    }
+    #[tokio::test]
+    async fn prefetch_never_queues_and_reserves_foreground_capacity(){
+        let one=test_queue(1,4,500,2);
+        assert_eq!(one.acquire(Class::Prefetch).await.err(),Some(Reject::PrefetchBusy));
+        let q=test_queue(2,4,500,2);
+        let visible=q.acquire(Class::Interactive).await.unwrap();
+        assert_eq!(q.acquire(Class::Prefetch).await.err(),Some(Reject::PrefetchBusy));
+        drop(visible);
+        let spec=q.acquire(Class::Prefetch).await.unwrap();
+        assert_eq!(q.acquire(Class::Prefetch).await.err(),Some(Reject::PrefetchBusy));
+        let visible=tokio::time::timeout(Duration::from_millis(100),q.acquire(Class::Interactive)).await.unwrap().unwrap();
+        assert_eq!(q.snapshot()["active"],2);
+        assert_eq!(q.snapshot()["active_prefetch"],1);
+        assert_eq!(q.snapshot()["queued_interactive"],0);
+        assert_eq!(q.snapshot()["prefetch_skipped"],2);
+        drop(spec);drop(visible);
+        assert_eq!(q.snapshot()["active_prefetch"],0);
+    }
+    #[tokio::test]
+    async fn spawned_source_inherits_only_speculative_admission(){
+        let q=test_queue(2,4,500,2);
+        let spec=q.acquire(Class::Prefetch).await.unwrap();
+        ACTIVE_LEASE.scope(spec,async{
+            assert!(is_prefetch());
+            // A plain spawn loses task-local state, the actual composite
+            // vector-source wrapper must retain it and suppress parent SQL.
+            assert!(!tokio::spawn(async{is_prefetch()}).await.unwrap());
+            assert!(tokio::spawn(inherited_prefetch(async{is_prefetch()})).await.unwrap());
+        }).await;
+        assert_eq!(q.snapshot()["active_prefetch"],0);
+        let visible=q.acquire(Class::Interactive).await.unwrap();
+        ACTIVE_LEASE.scope(visible,async{
+            assert!(!tokio::spawn(inherited_prefetch(async{is_prefetch()})).await.unwrap());
+        }).await;
+        assert_eq!(q.snapshot()["active"],0);
     }
     #[tokio::test]
     async fn bounded_queue_reserves_interactive_capacity_and_recovers() {

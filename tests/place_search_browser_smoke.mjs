@@ -80,11 +80,13 @@ try{
  await navigate('/studio?project=searchfixture&workspace=map&lang=ru');
  await until("document.querySelector('#health')?.dataset.status==='ok'&&!!document.querySelector('.studio-project-title .studio-save')",'native project ready');
  const saved=await evaluate("fetch('/api/projects/searchfixture').then(r=>r.json())");
- await evaluate(`(()=>{window.__searchPosts=0;const old=window.fetch;window.fetch=function(url,opts){if(String(url).split('?')[0]==='/search/places'&&opts?.method==='POST')window.__searchPosts++;return old.apply(this,arguments)};return true})()`);
+ const publicUi=process.argv[4]==='public-ui';
+ const instrument=`(()=>{window.__searchPosts=0;const old=window.fetch;window.fetch=function(url,opts){const path=String(url).split('?')[0];if(path==='/search/places'&&opts?.method==='POST')window.__searchPosts++;if(${publicUi}&&path==='/search/places/status')return Promise.resolve(new Response(JSON.stringify({enabled:true,mode:'public',reason:'ready'}),{headers:{'content-type':'application/json'}}));return old.apply(this,arguments)};return true})()`;
+ await evaluate(instrument);
  assert.ok(!await evaluate("document.querySelector('.place-search')"));
  if(process.argv[4]==='disabled'){
   await click('button[aria-label="Поиск места"]');
-  await until("document.querySelector('.place-search')?.textContent.includes('MAP_NOMINATIM_ENDPOINT')&&document.querySelector('.place-search-submit').disabled",'disabled search remains visible with setup hint');
+  await until("document.querySelector('.place-search')?.textContent.includes('MAP_NOMINATIM_ENDPOINT')&&document.querySelector('.place-search')?.textContent.includes('MAP_NOMINATIM_PUBLIC=1')&&!!document.querySelector('.place-search a[href*=nominatim]')&&document.querySelector('.place-search-submit').disabled",'disabled search remains visible with setup hint');
   await enter('.place-search input','Тула');
   await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
   await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
@@ -95,6 +97,10 @@ try{
  }else{
  await click('button[aria-label="Поиск места"]');
  await until("document.activeElement===document.querySelector('.place-search input')",'search opens and focuses the input');
+ if(publicUi){
+  await until("document.querySelector('.place-search-notice')?.textContent.includes('OSMF Nominatim')&&document.querySelector('.place-search-notice')?.textContent.includes('личные данные')&&!!document.querySelector('.place-search-notice a[href*=\"nominatim\"]')&&!!document.querySelector('.place-search-notice a[href*=\"copyright\"]')",'public policy, privacy and attribution appear before submission');
+  assert.equal(await evaluate('window.__searchPosts'),0);
+ }
  await enter('.place-search input','Тул');
  await delay(350);
  assert.ok(!await evaluate("document.querySelector('.place-search ul')"),'typing alone does not search');
@@ -105,7 +111,7 @@ try{
  await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
  await until("document.querySelector('.place-search li button')?.textContent.includes('Тула')",'native results');
  assert.equal(await evaluate('window.__searchPosts'),1,'Enter invokes exactly one POST');
- await screenshot('place-search-ru');
+ await screenshot(publicUi?'place-search-public-ru':'place-search-ru');
  await click('.place-search li button');
  await until("!document.querySelector('.place-search')&&Number(document.querySelector('#zoomLabel').textContent.slice(1))>=9",'fit and collapse');
  await until("document.querySelector('#coords')?.textContent.includes('54.')&&document.querySelector('#coords')?.textContent.includes('37.')",'actual result view');
@@ -113,9 +119,11 @@ try{
  assert.deepEqual(after,saved,'search must not save or change project');
  await viewport(390,844);
  await navigate('/studio?project=searchfixture&workspace=map&lang=en');
+ await evaluate(instrument);
  await until("!!document.querySelector('button[aria-label=\"Find a place\"]')",'English search');
  await click('button[aria-label="Find a place"]');
  await until("document.activeElement===document.querySelector('.place-search input')",'mobile input focus');
+ if(publicUi)await until("document.querySelector('.place-search-notice')?.textContent.includes('Do not enter personal data')&&document.querySelector('.place-search-notice')?.textContent.includes('1 request/s')",'public English privacy and policy');
  await enter('.place-search input','Tula');
  await until("!document.querySelector('.place-search-submit').disabled",'mobile configured');
  await delay(1100);
@@ -123,7 +131,7 @@ try{
  await until("document.querySelector('.place-search li button')?.textContent.includes('Tula')",'English results');
  assert.ok(await evaluate("(()=>{const b=document.querySelector('.place-search').getBoundingClientRect();return b.left>=0&&b.right<=innerWidth+1&&document.documentElement.scrollWidth<=document.documentElement.clientWidth+1})()"));
  assert.ok(await evaluate("(()=>{const p=document.querySelector('.place-search').getBoundingClientRect();const others=[document.querySelector('.drawing-tools'),document.querySelector('.map-top'),...document.querySelectorAll('.map-controls > .tool-stack')].filter(Boolean).map(e=>e.getBoundingClientRect());return others.every(b=>p.right<=b.left||b.right<=p.left||p.bottom<=b.top||b.bottom<=p.top)})()"),'mobile search does not cover map/drawing controls');
- await screenshot('place-search-en-mobile');
+ await screenshot(publicUi?'place-search-public-en-mobile':'place-search-en-mobile');
  await evaluate("document.querySelector('.place-search input').focus();true");
  await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
  await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});

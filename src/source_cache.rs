@@ -37,7 +37,7 @@ struct QueryKey {
     // Identical predicates at different zooms may safely share source bytes.
     selection: Option<sources::ZoomSelection>,
     simplification: Option<u64>,
-    overview_bbox_area: Option<u64>,
+    overview_bbox_area: Option<[u64;2]>,
     mask_filter: Option<MaskFilter>,
 }
 
@@ -443,23 +443,28 @@ impl SourceCache {
     }
 }
 
-/// Only existing coarse generalization rules, not a population/row cap.
-/// Native extent is an upper bound on the component rendered extent; retain a
-/// 5% margin for WGS84 conversion and geometry rounding. Never use on a pattern.
-pub(super) fn overview_bbox_threshold(style:&map_tile_render_gpu::geometry::Style,z:u8,simplify:Option<f64>)->Option<f64>{
-    if simplify.is_none()||!style.generalize||style.pattern.is_some()||style.spatial_mask.is_some(){return None;}
-    let rules=style.generalization.as_ref().filter(|r|z<=r.max_zoom && r.min_polygon_bbox_px2>0.)?;
+/// Push only existing opt-in screen-space visibility rules. Native bbox
+/// is an upper bound on the component rendered extent; retain a 5% margin.
+pub(super) fn overview_bbox_threshold(style:&map_tile_render_gpu::geometry::Style,z:u8,simplify:Option<f64>)->Option<sources::OverviewExtent>{
+    if simplify.is_none()||!style.generalize||style.spatial_mask.is_some(){return None;}
+    let rules=style.generalization.as_ref().filter(|r|z<=r.max_zoom)?;
     let metres=map_tile_render_gpu::generalization::metres_per_px(z);
-    Some(0.95*rules.min_polygon_bbox_px2*metres*metres)
+    let polygon_area_m2=if style.pattern.is_none(){0.95*rules.min_polygon_bbox_px2*metres*metres}else{0.};
+    let line_diagonal_sq_m2=0.95*(rules.min_line_extent_px*metres).powi(2);
+    (polygon_area_m2>0.||line_diagonal_sq_m2>0.).then_some(sources::OverviewExtent{polygon_area_m2,line_diagonal_sq_m2})
 }
-/// For unlabeled polygon-only data, the shared symbol halo is unused. The
-/// source verifies native polygon metadata before honoring these conservative
-/// geometry bounds. Keep full halo for label-active/mixed/unknown sources.
+/// For unlabeled homogeneous geometry, no shared point/label candidate can
+/// depend on the 1200 px collision halo. Explicit coarse simplification
+/// keeps the broad exact membership but selects by a tighter native bbox.
+/// Unknown/point/mixed metadata still use the original bounds in SQL.
 pub(super) fn tight_polygon_bounds(style:&map_tile_render_gpu::geometry::Style,tile:map_tile_render_gpu::tile::Tile,bbox:[f64;4],simplify:Option<f64>)->Option<[f64;4]>{
-    if simplify.is_some()||style.label.as_ref().is_some_and(|l|l.active(tile.z))||style.symbol_passes.is_some()||style.spatial_mask.is_some(){return None;}
-    let tolerance=style.generalization.as_ref().filter(|r|style.generalize&&tile.z<=r.max_zoom).map_or(0.,|r|r.polygon_tolerance_px);
+    if style.label.as_ref().is_some_and(|l|l.active(tile.z))||style.symbol_passes.is_some()||style.spatial_mask.is_some(){return None;}
+    let coarse=simplify.is_some()&&tile.z<=12&&style.generalize&&style.building_aggregation.is_none()&&!style.generalization.as_ref().is_some_and(|g|g.aggregate_buildings);
+    if simplify.is_some()&&!coarse{return None;}
+    let tolerance=style.generalization.as_ref().filter(|r|style.generalize&&tile.z<=r.max_zoom).map_or(0.,|r|r.polygon_tolerance_px.max(r.line_tolerance_px));
     let padding=style.query_padding_for_zoom(tile.z)+2.*tolerance+16.;
-    let padded=[256.,512.,1024.].into_iter().find(|p|*p>=padding)?;let tight=tile.lonlat_bounds(padded);
+    let padded=if coarse{[64.,128.,256.,512.,1024.].into_iter().find(|p|*p>=padding)?}else{[256.,512.,1024.].into_iter().find(|p|*p>=padding)?};
+    let tight=tile.lonlat_bounds(padded);
     (tight!=bbox&&tight[0]>=bbox[0]&&tight[1]>=bbox[1]&&tight[2]<=bbox[2]&&tight[3]<=bbox[3]).then_some(tight)
 }
 /// All render paths have an owned render permit before entering this method.
@@ -516,7 +521,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
         bounds: bbox.map(f64::to_bits),tight_bounds:tight.map(|b|b.map(f64::to_bits)),
         selection: sources::zoom_selection(zoom),
         simplification: l.cfg.postgis_simplify_m.map(f64::to_bits),
-        overview_bbox_area: overview_bbox_area.map(f64::to_bits),
+        overview_bbox_area: overview_bbox_area.map(sources::OverviewExtent::bits),
         // Currently applied after decoding; retain as conservative cache identity.
         mask_filter: mask_filter.cloned(),
     };
@@ -718,6 +723,12 @@ mod tests {
         let tile=Tile::new(18,158453,83917).unwrap();let full=tile.lonlat_bounds(1200.);
         let plain=Style::default();let b=tight_polygon_bounds(&plain,tile,full,None).unwrap();assert_eq!(b,tile.lonlat_bounds(256.));
         assert!(tight_polygon_bounds(&plain,tile,full,Some(60.)).is_none());
+        let coarse:Style=serde_json::from_value(serde_json::json!({"generalize":true,"generalization":{"aggregate_buildings":false,"max_zoom":12,"min_polygon_bbox_px2":4.,"min_line_extent_px":1.}})).unwrap();
+        let low=Tile::new(8,128,128).unwrap();let broad=low.lonlat_bounds(1200.);
+        assert_eq!(tight_polygon_bounds(&coarse,low,broad,Some(60.)),Some(low.lonlat_bounds(64.)));
+        let extent=overview_bbox_threshold(&coarse,8,Some(60.)).unwrap();assert!(extent.polygon_area_m2>extent.line_diagonal_sq_m2&&extent.line_diagonal_sq_m2>0.);
+        assert!(overview_bbox_threshold(&coarse,13,Some(60.)).is_none());assert!(overview_bbox_threshold(&coarse,8,None).is_none());
+
         let labeled:Style=serde_json::from_value(serde_json::json!({"label":{"field":"name","size":12,"min_zoom":17}})).unwrap();
         assert!(tight_polygon_bounds(&labeled,tile,full,None).is_none());
         let lower=Tile::new(16,39613,20979).unwrap();assert!(tight_polygon_bounds(&labeled,lower,lower.lonlat_bounds(1200.),None).is_some());
@@ -808,7 +819,7 @@ mod tests {
                 ..base.clone()
             },
             QueryKey {filter:[1;32],..base.clone()},
-            QueryKey {overview_bbox_area:Some(1000_f64.to_bits()),..base.clone()},
+            QueryKey {overview_bbox_area:Some([1000_f64.to_bits(),0_f64.to_bits()]),..base.clone()},
             QueryKey {epoch:[1;32],..base.clone()},
             QueryKey {attribute_contract:2,..base.clone()},
             QueryKey {

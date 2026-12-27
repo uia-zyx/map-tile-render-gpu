@@ -506,7 +506,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 && tile.z <= cfg.max_zoom
                 && cfg.scale_range().includes(scale)
         }).collect::<Vec<_>>();
-    if !recovery.fresh && s.source_cache.parent.affects_render(s) && !s.source_cache.parent.background() {let _=tokio::time::timeout(std::time::Duration::from_secs(9),s.source_cache.parent.prefetch(s,tile,&requests)).await;}
+    if !recovery.fresh && !super::admission::is_prefetch() && s.source_cache.parent.affects_render(s) && !s.source_cache.parent.background() {let _=tokio::time::timeout(std::time::Duration::from_secs(9),s.source_cache.parent.prefetch(s,tile,&requests)).await;}
     let requested=requests.len();let mut issues=Vec::new();
     let eligible=recovery.enabled&&!tile.is_metatile()&&!super::request_guard::public_viewer_enabled()
         && requests.iter().all(|(idx,_)|{
@@ -588,9 +588,9 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 // Keep source failure identity through the ordered buffer;
                 // strict callers never omit, and unknown renderer failures
                 // remain fatal. Only the explicit preview policy may continue.
-                let result = SourceTask(tokio::spawn(observability::inherited(async move {
+                let result = SourceTask(tokio::spawn(observability::inherited(super::admission::inherited_prefetch(async move {
                     Ok::<_,ApiError>(prepare_scene(&source,idx,tile,&query_style,meta_guard,recovery.fresh,memo.as_deref(),group.as_deref()).await)
-                }))).join().await.map_err(|e|e.at("vector_source",Some(&layer.cfg.id)))?;
+                })))).join().await.map_err(|e|e.at("vector_source",Some(&layer.cfg.id)))?;
                 let scene=match result{
                     Ok(scene)=>scene,
                     Err(error)=>{if recovery.enabled{if let Some((kind,source_idx))=error.recoverable(){return Ok(PendingSource::Omitted{idx,kind,source_idx});}}return Err(error.strict().at("source",Some(&layer.cfg.id)));}
@@ -1071,6 +1071,16 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     let persistent=key.as_ref().and_then(|k|s.disk_tiles.as_ref().map(|disk|(disk,k)));
     let write_only=(key.is_some() && s.project_slug.is_some() && s.disk_write_only)||persistent.is_some_and(|(disk,_)|disk.write_only());
     if write_only{recovery.fresh=true;}
+    let speculative=super::admission::is_prefetch();
+    // Only ordinary saved cacheable tiles are useful speculation. Do not
+    // warm drafts, refresh requests, low-zoom broad scans or sources whose
+    // final PNG provenance cannot be fenced by the existing cache policy.
+    if speculative&&(tile.z<8||tile.is_metatile()||recovery.fresh||key.is_none()
+        ||layers.iter().any(|&i|{let c=&s.layers[i].cfg;c.opacity>0.&&(c.min_zoom..=c.max_zoom).contains(&tile.z)&&c.scale_range().includes(super::scale_visibility::xyz(tile.z))&&matches!(c.kind,Kind::Raster|Kind::Hillshade)})
+        ||(stamp.is_none()&&layers.iter().any(|&i|s.layers[i].dsn.is_some()))){
+        tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),tile_z=tile.z,outcome="ineligible_lineage","prefetch_skipped");
+        return Err(ApiError(StatusCode::CONFLICT,"Speculative tile is not eligible for saved cache".into()));
+    }
     let cache_started=Instant::now();
     if !recovery.fresh {
         let (data,reason)=fresh_png(s,key.as_ref()).await;
@@ -1180,7 +1190,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         else{reason=policy_reason;}
         trace_admission(if reason=="stored"{"stored"}else{"skipped"},reason,bytes.len(),remaining_ms);
         None};
-    if receipt.is_none()&&!recovery.fresh{super::parent_vector_cache::ParentCache::schedule_background(s,tile);}
+    if receipt.is_none()&&!recovery.fresh&&!speculative{super::parent_vector_cache::ParentCache::schedule_background(s,tile);}
     Ok((bytes,false,receipt))
 }
 

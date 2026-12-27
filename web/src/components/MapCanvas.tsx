@@ -25,7 +25,8 @@ import {unByKey} from 'ol/Observable';
 import {Plus,Minus,Home,SquareDashed,LocateFixed,Layers3,Mountain,LoaderCircle,AlertTriangle} from 'lucide-react';
 import type {Bounds,HomeView,Layer,Renderer,DrawingGeometry} from '../types';
 import {clampBounds,HALF,tileUrl,layerAtZoom,tileScaleDenominator} from '../domain';
-import {compositeBody,compositeTileUrl,type SharedComposite} from '../sharedComposite';
+import {compositeBody,compositeTileUrl,compositeIsDraft,type SharedComposite} from '../sharedComposite';
+import {DirectionalPrefetch,tileTemplateUrl,type PrefetchView} from '../directionalPrefetch';
 import {browserMetatileLoader,metatileUrl,type MetaSpan} from '../metatileDomain';
 import type {TerrainPreview,ContourPreview} from '../terrainPreviewDomain';
 import {vectorPreviewPlan,vectorZoomWindow} from '../vectorPreviewDomain';
@@ -43,7 +44,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
  const highlight=useRef<VectorSource|null>(null);
  const reliefLayer=useRef<ImageLayer<ImageStatic>|null>(null);
- const sources=useRef(new Map<string,{layer:TileLayer<XYZ>;url:string;epoch:number;refresh:()=>void;off:()=>void}>());
+ const sources=useRef(new Map<string,{layer:TileLayer<XYZ>;url:string;epoch:number;refresh:()=>void;off:()=>void;pause?:()=>void}>());
  const vectorSources=useRef(new Map<string,ReturnType<typeof createMvtPreviewLayer>&{identity:string}>());
  const counters=useRef<TileStats>({loading:0,loaded:0,mvtLoaded:0,errors:0}),raf=useRef(0),[stats,setStats]=useState(counters.current),[zoom,setZoom]=useState(props.home.zoom),[coords,setCoords]=useState([props.home.lon,props.home.lat]);
  const callbacks=useRef(props),sourceSerial=useRef(0);callbacks.current=props;
@@ -113,6 +114,30 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
     const retire=(tile:ImageTile)=>{if(inFlight.delete(tile)){counters.current.loading=Math.max(0,counters.current.loading-1);publish();}if(tile.getState()===TileState.LOADING)tile.setState(TileState.EMPTY);};
     const lanes:Promise<void>[]=[Promise.resolve(),Promise.resolve()];let nextLane=0;
     const groupLoader=metaSpan!==1&&l.id==='@shared'?browserMetatileLoader(url,metaSpan,props.layers):null;
+    const viewport=():PrefetchView|null=>{
+     const v=m.getView(),center=v.getCenter(),size=m.getSize();if(!center||!size||!size[0]||!size[1])return null;
+     return {z:Math.round(v.getZoom()??0),center:[...center],extent:v.calculateExtent(size)};
+    };
+    const eligible=l.id==='@shared'&&!groupLoader&&!props.vector&&!compositeIsDraft(props.shared);
+    const prefetch=eligible?new DirectionalPrefetch({
+      ready:()=>{const p=callbacks.current;return !disposed&&inFlight.size===0&&counters.current.loading===0&&!p.loading&&!p.selecting&&!p.drawing&&!p.inspect&&p.diagnosticFreshEpoch!==p.refreshEpoch&&document.visibilityState==='visible'&&!m.getView().getAnimating()&&!m.getView().getInteracting()&&!(navigator as Navigator&{connection?:{saveData?:boolean}}).connection?.saveData;},
+      request:async(coord,signal)=>{
+       // Identical URL/body to the visible saved tile, only a server
+       // best-effort admission hint; no fresh/draft request or retry.
+       const headers:Record<string,string>={'X-Map-Prefetch':'1'};
+       if(l.body)headers['Content-Type']='application/json';
+       const response=await fetch(tileTemplateUrl(url,coord),{signal,headers,cache:'no-store',...(l.body?{method:'POST',body:l.body}:{})});
+       const ok=response.ok&&response.headers.get('content-type')?.includes('image/png')&&response.headers.get('x-map-partial')!=='true';
+       // Server already completed PNG; discard bytes instead of caching an
+       // unverified copy in the browser or creating an OpenLayers tile.
+       try{await response.body?.cancel();}catch{/* disconnected */}
+       return !!ok;
+      },
+    }):null;
+    prefetch?.reset(viewport());
+    const motionKeys=prefetch?[m.on('movestart',()=>prefetch.pause()),m.on('moveend',()=>{const v=viewport();if(v)prefetch.moved(v);})]:[];
+    const hidden=()=>{if(document.visibilityState!=='visible')prefetch?.pause();};
+    if(prefetch)document.addEventListener('visibilitychange',hidden);
     const source=new XYZ({url,minZoom:exact?.z??l.min_zoom,maxZoom:exact?.z??l.max_zoom,wrapX:false,transition:exact?0:120,crossOrigin:'anonymous',tileSize:256,tileLoadFunction:(tile,src)=>{
       if(disposed){retire(tile as ImageTile);return;}
       pending.get(tile)?.abort();const ctrl=new AbortController();pending.set(tile,ctrl);
@@ -130,6 +155,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
         const response=l.id==='@shared'?await fetchSharedTile(()=>fetch(src,options),ctrl.signal,current):await fetch(src,options);
         if(!response||!current())return;
         if(!response.ok||!response.headers.get('content-type')?.includes('image/png')){throw await renderHttpError(response,p.layers,l.id==='@shared'?undefined:l.id);}
+        if(response.headers.get('x-map-partial')==='true')prefetch?.failVisible();
         blob=await response.blob();
         if(recover&&current()){
          const coord=tile.getTileCoord(),partial=response.headers.get('x-map-partial')==='true';
@@ -163,8 +189,8 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
       if(l.id==='@shared'&&!groupLoader){const lane=(nextLane++)%lanes.length;lanes[lane]=lanes[lane].then(run,run);}
       else void run();
     }});
-    const settle=(tile:object,error:boolean)=>{if(!inFlight.delete(tile))return;counters.current.loading=Math.max(0,counters.current.loading-1);if(error)counters.current.errors++;else counters.current.loaded++;publish();};
-    const keys=[source.on('tileloadstart',e=>{if(inFlight.has(e.tile))return;inFlight.add(e.tile);counters.current.loading++;publish();}),source.on('tileloadend',e=>settle(e.tile,false)),source.on('tileloaderror',e=>settle(e.tile,true))];
+    const settle=(tile:object,error:boolean)=>{if(!inFlight.delete(tile))return;counters.current.loading=Math.max(0,counters.current.loading-1);if(error)counters.current.errors++;else counters.current.loaded++;publish();const [z,x,y]=(tile as ImageTile).getTileCoord();prefetch?.visibleDone([z,x,y],!error);};
+    const keys=[source.on('tileloadstart',e=>{if(inFlight.has(e.tile))return;inFlight.add(e.tile);counters.current.loading++;prefetch?.visibleStarted();publish();}),source.on('tileloadend',e=>settle(e.tile,false)),source.on('tileloaderror',e=>settle(e.tile,true))];
     const cancel=()=>{
       forgetError();
       // A discarded source owns queued/active ImageTiles. Aborting fetch alone
@@ -178,7 +204,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
       for(const revoke of urls.values())revoke();urls.clear();publish();
     };
     const tile=new TileLayer({source,visible:l.visible,opacity:l.opacity,minZoom:exact?.minZoom??l.min_zoom-.01,maxZoom:exact?.maxZoom??l.max_zoom+.01,preload:0,cacheSize:exact?32:128});
-    entry={layer:tile,url:identity,epoch:props.refreshEpoch,refresh:()=>{cancel();source.refresh();},off:()=>{disposed=true;unByKey(keys);cancel();tile.dispose();source.dispose();}};sources.current.set(l.id,entry);m.addLayer(tile);
+    entry={layer:tile,url:identity,epoch:props.refreshEpoch,pause:()=>prefetch?.pause(),refresh:()=>{prefetch?.reset(viewport());cancel();source.refresh();},off:()=>{disposed=true;prefetch?.dispose();unByKey(motionKeys);if(prefetch)document.removeEventListener('visibilitychange',hidden);unByKey(keys);cancel();tile.dispose();source.dispose();}};sources.current.set(l.id,entry);m.addLayer(tile);
    }
    entry.layer.setVisible(l.visible&&(l.id==="@shared"||layerAtZoom(l,zoom)));entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(vectorPlan?props.layers.findIndex(x=>x.id===l.id):index);
   });
@@ -205,6 +231,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
    entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(props.layers.findIndex(x=>x.id===l.id));
   });
  },[props.layers,props.prefix,props.vector,props.vectorEnabled,props.refreshEpoch,zoom]);
+ useEffect(()=>{if(props.selecting||props.drawing||props.inspect||props.loading)for(const e of sources.current.values())e.pause?.();},[props.selecting,props.drawing,props.inspect,props.loading]);
  useEffect(()=>{counters.current.loaded=0;counters.current.mvtLoaded=0;counters.current.errors=0;counters.current.lastError=undefined;counters.current.renderFailures=undefined;publish();},[props.single,props.vector,props.refreshEpoch,props.vector?zoom:undefined]);
  useEffect(()=>{
   const m=map.current,preview=props.terrainPreview;if(!m||!preview||vectorPlan?.reason)return;
