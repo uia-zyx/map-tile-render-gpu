@@ -949,10 +949,11 @@ pub(super) async fn saved_metatile_png(
     render_png(s, tile, ids, opts, false, HashMap::new(), false, Some(guard)).await
 }
 
-async fn fresh_png(s: &Shared, key: Option<&tile_cache::Key>) -> Option<Arc<Vec<u8>>> {
-    let k=key?;
-    if let Some(disk)=&s.disk_tiles{return disk.lookup(k).await;}
-    s.cache.lock().unwrap().get_fresh(k)
+async fn fresh_png(s: &Shared, key: Option<&tile_cache::Key>) -> (Option<Arc<Vec<u8>>>,&'static str) {
+    let Some(k)=key else{return (None,"no_key")};
+    if let Some(disk)=&s.disk_tiles{return disk.lookup_diagnostic(k).await;}
+    let (value,reason)=s.cache.lock().unwrap().get_fresh_diagnostic(k);
+    (value.map(|(bytes,_)|bytes),reason)
 }
 
 async fn render_png(
@@ -971,7 +972,7 @@ async fn render_png(
 /// Only saved active dependencies participate. Unknown raster lineage remains
 /// uncached until its original warp deadline is propagated. Parent-enabled
 /// PostGIS sources use the persisted revision, not the age of the final PNG.
-fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Option<Option<[u8;32]>>{
+fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<Option<[u8;32]>,&'static str>{
     use sha2::{Digest,Sha256};
     let mut dependencies=BTreeSet::new();
     let mut raster=false;
@@ -983,38 +984,41 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Option<Option<[u8;32
         raster|=matches!(cfg.kind,Kind::Raster|Kind::Hillshade);
         if let Some(mask)=&cfg.style.spatial_mask{
             for source in mask.sources.iter().filter(|source|source.active(tile.z)){
-                dependencies.insert(*s.ids.get(&source.layer_id)?);
+                dependencies.insert(*s.ids.get(&source.layer_id).ok_or("mask_dependency_missing")?);
             }
         }
     }
-    if raster&&map_tile_render_gpu::raster_cache::configured(){return None;}
-    if !s.source_cache.parent.enabled(){return Some(None);}
+    if raster&&map_tile_render_gpu::raster_cache::configured(){return Err("raster_source_cache");}
+    if !s.source_cache.parent.enabled(){return Ok(None);}
     if !dependencies.iter().any(|&i|s.layers[i].dsn.is_some()){
         // Keep latent-source prefetch alive when this request paints no PostGIS leaf.
-        return if layers.iter().any(|&i|s.layers[i].dsn.is_some()){None}else{Some(None)};
+        return if layers.iter().any(|&i|s.layers[i].dsn.is_some()){Err("latent_source_prefetch")}else{Ok(None)};
     }
-    if raster||!s.source_cache.final_cache_readable()||dependencies.iter().any(|&i|s.layers[i].cfg.vector_mbtiles.is_some()){return None;}
-    let policy=s.source_cache.parent.final_policy()?;
+    if raster{return Err("mixed_raster_lineage");}
+    if !s.source_cache.final_cache_readable(){return Err("raw_cache_not_readable");}
+    if dependencies.iter().any(|&i|s.layers[i].cfg.vector_mbtiles.is_some()){return Err("mbtiles_lineage");}
+    let policy=s.source_cache.parent.final_policy().ok_or("parent_policy_unavailable")?;
     let mut h=Sha256::new();
     h.update(b"composite-parent-source-v2");
     h.update(s.source_cache.source_epoch());
     h.update(s.source_cache.final_cache_generation().to_le_bytes());
     h.update(s.source_cache.ttl().as_secs().to_le_bytes());
+    if s.source_cache.parent.exact_enabled(){h.update(s.source_cache.parent.exact_ttl().as_secs().to_le_bytes());}
     h.update(s.disk_tiles.as_ref().map_or(0,|disk|disk.ttl().as_secs()).to_le_bytes());
-    h.update(serde_json::to_vec(&policy).ok()?);
+    h.update(serde_json::to_vec(&policy).map_err(|_|"stamp_encoding")?);
     for idx in dependencies{
         let l=&s.layers[idx];
         if l.dsn.is_none(){continue;}
-        let identity=s.source_identities[idx]?;
+        let identity=s.source_identities[idx].ok_or("source_identity_missing")?;
         h.update((idx as u64).to_le_bytes());h.update(identity.source);h.update(identity.filter);
-        h.update(s.source_cache.parent.final_source_revision(s,identity)?.to_le_bytes());
+        h.update(s.source_cache.parent.final_source_revision(s,identity).ok_or("parent_revision_unavailable")?.to_le_bytes());
         // A managed import changes generation, not tables in place. The
         // launcher's active pointer must still match at lookup and admission.
         let managed=source_cache::managed_regional_generation(l);
-        if source_cache::managed_regional_source(l).is_some()&&managed.is_none(){return None;}
-        h.update(serde_json::to_vec(&managed).ok()?);
+        if source_cache::managed_regional_source(l).is_some()&&managed.is_none(){return Err("managed_attestation_missing");}
+        h.update(serde_json::to_vec(&managed).map_err(|_|"stamp_encoding")?);
     }
-    Some(Some(h.finalize().into()))
+    Ok(Some(h.finalize().into()))
 }
 
 /// Encode a deadline in the existing age-based bounded memory/disk cache.
@@ -1029,21 +1033,44 @@ fn cache_time_for_deadline(deadline:Instant,ttl:std::time::Duration)->Option<Ins
 async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOptions,gpu:bool,
     overrides:HashMap<usize,PreviewLayer>,wait:bool,meta_guard:Option<super::metatile::MetaGuard>,mut recovery:RecoveryMode)->ApiResult<(Arc<Vec<u8>>,bool,Option<String>)>{
     let layers = indices(s, ids)?;
-    let policy=if overrides.is_empty(){final_source_stamp(s,tile,&layers)}else{None};
-    let stamp=policy.flatten();
-    let key=policy.map(|source_stamp|tile_cache::Key::Composite{
+    let policy=if overrides.is_empty(){final_source_stamp(s,tile,&layers)}else{Err("draft_override")};
+    let policy_reason=policy.err().unwrap_or("eligible");
+    let stamp=policy.ok().flatten();
+    let key=policy.ok().map(|source_stamp|tile_cache::Key::Composite{
         tile,gpu,layers:layers.clone(),priorities:opts.priorities.clone(),
         buffer_bits:opts.buffer.to_bits(),source_stamp,
     });
-    let current_stamp=||stamp.is_none()||final_source_stamp(s,tile,&layers)==Some(stamp);
+    let current_stamp=||stamp.is_none()||final_source_stamp(s,tile,&layers)==Ok(stamp);
+    let debug=tracing::enabled!(target:observability::TARGET,tracing::Level::DEBUG);
+    let key_id=if debug{key.as_ref().map_or(0,|k|s.disk_tiles.as_ref().map_or_else(||observability::opaque_cache_key(&(Arc::as_ptr(s) as usize,k)),|disk|disk.diagnostic_key(k)))}else{0};
+    let layer_count=layers.len();let draft_count=overrides.len();
+    let lineage=if stamp.is_some(){"parent"}else if key.is_some(){"legacy"}else{"none"};
+    let cache_level=if s.disk_tiles.is_some(){"disk"}else{"ram"};
+    let cache_ttl=if let Some(disk)=&s.disk_tiles{disk.ttl().as_secs()}else{s.cache.lock().unwrap().ttl().as_secs()};
+    let raw_ttl=s.source_cache.ttl().as_secs();
+    let trace_lookup=|outcome:&'static str,reason:&'static str,phase:&'static str|{
+        tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),tile_z=tile.z,tile_x=tile.x,tile_y=tile.y,tile_span=tile.span(),backend=if gpu{s.backend.as_str()}else{"cpu"},key_id,layer_count,draft_count,lineage,cache_level,cache_ttl,raw_ttl,outcome,reason,phase,"composite_cache_lookup");
+    };
+    let trace_admission=|outcome:&'static str,reason:&'static str,bytes:usize,remaining_ms:i64|{
+        tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),tile_z=tile.z,tile_x=tile.x,tile_y=tile.y,tile_span=tile.span(),key_id,cache_level,lineage,cache_ttl,bytes,source_remaining_ms=remaining_ms,outcome,reason,"composite_cache_admission");
+    };
     if stamp.is_some(){recovery.track_source_age=true;}
     let persistent=key.as_ref().and_then(|k|s.disk_tiles.as_ref().map(|disk|(disk,k)));
-    if key.is_some() && s.project_slug.is_some() && s.disk_write_only {recovery.fresh=true;}
-    if persistent.is_some_and(|(disk,_)|disk.write_only()){recovery.fresh=true;}
+    let write_only=(key.is_some() && s.project_slug.is_some() && s.disk_write_only)||persistent.is_some_and(|(disk,_)|disk.write_only());
+    if write_only{recovery.fresh=true;}
     let cache_started=Instant::now();
-    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await.filter(|_|current_stamp()){
-        tracing::debug!(target: observability::TARGET,request_id=observability::request_id(),stage="composite_cache",outcome="hit",duration_ms=ms(cache_started.elapsed()),"stage");
-        return Ok((data,true,None));}}
+    if !recovery.fresh {
+        let (data,reason)=fresh_png(s,key.as_ref()).await;
+        if let Some(data)=data{
+            if current_stamp(){
+                trace_lookup("hit","hit","initial");
+                tracing::debug!(target: observability::TARGET,request_id=observability::request_id(),stage="composite_cache",outcome="hit",duration_ms=ms(cache_started.elapsed()),"stage");
+                return Ok((data,true,None));
+            }
+            trace_lookup("miss","source_revision_changed","initial");
+        }else if key.is_none(){trace_lookup("bypass",policy_reason,"initial");}
+        else{trace_lookup("miss",reason,"initial");}
+    }else{trace_lookup("bypass",if write_only{"write_only"}else{"fresh"},"initial");}
     tracing::debug!(target: observability::TARGET,request_id=observability::request_id(),stage="composite_cache",outcome=if recovery.fresh||key.is_none(){"bypass"}else{"miss"},duration_ms=ms(cache_started.elapsed()),"stage");
     // Saved composite ZIP already waits for the bounded shared work slot;
     // interactive requests retain immediate busy rejection and 60s timeout.
@@ -1064,7 +1091,9 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     };
     queue.finish("ok");
     // A previous request may have populated the cache while we waited.
-    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await.filter(|_|current_stamp()){return Ok((data,true,None));}}
+    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await.0.filter(|_|current_stamp()){
+        trace_lookup("hit","hit","after_queue");return Ok((data,true,None));
+    }}
     if recovery.fresh {if let Some(k)=key.as_ref(){s.cache.lock().unwrap().remove(k);}
         if let Some((disk,k))=persistent{disk.forget(k).await;}
     }
@@ -1112,23 +1141,31 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         // overrides. Discard any prior exact complete entry on observed failure.
         if let Some(k)=key.as_ref(){s.cache.lock().unwrap().remove(k);}
         if let Some((disk,k))=persistent{disk.forget(k).await;}
+        trace_admission("skipped","partial",bytes.len(),-1);
         Some(s.diagnostics.record(report))
     }else{
+        let remaining_ms=source_deadline.map_or(-1,|d|d.saturating_duration_since(Instant::now()).as_millis().min(i64::MAX as u128) as i64);
+        let reason;
         if stamp.is_some(){
             // A refresh while rendering may rotate the parent revision. Do
             // not admit an old image into the new generation.
-            if !recovery.fresh&&current_stamp(){if let Some(deadline)=source_deadline{
+            reason=if recovery.fresh{"fresh_source"}
+            else if !current_stamp(){"source_revision_changed"}
+            else if let Some(deadline)=source_deadline{
                 if let (Some((disk,k)),Some(ticket))=(persistent,ticket){
                     if let Some(at)=cache_time_for_deadline(deadline,disk.ttl()){
-                        disk.store_with_age(k,ticket,bytes.clone(),Some(at)).await;
-                    }
+                        disk.store_with_age_diagnostic(k,ticket,bytes.clone(),Some(at)).await
+                    }else{"source_deadline_expired"}
                 }else if let Some(key)=key{
                     let mut cache=s.cache.lock().unwrap();
-                    if let Some(at)=cache_time_for_deadline(deadline,cache.ttl()){cache.put_at(key,bytes.clone(),at);}
-                }
-            }}
-        }else if let (Some((disk,k)),Some(ticket))=(persistent,ticket){disk.store_with_age(k,ticket,bytes.clone(),oldest_query_hit).await;}
-        else if let Some(key)=key{s.cache.lock().unwrap().put(key,bytes.clone());}
+                    if let Some(at)=cache_time_for_deadline(deadline,cache.ttl()){cache.put_at_diagnostic(key,bytes.clone(),at)}
+                    else{"source_deadline_expired"}
+                }else{"no_key"}
+            }else{"source_deadline_missing"};
+        }else if let (Some((disk,k)),Some(ticket))=(persistent,ticket){reason=disk.store_with_age_diagnostic(k,ticket,bytes.clone(),oldest_query_hit).await;}
+        else if let Some(key)=key{reason=s.cache.lock().unwrap().put_at_diagnostic(key,bytes.clone(),Instant::now());}
+        else{reason=policy_reason;}
+        trace_admission(if reason=="stored"{"stored"}else{"skipped"},reason,bytes.len(),remaining_ms);
         None};
     if receipt.is_none()&&!recovery.fresh{super::parent_vector_cache::ParentCache::schedule_background(s,tile);}
     Ok((bytes,false,receipt))

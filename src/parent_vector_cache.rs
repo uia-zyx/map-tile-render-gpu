@@ -169,9 +169,11 @@ impl Cooldowns{
     fn clear(&mut self,prefix:&str){let keys=self.entries.iter().filter(|(k,_)|k.prefix==prefix).map(|(k,_)|k.clone()).collect::<Vec<_>>();for key in keys{self.entries.pop(&key);}}
 }
 fn failure_reason(error:&anyhow::Error)->&'static str{match error.downcast_ref::<SourceFailure>().map(|e|e.0){Some(SourceFailureKind::FeatureBudget)=>"feature_budget",Some(SourceFailureKind::ConnectionUnavailable)=>"connection_unavailable",Some(SourceFailureKind::QueryTimeout)=>"query_timeout",Some(SourceFailureKind::MissingRelation)=>"missing_relation",Some(SourceFailureKind::InvalidFilter)=>"invalid_filter",_=>"unsupported_or_source_error"}}
+pub(super) struct ExactTicket{prefix:String,revision:u64,parent_revision:u64,name:String,managed:String,pub(super) ttl:Duration}
 pub(super) struct ParentCache{
-    config:Option<Settings>,disk:Option<Arc<ParentDisk>>,blocks:Mutex<ByteCache<Key>>,inflight:Mutex<HashMap<Key,Weak<AsyncMutex<()>>>>,
+    config:Option<Settings>,disk:Option<Arc<ParentDisk>>,exact_disk:Option<Arc<ParentDisk>>,blocks:Mutex<ByteCache<Key>>,inflight:Mutex<HashMap<Key,Weak<AsyncMutex<()>>>>,
     coverage:Mutex<Option<Coverage>>,coverage_owner:AtomicUsize,cooldown:Mutex<Cooldowns>,cursor:Mutex<LruCache<Tile,usize>>,
+    exact_hits:AtomicU64,exact_misses:AtomicU64,exact_writes:AtomicU64,exact_skips:AtomicU64,
     hits:AtomicU64,ram_hits:AtomicU64,loads:AtomicU64,complete:AtomicU64,fallback:AtomicU64,prefetch:AtomicU64,cooldown_skips:AtomicU64,geometry_proofs:AtomicU64,adaptive_loads:AtomicU64,adaptive_hits:AtomicU64,uncovered_fallbacks:AtomicU64,probe_timeouts:AtomicU64,background_started:AtomicU64,background_completed:AtomicU64,background_finished:AtomicU64,background_skipped:AtomicU64,foreground_exact_fallbacks:AtomicU64,
 }
 impl ParentCache{
@@ -181,19 +183,65 @@ impl ParentCache{
             let epoch=std::env::var("MAP_POSTGIS_QUERY_CACHE_EPOCH").unwrap_or_default();
             anyhow::ensure!(!epoch.is_empty(),"persistent parent blocks require MAP_POSTGIS_QUERY_CACHE_EPOCH (source revision)");
             ParentDisk::configured(c.ttl)?
-        }else{None};Ok(Self::new(budget,config,disk))
+        }else{None};let exact_disk=if config.is_some()&&disk.is_some(){ParentDisk::configured_exact()?}else{None};Ok(Self::new(budget,config,disk,exact_disk))
     }
-    pub(super) fn disabled(budget:Arc<CacheBudget>)->Self{Self::new(budget,None,None)}
-    fn new(budget:Arc<CacheBudget>,config:Option<Settings>,disk:Option<Arc<ParentDisk>>)->Self{
-        Self{config,disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES,budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0),adaptive_loads:AtomicU64::new(0),adaptive_hits:AtomicU64::new(0),uncovered_fallbacks:AtomicU64::new(0),probe_timeouts:AtomicU64::new(0),background_started:0.into(),background_completed:0.into(),background_finished:0.into(),background_skipped:0.into(),foreground_exact_fallbacks:0.into()}
+    pub(super) fn disabled(budget:Arc<CacheBudget>)->Self{Self::new(budget,None,None,None)}
+    fn new(budget:Arc<CacheBudget>,config:Option<Settings>,disk:Option<Arc<ParentDisk>>,exact_disk:Option<Arc<ParentDisk>>)->Self{
+        Self{config,disk,exact_disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES,budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),exact_hits:0.into(),exact_misses:0.into(),exact_writes:0.into(),exact_skips:0.into(),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0),adaptive_loads:AtomicU64::new(0),adaptive_hits:AtomicU64::new(0),uncovered_fallbacks:AtomicU64::new(0),probe_timeouts:AtomicU64::new(0),background_started:0.into(),background_completed:0.into(),background_finished:0.into(),background_skipped:0.into(),foreground_exact_fallbacks:0.into()}
     }
-    pub(super) fn fork(&self,budget:Arc<CacheBudget>)->Self{Self::new(budget,self.config,self.disk.clone())}
+    pub(super) fn fork(&self,budget:Arc<CacheBudget>)->Self{Self::new(budget,self.config,self.disk.clone(),self.exact_disk.clone())}
     pub(super) fn enabled(&self)->bool{self.config.is_some()}
     pub(super) fn ttl(&self)->Duration{self.config.map_or(Duration::ZERO,|c|c.ttl)}
     pub(super) fn final_policy(&self)->Option<(u8,u8,u32,u64,bool)>{self.config.map(|c|(c.parent,c.max,c.bands,c.ttl.as_secs(),c.background))}
     pub(super) fn final_source_revision(&self,app:&Shared,identity:SourceIdentity)->Option<u64>{
         let prefix=parent_vector_disk::source_prefix(app.project_slug.as_deref(),&identity.source);
         self.disk.as_ref()?.revision(&prefix)
+    }
+    pub(super) fn exact_ttl(&self)->Duration{self.exact_disk.as_ref().map_or(Duration::ZERO,|d|d.ttl())}
+    pub(super) fn exact_enabled(&self)->bool{
+        self.exact_disk.is_some()
+    }
+    pub(super) fn exact_stats(&self)->serde_json::Value{
+        serde_json::json!({"enabled":self.exact_enabled(),"max_entry_bytes":32*1024*1024,"disk":self.exact_disk.as_ref().map(|d|d.stats()),"hits":self.exact_hits.load(Ordering::Relaxed),"misses":self.exact_misses.load(Ordering::Relaxed),"writes":self.exact_writes.load(Ordering::Relaxed),"skipped":self.exact_skips.load(Ordering::Relaxed)})
+    }
+    pub(super) fn exact_ticket(&self,app:&Shared,idx:usize,identity:SourceIdentity,key:&[u8])->Option<ExactTicket>{
+        if !self.exact_enabled(){return None;}
+        let managed=super::source_cache::managed_regional_generation(&app.layers[idx])?;
+        let prefix=parent_vector_disk::source_prefix(app.project_slug.as_deref(),&identity.source);
+        let disk=self.exact_disk.as_ref()?;let revision=disk.revision(&prefix)?;
+        let parent_revision=self.disk.as_ref()?.revision(&prefix)?;
+        let mut fenced=parent_revision.to_le_bytes().to_vec();fenced.extend_from_slice(key);
+        let name=parent_vector_disk::exact_name(&prefix,revision,&managed,&fenced);
+        Some(ExactTicket{prefix,revision,parent_revision,name,managed,ttl:disk.ttl()})
+    }
+    /// Disk first after an ordinary RAM miss; checksum, age, pointer and
+    /// revision must all still match. No stale fallback if online SQL fails.
+    pub(super) async fn exact_lookup(&self,app:&Shared,idx:usize,ticket:&ExactTicket)->Option<(Arc<Vec<u8>>,Instant,GeoJson)>{
+        let result=async{
+            let disk=self.exact_disk.as_ref()?;
+            if self.disk.as_ref()?.revision(&ticket.prefix)!=Some(ticket.parent_revision)||super::source_cache::managed_regional_generation(&app.layers[idx]).as_deref()!=Some(ticket.managed.as_str()){return None;}
+            let raw=disk.lookup_exact(ticket.prefix.clone(),ticket.revision,ticket.name.clone()).await?;
+            let at=parent_vector_disk::source_age(&raw,ticket.ttl)?;
+            let ms=parent_vector_disk::source_timestamp(&raw)?;
+            let payload=raw.get(8..)?;
+            // Decode once before handing bytes to the render/cache path; a
+            // malformed result with a valid file envelope is never returned.
+            let json=sources::parse_postgis_tile(payload).ok()?;
+            if disk.current(&ticket.prefix,ticket.revision,&ticket.name,ms,false)!=BlockState::Current||self.disk.as_ref()?.revision(&ticket.prefix)!=Some(ticket.parent_revision)||super::source_cache::managed_regional_generation(&app.layers[idx]).as_deref()!=Some(ticket.managed.as_str()){return None;}
+            Some((Arc::new(payload.to_vec()),at,json))
+        }.await;
+        if result.is_some(){self.exact_hits.fetch_add(1,Ordering::Relaxed);}else{self.exact_misses.fetch_add(1,Ordering::Relaxed);}result
+    }
+    pub(super) async fn exact_store(&self,app:&Shared,idx:usize,ticket:&ExactTicket,bytes:Arc<Vec<u8>>,at:Instant){
+        let Some(disk)=self.exact_disk.as_ref()else{return;};
+        let now=parent_vector_disk::now_ms();
+        let age=at.elapsed();
+        if bytes.len()>32*MIB||age>=ticket.ttl||self.disk.as_ref().and_then(|d|d.revision(&ticket.prefix))!=Some(ticket.parent_revision)||super::source_cache::managed_regional_generation(&app.layers[idx]).as_deref()!=Some(ticket.managed.as_str()){
+            self.exact_skips.fetch_add(1,Ordering::Relaxed);return;
+        }
+        let Some(timestamp)=now.and_then(|n|n.checked_sub(age.as_millis().try_into().ok()?))else{return;};
+        let mut raw=Vec::with_capacity(bytes.len()+8);raw.extend_from_slice(&timestamp.to_le_bytes());raw.extend_from_slice(&bytes);
+        if disk.store_exact(ticket.prefix.clone(),ticket.revision,ticket.name.clone(),Arc::new(raw)).await{self.exact_writes.fetch_add(1,Ordering::Relaxed);}else{self.exact_skips.fetch_add(1,Ordering::Relaxed);}
     }
     pub(super) fn background(&self)->bool{self.config.is_some_and(|c|c.background)}
     /// A pure raster/local/drawing project has no parent source age lineage.
@@ -254,7 +302,7 @@ impl ParentCache{
     pub(super) async fn invalidate(&self,app:&Shared,identity:SourceIdentity)->anyhow::Result<usize>{
         if !self.enabled(){return Ok(0);}let prefix=parent_vector_disk::source_prefix(app.project_slug.as_deref(),&identity.source);
         let disk=self.disk.as_ref().ok_or_else(||anyhow::anyhow!("persistent parent cache unavailable; refresh not committed"))?;
-        let removed=disk.refresh(prefix.clone()).await?;self.blocks.lock().unwrap().remove_where(|k|k.prefix==prefix);self.cooldown.lock().unwrap().clear(&prefix);
+        let removed=disk.refresh(prefix.clone()).await?;if let Some(exact)=&self.exact_disk{exact.refresh(prefix.clone()).await?;}self.blocks.lock().unwrap().remove_where(|k|k.prefix==prefix);self.cooldown.lock().unwrap().clear(&prefix);
         if let Some(plan)=self.coverage.lock().unwrap().as_mut(){for row in &mut plan.rows{if row.key.as_ref().is_some_and(|k|k.prefix==prefix){row.status="pending";row.reason=Some("source_refreshed");row.source_ms=None;}}}Ok(removed)
     }
     async fn obtain(&self,app:&Shared,idx:usize,key:&Key)->Option<Arc<Vec<u8>>>{
@@ -500,7 +548,7 @@ impl ParentCache{
         println!("NATIVE GEOS FALLBACK: near-boundary and invalid rejected");
     }
     #[tokio::test]async fn managed_eviction_expiry_revision_and_cooldown_are_live(){
-        let t=tempfile::tempdir().unwrap();let ttl=Duration::from_secs(30);let disk=ParentDisk::test_open(t.path().join("vectors"),100,ttl);let c=ParentCache::new(CacheBudget::new(1024),Some(Settings::parse("14",20,ttl).unwrap()),Some(disk.clone()));let tile=Tile::new(14,1,1).unwrap();let prefix=parent_vector_disk::source_prefix(Some("one"),&[1;32]);let a=key(prefix.clone(),1,0,tile);let b=key(prefix.clone(),2,0,tile);let third=key(prefix.clone(),3,0,tile);let raw=block();let ms=parent_vector_disk::source_timestamp(&raw).unwrap();
+        let t=tempfile::tempdir().unwrap();let ttl=Duration::from_secs(30);let disk=ParentDisk::test_open(t.path().join("vectors"),100,ttl);let c=ParentCache::new(CacheBudget::new(1024),Some(Settings::parse("14",20,ttl).unwrap()),Some(disk.clone()),None);let tile=Tile::new(14,1,1).unwrap();let prefix=parent_vector_disk::source_prefix(Some("one"),&[1;32]);let a=key(prefix.clone(),1,0,tile);let b=key(prefix.clone(),2,0,tile);let third=key(prefix.clone(),3,0,tile);let raw=block();let ms=parent_vector_disk::source_timestamp(&raw).unwrap();
         assert!(disk.store(a.prefix.clone(),a.revision,a.name.clone(),raw.clone()).await);assert!(c.insert_ram(&a,raw.clone()).is_some());
         *c.coverage.lock().unwrap()=Some(Coverage{tile,at:Instant::now(),rows:vec![CoverageRow{id:"a".into(),key:Some(a.clone()),status:"ready",source_ms:Some(ms),reason:None}]});
         assert_eq!(c.stats()["coverage"]["complete"],true);assert!(c.ram(&a).is_some());

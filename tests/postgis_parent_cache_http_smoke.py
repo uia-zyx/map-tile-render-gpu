@@ -245,19 +245,49 @@ with tempfile.TemporaryDirectory() as work:
    proc.terminate();proc.wait(10)
    generation='12ab34cd56ef7890';schema='map_region_'+generation;pointer=root/'active-generation'
    pointer.write_text(generation+'\n')
-   sql(f'CREATE SCHEMA {schema}; CREATE TABLE {schema}.planet_osm_point AS SELECT id,name,tags,geom AS way FROM map_tile_test.parent_base; GRANT USAGE ON SCHEMA {schema} TO map_reader; GRANT SELECT ON {schema}.planet_osm_point TO map_reader')
+   sql(f"CREATE SCHEMA {schema}; CREATE TABLE {schema}.planet_osm_point AS SELECT id,name,tags,geom AS way,repeat('x',1200000) AS payload FROM map_tile_test.parent_base; GRANT USAGE ON SCHEMA {schema} TO map_reader; GRANT SELECT ON {schema}.planet_osm_point TO map_reader")
    try:
     config=json.loads((root/'config.json').read_text())
     config['catalog']['sources'].append({'id':'regional','title':'Static fixture','dsn_env':'MAP_REGION_DSN','tables':[{'id':'points','schema':schema,'table':'planet_osm_point','geometry_column':'way'}]})
     (root/'config.json').write_text(json.dumps(config))
-    env.update(MAP_REGION_DSN=env['MAP_TILE_TEST_POSTGIS_DSN'],MAP_POSTGIS_FINAL_STATIC_GENERATION=generation,MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_POSTGIS_PARENT_ZOOM='20',MAP_POSTGIS_QUERY_CACHE_TTL_SECS='2')
+    env.update(MAP_REGION_DSN=env['MAP_TILE_TEST_POSTGIS_DSN'],MAP_POSTGIS_FINAL_STATIC_GENERATION=generation,MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_POSTGIS_PARENT_ZOOM='20',MAP_POSTGIS_QUERY_CACHE_TTL_SECS='2',MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB='4',MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB='1',MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB='1',MAP_POSTGIS_SCENE_CACHE_MIB='0',MAP_POSTGIS_EXACT_DISK='1',MAP_POSTGIS_EXACT_DISK_DIR=str(root/'exact-cache'),MAP_POSTGIS_EXACT_DISK_MAX_MIB='unlimited',MAP_POSTGIS_EXACT_DISK_RESERVE_MIB='256',MAP_POSTGIS_EXACT_DISK_TTL_SECS='60',MAP_LOG_LEVEL='debug',MAP_LOG_FORMAT='json')
     proc=boot()
     imported='/api/projects/imported-final-png'
     obj(imported,{'title':'Generation cache','clone_configured':False},'POST')
     obj(imported,{'title':'Generation cache','sources':[{'kind':'catalog','id':'source','source_id':'regional','table_id':'points'}],'nodes':[node('a','b',[1,0,0,1])]},'PUT')
     ipath=imported+f'/composite/18/{xx}/{yy}.png';ibody={'layers':[{'id':'a'}],'renderer':'cpu','recover_sources':True}
     static,hit=final_tile(ibody,ipath);assert hit=='MISS' and alpha(static)
+    raw=json.loads(get(base,imported+'/healthz'))['postgis_query_cache']
+    assert raw['entries']==0 and raw['exact_disk']['writes']>=1,raw
+    draft={**ibody,'layers':[{'id':'a','style':{'point':[0,0,1,1],'radius':7,'generalize':False}}]}
+    before=stats();blue,hit=final_tile(draft,ipath);assert hit=='MISS' and blue!=static and stats()==before
+    assert json.loads(get(base,imported+'/healthz'))['postgis_query_cache']['exact_disk']['hits']>=1
+    # Correlate a cold miss, actual admission and warm hit WITHIN one process;
+    # diagnostic keys are intentionally process salted, never persistent file names.
+    before=stats();assert final_tile(ibody,ipath)==(static,'HIT') and stats()==before
+    def read_events():
+     log.seek(0)
+     return [json.loads(line)['fields'] for line in log if line.startswith('{') and 'map_observability' in line]
+    proc.terminate();proc.wait(10);first_events=read_events()
+    proc=boot();before=stats()
+    assert final_tile(draft,ipath)==(blue,'MISS') and stats()==before
     time.sleep(2.5);before=stats();assert final_tile(ibody,ipath)==(static,'HIT') and stats()==before
+    second_events=read_events()[len(first_events):]
+    def viewport(e):
+     return (e.get('tile_z'),e.get('tile_x'),e.get('tile_y'),e.get('tile_span'))==(18,xx,yy,1)
+    first_lookup=[e for e in first_events if e.get('message')=='composite_cache_lookup' and viewport(e)]
+    second_lookup=[e for e in second_events if e.get('message')=='composite_cache_lookup' and viewport(e)]
+    for lookups in (first_lookup,second_lookup):
+     assert any(e.get('reason')=='draft_override' and e.get('outcome')=='bypass' and e.get('key_id')==0 for e in lookups),lookups[-5:]
+    missed=next(e for e in first_lookup if e.get('outcome')=='miss' and e.get('key_id'))
+    key_id=missed['key_id']
+    assert any(e.get('key_id')==key_id and e.get('outcome')=='hit' and e.get('lineage')=='parent' and e.get('cache_level')=='disk' for e in first_lookup),first_lookup[-5:]
+    assert any(e.get('message')=='composite_cache_admission' and e.get('key_id')==key_id and e.get('reason')=='stored' and viewport(e) for e in first_events)
+    assert any(e.get('key_id') not in (0,key_id) and e.get('outcome')=='hit' and e.get('lineage')=='parent' and e.get('cache_level')=='disk' for e in second_lookup),second_lookup[-5:]
+    assert any(e.get('message')=='postgis_raw_cache_admission' and e.get('reason')=='source_quota' and e.get('payload_bytes',0)>e.get('source_limit',0) for e in first_events)
+    for events in (first_events,second_events):
+     assert any(e.get('message')=='layer_stage' and e.get('stage')=='postgis_source' and e.get('outcome')=='exact_disk_hit' for e in events)
+    print('EXACT MANAGED DISK PASS: raw over RAM quota, draft recolor and cold restart zero SQL, unlimited reserve enabled; cache diagnostics confirmed')
     # Another generation is already active. Old process must not serve its
     # formerly cached completed image even though the old schema still exists.
     pointer.write_text('fedcba9876543210\n')

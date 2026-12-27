@@ -101,13 +101,14 @@ impl<K: Eq + Hash> ByteCache<K> {
         self.get_fresh_timed(key).map(|(data,_)|data)
     }
     pub(super) fn get_fresh_timed(&mut self,key:&K)->Option<(Arc<Vec<u8>>,Instant)> {
-        let (at, data) = self.entries.get(key)?;
-        if at.elapsed() < self.ttl {
-            return Some((data.clone(),*at));
-        }
+        self.get_fresh_diagnostic(key).0
+    }
+    pub(super) fn get_fresh_diagnostic(&mut self,key:&K)->(Option<(Arc<Vec<u8>>,Instant)>,&'static str) {
+        let Some((at,data))=self.entries.get(key) else{return (None,"missing")};
+        if at.elapsed() < self.ttl {return (Some((data.clone(),*at)),"hit");}
         let (_, expired) = self.entries.pop(key).expect("entry exists");
         self.remove_bytes(expired.capacity());
-        None
+        (None,"expired")
     }
     pub(super) fn remove(&mut self,key:&K){if let Some((_,data))=self.entries.pop(key){self.remove_bytes(data.capacity());}}
     pub(super) fn ttl(&self)->Duration{self.ttl}
@@ -125,47 +126,46 @@ impl<K: Eq + Hash> ByteCache<K> {
         self.put_scoped_at(key,data,limit,predicate,Instant::now())
     }
     pub(super) fn put_scoped_at(&mut self,key:K,data:Arc<Vec<u8>>,limit:usize,predicate:impl Fn(&K)->bool,at:Instant) where K:Clone {
-        if at.elapsed()>=self.ttl{return;}
+        let _=self.put_scoped_diagnostic(key,data,limit,predicate,at);
+    }
+    pub(super) fn put_scoped_diagnostic(&mut self,key:K,data:Arc<Vec<u8>>,limit:usize,predicate:impl Fn(&K)->bool,at:Instant)->&'static str where K:Clone {
+        if at.elapsed()>=self.ttl{return "expired";}
         self.remove(&key);
         let n=data.capacity();
-        if self.ttl.is_zero()||n>limit{return;}
+        if self.ttl.is_zero()||n>limit{return "source_quota";}
         let mut group_bytes=self.entries.iter().filter(|(k,_)|predicate(k)).map(|(_,(_,v))|v.capacity()).sum::<usize>();
         while group_bytes>limit-n {
             let oldest=self.entries.iter().filter(|(k,_)|predicate(k)).last().map(|(k,(_,v))|(k.clone(),v.capacity()));
-            let Some((old,size))=oldest else{return};
+            let Some((old,size))=oldest else{return "source_quota"};
             self.remove(&old);group_bytes-=size;
         }
-        self.put_at(key,data,at);
+        self.put_at_diagnostic(key,data,at)
     }
     pub(super) fn put(&mut self, key: K, data: Arc<Vec<u8>>) {
         self.put_at(key,data,Instant::now());
     }
     pub(super) fn put_at(&mut self, key:K,data:Arc<Vec<u8>>,at:Instant){
-        if at.elapsed()>=self.ttl {
-            return;
-        }
+        let _=self.put_at_diagnostic(key,data,at);
+    }
+    pub(super) fn put_at_diagnostic(&mut self,key:K,data:Arc<Vec<u8>>,at:Instant)->&'static str {
+        if at.elapsed()>=self.ttl {return "expired";}
         if let Some((_, old)) = self.entries.pop(&key) {
             self.remove_bytes(old.capacity());
         }
         let n = data.capacity();
-        if n > self.max_bytes || n > self.global.limit {
-            return;
-        }
+        if n > self.max_bytes || n > self.global.limit {return "entry_too_large";}
         while self.entries.len() >= self.entries.cap().get() || self.bytes > self.max_bytes - n {
-            if !self.evict_lru() {
-                return;
-            }
+            if !self.evict_lru() {return "scope_quota";}
         }
         // Never evict a different project's data to admit this entry. Under
         // global pressure, release only our oldest entries, or skip caching.
         while !self.global.reserve(n) {
-            if !self.evict_lru() {
-                return;
-            }
+            if !self.evict_lru() {return "global_quota";}
         }
         self.bytes += n;
         let evicted = self.entries.put(key, (at, data));
         debug_assert!(evicted.is_none());
+        "stored"
     }
 }
 impl<K: Eq + Hash> Drop for ByteCache<K> {

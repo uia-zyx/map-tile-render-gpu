@@ -3,6 +3,7 @@ No external data; adjacent CPU XYZ, aligned WMS, shared ZIP and project scope.
 """
 import contextlib, io, json, math, os, pathlib, socket, subprocess, sys, tempfile, time
 import urllib.error, urllib.request, urllib.parse, zipfile
+import xml.etree.ElementTree as ET
 from PIL import Image
 
 binary=pathlib.Path(sys.argv[1]).resolve()
@@ -176,10 +177,22 @@ with tempfile.TemporaryDirectory() as d:
         accepted=['high']+[f'extra-{i}' for i in range(15)]
         ok(b,'/composite/1/0/1.png?'+urllib.parse.urlencode(dict(layers=','.join(accepted),priorities=','.join(['0']*16))))
         over=accepted+['extra-15'];np=','.join(['0']*len(over));ns=','.join(over)
-        status,_,raw=call(b,'/composite/1/0/1.png?'+urllib.parse.urlencode(dict(layers=ns,priorities=np)))
-        assert status==400 and b'16 layers with symbol/label candidates' in raw,(status,raw[:200])
+        rejected_path='/composite/1/0/1.png?'+urllib.parse.urlencode(dict(layers=ns,priorities=np))
+        for _ in range(2):
+            status,h,raw=call(b,rejected_path)
+            assert status==422,(status,raw[:200])
+            problem=json.loads(raw)
+            assert problem['code']=='overlay_budget' and problem['stage']=='candidate_collect' and problem['layer_id']=='extra-15' and problem['retryable'] is False,problem
+            assert problem['error']=='shared tile exceeds 16 layers with symbol/label candidates' and problem['omitted_sources']==[],problem
+            assert problem['request_id']==int(h['X-Map-Request-Id'])>0 and h['Cache-Control']=='no-store'
+            assert not h.get('X-Map-Partial') and not h.get('X-Map-Cache')
         q=urllib.parse.urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX=f'{-O},{-O},{O},0',WIDTH=512,HEIGHT=256,LAYERS=ns,STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',DECLUTTER='shared',PRIORITIES=np,renderer='cpu'))
-        status,_,raw=call(b,'/wms?'+q);assert status==400 and b'16 layers with symbol/label candidates' in raw,(status,raw[:200])
+        status,h,raw=call(b,'/wms?'+q);assert status==422,(status,raw[:200])
+        report=ET.fromstring(raw);problem=report.find('ServiceException')
+        assert report.tag=='ServiceExceptionReport' and report.attrib['version']=='1.1.1'
+        assert problem is not None and problem.attrib['code']=='NoApplicableCode' and problem.text=='shared tile exceeds 16 layers with symbol/label candidates'
+        assert int(h['X-Map-Request-Id'])>0 and h['Cache-Control']=='no-store' and h['Content-Type'].startswith('text/xml')
+        assert not h.get('X-Map-Partial') and not h.get('X-Map-Cache')
         rejected_zip={**req,'layers':[{'id':k} for k in over],'shared_declutter':{'buffer':4,'priorities':[0]*17}}
         _,raw=ok(b,'/exports/xyz','POST',rejected_zip)
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
