@@ -1,5 +1,7 @@
 # Запуск Docker, образы и хранение / Docker startup, images and storage
 
+Готовый GitHub Release (пример версии): `python tools/start_renderer.py --release v1.2.3 --mode cpu`. Для готового региона добавьте `--example`. Команда загружает версионный образ без сборки. [Подробнее / release images](releases.md).
+
 **Windows:** `start.cmd` (двойной щелчок). **Linux/WSL:** `./start.sh`.
 В меню выберите основную карту или готовый регион, затем Auto/CPU/WGPU/CUDA.
 Docker и Python 3.10+ должны быть установлены. Сервер открывается в браузере

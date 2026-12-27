@@ -1,14 +1,15 @@
 name: Rust and render smoke
 on:
+  workflow_call:
   push:
   pull_request:
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
       - run: npm ci --prefix web && npm test --prefix web && npm run build --prefix web
@@ -60,6 +61,19 @@ jobs:
             ('S', ST_Transform(ST_MakeEnvelope(37.62,55.70,37.6201,55.7001,4326),3857));
           ALTER TABLE map_tile_test.overview_polygons ADD COLUMN props text DEFAULT 'attribute';
           CREATE INDEX overview_polygons_geom_idx ON map_tile_test.overview_polygons USING gist (geom);
+          -- Disposable native benchmark: many off-screen features in the
+          -- legacy 1200px halo and small geometry inside the visible tile.
+          CREATE TABLE map_tile_test.overview_perf_polygon (id bigint PRIMARY KEY,geom geometry(Polygon,3857) NOT NULL);
+          INSERT INTO map_tile_test.overview_perf_polygon SELECT i,ST_MakeEnvelope(400000+(i%200)*100,-100000-(i%100)*100,402000+(i%200)*100,-98000-(i%100)*100,3857) FROM generate_series(1,100001)i;
+          INSERT INTO map_tile_test.overview_perf_polygon SELECT -i,ST_MakeEnvelope(40000+i,-42000,40010+i,-41990,3857) FROM generate_series(1,3000)i;
+          INSERT INTO map_tile_test.overview_perf_polygon VALUES (0,ST_MakeEnvelope(35000,-55000,45000,-45000,3857));
+          CREATE INDEX overview_perf_polygon_geom_idx ON map_tile_test.overview_perf_polygon USING gist (geom);
+          CREATE TABLE map_tile_test.overview_perf_line (id bigint PRIMARY KEY,geom geometry(LineString,3857) NOT NULL);
+          INSERT INTO map_tile_test.overview_perf_line SELECT i,ST_SetSRID(ST_MakeLine(ST_MakePoint(400000+(i%200)*100,-100000-(i%100)*100),ST_MakePoint(402000+(i%200)*100,-98000-(i%100)*100)),3857) FROM generate_series(1,100001)i;
+          INSERT INTO map_tile_test.overview_perf_line SELECT -i,ST_SetSRID(ST_MakeLine(ST_MakePoint(40000+i,-42000),ST_MakePoint(40010+i,-41990)),3857) FROM generate_series(1,3000)i;
+          INSERT INTO map_tile_test.overview_perf_line VALUES (0,ST_GeomFromText('LINESTRING(-10000 -60000,50000 -60000,150000 -50000,180000 -50000)',3857));
+          CREATE INDEX overview_perf_line_geom_idx ON map_tile_test.overview_perf_line USING gist (geom);
+          ANALYZE map_tile_test.overview_perf_polygon; ANALYZE map_tile_test.overview_perf_line;
           CREATE TABLE map_tile_test.overview_wgs84 AS SELECT id,ST_Transform(geom,4326)::geometry(Polygon,4326) AS geom FROM map_tile_test.overview_polygons;
           CREATE TABLE map_tile_test.wkb_mixed (id text PRIMARY KEY, props jsonb, geom geometry(Geometry,4326) NOT NULL);
           INSERT INTO map_tile_test.wkb_mixed VALUES
@@ -167,6 +181,7 @@ jobs:
           CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
           GRANT SELECT ON map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.zoom_features,map_tile_test.zoom_literal,map_tile_test.inspect_places,map_tile_test.parsed_features,map_tile_test.wkb_mixed,map_tile_test.wkb_z,map_tile_test.wkb_dense,map_tile_test.wkb_dense_lines,map_tile_test.wkb_large_polygon TO map_reader;
+          GRANT SELECT ON map_tile_test.overview_perf_polygon,map_tile_test.overview_perf_line TO map_reader;
           GRANT SELECT ON public.pg_stat_statements,map_tile_test.query_group TO map_reader;
           GRANT SELECT ON map_tile_test.halo_dense_poly,map_tile_test.byte_dense_lines,map_tile_test.parent_base,map_tile_test.parent_detail,map_tile_test.parent_wgs84,map_tile_test.parent_cross,map_tile_test.parent_dense,map_tile_test.parent_geom,map_tile_test.parent_geom4326,map_tile_test.parent_near,map_tile_test.parent_invalid TO map_reader;
           SQL
@@ -177,16 +192,19 @@ jobs:
           cargo test --locked sources::tests::postgis_wkb_transport_real_fixture_if_configured -- --nocapture
           cargo test --locked sources::tests::postgis_large_ordinary_real_fixture_if_configured -- --nocapture
           cargo test --locked sources::tests::postgis_bbox_plan_real_fixture_if_configured -- --nocapture
+          cargo test --locked sources::tests::postgis_coarse_extent_real_fixture_if_configured -- --nocapture
           cargo test --locked parent_vector_cache::coverage_tests::native_geometry_predicate_real_if_configured -- --nocapture
           cargo test --locked catalog::tests::metadata_and_preview_real_readonly_fixture_if_configured -- --nocapture
           cargo test --locked live_projects::tests::project_catalog_real_readonly_fixture_if_configured -- --nocapture
           MAP_TILE_TEST_PG_STAT_STATEMENTS=1 MAP_POSTGIS_QUERY_CACHE_TTL_SECS=30 cargo test --locked live_projects::tests::postgis_query_cache_real_readonly_fixture_if_configured -- --nocapture
           cargo build --locked --features ai-provider
           /usr/bin/python3 tests/query_group_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser" "$container"
+          /usr/bin/python3 tests/overview_extent_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_zoom_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_parent_cache_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/postgis_scene_cache_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/postgis_parent_multiband_http_smoke.py target/debug/map-tile-render-gpu "$container"
+          /usr/bin/python3 tests/postgis_region_reuse_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/postgis_interactive_hotfix_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/observability_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/wmts_http_smoke.py target/debug/map-tile-render-gpu --postgis
@@ -199,6 +217,7 @@ jobs:
           /usr/bin/python3 tests/point_line_components_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/polygon_fills_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/place_search_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
+          /usr/bin/python3 tests/source_layout_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/linked_styles_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/workspace_browser_fixture.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/feature_info_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
@@ -238,6 +257,7 @@ jobs:
       - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test civil_symbols -- --nocapture
       - run: EGL_PLATFORM=surfaceless MAP_TEST_GPU=1 MAP_GPU_BACKEND=gl cargo test --locked --test render -- --nocapture
       - run: cargo build --locked
+      - run: /usr/bin/python3 tests/directional_prefetch_http_smoke.py target/debug/map-tile-render-gpu --browser
       - run: |
           /usr/bin/python3 tests/terrain_smoke.py --make-fixtures "$RUNNER_TEMP/map-dem"
           mkdir -p "$RUNNER_TEMP/map-guide-patterns"
@@ -277,34 +297,34 @@ jobs:
           node tests/studio_metatile_browser_smoke.mjs http://localhost:8080 "$RUNNER_TEMP/studio-metatile-shots"
       - name: Save actual project workspace browser screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: project-workspace-browser
           path: ${{ runner.temp }}/workspace-browser/*.png
           if-no-files-found: warn
       - name: Save actual project history browser screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: project-history-browser
           path: ${{ runner.temp }}/project-history-shots/*.png
           if-no-files-found: warn
       - name: Save actual studio guide browser screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: studio-guide-browser
           path: ${{ runner.temp }}/studio-guide-shots/*.png
           if-no-files-found: warn
       - name: Save actual Studio metatile screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: studio-metatile-browser
           path: ${{ runner.temp }}/studio-metatile-shots/*.png
           if-no-files-found: warn
       - name: Save actual native synthetic quarter-class PNGs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: quarter-classes-synthetic-native
           path: ${{ runner.temp }}/quarter-synthetic/*.png
@@ -312,10 +332,12 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Validate single-file launcher profiles and selection logic
         run: |
           /usr/bin/python3 -m unittest discover -s tests -p test_start_renderer.py -q
+          /usr/bin/python3 -m unittest discover -s tests -p test_release_docker.py -q
+          /usr/bin/python3 tools/release_docker.py context-check
           /usr/bin/python3 tests/compose_profiles_smoke.py docker compose
       - name: Validate the single root Compose for all profiles
         run: docker compose --profile '*' config --quiet

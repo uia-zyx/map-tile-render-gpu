@@ -7,7 +7,7 @@ from pathlib import Path
 from PIL import Image,ImageChops,ImageDraw
 from osgeo import gdal
 ROOT=Path(__file__).resolve().parents[1]
-spec=importlib.util.spec_from_file_location("sheet_layout",ROOT/"src/sheet_layout.py")
+spec=importlib.util.spec_from_file_location("sheet_layout",ROOT/"src/server/api/sheet_layout.py")
 s=importlib.util.module_from_spec(spec);spec.loader.exec_module(s)
 def command(*args):return subprocess.check_output(args,text=True)
 def verify(n):

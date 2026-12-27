@@ -1,22 +1,25 @@
 name: Data catalog and selected GeoPackage import
 on:
+  workflow_call:
   push:
     paths:
       - 'compose.yml'
       - 'examples/compose.yml'
-      - 'src/catalog.rs'
-      - 'src/live_projects.rs'
-      - 'src/source_cache.rs'
-      - 'src/parent_vector_cache.rs'
-      - 'src/parent_vector_disk.rs'
-      - 'src/project.rs'
-      - 'src/project_upload.rs'
-      - 'src/gpkg_inspect.py'
-      - 'src/gpkg_convert.py'
-      - 'src/mbtiles_normalize.py'
+      - 'src/data/catalog.rs'
+      - 'src/data/mod.rs'
+      - 'src/server/project_services/live_projects.rs'
+      - 'src/server/cache/source_cache.rs'
+      - 'src/server/cache/parent_vector_cache.rs'
+      - 'src/server/cache/parent_vector_disk.rs'
+      - 'src/project/mod.rs'
+      - 'src/server/mod.rs'
+      - 'src/project/project_upload.rs'
+      - 'src/project/gpkg_inspect.py'
+      - 'src/project/gpkg_convert.py'
+      - 'src/project/mbtiles_normalize.py'
       - 'tests/project_mbtiles_upload_smoke.py'
-      - 'web/src/components/ConnectionsPanel.tsx'
-      - 'web/src/components/ProjectStructureEditor.tsx'
+      - 'web/src/components/data/ConnectionsPanel.tsx'
+      - 'web/src/components/data/ProjectStructureEditor.tsx'
       - 'tests/project_gpkg_upload_smoke.py'
       - 'tests/multi_db_gpkg_smoke.py'
       - 'tests/data_connections_browser_smoke.mjs'
@@ -25,19 +28,21 @@ on:
     paths:
       - 'compose.yml'
       - 'examples/compose.yml'
-      - 'src/catalog.rs'
-      - 'src/live_projects.rs'
-      - 'src/source_cache.rs'
-      - 'src/parent_vector_cache.rs'
-      - 'src/parent_vector_disk.rs'
-      - 'src/project.rs'
-      - 'src/project_upload.rs'
-      - 'src/gpkg_inspect.py'
-      - 'src/gpkg_convert.py'
-      - 'src/mbtiles_normalize.py'
+      - 'src/data/catalog.rs'
+      - 'src/data/mod.rs'
+      - 'src/server/project_services/live_projects.rs'
+      - 'src/server/cache/source_cache.rs'
+      - 'src/server/cache/parent_vector_cache.rs'
+      - 'src/server/cache/parent_vector_disk.rs'
+      - 'src/project/mod.rs'
+      - 'src/server/mod.rs'
+      - 'src/project/project_upload.rs'
+      - 'src/project/gpkg_inspect.py'
+      - 'src/project/gpkg_convert.py'
+      - 'src/project/mbtiles_normalize.py'
       - 'tests/project_mbtiles_upload_smoke.py'
-      - 'web/src/components/ConnectionsPanel.tsx'
-      - 'web/src/components/ProjectStructureEditor.tsx'
+      - 'web/src/components/data/ConnectionsPanel.tsx'
+      - 'web/src/components/data/ProjectStructureEditor.tsx'
       - 'tests/project_gpkg_upload_smoke.py'
       - 'tests/multi_db_gpkg_smoke.py'
       - 'tests/data_connections_browser_smoke.mjs'
@@ -47,8 +52,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
       - name: Build actual default CPU image with Debian GDAL
@@ -137,7 +142,7 @@ jobs:
           echo "Actual beta database stop/restart: fresh health unavailable -> ready; alpha unaffected"
           docker run --rm --network none --user "$(id -u):$(id -g)" -v "$root:/fixture" -v "$PWD/tests/project_mbtiles_upload_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py --fixture /fixture/raster.mbtiles
           node tests/data_connections_browser_smoke.mjs http://127.0.0.1:18085 "$root/browser" "$root/multi.gpkg" "$root/raster.mbtiles"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: data-catalog-import-evidence

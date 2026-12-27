@@ -68,6 +68,12 @@ try{
   const url=base.replace(/\/$/,'')+path;await send('Page.navigate',{url});
   await until('location.href==='+JSON.stringify(url)+' && document.readyState==="complete"','navigation '+path);
  }
+ async function retireScenario(){
+  // Unload the previous page before changing the mock's global response
+  // mode. Otherwise late requests can be counted against the next case.
+  await send('Page.navigate',{url:'about:blank'});
+  await until("location.href==='about:blank'&&document.readyState==='complete'",'retire previous fixture page');
+ }
  async function screenshot(name){
   if(!output)return;
   await mkdir(output,{recursive:true});await delay(200);
@@ -79,7 +85,7 @@ try{
  await send('Page.enable');await send('Runtime.enable');await viewport(1440,900);
  const scenarios=[['filter',422,'invalid_filter','validate_style','en','The filter no longer matches'],['timeout',504,'query_timeout','vector_source','ru','Источник не ответил'],['connection',503,'connection_unavailable','source','en','Data source unavailable'],['fatal',500,'internal_error','geometry','ru','Внутренняя ошибка рендера'],['unknown',500,null,null,'en','Tile rendering failed']];
  for(const [mode,status,code,stage,lang,message] of scenarios){
-  await fetch(base+'/test-mode/'+mode);await viewport(mode==='timeout'?390:1440,900);
+  await retireScenario();await fetch(base+'/test-mode/'+mode);await viewport(mode==='timeout'?390:1440,900);
   await navigate('/studio?project=react-fixture&lang='+lang+'&fixture='+mode);
   await until(`document.querySelector('.render-http-notice')?.textContent.includes('HTTP ${status}')`,'HTTP '+status+' '+mode);
   await until('document.querySelector("#tileStatus")?.textContent.includes("ошибок")||document.querySelector("#tileStatus")?.textContent.includes("errors")','tile error counter');
@@ -100,7 +106,7 @@ try{
    await until("!document.querySelector('.render-http-notice')&&document.querySelector('#tileStatus')?.textContent.includes('получено')",'manual typed retry recovery');
   }
  }
- await fetch(base+'/test-mode/partial');await viewport(1440,900);await navigate('/studio?project=react-fixture&lang=en&fixture=partial');
+ await retireScenario();await fetch(base+'/test-mode/partial');await viewport(1440,900);await navigate('/studio?project=react-fixture&lang=en&fixture=partial');
  await until("document.querySelector('.render-diagnostics')?.textContent.includes('Map partially rendered')",'true partial PNG receipt');
  await click('.render-diagnostics button');await until("!document.querySelector('.render-diagnostics')&&!document.querySelector('.render-http-notice')",'manual fresh recovery');
  assert.equal(exceptions.length,0,exceptions.join('\n'));console.log('TYPED HTTP UI PASS: 422,504,503,500, unknown fallback, no private text, mobile, true partial and manual fresh recovery');

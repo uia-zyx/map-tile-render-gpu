@@ -1,25 +1,30 @@
 name: Direct planet_osm tables
 on:
+  workflow_call:
   push:
     paths:
       - "examples/**"
       - "tools/classic_osm_style.py"
       - ".github/workflows/regional-direct.yml"
-      - "src/catalog.rs"
-      - "src/sources.rs"
-      - "src/builtin.rs"
-      - "src/builtin_heritage_style.rs"
-      - "src/builtin_historical_catalog.rs"
+      - "src/data/catalog.rs"
+      - "src/data/mod.rs"
+      - "src/server/mod.rs"
+      - "src/data/sources.rs"
+      - "src/server/project_services/builtin.rs"
+      - "src/server/project_services/builtin_heritage_style.rs"
+      - "src/server/project_services/builtin_historical_catalog.rs"
   pull_request:
     paths:
       - "examples/**"
       - "tools/classic_osm_style.py"
       - ".github/workflows/regional-direct.yml"
-      - "src/catalog.rs"
-      - "src/sources.rs"
-      - "src/builtin.rs"
-      - "src/builtin_heritage_style.rs"
-      - "src/builtin_historical_catalog.rs"
+      - "src/data/catalog.rs"
+      - "src/data/mod.rs"
+      - "src/server/mod.rs"
+      - "src/data/sources.rs"
+      - "src/server/project_services/builtin.rs"
+      - "src/server/project_services/builtin_heritage_style.rs"
+      - "src/server/project_services/builtin_historical_catalog.rs"
 permissions:
   contents: read
 jobs:
@@ -27,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
       - name: Real OSM direct and legacy database tests
         shell: bash
@@ -245,7 +250,7 @@ jobs:
           /usr/bin/python3 direct_render_smoke.py http://localhost:18085 classic "$RUNNER_TEMP/direct-result"
           docker compose exec -T db psql -XAt -U postgres -d regional -v ON_ERROR_STOP=1 < historical_symbol_classic_evidence.sql > "$RUNNER_TEMP/direct-result/historical-classic-actual.json"
           /usr/bin/python3 soviet_point_symbols_smoke.py http://localhost:18085 "$RUNNER_TEMP/direct-result/historical-classic-symbols" "$RUNNER_TEMP/direct-result/historical-classic-actual.json" osm_id
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: direct-planet-actual-renders

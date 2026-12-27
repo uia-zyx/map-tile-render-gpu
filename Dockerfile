@@ -7,7 +7,9 @@ RUN npm run build
 
 FROM rust:1.89-bookworm AS build
 WORKDIR /app
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock LICENSE ./
+COPY sdk/README.md sdk/README.md
+COPY sdk/examples/render_vector.rs sdk/examples/render_vector.rs
 COPY src src
 COPY examples/presets examples/presets
 COPY web web
@@ -35,7 +37,7 @@ ENTRYPOINT ["/usr/local/bin/map-entrypoint"]
 # Opt-in CUDA image. The default stage below does not depend on NVCC.
 FROM nvidia/cuda:12.5.1-devel-ubuntu22.04 AS cuda-kernel
 WORKDIR /build
-COPY src/cuda_kernel.cu ./cuda_kernel.cu
+COPY src/engine/cuda_kernel.cu ./cuda_kernel.cu
 RUN nvcc --version && nvcc --ptx --gpu-architecture=compute_75 --fmad=false --prec-div=true --prec-sqrt=true -O3 cuda_kernel.cu -o map-raster.ptx && nvcc --cubin --gpu-architecture=sm_89 --fmad=false --prec-div=true --prec-sqrt=true -O3 cuda_kernel.cu -o map-raster-sm89.cubin && test -s map-raster.ptx && test -s map-raster-sm89.cubin
 
 FROM runtime AS cuda

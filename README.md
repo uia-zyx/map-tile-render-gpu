@@ -8,7 +8,9 @@
   <a href="#студия">Интерфейс</a> ·
   <a href="#запуск">Быстрый старт</a> ·
   <a href="#api">API</a> ·
-  <a href="#документация">Документация</a>
+  <a href="#документация">Документация</a> ·
+  <a href="docs/CODE_LAYOUT.md">Структура кода</a> ·
+  <a href="sdk/README.md">SDK</a>
 </p>
 
 <p align="center"><img src="docs/showcase/topographic/sheets/tula-scale-sequence.gif" width="640" alt="Четыре реальные советские карты Тулы, от 1:25 000 до 1:200 000"></p>
@@ -164,6 +166,8 @@ python3 tools/start_renderer.py --probe-only
 ```
 
 У CPU, WGPU и CUDA отдельные локальные теги: `map-tile-render-gpu:cpu-local`, `map-tile-render-gpu:wgpu-local`, `map-tile-render-gpu:cuda-local`. Авто и строгие WGPU-профили используют WGPU-тег. `--no-build` (старый `--skip-build`) запрещает сборку; отсутствующий стандартный тег можно создать из уже готового совместимого образа. Для обновления одного семейства: `python tools/start_renderer.py --mode cpu --build` (или `--mode wgpu`, `--mode cuda`). Параметры `MAP_CPU_IMAGE`, `MAP_WGPU_IMAGE`, `MAP_CUDA_IMAGE` можно переопределить отдельно; старый `MAP_RENDER_IMAGE` действует как резерв для WGPU/авто. Подробнее о папках и запуске — [здесь](docs/docker-start.md).
+
+**Готовый образ из GitHub Release:** `python tools/start_renderer.py --release v1.2.3 --mode cpu` (пример версии). Для региона добавьте `--example`, для NVIDIA выберите `--mode cuda`. Локальная сборка не нужна; приватный GHCR требует входа. [Правила релизов и образы](docs/releases.md).
 
 Launcher выбирает подходящий профиль одного Compose проекта после реальной проверки адаптера. Автоматический режим допускает CPU при отсутствии аппаратного адаптера; строгий GPU-режим сообщает об ошибке. Проекты и PostGIS volumes не удаляются при переключении. Обычный `docker compose up --build` запускает базовый серверный профиль без импорта; не запускайте все GPU-профили одновременно.
 
@@ -336,4 +340,4 @@ remain separate work; this cache does not invent elevation from RGB imagery.
 
 ### Поиск адресов на карте
 
-Опциональный поиск по адресу или названию через собственный либо авторизованный Nominatim-совместимый сервис. [Настройка и ограничения](docs/place-search.md).
+Опциональный ручной поиск по месту через собственный либо авторизованный Nominatim-совместимый сервис; открытый OSMF Nominatim выключен по умолчанию и допускается только после явного локального решения оператора и чтения [правил](https://operations.osmfoundation.org/policies/nominatim/). [Настройка и ограничения](docs/place-search.md).

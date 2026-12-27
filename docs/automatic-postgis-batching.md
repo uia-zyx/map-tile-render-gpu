@@ -28,7 +28,7 @@ per composition limits SQL response payload to 3 × 6 MiB (8000 features per
 union); prioritize explicit groups then larger savings. Unsupported
 projections or excessive union size, metadata failure, different authorized
 sources, distinct windows/selection/tolerance, drawing overlays, mask
-styles and fresh retries and an active coarse polygon-area SQL threshold stay on independent exact paths. Public viewer
+styles and fresh retries and an active coarse polygon-area or line-extent SQL threshold stay on independent exact paths. Public viewer
 does not auto-batch.
 
 Both batched and independent catalog-bound render reads now use the same

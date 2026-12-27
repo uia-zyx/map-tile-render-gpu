@@ -1,6 +1,6 @@
-import {getJson,postJson} from '../api';
+import {getJson,postJson} from '../api/client';
 import {normalizeStyle} from '../domain';
-import type {Style} from '../types';
+import type {Style} from '../domain/types';
 export type AgentModel={id:string;declared_context_tokens:number;input_byte_budget:number;bytes_per_token:number};
 export type AgentStatus={enabled:boolean;router:string|null;models:AgentModel[];max_steps:number;max_layers:number;total_timeout_seconds:number;max_reference_bytes:number;max_tool_bytes:number;max_reply_bytes:number;read_only:true;raw_sql:false;sample_columns:string[];sample_consent_required:true;tools:string[];draft_proposals?:boolean};
 export type AgentRequest={model:string;expected_router?:string;message:string;context?:string;layers?:string[];consent?:boolean;sample_consent?:boolean;sample_columns?:string[];reference?:{text:string;consent:true}};

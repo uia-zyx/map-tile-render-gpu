@@ -1,8 +1,24 @@
 [package]
-name = "map-tile-render-gpu"
+name = "rustmap-studio"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
+description = "Native RustMap Studio GIS rendering engine and in-process vector SDK"
+repository = "https://github.com/uia-zyx/rust-map-studio"
+readme = "sdk/README.md"
+license = "MIT"
+# Public registry publication remains gated on ownership and third-party audit.
+publish = false
+exclude = ["docs/showcase/**", "**/.env*", "examples/store/**", "projects/**", "store/**", "sdk/python/dist/**", "sdk/python/build/**", "sdk/python/**/*.egg-info/**"]
+
+# Keep all existing Rust imports and Docker/CLI binary names stable.
+[lib]
+name = "map_tile_render_gpu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "map-tile-render-gpu"
+path = "src/main.rs"
 
 [features]
 default = []
@@ -50,3 +66,7 @@ strip = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[[example]]
+name = "sdk-render-vector"
+path = "sdk/examples/render_vector.rs"

@@ -15,5 +15,5 @@ mod spatial_mask {
 mod tile {
     pub const SIZE: u32 = 256;
 }
-#[path = "../src/cpu_raster.rs"]
+#[path = "../src/engine/cpu_raster.rs"]
 mod cpu_raster;

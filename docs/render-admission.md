@@ -53,3 +53,37 @@ waiting work; active native work is not falsely claimed to be cancelled.
 Global admission counters are shown in `/healthz` for operations and
 diagnostics. Existing rendering/time/budget guards and complete/partial
 export semantics remain unchanged.
+
+## Directional viewport prefetch
+
+The Studio saved-composite map may request a single leading strip just outside
+the viewport after a same-zoom pan. At most four tiles are attempted, serially,
+after a 500 ms idle delay and successful visible rendering. Initial cold views,
+zoom transitions, draft/fresh previews, partial/failed visible renders,
+metatiles, hidden tabs and data-saving connections do not trigger this work.
+Ordinary visible requests continue to use their existing lanes.
+
+Only the composite GET/POST route recognizes `X-Map-Prefetch: 1`. Its
+process-wide admission class never enters either queue: it is skipped with
+HTTP 429 (`prefetch_busy`) when any work or queue exists, PostGIS is under
+pressure, or capacity would leave no foreground slot. At most one speculative
+render can be active. A pan, zoom, source/style revision, visible load or
+hidden tab aborts the browser lane. An already admitted native render may
+finish under its existing lease; cancellation never falsely releases a
+still-running native GPU/CPU job.
+
+Speculation reuses the ordinary saved PNG cache key and its source deadlines;
+it does not store a separate browser image or bypass revision/TTL checking.
+The next actual visible request independently validates the normal cache entry.
+Low zooms (<8), drafts, fresh/write-only, raster or unprovable PostGIS lineage
+are not synthesized. Speculative rendering may reuse existing parent blocks
+but does not launch additional parent probes, latent coverage fill or recursive
+background prefetch. Failures are not retried. Health adds
+`active_prefetch`, `prefetch_admitted`, and `prefetch_skipped`; logs classify
+admission as `prefetch`.
+
+Плитки упреждающе прогреваются только перед направлением движения на
+стабильном масштабе. Обычная карта всегда имеет приоритет; отдельной копии
+изображения в браузере нет. При изменении проекта действуют обычные правила
+ревизий и срока жизни кеша. Это оптимизация ожидания, а не гарантия ускорения
+каждой области: плотные или неполные данные могут быть пропущены.

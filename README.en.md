@@ -1,7 +1,7 @@
 <h1 align="center">RustMap Studio</h1>
 <p align="center"><strong>Independent Rust cartographic renderer and browser Studio</strong></p>
 <p align="center">Rust · wgpu · CUDA · PostGIS · GDAL · OpenLayers · React</p>
-<p align="center"><a href="README.md">Русский README</a> · <a href="#quick-start">Quick start</a> · <a href="#regional-example">Regional example</a> · <a href="#workspace-guide">Workspace guide</a> · <a href="#api">API</a></p>
+<p align="center"><a href="README.md">Русский README</a> · <a href="#quick-start">Quick start</a> · <a href="#regional-example">Regional example</a> · <a href="#workspace-guide">Workspace guide</a> · <a href="#api">API</a> · <a href="docs/CODE_LAYOUT.md">Code layout</a> · <a href="sdk/README.md">SDK</a></p>
 
 <p align="center"><img src="docs/showcase/topographic/sheets/tula-scale-sequence.gif" width="640" alt="Four real server-rendered Soviet-inspired sheets at 1:25,000 to 1:200,000"></p>
 
@@ -52,6 +52,8 @@ python3 tools/start_renderer.py --probe-only
 # Stop the current profile
 python3 tools/start_renderer.py --stop
 ```
+
+**Prebuilt GitHub Release images:** `python tools/start_renderer.py --release v1.2.3 --mode cpu` (example version). Add `--example` for a prepared region or select `--mode cuda` for NVIDIA. No local build; private GHCR packages require login. [Release policy and images](docs/releases.md).
 
 There is one root Compose. The regional example has two separate files: `examples/compose.import.yml` for importing, and `examples/compose.yml` for serving. Both share the same project, PostgreSQL service, named volume, network and host store. CPU, WGPU NVIDIA/DRM, WSLg and CUDA profiles are selected after hardware checks. Automatic mode can use CPU; strict GPU mode fails if a supported hardware adapter is unavailable. Do not start all GPU profiles simultaneously: renderer services share the configured port. Direct `docker compose up --build` starts the basic profile and does not perform the launcher's automatic hardware selection. Projects and PostgreSQL volumes are preserved while switching.
 
@@ -163,4 +165,4 @@ Partial PNGs carry `X-Map-Partial: true`, `X-Map-Diagnostic: <id>` and `Cache-Co
 
 ### Map address search
 
-Optional address/place lookup through a self-hosted or authorized Nominatim-compatible service. [Configuration and limits](docs/place-search.md).
+Optional manual place lookup through a self-hosted or authorized Nominatim-compatible service; public OSMF mode is off by default and requires an explicit local operator decision after reading the [usage policy](https://operations.osmfoundation.org/policies/nominatim/). [Configuration and limits](docs/place-search.md).

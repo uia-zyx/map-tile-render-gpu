@@ -189,13 +189,35 @@ not repeat on every preview. Logs distinguish `parent_probe`, `group_batch`,
 `direct_tile`; count-first speculative rejection does not serialize geometry,
 so `bytes_measured=false` on those logs.
 
-`MAP_POSTGIS_TIGHT_POLYGON_BOUNDS=1` (disable with 0 for comparison) avoids
-unused 1200px shared-symbol halos when labels are inactive and the source
-transaction verifies a declared EPSG:3857 polygon/multipolygon column.
-Conservative 256/512/1024 px paint footprint includes style aggregation and
-simplification margin; full qualifying geometries are returned unchanged.
-Point, mixed, unknown, label-active, masked or source-simplified cases retain
-the original bounds. No row truncation, no changes to source tables, no
-new indexes. Truly oversized **visible** ordinary reads still return a typed
-budget error under the ordinary 20,000/32 MiB cap; larger bounded geometry
-transport/processing is a separate stage.
+`MAP_POSTGIS_TIGHT_POLYGON_BOUNDS=1` keeps the existing conservative 256/512/1024 px geometry-only polygon path for detailed tiles.
+
+The shared overlay renderer needs a generous 1,200-pixel neighborhood for labels and point symbols. An explicitly simplified (`postgis_simplify_m`), generalized overview at z≤12 with no active label, spatial mask, symbol passes or aggregation may instead use a bounded geometry-only neighborhood (64/128/256/512/1024 px, according to paint footprint). The query still requires the previous exact broad native intersection: the tighter native BBOX is an additional indexed candidate condition, not geometry clipping, arbitrary row truncation, or a new spatial index. Verified EPSG:3857 polygon/multipolygon and line/multiline typmods qualify; unknown or mixed geometry and other projections keep the old bounds. World-edge features conservatively remain eligible. The existing `MAP_POSTGIS_TIGHT_POLYGON_BOUNDS=0` disables this narrowing for diagnosis (the historical option name is retained for compatibility).
+
+The existing opt-in screen-space minimum polygon bounding area and line bounding diagonal rules can be checked against the native source envelope before simplification/transfer (5% margin); the renderer still applies the full rule. Label-active layers keep their full collision halo, independent of eligible extent culling. Source cache identity includes the effective extent thresholds and query bounds. No new import, table, column or index is required, and exact detail/inspection queries and the ordinary count/byte ceilings are unchanged. Very dense actual visible geometry can still exceed explicit budgets and yields a typed layer error rather than a silently incomplete tile.
+
+### Ready-region reuse and negative disk lookups
+
+The background interactive policy first uses a matching exact RAM result or
+complete exact disk result. If no exact entry exists, normal parent/split keys
+are checked. A complete existing raw region around a nearby parent, a prior
+density subdivision, or an earlier configured zoom band can also serve the
+child when the exact query BBOX is wholly contained. This never initiates
+another parent SQL query. Speculative directional prefetch also uses the
+same ready-only path, without eager parent probes or nested fills. The same canonical source/filter/epoch/revision and
+native geometry membership checks apply; simplified overview data never
+crosses bands. Style-dependent overview area filters retain their exact SQL
+path. The historical eager policy retains its explicit band-fill behavior.
+
+At most 24 deterministic nearby/ancestor keys are considered, and at most
+two existing blocks read. A source with no indexed on-disk files skips this
+search entirely. Negative parent/exact disk lookups return from the in-memory
+index without acquiring a disk worker or opening a file. Positive results
+still undergo source timestamp, revision, checksum and file validations.
+No decoded scene or raw block quota is expanded, and mutable source TTL and
+fresh invalidation remain unchanged.
+
+Health adds `region_reuse_candidates`, `region_reuse_hits`,
+`ancestor_reuse_hits` and per-disk `index_misses`. A ready cache miss is not
+proof that the database or disk cache failed: the next exact native query
+remains authoritative. Large dense regions that cannot fit a complete bounded
+block still take the existing exact child path.

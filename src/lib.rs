@@ -1,40 +1,19 @@
-pub mod aggregation;
-pub mod blend;
-pub mod declutter;
-pub mod generalization;
-pub mod geometry;
-mod cpu_raster;
-pub mod gpu;
-pub mod hillshade;
-pub mod sources;
-mod postgis_wkb;
-pub mod source_failure;
-pub mod render_failure;
-mod pg_pool;
-pub use pg_pool::{configure as configure_postgis_pool,pressure as postgis_pool_pressure,snapshot as postgis_pool_snapshot,Pressure as PostgisPoolPressure};
-pub mod tile;
-
-pub mod catalog;
-pub mod labels;
-pub mod marker;
+//! RustMap Studio public engine library. The grouped modules are canonical;
+//! legacy root module paths remain supported for downstream Rust callers.
+pub mod engine;
+pub mod style;
+pub mod data;
 pub mod project;
-pub mod scale_visibility;
-pub mod shared_overlay;
+pub mod infra;
 
-pub mod pattern;
+pub use engine::{aggregation, blend, cuda, declutter, generalization, geometry, gpu, hillshade, render_failure, shared_overlay, spatial_mask, tile};
+pub(crate) use engine::cpu_raster;
+pub use style::{civil_symbols, labels, marker, pattern, raster_display, scale_visibility, style_expr};
+pub use data::{catalog, manual_query, raster_cache, source_failure, sources};
+pub(crate) use data::{pg_pool, postgis_wkb};
+pub(crate) use project::project_upload;
+pub use infra::observability;
+pub use pg_pool::{configure as configure_postgis_pool, pressure as postgis_pool_pressure, snapshot as postgis_pool_snapshot, Pressure as PostgisPoolPressure};
 
-pub mod civil_symbols;
-
-pub mod spatial_mask;
-
-mod project_upload;
-
-pub mod cuda;
-
-pub mod style_expr;
-
-pub mod observability;
-pub mod raster_cache;
-pub mod raster_display;
-
-pub mod manual_query;
+/// High-level, in-process rendering SDK.
+pub mod sdk;

@@ -39,6 +39,7 @@ services:
       retries: 60
     restart: unless-stopped
   importer:
+    image: "${MAP_IMPORTER_IMAGE:-${COMPOSE_PROJECT_NAME:-map-regional}-importer}"
     build:
       context: .
       dockerfile: Dockerfile.import

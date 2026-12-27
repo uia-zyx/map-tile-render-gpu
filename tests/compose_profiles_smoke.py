@@ -317,14 +317,14 @@ regional_expected={"MAP_LOG_LEVEL":"debug","MAP_LOG_FORMAT":"json","MAP_POSTGIS_
     "MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB":"32","MAP_POSTGIS_SCENE_CACHE_MIB":"24","MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB":"16","MAP_POSTGIS_QUERY_CACHE_DISK_MISS_REUSE":"1",
     "MAP_DISK_TILE_CACHE_MODE":"read-write","MAP_DISK_TILE_CACHE_DIR":"/app/store/cache/tile-png-v1","MAP_DISK_TILE_CACHE_MAX_MIB":"2048","MAP_DISK_TILE_CACHE_TTL_SECS":"300",
     "MAP_POSTGIS_PARENT_ZOOM":"1,4,8,12,16","MAP_POSTGIS_PARENT_DISK_MAX_MIB":"4096","MAP_RASTER_SOURCE_CACHE_DIR":"/app/store/cache/raster-source-v1","MAP_RASTER_SOURCE_CACHE_MAX_MIB":"2048",
-    "MAP_CPU_THREADS":"auto","MAP_WMS_TILE_WORKERS":"auto","MAP_RENDER_MAX_ACTIVE":"2","MAP_POSTGIS_POOL_IDLE_PER_DSN":"2","MAP_RENDER_SOURCE_FANOUT":"auto","MAP_NOMINATIM_ENDPOINT":"","MAP_AI_ENABLE":"0",
+    "MAP_CPU_THREADS":"auto","MAP_WMS_TILE_WORKERS":"auto","MAP_RENDER_MAX_ACTIVE":"2","MAP_POSTGIS_POOL_IDLE_PER_DSN":"2","MAP_RENDER_SOURCE_FANOUT":"auto","MAP_NOMINATIM_ENDPOINT":"","MAP_NOMINATIM_PUBLIC":"0","MAP_AI_ENABLE":"0",
     "MAP_POSTGIS_EXACT_DISK":"1","MAP_POSTGIS_EXACT_DISK_DIR":"/app/store/cache/exact-postgis-v1","MAP_POSTGIS_EXACT_DISK_MAX_MIB":"unlimited","MAP_POSTGIS_EXACT_DISK_RESERVE_MIB":"5120","MAP_POSTGIS_EXACT_DISK_TTL_SECS":"86400"}
 for service,spec in regional["services"].items():
     if service.startswith("renderer"):
         for key,value in regional_expected.items():
             assert environment(spec).get(key)==value,(service,key)
 root_expected={"MAP_LOG_LEVEL":"info","MAP_LOG_FORMAT":"text","MAP_POSTGIS_QUERY_CACHE_TTL_SECS":"10","MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB":"32","MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB":"8",
-    "MAP_DISK_TILE_CACHE_MODE":"off","MAP_POSTGIS_PARENT_ZOOM":"off","MAP_RASTER_SOURCE_CACHE_DIR":"","MAP_CPU_THREADS":"auto","MAP_WMS_TILE_WORKERS":"auto","MAP_RENDER_MAX_ACTIVE":"2","MAP_POSTGIS_POOL_IDLE_PER_DSN":"2",
+    "MAP_DISK_TILE_CACHE_MODE":"off","MAP_POSTGIS_PARENT_ZOOM":"off","MAP_RASTER_SOURCE_CACHE_DIR":"","MAP_CPU_THREADS":"auto","MAP_WMS_TILE_WORKERS":"auto","MAP_RENDER_MAX_ACTIVE":"2","MAP_POSTGIS_POOL_IDLE_PER_DSN":"2","MAP_NOMINATIM_ENDPOINT":"","MAP_NOMINATIM_PUBLIC":"0",
     "MAP_POSTGIS_EXACT_DISK":"0","MAP_POSTGIS_EXACT_DISK_DIR":"/app/store/cache/exact-postgis-v1","MAP_POSTGIS_EXACT_DISK_MAX_MIB":"unlimited","MAP_POSTGIS_EXACT_DISK_RESERVE_MIB":"5120","MAP_POSTGIS_EXACT_DISK_TTL_SECS":"86400"}
 for service,spec in root_defaults["services"].items():
     for key,value in root_expected.items():
@@ -338,7 +338,7 @@ assert environment(regional["services"]["db"])["REGION_PG_MAX_CONNECTIONS"]=="au
 # Temporary fake secrets only; never inspect a user's actual .env.local.
 with TemporaryDirectory() as td:
     local=Path(td)/"overrides.env"
-    local.write_text("OSM_PBF=./store/vector/custom.osm.pbf\nPOSTGRES_PASSWORD=fixture-demo-admin\nMAP_READER_PASSWORD=fixture-demo-reader\nMAP_EXAMPLE_PORT=18082\nIMPORT_MODE=replace\nDEM_MODE=off\nMAP_LOG_LEVEL=warn\nMAP_LOG_FORMAT=text\nMAP_POSTGIS_PARENT_ZOOM=off\nMAP_RASTER_SOURCE_CACHE_DIR=\nMAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB=64\nMAP_NOMINATIM_ENDPOINT=http://host.docker.internal:8081/search\nREGION_PG_STORAGE=generic\nREGION_PG_MAX_CONNECTIONS=800\nMAP_POSTGIS_EXACT_DISK=0\nMAP_POSTGIS_EXACT_DISK_MAX_MIB=2048\nMAP_RENDER_MAX_ACTIVE=auto\nMAP_POSTGIS_POOL_IDLE_PER_DSN=auto\n",encoding="utf-8")
+    local.write_text("OSM_PBF=./store/vector/custom.osm.pbf\nPOSTGRES_PASSWORD=fixture-demo-admin\nMAP_READER_PASSWORD=fixture-demo-reader\nMAP_EXAMPLE_PORT=18082\nIMPORT_MODE=replace\nDEM_MODE=off\nMAP_LOG_LEVEL=warn\nMAP_LOG_FORMAT=text\nMAP_POSTGIS_PARENT_ZOOM=off\nMAP_RASTER_SOURCE_CACHE_DIR=\nMAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB=64\nMAP_NOMINATIM_ENDPOINT=http://host.docker.internal:8081/search\nMAP_NOMINATIM_PUBLIC=1\nREGION_PG_STORAGE=generic\nREGION_PG_MAX_CONNECTIONS=800\nMAP_POSTGIS_EXACT_DISK=0\nMAP_POSTGIS_EXACT_DISK_MAX_MIB=2048\nMAP_RENDER_MAX_ACTIVE=auto\nMAP_POSTGIS_POOL_IDLE_PER_DSN=auto\n",encoding="utf-8")
     args=("--env-file",str(example/".env"),"--env-file",str(local))
     serve=clean_config(example/"compose.yml",*args,"--profile","*")
     imp=clean_config(example/"compose.import.yml",*args)
@@ -356,7 +356,7 @@ with TemporaryDirectory() as td:
         assert actual["MAP_RASTER_SOURCE_CACHE_DIR"]=="" and actual["MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB"]=="64"
         assert actual["MAP_POSTGIS_EXACT_DISK"]=="0" and actual["MAP_POSTGIS_EXACT_DISK_MAX_MIB"]=="2048"
         assert actual["MAP_RENDER_MAX_ACTIVE"]=="auto" and actual["MAP_POSTGIS_POOL_IDLE_PER_DSN"]=="auto"
-        assert actual["MAP_NOMINATIM_ENDPOINT"]=="http://host.docker.internal:8081/search" and "password=fixture-demo-reader" in actual["MAP_REGION_DSN"]
+        assert actual["MAP_NOMINATIM_ENDPOINT"]=="http://host.docker.internal:8081/search" and actual["MAP_NOMINATIM_PUBLIC"]=="1" and "password=fixture-demo-reader" in actual["MAP_REGION_DSN"]
         assert str(spec["ports"][0]["published"])=="18082"
     shell=clean_config(example/"compose.yml",*args,override={"MAP_LOG_LEVEL":"error"})
     assert environment(shell["services"]["renderer"])["MAP_LOG_LEVEL"]=="error"

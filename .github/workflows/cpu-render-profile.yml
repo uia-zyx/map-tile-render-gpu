@@ -51,12 +51,12 @@ jobs:
           # with all other candidate code, toolchain, flags and profiling equal.
           # The benchmark disables raster prefetch only on the baseline, and
           # requires the candidate's normal >=4-worker policy to activate.
-          cp src/labels.rs "$dir/candidate-labels.rs"
-          trap 'cp "$dir/candidate-labels.rs" src/labels.rs' EXIT
-          git show 4e193e9874da3a4c9ccb235fca06ed85e7bee128:src/labels.rs > src/labels.rs
+          cp src/style/labels.rs "$dir/candidate-labels.rs"
+          trap 'cp "$dir/candidate-labels.rs" src/style/labels.rs' EXIT
+          git show 4e193e9874da3a4c9ccb235fca06ed85e7bee128:src/labels.rs > src/style/labels.rs
           cargo build --locked --release --bin map-tile-render-gpu
           cp target/release/map-tile-render-gpu "$dir/baseline"
-          cp "$dir/candidate-labels.rs" src/labels.rs
+          cp "$dir/candidate-labels.rs" src/style/labels.rs
           trap - EXIT
       - name: Actual native XYZ cold/warm and WMS exact paired benchmark
         run: |
