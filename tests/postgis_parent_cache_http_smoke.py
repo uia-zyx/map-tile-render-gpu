@@ -277,7 +277,7 @@ with tempfile.TemporaryDirectory() as work:
     proc=boot()
     imported='/api/projects/imported-final-png'
     obj(imported,{'title':'Generation cache','clone_configured':False},'POST')
-    obj(imported,{'title':'Generation cache','sources':[{'kind':'catalog','id':'source','source_id':'regional','table_id':'points'}],'nodes':[node('a','b',[1,0,0,1])]},'PUT')
+    obj(imported,{'title':'Generation cache','sources':[{'kind':'catalog','id':'source','source_id':'regional','table_id':'points'}],'nodes':[node('a','b',[1,0,0,1],high=20)]},'PUT')
     ipath=imported+f'/composite/18/{xx}/{yy}.png';ibody={'layers':[{'id':'a'}],'renderer':'cpu','recover_sources':True}
     static,hit=final_tile(ibody,ipath);assert hit=='MISS' and alpha(static)
     raw=json.loads(get(base,imported+'/healthz'))['postgis_query_cache']
