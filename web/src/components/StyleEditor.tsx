@@ -22,7 +22,7 @@ import {hasExpressions,validExpressionStyle} from '../styleExpressionDomain';
 import {FontCatalogDialog,fontDisplayName} from './FontCatalogDialog';
 import {styleDraftReducer,styleHistory} from '../styleDraftHistory';
 import {StyleTemplateGallery} from './StyleTemplateGallery';
-type Props={sharedEditing?:boolean;palettes?:ProjectPalette[];expressionSupport?:boolean;symbolPassSupport?:boolean;polygonFillSupport?:boolean;spatialMaskSupport?:boolean;layers?:Layer[];lineOptionsSupport?:boolean;pointOutlineSupport?:boolean;featureFillSupport?:boolean;layer:Layer;zoom:number;onApply:(s:Style|null)=>void;onDirty?:(dirty:boolean)=>void;templates:Template[];projectTemplates?:Template[];onSaveTemplate:(t:Template)=>boolean;onDeleteTemplate:(name:string)=>boolean;onImportTemplates:(t:Template[])=>boolean;labelSupport:boolean;dashSupport:boolean;casingSupport:boolean;symbolSupport:boolean;hatchSupport:boolean;patternSupport?:boolean;pointAssetSupport?:boolean;civilSymbolSupport?:boolean;patternPrefix?:string;labelFonts?:unknown};
+type Props={sharedEditing?:boolean;palettes?:ProjectPalette[];expressionSupport?:boolean;symbolPassSupport?:boolean;polygonFillSupport?:boolean;spatialMaskSupport?:boolean;layers?:Layer[];lineOptionsSupport?:boolean;pointOutlineSupport?:boolean;featureFillSupport?:boolean;layer:Layer;zoom:number;onApply:(s:Style|null)=>void;onDirty?:(dirty:boolean)=>void;templates:Template[];projectTemplates?:Template[];onSaveTemplate:(t:Template)=>boolean;onDeleteTemplate:(name:string)=>boolean;onImportTemplates:(t:Template[])=>boolean;labelSupport:boolean;curvedLabelSupport?:boolean;dashSupport:boolean;casingSupport:boolean;symbolSupport:boolean;hatchSupport:boolean;patternSupport?:boolean;pointAssetSupport?:boolean;civilSymbolSupport?:boolean;patternPrefix?:string;labelFonts?:unknown};
 const countKey=(count:number,language:string,one:string,few:string,many:string)=>{const rule=new Intl.PluralRules(language).select(count);return rule==='one'?one:rule==='few'?few:many;};
 const labelDefault:LabelStyle={field:'name',size:14,color:[.12,.16,.19,1],halo:[1,1,1,1],halo_width:1.5,placement:'auto',suffix:'',repeat_distance:256,min_zoom:0,max_zoom:22};
 const cssColor=(c:Rgba)=>'rgba('+c.slice(0,3).map(v=>Math.round(v*255)).join(',')+','+c[3]+')';
@@ -54,6 +54,8 @@ export function StyleEditor(p:Props){
  const chosenKey=chosenFont?fontKey(chosenFont):'';
  const unsupportedFont=!!label&&(!chosenFont||(p.labelFonts!==undefined?!fonts.some(f=>fontKey(f)===chosenKey):chosenKey!==fontKey(DEFAULT_FONT)));
  const editLabel=(change:Partial<LabelStyle>)=>edit({label:{...(label??labelDefault),...change}});
+ const followingCurve=label?.line_layout==='follow_curve';
+ const canFollowCurve=!!label&&!label.extra_lines?.length&&!label.background&&!label.angle_deg&&!label.angle_field;
  const geometry=(p.layer.geometry_type||'').toLowerCase(),known=!!geometry&&!/geometry|collection|mixed|unknown/.test(geometry);
  const point=!known||geometry.includes('point'),line=!known||geometry.includes('line'),polygon=!known||geometry.includes('polygon');
  const symbolPassActive=hasSymbolPasses(draft),eligiblePass=known&&!point&&(line||polygon);
@@ -93,7 +95,8 @@ export function StyleEditor(p:Props){
     {unsupportedFont&&<p className="warning-text small">{t("Выбранный шрифт недоступен; стиль не будет отправлен с подменой.")}</p>}
     <div className="field-grid"><NumberField name={t("Размер, px")} value={label.size} min={8} max={32} step={1} onChange={size=>editLabel({size})}/><NumberField name={t("Ореол, px")} value={label.halo_width} min={0} max={3} onChange={halo_width=>editLabel({halo_width})}/></div>
     <ColorField name={t("Текст")} quick value={label.color} onChange={color=>editLabel({color})}/><ColorField name={t("Ореол")} quick value={label.halo} onChange={halo=>editLabel({halo})}/><LabelContrastPreview label={label}/>
-    <label className="field">{t("Размещение")}<select value={label.placement} onChange={e=>editLabel({placement:e.target.value as LabelStyle['placement']})}><option value="auto">{t("Автоматически")}</option><option value="point">{t("Точка")}</option><option value="line">{t("Вдоль линии")}</option><option value="polygon">{t("Внутри полигона")}</option></select></label>
+    <label className="field">{t("Размещение")}<select value={label.placement} onChange={e=>editLabel({placement:e.target.value as LabelStyle['placement'],...(e.target.value!=='line'?{line_layout:undefined,max_turn_deg:undefined}:{})})}><option value="auto">{t("Автоматически")}</option><option value="point">{t("Точка")}</option><option value="line">{t("Вдоль линии")}</option><option value="polygon">{t("Внутри полигона")}</option></select></label>
+    {(p.curvedLabelSupport||followingCurve)&&label.placement==='line'&&<><label className="field">{t("Подпись на линии")}<select value={label.line_layout??'tangent'} onChange={e=>editLabel({line_layout:e.target.value==='follow_curve'?'follow_curve':undefined,max_turn_deg:e.target.value==='follow_curve'?25:undefined})}><option value="tangent">{t("По касательной")}</option><option value="follow_curve" disabled={!canFollowCurve}>{t("По изгибу линии")}</option></select></label>{followingCurve&&<NumberField name={t("Максимальный изгиб, °")} value={label.max_turn_deg??25} min={5} max={60} step={1} onChange={max_turn_deg=>editLabel({max_turn_deg})}/>} {!canFollowCurve&&<small className="muted">{t("Изгиб доступен для одной строки без фона и ручного поворота.")}</small>}</>}
     <label className="field">{t("Суффикс")}<input value={label.suffix} maxLength={34} onChange={e=>editLabel({suffix:e.target.value})} placeholder={" "+t("м")}/></label>
     <details className="inspector-section label-appearance-options"><summary>{t("Составная подпись и оформление")}</summary>
      {(label.extra_lines??[]).map((part,i)=>{
@@ -105,13 +108,13 @@ export function StyleEditor(p:Props){
        <label className="field">{t("Суффикс")}<input value={part.suffix??''} maxLength={34} onChange={e=>update({suffix:e.target.value})}/></label>
       </div>;
      })}
-     <button type="button" className="secondary wide" disabled={(label.extra_lines??[]).length>=2} onClick={()=>editLabel({extra_lines:[...(label.extra_lines??[]),{field:label.field}]})}>{t("+ Добавить строку")}</button>
-     <label className="checkbox-row"><input type="checkbox" checked={!!label.background} onChange={e=>editLabel({background:e.target.checked?{color:[1,1,1,.85],padding:3}:undefined})}/>{t("Фон подписи")}</label>
+     <button type="button" className="secondary wide" disabled={followingCurve||(label.extra_lines??[]).length>=2} onClick={()=>editLabel({extra_lines:[...(label.extra_lines??[]),{field:label.field}]})}>{t("+ Добавить строку")}</button>
+     <label className="checkbox-row"><input type="checkbox" disabled={followingCurve} checked={!!label.background} onChange={e=>editLabel({background:e.target.checked?{color:[1,1,1,.85],padding:3}:undefined})}/>{t("Фон подписи")}</label>
      {label.background&&<><ColorField name={t("Цвет фона подписи")} value={label.background.color} onChange={color=>editLabel({background:{...label.background!,color}})}/><NumberField name={t("Поля фона, px")} value={label.background.padding} min={0} max={8} onChange={padding=>editLabel({background:{...label.background!,padding}})}/></>}
      <div className="field-grid"><NumberField name={t("Смещение X, px")} value={label.offset_px?.[0]??0} min={-32} max={32} step={1} onChange={x=>editLabel({offset_px:[x,label.offset_px?.[1]??0]})}/><NumberField name={t("Смещение Y, px")} value={label.offset_px?.[1]??0} min={-32} max={32} step={1} onChange={y=>editLabel({offset_px:[label.offset_px?.[0]??0,y]})}/></div>
-     <NumberField name={t("Поворот подписи, °")} value={label.angle_deg??0} min={-180} max={180} step={1} onChange={angle_deg=>editLabel({angle_deg})}/>
+     {!followingCurve&&<NumberField name={t("Поворот подписи, °")} value={label.angle_deg??0} min={-180} max={180} step={1} onChange={angle_deg=>editLabel({angle_deg})}/>}
      <label className="field">{t("Поле размера (8–32 px)")}<input value={label.size_field??''} maxLength={128} onChange={e=>editLabel({size_field:e.target.value||undefined})}/></label>
-     <label className="field">{t("Поле поворота (−180…180°)")}<input value={label.angle_field??''} maxLength={128} onChange={e=>editLabel({angle_field:e.target.value||undefined})}/></label>
+     {!followingCurve&&<label className="field">{t("Поле поворота (−180…180°)")}<input value={label.angle_field??''} maxLength={128} onChange={e=>editLabel({angle_field:e.target.value||undefined})}/></label>}
      <small className="muted">{t("Числовые поля заменяют размер и поворот; для линии поворот добавляется к её направлению.")}</small>
     </details>
     <label className="field">{t("Числовое поле приоритета (например label_priority)")}<input value={label.priority_field??''} maxLength={129} onChange={e=>editLabel({priority_field:e.target.value||undefined})}/></label>

@@ -18,6 +18,7 @@ actual_fields=json.loads(Path(actual_fields_file).read_text())
 assert actual_fields['waterways']['river']['named']>0
 assert actual_fields['settlements']['city']['named']>0
 assert actual_fields['actual_named_river']['name'] and actual_fields['actual_named_river']['length_m']>0
+assert actual_fields['actual_named_road_candidates'], 'real named road bend fixture required'
 assert isinstance(wetland['count'],int) and wetland['count']>=0
 assert (wetland['center'] is None)==(wetland['count']==0)
 O=20037508.342789244
@@ -87,11 +88,14 @@ expect_role('streams','historical_bm431','liberation_serif')
 if dem:expect_role('heights','historical_t132','liberation_serif')
 order=list(nodes);assert order.index('preset-places-localities')<order.index('preset-places-villages')<order.index('places')
 for alias in ('overview-streams','streams'):
-    l=nodes[alias]['style']['label'];assert l['field']=='tags.name' and l['placement']=='line' and l['font_slant']=='italic'
+    l=nodes[alias]['style']['label'];assert l['field']=='tags.name' and l['placement']=='line' and l['font_slant']=='italic' and l['line_layout']=='follow_curve'
     assert l['min_zoom'] <= (9 if alias.startswith('overview') else 13)
     width=nodes[alias]['style']['expressions']['width'];assert width['input']['field']=='category'
     widths={b['key']:b['value'] for b in width['branches']};assert widths['river']>widths['stream']>widths['ditch']
+for alias in ('major-roads','secondary-roads','minor-roads'):
+    assert nodes[alias]['style']['label']['line_layout']=='follow_curve',alias
 assert nodes['water']['style']['label']['placement']=='polygon'
+assert nodes['water']['style']['label'].get('line_layout','tangent')=='tangent'
 for alias,source in extra.items():
     leaf=nodes[alias]
     assert leaf['source_id']==source and leaf['filter']=={'op':'eq','column':'category','value':'wetland'}
@@ -213,6 +217,67 @@ for lx,ly in [(round((ax+O)/span)-1,round((O-ay)/span)-1),(round((ax+O)/span),ro
     xyz=png(request(prefix(key)+f'/composite/{z}/{lx}/{ly}.png?'+p),256)
     assert xyz.tobytes()==png(wms(key,b,256,['streams']),256).tobytes()
 print('Actual named river label differs from identical no-label render; adjacent native parity OK')
+# Stock per-glyph curve and an otherwise identical explicit tangent.
+curve_key=key
+tangent_key='ci-soviet-river-tangent';tangent=js(prefix(tangent_key),{'title':'CI actual tangent river text','preset':'soviet-civil'})['active']
+tl=next(n for n in tangent['nodes'] if n['id']=='streams')['style']['label'];tl.pop('line_layout',None);tl.pop('max_turn_deg',None)
+assert json.loads(request(prefix(tangent_key),tangent,'PUT'))['applied']
+tangent_img=save('real-river-tangent',wms(tangent_key,rb,size,['streams']),size,actual_name=actual_fields['actual_named_river']['name'],bbox_3857=rb,native_zoom=z)
+raw=wms(curve_key,rb,size,['streams']);curved=save('real-river-follow-curve',raw,size,actual_name=actual_fields['actual_named_river']['name'],bbox_3857=rb,native_zoom=z)
+assert curved.getchannel('A').getbbox() and curved.tobytes()!=tangent_img.tobytes() and curved.tobytes()!=without.tobytes(),'actual shaped text must differ from tangent and no-label controls'
+assert wms(curve_key,rb,size,['streams'])==raw,'warm actual curved WMS changed bytes'
+# Expanded viewport uses the same native z and global phase, with no
+# fabricated marker or geometry. Both crop and direct WMS must agree.
+lx=round((ax+O)/span)-1;ly=round((O-ay)/span)-1;mx=lx//2*2;my=ly//2*2
+meta_args=dict(layers='streams',renderer='cpu',priorities='0',buffer=4,span=2)
+meta_url=prefix(curve_key)+f'/metatiles/{z}/{mx}/{my}.png?'+urllib.parse.urlencode(meta_args)
+meta_raw=request(meta_url);meta=png(meta_raw,512);assert request(meta_url)==meta_raw
+for dx in range(2):
+    for dy in range(2):
+        xx=mx+dx;yy=my+dy;b=[-O+xx*span,O-(yy+1)*span,-O+(xx+1)*span,O-yy*span]
+        q=urllib.parse.urlencode(dict(layers='streams',renderer='cpu',priorities='0',buffer=4))
+        xyz=png(request(prefix(curve_key)+f'/composite/{z}/{xx}/{yy}.png?'+q),256)
+        assert xyz.tobytes()==png(wms(curve_key,b,256,['streams']),256).tobytes()
+        assert xyz.tobytes()==meta.crop((dx*256,dy*256,(dx+1)*256,(dy+1)*256)).tobytes()
+print('Actual carved path text: tangent/control differ, cold/warm WMS bytes stable, 4 adjacent XYZ/metatile crops exact')
+# Real named road: isolate only its source ID (never synthesize geometry).
+# The SQL probe uses observed bend at its midpoint and length for a stock
+# z17 label. Try a finite set because a real sharp/short curve may reject
+# whole text by design. Require at least one actual visible curved label.
+road_keys=['ci-road-curve','ci-road-tangent','ci-road-no-label']
+road_drafts=[js(prefix(k),{'title':k,'preset':'soviet-civil'})['active'] for k in road_keys]
+road_nodes=[next(n for n in d['nodes'] if n['id']=='minor-roads') for d in road_drafts]
+assert road_nodes[0]['style']['label']['line_layout']=='follow_curve'
+road_nodes[1]['style']['label'].pop('line_layout',None);road_nodes[1]['style']['label'].pop('max_turn_deg',None)
+road_nodes[2]['style'].pop('label')
+for road in actual_fields['actual_named_road_candidates']:
+    for k,d,n in zip(road_keys,road_drafts,road_nodes):
+        n['filter']={'op':'eq','column':'id','value':road['id']}
+        assert json.loads(request(prefix(k),d,'PUT'))['applied']
+    xx,yy=road['center'];rz=17;step=2*O/2**rz
+    ax=-O+round((xx+O)/step)*step;ay=O-round((O-yy)/step)*step
+    box=[ax-step,ay-step,ax+step,ay+step]
+    raws=[wms(k,box,512,['minor-roads']) for k in road_keys]
+    imgs=[png(r,512) for r in raws]
+    if not imgs[2].getchannel('A').getbbox() or imgs[0].tobytes()==imgs[2].tobytes() or imgs[0].tobytes()==imgs[1].tobytes():continue
+    for name,r in zip(('real-road-follow-curve','real-road-tangent','real-road-no-label'),raws):
+        save(name,r,512,actual_name=road['name'],source_id=road['id'],actual_bend_degrees=road['bend_deg'],bbox_3857=box,native_zoom=rz)
+    assert wms(road_keys[0],box,512,['minor-roads'])==raws[0]
+    # The stock curved path is crop-invariant under native XYZ/WMS.
+    lx=round((ax+O)/step)-1;ly=round((O-ay)/step)-1
+    for dx in range(2):
+        for dy in range(2):
+            x0=lx+dx;y0=ly+dy
+            b0=[-O+x0*step,O-(y0+1)*step,-O+(x0+1)*step,O-y0*step]
+            args=urllib.parse.urlencode(dict(layers='minor-roads',renderer='cpu',priorities='0',buffer=4))
+            xyz=png(request(prefix(road_keys[0])+f'/composite/{rz}/{x0}/{y0}.png?'+args),256)
+            assert xyz.tobytes()==png(wms(road_keys[0],b0,256,['minor-roads']),256).tobytes()
+    print('Actual named road curved glyph pixels differ from tangent/no-label:',road['name'],road['bend_deg'])
+    break
+else:
+    raise AssertionError('no visible real curved road label differed from tangent and no-label controls')
+
+
 # Show only actual wetland hatch, or explicitly prove absence on the fixture.
 if wetland['count']==0:
     raw=wms(key,bbox,256,['preset-wetland-water'])

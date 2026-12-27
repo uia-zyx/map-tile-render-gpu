@@ -79,9 +79,11 @@ def validate_style(s):
         p=s['pattern'];check(keys(p,('asset_id','size','gap','angle','opacity'),('asset_id','size','gap','angle','opacity')) and isinstance(p['asset_id'],str) and re.fullmatch('[a-f0-9]{64}',p['asset_id']) and number(p['size'],2,128) and number(p['gap'],0,128) and number(p['angle'],0,360) and number(p['opacity'],0,1),'invalid pattern reference')
     if 'label' in s:
         r=s['label'];req={'field','size','color','halo','halo_width','placement','suffix','repeat_distance','min_zoom','max_zoom'}
-        check(keys(r,req|{'priority_field','font_family','font_weight','font_slant'},req) and r['field'] in ('name','ELEV') and r['placement'] in ('point','line','polygon','auto') and isinstance(r['suffix'],str) and len(r['suffix'])<=40,'invalid label field or attributes')
+        check(keys(r,req|{'priority_field','font_family','font_weight','font_slant','line_layout','max_turn_deg'},req) and r['field'] in ('name','ELEV') and r['placement'] in ('point','line','polygon','auto') and isinstance(r['suffix'],str) and len(r['suffix'])<=40,'invalid label field or attributes')
         check(r.get('font_family','dejavu_sans') in ('dejavu_sans','dejavu_serif','liberation_sans','liberation_serif','noto_sans','dejavu_sans_condensed','dejavu_serif_condensed','dejavu_sans_mono','liberation_mono','noto_serif') and r.get('font_weight','regular') in ('regular','bold') and r.get('font_slant','normal') in ('normal','italic'),'invalid font')
         check(number(r['size'],8,32) and rgba(r['color']) and rgba(r['halo']) and number(r['halo_width'],0,3),'invalid label appearance')
+        layout=r.get('line_layout','tangent')
+        check(layout in ('tangent','follow_curve') and (layout!='follow_curve' or r['placement']=='line') and ('max_turn_deg' not in r or (layout=='follow_curve' and number(r['max_turn_deg'],5,60))),'invalid curved line layout')
         check(r['repeat_distance']==0 or number(r['repeat_distance'],96,1024),'invalid label repeat distance')
         check(type(r['min_zoom']) is int and type(r['max_zoom']) is int and 0<=r['min_zoom']<=r['max_zoom']<=22,'invalid label zoom interval')
 

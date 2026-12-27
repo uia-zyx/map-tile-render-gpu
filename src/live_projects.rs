@@ -1213,27 +1213,50 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
     };
     for preset in builtin::Preset::LEGACY {
         let key = format!("example-{}", preset.slug());
-        if let Some(mut existing) = service.store.read_active(&key)? {
+        if let Some((mut existing,revision)) = service.store.read_active_revision(&key)? {
             // Refresh only the known example's immutable bundled catalog.
             // Legacy digest references and custom project styles remain intact.
             if let Some(path) = service.store.optional_pattern_root(&key)? {
                 builtin::install(&PatternStore::at(&path)?)?;
             }
-            if preset == builtin::Preset::RussianTopo
-                && builtin::upgrade_russian_road_masks(&mut existing)?
-            {
-                match service.activate(&key, existing, false, None).await {
-                    Ok(_) => tracing::info!(project=%key,"default Russian road colors upgraded"),
+            let mut changed=preset==builtin::Preset::RussianTopo
+                && builtin::upgrade_russian_road_masks(&mut existing)?;
+            let mut mark=false;
+            let needs_curve=match service.store.stock_curve_upgrade_done(&key){
+                Ok(done)=>!done,
+                Err(_)=>{tracing::warn!(project=observability::safe_id(&key),"stock label marker unreadable; skipped migration");false}
+            };
+            if needs_curve{
+                // Materialize the exact stock appearance, including font
+                // roles and configured zoom limits. Comparing just a name or
+                // a paint color would overwrite user-tailored labels.
+                let stock=builtin::project_draft(preset,&service.base,existing.title.clone())
+                    .and_then(|mut d|{builtin::apply_draft(preset,&mut d,&service.base)?;Ok(d)});
+                match stock{
+                    Ok(stock)=>{changed|=builtin::upgrade_stock_curve_labels(&mut existing,&stock)?;mark=true;}
+                    Err(_)=>tracing::warn!(project=observability::safe_id(&key),"stock label comparison unavailable; kept existing labels"),
+                }
+            }
+            if changed{
+                match service.activate_checked(&key,existing,false,None,revision,None).await{
+                    Ok(_) => tracing::info!(project=%key,"unchanged default road/stream appearance upgraded"),
                     Err(ApiError(_, _message)) => {
-                        tracing::warn!(project=observability::safe_id(&key),"kept existing project unchanged")
+                        tracing::warn!(project=observability::safe_id(&key),"kept existing project unchanged");
+                        mark=false;
                     }
                 }
+            }
+            if mark&&service.store.mark_stock_curve_upgrade(&key).is_err(){
+                tracing::warn!(project=observability::safe_id(&key),"stock label migration marker unavailable");
             }
             continue;
         }
         let draft = builtin::project_draft(preset, &service.base, preset.title().into())?;
         match service.activate(&key, draft, true, Some(preset)).await {
-            Ok(_) => tracing::info!(project=%key, "example style provisioned"),
+            Ok(_) => {
+                if service.store.mark_stock_curve_upgrade(&key).is_err(){tracing::warn!(project=%key,"stock label migration marker unavailable");}
+                tracing::info!(project=%key, "example style provisioned");
+            },
             Err(ApiError(StatusCode::CONFLICT, _)) => {
                 // A concurrent create won; never overwrite it.
             }
@@ -1643,6 +1666,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(seeded.active_projects().unwrap().len(), 4);
+        // Simulate an existing pre-curve seed, and a user-tailored label.
+        fn label_mut<'a>(nodes:&'a mut [ProjectNode],key:&str)->Option<&'a mut labels::LabelStyle>{
+            for node in nodes{match node{
+                ProjectNode::Group{children,..}=>{if let Some(l)=label_mut(children,key){return Some(l);}}
+                ProjectNode::Layer{id,style,..} if id==key=>return style.label.as_mut(),
+                _=>{}
+            }}None
+        }
+        let key="example-russian-topo";
+        let mut old=seeded.read_active(key).unwrap().unwrap();
+        for id in ["minor-roads","secondary-roads","streams"]{
+            let l=label_mut(&mut old.nodes,id).unwrap();
+            assert_eq!(l.line_layout,labels::LineLabelLayout::FollowCurve);
+            l.line_layout=labels::LineLabelLayout::Tangent;l.max_turn_deg=None;
+        }
+        label_mut(&mut old.nodes,"secondary-roads").unwrap().size=19.;
+        seeded.write_active(key,&old).unwrap();
+        std::fs::remove_file(dir.path().join("seeded").join(key).join("stock-curved-labels-v1.json")).unwrap();
+        seed_example_presets(seeded.clone(),base.clone()).await.unwrap();
+        let mut upgraded=seeded.read_active(key).unwrap().unwrap();
+        assert_eq!(label_mut(&mut upgraded.nodes,"minor-roads").unwrap().line_layout,labels::LineLabelLayout::FollowCurve);
+        assert_eq!(label_mut(&mut upgraded.nodes,"streams").unwrap().line_layout,labels::LineLabelLayout::FollowCurve);
+        let custom=label_mut(&mut upgraded.nodes,"secondary-roads").unwrap();
+        assert_eq!(custom.line_layout,labels::LineLabelLayout::Tangent);assert_eq!(custom.size,19.);
+        // After migration a user can explicitly choose the old tangent
+        // controls and the next startup must not reset them.
+        let opted_out=label_mut(&mut upgraded.nodes,"minor-roads").unwrap();
+        opted_out.line_layout=labels::LineLabelLayout::Tangent;opted_out.max_turn_deg=None;
+        seeded.write_active(key,&upgraded).unwrap();
+        seed_example_presets(seeded.clone(),base.clone()).await.unwrap();
+        let mut retained=seeded.read_active(key).unwrap().unwrap();
+        assert_eq!(label_mut(&mut retained.nodes,"minor-roads").unwrap().line_layout,labels::LineLabelLayout::Tangent);
         for preset in builtin::Preset::LEGACY {
             let key = format!("example-{}", preset.slug());
             let mut active = seeded.read_active(&key).unwrap().unwrap();
