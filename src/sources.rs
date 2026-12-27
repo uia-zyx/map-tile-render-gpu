@@ -504,6 +504,10 @@ fn spatial_query_projected(schema:&str,table:&str,geom:&str,predicate:Option<&st
     spatial_query_transport(schema,table,geom,predicate,simplify_parameter,native_bounds,members,properties,min_bbox_parameter,false)
 }
 fn spatial_query_transport(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<usize>,binary:bool)->String{
+    // Inline the one-row envelope CTE so a custom PostgreSQL plan sees the
+    // actual bounds and can choose spatial or selective attribute indexes.
+    // Keep native_rows/counted/matched materialized: the envelope alone is
+    // safe to inline, never the existing count/byte admission gates.
     let membership=members.map(|v|format!(", '_query_members', jsonb_build_array({v})")).unwrap_or_default();
     let filter = predicate.map(|p| format!(" AND {p}")).unwrap_or_default();
     // Native 2D topology is separate from unchanged full renderer GeoJSON.
@@ -530,7 +534,7 @@ fn spatial_query_transport(schema:&str,table:&str,geom:&str,predicate:Option<&st
         // A speculative union that is already over the row cap must not
         // encode thousands of geometries even on the binary transport.
         if members.is_some(){return format!(r#"
-WITH search AS MATERIALIZED (
+WITH search AS NOT MATERIALIZED (
   SELECT ST_Transform(CASE WHEN $5::integer IN (4326,3857)
     THEN ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326)
     ELSE ST_Segmentize(ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326),0.25)
@@ -549,7 +553,7 @@ matched AS MATERIALIZED (
 SELECT stats.n,stats.total,matched.wkb,matched.props,matched.membership FROM stats LEFT JOIN matched ON stats.n < $7 AND stats.total <= $8
 "#);}
         return format!(r#"
-WITH search AS MATERIALIZED (
+WITH search AS NOT MATERIALIZED (
   SELECT ST_Transform(
     CASE WHEN $5::integer IN (4326,3857)
       THEN ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326)
@@ -579,7 +583,7 @@ FROM stats LEFT JOIN matched ON stats.n < $7 AND stats.total <= $8
     // building EWKB/GeoJSON or computing payload bytes for thousands of rows.
     // Materialized native rows use the indexed exact spatial predicate once.
     if native_bounds||members.is_some(){return format!(r#"
-WITH search AS MATERIALIZED (
+WITH search AS NOT MATERIALIZED (
   SELECT ST_Transform(CASE WHEN $5::integer IN (4326,3857)
     THEN ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326)
     ELSE ST_Segmentize(ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326),0.25)
@@ -598,7 +602,7 @@ SELECT n,total,(SELECT jsonb_build_object('type','FeatureCollection','features',
 
     format!(
         r#"
-WITH search AS MATERIALIZED (
+WITH search AS NOT MATERIALIZED (
   SELECT ST_Transform(
     CASE WHEN $5::integer IN (4326,3857)
       THEN ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326)
@@ -1629,7 +1633,38 @@ mod tests {
             let start=std::time::Instant::now();
             let (new,payload)=decode_binary_rows(&rows,feature_limit,size_limit,2,srid).expect("native binary path must succeed, no fallback");
             let decode_ms=start.elapsed().as_secs_f64()*1000.;
-            assert_eq!(sorted(new.geojson),sorted(old),"{table_name} exact features, attributes and group membership");
+            let expected=sorted(old);
+            assert_eq!(sorted(new.geojson),expected,"{table_name} exact features, attributes and group membership");
+            // Compare actual generated SQL (not merely a representative plan)
+            // against the old materialized search across the four transport
+            // shapes. Query order may change with the planner; features and
+            // attributes must be equal, including raw native parent metadata.
+            let previous=|sql:&str| {
+                assert!(sql.contains("WITH search AS NOT MATERIALIZED ("));
+                sql.replace("WITH search AS NOT MATERIALIZED (","WITH search AS MATERIALIZED (")
+            };
+            for membership in [Some("TRUE,FALSE"),None] {
+                let json_sql=spatial_query_projected("map_tile_test",table_name,&geom,None,None,false,membership,Some(&columns),None);
+                let a=tx.query_one(&json_sql,&params).await.unwrap();
+                let b=tx.query_one(&previous(&json_sql),&params).await.unwrap();
+                assert_eq!(a.get::<_,i64>(0),b.get::<_,i64>(0));
+                assert_eq!(sorted(parse_postgis_tile(a.get::<_,String>(2).as_bytes()).unwrap()),
+                           sorted(parse_postgis_tile(b.get::<_,String>(2).as_bytes()).unwrap()));
+                let binary_sql=spatial_query_transport("map_tile_test",table_name,&geom,None,None,false,membership,Some(&columns),None,true);
+                let a=tx.query(&binary_sql,&params).await.unwrap();
+                let b=tx.query(&previous(&binary_sql),&params).await.unwrap();
+                let members=if membership.is_some(){2}else{0};
+                let (a,_)=decode_binary_rows(&a,feature_limit,size_limit,members,srid).unwrap();
+                let (b,_)=decode_binary_rows(&b,feature_limit,size_limit,members,srid).unwrap();
+                assert_eq!(sorted(a.geojson),sorted(b.geojson));
+            }
+            let native_sql=spatial_query_projected("map_tile_test",table_name,&geom,None,None,true,None,Some(&columns),None);
+            let a=tx.query_one(&native_sql,&params).await.unwrap();
+            let b=tx.query_one(&previous(&native_sql),&params).await.unwrap();
+            assert_eq!(a.get::<_,i64>(0),b.get::<_,i64>(0));
+            assert_eq!(sorted(parse_postgis_tile(a.get::<_,String>(2).as_bytes()).unwrap()),
+                       sorted(parse_postgis_tile(b.get::<_,String>(2).as_bytes()).unwrap()));
+            assert_eq!(a.get::<_,String>(3),b.get::<_,String>(3));
             eprintln!("WKB actual PostgreSQL {table_name}: legacy payload {} bytes query {:.3}ms; WKB payload {payload} bytes query {wkb_ms:.3}ms decode {decode_ms:.3}ms",text.len(),legacy_ms);
         }
         let table=TableRef{id:"z".into(),schema:"map_tile_test".into(),table:"wkb_z".into(),geometry_column:geom.clone()};
@@ -1643,7 +1678,7 @@ mod tests {
         let normal=postgis_geojson_impl(&dsn,"map_tile_test.wkb_z",&geom,[-1.,-1.,2.,2.],Some((&table,None)),None,None,false,None,None,None,false).await.unwrap();
         let fallback=postgis_geojson_impl(&dsn,"map_tile_test.wkb_z",&geom,[-1.,-1.,2.,2.],Some((&table,None)),None,None,false,None,None,None,true).await.unwrap();
         assert_eq!(sorted(normal.geojson),sorted(fallback.geojson));
-        eprintln!("WKB NATIVE PARITY AND UNSUPPORTED FALLBACK PASS");
+        eprintln!("WKB NATIVE PARITY AND UNSUPPORTED FALLBACK PASS; INLINE BBOX SQL EXACT PARITY PASS");
     }
 
     #[tokio::test]
