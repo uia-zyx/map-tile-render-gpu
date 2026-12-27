@@ -292,6 +292,7 @@ export default {
   "Добавить зум": "Add zoom stop",
   "Тонкие линии по масштабу": "Thin lines by scale",
   "Дорожная сеть": "Road network",
+  "Учитывать уровни линий": "Respect line levels",
   "Макс. ширина полотна, px": "Max. roadway width, px",
   "Учитывать полосы и реальную ширину": "Use lanes and actual width",
   "Доп. обводка моста, px": "Additional bridge casing, px",

@@ -443,7 +443,7 @@ async fn render_tile_at_scale(s:&Shared,p:Plan,x:u32,y:u32,layers:&[(usize,f32)]
                         let c = &s.layers[idx].cfg;
                         a == 1.
                             && c.blend_mode.is_normal()
-                            && c.style.road_attributes
+                            && (c.style.road_attributes || c.style.line_grade)
                             && !matches!(c.kind, super::Kind::Raster | super::Kind::Hillshade)
                     };
                     let mut end = i + 1;

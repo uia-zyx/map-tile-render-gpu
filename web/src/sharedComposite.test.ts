@@ -86,5 +86,8 @@ describe('shared composition',()=>{
  const a=road('a'),b=road('b'),c=road('c');
  expect(roadNetworkGroups([a,b,layer('water'),c]).map(x=>x.id)).toEqual(['@roads:a,b','water','c']);
  expect(roadNetworkGroups([a,{...b,override:b.style},c]).map(x=>x.id)).toEqual(['a','b','c']);
+ const rail={...road('rail'),style:{...road('rail').style!,road_attributes:false,line_grade:true}};
+ expect(roadNetworkGroups([a,rail,c]).map(x=>x.id)).toEqual(['@roads:a,rail,c']);
+ expect(roadNetworkGroups([a,{...rail,opacity:.5},c]).map(x=>x.id)).toEqual(['a','rail','c']);
  });
 });

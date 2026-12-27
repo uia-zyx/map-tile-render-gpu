@@ -1,5 +1,13 @@
 import {describe,it,expect} from 'vitest';
 import {formatScale,scaleRangeLabel,tileScaleDenominator,validScaleRange,scaleIncludes,layerAtZoom,availableFonts,normalizeFont,exportPart,tileCount,tileRange,HALF,normalizeLayers,normalizeStyle,validBounds,mergeBasicStyle,defaultGeneralization,defaultPointDeclutter,defaultBuildingAggregation,nominalScale,wmsPlan,wmsFailureMessage,wmsSizeValid,parseWmsLimits,WMS_LEGACY_LIMITS,pointAssetPreviewLayout,pointAssetSizeForPixels,clampPointAssetSize,pointAssetPixels,validLabelFields,buildingAggregationState,buildingClosingGap} from './domain';
+it('preserves explicit independent line grade without road attribute paint',()=>{
+ const raw={fill:[0,0,0,0],stroke:[1,0,0,1],point:[0,0,0,0],width:2,radius:0,generalize:false,line_grade:true};
+ const grade=normalizeStyle(raw)!;
+ expect(grade.line_grade).toBe(true);
+ expect(grade.road_attributes).toBeUndefined();
+ expect(normalizeStyle({...raw,line_grade:'yes'})).toBeNull();
+ expect(mergeBasicStyle(grade,normalizeStyle({...raw,line_grade:false})!).line_grade).toBe(true);
+});
 const style={fill:[.1,.2,.3,.4],stroke:[0,0,0,1],point:[1,0,0,1],width:1,radius:3,generalize:true};
 describe('cartographic client invariants',()=>{
  it('normalizes categorical fill and point outlines without dropping them during basic edits',()=>{

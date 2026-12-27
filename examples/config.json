@@ -3744,6 +3744,7 @@
       "title": "Пешеходные дорожки и лестницы",
       "kind": "postgis",
       "style": {
+        "line_grade": true,
         "fill": [
           0,
           0,
@@ -4667,6 +4668,7 @@
       "title": "Железные дороги · OSM · обзор",
       "kind": "postgis",
       "style": {
+        "line_grade": true,
         "fill": [
           0,
           0,
@@ -4763,6 +4765,7 @@
       "title": "Железные дороги · OSM",
       "kind": "postgis",
       "style": {
+        "line_grade": true,
         "fill": [
           0,
           0,

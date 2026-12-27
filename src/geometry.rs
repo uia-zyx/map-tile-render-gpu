@@ -340,6 +340,10 @@ pub struct Style {
     pub feature_zoom: Option<FeatureZoom>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub road_attributes: bool,
+    /// Opt in to the same explicit transport grade ordering without road
+    /// class/width/tag paint overrides. Line-only scenes and saved paint.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub line_grade: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_options: Option<LineOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -392,6 +396,7 @@ impl Default for Style {
             generalization: None,
             feature_zoom: None,
             road_attributes: false,
+            line_grade: false,
             line_options: None,
             road_options: None,
             point_declutter: None,
@@ -641,6 +646,7 @@ impl Style {
             && self.feature_fill.is_none()
             && self.point_outline.is_none()
             && !self.road_attributes
+            && !self.line_grade
             && self.line_options.is_none()
             && self.road_options.is_none()
             && self.point_declutter.is_none()
@@ -1875,6 +1881,14 @@ impl Scene {
     /// mask_id is a one-based entry in the render's coverage atlas; zero is unmasked.
     pub fn vertices_masked(&self, tile: Tile, style: &Style, mask_id: u32) -> Result<Vec<Vertex>> {
         style.validate()?;
+        if style.line_grade {
+            if !RoadNetworkMesh::can_group(self,style) || (style.symbol_passes.is_some() && mask_id!=0) {
+                return Err(crate::render_failure::RenderStyleConflict("line grade ordering requires compatible line-only source geometry").into());
+            }
+            let mut network=RoadNetworkMesh::default();
+            network.append_scene_masked(self,tile,style,mask_id)?;
+            return Ok(network.finish());
+        }
         if let Some(passes)=&style.symbol_passes {
             if mask_id!=0 || self.metadata.point_parts!=0 {return Err(crate::render_failure::RenderStyleConflict("symbol passes support line/polygon geometry without masks only").into());}
             return self.symbol_pass_vertices(tile,style,passes);
@@ -3134,39 +3148,38 @@ fn clip(mut a: [f64; 2], mut b: [f64; 2], pad: f64, size: u32) -> Option<([f64; 
     Some((a, b))
 }
 // Attribution uses only exact tags; preserve the palette chosen by each style.
+fn road_tag_value<'a>(item:&'a Item,key:&str)->Option<&'a serde_json::Value>{
+    item.properties.get("tags").and_then(|v|v.as_object()).and_then(|t|t.get(key))
+        .or_else(||item.properties.get(key))
+}
 fn road_tag<'a>(item: &'a Item, key: &str) -> &'a str {
-    item.properties
-        .get("tags")
-        .and_then(|v| v.as_object())
-        .and_then(|t| t.get(key))
-        .or_else(|| item.properties.get(key))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
+    road_tag_value(item,key).and_then(|v|v.as_str()).unwrap_or("")
 }
 fn affirmative(v: &str) -> bool {
-    !v.is_empty() && !matches!(v, "no" | "false" | "0")
+    !v.is_empty() && !matches!(v, "no" | "false" | "0" | "unknown" | "none" | "?")
+}
+fn tagged_grade(i:&Item,key:&str)->bool{
+    road_tag_value(i,key).is_some_and(|v|v.as_bool().unwrap_or_else(||v.as_i64()==Some(1)||v.as_str().is_some_and(affirmative)))
 }
 fn road_level(i: &Item) -> i8 {
-    road_tag(i, "layer")
-        .parse::<i8>()
-        .ok()
-        .filter(|n| (-5..=5).contains(n))
-        .unwrap_or(if affirmative(road_tag(i, "tunnel")) {
-            -1
-        } else if affirmative(road_tag(i, "bridge")) {
-            1
-        } else {
-            0
-        })
+    let explicit=road_tag_value(i,"layer").and_then(|v|v.as_i64().or_else(||v.as_str()?.parse().ok()))
+        .filter(|n|(-5..=5).contains(n)).map(|n|n as i8);
+    explicit.unwrap_or(match (tagged_grade(i,"tunnel"),tagged_grade(i,"bridge")) {
+        (true,false)=>-1,
+        (false,true)=>1,
+        // Missing or contradictory tags must not invent a vertical order.
+        _=>0,
+    })
 }
 fn road_appearance(i: &Item, base: &Style, z: u8) -> Style {
     let mut s = base.clone();
     let options = base.road_options.clone().unwrap_or_default();
-    let category = i
-        .properties
-        .get("category")
-        .and_then(|v| v.as_str())
-        .unwrap_or_else(|| road_tag(i, "highway"));
+    // A bridge is a characteristic of a highway, not a highway class.
+    // Generic classifications such as category=bridge must not reset the
+    // real motorway/primary/etc paint inherited from the approach.
+    let highway=road_tag(i,"highway");
+    let category=if !highway.is_empty() && highway!="no" {highway}
+        else {i.properties.get("category").and_then(|v|v.as_str()).unwrap_or("")};
     let class = match category {
         "motorway" => 1.28,
         "trunk" => 1.15,
@@ -3246,14 +3259,14 @@ fn road_appearance(i: &Item, base: &Style, z: u8) -> Style {
             s.stroke[3] *= 0.65;
         }
     }
-    if affirmative(road_tag(i, "tunnel")) {
+    if tagged_grade(i,"tunnel") {
         s.dash = Some([5., 4.]);
         s.stroke[3] *= 0.58;
         if let Some(c) = s.casing.as_mut() {
             c.color[3] *= 0.62;
         }
     }
-    if affirmative(road_tag(i, "bridge")) && z >= 14 && options.bridge_extra_px > 0. {
+    if tagged_grade(i,"bridge") && z >= 14 && options.bridge_extra_px > 0. {
         if let Some(c) = s.casing.as_mut() {
             c.width = (c.width + options.bridge_extra_px).min(24.);
         } else {
@@ -3273,9 +3286,20 @@ fn road_appearance(i: &Item, base: &Style, z: u8) -> Style {
 /// precede all interiors, across independently sourced road classes.
 #[derive(Default)]
 struct RoadLevelMesh {
+    ordered: Vec<Vertex>,
     outer: Vec<Vertex>,
     inner: Vec<Vertex>,
     arrows: Vec<Vertex>,
+}
+impl RoadLevelMesh {
+    fn flush_roads(&mut self){
+        // Move/retire previous buffers, do not retain their capacity after
+        // an independent same-level paint block.
+        for source in [&mut self.outer,&mut self.inner,&mut self.arrows]{
+            let mut moved=std::mem::take(source);
+            if self.ordered.is_empty(){self.ordered=moved;}else{self.ordered.append(&mut moved);}
+        }
+    }
 }
 #[derive(Default)]
 pub struct RoadNetworkMesh {
@@ -3287,7 +3311,7 @@ impl RoadNetworkMesh {
         self.count == 0
     }
     pub fn can_group(scene: &Scene, style: &Style) -> bool {
-        style.road_attributes
+        (style.road_attributes || style.line_grade)
             && scene.metadata.point_parts == 0
             && scene.metadata.polygon_parts == 0
     }
@@ -3303,16 +3327,82 @@ impl RoadNetworkMesh {
     ) -> Result<()> {
         style.validate()?;
         if !Self::can_group(scene, style) {
-            bail!("road grouping requires a line-only attributed scene");
+            return Err(crate::render_failure::RenderStyleConflict("line grade grouping requires a line-only attributed scene").into());
         }
         let [a, b, c, d] = tile.padded_bounds(style.geometry_padding());
-        let mut items: Vec<_> = scene
-            .tree
-            .locate_in_envelope_intersecting(&AABB::from_corners([a, b], [c, d]))
-            .filter(|i| i.visible_at(style, tile.z))
+        let capped=style.symbol_passes.is_some() || style.expressions.is_some();
+        let mut items: Vec<_> = scene.tree
+            .locate_in_envelope_intersecting(&AABB::from_corners([a,b],[c,d]))
+            .take(if capped{100_001}else{usize::MAX})
             .collect();
-        items.sort_unstable_by_key(|i| i.order);
-        self.add_items(&items, tile, &style.styled_at_zoom(tile.z), mask_id)
+        if capped && items.len()>100_000 {
+            return Err(crate::render_failure::RenderWorkLimit("geometry_budget","line grade feature budget exceeded").into());
+        }
+        items.retain(|i|i.visible_at(style,tile.z));
+        items.sort_unstable_by_key(|i|i.order);
+        let style=style.styled_at_zoom(tile.z);
+        if style.road_attributes {self.add_items(&items,tile,&style,mask_id)}
+        else {self.add_grade_items(&items,tile,&style,mask_id)}
+    }
+    /// Non-road transport lines retain their own stroke, casing, dash,
+    /// expression and ordered symbol-pass paint. Grade affects only paint
+    /// order, never road classification, widths or arrow generation.
+    fn add_grade_items(&mut self,items:&[&Item],tile:Tile,style:&Style,mask_id:u32)->Result<()> {
+        let mut levels:[Vec<&Item>;11]=std::array::from_fn(|_|Vec::new());
+        for item in items {levels[(road_level(item)+5) as usize].push(*item);}
+        let mut coordinate_work=0usize;
+        for (index,items) in levels.into_iter().enumerate(){
+            if items.is_empty(){continue;}
+            let mut mesh=Vec::new();
+            if let Some(passes)=&style.symbol_passes{
+                let mut paint=style.clone();paint.symbol_passes=None;
+                for pass in passes{
+                    if tile.z<pass.min_zoom||tile.z>pass.max_zoom{continue;}
+                    paint.fill=pass.fill;paint.stroke=pass.stroke;paint.width=pass.width;paint.dash=pass.dash;
+                    let stroke=paint.width>0.&&paint.stroke[3]>0.;
+                    if !stroke && paint.fill[3]==0.{continue;}
+                    let tolerance=paint.line_tolerance(tile.z)*metres_per_px(tile.z);
+                    for item in &items{
+                        if !pass.matches(&item.properties,tile.z){continue;}
+                        let Shape::Line(points)=&item.shape else {continue;};
+                        coordinate_work=coordinate_work.saturating_add(points.len());
+                        if coordinate_work>12_000_000{return Err(crate::render_failure::RenderWorkLimit("geometry_budget","line grade symbol pass coordinate budget exceeded").into());}
+                        if stroke{line(&mut mesh,&simplify_line(points,tolerance),tile,&paint);}
+                        if mesh.len().saturating_add(self.count)>MAX_VERTICES{return Err(crate::render_failure::RenderWorkLimit("road_budget","line grade vertex budget exceeded").into());}
+                    }
+                }
+            }else{
+                let tolerance=style.line_tolerance(tile.z)*metres_per_px(tile.z);
+                if let Some(c)=&style.casing{
+                    let mut outer=style.clone();outer.width=c.width;outer.stroke=c.color;outer.casing=None;
+                    for item in &items{
+                        if let Shape::Line(points)=&item.shape{line(&mut mesh,&simplify_line(points,tolerance),tile,&outer);}
+                        if mesh.len().saturating_add(self.count)>MAX_VERTICES{return Err(crate::render_failure::RenderWorkLimit("road_budget","line grade casing vertex budget exceeded").into());}
+                    }
+                }
+                let mut resolved=style.expressions.as_ref().map(|_|{let mut p=style.clone();p.expressions=None;p});
+                for item in &items{
+                    let Shape::Line(points)=&item.shape else {continue;};
+                    if let Some(p)=&mut resolved{
+                        let v=style.resolved_for_properties(&item.properties,tile.z);
+                        p.fill=v.fill;p.stroke=v.stroke;p.point=v.point;p.width=v.width;p.radius=v.radius;
+                    }
+                    let paint=resolved.as_ref().unwrap_or(style);
+                    let start=mesh.len();line(&mut mesh,&simplify_line(points,tolerance),tile,paint);
+                    mark_mask(&mut mesh[start..],mask_id,style.spatial_mask.as_ref().and_then(|m|m.inside_stroke));
+                    if mesh.len().saturating_add(self.count)>MAX_VERTICES{return Err(crate::render_failure::RenderWorkLimit("road_budget","line grade vertex budget exceeded").into());}
+                }
+            }
+            if !mesh.is_empty(){
+                // Keep the relative order of authored non-road layers at
+                // this same grade. Road intersections still share casings
+                // inside adjacent road runs.
+                let level=&mut self.levels[index];level.flush_roads();
+                self.count=self.count.saturating_add(mesh.len());
+                level.ordered.append(&mut mesh);
+            }
+        }
+        Ok(())
     }
     fn add_items(&mut self, items: &[&Item], tile: Tile, base: &Style, mask_id: u32) -> Result<()> {
         for i in items {
@@ -3328,6 +3418,10 @@ impl RoadNetworkMesh {
                 outer.width = c.width;
                 outer.stroke = c.color;
                 outer.casing = None;
+                if tagged_grade(i,"bridge") && tile.z>=14 && !outer.has_dash(){
+                    let opts=outer.line_options.get_or_insert_with(LineOptions::default);
+                    opts.cap=LineCap::Butt;
+                }
                 line(&mut batch.outer, &p, tile, &outer);
             }
             let start = batch.inner.len();
@@ -3364,6 +3458,7 @@ impl RoadNetworkMesh {
     pub fn finish(self) -> Vec<Vertex> {
         let mut mesh = Vec::with_capacity(self.count);
         for mut batch in self.levels {
+            mesh.append(&mut batch.ordered);
             mesh.append(&mut batch.outer);
             mesh.append(&mut batch.inner);
             mesh.append(&mut batch.arrows);

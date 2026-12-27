@@ -1300,6 +1300,7 @@
           "title": "Пешеходные дорожки и лестницы",
           "source_id": "paths",
           "style": {
+            "line_grade": true,
             "fill": [
               0,
               0,
@@ -1750,6 +1751,7 @@
           "title": "Железные дороги · OSM",
           "source_id": "railways",
           "style": {
+            "line_grade": true,
             "fill": [
               0,
               0,

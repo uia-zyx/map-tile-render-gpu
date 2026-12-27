@@ -576,6 +576,7 @@ fn entry(id: &str) -> Result<&'static Entry> {
         .context("unknown bundled symbol")
 }
 pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
+    if matches!(id.strip_prefix("overview-").unwrap_or(id),"railways"|"paths"){style.line_grade=true;}
     if urban_style::urban(preset){return urban_style::paint(preset,id,style);}
     if preset==Preset::SovietCivil{return heritage_style::paint(id,style);}
     if global_topo::global_topo(preset){return global_topo::paint(preset,id,style);}
@@ -698,6 +699,7 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
                 }
             }
             if !matches!(base.layers[*base.ids.get(id).context("unknown configured layer")?].cfg.kind,Kind::Raster|Kind::Hillshade) {
+                if matches!(id.strip_prefix("overview-").unwrap_or(id),"railways"|"paths"){style.line_grade=true;}
                 if heritage{heritage_style::paint(id,style)?;}else if global{
                     global_topo::paint(preset,id,style)?;
                     // Project creation first validates the primitive draft
