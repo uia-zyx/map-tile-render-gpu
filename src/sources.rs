@@ -1887,7 +1887,7 @@ mod tests {
     async fn postgis_detailed_polygon_stream_real_fixture_if_configured(){
         let Ok(dsn)=std::env::var("MAP_TILE_TEST_POSTGIS_DSN") else{eprintln!("skipping: configured PostGIS required");return;};
         let table=TableRef{id:"detail-polygons".into(),schema:"map_tile_test".into(),table:"wkb_detail_polygons".into(),geometry_column:"geom".into()};
-        let filter=FilterExpr::Lte{column:"id".into(),value:serde_json::json!(50002)};
+        let filter=FilterExpr::Lte{column:"id".into(),value:serde_json::json!(35001)};
         let tile=crate::tile::Tile::new(14,9903,5126).unwrap();
         let full=tile.lonlat_bounds(1200.);
         let wide=tile.lonlat_bounds(256.);
@@ -1899,14 +1899,14 @@ mod tests {
         let wide_ms=started.elapsed().as_secs_f64()*1000.;
         assert!(!data.cacheable&&data.bytes.is_empty()&&data.large_budget.is_some());
         let GeoJson::FeatureCollection(c)=&mut data.geojson else{panic!("collection")};
-        assert_eq!(c.features.len(),50002);
+        assert_eq!(c.features.len(),35001);
         let ids=c.features.iter().map(|f|f.property("id").unwrap().as_i64().unwrap()).collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(ids,(1..=50002).collect(),"all qualifying polygons retained");
+        assert_eq!(ids,(1..=35001).collect(),"all qualifying polygons retained");
         c.features.sort_by_cached_key(|f|serde_json::to_vec(f).unwrap());
         // Oracle pages are only test fixtures, joined before one normal
         // render; production never paints chunks separately.
         let mut expected=geojson::FeatureCollection{bbox:None,features:Vec::new(),foreign_members:None};
-        for (lo,hi) in [(0,12500),(12500,25001),(25001,37501),(37501,50002)]{
+        for (lo,hi) in [(0,12500),(12500,25001),(25001,35001)]{
             let range=FilterExpr::And{children:vec![
                 FilterExpr::Gt{column:"id".into(),value:serde_json::json!(lo)},
                 FilterExpr::Lte{column:"id".into(),value:serde_json::json!(hi)}]};
@@ -1932,6 +1932,12 @@ mod tests {
         let narrow_scene=crate::geometry::Scene::new_reserved(data.geojson,data.large_budget).unwrap();
         assert_eq!(actual,crate::cpu_raster::cpu(&narrow_scene.vertices(tile,&style).unwrap()),"test-only conservative tighter halo pixel parity");
         drop(narrow_scene);
+        // A rectangle contributes both a polygon and a ring. Do not lift
+        // the independent 100,000 component bound even at detailed zooms.
+        let component_filter=FilterExpr::Lte{column:"id".into(),value:serde_json::json!(50002)};
+        let components=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_detail_polygons","geom",full,Some((&table,Some(&component_filter))),None,None,false,None,None,Some(wide),true,LargeReadMode::DetailPolygon).await.err().unwrap();
+        assert_eq!(components.downcast_ref::<SourceFailure>().unwrap().0,SourceFailureKind::FeatureBudget);
+        assert!(components.to_string().contains("vertex/component budget"),"{components}");
         let too_many=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_detail_polygons","geom",full,Some((&table,None)),None,None,false,None,None,Some(wide),true,LargeReadMode::DetailPolygon).await.err().unwrap();
         assert_eq!(too_many.downcast_ref::<SourceFailure>().unwrap().0,SourceFailureKind::FeatureBudget);
         assert!(too_many.to_string().contains("compact feature/byte budget"),"{too_many}");
@@ -1940,7 +1946,7 @@ mod tests {
         let point_filter=FilterExpr::Lte{column:"id".into(),value:serde_json::json!(25001)};
         let forbidden=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_dense","geom",[37.,55.,38.,56.],Some((&points,Some(&point_filter))),None,None,false,None,None,None,true,LargeReadMode::DetailPolygon).await.err().unwrap();
         assert_eq!(forbidden.downcast_ref::<SourceFailure>().unwrap().0,SourceFailureKind::FeatureBudget);
-        eprintln!("DETAILED POLYGON STREAM EXACT PASS wide=50002 ms={wide_ms:.1}, narrow_test_only=25001 ms={narrow_ms:.1}; CPU pixel equality, hard count and point cap retained");
+        eprintln!("DETAILED POLYGON STREAM EXACT PASS wide=35001 ms={wide_ms:.1}, narrow_test_only=25001 ms={narrow_ms:.1}; CPU pixel equality, hard count and point cap retained");
     }
 
     #[tokio::test]
