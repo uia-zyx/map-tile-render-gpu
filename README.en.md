@@ -160,3 +160,7 @@ Operator process/container environment `MAP_FEATURE_INFO_COLUMNS` allows up to 1
 Studio's combined map explicitly sends `recover_sources: true` in its POST composite request. A configured PostGIS connection outage, missing table/geometry column, incompatible saved filter or source feature/byte/vertex budget omits only that layer while rendering remaining layers as one PNG in original order. A dependent target is also omitted if its required mask fails, including inverted masks. Invalid request, authorization/permission, unknown renderer, projection and raster failures remain strict.
 
 Partial PNGs carry `X-Map-Partial: true`, `X-Map-Diagnostic: <id>` and `Cache-Control: no-store` and are never inserted into the full-tile cache. `GET /api/projects/<project>/diagnostics/<id>` returns safe layer/source codes scoped to the current snapshot (32 reports for 60 seconds). Studio shows partial map warnings, inline layer badges and source/mask details. Explicit Retry sends `fresh: true`, bypassing the exact PNG and PostGIS bytes caches. All failed layers produce a clearly marked transparent partial PNG, distinct from a genuinely empty tile. Ordinary GET, WMS, XYZ ZIP and native metatile routes remain strict; no partial Studio PNG enters export. Public sample recovery is disabled.
+
+### Map address search
+
+Optional address/place lookup through a self-hosted or authorized Nominatim-compatible service. [Configuration and limits](docs/place-search.md).

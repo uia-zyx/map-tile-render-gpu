@@ -331,3 +331,7 @@ for raster-containing renders so old unversioned PNGs cannot hide source edits.
 `/healthz` exposes aggregate counts without source paths. Public viewer is
 excluded. Derived contour/elevation-vector indexing and analysis-tool windows
 remain separate work; this cache does not invent elevation from RGB imagery.
+
+### Поиск адресов на карте
+
+Опциональный поиск по адресу или названию через собственный либо авторизованный Nominatim-совместимый сервис. [Настройка и ограничения](docs/place-search.md).
