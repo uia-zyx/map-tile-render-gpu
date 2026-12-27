@@ -74,7 +74,8 @@ jobs:
           evidence="$dir/evidence"
           scripts=../tests/fixtures/regional/full
           docker compose -f compose.import.yml --env-file .env --env-file .env.local up -d --wait db
-          docker compose -f compose.import.yml --env-file .env --env-file .env.local run --build --rm importer
+          docker compose -f compose.import.yml --env-file .env --env-file .env.local run --build --rm importer | tee "$dir/import.log"
+          test "$(grep -c '^Post-import ANALYZE planet_osm_' "$dir/import.log")" -eq 3
           generation=$(docker compose --env-file .env --env-file .env.local exec -T db psql -XAt -U postgres -d regional -c "SELECT manifest->>'generation' FROM region_control.active")
           [[ "$generation" =~ ^[a-f0-9]{16}$ ]]
           echo "REGIONAL_GENERATION=$generation" >> "$GITHUB_ENV"
@@ -96,6 +97,40 @@ jobs:
           managed_sql "$scripts/sites.sql" -At > "$evidence/sites.json"
           managed_sql "$scripts/study-sites.sql" -At > "$evidence/study-sites.json"
           python3 -c 'import json,sys; assert len(json.load(open(sys.argv[1])))==2' "$evidence/sites.json"
+      - name: Post-import maintenance and actual PostGIS planning evidence
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/full-region/evidence"
+          db() { docker compose --env-file .env --env-file .env.local exec -T db "$@"; }
+          state() { db psql -XAt -U postgres -d regional -c 'SELECT manifest FROM region_control.active'; }
+          inventory() { db psql -XAt -U postgres -d regional -c "SELECT relname,relkind FROM pg_class WHERE relnamespace='map_region_$REGIONAL_GENERATION'::regnamespace ORDER BY 1,2"; }
+          state > "$evidence/maintenance-state-before.json"
+          inventory > "$evidence/maintenance-inventory-before.txt"
+          # Exact actual rows/count/checksum for selected test queries, not whole-table rewrites.
+          for phase in before after; do
+            db sh /app/postgis-maintenance.sh report | tee "$evidence/maintenance-$phase.txt"
+            db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$REGIONAL_GENERATION" -f - < maintenance-plans.sql | tee "$evidence/maintenance-plans-$phase.txt"
+            if [[ "$phase" == before ]]; then
+              # A competing advisory lock must refuse maintenance.
+              db psql -X -U postgres -d regional -c 'SELECT pg_advisory_lock(726592031); SELECT pg_sleep(6)' > "$evidence/maintenance-lock.txt" &
+              lockpid=$!
+              for i in {1..20}; do
+                [[ "$(db psql -XAt -U postgres -d regional -c "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objid=726592031 AND granted")" == 1 ]] && break
+                sleep .2
+              done
+              if db sh /app/postgis-maintenance.sh analyze > "$evidence/maintenance-busy.txt" 2>&1; then exit 1; fi
+              grep 'already running' "$evidence/maintenance-busy.txt"
+              wait "$lockpid"
+              db sh /app/postgis-maintenance.sh analyze | tee "$evidence/maintenance-analyze.txt"
+            fi
+          done
+          state | cmp - "$evidence/maintenance-state-before.json"
+          inventory | cmp - "$evidence/maintenance-inventory-before.txt"
+          grep 'has_valid_full_spatial_gist' "$evidence/maintenance-after.txt"
+          grep '^ROWS|' "$evidence/maintenance-plans-before.txt" > "$evidence/maintenance-rows-before.txt"
+          grep '^ROWS|' "$evidence/maintenance-plans-after.txt" | cmp - "$evidence/maintenance-rows-before.txt"
+          test "$(wc -l < "$evidence/maintenance-rows-before.txt")" -eq 4
+          echo "POST-IMPORT MAINTENANCE PRESERVED MANIFEST, INVENTORY AND QUERY RESULTS"
       - name: Real full region CPU maps and cartographic classes
         run: |
           set -euo pipefail

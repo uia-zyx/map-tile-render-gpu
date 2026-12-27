@@ -53,7 +53,7 @@ jobs:
             server_compose exec -T db sh /app/resource-profile.sh profile | tee "$results/$name-profile.txt"
             sql -c "SELECT name,setting,COALESCE(unit,'') FROM pg_settings WHERE name IN
               ('shared_buffers','effective_cache_size','work_mem','maintenance_work_mem','autovacuum_work_mem',
-              'random_page_cost','effective_io_concurrency','max_parallel_workers',
+              'random_page_cost','effective_io_concurrency','max_connections','max_parallel_workers',
               'max_parallel_workers_per_gather','max_parallel_maintenance_workers',
               'fsync','full_page_writes','synchronous_commit','autovacuum') ORDER BY name" | tee "$results/$name-settings.txt"
             python3 verify_postgres_profile.py "$results/$name-profile.txt" "$results/$name-settings.txt"
@@ -72,6 +72,16 @@ jobs:
           record_profile override
           grep -qx 'shared_buffers=192MB' "$results/override-profile.txt"
           grep -qx 'work_mem=3MB' "$results/override-profile.txt"
+          sql -c "SELECT id FROM profile_sentinel" | grep -qx 42
+          grep -qx 'max_connections=50' "$results/automatic-profile.txt"
+          # User-requested ceiling must be effective after DB-only restart,
+          # preserving data and keeping automatic work_mem bounded.
+          unset REGION_PG_WORK_MEM
+          export REGION_PG_MAX_CONNECTIONS=800
+          server_compose up -d --wait --force-recreate db
+          record_profile connections800
+          grep -qx 'max_connections=800' "$results/connections800-profile.txt"
+          grep -qx 'work_mem=1MB' "$results/connections800-profile.txt"
           sql -c "SELECT id FROM profile_sentinel" | grep -qx 42
           sql -c "SELECT bool_and(source='command line') FROM pg_settings WHERE name IN ('shared_buffers','work_mem','effective_cache_size','random_page_cost')" | grep -qx t
       - uses: actions/upload-artifact@v4

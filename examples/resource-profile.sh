@@ -83,17 +83,22 @@ calculate() {
   work="$(bounded "$((budget/4096))" 1 8)MB"
   maintenance="$(bounded "$((budget/32))" 16 512)MB"
   autovacuum="$(bounded "$((budget/128))" 8 128)MB"
-  parallel=$(bounded "$((cpu/2))" 0 4)
+  parallel=$(bounded "$((cpu/2))" 0 6)
+  # The shared machine still needs CPU for the renderer and OS. On small
+  # RAM limits retain conservative parallelism even with many exposed cores.
+  [ "$budget" -ge 8192 ] || parallel=$(bounded "$parallel" 0 2)
   gather=0
   [ "$cpu" -lt 4 ] || gather=1
+  if [ "$cpu" -ge 8 ] && [ "$budget" -ge 8192 ]; then gather=2; fi
   parallel_maintenance=$(bounded "$((cpu/4))" 0 2)
   cache=$(bounded "$((budget/8))" 32 4096)
   threads=$(bounded "$((cpu/2))" 1 8)
+  connections=$(bounded "$((cpu*4+32))" 50 100)
   profile=${REGION_PG_PROFILE:-auto}
   storage=${REGION_PG_STORAGE:-generic}
   case "$profile" in
     auto) ;;
-    legacy) shared=256MB; effective=1GB; work=4MB; maintenance=128MB; autovacuum=128MB; parallel=8; gather=2; parallel_maintenance=2;;
+    legacy) connections=100; shared=256MB; effective=1GB; work=4MB; maintenance=128MB; autovacuum=128MB; parallel=8; gather=2; parallel_maintenance=2;;
     *) echo "REGION_PG_PROFILE must be auto or legacy" >&2; exit 2;;
   esac
   case "$storage" in
@@ -104,6 +109,17 @@ calculate() {
   esac
   shared=$(pick "${REGION_PG_SHARED_BUFFERS:-auto}" "$shared")
   effective=$(pick "${REGION_PG_EFFECTIVE_CACHE_SIZE:-auto}" "$effective")
+  connections=$(pick "${REGION_PG_MAX_CONNECTIONS:-auto}" "$connections")
+  case "$connections" in ''|0*|*[!0-9]*) echo "REGION_PG_MAX_CONNECTIONS must be auto or integer 20..800" >&2; exit 2;; esac
+  [ "${#connections}" -le 3 ] && [ "$connections" -ge 20 ] && [ "$connections" -le 800 ] || { echo "REGION_PG_MAX_CONNECTIONS must be 20..800" >&2; exit 2; }
+  # work_mem is per sort/hash operator per worker, not per connection.
+  # Limit automatic work_mem further when a high connection ceiling is explicit.
+  if [ "$connections" -gt 100 ] && [ "$profile" = auto ]; then
+    work="$(bounded "$((budget/(connections*4)))" 1 "${work%MB}")MB"
+    if [ "$connections" -gt 400 ] && [ "$budget" -lt 8192 ]; then
+      echo "Warning: high max_connections with less than 8 GiB; limit active clients" >&2
+    fi
+  fi
   work=$(pick "${REGION_PG_WORK_MEM:-auto}" "$work")
   maintenance=$(pick "${REGION_PG_MAINTENANCE_WORK_MEM:-auto}" "$maintenance")
   autovacuum=$(pick "${REGION_PG_AUTOVACUUM_WORK_MEM:-auto}" "$autovacuum")
@@ -115,7 +131,7 @@ calculate() {
 }
 print_profile() {
   printf '%s\n' "profile=$profile" "storage=$storage" "effective_memory_mib=$memory" "effective_cpu_count=$cpu" \
-    "shared_buffers=$shared" "effective_cache_size=$effective" "work_mem=$work" \
+    "max_connections=$connections" "shared_buffers=$shared" "effective_cache_size=$effective" "work_mem=$work" \
     "maintenance_work_mem=$maintenance" "autovacuum_work_mem=$autovacuum" \
     "random_page_cost=$cost" "effective_io_concurrency=$io" "max_parallel_workers=$parallel" \
     "max_parallel_workers_per_gather=$gather" "max_parallel_maintenance_workers=$parallel_maintenance" \
@@ -137,7 +153,7 @@ case "${1:-}" in
     echo "Regional PostgreSQL effective profile (explicit environment overrides applied):" >&2
     print_profile >&2
     exec /usr/local/bin/docker-entrypoint.sh "$@" \
-      -c "shared_buffers=$shared" -c "effective_cache_size=$effective" -c "work_mem=$work" \
+      -c "max_connections=$connections" -c "shared_buffers=$shared" -c "effective_cache_size=$effective" -c "work_mem=$work" \
       -c "maintenance_work_mem=$maintenance" -c "autovacuum_work_mem=$autovacuum" \
       -c "random_page_cost=$cost" -c "effective_io_concurrency=$io" \
       -c "max_parallel_workers=$parallel" -c "max_parallel_workers_per_gather=$gather" \

@@ -24,8 +24,8 @@ class ResourceProfile(unittest.TestCase):
             observed=tuple(int(p[k].removesuffix("MB")) for k in (
                 "shared_buffers","effective_cache_size","work_mem","maintenance_work_mem","import_cache_mib"))
             self.assertEqual(observed, expected)
-            self.assertEqual(p["max_parallel_workers"],"4")
-            self.assertEqual(p["max_parallel_workers_per_gather"],"1")
+            self.assertEqual(p["max_parallel_workers"],"6" if mem >= 8192 else "2")
+            self.assertEqual(p["max_parallel_workers_per_gather"],"2" if mem >= 8192 else "1")
             self.assertEqual(p["import_threads"],"8")
         self.assertEqual(profile(262144,128)["shared_buffers"],"4096MB")
         self.assertEqual(profile(1024,1)["max_parallel_workers"],"0")
@@ -42,6 +42,18 @@ class ResourceProfile(unittest.TestCase):
         self.assertEqual(p["effective_io_concurrency"],"100")
         self.assertEqual(profile(4096,2,REGION_PG_STORAGE="hdd")["random_page_cost"],"4.0")
         self.assertEqual(profile(4096,2,REGION_PG_STORAGE="ssd")["random_page_cost"],"1.1")
+
+    def test_high_connection_override_does_not_expand_work_mem(self):
+        p=profile(12288,12,REGION_PG_MAX_CONNECTIONS="800")
+        self.assertEqual(p["max_connections"],"800")
+        self.assertEqual(p["work_mem"],"3MB")
+        self.assertEqual(profile(12288,12)["max_connections"],"80")
+        self.assertEqual(profile(4096,2,REGION_PG_MAX_CONNECTIONS="800")["work_mem"],"1MB")
+        self.assertEqual(profile(32768,16,REGION_PG_MAX_CONNECTIONS="800",REGION_PG_WORK_MEM="3MB")["work_mem"],"3MB")
+        self.assertEqual(profile(4096,2)["max_connections"],"50")
+        for bad in ["0","801","-1","1.5","x","00080","080"]:
+            with self.assertRaises(subprocess.CalledProcessError):
+                profile(8192,8,REGION_PG_MAX_CONNECTIONS=bad)
 
     def test_invalid_inputs(self):
         for memory,cpu,env in [(0,2,{}),(128,2,{}),(4096,0,{}),("invalid",2,{}),

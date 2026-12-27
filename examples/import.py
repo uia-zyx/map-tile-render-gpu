@@ -179,8 +179,30 @@ def ensure_reader(cur,password):
         cur.execute(sql.SQL("CREATE ROLE region_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD {}").format(sql.Literal(password)))
         cur.execute("ALTER ROLE region_reader SET default_transaction_read_only TO on")
 
+def analyze_active_generation(conn,g,deadline,target):
+    """Refresh planner statistics, not indexes or data. After successful cutover,
+    while still holding import's session advisory lock. Timeout/failure is visible
+    but cannot invalidate already-published data; manual maintenance can retry."""
+    schema=schemas(g)[3]
+    for table in ("planet_osm_point","planet_osm_line","planet_osm_polygon"):
+        seconds=min(900,deadline-time.monotonic())
+        if seconds<=0:
+            print("Post-import ANALYZE deferred: job time budget exhausted; use postgis-maintenance.sh analyze",flush=True)
+            return
+        started=time.monotonic()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT set_config('statement_timeout',%s,true), set_config('lock_timeout','2s',true), set_config('default_statistics_target',%s,true)",(str(max(1,int(seconds*1000))),str(target)))
+                cur.execute(sql.SQL("ANALYZE {}.{}").format(sql.Identifier(schema),sql.Identifier(table)))
+            conn.commit()
+            print("Post-import ANALYZE",table,"seconds",round(time.monotonic()-started,3),flush=True)
+        except psycopg2.Error as exc:
+            conn.rollback()
+            print("Post-import ANALYZE deferred",table,exc.pgcode or type(exc).__name__,"; use postgis-maintenance.sh analyze",flush=True)
+
 def main():
     mode,manual,settings=settings_from_env()
+    analyze_target=bounded_int(os.environ.get("REGION_PG_ANALYZE_STATISTICS_TARGET","250"),"REGION_PG_ANALYZE_STATISTICS_TARGET",100,1000)
     phase_start=time.monotonic();timings={}
     def phase(name):
         nonlocal phase_start
@@ -373,6 +395,7 @@ def main():
                 cur.execute("DELETE FROM region_control.staged WHERE generation=%s",(g,))
                 conn.commit();active_committed=True
                 publish_pointer(g)
+                analyze_active_generation(conn,g,deadline,analyze_target)
                 print("Ready generation",g,"mode","direct","bounds",bbox,"terrain",terrain.get("coverage_fraction"),"stage_seconds",json.dumps(timings),flush=True)
                 # Retire only old managed data. A stale renderer should be
                 # stopped before importing; launcher does so.

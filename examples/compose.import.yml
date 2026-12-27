@@ -9,6 +9,8 @@ services:
     entrypoint: ["/bin/sh", "/app/resource-profile.sh"]
     command: ["postgres"]
     environment:
+      REGION_PG_MAX_CONNECTIONS: "${REGION_PG_MAX_CONNECTIONS:-auto}"
+      REGION_PG_ANALYZE_STATISTICS_TARGET: "${REGION_PG_ANALYZE_STATISTICS_TARGET:-250}"
       REGION_PG_PROFILE: "${REGION_PG_PROFILE:-auto}"
       REGION_PG_STORAGE: "${REGION_PG_STORAGE:-generic}"
       REGION_PG_SHARED_BUFFERS: "${REGION_PG_SHARED_BUFFERS:-auto}"
@@ -27,6 +29,8 @@ services:
     volumes:
       - regional_database:/var/lib/postgresql/data
       - ./resource-profile.sh:/app/resource-profile.sh:ro
+      - ./postgis-maintenance.sh:/app/postgis-maintenance.sh:ro
+      - ./postgis-maintenance.sql:/app/postgis-maintenance.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d regional"]
       interval: 3s
@@ -43,6 +47,7 @@ services:
         condition: service_healthy
     environment:
       HOME: /tmp
+      REGION_PG_ANALYZE_STATISTICS_TARGET: "${REGION_PG_ANALYZE_STATISTICS_TARGET:-250}"
       PGHOST: db
       PGPORT: "5432"
       PGDATABASE: regional
