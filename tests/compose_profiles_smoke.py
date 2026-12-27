@@ -211,6 +211,14 @@ def validate(root_dir,example):
         assert selected==expected|{service}, (service,selected)
         assert environment(all_services[service])["MAP_CPU_THREADS"]=="3"
     assert environment(default["renderer"])["MAP_CPU_THREADS"]=="3"
+    assert environment(default["renderer"])["MAP_RENDER_SOURCE_FANOUT"]=="auto"
+    prior_fanout=env.get("MAP_RENDER_SOURCE_FANOUT")
+    env["MAP_RENDER_SOURCE_FANOUT"]="4"
+    try:
+        assert environment(config(file)["services"]["renderer"])["MAP_RENDER_SOURCE_FANOUT"]=="4"
+    finally:
+        if prior_fanout is None:env.pop("MAP_RENDER_SOURCE_FANOUT")
+        else:env["MAP_RENDER_SOURCE_FANOUT"]=prior_fanout
     if example:
         import_file=root_dir/"compose.import.yml"
         import_config=config(import_file)
@@ -226,9 +234,21 @@ def validate(root_dir,example):
             "REGION_PG_SHARED_BUFFERS":"192MB","REGION_PG_EFFECTIVE_CACHE_SIZE":"2GB",
             "REGION_PG_WORK_MEM":"6MB","REGION_PG_MAINTENANCE_WORK_MEM":"96MB",
             "REGION_PG_RANDOM_PAGE_COST":"2.5","REGION_PG_EFFECTIVE_IO_CONCURRENCY":"8",
-            "REGION_PG_PROFILE":"auto","REGION_PG_STORAGE":"generic",
+            "REGION_PG_PROFILE":"auto","REGION_PG_STORAGE":"nvme",
             "REGION_PG_AUTOVACUUM_WORK_MEM":"auto"}.items():
             assert db_env[key]==value,(key,db_env[key])
+        # The shipped profile defaults to NVMe; portable deployments can
+        # explicitly select generic storage, with identical DB config in both files.
+        prior_storage=env.get("REGION_PG_STORAGE")
+        env["REGION_PG_STORAGE"]="generic"
+        try:
+            portable_import=config(import_file)["services"]["db"]
+            portable_serve=config(file)["services"]["db"]
+            assert portable_import==portable_serve
+            assert environment(portable_serve)["REGION_PG_STORAGE"]=="generic"
+        finally:
+            if prior_storage is None:env.pop("REGION_PG_STORAGE")
+            else:env["REGION_PG_STORAGE"]=prior_storage
         profile_mount=[v for v in default["db"]["volumes"] if v["target"]=="/app/resource-profile.sh"]
         assert len(profile_mount)==1 and profile_mount[0]["read_only"]
         assert Path(profile_mount[0]["source"])==root_dir/"resource-profile.sh"

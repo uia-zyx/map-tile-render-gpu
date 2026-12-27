@@ -122,14 +122,14 @@ with tempfile.TemporaryDirectory() as work:
             if result is None:result=p
             assert result==p;times.append(elapsed)
         return result,statistics.median(times)
-    with server(root,batch=0,fanout='2') as base:
+    with server(root,batch=0,fanout='auto') as base:
         install(base,scope2,[source('src','parent_base')],nodes2)
         independent=render(base,scope2,18,['a','b'])[0]
         install(base,perf,[source('src','parent_base')],fan_nodes)
         fan_oracle,baseline=fan_bench(base,2)
-    with server(root,batch=0,fanout='auto') as base:
+    with server(root,batch=0,fanout='4') as base:
         after_png,after_ms=fan_bench(base,4);assert after_png==fan_oracle
-        print('SOURCE FANOUT NATIVE: ordered exact PNG, 8 spatial reads each; median 2->4 tasks ms',round(baseline,2),round(after_ms,2),flush=True)
+        print('SOURCE FANOUT NATIVE: ordered exact PNG, 8 spatial reads each; median auto(2)->explicit(4) tasks ms',round(baseline,2),round(after_ms,2),flush=True)
     with server(root,batch=1) as base:
         before=health(base,scope2);native=stats('parent_base','group')
         with held(.9):

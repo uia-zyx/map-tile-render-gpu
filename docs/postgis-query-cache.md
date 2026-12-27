@@ -114,9 +114,11 @@ CI использует реальный PostGIS с read-only ролью и `pg_
 
 ### Interactive source concurrency
 
-`MAP_RENDER_SOURCE_FANOUT=auto` allows 2–4 parallel source preparations on
-ordinary PostGIS previews at z12 and above, while retaining configured paint
-order. The limit is capped by the maximum admitted HTTP tile count so the
+`MAP_RENDER_SOURCE_FANOUT=auto` keeps two parallel source preparations (the safe default).
+An explicit `3` or `4` can widen ordinary PostGIS previews at z12 and above,
+while retaining configured paint order. The native eight-source fixture measured
+120.08 ms median with two tasks and 364.86 ms with four: more parallel work is
+not a general speed improvement; use opt-in only after measuring your own workload. The limit is capped by the maximum admitted HTTP tile count so the
 existing eight source-work slots cannot be multiplied. Wide/overview, WMS,
 metatile, raster, masks, drawing-overlay and public-viewer paths retain their
 previous two-source window. Set it to `2`, `3` or `4` to cap selective

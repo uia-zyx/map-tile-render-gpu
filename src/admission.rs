@@ -216,10 +216,10 @@ pub(crate) fn global() -> Arc<Admission> {
 pub(crate) fn active_limit() -> usize { global().config.active }
 /// Keep the process's existing eight-source work ceiling across the maximum
 /// number of admitted interactive tiles. Wide views and non-native sources
-/// remain at two; only selective, ordinary PostGIS previews may increase.
+/// remain at two; only explicitly opted-in selective PostGIS previews may increase.
 fn fanout(config:Config,zoom:u8,eligible:bool)->usize{
     if !eligible||zoom<12{return 2;}
-    config.source_fanout.unwrap_or(4).min(8/config.active).clamp(2,4)
+    config.source_fanout.unwrap_or(2).min(8/config.active).clamp(2,4)
 }
 pub(crate) fn source_fanout(zoom:u8,eligible:bool)->usize{
     let queue=global();
@@ -366,11 +366,17 @@ mod tests {
             let config=Config{active:n,..Default::default()};
             assert_eq!(fanout(config,11,true),2);
             assert_eq!(fanout(config,18,false),2);
-            assert!(fanout(config,18,true)*n<=8);
+            assert_eq!(fanout(config,18,true),2);
+            for explicit in [3,4]{
+                let requested=Config{source_fanout:Some(explicit),..config};
+                assert!(fanout(requested,18,true)*n<=8);
+            }
         }
         let config=Config{source_fanout:Some(2),..Default::default()};
         assert_eq!(fanout(config,18,true),2);
-        assert_eq!(fanout(Config::default(),18,true),4);
+        assert_eq!(fanout(Config::default(),18,true),2);
+        assert_eq!(fanout(Config{source_fanout:Some(3),..Default::default()},18,true),3);
+        assert_eq!(fanout(Config{source_fanout:Some(4),..Default::default()},18,true),4);
     }
     #[tokio::test]
     async fn bounded_queue_reserves_interactive_capacity_and_recovers() {
