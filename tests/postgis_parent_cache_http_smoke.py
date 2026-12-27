@@ -262,17 +262,31 @@ with tempfile.TemporaryDirectory() as work:
     draft={**ibody,'layers':[{'id':'a','style':{'point':[0,0,1,1],'radius':7,'generalize':False}}]}
     before=stats();blue,hit=final_tile(draft,ipath);assert hit=='MISS' and blue!=static and stats()==before
     assert json.loads(get(base,imported+'/healthz'))['postgis_query_cache']['exact_disk']['hits']>=1
-    proc.terminate();proc.wait(10);proc=boot();before=stats()
+    # Correlate a cold miss, actual admission and warm hit WITHIN one process;
+    # diagnostic keys are intentionally process salted, never persistent file names.
+    before=stats();assert final_tile(ibody,ipath)==(static,'HIT') and stats()==before
+    def read_events():
+     log.seek(0)
+     return [json.loads(line)['fields'] for line in log if line.startswith('{') and 'map_observability' in line]
+    proc.terminate();proc.wait(10);first_events=read_events()
+    proc=boot();before=stats()
     assert final_tile(draft,ipath)==(blue,'MISS') and stats()==before
     time.sleep(2.5);before=stats();assert final_tile(ibody,ipath)==(static,'HIT') and stats()==before
-    log.seek(0)
-    events=[json.loads(line)['fields'] for line in log if line.startswith('{') and 'map_observability' in line]
-    lookups=[e for e in events if e.get('message')=='composite_cache_lookup']
-    assert any(e.get('reason')=='draft_override' and e.get('outcome')=='bypass' and e.get('tile_z')==18 for e in lookups),lookups[-5:]
-    by_key={e['key_id'] for e in lookups if e.get('outcome')=='miss' and e.get('key_id')}
-    assert any(e.get('key_id') in by_key and e.get('outcome')=='hit' for e in lookups),lookups[-5:]
-    assert any(e.get('message')=='postgis_raw_cache_admission' and e.get('reason')=='source_quota' for e in events)
-    assert any(e.get('message')=='composite_cache_admission' and e.get('reason')=='stored' for e in events)
+    second_events=read_events()[len(first_events):]
+    def viewport(e):
+     return (e.get('tile_z'),e.get('tile_x'),e.get('tile_y'),e.get('tile_span'))==(18,xx,yy,1)
+    first_lookup=[e for e in first_events if e.get('message')=='composite_cache_lookup' and viewport(e)]
+    second_lookup=[e for e in second_events if e.get('message')=='composite_cache_lookup' and viewport(e)]
+    for lookups in (first_lookup,second_lookup):
+     assert any(e.get('reason')=='draft_override' and e.get('outcome')=='bypass' and e.get('key_id')==0 for e in lookups),lookups[-5:]
+    missed=next(e for e in first_lookup if e.get('outcome')=='miss' and e.get('key_id'))
+    key_id=missed['key_id']
+    assert any(e.get('key_id')==key_id and e.get('outcome')=='hit' and e.get('lineage')=='parent' and e.get('cache_level')=='disk' for e in first_lookup),first_lookup[-5:]
+    assert any(e.get('message')=='composite_cache_admission' and e.get('key_id')==key_id and e.get('reason')=='stored' and viewport(e) for e in first_events)
+    assert any(e.get('key_id') not in (0,key_id) and e.get('outcome')=='hit' and e.get('lineage')=='parent' and e.get('cache_level')=='disk' for e in second_lookup),second_lookup[-5:]
+    assert any(e.get('message')=='postgis_raw_cache_admission' and e.get('reason')=='source_quota' and e.get('payload_bytes',0)>e.get('source_limit',0) for e in first_events)
+    for events in (first_events,second_events):
+     assert any(e.get('message')=='layer_stage' and e.get('stage')=='postgis_source' and e.get('outcome')=='exact_disk_hit' for e in events)
     print('EXACT MANAGED DISK PASS: raw over RAM quota, draft recolor and cold restart zero SQL, unlimited reserve enabled; cache diagnostics confirmed')
     # Another generation is already active. Old process must not serve its
     # formerly cached completed image even though the old schema still exists.
