@@ -8,7 +8,7 @@ binary=pathlib.Path(sys.argv[1]).resolve();db=sys.argv[2];lon,lat=37.6031,54.203
 
 def xy(z):return int((lon+180)/360*(1<<z)),int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*(1<<z))
 def stats(table,operation=None):
-    sql=f"SELECT COALESCE(sum(calls),0)::bigint FROM pg_stat_statements WHERE query LIKE '%WITH search AS MATERIALIZED%' AND query LIKE '%{table}%' AND query NOT LIKE '%pg_stat_statements%'"
+    sql=f"SELECT COALESCE(sum(calls),0)::bigint FROM pg_stat_statements WHERE query ~ 'WITH search AS (NOT )?MATERIALIZED' AND query LIKE '%{table}%' AND query NOT LIKE '%pg_stat_statements%'"
     if operation=='parent':sql+=" AND query LIKE '%ST_XMin(Box3D%'"
     # pg_stat_statements normalizes the literal '_query_members' key to
     # a parameter. Count the speculative CTE structure, not literal values.

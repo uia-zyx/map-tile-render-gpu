@@ -8,7 +8,7 @@ lon,lat=37.6031,54.2031
 
 def xy(z):return int((lon+180)/360*(1<<z)),int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*(1<<z))
 def stats(exact_only=False):
- sql="SELECT COALESCE(sum(calls),0) FROM pg_stat_statements WHERE query LIKE '%WITH search AS MATERIALIZED%' AND query NOT LIKE '%pg_stat_statements%'"
+ sql="SELECT COALESCE(sum(calls),0) FROM pg_stat_statements WHERE query ~ 'WITH search AS (NOT )?MATERIALIZED' AND query NOT LIKE '%pg_stat_statements%'"
  if exact_only:sql+=" AND query NOT LIKE '%ST_XMin(Box3D%'"
  return int(subprocess.check_output(['docker','exec',container,'psql','-XAt','-U','postgres','-d','map_test','-c',sql]).strip())
 

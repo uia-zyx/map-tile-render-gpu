@@ -26,7 +26,7 @@ def request(path,body=None):
     with urllib.request.urlopen(req,timeout=180) as r:return r.headers,r.read()
 def obj(path):return json.loads(request(path)[1])
 def health():return obj(project+'/healthz')['postgis_query_cache']
-def sql_calls():return int(subprocess.check_output(['docker','exec',a.db,'psql','-XAt','-U','postgres','-d','regional','-c',"SELECT COALESCE(sum(calls),0)::bigint FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND userid=(SELECT oid FROM pg_roles WHERE rolname='region_reader') AND query LIKE '%WITH search AS MATERIALIZED%' AND query LIKE '%planet_osm_%'"],text=True).strip())
+def sql_calls():return int(subprocess.check_output(['docker','exec',a.db,'psql','-XAt','-U','postgres','-d','regional','-c',"SELECT COALESCE(sum(calls),0)::bigint FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND userid=(SELECT oid FROM pg_roles WHERE rolname='region_reader') AND query ~ 'WITH search AS (NOT )?MATERIALIZED' AND query LIKE '%planet_osm_%'"],text=True).strip())
 
 def timings(rid):
     log=subprocess.check_output(['docker','logs',a.renderer],stderr=subprocess.STDOUT,text=True);scene=[];full=None;vector=[];cache=[]

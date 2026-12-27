@@ -2170,8 +2170,8 @@ mod tests {
         }
         async fn spatial_calls(client: &Option<tokio_postgres::Client>) -> Option<i64> {
             if let Some(client) = client {
-                let row=client.query_one("SELECT COALESCE(sum(calls),0)::bigint FROM public.pg_stat_statements WHERE dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()) AND userid=(current_user::regrole)::oid AND query LIKE $1 AND query LIKE $2",
-                    &[&"%WITH search AS MATERIALIZED%",&"%\"map_tile_test\".\"places\"%"]).await.unwrap();
+                let row=client.query_one("SELECT COALESCE(sum(calls),0)::bigint FROM public.pg_stat_statements WHERE dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()) AND userid=(current_user::regrole)::oid AND query ~ $1 AND query LIKE $2",
+                    &[&"WITH search AS (NOT )?MATERIALIZED",&"%\"map_tile_test\".\"places\"%"]).await.unwrap();
                 Some(row.get(0))
             } else {
                 None

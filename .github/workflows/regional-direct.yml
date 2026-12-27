@@ -114,7 +114,7 @@ jobs:
           # index, no added indexes. Full engine CTE checked by Rust CI.
           docker compose exec -T db psql -XAt -U postgres -d regional -c "
           PREPARE bbox_probe(float8,float8,float8,float8,int,text,text) AS
-          WITH search AS MATERIALIZED (
+          WITH search AS NOT MATERIALIZED (
             SELECT ST_Transform(CASE WHEN \$5::integer IN (4326,3857)
               THEN ST_MakeEnvelope(\$1::float8,\$2::float8,\$3::float8,\$4::float8,4326)
               ELSE ST_Segmentize(ST_MakeEnvelope(\$1::float8,\$2::float8,\$3::float8,\$4::float8,4326),0.25)

@@ -2,7 +2,7 @@
 import contextlib,json,math,os,pathlib,socket,subprocess,sys,tempfile,time,urllib.request
 binary=pathlib.Path(sys.argv[1]).resolve();db=sys.argv[2]
 def stats():
-    return int(subprocess.check_output(['docker','exec',db,'psql','-XAt','-U','postgres','-d','map_test','-c',"SELECT COALESCE(sum(calls),0) FROM pg_stat_statements WHERE query LIKE '%WITH search AS MATERIALIZED%' AND query NOT LIKE '%pg_stat_statements%'"],text=True).strip())
+    return int(subprocess.check_output(['docker','exec',db,'psql','-XAt','-U','postgres','-d','map_test','-c',"SELECT COALESCE(sum(calls),0) FROM pg_stat_statements WHERE query ~ 'WITH search AS (NOT )?MATERIALIZED' AND query NOT LIKE '%pg_stat_statements%'"],text=True).strip())
 
 def req(base,path,body=None,method=None):
     q=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),method=method,headers={'Content-Type':'application/json'})

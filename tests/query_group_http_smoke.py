@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory() as d:
     def count_native(table='query_group'):
         if len(sys.argv)<4:return None
         assert table in ('query_group','overview_polygons')
-        sql=f"SELECT COALESCE(sum(calls),0) FROM pg_stat_statements WHERE query LIKE '%WITH search AS MATERIALIZED%' AND query LIKE '%map_tile_test%{table}%'"
+        sql=f"SELECT COALESCE(sum(calls),0) FROM pg_stat_statements WHERE query ~ 'WITH search AS (NOT )?MATERIALIZED' AND query LIKE '%map_tile_test%{table}%'"
         return int(subprocess.check_output(['docker','exec',sys.argv[3],'psql','-XAt','-U','postgres','-d','map_test','-c',sql],text=True).strip())
     with server(root,'off') as b:
         active=install(b,P,draft)
