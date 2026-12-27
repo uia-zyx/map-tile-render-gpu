@@ -300,6 +300,8 @@ impl Binding {
         format!("{}.{}.bin",self.scope,hash(format!("{key:?}").as_bytes()))
     }
     pub(super) fn diagnostic_key(&self,key:&Key)->u64{super::observability::opaque_cache_key(&(self.scope.as_str(),key))}
+    /// Process-local only: never expose the actual disk namespace or its stable hash.
+    pub(super) fn diagnostic_scope(&self)->u64{super::observability::opaque_cache_key(&self.scope.as_str())}
     pub(super) fn ttl(&self)->Duration{self.cache.ttl}
     pub(super) fn write_only(&self)->bool { self.cache.mode==Mode::Write }
     pub(super) fn generation(&self)->u64 {

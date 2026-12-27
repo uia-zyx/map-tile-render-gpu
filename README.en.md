@@ -60,7 +60,7 @@ There is one root Compose. The regional example has two separate files: `example
 The example uses a current **complete OSM PBF snapshot**, PostgreSQL/PostGIS, osm2pgsql Flex and the same Rust engine. There is no fixed region.
 
 1. Put your PBF in `examples/store/vector/region.osm.pbf`, or set `OSM_PBF` in the ignored `examples/.env.local` (absolute Windows paths use forward slashes).
-2. The tracked `examples/.env` contains public demo settings. Set your own strong `POSTGRES_PASSWORD` and random `MAP_READER_PASSWORD` in the ignored `.env.local`; do not commit secrets. Docker Desktop must be allowed to read the PBF directory.
+2. The compact tracked `examples/.env` contains only essential public demo settings. Automatic and tuned defaults are in Compose; the commented [advanced reference](examples/.env.advanced) is not loaded. Keep existing custom settings in the optional ignored `.env.local`; see [configuration and migration](docs/configuration.md). Set your own strong `POSTGRES_PASSWORD` and random `MAP_READER_PASSWORD` in the ignored `.env.local`; do not commit secrets. Docker Desktop must be allowed to read the PBF directory.
 3. Use `IMPORT_MODE=auto` (default) to verify committed input/manifest, skip unchanged vector import and recover only missing verified managed assets or ANALYZE. For a new PBF, auto merges snapshots safely and retains the previous generation. Known input with changed coverage/terrain settings reports the required explicit rebuild rather than silently reimporting. `append` merges snapshots by type/ID/version; `replace` publishes a new snapshot only after complete successful preparation. Do not edit the PBF during import.
 4. Choose `DEM_MODE=auto` to retrieve real Copernicus GLO30 data for the region. Read the [Copernicus DEM license](https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Data/DEM/resources/license/License-COPDEM-30.pdf), and set `DEM_ACCEPT_COPERNICUS_LICENSE=1` only if you accept it. `manual` uses an existing local georeferenced GeoTIFF with mandatory source attribution; `off` disables terrain explicitly. Automatic terrain import fails on incomplete coverage rather than synthesizing elevations.
 
@@ -139,7 +139,7 @@ npm test
 npm run build
 ```
 
-See the [GitHub Actions runs](https://github.com/uia-zyx/map-tile-render-gpu/actions) for actual native HTTP, Docker, real regional, and browser validation. GPU capability probes and software paths are not proof of physical adapter performance on every host. Large exports have work, memory and time budgets. The root demo uses synthetic geodata; the regional example uses your acquired data and optionally real DEM. Raster warp and hillshade use GDAL on CPU. Compatible vector operations may be accelerated by supported GPU backends. MVT is optional and is not a replacement for arbitrary complex vector/raster styles.
+See the [GitHub Actions runs](https://github.com/uia-zyx/rust-map-studio/actions) for actual native HTTP, Docker, real regional, and browser validation. GPU capability probes and software paths are not proof of physical adapter performance on every host. Large exports have work, memory and time budgets. The root demo uses synthetic geodata; the regional example uses your acquired data and optionally real DEM. Raster warp and hillshade use GDAL on CPU. Compatible vector operations may be accelerated by supported GPU backends. MVT is optional and is not a replacement for arbitrary complex vector/raster styles.
 
 ## Data attribution
 

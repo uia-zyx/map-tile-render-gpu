@@ -16,7 +16,7 @@ See [PostgreSQL 16 CTE materialization](https://www.postgresql.org/docs/16/queri
 ## Measured real Tula dataset
 
 Actual regional import and SQL EXPLAIN (ANALYZE, BUFFERS), GitHub Actions
-[52111023465](https://github.com/uia-zyx/map-tile-render-gpu/actions/runs/52111023465).
+[52111023465](https://github.com/uia-zyx/rust-map-studio/actions/runs/52111023465).
 The test independently used both SQL shapes before and after explicit ANALYZE.
 
 | Query | Existing envelope CTE | Inlined envelope CTE | Result |

@@ -1,5 +1,5 @@
 {
-  "source_run": "https://github.com/uia-zyx/map-tile-render-gpu/actions/runs/51765193657",
+  "source_run": "https://github.com/uia-zyx/rust-map-studio/actions/runs/51765193657",
   "source_artifact": 17843018514,
   "description": "All 12 2000×2000 native RGB outputs, lossless WebP; PNG originals contain print DPI & plan metadata. GIF is reduced actual frame sequence.",
   "assets": [

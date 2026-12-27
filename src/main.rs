@@ -168,8 +168,8 @@ enum RasterBackend {
     Cuda(map_tile_render_gpu::cuda::CudaRaster),
 }
 impl RasterBackend {
-    fn render_masked(&mut self, vertices: &[map_tile_render_gpu::geometry::Vertex], masks: &[map_tile_render_gpu::spatial_mask::Coverage]) -> Result<Vec<u8>> {
-        match self { Self::Wgpu(g) => g.render_masked(vertices,masks), Self::Cuda(g) => g.render_masked(vertices,masks) }
+    fn render_masked(&mut self, vertices: &[map_tile_render_gpu::geometry::Vertex], masks: &[map_tile_render_gpu::spatial_mask::Coverage], trace:map_tile_render_gpu::cuda::CudaTrace) -> Result<Vec<u8>> {
+        match self { Self::Wgpu(g) => g.render_masked(vertices,masks), Self::Cuda(g) => g.render_traced(vertices,masks,trace) }
     }
 }
 struct App {
@@ -263,7 +263,7 @@ fn bad(msg: impl ToString) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, msg.to_string())
 }
 fn fail(e: anyhow::Error) -> ApiError {
-    use map_tile_render_gpu::{render_failure::{RenderWorkLimit,RenderStyleConflict},source_failure::{SourceFailure,SourceFailureKind::*}};
+    use map_tile_render_gpu::{render_failure::{RenderWorkLimit,RenderStyleConflict,CudaDriverFailure},source_failure::{SourceFailure,SourceFailureKind::*}};
     let failure=if let Some(source)=e.downcast_ref::<SourceFailure>(){
         let status=match source.0{
             ConnectionUnavailable|RasterUnavailable=>StatusCode::SERVICE_UNAVAILABLE,
@@ -273,6 +273,11 @@ fn fail(e: anyhow::Error) -> ApiError {
         ApiErrorData::typed(status,&source.to_string(),observability::source_error(&e),matches!(status,StatusCode::SERVICE_UNAVAILABLE|StatusCode::GATEWAY_TIMEOUT))
     }else if let Some(limit)=e.downcast_ref::<RenderWorkLimit>(){
         ApiErrorData::typed(StatusCode::UNPROCESSABLE_ENTITY,limit.1,limit.0,false)
+    }else if let Some(driver)=e.downcast_ref::<CudaDriverFailure>(){
+        // OOM, not initialized/deinitialized, unavailable or lost device/context.
+        let unavailable=matches!(driver.status,2|3|4|100|201|709);
+        let status=if unavailable{StatusCode::SERVICE_UNAVAILABLE}else{StatusCode::INTERNAL_SERVER_ERROR};
+        ApiErrorData::typed(status,&driver.to_string(),"cuda_driver_error",false)
     }else if let Some(conflict)=e.downcast_ref::<RenderStyleConflict>(){
         ApiErrorData::typed(StatusCode::UNPROCESSABLE_ENTITY,conflict.0,"style_conflict",false)
     }else{
@@ -753,7 +758,7 @@ impl App {
                             dev.context("GPU unavailable")?
                                 .lock()
                                 .map_err(|_| anyhow::anyhow!("GPU mutex poisoned"))?
-                                .render_masked(&verts, &atlas.coverage)?
+                                .render_masked(&verts, &atlas.coverage,map_tile_render_gpu::cuda::CudaTrace{request_id:render_id,z:tile.z,x:tile.x,y:tile.y})?
                         } else {
                             cpu_masked(&verts, &atlas.coverage)
                         };
@@ -846,6 +851,7 @@ async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     let style_features=serde_json::json!({"linked_styles":true,"project_palettes":true,"style_expressions":true,"raster_display":true,"symbol_passes":true,"polygon_fills":true,"labels":true,"curved_labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_grade":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS});
     let mut health=serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":style_features});
     health["render_admission"] = admission::snapshot();
+    health["postgis_pool"] = map_tile_render_gpu::postgis_pool_snapshot();
     Json(health)
 }
 async fn label_font_catalog() -> Json<Vec<labels::FontCatalogEntry>> {
@@ -1002,6 +1008,7 @@ async fn main() -> Result<()> {
     let config = std::env::var("MAP_CONFIG").unwrap_or_else(|_| "config.json".into());
     validate_public_storage()?;
     wms::configure_workers()?;
+    map_tile_render_gpu::configure_postgis_pool()?;
     admission::configure()?;
     let request_policy = request_guard::RequestPolicy::from_env()?;
     let app = Arc::new(App::new(Path::new(&config)).await?);
@@ -1133,6 +1140,29 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tile_cache_tests {
     use super::*;
+    #[tokio::test]
+    async fn cuda_failure_http_contract(){
+        use map_tile_render_gpu::render_failure::{RenderWorkLimit,CudaDriverFailure};
+        let cases=[
+            (anyhow::Error::new(RenderWorkLimit("cuda_raster_budget","CUDA raster work exceeds bounded spatial batches")),422,"cuda_raster_budget"),
+            (anyhow::Error::new(RenderWorkLimit("cuda_vertex_budget","CUDA triangle vertex budget exceeded")),422,"cuda_vertex_budget"),
+            (anyhow::Error::new(CudaDriverFailure{operation:"cuMemAlloc",status:2}),503,"cuda_driver_error"),
+            (anyhow::Error::new(CudaDriverFailure{operation:"cuLaunchKernel",status:1}),500,"cuda_driver_error"),
+        ];
+        for (error,status,code) in cases{
+            let response=fail(error.context("private path /secret/password")).at("base_raster",None).into_response();
+            assert_eq!(response.status().as_u16(),status);
+            assert_eq!(response.headers()[header::CACHE_CONTROL],"no-store");
+            let body=axum::body::to_bytes(response.into_body(),8192).await.unwrap();
+            let text=std::str::from_utf8(&body).unwrap();
+            assert!(!text.contains("private")&&!text.contains("password"));
+            let json:serde_json::Value=serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"],code);
+            assert_eq!(json["stage"],"base_raster");
+            assert_eq!(json["retryable"],false);
+        }
+    }
+
     #[tokio::test]
     async fn font_catalog_http_and_bounded_preview() {
         use axum::{

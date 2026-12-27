@@ -586,6 +586,7 @@ impl Projects {
             return Err(unavailable());
         }
         draft.materialize_linked_styles().map_err(bad)?;
+        let action=if create{"create"}else if rollback.is_some(){"rollback"}else if preset.is_some(){"preset"}else{"save"};
         let mut cache = self.snapshots.lock().await;
         let base = self.base.clone();
         let store = self.store.clone();
@@ -631,6 +632,12 @@ impl Projects {
             }
         }
         app.source_cache.parent.reconcile(&app);
+        if tracing::enabled!(target:super::observability::TARGET,tracing::Level::DEBUG){
+            let previous_scope_id=cache.peek(key).and_then(|a|a.disk_tiles.as_ref()).map_or(0,|d|d.diagnostic_scope());
+            let scope_id=app.disk_tiles.as_ref().map_or(0,|d|d.diagnostic_scope());
+            let project_id=super::observability::opaque_cache_key(&Some(key));
+            tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),project_id,previous_scope_id,scope_id,action,scope_changed=previous_scope_id!=scope_id,"project_activation");
+        }
         cache.put(key.to_owned(), app);
         Ok(value)
     }
@@ -802,12 +809,17 @@ async fn active(State(s): State<Service>, AxPath(k): AxPath<String>) -> ApiResul
         return Err(unavailable());
     }
     let store = s.store.clone();
+    let project_id=super::observability::opaque_cache_key(&Some(k.as_str()));
     let value = tokio::task::spawn_blocking(move || -> ApiResult<Value> {
         let (d,revision)=store.read_active_revision(&k).map_err(fail)?.ok_or_else(unknown)?;
         Ok(json!({"id":k,"active":d,"applied":true,"revision":revision}))
     })
     .await
     .map_err(|e| fail(e.into()))??;
+    if tracing::enabled!(target:super::observability::TARGET,tracing::Level::DEBUG){
+        let revision_id=super::observability::opaque_cache_key(&value["revision"].as_str());
+        tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),project_id,revision_id,"project_read");
+    }
     Ok(Json(value))
 }
 fn revision_conflict()->ApiError{

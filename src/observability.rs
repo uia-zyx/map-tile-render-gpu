@@ -128,6 +128,7 @@ impl Drop for RequestLifetime {
 pub async fn request(req: Request, next: Next) -> Response {
     let id = NEXT_ID.fetch_add(1, Relaxed);
     let operation = operation(req.extensions().get::<MatchedPath>().map(MatchedPath::as_str), req.method());
+    let method=match req.method().as_str(){"GET"=>"GET","POST"=>"POST","PUT"=>"PUT","PATCH"=>"PATCH","DELETE"=>"DELETE","HEAD"=>"HEAD","OPTIONS"=>"OPTIONS",_=>"OTHER"};
     let mut lifetime = RequestLifetime { id, operation, start: Instant::now(), completed: false };
     STARTED.fetch_add(1, Relaxed);
     ACTIVE.fetch_add(1, Relaxed);
@@ -148,10 +149,10 @@ pub async fn request(req: Request, next: Next) -> Response {
     if partial { PARTIAL.fetch_add(1, Relaxed); }
     lifetime.completed = true;
     if status.is_server_error() || partial {
-        tracing::warn!(target: TARGET, request_id=id, operation, status=status.as_u16(),
+        tracing::warn!(target: TARGET, request_id=id, operation, method, status=status.as_u16(),
             duration_ms=milliseconds(elapsed), outcome, cache, "request_complete");
     } else {
-        tracing::info!(target: TARGET, request_id=id, operation, status=status.as_u16(),
+        tracing::info!(target: TARGET, request_id=id, operation, method, status=status.as_u16(),
             duration_ms=milliseconds(elapsed), outcome, cache, "request_complete");
     }
     res.headers_mut().insert("x-map-request-id",HeaderValue::from_str(&id.to_string()).expect("numeric request identifier"));

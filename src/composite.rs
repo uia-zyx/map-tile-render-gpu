@@ -187,6 +187,7 @@ fn profile_enabled() -> bool {
 fn ms(d: Duration) -> f64 { d.as_secs_f64() * 1000. }
 #[derive(Default)]
 struct Stages {
+    cuda_trace:map_tile_render_gpu::cuda::CudaTrace,
     // Every expanded blocking job retains this shared slot even if an HTTP
     // deadline/cancellation drops the async request before the job returns.
     meta_guard: Option<super::metatile::MetaGuard>,
@@ -244,6 +245,7 @@ async fn flush_vertices(
         .await
         .map_err(|_| bad("composite renderer closed"))?;
     let vertices = std::mem::take(batch);
+    let cuda_trace=stages.cuda_trace;
     let dev = s.gpu.clone();
     let masks = masks.to_vec();
     let meta_guard = stages.meta_guard.clone();
@@ -254,7 +256,7 @@ async fn flush_vertices(
             dev.context("GPU unavailable")?
                 .lock()
                 .map_err(|_| anyhow::anyhow!("GPU mutex poisoned"))?
-                .render_masked(&vertices, &masks)
+                .render_masked(&vertices, &masks,cuda_trace)
         } else if size == SIZE {
             Ok(cpu_masked(&vertices, &masks))
         } else {
@@ -344,6 +346,7 @@ async fn isolated_vector(
         .map_err(|_| bad("composite renderer closed"))?;
     let dev = s.gpu.clone();
     let store = s.patterns.clone();
+    let cuda_trace=map_tile_render_gpu::cuda::CudaTrace{request_id:observability::request_id(),z:tile.z,x:tile.x,y:tile.y};
     let masks = masks.to_vec();
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let _permit = permit;
@@ -364,7 +367,7 @@ async fn isolated_vector(
             dev.context("GPU unavailable")?
                 .lock()
                 .map_err(|_| anyhow::anyhow!("GPU mutex poisoned"))?
-                .render_masked(&vertices, &masks)?
+                .render_masked(&vertices, &masks,cuda_trace)?
         } else if tile.is_metatile() {
             anyhow::ensure!(masks.is_empty(), "expanded CPU masks are unsupported");
             cpu_viewport(&vertices, tile.size())?
@@ -477,7 +480,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
     }
     if tile.is_metatile() && (gpu || meta_guard.is_none()) { return Err(bad("expanded viewport requires CPU and bounded admission")); }
     let profile_started = Instant::now();
-    let mut stages = Stages {meta_guard:meta_guard.clone(), ..Default::default()};
+    let mut stages = Stages {meta_guard:meta_guard.clone(),cuda_trace:map_tile_render_gpu::cuda::CudaTrace{request_id:observability::request_id(),z:tile.z,x:tile.x,y:tile.y}, ..Default::default()};
     let size = tile.size();
     let mut rgba = vec![0; size as usize * size as usize * 4];
     let mut prepared = Vec::new();
@@ -1043,16 +1046,26 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     let current_stamp=||stamp.is_none()||final_source_stamp(s,tile,&layers)==Ok(stamp);
     let debug=tracing::enabled!(target:observability::TARGET,tracing::Level::DEBUG);
     let key_id=if debug{key.as_ref().map_or(0,|k|s.disk_tiles.as_ref().map_or_else(||observability::opaque_cache_key(&(Arc::as_ptr(s) as usize,k)),|disk|disk.diagnostic_key(k)))}else{0};
+    // The full cache key deliberately includes more than XYZ and layer count.
+    // Separate process-salted components distinguish changes in saved project
+    // scope, draw order, collision controls and source lineage without exposing
+    // any project names, credentials or stable disk file names.
+    let project_id=if debug{observability::opaque_cache_key(&s.project_slug.as_deref())}else{0};
+    let scope_id=if debug{s.disk_tiles.as_ref().map_or_else(||observability::opaque_cache_key(&(Arc::as_ptr(s) as usize)),|disk|disk.diagnostic_scope())}else{0};
+    let selection_id=if debug{observability::opaque_cache_key(&layers)}else{0};
+    let options_id=if debug{observability::opaque_cache_key(&(opts.priorities.as_slice(),opts.buffer.to_bits()))}else{0};
+    let source_stamp_id=if debug{stamp.as_ref().map_or(0,observability::opaque_cache_key)}else{0};
+    let source_generation=s.source_cache.final_cache_generation();
     let layer_count=layers.len();let draft_count=overrides.len();
     let lineage=if stamp.is_some(){"parent"}else if key.is_some(){"legacy"}else{"none"};
     let cache_level=if s.disk_tiles.is_some(){"disk"}else{"ram"};
     let cache_ttl=if let Some(disk)=&s.disk_tiles{disk.ttl().as_secs()}else{s.cache.lock().unwrap().ttl().as_secs()};
     let raw_ttl=s.source_cache.ttl().as_secs();
     let trace_lookup=|outcome:&'static str,reason:&'static str,phase:&'static str|{
-        tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),tile_z=tile.z,tile_x=tile.x,tile_y=tile.y,tile_span=tile.span(),backend=if gpu{s.backend.as_str()}else{"cpu"},key_id,layer_count,draft_count,lineage,cache_level,cache_ttl,raw_ttl,outcome,reason,phase,"composite_cache_lookup");
+        tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),tile_z=tile.z,tile_x=tile.x,tile_y=tile.y,tile_span=tile.span(),backend=if gpu{s.backend.as_str()}else{"cpu"},key_id,project_id,scope_id,selection_id,options_id,source_stamp_id,source_generation,layer_count,draft_count,lineage,cache_level,cache_ttl,raw_ttl,outcome,reason,phase,"composite_cache_lookup");
     };
     let trace_admission=|outcome:&'static str,reason:&'static str,bytes:usize,remaining_ms:i64|{
-        tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),tile_z=tile.z,tile_x=tile.x,tile_y=tile.y,tile_span=tile.span(),key_id,cache_level,lineage,cache_ttl,bytes,source_remaining_ms=remaining_ms,outcome,reason,"composite_cache_admission");
+        tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),tile_z=tile.z,tile_x=tile.x,tile_y=tile.y,tile_span=tile.span(),key_id,project_id,scope_id,selection_id,options_id,source_stamp_id,source_generation,cache_level,lineage,cache_ttl,bytes,source_remaining_ms=remaining_ms,outcome,reason,"composite_cache_admission");
     };
     if stamp.is_some(){recovery.track_source_age=true;}
     let persistent=key.as_ref().and_then(|k|s.disk_tiles.as_ref().map(|disk|(disk,k)));

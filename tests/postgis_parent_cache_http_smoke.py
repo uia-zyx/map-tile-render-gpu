@@ -218,6 +218,13 @@ with tempfile.TemporaryDirectory() as work:
    # Reopen saved project on disk-backed server, then full cold restart.
    proc.terminate();proc.wait(10);env.update(MAP_DISK_TILE_CACHE_MODE='read-write',MAP_DISK_TILE_CACHE_DIR=str(root/'final-png-cache'),MAP_DISK_TILE_CACHE_EPOCH='fixture-final',MAP_DISK_TILE_CACHE_TTL_SECS='60',MAP_DISK_TILE_CACHE_MAX_MIB='16')
    proc=boot();assert final_tile()==(green,'MISS');assert final_tile()==(green,'HIT')
+   # Re-saving the exact stored draft (e.g. user clicks Apply twice) must
+   # retain the revision and the persisted PNG. No SQL or rendering needed.
+   current=obj(final);before=stats()
+   same=obj(final,current['active'],'PUT')
+   assert same['revision']==current['revision'],(same['revision'],current['revision'])
+   assert final_tile()==(green,'HIT') and stats()==before
+   print('FINAL NO-OP SAVE PASS: same revision and disk PNG hit, zero SQL')
    proc.terminate();proc.wait(10);proc=boot();before=stats();assert final_tile()==(green,'HIT') and stats()==before
    # Identical untouched source stamp across restart: only original parent
    # deadline (30s, not disk's 60s) can invalidate this retained PNG.
@@ -281,6 +288,9 @@ with tempfile.TemporaryDirectory() as work:
      assert any(e.get('reason')=='draft_override' and e.get('outcome')=='bypass' and e.get('key_id')==0 for e in lookups),lookups[-5:]
     missed=next(e for e in first_lookup if e.get('outcome')=='miss' and e.get('key_id'))
     key_id=missed['key_id']
+    components=('project_id','scope_id','selection_id','options_id','source_stamp_id')
+    assert all(missed[k] for k in components),missed
+    assert all(e.get(k)==missed[k] for e in first_lookup if e.get('key_id')==key_id for k in components)
     assert any(e.get('key_id')==key_id and e.get('outcome')=='hit' and e.get('lineage')=='parent' and e.get('cache_level')=='disk' for e in first_lookup),first_lookup[-5:]
     assert any(e.get('message')=='composite_cache_admission' and e.get('key_id')==key_id and e.get('reason')=='stored' and viewport(e) for e in first_events)
     assert any(e.get('key_id') not in (0,key_id) and e.get('outcome')=='hit' and e.get('lineage')=='parent' and e.get('cache_level')=='disk' for e in second_lookup),second_lookup[-5:]
