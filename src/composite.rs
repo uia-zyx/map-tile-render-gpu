@@ -1043,16 +1043,26 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     let current_stamp=||stamp.is_none()||final_source_stamp(s,tile,&layers)==Ok(stamp);
     let debug=tracing::enabled!(target:observability::TARGET,tracing::Level::DEBUG);
     let key_id=if debug{key.as_ref().map_or(0,|k|s.disk_tiles.as_ref().map_or_else(||observability::opaque_cache_key(&(Arc::as_ptr(s) as usize,k)),|disk|disk.diagnostic_key(k)))}else{0};
+    // The full cache key deliberately includes more than XYZ and layer count.
+    // Separate process-salted components distinguish changes in saved project
+    // scope, draw order, collision controls and source lineage without exposing
+    // any project names, credentials or stable disk file names.
+    let project_id=if debug{observability::opaque_cache_key(&s.project_slug.as_deref())}else{0};
+    let scope_id=if debug{s.disk_tiles.as_ref().map_or_else(||observability::opaque_cache_key(&(Arc::as_ptr(s) as usize)),|disk|disk.diagnostic_scope())}else{0};
+    let selection_id=if debug{observability::opaque_cache_key(&layers)}else{0};
+    let options_id=if debug{observability::opaque_cache_key(&(opts.priorities.as_slice(),opts.buffer.to_bits()))}else{0};
+    let source_stamp_id=if debug{stamp.as_ref().map_or(0,observability::opaque_cache_key)}else{0};
+    let source_generation=s.source_cache.final_cache_generation();
     let layer_count=layers.len();let draft_count=overrides.len();
     let lineage=if stamp.is_some(){"parent"}else if key.is_some(){"legacy"}else{"none"};
     let cache_level=if s.disk_tiles.is_some(){"disk"}else{"ram"};
     let cache_ttl=if let Some(disk)=&s.disk_tiles{disk.ttl().as_secs()}else{s.cache.lock().unwrap().ttl().as_secs()};
     let raw_ttl=s.source_cache.ttl().as_secs();
     let trace_lookup=|outcome:&'static str,reason:&'static str,phase:&'static str|{
-        tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),tile_z=tile.z,tile_x=tile.x,tile_y=tile.y,tile_span=tile.span(),backend=if gpu{s.backend.as_str()}else{"cpu"},key_id,layer_count,draft_count,lineage,cache_level,cache_ttl,raw_ttl,outcome,reason,phase,"composite_cache_lookup");
+        tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),tile_z=tile.z,tile_x=tile.x,tile_y=tile.y,tile_span=tile.span(),backend=if gpu{s.backend.as_str()}else{"cpu"},key_id,project_id,scope_id,selection_id,options_id,source_stamp_id,source_generation,layer_count,draft_count,lineage,cache_level,cache_ttl,raw_ttl,outcome,reason,phase,"composite_cache_lookup");
     };
     let trace_admission=|outcome:&'static str,reason:&'static str,bytes:usize,remaining_ms:i64|{
-        tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),tile_z=tile.z,tile_x=tile.x,tile_y=tile.y,tile_span=tile.span(),key_id,cache_level,lineage,cache_ttl,bytes,source_remaining_ms=remaining_ms,outcome,reason,"composite_cache_admission");
+        tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),tile_z=tile.z,tile_x=tile.x,tile_y=tile.y,tile_span=tile.span(),key_id,project_id,scope_id,selection_id,options_id,source_stamp_id,source_generation,cache_level,lineage,cache_ttl,bytes,source_remaining_ms=remaining_ms,outcome,reason,"composite_cache_admission");
     };
     if stamp.is_some(){recovery.track_source_age=true;}
     let persistent=key.as_ref().and_then(|k|s.disk_tiles.as_ref().map(|disk|(disk,k)));
