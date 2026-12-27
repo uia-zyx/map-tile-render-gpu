@@ -60,8 +60,21 @@ impl CacheBudget {
 
 pub(super) type TilePngCache = ByteCache<Key>;
 
+/// Only an already validated durable source may have a residency deadline
+/// independent of its original SQL timestamp. Ordinary PNG and mutable
+/// source entries always evaluate freshness against the original timestamp.
+#[derive(Clone, Copy)]
+enum Expiry {
+    Original,
+    ResidentUntil(Instant),
+}
+impl Expiry {
+    fn fresh(self,at:Instant,ttl:Duration)->bool{
+        match self {Self::Original=>at.elapsed()<ttl,Self::ResidentUntil(expires)=>Instant::now()<expires}
+    }
+}
 pub(super) struct ByteCache<K: Eq + Hash> {
-    entries: LruCache<K, (Instant, Instant, Arc<Vec<u8>>)>,
+    entries: LruCache<K, (Instant, Expiry, Arc<Vec<u8>>)>,
     bytes: usize,
     max_bytes: usize,
     global: Arc<CacheBudget>,
@@ -105,7 +118,7 @@ impl<K: Eq + Hash> ByteCache<K> {
     }
     pub(super) fn get_fresh_diagnostic(&mut self,key:&K)->(Option<(Arc<Vec<u8>>,Instant)>,&'static str) {
         let Some((at,expires,data))=self.entries.get(key) else{return (None,"missing")};
-        if Instant::now()<*expires{return (Some((data.clone(),*at)),"hit");}
+        if expires.fresh(*at,self.ttl){return (Some((data.clone(),*at)),"hit");}
         let (_, _, expired) = self.entries.pop(key).expect("entry exists");
         self.remove_bytes(expired.capacity());
         (None,"expired")
@@ -130,19 +143,21 @@ impl<K: Eq + Hash> ByteCache<K> {
         let _=self.put_scoped_diagnostic(key,data,limit,predicate,at);
     }
     pub(super) fn put_scoped_diagnostic(&mut self,key:K,data:Arc<Vec<u8>>,limit:usize,predicate:impl Fn(&K)->bool,at:Instant)->&'static str where K:Clone {
-        let Some(expires)=at.checked_add(self.ttl)else{return "expired";};
-        self.put_scoped_until(key,data,limit,predicate,at,expires)
+        self.put_scoped_until(key,data,limit,predicate,at,Expiry::Original)
     }
     /// Durable managed bytes retain the original SQL timestamp, but can be
     /// promoted into RAM for a new short residency. Never extend finite source
     /// freshness or the shared RAM byte/entry quota.
     pub(super) fn put_scoped_resident_at(&mut self,key:K,data:Arc<Vec<u8>>,limit:usize,predicate:impl Fn(&K)->bool,at:Instant,source_ttl:Duration)->&'static str where K:Clone {
         let Some(hot)=Instant::now().checked_add(self.ttl)else{return "expired";};
-        let expires=at.checked_add(source_ttl).map_or(hot,|source|source.min(hot));
-        self.put_scoped_until(key,data,limit,predicate,at,expires)
+        let expires=if source_ttl==Duration::MAX{hot}else{
+            let Some(source)=at.checked_add(source_ttl)else{return "expired";};
+            source.min(hot)
+        };
+        self.put_scoped_until(key,data,limit,predicate,at,Expiry::ResidentUntil(expires))
     }
-    fn put_scoped_until(&mut self,key:K,data:Arc<Vec<u8>>,limit:usize,predicate:impl Fn(&K)->bool,at:Instant,expires:Instant)->&'static str where K:Clone {
-        if expires<=Instant::now(){return "expired";}
+    fn put_scoped_until(&mut self,key:K,data:Arc<Vec<u8>>,limit:usize,predicate:impl Fn(&K)->bool,at:Instant,expires:Expiry)->&'static str where K:Clone {
+        if !expires.fresh(at,self.ttl){return "expired";}
         self.remove(&key);
         let n=data.capacity();
         if self.ttl.is_zero()||n>limit{return "source_quota";}
@@ -161,11 +176,10 @@ impl<K: Eq + Hash> ByteCache<K> {
         let _=self.put_at_diagnostic(key,data,at);
     }
     pub(super) fn put_at_diagnostic(&mut self,key:K,data:Arc<Vec<u8>>,at:Instant)->&'static str {
-        let Some(expires)=at.checked_add(self.ttl)else{return "expired";};
-        self.put_until(key,data,at,expires)
+        self.put_until(key,data,at,Expiry::Original)
     }
-    fn put_until(&mut self,key:K,data:Arc<Vec<u8>>,at:Instant,expires:Instant)->&'static str {
-        if expires<=Instant::now(){return "expired";}
+    fn put_until(&mut self,key:K,data:Arc<Vec<u8>>,at:Instant,expires:Expiry)->&'static str {
+        if !expires.fresh(at,self.ttl){return "expired";}
         if let Some((_, _, old)) = self.entries.pop(&key) {
             self.remove_bytes(old.capacity());
         }
@@ -209,6 +223,22 @@ mod tests {
         assert_eq!(cache.get_fresh_timed(&k(1)).unwrap().1,old);
         assert_eq!(cache.put_scoped_resident_at(k(2),data(32),64,|_|true,old,Duration::from_secs(30)),"expired");
         assert!(cache.get_fresh(&k(2)).is_none());
+    }
+    #[test]
+    fn finite_disk_residency_is_capped_by_original_source_deadline(){
+        let global=CacheBudget::new(128);
+        let mut cache=ByteCache::with_ttl(8,128,global.clone(),Duration::from_secs(30));
+        let at=Instant::now()-Duration::from_secs(40);
+        let ttl=Duration::from_secs(45);
+        assert_eq!(cache.put_scoped_resident_at(k(1),data(32),64,|_|true,at,ttl),"stored");
+        let entry=cache.entries.get(&k(1)).unwrap();
+        assert_eq!(entry.0,at);
+        assert!(matches!(entry.1,Expiry::ResidentUntil(deadline) if deadline==at+ttl));
+        assert_eq!(cache.get_fresh_timed(&k(1)).unwrap().1,at);
+        // Explicit residency deadline has no sliding renewal on hit.
+        cache.entries.get_mut(&k(1)).unwrap().1=Expiry::ResidentUntil(Instant::now()-Duration::from_secs(1));
+        assert!(cache.get_fresh(&k(1)).is_none());
+        assert_eq!(global.used(),0);
     }
     #[test]
     fn exact_cache_removal_releases_only_that_entry(){

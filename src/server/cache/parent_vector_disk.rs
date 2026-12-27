@@ -48,6 +48,14 @@ pub(super) fn block_name_variant(prefix:&str,filter:&[u8;32],epoch:&[u8;32],revi
     let mode:&[u8]=if simplification.is_some(){b"simplified-renderer-v1"}else{b"raw-renderer-v1"};
     format!("{}.{}.bin",prefix,hash(&[b"native-ewkb-multiband-v1",filter,epoch,&revision.to_le_bytes(),&[tile.z],&tile.x.to_le_bytes(),&tile.y.to_le_bytes(),&padding.to_le_bytes(),mode,&simplification.unwrap_or(0).to_le_bytes()]))
 }
+/// A density rejection is not a vector payload or a completed tile. Give it
+/// a separate checksummed key in the same source/revision shard namespace so
+/// a refresh removes it automatically. This marker contract is deliberately
+/// versioned with the parent feature/byte budget; bump on policy changes.
+pub(super) fn density_marker_name(prefix:&str,name:&str)->Option<String>{
+    if !hex64(prefix)||!owned(name)||!name.starts_with(prefix)||!name.ends_with(".managed.bin"){return None;}
+    Some(format!("{}.{}.managed.bin",prefix,hash(&[b"parent-density-ledger-v1-8000-6291456",name.as_bytes()])))
+}
 /// Exact-query payloads have a distinct format/name but the same source
 /// prefix so a durable refresh fences both exact and parent geometry.
 pub(super) fn exact_name(prefix:&str,revision:u64,managed:&str,key:&[u8])->String{
@@ -308,6 +316,25 @@ impl ParentDisk{
         assert!(d.put(&prefix,0,&name,&data));assert_eq!(&*d.get(&prefix,0,&name).unwrap(),&data);drop(d);
         let d=ParentDisk::open_policy(root.clone(),u64::MAX,ttl,EXACT_ENTRIES,None).unwrap();
         assert_eq!(&*d.get(&prefix,0,&name).unwrap(),&data);assert_eq!(d.invalidate(&prefix).unwrap(),1);assert!(!d.put(&prefix,0,&name,&data));
+    }
+    #[tokio::test]
+    async fn immutable_density_marker_is_distinct_durable_and_refresh_fenced(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("density");let prefix=source_prefix(Some("one"),&[19;32]);
+        let tile=map_tile_render_gpu::tile::Tile::new(14,9903,5244).unwrap();
+        let make=|revision,filter:[u8;32]|{let mut n=block_name(&prefix,&filter,&[3;32],revision,tile);n.truncate(n.len()-4);n.push_str(".managed.bin");n};
+        let original=make(0,[5;32]);let marker=density_marker_name(&prefix,&original).unwrap();
+        assert_ne!(marker,original);assert_ne!(marker,density_marker_name(&prefix,&make(0,[6;32])).unwrap());
+        assert!(density_marker_name(&prefix,&block_name(&prefix,&[5;32],&[3;32],0,tile)).is_none());
+        let mut raw=(now_ms().unwrap()-172800000).to_le_bytes().to_vec();raw.extend(b"DENS1");
+        let disk=Arc::new(ParentDisk::open_policy(root.clone(),u64::MAX,Duration::from_secs(1),2,None).unwrap());
+        assert!(disk.store(prefix.clone(),0,marker.clone(),Arc::new(raw.clone())).await);
+        assert!(disk.lookup(prefix.clone(),0,original.clone()).await.is_none());drop(disk);
+        let disk=Arc::new(ParentDisk::open_policy(root,u64::MAX,Duration::from_secs(1),2,None).unwrap());
+        assert_eq!(disk.lookup(prefix.clone(),0,marker.clone()).await.as_deref(),Some(&raw));
+        assert_eq!(disk.refresh(prefix.clone()).await.unwrap(),1);
+        assert!(disk.lookup(prefix.clone(),0,marker.clone()).await.is_none());
+        assert!(disk.lookup(prefix.clone(),1,density_marker_name(&prefix,&make(1,[5;32])).unwrap()).await.is_none());
+        println!("DENSITY LEDGER DISK PASS: distinct key/filter, aged managed marker recovered after restart, revision refresh removes/fences");
     }
     #[tokio::test]
     async fn unlimited_sharded_exact_does_not_evict_or_skip_busy_workers(){

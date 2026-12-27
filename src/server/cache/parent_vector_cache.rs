@@ -33,6 +33,12 @@ const COARSE_PROBE_BUDGET:Duration=Duration::from_secs(2);
 // existing blocks. Never expand a foreground SQL query or scan disk contents.
 const REGION_KEYS:usize=24;
 const REGION_READS:usize=2;
+// One native covering shard, never a union of overlapping feature rows.
+// A foreground request still attempts at most one new subdivision; subsequent
+// visible/idle demand can advance deeper after an actual persisted rejection.
+const MANAGED_SPLITS:usize=8;
+const MANAGED_READY_KEYS:usize=32;
+const DENSITY_MARKER:&[u8;5]=b"DENS1";
 
 // Payload v2: native SRID tag, server GEOS version (3 bytes), count.
 // Each row: native envelope, full renderer JSON offset/length, native EWKB
@@ -90,6 +96,7 @@ struct Key{prefix:String,name:String,revision:u64,parent:Tile,padding:u16,simpli
 impl Key{
     fn bbox(&self)->[f64;4]{self.parent.lonlat_bounds(f64::from(self.padding))}
 }
+#[derive(Default)]struct ManagedPath{query:Vec<Key>,ready:Vec<Key>}
 fn contains(a:[f64;4],b:[f64;4])->bool{a[0]<=b[0]&&a[1]<=b[1]&&a[2]>=b[2]&&a[3]>=b[3]}
 fn ancestor(tile:Tile,z:u8)->Option<Tile>{
     if tile.z<z{return None;}
@@ -274,6 +281,7 @@ pub(super) struct ParentCache{
     hits:AtomicU64,ram_hits:AtomicU64,loads:AtomicU64,complete:AtomicU64,fallback:AtomicU64,prefetch:AtomicU64,cooldown_skips:AtomicU64,geometry_proofs:AtomicU64,adaptive_loads:AtomicU64,adaptive_hits:AtomicU64,uncovered_fallbacks:AtomicU64,probe_timeouts:AtomicU64,background_started:AtomicU64,background_completed:AtomicU64,background_finished:AtomicU64,background_skipped:AtomicU64,foreground_exact_fallbacks:AtomicU64,
     region_candidates:AtomicU64,region_hits:AtomicU64,ancestor_hits:AtomicU64,
     background_enqueued:AtomicU64,background_coalesced:AtomicU64,background_evicted:AtomicU64,background_preempted:AtomicU64,background_drained:AtomicU64,
+    density_ledger_hits:AtomicU64,density_ledger_writes:AtomicU64,managed_shard_candidates:AtomicU64,
 }
 impl ParentCache{
     pub(super) fn configured(budget:Arc<CacheBudget>,public:bool)->anyhow::Result<Self>{
@@ -286,7 +294,7 @@ impl ParentCache{
     }
     pub(super) fn disabled(budget:Arc<CacheBudget>)->Self{Self::new(budget,None,None,None)}
     fn new(budget:Arc<CacheBudget>,config:Option<Settings>,disk:Option<Arc<ParentDisk>>,exact_disk:Option<Arc<ParentDisk>>)->Self{
-        Self{config,disk,exact_disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES.max((budget.limit()/8).min(128*MIB)),budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),background_target:Mutex::new(None),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),exact_hits:0.into(),exact_misses:0.into(),exact_writes:0.into(),exact_skips:0.into(),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0),adaptive_loads:AtomicU64::new(0),adaptive_hits:AtomicU64::new(0),uncovered_fallbacks:AtomicU64::new(0),probe_timeouts:AtomicU64::new(0),background_started:0.into(),background_completed:0.into(),background_finished:0.into(),background_skipped:0.into(),foreground_exact_fallbacks:0.into(),region_candidates:0.into(),region_hits:0.into(),ancestor_hits:0.into(),background_enqueued:0.into(),background_coalesced:0.into(),background_evicted:0.into(),background_preempted:0.into(),background_drained:0.into()}
+        Self{config,disk,exact_disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES.max((budget.limit()/8).min(128*MIB)),budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),background_target:Mutex::new(None),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),exact_hits:0.into(),exact_misses:0.into(),exact_writes:0.into(),exact_skips:0.into(),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0),adaptive_loads:AtomicU64::new(0),adaptive_hits:AtomicU64::new(0),uncovered_fallbacks:AtomicU64::new(0),probe_timeouts:AtomicU64::new(0),background_started:0.into(),background_completed:0.into(),background_finished:0.into(),background_skipped:0.into(),foreground_exact_fallbacks:0.into(),region_candidates:0.into(),region_hits:0.into(),ancestor_hits:0.into(),background_enqueued:0.into(),background_coalesced:0.into(),background_evicted:0.into(),background_preempted:0.into(),background_drained:0.into(),density_ledger_hits:0.into(),density_ledger_writes:0.into(),managed_shard_candidates:0.into()}
     }
     pub(super) fn fork(&self,budget:Arc<CacheBudget>)->Self{Self::new(budget,self.config,self.disk.clone(),self.exact_disk.clone())}
     pub(super) fn enabled(&self)->bool{self.config.is_some()}
@@ -362,7 +370,7 @@ impl ParentCache{
         let (ram_entries,ram_bytes)={let blocks=self.blocks.lock().unwrap();(blocks.len(),blocks.bytes())};let coverage=self.coverage.lock().unwrap().clone();
         let plan=coverage.as_ref().map(|plan|{let rows=plan.rows.iter().map(|r|{let(status,reason)=self.live_row(r);(status,serde_json::json!({"id":r.id,"status":status,"reason":reason}))}).collect::<Vec<_>>();serde_json::json!({"tile":[u32::from(plan.tile.z),plan.tile.x,plan.tile.y],"checked_seconds_ago":plan.at.elapsed().as_secs(),"complete":!rows.is_empty()&&rows.iter().all(|(status,_)|*status=="ready"),"layers":rows.into_iter().map(|(_,j)|j).collect::<Vec<_>>()})});
         let mut result=serde_json::json!({"enabled":self.enabled(),"interactive_policy":if self.background(){"background"}else{"eager"},"foreground_exact_fallbacks":self.foreground_exact_fallbacks.load(Ordering::Relaxed),"region_reuse_candidates":self.region_candidates.load(Ordering::Relaxed),"region_reuse_hits":self.region_hits.load(Ordering::Relaxed),"ancestor_reuse_hits":self.ancestor_hits.load(Ordering::Relaxed),"background_started":self.background_started.load(Ordering::Relaxed),"background_completed":self.background_completed.load(Ordering::Relaxed),"background_finished":self.background_finished.load(Ordering::Relaxed),"background_skipped":self.background_skipped.load(Ordering::Relaxed),"density_cooldown_seconds":DENSITY_COOLDOWN.as_secs(),"parent_zoom":self.config.map(|x|x.parent),"max_zoom":self.config.map(|x|x.max),"bands":self.config.map(|x|x.band_report()).unwrap_or_default(),"adaptive_loads":self.adaptive_loads.load(Ordering::Relaxed),"adaptive_hits":self.adaptive_hits.load(Ordering::Relaxed),"uncovered_fallbacks":self.uncovered_fallbacks.load(Ordering::Relaxed),"probe_timeouts":self.probe_timeouts.load(Ordering::Relaxed),"ttl_seconds":self.config.map(|x|x.ttl.as_secs()),"hits":self.hits.load(Ordering::Relaxed),"ram_hits":self.ram_hits.load(Ordering::Relaxed),"loads_started":self.loads.load(Ordering::Relaxed),"complete_blocks":self.complete.load(Ordering::Relaxed),"fallbacks":self.fallback.load(Ordering::Relaxed),"prefetch_sources":self.prefetch.load(Ordering::Relaxed),"cooldown_skips":self.cooldown_skips.load(Ordering::Relaxed),"cooldown_seconds":COOLDOWN.as_secs(),"native_geometry_proofs":self.geometry_proofs.load(Ordering::Relaxed),"local_geos_version":parent_native_geos::local_version(),"ram_entries":ram_entries,"ram_bytes":ram_bytes,"max_bytes_per_scope":MAX_BYTES.max((self.blocks.lock().unwrap().max_bytes()).min(128*MIB)),"max_entries_per_scope":MAX_ENTRIES,"disk":self.disk.as_ref().map(|d|d.stats()).unwrap_or_else(||serde_json::json!({"available":false})),"coverage":plan});
-        let scheduler=serde_json::json!({"background_enqueued":self.background_enqueued.load(Ordering::Relaxed),"background_coalesced":self.background_coalesced.load(Ordering::Relaxed),"background_evicted":self.background_evicted.load(Ordering::Relaxed),"background_preempted":self.background_preempted.load(Ordering::Relaxed),"background_drained":self.background_drained.load(Ordering::Relaxed),"background_queue_limit":BACKGROUND_PENDING,"background_attempt_limit":BACKGROUND_ATTEMPTS,"background_demand_seconds":BACKGROUND_AGE.as_secs()});
+        let scheduler=serde_json::json!({"background_enqueued":self.background_enqueued.load(Ordering::Relaxed),"background_coalesced":self.background_coalesced.load(Ordering::Relaxed),"background_evicted":self.background_evicted.load(Ordering::Relaxed),"background_preempted":self.background_preempted.load(Ordering::Relaxed),"background_drained":self.background_drained.load(Ordering::Relaxed),"background_queue_limit":BACKGROUND_PENDING,"background_attempt_limit":BACKGROUND_ATTEMPTS,"background_demand_seconds":BACKGROUND_AGE.as_secs(),"density_ledger_hits":self.density_ledger_hits.load(Ordering::Relaxed),"density_ledger_writes":self.density_ledger_writes.load(Ordering::Relaxed),"managed_shard_candidates":self.managed_shard_candidates.load(Ordering::Relaxed),"managed_shard_candidate_limit":MANAGED_READY_KEYS,"managed_shard_query_path_limit":MANAGED_SPLITS});
         result.as_object_mut().unwrap().extend(scheduler.as_object().unwrap().clone());result
     }
     fn join(&self,k:&Key)->Arc<AsyncMutex<()>>{let mut map=self.inflight.lock().unwrap();map.retain(|_,v|v.strong_count()>0);if let Some(lock)=map.get(k).and_then(Weak::upgrade){return lock;}let lock=Arc::new(AsyncMutex::new(()));map.insert(k.clone(),Arc::downgrade(&lock));lock}
@@ -403,6 +411,69 @@ impl ParentCache{
         // descendants in the same band choose the same z+2 subdivision.
         self.make_key(app,idx,tile,(start+2).min(tile.z),true)
     }
+    /// Compute a bounded deterministic path of finer managed shards. The
+    /// first is the historical z+2 split where it actually covers the child;
+    /// otherwise choose the minimum discrete native halo containing the
+    /// requested BBOX. Never enumerate all children of a large parent.
+    fn managed_splits(&self,app:&Shared,idx:usize,tile:Tile,key:&Key,bbox:[f64;4])->ManagedPath{
+        let Some(c)=self.config else{return ManagedPath::default()};
+        if !key.name.ends_with(".managed.bin")||tile.z<=key.parent.z{return ManagedPath::default();}
+        let first=(key.parent.z+2).min(tile.z);
+        let mut zooms=(first..=tile.z).take(MANAGED_SPLITS).collect::<Vec<_>>();
+        if zooms.last().copied()!=Some(tile.z){zooms.pop();zooms.push(tile.z);}
+        // A z+1 shard could have been completed when that child was visibly
+        // requested previously. Check it as ready-only on deeper zooms;
+        // don't issue a new coarser speculative query for it.
+        if key.parent.z+1<first{zooms.insert(0,key.parent.z+1);}
+        let Some(identity)=app.source_identities[idx]else{return ManagedPath::default()};let epoch=app.source_cache.source_epoch();
+        let mut out=ManagedPath::default();let mut wider=Vec::new();
+        for z in zooms{if z>=14&&key.simplification.is_some(){continue;}
+            let Some(parent)=ancestor(tile,z)else{continue;};let base=c.padding(z,true).min(256);
+            let mut last=None;let mut minimum=true;
+            for padding in [base,256,512,1024,1200]{
+                if last==Some(padding)||!contains(parent.lonlat_bounds(f64::from(padding)),bbox){continue;}last=Some(padding);
+                let mut name=parent_vector_disk::block_name_variant(&key.prefix,&identity.filter,&epoch,key.revision,parent,padding,key.simplification);
+                name.truncate(name.len()-4);name.push_str(".managed.bin");
+                let shard=Key{prefix:key.prefix.clone(),name,revision:key.revision,parent,padding,simplification:key.simplification};
+                // Query only the smallest halo per depth. Ready-only lookup
+                // also tries larger compatible halos made for earlier children.
+                if minimum&&z>=first{out.query.push(shard);}else{wider.push(shard);}minimum=false;
+            }
+        }
+        // Every possible query key must remain addressable even when the
+        // extra ready-only wider variants hit the metadata search bound.
+        out.ready=out.query.clone();let extra=MANAGED_READY_KEYS.saturating_sub(out.ready.len());out.ready.extend(wider.into_iter().take(extra));
+        self.managed_shard_candidates.fetch_add(out.ready.len() as u64,Ordering::Relaxed);out
+    }
+    async fn density_rejected(&self,key:&Key)->bool{
+        let Some(disk)=self.disk.as_ref().filter(|d|d.managed_unlimited())else{return false;};
+        let Some(name)=parent_vector_disk::density_marker_name(&key.prefix,&key.name)else{return false;};
+        let Some(marker)=disk.lookup(key.prefix.clone(),key.revision,name).await else{return false;};
+        if marker.get(8..)!=Some(DENSITY_MARKER.as_slice()){return false;}
+        self.density_ledger_hits.fetch_add(1,Ordering::Relaxed);self.reject(key,"feature_budget");true
+    }
+    async fn record_density(&self,key:&Key){
+        let Some(disk)=self.disk.as_ref().filter(|d|d.managed_unlimited())else{return;};
+        let Some(name)=parent_vector_disk::density_marker_name(&key.prefix,&key.name)else{return;};
+        let Some(ms)=parent_vector_disk::now_ms()else{return;};let mut raw=ms.to_le_bytes().to_vec();raw.extend(DENSITY_MARKER);
+        if disk.store(key.prefix.clone(),key.revision,name,Arc::new(raw)).await{self.density_ledger_writes.fetch_add(1,Ordering::Relaxed);}
+    }
+    /// Read at most two complete covering candidates. The bool says a full
+    /// raw shard exists, not that child membership is locally provable. Idle
+    /// background callers only verify the raw file; no GeoJSON or GEOS work.
+    async fn managed_ready(&self,splits:&[Key],bbox:[f64;4],selection:Option<&sources::ZoomSelection>,prove:bool)->(Option<(GeoJson,Instant,Arc<Vec<u8>>)>,bool){
+        let Some(first)=splits.first()else{return (None,false)};let Some(disk)=self.disk.as_ref()else{return (None,false)};
+        let names=disk.indexed_candidates(&first.prefix,first.revision,splits.iter().map(|k|k.name.as_str()));
+        let mut complete=false;
+        for k in splits.iter().filter(|k|names.contains(&k.name.as_str())).take(REGION_READS){
+            if !contains(k.bbox(),bbox){continue;}
+            if let Some(block)=self.lookup(k).await{
+                complete=true;if !prove{return (None,true);}
+                if let Some(value)=self.selected(k,block,bbox,selection,true){self.region_hits.fetch_add(1,Ordering::Relaxed);return (Some(value),true);}
+            }
+        }
+        (None,complete)
+    }
     fn status(&self,k:&Key,status:&'static str,reason:Option<&'static str>,source_ms:Option<u64>){if let Some(plan)=self.coverage.lock().unwrap().as_mut(){if plan.tile==k.parent{for row in &mut plan.rows{if row.key.as_ref()==Some(k){row.status=status;row.reason=reason;row.source_ms=source_ms;}}}}}
     fn reject(&self,k:&Key,reason:&'static str){if self.disk.as_ref().and_then(|d|d.revision(&k.prefix))!=Some(k.revision){return;}self.cooldown.lock().unwrap().reject(k,reason);self.status(k,"fallback",Some(reason),None);}
     fn cooled(&self,k:&Key)->bool{let reason=self.cooldown.lock().unwrap().get(k);if let Some(reason)=reason{self.cooldown_skips.fetch_add(1,Ordering::Relaxed);self.status(k,"fallback",Some(reason),None);true}else{false}}
@@ -419,7 +490,7 @@ impl ParentCache{
     }
     async fn obtain(&self,app:&Shared,idx:usize,key:&Key)->Option<Arc<Vec<u8>>>{
         if let Some(b)=self.lookup(key).await{return Some(b);}if self.cooled(key){return None;}let lock=self.join(key);let _guard=lock.lock().await;
-        if let Some(b)=self.lookup(key).await{return Some(b);}if self.cooled(key){return None;}
+        if let Some(b)=self.lookup(key).await{return Some(b);}if self.cooled(key)||self.density_rejected(key).await{return None;}
         let disk=self.disk.as_ref()?;if disk.revision(&key.prefix)?!=key.revision{return None;}
         let l=&app.layers[idx];let dsn=l.dsn.as_deref()?;let at=parent_vector_disk::now_ms()?;
         self.loads.fetch_add(1,Ordering::Relaxed);
@@ -432,7 +503,7 @@ impl ParentCache{
                 sources::postgis_parent_data(dsn,&relation,&binding.table.geometry_column,bbox,Some((&binding.table,binding.filter.as_ref()))).await
             }
         }else{sources::postgis_parent_data(dsn,l.cfg.table.as_deref()?,l.cfg.geometry_column.as_deref()?,bbox,None).await};
-        let data=match data{Ok(d)=>d,Err(error)=>{let reason=failure_reason(&error);self.reject(key,reason);tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&l.cfg.id),parent_zoom=key.parent.z,outcome=reason,"parent_block_rejected");return None;}};
+        let data=match data{Ok(d)=>d,Err(error)=>{let reason=failure_reason(&error);self.reject(key,reason);if reason=="feature_budget"&&super::source_cache::managed_regional_generation(l).is_some(){self.record_density(key).await;}tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&l.cfg.id),parent_zoom=key.parent.z,outcome=reason,"parent_block_rejected");return None;}};
         let Some(raw)=build(data,at)else{self.reject(key,"unsupported_or_block_budget");return None;};let block=Arc::new(raw);
         // Persist first. A failed disk write cannot create a RAM-only block.
         if !disk.store(key.prefix.clone(),key.revision,key.name.clone(),block.clone()).await{self.reject(key,"disk_unavailable_or_expired");return None;}
@@ -483,8 +554,10 @@ impl ParentCache{
             // start additional speculative parent SQL. A ready raw
             // block can still answer the exact native membership query.
             if contains(key.bbox(),bbox){if let Some(block)=self.lookup(&key).await{return self.selected(&key,block,bbox,selection,false);}}
+            let managed_splits=self.managed_splits(app,idx,tile,&key,bbox);
+            if let (Some(value),_)=self.managed_ready(&managed_splits.ready,bbox,selection,true).await{return Some(value);}
             let split=self.split_key(app,idx,tile);
-            if let Some(split)=split.as_ref().filter(|k|contains(k.bbox(),bbox)){if let Some(block)=self.lookup(split).await{return self.selected(split,block,bbox,selection,true);}}
+            if let Some(split)=split.as_ref().filter(|k|contains(k.bbox(),bbox)&&!managed_splits.ready.contains(k)){if let Some(block)=self.lookup(split).await{return self.selected(split,block,bbox,selection,true);}}
             // A completely cold source has no region to reuse anywhere.
             // Avoid hashing candidates or allocating I/O work in that case.
             if self.disk.as_ref().is_some_and(|d|d.indexed_source(&key.prefix,key.revision)){
@@ -496,6 +569,32 @@ impl ParentCache{
                 if let Some(value)=self.reuse_ready(&candidates,bbox,selection).await{return Some(value);}
             }
             self.foreground_exact_fallbacks.fetch_add(1,Ordering::Relaxed);self.fallback.fetch_add(1,Ordering::Relaxed);return None;
+        }
+        if key.name.ends_with(".managed.bin"){
+            let covered=contains(key.bbox(),bbox);
+            // Read a proof-complete persisted covering block before any new
+            // speculative SQL. A ready shard with ambiguous membership
+            // falls through to exact child SQL, never a partial union.
+            if covered{if let Some(block)=self.lookup(&key).await{return self.selected(&key,block,bbox,selection,false);}}
+            let managed_splits=self.managed_splits(app,idx,tile,&key,bbox);
+            if !covered&&managed_splits.query.is_empty(){self.uncovered_fallbacks.fetch_add(1,Ordering::Relaxed);self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
+            let (ready,complete)=self.managed_ready(&managed_splits.ready,bbox,selection,true).await;
+            if ready.is_some(){return ready;}
+            if complete{self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
+            let deadline=(key.parent.z<14).then(||tokio::time::Instant::now()+COARSE_PROBE_BUDGET);
+            if covered{if let Some(block)=self.probe(app,idx,&key,deadline).await{return self.selected(&key,block,bbox,selection,false);}}
+            let reason=self.cooldown.lock().unwrap().get(&key);
+            if !covered||matches!(reason,Some("feature_budget"|"unsupported_or_block_budget"|"prefetch_timeout"|"parent_probe_timeout")){
+                let end=deadline.unwrap_or_else(||tokio::time::Instant::now()+COARSE_PROBE_BUDGET);
+                for shard in managed_splits.query{
+                    if tokio::time::Instant::now()>=end{break;}
+                    if self.cooled(&shard)||self.density_rejected(&shard).await{continue;}
+                    self.adaptive_loads.fetch_add(1,Ordering::Relaxed);
+                    if let Some(block)=self.probe(app,idx,&shard,Some(end)).await{return self.selected(&shard,block,bbox,selection,true);}
+                    break; // At most one new subdivision query in foreground.
+                }
+            }
+            self.fallback.fetch_add(1,Ordering::Relaxed);return None;
         }
         if !c.multiband(){
             if !contains(key.bbox(),bbox){self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
@@ -591,7 +690,19 @@ impl ParentCache{
             if self.coverage_owner.load(Ordering::Relaxed)!=owner{return BackgroundStep::Done;}
             if !super::admission::background_idle(){return BackgroundStep::Retry;}
             let Some(coarse)=row.key.as_ref()else{continue;};
-            let candidate=if row.status=="ready"{continue;}else if let Some(reason)=self.cooldown.lock().unwrap().get(coarse){
+            let candidate=if coarse.name.ends_with(".managed.bin"){
+                let bbox=tile.lonlat_bounds(PADDING);let covered=contains(coarse.bbox(),bbox);
+                if row.status=="ready"&&covered{continue;}
+                let splits=self.managed_splits(app,*idx,tile,coarse,bbox);
+                if self.managed_ready(&splits.ready,bbox,None,false).await.1{continue;}
+                let reason=self.cooldown.lock().unwrap().get(coarse);
+                let dense=matches!(reason,Some("feature_budget"|"unsupported_or_block_budget"))||self.density_rejected(coarse).await;
+                if dense||(!covered&&!splits.query.is_empty()){
+                    let mut candidate=None;
+                    for shard in splits.query{if demand.visited.contains(&shard)||self.cooled(&shard)||self.density_rejected(&shard).await{continue;}candidate=Some(shard);break;}
+                    let Some(shard)=candidate else{continue;};shard
+                }else if row.status=="ready"{continue;}else{coarse.clone()}
+            }else if row.status=="ready"{continue;}else if let Some(reason)=self.cooldown.lock().unwrap().get(coarse){
                 if !c.multiband()||!matches!(reason,"feature_budget"|"unsupported_or_block_budget"){continue;}let Some(split)=self.split_key(app,*idx,tile)else{continue;};split
             }else{coarse.clone()};
             if demand.visited.contains(&candidate)||!seen.insert(candidate.clone())||self.cooled(&candidate){continue;}

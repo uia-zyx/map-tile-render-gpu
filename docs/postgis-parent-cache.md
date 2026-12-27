@@ -258,3 +258,43 @@ multiple eligible layers once quiet, not one attempted layer then silently
 forget the rest. The bounded queue is demand-driven, not a whole-world bulk
 pre-render; request new regions to prepare them. Disk TTL/quota and source
 revision checks still apply independently.
+
+
+## Durable adaptive subdivisions of dense managed parents
+
+The regional, launcher-attested **immutable** generation can use a tiny
+checksummed density ledger alongside its existing durable parent blocks.
+A completed native parent query rejected by the fixed feature/byte budget
+(8,000 / 6 MiB) writes a distinct versioned marker bound to the exact source,
+filter, generation/revision, parent z/x/y and halo identity. Unknown geometry,
+connection failures, timeouts, interrupted work or absent disk space do not
+become permanent density markers. On restart a valid marker skips only the
+known oversized speculative query; an exact foreground child is never
+suppressed. Explicit source refresh atomically rotates the source revision
+and removes owned markers and shards. Mutable/external sources retain their
+existing finite TTL and process-local cooldown behavior.
+
+For managed parents (including a single z14 band), a visible child derives
+up to eight deterministic finer candidates down its own ancestor path,
+starting at z+2 where available. Each candidate uses the smallest discrete
+halo (256/512/1024/1200px, or an applicable smaller overview halo) whose
+native rectangle encloses the actual requested BBOX. Up to 32 deterministic
+ready-only compatible halo keys may be checked; at most two complete stored
+files are read. A foreground request still attempts at most one new finer
+query, after any coarse attempt. Further visible/idle demand can advance
+past persisted rejected candidates instead of repeatedly executing them.
+No global child enumeration, no extra tables, indexes or whole-world SQL.
+
+A successful raw shard is the coverage evidence: it is checksummed, complete
+for its own native rectangle and atomically persisted before RAM admission.
+A descendant is rendered from a **single** proof-complete covering shard,
+including a compatible larger previously stored halo; insufficient coverage
+or ambiguous native geometry falls back to exact online child SQL. The
+system does not union overlapping shards, deduplicate feature bytes, mark a
+partially prepared coarse block "complete", or promise zero SQL for genuinely
+over-budget exact child queries. `density_ledger_hits`, `density_ledger_writes`,
+`managed_shard_candidates` and bounded query/search limits are available in
+health. The disposable native fixture exercises progressively finer actual
+PostGIS density rejections, two viewed child regions under the same coarse
+z14, 48-hour source timestamps, restart reuse with zero SQL, source refresh
+and byte-identical complete PNGs against direct SQL.

@@ -203,6 +203,7 @@ jobs:
           /usr/bin/python3 tests/postgis_zoom_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_parent_cache_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/postgis_parent_background_drain_http_smoke.py target/debug/map-tile-render-gpu "$container"
+          /usr/bin/python3 tests/postgis_managed_density_ledger_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/postgis_scene_cache_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/postgis_parent_multiband_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/postgis_region_reuse_http_smoke.py target/debug/map-tile-render-gpu "$container"
