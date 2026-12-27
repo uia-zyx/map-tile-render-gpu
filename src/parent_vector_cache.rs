@@ -189,6 +189,12 @@ impl ParentCache{
     }
     pub(super) fn fork(&self,budget:Arc<CacheBudget>)->Self{Self::new(budget,self.config,self.disk.clone())}
     pub(super) fn enabled(&self)->bool{self.config.is_some()}
+    pub(super) fn ttl(&self)->Duration{self.config.map_or(Duration::ZERO,|c|c.ttl)}
+    pub(super) fn final_policy(&self)->Option<(u8,u8,u32,u64,bool)>{self.config.map(|c|(c.parent,c.max,c.bands,c.ttl.as_secs(),c.background))}
+    pub(super) fn final_source_revision(&self,app:&Shared,identity:SourceIdentity)->Option<u64>{
+        let prefix=parent_vector_disk::source_prefix(app.project_slug.as_deref(),&identity.source);
+        self.disk.as_ref()?.revision(&prefix)
+    }
     pub(super) fn background(&self)->bool{self.config.is_some_and(|c|c.background)}
     /// A pure raster/local/drawing project has no parent source age lineage.
     /// Preserve its regular derived PNG cache; mixed PostGIS projects remain

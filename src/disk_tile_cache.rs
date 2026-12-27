@@ -294,6 +294,7 @@ impl Binding {
         // collision buffer. Binary fingerprint prevents schema drift.
         format!("{}.{}.bin",self.scope,hash(format!("{key:?}").as_bytes()))
     }
+    pub(super) fn ttl(&self)->Duration{self.cache.ttl}
     pub(super) fn write_only(&self)->bool { self.cache.mode==Mode::Write }
     pub(super) fn generation(&self)->u64 {
         self.cache.generation.load(Ordering::Relaxed)
@@ -345,7 +346,7 @@ mod tests{
     use super::*;
     use map_tile_render_gpu::tile::Tile;
     fn key(x:u32)->Key{
-        Key::Composite{tile:Tile::new(4,x,1).unwrap(),gpu:false,layers:vec![0,1],priorities:vec![0,1],buffer_bits:4f64.to_bits()}
+        Key::Composite{tile:Tile::new(4,x,1).unwrap(),gpu:false,layers:vec![0,1],priorities:vec![0,1],buffer_bits:4f64.to_bits(),source_stamp:None}
     }
     fn cache(path:&Path,quota:u64,ttl:Duration,mode:Mode)->Arc<DiskCache>{
         Arc::new(DiskCache::open(path.into(),"test".into(),mode,quota,ttl).unwrap())

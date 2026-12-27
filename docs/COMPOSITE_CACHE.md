@@ -26,3 +26,31 @@ The shared ZIP `manifest.json` includes additive
 archived PNG members. They can demonstrate reuse without relying on network
 or machine-dependent elapsed times. Independent-layer ZIP behavior, admission,
 work/size limits, cancellation and partial archive reporting remain unchanged.
+
+## Saved PNG cache with parent PostGIS source cache
+
+A saved Studio POST with no style/opacity/blending overrides uses the same
+bounded complete-PNG cache as saved GET, including maps with more than
+32 configured layers. Its cache key follows the selected visible source
+and mask dependencies, the exact source identities and persistent parent
+revisions, project/style/drawing revision, source epoch, and effective
+parent/query/disk cache policy. The complete PNG's expiry cannot extend
+past the earliest valid source deadline. A source clear and revision
+change revoke the old key even across process restart. Drafts, explicit
+fresh renders and partial or unverifiable source results are not admitted
+to this source-aware final cache. Active raster/MBTiles dependencies with
+untracked source identity remain conservatively uncached; hidden raster
+layers no longer disable caching for unrelated active vector data.
+
+The example import publishes read-only full-snapshot regional schemas.
+The validated example entrypoint sets the immutable generation marker
+and active-pointer location. For exactly that regional catalog alias,
+DSN, generation schema and one of the three known OSM tables, an exact
+SQL-derived PNG can remain fresh for up to 300 seconds (also capped by
+the final PNG cache TTL), even after its short-lived exact query bytes are
+evicted. Actual cached parent blocks still use their original parent
+deadline. External mutable PostGIS sources keep their ordinary query
+deadline. An active-pointer mismatch disables final caching for the old
+generation. Stop/restart the renderer when changing an imported generation;
+manual external writes are not part of this immutable import contract.
+Explicit source refresh invalidates the corresponding lineage.

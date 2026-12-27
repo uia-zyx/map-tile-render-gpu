@@ -49,10 +49,15 @@ pub(super) struct FailureMemo{
     connections:Mutex<HashMap<usize,SourceFailureKind>>,
     queries:Mutex<HashMap<QueryKey,SourceFailureKind>>,
     oldest_hit:Mutex<Option<Instant>>,
+    deadline:Mutex<Option<Instant>>,
 }
 impl FailureMemo{
     pub(super) fn record_oldest_hit(&self,at:Instant){let mut old=self.oldest_hit.lock().unwrap();*old=Some(old.map_or(at,|prior|prior.min(at)));}
     pub(super) fn oldest_hit(&self)->Option<Instant>{*self.oldest_hit.lock().unwrap()}
+    pub(super) fn record_deadline(&self,at:Instant,ttl:Duration){
+        if let Some(at)=at.checked_add(ttl){let mut old=self.deadline.lock().unwrap();*old=Some(old.map_or(at,|prior|prior.min(at)));}
+    }
+    pub(super) fn deadline(&self)->Option<Instant>{*self.deadline.lock().unwrap()}
     fn get(&self,key:&QueryKey,connection:usize)->Option<SourceFailureKind>{self.connections.lock().unwrap().get(&connection).copied().or_else(||self.queries.lock().unwrap().get(key).copied())}
     fn put(&self,key:QueryKey,connection:usize,kind:SourceFailureKind){if kind==SourceFailureKind::ConnectionUnavailable{self.connections.lock().unwrap().insert(connection,kind);}else{self.queries.lock().unwrap().insert(key,kind);}}
 }
@@ -179,6 +184,26 @@ pub(super) fn source_identities(layers:&[Layer])->anyhow::Result<Vec<Option<Sour
         Ok(Some(SourceIdentity{source:digest(source),filter:digest(filter)}))
     }).collect()
 }
+/// Only the launcher validates and sets this immutable generation contract.
+/// External catalog aliases/DSNs, unknown tables and mismatched pointers are
+/// never granted a longer exact-result lifetime merely because they use OSM.
+pub(super) fn managed_regional_source(l:&Layer)->Option<String>{
+    let generation=std::env::var("MAP_POSTGIS_FINAL_STATIC_GENERATION").ok()?;
+    if generation.len()!=16||!generation.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){return None;}
+    let binding=l.catalog_leaf.as_ref()?;
+    if binding.source_id()!="regional"||binding.table.schema!=format!("map_region_{generation}")
+       ||!matches!(binding.table.table.as_str(),"planet_osm_point"|"planet_osm_line"|"planet_osm_polygon")
+       ||binding.table.geometry_column!="way"||l.dsn.as_deref()!=Some(std::env::var("MAP_REGION_DSN").ok()?.as_str()){return None;}
+    Some(generation)
+}
+pub(super) fn managed_regional_generation(l:&Layer)->Option<String>{
+    let generation=managed_regional_source(l)?;
+    let pointer=std::env::var_os("MAP_POSTGIS_FINAL_STATIC_POINTER")?;
+    let meta=std::fs::symlink_metadata(&pointer).ok()?;
+    if !meta.is_file()||meta.len()>32{return None;}
+    if std::fs::read_to_string(pointer).ok()?.trim()!=generation{return None;}
+    Some(generation)
+}
 fn env_u64(name:&str,default:u64,min:u64,max:u64)->anyhow::Result<u64>{
     let value=match std::env::var(name){
         Ok(v)=>v.parse::<u64>().map_err(|_|anyhow::anyhow!("invalid {name}"))?,
@@ -271,6 +296,11 @@ impl SourceCache {
     }
     pub(super) fn fork(&self)->Arc<Self>{Self::with_policy(self.policy.clone(),self.budget.clone(),self.parent.fork(self.budget.clone()))}
     pub(super) fn ttl(&self) -> Duration {self.policy.ttl}
+    pub(super) fn final_cache_readable(&self)->bool{self.readable()}
+    pub(super) fn final_cache_generation(&self)->u64{self.generation.load(Ordering::Acquire)}
+    pub(super) fn final_exact_ttl(&self,l:&Layer)->Duration{
+        if managed_regional_generation(l).is_some(){Duration::from_secs(300).max(self.ttl())}else{self.ttl()}
+    }
     pub(super) fn auto_batch(&self)->bool{self.policy.auto_batch}
     pub(super) fn tight_bounds_enabled(&self)->bool{self.policy.tight_polygon_bounds}
     #[cfg(test)]
@@ -453,12 +483,12 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     // Disk-first parent blocks are independent of exact result cache mode.
     // Neither a parent hit nor an uncertain membership enters exact cache.
     if !fresh {let generation=cache.generation.load(Ordering::Relaxed);if let Some(tile)=tile{if let Some((j,at,block))=cache.parent.fetch(app,idx,tile,bbox,key.selection.as_ref()).await{
-        if let Some(memo)=memo{memo.record_oldest_hit(at);}
+        if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.parent.ttl());}
         super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"parent_cache_hit");return Ok(FetchedVector::parent(j,block,bbox,key.selection.clone(),identity.source,generation));
     }}}
     if !fresh && cache.readable() {
         if let Some((bytes,at,generation)) = cache.lookup_timed(&key) {
-            if let Some(memo)=memo{memo.record_oldest_hit(at);}
+            if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.final_exact_ttl(l));}
             cache.hits.fetch_add(1, Ordering::Relaxed);
             super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"cache_hit");
             return Ok(FetchedVector::exact(None,bytes,at,identity.source,generation));
@@ -474,7 +504,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh||!cache.readable(){cache.forget(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
     if !fresh && lock.is_some() {
         if let Some((bytes,at,generation)) = cache.lookup_timed(&key) {
-            if let Some(memo)=memo{memo.record_oldest_hit(at);}
+            if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.final_exact_ttl(l));}
             cache.hits.fetch_add(1, Ordering::Relaxed);
             super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"cache_hit");
             return Ok(FetchedVector::exact(None,bytes,at,identity.source,generation));
@@ -497,7 +527,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
                     cache.store_at(key,ticket,bytes.clone(),at);
                     FetchedVector::exact(Some(j),bytes,at,identity.source,ticket)
                 }else{FetchedVector::plain(j)};
-                if let Some(memo)=memo{memo.record_oldest_hit(at);}
+                if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.final_exact_ttl(l));}
                 super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"group_query_member");
                 return Ok(payload);
             }
@@ -551,6 +581,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     cache.completed.fetch_add(1, Ordering::Relaxed);
     super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),if fresh{"fresh"}else{"cache_miss"});
     let at=Instant::now();let bytes=Arc::new(data.bytes);
+    if let Some(memo)=memo{memo.record_deadline(at,cache.final_exact_ttl(l));}
     cache.store_at(key,ticket,bytes.clone(),at);
     if fresh||!cache.readable(){Ok(FetchedVector::plain(data.geojson))}else{Ok(FetchedVector::exact(Some(data.geojson),bytes,at,identity.source,ticket))}
 }
@@ -579,6 +610,14 @@ mod tests {
         let labeled:Style=serde_json::from_value(serde_json::json!({"label":{"field":"name","size":12,"min_zoom":17}})).unwrap();
         assert!(tight_polygon_bounds(&labeled,tile,full,None).is_none());
         let lower=Tile::new(16,39613,20979).unwrap();assert!(tight_polygon_bounds(&labeled,lower,lower.lonlat_bounds(1200.),None).is_some());
+    }
+    #[test]
+    fn source_deadline_retains_earliest_actual_dependency(){
+        let memo=FailureMemo::default();let now=Instant::now();
+        memo.record_deadline(now,Duration::from_secs(300));
+        memo.record_deadline(now-Duration::from_secs(25),Duration::from_secs(30));
+        memo.record_deadline(now,Duration::from_secs(300));
+        assert_eq!(memo.deadline(),Some(now+Duration::from_secs(5)));
     }
     #[test]
     fn failure_memo_is_exact_except_confirmed_connection_unavailable(){

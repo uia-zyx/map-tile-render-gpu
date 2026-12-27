@@ -28,6 +28,7 @@ pub(super) enum Key {
         layers: Vec<usize>,
         priorities: Vec<i32>,
         buffer_bits: u64,
+        source_stamp: Option<[u8;32]>,
     },
 }
 
@@ -109,6 +110,7 @@ impl<K: Eq + Hash> ByteCache<K> {
         None
     }
     pub(super) fn remove(&mut self,key:&K){if let Some((_,data))=self.entries.pop(key){self.remove_bytes(data.capacity());}}
+    pub(super) fn ttl(&self)->Duration{self.ttl}
     pub(super) fn bytes(&self)->usize { self.bytes }
     pub(super) fn len(&self)->usize { self.entries.len() }
     pub(super) fn remove_where(&mut self, predicate: impl Fn(&K)->bool)->usize where K:Clone {
@@ -138,7 +140,7 @@ impl<K: Eq + Hash> ByteCache<K> {
     pub(super) fn put(&mut self, key: K, data: Arc<Vec<u8>>) {
         self.put_at(key,data,Instant::now());
     }
-    fn put_at(&mut self, key:K,data:Arc<Vec<u8>>,at:Instant){
+    pub(super) fn put_at(&mut self, key:K,data:Arc<Vec<u8>>,at:Instant){
         if at.elapsed()>=self.ttl {
             return;
         }
@@ -213,6 +215,7 @@ mod tests {
                 layers,
                 priorities,
                 buffer_bits: buffer.to_bits(),
+                source_stamp: None,
             }
         };
         let key = make(vec![1, 2], vec![0, 10], 4., false);

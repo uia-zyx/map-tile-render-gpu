@@ -49,6 +49,10 @@ PY
 then invalid "committed manifest or provenance is missing or inconsistent"
 fi
 export MAP_CONFIG
+# Validated full snapshots are immutable under the read-only region_reader;
+# the active pointer is rechecked before final PNG cache lookup/admission.
+export MAP_POSTGIS_FINAL_STATIC_GENERATION="$g"
+export MAP_POSTGIS_FINAL_STATIC_POINTER=/generations/active
 # Source generation is independent of paint revisions; rotate with validated import.
 export MAP_POSTGIS_QUERY_CACHE_EPOCH="regional-$g${MAP_POSTGIS_QUERY_CACHE_EPOCH:+-$MAP_POSTGIS_QUERY_CACHE_EPOCH}"
 export MAP_DISK_TILE_CACHE_EPOCH="regional-$g${MAP_DISK_TILE_CACHE_EPOCH:+-$MAP_DISK_TILE_CACHE_EPOCH}"
