@@ -47,7 +47,7 @@ pub(super) struct Report {
     pub issues:Vec<LayerIssue>,
     pub all_failed:bool,
 }
-fn valid_id(id:&str)->bool{!id.is_empty()&&id.len()<=80&&id.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_'||c==b'-')}
+pub(super) fn valid_id(id:&str)->bool{!id.is_empty()&&id.len()<=80&&id.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_'||c==b'-')}
 impl Report {
     pub fn new(tile:DiagnosticTile,requested:usize,rendered:usize,issues:Vec<LayerIssue>)->Option<Self>{
         if tile.z>22||tile.x>=1u32<<tile.z||tile.y>=1u32<<tile.z || requested>MAX_ISSUES||rendered>requested||issues.is_empty()||issues.len()>MAX_ISSUES||rendered+issues.len()!=requested{return None;}

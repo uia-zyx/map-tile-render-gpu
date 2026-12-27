@@ -1030,10 +1030,10 @@ async fn scoped_metatile(
 async fn scoped_composite_preview(
     State(s): State<Service>,
     AxPath((k, z, x, y)): AxPath<(String, u8, u32, String)>,
-    Json(req): Json<composite::CompositePreview>,
+    req: Result<Json<composite::CompositePreview>,axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Response> {
     Ok(no_store(
-        composite::composite_preview(State(s.get(&k).await?), AxPath((z, x, y)), Json(req)).await?,
+        composite::composite_preview(State(s.get(&k).await?), AxPath((z, x, y)), req).await?,
     ))
 }
 async fn scoped_receipt(State(s):State<Service>,AxPath((k,receipt)):AxPath<(String,String)>)->ApiResult<Response>{diagnostics::receipt(s.get(&k).await?,receipt).await}
@@ -1224,7 +1224,7 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
             {
                 match service.activate(&key, existing, false, None).await {
                     Ok(_) => tracing::info!(project=%key,"default Russian road colors upgraded"),
-                    Err(ApiError(_, _message)) => {
+                    Err(ApiErrorData(_, _message, _)) => {
                         tracing::warn!(project=observability::safe_id(&key),"kept existing project unchanged")
                     }
                 }
@@ -1234,10 +1234,10 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
         let draft = builtin::project_draft(preset, &service.base, preset.title().into())?;
         match service.activate(&key, draft, true, Some(preset)).await {
             Ok(_) => tracing::info!(project=%key, "example style provisioned"),
-            Err(ApiError(StatusCode::CONFLICT, _)) => {
+            Err(ApiErrorData(StatusCode::CONFLICT, _, _)) => {
                 // A concurrent create won; never overwrite it.
             }
-            Err(ApiError(_, message)) => bail!("cannot provision example project {key}: {message}"),
+            Err(ApiErrorData(_, message, _)) => bail!("cannot provision example project {key}: {message}"),
         }
     }
     Ok(())

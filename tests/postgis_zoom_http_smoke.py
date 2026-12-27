@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as work:
             def same(a,b):
                 assert a.size==b.size
                 assert all(x==y or (not x[3] and not y[3]) for x,y in zip(a.getdata(),b.getdata())), 'pixel mismatch'
-            code,raw=call('/tiles/unfiltered/4/9/5.png');assert code==500,(code,raw[:200])
+            code,raw=call('/tiles/unfiltered/4/9/5.png');assert code==422 and json.loads(raw)['code']=='feature_budget',(code,raw[:200])
             for x in (9,10):
                 db=png(f'/tiles/zoom/4/{x}/5.png');assert db.getchannel('A').getbbox()
                 same(db,png(f'/tiles/oracle/4/{x}/5.png'))

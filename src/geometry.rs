@@ -1493,7 +1493,7 @@ impl Scene {
         for item in self.tree.locate_in_envelope_intersecting(&bounds) {
             inspected += 1;
             if inspected > 100_000 {
-                bail!("point collision feature budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("collision_budget","point collision feature budget exceeded").into());
             }
             if !item.visible_at(style, tile.z) {
                 continue;
@@ -1548,7 +1548,7 @@ impl Scene {
                     let layout_key=(value.clone(),size.to_bits());
                     if !layouts.contains_key(&layout_key) {
                         if layouts.len() >= MAX_CANDIDATES {
-                            bail!("point label text budget exceeded");
+                            return Err(crate::render_failure::RenderWorkLimit("label_budget","point label text budget exceeded").into());
                         }
                         layouts.insert(layout_key.clone(), TextLayout::new_sized(&value, s,size)?.map(Arc::new));
                     }
@@ -1569,7 +1569,7 @@ impl Scene {
             if !boxes.is_empty() {
                 // Bound before allocating the entire candidate collection.
                 if candidates.len() >= 16_384 {
-                    bail!("point collision candidate budget exceeded");
+                    return Err(crate::render_failure::RenderWorkLimit("collision_budget","point collision candidate budget exceeded").into());
                 }
                 candidates.push(PointCandidate {
                     id: item.order,
@@ -1626,7 +1626,7 @@ impl Scene {
                 for i in self.tree.locate_in_envelope_intersecting(&envelope) {
                     checks += 1;
                     if checks > 2_000_000 {
-                        bail!("building aggregation neighbor budget exceeded");
+                        return Err(crate::render_failure::RenderWorkLimit("geometry_budget","building aggregation neighbor budget exceeded").into());
                     }
                     if i.order != item.order && i.building && i.visible_at(style, tile.z)
                         && style.item_fill_category(i) != class
@@ -1655,7 +1655,7 @@ impl Scene {
             for i in self.tree.locate_in_envelope_intersecting(&envelope) {
                 checks += 1;
                 if checks > 2_000_000 {
-                    bail!("building aggregation neighbor budget exceeded");
+                    return Err(crate::render_failure::RenderWorkLimit("geometry_budget","building aggregation neighbor budget exceeded").into());
                 }
                 if i.order != item.order && eligible(i)
                     && (!categorical || (safe.contains(&i.order) && style.item_fill_category(i) == class))
@@ -1723,7 +1723,7 @@ impl Scene {
                 triangle(mesh, [a, b], [c, b], [a, d], fill);
                 triangle(mesh, [c, b], [c, d], [a, d], fill);
                 if mesh.len() > MAX_VERTICES {
-                    bail!("building aggregate fill exceeds vertex budget");
+                    return Err(crate::render_failure::RenderWorkLimit("geometry_budget","building aggregate fill exceeds vertex budget").into());
                 }
             }
             if style.width > 0. && style.stroke[3] > 0. {
@@ -1732,7 +1732,7 @@ impl Scene {
                 for [a, b] in edges {
                     line(mesh, &[world(a), world(b)], tile, style);
                     if mesh.len() > MAX_VERTICES {
-                        bail!("building aggregate outline exceeds vertex budget");
+                        return Err(crate::render_failure::RenderWorkLimit("geometry_budget","building aggregate outline exceeds vertex budget").into());
                     }
                 }
             }
@@ -1766,14 +1766,14 @@ impl Scene {
             .take(100_001)
             .collect();
         if point_ids.len() > 100_000 {
-            bail!("shared overlay point feature budget exceeded");
+            return Err(crate::render_failure::RenderWorkLimit("overlay_budget","shared overlay point feature budget exceeded").into());
         }
         for c in labels {
             if c.owner.is_some_and(|o| point_ids.contains(&o)) {
                 point_labels.insert(c.owner.unwrap(), c);
             } else {
                 if result.len() >= candidate_limit {
-                    bail!("shared overlay feature candidate budget exceeded");
+                    return Err(crate::render_failure::RenderWorkLimit("overlay_budget","shared overlay feature candidate budget exceeded").into());
                 }
                 result.push(SharedFeature {
                     point: None,
@@ -1791,7 +1791,7 @@ impl Scene {
         for i in self.tree.locate_in_envelope_intersecting(&bounds) {
             inspected += 1;
             if inspected > 100_000 {
-                bail!("shared overlay feature budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("overlay_budget","shared overlay feature budget exceeded").into());
             }
             if !i.visible_at(style, tile.z) {
                 continue;
@@ -1853,7 +1853,7 @@ impl Scene {
                 .and_then(numeric_property)
                 .unwrap_or_else(|| civil_glyph.map_or(0., |g| g.rank));
             if result.len() >= candidate_limit {
-                bail!("shared overlay feature candidate budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("overlay_budget","shared overlay feature candidate budget exceeded").into());
             }
             result.push(SharedFeature {
                 point: mark_visible.then_some(p),
@@ -1876,7 +1876,7 @@ impl Scene {
     pub fn vertices_masked(&self, tile: Tile, style: &Style, mask_id: u32) -> Result<Vec<Vertex>> {
         style.validate()?;
         if let Some(passes)=&style.symbol_passes {
-            anyhow::ensure!(mask_id==0 && self.metadata.point_parts==0,"symbol passes support line/polygon geometry without masks only");
+            if mask_id!=0 || self.metadata.point_parts!=0 {return Err(crate::render_failure::RenderStyleConflict("symbol passes support line/polygon geometry without masks only").into());}
             return self.symbol_pass_vertices(tile,style,passes);
         }
         let mask = style.spatial_mask.as_ref();
@@ -1889,7 +1889,7 @@ impl Scene {
             .take(if style.expressions.is_some(){100_001}else{usize::MAX})
             .collect();
         if style.expressions.is_some() && items.len()>100_000 {
-            bail!("style expression feature budget exceeded");
+            return Err(crate::render_failure::RenderWorkLimit("geometry_budget","style expression feature budget exceeded").into());
         }
         items.retain(|i| {
             i.visible_at(style, tile.z)
@@ -2045,7 +2045,7 @@ impl Scene {
                 if let Shape::Line(points) = &item.shape {
                     line(&mut mesh, &simplify_line(points, line_tol), tile, outer);
                     if mesh.len() > MAX_VERTICES {
-                        bail!("tile exceeds casing vertex budget");
+                        return Err(crate::render_failure::RenderWorkLimit("geometry_budget","tile exceeds casing vertex budget").into());
                     }
                 }
             }
@@ -2162,7 +2162,7 @@ impl Scene {
                 }
             }
             if mesh.len() > MAX_VERTICES {
-                bail!("tile exceeds vertex budget")
+                return Err(crate::render_failure::RenderWorkLimit("geometry_budget","tile exceeds vertex budget").into())
             }
         }
         Ok(mesh)
@@ -2174,7 +2174,7 @@ impl Scene {
         let [a,b,c,d]=tile.padded_bounds(style.geometry_padding());
         let mut items=self.tree.locate_in_envelope_intersecting(&AABB::from_corners([a,b],[c,d]))
             .take(100_001).collect::<Vec<_>>();
-        anyhow::ensure!(items.len()<=100_000,"symbol pass feature budget exceeded");
+        if !(items.len()<=100_000) {return Err(crate::render_failure::RenderWorkLimit("geometry_budget","symbol pass feature budget exceeded").into());}
         items.retain(|i|i.visible_at(style,tile.z));
         items.sort_unstable_by_key(|i|i.order);
         let mut paint=style.clone();
@@ -2196,7 +2196,7 @@ impl Scene {
                     Shape::Point(_)=>0,
                 };
                 coordinate_work=coordinate_work.saturating_add(count);
-                anyhow::ensure!(coordinate_work<=12_000_000,"symbol pass coordinate budget exceeded");
+                if !(coordinate_work<=12_000_000) {return Err(crate::render_failure::RenderWorkLimit("geometry_budget","symbol pass coordinate budget exceeded").into());}
                 match &item.shape {
                     Shape::Line(points) => if stroke {line(&mut mesh,&simplify_line(points,line_tol),tile,&paint);},
                     Shape::Polygon{rings,tri} => {
@@ -2212,17 +2212,17 @@ impl Scene {
                         if fill {
                             for q in tri.chunks_exact(3){
                                 clipped_triangle(&mut mesh,tile.pixel(q[0]),tile.pixel(q[1]),tile.pixel(q[2]),paint.fill,tile.size());
-                                anyhow::ensure!(mesh.len()<=MAX_VERTICES,"symbol pass vertex budget exceeded");
+                                if !(mesh.len()<=MAX_VERTICES) {return Err(crate::render_failure::RenderWorkLimit("geometry_budget","symbol pass vertex budget exceeded").into());}
                             }
                         }
                         if stroke {for ring in rings {
                             line(&mut mesh,ring,tile,&paint);
-                            anyhow::ensure!(mesh.len()<=MAX_VERTICES,"symbol pass vertex budget exceeded");
+                            if !(mesh.len()<=MAX_VERTICES) {return Err(crate::render_failure::RenderWorkLimit("geometry_budget","symbol pass vertex budget exceeded").into());}
                         }}
                     }
                     Shape::Point(_)=>unreachable!("point source rejected before pass rendering"),
                 }
-                anyhow::ensure!(mesh.len()<=MAX_VERTICES,"symbol pass vertex budget exceeded");
+                if !(mesh.len()<=MAX_VERTICES) {return Err(crate::render_failure::RenderWorkLimit("geometry_budget","symbol pass vertex budget exceeded").into());}
             }
         }
         Ok(mesh)
@@ -2263,7 +2263,7 @@ impl Scene {
                     tile.size(),
                 );
                 if mesh.len() > MAX_VERTICES {
-                    bail!("spatial mask vertex budget exceeded");
+                    return Err(crate::render_failure::RenderWorkLimit("mask_budget","spatial mask vertex budget exceeded").into());
                 }
             }
             if source.buffer_m > 0. {
@@ -2282,7 +2282,7 @@ impl Scene {
                     for ring in rings {
                         line(&mut mesh, ring, tile, &buffer);
                         if mesh.len() > MAX_VERTICES {
-                            bail!("spatial mask vertex budget exceeded");
+                            return Err(crate::render_failure::RenderWorkLimit("mask_budget","spatial mask vertex budget exceeded").into());
                         }
                     }
                 }
@@ -2316,7 +2316,7 @@ impl Scene {
                         tile.size(),
                     );
                     if mesh.len() > MAX_VERTICES {
-                        bail!("pattern coverage vertex budget exceeded");
+                        return Err(crate::render_failure::RenderWorkLimit("pattern_budget","pattern coverage vertex budget exceeded").into());
                     }
                 }
             }
@@ -2347,7 +2347,7 @@ impl Scene {
         for item in self.tree.locate_in_envelope_intersecting(&selection) {
             inspected += 1;
             if inspected > 100_000 {
-                bail!("point image feature budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("geometry_budget","point image feature budget exceeded").into());
             }
             if !item.visible_at(style, tile.z) {
                 continue;
@@ -2422,7 +2422,7 @@ impl Scene {
         for i in self.tree.locate_in_envelope_intersecting(&bounds) {
             inspected += 1;
             if inspected > 100_000 {
-                bail!("civil symbol feature budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("geometry_budget","civil symbol feature budget exceeded").into());
             }
             if !i.visible_at(style, tile.z) {
                 continue;
@@ -2517,7 +2517,7 @@ impl Scene {
         for item in self.tree.locate_in_envelope_intersecting(&bounds) {
             inspected += 1;
             if inspected > 100_000 {
-                bail!("label feature budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("label_budget","label feature budget exceeded").into());
             }
             if !item.visible_at(style, tile.z)
                 || matches!(item.shape, Shape::Point(_))
@@ -2566,7 +2566,7 @@ impl Scene {
             let layout_key=(text.clone(),size.to_bits());
             if !layouts.contains_key(&layout_key) {
                 if layouts.len() >= MAX_CANDIDATES {
-                    bail!("label text budget exceeded");
+                    return Err(crate::render_failure::RenderWorkLimit("label_budget","label text budget exceeded").into());
                 }
                 layouts.insert(layout_key.clone(), TextLayout::new_sized(&text, s,size)?.map(Arc::new));
             }
@@ -2591,7 +2591,7 @@ impl Scene {
                 let angle=angle+rotation;
                 if labels::point_in_rect(anchor, search) {
                     if candidates.len() >= MAX_CANDIDATES {
-                        bail!("label candidate budget exceeded");
+                        return Err(crate::render_failure::RenderWorkLimit("label_budget","label candidate budget exceeded").into());
                     }
                     let mut candidate = Candidate::new(
                         anchor,
@@ -3065,7 +3065,7 @@ fn hatch_triangle(
     for k in start..=end {
         *work += 1;
         if *work > 1_000_000 {
-            bail!("hatch stripe work budget exceeded");
+            return Err(crate::render_failure::RenderWorkLimit("pattern_budget","hatch stripe work budget exceeded").into());
         }
         let center = k as f64 * h.spacing - phase;
         let strip = halfplane(&poly, n, center - h.width / 2.);
@@ -3074,7 +3074,7 @@ fn hatch_triangle(
             triangle(out, strip[0], strip[i], strip[i + 1], h.color);
         }
         if out.len() > MAX_VERTICES {
-            bail!("hatch vertex budget exceeded");
+            return Err(crate::render_failure::RenderWorkLimit("pattern_budget","hatch vertex budget exceeded").into());
         }
     }
     Ok(())
@@ -3356,7 +3356,7 @@ impl RoadNetworkMesh {
             }
             self.count += batch.outer.len() + batch.inner.len() + batch.arrows.len() - previous;
             if self.count > MAX_VERTICES {
-                bail!("road network vertex budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("road_budget","road network vertex budget exceeded").into());
             }
         }
         Ok(())
@@ -3416,7 +3416,7 @@ fn road_arrows(
                     [0.12, 0.11, 0.1, 0.7],
                 );
                 if mesh.len() > MAX_VERTICES {
-                    bail!("road direction vertex budget exceeded");
+                    return Err(crate::render_failure::RenderWorkLimit("road_budget","road direction vertex budget exceeded").into());
                 }
                 k += period;
             }

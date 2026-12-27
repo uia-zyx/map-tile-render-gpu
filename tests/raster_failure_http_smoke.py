@@ -62,7 +62,11 @@ def check(prefetch):
     assert all(i['source_alias'] is None and i['mask_source_id'] is None for i in r['issues'])
     assert strict(ids)[0]>=400
     # Invalid request or opaque GDAL failure must never become partial.
-    assert partial(['good','broken'])[0]>=400
+    code,h,error=partial(['good','imagery','broken']);body=json.loads(error)
+    assert code==500 and body['code']=='internal_error' and body['stage']=='raster_source' and body['layer_id']=='broken',body
+    assert {i['layer_id']:i['code'] for i in body['omitted_sources']}=={'imagery':'raster_unavailable'},body
+    assert h.get('X-Map-Partial') is None and h.get('X-Map-Cache') is None
+    assert all(v.encode() not in error for v in ['broken.tif','missing.tif',str(root),'gdalwarp'])
     assert partial(['unknown'])[0]==400
     code,h,b=partial(['imagery','shade']);assert code==200 and receipt(h)['all_failed'] and png(b).getchannel('A').getextrema()==(0,0)
     wms=query('/wms',SERVICE='WMS',VERSION='1.3.0',REQUEST='GetMap',CRS='EPSG:3857',BBOX=','.join(map(str,bbox)),WIDTH=256,HEIGHT=256,LAYERS=','.join(ids),STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',DECLUTTER='shared',renderer='cpu')

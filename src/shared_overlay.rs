@@ -126,7 +126,7 @@ fn select(
     buffer: f64,
 ) -> Result<Vec<Ranked>> {
     if candidates.len() > MAX_SHARED_FEATURES {
-        bail!("shared overlay candidate budget exceeded");
+        return Err(crate::render_failure::RenderWorkLimit("overlay_budget","shared overlay candidate budget exceeded").into());
     }
     candidates.sort_by(|a, b| order(a, b, layers));
     let tree = RTree::bulk_load(
@@ -149,7 +149,7 @@ fn select(
             for e in tree.locate_in_envelope_intersecting(&expanded(*b, buffer / 2.)) {
                 checks += 1;
                 if checks > MAX_SHARED_CHECKS {
-                    bail!("shared overlay collision comparison budget exceeded");
+                    return Err(crate::render_failure::RenderWorkLimit("collision_budget","shared overlay collision comparison budget exceeded").into());
                 }
                 if e.rank < rank {
                     blocked = true;
@@ -243,7 +243,7 @@ pub fn paint_collected(
             continue;
         }
         if features.len() > MAX_SHARED_FEATURES - candidates.len() {
-            bail!("shared overlay candidate budget exceeded");
+            return Err(crate::render_failure::RenderWorkLimit("overlay_budget","shared overlay candidate budget exceeded").into());
         }
         candidates.extend(
             features
@@ -280,7 +280,7 @@ pub fn paint_collected(
                         point_symbol(&mut mesh, tile.pixel(p), layer.style,tile.size());
                     }
                     if mesh.len() > 1_000_000 {
-                        bail!("shared overlay point vertex budget exceeded");
+                        return Err(crate::render_failure::RenderWorkLimit("overlay_budget","shared overlay point vertex budget exceeded").into());
                     }
                 }
             }
