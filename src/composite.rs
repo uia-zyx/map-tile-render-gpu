@@ -486,8 +486,9 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
     let mut atlas = masks::MaskAtlas::default();
     let mut remaining = MAX_SHARED_FEATURES;
     let prefetch_rasters = raster_prefetch_enabled(gpu);
-    // Overlap at most two source requests (including parsing or raster data) while keeping
-    // the configured paint order and the global eight-permit work bound.
+    // Preserve ordered compositing while allowing selective ordinary PostGIS
+    // previews to use the available bounded source capacity. Other paths keep
+    // their previous two-source window (WMS, rasters, masks, overlays, MBTiles).
     let requests = indices
         .into_iter()
         .zip(opt.priorities.iter().copied())
@@ -504,6 +505,14 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
         }).collect::<Vec<_>>();
     if !recovery.fresh && s.source_cache.parent.affects_render(s) && !s.source_cache.parent.background() {let _=tokio::time::timeout(std::time::Duration::from_secs(9),s.source_cache.parent.prefetch(s,tile,&requests)).await;}
     let requested=requests.len();let mut issues=Vec::new();
+    let eligible=recovery.enabled&&!tile.is_metatile()&&!super::request_guard::public_viewer_enabled()
+        && requests.iter().all(|(idx,_)|{
+            let layer=&s.layers[*idx];
+            let style=overrides.get(idx).and_then(|v|v.style.as_ref()).unwrap_or(&layer.cfg.style);
+            layer.dsn.is_some()&&layer.overlay.is_none()&&layer.cfg.vector_mbtiles.is_none()&&style.spatial_mask.is_none()
+        });
+    let source_fanout=super::admission::source_fanout(tile.z,eligible).min(requested.max(1));
+    tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),source_fanout,requested,"composite_source_fanout");
     let memo=(recovery.enabled||recovery.track_source_age).then(||Arc::new(source_cache::FailureMemo::default()));
     // Compatible catalog-bound visible layers can share a native spatial
     // SELECT even without an authored group. Exact bbox, effective zoom
@@ -588,7 +597,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
             Ok::<_, ApiError>(PendingSource::Ready(idx, priority, scene, prefetched_raster, style, opacity, blend_mode))
             }
         })
-        .buffered(2);
+        .buffered(source_fanout);
     futures_util::pin_mut!(pending);
     loop {
         let started = Instant::now();

@@ -111,3 +111,24 @@ CI использует реальный PostGIS с read-only ролью и `pg_
 и используют существующий глобальный лимит PostGIS RAM (`...GLOBAL_MIB`).
 Состояние и счётчики — `healthz.postgis_query_cache.scenes`; подробный этап
 `scene_decode` сообщает `hit`, `miss`, `bypass` или `error`.
+
+### Interactive source concurrency
+
+`MAP_RENDER_SOURCE_FANOUT=auto` allows 2–4 parallel source preparations on
+ordinary PostGIS previews at z12 and above, while retaining configured paint
+order. The limit is capped by the maximum admitted HTTP tile count so the
+existing eight source-work slots cannot be multiplied. Wide/overview, WMS,
+metatile, raster, masks, drawing-overlay and public-viewer paths retain their
+previous two-source window. Set it to `2`, `3` or `4` to cap selective
+preview fanout; a larger value is not a request to increase database connections.
+
+Equivalent native group unions share an active generation-fenced result across
+concurrent requests (including cache-off in-flight work). Each caller still
+partitions and applies independent typed filters; the weak registry does not
+retain a completed result beyond the caller lifetime or readable raw-cache TTL.
+Speculative union SQL has a 2.5-second statement deadline, independently of
+ordinary exact layer reads (10 seconds). Group timeout and group size rejection
+skip only the speculative union on comparable requests; exact layer reads,
+visibility, order, freshness and partial-source diagnostics remain unchanged.
+The debug event `composite_source_fanout` and health counters
+`batch_coalesced` and `batch_speculative_cooldown_skips` expose this behavior.

@@ -90,22 +90,29 @@ struct BatchRejectKey{group:GroupKey,filters:[u8;32]}
 impl BatchRejectKey{
     fn family(&self)->Self{let mut out=self.clone();let extent=|b:[u64;4]|{let b=b.map(f64::from_bits);let bucket=|n:f64|(n.max(1e-12).log2().round() as i64) as u64;[bucket(b[2]-b[0]),bucket(b[3]-b[1]),0,0]};out.group.bounds=extent(out.group.bounds);out.group.tight_bounds=out.group.tight_bounds.map(extent);out}
 }
-/// Request-scoped bounded union. No persistent group payload: each partition
-/// enters its original alias-specific quota/epoch/generation-fenced leaf cache.
+/// Request-scoped bounded union. Identical concurrent requests may share the
+/// same immutable active union; only partitions enter durable leaf caches.
+/// The weak registry retains neither payload nor connection after callers finish.
+struct BatchFlight {
+    generation:u64,
+    raw:tokio::sync::OnceCell<Option<(geojson::GeoJson,u64,Instant)>>,
+}
+impl BatchFlight { fn new(generation:u64)->Self{Self{generation,raw:tokio::sync::OnceCell::new()}} }
+/// Each partition retains its own alias, quota, epoch and generation fence.
 pub(super) struct GroupBatch {
     pub(super) members: Vec<usize>,
     key:GroupKey,
-    raw:tokio::sync::OnceCell<Option<(geojson::GeoJson,u64,Instant)>>,
+    flight:tokio::sync::OnceCell<Option<Arc<BatchFlight>>>,
 }
 impl GroupBatch {
     pub(super) fn new(members:Vec<usize>,key:GroupKey)->Self{
-        Self{members,key,raw:tokio::sync::OnceCell::new()}
+        Self{members,key,flight:tokio::sync::OnceCell::new()}
     }
     async fn member(&self,app:&Shared,idx:usize,bbox:[f64;4],tight:Option<[f64;4]>,zoom:Option<(&FeatureZoom,u8)>)->Option<(geojson::GeoJson,u64,Instant)>{
         if GroupKey::for_layer(&app.layers[idx],bbox,tight,zoom,app.source_cache.auto_batch()).as_ref()!=Some(&self.key){return None;}
         let position=self.members.iter().position(|v|*v==idx)?;
         let cache=&app.source_cache;
-        let (raw,ticket,at)=self.raw.get_or_init(||async{
+        let flight=self.flight.get_or_init(||async{
             let layer=&app.layers[idx];
             let binding=layer.catalog_leaf.as_ref()?;
             let dsn=layer.dsn.as_deref()?;
@@ -120,18 +127,19 @@ impl GroupBatch {
                 Some(ob.filter.clone())
             }).collect::<Option<Vec<_>>>()?;
             let reject=BatchRejectKey{group:self.key.clone(),filters:digest(serde_json::to_vec(&filters).ok()?)};
-            // Coalesce identical rejected attempts across simultaneous HTTP
-            // requests even if raw leaf caching is disabled. Success still
-            // enters each request's original bounded partition path.
-            let lock=cache.batch_join(&reject);let _guard=lock.lock().await;
-            if cache.batch_rejected(&reject){cache.batch_cooldown_skips.fetch_add(1,Ordering::Relaxed);super::observability::layer_stage("postgis_group",&layer.cfg.id,idx,Duration::ZERO,"budget_cooldown");return None;}
+            // A second HTTP request may join the same exact authorized union,
+            // not merely wait for its lock and repeat SQL afterwards.
             let ticket=cache.generation.load(Ordering::Relaxed);
+            let (flight,joined)=cache.batch_join(&reject,ticket);
+            if joined{cache.batch_coalesced.fetch_add(1,Ordering::Relaxed);}
+            flight.raw.get_or_init(||async{
+            if cache.batch_rejected(&reject){cache.batch_cooldown_skips.fetch_add(1,Ordering::Relaxed);super::observability::layer_stage("postgis_group",&layer.cfg.id,idx,Duration::ZERO,"speculative_cooldown");return None;}
             let at=Instant::now();
             cache.queries.fetch_add(1,Ordering::Relaxed);
             cache.batch_started.fetch_add(1,Ordering::Relaxed);
             let data=match sources::postgis_composite_group_data(dsn,&binding.table,bbox,tight,&filters,zoom,layer.cfg.postgis_simplify_m).await{
                 Ok(v)=>v,
-                Err(error)=>{if error.downcast_ref::<SourceFailure>().is_some_and(|e|e.0==SourceFailureKind::FeatureBudget){cache.remember_batch_rejection(reject,ticket);}
+                Err(error)=>{if error.downcast_ref::<SourceFailure>().is_some_and(|e|matches!(e.0,SourceFailureKind::FeatureBudget|SourceFailureKind::QueryTimeout)){cache.remember_batch_rejection(reject,ticket);}
                     cache.failures.fetch_add(1,Ordering::Relaxed);cache.batch_fallbacks.fetch_add(1,Ordering::Relaxed);
                     super::observability::layer_stage("postgis_group",&layer.cfg.id,idx,at.elapsed(),super::observability::source_error(&error));return None;}
             };
@@ -141,7 +149,10 @@ impl GroupBatch {
             if c.features.iter().any(|f|member_flags(f,self.members.len()).is_none()){cache.batch_fallbacks.fetch_add(1,Ordering::Relaxed);return None;}
             cache.batch_completed.fetch_add(1,Ordering::Relaxed);
             Some((data.geojson,ticket,at))
+            }).await;
+            Some(flight)
         }).await.as_ref()?;
+        let (raw,ticket,at)=flight.raw.get()?.as_ref()?;
         let geojson::GeoJson::FeatureCollection(c)=raw else{return None;};
         let mut selected=Vec::new();
         for f in &c.features{
@@ -242,7 +253,8 @@ pub(super) struct SourceCache {
     batch_cooldown_skips:AtomicU64,
     batch_rejects:Mutex<LruCache<BatchRejectKey,Instant>>,
     batch_families:Mutex<LruCache<BatchRejectKey,Instant>>,
-    batch_inflight:Mutex<HashMap<BatchRejectKey,Weak<AsyncMutex<()>>>>,
+    batch_inflight:Mutex<HashMap<BatchRejectKey,Weak<BatchFlight>>>,
+    batch_coalesced:AtomicU64,
     invalidations:AtomicU64,
     removed:AtomicU64,
 }
@@ -256,7 +268,7 @@ impl SourceCache {
             scenes:SceneCache::new(budget.clone(),if policy.mode==Mode::ReadWrite{policy.scene_bytes}else{0},policy.ttl),
             policy,budget,parent,inflight:Mutex::new(HashMap::new()),timeout_cooldown:Mutex::new(HashMap::new()),timeout_cooldown_hits:AtomicU64::new(0),generation:AtomicU64::new(0),
             hits:AtomicU64::new(0),queries:AtomicU64::new(0),completed:AtomicU64::new(0),
-            failures:AtomicU64::new(0),batch_started:AtomicU64::new(0),batch_completed:AtomicU64::new(0),batch_fallbacks:AtomicU64::new(0),batch_cooldown_skips:0.into(),batch_rejects:Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())),batch_families:Mutex::new(LruCache::new(NonZeroUsize::new(128).unwrap())),batch_inflight:Mutex::new(HashMap::new()),invalidations:AtomicU64::new(0),removed:AtomicU64::new(0)
+            failures:AtomicU64::new(0),batch_started:AtomicU64::new(0),batch_completed:AtomicU64::new(0),batch_fallbacks:AtomicU64::new(0),batch_cooldown_skips:0.into(),batch_rejects:Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())),batch_families:Mutex::new(LruCache::new(NonZeroUsize::new(128).unwrap())),batch_inflight:Mutex::new(HashMap::new()),batch_coalesced:0.into(),invalidations:AtomicU64::new(0),removed:AtomicU64::new(0)
         })
     }
     pub(super) fn configured()->anyhow::Result<(Arc<Self>,Arc<tile_cache::CacheBudget>)>{
@@ -292,7 +304,22 @@ impl SourceCache {
         map.insert(key.clone(), Arc::downgrade(&lock));
         lock
     }
-    fn batch_join(&self,key:&BatchRejectKey)->Arc<AsyncMutex<()>>{let mut map=self.batch_inflight.lock().unwrap();map.retain(|_,v|v.strong_count()>0);if let Some(lock)=map.get(key).and_then(Weak::upgrade){return lock;}let lock=Arc::new(AsyncMutex::new(()));map.insert(key.clone(),Arc::downgrade(&lock));lock}
+    fn batch_join(&self,key:&BatchRejectKey,generation:u64)->(Arc<BatchFlight>,bool){
+        let mut map=self.batch_inflight.lock().unwrap();
+        map.retain(|_,v|v.strong_count()>0);
+        if let Some(flight)=map.get(key).and_then(Weak::upgrade){
+            // Completed values may be reused only under the existing readable
+            // cache TTL. Cache-off can still join work already in progress.
+            let compatible=flight.generation==generation&&match flight.raw.get(){
+                None=>true,
+                Some(Some((_,_,at)))=>self.readable()&&at.elapsed()<self.ttl(),
+                Some(None)=>false,
+            };
+            if compatible{return (flight,true);}
+        }
+        let flight=Arc::new(BatchFlight::new(generation));
+        map.insert(key.clone(),Arc::downgrade(&flight));(flight,false)
+    }
     fn batch_rejected(&self,key:&BatchRejectKey)->bool{let now=Instant::now();self.batch_rejects.lock().unwrap().peek(key).is_some_and(|at|*at>now)||self.batch_families.lock().unwrap().peek(&key.family()).is_some_and(|at|*at>now)}
     fn remember_batch_rejection(&self,key:BatchRejectKey,ticket:u64){let mut exact=self.batch_rejects.lock().unwrap();let mut family=self.batch_families.lock().unwrap();if self.generation.load(Ordering::Relaxed)!=ticket{return;}family.put(key.family(),Instant::now()+Duration::from_secs(10));exact.put(key,Instant::now()+Duration::from_secs(120));}
     fn forget(&self,key:&QueryKey){self.entries.lock().unwrap().remove(key);}
@@ -358,6 +385,8 @@ impl SourceCache {
             "batch_queries_completed":self.batch_completed.load(Ordering::Relaxed),
             "batch_fallbacks":self.batch_fallbacks.load(Ordering::Relaxed),
             "batch_budget_cooldown_skips":self.batch_cooldown_skips.load(Ordering::Relaxed),
+            "batch_speculative_cooldown_skips":self.batch_cooldown_skips.load(Ordering::Relaxed),
+            "batch_coalesced":self.batch_coalesced.load(Ordering::Relaxed),
             "invalidations":self.invalidations.load(Ordering::Relaxed),
             "removed_entries":self.removed.load(Ordering::Relaxed),
             "entries":entries.len(),"bytes":entries.bytes(),
@@ -569,6 +598,25 @@ mod tests {
         let mut changed=key.clone();changed.filters=[2;32];assert!(!cache.batch_rejected(&changed));
         let mut changed_zoom=key.clone();changed_zoom.group.bounds=[0_f64,0.,0.25,0.25].map(f64::to_bits);assert!(!cache.batch_rejected(&changed_zoom));
         cache.invalidate_source(SourceIdentity{source:[1;32],filter:[2;32]});assert!(!cache.batch_rejected(&key));cache.remember_batch_rejection(key.clone(),0);assert!(!cache.batch_rejected(&key));
+    }
+    #[test]
+    fn union_flight_shares_active_work_not_generation_or_expired_result(){
+        let key=BatchRejectKey{group:GroupKey{authority:[4;32],explicit:false,bounds:[0_f64,0.,1.,1.].map(f64::to_bits),tight_bounds:None,selection:None,simplification:None},filters:[1;32]};
+        let cache=SourceCache::new(Duration::from_secs(30),tile_cache::CacheBudget::new(1024));
+        let (first,joined)=cache.batch_join(&key,0);assert!(!joined);
+        let (second,joined)=cache.batch_join(&key,0);assert!(joined&&Arc::ptr_eq(&first,&second));
+        let raw=||geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:vec![],foreign_members:None});
+        assert!(first.raw.set(Some((raw(),0,Instant::now()-Duration::from_secs(31)))).is_ok());
+        let (next,joined)=cache.batch_join(&key,0);assert!(!joined&&!Arc::ptr_eq(&first,&next));
+        assert!(next.raw.set(Some((raw(),0,Instant::now()))).is_ok());
+        assert!(cache.batch_join(&key,0).1);
+        cache.invalidate_source(SourceIdentity{source:[1;32],filter:[2;32]});
+        assert!(!cache.batch_join(&key,1).1);
+        let off=SourceCache::new(Duration::ZERO,tile_cache::CacheBudget::new(1024));
+        let (active,joined)=off.batch_join(&key,0);assert!(!joined);
+        assert!(off.batch_join(&key,0).1);
+        assert!(active.raw.set(Some((raw(),0,Instant::now()))).is_ok());
+        assert!(!off.batch_join(&key,0).1);
     }
     #[test]
     fn tight_geometry_candidate_is_conservative_and_respects_label_zoom(){

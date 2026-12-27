@@ -34,10 +34,10 @@ def await_pred(fn,seconds=4):
         time.sleep(.05)
     raise AssertionError('condition did not resolve')
 @contextlib.contextmanager
-def server(root,tight=1,parent='off',batch=1):
+def server(root,tight=1,parent='off',batch=1,fanout='auto'):
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_TILE_TEST_POSTGIS_DSN'}
-    env.update(MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_POSTGIS_QUERY_CACHE_TTL_SECS='0',MAP_POSTGIS_AUTO_BATCH=str(batch),MAP_POSTGIS_TIGHT_POLYGON_BOUNDS=str(tight),MAP_DISK_TILE_CACHE_MODE='off',MAP_POSTGIS_PARENT_ZOOM=parent,MAP_POSTGIS_PARENT_INTERACTIVE_POLICY='background',MAP_POSTGIS_PARENT_DISK_DIR=str(root/'parent-cache'),MAP_POSTGIS_PARENT_DISK_MAX_MIB='32',MAP_POSTGIS_QUERY_CACHE_EPOCH='hotfix-fixture',MAP_RENDER_MAX_ACTIVE='2',MAP_RENDER_QUEUE_WAIT_MS='2000',MAP_LOG_LEVEL='debug',MAP_LOG_FORMAT='json')
+    env.update(MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_POSTGIS_QUERY_CACHE_TTL_SECS='0',MAP_POSTGIS_AUTO_BATCH=str(batch),MAP_POSTGIS_TIGHT_POLYGON_BOUNDS=str(tight),MAP_DISK_TILE_CACHE_MODE='off',MAP_POSTGIS_PARENT_ZOOM=parent,MAP_POSTGIS_PARENT_INTERACTIVE_POLICY='background',MAP_POSTGIS_PARENT_DISK_DIR=str(root/'parent-cache'),MAP_POSTGIS_PARENT_DISK_MAX_MIB='32',MAP_POSTGIS_QUERY_CACHE_EPOCH='hotfix-fixture',MAP_RENDER_MAX_ACTIVE='2',MAP_RENDER_SOURCE_FANOUT=fanout,MAP_RENDER_QUEUE_WAIT_MS='2000',MAP_LOG_LEVEL='debug',MAP_LOG_FORMAT='json')
     env.pop('RUST_LOG',None)
     with (root/'server.log').open('w+') as log:
         proc=subprocess.Popen([str(binary)],cwd=root,env=env,stdout=log,stderr=log)
@@ -90,6 +90,73 @@ with tempfile.TemporaryDirectory() as work:
         assert sum(e.get('request_id')==rid and e.get('stage')=='postgis_query' and e.get('outcome')=='ok' for e in events(root))==2
         assert health(base,group)['batch_budget_cooldown_skips']>=1
         print('DENSE NATIVE: ordinary 20001 -> visible exact polygon oracle, union rejected by bytes then no second union; ms',round(ms,2),round(elapsed,2),round(repeat,2),'union bytes',e['selected_bytes'],flush=True)
+    # Identical requests share the same exact union while it is active.
+    # A disposable real DB table lock holds the query long enough to make
+    # overlap deterministic; no sleep hook or simulated source in renderer.
+    def sql(statement):return subprocess.check_output(['docker','exec',db,'psql','-XAt','-U','postgres','-d','map_test','-c',statement],text=True).strip()
+    @contextlib.contextmanager
+    def held(seconds):
+        proc=subprocess.Popen(['docker','exec',db,'psql','-XAt','-U','postgres','-d','map_test','-c',
+          f"BEGIN; LOCK TABLE map_tile_test.parent_base IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep({seconds}); COMMIT"],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        try:
+            await_pred(lambda:sql("SELECT count(*) FROM pg_locks WHERE relation='map_tile_test.parent_base'::regclass AND mode='AccessExclusiveLock' AND granted")=='1')
+            yield
+        finally:
+            assert proc.wait(timeout=10)==0,proc.stderr.read()
+    scope2='/api/projects/concurrent-union'
+    def filtered(id,value,style):
+        n=node(id,'src',style);n['filter']={'op':'eq','column':'id','value':value};return n
+    nodes2=[filtered('a','a',point),filtered('b','b',{**point,'point':[0,0,1,1]})]
+    perf='/api/projects/source-fanout'
+    fan_nodes=[filtered('layer'+str(i),['a','b','c'][i%3],{**point,'point':[i/8,0.5,1-i/8,1]}) for i in range(8)]
+    fan_ids=[n['id'] for n in fan_nodes]
+    def fan_bench(base,expected):
+        import statistics
+        times=[];result=None
+        for _ in range(5):
+            before=health(base,perf);p,rid,partial,elapsed=render(base,perf,18,fan_ids)
+            assert not partial
+            assert health(base,perf)['queries_completed']-before['queries_completed']==8
+            e=await_pred(lambda:next((e for e in events(root) if e.get('request_id')==rid and e.get('message')=='composite_source_fanout'),None))
+            assert e['source_fanout']==expected,e
+            if result is None:result=p
+            assert result==p;times.append(elapsed)
+        return result,statistics.median(times)
+    with server(root,batch=0,fanout='2') as base:
+        install(base,scope2,[source('src','parent_base')],nodes2)
+        independent=render(base,scope2,18,['a','b'])[0]
+        install(base,perf,[source('src','parent_base')],fan_nodes)
+        fan_oracle,baseline=fan_bench(base,2)
+    with server(root,batch=0,fanout='auto') as base:
+        after_png,after_ms=fan_bench(base,4);assert after_png==fan_oracle
+        print('SOURCE FANOUT NATIVE: ordered exact PNG, 8 spatial reads each; median 2->4 tasks ms',round(baseline,2),round(after_ms,2),flush=True)
+    with server(root,batch=1) as base:
+        before=health(base,scope2);native=stats('parent_base','group')
+        with held(.9):
+            import threading
+            barrier=threading.Barrier(2)
+            def same(_):barrier.wait();return render(base,scope2,18,['a','b'])
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                results=list(pool.map(same,range(2)))
+        assert all(p==independent and not partial for p,_,partial,_ in results)
+        after=health(base,scope2)
+        assert after['batch_queries_started']-before['batch_queries_started']==1,after
+        assert after['batch_coalesced']-before['batch_coalesced']==1,after
+        await_pred(lambda:stats('parent_base','group')==native+1,2)
+        assert stats('parent_base','group')==native+1
+        # The speculative lock/statement timeout must fall back to complete
+        # exact reads, then skip the failed union on the repeat.
+        before=after
+        with held(3.0):
+            p,rid,partial,elapsed=render(base,scope2,18,['a','b'])
+        assert p==independent and not partial
+        after=health(base,scope2)
+        assert after['batch_queries_started']-before['batch_queries_started']==1 and after['batch_fallbacks']-before['batch_fallbacks']==1,after
+        e=await_pred(lambda:next((e for e in events(root) if e.get('request_id')==rid and e.get('stage')=='postgis_group' and e.get('outcome')=='query_timeout'),None))
+        p,rid,partial,repeat=render(base,scope2,18,['a','b']);assert p==independent and not partial
+        final=health(base,scope2);assert final['batch_queries_started']==after['batch_queries_started'] and final['batch_speculative_cooldown_skips']>after['batch_speculative_cooldown_skips'],final
+        assert final['queries_completed']-after['queries_completed']==2
+        print('CONCURRENT UNION NATIVE: two concurrent complete identical previews, 1 actual group SELECT; speculative timeout falls back exact, repeat skips union; HTTP ms',round(elapsed,2),round(repeat,2),flush=True)
     with server(root,tight=1,parent='1,4,8,12,16') as base:
         install(base,band,[source('poly','halo_dense_poly'),source('point','parent_base'),source('latent','parent_detail')],[node('overview','point',point,1,7),node('poly','poly',poly,16,20),node('latent','latent',point,19,20)])
         result=render(base,band,4,['overview']);assert not result[2]

@@ -846,7 +846,7 @@ async fn postgis_geojson_impl(
     let (schema, table, geom) = table_parts(table, geometry_column)?;
     // Bound the entire read path to the historical connect + query budgets.
     // Retry a stale reused socket only if BEGIN failed before any SELECT.
-    let deadline=tokio::time::Instant::now()+crate::pg_pool::QUERY_TIMEOUT*2;
+    let deadline=tokio::time::Instant::now()+if group_filters.is_some(){std::time::Duration::from_secs(3)}else{crate::pg_pool::QUERY_TIMEOUT*2};
     for attempt in 0..2 {
     let connect_stage=crate::observability::Stage::start("postgis_connect");
     let mut lease=crate::pg_pool::acquire(dsn,deadline).await?;
@@ -864,7 +864,11 @@ async fn postgis_geojson_impl(
                 return Err(driver_failure(e,DriverPhase::Metadata,"PostGIS read-only transaction failed"));
             }
         };
-        tx.batch_execute("SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;")
+        // A speculative union must not consume the full ordinary layer
+        // deadline before falling back to exact reads. The same read-only
+        // transaction and native predicates remain in force.
+        let setup=if group_filters.is_some(){"SET LOCAL statement_timeout = '2500ms'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;"}else{"SET LOCAL statement_timeout = '10s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;"};
+        tx.batch_execute(setup)
             .await.map_err(|e| driver_failure(e,DriverPhase::Metadata,"PostGIS transaction configuration failed"))?;
         let selection=zoom_selection(zoom);
         let (srid, compiled, columns, members, text_columns, polygon_native) = if let Some((metadata_ref,filter))=catalog_filter {
