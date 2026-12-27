@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory() as d:
         detail=copy.deepcopy(draft);detail['sources'][0]['table_id']='wkb_detail_polygons'
         detail['nodes'][0].pop('filter');detail['nodes'][0].pop('query_source_id')
         detail['nodes'][0]['children']=[node('red',red,{'op':'lte','column':'id','value':35001})]
-        detail['nodes'][0]['children'][0]['style']={'fill':red,'stroke':[0,0,0,1],'width':0.45,'generalize':False}
+        detail['nodes'][0]['children'][0]['style']={'fill':red,'stroke':[0,0,0,0],'width':0,'generalize':False}
         install(b,'/api/projects/detail-polygons',detail)
         begin=time.perf_counter()
         raw_detail=call(b,'/api/projects/detail-polygons/composite/14/9903/5126.png?layers=red&renderer=cpu')[1]
@@ -140,7 +140,7 @@ with tempfile.TemporaryDirectory() as d:
         labeled['nodes'][0]['children'][0]['style']['label']={'field':'name','size':12,'min_zoom':14}
         install(b,'/api/projects/detail-polygons-labeled',labeled)
         call(b,'/api/projects/detail-polygons-labeled/composite/14/9903/5126.png?layers=red&renderer=cpu',want=500)
-        print(f'DETAILED POLYGON HTTP PASS z14 rows=35001 ms={detail_ms:.1f}, active-label cap retained',flush=True)
+        print(f'DETAILED POLYGON HTTP PASS z14 rows=35001 fill-only ms={detail_ms:.1f}, active-label cap retained',flush=True)
         # More complex feature-zoom styles stay on ordinary SQL (no silent filtering).
         edit=[{'id':'red','style':{'point':red,'radius':5,'feature_zoom':{'field':'category','default_range':[1,22],'categories':{'red':[0,22]}}}},{'id':'blue','style':{'point':blue,'radius':5,'feature_zoom':{'field':'category','default_range':[0,22],'categories':{}}}}]
         start=stats(b);assert shared(b,style=edit)==shared(b,'/api/projects/plain',edit);assert stats(b)['queries_completed']-start['queries_completed']==2

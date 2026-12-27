@@ -1917,7 +1917,16 @@ mod tests {
         assert_eq!(c.features,expected.features,"same feature attributes, full geometry and order");
         let scene=crate::geometry::Scene::new_reserved(data.geojson,data.large_budget).unwrap();
         let reference=crate::geometry::Scene::new(GeoJson::FeatureCollection(expected)).unwrap();
-        let mut style=crate::geometry::Style::default();style.generalize=false;style.fill=[0.1,0.2,0.3,1.];style.stroke=[0.,0.,0.,1.];style.width=0.45;
+        let mut style=crate::geometry::Style::default();style.generalize=false;style.fill=[0.1,0.2,0.3,1.];style.stroke=[0.,0.,0.,0.];style.width=0.;
+        // The dense stroke-heavy variant is deliberately above the separate
+        // four-million generated mesh vertex limit. Both the admitted source
+        // and the full reference must reject it rather than silently omit
+        // strokes or lift a renderer work guard.
+        let mut stroke_style=style.clone();stroke_style.stroke=[0.,0.,0.,1.];stroke_style.width=0.45;
+        let err=scene.vertices(tile,&stroke_style).err().unwrap();
+        assert!(err.to_string().contains("tile exceeds vertex budget"),"{err}");
+        let err=reference.vertices(tile,&stroke_style).err().unwrap();
+        assert!(err.to_string().contains("tile exceeds vertex budget"),"{err}");
         let actual=crate::cpu_raster::cpu(&scene.vertices(tile,&style).unwrap());
         let oracle=crate::cpu_raster::cpu(&reference.vertices(tile,&style).unwrap());
         assert!(actual.chunks_exact(4).any(|p|p[3]>0));
@@ -1946,7 +1955,7 @@ mod tests {
         let point_filter=FilterExpr::Lte{column:"id".into(),value:serde_json::json!(25001)};
         let forbidden=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_dense","geom",[37.,55.,38.,56.],Some((&points,Some(&point_filter))),None,None,false,None,None,None,true,LargeReadMode::DetailPolygon).await.err().unwrap();
         assert_eq!(forbidden.downcast_ref::<SourceFailure>().unwrap().0,SourceFailureKind::FeatureBudget);
-        eprintln!("DETAILED POLYGON STREAM EXACT PASS wide=35001 ms={wide_ms:.1}, narrow_test_only=25001 ms={narrow_ms:.1}; CPU pixel equality, hard count and point cap retained");
+        eprintln!("DETAILED POLYGON STREAM EXACT PASS wide=35001 ms={wide_ms:.1}, narrow_test_only=25001 ms={narrow_ms:.1}; fill-only CPU pixel equality, independent mesh/component/count/point caps retained");
     }
 
     #[tokio::test]
