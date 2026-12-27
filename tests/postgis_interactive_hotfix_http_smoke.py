@@ -34,10 +34,10 @@ def await_pred(fn,seconds=4):
         time.sleep(.05)
     raise AssertionError('condition did not resolve')
 @contextlib.contextmanager
-def server(root,tight=1,parent='off',batch=1,fanout='auto'):
+def server(root,tight=1,parent='off',batch=1,fanout='auto',large_render=1):
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_TILE_TEST_POSTGIS_DSN'}
-    env.update(MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_POSTGIS_QUERY_CACHE_TTL_SECS='0',MAP_POSTGIS_AUTO_BATCH=str(batch),MAP_POSTGIS_TIGHT_POLYGON_BOUNDS=str(tight),MAP_DISK_TILE_CACHE_MODE='off',MAP_POSTGIS_PARENT_ZOOM=parent,MAP_POSTGIS_PARENT_INTERACTIVE_POLICY='background',MAP_POSTGIS_PARENT_DISK_DIR=str(root/'parent-cache'),MAP_POSTGIS_PARENT_DISK_MAX_MIB='32',MAP_POSTGIS_QUERY_CACHE_EPOCH='hotfix-fixture',MAP_RENDER_MAX_ACTIVE='2',MAP_RENDER_SOURCE_FANOUT=fanout,MAP_RENDER_QUEUE_WAIT_MS='2000',MAP_LOG_LEVEL='debug',MAP_LOG_FORMAT='json')
+    env.update(MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_POSTGIS_QUERY_CACHE_TTL_SECS='0',MAP_POSTGIS_AUTO_BATCH=str(batch),MAP_POSTGIS_TIGHT_POLYGON_BOUNDS=str(tight),MAP_POSTGIS_LARGE_RENDER=str(large_render),MAP_DISK_TILE_CACHE_MODE='off',MAP_POSTGIS_PARENT_ZOOM=parent,MAP_POSTGIS_PARENT_INTERACTIVE_POLICY='background',MAP_POSTGIS_PARENT_DISK_DIR=str(root/'parent-cache'),MAP_POSTGIS_PARENT_DISK_MAX_MIB='32',MAP_POSTGIS_QUERY_CACHE_EPOCH='hotfix-fixture',MAP_RENDER_MAX_ACTIVE='2',MAP_RENDER_SOURCE_FANOUT=fanout,MAP_RENDER_QUEUE_WAIT_MS='2000',MAP_LOG_LEVEL='debug',MAP_LOG_FORMAT='json')
     env.pop('RUST_LOG',None)
     with (root/'server.log').open('w+') as log:
         proc=subprocess.Popen([str(binary)],cwd=root,env=env,stdout=log,stderr=log)
@@ -67,7 +67,10 @@ with tempfile.TemporaryDirectory() as work:
     cfg={'renderer':'cpu','layers':[], 'catalog':{'sources':[{'id':'fixture','title':'Fixture','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':[{'id':t,'schema':'map_tile_test','table':t,'geometry_column':'geom'} for t in tables]}]}}
     (root/'config.json').write_text(json.dumps(cfg));poly={'fill':[0,0.7,0,1.0],'stroke':[1,0,0,1],'width':2,'generalize':False};line={'stroke':[1,0,0,1],'width':3,'generalize':False};blue={**line,'stroke':[0,0,1,1]};point={'point':[1,0,0,1],'radius':5,'generalize':False}
     scope='/api/projects/huge-halo';oracle_scope='/api/projects/halo-oracle';group='/api/projects/byte-group';band='/api/projects/bands'
-    with server(root,tight=0,batch=0) as base:
+    # Isolate the historical tight-BBOX cap regression comparison: detailed
+    # polygon large-stream admission has its own independent native and HTTP
+    # oracle, and must not hide this deliberate legacy-cap failure.
+    with server(root,tight=0,batch=0,large_render=0) as base:
         install(base,scope,[source('src','halo_dense_poly')],[node('poly','src',poly,16,20)])
         install(base,oracle_scope,[source('src','halo_dense_poly')],[node('poly','src',poly,16,20,'target')])
         p,rid,partial,_=render(base,scope,18,['poly']);assert partial
@@ -75,7 +78,7 @@ with tempfile.TemporaryDirectory() as work:
         oracle=render(base,oracle_scope,18,['poly'])[0]
         install(base,group,[source('src','byte_dense_lines')],[node('a','src',line,value='a'),node('b','src',blue,value='b')]);line_oracle=render(base,group,18,['a','b'])[0]
         assert oracle!=p
-    with server(root,tight=1,batch=1) as base:
+    with server(root,tight=1,batch=1,large_render=0) as base:
         p,rid,partial,ms=render(base,scope,18,['poly']);assert p==oracle and not partial
         await_pred(lambda:any(e.get('request_id')==rid and e.get('message')=='postgis_geometry_only_bounds' for e in events(root)))
         # True 2,895 nontrivial native lines exceed speculative byte budget;
