@@ -21,7 +21,7 @@ longer timeout, or reimport.
 Native tests compare generated WKB/JSON SQL with the original repeated-box
 predicate, including grouped and count-first transport, empty/NULL/threshold
 edge/antimeridian cases, and a TOASTed 1.3M vertex geometry. The real regional
-CI compares broad forest BBOX selection and WKB/attribute digests with
+CI compares broad forest, water, landuse and other green BBOX selection and WKB/attribute digests with
 alternating query order at three thresholds, using actual Tula OSM data.
 It records EXPLAIN ANALYZE BUFFERS and median times without requiring a
 fragile CI speed ratio. This does not measure a user's separate 14.8M-row

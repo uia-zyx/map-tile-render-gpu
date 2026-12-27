@@ -131,7 +131,7 @@ jobs:
           grep '^ROWS|' "$evidence/maintenance-plans-after.txt" | cmp - "$evidence/maintenance-rows-before.txt"
           test "$(wc -l < "$evidence/maintenance-rows-before.txt")" -eq 4
           echo "POST-IMPORT MAINTENANCE PRESERVED MANIFEST, INVENTORY AND QUERY RESULTS"
-      - name: Real overview forest native predicate comparison
+      - name: Real overview polygon native predicate comparison
         run: |
           set -euo pipefail
           evidence="$RUNNER_TEMP/full-region/evidence"
@@ -140,24 +140,28 @@ jobs:
           import sys, re, statistics
           rows={}; timing={}; current=None
           for line in open(sys.argv[1]):
-              if line.startswith("FOREST_PLAN "):
-                  _,threshold,round_,mode=line.strip().split()
-                  current=(int(threshold),mode)
+              if line.startswith("COARSE_PLAN "):
+                  _,layer,threshold,round_,mode=line.strip().split()
+                  current=(layer,int(threshold),mode)
               elif line.startswith("Execution Time: ") and current:
                   timing.setdefault(current,[]).append(float(line.split()[2]))
                   current=None
-              elif line.startswith("FOREST_ROWS|"):
-                  _,threshold,mode,count,digest=line.strip().split("|")
-                  rows[(int(threshold),mode)]=(int(count),digest)
-          assert len(rows)==len(timing)==6, (rows,timing)
-          for threshold in (2000000,200000000,1000000000000000):
-              assert rows[(threshold,"legacy")]==rows[(threshold,"single_box")], rows
-              assert len(timing[(threshold,"legacy")])==len(timing[(threshold,"single_box")])==3
-              print("FOREST PLAN EXACT",threshold,"rows",rows[(threshold,"legacy")][0],
-                    "legacy_median_ms",statistics.median(timing[(threshold,"legacy")]),
-                    "single_box_median_ms",statistics.median(timing[(threshold,"single_box")]))
-          assert rows[(2000000,"legacy")][0]>0
-          assert rows[(1000000000000000,"legacy")][0]==0
+              elif line.startswith("COARSE_ROWS|"):
+                  _,layer,threshold,mode,count,digest=line.strip().split("|")
+                  rows[(layer,int(threshold),mode)]=(int(count),digest)
+          assert len(rows)==len(timing)==24, (rows,timing)
+          for layer in ("forest","water","landuse","green"):
+              for threshold in (2000000,200000000,1000000000000000):
+                  old=(layer,threshold,"legacy"); new=(layer,threshold,"single_box")
+                  assert rows[old]==rows[new], rows
+                  assert len(timing[old])==len(timing[new])==3
+                  print("COARSE PLAN EXACT",layer,threshold,"rows",rows[old][0],
+                        "legacy_median_ms",statistics.median(timing[old]),
+                        "single_box_median_ms",statistics.median(timing[new]))
+              assert rows[(layer,1000000000000000,"legacy")][0]==0
+          assert rows[("forest",2000000,"legacy")][0]>0
+          assert rows[("water",2000000,"legacy")][0]>0
+          assert rows[("landuse",2000000,"legacy")][0]>0
           PY
       - name: Real full region CPU maps and cartographic classes
         run: |

@@ -1589,7 +1589,11 @@ mod tests {
         let projected=spatial_query_projected("public","places","geom",None,Some(9),false,None,Some(&["id".into(),"props".into(),"geom".into()]),Some(10));
         assert!(projected.contains(r#"SELECT to_jsonb(props.*) FROM (SELECT t."id", t."props") AS props"#));
         assert!(!projected.contains("to_jsonb(t)"));
-        assert!(projected.contains(r#"ST_XMax(Box3D(t."geom"))"#));
+        assert!(projected.contains(r#"FROM (SELECT Box3D(t."geom") AS bounds OFFSET 0) AS b"#));
+        assert_eq!(projected.matches("Box3D(").count(),1);
+        assert!(projected.contains("ST_XMax(b.bounds)-ST_XMin(b.bounds)"));
+        assert!(projected.contains(r#"THEN ST_Intersects(t."geom",s.bounds) ELSE FALSE END"#));
+        assert!(projected.contains(r#"t."geom" && ST_Envelope(s.bounds)"#));
         assert!(projected.contains(">= $10::float8"));
     }
 
