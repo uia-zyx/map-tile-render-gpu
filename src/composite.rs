@@ -187,6 +187,7 @@ fn profile_enabled() -> bool {
 fn ms(d: Duration) -> f64 { d.as_secs_f64() * 1000. }
 #[derive(Default)]
 struct Stages {
+    cuda_trace:map_tile_render_gpu::cuda::CudaTrace,
     // Every expanded blocking job retains this shared slot even if an HTTP
     // deadline/cancellation drops the async request before the job returns.
     meta_guard: Option<super::metatile::MetaGuard>,
@@ -244,6 +245,7 @@ async fn flush_vertices(
         .await
         .map_err(|_| bad("composite renderer closed"))?;
     let vertices = std::mem::take(batch);
+    let cuda_trace=stages.cuda_trace;
     let dev = s.gpu.clone();
     let masks = masks.to_vec();
     let meta_guard = stages.meta_guard.clone();
@@ -254,7 +256,7 @@ async fn flush_vertices(
             dev.context("GPU unavailable")?
                 .lock()
                 .map_err(|_| anyhow::anyhow!("GPU mutex poisoned"))?
-                .render_masked(&vertices, &masks)
+                .render_masked(&vertices, &masks,cuda_trace)
         } else if size == SIZE {
             Ok(cpu_masked(&vertices, &masks))
         } else {
@@ -344,6 +346,7 @@ async fn isolated_vector(
         .map_err(|_| bad("composite renderer closed"))?;
     let dev = s.gpu.clone();
     let store = s.patterns.clone();
+    let cuda_trace=map_tile_render_gpu::cuda::CudaTrace{request_id:observability::request_id(),z:tile.z,x:tile.x,y:tile.y};
     let masks = masks.to_vec();
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let _permit = permit;
@@ -364,7 +367,7 @@ async fn isolated_vector(
             dev.context("GPU unavailable")?
                 .lock()
                 .map_err(|_| anyhow::anyhow!("GPU mutex poisoned"))?
-                .render_masked(&vertices, &masks)?
+                .render_masked(&vertices, &masks,cuda_trace)?
         } else if tile.is_metatile() {
             anyhow::ensure!(masks.is_empty(), "expanded CPU masks are unsupported");
             cpu_viewport(&vertices, tile.size())?
@@ -477,7 +480,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
     }
     if tile.is_metatile() && (gpu || meta_guard.is_none()) { return Err(bad("expanded viewport requires CPU and bounded admission")); }
     let profile_started = Instant::now();
-    let mut stages = Stages {meta_guard:meta_guard.clone(), ..Default::default()};
+    let mut stages = Stages {meta_guard:meta_guard.clone(),cuda_trace:map_tile_render_gpu::cuda::CudaTrace{request_id:observability::request_id(),z:tile.z,x:tile.x,y:tile.y}, ..Default::default()};
     let size = tile.size();
     let mut rgba = vec![0; size as usize * size as usize * 4];
     let mut prepared = Vec::new();

@@ -2,14 +2,19 @@
 //! launches the PTX kernel through the installed host Driver API. No CUDA runtime
 //! or driver is bundled. Preparation and PNG encoding remain on CPU.
 use crate::{geometry::Vertex, spatial_mask::{Coverage, MAX_MASKS}, tile::SIZE, cpu_raster};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
+use crate::render_failure::{CudaDriverFailure,RenderWorkLimit,RenderStyleConflict};
 use libloading::Library;
 use std::{ffi::{c_char,c_int,c_uint,c_void,CStr}, ptr, path::Path};
 
 const BINS:usize=256;
 const BIN:usize=16;
 const MAX_VERTICES:usize=4_000_000;
-const MAX_REFS:usize=125_000; // worst case 128 million per-sample tests before edge checks
+const MAX_REFS:usize=125_000; // per launch, unchanged: 128 million sample tests
+const MAX_PASSES:usize=4;
+const MAX_TOTAL_REFS:usize=MAX_REFS*MAX_PASSES;
+fn raster_limit()->RenderWorkLimit {RenderWorkLimit("cuda_raster_budget","CUDA raster work exceeds bounded spatial batches; zoom in or reduce geometry")}
+
 const PIXELS:usize=256*256;
 const PTX:&str="/usr/local/share/map-tile-render-gpu/map-raster.ptx";
 const SM89:&str="/usr/local/share/map-tile-render-gpu/map-raster-sm89.cubin";
@@ -18,23 +23,28 @@ type DevPtr=u64;
 type Code=c_int;
 type Device=c_int;
 
+#[derive(Debug)]
 struct Prepared {
     offsets: Vec<u32>,
     refs: Vec<u32>,
     masks: Vec<u8>,
 }
-fn prepare(vertices:&[Vertex], masks:&[Coverage])->Result<Prepared>{
+#[derive(Clone,Copy,Debug,Default)]
+pub struct CudaTrace {pub request_id:u64,pub z:u8,pub x:u32,pub y:u32}
+#[derive(Default)]
+struct PlanStats { refs:Option<usize>, bins:Option<usize>, passes:Option<usize> }
+fn prepare(vertices:&[Vertex], masks:&[Coverage], trace:CudaTrace)->Result<Prepared>{
     ensure!(SIZE==256 && std::mem::size_of::<Vertex>()==32, "CUDA vertex/tile layout mismatch");
-    ensure!(vertices.len()<=MAX_VERTICES && vertices.len()%3==0, "CUDA invalid triangle vertex count");
-    ensure!(masks.len()<=MAX_MASKS && masks.iter().all(|m|m.len()==PIXELS),"CUDA invalid mask atlas");
+    if vertices.len()>MAX_VERTICES{return Err(RenderWorkLimit("cuda_vertex_budget","CUDA triangle vertex budget exceeded").into());}
+    if vertices.len()%3!=0{return Err(RenderStyleConflict("CUDA triangle vertex count must be divisible by three").into());}
+    if masks.len()>MAX_MASKS || masks.iter().any(|m|m.len()!=PIXELS){return Err(RenderStyleConflict("CUDA invalid mask atlas").into());}
     let mut bins:Vec<Vec<u32>>=(0..BINS).map(|_|Vec::new()).collect();
     let mut total=0usize;
     for (i,t) in vertices.chunks_exact(3).enumerate(){
-        ensure!(t.iter().all(|v|v.pos.iter().all(|x|x.is_finite()&&x.abs()<=1_000_000.)
+        if !t.iter().all(|v|v.pos.iter().all(|x|x.is_finite()&&x.abs()<=1_000_000.)
             && v.color.iter().all(|x|x.is_finite()&&(0. ..=1.).contains(x))
             && v.mask_id as usize<=masks.len()
-            && v.color==t[0].color && v.inside_color==t[0].inside_color && v.mask_id==t[0].mask_id),
-            "CUDA triangle contains invalid or interpolated style attributes");
+            && v.color==t[0].color && v.inside_color==t[0].inside_color && v.mask_id==t[0].mask_id){return Err(RenderStyleConflict("CUDA invalid or interpolated triangle style attributes").into());}
         let p:[ [f32;2];3 ]=std::array::from_fn(|j|[(t[j].pos[0]+1.)*128.,(1.-t[j].pos[1])*128.]);
         let area=(p[1][0]-p[0][0])*(p[2][1]-p[0][1])-(p[1][1]-p[0][1])*(p[2][0]-p[0][0]);
         if area.abs()<1e-8{continue;}
@@ -46,14 +56,62 @@ fn prepare(vertices:&[Vertex], masks:&[Coverage])->Result<Prepared>{
         let (x0,x1)=bounds(0);let(y0,y1)=bounds(1);
         if x0>=x1||y0>=y1{continue;}
         let (bx0,bx1,by0,by1)=(x0/BIN,(x1-1)/BIN,y0/BIN,(y1-1)/BIN);
-        total=total.checked_add((bx1-bx0+1)*(by1-by0+1)).context("CUDA bin reference overflow")?;
-        ensure!(total<=MAX_REFS,"CUDA raster pixel-work budget exceeded");
+        total=total.checked_add((bx1-bx0+1)*(by1-by0+1)).ok_or_else(raster_limit)?;
+        if total>MAX_TOTAL_REFS{
+            tracing::warn!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,vertices=vertices.len(), masks=masks.len(), refs=total, max_refs=MAX_TOTAL_REFS, "cuda_raster_budget");
+            return Err(raster_limit().into());
+        }
         for y in by0..=by1 {for x in bx0..=bx1 {bins[y*BIN+x].push(i as u32);}}
     }
     let mut offsets=Vec::with_capacity(BINS+1);let mut refs=Vec::with_capacity(total);
     offsets.push(0);
     for bin in bins{refs.extend(bin);offsets.push(refs.len() as u32);}
     Ok(Prepared{offsets,refs,masks:masks.iter().flat_map(|m|m.iter().copied()).collect()})
+}
+
+
+/// Every pixel belongs to exactly one bin. Splitting only disjoint spatial
+/// bins preserves full triangle order and one MSAA resolve per pixel. Never
+/// split triangles across passes and blend already-resolved RGBA images.
+struct SpatialPass { start:usize, end:usize }
+fn passes(p:&Prepared,trace:CudaTrace)->Result<Vec<SpatialPass>>{
+    let mut out=Vec::new();
+    let mut start=0;
+    for bin in 0..BINS {
+        let count=(p.offsets[bin+1]-p.offsets[bin]) as usize;
+        if count>MAX_REFS {
+            tracing::warn!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,refs=p.refs.len(), bin, bin_refs=count, max_refs=MAX_REFS,"cuda_raster_bin_budget");
+            return Err(raster_limit().into());
+        }
+        if (p.offsets[bin+1]-p.offsets[start]) as usize>MAX_REFS {
+            out.push(SpatialPass{start,end:bin});
+            start=bin;
+        }
+    }
+    out.push(SpatialPass{start,end:BINS});
+    if out.len()>MAX_PASSES {
+        tracing::warn!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,refs=p.refs.len(), passes=out.len(), max_passes=MAX_PASSES,"cuda_raster_pass_budget");
+        return Err(raster_limit().into());
+    }
+    Ok(out)
+}
+impl SpatialPass {
+    fn data<'a>(&self,p:&'a Prepared)->([u32;BINS+1],&'a [u32]){
+        let lo=p.offsets[self.start];
+        let hi=p.offsets[self.end];
+        let offsets=std::array::from_fn(|i|p.offsets[i].clamp(lo,hi)-lo);
+        (offsets,&p.refs[lo as usize..hi as usize])
+    }
+    fn copy_pixels(&self,whole:&mut[u8],part:&[u8]){
+        for bin in self.start..self.end {
+            let x=(bin%BIN)*BIN;
+            let y=(bin/BIN)*BIN;
+            for row in y..y+BIN {
+                let at=(row*256+x)*4;
+                whole[at..at+BIN*4].copy_from_slice(&part[at..at+BIN*4]);
+            }
+        }
+    }
 }
 
 struct Driver {
@@ -77,7 +135,6 @@ struct Driver {
     d2h:unsafe extern "C" fn(*mut c_void,DevPtr,usize)->Code,
     launch:unsafe extern "C" fn(Handle,c_uint,c_uint,c_uint,c_uint,c_uint,c_uint,c_uint,Handle,*mut *mut c_void,*mut *mut c_void)->Code,
     sync:unsafe extern "C" fn()->Code,
-    error:unsafe extern "C" fn(Code,*mut *const c_char)->Code,
 }
 impl Driver {
     fn open()->Result<Self>{
@@ -93,15 +150,14 @@ impl Driver {
                 pop:sym!("cuCtxPopCurrent_v2"),load:sym!("cuModuleLoadData"),function:sym!("cuModuleGetFunction"),
                 alloc:sym!("cuMemAlloc_v2"),free:sym!("cuMemFree_v2"),h2d:sym!("cuMemcpyHtoD_v2"),
                 d2h:sym!("cuMemcpyDtoH_v2"),launch:sym!("cuLaunchKernel"),sync:sym!("cuCtxSynchronize"),
-                error:sym!("cuGetErrorName"),_lib:lib,
+                _lib:lib,
             })
         }
     }
-    fn check(&self,code:Code,op:&str)->Result<()> {
+    fn check(&self,code:Code,op:&'static str)->Result<()> {
         if code==0{return Ok(());}
-        let mut name=ptr::null();
-        let text=unsafe{if (self.error)(code,&mut name)==0&&!name.is_null(){CStr::from_ptr(name).to_string_lossy().into_owned()}else{"unknown".into()}};
-        bail!("CUDA {op} failed: {text} ({code})")
+        tracing::warn!(operation=op, driver_status=code, "cuda_driver_failure");
+        Err(CudaDriverFailure{operation:op,status:code}.into())
     }
 }
 struct ContextGuard<'a>{driver:&'a Driver,ctx:Handle,active:bool}
@@ -111,7 +167,7 @@ impl ContextGuard<'_>{
         let status=unsafe{(self.driver.pop)(&mut current)};
         self.active=false;
         self.driver.check(status,"cuCtxPopCurrent")?;
-        ensure!(current==self.ctx,"CUDA context stack mismatch");
+        if current!=self.ctx{return Err(CudaDriverFailure{operation:"cuCtxPopCurrent context mismatch",status:-1}.into());}
         Ok(())
     }
 }
@@ -191,22 +247,47 @@ impl CudaRaster {
     }
     pub fn info(&self)->serde_json::Value {serde_json::json!({"adapter":self.name,"vendor":"0x10de","backend":"Cuda","device_type":"ComputeGpu","software":false,"hardware_confirmed":true,"uuid":self.uuid,"compute_capability":format!("{}.{}",self.major,self.minor),"driver_version":self.driver_version,"module_format":self.module_format,"kernel_readback_verified":true})}
     pub fn render_masked(&mut self,vertices:&[Vertex],masks:&[Coverage])->Result<Vec<u8>>{
-        let p=prepare(vertices,masks)?;
+        self.render_traced(vertices,masks,CudaTrace::default())
+    }
+    pub fn render_traced(&mut self,vertices:&[Vertex],masks:&[Coverage],trace:CudaTrace)->Result<Vec<u8>>{
+        let mut stats=PlanStats::default();
+        let result=self.render_impl(vertices,masks,trace,&mut stats);
+        if let Err(e)=&result{
+            let driver=e.downcast_ref::<CudaDriverFailure>();
+            let work=e.downcast_ref::<RenderWorkLimit>();
+            let code=work.map(|w|w.0).unwrap_or(if driver.is_some(){"cuda_driver_error"}else if e.is::<RenderStyleConflict>(){"style_conflict"}else{"internal_error"});
+            tracing::warn!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,vertices=vertices.len(),triangles=vertices.len()/3,masks=masks.len(),refs=stats.refs,bins=stats.bins,passes=stats.passes,error_class=code,driver_operation=driver.map(|d|d.operation),driver_status=driver.map(|d|d.status),"cuda_raster_failed");
+        }
+        result
+    }
+    fn render_impl(&mut self,vertices:&[Vertex],masks:&[Coverage],trace:CudaTrace,stats:&mut PlanStats)->Result<Vec<u8>>{
+        let p=prepare(vertices,masks,trace)?;
+        let bins=p.offsets.windows(2).filter(|w|w[0]!=w[1]).count();
+        stats.refs=Some(p.refs.len());stats.bins=Some(bins);
+        let plan=passes(&p,trace)?;
+        stats.passes=Some(plan.len());
+        tracing::debug!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,vertices=vertices.len(),triangles=vertices.len()/3,masks=masks.len(), refs=p.refs.len(),bins,passes=plan.len(), "cuda_raster_plan");
         let d=&self.driver;
         d.check(unsafe{(d.push)(self.ctx)},"cuCtxPushCurrent")?;
         let guard=ContextGuard{driver:d,ctx:self.ctx,active:true};
         let result=(||->Result<Vec<u8>>{
         let v=Buffer::upload(d,bytemuck::cast_slice(vertices))?;
-        let o=Buffer::upload(d,bytemuck::cast_slice(&p.offsets))?;
-        let r=Buffer::upload(d,bytemuck::cast_slice(&p.refs))?;
         let m=Buffer::upload(d,&p.masks)?;
         let out=Buffer::new(d,PIXELS*4)?;
-        let mut handles=[v.ptr,o.ptr,r.ptr,m.ptr,out.ptr];
-        let mut params=handles.each_mut().map(|p| (p as *mut DevPtr).cast::<c_void>());
-        d.check(unsafe{(d.launch)(self.kernel,16,16,1,16,16,1,0,ptr::null_mut(),params.as_mut_ptr(),ptr::null_mut())},"cuLaunchKernel")?;
-        d.check(unsafe{(d.sync)()},"cuCtxSynchronize")?;
         let mut rgba=vec![0u8;PIXELS*4];
-        d.check(unsafe{(d.d2h)(rgba.as_mut_ptr().cast(),out.ptr,rgba.len())},"cuMemcpyDtoH")?;
+        let mut part=if plan.len()>1{vec![0u8;PIXELS*4]}else{Vec::new()};
+        for pass in &plan {
+            let (offsets,refs)=pass.data(&p);
+            let o=Buffer::upload(d,bytemuck::cast_slice(&offsets))?;
+            let r=Buffer::upload(d,bytemuck::cast_slice(refs))?;
+            let mut handles=[v.ptr,o.ptr,r.ptr,m.ptr,out.ptr];
+            let mut params=handles.each_mut().map(|p| (p as *mut DevPtr).cast::<c_void>());
+            d.check(unsafe{(d.launch)(self.kernel,16,16,1,16,16,1,0,ptr::null_mut(),params.as_mut_ptr(),ptr::null_mut())},"cuLaunchKernel")?;
+            d.check(unsafe{(d.sync)()},"cuCtxSynchronize")?;
+            let pixels=if plan.len()==1{&mut rgba}else{&mut part};
+            d.check(unsafe{(d.d2h)(pixels.as_mut_ptr().cast(),out.ptr,pixels.len())},"cuMemcpyDtoH")?;
+            if plan.len()>1{pass.copy_pixels(&mut rgba,&part);}
+        }
         cpu_raster::unpremultiply(&mut rgba);
         Ok(rgba)
         })();
@@ -236,20 +317,92 @@ mod tests{
     #[test]fn vertex_and_budget(){
         assert_eq!(std::mem::offset_of!(Vertex,pos),0);assert_eq!(std::mem::offset_of!(Vertex,color),8);
         assert_eq!(std::mem::offset_of!(Vertex,inside_color),24);assert_eq!(std::mem::offset_of!(Vertex,mask_id),28);
-        let(v,m)=parity_fixture();let p=prepare(&v,&m).unwrap();
+        let(v,m)=parity_fixture();let p=prepare(&v,&m,CudaTrace::default()).unwrap();
         assert_eq!(p.offsets.len(),257);assert!(p.refs.windows(2).any(|w|w[0]!=w[1]));
         for w in p.offsets.windows(2){assert!(p.refs[w[0]as usize..w[1]as usize].windows(2).all(|x|x[0]<x[1]));}
-        let mut bad=v.clone();bad[0].pos[0]=f32::NAN;assert!(prepare(&bad,&m).is_err());
-        let mut bad=v.clone();bad[0].color[0]=0.7;assert!(prepare(&bad,&m).is_err());
-        assert!(prepare(&v,&[]).is_err());assert!(prepare(&v[..2],&[]).is_err());
-        let big=v[..3].repeat(500);assert!(prepare(&big,&[]).is_err());
+        let mut bad=v.clone();bad[0].pos[0]=f32::NAN;assert!(prepare(&bad,&m,CudaTrace::default()).is_err());
+        let mut bad=v.clone();bad[0].color[0]=0.7;assert!(prepare(&bad,&m,CudaTrace::default()).is_err());
+        assert!(prepare(&v,&[],CudaTrace::default()).is_err());assert!(prepare(&v[..2],&[],CudaTrace::default()).is_err());
+        let big=v[..3].repeat(2000);assert!(prepare(&big,&[],CudaTrace::default()).unwrap_err().downcast_ref::<RenderWorkLimit>().is_some());
+    }
+    fn host(exe:&str,v:&[Vertex],m:&[Coverage],offsets:&[u32],refs:&[u32])->Vec<u8>{
+        use std::{io::Write,process::{Command,Stdio}};
+        let mut child=Command::new(exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdin=child.stdin.take().unwrap();
+        let hdr=[v.len()as u32,refs.len()as u32,m.len()as u32];
+        let masks:Vec<u8>=m.iter().flat_map(|m|m.iter().copied()).collect();
+        for bytes in [bytemuck::cast_slice(&hdr),bytemuck::cast_slice(v),bytemuck::cast_slice(offsets),bytemuck::cast_slice(refs),&masks]{stdin.write_all(bytes).unwrap();}
+        drop(stdin);
+        let output=child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        output.stdout
+    }
+    fn dense_fixture()->(Vec<Vertex>,Vec<Coverage>){
+        let(mut v,m)=parity_fixture();
+        // 560 long thin diagonal triangles cover small actual area but each
+        // has 256 conservative bin references. Mixed masks, alpha and order,
+        // diagonals cross bin boundaries; alternating winding.
+        for i in 0..560 {
+            let from=-2.0+(i%13)as f32*0.03;
+            let to=2.0+(i%17)as f32*0.02;
+            let mut pts=[[from,from],[to,to],[to-0.003,to+0.003]];
+            if i%2==1{pts.swap(1,2);}
+            v.extend(pts.map(|pos|Vertex{pos,color:[(i%7)as f32/7.,0.3,0.7,0.21],inside_color:[210,40,185,110],mask_id:(i%3)as u32}));
+        }
+        (v,m)
+    }
+    #[test]fn spatial_partition_exact_bounds(){
+        let(v,m)=dense_fixture();let p=prepare(&v,&m,CudaTrace::default()).unwrap();
+        assert!(p.refs.len()>MAX_REFS);
+        let plan=passes(&p,CudaTrace::default()).unwrap();
+        assert!(plan.len()>1&&plan.len()<=MAX_PASSES);
+        let mut next=0;
+        for pass in &plan{
+            assert_eq!(next,pass.start);next=pass.end;
+            let(o,r)=pass.data(&p);assert!(r.len()<=MAX_REFS);
+            for bin in 0..BINS {
+                let actual=&r[o[bin]as usize..o[bin+1]as usize];
+                let expected=if (pass.start..pass.end).contains(&bin){&p.refs[p.offsets[bin]as usize..p.offsets[bin+1]as usize]}else{&[]};
+                assert_eq!(actual,expected);
+            }
+        }
+        assert_eq!(next,BINS);
+        let bad=Prepared{offsets:(0..=BINS).map(|i|if i==0{0}else{(MAX_REFS+1)as u32}).collect(),refs:vec![0;MAX_REFS+1],masks:vec![]};
+        assert!(passes(&bad,CudaTrace::default()).err().unwrap().is::<RenderWorkLimit>());
+        // A maximum-sized four-pass plan succeeds; a pathological
+        // fifth pass is refused even when the total ref budget still fits.
+        let fake=|count:usize,each:usize|Prepared{
+            offsets:(0..=BINS).map(|i|(i.min(count)*each)as u32).collect(),
+            refs:vec![0;count*each],masks:vec![]};
+        let four=fake(4,MAX_REFS);
+        assert_eq!(passes(&four,CudaTrace::default()).unwrap().len(),MAX_PASSES);
+        let five=fake(5,80_000);
+        assert!(five.refs.len()<MAX_TOTAL_REFS);
+        assert!(passes(&five,CudaTrace::default()).err().unwrap().is::<RenderWorkLimit>());
+        println!("dense fixture {} triangles, {} references, {} passes",v.len()/3,p.refs.len(),plan.len());
+    }
+    #[test]fn spatial_partition_host_exact_rgba(){
+        let Ok(exe)=std::env::var("MAP_CUDA_HOST_ORACLE")else{return;};
+        let(v,m)=dense_fixture();let p=prepare(&v,&m,CudaTrace::default()).unwrap();
+        let plan=passes(&p,CudaTrace::default()).unwrap();
+        let mut got=vec![0;PIXELS*4];
+        for pass in &plan {
+            let(o,r)=pass.data(&p);
+            let part=host(&exe,&v,&m,&o,r);
+            pass.copy_pixels(&mut got,&part);
+        }
+        let expected=host(&exe,&v,&m,&p.offsets,&p.refs);
+        assert_eq!(got,expected,"premultiplied GPU kernel oracle: spatial partition must be byte exact");
+        cpu_raster::unpremultiply(&mut got);
+        assert_eq!(got,cpu_raster::cpu_masked(&v,&m),"native CPU oracle: same complete mask/alpha/MSAA ordering");
+        println!("dense {} refs, {} spatial passes, exact CPU and unchanged kernel RGBA",p.refs.len(),plan.len());
     }
     #[test]fn kernel_host_cpu_oracle(){
         let Ok(exe)=std::env::var("MAP_CUDA_HOST_ORACLE")else{return;};
         use std::{io::Write,process::{Command,Stdio}};
         let (mut v,m)=parity_fixture();
         for _ in 0..2{
-            let p=prepare(&v,&m).unwrap();
+            let p=prepare(&v,&m,CudaTrace::default()).unwrap();
             let mut child=Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
             let mut stdin=child.stdin.take().unwrap();
             let hdr=[v.len()as u32,p.refs.len()as u32,m.len()as u32];

@@ -23,6 +23,12 @@ describe('render HTTP failure contract',()=>{
   }
   expect(await boundedErrorJson(new Response('x'.repeat(70000),{headers:{'content-type':'application/json'}}))).toBeNull();
  });
+ it('identifies CUDA work limits and actual driver failures without exposing raw driver text',()=>{
+  for(const [status,code,message] of [[422,'cuda_raster_budget',/лимит работы CUDA/],[422,'cuda_vertex_budget',/лимит вершин CUDA/],[503,'cuda_driver_error',/Ошибка драйвера CUDA/],[500,'cuda_driver_error',/Ошибка драйвера CUDA/]] as const){
+   const failure=parseRenderFailure(status,{error:'/private/driver data',code,stage:'base_raster',retryable:false,request_id:17},'17',layers);
+   expect(failure.code).toBe(code);expect(failure.stage).toBe('base_raster');expect(failure.retryable).toBe(false);expect(renderFailureMessage(failure)).toMatch(message);expect(JSON.stringify(failure)).not.toContain('private');
+  }
+ });
  it('never retries typed source outage even if retryable or a hostile legacy message is supplied',async()=>{
   for(const [status,code] of [[503,'connection_unavailable'],[504,'query_timeout'],[422,'invalid_filter'],[500,'internal_error']] as const){
    const response=typed(status,{code,retryable:true,error:'shared renderer busy; retry'}),request=vi.fn().mockResolvedValue(response),pause=vi.fn();
