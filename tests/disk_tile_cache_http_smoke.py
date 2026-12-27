@@ -101,7 +101,12 @@ with tempfile.TemporaryDirectory() as d:
         header,partial=call(b,path,"POST",bad)
         assert header.get("X-Map-Partial")=="true" and partial.startswith(b"\x89PNG")
         assert stats(b,"cache-a")["project_entries"]==1,"partial must not be stored"
-        call(b,path+"?layers=relief,broken&renderer=cpu",code=500)
+        h,body=call(b,path+"?layers=relief,broken&renderer=cpu",code=503)
+        problem=json.loads(body)
+        assert problem["code"]=="connection_unavailable" and problem["layer_id"]=="broken" and problem["stage"]=="source" and problem["retryable"] is True,problem
+        assert problem["request_id"]==int(h["X-Map-Request-Id"]) and h["Cache-Control"]=="no-store"
+        assert not h.get("X-Map-Partial") and not h.get("X-Map-Cache") and problem["omitted_sources"]==[]
+        assert stats(b,"cache-a")["project_entries"]==1,"strict failure must not be stored"
         h,body=call(b,path,"POST",{"layers":[{"id":"relief"}],"renderer":"cpu","recover_sources":True,"fresh":True})
         assert h.get("X-Map-Cache")=="MISS" and body==cold
         assert stats(b,"cache-a")["project_entries"]==1
@@ -115,7 +120,12 @@ with tempfile.TemporaryDirectory() as d:
             report=obj(b,project("cache-a")+"/diagnostics/"+h["X-Map-Diagnostic"])
             assert report["all_failed"] and report["issues"][0]["code"]=="raster_unavailable"
             assert stats(b,"cache-a")["project_entries"]==0
-            call(b,tile("cache-a"),code=500)
+            h,body=call(b,tile("cache-a"),code=503)
+            problem=json.loads(body)
+            assert problem["code"]=="raster_unavailable" and problem["layer_id"]=="relief" and problem["stage"]=="raster_source" and problem["retryable"] is True,problem
+            assert problem["request_id"]==int(h["X-Map-Request-Id"]) and h["Cache-Control"]=="no-store"
+            assert not h.get("X-Map-Partial") and not h.get("X-Map-Cache") and problem["omitted_sources"]==[]
+            assert stats(b,"cache-a")["project_entries"]==0,"strict unavailable raster must not be stored"
         finally:raster=parked.rename(raster)
         h,body=call(b,path,"POST",refresh)
         assert not h.get("X-Map-Partial") and body==cold and stats(b,"cache-a")["project_entries"]==1
