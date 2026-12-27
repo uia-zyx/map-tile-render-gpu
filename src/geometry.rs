@@ -340,6 +340,10 @@ pub struct Style {
     pub feature_zoom: Option<FeatureZoom>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub road_attributes: bool,
+    /// Opt in to the same explicit transport grade ordering without road
+    /// class/width/tag paint overrides. Line-only scenes and saved paint.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub line_grade: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_options: Option<LineOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -392,6 +396,7 @@ impl Default for Style {
             generalization: None,
             feature_zoom: None,
             road_attributes: false,
+            line_grade: false,
             line_options: None,
             road_options: None,
             point_declutter: None,
@@ -641,6 +646,7 @@ impl Style {
             && self.feature_fill.is_none()
             && self.point_outline.is_none()
             && !self.road_attributes
+            && !self.line_grade
             && self.line_options.is_none()
             && self.road_options.is_none()
             && self.point_declutter.is_none()
@@ -1496,7 +1502,7 @@ impl Scene {
         for item in self.tree.locate_in_envelope_intersecting(&bounds) {
             inspected += 1;
             if inspected > 100_000 {
-                bail!("point collision feature budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("collision_budget","point collision feature budget exceeded").into());
             }
             if !item.visible_at(style, tile.z) {
                 continue;
@@ -1551,7 +1557,7 @@ impl Scene {
                     let layout_key=(value.clone(),size.to_bits());
                     if !layouts.contains_key(&layout_key) {
                         if layouts.len() >= MAX_CANDIDATES {
-                            bail!("point label text budget exceeded");
+                            return Err(crate::render_failure::RenderWorkLimit("label_budget","point label text budget exceeded").into());
                         }
                         layouts.insert(layout_key.clone(), TextLayout::new_sized(&value, s,size)?.map(Arc::new));
                     }
@@ -1572,7 +1578,7 @@ impl Scene {
             if !boxes.is_empty() {
                 // Bound before allocating the entire candidate collection.
                 if candidates.len() >= 16_384 {
-                    bail!("point collision candidate budget exceeded");
+                    return Err(crate::render_failure::RenderWorkLimit("collision_budget","point collision candidate budget exceeded").into());
                 }
                 candidates.push(PointCandidate {
                     id: item.order,
@@ -1629,7 +1635,7 @@ impl Scene {
                 for i in self.tree.locate_in_envelope_intersecting(&envelope) {
                     checks += 1;
                     if checks > 2_000_000 {
-                        bail!("building aggregation neighbor budget exceeded");
+                        return Err(crate::render_failure::RenderWorkLimit("geometry_budget","building aggregation neighbor budget exceeded").into());
                     }
                     if i.order != item.order && i.building && i.visible_at(style, tile.z)
                         && style.item_fill_category(i) != class
@@ -1658,7 +1664,7 @@ impl Scene {
             for i in self.tree.locate_in_envelope_intersecting(&envelope) {
                 checks += 1;
                 if checks > 2_000_000 {
-                    bail!("building aggregation neighbor budget exceeded");
+                    return Err(crate::render_failure::RenderWorkLimit("geometry_budget","building aggregation neighbor budget exceeded").into());
                 }
                 if i.order != item.order && eligible(i)
                     && (!categorical || (safe.contains(&i.order) && style.item_fill_category(i) == class))
@@ -1726,7 +1732,7 @@ impl Scene {
                 triangle(mesh, [a, b], [c, b], [a, d], fill);
                 triangle(mesh, [c, b], [c, d], [a, d], fill);
                 if mesh.len() > MAX_VERTICES {
-                    bail!("building aggregate fill exceeds vertex budget");
+                    return Err(crate::render_failure::RenderWorkLimit("geometry_budget","building aggregate fill exceeds vertex budget").into());
                 }
             }
             if style.width > 0. && style.stroke[3] > 0. {
@@ -1735,7 +1741,7 @@ impl Scene {
                 for [a, b] in edges {
                     line(mesh, &[world(a), world(b)], tile, style);
                     if mesh.len() > MAX_VERTICES {
-                        bail!("building aggregate outline exceeds vertex budget");
+                        return Err(crate::render_failure::RenderWorkLimit("geometry_budget","building aggregate outline exceeds vertex budget").into());
                     }
                 }
             }
@@ -1769,14 +1775,14 @@ impl Scene {
             .take(100_001)
             .collect();
         if point_ids.len() > 100_000 {
-            bail!("shared overlay point feature budget exceeded");
+            return Err(crate::render_failure::RenderWorkLimit("overlay_budget","shared overlay point feature budget exceeded").into());
         }
         for c in labels {
             if c.owner.is_some_and(|o| point_ids.contains(&o)) {
                 point_labels.insert(c.owner.unwrap(), c);
             } else {
                 if result.len() >= candidate_limit {
-                    bail!("shared overlay feature candidate budget exceeded");
+                    return Err(crate::render_failure::RenderWorkLimit("overlay_budget","shared overlay feature candidate budget exceeded").into());
                 }
                 result.push(SharedFeature {
                     point: None,
@@ -1794,7 +1800,7 @@ impl Scene {
         for i in self.tree.locate_in_envelope_intersecting(&bounds) {
             inspected += 1;
             if inspected > 100_000 {
-                bail!("shared overlay feature budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("overlay_budget","shared overlay feature budget exceeded").into());
             }
             if !i.visible_at(style, tile.z) {
                 continue;
@@ -1856,7 +1862,7 @@ impl Scene {
                 .and_then(numeric_property)
                 .unwrap_or_else(|| civil_glyph.map_or(0., |g| g.rank));
             if result.len() >= candidate_limit {
-                bail!("shared overlay feature candidate budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("overlay_budget","shared overlay feature candidate budget exceeded").into());
             }
             result.push(SharedFeature {
                 point: mark_visible.then_some(p),
@@ -1878,8 +1884,16 @@ impl Scene {
     /// mask_id is a one-based entry in the render's coverage atlas; zero is unmasked.
     pub fn vertices_masked(&self, tile: Tile, style: &Style, mask_id: u32) -> Result<Vec<Vertex>> {
         style.validate()?;
+        if style.line_grade {
+            if !RoadNetworkMesh::can_group(self,style) || (style.symbol_passes.is_some() && mask_id!=0) {
+                return Err(crate::render_failure::RenderStyleConflict("line grade ordering requires compatible line-only source geometry").into());
+            }
+            let mut network=RoadNetworkMesh::default();
+            network.append_scene_masked(self,tile,style,mask_id)?;
+            return Ok(network.finish());
+        }
         if let Some(passes)=&style.symbol_passes {
-            anyhow::ensure!(mask_id==0 && self.metadata.point_parts==0,"symbol passes support line/polygon geometry without masks only");
+            if mask_id!=0 || self.metadata.point_parts!=0 {return Err(crate::render_failure::RenderStyleConflict("symbol passes support line/polygon geometry without masks only").into());}
             return self.symbol_pass_vertices(tile,style,passes);
         }
         let mask = style.spatial_mask.as_ref();
@@ -1892,7 +1906,7 @@ impl Scene {
             .take(if style.expressions.is_some(){100_001}else{usize::MAX})
             .collect();
         if style.expressions.is_some() && items.len()>100_000 {
-            bail!("style expression feature budget exceeded");
+            return Err(crate::render_failure::RenderWorkLimit("geometry_budget","style expression feature budget exceeded").into());
         }
         items.retain(|i| {
             i.visible_at(style, tile.z)
@@ -2048,7 +2062,7 @@ impl Scene {
                 if let Shape::Line(points) = &item.shape {
                     line(&mut mesh, &simplify_line(points, line_tol), tile, outer);
                     if mesh.len() > MAX_VERTICES {
-                        bail!("tile exceeds casing vertex budget");
+                        return Err(crate::render_failure::RenderWorkLimit("geometry_budget","tile exceeds casing vertex budget").into());
                     }
                 }
             }
@@ -2165,7 +2179,7 @@ impl Scene {
                 }
             }
             if mesh.len() > MAX_VERTICES {
-                bail!("tile exceeds vertex budget")
+                return Err(crate::render_failure::RenderWorkLimit("geometry_budget","tile exceeds vertex budget").into())
             }
         }
         Ok(mesh)
@@ -2177,7 +2191,7 @@ impl Scene {
         let [a,b,c,d]=tile.padded_bounds(style.geometry_padding());
         let mut items=self.tree.locate_in_envelope_intersecting(&AABB::from_corners([a,b],[c,d]))
             .take(100_001).collect::<Vec<_>>();
-        anyhow::ensure!(items.len()<=100_000,"symbol pass feature budget exceeded");
+        if !(items.len()<=100_000) {return Err(crate::render_failure::RenderWorkLimit("geometry_budget","symbol pass feature budget exceeded").into());}
         items.retain(|i|i.visible_at(style,tile.z));
         items.sort_unstable_by_key(|i|i.order);
         let mut paint=style.clone();
@@ -2199,7 +2213,7 @@ impl Scene {
                     Shape::Point(_)=>0,
                 };
                 coordinate_work=coordinate_work.saturating_add(count);
-                anyhow::ensure!(coordinate_work<=12_000_000,"symbol pass coordinate budget exceeded");
+                if !(coordinate_work<=12_000_000) {return Err(crate::render_failure::RenderWorkLimit("geometry_budget","symbol pass coordinate budget exceeded").into());}
                 match &item.shape {
                     Shape::Line(points) => if stroke {line(&mut mesh,&simplify_line(points,line_tol),tile,&paint);},
                     Shape::Polygon{rings,tri} => {
@@ -2215,17 +2229,17 @@ impl Scene {
                         if fill {
                             for q in tri.chunks_exact(3){
                                 clipped_triangle(&mut mesh,tile.pixel(q[0]),tile.pixel(q[1]),tile.pixel(q[2]),paint.fill,tile.size());
-                                anyhow::ensure!(mesh.len()<=MAX_VERTICES,"symbol pass vertex budget exceeded");
+                                if !(mesh.len()<=MAX_VERTICES) {return Err(crate::render_failure::RenderWorkLimit("geometry_budget","symbol pass vertex budget exceeded").into());}
                             }
                         }
                         if stroke {for ring in rings {
                             line(&mut mesh,ring,tile,&paint);
-                            anyhow::ensure!(mesh.len()<=MAX_VERTICES,"symbol pass vertex budget exceeded");
+                            if !(mesh.len()<=MAX_VERTICES) {return Err(crate::render_failure::RenderWorkLimit("geometry_budget","symbol pass vertex budget exceeded").into());}
                         }}
                     }
                     Shape::Point(_)=>unreachable!("point source rejected before pass rendering"),
                 }
-                anyhow::ensure!(mesh.len()<=MAX_VERTICES,"symbol pass vertex budget exceeded");
+                if !(mesh.len()<=MAX_VERTICES) {return Err(crate::render_failure::RenderWorkLimit("geometry_budget","symbol pass vertex budget exceeded").into());}
             }
         }
         Ok(mesh)
@@ -2266,7 +2280,7 @@ impl Scene {
                     tile.size(),
                 );
                 if mesh.len() > MAX_VERTICES {
-                    bail!("spatial mask vertex budget exceeded");
+                    return Err(crate::render_failure::RenderWorkLimit("mask_budget","spatial mask vertex budget exceeded").into());
                 }
             }
             if source.buffer_m > 0. {
@@ -2285,7 +2299,7 @@ impl Scene {
                     for ring in rings {
                         line(&mut mesh, ring, tile, &buffer);
                         if mesh.len() > MAX_VERTICES {
-                            bail!("spatial mask vertex budget exceeded");
+                            return Err(crate::render_failure::RenderWorkLimit("mask_budget","spatial mask vertex budget exceeded").into());
                         }
                     }
                 }
@@ -2319,7 +2333,7 @@ impl Scene {
                         tile.size(),
                     );
                     if mesh.len() > MAX_VERTICES {
-                        bail!("pattern coverage vertex budget exceeded");
+                        return Err(crate::render_failure::RenderWorkLimit("pattern_budget","pattern coverage vertex budget exceeded").into());
                     }
                 }
             }
@@ -2350,7 +2364,7 @@ impl Scene {
         for item in self.tree.locate_in_envelope_intersecting(&selection) {
             inspected += 1;
             if inspected > 100_000 {
-                bail!("point image feature budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("geometry_budget","point image feature budget exceeded").into());
             }
             if !item.visible_at(style, tile.z) {
                 continue;
@@ -2425,7 +2439,7 @@ impl Scene {
         for i in self.tree.locate_in_envelope_intersecting(&bounds) {
             inspected += 1;
             if inspected > 100_000 {
-                bail!("civil symbol feature budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("geometry_budget","civil symbol feature budget exceeded").into());
             }
             if !i.visible_at(style, tile.z) {
                 continue;
@@ -2516,11 +2530,13 @@ impl Scene {
         // Keep only a tile-local bounded layout cache. Layout doesn't depend
         // on which tile was requested; shared multiparts reuse text metrics.
         let mut layouts = BTreeMap::<(String,u32), Option<Arc<TextLayout>>>::new();
+        let mut curve_runs=BTreeMap::<(String,u32),Option<Arc<labels::CurveRun>>>::new();
+        let mut shaped_glyphs=0usize;
         let mut inspected = 0usize;
         for item in self.tree.locate_in_envelope_intersecting(&bounds) {
             inspected += 1;
             if inspected > 100_000 {
-                bail!("label feature budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("label_budget","label feature budget exceeded").into());
             }
             if !item.visible_at(style, tile.z)
                 || matches!(item.shape, Shape::Point(_))
@@ -2566,16 +2582,6 @@ impl Scene {
             };
             let size=s.size_for(&item.properties);
             let rotation=s.angle_for(&item.properties);
-            let layout_key=(text.clone(),size.to_bits());
-            if !layouts.contains_key(&layout_key) {
-                if layouts.len() >= MAX_CANDIDATES {
-                    bail!("label text budget exceeded");
-                }
-                layouts.insert(layout_key.clone(), TextLayout::new_sized(&text, s,size)?.map(Arc::new));
-            }
-            let Some(layout) = layouts[&layout_key].clone() else {
-                continue;
-            };
             let priority = if let Some(rules) = style
                 .declutter(tile.z)
                 .filter(|_| matches!(item.shape, Shape::Point(_)))
@@ -2589,12 +2595,48 @@ impl Scene {
                     .unwrap_or(0.)
             };
             let key = hash_bytes(label_rank_key(item.stable_key,s,&item.properties), text.as_bytes());
-            let mut add = |anchor: [f64; 2], angle: f64, part: u64| -> Result<()> {
+            if s.line_layout==labels::LineLabelLayout::FollowCurve {
+                let Shape::Line(points)=&item.shape else{continue;};
+                let layout_key=(text.clone(),size.to_bits());
+                if !curve_runs.contains_key(&layout_key){
+                    if curve_runs.len()>=MAX_CANDIDATES{return Err(crate::render_failure::RenderWorkLimit("label_budget","curved label text budget exceeded").into());}
+                    let run=labels::CurveRun::shape(&text,s,size)?;
+                    shaped_glyphs=shaped_glyphs.saturating_add(run.as_ref().map_or(0,labels::CurveRun::glyph_count));
+                    if shaped_glyphs>100_000{return Err(crate::render_failure::RenderWorkLimit("label_budget","curved label shaped glyph budget exceeded").into());}
+                    curve_runs.insert(layout_key.clone(),run.map(Arc::new));
+                }
+                let Some(run)=curve_runs[&layout_key].as_ref()else{continue;};
+                let tol=if style.rules(tile.z).is_some(){style.line_tolerance(tile.z)*metres_per_px(tile.z)}else{0.};
+                let simplified=simplify_line(points,tol);
+                let Some(path)=labels::CurvePath::new(&simplified,tile.z)else{continue;};
+                // Reuse the existing global complete-feature anchor phase and
+                // clipped search, but sample actual per-cluster path tangents.
+                line_label_anchors(&simplified,tile.z,search,run.width as f64,s.repeat_distance,&mut |_anchor,_angle,part,distance|{
+                    if let Some(curve)=path.place(run,distance,s){
+                        if candidates.len()>=MAX_CANDIDATES{return Err(crate::render_failure::RenderWorkLimit("label_budget","curved label candidate budget exceeded").into());}
+                        let mut candidate=Candidate::new_curve(curve,text.clone(),priority,hash_bytes(key,&part.to_le_bytes()),run);
+                        candidate.owner=Some(item.order);candidates.push(candidate);
+                    }
+                    Ok(())
+                })?;
+                continue;
+            }
+            let layout_key=(text.clone(),size.to_bits());
+            if !layouts.contains_key(&layout_key) {
+                if layouts.len() >= MAX_CANDIDATES {
+                    return Err(crate::render_failure::RenderWorkLimit("label_budget","label text budget exceeded").into());
+                }
+                layouts.insert(layout_key.clone(), TextLayout::new_sized(&text, s,size)?.map(Arc::new));
+            }
+            let Some(layout) = layouts[&layout_key].clone() else {
+                continue;
+            };
+            let mut add = |anchor: [f64; 2], angle: f64, part: u64, _distance:f64| -> Result<()> {
                 let anchor=s.displaced(anchor);
                 let angle=angle+rotation;
                 if labels::point_in_rect(anchor, search) {
                     if candidates.len() >= MAX_CANDIDATES {
-                        bail!("label candidate budget exceeded");
+                        return Err(crate::render_failure::RenderWorkLimit("label_budget","label candidate budget exceeded").into());
                     }
                     let mut candidate = Candidate::new(
                         anchor,
@@ -2616,11 +2658,12 @@ impl Scene {
                         Self::point_label_anchor(style, tile.z, *p, layout.height, marker,resolved.as_ref()),
                         0.,
                         0,
+                        0.,
                     )?;
                 }
                 Shape::Polygon { .. } => {
                     if let Some(p) = item.polygon_anchor {
-                        add(labels::world_pixel(tile.z, p), 0., 0)?;
+                        add(labels::world_pixel(tile.z, p), 0., 0, 0.)?;
                     }
                 }
                 Shape::Line(points) => {
@@ -2741,7 +2784,7 @@ fn line_label_anchors<F>(
     add: &mut F,
 ) -> Result<()>
 where
-    F: FnMut([f64; 2], f64, u64) -> Result<()>,
+    F: FnMut([f64; 2], f64, u64, f64) -> Result<()>,
 {
     let length = |p: &[[f64; 2]]| {
         let a = labels::world_pixel(z, p[0]);
@@ -2800,7 +2843,7 @@ where
                     && t > text_width / 2.
                 {
                     let u = (t - distance) / d;
-                    add([a[0] + u * dx, a[1] + u * dy], angle, n)?;
+                    add([a[0] + u * dx, a[1] + u * dy], angle, n, t)?;
                 }
                 n += 1;
                 if !repeated {
@@ -3068,7 +3111,7 @@ fn hatch_triangle(
     for k in start..=end {
         *work += 1;
         if *work > 1_000_000 {
-            bail!("hatch stripe work budget exceeded");
+            return Err(crate::render_failure::RenderWorkLimit("pattern_budget","hatch stripe work budget exceeded").into());
         }
         let center = k as f64 * h.spacing - phase;
         let strip = halfplane(&poly, n, center - h.width / 2.);
@@ -3077,7 +3120,7 @@ fn hatch_triangle(
             triangle(out, strip[0], strip[i], strip[i + 1], h.color);
         }
         if out.len() > MAX_VERTICES {
-            bail!("hatch vertex budget exceeded");
+            return Err(crate::render_failure::RenderWorkLimit("pattern_budget","hatch vertex budget exceeded").into());
         }
     }
     Ok(())
@@ -3137,39 +3180,38 @@ fn clip(mut a: [f64; 2], mut b: [f64; 2], pad: f64, size: u32) -> Option<([f64; 
     Some((a, b))
 }
 // Attribution uses only exact tags; preserve the palette chosen by each style.
+fn road_tag_value<'a>(item:&'a Item,key:&str)->Option<&'a serde_json::Value>{
+    item.properties.get("tags").and_then(|v|v.as_object()).and_then(|t|t.get(key))
+        .or_else(||item.properties.get(key))
+}
 fn road_tag<'a>(item: &'a Item, key: &str) -> &'a str {
-    item.properties
-        .get("tags")
-        .and_then(|v| v.as_object())
-        .and_then(|t| t.get(key))
-        .or_else(|| item.properties.get(key))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
+    road_tag_value(item,key).and_then(|v|v.as_str()).unwrap_or("")
 }
 fn affirmative(v: &str) -> bool {
-    !v.is_empty() && !matches!(v, "no" | "false" | "0")
+    !v.is_empty() && !matches!(v, "no" | "false" | "0" | "unknown" | "none" | "?")
+}
+fn tagged_grade(i:&Item,key:&str)->bool{
+    road_tag_value(i,key).is_some_and(|v|v.as_bool().unwrap_or_else(||v.as_i64()==Some(1)||v.as_str().is_some_and(affirmative)))
 }
 fn road_level(i: &Item) -> i8 {
-    road_tag(i, "layer")
-        .parse::<i8>()
-        .ok()
-        .filter(|n| (-5..=5).contains(n))
-        .unwrap_or(if affirmative(road_tag(i, "tunnel")) {
-            -1
-        } else if affirmative(road_tag(i, "bridge")) {
-            1
-        } else {
-            0
-        })
+    let explicit=road_tag_value(i,"layer").and_then(|v|v.as_i64().or_else(||v.as_str()?.parse().ok()))
+        .filter(|n|(-5..=5).contains(n)).map(|n|n as i8);
+    explicit.unwrap_or(match (tagged_grade(i,"tunnel"),tagged_grade(i,"bridge")) {
+        (true,false)=>-1,
+        (false,true)=>1,
+        // Missing or contradictory tags must not invent a vertical order.
+        _=>0,
+    })
 }
 fn road_appearance(i: &Item, base: &Style, z: u8) -> Style {
     let mut s = base.clone();
     let options = base.road_options.clone().unwrap_or_default();
-    let category = i
-        .properties
-        .get("category")
-        .and_then(|v| v.as_str())
-        .unwrap_or_else(|| road_tag(i, "highway"));
+    // A bridge is a characteristic of a highway, not a highway class.
+    // Generic classifications such as category=bridge must not reset the
+    // real motorway/primary/etc paint inherited from the approach.
+    let highway=road_tag(i,"highway");
+    let category=if !highway.is_empty() && highway!="no" {highway}
+        else {i.properties.get("category").and_then(|v|v.as_str()).unwrap_or("")};
     let class = match category {
         "motorway" => 1.28,
         "trunk" => 1.15,
@@ -3249,14 +3291,14 @@ fn road_appearance(i: &Item, base: &Style, z: u8) -> Style {
             s.stroke[3] *= 0.65;
         }
     }
-    if affirmative(road_tag(i, "tunnel")) {
+    if tagged_grade(i,"tunnel") {
         s.dash = Some([5., 4.]);
         s.stroke[3] *= 0.58;
         if let Some(c) = s.casing.as_mut() {
             c.color[3] *= 0.62;
         }
     }
-    if affirmative(road_tag(i, "bridge")) && z >= 14 && options.bridge_extra_px > 0. {
+    if tagged_grade(i,"bridge") && z >= 14 && options.bridge_extra_px > 0. {
         if let Some(c) = s.casing.as_mut() {
             c.width = (c.width + options.bridge_extra_px).min(24.);
         } else {
@@ -3276,9 +3318,20 @@ fn road_appearance(i: &Item, base: &Style, z: u8) -> Style {
 /// precede all interiors, across independently sourced road classes.
 #[derive(Default)]
 struct RoadLevelMesh {
+    ordered: Vec<Vertex>,
     outer: Vec<Vertex>,
     inner: Vec<Vertex>,
     arrows: Vec<Vertex>,
+}
+impl RoadLevelMesh {
+    fn flush_roads(&mut self){
+        // Move/retire previous buffers, do not retain their capacity after
+        // an independent same-level paint block.
+        for source in [&mut self.outer,&mut self.inner,&mut self.arrows]{
+            let mut moved=std::mem::take(source);
+            if self.ordered.is_empty(){self.ordered=moved;}else{self.ordered.append(&mut moved);}
+        }
+    }
 }
 #[derive(Default)]
 pub struct RoadNetworkMesh {
@@ -3290,7 +3343,7 @@ impl RoadNetworkMesh {
         self.count == 0
     }
     pub fn can_group(scene: &Scene, style: &Style) -> bool {
-        style.road_attributes
+        (style.road_attributes || style.line_grade)
             && scene.metadata.point_parts == 0
             && scene.metadata.polygon_parts == 0
     }
@@ -3306,16 +3359,82 @@ impl RoadNetworkMesh {
     ) -> Result<()> {
         style.validate()?;
         if !Self::can_group(scene, style) {
-            bail!("road grouping requires a line-only attributed scene");
+            return Err(crate::render_failure::RenderStyleConflict("line grade grouping requires a line-only attributed scene").into());
         }
         let [a, b, c, d] = tile.padded_bounds(style.geometry_padding());
-        let mut items: Vec<_> = scene
-            .tree
-            .locate_in_envelope_intersecting(&AABB::from_corners([a, b], [c, d]))
-            .filter(|i| i.visible_at(style, tile.z))
+        let capped=style.symbol_passes.is_some() || style.expressions.is_some();
+        let mut items: Vec<_> = scene.tree
+            .locate_in_envelope_intersecting(&AABB::from_corners([a,b],[c,d]))
+            .take(if capped{100_001}else{usize::MAX})
             .collect();
-        items.sort_unstable_by_key(|i| i.order);
-        self.add_items(&items, tile, &style.styled_at_zoom(tile.z), mask_id)
+        if capped && items.len()>100_000 {
+            return Err(crate::render_failure::RenderWorkLimit("geometry_budget","line grade feature budget exceeded").into());
+        }
+        items.retain(|i|i.visible_at(style,tile.z));
+        items.sort_unstable_by_key(|i|i.order);
+        let style=style.styled_at_zoom(tile.z);
+        if style.road_attributes {self.add_items(&items,tile,&style,mask_id)}
+        else {self.add_grade_items(&items,tile,&style,mask_id)}
+    }
+    /// Non-road transport lines retain their own stroke, casing, dash,
+    /// expression and ordered symbol-pass paint. Grade affects only paint
+    /// order, never road classification, widths or arrow generation.
+    fn add_grade_items(&mut self,items:&[&Item],tile:Tile,style:&Style,mask_id:u32)->Result<()> {
+        let mut levels:[Vec<&Item>;11]=std::array::from_fn(|_|Vec::new());
+        for item in items {levels[(road_level(item)+5) as usize].push(*item);}
+        let mut coordinate_work=0usize;
+        for (index,items) in levels.into_iter().enumerate(){
+            if items.is_empty(){continue;}
+            let mut mesh=Vec::new();
+            if let Some(passes)=&style.symbol_passes{
+                let mut paint=style.clone();paint.symbol_passes=None;
+                for pass in passes{
+                    if tile.z<pass.min_zoom||tile.z>pass.max_zoom{continue;}
+                    paint.fill=pass.fill;paint.stroke=pass.stroke;paint.width=pass.width;paint.dash=pass.dash;
+                    let stroke=paint.width>0.&&paint.stroke[3]>0.;
+                    if !stroke && paint.fill[3]==0.{continue;}
+                    let tolerance=paint.line_tolerance(tile.z)*metres_per_px(tile.z);
+                    for item in &items{
+                        if !pass.matches(&item.properties,tile.z){continue;}
+                        let Shape::Line(points)=&item.shape else {continue;};
+                        coordinate_work=coordinate_work.saturating_add(points.len());
+                        if coordinate_work>12_000_000{return Err(crate::render_failure::RenderWorkLimit("geometry_budget","line grade symbol pass coordinate budget exceeded").into());}
+                        if stroke{line(&mut mesh,&simplify_line(points,tolerance),tile,&paint);}
+                        if mesh.len().saturating_add(self.count)>MAX_VERTICES{return Err(crate::render_failure::RenderWorkLimit("road_budget","line grade vertex budget exceeded").into());}
+                    }
+                }
+            }else{
+                let tolerance=style.line_tolerance(tile.z)*metres_per_px(tile.z);
+                if let Some(c)=&style.casing{
+                    let mut outer=style.clone();outer.width=c.width;outer.stroke=c.color;outer.casing=None;
+                    for item in &items{
+                        if let Shape::Line(points)=&item.shape{line(&mut mesh,&simplify_line(points,tolerance),tile,&outer);}
+                        if mesh.len().saturating_add(self.count)>MAX_VERTICES{return Err(crate::render_failure::RenderWorkLimit("road_budget","line grade casing vertex budget exceeded").into());}
+                    }
+                }
+                let mut resolved=style.expressions.as_ref().map(|_|{let mut p=style.clone();p.expressions=None;p});
+                for item in &items{
+                    let Shape::Line(points)=&item.shape else {continue;};
+                    if let Some(p)=&mut resolved{
+                        let v=style.resolved_for_properties(&item.properties,tile.z);
+                        p.fill=v.fill;p.stroke=v.stroke;p.point=v.point;p.width=v.width;p.radius=v.radius;
+                    }
+                    let paint=resolved.as_ref().unwrap_or(style);
+                    let start=mesh.len();line(&mut mesh,&simplify_line(points,tolerance),tile,paint);
+                    mark_mask(&mut mesh[start..],mask_id,style.spatial_mask.as_ref().and_then(|m|m.inside_stroke));
+                    if mesh.len().saturating_add(self.count)>MAX_VERTICES{return Err(crate::render_failure::RenderWorkLimit("road_budget","line grade vertex budget exceeded").into());}
+                }
+            }
+            if !mesh.is_empty(){
+                // Keep the relative order of authored non-road layers at
+                // this same grade. Road intersections still share casings
+                // inside adjacent road runs.
+                let level=&mut self.levels[index];level.flush_roads();
+                self.count=self.count.saturating_add(mesh.len());
+                level.ordered.append(&mut mesh);
+            }
+        }
+        Ok(())
     }
     fn add_items(&mut self, items: &[&Item], tile: Tile, base: &Style, mask_id: u32) -> Result<()> {
         for i in items {
@@ -3331,6 +3450,10 @@ impl RoadNetworkMesh {
                 outer.width = c.width;
                 outer.stroke = c.color;
                 outer.casing = None;
+                if tagged_grade(i,"bridge") && tile.z>=14 && !outer.has_dash(){
+                    let opts=outer.line_options.get_or_insert_with(LineOptions::default);
+                    opts.cap=LineCap::Butt;
+                }
                 line(&mut batch.outer, &p, tile, &outer);
             }
             let start = batch.inner.len();
@@ -3359,7 +3482,7 @@ impl RoadNetworkMesh {
             }
             self.count += batch.outer.len() + batch.inner.len() + batch.arrows.len() - previous;
             if self.count > MAX_VERTICES {
-                bail!("road network vertex budget exceeded");
+                return Err(crate::render_failure::RenderWorkLimit("road_budget","road network vertex budget exceeded").into());
             }
         }
         Ok(())
@@ -3367,6 +3490,7 @@ impl RoadNetworkMesh {
     pub fn finish(self) -> Vec<Vertex> {
         let mut mesh = Vec::with_capacity(self.count);
         for mut batch in self.levels {
+            mesh.append(&mut batch.ordered);
             mesh.append(&mut batch.outer);
             mesh.append(&mut batch.inner);
             mesh.append(&mut batch.arrows);
@@ -3419,7 +3543,7 @@ fn road_arrows(
                     [0.12, 0.11, 0.1, 0.7],
                 );
                 if mesh.len() > MAX_VERTICES {
-                    bail!("road direction vertex budget exceeded");
+                    return Err(crate::render_failure::RenderWorkLimit("road_budget","road direction vertex budget exceeded").into());
                 }
                 k += period;
             }
@@ -3943,6 +4067,33 @@ mod label_seam_tests {
             merged.extend_from_slice(&b[i..end]);
         }
         (a, b, merged)
+    }
+    #[test]
+    fn stock_curves_do_not_expand_inactive_or_shared_source_halo(){
+        let mut tangent=style();let label=tangent.label.as_mut().unwrap();
+        label.placement=Placement::Line;label.min_zoom=17;label.repeat_distance=340.;
+        let mut curve=tangent.clone();let l=curve.label.as_mut().unwrap();
+        l.line_layout=labels::LineLabelLayout::FollowCurve;l.max_turn_deg=Some(35.);
+        for z in 0..17{
+            assert_eq!(curve.query_padding_for_zoom(z),tangent.query_padding_for_zoom(z));
+        }
+        // The composite source request uses the max of the layer padding
+        // and existing shared neighborhood, not an enlarged compound halo.
+        for z in 0..=22{
+            assert_eq!(curve.query_padding_for_zoom(z).max(SHARED_QUERY_PADDING),
+                       tangent.query_padding_for_zoom(z).max(SHARED_QUERY_PADDING));
+        }
+        assert_eq!(curve.query_padding_for_zoom(17),1024.);
+    }
+    #[test]
+    fn curved_scene_keeps_global_line_phase_and_no_duplicate_candidates(){
+        let coords=vec![ll(BOUNDARY-145.,Y-32.),ll(BOUNDARY-65.,Y-26.),ll(BOUNDARY-25.,Y-12.),ll(BOUNDARY,Y),ll(BOUNDARY+28.,Y+16.),ll(BOUNDARY+65.,Y+26.),ll(BOUNDARY+145.,Y+31.)];
+        let scene=scene(vec![json!({"type":"Feature","geometry":{"type":"LineString","coordinates":coords},"properties":{"name":"Северная река","priority":10}})]);
+        let mut style=style();let l=style.label.as_mut().unwrap();l.placement=Placement::Line;l.line_layout=labels::LineLabelLayout::FollowCurve;l.max_turn_deg=Some(40.);l.repeat_distance=0.;l.size=18.;
+        let (left,right)=tiles();let c=scene.label_candidates(left,&style).unwrap();let r=scene.label_candidates(right,&style).unwrap();assert_eq!(c.len(),1);assert_eq!(r.len(),1);assert_eq!(c[0].key,r[0].key);
+        let (a,b,merged)=stitched(&scene,&style);assert!(a.chunks_exact(4).any(|p|p[3]>0)&&b.chunks_exact(4).any(|p|p[3]>0));
+        let mut wide=vec![0;SIZE as usize*SIZE as usize*8];labels::paint_candidates(c,style.label.as_ref().unwrap(),labels::tile_origin(left),2*SIZE as usize,SIZE as usize,&mut wide).unwrap();assert_eq!(merged,wide);
+        let mut tangent=style.clone();let l=tangent.label.as_mut().unwrap();l.line_layout=labels::LineLabelLayout::Tangent;l.max_turn_deg=None;assert_ne!(stitched(&scene,&tangent).2,merged);
     }
     #[test]
     fn cyrillic_label_crosses_seam_byte_exact_against_global_render() {

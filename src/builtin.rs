@@ -576,6 +576,7 @@ fn entry(id: &str) -> Result<&'static Entry> {
         .context("unknown bundled symbol")
 }
 pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
+    if matches!(id.strip_prefix("overview-").unwrap_or(id),"railways"|"paths"){style.line_grade=true;}
     if urban_style::urban(preset){return urban_style::paint(preset,id,style);}
     if preset==Preset::SovietCivil{return heritage_style::paint(id,style);}
     if global_topo::global_topo(preset){return global_topo::paint(preset,id,style);}
@@ -659,6 +660,34 @@ pub fn style(preset: Preset, id: &str, style: &mut Style) -> Result<()> {
     }
     style.validate()
 }
+/// Only the repository-owned road/stream leaves get the new default.
+fn stock_curve_limit(id:&str)->Option<f64>{
+    match id.strip_prefix("overview-").unwrap_or(id){
+        "major-roads"|"secondary-roads"|"minor-roads"=>Some(35.),
+        "streams"=>Some(45.),
+        _=>None,
+    }
+}
+fn enable_stock_curves(nodes:&mut [ProjectNode]){
+    use labels::{LineLabelLayout,Placement};
+    for n in nodes{
+        match n{
+            ProjectNode::Group{children,..}=>enable_stock_curves(children),
+            ProjectNode::Layer{id,source_id,style_ref,style,..} if id==source_id&&style_ref.is_none()=>{
+                let Some(limit)=stock_curve_limit(id)else{continue;};
+                if let Some(l)=style.label.as_mut(){
+                    // A custom background/rotation/multiline label remains
+                    // legal and untouched rather than being silently reset.
+                    if l.placement==Placement::Line&&l.line_layout==LineLabelLayout::Tangent
+                        &&l.extra_lines.is_empty()&&l.background.is_none()&&l.angle_deg==0.&&l.angle_field.is_none(){
+                        l.line_layout=LineLabelLayout::FollowCurve;l.max_turn_deg=Some(limit);
+                    }
+                }
+            }
+            _=>{}
+        }
+    }
+}
 fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<ProjectDraft> {
     if urban_style::urban(preset) || preset==Preset::SovietCivil || global_topo::global_topo(preset) {
         let heritage=preset==Preset::SovietCivil;
@@ -698,6 +727,7 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
                 }
             }
             if !matches!(base.layers[*base.ids.get(id).context("unknown configured layer")?].cfg.kind,Kind::Raster|Kind::Hillshade) {
+                if matches!(id.strip_prefix("overview-").unwrap_or(id),"railways"|"paths"){style.line_grade=true;}
                 if heritage{heritage_style::paint(id,style)?;}else if global{
                     global_topo::paint(preset,id,style)?;
                     // Project creation first validates the primitive draft
@@ -747,6 +777,7 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
             }
             draft.nodes=nodes;
         }
+        enable_stock_curves(&mut draft.nodes);
         draft.validate()?;
         return Ok(draft);
     }
@@ -799,6 +830,7 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
             *visible = false;
         }
     }
+    enable_stock_curves(&mut draft.nodes);
     draft.validate()?;
     Ok(draft)
 }
@@ -964,7 +996,44 @@ pub(super) fn apply_draft(preset: Preset, draft: &mut ProjectDraft, base: &Share
         Ok(())
     }
     visit(preset, &mut draft.nodes, base)?;
+    enable_stock_curves(&mut draft.nodes);
     draft.validate()
+}
+/// Upgrade only changed default label fields of an existing automatically
+/// seeded project; all other paint, filters, source aliases and linked styles
+/// remain user-owned. Use fully materialized current stock label as the oracle
+/// after removing only the new curve controls.
+pub(super) fn upgrade_stock_curve_labels(existing:&mut ProjectDraft,stock:&ProjectDraft)->Result<bool>{
+    use labels::{LabelStyle,LineLabelLayout};
+    fn collect(nodes:&[ProjectNode],out:&mut HashMap<String,LabelStyle>){
+        for n in nodes{match n{
+            ProjectNode::Group{children,..}=>collect(children,out),
+            ProjectNode::Layer{id,source_id,style_ref,style,..} if id==source_id&&style_ref.is_none()&&stock_curve_limit(id).is_some()=>{
+                if let Some(l)=style.label.as_ref().filter(|l|l.line_layout==LineLabelLayout::FollowCurve){out.insert(id.clone(),l.clone());}
+            }
+            _=>{}
+        }}
+    }
+    fn visit(nodes:&mut [ProjectNode],stock:&HashMap<String,LabelStyle>)->Result<bool>{
+        let mut changed=false;
+        for n in nodes{match n{
+            ProjectNode::Group{children,..}=>changed|=visit(children,stock)?,
+            ProjectNode::Layer{id,source_id,style_ref,style,..} if id==source_id&&style_ref.is_none()=>{
+                let Some(new)=stock.get(id)else{continue;};
+                let Some(label)=style.label.as_mut()else{continue;};
+                let mut old=new.clone();old.line_layout=LineLabelLayout::Tangent;old.max_turn_deg=None;
+                if serde_json::to_value(&*label)?==serde_json::to_value(&old)?{
+                    label.line_layout=new.line_layout;label.max_turn_deg=new.max_turn_deg;changed=true;
+                }
+            }
+            _=>{}
+        }}
+        Ok(changed)
+    }
+    let mut labels=HashMap::new();collect(&stock.nodes,&mut labels);
+    labels.retain(|id,_| existing.sources.iter().any(|source|
+        matches!(source,map_tile_render_gpu::project::ProjectSource::Configured{id:alias,layer_id} if alias==id&&layer_id==id)));
+    visit(&mut existing.nodes,&labels)
 }
 /// Upgrade only the unchanged stroke of an existing automatically seeded Russian
 /// project. A modified stroke or an explicit mask is user-owned and left alone.

@@ -1167,6 +1167,8 @@
               ],
               "halo_width": 1.75,
               "placement": "line",
+              "line_layout": "follow_curve",
+              "max_turn_deg": 35,
               "suffix": "",
               "repeat_distance": 240,
               "min_zoom": 17,
@@ -1300,6 +1302,7 @@
           "title": "Пешеходные дорожки и лестницы",
           "source_id": "paths",
           "style": {
+            "line_grade": true,
             "fill": [
               0,
               0,
@@ -1455,6 +1458,8 @@
               ],
               "halo_width": 1.75,
               "placement": "line",
+              "line_layout": "follow_curve",
+              "max_turn_deg": 35,
               "suffix": "",
               "repeat_distance": 430,
               "min_zoom": 15,
@@ -1622,6 +1627,8 @@
               ],
               "halo_width": 1.75,
               "placement": "line",
+              "line_layout": "follow_curve",
+              "max_turn_deg": 35,
               "suffix": "",
               "repeat_distance": 380,
               "min_zoom": 12,
@@ -1750,6 +1757,7 @@
           "title": "Железные дороги · OSM",
           "source_id": "railways",
           "style": {
+            "line_grade": true,
             "fill": [
               0,
               0,
@@ -2060,6 +2068,8 @@
               ],
               "halo_width": 1.75,
               "placement": "line",
+              "line_layout": "follow_curve",
+              "max_turn_deg": 45,
               "suffix": "",
               "repeat_distance": 220,
               "min_zoom": 15,

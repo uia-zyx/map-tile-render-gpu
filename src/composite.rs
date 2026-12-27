@@ -149,9 +149,9 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
         else{cache.scenes.prepare(j,!fresh)}
     })
     .await
-    .map_err(|e| fail(e.into()))?;
+    .map_err(|e| fail(e.into()).at("scene_decode",Some(&l.cfg.id)))?;
     observability::layer_stage("scene_decode",&l.cfg.id,idx,decode.elapsed(),result.as_ref().map(|(_,status)|*status).unwrap_or("error"));
-    result.map(|(scene,_)|scene).map_err(|e|{let kind=e.downcast_ref::<SourceFailure>().map(|f|f.0);let strict=fail(e);match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}})
+    result.map(|(scene,_)|scene).map_err(|e|{let kind=e.downcast_ref::<SourceFailure>().map(|f|f.0);let strict=fail(e).at("scene_decode",Some(&l.cfg.id));match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}})
 }
 #[derive(Clone,Copy,Default)]
 struct RecoveryMode{enabled:bool,fresh:bool,fresh_raster:bool,track_source_age:bool}
@@ -263,8 +263,8 @@ async fn flush_vertices(
         }
     })
     .await
-    .map_err(|e| fail(e.into()))?
-    .map_err(fail)?;
+    .map_err(|e| fail(e.into()).at("base_raster",None))?
+    .map_err(|e|fail(e).at("base_raster",None))?;
     shared_overlay::composite_rgba(rgba, &buf, 1.);
     stages.base_raster += started.elapsed();
     Ok(())
@@ -317,7 +317,7 @@ async fn append_roads(
             network.finish()
         })
         .await
-        .map_err(|e| fail(e.into()))?;
+        .map_err(|e| fail(e.into()).at("road_finalize",None))?;
         stages.geometry += started.elapsed();
         append_vertices(s, batch, vertices, rgba, gpu, masks, stages, size).await?;
     }
@@ -571,10 +571,10 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                         let started = Instant::now();
                         let result=raster_source(&source,idx,tile,gpu,scale,recovery.fresh||recovery.fresh_raster).await.map(|bytes|(bytes,started.elapsed()));
                         Ok::<_,ApiError>(result)
-                    }))).join().await?;
+                    }))).join().await.map_err(|e|e.at("raster_source",Some(&layer.cfg.id)))?;
                     match raster {
                         Ok(bytes)=>(None,Some(bytes)),
-                        Err(error)=>{if recovery.enabled{if let Some((kind,source_idx))=error.recoverable(){return Ok(PendingSource::Omitted{idx,kind,source_idx});}}return Err(error.strict());}
+                        Err(error)=>{if recovery.enabled{if let Some((kind,source_idx))=error.recoverable(){return Ok(PendingSource::Omitted{idx,kind,source_idx});}}return Err(error.strict().at("raster_source",Some(&layer.cfg.id)));}
                     }
                 } else {(None, None)}
             } else if let Some(local) = &layer.scene {
@@ -587,10 +587,10 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 // remain fatal. Only the explicit preview policy may continue.
                 let result = SourceTask(tokio::spawn(observability::inherited(async move {
                     Ok::<_,ApiError>(prepare_scene(&source,idx,tile,&query_style,meta_guard,recovery.fresh,memo.as_deref(),group.as_deref()).await)
-                }))).join().await?;
+                }))).join().await.map_err(|e|e.at("vector_source",Some(&layer.cfg.id)))?;
                 let scene=match result{
                     Ok(scene)=>scene,
-                    Err(error)=>{if recovery.enabled{if let Some((kind,source_idx))=error.recoverable(){return Ok(PendingSource::Omitted{idx,kind,source_idx});}}return Err(error.strict());}
+                    Err(error)=>{if recovery.enabled{if let Some((kind,source_idx))=error.recoverable(){return Ok(PendingSource::Omitted{idx,kind,source_idx});}}return Err(error.strict().at("source",Some(&layer.cfg.id)));}
                 };
                 (Some(scene), None)
             };
@@ -599,6 +599,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
         })
         .buffered(source_fanout);
     futures_util::pin_mut!(pending);
+    let paint:ApiResult<(image::RgbaImage,usize)>=async {
     loop {
         let started = Instant::now();
         let next = pending.next().await;
@@ -620,7 +621,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 let started = Instant::now();
                 let bytes = match raster_source(s,idx,tile,gpu,scale,recovery.fresh||recovery.fresh_raster).await{
                     Ok(bytes)=>bytes,
-                    Err(error)=>{if recovery.enabled{if let Some((kind,source_idx))=error.recoverable(){issues.push(layer_issue(s,idx,source_idx,kind));continue;}}return Err(error.strict());}
+                    Err(error)=>{if recovery.enabled{if let Some((kind,source_idx))=error.recoverable(){issues.push(layer_issue(s,idx,source_idx,kind));continue;}}return Err(error.strict().at("raster_source",Some(&cfg.id)));}
                 };
                 let elapsed = started.elapsed();
                 stages.raster_source += elapsed;
@@ -641,7 +642,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                     // A missing include/exclude/inverted mask must never draw
                     // the target's unmasked geometry or collision candidates.
                     issues.push(layer_issue(s,idx,source_idx,kind));continue;
-                }}return Err(error.strict());}
+                }}return Err(error.strict().at("mask_source",Some(&cfg.id)));}
             };
             let scene = scene.ok_or_else(|| bad("missing prepared vector source"))?;
             let marker = if let Some(m) = &style.point_asset {
@@ -649,9 +650,9 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 let id = m.asset_id.clone();
                 let a = tokio::task::spawn_blocking(move || store.get(&id))
                     .await
-                    .map_err(|e| fail(e.into()))?
-                    .map_err(|_| bad("shared point image asset missing or store disabled"))?;
-                Some((MarkerLayout::new(m, &a.pixels).map_err(fail)?, a))
+                    .map_err(|e| fail(e.into()).at("marker_asset",Some(&cfg.id)))?
+                    .map_err(|_| bad("shared point image asset missing or store disabled").at("marker_asset",Some(&cfg.id)))?;
+                Some((MarkerLayout::new(m, &a.pixels).map_err(|e|fail(e).at("marker_layout",Some(&cfg.id)))?, a))
             } else {
                 None
             };
@@ -683,8 +684,8 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 )
             })
             .await
-            .map_err(|e| fail(e.into()))?
-            .map_err(fail)?;
+            .map_err(|e| fail(e.into()).at("candidate_collect",Some(&cfg.id)))?
+            .map_err(|e| fail(e).at("candidate_collect",Some(&cfg.id)))?;
             stages.candidate_collect += started.elapsed();
             // Prepare once, reuse same complete source for both geometry and
             // overlay. No duplicate dynamic SQL; independent tile cache stays untouched.
@@ -702,9 +703,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
             }
             if !features.is_empty() {
                 if prepared.len() >= MAX_SHARED_OVERLAY_LAYERS {
-                    return Err(bad(
-                        "shared tile exceeds 16 layers with symbol/label candidates",
-                    ));
+                    return Err(ApiErrorData::typed(StatusCode::UNPROCESSABLE_ENTITY,"shared tile exceeds 16 layers with symbol/label candidates","overlay_budget",false).at("candidate_collect",Some(&cfg.id)));
                 }
                 remaining -= features.len();
                 prepared.push(Prepared {
@@ -735,8 +734,8 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                     Ok(network)
                 })
                 .await
-                .map_err(|e| fail(e.into()))?
-                .map_err(fail)?;
+                .map_err(|e| fail(e.into()).at("road_geometry",Some(&cfg.id)))?
+                .map_err(|e| fail(e).at("road_geometry",Some(&cfg.id)))?;
                 stages.geometry += started.elapsed();
                 None
             } else {
@@ -756,8 +755,8 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                         scene.vertices_masked(tile, &base, mask_id)
                     })
                     .await
-                    .map_err(|e| fail(e.into()))?
-                    .map_err(fail)?;
+                    .map_err(|e| fail(e.into()).at("geometry",Some(&cfg.id)))?
+                    .map_err(|e| fail(e).at("geometry",Some(&cfg.id)))?;
                     stages.geometry += started.elapsed();
                     append_vertices(s, &mut batch, vertices, &mut rgba, gpu, &atlas.coverage, &mut stages, size)
                         .await?;
@@ -766,7 +765,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                     let started = Instant::now();
                     let layer =
                         isolated_vector(s, scene, tile, base, gpu, mask_id, &atlas.coverage, stages.meta_guard.clone())
-                            .await?;
+                            .await.map_err(|e|e.at("isolated_vector",Some(&cfg.id)))?;
                     blend_mode.rgba(&mut rgba, &layer, opacity);
                     stages.isolated += started.elapsed();
                 }
@@ -778,10 +777,10 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
         };
         let started = Instant::now();
         let layer = image::load_from_memory(bytes.as_ref())
-            .map_err(|e| fail(e.into()))?
+            .map_err(|e| fail(e.into()).at("raster_decode",Some(&cfg.id)))?
             .to_rgba8();
         if layer.dimensions() != (size, size) {
-            return Err(bad("source tile has wrong dimensions"));
+            return Err(ApiErrorData::typed(StatusCode::INTERNAL_SERVER_ERROR,"source tile has wrong dimensions","internal_error",false).at("raster_decode",Some(&cfg.id)));
         }
         blend_mode.rgba(&mut rgba, layer.as_raw(), opacity);
         stages.decode_blend += started.elapsed();
@@ -822,9 +821,12 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
         Ok((image::RgbaImage::from_raw(size, size, rgba).context("shared viewport dimensions")?, painted))
     })
     .await
-    .map_err(|e| fail(e.into()))?
-    .map_err(fail)?;
+    .map_err(|e| fail(e.into()).at("shared_overlay",None))?
+    .map_err(|e| fail(e).at("shared_overlay",None))?;
     stages.overlay += started.elapsed();
+    Ok((image,painted))
+    }.await;
+    let (image,painted)=paint.map_err(|e|if recovery.enabled{e.with_omissions(std::mem::take(&mut issues))}else{e})?;
     if !gpu && profile_enabled() { stages.report(profile_started.elapsed(), painted); }
     let backend=if gpu{s.backend.as_str()}else{"cpu"};
     stages.detailed_report(profile_started.elapsed(),painted,backend,issues.len(),requested);
@@ -859,8 +861,9 @@ pub(super) async fn composite_xyz(
 pub(super) async fn composite_preview(
     State(s): State<Shared>,
     AxPath((z, x, y)): AxPath<(u8, u32, String)>,
-    Json(req): Json<CompositePreview>,
+    req: Result<Json<CompositePreview>,axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Response> {
+    let Json(req)=req.map_err(|e|ApiErrorData::typed(e.status(),"invalid composite preview body","invalid_request",false).at("validate_request",None))?;
     let y = y
         .strip_suffix(".png")
         .ok_or_else(|| bad("tile must end with .png"))?
@@ -878,31 +881,31 @@ pub(super) async fn composite_preview(
         priorities.as_deref(),
         MAX_COMPOSITE_LAYERS,
     )
-    .map_err(bad)?;
-    let layer_indices = indices(&s, &ids)?;
+    .map_err(|e|bad(e).at("validate_request",None))?;
+    let layer_indices = indices(&s, &ids).map_err(|e|e.at("validate_request",None))?;
     let mut overrides = HashMap::new();
     for (idx, layer) in layer_indices.into_iter().zip(req.layers) {
         if layer
             .opacity
             .is_some_and(|v| !v.is_finite() || !(0. ..=1.).contains(&v))
         {
-            return Err(bad("layer opacity must be 0..1"));
+            return Err(bad("layer opacity must be 0..1").at("validate_style",Some(&s.layers[idx].cfg.id)));
         }
         if let Some(style) = &layer.style {
             if matches!(s.layers[idx].cfg.kind, Kind::Raster | Kind::Hillshade) {
-                return Err(bad("style overrides apply only to vector layers"));
+                return Err(bad("style overrides apply only to vector layers").at("validate_style",Some(&s.layers[idx].cfg.id)));
             }
             if serde_json::to_vec(style).map_err(bad)?.len() > MAX_PREVIEW_STYLE_BYTES {
-                return Err(bad("preview style exceeds 16 KiB"));
+                return Err(bad("preview style exceeds 16 KiB").at("validate_style",Some(&s.layers[idx].cfg.id)));
             }
-            style.validate().map_err(bad)?;
+            style.validate().map_err(|e|bad(e).at("validate_style",Some(&s.layers[idx].cfg.id)))?;
         }
         if layer.style.is_some() || layer.opacity.is_some() || layer.blend_mode.is_some() {
             overrides.insert(idx, layer);
         }
     }
-    let gpu = s.use_gpu(req.renderer.as_deref())?;
-    if req.fresh&&!req.recover_sources{return Err(bad("fresh requires recover_sources"));}
+    let gpu = s.use_gpu(req.renderer.as_deref()).map_err(|e|e.at("validate_renderer",None))?;
+    if req.fresh&&!req.recover_sources{return Err(bad("fresh requires recover_sources").at("validate_request",None));}
     if req.recover_sources{
         if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"partial preview disabled in public viewer".into()));}
         let (bytes,hit,receipt)=render_png_outcome(&s,tile,&ids,&opts,gpu,overrides,false,None,RecoveryMode{enabled:true,fresh:req.fresh,..Default::default()}).await?;
@@ -1084,7 +1087,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
                 ApiError(
                     StatusCode::GATEWAY_TIMEOUT,
                     "shared rendering time limit".into(),
-                )
+                ).at("composite_deadline",None)
             })??
     };
     let RenderOutcome{image:img,report,oldest_query_hit,source_deadline}=outcome;
@@ -1101,8 +1104,8 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         result
     })
     .await
-    .map_err(|e| fail(e.into()))?
-    .map_err(fail)?;
+    .map_err(|e| fail(e.into()).at("png_encode",None))?
+    .map_err(|e|fail(e).at("png_encode",None))?;
     png_stage.finish("ok");
     let receipt=if let Some(report)=report{
         // A partial PNG is never a full-tile cache entry, even with no style

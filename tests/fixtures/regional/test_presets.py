@@ -40,6 +40,10 @@ class Presets(unittest.TestCase):
             self.assertGreater(w[0],w[1]);self.assertGreater(w[1],w[2]);self.assertGreater(w[2],w[3]);palettes.add(tuple(layers['major-roads']['style']['stroke']))
             self.assertLess(layers['major-roads']['min_zoom'],layers['minor-roads']['min_zoom']);self.assertLess(layers['places']['style']['label']['min_zoom'],layers['poi']['style']['label']['min_zoom'])
             self.assertGreater(layers['places']['style']['label']['size'],layers['poi']['style']['label']['size'])
+            for k in ('minor-roads','secondary-roads','major-roads','streams'):
+                self.assertEqual(layers[k]['style']['label']['line_layout'],'follow_curve')
+                self.assertEqual(layers[k]['style']['label']['max_turn_deg'],45 if k=='streams' else 35)
+            for k in ('paths','railways'):self.assertIs(layers[k]['style']['line_grade'],True)
             self.assertGreater(layers['index-contours']['style']['width'],layers['contours']['style']['width'])
             self.assertEqual(layers['heights']['style']['label']['field'],'ELEV');self.assertIn(layers['heights']['style']['label']['suffix'],(' м',' m'))
         self.assertEqual(len(palettes),len(PRESETS))

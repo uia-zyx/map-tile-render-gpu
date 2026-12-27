@@ -13,6 +13,8 @@ jobs:
           node-version: 22
       - run: npm ci --prefix web && npm test --prefix web && npm run build --prefix web
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 poppler-utils python3-pil
+      - run: /usr/bin/python3 tests/react_update_depth_mock.py "$RUNNER_TEMP/workspace-browser"
+      - run: /usr/bin/python3 tests/render_http_error_mock.py "$RUNNER_TEMP/workspace-browser"
       - run: cargo test --locked
       - name: Optional local historical font native slot oracle (open-source fixture, not original font)
         run: |
@@ -196,11 +198,14 @@ jobs:
           /usr/bin/python3 tests/symbol_passes_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/point_line_components_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/polygon_fills_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
+          /usr/bin/python3 tests/place_search_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/linked_styles_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/workspace_browser_fixture.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/feature_info_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           docker exec "$container" psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c 'CREATE DATABASE map_diagnostics_second TEMPLATE map_test;'
           export MAP_TILE_TEST_DIAGNOSTICS_SECOND_DSN="${MAP_TILE_TEST_POSTGIS_DSN/dbname=map_test/dbname=map_diagnostics_second}"
+          /usr/bin/python3 tests/composite_error_http_smoke.py target/debug/map-tile-render-gpu "$container"
+          /usr/bin/python3 tests/bridge_grade_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/partial_composite_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/raster_failure_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/vector_mbtiles_http_smoke.py target/debug/map-tile-render-gpu

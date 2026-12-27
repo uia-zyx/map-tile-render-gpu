@@ -430,7 +430,7 @@ async fn render(
         match result {
             Err(_) => return Render::Deadline,
             Ok(Ok(data)) => return Render::Data(data, None),
-            Ok(Err(err)) if err.0 == StatusCode::SERVICE_UNAVAILABLE && attempt < 5 => {
+            Ok(Err(err)) if err.0 == StatusCode::SERVICE_UNAVAILABLE && err.2.is_none() && attempt < 5 => {
                 tokio::select! {
                     _ = tx.closed() => return Render::Disconnected,
                     result = timeout_at(deadline, sleep(Duration::from_millis(30 << attempt))) => {

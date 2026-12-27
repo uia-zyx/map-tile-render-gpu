@@ -95,7 +95,7 @@ export function pointAssetPreviewLayout(p:Pick<PointAssetStyle,'size'|'unit'|'dp
  return {width,height,frameWidth,frameHeight,left:anchorX-width/2,top:anchorY+offsetY,anchorX,anchorY,origin:p.anchor==='bottom'?'50% 100%':'50% 50%'};
 }
 /** Match native LabelStyle's UTF-8 bytes, Unicode scalar and control limits. */
-export function validLabelFields(label:Pick<NonNullable<Style['label']>,'field'|'suffix'|'priority_field'|'field_format'|'json_path'|'extra_lines'|'background'|'offset_px'|'angle_deg'|'size_field'|'angle_field'>):boolean{
+export function validLabelFields(label:Pick<NonNullable<Style['label']>,'field'|'suffix'|'priority_field'|'field_format'|'json_path'|'extra_lines'|'background'|'offset_px'|'angle_deg'|'size_field'|'angle_field'>&{placement?:unknown;line_layout?:unknown;max_turn_deg?:unknown}):boolean{
  const safe=(v:string)=>!/[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]/u.test(v);
  const field=(v:unknown)=>typeof v==='string'&&v.trim().length>0&&new TextEncoder().encode(v).length<=128&&safe(v);
  const suffix=(v:unknown)=>typeof v==='string'&&Array.from(v).length<=16&&safe(v);
@@ -110,7 +110,10 @@ export function validLabelFields(label:Pick<NonNullable<Style['label']>,'field'|
  &&(label.offset_px===undefined||Array.isArray(label.offset_px)&&label.offset_px.length===2&&label.offset_px.every(v=>bounded(v,-32,32)))
  &&(label.angle_deg===undefined||bounded(label.angle_deg,-180,180))
  &&(label.size_field===undefined||fieldPath(label.size_field))
- &&(label.angle_field===undefined||fieldPath(label.angle_field));
+ &&(label.angle_field===undefined||fieldPath(label.angle_field))
+ &&(label.line_layout===undefined||label.line_layout==='tangent'||label.line_layout==='follow_curve')
+ &&(label.max_turn_deg===undefined||bounded(label.max_turn_deg,5,60))
+ &&(label.line_layout==='follow_curve'?label.placement==='line'&&!(extra?.length)&&bg===undefined&&!(label.angle_deg??0)&&label.angle_field===undefined:label.max_turn_deg===undefined);
 }
 export function normalizeStyle(raw:unknown):Style|null{
  if(!raw||typeof raw!=='object')return null;
@@ -176,14 +179,14 @@ export function normalizeStyle(raw:unknown):Style|null{
   if(!Number.isFinite(r.max_width_px)||r.max_width_px<.5||r.max_width_px>18||typeof r.width_from_tags!=='boolean'||r.arrows_min_zoom!==null&&(!Number.isInteger(r.arrows_min_zoom)||r.arrows_min_zoom<0||r.arrows_min_zoom>22)||!Number.isFinite(r.bridge_extra_px)||r.bridge_extra_px<0||r.bridge_extra_px>3)return null;
   value.road_options=r;
  }
- for(const k of ['road_attributes','civil_symbols_monochrome','civil_symbols_fallback','civil_symbols_historical'] as const){if(o[k]!==undefined){if(typeof o[k]!=='boolean')return null;if(o[k]===true)value[k]=true;}}
+ for(const k of ['road_attributes','line_grade','civil_symbols_monochrome','civil_symbols_fallback','civil_symbols_historical'] as const){if(o[k]!==undefined){if(typeof o[k]!=='boolean')return null;if(o[k]===true)value[k]=true;}}
  if(o.dash===null)value.dash=null;
  else if(Array.isArray(o.dash)&&o.dash.length===2&&o.dash.every(n=>typeof n==='number'&&Number.isFinite(n)&&n>=.5&&n<=256))value.dash=[o.dash[0],o.dash[1]];
  if(o.label===null)value.label=null;
  else if(o.label&&typeof o.label==='object'){
   const l=o.label as unknown as NonNullable<Style['label']>;
   const f=normalizeFont(l);if(!f||((l.field_format!==undefined||l.json_path!==undefined)&&!validLabelFields(l)))return null;
-  if(validLabelFields(l)&&rgba(l.color)&&rgba(l.halo)&&['auto','point','line','polygon'].includes(l.placement)&&Number.isFinite(l.size)&&l.size>=8&&l.size<=32&&Number.isFinite(l.halo_width)&&l.halo_width>=0&&l.halo_width<=3&&Number.isFinite(l.repeat_distance)&&(l.repeat_distance===0||l.repeat_distance>=96&&l.repeat_distance<=1024)&&Number.isInteger(l.min_zoom)&&Number.isInteger(l.max_zoom)&&l.min_zoom>=0&&l.max_zoom<=22&&l.min_zoom<=l.max_zoom)value.label={...(f.font_family!==DEFAULT_FONT.font_family?{font_family:f.font_family}:{}),...(f.font_weight!==DEFAULT_FONT.font_weight?{font_weight:f.font_weight}:{}),...(f.font_slant!==DEFAULT_FONT.font_slant?{font_slant:f.font_slant}:{}),field:l.field,...(l.field_format?{field_format:l.field_format}:{}),...(l.json_path?{json_path:l.json_path}:{}),...(l.extra_lines?.length?{extra_lines:l.extra_lines.map(x=>({field:x.field,...(x.field_format?{field_format:x.field_format}:{}),...(x.json_path?{json_path:x.json_path}:{}),...(x.suffix?{suffix:x.suffix}:{})}))}:{}),...(l.background?{background:{color:[...l.background.color],padding:l.background.padding}}:{}),...(l.offset_px?.some(v=>v!==0)?{offset_px:[...l.offset_px]}:{}),...(l.angle_deg?{angle_deg:l.angle_deg}:{}),...(l.size_field?{size_field:l.size_field}:{}),...(l.angle_field?{angle_field:l.angle_field}:{}),size:l.size,color:[...l.color],halo:[...l.halo],halo_width:l.halo_width,placement:l.placement,suffix:l.suffix,...(typeof l.priority_field==="string"&&l.priority_field.trim()?{priority_field:l.priority_field}:{}),repeat_distance:l.repeat_distance,min_zoom:l.min_zoom,max_zoom:l.max_zoom};
+  if(validLabelFields(l)&&rgba(l.color)&&rgba(l.halo)&&['auto','point','line','polygon'].includes(l.placement)&&Number.isFinite(l.size)&&l.size>=8&&l.size<=32&&Number.isFinite(l.halo_width)&&l.halo_width>=0&&l.halo_width<=3&&Number.isFinite(l.repeat_distance)&&(l.repeat_distance===0||l.repeat_distance>=96&&l.repeat_distance<=1024)&&Number.isInteger(l.min_zoom)&&Number.isInteger(l.max_zoom)&&l.min_zoom>=0&&l.max_zoom<=22&&l.min_zoom<=l.max_zoom)value.label={...(f.font_family!==DEFAULT_FONT.font_family?{font_family:f.font_family}:{}),...(f.font_weight!==DEFAULT_FONT.font_weight?{font_weight:f.font_weight}:{}),...(f.font_slant!==DEFAULT_FONT.font_slant?{font_slant:f.font_slant}:{}),field:l.field,...(l.field_format?{field_format:l.field_format}:{}),...(l.json_path?{json_path:l.json_path}:{}),...(l.extra_lines?.length?{extra_lines:l.extra_lines.map(x=>({field:x.field,...(x.field_format?{field_format:x.field_format}:{}),...(x.json_path?{json_path:x.json_path}:{}),...(x.suffix?{suffix:x.suffix}:{})}))}:{}),...(l.background?{background:{color:[...l.background.color],padding:l.background.padding}}:{}),...(l.offset_px?.some(v=>v!==0)?{offset_px:[...l.offset_px]}:{}),...(l.angle_deg?{angle_deg:l.angle_deg}:{}),...(l.size_field?{size_field:l.size_field}:{}),...(l.angle_field?{angle_field:l.angle_field}:{}),size:l.size,color:[...l.color],halo:[...l.halo],halo_width:l.halo_width,placement:l.placement,...(l.line_layout==='follow_curve'?{line_layout:l.line_layout,...(l.max_turn_deg!==undefined?{max_turn_deg:l.max_turn_deg}:{})}:{}),suffix:l.suffix,...(typeof l.priority_field==="string"&&l.priority_field.trim()?{priority_field:l.priority_field}:{}),repeat_distance:l.repeat_distance,min_zoom:l.min_zoom,max_zoom:l.max_zoom};
  }
  if(o.casing===null)value.casing=null;
  else if(o.casing&&typeof o.casing==='object'){const c=o.casing as NonNullable<Style['casing']>;if(rgba(c.color)&&size(c.width)&&c.width>=value.width)value.casing={color:[...c.color],width:c.width};}
@@ -243,7 +246,7 @@ export function topoStyle(l:Layer):Style{
  * advanced symbology valid when the basic line width changes. */
 export function mergeBasicStyle(old:Style,next:Style):Style {
  if(hasSymbolPasses(old))return structuredClone(old);
- return {...old,...next,feature_filter:old.feature_filter,expressions:old.expressions,symbol_passes:old.symbol_passes,polygon_fills:old.polygon_fills,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,spatial_mask:old.spatial_mask,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,civil_symbols_historical:old.civil_symbols_historical,road_attributes:old.road_attributes,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
+ return {...old,...next,feature_filter:old.feature_filter,expressions:old.expressions,symbol_passes:old.symbol_passes,polygon_fills:old.polygon_fills,generalization:old.generalization,point_declutter:old.point_declutter,building_aggregation:old.building_aggregation,label:old.label,dash:old.dash,casing:old.casing?{...old.casing,width:Math.max(old.casing.width,next.width)}:old.casing,symbol:old.symbol,hatch:old.hatch,pattern:old.pattern,point_asset:old.point_asset,point_outline:old.point_outline,feature_fill:old.feature_fill,spatial_mask:old.spatial_mask,civil_symbols:old.civil_symbols,civil_symbols_monochrome:old.civil_symbols_monochrome,civil_symbols_fallback:old.civil_symbols_fallback,civil_symbols_historical:old.civil_symbols_historical,road_attributes:old.road_attributes,line_grade:old.line_grade,line_options:old.line_options,road_options:old.road_options,feature_zoom:old.feature_zoom};
 }
 // V2 stores portable templates once per browser origin and asset-dependent
 // templates per project. One JSON write is atomic with respect to storage quota.

@@ -9,4 +9,5 @@
 !paper-background.geojson
 !relief-colors.txt
 !test_regional_data.py
+!test_import_auto.py
 !resource-profile.sh

@@ -1,6 +1,7 @@
 /** Shared renderer admission is bounded on the server. Retry only its exact
  * transient busy response, not a source failure, partial PNG or other status.
  * The caller's two request lanes remain held through this bounded backoff. */
+import {boundedErrorJson} from './renderHttpError';
 const delays=[200,400,800,1600,3200] as const;
 function abortableDelay(ms:number,signal:AbortSignal){
  return new Promise<void>((resolve)=>{
@@ -17,8 +18,8 @@ export async function fetchSharedTile(
  let response=await request();
  for(const ms of delays){
   if(response.status!==503||signal.aborted||!current())break;
-  const detail=await response.clone().json().catch(()=>null);
-  if(detail?.error!=='shared renderer busy; retry')break;
+  const detail=await boundedErrorJson(response.clone()) as {error?:unknown;code?:unknown}|null;
+  if(detail?.code!==undefined||detail?.error!=='shared renderer busy; retry')break;
   await pause(ms,signal);
   if(signal.aborted||!current())return;
   response=await request();

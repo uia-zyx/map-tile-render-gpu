@@ -40,7 +40,10 @@ with tempfile.TemporaryDirectory() as work:
     (root/"elev.asc").write_text("ncols 3\nnrows 3\nxllcorner 37\nyllcorner 55\ncellsize 0.5\nNODATA_value -9999\n1 2 3\n2 5 7\n4 9 10\n")
     raster=root/(canary+".tif")
     subprocess.run(["gdal_translate","-a_srs","EPSG:4326","-of","GTiff",str(root/"elev.asc"),str(raster)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    config={"renderer":"cpu","layers":[pg("places","places"),pg("missing","nonexistent_"+canary.lower()),{"id":"dem","title":"DEM","kind":"hillshade","path":str(raster)}]}
+    # Nonempty corrupt raster produces an opaque native GDAL failure rather
+    # than a recoverable missing/empty source; genuine 500 must remain fatal.
+    broken=root/(canary+"-broken.tif");broken.write_bytes(b"not a raster")
+    config={"renderer":"cpu","layers":[pg("places","places"),pg("missing","nonexistent_"+canary.lower()),{"id":"dem","title":"DEM","kind":"hillshade","path":str(raster)},{"id":"broken","title":"Broken","kind":"raster","path":str(broken)}]}
     cfg=root/"cfg.json";cfg.write_text(json.dumps(config))
     def run(level,fmt,count):
         p=port();base=f"http://127.0.0.1:{p}"
@@ -74,7 +77,21 @@ with tempfile.TemporaryDirectory() as work:
                 individual=call(f"/tiles/places/{z}/{x}/{y}.png?renderer=cpu")
                 assert individual[0]==200
                 failed=call(f"/tiles/missing/{z}/{x}/{y}.png?renderer=cpu")
-                assert failed[0]==500
+                report=json.loads(failed[2])
+                assert failed[0]==422 and report["code"]=="missing_relation" and report["retryable"] is False
+                # The single-layer route returns the typed failure before
+                # composite-specific stage/layer decoration; its source log
+                # below must still identify the exact stage and layer.
+                assert report["request_id"]==failed[1] and report["stage"] is None and report["layer_id"] is None and report["omitted_sources"]==[]
+                strict=call(f"/composite/{z}/{x}/{y}.png",{"layers":[{"id":"missing"}],"renderer":"cpu","recover_sources":False})
+                report=json.loads(strict[2])
+                assert strict[0]==422 and report["code"]=="missing_relation" and report["retryable"] is False
+                assert report["request_id"]==strict[1] and report["stage"]=="source" and report["layer_id"]=="missing" and report["omitted_sources"]==[]
+                opaque=call(f"/composite/{z}/{x}/{y}.png",{"layers":[{"id":"places"},{"id":"broken"}],"renderer":"cpu","recover_sources":True})
+                report=json.loads(opaque[2])
+                assert opaque[0]==500 and report["code"]=="internal_error" and report["retryable"] is False
+                assert report["request_id"]==opaque[1] and report["stage"]=="raster_source" and report["layer_id"]=="broken" and report["omitted_sources"]==[]
+                assert all(v.encode() not in response[2] for response in (failed,strict,opaque) for v in (secret,canary,canary.lower(),"password=","SELECT ","dbname="))
                 invalid=call(f"/composite/{z}/{x}/{y}.png",{"layers":[{"id":canary}],"renderer":"cpu"})
                 assert invalid[0]>=400
                 # Valid WMS with worker tasks. The nested source/cache stages
@@ -87,7 +104,7 @@ with tempfile.TemporaryDirectory() as work:
                 samples=[call(path)[3] for _ in range(count)]
                 health=json.loads(call("/healthz")[2])["observability"]
                 assert health["requests_completed"]>=count+6 and health["server_errors"]>=1 and health["client_errors"]>=1
-                ids={"cold":cold[1],"warm":warm[1],"fresh":fresh[1],"individual":individual[1],"failed":failed[1],"wms":wms[1]}
+                ids={"cold":cold[1],"warm":warm[1],"fresh":fresh[1],"individual":individual[1],"failed":failed[1],"strict":strict[1],"opaque":opaque[1],"wms":wms[1]}
                 assert len(set(ids.values()))==len(ids)
             finally:proc.terminate();proc.wait(timeout=10)
         raw=log.read_text()
@@ -104,6 +121,11 @@ with tempfile.TemporaryDirectory() as work:
             assert {"geometry","rasterize","labels_symbols","png_encode"}<=stages(ids["individual"]),stages(ids["individual"])
             assert any(r.get("cache")=="hit" and r.get("status")==200 for r in records(ids["warm"]))
             assert any(r.get("error_class")=="missing_relation" and r.get("layer")=="missing" for r in records(ids["failed"]))
+            assert any(r.get("stage")=="postgis_source" and r.get("outcome")=="error" and r.get("layer")=="missing" for r in records(ids["failed"]))
+            assert any(r.get("status")==422 and r.get("message")=="request_complete" for r in records(ids["failed"]))
+            assert any(r.get("error_class")=="missing_relation" and r.get("stage")=="source" and r.get("layer")=="missing" for r in records(ids["strict"]))
+            assert any(r.get("error_class")=="internal_error" and r.get("stage")=="raster_source" and r.get("layer")=="broken" for r in records(ids["opaque"]))
+            assert any(r.get("status")==500 and r.get("message")=="request_complete" for r in records(ids["opaque"]))
             assert any(r.get("operation")=="wms" and r.get("status")==200 for r in records(ids["wms"]))
             assert "wms_tiles" in stages(ids["wms"]) and "tile_cache" in stages(ids["wms"]),stages(ids["wms"])
             assert any(r.get("message")=="composite_stages" and r.get("backend")=="cpu" for r in records(ids["cold"]))

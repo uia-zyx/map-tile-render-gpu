@@ -1,4 +1,5 @@
 mod drawings;
+mod place_search;
 mod admission;
 mod ai;
 mod ai_agent;
@@ -199,21 +200,86 @@ struct App {
 }
 type Shared = Arc<App>;
 type ApiResult<T> = std::result::Result<T, ApiError>;
-struct ApiError(StatusCode, String);
-impl IntoResponse for ApiError {
+type ApiError = ApiErrorData;
+struct ApiErrorData(StatusCode, String, Option<RenderErrorDetail>);
+#[allow(non_snake_case)]
+fn ApiError(status: StatusCode, message: String) -> ApiError { ApiErrorData(status,message,None) }
+
+#[derive(Serialize)]
+struct RenderErrorDetail {
+    code: &'static str,
+    retryable: bool,
+    #[serde(skip_serializing_if="Option::is_none")]
+    stage: Option<&'static str>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    layer_id: Option<String>,
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    omitted_sources: Vec<diagnostics::LayerIssue>,
+}
+fn status_code(status:StatusCode)->(&'static str,bool){
+    match status {
+        StatusCode::BAD_REQUEST|StatusCode::UNPROCESSABLE_ENTITY=>("invalid_request",false),
+        StatusCode::GATEWAY_TIMEOUT=>("timeout",true),
+        StatusCode::SERVICE_UNAVAILABLE|StatusCode::TOO_MANY_REQUESTS=>("unavailable",true),
+        StatusCode::FORBIDDEN|StatusCode::UNAUTHORIZED=>("access_denied",false),
+        StatusCode::NOT_FOUND=>("not_found",false),
+        StatusCode::CONFLICT=>("conflict",false),
+        StatusCode::PAYLOAD_TOO_LARGE=>("body_limit",false),
+        _=>("internal_error",false),
+    }
+}
+impl ApiErrorData {
+    fn typed(status:StatusCode,message:&str,code:&'static str,retryable:bool)->Self{
+        Self(status,message.into(),Some(RenderErrorDetail{code,retryable,stage:None,layer_id:None,omitted_sources:Vec::new()}))
+    }
+    fn detail(&mut self)->&mut RenderErrorDetail{
+        let (code,retryable)=status_code(self.0);
+        self.2.get_or_insert_with(||RenderErrorDetail{code,retryable,stage:None,layer_id:None,omitted_sources:Vec::new()})
+    }
+    fn at(mut self,stage:&'static str,layer:Option<&str>)->Self{
+        let detail=self.detail();
+        if detail.stage.is_none(){detail.stage=Some(stage);}
+        if detail.layer_id.is_none(){detail.layer_id=layer.map(observability::safe_id).filter(|v|*v!="<redacted>").map(str::to_owned);}
+        tracing::warn!(target:observability::TARGET,request_id=observability::request_id(),error_class=detail.code,
+            stage=detail.stage.unwrap_or(stage),layer=detail.layer_id.as_deref().unwrap_or("none"),"render stage failed");
+        self
+    }
+    fn with_omissions(mut self,issues:Vec<diagnostics::LayerIssue>)->Self{
+        // Already filtered configured identifiers; never attach SQL or source paths.
+        if !issues.is_empty() && issues.len()<=128 && issues.iter().all(|i|diagnostics::valid_id(&i.layer_id) && i.source_alias.as_ref().is_none_or(|v|diagnostics::valid_id(v)) && i.mask_source_id.as_ref().is_none_or(|v|diagnostics::valid_id(v))){self.detail().omitted_sources=issues;}
+        self
+    }
+}
+impl IntoResponse for ApiErrorData {
     fn into_response(self) -> Response {
-        (self.0, Json(serde_json::json!({"error":self.1}))).into_response()
+        let Some(detail)=self.2.as_ref() else {return (self.0,Json(serde_json::json!({"error":self.1}))).into_response();};
+        let body=serde_json::json!({"error":self.1,"code":detail.code,"retryable":detail.retryable,
+            "stage":detail.stage,"layer_id":detail.layer_id,"omitted_sources":detail.omitted_sources,
+            "request_id":observability::request_id()});
+        (self.0,[(header::CACHE_CONTROL,"no-store")],Json(body)).into_response()
     }
 }
 fn bad(msg: impl ToString) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, msg.to_string())
 }
 fn fail(e: anyhow::Error) -> ApiError {
-    tracing::warn!(target: observability::TARGET, request_id=observability::request_id(), error_class=observability::source_error(&e), "render failed");
-    ApiError(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "render failed; check server logs".into(),
-    )
+    use map_tile_render_gpu::{render_failure::{RenderWorkLimit,RenderStyleConflict},source_failure::{SourceFailure,SourceFailureKind::*}};
+    let failure=if let Some(source)=e.downcast_ref::<SourceFailure>(){
+        let status=match source.0{
+            ConnectionUnavailable|RasterUnavailable=>StatusCode::SERVICE_UNAVAILABLE,
+            QueryTimeout|RasterTimeout=>StatusCode::GATEWAY_TIMEOUT,
+            MissingRelation|InvalidFilter|FeatureBudget|RasterEmpty|RasterBandsUnavailable=>StatusCode::UNPROCESSABLE_ENTITY,
+        };
+        ApiErrorData::typed(status,&source.to_string(),observability::source_error(&e),matches!(status,StatusCode::SERVICE_UNAVAILABLE|StatusCode::GATEWAY_TIMEOUT))
+    }else if let Some(limit)=e.downcast_ref::<RenderWorkLimit>(){
+        ApiErrorData::typed(StatusCode::UNPROCESSABLE_ENTITY,limit.1,limit.0,false)
+    }else if let Some(conflict)=e.downcast_ref::<RenderStyleConflict>(){
+        ApiErrorData::typed(StatusCode::UNPROCESSABLE_ENTITY,conflict.0,"style_conflict",false)
+    }else{
+        ApiErrorData::typed(StatusCode::INTERNAL_SERVER_ERROR,"render failed; check server logs","internal_error",false)
+    };
+    tracing::warn!(target: observability::TARGET, request_id=observability::request_id(), error_class=failure.2.as_ref().map(|d|d.code).unwrap_or("internal_error"), "render failed");
+    failure
 }
 // Empty/off-zoom vector layers are common. Share one valid transparent PNG,
 // avoiding GPU submission/readback and CPU allocation/encode for every empty tile.
@@ -777,7 +843,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
     ))
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
-    let style_features=serde_json::json!({"linked_styles":true,"project_palettes":true,"style_expressions":true,"raster_display":true,"symbol_passes":true,"polygon_fills":true,"labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS});
+    let style_features=serde_json::json!({"linked_styles":true,"project_palettes":true,"style_expressions":true,"raster_display":true,"symbol_passes":true,"polygon_fills":true,"labels":true,"curved_labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_grade":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS});
     let mut health=serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":style_features});
     health["render_admission"] = admission::snapshot();
     Json(health)
@@ -1037,6 +1103,7 @@ async fn main() -> Result<()> {
         .merge(catalog_router)
         .merge(pattern_router)
         .merge(terrain::router()?)
+        .merge(place_search::router().await)
         .merge(web::router()?)
         .merge(map_tile_render_gpu::project::active_storage_router(
             project_store.clone(),

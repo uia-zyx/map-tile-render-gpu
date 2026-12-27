@@ -789,6 +789,18 @@ impl ProjectStore {
         draft.validate()?;
         Ok(Some(draft))
     }
+    /// Local server-owned one-time migration marker. No client path is used.
+    /// This keeps a later explicit user selection of tangent labels intact.
+    pub fn stock_curve_upgrade_done(&self,key:&str)->Result<bool>{
+        let p=self.project(key,false)?.context("missing project")?.join("stock-curved-labels-v1.json");
+        if !exists(&p)?{return Ok(false);}
+        read_json(self.root()?,&p)
+    }
+    pub fn mark_stock_curve_upgrade(&self,key:&str)->Result<()>{
+        let _lock=self.inner.writer.lock().map_err(|_|anyhow!("storage lock poisoned"))?;
+        let p=self.project(key,false)?.context("missing project")?.join("stock-curved-labels-v1.json");
+        write_json(self.root()?,&p,&true)
+    }
     pub fn active_projects(&self) -> Result<Vec<(String, String)>> {
         let mut out = vec![];
         for key in list_dirs(self.root()?, MAX_PROJECTS)? {

@@ -61,13 +61,13 @@ The example uses a current **complete OSM PBF snapshot**, PostgreSQL/PostGIS, os
 
 1. Put your PBF in `examples/store/vector/region.osm.pbf`, or set `OSM_PBF` in the ignored `examples/.env.local` (absolute Windows paths use forward slashes).
 2. The tracked `examples/.env` contains public demo settings. Set your own strong `POSTGRES_PASSWORD` and random `MAP_READER_PASSWORD` in the ignored `.env.local`; do not commit secrets. Docker Desktop must be allowed to read the PBF directory.
-3. Choose `IMPORT_MODE=append` to merge snapshots by type and ID, keeping newest versions; absence is not treated as removal. `replace` activates the new snapshot after complete successful preparation. Do not edit the PBF during import.
+3. Use `IMPORT_MODE=auto` (default) to verify committed input/manifest, skip unchanged vector import and recover only missing verified managed assets or ANALYZE. For a new PBF, auto merges snapshots safely and retains the previous generation. Known input with changed coverage/terrain settings reports the required explicit rebuild rather than silently reimporting. `append` merges snapshots by type/ID/version; `replace` publishes a new snapshot only after complete successful preparation. Do not edit the PBF during import.
 4. Choose `DEM_MODE=auto` to retrieve real Copernicus GLO30 data for the region. Read the [Copernicus DEM license](https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Data/DEM/resources/license/License-COPDEM-30.pdf), and set `DEM_ACCEPT_COPERNICUS_LICENSE=1` only if you accept it. `manual` uses an existing local georeferenced GeoTIFF with mandatory source attribution; `off` disables terrain explicitly. Automatic terrain import fails on incomplete coverage rather than synthesizing elevations.
 
 ```dotenv
 # examples/.env.local
 OSM_PBF=C:/GIS/my-region.osm.pbf
-IMPORT_MODE=append
+IMPORT_MODE=auto
 DEM_MODE=auto
 DEM_ACCEPT_COPERNICUS_LICENSE=1
 ```
@@ -160,3 +160,7 @@ Operator process/container environment `MAP_FEATURE_INFO_COLUMNS` allows up to 1
 Studio's combined map explicitly sends `recover_sources: true` in its POST composite request. A configured PostGIS connection outage, missing table/geometry column, incompatible saved filter or source feature/byte/vertex budget omits only that layer while rendering remaining layers as one PNG in original order. A dependent target is also omitted if its required mask fails, including inverted masks. Invalid request, authorization/permission, unknown renderer, projection and raster failures remain strict.
 
 Partial PNGs carry `X-Map-Partial: true`, `X-Map-Diagnostic: <id>` and `Cache-Control: no-store` and are never inserted into the full-tile cache. `GET /api/projects/<project>/diagnostics/<id>` returns safe layer/source codes scoped to the current snapshot (32 reports for 60 seconds). Studio shows partial map warnings, inline layer badges and source/mask details. Explicit Retry sends `fresh: true`, bypassing the exact PNG and PostGIS bytes caches. All failed layers produce a clearly marked transparent partial PNG, distinct from a genuinely empty tile. Ordinary GET, WMS, XYZ ZIP and native metatile routes remain strict; no partial Studio PNG enters export. Public sample recovery is disabled.
+
+### Map address search
+
+Optional address/place lookup through a self-hosted or authorized Nominatim-compatible service. [Configuration and limits](docs/place-search.md).
