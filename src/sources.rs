@@ -534,6 +534,12 @@ fn spatial_query_projected(schema:&str,table:&str,geom:&str,predicate:Option<&st
 fn spatial_query_transport(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<usize>,binary:bool)->String{
     spatial_query_transport_mode(schema,table,geom,predicate,simplify_parameter,native_bounds,members,properties,min_bbox_parameter,binary,false)
 }
+fn coarse_spatial_predicate(geom:&str,min_bbox_parameter:Option<usize>)->String{
+    match min_bbox_parameter{
+        Some(p)=>format!(r#" AND CASE WHEN (SELECT ((ST_XMax(b.bounds)-ST_XMin(b.bounds)) * (ST_YMax(b.bounds)-ST_YMin(b.bounds)) >= ${p}::float8 OR ST_XMin(b.bounds) < -20037500 OR ST_XMax(b.bounds) > 20037500) FROM (SELECT Box3D(t."{geom}") AS bounds OFFSET 0) AS b) THEN ST_Intersects(t."{geom}",s.bounds) ELSE FALSE END"#),
+        None=>format!(r#" AND ST_Intersects(t."{geom}",s.bounds)"#)
+    }
+}
 fn spatial_query_transport_mode(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<usize>,binary:bool,count_first:bool)->String{
     // Inline the one-row envelope CTE so a custom PostgreSQL plan sees the
     // actual bounds and can choose spatial or selective attribute indexes.
@@ -555,7 +561,15 @@ fn spatial_query_transport_mode(schema:&str,table:&str,geom:&str,predicate:Optio
     // Keep $6 typed/bound even for a projected attribute row. Only the exact
     // configured name is excluded; aliases never enter untrusted SQL.
     let properties=format!("({properties}) - $6::text");
-    let min_bbox=min_bbox_parameter.map(|p|format!(r#" AND ((ST_XMax(Box3D(t."{geom}")) - ST_XMin(Box3D(t."{geom}"))) * (ST_YMax(Box3D(t."{geom}")) - ST_YMin(Box3D(t."{geom}"))) >= ${p}::float8 OR ST_XMin(Box3D(t."{geom}")) < -20037500 OR ST_XMax(Box3D(t."{geom}")) > 20037500)"#)).unwrap_or_default();
+    // Box3D(geometry) detoasts and calculates the full geometry's exact box.
+    // The old coarse predicate repeated that work four to six times per row.
+    // The OFFSET 0 barrier keeps the scalar subquery from being flattened,
+    // reusing one exact (double precision) box without trusting rounded caches.
+    // CASE evaluates the potentially expensive exact ST_Intersects only
+    // after extent admission. The explicit indexed && predicate remains
+    // outside CASE; this branch is only used for native EPSG:3857 polygons.
+    let geometry_predicate=coarse_spatial_predicate(geom,min_bbox_parameter);
+    let spatial_predicate=if min_bbox_parameter.is_some(){format!("{filter}{geometry_predicate}")}else{format!("{geometry_predicate}{filter}")};
     let geometry = match simplify_parameter {
         Some(i) => format!(r#"ST_SimplifyPreserveTopology(t."{geom}",${i}::float8)"#),
         None => format!(r#"t."{geom}""#),
@@ -572,7 +586,7 @@ WITH search AS NOT MATERIALIZED (
   END,$5::integer) AS bounds
 ), native_rows AS MATERIALIZED (
   SELECT t.* FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
-  WHERE t."{geom}" && ST_Envelope(s.bounds) AND ST_Intersects(t."{geom}",s.bounds){filter}{min_bbox}
+  WHERE t."{geom}" && ST_Envelope(s.bounds){spatial_predicate}
   LIMIT $7
 ), counted AS MATERIALIZED (SELECT count(*) AS n FROM native_rows),
 matched AS MATERIALIZED (
@@ -597,8 +611,7 @@ matched AS MATERIALIZED (
     THEN ST_AsBinary(ST_Transform({geometry},4326),'NDR') ELSE NULL END AS wkb,
     ({properties})::text AS props, {member_values} AS membership
   FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
-  WHERE t."{geom}" && ST_Envelope(s.bounds)
-    AND ST_Intersects(t."{geom}",s.bounds){filter}{min_bbox}
+  WHERE t."{geom}" && ST_Envelope(s.bounds){spatial_predicate}
   LIMIT $7
 ),
 stats AS (
@@ -621,7 +634,7 @@ WITH search AS NOT MATERIALIZED (
   END,$5::integer) AS bounds
 ), native_rows AS MATERIALIZED (
   SELECT t.* FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
-  WHERE t."{geom}" && ST_Envelope(s.bounds) AND ST_Intersects(t."{geom}",s.bounds){filter}{min_bbox}
+  WHERE t."{geom}" && ST_Envelope(s.bounds){spatial_predicate}
   LIMIT $7
 ), counted AS MATERIALIZED (SELECT count(*) AS n FROM native_rows),
 matched AS MATERIALIZED (
@@ -647,8 +660,7 @@ matched AS MATERIALIZED (
     'properties',{properties}{native}{membership}
   ) AS feature
   FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
-  WHERE t."{geom}" && ST_Envelope(s.bounds)
-    AND ST_Intersects(t."{geom}",s.bounds){filter}{min_bbox}
+  WHERE t."{geom}" && ST_Envelope(s.bounds){spatial_predicate}
   LIMIT $7
 ),
 stats AS (
@@ -1805,6 +1817,66 @@ mod tests {
             assert_eq!(a.get::<_,String>(3),b.get::<_,String>(3));
             eprintln!("WKB actual PostgreSQL {table_name}: legacy payload {} bytes query {:.3}ms; WKB payload {payload} bytes query {wkb_ms:.3}ms decode {decode_ms:.3}ms",text.len(),legacy_ms);
         }
+        // Actual native exact coarse selection for all transport paths and
+        // thresholds, including the count-first binary admission branch.
+        let table=TableRef{id:"coarse".into(),schema:"map_tile_test".into(),table:"overview_polygons".into(),geometry_column:geom.clone()};
+        let columns=catalog::inspect_table(&tx,&table).await.unwrap().columns.into_iter().map(|c|c.name).collect::<Vec<_>>();
+        let srid=3857i32;
+        let old=r#" AND ST_Intersects(t."geom",s.bounds) AND ((ST_XMax(Box3D(t."geom")) - ST_XMin(Box3D(t."geom"))) * (ST_YMax(Box3D(t."geom")) - ST_YMin(Box3D(t."geom"))) >= $9::float8 OR ST_XMin(Box3D(t."geom")) < -20037500 OR ST_XMax(Box3D(t."geom")) > 20037500)"#;
+        let new=coarse_spatial_predicate(&geom,Some(9));
+        assert_eq!(new.matches("Box3D(").count(),1);
+        for threshold in [1.0f64,1000.0,1e6,1e12]{
+            let params:Vec<&(dyn ToSql+Sync)>=vec![&x0,&y0,&x1,&y1,&srid,&geom,&feature_limit,&size_limit,&threshold];
+            for members in [None,Some("TRUE,FALSE")]{
+                let json=spatial_query_projected("map_tile_test","overview_polygons",&geom,None,None,false,members,Some(&columns),Some(9));
+                assert!(json.contains(&new));
+                let a=tx.query_one(&json,&params).await.unwrap();
+                let b=tx.query_one(&json.replace(&new,old),&params).await.unwrap();
+                assert_eq!(a.get::<_,i64>(0),b.get::<_,i64>(0));
+                assert_eq!(sorted(parse_postgis_tile(a.get::<_,String>(2).as_bytes()).unwrap()),
+                           sorted(parse_postgis_tile(b.get::<_,String>(2).as_bytes()).unwrap()));
+                for count_first in [false,true]{
+                    let sql=spatial_query_transport_mode("map_tile_test","overview_polygons",&geom,None,None,false,members,Some(&columns),Some(9),true,count_first);
+                    let a=tx.query(&sql,&params).await.unwrap();
+                    let b=tx.query(&sql.replace(&new,old),&params).await.unwrap();
+                    let n=if members.is_some(){2}else{0};
+                    let (a,_)=decode_binary_rows(&a,feature_limit,size_limit,n,srid).unwrap();
+                    let (b,_)=decode_binary_rows(&b,feature_limit,size_limit,n,srid).unwrap();
+                    assert_eq!(sorted(a.geojson),sorted(b.geojson));
+                }
+            }
+        }
+        // Values exactly at the threshold, either side, dateline guards,
+        // disjoint geometry, NULL and empty retain identical WHERE membership.
+        let vals=r#"SELECT id FROM (VALUES
+            ('below',ST_MakeEnvelope(0,0,9,10,3857)),
+            ('equal',ST_MakeEnvelope(0,0,10,10,3857)),
+            ('above',ST_MakeEnvelope(0,0,11,10,3857)),
+            ('west',ST_MakeEnvelope(-20037505,0,-20037504,1,3857)),
+            ('east',ST_MakeEnvelope(20037504,0,20037505,1,3857)),
+            ('disjoint',ST_MakeEnvelope(0,500,11,510,3857)),
+            ('empty',ST_GeomFromText('POLYGON EMPTY',3857)),
+            ('null',NULL::geometry)
+        ) t(id,geom) CROSS JOIN (SELECT ST_MakeEnvelope(-20037510,-100,20037510,100,3857) bounds) s WHERE TRUE"#;
+        let threshold=100.0f64;
+        let old_edge=old.replace("$9::float8","$1::float8");
+        let a=tx.query(&format!("{vals}{} ORDER BY id",coarse_spatial_predicate("geom",Some(1))),&[&threshold]).await.unwrap().into_iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>();
+        let b=tx.query(&format!("{vals}{old_edge} ORDER BY id"),&[&threshold]).await.unwrap().into_iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>();
+        assert_eq!(a,b);
+        assert_eq!(a,vec!["above","east","equal","west"]);
+        // One TOASTed polygon with 1.3 million vertices from the native
+        // ordinary-stream fixture demonstrates whether repeated exact box
+        // scans are material, independently of the size of the user database.
+        let giant=r#"SELECT count(*) FROM map_tile_test.wkb_large_polygon t CROSS JOIN (SELECT ST_MakeEnvelope(-179,-85,179,85,4326) bounds) s WHERE t."geom" && ST_Envelope(s.bounds)"#;
+        let giant_threshold=1e-8f64;
+        for (name,condition) in [("legacy",old_edge),("single_box",coarse_spatial_predicate("geom",Some(1)))]{
+            let query=format!("{giant}{condition}");
+            let plan=tx.query(&format!("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) {query}"),&[&giant_threshold]).await.unwrap().into_iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>().join("\n");
+            let count:i64=tx.query_one(&query,&[&giant_threshold]).await.unwrap().get(0);
+            assert_eq!(count,1);
+            eprintln!("COARSE GIANT POLYGON {name} actual plan:\n{plan}");
+        }
+        eprintln!("EXACT SINGLE-BOX COARSE SQL PARITY PASS");
         let table=TableRef{id:"z".into(),schema:"map_tile_test".into(),table:"wkb_z".into(),geometry_column:geom.clone()};
         let srid=4326i32;
         let columns=catalog::inspect_table(&tx,&table).await.unwrap().columns.into_iter().map(|c|c.name).collect::<Vec<_>>();
