@@ -98,7 +98,7 @@ async fn pixels(s:Shared,q:HashMap<String,String>)->(Result<String,&'static str>
 }
 async fn pixels_once(s:Shared,q:HashMap<String,String>)->Result<String,&'static str>{
     let response=super::wms::wms_at(s,q,"/map-vision").await.map_err(|_|"render_failed")?;
-    if !response.status().is_success(){return Err(match response.status(){StatusCode::GATEWAY_TIMEOUT=>"render_timeout",StatusCode::SERVICE_UNAVAILABLE=>"render_busy",_=>"render_failed"});}
+    if !response.status().is_success(){return Err(match response.status(){StatusCode::GATEWAY_TIMEOUT=>"render_timeout",StatusCode::SERVICE_UNAVAILABLE if response.extensions().get::<super::wms::WmsAdmissionBusy>().is_some()=>"render_busy",_=>"render_failed"});}
     let raw=axum::body::to_bytes(response.into_body(),IMAGE_LIMIT).await.map_err(|_|"image_budget")?;
     let png=tokio::task::spawn_blocking(move||ai_chat::normalize_png(&raw)).await.map_err(|_|"invalid_image")?.map_err(|_|"invalid_image")?;
     if png.len()>IMAGE_LIMIT{return Err("image_budget");}

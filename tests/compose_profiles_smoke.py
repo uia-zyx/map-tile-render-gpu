@@ -29,6 +29,7 @@ env.pop("MAP_WGPU_IMAGE",None)
 env.pop("MAP_PARENT_CACHE_HOST_DIR",None)
 env.pop("COMPOSE_PROFILES",None)
 env.pop("COMPOSE_PROJECT_NAME",None)
+env.pop("IMPORT_MODE",None)
 # Non-secret dummy interpolation values. Compose config does not create paths.
 env.update(OSM_PBF="C:/GIS with spaces/region.osm.pbf",POSTGRES_PASSWORD="compose-config-only",MAP_READER_PASSWORD="compose-config-only-password",MAP_CUDA_IMAGE="map-cuda-smoke:test",MAP_CPU_THREADS="3")
 
@@ -264,7 +265,14 @@ def validate(root_dir,example):
         assert mounts["/data/source.osm.pbf"]["read_only"]
         assert not mounts["/data/source.osm.pbf"]["bind"]["create_host_path"]
         assert mounts["/data/source.osm.pbf"]["source"].replace("\\","/").endswith("GIS with spaces/region.osm.pbf")
-        assert environment(imported["importer"])["IMPORT_MODE"]=="append"
+        assert environment(imported["importer"])["IMPORT_MODE"]=="auto"
+        # Explicit operator modes remain effective, independent of the safer
+        # default. Restore the environment even if the CLI check fails.
+        try:
+            for mode in ("append","replace"):
+                env["IMPORT_MODE"]=mode
+                assert environment(config(import_file)["services"]["importer"])["IMPORT_MODE"]==mode
+        finally:env.pop("IMPORT_MODE",None)
         assert environment(imported["importer"])["OSM_MAX_PBF_GIB"]=="2"
         assert environment(imported["importer"])["OSM_JOB_TIMEOUT_SECS"]=="10800"
         assert environment(imported["importer"])["OSM_NODE_STORE"]=="auto"

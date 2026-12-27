@@ -99,6 +99,20 @@ pub(crate) fn exception(version: &str, code: &str, text: &str, status: StatusCod
         status,
     )
 }
+// Internal-only response metadata: WMS retains its XML exception contract,
+// while in-process map vision can distinguish actual admission pressure from
+// a source that is unavailable. Never classify arbitrary exception text.
+#[derive(Clone,Copy)]
+pub(super) struct WmsAdmissionBusy;
+fn render_exception(version:&str,e:super::ApiError)->Response {
+    let busy=e.0==StatusCode::SERVICE_UNAVAILABLE && match &e.2 {
+        Some(detail)=>matches!(detail.code,"render_queue_full"|"render_queue_timeout"|"wms_admission_busy"),
+        None=>e.1=="WMS renderer busy; retry",
+    };
+    let mut response=exception(version,"NoApplicableCode",&e.1,e.0);
+    if busy{response.extensions_mut().insert(WmsAdmissionBusy);}
+    response
+}
 fn capabilities(s: &Shared, v: &str, path: &str, large:bool,projections:&[String]) -> Response {
     let old = v == "1.1.1";
     let root = if old {
@@ -858,7 +872,7 @@ pub(super) async fn wms_at(
     let result=if large {tokio::time::timeout(limit,render_large(s,req,gpu)).await} else {tokio::time::timeout(limit,render(s,req,gpu)).await};
     match result {
         Ok(Ok(response)) => Ok(response),
-        Ok(Err(e)) => Ok(exception(version, "NoApplicableCode", &e.1, e.0)),
+        Ok(Err(e)) => Ok(render_exception(version,e)),
         Err(_) => Ok(exception(
             version,
             "NoApplicableCode",
@@ -887,6 +901,17 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (k.into(), v))
         .collect()
+    }
+    #[test]
+    fn only_known_wms_admission_failure_is_busy() {
+        use super::super::{ApiError,ApiErrorData};
+        let marked=|e|render_exception("1.1.1",e).extensions().get::<WmsAdmissionBusy>().is_some();
+        assert!(marked(ApiError(StatusCode::SERVICE_UNAVAILABLE,"WMS renderer busy; retry".into())));
+        assert!(marked(ApiErrorData::typed(StatusCode::SERVICE_UNAVAILABLE,"queue pressure","render_queue_full",true)));
+        assert!(!marked(ApiErrorData::typed(StatusCode::SERVICE_UNAVAILABLE,"WMS renderer busy; retry","raster_unavailable",true)));
+        assert!(!marked(ApiErrorData::typed(StatusCode::SERVICE_UNAVAILABLE,"source unavailable","connection_unavailable",true)));
+        assert!(!marked(ApiError(StatusCode::SERVICE_UNAVAILABLE,"another service unavailable".into())));
+        assert!(!marked(ApiError(StatusCode::GATEWAY_TIMEOUT,"WMS renderer busy; retry".into())));
     }
     #[test]
     fn bounded_worker_configuration() {

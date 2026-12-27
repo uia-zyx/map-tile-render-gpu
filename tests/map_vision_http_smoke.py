@@ -97,7 +97,7 @@ try:
    updated,_=ok(b,p,draft,'PUT');new_revision=updated['revision'];assert new_revision!=revision
    assert call(b,analyze_path,{**req,'token':stale['token']})[0]==409
    body2={**body,'expected_revision':new_revision,'layers':body['layers']+['broken-only-detail'],'priorities':[0,1,2]}
-   partial,_=ok(b,preview_path,body2);failed=next(f for f in partial['frames'] if f['scope']=='detail');assert failed['status']=='render_failed' and failed['data_url'] is None,failed
+   partial,_=ok(b,preview_path,body2);failed=next(f for f in partial['frames'] if f['scope']=='detail');assert failed['status']=='render_failed' and failed['data_url'] is None and failed['busy_retries']==0,failed
    assert [f['scope'] for f in partial['frames'] if f['data_url']]==['current','overview']
    res,_=ok(b,analyze_path,{**req,'token':partial['token'],'expected_revision':new_revision});assert res['sent_scopes']==['current','overview'] and len(seen)==2
    meta=json.loads(seen[-1]['messages'][1]['content'][0]['text']);assert meta['views'][2]['status']=='render_failed' and len(seen[-1]['messages'][1]['content'])==3
