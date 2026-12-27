@@ -47,7 +47,7 @@ def table(id,table):return {'id':id,'schema':'map_tile_test','table':table,'geom
 def catalog(id,env,tables):return {'id':id,'title':id,'dsn_env':env,'tables':tables}
 with tempfile.TemporaryDirectory() as work:
  root=pathlib.Path(work);(root/'bg.geojson').write_text(json.dumps(geo_polygon(37,55,38,56)));(root/'fg.geojson').write_text(json.dumps(geo_polygon(37.59,55.69,37.61,55.71)))
- cfg={'renderer':'cpu','view':{'lon':lon,'lat':lat,'zoom':z},'layers':[{'id':'bg','title':'Ground','kind':'geojson','path':'bg.geojson','style':base_style},{'id':'fg','title':'Foreground','kind':'geojson','path':'fg.geojson','style':{**base_style,'fill':[1,1,0,1]}}], 'catalog':{'sources':[catalog('healthy-db','MAP_TILE_TEST_POSTGIS_DSN',[table('places','places'),table('missing','definitely_missing_diagnostics_table'),table('restricted','restricted_diagnostics'),table('cap','zoom_features')]),catalog('offline-db','MAP_TILE_TEST_BAD_DSN',[table('places','places')])],'trees':[]}}
+ cfg={'renderer':'cpu','view':{'lon':lon,'lat':lat,'zoom':z},'layers':[{'id':'bg','title':'Ground','kind':'geojson','path':'bg.geojson','style':base_style},{'id':'fg','title':'Foreground','kind':'geojson','path':'fg.geojson','style':{**base_style,'fill':[1,1,0,1]}}], 'catalog':{'sources':[catalog('healthy-db','MAP_TILE_TEST_POSTGIS_DSN',[table('places','places'),table('missing','definitely_missing_diagnostics_table'),table('restricted','restricted_diagnostics'),table('cap','wkb_dense')]),catalog('offline-db','MAP_TILE_TEST_BAD_DSN',[table('places','places')])],'trees':[]}}
  (root/'config.json').write_text(json.dumps(cfg));port=free_port();base=f'http://127.0.0.1:{port}';env=dict(os.environ,MAP_CONFIG=str(root/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_PATTERNS_DIR=str(root/'patterns'),MAP_WEB_DIST=str(repo/'web/dist'),MAP_AI_ENABLE='0',MAP_TILE_TEST_BAD_DSN=bad_dsn)
  sources=[{'kind':'configured','id':'bg','layer_id':'bg'},{'kind':'configured','id':'fg','layer_id':'fg'},{'kind':'catalog','id':'good','source_id':'healthy-db','table_id':'places'},{'kind':'catalog','id':'offline','source_id':'offline-db','table_id':'places'},{'kind':'catalog','id':'missing','source_id':'healthy-db','table_id':'missing'},{'kind':'catalog','id':'restricted','source_id':'healthy-db','table_id':'restricted'},{'kind':'catalog','id':'cap','source_id':'healthy-db','table_id':'cap'}]
  mask={**base_style,'fill':[1,0,1,1],'spatial_mask':{'sources':[{'layer_id':'offline','buffer_m':100}],'invert':True,'inside_fill':[1,0,1,1]}}
@@ -102,6 +102,8 @@ with tempfile.TemporaryDirectory() as work:
    # failure, not a missing-layer error that may be silently omitted.
    restricted=copy.deepcopy(draft);restricted['nodes']=[node('restricted','Restricted','restricted',point_style)];ok(base,other,'PUT',restricted)
    assert call(base,path(other),'POST',post(['restricted']))[0]>=400
+   # The expanded ordinary render cap is 100,000, not the old 20,000.
+   # Use the deliberately pathological 100,001-row fixture for this receipt.
    cap=copy.deepcopy(draft);cap['nodes']=[node('cap','Feature budget','cap',point_style)];ok(base,other,'PUT',cap)
    cx,cy=tile_at(37.25,50.25,4);h,_=ok(base,path(other,zoom=4,col=cx,row=cy),'POST',post(['cap']));assert h.get('X-Map-Partial')=='true';r=json.loads(ok(base,other+'/diagnostics/'+h['X-Map-Diagnostic'])[1]);assert r['issues'][0]['code']=='feature_budget'
    # Browser fixture has exactly the one bad connection and dependent mask.

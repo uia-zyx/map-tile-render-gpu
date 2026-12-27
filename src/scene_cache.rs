@@ -11,6 +11,7 @@ use std::{num::NonZeroUsize,sync::{Arc,Weak,Mutex,atomic::{AtomicU64,Ordering::R
 pub(super) struct FetchedVector {
     json: Option<GeoJson>,
     raw: Option<Raw>,
+    reservation:Option<Arc<sources::LargeTileBudget>>,
 }
 #[derive(Clone,Debug,Eq,PartialEq,Hash)]
 struct Identity { pointer:usize, context:Option<ParentSelection> }
@@ -18,13 +19,21 @@ struct Identity { pointer:usize, context:Option<ParentSelection> }
 struct ParentSelection { bbox:[u64;4], zoom:Option<sources::ZoomSelection> }
 struct Raw { bytes:Arc<Vec<u8>>, at:Instant, source:[u8;32], generation:u64, context:Option<ParentSelection> }
 impl FetchedVector {
-    pub(super) fn plain(json:GeoJson)->Self{Self{json:Some(json),raw:None}}
-    pub(super) fn exact(json:Option<GeoJson>,bytes:Arc<Vec<u8>>,at:Instant,source:[u8;32],generation:u64)->Self{Self{json,raw:Some(Raw{bytes,at,source,generation,context:None})}}
+    pub(super) fn plain(json:GeoJson)->Self{Self{json:Some(json),raw:None,reservation:None}}
+    pub(super) fn exact(json:Option<GeoJson>,bytes:Arc<Vec<u8>>,at:Instant,source:[u8;32],generation:u64)->Self{Self{json,raw:Some(Raw{bytes,at,source,generation,context:None}),reservation:None}}
     /// Parent membership and native topology have already been checked on
     /// every request. Exact immutable block plus exact child selection avoids
     /// rebuilding the scene; parent data age stays owned by ParentCache.
-    pub(super) fn parent(json:GeoJson,bytes:Arc<Vec<u8>>,bbox:[f64;4],zoom:Option<sources::ZoomSelection>,source:[u8;32],generation:u64)->Self{Self{json:Some(json),raw:Some(Raw{bytes,at:Instant::now(),source,generation,context:Some(ParentSelection{bbox:bbox.map(f64::to_bits),zoom})})}}
-    pub(super) fn into_json(self)->anyhow::Result<GeoJson>{match self.json{Some(j)=>Ok(j),None=>sources::parse_postgis_tile(&self.raw.expect("exact payload").bytes)}}
+    pub(super) fn parent(json:GeoJson,bytes:Arc<Vec<u8>>,bbox:[f64;4],zoom:Option<sources::ZoomSelection>,source:[u8;32],generation:u64)->Self{Self{json:Some(json),raw:Some(Raw{bytes,at:Instant::now(),source,generation,context:Some(ParentSelection{bbox:bbox.map(f64::to_bits),zoom})}),reservation:None}}
+    pub(super) fn reserved(json:GeoJson,reservation:Arc<sources::LargeTileBudget>)->Self{Self{json:Some(json),raw:None,reservation:Some(reservation)}}
+    pub(super) fn into_json(self)->anyhow::Result<GeoJson>{
+        anyhow::ensure!(self.reservation.is_none(),"large render payload requires native scene");
+        match self.json{Some(j)=>Ok(j),None=>sources::parse_postgis_tile(&self.raw.expect("exact payload").bytes)}
+    }
+    fn into_scene(mut self)->anyhow::Result<Scene>{
+        let reservation=self.reservation.take();
+        Scene::new_reserved(self.into_json()?,reservation)
+    }
 }
 struct Entry { raw:Weak<Vec<u8>>, at:Instant, source:[u8;32], scene:Arc<Scene>, size:usize }
 struct Entries { entries:LruCache<Identity,Entry>, bytes:usize, generation:u64 }
@@ -43,7 +52,7 @@ impl SceneCache {
     pub(super) fn prepare(&self,mut payload:FetchedVector,allow:bool)->anyhow::Result<(Arc<Scene>,&'static str)>{
         let raw=payload.raw.take();
         if !allow||self.max_bytes==0||self.ttl.is_zero()||raw.is_none(){
-            payload.raw=raw;return Ok((Arc::new(Scene::new(payload.into_json()?)?),"bypass"));
+            payload.raw=raw;return Ok((Arc::new(payload.into_scene()?),"bypass"));
         }
         let raw=raw.unwrap();let key=Identity{pointer:Arc::as_ptr(&raw.bytes) as usize,context:raw.context.clone()};
         let token=Arc::downgrade(&raw.bytes);

@@ -16,6 +16,8 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 use tokio_postgres::types::ToSql;
+use futures_util::TryStreamExt;
+use std::sync::{Arc,OnceLock};
 #[cfg(test)]
 use tokio_postgres::NoTls;
 
@@ -23,6 +25,32 @@ const MAX_VECTOR_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILE_FEATURES: usize = 100_000;
 const MAX_TILE_FEATURES: i64 = 20_000;
 const MAX_TILE_BYTES: usize = 32 * 1024 * 1024;
+// Large ordinary renders use compact rows, not a larger GeoJSON cache.
+// The limit is a conservative reservation for decoding, ordering, scene
+// triangulation and drawing, in addition to the existing renderer permits.
+const LARGE_MAX_FEATURES:i64=100_000;
+const LARGE_MAX_WIRE:i64=64*1024*1024;
+const LARGE_MAX_RESERVATION_MIB:usize=512;
+const LARGE_TOTAL_RESERVATION_MIB:usize=1024;
+const MIB:usize=1024*1024;
+pub struct LargeTileBudget{_header:tokio::sync::OwnedSemaphorePermit,_extra:Option<tokio::sync::OwnedSemaphorePermit>}
+fn large_pool()->Arc<tokio::sync::Semaphore>{
+    static POOL:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();
+    POOL.get_or_init(||Arc::new(tokio::sync::Semaphore::new(LARGE_TOTAL_RESERVATION_MIB))).clone()
+}
+fn large_reserve(mib:usize)->Result<tokio::sync::OwnedSemaphorePermit>{
+    large_pool().try_acquire_many_owned(mib as u32).map_err(|_|anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)).context("large ordinary source memory admission busy"))
+}
+fn large_budget(total:usize,n:usize,header:tokio::sync::OwnedSemaphorePermit)->Result<Arc<LargeTileBudget>>{
+    let estimated=total.checked_mul(16).and_then(|v|v.checked_add(n.checked_mul(1024)?))
+        .ok_or_else(||anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)))?;
+    let mib=estimated.div_ceil(MIB).max(1);
+    if mib>LARGE_MAX_RESERVATION_MIB{return Err(anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)).context("large ordinary source memory reservation exceeds per-source limit"));}
+    // The full bounded wire response can be buffered by the network driver
+    // before seeing its first row. Header reservation covers that interval.
+    let extra=if mib>64{Some(large_reserve(mib-64)?)}else{None};
+    Ok(Arc::new(LargeTileBudget{_header:header,_extra:extra}))
+}
 const MAX_RASTER_SIZE: u32 = 2048;
 const MAX_RASTER_TEMP_BYTES: usize = 256 * 1024 * 1024;
 const GDAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -504,6 +532,9 @@ fn spatial_query_projected(schema:&str,table:&str,geom:&str,predicate:Option<&st
     spatial_query_transport(schema,table,geom,predicate,simplify_parameter,native_bounds,members,properties,min_bbox_parameter,false)
 }
 fn spatial_query_transport(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<usize>,binary:bool)->String{
+    spatial_query_transport_mode(schema,table,geom,predicate,simplify_parameter,native_bounds,members,properties,min_bbox_parameter,binary,false)
+}
+fn spatial_query_transport_mode(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<usize>,binary:bool,count_first:bool)->String{
     let membership=members.map(|v|format!(", '_query_members', jsonb_build_array({v})")).unwrap_or_default();
     let filter = predicate.map(|p| format!(" AND {p}")).unwrap_or_default();
     // Native 2D topology is separate from unchanged full renderer GeoJSON.
@@ -529,7 +560,7 @@ fn spatial_query_transport(schema:&str,table:&str,geom:&str,predicate:Option<&st
         let member_values=members.map(|v|format!("ARRAY[{v}]::bool[]")).unwrap_or_else(||"ARRAY[]::bool[]".into());
         // A speculative union that is already over the row cap must not
         // encode thousands of geometries even on the binary transport.
-        if members.is_some(){return format!(r#"
+        if members.is_some()||count_first{return format!(r#"
 WITH search AS MATERIALIZED (
   SELECT ST_Transform(CASE WHEN $5::integer IN (4326,3857)
     THEN ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326)
@@ -673,6 +704,8 @@ pub struct PostgisTileData {
     pub bytes: Vec<u8>,
     pub native_srid: i32,
     pub native_geos: Option<String>,
+    pub cacheable:bool,
+    pub large_budget:Option<Arc<LargeTileBudget>>,
 }
 
 pub fn parse_postgis_tile(bytes: &[u8]) -> Result<GeoJson> {
@@ -811,6 +844,12 @@ pub async fn postgis_composite_data(dsn:&str,table:&TableRef,bbox:[f64;4],tight_
     let relation=format!("{}.{}",table.schema,table.table);
     postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,false,None,min_bbox_area_m2,tight_bbox,binary_geometry_enabled()).await
 }
+/// Expanded transport is exclusive to an ordinary catalog-bound render selected by the caller.
+pub async fn postgis_composite_render_data(dsn:&str,table:&TableRef,bbox:[f64;4],tight_bbox:Option<[f64;4]>,filter:Option<&FilterExpr>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>,min_bbox_area_m2:Option<f64>)->Result<PostgisTileData>{
+    let relation=format!("{}.{}",table.schema,table.table);
+    let large=std::env::var("MAP_POSTGIS_LARGE_RENDER").map_or(true,|v|v=="1");
+    postgis_geojson_impl_mode(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,false,None,min_bbox_area_m2,tight_bbox,binary_geometry_enabled(),large).await
+}
 pub async fn postgis_composite_configured_data(dsn:&str,table:&str,geom:&str,bbox:[f64;4],tight_bbox:Option<[f64;4]>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>)->Result<PostgisTileData>{
     postgis_geojson_impl(dsn,table,geom,bbox,None,zoom,None,false,None,None,tight_bbox,false).await
 }
@@ -832,6 +871,23 @@ async fn postgis_geojson_impl(
     min_bbox_area_m2:Option<f64>,
     tight_bbox:Option<[f64;4]>,
     binary_transport:bool,
+) -> Result<PostgisTileData> {
+    postgis_geojson_impl_mode(dsn,table,geometry_column,bbox,catalog_filter,zoom,simplify_m,native_bounds,group_filters,min_bbox_area_m2,tight_bbox,binary_transport,false).await
+}
+async fn postgis_geojson_impl_mode(
+    dsn: &str,
+    table: &str,
+    geometry_column: &str,
+    bbox: [f64; 4],
+    catalog_filter: Option<(&TableRef, Option<&FilterExpr>)>,
+    zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
+    simplify_m: Option<f64>,
+    native_bounds:bool,
+    group_filters:Option<&[Option<FilterExpr>]>,
+    min_bbox_area_m2:Option<f64>,
+    tight_bbox:Option<[f64;4]>,
+    binary_transport:bool,
+    large_transport:bool,
 ) -> Result<PostgisTileData> {
     use crate::source_failure::{driver_failure,DriverPhase,SourceFailure,SourceFailureKind};
     validate_bbox(bbox, true)?;
@@ -955,7 +1011,28 @@ async fn postgis_geojson_impl(
         // This fast path is strictly a render transport, never an inspector or
         // a catalog permission shortcut. Unsupported geometries/budgets retry
         // the unchanged SQL within the original read-only deadline.
-        if binary_transport && catalog_filter.is_some() && !native_bounds {
+        if binary_transport && large_transport && catalog_filter.is_some() && !native_bounds && group_filters.is_none(){
+            let binary_sql=spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,false,None,properties,min_bbox_parameter,true,true);
+            let max_features=LARGE_MAX_FEATURES+1;
+            let mut large_params=params.clone();large_params[6]=&max_features;large_params[7]=&LARGE_MAX_WIRE;
+            let start=std::time::Instant::now();
+            let result=read_large_binary(&tx,&binary_sql,&large_params,srid,tightened).await;
+            match result{
+                Ok(Some(data))=>{
+                    if tightened{tracing::debug!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),"postgis_geometry_only_bounds");}
+                    tracing::debug!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),transport="wkb_ordinary_stream",cacheable=data.cacheable,duration_ms=start.elapsed().as_secs_f64()*1000.,"postgis_transport");
+                    tx.commit().await.map_err(|e|driver_failure(e,DriverPhase::Query,"PostGIS transaction completion failed"))?;
+                    return Ok(data);
+                },
+                Ok(None)=>tracing::debug!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),transport="wkb_ordinary_fallback","postgis_transport"),
+                Err(error)=>{
+                    if error.downcast_ref::<SourceFailure>().is_some_and(|e|e.0==SourceFailureKind::FeatureBudget){
+                        let _=tokio::time::timeout(std::time::Duration::from_millis(250),tx.rollback()).await;
+                    }
+                    return Err(error);
+                }
+            }
+        }else if binary_transport && catalog_filter.is_some() && !native_bounds {
             let binary_sql=spatial_query_transport(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,false,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter,true);
             let start=std::time::Instant::now();
             let query_stage=crate::observability::Stage::start("postgis_query");
@@ -1015,7 +1092,7 @@ async fn postgis_geojson_impl(
         decode_stage.finish("ok");
         tracing::debug!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),transport="geojson",query_ms,decode_ms=decode_start.elapsed().as_secs_f64()*1000.,payload_bytes=collection.len(),decoded_bytes=collection.len(),"postgis_transport");
         tx.commit().await.map_err(|e| driver_failure(e,DriverPhase::Query,"PostGIS transaction completion failed"))?;
-        Ok::<PostgisTileData, anyhow::Error>(PostgisTileData { geojson: result, bytes: collection.into_bytes(), native_srid:srid, native_geos:if native_bounds{row.try_get(3).ok()}else{None} })
+        Ok::<PostgisTileData, anyhow::Error>(PostgisTileData { geojson: result, bytes: collection.into_bytes(), native_srid:srid, native_geos:if native_bounds{row.try_get(3).ok()}else{None},cacheable:true,large_budget:None })
     }).await;
     match outcome {
         Ok(Ok(data))=>{
@@ -1068,7 +1145,64 @@ fn decode_binary_rows(rows:&[tokio_postgres::Row],feature_limit:i64,size_limit:i
     let geojson=GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features,foreign_members:None});
     let bytes=serde_json::to_vec(&geojson).ok()?;
     if bytes.len()>MAX_TILE_BYTES{return None;}
-    Some((PostgisTileData{geojson,bytes,native_srid:srid,native_geos:None},wire))
+    Some((PostgisTileData{geojson,bytes,native_srid:srid,native_geos:None,cacheable:true,large_budget:None},wire))
+}
+
+/// Stream one complete ordinary WKB result in the current read-only transaction.
+/// SQL returns a bounded preflight row even for rejection. No independently
+/// rendered pages, retained partial results, or oversized GeoJSON cache bytes.
+async fn read_large_binary(tx:&tokio_postgres::Transaction<'_>,sql:&str,params:&[&(dyn ToSql+Sync)],srid:i32,tightened:bool)->Result<Option<PostgisTileData>>{
+    use crate::source_failure::{driver_failure,DriverPhase};
+    let header=large_reserve(64)?;
+    let start=std::time::Instant::now();
+    let query_stage=crate::observability::Stage::start("postgis_query");
+    let stream=tx.query_raw(sql,params.iter().copied()).await
+        .map_err(|e|driver_failure(e,DriverPhase::Query,"PostGIS ordinary stream failed"))?;
+    tokio::pin!(stream);
+    let first=stream.as_mut().try_next().await.map_err(|e|driver_failure(e,DriverPhase::Query,"PostGIS ordinary stream failed"))?
+        .ok_or_else(||anyhow!("PostGIS ordinary stream missing statistics"))?;
+    let count:i64=first.try_get(0)?;let total:i64=first.try_get(1)?;
+    let reject=|message:&str|anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)).context(message.to_owned());
+    if count<0||total<0{return Err(anyhow!("invalid ordinary stream statistics"));}
+    if count>LARGE_MAX_FEATURES||total>LARGE_MAX_WIRE{
+        query_stage.finish("ok");
+        tracing::warn!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),operation="direct_tile",transport="wkb_ordinary_stream",budget_measure="wire",tightened_bbox=tightened,bytes_measured=count<=LARGE_MAX_FEATURES,selected_features=count,selected_bytes=total,feature_limit=LARGE_MAX_FEATURES,byte_limit=LARGE_MAX_WIRE,error_class="feature_budget","postgis_budget");
+        return Err(reject(&format!("ordinary source exceeds compact feature/byte budget ({count} rows, {total} bytes)")));
+    }
+    let guard=large_budget(total as usize,count as usize,header)?;
+    let mut features=Vec::with_capacity(count as usize);
+    let mut upper=0usize;let mut points=0usize;let mut parts=0usize;let mut payload=0usize;
+    let mut row=Some(first);let mut unsupported=false;let mut decode_time=Duration::ZERO;
+    while let Some(r)=row{
+        if count>0&&!unsupported{
+            let decode_start=std::time::Instant::now();
+            let value=(||->Option<geojson::Feature>{
+                let wkb:Vec<u8>=r.try_get(2).ok()?;let props:String=r.try_get(3).ok()?;
+                let members:Vec<bool>=r.try_get(4).ok()?;if !members.is_empty(){return None;}
+                payload=payload.checked_add(wkb.len())?.checked_add(props.len())?;
+                upper=upper.checked_add(wkb.len().checked_mul(4)?)?.checked_add(props.len())?.checked_add(256)?;
+                let (geometry,n,m)=crate::postgis_wkb::decode(&wkb).ok()?;
+                points=points.checked_add(n)?;parts=parts.checked_add(m)?;
+                let properties=serde_json::from_str::<geojson::JsonObject>(&props).ok()?;
+                Some(geojson::Feature{bbox:None,geometry:Some(geometry),id:None,properties:Some(properties),foreign_members:None})
+            })();
+            if let Some(feature)=value{features.push(feature);}else{unsupported=true;features.clear();}
+            decode_time+=decode_start.elapsed();
+            if points>4_000_000||parts>100_000||payload>LARGE_MAX_WIRE as usize{return Err(reject("ordinary source exceeds vertex/component budget"));}
+        }
+        row=stream.as_mut().try_next().await.map_err(|e|driver_failure(e,DriverPhase::Query,"PostGIS ordinary stream failed"))?;
+    }
+    query_stage.finish("ok");
+    if unsupported{return Ok(None);}
+    if features.len()!=count as usize{return Err(anyhow!("ordinary source incomplete"));}
+    let geojson=GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features,foreign_members:None});
+    let cacheable=count<=MAX_TILE_FEATURES&&upper<=MAX_TILE_BYTES-1024;
+    let encode_start=std::time::Instant::now();
+    let bytes=if cacheable{serde_json::to_vec(&geojson)?}else{Vec::new()};
+    decode_time+=encode_start.elapsed();
+    if bytes.len()>MAX_TILE_BYTES{return Ok(None);}
+    tracing::debug!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),transport=if cacheable{"wkb"}else{"wkb_large"},payload_bytes=payload,decoded_bytes=bytes.len(),features=count,vertices=points,cacheable,query_ms=start.elapsed().saturating_sub(decode_time).as_secs_f64()*1000.,decode_ms=decode_time.as_secs_f64()*1000.,"postgis_transport");
+    Ok(Some(PostgisTileData{geojson,bytes,native_srid:srid,native_geos:None,cacheable,large_budget:if cacheable{None}else{Some(guard)}}))
 }
 
 fn raster_args(
@@ -1644,6 +1778,60 @@ mod tests {
         let fallback=postgis_geojson_impl(&dsn,"map_tile_test.wkb_z",&geom,[-1.,-1.,2.,2.],Some((&table,None)),None,None,false,None,None,None,true).await.unwrap();
         assert_eq!(sorted(normal.geojson),sorted(fallback.geojson));
         eprintln!("WKB NATIVE PARITY AND UNSUPPORTED FALLBACK PASS");
+    }
+
+    #[tokio::test]
+    async fn postgis_large_ordinary_real_fixture_if_configured(){
+        let Ok(dsn)=std::env::var("MAP_TILE_TEST_POSTGIS_DSN") else{eprintln!("skipping: configured PostGIS required");return;};
+        let dense=TableRef{id:"dense".into(),schema:"map_tile_test".into(),table:"wkb_dense".into(),geometry_column:"geom".into()};
+        let filter=FilterExpr::Lte{column:"id".into(),value:serde_json::json!(25001)};
+        let bbox=[37.,55.,38.,56.];
+        let mut data=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_dense","geom",bbox,Some((&dense,Some(&filter))),None,None,false,None,None,None,true,true).await.unwrap();
+        assert!(!data.cacheable&&data.bytes.is_empty()&&data.large_budget.is_some());
+        let GeoJson::FeatureCollection(c)=&mut data.geojson else{panic!("collection required")};
+        let mut ids=c.features.iter().map(|f|f.property("id").unwrap().as_i64().unwrap()).collect::<Vec<_>>();ids.sort_unstable();
+        assert_eq!(ids,(1..=25001).collect::<Vec<_>>(),"no lost or duplicated rows");
+        // Test-only expected result: two ordinary legacy queries below the
+        // old feature cap. The production path never independently paints them.
+        let first=FilterExpr::Lte{column:"id".into(),value:serde_json::json!(12500)};
+        let second=FilterExpr::And{children:vec![FilterExpr::Gt{column:"id".into(),value:serde_json::json!(12500)},filter.clone()]};
+        let GeoJson::FeatureCollection(mut expected)=postgis_geojson_filtered(&dsn,&dense,bbox,Some(&first)).await.unwrap() else{panic!("collection")};
+        let GeoJson::FeatureCollection(tail)=postgis_geojson_filtered(&dsn,&dense,bbox,Some(&second)).await.unwrap() else{panic!("collection")};
+        expected.features.extend(tail.features);
+        c.features.sort_by_cached_key(|f|serde_json::to_vec(f).unwrap());
+        expected.features.sort_by_cached_key(|f|serde_json::to_vec(f).unwrap());
+        assert_eq!(c.features,expected.features,"dense stream exact legacy feature order/properties/geometry");
+        let scene=crate::geometry::Scene::new_reserved(data.geojson,data.large_budget).unwrap();
+        assert_eq!(scene.metadata().feature_count,25001);assert_eq!(scene.metadata().point_parts,25001);
+        let reference=crate::geometry::Scene::new(GeoJson::FeatureCollection(expected)).unwrap();
+        let tile_z=15u8;let n=2f64.powi(tile_z as i32);
+        let x=((37.6+180.)/360.*n).floor() as u32;
+        let y=((1.-55.7f64.to_radians().tan().asinh()/std::f64::consts::PI)/2.*n).floor() as u32;
+        let tile=crate::tile::Tile::new(tile_z,x,y).unwrap();
+        let mut style=crate::geometry::Style::default();style.generalize=false;style.radius=1.;
+        let actual=crate::cpu_raster::cpu(&scene.vertices(tile,&style).unwrap());
+        let oracle=crate::cpu_raster::cpu(&reference.vertices(tile,&style).unwrap());
+        assert!(actual.chunks_exact(4).any(|p|p[3]>0),"dense render must draw real pixels");
+        assert_eq!(actual,oracle,"dense source full native CPU pixel parity");
+        drop(scene);drop(reference);
+        let polygon=TableRef{id:"large-polygon".into(),schema:"map_tile_test".into(),table:"wkb_large_polygon".into(),geometry_column:"geom".into()};
+        let (client,connection)=tokio_postgres::connect(&dsn,NoTls).await.unwrap();let driver=tokio::spawn(async move{let _=connection.await;});
+        let row=client.query_one("SELECT ST_NPoints(geom),ST_AsGeoJSON(geom,9,0) FROM map_tile_test.wkb_large_polygon",&[]).await.unwrap();
+        let points:i32=row.get(0);let legacy:String=row.get(1);let legacy_size=legacy.len();
+        assert!(legacy_size>MAX_TILE_BYTES,"fixture must exceed former JSON byte budget");
+        let data=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_large_polygon","geom",bbox,Some((&polygon,None)),None,None,false,None,None,None,true,true).await.unwrap();
+        assert!(!data.cacheable&&data.bytes.is_empty()&&data.large_budget.is_some());
+        let GeoJson::FeatureCollection(c)=&data.geojson else{panic!("collection required")};assert_eq!(c.features.len(),1);
+        let geojson::Value::Polygon(rings)=&c.features[0].geometry.as_ref().unwrap().value else{panic!("polygon required")};
+        assert_eq!(rings.len(),1);assert_eq!(rings[0].len(),points as usize);assert_eq!(rings[0].first(),rings[0].last());
+        let expected:geojson::Geometry=serde_json::from_str(&legacy).unwrap();
+        assert_eq!(c.features[0].geometry.as_ref().unwrap(),&expected,"all vertices of oversized polygon must match source oracle");
+        eprintln!("LARGE ORDINARY NATIVE PASS dense=25001, uncut polygon vertices={points}, legacy geometry bytes={legacy_size}");
+        drop(data);driver.abort();
+        let err=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_dense","geom",bbox,Some((&dense,None)),None,None,false,None,None,None,true,true).await.err().unwrap();
+        assert_eq!(err.downcast_ref::<SourceFailure>().unwrap().0,SourceFailureKind::FeatureBudget);
+        assert!(err.to_string().contains("compact feature/byte budget"),"{err}");
+        eprintln!("LARGE ORDINARY PATHOLOGICAL COUNT REJECTED without partial data");
     }
 
     #[tokio::test]

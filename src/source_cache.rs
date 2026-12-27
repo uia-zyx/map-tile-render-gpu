@@ -506,16 +506,15 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     let ticket=cache.generation.load(Ordering::Relaxed);
     cache.queries.fetch_add(1, Ordering::Relaxed);
     let response = if let Some(binding) = &l.catalog_leaf {
-        sources::postgis_composite_data(
-            dsn,
-            &binding.table,
-            bbox,tight,
-            binding.filter.as_ref(),
-            zoom,
-            l.cfg.postgis_simplify_m,
-            overview_bbox_area,
-        )
-        .await
+        // Expanded ordinary streams are limited to coarse direct render reads.
+        // On detailed tiles/inspector/mask/hybrid paths retain the historical
+        // bounded WKB/JSON contract. A failed group probe uses this same
+        // direct-child path; neither parent nor group cap is expanded.
+        if style.is_some() && l.overlay.is_none() && mask_filter.is_none() && tile.is_some_and(|t|t.z<=12) {
+            sources::postgis_composite_render_data(dsn,&binding.table,bbox,tight,binding.filter.as_ref(),zoom,l.cfg.postgis_simplify_m,overview_bbox_area).await
+        }else{
+            sources::postgis_composite_data(dsn,&binding.table,bbox,tight,binding.filter.as_ref(),zoom,l.cfg.postgis_simplify_m,overview_bbox_area).await
+        }
     } else {
         sources::postgis_composite_configured_data(
             dsn,
@@ -546,10 +545,15 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     // Catalog-bound output has the same deterministic feature order in
     // independent and batched reads, including disabled auto-batch mode.
     // SQL without ORDER BY previously offered no stable row ordering.
-    if cache.parent.enabled()||l.catalog_leaf.is_some(){super::parent_vector_cache::canonicalize(&mut data.geojson);data.bytes=serde_json::to_vec(&data.geojson).map_err(|e|SourceRenderFailure::Fatal(fail(e.into())))?;}
+    if cache.parent.enabled()||l.catalog_leaf.is_some(){super::parent_vector_cache::canonicalize(&mut data.geojson);if data.cacheable{data.bytes=serde_json::to_vec(&data.geojson).map_err(|e|SourceRenderFailure::Fatal(fail(e.into())))?;}}
     cache.clear_timeout(&key);
     cache.completed.fetch_add(1, Ordering::Relaxed);
     super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),if fresh{"fresh"}else{"cache_miss"});
+    if !data.cacheable{
+        let reservation=data.large_budget.take().ok_or_else(||SourceRenderFailure::Fatal(fail(anyhow::anyhow!("large ordinary source missing reservation"))))?;
+        super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"large_uncached");
+        return Ok(FetchedVector::reserved(data.geojson,reservation));
+    }
     let at=Instant::now();let bytes=Arc::new(data.bytes);
     cache.store_at(key,ticket,bytes.clone(),at);
     if fresh||!cache.readable(){Ok(FetchedVector::plain(data.geojson))}else{Ok(FetchedVector::exact(Some(data.geojson),bytes,at,identity.source,ticket))}
