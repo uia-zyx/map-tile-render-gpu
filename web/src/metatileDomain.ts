@@ -1,4 +1,5 @@
 import {translate} from './i18n';
+import {renderHttpError,boundedErrorJson,type KnownRenderLayer} from './renderHttpError';
 import {layerAtZoom,tileScaleDenominator} from './domain';
 import type {Layer,Renderer} from './types';
 import type {SharedComposite} from './sharedComposite';
@@ -108,20 +109,19 @@ export class MetatileGroupLoader<T>{
   }finally{entry.users--;this.release(entry);this.trim();}
  }
 }
-const browserOps:ImageOps<ImageBitmap>={
+const browserOps=(layers:readonly KnownRenderLayer[]):ImageOps<ImageBitmap>=>({
  async load(url,signal,size){
   let response=await fetch(url,{signal,cache:'no-store'});
   for(const delay of [200,400,800]){
    if(response.status!==503)break;
-   const detail=await response.clone().json().catch(()=>null);
-   if(detail?.error!=='expanded renderer busy; retry'&&detail?.error!=='shared renderer busy; retry')break;
+   const detail=await boundedErrorJson(response.clone()) as {error?:unknown;code?:unknown}|null;
+   if(detail?.code!==undefined||(detail?.error!=='expanded renderer busy; retry'&&detail?.error!=='shared renderer busy; retry'))break;
    await new Promise(resolve=>setTimeout(resolve,delay));
    if(signal.aborted)throw abortError();
    response=await fetch(url,{signal,cache:'no-store'});
   }
   if(!response.ok||!response.headers.get('content-type')?.includes('image/png')){
-   const detail=await response.json().catch(()=>null);
-   throw Error('HTTP '+response.status+(typeof detail?.error==='string'?' · '+detail.error.slice(0,200):''));
+   throw await renderHttpError(response,layers);
   }
   if(response.headers.get('x-map-partial')==='true')throw Error('Partial metatile response is not permitted');
   const image=await createImageBitmap(await response.blob());
@@ -135,7 +135,7 @@ const browserOps:ImageOps<ImageBitmap>={
   return new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(Error('PNG encoding failed')),'image/png'));
  },
  release(image){image.close();}
-};
-export function browserMetatileLoader(template:string,span:Exclude<MetaSpan,1>){
- return new MetatileGroupLoader(template,span,browserOps);
+});
+export function browserMetatileLoader(template:string,span:Exclude<MetaSpan,1>,layers:readonly KnownRenderLayer[]=[]){
+ return new MetatileGroupLoader(template,span,browserOps(layers));
 }
