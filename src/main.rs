@@ -846,6 +846,7 @@ async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     let style_features=serde_json::json!({"linked_styles":true,"project_palettes":true,"style_expressions":true,"raster_display":true,"symbol_passes":true,"polygon_fills":true,"labels":true,"curved_labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"vector_mvt":mvt::enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_grade":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS});
     let mut health=serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":style_features});
     health["render_admission"] = admission::snapshot();
+    health["postgis_pool"] = map_tile_render_gpu::postgis_pool_snapshot();
     Json(health)
 }
 async fn label_font_catalog() -> Json<Vec<labels::FontCatalogEntry>> {
@@ -1002,6 +1003,7 @@ async fn main() -> Result<()> {
     let config = std::env::var("MAP_CONFIG").unwrap_or_else(|_| "config.json".into());
     validate_public_storage()?;
     wms::configure_workers()?;
+    map_tile_render_gpu::configure_postgis_pool()?;
     admission::configure()?;
     let request_policy = request_guard::RequestPolicy::from_env()?;
     let app = Arc::new(App::new(Path::new(&config)).await?);

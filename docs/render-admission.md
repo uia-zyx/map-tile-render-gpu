@@ -8,10 +8,12 @@ XYZ, MVT, composite, metatiles, малые WMS, WMTS и OGC Tiles имеют п�
 
 | Переменная .env | По умолчанию | Диапазон |
 | --- | ---: | ---: |
-| MAP_RENDER_MAX_ACTIVE | 2 | 1–4 |
+| MAP_RENDER_MAX_ACTIVE | 2 | 1–4; экспериментальный `auto` |
 | MAP_RENDER_MAX_QUEUED | 32 | 2–128 |
 | MAP_RENDER_QUEUE_WAIT_MS | 5000 | 100–60000 |
 | MAP_RENDER_INTERACTIVE_BURST | 4 | 1–16 |
+
+Значение `2` остаётся штатным: независимый тест CPU 2/4 не показал прироста пропускной способности. Экспериментальный `MAP_RENDER_MAX_ACTIVE=auto` допускает 2–4 по фактическому backlog и ресурсам; включается только явно. Отдельно `MAP_POSTGIS_POOL_IDLE_PER_DSN=auto` адаптирует сохранение 2–4 idle-сокетов; штатное значение 2. [Подробности испытаний](postgis-query-cache.md).
 
 Один слот максимум для крупных задач; при двух и более слотах хотя бы
 один доступен интерактивным задачам. Крупные задачи занимают не более
@@ -43,7 +45,7 @@ The process-wide bounded scheduler prioritizes interactive tile/map requests
 over ZIP, sheet and large/projected WMS exports, with FIFO within each class,
 a single bulk slot, half the pending queue reserved against bulk flooding,
 and a bounded interactive burst before eligible bulk work. Configure the
-four settings above in the root/example `.env`; invalid ranges fail startup.
+four settings above in optional `.env.local`; invalid ranges fail startup. Fixed `2` is the default. Adaptive `MAP_RENDER_MAX_ACTIVE=auto` (2–4) and `MAP_POSTGIS_POOL_IDLE_PER_DSN=auto` are explicit experiments, not automatic defaults. No throughput gain was established in the CPU 2/4-worker test.
 At least one interactive slot is reserved when the active limit is two or
 more. Queue saturation returns 429; expiry returns 503; retry after one
 second and honor the typed error header. Queued client disconnects remove

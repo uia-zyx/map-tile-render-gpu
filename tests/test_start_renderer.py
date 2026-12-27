@@ -146,6 +146,15 @@ class LauncherTests(unittest.TestCase):
             if hasattr(os,"getuid") and os.getuid()!=0:
                 self.assertEqual(docker.host_ids,{"MAP_GID":str(os.getgid())})
 
+    def test_local_env_without_public_defaults_is_optional(self):
+        with TemporaryDirectory() as td:
+            base=Path(td);file=base/"compose.yml";file.touch()
+            self.assertNotIn("--env-file",start.Docker(file).prefix)
+            self.assertFalse((base/".env.local").exists())
+            (base/".env.local").write_text("MAP_PORT=18080\n")
+            self.assertEqual(start.Docker(file).prefix[-2:],["--env-file",str(base/".env.local")])
+            self.assertFalse((base/".env").exists())
+
     def test_compose_ignores_external_profiles_and_orphan_cleanup(self):
         docker=start.Docker(Path("compose.yml"))
         with patch.object(docker,"_run",return_value=result()) as run:

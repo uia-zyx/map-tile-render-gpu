@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 root=Path(__file__).resolve().parents[1]
 cli=sys.argv[1:] or ["docker","compose"]
@@ -44,6 +45,8 @@ def active_service_names(file,*args):
 def environment(service):
     raw=service["environment"]
     return dict(v.split("=",1) for v in raw) if isinstance(raw,list) else raw
+# Compose 2.39 omits false create_host_path in JSON but keeps the explicit
+# bind object; true is serialized, and missing bind still fails the oracle.
 def device_mappings(service):
     # Compose 2.24 serializes mappings as strings; newer Compose Go models
     # output source/target/permissions objects in config --format json.
@@ -138,13 +141,13 @@ def validate(root_dir,example):
                                  ("/app/store/symbols","symbols",False),("/app/store/cache","cache",False)):
             mount=mounts[target]
             assert mount["type"]=="bind" and Path(mount["source"])==root_dir/"store"/folder
-            assert bool(mount.get("read_only",False))==ro and not mount["bind"]["create_host_path"]
+            assert bool(mount.get("read_only",False))==ro and not mount["bind"].get("create_host_path",False)
         if example:
             assert "/data/source.osm.pbf" not in mounts and "/manual-dem" not in mounts
             assert set(spec["depends_on"])=={"db"} and spec["depends_on"]["db"]["condition"]=="service_healthy"
             mount=mounts["/generations"]
             assert mount["type"]=="bind" and Path(mount["source"])==root_dir/"store/generations"
-            assert mount["read_only"] and not mount["bind"]["create_host_path"]
+            assert mount["read_only"] and not mount["bind"].get("create_host_path",False)
     cpu=all_services["renderer-cpu"]
     assert environment(cpu)["MAP_RENDERER"]=="cpu"
     assert environment(cpu)["MAP_REQUIRE_HARDWARE_GPU"]=="0"
@@ -171,7 +174,7 @@ def validate(root_dir,example):
     assert not wsl.get("group_add")
     mounts={v["target"]:v for v in wsl["volumes"]}
     for m in ("/usr/lib/wsl","/tmp/.X11-unix"):
-        assert mounts[m]["read_only"] and not mounts[m]["bind"]["create_host_path"]
+        assert mounts[m]["read_only"] and not mounts[m]["bind"].get("create_host_path",False)
     # Default tags stay independent; explicit WGPU takes precedence over legacy alias.
     saved_images={key:env.pop(key,None) for key in ("MAP_RENDER_IMAGE","MAP_CPU_IMAGE","MAP_WGPU_IMAGE","MAP_CUDA_IMAGE")}
     try:
@@ -200,7 +203,7 @@ def validate(root_dir,example):
             assert set(original)==set(changed)
             assert Path(changed["/app/store/cache"]["source"])==root_dir/"store/cache-config-proof"
             assert not changed["/app/store/cache"].get("read_only",False)
-            assert not changed["/app/store/cache"]["bind"]["create_host_path"]
+            assert not changed["/app/store/cache"]["bind"].get("create_host_path",False)
             for target in original:
                 if target!="/app/store/cache":assert changed[target]==original[target]
     finally:env.pop("MAP_PARENT_CACHE_HOST_DIR",None)
@@ -213,6 +216,18 @@ def validate(root_dir,example):
         assert environment(all_services[service])["MAP_CPU_THREADS"]=="3"
     assert environment(default["renderer"])["MAP_CPU_THREADS"]=="3"
     assert environment(default["renderer"])["MAP_RENDER_SOURCE_FANOUT"]=="auto"
+    assert environment(default["renderer"])["MAP_POSTGIS_POOL_IDLE_PER_DSN"]=="2"
+    prior_active=env.get("MAP_RENDER_MAX_ACTIVE")
+    prior_idle=env.get("MAP_POSTGIS_POOL_IDLE_PER_DSN")
+    env["MAP_RENDER_MAX_ACTIVE"]="auto";env["MAP_POSTGIS_POOL_IDLE_PER_DSN"]="auto"
+    try:
+        effective=environment(config(file)["services"]["renderer"])
+        assert effective["MAP_RENDER_MAX_ACTIVE"]=="auto" and effective["MAP_POSTGIS_POOL_IDLE_PER_DSN"]=="auto"
+    finally:
+        if prior_active is None:env.pop("MAP_RENDER_MAX_ACTIVE",None)
+        else:env["MAP_RENDER_MAX_ACTIVE"]=prior_active
+        if prior_idle is None:env.pop("MAP_POSTGIS_POOL_IDLE_PER_DSN",None)
+        else:env["MAP_POSTGIS_POOL_IDLE_PER_DSN"]=prior_idle
     prior_fanout=env.get("MAP_RENDER_SOURCE_FANOUT")
     env["MAP_RENDER_SOURCE_FANOUT"]="4"
     try:
@@ -263,7 +278,7 @@ def validate(root_dir,example):
         assert set(config(file).get("volumes",{}))=={"regional_database"}
         assert not default["db"].get("ports")
         assert mounts["/data/source.osm.pbf"]["read_only"]
-        assert not mounts["/data/source.osm.pbf"]["bind"]["create_host_path"]
+        assert not mounts["/data/source.osm.pbf"]["bind"].get("create_host_path",False)
         assert mounts["/data/source.osm.pbf"]["source"].replace("\\","/").endswith("GIS with spaces/region.osm.pbf")
         assert environment(imported["importer"])["IMPORT_MODE"]=="auto"
         # Explicit operator modes remain effective, independent of the safer
@@ -284,3 +299,65 @@ assert sorted(p.relative_to(root).as_posix() for p in root.glob("compose*.yml"))
 assert sorted(p.relative_to(root).as_posix() for p in (root/"examples").glob("compose*.yml"))==["examples/compose.import.yml","examples/compose.yml"]
 validate(root,False)
 validate(root/"examples",True)
+
+# Compact env is not a reduction in effective regional performance settings.
+# Resolve actual Compose defaults with no inherited tuning or secret env vars.
+clean_env={k:v for k,v in os.environ.items() if not k.startswith(("MAP_","REGION_","OSM_","DEM_","COMPOSE_","POSTGRES_","IMPORT_","RENDER_GROUP_ID","VIDEO_GROUP_ID"))}
+def clean_config(file,*args,override=None):
+    clean=dict(clean_env,**(override or {}))
+    return json.loads(subprocess.check_output([*cli,"-f",str(file),*args,"config","--format","json"],cwd=file.parent,env=clean,text=True))
+
+root_defaults=clean_config(root/"compose.yml","--env-file",str(root/".env.example"),"--profile","*")
+example=root/"examples"
+regional=clean_config(example/"compose.yml","--env-file",str(example/".env"),"--profile","*")
+regional_import=clean_config(example/"compose.import.yml","--env-file",str(example/".env"))
+assert regional_import["services"]["db"]==regional["services"]["db"]
+assert regional_import["name"]==regional["name"]=="map-regional" and regional_import["volumes"]==regional["volumes"] and regional_import["networks"]==regional["networks"]
+regional_expected={"MAP_LOG_LEVEL":"debug","MAP_LOG_FORMAT":"json","MAP_POSTGIS_QUERY_CACHE_TTL_SECS":"30","MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB":"128",
+    "MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB":"32","MAP_POSTGIS_SCENE_CACHE_MIB":"24","MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB":"16","MAP_POSTGIS_QUERY_CACHE_DISK_MISS_REUSE":"1",
+    "MAP_DISK_TILE_CACHE_MODE":"read-write","MAP_DISK_TILE_CACHE_DIR":"/app/store/cache/tile-png-v1","MAP_DISK_TILE_CACHE_MAX_MIB":"2048","MAP_DISK_TILE_CACHE_TTL_SECS":"300",
+    "MAP_POSTGIS_PARENT_ZOOM":"1,4,8,12,16","MAP_POSTGIS_PARENT_DISK_MAX_MIB":"4096","MAP_RASTER_SOURCE_CACHE_DIR":"/app/store/cache/raster-source-v1","MAP_RASTER_SOURCE_CACHE_MAX_MIB":"2048",
+    "MAP_CPU_THREADS":"auto","MAP_WMS_TILE_WORKERS":"auto","MAP_RENDER_MAX_ACTIVE":"2","MAP_POSTGIS_POOL_IDLE_PER_DSN":"2","MAP_RENDER_SOURCE_FANOUT":"auto","MAP_NOMINATIM_ENDPOINT":"","MAP_AI_ENABLE":"0",
+    "MAP_POSTGIS_EXACT_DISK":"1","MAP_POSTGIS_EXACT_DISK_DIR":"/app/store/cache/exact-postgis-v1","MAP_POSTGIS_EXACT_DISK_MAX_MIB":"unlimited","MAP_POSTGIS_EXACT_DISK_RESERVE_MIB":"5120","MAP_POSTGIS_EXACT_DISK_TTL_SECS":"86400"}
+for service,spec in regional["services"].items():
+    if service.startswith("renderer"):
+        for key,value in regional_expected.items():
+            assert environment(spec).get(key)==value,(service,key)
+root_expected={"MAP_LOG_LEVEL":"info","MAP_LOG_FORMAT":"text","MAP_POSTGIS_QUERY_CACHE_TTL_SECS":"10","MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB":"32","MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB":"8",
+    "MAP_DISK_TILE_CACHE_MODE":"off","MAP_POSTGIS_PARENT_ZOOM":"off","MAP_RASTER_SOURCE_CACHE_DIR":"","MAP_CPU_THREADS":"auto","MAP_WMS_TILE_WORKERS":"auto","MAP_RENDER_MAX_ACTIVE":"2","MAP_POSTGIS_POOL_IDLE_PER_DSN":"2",
+    "MAP_POSTGIS_EXACT_DISK":"0","MAP_POSTGIS_EXACT_DISK_DIR":"/app/store/cache/exact-postgis-v1","MAP_POSTGIS_EXACT_DISK_MAX_MIB":"unlimited","MAP_POSTGIS_EXACT_DISK_RESERVE_MIB":"5120","MAP_POSTGIS_EXACT_DISK_TTL_SECS":"86400"}
+for service,spec in root_defaults["services"].items():
+    for key,value in root_expected.items():
+        assert environment(spec).get(key)==value,(service,key)
+importer=environment(regional_import["services"]["importer"])
+assert importer["IMPORT_MODE"]=="auto" and importer["OSM_CACHE_MB"]=="auto" and importer["OSM_THREADS"]=="auto" and importer["DEM_ACCEPT_COPERNICUS_LICENSE"]=="0"
+assert environment(regional["services"]["db"])["REGION_PG_PROFILE"]=="auto"
+assert environment(regional["services"]["db"])["REGION_PG_STORAGE"]=="nvme"
+assert environment(regional["services"]["db"])["REGION_PG_MAX_CONNECTIONS"]=="auto"
+# Explicit local overrides and intentionally blank raster cache are preserved.
+# Temporary fake secrets only; never inspect a user's actual .env.local.
+with TemporaryDirectory() as td:
+    local=Path(td)/"overrides.env"
+    local.write_text("OSM_PBF=./store/vector/custom.osm.pbf\nPOSTGRES_PASSWORD=fixture-demo-admin\nMAP_READER_PASSWORD=fixture-demo-reader\nMAP_EXAMPLE_PORT=18082\nIMPORT_MODE=replace\nDEM_MODE=off\nMAP_LOG_LEVEL=warn\nMAP_LOG_FORMAT=text\nMAP_POSTGIS_PARENT_ZOOM=off\nMAP_RASTER_SOURCE_CACHE_DIR=\nMAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB=64\nMAP_NOMINATIM_ENDPOINT=http://host.docker.internal:8081/search\nREGION_PG_STORAGE=generic\nREGION_PG_MAX_CONNECTIONS=800\nMAP_POSTGIS_EXACT_DISK=0\nMAP_POSTGIS_EXACT_DISK_MAX_MIB=2048\nMAP_RENDER_MAX_ACTIVE=auto\nMAP_POSTGIS_POOL_IDLE_PER_DSN=auto\n",encoding="utf-8")
+    args=("--env-file",str(example/".env"),"--env-file",str(local))
+    serve=clean_config(example/"compose.yml",*args,"--profile","*")
+    imp=clean_config(example/"compose.import.yml",*args)
+    assert serve["services"]["db"]==imp["services"]["db"]
+    assert environment(serve["services"]["db"])["REGION_PG_STORAGE"]=="generic"
+    assert environment(serve["services"]["db"])["REGION_PG_MAX_CONNECTIONS"]=="800"
+    assert environment(imp["services"]["importer"])["IMPORT_MODE"]=="replace"
+    assert environment(imp["services"]["importer"])["DEM_MODE"]=="off"
+    assert environment(imp["services"]["importer"])["PGPASSWORD"]=="fixture-demo-admin"
+    assert environment(imp["services"]["importer"])["MAP_READER_PASSWORD"]=="fixture-demo-reader"
+    assert any(v["target"]=="/data/source.osm.pbf" and v["source"].replace("\\","/").endswith("/store/vector/custom.osm.pbf") for v in imp["services"]["importer"]["volumes"])
+    for service,spec in serve["services"].items():
+        if not service.startswith("renderer"):continue
+        actual=environment(spec);assert actual["MAP_LOG_LEVEL"]=="warn" and actual["MAP_LOG_FORMAT"]=="text" and actual["MAP_POSTGIS_PARENT_ZOOM"]=="off"
+        assert actual["MAP_RASTER_SOURCE_CACHE_DIR"]=="" and actual["MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB"]=="64"
+        assert actual["MAP_POSTGIS_EXACT_DISK"]=="0" and actual["MAP_POSTGIS_EXACT_DISK_MAX_MIB"]=="2048"
+        assert actual["MAP_RENDER_MAX_ACTIVE"]=="auto" and actual["MAP_POSTGIS_POOL_IDLE_PER_DSN"]=="auto"
+        assert actual["MAP_NOMINATIM_ENDPOINT"]=="http://host.docker.internal:8081/search" and "password=fixture-demo-reader" in actual["MAP_REGION_DSN"]
+        assert str(spec["ports"][0]["published"])=="18082"
+    shell=clean_config(example/"compose.yml",*args,override={"MAP_LOG_LEVEL":"error"})
+    assert environment(shell["services"]["renderer"])["MAP_LOG_LEVEL"]=="error"
+print("Compact env: exact tuned defaults, automatic choices, split lifecycle parity, local overrides and explicit empty raster cache PASS")

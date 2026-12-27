@@ -11,6 +11,7 @@ mod postgis_wkb;
 pub mod source_failure;
 pub mod render_failure;
 mod pg_pool;
+pub use pg_pool::{configure as configure_postgis_pool,pressure as postgis_pool_pressure,snapshot as postgis_pool_snapshot,Pressure as PostgisPoolPressure};
 pub mod tile;
 
 pub mod catalog;

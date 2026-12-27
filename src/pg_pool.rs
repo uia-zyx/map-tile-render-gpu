@@ -5,8 +5,8 @@
 use crate::source_failure::{self, DriverPhase, SourceFailure, SourceFailureKind};
 use anyhow::{anyhow, Result};
 use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex, OnceLock},
+    collections::{HashMap,VecDeque},
+    sync::{Arc, Mutex, OnceLock,Weak,atomic::{AtomicU64,AtomicUsize,Ordering}},
     time::{Duration, Instant},
 };
 use tokio::{sync::{OwnedSemaphorePermit,Semaphore}, time::{timeout,timeout_at,Instant as Deadline}};
@@ -18,7 +18,8 @@ const CONNECT_RETRY_DELAY:Duration=Duration::from_millis(100);
 const RESET_TIMEOUT:Duration=Duration::from_secs(2);
 const ACTIVE_LIMIT:usize=8;
 const IDLE_LIMIT:usize=8;
-const PER_DSN_IDLE_LIMIT:usize=2;
+const DEFAULT_PER_DSN_IDLE_LIMIT:usize=2;
+const MAX_PER_DSN_IDLE_LIMIT:usize=4;
 const IDLE_TTL:Duration=Duration::from_secs(30);
 const CONNECTION_LIFETIME:Duration=Duration::from_secs(120);
 
@@ -37,6 +38,7 @@ struct Entry {
     driver:AbortConnection,
     created:Instant,
     last_used:Instant,
+    activity:Option<Arc<DsnActivity>>,
 }
 impl Entry {
     fn reusable(&self)->bool{
@@ -51,14 +53,53 @@ struct Idle {
     key:String,
     entry:Entry,
 }
+/// Live peak is scoped to the exact server DSN, never emitted to metrics.
+struct DsnActivity{active:AtomicUsize,peak:AtomicUsize}
+struct DsnUse(Arc<DsnActivity>);
+impl Drop for DsnUse{fn drop(&mut self){self.0.active.fetch_sub(1,Ordering::Relaxed);}}
+struct WaitUse<'a>(&'a AtomicUsize);
+impl Drop for WaitUse<'_>{fn drop(&mut self){self.0.fetch_sub(1,Ordering::Relaxed);}}
+#[derive(Clone,Copy,Debug,Default)]
+pub struct Pressure{pub active:usize,pub waiting:usize,pub wait_ewma_us:u64}
 struct Pool {
     active:Arc<Semaphore>,
     idle:Mutex<VecDeque<Idle>>,
+    activities:Mutex<HashMap<String,Weak<DsnActivity>>>,
     enabled:bool,
+    idle_per_dsn:Option<usize>,
+    waiting:AtomicUsize,
+    wait_ewma_us:AtomicU64,
+    connected:AtomicU64,
+    reused:AtomicU64,
 }
 impl Pool {
-    fn new(enabled:bool)->Self{
-        Self{active:Arc::new(Semaphore::new(ACTIVE_LIMIT)),idle:Mutex::new(VecDeque::new()),enabled}
+    fn new(enabled:bool,idle_per_dsn:Option<usize>)->Self{
+        Self{active:Arc::new(Semaphore::new(ACTIVE_LIMIT)),idle:Mutex::new(VecDeque::new()),
+            activities:Mutex::new(HashMap::new()),enabled,idle_per_dsn,waiting:0.into(),
+            wait_ewma_us:0.into(),connected:0.into(),reused:0.into()}
+    }
+    fn begin_dsn(&self,key:&str)->DsnUse{
+        let mut map=self.activities.lock().unwrap_or_else(|e|e.into_inner());
+        map.retain(|_,v|v.strong_count()>0);
+        let activity=map.get(key).and_then(Weak::upgrade).unwrap_or_else(||{
+            let value=Arc::new(DsnActivity{active:0.into(),peak:0.into()});
+            map.insert(key.to_owned(),Arc::downgrade(&value));value
+        });
+        let active=activity.active.fetch_add(1,Ordering::Relaxed)+1;
+        activity.peak.fetch_max(active,Ordering::Relaxed);
+        DsnUse(activity)
+    }
+    fn idle_limit(&self,activity:Option<&DsnActivity>)->usize{
+        self.idle_per_dsn.unwrap_or_else(||activity.map_or(DEFAULT_PER_DSN_IDLE_LIMIT,|a|a.peak.load(Ordering::Relaxed))
+            .clamp(DEFAULT_PER_DSN_IDLE_LIMIT,MAX_PER_DSN_IDLE_LIMIT))
+    }
+    fn pressure(&self)->Pressure{
+        Pressure{active:ACTIVE_LIMIT-self.active.available_permits(),waiting:self.waiting.load(Ordering::Relaxed),
+            wait_ewma_us:self.wait_ewma_us.load(Ordering::Relaxed)}
+    }
+    fn record_wait(&self,elapsed:Duration){
+        let sample=elapsed.as_micros().min(60_000_000) as u64;
+        let _=self.wait_ewma_us.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|old|Some((old.saturating_mul(7)+sample)/8));
     }
     fn take(&self,key:&str)->Option<Entry>{
         let mut idle=self.idle.lock().unwrap_or_else(|e|e.into_inner());
@@ -71,21 +112,42 @@ impl Pool {
         if !entry.reusable(){return;}
         let mut idle=self.idle.lock().unwrap_or_else(|e|e.into_inner());
         idle.retain(|v|v.entry.reusable());
-        if idle.iter().filter(|v|v.key==key).count()>=PER_DSN_IDLE_LIMIT{
+        if idle.iter().filter(|v|v.key==key).count()>=self.idle_limit(entry.activity.as_deref()){
             if let Some(i)=idle.iter().position(|v|v.key==key){idle.remove(i);}
         }
         if idle.len()>=IDLE_LIMIT{idle.pop_front();}
         idle.push_back(Idle{key,entry});
     }
 }
+static P:OnceLock<Pool>=OnceLock::new();
+fn idle_policy(value:&str)->Result<Option<usize>>{
+    if value=="auto"{return Ok(None);}
+    Ok(Some(value.parse::<usize>().ok().filter(|n|(1..=MAX_PER_DSN_IDLE_LIMIT).contains(n))
+        .ok_or_else(||anyhow!("MAP_POSTGIS_POOL_IDLE_PER_DSN must be auto or an integer in 1..=4"))?))
+}
+pub fn configure()->Result<()>{
+    let value=std::env::var("MAP_POSTGIS_POOL_IDLE_PER_DSN").unwrap_or_else(|_|DEFAULT_PER_DSN_IDLE_LIMIT.to_string());
+    let policy=idle_policy(&value)?;
+    P.set(Pool::new(std::env::var("MAP_POSTGIS_POOL").as_deref()!=Ok("0"),policy))
+        .map_err(|_|anyhow!("PostGIS pool already configured"))
+}
 fn pool()->&'static Pool{
-    static P:OnceLock<Pool>=OnceLock::new();
-    P.get_or_init(||Pool::new(std::env::var("MAP_POSTGIS_POOL").as_deref()!=Ok("0")))
+    P.get_or_init(||Pool::new(std::env::var("MAP_POSTGIS_POOL").as_deref()!=Ok("0"),Some(DEFAULT_PER_DSN_IDLE_LIMIT)))
+}
+pub fn pressure()->Pressure{pool().pressure()}
+pub fn snapshot()->serde_json::Value{
+    let p=pool();let pressure=p.pressure();
+    let idle=p.idle.lock().unwrap_or_else(|e|e.into_inner());
+    serde_json::json!({"max_active":ACTIVE_LIMIT,"max_idle":IDLE_LIMIT,"active":pressure.active,
+        "waiting":pressure.waiting,"wait_ewma_us":pressure.wait_ewma_us,
+        "idle":idle.iter().filter(|v|v.entry.reusable()).count(),"idle_per_dsn_policy":p.idle_per_dsn.map_or_else(||"auto".to_owned(),|n|n.to_string()),
+        "idle_per_dsn_ceiling":p.idle_per_dsn.unwrap_or(MAX_PER_DSN_IDLE_LIMIT),"connected":p.connected.load(Ordering::Relaxed),"reused":p.reused.load(Ordering::Relaxed)})
 }
 
 pub(crate) struct Lease {
     // On any exit without recycle, Entry drops before admission is released.
     entry:Option<Entry>,
+    _activity:Option<DsnUse>,
     _permit:OwnedSemaphorePermit,
     key:Option<String>,
     pool:&'static Pool,
@@ -118,11 +180,17 @@ pub(crate) async fn acquire(dsn:&str,deadline:Deadline)->Result<Lease>{
     let budget=deadline.min(Deadline::now()+CONNECT_TIMEOUT);
     timeout_at(budget,async{
         let wait_stage=crate::observability::Stage::start("postgis_pool_wait");
+        let started=Instant::now();
+        p.waiting.fetch_add(1,Ordering::Relaxed);
+        let waiting=WaitUse(&p.waiting);
         let permit=p.active.clone().acquire_owned().await.map_err(|_|anyhow!("PostGIS connection admission closed"))?;
+        drop(waiting);p.record_wait(started.elapsed());
         wait_stage.finish("ok");
+        let activity=p.idle_per_dsn.is_none().then(||p.begin_dsn(dsn));
         if p.enabled {
             if let Some(entry)=p.take(dsn){
-                return Ok(Lease{entry:Some(entry),_permit:permit,key:Some(dsn.into()),pool:p,reused:true});
+                p.reused.fetch_add(1,Ordering::Relaxed);
+                return Ok(Lease{entry:Some(entry),_permit:permit,_activity:activity,key:Some(dsn.into()),pool:p,reused:true});
             }
         }
         // Exactly the previous typed transient connect retry, inside one
@@ -142,14 +210,31 @@ pub(crate) async fn acquire(dsn:&str,deadline:Deadline)->Result<Lease>{
         let driver=AbortConnection(tokio::spawn(async move{
             let _=timeout(CONNECTION_LIFETIME,connection).await;
         }));
-        Ok(Lease{entry:Some(Entry{client,driver,created,last_used:created}),
-            _permit:permit,key:p.enabled.then(||dsn.into()),pool:p,reused:false})
+        p.connected.fetch_add(1,Ordering::Relaxed);
+        Ok(Lease{entry:Some(Entry{client,driver,created,last_used:created,activity:activity.as_ref().map(|a|a.0.clone())}),
+            _permit:permit,_activity:activity,key:p.enabled.then(||dsn.into()),pool:p,reused:false})
     }).await.map_err(|_|SourceFailure(SourceFailureKind::ConnectionUnavailable))?
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn adaptive_idle_is_bounded_by_observed_exact_dsn_peak(){
+        let pool=Pool::new(true,None);
+        let a=pool.begin_dsn("fixture-a");let b=pool.begin_dsn("fixture-a");let c=pool.begin_dsn("fixture-a");
+        let other=pool.begin_dsn("fixture-b");
+        assert_eq!(pool.idle_limit(Some(&a.0)),3);
+        assert_eq!(pool.idle_limit(Some(&other.0)),2);
+        let active=(0..8).map(|_|pool.begin_dsn("fixture-a")).collect::<Vec<_>>();
+        assert_eq!(pool.idle_limit(Some(&a.0)),4);
+        drop(active);drop(b);drop(c);assert_eq!(a.0.active.load(Ordering::Relaxed),1);
+        assert_eq!(pool.idle_limit(Some(&a.0)),4);
+        let fixed=Pool::new(true,Some(2));let first=fixed.begin_dsn("fixture");
+        let _extra=(0..4).map(|_|fixed.begin_dsn("fixture")).collect::<Vec<_>>();
+        assert_eq!(fixed.idle_limit(Some(&first.0)),2);
+        assert_eq!(idle_policy("auto").unwrap(),None);assert!(idle_policy("8").is_err());
+    }
     #[tokio::test]
     async fn actual_reset_and_reuse_if_configured(){
         let Ok(dsn)=std::env::var("MAP_TILE_TEST_POSTGIS_DSN") else{return;};
