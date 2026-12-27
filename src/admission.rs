@@ -23,10 +23,10 @@ impl Class {
     fn name(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Bulk => "bulk" } }
 }
 #[derive(Clone, Copy, Debug)]
-struct Config { active: usize, queued: usize, wait: Duration, burst: usize }
+struct Config { active: usize, queued: usize, wait: Duration, burst: usize, source_fanout: Option<usize> }
 impl Default for Config {
     fn default() -> Self {
-        Self { active: 2, queued: 32, wait: Duration::from_secs(5), burst: 4 }
+        Self { active: 2, queued: 32, wait: Duration::from_secs(5), burst: 4, source_fanout: None }
     }
 }
 impl Config {
@@ -44,6 +44,13 @@ impl Config {
             queued: bounded("MAP_RENDER_MAX_QUEUED", 32, 2, 128)?,
             wait: Duration::from_millis(bounded("MAP_RENDER_QUEUE_WAIT_MS", 5000, 100, 60000)? as u64),
             burst: bounded("MAP_RENDER_INTERACTIVE_BURST", 4, 1, 16)?,
+            source_fanout: match std::env::var("MAP_RENDER_SOURCE_FANOUT"){
+                Ok(v) if v=="auto"=>None,
+                Err(std::env::VarError::NotPresent)=>None,
+                Ok(v)=>Some(v.parse::<usize>().ok().filter(|n|(2..=4).contains(n))
+                    .ok_or_else(||anyhow::anyhow!("MAP_RENDER_SOURCE_FANOUT must be auto or an integer in 2..=4"))?),
+                Err(_)=>anyhow::bail!("invalid MAP_RENDER_SOURCE_FANOUT"),
+            },
         })
     }
 }
@@ -207,6 +214,20 @@ pub(crate) fn global() -> Arc<Admission> {
     GLOBAL.get_or_init(|| Admission::new(Config::default())).clone()
 }
 pub(crate) fn active_limit() -> usize { global().config.active }
+/// Keep the process's existing eight-source work ceiling across the maximum
+/// number of admitted interactive tiles. Wide views and non-native sources
+/// remain at two; only selective, ordinary PostGIS previews may increase.
+fn fanout(config:Config,zoom:u8,eligible:bool)->usize{
+    if !eligible||zoom<12{return 2;}
+    config.source_fanout.unwrap_or(4).min(8/config.active).clamp(2,4)
+}
+pub(crate) fn source_fanout(zoom:u8,eligible:bool)->usize{
+    let queue=global();
+    // Do not widen the source window while an admitted bulk WMS/export can
+    // already fan out workers on the same global database pool.
+    let no_bulk=queue.state.lock().unwrap().active_bulk==0;
+    fanout(queue.config,zoom,eligible&&no_bulk)
+}
 pub(crate) fn snapshot() -> Value { global().snapshot() }
 /// Background parent fill must never enter or wait in the HTTP admission queue.
 /// Foreground keeps priority; this is a snapshot, not an admission lease.
@@ -337,7 +358,19 @@ mod tests {
         }).await.expect("admission state reached");
     }
     fn test_queue(active: usize, queued: usize, wait: u64, burst: usize) -> Arc<Admission> {
-        Admission::new(Config { active, queued, wait: Duration::from_millis(wait), burst })
+        Admission::new(Config { active, queued, wait: Duration::from_millis(wait), burst, source_fanout: None })
+    }
+    #[test]
+    fn source_fanout_never_multiplies_global_work_limit(){
+        for n in 1..=4{
+            let config=Config{active:n,..Default::default()};
+            assert_eq!(fanout(config,11,true),2);
+            assert_eq!(fanout(config,18,false),2);
+            assert!(fanout(config,18,true)*n<=8);
+        }
+        let config=Config{source_fanout:Some(2),..Default::default()};
+        assert_eq!(fanout(config,18,true),2);
+        assert_eq!(fanout(Config::default(),18,true),4);
     }
     #[tokio::test]
     async fn bounded_queue_reserves_interactive_capacity_and_recovers() {

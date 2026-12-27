@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as work:
     catalog={'sources':[{'id':'fixture','title':'fixture','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':[{'id':'features','schema':'map_tile_test','table':'zoom_features','geometry_column':'geom'}]}],'trees':[{'source_id':'fixture','table_id':'features','nodes':[{'kind':'layer','layer_id':i} for i in ('zoom','category','unfiltered')]}]}
     (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers,'catalog':catalog}))
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
-    base=f'http://127.0.0.1:{port}';env={**os.environ,'MAP_CONFIG':str(root/'config.json'),'MAP_RENDERER':'cpu','MAP_BIND':f'127.0.0.1:{port}','MAP_PROJECTS_DIR':str(root/'projects'),'MAP_POSTGIS_QUERY_CACHE_TTL_SECS':'30','MAP_FEATURE_INFO_COLUMNS':'id,category'}
+    base=f'http://127.0.0.1:{port}';env={**os.environ,'MAP_CONFIG':str(root/'config.json'),'MAP_RENDERER':'cpu','MAP_BIND':f'127.0.0.1:{port}','MAP_PROJECTS_DIR':str(root/'projects'),'MAP_POSTGIS_QUERY_CACHE_TTL_SECS':'30','MAP_FEATURE_INFO_COLUMNS':'id,category','MAP_POSTGIS_LARGE_RENDER':'0'}
     with (root/'renderer.log').open('w+') as log:
         proc=subprocess.Popen([str(binary)],cwd=root,env=env,stdout=log,stderr=log)
         try:
@@ -40,6 +40,8 @@ with tempfile.TemporaryDirectory() as work:
             def same(a,b):
                 assert a.size==b.size
                 assert all(x==y or (not x[3] and not y[3]) for x,y in zip(a.getdata(),b.getdata())), 'pixel mismatch'
+            # Explicit legacy transport budget regression; expanded ordinary
+            # source tests separately prove successful dense render by default.
             code,raw=call('/tiles/unfiltered/4/9/5.png');assert code==500,(code,raw[:200])
             for x in (9,10):
                 db=png(f'/tiles/zoom/4/{x}/5.png');assert db.getchannel('A').getbbox()

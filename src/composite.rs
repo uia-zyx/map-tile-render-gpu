@@ -155,7 +155,7 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
 }
 #[derive(Clone,Copy,Default)]
 struct RecoveryMode{enabled:bool,fresh:bool,fresh_raster:bool,track_source_age:bool}
-struct RenderOutcome{image:image::RgbaImage,report:Option<diagnostics::Report>,oldest_query_hit:Option<Instant>}
+struct RenderOutcome{image:image::RgbaImage,report:Option<diagnostics::Report>,oldest_query_hit:Option<Instant>,source_deadline:Option<Instant>}
 enum PendingSource{
     Ready(usize,i32,Option<Arc<Scene>>,Option<(Arc<Vec<u8>>,Duration)>,Style,f32,BlendMode),
     Omitted{idx:usize,kind:SourceFailureKind,source_idx:usize},
@@ -486,8 +486,9 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
     let mut atlas = masks::MaskAtlas::default();
     let mut remaining = MAX_SHARED_FEATURES;
     let prefetch_rasters = raster_prefetch_enabled(gpu);
-    // Overlap at most two source requests (including parsing or raster data) while keeping
-    // the configured paint order and the global eight-permit work bound.
+    // Preserve ordered compositing while allowing selective ordinary PostGIS
+    // previews to use the available bounded source capacity. Other paths keep
+    // their previous two-source window (WMS, rasters, masks, overlays, MBTiles).
     let requests = indices
         .into_iter()
         .zip(opt.priorities.iter().copied())
@@ -504,6 +505,14 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
         }).collect::<Vec<_>>();
     if !recovery.fresh && s.source_cache.parent.affects_render(s) && !s.source_cache.parent.background() {let _=tokio::time::timeout(std::time::Duration::from_secs(9),s.source_cache.parent.prefetch(s,tile,&requests)).await;}
     let requested=requests.len();let mut issues=Vec::new();
+    let eligible=recovery.enabled&&!tile.is_metatile()&&!super::request_guard::public_viewer_enabled()
+        && requests.iter().all(|(idx,_)|{
+            let layer=&s.layers[*idx];
+            let style=overrides.get(idx).and_then(|v|v.style.as_ref()).unwrap_or(&layer.cfg.style);
+            layer.dsn.is_some()&&layer.overlay.is_none()&&layer.cfg.vector_mbtiles.is_none()&&style.spatial_mask.is_none()
+        });
+    let source_fanout=super::admission::source_fanout(tile.z,eligible).min(requested.max(1));
+    tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),source_fanout,requested,"composite_source_fanout");
     let memo=(recovery.enabled||recovery.track_source_age).then(||Arc::new(source_cache::FailureMemo::default()));
     // Compatible catalog-bound visible layers can share a native spatial
     // SELECT even without an authored group. Exact bbox, effective zoom
@@ -588,7 +597,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
             Ok::<_, ApiError>(PendingSource::Ready(idx, priority, scene, prefetched_raster, style, opacity, blend_mode))
             }
         })
-        .buffered(2);
+        .buffered(source_fanout);
     futures_util::pin_mut!(pending);
     loop {
         let started = Instant::now();
@@ -820,7 +829,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
     let backend=if gpu{s.backend.as_str()}else{"cpu"};
     stages.detailed_report(profile_started.elapsed(),painted,backend,issues.len(),requested);
     let report=if issues.is_empty(){None}else{Some(diagnostics::Report::new(diagnostics::DiagnosticTile{z:tile.z,x:tile.x,y:tile.y},requested,requested.checked_sub(issues.len()).ok_or_else(||bad("invalid partial render count"))?,issues).ok_or_else(||bad("invalid partial render report"))?)};
-    Ok(RenderOutcome{image,report,oldest_query_hit:memo.as_ref().and_then(|m|m.oldest_hit())})
+    Ok(RenderOutcome{image,report,oldest_query_hit:memo.as_ref().and_then(|m|m.oldest_hit()),source_deadline:memo.as_ref().and_then(|m|m.deadline())})
 }
 
 pub(super) async fn composite_xyz(
@@ -956,28 +965,80 @@ async fn render_png(
     let (bytes,hit,receipt)=render_png_outcome(s,tile,ids,opts,gpu,overrides,wait,meta_guard,RecoveryMode::default()).await?;
     debug_assert!(receipt.is_none());Ok((bytes,hit))
 }
+/// Only saved active dependencies participate. Unknown raster lineage remains
+/// uncached until its original warp deadline is propagated. Parent-enabled
+/// PostGIS sources use the persisted revision, not the age of the final PNG.
+fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Option<Option<[u8;32]>>{
+    use sha2::{Digest,Sha256};
+    let mut dependencies=BTreeSet::new();
+    let mut raster=false;
+    let scale=super::scale_visibility::xyz(tile.z);
+    for &idx in layers{
+        let l=&s.layers[idx];let cfg=&l.cfg;
+        if cfg.opacity<=0.||tile.z<cfg.min_zoom||tile.z>cfg.max_zoom||!cfg.scale_range().includes(scale){continue;}
+        dependencies.insert(idx);
+        raster|=matches!(cfg.kind,Kind::Raster|Kind::Hillshade);
+        if let Some(mask)=&cfg.style.spatial_mask{
+            for source in mask.sources.iter().filter(|source|source.active(tile.z)){
+                dependencies.insert(*s.ids.get(&source.layer_id)?);
+            }
+        }
+    }
+    if raster&&map_tile_render_gpu::raster_cache::configured(){return None;}
+    if !s.source_cache.parent.enabled(){return Some(None);}
+    if !dependencies.iter().any(|&i|s.layers[i].dsn.is_some()){
+        // Keep latent-source prefetch alive when this request paints no PostGIS leaf.
+        return if layers.iter().any(|&i|s.layers[i].dsn.is_some()){None}else{Some(None)};
+    }
+    if raster||!s.source_cache.final_cache_readable()||dependencies.iter().any(|&i|s.layers[i].cfg.vector_mbtiles.is_some()){return None;}
+    let policy=s.source_cache.parent.final_policy()?;
+    let mut h=Sha256::new();
+    h.update(b"composite-parent-source-v2");
+    h.update(s.source_cache.source_epoch());
+    h.update(s.source_cache.final_cache_generation().to_le_bytes());
+    h.update(s.source_cache.ttl().as_secs().to_le_bytes());
+    h.update(s.disk_tiles.as_ref().map_or(0,|disk|disk.ttl().as_secs()).to_le_bytes());
+    h.update(serde_json::to_vec(&policy).ok()?);
+    for idx in dependencies{
+        let l=&s.layers[idx];
+        if l.dsn.is_none(){continue;}
+        let identity=s.source_identities[idx]?;
+        h.update((idx as u64).to_le_bytes());h.update(identity.source);h.update(identity.filter);
+        h.update(s.source_cache.parent.final_source_revision(s,identity)?.to_le_bytes());
+        // A managed import changes generation, not tables in place. The
+        // launcher's active pointer must still match at lookup and admission.
+        let managed=source_cache::managed_regional_generation(l);
+        if source_cache::managed_regional_source(l).is_some()&&managed.is_none(){return None;}
+        h.update(serde_json::to_vec(&managed).ok()?);
+    }
+    Some(Some(h.finalize().into()))
+}
+
+/// Encode a deadline in the existing age-based bounded memory/disk cache.
+/// This remains restart-safe for persisted mtime and does not re-age raw data.
+fn cache_time_for_deadline(deadline:Instant,ttl:std::time::Duration)->Option<Instant>{
+    let now=Instant::now();
+    let remaining=deadline.checked_duration_since(now)?;
+    if remaining.is_zero(){return None;}
+    now.checked_sub(ttl.saturating_sub(remaining))
+}
+
 async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOptions,gpu:bool,
     overrides:HashMap<usize,PreviewLayer>,wait:bool,meta_guard:Option<super::metatile::MetaGuard>,mut recovery:RecoveryMode)->ApiResult<(Arc<Vec<u8>>,bool,Option<String>)>{
     let layers = indices(s, ids)?;
-    let raster_source_cached=map_tile_render_gpu::raster_cache::configured()&&layers.iter().any(|&i|matches!(s.layers[i].cfg.kind,Kind::Raster|Kind::Hillshade));
-    // Both independent source caches retain their own source revisions/TTL.
-    // Never let an unversioned composite cache mask a refreshed source.
-    let key = if overrides.is_empty() && !s.source_cache.parent.affects_render(s) && !raster_source_cached {
-        Some(tile_cache::Key::Composite {
-            tile,
-            gpu,
-            layers,
-            priorities: opts.priorities.clone(),
-            buffer_bits: opts.buffer.to_bits(),
-        })
-    } else {
-        None
-    };
+    let policy=if overrides.is_empty(){final_source_stamp(s,tile,&layers)}else{None};
+    let stamp=policy.flatten();
+    let key=policy.map(|source_stamp|tile_cache::Key::Composite{
+        tile,gpu,layers:layers.clone(),priorities:opts.priorities.clone(),
+        buffer_bits:opts.buffer.to_bits(),source_stamp,
+    });
+    let current_stamp=||stamp.is_none()||final_source_stamp(s,tile,&layers)==Some(stamp);
+    if stamp.is_some(){recovery.track_source_age=true;}
     let persistent=key.as_ref().and_then(|k|s.disk_tiles.as_ref().map(|disk|(disk,k)));
     if key.is_some() && s.project_slug.is_some() && s.disk_write_only {recovery.fresh=true;}
     if persistent.is_some_and(|(disk,_)|disk.write_only()){recovery.fresh=true;}
     let cache_started=Instant::now();
-    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await{
+    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await.filter(|_|current_stamp()){
         tracing::debug!(target: observability::TARGET,request_id=observability::request_id(),stage="composite_cache",outcome="hit",duration_ms=ms(cache_started.elapsed()),"stage");
         return Ok((data,true,None));}}
     tracing::debug!(target: observability::TARGET,request_id=observability::request_id(),stage="composite_cache",outcome=if recovery.fresh||key.is_none(){"bypass"}else{"miss"},duration_ms=ms(cache_started.elapsed()),"stage");
@@ -1000,7 +1061,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     };
     queue.finish("ok");
     // A previous request may have populated the cache while we waited.
-    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await{return Ok((data,true,None));}}
+    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await.filter(|_|current_stamp()){return Ok((data,true,None));}}
     if recovery.fresh {if let Some(k)=key.as_ref(){s.cache.lock().unwrap().remove(k);}
         if let Some((disk,k))=persistent{disk.forget(k).await;}
     }
@@ -1008,7 +1069,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     // Default remains conservative: a disk miss fetches all source data.
     // Opt-in query reuse keeps raster reads fresh and caps the persistent
     // PNG's age at the oldest actual cached query result used in this render.
-    if persistent.is_some(){
+    if persistent.is_some()&&stamp.is_none(){
         if !recovery.fresh && s.source_cache.disk_miss_reuse(){
             recovery.fresh_raster=true;recovery.track_source_age=true;
         }else{recovery.fresh=true;}
@@ -1026,7 +1087,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
                 )
             })??
     };
-    let RenderOutcome{image:img,report,oldest_query_hit}=outcome;
+    let RenderOutcome{image:img,report,oldest_query_hit,source_deadline}=outcome;
     let png_stage=observability::Stage::start("composite_png");
     let bytes = tokio::task::spawn_blocking(move || {
         // Cancellation must not release a still-running PNG encoder's slot.
@@ -1050,7 +1111,20 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         if let Some((disk,k))=persistent{disk.forget(k).await;}
         Some(s.diagnostics.record(report))
     }else{
-        if let (Some((disk,k)),Some(ticket))=(persistent,ticket){disk.store_with_age(k,ticket,bytes.clone(),oldest_query_hit).await;}
+        if stamp.is_some(){
+            // A refresh while rendering may rotate the parent revision. Do
+            // not admit an old image into the new generation.
+            if !recovery.fresh&&current_stamp(){if let Some(deadline)=source_deadline{
+                if let (Some((disk,k)),Some(ticket))=(persistent,ticket){
+                    if let Some(at)=cache_time_for_deadline(deadline,disk.ttl()){
+                        disk.store_with_age(k,ticket,bytes.clone(),Some(at)).await;
+                    }
+                }else if let Some(key)=key{
+                    let mut cache=s.cache.lock().unwrap();
+                    if let Some(at)=cache_time_for_deadline(deadline,cache.ttl()){cache.put_at(key,bytes.clone(),at);}
+                }
+            }}
+        }else if let (Some((disk,k)),Some(ticket))=(persistent,ticket){disk.store_with_age(k,ticket,bytes.clone(),oldest_query_hit).await;}
         else if let Some(key)=key{s.cache.lock().unwrap().put(key,bytes.clone());}
         None};
     if receipt.is_none()&&!recovery.fresh{super::parent_vector_cache::ParentCache::schedule_background(s,tile);}
@@ -1073,6 +1147,18 @@ fn composite_response(bytes: Vec<u8>, hit: bool) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn final_cache_deadline_is_not_extended_by_larger_png_ttl(){
+        let now=Instant::now();
+        let ttl=std::time::Duration::from_secs(60);
+        let deadline=now+std::time::Duration::from_secs(3);
+        let stored=cache_time_for_deadline(deadline,ttl).unwrap();
+        assert!(stored+ttl<=deadline);
+        assert!(cache_time_for_deadline(now-std::time::Duration::from_millis(1),ttl).is_none());
+        let long=now+std::time::Duration::from_secs(90);
+        let at=cache_time_for_deadline(long,ttl).unwrap();assert!(at>=now&&at+ttl<=long);
+    }
+
     #[test]
     fn raster_prefetch_policy_keeps_small_cpu_public_and_gpu_serial() {
         assert!(raster_prefetch_policy(false, false, 4, false));

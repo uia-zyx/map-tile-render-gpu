@@ -185,6 +185,98 @@ with tempfile.TemporaryDirectory() as work:
    print('PARENT COVERAGE PASS: live epoch/TTL invalidation; bounded dense cooldown; later latent and active-not-painted source reached behind nine dense aliases')
    print('DURABLE PARENT CACHE PASS: cold disk restart zero SQL and exact PNG/WMS; paint-only save zero SQL; filter/new hidden layer load; durable refresh generation and epoch rotation')
    print('PARENT CACHE PASS: three full native blocks including latent z16–18 layer; zero spatial SELECTs at z15–20 and WMS; byte-exact fresh PNG; ambiguous boundary and dense block fallback',health())
+   # Final PNG lineage through the real saved Studio POST with all 39 leaves.
+   proc.terminate();proc.wait(10);env.update(MAP_POSTGIS_QUERY_CACHE_TTL_SECS='30',MAP_POSTGIS_QUERY_CACHE_MODE='read-write',MAP_POSTGIS_PARENT_TTL_SECS='30',MAP_POSTGIS_QUERY_CACHE_EPOCH='final-png-test')
+   proc=boot()
+   final='/api/projects/parent-final-png'
+   active_node=node('a','b',[1,0,0,1])
+   dormant=[node('hidden'+str(i),'b',[0,0,0,0],21,22) for i in range(38)]
+   final_draft={'title':'Final PNG lineage','sources':[{'kind':'catalog','id':'source','source_id':'fixture','table_id':'points'}],'nodes':[active_node,*dormant]}
+   obj(final,{'title':'Final PNG lineage','clone_configured':False},'POST');obj(final,final_draft,'PUT')
+   xx,yy=xy(18);path=final+f'/composite/18/{xx}/{yy}.png'
+   body={'layers':[{'id':'a'},*[{'id':n['id']} for n in dormant]],'renderer':'cpu','recover_sources':True}
+   def final_tile(body=body,path=path):
+    request=urllib.request.Request(base+path,data=json.dumps(body).encode(),headers={'Content-Type':'application/json'})
+    with urllib.request.urlopen(request,timeout=60) as response:
+     assert response.headers.get('X-Map-Partial') is None
+     return response.read(),response.headers.get('X-Map-Cache')
+   saved,hit=final_tile();assert hit=='MISS' and alpha(saved)
+   before=stats();assert final_tile()==(saved,'HIT') and stats()==before
+   override={**body,'layers':[{'id':'a','style':{'point':[0,0,1,1],'radius':7,'generalize':False}},*body['layers'][1:]]}
+   draft_png,hit=final_tile(override);assert hit=='MISS' and draft_png!=saved and final_tile()==(saved,'HIT')
+   active_node['style']['point']=[0,1,0,1];obj(final,final_draft,'PUT')
+   green,hit=final_tile();assert hit=='MISS' and green!=saved and final_tile()==(green,'HIT')
+   # Project drawing revision changes the same complete composition key.
+   active=obj(final)
+   created=obj(final+'/drawings',{'id':draw,'title':'Independent drawing','geometry':'point','expected_revision':active['revision']},'POST')
+   drawing_body={**body,'layers':[*body['layers'],{'id':draw}]}
+   blank,hit=final_tile(drawing_body);assert hit=='MISS' and blank==green
+   assert final_tile(drawing_body)==(blank,'HIT')
+   obj(final+'/drawings/'+draw+'/features',dict(edit,expected_revision=created['revision']),'POST')
+   painted,hit=final_tile(drawing_body);assert hit=='MISS' and painted!=blank
+   assert final_tile(drawing_body)==(painted,'HIT')
+   # Reopen saved project on disk-backed server, then full cold restart.
+   proc.terminate();proc.wait(10);env.update(MAP_DISK_TILE_CACHE_MODE='read-write',MAP_DISK_TILE_CACHE_DIR=str(root/'final-png-cache'),MAP_DISK_TILE_CACHE_EPOCH='fixture-final',MAP_DISK_TILE_CACHE_TTL_SECS='60',MAP_DISK_TILE_CACHE_MAX_MIB='16')
+   proc=boot();assert final_tile()==(green,'MISS');assert final_tile()==(green,'HIT')
+   proc.terminate();proc.wait(10);proc=boot();before=stats();assert final_tile()==(green,'HIT') and stats()==before
+   # Identical untouched source stamp across restart: only original parent
+   # deadline (30s, not disk's 60s) can invalidate this retained PNG.
+   time.sleep(30.5)
+   proc.terminate();proc.wait(10);proc=boot();assert final_tile()==(green,'MISS');assert final_tile()==(green,'HIT')
+   def sql(query):return subprocess.check_output(['docker','exec',container,'psql','-XAt','-U','postgres','-d','map_test','-c',query]).decode().strip()
+   original_geom=sql("SELECT encode(ST_AsEWKB(geom),'hex') FROM map_tile_test.parent_base WHERE id='b'")
+   assert original_geom and all(c in '0123456789abcdef' for c in original_geom)
+   try:
+    sql("UPDATE map_tile_test.parent_base SET geom=ST_Translate(geom,30,30) WHERE id='b'")
+    obj(final+'/query-cache/clear/a',{},'POST')
+    changed,hit=final_tile();assert hit=='MISS' and changed!=green
+    assert final_tile()==(changed,'HIT')
+    # Durable source generation prevents stale green bytes across restart.
+    proc.terminate();proc.wait(10);proc=boot();assert final_tile()[0]==changed
+    assert final_tile()==(changed,'HIT')
+    exact,hit=final_tile({**body,'fresh':True});assert hit=='MISS' and exact==changed
+    assert final_tile()==(changed,'MISS') and final_tile()==(changed,'HIT')
+   finally:
+    sql("UPDATE map_tile_test.parent_base SET geom=ST_GeomFromEWKB(decode('"+original_geom+"','hex')) WHERE id='b'")
+   print('FINAL PNG LINEAGE PASS: saved 39-leaf POST RAM/DISK hits; draft isolation, style save, source clear actual changed geometry, cold disk persistence and parent TTL expiry, fresh bypass')
+   # The launcher-attested imported generation is a new schema on import,
+   # not mutable external DB data: final TTL can survive the short raw exact
+   # query retention, but only with matching alias/schema/role/pointer.
+   proc.terminate();proc.wait(10)
+   generation='12ab34cd56ef7890';schema='map_region_'+generation;pointer=root/'active-generation'
+   pointer.write_text(generation+'\n')
+   sql(f'CREATE SCHEMA {schema}; CREATE TABLE {schema}.planet_osm_point AS SELECT id,name,tags,geom AS way FROM map_tile_test.parent_base; GRANT USAGE ON SCHEMA {schema} TO map_reader; GRANT SELECT ON {schema}.planet_osm_point TO map_reader')
+   try:
+    config=json.loads((root/'config.json').read_text())
+    config['catalog']['sources'].append({'id':'regional','title':'Static fixture','dsn_env':'MAP_REGION_DSN','tables':[{'id':'points','schema':schema,'table':'planet_osm_point','geometry_column':'way'}]})
+    (root/'config.json').write_text(json.dumps(config))
+    env.update(MAP_REGION_DSN=env['MAP_TILE_TEST_POSTGIS_DSN'],MAP_POSTGIS_FINAL_STATIC_GENERATION=generation,MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_POSTGIS_PARENT_ZOOM='20',MAP_POSTGIS_QUERY_CACHE_TTL_SECS='2')
+    proc=boot()
+    imported='/api/projects/imported-final-png'
+    obj(imported,{'title':'Generation cache','clone_configured':False},'POST')
+    obj(imported,{'title':'Generation cache','sources':[{'kind':'catalog','id':'source','source_id':'regional','table_id':'points'}],'nodes':[node('a','b',[1,0,0,1])]},'PUT')
+    ipath=imported+f'/composite/18/{xx}/{yy}.png';ibody={'layers':[{'id':'a'}],'renderer':'cpu','recover_sources':True}
+    static,hit=final_tile(ibody,ipath);assert hit=='MISS' and alpha(static)
+    time.sleep(2.5);before=stats();assert final_tile(ibody,ipath)==(static,'HIT') and stats()==before
+    # Another generation is already active. Old process must not serve its
+    # formerly cached completed image even though the old schema still exists.
+    pointer.write_text('fedcba9876543210\n')
+    assert final_tile(ibody,ipath)==(static,'MISS')
+    assert final_tile(ibody,ipath)==(static,'MISS')
+    # A source-confirmed missing relation in a valid generation is partial,
+    # never admitted to final PNG cache; repeat must remain a partial MISS.
+    pointer.write_text(generation+'\n')
+    obj(imported+'/query-cache/clear/a',{},'POST')
+    sql(f'DROP TABLE {schema}.planet_osm_point')
+    for _ in range(2):
+     req=urllib.request.Request(base+ipath,data=json.dumps(ibody).encode(),headers={'Content-Type':'application/json'})
+     with urllib.request.urlopen(req,timeout=60) as response:
+      assert response.headers.get('X-Map-Partial')=='true' and response.headers.get('X-Map-Cache')=='MISS'
+      assert response.headers.get('X-Map-Diagnostic')
+   finally:
+    if proc.poll() is None:proc.terminate();proc.wait(10)
+    sql(f'DROP TABLE IF EXISTS {schema}.planet_osm_point; DROP SCHEMA {schema}')
+   print('FINAL STATIC GENERATION PASS: exact query TTL2s, final PNG hit after raw expiry, active generation rotation bypasses old PNG')
   except Exception:
    log.seek(0);print(log.read()[-10000:]);raise
   finally:

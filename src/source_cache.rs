@@ -49,10 +49,15 @@ pub(super) struct FailureMemo{
     connections:Mutex<HashMap<usize,SourceFailureKind>>,
     queries:Mutex<HashMap<QueryKey,SourceFailureKind>>,
     oldest_hit:Mutex<Option<Instant>>,
+    deadline:Mutex<Option<Instant>>,
 }
 impl FailureMemo{
     pub(super) fn record_oldest_hit(&self,at:Instant){let mut old=self.oldest_hit.lock().unwrap();*old=Some(old.map_or(at,|prior|prior.min(at)));}
     pub(super) fn oldest_hit(&self)->Option<Instant>{*self.oldest_hit.lock().unwrap()}
+    pub(super) fn record_deadline(&self,at:Instant,ttl:Duration){
+        if let Some(at)=at.checked_add(ttl){let mut old=self.deadline.lock().unwrap();*old=Some(old.map_or(at,|prior|prior.min(at)));}
+    }
+    pub(super) fn deadline(&self)->Option<Instant>{*self.deadline.lock().unwrap()}
     fn get(&self,key:&QueryKey,connection:usize)->Option<SourceFailureKind>{self.connections.lock().unwrap().get(&connection).copied().or_else(||self.queries.lock().unwrap().get(key).copied())}
     fn put(&self,key:QueryKey,connection:usize,kind:SourceFailureKind){if kind==SourceFailureKind::ConnectionUnavailable{self.connections.lock().unwrap().insert(connection,kind);}else{self.queries.lock().unwrap().insert(key,kind);}}
 }
@@ -90,22 +95,29 @@ struct BatchRejectKey{group:GroupKey,filters:[u8;32]}
 impl BatchRejectKey{
     fn family(&self)->Self{let mut out=self.clone();let extent=|b:[u64;4]|{let b=b.map(f64::from_bits);let bucket=|n:f64|(n.max(1e-12).log2().round() as i64) as u64;[bucket(b[2]-b[0]),bucket(b[3]-b[1]),0,0]};out.group.bounds=extent(out.group.bounds);out.group.tight_bounds=out.group.tight_bounds.map(extent);out}
 }
-/// Request-scoped bounded union. No persistent group payload: each partition
-/// enters its original alias-specific quota/epoch/generation-fenced leaf cache.
+/// Request-scoped bounded union. Identical concurrent requests may share the
+/// same immutable active union; only partitions enter durable leaf caches.
+/// The weak registry retains neither payload nor connection after callers finish.
+struct BatchFlight {
+    generation:u64,
+    raw:tokio::sync::OnceCell<Option<(geojson::GeoJson,u64,Instant)>>,
+}
+impl BatchFlight { fn new(generation:u64)->Self{Self{generation,raw:tokio::sync::OnceCell::new()}} }
+/// Each partition retains its own alias, quota, epoch and generation fence.
 pub(super) struct GroupBatch {
     pub(super) members: Vec<usize>,
     key:GroupKey,
-    raw:tokio::sync::OnceCell<Option<(geojson::GeoJson,u64,Instant)>>,
+    flight:tokio::sync::OnceCell<Option<Arc<BatchFlight>>>,
 }
 impl GroupBatch {
     pub(super) fn new(members:Vec<usize>,key:GroupKey)->Self{
-        Self{members,key,raw:tokio::sync::OnceCell::new()}
+        Self{members,key,flight:tokio::sync::OnceCell::new()}
     }
     async fn member(&self,app:&Shared,idx:usize,bbox:[f64;4],tight:Option<[f64;4]>,zoom:Option<(&FeatureZoom,u8)>)->Option<(geojson::GeoJson,u64,Instant)>{
         if GroupKey::for_layer(&app.layers[idx],bbox,tight,zoom,app.source_cache.auto_batch()).as_ref()!=Some(&self.key){return None;}
         let position=self.members.iter().position(|v|*v==idx)?;
         let cache=&app.source_cache;
-        let (raw,ticket,at)=self.raw.get_or_init(||async{
+        let flight=self.flight.get_or_init(||async{
             let layer=&app.layers[idx];
             let binding=layer.catalog_leaf.as_ref()?;
             let dsn=layer.dsn.as_deref()?;
@@ -120,18 +132,19 @@ impl GroupBatch {
                 Some(ob.filter.clone())
             }).collect::<Option<Vec<_>>>()?;
             let reject=BatchRejectKey{group:self.key.clone(),filters:digest(serde_json::to_vec(&filters).ok()?)};
-            // Coalesce identical rejected attempts across simultaneous HTTP
-            // requests even if raw leaf caching is disabled. Success still
-            // enters each request's original bounded partition path.
-            let lock=cache.batch_join(&reject);let _guard=lock.lock().await;
-            if cache.batch_rejected(&reject){cache.batch_cooldown_skips.fetch_add(1,Ordering::Relaxed);super::observability::layer_stage("postgis_group",&layer.cfg.id,idx,Duration::ZERO,"budget_cooldown");return None;}
+            // A second HTTP request may join the same exact authorized union,
+            // not merely wait for its lock and repeat SQL afterwards.
             let ticket=cache.generation.load(Ordering::Relaxed);
+            let (flight,joined)=cache.batch_join(&reject,ticket);
+            if joined{cache.batch_coalesced.fetch_add(1,Ordering::Relaxed);}
+            flight.raw.get_or_init(||async{
+            if cache.batch_rejected(&reject){cache.batch_cooldown_skips.fetch_add(1,Ordering::Relaxed);super::observability::layer_stage("postgis_group",&layer.cfg.id,idx,Duration::ZERO,"speculative_cooldown");return None;}
             let at=Instant::now();
             cache.queries.fetch_add(1,Ordering::Relaxed);
             cache.batch_started.fetch_add(1,Ordering::Relaxed);
             let data=match sources::postgis_composite_group_data(dsn,&binding.table,bbox,tight,&filters,zoom,layer.cfg.postgis_simplify_m).await{
                 Ok(v)=>v,
-                Err(error)=>{if error.downcast_ref::<SourceFailure>().is_some_and(|e|e.0==SourceFailureKind::FeatureBudget){cache.remember_batch_rejection(reject,ticket);}
+                Err(error)=>{if error.downcast_ref::<SourceFailure>().is_some_and(|e|matches!(e.0,SourceFailureKind::FeatureBudget|SourceFailureKind::QueryTimeout)){cache.remember_batch_rejection(reject,ticket);}
                     cache.failures.fetch_add(1,Ordering::Relaxed);cache.batch_fallbacks.fetch_add(1,Ordering::Relaxed);
                     super::observability::layer_stage("postgis_group",&layer.cfg.id,idx,at.elapsed(),super::observability::source_error(&error));return None;}
             };
@@ -141,7 +154,10 @@ impl GroupBatch {
             if c.features.iter().any(|f|member_flags(f,self.members.len()).is_none()){cache.batch_fallbacks.fetch_add(1,Ordering::Relaxed);return None;}
             cache.batch_completed.fetch_add(1,Ordering::Relaxed);
             Some((data.geojson,ticket,at))
+            }).await;
+            Some(flight)
         }).await.as_ref()?;
+        let (raw,ticket,at)=flight.raw.get()?.as_ref()?;
         let geojson::GeoJson::FeatureCollection(c)=raw else{return None;};
         let mut selected=Vec::new();
         for f in &c.features{
@@ -178,6 +194,26 @@ pub(super) fn source_identities(layers:&[Layer])->anyhow::Result<Vec<Option<Sour
         };
         Ok(Some(SourceIdentity{source:digest(source),filter:digest(filter)}))
     }).collect()
+}
+/// Only the launcher validates and sets this immutable generation contract.
+/// External catalog aliases/DSNs, unknown tables and mismatched pointers are
+/// never granted a longer exact-result lifetime merely because they use OSM.
+pub(super) fn managed_regional_source(l:&Layer)->Option<String>{
+    let generation=std::env::var("MAP_POSTGIS_FINAL_STATIC_GENERATION").ok()?;
+    if generation.len()!=16||!generation.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){return None;}
+    let binding=l.catalog_leaf.as_ref()?;
+    if binding.source_id()!="regional"||binding.table.schema!=format!("map_region_{generation}")
+       ||!matches!(binding.table.table.as_str(),"planet_osm_point"|"planet_osm_line"|"planet_osm_polygon")
+       ||binding.table.geometry_column!="way"||l.dsn.as_deref()!=Some(std::env::var("MAP_REGION_DSN").ok()?.as_str()){return None;}
+    Some(generation)
+}
+pub(super) fn managed_regional_generation(l:&Layer)->Option<String>{
+    let generation=managed_regional_source(l)?;
+    let pointer=std::env::var_os("MAP_POSTGIS_FINAL_STATIC_POINTER")?;
+    let meta=std::fs::symlink_metadata(&pointer).ok()?;
+    if !meta.is_file()||meta.len()>32{return None;}
+    if std::fs::read_to_string(pointer).ok()?.trim()!=generation{return None;}
+    Some(generation)
 }
 fn env_u64(name:&str,default:u64,min:u64,max:u64)->anyhow::Result<u64>{
     let value=match std::env::var(name){
@@ -242,7 +278,8 @@ pub(super) struct SourceCache {
     batch_cooldown_skips:AtomicU64,
     batch_rejects:Mutex<LruCache<BatchRejectKey,Instant>>,
     batch_families:Mutex<LruCache<BatchRejectKey,Instant>>,
-    batch_inflight:Mutex<HashMap<BatchRejectKey,Weak<AsyncMutex<()>>>>,
+    batch_inflight:Mutex<HashMap<BatchRejectKey,Weak<BatchFlight>>>,
+    batch_coalesced:AtomicU64,
     invalidations:AtomicU64,
     removed:AtomicU64,
 }
@@ -256,7 +293,7 @@ impl SourceCache {
             scenes:SceneCache::new(budget.clone(),if policy.mode==Mode::ReadWrite{policy.scene_bytes}else{0},policy.ttl),
             policy,budget,parent,inflight:Mutex::new(HashMap::new()),timeout_cooldown:Mutex::new(HashMap::new()),timeout_cooldown_hits:AtomicU64::new(0),generation:AtomicU64::new(0),
             hits:AtomicU64::new(0),queries:AtomicU64::new(0),completed:AtomicU64::new(0),
-            failures:AtomicU64::new(0),batch_started:AtomicU64::new(0),batch_completed:AtomicU64::new(0),batch_fallbacks:AtomicU64::new(0),batch_cooldown_skips:0.into(),batch_rejects:Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())),batch_families:Mutex::new(LruCache::new(NonZeroUsize::new(128).unwrap())),batch_inflight:Mutex::new(HashMap::new()),invalidations:AtomicU64::new(0),removed:AtomicU64::new(0)
+            failures:AtomicU64::new(0),batch_started:AtomicU64::new(0),batch_completed:AtomicU64::new(0),batch_fallbacks:AtomicU64::new(0),batch_cooldown_skips:0.into(),batch_rejects:Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())),batch_families:Mutex::new(LruCache::new(NonZeroUsize::new(128).unwrap())),batch_inflight:Mutex::new(HashMap::new()),batch_coalesced:0.into(),invalidations:AtomicU64::new(0),removed:AtomicU64::new(0)
         })
     }
     pub(super) fn configured()->anyhow::Result<(Arc<Self>,Arc<tile_cache::CacheBudget>)>{
@@ -271,6 +308,11 @@ impl SourceCache {
     }
     pub(super) fn fork(&self)->Arc<Self>{Self::with_policy(self.policy.clone(),self.budget.clone(),self.parent.fork(self.budget.clone()))}
     pub(super) fn ttl(&self) -> Duration {self.policy.ttl}
+    pub(super) fn final_cache_readable(&self)->bool{self.readable()}
+    pub(super) fn final_cache_generation(&self)->u64{self.generation.load(Ordering::Acquire)}
+    pub(super) fn final_exact_ttl(&self,l:&Layer)->Duration{
+        if managed_regional_generation(l).is_some(){Duration::from_secs(300).max(self.ttl())}else{self.ttl()}
+    }
     pub(super) fn auto_batch(&self)->bool{self.policy.auto_batch}
     pub(super) fn tight_bounds_enabled(&self)->bool{self.policy.tight_polygon_bounds}
     #[cfg(test)]
@@ -292,7 +334,22 @@ impl SourceCache {
         map.insert(key.clone(), Arc::downgrade(&lock));
         lock
     }
-    fn batch_join(&self,key:&BatchRejectKey)->Arc<AsyncMutex<()>>{let mut map=self.batch_inflight.lock().unwrap();map.retain(|_,v|v.strong_count()>0);if let Some(lock)=map.get(key).and_then(Weak::upgrade){return lock;}let lock=Arc::new(AsyncMutex::new(()));map.insert(key.clone(),Arc::downgrade(&lock));lock}
+    fn batch_join(&self,key:&BatchRejectKey,generation:u64)->(Arc<BatchFlight>,bool){
+        let mut map=self.batch_inflight.lock().unwrap();
+        map.retain(|_,v|v.strong_count()>0);
+        if let Some(flight)=map.get(key).and_then(Weak::upgrade){
+            // Completed values may be reused only under the existing readable
+            // cache TTL. Cache-off can still join work already in progress.
+            let compatible=flight.generation==generation&&match flight.raw.get(){
+                None=>true,
+                Some(Some((_,_,at)))=>self.readable()&&at.elapsed()<self.ttl(),
+                Some(None)=>false,
+            };
+            if compatible{return (flight,true);}
+        }
+        let flight=Arc::new(BatchFlight::new(generation));
+        map.insert(key.clone(),Arc::downgrade(&flight));(flight,false)
+    }
     fn batch_rejected(&self,key:&BatchRejectKey)->bool{let now=Instant::now();self.batch_rejects.lock().unwrap().peek(key).is_some_and(|at|*at>now)||self.batch_families.lock().unwrap().peek(&key.family()).is_some_and(|at|*at>now)}
     fn remember_batch_rejection(&self,key:BatchRejectKey,ticket:u64){let mut exact=self.batch_rejects.lock().unwrap();let mut family=self.batch_families.lock().unwrap();if self.generation.load(Ordering::Relaxed)!=ticket{return;}family.put(key.family(),Instant::now()+Duration::from_secs(10));exact.put(key,Instant::now()+Duration::from_secs(120));}
     fn forget(&self,key:&QueryKey){self.entries.lock().unwrap().remove(key);}
@@ -358,6 +415,8 @@ impl SourceCache {
             "batch_queries_completed":self.batch_completed.load(Ordering::Relaxed),
             "batch_fallbacks":self.batch_fallbacks.load(Ordering::Relaxed),
             "batch_budget_cooldown_skips":self.batch_cooldown_skips.load(Ordering::Relaxed),
+            "batch_speculative_cooldown_skips":self.batch_cooldown_skips.load(Ordering::Relaxed),
+            "batch_coalesced":self.batch_coalesced.load(Ordering::Relaxed),
             "invalidations":self.invalidations.load(Ordering::Relaxed),
             "removed_entries":self.removed.load(Ordering::Relaxed),
             "entries":entries.len(),"bytes":entries.bytes(),
@@ -453,12 +512,12 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     // Disk-first parent blocks are independent of exact result cache mode.
     // Neither a parent hit nor an uncertain membership enters exact cache.
     if !fresh {let generation=cache.generation.load(Ordering::Relaxed);if let Some(tile)=tile{if let Some((j,at,block))=cache.parent.fetch(app,idx,tile,bbox,key.selection.as_ref()).await{
-        if let Some(memo)=memo{memo.record_oldest_hit(at);}
+        if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.parent.ttl());}
         super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"parent_cache_hit");return Ok(FetchedVector::parent(j,block,bbox,key.selection.clone(),identity.source,generation));
     }}}
     if !fresh && cache.readable() {
         if let Some((bytes,at,generation)) = cache.lookup_timed(&key) {
-            if let Some(memo)=memo{memo.record_oldest_hit(at);}
+            if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.final_exact_ttl(l));}
             cache.hits.fetch_add(1, Ordering::Relaxed);
             super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"cache_hit");
             return Ok(FetchedVector::exact(None,bytes,at,identity.source,generation));
@@ -474,7 +533,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh||!cache.readable(){cache.forget(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
     if !fresh && lock.is_some() {
         if let Some((bytes,at,generation)) = cache.lookup_timed(&key) {
-            if let Some(memo)=memo{memo.record_oldest_hit(at);}
+            if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.final_exact_ttl(l));}
             cache.hits.fetch_add(1, Ordering::Relaxed);
             super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"cache_hit");
             return Ok(FetchedVector::exact(None,bytes,at,identity.source,generation));
@@ -497,7 +556,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
                     cache.store_at(key,ticket,bytes.clone(),at);
                     FetchedVector::exact(Some(j),bytes,at,identity.source,ticket)
                 }else{FetchedVector::plain(j)};
-                if let Some(memo)=memo{memo.record_oldest_hit(at);}
+                if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.final_exact_ttl(l));}
                 super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"group_query_member");
                 return Ok(payload);
             }
@@ -506,16 +565,15 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     let ticket=cache.generation.load(Ordering::Relaxed);
     cache.queries.fetch_add(1, Ordering::Relaxed);
     let response = if let Some(binding) = &l.catalog_leaf {
-        sources::postgis_composite_data(
-            dsn,
-            &binding.table,
-            bbox,tight,
-            binding.filter.as_ref(),
-            zoom,
-            l.cfg.postgis_simplify_m,
-            overview_bbox_area,
-        )
-        .await
+        // Expanded ordinary streams are limited to coarse direct render reads.
+        // On detailed tiles/inspector/mask/hybrid paths retain the historical
+        // bounded WKB/JSON contract. A failed group probe uses this same
+        // direct-child path; neither parent nor group cap is expanded.
+        if style.is_some() && l.overlay.is_none() && mask_filter.is_none() && tile.is_some_and(|t|t.z<=12) {
+            sources::postgis_composite_render_data(dsn,&binding.table,bbox,tight,binding.filter.as_ref(),zoom,l.cfg.postgis_simplify_m,overview_bbox_area).await
+        }else{
+            sources::postgis_composite_data(dsn,&binding.table,bbox,tight,binding.filter.as_ref(),zoom,l.cfg.postgis_simplify_m,overview_bbox_area).await
+        }
     } else {
         sources::postgis_composite_configured_data(
             dsn,
@@ -546,11 +604,18 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     // Catalog-bound output has the same deterministic feature order in
     // independent and batched reads, including disabled auto-batch mode.
     // SQL without ORDER BY previously offered no stable row ordering.
-    if cache.parent.enabled()||l.catalog_leaf.is_some(){super::parent_vector_cache::canonicalize(&mut data.geojson);data.bytes=serde_json::to_vec(&data.geojson).map_err(|e|SourceRenderFailure::Fatal(fail(e.into())))?;}
+    if cache.parent.enabled()||l.catalog_leaf.is_some(){super::parent_vector_cache::canonicalize(&mut data.geojson);if data.cacheable{data.bytes=serde_json::to_vec(&data.geojson).map_err(|e|SourceRenderFailure::Fatal(fail(e.into())))?;}}
     cache.clear_timeout(&key);
     cache.completed.fetch_add(1, Ordering::Relaxed);
     super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),if fresh{"fresh"}else{"cache_miss"});
-    let at=Instant::now();let bytes=Arc::new(data.bytes);
+    let at=Instant::now();
+    if let Some(memo)=memo{memo.record_deadline(at,cache.final_exact_ttl(l));}
+    if !data.cacheable{
+        let reservation=data.large_budget.take().ok_or_else(||SourceRenderFailure::Fatal(fail(anyhow::anyhow!("large ordinary source missing reservation"))))?;
+        super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"large_uncached");
+        return Ok(FetchedVector::reserved(data.geojson,reservation));
+    }
+    let bytes=Arc::new(data.bytes);
     cache.store_at(key,ticket,bytes.clone(),at);
     if fresh||!cache.readable(){Ok(FetchedVector::plain(data.geojson))}else{Ok(FetchedVector::exact(Some(data.geojson),bytes,at,identity.source,ticket))}
 }
@@ -571,6 +636,25 @@ mod tests {
         cache.invalidate_source(SourceIdentity{source:[1;32],filter:[2;32]});assert!(!cache.batch_rejected(&key));cache.remember_batch_rejection(key.clone(),0);assert!(!cache.batch_rejected(&key));
     }
     #[test]
+    fn union_flight_shares_active_work_not_generation_or_expired_result(){
+        let key=BatchRejectKey{group:GroupKey{authority:[4;32],explicit:false,bounds:[0_f64,0.,1.,1.].map(f64::to_bits),tight_bounds:None,selection:None,simplification:None},filters:[1;32]};
+        let cache=SourceCache::new(Duration::from_secs(30),tile_cache::CacheBudget::new(1024));
+        let (first,joined)=cache.batch_join(&key,0);assert!(!joined);
+        let (second,joined)=cache.batch_join(&key,0);assert!(joined&&Arc::ptr_eq(&first,&second));
+        let raw=||geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:vec![],foreign_members:None});
+        assert!(first.raw.set(Some((raw(),0,Instant::now()-Duration::from_secs(31)))).is_ok());
+        let (next,joined)=cache.batch_join(&key,0);assert!(!joined&&!Arc::ptr_eq(&first,&next));
+        assert!(next.raw.set(Some((raw(),0,Instant::now()))).is_ok());
+        assert!(cache.batch_join(&key,0).1);
+        cache.invalidate_source(SourceIdentity{source:[1;32],filter:[2;32]});
+        assert!(!cache.batch_join(&key,1).1);
+        let off=SourceCache::new(Duration::ZERO,tile_cache::CacheBudget::new(1024));
+        let (active,joined)=off.batch_join(&key,0);assert!(!joined);
+        assert!(off.batch_join(&key,0).1);
+        assert!(active.raw.set(Some((raw(),0,Instant::now()))).is_ok());
+        assert!(!off.batch_join(&key,0).1);
+    }
+    #[test]
     fn tight_geometry_candidate_is_conservative_and_respects_label_zoom(){
         use map_tile_render_gpu::{tile::Tile,geometry::Style};
         let tile=Tile::new(18,158453,83917).unwrap();let full=tile.lonlat_bounds(1200.);
@@ -579,6 +663,14 @@ mod tests {
         let labeled:Style=serde_json::from_value(serde_json::json!({"label":{"field":"name","size":12,"min_zoom":17}})).unwrap();
         assert!(tight_polygon_bounds(&labeled,tile,full,None).is_none());
         let lower=Tile::new(16,39613,20979).unwrap();assert!(tight_polygon_bounds(&labeled,lower,lower.lonlat_bounds(1200.),None).is_some());
+    }
+    #[test]
+    fn source_deadline_retains_earliest_actual_dependency(){
+        let memo=FailureMemo::default();let now=Instant::now();
+        memo.record_deadline(now,Duration::from_secs(300));
+        memo.record_deadline(now-Duration::from_secs(25),Duration::from_secs(30));
+        memo.record_deadline(now,Duration::from_secs(300));
+        assert_eq!(memo.deadline(),Some(now+Duration::from_secs(5)));
     }
     #[test]
     fn failure_memo_is_exact_except_confirmed_connection_unavailable(){
