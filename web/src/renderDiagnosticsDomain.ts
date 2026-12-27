@@ -25,6 +25,25 @@ export function noteDiagnostic(previous:DiagnosticMap,key:string,data:Diagnostic
  // an unavailable/expired receipt and must never be shown as healthy.
  if(data!==null)result.set(key,{receipt:data,observed:now,zoom:data?.tile.z??zoom});while(result.size>MAX_DIAGNOSTIC_TILES)result.delete(result.keys().next().value!);return result;
 }
+/** Diagnostics belong to one exact composite source generation. A receipt
+ * can finish between a new React commit and disposal of its previous tile.
+ * Accumulate the latest update per tile and publish once per animation frame;
+ * stale completions must not repopulate the new generation's warnings. */
+export type DiagnosticUpdate={key:string;receipt:DiagnosticReport|null|undefined;observed:number;zoom:number};
+export type DiagnosticGeneration={identity:string;reports:DiagnosticMap};
+let diagnosticSerial=0;
+export function newDiagnosticGeneration():string{return String(++diagnosticSerial);}
+export type DiagnosticBatch={identity:string;updates:ReadonlyMap<string,DiagnosticUpdate>};
+const EMPTY_DIAGNOSTICS:DiagnosticMap=new Map();
+export function diagnosticsFor(state:DiagnosticGeneration,identity:string):DiagnosticMap{return state.identity===identity?state.reports:EMPTY_DIAGNOSTICS;}
+export function mergeDiagnosticBatch(state:DiagnosticGeneration,identity:string,batch:DiagnosticBatch):DiagnosticGeneration{
+ if(batch.identity!==identity)return state;
+ const previous=diagnosticsFor(state,identity);let result=previous;
+ for(const update of batch.updates.values())result=noteDiagnostic(result,update.key,update.receipt,update.observed,update.zoom);
+ if(result===previous&&state.identity===identity)return state;
+ if(result.size===0&&state.identity!==identity)return state;
+ return {identity,reports:result};
+}
 export function summarizeDiagnostics(reports:DiagnosticMap,active:readonly string[],now=Date.now(),zoom?:number){
  const layers=new Map<string,LayerIssue[]>(),known=new Set(active);let partialTiles=0,allFailedTiles=0,unknownTiles=0,expiredTiles=0;
  for(const {receipt,observed,zoom:tileZoom} of reports.values()){

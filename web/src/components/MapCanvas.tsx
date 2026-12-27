@@ -34,7 +34,7 @@ import {fetchSharedTile} from '../sharedTileFetch';
 import {buildProjectedShape,shapePointCount,shapeTools,type DrawingTool} from '../drawingShapes';
 type TileStats={loading:number;loaded:number;mvtLoaded:number;errors:number;lastError?:string};
 export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void;fitTerrain:(extent:Bounds)=>void};
-type Props={drawing?:DrawingGeometry;drawTool?:DrawingTool;onDrawInvalid?:()=>void;onDraw?:(geometry:unknown)=>void;onDrawCancel?:()=>void;metaSpan?:MetaSpan;recoverSources?:boolean;diagnosticFreshEpoch?:number|null;onTileDiagnostic?:(key:string,report:DiagnosticReport|null|undefined,z:number)=>void;inspect?:boolean;onInspect?:(coordinate:number[],resolution:number)=>void;inspectedFeature?:unknown;inspectFit?:boolean;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
+type Props={drawing?:DrawingGeometry;drawTool?:DrawingTool;onDrawInvalid?:()=>void;onDraw?:(geometry:unknown)=>void;onDrawCancel?:()=>void;metaSpan?:MetaSpan;recoverSources?:boolean;diagnosticFreshEpoch?:number|null;diagnosticGeneration?:string;onTileDiagnostic?:(key:string,report:DiagnosticReport|null|undefined,z:number,generation:string)=>void;inspect?:boolean;onInspect?:(coordinate:number[],resolution:number)=>void;inspectedFeature?:unknown;inspectFit?:boolean;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const {t,language,setLanguage}=useTranslation();
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
@@ -95,7 +95,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
   const desired=new Set(configured.map(l=>l.id));
   for(const [id,value] of sources.current){if(!desired.has(id)){m.removeLayer(value.layer);value.off();sources.current.delete(id);}}
   configured.forEach((l,index)=>{
-   const url=l.url, exact=props.vector||metaSpan!==1?vectorZoomWindow(zoom):null, identity=url+'\n'+(l.body??'')+(exact?'\nexact-png:'+exact.z+':'+props.refreshEpoch:'');
+   const url=l.url, exact=props.vector||metaSpan!==1?vectorZoomWindow(zoom):null, diagnosticGeneration=l.id==='@shared'&&props.recoverSources?props.diagnosticGeneration??'':'', identity=url+'\n'+(l.body??'')+(exact?'\nexact-png:'+exact.z+':'+props.refreshEpoch:'')+(diagnosticGeneration?'\ndiagnostic:'+diagnosticGeneration:'');
    let entry=sources.current.get(l.id);
    if(!entry||entry.url!==identity){
     if(entry){m.removeLayer(entry.layer);entry.off();}
@@ -124,7 +124,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
         blob=await response.blob();
         if(recover&&current()){
          const coord=tile.getTileCoord(),partial=response.headers.get('x-map-partial')==='true';
-         if(!partial){callbacks.current.onTileDiagnostic?.(src,null,coord[0]);}
+         if(!partial){callbacks.current.onTileDiagnostic?.(src,null,coord[0],diagnosticGeneration);}
          else{
           // A receipt is metadata, not a second render. A failed/expired
           // diagnostic must still display the valid partial PNG as partial.
@@ -132,7 +132,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
           if(id){const detailCtrl=new AbortController(),cancel=()=>detailCtrl.abort();ctrl.signal.addEventListener('abort',cancel,{once:true});const timer=setTimeout(cancel,3000);
            try{const detail=await fetch((p.prefix??'')+'/diagnostics/'+id,{signal:detailCtrl.signal,cache:'no-store'});if(detail.ok){const parsed=parseDiagnosticReport(await detail.json(),p.layers.map(l=>l.id));if(parsed&&parsed.tile.z===coord[0]&&parsed.tile.x===coord[1]&&parsed.tile.y===coord[2])report=parsed;}}catch{/* keep unmistakable partial warning even without metadata */}finally{clearTimeout(timer);ctrl.signal.removeEventListener('abort',cancel);}
           }
-          if(current())callbacks.current.onTileDiagnostic?.(src,report,coord[0]);
+          if(current())callbacks.current.onTileDiagnostic?.(src,report,coord[0],diagnosticGeneration);
          }
         }
         }
@@ -171,7 +171,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
    }
    entry.layer.setVisible(l.visible&&(l.id==="@shared"||layerAtZoom(l,zoom)));entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(vectorPlan?props.layers.findIndex(x=>x.id===l.id):index);
   });
- },[props.layers,props.renderer,props.prefix,props.shared,props.single,props.vector,props.vectorEnabled,props.metaSpan,props.refreshEpoch,zoom,props.recoverSources]);
+ },[props.layers,props.renderer,props.prefix,props.shared,props.single,props.vector,props.vectorEnabled,props.metaSpan,props.refreshEpoch,zoom,props.recoverSources,props.diagnosticGeneration]);
  useEffect(()=>{
   const m=map.current;if(!m)return;
   // Every vector mode generation gets a fresh exact-zoom source. No interim
