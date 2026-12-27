@@ -56,12 +56,17 @@ export semantics remain unchanged.
 
 ## Directional viewport prefetch
 
-The Studio saved-composite map may request a single leading strip just outside
-the viewport after a same-zoom pan. At most four tiles are attempted, serially,
-after a 500 ms idle delay and successful visible rendering. Initial cold views,
-zoom transitions, draft/fresh previews, partial/failed visible renders,
-metatiles, hidden tabs and data-saving connections do not trigger this work.
-Ordinary visible requests continue to use their existing lanes.
+The Studio saved-composite map predicts up to five exact tiles around a
+settled viewport: one neighboring tile per cardinal edge and one focal tile
+at the next finer zoom (or a coarser tile after actual zoom-out, never below
+z8). Pan direction prioritizes the leading edge. The first idle batch waits
+for successful visible rendering and a 1.5 s quiet interval; after actual
+navigation the delay is 500 ms. Requests are serial, with at most one
+unsettled fetch even after abort, and successful exact keys are deduplicated
+across zoom transitions within the same saved revision. Draft/fresh previews,
+partial/failed visible renders, metatiles, hidden tabs and data-saving
+connections do not trigger this work. Ordinary visible requests keep priority.
+This is not a sweep of the surrounding world or a complete zoom pyramid.
 
 Only the composite GET/POST route recognizes `X-Map-Prefetch: 1`. Its
 process-wide admission class never enters either queue: it is skipped with
@@ -82,8 +87,10 @@ background prefetch. Failures are not retried. Health adds
 `active_prefetch`, `prefetch_admitted`, and `prefetch_skipped`; logs classify
 admission as `prefetch`.
 
-Плитки упреждающе прогреваются только перед направлением движения на
-стабильном масштабе. Обычная карта всегда имеет приоритет; отдельной копии
+Плитки упреждающе прогреваются вокруг установившейся области: до четырёх
+соседних направлений и одна плитка соседнего масштаба. Направление движения
+имеет приоритет, а вся очередь отменяется при новой навигации. Обычная карта
+всегда имеет приоритет; отдельной копии
 изображения в браузере нет. При изменении проекта действуют обычные правила
 ревизий и срока жизни кеша. Это оптимизация ожидания, а не гарантия ускорения
 каждой области: плотные или неполные данные могут быть пропущены.

@@ -4,7 +4,7 @@
 use super::{sources,tile_cache::{ByteCache,CacheBudget,MIB},Shared,parent_vector_disk::{self,ParentDisk,BlockState},source_cache::SourceIdentity};
 use map_tile_render_gpu::tile::{Tile,ORIGIN};
 use geojson::{GeoJson,Feature};
-use std::{collections::{HashMap,HashSet},sync::{Arc,Mutex,Weak,OnceLock,atomic::{AtomicU64,AtomicUsize,Ordering}},time::{Duration,Instant}};
+use std::{collections::{HashMap,HashSet,VecDeque},sync::{Arc,Mutex,Weak,OnceLock,atomic::{AtomicU64,AtomicUsize,Ordering}},time::{Duration,Instant}};
 use tokio::sync::Mutex as AsyncMutex;
 use super::parent_native_geos;
 use base64::{engine::general_purpose::STANDARD,Engine};
@@ -18,6 +18,13 @@ const BLOCK_BYTES:usize=8*MIB;
 const COOLDOWN:Duration=Duration::from_secs(10);
 const DENSITY_COOLDOWN:Duration=Duration::from_secs(120);
 const BACKGROUND_ONE:Duration=Duration::from_millis(1500);
+// Bounded recent visible demand, not a bulk database warming job. A burst can
+// finish all distinct eligible layers after rendering traffic subsides.
+const BACKGROUND_PENDING:usize=8;
+const BACKGROUND_ATTEMPTS:usize=64;
+const BACKGROUND_AGE:Duration=Duration::from_secs(45);
+const BACKGROUND_IDLE_GRACE:Duration=Duration::from_millis(100);
+const BACKGROUND_POLL:Duration=Duration::from_millis(25);
 const MAX_COOLDOWNS:usize=256;
 const PREFETCH_BUDGET:Duration=Duration::from_secs(8);
 const PREFETCH_ONE:Duration=Duration::from_secs(2);
@@ -225,12 +232,48 @@ impl Cooldowns{
 }
 fn failure_reason(error:&anyhow::Error)->&'static str{match error.downcast_ref::<SourceFailure>().map(|e|e.0){Some(SourceFailureKind::FeatureBudget)=>"feature_budget",Some(SourceFailureKind::ConnectionUnavailable)=>"connection_unavailable",Some(SourceFailureKind::QueryTimeout)=>"query_timeout",Some(SourceFailureKind::MissingRelation)=>"missing_relation",Some(SourceFailureKind::InvalidFilter)=>"invalid_filter",_=>"unsupported_or_source_error"}}
 pub(super) struct ExactTicket{prefix:String,revision:u64,parent_revision:u64,name:String,managed:String,pub(super) ttl:Duration}
+struct BackgroundDemand{
+    app:Weak<super::App>,band:Tile,tile:Tile,requested:Instant,attempts:usize,visited:HashSet<Key>,
+}
+impl BackgroundDemand{
+    fn same(&self,other:&Self)->bool{self.band==other.band&&self.app.ptr_eq(&other.app)}
+    fn expired(&self)->bool{self.requested.elapsed()>=BACKGROUND_AGE||self.app.strong_count()==0||self.attempts>=BACKGROUND_ATTEMPTS}
+}
+#[derive(Default)]struct BackgroundQueue{pending:VecDeque<BackgroundDemand>,running:bool,generation:u64}
+impl BackgroundQueue{
+    /// A later visible request updates its existing region rather than
+    /// issuing an additional SQL task. Newest demand wins a bounded queue.
+    fn offer(&mut self,mut demand:BackgroundDemand)->(bool,bool){
+        self.pending.retain(|d|!d.expired());
+        let mut merged=false;
+        if let Some(i)=self.pending.iter().position(|d|d.same(&demand)){
+            let old=self.pending.remove(i).unwrap();demand.attempts=old.attempts;demand.visited=old.visited;merged=true;
+        }
+        let dropped=self.pending.len()>=BACKGROUND_PENDING;
+        if dropped{self.pending.pop_front();}
+        self.pending.push_back(demand);(merged,dropped)
+    }
+    fn resume(&mut self,mut demand:BackgroundDemand){
+        if demand.expired(){return;}
+        if let Some(i)=self.pending.iter().position(|d|d.same(&demand)){
+            let mut latest=self.pending.remove(i).unwrap();latest.attempts=latest.attempts.max(demand.attempts);latest.visited.extend(demand.visited.drain());
+            if !latest.expired(){self.pending.push_back(latest);}
+        }else if self.pending.len()<BACKGROUND_PENDING{self.pending.push_front(demand);}
+    }
+}
+struct BackgroundWorkerGuard(u64);
+impl Drop for BackgroundWorkerGuard{
+    fn drop(&mut self){let mut queue=background_queue().lock().unwrap_or_else(|e|e.into_inner());if queue.generation==self.0{queue.running=false;}}
+}
+fn background_queue()->&'static Mutex<BackgroundQueue>{static QUEUE:OnceLock<Mutex<BackgroundQueue>>=OnceLock::new();QUEUE.get_or_init(||Mutex::new(BackgroundQueue::default()))}
+#[derive(PartialEq,Eq)]enum BackgroundStep{Attempted,Retry,Done}
 pub(super) struct ParentCache{
     config:Option<Settings>,disk:Option<Arc<ParentDisk>>,exact_disk:Option<Arc<ParentDisk>>,blocks:Mutex<ByteCache<Key>>,inflight:Mutex<HashMap<Key,Weak<AsyncMutex<()>>>>,
-    coverage:Mutex<Option<Coverage>>,coverage_owner:AtomicUsize,cooldown:Mutex<Cooldowns>,cursor:Mutex<LruCache<Tile,usize>>,
+    coverage:Mutex<Option<Coverage>>,coverage_owner:AtomicUsize,background_target:Mutex<Option<(usize,Tile)>>,cooldown:Mutex<Cooldowns>,cursor:Mutex<LruCache<Tile,usize>>,
     exact_hits:AtomicU64,exact_misses:AtomicU64,exact_writes:AtomicU64,exact_skips:AtomicU64,
     hits:AtomicU64,ram_hits:AtomicU64,loads:AtomicU64,complete:AtomicU64,fallback:AtomicU64,prefetch:AtomicU64,cooldown_skips:AtomicU64,geometry_proofs:AtomicU64,adaptive_loads:AtomicU64,adaptive_hits:AtomicU64,uncovered_fallbacks:AtomicU64,probe_timeouts:AtomicU64,background_started:AtomicU64,background_completed:AtomicU64,background_finished:AtomicU64,background_skipped:AtomicU64,foreground_exact_fallbacks:AtomicU64,
     region_candidates:AtomicU64,region_hits:AtomicU64,ancestor_hits:AtomicU64,
+    background_enqueued:AtomicU64,background_coalesced:AtomicU64,background_evicted:AtomicU64,background_preempted:AtomicU64,background_drained:AtomicU64,
 }
 impl ParentCache{
     pub(super) fn configured(budget:Arc<CacheBudget>,public:bool)->anyhow::Result<Self>{
@@ -239,11 +282,11 @@ impl ParentCache{
             let epoch=std::env::var("MAP_POSTGIS_QUERY_CACHE_EPOCH").unwrap_or_default();
             anyhow::ensure!(!epoch.is_empty(),"persistent parent blocks require MAP_POSTGIS_QUERY_CACHE_EPOCH (source revision)");
             ParentDisk::configured(c.ttl)?
-        }else{None};let exact_disk=if config.is_some()&&disk.is_some(){ParentDisk::configured_exact()?}else{None};Ok(Self::new(budget,config,disk,exact_disk))
+        }else{None};let exact_disk=if !public{ParentDisk::configured_exact()?}else{None};Ok(Self::new(budget,config,disk,exact_disk))
     }
     pub(super) fn disabled(budget:Arc<CacheBudget>)->Self{Self::new(budget,None,None,None)}
     fn new(budget:Arc<CacheBudget>,config:Option<Settings>,disk:Option<Arc<ParentDisk>>,exact_disk:Option<Arc<ParentDisk>>)->Self{
-        Self{config,disk,exact_disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES,budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),exact_hits:0.into(),exact_misses:0.into(),exact_writes:0.into(),exact_skips:0.into(),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0),adaptive_loads:AtomicU64::new(0),adaptive_hits:AtomicU64::new(0),uncovered_fallbacks:AtomicU64::new(0),probe_timeouts:AtomicU64::new(0),background_started:0.into(),background_completed:0.into(),background_finished:0.into(),background_skipped:0.into(),foreground_exact_fallbacks:0.into(),region_candidates:0.into(),region_hits:0.into(),ancestor_hits:0.into()}
+        Self{config,disk,exact_disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES.max((budget.limit()/8).min(128*MIB)),budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),background_target:Mutex::new(None),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),exact_hits:0.into(),exact_misses:0.into(),exact_writes:0.into(),exact_skips:0.into(),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0),adaptive_loads:AtomicU64::new(0),adaptive_hits:AtomicU64::new(0),uncovered_fallbacks:AtomicU64::new(0),probe_timeouts:AtomicU64::new(0),background_started:0.into(),background_completed:0.into(),background_finished:0.into(),background_skipped:0.into(),foreground_exact_fallbacks:0.into(),region_candidates:0.into(),region_hits:0.into(),ancestor_hits:0.into(),background_enqueued:0.into(),background_coalesced:0.into(),background_evicted:0.into(),background_preempted:0.into(),background_drained:0.into()}
     }
     pub(super) fn fork(&self,budget:Arc<CacheBudget>)->Self{Self::new(budget,self.config,self.disk.clone(),self.exact_disk.clone())}
     pub(super) fn enabled(&self)->bool{self.config.is_some()}
@@ -251,7 +294,11 @@ impl ParentCache{
     pub(super) fn final_policy(&self)->Option<(u8,u8,u32,u64,bool)>{self.config.map(|c|(c.parent,c.max,c.bands,c.ttl.as_secs(),c.background))}
     pub(super) fn final_source_revision(&self,app:&Shared,identity:SourceIdentity)->Option<u64>{
         let prefix=parent_vector_disk::source_prefix(app.project_slug.as_deref(),&identity.source);
-        self.disk.as_ref()?.revision(&prefix)
+        self.disk.as_ref().or(self.exact_disk.as_ref())?.revision(&prefix)
+    }
+    fn exact_parent_revision(&self,prefix:&str)->u64{self.disk.as_ref().and_then(|d|d.revision(prefix)).unwrap_or(u64::MAX)}
+    pub(super) fn final_exact_revision(&self,app:&Shared,identity:SourceIdentity)->Option<u64>{
+        let prefix=parent_vector_disk::source_prefix(app.project_slug.as_deref(),&identity.source);self.exact_disk.as_ref()?.revision(&prefix)
     }
     pub(super) fn exact_ttl(&self)->Duration{self.exact_disk.as_ref().map_or(Duration::ZERO,|d|d.ttl())}
     pub(super) fn exact_enabled(&self)->bool{
@@ -265,7 +312,7 @@ impl ParentCache{
         let managed=super::source_cache::managed_regional_generation(&app.layers[idx])?;
         let prefix=parent_vector_disk::source_prefix(app.project_slug.as_deref(),&identity.source);
         let disk=self.exact_disk.as_ref()?;let revision=disk.revision(&prefix)?;
-        let parent_revision=self.disk.as_ref()?.revision(&prefix)?;
+        let parent_revision=self.exact_parent_revision(&prefix);
         let mut fenced=parent_revision.to_le_bytes().to_vec();fenced.extend_from_slice(key);
         let name=parent_vector_disk::exact_name(&prefix,revision,&managed,&fenced);
         Some(ExactTicket{prefix,revision,parent_revision,name,managed,ttl:disk.ttl()})
@@ -275,7 +322,7 @@ impl ParentCache{
     pub(super) async fn exact_lookup(&self,app:&Shared,idx:usize,ticket:&ExactTicket)->Option<(Arc<Vec<u8>>,Instant,GeoJson)>{
         let result=async{
             let disk=self.exact_disk.as_ref()?;
-            if self.disk.as_ref()?.revision(&ticket.prefix)!=Some(ticket.parent_revision)||super::source_cache::managed_regional_generation(&app.layers[idx]).as_deref()!=Some(ticket.managed.as_str()){return None;}
+            if self.exact_parent_revision(&ticket.prefix)!=ticket.parent_revision||super::source_cache::managed_regional_generation(&app.layers[idx]).as_deref()!=Some(ticket.managed.as_str()){return None;}
             let raw=disk.lookup_exact(ticket.prefix.clone(),ticket.revision,ticket.name.clone()).await?;
             let at=parent_vector_disk::source_age(&raw,ticket.ttl)?;
             let ms=parent_vector_disk::source_timestamp(&raw)?;
@@ -283,7 +330,7 @@ impl ParentCache{
             // Decode once before handing bytes to the render/cache path; a
             // malformed result with a valid file envelope is never returned.
             let json=sources::parse_postgis_tile(payload).ok()?;
-            if disk.current(&ticket.prefix,ticket.revision,&ticket.name,ms,false)!=BlockState::Current||self.disk.as_ref()?.revision(&ticket.prefix)!=Some(ticket.parent_revision)||super::source_cache::managed_regional_generation(&app.layers[idx]).as_deref()!=Some(ticket.managed.as_str()){return None;}
+            if disk.current(&ticket.prefix,ticket.revision,&ticket.name,ms,false)!=BlockState::Current||self.exact_parent_revision(&ticket.prefix)!=ticket.parent_revision||super::source_cache::managed_regional_generation(&app.layers[idx]).as_deref()!=Some(ticket.managed.as_str()){return None;}
             Some((Arc::new(payload.to_vec()),at,json))
         }.await;
         if result.is_some(){self.exact_hits.fetch_add(1,Ordering::Relaxed);}else{self.exact_misses.fetch_add(1,Ordering::Relaxed);}result
@@ -292,7 +339,7 @@ impl ParentCache{
         let Some(disk)=self.exact_disk.as_ref()else{return;};
         let now=parent_vector_disk::now_ms();
         let age=at.elapsed();
-        if bytes.len()>32*MIB||age>=ticket.ttl||self.disk.as_ref().and_then(|d|d.revision(&ticket.prefix))!=Some(ticket.parent_revision)||super::source_cache::managed_regional_generation(&app.layers[idx]).as_deref()!=Some(ticket.managed.as_str()){
+        if bytes.len()>32*MIB||age>=ticket.ttl||self.exact_parent_revision(&ticket.prefix)!=ticket.parent_revision||super::source_cache::managed_regional_generation(&app.layers[idx]).as_deref()!=Some(ticket.managed.as_str()){
             self.exact_skips.fetch_add(1,Ordering::Relaxed);return;
         }
         let Some(timestamp)=now.and_then(|n|n.checked_sub(age.as_millis().try_into().ok()?))else{return;};
@@ -314,7 +361,9 @@ impl ParentCache{
     pub(super) fn stats(&self)->serde_json::Value{
         let (ram_entries,ram_bytes)={let blocks=self.blocks.lock().unwrap();(blocks.len(),blocks.bytes())};let coverage=self.coverage.lock().unwrap().clone();
         let plan=coverage.as_ref().map(|plan|{let rows=plan.rows.iter().map(|r|{let(status,reason)=self.live_row(r);(status,serde_json::json!({"id":r.id,"status":status,"reason":reason}))}).collect::<Vec<_>>();serde_json::json!({"tile":[u32::from(plan.tile.z),plan.tile.x,plan.tile.y],"checked_seconds_ago":plan.at.elapsed().as_secs(),"complete":!rows.is_empty()&&rows.iter().all(|(status,_)|*status=="ready"),"layers":rows.into_iter().map(|(_,j)|j).collect::<Vec<_>>()})});
-        serde_json::json!({"enabled":self.enabled(),"interactive_policy":if self.background(){"background"}else{"eager"},"foreground_exact_fallbacks":self.foreground_exact_fallbacks.load(Ordering::Relaxed),"region_reuse_candidates":self.region_candidates.load(Ordering::Relaxed),"region_reuse_hits":self.region_hits.load(Ordering::Relaxed),"ancestor_reuse_hits":self.ancestor_hits.load(Ordering::Relaxed),"background_started":self.background_started.load(Ordering::Relaxed),"background_completed":self.background_completed.load(Ordering::Relaxed),"background_finished":self.background_finished.load(Ordering::Relaxed),"background_skipped":self.background_skipped.load(Ordering::Relaxed),"density_cooldown_seconds":DENSITY_COOLDOWN.as_secs(),"parent_zoom":self.config.map(|x|x.parent),"max_zoom":self.config.map(|x|x.max),"bands":self.config.map(|x|x.band_report()).unwrap_or_default(),"adaptive_loads":self.adaptive_loads.load(Ordering::Relaxed),"adaptive_hits":self.adaptive_hits.load(Ordering::Relaxed),"uncovered_fallbacks":self.uncovered_fallbacks.load(Ordering::Relaxed),"probe_timeouts":self.probe_timeouts.load(Ordering::Relaxed),"ttl_seconds":self.config.map(|x|x.ttl.as_secs()),"hits":self.hits.load(Ordering::Relaxed),"ram_hits":self.ram_hits.load(Ordering::Relaxed),"loads_started":self.loads.load(Ordering::Relaxed),"complete_blocks":self.complete.load(Ordering::Relaxed),"fallbacks":self.fallback.load(Ordering::Relaxed),"prefetch_sources":self.prefetch.load(Ordering::Relaxed),"cooldown_skips":self.cooldown_skips.load(Ordering::Relaxed),"cooldown_seconds":COOLDOWN.as_secs(),"native_geometry_proofs":self.geometry_proofs.load(Ordering::Relaxed),"local_geos_version":parent_native_geos::local_version(),"ram_entries":ram_entries,"ram_bytes":ram_bytes,"max_bytes_per_scope":MAX_BYTES,"max_entries_per_scope":MAX_ENTRIES,"disk":self.disk.as_ref().map(|d|d.stats()).unwrap_or_else(||serde_json::json!({"available":false})),"coverage":plan})
+        let mut result=serde_json::json!({"enabled":self.enabled(),"interactive_policy":if self.background(){"background"}else{"eager"},"foreground_exact_fallbacks":self.foreground_exact_fallbacks.load(Ordering::Relaxed),"region_reuse_candidates":self.region_candidates.load(Ordering::Relaxed),"region_reuse_hits":self.region_hits.load(Ordering::Relaxed),"ancestor_reuse_hits":self.ancestor_hits.load(Ordering::Relaxed),"background_started":self.background_started.load(Ordering::Relaxed),"background_completed":self.background_completed.load(Ordering::Relaxed),"background_finished":self.background_finished.load(Ordering::Relaxed),"background_skipped":self.background_skipped.load(Ordering::Relaxed),"density_cooldown_seconds":DENSITY_COOLDOWN.as_secs(),"parent_zoom":self.config.map(|x|x.parent),"max_zoom":self.config.map(|x|x.max),"bands":self.config.map(|x|x.band_report()).unwrap_or_default(),"adaptive_loads":self.adaptive_loads.load(Ordering::Relaxed),"adaptive_hits":self.adaptive_hits.load(Ordering::Relaxed),"uncovered_fallbacks":self.uncovered_fallbacks.load(Ordering::Relaxed),"probe_timeouts":self.probe_timeouts.load(Ordering::Relaxed),"ttl_seconds":self.config.map(|x|x.ttl.as_secs()),"hits":self.hits.load(Ordering::Relaxed),"ram_hits":self.ram_hits.load(Ordering::Relaxed),"loads_started":self.loads.load(Ordering::Relaxed),"complete_blocks":self.complete.load(Ordering::Relaxed),"fallbacks":self.fallback.load(Ordering::Relaxed),"prefetch_sources":self.prefetch.load(Ordering::Relaxed),"cooldown_skips":self.cooldown_skips.load(Ordering::Relaxed),"cooldown_seconds":COOLDOWN.as_secs(),"native_geometry_proofs":self.geometry_proofs.load(Ordering::Relaxed),"local_geos_version":parent_native_geos::local_version(),"ram_entries":ram_entries,"ram_bytes":ram_bytes,"max_bytes_per_scope":MAX_BYTES.max((self.blocks.lock().unwrap().max_bytes()).min(128*MIB)),"max_entries_per_scope":MAX_ENTRIES,"disk":self.disk.as_ref().map(|d|d.stats()).unwrap_or_else(||serde_json::json!({"available":false})),"coverage":plan});
+        let scheduler=serde_json::json!({"background_enqueued":self.background_enqueued.load(Ordering::Relaxed),"background_coalesced":self.background_coalesced.load(Ordering::Relaxed),"background_evicted":self.background_evicted.load(Ordering::Relaxed),"background_preempted":self.background_preempted.load(Ordering::Relaxed),"background_drained":self.background_drained.load(Ordering::Relaxed),"background_queue_limit":BACKGROUND_PENDING,"background_attempt_limit":BACKGROUND_ATTEMPTS,"background_demand_seconds":BACKGROUND_AGE.as_secs()});
+        result.as_object_mut().unwrap().extend(scheduler.as_object().unwrap().clone());result
     }
     fn join(&self,k:&Key)->Arc<AsyncMutex<()>>{let mut map=self.inflight.lock().unwrap();map.retain(|_,v|v.strong_count()>0);if let Some(lock)=map.get(k).and_then(Weak::upgrade){return lock;}let lock=Arc::new(AsyncMutex::new(()));map.insert(k.clone(),Arc::downgrade(&lock));lock}
     fn ram(&self,k:&Key)->Option<Arc<Vec<u8>>>{let b=self.blocks.lock().unwrap().get_fresh(k)?;let ms=parent_vector_disk::source_timestamp(&b)?;if self.current(k,ms,true)!=BlockState::Current{self.blocks.lock().unwrap().remove(k);return None;}self.ram_hits.fetch_add(1,Ordering::Relaxed);Some(b)}
@@ -337,7 +386,10 @@ impl ParentCache{
         let identity=app.source_identities[idx]?;let parent=ancestor(tile,z)?;
         let padding=c.padding(z,split);
         let prefix=parent_vector_disk::source_prefix(app.project_slug.as_deref(),&identity.source);let revision=self.disk.as_ref()?.revision(&prefix)?;
-        let name=parent_vector_disk::block_name_variant(&prefix,&identity.filter,&app.source_cache.source_epoch(),revision,parent,padding,simplification);
+        let mut name=parent_vector_disk::block_name_variant(&prefix,&identity.filter,&app.source_cache.source_epoch(),revision,parent,padding,simplification);
+        // Only a validated immutable import receives the durable parent
+        // contract. Mutable/external blocks retain the configured short TTL.
+        if self.disk.as_ref()?.managed_unlimited()&&super::source_cache::managed_regional_generation(l).is_some(){name.truncate(name.len()-4);name.push_str(".managed.bin");}
         Some(Key{prefix,name,revision,parent,padding,simplification})
     }
     fn key(&self,app:&Shared,idx:usize,tile:Tile)->Option<Key>{
@@ -354,11 +406,15 @@ impl ParentCache{
     fn status(&self,k:&Key,status:&'static str,reason:Option<&'static str>,source_ms:Option<u64>){if let Some(plan)=self.coverage.lock().unwrap().as_mut(){if plan.tile==k.parent{for row in &mut plan.rows{if row.key.as_ref()==Some(k){row.status=status;row.reason=reason;row.source_ms=source_ms;}}}}}
     fn reject(&self,k:&Key,reason:&'static str){if self.disk.as_ref().and_then(|d|d.revision(&k.prefix))!=Some(k.revision){return;}self.cooldown.lock().unwrap().reject(k,reason);self.status(k,"fallback",Some(reason),None);}
     fn cooled(&self,k:&Key)->bool{let reason=self.cooldown.lock().unwrap().get(k);if let Some(reason)=reason{self.cooldown_skips.fetch_add(1,Ordering::Relaxed);self.status(k,"fallback",Some(reason),None);true}else{false}}
-    fn ready(&self,k:&Key,b:&[u8],reason:Option<&'static str>)->Option<Instant>{let ms=parent_vector_disk::source_timestamp(b)?;let state=self.current(k,ms,false);if let Some(reason)=state.reason(){self.status(k,"pending",Some(reason),None);return None;}let at=parent_vector_disk::source_age(b,self.config?.ttl)?;self.cooldown.lock().unwrap().accept(k);self.status(k,"ready",reason,Some(ms));Some(at)}
+    fn ready(&self,k:&Key,b:&[u8],reason:Option<&'static str>)->Option<Instant>{let ms=parent_vector_disk::source_timestamp(b)?;let state=self.current(k,ms,false);if let Some(reason)=state.reason(){self.status(k,"pending",Some(reason),None);return None;}let at=parent_vector_disk::source_age(b,self.disk.as_ref()?.ttl_for_name(&k.name))?;self.cooldown.lock().unwrap().accept(k);self.status(k,"ready",reason,Some(ms));Some(at)}
     pub(super) async fn invalidate(&self,app:&Shared,identity:SourceIdentity)->anyhow::Result<usize>{
-        if !self.enabled(){return Ok(0);}let prefix=parent_vector_disk::source_prefix(app.project_slug.as_deref(),&identity.source);
-        let disk=self.disk.as_ref().ok_or_else(||anyhow::anyhow!("persistent parent cache unavailable; refresh not committed"))?;
-        let removed=disk.refresh(prefix.clone()).await?;if let Some(exact)=&self.exact_disk{exact.refresh(prefix.clone()).await?;}self.blocks.lock().unwrap().remove_where(|k|k.prefix==prefix);self.cooldown.lock().unwrap().clear(&prefix);
+        if !self.enabled()&&!self.exact_enabled(){return Ok(0);}let prefix=parent_vector_disk::source_prefix(app.project_slug.as_deref(),&identity.source);
+        // Exact storage has its own generation tombstone and remains available
+        // when speculative parent coverage is disabled or unavailable.
+        let mut removed=0usize;
+        if let Some(disk)=&self.disk{removed=removed.saturating_add(disk.refresh(prefix.clone()).await?);}
+        if let Some(exact)=&self.exact_disk{removed=removed.saturating_add(exact.refresh(prefix.clone()).await?);}
+        anyhow::ensure!(self.disk.is_some()||self.exact_disk.is_some(),"persistent vector cache unavailable; refresh not committed");self.blocks.lock().unwrap().remove_where(|k|k.prefix==prefix);self.cooldown.lock().unwrap().clear(&prefix);
         if let Some(plan)=self.coverage.lock().unwrap().as_mut(){for row in &mut plan.rows{if row.key.as_ref().is_some_and(|k|k.prefix==prefix){row.status="pending";row.reason=Some("source_refreshed");row.source_ms=None;}}}Ok(removed)
     }
     async fn obtain(&self,app:&Shared,idx:usize,key:&Key)->Option<Arc<Vec<u8>>>{
@@ -434,7 +490,7 @@ impl ParentCache{
             if self.disk.as_ref().is_some_and(|d|d.indexed_source(&key.prefix,key.revision)){
                 let identity=app.source_identities[idx]?;
                 let candidates=region_tiles(c,tile,&key,split.as_ref(),bbox).into_iter().map(|(parent,padding,split,origin)|{
-                    let name=parent_vector_disk::block_name_variant(&key.prefix,&identity.filter,&app.source_cache.source_epoch(),key.revision,parent,padding,key.simplification);
+                    let mut name=parent_vector_disk::block_name_variant(&key.prefix,&identity.filter,&app.source_cache.source_epoch(),key.revision,parent,padding,key.simplification);if key.name.ends_with(".managed.bin"){name.truncate(name.len()-4);name.push_str(".managed.bin");}
                     (Key{prefix:key.prefix.clone(),name,revision:key.revision,parent,padding,simplification:key.simplification},split,origin)
                 }).collect::<Vec<_>>();
                 if let Some(value)=self.reuse_ready(&candidates,bbox,selection).await{return Some(value);}
@@ -479,54 +535,87 @@ impl ParentCache{
         }
         self.fallback.fetch_add(1,Ordering::Relaxed);None
     }
-    /// Opportunistic fill after successful interactive paint. One process-wide
-    /// worker, no queue, no foreground render lease, never wait on a permit.
-    /// A later request arriving during the bounded read has its own slots.
+    /// Queue the most recent visible regions after successful foreground
+    /// paint (including PNG hits). No admission lease or SQL on this path.
     pub(super) fn schedule_background(app:&Shared,tile:Tile){
         let parent=&app.source_cache.parent;let Some(c)=parent.config.filter(|c|c.background)else{return};
-        if tile.is_metatile()||!parent.affects_render(app){return;}
+        if tile.is_metatile()||!super::admission::is_interactive_render()||!parent.affects_render(app){return;}
         let Some(band)=c.start(tile.z).and_then(|z|ancestor(tile,z))else{return};
-        static WORKER:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();
-        let Ok(worker)=WORKER.get_or_init(||Arc::new(tokio::sync::Semaphore::new(1))).clone().try_acquire_owned()else{parent.background_skipped.fetch_add(1,Ordering::Relaxed);return;};
-        let app=app.clone();tokio::spawn(async move{
-            let _worker=worker;let parent=&app.source_cache.parent;
-            // The just-finished request still owns middleware admission until
-            // its response returns. Allow a short idle grace, not a work queue.
-            for _ in 0..10{if super::admission::background_idle(){break;}tokio::time::sleep(Duration::from_millis(25)).await;}
-            if !super::admission::background_idle(){parent.background_skipped.fetch_add(1,Ordering::Relaxed);return;}
-            let owner=Arc::as_ptr(&app) as usize;
-            let previous={let plan=parent.coverage.lock().unwrap();let current=parent.coverage_owner.load(Ordering::Relaxed);if current!=0&&current!=owner{return;}if current==0{parent.coverage_owner.store(owner,Ordering::Relaxed);}plan.clone().filter(|p|p.tile==band)};
-            let rows=parent.planned_rows(&app,band,c,previous.as_ref());
-            {let mut plan=parent.coverage.lock().unwrap();if parent.coverage_owner.load(Ordering::Relaxed)!=owner{return;}*plan=Some(Coverage{tile:band,rows:rows.iter().map(|(_,r)|r.clone()).collect(),at:Instant::now()});}
-            if rows.is_empty(){return;}
-            let start=parent.cursor.lock().unwrap().get(&band).copied().unwrap_or(0)%rows.len();let mut seen=HashSet::new();
-            // One attempted native load per idle wake; existing ready blocks
-            // or cooldown entries do not spend a query or a new worker slot.
-            for off in 0..rows.len(){let pos=(start+off)%rows.len();let(idx,row)=&rows[pos];
-                if !super::admission::background_idle()||parent.coverage_owner.load(Ordering::Relaxed)!=owner{break;}
-                let Some(coarse)=row.key.as_ref()else{continue;};
-                let candidate=if row.status=="ready"{continue;}else if let Some(reason)=parent.cooldown.lock().unwrap().get(coarse){
-                    if !c.multiband()||!matches!(reason,"feature_budget"|"unsupported_or_block_budget"){continue;}let Some(split)=parent.split_key(&app,*idx,tile)else{continue;};split
-                }else{coarse.clone()};
-                if !seen.insert(candidate.clone())||parent.cooled(&candidate){continue;}
-                // Prefer a complete disk block, still bounded by the same
-                // deadline; never enqueue disk work behind foreground.
-                let Ok(_permit)=app.permits.clone().try_acquire_owned()else{break;};
-                parent.cursor.lock().unwrap().put(band,pos+1);
-                parent.background_started.fetch_add(1,Ordering::Relaxed);
-                let started=Instant::now();
-                // A new foreground HTTP query preempts the optional read.
-                // Dropping obtain drops its read-only PG lease/driver; no raw
-                // entry can be inserted unless complete and revision current.
-                let result=tokio::select!{
-                    result=tokio::time::timeout(BACKGROUND_ONE,parent.obtain(&app,*idx,&candidate))=>Some(result),
-                    _=async{loop{tokio::time::sleep(Duration::from_millis(25)).await;if !super::admission::background_idle(){break;}}}=>None,
-                };
-                match result{Some(Ok(Some(block)))=>{parent.ready(&candidate,&block,None);parent.background_completed.fetch_add(1,Ordering::Relaxed);},Some(Ok(None))=>{},Some(Err(_))=>parent.reject(&candidate,"prefetch_timeout"),None=>{parent.background_skipped.fetch_add(1,Ordering::Relaxed);parent.reject(&candidate,"prefetch_interrupted");}}
-                parent.background_finished.fetch_add(1,Ordering::Relaxed);
-                tracing::debug!(target:super::observability::TARGET,layer=super::observability::safe_id(&app.layers[*idx].cfg.id),parent_zoom=candidate.parent.z,duration_ms=super::observability::milliseconds(started.elapsed()),"parent_background_attempt");break;
+        let owner=Arc::as_ptr(app) as usize;
+        let current=parent.coverage_owner.load(Ordering::Relaxed);
+        if current!=0&&current!=owner{return;}
+        *parent.background_target.lock().unwrap()=Some((owner,band));
+        let demand=BackgroundDemand{app:Arc::downgrade(app),band,tile,requested:Instant::now(),attempts:0,visited:HashSet::new()};
+        let mut queue=background_queue().lock().unwrap();let(merged,dropped)=queue.offer(demand);
+        parent.background_enqueued.fetch_add(1,Ordering::Relaxed);
+        if merged{parent.background_coalesced.fetch_add(1,Ordering::Relaxed);}
+        if dropped{parent.background_evicted.fetch_add(1,Ordering::Relaxed);}
+        if queue.running{return;}queue.running=true;queue.generation=queue.generation.wrapping_add(1);let generation=queue.generation;drop(queue);
+        tokio::spawn(Self::drain_background(BackgroundWorkerGuard(generation)));
+    }
+    async fn drain_background(_worker:BackgroundWorkerGuard){
+        loop{
+            // Wait for a continuous quiet period; do not throw away the
+            // last visible tile merely because other viewport tiles render.
+            let mut idle_since=None;
+            loop{
+                {let mut queue=background_queue().lock().unwrap();queue.pending.retain(|d|!d.expired());
+                if queue.pending.is_empty(){queue.running=false;return;}}
+                if super::admission::background_idle(){
+                    if idle_since.get_or_insert_with(Instant::now).elapsed()>=BACKGROUND_IDLE_GRACE{break;}
+                }else{idle_since=None;}
+                tokio::time::sleep(BACKGROUND_POLL).await;
             }
-        });
+            let Some(mut demand)=background_queue().lock().unwrap().pending.pop_back()else{continue;};
+            if demand.expired(){continue;}
+            let Some(app)=demand.app.upgrade()else{continue;};let parent=&app.source_cache.parent;
+            let Some(c)=parent.config.filter(|c|c.background)else{continue;};
+            let step=parent.background_step(&app,c,&mut demand).await;
+            if step==BackgroundStep::Done{parent.background_drained.fetch_add(1,Ordering::Relaxed);continue;}
+            background_queue().lock().unwrap().resume(demand);
+        }
+    }
+    async fn background_step(&self,app:&Shared,c:Settings,demand:&mut BackgroundDemand)->BackgroundStep{
+        if !super::admission::background_idle(){return BackgroundStep::Retry;}
+        let band=demand.band;let tile=demand.tile;let owner=Arc::as_ptr(app) as usize;
+        let previous={let plan=self.coverage.lock().unwrap();let current=self.coverage_owner.load(Ordering::Relaxed);if current!=0&&current!=owner{return BackgroundStep::Done;}if current==0{self.coverage_owner.store(owner,Ordering::Relaxed);}plan.clone().filter(|p|p.tile==band)};
+        let rows=self.planned_rows(app,band,c,previous.as_ref());
+        // Older recently viewed regions still fill on disk, but cannot
+        // replace the latest interactive band's readiness in the UI.
+        {let target=self.background_target.lock().unwrap();if *target==Some((owner,band)){
+            let mut plan=self.coverage.lock().unwrap();if self.coverage_owner.load(Ordering::Relaxed)!=owner{return BackgroundStep::Done;}*plan=Some(Coverage{tile:band,rows:rows.iter().map(|(_,r)|r.clone()).collect(),at:Instant::now()});
+        }}
+        if rows.is_empty(){return BackgroundStep::Done;}
+        let start=self.cursor.lock().unwrap().get(&band).copied().unwrap_or(0)%rows.len();let mut seen=HashSet::new();
+        for off in 0..rows.len(){let pos=(start+off)%rows.len();let(idx,row)=&rows[pos];
+            if self.coverage_owner.load(Ordering::Relaxed)!=owner{return BackgroundStep::Done;}
+            if !super::admission::background_idle(){return BackgroundStep::Retry;}
+            let Some(coarse)=row.key.as_ref()else{continue;};
+            let candidate=if row.status=="ready"{continue;}else if let Some(reason)=self.cooldown.lock().unwrap().get(coarse){
+                if !c.multiband()||!matches!(reason,"feature_budget"|"unsupported_or_block_budget"){continue;}let Some(split)=self.split_key(app,*idx,tile)else{continue;};split
+            }else{coarse.clone()};
+            if demand.visited.contains(&candidate)||!seen.insert(candidate.clone())||self.cooled(&candidate){continue;}
+            let Ok(_permit)=app.permits.clone().try_acquire_owned()else{return BackgroundStep::Retry;};
+            self.cursor.lock().unwrap().put(band,pos+1);
+            self.background_started.fetch_add(1,Ordering::Relaxed);demand.attempts+=1;
+            let started=Instant::now();
+            // Foreground preempts in at most one poll interval. No speculative
+            // output becomes ready until the disk write and revision fence pass.
+            let result=tokio::select!{biased;
+                _=async{loop{if !super::admission::background_idle(){break;}tokio::time::sleep(BACKGROUND_POLL).await;}}=>None,
+                result=tokio::time::timeout(BACKGROUND_ONE,self.obtain(app,*idx,&candidate))=>Some(result),
+            };
+            let outcome=match result{
+                Some(Ok(Some(block)))=>{self.ready(&candidate,&block,None);self.background_completed.fetch_add(1,Ordering::Relaxed);demand.visited.insert(candidate.clone());"ready"},
+                Some(Ok(None))=>{demand.visited.insert(candidate.clone());"rejected"},
+                Some(Err(_))=>{self.reject(&candidate,"prefetch_timeout");demand.visited.insert(candidate.clone());"timeout"},
+                None=>{self.background_skipped.fetch_add(1,Ordering::Relaxed);self.background_preempted.fetch_add(1,Ordering::Relaxed);"preempted"},
+            };
+            self.background_finished.fetch_add(1,Ordering::Relaxed);
+            tracing::debug!(target:super::observability::TARGET,layer=super::observability::safe_id(&app.layers[*idx].cfg.id),parent_zoom=candidate.parent.z,parent_x=candidate.parent.x,parent_y=candidate.parent.y,outcome,duration_ms=super::observability::milliseconds(started.elapsed()),"parent_background_attempt");
+            return BackgroundStep::Attempted;
+        }
+        BackgroundStep::Done
     }
     fn planned_rows(&self,app:&Shared,tile:Tile,c:Settings,previous:Option<&Coverage>)->Vec<(usize,CoverageRow)>{
         let mut rows=Vec::new();let Some(end)=c.end(tile.z)else{return rows;};for(idx,l)in app.layers.iter().enumerate(){

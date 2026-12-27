@@ -972,6 +972,15 @@ async fn scoped_query_cache_clear(State(s):State<Service>,AxPath((k,id)):AxPath<
     let identity=app.source_identities[idx].ok_or_else(||bad("selected layer has no PostGIS source"))?;
     let parents=app.source_cache.parent.invalidate(&app,identity).await.map_err(fail)?;
     let removed=app.source_cache.invalidate_source(identity);
+    // External/mutable sources without parent lineage still use the legacy
+    // scoped PNG key; a globally enabled managed-exact disk must not leave
+    // those old PNGs addressable after a user-confirmed source refresh.
+    if !app.source_cache.parent.enabled()&&(!app.source_cache.parent.exact_enabled()||super::source_cache::managed_regional_source(&app.layers[idx]).is_none()){
+        if let Some(binding)=app.disk_tiles.as_ref(){
+            let (_,failed)=binding.clear().await.ok_or_else(||ApiError(StatusCode::SERVICE_UNAVAILABLE,"persistent cache busy; retry".into()))?;
+            if failed>0{return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"persistent cache clear incomplete; retry".into()));}
+        }
+    }
     Ok(no_store(Json(json!({"removed":removed,"parent_blocks_removed":parents,"complete":true})).into_response()))
 }
 async fn scoped_disk_cache_clear(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Response>{

@@ -133,7 +133,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
        try{await response.body?.cancel();}catch{/* disconnected */}
        return !!ok;
       },
-    }):null;
+    },l.min_zoom,l.max_zoom):null;
     prefetch?.reset(viewport());
     const motionKeys=prefetch?[m.on('movestart',()=>prefetch.pause()),m.on('moveend',()=>{const v=viewport();if(v)prefetch.moved(v);})]:[];
     const hidden=()=>{if(document.visibilityState!=='visible')prefetch?.pause();};

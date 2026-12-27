@@ -10,7 +10,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64,Ordering}},
+    sync::{Arc, Mutex, Weak, atomic::{AtomicBool,AtomicU64,Ordering}},
     time::{Duration, Instant, SystemTime},
 };
 const MAGIC: &str = "Map Tile Studio: complete tile cache v1\n";
@@ -21,6 +21,22 @@ const MAX_ENTRIES: usize = 8192;
 const MAX_FILE: u64 = 5 * 1024 * 1024;
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 const HEADER_BYTES: u64 = 32;
+const MAX_SCOPE_COUNTERS:usize=16384;
+fn free_space_allows(available:Option<u64>,reserve:u64,size:u64)->bool{
+    available.is_some_and(|free|reserve.checked_add(size).is_some_and(|need|free>=need))
+}
+#[cfg(unix)]
+fn available_bytes(path:&Path)->Option<u64>{
+    use std::{ffi::CString,os::unix::ffi::OsStrExt};
+    let path=CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat=std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe{libc::statvfs(path.as_ptr(),stat.as_mut_ptr())}!=0{return None}
+    let stat=unsafe{stat.assume_init()};
+    (stat.f_bavail as u64).checked_mul(stat.f_frsize as u64)
+}
+#[cfg(not(unix))]
+fn available_bytes(_: &Path)->Option<u64>{None}
+
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -67,12 +83,19 @@ struct Entry { size:u64, at:SystemTime }
 struct Index {
     entries: HashMap<String,Entry>,
     bytes:u64,
+    count:usize,
+    // Unlimited disk mode does not keep a metadata record per tile in RAM.
+    // Scope counters are reporting only; when the reporting bound is reached
+    // unknown scope totals are omitted rather than limiting data admission.
+    scopes:HashMap<String,(usize,u64)>,
+    scopes_complete:bool,
     hits:u64, misses:u64, writes:u64, errors:u64,
+    space_skips:u64,
 }
 
 pub(super) struct DiskCache {
-    root:PathBuf, _lock:File, namespace:String, mode:Mode, quota:u64, ttl:Duration,
-    index:Mutex<Index>, io:Arc<tokio::sync::Semaphore>, generation:AtomicU64, degraded:AtomicBool,
+    root:PathBuf, _lock:File, namespace:String, mode:Mode, quota:u64, reserve:Option<u64>, ttl:Duration,
+    index:Mutex<Index>, io:Arc<tokio::sync::Semaphore>, generation:AtomicU64, degraded:AtomicBool, flights:Mutex<HashMap<String,Weak<tokio::sync::Mutex<()>>>>,
 }
 #[derive(Clone)]
 pub(super) struct Binding {
@@ -91,7 +114,11 @@ impl DiskCache {
         let epoch=std::env::var("MAP_DISK_TILE_CACHE_EPOCH").unwrap_or_default();
         ensure!(!epoch.is_empty() && epoch.len()<=128 && !epoch.chars().any(char::is_control),
             "enabled disk tile cache requires MAP_DISK_TILE_CACHE_EPOCH (1..128 characters)");
-        let quota = configured_number("MAP_DISK_TILE_CACHE_MAX_MIB",512,16,16384)? * 1024*1024;
+        let quota=match std::env::var("MAP_DISK_TILE_CACHE_MAX_MIB").unwrap_or_else(|_|"unlimited".into()).as_str(){
+            "unlimited"=>u64::MAX,
+            _=>configured_number("MAP_DISK_TILE_CACHE_MAX_MIB",512,16,16384)?*1024*1024,
+        };
+        let reserve=if quota==u64::MAX{Some(configured_number("MAP_DISK_TILE_CACHE_RESERVE_MIB",5120,256,1048576)?*1024*1024)}else{None};
         let ttl = Duration::from_secs(configured_number("MAP_DISK_TILE_CACHE_TTL_SECS",30,1,86400)?);
         let path=PathBuf::from(std::env::var("MAP_DISK_TILE_CACHE_DIR").context("MAP_DISK_TILE_CACHE_DIR required")?);
         let result=(||->Result<Self>{
@@ -103,7 +130,11 @@ impl DiskCache {
             for bytes in [epoch.as_bytes(), executable.as_bytes(), configuration.as_bytes()] {
                 part(&mut identity,bytes);
             }
-            Self::open(path, hex(&identity.finalize()), mode, quota, ttl)
+            // Source deadlines are encoded against this TTL. A changed
+            // operator TTL must not re-age an existing mutable-data file.
+            part(&mut identity,&ttl.as_secs().to_le_bytes());
+            part(&mut identity,std::env::var("MAP_POSTGIS_QUERY_CACHE_TTL_SECS").unwrap_or_else(|_|"10".into()).as_bytes());
+            Self::open_policy(path, hex(&identity.finalize()), mode, quota, ttl,reserve)
         })();
         match result {
             Ok(cache)=>Ok(Some(Arc::new(cache))),
@@ -113,7 +144,11 @@ impl DiskCache {
             }
         }
     }
+    #[cfg(test)]
     fn open(root:PathBuf, namespace:String, mode:Mode, quota:u64, ttl:Duration)->Result<Self> {
+        Self::open_policy(root,namespace,mode,quota,ttl,None)
+    }
+    fn open_policy(root:PathBuf, namespace:String, mode:Mode, quota:u64, ttl:Duration,reserve:Option<u64>)->Result<Self> {
         if !root.exists() {
             let mut builder=fs::DirBuilder::new();
             #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
@@ -142,9 +177,9 @@ impl DiskCache {
         }
         let lock=OpenOptions::new().create(true).read(true).write(true).truncate(false).open(lp)?;
         lock.try_lock().map_err(|_|anyhow!("cache already in use"))?;
-        let mut state=Index::default();
+        let mut state=Index{scopes_complete:true,..Index::default()};
         for (i,item) in fs::read_dir(&root)?.enumerate() {
-            ensure!(i<2*MAX_ENTRIES+64,"cache directory entry bound exceeded");
+            ensure!(quota==u64::MAX||i<2*MAX_ENTRIES+64,"finite cache directory entry bound exceeded");
             let item=item?;
             let name=item.file_name();
             let Some(name)=name.to_str() else {continue};
@@ -160,9 +195,11 @@ impl DiskCache {
                 fs::remove_file(item.path())?; continue
             }
             state.bytes=state.bytes.checked_add(meta.len()).context("disk cache size overflow")?;
-            state.entries.insert(name.to_owned(),Entry{size:meta.len(),at});
+            state.count+=1;
+            if quota==u64::MAX{Self::scope_insert(&mut state,name,meta.len());}
+            else{state.entries.insert(name.to_owned(),Entry{size:meta.len(),at});}
         }
-        let cache=Self{root,_lock:lock,namespace,mode,quota,ttl,index:Mutex::new(state),io:Arc::new(tokio::sync::Semaphore::new(4)),generation:AtomicU64::new(0),degraded:AtomicBool::new(false)};
+        let cache=Self{root,_lock:lock,namespace,mode,quota,reserve,ttl,index:Mutex::new(state),io:Arc::new(tokio::sync::Semaphore::new(4)),generation:AtomicU64::new(0),degraded:AtomicBool::new(false),flights:Mutex::new(HashMap::new())};
         {
             let mut i=cache.index.lock().unwrap();
             while i.bytes>quota || i.entries.len()>MAX_ENTRIES {
@@ -206,15 +243,35 @@ impl DiskCache {
         }
         Some(Binding{cache:self.clone(),scope:hex(&h.finalize())})
     }
+    fn scope_insert(i:&mut Index,name:&str,size:u64){
+        let Some(scope)=name.get(..64)else{return};
+        if let Some(total)=i.scopes.get_mut(scope){total.0+=1;total.1=total.1.saturating_add(size);}
+        else if i.scopes.len()<MAX_SCOPE_COUNTERS && i.scopes_complete{i.scopes.insert(scope.to_owned(),(1,size));}
+        else{i.scopes_complete=false;}
+    }
+    fn unlimited(&self)->bool{self.quota==u64::MAX}
+    fn entry(&self,i:&Index,name:&str)->Option<Entry>{
+        if self.unlimited(){
+            let meta=fs::symlink_metadata(self.root.join(name)).ok()?;
+            if !meta.is_file()||meta.file_type().is_symlink(){return None;}
+            Some(Entry{size:meta.len(),at:meta.modified().ok()?})
+        }else{i.entries.get(name).cloned()}
+    }
     fn delete(&self,i:&mut Index,name:&str)->bool {
-        let Some(entry)=i.entries.get(name) else {return true};
+        let Some(entry)=self.entry(i,name) else {return true};
         match fs::remove_file(self.root.join(name)) {
             Ok(())=>{},
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
             Err(_)=>{i.errors+=1; self.degraded.store(true,Ordering::Relaxed); return false}
         }
-        i.bytes-=entry.size;
-        i.entries.remove(name);
+        i.bytes=i.bytes.saturating_sub(entry.size);
+        i.count=i.count.saturating_sub(1);
+        if self.unlimited(){
+            if let Some(scope)=name.get(..64){if let Some(total)=i.scopes.get_mut(scope){
+                total.0=total.0.saturating_sub(1);total.1=total.1.saturating_sub(entry.size);
+                if total.0==0{i.scopes.remove(scope);}
+            }}
+        }else{i.entries.remove(name);}
         true
     }
     fn evict(&self,i:&mut Index)->bool {
@@ -222,12 +279,17 @@ impl DiskCache {
         oldest.is_some_and(|n|self.delete(i,&n))
     }
     fn get(&self, name:&str)->(Option<Arc<Vec<u8>>>,&'static str) {
-        let Ok(mut i)=self.index.lock() else{return (None,"lock_error")};
-        if self.degraded.load(Ordering::Relaxed){return (None,"degraded");}
-        let Some(entry)=i.entries.get(name).cloned() else {i.misses+=1; return (None,"missing")};
-        if !fresh(entry.at,self.ttl) {
-            self.delete(&mut i,name); i.misses+=1; return (None,"expired");
-        }
+        let (entry,generation)={
+            let Ok(mut i)=self.index.lock() else{return (None,"lock_error")};
+            if self.degraded.load(Ordering::Relaxed){return (None,"degraded");}
+            let Some(entry)=self.entry(&i,name) else {i.misses+=1; return (None,"missing")};
+            if entry.size<HEADER_BYTES+8||entry.size>MAX_FILE||!fresh(entry.at,self.ttl) {
+                self.delete(&mut i,name); i.misses+=1; return (None,"expired");
+            }
+            (entry,self.generation.load(Ordering::Relaxed))
+        };
+        // Bounded blocking workers read different files concurrently;
+        // never serialize all disk reads/checksums under the index mutex.
         let result=(||->Result<Vec<u8>>{
             let path=self.root.join(name);
             let meta=fs::symlink_metadata(&path)?;
@@ -242,6 +304,16 @@ impl DiskCache {
             ensure!(&bytes[..HEADER_BYTES as usize]==&check.finalize()[..],"cache checksum mismatch");
             Ok(payload.to_vec())
         })();
+        let Ok(mut i)=self.index.lock()else{return (None,"lock_error")};
+        if generation!=self.generation.load(Ordering::Relaxed)||self.degraded.load(Ordering::Relaxed){
+            i.misses+=1;return (None,"generation_changed");
+        }
+        // If another worker replaced the file during the read, do not
+        // remove that new copy or serve an expired/old read.
+        if self.entry(&i,name).is_none_or(|current|current.at!=entry.at||current.size!=entry.size){
+            i.misses+=1;return (None,"entry_changed");
+        }
+        if !fresh(entry.at,self.ttl){self.delete(&mut i,name);i.misses+=1;return (None,"expired");}
         match result {
             Ok(data)=>{i.hits+=1; (Some(Arc::new(data)),"hit")},
             Err(_)=>{i.errors+=1; self.delete(&mut i,name); i.misses+=1; (None,"invalid_or_unreadable")}
@@ -259,9 +331,13 @@ impl DiskCache {
             let age=oldest.elapsed();if age>=self.ttl{return "expired";}
             let Some(at)=SystemTime::now().checked_sub(age)else{return "clock_error";};Some(at)
         }else{None};
+        if self.reserve.is_some_and(|reserve|!free_space_allows(available_bytes(&self.root),reserve,size)){
+            i.space_skips+=1;return "disk_space_reserve";
+        }
         if !self.delete(&mut i,name){return "delete_error";}
-        // Reserve before allocating temp space; never exceed managed quota.
-        while i.entries.len()>=MAX_ENTRIES || i.bytes>self.quota-size {
+        // Finite mode retains the old bounded eviction policy. Unlimited
+        // mode stores directly on disk, without a per-tile RAM index or cap.
+        while !self.unlimited()&&(i.entries.len()>=MAX_ENTRIES || i.bytes>self.quota-size) {
             if !self.evict(&mut i){return "disk_quota";}
         }
         let mut failure="io_error";
@@ -284,7 +360,10 @@ impl DiskCache {
             Ok(Entry{size,at})
         })();
         match result {
-            Ok(entry)=>{i.bytes+=size;i.entries.insert(name.to_owned(),entry);i.writes+=1;"stored"},
+            Ok(entry)=>{i.bytes=i.bytes.saturating_add(size);i.count+=1;
+                if self.unlimited(){Self::scope_insert(&mut i,name,size);}
+                else{i.entries.insert(name.to_owned(),entry);}
+                i.writes+=1;"stored"},
             Err(_)=>{i.errors+=1;failure},
         }
     }
@@ -310,10 +389,17 @@ impl Binding {
     pub(super) async fn lookup(&self,key:&Key)->Option<Arc<Vec<u8>>> {
         self.lookup_diagnostic(key).await.0
     }
+    pub(super) fn join(&self,key:&Key)->Arc<tokio::sync::Mutex<()>>{
+        let name=self.name(key);
+        let mut flights=self.cache.flights.lock().unwrap();
+        flights.retain(|_,v|v.strong_count()>0);
+        if let Some(flight)=flights.get(&name).and_then(Weak::upgrade){return flight;}
+        let flight=Arc::new(tokio::sync::Mutex::new(()));flights.insert(name,Arc::downgrade(&flight));flight
+    }
     pub(super) async fn lookup_diagnostic(&self,key:&Key)->(Option<Arc<Vec<u8>>>,&'static str) {
         if self.write_only(){return (None,"write_only");}
         let name=self.name(key);let cache=self.cache.clone();
-        let Ok(permit)=cache.io.clone().try_acquire_owned() else{return (None,"io_busy")};
+        let Ok(Ok(permit))=tokio::time::timeout(Duration::from_millis(250),cache.io.clone().acquire_owned()).await else{return (None,"io_busy")};
         tokio::task::spawn_blocking(move||{let _permit=permit;cache.get(&name)}).await.unwrap_or((None,"worker_error"))
     }
     #[cfg(test)]
@@ -325,7 +411,7 @@ impl Binding {
     }
     pub(super) async fn store_with_age_diagnostic(&self,key:&Key,ticket:u64,bytes:Arc<Vec<u8>>,oldest:Option<Instant>)->&'static str {
         let name=self.name(key);let cache=self.cache.clone();
-        let Ok(permit)=cache.io.clone().try_acquire_owned() else{return "io_busy"};
+        let Ok(Ok(permit))=tokio::time::timeout(Duration::from_millis(250),cache.io.clone().acquire_owned()).await else{return "io_busy"};
         tokio::task::spawn_blocking(move||{let _permit=permit;cache.put(&name,ticket,&bytes,oldest)}).await.unwrap_or("worker_error")
     }
     pub(super) async fn forget(&self,key:&Key) {
@@ -341,18 +427,35 @@ impl Binding {
             let _permit=permit;
             let mut i=binding.cache.index.lock().ok()?;
             binding.cache.generation.fetch_add(1,Ordering::Relaxed);
-            let names=i.entries.keys().filter(|n|n.starts_with(binding.scope.as_str())).cloned().collect::<Vec<_>>();
-            let removed=names.iter().filter(|n|binding.cache.delete(&mut i,n)).count();
-            Some((removed,names.len()-removed))
+            if binding.cache.unlimited(){
+                let mut removed=0usize;let mut failed=0usize;
+                for item in fs::read_dir(&binding.cache.root).ok()?{
+                    let item=match item{Ok(item)=>item,Err(_)=>{failed+=1;continue}};
+                    let name=item.file_name();
+                    let Some(name)=name.to_str()else{continue};
+                    if !owned_entry(name)||!name.starts_with(binding.scope.as_str()){continue;}
+                    if binding.cache.entry(&i,name).is_none(){continue;}
+                    if binding.cache.delete(&mut i,name){removed+=1;}else{failed+=1;}
+                }
+                Some((removed,failed))
+            }else{
+                let names=i.entries.keys().filter(|n|n.starts_with(binding.scope.as_str())).cloned().collect::<Vec<_>>();
+                let removed=names.iter().filter(|n|binding.cache.delete(&mut i,n)).count();
+                Some((removed,names.len()-removed))
+            }
         }).await.ok().flatten()
     }
     pub(super) fn stats(&self)->Value {
         let Ok(i)=self.cache.index.try_lock() else {return json!({"mode":self.cache.mode.label(),"enabled":true,"busy":true})};
-        let (entries,bytes)=i.entries.iter().filter(|(n,e)|n.starts_with(self.scope.as_str())&&fresh(e.at,self.cache.ttl))
-            .fold((0usize,0u64),|(n,b),(_,e)|(n+1,b+e.size));
+        let totals=if self.cache.unlimited(){
+            i.scopes.get(&self.scope).copied().or(i.scopes_complete.then_some((0,0)))
+        }else{Some(i.entries.iter().filter(|(n,e)|n.starts_with(self.scope.as_str())&&fresh(e.at,self.cache.ttl))
+            .fold((0usize,0u64),|(n,b),(_,e)|(n+1,b+e.size)))};
         json!({"enabled":true,"mode":self.cache.mode.label(),"ttl_seconds":self.cache.ttl.as_secs(),
-            "quota_bytes":self.cache.quota,"project_entries":entries,"project_bytes":bytes,
-            "managed_bytes":i.bytes,"degraded":self.cache.degraded.load(Ordering::Relaxed),"hits":i.hits,"misses":i.misses,"writes":i.writes,"errors":i.errors})
+            "quota_bytes":if self.cache.unlimited(){None}else{Some(self.cache.quota)},
+            "unlimited":self.cache.unlimited(),"reserve_bytes":self.cache.reserve,
+            "space_skips":i.space_skips,"project_entries":totals.map(|v|v.0),"project_bytes":totals.map(|v|v.1),
+            "managed_entries":i.count,"managed_bytes":i.bytes,"degraded":self.cache.degraded.load(Ordering::Relaxed),"hits":i.hits,"misses":i.misses,"writes":i.writes,"errors":i.errors})
     }
 }
 #[cfg(test)]
@@ -441,6 +544,44 @@ mod tests{
         let c=cache(&path,1024*1024,Duration::from_secs(2),Mode::ReadWrite);
         assert!(bind(&c,'a').lookup(&key(1)).await.is_none());
         assert!(!file.exists());
+    }
+    #[tokio::test]
+    async fn unlimited_disk_retains_beyond_former_entry_limit_without_ram_index(){
+        let d=tempfile::tempdir().unwrap();let path=d.path().join("cache");
+        let ttl=Duration::from_secs(60);
+        let c=Arc::new(DiskCache::open_policy(path.clone(),"test".into(),Mode::ReadWrite,u64::MAX,ttl,Some(0)).unwrap());
+        let b=bind(&c,'a');let data=png();
+        // Prepopulate the actual marked cache on disk (same format/checksum)
+        // without 8200 redundant fsyncs. Startup and lookup are native code.
+        for n in 0..MAX_ENTRIES+3{
+            let name=format!("{}.{}.bin","a".repeat(64),hash(&n.to_le_bytes()));
+            let mut digest=Sha256::new();part(&mut digest,name.as_bytes());digest.update(&*data);
+            let mut payload=digest.finalize().to_vec();payload.extend_from_slice(&data);
+            fs::write(path.join(name),payload).unwrap();
+        }
+        drop((b,c));
+        let c=Arc::new(DiskCache::open_policy(path.clone(),"test".into(),Mode::ReadWrite,u64::MAX,ttl,Some(0)).unwrap());
+        let b=bind(&c,'a');
+        assert_eq!(b.stats()["project_entries"],MAX_ENTRIES+3);
+        assert!(c.index.lock().unwrap().entries.is_empty());
+        for n in [0,MAX_ENTRIES+2]{
+            let name=format!("{}.{}.bin","a".repeat(64),hash(&n.to_le_bytes()));
+            assert_eq!(c.get(&name).0.unwrap().as_ref(),data.as_ref());
+        }
+        b.store(&key(1),b.generation(),data.clone()).await;
+        assert_eq!(b.lookup(&key(1)).await.unwrap().as_ref(),data.as_ref());
+        assert_eq!(b.stats()["project_entries"],MAX_ENTRIES+4);
+        assert!(c.index.lock().unwrap().entries.is_empty());
+        drop((b,c));
+        let c=Arc::new(DiskCache::open_policy(path.clone(),"test".into(),Mode::ReadWrite,u64::MAX,ttl,Some(u64::MAX)).unwrap());
+        let b=bind(&c,'a');
+        assert_eq!(b.store_with_age_diagnostic(&key(2),b.generation(),data.clone(),None).await,"disk_space_reserve");
+        assert_eq!(b.lookup(&key(1)).await.unwrap().as_ref(),data.as_ref());
+        assert_eq!(b.stats()["space_skips"],1);
+        assert_eq!(b.clear().await,Some((MAX_ENTRIES+4,0)));
+        assert_eq!(b.stats()["project_entries"],0);
+        assert!(!free_space_allows(None,5,1));assert!(!free_space_allows(Some(5),5,1));
+        assert!(free_space_allows(Some(6),5,1));assert!(!free_space_allows(Some(u64::MAX),u64::MAX,1));
     }
     #[test]
     fn unmanaged_dir_never_cleaned(){

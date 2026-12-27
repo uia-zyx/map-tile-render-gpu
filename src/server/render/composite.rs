@@ -972,56 +972,92 @@ async fn render_png(
     let (bytes,hit,receipt)=render_png_outcome(s,tile,ids,opts,gpu,overrides,wait,meta_guard,RecoveryMode::default()).await?;
     debug_assert!(receipt.is_none());Ok((bytes,hit))
 }
-/// Only saved active dependencies participate. Unknown raster lineage remains
-/// uncached until its original warp deadline is propagated. Parent-enabled
-/// PostGIS sources use the persisted revision, not the age of the final PNG.
-fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<Option<[u8;32]>,&'static str>{
+/// Saved active dependencies only. A complete immutable generation or a
+/// standalone local TIFF whose revision is checked at lookup and admission
+/// may keep the finished image independently of raw-query/warp cache age.
+/// Mixed mutable PostGIS keeps its oldest actual source deadline.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct FinalLineage{stamp:Option<[u8;32]>,immutable:bool,raster:bool}
+fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,&'static str>{
     use sha2::{Digest,Sha256};
     let mut dependencies=BTreeSet::new();
-    let mut raster=false;
     let scale=super::scale_visibility::xyz(tile.z);
     for &idx in layers{
         let l=&s.layers[idx];let cfg=&l.cfg;
         if cfg.opacity<=0.||tile.z<cfg.min_zoom||tile.z>cfg.max_zoom||!cfg.scale_range().includes(scale){continue;}
         dependencies.insert(idx);
-        raster|=matches!(cfg.kind,Kind::Raster|Kind::Hillshade);
         if let Some(mask)=&cfg.style.spatial_mask{
             for source in mask.sources.iter().filter(|source|source.active(tile.z)){
                 dependencies.insert(*s.ids.get(&source.layer_id).ok_or("mask_dependency_missing")?);
             }
         }
     }
-    if raster&&map_tile_render_gpu::raster_cache::configured(){return Err("raster_source_cache");}
-    if !s.source_cache.parent.enabled(){return Ok(None);}
-    if !dependencies.iter().any(|&i|s.layers[i].dsn.is_some()){
-        // Keep latent-source prefetch alive when this request paints no PostGIS leaf.
-        return if layers.iter().any(|&i|s.layers[i].dsn.is_some()){Err("latent_source_prefetch")}else{Ok(None)};
+    let raster=dependencies.iter().any(|&i|matches!(s.layers[i].cfg.kind,Kind::Raster|Kind::Hillshade));
+    let raster_cached=raster&&map_tile_render_gpu::raster_cache::configured();
+    if raster_cached&&s.disk_tiles.is_none(){return Err("raster_source_cache");}
+    let raster_versioned=raster_cached;
+    let postgis=dependencies.iter().any(|&i|s.layers[i].dsn.is_some());
+    let parent=s.source_cache.parent.enabled();
+    let exact=s.source_cache.parent.exact_enabled();
+    // Managed exact results have their own persistent revision even when
+    // speculative parent coverage is OFF. An attestation mismatch must
+    // never fall through to an unversioned legacy PNG.
+    let managed_source=dependencies.iter().any(|&i|source_cache::managed_regional_source(&s.layers[i]).is_some());
+    if dependencies.iter().any(|&i|source_cache::managed_regional_source(&s.layers[i]).is_some()&&source_cache::managed_regional_generation(&s.layers[i]).is_none()){
+        return Err("managed_attestation_missing");
     }
-    if raster{return Err("mixed_raster_lineage");}
-    if !s.source_cache.final_cache_readable(){return Err("raw_cache_not_readable");}
+    let exact_managed=exact&&managed_source;
+    let versioned_postgis=parent||exact_managed;
+    let legacy=FinalLineage{stamp:None,immutable:false,raster:false};
+    if !versioned_postgis&&!raster_versioned{return Ok(legacy);}
+    if !postgis&&!raster_versioned{
+        // Keep latent-source prefetch alive when this request paints no PostGIS leaf.
+        return if layers.iter().any(|&i|s.layers[i].dsn.is_some()){Err("latent_source_prefetch")}else{Ok(legacy)};
+    }
+    // A raster with no source revision contract must not extend parent PNGs.
+    if raster&&!raster_versioned{return Err("mixed_raster_lineage");}
+    if postgis&&(!versioned_postgis||!s.source_cache.final_cache_readable()){return Err("raw_cache_not_readable");}
     if dependencies.iter().any(|&i|s.layers[i].cfg.vector_mbtiles.is_some()){return Err("mbtiles_lineage");}
-    let policy=s.source_cache.parent.final_policy().ok_or("parent_policy_unavailable")?;
     let mut h=Sha256::new();
-    h.update(b"composite-parent-source-v2");
+    h.update(b"composite-source-lineage-v4");
     h.update(s.source_cache.source_epoch());
-    h.update(s.source_cache.final_cache_generation().to_le_bytes());
+    // The persistent source revision fences cache identity across restart.
+    // The process-local generation is checked separately during a request.
     h.update(s.source_cache.ttl().as_secs().to_le_bytes());
-    if s.source_cache.parent.exact_enabled(){h.update(s.source_cache.parent.exact_ttl().as_secs().to_le_bytes());}
+    if postgis{
+        h.update([u8::from(parent),u8::from(exact)]);
+        if parent{let policy=s.source_cache.parent.final_policy().ok_or("parent_policy_unavailable")?;
+            h.update(serde_json::to_vec(&policy).map_err(|_|"stamp_encoding")?);}
+        if exact{h.update(s.source_cache.parent.exact_ttl().as_secs().to_le_bytes());}
+    }
     h.update(s.disk_tiles.as_ref().map_or(0,|disk|disk.ttl().as_secs()).to_le_bytes());
-    h.update(serde_json::to_vec(&policy).map_err(|_|"stamp_encoding")?);
+    if raster_versioned{
+        h.update(std::env::var("MAP_RASTER_SOURCE_CACHE_EPOCH").unwrap_or_default().as_bytes());
+    }
+    let mut immutable=true;
     for idx in dependencies{
         let l=&s.layers[idx];
+        if matches!(l.cfg.kind,Kind::Raster|Kind::Hillshade){
+            // Exact raw/derived raster reads already fence this same TIFF
+            // revision. Sidecars, remote/unsupported files fail closed.
+            let path=l.cfg.path.as_ref().ok_or("raster_revision_unavailable")?
+                .canonicalize().map_err(|_|"raster_revision_unavailable")?;
+            if !std::fs::metadata(&path).is_ok_and(|meta|meta.is_file()&&meta.len()>0){return Err("raster_revision_unavailable");}
+            let revision=map_tile_render_gpu::raster_cache::revision(&path).ok_or("raster_revision_unavailable")?;
+            h.update((idx as u64).to_le_bytes());
+            h.update(revision.as_bytes());
+        }
         if l.dsn.is_none(){continue;}
         let identity=s.source_identities[idx].ok_or("source_identity_missing")?;
         h.update((idx as u64).to_le_bytes());h.update(identity.source);h.update(identity.filter);
         h.update(s.source_cache.parent.final_source_revision(s,identity).ok_or("parent_revision_unavailable")?.to_le_bytes());
-        // A managed import changes generation, not tables in place. The
-        // launcher's active pointer must still match at lookup and admission.
+        if exact{h.update(s.source_cache.parent.final_exact_revision(s,identity).ok_or("exact_revision_unavailable")?.to_le_bytes());}
         let managed=source_cache::managed_regional_generation(l);
         if source_cache::managed_regional_source(l).is_some()&&managed.is_none(){return Err("managed_attestation_missing");}
+        immutable &= managed.is_some();
         h.update(serde_json::to_vec(&managed).map_err(|_|"stamp_encoding")?);
     }
-    Ok(Some(h.finalize().into()))
+    Ok(FinalLineage{stamp:Some(h.finalize().into()),immutable,raster:raster_versioned})
 }
 
 /// Encode a deadline in the existing age-based bounded memory/disk cache.
@@ -1038,12 +1074,14 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     let layers = indices(s, ids)?;
     let policy=if overrides.is_empty(){final_source_stamp(s,tile,&layers)}else{Err("draft_override")};
     let policy_reason=policy.err().unwrap_or("eligible");
-    let stamp=policy.ok().flatten();
-    let key=policy.ok().map(|source_stamp|tile_cache::Key::Composite{
+    let lineage_policy=policy.ok();
+    let stamp=lineage_policy.and_then(|p|p.stamp);
+    let key=lineage_policy.map(|p|tile_cache::Key::Composite{
         tile,gpu,layers:layers.clone(),priorities:opts.priorities.clone(),
-        buffer_bits:opts.buffer.to_bits(),source_stamp,
+        buffer_bits:opts.buffer.to_bits(),source_stamp:p.stamp,
     });
-    let current_stamp=||stamp.is_none()||final_source_stamp(s,tile,&layers)==Ok(stamp);
+    let request_generation=s.source_cache.final_cache_generation();
+    let current_stamp=||stamp.is_none()||(s.source_cache.final_cache_generation()==request_generation&&final_source_stamp(s,tile,&layers).ok()==lineage_policy);
     let debug=tracing::enabled!(target:observability::TARGET,tracing::Level::DEBUG);
     let key_id=if debug{key.as_ref().map_or(0,|k|s.disk_tiles.as_ref().map_or_else(||observability::opaque_cache_key(&(Arc::as_ptr(s) as usize,k)),|disk|disk.diagnostic_key(k)))}else{0};
     // The full cache key deliberately includes more than XYZ and layer count.
@@ -1057,7 +1095,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     let source_stamp_id=if debug{stamp.as_ref().map_or(0,observability::opaque_cache_key)}else{0};
     let source_generation=s.source_cache.final_cache_generation();
     let layer_count=layers.len();let draft_count=overrides.len();
-    let lineage=if stamp.is_some(){"parent"}else if key.is_some(){"legacy"}else{"none"};
+    let lineage=if lineage_policy.is_some_and(|p|p.immutable&&p.raster){"immutable_raster"}else if lineage_policy.is_some_and(|p|p.immutable){"immutable_generation"}else if stamp.is_some(){"parent"}else if key.is_some(){"legacy"}else{"none"};
     let cache_level=if s.disk_tiles.is_some(){"disk"}else{"ram"};
     let cache_ttl=if let Some(disk)=&s.disk_tiles{disk.ttl().as_secs()}else{s.cache.lock().unwrap().ttl().as_secs()};
     let raw_ttl=s.source_cache.ttl().as_secs();
@@ -1069,6 +1107,16 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     };
     if stamp.is_some(){recovery.track_source_age=true;}
     let persistent=key.as_ref().and_then(|k|s.disk_tiles.as_ref().map(|disk|(disk,k)));
+    // A long PNG TTL must never grant mutable legacy PostGIS a long data
+    // lifetime simply because the operator disabled the parent cache.
+    let scale=super::scale_visibility::xyz(tile.z);
+    let legacy_mutable=stamp.is_none()&&persistent.is_some()&&layers.iter().any(|&i|{
+        let l=&s.layers[i];let c=&l.cfg;
+        c.opacity>0.&&(c.min_zoom..=c.max_zoom).contains(&tile.z)&&c.scale_range().includes(scale)&&
+            (l.dsn.is_some()||c.style.spatial_mask.as_ref().is_some_and(|mask|mask.sources.iter().any(|source|
+                source.active(tile.z)&&s.ids.get(&source.layer_id).is_some_and(|&idx|s.layers[idx].dsn.is_some()))))
+    });
+    if legacy_mutable{recovery.track_source_age=true;}
     let write_only=(key.is_some() && s.project_slug.is_some() && s.disk_write_only)||persistent.is_some_and(|(disk,_)|disk.write_only());
     if write_only{recovery.fresh=true;}
     let speculative=super::admission::is_prefetch();
@@ -1088,6 +1136,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
             if current_stamp(){
                 trace_lookup("hit","hit","initial");
                 tracing::debug!(target: observability::TARGET,request_id=observability::request_id(),stage="composite_cache",outcome="hit",duration_ms=ms(cache_started.elapsed()),"stage");
+                if !speculative{super::parent_vector_cache::ParentCache::schedule_background(s,tile);}
                 return Ok((data,true,None));
             }
             trace_lookup("miss","source_revision_changed","initial");
@@ -1095,6 +1144,24 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         else{trace_lookup("miss",reason,"initial");}
     }else{trace_lookup("bypass",if write_only{"write_only"}else{"fresh"},"initial");}
     tracing::debug!(target: observability::TARGET,request_id=observability::request_id(),stage="composite_cache",outcome=if recovery.fresh||key.is_none(){"bypass"}else{"miss"},duration_ms=ms(cache_started.elapsed()),"stage");
+    // Bound duplicate complete-PNG work across render + atomic disk
+    // admission. Foreground joins an existing same-key flight, rather than
+    // reopening SQL while the first renderer is writing. Speculation never
+    // waits for a foreground flight: it yields immediately.
+    let flight=persistent.map(|(disk,k)|disk.join(k));
+    let _flight_guard=if let Some(flight)=flight.as_ref(){
+        Some(if speculative{
+            flight.try_lock().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"shared renderer busy; retry".into()))?
+        }else{
+            tokio::time::timeout(std::time::Duration::from_secs(60),flight.lock()).await
+                .map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"shared renderer busy; retry".into()))?
+        })
+    }else{None};
+    if !recovery.fresh{
+        if let Some(data)=fresh_png(s,key.as_ref()).await.0.filter(|_|current_stamp()){
+            trace_lookup("hit","hit","after_key_flight");if !speculative{super::parent_vector_cache::ParentCache::schedule_background(s,tile);}return Ok((data,true,None));
+        }
+    }
     // Saved composite ZIP already waits for the bounded shared work slot;
     // interactive requests retain immediate busy rejection and 60s timeout.
     let queue=observability::Stage::start("composite_queue");
@@ -1115,7 +1182,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     queue.finish("ok");
     // A previous request may have populated the cache while we waited.
     if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await.0.filter(|_|current_stamp()){
-        trace_lookup("hit","hit","after_queue");return Ok((data,true,None));
+        trace_lookup("hit","hit","after_queue");if !speculative{super::parent_vector_cache::ParentCache::schedule_background(s,tile);}return Ok((data,true,None));
     }}
     if recovery.fresh {if let Some(k)=key.as_ref(){s.cache.lock().unwrap().remove(k);}
         if let Some((disk,k))=persistent{disk.forget(k).await;}
@@ -1174,6 +1241,16 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
             // not admit an old image into the new generation.
             reason=if recovery.fresh{"fresh_source"}
             else if !current_stamp(){"source_revision_changed"}
+            // Source data is immutable for the verified revision. The
+            // finished PNG's own lifetime is independent of RAM/query/warp
+            // expiry; do not extend any mutable source's earliest deadline.
+            else if lineage_policy.is_some_and(|p|p.immutable){
+                if let (Some((disk,k)),Some(ticket))=(persistent,ticket){
+                    disk.store_with_age_diagnostic(k,ticket,bytes.clone(),None).await
+                }else if let Some(key)=key{
+                    s.cache.lock().unwrap().put_at_diagnostic(key,bytes.clone(),Instant::now())
+                }else{"no_key"}
+            }
             else if let Some(deadline)=source_deadline{
                 if let (Some((disk,k)),Some(ticket))=(persistent,ticket){
                     if let Some(at)=cache_time_for_deadline(deadline,disk.ttl()){
@@ -1185,7 +1262,18 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
                     else{"source_deadline_expired"}
                 }else{"no_key"}
             }else{"source_deadline_missing"};
-        }else if let (Some((disk,k)),Some(ticket))=(persistent,ticket){reason=disk.store_with_age_diagnostic(k,ticket,bytes.clone(),oldest_query_hit).await;}
+        }else if let (Some((disk,k)),Some(ticket))=(persistent,ticket){
+            reason=if legacy_mutable{
+                if let Some(deadline)=source_deadline{
+                    if let Some(at)=cache_time_for_deadline(deadline,disk.ttl()){
+                        // Preserve the original query-age contract as well as
+                        // capping longer disk TTLs at the mutable deadline.
+                        let at=oldest_query_hit.map_or(at,|oldest|oldest.min(at));
+                        disk.store_with_age_diagnostic(k,ticket,bytes.clone(),Some(at)).await
+                    }else{"source_deadline_expired"}
+                }else{"source_deadline_missing"}
+            }else{disk.store_with_age_diagnostic(k,ticket,bytes.clone(),oldest_query_hit).await};
+        }
         else if let Some(key)=key{reason=s.cache.lock().unwrap().put_at_diagnostic(key,bytes.clone(),Instant::now());}
         else{reason=policy_reason;}
         trace_admission(if reason=="stored"{"stored"}else{"skipped"},reason,bytes.len(),remaining_ms);

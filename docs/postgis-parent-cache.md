@@ -16,8 +16,10 @@ are not painted at z14. Sources not successfully prepared are loaded on demand.
 
 Only native EPSG:4326/3857 without configured SQL simplification is eligible.
 Each accepted block is bounded to 8,000 features, 6 MiB SQL response and
-8 MiB compact indexed representation, 32 entries / 16 MiB per scope and
-32 MiB shared source-cache budget. The immutable encoded native envelopes
+8 MiB compact indexed representation, 32 RAM entries per scope, and a bounded
+RAM byte budget of 16 MiB up to 128 MiB depending on the shared source-cache
+budget. The regional Compose defaults derive bounded RAM budgets from effective
+container memory; exceeding RAM capacity never deletes durable disk blocks. The immutable encoded native envelopes
 are indexed by xmin. Child selection is exact only where each eligible
 geometry envelope is wholly inside the query rectangle or definitely
 disjoint, or the native 2D topology proof below succeeds. Numerical ambiguity,
@@ -25,8 +27,8 @@ invalid/unsupported geometry and exceeded proof budgets use exact SQL.
 A request whose query rectangle equals the original parent coverage needs
 no further spatial predicate. No approximation or clipping of rounded
 GeoJSON is used to infer child membership. Raw parent query failure or
-density overflow never creates a usable cache entry. TTL bounds data age;
-explicit fresh render invalidates the source generation and its parent blocks. Project snapshots
+density overflow never creates a usable cache entry. Mutable source TTL bounds data age; attested immutable managed blocks in
+unlimited storage follow generation instead. An explicit fresh render invalidates the source generation and its parent blocks. Project snapshots
 isolate source identities, roles and filters. No SQL or secrets in cache stats.
 
 ## Persistent source data (disk first)
@@ -39,7 +41,7 @@ root operator deployment must set a data revision. `MAP_POSTGIS_PARENT_DISK_DIR`
 defaults in Compose to `/app/store/cache/vector-parent-v1`, backed by
 `store/cache/` or `examples/store/cache/` on the host. A private managed
 child directory (0700), one process lock and `MAP_POSTGIS_PARENT_DISK_MAX_MIB`
-(512 default, 16–16384) protect the store. Public viewer mode disables it.
+(root 512 MiB default, finite 16–16384 MiB or `unlimited` in the regional example) protect the store. Unlimited disk uses checked source/hash shards without a per-block startup RAM index, and the same free-space reserve as exact vectors; low/unknown space skips new admission. Public viewer mode disables it.
 Unavailable or unsafe directory means online queries, not a misleading RAM-only
 cache. No raw connection string or credential is in the filenames or metadata.
 
@@ -48,18 +50,18 @@ bound to the project/source/typed-filter/parent/data-epoch/revision identity.
 A block is atomically committed and synced **before** admission to RAM. A cold
 process reads and verifies the disk block, reconstructs the native envelope
 index and retains it in bounded RAM; RAM eviction never removes its disk file.
-Disk quota is global; least-recently-used managed files evict independently.
+Finite disk quota uses least-recently-used managed files; unlimited mode does not evict based on a fixed byte/entry quota.
 A refresh writes and syncs a source generation tombstone **before** deleting
 old files, so an old query cannot refill its former generation even after a
 restart. Existing project query-cache clear also clears this source's parent
 blocks. An explicit fresh render bypasses and invalidates raw blocks. Changed
 static filters/source identity miss; paint/text edits keep the same raw source
-identity. TTL uses the original source read, never the latest disk access.
+identity. Mutable TTL uses the original source read, never the latest disk access. The launcher-attested imported generation is immutable: its complete managed parent remains valid until generation/source/filter changes or explicit invalidation, even after cold restart and short RAM expiry.
 
 The health response `postgis_query_cache.parent` includes RAM/disk counters,
 quota, parent band and the most recent parent coverage report for **all**
 enabled eligible vector layers (ready/pending/unsupported/fallback). The
-report is one parent tile, not a territory-wide readiness claim. Each ready
+report is one parent tile, not a territory-wide readiness claim. In background mode older queued regions may fill on disk without replacing the latest interactive band in the report. Each ready
 row retains the verified original source timestamp and disk entry identity;
 TTL expiry, source revision change, managed disk eviction or file metadata
 change makes it pending. Hot RAM reads do not reload block bytes, but verify
@@ -77,15 +79,14 @@ are dense or unavailable. A ready raw block is not a guarantee that every
 child intersection is locally provable; such a child uses exact SQL and the
 coverage row identifies that reason.
 
-Ordinary exact query result cache remains independently configurable. In
-this persistent stage parent mode deliberately bypasses derived RAM and disk
-PNG caches for mixed/PostGIS projects (no source age extension or previous
-paint-revision artifact). Pure raster/local/drawing projects without PostGIS
-keep their existing PNG caches. Managed drawing create/append retains only
-independent raw PostGIS source cache; drawing scenes and project/PNG revision
-remain freshly built. Default mode is unchanged. The parent hit propagates original source age via
-the existing render lineage hook; enabling persisted final PNGs with parent
-blocks requires testing all lineage paths, including standalone layers.
+Ordinary exact query-result disk cache is independent of parent-cache policy.
+Managed exact blocks can remain durable with parent probes `off`. Complete
+saved PNGs use persistent source/filter and parent/exact generation revisions;
+external mutable PostGIS keeps the earliest actual source deadline, whereas
+attested immutable imported generations can retain completed PNGs for their
+configured separate TTL (regional default 24h). Project/style/drawing changes
+rotate the saved PNG scope. Draft/partial/error results are not persistent
+PNG hits. See [complete PNG cache](COMPOSITE_CACHE.md).
 
 ## Native line/polygon crossing proof (v2 parent payload)
 
@@ -210,8 +211,7 @@ path. The historical eager policy retains its explicit band-fill behavior.
 
 At most 24 deterministic nearby/ancestor keys are considered, and at most
 two existing blocks read. A source with no indexed on-disk files skips this
-search entirely. Negative parent/exact disk lookups return from the in-memory
-index without acquiring a disk worker or opening a file. Positive results
+search entirely. Finite-quota negative lookups can use the in-memory index; unlimited storage checks only the bounded deterministic shard paths without scanning the corpus. Positive results
 still undergo source timestamp, revision, checksum and file validations.
 No decoded scene or raw block quota is expanded, and mutable source TTL and
 fresh invalidation remain unchanged.
@@ -221,3 +221,40 @@ Health adds `region_reuse_candidates`, `region_reuse_hits`,
 proof that the database or disk cache failed: the next exact native query
 remains authoritative. Large dense regions that cannot fit a complete bounded
 block still take the existing exact child path.
+
+
+## Background-mode visible pyramid warming
+
+With `MAP_POSTGIS_PARENT_INTERACTIVE_POLICY=background`, foreground rendering
+uses ready raw blocks or exact child SQL; it never waits for a new parent
+probe. Successful viewport tiles, including final-PNG hits, now enqueue a
+bounded recent demand keyed by the project snapshot and its parent z/x/y
+region. Multiple viewport tiles for the same parent coalesce. A single
+process-wide worker holds at most eight pending regions, one native source
+query at a time, and waits for 100 ms of continuous foreground idle before
+attempting a fill. Each recent region is drained across its distinct
+full source/filter/revision block identities (maximum 64 attempts and 45 s
+since last demand). The queue holds only weak project references. An older
+snapshot cannot replace the saved project's current coverage plan.
+
+Every source query keeps the existing 1.5 s background deadline and bounded
+shared source permit. New foreground work interrupts it within the 25 ms
+poll interval; interruption is not a permanent source error or complete
+block. A successful complete block is atomically committed to the existing
+parent disk index before RAM admission. Per-block single-flight still
+prevents duplicate native fetches; density/byte/proof failures retain exact
+SQL fallback. No new DB tables, indexes, MBTiles migration or reimport.
+The parent key already binds z/x/y, native coverage halo, source/filter,
+data generation and geometry tolerance: a ready z14 block can serve z15–20
+where exact membership is proven. Latent higher-zoom layers **within the
+configured band** are included. Lower-band or density-split coverage does
+not imply all descendants are ready.
+
+Health adds `background_enqueued`, `background_coalesced`, `background_evicted`,
+`background_preempted`, `background_drained` and queue/attempt/age limits.
+Debug `parent_background_attempt` records parent z/x/y, safe layer id,
+elapsed and outcome (ready/rejected/timeout/preempted). A burst should drain
+multiple eligible layers once quiet, not one attempted layer then silently
+forget the rest. The bounded queue is demand-driven, not a whole-world bulk
+pre-render; request new regions to prepare them. Disk TTL/quota and source
+revision checks still apply independently.

@@ -81,8 +81,9 @@ examples/.env (or root .env for the main Compose):
 ```dotenv
 MAP_DISK_TILE_CACHE_MODE=read-write
 MAP_DISK_TILE_CACHE_EPOCH=dataset-v1
-MAP_DISK_TILE_CACHE_MAX_MIB=512
-MAP_DISK_TILE_CACHE_TTL_SECS=30
+MAP_DISK_TILE_CACHE_MAX_MIB=unlimited
+MAP_DISK_TILE_CACHE_RESERVE_MIB=5120
+MAP_DISK_TILE_CACHE_TTL_SECS=86400
 ```
 
 Restart/recreate only the renderer; no PBF import is needed. The Compose default

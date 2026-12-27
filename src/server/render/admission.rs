@@ -96,6 +96,9 @@ impl ResourceLimit{
         Self{cpus:cpus.max(1),memory_mib,cgroup_seen}
     }
 }
+/// Shared effective container RAM detector for bounded cache sizing. Never
+/// size from an unlimited cgroup sentinel or the physical host alone.
+pub(super) fn cache_memory_mib()->Option<u64>{ResourceLimit::detect().memory_mib}
 #[derive(Clone, Copy, Debug)]
 struct Config { active: usize, queued: usize, wait: Duration, burst: usize, source_fanout: Option<usize>,resources:Option<ResourceLimit> }
 impl Config{fn initial(self)->usize{if self.resources.is_some(){self.active.min(2)}else{self.active}}}
@@ -398,6 +401,11 @@ pub(crate) fn is_prefetch()->bool{
     ACTIVE_LEASE.try_with(|lease|lease.class==Class::Prefetch).unwrap_or(false)
         ||INHERITED_PREFETCH.try_with(|v|*v).unwrap_or(false)
 }
+/// Only a real interactive HTTP render may advertise viewport demand. Bulk
+/// exports and speculative PNG tasks must not enqueue parent warming work.
+pub(crate) fn is_interactive_render()->bool{
+    ACTIVE_LEASE.try_with(|lease|lease.class==Class::Interactive).unwrap_or(false)
+}
 /// Tokio-spawned source jobs do not inherit task-local admission context.
 /// Propagate only the speculative bit into those independent source jobs;
 /// keep eager parent SQL and nested warmup disabled even inside their tasks.
@@ -614,6 +622,7 @@ mod tests {
         let spec=q.acquire(Class::Prefetch).await.unwrap();
         ACTIVE_LEASE.scope(spec,async{
             assert!(is_prefetch());
+            assert!(!is_interactive_render());
             // A plain spawn loses task-local state, the actual composite
             // vector-source wrapper must retain it and suppress parent SQL.
             assert!(!tokio::spawn(async{is_prefetch()}).await.unwrap());
@@ -622,6 +631,7 @@ mod tests {
         assert_eq!(q.snapshot()["active_prefetch"],0);
         let visible=q.acquire(Class::Interactive).await.unwrap();
         ACTIVE_LEASE.scope(visible,async{
+            assert!(is_interactive_render());
             assert!(!tokio::spawn(inherited_prefetch(async{is_prefetch()})).await.unwrap());
         }).await;
         assert_eq!(q.snapshot()["active"],0);

@@ -30,17 +30,23 @@ try{
  const evaluate=async expression=>{const r=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description??r.exceptionDetails.text);return r.result.value;};
  await send('Page.enable');await send('Runtime.enable');
  await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
- await send('Page.addScriptToEvaluateOnNewDocument',{source:`window.__tiles=[];const nativeFetch=window.fetch;window.fetch=async function(input,init){
+ await send('Page.addScriptToEvaluateOnNewDocument',{source:`window.__tiles=[];window.__holdNextSpec=false;const nativeFetch=window.fetch;window.fetch=async function(input,init){
   if(!String(input).includes('/composite/'))return nativeFetch.apply(this,arguments);
   const entry={url:String(input),body:init?.body??null,prefetch:new Headers(init?.headers).get('x-map-prefetch')==='1',start:performance.now()};
-  window.__tiles.push(entry);try{const r=await nativeFetch.apply(this,arguments);entry.status=r.status;entry.cache=r.headers.get('x-map-cache');entry.partial=r.headers.get('x-map-partial');return r;}
+  window.__tiles.push(entry);if(entry.prefetch&&window.__holdNextSpec){window.__holdNextSpec=false;entry.held=true;init.signal?.addEventListener('abort',()=>entry.aborted=true,{once:true});}
+  try{const r=await nativeFetch.apply(this,arguments);if(entry.held)await new Promise((resolve,reject)=>{
+    const timer=setTimeout(resolve,3000);const abort=()=>{clearTimeout(timer);reject(new DOMException('Aborted','AbortError'));};
+    if(init.signal?.aborted)abort();else init.signal?.addEventListener('abort',abort,{once:true});
+  });entry.status=r.status;entry.cache=r.headers.get('x-map-cache');entry.partial=r.headers.get('x-map-partial');return r;}
   catch(e){entry.status='cancel';throw e;}finally{entry.end=performance.now();}
  };`});
  await send('Page.navigate',{url:base+'/studio?lang=en'});
  const events=()=>evaluate('window.__tiles');
  const idle=()=>evaluate('window.__tiles.length>0&&window.__tiles.every(x=>x.end!==undefined)&&!document.querySelector("#tileStatus .spinning")');
- await wait(idle,'initial visible tiles');await sleep(900);
- let first=await events();assert.ok(first.some(x=>!x.prefetch&&x.status===200));assert.equal(first.filter(x=>x.prefetch).length,0,'cold start has no direction');
+ await wait(idle,'initial visible tiles');await sleep(4000);await wait(idle,'initial idle prediction');
+ let first=await events();assert.ok(first.some(x=>!x.prefetch&&x.status===200));
+ assert.ok(first.filter(x=>x.prefetch).length<=5,'bounded initialization after visible completion');
+ for(const spec of first.filter(x=>x.prefetch))assert.ok(!first.some(v=>!v.prefetch&&v.start<spec.start&&(v.end??Infinity)>spec.start),'cold visible requests always precede speculation');
  const drag=async delta=>{
   const r=await evaluate('(()=>{const r=document.querySelector("#map").getBoundingClientRect();return {x:r.x+r.width*.65,y:r.y+r.height*.5,width:r.width};})()');
   assert.ok(r.width>420,'map canvas width');
@@ -53,9 +59,9 @@ try{
  const initialCount=first.length;
  await drag(-300);
  await wait(async()=>{const e=await events();return e.slice(initialCount).some(x=>x.prefetch&&x.status===200&&x.partial!=='true');},'first successful directional tile');
- await wait(idle,'settled prefetch batch');await sleep(900);
+ await wait(idle,'settled prefetch batch');await sleep(3500);
  const after=await events(),batch=after.slice(initialCount).filter(x=>x.prefetch&&x.status===200);
- assert.ok(batch.length>=1&&batch.length<=4,'max four successful speculative tiles');
+ assert.ok(batch.length>=1&&batch.length<=5,'max five successful speculative tiles');
  for(const spec of batch){
   assert.ok(!after.some(v=>!v.prefetch&&v.start<spec.start&&(v.end??Infinity)>spec.start),'visible requests precede speculation');
  }
@@ -65,7 +71,30 @@ try{
  const hit=await wait(async()=>{
   const e=await events();return e.slice(beforePan).find(v=>!v.prefetch&&v.status===200&&v.cache==='HIT'&&batch.some(p=>sameKey(p,v)));
  },'ordinary visible PNG HIT from predicted tile');
+ // Verify a predicted zoom increase enters normal visible rendering.
+ const coord=v=>{const m=v.url.match(/\/composite\/(\d+)\/(\d+)\/(\d+)\.png/);return m?m.slice(1).map(Number):[];};
+ const zoom=await evaluate('Number(document.querySelector("#zoomLabel").textContent.slice(1))');
+ const panBatch=after.slice(initialCount).filter(x=>x.prefetch&&x.status===200);
+ assert.ok(panBatch.some(v=>coord(v)[0]===zoom+1),'focal adjacent zoom predicted');
+ assert.ok(panBatch.filter(v=>coord(v)[0]===zoom).length>=2,'multiple same-zoom direction predictions');
+ await sleep(3500);await wait(idle,'second pan idle');
+ const beforeZoom=await events();
+ const focal=beforeZoom.slice(beforePan).filter(v=>v.prefetch&&v.status===200&&coord(v)[0]===zoom+1);
+ assert.ok(focal.length,'focal tile for second viewport');
+ await evaluate(`document.querySelector('button[aria-label="Zoom in"]').click()`);
+ const zoomHit=await wait(async()=>{const e=await events();return e.slice(beforeZoom.length).find(v=>!v.prefetch&&v.status===200&&v.cache==='HIT'&&focal.some(p=>sameKey(p,v)));},'visible PNG HIT from predicted zoom');
+ await sleep(3500);await wait(idle,'zoom settled');
+ // Hold the response of one real speculative HTTP request to guarantee
+ // that a new real pan interrupts an unsettled browser fetch. Ordinary
+ // visible responses are never artificially delayed by this test hook.
+ await evaluate('window.__holdNextSpec=true');const beforeCancel=(await events()).length;
+ await drag(300);const held=await wait(async()=>{const e=await events();return e.slice(beforeCancel).find(v=>v.held&&v.end===undefined);},'unsettled speculative request');
+ await drag(-300);
+ await wait(async()=>{const e=await events();return e.find(v=>v.held&&v.start===held.start&&v.aborted&&v.status==='cancel');},'visible pan aborts speculation');
+ await sleep(3500);await wait(idle,'canceled pan settled');
+ const all=await events();for(const spec of all.filter(v=>v.prefetch))assert.ok(!all.some(v=>v.prefetch&&v!==spec&&v.start<spec.start&&(v.end??Infinity)>spec.start),'single speculative fetch');
  assert.equal(errors.length,0,errors.join('\n'));
+ console.log('PREDICTIVE ZOOM HIT',zoomHit.url,'visible ms',(zoomHit.end-zoomHit.start).toFixed(2));
  const predicted=batch.find(p=>sameKey(p,hit));
  console.log('DIRECTIONAL BROWSER PASS: initial visible',first.filter(x=>!x.prefetch).length,'speculative',batch.length,'visible cache HIT',hit.url,'prefill ms',(predicted.end-predicted.start).toFixed(2),'visible ms',(hit.end-hit.start).toFixed(2));
 }catch(e){console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await sleep(150);await rm(profile,{recursive:true,force:true}).catch(()=>{});}

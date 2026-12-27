@@ -160,3 +160,40 @@ resource bounds, current limit and adaptive increases/decreases. No DSN
 or SQL values are exposed. Enable auto only after measuring the same workload
 on the actual target container; the default remains fixed two until broader
 high-core native benchmarks show a benefit.
+
+
+## Durable regional vector storage (disk primary)
+
+For an imported, launcher-validated immutable regional generation the example
+uses `MAP_POSTGIS_EXACT_DISK=1`, `MAP_POSTGIS_EXACT_DISK_MAX_MIB=unlimited`
+and `MAP_POSTGIS_EXACT_DISK_TTL_SECS=unlimited`: the exact BBOX/attribute
+result remains valid until source generation/epoch/filter/query contract or
+explicit source refresh changes. Turning speculative parent caching off does
+not disable exact disk. Mutable/external PostGIS sources keep the short RAM TTL
+and do not receive indefinite exact storage. A numeric exact TTL remains
+available.
+
+Unlimited disk mode does not evict by a fixed file count or enumerate all
+results on startup. It uses private source-hash/key-sharded paths, checksums,
+revision tombstones, atomic writes and the physical free-space reserve
+(`MAP_POSTGIS_EXACT_DISK_RESERVE_MIB`, default 5120, minimum 256 MiB).
+Existing flat-format exact files remain readable when their identity matches.
+Health reports `index_mode=direct_sharded`, a bounded verified metadata count,
+session writes/bytes and available bytes; total entries/bytes are intentionally
+null rather than requiring an unbounded directory scan. Explicit finite disk
+quota retains the previous bounded flat LRU format.
+
+Regional parent disk also defaults to unlimited physical reserve; managed
+parent keys have a distinct immutable suffix, mutable parent data retain
+the configured parent TTL. Existing raw GEOS/exact coverage proofs remain.
+Read workers (4) and exact write workers (2) wait on separate bounded
+semaphores rather than silently dropping a busy disk operation. Distinct
+writes stage in parallel; per-key source singleflight spans SQL through the
+durable commit, while atomic revision fencing prevents stale writes.
+
+Example RAM cache quotas now default to `auto`: at most 1/32 of effective
+container memory (8–1024 MiB global, source/project quotas bounded within),
+with short-lived hot promotion of previously verified disk results. Original
+SQL time is preserved; finite source expiry cannot be renewed by RAM promotion.
+Explicit numeric settings remain accepted. Large uncached/partial source reads
+retain existing safety bounds; this is not unlimited per-query memory.

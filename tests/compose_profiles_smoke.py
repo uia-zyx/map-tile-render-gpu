@@ -313,19 +313,19 @@ regional=clean_config(example/"compose.yml","--env-file",str(example/".env"),"--
 regional_import=clean_config(example/"compose.import.yml","--env-file",str(example/".env"))
 assert regional_import["services"]["db"]==regional["services"]["db"]
 assert regional_import["name"]==regional["name"]=="map-regional" and regional_import["volumes"]==regional["volumes"] and regional_import["networks"]==regional["networks"]
-regional_expected={"MAP_LOG_LEVEL":"debug","MAP_LOG_FORMAT":"json","MAP_POSTGIS_QUERY_CACHE_TTL_SECS":"30","MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB":"128",
-    "MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB":"32","MAP_POSTGIS_SCENE_CACHE_MIB":"24","MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB":"16","MAP_POSTGIS_QUERY_CACHE_DISK_MISS_REUSE":"1",
-    "MAP_DISK_TILE_CACHE_MODE":"read-write","MAP_DISK_TILE_CACHE_DIR":"/app/store/cache/tile-png-v1","MAP_DISK_TILE_CACHE_MAX_MIB":"2048","MAP_DISK_TILE_CACHE_TTL_SECS":"300",
-    "MAP_POSTGIS_PARENT_ZOOM":"1,4,8,12,16","MAP_POSTGIS_PARENT_DISK_MAX_MIB":"4096","MAP_RASTER_SOURCE_CACHE_DIR":"/app/store/cache/raster-source-v1","MAP_RASTER_SOURCE_CACHE_MAX_MIB":"2048",
+regional_expected={"MAP_LOG_LEVEL":"debug","MAP_LOG_FORMAT":"json","MAP_POSTGIS_QUERY_CACHE_TTL_SECS":"30","MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB":"auto",
+    "MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB":"auto","MAP_POSTGIS_SCENE_CACHE_MIB":"auto","MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB":"auto","MAP_POSTGIS_QUERY_CACHE_DISK_MISS_REUSE":"1",
+    "MAP_DISK_TILE_CACHE_MODE":"read-write","MAP_DISK_TILE_CACHE_DIR":"/app/store/cache/tile-png-v1","MAP_DISK_TILE_CACHE_MAX_MIB":"unlimited","MAP_DISK_TILE_CACHE_RESERVE_MIB":"5120","MAP_DISK_TILE_CACHE_TTL_SECS":"86400",
+    "MAP_POSTGIS_PARENT_ZOOM":"1,4,8,12,16","MAP_POSTGIS_PARENT_DISK_MAX_MIB":"unlimited","MAP_RASTER_SOURCE_CACHE_DIR":"/app/store/cache/raster-source-v1","MAP_RASTER_SOURCE_CACHE_MAX_MIB":"2048",
     "MAP_CPU_THREADS":"auto","MAP_WMS_TILE_WORKERS":"auto","MAP_RENDER_MAX_ACTIVE":"2","MAP_POSTGIS_POOL_IDLE_PER_DSN":"2","MAP_RENDER_SOURCE_FANOUT":"auto","MAP_NOMINATIM_ENDPOINT":"","MAP_NOMINATIM_PUBLIC":"0","MAP_AI_ENABLE":"0",
-    "MAP_POSTGIS_EXACT_DISK":"1","MAP_POSTGIS_EXACT_DISK_DIR":"/app/store/cache/exact-postgis-v1","MAP_POSTGIS_EXACT_DISK_MAX_MIB":"unlimited","MAP_POSTGIS_EXACT_DISK_RESERVE_MIB":"5120","MAP_POSTGIS_EXACT_DISK_TTL_SECS":"86400"}
+    "MAP_POSTGIS_EXACT_DISK":"1","MAP_POSTGIS_EXACT_DISK_DIR":"/app/store/cache/exact-postgis-v1","MAP_POSTGIS_EXACT_DISK_MAX_MIB":"unlimited","MAP_POSTGIS_EXACT_DISK_RESERVE_MIB":"5120","MAP_POSTGIS_EXACT_DISK_TTL_SECS":"unlimited"}
 for service,spec in regional["services"].items():
     if service.startswith("renderer"):
         for key,value in regional_expected.items():
             assert environment(spec).get(key)==value,(service,key)
 root_expected={"MAP_LOG_LEVEL":"info","MAP_LOG_FORMAT":"text","MAP_POSTGIS_QUERY_CACHE_TTL_SECS":"10","MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB":"32","MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB":"8",
     "MAP_DISK_TILE_CACHE_MODE":"off","MAP_POSTGIS_PARENT_ZOOM":"off","MAP_RASTER_SOURCE_CACHE_DIR":"","MAP_CPU_THREADS":"auto","MAP_WMS_TILE_WORKERS":"auto","MAP_RENDER_MAX_ACTIVE":"2","MAP_POSTGIS_POOL_IDLE_PER_DSN":"2","MAP_NOMINATIM_ENDPOINT":"","MAP_NOMINATIM_PUBLIC":"0",
-    "MAP_POSTGIS_EXACT_DISK":"0","MAP_POSTGIS_EXACT_DISK_DIR":"/app/store/cache/exact-postgis-v1","MAP_POSTGIS_EXACT_DISK_MAX_MIB":"unlimited","MAP_POSTGIS_EXACT_DISK_RESERVE_MIB":"5120","MAP_POSTGIS_EXACT_DISK_TTL_SECS":"86400"}
+    "MAP_POSTGIS_EXACT_DISK":"0","MAP_POSTGIS_EXACT_DISK_DIR":"/app/store/cache/exact-postgis-v1","MAP_POSTGIS_EXACT_DISK_MAX_MIB":"unlimited","MAP_POSTGIS_EXACT_DISK_RESERVE_MIB":"5120","MAP_POSTGIS_EXACT_DISK_TTL_SECS":"unlimited"}
 for service,spec in root_defaults["services"].items():
     for key,value in root_expected.items():
         assert environment(spec).get(key)==value,(service,key)

@@ -288,6 +288,12 @@ with tempfile.TemporaryDirectory() as work:
     # Correlate a cold miss, actual admission and warm hit WITHIN one process;
     # diagnostic keys are intentionally process salted, never persistent file names.
     before=stats();assert final_tile(ibody,ipath)==(static,'HIT') and stats()==before
+    # Visit a neighboring tile and a different scale, then return to the
+    # identical saved XYZ. The final hit must not invoke SQL at all.
+    neighbor=imported+f'/composite/18/{xx+1}/{yy}.png'
+    parent_view=imported+f'/composite/17/{xx//2}/{yy//2}.png'
+    final_tile(ibody,neighbor);final_tile(ibody,parent_view)
+    before=stats();assert final_tile(ibody,ipath)==(static,'HIT') and stats()==before
     def read_events():
      log.seek(0)
      return [json.loads(line)['fields'] for line in log if line.startswith('{') and 'map_observability' in line]
@@ -307,13 +313,106 @@ with tempfile.TemporaryDirectory() as work:
     components=('project_id','scope_id','selection_id','options_id','source_stamp_id')
     assert all(missed[k] for k in components),missed
     assert all(e.get(k)==missed[k] for e in first_lookup if e.get('key_id')==key_id for k in components)
-    assert any(e.get('key_id')==key_id and e.get('outcome')=='hit' and e.get('lineage')=='parent' and e.get('cache_level')=='disk' for e in first_lookup),first_lookup[-5:]
+    assert any(e.get('key_id')==key_id and e.get('outcome')=='hit' and e.get('lineage')=='immutable_generation' and e.get('cache_level')=='disk' for e in first_lookup),first_lookup[-5:]
     assert any(e.get('message')=='composite_cache_admission' and e.get('key_id')==key_id and e.get('reason')=='stored' and viewport(e) for e in first_events)
-    assert any(e.get('key_id') not in (0,key_id) and e.get('outcome')=='hit' and e.get('lineage')=='parent' and e.get('cache_level')=='disk' for e in second_lookup),second_lookup[-5:]
+    assert any(e.get('key_id') not in (0,key_id) and e.get('outcome')=='hit' and e.get('lineage')=='immutable_generation' and e.get('cache_level')=='disk' for e in second_lookup),second_lookup[-5:]
     assert any(e.get('message')=='postgis_raw_cache_admission' and e.get('reason')=='source_quota' and e.get('payload_bytes',0)>e.get('source_limit',0) for e in first_events)
     for events in (first_events,second_events):
      assert any(e.get('message')=='layer_stage' and e.get('stage')=='postgis_source' and e.get('outcome')=='exact_disk_hit' for e in events)
     print('EXACT MANAGED DISK PASS: raw over RAM quota, draft recolor and cold restart zero SQL, unlimited reserve enabled; cache diagnostics confirmed')
+    # Exact disk remains primary even when speculative parent coverage is OFF.
+    # Draft paint overrides deliberately bypass final PNG, so SQL counters
+    # prove actual raw read-through. Over-RAM bytes force exact disk.
+    from concurrent.futures import ThreadPoolExecutor
+    import hashlib
+    proc.terminate();proc.wait(10)
+    env.update(MAP_POSTGIS_PARENT_ZOOM='off',MAP_POSTGIS_EXACT_DISK_TTL_SECS='unlimited',MAP_DISK_TILE_CACHE_MODE='off',MAP_POSTGIS_EXACT_DISK_DIR=str(root/'exact-only'))
+    proc=boot();before=stats()
+    with ThreadPoolExecutor(max_workers=4) as executor:
+     results=list(executor.map(lambda _:final_tile(draft,ipath),range(4)))
+    assert all(png==blue and hit=='MISS' for png,hit in results),results
+    assert stats()-before==1,(before,stats())
+    exact_only=json.loads(get(base,imported+'/healthz'))['postgis_query_cache']
+    assert exact_only['entries']==0 and exact_only['exact_disk']['enabled'] and exact_only['exact_disk']['writes']==1 and exact_only['exact_disk']['hits']>=3,exact_only
+    assert exact_only['exact_disk']['disk']['max_entries'] is None,exact_only
+    other=imported+f'/composite/18/{xx+1}/{yy}.png'
+    before=stats();other_png,hit=final_tile(draft,other);assert hit=='MISS' and stats()-before==1
+    before=stats();assert final_tile(draft,ipath)==(blue,'MISS') and final_tile(draft,other)==(other_png,'MISS') and stats()==before
+    proc.terminate();proc.wait(10)
+    # Age only our disposable, checksum-valid records beyond the old 24h
+    # cap; immutable generation must not treat the RAM clock as source TTL.
+    records=list((root/'exact-only').glob('*/*/*.exact.bin'));assert len(records)==2,records
+    for record in records:
+     buf=record.read_bytes();raw=(int(time.time()*1000)-172800000).to_bytes(8,'little')+buf[40:]
+     name=record.name.encode();record.write_bytes(hashlib.sha256(len(name).to_bytes(8,'little')+name+raw).digest()+raw)
+    proc=boot();before=stats()
+    assert final_tile(draft,ipath)==(blue,'MISS') and final_tile(draft,other)==(other_png,'MISS') and stats()==before
+    obj(imported+'/query-cache/clear/a',{},'POST')
+    before=stats();assert final_tile(draft,ipath)==(blue,'MISS') and stats()-before==1
+    print('EXACT PRIMARY PASS: parent OFF, four concurrent over-RAM identical requests one SQL/write, pan return and 48h cold restart exact PNG/zero SQL, source refresh one SQL')
+    # The complete immutable PNG also has a persistent exact-only lineage
+    # when parent probes are OFF. A raw/style return uses the same generation;
+    # explicit source refresh must rotate BOTH raw and final identity.
+    proc.terminate();proc.wait(10)
+    previous_png_dir=env['MAP_DISK_TILE_CACHE_DIR']
+    env.update(MAP_DISK_TILE_CACHE_MODE='read-write',MAP_DISK_TILE_CACHE_DIR=str(root/'exact-only-png'))
+    proc=boot();before=stats()
+    assert final_tile(ibody,ipath)==(static,'MISS') and stats()==before
+    assert final_tile(ibody,ipath)==(static,'HIT') and stats()==before
+    proc.terminate();proc.wait(10);proc=boot();before=stats()
+    assert final_tile(ibody,ipath)==(static,'HIT') and stats()==before
+    obj(imported+'/query-cache/clear/a',{},'POST')
+    before=stats();assert final_tile(ibody,ipath)==(static,'MISS') and stats()-before==1
+    assert final_tile(ibody,ipath)==(static,'HIT')
+    proc.terminate();proc.wait(10);proc=boot();before=stats()
+    assert final_tile(ibody,ipath)==(static,'HIT') and stats()==before
+    print('EXACT-ONLY FINAL PNG PASS: parent OFF, immutable saved PNG restart zero SQL, source clear one SQL and persistent new final identity')
+    # Exact disk is globally enabled but MUST NOT grant external mutable
+    # sources managed lifetime or suppress their explicit legacy PNG clear.
+    external,hit=final_tile();assert hit=='MISS'
+    assert final_tile()==(external,'HIT')
+    obj(final+'/query-cache/clear/a',{},'POST')
+    assert final_tile()==(external,'MISS')
+    assert final_tile()==(external,'HIT')
+    time.sleep(2.5)
+    assert final_tile()==(external,'MISS')
+    print('MUTABLE LEGACY WITH MANAGED-EXACT ENABLED PASS: explicit source clear and actual 2s raw TTL expire external PNG')
+    # Managed z14 parent survives a cold process and a source timestamp older
+    # than all finite raw TTLs, without exact-disk/PNG reuse hiding a SQL call.
+    proc.terminate();proc.wait(10)
+    previous_parent_dir=env['MAP_POSTGIS_PARENT_DISK_DIR'];previous_parent_quota=env['MAP_POSTGIS_PARENT_DISK_MAX_MIB'];previous_parent_ttl=env['MAP_POSTGIS_PARENT_TTL_SECS']
+    env.update(MAP_POSTGIS_PARENT_ZOOM='14',MAP_POSTGIS_PARENT_DISK_DIR=str(root/'durable-parent'),MAP_POSTGIS_PARENT_DISK_MAX_MIB='unlimited',MAP_POSTGIS_PARENT_TTL_SECS='1',MAP_POSTGIS_EXACT_DISK='0',MAP_DISK_TILE_CACHE_MODE='off')
+    proc=boot();before=stats();parent_children={}
+    for z in (16,17,18,19,20):
+     zx,zy=xy(z);p=imported+f'/composite/{z}/{zx}/{zy}.png'
+     png,hit=final_tile(draft,p);assert hit=='MISS' and alpha(png)
+     parent_children[p]=png
+    assert stats()-before==1,(before,stats())
+    assert json.loads(get(base,imported+'/healthz'))['postgis_query_cache']['parent']['complete_blocks']==1
+    proc.terminate();proc.wait(10)
+    parent_records=list((root/'durable-parent').glob('*/*/*.managed.bin'));assert len(parent_records)==1,parent_records
+    record=parent_records[0];buf=record.read_bytes();raw=(int(time.time()*1000)-172800000).to_bytes(8,'little')+buf[40:]
+    name=record.name.encode();record.write_bytes(hashlib.sha256(len(name).to_bytes(8,'little')+name+raw).digest()+raw)
+    proc=boot();before=stats()
+    for p,png in parent_children.items():assert final_tile(draft,p)==(png,'MISS')
+    assert stats()==before,(before,stats())
+    obj(imported+'/query-cache/clear/a',{},'POST');before=stats()
+    assert final_tile(draft,ipath)==(parent_children[ipath],'MISS') and stats()-before==1
+    print('MANAGED PARENT DURABLE PASS: complete z14 block serves z16–20 original and 48h cold restart with exact PNG/zero SQL; explicit refresh one SQL')
+    proc.terminate();proc.wait(10)
+    env.update(MAP_POSTGIS_PARENT_DISK_DIR=previous_parent_dir,MAP_POSTGIS_PARENT_DISK_MAX_MIB=previous_parent_quota,MAP_POSTGIS_PARENT_TTL_SECS=previous_parent_ttl,MAP_POSTGIS_EXACT_DISK='1')
+    proc=boot()
+    # Restore prior test policy for the independent final-PNG lineage checks.
+    proc.terminate();proc.wait(10)
+    env.update(MAP_POSTGIS_PARENT_ZOOM='20',MAP_POSTGIS_EXACT_DISK_TTL_SECS='60',MAP_DISK_TILE_CACHE_MODE='read-write',MAP_DISK_TILE_CACHE_DIR=previous_png_dir,MAP_POSTGIS_EXACT_DISK_DIR=str(root/'exact-cache'))
+    proc=boot()
+    # Persistent source revision, not the process-local invalidation counter,
+    # identifies the refreshed complete tile after a second cold restart.
+    obj(imported+'/query-cache/clear/a',{},'POST')
+    assert final_tile(ibody,ipath)==(static,'MISS')
+    assert final_tile(ibody,ipath)==(static,'HIT')
+    proc.terminate();proc.wait(10);proc=boot();before=stats()
+    assert final_tile(ibody,ipath)==(static,'HIT') and stats()==before
     # Another generation is already active. Old process must not serve its
     # formerly cached completed image even though the old schema still exists.
     pointer.write_text('fedcba9876543210\n')

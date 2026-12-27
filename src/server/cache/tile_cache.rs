@@ -61,7 +61,7 @@ impl CacheBudget {
 pub(super) type TilePngCache = ByteCache<Key>;
 
 pub(super) struct ByteCache<K: Eq + Hash> {
-    entries: LruCache<K, (Instant, Arc<Vec<u8>>)>,
+    entries: LruCache<K, (Instant, Instant, Arc<Vec<u8>>)>,
     bytes: usize,
     max_bytes: usize,
     global: Arc<CacheBudget>,
@@ -90,7 +90,7 @@ impl<K: Eq + Hash> ByteCache<K> {
         self.global.release(n);
     }
     fn evict_lru(&mut self) -> bool {
-        if let Some((_, (_, data))) = self.entries.pop_lru() {
+        if let Some((_, (_, _, data))) = self.entries.pop_lru() {
             self.remove_bytes(data.capacity());
             true
         } else {
@@ -104,15 +104,16 @@ impl<K: Eq + Hash> ByteCache<K> {
         self.get_fresh_diagnostic(key).0
     }
     pub(super) fn get_fresh_diagnostic(&mut self,key:&K)->(Option<(Arc<Vec<u8>>,Instant)>,&'static str) {
-        let Some((at,data))=self.entries.get(key) else{return (None,"missing")};
-        if at.elapsed() < self.ttl {return (Some((data.clone(),*at)),"hit");}
-        let (_, expired) = self.entries.pop(key).expect("entry exists");
+        let Some((at,expires,data))=self.entries.get(key) else{return (None,"missing")};
+        if Instant::now()<*expires{return (Some((data.clone(),*at)),"hit");}
+        let (_, _, expired) = self.entries.pop(key).expect("entry exists");
         self.remove_bytes(expired.capacity());
         (None,"expired")
     }
-    pub(super) fn remove(&mut self,key:&K){if let Some((_,data))=self.entries.pop(key){self.remove_bytes(data.capacity());}}
+    pub(super) fn remove(&mut self,key:&K){if let Some((_,_,data))=self.entries.pop(key){self.remove_bytes(data.capacity());}}
     pub(super) fn ttl(&self)->Duration{self.ttl}
     pub(super) fn bytes(&self)->usize { self.bytes }
+    pub(super) fn max_bytes(&self)->usize { self.max_bytes }
     pub(super) fn len(&self)->usize { self.entries.len() }
     pub(super) fn remove_where(&mut self, predicate: impl Fn(&K)->bool)->usize where K:Clone {
         let keys:Vec<K>=self.entries.iter().filter(|(k,_)|predicate(k)).map(|(k,_)|k.clone()).collect();
@@ -129,17 +130,29 @@ impl<K: Eq + Hash> ByteCache<K> {
         let _=self.put_scoped_diagnostic(key,data,limit,predicate,at);
     }
     pub(super) fn put_scoped_diagnostic(&mut self,key:K,data:Arc<Vec<u8>>,limit:usize,predicate:impl Fn(&K)->bool,at:Instant)->&'static str where K:Clone {
-        if at.elapsed()>=self.ttl{return "expired";}
+        let Some(expires)=at.checked_add(self.ttl)else{return "expired";};
+        self.put_scoped_until(key,data,limit,predicate,at,expires)
+    }
+    /// Durable managed bytes retain the original SQL timestamp, but can be
+    /// promoted into RAM for a new short residency. Never extend finite source
+    /// freshness or the shared RAM byte/entry quota.
+    pub(super) fn put_scoped_resident_at(&mut self,key:K,data:Arc<Vec<u8>>,limit:usize,predicate:impl Fn(&K)->bool,at:Instant,source_ttl:Duration)->&'static str where K:Clone {
+        let Some(hot)=Instant::now().checked_add(self.ttl)else{return "expired";};
+        let expires=at.checked_add(source_ttl).map_or(hot,|source|source.min(hot));
+        self.put_scoped_until(key,data,limit,predicate,at,expires)
+    }
+    fn put_scoped_until(&mut self,key:K,data:Arc<Vec<u8>>,limit:usize,predicate:impl Fn(&K)->bool,at:Instant,expires:Instant)->&'static str where K:Clone {
+        if expires<=Instant::now(){return "expired";}
         self.remove(&key);
         let n=data.capacity();
         if self.ttl.is_zero()||n>limit{return "source_quota";}
-        let mut group_bytes=self.entries.iter().filter(|(k,_)|predicate(k)).map(|(_,(_,v))|v.capacity()).sum::<usize>();
+        let mut group_bytes=self.entries.iter().filter(|(k,_)|predicate(k)).map(|(_,(_,_,v))|v.capacity()).sum::<usize>();
         while group_bytes>limit-n {
-            let oldest=self.entries.iter().filter(|(k,_)|predicate(k)).last().map(|(k,(_,v))|(k.clone(),v.capacity()));
+            let oldest=self.entries.iter().filter(|(k,_)|predicate(k)).last().map(|(k,(_,_,v))|(k.clone(),v.capacity()));
             let Some((old,size))=oldest else{return "source_quota"};
             self.remove(&old);group_bytes-=size;
         }
-        self.put_at_diagnostic(key,data,at)
+        self.put_until(key,data,at,expires)
     }
     pub(super) fn put(&mut self, key: K, data: Arc<Vec<u8>>) {
         self.put_at(key,data,Instant::now());
@@ -148,8 +161,12 @@ impl<K: Eq + Hash> ByteCache<K> {
         let _=self.put_at_diagnostic(key,data,at);
     }
     pub(super) fn put_at_diagnostic(&mut self,key:K,data:Arc<Vec<u8>>,at:Instant)->&'static str {
-        if at.elapsed()>=self.ttl {return "expired";}
-        if let Some((_, old)) = self.entries.pop(&key) {
+        let Some(expires)=at.checked_add(self.ttl)else{return "expired";};
+        self.put_until(key,data,at,expires)
+    }
+    fn put_until(&mut self,key:K,data:Arc<Vec<u8>>,at:Instant,expires:Instant)->&'static str {
+        if expires<=Instant::now(){return "expired";}
+        if let Some((_, _, old)) = self.entries.pop(&key) {
             self.remove_bytes(old.capacity());
         }
         let n = data.capacity();
@@ -163,7 +180,7 @@ impl<K: Eq + Hash> ByteCache<K> {
             if !self.evict_lru() {return "global_quota";}
         }
         self.bytes += n;
-        let evicted = self.entries.put(key, (at, data));
+        let evicted = self.entries.put(key, (at, expires, data));
         debug_assert!(evicted.is_none());
         "stored"
     }
@@ -184,6 +201,15 @@ mod tests {
         Arc::new(vec![1; n])
     }
 
+    #[test]
+    fn durable_disk_promotion_preserves_source_age_and_finite_expiry(){
+        let global=CacheBudget::new(128);let mut cache=ByteCache::with_ttl(8,128,global,Duration::from_secs(2));
+        let old=Instant::now()-Duration::from_secs(60);
+        assert_eq!(cache.put_scoped_resident_at(k(1),data(32),64,|_|true,old,Duration::MAX),"stored");
+        assert_eq!(cache.get_fresh_timed(&k(1)).unwrap().1,old);
+        assert_eq!(cache.put_scoped_resident_at(k(2),data(32),64,|_|true,old,Duration::from_secs(30)),"expired");
+        assert!(cache.get_fresh(&k(2)).is_none());
+    }
     #[test]
     fn exact_cache_removal_releases_only_that_entry(){
         let global=CacheBudget::new(128);let mut cache=TilePngCache::new(8,128,global.clone());cache.put(k(1),data(32));cache.put(k(2),data(24));cache.remove(&k(1));assert!(cache.get_fresh(&k(1)).is_none());assert_eq!(cache.get_fresh(&k(2)).unwrap().len(),24);assert_eq!(global.used.load(Ordering::Relaxed),24);

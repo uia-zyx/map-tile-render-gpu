@@ -224,6 +224,15 @@ fn env_u64(name:&str,default:u64,min:u64,max:u64)->anyhow::Result<u64>{
     anyhow::ensure!((min..=max).contains(&value),"invalid {name} range {min}..{max}");
     Ok(value)
 }
+fn env_cache_mib(name:&str,default:u64,automatic:u64,min:u64,max:u64)->anyhow::Result<u64>{
+    match std::env::var(name){
+        Ok(v) if v=="auto"=>Ok(automatic.clamp(min,max)),
+        Ok(v)=>{let n=v.parse::<u64>().map_err(|_|anyhow::anyhow!("invalid {name}"))?;anyhow::ensure!((min..=max).contains(&n),"invalid {name} range {min}..{max}");Ok(n)},
+        Err(std::env::VarError::NotPresent)=>Ok(default),
+        Err(_)=>anyhow::bail!("invalid {name}")
+    }
+}
+fn automatic_cache_mib(memory:Option<u64>)->u64{memory.map_or(32,|m|(m/32).clamp(8,1024))}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Mode{Off,Write,ReadWrite}
 impl Mode{
@@ -243,14 +252,16 @@ impl Policy{
         let mode=Mode::parse(&match std::env::var("MAP_POSTGIS_QUERY_CACHE_MODE"){
             Ok(v)=>v,Err(std::env::VarError::NotPresent)=>"read-write".into(),Err(_)=>anyhow::bail!("invalid MAP_POSTGIS_QUERY_CACHE_MODE"),
         })?;
-        let global=env_u64("MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB",32,1,512)? as usize*tile_cache::MIB;
-        let scope=env_u64("MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB",8,1,128)? as usize*tile_cache::MIB;
-        let source=env_u64("MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB",8,1,128)? as usize*tile_cache::MIB;
+        let auto=automatic_cache_mib(super::admission::cache_memory_mib());
+        let global_mib=env_cache_mib("MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB",32,auto,1,4096)?;
+        let scope_mib=env_cache_mib("MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB",8,(global_mib/2).max(1),1,2048)?;
+        let source_mib=env_cache_mib("MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB",8,(scope_mib/2).max(1),1,1024)?;
+        let global=global_mib as usize*tile_cache::MIB;let scope=scope_mib as usize*tile_cache::MIB;let source=source_mib as usize*tile_cache::MIB;
         anyhow::ensure!(source<=scope&&scope<=global,"query cache quotas must satisfy source <= project <= global");
         let disk_miss_reuse=env_u64("MAP_POSTGIS_QUERY_CACHE_DISK_MISS_REUSE",0,0,1)?!=0;
         let auto_batch=env_u64("MAP_POSTGIS_AUTO_BATCH",1,0,1)?!=0&&!super::request_guard::public_viewer_enabled();
         let tight_polygon_bounds=env_u64("MAP_POSTGIS_TIGHT_POLYGON_BOUNDS",1,0,1)?!=0;
-        let scene_bytes=if super::request_guard::public_viewer_enabled(){0}else{(env_u64("MAP_POSTGIS_SCENE_CACHE_MIB",8,0,64)? as usize*tile_cache::MIB).min(scope)};
+        let scene_bytes=if super::request_guard::public_viewer_enabled(){0}else{(env_cache_mib("MAP_POSTGIS_SCENE_CACHE_MIB",8,(scope_mib/3).min(256),0,256)? as usize*tile_cache::MIB).min(scope)};
         let epoch=match std::env::var("MAP_POSTGIS_QUERY_CACHE_EPOCH"){
             Ok(v)=>v,Err(std::env::VarError::NotPresent)=>String::new(),Err(_)=>anyhow::bail!("invalid MAP_POSTGIS_QUERY_CACHE_EPOCH"),
         };
@@ -289,7 +300,7 @@ impl SourceCache {
     }
     fn with_policy(policy:Policy,budget:Arc<tile_cache::CacheBudget>,parent:super::parent_vector_cache::ParentCache)->Arc<Self>{
         Arc::new(Self{
-            entries:Mutex::new(tile_cache::ByteCache::with_ttl(SOURCE_CAP,policy.scope_bytes,budget.clone(),policy.ttl)),
+            entries:Mutex::new(tile_cache::ByteCache::with_ttl(SOURCE_CAP.max(policy.scope_bytes/tile_cache::MIB*8).min(8192),policy.scope_bytes,budget.clone(),policy.ttl)),
             scenes:SceneCache::new(budget.clone(),if policy.mode==Mode::ReadWrite{policy.scene_bytes}else{0},policy.ttl),
             policy,budget,parent,inflight:Mutex::new(HashMap::new()),timeout_cooldown:Mutex::new(HashMap::new()),timeout_cooldown_hits:AtomicU64::new(0),generation:AtomicU64::new(0),
             hits:AtomicU64::new(0),queries:AtomicU64::new(0),completed:AtomicU64::new(0),
@@ -395,7 +406,9 @@ impl SourceCache {
         let source=key.source;
         entries.put_scoped(key,data,self.policy.source_bytes,|k|k.source==source);
     }
-    fn store_at(&self,key:QueryKey,ticket:u64,data:Arc<Vec<u8>>,at:Instant){
+    fn store_at(&self,key:QueryKey,ticket:u64,data:Arc<Vec<u8>>,at:Instant){self.store_with_residency(key,ticket,data,at,None)}
+    fn store_disk_at(&self,key:QueryKey,ticket:u64,data:Arc<Vec<u8>>,at:Instant,ttl:Duration){self.store_with_residency(key,ticket,data,at,Some(ttl))}
+    fn store_with_residency(&self,key:QueryKey,ticket:u64,data:Arc<Vec<u8>>,at:Instant,durable:Option<Duration>){
         let debug=tracing::enabled!(target:super::observability::TARGET,tracing::Level::DEBUG);
         let key_id=if debug{super::observability::opaque_cache_key(&key)}else{0};
         let payload_bytes=data.capacity();
@@ -407,7 +420,7 @@ impl SourceCache {
             tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),key_id,reason="generation_changed",payload_bytes,"postgis_raw_cache_admission");return;
         }
         let source=key.source;
-        let reason=entries.put_scoped_diagnostic(key,data,self.policy.source_bytes,|k|k.source==source,at);
+        let reason=if let Some(ttl)=durable{entries.put_scoped_resident_at(key,data,self.policy.source_bytes,|k|k.source==source,at,ttl)}else{entries.put_scoped_diagnostic(key,data,self.policy.source_bytes,|k|k.source==source,at)};
         tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),key_id,reason,payload_bytes,entries=entries.len(),scope_bytes=entries.bytes(),scope_limit=self.policy.scope_bytes,source_limit=self.policy.source_bytes,global_bytes=self.budget.used(),global_limit=self.budget.limit(),ttl_seconds=self.ttl().as_secs(),"postgis_raw_cache_admission");
     }
     pub(super) fn stats(&self) -> serde_json::Value {
@@ -525,12 +538,13 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
         // Currently applied after decoding; retain as conservative cache identity.
         mask_filter: mask_filter.cloned(),
     };
-    if fresh&&cache.parent.enabled(){if cache.parent.invalidate(app,identity).await.is_err(){tracing::warn!(target: "map_tile_render_gpu::source_cache", "parent source refresh unavailable; exact online query retained");}}
+    if fresh&&(cache.parent.enabled()||cache.parent.exact_enabled()){if cache.parent.invalidate(app,identity).await.is_err(){tracing::warn!(target: "map_tile_render_gpu::source_cache", "parent source refresh unavailable; exact online query retained");}}
     let connection=if memo.is_some(){app.layers.iter().position(|layer|layer.dsn.as_deref()==Some(dsn)).unwrap_or(idx)}else{idx};
     if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh||!cache.readable(){cache.forget(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
     // Durable exact bytes use a stable explicit field contract, never a
     // process hash or raw DSN. Only launcher-attested managed source reads,
     // normal renderer styles, and complete raw results are eligible.
+    let stale_managed=managed_regional_source(l).is_some()&&managed_regional_generation(l).is_none();
     let exact_ticket=if !fresh&&cache.writable()&&cache.parent.exact_enabled()&&style.is_some()&&tile.is_some()&&mask_filter.is_none()&&l.overlay.is_none(){
         let selection=key.selection.as_ref().map(|sel|(&sel.field,sel.default,&sel.exceptions));
         serde_json::to_vec(&(key.source,key.filter,key.epoch,key.attribute_contract,key.bounds,key.tight_bounds,selection,key.simplification,key.overview_bbox_area)).ok()
@@ -539,21 +553,21 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     // Exact RAM first (retains prepared-scene identity), then exact disk before
     // speculative parent work avoids a DB probe
     // when the same complete viewport is already durable.
-    if !fresh&&cache.readable(){
+    if !fresh&&!stale_managed&&cache.readable(){
         if let Some((bytes,at,generation))=cache.lookup_timed(&key){
             if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.final_exact_ttl(l));}
             cache.hits.fetch_add(1,Ordering::Relaxed);
             super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"cache_hit");
-            return Ok(FetchedVector::exact(None,bytes,at,identity.source,generation));
+            return Ok(FetchedVector::exact(None,bytes,if exact_ticket.is_some(){Instant::now()}else{at},identity.source,generation));
         }
         if let Some(token)=exact_ticket.as_ref(){
         let generation=cache.generation.load(Ordering::Acquire);
         if let Some((bytes,at,json))=cache.parent.exact_lookup(app,idx,token).await{
             if cache.generation.load(Ordering::Acquire)==generation{
                 if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,token.ttl);}
-                cache.store_at(key.clone(),generation,bytes.clone(),at);
+                cache.store_disk_at(key.clone(),generation,bytes.clone(),at,token.ttl);
                 super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"exact_disk_hit");
-                return Ok(FetchedVector::exact(Some(json),bytes,at,identity.source,generation));
+                return Ok(FetchedVector::exact(Some(json),bytes,Instant::now(),identity.source,generation));
             }
         }
     }}
@@ -561,7 +575,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     // An overview bbox-area predicate belongs to exact child SQL; a raw
     // parent block has no matching size-filter contract.
     // Neither a parent hit nor an uncertain membership enters exact cache.
-    if !fresh&&overview_bbox_area.is_none() {let generation=cache.generation.load(Ordering::Relaxed);if let Some(tile)=tile{if let Some((j,at,block))=cache.parent.fetch(app,idx,tile,bbox,key.selection.as_ref()).await{
+    if !fresh&&!stale_managed&&overview_bbox_area.is_none() {let generation=cache.generation.load(Ordering::Relaxed);if let Some(tile)=tile{if let Some((j,at,block))=cache.parent.fetch(app,idx,tile,bbox,key.selection.as_ref()).await{
         if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.parent.ttl());}
         super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"parent_cache_hit");return Ok(FetchedVector::parent(j,block,bbox,key.selection.clone(),identity.source,generation));
     }}}
@@ -576,22 +590,22 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     };
     lock_wait.finish("ok");
     if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh||!cache.readable(){cache.forget(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
-    if !fresh && lock.is_some() {
+    if !fresh && !stale_managed && lock.is_some() {
         if let Some((bytes,at,generation)) = cache.lookup_timed(&key) {
             if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.final_exact_ttl(l));}
             cache.hits.fetch_add(1, Ordering::Relaxed);
             super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"cache_hit");
-            return Ok(FetchedVector::exact(None,bytes,at,identity.source,generation));
+            return Ok(FetchedVector::exact(None,bytes,if exact_ticket.is_some(){Instant::now()}else{at},identity.source,generation));
         }
     }
-    if !fresh&&lock.is_some(){if let Some(token)=exact_ticket.as_ref(){
+    if !fresh&&!stale_managed&&lock.is_some(){if let Some(token)=exact_ticket.as_ref(){
         let generation=cache.generation.load(Ordering::Acquire);
         if let Some((bytes,at,json))=cache.parent.exact_lookup(app,idx,token).await{
             if cache.generation.load(Ordering::Acquire)==generation{
                 if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,token.ttl);}
-                cache.store_at(key.clone(),generation,bytes.clone(),at);
+                cache.store_disk_at(key.clone(),generation,bytes.clone(),at,token.ttl);
                 super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"exact_disk_hit");
-                return Ok(FetchedVector::exact(Some(json),bytes,at,identity.source,generation));
+                return Ok(FetchedVector::exact(Some(json),bytes,Instant::now(),identity.source,generation));
             }
         }
     }}
@@ -601,7 +615,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
         return Err(known_failure(SourceFailureKind::QueryTimeout,idx));
     }
     if fresh||!cache.readable(){cache.forget(&key);}
-    if !fresh&&mask_filter.is_none()&&l.overlay.is_none()&&overview_bbox_area.is_none(){
+    if !fresh&&!stale_managed&&mask_filter.is_none()&&l.overlay.is_none()&&overview_bbox_area.is_none(){
         if let Some(group)=group{
             if let Some((j,ticket,at))=group.member(app,idx,bbox,tight,zoom).await{
                 cache.clear_timeout(&key);
@@ -675,8 +689,8 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     }
     let bytes=Arc::new(data.bytes);
     if let Some(token)=exact_ticket.as_ref().filter(|_|cache.generation.load(Ordering::Acquire)==ticket){cache.parent.exact_store(app,idx,token,bytes.clone(),at).await;}
-    cache.store_at(key,ticket,bytes.clone(),at);
-    if fresh||!cache.readable(){Ok(FetchedVector::plain(data.geojson))}else{Ok(FetchedVector::exact(Some(data.geojson),bytes,at,identity.source,ticket))}
+    if !stale_managed{cache.store_at(key,ticket,bytes.clone(),at);}
+    if fresh||stale_managed||!cache.readable(){Ok(FetchedVector::plain(data.geojson))}else{Ok(FetchedVector::exact(Some(data.geojson),bytes,at,identity.source,ticket))}
 }
 
 #[cfg(test)]
