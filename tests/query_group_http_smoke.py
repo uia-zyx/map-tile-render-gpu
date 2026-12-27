@@ -139,7 +139,8 @@ with tempfile.TemporaryDirectory() as d:
         labeled=copy.deepcopy(detail)
         labeled['nodes'][0]['children'][0]['style']['label']={'field':'name','size':12,'min_zoom':14}
         install(b,'/api/projects/detail-polygons-labeled',labeled)
-        call(b,'/api/projects/detail-polygons-labeled/composite/14/9903/5126.png?layers=red&renderer=cpu',want=500)
+        denied=obj(b,'/api/projects/detail-polygons-labeled/composite/14/9903/5126.png?layers=red&renderer=cpu',want=422)
+        assert denied['code']=='feature_budget' and denied['stage']=='source' and denied['layer_id']=='red' and denied['retryable'] is False,denied
         print(f'DETAILED POLYGON HTTP PASS z14 rows=35001 fill-only ms={detail_ms:.1f}, active-label cap retained',flush=True)
         # More complex feature-zoom styles stay on ordinary SQL (no silent filtering).
         edit=[{'id':'red','style':{'point':red,'radius':5,'feature_zoom':{'field':'category','default_range':[1,22],'categories':{'red':[0,22]}}}},{'id':'blue','style':{'point':blue,'radius':5,'feature_zoom':{'field':'category','default_range':[0,22],'categories':{}}}}]
