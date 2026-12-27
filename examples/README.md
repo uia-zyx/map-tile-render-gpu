@@ -386,8 +386,8 @@ English: dynamic local sources can be edited over z0–22 in the project; native
 
 ### Диагностика PostgreSQL после импорта (без повторного импорта)
 
-Для SSD на локальном Docker Desktop установите `REGION_PG_STORAGE=ssd` в
-`.env.local` (или `.env`). Для применения профиля перезапустите только
+Для локального NVMe/SSD поставляемый профиль OSM использует `REGION_PG_STORAGE=nvme`.
+Для обычного SATA SSD выберите `ssd`, для неизвестного/сетевого диска — `generic`, для HDD — `hdd` в `.env.local` (или `.env`). Для применения профиля перезапустите только
 `db`; на время перезапуска доступ к карте прервётся. Данные и том сохраняются.
 Автопрофиль использует доступные контейнеру ресурсы, не номинальную RAM Windows.
 На 8+ CPU и 8+ ГиБ допускаются два worker на один parallel gather; общий
@@ -421,3 +421,26 @@ GiST(way), btree(kind,category), btree(overview); если пространст�
 не ограничивается этой формулой строго. При малом Docker RAM не увеличивайте
 активный пул рендерера и число одновременных запросов. Применяется перезапуском
 только PostgreSQL; повторного импорта нет.
+
+Профиль хранилища по рекомендациям [osm2pgsql v2](https://osm2pgsql.org/doc/manual.html)
+и [PostgreSQL 16: Resource Consumption](https://www.postgresql.org/docs/16/runtime-config-resource.html),
+[Query Planning](https://www.postgresql.org/docs/16/runtime-config-query.html):
+
+| Носитель | random_page_cost | effective_io_concurrency | maintenance_io_concurrency |
+| --- | ---: | ---: | ---: |
+| NVMe (пример) | 1.1 | 200 | 100 |
+| SATA SSD | 1.1 | 100 | 64 |
+| Generic | 2.0 | 16 | 10 |
+| HDD | 4.0 | 2 | 2 |
+
+Эти разумные начальные параметры, не измерение физической скорости накопителя.
+PostgreSQL 16 effective_io_concurrency применяется к bitmap heap scan, поэтому
+ускорение зависит от реального плана и нагрузки. Не принуждаем планировщик к
+индексному или параллельному сканированию. Сохраняются штатные WAL,
+fsync, full_page_writes, synchronous_commit и autovacuum; не используем
+рискованные конфигурации для одноразового импорта в общей базе.
+`REGION_PG_ANALYZE_STATISTICS_TARGET=250` также устанавливает обычный
+default_statistics_target сервера, чтобы дальнейший autovacuum не сбрасывал
+точность до прежнего значения. Автопрофиль ограничивает RAM, worker и cache
+osm2pgsql по фактическому cgroup; значения для отдельного сервера с 128 ГиБ
+из документации не копируются в совместный Docker Desktop.

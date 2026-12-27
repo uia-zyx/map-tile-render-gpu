@@ -95,17 +95,18 @@ calculate() {
   threads=$(bounded "$((cpu/2))" 1 8)
   connections=$(bounded "$((cpu*4+32))" 50 100)
   profile=${REGION_PG_PROFILE:-auto}
-  storage=${REGION_PG_STORAGE:-generic}
+  storage=${REGION_PG_STORAGE:-nvme}
   case "$profile" in
     auto) ;;
     legacy) connections=100; shared=256MB; effective=1GB; work=4MB; maintenance=128MB; autovacuum=128MB; parallel=8; gather=2; parallel_maintenance=2;;
     *) echo "REGION_PG_PROFILE must be auto or legacy" >&2; exit 2;;
   esac
   case "$storage" in
-    generic) cost=2.0; io=16;;
-    ssd) cost=1.1; io=100;;
-    hdd) cost=4.0; io=2;;
-    *) echo "REGION_PG_STORAGE must be generic, ssd or hdd" >&2; exit 2;;
+    generic) cost=2.0; io=16; maintenance_io=10;;
+    ssd) cost=1.1; io=100; maintenance_io=64;;
+    nvme) cost=1.1; io=200; maintenance_io=100;;
+    hdd) cost=4.0; io=2; maintenance_io=2;;
+    *) echo "REGION_PG_STORAGE must be generic, ssd, nvme or hdd" >&2; exit 2;;
   esac
   shared=$(pick "${REGION_PG_SHARED_BUFFERS:-auto}" "$shared")
   effective=$(pick "${REGION_PG_EFFECTIVE_CACHE_SIZE:-auto}" "$effective")
@@ -125,6 +126,10 @@ calculate() {
   autovacuum=$(pick "${REGION_PG_AUTOVACUUM_WORK_MEM:-auto}" "$autovacuum")
   cost=$(pick "${REGION_PG_RANDOM_PAGE_COST:-auto}" "$cost")
   io=$(pick "${REGION_PG_EFFECTIVE_IO_CONCURRENCY:-auto}" "$io")
+  maintenance_io=$(pick "${REGION_PG_MAINTENANCE_IO_CONCURRENCY:-auto}" "$maintenance_io")
+  stats_target=${REGION_PG_ANALYZE_STATISTICS_TARGET:-250}
+  case "$stats_target" in ''|0*|*[!0-9]*) echo "Invalid statistics target" >&2; exit 2;; esac
+  [ "${#stats_target}" -le 4 ] && [ "$stats_target" -ge 100 ] && [ "$stats_target" -le 1000 ] || { echo "Statistics target must be 100..1000" >&2; exit 2; }
   parallel=$(pick "${REGION_PG_MAX_PARALLEL_WORKERS:-auto}" "$parallel")
   gather=$(pick "${REGION_PG_MAX_PARALLEL_WORKERS_PER_GATHER:-auto}" "$gather")
   parallel_maintenance=$(pick "${REGION_PG_MAX_PARALLEL_MAINTENANCE_WORKERS:-auto}" "$parallel_maintenance")
@@ -133,7 +138,7 @@ print_profile() {
   printf '%s\n' "profile=$profile" "storage=$storage" "effective_memory_mib=$memory" "effective_cpu_count=$cpu" \
     "max_connections=$connections" "shared_buffers=$shared" "effective_cache_size=$effective" "work_mem=$work" \
     "maintenance_work_mem=$maintenance" "autovacuum_work_mem=$autovacuum" \
-    "random_page_cost=$cost" "effective_io_concurrency=$io" "max_parallel_workers=$parallel" \
+    "random_page_cost=$cost" "effective_io_concurrency=$io" "maintenance_io_concurrency=$maintenance_io" "default_statistics_target=$stats_target" "max_parallel_workers=$parallel" \
     "max_parallel_workers_per_gather=$gather" "max_parallel_maintenance_workers=$parallel_maintenance" \
     "import_cache_mib=$cache" "import_threads=$threads"
 }
@@ -155,7 +160,8 @@ case "${1:-}" in
     exec /usr/local/bin/docker-entrypoint.sh "$@" \
       -c "max_connections=$connections" -c "shared_buffers=$shared" -c "effective_cache_size=$effective" -c "work_mem=$work" \
       -c "maintenance_work_mem=$maintenance" -c "autovacuum_work_mem=$autovacuum" \
-      -c "random_page_cost=$cost" -c "effective_io_concurrency=$io" \
+      -c "random_page_cost=$cost" -c "effective_io_concurrency=$io" -c "maintenance_io_concurrency=$maintenance_io" \
+      -c "default_statistics_target=$stats_target" \
       -c "max_parallel_workers=$parallel" -c "max_parallel_workers_per_gather=$gather" \
       -c "max_parallel_maintenance_workers=$parallel_maintenance";;
   *) exec /usr/local/bin/docker-entrypoint.sh "$@";;

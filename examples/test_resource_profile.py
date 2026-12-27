@@ -55,6 +55,23 @@ class ResourceProfile(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 profile(8192,8,REGION_PG_MAX_CONNECTIONS=bad)
 
+    def test_nvme_default_and_explicit_storage_profiles(self):
+        nvme=profile(12288,12)
+        self.assertEqual(nvme["storage"],"nvme")
+        self.assertEqual(nvme["random_page_cost"],"1.1")
+        self.assertEqual(nvme["effective_io_concurrency"],"200")
+        self.assertEqual(nvme["maintenance_io_concurrency"],"100")
+        self.assertEqual(nvme["default_statistics_target"],"250")
+        ssd=profile(8192,8,REGION_PG_STORAGE="ssd",REGION_PG_ANALYZE_STATISTICS_TARGET="400")
+        self.assertEqual(ssd["effective_io_concurrency"],"100")
+        self.assertEqual(ssd["maintenance_io_concurrency"],"64")
+        self.assertEqual(ssd["default_statistics_target"],"400")
+        generic=profile(4096,2,REGION_PG_STORAGE="generic",REGION_PG_MAINTENANCE_IO_CONCURRENCY="12")
+        self.assertEqual(generic["maintenance_io_concurrency"],"12")
+        self.assertEqual(generic["effective_io_concurrency"],"16")
+        with self.assertRaises(subprocess.CalledProcessError):
+            profile(4096,2,REGION_PG_ANALYZE_STATISTICS_TARGET="1001")
+
     def test_invalid_inputs(self):
         for memory,cpu,env in [(0,2,{}),(128,2,{}),(4096,0,{}),("invalid",2,{}),
                 (4096,2,{"REGION_PG_PROFILE":"unknown"}),(4096,2,{"REGION_PG_STORAGE":"auto"})]:

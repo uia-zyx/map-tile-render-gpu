@@ -38,7 +38,7 @@ WHERE n.nspname=:'region_schema' AND c.relkind='r'
 \echo Active generation :region_schema
 SELECT name,setting,unit FROM pg_settings WHERE name IN
   ('shared_buffers','effective_cache_size','work_mem','maintenance_work_mem','autovacuum_work_mem',
-   'random_page_cost','effective_io_concurrency','max_connections','max_parallel_workers','max_parallel_workers_per_gather',
+   'random_page_cost','effective_io_concurrency','maintenance_io_concurrency','max_connections','max_parallel_workers','max_parallel_workers_per_gather',
    'max_parallel_maintenance_workers','default_statistics_target') ORDER BY name;
 \if :analyze
   SELECT set_config('default_statistics_target', :'stats_target', false);

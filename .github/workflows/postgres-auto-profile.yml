@@ -34,7 +34,7 @@ jobs:
           export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
           echo "::add-mask::$POSTGRES_PASSWORD"
           echo "::add-mask::$MAP_READER_PASSWORD"
-          export REGION_PG_STORAGE=ssd
+          export REGION_PG_STORAGE=nvme
           limits="$RUNNER_TEMP/resource-limit.yml"
           cat > "$limits" <<'EOF'
           services:
@@ -53,7 +53,7 @@ jobs:
             server_compose exec -T db sh /app/resource-profile.sh profile | tee "$results/$name-profile.txt"
             sql -c "SELECT name,setting,COALESCE(unit,'') FROM pg_settings WHERE name IN
               ('shared_buffers','effective_cache_size','work_mem','maintenance_work_mem','autovacuum_work_mem',
-              'random_page_cost','effective_io_concurrency','max_connections','max_parallel_workers',
+              'random_page_cost','effective_io_concurrency','maintenance_io_concurrency','default_statistics_target','max_connections','max_parallel_workers',
               'max_parallel_workers_per_gather','max_parallel_maintenance_workers',
               'fsync','full_page_writes','synchronous_commit','autovacuum') ORDER BY name" | tee "$results/$name-settings.txt"
             python3 verify_postgres_profile.py "$results/$name-profile.txt" "$results/$name-settings.txt"
@@ -64,14 +64,19 @@ jobs:
           grep -qx 'effective_cpu_count=2' "$results/automatic-profile.txt"
           grep -qx 'shared_buffers=512MB' "$results/automatic-profile.txt"
           grep -qx 'random_page_cost=1.1' "$results/automatic-profile.txt"
+          grep -qx 'effective_io_concurrency=200' "$results/automatic-profile.txt"
+          grep -qx 'maintenance_io_concurrency=100' "$results/automatic-profile.txt"
+          grep -qx 'default_statistics_target=250' "$results/automatic-profile.txt"
           sql -c "SELECT PostGIS_Full_Version()" | grep -q POSTGIS
           sql -c "CREATE TABLE profile_sentinel (id integer primary key); INSERT INTO profile_sentinel VALUES(42);"
           # Server lifecycle only, same named volume, explicit tuning wins.
-          export REGION_PG_SHARED_BUFFERS=192MB REGION_PG_WORK_MEM=3MB
+          export REGION_PG_SHARED_BUFFERS=192MB REGION_PG_WORK_MEM=3MB REGION_PG_STORAGE=ssd REGION_PG_ANALYZE_STATISTICS_TARGET=400
           server_compose up -d --wait --force-recreate db
           record_profile override
           grep -qx 'shared_buffers=192MB' "$results/override-profile.txt"
           grep -qx 'work_mem=3MB' "$results/override-profile.txt"
+          grep -qx 'effective_io_concurrency=100' "$results/override-profile.txt"
+          grep -qx 'default_statistics_target=400' "$results/override-profile.txt"
           sql -c "SELECT id FROM profile_sentinel" | grep -qx 42
           grep -qx 'max_connections=50' "$results/automatic-profile.txt"
           # User-requested ceiling must be effective after DB-only restart,
