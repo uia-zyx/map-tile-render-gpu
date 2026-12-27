@@ -212,6 +212,18 @@ def validate(root_dir,example):
         assert environment(all_services[service])["MAP_CPU_THREADS"]=="3"
     assert environment(default["renderer"])["MAP_CPU_THREADS"]=="3"
     assert environment(default["renderer"])["MAP_RENDER_SOURCE_FANOUT"]=="auto"
+    assert environment(default["renderer"])["MAP_POSTGIS_POOL_IDLE_PER_DSN"]=="2"
+    prior_active=env.get("MAP_RENDER_MAX_ACTIVE")
+    prior_idle=env.get("MAP_POSTGIS_POOL_IDLE_PER_DSN")
+    env["MAP_RENDER_MAX_ACTIVE"]="auto";env["MAP_POSTGIS_POOL_IDLE_PER_DSN"]="auto"
+    try:
+        effective=environment(config(file)["services"]["renderer"])
+        assert effective["MAP_RENDER_MAX_ACTIVE"]=="auto" and effective["MAP_POSTGIS_POOL_IDLE_PER_DSN"]=="auto"
+    finally:
+        if prior_active is None:env.pop("MAP_RENDER_MAX_ACTIVE",None)
+        else:env["MAP_RENDER_MAX_ACTIVE"]=prior_active
+        if prior_idle is None:env.pop("MAP_POSTGIS_POOL_IDLE_PER_DSN",None)
+        else:env["MAP_POSTGIS_POOL_IDLE_PER_DSN"]=prior_idle
     prior_fanout=env.get("MAP_RENDER_SOURCE_FANOUT")
     env["MAP_RENDER_SOURCE_FANOUT"]="4"
     try:

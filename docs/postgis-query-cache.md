@@ -134,3 +134,29 @@ skip only the speculative union on comparable requests; exact layer reads,
 visibility, order, freshness and partial-source diagnostics remain unchanged.
 The debug event `composite_source_fanout` and health counters
 `batch_coalesced` and `batch_speculative_cooldown_skips` expose this behavior.
+
+### Resource-aware scheduler (opt-in)
+
+The shipped default is still `MAP_RENDER_MAX_ACTIVE=2` and
+`MAP_RENDER_SOURCE_FANOUT=auto` (two). Explicit active counts 1–4 retain
+previous semantics. To test adaptive concurrency, set `MAP_RENDER_MAX_ACTIVE=auto`.
+It starts at up to two, detects actual CPU affinity/quota and visible memory
+cgroup limits, and caps at three with ≥8 CPUs/8 GiB or four with ≥16 CPUs/16 GiB.
+Missing cgroup memory evidence conservatively caps at two. It only raises
+capacity after a sustained healthy interactive queue and low measured database
+pool wait/occupancy; memory pressure, pool saturation, or worse completion
+rate lowers the limit without cancelling admitted work. Separate idle bursts
+start conservatively. One bulk job remains allowed and bulk WMS worker
+capacity is not widened. The process-wide source/DB work cap stays eight;
+this is not an increase to PostgreSQL max_connections.
+
+`MAP_POSTGIS_POOL_IDLE_PER_DSN=2` remains the default. Set it to `auto` to
+retain up to the exact DSN's observed concurrent peak (2–4), or an explicit
+1–4. This never changes the eight active and eight idle global ceilings,
+credential isolation, read-only transaction reset, connection lifetime or
+cancellation. `/healthz` exposes aggregate `postgis_pool` active/waiting,
+wait EWMA, connect/reuse and idle counts, plus `render_admission` effective
+resource bounds, current limit and adaptive increases/decreases. No DSN
+or SQL values are exposed. Enable auto only after measuring the same workload
+on the actual target container; the default remains fixed two until broader
+high-core native benchmarks show a benefit.
