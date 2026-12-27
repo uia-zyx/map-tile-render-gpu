@@ -1,20 +1,22 @@
 name: Full regional cartography validation
 on:
+  workflow_call:
   workflow_dispatch:
   push:
     paths:
       - 'examples/**'
       - '.github/workflows/regional-osm.yml'
       - 'tests/fixtures/regional/full/**'
-      - 'src/sheets.rs'
-      - 'src/sheet_layout.py'
+      - 'src/server/api/sheets.rs'
+      - 'src/server/mod.rs'
+      - 'src/server/api/sheet_layout.py'
       - 'tests/sheets_http_smoke.py'
       - 'tests/collar_http_smoke.py'
       - 'tests/large_wms_http_smoke.py'
-      - 'src/wms.rs'
-      - 'src/builtin.rs'
-      - 'src/builtin_heritage_style.rs'
-      - 'src/builtin_historical_catalog.rs'
+      - 'src/server/api/wms.rs'
+      - 'src/server/project_services/builtin.rs'
+      - 'src/server/project_services/builtin_heritage_style.rs'
+      - 'src/server/project_services/builtin_historical_catalog.rs'
 jobs:
   full-region:
     runs-on: ubuntu-latest
@@ -24,7 +26,7 @@ jobs:
         shell: bash
         working-directory: examples
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
       - name: Acquire and verify actual public Tula snapshot
         run: |
@@ -151,12 +153,12 @@ jobs:
       - name: Civil sheet marginalia
         if: startsWith(github.ref_name, 'validation/collar-')
         run: |
-          cat ../src/sheet_layout.py | docker compose --env-file .env --env-file .env.local exec -T renderer /usr/bin/python3 - orientation_check | tee "$RUNNER_TEMP/full-region/evidence/wmm-reference.json"
+          cat ../src/server/api/sheet_layout.py | docker compose --env-file .env --env-file .env.local exec -T renderer /usr/bin/python3 - orientation_check | tee "$RUNNER_TEMP/full-region/evidence/wmm-reference.json"
           /usr/bin/python3 ../tests/collar_http_smoke.py http://127.0.0.1:18082 tula "$RUNNER_TEMP/full-region/evidence/source-provenance.json" "$RUNNER_TEMP/full-region/evidence/marginalia"
       - name: Real projected large WMS and one 10000 PNG
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'validation/wms-')
         run: /usr/bin/python3 ../tests/large_wms_http_smoke.py http://127.0.0.1:18082 tula "$RUNNER_TEMP/full-region/evidence/wms"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: full-region-cartography-evidence

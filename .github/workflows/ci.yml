@@ -1,14 +1,15 @@
 name: Rust and render smoke
 on:
+  workflow_call:
   push:
   pull_request:
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
       - run: npm ci --prefix web && npm test --prefix web && npm run build --prefix web
@@ -199,6 +200,7 @@ jobs:
           /usr/bin/python3 tests/point_line_components_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/polygon_fills_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/place_search_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
+          /usr/bin/python3 tests/source_layout_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/linked_styles_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/workspace_browser_fixture.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/feature_info_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
@@ -277,34 +279,34 @@ jobs:
           node tests/studio_metatile_browser_smoke.mjs http://localhost:8080 "$RUNNER_TEMP/studio-metatile-shots"
       - name: Save actual project workspace browser screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: project-workspace-browser
           path: ${{ runner.temp }}/workspace-browser/*.png
           if-no-files-found: warn
       - name: Save actual project history browser screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: project-history-browser
           path: ${{ runner.temp }}/project-history-shots/*.png
           if-no-files-found: warn
       - name: Save actual studio guide browser screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: studio-guide-browser
           path: ${{ runner.temp }}/studio-guide-shots/*.png
           if-no-files-found: warn
       - name: Save actual Studio metatile screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: studio-metatile-browser
           path: ${{ runner.temp }}/studio-metatile-shots/*.png
           if-no-files-found: warn
       - name: Save actual native synthetic quarter-class PNGs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: quarter-classes-synthetic-native
           path: ${{ runner.temp }}/quarter-synthetic/*.png
@@ -312,10 +314,12 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Validate single-file launcher profiles and selection logic
         run: |
           /usr/bin/python3 -m unittest discover -s tests -p test_start_renderer.py -q
+          /usr/bin/python3 -m unittest discover -s tests -p test_release_docker.py -q
+          /usr/bin/python3 tools/release_docker.py context-check
           /usr/bin/python3 tests/compose_profiles_smoke.py docker compose
       - name: Validate the single root Compose for all profiles
         run: docker compose --profile '*' config --quiet

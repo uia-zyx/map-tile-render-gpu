@@ -3,7 +3,7 @@ import collections,http.server,json,pathlib,re,subprocess,sys,threading,urllib.p
 import react_update_depth_mock as base
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 MODES={'filter':(422,'invalid_filter','validate_style',False),'timeout':(504,'query_timeout','vector_source',True),'connection':(503,'connection_unavailable','source',True),'fatal':(500,'internal_error','geometry',False),'unknown':(500,'unknown_private_code','raw_sql_stage',True)}
-requests=collections.Counter(); mode='filter'; lock=threading.Lock()
+requests=collections.Counter(); cross_scenarios=[]; mode='filter'; lock=threading.Lock()
 class H(base.H):
  def route(self,body=None):
   global mode
@@ -13,7 +13,10 @@ class H(base.H):
   match=re.search(r'/composite/(\d+)/(\d+)/(\d+)\.png',p)
   if match and mode!='partial':
    selected=mode;status,code,stage,retry=MODES[selected]
-   with lock:requests[(selected,*match.groups())]+=1
+   page=urllib.parse.parse_qs(urllib.parse.urlparse(self.headers.get('Referer','')).query).get('fixture',[None])[0]
+   with lock:
+    requests[(selected,*match.groups())]+=1
+    if page!=selected:cross_scenarios.append((selected,page,*match.groups()))
    request_id=42242+status
    # Test hostile private text, false aliases and IDs: none may reach DOM.
    payload={'error':'SELECT password FROM postgres://secret','code':code,'stage':stage,'retryable':retry,'request_id':request_id,'layer_id':'minor-roads' if selected!='unknown' else 'private_secret_layer','omitted_sources':[{'layer_id':'major-roads','code':'query_timeout','source_alias':'regional','mask_source_id':'minor-roads'},{'layer_id':'private_secret_layer','code':'query_timeout','source_alias':'secret_db','mask_source_id':None}]}
@@ -27,6 +30,7 @@ if __name__=='__main__':
   try:
    out=pathlib.Path(sys.argv[1]).resolve();out.mkdir(parents=True,exist_ok=True)
    subprocess.run(['node',str(ROOT/'tests/render_http_error_browser_smoke.mjs'),f'http://127.0.0.1:{server.server_port}',str(out)],check=True,timeout=140)
+   assert not cross_scenarios, ("cross-scenario requests",cross_scenarios)
    for name in MODES:
     matched={key:count for key,count in requests.items() if key[0]==name};assert matched,name
     # No automatic retry for typed source/render failures; each page fixture is visited once.

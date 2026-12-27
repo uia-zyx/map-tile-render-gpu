@@ -1206,7 +1206,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "map-tile-render-gpu"
+name = "rustmap-studio"
 version = "0.1.0"
 dependencies = [
  "anyhow",

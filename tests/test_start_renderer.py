@@ -399,6 +399,48 @@ class LauncherTests(unittest.TestCase):
         bad=self.image_config();bad["services"]["renderer-cpu"]["image"]="wgpu:test"
         with self.assertRaises(start.LaunchError):start.renderer_images(bad)
 
+    def test_release_pull_verifies_labels_and_never_retags(self):
+        version="v1.2.3-rc.1";env=start.release_environment(version)
+        name=env["MAP_CUDA_IMAGE"]
+        self.assertEqual(name,"ghcr.io/uia-zyx/rust-map-studio:cuda-v1.2.3-rc.1")
+        self.assertEqual(env["MAP_IMPORTER_IMAGE"],"ghcr.io/uia-zyx/rust-map-studio:importer-v1.2.3-rc.1")
+        image={"Architecture":"amd64","Os":"linux","Config":{"Labels":{
+            "org.opencontainers.image.source":start.RELEASE_SOURCE,"org.opencontainers.image.version":version,
+            "org.opencontainers.image.revision":"a"*40,"org.rustmap.family":"cuda"}}}
+        fake=FakeDocker()
+        with patch.object(fake,"cli",create=True,side_effect=[result(),result(stdout=json.dumps(image))]) as docker:
+            start.pull_release_image(fake,name,"cuda",version)
+            self.assertEqual(docker.call_args_list[0].args[0],["pull",name])
+            self.assertFalse(any("tag" in call.args[0] or "build" in call.args[0] for call in docker.call_args_list))
+        image["Config"]["Labels"]["org.rustmap.family"]="standard"
+        with patch.object(fake,"cli",create=True,side_effect=[result(),result(stdout=json.dumps(image))]):
+            with self.assertRaises(start.LaunchError):start.pull_release_image(fake,name,"cuda",version)
+        with patch.object(fake,"cli",create=True) as docker:
+            with self.assertRaises(start.LaunchError):start.pull_release_image(fake,"old:local","cuda",version)
+            docker.assert_not_called()
+
+    def test_main_release_cpu_never_builds_and_overrides_compose_images(self):
+        version="v1.2.3";env=start.release_environment(version)
+        cfg=self.image_config()
+        for service in start.RENDERERS:
+            family=start.image_family(service);cfg["services"][service]["image"]=env[f"MAP_{family.upper()}_IMAGE"]
+        fake=FakeDocker(active=["db"])
+        original=fake.compose
+        def compose(args,*a,**kw):
+            if "config" in args:return result(stdout=json.dumps(cfg))
+            return original(args,*a,**kw)
+        fake.compose=compose
+        with (patch.object(start,"Docker",return_value=fake),
+              patch.object(start,"daemon_facts",return_value=(False,True)),
+              patch.object(start,"pull_release_image") as pull,
+              patch.object(start,"ensure_image") as local):
+            self.assertEqual(start.main(["--mode","cpu","--release",version]),0)
+        self.assertEqual(fake.release_env,env)
+        pull.assert_called_once_with(fake,env["MAP_CPU_IMAGE"],"cpu",version)
+        local.assert_not_called()
+        self.assertFalse(any("build" in c[0] for c in fake.calls))
+        self.assertTrue(any("up" in c[0] and "--no-build" in c[0] for c in fake.calls))
+
     def test_guided_menu_and_safe_url(self):
         with patch("builtins.input",side_effect=["2","3"]):
             self.assertEqual(start.guided_arguments(),["--example","--mode","wgpu","--open"])

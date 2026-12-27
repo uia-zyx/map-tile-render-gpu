@@ -49,7 +49,7 @@ def make_archive(path):
   db.executemany('INSERT INTO tiles VALUES(?,?,?,?)',[(Z,X,(1<<Z)-1-Y,gzip.compress(raw)),(Z,2,1,raw),(Z,2,2,b'broken bytes')])
 
 def helper(path,mode,*args):
- return subprocess.run(['python3','-I',str(ROOT/'src/vector_mbtiles.py'),mode,str(path),'selected','["kind","rank"]',*map(str,args)],capture_output=True,timeout=10)
+ return subprocess.run(['python3','-I',str(ROOT/'src/server/api/vector_mbtiles.py'),mode,str(path),'selected','["kind","rank"]',*map(str,args)],capture_output=True,timeout=10)
 
 def helper_checks(work):
  path=work/'native.mbtiles';make_archive(path)

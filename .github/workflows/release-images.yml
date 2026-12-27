@@ -1,0 +1,130 @@
+name: Publish versioned RustMap Studio images
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+concurrency:
+  group: rustmap-ghcr-release
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: github.repository == 'uia-zyx/rust-map-studio'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.gate.outputs.version }}
+      revision: ${{ steps.gate.outputs.revision }}
+      core: ${{ steps.gate.outputs.core }}
+      cuda: ${{ steps.gate.outputs.cuda }}
+      catalog: ${{ steps.gate.outputs.catalog }}
+      direct: ${{ steps.gate.outputs.direct }}
+      regional: ${{ steps.gate.outputs.regional }}
+      profile: ${{ steps.gate.outputs.profile }}
+      sdk: ${{ steps.gate.outputs.sdk }}
+    steps:
+      # Verified actions/checkout v4.2.2 commit, not a mutable action tag.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require exact released main commit and inspect required validations
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release_docker.py gate
+
+  # Existing exact successful runs are reused. Only missing/failed gates
+  # execute their existing native workflow at the released commit.
+  core:
+    needs: gate
+    if: needs.gate.outputs.core != 'true'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  cuda:
+    needs: gate
+    if: needs.gate.outputs.cuda != 'true'
+    uses: ./.github/workflows/cuda-compile.yml
+    permissions:
+      contents: read
+
+  catalog:
+    needs: gate
+    if: needs.gate.outputs.catalog != 'true'
+    uses: ./.github/workflows/data-catalog-import.yml
+    permissions:
+      contents: read
+
+  direct:
+    needs: gate
+    if: needs.gate.outputs.direct != 'true'
+    uses: ./.github/workflows/regional-direct.yml
+    permissions:
+      contents: read
+
+  regional:
+    needs: gate
+    if: needs.gate.outputs.regional != 'true'
+    uses: ./.github/workflows/regional-osm.yml
+    permissions:
+      contents: read
+
+  profile:
+    needs: gate
+    if: needs.gate.outputs.profile != 'true'
+    uses: ./.github/workflows/postgres-auto-profile.yml
+    permissions:
+      contents: read
+
+  sdk:
+    needs: gate
+    if: needs.gate.outputs.sdk != 'true'
+    uses: ./.github/workflows/sdk.yml
+    permissions:
+      contents: read
+
+  publish:
+    needs: [gate, core, cuda, catalog, direct, regional, profile, sdk]
+    if: >-
+      ${{ always() && needs.gate.result == 'success' &&
+          (needs.core.result == 'success' || (needs.core.result == 'skipped' && needs.gate.outputs.core == 'true')) &&
+          (needs.cuda.result == 'success' || (needs.cuda.result == 'skipped' && needs.gate.outputs.cuda == 'true')) &&
+          (needs.catalog.result == 'success' || (needs.catalog.result == 'skipped' && needs.gate.outputs.catalog == 'true')) &&
+          (needs.direct.result == 'success' || (needs.direct.result == 'skipped' && needs.gate.outputs.direct == 'true')) &&
+          (needs.regional.result == 'success' || (needs.regional.result == 'skipped' && needs.gate.outputs.regional == 'true')) &&
+          (needs.profile.result == 'success' || (needs.profile.result == 'skipped' && needs.gate.outputs.profile == 'true')) &&
+          (needs.sdk.result == 'success' || (needs.sdk.result == 'skipped' && needs.gate.outputs.sdk == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Prepare isolated BuildKit builder
+        run: |
+          docker buildx create --name rustmap-release --driver docker-container --use
+          docker buildx inspect --bootstrap
+      - name: Build, smoke-test, then publish immutable version tags
+        run: python3 tools/release_docker.py publish
+      - if: always()
+        run: |
+          docker logout ghcr.io || true
+          docker buildx rm rustmap-release || true

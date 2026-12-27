@@ -22,6 +22,11 @@ import subprocess
 import sys
 import uuid
 
+try:
+    from .release_docker import release_version, release_image, ReleaseError, SOURCE as RELEASE_SOURCE
+except ImportError:  # Direct execution: python tools/start_renderer.py
+    from release_docker import release_version, release_image, ReleaseError, SOURCE as RELEASE_SOURCE
+
 RENDERERS = frozenset({"renderer", "renderer-cpu", "renderer-nvidia", "renderer-drm", "renderer-wslg", "renderer-cuda"})
 VENDORS = {"nvidia": "0x10de", "amd": "0x1002", "intel": "0x8086"}
 PCI_TO_VENDOR = {v: k for k, v in VENDORS.items()}
@@ -50,6 +55,7 @@ CPU = Candidate("renderer-cpu", "CPU (явно)", env={
 class Docker:
     def __init__(self, file: Path, project: str | None = None):
         self.file = file.resolve()
+        self.release_env: dict[str, str] = {}
         self.prefix = ["docker", "compose", "-f", str(self.file)]
         # Load the public regional defaults first and optional ignored
         # operator overrides second, without printing either file.
@@ -77,7 +83,7 @@ class Docker:
     def _run(self, argv: list[str], env: dict[str, str] | None = None,
              capture: bool = True, timeout: int | None = None) -> subprocess.CompletedProcess:
         try:
-            return subprocess.run(argv, cwd=self.file.parent, env={**self.host_ids, **os.environ, **(env or {})},
+            return subprocess.run(argv, cwd=self.file.parent, env={**self.host_ids, **os.environ, **self.release_env, **(env or {})},
                                   text=True, encoding="utf-8", errors="replace",
                                   capture_output=capture, timeout=timeout, check=False)
         except FileNotFoundError as e:
@@ -255,6 +261,37 @@ def ensure_image(docker: Docker, names: dict[str, str], service: str,
     print("Сборка только:", target, flush=True)
     if docker.compose(["build", target], capture=False).returncode or local_image_id(docker, name) is None:
         raise LaunchError("Сборка Docker образа не прошла.")
+
+
+def release_environment(version: str) -> dict[str, str]:
+    version=release_version(version)
+    return {f"MAP_{family.upper()}_IMAGE":release_image(family,version)
+            for family in ("cpu","wgpu","cuda","importer")}
+
+
+def pull_release_image(docker: Docker, name: str, family: str, version: str) -> None:
+    # Never retag an older local binary as a Release. The versioned registry
+    # manifest must be pulled and its packaged platform/provenance verified.
+    if name != release_image(family,version):
+        raise LaunchError("Compose не использует ожидаемый версионный образ Release.")
+    print("Загрузка готового образа:",name,flush=True)
+    if docker.cli(["pull",name],capture=False,timeout=1800).returncode:
+        raise LaunchError("Не удалось загрузить Release. Если пакет приватный, выполните docker login ghcr.io с разрешённым доступом read:packages.")
+    result=docker.cli(["image","inspect","--format","{{json .}}",name],timeout=30)
+    if result.returncode:
+        raise LaunchError("Не удалось проверить загруженный образ Release.")
+    image=json.loads(result.stdout)
+    if not isinstance(image,dict) or not isinstance(image.get("Config"),dict):
+        raise LaunchError("Docker вернул некорректные данные образа Release.")
+    labels=image["Config"].get("Labels") or {}
+    expected="standard" if family in ("cpu","wgpu") else family
+    if (not isinstance(labels,dict) or image.get("Architecture")!="amd64" or image.get("Os")!="linux" or
+            labels.get("org.opencontainers.image.source")!=RELEASE_SOURCE or
+            labels.get("org.opencontainers.image.version")!=version or
+            labels.get("org.rustmap.family")!=expected or
+            not isinstance(labels.get("org.opencontainers.image.revision"),str) or
+            not re.fullmatch(r"[0-9a-f]{40}",labels["org.opencontainers.image.revision"])):
+        raise LaunchError("Загруженный образ не соответствует платформе, версии или семейству Release.")
 
 
 def guided_arguments() -> list[str]:
@@ -630,6 +667,7 @@ def main(argv: list[str] | None = None) -> int:
     build = p.add_mutually_exclusive_group()
     build.add_argument("--skip-build", "--no-build", dest="skip_build", action="store_true", help="только существующий локальный образ, без сборки")
     build.add_argument("--build", action="store_true", help="явно обновить образ выбранного режима")
+    build.add_argument("--release", metavar="vX.Y.Z", help="загрузить проверенный версионный образ GHCR без локальной сборки")
     p.add_argument("--open", action="store_true", help="открыть Studio после проверки готовности")
     p.add_argument("--menu", action="store_true", help="интерактивное меню (без других аргументов)")
     p.add_argument("--project-name", help="явное имя существующего Compose проекта")
@@ -638,7 +676,7 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--menu используется без других аргументов")
     if args.import_only and (not args.example or args.stop or args.probe_only or args.require_gpu or args.mode != "auto" or args.drm_device or args.allow_wslg):
         p.error("--import-only требует --example и не совмещается с выбором/диагностикой renderer")
-    if args.stop and (args.probe_only or args.require_gpu or args.mode != "auto" or args.drm_device or args.allow_wslg):
+    if args.stop and (args.probe_only or args.require_gpu or args.mode != "auto" or args.drm_device or args.allow_wslg or args.release):
         p.error("--stop не совмещается с выбором/диагностикой GPU")
     if args.project_name and not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", args.project_name):
         p.error("некорректное Compose project name")
@@ -650,13 +688,24 @@ def main(argv: list[str] | None = None) -> int:
     file = root / ("examples/compose.yml" if args.example else "compose.yml")
     docker = Docker(file, args.project_name)
     try:
+        if args.release:
+            docker.release_env=release_environment(args.release)
         if args.import_only:
             importer = Docker(root / "examples/compose.import.yml", args.project_name)
+            if args.release:importer.release_env=docker.release_env
             config = importer.compose(["config", "--format", "json"], timeout=30)
             if config.returncode:
                 raise LaunchError("Compose config импортёра не прошёл проверку.")
-            large_import, import_seconds = regional_limits(json.loads(config.stdout))
-            if not args.skip_build and importer.compose(["build", "importer"],capture=False).returncode:
+            resolved_import=json.loads(config.stdout)
+            large_import, import_seconds = regional_limits(resolved_import)
+            if args.release:
+                # Refuse before a potentially large pull when a renderer is
+                # active; import still rechecks the lifecycle before DB work.
+                if active_renderers(docker):
+                    raise LaunchError("Перед импортом остановите renderer: --example --stop.")
+                name=resolved_import.get("services",{}).get("importer",{}).get("image")
+                pull_release_image(importer,name,"importer",args.release)
+            elif not args.skip_build and importer.compose(["build", "importer"],capture=False).returncode:
                 raise LaunchError("Сборка Docker образа импортёра не прошла.")
             import_region(docker, importer, large_import, import_seconds)
             return 0
@@ -676,12 +725,14 @@ def main(argv: list[str] | None = None) -> int:
         names = renderer_images(resolved)
         prepared = choices[0].service if choices else CPU.service
         if choices or not strict:
-            ensure_image(docker, names, prepared, args.skip_build, args.build)
+            if args.release:pull_release_image(docker,names[image_family(prepared)],image_family(prepared),args.release)
+            else:ensure_image(docker, names, prepared, args.skip_build, args.build)
         selected = choose(docker, choices, mode, strict)
         if image_family(selected.service) != image_family(prepared):
             # Auto fallback may need a missing CPU tag; do not overwrite an
             # existing CPU image or compile the same standard binary twice.
-            ensure_image(docker, names, selected.service, args.skip_build)
+            if args.release:pull_release_image(docker,names[image_family(selected.service)],image_family(selected.service),args.release)
+            else:ensure_image(docker, names, selected.service, args.skip_build)
         if args.probe_only:
             print("Только диагностика. Сервис не запускался и не останавливался:", selected.service)
             return 0
@@ -690,7 +741,7 @@ def main(argv: list[str] | None = None) -> int:
             open_ready_ui(docker, resolved, selected)
         print("Адрес настроен в Compose (региональный пример по умолчанию :8082, основной :8080).")
         return 0
-    except (LaunchError, ValueError, OSError, subprocess.TimeoutExpired) as e:
+    except (LaunchError, ReleaseError, ValueError, OSError, subprocess.TimeoutExpired) as e:
         print("Ошибка запуска:", e, file=sys.stderr)
         return 2
 

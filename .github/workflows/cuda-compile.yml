@@ -1,21 +1,26 @@
 name: CUDA kernel compile and CPU oracle
 on:
+  workflow_call:
   push:
     paths:
-      - 'src/cuda.rs'
-      - 'src/cuda_kernel.cu'
+      - 'src/engine/cuda.rs'
+      - 'src/engine/mod.rs'
+      - 'src/server/mod.rs'
+      - 'src/engine/cuda_kernel.cu'
       # Shared composition affects the GPU render entry point too.
-      - 'src/composite.rs'
+      - 'src/server/render/composite.rs'
       - 'Dockerfile'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/cuda-compile.yml'
   pull_request:
     paths:
-      - 'src/cuda.rs'
-      - 'src/cuda_kernel.cu'
+      - 'src/engine/cuda.rs'
+      - 'src/engine/mod.rs'
+      - 'src/server/mod.rs'
+      - 'src/engine/cuda_kernel.cu'
       # Shared composition affects the GPU render entry point too.
-      - 'src/composite.rs'
+      - 'src/server/render/composite.rs'
       - 'Dockerfile'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -24,17 +29,17 @@ jobs:
   host-oracle:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
       - name: Compile the very same pixel kernel for a host oracle
         run: |
-          g++ -x c++ -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Werror src/cuda_kernel.cu -o "$RUNNER_TEMP/cuda-host-oracle"
+          g++ -x c++ -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Werror src/engine/cuda_kernel.cu -o "$RUNNER_TEMP/cuda-host-oracle"
           MAP_CUDA_HOST_ORACLE="$RUNNER_TEMP/cuda-host-oracle" cargo test --locked --lib cuda::tests -- --nocapture
   cuda-image:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Validate single-file CUDA profiles
         run: |
           docker compose --profile gpu-cuda config --format json > "$RUNNER_TEMP/map-cuda-compose.json"

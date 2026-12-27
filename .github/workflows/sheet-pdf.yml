@@ -2,10 +2,11 @@ name: Hybrid sheet PDF
 on:
   push:
     paths:
-      - 'src/sheets.rs'
-      - 'src/sheet_layout.py'
-      - 'web/src/components/SheetPanel.tsx'
-      - 'web/src/sheetDomain.ts'
+      - 'src/server/api/sheets.rs'
+      - 'src/server/mod.rs'
+      - 'src/server/api/sheet_layout.py'
+      - 'web/src/components/export/SheetPanel.tsx'
+      - 'web/src/domain/export/sheetDomain.ts'
       - 'tests/sheet_pdf*'
       - '.github/workflows/sheet-pdf.yml'
       - 'Dockerfile'

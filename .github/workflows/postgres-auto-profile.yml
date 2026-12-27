@@ -1,5 +1,6 @@
 name: Regional PostgreSQL automatic resource profile
 on:
+  workflow_call:
   push:
     paths:
       - "examples/resource-profile.sh"
@@ -23,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: python3 -m unittest discover -s examples -p test_resource_profile.py -v
       - name: Real PostgreSQL settings under 4 GiB / 2.5 CPU Docker limits
         shell: bash
@@ -89,7 +90,7 @@ jobs:
           grep -qx 'work_mem=1MB' "$results/connections800-profile.txt"
           sql -c "SELECT id FROM profile_sentinel" | grep -qx 42
           sql -c "SELECT bool_and(source='command line') FROM pg_settings WHERE name IN ('shared_buffers','work_mem','effective_cache_size','random_page_cost')" | grep -qx t
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: postgres-auto-profile

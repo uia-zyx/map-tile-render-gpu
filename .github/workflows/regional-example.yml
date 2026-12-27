@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
       - name: Real regional snapshot, actual public DEM and transactional cutover
         shell: bash
@@ -379,7 +379,7 @@ jobs:
           print('WKB REAL TULA TRANSPORT MEASUREMENTS',json.dumps(report))
           (root/'wkb-transport-report.json').write_text(json.dumps(report,indent=2))
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: regional-render-evidence

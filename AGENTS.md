@@ -10,3 +10,27 @@ The application is a universal GIS and cartographic renderer, not a single-theme
 6. Use the existing localization mechanism; update RU/EN together. Verify actual desktop/mobile UI where possible, no horizontal overflow, and real supported controls with native data. Do not report unimplemented features or unsupported semantics as complete.
 
 See `docs/STUDIO_WORKSPACE.md` for the workspace structure. Follow the same principles in any new UI.
+
+## Code organization
+
+Use the canonical layout in [docs/CODE_LAYOUT.md](docs/CODE_LAYOUT.md). Keep reusable cartographic code in the Rust library groups and HTTP/application orchestration under `src/server`; do not widen private interfaces only to move a file. Preserve root public library re-exports, HTTP/JSON/config compatibility, Docker entry points and user store paths. Place web validation in domain modules, feature controls in their component group, and tests beside their owners. Update embedded asset paths, CI filters and RU/EN coverage whenever code moves; preserve historical fixture references.
+## Release and Docker publishing rules
+
+- A release must reference an exact reviewed commit in canonical `main`, with
+  all required native CI validations successful for that SHA. Reuse verified
+  successes; run missing validations at the same commit before publishing.
+- Publish containers only from an explicitly published versioned GitHub Release
+  (`vX.Y.Z` or `vX.Y.Z-rc.N`). Build the standard CPU/WGPU, CUDA, and regional
+  importer images from the same commit. Smoke-test all images before promoting
+  version tags; record their digests. Never overwrite an existing version tag or
+  publish an unvalidated build, mutable `latest`, branch snapshot, or draft.
+- Use GHCR and the workflow's limited `GITHUB_TOKEN` permissions. Pin external
+  Actions to reviewed commit SHAs. Do not copy secrets, operator projects,
+  databases, caches, downloaded regional data, or credentials into build context.
+  The only map data included are the reviewed synthetic demo fixtures and presets.
+  Never change package visibility automatically; release images inherit the
+  package owner's configured visibility (new GHCR packages are private by default).
+- Keep separate CPU/WGPU/CUDA/importer version tags compatible with Compose and
+  the launcher. Release startup pulls the chosen validated image without building;
+  it must not trigger an importer, delete volumes, or retag an older local binary.
+  See `docs/releases.md` before releasing.

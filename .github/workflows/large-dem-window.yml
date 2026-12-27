@@ -2,17 +2,19 @@ name: Large local DEM window
 on:
   push:
     paths:
-      - 'src/terrain.rs'
+      - 'src/server/api/terrain.rs'
+      - 'src/server/mod.rs'
       - 'tests/large_dem_window_smoke.py'
       - 'tests/large_dem_window_browser_smoke.mjs'
-      - 'web/src/components/TerrainPanel.tsx'
+      - 'web/src/components/map/TerrainPanel.tsx'
       - '.github/workflows/large-dem-window.yml'
   pull_request:
     paths:
-      - 'src/terrain.rs'
+      - 'src/server/api/terrain.rs'
+      - 'src/server/mod.rs'
       - 'tests/large_dem_window_smoke.py'
       - 'tests/large_dem_window_browser_smoke.mjs'
-      - 'web/src/components/TerrainPanel.tsx'
+      - 'web/src/components/map/TerrainPanel.tsx'
       - '.github/workflows/large-dem-window.yml'
 jobs:
   local-cog:
