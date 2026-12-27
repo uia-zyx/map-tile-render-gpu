@@ -52,7 +52,7 @@ red=[1,0,0,1];blue=[0,0,1,1]
 with tempfile.TemporaryDirectory() as d:
     root=pathlib.Path(d);(root/'projects').mkdir()
     (root/'base.geojson').write_text('{"type":"FeatureCollection","features":[]}')
-    table_refs=[{'id':t,'schema':'map_tile_test','table':t,'geometry_column':'geom'} for t in ('query_group','parent_dense','overview_polygons','wkb_dense_lines')]
+    table_refs=[{'id':t,'schema':'map_tile_test','table':t,'geometry_column':'geom'} for t in ('query_group','parent_dense','overview_polygons','wkb_dense_lines','wkb_detail_polygons')]
     configured=[{'id':id,'title':id,'kind':'postgis','style':{'point':c,'radius':5},'postgis_simplify_m':m}
         for id,c,m in [('configured-red',red,2),('configured-blue',blue,2),('configured-other',blue,3)]]
     configured += [{'id':id,'title':id,'kind':'postgis','style':{'fill':c,'generalize':True,
@@ -122,6 +122,25 @@ with tempfile.TemporaryDirectory() as d:
         large['nodes'][0].pop('query_source_id');install(b,'/api/projects/large-plain',large)
         assert raw_large==shared(b,'/api/projects/large-plain')
         print(f'LARGE GROUP FALLBACK HTTP PASS group=1 rejected probe + 2 complete children, rows=25001+1, ms={elapsed:.1f}',flush=True)
+        # Detailed z14 native polygon paint can exceed the old cap, with
+        # exact full geometry and no partial image. Labels still use the
+        # historical bounded path rather than expanding collision candidates.
+        detail=copy.deepcopy(draft);detail['sources'][0]['table_id']='wkb_detail_polygons'
+        detail['nodes'][0].pop('filter');detail['nodes'][0].pop('query_source_id')
+        detail['nodes'][0]['children']=[node('red',red,{'op':'lte','column':'id','value':50002})]
+        detail['nodes'][0]['children'][0]['style']={'fill':red,'stroke':[0,0,0,1],'width':0.45,'generalize':False}
+        install(b,'/api/projects/detail-polygons',detail)
+        begin=time.perf_counter()
+        raw_detail=call(b,'/api/projects/detail-polygons/composite/14/9903/5126.png?layers=red&renderer=cpu')[1]
+        detail_ms=(time.perf_counter()-begin)*1000
+        assert Image.open(io.BytesIO(raw_detail)).convert('RGBA').getchannel('A').getextrema()[1]>0
+        dd=stats(b,'/api/projects/detail-polygons')
+        assert dd['queries_started']==dd['queries_completed']==1 and dd['query_failures']==0,dd
+        labeled=copy.deepcopy(detail)
+        labeled['nodes'][0]['children'][0]['style']['label']={'field':'name','size':12,'min_zoom':14}
+        install(b,'/api/projects/detail-polygons-labeled',labeled)
+        call(b,'/api/projects/detail-polygons-labeled/composite/14/9903/5126.png?layers=red&renderer=cpu',want=500)
+        print(f'DETAILED POLYGON HTTP PASS z14 rows=50002 ms={detail_ms:.1f}, active-label cap retained',flush=True)
         # More complex feature-zoom styles stay on ordinary SQL (no silent filtering).
         edit=[{'id':'red','style':{'point':red,'radius':5,'feature_zoom':{'field':'category','default_range':[1,22],'categories':{'red':[0,22]}}}},{'id':'blue','style':{'point':blue,'radius':5,'feature_zoom':{'field':'category','default_range':[0,22],'categories':{}}}}]
         start=stats(b);assert shared(b,style=edit)==shared(b,'/api/projects/plain',edit);assert stats(b)['queries_completed']-start['queries_completed']==2

@@ -452,6 +452,24 @@ pub(super) fn overview_bbox_threshold(style:&map_tile_render_gpu::geometry::Styl
     let metres=map_tile_render_gpu::generalization::metres_per_px(z);
     Some(0.95*rules.min_polygon_bbox_px2*metres*metres)
 }
+/// Detailed expanded reads are safe only for simple independent polygon
+/// painting. Actual type/SRID is additionally verified in source SQL.
+fn detailed_large_polygon_style(style:&map_tile_render_gpu::geometry::Style,z:u8,simplify:Option<f64>)->bool{
+    if z<=12||simplify.is_some()||style.label.as_ref().is_some_and(|l|l.active(z))
+        ||style.spatial_mask.is_some()||style.symbol_passes.is_some()||style.expressions.is_some()
+        ||style.polygon_fills.is_some()||style.pattern.is_some()||style.hatch.is_some()
+        ||style.casing.is_some()||style.dash.is_some()||style.symbol.is_some()||style.point_asset.is_some()
+        ||style.point_declutter.is_some()||style.civil_symbols||style.road_attributes||style.line_grade||style.line_options.is_some()
+    {return false;}
+    if style.generalize {
+        if style.building_aggregation.as_ref().is_some_and(|r|r.active(z)){return false;}
+        if style.generalization.as_ref().is_some_and(|g|z<=g.max_zoom&&g.polygon_tolerance_px>0.){return false;}
+        // Legacy small-footprint merging only applies without an explicit
+        // building-contour configuration. Preserve a whole legacy selection.
+        if style.building_aggregation.is_none()&&style.generalization.as_ref().map_or(z<=13,|g|z<=g.max_zoom&&g.aggregate_buildings){return false;}
+    }
+    true
+}
 /// For unlabeled polygon-only data, the shared symbol halo is unused. The
 /// source verifies native polygon metadata before honoring these conservative
 /// geometry bounds. Keep full halo for label-active/mixed/unknown sources.
@@ -621,12 +639,14 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     let ticket=cache.generation.load(Ordering::Relaxed);
     cache.queries.fetch_add(1, Ordering::Relaxed);
     let response = if let Some(binding) = &l.catalog_leaf {
-        // Expanded ordinary streams are limited to coarse direct render reads.
-        // On detailed tiles/inspector/mask/hybrid paths retain the historical
-        // bounded WKB/JSON contract. A failed group probe uses this same
-        // direct-child path; neither parent nor group cap is expanded.
-        if style.is_some() && l.overlay.is_none() && mask_filter.is_none() && tile.is_some_and(|t|t.z<=12) {
-            sources::postgis_composite_render_data(dsn,&binding.table,bbox,tight,binding.filter.as_ref(),zoom,l.cfg.postgis_simplify_m,overview_bbox_area).await
+        // Coarse behavior is unchanged; detailed large reads are restricted
+        // to independent simple polygon paint. The SQL metadata gate refuses
+        // mixed/nonpolygon sources, and the same hard count/byte/RAM guard
+        // remains in force. Parent/group/inspection/hybrid caps do not change.
+        let coarse=tile.is_some_and(|t|t.z<=12);
+        let detail=style.zip(tile).is_some_and(|(style,t)|detailed_large_polygon_style(style,t.z,l.cfg.postgis_simplify_m));
+        if style.is_some() && l.overlay.is_none() && mask_filter.is_none() && (coarse||detail) {
+            sources::postgis_composite_render_data(dsn,&binding.table,bbox,tight,binding.filter.as_ref(),zoom,l.cfg.postgis_simplify_m,overview_bbox_area,detail).await
         }else{
             sources::postgis_composite_data(dsn,&binding.table,bbox,tight,binding.filter.as_ref(),zoom,l.cfg.postgis_simplify_m,overview_bbox_area).await
         }
@@ -711,6 +731,25 @@ mod tests {
         assert!(off.batch_join(&key,0).1);
         assert!(active.raw.set(Some((raw(),0,Instant::now()))).is_ok());
         assert!(!off.batch_join(&key,0).1);
+    }
+    #[test]
+    fn detailed_large_style_requires_independent_simple_polygon_paint(){
+        use map_tile_render_gpu::geometry::{Style,BuildingAggregation};
+        let plain=Style::default();
+        assert!(!detailed_large_polygon_style(&plain,13,None),"legacy small-building aggregation remains conservative");
+        assert!(detailed_large_polygon_style(&plain,14,None));
+        assert!(!detailed_large_polygon_style(&plain,14,Some(60.)));
+        let labeled:Style=serde_json::from_value(serde_json::json!({"label":{"field":"name","size":12,"min_zoom":17}})).unwrap();
+        assert!(detailed_large_polygon_style(&labeled,14,None));
+        assert!(!detailed_large_polygon_style(&labeled,17,None));
+        let mut contour=Style::default();contour.building_aggregation=Some(BuildingAggregation::default());
+        assert!(detailed_large_polygon_style(&contour,14,None),"explicit inactive contour retains the exact shapes");
+        contour.building_aggregation.as_mut().unwrap().max_zoom=16;
+        assert!(!detailed_large_polygon_style(&contour,14,None));
+        let legacy:Style=serde_json::from_value(serde_json::json!({"generalization":{"max_zoom":15,"aggregate_buildings":true}})).unwrap();
+        assert!(!detailed_large_polygon_style(&legacy,14,None));
+        let simplified:Style=serde_json::from_value(serde_json::json!({"generalization":{"max_zoom":15,"polygon_tolerance_px":1}})).unwrap();
+        assert!(!detailed_large_polygon_style(&simplified,14,None));
     }
     #[test]
     fn tight_geometry_candidate_is_conservative_and_respects_label_zoom(){

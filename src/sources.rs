@@ -849,9 +849,11 @@ pub async fn postgis_composite_data(dsn:&str,table:&TableRef,bbox:[f64;4],tight_
     postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,false,None,min_bbox_area_m2,tight_bbox,binary_geometry_enabled()).await
 }
 /// Expanded transport is exclusive to an ordinary catalog-bound render selected by the caller.
-pub async fn postgis_composite_render_data(dsn:&str,table:&TableRef,bbox:[f64;4],tight_bbox:Option<[f64;4]>,filter:Option<&FilterExpr>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>,min_bbox_area_m2:Option<f64>)->Result<PostgisTileData>{
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum LargeReadMode { Disabled, Coarse, DetailPolygon }
+pub async fn postgis_composite_render_data(dsn:&str,table:&TableRef,bbox:[f64;4],tight_bbox:Option<[f64;4]>,filter:Option<&FilterExpr>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>,min_bbox_area_m2:Option<f64>,detailed_polygon_only:bool)->Result<PostgisTileData>{
     let relation=format!("{}.{}",table.schema,table.table);
-    let large=std::env::var("MAP_POSTGIS_LARGE_RENDER").map_or(true,|v|v=="1");
+    let large=if !std::env::var("MAP_POSTGIS_LARGE_RENDER").map_or(true,|v|v=="1"){LargeReadMode::Disabled}else if detailed_polygon_only{LargeReadMode::DetailPolygon}else{LargeReadMode::Coarse};
     postgis_geojson_impl_mode(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,false,None,min_bbox_area_m2,tight_bbox,binary_geometry_enabled(),large).await
 }
 pub async fn postgis_composite_configured_data(dsn:&str,table:&str,geom:&str,bbox:[f64;4],tight_bbox:Option<[f64;4]>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>)->Result<PostgisTileData>{
@@ -876,7 +878,7 @@ async fn postgis_geojson_impl(
     tight_bbox:Option<[f64;4]>,
     binary_transport:bool,
 ) -> Result<PostgisTileData> {
-    postgis_geojson_impl_mode(dsn,table,geometry_column,bbox,catalog_filter,zoom,simplify_m,native_bounds,group_filters,min_bbox_area_m2,tight_bbox,binary_transport,false).await
+    postgis_geojson_impl_mode(dsn,table,geometry_column,bbox,catalog_filter,zoom,simplify_m,native_bounds,group_filters,min_bbox_area_m2,tight_bbox,binary_transport,LargeReadMode::Disabled).await
 }
 async fn postgis_geojson_impl_mode(
     dsn: &str,
@@ -891,7 +893,7 @@ async fn postgis_geojson_impl_mode(
     min_bbox_area_m2:Option<f64>,
     tight_bbox:Option<[f64;4]>,
     binary_transport:bool,
-    large_transport:bool,
+    large_mode:LargeReadMode,
 ) -> Result<PostgisTileData> {
     use crate::source_failure::{driver_failure,DriverPhase,SourceFailure,SourceFailureKind};
     validate_bbox(bbox, true)?;
@@ -1019,6 +1021,14 @@ async fn postgis_geojson_impl_mode(
         // This fast path is strictly a render transport, never an inspector or
         // a catalog permission shortcut. Unsupported geometries/budgets retry
         // the unchanged SQL within the original read-only deadline.
+        // Detailed large render requests must be verified native polygon
+        // geometry in the same read-only metadata transaction. Unknown/mixed,
+        // non-3857 and nonpolygon sources retain the old ordinary cap.
+        let large_transport=match large_mode{
+            LargeReadMode::Disabled=>false,
+            LargeReadMode::Coarse=>true,
+            LargeReadMode::DetailPolygon=>polygon_native && simplify_m.is_none(),
+        };
         if binary_transport && large_transport && catalog_filter.is_some() && !native_bounds && group_filters.is_none(){
             let binary_sql=spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,false,None,properties,min_bbox_parameter,true,true);
             let max_features=LARGE_MAX_FEATURES+1;
@@ -1825,7 +1835,7 @@ mod tests {
         let dense=TableRef{id:"dense".into(),schema:"map_tile_test".into(),table:"wkb_dense".into(),geometry_column:"geom".into()};
         let filter=FilterExpr::Lte{column:"id".into(),value:serde_json::json!(25001)};
         let bbox=[37.,55.,38.,56.];
-        let mut data=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_dense","geom",bbox,Some((&dense,Some(&filter))),None,None,false,None,None,None,true,true).await.unwrap();
+        let mut data=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_dense","geom",bbox,Some((&dense,Some(&filter))),None,None,false,None,None,None,true,LargeReadMode::Coarse).await.unwrap();
         assert!(!data.cacheable&&data.bytes.is_empty()&&data.large_budget.is_some());
         let GeoJson::FeatureCollection(c)=&mut data.geojson else{panic!("collection required")};
         let mut ids=c.features.iter().map(|f|f.property("id").unwrap().as_i64().unwrap()).collect::<Vec<_>>();ids.sort_unstable();
@@ -1858,7 +1868,7 @@ mod tests {
         let row=client.query_one("SELECT ST_NPoints(geom),ST_AsGeoJSON(geom,9,0) FROM map_tile_test.wkb_large_polygon",&[]).await.unwrap();
         let points:i32=row.get(0);let legacy:String=row.get(1);let legacy_size=legacy.len();
         assert!(legacy_size>MAX_TILE_BYTES,"fixture must exceed former JSON byte budget");
-        let data=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_large_polygon","geom",bbox,Some((&polygon,None)),None,None,false,None,None,None,true,true).await.unwrap();
+        let data=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_large_polygon","geom",bbox,Some((&polygon,None)),None,None,false,None,None,None,true,LargeReadMode::Coarse).await.unwrap();
         assert!(!data.cacheable&&data.bytes.is_empty()&&data.large_budget.is_some());
         let GeoJson::FeatureCollection(c)=&data.geojson else{panic!("collection required")};assert_eq!(c.features.len(),1);
         let geojson::Value::Polygon(rings)=&c.features[0].geometry.as_ref().unwrap().value else{panic!("polygon required")};
@@ -1867,10 +1877,70 @@ mod tests {
         assert_eq!(c.features[0].geometry.as_ref().unwrap(),&expected,"all vertices of oversized polygon must match source oracle");
         eprintln!("LARGE ORDINARY NATIVE PASS dense=25001, uncut polygon vertices={points}, legacy geometry bytes={legacy_size}");
         drop(data);driver.abort();
-        let err=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_dense","geom",bbox,Some((&dense,None)),None,None,false,None,None,None,true,true).await.err().unwrap();
+        let err=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_dense","geom",bbox,Some((&dense,None)),None,None,false,None,None,None,true,LargeReadMode::Coarse).await.err().unwrap();
         assert_eq!(err.downcast_ref::<SourceFailure>().unwrap().0,SourceFailureKind::FeatureBudget);
         assert!(err.to_string().contains("compact feature/byte budget"),"{err}");
         eprintln!("LARGE ORDINARY PATHOLOGICAL COUNT REJECTED without partial data");
+    }
+
+    #[tokio::test]
+    async fn postgis_detailed_polygon_stream_real_fixture_if_configured(){
+        let Ok(dsn)=std::env::var("MAP_TILE_TEST_POSTGIS_DSN") else{eprintln!("skipping: configured PostGIS required");return;};
+        let table=TableRef{id:"detail-polygons".into(),schema:"map_tile_test".into(),table:"wkb_detail_polygons".into(),geometry_column:"geom".into()};
+        let filter=FilterExpr::Lte{column:"id".into(),value:serde_json::json!(50002)};
+        let tile=crate::tile::Tile::new(14,9903,5126).unwrap();
+        let full=tile.lonlat_bounds(1200.);
+        let wide=tile.lonlat_bounds(256.);
+        let narrow=tile.lonlat_bounds(64.);
+        let old=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_detail_polygons","geom",full,Some((&table,Some(&filter))),None,None,false,None,None,Some(wide),true,LargeReadMode::Disabled).await.err().unwrap();
+        assert_eq!(old.downcast_ref::<SourceFailure>().unwrap().0,SourceFailureKind::FeatureBudget);
+        let started=std::time::Instant::now();
+        let mut data=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_detail_polygons","geom",full,Some((&table,Some(&filter))),None,None,false,None,None,Some(wide),true,LargeReadMode::DetailPolygon).await.unwrap();
+        let wide_ms=started.elapsed().as_secs_f64()*1000.;
+        assert!(!data.cacheable&&data.bytes.is_empty()&&data.large_budget.is_some());
+        let GeoJson::FeatureCollection(c)=&mut data.geojson else{panic!("collection")};
+        assert_eq!(c.features.len(),50002);
+        let ids=c.features.iter().map(|f|f.property("id").unwrap().as_i64().unwrap()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids,(1..=50002).collect(),"all qualifying polygons retained");
+        c.features.sort_by_cached_key(|f|serde_json::to_vec(f).unwrap());
+        // Oracle pages are only test fixtures, joined before one normal
+        // render; production never paints chunks separately.
+        let mut expected=geojson::FeatureCollection{bbox:None,features:Vec::new(),foreign_members:None};
+        for (lo,hi) in [(0,12500),(12500,25001),(25001,37501),(37501,50002)]{
+            let range=FilterExpr::And{children:vec![
+                FilterExpr::Gt{column:"id".into(),value:serde_json::json!(lo)},
+                FilterExpr::Lte{column:"id".into(),value:serde_json::json!(hi)}]};
+            let GeoJson::FeatureCollection(part)=postgis_geojson_filtered(&dsn,&table,wide,Some(&range)).await.unwrap() else{panic!("collection")};
+            expected.features.extend(part.features);
+        }
+        expected.features.sort_by_cached_key(|f|serde_json::to_vec(f).unwrap());
+        assert_eq!(c.features,expected.features,"same feature attributes, full geometry and order");
+        let scene=crate::geometry::Scene::new_reserved(data.geojson,data.large_budget).unwrap();
+        let reference=crate::geometry::Scene::new(GeoJson::FeatureCollection(expected)).unwrap();
+        let mut style=crate::geometry::Style::default();style.generalize=false;style.fill=[0.1,0.2,0.3,1.];style.stroke=[0.,0.,0.,1.];style.width=0.45;
+        let actual=crate::cpu_raster::cpu(&scene.vertices(tile,&style).unwrap());
+        let oracle=crate::cpu_raster::cpu(&reference.vertices(tile,&style).unwrap());
+        assert!(actual.chunks_exact(4).any(|p|p[3]>0));
+        assert_eq!(actual,oracle,"detailed native polygon exact CPU pixel parity");
+        drop(scene);drop(reference);
+        // Measure a smaller conservative candidate in test only, not a
+        // production halo change. It must paint identical visible pixels.
+        let started=std::time::Instant::now();
+        let data=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_detail_polygons","geom",full,Some((&table,Some(&filter))),None,None,false,None,None,Some(narrow),true,LargeReadMode::DetailPolygon).await.unwrap();
+        let narrow_ms=started.elapsed().as_secs_f64()*1000.;
+        let GeoJson::FeatureCollection(c)=&data.geojson else{panic!("collection")};assert_eq!(c.features.len(),25001);
+        let narrow_scene=crate::geometry::Scene::new_reserved(data.geojson,data.large_budget).unwrap();
+        assert_eq!(actual,crate::cpu_raster::cpu(&narrow_scene.vertices(tile,&style).unwrap()),"test-only conservative tighter halo pixel parity");
+        drop(narrow_scene);
+        let too_many=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_detail_polygons","geom",full,Some((&table,None)),None,None,false,None,None,Some(wide),true,LargeReadMode::DetailPolygon).await.err().unwrap();
+        assert_eq!(too_many.downcast_ref::<SourceFailure>().unwrap().0,SourceFailureKind::FeatureBudget);
+        assert!(too_many.to_string().contains("compact feature/byte budget"),"{too_many}");
+        // Detailed native point source must not gain the expanded cap.
+        let points=TableRef{id:"dense".into(),schema:"map_tile_test".into(),table:"wkb_dense".into(),geometry_column:"geom".into()};
+        let point_filter=FilterExpr::Lte{column:"id".into(),value:serde_json::json!(25001)};
+        let forbidden=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_dense","geom",[37.,55.,38.,56.],Some((&points,Some(&point_filter))),None,None,false,None,None,None,true,LargeReadMode::DetailPolygon).await.err().unwrap();
+        assert_eq!(forbidden.downcast_ref::<SourceFailure>().unwrap().0,SourceFailureKind::FeatureBudget);
+        eprintln!("DETAILED POLYGON STREAM EXACT PASS wide=50002 ms={wide_ms:.1}, narrow_test_only=25001 ms={narrow_ms:.1}; CPU pixel equality, hard count and point cap retained");
     }
 
     #[tokio::test]
