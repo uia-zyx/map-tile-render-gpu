@@ -14,7 +14,7 @@ def resolve(directory, args=(), environment=None):
 for directory,port in [(ROOT,8443),(ROOT/"examples",8444)]:
     direct=resolve(directory)
     assert "https" not in direct["services"]
-    edge=resolve(directory,("-f","compose.https.yml"))
+    edge=resolve(directory,("-f",str(ROOT/"docker/https"/("example.yml" if directory==ROOT/"examples" else "root.yml"))))
     assert https_url(edge)==f"https://localhost:{port}/"
     assert set(edge["services"])-set(direct["services"])=={"https"}
     for mode in RENDERERS:
@@ -32,7 +32,7 @@ for directory,port in [(ROOT,8443),(ROOT/"examples",8444)]:
     assert set(proxy["environment"])=={"MAP_HTTPS_HOST","MAP_HTTPS_UPSTREAM","MAP_HTTPS_USER","MAP_HTTPS_PASSWORD_HASH"}
     assert all(v["target"] not in ("/var/run/docker.sock","/app/projects","/app/store") for v in proxy["volumes"])
     assert {v["target"] for v in proxy["volumes"]}=={"/data","/config","/etc/caddy/Caddyfile"}
-    custom=resolve(directory,("-f","compose.https.yml"),{"MAP_HTTPS_HOST":"maps.example.invalid","MAP_HTTPS_PORT":"9443","MAP_HTTPS_UPSTREAM":"renderer-cuda"})
+    custom=resolve(directory,("-f",str(ROOT/"docker/https"/("example.yml" if directory==ROOT/"examples" else "root.yml"))),{"MAP_HTTPS_HOST":"maps.example.invalid","MAP_HTTPS_PORT":"9443","MAP_HTTPS_UPSTREAM":"renderer-cuda"})
     assert https_url(custom)=="https://maps.example.invalid:9443/"
     assert custom["services"]["https"]["environment"]["MAP_HTTPS_UPSTREAM"]=="renderer-cuda"
 print("HTTPS Compose proof: HTTP unchanged, all 6 renderer profiles private, database unchanged, explicit origin and project-local CA volumes")

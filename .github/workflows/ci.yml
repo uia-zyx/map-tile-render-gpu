@@ -391,7 +391,7 @@ jobs:
           set -eu
           export MAP_UID=$(id -u) MAP_GID=$(id -g)
           python3 tools/start_renderer.py --mode cpu --no-build --https
-          dc=(docker compose -f compose.yml -f compose.https.yml)
+          dc=(docker compose -f compose.yml -f docker/https/root.yml)
           trap '"${dc[@]}" --profile "*" down --volumes' EXIT
           # Never publish the renderer's plain-text port or the private CA key.
           test -z "$(docker inspect --format '{{range $p, $v := .NetworkSettings.Ports}}{{if $v}}{{$p}}{{end}}{{end}}' "$("${dc[@]}" --profile '*' ps -q renderer-cpu)")"

@@ -1,4 +1,4 @@
-# Opt-in overlay only: docker compose -f compose.yml -f compose.https.yml up -d renderer https
+# Opt-in overlay only: docker compose -f compose.yml -f ../docker/https/example.yml up -d renderer https
 # Direct renderer host ports are removed; the edge is loopback-only by default.
 x-https-env: &https-env
   MAP_ALLOWED_HOSTS: "${MAP_HTTPS_HOST:-localhost}"

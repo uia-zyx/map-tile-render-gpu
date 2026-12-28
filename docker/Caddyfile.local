@@ -1,6 +1,7 @@
 {
 	admin off
 	skip_install_trust
+	default_sni {$MAP_HTTPS_HOST:localhost}
 	auto_https disable_redirects
 	servers {
 		protocols h1 h2

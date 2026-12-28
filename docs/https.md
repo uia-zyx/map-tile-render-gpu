@@ -22,11 +22,11 @@ A fresh client must explicitly trust only that project's root certificate.
 Export the public root, never its private key:
 
 ```powershell
-docker compose -f compose.yml -f compose.https.yml cp https:/data/caddy/pki/authorities/local/root.crt ./rustmap-local-root.crt
+docker compose -f compose.yml -f docker/https/root.yml cp https:/data/caddy/pki/authorities/local/root.crt ./rustmap-local-root.crt
 certutil -hashfile rustmap-local-root.crt SHA256
 ```
 
-Run the analogous command from `examples` for the regional instance. Check
+From `examples`, use `-f compose.yml -f ../docker/https/example.yml` for the regional instance. Check
 the fingerprint against your own container / deployment administrator before
 trusting. Windows: choose *Current User* → *Trusted Root Certification
 Authorities* in Certificate Import Wizard, or deliberately use
@@ -47,12 +47,12 @@ Stop HTTPS and its selected renderer (not DB or data):
 `python tools/start_renderer.py --https --stop` (add `--example` for regional).
 To return to HTTP, stop that instance first, then launch without `--https`.
 
-Equivalent manual Compose (root or examples, choose **one** renderer):
+Equivalent manual Compose from repository root (choose **one** renderer):
 ```powershell
 $env:MAP_HTTPS_UPSTREAM="renderer-cpu"
-docker compose -f compose.yml -f compose.https.yml up -d --no-build renderer-cpu https
+docker compose -f compose.yml -f docker/https/root.yml up -d --no-build renderer-cpu https
 ```
-For CUDA set upstream and service to `renderer-cuda`. Do not start multiple
+From examples use `-f compose.yml -f ../docker/https/example.yml` instead. For CUDA set upstream and service to `renderer-cuda`. Do not start multiple
 renderers simultaneously. Default manual upstream is the base `renderer`.
 Explicitly stop other running renderer profiles before manually switching.
 

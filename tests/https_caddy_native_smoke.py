@@ -16,7 +16,7 @@ def run(host="localhost"):
         d=pathlib.Path(td).resolve();port=freeport();cfg=d/'Caddyfile'
         text=(ROOT/'docker/Caddyfile.local').read_text().replace('https://{$MAP_HTTPS_HOST:localhost} {',f'https://{host}:{port} {{\n\tbind 127.0.0.1').replace('{$MAP_HTTPS_UPSTREAM:renderer}:8080',f'127.0.0.1:{backend.server_port}').replace('https://:443 {',f'https://:{port} {{\n\tbind 127.0.0.1')
         cfg.write_text(text)
-        env=dict(os.environ,XDG_DATA_HOME=str(d/'data'),XDG_CONFIG_HOME=str(d/'config'))
+        env=dict(os.environ,MAP_HTTPS_HOST=host,XDG_DATA_HOME=str(d/'data'),XDG_CONFIG_HOME=str(d/'config'))
         log=d/'log'
         with log.open('wb') as fp:
             proc=subprocess.Popen([str(CADDY),'run','--config',str(cfg),'--adapter','caddyfile'],env=env,stdout=fp,stderr=fp)

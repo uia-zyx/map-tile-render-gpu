@@ -83,7 +83,9 @@ class Docker:
             self.prefix += ["--project-name", project]
 
     def enable_https(self) -> None:
-        self.prefix += ["-f", str(self.file.with_name("compose.https.yml"))]
+        root = Path(__file__).resolve().parents[1]
+        name = "example.yml" if self.file.parent.name == "examples" else "root.yml"
+        self.prefix += ["-f", str(root / "docker/https" / name)]
 
     def _run(self, argv: list[str], env: dict[str, str] | None = None,
              capture: bool = True, timeout: int | None = None) -> subprocess.CompletedProcess:
