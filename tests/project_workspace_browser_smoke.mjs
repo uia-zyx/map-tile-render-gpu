@@ -623,14 +623,18 @@ try{
  await screenshot('workspace-style-template-gallery');
  const beforeVariant=await readProject(), variantLeaf=projectNode(beforeVariant.nodes,'Точки региона');
  await choose('Категория шаблона','places');await choose('Палитра','atlas');
- await until('document.querySelectorAll(".style-template-card").length===24 && document.querySelector(".style-template-pager [role=status]").textContent.match(/Найдено: [1-9][0-9]{2,}/)','large generated point catalog capped at 24 cards');
+ // Six curated point roles in this specific category × 16 Atlas techniques.
+ // The hosted screenshot confirms 96, not the global gallery's thousands.
+ await until('document.querySelectorAll(".style-template-card").length===24 && document.querySelector(".style-template-pager [role=status]").textContent.trim()==="Найдено: 96" && document.querySelector(".style-template-pager [aria-live]").textContent.trim()==="1 / 4"','exact 96 generated Atlas-point recipes capped at 24 cards');
  const firstVariantTitle=await evaluate('document.querySelector(".style-template-card strong").textContent');
  await click('button[aria-label="Следующая страница"]');
  await until('document.querySelector(".style-template-card strong").textContent!=='+JSON.stringify(firstVariantTitle),'page advances to distinct generated recipes');
  await click('button[aria-label="Предыдущая страница"]');
  await until('document.querySelector(".style-template-card strong").textContent==='+JSON.stringify(firstVariantTitle),'generated page returns');
  await screenshot('workspace-generated-templates');
- await clickText('.style-template-card button.primary','В черновик');
+ // Select the wide circle rather than the tiny first preview so the native
+ // center-pixel color oracle is not sensitive to subpixel antialias coverage.
+ assert.ok(await evaluate(`(()=>{const e=Array.from(document.querySelectorAll('.style-template-card')).find(x=>x.querySelector('strong')?.textContent==='Малый населённый пункт · Атлас · Круг Широкий');if(!e)return false;e.querySelector('button.primary').click();return true})()`),'exact generated wide-circle selection');
  await until('!document.querySelector("dialog.style-template-modal[open]") && !!document.querySelector(".style-editor .tag.pending")','generated style creates draft');
  assert.deepEqual((await readProject()).nodes,beforeVariant.nodes,'variant draft does not mutate live project');
  await clickText('.editor-actions button','Применить');
