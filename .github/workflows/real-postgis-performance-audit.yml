@@ -69,14 +69,25 @@ jobs:
           phase production
           boot
           phase production-restart
+          # Independent vector-only experiment in two initially empty cache
+          # subdirectories. Prime ONLY z14, restart, request z22 first then
+          # the remaining descendants. A safe fallback is measured, not hidden.
+          export MAP_DISK_TILE_CACHE_MODE=off MAP_POSTGIS_PARENT_ZOOM=14 MAP_POSTGIS_PARENT_MAX_ZOOM=22 MAP_POSTGIS_PARENT_INTERACTIVE_POLICY=eager
+          export MAP_POSTGIS_PARENT_DISK_DIR=/app/store/cache/audit-parent-z14 MAP_POSTGIS_EXACT_DISK_DIR=/app/store/cache/audit-exact-z14 MAP_POSTGIS_EXACT_DISK=1
+          export MAP_POSTGIS_QUERY_CACHE_MODE=read-write MAP_POSTGIS_QUERY_CACHE_TTL_SECS=30 MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB=64 MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB=128 MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB=32 MAP_POSTGIS_SCENE_CACHE_MIB=0
+          boot; phase vector-prime
+          boot; phase vector-children
+          boot; phase vector-repeat
           export MAP_DISK_TILE_CACHE_MODE=off MAP_POSTGIS_PARENT_ZOOM=off MAP_POSTGIS_EXACT_DISK=0 MAP_POSTGIS_QUERY_CACHE_MODE=off MAP_POSTGIS_SCENE_CACHE_MIB=0
-          # Paired same-image exact ordinary SQL/render requests; cross-over
-          # ordering within each phase is fixed; report warm DB caveat.
+          boot; phase vector-direct
+          # Paired exact saved-style previews bypass RAM and disk PNG caches;
+          # query cache is off, batching stays enabled for the on phase.
+          # DB/OS remain warm from import and earlier phases.
           export MAP_POSTGIS_AUTO_BATCH=0; boot; phase batch-off
           export MAP_POSTGIS_AUTO_BATCH=1; boot; phase batch-on
           # Force style preview path with exact saved style and raw RAM hits;
           # final PNG/parent/exact-disk all off to isolate processed scenes.
-          export MAP_POSTGIS_QUERY_CACHE_MODE=read-write MAP_POSTGIS_QUERY_CACHE_TTL_SECS=300 MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB=64 MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB=128 MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB=32
+          export MAP_POSTGIS_QUERY_CACHE_MODE=read-write MAP_POSTGIS_QUERY_CACHE_TTL_SECS=30 MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB=64 MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB=128 MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB=32
           export MAP_POSTGIS_SCENE_CACHE_MIB=0; boot; phase scene-off
           export MAP_POSTGIS_SCENE_CACHE_MIB=32; boot; phase scene-on
           # Experimental software WGPU, only report if actual health confirms

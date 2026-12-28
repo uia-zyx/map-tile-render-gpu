@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError,URLError
 from urllib.parse import urlencode
-p=argparse.ArgumentParser();p.add_argument('base');p.add_argument('phase',choices=['production','production-restart','batch-off','batch-on','scene-off','scene-on','software-wgpu','compare']);p.add_argument('out',type=Path);p.add_argument('--db');p.add_argument('--renderer');a=p.parse_args();a.out.mkdir(parents=True,exist_ok=True)
+p=argparse.ArgumentParser();p.add_argument('base');p.add_argument('phase',choices=['production','production-restart','vector-prime','vector-children','vector-repeat','vector-direct','batch-off','batch-on','scene-off','scene-on','software-wgpu','compare']);p.add_argument('out',type=Path);p.add_argument('--db');p.add_argument('--renderer');a=p.parse_args();a.out.mkdir(parents=True,exist_ok=True)
 project='/api/projects/ci-performance';lon,lat=37.62,54.19
 
 def quant(v):
@@ -18,26 +18,44 @@ def summarize(rows,seconds):
     complete=[r for r in rows if r['status']==200 and not r['partial']]
     return dict(n=len(rows),full_200=len(complete),partial_200=sum(r['status']==200 and r['partial'] for r in rows),http_500=sum(r['status']==500 for r in rows),http_503=sum(r['status']==503 for r in rows),http_status=dict(collections.Counter(str(r['status']) for r in rows)),latency_all=quant([r['ms'] for r in rows]),latency_complete=quant([r['ms'] for r in complete]),complete_throughput_per_s=len(complete)/max(.001,seconds),offered_completed_per_s=len(rows)/max(.001,seconds),cache=dict(collections.Counter(r.get('cache') or 'none' for r in rows)))
 if a.phase=='compare':
-    files={f.stem:json.loads(f.read_text()) for f in a.out.glob('phase-*.json')};assert 'phase-production' in files
+    files={f.stem:json.loads(f.read_text()) for f in a.out.glob('phase-*.json')}
+    required={f'phase-{x}' for x in ('production','production-restart','vector-prime','vector-children','vector-repeat','vector-direct','batch-off','batch-on','scene-off','scene-on')}
+    assert required<=set(files),('Missing required phases',sorted(required-set(files)))
     result=dict(source='full real public Tula OSM, DEM off. Same DB/import; app cache cold not OS/DB cold.',commit=os.environ.get('GITHUB_SHA'),phases={k:v['summary'] for k,v in files.items()},comparison={})
-    for first,second in [('batch-off','batch-on'),('scene-off','scene-on')]:
-        a1=files.get('phase-'+first);a2=files.get('phase-'+second)
-        if not (a1 and a2):continue
-        prefix='cold-z' if first=='batch-off' else 'scene-cold-z'
-        r1={r['name']:r for r in a1['rows'] if r['name'].startswith(prefix)};r2={r['name']:r for r in a2['rows'] if r['name'].startswith(prefix)};assert r1.keys()==r2.keys()
+    for first,second,section,select in [('batch-off','batch-on','cold',lambda r:r['name'].startswith('cold-z')),('scene-off','scene-on','cold',lambda r:r['name'].startswith('scene-cold-z') and '-warm-' not in r['name']),('scene-off','scene-on','warm',lambda r:'-warm-' in r['name'])]:
+        a1=files['phase-'+first];a2=files['phase-'+second]
+        r1={r['name']:r for r in a1['rows'] if select(r)};r2={r['name']:r for r in a2['rows'] if select(r)}
+        assert r1 and r1.keys()==r2.keys()
         full=[n for n in r1 if r1[n]['status']==r2[n]['status']==200 and not r1[n]['partial'] and not r2[n]['partial']];assert full
         mismatches=[n for n in full if r1[n]['sha256']!=r2[n]['sha256']]
         different_outcomes=[n for n in r1 if (r1[n]['status'],r1[n]['partial'])!=(r2[n]['status'],r2[n]['partial'])]
         assert a1['attribute_witness']==a2['attribute_witness'],('actual attribute page changed',first,second)
-        result['comparison'][first+'→'+second]={'raw_cache_hits':[v['health_after']['postgis_query_cache']['hits']-v['health_before']['postgis_query_cache']['hits'] for v in (a1,a2)],'processed_scene_hits':[v['health_after']['postgis_query_cache']['scenes']['hits']-v['health_before']['postgis_query_cache']['scenes']['hits'] for v in (a1,a2)],'common_full':len(full),'exact_png_mismatches':mismatches,'different_outcomes':different_outcomes,'paired_p50_ms':[statistics.median([r[n]['ms'] for n in full]) for r in (r1,r2)]}
+        result['comparison'][first+'→'+second+'-'+section]={'raw_cache_hits':[v['health_after']['postgis_query_cache']['hits']-v['health_before']['postgis_query_cache']['hits'] for v in (a1,a2)],'processed_scene_hits':[v['health_after']['postgis_query_cache']['scenes']['hits']-v['health_before']['postgis_query_cache']['scenes']['hits'] for v in (a1,a2)],'common_full':len(full),'exact_png_mismatches':mismatches,'different_outcomes':different_outcomes,'paired_p50_ms':[statistics.median([r[n]['ms'] for n in full]) for r in (r1,r2)]}
         # Do not silently hide incomplete pairs or claim acceleration with pixel changes.
-        assert not mismatches,(first,second,mismatches)
-    if 'phase-production-restart' in files:
-        prod={tuple(r['xyz']):r for r in files['phase-production']['rows'] if 'xyz' in r and r['status']==200 and not r['partial']}
-        repeated=[r for r in files['phase-production-restart']['rows'] if r['status']==200 and not r['partial'] and tuple(r['xyz']) in prod]
-        assert repeated and all(r['sha256']==prod[tuple(r['xyz'])]['sha256'] for r in repeated)
-        result['restart']={'matching_full':len(repeated),'cache_hits':sum(r['cache']=='HIT' for r in repeated)}
-    (a.out/'performance-summary.json').write_text(json.dumps(result,indent=2));print('REAL_RENDER_AUDIT_OK',json.dumps({'phases':list(files),'comparisons':result['comparison'],'restart':result.get('restart')},ensure_ascii=True));raise SystemExit
+        assert not mismatches,(first,second,section,mismatches)
+    # Separate direct SQL oracle for every requested level. Prime only z14,
+    # then z22 FIRST after restart, then descend. Later child requests may
+    # benefit from coverage earlier siblings established; report each phase.
+    vector_rows={k:{tuple(r['xyz']):r for r in files['phase-'+k]['rows']} for k in ('vector-prime','vector-children','vector-repeat','vector-direct')}
+    for k,levels in [('vector-prime',[14]),('vector-children',list(range(22,14,-1))),('vector-repeat',list(range(14,23))),('vector-direct',list(range(14,23)))]:
+        assert [r['xyz'][0] for r in files['phase-'+k]['rows']]==levels,('unexpected vector request order',k)
+    first={**vector_rows['vector-prime'],**vector_rows['vector-children']};repeat=vector_rows['vector-repeat'];direct=vector_rows['vector-direct']
+    assert len(first)==9 and first.keys()==repeat.keys()==direct.keys()
+    assert all(r.get('cache')!='HIT' for rr in (first,repeat,direct) for r in rr.values())
+    comparisons=[]
+    for xyz in sorted(first):
+        z=xyz[0];rr=[first[xyz],repeat[xyz],direct[xyz]];complete=[r['status']==200 and not r['partial'] for r in rr]
+        assert len({r['sha256'] for r,ok in zip(rr,complete) if ok})<=1,('vector/direct PNG mismatch',xyz,rr)
+        groups=[files['phase-'+k]['summary'][f'vector-z{z}'] for k in ('vector-prime' if z==14 else 'vector-children','vector-repeat','vector-direct')]
+        comparisons.append({'xyz':xyz,'full':complete,'statuses':[r['status'] for r in rr],'ms':[r['ms'] for r in rr],'sql_calls':[g['database_delta'].get('spatial_render',{}).get('calls',0) for g in groups],'cache_counters':[g['source_cache_delta'] for g in groups]})
+    assert any(all(row['full']) for row in comparisons),'no complete vector/direct match'
+    assert len({json.dumps(files['phase-'+k]['attribute_witness'],sort_keys=True) for k in vector_rows})==1,'attribute witness differs across vector/direct phases'
+    result['vector_disk']={'label':'explicit z14 anchor, z22 first after restart; then z21..15; second restart repeat; direct no-cache independent SQL oracle; no final PNG hits. Source coverage can be incomplete, SQL fallback is counted.','levels':comparisons}
+    prod={tuple(r['xyz']):r for r in files['phase-production']['rows'] if 'xyz' in r and r['status']==200 and not r['partial']}
+    repeated=[r for r in files['phase-production-restart']['rows'] if r['status']==200 and not r['partial'] and tuple(r['xyz']) in prod]
+    assert repeated and all(r['sha256']==prod[tuple(r['xyz'])]['sha256'] for r in repeated)
+    result['restart']={'matching_full':len(repeated),'cache_hits':sum(r['cache']=='HIT' for r in repeated)}
+    (a.out/'performance-summary.json').write_text(json.dumps(result,indent=2));print('REAL_RENDER_AUDIT_OK',json.dumps({'phases':list(files),'comparisons':result['comparison'],'vector_disk':result['vector_disk'],'restart':result.get('restart')},ensure_ascii=True));raise SystemExit
 assert a.db and a.renderer
 
 def fetch(path,body=None):
@@ -76,6 +94,17 @@ health=obj(project+'/healthz');assert 'OpenStreetMap' in health['attribution'];l
 backend=health['backend'];renderer='gpu' if a.phase=='software-wgpu' else 'cpu'
 assert (backend=='cpu')==(renderer=='cpu'),(backend,renderer)
 if a.phase=='software-wgpu':assert health.get('software') is True and not health.get('hardware_confirmed'),health
+# Prove the intended policy was actually accepted by the running renderer.
+q=health['postgis_query_cache']
+if a.phase in ['batch-off','batch-on','vector-direct']:
+    assert q['mode']=='off' and not q['parent']['enabled'] and not q['exact_disk']['enabled'] and not q['scenes']['enabled'],q
+    if a.phase.startswith('batch-'):assert q['auto_batch']==(a.phase=='batch-on'),q
+elif a.phase in ['scene-off','scene-on']:
+    assert q['mode']=='read-write' and q['ttl_seconds']==30 and not q['parent']['enabled'] and not q['exact_disk']['enabled'] and q['scenes']['enabled']==(a.phase=='scene-on'),q
+elif a.phase in ['vector-prime','vector-children','vector-repeat']:
+    assert q['mode']=='read-write' and q['parent']['enabled'] and q['parent']['parent_zoom']==14 and q['parent']['max_zoom']==22 and q['parent']['interactive_policy']=='eager' and q['exact_disk']['enabled'] and not q['scenes']['enabled'],q
+    assert q['parent']['disk']['available'] and q['exact_disk']['disk']['available'],q
+if a.phase.startswith(('batch-','scene-','vector-')):assert not health['disk_tile_cache']['enabled'] and not health['raster_source_cache']['enabled'],health
 # This exact saved project's IDs are used for each zoom, not an arbitrary
 # query or a new geometry simplification policy.
 def visible(z):return [l for l in layers if l['visible'] and l['opacity']>0 and l['min_zoom']<=z<=l['max_zoom']]
@@ -90,16 +119,27 @@ def render(t,override=False):
     code,h,raw,ms=fetch(project+f'/composite/{z}/{x}/{y}.png',body)
     if code==200:assert raw.startswith(b'\x89PNG\r\n\x1a\n'),h
     return {'name':name,'xyz':[z,x,y],'status':code,'partial':h.get('x-map-partial','').lower()=='true','cache':h.get('x-map-cache'),'request_id':int(h['x-map-request-id']) if 'x-map-request-id'in h else None,'sha256':hashlib.sha256(raw).hexdigest() if code==200 else None,'bytes':len(raw),'ms':ms,'layers':len(ls)}
+def cache_counters(h):
+    q=h['postgis_query_cache'];parent=q['parent'];exact=q['exact_disk'];scene=q['scenes'];pd=parent.get('disk') or {};ed=exact.get('disk') or {}
+    return {'raw_ram_hits':q['hits'],'queries_started':q['queries_started'],'batch_queries_started':q['batch_queries_started'],'parent_hits':parent['hits'],'parent_ram_hits':parent['ram_hits'],'parent_disk_hits':pd.get('hits',0),'parent_complete_blocks':parent['complete_blocks'],'parent_loads_started':parent['loads_started'],'parent_fallbacks':parent['fallbacks'],'exact_disk_hits':exact['hits'],'exact_disk_reads':ed.get('hits',0),'exact_disk_writes':exact['writes'],'scene_hits':scene['hits']}
 rows=[];summary={}
-def group(name,tasks,concurrency=1,override=False,paired=None):
+def group(name,tasks,concurrency=1,override=False,paired=None,require_sql=False):
+    cache_before=cache_counters(obj(project+'/healthz')) if override else None
     before=db_snapshot();start=time.perf_counter()
     if concurrency==1: rr=[render(t,override) for t in tasks]
     else:
         with concurrent.futures.ThreadPoolExecutor(concurrency) as pool:rr=list(pool.map(lambda t:render(t,override),tasks))
     elapsed=time.perf_counter()-start;after=db_snapshot()
     stats=summarize(rr,elapsed);stats['database_delta']=delta(before,after);stats['wall_seconds']=elapsed;summary[name]=stats;rows.extend(rr)
+    if override:
+        cache_after=cache_counters(obj(project+'/healthz'))
+        stats['source_cache_delta']={k:cache_after[k]-cache_before[k] for k in cache_after}
+        assert all(r.get('cache')!='HIT' for r in rr),('final PNG cache unexpectedly served a preview',name,rr)
+    if require_sql:assert stats['database_delta'].get('spatial_render',{}).get('calls',0)>0,('cold workload made no spatial SQL calls',name,stats)
     if paired:
+        assert len(rr)==len(paired)
         for r,q in zip(rr,paired):
+            assert r['xyz']==q['xyz'],(name,r,q)
             if r['status']==q['status']==200 and not r['partial'] and not q['partial']:assert r['sha256']==q['sha256'],(name,r,q)
     print('AUDIT_PHASE',a.phase,name,json.dumps(stats),flush=True);return rr
 
@@ -135,10 +175,17 @@ if a.phase=='production':
     summary['wms']=dict(summarize(wr,sum(r['ms'] for r in wr)/1000),database_delta=delta(pre,db_snapshot()));rows.extend(wr)
 elif a.phase=='production-restart':
     group('restart-durable-cached',[task(f'restart-z{z}',z) for z in [4,8,12,14,16,18,20]])
+elif a.phase.startswith('vector-'):
+    # z22 is the first detailed request after z14 prime and a server restart.
+    # Every request bypasses final PNG, but a saved identical paint retains
+    # canonical feature/source/filter identity for real vector cache lookups.
+    levels=[14] if a.phase=='vector-prime' else list(range(22,14,-1)) if a.phase=='vector-children' else list(range(14,23))
+    for z in levels:
+        group(f'vector-z{z}',[task(f'vector-z{z}',z)],override=True,require_sql=a.phase in ['vector-prime','vector-direct'])
 elif a.phase in ['batch-off','batch-on']:
     # Cold exact spatial requests with all source/final caches off; compare
     # SQL roundtrips and pixels of identical inputs on the same renderer image.
-    group('paired-cold',[task(f'cold-z{z}-{i}',z,dx,dy) for z in [8,12,14,16,18] for i,(dx,dy) in enumerate([(0,0),(-1,0),(0,1)])])
+    group('paired-cold',[task(f'cold-z{z}-{i}',z,dx,dy) for z in [8,12,14,16,18] for i,(dx,dy) in enumerate([(0,0),(-1,0),(0,1)])],override=True,require_sql=True)
     if a.phase=='batch-on':
         # Equal fixed eight XYZ queries for all worker counts, app source and
         # final caches disabled. Reverse-order repetition limits DB-warm bias.
@@ -146,7 +193,7 @@ elif a.phase in ['batch-off','batch-on']:
         baseline=None
         for round_id,n in enumerate([1,2,4,8,8,4,2,1]):
             ts=[task(f'equal-concurrency-{round_id}-{n}-{i}',16,dx,dy) for i,(dx,dy) in enumerate(offsets)]
-            rr=group(f'equal-concurrency-{round_id}-{n}',ts,n,paired=baseline)
+            rr=group(f'equal-concurrency-{round_id}-{n}',ts,n,override=True,paired=baseline,require_sql=True)
             if baseline is None:baseline=rr
 elif a.phase in ['scene-off','scene-on']:
     for z in [14,16,18]:
