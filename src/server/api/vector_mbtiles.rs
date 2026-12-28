@@ -23,6 +23,8 @@ pub(super) struct Settings {
 #[serde(deny_unknown_fields)]
 pub(super) struct Metadata{
     pub min_zoom:u8,pub max_zoom:u8,pub fields:BTreeMap<String,String>,
+    #[serde(default)] pub sealed:bool,
+    #[serde(default)] pub ranges:Option<Vec<[u32;5]>>,
 }
 fn safe_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&!s.chars().any(char::is_control)}
 fn path_ok(path:&Path)->Result<PathBuf>{
@@ -41,7 +43,7 @@ impl Settings{
         self.metadata=Some(metadata);self.validate_filter()
     }
     pub(super) fn validate_filter(&self)->Result<()> {
-        if let Some(f)=&self.filter{f.validate()?;validate_filter(f,&self.metadata.as_ref().context("missing vector MBTiles metadata")?.fields)?;}Ok(())
+        if let Some(f)=&self.filter{ensure!(!self.metadata.as_ref().is_some_and(|m|m.sealed),"snapshot source filter is frozen; rebuild from live source");f.validate()?;validate_filter(f,&self.metadata.as_ref().context("missing vector MBTiles metadata")?.fields)?;}Ok(())
     }
 }
 fn scalar_type(v:&Value)->Option<&'static str>{match v{Value::String(_)=>Some("String"),Value::Number(n) if n.as_f64().is_some_and(|f|f.is_finite()&&f.abs()<=9_007_199_254_740_992.)=>Some("Number"),Value::Bool(_)=>Some("Boolean"),_=>None}}
@@ -93,6 +95,7 @@ pub(super) async fn fetch(path:&Path,settings:&Settings,tile:Tile)->Result<geojs
     ensure!(!tile.is_metatile(),"vector MBTiles requires a native 256px XYZ viewport");
     let meta=settings.metadata.as_ref().context("missing vector MBTiles metadata")?;
     ensure!((meta.min_zoom..=meta.max_zoom).contains(&tile.z),"vector MBTiles native zoom unavailable");
+    if meta.sealed&&!meta.ranges.as_ref().is_some_and(|ranges|ranges.iter().any(|r|r[0]==u32::from(tile.z)&&r[1]<=tile.x&&tile.x<=r[2]&&r[3]<=tile.y&&tile.y<=r[4])){return Err(map_tile_render_gpu::render_failure::RenderWorkLimit("snapshot_coverage","snapshot coverage unavailable; rebuild a wider snapshot").into());}
     let bytes=helper("tile",path,settings,Some(tile),MAX_OUTPUT).await?;
     let mut data:geojson::GeoJson=std::str::from_utf8(&bytes).context("invalid vector MBTiles geometry")?.parse().map_err(|_|anyhow::anyhow!("invalid vector MBTiles output"))?;
     let geojson::GeoJson::FeatureCollection(ref mut c)=data else{anyhow::bail!("invalid vector MBTiles collection")};

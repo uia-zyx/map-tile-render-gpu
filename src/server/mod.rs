@@ -65,6 +65,8 @@ mod diagnostics;
 mod disk_tile_cache;
 #[path = "api/vector_mbtiles.rs"]
 mod vector_mbtiles;
+#[path = "api/vector_snapshot.rs"]
+mod vector_snapshot;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path as AxPath, Query, State},
@@ -911,7 +913,7 @@ async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
             if !request_guard::public_viewer_enabled() { val["field_hints"]=scene.agent_file_profile()["fields"].clone(); }
             val["geometry_parts"]=serde_json::json!({"points":metadata.point_parts,"lines":metadata.line_parts,"polygons":metadata.polygon_parts});
         }
-        if let Some(m)=&c.vector_mbtiles{val["vector_tile_layer"]=serde_json::json!(m.layer);val["vector_tile_fields"]=serde_json::json!(m.metadata.as_ref().map(|v|&v.fields));}
+        if let Some(m)=&c.vector_mbtiles{val["vector_tile_layer"]=serde_json::json!(m.layer);val["vector_tile_fields"]=serde_json::json!(m.metadata.as_ref().map(|v|&v.fields));if let Some(meta)=&m.metadata{if meta.sealed{val["vector_snapshot"]=serde_json::json!({"sealed":true,"ranges":meta.ranges,"source_filter_frozen":true,"native_xyz_only":true});}}}
         val["local_additions_eligible"]=serde_json::json!(l.overlay.is_none() && c.vector_mbtiles.is_none() && !matches!(c.kind,Kind::Raster|Kind::Hillshade) && c.style.spatial_mask.is_none() && (l.scene.is_some()||l.catalog_leaf.as_ref().is_some_and(|b|b.filter.is_none())) && !s.layers.iter().any(|other|other.cfg.style.spatial_mask.as_ref().is_some_and(|m|m.sources.iter().any(|src|src.layer_id==c.id))));
         if let Some((_,kind))=&l.overlay {val["geometry_type"]=serde_json::json!(drawing_geometry_name(*kind));val["local_additions"]=serde_json::json!(true);}
         if let Some(binding)=&l.catalog_leaf{

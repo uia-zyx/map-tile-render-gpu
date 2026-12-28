@@ -1306,6 +1306,26 @@ async fn scoped_terrain_derive(
     terrain::derive_project_dem(s.store.clone(),key,request).await.map_err(Into::into)
 }
 
+async fn snapshot_plan(State(s):State<Service>,AxPath(k):AxPath<String>,Json(r):Json<vector_snapshot::Request>)->ApiResult<Json<Value>>{
+    let app=s.get(&k).await?;Ok(Json(vector_snapshot::estimate(&app,&r).map_err(bad)?))
+}
+async fn snapshot_start(State(s):State<Service>,AxPath(k):AxPath<String>,Json(r):Json<vector_snapshot::Request>)->ApiResult<Json<Value>>{
+    slug(&k)?;let store=s.store.clone();let base=s.base.clone();let budget=s.cache_budget.clone();let key=k.clone();let expected=r.revision.clone();
+    let (app,draft)=tokio::task::spawn_blocking(move||{
+        let (draft,revision)=store.read_active_revision(&key).map_err(fail)?.ok_or_else(unknown)?;
+        if revision.as_deref()!=Some(expected.as_str()){return Err(revision_conflict());}
+        let app=build(&base,&store,&key,&draft,budget).map_err(fail)?;
+        Ok::<_,ApiError>((app,draft))
+    }).await.map_err(|e|fail(e.into()))??;
+    Ok(Json(vector_snapshot::start(app,s.store.clone(),k,draft,r).map_err(bad)?))
+}
+async fn snapshot_status(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Json<Value>>{
+    s.get(&k).await?;Ok(Json(vector_snapshot::status(&k)))
+}
+async fn snapshot_cancel(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Json<Value>>{
+    s.get(&k).await?;Ok(Json(vector_snapshot::cancel(&k).map_err(bad)?))
+}
+
 pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
     let s = Arc::new(Projects {
         store,
@@ -1331,6 +1351,9 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         .route("/api/projects/{slug}/terrain/dem/import", post(scoped_dem_import))
         .route("/api/projects/{slug}/terrain/derive", post(scoped_terrain_derive).layer(DefaultBodyLimit::max(4096)))
         .route("/api/projects/{slug}/healthz", get(scoped_health))
+        .route("/api/projects/{slug}/vector-snapshot/plan",post(snapshot_plan).layer(DefaultBodyLimit::max(16*1024)))
+        .route("/api/projects/{slug}/vector-snapshot",get(snapshot_status).post(snapshot_start).layer(DefaultBodyLimit::max(16*1024)))
+        .route("/api/projects/{slug}/vector-snapshot/cancel",post(snapshot_cancel))
         .route("/api/projects/{slug}/cache/clear", post(scoped_disk_cache_clear))
         .route("/api/projects/{slug}/query-cache/clear/{id}", post(scoped_query_cache_clear))
         .route("/api/projects/{slug}/sources", get(scoped_sources))

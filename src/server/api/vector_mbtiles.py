@@ -84,6 +84,7 @@ def metadata(db, requested, fields):
         check(type(value) is int and 0 <= value <= 22)
         return value
     lo, hi = zoom(meta.get('minzoom')), zoom(meta.get('maxzoom'))
+    global_lo,global_hi=lo,hi
     check(lo <= hi)
     if 'bounds' in meta:
         b = [float(v) for v in meta['bounds'].split(',')]
@@ -107,7 +108,19 @@ def metadata(db, requested, fields):
     lo = max(lo, zoom(selected.get('minzoom',lo)))
     hi = min(hi, zoom(selected.get('maxzoom',hi)))
     check(lo <= hi)
-    return {'min_zoom':lo,'max_zoom':hi,'fields':chosen}
+    snapshot=None
+    if 'rustmap_snapshot' in meta:
+        snapshot=json.loads(meta['rustmap_snapshot'],object_pairs_hook=pairs_no_duplicate)
+        check(type(snapshot) is dict and snapshot.get('complete') is True and type(snapshot.get('ranges')) is list and type(snapshot.get('tile_count')) is int)
+        ranges=snapshot['ranges'];check(0<len(ranges)==global_hi-global_lo+1<=23)
+        total=0;seen=set()
+        for row in ranges:
+            check(type(row) is list and len(row)==5 and all(type(v) is int for v in row));z,x0,x1,y0,y1=row
+            check(0<=z<=22 and z not in seen and 0<=x0<=x1<1<<z and 0<=y0<=y1<1<<z);seen.add(z);total+=(x1-x0+1)*(y1-y0+1)
+        check(0<total<=100000 and total==snapshot['tile_count'] and seen==set(range(global_lo,global_hi+1)))
+    result={'min_zoom':lo,'max_zoom':hi,'fields':chosen}
+    if snapshot:result.update(sealed=True,ranges=snapshot['ranges'])
+    return result
 
 
 def varint(data, pos):
@@ -228,7 +241,7 @@ def geometry(typ, cmds, extent, z, tx, ty, budget):
     return {'type':'Polygon','coordinates':parts[0]} if len(parts)==1 else {'type':'MultiPolygon','coordinates':parts}
 
 
-def decode(blob, requested, fields, z,x,y):
+def decode(blob, requested, fields, z,x,y, preserve_identity=False):
     pbf=uncompressed(blob);selected=None;layer_count=0;names=set()
     for f,w,value in proto(pbf,128):
         if f!=3:continue
@@ -266,7 +279,9 @@ def decode(blob, requested, fields, z,x,y):
             v=scalar(vals[vi]);kind='Boolean' if type(v) is bool else 'String' if type(v) is str else 'Number'
             check(kind==fields[key]);props[key]=v
         g=geometry(typ,cmd,extent,z,x,y,budget)
-        features.append({'type':'Feature','geometry':g,'properties':props})
+        feature={'type':'Feature','geometry':g,'properties':props}
+        if preserve_identity and '_snapshot_id' in props:feature['id']=props['_snapshot_id']
+        features.append(feature)
     return {'type':'FeatureCollection','features':features}
 
 
@@ -281,7 +296,10 @@ def main(mode, path, layer, fields, *coordinates):
             z,x,y=map(int,coordinates);check(meta['min_zoom']<=z<=meta['max_zoom'] and 0<=x<1<<z and 0<=y<1<<z)
             rows=db.execute('SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 2',(z,x,(1<<z)-1-y)).fetchall()
             check(len(rows)<=1)
-            result=decode(rows[0][0],layer,meta['fields'],z,x,y) if rows else {'type':'FeatureCollection','features':[]}
+            if meta.get('sealed',False):
+                check(any(r[0]==z and r[1]<=x<=r[2] and r[3]<=y<=r[4] for r in meta['ranges']))
+                check(len(rows)==1)
+            result=decode(rows[0][0],layer,meta['fields'],z,x,y,meta.get('sealed',False)) if rows else {'type':'FeatureCollection','features':[]}
         raw=json.dumps(result,allow_nan=False,ensure_ascii=False,separators=(',',':')).encode('utf-8');check(len(raw)<=MAX_OUTPUT)
         sys.stdout.buffer.write(raw)
     finally:db.close()
