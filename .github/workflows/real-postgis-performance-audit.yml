@@ -1,0 +1,94 @@
+name: Actual regional performance and query plan audit
+on:
+  push:
+    branches: [validation/rustmap-performance-audit-20261228]
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool
+      - name: Full public Tula OSM and native actual release renderer audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/rustmap-real-performance"
+          mkdir -p "$root/source" "$root/evidence" "$root/generations" "$root/projects" "$root/symbols" "$root/cache"
+          source=https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf
+          pbf="$root/source/tula.osm.pbf"
+          verified=0
+          for attempt in 1 2; do
+            if ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 180 --max-filesize 104857600 --header 'Cache-Control: no-cache' --output "$pbf" "$source?verify=$GITHUB_RUN_ID-$attempt" ||
+               ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 30 --max-filesize 4096 --header 'Cache-Control: no-cache' --output "$pbf.md5" "$source.md5?verify=$GITHUB_RUN_ID-$attempt"; then continue; fi
+            md5=$(python3 -c 'import re,sys; m=re.search(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])",open(sys.argv[1],"rb").read()); print(m.group().decode().lower() if m else "INVALID")' "$pbf.md5")
+            if [[ "$md5" == "$(md5sum "$pbf" | cut -d' ' -f1)" ]]; then verified=1; break; fi
+          done
+          test "$verified" = 1
+          export OSM_PBF="$pbf" OSM_SHA256="$(sha256sum "$pbf" | cut -d' ' -f1)"
+          printf 'Source=%s\nMD5=%s\nSHA256=%s\nBytes=%s\nLicense=ODbL1.0; © OpenStreetMap contributors\n' "$source" "$md5" "$OSM_SHA256" "$(stat -c%s "$pbf")" > "$root/evidence/source.txt"
+          osmium fileinfo -e -j "$pbf" > "$root/evidence/pbf-fileinfo.json"
+          { nproc; lscpu; free -m; df -h "$root"; } > "$root/evidence/host.txt"
+          export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
+          export COMPOSE_PROJECT_NAME="perf-audit-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export MAP_GENERATIONS_HOST_DIR="$root/generations" MAP_PROJECTS_HOST_DIR="$root/projects" MAP_SYMBOLS_HOST_DIR="$root/symbols" MAP_PARENT_CACHE_HOST_DIR="$root/cache"
+          export DEM_MODE=off IMPORT_MODE=replace OSM_CACHE_MB=1024 OSM_THREADS=4
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$POSTGRES_PASSWORD"; echo "::add-mask::$MAP_READER_PASSWORD"
+          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18089 MAP_EXAMPLE_SEED_PRESETS=0 MAP_AI_ENABLE=0 MAP_NOMINATIM_PUBLIC=0 MAP_NOMINATIM_ENDPOINT= MAP_LOG_LEVEL=debug MAP_LOG_FORMAT=json
+          export MAP_RASTER_SOURCE_CACHE_DIR=
+          cat > "$root/pg-stat.yml" <<'SQL'
+          services:
+            db:
+              command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "pg_stat_statements.track_planning=on", "-c", "track_io_timing=on"]
+          SQL
+          cd examples
+          importer() { docker compose -f compose.import.yml -f "$root/pg-stat.yml" "$@"; }
+          server() { docker compose -f compose.yml -f "$root/pg-stat.yml" "$@"; }
+          trap 'server logs --tail=80 db renderer || true; importer logs --tail=80 importer || true; server down -v || true; importer down -v || true' EXIT
+          importer build importer
+          server build renderer
+          importer up -d --wait db
+          importer exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'
+          importer run --rm -T importer
+          generation=$(cat "$root/generations/active")
+          [[ "$generation" =~ ^[a-f0-9]{16}$ ]]
+          db_id="$(server ps -q db)"
+          test -n "$db_id"
+          server exec -T db sh /app/resource-profile.sh profile > "$root/evidence/db-profile.txt"
+          /usr/bin/python3 ../tests/real_postgis_explain_audit.py "$db_id" "$root/evidence" "$generation"
+          boot() { server up -d --no-deps --force-recreate renderer; for i in {1..120}; do curl -fsS localhost:18089/healthz >/dev/null 2>&1 && break; sleep 2; done; curl -fsS localhost:18089/healthz >/dev/null; }
+          phase() { test "$(server ps -q db)" = "$db_id"; /usr/bin/python3 ../tests/real_postgis_performance_audit.py http://localhost:18089 "$1" "$root/evidence" --db "$db_id" --renderer "$(server ps -q renderer)"; }
+          # Production settings, truly empty scoped app disk at startup; DB is
+          # already warm from import and the representative plan run.
+          boot
+          curl -fsS -X POST -H 'Content-Type: application/json' --data '{"title":"Real Tula benchmark","preset":"russian-topo"}' http://localhost:18089/api/projects/ci-performance > "$root/project-created.json"
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["applied"]' "$root/project-created.json"
+          phase production
+          boot
+          phase production-restart
+          export MAP_DISK_TILE_CACHE_MODE=off MAP_POSTGIS_PARENT_ZOOM=off MAP_POSTGIS_EXACT_DISK=0 MAP_POSTGIS_QUERY_CACHE_MODE=off MAP_POSTGIS_SCENE_CACHE_MIB=0
+          # Paired same-image exact ordinary SQL/render requests; cross-over
+          # ordering within each phase is fixed; report warm DB caveat.
+          export MAP_POSTGIS_AUTO_BATCH=0; boot; phase batch-off
+          export MAP_POSTGIS_AUTO_BATCH=1; boot; phase batch-on
+          # Force style preview path with exact saved style and raw RAM hits;
+          # final PNG/parent/exact-disk all off to isolate processed scenes.
+          export MAP_POSTGIS_QUERY_CACHE_MODE=read-write MAP_POSTGIS_QUERY_CACHE_TTL_SECS=300 MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB=64 MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB=128 MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB=32
+          export MAP_POSTGIS_SCENE_CACHE_MIB=0; boot; phase scene-off
+          export MAP_POSTGIS_SCENE_CACHE_MIB=32; boot; phase scene-on
+          # Experimental software WGPU, only report if actual health confirms
+          # software adapter, never a physical GPU result. CPU audit remains valid.
+          export MAP_RENDERER=gpu MAP_GPU_BACKEND=vulkan MAP_REQUIRE_HARDWARE_GPU=0 MAP_POSTGIS_QUERY_CACHE_MODE=off MAP_POSTGIS_SCENE_CACHE_MIB=0
+          if boot && curl -fsS localhost:18089/healthz | python3 -c 'import sys,json; h=json.load(sys.stdin); assert h["software"] is True and not h["hardware_confirmed"]'; then
+            phase software-wgpu || printf 'Software WGPU render oracle failed; no GPU result.\n' > "$root/evidence/software-wgpu-unavailable.txt"
+          else printf 'No independently verified software WGPU adapter in hosted runner; no GPU result.\n' > "$root/evidence/software-wgpu-unavailable.txt"; fi
+          /usr/bin/python3 ../tests/real_postgis_performance_audit.py http://localhost:18089 compare "$root/evidence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: real-tula-postgis-renderer-perf-audit
+          path: ${{ runner.temp }}/rustmap-real-performance/evidence/
+          retention-days: 14
