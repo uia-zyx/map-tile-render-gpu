@@ -13,6 +13,10 @@ const MAX_VERTICES:usize=4_000_000;
 const MAX_REFS:usize=125_000; // per launch, unchanged: 128 million sample tests
 const MAX_PASSES:usize=4;
 const MAX_TOTAL_REFS:usize=MAX_REFS*MAX_PASSES;
+// Per-launch work is unchanged. Heavy ordinary tiles can stream ordered
+// triangle chunks into a fixed 4 MiB sample-state buffer; there is still a
+// hard request budget (64 launches max, at most 8M spatial references).
+const MAX_STREAM_PASSES:usize=64;
 fn raster_limit()->RenderWorkLimit {RenderWorkLimit("cuda_raster_budget","CUDA raster work exceeds bounded spatial batches; zoom in or reduce geometry")}
 
 const PIXELS:usize=256*256;
@@ -114,6 +118,47 @@ impl SpatialPass {
     }
 }
 
+struct StreamChunk {
+    range:std::ops::Range<usize>,
+    prepared:Prepared,
+    passes:Vec<SpatialPass>,
+}
+fn stream_plan(vertices:&[Vertex],masks:&[Coverage],trace:CudaTrace,force_split:bool)->Result<Vec<StreamChunk>>{
+    if vertices.len()>crate::geometry::MAX_DENSE_POLYGON_VERTICES{return Err(RenderWorkLimit("cuda_vertex_budget","CUDA triangle vertex budget exceeded").into());}
+    if vertices.len()%3!=0{return Err(RenderStyleConflict("CUDA triangle vertex count must be divisible by three").into());}
+    let mut pending=vec![0..vertices.len()];
+    let mut out=Vec::new();
+    let mut launches=0;
+    // Depth-first left-to-right splitting; contiguous ranges never reorder
+    // triangles or separate their vertices. A single triangle uses <=256 refs.
+    while let Some(range)=pending.pop(){
+        let force=force_split&&out.is_empty()&&pending.is_empty()&&range.start==0&&range.end==vertices.len()&&range.len()>=6;
+        let result=if force{Err(raster_limit().into())}else{
+            prepare(&vertices[range.clone()],masks,trace).and_then(|mut p|{
+                let plan=passes(&p,trace)?;
+                p.masks=Vec::new();
+                Ok((p,plan))
+            })
+        };
+        match result{
+            Ok((prepared,passes))=>{
+                launches+=passes.len();
+                if launches>MAX_STREAM_PASSES{return Err(raster_limit().into());}
+                out.push(StreamChunk{range,prepared,passes});
+            }
+            Err(error)=>{
+                if !error.is::<RenderWorkLimit>()||range.len()<6{return Err(error);}
+                let middle=range.start+(range.len()/3/2)*3;
+                // At least one launch is necessary for every pending/split
+                // range. Stop before a pathological source can grow the plan.
+                if launches+pending.len()+2>MAX_STREAM_PASSES{return Err(raster_limit().into());}
+                pending.push(middle..range.end);pending.push(range.start..middle);
+            }
+        }
+    }
+    Ok(out)
+}
+
 struct Driver {
     _lib: Library,
     init: unsafe extern "C" fn(c_uint)->Code,
@@ -186,7 +231,7 @@ impl<'a> Buffer<'a>{
 impl Drop for Buffer<'_>{fn drop(&mut self){let status=unsafe{(self.driver.free)(self.ptr)};if status!=0{tracing::error!(target: "map_tile_render_gpu::cuda", status,"CUDA buffer release failed");}}}
 
 pub struct CudaRaster {
-    driver:Driver, ctx:Handle, kernel:Handle,
+    driver:Driver, ctx:Handle, kernel:Handle, accumulator:Handle,
     pub name:String, uuid:String, major:i32, minor:i32, driver_version:i32, module_format:&'static str,
 }
 // Driver context is pushed only on the current thread for a single render;
@@ -229,20 +274,24 @@ impl CudaRaster {
         d.check(unsafe{(d.create)(&mut ctx,0,dev)},"cuCtxCreate")?;
         let build=(||{
             let guard=ContextGuard{driver:&d,ctx,active:true};
-            let mut module=ptr::null_mut();let mut kernel=ptr::null_mut();
+            let mut module=ptr::null_mut();let mut kernel=ptr::null_mut();let mut accumulator=ptr::null_mut();
             d.check(unsafe{(d.load)(&mut module,image.as_ptr().cast())},"cuModuleLoadData (check cubin/PTX and CUDA driver compatibility)")?;
             d.check(unsafe{(d.function)(&mut kernel,module,c"map_raster".as_ptr())},"cuModuleGetFunction")?;
+            d.check(unsafe{(d.function)(&mut accumulator,module,c"map_raster_accumulate".as_ptr())},"cuModuleGetFunction accumulate")?;
             guard.finish()?;
-            Result::<Handle>::Ok(kernel)
+            Result::<(Handle,Handle)>::Ok((kernel,accumulator))
         })();
-        let kernel=match build{Ok(k)=>k,Err(e)=>{unsafe{(d.destroy)(ctx)};return Err(e);}};
-        let mut out=Self{driver:d,ctx,kernel,name,uuid,major,minor,driver_version,module_format};
+        let (kernel,accumulator)=match build{Ok(k)=>k,Err(e)=>{unsafe{(d.destroy)(ctx)};return Err(e);}};
+        let mut out=Self{driver:d,ctx,kernel,accumulator,name,uuid,major,minor,driver_version,module_format};
         // Actual initialization proof: same kernel, vertex ABI, ordered alpha,
         // edge/sample masks, allocation, launch, sync, readback and resolve.
         let (vertices,masks)=parity_fixture();
         let expected=cpu_raster::cpu_masked(&vertices,&masks);
         let got=out.render_masked(&vertices,&masks)?;
         ensure!(got==expected,"CUDA startup raster parity readback differs from CPU oracle");
+        let chunks=stream_plan(&vertices,&masks,CudaTrace::default(),true)?;
+        let streamed=out.render_stream(&vertices,&masks,&chunks)?;
+        ensure!(streamed==expected,"CUDA startup ordered sample streaming differs from CPU oracle");
         Ok(out)
     }
     pub fn info(&self)->serde_json::Value {serde_json::json!({"adapter":self.name,"vendor":"0x10de","backend":"Cuda","device_type":"ComputeGpu","software":false,"hardware_confirmed":true,"uuid":self.uuid,"compute_capability":format!("{}.{}",self.major,self.minor),"driver_version":self.driver_version,"module_format":self.module_format,"kernel_readback_verified":true})}
@@ -261,10 +310,21 @@ impl CudaRaster {
         result
     }
     fn render_impl(&mut self,vertices:&[Vertex],masks:&[Coverage],trace:CudaTrace,stats:&mut PlanStats)->Result<Vec<u8>>{
-        let p=prepare(vertices,masks,trace)?;
+        let normal=prepare(vertices,masks,trace).and_then(|p|{let plan=passes(&p,trace)?;Ok((p,plan))});
+        let (p,plan)=match normal{
+            Ok(value)=>value,
+            Err(error) if error.downcast_ref::<RenderWorkLimit>().is_some_and(|e|matches!(e.0,"cuda_raster_budget"|"cuda_vertex_budget"))=>{
+                let chunks=stream_plan(vertices,masks,trace,false)?;
+                let refs=chunks.iter().map(|c|c.prepared.refs.len()).sum::<usize>();
+                let pass_count=chunks.iter().map(|c|c.passes.len()).sum::<usize>();
+                stats.refs=Some(refs);stats.passes=Some(pass_count);
+                tracing::debug!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,refs,passes=pass_count,chunks=chunks.len(),"cuda_raster_stream");
+                return self.render_stream(vertices,masks,&chunks);
+            }
+            Err(error)=>return Err(error),
+        };
         let bins=p.offsets.windows(2).filter(|w|w[0]!=w[1]).count();
         stats.refs=Some(p.refs.len());stats.bins=Some(bins);
-        let plan=passes(&p,trace)?;
         stats.passes=Some(plan.len());
         tracing::debug!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,vertices=vertices.len(),triangles=vertices.len()/3,masks=masks.len(), refs=p.refs.len(),bins,passes=plan.len(), "cuda_raster_plan");
         let d=&self.driver;
@@ -295,6 +355,40 @@ impl CudaRaster {
         let rgba=result?;
         pop?;
         Ok(rgba)
+    }
+    fn render_stream(&mut self,vertices:&[Vertex],masks:&[Coverage],chunks:&[StreamChunk])->Result<Vec<u8>>{
+        let d=&self.driver;
+        d.check(unsafe{(d.push)(self.ctx)},"cuCtxPushCurrent")?;
+        let guard=ContextGuard{driver:d,ctx:self.ctx,active:true};
+        let result=(||->Result<Vec<u8>>{
+            let mask_bytes:Vec<u8>=masks.iter().flat_map(|m|m.iter().copied()).collect();
+            let m=Buffer::upload(d,&mask_bytes)?;
+            let state=Buffer::new(d,PIXELS*16*std::mem::size_of::<f32>())?;
+            let out=Buffer::new(d,PIXELS*4)?;
+            let count=chunks.iter().map(|c|c.passes.len()).sum::<usize>();
+            let mut index=0;
+            for chunk in chunks{
+                let v=Buffer::upload(d,bytemuck::cast_slice(&vertices[chunk.range.clone()]))?;
+                for pass in &chunk.passes{
+                    let (offsets,refs)=pass.data(&chunk.prepared);
+                    let o=Buffer::upload(d,bytemuck::cast_slice(&offsets))?;
+                    let r=Buffer::upload(d,bytemuck::cast_slice(refs))?;
+                    let mut handles=[v.ptr,o.ptr,r.ptr,m.ptr,state.ptr,out.ptr];
+                    let mut flags:u32=u32::from(index==0)|(u32::from(index+1==count)<<1);
+                    let mut params=[ptr::null_mut();7];
+                    for (dst,src) in params[..6].iter_mut().zip(handles.iter_mut()){*dst=(src as *mut DevPtr).cast::<c_void>();}
+                    params[6]=(&mut flags as *mut u32).cast::<c_void>();
+                    d.check(unsafe{(d.launch)(self.accumulator,16,16,1,16,16,1,0,ptr::null_mut(),params.as_mut_ptr(),ptr::null_mut())},"cuLaunchKernel accumulate")?;
+                    d.check(unsafe{(d.sync)()},"cuCtxSynchronize accumulate")?;
+                    index+=1;
+                }
+            }
+            let mut rgba=vec![0;PIXELS*4];
+            d.check(unsafe{(d.d2h)(rgba.as_mut_ptr().cast(),out.ptr,rgba.len())},"cuMemcpyDtoH accumulate")?;
+            cpu_raster::unpremultiply(&mut rgba);
+            Ok(rgba)
+        })();
+        let pop=guard.finish();let rgba=result?;pop?;Ok(rgba)
     }
 }
 fn parity_fixture()->(Vec<Vertex>,Vec<Coverage>){
@@ -396,6 +490,54 @@ mod tests{
         cpu_raster::unpremultiply(&mut got);
         assert_eq!(got,cpu_raster::cpu_masked(&v,&m),"native CPU oracle: same complete mask/alpha/MSAA ordering");
         println!("dense {} refs, {} spatial passes, exact CPU and unchanged kernel RGBA",p.refs.len(),plan.len());
+    }
+    #[test]fn ordered_stream_handles_original_total_budget_failure(){
+        let (v,_)=parity_fixture();
+        let vertices=v[..3].repeat(2200);
+        assert!(prepare(&vertices,&[],CudaTrace::default()).is_err());
+        let chunks=stream_plan(&vertices,&[],CudaTrace::default(),false).unwrap();
+        assert!(chunks.len()>1);
+        let mut next=0;
+        let mut per_bin=vec![Vec::<u32>::new();BINS];
+        for chunk in &chunks{
+            assert_eq!(next,chunk.range.start);next=chunk.range.end;
+            for pass in &chunk.passes{
+                let (offsets,refs)=pass.data(&chunk.prepared);
+                assert!(refs.len()<=MAX_REFS);
+                for bin in 0..BINS{per_bin[bin].extend(refs[offsets[bin] as usize..offsets[bin+1] as usize].iter().map(|r|*r+(chunk.range.start/3) as u32));}
+            }
+        }
+        assert_eq!(next,vertices.len());
+        let expected=(0..2200u32).collect::<Vec<_>>();
+        assert!(per_bin.iter().all(|r|r==&expected));
+        assert!(chunks.iter().map(|c|c.passes.len()).sum::<usize>()<=MAX_STREAM_PASSES);
+    }
+    #[test]fn ordered_stream_host_exact_rgba(){
+        let Ok(exe)=std::env::var("MAP_CUDA_HOST_ORACLE")else{return;};
+        let (v,m)=dense_fixture();
+        let chunks=stream_plan(&v,&m,CudaTrace::default(),true).unwrap();
+        let count=chunks.iter().map(|c|c.passes.len()).sum::<usize>() as u32;
+        assert!(count>=2);
+        use std::{io::Write,process::{Command,Stdio}};
+        let mut child=Command::new(&exe).arg("--stream").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdin=child.stdin.take().unwrap();
+        stdin.write_all(&count.to_ne_bytes()).unwrap();
+        let masks:Vec<u8>=m.iter().flat_map(|m|m.iter().copied()).collect();
+        for chunk in chunks{
+            let vertices=&v[chunk.range];
+            for pass in chunk.passes{
+                let (offsets,refs)=pass.data(&chunk.prepared);
+                let hdr=[vertices.len() as u32,refs.len() as u32,m.len() as u32];
+                for bytes in [bytemuck::cast_slice(&hdr),bytemuck::cast_slice(vertices),bytemuck::cast_slice(&offsets),bytemuck::cast_slice(refs),&masks]{stdin.write_all(bytes).unwrap();}
+            }
+        }
+        drop(stdin);
+        let output=child.wait_with_output().unwrap();assert!(output.status.success());
+        let mut got=output.stdout;
+        let p=prepare(&v,&m,CudaTrace::default()).unwrap();
+        assert_eq!(got,host(&exe,&v,&m,&p.offsets,&p.refs),"sample state must be bit-exact before resolve");
+        cpu_raster::unpremultiply(&mut got);
+        assert_eq!(got,cpu_raster::cpu_masked(&v,&m),"ordered stream CPU parity");
     }
     #[test]fn kernel_host_cpu_oracle(){
         let Ok(exe)=std::env::var("MAP_CUDA_HOST_ORACLE")else{return;};

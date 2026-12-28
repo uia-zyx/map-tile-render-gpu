@@ -175,8 +175,8 @@ for controlled preparation/testing. Dense rejected blocks have 120-second
 cooldown (source revision fences it), and a later idle descendant may attempt
 a smaller complete block. No partial parent block is considered valid.
 
-Example hierarchy starts `1,4,8,12,16`, inclusive non-overlapping bands
-1–3, 4–7, 8–11, 12–15, 16–20. Only layers whose current saved visibility and
+Example hierarchy starts `1,4,8,12,14,18`, inclusive non-overlapping bands
+1–3, 4–7, 8–11, 12–13, 14–17, 18–22. Only layers whose current saved visibility and
 zoom/scale range intersect **that band** are planned; latent layers in the
 same band are allowed, z16-only layers cannot enter z4. No full-world preload;
 low bands may have no complete raw blocks. Direct exact leaf reads and style
@@ -207,9 +207,9 @@ another parent SQL query. Speculative directional prefetch also uses the
 same ready-only path, without eager parent probes or nested fills. The same canonical source/filter/epoch/revision and
 native geometry membership checks apply; simplified overview data never
 crosses bands. Style-dependent overview area filters retain their exact SQL
-path. The historical eager policy retains its explicit band-fill behavior.
+path. Background policy and managed-generation eager policy try complete existing regions before a new parent probe. External eager preparation keeps explicit per-band behavior. Managed older-band adaptive depths and compatible wider halos remain reusable.
 
-At most 24 deterministic nearby/ancestor keys are considered, and at most
+At most 64 deterministic nearby/ancestor keys are considered, and at most
 two existing blocks read. A source with no indexed on-disk files skips this
 search entirely. Finite-quota negative lookups can use the in-memory index; unlimited storage checks only the bounded deterministic shard paths without scanning the corpus. Positive results
 still undergo source timestamp, revision, checksum and file validations.
@@ -298,3 +298,21 @@ health. The disposable native fixture exercises progressively finer actual
 PostGIS density rejections, two viewed child regions under the same coarse
 z14, 48-hour source timestamps, restart reuse with zero SQL, source refresh
 and byte-identical complete PNGs against direct SQL.
+
+## Dense geometry and CUDA raster work
+
+Ordinary unmasked polygon layers on the CPU and CUDA server paths now keep
+the existing per-feature tessellation limit and emit feature meshes in their
+original order into a bounded complete tile (up to 8 million vertices).
+Complex symbol, mask, hatch, dash, casing, aggregation and WGPU paths retain
+their existing limits. No geometry, feature attributes, fill or outline is
+silently discarded. A single over-limit feature or a tile exceeding the
+complete bound still returns a typed error.
+
+The CUDA path keeps the established 125,000-reference ceiling for one
+launch. If the normal spatial-bin planner cannot fit the tile, bounded
+contiguous triangle chunks preserve complete floating-point four-sample MSAA
+and blend state in a fixed 4 MiB device buffer until the final resolve.
+The cap is 64 kernel launches per tile; genuinely pathological workloads
+still return a typed error. No transparent layer omission, CPU fallback,
+intermediate resolved RGBA blending, or reordered triangles is used.

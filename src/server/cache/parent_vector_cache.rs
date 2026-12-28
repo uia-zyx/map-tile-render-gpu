@@ -29,9 +29,9 @@ const MAX_COOLDOWNS:usize=256;
 const PREFETCH_BUDGET:Duration=Duration::from_secs(8);
 const PREFETCH_ONE:Duration=Duration::from_secs(2);
 const COARSE_PROBE_BUDGET:Duration=Duration::from_secs(2);
-// Ready-only coverage search: hash at most 24 candidates and load at most two
+// Ready-only coverage search: hash at most 64 candidates and load at most two
 // existing blocks. Never expand a foreground SQL query or scan disk contents.
-const REGION_KEYS:usize=24;
+const REGION_KEYS:usize=64;
 const REGION_READS:usize=2;
 // One native covering shard, never a union of overlapping feature rows.
 // A foreground request still attempts at most one new subdivision; subsequent
@@ -85,7 +85,7 @@ impl Settings {
 pub(super) fn settings()->anyhow::Result<Option<Settings>>{
     let p=match std::env::var("MAP_POSTGIS_PARENT_ZOOM"){Ok(v)=>v,Err(std::env::VarError::NotPresent)=>"off".into(),Err(e)=>return Err(e.into())};
     if p=="off"{return Ok(None);}
-    let max=std::env::var("MAP_POSTGIS_PARENT_MAX_ZOOM").unwrap_or_else(|_|"20".into()).parse::<u8>()?;
+    let max=std::env::var("MAP_POSTGIS_PARENT_MAX_ZOOM").unwrap_or_else(|_|"22".into()).parse::<u8>()?;
     let ttl=std::env::var("MAP_POSTGIS_PARENT_TTL_SECS").unwrap_or_else(|_|"300".into()).parse::<u64>()?;
     let mut settings=Settings::parse(&p,max,Duration::from_secs(ttl))?;
     settings.background=match std::env::var("MAP_POSTGIS_PARENT_INTERACTIVE_POLICY").as_deref(){Ok("background")=>true,Ok("eager")|Err(std::env::VarError::NotPresent)=>false,_=>anyhow::bail!("MAP_POSTGIS_PARENT_INTERACTIVE_POLICY must be background or eager")};
@@ -125,8 +125,6 @@ fn region_tiles(c:Settings,tile:Tile,primary:&Key,split:Option<&Key>,bbox:[f64;4
             Tile::new(parent.z,u32::try_from(x).ok()?,u32::try_from(y).ok()?).ok()
         })
     };
-    for p in neighbors(primary.parent){add(p,primary.padding,false,RegionOrigin::Neighbor);}
-    if let Some(split)=split{for p in neighbors(split.parent){add(p,split.padding,true,RegionOrigin::Neighbor);}}
     // A prior z+1 density subdivision in the current band can cover
     // a later descendant too, even though its normal split key is z+2.
     if c.multiband()&&tile.z>primary.parent.z+1{
@@ -147,10 +145,31 @@ fn region_tiles(c:Settings,tile:Tile,primary:&Key,split:Option<&Key>,bbox:[f64;4
                 }
             }
         }
+        // Old configurations and density splits can persist a complete raw
+        // block at ANY previous depth, including a wider halo. Check normal
+        // ancestor identities before wider variants (no directory scan).
+        // A previous block can answer only after exact BBOX/native proof.
+        if primary.name.ends_with(".managed.bin"){
+            for z in (c.parent..primary.parent.z).rev(){
+                if let Some(parent)=ancestor(tile,z){
+                    add(parent,c.padding(z,false),false,RegionOrigin::Ancestor);
+                    add(parent,c.padding(z,true),true,RegionOrigin::Ancestor);
+                }
+            }
+        }
         // Only the nearest previous band's neighboring halos, not a world
         // grid or a search of every file on disk.
         if let Some((parent,pad))=nearest{for p in neighbors(parent){add(p,pad,false,RegionOrigin::Ancestor);}}
+        if primary.name.ends_with(".managed.bin"){
+            for z in (c.parent..primary.parent.z).rev(){
+                if let Some(parent)=ancestor(tile,z){
+                    for pad in [512,1024,1200]{add(parent,pad,true,RegionOrigin::Ancestor);}
+                }
+            }
+        }
     }
+    for p in neighbors(primary.parent){add(p,primary.padding,false,RegionOrigin::Neighbor);}
+    if let Some(split)=split{for p in neighbors(split.parent){add(p,split.padding,true,RegionOrigin::Neighbor);}}
     out
 }
 fn native_bbox(bounds:[f64;4],srid:u8)->Option<([f64;4],f64)>{
@@ -546,6 +565,17 @@ impl ParentCache{
         }
         None
     }
+    async fn reuse_regions(&self,app:&Shared,idx:usize,c:Settings,tile:Tile,key:&Key,split:Option<&Key>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
+        if !self.disk.as_ref()?.indexed_source(&key.prefix,key.revision){return None;}
+        let identity=app.source_identities[idx]?;
+        let epoch=app.source_cache.source_epoch();
+        let candidates=region_tiles(c,tile,key,split,bbox).into_iter().map(|(parent,padding,split,origin)|{
+            let mut name=parent_vector_disk::block_name_variant(&key.prefix,&identity.filter,&epoch,key.revision,parent,padding,key.simplification);
+            if key.name.ends_with(".managed.bin"){name.truncate(name.len()-4);name.push_str(".managed.bin");}
+            (Key{prefix:key.prefix.clone(),name,revision:key.revision,parent,padding,simplification:key.simplification},split,origin)
+        }).collect::<Vec<_>>();
+        self.reuse_ready(&candidates,bbox,selection).await
+    }
     pub(super) async fn fetch(&self,app:&Shared,idx:usize,tile:Tile,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
         let c=self.config?;
         let key=self.key(app,idx,tile)?;
@@ -553,21 +583,12 @@ impl ParentCache{
             // Background-policy foreground and speculative PNG paths never
             // start additional speculative parent SQL. A ready raw
             // block can still answer the exact native membership query.
-            if contains(key.bbox(),bbox){if let Some(block)=self.lookup(&key).await{return self.selected(&key,block,bbox,selection,false);}}
+            if contains(key.bbox(),bbox){if let Some(block)=self.lookup(&key).await{if let Some(value)=self.selected(&key,block,bbox,selection,false){return Some(value);}}}
             let managed_splits=self.managed_splits(app,idx,tile,&key,bbox);
             if let (Some(value),_)=self.managed_ready(&managed_splits.ready,bbox,selection,true).await{return Some(value);}
             let split=self.split_key(app,idx,tile);
-            if let Some(split)=split.as_ref().filter(|k|contains(k.bbox(),bbox)&&!managed_splits.ready.contains(k)){if let Some(block)=self.lookup(split).await{return self.selected(split,block,bbox,selection,true);}}
-            // A completely cold source has no region to reuse anywhere.
-            // Avoid hashing candidates or allocating I/O work in that case.
-            if self.disk.as_ref().is_some_and(|d|d.indexed_source(&key.prefix,key.revision)){
-                let identity=app.source_identities[idx]?;
-                let candidates=region_tiles(c,tile,&key,split.as_ref(),bbox).into_iter().map(|(parent,padding,split,origin)|{
-                    let mut name=parent_vector_disk::block_name_variant(&key.prefix,&identity.filter,&app.source_cache.source_epoch(),key.revision,parent,padding,key.simplification);if key.name.ends_with(".managed.bin"){name.truncate(name.len()-4);name.push_str(".managed.bin");}
-                    (Key{prefix:key.prefix.clone(),name,revision:key.revision,parent,padding,simplification:key.simplification},split,origin)
-                }).collect::<Vec<_>>();
-                if let Some(value)=self.reuse_ready(&candidates,bbox,selection).await{return Some(value);}
-            }
+            if let Some(split)=split.as_ref().filter(|k|contains(k.bbox(),bbox)&&!managed_splits.ready.contains(k)){if let Some(block)=self.lookup(split).await{if let Some(value)=self.selected(split,block,bbox,selection,true){return Some(value);}}}
+            if let Some(value)=self.reuse_regions(app,idx,c,tile,&key,split.as_ref(),bbox,selection).await{return Some(value);}
             self.foreground_exact_fallbacks.fetch_add(1,Ordering::Relaxed);self.fallback.fetch_add(1,Ordering::Relaxed);return None;
         }
         if key.name.ends_with(".managed.bin"){
@@ -575,12 +596,15 @@ impl ParentCache{
             // Read a proof-complete persisted covering block before any new
             // speculative SQL. A ready shard with ambiguous membership
             // falls through to exact child SQL, never a partial union.
-            if covered{if let Some(block)=self.lookup(&key).await{return self.selected(&key,block,bbox,selection,false);}}
+            let mut primary_complete=false;
+            if covered{if let Some(block)=self.lookup(&key).await{primary_complete=true;if let Some(value)=self.selected(&key,block,bbox,selection,false){return Some(value);}}}
             let managed_splits=self.managed_splits(app,idx,tile,&key,bbox);
-            if !covered&&managed_splits.query.is_empty(){self.uncovered_fallbacks.fetch_add(1,Ordering::Relaxed);self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
             let (ready,complete)=self.managed_ready(&managed_splits.ready,bbox,selection,true).await;
             if ready.is_some(){return ready;}
-            if complete{self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
+            let split=self.split_key(app,idx,tile);
+            if let Some(value)=self.reuse_regions(app,idx,c,tile,&key,split.as_ref(),bbox,selection).await{return Some(value);}
+            if complete||primary_complete{self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
+            if !covered&&managed_splits.query.is_empty(){self.uncovered_fallbacks.fetch_add(1,Ordering::Relaxed);self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
             let deadline=(key.parent.z<14).then(||tokio::time::Instant::now()+COARSE_PROBE_BUDGET);
             if covered{if let Some(block)=self.probe(app,idx,&key,deadline).await{return self.selected(&key,block,bbox,selection,false);}}
             let reason=self.cooldown.lock().unwrap().get(&key);
@@ -781,6 +805,18 @@ impl ParentCache{
     use super::*;
     fn block()->Arc<Vec<u8>>{let mut b=parent_vector_disk::now_ms().unwrap().to_le_bytes().to_vec();b.extend([1,0,0,0,0]);Arc::new(b)}
     fn key(prefix:String,filter:u8,revision:u64,tile:Tile)->Key{let name=parent_vector_disk::block_name(&prefix,&[filter;32],&[3;32],revision,tile);Key{prefix,name,revision,parent:tile,padding:PADDING as u16,simplification:None}}
+    #[test]
+    fn managed_ancestor_variants_are_addressable_through_zoom22(){
+        let c=Settings::parse("1,4,8,12,16,20",22,Duration::from_secs(300)).unwrap();
+        let tile=Tile::new(22,2_535_000,1_341_000).unwrap();
+        let primary=Key{prefix:"test".into(),name:"current.managed.bin".into(),revision:0,parent:ancestor(tile,20).unwrap(),padding:1200,simplification:None};
+        let bbox=tile.lonlat_bounds(32.);
+        let old=ancestor(tile,14).unwrap();
+        let candidates=region_tiles(c,tile,&primary,None,bbox);
+        assert!(candidates.iter().any(|(t,p,_,o)|*t==old&&*p==512&&*o==RegionOrigin::Ancestor));
+        assert!(candidates.len()<=REGION_KEYS);
+        assert!(candidates.iter().all(|(t,p,_,_)|contains(t.lonlat_bounds(f64::from(*p)),bbox)));
+    }
     #[tokio::test]
     async fn ready_region_reuse_exact_native_cpu_and_durable_fence(){
         use map_tile_render_gpu::{geometry::{Scene,Style},gpu::{cpu,png}};

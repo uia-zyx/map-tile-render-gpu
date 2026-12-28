@@ -348,6 +348,7 @@ async fn isolated_vector(
     let store = s.patterns.clone();
     let cuda_trace=map_tile_render_gpu::cuda::CudaTrace{request_id:observability::request_id(),z:tile.z,x:tile.x,y:tile.y};
     let masks = masks.to_vec();
+    let dense_polygons=!gpu||s.backend=="cuda";
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let _permit = permit;
         let _meta_guard=meta_guard;
@@ -360,7 +361,8 @@ async fn isolated_vector(
             }
             style.fill[3] = 0.;
         }
-        let vertices = scene.vertices_masked(tile, &style, mask_id)?;
+        let vertices = if dense_polygons{scene.vertices_masked_dense_polygons(tile,&style,mask_id)?}
+                       else{scene.vertices_masked(tile,&style,mask_id)?};
         let rgba = if vertices.is_empty() {
             vec![0; tile.size() as usize * tile.size() as usize * 4]
         } else if gpu {
@@ -752,10 +754,12 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                         .await
                         .map_err(|_| bad("composite renderer closed"))?;
                     let guard=stages.meta_guard.clone();
+                    let dense_polygons=!gpu||s.backend=="cuda";
                     let vertices = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         let _meta_guard=guard;
-                        scene.vertices_masked(tile, &base, mask_id)
+                        if dense_polygons{scene.vertices_masked_dense_polygons(tile,&base,mask_id)}
+                        else{scene.vertices_masked(tile,&base,mask_id)}
                     })
                     .await
                     .map_err(|e| fail(e.into()).at("geometry",Some(&cfg.id)))?

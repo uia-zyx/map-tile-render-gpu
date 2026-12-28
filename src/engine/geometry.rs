@@ -1008,6 +1008,10 @@ impl<'a> LineReuse<'a>{
     fn take(&mut self,order:usize)->Option<std::borrow::Cow<'a,[[f64;2]]>>{self.values.remove(&order)}
 }
 const MAX_VERTICES: usize = 4_000_000;
+// Ordinary dense polygons can preserve their ordered meshes across multiple
+// raster submissions. Keep each feature's existing tessellation limit and
+// bound the complete tile (8M * 32 bytes). Complex styles retain old limits.
+pub const MAX_DENSE_POLYGON_VERTICES:usize=8_000_000;
 #[cfg(test)]
 mod mvt_geometry_tests {
     use super::*;
@@ -1035,6 +1039,22 @@ mod mvt_geometry_tests {
         assert!(!sample.to_string().contains("private-nested"));
         assert!(scene.agent_file_sample(&[],20).is_err());
         assert!(scene.agent_file_sample(&cols,21).is_err());
+    }
+    #[test]
+    fn dense_plain_polygon_feature_batches_preserve_complete_order(){
+        let tile=Tile::new(0,0,0).unwrap();
+        let style=Style{fill:[0.3,0.5,0.2,0.6],stroke:[0.1,0.2,0.3,0.48],width:0.65,generalize:false,..Default::default()};
+        let feature=serde_json::json!({"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[-1.,-1.],[1.,-1.],[1.,1.],[-1.,1.],[-1.,-1.]]]}});
+        let make=|n:usize|Scene::new(serde_json::from_value(serde_json::json!({"type":"FeatureCollection","features":vec![feature.clone();n]})).unwrap()).unwrap();
+        let one=make(1).vertices_masked(tile,&style,0).unwrap();
+        assert!(!one.is_empty());
+        let count=MAX_VERTICES/one.len()+1;
+        let scene=make(count);
+        assert!(scene.vertices_masked(tile,&style,0).err().unwrap().is::<crate::render_failure::RenderWorkLimit>());
+        let got=scene.vertices_masked_dense_polygons(tile,&style,0).unwrap();
+        assert_eq!(got.len(),count*one.len());
+        let expected=bytemuck::cast_slice::<Vertex,u8>(&one);
+        assert!(got.chunks_exact(one.len()).all(|v|bytemuck::cast_slice::<Vertex,u8>(v)==expected));
     }
     #[test]
     fn geometry_only_profile_preserves_visibility_and_strips_source_data() {
@@ -1901,6 +1921,19 @@ impl Scene {
     }
     /// mask_id is a one-based entry in the render's coverage atlas; zero is unmasked.
     pub fn vertices_masked(&self, tile: Tile, style: &Style, mask_id: u32) -> Result<Vec<Vertex>> {
+        self.vertices_masked_impl(tile,style,mask_id,false)
+    }
+    /// Server CPU/CUDA ordinary polygons: bound each feature independently,
+    /// preserving one ordered sample raster and the original complete source.
+    /// No source simplification, dropped rings or per-feature RGBA compositing.
+    pub fn vertices_masked_dense_polygons(&self,tile:Tile,style:&Style,mask_id:u32)->Result<Vec<Vertex>>{
+        let eligible=self.metadata.polygon_parts>0&&self.metadata.point_parts==0&&self.metadata.line_parts==0
+            &&mask_id==0&&style.spatial_mask.is_none()&&style.pattern.is_none()&&style.polygon_fills.is_none()
+            &&style.hatch.is_none()&&style.casing.is_none()&&!style.has_dash()&&style.symbol_passes.is_none()
+            &&style.building_aggregation.is_none()&&!style.line_grade&&!style.road_attributes;
+        self.vertices_masked_impl(tile,style,mask_id,eligible)
+    }
+    fn vertices_masked_impl(&self,tile:Tile,style:&Style,mask_id:u32,dense_polygons:bool)->Result<Vec<Vertex>>{
         style.validate()?;
         if style.line_grade {
             if !RoadNetworkMesh::can_group(self,style) || (style.symbol_passes.is_some() && mask_id!=0) {
@@ -2097,6 +2130,7 @@ impl Scene {
             s.expressions=None;
             s
         });
+        let mut feature_mesh=Vec::new();
         for item in items {
             if grouped.contains(&item.order) {
                 continue;
@@ -2110,6 +2144,8 @@ impl Scene {
                 }
             }
             let style=resolved_style.as_ref().unwrap_or(style);
+            {
+            let mut mesh=if dense_polygons{&mut feature_mesh}else{&mut mesh};
             match &item.shape {
                 Shape::Point(p) => point_symbol(&mut mesh, tile.pixel(*p), style, tile.size()),
                 Shape::Line(l) => {
@@ -2201,7 +2237,14 @@ impl Scene {
                 }
             }
             if mesh.len() > MAX_VERTICES {
-                return Err(crate::render_failure::RenderWorkLimit("geometry_budget","tile exceeds vertex budget").into())
+                return Err(crate::render_failure::RenderWorkLimit("geometry_budget","tile or individual polygon exceeds vertex budget").into())
+            }
+            }
+            if dense_polygons{
+                if mesh.len().saturating_add(feature_mesh.len())>MAX_DENSE_POLYGON_VERTICES{
+                    return Err(crate::render_failure::RenderWorkLimit("geometry_budget","dense polygon tile exceeds bounded ordered mesh budget").into());
+                }
+                mesh.append(&mut feature_mesh);
             }
         }
         Ok(mesh)

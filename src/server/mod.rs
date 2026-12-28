@@ -772,7 +772,8 @@ impl App {
                             }
                             geometry_style.fill[3] = 0.;
                         }
-                        let verts = scene.vertices_masked(tile, &geometry_style, mask_id)?;
+                        let verts = if !gpu||backend=="cuda"{scene.vertices_masked_dense_polygons(tile,&geometry_style,mask_id)?}
+                                  else{scene.vertices_masked(tile,&geometry_style,mask_id)?};
                         observability::blocking_stage(render_id,"geometry",&layer_id,id,&backend,geometry_started.elapsed());
                         let labels_active =
                             s.label.as_ref().is_some_and(|label| label.active(tile.z));
