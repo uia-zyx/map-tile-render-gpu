@@ -1,0 +1,82 @@
+Mapnik_v4.4.0_key	Status	RustMap_semantic_contract	Source
+gamma	M	No independent vector coverage gamma; raster gamma differs	src/engine/cpu_raster.rs
+gamma_method	M	No selectable coverage-gamma formula	src/engine/cpu_raster.rs
+opacity	E	RGBA paint and layer opacity; exact shared composition	src/engine/blend.rs;src/project/mod.rs
+alignment	P	Pattern/global tile alignment and marker anchors, not all symbolizer alignments	src/style/pattern.rs;src/engine/geometry.rs
+offset	M	No geometric parallel path offset; text/point component offsets separate	src/engine/geometry.rs
+comp_op	P	16 W3C source-over modes, layer scope; other Mapnik operators missing	src/engine/blend.rs
+clip	P	Native tile clipping and spatial masks; no per-symbol switch	src/engine/spatial_mask.rs
+fill	E	RGBA polygon fill and expression	src/engine/geometry.rs;src/style/style_expr.rs
+fill_opacity	E	RGBA fill alpha and opacity expression	src/engine/geometry.rs
+stroke	E	RGBA outline/stroke and expression	src/engine/geometry.rs
+stroke_width	E	Width, width stops and expressions	src/engine/geometry.rs
+stroke_opacity	E	RGBA stroke alpha; overall expression	src/engine/geometry.rs
+stroke_linejoin	E	Round, bevel, miter	src/engine/geometry.rs
+stroke_linecap	E	Butt, round, square	src/engine/geometry.rs
+stroke_gamma	M	No separate stroke coverage gamma	src/engine/cpu_raster.rs
+stroke_gamma_method	M	No coverage gamma algorithm setting	src/engine/cpu_raster.rs
+stroke_dashoffset	E	Bounded alternating dash phase	src/engine/geometry.rs
+stroke_dasharray	E	Bounded even dash lengths	src/engine/geometry.rs
+stroke_miterlimit	E	Bounded miter limit	src/engine/geometry.rs
+geometry_transform	M	No arbitrary affine and feature transform expression engine	src/engine/geometry.rs
+line_rasterizer	M	No selectable symbolizer stroke rasterizer (backend is separate)	src/engine/geometry.rs
+image_transform	P	Point asset size, anchor, angle; no general transform AST	src/style/marker.rs
+spacing	P	Point declutter, line label repeats and hatch/pattern spacing; not line markers	src/engine/declutter.rs;src/style/labels.rs
+spacing_offset	M	No general marker repeat phase; dash phase only	src/engine/geometry.rs
+max_error	M	No marker placement tolerance/error knob	src/engine/geometry.rs
+allow_overlap	P	Global/point declutter policy, not full symbolizer flag	src/engine/declutter.rs;src/engine/shared_overlay.rs
+ignore_placement	M	No separate collision participation switch	src/engine/shared_overlay.rs
+width	P	Scalar point image size and stroke width, no independent arbitrary image width	src/style/marker.rs
+height	P	Fixed point image aspect handling, no explicit Mapnik height field	src/style/marker.rs
+file	P	Safe project assets by digest; no arbitrary path/URL from style	src/style/marker.rs;src/style/pattern.rs
+shield_dx	M	Label offsets move label only, no separate coupled shield image	src/style/labels.rs
+shield_dy	M	Label offsets move label only, no separate coupled shield image	src/style/labels.rs
+unlock_image	M	No coupled shield-image placement	src/style/labels.rs
+mode	P	Raster/hillshade choices differ; layer blends separate	src/style/raster_display.rs
+scaling	P	Fixed source processing, not all selectable Mapnik resampling kernels	src/style/raster_display.rs;src/data/sources.rs
+filter_factor	M	No per-symbol raster oversampling filter factor	src/style/raster_display.rs
+mesh_size	M	No per-raster symbolizer warp mesh size	src/style/raster_display.rs
+premultiplied	P	Internal straight-alpha output, no user premultiplied toggle	src/engine/blend.rs
+smooth	M	No controllable general vector smoothing	src/engine/geometry.rs
+smooth_algorithm	M	No smooth algorithm choice	src/engine/geometry.rs
+simplify_algorithm	P	Native generalization implementation, not selectable full algorithm list	src/engine/generalization.rs
+simplify_tolerance	P	Source/native simplification settings differ from Mapnik symbolizer contract	src/engine/generalization.rs;src/data/sources.rs
+halo_rasterizer	M	No halo rasterizer selection	src/style/labels.rs
+text_placements_	P	Native label positions and collision, not full Mapnik alternatives/template layout	src/style/labels.rs
+label_placement	E	Auto/point/line/polygon and line curve	src/style/labels.rs
+markers_placement_type	M	No full path/vertex/interior marker placement	src/engine/geometry.rs
+markers_multipolicy	M	No full marker multi-geometry grouping policy	src/engine/geometry.rs
+point_placement_type	P	Point anchors and native simple markers, no all polygon/interior modes	src/engine/geometry.rs
+colorizer	P	Fixed stretch/gamma/display key and terrain palette; no universal raster stop expression	src/style/raster_display.rs;src/engine/hillshade.rs
+halo_transform	M	No halo affine transform	src/style/labels.rs
+num_columns	M	No grouped label layout columns	src/style/labels.rs
+start_column	M	No grouped label column origin	src/style/labels.rs
+repeat_key	M	No configurable text repeat identity expression	src/style/labels.rs
+group_properties	P	Source query groups and symbol passes, not grouped label layouts	src/project/mod.rs;src/style/style_expr.rs
+largest_box_only	M	No independent largest label box policy	src/style/labels.rs
+minimum_path_length	P	Native curve-fit/turn limits but no independent Mapnik threshold	src/style/labels_curve.rs
+halo_comp_op	M	Halo color/opacity only, no separate blend	src/style/labels.rs
+text_transform	M	No case transform or general text expression	src/style/labels.rs
+horizontal_alignment	P	Native centered label placement with explicit offsets, no full alignment setting	src/style/labels.rs
+justify_alignment	M	No independent multiline alignment control	src/style/labels.rs
+vertical_alignment	P	Native centered label placement with offset; no full vertical alignment control	src/style/labels.rs
+upright	P	Native follow-curve orientation rules, no independent Mapnik setting	src/style/labels_curve.rs
+direction	P	Native curve orientation and point angle, no general marker direction enum	src/style/labels_curve.rs;src/style/marker.rs
+avoid_edges	P	Tile buffers and shared collision, no exact toggle	src/engine/shared_overlay.rs
+ff_settings	M	No arbitrary per-symbol font feature setting	src/style/labels.rs
+extend	M	No independent line extension setting	src/engine/geometry.rs
+line_pattern	M	No line-following image pattern	src/style/pattern.rs
+radius	E	Native point radius and expressions	src/engine/geometry.rs;src/style/style_expr.rs
+start_angle	M	No arc/sector marker angle	src/engine/geometry.rs
+end_angle	M	No arc/sector marker angle	src/engine/geometry.rs
+arc_stroke	M	No dedicated arc stroke	src/engine/geometry.rs
+arc_stroke_width	M	No dedicated arc stroke width	src/engine/geometry.rs
+arc_stroke_opacity	M	No dedicated arc stroke alpha	src/engine/geometry.rs
+arc_stroke_dasharray	M	No dedicated arc dash array	src/engine/geometry.rs
+arc_stroke_dashoffset	M	No dedicated arc dash phase	src/engine/geometry.rs
+radius_stroke	M	No dedicated sector radial stroke	src/engine/geometry.rs
+radius_stroke_width	M	No dedicated sector radial width	src/engine/geometry.rs
+radius_stroke_opacity	M	No dedicated sector radial alpha	src/engine/geometry.rs
+radius_stroke_dasharray	M	No dedicated sector radial dash	src/engine/geometry.rs
+radius_stroke_dashoffset	M	No dedicated sector radial phase	src/engine/geometry.rs
+text_offset	P	Existing label offset_px, not every Mapnik curved text offset setting	src/style/labels.rs

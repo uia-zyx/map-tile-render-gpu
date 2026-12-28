@@ -1,9 +1,10 @@
 import {useTranslation} from '../../i18n';
 import {useRef,useState} from 'react';
 import type {PointerEvent,KeyboardEvent} from 'react';
-import {MousePointer2,Square,Circle,Pencil,Minus,Undo2,Redo2,Copy,Trash2,ArrowUp,ArrowDown,Download,Upload,Grid3X3,RotateCw} from 'lucide-react';
+import {MousePointer2,Square,Circle,Pencil,Minus,Undo2,Redo2,Copy,Trash2,ArrowUp,ArrowDown,Download,Upload,Grid3X3,RotateCw,FlipHorizontal2,FlipVertical2,Plus} from 'lucide-react';
 import type {Shape,ShapeStyle,Tool,Point,History,Document} from '../../domain/style/svgEditorDomain';
-import {EDGE,INITIAL_STYLE,MAX_HISTORY,MAX_SHAPES,MAX_PATH_POINTS,MAX_TOTAL_POINTS,MAX_SVG_BYTES,bounds,center,clamp,hasVertices,vertexPosition,moveVertex,insertVertex,removeVertex,countPoints,makeShape,normalizeShape,normalizedAngle,rotatePoint,translateShape,resizeShape,rotateShape,reorder,commitHistory,undoHistory,redoHistory,shapeAttributes,shapesSvg,parseEditableSvg} from '../../domain/style/svgEditorDomain';
+import {EDGE,INITIAL_STYLE,MAX_HISTORY,MAX_SHAPES,MAX_PATH_POINTS,MAX_TOTAL_POINTS,MAX_SVG_BYTES,bounds,center,clamp,hasVertices,vertexPosition,moveVertex,insertVertex,removeVertex,countPoints,makeShape,normalizeShape,normalizedAngle,rotatePoint,translateShape,resizeShape,rotateShape,reorder,commitHistory,undoHistory,redoHistory,shapeAttributes,shapesSvg,parseEditableSvg,parseFlatIconSvg} from '../../domain/style/svgEditorDomain';
+import {svgShapes,presetShape,mirrorShape,type SvgPreset} from '../../domain/style/svgShapeLibrary';
 const toolLabels:Record<Tool,string>={select:'Выбрать / переместить',rect:'Прямоугольник',circle:'Круг',ellipse:'Эллипс',line:'Линия',path:'Свободный контур'};
 type Drag={type:'draw';tool:Exclude<Tool,'select'>;id:number;start:Point;points:Point[];style:ShapeStyle}|{type:'move'|'resize'|'rotate';base:Shape;start:Point}|{type:'vertex';base:Shape;start:Point;index:number};
 function ShapeView({shape,hit=false}:{shape:Shape;hit?:boolean}){
@@ -18,7 +19,7 @@ function Numeric({name,value,min=0,max=64,step=.5,onChange,disabled=false}:{name
 export function SvgEditor({history,onHistory,disabled}:{history:History;onHistory:(h:History)=>void;disabled:boolean}){
  const {t,language}=useTranslation();
  const shapes=history.present,[tool,setTool]=useState<Tool>('circle'),[selected,setSelected]=useState<number|null>(null),[defaults,setDefaults]=useState<ShapeStyle>(INITIAL_STYLE),[grid,setGrid]=useState(true),[snap,setSnap]=useState(false),[zoom,setZoom]=useState(1),[message,setMessage]=useState('');
- const [vertexMode,setVertexMode]=useState(false),[vertexIndex,setVertexIndex]=useState(0);
+ const [preset,setPreset]=useState<SvgPreset>('triangle'),[vertexMode,setVertexMode]=useState(false),[vertexIndex,setVertexIndex]=useState(0);
  const [draft,setDraft]=useState<Shape|null>(null),drag=useRef<Drag|null>(null),working=useRef<Shape|null>(null),nextId=useRef(2),fileRef=useRef<HTMLInputElement>(null);
  const active=shapes.find(s=>s.id===selected),b=active?bounds(active):null,style=active&&tool==='select'?active:defaults;
  const editingVertices=tool==='select'&&vertexMode&&!!active&&hasVertices(active);
@@ -38,6 +39,7 @@ export function SvgEditor({history,onHistory,disabled}:{history:History;onHistor
   const next=insertVertex(active,chosenIndex);if(next){replace(next.shape);setVertexIndex(next.index);}else setMessage('Нельзя добавить точку на этом отрезке.');}
  function deleteVertex(){if(!editingVertices||!active)return;const next=removeVertex(active,chosenIndex);
   if(next){replace(next);setVertexIndex(Math.min(chosenIndex,next.points.length-1));}else setMessage('Нельзя удалить точку: фигура должна оставаться корректной.');}
+ function insertPreset(){if(shapes.length>=MAX_SHAPES)return;const shape=presetShape(preset,allocate(),defaults);if(!shape||countPoints(shapes)+shape.points.length>MAX_TOTAL_POINTS){setMessage('Достигнут предел фигур или точек.');return;}commit([...shapes,shape]);setSelected(shape.id);setTool('select');resetVertices();}
  const undo=()=>{const h=undoHistory(history);if(h!==history)onHistory(h);};
  const redo=()=>{const h=redoHistory(history);if(h!==history)onHistory(h);};
  const remove=()=>{if(active){commit(shapes.filter(s=>s.id!==active.id));setSelected(null);resetVertices();}};
@@ -113,7 +115,7 @@ export function SvgEditor({history,onHistory,disabled}:{history:History;onHistor
  }
  async function importFile(file:File|null){
   if(!file)return;try{if(file.size>MAX_SVG_BYTES)throw Error('SVG превышает 64 КиБ.');
-   const doc=parseEditableSvg(await file.text());commit(doc);nextId.current=Math.max(nextId.current,doc.length+1);setSelected(null);setTool('select');resetVertices();setMessage('Редактируемый SVG открыт. Можно отменить импорт.');
+   const xml=await file.text();let doc:Document,normalized=false;try{doc=parseEditableSvg(xml);}catch{doc=parseFlatIconSvg(xml);normalized=true;}commit(doc);nextId.current=Math.max(nextId.current,doc.length+1);setSelected(null);setTool('select');resetVertices();setMessage(normalized?'SVG приведён к холсту; кривые преобразованы в точки. Можно отменить импорт.':'Редактируемый SVG открыт. Можно отменить импорт.');
   }catch(e){setMessage(e instanceof Error?e.message:'Не удалось открыть SVG.');}finally{if(fileRef.current)fileRef.current.value='';}
  }
  function exportFile(){try{const blob=new Blob([shapesSvg(shapes)],{type:'image/svg+xml'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='map-symbol.svg';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){setMessage(e instanceof Error?e.message:'Не удалось сохранить SVG.');}}
@@ -131,6 +133,7 @@ export function SvgEditor({history,onHistory,disabled}:{history:History;onHistor
    </div>
    <div className="svg-tools svg-history"><button type="button" className="secondary" disabled={disabled||!history.past.length} onClick={undo}><Undo2 size={15}/>{" "+t("Отменить действие")}</button><button type="button" className="secondary" disabled={disabled||!history.future.length} onClick={redo}><Redo2 size={15}/>{" "+t("Повторить")}</button></div>
   </div>
+  <div className="svg-preset-row"><label className="field">{t('Готовая фигура')}<select value={preset} onChange={e=>setPreset(e.target.value as SvgPreset)} disabled={disabled}>{Object.entries(svgShapes).map(([v,n])=><option key={v} value={v}>{t(n)}</option>)}</select></label><svg viewBox="0 0 64 64" width="36" height="36" aria-hidden="true">{(()=>{const s=presetShape(preset,1,defaults);return s&&<ShapeView shape={s}/>})()}</svg><button type="button" className="secondary" disabled={disabled||shapes.length>=MAX_SHAPES} onClick={insertPreset}><Plus size={16}/> {t('Добавить фигуру')}</button></div>
   <div className="svg-editor-layout">
    <section className="svg-workspace">
     <div className="svg-view-controls">
@@ -176,7 +179,7 @@ export function SvgEditor({history,onHistory,disabled}:{history:History;onHistor
     </section>}
     <section className="style-block"><div className="block-heading">{t("Фигуры и порядок")}</div>
      <div className="svg-layer-list" aria-label={t("Список фигур")}>{[...shapes].reverse().map(s=><button type="button" className="secondary" key={s.id} aria-pressed={selected===s.id&&tool==='select'} disabled={disabled} onClick={()=>{setSelected(s.id);setTool('select');resetVertices();}}><svg viewBox="0 0 64 64" width="24" height="24" aria-hidden="true"><ShapeView shape={s}/></svg><span>{t(toolLabels[s.kind])} {shapes.indexOf(s)+1}</span></button>)}</div>
-     <div className="svg-tools svg-layer-actions"><button type="button" className="secondary" disabled={disabled||!active||shapes.at(-1)?.id===active.id} onClick={()=>active&&commit(reorder(shapes,active.id,1))} aria-label={t("Поднять фигуру")}><ArrowUp size={15}/></button><button type="button" className="secondary" disabled={disabled||!active||shapes[0]?.id===active.id} onClick={()=>active&&commit(reorder(shapes,active.id,-1))} aria-label={t("Опустить фигуру")}><ArrowDown size={15}/></button><button type="button" className="secondary" disabled={disabled||!active} onClick={duplicate} aria-label={t("Дублировать фигуру")}><Copy size={15}/></button><button type="button" className="secondary" disabled={disabled||!active} onClick={remove} aria-label={t("Удалить фигуру")}><Trash2 size={15}/></button></div>
+     <div className="svg-tools svg-layer-actions"><button type="button" className="secondary" disabled={disabled||!active||shapes.at(-1)?.id===active.id} onClick={()=>active&&commit(reorder(shapes,active.id,1))} aria-label={t("Поднять фигуру")}><ArrowUp size={15}/></button><button type="button" className="secondary" disabled={disabled||!active||shapes[0]?.id===active.id} onClick={()=>active&&commit(reorder(shapes,active.id,-1))} aria-label={t("Опустить фигуру")}><ArrowDown size={15}/></button><button type="button" className="secondary" disabled={disabled||!active} onClick={duplicate} aria-label={t("Дублировать фигуру")}><Copy size={15}/></button><button type="button" className="secondary" disabled={disabled||!active} aria-label={t('Отразить горизонтально')} onClick={()=>active&&replace(mirrorShape(active,'x'))}><FlipHorizontal2 size={15}/></button><button type="button" className="secondary" disabled={disabled||!active} aria-label={t('Отразить вертикально')} onClick={()=>active&&replace(mirrorShape(active,'y'))}><FlipVertical2 size={15}/></button><button type="button" className="secondary" disabled={disabled||!active} onClick={remove} aria-label={t("Удалить фигуру")}><Trash2 size={15}/></button></div>
     </section>
    </aside>
   </div>

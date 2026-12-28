@@ -4,8 +4,8 @@ import {normalizeLayers,normalizeStyle} from '..';
 import {mergeProjectLayers} from '../project/projectDomain';
 import type {ProjectDraft,Layer} from '../types';
 describe('generic layer composition',()=>{
- it('exposes seven modes and rejects unknown values',()=>{
-  expect(blendChoices.map(x=>x.value)).toEqual(['normal','multiply','screen','overlay','soft-light','darken','lighten']);
+ it('exposes all source-over blend modes and rejects unknown values',()=>{
+  expect(blendChoices.map(x=>x.value)).toEqual(['normal', 'multiply', 'screen', 'overlay', 'soft-light', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity']);
   expect(normalizeBlendMode('unknown')).toBe('normal');
   expect(isBlendMode('soft-light')).toBe(true);
   expect(isBlendMode(null)).toBe(false);

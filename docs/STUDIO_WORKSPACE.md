@@ -27,3 +27,31 @@ Project rules are in `AGENTS.md`. General tools describe actions and geometry, n
 ## Группы запросов / Query groups
 
 Создайте группу с общим источником PostGIS из каталога. Общий запрос редактируется в свойствах группы; дочерние слои получают источник автоматически и сохраняют собственные фильтры и оформление. [Руководство и аудит возможностей / Guide and style gap audit](query-groups.md).
+
+### Geometry style templates and symbol authoring
+
+Use a layer's **… → Choose template** (or the same gallery in its inspector).
+The collection has 63 original appearance-only presets in nine categories:
+basics, transport, buildings/parcels, vegetation, water, boundaries, terrain,
+points/features and thematic maps. Geometry and server capabilities determine
+which presets appear. Search accepts Russian or English names; the gallery's
+schematic swatches show actual preset paint values, not an external map or
+an automatically inferred feature classification. Apply to the existing draft,
+undo/redo if needed, then save the project through its normal revision-checked
+workflow. Templates preserve independent feature filters and feature zoom
+rules; built-ins also preserve labels and generalization. Shared styles require
+the existing explicit shared-style editing or unlink action. No source binding,
+layer ordering, or source data changes.
+
+The existing SVG symbol/pattern editor adds 12 editable shape inserts and
+horizontal/vertical mirroring. The canonical 64×64 artboard, drawing tools,
+numeric geometry, grid/snap, vertex editing, bounded undo/redo and server
+normalization remain. Flat icon import also accepts numeric viewBox dimensions,
+rectangles, circles, ellipses, lines, polygon/polyline, and a single M/L/H/V/C/Q/Z
+subpath (absolute or relative); cubic/quadratic curves are adaptively converted
+to bounded editable vertices, not preserved as original Bézier control points.
+Unsupported arcs, groups, multiple subpaths, CSS, external resources, scripts,
+entities, and unsupported stroke details are rejected by the editable parser.
+Static SVG upload remains subject to existing server validation. The editor
+never inserts imported markup into the DOM. Only explicit server validation
+and project save produce persistent renderer assets.

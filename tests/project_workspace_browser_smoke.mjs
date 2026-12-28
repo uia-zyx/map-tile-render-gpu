@@ -341,34 +341,44 @@ try{
  await click('.agent-panel > summary');
 
  await click('button[aria-label="Настройки ИИ"]');
- await enter('input[aria-label="API-ключ ИИ"]','fixture-key-not-real');
- await clickText('.assistant-fields label.checkbox-row','Запомнить ключ на этом компьютере');
+ assert.ok(await evaluate('!document.querySelector(".assistant-fields label.checkbox-row")?.textContent.includes("Запомнить ключ")'));
+ assert.equal(await evaluate(`document.querySelector('input[aria-label="API-ключ ИИ"]').value`),'');
+ await enter('input[aria-label="Модель ИИ"]','fixture-model-renamed');
  await clickText('.assistant-fields button','Изменить');
- await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Ключ сохранён")','explicit browser key opt-in');
- assert.ok(await evaluate("!!localStorage.getItem('map-tile.ai.key.v1')"));
+ await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Подключение настроено.")','server-held identical destination key reused');
+ const reused=await evaluate("fetch('/ai/settings').then(r=>r.json())");assert.equal(reused.key_reusable,true);assert.equal(reused.configured.model,'fixture-model-renamed');assert.equal(reused.configured.reasoning_effort,'high');
+ assert.ok(!JSON.stringify(reused).includes('fixture-key-not-real'),'AI key never appears in settings');
  assert.ok(!JSON.stringify(await readProject()).includes('fixture-key-not-real'),'AI key never appears in project');
+ assert.ok(await evaluate("!localStorage.getItem('map-tile.ai.key.v1') && !sessionStorage.getItem('map-tile.ai.key.v1') && !!localStorage.getItem('map-tile.ai.preferences.v1')"));
+ assert.equal(await evaluate("fetch('/ai/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'configure',router:'openai',model:'fixture',reuse_server_key:true,timeout_seconds:60,max_tokens:null,format:'json_schema',rate_limit:6,token_field:'max_completion_tokens'})}).then(r=>r.status)"),400,'cross-provider key reuse refused');
  await screenshot('workspace-ai-configured-desktop');
+ // Legacy secrets are removed at application startup, before opening AI UI.
+ await evaluate("localStorage.setItem('map-tile.ai.key.v1','fixture-legacy-key');sessionStorage.setItem('map-tile.ai.key.v1','fixture-legacy-key');true");
  await navigate('/studio?project='+project);
+ await until("!localStorage.getItem('map-tile.ai.key.v1')&&!sessionStorage.getItem('map-tile.ai.key.v1')",'legacy credential scrub on app startup');
  await click('button[aria-label="ИИ · оформление всей карты"]');
- await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Ключ сохранён")','retention after reload');
- // Simulate loss of the server session without clearing browser localStorage.
+ await until('document.querySelector(".project-ai-dialog")?.textContent.includes("fixture-model-renamed")','live server session survives reload without browser secret');
+ // Simulate server restart/session reset. Browser remembers only non-secret options.
  assert.ok(await evaluate("fetch('/ai/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'reset'})}).then(r=>r.ok)"));
+ await evaluate("localStorage.setItem('map-tile.ai.key.v1','fixture-legacy-key');true");
  await navigate('/studio?project='+project);
  await click('button[aria-label="ИИ · оформление всей карты"]');
- await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Настройки восстановлены.")','key restored to authorized server session from browser');
- assert.equal(await evaluate("fetch('/ai/settings').then(r=>r.json()).then(s=>s.key_set)"),true);
- const restoredAI=await evaluate("fetch('/ai/settings').then(r=>r.json()).then(s=>s.configured)");
- assert.equal(restoredAI.max_tokens,null);assert.equal(restoredAI.reasoning_effort,'high');
-
-
+ await until(`document.querySelector('input[aria-label="Модель ИИ"]')?.value==='fixture-model-renamed'`,'nonsecret preferences restored only');
+ assert.equal(await evaluate(`document.querySelector('input[aria-label="API-ключ ИИ"]').value`),'');
+ assert.equal(await evaluate("fetch('/ai/settings').then(r=>r.json()).then(s=>s.key_set)"),false,'legacy key never replayed');
+ assert.ok(await evaluate("!localStorage.getItem('map-tile.ai.key.v1')"));
+ // Explicit re-entry is necessary after the server key is actually gone.
+ await enter('input[aria-label="API-ключ ИИ"]','fixture-key-not-real');
+ await clickText('.assistant-fields button','Подключить');
+ await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Подключение настроено.")','explicit reconfigure after reset');
  await click('button[aria-label="Настройки ИИ"]');
- assert.equal(await evaluate('document.querySelector(\'input[aria-label="API-ключ ИИ"]\').value'),'');
+ assert.equal(await evaluate(`document.querySelector('input[aria-label="API-ключ ИИ"]').value`),'');
  await clickText('.assistant-fields button','Удалить');
  await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Локальные данные удалены")','clear native local settings');
  assert.ok(await evaluate("!localStorage.getItem('map-tile.ai.key.v1') && !localStorage.getItem('map-tile.ai.preferences.v1')"));
  const aiStatus=await evaluate("fetch('/ai/settings').then(r=>r.json())");
  assert.equal(aiStatus.key_set,false);
- console.log('WORKSPACE AI PASS: auto completion, high reasoning, separate GIS metadata and row consent, local UI configure, explicit key retention and reset; no external request.');
+ console.log('WORKSPACE AI PASS: auto completion, high reasoning, separate GIS metadata and row consent, local settings, server-only key reuse, legacy scrub/no replay, cross-provider refusal, reset; no external request.');
  // Full bilingual user path: English data, map, actual group CRUD, export and guide; reload persists preference.
  await click('button[aria-label="Закрыть ИИ"]');
  await choose('Язык интерфейса','en');
@@ -604,9 +614,40 @@ try{
  // style JSON is imported as a browser-local copy, not a new tile layer/source.
  await click('[data-node-id="'+leaf.id+'"] .layer-name');
  await until('!!document.querySelector(".style-editor")','independent style editor ready');
- await clickText('.style-editor button','Галерея шаблонов');
- await until('!!document.querySelector("dialog.style-template-modal[open]")','template gallery open');
+ await click('[data-node-id="'+leaf.id+'"] .tree-action');
+ await clickText('[role="menu"] button','Выбрать шаблон');
+ await until('!!document.querySelector("dialog.style-template-modal[open]")','template gallery open from layer context');
+ await choose('Категория шаблона','places');
+ await until('document.querySelectorAll(".style-template-card").length>=5','real geometry-compatible places catalog');
+ await choose('Категория шаблона','all');
  await screenshot('workspace-style-template-gallery');
+ const beforeVariant=await readProject(), variantLeaf=projectNode(beforeVariant.nodes,'Точки региона');
+ await choose('Категория шаблона','places');await choose('Палитра','atlas');
+ // Six curated point roles in this specific category × 16 Atlas techniques.
+ // The hosted screenshot confirms 96, not the global gallery's thousands.
+ await until('document.querySelectorAll(".style-template-card").length===24 && document.querySelector(".style-template-pager [role=status]").textContent.trim()==="Найдено: 96" && document.querySelector(".style-template-pager [aria-live]").textContent.trim()==="1 / 4"','exact 96 generated Atlas-point recipes capped at 24 cards');
+ const firstVariantTitle=await evaluate('document.querySelector(".style-template-card strong").textContent');
+ await click('button[aria-label="Следующая страница"]');
+ await until('document.querySelector(".style-template-card strong").textContent!=='+JSON.stringify(firstVariantTitle),'page advances to distinct generated recipes');
+ await click('button[aria-label="Предыдущая страница"]');
+ await until('document.querySelector(".style-template-card strong").textContent==='+JSON.stringify(firstVariantTitle),'generated page returns');
+ await screenshot('workspace-generated-templates');
+ // Select the wide circle rather than the tiny first preview so the native
+ // center-pixel color oracle is not sensitive to subpixel antialias coverage.
+ assert.ok(await evaluate(`(()=>{const e=Array.from(document.querySelectorAll('.style-template-card')).find(x=>x.querySelector('strong')?.textContent==='Малый населённый пункт · Атлас · Круг Широкий');if(!e)return false;e.querySelector('button.primary').click();return true})()`),'exact generated wide-circle selection');
+ await until('!document.querySelector("dialog.style-template-modal[open]") && !!document.querySelector(".style-editor .tag.pending")','generated style creates draft');
+ assert.deepEqual((await readProject()).nodes,beforeVariant.nodes,'variant draft does not mutate live project');
+ await clickText('.editor-actions button','Применить');
+ await until(`document.querySelector('button[aria-label="Сохранить настройки проекта"]')?.disabled===false`,'generated style applied');
+ await click('button[aria-label="Сохранить настройки проекта"]');
+ await until('document.querySelector(".studio-project-title .pending")===null','generated style saved');
+ const variantProject=await readProject(), paintedVariant=projectNode(variantProject.nodes,'Точки региона');
+ assert.deepEqual(variantProject.sources,beforeVariant.sources);assert.equal(paintedVariant.source_id,variantLeaf.source_id);assert.deepEqual(paintedVariant.filter,variantLeaf.filter);
+ assert.notDeepEqual(paintedVariant.style.point,variantLeaf.style.point);
+ const variantPixel=await expressionPixel(), expectedVariant=paintedVariant.style.point.map(c=>Math.round(c*255));
+ assert.ok(variantPixel.every((c,i)=>Math.abs(c-expectedVariant[i])<=1),`native generated color ${variantPixel}, expected ${expectedVariant}`);
+ await clickText('.style-editor button','Галерея шаблонов');
+ await until('!!document.querySelector("dialog.style-template-modal[open]")','gallery opens again after generated native edit');
  const beforeTemplate=await readProject(), templateLeaf=projectNode(beforeTemplate.nodes,'Точки региона');
  const mlPath=join(profile,'template-maplibre.json');
  await writeFile(mlPath,JSON.stringify({version:8,sources:{tiles:{type:"vector",url:"https://example.invalid/tiles"}},layers:[{id:"imported-green",type:"circle",source:"tiles","source-layer":"does-not-exist",paint:{"circle-color":"#00ff00","circle-radius":9}},{id:"ignored",type:"raster",source:"tiles"}]}));

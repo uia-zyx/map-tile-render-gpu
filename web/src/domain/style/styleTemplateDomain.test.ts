@@ -5,8 +5,10 @@ import {normalizeStyle,readTemplates,saveTemplates,STYLE_KEY} from '..';
 
 describe('portable styling templates',()=>{
  it('offers real native presets and geometry types without project binding',()=>{
-  expect(builtinTemplates).toHaveLength(9);
-  for(const p of builtinTemplates){expect(normalizeStyle(p.style)).not.toBeNull();expect(compatibleTemplate(p,p.geometry)).toBe(true);}
+  expect(builtinTemplates.length).toBeGreaterThanOrEqual(60);
+  expect(new Set(builtinTemplates.map(p=>p.id)).size).toBe(builtinTemplates.length);
+  expect(new Set(builtinTemplates.map(p=>p.category)).size).toBe(9);
+  for(const p of builtinTemplates){expect(normalizeStyle(p.style)).not.toBeNull();expect(importTemplate(exportTemplate(p)!)).not.toBeNull();expect(compatibleTemplate(p,p.geometry)).toBe(true);}
   expect(templateGeometry('MULTIPOLYGON')).toBe('polygon');
   expect(compatibleTemplate(builtinTemplates[0],'line')).toBe(false);
  });
