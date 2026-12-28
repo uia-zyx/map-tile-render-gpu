@@ -37,6 +37,11 @@ const REGION_READS:usize=2;
 // A foreground request still attempts at most one new subdivision; subsequent
 // visible/idle demand can advance deeper after an actual persisted rejection.
 const MANAGED_SPLITS:usize=8;
+// Detailed immutable regions only: at most this many indexed/rejection
+// probes per idle slice. Existing per-demand SQL attempt/age limits still
+// bound actual writes. No union of overlapping native rows is admitted.
+const DESCENDANT_MIN_ZOOM:u8=14;
+const DESCENDANT_INSPECTIONS:usize=BACKGROUND_ATTEMPTS*4;
 const MANAGED_READY_KEYS:usize=32;
 const DENSITY_MARKER:&[u8;5]=b"DENS1";
 
@@ -103,6 +108,17 @@ fn ancestor(tile:Tile,z:u8)->Option<Tile>{
     let shift=tile.z-z;let x=tile.x>>shift;let y=tile.y>>shift;
     if ((tile.x+u32::from(tile.span())-1)>>shift)!=x||((tile.y+u32::from(tile.span())-1)>>shift)!=y{return None;}
     Tile::new(z,x,y).ok()
+}
+/// Four disjoint XYZ cores. Prefer the quadrant that contains the latest
+/// viewed child, then its siblings. Each raw block retains its own full
+/// renderer halo; no overlap is counted as a complete sibling.
+fn descendant_tiles(parent:Tile,target:Tile,max:u8)->Vec<Tile>{
+    if parent.z>=max{return Vec::new();}
+    let z=parent.z+1;
+    let mut children=(0..4).filter_map(|i|Tile::new(z,parent.x*2+i%2,parent.y*2+i/2).ok()).collect::<Vec<_>>();
+    let preferred=ancestor(target,z);
+    children.sort_by_key(|child|Some(*child)!=preferred);
+    children
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 enum RegionOrigin{Neighbor,Ancestor}
@@ -565,15 +581,18 @@ impl ParentCache{
         }
         None
     }
-    async fn reuse_regions(&self,app:&Shared,idx:usize,c:Settings,tile:Tile,key:&Key,split:Option<&Key>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
+    fn reusable_region_candidates(&self,app:&Shared,idx:usize,c:Settings,tile:Tile,key:&Key,split:Option<&Key>,bbox:[f64;4])->Option<Vec<(Key,bool,RegionOrigin)>>{
         if !self.disk.as_ref()?.indexed_source(&key.prefix,key.revision){return None;}
         let identity=app.source_identities[idx]?;
         let epoch=app.source_cache.source_epoch();
-        let candidates=region_tiles(c,tile,key,split,bbox).into_iter().map(|(parent,padding,split,origin)|{
+        Some(region_tiles(c,tile,key,split,bbox).into_iter().map(|(parent,padding,split,origin)|{
             let mut name=parent_vector_disk::block_name_variant(&key.prefix,&identity.filter,&epoch,key.revision,parent,padding,key.simplification);
             if key.name.ends_with(".managed.bin"){name.truncate(name.len()-4);name.push_str(".managed.bin");}
             (Key{prefix:key.prefix.clone(),name,revision:key.revision,parent,padding,simplification:key.simplification},split,origin)
-        }).collect::<Vec<_>>();
+        }).collect::<Vec<_>>())
+    }
+    async fn reuse_regions(&self,app:&Shared,idx:usize,c:Settings,tile:Tile,key:&Key,split:Option<&Key>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
+        let candidates=self.reusable_region_candidates(app,idx,c,tile,key,split,bbox)?;
         self.reuse_ready(&candidates,bbox,selection).await
     }
     pub(super) async fn fetch(&self,app:&Shared,idx:usize,tile:Tile,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
@@ -698,6 +717,40 @@ impl ParentCache{
             background_queue().lock().unwrap().resume(demand);
         }
     }
+    /// Only activity on a previously viewed detailed managed band can
+    /// admit sibling shards. A failed coarse range is never marked ready
+    /// by its children; the actual child read still proves full native BBOX
+    /// membership and falls back to exact SQL when a shard is incomplete.
+    async fn descendant_candidate(&self,app:&Shared,idx:usize,coarse:&Key,target:Tile,c:Settings,visited:&mut HashSet<Key>)->Option<Key>{
+        if coarse.parent.z<DESCENDANT_MIN_ZOOM||coarse.simplification.is_some()||!coarse.name.ends_with(".managed.bin"){return None;}
+        let identity=app.source_identities[idx]?;
+        let epoch=app.source_cache.source_epoch();
+        let make=|parent:Tile|{
+            let padding=PADDING as u16;
+            let mut name=parent_vector_disk::block_name_variant(&coarse.prefix,&identity.filter,&epoch,coarse.revision,parent,padding,None);
+            name.truncate(name.len()-4);name.push_str(".managed.bin");
+            Key{prefix:coarse.prefix.clone(),name,revision:coarse.revision,parent,padding,simplification:None}
+        };
+        let mut pending=VecDeque::from(descendant_tiles(coarse.parent,target,c.max));
+        for _ in 0..DESCENDANT_INSPECTIONS{
+            if !super::admission::background_idle(){return None;}
+            let key=make(pending.pop_front()?);
+            // Check the durable density ledger before interpreting visited:
+            // a previously rejected child can itself need subdivision.
+            let reason=self.cooldown.lock().unwrap().get(&key);
+            if matches!(reason,Some("feature_budget"|"unsupported_or_block_budget"))||self.density_rejected(&key).await{
+                pending.extend(descendant_tiles(key.parent,target,c.max));continue;
+            }
+            if visited.contains(&key)||self.cooled(&key){continue;}
+            if self.lookup(&key).await.is_some(){
+                // Remember only bounded positive probes in this idle demand.
+                if visited.len()<DESCENDANT_INSPECTIONS{visited.insert(key);}
+                continue;
+            }
+            return Some(key);
+        }
+        None
+    }
     async fn background_step(&self,app:&Shared,c:Settings,demand:&mut BackgroundDemand)->BackgroundStep{
         if !super::admission::background_idle(){return BackgroundStep::Retry;}
         let band=demand.band;let tile=demand.tile;let owner=Arc::as_ptr(app) as usize;
@@ -717,15 +770,33 @@ impl ParentCache{
             let candidate=if coarse.name.ends_with(".managed.bin"){
                 let bbox=tile.lonlat_bounds(PADDING);let covered=contains(coarse.bbox(),bbox);
                 if row.status=="ready"&&covered{continue;}
+                // Earlier detailed bands can already cover the entire
+                // current parent including its halo. Avoid a redundant
+                // speculative query; this is not a new complete row.
+                if band.z>=DESCENDANT_MIN_ZOOM&&coarse.simplification.is_none(){
+                    if let Some(keys)=self.reusable_region_candidates(app,*idx,c,band,coarse,None,coarse.bbox()){
+                        let keys=keys.into_iter().map(|(k,_,_)|k).collect::<Vec<_>>();
+                        if self.managed_ready(&keys,coarse.bbox(),None,false).await.1{continue;}
+                    }
+                }
                 let splits=self.managed_splits(app,*idx,tile,coarse,bbox);
-                if self.managed_ready(&splits.ready,bbox,None,false).await.1{continue;}
+                let ready=self.managed_ready(&splits.ready,bbox,None,false).await.1;
                 let reason=self.cooldown.lock().unwrap().get(coarse);
                 let dense=matches!(reason,Some("feature_budget"|"unsupported_or_block_budget"))||self.density_rejected(coarse).await;
                 if dense||(!covered&&!splits.query.is_empty()){
                     let mut candidate=None;
-                    for shard in splits.query{if demand.visited.contains(&shard)||self.cooled(&shard)||self.density_rejected(&shard).await{continue;}candidate=Some(shard);break;}
+                    if !ready{
+                        for shard in splits.query{if demand.visited.contains(&shard)||self.cooled(&shard)||self.density_rejected(&shard).await{continue;}candidate=Some(shard);break;}
+                    }
+                    // A z14 seed does not yet have a particular requested
+                    // child. Progressively warm each quadrant instead of
+                    // silently ending the dense source's idle work.
+                    if candidate.is_none()&&dense{
+                        candidate=self.descendant_candidate(app,*idx,coarse,tile,c,&mut demand.visited).await;
+                        if !super::admission::background_idle(){return BackgroundStep::Retry;}
+                    }
                     let Some(shard)=candidate else{continue;};shard
-                }else if row.status=="ready"{continue;}else{coarse.clone()}
+                }else if row.status=="ready"||ready{continue;}else{coarse.clone()}
             }else if row.status=="ready"{continue;}else if let Some(reason)=self.cooldown.lock().unwrap().get(coarse){
                 if !c.multiband()||!matches!(reason,"feature_budget"|"unsupported_or_block_budget"){continue;}let Some(split)=self.split_key(app,*idx,tile)else{continue;};split
             }else{coarse.clone()};
@@ -754,7 +825,12 @@ impl ParentCache{
     }
     fn planned_rows(&self,app:&Shared,tile:Tile,c:Settings,previous:Option<&Coverage>)->Vec<(usize,CoverageRow)>{
         let mut rows=Vec::new();let Some(end)=c.end(tile.z)else{return rows;};for(idx,l)in app.layers.iter().enumerate(){
-            if !l.cfg.visible||l.cfg.opacity<=0.||l.dsn.is_none()||!(tile.z..=end).any(|z|z>=l.cfg.min_zoom&&z<=l.cfg.max_zoom&&l.cfg.scale_range().includes(super::scale_visibility::xyz(z))){continue;}
+            // The raw managed identity includes the full inherited filter,
+            // not style/zoom. At detailed scales it can safely serve later
+            // bands too, so include newly visible source signatures now.
+            // Never speculate on world-scale or mutable external sources.
+            let layer_end=if c.background&&tile.z>=DESCENDANT_MIN_ZOOM&&l.cfg.postgis_simplify_m.is_none()&&self.disk.as_ref().is_some_and(|d|d.managed_unlimited())&&super::source_cache::managed_regional_generation(l).is_some(){c.max}else{end};
+            if !l.cfg.visible||l.cfg.opacity<=0.||l.dsn.is_none()||!(tile.z..=layer_end).any(|z|z>=l.cfg.min_zoom&&z<=l.cfg.max_zoom&&l.cfg.scale_range().includes(super::scale_visibility::xyz(z))){continue;}
             let key=self.key(app,idx,tile);
             let old=previous.and_then(|p|p.rows.iter().find(|r|r.id==l.cfg.id&&r.key==key));
             let row=if let Some(old)=old{let(status,reason)=self.live_row(old);CoverageRow{id:l.cfg.id.clone(),key:key.clone(),status,reason,source_ms:if status=="ready"{old.source_ms}else{None}}}else{CoverageRow{id:l.cfg.id.clone(),status:if key.is_some(){"pending"}else{"unsupported"},key:key.clone(),reason:if key.is_some(){None}else{Some("unsupported_or_disk_unavailable")},source_ms:None}};
@@ -805,6 +881,22 @@ impl ParentCache{
     use super::*;
     fn block()->Arc<Vec<u8>>{let mut b=parent_vector_disk::now_ms().unwrap().to_le_bytes().to_vec();b.extend([1,0,0,0,0]);Arc::new(b)}
     fn key(prefix:String,filter:u8,revision:u64,tile:Tile)->Key{let name=parent_vector_disk::block_name(&prefix,&[filter;32],&[3;32],revision,tile);Key{prefix,name,revision,parent:tile,padding:PADDING as u16,simplification:None}}
+    #[test]
+    fn detailed_density_quadrants_are_distinct_bounded_and_cover_each_descendant(){
+        let root=Tile::new(14,9904,5245).unwrap();
+        let target=Tile::new(22,root.x*256+240,root.y*256+90).unwrap();
+        let children=descendant_tiles(root,target,22);
+        assert_eq!(children.len(),4);
+        assert_eq!(children.iter().copied().collect::<HashSet<_>>().len(),4);
+        assert_eq!(Some(children[0]),ancestor(target,15));
+        for child in children{
+            assert_eq!(ancestor(child,14),Some(root));
+            for descendant in descendant_tiles(child,target,22){
+                assert!(contains(child.lonlat_bounds(PADDING),descendant.lonlat_bounds(PADDING)));
+            }
+        }
+        assert!(descendant_tiles(target,target,22).is_empty());
+    }
     #[test]
     fn managed_ancestor_variants_are_addressable_through_zoom22(){
         let c=Settings::parse("1,4,8,12,16,20",22,Duration::from_secs(300)).unwrap();

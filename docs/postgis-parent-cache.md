@@ -316,3 +316,25 @@ and blend state in a fixed 4 MiB device buffer until the final resolve.
 The cap is 64 kernel launches per tile; genuinely pathological workloads
 still return a typed error. No transparent layer omission, CPU fallback,
 intermediate resolved RGBA blending, or reordered triangles is used.
+
+### Detailed managed descendant idle coverage
+
+An interactive visit in a detailed managed parent band (z14 and above) queues
+the raw signatures of visible-enabled layers that become eligible in **any
+later configured zoom**, not just the current band's paint list. The raw
+signature still includes source, inherited SQL predicate, generation and
+revision, so different paint layers can share it only if the underlying query
+is identical. This is limited to attested immutable regional data with the
+durable disk contract, and never starts extra speculative SQL in foreground.
+
+When a detailed parent is rejected for density, the idle worker may try its
+four XYZ children with their independent renderer halos, then refine only
+children whose own admission fails. It prioritizes the currently viewed
+quadrant, keeps the existing eight-demand/64-attempt/45-second bounds and
+foreground preemption, and does not union overlapping feature sets. A complete
+earlier raw shard that covers the entire newer band can avoid a redundant
+background query. Every actual request still runs the native membership proof;
+an unproven/missing shard uses exact PostGIS. A coarse row remains fallback
+in health when only its descendants have been covered; do not interpret this
+as globally complete coverage. Cache refresh, disk free-space reserve and
+generation fences remain authoritative.
