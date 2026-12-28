@@ -97,8 +97,14 @@ try{
  await evaluate("document.querySelector('.label-appearance-options').scrollIntoView({block:'start'});true");
  await screenshot('label-enhanced-editor-ru');
  await clickText('.editor-actions button','Применить');
- await until('document.querySelector(".studio-project-title .pending")!==null','enhanced draft');
+ // Applying a draft can expose the pending badge before styleDirty
+ // clears and enables global Save. A disabled DOM button ignores click.
+ // Observe the actual native PUT instead of assuming a click was sent.
+ await until('document.querySelector(".studio-project-title .pending")!==null && document.querySelector(\'button[aria-label="Сохранить настройки проекта"]\')?.disabled===false','enhanced draft ready to save');
+ await evaluate(`(()=>{window.__labelPut=null;const original=window.fetch;window.fetch=async (input,init)=>{const path=new URL(input instanceof Request?input.url:String(input),location.origin).pathname;const tracked=path==='/api/projects/label-browser'&&(init?.method??(input instanceof Request?input.method:'GET')).toUpperCase()==='PUT';const response=await original(input,init);if(tracked)window.__labelPut={status:response.status};return response;};return true;})()`);
  await click('button[aria-label="Сохранить настройки проекта"]');
+ const put=await waitFor(()=>evaluate('window.__labelPut'),'actual label project PUT response');
+ assert.equal(put.status,200,'native label project PUT rejected');
  await until('document.querySelector(".studio-project-title .pending")===null','enhanced style saved');
  const actual=await evaluate("fetch('/api/projects/label-browser').then(r=>r.json()).then(p=>p.active.nodes.find(n=>n.id==='places').style.label)");
  assert.equal(actual.extra_lines[0].field,'height');assert.equal(actual.background.padding,3);

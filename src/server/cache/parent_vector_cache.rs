@@ -45,6 +45,10 @@ const MANAGED_SPLITS:usize=8;
 // probes per idle slice. Existing per-demand SQL attempt/age limits still
 // bound actual writes. No union of overlapping native rows is admitted.
 const DESCENDANT_MIN_ZOOM:u8=14;
+// 384px at a detailed parent contains the full 1200px halos of every
+// z+2 descendant (300px projected at the parent); 256px serves z+3+.
+// Only use these after a full child volume was proven dense.
+const COMPACT_HALOS:[u16;2]=[384,256];
 const DESCENDANT_INSPECTIONS:usize=BACKGROUND_ATTEMPTS*4;
 const MANAGED_READY_KEYS:usize=32;
 const DENSITY_MARKER:&[u8;5]=b"DENS1";
@@ -145,6 +149,12 @@ fn region_tiles(c:Settings,tile:Tile,primary:&Key,split:Option<&Key>,bbox:[f64;4
             Tile::new(parent.z,u32::try_from(x).ok()?,u32::try_from(y).ok()?).ok()
         })
     };
+    // A complete reduced raw volume on this same band is useful to finer
+    // tiles only if its independently stored halo actually contains them.
+    // Probe these before speculative older/neighbor variants.
+    if primary.simplification.is_none()&&primary.name.ends_with(".managed.bin")&&primary.parent.z>=DESCENDANT_MIN_ZOOM{
+        for pad in COMPACT_HALOS{add(primary.parent,pad,true,RegionOrigin::Ancestor);}
+    }
     // A prior z+1 density subdivision in the current band can cover
     // a later descendant too, even though its normal split key is z+2.
     if c.multiband()&&tile.z>primary.parent.z+1{
@@ -174,6 +184,7 @@ fn region_tiles(c:Settings,tile:Tile,primary:&Key,split:Option<&Key>,bbox:[f64;4
                 if let Some(parent)=ancestor(tile,z){
                     add(parent,c.padding(z,false),false,RegionOrigin::Ancestor);
                     add(parent,c.padding(z,true),true,RegionOrigin::Ancestor);
+                    if z>=DESCENDANT_MIN_ZOOM{for pad in COMPACT_HALOS{add(parent,pad,true,RegionOrigin::Ancestor);}}
                 }
             }
         }
@@ -728,7 +739,28 @@ impl ParentCache{
     /// membership and falls back to exact SQL when a shard is incomplete.
     async fn descendant_candidate(&self,app:&Shared,idx:usize,coarse:&Key,target:Tile,c:Settings,visited:&mut HashSet<Key>)->Option<Key>{
         if coarse.parent.z<DESCENDANT_MIN_ZOOM||coarse.simplification.is_some()||!coarse.name.ends_with(".managed.bin"){return None;}
-        let mut pending=VecDeque::from(descendant_tiles(coarse.parent,target,c.max));
+        let children=descendant_tiles(coarse.parent,target,c.max);
+        // If a full immediate child also rejects, first try a smaller halo
+        // on the SAME ancestor core. One proven volume may replace all
+        // deeper full-halo queries. Ordinary sparse child paths stay intact.
+        let mut dense_child=false;
+        for child in &children{
+            if !super::admission::background_idle(){return None;}
+            let key=self.descendant_key(app,idx,coarse,*child)?;
+            let reason=self.cooldown.lock().unwrap().get(&key);
+            if matches!(reason,Some("feature_budget"|"unsupported_or_block_budget"))||self.density_rejected(&key).await{dense_child=true;break;}
+        }
+        let mut compact=None;
+        if dense_child{
+            for padding in COMPACT_HALOS{
+                if !super::admission::background_idle(){return None;}
+                let key=self.descendant_key_with_padding(app,idx,coarse,coarse.parent,padding)?;
+                if self.lookup(&key).await.is_some(){compact=Some(key);break;}
+                if visited.contains(&key)||self.cooled(&key)||self.density_rejected(&key).await{continue;}
+                return Some(key);
+            }
+        }
+        let mut pending=VecDeque::from(children);
         for _ in 0..DESCENDANT_INSPECTIONS{
             if !super::admission::background_idle(){return None;}
             let key=self.descendant_key(app,idx,coarse,pending.pop_front()?)?;
@@ -736,7 +768,12 @@ impl ParentCache{
             // a previously rejected child can itself need subdivision.
             let reason=self.cooldown.lock().unwrap().get(&key);
             if matches!(reason,Some("feature_budget"|"unsupported_or_block_budget"))||self.density_rejected(&key).await{
-                pending.extend(descendant_tiles(key.parent,target,c.max));continue;
+                let next=descendant_tiles(key.parent,target,c.max);
+                // All further cores lie in these immediate children, whose
+                // full native halos conservatively contain their descendants.
+                // Never skip an uncovered child or admit a union.
+                if compact.as_ref().is_none_or(|anchor|!next.iter().all(|tile|contains(anchor.bbox(),tile.lonlat_bounds(PADDING)))){pending.extend(next);}
+                continue;
             }
             if visited.contains(&key)||self.cooled(&key){continue;}
             if self.lookup(&key).await.is_some(){
@@ -749,7 +786,10 @@ impl ParentCache{
         None
     }
     fn descendant_key(&self,app:&Shared,idx:usize,coarse:&Key,parent:Tile)->Option<Key>{
-        let identity=app.source_identities[idx]?;let epoch=app.source_cache.source_epoch();let padding=PADDING as u16;
+        self.descendant_key_with_padding(app,idx,coarse,parent,PADDING as u16)
+    }
+    fn descendant_key_with_padding(&self,app:&Shared,idx:usize,coarse:&Key,parent:Tile,padding:u16)->Option<Key>{
+        let identity=app.source_identities[idx]?;let epoch=app.source_cache.source_epoch();
         let mut name=parent_vector_disk::block_name_variant(&coarse.prefix,&identity.filter,&epoch,coarse.revision,parent,padding,None);
         name.truncate(name.len()-4);name.push_str(".managed.bin");
         Some(Key{prefix:coarse.prefix.clone(),name,revision:coarse.revision,parent,padding,simplification:None})
@@ -804,7 +844,16 @@ impl ParentCache{
                     }
                 }
                 let splits=self.managed_splits(app,*idx,tile,coarse,bbox);
-                let ready=self.managed_ready(&splits.ready,bbox,None,false).await.1;
+                let mut ready=self.managed_ready(&splits.ready,bbox,None,false).await.1;
+                if !ready&&band.z>=DESCENDANT_MIN_ZOOM{
+                    if let Some(keys)=self.reusable_region_candidates(app,*idx,c,tile,coarse,None,bbox){
+                        let keys=keys.into_iter().map(|(k,_,_)|k).collect::<Vec<_>>();
+                        // A verified covering compact/earlier raw block
+                        // avoids redundant target-path SQL. Continue sibling
+                        // planning if the coarse volume itself is dense.
+                        ready=self.managed_ready(&keys,bbox,None,false).await.1;
+                    }
+                }
                 let reason=self.cooldown.lock().unwrap().get(coarse);
                 let dense=matches!(reason,Some("feature_budget"|"unsupported_or_block_budget"))||self.density_rejected(coarse).await;
                 if dense&&demand.exact_attempts<BACKGROUND_EXACT_ATTEMPTS{
@@ -864,7 +913,7 @@ impl ParentCache{
                 None=>{self.background_skipped.fetch_add(1,Ordering::Relaxed);self.background_preempted.fetch_add(1,Ordering::Relaxed);"preempted"},
             };
             self.background_finished.fetch_add(1,Ordering::Relaxed);
-            tracing::debug!(target:super::observability::TARGET,layer=super::observability::safe_id(&app.layers[*idx].cfg.id),parent_zoom=candidate.parent.z,parent_x=candidate.parent.x,parent_y=candidate.parent.y,outcome,duration_ms=super::observability::milliseconds(started.elapsed()),"parent_background_attempt");
+            tracing::debug!(target:super::observability::TARGET,layer=super::observability::safe_id(&app.layers[*idx].cfg.id),parent_zoom=candidate.parent.z,parent_x=candidate.parent.x,parent_y=candidate.parent.y,padding=candidate.padding,outcome,duration_ms=super::observability::milliseconds(started.elapsed()),"parent_background_attempt");
             return BackgroundStep::Attempted;
         }
         BackgroundStep::Done
@@ -942,6 +991,27 @@ impl ParentCache{
             }
         }
         assert!(descendant_tiles(target,target,22).is_empty());
+    }
+    #[test]
+    fn compact_halo_covers_every_z_plus_two_core_and_is_addressable(){
+        let root=Tile::new(14,9904,5245).unwrap();
+        let settings=Settings::parse("14,18",22,Duration::from_secs(300)).unwrap();
+        for child in descendant_tiles(root,root,22){
+            for tile in descendant_tiles(child,child,22){
+                let bbox=tile.lonlat_bounds(PADDING);
+                assert!(contains(root.lonlat_bounds(384.),bbox));
+                let primary=Key{prefix:"test".into(),name:"current.managed.bin".into(),revision:0,parent:root,padding:1200,simplification:None};
+                assert!(region_tiles(settings,tile,&primary,None,bbox).iter().any(|(t,p,_,_)|*t==root&&*p==384));
+                for z in [18,22]{
+                    let later=Tile::new(z,tile.x<<(z-tile.z),tile.y<<(z-tile.z)).unwrap();
+                    let primary=Key{prefix:"test".into(),name:"current.managed.bin".into(),revision:0,parent:ancestor(later,18).unwrap(),padding:1200,simplification:None};
+                    assert!(region_tiles(settings,later,&primary,None,later.lonlat_bounds(PADDING)).iter().any(|(t,p,_,_)|*t==root&&*p==384));
+                }
+            }
+        }
+        // A z+1 edge does not fit the compact halo. Never treat it ready.
+        let child=Tile::new(15,root.x*2,root.y*2).unwrap();
+        assert!(!contains(root.lonlat_bounds(384.),child.lonlat_bounds(PADDING)));
     }
     #[test]
     fn managed_ancestor_variants_are_addressable_through_zoom22(){

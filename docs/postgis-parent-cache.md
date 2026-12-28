@@ -350,3 +350,15 @@ whether it is reusable. Health reports exact warm starts/completions/
 finishes separately; a completion requires physical disk readback and
 does not mark the rejected parent or any sibling complete. New visible
 work preempts both lanes, with no extra foreground queries.
+
+When the full detailed parent and an immediate child both reject for
+density, the idle planner tries a **compact native halo on the same
+ancestor core** before expanding all deeper children: 384px can cover
+all z+2 descendant cores and their complete 1200px halos; 256px can cover
+z+3 and finer. A smaller halo is a separate raw key, never a truncated
+1200px block. Its exact BBOX is checked against every child; no uncovered
+child is skipped and native GEOS/geometry membership remains mandatory
+on every foreground read. If both compact volumes reject, the original
+bounded subdivision continues. Exact raw z+1 fallback remains independent.
+This avoids repeating overlapping wide queries when one proven compact
+ancestor is enough. Coarse coverage still remains fallback.
