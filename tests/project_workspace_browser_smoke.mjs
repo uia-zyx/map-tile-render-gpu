@@ -209,8 +209,11 @@ try{
  await clickText('.tree-context-menu button','Переименовать');
  await until('!!document.querySelector('+JSON.stringify(modal)+')','rename dialog');
  await enter('input[aria-label="Название выбранного узла"]','Точки региона');
- await clickText(modal+' .structure-footer button','Сохранить изменения');
+ // Inputs and project metadata load asynchronously. A disabled primary
+ // button ignores DOM click; wait for its real enabled state and verify PUT.
+ await readyCreate();{const before=await countPuts();await clickText(modal+' .structure-footer button','Сохранить изменения');await checkPut(before);}
  await until('Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Точки региона")) && !document.querySelector('+JSON.stringify(modal)+')','rename persisted');
+ assert.equal(projectNode((await readProject()).nodes,'Точки региона')?.id,leaf.id,'native project rename persisted without replacing identity');
  assert.ok(await evaluate('document.querySelector(".selected-title h2")?.textContent==="Точки региона"'),'renamed layer remains selected');
  await dragNode('[data-node-id="'+leaf.id+'"] .tree-grip','[data-node-id="'+groupB.id+'"]');
  await until('document.querySelector('+JSON.stringify('[data-node-id="'+groupB.id+'"]')+')?.parentElement.querySelector('+JSON.stringify('[data-node-id="'+leaf.id+'"]')+')!==null','cross-group drag draft');
