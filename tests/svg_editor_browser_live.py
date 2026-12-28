@@ -128,6 +128,23 @@ with sync_playwright() as pw, tempfile.TemporaryDirectory() as work:
         dialog.get_by_text("SVG не входит в редактируемый набор.", exact=False).wait_for()
         assert layers.count() == 2 and not page.evaluate("window.__unexpected")
         assert original == download(page, dialog, Path(work) / f"unchanged-{width}.svg")
+        # Insert a real editable star and reflect it without losing previous history.
+        dialog.get_by_label("Готовая фигура").select_option("star")
+        dialog.get_by_role("button", name="Добавить фигуру").click()
+        assert layers.count() == 3
+        dialog.get_by_role("button", name="Отразить горизонтально").click()
+        assert b"<path" in download(page, dialog, Path(work) / f"star-{width}.svg")
+        # Accepted common flat icon viewport imports normalized numeric shapes.
+        flat = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="#abc"/><path d="M4 12 Q12 1 20 12 C18 20 6 20 4 12 Z" fill="#123456"/></svg>'
+        dialog.get_by_label("Редактируемый SVG", exact=True).set_input_files({"name":"flat.svg","mimeType":"image/svg+xml","buffer":flat})
+        dialog.get_by_text("SVG приведён к холсту; кривые преобразованы в точки. Можно отменить импорт.").wait_for()
+        assert layers.count() == 2
+        normalized = download(page, dialog, Path(work) / f"flat-{width}.svg")
+        assert b'viewBox="0 0 64 64"' in normalized and b'#aabbcc' in normalized and b'<path' in normalized
+        # Restore canonical fixture before native server normalization.
+        dialog.get_by_label("Редактируемый SVG", exact=True).set_input_files(file)
+        dialog.get_by_text("Редактируемый SVG открыт. Можно отменить импорт.").wait_for()
+        assert original == download(page, dialog, Path(work) / f"restored-{width}.svg")
         with page.expect_response(lambda r:r.url.endswith(prefix+"/patterns") and r.request.method=="POST" and r.status==200) as response:
             dialog.get_by_role("button", name="Проверить и сохранить").click()
         asset = response.value.json()

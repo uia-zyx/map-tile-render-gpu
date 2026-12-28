@@ -325,6 +325,9 @@ fn decode_raster(data: &[u8], format: ImageFormat) -> Result<RgbaImage> {
     );
     Ok(a)
 }
+/// Render only the existing strict, static SVG subset for a review preview.
+/// This does not register/write an asset and does not widen the SVG parser.
+pub fn render_svg_preview(data:&[u8])->Result<RgbaImage>{decode_svg(data)}
 pub(crate) fn decode_svg(data: &[u8]) -> Result<RgbaImage> {
     ensure!(data.len() <= MAX_SVG, "SVG too large");
     let xml = std::str::from_utf8(data)?;

@@ -1,0 +1,53 @@
+name: COG preparation
+on:
+  push:
+    paths:
+      - 'src/data/cog.rs'
+      - 'src/bin/rustmap-cog.rs'
+      - 'src/project/cog_jobs.rs'
+      - 'src/project/mod.rs'
+      - 'web/src/components/data/**'
+      - 'tests/cog_*'
+      - '.github/workflows/cog-preparation.yml'
+  pull_request:
+    paths:
+      - 'src/data/cog.rs'
+      - 'src/bin/rustmap-cog.rs'
+      - 'src/project/cog_jobs.rs'
+      - 'src/project/mod.rs'
+      - 'web/src/components/data/**'
+      - 'tests/cog_*'
+      - '.github/workflows/cog-preparation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-cog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin python3-gdal python3-numpy fonts-dejavu-core libvulkan1 mesa-vulkan-drivers
+      - run: rustup toolchain install 1.89.0 --profile minimal && rustup default 1.89.0
+      - run: cargo build --locked --bins
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - run: npm ci && npm run build
+        working-directory: web
+      - name: Actual GDAL pixel and project COG oracle
+        run: |
+          set -euo pipefail
+          # Ubuntu hosted runners supply Chrome. Explicitly require it.
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)"
+          test -x "$CHROME_PATH"
+          export CHROME_PATH MAP_COG_WEB_DIST="$GITHUB_WORKSPACE/web/dist" MAP_COG_SHOTS="$RUNNER_TEMP/cog-shots"
+          /usr/bin/python3 tests/cog_native_smoke.py target/debug/rustmap-cog target/debug/map-tile-render-gpu
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: cog-browser
+          path: ${{ runner.temp }}/cog-shots
+          if-no-files-found: warn

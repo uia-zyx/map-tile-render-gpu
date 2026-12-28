@@ -1,7 +1,8 @@
 import {useTranslation} from '../../i18n';
-import {useEffect,useState,lazy,Suspense,useRef} from 'react';
+import {useEffect,useState,lazy,Suspense} from 'react';
 import {Bot,FileText,Settings,Send,ShieldCheck,Check,Trash2} from 'lucide-react';
 import {getJson,postJson} from '../../api/client';
+import {purgeLegacyAIKey} from '../../domain/ai/credentialStorage';
 const GisAgentPanel=lazy(()=>import('./GisAgentPanel').then(m=>({default:m.GisAgentPanel})));
 import {mergeBasicStyle,normalizeStyle,kindLabel} from '../../domain';
 import type {Layer,Style} from '../../domain/types';
@@ -11,13 +12,12 @@ import type {ProjectProposal} from '../../domain/project/projectAiDomain';
 
 type Effort='auto'|'low'|'medium'|'high';
 type Info={router:string;model:string;timeout_seconds:number;max_tokens:number|null;reasoning_effort?:Effort|null;format:'json_schema'|'json_object';rate_limit:number;token_field:'max_completion_tokens'|'max_tokens'};
-type SettingsStatus={enabled:boolean;feature_compiled:boolean;configuration_allowed:boolean;runtime_override:boolean;key_set:boolean;persistence:string;configured:Info|null;routers:string[];model_listing:boolean;pdf_vision:boolean;map_vision?:boolean};
+type SettingsStatus={enabled:boolean;feature_compiled:boolean;configuration_allowed:boolean;runtime_override:boolean;key_set:boolean;key_reusable?:boolean;persistence:string;configured:Info|null;routers:string[];model_listing:boolean;pdf_vision:boolean;map_vision?:boolean};
 type Config={router:'openai'|'openrouter';model:string;timeout_seconds:number;max_tokens:number|null;reasoning_effort:Effort;format:'json_schema'|'json_object';rate_limit:number;token_field:'max_completion_tokens'|'max_tokens'};
 const defaultConfig:Config={router:'openai',model:'',timeout_seconds:60,max_tokens:null,reasoning_effort:'auto',format:'json_schema',rate_limit:6,token_field:'max_completion_tokens'};
-// Only the explicitly enabled local setup can read these values. The default
-// is server session memory; browser key retention requires a separate opt-in.
+// Browser preferences contain only explicitly selected non-secret fields. Keys
+// are held by the server (runtime memory or trusted server environment).
 const PREF_KEY='map-tile.ai.preferences.v1';
-const SAVED_KEY='map-tile.ai.key.v1';
 const localAuthority=()=>typeof location!=='undefined'&&['localhost','127.0.0.1','[::1]','::1'].includes(location.hostname);
 function validConfig(value:unknown):value is Config{
  if(!value||typeof value!=='object')return false;
@@ -26,9 +26,8 @@ function validConfig(value:unknown):value is Config{
 }
 function configFrom(info:Info|null):Config {if(!info||(info.router!=='openai'&&info.router!=='openrouter'))return defaultConfig;return {router:info.router,model:info.model,timeout_seconds:info.timeout_seconds,max_tokens:info.max_tokens||null,reasoning_effort:info.reasoning_effort??'auto',format:info.format,rate_limit:info.rate_limit,token_field:info.token_field};}
 function storedPrefs():Config|null{try{const raw=JSON.parse(localStorage.getItem(PREF_KEY)||'null');if(!raw||typeof raw!=='object')return null;const c={...raw,max_tokens:raw.max_tokens||null,reasoning_effort:raw.reasoning_effort??'auto'};if(!validConfig(c))return null;return configFrom(c);}catch{return null}}
-function storedKey():string{try{const k=localStorage.getItem(SAVED_KEY)||'';return k.length<=4096?k:''}catch{return ''}}
-function clearPreferences(){try{localStorage.removeItem(PREF_KEY);localStorage.removeItem(SAVED_KEY)}catch{/* storage can be disabled */}}
-function persistPreferences(config:Config,key:string,remember:boolean):boolean{try{localStorage.setItem(PREF_KEY,JSON.stringify(config));if(remember)localStorage.setItem(SAVED_KEY,key);else localStorage.removeItem(SAVED_KEY);return true}catch{try{localStorage.removeItem(SAVED_KEY)}catch{/* unavailable */}return false}}
+function clearPreferences(){purgeLegacyAIKey();try{localStorage.removeItem(PREF_KEY)}catch{/* storage can be disabled */}}
+function persistPreferences(config:Config):void{purgeLegacyAIKey();try{localStorage.setItem(PREF_KEY,JSON.stringify(configFrom(config)));}catch{/* non-secret preferences are optional */}}
 type Proposal={layer_id:string;style:Style|null;visible:boolean|null;opacity:number|null};
 type Group={title:string;layer_ids:string[]};
 type ChatResult={reply:string;proposals:Proposal[];groups:Group[];preview_only:true;groups_review_only:true};
@@ -50,51 +49,41 @@ function normalizedResult(raw:ChatResult,ids:string[]):ChatResult{
 }
 export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,getMapVision,prefix=""}:Props){
  const {t}=useTranslation();
- const [status,setStatus]=useState<SettingsStatus|null>(null),[config,setConfig]=useState<Config>(defaultConfig),[key,setKey]=useState(''),[configBusy,setConfigBusy]=useState(false),[settingsMessage,setSettingsMessage]=useState(''),[settingsExpanded,setSettingsExpanded]=useState(false),[remember,setRemember]=useState(false),[savedKey,setSavedKey]=useState(false),[settingsLoaded,setSettingsLoaded]=useState(false);
- const restored=useRef(false);
+ const [status,setStatus]=useState<SettingsStatus|null>(null),[config,setConfig]=useState<Config>(defaultConfig),[key,setKey]=useState(''),[configBusy,setConfigBusy]=useState(false),[settingsMessage,setSettingsMessage]=useState(''),[settingsExpanded,setSettingsExpanded]=useState(false),[settingsLoaded,setSettingsLoaded]=useState(false);
  const [chosen,setChosen]=useState<string[]>([]),[message,setMessage]=useState(''),[turns,setTurns]=useState<Turn[]>([]),[busy,setBusy]=useState(false),[chatError,setChatError]=useState('');
  const [file,setFile]=useState<File|null>(null),[pdf,setPdf]=useState<PdfPreview|null>(null),[pdfBusy,setPdfBusy]=useState(false),[pdfError,setPdfError]=useState(''),[includeReference,setIncludeReference]=useState(false),[includeImages,setIncludeImages]=useState(false);
  const [initialized,setInitialized]=useState(false),[agentVisited,setAgentVisited]=useState(false);
  useEffect(()=>{if(active)setAgentVisited(true)},[active]);
  async function reloadSettings(signal:AbortSignal){
-  setConfigBusy(false);
+  setConfigBusy(false);purgeLegacyAIKey();
   try{
    const s=await getJson<SettingsStatus>('/ai/settings',signal);
    if(signal.aborted)return;
    setStatus(s);setSettingsLoaded(true);
    if(s.configured?.router==='openai'||s.configured?.router==='openrouter')setConfig(configFrom(s.configured));
    if(!s.configuration_allowed||!localAuthority())return;
-   const prefs=storedPrefs(),secret=storedKey();setSavedKey(!!secret);setRemember(!!secret);
-   if(!s.enabled){
-    if(prefs)setConfig(prefs);
-    setSettingsExpanded(true);
-    if(prefs&&secret&&!restored.current){
-     restored.current=true;setConfigBusy(true);
-     try{const result=await postJson<SettingsStatus>('/ai/settings',{action:'configure',...prefs,api_key:secret},signal);if(!signal.aborted){setStatus(result);setSettingsExpanded(!result.enabled);setSettingsMessage(result.enabled?'Настройки восстановлены.':'Настройте подключение.');}}
-     catch{if(!signal.aborted)setSettingsMessage('Не удалось восстановить подключение. Измените настройки.');}
-     finally{if(!signal.aborted)setConfigBusy(false);else restored.current=false}
-    }
-   }
+   const prefs=storedPrefs();
+   if(!s.enabled){if(prefs)setConfig(prefs);setSettingsExpanded(true);}
+
   }catch{if(!signal.aborted){setStatus(null);setSettingsLoaded(true);setSettingsMessage('Настройки ассистента недоступны на этом сервере.');}}
  }
  useEffect(()=>{if(!active)return;const ctrl=new AbortController();setIncludeReference(false);setIncludeImages(false);void reloadSettings(ctrl.signal);return()=>ctrl.abort()},[active]);
  useEffect(()=>{if(!initialized&&selected&&layers.some(l=>l.id===selected)){setChosen([selected]);setInitialized(true)}},[selected,layers,initialized]);
  const selectedLayers=chosen.flatMap(id=>layers.find(l=>l.id===id)??[]);
  const toggle=(id:string)=>setChosen(old=>old.includes(id)?old.filter(x=>x!==id):old.length<8?[...old,id]:old);
- function clearLocal(){clearPreferences();setSavedKey(false);setRemember(false);setKey('');setConfig(defaultConfig);setSettingsMessage('Локальные настройки удалены. Серверное подключение не изменено.');}
+ function clearLocal(){clearPreferences();setKey('');setConfig(defaultConfig);setSettingsMessage('Локальные настройки удалены. Серверное подключение не изменено.');}
  function toggleSettings(){if(settingsExpanded)setKey('');setSettingsExpanded(!settingsExpanded)}
+ const reuseKey=!!status?.key_reusable&&status.configured?.router===config.router&&!key.trim();
  async function configure(reset=false){
-  if(configBusy||!status?.configuration_allowed||!reset&&(!key.trim()||!validConfig(config)))return;
+  if(configBusy||!status?.configuration_allowed||!reset&&(!validConfig(config)||!key.trim()&&!reuseKey))return;
   setConfigBusy(true);setSettingsMessage('');setIncludeReference(false);setIncludeImages(false);
-  if(reset){clearPreferences();setSavedKey(false);setRemember(false);setKey('')}
+  if(reset){clearPreferences();setKey('')}
   try{
-   const result=await postJson<SettingsStatus>('/ai/settings',reset?{action:'reset'}:{action:'configure',...config,api_key:key});setStatus(result);
+   const result=await postJson<SettingsStatus>('/ai/settings',reset?{action:'reset'}:{action:'configure',...config,...(reuseKey?{reuse_server_key:true}:{api_key:key})});setStatus(result);
    if(reset){setConfig(configFrom(result.configured));setSettingsMessage('Локальные данные удалены. Серверный сеанс сброшен.')}
    else{
-    const saved=localAuthority()&&persistPreferences(config,key,remember);
-    setSavedKey(saved&&remember);setRemember(saved&&remember);
-    setSettingsMessage(saved||!remember?'Подключение настроено.':'Подключение настроено, но браузер не сохранил ключ.');
-    if(saved||!remember)setSettingsExpanded(false);
+    if(localAuthority())persistPreferences(config);
+    setSettingsMessage('Подключение настроено.');setSettingsExpanded(false);
    }
   }
   catch{setSettingsMessage(reset?'Браузер очищен. Не удалось сбросить серверный сеанс.':'Не удалось сохранить настройки. Проверьте поля и разрешение сервера.')}
@@ -138,7 +127,7 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,ge
  }
  const title=(id:string)=>layers.find(l=>l.id===id)?.title??t('Слой недоступен');
  return <section className="assistant-panel" aria-label={t("ИИ ассистент")}>
-  <header className="assistant-heading"><Bot size={23}/><div className="assistant-heading-content"><h2>{t("ИИ-ассистент карты")}</h2><p role="status">{status?.enabled?(status.configured?.model||t("Серверная модель")):!settingsLoaded?t("Подключение…"):t("Не настроен")}{savedKey?" "+t("· Ключ сохранён"):''}</p></div><button type="button" className="secondary assistant-settings-button" aria-label={t("Настройки ИИ")} aria-expanded={settingsExpanded} aria-controls="assistant-provider-settings" onClick={toggleSettings}><Settings size={17}/><span>{t("Настройки")}</span></button></header>
+  <header className="assistant-heading"><Bot size={23}/><div className="assistant-heading-content"><h2>{t("ИИ-ассистент карты")}</h2><p role="status">{status?.enabled?(status.configured?.model||t("Серверная модель")):!settingsLoaded?t("Подключение…"):t("Не настроен")}</p></div><button type="button" className="secondary assistant-settings-button" aria-label={t("Настройки ИИ")} aria-expanded={settingsExpanded} aria-controls="assistant-provider-settings" onClick={toggleSettings}><Settings size={17}/><span>{t("Настройки")}</span></button></header>
   {settingsMessage&&!settingsExpanded&&<p className="assistant-status" role="status">{t(settingsMessage)}</p>}
   {settingsExpanded&&<section className="assistant-section assistant-provider" id="assistant-provider-settings" aria-label={t("Подключение модели")}>
    <h3>{t("Подключение модели")}</h3>
@@ -146,8 +135,7 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,ge
     <fieldset disabled={configBusy}>
      <label className="field">{t("Провайдер")}<select aria-label={t("Провайдер ИИ")} value={config.router} onChange={e=>setConfig(c=>({...c,router:e.target.value as Config['router'],token_field:e.target.value==='openrouter'?'max_tokens':'max_completion_tokens'}))}><option value="openai">OpenAI</option><option value="openrouter">OpenRouter</option></select></label>
      <label className="field">{t("Модель")}<input aria-label={t("Модель ИИ")} value={config.model} onChange={e=>setConfig(c=>({...c,model:e.target.value}))} maxLength={160} placeholder={t("ID модели от провайдера")}/></label>
-     <label className="field">{t("API-ключ")}<input aria-label={t("API-ключ ИИ")} type="password" autoComplete="new-password" spellCheck={false} value={key} onChange={e=>setKey(e.target.value)} maxLength={4096} placeholder={savedKey?t("Ключ сохранён · введите новый для изменения"):status?.key_set?t("Ключ в памяти сервера · введите новый"):t("Вставьте ключ")}/></label>
-     {localAuthority()&&<><label className="checkbox-row"><input type="checkbox" checked={remember} onChange={e=>setRemember(e.target.checked)}/>{" "+t("Запомнить ключ на этом компьютере")}</label>{remember&&<p className="assistant-note">{t("Ключ будет храниться в браузере без шифрования; его могут прочитать скрипты этого сайта или человек с доступом к профилю. Используйте только на доверенном компьютере.")}</p>}</>}
+     <label className="field">{t("API-ключ")}<input aria-label={t("API-ключ ИИ")} type="password" autoComplete="new-password" spellCheck={false} value={key} onChange={e=>setKey(e.target.value)} maxLength={4096} placeholder={reuseKey?t("Ключ уже на сервере · можно оставить пустым"):status?.key_set?t("Ключ в памяти сервера · введите новый"):t("Вставьте ключ")}/></label>
      <details className="assistant-config-help"><summary>{t("Дополнительные параметры")}</summary><div className="assistant-grid">
       <label className="field">{t("Таймаут, сек")}<input type="number" min={5} max={180} value={config.timeout_seconds} onChange={e=>setConfig(c=>({...c,timeout_seconds:Number(e.target.value)}))}/></label>
       <label className="field">{t("Бюджет ответа")}<input aria-label={t("Бюджет ответа")} type="number" min={1} max={131072} value={config.max_tokens??""} placeholder={t("Авто")} onChange={e=>setConfig(c=>({...c,max_tokens:e.target.value===""?null:Number(e.target.value)}))}/><small>{t("Пусто — без заданного лимита; действует лимит модели.")}</small></label>
@@ -156,9 +144,10 @@ export function AssistantPanel({active,layers,selected,onPatch,onProjectApply,ge
       <label className="field">{t("Формат")}<select value={config.format} onChange={e=>setConfig(c=>({...c,format:e.target.value as Config['format']}))}><option value="json_schema">JSON Schema</option><option value="json_object">JSON Object</option></select></label>
       <label className="field">{t("Поле лимита")}<select value={config.token_field} disabled={config.max_tokens===null} onChange={e=>setConfig(c=>({...c,token_field:e.target.value as Config['token_field']}))}><option value="max_completion_tokens">completion tokens</option><option value="max_tokens">legacy max_tokens</option></select></label>
      </div></details>
-     <div className="field-action"><button className="primary wide" disabled={!key.trim()||!validConfig(config)} onClick={()=>void configure()}>{status?.enabled?t("Изменить"):t("Подключить")}</button><button className="secondary" onClick={()=>void configure(true)}><Trash2 size={15}/>{" "+t("Удалить")}</button></div>
+     <div className="field-action"><button className="primary wide" disabled={(!key.trim()&&!reuseKey)||!validConfig(config)} onClick={()=>void configure()}>{status?.enabled?t("Изменить"):t("Подключить")}</button><button className="secondary" onClick={()=>void configure(true)}><Trash2 size={15}/>{" "+t("Удалить")}</button></div>
     </fieldset>
-    <p className="assistant-note"><ShieldCheck size={13}/>{" "+t("Ключ не сохраняется в проектах. Проверка модели и возможные расходы только при отправке запроса.")}</p>
+    <p className="assistant-note">{t("Режимы")}: {t("Текст")} · {status?.map_vision||status?.pdf_vision?t("Изображения разрешены сервером"):t("Изображения отключены")} · {t("Видео и Python не поддерживаются")}</p>
+    <p className="assistant-note"><ShieldCheck size={13}/>{" "+t("Ключ хранится только на сервере. Для постоянного подключения используйте серверные переменные. Проверка модели и расходы возможны при отправке запроса.")}</p>
    </div>}
    {settingsMessage&&<p className="assistant-status" role="status">{t(settingsMessage)}</p>}
   </section>}

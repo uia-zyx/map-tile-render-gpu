@@ -1,4 +1,4 @@
-//! Straight-alpha, separable W3C-style blend functions in the existing
+//! Straight-alpha W3C source-over blend functions in the existing
 //! renderer's encoded RGB colour space (not linear-light).
 use serde::{Deserialize, Serialize};
 
@@ -13,9 +13,23 @@ pub enum BlendMode {
     SoftLight,
     Darken,
     Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
 }
 
 impl BlendMode {
+    /// Stable source-over blend capability list, shared with `/healthz`.
+    pub const ALL: [Self; 16] = [Self::Normal,Self::Multiply,Self::Screen,Self::Overlay,
+        Self::SoftLight,Self::Darken,Self::Lighten,Self::ColorDodge,Self::ColorBurn,
+        Self::HardLight,Self::Difference,Self::Exclusion,Self::Hue,Self::Saturation,
+        Self::Color,Self::Luminosity];
     pub fn is_normal(&self) -> bool {
         *self == Self::Normal
     }
@@ -40,6 +54,47 @@ impl BlendMode {
             }
             Self::Darken => backdrop.min(source),
             Self::Lighten => backdrop.max(source),
+            // W3C compositing-1 §10.1: explicit zero/one precedence avoids NaN.
+            Self::ColorDodge if backdrop == 0. => 0.,
+            Self::ColorDodge if source == 1. => 1.,
+            Self::ColorDodge => (backdrop / (1. - source)).min(1.),
+            Self::ColorBurn if backdrop == 1. => 1.,
+            Self::ColorBurn if source == 0. => 0.,
+            Self::ColorBurn => 1. - ((1. - backdrop) / source).min(1.),
+            Self::HardLight if source <= 0.5 => 2. * source * backdrop,
+            Self::HardLight => 1. - 2. * (1. - source) * (1. - backdrop),
+            Self::Difference => (backdrop-source).abs(),
+            Self::Exclusion => backdrop + source - 2. * backdrop * source,
+            // Nonseparable modes are handled once per RGB vector below.
+            Self::Hue | Self::Saturation | Self::Color | Self::Luminosity => unreachable!(),
+        }
+    }
+
+    /// W3C compositing-1 §10.2. These modes operate on the whole encoded RGB
+    /// vector, not three independent channels or HSL/HSV approximations.
+    fn mixed_rgb(self, backdrop: [f32;3], source: [f32;3]) -> [f32;3] {
+        fn lum(c: [f32;3]) -> f32 { 0.3*c[0] + 0.59*c[1] + 0.11*c[2] }
+        fn extrema(c: [f32;3]) -> (f32,f32) { (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2])) }
+        fn sat(c: [f32;3]) -> f32 { let (lo,hi)=extrema(c); hi-lo }
+        fn set_lum(mut c: [f32;3], target: f32) -> [f32;3] {
+            let delta=target-lum(c); for v in &mut c { *v+=delta; }
+            let l=lum(c); let (lo,hi)=extrema(c);
+            if lo<0. { let d=l-lo; if d>0. { for v in &mut c { *v=l+(*v-l)*l/d; } } }
+            if hi>1. { let d=hi-l; if d>0. { for v in &mut c { *v=l+(*v-l)*(1.-l)/d; } } }
+            c.map(|v|v.clamp(0.,1.))
+        }
+        fn set_sat(c: [f32;3], target: f32) -> [f32;3] {
+            let (lo,hi)=extrema(c);
+            // Linear rescaling gives the same sorted-channel construction
+            // including equal channels, without sorting on each pixel.
+            if hi>lo { let scale=target/(hi-lo); c.map(|v|(v-lo)*scale) } else { [0.;3] }
+        }
+        match self {
+            Self::Hue => set_lum(set_sat(source,sat(backdrop)),lum(backdrop)),
+            Self::Saturation => set_lum(set_sat(backdrop,sat(source)),lum(backdrop)),
+            Self::Color => set_lum(source,lum(backdrop)),
+            Self::Luminosity => set_lum(backdrop,lum(source)),
+            _ => std::array::from_fn(|i|self.channel(backdrop[i],source[i])),
         }
     }
 
@@ -67,11 +122,11 @@ impl BlendMode {
                 dst[c] = q((f32::from(src[c]) * sa + f32::from(dst[c]) * da * (1. - sa)) / alpha);
             }
         } else {
+            let backdrop = std::array::from_fn(|i| f32::from(dst[i]) / 255.);
+            let source = std::array::from_fn(|i| f32::from(src[i]) / 255.);
+            let mixed = self.mixed_rgb(backdrop, source);
             for c in 0..3 {
-                let cb = f32::from(dst[c]) / 255.;
-                let cs = f32::from(src[c]) / 255.;
-                let mixed = self.channel(cb, cs);
-                let premul = (1. - sa) * da * cb + (1. - da) * sa * cs + da * sa * mixed;
+                let premul = (1. - sa) * da * backdrop[c] + (1. - da) * sa * source[c] + da * sa * mixed[c];
                 dst[c] = q(255. * premul / alpha);
             }
         }
@@ -93,15 +148,7 @@ impl BlendMode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const MODES: [BlendMode; 7] = [
-        BlendMode::Normal,
-        BlendMode::Multiply,
-        BlendMode::Screen,
-        BlendMode::Overlay,
-        BlendMode::SoftLight,
-        BlendMode::Darken,
-        BlendMode::Lighten,
-    ];
+    const MODES: [BlendMode; 16] = BlendMode::ALL;
 
     #[test]
     fn known_opaque_blends_and_alpha_edges() {
@@ -113,6 +160,9 @@ mod tests {
             [96, 168, 128, 255],
             [64, 64, 128, 255],
             [192, 192, 128, 255],
+            [255, 255, 255, 255], [1, 4, 2, 255], [161, 96, 128, 255],
+            [128, 128, 0, 255], [160, 160, 127, 255],
+            [229, 101, 165, 255], [64, 192, 128, 255], [229, 101, 165, 255], [27, 155, 91, 255],
         ];
         for (mode, expected) in MODES.into_iter().zip(expected) {
             let mut dst = [64, 192, 128, 255];

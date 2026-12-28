@@ -14,6 +14,8 @@ from typing import Any, Literal, Mapping, Sequence, TypedDict
 
 JsonObject = dict[str, Any]
 Renderer = Literal["auto", "cpu", "gpu"]
+BlendMode = Literal["normal", "multiply", "screen", "overlay", "soft-light", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity"]
+_BLEND_MODES = frozenset(('normal', 'multiply', 'screen', 'overlay', 'soft-light', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity'))
 _ID = re.compile(r"[A-Za-z0-9._-]{1,80}\Z")
 _REVISION = re.compile(r"[1-9][0-9]{0,19}-[a-f0-9]{64}\Z")
 _PNG = b"\x89PNG\r\n\x1a\n"
@@ -22,7 +24,7 @@ _PNG = b"\x89PNG\r\n\x1a\n"
 class PreviewLayer(TypedDict, total=False):
     id: str
     opacity: float
-    blend_mode: str
+    blend_mode: BlendMode
     style: JsonObject
 
 
@@ -269,6 +271,7 @@ class StudioClient:
         if not 1<=len(layers)<=128: raise ValueError("Select 1–128 layers")
         entries=[{"id":_id(layer)} if isinstance(layer,str) else {**layer,"id":_id(layer["id"])} for layer in layers]
         if len({l["id"] for l in entries}) != len(entries): raise ValueError("Duplicate layers")
+        if any("blend_mode" in l and (not isinstance(l["blend_mode"], str) or l["blend_mode"] not in _BLEND_MODES) for l in entries): raise ValueError("Invalid layer blend mode")
         body: JsonObject={"layers":entries,"renderer":_renderer(renderer),"buffer":buffer,
                           "recover_sources":recover_sources,"fresh":fresh}
         if priorities is not None: body["priorities"]=list(priorities)
@@ -283,6 +286,25 @@ class StudioClient:
 
     def assets(self, project: str) -> JsonObject:
         return self._json("GET",self._scope(project)+"/assets")
+
+    def start_cog(self, project: str, source_id: str, *, kind: str="imagery",
+                  compression: str="deflate", block_size: int=512, mode: bool=False) -> JsonObject:
+        """Start a bounded server-owned COG job for a saved physical GeoTIFF source.
+        Creates a new asset; never changes the source or active project.
+        """
+        if kind not in ("imagery","dem","categorical") or compression not in ("deflate","zstd","jpeg"):
+            raise ValueError("Invalid raster kind/compression")
+        if compression=="jpeg" and kind!="imagery": raise ValueError("JPEG only for explicit imagery")
+        if block_size not in (128,256,512,1024): raise ValueError("Unsupported block size")
+        return self._json("POST",self._scope(project)+"/assets/cog",
+                          body={"source_id":_id(source_id),"options":{"kind":kind,"compression":compression,
+                                "block_size":block_size,"jpeg_quality":85,"categorical_nearest":not mode}})
+
+    def cog_status(self, project: str, job_id: str) -> JsonObject:
+        return self._json("GET",self._scope(project)+"/assets/cog/"+_id(job_id))
+
+    def cancel_cog(self, project: str, job_id: str) -> JsonObject:
+        return self._json("DELETE",self._scope(project)+"/assets/cog/"+_id(job_id))
 
     def upload_asset(self, project: str, name: str, data: bytes, *, layer: str|None=None) -> JsonObject:
         """Upload data bytes only; the engine validates and returns a project asset.

@@ -35,6 +35,10 @@ header when needed. The timeout is the underlying socket timeout; a bounded
 response size protects memory. Set a smaller limit where appropriate.
 
 Style and filter JSON are validated by the server, not a separate SDK schema.
+Use `PreviewLayer` with its typed `BlendMode` (all 16 W3C source-over modes);
+`studio.composite(Tile(0,0,0), [{"id":"a","blend_mode":"luminosity"}])`
+uses the actual server layer ID and rejects an unknown blend before sending.
+Server `health()["style_features"]["blend_modes"]` reports the supported values.
 Server operator permissions and route-specific limits still apply.
 OAuth, native Python bindings, and registry publication are not provided here.
 
@@ -44,3 +48,12 @@ OAuth, native Python bindings, and registry publication are not provided here.
 Изменение слоя сохраняет весь проект с проверкой текущей ревизии.
 
 Project-owned client code is MIT licensed; third-party content remains subject to its own terms.
+
+### COG jobs
+```python
+job = client.start_cog("project-a", "saved-imagery", kind="imagery", block_size=512)
+status = client.cog_status("project-a", job["id"])
+# client.cancel_cog("project-a", job["id"])  # before atomic publication
+```
+Poll until `state` is complete, failed, or cancelled. A complete job returns
+a new project library asset and manifest; no source or style is rewritten.
