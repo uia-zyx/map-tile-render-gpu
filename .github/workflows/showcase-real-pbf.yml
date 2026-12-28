@@ -1,0 +1,64 @@
+name: Real OSM PBF showcase capture
+on:
+  push:
+    branches: [validation/rustmap-showcase-final-20261228]
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install checked public-data and browser prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends osmium-tool python3-pil python3-venv ffmpeg fonts-dejavu-core
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/showcase-venv"
+          "$RUNNER_TEMP/showcase-venv/bin/python" -m pip install --disable-pip-version-check playwright==1.51.0
+          command -v google-chrome || command -v chromium
+      - name: Real isolated Monaco PBF import, PostGIS and native Studio
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/showcase-pbf"
+          mkdir -p "$root/source" "$root/output" "$root/generations" "$root/projects" "$root/symbols"
+          src=https://download.geofabrik.de/europe/monaco-latest.osm.pbf
+          curl --fail --location --retry 2 --max-time 120 --max-filesize 4194304 "$src" -o "$root/source/monaco.osm.pbf"
+          curl --fail --location --retry 2 --max-time 60 "$src.md5" -o "$root/source/monaco.md5"
+          expected="$(grep -Eo '^[a-fA-F0-9]{32}' "$root/source/monaco.md5" | head -1)"
+          echo "$expected  $root/source/monaco.osm.pbf" | md5sum -c
+          osmium fileinfo -e -j "$root/source/monaco.osm.pbf" > "$root/output/pbf-fileinfo.json"
+          export OSM_PBF="$root/source/monaco.osm.pbf"
+          export OSM_SHA256="$(sha256sum "$OSM_PBF" | cut -d' ' -f1)" SHOWCASE_SOURCE="$src"
+          export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
+          export COMPOSE_PROJECT_NAME="showcase-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export MAP_GENERATIONS_HOST_DIR="$root/generations" MAP_PROJECTS_HOST_DIR="$root/projects" MAP_SYMBOLS_HOST_DIR="$root/symbols"
+          export DEM_MODE=off OSM_CACHE_MB=128 OSM_THREADS=2 IMPORT_MODE=replace
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          echo "::add-mask::$MAP_READER_PASSWORD"
+          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18088 MAP_AI_ENABLE=0 MAP_NOMINATIM_PUBLIC=0 MAP_NOMINATIM_ENDPOINT=
+          cd examples
+          trap 'docker compose -f compose.import.yml logs --tail=80 db importer || true; docker compose logs --tail=80 renderer || true; docker compose down -v || true; docker compose -f compose.import.yml down -v || true' EXIT
+          docker compose -f compose.import.yml build importer
+          docker compose build renderer
+          docker compose -f compose.import.yml up -d --wait db
+          docker compose -f compose.import.yml run --rm -T importer
+          generation="$(cat "$root/generations/active")"
+          case "$generation" in ''|*[!0-9a-f]*) exit 1 ;; esac
+          test "${#generation}" -eq 16
+          docker compose exec -T db psql -XAt -U postgres -d regional -v ON_ERROR_STOP=1 -c "SELECT json_build_object('generation','$generation','points',(SELECT COUNT(*) FROM map_region_$generation.planet_osm_point),'lines',(SELECT COUNT(*) FROM map_region_$generation.planet_osm_line),'polygons',(SELECT COUNT(*) FROM map_region_$generation.planet_osm_polygon))" > "$root/output/actual-postgis-counts.json"
+          docker compose up -d --no-deps renderer
+          for i in {1..120}; do curl -fsS localhost:18088/healthz >/dev/null 2>&1 && break; sleep 2; done
+          curl -fsS localhost:18088/healthz >/dev/null
+          export SHOWCASE_BROWSER="$(command -v google-chrome || command -v chromium)"
+          "$RUNNER_TEMP/showcase-venv/bin/python" ../tests/showcase_real_pbf.py http://localhost:18088 "$root/output"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: real-monaco-pbf-studio-showcase-2k
+          path: ${{ runner.temp }}/showcase-pbf/output/
+          retention-days: 14
