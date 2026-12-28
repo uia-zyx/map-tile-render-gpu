@@ -341,34 +341,44 @@ try{
  await click('.agent-panel > summary');
 
  await click('button[aria-label="Настройки ИИ"]');
- await enter('input[aria-label="API-ключ ИИ"]','fixture-key-not-real');
- await clickText('.assistant-fields label.checkbox-row','Запомнить ключ на этом компьютере');
+ assert.ok(await evaluate('!document.querySelector(".assistant-fields label.checkbox-row")?.textContent.includes("Запомнить ключ")'));
+ assert.equal(await evaluate(`document.querySelector('input[aria-label="API-ключ ИИ"]').value`),'');
+ await enter('input[aria-label="Модель ИИ"]','fixture-model-renamed');
  await clickText('.assistant-fields button','Изменить');
- await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Ключ сохранён")','explicit browser key opt-in');
- assert.ok(await evaluate("!!localStorage.getItem('map-tile.ai.key.v1')"));
+ await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Подключение настроено.")','server-held identical destination key reused');
+ const reused=await evaluate("fetch('/ai/settings').then(r=>r.json())");assert.equal(reused.key_reusable,true);assert.equal(reused.configured.model,'fixture-model-renamed');assert.equal(reused.configured.reasoning_effort,'high');
+ assert.ok(!JSON.stringify(reused).includes('fixture-key-not-real'),'AI key never appears in settings');
  assert.ok(!JSON.stringify(await readProject()).includes('fixture-key-not-real'),'AI key never appears in project');
+ assert.ok(await evaluate("!localStorage.getItem('map-tile.ai.key.v1') && !sessionStorage.getItem('map-tile.ai.key.v1') && !!localStorage.getItem('map-tile.ai.preferences.v1')"));
+ assert.equal(await evaluate("fetch('/ai/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'configure',router:'openai',model:'fixture',reuse_server_key:true,timeout_seconds:60,max_tokens:null,format:'json_schema',rate_limit:6,token_field:'max_completion_tokens'})}).then(r=>r.status)"),400,'cross-provider key reuse refused');
  await screenshot('workspace-ai-configured-desktop');
+ // Legacy secrets are removed at application startup, before opening AI UI.
+ await evaluate("localStorage.setItem('map-tile.ai.key.v1','fixture-legacy-key');sessionStorage.setItem('map-tile.ai.key.v1','fixture-legacy-key');true");
  await navigate('/studio?project='+project);
+ await until("!localStorage.getItem('map-tile.ai.key.v1')&&!sessionStorage.getItem('map-tile.ai.key.v1')",'legacy credential scrub on app startup');
  await click('button[aria-label="ИИ · оформление всей карты"]');
- await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Ключ сохранён")','retention after reload');
- // Simulate loss of the server session without clearing browser localStorage.
+ await until('document.querySelector(".project-ai-dialog")?.textContent.includes("fixture-model-renamed")','live server session survives reload without browser secret');
+ // Simulate server restart/session reset. Browser remembers only non-secret options.
  assert.ok(await evaluate("fetch('/ai/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'reset'})}).then(r=>r.ok)"));
+ await evaluate("localStorage.setItem('map-tile.ai.key.v1','fixture-legacy-key');true");
  await navigate('/studio?project='+project);
  await click('button[aria-label="ИИ · оформление всей карты"]');
- await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Настройки восстановлены.")','key restored to authorized server session from browser');
- assert.equal(await evaluate("fetch('/ai/settings').then(r=>r.json()).then(s=>s.key_set)"),true);
- const restoredAI=await evaluate("fetch('/ai/settings').then(r=>r.json()).then(s=>s.configured)");
- assert.equal(restoredAI.max_tokens,null);assert.equal(restoredAI.reasoning_effort,'high');
-
-
+ await until(`document.querySelector('input[aria-label="Модель ИИ"]')?.value==='fixture-model-renamed'`,'nonsecret preferences restored only');
+ assert.equal(await evaluate(`document.querySelector('input[aria-label="API-ключ ИИ"]').value`),'');
+ assert.equal(await evaluate("fetch('/ai/settings').then(r=>r.json()).then(s=>s.key_set)"),false,'legacy key never replayed');
+ assert.ok(await evaluate("!localStorage.getItem('map-tile.ai.key.v1')"));
+ // Explicit re-entry is necessary after the server key is actually gone.
+ await enter('input[aria-label="API-ключ ИИ"]','fixture-key-not-real');
+ await clickText('.assistant-fields button','Подключить');
+ await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Подключение настроено.")','explicit reconfigure after reset');
  await click('button[aria-label="Настройки ИИ"]');
- assert.equal(await evaluate('document.querySelector(\'input[aria-label="API-ключ ИИ"]\').value'),'');
+ assert.equal(await evaluate(`document.querySelector('input[aria-label="API-ключ ИИ"]').value`),'');
  await clickText('.assistant-fields button','Удалить');
  await until('document.querySelector(".project-ai-dialog")?.textContent.includes("Локальные данные удалены")','clear native local settings');
  assert.ok(await evaluate("!localStorage.getItem('map-tile.ai.key.v1') && !localStorage.getItem('map-tile.ai.preferences.v1')"));
  const aiStatus=await evaluate("fetch('/ai/settings').then(r=>r.json())");
  assert.equal(aiStatus.key_set,false);
- console.log('WORKSPACE AI PASS: auto completion, high reasoning, separate GIS metadata and row consent, local UI configure, explicit key retention and reset; no external request.');
+ console.log('WORKSPACE AI PASS: auto completion, high reasoning, separate GIS metadata and row consent, local settings, server-only key reuse, legacy scrub/no replay, cross-provider refusal, reset; no external request.');
  // Full bilingual user path: English data, map, actual group CRUD, export and guide; reload persists preference.
  await click('button[aria-label="Закрыть ИИ"]');
  await choose('Язык интерфейса','en');

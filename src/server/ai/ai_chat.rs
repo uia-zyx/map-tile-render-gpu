@@ -88,15 +88,16 @@ fn config_allowed(peer: SocketAddr, headers: &HeaderMap) -> bool {
 }
 fn settings_payload(s: &Shared, allowed: bool) -> Value {
     #[cfg(feature = "ai-provider")]
-    let (info, runtime) = (
+    let (info, runtime, key_reusable) = (
         s.ai.selected_provider().map(|p| p.info()),
         s.ai.runtime_override(),
+        allowed && s.ai.selected_provider().is_some_and(|p|p.reusable_key()),
     );
     #[cfg(not(feature = "ai-provider"))]
-    let (info, runtime): (Option<Value>, bool) = (None, false);
+    let (info, runtime, key_reusable): (Option<Value>, bool, bool) = (None, false, false);
     json!({"enabled":s.ai.enabled(),"feature_compiled":cfg!(feature="ai-provider"),
         "configuration_allowed":allowed,"runtime_override":runtime,
-        "key_set":s.ai.enabled(),"persistence":"memory",
+        "key_set":s.ai.enabled(),"key_reusable":key_reusable,"persistence":"memory","python_execution":false,"video_input":false,
         "configured":info,"routers":["openai","openrouter"],
         "model_listing":false,"map_vision":s.ai.enabled() && super::ai_map_vision::configured(),"pdf_vision":s.ai.enabled() && vision_configured()})
 }
@@ -132,7 +133,10 @@ pub enum SettingsChange {
     Configure {
         router: RouterKind,
         model: String,
+        #[serde(default)]
         api_key: String,
+        #[serde(default)]
+        reuse_server_key: bool,
         timeout_seconds: u32,
         #[serde(default)]
         max_tokens: Option<u32>,
@@ -173,6 +177,7 @@ pub async fn change_settings(
                 router,
                 model,
                 api_key,
+                reuse_server_key,
                 timeout_seconds,
                 max_tokens,
                 reasoning_effort,
@@ -200,6 +205,15 @@ pub async fn change_settings(
                     ResponseFormat::JsonSchema => Format::Schema,
                     ResponseFormat::JsonObject => Format::Object,
                 };
+                if reuse_server_key {
+                    if !api_key.is_empty() { return Err(error(StatusCode::BAD_REQUEST,"choose either a fresh key or explicit server key reuse")); }
+                    let current=s.ai.selected_provider().ok_or_else(||error(StatusCode::CONFLICT,"no reusable server credential"))?;
+                    let provider=current.reconfigure_same_destination(base,model,std::time::Duration::from_secs(timeout_seconds as u64),max_tokens.unwrap_or(0),matches!(token_field,TokenField::MaxTokens),format,rate_limit)
+                        .and_then(|p|p.with_reasoning(reasoning_effort.as_deref()))
+                        .map_err(|_|error(StatusCode::BAD_REQUEST,"server credential reuse requires the identical provider destination"))?;
+                    s.ai.replace_runtime_if_current(&current,provider).map_err(|_|error(StatusCode::CONFLICT,"AI settings changed; reload settings"))?;
+                    return Ok(Json(settings_payload(&s,true)));
+                }
                 Some(
                     Provider::new(
                         base,

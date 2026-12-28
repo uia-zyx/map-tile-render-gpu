@@ -47,6 +47,27 @@ class Provider(BaseHTTPRequestHandler):
     assert obs[4]["result"]["valid"] and obs[4]["result"]["review_only"]
     assert "layer_id" not in obs[4]["result"]["proposal"]
     d=decision("finish",reply="Verified inherited filter, one bounded sample row, and draft proposal.")
+  elif msg in ("Explain typed query","Explain without consent","Explain unapproved predicate"):
+   if not n:d=decision("query_explain","L1",["id"],{"op":"eq","column":"score" if msg=="Explain unapproved predicate" else "id","value":"20" if msg=="Explain unapproved predicate" else "a"})
+   else:
+    result=obs[0]["result"]
+    if msg=="Explain typed query":
+     assert result["planned"] is True and result["analyzed"] is False and result["query_executed"] is False and result["rows_returned"] is False and result["restricted_role"] is True,result
+     assert result["estimates_only"] and result["nodes"] and result["nodes"][0]["node"]=="Limit",result
+     assert all(set(node)=={"node","startup_cost","total_cost","estimated_rows","estimated_width"} for node in result["nodes"])
+    else:assert result["planned"] is False and result["query_executed"] is False,result
+    d=decision("finish",reply="Reviewed plan estimates, not query execution.")
+  elif msg in ("Propose SVG symbol","Browser symbol proposal","Reject unsafe SVG"):
+   if not n:
+    shape={"kind":"circle","cx":32,"cy":32,"r":22,"paint":{"fill":"#127ea1","stroke":"#001122","stroke_width":3}}
+    if msg=="Reject unsafe SVG":shape["paint"]["fill"]="url(https://evil.invalid)"
+    d=decision("propose_svg","L1",proposal_json={"title":"Fixture symbol","shapes":[shape]})
+   else:
+    result=obs[0]["result"]
+    assert "preview_png" not in result and "svg" not in result and "proposal" not in result,result
+    assert result["valid"]==(msg!="Reject unsafe SVG"),result
+    if result["valid"]:assert result["preview_ready"] and result["review_only"]
+    d=decision("finish",reply="Review the symbol draft; project unchanged.")
   elif msg=="Inspect raster style":
    if not n:d=decision("inspect_style","L1")
    else:
@@ -132,7 +153,7 @@ def main(root):
     try:rc,st=call("/ai/agent/status");break
     except OSError:time.sleep(.15)
    else:raise RuntimeError("server not ready")
-   assert st["enabled"] and st["draft_proposals"] and "query_check" in st["tools"]
+   assert st["enabled"] and st["draft_proposals"] and "query_check" in st["tools"] and "query_explain" in st["tools"] and "propose_svg" in st["tools"] and not st["python_execution"]
    src=[{"kind":"catalog","id":"source","source_id":"fixture","table_id":"features"}]
    leaf={"kind":"layer","id":"places","title":"Places fixture","source_id":"source","style":style}
    group={"kind":"group","id":"INTERNAL-QUERY-GROUP-ID","title":"Group","query_source_id":"source","min_zoom":1,"max_zoom":18,"children":[leaf]}
@@ -150,6 +171,21 @@ def main(root):
      ok(path,{"title":project,"sources":sources,"nodes":[{**group,"filter":normalized["filter"]}]+extra},method="PUT")
    path="/api/projects/tool-project/ai/agent";before=ok("/api/projects/tool-project")
    common={"model":"fixture","expected_router":st["router"],"layers":["places"],"consent":True}
+   if os.environ.get("MAP_AI_TEST_SECURE_ONLY")=="1":
+    import base64
+    for msg,extra in [("Explain typed query",{"sample_consent":True,"sample_columns":["id"]}),("Explain without consent",{}),("Explain unapproved predicate",{"sample_consent":True,"sample_columns":["id"]})]:
+     value=ok(path,{**common,"message":msg,**extra});assert value["complete"] and value["read_only"] and not value["proposals"]
+     plan=value["trace"][0]["result"];assert plan["planned"]==(msg=="Explain typed query") and not plan["query_executed"],plan
+    value=ok(path,{**common,"message":"Propose SVG symbol"});assert value["complete"] and value["preview_only"] and len(value["symbol_proposals"])==1
+    p=value["symbol_proposals"][0];assert p["layer_id"]=="places" and p["width"]==256 and p["height"]==256 and p["review_only"]
+    png=base64.b64decode(p["preview_png"].split(",",1)[1]);assert png.startswith(b"\x89PNG\r\n\x1a\n") and len(png)>100
+    assert '<circle' in p["svg"] and "href" not in p["svg"] and "preview_png" not in json.dumps(value["trace"])
+    rejected=ok(path,{**common,"message":"Reject unsafe SVG"});assert rejected["complete"] and not rejected["symbol_proposals"]
+    assert ok("/api/projects/tool-project")==before,"EXPLAIN and SVG proposals must not modify project"
+    outdir.mkdir(parents=True,exist_ok=True)
+    subprocess.run(["node",str(pathlib.Path(__file__).with_name("ai_agent_project_tools_browser_smoke.mjs")),base,str(outdir)],timeout=180,check=True)
+    print("GIS AGENT SECURE TOOLS PASS: actual restricted PostGIS EXPLAIN without ANALYZE, separate consent, native SVG PNG, no project mutations, actual browser review")
+    return
    req={**common,"message":"Inspect project and check query","sample_consent":True,"sample_columns":["id"]}
    assert call(path,{**req,"consent":False})[0]==403
    assert call("/api/projects/other-project/ai/agent",req)[0]==400

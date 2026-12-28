@@ -2,11 +2,12 @@ import {getJson,postJson} from '../api/client';
 import {normalizeStyle} from '../domain';
 import type {Style} from '../domain/types';
 export type AgentModel={id:string;declared_context_tokens:number;input_byte_budget:number;bytes_per_token:number};
-export type AgentStatus={enabled:boolean;router:string|null;models:AgentModel[];max_steps:number;max_layers:number;total_timeout_seconds:number;max_reference_bytes:number;max_tool_bytes:number;max_reply_bytes:number;read_only:true;raw_sql:false;sample_columns:string[];sample_consent_required:true;tools:string[];draft_proposals?:boolean};
+export type AgentStatus={enabled:boolean;router:string|null;models:AgentModel[];max_steps:number;max_layers:number;total_timeout_seconds:number;max_reference_bytes:number;max_tool_bytes:number;max_reply_bytes:number;read_only:true;raw_sql:false;sample_columns:string[];sample_consent_required:true;tools:string[];draft_proposals?:boolean;typed_symbol_preview?:boolean;python_execution?:false;video_input?:false};
 export type AgentRequest={model:string;expected_router?:string;message:string;context?:string;layers?:string[];consent?:boolean;sample_consent?:boolean;sample_columns?:string[];reference?:{text:string;consent:true}};
 export type ToolObservation={tool:string;layer:string|null;result:unknown};
 export type AgentProposal={layer_id:string;style:Style|null;visible:boolean|null;opacity:number|null;mode?:'style_patch';style_patch?:Record<string,unknown>;base_style_fields?:Record<string,unknown>};
-export type AgentResponse={reply:string;trace:ToolObservation[];model:string;read_only:true;complete:boolean;stop_reason?:'step_limit'|'repeated_tool';preview_only?:true;proposals?:AgentProposal[]};
+export type AgentSymbolProposal={layer_id:string;title:string;svg:string;preview_png:string;width:number;height:number;shape_count:number;review_only:true};
+export type AgentResponse={reply:string;trace:ToolObservation[];model:string;read_only:true;complete:boolean;stop_reason?:'step_limit'|'repeated_tool';preview_only?:true;proposals?:AgentProposal[];symbol_proposals?:AgentSymbolProposal[]};
 const forbidden=(key:string)=>['__proto__','prototype','constructor'].includes(key);
 function checkedPatch(value:unknown):Record<string,unknown>{
  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).length>40||contextBytes(JSON.stringify(value))>24576)throw Error('Неверные изменения стиля агента');
@@ -70,6 +71,38 @@ export function validatedAgentProposals(raw:unknown,ids:string[],complete:boolea
   seen.add(p.layer_id);return {layer_id:p.layer_id,style,visible:p.visible,opacity:p.opacity};
  });
 }
+// The server creates this canonical static SVG itself and decodes it with
+// the native allowlist. On the client we display only decoded PNG, never
+// insert raw SVG into the DOM; download also validates its small grammar.
+function canonicalSymbol(svg:string,count:number):boolean{
+ const root='<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">';
+ if(!svg.startsWith(root)||!svg.endsWith('</svg>')||contextBytes(svg)>24576)return false;
+ let remaining=svg.slice(root.length,-6),n=0;
+ const geometries:Record<string,string[]>={rect:['x','y','width','height'],circle:['cx','cy','r'],ellipse:['cx','cy','rx','ry'],line:['x1','y1','x2','y2'],polygon:['points'],polyline:['points'],path:['d']};
+ while(remaining){
+  const match=remaining.match(/^<(rect|circle|ellipse|line|polygon|polyline|path) ([^<>]+)\/>/);
+  if(!match)return false;remaining=remaining.slice(match[0].length);n++;
+  let attrs=match[2];const seen=new Set<string>();const allowed=[...geometries[match[1]],'fill','stroke','stroke-width','stroke-linecap','stroke-linejoin'];
+  while(attrs){const a=attrs.match(/^([a-z0-9-]+)="([^"]*)"(?: |$)/);if(!a||seen.has(a[1])||!allowed.includes(a[1]))return false;attrs=attrs.slice(a[0].length);seen.add(a[1]);const [key,v]=a.slice(1);
+   if(key==='fill'||key==='stroke'){if(!/^(?:none|#[0-9a-f]{3}|#[0-9a-f]{6}|#[0-9a-f]{8})$/i.test(v))return false;}
+   else if(key==='stroke-linecap'||key==='stroke-linejoin'){if(v!=='round')return false;}
+   else if(key==='d'){if(!v||v.length>1024||!/^[-+0-9.,\sMmLlHhVvCcSsQqTtAaZz]+$/.test(v))return false;}
+   else if(key==='points'){if(!v||!/^[-+0-9.,\s]+$/.test(v))return false;}
+   else if(!/^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(v)||!Number.isFinite(Number(v)))return false;
+  }
+  if(allowed.some(k=>!seen.has(k)))return false;
+ }
+ return n===count&&n>=1&&n<=32;
+}
+export function validatedAgentSymbols(raw:unknown,ids:string[],complete:boolean,previewOnly:unknown):AgentSymbolProposal[]{
+ if(raw===undefined)return [];
+ if(previewOnly!==true||!Array.isArray(raw)||raw.length>4||!complete&&raw.length>0)throw Error('Неверные предложения символов');
+ const seen=new Set<string>();return raw.map(v=>{
+  if(!v||typeof v!=='object')throw Error('Неверное предложение символа');const p=v as AgentSymbolProposal;
+  if(Object.keys(p).some(k=>!['layer_id','title','svg','preview_png','width','height','shape_count','review_only'].includes(k))||!ids.includes(p.layer_id)||seen.has(p.layer_id)||p.review_only!==true||typeof p.title!=='string'||!p.title.trim()||Array.from(p.title).length>80||p.width!==256||p.height!==256||!Number.isInteger(p.shape_count)||typeof p.svg!=='string'||!canonicalSymbol(p.svg,p.shape_count)||typeof p.preview_png!=='string'||p.preview_png.length>175000||!/^data:image\/png;base64,iVBOR[A-Za-z0-9+/]*={0,2}$/.test(p.preview_png))throw Error('Неверное предложение символа');
+  seen.add(p.layer_id);return p;
+ });
+}
 export const contextBytes=(value:string)=>new TextEncoder().encode(value).length;
 /** Same-origin project-scoped SDK. Never stores or exposes provider credentials.
  * Metadata, scalar samples and reference text require distinct opt-ins. */
@@ -80,6 +113,6 @@ export class GisAgentClient{
   const scope=!!body.layers?.length||!!body.context;
   if(!body.message.trim()||contextBytes(body.message)>32768||contextBytes(body.context??'')>4000000||body.layers&&body.layers.length>128||scope&&!body.consent||(scope||body.reference)&&!body.expected_router||body.reference&&(!body.reference.consent||!body.reference.text.trim()||contextBytes(body.reference.text)>65536)||body.sample_columns?.length&&!body.sample_consent||body.sample_consent&&(!body.layers?.length||!body.sample_columns?.length))throw Error('Проверьте контекст и разрешение передачи данных');
   const r=await postJson<AgentResponse>(this.prefix+'/ai/agent',body,signal);
-  if(r.read_only!==true||typeof r.reply!=='string'||typeof r.complete!=='boolean'||r.model!==body.model||!Array.isArray(r.trace)||r.trace.length>12||!r.complete&&r.stop_reason!=='step_limit'&&r.stop_reason!=='repeated_tool')throw Error('Неверный ответ агента');return {...r,proposals:validatedAgentProposals(r.proposals,body.layers??[],r.complete,r.preview_only)};
+  if(r.read_only!==true||typeof r.reply!=='string'||typeof r.complete!=='boolean'||r.model!==body.model||!Array.isArray(r.trace)||r.trace.length>12||!r.complete&&r.stop_reason!=='step_limit'&&r.stop_reason!=='repeated_tool')throw Error('Неверный ответ агента');return {...r,proposals:validatedAgentProposals(r.proposals,body.layers??[],r.complete,r.preview_only),symbol_proposals:validatedAgentSymbols(r.symbol_proposals,body.layers??[],r.complete,r.preview_only)};
  }
 }

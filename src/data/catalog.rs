@@ -968,6 +968,72 @@ pub async fn agent_sample(
     task.abort();
     result?
 }
+/// Only non-data fields from a planner node may leave the server. Discard
+/// every Filter, Index Cond, Output, relation/index name and literal; none is
+/// needed to diagnose the estimated scan shape. Unknown nodes remain generic.
+fn safe_explain_node(line:&str)->Option<Value> {
+    let (label,stats)=line.trim().split_once("(cost=")?;
+    let child=label.starts_with("->");let label=label.trim().trim_start_matches("->").trim();
+    if label.contains(':'){return None;}
+    let stats=stats.strip_suffix(')')?;
+    let (cost,rest)=stats.split_once(" rows=")?;
+    let (start,total)=cost.split_once("..")?;
+    let (rows,width)=rest.split_once(" width=")?;
+    let start:f64=start.trim().parse().ok()?;let total:f64=total.trim().parse().ok()?;
+    let rows:u64=rows.trim().parse().ok()?;let width:u64=width.trim().parse().ok()?;
+    if !(start.is_finite()&&total.is_finite()&&start>=0.&&total>=start) {return None;}
+    let kind=["Parallel Index Only Scan","Parallel Bitmap Heap Scan","Parallel Index Scan","Parallel Seq Scan","Bitmap Index Scan","Bitmap Heap Scan","Index Only Scan","Index Scan","Seq Scan","Gather Merge","Gather","Incremental Sort","Sort","HashAggregate","GroupAggregate","Aggregate","Limit","Merge Append","Append","Materialize","Memoize","Nested Loop","Hash Join","Merge Join","Hash","Result","Subquery Scan","Unique","Group","WindowAgg","BitmapAnd","BitmapOr","Tid Scan"]
+        .into_iter().find(|k|label==*k||label.strip_prefix(*k).is_some_and(|tail|tail.starts_with(' '))).or_else(||child.then_some("Other"))?;
+    Some(json!({"node":kind,"startup_cost":start,"total_cost":total,"estimated_rows":rows,"estimated_width":width}))
+}
+#[cfg(test)]
+mod secure_explain_tests {
+    use super::*;
+    #[test]
+    fn explain_nodes_are_estimates_and_never_reveal_raw_predicates_or_names(){
+        let node=safe_explain_node("  -> Index Scan using SECRET_INDEX on private_table  (cost=0.42..8.44 rows=1 width=12)").unwrap();
+        assert_eq!(node,json!({"node":"Index Scan","startup_cost":0.42,"total_cost":8.44,"estimated_rows":1,"estimated_width":12}));
+        assert!(safe_explain_node("Filter: (sensitive = 'private')").is_none());
+        assert!(safe_explain_node("Filter: x = '(cost=0..1 rows=5 width=1)'").is_none());
+        assert!(safe_explain_node("Seq Scan on private  (cost=NaN..1 rows=2 width=1)").is_none());
+    }
+}
+/// Plan-only analysis of a typed SELECT on one active leaf. No ANALYZE, no
+/// model SQL strings, no raw planner response, no row retrieval. For this
+/// tool the configured PostgreSQL role must also be a restricted reader on
+/// the selected relation; a read-only transaction alone is not enough.
+pub async fn agent_explain(catalog:&Catalog,binding:&LeafBinding,columns:&[String],extra:Option<FilterExpr>,limit:u32,allowed:&[String])->Result<Value> {
+    ensure!((1..=20).contains(&limit)&&(1..=8).contains(&columns.len())&&columns.iter().all(|c|allowed.contains(c))&&columns.iter().collect::<HashSet<_>>().len()==columns.len(),"invalid or unapproved agent plan projection");
+    fn permitted(f:&FilterExpr,allowed:&[String])->bool{match f{FilterExpr::And{children}|FilterExpr::Or{children}=>children.iter().all(|c|permitted(c,allowed)),_=>f.comparison().is_some_and(|(c,_,_)|allowed.iter().any(|a|a==c))}}
+    ensure!(extra.as_ref().is_none_or(|f|permitted(f,allowed)),"agent plan filter uses an unapproved column");
+    let filter=preview_bound_filter(binding,extra,limit)?;
+    let _permit=catalog.permits.try_acquire().context("PostGIS catalog busy")?;
+    let dsn=catalog.leaf_dsn(binding)?;
+    let (mut client,connection)=timeout(METADATA_TIMEOUT,tokio_postgres::connect(&dsn,NoTls)).await??;
+    let task=tokio::spawn(async move{let _=connection.await;});
+    let result=timeout(METADATA_TIMEOUT,async {
+        let tx=client.build_transaction().read_only(true).start().await?;
+        tx.batch_execute("SET LOCAL statement_timeout = '4s'; SET LOCAL lock_timeout = '1s'; SET LOCAL search_path = pg_catalog, public; SET LOCAL idle_in_transaction_session_timeout = '6s';").await?;
+        let table=inspect_table(&tx,&binding.table).await?;
+        let role=tx.query_one(r#"SELECT NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls) AND NOT pg_catalog.has_table_privilege(c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER') AND NOT pg_catalog.has_any_column_privilege(c.oid,'INSERT,UPDATE') AND current_setting('transaction_read_only')='on' FROM pg_catalog.pg_roles r, pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE r.rolname=current_user AND n.nspname=$1 AND c.relname=$2"#,&[&table.schema,&table.table]).await?;
+        ensure!(role.try_get::<_,bool>(0)?,"agent EXPLAIN requires a restricted read-only relation role");
+        for c in columns{identifier(c)?;ensure!(table.columns.iter().any(|m|m.name==*c&&!matches!(m.kind,ColumnKind::Geometry|ColumnKind::Unsupported)),"unsupported agent plan column");}
+        let projection=columns.iter().map(|c|format!("t.\"{c}\"")).collect::<Vec<_>>().join(", ");
+        let comp=filter.as_ref().map(|f|compile_filter(f,&table,1)).transpose()?;
+        let clause=comp.as_ref().map_or(String::new(),|c|format!(" WHERE {}",c.predicate));
+        let mut params:Vec<&(dyn ToSql+Sync)>=comp.as_ref().map(|c|c.parameters.iter().map(BoundValue::as_sql).collect()).unwrap_or_default();
+        let lim=i64::from(limit);params.push(&lim);
+        let sql=format!("EXPLAIN (ANALYZE FALSE, COSTS TRUE, VERBOSE FALSE, FORMAT TEXT) SELECT {projection} FROM \"{}\".\"{}\" AS t{clause} LIMIT ${}::bigint",table.schema,table.table,params.len());
+        let plan=tx.query(&sql,&params).await?;
+        let mut nodes=Vec::new();let mut bytes=0usize;
+        for row in plan {let line:String=row.try_get(0)?;bytes=bytes.saturating_add(line.len());ensure!(bytes<=64*1024,"planner result exceeds byte budget");if let Some(node)=safe_explain_node(&line){ensure!(nodes.len()<64,"planner node budget exceeded");nodes.push(node);}}
+        ensure!(!nodes.is_empty(),"no supported planner nodes");
+        tx.commit().await?;
+        Ok::<_,anyhow::Error>(json!({"planned":true,"analyzed":false,"query_executed":false,"rows_returned":false,"estimates_only":true,"restricted_role":true,"limit":limit,"nodes":nodes}))
+    }).await;
+    drop(client);task.abort();result?
+}
+
 /// Operator-facing paginated data view of an active catalog leaf. No raw
 /// SQL, free-form relation, arbitrary columns or total row counts. Physical
 /// row position is stable for an unchanged table, not a transactional cursor.

@@ -120,6 +120,16 @@ impl AiService {
         *self.runtime.lock().map_err(|_| ())? = value.map(std::sync::Arc::new);
         Ok(())
     }
+    /// Reusing a server credential must not resurrect one concurrently reset
+    /// or replaced by another local operator request.
+    #[cfg(feature = "ai-provider")]
+    pub(crate) fn replace_runtime_if_current(&self, expected: &std::sync::Arc<provider::Provider>, value: provider::Provider) -> Result<(), ()> {
+        let mut runtime = self.runtime.lock().map_err(|_| ())?;
+        let current = runtime.as_ref().or(self.provider.as_ref()).ok_or(())?;
+        if !std::sync::Arc::ptr_eq(current, expected) { return Err(()); }
+        *runtime = Some(std::sync::Arc::new(value));
+        Ok(())
+    }
 }
 
 fn description_valid(text: &str) -> bool {
@@ -316,6 +326,9 @@ pub(crate) mod provider {
 
     pub struct Provider {
         client: Client,
+        // HeaderValue is sensitive and never serialized/exported. Reuse is
+        // only possible for the identical, hard-coded HTTPS destination.
+        authorization: HeaderValue,
         // The URL is constructed once from server environment, not request data.
         endpoint: Url,
         model: String,
@@ -384,15 +397,13 @@ pub(crate) mod provider {
             format: Format,
             rate_limit: usize,
         ) -> Result<Self, ()> {
-            if base.len() > 2_048
-                || model.trim().is_empty()
-                || model.len() > 160
-                || key.trim().is_empty()
-                || key.len() > 4_096
-                || max_tokens > MAX_COMPLETION_TOKENS
-            {
-                return Err(());
-            }
+            if key.trim().is_empty() || key.len() > 4_096 { return Err(()); }
+            let mut auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| ())?;
+            auth.set_sensitive(true);
+            Self::new_with_authorization(base,model,auth,allow_http,timeout,max_tokens,legacy_tokens,format,rate_limit)
+        }
+        fn endpoint_for(base: &str, allow_http: bool) -> Result<Url, ()> {
+            if base.len() > 2_048 { return Err(()); }
             let mut endpoint = Url::parse(base).map_err(|_| ())?;
             if !matches!(endpoint.scheme(), "https" | "http")
                 || endpoint.host_str().is_none()
@@ -406,10 +417,14 @@ pub(crate) mod provider {
             }
             let path = format!("{}/chat/completions", endpoint.path().trim_end_matches('/'));
             endpoint.set_path(&path);
-            let mut auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| ())?;
-            auth.set_sensitive(true);
+            Ok(endpoint)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn new_with_authorization(base:&str, model:String, auth:HeaderValue, allow_http:bool, timeout:Duration, max_tokens:u32, legacy_tokens:bool, format:Format, rate_limit:usize) -> Result<Self,()> {
+            if model.trim().is_empty() || model.len()>160 || max_tokens>MAX_COMPLETION_TOKENS || !auth.is_sensitive() {return Err(());}
+            let endpoint=Self::endpoint_for(base,allow_http)?;
             let mut headers = ReqHeaders::new();
-            headers.insert(AUTHORIZATION, auth);
+            headers.insert(AUTHORIZATION, auth.clone());
             let client = Client::builder()
                 .default_headers(headers)
                 .redirect(Policy::none())
@@ -422,6 +437,7 @@ pub(crate) mod provider {
                 .map_err(|_| ())?;
             Ok(Self {
                 client,
+                authorization: auth,
                 endpoint,
                 model,
                 timeout,
@@ -435,6 +451,18 @@ pub(crate) mod provider {
             })
         }
 
+        pub(crate) fn reusable_for(&self, base:&str) -> bool {
+            matches!(base,"https://api.openai.com/v1"|"https://openrouter.ai/api/v1")
+                && Self::endpoint_for(base,false).is_ok_and(|url|url==self.endpoint)
+        }
+        pub(crate) fn reusable_key(&self) -> bool {
+            self.reusable_for("https://api.openai.com/v1") || self.reusable_for("https://openrouter.ai/api/v1")
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn reconfigure_same_destination(&self,base:&str,model:String,timeout:Duration,max_tokens:u32,legacy_tokens:bool,format:Format,rate_limit:usize) -> Result<Self,()> {
+            if !self.reusable_for(base) { return Err(()); }
+            Self::new_with_authorization(base,model,self.authorization.clone(),false,timeout,max_tokens,legacy_tokens,format,rate_limit)
+        }
         pub(crate) fn with_reasoning(mut self, raw: Option<&str>) -> Result<Self, ()> {
             self.reasoning_effort = reasoning_effort(raw)?;
             Ok(self)
@@ -676,6 +704,17 @@ pub(crate) mod provider {
 
     #[cfg(test)]
     mod tests {
+        #[tokio::test]
+        async fn server_key_reuse_is_same_exact_destination_and_redacted(){
+            use super::*;
+            let p=Provider::new("https://api.openai.com/v1","model-old".into(),"fixture-sensitive-key",false,Duration::from_secs(30),0,false,Format::Schema,6).unwrap();
+            assert!(p.reusable_key());assert!(p.authorization.is_sensitive());
+            let next=p.reconfigure_same_destination("https://api.openai.com/v1","model-new".into(),Duration::from_secs(40),0,false,Format::Schema,6).unwrap();
+            assert_eq!(next.authorization,p.authorization);assert_eq!(next.info()["model"],"model-new");assert!(!next.info().to_string().contains("fixture-sensitive-key"));
+            assert!(p.reconfigure_same_destination("https://openrouter.ai/api/v1","other".into(),Duration::from_secs(30),0,false,Format::Schema,6).is_err());
+            let custom=Provider::new("https://api.openai.com/custom","fixture".into(),"key",false,Duration::from_secs(30),0,false,Format::Schema,6).unwrap();
+            assert!(!custom.reusable_key());
+        }
         use super::*;
         use axum::{
             extract::State,

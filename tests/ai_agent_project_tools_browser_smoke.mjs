@@ -86,6 +86,17 @@ try{
  await clickText('.agent-panel button','Весь активный проект');
  await until('Array.from(document.querySelectorAll(".agent-panel label.checkbox-row")).some(e=>e.textContent.includes("Разрешаю передачу выбранной структуры"))','explicit consent');
  await clickText('.agent-panel label.checkbox-row','Разрешаю передачу выбранной структуры');
+ if(process.env.MAP_AI_TEST_SECURE_ONLY==='1'){
+  await evaluate("(()=>{const l=Array.from(document.querySelectorAll('.agent-panel label.field')).find(n=>n.textContent.includes('Задание агенту'));const el=l?.querySelector('textarea');if(!el)throw Error('missing prompt');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(el,'Browser symbol proposal');el.dispatchEvent(new Event('input',{bubbles:true}));return true})()");
+  await until('Array.from(document.querySelectorAll(".agent-panel button.primary")).some(b=>b.textContent.includes("Отправить")&&!b.disabled)','symbol send enabled');
+  await clickText('.agent-panel button.primary','Отправить');
+  await until('document.querySelector(".agent-symbol-proposal img")?.complete && document.querySelector(".agent-symbol-proposal img")?.naturalWidth===256','actual native PNG symbol preview');
+  assert.ok(await evaluate('document.querySelector(".agent-symbol-proposal button")?.textContent.includes("Скачать SVG")'));
+  assert.ok(await evaluate('!Array.from(document.querySelectorAll(".agent-symbol-proposal svg")).some(el=>!el.closest("button"))'),'no raw SVG insertion');
+  await evaluate("document.querySelector('.agent-symbol-proposal').scrollIntoView({block:'center'});true");
+  await screenshot('gis-agent-native-symbol-preview');
+  await clickText('.agent-panel label.checkbox-row','Разрешаю передачу выбранной структуры');
+ }
  const field=()=>evaluate("(()=>{const l=Array.from(document.querySelectorAll('.agent-panel label.field')).find(n=>n.textContent.includes('Задание агенту'));const el=l?.querySelector('textarea');if(!el)throw Error('missing prompt');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(el,'Browser style proposal');el.dispatchEvent(new Event('input',{bubbles:true}));return true})()");
  await field();
  await until('Array.from(document.querySelectorAll(".agent-panel button.primary")).some(b=>b.textContent.includes("Отправить")&&!b.disabled)','send enabled');

@@ -8,6 +8,8 @@ mod admission;
 mod ai;
 #[path = "ai/ai_agent.rs"]
 mod ai_agent;
+#[path = "ai/ai_svg.rs"]
+mod ai_svg;
 #[path = "ai/ai_chat.rs"]
 mod ai_chat;
 #[path = "ai/ai_map_vision.rs"]
