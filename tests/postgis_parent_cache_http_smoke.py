@@ -277,7 +277,7 @@ with tempfile.TemporaryDirectory() as work:
     proc=boot()
     imported='/api/projects/imported-final-png'
     obj(imported,{'title':'Generation cache','clone_configured':False},'POST')
-    obj(imported,{'title':'Generation cache','sources':[{'kind':'catalog','id':'source','source_id':'regional','table_id':'points'}],'nodes':[node('a','b',[1,0,0,1],high=22)]},'PUT')
+    obj(imported,{'title':'Generation cache','sources':[{'kind':'catalog','id':'source','source_id':'regional','table_id':'points'}],'nodes':[node('a','b',[1,0,0,1],low=14,high=22)]},'PUT')
     ipath=imported+f'/composite/18/{xx}/{yy}.png';ibody={'layers':[{'id':'a'}],'renderer':'cpu','recover_sources':True}
     static,hit=final_tile(ibody,ipath);assert hit=='MISS' and alpha(static)
     raw=json.loads(get(base,imported+'/healthz'))['postgis_query_cache']
@@ -383,11 +383,17 @@ with tempfile.TemporaryDirectory() as work:
     previous_parent_dir=env['MAP_POSTGIS_PARENT_DISK_DIR'];previous_parent_quota=env['MAP_POSTGIS_PARENT_DISK_MAX_MIB'];previous_parent_ttl=env['MAP_POSTGIS_PARENT_TTL_SECS']
     env.update(MAP_POSTGIS_PARENT_ZOOM='14',MAP_POSTGIS_PARENT_MAX_ZOOM='22',MAP_POSTGIS_PARENT_DISK_DIR=str(root/'durable-parent'),MAP_POSTGIS_PARENT_DISK_MAX_MIB='unlimited',MAP_POSTGIS_PARENT_TTL_SECS='1',MAP_POSTGIS_EXACT_DISK='0',MAP_DISK_TILE_CACHE_MODE='off')
     proc=boot();before=stats();parent_children={}
+    # Warm the visible canonical z14 parent itself. Descendants must not
+    # issue even their first spatial SQL after this one complete source read.
+    zx,zy=xy(14);parent_path=imported+f'/composite/14/{zx}/{zy}.png'
+    parent_png,hit=final_tile(draft,parent_path);assert hit=='MISS' and alpha(parent_png),('z14 seed',hit)
+    assert stats()-before==1,(before,stats(),'z14 seed')
+    seeded=stats()
     for z in (15,16,17,18,19,20,22):
      zx,zy=xy(z);p=imported+f'/composite/{z}/{zx}/{zy}.png'
-     png,hit=final_tile(draft,p);assert hit=='MISS' and alpha(png)
+     png,hit=final_tile(draft,p);assert hit=='MISS' and alpha(png),(z,hit)
      parent_children[p]=png
-    assert stats()-before==1,(before,stats())
+    assert stats()==seeded,(seeded,stats(),'z14 children')
     assert json.loads(get(base,imported+'/healthz'))['postgis_query_cache']['parent']['complete_blocks']==1
     proc.terminate();proc.wait(10)
     parent_records=list((root/'durable-parent').glob('*/*/*.managed.bin'));assert len(parent_records)==1,parent_records
@@ -403,7 +409,7 @@ with tempfile.TemporaryDirectory() as work:
     proc.terminate();proc.wait(10);env['MAP_POSTGIS_PARENT_ZOOM']='14';proc=boot()
     obj(imported+'/query-cache/clear/a',{},'POST');before=stats()
     assert final_tile(draft,ipath)==(parent_children[ipath],'MISS') and stats()-before==1
-    print('MANAGED PARENT DURABLE PASS: complete z14 block serves z15–22 original and 48h cold restart across bands with exact direct-SQL PNG/zero SQL; explicit refresh one SQL')
+    print('MANAGED PARENT DURABLE PASS: visible z14 seed one SQL and complete block serves z15–22 original and 48h cold restart across bands with exact direct-SQL PNG/zero SQL; explicit refresh one SQL')
     proc.terminate();proc.wait(10)
     env.update(MAP_POSTGIS_PARENT_DISK_DIR=previous_parent_dir,MAP_POSTGIS_PARENT_DISK_MAX_MIB=previous_parent_quota,MAP_POSTGIS_PARENT_TTL_SECS=previous_parent_ttl,MAP_POSTGIS_EXACT_DISK='1')
     proc=boot()
