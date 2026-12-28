@@ -1,0 +1,20 @@
+{
+	admin off
+	skip_install_trust
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
+}
+https://{$MAP_HTTPS_HOST:localhost} {
+	tls internal
+	reverse_proxy {$MAP_HTTPS_UPSTREAM:renderer}:8080 {
+		header_up -Forwarded
+		header_up -X-Real-IP
+	}
+}
+# IP clients may omit TLS SNI. Reject mismatched HTTP Host explicitly instead
+# of forcing SNI (which would reject valid IP SAN certificates).
+https://:443 {
+	respond 421
+}

@@ -16,3 +16,10 @@
 !/store/*/.gitkeep
 /examples/store/*/*
 !/examples/store/*/.gitkeep
+
+# Local TLS material; never version CA keys or credentials.
+**/rustmap-local-root.crt
+
+# Keep operator key files out of the repository.
+*.key
+*.pem

@@ -342,6 +342,7 @@ jobs:
           /usr/bin/python3 -m unittest discover -s tests -p test_release_docker.py -q
           /usr/bin/python3 tools/release_docker.py context-check
           /usr/bin/python3 tests/compose_profiles_smoke.py docker compose
+          /usr/bin/python3 tests/https_compose_smoke.py docker compose
       - name: Validate the single root Compose for all profiles
         run: docker compose --profile '*' config --quiet
       - run: MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build -d
@@ -384,6 +385,28 @@ jobs:
           docker compose --profile '*' ps --services --status running | grep -x renderer-cpu
           /usr/bin/python3 tools/start_renderer.py --stop
           test -z "$(docker compose --profile '*' ps --services --status running)"
+      - name: Actual optional HTTPS launcher, isolated edge and trusted CA
+        shell: bash
+        run: |
+          set -eu
+          export MAP_UID=$(id -u) MAP_GID=$(id -g)
+          python3 tools/start_renderer.py --mode cpu --no-build --https
+          dc=(docker compose -f compose.yml -f compose.https.yml)
+          trap '"${dc[@]}" --profile "*" down --volumes' EXIT
+          # Never publish the renderer's plain-text port or the private CA key.
+          test -z "$(docker inspect --format '{{range $p, $v := .NetworkSettings.Ports}}{{if $v}}{{$p}}{{end}}{{end}}' "$("${dc[@]}" --profile '*' ps -q renderer-cpu)")"
+          test -n "$("${dc[@]}" ps -q https)"
+          for i in {1..30}; do
+            if "${dc[@]}" exec -T https cat /data/caddy/pki/authorities/local/root.crt > "$RUNNER_TEMP/rustmap-local-ca.crt" 2>/dev/null && curl -fsS --cacert "$RUNNER_TEMP/rustmap-local-ca.crt" https://localhost:8443/healthz >/dev/null; then break; fi
+            sleep 1
+          done
+          openssl x509 -in "$RUNNER_TEMP/rustmap-local-ca.crt" -noout -fingerprint -sha256
+          python3 tests/https_http_smoke.py https://localhost:8443 "$RUNNER_TEMP/rustmap-local-ca.crt"
+          "${dc[@]}" restart https
+          for i in {1..30}; do curl -fsS --cacert "$RUNNER_TEMP/rustmap-local-ca.crt" https://localhost:8443/healthz >/dev/null && break; sleep 1; done
+          curl -fsS --cacert "$RUNNER_TEMP/rustmap-local-ca.crt" https://localhost:8443/healthz >/dev/null
+          "${dc[@]}" exec -T https cat /data/caddy/pki/authorities/local/root.crt | cmp - "$RUNNER_TEMP/rustmap-local-ca.crt"
+          python3 tools/start_renderer.py --https --stop
       - if: always()
         run: docker compose --profile '*' down
   osm-example:

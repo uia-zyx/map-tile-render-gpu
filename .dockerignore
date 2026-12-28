@@ -21,3 +21,8 @@ examples/*
 !examples/presets/
 !examples/presets/**
 tests/fixtures/
+
+# Local-only certificate exports / operator PEM keys are never image input.
+**/rustmap-local-root.crt
+**/*.key
+**/*.pem

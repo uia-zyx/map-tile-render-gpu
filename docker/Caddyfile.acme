@@ -1,0 +1,24 @@
+# Explicit operator opt-in only. Set owned public DNS name, secure password
+# hash and port 443. TLS-ALPN validation requires external reachability.
+{
+	admin off
+	skip_install_trust
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+		strict_sni_host on
+	}
+}
+https://{$MAP_HTTPS_HOST} {
+	tls {
+		issuer acme
+	}
+	basic_auth {
+		{$MAP_HTTPS_USER} {$MAP_HTTPS_PASSWORD_HASH}
+	}
+	reverse_proxy {$MAP_HTTPS_UPSTREAM:renderer}:8080 {
+		header_up -Authorization
+		header_up -Forwarded
+		header_up -X-Real-IP
+	}
+}

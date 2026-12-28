@@ -341,3 +341,7 @@ remain separate work; this cache does not invent elevation from RGB imagery.
 ### Поиск адресов на карте
 
 Опциональный ручной поиск по месту через собственный либо авторизованный Nominatim-совместимый сервис; открытый OSMF Nominatim выключен по умолчанию и допускается только после явного локального решения оператора и чтения [правил](https://operations.osmfoundation.org/policies/nominatim/). [Настройка и ограничения](docs/place-search.md).
+
+## HTTPS / SSL
+
+Опциональный HTTPS без изменения CPU/GPU/CUDA: `python tools/start_renderer.py --https --mode cpu`. Локальный CA, доверие и публичный домен: [инструкция](docs/https.md).

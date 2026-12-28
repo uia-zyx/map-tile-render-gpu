@@ -18,6 +18,8 @@ from pathlib import Path
 import platform
 import re
 import stat
+import ssl
+import time
 import subprocess
 import sys
 import uuid
@@ -79,6 +81,9 @@ class Docker:
                     self.host_ids[name]=str(value)
         if project:
             self.prefix += ["--project-name", project]
+
+    def enable_https(self) -> None:
+        self.prefix += ["-f", str(self.file.with_name("compose.https.yml"))]
 
     def _run(self, argv: list[str], env: dict[str, str] | None = None,
              capture: bool = True, timeout: int | None = None) -> subprocess.CompletedProcess:
@@ -361,6 +366,106 @@ def open_ready_ui(docker: Docker, config: dict, selected: Candidate) -> None:
             print("Откройте Studio вручную по этому адресу.")
     except webbrowser.Error:
         print("Откройте Studio вручную по этому адресу.")
+
+
+def https_url(config: dict) -> str:
+    """Only the explicit edge configuration may determine the HTTPS origin."""
+    from urllib.parse import urlsplit
+    services = config.get("services", {})
+    try:
+        url = services["renderer"]["environment"]["MAP_TILEJSON_ORIGIN"]
+        edge = services["https"]
+        u = urlsplit(url)
+        port = u.port
+        host = u.hostname
+        raw_host = edge["environment"]["MAP_HTTPS_HOST"]
+        ports = edge.get("ports", [])
+        if host is not None:
+            try:
+                ipaddress.ip_address(host)
+                valid_host = True
+            except ValueError:
+                valid_host = len(host) <= 253 and all(
+                    re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in host.split(".")
+                )
+        else:
+            valid_host = False
+        if (not valid_host or u.scheme != "https" or not host or host != raw_host.lower()
+                or u.path not in ("", "/") or u.username or u.password or u.query or u.fragment
+                or not port or not any(str(p.get("target")) == "443" and str(p.get("published")) == str(port)
+                                       for p in ports if isinstance(p, dict))
+                or any(services[name].get("ports") for name in RENDERERS)
+                or services.get("db", {}).get("ports")):
+            raise ValueError("unsafe edge")
+        return url.rstrip("/") + "/"
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise LaunchError("HTTPS требует корректный MAP_HTTPS_HOST/PORT и только один опубликованный edge-порт.") from e
+
+
+def launch_https(docker: Docker, config: dict, selected: Candidate, open_browser: bool) -> None:
+    url = https_url(config)
+    result = docker.compose(["up", "-d", "--no-build", "--wait", "--wait-timeout", "60", "https"],
+                            {**selected.env, "MAP_HTTPS_UPSTREAM": selected.service}, capture=False, timeout=180)
+    if result.returncode:
+        raise LaunchError("HTTPS edge не запустился; renderer не публикует HTTP-порт.")
+    print("Studio HTTPS:", url)
+    print("Локальная CA: доверьте только root.crt после проверки отпечатка; см. docs/https.md.")
+    # Verify a local edge using its own public root in a disposable SSL
+    # context. This neither writes certificates nor modifies system trust.
+    from urllib.parse import urlsplit
+    uri = urlsplit(url)
+    context = docker.cli(["context", "inspect", "--format", '{{(index .Endpoints "docker").Host}}'], timeout=20)
+    if context.returncode or not context.stdout.strip().startswith(("unix://", "npipe://")) or os.environ.get("DOCKER_HOST", "").startswith(("tcp://", "ssh://")):
+        print("Удалённый Docker: откройте указанный адрес вручную.")
+        return
+
+    def healthy(tls: ssl.SSLContext | None = None) -> bool:
+        try:
+            connection = http.client.HTTPSConnection(uri.hostname, uri.port, timeout=3, context=tls)
+            try:
+                connection.request("GET", "/healthz")
+                response = connection.getresponse()
+                payload = response.read(65537)
+                expected = image_family(selected.service)
+                backend = "gpu" if expected == "wgpu" else expected
+                health = json.loads(payload) if len(payload) <= 65536 else {}
+                return response.status == 200 and isinstance(health, dict) and health.get("status") == "ok" and health.get("backend") == backend
+            finally:
+                connection.close()
+        except (OSError, ValueError, http.client.HTTPException):
+            return False
+
+    # Only auto-verify the built-in local loopback deployment. A custom
+    # proxy or public authenticated domain needs operator-side verification.
+    if uri.hostname not in ("localhost", "127.0.0.1", "::1"):
+        print("Домен/приватная сеть: проверьте HTTPS и доверие с клиентского устройства.")
+        return
+    verified = False
+    for _ in range(20):
+        root = docker.compose(["exec", "-T", "https", "cat", "/data/caddy/pki/authorities/local/root.crt"], timeout=10)
+        if not root.returncode:
+            try:
+                tls = ssl.create_default_context(cadata=root.stdout)
+                if healthy(tls):
+                    verified = True
+                    break
+            except (ssl.SSLError, ValueError):
+                pass
+        time.sleep(1)
+    if not verified:
+        raise LaunchError("HTTPS edge запущен, но проверка сертификата/healthz не прошла; HTTP-порт renderer закрыт.")
+    print("HTTPS: цепочка сертификатов и выбранный renderer подтверждены.")
+    if open_browser:
+        # Never disable validation, and don't open a browser that has not
+        # yet trusted this installation's root.
+        if not healthy():
+            print("После доверия публичному корневому CA откройте Studio вручную.")
+            return
+        try:
+            webbrowser.open(url)
+        except webbrowser.Error:
+            print("Откройте Studio вручную по этому адресу.")
 
 
 def strict_from_config(config: dict, mode: str, require_gpu: bool) -> bool:
@@ -655,6 +760,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Запуск отменён:", e, file=sys.stderr)
             return 2
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--https", action="store_true", help="опциональный HTTPS edge (локальная CA по умолчанию)")
     p.add_argument("--example", action="store_true", help="запуск сервера регионального примера (без импорта)")
     p.add_argument("--import-only", action="store_true", help="явный импорт региона без запуска renderer; требует --example")
     p.add_argument("--mode", choices=["auto", "cpu", "wgpu", "nvidia", "amd", "intel", "wslg-gl", "cuda"], default="auto")
@@ -674,7 +780,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     if args.menu:
         p.error("--menu используется без других аргументов")
-    if args.import_only and (not args.example or args.stop or args.probe_only or args.require_gpu or args.mode != "auto" or args.drm_device or args.allow_wslg):
+    if args.import_only and (args.https or not args.example or args.stop or args.probe_only or args.require_gpu or args.mode != "auto" or args.drm_device or args.allow_wslg):
         p.error("--import-only требует --example и не совмещается с выбором/диагностикой renderer")
     if args.stop and (args.probe_only or args.require_gpu or args.mode != "auto" or args.drm_device or args.allow_wslg or args.release):
         p.error("--stop не совмещается с выбором/диагностикой GPU")
@@ -687,6 +793,8 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(__file__).resolve().parents[1]
     file = root / ("examples/compose.yml" if args.example else "compose.yml")
     docker = Docker(file, args.project_name)
+    if args.https:
+        docker.enable_https()
     try:
         if args.release:
             docker.release_env=release_environment(args.release)
@@ -711,12 +819,18 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         wsl, local_paths = daemon_facts(docker)
         if args.stop:
+            if args.https:
+                stopped = docker.compose(["stop", "https"], capture=False, timeout=60)
+                if stopped.returncode:
+                    raise LaunchError("HTTPS edge не остановлен.")
             stop_renderers(docker)
             return 0
         config = docker.compose(["--profile", "*", "config", "--format", "json"], timeout=30)
         if config.returncode:
             raise LaunchError("Compose config не прошёл проверку.")
         resolved=json.loads(config.stdout)
+        if args.https:
+            https_url(resolved)
         mode, strict, backend = selection_from_config(resolved, args.mode, args.require_gpu)
         if mode in ("cpu", "cuda") and args.drm_device:
             raise LaunchError("Профиль CPU несовместим с --drm-device; выберите GPU явно.")
@@ -737,9 +851,12 @@ def main(argv: list[str] | None = None) -> int:
             print("Только диагностика. Сервис не запускался и не останавливался:", selected.service)
             return 0
         launch(docker, selected)
-        if args.open:
-            open_ready_ui(docker, resolved, selected)
-        print("Адрес настроен в Compose (региональный пример по умолчанию :8082, основной :8080).")
+        if args.https:
+            launch_https(docker, resolved, selected, args.open)
+        else:
+            if args.open:
+                open_ready_ui(docker, resolved, selected)
+            print("Адрес настроен в Compose (региональный пример по умолчанию :8082, основной :8080).")
         return 0
     except (LaunchError, ReleaseError, ValueError, OSError, subprocess.TimeoutExpired) as e:
         print("Ошибка запуска:", e, file=sys.stderr)

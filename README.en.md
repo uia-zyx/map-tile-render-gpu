@@ -166,3 +166,7 @@ Partial PNGs carry `X-Map-Partial: true`, `X-Map-Diagnostic: <id>` and `Cache-Co
 ### Map address search
 
 Optional manual place lookup through a self-hosted or authorized Nominatim-compatible service; public OSMF mode is off by default and requires an explicit local operator decision after reading the [usage policy](https://operations.osmfoundation.org/policies/nominatim/). [Configuration and limits](docs/place-search.md).
+
+## HTTPS / SSL
+
+Optional HTTPS for every renderer: `python tools/start_renderer.py --https --mode cpu`. [Local CA trust and public domain guide](docs/https.md).

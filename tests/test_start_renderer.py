@@ -47,6 +47,30 @@ class FakeDocker:
 
 
 class LauncherTests(unittest.TestCase):
+    def test_https_resolved_origin_and_no_plain_renderer_ports(self):
+        services={name:{"environment":{"MAP_TILEJSON_ORIGIN":"https://localhost:8443"}} for name in start.RENDERERS}
+        services["https"]={"environment":{"MAP_HTTPS_HOST":"localhost"},"ports":[{"target":443,"published":"8443"}]}
+        config={"services":services}
+        self.assertEqual(start.https_url(config),"https://localhost:8443/")
+        services["renderer-cuda"]["ports"]=[{"target":8080,"published":"8080"}]
+        with self.assertRaises(start.LaunchError):
+            start.https_url(config)
+        services["renderer-cuda"].pop("ports")
+        services["renderer"]["environment"]["MAP_TILEJSON_ORIGIN"]="https://*:8443"
+        services["https"]["environment"]["MAP_HTTPS_HOST"]="*"
+        with self.assertRaises(start.LaunchError):
+            start.https_url(config)
+
+    def test_https_launch_selects_actual_backend_and_copies_no_trust(self):
+        services={name:{"environment":{"MAP_TILEJSON_ORIGIN":"https://localhost:8443"}} for name in start.RENDERERS}
+        services["https"]={"environment":{"MAP_HTTPS_HOST":"localhost"},"ports":[{"target":443,"published":"8443"}]}
+        fake=FakeDocker()
+        fake.cli=lambda *a,**k:result(stdout="ssh://operator@remote")
+        start.launch_https(fake,{"services":services},start.CPU,False)
+        self.assertEqual(fake.calls[0][0][-1],"https")
+        self.assertEqual(fake.calls[0][1]["MAP_HTTPS_UPSTREAM"],"renderer-cpu")
+        self.assertEqual(len(fake.calls),1)
+
     def test_cuda_strict_probe_and_selection(self):
         c=start.candidates("cuda",False,True,False)[0]
         self.assertEqual((c.service,c.backend),("renderer-cuda","Cuda"))

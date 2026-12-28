@@ -1,0 +1,54 @@
+# Opt-in overlay only: docker compose -f compose.yml -f compose.https.yml up -d renderer https
+# Direct renderer host ports are removed; the edge is loopback-only by default.
+x-https-env: &https-env
+  MAP_ALLOWED_HOSTS: "${MAP_HTTPS_HOST:-localhost}"
+  MAP_ALLOWED_ORIGINS: "https://${MAP_HTTPS_HOST:-localhost}:${MAP_HTTPS_PORT:-8443}"
+  MAP_TILEJSON_ORIGIN: "https://${MAP_HTTPS_HOST:-localhost}:${MAP_HTTPS_PORT:-8443}"
+
+services:
+  renderer:
+    ports: !reset []
+    environment: *https-env
+  renderer-cpu:
+    ports: !reset []
+    environment: *https-env
+  renderer-nvidia:
+    ports: !reset []
+    environment: *https-env
+  renderer-drm:
+    ports: !reset []
+    environment: *https-env
+  renderer-wslg:
+    ports: !reset []
+    environment: *https-env
+  renderer-cuda:
+    ports: !reset []
+    environment: *https-env
+  https:
+    image: "${MAP_HTTPS_IMAGE:-caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0}"
+    ports:
+      - "${MAP_HTTPS_BIND:-127.0.0.1}:${MAP_HTTPS_PORT:-8443}:443"
+    environment:
+      MAP_HTTPS_HOST: "${MAP_HTTPS_HOST:-localhost}"
+      MAP_HTTPS_UPSTREAM: "${MAP_HTTPS_UPSTREAM:-renderer}"
+      MAP_HTTPS_USER: "${MAP_HTTPS_USER:-}"
+      MAP_HTTPS_PASSWORD_HASH: "${MAP_HTTPS_PASSWORD_HASH:-}"
+    volumes:
+      - type: bind
+        source: "${MAP_HTTPS_CADDYFILE:-./docker/Caddyfile.local}"
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind:
+          create_host_path: false
+      - https_certificates:/data
+      - https_config:/config
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+volumes:
+  https_certificates:
+  https_config:
