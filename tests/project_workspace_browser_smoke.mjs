@@ -114,6 +114,7 @@ try{
  await until('!!document.querySelector(".data-workspace button[aria-label=\\"Создать проект\\"]")','project creation page');
  await click('button[aria-label="Создать проект"]');
  await enter('input[aria-label="Название проекта"]','Проверка студии');
+ assert.equal(await evaluate(`document.querySelector('input[aria-label="Идентификатор проекта"]')?.value`),'proverka-studii','project ID is generated from Russian title before user override');
  await enter('input[aria-label="Идентификатор проекта"]',project);
  await clickText('.project-form button','Создать и открыть');
  await until('new URLSearchParams(location.search).get("project")==='+JSON.stringify(project)+' && !!document.querySelector(".data-structure")','real project activated');
@@ -260,6 +261,7 @@ try{
  await choose('Логика группы','or');
  await choose('Атрибут фильтра 2','id');await enter('input[aria-label="Значение фильтра 2"]','C');
  await screenshot('workspace-filter-nodes-desktop');
+ assert.ok(await evaluate(`document.querySelector('.focused-node-modal [role=status]')?.textContent.includes("Изменения условий не применены.")`),'unapplied typed filter is clearly visible before commit');
  await clickText(modal+' button','Применить фильтр к карте');
  await until('!document.querySelector('+JSON.stringify(modal)+')','actual active filter applied');
  await until('document.querySelector(".selected-title h2")?.textContent==="Точки региона"','filtered layer remains selected');
@@ -303,6 +305,8 @@ try{
  await until('!!document.querySelector(".workspace-map .left-dock.drawer-open")','mobile true tree');
  assert.ok(await evaluate(noOverflow+' && document.querySelector(".tree-scroll").scrollWidth<=document.querySelector(".tree-scroll").clientWidth+1'));
  await screenshot('workspace-map-mobile');
+ // A visible toolbar must never cover source attribution or map scale.
+ assert.ok(await evaluate(`(()=>{const toolbar=document.querySelector('.map-mobile-bottom').getBoundingClientRect();return ['.map-attribution','.ol-scale-line','.map-coords'].every(sel=>{const el=document.querySelector(sel);if(!el)return true;const r=el.getBoundingClientRect();return r.bottom<=toolbar.top+1||r.top>=toolbar.bottom-1})})()`),'mobile toolbar outside map adornments');
  // Real local-authority provider configuration, dummy key only; no chat
  // request or external model invocation. Project API must never contain key.
  await viewport(1440,900);

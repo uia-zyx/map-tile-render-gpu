@@ -466,3 +466,15 @@
 
 /* One authored visibility unit; true source/inherited bounds are read-only. */
 .node-visibility{display:grid;gap:8px;min-width:0}.visibility-heading{display:flex;align-items:center;justify-content:space-between;gap:10px}.visibility-heading>.section-title{margin:0}.visibility-heading select{width:auto;max-width:65%;min-height:34px;padding:4px 8px}.node-zoom-controls{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:end;gap:7px}.node-zoom-controls>.field{margin:0;min-width:0}.node-zoom-controls>span{padding-bottom:10px;color:var(--muted)}.node-zoom-controls select{width:100%;min-width:0}.visibility-range-track{margin:4px 0 0}.visibility-reset{justify-self:end;min-height:28px;padding:4px 0}.visibility-legacy{display:grid;gap:4px}.visibility-legacy strong{font-size:12px;overflow-wrap:anywhere}.scale-pair .scale-input{min-height:36px}.scale-pair input{min-width:0;max-width:100%}
+
+/* One mobile map toolbar, no duplicate header actions. */
+.map-mobile-bottom{max-width:calc(100% - 16px)}
+.map-mobile-bottom>button{min-height:44px;min-width:40px;padding:7px 9px}
+.project-list-status{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--muted);font-size:12px;line-height:1.4}
+.project-list-status span{min-width:0;overflow-wrap:anywhere}
+@media(max-width:410px){.map-mobile-bottom{gap:4px;padding:0;max-width:calc(100% - 12px)}.map-mobile-bottom>button{font-size:11px;padding:6px;min-width:40px}.map-mobile-bottom>button svg{width:15px;height:15px}}
+
+.selected-layer-actions>button:only-child{grid-column:1/-1}
+.style-quick-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;min-width:0}.style-quick-actions button{min-width:0;min-height:40px;font-size:11px;padding:6px;overflow-wrap:anywhere}
+.field input[aria-invalid=true]{border-color:var(--warning)}
+@media(max-width:850px){.workspace .map-main{display:flex;flex-direction:column;min-height:0}.workspace .map-main .map-viewport{flex:1 1 0;min-height:0;height:auto}.map-mobile-bottom{position:static;transform:none;width:100%;max-width:none;flex:none;justify-content:center;gap:6px;padding:5px 7px;background:var(--panel);border-top:1px solid var(--line);border-radius:0;box-shadow:none}.workspace-map .map-main.has-object-panel .object-inspector{bottom:106px;max-height:min(44%,calc(100% - 112px))}.style-quick-actions button{min-height:44px}}
