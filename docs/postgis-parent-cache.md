@@ -338,3 +338,15 @@ an unproven/missing shard uses exact PostGIS. A coarse row remains fallback
 in health when only its descendants have been covered; do not interpret this
 as globally complete coverage. Cache refresh, disk free-space reserve and
 generation fences remain authoritative.
+
+If an immediate detailed child is itself rejected for density, the idle
+worker may also prepare that **exact saved-composite raw query** (up to 16
+separate attempts during the same 45-second demand, alongside the 64
+parent attempts). It uses the identical renderer BBOX, tighter polygon
+candidate, inherited predicate, feature zoom and attribute key; masks,
+drawings, mutable sources and unavailable exact storage are excluded.
+The existing complete exact disk admission and generation fences decide
+whether it is reusable. Health reports exact warm starts/completions/
+finishes separately; a completion requires physical disk readback and
+does not mark the rejected parent or any sibling complete. New visible
+work preempts both lanes, with no extra foreground queries.

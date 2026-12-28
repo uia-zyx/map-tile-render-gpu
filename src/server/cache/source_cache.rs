@@ -510,17 +510,8 @@ pub(super) async fn fetch_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4
 pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>,group:Option<&GroupBatch>,style:Option<&map_tile_render_gpu::geometry::Style>)->Result<geojson::GeoJson,SourceRenderFailure>{
     fetch_vector_diagnostic_with_tile(app,idx,bbox,zoom,mask_filter,fresh,memo,tile,group,style).await?.into_json().map_err(|e|SourceRenderFailure::Fatal(fail(e)))
 }
-/// Render-only payload wrapper defers exact cached JSON parsing until the
-/// renderer knows whether the immutable scene is already resident.
-pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>,group:Option<&GroupBatch>,style:Option<&map_tile_render_gpu::geometry::Style>)->Result<FetchedVector,SourceRenderFailure>{
-    let l = &app.layers[idx];
-    let source_started = std::time::Instant::now();
-    let dsn = l
-        .dsn
-        .as_deref()
-        .ok_or_else(|| bad("missing vector source"))?;
-    let cache = &app.source_cache;
-    let identity=app.source_identities[idx].ok_or_else(||bad("missing vector source identity"))?;
+fn query_context(app:&Shared,idx:usize,identity:SourceIdentity,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,tile:Option<map_tile_render_gpu::tile::Tile>,style:Option<&map_tile_render_gpu::geometry::Style>)->(QueryKey,Option<[f64;4]>,Option<sources::OverviewExtent>){
+    let l=&app.layers[idx];let cache=&app.source_cache;
     let overview_bbox_area=if l.overlay.is_none(){style.zip(tile).and_then(|(style,tile)|overview_bbox_threshold(style,tile.z,l.cfg.postgis_simplify_m))}else{None};
     // Local drawing additions are merged after the immutable native fetch.
     // They neither change the style's paint footprint nor its source BBOX.
@@ -538,6 +529,43 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
         // Currently applied after decoding; retain as conservative cache identity.
         mask_filter: mask_filter.cloned(),
     };
+    (key,tight,overview_bbox_area)
+}
+fn durable_ticket_for_key(app:&Shared,idx:usize,identity:SourceIdentity,key:&QueryKey)->Option<super::parent_vector_cache::ExactTicket>{
+    let selection=key.selection.as_ref().map(|sel|(&sel.field,sel.default,&sel.exceptions));
+    serde_json::to_vec(&(key.source,key.filter,key.epoch,key.attribute_contract,key.bounds,key.tight_bounds,selection,key.simplification,key.overview_bbox_area)).ok()
+        .and_then(|bytes|app.source_cache.parent.exact_ticket(app,idx,identity,&bytes))
+}
+pub(super) fn saved_composite_bbox(style:&map_tile_render_gpu::geometry::Style,tile:map_tile_render_gpu::tile::Tile)->[f64;4]{
+    tile.lonlat_bounds(style.query_padding_for_zoom(tile.z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING))
+}
+/// Exact saved composite query, not draft, mask, drawing or mutable data.
+/// Uses precisely the same style, padding, tight-bounds and selection key
+/// as the foreground composite.
+pub(super) fn saved_exact_warm_ticket(app:&Shared,idx:usize,tile:map_tile_render_gpu::tile::Tile)->Option<super::parent_vector_cache::ExactTicket>{
+    let l=&app.layers[idx];let cache=&app.source_cache;let style=&l.cfg.style;
+    if !cache.readable()||!cache.writable()||!cache.parent.exact_enabled()||l.overlay.is_some()||style.spatial_mask.is_some()||l.cfg.postgis_simplify_m.is_some()||!l.cfg.visible||l.cfg.opacity<=0.||!(l.cfg.min_zoom..=l.cfg.max_zoom).contains(&tile.z)||!l.cfg.scale_range().includes(super::scale_visibility::xyz(tile.z)){return None;}
+    let identity=app.source_identities[idx]?;
+    let (key,_,_)=query_context(app,idx,identity,saved_composite_bbox(style,tile),style.feature_zoom.as_ref().map(|r|(r,tile.z)),None,Some(tile),Some(style));
+    durable_ticket_for_key(app,idx,identity,&key)
+}
+pub(super) async fn warm_saved_exact(app:&Shared,idx:usize,tile:map_tile_render_gpu::tile::Tile)->bool{
+    let l=&app.layers[idx];let style=&l.cfg.style;
+    fetch_vector_diagnostic_with_tile(app,idx,saved_composite_bbox(style,tile),style.feature_zoom.as_ref().map(|r|(r,tile.z)),None,false,None,Some(tile),None,Some(style)).await.is_ok()
+}
+
+/// Render-only payload wrapper defers exact cached JSON parsing until the
+/// renderer knows whether the immutable scene is already resident.
+pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>,group:Option<&GroupBatch>,style:Option<&map_tile_render_gpu::geometry::Style>)->Result<FetchedVector,SourceRenderFailure>{
+    let l = &app.layers[idx];
+    let source_started = std::time::Instant::now();
+    let dsn = l
+        .dsn
+        .as_deref()
+        .ok_or_else(|| bad("missing vector source"))?;
+    let cache = &app.source_cache;
+    let identity=app.source_identities[idx].ok_or_else(||bad("missing vector source identity"))?;
+    let (key,tight,overview_bbox_area)=query_context(app,idx,identity,bbox,zoom,mask_filter,tile,style);
     if fresh&&(cache.parent.enabled()||cache.parent.exact_enabled()){if cache.parent.invalidate(app,identity).await.is_err(){tracing::warn!(target: "map_tile_render_gpu::source_cache", "parent source refresh unavailable; exact online query retained");}}
     let connection=if memo.is_some(){app.layers.iter().position(|layer|layer.dsn.as_deref()==Some(dsn)).unwrap_or(idx)}else{idx};
     if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh||!cache.readable(){cache.forget(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
@@ -546,9 +574,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     // normal renderer styles, and complete raw results are eligible.
     let stale_managed=managed_regional_source(l).is_some()&&managed_regional_generation(l).is_none();
     let exact_ticket=if !fresh&&cache.writable()&&cache.parent.exact_enabled()&&style.is_some()&&tile.is_some()&&mask_filter.is_none()&&l.overlay.is_none(){
-        let selection=key.selection.as_ref().map(|sel|(&sel.field,sel.default,&sel.exceptions));
-        serde_json::to_vec(&(key.source,key.filter,key.epoch,key.attribute_contract,key.bounds,key.tight_bounds,selection,key.simplification,key.overview_bbox_area)).ok()
-            .and_then(|bytes|cache.parent.exact_ticket(app,idx,identity,&bytes))
+        durable_ticket_for_key(app,idx,identity,&key)
     }else{None};
     // Exact RAM first (retains prepared-scene identity), then exact disk before
     // speculative parent work avoids a DB probe

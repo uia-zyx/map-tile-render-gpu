@@ -10,7 +10,6 @@ use map_tile_render_gpu::{
     pattern::Asset,
     shared_overlay::{
         self, CollectedFeatures, OverlayPaint, MAX_SHARED_FEATURES, MAX_SHARED_OVERLAY_LAYERS,
-        SHARED_QUERY_PADDING,
     },
     spatial_mask::Coverage,
 };
@@ -129,11 +128,7 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
         .acquire_owned()
         .await
         .map_err(|_| bad("shared source renderer closed"))?;
-    let bbox = tile.lonlat_bounds(
-        style
-            .query_padding_for_zoom(tile.z)
-            .max(SHARED_QUERY_PADDING),
-    );
+    let bbox=source_cache::saved_composite_bbox(style,tile);
     let source_started=Instant::now();
     let j = if let Some(settings)=&l.cfg.vector_mbtiles{
         let path=l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?;
@@ -531,7 +526,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
             let l=&s.layers[*idx];
             let style=overrides.get(idx).and_then(|v|v.style.as_ref()).unwrap_or(&l.cfg.style);
             if style.spatial_mask.is_some()||source_cache::overview_bbox_threshold(style,tile.z,l.cfg.postgis_simplify_m).is_some(){continue;}
-            let bounds=tile.lonlat_bounds(style.query_padding_for_zoom(tile.z).max(SHARED_QUERY_PADDING));
+            let bounds=source_cache::saved_composite_bbox(style,tile);
             let zoom=style.feature_zoom.as_ref().map(|r|(r,tile.z));
             if let Some(key)=source_cache::GroupKey::for_layer(l,bounds,if s.source_cache.tight_bounds_enabled(){source_cache::tight_polygon_bounds(style,tile,bounds,l.cfg.postgis_simplify_m)}else{None},zoom,s.source_cache.auto_batch()){
                 eligible.entry(key).or_default().push(*idx);

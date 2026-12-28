@@ -22,6 +22,10 @@ const BACKGROUND_ONE:Duration=Duration::from_millis(1500);
 // finish all distinct eligible layers after rendering traffic subsides.
 const BACKGROUND_PENDING:usize=8;
 const BACKGROUND_ATTEMPTS:usize=64;
+// Separate bounded lane for already-rejected immediate child volumes. It
+// cannot consume the existing parent-refinement budget or extend the demand
+// lifetime. One idle worker/permit, never a parallel foreground workload.
+const BACKGROUND_EXACT_ATTEMPTS:usize=16;
 const BACKGROUND_AGE:Duration=Duration::from_secs(45);
 const BACKGROUND_IDLE_GRACE:Duration=Duration::from_millis(100);
 const BACKGROUND_POLL:Duration=Duration::from_millis(25);
@@ -275,11 +279,11 @@ impl Cooldowns{
 fn failure_reason(error:&anyhow::Error)->&'static str{match error.downcast_ref::<SourceFailure>().map(|e|e.0){Some(SourceFailureKind::FeatureBudget)=>"feature_budget",Some(SourceFailureKind::ConnectionUnavailable)=>"connection_unavailable",Some(SourceFailureKind::QueryTimeout)=>"query_timeout",Some(SourceFailureKind::MissingRelation)=>"missing_relation",Some(SourceFailureKind::InvalidFilter)=>"invalid_filter",_=>"unsupported_or_source_error"}}
 pub(super) struct ExactTicket{prefix:String,revision:u64,parent_revision:u64,name:String,managed:String,pub(super) ttl:Duration}
 struct BackgroundDemand{
-    app:Weak<super::App>,band:Tile,tile:Tile,requested:Instant,attempts:usize,visited:HashSet<Key>,
+    app:Weak<super::App>,band:Tile,tile:Tile,requested:Instant,attempts:usize,visited:HashSet<Key>,exact_attempts:usize,exact_visited:HashSet<String>,
 }
 impl BackgroundDemand{
     fn same(&self,other:&Self)->bool{self.band==other.band&&self.app.ptr_eq(&other.app)}
-    fn expired(&self)->bool{self.requested.elapsed()>=BACKGROUND_AGE||self.app.strong_count()==0||self.attempts>=BACKGROUND_ATTEMPTS}
+    fn expired(&self)->bool{self.requested.elapsed()>=BACKGROUND_AGE||self.app.strong_count()==0||(self.attempts>=BACKGROUND_ATTEMPTS&&self.exact_attempts>=BACKGROUND_EXACT_ATTEMPTS)}
 }
 #[derive(Default)]struct BackgroundQueue{pending:VecDeque<BackgroundDemand>,running:bool,generation:u64}
 impl BackgroundQueue{
@@ -289,7 +293,7 @@ impl BackgroundQueue{
         self.pending.retain(|d|!d.expired());
         let mut merged=false;
         if let Some(i)=self.pending.iter().position(|d|d.same(&demand)){
-            let old=self.pending.remove(i).unwrap();demand.attempts=old.attempts;demand.visited=old.visited;merged=true;
+            let old=self.pending.remove(i).unwrap();demand.attempts=old.attempts;demand.visited=old.visited;demand.exact_attempts=old.exact_attempts;demand.exact_visited=old.exact_visited;merged=true;
         }
         let dropped=self.pending.len()>=BACKGROUND_PENDING;
         if dropped{self.pending.pop_front();}
@@ -298,7 +302,7 @@ impl BackgroundQueue{
     fn resume(&mut self,mut demand:BackgroundDemand){
         if demand.expired(){return;}
         if let Some(i)=self.pending.iter().position(|d|d.same(&demand)){
-            let mut latest=self.pending.remove(i).unwrap();latest.attempts=latest.attempts.max(demand.attempts);latest.visited.extend(demand.visited.drain());
+            let mut latest=self.pending.remove(i).unwrap();latest.attempts=latest.attempts.max(demand.attempts);latest.visited.extend(demand.visited.drain());latest.exact_attempts=latest.exact_attempts.max(demand.exact_attempts);let remaining=(BACKGROUND_EXACT_ATTEMPTS*4).saturating_sub(latest.exact_visited.len());latest.exact_visited.extend(demand.exact_visited.drain().take(remaining));
             if !latest.expired(){self.pending.push_back(latest);}
         }else if self.pending.len()<BACKGROUND_PENDING{self.pending.push_front(demand);}
     }
@@ -317,6 +321,7 @@ pub(super) struct ParentCache{
     region_candidates:AtomicU64,region_hits:AtomicU64,ancestor_hits:AtomicU64,
     background_enqueued:AtomicU64,background_coalesced:AtomicU64,background_evicted:AtomicU64,background_preempted:AtomicU64,background_drained:AtomicU64,
     density_ledger_hits:AtomicU64,density_ledger_writes:AtomicU64,managed_shard_candidates:AtomicU64,
+    background_exact_started:AtomicU64,background_exact_completed:AtomicU64,background_exact_finished:AtomicU64,
 }
 impl ParentCache{
     pub(super) fn configured(budget:Arc<CacheBudget>,public:bool)->anyhow::Result<Self>{
@@ -329,7 +334,7 @@ impl ParentCache{
     }
     pub(super) fn disabled(budget:Arc<CacheBudget>)->Self{Self::new(budget,None,None,None)}
     fn new(budget:Arc<CacheBudget>,config:Option<Settings>,disk:Option<Arc<ParentDisk>>,exact_disk:Option<Arc<ParentDisk>>)->Self{
-        Self{config,disk,exact_disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES.max((budget.limit()/8).min(128*MIB)),budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),background_target:Mutex::new(None),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),exact_hits:0.into(),exact_misses:0.into(),exact_writes:0.into(),exact_skips:0.into(),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0),adaptive_loads:AtomicU64::new(0),adaptive_hits:AtomicU64::new(0),uncovered_fallbacks:AtomicU64::new(0),probe_timeouts:AtomicU64::new(0),background_started:0.into(),background_completed:0.into(),background_finished:0.into(),background_skipped:0.into(),foreground_exact_fallbacks:0.into(),region_candidates:0.into(),region_hits:0.into(),ancestor_hits:0.into(),background_enqueued:0.into(),background_coalesced:0.into(),background_evicted:0.into(),background_preempted:0.into(),background_drained:0.into(),density_ledger_hits:0.into(),density_ledger_writes:0.into(),managed_shard_candidates:0.into()}
+        Self{config,disk,exact_disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES.max((budget.limit()/8).min(128*MIB)),budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),background_target:Mutex::new(None),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),exact_hits:0.into(),exact_misses:0.into(),exact_writes:0.into(),exact_skips:0.into(),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0),adaptive_loads:AtomicU64::new(0),adaptive_hits:AtomicU64::new(0),uncovered_fallbacks:AtomicU64::new(0),probe_timeouts:AtomicU64::new(0),background_started:0.into(),background_completed:0.into(),background_finished:0.into(),background_skipped:0.into(),foreground_exact_fallbacks:0.into(),region_candidates:0.into(),region_hits:0.into(),ancestor_hits:0.into(),background_enqueued:0.into(),background_coalesced:0.into(),background_evicted:0.into(),background_preempted:0.into(),background_drained:0.into(),density_ledger_hits:0.into(),density_ledger_writes:0.into(),managed_shard_candidates:0.into(),background_exact_started:0.into(),background_exact_completed:0.into(),background_exact_finished:0.into()}
     }
     pub(super) fn fork(&self,budget:Arc<CacheBudget>)->Self{Self::new(budget,self.config,self.disk.clone(),self.exact_disk.clone())}
     pub(super) fn enabled(&self)->bool{self.config.is_some()}
@@ -405,7 +410,7 @@ impl ParentCache{
         let (ram_entries,ram_bytes)={let blocks=self.blocks.lock().unwrap();(blocks.len(),blocks.bytes())};let coverage=self.coverage.lock().unwrap().clone();
         let plan=coverage.as_ref().map(|plan|{let rows=plan.rows.iter().map(|r|{let(status,reason)=self.live_row(r);(status,serde_json::json!({"id":r.id,"status":status,"reason":reason}))}).collect::<Vec<_>>();serde_json::json!({"tile":[u32::from(plan.tile.z),plan.tile.x,plan.tile.y],"checked_seconds_ago":plan.at.elapsed().as_secs(),"complete":!rows.is_empty()&&rows.iter().all(|(status,_)|*status=="ready"),"layers":rows.into_iter().map(|(_,j)|j).collect::<Vec<_>>()})});
         let mut result=serde_json::json!({"enabled":self.enabled(),"interactive_policy":if self.background(){"background"}else{"eager"},"foreground_exact_fallbacks":self.foreground_exact_fallbacks.load(Ordering::Relaxed),"region_reuse_candidates":self.region_candidates.load(Ordering::Relaxed),"region_reuse_hits":self.region_hits.load(Ordering::Relaxed),"ancestor_reuse_hits":self.ancestor_hits.load(Ordering::Relaxed),"background_started":self.background_started.load(Ordering::Relaxed),"background_completed":self.background_completed.load(Ordering::Relaxed),"background_finished":self.background_finished.load(Ordering::Relaxed),"background_skipped":self.background_skipped.load(Ordering::Relaxed),"density_cooldown_seconds":DENSITY_COOLDOWN.as_secs(),"parent_zoom":self.config.map(|x|x.parent),"max_zoom":self.config.map(|x|x.max),"bands":self.config.map(|x|x.band_report()).unwrap_or_default(),"adaptive_loads":self.adaptive_loads.load(Ordering::Relaxed),"adaptive_hits":self.adaptive_hits.load(Ordering::Relaxed),"uncovered_fallbacks":self.uncovered_fallbacks.load(Ordering::Relaxed),"probe_timeouts":self.probe_timeouts.load(Ordering::Relaxed),"ttl_seconds":self.config.map(|x|x.ttl.as_secs()),"hits":self.hits.load(Ordering::Relaxed),"ram_hits":self.ram_hits.load(Ordering::Relaxed),"loads_started":self.loads.load(Ordering::Relaxed),"complete_blocks":self.complete.load(Ordering::Relaxed),"fallbacks":self.fallback.load(Ordering::Relaxed),"prefetch_sources":self.prefetch.load(Ordering::Relaxed),"cooldown_skips":self.cooldown_skips.load(Ordering::Relaxed),"cooldown_seconds":COOLDOWN.as_secs(),"native_geometry_proofs":self.geometry_proofs.load(Ordering::Relaxed),"local_geos_version":parent_native_geos::local_version(),"ram_entries":ram_entries,"ram_bytes":ram_bytes,"max_bytes_per_scope":MAX_BYTES.max((self.blocks.lock().unwrap().max_bytes()).min(128*MIB)),"max_entries_per_scope":MAX_ENTRIES,"disk":self.disk.as_ref().map(|d|d.stats()).unwrap_or_else(||serde_json::json!({"available":false})),"coverage":plan});
-        let scheduler=serde_json::json!({"background_enqueued":self.background_enqueued.load(Ordering::Relaxed),"background_coalesced":self.background_coalesced.load(Ordering::Relaxed),"background_evicted":self.background_evicted.load(Ordering::Relaxed),"background_preempted":self.background_preempted.load(Ordering::Relaxed),"background_drained":self.background_drained.load(Ordering::Relaxed),"background_queue_limit":BACKGROUND_PENDING,"background_attempt_limit":BACKGROUND_ATTEMPTS,"background_demand_seconds":BACKGROUND_AGE.as_secs(),"density_ledger_hits":self.density_ledger_hits.load(Ordering::Relaxed),"density_ledger_writes":self.density_ledger_writes.load(Ordering::Relaxed),"managed_shard_candidates":self.managed_shard_candidates.load(Ordering::Relaxed),"managed_shard_candidate_limit":MANAGED_READY_KEYS,"managed_shard_query_path_limit":MANAGED_SPLITS});
+        let scheduler=serde_json::json!({"background_enqueued":self.background_enqueued.load(Ordering::Relaxed),"background_coalesced":self.background_coalesced.load(Ordering::Relaxed),"background_evicted":self.background_evicted.load(Ordering::Relaxed),"background_preempted":self.background_preempted.load(Ordering::Relaxed),"background_drained":self.background_drained.load(Ordering::Relaxed),"background_queue_limit":BACKGROUND_PENDING,"background_attempt_limit":BACKGROUND_ATTEMPTS,"background_exact_attempt_limit":BACKGROUND_EXACT_ATTEMPTS,"background_exact_started":self.background_exact_started.load(Ordering::Relaxed),"background_exact_completed":self.background_exact_completed.load(Ordering::Relaxed),"background_exact_finished":self.background_exact_finished.load(Ordering::Relaxed),"background_demand_seconds":BACKGROUND_AGE.as_secs(),"density_ledger_hits":self.density_ledger_hits.load(Ordering::Relaxed),"density_ledger_writes":self.density_ledger_writes.load(Ordering::Relaxed),"managed_shard_candidates":self.managed_shard_candidates.load(Ordering::Relaxed),"managed_shard_candidate_limit":MANAGED_READY_KEYS,"managed_shard_query_path_limit":MANAGED_SPLITS});
         result.as_object_mut().unwrap().extend(scheduler.as_object().unwrap().clone());result
     }
     fn join(&self,k:&Key)->Arc<AsyncMutex<()>>{let mut map=self.inflight.lock().unwrap();map.retain(|_,v|v.strong_count()>0);if let Some(lock)=map.get(k).and_then(Weak::upgrade){return lock;}let lock=Arc::new(AsyncMutex::new(()));map.insert(k.clone(),Arc::downgrade(&lock));lock}
@@ -687,7 +692,7 @@ impl ParentCache{
         let current=parent.coverage_owner.load(Ordering::Relaxed);
         if current!=0&&current!=owner{return;}
         *parent.background_target.lock().unwrap()=Some((owner,band));
-        let demand=BackgroundDemand{app:Arc::downgrade(app),band,tile,requested:Instant::now(),attempts:0,visited:HashSet::new()};
+        let demand=BackgroundDemand{app:Arc::downgrade(app),band,tile,requested:Instant::now(),attempts:0,visited:HashSet::new(),exact_attempts:0,exact_visited:HashSet::new()};
         let mut queue=background_queue().lock().unwrap();let(merged,dropped)=queue.offer(demand);
         parent.background_enqueued.fetch_add(1,Ordering::Relaxed);
         if merged{parent.background_coalesced.fetch_add(1,Ordering::Relaxed);}
@@ -723,18 +728,10 @@ impl ParentCache{
     /// membership and falls back to exact SQL when a shard is incomplete.
     async fn descendant_candidate(&self,app:&Shared,idx:usize,coarse:&Key,target:Tile,c:Settings,visited:&mut HashSet<Key>)->Option<Key>{
         if coarse.parent.z<DESCENDANT_MIN_ZOOM||coarse.simplification.is_some()||!coarse.name.ends_with(".managed.bin"){return None;}
-        let identity=app.source_identities[idx]?;
-        let epoch=app.source_cache.source_epoch();
-        let make=|parent:Tile|{
-            let padding=PADDING as u16;
-            let mut name=parent_vector_disk::block_name_variant(&coarse.prefix,&identity.filter,&epoch,coarse.revision,parent,padding,None);
-            name.truncate(name.len()-4);name.push_str(".managed.bin");
-            Key{prefix:coarse.prefix.clone(),name,revision:coarse.revision,parent,padding,simplification:None}
-        };
         let mut pending=VecDeque::from(descendant_tiles(coarse.parent,target,c.max));
         for _ in 0..DESCENDANT_INSPECTIONS{
             if !super::admission::background_idle(){return None;}
-            let key=make(pending.pop_front()?);
+            let key=self.descendant_key(app,idx,coarse,pending.pop_front()?)?;
             // Check the durable density ledger before interpreting visited:
             // a previously rejected child can itself need subdivision.
             let reason=self.cooldown.lock().unwrap().get(&key);
@@ -748,6 +745,33 @@ impl ParentCache{
                 continue;
             }
             return Some(key);
+        }
+        None
+    }
+    fn descendant_key(&self,app:&Shared,idx:usize,coarse:&Key,parent:Tile)->Option<Key>{
+        let identity=app.source_identities[idx]?;let epoch=app.source_cache.source_epoch();let padding=PADDING as u16;
+        let mut name=parent_vector_disk::block_name_variant(&coarse.prefix,&identity.filter,&epoch,coarse.revision,parent,padding,None);
+        name.truncate(name.len()-4);name.push_str(".managed.bin");
+        Some(Key{prefix:coarse.prefix.clone(),name,revision:coarse.revision,parent,padding,simplification:None})
+    }
+    /// A rejected immediate child's native volume itself may be too dense
+    /// for the parent-row cap. Deeper sibling shards cannot answer that
+    /// larger BBOX. Warm its exact saved composite raw result instead.
+    /// No union, truncation, new source query contract or fake coverage.
+    async fn exact_child_candidate(&self,app:&Shared,idx:usize,coarse:&Key,target:Tile,c:Settings,visited:&mut HashSet<String>)->Option<(Tile,ExactTicket)>{
+        if !self.exact_enabled()||coarse.parent.z<DESCENDANT_MIN_ZOOM||coarse.simplification.is_some()||!coarse.name.ends_with(".managed.bin"){return None;}
+        for child in descendant_tiles(coarse.parent,target,c.max){
+            if !super::admission::background_idle(){return None;}
+            let key=self.descendant_key(app,idx,coarse,child)?;
+            let reason=self.cooldown.lock().unwrap().get(&key);
+            if !matches!(reason,Some("feature_budget"|"unsupported_or_block_budget"))&&!self.density_rejected(&key).await{continue;}
+            let Some(ticket)=super::source_cache::saved_exact_warm_ticket(app,idx,child)else{continue;};
+            if visited.contains(&ticket.name){continue;}
+            if self.exact_lookup(app,idx,&ticket).await.is_some(){
+                if visited.len()<BACKGROUND_EXACT_ATTEMPTS*4{visited.insert(ticket.name);}
+                continue;
+            }
+            return Some((child,ticket));
         }
         None
     }
@@ -783,6 +807,28 @@ impl ParentCache{
                 let ready=self.managed_ready(&splits.ready,bbox,None,false).await.1;
                 let reason=self.cooldown.lock().unwrap().get(coarse);
                 let dense=matches!(reason,Some("feature_budget"|"unsupported_or_block_budget"))||self.density_rejected(coarse).await;
+                if dense&&demand.exact_attempts<BACKGROUND_EXACT_ATTEMPTS{
+                    if let Some((child,ticket))=self.exact_child_candidate(app,*idx,coarse,tile,c,&mut demand.exact_visited).await{
+                        if !super::admission::background_idle(){return BackgroundStep::Retry;}
+                        let Ok(_permit)=app.permits.clone().try_acquire_owned()else{return BackgroundStep::Retry;};
+                        demand.exact_attempts+=1;self.background_exact_started.fetch_add(1,Ordering::Relaxed);
+                        self.cursor.lock().unwrap().put(band,pos+1);
+                        let result=tokio::select!{biased;
+                            _=async{loop{if !super::admission::background_idle(){break;}tokio::time::sleep(BACKGROUND_POLL).await;}}=>None,
+                            result=tokio::time::timeout(BACKGROUND_ONE,async{super::source_cache::warm_saved_exact(app,*idx,child).await&&self.exact_lookup(app,*idx,&ticket).await.is_some()})=>Some(result),
+                        };
+                        let outcome=match result{
+                            Some(Ok(true))=>{self.background_exact_completed.fetch_add(1,Ordering::Relaxed);demand.exact_visited.insert(ticket.name);"ready"},
+                            Some(_)=>{demand.exact_visited.insert(ticket.name);"unproven"},
+                            None=>{self.background_preempted.fetch_add(1,Ordering::Relaxed);"preempted"},
+                        };
+                        self.background_exact_finished.fetch_add(1,Ordering::Relaxed);
+                        tracing::debug!(target:super::observability::TARGET,layer=super::observability::safe_id(&app.layers[*idx].cfg.id),child_zoom=child.z,child_x=child.x,child_y=child.y,outcome,"parent_background_exact_attempt");
+                        return BackgroundStep::Attempted;
+                    }
+                    if !super::admission::background_idle(){return BackgroundStep::Retry;}
+                }
+                if demand.attempts>=BACKGROUND_ATTEMPTS{continue;}
                 if dense||(!covered&&!splits.query.is_empty()){
                     let mut candidate=None;
                     if !ready{
@@ -800,7 +846,7 @@ impl ParentCache{
             }else if row.status=="ready"{continue;}else if let Some(reason)=self.cooldown.lock().unwrap().get(coarse){
                 if !c.multiband()||!matches!(reason,"feature_budget"|"unsupported_or_block_budget"){continue;}let Some(split)=self.split_key(app,*idx,tile)else{continue;};split
             }else{coarse.clone()};
-            if demand.visited.contains(&candidate)||!seen.insert(candidate.clone())||self.cooled(&candidate){continue;}
+            if demand.attempts>=BACKGROUND_ATTEMPTS||demand.visited.contains(&candidate)||!seen.insert(candidate.clone())||self.cooled(&candidate){continue;}
             let Ok(_permit)=app.permits.clone().try_acquire_owned()else{return BackgroundStep::Retry;};
             self.cursor.lock().unwrap().put(band,pos+1);
             self.background_started.fetch_add(1,Ordering::Relaxed);demand.attempts+=1;
