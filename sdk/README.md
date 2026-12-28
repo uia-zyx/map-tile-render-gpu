@@ -73,3 +73,10 @@ Python SDK пока использует HTTP; для реализации на�
 потребуется отдельно собрать и проверить биндинги. Собственный код и SDK распространяются по MIT; сторонние данные, шрифты и
 библиотеки сохраняют свои лицензии. Публикация требует проверки имён
 пакетов, стороннего содержимого и прав владельца.
+
+### COG preparation
+
+Use `cargo build --bin rustmap-cog` for real local GeoTIFF → lossless COG
+preparation, or `map_tile_render_gpu::data::cog::prepare_local` in Rust.
+The Python SDK uses saved project source IDs: `start_cog`, `cog_status`,
+`cancel_cog`. See [COG preparation and bounds](../docs/cog-preparation.md).

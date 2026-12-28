@@ -2,6 +2,7 @@
 //! Legacy drafts are read-only with respect to assets; active project uploads are
 //! bounded local datasets, never arbitrary filesystem or network access.
 pub(crate) mod project_upload;
+mod cog_jobs;
 
 use crate::{blend::BlendMode, catalog::FilterExpr, geometry::Style, hillshade::HillshadeSettings};
 use anyhow::{anyhow, ensure, Context, Result};
@@ -527,6 +528,7 @@ struct Inner {
     writer: Mutex<()>,
     permits: Arc<Semaphore>,
     upload_permits: Arc<Semaphore>,
+    cog_jobs:cog_jobs::CogJobs,
 }
 impl ProjectStore {
     pub fn from_env() -> Result<Self> {
@@ -555,6 +557,7 @@ impl ProjectStore {
                 writer: Mutex::new(()),
                 permits: Arc::new(Semaphore::new(4)),
                 upload_permits: Arc::new(Semaphore::new(2)),
+                cog_jobs:cog_jobs::CogJobs::default(),
             }),
         })
     }
@@ -1438,6 +1441,8 @@ pub fn active_storage_router(store: ProjectStore) -> Router {
         .route("/api/projects/{id}/assets", get(scoped_list_assets))
         .route("/api/projects/{id}/assets/import", post(upload_dataset))
         .route("/api/projects/{id}/assets/inspect", post(inspect_dataset))
+        .route("/api/projects/{id}/assets/cog",post(cog_jobs::start))
+        .route("/api/projects/{id}/assets/cog/{jid}",get(cog_jobs::status).delete(cog_jobs::cancel))
         .route("/api/projects/{id}/styles", get(scoped_list_styles))
         .route(
             "/api/projects/{id}/styles/{name}",

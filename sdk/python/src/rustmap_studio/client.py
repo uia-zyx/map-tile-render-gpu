@@ -284,6 +284,25 @@ class StudioClient:
     def assets(self, project: str) -> JsonObject:
         return self._json("GET",self._scope(project)+"/assets")
 
+    def start_cog(self, project: str, source_id: str, *, kind: str="imagery",
+                  compression: str="deflate", block_size: int=512, mode: bool=False) -> JsonObject:
+        """Start a bounded server-owned COG job for a saved physical GeoTIFF source.
+        Creates a new asset; never changes the source or active project.
+        """
+        if kind not in ("imagery","dem","categorical") or compression not in ("deflate","zstd","jpeg"):
+            raise ValueError("Invalid raster kind/compression")
+        if compression=="jpeg" and kind!="imagery": raise ValueError("JPEG only for explicit imagery")
+        if block_size not in (128,256,512,1024): raise ValueError("Unsupported block size")
+        return self._json("POST",self._scope(project)+"/assets/cog",
+                          body={"source_id":_id(source_id),"options":{"kind":kind,"compression":compression,
+                                "block_size":block_size,"jpeg_quality":85,"categorical_nearest":not mode}})
+
+    def cog_status(self, project: str, job_id: str) -> JsonObject:
+        return self._json("GET",self._scope(project)+"/assets/cog/"+_id(job_id))
+
+    def cancel_cog(self, project: str, job_id: str) -> JsonObject:
+        return self._json("DELETE",self._scope(project)+"/assets/cog/"+_id(job_id))
+
     def upload_asset(self, project: str, name: str, data: bytes, *, layer: str|None=None) -> JsonObject:
         """Upload data bytes only; the engine validates and returns a project asset.
         Attach it to a layer by saving the returned asset path in active sources.
