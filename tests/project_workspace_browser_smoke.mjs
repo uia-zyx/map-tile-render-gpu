@@ -604,8 +604,12 @@ try{
  // style JSON is imported as a browser-local copy, not a new tile layer/source.
  await click('[data-node-id="'+leaf.id+'"] .layer-name');
  await until('!!document.querySelector(".style-editor")','independent style editor ready');
- await clickText('.style-editor button','Галерея шаблонов');
- await until('!!document.querySelector("dialog.style-template-modal[open]")','template gallery open');
+ await click('[data-node-id="'+leaf.id+'"] .tree-action');
+ await clickText('[role="menu"] button','Выбрать шаблон');
+ await until('!!document.querySelector("dialog.style-template-modal[open]")','template gallery open from layer context');
+ await choose('Категория шаблона','places');
+ await until('document.querySelectorAll(".style-template-card").length>=5','real geometry-compatible places catalog');
+ await choose('Категория шаблона','all');
  await screenshot('workspace-style-template-gallery');
  const beforeTemplate=await readProject(), templateLeaf=projectNode(beforeTemplate.nodes,'Точки региона');
  const mlPath=join(profile,'template-maplibre.json');

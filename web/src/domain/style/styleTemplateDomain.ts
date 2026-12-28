@@ -1,10 +1,11 @@
 import {normalizeStyle} from '..';
+import {catalogTemplates,templateCategories,type TemplateCategory} from './styleTemplateCatalog';
 import type {Style,Template,Rgba} from '../types';
 export type TemplateGeometry='point'|'line'|'polygon'|'any';
-export type TemplatePreset=Template&{id:string;geometry:TemplateGeometry;description:string};
+export type TemplatePreset=Template&{id:string;geometry:TemplateGeometry;description:string;category:TemplateCategory;englishName?:string};
 const rgba=(r:number,g:number,b:number,a=1):Rgba=>[r/255,g/255,b/255,a];
 const base:Style={fill:rgba(143,177,190,.65),stroke:rgba(36,68,85),point:rgba(37,99,235),width:1.6,radius:5,generalize:true};
-const make=(id:string,name:string,geometry:TemplateGeometry,description:string,paint:Partial<Style>):TemplatePreset=>({id,name,geometry,description,style:{...structuredClone(base),...paint}});
+const make=(id:string,name:string,geometry:TemplateGeometry,description:string,paint:Partial<Style>):TemplatePreset=>({id,name,geometry,description,category:'basic',style:{...structuredClone(base),...paint}});
 export const builtinTemplates:TemplatePreset[]=[
  make('point-simple','Контрастная точка','point','Круглый маркер', {point:rgba(30,99,219),radius:6}),
  make('point-square','Квадратный маркер','point','Компактный квадрат',{point:rgba(30,150,115),radius:6,symbol:{shape:'square',anchor:'center'}}),
@@ -15,6 +16,7 @@ export const builtinTemplates:TemplatePreset[]=[
  make('polygon-solid','Мягкая заливка','polygon','Цвет и контур',{fill:rgba(156,197,173,.76),stroke:rgba(41,104,75),width:1.5}),
  make('polygon-outline','Только контур','polygon','Прозрачная область',{fill:rgba(255,255,255,0),stroke:rgba(199,99,40),width:2.5}),
  make('polygon-hatch','Штриховка','polygon','Диагональный узор',{fill:rgba(241,220,171,.45),stroke:rgba(140,106,65),width:1,hatch:{color:rgba(140,106,65,.75),spacing:9,width:1,angle:45}}),
+ ...catalogTemplates,
 ];
 export function templateGeometry(value?:string):TemplateGeometry{
  const s=(value??'').toLowerCase();if(/^(multi)?point$/.test(s))return 'point';if(/^(multi)?linestring$/.test(s))return 'line';if(/^(multi)?polygon$/.test(s))return 'polygon';return 'any';
@@ -24,7 +26,7 @@ export function compatibleTemplate(t:Template,geometry:TemplateGeometry){
  return geometry==='any'||!t.geometry||t.geometry==='any'||geometry===t.geometry;
 }
 export function templateSearch(t:Template,query:string,localized:string){
- const key=query.trim().toLocaleLowerCase();return !key||[t.name,localized].some(v=>v.toLocaleLowerCase().includes(key));
+ const key=query.trim().toLocaleLowerCase();const p=t as Partial<TemplatePreset>;return !key||key.split(/\s+/).every(word=>[t.name,localized,p.englishName??'',p.id??'',p.description??'',p.category?templateCategories[p.category]:''].some(v=>v.toLocaleLowerCase().includes(word)));
 }
 export function templatePortable(s:Style){return !s.spatial_mask&&!s.pattern&&!s.point_asset;}
 export function validTemplateTitle(value:unknown):value is string {
