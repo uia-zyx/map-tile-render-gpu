@@ -119,7 +119,7 @@ See [the current regional example configuration](examples/README.md) for precise
 
 ### Optional AI
 
-AI styling is off by default. Configure a trusted local OpenAI-compatible provider on the server; see [AI documentation](docs/GIS_AGENT.md). Local browser configuration additionally requires explicit operator permission, and API-key retention in browser storage is opt-in. The project never stores that key. Review context before sending an external request, and review proposals before applying and saving. Never publish AI endpoints or credentials without appropriate access control.
+AI styling is off by default. Configure a trusted local OpenAI-compatible provider on the server; see [AI documentation](docs/GIS_AGENT.md). Local browser configuration requires explicit operator permission. API keys remain server-side (runtime memory or trusted server environment), never in browser/project storage; legacy browser retention is removed. An existing server key may be reused only for the identical fixed HTTPS destination. Review context before sending an external request, and review proposals before applying and saving. Never publish AI endpoints or credentials without appropriate access control.
 
 ## API
 

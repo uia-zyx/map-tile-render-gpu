@@ -1,8 +1,8 @@
-//! Embeddable single-vector-layer renderer. No HTTP server, database, or UI is
+//! Embeddable single-vector-layer and local vector composition renderer. No HTTP server, database, or UI is
 //! started. For project assets, source queries, composite recovery or WMS,
 //! use the deployed Studio HTTP API instead.
 use anyhow::{ensure, Result};
-pub use crate::{geometry::Style, tile::Tile};
+pub use crate::{blend::BlendMode, geometry::Style, tile::Tile};
 use crate::{geometry::Scene, gpu, cuda::CudaRaster};
 
 /// Explicit backend selection. There is no silent GPU-to-CPU substitution.
@@ -53,4 +53,36 @@ impl VectorScene {
     pub fn render_png(&self, tile: Tile, style: &Style, backend: Backend<'_>) -> Result<Vec<u8>> {
         gpu::png(&self.render_rgba(tile, style, backend)?)
     }
+}
+
+/// A local, already parsed layer in bottom-to-top paint order. The server
+/// API remains authoritative for managed projects, source queries and masks.
+pub struct CompositeLayer<'a> {
+    pub scene: &'a VectorScene,
+    pub style: &'a Style,
+    pub opacity: f32,
+    pub blend_mode: BlendMode,
+}
+
+/// Render a bounded local vector composition using the same straight-alpha
+/// blend operation as server PNG/WMS. GPU choice applies to geometry
+/// rasterization; composition remains the shared CPU operation.
+pub fn render_composite_rgba(tile: Tile, layers: &[CompositeLayer<'_>], mut backend: Backend<'_>) -> Result<Vec<u8>> {
+    ensure!((1..=128).contains(&layers.len()), "SDK composition requires 1..128 layers");
+    ensure!(Tile::new(tile.z,tile.x,tile.y)?==tile,"SDK expects ordinary XYZ tile");
+    let mut dst=vec![0;(crate::tile::SIZE*crate::tile::SIZE*4) as usize];
+    for layer in layers {
+        ensure!(layer.opacity.is_finite() && (0. ..=1.).contains(&layer.opacity), "invalid layer opacity");
+        let backend=match &mut backend {
+            Backend::Cpu=>Backend::Cpu,
+            Backend::Vulkan(device)=>Backend::Vulkan(&mut **device),
+            Backend::Cuda(device)=>Backend::Cuda(&mut **device),
+        };
+        let src=layer.scene.render_rgba(tile,layer.style,backend)?;
+        layer.blend_mode.rgba(&mut dst,&src,layer.opacity);
+    }
+    Ok(dst)
+}
+pub fn render_composite_png(tile: Tile, layers: &[CompositeLayer<'_>], backend: Backend<'_>) -> Result<Vec<u8>> {
+    gpu::png(&render_composite_rgba(tile,layers,backend)?)
 }

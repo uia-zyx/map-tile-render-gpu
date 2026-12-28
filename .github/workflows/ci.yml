@@ -242,6 +242,7 @@ jobs:
           test -n "$before_drawing" && test "$before_drawing" = "$after_drawing"
           echo 'HYBRID DRAWING DATABASE ORACLE PASS: original PostGIS rows and geometry digest unchanged'
           /usr/bin/python3 tests/ai_agent_project_tools_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
+          MAP_AI_TEST_SECURE_ONLY=1 /usr/bin/python3 tests/ai_agent_project_tools_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           /usr/bin/python3 tests/project_dem_http_smoke.py target/debug/map-tile-render-gpu
       - run: 'cargo test --locked --features ai-provider ai::'
       - run: 'cargo test --locked --features ai-provider ai_chat::'

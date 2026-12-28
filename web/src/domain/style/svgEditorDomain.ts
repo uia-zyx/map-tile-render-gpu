@@ -1,4 +1,5 @@
 /** Native editable SVG subset. Never inject an imported SVG into the DOM. */
+import {flattenIconPath} from "./svgPathImport";
 export type Point=[number,number];
 export type ShapeKind='rect'|'ellipse'|'line'|'path';
 export type Tool='select'|'circle'|ShapeKind;
@@ -157,4 +158,46 @@ export function parseEditableSvg(xml:string):Document{
  const clean=normalizeDocument(shapes);
  if(!clean||!clean.length)return rejected() as never;
  return clean;
+}
+
+/** Common flat icon subset: center in the canonical square artboard, preserving aspect
+ * ratio. Deliberately rejects unsupported markup rather than approximating curves,
+ * groups, links, effects, arcs, or multiple subpaths. Supported cubic/quadratic curves are converted to bounded editable vertices. Parsed SVG is never inserted into DOM. */
+export function parseFlatIconSvg(xml:string):Document {
+ const fail=():never=>{throw Error('SVG не входит в редактируемый набор. Откройте его как статическое изображение во вкладке загрузки.');};
+ if(new TextEncoder().encode(xml).length>MAX_SVG_BYTES||/[&]|<!|<\?/.test(xml))return fail();
+ const root=new DOMParser().parseFromString(xml,'image/svg+xml').documentElement,ns='http://www.w3.org/2000/svg';
+ if(root.localName!=='svg'||root.namespaceURI!==ns||!root.children.length||root.children.length>MAX_SHAPES)return fail();
+ if(Array.from(root.attributes).some(a=>!['xmlns','width','height','viewBox'].includes(a.name)))return fail();
+ const numeric=(text:string|null)=>{if(text===null||!/^[-+]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(text.trim()))return fail();const x=Number(text);if(!finite(x)||Math.abs(x)>1e6)return fail();return x;};
+ const list=(text:string)=>text.trim().split(/[\s,]+/).map(numeric);
+ const vb=list(root.getAttribute('viewBox')??'');
+ if(vb.length!==4||vb[2]<=0||vb[3]<=0)return fail();
+ // Width/height are only accepted when numeric and consistent with default aspect fitting.
+ for(const k of ['width','height'])if(root.hasAttribute(k)&&numeric(root.getAttribute(k))<=0)return fail();
+ const scale=EDGE/Math.max(vb[2],vb[3]),dx=(EDGE-vb[2]*scale)/2,dy=(EDGE-vb[3]*scale)/2;
+ const p=(x:number,y:number):Point=>[round((x-vb[0])*scale+dx),round((y-vb[1])*scale+dy)];
+ const paint=(v:string|null,defaultColor:string|null)=>{if(v===null)return defaultColor;if(v==='none')return null;if(!/^#[a-fA-F0-9]{3}(?:[a-fA-F0-9]{3})?$/.test(v))return fail();return v.length===4?'#'+v.slice(1).split('').map(x=>x+x).join(''):v;};
+ const result:Document=[];
+ for(const node of Array.from(root.childNodes)){
+  if(node.nodeType===3&&!(node.textContent??'').trim())continue;
+  if(node.nodeType!==1)return fail();
+  const e=node as Element,k=e.localName,coords:Record<string,string[]>={rect:['x','y','width','height'],circle:['cx','cy','r'],ellipse:['cx','cy','rx','ry'],line:['x1','y1','x2','y2'],polygon:['points'],polyline:['points'],path:['d']};
+  if(e.namespaceURI!==ns||e.childNodes.length||!Object.hasOwn(coords,k)||Array.from(e.attributes).some(a=>a.namespaceURI!==null||!['fill','stroke','stroke-width','stroke-linecap','stroke-linejoin',...coords[k]].includes(a.name)))return fail();
+  if(e.hasAttribute('stroke-linecap')&&e.getAttribute('stroke-linecap')!=='round'||e.hasAttribute('stroke-linejoin')&&e.getAttribute('stroke-linejoin')!=='round')return fail();
+  const stroke=paint(e.getAttribute('stroke'),null),fill=k==='line'?null:paint(e.getAttribute('fill'),'#000000');
+  // Do not change SVG default butt/miter stroke appearance on polylines or rectangles.
+  if(stroke&&((k==='line'||k==='polyline'||k==='path')&&e.getAttribute('stroke-linecap')!=='round'||['rect','polygon','polyline','path'].includes(k)&&e.getAttribute('stroke-linejoin')!=='round'))return fail();
+  const width=stroke?numeric(e.getAttribute('stroke-width')??'1')*scale:1;
+  const n=(name:string,def?:number)=>e.hasAttribute(name)?numeric(e.getAttribute(name)):def===undefined?fail():def;
+  let points:Point[],kind:ShapeKind;
+  if(k==='rect'){const x=n('x',0),y=n('y',0),w=n('width'),h=n('height');if(w<=0||h<=0)return fail();points=[p(x,y),p(x+w,y+h)];kind='rect';}
+  else if(k==='circle'||k==='ellipse'){const x=n('cx',0),y=n('cy',0),rx=n(k==='circle'?'r':'rx'),ry=k==='circle'?rx:n('ry');if(rx<=0||ry<=0)return fail();points=[p(x-rx,y-ry),p(x+rx,y+ry)];kind='ellipse';}
+  else if(k==='line'){points=[p(n('x1',0),n('y1',0)),p(n('x2',0),n('y2',0))];kind='line';}
+  else if(k==='path'){const converted=flattenIconPath(e.getAttribute('d')??'',p,MAX_PATH_POINTS);if(!converted||!converted.closed&&stroke&&fill)return fail();points=converted.points;if(converted.closed&&!fill)points.push(points[0]);kind='path';}
+  else{const values=list(e.getAttribute('points')??'');if(values.length%2||values.length<(k==='polygon'?6:4)||values.length>2*MAX_PATH_POINTS)return fail();points=[];for(let i=0;i<values.length;i+=2)points.push(p(values[i],values[i+1]));if(k==='polygon'&&!fill)points.push(points[0]);if(k==='polyline'&&fill)return fail();kind='path';}
+  const shape=normalizeShape({id:result.length+1,kind,points,angle:0,stroke,fill,width});
+  if(!shape)return fail();result.push(shape);
+ }
+ const clean=normalizeDocument(result);if(!clean?.length)return fail();return clean;
 }

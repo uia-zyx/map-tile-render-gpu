@@ -16,7 +16,9 @@ origin = 20037508.342789244
 span = 2 * origin / n
 west, north = -origin + x * span, origin - y * span
 ids = ['relief', 'shade', 'contours']
-modes = ['normal', 'multiply', 'screen', 'overlay', 'soft-light', 'darken', 'lighten']
+original_modes = ['normal', 'multiply', 'screen', 'overlay', 'soft-light', 'darken', 'lighten']
+new_modes = ['color-dodge','color-burn','hard-light','difference','exclusion','hue','saturation','color','luminosity']
+modes = new_modes+original_modes
 
 def request(base, path, method='GET', body=None):
     req = urllib.request.Request(base + path, method=method,
@@ -71,22 +73,46 @@ def b(mode,cb,cs):
         return cb+(2*cs-1)*(d-cb)
     if mode=='darken':return min(cb,cs)
     if mode=='lighten':return max(cb,cs)
+    if mode=='color-dodge':return 0 if cb==0 else 1 if cs==1 else min(1,cb/(1-cs))
+    if mode=='color-burn':return 1 if cb==1 else 0 if cs==0 else 1-min(1,(1-cb)/cs)
+    if mode=='hard-light':return 2*cb*cs if cs<=.5 else 1-2*(1-cb)*(1-cs)
+    if mode=='difference':return abs(cb-cs)
+    if mode=='exclusion':return cb+cs-2*cb*cs
     raise AssertionError(mode)
+
+def mixed_rgb(mode, cb, cs):
+    def lum(c):return sum(x*w for x,w in zip(c,(.3,.59,.11)))
+    def saturation(c):return max(c)-min(c)
+    def with_lum(c,target):
+        x=[v+target-lum(c) for v in c]; l=lum(x); lo,hi=min(x),max(x)
+        if lo<0:x=[l+(v-l)*l/(l-lo) for v in x]
+        if hi>1:x=[l+(v-l)*(1-l)/(hi-l) for v in x]
+        return x
+    def with_sat(c,target):
+        lo,mid,hi=sorted(range(3),key=lambda i:c[i]); x=[0.,0.,0.]
+        if c[hi]>c[lo]:x[mid]=(c[mid]-c[lo])*target/(c[hi]-c[lo]);x[hi]=target
+        return x
+    if mode=='hue':return with_lum(with_sat(cs,saturation(cb)),lum(cb))
+    if mode=='saturation':return with_lum(with_sat(cb,saturation(cs)),lum(cb))
+    if mode=='color':return with_lum(cs,lum(cb))
+    if mode=='luminosity':return with_lum(cb,lum(cs))
+    return [b(mode,d,s) for d,s in zip(cb,cs)]
 
 def pixel(dst,src,opacity,mode):
     sa,da=src[3]/255*opacity,dst[3]/255
     a=sa+da*(1-sa)
     if a==0:return (0,0,0,0)
     out=[]
-    for d,s in zip(dst[:3],src[:3]):
-        cb,cs=d/255,s/255
-        v=((1-sa)*da*cb+(1-da)*sa*cs+da*sa*b(mode,cb,cs))/a
+    backdrop=tuple(d/255 for d in dst[:3]); source=tuple(s/255 for s in src[:3])
+    mixed=mixed_rgb(mode,backdrop,source)
+    for cb,cs,overlap in zip(backdrop,source,mixed):
+        v=((1-sa)*da*cb+(1-da)*sa*cs+da*sa*overlap)/a
         out.append(math.floor(max(0,min(1,v))*255+.5))
     return (*out,math.floor(a*255+.5))
 
-def reference(a,s,v,mode):
+def reference(a,s,v,mode,contour_mode="overlay"):
     out=Image.new('RGBA',a.size)
-    out.putdata([pixel(pixel(d,r,.73,mode),c,.68,'overlay') for d,r,c in zip(a.getdata(),s.getdata(),v.getdata())])
+    out.putdata([pixel(pixel(d,r,.73,mode),c,.68,contour_mode) for d,r,c in zip(a.getdata(),s.getdata(),v.getdata())])
     return out
 
 def equal_alpha(a,b,tolerance=0):
@@ -113,6 +139,7 @@ def server(root):
             try:
                 health=json.loads(ok(base,'/healthz')[1])
                 assert health['style_features']['layer_blend']
+                assert set(health['style_features']['blend_modes'])==set(modes) and len(health['style_features']['blend_modes'])==16
                 break
             except OSError:time.sleep(.15)
         else:raise AssertionError('startup timeout')
@@ -145,19 +172,36 @@ with tempfile.TemporaryDirectory() as d:
         untouched=comp(base,scoped('b'),'MISS')
         equal_alpha(untouched,baseline)
         for mode in modes:
+            # The original in-memory PNG TTL is 30s. The expanded independent
+            # pixel oracle can take longer than that over sixteen modes. Prime
+            # B immediately before each A edit and require an actual HIT both
+            # before and after the edit, not a stale entry from a prior mode.
+            equal_alpha(comp(base,scoped('b')),untouched)
+            equal_alpha(comp(base,scoped('b'),'HIT'),untouched)
             draft=snapshot(base,'a')
             draft['nodes'][1]['blend_mode']=mode
             ok(base,scoped('a'),'PUT',draft)
             assert json.loads(ok(base,scoped('a')+'/layers')[1])[1]['blend_mode']==mode
             out=comp(base,scoped('a'),'MISS')
-            equal_alpha(out,reference(a,s,v,mode),1)
             equal_alpha(comp(base,scoped('a'),'HIT'),out)
             # Changing a mode changes only scoped composition; not the source
             # tile or other project's identity/cache.
             equal_alpha(tile(base,scoped('a'),'shade'),s)
             equal_alpha(comp(base,scoped('b'),'HIT'),untouched)
+            equal_alpha(out,reference(a,s,v,mode),1)
             results[mode]=out
-        assert len({im.tobytes() for im in results.values()})==len(modes)
+        # Preserve the old seven-mode non-aliasing guarantee. The DEM is
+        # grayscale, so its hue/saturation/color outcomes may legitimately
+        # coincide; independently test all new modes against a colored vector.
+        assert len({results[m].tobytes() for m in original_modes})==len(original_modes)
+        for mode in new_modes:
+            draft=snapshot(base,'a');draft['nodes'][1]['blend_mode']='normal';draft['nodes'][2]['blend_mode']=mode
+            ok(base,scoped('a'),'PUT',draft)
+            out=comp(base,scoped('a'),'MISS');equal_alpha(out,reference(a,s,v,'normal',mode),1)
+            equal_alpha(comp(base,scoped('a'),'HIT'),out)
+            for shared in (False,True):equal_alpha(aligned_wms(base,scoped('a'),shared),out)
+        draft=snapshot(base,'a');draft['nodes'][1]['blend_mode']='lighten';draft['nodes'][2]['blend_mode']='overlay'
+        ok(base,scoped('a'),'PUT',draft);equal_alpha(comp(base,scoped('a'),'MISS'),results['lighten'])
         # Native aligned WMS, with and without shared labels, and shared ZIP
         # must all match actual composed XYZ after saved blend changes.
         p=scoped('a')
@@ -203,24 +247,25 @@ with tempfile.TemporaryDirectory() as d:
                 page=browser.new_page(viewport={'width':1366,'height':850})
                 page.set_default_timeout(60000)
                 page.on('pageerror',lambda e: errors.append(str(e)))
-                page.goto(base+'/?project=a')
-                page.locator('#health[data-status=ok]').wait_for()
+                page.goto(base+'/?project=a&lang=ru')
+                page.locator('#health[data-status=ok]').wait_for(state='attached')
                 page.locator('.layer-name').filter(has_text='Отмывка').click()
                 summary=page.locator('.compact-inspector-section.composition-options > summary')
                 summary.wait_for(state='visible')
                 assert not summary.locator('..').evaluate('(e)=>e.open')
                 summary.click()
                 control=page.get_by_label('Режим смешивания',exact=True)
+                control.wait_for(state='visible')
                 assert control.is_visible()
                 assert control.input_value()=='lighten'
-                assert control.locator('option').count()==7
-                with page.expect_response(lambda r:r.request.method=='POST' and '/composite/' in r.url and r.status==200 and any(v.get('id')=='shade' and v.get('blend_mode')=='soft-light' for v in json.loads(r.request.post_data or '{}').get('layers',[])),timeout=90000) as preview:
-                    control.select_option('soft-light')
+                assert control.locator('option').count()==16
+                with page.expect_response(lambda r:r.request.method=='POST' and '/composite/' in r.url and r.status==200 and any(v.get('id')=='shade' and v.get('blend_mode')=='color-dodge' for v in json.loads(r.request.post_data or '{}').get('layers',[])),timeout=90000) as preview:
+                    control.select_option('color-dodge')
                 assert preview.value.headers.get('x-map-cache')=='MISS'
                 assert snapshot(base,'a')['nodes'][1]['blend_mode']=='lighten'
                 page.get_by_role('button',name='Сохранить настройки проекта',exact=True).click()
                 page.get_by_text('Настройки сохранены в проекте.',exact=False).wait_for()
-                assert snapshot(base,'a')['nodes'][1]['blend_mode']=='soft-light'
+                assert snapshot(base,'a')['nodes'][1]['blend_mode']=='color-dodge'
                 page.wait_for_function("document.querySelector('#tileStatus')?.innerText.includes('PNG') && /[1-9]\\d* получено/.test(document.querySelector('#tileStatus').innerText)")
                 assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
                 page.screenshot(path=str(shots/'layer-blend-desktop.png'))
@@ -228,8 +273,8 @@ with tempfile.TemporaryDirectory() as d:
                 page=browser.new_page(viewport={'width':390,'height':844},is_mobile=True,has_touch=True)
                 page.set_default_timeout(60000)
                 page.on('pageerror',lambda e:errors.append(str(e)))
-                page.goto(base+'/?project=a')
-                page.locator('#health[data-status=ok]').wait_for()
+                page.goto(base+'/?project=a&lang=ru')
+                page.locator('#health[data-status=ok]').wait_for(state='attached')
                 page.locator('#mobileToggle').click()
                 page.locator('.layer-name').filter(has_text='Отмывка').click()
                 summary=page.locator('.compact-inspector-section.composition-options > summary')
@@ -237,21 +282,22 @@ with tempfile.TemporaryDirectory() as d:
                 assert not summary.locator('..').evaluate('(e)=>e.open')
                 summary.click()
                 control=page.get_by_label('Режим смешивания',exact=True)
+                control.wait_for(state='visible')
                 assert control.is_visible()
-                assert control.input_value()=='soft-light'
+                assert control.input_value()=='color-dodge'
                 assert page.evaluate('document.documentElement.scrollWidth===innerWidth')
                 page.screenshot(path=str(shots/'layer-blend-mobile.png'))
                 browser.close()
             assert not errors,errors
     if dest:=os.getenv('MAP_BLEND_SCREENSHOT_DIR'):
         dest=pathlib.Path(dest);dest.mkdir(parents=True,exist_ok=True)
-        sheet=Image.new('RGB',(4*270,2*290),'#f5f7fa')
+        sheet=Image.new('RGB',(4*270,((len(results)+3)//4)*290+45),'#f5f7fa')
         draw=ImageDraw.Draw(sheet)
         for i,(mode,image) in enumerate(results.items()):
             left,top=(i%4)*270,(i//4)*290
             canvas=Image.new('RGBA',image.size,'white');canvas.alpha_composite(image)
             sheet.paste(canvas.convert('RGB'),(left+7,top+7))
             draw.text((left+7,top+267),mode,fill='black')
-        draw.text((3*270+7,290+7),'synthetic fixture RGB relief + DEM + contours\nActual server rendered z15 tiles',fill='black')
+        draw.text((7,((len(results)+3)//4)*290+7),'synthetic fixture RGB relief + DEM + contours — actual server rendered z15 tiles',fill='black')
         sheet.save(dest/'synthetic-layer-blends.png')
-print('PASS: actual mixed synthetic fixture source pixels; seven typed blend modes; alpha; scoped activation/cache isolation; WMS/ZIP parity; restart')
+print('PASS: actual mixed synthetic fixture source pixels; sixteen typed W3C blend modes; alpha; scoped activation/cache isolation; WMS/ZIP parity; restart')

@@ -4,7 +4,7 @@ Two separate supported entry points:
 
 | Interface | Runs where | Features |
 |---|---|---|
-| Rust native `map_tile_render_gpu::sdk` | In your own Rust process | reusable GeoJSON scenes, native XYZ PNG/RGBA, styles, CPU or explicit existing Vulkan/CUDA device |
+| Rust native `map_tile_render_gpu::sdk` | In your own Rust process | reusable GeoJSON scenes, native XYZ PNG/RGBA, local vector composition, styles, CPU or explicit existing Vulkan/CUDA device |
 | Python `rustmap_studio` | HTTP to a Studio server | project/style/source/layer management, catalog, query preview, asset upload, tile/composite/WMS PNG, diagnostics |
 
 ## Rust
@@ -35,8 +35,13 @@ Include `anyhow = "1"` if using the example's return type. From the repo run
 A reusable scene supports the engine's native geometry, labels and vector
 symbols, subject to existing font/geometry budgets. Data coordinates are WGS84
 lon/lat. The facade rejects project masks, external pattern/point assets and
-metatiles rather than silently dropping unsupported paint. For advanced
-project composition, DB, raster and relief use the service API.
+metatiles rather than silently dropping unsupported paint. For local bottom-to-top layers use `CompositeLayer { scene: &source,
+style: &style, opacity: 1.0, blend_mode: BlendMode::Normal }` and
+`render_composite_png(tile, &layers, Backend::Cpu)` (or RGBA). All 16 W3C
+source-over blend modes use the server's shared pixel compositor; local
+composition renders complete vector layers separately, not the server's
+globally shared label layout. Database, raster, managed assets and advanced
+project composition require the service API.
 
 Explicit GPU backends use an already initialized
 `gpu::Gpu` (Vulkan via asynchronous initialization) or `cuda::CudaRaster`.
@@ -73,3 +78,10 @@ Python SDK пока использует HTTP; для реализации на�
 потребуется отдельно собрать и проверить биндинги. Собственный код и SDK распространяются по MIT; сторонние данные, шрифты и
 библиотеки сохраняют свои лицензии. Публикация требует проверки имён
 пакетов, стороннего содержимого и прав владельца.
+
+### COG preparation
+
+Use `cargo build --bin rustmap-cog` for real local GeoTIFF → lossless COG
+preparation, or `map_tile_render_gpu::data::cog::prepare_local` in Rust.
+The Python SDK uses saved project source IDs: `start_cog`, `cog_status`,
+`cancel_cog`. See [COG preparation and bounds](../docs/cog-preparation.md).
