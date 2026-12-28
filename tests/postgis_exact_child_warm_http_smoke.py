@@ -1,4 +1,4 @@
-"""Actual immutable PostGIS exact z15 raw disk fallback + sixteen density shards.
+"""Actual immutable PostGIS exact z15 raw disk fallback + compact ancestor.
 The foreground z14 paint is never an eager parent query. Both freshly visible
 z22 paints and all four sibling regions survive cold restart without SQL.
 """
@@ -27,7 +27,7 @@ def wait(fn,timeout=40):
 def alpha(png):return Image.open(io.BytesIO(png)).convert('RGBA').getchannel('A').getbbox()
 x,y=xy(14,(37.6031,54.2031));west,north=ll(14,x,y);width=360/(1<<14)
 # Four independent visible child cores; the dense cluster is in the z14
-# 1200px halo AND all four z15 halos, but outside every z16 halo.
+# 1200px halo AND all four z15 halos, but outside the reduced z14 384px halo and every z16 halo.
 points=[ll(15,2*x+dx+.5,2*y+dy+.5) for dx in range(2) for dy in range(2)]
 dense=(west-width*1.8,ll(14,x+.5,y+.5)[1])
 def geom(p):return f"ST_Transform(ST_SetSRID(ST_MakePoint({p[0]},{p[1]}),4326),3857)"
@@ -69,8 +69,8 @@ try:
     def drained():
      p=health();return p if p['background_drained']>=1 else None
     p=wait(drained)
-    assert p['complete_blocks']==17 and p['loads_started']==22 and p['density_ledger_writes']==5,p
-    assert stats(True)-before==22,p
+    assert p['complete_blocks']==2 and p['loads_started']==7 and p['density_ledger_writes']==5,p
+    assert stats(True)-before==7,p
     assert p['background_attempt_limit']>=p['background_started']
     assert p['background_exact_started']==p['background_exact_completed']==p['background_exact_finished']==4 and p['background_exact_attempt_limit']>=4,p
     assert p['coverage']['complete'] is False,p  # the dense z14 raw block does not exist!
@@ -93,7 +93,7 @@ try:
     proc.terminate();proc.wait(10);env['MAP_POSTGIS_PARENT_ZOOM']='off';env['MAP_POSTGIS_EXACT_DISK']='0';env['MAP_POSTGIS_QUERY_CACHE_MODE']='off';proc=boot();before=stats()
     for (z,loc),expected in snapshots.items():assert tile(z,loc)[0]==expected,(z,loc,'exact independent SQL PNG')
     assert stats()>before
-    print('MANAGED EXACT CHILD WARM PASS: dense z14 and all four z15 parent blocks rejected; four exact raw z15 disk results, sixteen z16 shards, latent z22 alias; all 32 cold child PNGs zero SQL + independent byte exact; coarse coverage remains fallback',flush=True)
+    print('MANAGED EXACT CHILD WARM PASS: dense z14 and all four z15 parent blocks rejected; four exact raw z15 disk results, one compact z14 ancestor instead of sixteen z16 shards, latent z22 alias; all 32 cold child PNGs zero SQL + independent byte exact; coarse coverage remains fallback',flush=True)
    except BaseException:
     log.flush();log.seek(0);print(log.read()[-20000:],file=sys.stderr);raise
    finally:
