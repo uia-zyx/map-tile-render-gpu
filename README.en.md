@@ -3,7 +3,7 @@
 <p align="center">Rust · wgpu · CUDA · PostGIS · GDAL · OpenLayers · React</p>
 <p align="center"><a href="README.md">Русский README</a> · <a href="#quick-start">Quick start</a> · <a href="#regional-example">Regional example</a> · <a href="#workspace-guide">Workspace guide</a> · <a href="#api">API</a> · <a href="docs/CODE_LAYOUT.md">Code layout</a> · <a href="sdk/README.md">SDK</a></p>
 
-<p align="center"><img src="docs/showcase/topographic/sheets/tula-scale-sequence.gif" width="640" alt="Four real server-rendered Soviet-inspired sheets at 1:25,000 to 1:200,000"></p>
+<p align="center"><img src="docs/showcase/monaco/monaco-studio-workflow.gif" width="100%" alt="Real Studio views of Monaco imported into PostGIS"></p>
 
 The independent Rust engine combines thematic layers into one server-rendered PNG: vector geometry, imagery, rasters, hillshade, symbols and labels. Create a project in React Studio, connect data, design map styles without writing code, and export one region or an original framed print sheet. The engine does not need externally rendered basemap tiles to generate its own maps.
 
@@ -18,7 +18,13 @@ The independent Rust engine combines thematic layers into one server-rendered PN
 - Optional AI style proposals with explicit external-request controls, disabled by default.
 - Russian and English Studio interface and in-app guide; project titles, source data, attribution and map rendering are not automatically translated.
 
-The [Russian README gallery](README.md#галерея-картографических-листов) embeds 12 real 2000×2000 Tula sheets (Soviet, European and American-inspired designs at four scales) and actual WMS/Studio screenshots. These are independent civil styles, not official topographic maps. The historical Tula gallery predates the generic DEM workflow; it does not demonstrate terrain elevation for that source dataset. Original PNGs and projection/DPI values are recorded in the [gallery manifest](docs/showcase/topographic/sheets/manifest.json).
+## Real map showcase
+
+<p align="center"><a href="docs/showcase/monaco/monaco-style-overview.webp"><img src="docs/showcase/monaco/monaco-style-overview.webp" width="100%" alt="Three actual Monaco map styles"></a></p>
+
+Full-size screens (2560×1440): [topographic editor](docs/showcase/monaco/showcase-russian-topo-style-editor-z18.webp) · [city light](docs/showcase/monaco/showcase-city-light-ui-z17.webp) · [city night](docs/showcase/monaco/showcase-city-night-ui-z17.webp) · [live building fill edit](docs/showcase/monaco/showcase-city-light-building-fill-live-z18.webp) · [English UI](docs/showcase/monaco/showcase-russian-topo-english-z18.webp).
+
+Actual public Monaco OSM PBF imported into PostGIS (10,714 objects); the isolated CPU renderer produced the maps and Studio screens. Screenshots are 2560×1440; the animated sequence contains real settled UI states, not real-time video. DEM was disabled. © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), ODbL 1.0; extract by Geofabrik. [Source manifest](docs/showcase/monaco/source-manifest.json) · [Verified Tula sheet gallery and WMS detail](docs/showcase/topographic/README.md).
 
 ## Quick start
 

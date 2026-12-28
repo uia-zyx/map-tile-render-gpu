@@ -1,0 +1,261 @@
+{
+  "commit": "7295fb005fd8c7e175e89751800d4b946543272b",
+  "source": "https://download.geofabrik.de/europe/monaco-latest.osm.pbf",
+  "sha256": "e43e2a4d0cddb9bf21794cb8f27e12bcc0941a3fa4d57d507b3dfd555cf10f80",
+  "license": "Open Database License (ODbL) 1.0; © OpenStreetMap contributors",
+  "attribution": "https://www.openstreetmap.org/copyright",
+  "extract_provider": "Geofabrik public download server",
+  "location": "Monaco",
+  "center_lonlat": [
+    7.4237,
+    43.7384
+  ],
+  "terrain": "off; no DEM or invented contours",
+  "postgis": {
+    "generation": "856fc5cfd01b3383",
+    "points": 4297,
+    "lines": 4142,
+    "polygons": 2275
+  },
+  "renderer": "CPU isolated actual Docker example",
+  "views": [
+    {
+      "name": "showcase-russian-topo-native-z17.png",
+      "sha256": "9f58042599d89e98b90a9688f031d5908af146d4292344dd61ba9d7500e59957",
+      "size": [
+        512,
+        512
+      ],
+      "native_zoom": 17,
+      "layers": [
+        "paper-background",
+        "landuse",
+        "rural-settlement",
+        "green",
+        "forest",
+        "other-areas",
+        "water",
+        "coastline",
+        "buildings",
+        "minor-roads",
+        "paths",
+        "secondary-roads",
+        "admin-boundaries",
+        "major-roads",
+        "railways",
+        "barriers",
+        "misc-lines",
+        "streams",
+        "trees",
+        "local-poi",
+        "places",
+        "poi"
+      ],
+      "bbox_3857": [
+        826131.401706185,
+        5424888.77145553,
+        826742.8979324664,
+        5425500.267681811
+      ]
+    },
+    {
+      "name": "showcase-russian-topo-ui-z17.png",
+      "sha256": "801f5b716160fd20c8e28dfd5bae1ea0612ffe020b00d8f54356135c2830f153",
+      "locale": "ru",
+      "project": "showcase-russian-topo",
+      "zoom": 17,
+      "http_png_responses": 48,
+      "label": "Topographic · Monaco · z17",
+      "size": [
+        2560,
+        1440
+      ]
+    },
+    {
+      "name": "showcase-russian-topo-ui-z18.png",
+      "sha256": "1ef6e137cd7fd7156f31ce3f2b9e78e75fd8ee3fd5439ce5a0fd5d39b83bb32d",
+      "locale": "ru",
+      "project": "showcase-russian-topo",
+      "zoom": 18,
+      "http_png_responses": 52,
+      "label": "Topographic · actual zoom z18",
+      "size": [
+        2560,
+        1440
+      ]
+    },
+    {
+      "name": "showcase-russian-topo-style-editor-z18.png",
+      "sha256": "99319f304ec90066b0ef756311139ec59116f7247e759f9136f77d78f1eaac9c",
+      "locale": "ru",
+      "project": "showcase-russian-topo",
+      "zoom": 18,
+      "http_png_responses": 103,
+      "label": "Visible building layer • styling",
+      "size": [
+        2560,
+        1440
+      ]
+    },
+    {
+      "name": "showcase-russian-topo-english-z18.png",
+      "sha256": "6678df2532cc27e3d70e9f66ca5038b720a36168df08a64091d1c1bc0a3698d8",
+      "locale": "en",
+      "project": "showcase-russian-topo",
+      "zoom": 18,
+      "http_png_responses": 105,
+      "label": "English interface · z18",
+      "size": [
+        2560,
+        1440
+      ]
+    },
+    {
+      "name": "showcase-city-light-native-z17.png",
+      "sha256": "a19a69d41a07e7a7039d69a08f13e2d8adee98b490b8e99310e0846b99d144a9",
+      "size": [
+        512,
+        512
+      ],
+      "native_zoom": 17,
+      "layers": [
+        "paper-background",
+        "landuse",
+        "rural-settlement",
+        "green",
+        "forest",
+        "water",
+        "coastline",
+        "buildings",
+        "minor-roads",
+        "paths",
+        "secondary-roads",
+        "admin-boundaries",
+        "major-roads",
+        "railways",
+        "streams",
+        "places",
+        "poi"
+      ],
+      "bbox_3857": [
+        826131.401706185,
+        5424888.77145553,
+        826742.8979324664,
+        5425500.267681811
+      ]
+    },
+    {
+      "name": "showcase-city-light-ui-z17.png",
+      "sha256": "3340ee0650a17fa0fd86aaf537d29a538da60859567ac77ac7ee13061bcd3c12",
+      "locale": "en",
+      "project": "showcase-city-light",
+      "zoom": 17,
+      "http_png_responses": 48,
+      "label": "City light · Monaco · z17",
+      "size": [
+        2560,
+        1440
+      ]
+    },
+    {
+      "name": "showcase-city-light-ui-z18.png",
+      "sha256": "8970be2e44aa914c3f2cfb53cf03c1f1da5edd760600ea6f41ff3579b0d7586f",
+      "locale": "en",
+      "project": "showcase-city-light",
+      "zoom": 18,
+      "http_png_responses": 57,
+      "label": "City light · actual zoom z18",
+      "size": [
+        2560,
+        1440
+      ]
+    },
+    {
+      "name": "showcase-city-light-building-fill-live-z18.png",
+      "sha256": "d6e13a4fc0e84a82cf09311a212bc71e752e4b25aeb49c2004356774ee09c1ab",
+      "locale": "en",
+      "project": "showcase-city-light",
+      "zoom": 18,
+      "http_png_responses": 117,
+      "label": "Live building fill edit • actual PNG",
+      "size": [
+        2560,
+        1440
+      ]
+    },
+    {
+      "name": "showcase-city-night-native-z17.png",
+      "sha256": "b8dec0ab9586252e9ea2fd177db45667cb60bda8b6c3a6c23c8699bf073367d3",
+      "size": [
+        512,
+        512
+      ],
+      "native_zoom": 17,
+      "layers": [
+        "paper-background",
+        "landuse",
+        "rural-settlement",
+        "green",
+        "forest",
+        "water",
+        "coastline",
+        "buildings",
+        "minor-roads",
+        "paths",
+        "secondary-roads",
+        "admin-boundaries",
+        "major-roads",
+        "railways",
+        "streams",
+        "places",
+        "poi"
+      ],
+      "bbox_3857": [
+        826131.401706185,
+        5424888.77145553,
+        826742.8979324664,
+        5425500.267681811
+      ]
+    },
+    {
+      "name": "showcase-city-night-ui-z17.png",
+      "sha256": "9a5f8e6ec428128e1dba04125bfbcf750525984d4a8432e467d6b2c903f4245e",
+      "locale": "en",
+      "project": "showcase-city-night",
+      "zoom": 17,
+      "http_png_responses": 48,
+      "label": "City night · Monaco · z17",
+      "size": [
+        2560,
+        1440
+      ]
+    }
+  ],
+  "building_edit_diff_channels": 0.5463233184407918,
+  "building_edit_repeat_noise": 0.0810448005902365,
+  "native_style_pixel_differences": [
+    {
+      "a": "showcase-russian-topo-native-z17.png",
+      "b": "showcase-city-light-native-z17.png",
+      "changed_rgb_channel_fraction": 0.997290293375651
+    },
+    {
+      "a": "showcase-russian-topo-native-z17.png",
+      "b": "showcase-city-night-native-z17.png",
+      "changed_rgb_channel_fraction": 0.9986763000488281
+    },
+    {
+      "a": "showcase-city-light-native-z17.png",
+      "b": "showcase-city-night-native-z17.png",
+      "changed_rgb_channel_fraction": 0.9999478658040365
+    }
+  ],
+  "native_light_mean_luma": 0.8418261808507582,
+  "native_night_mean_luma": 0.29432102278167127,
+  "motion": {
+    "file": "monaco-studio-workflow.gif",
+    "frames": 8,
+    "duration_ms": 9600,
+    "note": "Edited sequence of real settled browser frames; actual zoom, layer selection, language, theme and paint actions, no synthetic map motion."
+  }
+}

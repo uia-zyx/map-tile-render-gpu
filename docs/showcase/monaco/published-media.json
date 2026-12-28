@@ -1,0 +1,83 @@
+{
+  "artifact_sha256": "7c77168ef02ab7cdd494027c1dc43e362a0358fb653f315a01f1974f7ed175cd",
+  "artifact": "https://github.com/uia-zyx/rust-map-studio/actions/runs/52249295274/artifacts/18031946845",
+  "source_commit": "7295fb005fd8c7e175e89751800d4b946543272b",
+  "media": [
+    {
+      "file": "showcase-russian-topo-style-editor-z18.webp",
+      "sha256": "83ea5d341c83f41ab34fa4960b5ee24f5c58e11f452c7e8b341ec3b643161f54",
+      "original": "showcase-russian-topo-style-editor-z18.png",
+      "original_sha256": "99319f304ec90066b0ef756311139ec59116f7247e759f9136f77d78f1eaac9c",
+      "size": [
+        2560,
+        1440
+      ]
+    },
+    {
+      "file": "showcase-city-light-building-fill-live-z18.webp",
+      "sha256": "15dc4f95df9b78f91e23caed7756f160e1634c964db45bc095edeb2a9c9a2617",
+      "original": "showcase-city-light-building-fill-live-z18.png",
+      "original_sha256": "d6e13a4fc0e84a82cf09311a212bc71e752e4b25aeb49c2004356774ee09c1ab",
+      "size": [
+        2560,
+        1440
+      ]
+    },
+    {
+      "file": "showcase-city-night-ui-z17.webp",
+      "sha256": "a34ce03f8d3f396d3d1000b7ca0488b57c03af82c8be076a635573d4f19f1635",
+      "original": "showcase-city-night-ui-z17.png",
+      "original_sha256": "9a5f8e6ec428128e1dba04125bfbcf750525984d4a8432e467d6b2c903f4245e",
+      "size": [
+        2560,
+        1440
+      ]
+    },
+    {
+      "file": "showcase-city-light-ui-z17.webp",
+      "sha256": "b11591035b2bc853a6a3af1a9dd1ce7dcc6efc520ce98f02a3d679f870b1936e",
+      "original": "showcase-city-light-ui-z17.png",
+      "original_sha256": "3340ee0650a17fa0fd86aaf537d29a538da60859567ac77ac7ee13061bcd3c12",
+      "size": [
+        2560,
+        1440
+      ]
+    },
+    {
+      "file": "showcase-russian-topo-english-z18.webp",
+      "sha256": "f9cea872bcb9396874ca923f0be64220f1c654213791bf0e8af112ae5d8c25d4",
+      "original": "showcase-russian-topo-english-z18.png",
+      "original_sha256": "6678df2532cc27e3d70e9f66ca5038b720a36168df08a64091d1c1bc0a3698d8",
+      "size": [
+        2560,
+        1440
+      ]
+    },
+    {
+      "file": "monaco-style-overview.webp",
+      "sha256": "a7fb124b7a5906a381c8fb8f88259b777bf9a1026279ca6e85cec9560a4102c4",
+      "size": [
+        2550,
+        601
+      ]
+    },
+    {
+      "file": "monaco-studio-workflow.gif",
+      "sha256": "1ed8d9e5af3f482f268634fc92691f717b46c82a0a5cf5b70deb16a59ceabeff",
+      "size": [
+        1280,
+        785
+      ],
+      "source_frames_zero_based": [
+        0,
+        2,
+        3,
+        4,
+        6,
+        7
+      ],
+      "source_gif_sha256": "79900147e52a808af2269722581522b6fd15542da2964db8b8042927838ca4f5",
+      "note": "Removed two transitional zoom frames, kept actual settled frames; no synthetic motion."
+    }
+  ]
+}

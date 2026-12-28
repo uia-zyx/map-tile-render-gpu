@@ -13,104 +13,31 @@
   <a href="sdk/README.md">SDK</a>
 </p>
 
-<p align="center"><img src="docs/showcase/topographic/sheets/tula-scale-sequence.gif" width="640" alt="Четыре реальные советские карты Тулы, от 1:25 000 до 1:200 000"></p>
+<p align="center"><img src="docs/showcase/monaco/monaco-studio-workflow.gif" width="100%" alt="Последовательность реальных экранов Studio с картой Монако"></p>
 
 Картографический движок самостоятельно собирает тематические слои в один PNG: векторную геометрию, снимки, растры, отмывку рельефа, условные знаки и подписи. В браузере можно создать проект, подключить данные, настроить стиль без кода и экспортировать выбранную область или полноценный печатный лист. Готовые внешние картографические тайлы для собственного рендера не требуются.
 
-| 12 реальных листов 2K | 58 зон Гаусса — Крюгера | До 10K одним PNG |
-| :---: | :---: | :---: |
-| 3 оформления · 4 масштаба | SK42 и GSK2011 | WMS и листы · CPU / wgpu |
-
 ## Галерея картографических листов
 
-Тульская область, реальные серверные рендеры текущей серии. Все двенадцать изображений имеют **2000 × 2000 px** и доступны прямо на странице. Нажмите на карту для открытия полного изображения. WebP сжат без потерь; оригинальные PNG с DPI и метаданными проекции доступны [в архиве проверочного прогона](https://github.com/uia-zyx/rust-map-studio/actions/runs/51765193657/artifacts/17843018514). [Манифест файлов и точных параметров](docs/showcase/topographic/sheets/manifest.json).
+Один источник данных, разные стили. Монако: реальный OSM PBF, импорт в PostGIS и серверный CPU-рендер. Нажмите на изображение для просмотра оригинального разрешения; демонстрация не включает DEM.
 
-Советский вариант использует фактическую разграфку Пулково 1942 / Гаусса — Крюгера (EPSG:28407), европейский и американский варианты здесь адаптированы к региону WGS 84 / UTM 37N (EPSG:32637). Это независимые гражданские оформления, не официальные листы картографических служб. В примере Тулы рельеф DEM пока не подключён.
+<p align="center"><a href="docs/showcase/monaco/monaco-style-overview.webp"><img src="docs/showcase/monaco/monaco-style-overview.webp" width="100%" alt="Три реально отрисованных оформления карты Монако"></a></p>
 
-### 1:25 000
+Открыть в полном разрешении (2560 × 1440): [топографический](docs/showcase/monaco/showcase-russian-topo-style-editor-z18.webp) · [светлая карта](docs/showcase/monaco/showcase-city-light-ui-z17.webp) · [тёмная карта](docs/showcase/monaco/showcase-city-night-ui-z17.webp) · [изменение заливки](docs/showcase/monaco/showcase-city-light-building-fill-live-z18.webp) · [English UI](docs/showcase/monaco/showcase-russian-topo-english-z18.webp).
 
-<table>
-<tr>
-<td width="33%" valign="top"><a href="docs/showcase/topographic/sheets/soviet-25000.webp"><img src="docs/showcase/topographic/sheets/soviet-25000.webp" alt="Советский картографический лист Тулы 1:25000, 2000×2000" width="100%"></a><br><strong>Советский</strong><br>N-37-64-А-г · 97 DPI</td>
-<td width="33%" valign="top"><a href="docs/showcase/topographic/sheets/european-25000.webp"><img src="docs/showcase/topographic/sheets/european-25000.webp" alt="Европейский картографический лист Тулы 1:25000, 2000×2000" width="100%"></a><br><strong>Европейский</strong><br>Метрический · 300 DPI</td>
-<td width="33%" valign="top"><a href="docs/showcase/topographic/sheets/american-25000.webp"><img src="docs/showcase/topographic/sheets/american-25000.webp" alt="Американский картографический лист Тулы 1:25000, 2000×2000" width="100%"></a><br><strong>Американский</strong><br>7,5′ · 65 DPI</td>
-</tr>
-</table>
-
-### 1:50 000
-
-<table>
-<tr>
-<td width="33%" valign="top"><a href="docs/showcase/topographic/sheets/soviet-50000.webp"><img src="docs/showcase/topographic/sheets/soviet-50000.webp" alt="Советский картографический лист Тулы 1:50000, 2000×2000" width="100%"></a><br><strong>Советский</strong><br>N-37-64-А · 96 DPI</td>
-<td width="33%" valign="top"><a href="docs/showcase/topographic/sheets/european-50000.webp"><img src="docs/showcase/topographic/sheets/european-50000.webp" alt="Европейский картографический лист Тулы 1:50000, 2000×2000" width="100%"></a><br><strong>Европейский</strong><br>Метрический · 300 DPI</td>
-<td width="33%" valign="top"><a href="docs/showcase/topographic/sheets/american-50000.webp"><img src="docs/showcase/topographic/sheets/american-50000.webp" alt="Американский картографический лист Тулы 1:50000, 2000×2000" width="100%"></a><br><strong>Американский</strong><br>Метрический · 300 DPI</td>
-</tr>
-</table>
-
-### 1:100 000
-
-<table>
-<tr>
-<td width="33%" valign="top"><a href="docs/showcase/topographic/sheets/soviet-100000.webp"><img src="docs/showcase/topographic/sheets/soviet-100000.webp" alt="Советский картографический лист Тулы 1:100000, 2000×2000" width="100%"></a><br><strong>Советский</strong><br>N-37-64 · 97 DPI</td>
-<td width="33%" valign="top"><a href="docs/showcase/topographic/sheets/european-100000.webp"><img src="docs/showcase/topographic/sheets/european-100000.webp" alt="Европейский картографический лист Тулы 1:100000, 2000×2000" width="100%"></a><br><strong>Европейский</strong><br>Метрический · 300 DPI</td>
-<td width="33%" valign="top"><a href="docs/showcase/topographic/sheets/american-100000.webp"><img src="docs/showcase/topographic/sheets/american-100000.webp" alt="Американский картографический лист Тулы 1:100000, 2000×2000" width="100%"></a><br><strong>Американский</strong><br>30′×60′ · 64 DPI</td>
-</tr>
-</table>
-
-### 1:200 000
-
-<table>
-<tr>
-<td width="33%" valign="top"><a href="docs/showcase/topographic/sheets/soviet-200000.webp"><img src="docs/showcase/topographic/sheets/soviet-200000.webp" alt="Советский картографический лист Тулы 1:200000, 2000×2000" width="100%"></a><br><strong>Советский</strong><br>N-37-XIV · 96 DPI</td>
-<td width="33%" valign="top"><a href="docs/showcase/topographic/sheets/european-200000.webp"><img src="docs/showcase/topographic/sheets/european-200000.webp" alt="Европейский картографический лист Тулы 1:200000, 2000×2000" width="100%"></a><br><strong>Европейский</strong><br>Метрический · 300 DPI</td>
-<td width="33%" valign="top"><a href="docs/showcase/topographic/sheets/american-200000.webp"><img src="docs/showcase/topographic/sheets/american-200000.webp" alt="Американский картографический лист Тулы 1:200000, 2000×2000" width="100%"></a><br><strong>Американский</strong><br>Метрический · 300 DPI</td>
-</tr>
-</table>
-
-Индексные листы сохраняют географические границы и физический масштаб; фактический DPI рассчитывается, если исходно выбранное разрешение недостаточно для запрошенного DPI. У произвольного метрического листа сохраняется выбранный DPI. Студия показывает эти параметры до экспорта.
+[Листы Тульской области 2K и детали экспорта](docs/showcase/topographic/README.md) · [Манифест реального источника](docs/showcase/monaco/source-manifest.json).
 
 ## Единый WMS
 
-<table>
-<tr>
-<td width="65%" valign="top"><a href="docs/showcase/topographic/wms/gsk2011-wms-2000.webp"><img src="docs/showcase/topographic/wms/gsk2011-wms-2000.webp" width="100%" alt="Обзор реального WMS 10000×10000, уменьшенный до 2000×2000"></a><br><strong>Одна область · один PNG</strong><br>Просмотр 2K из оригинала 10K.</td>
-<td width="35%" valign="top"><a href="docs/showcase/topographic/wms/gsk2011-native-detail.webp"><img src="docs/showcase/topographic/wms/gsk2011-native-detail.webp" width="100%" alt="Фрагмент исходного WMS PNG в родном разрешении"></a><br><strong>Фрагмент оригинала</strong><br>Без масштабирования.</td>
-</tr>
-</table>
-
-Реальный WMS-экспорт Тулы **10 000 × 10 000**, ГСК-2011 / Гаусса — Крюгера, зона 7 (EPSG:20907), отработал на CPU за 422,27 с в проверочном CI-прогоне. Для этого запроса использовано 1806 исходных тайлов z20, один ответ PNG 8 008 519 байт. Это измерение конкретной карты, не гарантия скорости на произвольном оборудовании. [Оригинал 10K и все листы](https://github.com/uia-zyx/rust-map-studio/actions/runs/51765193657/artifacts/17843018514).
-
-В Studio: **Экспорт → WMS / XYZ** → выделить область → выбрать систему координат и зону → указать ширину/высоту → проверить план → скачать PNG. Сервер сам вычисляет координатные границы и порядок осей для WMS 1.1.1/1.3.0; пересечение несовместимой зоны отклоняется. Размер до 10K доступен только при подтверждённой сервером расширенной возможности, иначе действует безопасный прежний предел.
+XYZ-тайлы и WMS из собственных источников, единый PNG с выбранными слоями. Листы с рамкой и координатной сеткой, проекции и масштаб, до 10K при поддержке сервером. [Примеры и параметры проверенных WMS/листов](docs/showcase/topographic/README.md#единый-wms).
 
 ## Студия
 
-<p align="center"><img src="docs/showcase/topographic/ui/studio-workflow.gif" width="100%" alt="Последовательность шести реальных экранов редактора: стили, лист, расчёт, WMS, SVG и гид"></p>
+<p align="center"><a href="docs/showcase/monaco/showcase-russian-topo-style-editor-z18.webp"><img src="docs/showcase/monaco/showcase-russian-topo-style-editor-z18.webp" width="100%" alt="Работающая Studio и реальная карта Монако z18"></a></p>
 
-Последовательность снята с работающей React Studio в Chromium, с настоящим Rust CPU-сервером и демонстрационными геоданными. Это анимированная подборка реальных состояний интерфейса, не запись действий пользователя. Скриншоты интерфейса используют тестовый набор слоёв; карты Тулы выше отрисованы на реальных региональных данных.
+Демонстрация на 10 714 импортированных объектах PostGIS: 4 297 точек, 4 142 линии, 2 275 полигонов. Экранные снимки 2560 × 1440, последовательность состояний интерфейса — не запись в реальном времени. На z18 проверено реальное редактирование цвета зданий с новым серверным PNG. Снимки относятся к проверочному коммиту, указанному в манифесте.
 
-<table>
-<tr>
-<td width="50%" valign="top"><a href="docs/showcase/topographic/ui/style-categories-desktop.webp"><img src="docs/showcase/topographic/ui/style-categories-desktop.webp" width="100%" alt="Реальный редактор стилевых категорий"></a><br><strong>Стили без кода</strong><br>Категории заливки, фильтры, редактирование слоёв.</td>
-<td width="50%" valign="top"><a href="docs/showcase/topographic/ui/sheet-template-desktop.webp"><img src="docs/showcase/topographic/ui/sheet-template-desktop.webp" width="100%" alt="Три формата картографического листа в студии"></a><br><strong>Картографический лист</strong><br>Три оформления и параметры экспорта.</td>
-</tr>
-<tr>
-<td width="50%" valign="top"><a href="docs/showcase/topographic/ui/sheet-plan-desktop.webp"><img src="docs/showcase/topographic/ui/sheet-plan-desktop.webp" width="100%" alt="Подтверждённый сервером план картографического листа"></a><br><strong>Проверенный план листа</strong><br>Границы, CRS, фактическое разрешение и масштаб.</td>
-<td width="50%" valign="top"><a href="docs/showcase/topographic/ui/wms-projected-gsk2011-desktop.webp"><img src="docs/showcase/topographic/ui/wms-projected-gsk2011-desktop.webp" width="100%" alt="Подтверждённая зона ГСК-2011 и вывод одного PNG"></a><br><strong>Один WMS PNG</strong><br>Проверенная зона, BBOX и скачивание.</td>
-</tr>
-<tr>
-<td width="50%" valign="top"><a href="docs/showcase/topographic/ui/vertex-editor-desktop.webp"><img src="docs/showcase/topographic/ui/vertex-editor-desktop.webp" width="100%" alt="Модальный редактор SVG и инструменты вершин"></a><br><strong>Редактор SVG</strong><br>Редактирование формы, узлов и узоров.</td>
-<td width="50%" valign="top"><a href="docs/showcase/topographic/ui/guide-desktop.webp"><img src="docs/showcase/topographic/ui/guide-desktop.webp" width="100%" alt="Встроенный интерактивный гид студии"></a><br><strong>Интерактивный гид</strong><br>Пошаговые инструкции и переходы к инструментам.</td>
-</tr>
-</table>
-
-<table>
-<tr>
-<td width="50%" align="center"><a href="docs/showcase/topographic/ui/sheet-template-mobile.webp"><img src="docs/showcase/topographic/ui/sheet-template-mobile.webp" width="290" alt="Мобильная студия: выбор формата листа"></a><br><strong>Мобильный экран</strong></td>
-<td width="50%" align="center"><a href="docs/showcase/topographic/ui/sheet-gsk2011-index-mobile.webp"><img src="docs/showcase/topographic/ui/sheet-gsk2011-index-mobile.webp" width="290" alt="Мобильная студия: серверный план индексного листа ГСК-2011"></a><br><strong>Индексный лист ГСК-2011</strong></td>
-</tr>
-</table>
-
-[Реальные скриншоты проверки](https://github.com/uia-zyx/rust-map-studio/actions/runs/51772803058/artifacts/17842744087) · [манифест изображений](docs/showcase/topographic/ui/manifest.json).
+© [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), ODbL 1.0; исходный региональный PBF — Geofabrik. [Подтверждённые параметры и хеши](docs/showcase/monaco/published-media.json).
 
 ## Что умеет движок
 
