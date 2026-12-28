@@ -103,9 +103,13 @@ with sync_playwright() as pw:
         layer=next(l for l in js("/api/projects/"+project+"/layers") if l["id"]=="buildings")
         assert layer["visible"] and layer["opacity"]>0 and layer["min_zoom"]<=z<=layer["max_zoom"],layer
         page.locator('[data-node-id="buildings"] .layer-name').click()
-        page.locator(".selected-title h2").wait_for()
-        assert page.locator(".selected-title h2").inner_text()==layer["title"],(project,layer["title"])
-        assert page.locator(".style-editor .block-heading").count()>0
+        # Selection commits before the asynchronous catalog geometry lookup.
+        # Wait for the selected title AND actual visible polygon editor, not
+        # the previous title or the transient geometry-resolution placeholder.
+        page.wait_for_function("title=>document.querySelector('.selected-title h2')?.textContent === title",arg=layer["title"])
+        heading=page.locator(".style-editor .block-heading").filter(has_text=re.compile(r"Полигоны|Polygons"))
+        heading.wait_for(state="visible",timeout=120000)
+        assert heading.count()==1 and page.locator(".selected-title h2").inner_text()==layer["title"],(project,layer["title"])
         # The layer tree is scrolled to an actual visible building leaf, not
         # the overview background hidden at this zoom.
         return layer
@@ -133,6 +137,7 @@ with sync_playwright() as pw:
             # Make an actual style edit through the color picker, apply the
             # draft, and show a verified new server PNG. No screenshot paint.
             fill=page.locator(".style-editor .color-field input[type=color]").first
+            fill.wait_for(state="visible")
             assert fill.is_visible()
             old=image_now()
             page.wait_for_timeout(200)
