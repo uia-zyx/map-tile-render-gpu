@@ -1,0 +1,208 @@
+"""Actual production React+Chromium UI contract using explicit synthetic HTTP fixture.
+Does not certify native PostGIS, DEM, exports or hardware rendering. Hosted
+workspace/browser integration tests separately exercise actual native APIs.
+Run: npm run build --prefix web; CHROME_BINARY=... python web/tests/ui_audit_browser.py
+"""
+from playwright.sync_api import sync_playwright
+from PIL import Image,ImageDraw
+from io import BytesIO
+from pathlib import Path
+from http.server import SimpleHTTPRequestHandler,ThreadingHTTPServer
+from urllib.parse import urlparse
+from threading import Thread
+import json,os,copy
+dist=Path(__file__).resolve().parents[1]/'dist'
+class Static(SimpleHTTPRequestHandler):
+ def __init__(self,*a,**kw):super().__init__(*a,directory=str(dist),**kw)
+ def do_GET(self):
+  if urlparse(self.path).path in ('/studio','/'):self.path='/index.html'
+  return super().do_GET()
+ def log_message(self,*a):pass
+server=ThreadingHTTPServer(('127.0.0.1',0),Static);Thread(target=server.serve_forever,daemon=True).start()
+base=f'http://127.0.0.1:{server.server_port}'
+out=Path(os.environ.get('MAP_TEST_SCREENSHOTS','/tmp/rustmap-ui-audit'));out.mkdir(parents=True,exist_ok=True)
+baseline=os.environ.get('MAP_UI_BASELINE')=='1'
+style=dict(fill=[.54,.72,.44,.8],stroke=[.18,.25,.23,1],point=[.38,.22,.11,1],width=1.5,radius=5,generalize=True)
+layerdefs=[('land','Земная поверхность','Polygon','postgis'),('roads','Дороги','LineString','postgis'),('places','Населённые пункты','Point','postgis'),('photo','Снимок','Raster','raster')]
+layers=[dict(id=id,title=title,kind=kind,geometry_type=typ,style=copy.deepcopy(style) if kind!='raster' else None,min_zoom=0,max_zoom=22,visible=True,opacity=1,source_id='fixture-db',table_id=id,queryable=True,attributes_queryable=True,field_hints=[{'name':'name','types':['String']},{'name':'category','types':['String']}]) for id,title,typ,kind in layerdefs]
+sources=[dict(kind='configured',id='source-'+l['id'],layer_id=l['id']) for l in layers]
+nodes=[dict(kind='layer',id=l['id'],title=l['title'],source_id='source-'+l['id'],style=copy.deepcopy(style),visible=True,opacity=1,min_zoom=0,max_zoom=22) for l in layers]
+project=dict(title='Проверка интерфейса',view={'lon':37.6,'lat':55.75,'zoom':14},sources=sources,nodes=nodes)
+tables=[dict(id=id,schema='fixture',table=id,geometry_column='geom') for id,_,_,kind in layerdefs if kind=='postgis']
+catalog=dict(sources=[dict(id='fixture-db',title='Тестовая база',tables=tables)],trees=[])
+features={k:True for k in ('raster_display','style_expressions','symbol_passes','polygon_fills','linked_styles','project_palettes','labels','curved_labels','dash','casing','symbol','hatch','pattern','point_asset','point_outline','feature_fill','spatial_mask','civil_symbols','shared_overlap','composite_batch','composite_preview','partial_composite','layer_blend','vector_mvt','road_network','line_grade','line_options')}
+features.update(max_composite_layers=32,max_shared_layers=32)
+health=dict(status='ok',backend='cpu',adapter='CPU fixture',gpu_available=False,view=project['view'],style_features=features,attribution='Synthetic UI fixture — not a surveyed map')
+columns=[dict(name='name',pg_type='text',kind='text',nullable=True,operators=['eq','ne','is_null','is_not_null']),dict(name='category',pg_type='text',kind='text',nullable=False,operators=['eq','ne','is_null','is_not_null']),dict(name='height',pg_type='float8',kind='number',nullable=True,operators=['eq','ne','lt','lte','gt','gte','is_null','is_not_null'])]
+png=Image.new('RGBA',(256,256),(237,238,216,255));draw=ImageDraw.Draw(png);draw.polygon([(0,30),(180,0),(255,100),(210,155),(80,95),(0,150)],fill=(180,199,151,255));draw.line([(0,220),(190,50),(255,40)],fill=(247,233,200,255),width=10);b=BytesIO();png.save(b,format='PNG');png=b.getvalue()
+calls=[]
+state=copy.deepcopy(project)
+fail_layers=False
+fail_projects=False
+def route(r):
+ global state
+ q=r.request;u=urlparse(q.url);path=u.path
+ if u.netloc!=urlparse(base).netloc:r.abort();return
+ prefix='/api/projects/audit';rest=path[len(prefix):] if path.startswith(prefix) else path
+ if path=='/api/projects':
+  if fail_projects:r.fulfill(status=503,json={});return
+  r.fulfill(json={'enabled':True,'projects':[{'id':'audit','title':project['title']}],'presets':[]});return
+ if path==prefix:
+  if q.method=='PUT':state=q.post_data_json;calls.append(('PUT',copy.deepcopy(state)))
+  r.fulfill(json={'id':'audit','active':state,'applied':True,'revision':'a'*64});return
+ if rest=='/healthz':r.fulfill(json=health);return
+ if rest=='/layers':
+  if fail_layers:r.fulfill(status=503,json={});return
+  data=[]
+  for l in layers:
+   n=next((x for x in state['nodes'] if x['id']==l['id']),None)
+   if n:data.append({**l,**{'style':n['style'] if l['kind']!='raster' else None,'title':n['title'],'filter':n.get('filter')}})
+  r.fulfill(json=data);return
+ if rest=='/available-sources':r.fulfill(json={'configured':layers,'catalog':catalog,'manual_sql':True});return
+ if rest=='/assets':r.fulfill(json={'assets':[]});return
+ if rest=='/api/catalog':r.fulfill(json=catalog);return
+ if rest.startswith(('/catalog/fixture-db/','/api/catalog/fixture-db/')):
+  id=rest.rsplit('/',1)[1]
+  if id in ['land','roads','places']:
+   l=next(x for x in layers if x['id']==id)
+   r.fulfill(json=dict(id=id,schema='fixture',table=id,geometry_column='geom',geometry_type=l['geometry_type'],srid=3857,columns=columns));return
+ if rest.startswith('/composite/') or rest.startswith('/tiles/'):
+  if q.method=='POST':calls.append(('PNG',q.post_data_json))
+  r.fulfill(body=png,content_type='image/png');return
+ if rest.startswith('/manual-query/validate'):
+  calls.append(('SQL',q.post_data_json));r.fulfill(json={'executed':False,'filter':{'op':'eq','column':'name','value':'Fixture'},'template':{'sql':'SELECT * FROM fixture.places WHERE name=$1'}});return
+ if rest.startswith(('/ai/','/wms/','/exports/','/history','/metatiles/','/patterns','/drawings','/features','/legend','/places/','/search','/terrain','/symbols','/api/')) or path.startswith('/api/'):r.fulfill(status=404,json={});return
+ r.continue_()
+def overflow(p):
+ return p.evaluate("""()=>({doc:document.documentElement.scrollWidth-document.documentElement.clientWidth, mobile:(()=>{const el=document.querySelector('.map-mobile-bottom');if(!el||getComputedStyle(el).display==='none')return 0; const b=el.getBoundingClientRect();return Math.max(0,-b.left,b.right-innerWidth)})(), top:(()=>{const el=document.querySelector('.topbar-right');const b=el.getBoundingClientRect();return Math.max(0,b.right-innerWidth)})()})""")
+with sync_playwright() as pw:
+ browser=pw.chromium.launch(executable_path=os.environ.get('CHROME_BINARY','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage'])
+ for width,height,lang,theme in [(1440,900,'ru','dark'),(1024,700,'en','light'),(390,844,'ru','dark'),(320,640,'en','light'),(768,430,'en','dark')]:
+  state=copy.deepcopy(project);calls.clear()
+  c=browser.new_context(viewport={'width':width,'height':height},color_scheme=theme);c.route('**/*',route);p=c.new_page();errors=[];p.on('pageerror',lambda e:errors.append(str(e)))
+  p.goto(f'{base}/studio?project=audit&lang={lang}');p.locator('#health[data-status=ok]').wait_for(state='attached');p.locator('.selected-title h2').wait_for(state='attached');p.wait_for_timeout(250)
+  print('map',width,height,lang,overflow(p),flush=True)
+  p.screenshot(path=str(out/f'{width}-map.png'))
+  if not baseline:
+   assert max(overflow(p).values())<=1,(width,overflow(p))
+   if width<851:
+    assert p.evaluate("()=>{const toolbar=document.querySelector('.map-mobile-bottom').getBoundingClientRect();return ['.map-attribution','.ol-scale-line','.map-coords'].every(sel=>{const el=document.querySelector(sel);if(!el)return true;const r=el.getBoundingClientRect();return r.bottom<=toolbar.top+1||r.top>=toolbar.bottom-1})}"),'mobile toolbar obscures map attribution/scale'
+  if width<851:p.locator('#mobileToggle').click()
+  p.locator('[data-node-id="places"] .layer-name').click()
+  p.locator('.style-editor').wait_for();p.screenshot(path=str(out/f'{width}-point-editor.png'))
+  if not baseline:
+   assert p.locator('.style-editor .block-heading').filter(has_text='Точки' if lang=='ru' else 'Points').count()==1
+   assert not p.locator('.style-editor .block-heading').filter(has_text='Полигоны' if lang=='ru' else 'Polygons').count()
+  if not baseline and width==1440:
+   # Different geometry types show only their actual paint controls, while
+   # attribute/drawing and implementation-dependent controls stay available.
+   for layer,heading,excluded in [('land','Полигоны','Точки'),('roads','Линии и границы','Полигоны')]:
+    p.locator(f'[data-node-id="{layer}"] .layer-name').click()
+    p.locator('.style-editor .block-heading').filter(has_text=heading).wait_for()
+    assert p.locator('.style-editor .block-heading').filter(has_text=excluded).count()==0
+   p.locator('[data-node-id="photo"] .layer-name').click()
+   p.get_by_text('Параметры снимка или рельефа — в свойствах слоя.').wait_for()
+   assert p.get_by_role('button',name='Фильтр данных').count()==0
+   p.locator('[data-node-id="places"] .layer-name').click()
+   p.get_by_role('button',name='Галерея шаблонов').click()
+   gallery=p.locator('dialog.style-template-modal[open]');gallery.wait_for()
+   gallery.get_by_label('Поиск шаблонов').fill('zz-unmatched')
+   gallery.get_by_role('button',name='Закрыть',exact=True).click()
+   p.get_by_role('button',name='Гид и документация').click()
+   g=p.locator('dialog.studio-guide[open]');g.wait_for()
+   g.get_by_label('Поиск по гиду').fill('GeoJSON')
+   g.get_by_role('button',name='Закрыть гид').click()
+   p.get_by_role('button',name='Условные знаки').click()
+   p.locator('dialog.map-tool-dialog[open]').wait_for()
+   p.get_by_role('button',name='Закрыть инструмент карты').click()
+   p.get_by_role('button',name='Рельеф карты').click()
+   p.locator('dialog.map-tool-dialog[open]').wait_for()
+   p.get_by_role('button',name='Закрыть инструмент карты').click()
+   p.get_by_role('button',name='Объекты карты',exact=True).click()
+   p.locator('.object-inspector').wait_for()
+   p.get_by_role('button',name='Закрыть объекты карты').click()
+   # Actual query input, visual->manual conversion, before/after cancellation,
+   # and exact typed payload passing through the frontend HTTP entrypoint.
+   p.get_by_role('button',name='Фильтр данных').click()
+   dialog=p.locator('dialog.focused-node-modal[open]')
+   dialog.get_by_label('Атрибут фильтра',exact=True).select_option('name')
+   dialog.get_by_label('Значение фильтра',exact=True).fill('Fixture')
+   assert dialog.get_by_text('Изменения условий не применены.').is_visible()
+   p.once('dialog',lambda msg:msg.dismiss())
+   dialog.get_by_role('button',name='Закрыть',exact=True).click()
+   assert dialog.is_visible() and dialog.get_by_label('Значение фильтра',exact=True).input_value()=='Fixture'
+   dialog.get_by_role('button',name='SQL-WHERE вручную',exact=True).click()
+   assert 'Fixture' in dialog.get_by_label('SQL-WHERE вручную',exact=True).input_value()
+   dialog.get_by_role('button',name='Проверить SQL-WHERE').click()
+   dialog.get_by_text('Проверено. Исходный SQL не выполнялся.').wait_for()
+   dialog.get_by_role('button',name='Применить фильтр к карте').click()
+   dialog.wait_for(state='detached')
+   expected=next(n for n in state['nodes'] if n['id']=='places')
+   assert expected['filter']=={'op':'eq','column':'name','value':'Fixture'}
+   # Explicitly discarded invalid visual input must not return after switching
+   # back from manual SQL. Cancelling the confirmation keeps the invalid draft.
+   p.get_by_role('button',name='Фильтр данных').click()
+   dialog=p.locator('dialog.focused-node-modal[open]')
+   dialog.get_by_label('Атрибут фильтра',exact=True).select_option('height')
+   dialog.get_by_text('Введите корректное число.').wait_for()
+   p.once('dialog',lambda msg:msg.dismiss())
+   dialog.get_by_role('button',name='SQL-WHERE вручную',exact=True).click()
+   assert dialog.get_by_label('Атрибут фильтра',exact=True).input_value()=='height'
+   assert dialog.get_by_text('Введите корректное число.').is_visible()
+   p.once('dialog',lambda msg:msg.accept())
+   dialog.get_by_role('button',name='SQL-WHERE вручную',exact=True).click()
+   assert 'Fixture' in dialog.get_by_label('SQL-WHERE вручную',exact=True).input_value()
+   dialog.get_by_role('button',name='Конструктор',exact=True).click()
+   assert dialog.get_by_label('Атрибут фильтра',exact=True).input_value()=='name'
+   assert dialog.get_by_label('Значение фильтра',exact=True).input_value()=='Fixture'
+   assert not dialog.get_by_text('Изменения условий не применены.').count()
+   dialog.get_by_role('button',name='Закрыть',exact=True).click()
+   dialog.wait_for(state='detached')
+   p.locator('.style-editor').wait_for()
+   p.get_by_role('button',name='Фильтр отображения').click()
+   display=p.locator('dialog.feature-filter-dialog[open]')
+   assert display.get_by_role('button',name='Удалить фильтр').is_disabled()
+   display.get_by_label('Поле выражения',exact=True).select_option('name')
+   display.get_by_label('Значение условия 1',exact=True).fill('Fixture')
+   display.get_by_role('button',name='Готово').click()
+   display.wait_for(state='detached')
+   p.get_by_text('Подписи объектов',exact=True).click()
+   p.get_by_role('checkbox',name='Показывать подписи').check()
+   # Number editing must allow an intermediate below-minimum digit.
+   size=p.locator('.style-editor label.field').filter(has_text='Размер, px').locator('input[type=number]').first
+   if size.count()==0:size=p.locator('.style-editor label.field').filter(has_text='Размер подписи').locator('input[type=number]').first
+   size.fill('');size.press_sequentially('12');assert size.input_value()=='12';size.press('Tab')
+   p.screenshot(path=str(out/'1440-display-filter-labels.png'))
+   p.get_by_role('button',name='Применить',exact=True).click()
+   p.wait_for_timeout(400)
+   assert any('feature_filter' in json.dumps(v) and 'Fixture' in json.dumps(v) for kind,v in calls if kind=='PNG'),calls[-3:]
+   # A failed refresh must keep the actual visible accepted layer list.
+   fail_layers=True
+   p.once('dialog',lambda msg:msg.accept())
+   p.get_by_role('button',name='Обновить каталог').click()
+   p.get_by_text('Не удалось обновить каталог. Последние известные слои сохранены.').wait_for()
+   assert p.locator('[data-node-id="places"] .layer-name').is_visible()
+   fail_layers=False
+   p.once('dialog',lambda msg:msg.accept())
+   p.get_by_role('button',name='Обновить каталог').click()
+   p.wait_for_timeout(250)
+  if width<851:p.get_by_role('button',name='Закрыть инспектор' if lang=='ru' else 'Close inspector').click()
+  p.locator('.workspace-nav>button').nth(0).click();p.locator('.project-picker').wait_for()
+  p.screenshot(path=str(out/f'{width}-data.png'));print('data',width,overflow(p),flush=True)
+  if not baseline and width==1440:
+   p.get_by_role('button',name='Создать проект').click()
+   p.get_by_label('Название проекта',exact=True).fill('Город Ёлка')
+   assert p.get_by_label('Идентификатор проекта',exact=True).input_value()=='gorod-yolka'
+   p.get_by_label('Идентификатор проекта',exact=True).fill('audit')
+   assert p.get_by_role('button',name='Создать и открыть').is_disabled()
+   p.get_by_role('button',name='Создать проект').click()
+
+  if not baseline:assert max(overflow(p).values())<=1,(width,overflow(p))
+  p.locator('.workspace-nav>button').nth(2).click();p.locator('.export-pane').wait_for()
+  assert p.locator('#export-sheet-panel').is_visible();p.locator('#viewRegion').click()
+  p.locator('#export-technical-tab').click();p.screenshot(path=str(out/f'{width}-export.png'));print('export',width,overflow(p),flush=True)
+  if not baseline:assert max(overflow(p).values())<=1,(width,overflow(p))
+  assert not errors,errors;c.close()
+ browser.close()
+server.shutdown()
+print('UI fixture actual Chromium complete')
