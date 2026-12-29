@@ -1,0 +1,59 @@
+name: Composite native PNG lineage probe deduplication
+on:
+  push:
+    branches: [validation/composite-lineage-20261229]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 python3-pil libsqlite3-0
+      - name: Same native binary dependencies, previous and new lineage implementations
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tests/composite_lineage_probe_http.py
+          cp src/server/render/composite.rs "$RUNNER_TEMP/new-composite.rs"
+          git show HEAD^:src/server/render/composite.rs > src/server/render/composite.rs
+          cargo build --locked --bin map-tile-render-gpu
+          cp target/debug/map-tile-render-gpu "$RUNNER_TEMP/old-renderer"
+          cp "$RUNNER_TEMP/new-composite.rs" src/server/render/composite.rs
+          git diff --exit-code -- src/server/render/composite.rs
+          cargo build --locked --bin map-tile-render-gpu
+      - name: Real managed regional PostGIS, 43 saved leaves, A/B/A parallel PNG hits
+        shell: bash
+        run: |
+          set -euo pipefail
+          container="lineage-postgis-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          password="$(openssl rand -hex 16)"
+          echo "::add-mask::$password"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          docker run --detach --name "$container" -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD="$password" -e POSTGRES_DB=map_test postgis/postgis:16-3.7 -c shared_preload_libraries=pg_stat_statements >/dev/null
+          for i in {1..60}; do
+            docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d map_test >/dev/null 2>&1 && break
+            sleep 2
+          done
+          docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d map_test >/dev/null
+          docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 -v fixture_password="$password" -U postgres -d map_test <<'SQL'
+          CREATE EXTENSION IF NOT EXISTS postgis;
+          CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+          CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
+          ALTER ROLE map_reader SET default_transaction_read_only TO on;
+          GRANT CONNECT ON DATABASE map_test TO map_reader;
+          SQL
+          export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"
+          /usr/bin/python3 tests/composite_lineage_probe_http.py "$RUNNER_TEMP/old-renderer" target/debug/map-tile-render-gpu "$container" | tee "$RUNNER_TEMP/composite-lineage-evidence.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: composite-lineage-evidence
+          path: ${{ runner.temp }}/composite-lineage-evidence.txt
+          retention-days: 14
