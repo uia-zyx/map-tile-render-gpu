@@ -66,7 +66,7 @@ def render(task):
     ix=next(i for i,l in enumerate(selected)if l['kind']=='postgis' and l.get('style'))
     body['layers'][ix]['style']=selected[ix]['style']
     code,heads,raw,ms=fetch(project+f'/composite/{z}/{x}/{y}.png',body)
-    if code==200:assert raw.startswith(b'\\x89PNG\\r\\n\\x1a\\n')
+    if code==200:assert raw.startswith(bytes.fromhex("89504e470d0a1a0a"))
     try:err=json.loads(raw) if code not in (0,200) else {}
     except ValueError:err={}
     error=err.get('error',{}) if isinstance(err.get('error'),dict) else err
