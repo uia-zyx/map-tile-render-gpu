@@ -347,7 +347,8 @@ fn parse_paged_manifest(raw:&[u8])->Option<PagedManifest>{
     if rows>100_000||bytes>PAGED_MAX_BYTES{return None;}Some(m)
 }
 #[cfg(feature="packed-parent-cache")]
-fn packed_page_worthwhile(page:&PagedEntry,b:[f64;4],e:f64)->bool{
+fn packed_page_worthwhile(page:&PagedEntry,b:[f64;4],e:f64,tile_zoom:u8)->bool{
+    if tile_zoom<20{return false;}
     if page.bytes<256*1024{return false;}
     let a=page.bounds;
     let overlap=|lo:f64,hi:f64,qlo:f64,qhi:f64|{
@@ -777,7 +778,7 @@ impl ParentCache{
         if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&l.cfg.id),parent_zoom=base.parent.z,padding=base.padding,pages=manifest_data.pages.len(),rows=manifest_data.pages.iter().map(|p|u64::from(p.rows)).sum::<u64>(),bytes=manifest_data.pages.iter().map(|p|u64::from(p.bytes)).sum::<u64>(),"strict_parent_paged_published");}
         Some(result)
     }
-    async fn selected_paged(&self,key:&Key,raw:Arc<Vec<u8>>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Result<(GeoJson,Instant,Arc<Vec<u8>>),StrictParentError>{
+    async fn selected_paged(&self,key:&Key,raw:Arc<Vec<u8>>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>,_tile_zoom:u8)->Result<(GeoJson,Instant,Arc<Vec<u8>>),StrictParentError>{
         if !contains(key.bbox(),bbox){return Err(StrictParentError::Uncovered);}
         let m=parse_paged_manifest(&raw).ok_or(StrictParentError::Unavailable)?;
         let at=parent_vector_disk::source_timestamp(&raw).ok_or(StrictParentError::Unavailable)?;
@@ -798,7 +799,7 @@ impl ParentCache{
             // A sidecar is optional, never a reason to run child SQL.
             #[allow(unused_mut)] let mut packed:Option<(Vec<(Vec<u8>,Feature)>,usize,usize)>=None;
             #[cfg(feature="packed-parent-cache")]
-            if !complete&&disk.packed_enabled()&&packed_page_worthwhile(page,b,e){
+            if !complete&&disk.packed_enabled()&&packed_page_worthwhile(page,b,e,_tile_zoom){
                 let tick=trace.then(Instant::now);
                 let candidate=disk.lookup_packed_page(key.prefix.clone(),key.revision,name.clone(),page.digest,page.bytes,at,bbox,complete).await;
                 if let Some(t)=tick{disk_time+=t.elapsed();}
@@ -846,11 +847,11 @@ impl ParentCache{
         if trace{tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),parent_zoom=key.parent.z,padding=key.padding,pages=m.pages.len(),read_pages,packed_pages,bytes,read_bytes,disk_ms=super::observability::milliseconds(disk_time),verify_ms=super::observability::milliseconds(verify_time),selection_ms=super::observability::milliseconds(selection_time),order_ms=super::observability::milliseconds(order_time),"strict_parent_paged_selected");}
         Ok((j,age,raw))
     }
-    async fn ready_paged(&self,base:&[Key],bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<Result<(GeoJson,Instant,Arc<Vec<u8>>),StrictParentError>>{
+    async fn ready_paged(&self,base:&[Key],bbox:[f64;4],selection:Option<&sources::ZoomSelection>,tile_zoom:u8)->Option<Result<(GeoJson,Instant,Arc<Vec<u8>>),StrictParentError>>{
         let keys=base.iter().filter_map(paged_manifest_key).collect::<Vec<_>>();let first=keys.first()?;let disk=self.disk.as_ref()?;
         let names=disk.indexed_candidates(&first.prefix,first.revision,keys.iter().map(|k|k.name.as_str()));
         for key in keys.iter().filter(|k|names.contains(&k.name.as_str())).take(REGION_READS){
-            if let Some(raw)=self.lookup(key).await{return Some(self.selected_paged(key,raw,bbox,selection).await);}
+            if let Some(raw)=self.lookup(key).await{return Some(self.selected_paged(key,raw,bbox,selection,tile_zoom).await);}
         }
         None
     }
@@ -930,7 +931,7 @@ impl ParentCache{
             // Check complete paged variants across the same anchor before
             // any new compact SQL. A z15 page set can serve z16–22 safely.
             let mut paged=compact.clone();paged.push(key.clone());
-            if let Some(result)=self.ready_paged(&paged,bbox,selection).await{return result;}
+            if let Some(result)=self.ready_paged(&paged,bbox,selection,tile.z).await{return result;}
             if let Some(shard)=compact.first(){
                 if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&app.layers[idx].cfg.id),tile_zoom=tile.z,parent_zoom=shard.parent.z,padding=shard.padding,key_id=super::observability::opaque_cache_key(shard),"strict_parent_compact");}
                 match self.strict_obtain(app,idx,shard).await{
@@ -944,7 +945,7 @@ impl ParentCache{
             let base=compact.first().unwrap_or(&key);
             if let Some(manifest)=paged_manifest_key(base){
                 match self.strict_obtain_mode(app,idx,&manifest,Some(base)).await{
-                    Ok(raw)=>return self.selected_paged(&manifest,raw,bbox,selection).await,
+                    Ok(raw)=>return self.selected_paged(&manifest,raw,bbox,selection,tile.z).await,
                     Err(StrictParentError::Dense)=>{},
                     Err(e)=>return Err(e),
                 }
@@ -1397,16 +1398,25 @@ impl ParentCache{
         let raw=Arc::new(build(data("same"),at).unwrap());let(tag,entry)=page_entry(&raw).unwrap();
         for i in 0..2{let page=parent_vector_disk::page_payload_name(&prefix,&manifest.name,i).unwrap();assert!(disk.store(prefix.clone(),0,page,raw.clone()).await);}
         // Two synced ordinal pages alone must not be visible.
-        assert!(c.ready_paged(&[base.clone()],bbox,None).await.is_none());
+        assert!(c.ready_paged(&[base.clone()],bbox,None,20).await.is_none());
         let mut published=at.to_le_bytes().to_vec();published.extend(PAGED_MAGIC);published.extend(serde_json::to_vec(&PagedManifest{tag,pages:vec![entry.clone(),entry]}).unwrap());
         let published=Arc::new(published);assert!(disk.store(prefix.clone(),0,manifest.name.clone(),published.clone()).await);
-        let(j,_,_)=c.ready_paged(&[base],bbox,None).await.unwrap().unwrap();let GeoJson::FeatureCollection(features)=j else{panic!()};assert_eq!(features.features.len(),2);assert_eq!(feature_bytes(&features.features[0]),feature_bytes(&features.features[1]));
+        let(j,_,_)=c.ready_paged(&[base],bbox,None,20).await.unwrap().unwrap();let GeoJson::FeatureCollection(features)=j else{panic!()};assert_eq!(features.features.len(),2);assert_eq!(feature_bytes(&features.features[0]),feature_bytes(&features.features[1]));
         // A valid but replaced page under the same ordinal has a mismatched
         // manifest digest. Neither the old nor an incomplete union may serve.
         let page=parent_vector_disk::page_payload_name(&prefix,&manifest.name,0).unwrap();
         assert!(disk.store(prefix.clone(),0,page,Arc::new(build(data("replacement"),at).unwrap())).await);
-        assert!(matches!(c.selected_paged(&manifest,published.clone(),bbox,None).await,Err(StrictParentError::Unavailable)));
-        assert!(disk.refresh(prefix).await.is_ok());assert!(c.selected_paged(&manifest,published,bbox,None).await.is_err());
+        assert!(matches!(c.selected_paged(&manifest,published.clone(),bbox,None,20).await,Err(StrictParentError::Unavailable)));
+        assert!(disk.refresh(prefix).await.is_ok());assert!(c.selected_paged(&manifest,published,bbox,None,20).await.is_err());
+    }
+    #[cfg(feature="packed-parent-cache")]
+    #[test]
+    fn packed_pages_are_only_for_selective_high_zoom_requests(){
+        let page=PagedEntry{bounds:[0.,0.,100.,100.],rows:1,bytes:1024*1024,digest:[0;32]};
+        let small=[10.,10.,11.,11.];
+        for z in 0..20{assert!(!packed_page_worthwhile(&page,small,0.,z));}
+        for z in 20..=22{assert!(packed_page_worthwhile(&page,small,0.,z));}
+        assert!(!packed_page_worthwhile(&page,page.bounds,0.,22));
     }
     #[test]
     fn detailed_density_quadrants_are_distinct_bounded_and_cover_each_descendant(){
