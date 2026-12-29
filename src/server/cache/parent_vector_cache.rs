@@ -73,6 +73,12 @@ impl Settings {
         Ok(Self{parent:bands.trailing_zeros() as u8,max,ttl,bands,background:false})
     }
     fn multiband(self)->bool{self.bands.count_ones()>1}
+    // The operator explicitly terminates logical vector bands at z12. Dense
+    // sources may refine internally without declaring another logical band.
+    // The legacy single-band halo and z14+ policies remain unchanged.
+    fn terminal_z12(self)->bool{self.multiband()&&self.start(self.max)==Some(12)}
+    fn refinement_enabled(self,z:u8)->bool{z>=DESCENDANT_MIN_ZOOM||(self.terminal_z12()&&z==12)}
+    fn descendant_padding(self,coarse:u8)->u16{if self.terminal_z12()&&coarse==12{256}else{PADDING as u16}}
     fn is_start(self,z:u8)->bool{z<=self.max&&self.bands&(1u32<<z)!=0}
     fn start(self,z:u8)->Option<u8>{
         if z>self.max||z<self.parent{return None;}
@@ -738,15 +744,19 @@ impl ParentCache{
     /// by its children; the actual child read still proves full native BBOX
     /// membership and falls back to exact SQL when a shard is incomplete.
     async fn descendant_candidate(&self,app:&Shared,idx:usize,coarse:&Key,target:Tile,c:Settings,visited:&mut HashSet<Key>)->Option<Key>{
-        if coarse.parent.z<DESCENDANT_MIN_ZOOM||coarse.simplification.is_some()||!coarse.name.ends_with(".managed.bin"){return None;}
+        if !c.refinement_enabled(coarse.parent.z)||coarse.simplification.is_some()||!coarse.name.ends_with(".managed.bin"){return None;}
         let children=descendant_tiles(coarse.parent,target,c.max);
         // If a full immediate child also rejects, first try a smaller halo
         // on the SAME ancestor core. One proven volume may replace all
         // deeper full-halo queries. Ordinary sparse child paths stay intact.
         let mut dense_child=false;
-        for child in &children{
+        // A terminal z12 seed already uses the 256px compact native volume.
+        // Do not probe a larger 384/1200px region merely because it was dense.
+        // Refine each rejected quadrant independently with the same bounded
+        // compact halo; coverage is still checked against each actual request.
+        for child in children.iter().filter(|_|c.descendant_padding(coarse.parent.z)>256){
             if !super::admission::background_idle(){return None;}
-            let key=self.descendant_key(app,idx,coarse,*child)?;
+            let key=self.descendant_key(app,idx,coarse,*child,c)?;
             let reason=self.cooldown.lock().unwrap().get(&key);
             if matches!(reason,Some("feature_budget"|"unsupported_or_block_budget"))||self.density_rejected(&key).await{dense_child=true;break;}
         }
@@ -763,7 +773,7 @@ impl ParentCache{
         let mut pending=VecDeque::from(children);
         for _ in 0..DESCENDANT_INSPECTIONS{
             if !super::admission::background_idle(){return None;}
-            let key=self.descendant_key(app,idx,coarse,pending.pop_front()?)?;
+            let key=self.descendant_key(app,idx,coarse,pending.pop_front()?,c)?;
             // Check the durable density ledger before interpreting visited:
             // a previously rejected child can itself need subdivision.
             let reason=self.cooldown.lock().unwrap().get(&key);
@@ -785,8 +795,8 @@ impl ParentCache{
         }
         None
     }
-    fn descendant_key(&self,app:&Shared,idx:usize,coarse:&Key,parent:Tile)->Option<Key>{
-        self.descendant_key_with_padding(app,idx,coarse,parent,PADDING as u16)
+    fn descendant_key(&self,app:&Shared,idx:usize,coarse:&Key,parent:Tile,c:Settings)->Option<Key>{
+        self.descendant_key_with_padding(app,idx,coarse,parent,c.descendant_padding(coarse.parent.z))
     }
     fn descendant_key_with_padding(&self,app:&Shared,idx:usize,coarse:&Key,parent:Tile,padding:u16)->Option<Key>{
         let identity=app.source_identities[idx]?;let epoch=app.source_cache.source_epoch();
@@ -799,10 +809,14 @@ impl ParentCache{
     /// larger BBOX. Warm its exact saved composite raw result instead.
     /// No union, truncation, new source query contract or fake coverage.
     async fn exact_child_candidate(&self,app:&Shared,idx:usize,coarse:&Key,target:Tile,c:Settings,visited:&mut HashSet<String>)->Option<(Tile,ExactTicket)>{
-        if !self.exact_enabled()||coarse.parent.z<DESCENDANT_MIN_ZOOM||coarse.simplification.is_some()||!coarse.name.ends_with(".managed.bin"){return None;}
+        if !self.exact_enabled()||!c.refinement_enabled(coarse.parent.z)||coarse.simplification.is_some()||!coarse.name.ends_with(".managed.bin"){return None;}
+        // At a z12-only seed the compact child is intended for high-zoom
+        // selection. Do not spend the limited idle exact-query slots on
+        // wide z13 views the operator has not actually approached.
+        if c.terminal_z12()&&coarse.parent.z==12&&target.z<=coarse.parent.z{return None;}
         for child in descendant_tiles(coarse.parent,target,c.max){
             if !super::admission::background_idle(){return None;}
-            let key=self.descendant_key(app,idx,coarse,child)?;
+            let key=self.descendant_key(app,idx,coarse,child,c)?;
             let reason=self.cooldown.lock().unwrap().get(&key);
             if !matches!(reason,Some("feature_budget"|"unsupported_or_block_budget"))&&!self.density_rejected(&key).await{continue;}
             let Some(ticket)=super::source_cache::saved_exact_warm_ticket(app,idx,child)else{continue;};
@@ -883,8 +897,8 @@ impl ParentCache{
                     if !ready{
                         for shard in splits.query{if demand.visited.contains(&shard)||self.cooled(&shard)||self.density_rejected(&shard).await{continue;}candidate=Some(shard);break;}
                     }
-                    // A z14 seed does not yet have a particular requested
-                    // child. Progressively warm each quadrant instead of
+                    // A detailed logical band seed does not yet have a
+                    // particular requested child. Warm each quadrant instead of
                     // silently ending the dense source's idle work.
                     if candidate.is_none()&&dense{
                         candidate=self.descendant_candidate(app,*idx,coarse,tile,c,&mut demand.visited).await;
@@ -924,7 +938,7 @@ impl ParentCache{
             // not style/zoom. At detailed scales it can safely serve later
             // bands too, so include newly visible source signatures now.
             // Never speculate on world-scale or mutable external sources.
-            let layer_end=if c.background&&tile.z>=DESCENDANT_MIN_ZOOM&&l.cfg.postgis_simplify_m.is_none()&&self.disk.as_ref().is_some_and(|d|d.managed_unlimited())&&super::source_cache::managed_regional_generation(l).is_some(){c.max}else{end};
+            let layer_end=if c.background&&c.refinement_enabled(tile.z)&&l.cfg.postgis_simplify_m.is_none()&&self.disk.as_ref().is_some_and(|d|d.managed_unlimited())&&super::source_cache::managed_regional_generation(l).is_some(){c.max}else{end};
             if !l.cfg.visible||l.cfg.opacity<=0.||l.dsn.is_none()||!(tile.z..=layer_end).any(|z|z>=l.cfg.min_zoom&&z<=l.cfg.max_zoom&&l.cfg.scale_range().includes(super::scale_visibility::xyz(z))){continue;}
             let key=self.key(app,idx,tile);
             let old=previous.and_then(|p|p.rows.iter().find(|r|r.id==l.cfg.id&&r.key==key));
@@ -1169,4 +1183,19 @@ impl ParentCache{
         assert!(disk.refresh(prefix.clone()).await.unwrap()>=1);assert_eq!(c.stats()["coverage"]["layers"][0]["reason"],"source_refreshed");assert!(c.insert_ram(&b,raw.clone()).is_none());
         let new=key(prefix.clone(),2,1,tile);assert!(disk.store(new.prefix.clone(),new.revision,new.name.clone(),raw.clone()).await);assert!(c.insert_ram(&new,raw).is_some());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_z12_refines_dense_sources_without_changing_logical_bands_or_legacy_halos(){
+    let c=Settings::parse("1,4,8,12",22,Duration::from_secs(30)).unwrap();
+    assert!(c.terminal_z12()&&c.refinement_enabled(12));assert!(!c.refinement_enabled(8));
+    assert_eq!(c.start(22),Some(12));assert_eq!(c.end(12),Some(22));assert_eq!(c.descendant_padding(12),256);
+    let parent=Tile::new(12,2476,1311).unwrap();let target=Tile::new(18,158466,83933).unwrap();
+    let quadrants=descendant_tiles(parent,target,22);assert_eq!(quadrants.len(),4);assert_eq!(quadrants[0],ancestor(target,13).unwrap());
+    // Compact native volume can prove a fine descendant, but must never
+    // claim it covers a wide same-depth or nearby high-halo request.
+    let shard=quadrants[0];assert!(contains(shard.lonlat_bounds(256.),target.lonlat_bounds(PADDING)));
+    assert!(!contains(shard.lonlat_bounds(256.),shard.lonlat_bounds(PADDING)));
+    for value in ["12","1,4,8,12,14,18","14,18"]{let old=Settings::parse(value,22,Duration::from_secs(30)).unwrap();assert!(!old.terminal_z12());assert!(!old.refinement_enabled(12));assert_eq!(old.descendant_padding(14),PADDING as u16);}
 }
