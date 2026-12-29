@@ -23,5 +23,6 @@ export default {
  'Для PBF из PostGIS выберите или создайте сохранённый проект.':'Choose or create a saved project for PostGIS PBF.',
  'Подготовьте и активируйте Tegola в настройках проекта.':'Prepare and activate Tegola in project settings.',
  'Поколение Tegola не соответствует сохранённому стилю.':'Tegola generation does not match the saved style.',
- 'Настройки Tegola':'Tegola settings'
+ 'Настройки Tegola':'Tegola settings',
+ 'Отдельные XYZ-слои, временный анализ рельефа и JSON.':'Individual XYZ layers, temporary terrain analysis and JSON.'
 };

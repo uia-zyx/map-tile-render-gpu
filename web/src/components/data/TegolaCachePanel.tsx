@@ -3,6 +3,7 @@ import {Database} from 'lucide-react';
 import {postJson} from '../../api/client';
 import type {Health} from '../../domain/types';
 import {useTranslation} from '../../i18n';
+import {DiskCachePanel} from './DiskCachePanel';
 type Issue={id:string;reason:string};
 type Plan={compile_ready:boolean;maplibre_style_compatible:boolean;query_groups:number;issues:Issue[];maplibre_unsupported:Issue[];native_fidelity_issues:Issue[]};
 type Props={prefix:string;revision:string|null;health:Health|null;dirty:boolean;busy:boolean;onChanged:()=>void};
@@ -29,5 +30,6 @@ export function TegolaCachePanel({prefix,revision,health,dirty,busy,onChanged}:P
  <button type="button" className="primary" disabled={!canPlan||!plan.compile_ready||plan.native_fidelity_issues.length>0||!state?.activation_enabled} onClick={()=>void activate()}>{t(plan.maplibre_style_compatible?'Активировать Tegola':'Активировать Tegola для PNG')}</button></div>}
  {pending&&<small role="status">{t('Проверяем Tegola…')}</small>}{error&&<p role="alert">{error}</p>}</>}
  <small>{t('Растровые файлы и готовые PNG остаются производными данными, а не вторым векторным кешем.')}</small>
+ {prefix&&health?.public_viewer!==true&&<DiskCachePanel prefix={prefix} cache={health?.disk_tile_cache} onChanged={onChanged}/>}
  </section>;
 }
