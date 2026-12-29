@@ -282,39 +282,50 @@ fn feature_visible(f:&Feature,selection:Option<&sources::ZoomSelection>)->bool{
     let exception=property.and_then(|v|v.as_str()).is_some_and(|v|s.exceptions.iter().any(|e|e==v));
     s.default!=exception
 }
-fn read_rows<'a>(block:&'a [u8],bbox:[f64;4],complete:bool,selection:Option<&sources::ZoomSelection>)->Option<(Vec<(&'a [u8],Feature)>,usize)>{
-    let tag=*block.first()?;let (b,e)=native_bbox(bbox,tag)?;let srid=if tag==1{4326}else{3857};let server:[u8;3]=block.get(1..4)?.try_into().ok()?;
-    let count=u32::from_le_bytes(block.get(4..8)?.try_into().ok()?) as usize;if count>8000{return None;}
+fn read_rows_detailed<'a>(block:&'a [u8],bbox:[f64;4],complete:bool,selection:Option<&sources::ZoomSelection>,pre_reserved:bool)->Result<(Vec<(&'a [u8],Feature)>,usize),&'static str>{
+    let tag=*block.first().ok_or("native_block_invalid")?;
+    let (b,e)=native_bbox(bbox,tag).ok_or("native_bbox_unsupported")?;
+    let srid=if tag==1{4326}else{3857};let server:[u8;3]=block.get(1..4).and_then(|x|x.try_into().ok()).ok_or("native_block_invalid")?;
+    let count=u32::from_le_bytes(block.get(4..8).and_then(|x|x.try_into().ok()).ok_or("native_block_invalid")?) as usize;if count>8000{return Err("native_block_invalid");}
     let row_at=|i:usize|block.get(HEADER+i*ROW..HEADER+(i+1)*ROW);
     let coord=|row:&[u8],i:usize|f64::from_le_bytes(row[i*8..i*8+8].try_into().unwrap());
     let word=|row:&[u8],at:usize|u32::from_le_bytes(row[at..at+4].try_into().unwrap()) as usize;
     let slice=|start:usize,len:usize|block.get(start..start.checked_add(len)?);
-    let end=if complete{count}else{let(mut lo,mut hi)=(0,count);while lo<hi{let mid=(lo+hi)/2;if coord(row_at(mid)?,0)<=b[2]+e{lo=mid+1;}else{hi=mid;}}lo};
+    let end=if complete{count}else{let(mut lo,mut hi)=(0,count);while lo<hi{let mid=(lo+hi)/2;if coord(row_at(mid).ok_or("native_block_invalid")?,0)<=b[2]+e{lo=mid+1;}else{hi=mid;}}lo};
     let mut encoded=Vec::new();let mut proof=None;let mut proven=0;
-    for i in 0..end{let row=row_at(i)?;let a=[coord(row,0),coord(row,1),coord(row,2),coord(row,3)];
+    for i in 0..end{let row=row_at(i).ok_or("native_block_invalid")?;let a=[coord(row,0),coord(row,1),coord(row,2),coord(row,3)];
         if !complete&&(a[2]<b[0]-e||a[3]<b[1]-e||a[1]>b[3]+e){continue;}
-        let bytes=slice(word(row,32),word(row,36))?;
-        let feature=if selection.is_some(){let f:Feature=serde_json::from_slice(bytes).ok()?;if !feature_visible(&f,selection){continue;}Some(f)}else{None};
+        let bytes=slice(word(row,32),word(row,36)).ok_or("native_block_invalid")?;
+        let feature=if selection.is_some(){let f:Feature=serde_json::from_slice(bytes).map_err(|_|"native_feature_decode")?;if !feature_visible(&f,selection){continue;}Some(f)}else{None};
         if !complete{
-            // A server-validated nonempty 2D linear feature wholly inside
-            // certainly intersects. Unsupported/invalid potentially relevant
-            // features fall back even if their envelope is wholly inside.
-            if row[48]!=1{return None;}
+            // Preserve the server-valid ordinary native geometry contract.
+            if row[48]!=1{return Err("native_invalid_or_unsupported");}
             if !(a[0]>b[0]+e&&a[1]>b[1]+e&&a[2]<b[2]-e&&a[3]<b[3]-e){
-                let ewkb=slice(word(row,40),word(row,44))?;if ewkb.is_empty(){return None;}
-                if proof.is_none(){proof=Some(parent_native_geos::Proof::new(server,srid,b,e)?);}
-                let intersects=proof.as_mut()?.classify(ewkb,a)?;proven+=1;if !intersects{continue;}
+                let ewkb=slice(word(row,40),word(row,44)).ok_or("native_block_invalid")?;
+                if ewkb.is_empty(){return Err("native_ewkb_missing_boundary");}
+                if proof.is_none(){proof=Some(parent_native_geos::Proof::new_for_block(server,srid,b,e,block.len(),count,pre_reserved).ok_or("native_geos_unavailable_or_incompatible")?);}
+                let intersects=proof.as_mut().ok_or("native_geos_unavailable_or_incompatible")?.classify_detailed(ewkb,a)?;proven+=1;if !intersects{continue;}
             }
         }
-        let f=match feature{Some(f)=>f,None=>serde_json::from_slice(bytes).ok()?};
+        let f=match feature{Some(f)=>f,None=>serde_json::from_slice(bytes).map_err(|_|"native_feature_decode")?};
         encoded.push((bytes,f));
     }
-    Some((encoded,proven))
+    Ok((encoded,proven))
+}
+fn log_membership_error(reason:&'static str,block_bytes:usize){
+    // Exception only, no source coordinates, SQL, property values or paths.
+    tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),reason,block_bytes,"parent_membership_rejected");
+}
+fn read_rows<'a>(block:&'a [u8],bbox:[f64;4],complete:bool,selection:Option<&sources::ZoomSelection>)->Option<(Vec<(&'a [u8],Feature)>,usize)>{
+    match read_rows_detailed(block,bbox,complete,selection,false){Ok(v)=>Some(v),Err(reason)=>{log_membership_error(reason,block.len());None}}
+}
+fn read_result(block:&[u8],bbox:[f64;4],complete:bool,selection:Option<&sources::ZoomSelection>)->Result<(GeoJson,usize),&'static str>{
+    let (mut encoded,proven)=read_rows_detailed(block,bbox,complete,selection,false)?;
+    encoded.sort_unstable_by(|a,b|a.0.cmp(b.0));
+    Ok((GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:encoded.into_iter().map(|(_,f)|f).collect(),foreign_members:None}),proven))
 }
 fn read(block:&[u8],bbox:[f64;4],complete:bool,selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,usize)>{
-    let (mut encoded,proven)=read_rows(block,bbox,complete,selection)?;
-    encoded.sort_unstable_by(|a,b|a.0.cmp(b.0));
-    Some((GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:encoded.into_iter().map(|(_,f)|f).collect(),foreign_members:None}),proven))
+    match read_result(block,bbox,complete,selection){Ok(v)=>Some(v),Err(reason)=>{log_membership_error(reason,block.len());None}}
 }
 const PAGED_MAGIC:&[u8;6]=b"PGV001";
 const PAGED_MAX_PAGES:usize=32;
@@ -444,6 +455,10 @@ impl StrictParentError{
 type StrictResult=Result<Arc<Vec<u8>>,StrictParentError>;
 pub(super) type StrictSelection=(GeoJson,Instant,Arc<Vec<u8>>,Option<Arc<sources::LargeTileBudget>>);
 fn budget_failure(e:sources::LargeParentBudgetError)->StrictParentError{match e{sources::LargeParentBudgetError::Dense=>StrictParentError::Dense,sources::LargeParentBudgetError::Busy=>StrictParentError::Busy}}
+fn membership_failure(reason:&'static str,bytes:usize)->StrictParentError{
+    log_membership_error(reason,bytes);
+    match reason{"native_proof_work_budget"=>StrictParentError::Dense,"native_proof_memory_busy"=>StrictParentError::Busy,"native_block_invalid"|"native_feature_decode"=>StrictParentError::Unavailable,_=>StrictParentError::Ambiguous}
+}
 struct StrictFlight{result:tokio::sync::watch::Sender<Option<StrictResult>>}
 impl StrictFlight{fn new()->Self{let(result,_)=tokio::sync::watch::channel(None);Self{result}}}
 fn strict_trace()->bool{std::env::var("MAP_POSTGIS_PARENT_TRACE").as_deref()==Ok("1")}
@@ -730,6 +745,26 @@ impl ParentCache{
         else{self.fallback.fetch_add(1,Ordering::Relaxed);}
         result
     }
+    fn selected_strict(&self,key:&Key,block:Arc<Vec<u8>>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>,split:bool)->Result<StrictSelection,StrictParentError>{
+        let result=block.get(8..).ok_or("native_block_invalid").and_then(|b|read_result(b,bbox,key.bbox()==bbox,selection));
+        let at=self.ready(key,&block,if result.is_err(){Some("child_exact_query")}else{None}).ok_or(StrictParentError::Unavailable)?;
+        match result{
+            Ok((j,count))=>{self.geometry_proofs.fetch_add(count as u64,Ordering::Relaxed);self.hits.fetch_add(1,Ordering::Relaxed);if split{self.adaptive_hits.fetch_add(1,Ordering::Relaxed);}Ok((j,at,block,None))}
+            Err(reason)=>{self.fallback.fetch_add(1,Ordering::Relaxed);Err(membership_failure(reason,block.len()))}
+        }
+    }
+    async fn ready_strict_raw(&self,keys:&[Key],bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<Result<StrictSelection,StrictParentError>>{
+        let first=keys.first()?;let disk=self.disk.as_ref()?;
+        let names=disk.indexed_candidates(&first.prefix,first.revision,keys.iter().map(|k|k.name.as_str()));
+        let mut failure=None;
+        for key in keys.iter().filter(|k|names.contains(&k.name.as_str())).take(REGION_READS){
+            if !contains(key.bbox(),bbox){continue;}
+            if let Some(raw)=self.lookup(key).await{
+                match self.selected_strict(key,raw,bbox,selection,true){Ok(v)=>{self.region_hits.fetch_add(1,Ordering::Relaxed);return Some(Ok(v));},Err(e)=>failure=Some(e)}
+            }
+        }
+        failure.map(Err)
+    }
     async fn probe(&self,app:&Shared,idx:usize,key:&Key,deadline:Option<tokio::time::Instant>)->Option<Arc<Vec<u8>>>{
         if let Some(deadline)=deadline{
             match tokio::time::timeout_at(deadline,self.obtain(app,idx,key)).await{
@@ -858,7 +893,7 @@ impl ParentCache{
                 if let Some(t)=tick{disk_time+=t.elapsed();}
                 if let Some(candidate)=candidate{
                     let tick=trace.then(Instant::now);
-                    if let Some((selected,n))=candidate.raw.get(8..).and_then(|raw|read_rows(raw,bbox,complete,selection)){
+                    if let Some((selected,n))=candidate.raw.get(8..).and_then(|raw|read_rows_detailed(raw,bbox,complete,selection,true).ok()){
                         let owned=selected.into_iter().map(|(bytes,f)|(bytes.to_vec(),f)).collect();
                         if let Some(t)=tick{selection_time+=t.elapsed();}
                         let tick=trace.then(Instant::now);
@@ -877,7 +912,7 @@ impl ParentCache{
                 if !verify_paged_entry(&block,page,m.tag,at){return Err(StrictParentError::Unavailable);}
                 if let Some(t)=tick{verify_time+=t.elapsed();}
                 let tick=trace.then(Instant::now);
-                let (selected,n)=read_rows(block.get(8..).ok_or(StrictParentError::Unavailable)?,bbox,complete,selection).ok_or(StrictParentError::Ambiguous)?;
+                let (selected,n)=read_rows_detailed(block.get(8..).ok_or(StrictParentError::Unavailable)?,bbox,complete,selection,true).map_err(|reason|membership_failure(reason,block.len()))?;
                 let owned=selected.into_iter().map(|(bytes,f)|(bytes.to_vec(),f)).collect::<Vec<_>>();
                 if let Some(t)=tick{selection_time+=t.elapsed();}
                 (owned,n,block.len())
@@ -909,10 +944,11 @@ impl ParentCache{
     async fn ready_paged(&self,base:&[Key],bbox:[f64;4],selection:Option<&sources::ZoomSelection>,tile_zoom:u8)->Option<Result<StrictSelection,StrictParentError>>{
         let keys=base.iter().filter_map(paged_manifest_key).collect::<Vec<_>>();let first=keys.first()?;let disk=self.disk.as_ref()?;
         let names=disk.indexed_candidates(&first.prefix,first.revision,keys.iter().map(|k|k.name.as_str()));
+        let mut failure=None;
         for key in keys.iter().filter(|k|names.contains(&k.name.as_str())).take(REGION_READS){
-            if let Some(raw)=self.lookup(key).await{return Some(self.selected_paged(key,raw,bbox,selection,tile_zoom).await);}
+            if let Some(raw)=self.lookup(key).await{match self.selected_paged(key,raw,bbox,selection,tile_zoom).await{Ok(v)=>return Some(Ok(v)),Err(e)=>failure=Some(e)}}
         }
-        None
+        failure.map(Err)
     }
     fn strict_failure_for(&self,key:&Key)->StrictParentError{
         match self.cooldown.lock().unwrap().get(key){Some("feature_budget"|"unsupported_or_block_budget")=>StrictParentError::Dense,Some("query_timeout"|"parent_probe_timeout")=>StrictParentError::Timeout,_=>StrictParentError::Unavailable}
@@ -974,27 +1010,25 @@ impl ParentCache{
             if !key.name.ends_with(".managed.bin")||key.simplification.is_some(){return Err(StrictParentError::Ineligible);}
             if !contains(key.bbox(),bbox){return Err(StrictParentError::Uncovered);}
             if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&app.layers[idx].cfg.id),tile_zoom=tile.z,parent_zoom=key.parent.z,parent_x=key.parent.x,parent_y=key.parent.y,key_id=super::observability::opaque_cache_key(&key),"strict_parent_lookup");}
-            // An already persisted covering block must win even if the
-            // larger halo would time out or has no density marker. No SQL
-            // is attempted before checking exact ready candidates.
-            if let Some(raw)=self.lookup(&key).await{return self.selected(&key,raw,bbox,selection,false).map(|(j,at,b)|(j,at,b,None)).ok_or(StrictParentError::Ambiguous);}
+            // Try every bounded eligible ready representation before SQL.
+            // A failed proof on one representation does not hide a successful
+            // proof on another; if all existing complete data fails, stop
+            // rather than query a child or guess missing geometry.
+            let mut ready_failure=None;
+            if let Some(raw)=self.lookup(&key).await{match self.selected_strict(&key,raw,bbox,selection,false){Ok(v)=>return Ok(v),Err(e)=>ready_failure=Some(e)}}
             let compact=self.strict_compact(app,idx,&key,bbox);
-            let (existing,complete)=self.managed_ready(&compact,bbox,selection,true).await;
-            if let Some((j,at,b))=existing{return Ok((j,at,b,None));}
+            if let Some(result)=self.ready_strict_raw(&compact,bbox,selection).await{match result{Ok(v)=>return Ok(v),Err(e)=>{ready_failure.get_or_insert(e);}}}
             let mut paged=compact.clone();paged.push(key.clone());
-            if let Some(result)=self.ready_paged(&paged,bbox,selection,tile.z).await{return result;}
-            if complete{return Err(StrictParentError::Ambiguous);}
-            // Previously built internal covering shards are also eligible.
-            // Check bounded metadata only; never build a speculative child.
+            if let Some(result)=self.ready_paged(&paged,bbox,selection,tile.z).await{match result{Ok(v)=>return Ok(v),Err(e)=>{ready_failure.get_or_insert(e);}}}
             let splits=self.managed_splits(app,idx,tile,&key,bbox);
             let mut ready=splits.ready.iter().filter(|k|k.parent.z<tile.z).cloned().collect::<Vec<_>>();
             ready.sort_by_key(|k|(std::cmp::Reverse(k.parent.z),k.padding));
-            let (existing,complete)=self.managed_ready(&ready,bbox,selection,true).await;
-            if let Some((j,at,b))=existing{return Ok((j,at,b,None));}if complete{return Err(StrictParentError::Ambiguous);}
+            if let Some(result)=self.ready_strict_raw(&ready,bbox,selection).await{match result{Ok(v)=>return Ok(v),Err(e)=>{ready_failure.get_or_insert(e);}}}
+            if let Some(e)=ready_failure{return Err(e);}
             // True cold miss: the persisted logical anchor remains mandatory.
             // Recheck the full key inside the coalesced build to catch races.
             match self.strict_obtain(app,idx,&key).await{
-                Ok(raw)=>return self.selected(&key,raw,bbox,selection,false).map(|(j,at,b)|(j,at,b,None)).ok_or(StrictParentError::Ambiguous),
+                Ok(raw)=>return self.selected_strict(&key,raw,bbox,selection,false),
                 Err(StrictParentError::Dense)=>{},
                 Err(e)=>return Err(e),
             }
@@ -1004,16 +1038,17 @@ impl ParentCache{
             // geometry or child membership proof. If the smallest covering
             // halo is dense, all larger variants would also be dense.
             let compact=self.strict_compact(app,idx,&key,bbox);
-            let (existing,complete)=self.managed_ready(&compact,bbox,selection,true).await;
-            if let Some((j,at,b))=existing{return Ok((j,at,b,None));}if complete{return Err(StrictParentError::Ambiguous);}
+            let mut ready_failure=None;
+            if let Some(result)=self.ready_strict_raw(&compact,bbox,selection).await{match result{Ok(v)=>return Ok(v),Err(e)=>ready_failure=Some(e)}}
             // Check complete paged variants across the same anchor before
             // any new compact SQL. A z15 page set can serve z16–22 safely.
             let mut paged=compact.clone();paged.push(key.clone());
-            if let Some(result)=self.ready_paged(&paged,bbox,selection,tile.z).await{return result;}
+            if let Some(result)=self.ready_paged(&paged,bbox,selection,tile.z).await{match result{Ok(v)=>return Ok(v),Err(e)=>{ready_failure.get_or_insert(e);}}}
+            if let Some(e)=ready_failure{return Err(e);}
             if let Some(shard)=compact.first(){
                 if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&app.layers[idx].cfg.id),tile_zoom=tile.z,parent_zoom=shard.parent.z,padding=shard.padding,key_id=super::observability::opaque_cache_key(shard),"strict_parent_compact");}
                 match self.strict_obtain(app,idx,shard).await{
-                    Ok(raw)=>return self.selected(shard,raw,bbox,selection,true).map(|(j,at,b)|(j,at,b,None)).ok_or(StrictParentError::Ambiguous),
+                    Ok(raw)=>return self.selected_strict(shard,raw,bbox,selection,true),
                     Err(StrictParentError::Dense)=>{},
                     Err(e)=>return Err(e),
                 }
@@ -1030,14 +1065,13 @@ impl ParentCache{
             }
             let splits=self.managed_splits(app,idx,tile,&key,bbox);
             let ready=splits.ready.iter().filter(|k|k.parent.z<tile.z).cloned().collect::<Vec<_>>();
-            let (existing,complete)=self.managed_ready(&ready,bbox,selection,true).await;
-            if let Some((j,at,b))=existing{return Ok((j,at,b,None));}if complete{return Err(StrictParentError::Ambiguous);}
+            if let Some(result)=self.ready_strict_raw(&ready,bbox,selection).await{return result;}
             // Only deterministic coarser INTERNAL covering subdivisions.
             // Never execute the requested child SQL or concatenate partial
             // coverage. Every selected complete block proves original rows.
             for shard in splits.query.into_iter().filter(|k|k.parent.z<tile.z&&contains(k.bbox(),bbox)).take(3){
                 match self.strict_obtain(app,idx,&shard).await{
-                    Ok(raw)=>return self.selected(&shard,raw,bbox,selection,true).map(|(j,at,b)|(j,at,b,None)).ok_or(StrictParentError::Ambiguous),
+                    Ok(raw)=>return self.selected_strict(&shard,raw,bbox,selection,true),
                     Err(StrictParentError::Dense)=>{},
                     Err(e)=>return Err(e),
                 }
