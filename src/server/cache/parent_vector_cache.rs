@@ -946,6 +946,13 @@ impl ParentCache{
             let mut paged=compact.clone();paged.push(key.clone());
             if let Some(result)=self.ready_paged(&paged,bbox,selection,tile.z).await{return result;}
             if complete{return Err(StrictParentError::Ambiguous);}
+            // Previously built internal covering shards are also eligible.
+            // Check bounded metadata only; never build a speculative child.
+            let splits=self.managed_splits(app,idx,tile,&key,bbox);
+            let mut ready=splits.ready.iter().filter(|k|k.parent.z<tile.z).cloned().collect::<Vec<_>>();
+            ready.sort_by_key(|k|(std::cmp::Reverse(k.parent.z),k.padding));
+            let (existing,complete)=self.managed_ready(&ready,bbox,selection,true).await;
+            if let Some((j,at,b))=existing{return Ok((j,at,b,None));}if complete{return Err(StrictParentError::Ambiguous);}
             // True cold miss: the persisted logical anchor remains mandatory.
             // Recheck the full key inside the coalesced build to catch races.
             match self.strict_obtain(app,idx,&key).await{
@@ -986,13 +993,13 @@ impl ParentCache{
             let splits=self.managed_splits(app,idx,tile,&key,bbox);
             let ready=splits.ready.iter().filter(|k|k.parent.z<tile.z).cloned().collect::<Vec<_>>();
             let (existing,complete)=self.managed_ready(&ready,bbox,selection,true).await;
-            if let Some(v)=existing{return Ok(v);}if complete{return Err(StrictParentError::Ambiguous);}
+            if let Some((j,at,b))=existing{return Ok((j,at,b,None));}if complete{return Err(StrictParentError::Ambiguous);}
             // Only deterministic coarser INTERNAL covering subdivisions.
             // Never execute the requested child SQL or concatenate partial
             // coverage. Every selected complete block proves original rows.
             for shard in splits.query.into_iter().filter(|k|k.parent.z<tile.z&&contains(k.bbox(),bbox)).take(3){
                 match self.strict_obtain(app,idx,&shard).await{
-                    Ok(raw)=>return self.selected(&shard,raw,bbox,selection,true).ok_or(StrictParentError::Ambiguous),
+                    Ok(raw)=>return self.selected(&shard,raw,bbox,selection,true).map(|(j,at,b)|(j,at,b,None)).ok_or(StrictParentError::Ambiguous),
                     Err(StrictParentError::Dense)=>{},
                     Err(e)=>return Err(e),
                 }
