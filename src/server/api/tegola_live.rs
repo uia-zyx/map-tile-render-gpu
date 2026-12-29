@@ -128,15 +128,21 @@ impl Runtime{
     }
     async fn acquire(&self,app:&App,target:Tile)->Result<TegolaProjectTile>{
         self.verify(app)?;
-        if let Some(tile)=self.cache.read_ready(target)?{self.verify(app)?;return Ok(tile)}
-        if super::admission::is_prefetch()||self.active.offline_only{anyhow::bail!("offline/speculative Tegola parent is not ready")}
-        #[cfg(target_os="linux")]
-        if std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1"){
-            super::live_projects::tegola_compile::manager::ensure_active_worker(app,&self.active.map,self.cache.maxzoom()).await?;
-            self.verify(app)?;
+        if super::admission::is_prefetch()||self.active.offline_only{
+            let tile=self.cache.read_ready_async(target).await?.context("offline/speculative Tegola parent is not ready")?;
+            self.verify(app)?;return Ok(tile)
         }
-        #[cfg(unix)]let tile=self.cache.acquire(target).await?;
-        #[cfg(not(unix))]let tile=self.cache.read_ready(target)?.context("Tegola producer IPC currently requires Unix; read ready cache only")?;
+        #[cfg(target_os="linux")]
+        let tile=if std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1"){
+            let project=self.active.project.clone();let map=self.active.map.clone();let cap=self.cache.maxzoom();
+            let style_revision=self.active.style_revision.clone();let data_revision=self.active.data_revision.clone();
+            let dsn=app.layers.iter().find_map(|l|l.dsn.clone()).context("saved source unavailable")?;
+            self.cache.acquire_with(target,move||async move{
+                super::live_projects::tegola_compile::manager::ensure_active_worker(&project,&map,cap,&dsn,&style_revision,&data_revision).await
+            }).await?
+        }else{self.cache.acquire(target).await?};
+        #[cfg(all(unix,not(target_os="linux")))]let tile=self.cache.acquire(target).await?;
+        #[cfg(not(unix))]let tile=self.cache.read_ready_async(target).await?.context("Tegola producer IPC currently requires Unix; read ready cache only")?;
         self.verify(app)?;Ok(tile)
     }
     async fn prepare(&self,app:&App,target:Tile)->Result<Arc<PreparedParent>>{

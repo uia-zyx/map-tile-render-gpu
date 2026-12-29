@@ -115,13 +115,14 @@ async fn ensure_worker(project:&str,map:&str,cap:u8,export:&Path,cache:&Path,soc
  match alive{Ok(Ok(()))=>{slots.insert(map.into(),w);Ok(true)},_=>{stop_owned(&mut w).await;bail!("Tegola helper failed readiness; existing active generation untouched")}}
 }
 #[cfg(target_os="linux")]
-pub(in crate::server) async fn ensure_active_worker(app:&App,map:&str,cap:u8)->Result<()> {
+pub(in crate::server) async fn ensure_active_worker(project:&str,map:&str,cap:u8,dsn:&str,style_revision:&str,data_revision:&str)->Result<()> {
  ensure!(std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1"),"managed Tegola worker activation disabled");
- let project=app.project_slug.as_deref().context("missing project scope")?;
- let export=private_root()?.join(project).join(map);private_dir(&export)?;
+ let parent=private_root()?.join(project);
+ let active:Value=serde_json::from_slice(&read_pointer(&parent.join("active.json"))?.context("generation no longer active")?)?;
+ ensure!(active["project"]==project&&active["map"]==map&&active["style_revision"]==style_revision&&active["data_revision"]==data_revision&&active["offline_only"]!=true,"generation changed or offline while waiting for cold admission");
+ let export=parent.join(map);private_dir(&export)?;
  let cache=env_root("MAP_TEGOLA_CACHE_ROOT")?;let ipc=env_root("MAP_TEGOLA_IPC_ROOT")?;
  let socket=ipc.join(format!("{map}.sock"));
- let dsn=app.layers.iter().find_map(|l|l.dsn.as_deref()).context("saved source unavailable")?;
  ensure_worker(project,map,cap,&export,&cache,&socket,dsn).await?;Ok(())
 }
 #[cfg(target_os="linux")]

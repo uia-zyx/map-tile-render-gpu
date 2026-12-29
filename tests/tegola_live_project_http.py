@@ -47,8 +47,10 @@ assert call('/tegola/tiles/18/80008/80008.pbf?'+q)[0] in (400,422)
 assert call('/tegola/tiles/14/5000/5000.pbf?'+urllib.parse.urlencode({'map':map_id,'rev':'stale'}))[0]==409
 assert call('/mvt-composite/18/80008/80008.pbf?'+urllib.parse.urlencode({'layers':','.join(ids)}))[0] in (400,422)
 code,_,_,_=call('/composite/18/80008/80008.png',{**body,'fresh':True})
-assert code in (400,409,422),code
-assert stats()==mid,'unsupported refresh or stale query fell back to old SQL'
+assert code==422,code
+# Frozen refresh rejection must not evict an otherwise valid immutable PNG.
+after_rejected,pg=png(80008,80008);assert after_rejected['hit']=='HIT' and pg==png1,after_rejected
+assert stats()==mid,'unsupported refresh or stale query fell back to old SQL' 
 if a.invalidate_pointer:
     pointer=a.invalidate_pointer;parked=pointer.with_name('active.test-parked.json')
     assert pointer.is_file() and not parked.exists()

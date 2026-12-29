@@ -1125,6 +1125,11 @@ fn cache_time_for_deadline(deadline:Instant,ttl:std::time::Duration)->Option<Ins
 async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOptions,gpu:bool,
     overrides:HashMap<usize,PreviewLayer>,wait:bool,meta_guard:Option<super::metatile::MetaGuard>,mut recovery:RecoveryMode)->ApiResult<(Arc<Vec<u8>>,bool,Option<String>)>{
     let layers = indices(s, ids)?;
+    let tegola_source=super::tegola_live::selected(s)&&layers.iter().any(|&i|s.layers[i].dsn.is_some());
+    // A frozen Tegola generation cannot refresh SQL. Reject before touching
+    // its complete PNG, rather than evicting valid bytes then failing later.
+    if tegola_source&&recovery.fresh{return Err(ApiErrorData::typed(StatusCode::UNPROCESSABLE_ENTITY,
+        "Tegola source is frozen; recompile the saved generation instead of forcing SQL", "tegola_frozen_source",false).at("tegola_source",None));}
     let policy=if overrides.is_empty(){final_source_stamp(s,tile,&layers)}else{Err("draft_override")};
     let policy_reason=policy.err().unwrap_or("eligible");
     let lineage_policy=policy.ok();
@@ -1135,7 +1140,6 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     });
     let request_generation=s.source_cache.final_cache_generation();
     let external=layers.iter().any(|&i|s.layers[i].cfg.raster_mbtiles.is_some()||s.layers[i].cfg.vector_mbtiles.as_ref().is_some_and(|v|!v.full_features));
-    let tegola_source=super::tegola_live::selected(s)&&layers.iter().any(|&i|s.layers[i].dsn.is_some());
     let current_stamp=||(!external&&!tegola_source&&stamp.is_none())||(s.source_cache.final_cache_generation()==request_generation&&final_source_stamp(s,tile,&layers).ok()==lineage_policy);
     let debug=tracing::enabled!(target:observability::TARGET,tracing::Level::DEBUG);
     let key_id=if debug{key.as_ref().map_or(0,|k|s.disk_tiles.as_ref().map_or_else(||observability::opaque_cache_key(&(Arc::as_ptr(s) as usize,k)),|disk|disk.diagnostic_key(k)))}else{0};
