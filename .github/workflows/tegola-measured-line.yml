@@ -1,10 +1,16 @@
 name: Actual Tegola native ordered line measures
 on:
   push:
-    branches: ['validation/tegola-measured-line-*']
+    branches: [main, 'validation/tegola-measured-line-*']
     paths:
       - 'tests/tegola_line_measure*'
       - 'src/server/project_services/tegola_line_measure_sql.rs'
+      - 'src/server/project_services/tegola_compile.rs'
+      - 'src/server/project_services/tegola_manager.rs'
+      - 'src/server/api/tegola_live.rs'
+      - 'src/sdk.rs'
+      - 'tools/tegola-ipc/**'
+      - 'tools/export_tegola.py'
       - 'src/data/mvt_decode.rs'
       - 'src/data/tegola_project_cache.rs'
       - 'src/engine/geometry.rs'
