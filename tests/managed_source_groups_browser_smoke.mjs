@@ -34,3 +34,24 @@ try{
  const after=await (await fetch(base+project)).json();assert.equal(after.revision,active.revision,'data presentation must not mutate SQL/aliases/styles');assert.deepEqual(after.active,active.active);assert.deepEqual(exceptions,[]);await writeFile(join(output,'physical-source-witness.json'),JSON.stringify({physical,counts,original_aliases:aliases.length,original_style_layers:leaves.length,generated_aliases:papers.length,revision_unchanged:true},null,2));
  console.log('ACTUAL MANAGED OSM PHYSICAL SOURCE UI PASS',counts,'separate paper, original aliases/filter revision unchanged');
 }catch(e){console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await sleep(200);await rm(profile,{recursive:true,force:true});}
+
+// Actual currently shipped regional base and Soviet preset coverage. A plan
+// may legitimately be blocked by precision/style/profile; never call that
+// full support or activate it. Every omitted native leaf must be identified.
+async function tegolaCoverage(path,label,head,draft){
+ const response=await fetch(base+path+'/tegola/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:head,cache_maxzoom:14})});
+ const raw=await response.text();assert.ok(response.ok,raw);const plan=JSON.parse(raw);
+ const all=draft.nodes.flatMap(function visit(n){return n.kind==='group'?n.children.flatMap(visit):[n]});
+ assert.equal(plan.postgis_leaves+plan.native_passthrough.length,all.length);
+ assert.ok(Array.isArray(plan.issues)&&Array.isArray(plan.maplibre_unsupported)&&plan.active===false);
+ assert.ok(plan.issues.every(x=>typeof x.id==='string'&&typeof x.reason==='string'&&(x.id==='project'||all.some(n=>n.id===x.id))));
+ assert.ok(plan.compile_ready||plan.issues.length>0,'blocked compiler must explain actual layers');
+ await writeFile(join(output,'tegola-'+label+'-coverage.json'),JSON.stringify({realStyleLeaves:all.length,plan},null,2));
+ console.log('ACTUAL REGIONAL TEGOLA COVERAGE',label,'leaves',all.length,'postgis',plan.postgis_leaves,'exact groups',plan.query_groups,'blocked',plan.issues.length,'maplibre incompatible',plan.maplibre_unsupported.length);
+}
+await tegolaCoverage(project,'base',active.revision,active.active);
+const soviet='/api/projects/tegola-audit-soviet';
+const preset=await fetch(base+soviet,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:'Tegola actual Soviet coverage',preset:'soviet-civil'})});
+assert.ok(preset.ok,await preset.text());
+const sovietActive=await (await fetch(base+soviet)).json();assert.ok(sovietActive.applied&&sovietActive.revision);
+await tegolaCoverage(soviet,'soviet',sovietActive.revision,sovietActive.active);

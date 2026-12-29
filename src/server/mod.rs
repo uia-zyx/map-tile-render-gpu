@@ -34,6 +34,8 @@ mod masks;
 mod metatile;
 #[path = "api/mvt.rs"]
 mod mvt;
+#[path = "api/tegola_live.rs"]
+mod tegola_live;
 #[path = "api/native_mvt.rs"]
 mod native_mvt;
 #[path = "ai/pdf_reference.rs"]
@@ -226,6 +228,8 @@ impl RasterBackend {
 }
 struct App {
     project_slug: Option<String>,
+    tegola:Option<Arc<tegola_live::Runtime>>,
+    tegola_activation_error:bool,
     view: Option<View>,
     attribution: Option<String>,
     layers: Vec<Layer>,
@@ -574,6 +578,8 @@ impl App {
             source_identities,
             diagnostics:diagnostics::DiagnosticStore::default(),
             project_slug: None,
+            tegola:None,
+            tegola_activation_error:false,
             view: conf.view,
             attribution: conf.attribution,
             catalog,
@@ -652,11 +658,13 @@ impl App {
                 vector_mbtiles::verify_revision(l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?,settings).map_err(fail)?;
             }
         }
+        let tegola_source=l.dsn.is_some()&&tegola_live::selected(self);
+        if tegola_source{tegola_live::active(self)?.verify(self).map_err(|_|tegola_live::unavailable())?;}
         let key = tile_cache::Key::Layer(id, tile, gpu);
         let cache_started=std::time::Instant::now();
         // Each independent raw-source cache must bypass the older unversioned
         // layer PNG. A pure-vector project with neither cache still uses it.
-        let source_cached=self.source_cache.parent.affects_render(self)
+        let source_cached=tegola_source||self.source_cache.parent.affects_render(self)
             || (matches!(l.cfg.kind,Kind::Raster|Kind::Hillshade)&&l.cfg.raster_mbtiles.is_none()&&map_tile_render_gpu::raster_cache::configured());
         if style.is_none() && !source_cached {
             let mut cache=self.cache.lock().unwrap();
@@ -864,6 +872,7 @@ impl App {
             }
         };
         let data = result;
+        if tegola_source{tegola_live::active(self)?.verify(self).map_err(|_|tegola_live::unavailable())?;}
         if style.is_none() && !source_cached {
             self.cache.lock().unwrap().put(key, data.clone());
         }
@@ -911,7 +920,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     let style_features=serde_json::json!({"linked_styles":true,"project_palettes":true,"style_expressions":true,"raster_display":true,"symbol_passes":true,"polygon_fills":true,"labels":true,"curved_labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"blend_modes":map_tile_render_gpu::blend::BlendMode::ALL,"vector_mvt":mvt::enabled(),"aggregate_vector_mvt":mvt::aggregate_enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_grade":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS});
-    let mut health=serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"full_vector_archive":full_vector_native::stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":style_features});
+    let mut health=serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"tegola_cache":tegola_live::status(&s),"full_vector_archive":full_vector_native::stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":style_features});
     health["render_admission"] = admission::snapshot();
     health["postgis_pool"] = map_tile_render_gpu::postgis_pool_snapshot();
     Json(health)

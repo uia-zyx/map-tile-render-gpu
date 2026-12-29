@@ -50,6 +50,7 @@ pub(super) struct FailureMemo{
     queries:Mutex<HashMap<QueryKey,SourceFailureKind>>,
     oldest_hit:Mutex<Option<Instant>>,
     deadline:Mutex<Option<Instant>>,
+    tegola:super::tegola_live::RequestMemo,
 }
 impl FailureMemo{
     pub(super) fn record_oldest_hit(&self,at:Instant){let mut old=self.oldest_hit.lock().unwrap();*old=Some(old.map_or(at,|prior|prior.min(at)));}
@@ -595,6 +596,24 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
         .ok_or_else(|| bad("missing vector source"))?;
     let cache = &app.source_cache;
     let identity=app.source_identities[idx].ok_or_else(||bad("missing vector source identity"))?;
+    if super::tegola_live::selected(app){
+        let fatal=|status,code,message,retryable|SourceRenderFailure::Fatal(super::ApiErrorData::typed(status,message,code,retryable).at("tegola_source",Some(&l.cfg.id)));
+        if fresh||mask_filter.is_some(){return Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_frozen_source","Tegola source is frozen; recompile the saved generation instead of forcing SQL or masks",false));}
+        let tile=tile.filter(|t|!t.is_metatile()).ok_or_else(||fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_viewport","Tegola source requires ordinary XYZ tiles",false))?;
+        let runtime=super::tegola_live::active(app).map_err(SourceRenderFailure::Fatal)?;
+        let result=runtime.source(app,idx,tile,bbox,style.unwrap_or(&l.cfg.style),memo.map(|m|&m.tegola)).await;
+        return match result{
+            Ok(data)=>{if let Some(m)=memo{let at=Instant::now();m.record_oldest_hit(at);m.record_deadline(at,Duration::from_secs(86400));}
+                super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"tegola_cache");Ok(data)},
+            Err(error)=>{
+                let reason=error.to_string();
+                if reason.contains("does not cover this style search buffer"){Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_coverage","Tegola encoded coverage is insufficient for this style search; use a compatible finer source generation",false))}
+                else if reason.contains("unselected field")||reason.contains("unsupported implicit/complex"){Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_style","Tegola saved style requires different source fields or unsupported paint; recompile",false))}
+                else if reason.contains("MVT features")||reason.contains("MVT vertex budget")||reason.contains("decoded aggregate budget"){Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_feature_budget","Tegola vector tile exceeds the native bounded profile; use a finer source generation",false))}
+                else{Err(fatal(axum::http::StatusCode::SERVICE_UNAVAILABLE,"tegola_source_unavailable","Tegola cache/source generation unavailable; retry or rebuild the saved generation",true))}
+            }
+        };
+    }
     let (key,tight,overview_bbox_area)=query_context(app,idx,identity,bbox,zoom,mask_filter,tile,style);
     // Strict high-zoom rendering is a separate, fail-closed source
     // policy. It never falls into exact child SQL or group-member SQL,

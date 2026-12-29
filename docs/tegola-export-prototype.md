@@ -1,0 +1,91 @@
+# Native Tegola shared vector cache (validation prototype)
+
+Tegola is the common MVT generator for a single vector cache intended for both
+RustMap native PNG rendering and MapLibre. This isolated prototype does not
+replace the currently working server path or activate itself in a saved project.
+
+## Contract and limitations
+
+- Tegola v0.21.2 (MIT) is built as a persistent local Go IPC helper using public
+  provider/atlas/cache APIs. No Tegola HTTP process or one process per tile.
+- The explicit local operator manifest binds one authorized, read-only
+  EPSG:3857 PostGIS connection, 1–16 logical layers, frozen equality predicates,
+  geometry type and selected scalar fields. SQL raw fragments, unsupported
+  profiles, arbitrary credentials and unselected fields are not accepted.
+- The compiler emits TOML with environment-only connection/cache settings,
+  MapLibre JSON basic paint, and immutable `export.json`. Cache key includes
+  source/data revision, exact SQL, selected fields, anchor and strict validation
+  profile. Paint edits keep the same map identity.
+- MVT at z14 is quantized and clipped, not original lossless geometry; at z22
+  the extent4096 source grid represents roughly 16 CSS pixels. Fine structures
+  can collapse. Labels, dashes, patterns and complex native symbols may differ
+  when reconstructed from MVT. Native PNG must use supported decoded styles;
+  unsupported MapLibre styles remain explicit, not silently discarded.
+- Raster and hillshade are not Tegola vectors; they retain their native imagery
+  processing. This is not a second vector cache.
+- Linux/Docker Unix sockets only. Windows native SDK reader may work separately,
+  but the IPC helper is **not** yet a verified Windows named-pipe implementation.
+
+## Generate and run
+
+Adapt `examples/tegola/manifest.json` to actual authorized source metadata.
+Run `python3 tools/export_tegola.py my-manifest.json ./tegola-export --base-url http://127.0.0.1:8080 --cache-maxzoom 14`.
+The URL is the future authorized RustMap PBF route; this helper does not bind it.
+Use separate private cache and socket directories, unique for the database
+authorization and project/source identity. Provide `TEGOLA_PG_URI` (read-only
+connection with bounded pool and appropriate TLS) and `TEGOLA_CACHE_PATH`
+through environment, never in the JSON/TOML. Build `tools/tegola-ipc` with
+pinned Go1.23.4 and the exact go.mod/go.sum lock; launch:
+
+```sh
+mkdir -m 700 ~/.cache/rms-tegola-ipc ~/.cache/rms-tegola-private
+export TEGOLA_CACHE_PATH="$HOME/.cache/rms-tegola-private"
+rms-tegola-ipc --export ./tegola-export --socket "$HOME/.cache/rms-tegola-ipc/generation.sock" --workers 4
+```
+
+The authorized Rust native client validates every layer, selected attribute and
+geometry before publication:
+
+1. `prepare` with target XYZ returns a verified warm entry or staging token
+   with actual ancestor XYZ, exact bytes SHA and generation-private staging key.
+2. On prepare miss the Go helper calls Tegola once; duplicate requests share the
+   pending token. Rust reads the bounded staging bytes, checks SHA and strict
+   native MVT profile (all layers/attrs/geometry, exact consumer limits).
+3. `commit` with token+SHA publishes the original official gzip cache tile at
+   `<root>/<map>/<z>/<x>/<y>` and atomically renames a matching
+   `.rms-proof.json` digest sidecar. Abort deletes only staging.
+4. Rust PNG and MapLibre can read the exact same immutable verified cache
+   bytes. Missing or mismatched proof means not published; never serve partial
+   files. MapLibre requests the actual ancestor (source maxzoom14) and
+   overzooms locally; don't mislabel parent geometry as child XYZ.
+
+The helper has a generation writer flock plus keyed coalescing, a bounded
+worker/connection queue, 2 MiB compressed and 8 MiB expanded byte limits,
+16 staging tokens per generation and 32 per private root. Commit/abort duplicate
+tokens are idempotent while their bounded receipt lives. Inactive generation
+staging can be reclaimed under its lock; **committed** old tiles are never
+deleted by this helper. Warm native proof reads bypass Go and SQL. Integrity
+markers bind bytes and generation under private directory ownership, not a
+claim of external cryptographic signatures.
+
+A new data revision creates a new immutable map name and socket. The intended
+project integration starts/validates the new generation, atomically switches new
+requests, drains old readers, then stops the old helper; old committed bytes
+remain available to in-flight readers. Automatic project compilation/activation
+is an additional server-lifecycle task, not implemented by this CLI.
+
+## Validation
+
+The combined fixture must use actual read-only PostGIS, the native Go producer,
+strict Rust validation/commit, the same native PNG renderer and actual Chromium
+MapLibre from identical proof-verified gzip bytes. It checks coalesced source
+query, z18/z22 parent identity, native PNG pixels, MapLibre pixels, warm/restart
+SQL0, generation retention and real over-feature-budget rejection without proof.
+No worldwide benchmark or physical GPU throughput claim.
+
+References:
+- [Official Tegola config](https://tegola.io/documentation/configuration/)
+- [Official PostGIS MVT provider](https://github.com/go-spatial/tegola/blob/v0.21.2/mvtprovider/postgis/README.md)
+- [Official Tegola map encoder](https://github.com/go-spatial/tegola/blob/v0.21.2/atlas/map.go)
+- [Official file cache](https://github.com/go-spatial/tegola/blob/v0.21.2/cache/file/file.go)
+- [Tegola MIT license](https://github.com/go-spatial/tegola/blob/v0.21.2/LICENSE.md)

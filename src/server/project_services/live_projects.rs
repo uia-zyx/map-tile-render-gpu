@@ -10,6 +10,8 @@ use map_tile_render_gpu::{
 use serde_json::{json, Value};
 use std::io::Read;
 use tokio::sync::Mutex as AsyncMutex;
+#[path = "tegola_compile.rs"]
+mod tegola_compile;
 
 const RESIDENT: usize = 4;
 const ASSET_MAX: u64 = 8 * 1024 * 1024;
@@ -520,6 +522,8 @@ fn build(
         source_cache_budget: base.source_cache_budget.clone(),
         source_identities,
         diagnostics:diagnostics::DiagnosticStore::default(),
+        tegola:None,
+        tegola_activation_error:false,
         project_slug: Some(k.to_owned()),
         view,
         attribution: base.attribution.clone(),
@@ -548,6 +552,7 @@ fn bind_disk_tiles(app:&mut Shared,draft:&ProjectDraft,revision:Option<&str>){
         let cache=owned.disk_cache.clone();
         owned.disk_tiles=cache.and_then(|cache|cache.bind(owned,draft,revision));
     }
+    super::tegola_live::bind(app,revision);
 }
 impl Projects {
     async fn get(&self, key: &str) -> ApiResult<Shared> {
@@ -564,7 +569,7 @@ impl Projects {
         let k = key.to_owned();
         let cache_budget = self.cache_budget.clone();
         let app = tokio::task::spawn_blocking(move || {
-            let (draft,revision) = if base.disk_cache.is_some(){
+            let (draft,revision) = if base.disk_cache.is_some()||std::env::var_os("MAP_TEGOLA_PROJECT_EXPORT_ROOT").is_some(){
                 store.read_active_revision(&k).map_err(fail)?.ok_or_else(unknown)?
             }else{(store.read_active(&k).map_err(fail)?.ok_or_else(unknown)?,None)};
             let mut app=build(&base, &store, &k, &draft, cache_budget).map_err(fail)?;
@@ -1405,6 +1410,19 @@ async fn full_snapshot_cancel(State(s):State<Service>,AxPath(k):AxPath<String>)-
     s.get(&k).await?;Ok(Json(full_vector_snapshot::cancel(&k).map_err(bad)?))
 }
 
+async fn scoped_tegola_status(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Response>{
+    let app=s.get(&k).await?;Ok(no_store(Json(super::tegola_live::status(&app)).into_response()))
+}
+async fn scoped_tegola_tile(State(s):State<Service>,AxPath((k,z,x,y)):AxPath<(String,u8,u32,String)>,Query(q):Query<super::tegola_live::TileQuery>)->ApiResult<Response>{
+    let app=s.get(&k).await?;super::tegola_live::tile(&app,z,x,&y,q).await
+}
+async fn scoped_tegola_style(State(s):State<Service>,AxPath(k):AxPath<String>,headers:axum::http::HeaderMap,Query(q):Query<super::tegola_live::TileQuery>)->ApiResult<Response>{
+    let app=s.get(&k).await?;super::tegola_live::document(&app,&headers,q,true)
+}
+async fn scoped_tegola_tilejson(State(s):State<Service>,AxPath(k):AxPath<String>,headers:axum::http::HeaderMap,Query(q):Query<super::tegola_live::TileQuery>)->ApiResult<Response>{
+    let app=s.get(&k).await?;super::tegola_live::document(&app,&headers,q,false)
+}
+
 pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
     let s = Arc::new(Projects {
         store,
@@ -1429,6 +1447,12 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         .route("/api/projects/{slug}/history/{revision}/rollback",post(revision_rollback).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects/{slug}/terrain/dem/import", post(scoped_dem_import))
         .route("/api/projects/{slug}/terrain/derive", post(scoped_terrain_derive).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/projects/{slug}/tegola/status",get(scoped_tegola_status))
+        .route("/api/projects/{slug}/tegola/plan",post(tegola_compile::plan).layer(DefaultBodyLimit::max(1024)))
+        .route("/api/projects/{slug}/tegola/prepare",post(tegola_compile::prepare).layer(DefaultBodyLimit::max(1024)))
+        .route("/api/projects/{slug}/tegola/tiles/{z}/{x}/{y}",get(scoped_tegola_tile))
+        .route("/api/projects/{slug}/tegola/style.json",get(scoped_tegola_style))
+        .route("/api/projects/{slug}/tegola/tilejson.json",get(scoped_tegola_tilejson))
         .route("/api/projects/{slug}/vector-snapshot/plan",post(full_snapshot_plan).layer(DefaultBodyLimit::max(16*1024)))
         .route("/api/projects/{slug}/vector-snapshot",get(full_snapshot_status).post(full_snapshot_start).layer(DefaultBodyLimit::max(16*1024)))
         .route("/api/projects/{slug}/vector-snapshot/cancel",post(full_snapshot_cancel))

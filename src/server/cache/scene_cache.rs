@@ -12,6 +12,7 @@ pub(super) struct FetchedVector {
     json: Option<GeoJson>,
     raw: Option<Raw>,
     reservation:Option<Arc<sources::LargeTileBudget>>,
+    shared_scene:Option<Arc<Scene>>,shared_json:Option<Arc<GeoJson>>,
 }
 #[derive(Clone,Debug,Eq,PartialEq,Hash)]
 struct Identity { pointer:usize, context:Option<ParentSelection> }
@@ -19,15 +20,17 @@ struct Identity { pointer:usize, context:Option<ParentSelection> }
 struct ParentSelection { bbox:[u64;4], zoom:Option<sources::ZoomSelection> }
 struct Raw { bytes:Arc<Vec<u8>>, at:Instant, source:[u8;32], generation:u64, context:Option<ParentSelection> }
 impl FetchedVector {
-    pub(super) fn plain(json:GeoJson)->Self{Self{json:Some(json),raw:None,reservation:None}}
-    pub(super) fn exact(json:Option<GeoJson>,bytes:Arc<Vec<u8>>,at:Instant,source:[u8;32],generation:u64)->Self{Self{json,raw:Some(Raw{bytes,at,source,generation,context:None}),reservation:None}}
+    pub(super) fn plain(json:GeoJson)->Self{Self{json:Some(json),raw:None,reservation:None,shared_scene:None,shared_json:None}}
+    pub(super) fn exact(json:Option<GeoJson>,bytes:Arc<Vec<u8>>,at:Instant,source:[u8;32],generation:u64)->Self{Self{json,raw:Some(Raw{bytes,at,source,generation,context:None}),reservation:None,shared_scene:None,shared_json:None}}
     /// Parent membership and native topology have already been checked on
     /// every request. Exact immutable block plus exact child selection avoids
     /// rebuilding the scene; parent data age stays owned by ParentCache.
-    pub(super) fn parent(json:GeoJson,bytes:Arc<Vec<u8>>,bbox:[f64;4],zoom:Option<sources::ZoomSelection>,source:[u8;32],generation:u64)->Self{Self{json:Some(json),raw:Some(Raw{bytes,at:Instant::now(),source,generation,context:Some(ParentSelection{bbox:bbox.map(f64::to_bits),zoom})}),reservation:None}}
-    pub(super) fn reserved(json:GeoJson,reservation:Arc<sources::LargeTileBudget>)->Self{Self{json:Some(json),raw:None,reservation:Some(reservation)}}
+    pub(super) fn parent(json:GeoJson,bytes:Arc<Vec<u8>>,bbox:[f64;4],zoom:Option<sources::ZoomSelection>,source:[u8;32],generation:u64)->Self{Self{json:Some(json),raw:Some(Raw{bytes,at:Instant::now(),source,generation,context:Some(ParentSelection{bbox:bbox.map(f64::to_bits),zoom})}),reservation:None,shared_scene:None,shared_json:None}}
+    pub(super) fn reserved(json:GeoJson,reservation:Arc<sources::LargeTileBudget>)->Self{Self{json:Some(json),raw:None,reservation:Some(reservation),shared_scene:None,shared_json:None}}
+    pub(super) fn prepared(scene:Arc<Scene>,json:Arc<GeoJson>)->Self{Self{json:None,raw:None,reservation:None,shared_scene:Some(scene),shared_json:Some(json)}}
     pub(super) fn into_json(self)->anyhow::Result<GeoJson>{
         anyhow::ensure!(self.reservation.is_none(),"large render payload requires native scene");
+        if let Some(json)=self.shared_json{return Ok((*json).clone());}
         match self.json{Some(j)=>Ok(j),None=>sources::parse_postgis_tile(&self.raw.expect("exact payload").bytes)}
     }
     fn into_scene(mut self)->anyhow::Result<Scene>{
@@ -50,6 +53,7 @@ impl SceneCache {
     /// triangulation. Duplicate concurrent builds are harmless and bounded by
     /// the request admission semaphore; only one scene is retained per payload.
     pub(super) fn prepare(&self,mut payload:FetchedVector,allow:bool)->anyhow::Result<(Arc<Scene>,&'static str)>{
+        if let Some(scene)=payload.shared_scene.take(){return Ok((scene,"tegola_parent_scene"));}
         let raw=payload.raw.take();
         if !allow||self.max_bytes==0||self.ttl.is_zero()||raw.is_none(){
             payload.raw=raw;return Ok((Arc::new(payload.into_scene()?),"bypass"));

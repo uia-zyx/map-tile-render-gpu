@@ -503,7 +503,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 && tile.z <= cfg.max_zoom
                 && cfg.scale_range().includes(scale)
         }).collect::<Vec<_>>();
-    if !recovery.fresh && !super::admission::is_prefetch() && s.source_cache.parent.affects_render(s) && !s.source_cache.parent.background() {let _=tokio::time::timeout(std::time::Duration::from_secs(9),s.source_cache.parent.prefetch(s,tile,&requests)).await;}
+    if !super::tegola_live::selected(s) && !recovery.fresh && !super::admission::is_prefetch() && s.source_cache.parent.affects_render(s) && !s.source_cache.parent.background() {let _=tokio::time::timeout(std::time::Duration::from_secs(9),s.source_cache.parent.prefetch(s,tile,&requests)).await;}
     let requested=requests.len();let mut issues=Vec::new();
     let eligible=recovery.enabled&&!tile.is_metatile()&&!super::request_guard::public_viewer_enabled()
         && requests.iter().all(|(idx,_)|{
@@ -513,14 +513,14 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
         });
     let source_fanout=super::admission::source_fanout(tile.z,eligible).min(requested.max(1));
     tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),source_fanout,requested,"composite_source_fanout");
-    let memo=(recovery.enabled||recovery.track_source_age).then(||Arc::new(source_cache::FailureMemo::default()));
+    let memo=(recovery.enabled||recovery.track_source_age||super::tegola_live::selected(s)).then(||Arc::new(source_cache::FailureMemo::default()));
     // Compatible catalog-bound visible layers can share a native spatial
     // SELECT even without an authored group. Exact bbox, effective zoom
     // predicate, simplification and operator authority are part of the key.
     // Prefer authored groups, then largest savings. Cap retained unions to
     // three * 6 MiB of SQL payload; all other sources stay independent.
     let mut group_batches=HashMap::<usize,Arc<source_cache::GroupBatch>>::new();
-    if !recovery.fresh{
+    if !recovery.fresh&&!super::tegola_live::selected(s){
         let mut eligible=HashMap::<source_cache::GroupKey,Vec<usize>>::new();
         for (idx,_) in &requests{
             let l=&s.layers[*idx];
@@ -1009,8 +1009,13 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
     if raster_cached&&s.disk_tiles.is_none(){return Err("raster_source_cache");}
     let raster_versioned=raster_cached;
     let postgis=dependencies.iter().any(|&i|s.layers[i].dsn.is_some());
-    let parent=s.source_cache.parent.enabled();
-    let exact=s.source_cache.parent.exact_enabled();
+    let tegola=if postgis&&super::tegola_live::selected(s){
+        let rt=super::tegola_live::active(s).map_err(|_|"tegola_generation_unavailable")?;
+        rt.verify_stamp(s).map_err(|_|"tegola_generation_changed")?;
+        Some(rt)
+    }else{None};
+    let parent=tegola.is_none()&&s.source_cache.parent.enabled();
+    let exact=tegola.is_none()&&s.source_cache.parent.exact_enabled();
     // Managed exact results have their own persistent revision even when
     // speculative parent coverage is OFF. An attestation mismatch must
     // never fall through to an unversioned legacy PNG.
@@ -1024,6 +1029,7 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
     let mut attestation_probes=0usize;
     for &idx in &dependencies{
         let l=&s.layers[idx];
+        if tegola.is_some(){continue;}
         if let Some(expected)=source_cache::managed_regional_source(l){
             if verified_generation.as_ref()!=Some(&expected){
                 attestation_probes+=1;
@@ -1034,7 +1040,7 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
         }
     }
     let exact_managed=exact&&!managed_generations.is_empty();
-    let versioned_postgis=parent||exact_managed;
+    let versioned_postgis=tegola.is_some()||parent||exact_managed;
     let legacy=FinalLineage{stamp:None,immutable:false,raster:false};
     if !versioned_postgis&&!raster_versioned{return Ok(legacy);}
     if !postgis&&!raster_versioned{
@@ -1043,15 +1049,15 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
     }
     // A raster with no source revision contract must not extend parent PNGs.
     if raster&&!raster_versioned{return Err("mixed_raster_lineage");}
-    if postgis&&(!versioned_postgis||!s.source_cache.final_cache_readable()){return Err("raw_cache_not_readable");}
+    if postgis&&(!versioned_postgis||(tegola.is_none()&&!s.source_cache.final_cache_readable())){return Err("raw_cache_not_readable");}
     if dependencies.iter().any(|&i|s.layers[i].cfg.vector_mbtiles.is_some()||s.layers[i].cfg.raster_mbtiles.is_some()){return Err("mbtiles_lineage");}
     let mut h=Sha256::new();
-    h.update(b"composite-source-lineage-v4");
+    if let Some(rt)=tegola{h.update(b"composite-tegola-lineage-v1");h.update(rt.map().as_bytes());}else{h.update(b"composite-source-lineage-v4");}
     h.update(s.source_cache.source_epoch());
     // The persistent source revision fences cache identity across restart.
     // The process-local generation is checked separately during a request.
-    h.update(s.source_cache.ttl().as_secs().to_le_bytes());
-    if postgis{
+    if tegola.is_none(){h.update(s.source_cache.ttl().as_secs().to_le_bytes());}
+    if postgis&&tegola.is_none(){
         h.update([u8::from(parent),u8::from(exact)]);
         if parent{let policy=s.source_cache.parent.final_policy().ok_or("parent_policy_unavailable")?;
             h.update(serde_json::to_vec(&policy).map_err(|_|"stamp_encoding")?);}
@@ -1086,6 +1092,7 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
         let identity=s.source_identities[idx].ok_or("source_identity_missing")?;
         h.update((idx as u64).to_le_bytes());h.update(identity.source);h.update(identity.filter);
         postgis_dependencies+=1;
+        if let Some(rt)=tegola{h.update(rt.binding_name(idx).ok_or("tegola_binding_unavailable")?.as_bytes());continue;}
         let parent_revision=match parent_revisions.get(&identity.source){
             Some(&revision)=>revision,
             None=>{let revision=s.source_cache.parent.final_source_revision(s,identity).ok_or("parent_revision_unavailable")?;parent_revisions.insert(identity.source,revision);revision}
@@ -1128,7 +1135,8 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     });
     let request_generation=s.source_cache.final_cache_generation();
     let external=layers.iter().any(|&i|s.layers[i].cfg.raster_mbtiles.is_some()||s.layers[i].cfg.vector_mbtiles.as_ref().is_some_and(|v|!v.full_features));
-    let current_stamp=||(!external&&stamp.is_none())||(s.source_cache.final_cache_generation()==request_generation&&final_source_stamp(s,tile,&layers).ok()==lineage_policy);
+    let tegola_source=super::tegola_live::selected(s)&&layers.iter().any(|&i|s.layers[i].dsn.is_some());
+    let current_stamp=||(!external&&!tegola_source&&stamp.is_none())||(s.source_cache.final_cache_generation()==request_generation&&final_source_stamp(s,tile,&layers).ok()==lineage_policy);
     let debug=tracing::enabled!(target:observability::TARGET,tracing::Level::DEBUG);
     let key_id=if debug{key.as_ref().map_or(0,|k|s.disk_tiles.as_ref().map_or_else(||observability::opaque_cache_key(&(Arc::as_ptr(s) as usize,k)),|disk|disk.diagnostic_key(k)))}else{0};
     // The full cache key deliberately includes more than XYZ and layer count.
@@ -1165,7 +1173,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     });
     if legacy_mutable{recovery.track_source_age=true;}
     let write_only=(key.is_some() && s.project_slug.is_some() && s.disk_write_only)||persistent.is_some_and(|(disk,_)|disk.write_only());
-    if write_only{recovery.fresh=true;}
+    if write_only&&!tegola_source{recovery.fresh=true;}
     let speculative=super::admission::is_prefetch();
     // Only ordinary saved cacheable tiles are useful speculation. Do not
     // warm drafts, refresh requests, low-zoom broad scans or sources whose
@@ -1183,7 +1191,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
             if current_stamp(){
                 trace_lookup("hit","hit","initial");
                 tracing::debug!(target: observability::TARGET,request_id=observability::request_id(),stage="composite_cache",outcome="hit",duration_ms=ms(cache_started.elapsed()),"stage");
-                if !speculative{super::parent_vector_cache::ParentCache::schedule_background(s,tile);}
+                if !speculative&&!super::tegola_live::selected(s){super::parent_vector_cache::ParentCache::schedule_background(s,tile);}
                 return Ok((data,true,None));
             }
             trace_lookup("miss","source_revision_changed","initial");
@@ -1206,7 +1214,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     }else{None};
     if !recovery.fresh{
         if let Some(data)=fresh_png(s,key.as_ref()).await.0.filter(|_|current_stamp()){
-            trace_lookup("hit","hit","after_key_flight");if !speculative{super::parent_vector_cache::ParentCache::schedule_background(s,tile);}return Ok((data,true,None));
+            trace_lookup("hit","hit","after_key_flight");if !speculative&&!super::tegola_live::selected(s){super::parent_vector_cache::ParentCache::schedule_background(s,tile);}return Ok((data,true,None));
         }
     }
     // Saved composite ZIP already waits for the bounded shared work slot;
@@ -1229,7 +1237,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     queue.finish("ok");
     // A previous request may have populated the cache while we waited.
     if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await.0.filter(|_|current_stamp()){
-        trace_lookup("hit","hit","after_queue");if !speculative{super::parent_vector_cache::ParentCache::schedule_background(s,tile);}return Ok((data,true,None));
+        trace_lookup("hit","hit","after_queue");if !speculative&&!super::tegola_live::selected(s){super::parent_vector_cache::ParentCache::schedule_background(s,tile);}return Ok((data,true,None));
     }}
     if recovery.fresh {if let Some(k)=key.as_ref(){s.cache.lock().unwrap().remove(k);}
         if let Some((disk,k))=persistent{disk.forget(k).await;}
@@ -1257,6 +1265,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
             })??
     };
     let RenderOutcome{image:img,report,oldest_query_hit,source_deadline}=outcome;
+    if tegola_source{super::tegola_live::active(s)?.verify(s).map_err(|_|super::tegola_live::unavailable())?;}
     let png_stage=observability::Stage::start("composite_png");
     let bytes = tokio::task::spawn_blocking(move || {
         // Cancellation must not release a still-running PNG encoder's slot.
@@ -1325,7 +1334,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         else{reason=policy_reason;}
         trace_admission(if reason=="stored"{"stored"}else{"skipped"},reason,bytes.len(),remaining_ms);
         None};
-    if receipt.is_none()&&!recovery.fresh&&!speculative{super::parent_vector_cache::ParentCache::schedule_background(s,tile);}
+    if receipt.is_none()&&!recovery.fresh&&!speculative&&!super::tegola_live::selected(s){super::parent_vector_cache::ParentCache::schedule_background(s,tile);}
     Ok((bytes,false,receipt))
 }
 

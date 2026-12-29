@@ -1,0 +1,233 @@
+//! Opt-in activation of one compiler-authorized, immutable Tegola project
+//! generation. Ordinary PostGIS rendering never falls back to the old
+//! vector path once this generation is selected. External rasters/archives
+//! retain their existing source paths.
+use super::*;
+use anyhow::ensure;
+use map_tile_render_gpu::{sdk::mvt_required_fields,tegola_project_cache::{TegolaProjectCache,TegolaProjectTile},mvt_decode::{ancestor_tile,MvtLayerSpec}};
+use serde::Deserialize;
+use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},io::Read,time::{Instant,Duration}};
+use tokio::sync::OnceCell;
+
+#[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct Active{
+    format:String,project:String,map:String,style_revision:String,data_revision:String,
+}
+#[derive(Clone,Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Leaf{
+    source_layer:String,source_identity:String,filter_identity:String,
+}
+#[derive(Clone,Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bindings{
+    format:String,project:String,map:String,style_revision:String,data_revision:String,
+    leaves:BTreeMap<String,Leaf>,
+    #[serde(default)] maplibre_unsupported:Vec<String>,
+    #[serde(default)] native_unsupported:Vec<String>,
+}
+pub(super) struct Runtime{
+    active:Active,pointer:PathBuf,bindings_dir:PathBuf,cache:TegolaProjectCache,bindings:BTreeMap<usize,Leaf>,
+    maplibre_unsupported:bool,managed_layer:Option<usize>,external_source:Option<String>,
+}
+fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
+fn safe(v:&str)->bool{!v.is_empty()&&v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'-'|b'.'))&&v!="."&&v!=".."}
+fn map_key(v:&str)->bool{v.strip_prefix("rms_").is_some_and(|s|s.len()==24&&s.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')))}
+fn read_json<T:serde::de::DeserializeOwned>(path:&Path,max:usize)->Result<T>{
+    let before=std::fs::symlink_metadata(path)?;ensure!(before.is_file()&&!before.file_type().is_symlink()&&before.len()>0&&before.len()<=max as u64,"invalid Tegola generation metadata");
+    let mut bytes=Vec::new();std::fs::File::open(path)?.take(max as u64+1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64==before.len()&&std::fs::symlink_metadata(path)?.modified()?==before.modified()?,"Tegola generation metadata changed");
+    Ok(serde_json::from_slice(&bytes)?)
+}
+fn local_child(root:&Path,parts:&[&str])->Result<PathBuf>{
+    let mut p=root.to_owned();
+    for part in parts{ensure!(safe(part),"invalid Tegola private path component");p.push(part);
+        match std::fs::symlink_metadata(&p){Ok(m)=>ensure!(!m.file_type().is_symlink(),"Tegola private path must not be a symlink"),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),Err(e)=>return Err(e.into())}}
+    Ok(p)
+}
+fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
+    let Some(project)=app.project_slug.as_deref() else{return Ok(None);};
+    let Some(root)=std::env::var_os("MAP_TEGOLA_PROJECT_EXPORT_ROOT") else{return Ok(None);};
+    ensure!(safe(project),"invalid Tegola project scope");
+    let root=PathBuf::from(root).canonicalize()?;
+    let pointer=local_child(&root,&[project,"active.json"])?;
+    match std::fs::symlink_metadata(&pointer){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),Ok(_)=>()}
+    let active:Active=read_json(&pointer,4096)?;
+    ensure!(active.format=="rms-tegola-active-v1"&&active.project==project&&map_key(&active.map)&&safe(&active.data_revision)&&safe(&active.style_revision)&&revision==Some(active.style_revision.as_str()),"Tegola active generation or saved revision mismatch");
+    let bindings_dir=local_child(&root,&[project,&active.map,"bindings"])?;
+    let bindings_path=local_child(&bindings_dir,&[&format!("{}.json",active.style_revision)])?;
+    let b:Bindings=read_json(&bindings_path,256*1024)?;
+    ensure!(b.format=="rms-tegola-bindings-v1"&&b.project==project&&b.map==active.map&&b.style_revision==active.style_revision&&b.data_revision==active.data_revision&&b.native_unsupported.is_empty(),"Tegola project binding mismatch or unsupported native style");
+    let manifest=local_child(&root,&[project,&active.map,"export.json"])?;
+    let cache_root=PathBuf::from(std::env::var_os("MAP_TEGOLA_CACHE_ROOT").context("Tegola cache root required")?);
+    let ipc_root=PathBuf::from(std::env::var_os("MAP_TEGOLA_IPC_ROOT").context("Tegola IPC root required")?).canonicalize()?;
+    let socket=local_child(&ipc_root,&[&format!("{}.sock",active.map)])?;
+    let cache=TegolaProjectCache::open(&manifest,&cache_root,&socket)?;
+    ensure!(cache.map()==active.map&&cache.project()==active.project&&cache.data_revision()==active.data_revision,"Tegola manifest generation mismatch");
+    let mut bindings=BTreeMap::new();let mut managed_layer=None;let mut external_source:Option<String>=None;
+    let mut groups=BTreeSet::new();
+    for (idx,l) in app.layers.iter().enumerate(){
+        if l.dsn.is_none(){continue;}
+        ensure!(l.catalog_leaf.is_some()&&l.overlay.is_none()&&l.cfg.postgis_simplify_m.is_none(),"Tegola active source requires supported authorized catalog leaf");
+        let leaf=b.leaves.get(&l.cfg.id).context("Tegola active generation missing vector leaf")?;
+        let identity=app.source_identities[idx].context("missing authorized source identity")?;
+        ensure!(leaf.source_identity==hex(&identity.source)&&leaf.filter_identity==hex(&identity.filter),"Tegola source authorization identity differs");
+        let spec=cache.specs().iter().find(|s|s.layer.name==leaf.source_layer).context("Tegola bound source layer missing")?;
+        for field in mvt_required_fields(&l.cfg.style)?{ensure!(spec.layer.fields.contains_key(&field),"Tegola saved style uses an unselected field");}
+        // Activation includes hidden leaves. They can become visible without
+        // regenerating a source layer; all raw data was explicitly authorized.
+        groups.insert(leaf.source_layer.clone());bindings.insert(idx,leaf.clone());
+        if source_cache::managed_regional_source(l).is_some(){
+            ensure!(source_cache::managed_regional_generation(l).as_deref()==Some(active.data_revision.as_str()),"Tegola managed source generation changed");
+            managed_layer=Some(idx);
+        }else{
+            let source=l.catalog_leaf.as_ref().context("missing catalog binding")?.source_id();
+            ensure!(external_source.as_deref().is_none_or(|v|v==source),"Tegola external source scope changed");
+            external_source=Some(source.to_owned());
+        }
+    }
+    ensure!(!bindings.is_empty()&&bindings.len()==b.leaves.len()&&groups.len()==cache.specs().len(),"Tegola generation includes unbound or missing source data");
+    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,maplibre_unsupported:!b.maplibre_unsupported.is_empty(),managed_layer,external_source});
+    rt.verify(app)?;
+    Ok(Some(rt))
+}
+/// Called only while a newly built project snapshot is uniquely owned.
+pub(super) fn bind(app:&mut Shared,revision:Option<&str>){
+    let Some(owned)=Arc::get_mut(app)else{return;};
+    match bind_runtime(owned,revision){
+        Ok(rt)=>{owned.tegola=rt;owned.tegola_activation_error=false;}
+        Err(_)=>{owned.tegola=None;owned.tegola_activation_error=true;tracing::warn!(target:"map_tile_render_gpu::tegola","active Tegola generation unavailable; refusing old vector-source fallback");}
+    }
+}
+pub(super) fn selected(app:&App)->bool{app.tegola.is_some()||app.tegola_activation_error}
+pub(super) fn unavailable()->ApiError{ApiErrorData::typed(StatusCode::SERVICE_UNAVAILABLE,"Tegola project generation unavailable; rebuild or activate its saved revision","tegola_generation_unavailable",true).at("tegola_source",None)}
+pub(super) fn active(app:&App)->ApiResult<&Arc<Runtime>>{app.tegola.as_ref().ok_or_else(unavailable)}
+impl Runtime{
+    pub(super) fn map(&self)->&str{&self.active.map}
+    pub(super) fn verify(&self,app:&App)->Result<()>{
+        let current:Active=read_json(&self.pointer,4096)?;
+        ensure!(current==self.active,"Tegola generation replaced");
+        if let Some(idx)=self.managed_layer{ensure!(source_cache::managed_regional_generation(&app.layers[idx]).as_deref()==Some(self.active.data_revision.as_str()),"Tegola managed data generation replaced");}
+        if let Some(source)=&self.external_source{
+            let raw=std::env::var("MAP_TEGOLA_EXTERNAL_REVISIONS_JSON").context("Tegola external data revision policy unavailable")?;
+            ensure!(raw.len()<=16*1024,"Tegola external revision policy too large");
+            let revisions:BTreeMap<String,String>=serde_json::from_str(&raw)?;
+            ensure!(revisions.get(source)==Some(&self.active.data_revision),"Tegola external data revision replaced");
+        }
+        Ok(())
+    }
+    pub(super) fn verify_stamp(&self,app:&App)->Result<()> {self.verify(app)}
+    pub(super) fn binding_name(&self,idx:usize)->Option<&str>{self.bindings.get(&idx).map(|v|v.source_layer.as_str())}
+    pub(super) fn maxzoom(&self)->u8{self.cache.maxzoom()}
+    fn verify_style(&self,idx:usize,style:&Style)->Result<&MvtLayerSpec>{
+        let name=self.binding_name(idx).context("Tegola active layer not bound")?;
+        let spec=&self.cache.specs().iter().find(|s|s.layer.name==name).context("Tegola source layer missing")?.layer;
+        for field in mvt_required_fields(style)?{ensure!(spec.fields.contains_key(&field),"Tegola style uses an unselected field; recompile source");}Ok(spec)
+    }
+    async fn acquire(&self,app:&App,target:Tile)->Result<TegolaProjectTile>{
+        self.verify(app)?;
+        if super::admission::is_prefetch(){return self.cache.read_ready(target)?.context("speculative Tegola parent is not ready");}
+        #[cfg(unix)]let tile=self.cache.acquire(target).await?;
+        #[cfg(not(unix))]let tile=self.cache.read_ready(target)?.context("Tegola producer IPC currently requires Unix; read ready cache only")?;
+        self.verify(app)?;Ok(tile)
+    }
+    async fn prepare(&self,app:&App,target:Tile)->Result<Arc<PreparedParent>>{
+        let raw=self.acquire(app,target).await?;let anchor=raw.encoded().anchor;
+        let cache=self.cache.clone();let map=self.active.map.clone();
+        let layers=tokio::task::spawn_blocking(move||->Result<_>{
+            let raw=raw.into_validated(&cache)?;let mut result=BTreeMap::new();
+            for layer in raw.into_layers(){let name=layer.name().to_owned();result.insert(name,PreparedLayer{json:Arc::new(layer.into_json()),scene:OnceCell::new()});}
+            Ok(result)
+        }).await??;
+        Ok(Arc::new(PreparedParent{map,anchor,layers}))
+    }
+    pub(super) async fn source(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style,memo:Option<&RequestMemo>)->Result<super::scene_cache::FetchedVector>{
+        let spec=self.verify_style(idx,style)?;
+        let anchor=ancestor_tile(target,target.z.min(self.cache.maxzoom()))?;
+        let coverage=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
+        ensure!(bbox[0]>=coverage[0]&&bbox[1]>=coverage[1]&&bbox[2]<=coverage[2]&&bbox[3]<=coverage[3],"Tegola encoded parent does not cover this style search buffer");
+        let parent=match memo{
+            Some(memo)=>memo.parent.get_or_try_init(||self.prepare(app,target)).await?.clone(),
+            None=>self.prepare(app,target).await?,
+        };
+        ensure!(parent.map==self.active.map&&parent.anchor==anchor,"Tegola request attempted to reuse another anchor");
+        let layer=parent.layers.get(&spec.name).context("Tegola decoded source layer absent")?;
+        let scene=layer.scene.get_or_try_init(||{let json=layer.json.clone();async move{
+            tokio::task::spawn_blocking(move||Scene::new((*json).clone()).map(Arc::new)).await?
+        }}).await?.clone();
+        Ok(super::scene_cache::FetchedVector::prepared(scene,layer.json.clone()))
+    }
+}
+struct PreparedLayer{json:Arc<geojson::GeoJson>,scene:OnceCell<Arc<Scene>>}
+struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLayer>}
+/// Per-composite shared parent decode/index; not a second disk cache. Dropping
+/// the request drops the source scene once no renderer retains it.
+#[derive(Default)]
+pub(super) struct RequestMemo{parent:OnceCell<Arc<PreparedParent>>}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TileQuery{map:String,rev:String}
+fn verify_query(rt:&Runtime,q:&TileQuery)->ApiResult<()>{
+    if q.map!=rt.active.map||q.rev!=rt.active.style_revision{return Err(ApiErrorData::typed(StatusCode::CONFLICT,"Tegola browser generation changed; refresh saved project style","tegola_revision_changed",false));}
+    Ok(())
+}
+fn viewer_allowed(rt:&Runtime)->ApiResult<()>{
+    if rt.maplibre_unsupported{return Err(bad("saved project contains paint unsupported by the Tegola MapLibre profile"));}
+    if super::request_guard::public_viewer_enabled()&&rt.cache.specs().iter().any(|s|!s.layer.fields.is_empty()){
+        return Err(ApiError(StatusCode::FORBIDDEN,"public vector viewer does not expose projected source attributes".into()));
+    }Ok(())
+}
+pub(super) async fn tile(app:&Shared,z:u8,x:u32,y:&str,query:TileQuery)->ApiResult<Response>{
+    if !super::mvt::enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"vector tiles disabled by operator".into()));}
+    let rt=active(app)?;
+    verify_query(rt,&query)?;viewer_allowed(rt)?;
+    let y=y.strip_suffix(".pbf").ok_or_else(||bad("Tegola tile must end with .pbf"))?.parse::<u32>().map_err(bad)?;
+    let t=Tile::new(z,x,y).map_err(bad)?;
+    if z>rt.maxzoom(){return Err(bad("request the actual Tegola source XYZ at or below its maxzoom; MapLibre overzooms locally"));}
+    let raw=rt.acquire(app,t).await.map_err(|_|unavailable())?.into_encoded();
+    let gzip=raw.bytes.starts_with(&[0x1f,0x8b]);
+    let mut response=( [(header::CONTENT_TYPE,"application/vnd.mapbox-vector-tile"),(header::CACHE_CONTROL,"no-store")],raw.bytes).into_response();
+    if gzip{response.headers_mut().insert(header::CONTENT_ENCODING,header::HeaderValue::from_static("gzip"));}
+    Ok(response)
+}
+
+fn resolve_tiles(doc:&mut serde_json::Value,rt:&Runtime,origin:&str,style:bool)->ApiResult<()>{
+    let expected=format!("/api/projects/{}/tegola/tiles/{{z}}/{{x}}/{{y}}.pbf?map={}&rev={}",rt.active.project,rt.active.map,rt.active.style_revision);
+    let list=if style{doc.get_mut("sources").and_then(|v|v.get_mut("map-data")).and_then(|v|v.get_mut("tiles"))}else{doc.get_mut("tiles")};
+    let list=list.and_then(|v|v.as_array_mut()).ok_or_else(||bad("invalid compiled Tegola tile template"))?;
+    if list.len()!=1||list[0].as_str()!=Some(expected.as_str()){return Err(bad("compiled Tegola tile template does not match active source"));}
+    list[0]=serde_json::Value::String(format!("{origin}{expected}"));Ok(())
+}
+pub(super) fn document(app:&Shared,headers:&axum::http::HeaderMap,query:TileQuery,style:bool)->ApiResult<Response>{
+    if !super::mvt::enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"vector tiles disabled by operator".into()));}
+    let rt=active(app)?;verify_query(rt,&query)?;viewer_allowed(rt)?;rt.verify(app).map_err(|_|unavailable())?;
+    let suffix=if style{"style"}else{"tilejson"};
+    let path=local_child(&rt.bindings_dir,&[&format!("{}.{suffix}.json",rt.active.style_revision)]).map_err(|_|unavailable())?;
+    let mut doc:serde_json::Value=read_json(&path,1024*1024).map_err(|_|unavailable())?;
+    let origin=discovery::origin(headers)?;
+    resolve_tiles(&mut doc,rt,&origin,style)?;
+    if style{
+        // Native XYZ tiles are 256px while MapLibre cameras use 512px
+        // world tiles. Inline vector options cannot declare tileSize=256;
+        // load the exact compiled TileJSON through a self-contained data URL.
+        let path=local_child(&rt.bindings_dir,&[&format!("{}.tilejson.json",rt.active.style_revision)]).map_err(|_|unavailable())?;
+        let mut tilejson:serde_json::Value=read_json(&path,1024*1024).map_err(|_|unavailable())?;
+        resolve_tiles(&mut tilejson,rt,&origin,false)?;
+        if tilejson["tileSize"].as_u64()!=Some(256)||tilejson["maxzoom"].as_u64()!=Some(rt.maxzoom() as u64)||doc["sources"]["map-data"]["tiles"]!=tilejson["tiles"]{return Err(bad("compiled Tegola XYZ source metadata differs"));}
+        let encoded=serde_json::to_vec(&tilejson).map_err(|_|bad("Tegola TileJSON encoding unavailable"))?;
+        let mut data=String::from("data:application/json,");
+        for b in encoded{if b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b'~'){data.push(b as char)}else{use std::fmt::Write;write!(&mut data,"%{b:02X}").map_err(|_|bad("Tegola TileJSON encoding unavailable"))?;}}
+        let source=doc["sources"]["map-data"].as_object_mut().ok_or_else(||bad("compiled Tegola style source missing"))?;
+        source.remove("tiles");source.insert("url".into(),serde_json::Value::String(data));
+    }
+    rt.verify(app).map_err(|_|unavailable())?;
+    Ok(([(header::CACHE_CONTROL,"no-store")],Json(doc)).into_response())
+}
+
+pub(super) fn status(app:&App)->serde_json::Value{
+    match &app.tegola{
+        Some(rt)=>serde_json::json!({"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"maplibre_unsupported":rt.maplibre_unsupported}),
+        None=>serde_json::json!({"selected":app.tegola_activation_error,"available":false,"activation_error":app.tegola_activation_error}),
+    }
+}

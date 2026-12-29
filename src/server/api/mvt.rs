@@ -75,6 +75,7 @@ pub(super) async fn tile(
         .get(&id)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "unknown layer".into()))?;
     let layer = &app.layers[idx];
+    if layer.dsn.is_some()&&super::tegola_live::selected(&app){return Err(bad("active Tegola project uses its common raw MVT endpoint; do not re-encode child tiles"));}
     if !supported(layer) {
         return Err(bad("layer is not supported by the geometry-only MVT profile; use PNG or a compatible saved style"));
     }
@@ -190,6 +191,7 @@ pub(super) async fn aggregate(
     let ids=query.layers.split(',').collect::<Vec<_>>();
     if ids.is_empty()||ids.len()>MAX_AGGREGATE_LAYERS||ids.iter().any(|v|v.is_empty())||ids.iter().collect::<BTreeSet<_>>().len()!=ids.len(){return Err(bad("select 1–16 distinct aggregate MVT layers"));}
     let indices=ids.iter().map(|id|app.ids.get(*id).copied().ok_or_else(||ApiError(StatusCode::NOT_FOUND,"unknown aggregate MVT layer".into()))).collect::<ApiResult<Vec<_>>>()?;
+    if super::tegola_live::selected(&app)&&indices.iter().any(|&i|app.layers[i].dsn.is_some()){return Err(bad("active Tegola project uses its common raw MVT endpoint; do not re-encode child tiles"));}
     for &idx in &indices{if !aggregate_supported(&app.layers[idx]){return Err(bad(format!("selected layer {} is not supported by aggregate MVT; use PNG or a compatible saved style",app.layers[idx].cfg.id)));}}
     let permit=Arc::new(app.permits.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"renderer busy; retry".into()))?);
     let deadline=Instant::now()+Duration::from_secs(12);

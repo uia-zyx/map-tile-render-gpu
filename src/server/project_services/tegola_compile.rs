@@ -1,0 +1,346 @@
+//! Authoritative saved-project Tegola compilation. No client SQL, DSN or
+//! arbitrary relation accepted. A compiled bundle is private and immutable;
+//! compilation does not authorize or activate an unverified worker.
+use super::*;
+use anyhow::{ensure,bail};
+use map_tile_render_gpu::{catalog::{BoundValue,ColumnKind,TableMetadata},sdk::mvt_required_fields};
+use sha2::{Digest,Sha256};
+use std::collections::{BTreeMap,BTreeSet};
+use std::time::Duration;
+use tokio_postgres::NoTls;
+const MAX_GROUPS:usize=16;
+const MAX_LEAVES:usize=128;
+const MAX_OUTPUT:usize=256*1024;
+#[derive(Clone,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Request {pub revision:String,#[serde(default="default_cap")]pub cache_maxzoom:u8}
+fn default_cap()->u8{14}
+#[derive(Clone,Debug,Serialize)]
+struct Issue {id:String,reason:&'static str}
+#[derive(Clone,Debug,Serialize)]
+struct Leaf {source_layer:String,source_identity:String,filter_identity:String}
+#[derive(Clone,PartialEq)]
+struct Group {id:String,name:String,sql:String,geometry_type:String,fields:BTreeMap<String,String>,filter:Option<FilterExpr>}
+struct Bundle {map:String,data_revision:String,manifest:Value,toml:String,bindings:Value,style:Value,tilejson:Value}
+struct Plan {issues:Vec<Issue>,maplibre_unsupported:Vec<Issue>,group_count:usize,postgis_leaves:usize,passthrough:Vec<String>,bundle:Option<Bundle>}
+impl Plan {
+ fn summary(&self)->Value{json!({"state":if self.bundle.is_some(){"compiled_plan"}else{"blocked"},"compile_ready":self.bundle.is_some(),
+    "maplibre_style_compatible":self.bundle.is_some()&&self.maplibre_unsupported.is_empty(),"postgis_leaves":self.postgis_leaves,"query_groups":self.group_count,
+    "native_passthrough":self.passthrough,"issues":self.issues,"maplibre_unsupported":self.maplibre_unsupported,
+    "map":self.bundle.as_ref().map(|b|&b.map),"data_revision":self.bundle.as_ref().map(|b|&b.data_revision),"active":false,
+    "profile":"quantized_mvt_not_lossless","group_limit":MAX_GROUPS})}
+}
+fn hex(b:&[u8])->String{b.iter().map(|v|format!("{v:02x}")).collect()}
+fn canonical(v:&Value)->Result<Vec<u8>>{
+ // UTF-8 compact sorted JSON; match Go's encoding/json escaping of U+2028/29.
+ fn ordered(v:&Value)->Value{match v{Value::Object(m)=>Value::Object(m.iter().map(|(k,v)|(k.clone(),ordered(v))).collect::<BTreeMap<_,_>>().into_iter().collect()),Value::Array(a)=>Value::Array(a.iter().map(ordered).collect()),_=>v.clone()}}
+ let s=serde_json::to_string(&ordered(v))?;
+ Ok(s.replace('\u{2028}',"\\u2028").replace('\u{2029}',"\\u2029").into_bytes())
+}
+fn digest(v:&Value)->Result<String>{Ok(hex(&Sha256::digest(canonical(v)?)))}
+fn ident(s:&str)->Result<String>{
+ ensure!(!s.is_empty()&&s.len()<=63&&s.bytes().enumerate().all(|(i,b)|b.is_ascii_alphabetic()||b==b'_'||(i>0&&b.is_ascii_digit())),"invalid registered identifier");
+ Ok(format!("\"{s}\""))
+}
+fn token(s:&str)->bool{!s.is_empty()&&s.len()<=80&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')}
+fn normalize(f:&FilterExpr)->Result<FilterExpr>{
+ f.validate()?;
+ fn walk(f:&FilterExpr)->Result<FilterExpr>{match f{
+  FilterExpr::And{children}|FilterExpr::Or{children}=>{
+   let and=matches!(f,FilterExpr::And{..});let mut all=Vec::new();
+   for c in children {let c=walk(c)?;match c{FilterExpr::And{children} if and=>all.extend(children),FilterExpr::Or{children} if !and=>all.extend(children),v=>all.push(v)}}
+   let mut keyed=all.into_iter().map(|v|Ok((canonical(&serde_json::to_value(&v)?)?,v))).collect::<Result<Vec<_>>>()?;
+   keyed.sort_by(|a,b|a.0.cmp(&b.0));keyed.dedup_by(|a,b|a.0==b.0);
+   let mut children=keyed.into_iter().map(|(_,v)|v).collect::<Vec<_>>();
+   if children.len()==1{return Ok(children.pop().unwrap())}
+   Ok(if and{FilterExpr::And{children}}else{FilterExpr::Or{children}})
+  },_=>Ok(f.clone())}}
+ let out=walk(f)?;out.validate()?;Ok(out)
+}
+fn literal(v:&BoundValue)->String{
+ let s=match v {BoundValue::Integer(v)=>v.to_string(),BoundValue::Number(v)=>v.to_string(),BoundValue::Numeric(v)|BoundValue::Text(v)|BoundValue::Uuid(v)=>v.clone(),BoundValue::Bool(v)=>v.to_string()};
+ // Text bytes only, then preserve catalog compiler's explicit type casts.
+ // No quoted user text, SQL/Tegola tokens, locale or backslash interpolation.
+ format!("convert_from(decode('{}','hex'),'UTF8')",hex(s.as_bytes()))
+}
+fn predicate(f:&FilterExpr,m:&TableMetadata)->Result<String>{
+ let compiled=catalog::compile_filter(f,m,1)?;let mut out=String::new();let b=compiled.predicate.as_bytes();let mut i=0;
+ while i<b.len(){if b[i]!=b'$'{out.push(b[i] as char);i+=1;continue;}
+  let begin=i+1;i=begin;while i<b.len()&&b[i].is_ascii_digit(){i+=1;}
+  ensure!(i>begin,"unexpected catalog placeholder");
+  let n:usize=std::str::from_utf8(&b[begin..i])?.parse()?;ensure!(n>0,"invalid catalog placeholder");
+  out.push_str(&literal(compiled.parameters.get(n-1).context("invalid catalog parameter")?));
+ }
+ Ok(out)
+}
+fn kind(s:&str)->Result<&'static str>{Ok(match s.to_ascii_uppercase().as_str(){
+ "POINT"=>"Point","MULTIPOINT"=>"MultiPoint","LINESTRING"=>"LineString","MULTILINESTRING"=>"MultiLineString","POLYGON"=>"Polygon","MULTIPOLYGON"=>"MultiPolygon",_=>bail!("unsupported registered geometry")})}
+fn group_for(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>)->Result<Group>{
+ ensure!(matches!(m.srid,3857|4326),"unsupported source CRS");
+ let geometry_type=kind(&m.geometry_type)?.to_owned();let geom=ident(&m.geometry_column)?;
+ let f=f.as_ref().map(normalize).transpose()?;
+ let table=format!("{}.{}",ident(&m.schema)?,ident(&m.table)?);
+ let g=format!("t.{geom}");let projected=if m.srid==3857{g.clone()}else{format!("ST_Transform({g},3857)")};
+ let bbox=if m.srid==3857{"ST_Expand(!BBOX!,!PIXEL_WIDTH!*64)".to_owned()}else{"ST_Transform(ST_Expand(!BBOX!,!PIXEL_WIDTH!*64),4326)".to_owned()};
+ let mut select=Vec::new();
+ for (name,typ) in &fields{
+  let c=m.columns.iter().find(|c|&c.name==name).context("unknown selected field")?;
+  let id=ident(name)?;
+  let expr=match(typ.as_str(),c.kind){
+   ("String",ColumnKind::Text|ColumnKind::Uuid)=>format!("t.{id}::text AS {id}"),
+   ("Number",ColumnKind::Integer)=>format!("t.{id}"),
+   ("Number",ColumnKind::Number)=>format!("t.{id}::float8 AS {id}"),
+   ("Boolean",ColumnKind::Boolean)=>format!("t.{id}"),
+   _=>bail!("selected scalar type unsupported")
+  };select.push(expr);
+ }
+ let mut sql=format!("SELECT ST_AsMVTGeom({projected},ST_TileEnvelope(!Z!,!X!,!Y!),4096,1024,true) AS geom{} FROM {table} AS t WHERE {g} && {bbox}",if select.is_empty(){String::new()}else{format!(", {}",select.join(", "))});
+ if let Some(f)=&f{sql.push_str(" AND ");sql.push_str(&predicate(f,m)?);}
+ // Query identity contains only exact source selection and projection, not
+ // leaf IDs, paint order, visibility, zoom or style revision.
+ let identity=json!({"schema":m.schema,"table":m.table,"geometry":m.geometry_column,"srid":m.srid,"geometry_type":geometry_type,"fields":fields,"filter_expr":f,"sql":sql});
+ let id=format!("q_{}",&digest(&identity)?[..24]);let name=format!("l_{}",hex(id.as_bytes()));
+ Ok(Group{id,name,sql,geometry_type,fields,filter:f})
+}
+fn external_revisions()->Result<BTreeMap<String,String>>{
+ let raw=std::env::var("MAP_TEGOLA_EXTERNAL_REVISIONS_JSON").unwrap_or_else(|_|"{}".into());ensure!(raw.len()<=16*1024,"revision policy too large");
+ let v:BTreeMap<String,String>=serde_json::from_str(&raw)?;ensure!(v.len()<=64&&v.iter().all(|(k,v)|token(k)&&token(v)),"invalid revision policy");Ok(v)
+}
+fn public_fields()->Result<BTreeMap<String,BTreeSet<String>>>{
+ let raw=std::env::var("MAP_TEGOLA_PROJECT_FIELDS_JSON").unwrap_or_else(|_|"{}".into());ensure!(raw.len()<=256*1024,"field policy too large");
+ let v:BTreeMap<String,BTreeSet<String>>=serde_json::from_str(&raw)?;ensure!(v.len()<=4096&&v.values().all(|x|x.len()<=32&&x.iter().all(|f|ident(f).is_ok())),"invalid public field policy");Ok(v)
+}
+fn fields_for(style:&Style,m:&TableMetadata,allow:Option<&BTreeSet<String>>,managed:bool)->Result<BTreeMap<String,String>>{
+ let mut required=mvt_required_fields(style)?;
+ if let Some(extra)=allow{required.extend(extra.iter().cloned());}
+ ensure!(required.len()<=32,"projected field count exceeds profile");
+ let mut out=BTreeMap::new();
+ for field in required{
+  ensure!(managed||allow.is_some_and(|p|p.contains(&field)),"required field not authorized in raw public MVT");
+  ensure!(field!=m.geometry_column&&field!="geom","reserved MVT field");ident(&field)?;
+  let c=m.columns.iter().find(|c|c.name==field).context("required scalar field unavailable")?;
+  let typ=match c.kind{ColumnKind::Text|ColumnKind::Uuid=>"String",ColumnKind::Integer|ColumnKind::Number=>"Number",ColumnKind::Boolean=>"Boolean",_=>bail!("required scalar field unsupported")};
+  out.insert(field,typ.into());
+ }Ok(out)
+}
+fn geom_type(s:&str)->&str{if s.ends_with("Polygon"){"Polygon"}else if s.ends_with("LineString"){"LineString"}else{"Point"}}
+fn color(v:[f32;4])->String{format!("#{:02x}{:02x}{:02x}",(v[0].clamp(0.,1.)*255.).round() as u8,(v[1].clamp(0.,1.)*255.).round() as u8,(v[2].clamp(0.,1.)*255.).round() as u8)}
+fn paint_for(l:&Layer,g:&Group)->Vec<Value>{
+ let c=&l.cfg;let s=&c.style;let zooms=(c.min_zoom..=c.max_zoom).filter(|z|c.scale_range().includes(super::super::scale_visibility::xyz(*z))).collect::<Vec<_>>();
+ if zooms.is_empty(){return vec![]}
+ // Cached anchor holds latent geometry at every zoom. Use camera paint
+ // expression (not source-worker minzoom) for native XYZ256 equivalent range.
+ let lo=(*zooms.first().unwrap() as i32)-1;let hi=*zooms.last().unwrap() as i32;
+ let opacity=|alpha:f32|{let a=alpha*c.opacity;if !c.visible{json!(0)}else if lo<=-1&&hi>=22{json!(a)}else if lo<=-1{json!(["step",["zoom"],a,hi,0])}else{json!(["step",["zoom"],0,lo,a,hi,0])}};
+ let common=|suffix:&str,typ:&str|json!({"id":format!("{}:{suffix}",c.id),"type":typ,"source":"map-data","source-layer":g.name,"metadata":{"rustmap:xyz_zoom":[zooms[0],zooms[zooms.len()-1]],"rustmap:leaf":c.id}});
+ let mut out=Vec::new();let geom=geom_type(&g.geometry_type);
+ if geom=="Polygon"&&s.fill[3]>0.{let mut x=common("fill","fill");x["paint"]=json!({"fill-color":color(s.fill),"fill-opacity":opacity(s.fill[3])});out.push(x);}
+ if geom!="Point"&&s.width>0.&&s.stroke[3]>0.{let mut x=common("line","line");x["layout"]=json!({"line-cap":"round","line-join":"round"});x["paint"]=json!({"line-color":color(s.stroke),"line-width":s.width,"line-opacity":opacity(s.stroke[3])});out.push(x);}
+ if geom=="Point"&&s.radius>0.&&s.point[3]>0.{let mut x=common("circle","circle");x["paint"]=json!({"circle-color":color(s.point),"circle-radius":s.radius,"circle-opacity":opacity(s.point[3])});out.push(x);}
+ out
+}
+fn q(s:&str)->String{serde_json::to_string(s).expect("TOML safe string")}
+fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTreeMap<String,Group>,leaves:&BTreeMap<String,Leaf>,paint:Vec<Value>,unsupported:&[Issue])->Result<Bundle>{
+ let cap=req.cache_maxzoom;
+ let layers=groups.values().map(|g|json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter})).collect::<Vec<_>>();
+ let source=json!({"project":project,"source_id":scope,"data_revision":data_revision,"cap":cap,"layers":layers,"validation_profile":"rust-native-mvt-v1",
+   "consumer_limits":{"compressed_bytes":2097152,"expanded_bytes":8388608,"features":20000,"vertices_per_layer":250000,"command_varints":750000,"tags":500000,"decoded_layer_bytes":8388608,"decoded_project_bytes":33554432}});
+ let map=format!("rms_{}",&digest(&source)?[..24]);
+ let manifest=json!({"format":"rms-tegola-cache-v2","map":map,"cache_maxzoom":cap,"source_manifest":source,"native_lossless":false});
+ let mut toml=format!("tile_buffer = 64\n[webserver]\nport = \"127.0.0.1:8080\"\n[cache]\ntype = \"file\"\nbasepath = \"${{TEGOLA_CACHE_PATH}}\"\nmax_zoom = {cap}\n[[providers]]\nname = \"rms\"\ntype = \"mvt_postgis\"\nuri = \"${{TEGOLA_PG_URI}}\"\nsrid = 3857\n");
+ for g in groups.values(){toml.push_str(&format!("[[providers.layers]]\nname = {}\ngeometry_type = {}\ngeometry_fieldname = \"geom\"\nid_fieldname = \"\"\nsql = {}\n",q(&g.name),q(&g.geometry_type),q(&g.sql)));}
+ toml.push_str(&format!("[[maps]]\nname = {}\n",q(&map)));
+ for g in groups.values(){toml.push_str(&format!("[[maps.layers]]\nname = {}\nprovider_layer = {}\nmin_zoom = 0\nmax_zoom = {cap}\n",q(&g.name),q(&format!("rms.{}",g.name))));}
+ let bindings=json!({"format":"rms-tegola-bindings-v1","project":project,"style_revision":req.revision,"map":map,"data_revision":data_revision,"leaves":leaves,"maplibre_unsupported":unsupported.iter().map(|u|&u.id).collect::<Vec<_>>(),"native_unsupported":[]});
+ let url=format!("/api/projects/{project}/tegola/tiles/{{z}}/{{x}}/{{y}}.pbf?map={map}&rev={}",req.revision);
+ let tilejson=json!({"tilejson":"3.0.0","scheme":"xyz","tiles":[url],"tileSize":256,"minzoom":0,"maxzoom":cap,
+  "vector_layers":groups.values().map(|g|json!({"id":g.name,"fields":g.fields,"minzoom":0,"maxzoom":cap})).collect::<Vec<_>>()});
+ // Relative route only: the API/adapter must resolve against trusted origin
+ // before delivery/export. Never reflect untrusted Host or credentials.
+ let mut layers=vec![json!({"id":"background","type":"background","paint":{"background-color":"#e5e9e9"}})];layers.extend(paint);
+ let style=json!({"version":8,"name":"RustMap Studio · Tegola","metadata":{"rustmap:profile":"quantized MVT","rustmap:xyz-tile-size":256,"rustmap:camera-offset":-1,"rustmap:maplibre-style-compatible":unsupported.is_empty()},
+  "sources":{"map-data":{"type":"vector","tiles":tilejson["tiles"],"scheme":"xyz","minzoom":0,"maxzoom":cap}},"layers":layers});
+ ensure!(serde_json::to_vec(&manifest)?.len()<=MAX_OUTPUT&&toml.len()<=MAX_OUTPUT&&serde_json::to_vec(&bindings)?.len()<=MAX_OUTPUT&&serde_json::to_vec(&style)?.len()<=MAX_OUTPUT&&serde_json::to_vec(&tilejson)?.len()<=MAX_OUTPUT,"compiled project bundle exceeds profile");
+ Ok(Bundle{map,data_revision:data_revision.into(),manifest,toml,bindings,style,tilejson})
+}
+async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
+ ensure!(req.cache_maxzoom<=22&&valid_revision(&req.revision)&&app.project_slug.as_deref()==Some(project),"invalid saved project revision or cache cap");
+ let mut plan=Plan{issues:vec![],maplibre_unsupported:vec![],group_count:0,postgis_leaves:0,passthrough:vec![],bundle:None};
+ let mut candidates=Vec::new();
+ for (idx,l) in app.layers.iter().enumerate(){
+  if !matches!(l.cfg.kind,Kind::Postgis){plan.passthrough.push(l.cfg.id.clone());if l.cfg.visible&&l.cfg.opacity>0.{plan.maplibre_unsupported.push(Issue{id:l.cfg.id.clone(),reason:"non_tegola_source"});}continue;}
+  plan.postgis_leaves+=1;
+  if l.catalog_leaf.is_none()||l.dsn.is_none()||l.overlay.is_some()||l.cfg.postgis_simplify_m.is_some(){plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"unbound_overlay_or_source_simplification"});continue}
+  candidates.push((idx,l));
+ }
+ ensure!(plan.postgis_leaves<=MAX_LEAVES,"project leaf profile exceeds limit");
+ if candidates.is_empty(){if plan.issues.is_empty(){plan.issues.push(Issue{id:"project".into(),reason:"no_postgis_sources"});}return Ok(plan)}
+ let first=candidates[0].1;let binding=first.catalog_leaf.as_ref().unwrap();let source=binding.source_id();let dsn=first.dsn.as_deref().unwrap();
+ let managed=source_cache::managed_regional_generation(first);
+ let revisions=external_revisions()?;let policy=public_fields()?;
+ let data_revision=if let Some(g)=managed.as_ref(){g.clone()}else if source_cache::managed_regional_source(first).is_some(){plan.issues.push(Issue{id:first.cfg.id.clone(),reason:"stale_managed_generation"});return Ok(plan)}
+  else if let Some(r)=revisions.get(source){r.clone()}else{plan.issues.push(Issue{id:first.cfg.id.clone(),reason:"external_data_revision_required"});return Ok(plan)};
+ // Authorization scope, not raw credentials. This opaque digest stays in
+ // private bundle; HTTP summary only contains generated map id.
+ let scope=format!("src_{}",&hex(&Sha256::digest(serde_json::to_vec(&(source,dsn))?))[..24]);
+ let (mut client,connection)=tokio_postgres::connect(dsn,NoTls).await.context("catalog connection unavailable")?;
+ let driver=tokio::spawn(async move{let _=connection.await;});struct Abort(tokio::task::JoinHandle<()>);impl Drop for Abort{fn drop(&mut self){self.0.abort();}}let _driver=Abort(driver);
+ let tx=client.build_transaction().read_only(true).start().await?;
+ tx.batch_execute("SET LOCAL statement_timeout = '8s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;").await?;
+ let mut metadata=BTreeMap::<(String,String,String),(TableMetadata,i32)>::new();let mut groups=BTreeMap::<String,Group>::new();let mut leaves=BTreeMap::new();let mut paint=Vec::new();
+ for (idx,l) in candidates{
+  let b=l.catalog_leaf.as_ref().unwrap();
+  if b.source_id()!=source||l.dsn.as_deref()!=Some(dsn)||source_cache::managed_regional_generation(l)!=managed{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"multiple_or_stale_source_scopes"});continue}
+  let meta_key=(b.table.schema.clone(),b.table.table.clone(),b.table.geometry_column.clone());
+  if !metadata.contains_key(&meta_key){
+   let m=catalog::inspect_table(&tx,&b.table).await?;
+   let d:i32=tx.query_one("SELECT coord_dimension::integer FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3",&[&m.schema,&m.table,&m.geometry_column]).await?.try_get(0)?;
+   metadata.insert(meta_key.clone(),(m,d));
+  }
+  let (m,d)=metadata.get(&meta_key).unwrap();
+  if *d!=2||!matches!(m.srid,3857|4326)||kind(&m.geometry_type).is_err(){plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"unsupported_crs_dimension_or_geometry"});continue}
+  let buffer_ok=(l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::scale_visibility::xyz(*z))).all(|z|l.cfg.style.query_padding_for_zoom(z)<=64.*2f64.powi(i32::from(z.saturating_sub(req.cache_maxzoom))));
+  if !buffer_ok{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"style_search_buffer_exceeds_tegola_anchor"});continue}
+  let allow=policy.get(&format!("project/{project}/{}",l.cfg.id));
+  let Ok(fields)=fields_for(&l.cfg.style,m,allow,managed.is_some())else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"native_style_or_public_fields_unsupported"});continue};
+  let Ok(group)=group_for(m,fields,b.filter.clone())else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_unsupported"});continue};
+  let identity=app.source_identities[idx].context("missing saved source identity")?;
+  leaves.insert(l.cfg.id.clone(),Leaf{source_layer:group.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter)});
+  if l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,&group));}
+  else if l.cfg.visible&&l.cfg.opacity>0.{plan.maplibre_unsupported.push(Issue{id:l.cfg.id.clone(),reason:"native_style_not_maplibre_basic"});}
+  if let Some(previous)=groups.get(&group.id){ensure!(previous==&group,"query group identity collision");}else{groups.insert(group.id.clone(),group);}
+ }
+ tx.commit().await?;
+ plan.group_count=groups.len();
+ if groups.len()>MAX_GROUPS{plan.issues.push(Issue{id:"project".into(),reason:"query_group_budget"});}
+ if plan.issues.is_empty()&&!groups.is_empty(){plan.bundle=Some(generate(project,req,&scope,&data_revision,&groups,&leaves,paint,&plan.maplibre_unsupported)?);}
+ Ok(plan)
+}
+fn private_dir(p:&Path)->Result<()>{
+ if !p.exists(){let mut b=std::fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}b.create(p)?;}
+ let m=std::fs::symlink_metadata(p)?;ensure!(m.is_dir()&&!m.file_type().is_symlink(),"private export directory required");
+ #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;ensure!(m.permissions().mode()&0o077==0,"export directory must be private");}
+ Ok(())
+}
+fn private_root()->Result<PathBuf>{
+ let root=PathBuf::from(std::env::var_os("MAP_TEGOLA_PROJECT_EXPORT_ROOT").context("Tegola export root is not configured")?);
+ ensure!(root.is_absolute(),"absolute private export root required");private_dir(&root)?;
+ ensure!(root.canonicalize()?==root,"export root must not traverse symlinks");Ok(root)
+}
+fn write_once(path:&Path,bytes:&[u8])->Result<()>{
+ use std::io::Write;
+ if path.exists(){ensure!(path.symlink_metadata()?.is_file()&&std::fs::read(path)?==bytes,"immutable compiled file differs");return Ok(())}
+ let dir=path.parent().context("missing export parent")?;
+ let mut f=tempfile::NamedTempFile::new_in(dir)?;
+ f.write_all(bytes)?;f.as_file().sync_all()?;
+ match f.persist_noclobber(path){Ok(_)=>{},Err(e)=>{if !path.symlink_metadata()?.is_file()||std::fs::read(path)?!=bytes{return Err(e.error.into())}}}
+ #[cfg(unix)]{std::fs::File::open(dir)?.sync_all()?;}Ok(())
+}
+fn publish(project:&str,req:&Request,b:&Bundle)->Result<()>{
+ let root=private_root()?;let p=root.join(project);private_dir(&p)?;let g=p.join(&b.map);private_dir(&g)?;
+ let bind=g.join("bindings");private_dir(&bind)?;
+ write_once(&g.join("export.json"),&serde_json::to_vec_pretty(&b.manifest)?)?;
+ write_once(&g.join("tegola.toml"),b.toml.as_bytes())?;
+ write_once(&bind.join(format!("{}.json",req.revision)),&serde_json::to_vec_pretty(&b.bindings)?)?;
+ write_once(&bind.join(format!("{}.style.json",req.revision)),&serde_json::to_vec_pretty(&b.style)?)?;
+ write_once(&bind.join(format!("{}.tilejson.json",req.revision)),&serde_json::to_vec_pretty(&b.tilejson)?)?;
+ Ok(())
+}
+async fn saved(s:&Service,k:&str,r:&Request)->ApiResult<Shared>{
+ slug(k)?;if request_guard::public_viewer_enabled(){return Err(unavailable())}
+ if !valid_revision(&r.revision)||r.cache_maxzoom>22{return Err(bad("valid saved project revision and cache maxzoom required"))}
+ let store=s.store.clone();let key=k.to_owned();let base=s.base.clone();let budget=s.cache_budget.clone();let expected=r.revision.clone();
+ tokio::task::spawn_blocking(move||{
+  let (draft,revision)=store.read_active_revision(&key).map_err(fail)?.ok_or_else(unknown)?;
+  if revision.as_deref()!=Some(expected.as_str()){return Err(revision_conflict())}
+  build(&base,&store,&key,&draft,budget).map_err(|_|bad("saved project metadata or source binding unavailable"))
+ }).await.map_err(|e|fail(e.into()))?
+}
+async fn execute(s:Service,k:String,r:Request,persist:bool)->ApiResult<Response>{
+ let app=saved(&s,&k,&r).await?;
+ let plan=tokio::time::timeout(Duration::from_secs(30),compile(&app,&k,&r)).await.map_err(|_|bad("Tegola metadata planning timed out"))?.map_err(|_|bad("Tegola source metadata, authorization or typed query plan unavailable"))?;
+ let mut summary=plan.summary();
+ if persist{
+  let Some(bundle)=plan.bundle else{return Ok(no_store((StatusCode::UNPROCESSABLE_ENTITY,Json(summary)).into_response()))};
+  let _lock=s.snapshots.lock().await;
+  if s.store.active_revision(&k).map_err(fail)?.as_deref()!=Some(r.revision.as_str()){return Err(revision_conflict())}
+  if app.layers.iter().any(|l|source_cache::managed_regional_source(l).is_some()&&source_cache::managed_regional_generation(l).is_none()){return Err(revision_conflict())}
+  let key=k.clone();let req=r.clone();
+  tokio::task::spawn_blocking(move||publish(&key,&req,&bundle)).await.map_err(|e|fail(e.into()))?.map_err(|_|bad("private Tegola compilation storage unavailable or generation differs"))?;
+  summary["state"]=json!("compiled");summary["active"]=json!(false);
+ }
+ Ok(no_store(Json(summary).into_response()))
+}
+pub(super) async fn plan(State(s):State<Service>,AxPath(k):AxPath<String>,Json(r):Json<Request>)->ApiResult<Response>{execute(s,k,r,false).await}
+pub(super) async fn prepare(State(s):State<Service>,AxPath(k):AxPath<String>,Json(r):Json<Request>)->ApiResult<Response>{execute(s,k,r,true).await}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ fn m(table:&str)->TableMetadata{TableMetadata{id:table.into(),schema:"fixture".into(),table:table.into(),geometry_column:"geom".into(),geometry_type:"MULTIPOLYGON".into(),srid:3857,columns:vec![]}}
+ #[test]
+ fn deterministic_query_groups_and_paint_independence(){
+  let mut groups=BTreeMap::new();let mut leaves=BTreeMap::new();
+  for i in 0..43{
+   let g=group_for(&m(&format!("table_{}",i%3)),BTreeMap::new(),None).unwrap();
+   leaves.insert(format!("leaf-{i}"),Leaf{source_layer:g.name.clone(),source_identity:"a".repeat(64),filter_identity:"b".repeat(64)});
+   groups.insert(g.id.clone(),g);
+  }
+  assert_eq!(groups.len(),3);assert_eq!(leaves.len(),43);
+  let a=Request{revision:"a".repeat(64),cache_maxzoom:14};let b=Request{revision:"b".repeat(64),cache_maxzoom:14};
+  let x=generate("fixture",&a,"source","generation",&groups,&leaves,vec![],&[]).unwrap();
+  let y=generate("fixture",&b,"source","generation",&groups,&leaves,vec![json!({"different":"paint"})],&[]).unwrap();
+  assert_eq!(x.map,y.map);assert_eq!(x.manifest,y.manifest);assert_eq!(x.toml,y.toml);assert_ne!(x.bindings,y.bindings);assert_ne!(x.style,y.style);
+  assert_ne!(x.map,generate("fixture",&a,"source","new-generation",&groups,&leaves,vec![],&[]).unwrap().map);
+  assert!(x.toml.contains("${TEGOLA_PG_URI}")&&x.toml.contains("${TEGOLA_CACHE_PATH}"));
+  let f:FilterExpr=serde_json::from_value(json!({"op":"and","children":[{"op":"eq","column":"a","value":"x"},{"op":"eq","column":"b","value":7},{"op":"eq","column":"a","value":"x"}]})).unwrap();
+  let g:FilterExpr=serde_json::from_value(json!({"op":"and","children":[{"op":"eq","column":"b","value":7},{"op":"eq","column":"a","value":"x"}]})).unwrap();
+  assert_eq!(normalize(&f).unwrap(),normalize(&g).unwrap());
+  assert_eq!(literal(&BoundValue::Text("!BBOX!';DROP".into())),"convert_from(decode('2142424f5821273b44524f50','hex'),'UTF8')");
+ }
+ #[tokio::test]
+ async fn actual_saved_43_leaves_compile_real_catalog(){
+  use axum::{body::{Body,to_bytes},http::Request as HttpRequest};use tower::ServiceExt;
+  if std::env::var("RUSTMAP_TEGOLA_COMPILER_LIVE").as_deref()!=Ok("1"){return}
+  let dir=tempfile::tempdir().unwrap();let config=dir.path().join("config.json");
+  let tables=["tegola_polygons","tegola_points","tegola_dense"].into_iter().map(|t|json!({"id":t,"schema":"map_tile_test","table":t,"geometry_column":"geom"})).collect::<Vec<_>>();
+  std::fs::write(&config,json!({"renderer":"cpu","layers":[],"catalog":{"sources":[{"id":"fixture","title":"Read-only fixture","dsn_env":"MAP_TILE_TEST_POSTGIS_DSN","tables":tables}]}}).to_string()).unwrap();
+  let base=Arc::new(App::new(&config).await.unwrap());let store=ProjectStore::new(Some(dir.path().join("projects"))).unwrap();
+  let router=super::super::router(store.clone(),base);
+  async fn call(app:&Router,method:&str,uri:&str,body:Value)->(StatusCode,Value){
+   let res=app.clone().oneshot(HttpRequest::builder().method(method).uri(uri).header("content-type","application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+   let code=res.status();let bytes=to_bytes(res.into_body(),1024*1024).await.unwrap();(code,serde_json::from_slice(&bytes).unwrap())
+  }
+  let project="tegola-43";let prefix=format!("/api/projects/{project}");
+  let (st,_)=call(&router,"POST",&prefix,json!({"title":"Tegola 43","clone_configured":false})).await;assert_eq!(st,StatusCode::OK);
+  let sources=["tegola_polygons","tegola_points","tegola_dense"].into_iter().map(|t|json!({"kind":"catalog","id":t,"source_id":"fixture","table_id":t})).collect::<Vec<_>>();
+  let mut nodes=Vec::new();
+  for i in 0..43{
+   let table=["tegola_polygons","tegola_points","tegola_dense"][i%3];
+   nodes.push(json!({"kind":"layer","id":format!("leaf-{i}"),"title":format!("Leaf {i}"),"source_id":table,
+    "filter":{"op":"and","children":[{"op":"eq","column":"active","value":true},{"op":"gte","column":"rank","value":0}]},
+    "min_zoom":if i%2==0{14}else{18},"max_zoom":22,"visible":i%3!=1,"style":{"generalize":false,"fill":[0.1,0.6,0.3,1.0],"point":[1.0,0.4,0.0,1.0],"radius":4.0}}));
+  }
+  let draft=json!({"title":"43 leaves","sources":sources,"nodes":nodes});
+  let (st,_)=call(&router,"PUT",&prefix,draft.clone()).await;assert_eq!(st,StatusCode::OK);
+  let rev=store.active_revision(project).unwrap().expect("project history must be enabled");
+  let req=json!({"revision":rev,"cache_maxzoom":14});
+  let (st,p)=call(&router,"POST",&format!("{prefix}/tegola/plan"),req.clone()).await;assert_eq!(st,StatusCode::OK,"{p}");
+  assert_eq!(p["postgis_leaves"],43);assert_eq!(p["query_groups"],3);assert_eq!(p["compile_ready"],true,"{p}");
+  let (st,c)=call(&router,"POST",&format!("{prefix}/tegola/prepare"),req.clone()).await;assert_eq!(st,StatusCode::OK,"{c}");assert_eq!(c["active"],false);
+  let map=c["map"].as_str().unwrap();let root=private_root().unwrap().join(project).join(map);
+  let manifest:Value=serde_json::from_slice(&std::fs::read(root.join("export.json")).unwrap()).unwrap();
+  let bindings:Value=serde_json::from_slice(&std::fs::read(root.join("bindings").join(format!("{rev}.json"))).unwrap()).unwrap();
+  assert_eq!(manifest["source_manifest"]["layers"].as_array().unwrap().len(),3);
+  assert_eq!(bindings["leaves"].as_object().unwrap().len(),43);
+  assert!(manifest.to_string().contains("ST_AsMVTGeom")&&manifest.to_string().contains("convert_from(decode"));
+  assert!(!manifest.to_string().contains(&std::env::var("MAP_TILE_TEST_POSTGIS_DSN").unwrap()));
+  assert!(!private_root().unwrap().join(project).join("active.json").exists());
+  let mut changed=draft;changed["nodes"][0]["style"]["fill"]=json!([0.9,0.1,0.2,1.0]);
+  let (st,_)=call(&router,"PUT",&prefix,changed).await;assert_eq!(st,StatusCode::OK);
+  let newrev=store.active_revision(project).unwrap().unwrap();assert_ne!(rev,newrev);
+  let (st,new)=call(&router,"POST",&format!("{prefix}/tegola/prepare"),json!({"revision":newrev,"cache_maxzoom":14})).await;assert_eq!(st,StatusCode::OK,"{new}");assert_eq!(new["map"],map);
+  let (st,_)=call(&router,"POST",&format!("{prefix}/tegola/prepare"),req).await;assert_eq!(st,StatusCode::CONFLICT);
+  println!("TEGOLA_REAL_SAVED_COMPILER_PASS 43 leaves / 3 exact query groups, paint-only same map, stale revision rejected, credentials absent, no activation");
+ }
+}

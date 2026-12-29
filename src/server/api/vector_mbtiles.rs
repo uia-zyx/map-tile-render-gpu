@@ -3,9 +3,9 @@
 #[path="vector_mbtiles_native.rs"]
 mod native;
 use anyhow::{ensure,Context,Result};
-use map_tile_render_gpu::{catalog::FilterExpr,tile::Tile};
+use map_tile_render_gpu::{catalog::FilterExpr,tile::Tile,mvt_decode::validate_filter};
 use serde::{Deserialize,Serialize};
-use serde_json::{Map,Value};
+#[cfg(test)] use map_tile_render_gpu::mvt_decode::accepts;
 use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf}};
 const MAX_FILE:u64=8*1024*1024*1024;
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -71,34 +71,6 @@ impl Settings{
     }
     pub(super) fn validate_filter(&self)->Result<()> {
         if let Some(f)=&self.filter{ensure!(!self.full_features,"sealed full-feature snapshot data filter is immutable");f.validate()?;validate_filter(f,&self.metadata.as_ref().context("missing vector MBTiles metadata")?.fields)?;}Ok(())
-    }
-}
-fn scalar_type(v:&Value)->Option<&'static str>{match v{Value::String(_)=>Some("String"),Value::Number(n) if n.as_f64().is_some_and(|f|f.is_finite()&&f.abs()<=9_007_199_254_740_992.)=>Some("Number"),Value::Bool(_)=>Some("Boolean"),_=>None}}
-fn validate_filter(f:&FilterExpr,fields:&BTreeMap<String,String>)->Result<()> {
-    use FilterExpr::*;
-    let (column,value,ordered)=match f{
-        And{children}|Or{children}=>{for c in children{validate_filter(c,fields)?;}return Ok(());},
-        Eq{column,value}|Ne{column,value}=>(column,Some(value),false),
-        Lt{column,value}|Lte{column,value}|Gt{column,value}|Gte{column,value}=>(column,Some(value),true),
-        IsNull{column}|IsNotNull{column}=>(column,None,false),
-    };
-    let typ=fields.get(column).context("filter uses non-selected vector MBTiles field")?;
-    if let Some(v)=value{ensure!(scalar_type(v)==Some(typ.as_str())&&(!ordered||typ!="Boolean"),"vector MBTiles filter type mismatch");}Ok(())
-}
-fn compare(a:&Value,b:&Value)->Option<std::cmp::Ordering>{match (a,b){
-    (Value::String(a),Value::String(b))=>Some(a.cmp(b)),
-    (Value::Number(a),Value::Number(b))=>a.as_f64()?.partial_cmp(&b.as_f64()?),
-    (Value::Bool(a),Value::Bool(b))=>Some(a.cmp(b)),_=>None,
-}}
-fn accepts(f:&FilterExpr,props:&Map<String,Value>)->bool {
-    use FilterExpr::*;use std::cmp::Ordering::*;
-    let cmp=|col:&str,v:&Value|props.get(col).and_then(|a|compare(a,v));
-    match f{
-        And{children}=>children.iter().all(|c|accepts(c,props)),Or{children}=>children.iter().any(|c|accepts(c,props)),
-        Eq{column,value}=>cmp(column,value)==Some(Equal),Ne{column,value}=>cmp(column,value).is_some_and(|v|v!=Equal),
-        Lt{column,value}=>cmp(column,value)==Some(Less),Lte{column,value}=>cmp(column,value).is_some_and(|v|v!=Greater),
-        Gt{column,value}=>cmp(column,value)==Some(Greater),Gte{column,value}=>cmp(column,value).is_some_and(|v|v!=Less),
-        IsNull{column}=>props.get(column).is_none_or(Value::is_null),IsNotNull{column}=>props.get(column).is_some_and(|v|!v.is_null()),
     }
 }
 pub(super) async fn fetch(path:&Path,settings:&Settings,tile:Tile,bbox:[f64;4],zoom:Option<&map_tile_render_gpu::geometry::FeatureZoom>)->Result<geojson::GeoJson>{
