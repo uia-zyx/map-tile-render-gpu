@@ -70,7 +70,7 @@ impl Settings {
         }
         let last=previous.ok_or_else(||anyhow::anyhow!("empty parent bands"))?;
         anyhow::ensure!(max>=last&&max<=22&&(1..=86400).contains(&ttl.as_secs()),"invalid PostGIS parent cache band or TTL (1..86400 seconds)");
-        Ok(Self{parent:bands.trailing_zeros() as u8,max,ttl,bands,background:false,strict:false,strict_anchor:14,strict_min:18})
+        Ok(Self{parent:bands.trailing_zeros() as u8,max,ttl,bands,background:false,strict:false,strict_anchor:14,strict_min:15})
     }
     fn strict_for(self,z:u8)->bool{self.strict&&z>=self.strict_min}
     fn requested_start(self,z:u8)->Option<u8>{if self.strict_for(z){(z<=self.max).then_some(self.strict_anchor)}else{self.start(z)}}
@@ -106,7 +106,7 @@ pub(super) fn settings()->anyhow::Result<Option<Settings>>{
     settings.background=match std::env::var("MAP_POSTGIS_PARENT_INTERACTIVE_POLICY").as_deref(){Ok("background")=>true,Ok("strict")=>{settings.strict=true;true},Ok("eager")|Err(std::env::VarError::NotPresent)=>false,_=>anyhow::bail!("MAP_POSTGIS_PARENT_INTERACTIVE_POLICY must be background, eager or strict")};
     if settings.strict{
         settings.strict_anchor=std::env::var("MAP_POSTGIS_STRICT_PARENT_ZOOM").unwrap_or_else(|_|"14".into()).parse()?;
-        settings.strict_min=std::env::var("MAP_POSTGIS_STRICT_MIN_ZOOM").unwrap_or_else(|_|"18".into()).parse()?;
+        settings.strict_min=std::env::var("MAP_POSTGIS_STRICT_MIN_ZOOM").unwrap_or_else(|_|"15".into()).parse()?;
         anyhow::ensure!((1..=20).contains(&settings.strict_anchor)&&settings.is_start(settings.strict_anchor)&&settings.strict_min>settings.strict_anchor&&settings.strict_min<=settings.max,"strict requires configured anchor band below minimum request zoom");
     }
     Ok(Some(settings))
@@ -961,7 +961,7 @@ impl ParentCache{
                 }
                 let reason=self.cooldown.lock().unwrap().get(coarse);
                 let dense=matches!(reason,Some("feature_budget"|"unsupported_or_block_budget"))||self.density_rejected(coarse).await;
-                if dense&&demand.exact_attempts<BACKGROUND_EXACT_ATTEMPTS{
+                if dense&&!(c.strict&&band.z==c.strict_anchor)&&demand.exact_attempts<BACKGROUND_EXACT_ATTEMPTS{
                     if let Some((child,ticket))=self.exact_child_candidate(app,*idx,coarse,tile,c,&mut demand.exact_visited).await{
                         if !super::admission::background_idle(){return BackgroundStep::Retry;}
                         let Ok(_permit)=app.permits.clone().try_acquire_owned()else{return BackgroundStep::Retry;};
@@ -991,7 +991,7 @@ impl ParentCache{
                     // A z14 seed does not yet have a particular requested
                     // child. Progressively warm each quadrant instead of
                     // silently ending the dense source's idle work.
-                    if candidate.is_none()&&dense{
+                    if candidate.is_none()&&dense&&!(c.strict&&band.z==c.strict_anchor){
                         candidate=self.descendant_candidate(app,*idx,coarse,tile,c,&mut demand.visited).await;
                         if !super::admission::background_idle(){return BackgroundStep::Retry;}
                     }
