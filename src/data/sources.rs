@@ -51,6 +51,56 @@ fn large_budget(total:usize,n:usize,header:tokio::sync::OwnedSemaphorePermit)->R
     let extra=if mib>64{Some(large_reserve(mib-64)?)}else{None};
     Ok(Arc::new(LargeTileBudget{_header:header,_extra:extra}))
 }
+/// Incremental reservation for complete native parent-page selection. Uses
+/// the same global admission as ordinary large PostGIS results. A temporary
+/// whole-page bound covers verification, decoding and selected-row ownership
+/// while earlier rows remain live; only retained rows are charged after that.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum LargeParentBudgetError{Dense,Busy}
+pub struct LargeParentReservation{permit:Option<tokio::sync::OwnedSemaphorePermit>,mib:usize}
+impl LargeParentReservation{
+    pub fn new()->Self{Self{permit:None,mib:0}}
+    fn estimate(bytes:usize,rows:usize)->Result<usize,LargeParentBudgetError>{
+        bytes.checked_mul(16).and_then(|v|v.checked_add(rows.checked_mul(1024)?))
+            .map(|v|v.div_ceil(MIB)).ok_or(LargeParentBudgetError::Dense)
+    }
+    fn resize(&mut self,mib:usize)->Result<(),LargeParentBudgetError>{
+        let mib=mib.max(1);
+        if mib>LARGE_MAX_RESERVATION_MIB{return Err(LargeParentBudgetError::Dense);}
+        if mib>self.mib{
+            let extra=large_pool().try_acquire_many_owned((mib-self.mib) as u32).map_err(|_|LargeParentBudgetError::Busy)?;
+            if let Some(permit)=&mut self.permit{permit.merge(extra);}else{self.permit=Some(extra);}
+        }else if mib<self.mib{
+            let returned=self.permit.as_mut().and_then(|p|p.split(self.mib-mib)).ok_or(LargeParentBudgetError::Busy)?;
+            drop(returned);
+        }
+        self.mib=mib;Ok(())
+    }
+    pub fn begin_page(&mut self,retained_bytes:usize,retained_rows:usize,page_bytes:usize,page_rows:usize)->Result<(),LargeParentBudgetError>{
+        let mib=Self::estimate(retained_bytes,retained_rows)?.checked_add(Self::estimate(page_bytes,page_rows)?).ok_or(LargeParentBudgetError::Dense)?;
+        self.resize(mib)
+    }
+    pub fn retain(&mut self,bytes:usize,rows:usize)->Result<(),LargeParentBudgetError>{
+        if bytes>LARGE_MAX_WIRE as usize||rows>LARGE_MAX_FEATURES as usize{return Err(LargeParentBudgetError::Dense);}
+        self.resize(Self::estimate(bytes,rows)?)
+    }
+    pub fn mib(&self)->usize{self.mib}
+    pub fn finish(mut self)->Result<Arc<LargeTileBudget>,LargeParentBudgetError>{
+        if self.permit.is_none(){self.resize(1)?;}
+        Ok(Arc::new(LargeTileBudget{_header:self.permit.take().ok_or(LargeParentBudgetError::Busy)?,_extra:None}))
+    }
+}
+#[cfg(test)]
+#[test]
+fn shared_parent_reservation_tracks_page_and_rejects_unbounded_selection(){
+    let mut r=LargeParentReservation::new();
+    r.begin_page(0,0,2*MIB,800).unwrap();let scratch=r.mib();assert!(scratch>=32);
+    r.retain(MIB,400).unwrap();assert!(r.mib()<scratch);
+    assert_eq!(r.retain(1,100_001),Err(LargeParentBudgetError::Dense));
+    assert_eq!(r.retain(64*MIB+1,1),Err(LargeParentBudgetError::Dense));
+    assert_eq!(r.retain(32*MIB,1),Err(LargeParentBudgetError::Dense));
+    assert!(r.finish().is_ok());
+}
 const MAX_RASTER_SIZE: u32 = 2048;
 const MAX_RASTER_TEMP_BYTES: usize = 256 * 1024 * 1024;
 const GDAL_TIMEOUT: Duration = Duration::from_secs(30);
