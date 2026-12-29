@@ -7,6 +7,8 @@ on:
       - 'Cargo.lock'
       - 'src/**'
       - 'tests/aggregate_mvt_http_smoke.py'
+      - 'tests/maplibre_composite_browser_live.py'
+      - 'web/**'
       - '.github/workflows/aggregate-mvt.yml'
   pull_request:
     paths:
@@ -14,6 +16,8 @@ on:
       - 'Cargo.lock'
       - 'src/**'
       - 'tests/aggregate_mvt_http_smoke.py'
+      - 'tests/maplibre_composite_browser_live.py'
+      - 'web/**'
       - '.github/workflows/aggregate-mvt.yml'
 permissions:
   contents: read
@@ -30,7 +34,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
         with:
           toolchain: 1.89.0
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin python3-pil strace fonts-dejavu-core fonts-liberation2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin python3-pil python3-venv strace fonts-dejavu-core fonts-liberation2
+      - name: Build exact MapLibre frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          npm test -- --testTimeout=20000
+      - name: Prepare browser runtime
+        run: |
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/maplibre-python"
+          "$RUNNER_TEMP/maplibre-python/bin/pip" install playwright==1.51.0
+          command -v google-chrome || command -v chromium
       - name: Verify pinned dependencies on Rust 1.89
         run: |
           set -eu
@@ -66,3 +81,11 @@ jobs:
           SQL
           export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"
           /usr/bin/python3 tests/aggregate_mvt_http_smoke.py target/debug/map-tile-render-gpu "$container"
+          "$RUNNER_TEMP/maplibre-python/bin/python" tests/maplibre_composite_browser_live.py target/debug/map-tile-render-gpu web/dist "$RUNNER_TEMP/maplibre-browser"
+      - name: Save actual WebGL aggregate browser evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: maplibre-aggregate-browser
+          path: ${{ runner.temp }}/maplibre-browser/*
+          if-no-files-found: warn

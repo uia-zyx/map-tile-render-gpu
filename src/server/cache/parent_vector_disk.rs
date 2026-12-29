@@ -110,7 +110,7 @@ impl Index{
 }
 type ReadFlight=tokio::sync::OnceCell<Option<Arc<Vec<u8>>>>;
 #[derive(Clone,Debug,Eq,PartialEq,Hash)]struct ReadKey{prefix:String,revision:u64,name:String}
-pub(super) struct ParentDisk{root:PathBuf,_lock:File,quota:u64,entry_limit:usize,reserve:Option<u64>,ttl:Duration,direct:bool,legacy_prefixes:Option<HashSet<String>>,negative:Mutex<lru::LruCache<String,(u64,Instant)>>,mutation_epoch:AtomicU64,negative_hits:AtomicU64,path_probes:AtomicU64,path_probe_micros:AtomicU64,revision_probes:AtomicU64,revision_probe_micros:AtomicU64,direct_bytes:AtomicU64,pending_bytes:AtomicU64,index:Mutex<Index>,read_flights:Mutex<HashMap<ReadKey,Weak<ReadFlight>>>,read_coalesced:AtomicU64,read_bytes:AtomicU64,io:Arc<tokio::sync::Semaphore>,write_io:Arc<tokio::sync::Semaphore>,failed:AtomicBool,hits:AtomicU64,writes:AtomicU64,errors:AtomicU64,space_skips:AtomicU64,index_misses:AtomicU64,packed_hits:AtomicU64,packed_read_bytes:AtomicU64,packed_written_bytes:AtomicU64,packed_misses:AtomicU64,packed_errors:AtomicU64}
+pub(super) struct ParentDisk{root:PathBuf,_lock:File,quota:u64,entry_limit:usize,reserve:Option<u64>,ttl:Duration,direct:bool,packed_allowed:bool,legacy_prefixes:Option<HashSet<String>>,negative:Mutex<lru::LruCache<String,(u64,Instant)>>,mutation_epoch:AtomicU64,negative_hits:AtomicU64,path_probes:AtomicU64,path_probe_micros:AtomicU64,revision_probes:AtomicU64,revision_probe_micros:AtomicU64,direct_bytes:AtomicU64,pending_bytes:AtomicU64,index:Mutex<Index>,read_flights:Mutex<HashMap<ReadKey,Weak<ReadFlight>>>,read_coalesced:AtomicU64,read_bytes:AtomicU64,io:Arc<tokio::sync::Semaphore>,write_io:Arc<tokio::sync::Semaphore>,failed:AtomicBool,hits:AtomicU64,writes:AtomicU64,errors:AtomicU64,space_skips:AtomicU64,index_misses:AtomicU64,packed_hits:AtomicU64,packed_read_bytes:AtomicU64,packed_written_bytes:AtomicU64,packed_misses:AtomicU64,packed_errors:AtomicU64}
 #[cfg(feature="packed-parent-cache")]
 pub(super) struct PackedPending {
     pub(super) raw:Vec<u8>,pub(super) source_ms:u64,pub(super) read_bytes:u64,
@@ -128,13 +128,22 @@ fn regular_meta(path:&Path,limit:u64)->Result<(u64,SystemTime)>{
 // briefly inherit the file description until exec; close alone can then leave
 // flock held even though all ParentDisk owners have finished.
 impl Drop for ParentDisk { fn drop(&mut self) { let _ = self._lock.unlock(); } }
+/// Auto is the default for a compiled codec; the parent constructor still
+/// requires strict managed unlimited disk. Exact disk never enables sidecars.
+fn packed_operator_enabled(value:Option<&str>)->bool{matches!(value,None|Some("auto"|"1"))}
+#[cfg(test)]
+#[test]
+fn packed_operator_auto_default_and_explicit_disable(){
+    assert!(packed_operator_enabled(None));assert!(packed_operator_enabled(Some("auto")));assert!(packed_operator_enabled(Some("1")));
+    assert!(!packed_operator_enabled(Some("0")));assert!(!packed_operator_enabled(Some("invalid")));
+}
 impl ParentDisk{
     #[cfg(test)]pub(super) fn test_open(root:PathBuf,quota:u64,ttl:Duration)->Arc<Self>{Arc::new(Self::open(root,quota,ttl).unwrap())}
-    pub(super) fn configured(ttl:Duration)->Result<Option<Arc<Self>>>{
+    pub(super) fn configured(ttl:Duration,strict:bool)->Result<Option<Arc<Self>>>{
         let path=PathBuf::from(std::env::var("MAP_POSTGIS_PARENT_DISK_DIR").context("enabled parent cache requires MAP_POSTGIS_PARENT_DISK_DIR")?);
         let quota=match std::env::var("MAP_POSTGIS_PARENT_DISK_MAX_MIB").unwrap_or_else(|_|"512".into()).as_str(){"unlimited"=>u64::MAX,v=>{let mib=v.parse::<u64>()?;ensure!((16..=16384).contains(&mib),"parent disk quota must be unlimited or 16..16384 MiB");mib*1024*1024}};
         let reserve=if quota==u64::MAX{Some(Self::configured_reserve()?)}else{None};
-        match Self::open_policy(path,quota,ttl,MAX_ENTRIES,reserve){Ok(d)=>Ok(Some(Arc::new(d))),Err(_)=>{tracing::warn!(target: "map_tile_render_gpu::parent_vector_disk", "persistent parent vector cache unavailable; online PostGIS retained");Ok(None)}}
+        match Self::open_policy(path,quota,ttl,MAX_ENTRIES,reserve){Ok(mut d)=>{d.packed_allowed=cfg!(feature="packed-parent-cache")&&strict&&d.direct&&match std::env::var("MAP_POSTGIS_PARENT_PACKED"){Ok(v)=>packed_operator_enabled(Some(&v)),Err(std::env::VarError::NotPresent)=>packed_operator_enabled(None),Err(_)=>false};Ok(Some(Arc::new(d)))},Err(_)=>{tracing::warn!(target: "map_tile_render_gpu::parent_vector_disk", "persistent parent vector cache unavailable; online PostGIS retained");Ok(None)}}
     }
     fn open(root:PathBuf,quota:u64,ttl:Duration)->Result<Self>{Self::open_policy(root,quota,ttl,MAX_ENTRIES,None)}
     pub(super) fn configured_exact()->Result<Option<Arc<Self>>>{
@@ -168,7 +177,7 @@ impl ParentDisk{
             index.bytes=index.bytes.checked_add(m.len()).context("parent disk budget overflow")?;index.insert_file(n.to_owned(),Entry{size:m.len(),access:Instant::now(),modified:m.modified()?,source_ms:None});
         }}
         let legacy_prefixes=if direct{Self::legacy_prefixes(&root)}else{None};
-        let d=Self{root,_lock:lock,quota,entry_limit,reserve,ttl,direct,legacy_prefixes,negative:Mutex::new(lru::LruCache::new(NonZeroUsize::new(NEGATIVE_MAX).unwrap())),mutation_epoch:0.into(),negative_hits:0.into(),path_probes:0.into(),path_probe_micros:0.into(),revision_probes:0.into(),revision_probe_micros:0.into(),direct_bytes:AtomicU64::new(0),pending_bytes:AtomicU64::new(0),index:Mutex::new(index),read_flights:Mutex::new(HashMap::new()),read_coalesced:0.into(),read_bytes:0.into(),io:Arc::new(tokio::sync::Semaphore::new(4)),write_io:Arc::new(tokio::sync::Semaphore::new(2)),failed:AtomicBool::new(false),hits:AtomicU64::new(0),writes:AtomicU64::new(0),errors:AtomicU64::new(0),space_skips:AtomicU64::new(0),index_misses:AtomicU64::new(0),packed_hits:0.into(),packed_read_bytes:0.into(),packed_written_bytes:0.into(),packed_misses:0.into(),packed_errors:0.into()};
+        let d=Self{root,_lock:lock,quota,entry_limit,reserve,ttl,direct,packed_allowed:false,legacy_prefixes,negative:Mutex::new(lru::LruCache::new(NonZeroUsize::new(NEGATIVE_MAX).unwrap())),mutation_epoch:0.into(),negative_hits:0.into(),path_probes:0.into(),path_probe_micros:0.into(),revision_probes:0.into(),revision_probe_micros:0.into(),direct_bytes:AtomicU64::new(0),pending_bytes:AtomicU64::new(0),index:Mutex::new(index),read_flights:Mutex::new(HashMap::new()),read_coalesced:0.into(),read_bytes:0.into(),io:Arc::new(tokio::sync::Semaphore::new(4)),write_io:Arc::new(tokio::sync::Semaphore::new(2)),failed:AtomicBool::new(false),hits:AtomicU64::new(0),writes:AtomicU64::new(0),errors:AtomicU64::new(0),space_skips:AtomicU64::new(0),index_misses:AtomicU64::new(0),packed_hits:0.into(),packed_read_bytes:0.into(),packed_written_bytes:0.into(),packed_misses:0.into(),packed_errors:0.into()};
         {let mut i=d.index.lock().unwrap();while i.bytes>quota||i.files.len()>entry_limit{ensure!(d.evict(&mut i),"parent disk quota unavailable");}}Ok(d)
     }
     /// Only a bounded, filename-only compatibility hint; large/ambiguous
@@ -427,7 +436,7 @@ impl ParentDisk{
     pub(super) async fn lookup_exact(self:&Arc<Self>,prefix:String,revision:u64,name:String)->Option<Arc<Vec<u8>>>{if !self.direct&&!self.lookup_indexed(&prefix,revision,&name){return None;}self.lookup_shared(prefix,revision,name,true,true).await}
     pub(super) async fn store_exact(self:&Arc<Self>,prefix:String,revision:u64,name:String,data:Arc<Vec<u8>>)->bool{let disk=self.clone();let Ok(permit)=disk.write_io.clone().acquire_owned().await else{return false};tokio::task::spawn_blocking(move||{let _p=permit;disk.put(&prefix,revision,&name,&data)}).await.unwrap_or(false)}
     pub(super) async fn refresh(self:&Arc<Self>,prefix:String)->Result<usize>{let disk=self.clone();let permit=disk.io.clone().acquire_owned().await?;tokio::task::spawn_blocking(move||{let _p=permit;disk.invalidate(&prefix)}).await?}
-    pub(super) fn packed_enabled(&self)->bool{cfg!(feature="packed-parent-cache")&&self.direct&&std::env::var("MAP_POSTGIS_PARENT_PACKED").ok().as_deref()==Some("1")}
+    pub(super) fn packed_enabled(&self)->bool{self.packed_allowed}
     #[cfg(feature="packed-parent-cache")]
     pub(super) async fn store_packed_page(self:&Arc<Self>,prefix:String,revision:u64,raw_name:String,identity:[u8;32],raw:Arc<Vec<u8>>){
         if !self.packed_enabled(){return;}let Some(name)=packed_name(&raw_name)else{return;};
