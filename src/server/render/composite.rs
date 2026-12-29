@@ -132,7 +132,7 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
     let source_started=Instant::now();
     let j = if let Some(settings)=&l.cfg.vector_mbtiles{
         let path=l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?;
-        super::scene_cache::FetchedVector::plain(super::vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?)
+        super::scene_cache::FetchedVector::plain(super::vector_mbtiles::fetch(path,settings,tile,bbox,style.feature_zoom.as_ref()).await.map_err(fail)?)
     }else{source_cache::fetch_vector_diagnostic_with_tile(s,idx,bbox,style.feature_zoom.as_ref().map(|r| (r, tile.z)),None,fresh,memo,Some(tile),group,Some(style)).await?};
     observability::layer_stage("vector_source",&l.cfg.id,idx,source_started.elapsed(),"ok");
     let decode=Instant::now();

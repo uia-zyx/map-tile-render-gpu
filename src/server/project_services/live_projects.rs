@@ -1333,6 +1333,30 @@ async fn scoped_terrain_derive(
     terrain::derive_project_dem(s.store.clone(),key,request).await.map_err(Into::into)
 }
 
+async fn full_snapshot_plan(State(s):State<Service>,AxPath(k):AxPath<String>,Json(r):Json<full_vector_snapshot::Request>)->ApiResult<Json<Value>>{
+    if request_guard::public_viewer_enabled(){return Err(unavailable());}
+    let app=s.get(&k).await?;Ok(Json(full_vector_snapshot::estimate(&app,&r).await.map_err(|_|bad("snapshot plan failed: source, storage or budget unavailable"))?))
+}
+async fn full_snapshot_start(State(s):State<Service>,AxPath(k):AxPath<String>,Json(r):Json<full_vector_snapshot::Request>)->ApiResult<Json<Value>>{
+    if request_guard::public_viewer_enabled(){return Err(unavailable());}
+    slug(&k)?;let store=s.store.clone();let base=s.base.clone();let budget=s.cache_budget.clone();let key=k.clone();let expected=r.revision.clone();
+    let (app,draft)=tokio::task::spawn_blocking(move||{
+        let (draft,revision)=store.read_active_revision(&key).map_err(fail)?.ok_or_else(unknown)?;
+        if revision.as_deref()!=Some(expected.as_str()){return Err(revision_conflict());}
+        let app=build(&base,&store,&key,&draft,budget).map_err(fail)?;
+        Ok::<_,ApiError>((app,draft))
+    }).await.map_err(|e|fail(e.into()))??;
+    Ok(Json(full_vector_snapshot::start(app,s.store.clone(),k,draft,r).map_err(|_|bad("snapshot start failed: saved source, storage, revision or budget unavailable"))?))
+}
+async fn full_snapshot_status(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Json<Value>>{
+    if request_guard::public_viewer_enabled(){return Err(unavailable());}
+    s.get(&k).await?;Ok(Json(full_vector_snapshot::status(&k)))
+}
+async fn full_snapshot_cancel(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Json<Value>>{
+    if request_guard::public_viewer_enabled(){return Err(unavailable());}
+    s.get(&k).await?;Ok(Json(full_vector_snapshot::cancel(&k).map_err(bad)?))
+}
+
 pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
     let s = Arc::new(Projects {
         store,
@@ -1357,6 +1381,9 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         .route("/api/projects/{slug}/history/{revision}/rollback",post(revision_rollback).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects/{slug}/terrain/dem/import", post(scoped_dem_import))
         .route("/api/projects/{slug}/terrain/derive", post(scoped_terrain_derive).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/projects/{slug}/vector-snapshot/plan",post(full_snapshot_plan).layer(DefaultBodyLimit::max(16*1024)))
+        .route("/api/projects/{slug}/vector-snapshot",get(full_snapshot_status).post(full_snapshot_start).layer(DefaultBodyLimit::max(16*1024)))
+        .route("/api/projects/{slug}/vector-snapshot/cancel",post(full_snapshot_cancel))
         .route("/api/projects/{slug}/healthz", get(scoped_health))
         .route("/api/projects/{slug}/cache/clear", post(scoped_disk_cache_clear))
         .route("/api/projects/{slug}/query-cache/clear/{id}", post(scoped_query_cache_clear))

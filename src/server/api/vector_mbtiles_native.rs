@@ -257,11 +257,11 @@ fn metadata(c:&Conn,settings:&Settings)->Result<(Metadata,bool)>{
  let fields=layer.get("fields").and_then(Value::as_object).context("selected vector fields missing")?;ensure!(fields.len()<=512,"excessive vector fields");
  let mut chosen=BTreeMap::new();for name in &settings.fields{let typ=fields.get(name).and_then(Value::as_str).context("selected vector field missing")?;ensure!(matches!(typ,"String"|"Number"|"Boolean"),"unsupported vector field type");chosen.insert(name.clone(),typ.to_owned());}
  if let Some(v)=layer.get("minzoom"){lo=lo.max(zoom(v)?);}if let Some(v)=layer.get("maxzoom"){hi=hi.min(zoom(v)?);}ensure!(lo<=hi,"invalid layer zoom");
- Ok((Metadata{min_zoom:lo,max_zoom:hi,fields:chosen},scheme.eq_ignore_ascii_case("xyz")))
+ Ok((Metadata{min_zoom:lo,max_zoom:hi,fields:chosen,full_features:false,feature_count:None,bounds:None,archive_id:None,archive_revision:None},scheme.eq_ignore_ascii_case("xyz")))
 }
 fn valid_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&!s.chars().any(|c|c<' ')}
 pub(super) async fn inspect(path:&Path,settings:&Settings)->Result<Metadata>{
- let p=path_ok(path)?;let settings=settings.clone();let permit=permit().await?;
+ let p=path_ok(path,false)?;let settings=settings.clone();let permit=permit().await?;
  tokio::task::spawn_blocking(move||{let _permit=permit;let lease=Lease::get(&p)?;let (meta,_)=metadata(lease.conn(),&settings)?;lease.finish()?;Ok(meta)}).await?
 }
 fn uncompressed(blob:&[u8])->Result<Vec<u8>>{
@@ -346,7 +346,7 @@ fn decode(blob:&[u8],settings:&Settings,t:Tile,contract:&Metadata)->Result<geojs
  Ok(geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{features,bbox:None,foreign_members:None}))
 }
 pub(super) async fn fetch(path:&Path,settings:&Settings,t:Tile)->Result<geojson::GeoJson>{
- let p=path_ok(path)?;let settings=settings.clone();let permit=permit().await?;
+ let p=path_ok(path,false)?;let settings=settings.clone();let permit=permit().await?;
  tokio::task::spawn_blocking(move||{
  let _permit=permit;let lease=Lease::get(&p)?;let c=lease.conn();let (contract,xyz)=metadata(c,&settings)?;let saved=settings.metadata.as_ref().context("missing saved vector metadata")?;
  ensure!(contract.min_zoom==saved.min_zoom&&contract.max_zoom==saved.max_zoom&&contract.fields==saved.fields&&(contract.min_zoom..=contract.max_zoom).contains(&t.z),"vector MBTiles metadata changed or zoom invalid");
@@ -360,7 +360,7 @@ pub(super) async fn fetch(path:&Path,settings:&Settings,t:Tile)->Result<geojson:
 #[cfg(test)]
 mod tests{
  use super::*;
- fn settings()->Settings{Settings{layer:"selected".into(),fields:vec!["kind".into(),"rank".into()],filter:None,metadata:None}}
+ fn settings()->Settings{Settings{layer:"selected".into(),fields:vec!["kind".into(),"rank".into()],filter:None,metadata:None,full_features:false,expected_archive_id:None,expected_revision:None}}
  fn equal(a:&Value,b:&Value)->bool{match(a,b){(Value::Number(a),Value::Number(b))=>match(a.as_f64(),b.as_f64()){(Some(x),Some(y))=>(x-y).abs()<=1e-11,_=>false},(Value::Array(a),Value::Array(b))=>a.len()==b.len()&&a.iter().zip(b).all(|(a,b)|equal(a,b)),(Value::Object(a),Value::Object(b))=>a.len()==b.len()&&a.iter().all(|(k,v)|b.get(k).is_some_and(|x|equal(v,x))),_=>a==b}}
  #[cfg(unix)]fn cpu_ms()->f64{unsafe{let mut all=0.;for who in [libc::RUSAGE_SELF,libc::RUSAGE_CHILDREN]{let mut r:libc::rusage=std::mem::zeroed();if libc::getrusage(who,&mut r)==0{all+=(r.ru_utime.tv_sec+r.ru_stime.tv_sec) as f64*1000.+(r.ru_utime.tv_usec+r.ru_stime.tv_usec) as f64/1000.;}}all}}
  #[cfg(not(unix))]fn cpu_ms()->f64{0.}
