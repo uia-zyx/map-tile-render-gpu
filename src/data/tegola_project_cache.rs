@@ -68,6 +68,9 @@ impl TegolaProjectCache{
         let project=source["project"].as_str().filter(|v|!v.is_empty()&&v.len()<=128).context("invalid Tegola project identity")?.to_owned();
         let data_revision=source["data_revision"].as_str().filter(|v|!v.is_empty()&&v.len()<=128).context("invalid Tegola data revision")?.to_owned();
         ensure!(source["validation_profile"].as_str()==Some(PROFILE)&&source["cap"].as_u64()==Some(u64::from(cap)),"Tegola project validation profile mismatch");
+        if let Some(policy)=source.get("anchor_policy"){
+            ensure!(cap>=14&&policy.as_object().is_some_and(|p|p.len()==3)&&policy["logical_region_zoom"].as_u64()==Some(14)&&policy["physical_maxzoom"].as_u64()==Some(u64::from(cap))&&policy["addressing"].as_str()==Some("sparse_actual_xyz"),"Tegola project anchor policy mismatch");
+        }
         Self::validate_limits(&source["consumer_limits"])?;
         let layers=source["layers"].as_array().filter(|v|(1..=64).contains(&v.len())).context("invalid Tegola project layers")?;
         let mut unique=BTreeSet::new();let mut specs=Vec::with_capacity(layers.len());
@@ -155,9 +158,59 @@ impl Reply{
         Ok(())
     }
 }
+// Separate short disk/validation work from slow SQL/IPC. Cold requests
+// never retain a read permit while queued or awaiting the producer.
 static VALIDATION:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();
+#[cfg(unix)] static COLD_BUILDS:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();
+#[cfg(unix)] const MAX_COLD_FLIGHTS:usize=16;
 async fn permit()->Result<Arc<tokio::sync::OwnedSemaphorePermit>>{
     Ok(Arc::new(tokio::time::timeout(Duration::from_secs(2),VALIDATION.get_or_init(||Arc::new(tokio::sync::Semaphore::new(4))).clone().acquire_owned()).await.context("Tegola native cache workers busy")??))
+}
+#[cfg(unix)]
+async fn cold_permit()->Result<tokio::sync::OwnedSemaphorePermit>{
+    Ok(tokio::time::timeout(Duration::from_secs(20),COLD_BUILDS.get_or_init(||Arc::new(tokio::sync::Semaphore::new(2))).clone().acquire_owned()).await.context("Tegola cold cache queue busy")??)
+}
+#[cfg(unix)]
+#[derive(Clone,Debug,Hash,PartialEq,Eq)]
+struct FlightKey{root:PathBuf,map:String,anchor:Tile}
+#[cfg(unix)]
+struct Publication{
+    digest:String,size:usize,first:std::sync::Mutex<Option<TegolaProjectTile>>,
+}
+#[cfg(unix)]
+type FlightResult=std::result::Result<Arc<Publication>,Arc<str>>;
+#[cfg(unix)]
+struct Flight{result:tokio::sync::watch::Receiver<Option<FlightResult>>}
+#[cfg(unix)]
+static FLIGHTS:OnceLock<std::sync::Mutex<std::collections::HashMap<FlightKey,std::sync::Weak<Flight>>>>=OnceLock::new();
+#[cfg(unix)]
+static COLD_STARTED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(unix)]
+static COLD_JOINED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(unix)]
+static COLD_VALIDATED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(unix)]
+static WARM_HITS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+/// Process-wide counters, independent of project identifiers and secrets.
+/// A validation is counted only after a staged tile passes the native gate.
+#[cfg(unix)]
+#[derive(Clone,Copy,Debug,serde::Serialize)]
+pub struct TegolaAcquisitionCounters{pub cold_started:u64,pub cold_joined:u64,pub cold_validated:u64,pub warm_hits:u64}
+#[cfg(unix)]
+pub fn acquisition_counters()->TegolaAcquisitionCounters{
+    use std::sync::atomic::Ordering::Relaxed;
+    TegolaAcquisitionCounters{cold_started:COLD_STARTED.load(Relaxed),cold_joined:COLD_JOINED.load(Relaxed),cold_validated:COLD_VALIDATED.load(Relaxed),warm_hits:WARM_HITS.load(Relaxed)}
+}
+#[cfg(unix)]
+fn join_flight(key:FlightKey)->Result<(Arc<Flight>,Option<tokio::sync::watch::Sender<Option<FlightResult>>>)>{
+    let mut flights=FLIGHTS.get_or_init(||std::sync::Mutex::new(std::collections::HashMap::new())).lock().map_err(|_|anyhow::anyhow!("Tegola cold cache coordination unavailable"))?;
+    flights.retain(|_,f|f.strong_count()>0);
+    if let Some(f)=flights.get(&key).and_then(std::sync::Weak::upgrade){
+        COLD_JOINED.fetch_add(1,std::sync::atomic::Ordering::Relaxed);return Ok((f,None));
+    }
+    ensure!(flights.len()<MAX_COLD_FLIGHTS,"Tegola cold cache queue full");
+    let (tx,rx)=tokio::sync::watch::channel(None);let flight=Arc::new(Flight{result:rx});
+    flights.insert(key,Arc::downgrade(&flight));Ok((flight,Some(tx)))
 }
 #[cfg(unix)]
 impl TegolaProjectCache{
@@ -175,23 +228,56 @@ impl TegolaProjectCache{
             Ok::<Reply,anyhow::Error>(serde_json::from_slice(&line)?)
         }).await.context("Tegola IPC request timed out")?
     }
-    async fn ready_async(&self,target:Tile,permit:Arc<tokio::sync::OwnedSemaphorePermit>)->Result<Option<TegolaProjectTile>>{
+    async fn ready_async(&self,target:Tile)->Result<Option<TegolaProjectTile>>{
+        let permit=permit().await?;
         let local=self.clone();tokio::task::spawn_blocking(move||{let _permit=permit;local.read_ready(target)}).await?
     }
-    /// Native local IPC acquisition. The producer's pending token and digest
-    /// bind the file to this immutable generation; only successful complete
-    /// Rust validation authorizes commit. Returned warm bytes are never
-    /// fetched over HTTP or parsed merely to serve MapLibre.
+    /// Native local IPC acquisition. Warm reads never wait on a cold build.
+    /// The detached same-key leader owns the publication; cancellation of
+    /// any caller cannot invalidate another caller's complete cache build.
+    /// No reusable raw RAM cache: joiners re-read the exact published file
+    /// and compare its digest to the shared, short-lived publication receipt.
     pub async fn acquire(&self,target:Tile)->Result<TegolaProjectTile>{
-        let _permit=permit().await?;
-        if let Some(tile)=self.ready_async(target,_permit.clone()).await?{return Ok(tile);}
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(tile)=self.ready_async(target).await?{WARM_HITS.fetch_add(1,Relaxed);return Ok(tile);}
+        let anchor=self.anchor(target)?;
+        let (flight,leader)=join_flight(FlightKey{root:self.root.clone(),map:self.map.clone(),anchor})?;
+        if let Some(tx)=leader{
+            let local=self.clone();let keep=flight.clone();
+            tokio::spawn(async move{
+                let _keep=keep;
+                let result=async{
+                    let _cold=cold_permit().await?;
+                    // Another process may have published while queued.
+                    if let Some(tile)=local.ready_async(target).await?{return Ok(tile);}
+                    COLD_STARTED.fetch_add(1,Relaxed);
+                    local.acquire_cold(target).await
+                }.await.map(|tile|Arc::new(Publication{digest:hash(&tile.encoded.bytes),size:tile.encoded.bytes.len(),first:std::sync::Mutex::new(Some(tile))})).map_err(|e:anyhow::Error|Arc::<str>::from(e.to_string()));
+                tx.send_replace(Some(result));
+            });
+        }
+        let mut rx=flight.result.clone();
+        let publication=loop{
+            if let Some(result)=rx.borrow_and_update().clone(){break result.map_err(|e|anyhow::anyhow!(e.to_string()))?;}
+            rx.changed().await.context("Tegola cold cache leader interrupted")?;
+        };
+        // One caller can retain the leader's already validated typed tile.
+        // Every other caller reads the durable proof and exact same bytes.
+        let first=publication.first.lock().map_err(|_|anyhow::anyhow!("Tegola publication unavailable"))?.take();
+        if let Some(tile)=first{return Ok(tile);}
+        let ready=self.ready_async(target).await?.context("Tegola shared publication disappeared")?;
+        ensure!(ready.encoded.bytes.len()==publication.size&&hash(&ready.encoded.bytes)==publication.digest,"Tegola shared publication digest mismatch");
+        Ok(ready)
+    }
+    async fn acquire_cold(&self,target:Tile)->Result<TegolaProjectTile>{
+        use std::sync::atomic::Ordering::Relaxed;
         let anchor=self.anchor(target)?;
         let reply=self.rpc(serde_json::json!({"op":"prepare","z":target.z,"x":target.x,"y":target.y})).await?;
         reply.verify(&self.map,anchor)?;
         let digest=reply.sha256.as_deref().unwrap().to_owned();
         if reply.hit{
             ensure!(!reply.prepared,"invalid Tegola warm response");
-            let ready=self.ready_async(target,_permit.clone()).await?.context("Tegola warm response has no publication proof")?;
+            let ready=self.ready_async(target).await?.context("Tegola warm response has no publication proof")?;
             ensure!(ready.encoded.bytes.len()==reply.bytes.unwrap()&&hash(&ready.encoded.bytes)==digest,"Tegola warm response digest mismatch");return Ok(ready);
         }
         ensure!(reply.prepared,"missing Tegola pending validation response");
@@ -200,25 +286,26 @@ impl TegolaProjectCache{
         ensure!(reply.staging_key.as_deref()==Some(format!("{}/{}",components[0],components[1]).as_str()),"Tegola pending path identity mismatch");
         // A joined requester may observe publication while still holding
         // the same pending token. Reuse its exact verified proof.
-        if let Some(ready)=self.ready_async(target,_permit.clone()).await?{
+        if let Some(ready)=self.ready_async(target).await?{
             ensure!(hash(&ready.encoded.bytes)==digest,"Tegola concurrent publication digest mismatch");return Ok(ready);
         }
-        let local=self.clone();let sha=digest.clone();let expected_bytes=reply.bytes.unwrap();let blocking_permit=_permit.clone();
+        let local=self.clone();let sha=digest.clone();let expected_bytes=reply.bytes.unwrap();let blocking_permit=permit().await?;
         let checked=tokio::task::spawn_blocking(move||{
             let _permit=blocking_permit;
             let staged=mvt_decode::read_bounded_file(&local.root,&components,mvt_decode::MAX_COMPRESSED_BYTES)?.context("Tegola pending file unavailable")?;
             ensure!(staged.len()==expected_bytes&&hash(&staged)==sha,"Tegola pending digest mismatch");
             let validated=mvt_decode::validate_project_bytes(anchor,&staged,&local.specs)?;
+            COLD_VALIDATED.fetch_add(1,Relaxed);
             Ok::<_,anyhow::Error>((staged,validated))
         }).await?;
         let (bytes,validated)=match checked{
             Ok(v)=>v,
-            Err(e)=>{if let Some(ready)=self.ready_async(target,_permit.clone()).await?{ensure!(hash(&ready.encoded.bytes)==digest,"Tegola concurrent publication digest mismatch");return Ok(ready);}let _=self.rpc(serde_json::json!({"op":"abort","token":token,"sha256":digest})).await;return Err(e);}
+            Err(e)=>{if let Some(ready)=self.ready_async(target).await?{ensure!(hash(&ready.encoded.bytes)==digest,"Tegola concurrent publication digest mismatch");return Ok(ready);}let _=self.rpc(serde_json::json!({"op":"abort","token":token,"sha256":digest})).await;return Err(e);}
         };
         let committed=self.rpc(serde_json::json!({"op":"commit","token":token,"sha256":digest})).await?;
         committed.verify(&self.map,anchor)?;
         ensure!(!committed.prepared&&committed.sha256==reply.sha256&&committed.bytes==reply.bytes,"Tegola commit identity mismatch");
-        let mut ready=self.ready_async(target,_permit.clone()).await?.context("Tegola committed tile missing publication proof")?;
+        let mut ready=self.ready_async(target).await?.context("Tegola committed tile missing publication proof")?;
         ensure!(ready.encoded.bytes==bytes,"Tegola committed bytes differ from validated staging");
         ready.validated=Some(validated);
         Ok(ready)
