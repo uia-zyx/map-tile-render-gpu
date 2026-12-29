@@ -164,24 +164,16 @@ if len(sys.argv)>2:
             page.on('pageerror',lambda e: errors.append(str(e)))
             page.on('request',lambda r:requests.append(r.url))
             page.goto(b+'/',wait_until='domcontentloaded')
-            page.get_by_label('Режим карты').select_option('layers')
-            download=page.get_by_role('button',name='Скачать MVT + PNG JSON')
-            download.wait_for(timeout=30000)
-            assert download.is_disabled(), 'non-normal blend must prevent inaccurate MVT JSON'
-            page.get_by_label('Видимость: Blend').uncheck()
-            download.wait_for();assert download.is_enabled()
-            with page.expect_download() as save:download.click()
-            assert save.value.suggested_filename=='maplibre-mvt-style.json'
-            page.wait_for_function('window.capturedStyle!==null')
-            raw=page.evaluate('window.capturedStyle');style=json.loads(raw)
-            status=save.value.failure()
-            if status is None:assert pathlib.Path(save.value.path()).read_text()==raw
-            elif status!='canceled' or os.environ.get('MAP_BROWSER_ALLOW_DOWNLOAD_CAPTURE')!='1':raise AssertionError(status)
-            assert style['sources']['basic']['type']=='vector'
-            assert style['sources']['basic']['tiles']==[b+'/mvt/basic/{z}/{x}/{y}.pbf']
-            assert style['sources']['masked']['type']=='raster' and style['sources']['labels']['type']=='raster'
-            assert 'blend' not in style['sources'] and 'hidden' not in style['sources']
-            assert any('/tiles/' in u for u in requests) and not any('/mvt/' in u for u in requests)
+            # Settings retains pure layered PNG, never a mixed vector/PNG
+            # export. Legacy per-layer MVT API is independently tested above.
+            page.goto(b+'/studio?workspace=settings&lang=ru',wait_until='domcontentloaded')
+            page.locator('.data-project-settings .data-advanced > summary').first.click()
+            selector=page.get_by_label('Режим карты')
+            assert selector.locator('option[value=vector]').count()==0
+            selector.select_option('layers')
+            assert page.get_by_role('button',name='Скачать MVT + PNG JSON').count()==0
+            page.get_by_label('Режим карты').select_option('single')
+            assert not any('/mvt/' in u for u in requests)
             assert not errors,errors
             browser.close()
-            print('Actual built UI MVT external JSON Blob, blend gate, vector/PNG source mix, layered PNG only PASS; browser download artifact',status or 'verified')
+            print('Actual built UI no legacy mixed vector/PNG mode; independent MVT API compatibility PASS')

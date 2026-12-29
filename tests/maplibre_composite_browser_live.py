@@ -94,6 +94,25 @@ def snapshot(page,selector,name):
   assert before['state']=='ready' and abs(before['canvasWidth']-im.width)<=2 and abs(before['canvasHeight']-im.height)<=2,(before,im.size)
  print('LIVE_MAP_CAPTURE',name,before,im.size,flush=True)
  (OUT/(name+'.png')).write_bytes(raw);return colors(raw)
+# Legacy scoped PostGIS aggregate remains a direct API compatibility gate, not
+# an implicit UI fallback. The production Studio must direct it to Tegola.
+legacy_postgis=os.environ.get('MAP_TILE_TEST_POSTGIS_DSN')
+if legacy_postgis:
+ with tempfile.TemporaryDirectory() as d:
+  root=pathlib.Path(d);prepare(root)
+  with server(root) as base,sync_playwright() as pw:
+   raw=http(base,f'/api/projects/vector-live/mvt-composite/{z}/{x}/{y}.pbf?layers=left,right,real-road')
+   assert all(v in raw for v in (b'l_6c656674',b'l_7269676874',b'l_7265616c2d726f6164')) and b'NEVER_AGGREGATE_ATTRIBUTE' not in raw
+   browser=pw.chromium.launch(executable_path=os.environ.get('MAP_BROWSER_EXECUTABLE') or shutil.which('google-chrome') or shutil.which('chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader'])
+   page=browser.new_page(viewport={'width':1280,'height':900});requests=[];page.on('request',lambda r:requests.append(r.url));page.goto(base+'/studio?project=vector-live&lang=ru');wait_png(page)
+   page.get_by_role('button',name='PBF + JSON',exact=True).click()
+   page.get_by_text('Подготовьте и активируйте Tegola в настройках проекта.',exact=True).wait_for()
+   assert not any('/mvt-composite/' in u for u in requests)
+   page.screenshot(path=str(OUT/'postgis-tegola-required.png'));browser.close()
+   print('LEGACY_POSTGIS_DIRECT_API_PASS; STUDIO_REQUIRES_TEGOLA',flush=True)
+ # Preserve original geometry-only frontend paint/zoom/spatial parity tests
+ # on the explicit non-PostGIS vector profile.
+ os.environ.pop('MAP_TILE_TEST_POSTGIS_DSN')
 with tempfile.TemporaryDirectory() as d:
  root=pathlib.Path(d);prepare(root)
  with server(root) as base,sync_playwright() as pw:

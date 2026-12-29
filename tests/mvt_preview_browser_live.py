@@ -6,7 +6,7 @@ import contextlib,io,json,math,os,pathlib,re,shutil,socket,subprocess,sys,tempfi
 import urllib.error,urllib.request,urllib.parse
 from PIL import Image
 from playwright.sync_api import sync_playwright
-from composite_preview_http_smoke import fixture,ok,coords,shape
+from composite_preview_http_smoke import fixture,ok,call,coords,shape,z,x,y
 
 binary=pathlib.Path(sys.argv[1]).resolve();dist=pathlib.Path(sys.argv[2]).resolve();out=pathlib.Path(sys.argv[3]).resolve();out.mkdir(parents=True,exist_ok=True)
 assert (dist/'index.html').is_file()
@@ -73,43 +73,30 @@ with tempfile.TemporaryDirectory() as d:
             assert any('/composite/' in u for u in reqs) and not any('/tiles/' in u or '/mvt/' in u for u in reqs),paths(reqs)
             assert visible_magenta(page)>200,'diagnostic polygon missing in unified PNG'
             page.screenshot(path=str(out/f'{width}-single.png'))
-            if width<600:page.get_by_role('button',name='Слои',exact=True).first.click()
-            before=len(reqs);page.get_by_label('Режим карты').select_option('vector')
-            if width<600:page.get_by_role('button',name='Закрыть слои').click()
-            wait_mixed(page);current=paths(reqs[before:]);assert any('/mvt/vector/' in u for u in current) and any('/mvt/scale/' in u for u in current),current
-            assert all('/tiles/vector/' not in u and '/tiles/scale/' not in u and '/mvt/hidden/' not in u and '/composite/' not in u for u in current),current
-            for layer in ['photo','shade','advanced']:assert any('/tiles/'+layer+'/' in u for u in current),current
-            assert not any('/mvt/advanced/' in u for u in current),current
-            assert visible_magenta(page)>200 and visible_cyan(page)>200,'decoded vector polygons not visibly rendered'
-            page.screenshot(path=str(out/f'{width}-mixed.png'))
-            # Independently decode an actual nonempty browser MVT response with GDAL.
-            nonempty=[r for r in responses if '/mvt/vector/' in r.url and r.status==200 and len(r.body())>0];assert nonempty
-            r=nonempty[0];assert r.headers['content-type']=='application/vnd.mapbox-vector-tile' and b'NEVER_CLIENT_ATTRIBUTE' not in r.body()
-            match=re.search(r'/mvt/vector/(\d+)/(\d+)/(\d+)\.pbf$',r.url);assert match
-            zz,xx,yy=match.groups();pbf=out/f'{width}-actual.pbf';pbf.write_bytes(r.body())
-            decoded=subprocess.check_output(['ogrinfo','-al','-geom=YES','-oo',f'X={xx}','-oo',f'Y={yy}','-oo',f'Z={zz}','-oo','CLIP=NO',str(pbf)],text=True);assert 'POLYGON (' in decoded and 'private:' not in decoded
-            # At z16 this saved category is no longer visible: no prior z15
-            # MVT may remain onscreen or be requested as overzoom fallback.
-            before=len(reqs);page.get_by_role('button',name='Приблизить').click();page.wait_for_function("document.querySelector('#zoomLabel').innerText==='z16'")
-            for _ in range(120):
-                if any('/mvt/vector/16/' in u for u in reqs[before:]):break
-                page.wait_for_timeout(200)
-            wait_mixed(page);new=paths(reqs[before:]);assert any('/mvt/vector/16/' in u for u in new) and not any('/mvt/vector/15/' in u or '/mvt/scale/' in u for u in new),new
-            assert visible_magenta(page)==0 and visible_cyan(page)==0,'prior zoom/category or numeric-scale geometry leaked into z16'
+            # The superseded mixed UI is deliberately unavailable. Pure
+            # aggregate PBF must block raster/unsupported styles, not hide them.
+            before=len(reqs);page.get_by_role('button',name='PBF + JSON',exact=True).click()
+            page.locator('.maplibre-blocked').wait_for()
+            assert not any('/mvt/' in u or '/mvt-composite/' in u for u in reqs[before:])
+            page.get_by_role('button',name='Вернуться к серверному PNG').click();wait_png(page)
+            # Retain low-level public API parity: exact-z geometry, actual
+            # GDAL decode, visibility and protected attributes, independent of UI.
+            prefix='/api/projects/mvt-preview'
+            for lid in ('vector','scale'):
+                h,raw=ok(base,prefix+f'/mvt/{lid}/{z}/{x}/{y}.pbf')
+                assert h['content-type']=='application/vnd.mapbox-vector-tile' and b'NEVER_CLIENT_ATTRIBUTE' not in raw
+                pbf=out/f'{width}-{lid}-actual.pbf';pbf.write_bytes(raw)
+                decoded=subprocess.check_output(['ogrinfo','-al','-geom=YES','-oo',f'X={x}','-oo',f'Y={y}','-oo',f'Z={z}','-oo','CLIP=NO',str(pbf)],text=True)
+                assert 'POLYGON (' in decoded and 'private:' not in decoded
+                above=call(base,prefix+f'/mvt/{lid}/16/{x*2}/{y*2}.pbf')
+                assert above[0] in (200,400,404,422) and (above[0]!=200 or not above[2]),(lid,above[0],above[2][:100])
+            for lid in ('advanced','photo','shade'):
+                assert call(base,prefix+f'/mvt/{lid}/{z}/{x}/{y}.pbf')[0] in (400,404,422)
+            page.get_by_role('button',name='Приблизить').click();page.wait_for_function("document.querySelector('#zoomLabel').innerText==='z16'");wait_png(page)
+            assert visible_magenta(page)==0 and visible_cyan(page)==0
             page.screenshot(path=str(out/f'{width}-zoom16.png'))
-            if width<600:page.get_by_role('button',name='Слои',exact=True).first.click()
-            page.get_by_role('button',name='JSON',exact=True).click();page.get_by_role('dialog',name='JSON-стиль MapLibre').wait_for();style=json.loads(page.get_by_label('JSON-стиль карты').input_value());assert style['sources']['vector']['type']=='vector' and style['sources']['shade']['type']=='raster'
-            page.get_by_role('button',name='Закрыть JSON').click()
-            page.get_by_role('button',name='Топография').click();page.get_by_text('Векторный режим недоступен',exact=True).wait_for();before=len(reqs);page.wait_for_timeout(300);assert not any('/mvt/' in u or '/tiles/' in u for u in reqs[before:])
-            page.get_by_role('button',name='Стили сервера').click()
-            if width<600:page.get_by_role('button',name='Закрыть слои').click()
-            wait_mixed(page)
-            # Controlled transport failure: an eligible vector must not be
-            # silently replaced with its server PNG.
-            page.route('**/mvt/vector/**',lambda route:route.fulfill(status=500,content_type='application/json',body='{"error":"controlled fixture fault"}'))
-            before=len(reqs);page.get_by_role('button',name='Отдалить').click();page.get_by_text('Замена вектора на PNG не выполнялась.',exact=False).wait_for(timeout=30000)
-            assert not any('/tiles/vector/' in u for u in reqs[before:]),paths(reqs[before:]);assert not errors,errors
+            assert not errors,errors
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth+1')
-            print(width,'actual mixed requests',sum('/mvt/' in u for u in current),'MVT,',sum('/tiles/' in u for u in current),'PNG; decode/pixels/zoom/no hidden fallback PASS',flush=True)
+            print(width,'legacy direct MVT decode/visibility, pure PBF blocked mixed map, native PNG zoom parity PASS',flush=True)
             page.close()
         browser.close()

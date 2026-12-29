@@ -14,6 +14,9 @@ on:
       - 'tools/tegola-ipc/**'
       - 'tests/tegola_compiler_server_live.py'
       - 'tests/tegola_live_project_http.py'
+      - 'tests/tegola_studio_browser_live.py'
+      - 'web/src/components/data/TegolaCachePanel.tsx'
+      - 'web/src/app/App.tsx'
       - 'tests/tegola_metatile_offline_http.py'
       - 'src/server/render/metatile.rs'
       - 'src/server/cache/source_cache.rs'
@@ -53,6 +56,7 @@ jobs:
           python3 -m venv --system-site-packages "$RUNNER_TEMP/tegola-python"
           "$RUNNER_TEMP/tegola-python/bin/pip" install playwright==1.51.0
           npm ci --prefix web
+          npm run build --prefix web
       - name: Real read-only PostGIS saved 43-leaf project and strict compiler
         run: |
           set -eu
@@ -116,6 +120,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/tegola-compiler-live-evidence"
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_compiler_server_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-compiler-live-evidence"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_metatile_offline_http.py target/debug/map-tile-render-gpu "$container"
+          "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_studio_browser_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$RUNNER_TEMP/tegola-compiler-live-evidence"
       - name: Compiled private test manifest evidence (fixture only)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
