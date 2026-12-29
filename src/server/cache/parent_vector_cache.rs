@@ -59,7 +59,7 @@ const DENSITY_MARKER:&[u8;5]=b"DENS1";
 const HEADER:usize=8;
 const ROW:usize=52;
 #[derive(Clone,Copy,Debug)]
-pub(super) struct Settings{pub parent:u8,pub max:u8,pub ttl:Duration,bands:u32,background:bool}
+pub(super) struct Settings{pub parent:u8,pub max:u8,pub ttl:Duration,bands:u32,background:bool,strict:bool,strict_anchor:u8,strict_min:u8}
 impl Settings {
     fn parse(value:&str,max:u8,ttl:Duration)->anyhow::Result<Self>{
         let mut bands=0u32;let mut previous=None;
@@ -70,8 +70,10 @@ impl Settings {
         }
         let last=previous.ok_or_else(||anyhow::anyhow!("empty parent bands"))?;
         anyhow::ensure!(max>=last&&max<=22&&(1..=86400).contains(&ttl.as_secs()),"invalid PostGIS parent cache band or TTL (1..86400 seconds)");
-        Ok(Self{parent:bands.trailing_zeros() as u8,max,ttl,bands,background:false})
+        Ok(Self{parent:bands.trailing_zeros() as u8,max,ttl,bands,background:false,strict:false,strict_anchor:14,strict_min:18})
     }
+    fn strict_for(self,z:u8)->bool{self.strict&&z>=self.strict_min}
+    fn requested_start(self,z:u8)->Option<u8>{if self.strict_for(z){(z<=self.max).then_some(self.strict_anchor)}else{self.start(z)}}
     fn multiband(self)->bool{self.bands.count_ones()>1}
     fn is_start(self,z:u8)->bool{z<=self.max&&self.bands&(1u32<<z)!=0}
     fn start(self,z:u8)->Option<u8>{
@@ -97,11 +99,16 @@ impl Settings {
 }
 pub(super) fn settings()->anyhow::Result<Option<Settings>>{
     let p=match std::env::var("MAP_POSTGIS_PARENT_ZOOM"){Ok(v)=>v,Err(std::env::VarError::NotPresent)=>"off".into(),Err(e)=>return Err(e.into())};
-    if p=="off"{return Ok(None);}
+    if p=="off"{anyhow::ensure!(std::env::var("MAP_POSTGIS_PARENT_INTERACTIVE_POLICY").as_deref()!=Ok("strict"),"strict parent mode cannot be disabled");return Ok(None);}
     let max=std::env::var("MAP_POSTGIS_PARENT_MAX_ZOOM").unwrap_or_else(|_|"22".into()).parse::<u8>()?;
     let ttl=std::env::var("MAP_POSTGIS_PARENT_TTL_SECS").unwrap_or_else(|_|"300".into()).parse::<u64>()?;
     let mut settings=Settings::parse(&p,max,Duration::from_secs(ttl))?;
-    settings.background=match std::env::var("MAP_POSTGIS_PARENT_INTERACTIVE_POLICY").as_deref(){Ok("background")=>true,Ok("eager")|Err(std::env::VarError::NotPresent)=>false,_=>anyhow::bail!("MAP_POSTGIS_PARENT_INTERACTIVE_POLICY must be background or eager")};
+    settings.background=match std::env::var("MAP_POSTGIS_PARENT_INTERACTIVE_POLICY").as_deref(){Ok("background")=>true,Ok("strict")=>{settings.strict=true;true},Ok("eager")|Err(std::env::VarError::NotPresent)=>false,_=>anyhow::bail!("MAP_POSTGIS_PARENT_INTERACTIVE_POLICY must be background, eager or strict")};
+    if settings.strict{
+        settings.strict_anchor=std::env::var("MAP_POSTGIS_STRICT_PARENT_ZOOM").unwrap_or_else(|_|"14".into()).parse()?;
+        settings.strict_min=std::env::var("MAP_POSTGIS_STRICT_MIN_ZOOM").unwrap_or_else(|_|"18".into()).parse()?;
+        anyhow::ensure!((1..=20).contains(&settings.strict_anchor)&&settings.is_start(settings.strict_anchor)&&settings.strict_min>settings.strict_anchor&&settings.strict_min<=settings.max,"strict requires configured anchor band below minimum request zoom");
+    }
     Ok(Some(settings))
 }
 #[derive(Clone,Debug,Eq,PartialEq,Hash)]
@@ -324,8 +331,29 @@ impl Drop for BackgroundWorkerGuard{
 }
 fn background_queue()->&'static Mutex<BackgroundQueue>{static QUEUE:OnceLock<Mutex<BackgroundQueue>>=OnceLock::new();QUEUE.get_or_init(||Mutex::new(BackgroundQueue::default()))}
 #[derive(PartialEq,Eq)]enum BackgroundStep{Attempted,Retry,Done}
+
+const STRICT_WORKERS:usize=2;
+const STRICT_LIMIT:u64=64;
+const STRICT_TIMEOUT:Duration=Duration::from_secs(12);
+static STRICT_PENDING:AtomicU64=AtomicU64::new(0);
+fn strict_workers()->&'static Arc<tokio::sync::Semaphore>{static S:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();S.get_or_init(||Arc::new(tokio::sync::Semaphore::new(STRICT_WORKERS)))}
+struct StrictPending;
+impl StrictPending{fn enter()->Option<Self>{STRICT_PENDING.fetch_update(Ordering::AcqRel,Ordering::Relaxed,|n|(n<STRICT_LIMIT).then_some(n+1)).ok()?;Some(Self)}}
+impl Drop for StrictPending{fn drop(&mut self){STRICT_PENDING.fetch_sub(1,Ordering::Release);}}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(super) enum StrictParentError{Ineligible,Uncovered,Dense,Ambiguous,Busy,Timeout,Unavailable,Cancelled}
+impl StrictParentError{
+    pub(super) fn code(self)->&'static str{match self{Self::Ineligible=>"strict_parent_ineligible",Self::Uncovered=>"strict_parent_uncovered",Self::Dense=>"strict_parent_density",Self::Ambiguous=>"strict_parent_membership",Self::Busy=>"strict_parent_queue",Self::Timeout=>"strict_parent_timeout",Self::Unavailable=>"strict_parent_unavailable",Self::Cancelled=>"strict_parent_cancelled"}}
+    pub(super) fn retryable(self)->bool{matches!(self,Self::Busy|Self::Timeout|Self::Unavailable|Self::Cancelled)}
+    pub(super) fn message(self)->&'static str{match self{Self::Ineligible=>"Strict parent mode requires an immutable managed source and supported layer; no child SQL executed",Self::Uncovered=>"Configured parent or bounded internal shards cannot cover this query; no child SQL executed",Self::Dense=>"Parent and bounded internal shards exceed geometry capacity; simplify source or increase anchor zoom; no child SQL executed",Self::Ambiguous=>"Exact native membership cannot be proven from parent geometry; no child SQL executed",Self::Busy=>"Parent preparation queue is full; retry",Self::Timeout=>"Parent preparation deadline exceeded; retry",Self::Unavailable=>"Parent preparation failed or persistent cache unavailable; retry",Self::Cancelled=>"Parent preparation cancelled"}}
+}
+type StrictResult=Result<Arc<Vec<u8>>,StrictParentError>;
+struct StrictFlight{result:tokio::sync::watch::Sender<Option<StrictResult>>}
+impl StrictFlight{fn new()->Self{let(result,_)=tokio::sync::watch::channel(None);Self{result}}}
+fn strict_trace()->bool{std::env::var("MAP_POSTGIS_PARENT_TRACE").as_deref()==Ok("1")}
 pub(super) struct ParentCache{
     config:Option<Settings>,disk:Option<Arc<ParentDisk>>,exact_disk:Option<Arc<ParentDisk>>,blocks:Mutex<ByteCache<Key>>,inflight:Mutex<HashMap<Key,Weak<AsyncMutex<()>>>>,
+    strict_flights:Mutex<HashMap<Key,Weak<StrictFlight>>>,strict_builds:AtomicU64,strict_joined:AtomicU64,strict_served:AtomicU64,strict_failed:AtomicU64,
     coverage:Mutex<Option<Coverage>>,coverage_owner:AtomicUsize,background_target:Mutex<Option<(usize,Tile)>>,cooldown:Mutex<Cooldowns>,cursor:Mutex<LruCache<Tile,usize>>,
     exact_hits:AtomicU64,exact_misses:AtomicU64,exact_writes:AtomicU64,exact_skips:AtomicU64,
     hits:AtomicU64,ram_hits:AtomicU64,loads:AtomicU64,complete:AtomicU64,fallback:AtomicU64,prefetch:AtomicU64,cooldown_skips:AtomicU64,geometry_proofs:AtomicU64,adaptive_loads:AtomicU64,adaptive_hits:AtomicU64,uncovered_fallbacks:AtomicU64,probe_timeouts:AtomicU64,background_started:AtomicU64,background_completed:AtomicU64,background_finished:AtomicU64,background_skipped:AtomicU64,foreground_exact_fallbacks:AtomicU64,
@@ -341,16 +369,19 @@ impl ParentCache{
             let epoch=std::env::var("MAP_POSTGIS_QUERY_CACHE_EPOCH").unwrap_or_default();
             anyhow::ensure!(!epoch.is_empty(),"persistent parent blocks require MAP_POSTGIS_QUERY_CACHE_EPOCH (source revision)");
             ParentDisk::configured(c.ttl)?
-        }else{None};let exact_disk=if !public{ParentDisk::configured_exact()?}else{None};Ok(Self::new(budget,config,disk,exact_disk))
+        }else{None};
+        if config.is_some_and(|c|c.strict){anyhow::ensure!(disk.as_ref().is_some_and(|d|d.managed_unlimited()),"strict parent policy requires managed unlimited disk");}
+        let exact_disk=if !public{ParentDisk::configured_exact()?}else{None};Ok(Self::new(budget,config,disk,exact_disk))
     }
     pub(super) fn disabled(budget:Arc<CacheBudget>)->Self{Self::new(budget,None,None,None)}
     fn new(budget:Arc<CacheBudget>,config:Option<Settings>,disk:Option<Arc<ParentDisk>>,exact_disk:Option<Arc<ParentDisk>>)->Self{
-        Self{config,disk,exact_disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES.max((budget.limit()/8).min(128*MIB)),budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),background_target:Mutex::new(None),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),exact_hits:0.into(),exact_misses:0.into(),exact_writes:0.into(),exact_skips:0.into(),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0),adaptive_loads:AtomicU64::new(0),adaptive_hits:AtomicU64::new(0),uncovered_fallbacks:AtomicU64::new(0),probe_timeouts:AtomicU64::new(0),background_started:0.into(),background_completed:0.into(),background_finished:0.into(),background_skipped:0.into(),foreground_exact_fallbacks:0.into(),region_candidates:0.into(),region_hits:0.into(),ancestor_hits:0.into(),background_enqueued:0.into(),background_coalesced:0.into(),background_evicted:0.into(),background_preempted:0.into(),background_drained:0.into(),density_ledger_hits:0.into(),density_ledger_writes:0.into(),managed_shard_candidates:0.into(),background_exact_started:0.into(),background_exact_completed:0.into(),background_exact_finished:0.into()}
+        Self{config,disk,exact_disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES.max((budget.limit()/8).min(128*MIB)),budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),strict_flights:Mutex::new(HashMap::new()),strict_builds:0.into(),strict_joined:0.into(),strict_served:0.into(),strict_failed:0.into(),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),background_target:Mutex::new(None),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),exact_hits:0.into(),exact_misses:0.into(),exact_writes:0.into(),exact_skips:0.into(),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0),adaptive_loads:AtomicU64::new(0),adaptive_hits:AtomicU64::new(0),uncovered_fallbacks:AtomicU64::new(0),probe_timeouts:AtomicU64::new(0),background_started:0.into(),background_completed:0.into(),background_finished:0.into(),background_skipped:0.into(),foreground_exact_fallbacks:0.into(),region_candidates:0.into(),region_hits:0.into(),ancestor_hits:0.into(),background_enqueued:0.into(),background_coalesced:0.into(),background_evicted:0.into(),background_preempted:0.into(),background_drained:0.into(),density_ledger_hits:0.into(),density_ledger_writes:0.into(),managed_shard_candidates:0.into(),background_exact_started:0.into(),background_exact_completed:0.into(),background_exact_finished:0.into()}
     }
     pub(super) fn fork(&self,budget:Arc<CacheBudget>)->Self{Self::new(budget,self.config,self.disk.clone(),self.exact_disk.clone())}
     pub(super) fn enabled(&self)->bool{self.config.is_some()}
     pub(super) fn ttl(&self)->Duration{self.config.map_or(Duration::ZERO,|c|c.ttl)}
-    pub(super) fn final_policy(&self)->Option<(u8,u8,u32,u64,bool)>{self.config.map(|c|(c.parent,c.max,c.bands,c.ttl.as_secs(),c.background))}
+    pub(super) fn final_policy(&self)->Option<serde_json::Value>{self.config.map(|c|if c.strict{serde_json::json!([c.parent,c.max,c.bands,c.ttl.as_secs(),c.background,c.strict_anchor,c.strict_min])}else{serde_json::json!([c.parent,c.max,c.bands,c.ttl.as_secs(),c.background])})}
+    pub(super) fn strict_for(&self,z:u8)->bool{self.config.is_some_and(|c|c.strict_for(z))}
     pub(super) fn final_source_revision(&self,app:&Shared,identity:SourceIdentity)->Option<u64>{
         let prefix=parent_vector_disk::source_prefix(app.project_slug.as_deref(),&identity.source);
         self.disk.as_ref().or(self.exact_disk.as_ref())?.revision(&prefix)
@@ -420,7 +451,7 @@ impl ParentCache{
     pub(super) fn stats(&self)->serde_json::Value{
         let (ram_entries,ram_bytes)={let blocks=self.blocks.lock().unwrap();(blocks.len(),blocks.bytes())};let coverage=self.coverage.lock().unwrap().clone();
         let plan=coverage.as_ref().map(|plan|{let rows=plan.rows.iter().map(|r|{let(status,reason)=self.live_row(r);(status,serde_json::json!({"id":r.id,"status":status,"reason":reason}))}).collect::<Vec<_>>();serde_json::json!({"tile":[u32::from(plan.tile.z),plan.tile.x,plan.tile.y],"checked_seconds_ago":plan.at.elapsed().as_secs(),"complete":!rows.is_empty()&&rows.iter().all(|(status,_)|*status=="ready"),"layers":rows.into_iter().map(|(_,j)|j).collect::<Vec<_>>()})});
-        let mut result=serde_json::json!({"enabled":self.enabled(),"interactive_policy":if self.background(){"background"}else{"eager"},"foreground_exact_fallbacks":self.foreground_exact_fallbacks.load(Ordering::Relaxed),"region_reuse_candidates":self.region_candidates.load(Ordering::Relaxed),"region_reuse_hits":self.region_hits.load(Ordering::Relaxed),"ancestor_reuse_hits":self.ancestor_hits.load(Ordering::Relaxed),"background_started":self.background_started.load(Ordering::Relaxed),"background_completed":self.background_completed.load(Ordering::Relaxed),"background_finished":self.background_finished.load(Ordering::Relaxed),"background_skipped":self.background_skipped.load(Ordering::Relaxed),"density_cooldown_seconds":DENSITY_COOLDOWN.as_secs(),"parent_zoom":self.config.map(|x|x.parent),"max_zoom":self.config.map(|x|x.max),"bands":self.config.map(|x|x.band_report()).unwrap_or_default(),"adaptive_loads":self.adaptive_loads.load(Ordering::Relaxed),"adaptive_hits":self.adaptive_hits.load(Ordering::Relaxed),"uncovered_fallbacks":self.uncovered_fallbacks.load(Ordering::Relaxed),"probe_timeouts":self.probe_timeouts.load(Ordering::Relaxed),"ttl_seconds":self.config.map(|x|x.ttl.as_secs()),"hits":self.hits.load(Ordering::Relaxed),"ram_hits":self.ram_hits.load(Ordering::Relaxed),"loads_started":self.loads.load(Ordering::Relaxed),"complete_blocks":self.complete.load(Ordering::Relaxed),"fallbacks":self.fallback.load(Ordering::Relaxed),"prefetch_sources":self.prefetch.load(Ordering::Relaxed),"cooldown_skips":self.cooldown_skips.load(Ordering::Relaxed),"cooldown_seconds":COOLDOWN.as_secs(),"native_geometry_proofs":self.geometry_proofs.load(Ordering::Relaxed),"local_geos_version":parent_native_geos::local_version(),"ram_entries":ram_entries,"ram_bytes":ram_bytes,"max_bytes_per_scope":MAX_BYTES.max((self.blocks.lock().unwrap().max_bytes()).min(128*MIB)),"max_entries_per_scope":MAX_ENTRIES,"disk":self.disk.as_ref().map(|d|d.stats()).unwrap_or_else(||serde_json::json!({"available":false})),"coverage":plan});
+        let mut result=serde_json::json!({"enabled":self.enabled(),"interactive_policy":if self.config.is_some_and(|c|c.strict){"strict"}else if self.background(){"background"}else{"eager"},"strict_anchor":self.config.filter(|c|c.strict).map(|c|c.strict_anchor),"strict_min_zoom":self.config.filter(|c|c.strict).map(|c|c.strict_min),"strict_build_leaders":self.strict_builds.load(Ordering::Relaxed),"strict_joined":self.strict_joined.load(Ordering::Relaxed),"strict_served":self.strict_served.load(Ordering::Relaxed),"strict_failed":self.strict_failed.load(Ordering::Relaxed),"strict_build_pending":STRICT_PENDING.load(Ordering::Relaxed),"strict_build_workers":STRICT_WORKERS,"strict_build_limit":STRICT_LIMIT,"foreground_exact_fallbacks":self.foreground_exact_fallbacks.load(Ordering::Relaxed),"region_reuse_candidates":self.region_candidates.load(Ordering::Relaxed),"region_reuse_hits":self.region_hits.load(Ordering::Relaxed),"ancestor_reuse_hits":self.ancestor_hits.load(Ordering::Relaxed),"background_started":self.background_started.load(Ordering::Relaxed),"background_completed":self.background_completed.load(Ordering::Relaxed),"background_finished":self.background_finished.load(Ordering::Relaxed),"background_skipped":self.background_skipped.load(Ordering::Relaxed),"density_cooldown_seconds":DENSITY_COOLDOWN.as_secs(),"parent_zoom":self.config.map(|x|x.parent),"max_zoom":self.config.map(|x|x.max),"bands":self.config.map(|x|x.band_report()).unwrap_or_default(),"adaptive_loads":self.adaptive_loads.load(Ordering::Relaxed),"adaptive_hits":self.adaptive_hits.load(Ordering::Relaxed),"uncovered_fallbacks":self.uncovered_fallbacks.load(Ordering::Relaxed),"probe_timeouts":self.probe_timeouts.load(Ordering::Relaxed),"ttl_seconds":self.config.map(|x|x.ttl.as_secs()),"hits":self.hits.load(Ordering::Relaxed),"ram_hits":self.ram_hits.load(Ordering::Relaxed),"loads_started":self.loads.load(Ordering::Relaxed),"complete_blocks":self.complete.load(Ordering::Relaxed),"fallbacks":self.fallback.load(Ordering::Relaxed),"prefetch_sources":self.prefetch.load(Ordering::Relaxed),"cooldown_skips":self.cooldown_skips.load(Ordering::Relaxed),"cooldown_seconds":COOLDOWN.as_secs(),"native_geometry_proofs":self.geometry_proofs.load(Ordering::Relaxed),"local_geos_version":parent_native_geos::local_version(),"ram_entries":ram_entries,"ram_bytes":ram_bytes,"max_bytes_per_scope":MAX_BYTES.max((self.blocks.lock().unwrap().max_bytes()).min(128*MIB)),"max_entries_per_scope":MAX_ENTRIES,"disk":self.disk.as_ref().map(|d|d.stats()).unwrap_or_else(||serde_json::json!({"available":false})),"coverage":plan});
         let scheduler=serde_json::json!({"background_enqueued":self.background_enqueued.load(Ordering::Relaxed),"background_coalesced":self.background_coalesced.load(Ordering::Relaxed),"background_evicted":self.background_evicted.load(Ordering::Relaxed),"background_preempted":self.background_preempted.load(Ordering::Relaxed),"background_drained":self.background_drained.load(Ordering::Relaxed),"background_queue_limit":BACKGROUND_PENDING,"background_attempt_limit":BACKGROUND_ATTEMPTS,"background_exact_attempt_limit":BACKGROUND_EXACT_ATTEMPTS,"background_exact_started":self.background_exact_started.load(Ordering::Relaxed),"background_exact_completed":self.background_exact_completed.load(Ordering::Relaxed),"background_exact_finished":self.background_exact_finished.load(Ordering::Relaxed),"background_demand_seconds":BACKGROUND_AGE.as_secs(),"density_ledger_hits":self.density_ledger_hits.load(Ordering::Relaxed),"density_ledger_writes":self.density_ledger_writes.load(Ordering::Relaxed),"managed_shard_candidates":self.managed_shard_candidates.load(Ordering::Relaxed),"managed_shard_candidate_limit":MANAGED_READY_KEYS,"managed_shard_query_path_limit":MANAGED_SPLITS});
         result.as_object_mut().unwrap().extend(scheduler.as_object().unwrap().clone());result
     }
@@ -431,7 +462,7 @@ impl ParentCache{
     fn insert_ram(&self,k:&Key,b:Arc<Vec<u8>>)->Option<Arc<Vec<u8>>>{let ms=parent_vector_disk::source_timestamp(&b)?;if self.current(k,ms,false)!=BlockState::Current{return None;}self.blocks.lock().unwrap().put(k.clone(),b.clone());if self.current(k,ms,false)!=BlockState::Current{self.blocks.lock().unwrap().remove(k);return None;}Some(b)}
     async fn lookup(&self,k:&Key)->Option<Arc<Vec<u8>>>{let disk=self.disk.as_ref()?;if disk.revision(&k.prefix)?!=k.revision{return None;}if let Some(b)=self.ram(k){return Some(b);}let b=disk.lookup(k.prefix.clone(),k.revision,k.name.clone()).await?;self.insert_ram(k,b)}
     fn make_key(&self,app:&Shared,idx:usize,tile:Tile,z:u8,split:bool)->Option<Key>{
-        let c=self.config?;let band=c.start(tile.z)?;if z<band||z>tile.z{return None;}
+        let c=self.config?;let band=c.requested_start(tile.z)?;if z<band||z>tile.z{return None;}
         let l=&app.layers[idx];
         // An overview projection changes output geometry, not native spatial
         // membership. Only a configured catalog overview layer wholly below
@@ -452,11 +483,11 @@ impl ParentCache{
         Some(Key{prefix,name,revision,parent,padding,simplification})
     }
     fn key(&self,app:&Shared,idx:usize,tile:Tile)->Option<Key>{
-        let c=self.config?;self.make_key(app,idx,tile,c.start(tile.z)?,false)
+        let c=self.config?;self.make_key(app,idx,tile,c.requested_start(tile.z)?,false)
     }
     fn split_key(&self,app:&Shared,idx:usize,tile:Tile)->Option<Key>{
         let c=self.config?;if !c.multiband(){return None;}
-        let start=c.start(tile.z)?;
+        let start=c.requested_start(tile.z)?;
         if tile.z<=start{return None;}
         // One deterministic subdivision along the requested path. Further
         // descendants in the same band choose the same z+2 subdivision.
@@ -611,6 +642,80 @@ impl ParentCache{
         let candidates=self.reusable_region_candidates(app,idx,c,tile,key,split,bbox)?;
         self.reuse_ready(&candidates,bbox,selection).await
     }
+
+    fn strict_failure_for(&self,key:&Key)->StrictParentError{
+        match self.cooldown.lock().unwrap().get(key){Some("feature_budget"|"unsupported_or_block_budget")=>StrictParentError::Dense,Some("query_timeout"|"parent_probe_timeout")=>StrictParentError::Timeout,_=>StrictParentError::Unavailable}
+    }
+    async fn strict_obtain(&self,app:&Shared,idx:usize,key:&Key)->StrictResult{
+        if let Some(raw)=self.lookup(key).await{return Ok(raw);}
+        if self.cooled(key)||self.density_rejected(key).await{return Err(self.strict_failure_for(key));}
+        let (flight,leader)={
+            let mut flights=self.strict_flights.lock().unwrap();
+            flights.retain(|_,f|f.strong_count()>0);
+            if let Some(f)=flights.get(key).and_then(Weak::upgrade){(f,false)}
+            else{let f=Arc::new(StrictFlight::new());flights.insert(key.clone(),Arc::downgrade(&f));(f,true)}
+        };
+        let mut rx=flight.result.subscribe();
+        if leader{
+            let app=app.clone();let key=key.clone();let flight=flight.clone();
+            let request_id=super::observability::request_id();
+            self.strict_builds.fetch_add(1,Ordering::Relaxed);
+            tokio::spawn(async move{
+                let p=&app.source_cache.parent;
+                let start=Instant::now();
+                let result=async{
+                    let Some(_pending)=StrictPending::enter()else{return Err(StrictParentError::Busy);};
+                    let _permit=tokio::time::timeout(STRICT_TIMEOUT,strict_workers().clone().acquire_owned()).await.map_err(|_|StrictParentError::Timeout)?.map_err(|_|StrictParentError::Unavailable)?;
+                    if flight.result.receiver_count()==0{return Err(StrictParentError::Cancelled);}
+                    let queue_ms=super::observability::milliseconds(start.elapsed());
+                    let raw=tokio::time::timeout(STRICT_TIMEOUT,p.obtain(&app,idx,&key)).await.map_err(|_|StrictParentError::Timeout)?.ok_or_else(||p.strict_failure_for(&key))?;
+                    if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id,parent_zoom=key.parent.z,parent_x=key.parent.x,parent_y=key.parent.y,padding=key.padding,key_id=super::observability::opaque_cache_key(&key),queue_ms,elapsed_ms=super::observability::milliseconds(start.elapsed()),outcome="persisted","strict_parent_build");}
+                    Ok(raw)
+                }.await;
+                if strict_trace(){if let Err(e)=&result{tracing::debug!(target:super::observability::TARGET,request_id,parent_zoom=key.parent.z,key_id=super::observability::opaque_cache_key(&key),elapsed_ms=super::observability::milliseconds(start.elapsed()),reason=e.code(),"strict_parent_build_failed");}}
+                flight.result.send_replace(Some(result));
+            });
+        }else{self.strict_joined.fetch_add(1,Ordering::Relaxed);}
+        loop{let snapshot={rx.borrow().clone()};if let Some(result)=snapshot{return result;}rx.changed().await.map_err(|_|StrictParentError::Unavailable)?;}
+    }
+    pub(super) async fn fetch_strict(&self,app:&Shared,idx:usize,tile:Tile,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Result<(GeoJson,Instant,Arc<Vec<u8>>),StrictParentError>{
+        let start=Instant::now();
+        let result=async{
+            let c=self.config.filter(|c|c.strict_for(tile.z)).ok_or(StrictParentError::Ineligible)?;
+            if tile.is_metatile()||super::source_cache::managed_regional_generation(&app.layers[idx]).is_none(){return Err(StrictParentError::Ineligible);}
+            let key=self.key(app,idx,tile).ok_or(StrictParentError::Ineligible)?;
+            if !key.name.ends_with(".managed.bin")||key.simplification.is_some(){return Err(StrictParentError::Ineligible);}
+            if !contains(key.bbox(),bbox){return Err(StrictParentError::Uncovered);}
+            if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&app.layers[idx].cfg.id),tile_zoom=tile.z,parent_zoom=key.parent.z,parent_x=key.parent.x,parent_y=key.parent.y,key_id=super::observability::opaque_cache_key(&key),"strict_parent_lookup");}
+            if let Some(raw)=self.lookup(&key).await{return self.selected(&key,raw,bbox,selection,false).ok_or(StrictParentError::Ambiguous);}
+            // If cold, query the configured logical anchor first, without
+            // scanning a page of absent internal guesses. Durable density
+            // evidence is the only permission to refine this source.
+            match self.strict_obtain(app,idx,&key).await{
+                Ok(raw)=>return self.selected(&key,raw,bbox,selection,false).ok_or(StrictParentError::Ambiguous),
+                Err(StrictParentError::Dense)=>{},
+                Err(e)=>return Err(e),
+            }
+            let splits=self.managed_splits(app,idx,tile,&key,bbox);
+            let ready=splits.ready.iter().filter(|k|k.parent.z<tile.z).cloned().collect::<Vec<_>>();
+            let (existing,complete)=self.managed_ready(&ready,bbox,selection,true).await;
+            if let Some(v)=existing{return Ok(v);}if complete{return Err(StrictParentError::Ambiguous);}
+            // Only deterministic coarser INTERNAL covering subdivisions.
+            // Never execute the requested child SQL or concatenate partial
+            // coverage. Every selected complete block proves original rows.
+            for shard in splits.query.into_iter().filter(|k|k.parent.z<tile.z&&contains(k.bbox(),bbox)).take(3){
+                match self.strict_obtain(app,idx,&shard).await{
+                    Ok(raw)=>return self.selected(&shard,raw,bbox,selection,true).ok_or(StrictParentError::Ambiguous),
+                    Err(StrictParentError::Dense)=>{},
+                    Err(e)=>return Err(e),
+                }
+            }
+            Err(StrictParentError::Dense)
+        }.await;
+        if result.is_ok(){self.strict_served.fetch_add(1,Ordering::Relaxed);}else{self.strict_failed.fetch_add(1,Ordering::Relaxed);}
+        if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&app.layers[idx].cfg.id),tile_zoom=tile.z,elapsed_ms=super::observability::milliseconds(start.elapsed()),outcome=result.as_ref().err().map(|e|e.code()).unwrap_or("served_parent"),"strict_parent_result");}
+        result
+    }
     pub(super) async fn fetch(&self,app:&Shared,idx:usize,tile:Tile,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
         let c=self.config?;
         let key=self.key(app,idx,tile)?;
@@ -697,7 +802,7 @@ impl ParentCache{
     /// paint (including PNG hits). No admission lease or SQL on this path.
     pub(super) fn schedule_background(app:&Shared,tile:Tile){
         let parent=&app.source_cache.parent;let Some(c)=parent.config.filter(|c|c.background)else{return};
-        if tile.is_metatile()||!super::admission::is_interactive_render()||!parent.affects_render(app){return;}
+        if tile.is_metatile()||c.strict_for(tile.z)||!super::admission::is_interactive_render()||!parent.affects_render(app){return;}
         let Some(band)=c.start(tile.z).and_then(|z|ancestor(tile,z))else{return};
         let owner=Arc::as_ptr(app) as usize;
         let current=parent.coverage_owner.load(Ordering::Relaxed);
@@ -1169,4 +1274,20 @@ impl ParentCache{
         assert!(disk.refresh(prefix.clone()).await.unwrap()>=1);assert_eq!(c.stats()["coverage"]["layers"][0]["reason"],"source_refreshed");assert!(c.insert_ram(&b,raw.clone()).is_none());
         let new=key(prefix.clone(),2,1,tile);assert!(disk.store(new.prefix.clone(),new.revision,new.name.clone(),raw.clone()).await);assert!(c.insert_ram(&new,raw).is_some());
     }
+    #[test]fn strict_anchor_overrides_only_requested_high_zoom_and_never_uses_child_key(){
+        let mut c=Settings::parse("1,4,8,12,14,18",22,Duration::from_secs(300)).unwrap();
+        c.strict=true;c.strict_anchor=14;c.strict_min=18;c.background=true;
+        assert_eq!(c.requested_start(10),Some(8));assert_eq!(c.requested_start(14),Some(14));assert_eq!(c.requested_start(17),Some(14));
+        for z in 18..=22{assert!(c.strict_for(z));assert_eq!(c.requested_start(z),Some(14));}
+        assert_eq!(c.start(19),Some(18),"configured legacy bands remain intact");
+        c.strict=false;assert_eq!(c.requested_start(19),Some(18));
+    }
+    #[tokio::test]async fn strict_flight_retains_single_result_after_first_waiter_cancel(){
+        let f=Arc::new(StrictFlight::new());let mut first=f.result.subscribe();let mut second=f.result.subscribe();
+        assert_eq!(f.result.receiver_count(),2);drop(first);assert_eq!(f.result.receiver_count(),1);
+        let bytes=Arc::new(vec![1,2,3]);f.result.send_replace(Some(Ok(bytes.clone())));
+        second.changed().await.unwrap();let value=second.borrow().clone().unwrap().unwrap();assert!(Arc::ptr_eq(&value,&bytes));
+        let p=StrictPending::enter().unwrap();drop(p);
+    }
+
 }
