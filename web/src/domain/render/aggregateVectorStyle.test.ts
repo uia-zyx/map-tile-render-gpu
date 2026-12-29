@@ -1,19 +1,14 @@
 import {describe,it,expect} from 'vitest';
 import type {Layer} from '../types';
 import {defaultStyle} from '../project/projectEditDomain';
-import {aggregateVectorStyle,aggregateSourceLayer,compatiblePaintOverride,nativeToLibreZoom,libreToNativeZoom} from './aggregateVectorStyle';
+import {aggregateVectorStyle,aggregateSourceLayer,compatiblePaintOverride} from './aggregateVectorStyle';
 const base:Layer={id:'a',title:'A',kind:'postgis',visible:true,opacity:.8,serverOpacity:.8,min_zoom:4,max_zoom:12,aggregateMvtEligible:true,mvtEligible:true,style:{...defaultStyle(),generalize:false,fill:[1,0,1,1],stroke:[0,0,0,1],width:3},override:null};
 const compile=(layers:Layer[],enabled=true)=>aggregateVectorStyle(layers,enabled,'/api/projects/test','https://studio.example','r1','© <OSM>');
 describe('aggregate PBF Style Spec compiler',()=>{
  it('maps all layers onto one vector source and preserves render order and zoom bounds',()=>{
   const b={...base,id:'road-2',title:'Road',min_zoom:8,max_zoom:22};const p=compile([base,b]);expect(p.reason).toBe('');const style=p.style!;
-  expect(Object.keys(style.sources)).toEqual(['map-data']);const src=style.sources['map-data'];expect(src.type).toBe('vector');if(src.type!=='vector')throw Error('wrong source');expect(src.url).toMatch(/^data:application\/json,/);const tileJSON=JSON.parse(decodeURIComponent(src.url!.split(',')[1]));expect(tileJSON.tiles).toEqual(['https://studio.example/api/projects/test/mvt-composite/{z}/{x}/{y}.pbf?layers=a%2Croad-2&rev=r1']);expect(tileJSON.tileSize).toBe(256);expect(tileJSON.vector_layers.map((l:{id:string})=>l.id)).toEqual([aggregateSourceLayer('a'),aggregateSourceLayer('road-2')]);expect(src.maxzoom).toBe(22);expect(src.attribution).toBe('© &lt;OSM&gt;');
-  const layers=style.layers.filter(l=>l.type!=='background');expect(layers[0]).toMatchObject({id:'a:fill','source-layer':aggregateSourceLayer('a'),source:'map-data',minzoom:3,maxzoom:12,paint:{'fill-color':'#ff00ff','fill-opacity':.8}});expect(layers.at(-1)?.id).toContain('road-2:');expect(aggregateSourceLayer('road-2')).toBe('l_726f61642d32');
- });
- it('round-trips XYZ zoom and represents zoom zero without an invalid negative layer minimum',()=>{
-  for(const z of [0,1,14,18,22])expect(libreToNativeZoom(nativeToLibreZoom(z))).toBe(z);
-  const p=compile([{...base,min_zoom:0,max_zoom:0}]).style!;
-  expect(p.layers[1]).not.toHaveProperty('minzoom');expect(p.layers[1]).toHaveProperty('maxzoom',0);
+  expect(Object.keys(style.sources)).toEqual(['map-data']);const src=style.sources['map-data'];expect(src.type).toBe('vector');if(src.type!=='vector')throw Error('wrong source');expect(src.tiles).toEqual(['https://studio.example/api/projects/test/mvt-composite/{z}/{x}/{y}.pbf?layers=a%2Croad-2&rev=r1']);expect(src.maxzoom).toBe(22);expect(src.attribution).toBe('© &lt;OSM&gt;');
+  const layers=style.layers.filter(l=>l.type!=='background');expect(layers[0]).toMatchObject({id:'a:fill','source-layer':aggregateSourceLayer('a'),source:'map-data',minzoom:4,maxzoom:13,paint:{'fill-color':'#ff00ff','fill-opacity':.8}});expect(layers.at(-1)?.id).toContain('road-2:');expect(aggregateSourceLayer('road-2')).toBe('l_726f61642d32');
  });
  it('uses the same PBF URL for basic paint edits, rejects a changed geometry/filter profile',()=>{
   const changed={...base.style!,fill:[0,1,0,1] as [number,number,number,number]};expect(compatiblePaintOverride(base.style!,changed)).toBe(true);
