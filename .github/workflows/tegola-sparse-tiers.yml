@@ -1,0 +1,100 @@
+name: Native Tegola sparse physical detail tiers
+on:
+  push:
+    branches: ['validation/tegola-sparse-tiers-*']
+    paths:
+      - 'tools/export_tegola.py'
+      - 'tests/tegola_fidelity_live.py'
+      - 'tests/tegola_sparse_tiers_live.py'
+      - 'tests/tegola_sparse_tiers.rs'
+      - 'tests/tegola_shared_live.py'
+      - 'tests/tegola_ipc_rust.rs'
+      - 'src/data/mvt_decode.rs'
+      - 'src/data/tegola_project_cache.rs'
+      - 'tools/tegola-ipc/**'
+      - '.github/workflows/tegola-sparse-tiers.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tegola-sparse-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Build native persistent helper against exact Tegola Go module
+        run: |
+          set -eux
+          curl --retry 4 --retry-all-errors --fail --location --max-time 180 https://go.dev/dl/go1.23.4.linux-amd64.tar.gz -o "$RUNNER_TEMP/go.tar.gz"
+          echo "6924efde5de86fe277676e929dc9917d466efa02fb934197bc2eba35d5680971  $RUNNER_TEMP/go.tar.gz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/go.tar.gz" -C "$RUNNER_TEMP"
+          cd tools/tegola-ipc
+          export PATH="$RUNNER_TEMP/go/bin:$PATH" GOTOOLCHAIN=local CGO_ENABLED=0
+          go version
+          go mod verify
+          go test -mod=readonly ./... -v
+          go build -mod=readonly -trimpath -o "$RUNNER_TEMP/rms-tegola-ipc" .
+          go version -m "$RUNNER_TEMP/rms-tegola-ipc" | grep 'github.com/go-spatial/tegola'
+          mkdir -p "$RUNNER_TEMP/tegola-evidence"
+          git diff --exit-code go.mod go.sum
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+        with:
+          toolchain: 1.89.0
+      - name: Real native Rust validator and PNG renderer
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libsqlite3-0 python3-pil python3-venv fonts-dejavu-core fonts-liberation2
+          cargo test --locked --test tegola_ipc_rust --no-run
+          cargo test --locked --test tegola_sparse_tiers --no-run
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/tegola-python"
+          "$RUNNER_TEMP/tegola-python/bin/pip" install playwright==1.51.0
+      - name: Exact existing MapLibre JS dependencies
+        working-directory: web
+        run: npm ci
+      - name: Actual 256 sibling requests plus independent original geometry at intermediate physical tiers
+        run: |
+          set -eu
+          container="tegola-fixture-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          password="$(openssl rand -hex 16)"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          docker run --detach --name "$container" -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD="$password" -e POSTGRES_DB=map_test postgis/postgis:16-3.7 -c shared_preload_libraries=pg_stat_statements >/dev/null
+          for i in {1..60}; do docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d map_test >/dev/null 2>&1 && break; sleep 2; done
+          docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d map_test >/dev/null
+          docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 -v fixture_password="$password" -U postgres -d map_test <<'SQL'
+          CREATE EXTENSION IF NOT EXISTS postgis;
+          CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+          CREATE SCHEMA map_tile_test;
+          CREATE TABLE map_tile_test.tegola_polygons (active boolean NOT NULL,name text,rank integer,secret text,geom geometry(Polygon,3857) NOT NULL);
+          CREATE TABLE map_tile_test.tegola_points (active boolean NOT NULL,name text,rank integer,secret text,geom geometry(Point,3857) NOT NULL);
+          CREATE TABLE map_tile_test.tegola_dense (active boolean NOT NULL,name text,rank integer,secret text,geom geometry(Point,3857) NOT NULL);
+          INSERT INTO map_tile_test.tegola_polygons
+          SELECT true,'park',7,'never expose',ST_Expand(ST_Centroid(ST_TileEnvelope(14,5000,5000)),200)::geometry(Polygon,3857);
+          INSERT INTO map_tile_test.tegola_polygons
+          SELECT false,'excluded',0,'never expose',ST_Expand(ST_Centroid(ST_TileEnvelope(14,5000,5000)),250)::geometry(Polygon,3857);
+          INSERT INTO map_tile_test.tegola_points
+          SELECT true,'poi',7,'never expose',ST_Centroid(ST_TileEnvelope(14,5000,5000))::geometry(Point,3857);
+          INSERT INTO map_tile_test.tegola_points
+          SELECT false,'excluded',0,'never expose',ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),100,0)::geometry(Point,3857);
+          CREATE INDEX ON map_tile_test.tegola_polygons USING gist(geom);
+          CREATE INDEX ON map_tile_test.tegola_points USING gist(geom);
+          INSERT INTO map_tile_test.tegola_dense SELECT true,'dense-'||i,i,'never expose',ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),(i%145)-72,(i/145)-72)::geometry(Point,3857) FROM generate_series(1,20001) AS i;
+          CREATE INDEX ON map_tile_test.tegola_dense USING gist(geom);
+          CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
+          GRANT CONNECT ON DATABASE map_test TO map_reader;
+          GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
+          GRANT SELECT (active,name,rank,geom) ON map_tile_test.tegola_polygons,map_tile_test.tegola_points,map_tile_test.tegola_dense TO map_reader;
+          SQL
+          export TEGOLA_TEST_PG_URI="postgres://map_reader:$password@127.0.0.1:55432/map_test?sslmode=disable&pool_max_conns=4"
+          mkdir -p "$RUNNER_TEMP/tegola-evidence/sparse" "$RUNNER_TEMP/tegola-evidence/fidelity"
+          "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_sparse_tiers_live.py "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-evidence/sparse"
+          RUSTMAP_TEGOLA_FIDELITY_CAPS=18,19,20 "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_fidelity_live.py "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-evidence/fidelity"
+      - name: Save actual PBF, native PNG, MapLibre and IPC evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tegola-sparse-tier-evidence
+          path: ${{ runner.temp }}/tegola-evidence/*
+          if-no-files-found: warn

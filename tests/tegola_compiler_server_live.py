@@ -49,7 +49,7 @@ def process(bin,args,env,path,label,health=None,sock=None):
 def browser_probe(root,base,project,rev,map_id):
     # Same Rust origin and actual compiler style endpoint; no interception,
     # synthetic tile, CORS proxy or alternate vector reader.
-    count_sql="SELECT coalesce(sum(calls),0) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='map_reader') AND query ILIKE '%ST_AsMVT%'"
+    count_sql="SELECT coalesce(sum(calls),0) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='map_reader') AND query ILIKE '%ST_AsMVT(%'"
     def query(sql):return subprocess.check_output(['docker','exec',CONTAINER,'psql','-XAt','-U','postgres','-d','map_test','-c',sql],text=True).strip()
     center=json.loads(query("SELECT ST_AsGeoJSON(ST_Transform(ST_Centroid(ST_TileEnvelope(14,5000,5000)),4326))"))['coordinates']
     p=root/'probe';assets=p/'assets';assets.mkdir(parents=True)
@@ -97,38 +97,94 @@ def run():
             'nodes':[{'kind':'layer','id':'park','title':'Park','source_id':'parks','filter':{'op':'eq','column':'active','value':True},'min_zoom':0,'max_zoom':22,'style':{'generalize':False,'fill':[1,0,1,1],'stroke':[0,0,0,0],'point':[0,0,0,0],'width':0,'radius':0}},
                      {'kind':'layer','id':'park-outline','title':'Park latent','source_id':'parks','filter':{'op':'eq','column':'active','value':True},'visible':False,'min_zoom':18,'max_zoom':22,'style':{'generalize':False,'fill':[0,0,0,0],'stroke':[0,1,0,1],'point':[0,0,0,0],'width':2,'radius':0}},
                      {'kind':'layer','id':'point','title':'Point','source_id':'points','filter':{'op':'eq','column':'active','value':True},'min_zoom':0,'max_zoom':22,'style':{'generalize':False,'fill':[0,0,0,0],'stroke':[0,0,0,0],'point':[1,1,0,1],'width':0,'radius':4}}]}
-        with process(SERVER,[],env,root/'compiler.log','compiler',health=base+'/healthz'):
+        # Production activation endpoint starts the persistent worker and
+        # validates one real tile before publishing the pointer.
+        probe_root=root/'probe';probe_root.mkdir();(probe_root/'index.html').write_text('<!doctype html><title>Preparing actual map</title>')
+        env.update(MAP_TEGOLA_ACTIVATION='1',MAP_TEGOLA_IPC_BINARY=str(GO),MAP_WEB_DIST=str(probe_root))
+        def sql_count():
+            sql="SELECT coalesce(sum(calls),0) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='map_reader') AND query ILIKE '%ST_AsMVT%'"
+            return int(subprocess.check_output(['docker','exec',CONTAINER,'psql','-XAt','-U','postgres','-d','map_test','-c',sql],text=True).strip())
+        with process(SERVER,[],env,root/'server-cold.log','server-cold',health=base+'/healthz'):
             js(base,'POST',prefix,{'title':'Actual Tegola live','clone_configured':False})
             saved=js(base,'PUT',prefix,draft);rev=saved['revision'];assert rev
             planned=js(base,'POST',prefix+'/tegola/plan',{'revision':rev,'cache_maxzoom':14})
             assert planned['postgis_leaves']==3 and planned['query_groups']==2 and planned['compile_ready'] and planned['maplibre_style_compatible'],planned
             prepared=js(base,'POST',prefix+'/tegola/prepare',{'revision':rev,'cache_maxzoom':14});assert not prepared['active']
             assert not js(base,'GET',prefix+'/tegola/status')['selected']
-            m=prepared['map'];bundle=root/'export'/project/m;manifest=bundle/'export.json'
-            assert manifest.exists() and not (root/'export'/project/'active.json').exists()
+            m=prepared['map'];bundle=root/'export'/project/m;manifest=bundle/'export.json';pointer=root/'export'/project/'active.json'
+            assert manifest.exists() and not pointer.exists()
             assert env['MAP_TILE_TEST_POSTGIS_DSN'] not in manifest.read_text() and env['MAP_TILE_TEST_POSTGIS_DSN'] not in (bundle/'tegola.toml').read_text()
-        socket_path=root/'ipc'/(m+'.sock')
-        goenv=env.copy();goenv.update(TEGOLA_PG_URI=env['MAP_TILE_TEST_POSTGIS_DSN'],TEGOLA_CACHE_PATH=str(root/'cache'))
-        pointer=root/'export'/project/'active.json'
-        # TEST ONLY: the product manager must probe worker/native bytes before
-        # publishing this pointer. Here first real PNG is the cold witness.
-        tmp=pointer.with_suffix('.tmp');tmp.write_text(json.dumps({'format':'rms-tegola-active-v1','project':project,'map':m,'style_revision':rev,'data_revision':'fixture-v1'}));os.chmod(tmp,0o600);os.replace(tmp,pointer)
-        checker=[sys.executable,str(ROOT/'tests/tegola_live_project_http.py'),base,project,rev,str(manifest),str(root/'cache'),CONTAINER,'park,point',str(OUT)]
-        with process(GO,['--export',str(bundle),'--socket',str(socket_path),'--workers','4'],goenv,root/'go.log','go',sock=socket_path):
-            with process(SERVER,[],env,root/'server-cold.log','server-cold',health=base+'/healthz'):
-                status=js(base,'GET',prefix+'/tegola/status');assert status['selected'] and status['available'] and status['map']==m,status
-                subprocess.run(checker,check=True)
-                style=js(base,'GET',prefix+f'/tegola/style.json?map={m}&rev={rev}')
-                tilejson=js(base,'GET',prefix+f'/tegola/tilejson.json?map={m}&rev={rev}')
-                assert tilejson['tileSize']==256 and tilejson['maxzoom']==14 and tilejson['tiles'][0].startswith(base),tilejson
-                source=style['sources']['map-data'];assert source['url'].startswith('data:application/json,'),source
-                assert json.loads(unquote(source['url'].split(',',1)[1]))==tilejson,'style source uses wrong native XYZ tile size'
-                (OUT/'actual-style.json').write_text(json.dumps(style));(OUT/'actual-tilejson.json').write_text(json.dumps(tilejson))
-            probe,query,count_sql=browser_probe(root,base,project,rev,m);browser_env=env.copy();browser_env['MAP_WEB_DIST']=str(probe)
-            with process(SERVER,[],browser_env,root/'server-browser.log','server-browser',health=base+'/healthz'):
-                actual_browser(base,query,count_sql)
-        assert not socket_path.exists()
-        with process(SERVER,[],env,root/'server-warm.log','server-warm',health=base+'/healthz'):
+            before=sql_count()
+            # Negative gate: no explicit approximate preview acknowledgement,
+            # no worker or active pointer.
+            js(base,'POST',prefix+'/tegola/activate',{'revision':rev,'cache_maxzoom':14,'probe':[14,5000,5000]},expect=403)
+            assert not pointer.exists() and sql_count()==before
+            activated=js(base,'POST',prefix+'/tegola/activate',{'revision':rev,'cache_maxzoom':14,'probe':[14,5000,5000],'allow_quantized_preview':True})
+            assert activated['active'] and activated['map']==m and activated['readiness']['anchor']==[14,5000,5000] and sql_count()-before==1,activated
+            (OUT/'activation.json').write_text(json.dumps(activated))
+            status=js(base,'GET',prefix+'/tegola/status');assert status['selected'] and status['available'] and status['map']==m,status
+            socket_path=root/'ipc'/(m+'.sock');assert socket_path.exists() and pointer.exists()
+            checker=[sys.executable,str(ROOT/'tests/tegola_live_project_http.py'),base,project,rev,str(manifest),str(root/'cache'),CONTAINER,'park,point',str(OUT)]
+            subprocess.run(checker+['--prepared'],check=True)
+            style=js(base,'GET',prefix+f'/tegola/style.json?map={m}&rev={rev}')
+            tilejson=js(base,'GET',prefix+f'/tegola/tilejson.json?map={m}&rev={rev}')
+            assert tilejson['tileSize']==256 and tilejson['maxzoom']==14 and tilejson['tiles'][0].startswith(base),tilejson
+            source=style['sources']['map-data'];assert source['url'].startswith('data:application/json,'),source
+            assert json.loads(unquote(source['url'].split(',',1)[1]))==tilejson
+            (OUT/'actual-style.json').write_text(json.dumps(style));(OUT/'actual-tilejson.json').write_text(json.dumps(tilejson))
+            probe,query,count_sql=browser_probe(root,base,project,rev,m);actual_browser(base,query,count_sql)
+        # Linux parent-death cleanup must stop only managed helper and retain
+        # committed verified bytes for an offline restart.
+        for _ in range(100):
+            if not socket_path.exists():break
+            time.sleep(.15)
+        assert not socket_path.exists(),'managed worker socket remained after server exit'
+        with process(SERVER,[],env,root/'server-warm.log','server-warm',health=base+'/healthz') as server:
             subprocess.run(checker+['--warm','--invalidate-pointer',str(pointer)],check=True)
-        print('TEGOLA_ACTUAL_COMPILER_LIVE_PASS compiled saved project, real cold PNG and same raw proof PBF, restart offline, stale pointer fenced',flush=True)
+            assert not socket_path.exists(),'warm verified cache unnecessarily restarted helper'
+            # Real saved paint edit, no source metadata rebuild/cache query or
+            # producer startup, same immutable map and raw tile bytes.
+            q=lambda r,mid=m:'?'+urlencode({'map':mid,'rev':r})
+            tile=lambda x,y,r,mid=m:call(base,'GET',prefix+f'/tegola/tiles/14/{x}/{y}.pbf'+q(r,mid))
+            before=sql_count();raw=tile(5000,5000,rev);assert raw[0]==200
+            draft['nodes'][0]['style']['fill']=[0,1,1,1]
+            repaint=js(base,'PUT',prefix,draft);paint_rev=repaint['revision'];assert paint_rev!=rev
+            status=js(base,'GET',prefix+'/tegola/status');assert status['available'] and status['map']==m and status['style_revision']==paint_rev,status
+            assert tile(5000,5000,paint_rev)==raw and sql_count()==before and not socket_path.exists()
+            style=js(base,'GET',prefix+'/tegola/style.json'+q(paint_rev));assert next(v for v in style['layers'] if v['id']=='park:fill')['paint']['fill-color']=='#00ffff'
+            active_before=pointer.read_bytes()
+            js(base,'POST',prefix+'/tegola/activate',{'revision':paint_rev,'cache_maxzoom':14,'probe':[14,16384,5000],'allow_quantized_preview':True},expect=400)
+            assert pointer.read_bytes()==active_before and sql_count()==before and not socket_path.exists()
+            # Cold miss lazily starts one persistent supervised worker. Several
+            # clients share one actual request, then abrupt loss leaves the
+            # already committed warm bytes accessible without restarting.
+            from concurrent.futures import ThreadPoolExecutor
+            import signal
+            def children():
+                found=set()
+                for f in pathlib.Path(f'/proc/{server.pid}/task').glob('*/children'):
+                    try:found.update(int(v) for v in f.read_text().split())
+                    except FileNotFoundError:pass
+                return {pid for pid in found if pathlib.Path(f'/proc/{pid}/exe').exists() and pathlib.Path(f'/proc/{pid}/exe').resolve()==GO}
+            with ThreadPoolExecutor(max_workers=8) as pool:results=list(pool.map(lambda _:tile(5001,5000,paint_rev),range(8)))
+            assert all(v==results[0] and v[0]==200 for v in results) and sql_count()==before+1 and socket_path.exists()
+            pids=children();assert len(pids)==1,pids;os.kill(next(iter(pids)),signal.SIGKILL)
+            for _ in range(100):
+                if not children():break
+                time.sleep(.1)
+            assert not children();assert tile(5001,5000,paint_rev)==results[0] and sql_count()==before+1 and not children()
+            with ThreadPoolExecutor(max_workers=8) as pool:again=list(pool.map(lambda _:tile(5002,5000,paint_rev),range(8)))
+            assert all(v==again[0] and v[0]==200 for v in again) and sql_count()==before+2 and len(children())==1
+            # Physical policy change creates a new generation only after its
+            # actual ready probe; old proof survives and old worker retires.
+            old_proof=root/'cache'/m/'14'/'5000'/'5000.rms-proof.json';old_bytes=old_proof.read_bytes();old_pid=next(iter(children()))
+            moved=js(base,'POST',prefix+'/tegola/activate',{'revision':paint_rev,'cache_maxzoom':18,'probe':[18,80008,80008],'allow_quantized_preview':True})
+            assert moved['map']!=m and moved['readiness']['anchor']==[18,80008,80008] and old_proof.read_bytes()==old_bytes and sql_count()==before+3
+            for _ in range(100):
+                if old_pid not in children():break
+                time.sleep(.5)
+            assert old_pid not in children() and len(children())==1 and old_proof.read_bytes()==old_bytes
+            assert json.loads(pointer.read_bytes())['map']==moved['map']
+            (OUT/'managed-lifecycle.json').write_text(json.dumps({'paint_map_same':True,'paint_source_sql':0,'invalid_pointer_unchanged':True,'eight_cold_calls_sql':1,'warm_after_kill_sql':0,'controlled_restart_sql':1,'replacement_probe_sql':1,'old_worker_retired':True,'old_proof_preserved':True,'new_map':moved['map']}))
+        print('TEGOLA_ACTUAL_MANAGED_ACTIVATION_PASS actual probe before pointer, shared live PNG/PBF/browser, managed worker cleanup and offline restart',flush=True)
 if __name__=='__main__':run()

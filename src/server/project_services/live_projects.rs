@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::io::Read;
 use tokio::sync::Mutex as AsyncMutex;
 #[path = "tegola_compile.rs"]
-mod tegola_compile;
+pub(super) mod tegola_compile;
 
 const RESIDENT: usize = 4;
 const ASSET_MAX: u64 = 8 * 1024 * 1024;
@@ -634,6 +634,9 @@ impl Projects {
                 app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(fail)?;
             }
             let revision=store.write_active_versioned(&k,&draft,expected.as_deref(),rollback.as_deref()).map_err(history_error)?;
+            if let Err(_)=tegola_compile::manager::rebind_paint(&app,revision.as_deref()){
+                tracing::warn!(target:"map_tile_render_gpu::tegola","paint rebind not available; explicit activation required");
+            }
             bind_disk_tiles(&mut app,&draft,revision.as_deref());
             Ok((app,json!({"id":k,"active":draft,"applied":true,"revision":revision})))
         }).await.map_err(|e|fail(e.into()))??;
@@ -1450,6 +1453,7 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         .route("/api/projects/{slug}/tegola/status",get(scoped_tegola_status))
         .route("/api/projects/{slug}/tegola/plan",post(tegola_compile::plan).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects/{slug}/tegola/prepare",post(tegola_compile::prepare).layer(DefaultBodyLimit::max(1024)))
+        .route("/api/projects/{slug}/tegola/activate",post(tegola_compile::manager::activate).layer(DefaultBodyLimit::max(2048)))
         .route("/api/projects/{slug}/tegola/tiles/{z}/{x}/{y}",get(scoped_tegola_tile))
         .route("/api/projects/{slug}/tegola/style.json",get(scoped_tegola_style))
         .route("/api/projects/{slug}/tegola/tilejson.json",get(scoped_tegola_tilejson))

@@ -147,3 +147,31 @@ func TestCanonicalManifestKeepsExactTypedFilterNumbers(t *testing.T) {
 		t.Fatal("altered exact integer source identity accepted")
 	}
 }
+
+func TestSparsePolicyBindsPhysicalCap(t *testing.T) {
+	for _, physical := range []int{20, 18} {
+		source := fmt.Sprintf(`{"anchor_policy":{"addressing":"sparse_actual_xyz","logical_region_zoom":14,"physical_maxzoom":%d},"cap":20,"consumer_limits":{"command_varints":750000,"compressed_bytes":2097152,"decoded_layer_bytes":8388608,"decoded_project_bytes":33554432,"expanded_bytes":8388608,"features":20000,"tags":500000,"vertices_per_layer":250000},"layers":[],"validation_profile":"rust-native-mvt-v1"}`, physical)
+		digest := sha256.Sum256([]byte(source))
+		raw := fmt.Sprintf(`{"format":"rms-tegola-cache-v2","map":"rms_%x","cache_maxzoom":20,"source_manifest":%s,"native_lossless":false}`, digest[:12], source)
+		path := filepath.Join(t.TempDir(), "export.json")
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readManifest(path)
+		if (physical == 20) != (err == nil) {
+			t.Fatalf("physical cap %d: unexpected result %v", physical, err)
+		}
+	}
+}
+
+func TestWorkerStatusHandshake(t *testing.T) {
+	r := runtime{cap: 20}
+	r.m.Name = "rms_123456789012345678901234"
+	got := r.process(context.Background(), request{Op: "status"})
+	if !got.OK || got.Map != r.m.Name || got.CacheMaxzoom != 20 || got.ValidationProfile != "rust-native-mvt-v1" {
+		t.Fatalf("wrong status: %+v", got)
+	}
+	if r.process(context.Background(), request{Op: "status", Token: "unexpected"}).Error != "invalid_request" {
+		t.Fatal("status accepted tile mutation fields")
+	}
+}

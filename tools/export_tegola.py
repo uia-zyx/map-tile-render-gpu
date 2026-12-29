@@ -89,7 +89,8 @@ def export(spec,base_url,cache_cap=14,port=8080):
         if radius and pa and l['geometry_type'].endswith('Point'):paint.append(dict(common,id=lid+':circle',type='circle',paint={'circle-color':point,'circle-radius':radius,'circle-opacity':pa*opacity}))
     require(paint,'no renderable basic paint')
     limits={'compressed_bytes':2*1024*1024,'expanded_bytes':8*1024*1024,'features':20000,'vertices_per_layer':250000,'command_varints':750000,'tags':500000,'decoded_layer_bytes':8*1024*1024,'decoded_project_bytes':32*1024*1024}
-    identity={'project':spec['project'],'source_id':spec['source_id'],'data_revision':spec['data_revision'],'cap':cap,'layers':normalized,'validation_profile':'rust-native-mvt-v1','consumer_limits':limits}
+    identity={'project':spec['project'],'source_id':spec['source_id'],'data_revision':spec['data_revision'],'cap':cap,'layers':normalized,'validation_profile':'rust-native-mvt-v1','consumer_limits':limits,'anchor_policy':{'logical_region_zoom':14,'physical_maxzoom':cap,'addressing':'sparse_actual_xyz'}}
+    if cap<14:identity.pop('anchor_policy') # legacy overview-only exports
     canonical=json.dumps(identity,sort_keys=True,separators=(',',':'),ensure_ascii=False).replace('\u2028','\\u2028').replace('\u2029','\\u2029')
     digest=hashlib.sha256(canonical.encode()).hexdigest()[:24]
     map_name='rms_'+digest
@@ -101,7 +102,8 @@ def export(spec,base_url,cache_cap=14,port=8080):
         # Keep all frozen primitive geometry at anchor level; visibility belongs to JSON paint.
         toml+=['[[maps.layers]]','name = '+quote(n['name']),'provider_layer = '+quote('rms.'+n['name']),'min_zoom = 0','max_zoom = '+str(cap)]
     tiles=base_url.rstrip('/')+'/maps/'+map_name+'/{z}/{x}/{y}.pbf'
-    style={'version':8,'name':'RustMap Tegola export','metadata':{'rustmap:profile':'quantized MVT preview; not lossless native rendering','rustmap:anchor-maxzoom':cap,'rustmap:data-revision':spec['data_revision']},'sources':{'map-data':{'type':'vector','tiles':[tiles],'minzoom':0,'maxzoom':cap,'scheme':'xyz'}},'layers':[{'id':'background','type':'background','paint':{'background-color':'#e5e9e9'}}]+paint}
+    style={'version':8,'name':'RustMap Tegola export','metadata':{'rustmap:profile':'quantized MVT preview; not lossless native rendering','rustmap:anchor-maxzoom':cap,'rustmap:logical-region-zoom':14,'rustmap:physical-maxzoom':cap,'rustmap:data-revision':spec['data_revision']},'sources':{'map-data':{'type':'vector','tiles':[tiles],'minzoom':0,'maxzoom':cap,'scheme':'xyz'}},'layers':[{'id':'background','type':'background','paint':{'background-color':'#e5e9e9'}}]+paint}
+    if cap<14:style['metadata'].pop('rustmap:logical-region-zoom',None)
     return '\n'.join(toml)+'\n',style,{'format':'rms-tegola-cache-v2','map':map_name,'cache_maxzoom':cap,'source_manifest':identity,'native_lossless':False}
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('manifest',type=pathlib.Path);p.add_argument('output',type=pathlib.Path);p.add_argument('--base-url',required=True);p.add_argument('--cache-maxzoom',type=int,default=14);p.add_argument('--port',type=int,default=8080);a=p.parse_args()

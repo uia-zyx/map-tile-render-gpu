@@ -8,7 +8,7 @@ warm phase may run after stopping that worker and restarting the server.
 import argparse,hashlib,json,pathlib,subprocess,urllib.parse,urllib.request,urllib.error,time
 p=argparse.ArgumentParser()
 p.add_argument('base');p.add_argument('project');p.add_argument('revision');p.add_argument('manifest',type=pathlib.Path);p.add_argument('cache',type=pathlib.Path)
-p.add_argument('container');p.add_argument('layers');p.add_argument('output',type=pathlib.Path);p.add_argument('--warm',action='store_true');p.add_argument('--invalidate-pointer',type=pathlib.Path)
+p.add_argument('container');p.add_argument('layers');p.add_argument('output',type=pathlib.Path);p.add_argument('--warm',action='store_true');p.add_argument('--prepared',action='store_true');p.add_argument('--invalidate-pointer',type=pathlib.Path)
 a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
 manifest=json.loads(a.manifest.read_text());map_id=manifest['map'];cap=manifest['cache_maxzoom']
 assert cap==14,'fixture is one native z14 source with high descendants'
@@ -35,7 +35,7 @@ before=stats()
 first,png1=png(80008,80008)
 assert first['hit']==('HIT' if a.warm else 'MISS'),first
 mid=stats()
-assert mid[0]-before[0]==(0 if a.warm else 1) and mid[1]==before[1],(before,mid)
+assert mid[0]-before[0]==(0 if a.warm or a.prepared else 1) and mid[1]==before[1],(before,mid)
 second,png2=png(80008,80008);assert second['hit']=='HIT' and png1==png2
 sibling,png3=png(80009,80008)
 assert sibling['hit']==('HIT' if a.warm else 'MISS'),sibling
@@ -58,7 +58,7 @@ if a.invalidate_pointer:
         assert call('/tegola/tiles/14/5000/5000.pbf?'+q)[0] in (409,503)
         assert stats()==mid,'invalid activation fell back to old SQL'
     finally:parked.rename(pointer)
-result={'warm':a.warm,'map':map_id,'anchor':[14,5000,5000],'raw_sha256':sha(raw),'first':first,'repeat':second,'sibling':sibling,'mvt_ms':ms,'mvt_sql':mid[0]-before[0],'old_sql':mid[1]-before[1],'pointer_fenced':bool(a.invalidate_pointer)}
+result={'warm':a.warm,'prepared':a.prepared,'map':map_id,'anchor':[14,5000,5000],'raw_sha256':sha(raw),'first':first,'repeat':second,'sibling':sibling,'mvt_ms':ms,'mvt_sql':mid[0]-before[0],'old_sql':mid[1]-before[1],'pointer_fenced':bool(a.invalidate_pointer)}
 (a.output/('live-warm.json' if a.warm else 'live-cold.json')).write_text(json.dumps(result,indent=2))
 if a.warm:
     prior=json.loads((a.output/'live-cold.json').read_text())
