@@ -1,0 +1,44 @@
+name: Legacy native MBTiles runtime diagnostic
+on:
+  push:
+    branches: [validation/native-mbtiles-diagnostic-20261229]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+        with:
+          toolchain: 1.89.0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-0 gdal-bin python3-pil strace fonts-dejavu-core fonts-liberation2
+      - name: Resolve already-pinned transitive flate2 as direct dependency
+        run: cargo check --bin map-tile-render-gpu
+      - name: Retain actual lock
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/mbtiles-lock"
+          cp Cargo.lock "$RUNNER_TEMP/mbtiles-lock/Cargo.lock"
+          git diff Cargo.lock > "$RUNNER_TEMP/mbtiles-lock/lock.diff"
+          sha256sum Cargo.lock
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-mbtiles-resolved-lock
+          path: ${{ runner.temp }}/mbtiles-lock/
+      - name: Native fixture comparison and restart
+        run: |
+          set -eu
+          export RUSTMAP_MBTILES_BENCH_FIXTURE="$RUNNER_TEMP/mbtiles-fixture/native.mbtiles"
+          mkdir -p "$(dirname "$RUSTMAP_MBTILES_BENCH_FIXTURE")"
+          PYTHONPATH=tests /usr/bin/python3 -c 'import pathlib,os,vector_mbtiles_http_smoke as v;v.helper_checks(pathlib.Path(os.environ["RUSTMAP_MBTILES_BENCH_FIXTURE"]).parent)'
+          cargo test --locked native_legacy_real_fixture -- --nocapture
+          cargo test --locked native_legacy_real_fixture -- --nocapture
+          cargo build --locked --bin map-tile-render-gpu
+          /usr/bin/python3 tests/vector_mbtiles_http_smoke.py target/debug/map-tile-render-gpu

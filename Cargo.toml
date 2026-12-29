@@ -38,6 +38,7 @@ earcutr = "0.5"
 geojson = { version = "0.24", default-features = false }
 # Ready MVT 2.1 encoder; no process or manual protobuf serialization.
 geozero = { version = "=0.15.1", default-features = false, features = ["with-mvt"] }
+flate2 = "=1.1.11"
 fontdue = "=0.9.3"
 ttf-parser = { version = "=0.21.1", default-features = false }
 image = { version = "=0.25.6", default-features = false, features = ["png", "jpeg"] }
