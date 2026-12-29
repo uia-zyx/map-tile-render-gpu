@@ -1,3 +1,11 @@
+# Persistent pinned Tegola Go library helper; no HTTP server or per-tile process.
+FROM golang:1.23.4-bookworm AS tegola-build
+WORKDIR /app/tools/tegola-ipc
+COPY tools/tegola-ipc/go.mod tools/tegola-ipc/go.sum ./
+RUN go mod download && go mod verify
+COPY tools/tegola-ipc/*.go ./
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -o /rms-tegola-ipc .
+
 FROM node:22-bookworm AS web-build
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
@@ -28,6 +36,8 @@ RUN printf '%s\n' 'pygeomag==1.1.0 --hash=sha256:b08fc5de7ca545721e511f62a342d41
 ENV PYTHONPATH=/opt/map-python
 RUN install -d -o renderer -g renderer /app/projects
 COPY --from=build /app/target/release/map-tile-render-gpu /usr/local/bin/map-tile-render-gpu
+COPY --from=tegola-build /rms-tegola-ipc /usr/local/bin/rms-tegola-ipc
+ENV MAP_TEGOLA_IPC_BINARY=/usr/local/bin/rms-tegola-ipc
 COPY --from=web-build /app/web/dist /app/web/dist
 COPY config.json config.civil.example.json config.catalog.example.json .
 COPY data data

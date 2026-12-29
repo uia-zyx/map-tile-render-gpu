@@ -2,6 +2,8 @@
 //! arbitrary relation accepted. A compiled bundle is private and immutable;
 //! compilation does not authorize or activate an unverified worker.
 use super::*;
+#[path = "tegola_manager.rs"]
+pub(in crate::server) mod manager;
 use anyhow::{ensure,bail};
 use map_tile_render_gpu::{catalog::{BoundValue,ColumnKind,TableMetadata},sdk::mvt_required_fields};
 use sha2::{Digest,Sha256};

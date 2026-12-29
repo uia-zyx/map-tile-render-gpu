@@ -163,3 +163,15 @@ func TestSparsePolicyBindsPhysicalCap(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerStatusHandshake(t *testing.T) {
+	r := runtime{cap: 20}
+	r.m.Name = "rms_123456789012345678901234"
+	got := r.process(context.Background(), request{Op: "status"})
+	if !got.OK || got.Map != r.m.Name || got.CacheMaxzoom != 20 || got.ValidationProfile != "rust-native-mvt-v1" {
+		t.Fatalf("wrong status: %+v", got)
+	}
+	if r.process(context.Background(), request{Op: "status", Token: "unexpected"}).Error != "invalid_request" {
+		t.Fatal("status accepted tile mutation fields")
+	}
+}

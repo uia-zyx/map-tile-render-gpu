@@ -33,4 +33,18 @@ if [ "${1:-}" = "--gl-info" ]; then
     shift
     exec glxinfo -B "$@"
 fi
+# Only initialize the private mounted store when the operator opts in or
+# an existing generation is present. No chmod/chown of user data.
+if [ "${MAP_TEGOLA_ACTIVATION:-0}" = 1 ] || [ -d /app/store/cache/tegola/export ]; then
+    base=/app/store/cache/tegola
+    for d in "$base" "$base/export" "$base/cache" "$base/ipc"; do
+        if [ ! -e "$d" ]; then mkdir -m 700 -- "$d"; fi
+        valid_runtime "$d" || { echo "Tegola requires private owned cache directories" >&2; exit 1; }
+    done
+    export MAP_TEGOLA_PROJECT_EXPORT_ROOT="${MAP_TEGOLA_PROJECT_EXPORT_ROOT:-$base/export}"
+    export MAP_TEGOLA_CACHE_ROOT="${MAP_TEGOLA_CACHE_ROOT:-$base/cache}"
+    export MAP_TEGOLA_IPC_ROOT="${MAP_TEGOLA_IPC_ROOT:-$base/ipc}"
+fi
+[ -n "${MAP_TEGOLA_PROJECT_FIELDS_JSON:-}" ] || unset MAP_TEGOLA_PROJECT_FIELDS_JSON
+[ -n "${MAP_TEGOLA_EXTERNAL_REVISIONS_JSON:-}" ] || unset MAP_TEGOLA_EXTERNAL_REVISIONS_JSON
 exec map-tile-render-gpu "$@"

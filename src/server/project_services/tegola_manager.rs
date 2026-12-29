@@ -1,0 +1,254 @@
+//! Explicit operator-only activation of the verified Tegola project compiler.
+//! One bounded persistent process per immutable map, no process per tile or
+//! HTTP Tegola service. No automatic/default migration before fidelity gates.
+use super::*;
+use std::process::Stdio;
+use tokio::{io::{AsyncBufReadExt,AsyncReadExt,AsyncWriteExt},process::{Child,Command}};
+use map_tile_render_gpu::{tegola_project_cache::TegolaProjectCache,mvt_decode::ancestor_tile};
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in super::super) struct ActivateRequest {
+ pub revision:String, pub cache_maxzoom:u8,
+ #[serde(default)] pub probe:Option<[u32;3]>,
+ #[serde(default)] pub allow_quantized_preview:bool,
+ #[serde(default)] pub offline_only:bool,
+}
+fn env_root(name:&str)->Result<PathBuf>{
+ let p=PathBuf::from(std::env::var_os(name).context("private Tegola path not configured")?);
+ ensure!(p.is_absolute(),"Tegola path must be absolute");private_dir(&p)?;
+ ensure!(p.canonicalize()?==p,"Tegola path must not traverse symlinks");Ok(p)
+}
+fn workers()->Result<u8>{
+ let n=std::env::var("MAP_TEGOLA_HELPER_WORKERS").unwrap_or_else(|_|"4".into()).parse::<u8>()?;
+ ensure!((1..=8).contains(&n),"invalid Tegola worker count");Ok(n)
+}
+fn worker_limit()->Result<usize>{
+ let n=std::env::var("MAP_TEGOLA_MAX_WORKERS").unwrap_or_else(|_|"4".into()).parse::<usize>()?;
+ ensure!((1..=8).contains(&n),"invalid Tegola generation worker limit");Ok(n)
+}
+fn uri(dsn:&str,workers:u8)->Result<String>{
+ use tokio_postgres::config::{Host,SslMode};
+ let cfg:tokio_postgres::Config=dsn.parse().map_err(|_|anyhow::anyhow!("unsupported configured PostGIS connection profile"))?;
+ let defaults=tokio_postgres::Config::new();
+ ensure!(cfg.get_hosts().len()==1&&cfg.get_hostaddrs().is_empty()&&cfg.get_ports().len()<=1
+    &&cfg.get_target_session_attrs()==defaults.get_target_session_attrs()&&cfg.get_channel_binding()==defaults.get_channel_binding()
+    &&cfg.get_load_balance_hosts()==defaults.get_load_balance_hosts()&&cfg.get_ssl_negotiation()==defaults.get_ssl_negotiation()
+    &&cfg.get_tcp_user_timeout()==defaults.get_tcp_user_timeout()&&cfg.get_keepalives()==defaults.get_keepalives()
+    &&cfg.get_keepalives_idle()==defaults.get_keepalives_idle()&&cfg.get_keepalives_interval()==defaults.get_keepalives_interval()
+    &&cfg.get_keepalives_retries()==defaults.get_keepalives_retries(),"unsupported configured PostGIS connection options");
+ let Host::Tcp(host)=&cfg.get_hosts()[0] else{bail!("Tegola requires an explicitly configured TCP PostGIS source")};
+ let user=cfg.get_user().context("configured DB user required")?;let db=cfg.get_dbname().context("configured DB name required")?;
+ let pw=cfg.get_password().map(std::str::from_utf8).transpose().map_err(|_|anyhow::anyhow!("unsupported configured password encoding"))?;
+ let mut u=reqwest::Url::parse("postgres://localhost/").expect("fixed URI");
+ u.set_host(Some(host)).map_err(|_|anyhow::anyhow!("configured DB host invalid"))?;
+ u.set_port(Some(cfg.get_ports().first().copied().unwrap_or(5432))).map_err(|_|anyhow::anyhow!("configured DB port invalid"))?;
+ u.set_username(user).map_err(|_|anyhow::anyhow!("configured DB user invalid"))?;
+ u.set_password(pw).map_err(|_|anyhow::anyhow!("configured DB password invalid"))?;
+ u.path_segments_mut().map_err(|_|anyhow::anyhow!("configured DB name invalid"))?.clear().push(db);
+ let ssl=match cfg.get_ssl_mode(){SslMode::Disable=>"disable",SslMode::Prefer=>"prefer",SslMode::Require=>"require",_=>bail!("unsupported configured TLS profile")};
+ {let mut q=u.query_pairs_mut();q.append_pair("sslmode",ssl);q.append_pair("pool_max_conns",&workers.to_string());
+  if let Some(v)=cfg.get_options(){q.append_pair("options",v);}
+  if let Some(v)=cfg.get_application_name(){q.append_pair("application_name",v);}
+  if let Some(v)=cfg.get_connect_timeout(){ensure!(v.subsec_nanos()==0,"unsupported fractional connection timeout");q.append_pair("connect_timeout",&v.as_secs().to_string());}
+ }
+ Ok(u.into())
+}
+fn probe(app:&Shared,r:&ActivateRequest)->Result<Tile>{
+ if let Some([z,x,y])=r.probe{let t=Tile::new(u8::try_from(z)?,x,y)?;return ancestor_tile(t,t.z.min(r.cache_maxzoom))}
+ let v=app.view.as_ref().context("current map viewport required for a bounded readiness probe")?;
+ let xy=map_tile_render_gpu::tile::project(&[v.lon,v.lat])?;let origin=map_tile_render_gpu::tile::ORIGIN;let z=r.cache_maxzoom;
+ let n=(1u32<<z) as f64;
+ Tile::new(z,(((xy[0]+origin)/(2.*origin)*n).floor().clamp(0.,n-1.)) as u32,(((origin-xy[1])/(2.*origin)*n).floor().clamp(0.,n-1.)) as u32)
+}
+#[cfg(target_os="linux")]
+struct Worker{child:Child,project:String}
+#[cfg(target_os="linux")]
+static WORKERS:OnceLock<AsyncMutex<BTreeMap<String,Worker>>>=OnceLock::new();
+#[cfg(target_os="linux")]
+fn registry()->&'static AsyncMutex<BTreeMap<String,Worker>>{WORKERS.get_or_init(||AsyncMutex::new(BTreeMap::new()))}
+#[cfg(target_os="linux")]
+async fn handshake(socket:&Path,map:&str,cap:u8)->Result<()>{
+ use std::os::unix::fs::FileTypeExt;
+ ensure!(socket.symlink_metadata()?.file_type().is_socket(),"Tegola socket invalid");
+ tokio::time::timeout(Duration::from_secs(2),async{
+  let mut c=tokio::net::UnixStream::connect(socket).await?;
+  c.write_all(b"{\"op\":\"status\"}\n").await?;
+  let mut read=tokio::io::BufReader::new(c).take(4097);let mut line=Vec::new();read.read_until(b'\n',&mut line).await?;
+  ensure!(line.len()<=4096&&line.last()==Some(&b'\n'),"invalid Tegola worker status");
+  let value:Value=serde_json::from_slice(&line)?;
+  ensure!(value["ok"]==true&&value["map"]==map&&value["cache_maxzoom"]==cap&&value["validation_profile"]=="rust-native-mvt-v1","Tegola worker manifest differs");
+  Ok::<_,anyhow::Error>(())
+ }).await.context("Tegola worker status timed out")??;
+ Ok(())
+}
+#[cfg(target_os="linux")]
+async fn stop_owned(worker:&mut Worker){
+ if worker.child.try_wait().ok().flatten().is_some(){return}
+ if let Some(pid)=worker.child.id(){unsafe{libc::kill(pid as i32,libc::SIGTERM);}}
+ if tokio::time::timeout(Duration::from_secs(15),worker.child.wait()).await.is_err(){let _=worker.child.kill().await;}
+}
+#[cfg(target_os="linux")]
+async fn ensure_worker(project:&str,map:&str,cap:u8,export:&Path,cache:&Path,socket:&Path,dsn:&str)->Result<bool>{
+ let mut slots=registry().lock().await;
+ slots.retain(|_,w|w.child.try_wait().ok().flatten().is_none());
+ if handshake(socket,map,cap).await.is_ok(){return Ok(false)}
+ ensure!(!slots.contains_key(map),"existing Tegola worker unavailable; restart after it exits");
+ ensure!(slots.len()<worker_limit()?,"Tegola generation worker limit reached");
+ let binary=PathBuf::from(std::env::var_os("MAP_TEGOLA_IPC_BINARY").context("Tegola helper not installed")?);
+ ensure!(binary.is_absolute()&&binary.canonicalize()?==binary&&binary.symlink_metadata()?.is_file(),"Tegola helper must be an absolute regular executable");
+ use std::os::unix::fs::PermissionsExt;ensure!(binary.metadata()?.permissions().mode()&0o111!=0,"Tegola helper not executable");
+ let n=workers()?;let url=uri(dsn,n)?;
+ let mut command=Command::new(binary);command.arg("--export").arg(export).arg("--socket").arg(socket).arg("--workers").arg(n.to_string())
+    .env_clear().env("TEGOLA_PG_URI",url).env("TEGOLA_CACHE_PATH",cache)
+    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+ // Linux parent-death signal prevents orphaned helper after server crash.
+ let parent=std::process::id() as i32;
+ unsafe{command.pre_exec(move||{if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGTERM)!=0||libc::getppid()!=parent{return Err(std::io::Error::other("Tegola parent lifetime unavailable"))}Ok(())});}
+ let child=command.spawn()?;
+ let mut w=Worker{child,project:project.into()};
+ let alive=tokio::time::timeout(Duration::from_secs(25),async{
+  loop{if w.child.try_wait()?.is_some(){bail!("Tegola helper exited during initialization")}
+   if handshake(socket,map,cap).await.is_ok(){return Ok(())}
+   tokio::time::sleep(Duration::from_millis(150)).await;
+  }
+ }).await;
+ match alive{Ok(Ok(()))=>{slots.insert(map.into(),w);Ok(true)},_=>{stop_owned(&mut w).await;bail!("Tegola helper failed readiness; existing active generation untouched")}}
+}
+#[cfg(target_os="linux")]
+pub(in crate::server) async fn ensure_active_worker(app:&App,map:&str,cap:u8)->Result<()> {
+ ensure!(std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1"),"managed Tegola worker activation disabled");
+ let project=app.project_slug.as_deref().context("missing project scope")?;
+ let export=private_root()?.join(project).join(map);private_dir(&export)?;
+ let cache=env_root("MAP_TEGOLA_CACHE_ROOT")?;let ipc=env_root("MAP_TEGOLA_IPC_ROOT")?;
+ let socket=ipc.join(format!("{map}.sock"));
+ let dsn=app.layers.iter().find_map(|l|l.dsn.as_deref()).context("saved source unavailable")?;
+ ensure_worker(project,map,cap,&export,&cache,&socket,dsn).await?;Ok(())
+}
+#[cfg(target_os="linux")]
+async fn retire(project:String,map:String,pointer:PathBuf){
+ tokio::time::sleep(Duration::from_secs(30)).await;
+ let same=read_pointer(&pointer).ok().flatten().and_then(|b|serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v|v["map"]==map);
+ if same{return}
+ let mut slots=registry().lock().await;
+ if slots.get(&map).is_some_and(|w|w.project==project){if let Some(mut w)=slots.remove(&map){stop_owned(&mut w).await;}}
+}
+fn read_pointer(path:&Path)->Result<Option<Vec<u8>>>{
+ match path.symlink_metadata(){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Err(e)=>Err(e.into()),Ok(m)=>{ensure!(m.is_file()&&m.len()<=4096,"invalid active Tegola pointer");let mut bytes=Vec::new();std::fs::File::open(path)?.take(4097).read_to_end(&mut bytes)?;let after=path.symlink_metadata()?;ensure!(after.is_file()&&bytes.len() as u64==m.len()&&after.len()==m.len()&&after.modified()?==m.modified()?,"active pointer changed during read");Ok(Some(bytes))}}
+}
+/// Rebind paint-only edits against the exact already-authorized immutable source
+/// manifest. No DB metadata query, no cache refill and no worker restart.
+pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<bool>{
+ let Some(rev)=revision else{return Ok(false)};
+ if std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()!=Ok("1"){return Ok(false)}
+ let project=app.project_slug.as_deref().context("missing project")?;
+ let root=private_root()?;let pointer=root.join(project).join("active.json");
+ let Some(raw)=read_pointer(&pointer)? else{return Ok(false)};
+ let mut active:Value=serde_json::from_slice(&raw)?;
+ let map=active["map"].as_str().context("missing active map")?.to_owned();
+ let old=active["style_revision"].as_str().context("missing saved revision")?.to_owned();
+ ensure!(map.starts_with("rms_")&&map.len()==28&&map[4..].bytes().all(|v|v.is_ascii_hexdigit())&&valid_revision(&old)&&valid_revision(rev),"invalid active identity");
+ if old==rev{return Ok(false)}
+ let dir=root.join(project).join(&map);private_dir(&dir)?;
+ fn doc(p:&Path)->Result<Value>{use std::io::Read;let m=p.symlink_metadata()?;ensure!(m.is_file()&&m.len()<=MAX_OUTPUT as u64,"invalid binding file");let mut b=Vec::new();std::fs::File::open(p)?.take(MAX_OUTPUT as u64+1).read_to_end(&mut b)?;ensure!(b.len()==m.len() as usize,"binding changed");Ok(serde_json::from_slice(&b)?)}
+ let manifest=doc(&dir.join("export.json"))?;let bindings=doc(&dir.join("bindings").join(format!("{old}.json")))?;
+ let source=&manifest["source_manifest"];let cap=source["cap"].as_u64().context("missing anchor cap")? as u8;
+ let data=source["data_revision"].as_str().context("missing data revision")?;
+ ensure!(active["project"]==project&&active["data_revision"]==data&&bindings["map"]==map&&bindings["style_revision"]==old&&manifest["map"]==map,"binding identity mismatch");
+ let mut groups=BTreeMap::new();for v in source["layers"].as_array().context("missing source layers")?{
+ let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?};groups.insert(g.id.clone(),g);
+ }
+ let mut leaves=BTreeMap::new();let mut paint=vec![];let mut unsupported=vec![];
+ for (idx,l) in app.layers.iter().enumerate(){
+ if l.dsn.is_none(){if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:"non_tegola_source"})}continue;}
+ if l.catalog_leaf.is_none()||l.overlay.is_some()||l.cfg.postgis_simplify_m.is_some(){return Ok(false)}
+ if source_cache::managed_regional_source(l).is_some(){if source_cache::managed_regional_generation(l).as_deref()!=Some(data){return Ok(false)}}else if external_revisions()?.get(l.catalog_leaf.as_ref().unwrap().source_id()).map(String::as_str)!=Some(data){return Ok(false)}
+ let v=&bindings["leaves"][&l.cfg.id];let Some(identity)=app.source_identities[idx] else{return Ok(false)};
+ if v["source_identity"]!=hex(&identity.source)||v["filter_identity"]!=hex(&identity.filter){return Ok(false)}
+ let Some(g)=groups.values().find(|g|v["source_layer"]==g.name) else{return Ok(false)};
+ let Ok(required)=mvt_required_fields(&l.cfg.style) else{return Ok(false)};
+ if required.iter().any(|f|!g.fields.contains_key(f)){return Ok(false)}
+ if !(l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::super::scale_visibility::xyz(*z))).all(|z|l.cfg.style.query_padding_for_zoom(z)<=64.*2f64.powi(i32::from(z.saturating_sub(cap)))){return Ok(false)}
+ leaves.insert(l.cfg.id.clone(),Leaf{source_layer:g.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter)});
+ if l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,g));}else if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:"native_style_not_maplibre_basic"});}
+ }
+ if leaves.len()!=bindings["leaves"].as_object().context("missing old bindings")?.len(){return Ok(false)}
+ let req=Request{revision:rev.into(),cache_maxzoom:cap};
+ let bundle=generate(project,&req,source["source_id"].as_str().context("missing scope")?,data,&groups,&leaves,paint,&unsupported)?;
+ if bundle.map!=map||bundle.manifest!=manifest{return Ok(false)}
+ publish(project,&req,&bundle)?;
+ ensure!(read_pointer(&pointer)?.as_deref()==Some(raw.as_slice()),"active pointer changed during paint rebind");
+ active["style_revision"]=json!(rev);replace_pointer(&pointer,&serde_json::to_vec(&active)?)?;Ok(true)
+}
+fn replace_pointer(path:&Path,bytes:&[u8])->Result<()>{
+ use std::io::Write;
+ let parent=path.parent().context("missing active pointer parent")?;let mut f=tempfile::NamedTempFile::new_in(parent)?;
+ f.write_all(bytes)?;f.as_file().sync_all()?;f.persist(path).map_err(|e|e.error)?;
+ #[cfg(target_os="linux")]{std::fs::File::open(parent)?.sync_all()?;}Ok(())
+}
+#[cfg(target_os="linux")]
+static ACTIVATE:AsyncMutex<()>=AsyncMutex::const_new(());
+#[cfg(target_os="linux")]
+pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<String>,Json(r):Json<ActivateRequest>)->ApiResult<Response>{
+ if std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()!=Ok("1")||!r.allow_quantized_preview||request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"explicit quantized Tegola preview activation not enabled".into()))}
+ let _slot=ACTIVATE.try_lock().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"another Tegola activation is preparing".into()))?;
+ let req=Request{revision:r.revision.clone(),cache_maxzoom:r.cache_maxzoom};
+ let app=saved(&s,&k,&req).await?;
+ let p=tokio::time::timeout(Duration::from_secs(30),compile(&app,&k,&req)).await.map_err(|_|bad("Tegola compilation timed out"))?.map_err(|_|bad("Tegola compilation unavailable"))?;
+ let summary=p.summary();let Some(b)=p.bundle else{return Ok(no_store((StatusCode::UNPROCESSABLE_ENTITY,Json(summary)).into_response()))};
+ let tile=probe(&app,&r).map_err(|_|bad("readiness probe must identify a valid current map tile"))?;
+ // Private generation files can be prepared without changing active pointer.
+ publish(&k,&req,&b).map_err(|_|bad("private Tegola compilation storage unavailable"))?;
+ let export=private_root().map_err(|_|unavailable())?.join(&k).join(&b.map);
+ let pointer=export.parent().ok_or_else(unavailable)?.join("active.json");
+ let original=read_pointer(&pointer).map_err(|_|bad("active generation pointer unavailable"))?;
+ let cache=env_root("MAP_TEGOLA_CACHE_ROOT").map_err(|_|unavailable())?;
+ let ipc=env_root("MAP_TEGOLA_IPC_ROOT").map_err(|_|unavailable())?;
+ let socket=ipc.join(format!("{}.sock",b.map));
+ let dsn=app.layers.iter().find_map(|l|l.dsn.as_deref()).ok_or_else(||bad("saved PostGIS source unavailable"))?;
+ let native=TegolaProjectCache::open(&export.join("export.json"),&cache,&socket).map_err(|_|bad("compiled manifest failed native validation"))?;
+ let started=if r.offline_only{false}else{ensure_worker(&k,&b.map,r.cache_maxzoom,&export,&cache,&socket,dsn).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"Tegola worker readiness failed; previous generation unchanged".into()))?};
+ let checked=if r.offline_only{native.read_ready(tile).and_then(|v|v.context("offline readiness tile missing"))}else{native.acquire(tile).await};
+ let checked=match checked{Ok(v)=>v,Err(_)=>{if started{let mut slots=registry().lock().await;if let Some(mut w)=slots.remove(&b.map){stop_owned(&mut w).await;}}return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY,"Tegola readiness tile exceeded profile or is unavailable; previous generation unchanged".into()))}};
+ let bytes=checked.encoded().bytes.len();let digest=hex(&Sha256::digest(&checked.encoded().bytes));
+ if checked.into_validated(&native).is_err(){if started{let mut slots=registry().lock().await;if let Some(mut w)=slots.remove(&b.map){stop_owned(&mut w).await;}}return Err(bad("Tegola readiness decode failed"))}
+ let mut lock=s.snapshots.lock().await;
+ if s.store.active_revision(&k).map_err(fail)?.as_deref()!=Some(r.revision.as_str())||read_pointer(&pointer).map_err(|_|bad("active pointer unavailable"))?!=original{
+  drop(lock);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(revision_conflict())
+ }
+ if app.layers.iter().any(|l|source_cache::managed_regional_source(l).is_some()&&source_cache::managed_regional_generation(l).as_deref()!=Some(b.data_revision.as_str())){
+  drop(lock);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(revision_conflict())
+ }
+ let old_map=original.as_ref().and_then(|v|serde_json::from_slice::<Value>(v).ok()).and_then(|v|v["map"].as_str().map(str::to_owned));
+ let active=json!({"format":"rms-tegola-active-v1","project":k,"map":b.map,"style_revision":r.revision,"data_revision":b.data_revision,"offline_only":r.offline_only});
+ replace_pointer(&pointer,&serde_json::to_vec(&active).map_err(|_|bad("activation metadata unavailable"))?).map_err(|_|bad("atomic Tegola activation failed"))?;
+ lock.pop(&k);drop(lock);
+ // Ensure the exact saved snapshot binds the new verified manifest.
+ let bound=s.get(&k).await;
+ if !bound.as_ref().is_ok_and(|bound|super::super::super::tegola_live::status(bound)["available"].as_bool().unwrap_or(false)){
+  let mut lock=s.snapshots.lock().await;
+  if read_pointer(&pointer).ok().flatten().as_deref()==Some(serde_json::to_vec(&active).unwrap_or_default().as_slice()){
+   if let Some(old)=original{let _=replace_pointer(&pointer,&old);}else{let _=std::fs::remove_file(&pointer);}
+   lock.pop(&k);
+  }
+  drop(lock);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}
+  return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"Tegola generation binding failed; previous pointer restored".into()))
+ }
+ if let Some(old)=old_map.filter(|m|m!=&b.map){tokio::spawn(retire(k.clone(),old,pointer));}
+ Ok(no_store(Json(json!({"active":true,"quantized_preview":true,"map":b.map,"data_revision":b.data_revision,"style_revision":r.revision,
+  "logical_region_zoom":14,"physical_maxzoom":r.cache_maxzoom,"readiness":{"anchor":[tile.z,tile.x,tile.y],"bytes":bytes,"sha256":digest},"offline_only":r.offline_only,
+  "whole_region_cached":false,"maplibre_style_compatible":summary["maplibre_style_compatible"]})).into_response()))
+}
+#[cfg(not(target_os="linux"))]
+pub(in super::super) async fn activate(State(_s):State<Service>,AxPath(_k):AxPath<String>,Json(_r):Json<ActivateRequest>)->ApiResult<Response>{Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"managed Tegola Unix IPC activation is not available on this platform".into()))}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test]
+ fn trusted_keyword_dsn_uri_preserves_identity_and_escapes_password(){
+  let value=uri("host=127.0.0.1 port=55432 dbname='map test' user=map_reader password='a b%+/?' sslmode=disable",4).unwrap();
+  let parsed:reqwest::Url=value.parse().unwrap();assert_eq!(parsed.host_str(),Some("127.0.0.1"));assert_eq!(parsed.port(),Some(55432));assert_eq!(parsed.username(),"map_reader");
+  let parts=parsed.query_pairs().collect::<BTreeMap<_,_>>();assert_eq!(parts.get("sslmode").map(|v|v.as_ref()),Some("disable"));assert_eq!(parts.get("pool_max_conns").map(|v|v.as_ref()),Some("4"));
+  assert!(!value.contains("a b%+/?"));assert!(uri("host=a,b user=x dbname=y",4).is_err());
+ }
+}

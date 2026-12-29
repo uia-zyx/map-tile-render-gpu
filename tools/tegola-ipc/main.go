@@ -64,18 +64,21 @@ type request struct {
 	Y     *uint  `json:"y"`
 }
 type response struct {
-	OK         bool   `json:"ok"`
-	Error      string `json:"error,omitempty"`
-	Z          uint   `json:"z"`
-	X          uint   `json:"x"`
-	Y          uint   `json:"y"`
-	Key        string `json:"key,omitempty"`
-	Hit        bool   `json:"hit"`
-	Bytes      int    `json:"bytes,omitempty"`
-	SHA256     string `json:"sha256,omitempty"`
-	Prepared   bool   `json:"prepared"`
-	Token      string `json:"token,omitempty"`
-	StagingKey string `json:"staging_key,omitempty"`
+	OK                bool   `json:"ok"`
+	Error             string `json:"error,omitempty"`
+	Z                 uint   `json:"z"`
+	X                 uint   `json:"x"`
+	Y                 uint   `json:"y"`
+	Key               string `json:"key,omitempty"`
+	Hit               bool   `json:"hit"`
+	Bytes             int    `json:"bytes,omitempty"`
+	SHA256            string `json:"sha256,omitempty"`
+	Prepared          bool   `json:"prepared"`
+	Token             string `json:"token,omitempty"`
+	StagingKey        string `json:"staging_key,omitempty"`
+	Map               string `json:"map,omitempty"`
+	CacheMaxzoom      uint   `json:"cache_maxzoom,omitempty"`
+	ValidationProfile string `json:"validation_profile,omitempty"`
 }
 type runtime struct {
 	m              atlas.Map
@@ -750,6 +753,11 @@ func (r *runtime) publish(ctx context.Context, req request, abort bool) response
 }
 func (r *runtime) process(ctx context.Context, req request) response {
 	switch req.Op {
+	case "status":
+		if req.Token != "" || req.SHA != "" || req.Z != nil || req.X != nil || req.Y != nil {
+			return response{Error: "invalid_request"}
+		}
+		return response{OK: true, Map: r.m.Name, CacheMaxzoom: r.cap, ValidationProfile: "rust-native-mvt-v1"}
 	case "prepare":
 		return r.prepare(ctx, req)
 	case "commit":
@@ -831,8 +839,25 @@ func run() error {
 	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
 		return errors.New("socket directory must be private")
 	}
-	if _, err = os.Lstat(socketPath); err == nil || !os.IsNotExist(err) {
-		return errors.New("socket already exists; choose fresh generation path")
+	if info, statErr := os.Lstat(socketPath); statErr == nil {
+		// Exclusive cache map writer flock is held. Remove only a stale
+		// real Unix socket after connection refusal, never arbitrary files.
+		if info.Mode()&os.ModeSocket == 0 {
+			return errors.New("socket path occupied by non-socket")
+		}
+		conn, dialErr := net.DialTimeout("unix", socketPath, 250*time.Millisecond)
+		if dialErr == nil {
+			conn.Close()
+			return errors.New("socket already has a live listener")
+		}
+		if !errors.Is(dialErr, syscall.ECONNREFUSED) && !os.IsNotExist(dialErr) {
+			return errors.New("socket ownership uncertain")
+		}
+		if err = os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
+			return errors.New("stale socket cleanup unavailable")
+		}
+	} else if !os.IsNotExist(statErr) {
+		return errors.New("socket path unavailable")
 	}
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {
