@@ -48,7 +48,18 @@ def server(root):
 def colors(raw):
  im=Image.open(io.BytesIO(raw)).convert('RGB');px=list(im.getdata());return {'magenta':sum(r>235 and b>235 and g<25 for r,g,b in px),'cyan':sum(g>235 and b>235 and r<25 for r,g,b in px),'green':sum(g>235 and r<25 and b<25 for r,g,b in px),'yellow':sum(r>235 and g>235 and b<25 for r,g,b in px)}
 def wait_png(page):page.wait_for_function("document.querySelector('#tileStatus')?.innerText.match(/^PNG · [1-9]/)",timeout=120000)
-def wait_vector(page):page.locator('[data-vector-state=ready]').wait_for(timeout=120000)
+def wait_vector(page,reqs,responses,errors,console,failed,root,label):
+ # Fail immediately on a visible explicit error/block (not a silent fallback),
+ # and preserve real page/network/worker evidence even when ready never arrives.
+ try:
+  page.wait_for_function("""document.querySelector('[data-vector-state=ready],[data-vector-state=error],.maplibre-blocked')!==null""",timeout=120000)
+  if page.locator('[data-vector-state=ready]').count()!=1:raise AssertionError('vector mode did not become ready')
+ except Exception:
+  state=page.evaluate("""()=>({state:document.querySelector('[data-vector-state]')?.outerHTML,blocked:document.querySelector('.maplibre-blocked')?.outerHTML,host:!!document.querySelector('.maplibre-host'),canvas:document.querySelector('.maplibre-host canvas')?.outerHTML,mode:document.querySelector('.map-output-switch')?.outerHTML,resources:performance.getEntriesByType('resource').filter(x=>/worker|mvt-composite|MapLibreCanvas/i.test(x.name)).map(x=>({name:x.name,status:x.responseStatus,duration:x.duration}))})""")
+  evidence={'label':label,'state':state,'requests':reqs[-60:],'mvt_responses':[(r.status,r.url) for r in responses[-30:]],'page_errors':errors,'console':console[-70:],'failed_requests':failed[-30:],'server_log':(root/'server.log').read_text()[-16000:]}
+  (OUT/(label+'-diagnostic.json')).write_text(json.dumps(evidence,ensure_ascii=False,indent=2));print('MAPLIBRE_REAL_FAILURE',json.dumps(evidence,ensure_ascii=False),flush=True)
+  page.screenshot(path=str(OUT/(label+'-diagnostic.png')),timeout=30000)
+  raise
 def snapshot(page,selector,name):
  raw=page.locator(selector).screenshot();(OUT/(name+'.png')).write_bytes(raw);return colors(raw)
 with tempfile.TemporaryDirectory() as d:
@@ -56,11 +67,11 @@ with tempfile.TemporaryDirectory() as d:
  with server(root) as base,sync_playwright() as pw:
   browser=pw.chromium.launch(executable_path=os.environ.get('MAP_BROWSER_EXECUTABLE') or shutil.which('google-chrome') or shutil.which('chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader'])
   for w,h,dpr in [(1440,900,1),(390,844,2)]:
-   page=browser.new_page(viewport={'width':w,'height':h},device_scale_factor=dpr,accept_downloads=True,locale='ru-RU');reqs=[];responses=[];errors=[]
-   page.on('request',lambda r:reqs.append(r.url));page.on('response',lambda r:responses.append(r) if '/mvt-composite/' in r.url else None);page.on('pageerror',lambda e:errors.append(str(e)))
+   page=browser.new_page(viewport={'width':w,'height':h},device_scale_factor=dpr,accept_downloads=True,locale='ru-RU');reqs=[];responses=[];errors=[];console=[];failed=[]
+   page.on('request',lambda r:reqs.append(r.url));page.on('response',lambda r:responses.append(r) if '/mvt-composite/' in r.url else None);page.on('pageerror',lambda e:errors.append(str(e)));page.on('console',lambda m:console.append([m.type,m.text]));page.on('requestfailed',lambda r:failed.append([r.url,r.failure]))
    page.goto(base+'/studio?project=vector-live&lang=ru');wait_png(page)
    old=snapshot(page,'#map',f'{w}-native-png');assert old['cyan']>100 and (old['magenta']>100 if w>600 else old['green']>100) and (not os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') or old['yellow']>20),old
-   before=len(reqs);page.get_by_role('button',name='PBF + JSON',exact=True).click();wait_vector(page)
+   before=len(reqs);page.get_by_role('button',name='PBF + JSON',exact=True).click();wait_vector(page,reqs,responses,errors,console,failed,root,str(w))
    new=snapshot(page,'.maplibre-host',f'{w}-maplibre');assert new['cyan']>100 and (new['magenta']>100 if w>600 else new['green']>100) and (not os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') or new['yellow']>20),new
    vector=[u for u in reqs[before:] if '/mvt-composite/' in u];assert vector and all('layers=left%2Cright' in u for u in vector),vector
    assert not any('/mvt/' in u or '/tiles/' in u or '/composite/' in u for u in reqs[before:] if '/mvt-composite/' not in u),reqs[before:]
@@ -70,7 +81,7 @@ with tempfile.TemporaryDirectory() as d:
    with page.expect_download() as downloaded:page.get_by_role('button',name='Скачать стиль JSON').click()
    path=OUT/f'{w}-style.json';downloaded.value.save_as(path);spec=json.loads(path.read_text());assert len(spec['sources'])==1 and spec['sources']['map-data']['type']=='vector';expected_layers={'l_6c656674','l_7269676874'}|({'l_7265616c2d726f6164'} if os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') else set());assert {l.get('source-layer') for l in spec['layers'] if l['type']!='background'}==expected_layers
    if w>600:
-    page.get_by_role('button',name='Left magenta',exact=False).first.click();page.get_by_label('Заливка цвет').fill('#00ff00');before=len(reqs);page.get_by_role('button',name='Применить',exact=True).click();wait_vector(page)
+    page.get_by_role('button',name='Left magenta',exact=False).first.click();page.get_by_label('Заливка цвет').fill('#00ff00');before=len(reqs);page.get_by_role('button',name='Применить',exact=True).click();wait_vector(page,reqs,responses,errors,console,failed,root,str(w))
     changed=snapshot(page,'.maplibre-host','desktop-paint-preview');assert changed['green']>100 and changed['cyan']>100 and changed['magenta']==0,changed
     assert not any('/mvt-composite/' in u for u in reqs[before:]),'paint-only change must retain existing vector source'
     page.get_by_role('button',name='Сохранить настройки проекта',exact=True).click();page.wait_for_function("!document.querySelector('.pending')")
