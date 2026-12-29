@@ -50,3 +50,22 @@ try {
 }
 expect_error(fn() => $a->renderPNG(0,0,0,$layers));
 echo "PHP_NATIVE_SDK_OK\n";
+
+$rasterPath = getenv('RUSTMAP_RASTER_FIXTURE');
+if ($rasterPath) {
+    $local = new NativeRenderer();
+    try {
+        $raster = $local->loadRasterFile($rasterPath);
+        $scene = $local->loadGeoJSON('{"type":"Point","coordinates":[37.62,54.19]}');
+        $layers=[['scene'=>$raster,'opacity'=>0.9],['scene'=>$scene,'style'=>['point'=>[1,0,0,1],'radius'=>8]]];
+        $png=$local->renderPNG(12,2476,1311,$layers);
+        $rgba=$local->renderRGBA(12,2476,1311,$layers);
+        expect_error(fn()=>$local->renderPNG(12,2476,1311,[['scene'=>$raster,'style'=>['radius'=>1]]]));
+        expect_error(fn()=>$local->loadRasterFile($rasterPath.'.missing'));
+        $local->unload($raster);
+        expect_error(fn()=>$local->renderPNG(12,2476,1311,$layers));
+        file_put_contents($argv[2].'.raster.png',$png);
+        file_put_contents($argv[2].'.raster.rgba',$rgba);
+    } finally { $local->close(); }
+    echo "PHP_NATIVE_GDAL_HYBRID_OK\n";
+}

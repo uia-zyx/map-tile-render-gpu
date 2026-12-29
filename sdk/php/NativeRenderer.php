@@ -24,6 +24,7 @@ size_t rustmap_v1_last_error(uint8_t *dst, size_t cap);
 int32_t rustmap_v1_renderer_create(uint32_t backend, uint64_t *out);
 int32_t rustmap_v1_renderer_destroy(uint64_t renderer);
 int32_t rustmap_v1_scene_load(uint64_t renderer, const uint8_t *json, size_t len, uint64_t *out);
+int32_t rustmap_v1_raster_load(uint64_t renderer, const uint8_t *path, size_t len, uint64_t *out);
 int32_t rustmap_v1_scene_destroy(uint64_t renderer, uint64_t scene);
 int32_t rustmap_v1_render(uint64_t renderer, uint32_t z, uint32_t x, uint32_t y,
     uint32_t format, const uint8_t *layers_json, size_t len, RustMapBuffer *out);
@@ -80,6 +81,14 @@ C, $library);
         if ($data === false) { throw new NativeError('Cannot read GeoJSON'); }
         if (strlen($data) > 32 * 1024 * 1024) { throw new NativeError('SDK GeoJSON exceeds 32 MiB'); }
         return $this->loadGeoJSON($data);
+    }
+
+    public function loadRasterFile(string $path): int
+    {
+        $buf = $this->input($path);
+        $out = $this->ffi->new('uint64_t');
+        $this->check($this->ffi->rustmap_v1_raster_load($this->open(), $buf, strlen($path), \FFI::addr($out)));
+        return $out->cdata;
     }
 
     public function unload(int $scene): void

@@ -5,7 +5,7 @@ Native rendering is the primary embedding interface. The optional HTTP client re
 | Interface | Runs where | Features |
 |---|---|---|
 | Rust native `map_tile_render_gpu::sdk` | In your own Rust process | reusable GeoJSON scenes, native XYZ PNG/RGBA, local vector composition, styles, CPU or explicit existing Vulkan/CUDA device |
-| Python `NativeRenderer`, Go `rustmap`, PHP `RustMap\NativeRenderer`, C ABI v1 | In your own process | reusable GeoJSON scenes, native XYZ PNG/RGBA, local vector composition and styles, explicit CPU/WGPU/CUDA |
+| Python `NativeRenderer`, Go `rustmap`, PHP `RustMap\NativeRenderer`, C ABI v1 | In your own process | reusable GeoJSON scenes, native XYZ PNG/RGBA, local vector composition and styles, optional native RGB(A) raster, explicit CPU/WGPU/CUDA |
 | Python `StudioClient` (legacy optional service client) | HTTP to a Studio server | project/style/source/layer management, catalog, query preview, asset upload, tile/composite/WMS PNG, diagnostics |
 
 ## Rust
@@ -135,13 +135,54 @@ try {
 }
 ```
 
+### Optional native raster layers (GeoTIFF/COG, raster MBTiles)
+
+Build with the optional feature and install GDAL 3.7–3.x in the host
+environment. The SDK dynamically loads the system library; it does not
+bundle GDAL, drivers or their third-party licenses.
+
+```sh
+cargo build --release --locked --lib --features sdk-gdal
+export RUSTMAP_LIBRARY="$PWD/target/release/libmap_tile_render_gpu.so"
+# If system library detection fails, set RUSTMAP_GDAL_LIBRARY to the actual
+# installed libgdal.so/.dylib/.dll, controlled by your application.
+```
+
+```python
+with NativeRenderer("cpu") as renderer:
+    raster = renderer.load_raster_file("/data/imagery.cog.tif")
+    features = renderer.load_geojson({"type":"Point","coordinates":[0,0]})
+    png = renderer.render_png(0,0,0,[
+        {"scene":raster,"opacity":0.8},
+        {"scene":features,"style":{"point":[0.9,0.2,0.2,1],"radius":8}}
+    ])
+```
+
+Rust: use `sdk::LocalRaster::open(path)`, `LocalSource::Raster`,
+`LocalSource::Vector { scene, style }`, `LocalCompositeLayer`, and
+`render_local_png`/RGBA. Go: `LoadRasterFile(path)` returns a source handle.
+PHP: `loadRasterFile($path)`. For raster handles omit vector style; opacity
+and blend remain available. Release via the ordinary source unload function.
+
+This slice accepts actual WGS84/other georeferenced **RGB(A) Byte** bands
+with explicit color interpretations and a valid CRS/geotransform. It
+warps directly in memory to 256x256 XYZ EPSG:3857 using GDAL's bilinear
+resampling, NoData and alpha handling; composition uses the same native
+compositor as vector paint. It rejects grayscale/palette/Float32/DEM,
+missing CRS, vector MBTiles, remote VSI/VRT, and unsupported drivers rather
+than silently coercing those datasets. GDAL runs on CPU; vector rasterization
+still uses the requested native backend. No GDAL CLI, temp dataset, or HTTP
+process is created by the native library. Host PROJ networking must be
+disabled, and the bridge restores thread-local settings after render. The
+warp has a cooperative progress deadline (not a hard subprocess kill).
+Use a system GDAL library you administer and keep its licenses/notices
+with any separate distribution.
+
 ### Scope, limits and backend details
 
 The first C ABI exposes reusable local WGS84 GeoJSON scenes, all native
 supported vector paint, and bottom-to-top local vector composition (16
-blend modes). It does not expose managed PostGIS/MBTiles projects, COG
-raster reading, project assets, metatiles, WMS or the server's cross-layer
-label layout yet. Unsupported project masks and external pattern/point
+blend modes). With optional sdk-gdal it also exposes physical local RGB(A) Byte GeoTIFF/COG and raster MBTiles sources. It does not expose managed PostGIS/vector MBTiles / OSM PBF projects, DEM/Float32 raster, project assets, metatiles, WMS or the server's cross-layer label layout yet. Unsupported project masks and external pattern/point
 assets are rejected by the existing SDK. These are not silently delegated
 to a service. Rust already exposes additional engine modules directly.
 
@@ -169,7 +210,7 @@ as a WebAssembly build.
 ## Проверка и выпуск / Verification and release
 
 - `cargo test --locked --test sdk_native --test sdk_ffi`
-- Native CI builds the C ABI, runs Rust/Python/Go/PHP readers in an isolated network namespace, and compares exact PNG/RGBA bytes against the native Rust reference.
+- Native CI builds the C ABI, runs Rust/Python/Go/PHP readers in an isolated network namespace, and compares exact PNG/RGBA bytes against the native Rust reference. The optional GDAL job also compares direct raster pixels against the independent existing GDAL CLI route and tests generated alpha/NoData/COG/raster MBTiles fixtures. To run raster integration locally: use a Python with osgeo.gdal and numpy, `python3 sdk/native/gdal_fixtures.py /tmp/rustmap-gdal-fixtures`, then `SDK_GDAL_FIXTURE_DIR=/tmp/rustmap-gdal-fixtures cargo test --locked --features sdk-gdal --test sdk_raster_native`.
 - `PYTHONPATH=sdk/python/src python -m unittest discover -s sdk/python/tests`
 - `python -m build --wheel --sdist sdk/python` (install the build frontend locally when needed)
 - `cargo package --locked` builds an internal crate package; inspect contents

@@ -1,4 +1,4 @@
-//! Embeddable single-vector-layer and local vector composition renderer. No HTTP server, database, or UI is
+//! Embeddable local vector and optional raster composition renderer. No HTTP server, database, or UI is
 //! started. For project assets, source queries, composite recovery or WMS,
 //! use the deployed Studio HTTP API instead.
 use anyhow::{ensure, Result};
@@ -64,24 +64,55 @@ pub struct CompositeLayer<'a> {
     pub blend_mode: BlendMode,
 }
 
-/// Render a bounded local vector composition using the same straight-alpha
-/// blend operation as server PNG/WMS. GPU choice applies to geometry
-/// rasterization; composition remains the shared CPU operation.
-pub fn render_composite_rgba(tile: Tile, layers: &[CompositeLayer<'_>], mut backend: Backend<'_>) -> Result<Vec<u8>> {
+pub use crate::sdk_raster::LocalRaster;
+
+/// Native source in a local composition. A raster has its own georeferenced
+/// colors/alpha; vector paint is not interpreted as a raster style.
+pub enum LocalSource<'a> {
+    Vector { scene: &'a VectorScene, style: &'a Style },
+    Raster(&'a LocalRaster),
+}
+pub struct LocalCompositeLayer<'a> {
+    pub source: LocalSource<'a>,
+    pub opacity: f32,
+    pub blend_mode: BlendMode,
+}
+
+/// Render a bounded local vector/raster composition using the same
+/// straight-alpha blend operation as server PNG/WMS. GPU choice applies
+/// to vector rasterization; GDAL warp and composition remain on CPU.
+pub fn render_local_rgba(tile: Tile, layers: &[LocalCompositeLayer<'_>], mut backend: Backend<'_>) -> Result<Vec<u8>> {
     ensure!((1..=128).contains(&layers.len()), "SDK composition requires 1..128 layers");
     ensure!(Tile::new(tile.z,tile.x,tile.y)?==tile,"SDK expects ordinary XYZ tile");
     let mut dst=vec![0;(crate::tile::SIZE*crate::tile::SIZE*4) as usize];
     for layer in layers {
         ensure!(layer.opacity.is_finite() && (0. ..=1.).contains(&layer.opacity), "invalid layer opacity");
-        let backend=match &mut backend {
-            Backend::Cpu=>Backend::Cpu,
-            Backend::Vulkan(device)=>Backend::Vulkan(&mut **device),
-            Backend::Cuda(device)=>Backend::Cuda(&mut **device),
+        let src=match &layer.source {
+            LocalSource::Vector{scene,style}=>{
+                let backend=match &mut backend {
+                    Backend::Cpu=>Backend::Cpu,
+                    Backend::Vulkan(device)=>Backend::Vulkan(&mut **device),
+                    Backend::Cuda(device)=>Backend::Cuda(&mut **device),
+                };
+                scene.render_rgba(tile,style,backend)?
+            }
+            LocalSource::Raster(source)=>source.render_rgba(tile)?,
         };
-        let src=layer.scene.render_rgba(tile,layer.style,backend)?;
         layer.blend_mode.rgba(&mut dst,&src,layer.opacity);
     }
     Ok(dst)
+}
+pub fn render_local_png(tile: Tile, layers: &[LocalCompositeLayer<'_>], backend: Backend<'_>) -> Result<Vec<u8>> {
+    gpu::png(&render_local_rgba(tile,layers,backend)?)
+}
+
+/// Existing Rust local-vector convenience API; same compositor and paint order.
+pub fn render_composite_rgba(tile: Tile, layers: &[CompositeLayer<'_>], backend: Backend<'_>) -> Result<Vec<u8>> {
+    ensure!((1..=128).contains(&layers.len()), "SDK composition requires 1..128 layers");
+    let layers=layers.iter().map(|l|LocalCompositeLayer{
+        source:LocalSource::Vector{scene:l.scene,style:l.style}, opacity:l.opacity,blend_mode:l.blend_mode
+    }).collect::<Vec<_>>();
+    render_local_rgba(tile,&layers,backend)
 }
 pub fn render_composite_png(tile: Tile, layers: &[CompositeLayer<'_>], backend: Backend<'_>) -> Result<Vec<u8>> {
     gpu::png(&render_composite_rgba(tile,layers,backend)?)

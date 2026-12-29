@@ -60,3 +60,20 @@ finally:
 Path(prefix+".png").write_bytes(png)
 Path(prefix+".rgba").write_bytes(rgba)
 print("PYTHON_NATIVE_SDK_OK")
+
+# Optional mixed local raster + vector example, used by feature-specific CI.
+raster_path = os.environ.get("RUSTMAP_RASTER_FIXTURE")
+if raster_path:
+    with NativeRenderer() as local:
+        raster = local.load_raster_file(raster_path)
+        scene = local.load_geojson({"type":"Point","coordinates":[37.62,54.19]})
+        layers=[{"scene":raster,"opacity":0.9},{"scene":scene,"style":{"point":[1,0,0,1],"radius":8}}]
+        p=local.render_png(12,2476,1311,layers)
+        r=local.render_rgba(12,2476,1311,layers)
+        bad(lambda: local.render_png(12,2476,1311,[{"scene":raster,"style":{"radius":1}}]))
+        bad(lambda: local.load_raster_file(raster_path+".missing"))
+        local.unload(raster)
+        bad(lambda: local.render_png(12,2476,1311,layers))
+        Path(prefix+".raster.png").write_bytes(p)
+        Path(prefix+".raster.rgba").write_bytes(r)
+    print("PYTHON_NATIVE_GDAL_HYBRID_OK")

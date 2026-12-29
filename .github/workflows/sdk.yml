@@ -7,6 +7,7 @@ on:
       - src/**
       - tests/sdk_native.rs
       - tests/sdk_ffi.rs
+      - tests/sdk_raster_native.rs
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/sdk.yml
@@ -16,6 +17,7 @@ on:
       - src/**
       - tests/sdk_native.rs
       - tests/sdk_ffi.rs
+      - tests/sdk_raster_native.rs
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/sdk.yml
@@ -135,3 +137,68 @@ jobs:
         with:
           name: native-sdk-linux-internal
           path: ${{ runner.temp }}/native-sdk/
+
+  embedded-gdal:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install system GDAL for the optional test (not bundled)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgdal-dev gdal-bin python3-gdal strace
+          gdalinfo --version
+          /usr/bin/python3 sdk/native/gdal_fixtures.py "$RUNNER_TEMP/gdal-fixtures"
+      - name: Native GDAL vs independent existing CLI raster path
+        run: |
+          SDK_GDAL_FIXTURE_DIR="$RUNNER_TEMP/gdal-fixtures" cargo test --locked --features sdk-gdal --test sdk_raster_native --test sdk_native --test sdk_ffi
+          cargo build --locked --features sdk-gdal --lib --example sdk-embedded-oracle --example sdk-embedded-raster-oracle
+      - name: Build foreign language consumers
+        run: |
+          set -eu
+          (cd sdk/go && CGO_ENABLED=1 CGO_LDFLAGS="-L$GITHUB_WORKSPACE/target/debug" go build -o "$RUNNER_TEMP/rustmap-go" ./cmd/render)
+          if ! php -d ffi.enable=true -r 'exit(class_exists("FFI") ? 0 : 1);'; then
+            sudo apt-get update
+            sudo apt-get install -y php-cli
+          fi
+          php -d ffi.enable=true -r 'exit(class_exists("FFI") ? 0 : 1);'
+          python -m pip install --no-deps ./sdk/python
+      - name: Native raster + vector render parity with network disconnected
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/embedded-gdal"
+          export RUSTMAP_LIBRARY="$GITHUB_WORKSPACE/target/debug/libmap_tile_render_gpu.so"
+          export RUSTMAP_RASTER_FIXTURE="$GITHUB_WORKSPACE/tests/fixtures/regional/data/test-relief.tif"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/target/debug"
+          before="$(sha256sum "$RUSTMAP_RASTER_FIXTURE")"
+          offline() {
+            sudo -n unshare --net --setuid "$(id -u)" --setgid "$(id -g)" -- env PATH="$PATH" RUSTMAP_LIBRARY="$RUSTMAP_LIBRARY" LD_LIBRARY_PATH="$LD_LIBRARY_PATH" RUSTMAP_RASTER_FIXTURE="$RUSTMAP_RASTER_FIXTURE" "$@"
+          }
+          offline "$GITHUB_WORKSPACE/target/debug/examples/sdk-embedded-oracle" "$RUNNER_TEMP/embedded-gdal/rust"
+          trace_one() {
+            local lang="$1"
+            shift
+            local trace="$RUNNER_TEMP/embedded-gdal/$lang.exec"
+            offline "$(command -v strace)" -f -e trace=execve,execveat -o "$trace" "$@"
+            # One exec is the consumer itself. No GDAL CLI, shell, Python
+            # worker or other renderer child may be executed.
+            awk '/execve(at)?\(/ {n++} END {if(n!=1)exit 1}' "$trace"
+          }
+          trace_one rust "$GITHUB_WORKSPACE/target/debug/examples/sdk-embedded-raster-oracle" "$RUSTMAP_RASTER_FIXTURE" "$RUNNER_TEMP/embedded-gdal/rust"
+          trace_one python "$(command -v python)" sdk/native/python_smoke.py "$RUNNER_TEMP/embedded-gdal/python"
+          trace_one go "$RUNNER_TEMP/rustmap-go" sdk/native/fixture.json "$RUNNER_TEMP/embedded-gdal/go"
+          trace_one php "$(command -v php)" -d ffi.enable=true sdk/php/render.php sdk/native/fixture.json "$RUNNER_TEMP/embedded-gdal/php"
+          for lang in python go php; do
+            for ext in png rgba raster.png raster.rgba; do
+              cmp "$RUNNER_TEMP/embedded-gdal/rust.$ext" "$RUNNER_TEMP/embedded-gdal/$lang.$ext"
+            done
+          done
+          test "$before" = "$(sha256sum "$RUSTMAP_RASTER_FIXTURE")"
+          sha256sum "$RUNNER_TEMP/embedded-gdal/"*.png "$RUNNER_TEMP/embedded-gdal/"*.rgba
+          echo EMBEDDED_GDAL_OFFLINE_FOUR_LANGUAGES_EXACT_PASS

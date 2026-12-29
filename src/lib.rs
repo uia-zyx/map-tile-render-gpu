@@ -20,3 +20,5 @@ pub mod sdk;
 
 /// Versioned in-process C ABI used by foreign-language bindings.
 pub mod ffi;
+
+mod sdk_raster;

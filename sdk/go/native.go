@@ -92,6 +92,17 @@ func (r *Renderer) LoadFile(path string) (uint64,error) {
     if len(data)>32*1024*1024 {return 0,fmt.Errorf("SDK GeoJSON exceeds 32 MiB")}
     return r.LoadGeoJSON(data)
 }
+// LoadRasterFile loads a physical RGB(A) raster through the optional native GDAL bridge.
+func (r *Renderer) LoadRasterFile(path string) (uint64,error) {
+    r.mu.Lock(); defer r.mu.Unlock()
+    if err:=r.check();err!=nil{return 0,err}
+    data:=[]byte(path)
+    var out C.uint64_t
+    err:=status(func() C.int32_t{
+        return C.rustmap_v1_raster_load(r.id,bytesPtr(data),C.size_t(len(data)),&out)
+    })
+    if err!=nil{return 0,err};return uint64(out),nil
+}
 func (r *Renderer) Unload(scene uint64) error {
     r.mu.Lock(); defer r.mu.Unlock()
     if err:=r.check();err!=nil {return err}

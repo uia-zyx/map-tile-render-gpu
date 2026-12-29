@@ -83,3 +83,15 @@ fn ffi_contexts_concurrent_and_errors_thread_local() {
     let results=threads.into_iter().map(|t|t.join().unwrap()).collect::<Vec<_>>();
     assert!(results.windows(2).all(|p|p[0]==p[1]));
 }
+
+#[cfg(not(feature="sdk-gdal"))]
+#[test]
+fn raster_symbol_reports_disabled_feature_without_fallback() {
+    let r=renderer();
+    let path=b"not-a-raster.tif";
+    let mut out=99;
+    assert_eq!(unsafe{rustmap_v1_raster_load(r,path.as_ptr(),path.len(),&mut out)},1);
+    assert_eq!(out,0);
+    assert!(error().contains("sdk-gdal feature"));
+    assert_eq!(rustmap_v1_renderer_destroy(r),0);
+}

@@ -1,6 +1,6 @@
 //! Versioned in-process C ABI. No server, listener, or child process.
 //! See sdk/native/rustmap_sdk.h for ownership and thread-safety contracts.
-use crate::{cuda::CudaRaster, gpu, sdk::{self, Backend, BlendMode, CompositeLayer, Style, Tile, VectorScene}};
+use crate::{cuda::CudaRaster, gpu, sdk::{self, Backend, BlendMode, LocalCompositeLayer, LocalSource, LocalRaster, Style, Tile, VectorScene}};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
 use std::{
@@ -60,9 +60,10 @@ enum Device {
     Wgpu(gpu::Gpu),
     Cuda(CudaRaster),
 }
+enum SceneSource { Vector(VectorScene), Raster(LocalRaster) }
 struct Renderer {
     device: Device,
-    scenes: HashMap<u64, (VectorScene, usize)>,
+    scenes: HashMap<u64, (SceneSource, usize)>,
     buffers: HashMap<u64, Vec<u8>>,
     source_bytes: usize,
 }
@@ -84,18 +85,26 @@ impl Renderer {
     fn render(&mut self, tile: Tile, layers: &[Layer], format: u32) -> Result<Vec<u8>> {
         ensure!((1..=128).contains(&layers.len()), "SDK composition requires 1..128 layers");
         ensure!(format <= 1, "unknown output format; expected PNG=0 or RGBA8=1");
+        let default_style = Style::default();
         let layers = layers.iter().map(|layer| {
             let (scene, _) = self.scenes.get(&layer.scene)
                 .ok_or_else(|| anyhow!("invalid scene handle for this renderer"))?;
-            Ok(CompositeLayer { scene, style: &layer.style, opacity: layer.opacity, blend_mode: layer.blend_mode })
+            let source=match scene {
+                SceneSource::Vector(scene)=>LocalSource::Vector{scene,style:layer.style.as_ref().unwrap_or(&default_style)},
+                SceneSource::Raster(raster)=>{
+                    ensure!(layer.style.is_none(),"raster composition layer must omit vector style");
+                    LocalSource::Raster(raster)
+                }
+            };
+            Ok(LocalCompositeLayer { source, opacity: layer.opacity, blend_mode: layer.blend_mode })
         }).collect::<Result<Vec<_>>>()?;
         let backend = match &mut self.device {
             Device::Cpu => Backend::Cpu,
             Device::Wgpu(device) => Backend::Vulkan(device),
             Device::Cuda(device) => Backend::Cuda(device),
         };
-        if format == 0 { sdk::render_composite_png(tile, &layers, backend) }
-        else { sdk::render_composite_rgba(tile, &layers, backend) }
+        if format == 0 { sdk::render_local_png(tile, &layers, backend) }
+        else { sdk::render_local_rgba(tile, &layers, backend) }
     }
 }
 fn opaque() -> f32 { 1.0 }
@@ -104,7 +113,7 @@ fn opaque() -> f32 { 1.0 }
 struct Layer {
     scene: u64,
     #[serde(default)]
-    style: Style,
+    style: Option<Style>,
     #[serde(default = "opaque")]
     opacity: f32,
     #[serde(default)]
@@ -174,9 +183,29 @@ pub unsafe extern "C" fn rustmap_v1_scene_load(renderer: u64, json: *const u8, l
                 "SDK scene count/source byte limit reached");
             let scene = VectorScene::from_geojson(source)?;
             let id = next_id()?;
-            r.scenes.insert(id, (scene, len));
+            r.scenes.insert(id, (SceneSource::Vector(scene), len));
             r.source_bytes += len;
             unsafe { *out = id; }
+            Ok(())
+        })
+    })
+}
+/// Load a physical local georeferenced RGB(A) Byte raster. This function
+/// is always present; a build without sdk-gdal returns an explicit error.
+/// SAFETY: path must be readable for len bytes, out writable for one u64.
+/// The regions must not overlap.
+#[no_mangle]
+pub unsafe extern "C" fn rustmap_v1_raster_load(renderer:u64,path:*const u8,len:usize,out:*mut u64)->i32 {
+    status(||{
+        ensure!(!out.is_null(),"raster output is null");
+        unsafe{*out=0;}
+        let path=unsafe{text(path,len,32*1024)}?;
+        use_renderer(renderer,|r|{
+            ensure!(r.scenes.len()<MAX_SCENES,"SDK source count limit reached");
+            let raster=LocalRaster::open(path)?;
+            let id=next_id()?;
+            r.scenes.insert(id,(SceneSource::Raster(raster),0));
+            unsafe{*out=id;}
             Ok(())
         })
     })

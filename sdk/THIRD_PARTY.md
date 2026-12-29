@@ -36,3 +36,5 @@ LGPL-2.1-or-later; this is an alternative expression, not a conclusion about
 the chosen release license. Unicode-ident, unicode-normalization and
 unicode-properties declare combined Unicode-3.0 requirements. This metadata
 review is not a complete notice, source-file or platform audit.
+
+- The optional sdk-gdal feature dynamically loads the operator-installed GDAL >=3.7 <4 library and its drivers; this repository does not bundle them. GDAL/PROJ/SQLite and their transitive libraries retain their own licenses. Review target-specific notices before distributing any native GDAL binaries separately.

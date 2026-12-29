@@ -24,6 +24,8 @@ path = "src/main.rs"
 [features]
 default = []
 ai-provider = []
+# Optional in-process GDAL source bridge; dynamically loads the installed library.
+sdk-gdal = []
 
 [dependencies]
 anyhow = "1"
@@ -75,3 +77,8 @@ path = "sdk/examples/render_vector.rs"
 [[example]]
 name = "sdk-embedded-oracle"
 path = "sdk/native/oracle.rs"
+
+[[example]]
+name = "sdk-embedded-raster-oracle"
+path = "sdk/native/raster_oracle.rs"
+required-features = ["sdk-gdal"]

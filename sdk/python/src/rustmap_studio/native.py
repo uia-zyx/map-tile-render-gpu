@@ -37,6 +37,7 @@ def _library(path: str | os.PathLike[str] | None) -> C.CDLL:
         "renderer_destroy": [u64],
         "scene_load": [u64, ptr, size, C.POINTER(u64)],
         "scene_destroy": [u64, u64],
+        "raster_load": [u64, ptr, size, C.POINTER(u64)],
         "render": [u64, u32, u32, u32, u32, ptr, size, C.POINTER(_Buffer)],
         "buffer_copy": [u64, u64, ptr, size],
         "buffer_destroy": [u64, u64],
@@ -101,6 +102,14 @@ class NativeRenderer:
         if len(payload) > 32 * 1024 * 1024:
             raise NativeError("SDK GeoJSON exceeds 32 MiB")
         return self.load_geojson(payload)
+
+    def load_raster_file(self, path: str | os.PathLike[str]) -> int:
+        """Load a native RGB(A) local raster; requires sdk-gdal and libGDAL."""
+        payload = os.fspath(path).encode("utf-8")
+        out = C.c_uint64()
+        with self._lock:
+            self._call("raster_load", self._open(), C.c_char_p(payload), len(payload), C.byref(out))
+        return out.value
 
     def unload(self, scene: int) -> None:
         with self._lock:

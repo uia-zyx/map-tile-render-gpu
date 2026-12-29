@@ -62,4 +62,22 @@ func main(){
     must(os.WriteFile(os.Args[2]+".png",png,0644))
     must(os.WriteFile(os.Args[2]+".rgba",rgba,0644))
     fmt.Println("GO_NATIVE_SDK_OK")
+    if path:=os.Getenv("RUSTMAP_RASTER_FIXTURE");path!="" { rasterSmoke(path,os.Args[2]) }
+}
+
+func rasterSmoke(path,prefix string){
+    local,err:=rustmap.New(rustmap.CPU);must(err);defer local.Close()
+    raster,err:=local.LoadRasterFile(path);must(err)
+    scene,err:=local.LoadGeoJSON([]byte(`{"type":"Point","coordinates":[37.62,54.19]}`));must(err)
+    opacity:=float32(0.9)
+    layers:=[]rustmap.Layer{{Scene:raster,Opacity:&opacity},{Scene:scene,Style:map[string]any{"point":[]float64{1,0,0,1},"radius":8}}}
+    png,err:=local.RenderPNG(12,2476,1311,layers);must(err)
+    rgba,err:=local.RenderRGBA(12,2476,1311,layers);must(err)
+    _,err=local.RenderPNG(12,2476,1311,[]rustmap.Layer{{Scene:raster,Style:map[string]any{"radius":1}}});bad(err)
+    _,err=local.LoadRasterFile(path+".missing");bad(err)
+    must(local.Unload(raster))
+    _,err=local.RenderPNG(12,2476,1311,layers);bad(err)
+    must(os.WriteFile(prefix+".raster.png",png,0644))
+    must(os.WriteFile(prefix+".raster.rgba",rgba,0644))
+    fmt.Println("GO_NATIVE_GDAL_HYBRID_OK")
 }

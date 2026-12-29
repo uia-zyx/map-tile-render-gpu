@@ -25,7 +25,7 @@ with NativeRenderer("cpu") as local:
 
 Use `load_file` to load a local GeoJSON file, `render_rgba` for straight
 RGBA8, and `unload` to release individual indexed scenes. There is no
-HTTP server, subprocess or networking. Multiple local vector layers can
+HTTP server, subprocess or networking. With the optional sdk-gdal build and installed GDAL 3.7–3.x, load georeferenced RGB(A) Byte GeoTIFF/COG or raster MBTiles via `load_raster_file(path)`; raster layers omit vector style and can be blended with vector layers. Multiple local vector layers can
 be composed in paint order. For WGPU/CUDA use an explicitly configured
 physical device and installed kernel as appropriate, not a silent fallback.
 See [SDK scope and ABI](../README.md) for platform/backend limits.

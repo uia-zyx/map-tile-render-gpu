@@ -29,10 +29,14 @@ size_t rustmap_v1_last_error(uint8_t *dst, size_t cap);
 int32_t rustmap_v1_renderer_create(uint32_t backend, uint64_t *out);
 int32_t rustmap_v1_renderer_destroy(uint64_t renderer);
 int32_t rustmap_v1_scene_load(uint64_t renderer, const uint8_t *json, size_t len, uint64_t *out);
+/* Requires an sdk-gdal build and installed GDAL >=3.7 <4.0.
+ * A raster handle is destroyed with scene_destroy. */
+int32_t rustmap_v1_raster_load(uint64_t renderer, const uint8_t *path, size_t len, uint64_t *out);
 int32_t rustmap_v1_scene_destroy(uint64_t renderer, uint64_t scene);
 /* layers_json is a UTF-8 bottom-to-top JSON array of
  * {"scene":1,"style":{...},"opacity":1.0,"blend_mode":"normal"}.
  * "style", "opacity" and "blend_mode" may be omitted for defaults.
+ * For raster handles "style" must be omitted (opacity/blend still valid).
  * Render ordinary 256x256 XYZ tiles; RGBA8 is row-major straight alpha. */
 int32_t rustmap_v1_render(uint64_t renderer, uint32_t z, uint32_t x, uint32_t y,
     uint32_t format, const uint8_t *layers_json, size_t len, RustMapBuffer *out);
