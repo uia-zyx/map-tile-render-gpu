@@ -67,3 +67,163 @@ async fn actual_tegola_two_phase_ipc()->anyhow::Result<()>{
     println!("TEGOLA_RUST_IPC_PASS {}",receipt);
     Ok(())
 }
+
+// Independent unquantized PostGIS fidelity diagnostic, not an encoded
+// round-trip oracle. The private Go staging snapshot is never published
+// before Rust's actual validation; rejected snapshots are diagnostic-only.
+#[cfg(unix)]
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn actual_tegola_unquantized_fidelity()->anyhow::Result<()>{
+    use anyhow::{ensure,Context};
+    use map_tile_render_gpu::{sdk::{Backend,MvtSourceTile,MvtVectorScene,Style,Tile,VectorScene},tegola_project_cache::TegolaProjectCache,mvt_decode::ancestor_tile};
+    use sha2::{Digest,Sha256};
+    use serde_json::{Value,json};
+    use geojson::{GeoJson,Feature,FeatureCollection};
+    use std::{collections::BTreeMap,path::{Path,PathBuf},time::Duration};
+    use tokio::io::{AsyncReadExt,AsyncWriteExt,AsyncBufReadExt};
+    fn sha(bytes:&[u8])->String{Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect()}
+    fn features(g:&GeoJson)->anyhow::Result<&[Feature]>{match g{GeoJson::FeatureCollection(c)=>Ok(&c.features),_=>anyhow::bail!("expected feature collection")}}
+    fn feature_key(f:&Feature)->anyhow::Result<&str>{f.properties.as_ref().and_then(|p|p.get("feature_key")).and_then(Value::as_str).context("missing typed feature key")}
+    fn collection(rows:Vec<Feature>)->GeoJson{GeoJson::FeatureCollection(FeatureCollection{bbox:None,features:rows,foreign_members:None})}
+    fn dimension(f:&Feature)->&'static str{use geojson::Value::*;match f.geometry.as_ref().map(|g|&g.value){
+        Some(Point(_)|MultiPoint(_))=>"point",Some(LineString(_)|MultiLineString(_))=>"line",Some(Polygon(_)|MultiPolygon(_))=>"polygon",_=>"other"}}
+    fn mask(pixels:&[u8])->Vec<bool>{pixels.chunks_exact(4).map(|p|p[3]>0).collect()}
+    fn metrics(a:&[bool],b:&[bool])->Value{
+        let original=a.iter().filter(|v|**v).count();let encoded=b.iter().filter(|v|**v).count();
+        let intersection=a.iter().zip(b).filter(|(x,y)|**x&&**y).count();
+        let union=original+encoded-intersection;
+        json!({"original_pixels":original,"encoded_pixels":encoded,"intersection":intersection,"union":union,
+            "alpha_iou":if union==0{None}else{Some(intersection as f64/union as f64)}})
+    }
+    fn safe_id(s:&str)->String{s.as_bytes().iter().map(|b|format!("{b:02x}")).collect()}
+    async fn private_prepare(socket:&Path,root:&Path,map:&str,target:Tile,anchor:Tile)->anyhow::Result<Vec<u8>>{
+        let reply=tokio::time::timeout(Duration::from_secs(30),async{
+            let mut socket=tokio::net::UnixStream::connect(socket).await?;
+            let mut req=serde_json::to_vec(&json!({"op":"prepare","z":target.z,"x":target.x,"y":target.y}))?;req.push(b'\n');
+            socket.write_all(&req).await?;
+            let mut reader=tokio::io::BufReader::new(socket).take(4097);let mut line=Vec::new();reader.read_until(b'\n',&mut line).await?;
+            ensure!(line.len()<=4096&&line.last()==Some(&b'\n'),"invalid prepare response");
+            Ok::<Value,anyhow::Error>(serde_json::from_slice(&line)?)
+        }).await??;
+        ensure!(reply["ok"].as_bool()==Some(true)&&reply["z"].as_u64()==Some(u64::from(anchor.z))&&reply["x"].as_u64()==Some(u64::from(anchor.x))&&reply["y"].as_u64()==Some(u64::from(anchor.y)),"precision fixture prepare failed");
+        let p=if reply["hit"].as_bool()==Some(true){root.join(map).join(anchor.z.to_string()).join(anchor.x.to_string()).join(anchor.y.to_string())}else{
+            ensure!(reply["prepared"].as_bool()==Some(true),"fixture expected private staging");
+            let token=reply["token"].as_str().context("missing pending token")?;
+            ensure!(token.len()==32&&token.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')),"invalid fixture token");
+            let key=format!(".pending-{map}/{token}.pbf.gz");
+            ensure!(reply["staging_key"].as_str()==Some(key.as_str()),"fixture staged key differs");
+            root.join(key)
+        };
+        let m=std::fs::symlink_metadata(&p)?;ensure!(m.is_file()&&m.len()>0&&m.len()<=2097152,"invalid fixture staged file");
+        let raw=std::fs::read(&p)?;
+        ensure!(reply["sha256"].as_str()==Some(sha(&raw).as_str()),"fixture staged digest differs");
+        Ok(raw)
+    }
+    let Ok(oracle_path)=std::env::var("RUSTMAP_TEGOLA_FIDELITY_ORACLE")else{return Ok(());};
+    let manifest=PathBuf::from(std::env::var("RUSTMAP_TEGOLA_IPC_MANIFEST")?);
+    let root=PathBuf::from(std::env::var("RUSTMAP_TEGOLA_IPC_CACHE")?);
+    let socket=PathBuf::from(std::env::var("RUSTMAP_TEGOLA_IPC_SOCKET")?);
+    let output=PathBuf::from(std::env::var("RUSTMAP_TEGOLA_IPC_OUTPUT")?);
+    std::fs::create_dir_all(&output)?;
+    let input:Value=serde_json::from_slice(&std::fs::read(oracle_path)?)?;
+    let cache=TegolaProjectCache::open(&manifest,&root,&socket)?;
+    let cap=cache.maxzoom();
+    let targets=input["targets"].as_array().context("missing precision targets")?.iter().map(|r|Tile::new(r[0].as_u64().unwrap() as u8,r[1].as_u64().unwrap() as u32,r[2].as_u64().unwrap() as u32)).collect::<Result<Vec<_>,_>>()?;
+    ensure!(targets.len()==2&&targets[0].z==22&&targets[1].z==22&&targets[0].x+1==targets[1].x&&targets[0].y==targets[1].y,"precision fixture must straddle adjacent z22 targets");
+    let warm=std::env::var("RUSTMAP_TEGOLA_IPC_WARM_ONLY").ok().as_deref()==Some("1");
+    let mut report=Vec::new();
+    let mut masks=BTreeMap::<(usize,String,String,String),(Vec<bool>,Vec<bool>)>::new();
+    let mut original_visible=0usize;
+    for (index,target) in targets.iter().copied().enumerate(){
+        let anchor=ancestor_tile(target,target.z.min(cap))?;
+        let (raw,published,rejection)=if warm{
+            match cache.read_ready(target)?{
+                Some(tile)=>(tile.encoded().bytes.clone(),true,None),
+                None=>{report.push(json!({"target":[target.z,target.x,target.y],"anchor":[anchor.z,anchor.x,anchor.y],"published":false,"warm_unavailable":true}));continue;}
+            }
+        }else{
+            // The test alone records private staged bytes to diagnose a
+            // rejected quantization result. The ordinary Rust client still
+            // validates and commits, or aborts, the exact same pending tile.
+            let raw=private_prepare(&socket,&root,cache.map(),target,anchor).await?;
+            match cache.acquire(target).await{
+                Ok(tile)=>{ensure!(tile.encoded().bytes==raw,"published bytes differ from private diagnostic");(raw,true,None)}
+                Err(error)=>{ensure!(cache.read_ready(target)?.is_none(),"rejected precision output was published");(raw,false,Some(error.to_string()))}
+            }
+        };
+        let prefix=format!("target-{index}");
+        std::fs::write(output.join(format!("{prefix}-{}.pbf.gz",if published{"verified"}else{"private-rejected"})),&raw)?;
+        let parsed=MvtSourceTile::from_bytes(anchor,&raw)?;
+        let mut layer_reports=Vec::new();
+        for project_spec in cache.specs(){
+            let spec=&project_spec.layer;let name=&spec.name;
+            let source:GeoJson=serde_json::from_value(input["layers"][name.as_str()].clone())?;
+            let encoded=parsed.decode_layer(spec)?;
+            let originals=features(&source)?;let actuals=features(&encoded)?;
+            let mut by_key=Vec::new();
+            for original in originals{
+                let key=feature_key(original)?;
+                let matching=actuals.iter().filter(|f|feature_key(f).ok()==Some(key)).cloned().collect::<Vec<_>>();
+                let props_match=!matching.is_empty()&&matching.iter().all(|f|f.properties==original.properties);
+                let kinds=matching.iter().map(dimension).collect::<Vec<_>>();
+                let mut selected=spec.clone();
+                selected.filter=Some(serde_json::from_value(json!({"op":"eq","column":"feature_key","value":key}))?);
+                let encoded_scene=MvtVectorScene::from_tile(&parsed,&selected)?;
+                let original_scene=VectorScene::new(collection(vec![original.clone()]))?;
+                let kind=dimension(original);
+                let mut base=Style::default();base.generalize=false;
+                base.fill=if kind=="polygon"{[0.1,0.65,0.8,1.]}else{[0.;4]};
+                base.stroke=if kind=="line"{[0.9,0.2,0.15,1.]}else{[0.;4]};
+                base.width=if kind=="line"{1.5}else{0.};
+                base.point=if kind=="point"{[0.95,0.7,0.1,1.]}else{[0.;4]};
+                base.radius=if kind=="point"{3.}else{0.};
+                let mut modes=vec![("geometry",base.clone())];
+                if kind=="line"||kind=="point"{
+                    let mut styled=base;
+                    if kind=="line"{styled.dash=Some([3.,2.]);}
+                    styled.label=Some(serde_json::from_value(json!({"field":"name","min_zoom":0,"max_zoom":22,"size":12}))?);
+                    modes.push(("label_dash",styled));
+                }
+                let mut comparisons=Vec::new();
+                for (mode,style) in modes{
+                    let reference=original_scene.render_rgba(target,&style,Backend::Cpu)?;
+                    let raster=encoded_scene.render_rgba(target,&style,Backend::Cpu)?;
+                    let a=mask(&reference);let b=mask(&raster);
+                    if mode=="geometry"{original_visible+=a.iter().filter(|v|**v).count();}
+                    let data=metrics(&a,&b);
+                    let base_name=format!("{prefix}-{}-{}-{mode}",safe_id(name),safe_id(key));
+                    std::fs::write(output.join(format!("{base_name}-original.png")),original_scene.render_png(target,&style,Backend::Cpu)?)?;
+                    std::fs::write(output.join(format!("{base_name}-mvt.png")),encoded_scene.render_png(target,&style,Backend::Cpu)?)?;
+                    masks.insert((index,name.to_string(),key.to_owned(),mode.to_owned()),(a,b));
+                    comparisons.push(json!({"mode":mode,"pixels":data}));
+                }
+                by_key.push(json!({"feature_key":key,"original_kind":kind,"encoded_kinds":kinds,"encoded_count":matching.len(),"typed_properties_equal":props_match,"comparisons":comparisons}));
+            }
+            layer_reports.push(json!({"layer":name,"original_count":originals.len(),"encoded_count":actuals.len(),"features":by_key}));
+        }
+        report.push(json!({"target":[target.z,target.x,target.y],"anchor":[anchor.z,anchor.x,anchor.y],"published":published,"diagnostic_only":!published,"rejection":rejection,"sha256":sha(&raw),"bytes":raw.len(),"layers":layer_reports}));
+    }
+    ensure!(warm||original_visible>0,"independent native reference rendered no visible pixels");
+    let mut seams=Vec::new();
+    for ((index,layer,key,mode),(a0,b0))in &masks{
+        if *index!=0{continue;}
+        if let Some((a1,b1))=masks.get(&(1,layer.clone(),key.clone(),mode.clone())){
+            let original_break=(0..256).filter(|&y|a0[y*256+255]!=a1[y*256]).count();
+            let encoded_break=(0..256).filter(|&y|b0[y*256+255]!=b1[y*256]).count();
+            let edge_change=(0..256).filter(|&y|a0[y*256+255]!=b0[y*256+255]||a1[y*256]!=b1[y*256]).count();
+            seams.push(json!({"layer":layer,"feature_key":key,"mode":mode,"original_break_rows":original_break,"encoded_break_rows":encoded_break,"changed_edge_rows":edge_change}));
+        }
+    }
+    let mut parallel=Vec::new();
+    for ((i,layer,key,mode),(a,b)) in &masks{
+        if !key.contains("parallel-a")||mode!="geometry"{continue;}
+        let other=key.replace("parallel-a","parallel-b");
+        if let Some((oa,ob))=masks.get(&(*i,layer.clone(),other.clone(),mode.clone())){
+            parallel.push(json!({"target_index":i,"feature_a":key,"feature_b":other,"original_pair_overlap":metrics(a,oa),"encoded_pair_overlap":metrics(b,ob)}));
+        }
+    }
+    let evidence=json!({"profile":"unquantized-postgis-native-fidelity","cap":cap,"warm_only":warm,"original_visible_pixels":original_visible,"targets":report,"seams":seams,"parallel":parallel});
+    std::fs::write(output.join(if warm{"native-fidelity-warm.json"}else{"native-fidelity.json"}),serde_json::to_vec_pretty(&evidence)?)?;
+    println!("TEGOLA_UNQUANTIZED_FIDELITY {}",evidence);
+    Ok(())
+}
