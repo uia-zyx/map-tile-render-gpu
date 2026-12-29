@@ -75,7 +75,7 @@ try{
  await send('Page.enable');await send('Runtime.enable');
  await send('Page.addScriptToEvaluateOnNewDocument',{source:`window.__tileRequests=[];const original=window.fetch;window.fetch=async(...args)=>{const u=new URL(String(args[0]),location.href);const tracked=/\\/(metatiles|composite)\\/\\d+\\/\\d+\\/\\d+\\.png$/.test(u.pathname);const record=tracked?{url:u.href,status:null,method:args[1]?.method??'GET',body:args[1]?.body??null,partial:null}:null;if(record)window.__tileRequests.push(record);try{const r=await original(...args);if(record){record.status=r.status;record.partial=r.headers.get('x-map-partial');}return r;}catch(e){if(record)record.status=-1;throw e;}};`});
  await viewport(1440,900);
- await navigate('/?lang=ru&workspace=data');
+ await navigate('/?lang=ru&workspace=settings');
  const selector='select[aria-label="Размер группы тайлов"]';
  const openSettings=async()=>{
   await until('!!document.querySelector(".data-project-card .data-advanced")','data settings');
@@ -93,7 +93,7 @@ try{
  await screenshot('metatile-settings');
  async function showMap(span){
   await evaluate('window.__tileRequests=[]');
-  await clickText('.workspace-nav button','Карта и стили');
+  await clickText('.workspace-nav button','Карта');
   await until('Array.from(document.querySelectorAll(".map-chip")).some(x=>x.textContent.includes("Метатайлы '+span+'×'+span+'"))','active metatile chip');
   await until('(()=>{const text=document.querySelector("#tileStatus")?.textContent||"";return /PNG · [1-9][0-9]* получено/.test(text)&&!document.querySelector(".map-tile-error")&&window.__tileRequests.length>0&&window.__tileRequests.every(x=>x.status!==null)})()','actual child PNG rendering');
   await delay(350);
@@ -115,7 +115,7 @@ try{
   assert.ok(childCount>actual.length,{status,actual});
   await screenshot('metatile-'+span+'x'+span);
   console.log('STUDIO METATILE',span,'child PNG',childCount,'expanded groups',actual.length);
-  await clickText('.workspace-nav button','Данные');
+  await clickText('.workspace-nav button','Настройки');
   await openSettings();
  }
  await showMap(2);
@@ -125,7 +125,7 @@ try{
  // The unchanged standard mode stays available, without a group route.
  await select(selector,'1');
  await evaluate('window.__tileRequests=[]');
- await clickText('.workspace-nav button','Карта и стили');
+ await clickText('.workspace-nav button','Карта');
  await until('!!document.querySelector("#tileStatus")?.textContent.match(/PNG · [1-9][0-9]* получено/)','ordinary composite PNG');
  const ordinary=await evaluate('window.__tileRequests');
  assert.ok(ordinary.some(r=>r.status===200&&r.url.includes('/composite/')));

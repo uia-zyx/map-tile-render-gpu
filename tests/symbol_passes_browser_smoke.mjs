@@ -163,14 +163,23 @@ try{
  // Navigation can mount the source tree before its native layer metadata
  // arrives. Wait for the exact visible source, not a folder or placeholder.
  await until("fetch('/api/projects/browserpasses/layers',{cache:'no-store'}).then(r=>r.ok?r.json():[]).then(ls=>Array.isArray(ls)&&ls.some(l=>l.id==='roads'&&l.title==='Crossings'))",'native source metadata ready in Data');
- await until("Array.from(document.querySelectorAll('.source-tree .structure-node')).some(e=>e.textContent.includes('Crossings')&&e.getBoundingClientRect().width>0)",'visible Crossings source row');
- await clickText('.source-tree .structure-node','Crossings');
+ const sourceId=originalProject.sources.find(s=>s.kind==='configured'&&s.layer_id==='roads').id;
+ // The physical source row is now the actual GeoJSON file, not its dependent
+ // thematic alias. Search by that alias, open its physical row and verify
+ // the saved binding and the dependent style before making a second node.
+ await enter('.data-source-search input','Crossings');
+ await until("(()=>{const rows=[...document.querySelectorAll('.source-tree [data-source-physical-kind]')];return rows.length===1&&rows[0].dataset.sourcePhysicalKind==='file'&&rows[0].querySelector('strong')?.textContent==='roads.geojson'&&rows[0].getBoundingClientRect().width>0;})()",'dependent alias finds actual roads GeoJSON physical source');
+ await click('.source-tree [data-source-physical-kind="file"] .structure-node');
+ await until("!!document.querySelector('.source-tree .source-dependents>summary')",'expanded physical source has dependent style list');
+ await click('.source-tree .source-dependents>summary');
+ await until("(()=>{const el=document.querySelector('.source-tree [data-dependent-layer=roads]');return el?.querySelector('strong')?.textContent==='Crossings'&&el.getBoundingClientRect().height>0;})()",'expanded actual Crossings dependent layer');
+ const activeSource=await evaluate("(()=>{const select=document.querySelector('.source-tree .data-group-content select');return select?.value??document.querySelector('.source-tree [data-source-row]')?.dataset.sourceRow;})()");
+ assert.equal(activeSource,sourceId,'physical group selected the exact original configured source binding');
  await until('Array.from(document.querySelectorAll(".source-tree-actions button")).some(b=>b.textContent.includes("Add to map")&&!b.disabled)','quick add source ready');
  await screenshot('workspace-source-tree');
  await clickText('.source-tree-actions button','Add to map');
  await until('document.querySelector(".source-tree-panel")?.textContent.includes("Layer added to draft")','actual draft node added');
  await clickText('.data-structure .structure-footer button','Save data');
- const sourceId=originalProject.sources.find(s=>s.kind==='configured'&&s.layer_id==='roads').id;
  await until("fetch('/api/projects/browserpasses').then(r=>r.json()).then(p=>p.active.nodes.length==="+(originalProject.nodes.length+1)+" && p.active.nodes.at(-1).source_id==="+JSON.stringify(sourceId)+")",'persisted extra node referencing same source');
  await navigate('/studio?project=browserpasses&workspace=map&lang=en');
  await until('document.querySelector(".left-dock").getBoundingClientRect().width==='+resized,'resize survives reload');

@@ -88,7 +88,7 @@ try{
  await until('!document.querySelector(".project-history-dialog")','browser rollback');
  await until('document.body.textContent.includes("Revision restored. Configuration and map refreshed.")','restored notification');
  assert.ok(dialogMessages.some(x=>x.includes('Restore this revision')));
- await viewport(390,844);await navigate('/studio?project=alpha&lang=ru&workspace=data');
+ await viewport(390,844);await navigate('/studio?project=alpha&lang=ru&workspace=settings');
  await until('Array.from(document.querySelectorAll("button")).some(x=>x.textContent.trim()==="История версий")','mobile Russian history button');
  await clickText('button','История версий');
  await until('document.querySelectorAll(".project-history-row").length>=4','Russian revision list');

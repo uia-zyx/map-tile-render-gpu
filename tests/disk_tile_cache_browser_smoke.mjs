@@ -75,14 +75,14 @@ try{
  }
 
  await send('Page.enable');await send('Runtime.enable');await viewport(1440,900);
- await navigate('/studio?project=cache-a&lang=en&workspace=data');
+ await navigate('/studio?project=cache-a&lang=en&workspace=settings');
  await until('!!document.querySelector("[data-testid=project-disk-cache] button")','native cache status');
  await click('.data-project-card .data-advanced > summary');
  await until('document.querySelector("[data-testid=project-disk-cache] button").getBoundingClientRect().height>0','render settings open');
  await screenshot('disk-cache-en');
  await click('[data-testid=project-disk-cache] button');
  await until('document.querySelector("[data-testid=project-disk-cache] [role=status]")?.textContent.includes("Tiles removed:")','clear through UI');
- await viewport(390,844);await navigate('/studio?project=cache-a&lang=ru&workspace=data');
+ await viewport(390,844);await navigate('/studio?project=cache-a&lang=ru&workspace=settings');
  await until('!!document.querySelector("[data-testid=project-disk-cache] button")','Russian cache status');
  await click('.data-project-card .data-advanced > summary');
  await until('document.querySelector("[data-testid=project-disk-cache] button").getBoundingClientRect().height>0','render settings mobile open');
