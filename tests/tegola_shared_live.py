@@ -55,6 +55,44 @@ def rust_test(exp,cache,sock,out,warm=False,reject=False):
     if warm:env['RUSTMAP_TEGOLA_IPC_WARM_ONLY']='1'
     if reject:env['RUSTMAP_TEGOLA_IPC_REJECT']='1'
     subprocess.run(['cargo','test','--locked','--test','tegola_ipc_rust','--','--nocapture'],cwd=ROOT,env=env,check=True)
+def mixed_test(exp,cache,sock,out,n):
+    out.mkdir(parents=True,exist_ok=True)
+    env=os.environ.copy();env.update(RUSTMAP_TEGOLA_IPC_MANIFEST=str(exp/'export.json'),RUSTMAP_TEGOLA_IPC_CACHE=str(cache),RUSTMAP_TEGOLA_IPC_SOCKET=str(sock),RUSTMAP_TEGOLA_IPC_OUTPUT=str(out),RUSTMAP_TEGOLA_IPC_MIXED_CLIENTS=str(n))
+    # A real PG lock, not injected delay or timing assertions on mocks.
+    # Hold it until the Rust warm receipt exists and an actual cold session
+    # is observed waiting for that lock. The old shared permit design can
+    # starve warm reads at four concurrent cold requests.
+    lock=subprocess.Popen(['docker','exec','-i',CONTAINER,'psql','-XAtq','-v','ON_ERROR_STOP=1','-U','postgres','-d','map_test'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
+    child=None
+    before=count()
+    try:
+        lock.stdin.write("BEGIN; LOCK TABLE map_tile_test.tegola_polygons IN ACCESS EXCLUSIVE MODE;\n");lock.stdin.flush()
+        for _ in range(80):
+            if query("SELECT count(*) FROM pg_locks WHERE relation='map_tile_test.tegola_polygons'::regclass AND mode='AccessExclusiveLock' AND granted")=='1':break
+            if lock.poll() is not None:raise AssertionError('fixture lock process failed')
+            time.sleep(.05)
+        else:raise AssertionError('fixture PostgreSQL lock not acquired')
+        child=subprocess.Popen(['cargo','test','--locked','--test','tegola_ipc_rust','actual_tegola_mixed_cold_warm','--','--nocapture'],cwd=ROOT,env=env)
+        deadline=time.monotonic()+15;blocked=False
+        while time.monotonic()<deadline:
+            blocked=blocked or int(query("SELECT count(*) FROM pg_stat_activity WHERE usename='map_reader' AND wait_event_type='Lock'"))>0
+            if blocked and (out/'warm-done.json').is_file():break
+            if child.poll() is not None:raise AssertionError(f'mixed Rust client exited before warm receipt: {child.returncode}')
+            time.sleep(.1)
+        else:raise AssertionError(('warm receipt missing while real cold query blocked',n,blocked))
+        lock.stdin.write("COMMIT;\n\\q\n");lock.stdin.flush();lock.stdin.close()
+        assert lock.wait(timeout=10)==0
+        assert child.wait(timeout=100)==0
+        after=count();assert after-before==n,(n,before,after)
+        report=json.loads((out/'mixed.json').read_text());report.update(source_sql_delta=after-before,real_cold_query_blocked_while_warm=True)
+        (out/'mixed.json').write_text(json.dumps(report,indent=2))
+        print('TEGOLA_ACTUAL_MIXED_COUNTERS',json.dumps(report),flush=True)
+    finally:
+        if lock.poll() is None:
+            try:lock.stdin.write("ROLLBACK;\n\\q\n");lock.stdin.flush();lock.stdin.close();lock.wait(timeout=10)
+            except (OSError,ValueError,subprocess.TimeoutExpired):lock.terminate();lock.wait(timeout=10)
+        if child is not None and child.poll() is None:child.terminate();child.wait(timeout=10)
+
 def proof(cache,meta):
     key=f"{meta['map']}/{Z}/{X}/{Y}";file=cache/key;marker=pathlib.Path(str(file)+'.rms-proof.json')
     raw=file.read_bytes();p=json.loads(marker.read_text())
@@ -119,6 +157,8 @@ def run():
             key,file,raw,p=proof(cache,meta);assert (OUT/'g1'/'validated.pbf.gz').read_bytes()==raw
             assert not rpc(sock,{'op':'prepare','z':23,'x':0,'y':0})['ok']
             assert count()==after
+            for clients in (1,2,4,8):mixed_test(exp,cache,sock,OUT/'mixed'/str(clients),clients)
+            after=count()
         # Warm native reads must require no helper or PostGIS query.
         rust_test(exp,cache,ipc/'first.sock',OUT/'g1',warm=True);assert count()==after
         browser(cache,exp,meta,base);assert count()==after

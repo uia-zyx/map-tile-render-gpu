@@ -261,12 +261,17 @@ impl TegolaProjectCache{
             if let Some(result)=rx.borrow_and_update().clone(){break result.map_err(|e|anyhow::anyhow!(e.to_string()))?;}
             rx.changed().await.context("Tegola cold cache leader interrupted")?;
         };
-        // One caller can retain the leader's already validated typed tile.
-        // Every other caller reads the durable proof and exact same bytes.
-        let first=publication.first.lock().map_err(|_|anyhow::anyhow!("Tegola publication unavailable"))?.take();
-        if let Some(tile)=first{return Ok(tile);}
-        let ready=self.ready_async(target).await?.context("Tegola shared publication disappeared")?;
+        // Every waiter, including the first, rechecks the durable proof.
+        // The shared receipt is not a cache hit on its own: a missing or
+        // replaced file must still fail closed. One caller can retain the
+        // leader's already validated native data only for those exact bytes.
+        let mut ready=self.ready_async(target).await?.context("Tegola shared publication disappeared")?;
         ensure!(ready.encoded.bytes.len()==publication.size&&hash(&ready.encoded.bytes)==publication.digest,"Tegola shared publication digest mismatch");
+        let first=publication.first.lock().map_err(|_|anyhow::anyhow!("Tegola publication unavailable"))?.take();
+        if let Some(tile)=first{
+            ensure!(tile.encoded.bytes==ready.encoded.bytes,"Tegola shared publication bytes changed");
+            ready.validated=tile.validated;
+        }
         Ok(ready)
     }
     async fn acquire_cold(&self,target:Tile)->Result<TegolaProjectTile>{

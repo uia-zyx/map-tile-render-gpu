@@ -67,3 +67,67 @@ async fn actual_tegola_two_phase_ipc()->anyhow::Result<()>{
     println!("TEGOLA_RUST_IPC_PASS {}",receipt);
     Ok(())
 }
+
+/// Actual PostgreSQL cold queries are blocked by a held table lock while
+/// these clients prove that already published warm keys still complete.
+/// The Python fixture releases the lock only after observing the warm receipt.
+#[cfg(unix)]
+#[tokio::test(flavor="multi_thread",worker_threads=8)]
+async fn actual_tegola_mixed_cold_warm()->anyhow::Result<()>{
+    use anyhow::{ensure,Context};
+    use map_tile_render_gpu::{sdk::Tile,tegola_project_cache::{TegolaProjectCache,acquisition_counters}};
+    use sha2::{Digest,Sha256};
+    use std::{path::PathBuf,sync::Arc,time::{Instant,Duration}};
+    let Ok(n)=std::env::var("RUSTMAP_TEGOLA_IPC_MIXED_CLIENTS")else{return Ok(());};
+    let n:usize=n.parse()?;ensure!([1,2,4,8].contains(&n),"invalid client fixture count");
+    let manifest=PathBuf::from(std::env::var("RUSTMAP_TEGOLA_IPC_MANIFEST")?);
+    let root=PathBuf::from(std::env::var("RUSTMAP_TEGOLA_IPC_CACHE")?);
+    let socket=PathBuf::from(std::env::var("RUSTMAP_TEGOLA_IPC_SOCKET")?);
+    let out=PathBuf::from(std::env::var("RUSTMAP_TEGOLA_IPC_OUTPUT")?);
+    std::fs::create_dir_all(&out)?;
+    let cache=Arc::new(TegolaProjectCache::open(&manifest,&root,&socket)?);
+    let warm=Tile::new(18,80008,80008)?;
+    let expected=cache.read_ready(warm)?.context("missing initial warm fixture")?.encoded().bytes.clone();
+    let before=acquisition_counters();
+    let mut cold=Vec::new();
+    for i in 0..n{
+        let target=Tile::new(14,5100+n as u32*16+i as u32,5000)?;
+        ensure!(cache.read_ready(target)?.is_none(),"cold fixture already cached");
+        for _ in 0..2{
+            let c=cache.clone();
+            cold.push(tokio::spawn(async move{
+                let start=Instant::now();let tile=c.acquire(target).await?;
+                ensure!(tile.encoded().anchor==target,"wrong cold anchor");
+                let digest=format!("{:x}",Sha256::digest(&tile.encoded().bytes));
+                Ok::<_,anyhow::Error>((i,start.elapsed().as_secs_f64()*1000.,digest))
+            }));
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut hits=Vec::new();
+    for _ in 0..n{
+        let c=cache.clone();let expected=expected.clone();
+        hits.push(tokio::spawn(async move{
+            let start=Instant::now();let tile=c.acquire(warm).await?;
+            ensure!(tile.encoded().bytes==expected,"warm bytes changed while cold SQL blocked");
+            Ok::<_,anyhow::Error>(start.elapsed().as_secs_f64()*1000.)
+        }));
+    }
+    let mut warm_ms=Vec::new();for task in hits{warm_ms.push(task.await??);}
+    // The test supervisor checks this receipt while it still holds the SQL
+    // table lock, then releases the actual cold queries.
+    std::fs::write(out.join("warm-done.json"),serde_json::to_vec(&warm_ms)?)?;
+    let mut cold_ms=Vec::new();let mut hashes=std::collections::BTreeMap::new();
+    for task in cold{
+        let (i,ms,digest)=task.await??;cold_ms.push(ms);
+        if let Some(prior)=hashes.insert(i,digest.clone()){ensure!(prior==digest,"same-key flight bytes differ");}
+    }
+    let after=acquisition_counters();
+    ensure!(after.cold_started-before.cold_started==n as u64,"unexpected cold SQL leaders");
+    ensure!(after.cold_validated-before.cold_validated==n as u64,"duplicate Rust publication validation");
+    ensure!(after.cold_joined-before.cold_joined==n as u64,"same-key waiter did not coalesce");
+    ensure!(after.warm_hits-before.warm_hits==n as u64,"warm path did not complete as expected");
+    let report=serde_json::json!({"clients":n,"distinct_cold_keys":n,"cold_requests":2*n,"warm_requests":n,"warm_ms":warm_ms,"cold_ms":cold_ms,"cold_started":after.cold_started-before.cold_started,"cold_validated":after.cold_validated-before.cold_validated,"cold_joined":after.cold_joined-before.cold_joined,"warm_hits":after.warm_hits-before.warm_hits});
+    std::fs::write(out.join("mixed.json"),serde_json::to_vec_pretty(&report)?)?;
+    println!("TEGOLA_MIXED_WARM_COLD_PASS {}",report);Ok(())
+}
