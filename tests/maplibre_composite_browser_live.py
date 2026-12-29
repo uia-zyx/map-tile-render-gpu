@@ -52,13 +52,14 @@ def wait_vector(page,reqs,responses,errors,console,failed,root,label):
  # Fail immediately on a visible explicit error/block (not a silent fallback),
  # and preserve real page/network/worker evidence even when ready never arrives.
  try:
-  page.wait_for_function("""document.querySelector('[data-vector-state=ready],[data-vector-state=error],.maplibre-blocked')!==null""",timeout=120000)
+  page.wait_for_function("""document.querySelector('[data-vector-state=ready],[data-vector-state=error]')!==null || !!document.querySelector('.maplibre-blocked button')""",timeout=120000)
   if page.locator('[data-vector-state=ready]').count()!=1:raise AssertionError('vector mode did not become ready')
  except Exception:
   state=page.evaluate("""()=>({state:document.querySelector('[data-vector-state]')?.outerHTML,blocked:document.querySelector('.maplibre-blocked')?.outerHTML,host:!!document.querySelector('.maplibre-host'),canvas:document.querySelector('.maplibre-host canvas')?.outerHTML,mode:document.querySelector('.map-output-switch')?.outerHTML,resources:performance.getEntriesByType('resource').filter(x=>/worker|mvt-composite|MapLibreCanvas/i.test(x.name)).map(x=>({name:x.name,status:x.responseStatus,duration:x.duration}))})""")
-  evidence={'label':label,'state':state,'requests':reqs[-60:],'mvt_responses':[(r.status,r.url) for r in responses[-30:]],'page_errors':errors,'console':console[-70:],'failed_requests':failed[-30:],'server_log':(root/'server.log').read_text()[-16000:]}
+  evidence={'label':label,'state':state,'requests':reqs[-60:],'responses':[(r.status,r.url) for r in responses[-60:]],'page_errors':errors,'console':console[-70:],'failed_requests':failed[-30:],'server_log':(root/'server.log').read_text()[-16000:]}
   (OUT/(label+'-diagnostic.json')).write_text(json.dumps(evidence,ensure_ascii=False,indent=2));print('MAPLIBRE_REAL_FAILURE',json.dumps(evidence,ensure_ascii=False),flush=True)
-  page.screenshot(path=str(OUT/(label+'-diagnostic.png')),timeout=30000)
+  try:page.screenshot(path=str(OUT/(label+'-diagnostic.png')),timeout=30000)
+  except Exception as capture_error:print('DIAGNOSTIC_CAPTURE_FAILURE',str(capture_error))
   raise
 def snapshot(page,selector,name):
  raw=page.locator(selector).screenshot();(OUT/(name+'.png')).write_bytes(raw);return colors(raw)
@@ -68,14 +69,14 @@ with tempfile.TemporaryDirectory() as d:
   browser=pw.chromium.launch(executable_path=os.environ.get('MAP_BROWSER_EXECUTABLE') or shutil.which('google-chrome') or shutil.which('chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader'])
   for w,h,dpr in [(1440,900,1),(390,844,2)]:
    page=browser.new_page(viewport={'width':w,'height':h},device_scale_factor=dpr,accept_downloads=True,locale='ru-RU');reqs=[];responses=[];errors=[];console=[];failed=[]
-   page.on('request',lambda r:reqs.append(r.url));page.on('response',lambda r:responses.append(r) if '/mvt-composite/' in r.url else None);page.on('pageerror',lambda e:errors.append(str(e)));page.on('console',lambda m:console.append([m.type,m.text]));page.on('requestfailed',lambda r:failed.append([r.url,r.failure]))
+   page.on('request',lambda r:reqs.append(r.url));page.on('response',lambda r:responses.append(r));page.on('pageerror',lambda e:errors.append(str(e)));page.on('console',lambda m:console.append([m.type,m.text]));page.on('requestfailed',lambda r:failed.append([r.url,r.failure]))
    page.goto(base+'/studio?project=vector-live&lang=ru');wait_png(page)
    old=snapshot(page,'#map',f'{w}-native-png');assert old['cyan']>100 and (old['magenta']>100 if w>600 else old['green']>100) and (not os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') or old['yellow']>20),old
    before=len(reqs);page.get_by_role('button',name='PBF + JSON',exact=True).click();wait_vector(page,reqs,responses,errors,console,failed,root,str(w))
    new=snapshot(page,'.maplibre-host',f'{w}-maplibre');assert new['cyan']>100 and (new['magenta']>100 if w>600 else new['green']>100) and (not os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') or new['yellow']>20),new
    vector=[u for u in reqs[before:] if '/mvt-composite/' in u];assert vector and all('layers=left%2Cright' in u for u in vector),vector
    assert not any('/mvt/' in u or '/tiles/' in u or '/composite/' in u for u in reqs[before:] if '/mvt-composite/' not in u),reqs[before:]
-   nonempty=[r for r in responses if r.status==200 and len(r.body())>0];assert nonempty
+   nonempty=[r for r in responses if '/mvt-composite/' in r.url and r.status==200 and len(r.body())>0];assert nonempty
    raw=next(r.body() for r in nonempty if b'l_6c656674' in r.body() and b'l_7269676874' in r.body());assert b'NEVER_AGGREGATE_ATTRIBUTE' not in raw;assert all(b'never expose' not in r.body() for r in nonempty)
    (OUT/f'{w}-actual.pbf').write_bytes(raw)
    with page.expect_download() as downloaded:page.get_by_role('button',name='Скачать стиль JSON').click()
