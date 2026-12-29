@@ -358,7 +358,7 @@ fn page_entry(raw:&[u8])->Option<(u8,PagedEntry)>{
 fn parse_paged_manifest(raw:&[u8])->Option<PagedManifest>{
     if raw.get(8..14)!=Some(PAGED_MAGIC.as_slice())||raw.len()>32*1024{return None;}
     let m: PagedManifest=serde_json::from_slice(raw.get(14..)?).ok()?;
-    if !matches!(m.tag,1|2)||m.pages.is_empty()||m.pages.len()>PAGED_MAX_PAGES{return None;}
+    if !matches!(m.tag,1|2)||m.pages.len()>PAGED_MAX_PAGES{return None;}
     let mut rows=0usize;let mut bytes=0usize;
     for p in &m.pages{
         if p.rows==0||p.rows>8000||p.bytes as usize>BLOCK_BYTES+8||p.bytes<16||!p.bounds.iter().all(|v|v.is_finite())||p.bounds[0]>p.bounds[2]||p.bounds[1]>p.bounds[3]{return None;}
@@ -747,7 +747,7 @@ impl ParentCache{
     }
     fn selected_strict(&self,key:&Key,block:Arc<Vec<u8>>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>,split:bool)->Result<StrictSelection,StrictParentError>{
         let result=block.get(8..).ok_or("native_block_invalid").and_then(|b|read_result(b,bbox,key.bbox()==bbox,selection));
-        let at=self.ready(key,&block,if result.is_err(){Some("child_exact_query")}else{None}).ok_or(StrictParentError::Unavailable)?;
+        let at=self.ready(key,&block,if result.is_err(){Some("native_membership_unproven")}else{None}).ok_or(StrictParentError::Unavailable)?;
         match result{
             Ok((j,count))=>{self.geometry_proofs.fetch_add(count as u64,Ordering::Relaxed);self.hits.fetch_add(1,Ordering::Relaxed);if split{self.adaptive_hits.fetch_add(1,Ordering::Relaxed);}Ok((j,at,block,None))}
             Err(reason)=>{self.fallback.fetch_add(1,Ordering::Relaxed);Err(membership_failure(reason,block.len()))}
@@ -845,13 +845,20 @@ impl ParentCache{
                 state.0=Some(tag);state.2+=entry.bytes as usize;state.1.push(entry);Ok(())
             }
         }).await;
-        if let Err(e)=result{let reason=failure_reason(&e);self.reject(manifest,reason);
+        let summary=match result{Ok(summary)=>summary,Err(e)=>{let reason=failure_reason(&e);self.reject(manifest,reason);
+            if reason=="feature_budget"{self.record_density(manifest).await;}
             if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&l.cfg.id),parent_zoom=base.parent.z,reason,"strict_parent_paged_rejected");}
             return None;
-        }
-        let (tag,entries,_)=Arc::try_unwrap(pages).ok()?.into_inner().ok()?;
+        }};
+        let (page_tag,entries,_)=Arc::try_unwrap(pages).ok()?.into_inner().ok()?;
         if super::source_cache::managed_regional_generation(l).as_deref()!=Some(generation.as_str())||disk.revision(&manifest.prefix)!=Some(manifest.revision){return None;}
-        let tag=tag?;let mut raw=at.to_le_bytes().to_vec();raw.extend(PAGED_MAGIC);
+        // A successful summary is issued only after the authoritative readonly
+        // transaction commits. Empty pages mean covered-empty iff the source
+        // explicitly confirms zero rows in the supported native SRID.
+        let tag=match summary.native_srid{4326=>1,3857=>2,_=>return None};
+        let count=entries.iter().try_fold(0usize,|sum,p|sum.checked_add(p.rows as usize))?;
+        if count!=summary.rows||page_tag.is_some_and(|t|t!=tag)||page_tag.is_none()!=entries.is_empty()||(summary.rows==0&&summary.wire_bytes!=0){return None;}
+        let mut raw=at.to_le_bytes().to_vec();raw.extend(PAGED_MAGIC);
         let manifest_data=PagedManifest{tag,pages:entries};raw.extend(serde_json::to_vec(&manifest_data).ok()?);
         parse_paged_manifest(&raw)?;
         let raw=Arc::new(raw);
@@ -859,7 +866,7 @@ impl ParentCache{
         if super::source_cache::managed_regional_generation(l).as_deref()!=Some(&generation){return None;}
         let result=self.insert_ram(manifest,raw)?;
         self.cooldown.lock().unwrap().accept(manifest);self.complete.fetch_add(1,Ordering::Relaxed);
-        if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&l.cfg.id),parent_zoom=base.parent.z,padding=base.padding,pages=manifest_data.pages.len(),rows=manifest_data.pages.iter().map(|p|u64::from(p.rows)).sum::<u64>(),bytes=manifest_data.pages.iter().map(|p|u64::from(p.bytes)).sum::<u64>(),"strict_parent_paged_published");}
+        if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&l.cfg.id),parent_zoom=base.parent.z,padding=base.padding,pages=manifest_data.pages.len(),rows=summary.rows,wire_bytes=summary.wire_bytes,bytes=manifest_data.pages.iter().map(|p|u64::from(p.bytes)).sum::<u64>(),"strict_parent_paged_published");}
         Some(result)
     }
     async fn selected_paged(&self,key:&Key,raw:Arc<Vec<u8>>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>,_tile_zoom:u8)->Result<StrictSelection,StrictParentError>{
@@ -1024,39 +1031,41 @@ impl ParentCache{
             let mut ready=splits.ready.iter().filter(|k|k.parent.z<tile.z).cloned().collect::<Vec<_>>();
             ready.sort_by_key(|k|(std::cmp::Reverse(k.parent.z),k.padding));
             if let Some(result)=self.ready_strict_raw(&ready,bbox,selection).await{match result{Ok(v)=>return Ok(v),Err(e)=>{ready_failure.get_or_insert(e);}}}
+            if let Some(result)=self.ready_paged(&ready,bbox,selection,tile.z).await{match result{Ok(v)=>return Ok(v),Err(e)=>{ready_failure.get_or_insert(e);}}}
             if let Some(e)=ready_failure{return Err(e);}
-            // True cold miss: the persisted logical anchor remains mandatory.
-            // Recheck the full key inside the coalesced build to catch races.
-            match self.strict_obtain(app,idx,&key).await{
-                Ok(raw)=>return self.selected_strict(&key,raw,bbox,selection,false),
+            // True cold miss: one complete streaming data query for the
+            // configured logical parent, not a capped raw probe followed by
+            // another compact probe and then the same paged query.
+            let manifest=paged_manifest_key(&key).ok_or(StrictParentError::Ineligible)?;
+            match self.strict_obtain_mode(app,idx,&manifest,Some(&key)).await{
+                Ok(raw)=>return self.selected_paged(&manifest,raw,bbox,selection,tile.z).await,
                 Err(StrictParentError::Dense)=>{},
                 Err(e)=>return Err(e),
             }
-            // The historical 1200px parent halo is often much larger
-            // than a high-zoom query. A density marker permits a compact
-            // *same-anchor* complete block first. Never weaken the full
-            // geometry or child membership proof. If the smallest covering
-            // halo is dense, all larger variants would also be dense.
+            // Only a proven dense full anchor permits a second covering
+            // query. Prefer a compact same-anchor halo covering all strict
+            // descendant zooms, not just the current viewport, when possible.
             let compact=self.strict_compact(app,idx,&key,bbox);
             let mut ready_failure=None;
             if let Some(result)=self.ready_strict_raw(&compact,bbox,selection).await{match result{Ok(v)=>return Ok(v),Err(e)=>ready_failure=Some(e)}}
-            // Check complete paged variants across the same anchor before
-            // any new compact SQL. A z15 page set can serve z16–22 safely.
-            let mut paged=compact.clone();paged.push(key.clone());
-            if let Some(result)=self.ready_paged(&paged,bbox,selection,tile.z).await{match result{Ok(v)=>return Ok(v),Err(e)=>{ready_failure.get_or_insert(e);}}}
+            if let Some(result)=self.ready_paged(&compact,bbox,selection,tile.z).await{match result{Ok(v)=>return Ok(v),Err(e)=>{ready_failure.get_or_insert(e);}}}
             if let Some(e)=ready_failure{return Err(e);}
-            if let Some(shard)=compact.first(){
-                if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&app.layers[idx].cfg.id),tile_zoom=tile.z,parent_zoom=shard.parent.z,padding=shard.padding,key_id=super::observability::opaque_cache_key(shard),"strict_parent_compact");}
-                match self.strict_obtain(app,idx,shard).await{
-                    Ok(raw)=>return self.selected_strict(shard,raw,bbox,selection,true),
+            let c=self.config.ok_or(StrictParentError::Ineligible)?;
+            let halo=(PADDING/2f64.powi(i32::from(c.strict_min.saturating_sub(c.strict_anchor)))).ceil() as u16;
+            let canonical=compact.iter().find(|k|k.padding>=halo).or_else(||compact.first());
+            let mut tried=None;
+            if let Some(base)=canonical{
+                tried=Some(base.clone());
+                let manifest=paged_manifest_key(base).ok_or(StrictParentError::Ineligible)?;
+                if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&app.layers[idx].cfg.id),tile_zoom=tile.z,parent_zoom=base.parent.z,padding=base.padding,key_id=super::observability::opaque_cache_key(base),"strict_parent_compact");}
+                match self.strict_obtain_mode(app,idx,&manifest,Some(base)).await{
+                    Ok(raw)=>return self.selected_paged(&manifest,raw,bbox,selection,tile.z).await,
                     Err(StrictParentError::Dense)=>{},
                     Err(e)=>return Err(e),
                 }
             }
-            // Dense compact anchor: stream the complete same-parent source
-            // into bounded pages. No query for the requested child tile.
-            let base=compact.first().unwrap_or(&key);
-            if let Some(manifest)=paged_manifest_key(base){
+            if let Some(base)=compact.first().filter(|k|tried.as_ref()!=Some(*k)){
+                let manifest=paged_manifest_key(base).ok_or(StrictParentError::Ineligible)?;
                 match self.strict_obtain_mode(app,idx,&manifest,Some(base)).await{
                     Ok(raw)=>return self.selected_paged(&manifest,raw,bbox,selection,tile.z).await,
                     Err(StrictParentError::Dense)=>{},
@@ -1066,12 +1075,12 @@ impl ParentCache{
             let splits=self.managed_splits(app,idx,tile,&key,bbox);
             let ready=splits.ready.iter().filter(|k|k.parent.z<tile.z).cloned().collect::<Vec<_>>();
             if let Some(result)=self.ready_strict_raw(&ready,bbox,selection).await{return result;}
-            // Only deterministic coarser INTERNAL covering subdivisions.
-            // Never execute the requested child SQL or concatenate partial
-            // coverage. Every selected complete block proves original rows.
+            if let Some(result)=self.ready_paged(&ready,bbox,selection,tile.z).await{return result;}
+            // Internal complete covering subdivisions only, never child SQL.
             for shard in splits.query.into_iter().filter(|k|k.parent.z<tile.z&&contains(k.bbox(),bbox)).take(3){
-                match self.strict_obtain(app,idx,&shard).await{
-                    Ok(raw)=>return self.selected_strict(&shard,raw,bbox,selection,true),
+                let manifest=paged_manifest_key(&shard).ok_or(StrictParentError::Ineligible)?;
+                match self.strict_obtain_mode(app,idx,&manifest,Some(&shard)).await{
+                    Ok(raw)=>return self.selected_paged(&manifest,raw,bbox,selection,tile.z).await,
                     Err(StrictParentError::Dense)=>{},
                     Err(e)=>return Err(e),
                 }
@@ -1585,6 +1594,22 @@ impl ParentCache{
         assert!(disk.store(prefix.clone(),0,page,Arc::new(build(data("replacement"),at).unwrap())).await);
         assert!(matches!(c.selected_paged(&manifest,published.clone(),bbox,None,20).await,Err(StrictParentError::Unavailable)));
         assert!(disk.refresh(prefix).await.is_ok());assert!(c.selected_paged(&manifest,published,bbox,None,20).await.is_err());
+    }
+    #[tokio::test]
+    async fn committed_empty_paged_manifest_is_a_complete_durable_selection(){
+        let dir=tempfile::tempdir().unwrap();
+        let disk=ParentDisk::test_open(dir.path().join("empty-pages"),u64::MAX,Duration::from_secs(30));
+        let c=ParentCache::new(CacheBudget::new(16*MIB),Some(Settings::parse("14",22,Duration::from_secs(30)).unwrap()),Some(disk.clone()),None);
+        let tile=Tile::new(14,9904,5245).unwrap();let prefix=parent_vector_disk::source_prefix(Some("empty-pages"),&[95;32]);
+        let mut base=key(prefix.clone(),1,0,tile);base.name.truncate(base.name.len()-4);base.name.push_str(".managed.bin");
+        let manifest=paged_manifest_key(&base).unwrap();let bbox=tile.lonlat_bounds(0.);
+        assert!(c.ready_paged(&[base.clone()],bbox,None,20).await.is_none());
+        let mut bytes=parent_vector_disk::now_ms().unwrap().to_le_bytes().to_vec();bytes.extend(PAGED_MAGIC);
+        bytes.extend(serde_json::to_vec(&PagedManifest{tag:2,pages:Vec::new()}).unwrap());
+        assert!(parse_paged_manifest(&bytes).is_some());
+        assert!(disk.store(prefix.clone(),0,manifest.name.clone(),Arc::new(bytes)).await);
+        let(j,_,_,guard)=c.ready_paged(&[base],bbox,None,20).await.unwrap().unwrap();
+        let GeoJson::FeatureCollection(features)=j else{panic!()};assert!(features.features.is_empty()&&guard.is_none());
     }
     #[tokio::test]
     async fn dense_paged_selection_preserves_all_rows_and_holds_native_reservation(){

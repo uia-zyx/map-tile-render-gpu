@@ -956,12 +956,21 @@ pub async fn postgis_overview_data(dsn:&str,table:&TableRef,bbox:[f64;4],filter:
 pub async fn postgis_parent_data(dsn:&str,table:&str,geom:&str,bbox:[f64;4],catalog_filter:Option<(&TableRef,Option<&FilterExpr>)>)->Result<PostgisTileData>{
     postgis_geojson_impl(dsn,table,geom,bbox,catalog_filter,None,None,true,None,None,None,false).await
 }
+/// Completion witness for a successfully committed native parent read.
+/// Zero rows is an authoritative empty parent, not a missing cache block.
+/// Callers must never publish a complete manifest before receiving this.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ParentPageSummary {
+    pub native_srid:i32,
+    pub rows:usize,
+    pub wire_bytes:usize,
+}
 /// A dense immutable parent is streamed in bounded complete pages instead
 /// of increasing the ordinary per-tile/JSON limit. The callback owns at
 /// most one page; it must persist each page before accepting the next.
 /// A successful return proves cursor exhaustion and transaction commit.
 /// No child BBOX, clipping, pagination OFFSET, or feature truncation.
-pub async fn postgis_parent_pages<F,Fut>(dsn:&str,table:&TableRef,bbox:[f64;4],filter:Option<&FilterExpr>,mut accept:F)->Result<()>
+pub async fn postgis_parent_pages<F,Fut>(dsn:&str,table:&TableRef,bbox:[f64;4],filter:Option<&FilterExpr>,mut accept:F)->Result<ParentPageSummary>
 where F:FnMut(PostgisTileData)->Fut,Fut:std::future::Future<Output=Result<()>>{
     use crate::source_failure::{driver_failure,DriverPhase};
     const TOTAL_FEATURES:i64=100_000;
@@ -1030,9 +1039,9 @@ where F:FnMut(PostgisTileData)->Fut,Fut:std::future::Future<Output=Result<()>>{
         stage.finish("ok");
         tx.commit().await.map_err(|e|driver_failure(e,DriverPhase::Query,"parent page transaction completion failed"))?;
         tracing::debug!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),operation="parent_pages",selected_features=count,selected_bytes=total,"postgis_parent_pages");
-        Ok::<(),anyhow::Error>(())
+        Ok::<ParentPageSummary,anyhow::Error>(ParentPageSummary{native_srid:srid,rows:count,wire_bytes:total})
     }).await;
-    match result{Ok(Ok(()))=>{lease.recycle(deadline).await;Ok(())},Ok(Err(e))=>Err(e),Err(_)=>Err(SourceFailure(SourceFailureKind::QueryTimeout).into())}
+    match result{Ok(Ok(summary))=>{lease.recycle(deadline).await;Ok(summary)},Ok(Err(e))=>Err(e),Err(_)=>Err(SourceFailure(SourceFailureKind::QueryTimeout).into())}
 }
 /// A complete overview block still selects by original native geometry and
 /// carries original EWKB for membership proofs. Only renderer output is the
@@ -2079,7 +2088,7 @@ mod tests {
         let filter=FilterExpr::Eq{column:"kind".into(),value:serde_json::json!("building")};
         let sink=Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));let received=sink.clone();
         let start=std::time::Instant::now();
-        postgis_parent_pages(&dsn,&table,bbox,Some(&filter),move|page|{
+        let summary=postgis_parent_pages(&dsn,&table,bbox,Some(&filter),move|page|{
             let received=received.clone();async move{
                 let GeoJson::FeatureCollection(c)=page.geojson else{panic!("collection required")};
                 assert!(!c.features.is_empty()&&c.features.len()<=4000);
@@ -2088,6 +2097,7 @@ mod tests {
                 for f in c.features{out.push(Sha256::digest(serde_json::to_vec(&f).unwrap()).to_vec());}Ok(())
             }
         }).await.unwrap();
+        assert_eq!(summary,ParentPageSummary{native_srid:3857,rows:new.0,wire_bytes:new.1});
         let mut got=Arc::try_unwrap(sink).unwrap().into_inner().unwrap();got.sort_unstable();assert_eq!(got,new.2);
         println!("PARENT_PAGE_CALLBACK_PARITY rows={} ms={:.3}",got.len(),start.elapsed().as_secs_f64()*1000.);
         // More than 100k actual indexed features: count sentinel is
@@ -2099,7 +2109,9 @@ mod tests {
         assert_eq!(called.load(std::sync::atomic::Ordering::Relaxed),0,"overflow must not emit pages");
         println!("PARENT_PAGE_SENTINEL_PASS callbacks=0 ms={:.3}",start.elapsed().as_secs_f64()*1000.);
         let empty=FilterExpr::Eq{column:"kind".into(),value:serde_json::json!("missing")};
-        postgis_parent_pages(&dsn,&table,bbox,Some(&empty),|_|async{Err(anyhow::anyhow!("empty parent emitted a row"))}).await.unwrap();
+        let summary=postgis_parent_pages(&dsn,&table,bbox,Some(&empty),|_|async{Err(anyhow::anyhow!("empty parent emitted a row"))}).await.unwrap();
+        assert_eq!(summary,ParentPageSummary{native_srid:3857,rows:0,wire_bytes:0});
+        println!("PARENT_PAGE_EMPTY_COMMIT_PASS native_srid={} rows={} bytes={}",summary.native_srid,summary.rows,summary.wire_bytes);
         // Compare actual same-query clients under parallel pressure. A/B
         // alternates on the same hosted fixture; no speed claim from SQL
         // plan shape alone. Every worker must reproduce the same digest.
@@ -2112,7 +2124,7 @@ mod tests {
                 let mut times=Vec::new();
                 for task in tasks{let result=task.await.unwrap();assert_eq!(result.0,new.0);assert_eq!(result.1,new.1);assert_eq!(result.2,new.2);times.push(result.3);}
                 times.sort_by(f64::total_cmp);
-                reports.push((start.elapsed().as_secs_f64()*1000.,times[times.len()/2],times[(times.len()-1)*95/100]));
+                reports.push((start.elapsed().as_secs_f64()*1000.,times[times.len()/2],times[(times.len()*95).div_ceil(100)-1]));
             }
             println!("PARENT_PAGE_PROJECTION_BENCH workers={workers} legacy_wall_ms={:.3} legacy_p50={:.3} legacy_p95={:.3} optimized_wall_ms={:.3} optimized_p50={:.3} optimized_p95={:.3}",reports[0].0,reports[0].1,reports[0].2,reports[1].0,reports[1].1,reports[1].2);
         }
