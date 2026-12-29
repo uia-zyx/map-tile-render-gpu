@@ -369,6 +369,7 @@ jobs:
       - run: |
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
           curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["backend"]=="cpu" and not x["hardware_confirmed"]'
+          curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin)["postgis_query_cache"]["parent"]; assert not p["enabled"] and not p["disk"].get("packed_enabled",False); print("PACKED_AUTO_GENERIC_OFF_PASS")'
           curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; v=json.load(sys.stdin)["postgis_query_cache"]["parent"]["local_geos_version"]; assert v and v[0]==3 and 11<=v[1]<=14; print("Docker native GEOS C API:",v)'
           curl -fsS localhost:8080/ai/style/status | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["feature_compiled"] and not x["enabled"]'
           docker compose exec -T renderer sh -c 'test -w /app/projects && test -w /app/store/symbols && test -w /app/store/cache && command -v glxinfo'
@@ -427,7 +428,7 @@ jobs:
           curl -fsS --cacert "$RUNNER_TEMP/rustmap-local-ca.crt" https://localhost:8443/healthz >/dev/null
           "${dc[@]}" exec -T https cat /data/caddy/pki/authorities/local/root.crt | cmp - "$RUNNER_TEMP/rustmap-local-ca.crt"
           python3 tools/start_renderer.py --https --stop
-      - name: Actual optional packed Compose build and runtime
+      - name: Actual automatic packed Compose build and explicit disable
         shell: bash
         run: |
           set -euo pipefail
@@ -437,16 +438,18 @@ jobs:
           export MAP_POSTGIS_QUERY_CACHE_EPOCH=packed-compose-proof
           export MAP_POSTGIS_PARENT_DISK_DIR=/app/store/cache/packed-compose-proof
           export MAP_POSTGIS_PARENT_DISK_MAX_MIB=unlimited
-          # Original default image must reject an enabled runtime with no compiled feature.
+          # Explicitly disabled build must reject a forced runtime without the codec.
+          export MAP_POSTGIS_PARENT_PACKED=0
+          docker compose --profile cpu build renderer-cpu
           if timeout 30s docker compose --profile cpu run --rm --no-deps -T -e MAP_POSTGIS_PARENT_PACKED=1 renderer-cpu > "$RUNNER_TEMP/packed-disabled-proof.log" 2>&1; then
             echo "Unexpected startup using default non-packed build"; exit 1
           fi
           grep -q 'experimental packed pages require feature' "$RUNNER_TEMP/packed-disabled-proof.log"
-          export MAP_POSTGIS_PARENT_PACKED=1
+          unset MAP_POSTGIS_PARENT_PACKED
           docker compose --profile cpu build renderer-cpu
           docker compose --profile cpu up -d --no-deps --force-recreate renderer-cpu
           for i in {1..30}; do curl -fsS localhost:8080/healthz >/dev/null && break; sleep 1; done
-          curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin)["postgis_query_cache"]["parent"]; assert p["disk"]["packed_enabled"] and p["interactive_policy"]=="strict" and p["strict_anchor"]==14; print("PACKED_COMPOSE_OPT_IN_PASS")'
+          curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin)["postgis_query_cache"]["parent"]; assert p["disk"]["packed_enabled"] and p["interactive_policy"]=="strict" and p["strict_anchor"]==14; print("PACKED_COMPOSE_AUTO_PASS")'
           export MAP_POSTGIS_PARENT_PACKED=0
           docker compose --profile cpu up -d --no-deps --no-build --force-recreate renderer-cpu
           for i in {1..30}; do curl -fsS localhost:8080/healthz >/dev/null && break; sleep 1; done

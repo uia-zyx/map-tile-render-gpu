@@ -448,7 +448,7 @@ impl ParentCache{
         let disk=if let Some(c)=config{
             let epoch=std::env::var("MAP_POSTGIS_QUERY_CACHE_EPOCH").unwrap_or_default();
             anyhow::ensure!(!epoch.is_empty(),"persistent parent blocks require MAP_POSTGIS_QUERY_CACHE_EPOCH (source revision)");
-            ParentDisk::configured(c.ttl)?
+            ParentDisk::configured(c.ttl,c.strict)?
         }else{None};
         if config.is_some_and(|c|c.strict){anyhow::ensure!(disk.as_ref().is_some_and(|d|d.managed_unlimited()),"strict parent policy requires managed unlimited disk");}
         if !public&&std::env::var("MAP_POSTGIS_PARENT_PACKED").as_deref()==Ok("1"){anyhow::ensure!(cfg!(feature="packed-parent-cache")&&config.is_some_and(|c|c.strict)&&disk.as_ref().is_some_and(|d|d.packed_enabled()),"experimental packed pages require feature, strict policy and managed unlimited disk");}

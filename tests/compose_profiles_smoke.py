@@ -31,7 +31,7 @@ env.pop("MAP_PARENT_CACHE_HOST_DIR",None)
 env.pop("COMPOSE_PROFILES",None)
 env.pop("COMPOSE_PROJECT_NAME",None)
 env.pop("IMPORT_MODE",None)
-env["MAP_POSTGIS_PARENT_PACKED"]="0"
+env.pop("MAP_POSTGIS_PARENT_PACKED",None)
 # Non-secret dummy interpolation values. Compose config does not create paths.
 env.update(OSM_PBF="C:/GIS with spaces/region.osm.pbf",POSTGRES_PASSWORD="compose-config-only",MAP_READER_PASSWORD="compose-config-only-password",MAP_CUDA_IMAGE="map-cuda-smoke:test",MAP_CPU_THREADS="3")
 
@@ -132,8 +132,8 @@ def validate(root_dir,example):
         assert any(v["target"]=="/app/projects" for v in renderer["volumes"])
     for service,spec in all_services.items():
         if not service.startswith("renderer"):continue
-        assert spec["build"]["args"]["MAP_POSTGIS_PARENT_PACKED"]=="0",(service,spec["build"])
-        assert environment(spec)["MAP_POSTGIS_PARENT_PACKED"]=="0",service
+        assert spec["build"]["args"]["MAP_POSTGIS_PARENT_PACKED"]=="auto",(service,spec["build"])
+        assert environment(spec)["MAP_POSTGIS_PARENT_PACKED"]=="auto",service
         actual=environment(spec)
         for key in ("MAP_POSTGIS_AUTO_BATCH","MAP_POSTGIS_PARENT_ZOOM","MAP_POSTGIS_PARENT_MAX_ZOOM","MAP_POSTGIS_PARENT_TTL_SECS",
                     "MAP_POSTGIS_PARENT_DISK_DIR","MAP_POSTGIS_PARENT_DISK_MAX_MIB","MAP_RENDER_MAX_ACTIVE","MAP_RENDER_MAX_QUEUED"):
@@ -151,16 +151,17 @@ def validate(root_dir,example):
             mount=mounts["/generations"]
             assert mount["type"]=="bind" and Path(mount["source"])==root_dir/"store/generations"
             assert mount["read_only"] and not mount["bind"].get("create_host_path",False)
-    env["MAP_POSTGIS_PARENT_PACKED"]="1"
     try:
-        opt_in=config(file,"--profile","*")["services"]
-        for service,spec in opt_in.items():
-            if service.startswith("renderer"):
-                assert spec["build"]["args"]["MAP_POSTGIS_PARENT_PACKED"]=="1",service
-                assert environment(spec)["MAP_POSTGIS_PARENT_PACKED"]=="1",service
-            else:
-                assert "MAP_POSTGIS_PARENT_PACKED" not in environment(spec),service
-    finally:env["MAP_POSTGIS_PARENT_PACKED"]="0"
+        for mode in ("0","1"):
+            env["MAP_POSTGIS_PARENT_PACKED"]=mode
+            overridden=config(file,"--profile","*")["services"]
+            for service,spec in overridden.items():
+                if service.startswith("renderer"):
+                    assert spec["build"]["args"]["MAP_POSTGIS_PARENT_PACKED"]==mode,service
+                    assert environment(spec)["MAP_POSTGIS_PARENT_PACKED"]==mode,service
+                else:
+                    assert "MAP_POSTGIS_PARENT_PACKED" not in environment(spec),service
+    finally:env.pop("MAP_POSTGIS_PARENT_PACKED",None)
     cpu=all_services["renderer-cpu"]
     assert environment(cpu)["MAP_RENDERER"]=="cpu"
     assert environment(cpu)["MAP_REQUIRE_HARDWARE_GPU"]=="0"

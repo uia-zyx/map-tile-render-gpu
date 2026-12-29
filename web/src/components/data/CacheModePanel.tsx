@@ -34,7 +34,7 @@ export function CacheModePanel({prefix,health,editable,onChanged,onClear}:{prefi
    </label>
    {status&&<span className="tag">{ru?'Активный режим: ':'Active mode: '}{modeLabel(status.effective)}</span>}
    {status&&!status.available&&<small>{!status.managed?(ru?'Нет управляемого источника для компактного кеша.':'No managed source eligible for compact cache.'):
-    (ru?'Для компактного режима включите MAP_POSTGIS_PARENT_PACKED=1 и пересоберите renderer. Нужен строгий кеш без квоты.':'Enable MAP_POSTGIS_PARENT_PACKED=1 and rebuild renderer. Strict unlimited cache required.')}</small>}
+    !status.compiled?(ru?'Сборка без кодека. Пересоберите renderer с MAP_POSTGIS_PARENT_PACKED=auto.':'Codec not compiled. Rebuild renderer with MAP_POSTGIS_PARENT_PACKED=auto.'):(ru?'Сервер отключил компактный режим или нет строгого кеша без квоты. Проверьте MAP_POSTGIS_PARENT_PACKED=auto.':'Server disabled compact mode or lacks strict unlimited cache. Check MAP_POSTGIS_PARENT_PACKED=auto.')}</small>}
    {status?.available&&<small title={ru?'Существующие исходные страницы не преобразуются автоматически; при повреждении используется обычный кеш.':'Existing raw pages are not backfilled automatically; damaged packed data falls back to raw.'}>{ru?'Без удаления данных · z20–22 · больше места на диске':'No data deleted · z20–22 · more disk space'}</small>}
    {notice&&<small role="status">{notice}</small>}
    {parent&&<><span className="tag">{parent.enabled?(ru?'Векторный диск включён':'Vector disk enabled'):(ru?'Векторный кеш выключен':'Vector cache off')}{parent.strict_anchor!=null?' · z'+parent.strict_anchor:''}</span>
