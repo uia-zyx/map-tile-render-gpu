@@ -1,0 +1,109 @@
+name: Windows native SDK portable bundle
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - sdk/**
+      - src/**
+      - tests/sdk_native.rs
+      - tests/sdk_ffi.rs
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/sdk-windows-native.yml
+  pull_request:
+    paths:
+      - sdk/**
+      - src/**
+      - tests/sdk_native.rs
+      - tests/sdk_ffi.rs
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/sdk-windows-native.yml
+permissions:
+  contents: read
+jobs:
+  windows-native:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Build optimized MSVC x64 native library and oracle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --release --lib --example sdk-embedded-oracle
+          if ($LASTEXITCODE -ne 0) { throw 'MSVC release build failed' }
+          if (!(Test-Path target/release/map_tile_render_gpu.dll)) { throw 'DLL missing' }
+          cargo package --locked --no-verify
+          if ($LASTEXITCODE -ne 0) { throw 'Rust source package failed' }
+      - name: Build portable internal archive from exact sources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'native-sdk-windows-staging'
+          foreach ($dir in @('bin','python','rust','native')) {
+            New-Item -ItemType Directory -Force (Join-Path $out $dir) | Out-Null
+          }
+          Copy-Item target/release/map_tile_render_gpu.dll,target/release/examples/sdk-embedded-oracle.exe "$out/bin/"
+          $dlltool = (Get-Command dlltool -ErrorAction Stop).Source
+          $def = Join-Path $env:RUNNER_TEMP 'rustmap-v1.def'
+          @'
+          LIBRARY map_tile_render_gpu.dll
+          EXPORTS
+            rustmap_v1_abi_version
+            rustmap_v1_last_error
+            rustmap_v1_renderer_create
+            rustmap_v1_renderer_destroy
+            rustmap_v1_scene_load
+            rustmap_v1_raster_load
+            rustmap_v1_postgis_load
+            rustmap_v1_scene_destroy
+            rustmap_v1_render
+            rustmap_v1_buffer_copy
+            rustmap_v1_buffer_destroy
+          '@ | Set-Content -Encoding ascii $def
+          & $dlltool -m i386:x86-64 -d $def -D map_tile_render_gpu.dll -l "$out/bin/libmap_tile_render_gpu.dll.a"
+          if ($LASTEXITCODE -ne 0) { throw 'MinGW import library generation failed' }
+          if (Test-Path target/release/map_tile_render_gpu.dll.lib) { Copy-Item target/release/map_tile_render_gpu.dll.lib "$out/bin/" }
+          python -m pip install build
+          if ($LASTEXITCODE -ne 0) { throw 'Python build frontend unavailable' }
+          python -m build --wheel --outdir "$out/python" sdk/python
+          if ($LASTEXITCODE -ne 0) { throw 'Python wheel build failed' }
+          Copy-Item sdk/native/rustmap_sdk.h,sdk/native/fixture.json,sdk/native/python_smoke.py "$out/native/"
+          Copy-Item -Recurse sdk/go "$out/go"
+          Copy-Item -Recurse sdk/php "$out/php"
+          Copy-Item target/package/rustmap-studio-0.1.0.crate,sdk/examples/render_vector.rs,sdk/native/oracle.rs "$out/rust/"
+          Copy-Item sdk/windows/README.md "$out/README.md"
+          Copy-Item sdk/windows/smoke.ps1,LICENSE "$out/"
+          Copy-Item sdk/README.md "$out/SDK-REFERENCE.md"
+          "$env:GITHUB_SHA" | Set-Content -Encoding ascii "$out/SOURCE-COMMIT"
+          & "$out/bin/sdk-embedded-oracle.exe" "$out/native/expected"
+          if ($LASTEXITCODE -ne 0) { throw 'Release Rust oracle failed' }
+          Get-ChildItem $out -File -Recurse | Sort-Object FullName | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)  $([IO.Path]::GetRelativePath($out,$_.FullName).Replace('\','/'))"
+          } | Set-Content -Encoding ascii "$out/SHA256SUMS"
+          Compress-Archive -Path "$out/*" -DestinationPath "$env:RUNNER_TEMP/rustmap-sdk-windows-x64.zip"
+      - name: Test newly extracted archive outside checkout (no server)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = Join-Path $env:RUNNER_TEMP 'native-sdk-windows-extracted'
+          Expand-Archive "$env:RUNNER_TEMP/rustmap-sdk-windows-x64.zip" $bundle
+          $verify = Join-Path $env:RUNNER_TEMP 'native-sdk-windows-results'
+          # All inputs except installed language toolchains are taken from the ZIP.
+          # No server process is started; local wheel only, no Go module downloads.
+          Push-Location $bundle
+          try {
+            & .\smoke.ps1 -Language all -OutputDir $verify
+            if (!$?) { throw 'Extracted offline vector smoke failed' }
+          } finally { Pop-Location }
+          Write-Host 'WINDOWS_RELEASE_EXTRACTED_FOUR_LANGUAGES_EXACT_PASS'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rustmap-sdk-windows-x64-internal
+          path: ${{ runner.temp }}/native-sdk-windows-extracted/
+          if-no-files-found: error
