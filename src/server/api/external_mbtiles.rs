@@ -34,7 +34,7 @@ pub(super) async fn discover(existing:usize)->Result<Vec<LayerConfig>>{
      let meta=settings.metadata.as_ref().context("missing external MBTiles metadata")?;
      let lo=meta.min_zoom;let hi=meta.max_zoom;let id=stable_id(&name,&settings.layer);
      let mut title:String=format!("{} · {}",title.as_deref().unwrap_or(&name),settings.layer).chars().take(100).collect();while title.len()>256{title.pop();}
-     let mut entry:LayerConfig=serde_json::from_value(serde_json::json!({"id":id,"title":title,"kind":"vector","path":path,"visible":false,"min_zoom":lo,"max_zoom":hi}))?;
+     let mut entry:LayerConfig=serde_json::from_value(serde_json::json!({"id":id,"title":title,"kind":"vector","path":path,"visible":false,"min_zoom":lo,"max_zoom":hi,"style":{"generalize":false}}))?;
      entry.vector_mbtiles=Some(settings);out.push(entry);
     }
    },

@@ -1079,6 +1079,10 @@ async fn scoped_tile(
         super::tile(State(s.get(&k).await?), AxPath((id, z, x, y)), Query(q)).await?,
     ))
 }
+async fn scoped_mvt_tilejson(State(s):State<Service>,AxPath((k,id)):AxPath<(String,String)>,headers:axum::http::HeaderMap)->ApiResult<Response>{
+    let app=s.get(&k).await?;
+    Ok(no_store(mvt::vector_metadata(&app,&id,&format!("/api/projects/{k}"),&headers)?.into_response()))
+}
 async fn scoped_mvt(
     State(s): State<Service>,
     AxPath((k, id, z, x, y)): AxPath<(String, String, u8, u32, String)>,
@@ -1445,6 +1449,7 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
             get(scoped_tile),
         )
         .route("/api/projects/{slug}/mvt/{id}/{z}/{x}/{y}", get(scoped_mvt))
+        .route("/api/projects/{slug}/mvt-tilejson/{id}", get(scoped_mvt_tilejson))
         .route("/api/projects/{slug}/mvt-composite/{z}/{x}/{y}", get(scoped_aggregate_mvt))
         .route("/api/projects/{slug}/metatiles/capabilities", get(scoped_metatile_caps))
         .route("/api/projects/{slug}/metatiles/{z}/{x}/{y}", get(scoped_metatile))

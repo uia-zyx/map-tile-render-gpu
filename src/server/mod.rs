@@ -1151,6 +1151,7 @@ pub(crate) async fn run() -> Result<()> {
         )
         .route("/tiles/{id}/{z}/{x}/{y}", get(tile))
         .route("/mvt/{id}/{z}/{x}/{y}", get(mvt::tile))
+        .route("/mvt-tilejson/{id}", get(mvt::vector_tilejson))
         .route("/mvt-composite/{z}/{x}/{y}", get(mvt::aggregate))
         .route("/metatiles/capabilities", get(metatile::capabilities))
         .route("/metatiles/{z}/{x}/{y}", get(metatile::render))

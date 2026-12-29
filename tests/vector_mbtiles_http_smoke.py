@@ -29,7 +29,7 @@ def geom(parts,kind):
   if kind==3:out.append(15)
  return out
 
-def feature(kind,parts,tag):return packed(2,tag)+vi(3,kind)+packed(4,geom(parts,kind))
+def feature(kind,parts,tag):return vi(1,1+parts[0][0][0]*4096+parts[0][0][1])+packed(2,tag)+vi(3,kind)+packed(4,geom(parts,kind))
 def layer(name,features):
  keys=['kind','rank','secret'];values=[msg(1,b'keep'),vi(5,3),msg(1,b'never expose secret'),msg(1,b'drop'),vi(5,1)]
  return msg(1,name.encode())+b''.join(msg(2,f) for f in features)+b''.join(msg(3,k.encode()) for k in keys)+b''.join(msg(4,v) for v in values)+vi(5,4096)+vi(15,2)
@@ -205,9 +205,14 @@ def run_registry(binary,work):
  try:(archive_dir/'link.mbtiles').symlink_to(flat)
  except OSError:pass # Windows may prohibit symlink creation without developer mode.
  (work/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[]}))
- env={'MAP_EXTERNAL_MBTILES_DIR':str(archive_dir),'MAP_PROJECT_EDITABLE_SOURCE_ZOOM':'1'}
+ env={'MAP_EXTERNAL_MBTILES_DIR':str(archive_dir),'MAP_PROJECT_EDITABLE_SOURCE_ZOOM':'1','MAP_MVT_ENABLE':'1','MAP_MVT_AGGREGATE_FIELDS_JSON':json.dumps({'project/ready-archive/paint':['rank','missing']})}
+ traces=[]
  def launch(log):
-  return Native(binary,work,work/log,work/'projects-registry',extra_env=env)
+  executable=binary
+  if os.getenv('RUSTMAP_MBTILES_TRACE')=='1':
+   from aggregate_mvt_http_smoke import trace_wrapper
+   executable,trace=trace_wrapper(binary,work,log+'-external-pbf');traces.append(trace)
+  return Native(executable,work,work/log,work/'projects-registry',extra_env=env)
  def verify_catalog(server):
   root=server.json('/layers');assert len(root)==2 and all(l['external_mbtiles'] and not l['visible'] for l in root),root
   layer=next(l for l in root if l['vector_tile_layer']=='selected')
@@ -229,19 +234,61 @@ def run_registry(binary,work):
   png1=server.get(path,'MISS')[0];assert server.get(path,'HIT')[0]==png1
   im=Image.open(io.BytesIO(png1)).convert('RGBA');assert im.getpixel((175,50))[:3]==(255,0,0) and im.getpixel((45,45))[3]==0
   tile=p+f'/tiles/paint/{Z}/{X}/{Y}.png';assert server.get(tile)[0]
+  # Ready external archive supplies the same native geometry directly to
+  # the aggregate MapLibre encoder; the independent parser is test-only.
+  from aggregate_mvt_http_smoke import ns,layer_names,name
+  layers=server.json(p+'/layers');assert layers[0]['mvt_eligible'] and layers[0]['aggregate_mvt_eligible'],layers
+  aggregate=p+f'/mvt-composite/{Z}/{X}/{Y}.pbf?layers=paint'
+  single=p+f'/mvt/paint/{Z}/{X}/{Y}.pbf'
+  tilejson=p+'/mvt-tilejson/paint'
+  pbf=server.get(aggregate)[0];one=server.get(single)[0]
+  assert layer_names(pbf)==[name('paint')] and layer_names(one)==['data']
+  assert b'never expose secret' not in pbf and b'secret' not in pbf and b'kind' not in pbf
+  assert b'never expose secret' not in one and b'rank' not in one
+  decoded=ns['decode'](pbf,name('paint'),{'rank':'Number'},Z,X,Y)
+  individual=ns['decode'](one,'data',{},Z,X,Y)
+  assert len(decoded['features'])==len(individual['features'])==4 and all(set(f['properties'])=={'rank'} for f in decoded['features'])
+  assert sorted(f['properties']['rank'] for f in decoded['features'])==[1,3,3,3]
+  assert all(f['properties']=={} for f in individual['features'])
+  assert [f['geometry'] for f in decoded['features']]==[f['geometry'] for f in individual['features']]
+  assert len(next(f for f in decoded['features'] if f['geometry']['type']=='Polygon')['geometry']['coordinates'])==2
+  info=server.json(tilejson);assert info['scheme']=='xyz' and info['format']=='pbf' and info['tileSize']==256 and info['minzoom']==info['maxzoom']==2 and info['bounds']==[-90,-66,90,66] and info['vector_layers']==[{'id':'data','fields':{},'minzoom':2,'maxzoom':2}],info
+  assert info['tiles']==[server.base+p+'/mvt/paint/{z}/{x}/{y}.pbf']
+  assert server.get(p+'/mvt/paint/3/2/2.pbf')[0]==b''
+  empty=server.get(p+'/mvt-composite/3/2/2.pbf?layers=paint')[0]
+  assert ns['decode'](empty,name('paint'),{},3,2,2)['features']==[]
+  # An explicitly allowed numeric field cannot unlock other fields or the
+  # whole archive in another project; no protected source SQL is configured.
+  other='/api/projects/other';server.json(other,{'title':'Other','clone_configured':False},'POST');server.json(other,draft,'PUT')
+  other_pbf=server.get(other+f'/mvt-composite/{Z}/{X}/{Y}.pbf?layers=paint')[0]
+  assert all(f['properties']=={} for f in ns['decode'](other_pbf,name('paint'),{},Z,X,Y)['features'])
+  assert b'rank' not in other_pbf
+  print('MBTILES_NATIVE_MAPLIBRE_PBF_PASS scoped typed whitelist, no raw IDs/fields, exact filtered features/hole, native TileJSON and explicit off-zoom empty')
   # Mutate only mtime on an already cached fixture. The original bytes
   # stay intact; both composite and layer caches must refuse stale pixels.
   stat=external.stat();os.utime(external,ns=(stat.st_atime_ns,stat.st_mtime_ns+2_000_000_000))
-  for endpoint in [path,tile]:
+  for endpoint in [path,tile,aggregate,single,tilejson]:
    code,h,body,_=server.call(endpoint);assert code>=400,(endpoint,code,h,body[:300])
  finally:server.close()
  assert hashlib.sha256(external.read_bytes()).digest()==original
  server=launch('registry-restart.log')
  try:
   assert verify_catalog(server)['id']==alias
-  assert server.get(path)[0]==png1
+  assert server.get(path)[0]==png1 and server.get(aggregate)[0]==pbf and server.get(single)[0]==one
  finally:server.close()
  assert not any(pathlib.Path(str(external)+suffix).exists() for suffix in ['-wal','-shm','-journal'])
+ oracle=work/'decoded';oracle.mkdir();(oracle/'decoded.geojson').write_text(json.dumps(decoded))
+ (oracle/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[{'id':'paint','title':'Decoded PBF','kind':'geojson','path':'decoded.geojson','style':style}]}))
+ independent=Native(binary,oracle,work/'decoded.log')
+ try:
+  actual=Image.open(io.BytesIO(independent.get(xyz(['paint'],Z,X,Y))[0])).convert('RGBA')
+  assert actual.tobytes()==im.tobytes(),'actual delivered PBF roundtrip PNG differs'
+ finally:independent.close()
+ print('MBTILES_PBF_RGBA_EXACT_PASS full 256px independently decoded PBF versus native archive rendering')
+ for trace in traces:
+  from aggregate_mvt_http_smoke import assert_no_child
+  assert_no_child(binary,trace)
+ if traces:print('MBTILES_EXTERNAL_PBF_NO_CHILD_PROCESS_PASS')
  print('MBTILES_MOUNTED_REGISTRY_PASS physical-only, all typed layers discovered, hidden default, project explicit alias/filter, warm PNG, revision refusal, stable restart, immutable original')
 
 if __name__=='__main__':
