@@ -9,7 +9,7 @@ export default {
   "Шаблоны и параметры слоя": "Layer templates and options",
   "Слой для оформления": "Layer to style",
   "Векторный кеш · онлайн": "Vector cache \u00b7 online",
-  "Ускорение PostGIS": "PostGIS acceleration",
+  "Кеш PostGIS": "PostGIS cache",
   "Вернуться к стилю": "Return to styling",
   "Создать тайлы и PNG": "Create tiles and PNG",
   "Укажите название проекта.": "Enter a project name."

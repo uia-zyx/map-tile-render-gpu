@@ -165,6 +165,14 @@ try{
  const data=await (await fetch(base+'/api/projects/ui')).json();
  assert.deepEqual(data.active.sources.filter(s=>s.kind==='catalog').map(s=>s.source_id).sort(),['alpha-db','beta-db']);
  assert.ok(data.active.nodes.some(n=>n.kind==='layer'&&n.source_id===aliases['alpha-db']),'native persisted layer references the same database alias');
+ const liveLayer=data.active.nodes.find(n=>n.kind==='layer'&&n.source_id===aliases['alpha-db']);
+ await enter('input[aria-label="Поиск по источникам"]',aliases['alpha-db']);
+ await click(alphaRow+' .structure-node');
+ await clickText(alphaRow+' button','Кеш PostGIS');
+ await until('document.querySelector("#live-vector-cache")?.open===true','contextual source cache panel opens');
+ const cacheChoice=await evaluate('document.querySelector("[data-testid=project-query-cache] select")?.value??null');
+ if(cacheChoice!==null)assert.equal(cacheChoice,liveLayer.id,'contextual cache preselects actual saved source layer');
+ await enter('input[aria-label="Поиск по источникам"]','');
  assert.ok(data.active.sources.find(s=>s.kind==='asset').path.endsWith('.geojson'));
  await viewport(390,844);
  assert.ok(await evaluate(linearLayout),'mobile ordered full-width data workspace');
