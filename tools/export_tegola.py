@@ -56,7 +56,7 @@ def export(spec,base_url,cache_cap=14,port=8080):
     require(not any(c in base_url for c in ('{','}','\\','\r','\n')),'invalid URL')
     layers=spec['layers'];require(isinstance(layers,list) and 1<=len(layers)<=16,'1–16 explicit layers required')
     normalized=[]; paint=[]
-    allowed={'id','schema','table','geometry','geometry_type','srid','filters','style','min_zoom','max_zoom','visible','opacity'}
+    allowed={'id','schema','table','geometry','geometry_type','srid','filters','fields','style','min_zoom','max_zoom','visible','opacity'}
     required={'id','schema','table','geometry','geometry_type','srid','style'}
     seen=set()
     for l in layers:
@@ -66,11 +66,15 @@ def export(spec,base_url,cache_cap=14,port=8080):
         require(l['srid']==3857 and type(l['srid']) is int and l['geometry_type'] in GEOM,'only explicit 2D EPSG:3857 geometry types supported')
         pred=predicates(l.get('filters',[]))
         source_name='l_'+lid.encode('utf8').hex()
-        # One explicit data layer per frozen SQL selection. No attribute or feature ID is selected.
+        fields=l.get('fields',{});require(isinstance(fields,dict) and len(fields)<=32,'explicit field contract must be a bounded object')
+        for field,typ in fields.items():
+            ident(field);require(field not in (l['geometry'],'geom') and typ in ('String','Number','Boolean'),'unsupported or reserved MVT attribute')
+        fields=dict(sorted(fields.items()))
+        # One explicit data layer per frozen SQL selection. Only explicitly declared fields are selected; no feature ID.
         g=ident(l['geometry']); table=ident(l['schema'])+'.'+ident(l['table'])
-        sql='SELECT ST_AsMVTGeom('+g+',ST_TileEnvelope(!Z!,!X!,!Y!),4096,1024,true) AS geom FROM '+table+' WHERE '+g+' && ST_Expand(!BBOX!,!PIXEL_WIDTH!*64)'
+        sql='SELECT ST_AsMVTGeom('+g+',ST_TileEnvelope(!Z!,!X!,!Y!),4096,1024,true) AS geom'+''.join(', '+ident(f) for f in fields)+' FROM '+table+' WHERE '+g+' && ST_Expand(!BBOX!,!PIXEL_WIDTH!*64)'
         if pred:sql+=' AND '+' AND '.join(pred)
-        normalized.append({'id':lid,'name':source_name,'sql':sql,'geometry_type':l['geometry_type']})
+        normalized.append({'id':lid,'name':source_name,'sql':sql,'geometry_type':l['geometry_type'],'fields':fields})
         st=l['style'];keys(st,PAINT,{'fill','stroke','point','width','radius'},'basic style')
         require(not st.get('generalize',False),'native generalization is not represented by this Tegola export')
         lo=integer(l.get('min_zoom',0),0,22);hi=integer(l.get('max_zoom',22),lo,22)
@@ -96,7 +100,7 @@ def export(spec,base_url,cache_cap=14,port=8080):
         toml+=['[[maps.layers]]','name = '+quote(n['name']),'provider_layer = '+quote('rms.'+n['name']),'min_zoom = 0','max_zoom = '+str(cap)]
     tiles=base_url.rstrip('/')+'/maps/'+map_name+'/{z}/{x}/{y}.pbf'
     style={'version':8,'name':'RustMap Tegola export','metadata':{'rustmap:profile':'quantized MVT preview; not lossless native rendering','rustmap:anchor-maxzoom':cap,'rustmap:data-revision':spec['data_revision']},'sources':{'map-data':{'type':'vector','tiles':[tiles],'minzoom':0,'maxzoom':cap,'scheme':'xyz'}},'layers':[{'id':'background','type':'background','paint':{'background-color':'#e5e9e9'}}]+paint}
-    return '\n'.join(toml)+'\n',style,{'map':map_name,'source_manifest':identity,'native_lossless':False}
+    return '\n'.join(toml)+'\n',style,{'format':'rms-tegola-cache-v1','map':map_name,'cache_maxzoom':cap,'source_manifest':identity,'native_lossless':False}
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('manifest',type=pathlib.Path);p.add_argument('output',type=pathlib.Path);p.add_argument('--base-url',required=True);p.add_argument('--cache-maxzoom',type=int,default=14);p.add_argument('--port',type=int,default=8080);a=p.parse_args()
     require(a.manifest.stat().st_size<=256*1024,'manifest exceeds 256 KiB')

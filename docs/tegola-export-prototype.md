@@ -1,6 +1,6 @@
 # Tegola compatibility prototype (opt-in)
 
-Tegola is a separate MIT-licensed Go MVT service. This prototype exports one explicit, authorized EPSG:3857 PostGIS connection with up to 16 basic vector layers into Tegola TOML and a MapLibre style JSON. It never replaces RustMap native PNG rendering, embedded SDK, source cache, raster/elevation processing, legends, labels or advanced symbolizers. No automatic server activation or database credentials are exported.
+Tegola is a separate MIT-licensed Go MVT service. This prototype exports one explicit, authorized EPSG:3857 PostGIS connection with up to 16 basic vector layers into Tegola TOML and a MapLibre style JSON. It never replaces RustMap native PNG rendering, embedded SDK, source cache, raster/elevation processing, legends, labels or advanced symbolizers. No automatic server activation or database credentials are exported. The additional native Linux IPC generator implements the persistent no-HTTP path for the same cache.
 
 ## Running
 
@@ -10,7 +10,7 @@ Tegola is a separate MIT-licensed Go MVT service. This prototype exports one exp
 4. Start Tegola v0.21.2 via `tegola serve --config=tegola-export/tegola.toml`. The output listens on loopback; protect any proxy/network exposure separately. The JSON is suitable for a MapLibre GL browser that can reach the authorized local endpoint.
 5. Preseed the chosen region using Tegola's documented cache seed command. On a data update rebuild the revision or explicitly purge affected cache entries.
 
-The exporter permits only basic fill, line and point paint, explicit scalar equality conditions, safe identifiers and no output attributes or feature IDs. It rejects unsupported style/filter/source profiles instead of silently losing advanced semantics. The manifest includes a project/source/data-revision and frozen query contract; generated map/cache key changes with those, but not static paint. This is a local operator export prototype, not an automatic conversion of arbitrary project SQL or a new remotely callable API.
+The exporter permits only basic fill, line and point paint, explicit scalar equality conditions, safe identifiers explicit typed scalar attribute allowlist (String, Number, Boolean) and no feature IDs. It rejects unsupported style/filter/source profiles instead of silently losing advanced semantics. The manifest includes a project/source/data-revision and frozen query contract; generated map/cache key changes with those, but not static paint. This is a local operator export prototype, not an automatic conversion of arbitrary project SQL or a new remotely callable API.
 
 ## Performance and compatibility
 
@@ -24,3 +24,17 @@ References:
 - [Tegola cache seeding and purging](https://tegola.io/documentation/cache-seeding-and-purging/)
 - [Tegola HTTP endpoints](https://tegola.io/documentation/http-endpoints/)
 - [Tegola v0.21.2 release](https://github.com/go-spatial/tegola/releases/tag/v0.21.2), [MIT license](https://github.com/go-spatial/tegola/blob/v0.21.2/LICENSE.md)
+
+## Native persistent cache generator (Linux prototype)
+
+Build the separate pinned Go module `tools/tegola-ipc` using Go 1.23.4 and Tegola v0.21.2. The helper uses public provider/atlas/cache APIs directly. It accepts a generated immutable export and private Unix socket directory, not arbitrary remote config. Start one process per generation:
+
+```sh
+mkdir -m 700 ~/.cache/rms-tegola-ipc ~/.cache/rms-tegola-private
+export TEGOLA_CACHE_PATH="$HOME/.cache/rms-tegola-private"
+rms-tegola-ipc --export ./tegola-export --socket "$HOME/.cache/rms-tegola-ipc/generation.sock" --workers 4
+```
+
+The Unix socket accepts one bounded newline-delimited JSON request per connection, e.g. `{"z":22,"x":1280001,"y":1280001}`. Response identifies the actual cached ancestor XYZ/key, gzip byte count, SHA-256 and cache hit state. Rust PNG and MapLibre can read/serve the same file at the actual ancestor key; a child URL must not pretend its bytes were encoded at child z. Warm native readers bypass IPC entirely. One per-generation writer lock, bounded workers and per-key hashed lock coalesce identical fills; one fixed source generation uses immutable cache identity. Cache is the official Tegola file layout `<root>/<map>/<z>/<x>/<y>` without an extension; the official encoder produces gzip. The helper caps compressed/expanded data, validates gzip, rejects symlink/location anomalies and does not expose SQL, credential values or remote HTTP. Only Linux Unix sockets are implemented/test-targeted; Windows native helper portability is pending. Do not simultaneously run the HTTP Tegola writer or CLI seeder against the same live cache generation.
+
+To change source/filter/required fields or data generation, produce a new export/map name, start its generator under a new socket, validate readiness and switch consumers atomically; retain the old immutable generation until all old requests have drained. A future Rust project lifecycle integration must coordinate this restart/switch; the prototype itself does not mutate live projects or automatically restart the renderer. The native PNG adapter and MapLibre same-byte read path require their own real tests and do not claim lossless MVT overzoom.
