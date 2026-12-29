@@ -1,0 +1,37 @@
+name: Native MBTiles runtime and performance
+on:
+  push:
+    branches: ['main', 'validation/**']
+    paths: ['src/**', 'Cargo.toml', 'Cargo.lock', 'tests/vector_mbtiles_http_smoke.py', '.github/workflows/native-mbtiles.yml']
+  pull_request:
+    paths: ['src/**', 'Cargo.toml', 'Cargo.lock', 'tests/vector_mbtiles_http_smoke.py', '.github/workflows/native-mbtiles.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+        with:
+          toolchain: 1.89.0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-0 gdal-bin python3-pil strace fonts-dejavu-core fonts-liberation2
+      - name: Verify pinned dependency graph
+        run: |
+          cargo check --locked --bin map-tile-render-gpu
+          git diff --exit-code Cargo.lock
+      - name: Native fixture comparison and restart
+        run: |
+          set -eu
+          export RUSTMAP_MBTILES_BENCH_FIXTURE="$RUNNER_TEMP/mbtiles-fixture/native.mbtiles"
+          mkdir -p "$(dirname "$RUSTMAP_MBTILES_BENCH_FIXTURE")"
+          PYTHONPATH=tests /usr/bin/python3 -c 'import pathlib,os,vector_mbtiles_http_smoke as v;v.helper_checks(pathlib.Path(os.environ["RUSTMAP_MBTILES_BENCH_FIXTURE"]).parent)'
+          cargo test --locked native_legacy_real_fixture -- --nocapture
+          cargo test --locked native_legacy_real_fixture -- --nocapture
+          cargo build --locked --bin map-tile-render-gpu
+          RUSTMAP_MBTILES_TRACE=1 /usr/bin/python3 tests/vector_mbtiles_http_smoke.py target/debug/map-tile-render-gpu

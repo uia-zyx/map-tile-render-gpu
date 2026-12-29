@@ -1,16 +1,13 @@
-//! Read-only configured MBTiles vector sources. The fixed, bounded stdlib
-//! helper reads exactly one TMS row and emits selected MVT geometry and
-//! properties for the native Scene renderer; no rasterization by GDAL.
+//! Native read-only indexed MBTiles vector sources. The runtime opens one
+//! physical XYZ viewport through SQLite and decodes PBF in process.
+#[path="vector_mbtiles_native.rs"]
+mod native;
 use anyhow::{ensure,Context,Result};
 use map_tile_render_gpu::{catalog::FilterExpr,tile::Tile};
 use serde::{Deserialize,Serialize};
 use serde_json::{Map,Value};
-use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},process::Stdio,time::Duration};
-use tokio::{io::AsyncReadExt,process::Command,time::timeout};
+use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},};
 const MAX_FILE:u64=8*1024*1024*1024;
-const MAX_OUTPUT:usize=8*1024*1024;
-const MAX_METADATA:usize=64*1024;
-const LIMITS:&str="import resource\nresource.setrlimit(resource.RLIMIT_AS,(512*1024*1024,512*1024*1024))\nresource.setrlimit(resource.RLIMIT_CPU,(10,10))\n";
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Settings {
@@ -35,8 +32,7 @@ fn path_ok(path:&Path)->Result<PathBuf>{
 impl Settings{
     pub(super) async fn inspect(&mut self,path:&Path)->Result<()> {
         ensure!(safe_name(&self.layer)&&self.fields.len()<=128&&self.fields.iter().all(|v|safe_name(v))&&self.fields.iter().collect::<BTreeSet<_>>().len()==self.fields.len(),"invalid selected vector MBTiles layer/fields");
-        let bytes=helper("inspect",path,self,None,MAX_METADATA).await?;
-        let metadata:Metadata=serde_json::from_slice(&bytes).context("invalid vector MBTiles metadata")?;
+        let metadata=native::inspect(path,self).await?;
         ensure!(metadata.min_zoom<=metadata.max_zoom&&metadata.max_zoom<=22&&metadata.fields.len()==self.fields.len()&&self.fields.iter().all(|f|metadata.fields.get(f).is_some_and(|t|matches!(t.as_str(),"String"|"Number"|"Boolean"))),"invalid vector MBTiles metadata fields");
         self.metadata=Some(metadata);self.validate_filter()
     }
@@ -72,33 +68,11 @@ fn accepts(f:&FilterExpr,props:&Map<String,Value>)->bool {
         IsNull{column}=>props.get(column).is_none_or(Value::is_null),IsNotNull{column}=>props.get(column).is_some_and(|v|!v.is_null()),
     }
 }
-async fn helper(mode:&str,path:&Path,settings:&Settings,tile:Option<Tile>,limit:usize)->Result<Vec<u8>>{
-    let p=path_ok(path)?;
-    let mut cmd=Command::new("python3");
-    cmd.arg("-I").arg("-c").arg(format!("{LIMITS}{}",include_str!("vector_mbtiles.py")))
-        .arg(mode).arg(p).arg(&settings.layer).arg(serde_json::to_string(&settings.fields)?)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-    if let Some(t)=tile{cmd.arg(t.z.to_string()).arg(t.x.to_string()).arg(t.y.to_string());}
-    let mut child=cmd.spawn().map_err(|_|anyhow::anyhow!("vector MBTiles helper unavailable"))?;
-    let stdout=child.stdout.take().context("vector MBTiles helper stdout unavailable")?;
-    let mut bytes=Vec::new();
-    let status=timeout(Duration::from_secs(15),async{
-        stdout.take(limit as u64+1).read_to_end(&mut bytes).await?;
-        ensure!(bytes.len()<=limit,"vector MBTiles exceeds decoded byte budget");
-        Ok::<_,anyhow::Error>(child.wait().await?)
-    }).await.map_err(|_|anyhow::anyhow!("vector MBTiles read exceeded time limit"))??;
-    ensure!(status.success(),"invalid or unsupported vector MBTiles data");Ok(bytes)
-}
 pub(super) async fn fetch(path:&Path,settings:&Settings,tile:Tile)->Result<geojson::GeoJson>{
     ensure!(!tile.is_metatile(),"vector MBTiles requires a native 256px XYZ viewport");
     let meta=settings.metadata.as_ref().context("missing vector MBTiles metadata")?;
     ensure!((meta.min_zoom..=meta.max_zoom).contains(&tile.z),"vector MBTiles native zoom unavailable");
-    let bytes=helper("tile",path,settings,Some(tile),MAX_OUTPUT).await?;
-    let mut data:geojson::GeoJson=std::str::from_utf8(&bytes).context("invalid vector MBTiles geometry")?.parse().map_err(|_|anyhow::anyhow!("invalid vector MBTiles output"))?;
-    let geojson::GeoJson::FeatureCollection(ref mut c)=data else{anyhow::bail!("invalid vector MBTiles collection")};
-    ensure!(c.features.len()<=20_000,"vector MBTiles feature budget exceeded");
-    if let Some(f)=&settings.filter{c.features.retain(|v|v.properties.as_ref().is_some_and(|p|accepts(f,p)));}
-    Ok(data)
+    native::fetch(path,settings,tile).await
 }
 #[cfg(test)]
 mod tests{
