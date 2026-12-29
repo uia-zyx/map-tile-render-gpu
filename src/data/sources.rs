@@ -2,6 +2,9 @@
 //! Paths/connection strings must come from the server configuration, never a request.
 //! All vector output uses WGS84 longitude/latitude; raster tile bounds use EPSG:3857.
 
+#[path="raster_rgb_worker.rs"]
+mod raster_rgb_worker;
+
 use crate::catalog::{self, FilterExpr, TableRef};
 use crate::source_failure::{SourceFailure,SourceFailureKind};
 use anyhow::{anyhow, ensure, Context, Result};
@@ -1435,6 +1438,19 @@ async fn raster_impl(
         else if let Some(png)=c.get(output){ensure!(crate::raster_cache::revision(&path)==revision,"raster source changed during cached read");return Ok((*png).clone());}
     }
     let raw_hit=if fresh{None}else{keys.as_ref().and_then(|(c,raw,_)|c.get(raw))};
+    // Fast path is opt-in and limited to cold, ordinary RGB(A) imagery.
+    // Keep the existing raw TIFF and derived PNG identities: a later channel
+    // or gamma edit reuses exactly the same raw source window.
+    if raw_hit.is_none()&&!dem&&display.is_none(){
+        if let Some(output)=raster_rgb_worker::render(&path,bounds,size,keys.is_some(),||if let Some(c)=cache{c.warp()},||if let Some(c)=cache{c.derive()}).await?{
+            if let Some((c,raw,final_key))=&keys{
+                ensure!(crate::raster_cache::revision(&path)==revision,"raster source changed during cached render");
+                if !output.raw.is_empty(){c.put(raw,&output.raw);}
+                c.put(final_key,&output.png);
+            }
+            return Ok(output.png);
+        }
+    }
     if let Some(bytes)=&raw_hit{tokio::fs::write(&warped,bytes.as_slice()).await?;}else{
     if let Some(c)=cache{c.warp();}
     raster_gdal(
