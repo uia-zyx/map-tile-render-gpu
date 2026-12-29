@@ -58,6 +58,10 @@ fn glyphs()->Result<&'static [Glyph]>{
     }).collect::<Result<Vec<_>>>().map_err(|e|e.to_string()))
         .as_ref().map(Vec::as_slice).map_err(|e|anyhow::anyhow!("historical geometric mark library: {e}"))
 }
+pub(crate) fn source_keys()->std::collections::BTreeSet<&'static str>{
+    RULES.iter().flat_map(|r|r.tags.iter().map(|(key,_)|*key))
+        .chain(["military","landuse","building","amenity","man_made"]).collect()
+}
 fn raw_tags<'a>(props:&'a geojson::JsonObject,key:&str)->[Option<&'a str>;2] {
     [props.get(key).and_then(|v|v.as_str()).filter(|v|!v.is_empty()),
      props.get("tags").and_then(|v|v.as_object()).and_then(|v|v.get(key)).and_then(|v|v.as_str()).filter(|v|!v.is_empty())]

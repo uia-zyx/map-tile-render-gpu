@@ -72,9 +72,21 @@ jobs:
           CREATE INDEX ON map_tile_test.tegola_polygons USING gist(geom);
           CREATE INDEX ON map_tile_test.tegola_points USING gist(geom);
           CREATE INDEX ON map_tile_test.tegola_dense USING gist(geom);
+          CREATE SCHEMA map_region_0123456789abcdef;
+          CREATE TABLE map_region_0123456789abcdef.planet_osm_line (id text NOT NULL,name text NOT NULL,kind text NOT NULL,category text NOT NULL,tags jsonb NOT NULL,label_priority integer NOT NULL,overview text NOT NULL,way geometry(MultiLineString,3857) NOT NULL);
+          CREATE TABLE map_region_0123456789abcdef.planet_osm_polygon (id text NOT NULL,name text NOT NULL,kind text NOT NULL,category text NOT NULL,tags jsonb NOT NULL,label_priority integer NOT NULL,overview text NOT NULL,way geometry(MultiPolygon,3857) NOT NULL);
+          CREATE TABLE map_region_0123456789abcdef.planet_osm_point (id text NOT NULL,name text NOT NULL,kind text NOT NULL,category text NOT NULL,tags jsonb NOT NULL,label_priority integer NOT NULL,overview text NOT NULL,way geometry(Point,3857) NOT NULL);
+          INSERT INTO map_region_0123456789abcdef.planet_osm_line SELECT 'w1','Road','road','primary','{"highway":"primary","name":"Road","bridge":"yes","layer":"2","lanes":"3","population":"100"}'::jsonb,80,'yes',ST_Multi(ST_MakeLine(ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),-300,0),ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),300,0)));
+          INSERT INTO map_region_0123456789abcdef.planet_osm_polygon SELECT 'w2','Building','building','yes','{"building":"yes","building:material":"brick"}'::jsonb,10,'no',ST_Multi(ST_Expand(ST_Centroid(ST_TileEnvelope(14,5000,5000)),150));
+          INSERT INTO map_region_0123456789abcdef.planet_osm_point SELECT 'n3','School','amenity','school','{"amenity":"school","name":"School"}'::jsonb,70,'no',ST_Centroid(ST_TileEnvelope(14,5000,5000));
+          CREATE INDEX ON map_region_0123456789abcdef.planet_osm_line USING gist(way);
+          CREATE INDEX ON map_region_0123456789abcdef.planet_osm_polygon USING gist(way);
+          CREATE INDEX ON map_region_0123456789abcdef.planet_osm_point USING gist(way);
           CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
           GRANT CONNECT ON DATABASE map_test TO map_reader;
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
+          GRANT USAGE ON SCHEMA map_region_0123456789abcdef TO map_reader;
+          GRANT SELECT ON ALL TABLES IN SCHEMA map_region_0123456789abcdef TO map_reader;
           GRANT SELECT ON map_tile_test.tegola_polygons,map_tile_test.tegola_points,map_tile_test.tegola_dense TO map_reader;
           SQL
           mkdir -m 700 "$RUNNER_TEMP/tegola-compiled"
@@ -82,6 +94,10 @@ jobs:
           export MAP_TEGOLA_PROJECT_EXPORT_ROOT="$RUNNER_TEMP/tegola-compiled" RUSTMAP_TEGOLA_COMPILER_LIVE=1 MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"fixture":"fixture-v1"}'
           cargo test --locked --bin map-tile-render-gpu actual_saved_43_leaves_compile_real_catalog -- --nocapture
           docker exec "$container" psql -X -At -U postgres -d map_test -c "SELECT count(*) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='map_reader') AND query ILIKE '%ST_AsMVT%'" | grep '^0$'
+          printf '%s\n' 0123456789abcdef > "$RUNNER_TEMP/managed-property-active"
+          MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" RUSTMAP_TEGOLA_MANAGED_PROPERTIES_LIVE=1 cargo test --locked --bin map-tile-render-gpu actual_managed_property_sql_and_soviet_coverage -- --nocapture
+          cargo test --locked --lib native_property_tests -- --nocapture
+          cargo test --locked --lib native_geometry_eligibility_tests -- --nocapture
           mkdir -p "$RUNNER_TEMP/tegola-compiler-live-evidence"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_compiler_server_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-compiler-live-evidence"
       - name: Compiled private test manifest evidence (fixture only)

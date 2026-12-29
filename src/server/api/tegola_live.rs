@@ -4,8 +4,9 @@
 //! retain their existing source paths.
 use super::*;
 use anyhow::ensure;
-use map_tile_render_gpu::{sdk::mvt_required_fields,tegola_project_cache::{TegolaProjectCache,TegolaProjectTile},mvt_decode::{ancestor_tile,MvtLayerSpec}};
+use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjectTile},mvt_decode::{ancestor_tile,MvtLayerSpec}};
 use serde::Deserialize;
+use serde_json::Value;
 use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},io::Read,time::{Instant,Duration}};
 use tokio::sync::OnceCell;
 
@@ -27,10 +28,11 @@ struct Bindings{
     leaves:BTreeMap<String,Leaf>,
     #[serde(default)] maplibre_unsupported:Vec<String>,
     #[serde(default)] native_unsupported:Vec<String>,
+    #[serde(default)] native_fidelity_issues:Vec<Value>,
 }
 pub(super) struct Runtime{
     active:Active,pointer:PathBuf,bindings_dir:PathBuf,cache:TegolaProjectCache,bindings:BTreeMap<usize,Leaf>,
-    maplibre_unsupported:bool,managed_layer:Option<usize>,external_source:Option<String>,
+    maplibre_unsupported:bool,native_fidelity_issues:Vec<Value>,managed_layer:Option<usize>,external_source:Option<String>,
 }
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn safe(v:&str)->bool{!v.is_empty()&&v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'-'|b'.'))&&v!="."&&v!=".."}
@@ -74,8 +76,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         let leaf=b.leaves.get(&l.cfg.id).context("Tegola active generation missing vector leaf")?;
         let identity=app.source_identities[idx].context("missing authorized source identity")?;
         ensure!(leaf.source_identity==hex(&identity.source)&&leaf.filter_identity==hex(&identity.filter),"Tegola source authorization identity differs");
-        let spec=cache.specs().iter().find(|s|s.layer.name==leaf.source_layer).context("Tegola bound source layer missing")?;
-        for field in mvt_required_fields(&l.cfg.style)?{ensure!(spec.layer.fields.contains_key(&field),"Tegola saved style uses an unselected field");}
+        cache.verify_native_style(&leaf.source_layer,&l.cfg.style)?;
         // Activation includes hidden leaves. They can become visible without
         // regenerating a source layer; all raw data was explicitly authorized.
         groups.insert(leaf.source_layer.clone());bindings.insert(idx,leaf.clone());
@@ -83,13 +84,18 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
             ensure!(source_cache::managed_regional_generation(l).as_deref()==Some(active.data_revision.as_str()),"Tegola managed source generation changed");
             managed_layer=Some(idx);
         }else{
+            // A restarted operator can revoke a public-field policy. An old
+            // immutable bundle must not continue exposing revoked columns.
+            let policy=super::live_projects::tegola_compile::public_fields()?;
+            let spec=cache.specs().iter().find(|s|s.layer.name==leaf.source_layer).context("Tegola source layer missing")?;
+            ensure!(spec.layer.fields.is_empty()||policy.get(&format!("project/{project}/{}",l.cfg.id)).is_some_and(|a|spec.layer.fields.keys().all(|f|a.contains(f))),"Tegola external field policy changed");
             let source=l.catalog_leaf.as_ref().context("missing catalog binding")?.source_id();
             ensure!(external_source.as_deref().is_none_or(|v|v==source),"Tegola external source scope changed");
             external_source=Some(source.to_owned());
         }
     }
     ensure!(!bindings.is_empty()&&bindings.len()==b.leaves.len()&&groups.len()==cache.specs().len(),"Tegola generation includes unbound or missing source data");
-    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,maplibre_unsupported:!b.maplibre_unsupported.is_empty(),managed_layer,external_source});
+    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,maplibre_unsupported:!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,managed_layer,external_source});
     rt.verify(app)?;
     Ok(Some(rt))
 }
@@ -123,8 +129,7 @@ impl Runtime{
     pub(super) fn maxzoom(&self)->u8{self.cache.maxzoom()}
     fn verify_style(&self,idx:usize,style:&Style)->Result<&MvtLayerSpec>{
         let name=self.binding_name(idx).context("Tegola active layer not bound")?;
-        let spec=&self.cache.specs().iter().find(|s|s.layer.name==name).context("Tegola source layer missing")?.layer;
-        for field in mvt_required_fields(style)?{ensure!(spec.fields.contains_key(&field),"Tegola style uses an unselected field; recompile source");}Ok(spec)
+        self.cache.verify_native_style(name,style)
     }
     async fn acquire(&self,app:&App,target:Tile)->Result<TegolaProjectTile>{
         self.verify(app)?;
@@ -240,7 +245,7 @@ pub(super) fn document(app:&Shared,headers:&axum::http::HeaderMap,query:TileQuer
 
 pub(super) fn status(app:&App)->serde_json::Value{
     match &app.tegola{
-        Some(rt)=>serde_json::json!({"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"maplibre_unsupported":rt.maplibre_unsupported}),
+        Some(rt)=>serde_json::json!({"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"native_fidelity_issues":rt.native_fidelity_issues,"maplibre_unsupported":rt.maplibre_unsupported}),
         None=>serde_json::json!({"selected":app.tegola_activation_error,"available":false,"activation_error":app.tegola_activation_error}),
     }
 }

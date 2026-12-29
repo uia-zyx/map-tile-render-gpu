@@ -61,21 +61,23 @@ impl VectorScene {
 /// Tegola's original encoded coordinates, extent, buffer and quantization.
 pub struct MvtVectorScene{
     anchor:Tile,
-    fields:std::collections::BTreeMap<String,String>,
+    spec:MvtLayerSpec,
+    native_projection:Option<NativeMvtProjection>,
     scene:VectorScene,
 }
-pub use crate::data::mvt_decode::{MvtSourceTile,MvtLayerSpec,TegolaCacheTile,ValidatedMvtLayer,ValidatedMvtTile};
+pub use crate::data::mvt_decode::{MvtSourceTile,MvtLayerSpec,TegolaCacheTile,ValidatedMvtLayer,ValidatedMvtTile,NativeMvtProjection};
 impl MvtVectorScene{
     pub fn from_tile(source:&MvtSourceTile,spec:&MvtLayerSpec)->Result<Self>{
-        Ok(Self{anchor:source.anchor(),fields:spec.fields.clone(),scene:VectorScene::new(source.decode_layer(spec)?)?})
+        Ok(Self{anchor:source.anchor(),spec:spec.clone(),native_projection:None,scene:VectorScene::new(source.decode_layer(spec)?)?})
     }
     pub fn from_validated_layer(layer:ValidatedMvtLayer)->Result<Self>{
-        Ok(Self{anchor:layer.anchor,fields:layer.spec.fields,scene:VectorScene::new(layer.json)?})
+        Ok(Self{anchor:layer.anchor,spec:layer.spec,native_projection:layer.native_projection,scene:VectorScene::new(layer.json)?})
     }
     pub fn anchor(&self)->Tile{self.anchor}
     pub fn metadata(&self)->crate::geometry::SceneMetadata{self.scene.metadata()}
     fn validate_style(&self,style:&Style)->Result<()>{
-        for field in mvt_required_fields(style)?{ensure!(self.fields.contains_key(&field),"MVT style references an unselected scalar field");}
+        if let Some(p)=&self.native_projection{return p.supports(&self.spec,style);}
+        for field in mvt_required_fields(style)?{ensure!(self.spec.fields.contains_key(&field),"MVT style references an unselected scalar field");}
         Ok(())
     }
     pub fn render_rgba(&self,tile:Tile,style:&Style,backend:Backend<'_>)->Result<Vec<u8>>{
@@ -112,6 +114,121 @@ pub fn mvt_required_fields(style:&Style)->Result<std::collections::BTreeSet<Stri
         for line in &label.extra_lines{ensure!(line.json_path.is_none(),"MVT label nested field traversal unavailable");fields.insert(line.field.clone());}
     }
     Ok(fields)
+}
+
+
+/// Exact native property dependencies for an authorized, managed source.
+/// This is distinct from the ordinary public MVT SDK: nested OSM tag
+/// projection and SQL NULL restoration require a generation manifest.
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct NativeMvtRequirements {
+    pub direct:std::collections::BTreeSet<String>,
+    pub optional_direct:std::collections::BTreeSet<String>,
+    pub managed_tags:std::collections::BTreeSet<String>,
+}
+pub fn native_tag_key(key:&str)->bool{
+    !key.is_empty()&&key.len()<=48&&key.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b':'|b'-'))
+}
+impl NativeMvtRequirements{
+    fn field(&mut self,field:&str,path:Option<&str>)->Result<()>{
+        if let Some(path)=path{
+            ensure!(field=="tags"&&native_tag_key(path),"unavailable nested native MVT source field");
+            self.managed_tags.insert(path.into());return Ok(());
+        }
+        if let Some(key)=field.strip_prefix("tags."){
+            ensure!(native_tag_key(key),"unavailable nested native MVT tag");
+            self.managed_tags.insert(key.into());
+        }else{
+            ensure!(!field.contains('.')&&field!="tags","unavailable nested native MVT source field");
+            self.direct.insert(field.into());
+        }Ok(())
+    }
+    fn input(&mut self,input:&crate::style_expr::Input)->Result<()>{
+        use crate::style_expr::Input;
+        match input{
+            Input::Zoom=>Ok(()),Input::Field{field}=>self.field(field,None),
+            Input::ParsedField{field,json_path,..}=>self.field(field,json_path.as_deref()),
+        }
+    }
+    fn implicit(&mut self,keys:impl IntoIterator<Item=&'static str>,nested:bool){
+        for key in keys{
+            self.optional_direct.insert(key.into());
+            if nested{self.managed_tags.insert(key.into());}
+        }
+    }
+}
+pub fn mvt_native_requirements(style:&Style)->Result<NativeMvtRequirements>{
+    style.validate()?;
+    ensure!(style.spatial_mask.is_none()&&style.pattern.is_none()&&style.point_asset.is_none(),"native MVT project assets or masks unavailable");
+    let mut r=NativeMvtRequirements::default();
+    if let Some(filter)=&style.feature_filter{for c in &filter.conditions{r.input(c.native_source_input())?;}}
+    if let Some(passes)=&style.symbol_passes{for pass in passes{for c in &pass.conditions{r.input(c.native_source_input())?;}}}
+    if let Some(expr)=&style.expressions{for input in expr.native_source_inputs(){r.input(input)?;}}
+    if let Some(fill)=&style.feature_fill{r.field(&fill.field,None)?;}
+    if let Some(zoom)=&style.feature_zoom{r.field(&zoom.field,None)?;}
+    if let Some(declutter)=&style.point_declutter{if let Some(field)=&declutter.priority_field{r.field(field,None)?;}}
+    if let Some(label)=&style.label{
+        r.field(&label.field,label.json_path.as_deref())?;
+        for field in [&label.size_field,&label.angle_field,&label.priority_field].into_iter().flatten(){r.field(field,None)?;}
+        for line in &label.extra_lines{r.field(&line.field,line.json_path.as_deref())?;}
+    }
+    if style.road_attributes||style.road_options.is_some(){
+        r.implicit(["highway","lanes","lanes:forward","lanes:backward","lanes:both_ways","width","surface","tracktype","smoothness","access","motor_vehicle","construction","junction","oneway","ref","layer","bridge","tunnel"],true);
+        r.implicit(["category"],false);
+    }
+    if style.line_grade{r.implicit(["layer","bridge","tunnel"],true);}
+    if style.civil_symbols_historical{r.implicit(crate::civil_symbols::historical::source_keys(),true);}
+    else if style.civil_symbols{
+        r.implicit(["category","amenity","tourism","historic","railway","natural","man_made","building","leisure","landuse","kind"],false);
+    }
+    // Building aggregation uses exact direct source properties, never
+    // synthesizes a top-level building tag from OSM tags.
+    if style.building_aggregation.is_some(){r.implicit(["building","kind","highway","waterway","water","natural"],false);}
+    if style.generalize&&style.generalization.as_ref().is_none_or(|r|r.aggregate_buildings){r.implicit(["building","kind"],false);}
+    Ok(r)
+}
+
+/// Features whose established native paint depends on complete geometry,
+/// which a clipped MVT—even at the target zoom—does not supply. These are
+/// explicit migration blockers for fidelity, not unsupported style syntax.
+/// Plain quantized paint is still a diagnostic profile, never lossless.
+pub fn mvt_native_geometry_issues(style:&Style,kind:crate::mvt_decode::MvtGeometryKind)->Vec<&'static str>{
+    use crate::{mvt_decode::MvtGeometryKind,labels::Placement};
+    let mut issues=Vec::new();
+    let dash=style.dash.is_some()||style.line_options.as_ref().is_some_and(|o|o.dash_pattern.is_some())
+        ||style.symbol_passes.as_ref().is_some_and(|p|p.iter().any(|v|v.dash.is_some()));
+    match kind{
+        MvtGeometryKind::Point=>{},
+        MvtGeometryKind::Line=>{
+            if dash||style.road_attributes{issues.push("line_full_path_dash_phase");}
+            if style.label.as_ref().is_some_and(|l|matches!(l.placement,Placement::Auto|Placement::Line)){issues.push("line_full_path_label_anchor");}
+            if style.road_attributes&&style.road_options.as_ref().is_none_or(|o|o.arrows_min_zoom.is_some()){issues.push("line_full_path_arrow_phase");}
+            if style.generalize&&style.generalization.as_ref().map_or(style.casing.is_none()&&!dash,|g|g.min_line_extent_px>0.||g.line_tolerance_px>0.){issues.push("line_complete_geometry_generalization");}
+        },
+        MvtGeometryKind::Polygon=>{
+            if dash{issues.push("polygon_full_ring_dash_phase");}
+            if style.label.as_ref().is_some_and(|l|matches!(l.placement,Placement::Auto|Placement::Polygon)){issues.push("polygon_complete_geometry_anchor");}
+            if style.generalize&&(style.building_aggregation.is_some()||style.generalization.as_ref().is_none_or(|g|g.aggregate_buildings||g.min_polygon_bbox_px2>0.||g.polygon_tolerance_px>0.)){issues.push("polygon_complete_geometry_generalization");}
+        },
+    }
+    issues
+}
+
+#[cfg(test)]
+mod native_geometry_eligibility_tests{
+    use super::*;
+    use crate::mvt_decode::MvtGeometryKind;
+    #[test]
+    fn native_full_path_and_anchor_issues_are_not_property_issues(){
+        let mut style=Style::default();style.generalize=false;style.road_attributes=true;
+        style.label=Some(crate::labels::LabelStyle::default());
+        let issues=mvt_native_geometry_issues(&style,MvtGeometryKind::Line);
+        assert!(issues.contains(&"line_full_path_dash_phase")&&issues.contains(&"line_full_path_label_anchor"));
+        assert!(mvt_native_requirements(&style).is_ok());
+        style.road_attributes=false;style.label=None;style.dash=None;style.width=0.;
+        assert!(mvt_native_geometry_issues(&style,MvtGeometryKind::Line).is_empty());
+        assert!(mvt_native_geometry_issues(&style,MvtGeometryKind::Polygon).is_empty());
+    }
 }
 
 /// A local, already parsed layer in bottom-to-top paint order. The server

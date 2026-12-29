@@ -169,13 +169,66 @@ pub fn decode_legacy_mbtiles(bytes:&[u8],anchor:Tile,spec:&MvtLayerSpec)->Result
 /// MapLibre. It rejects hidden unknown fields, feature IDs, unused values
 /// and unexpected layers/attributes before the producer publishes a key.
 pub struct ValidatedMvtLayer{
-    pub(crate) anchor:Tile,pub(crate) spec:MvtLayerSpec,pub(crate) json:geojson::GeoJson,
+    pub(crate) anchor:Tile,pub(crate) spec:MvtLayerSpec,pub(crate) json:geojson::GeoJson,decoded_budget_bytes:usize,pub(crate) native_projection:Option<NativeMvtProjection>,
 }
 impl ValidatedMvtLayer{
     pub fn anchor(&self)->Tile{self.anchor}
     pub fn name(&self)->&str{&self.spec.name}
     pub fn json(&self)->&geojson::GeoJson{&self.json}
     pub fn into_json(self)->geojson::GeoJson{self.json}
+}
+
+/// Generation-private native source projection. Raw MVT stays scalar and
+/// standard; only native rendering reconstructs selected original fields.
+/// SQL NULL and absent source columns are not interchangeable.
+#[derive(Clone,Debug,Default,PartialEq,Eq,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeMvtProjection{
+    pub null_fields:BTreeSet<String>,
+    pub missing_fields:BTreeSet<String>,
+    pub tag_fields:BTreeSet<String>,
+}
+impl NativeMvtProjection{
+    pub fn validate(&self,spec:&MvtLayerSpec)->Result<()>{
+        ensure!(self.null_fields.len()+self.missing_fields.len()+self.tag_fields.len()<=128,"native MVT source projection exceeds budget");
+        ensure!(self.null_fields.iter().all(|k|valid_name(k)&&!k.contains('.')&&k!="tags"&&spec.fields.contains_key(k)),"invalid native SQL NULL projection");
+        ensure!(self.missing_fields.iter().all(|k|valid_name(k)&&!k.contains('.')&&k!="tags"&&!spec.fields.contains_key(k)),"invalid native absent column projection");
+        ensure!(self.tag_fields.iter().all(|k|crate::sdk::native_tag_key(k)&&spec.fields.get(&format!("tags.{k}")).is_some_and(|t|t=="String")),"invalid native managed tag projection");
+        ensure!(!spec.fields.contains_key("tags")&&spec.fields.keys().filter(|k|k.contains('.')).all(|k|k.strip_prefix("tags.").is_some_and(|tag|self.tag_fields.contains(tag))),"unsupported native nested property");
+        Ok(())
+    }
+    pub fn supports(&self,spec:&MvtLayerSpec,style:&crate::geometry::Style)->Result<()>{
+        self.validate(spec)?;
+        let r=crate::sdk::mvt_native_requirements(style)?;
+        ensure!(r.direct.iter().chain(&r.optional_direct).all(|k|spec.fields.contains_key(k)||self.missing_fields.contains(k)),"Tegola native source column unavailable; recompile source");
+        ensure!(r.managed_tags.is_subset(&self.tag_fields),"Tegola native source tag unavailable; recompile source");
+        Ok(())
+    }
+    fn restore(&self,spec:&MvtLayerSpec,json:&mut geojson::GeoJson)->Result<usize>{
+        self.validate(spec)?;
+        let geojson::GeoJson::FeatureCollection(fc)=json else{bail!("native MVT expected feature collection")};
+        let mut added=0usize;
+        for feature in &mut fc.features{
+            let props=feature.properties.as_mut().context("missing native MVT properties")?;
+            for key in &self.null_fields{
+                if !props.contains_key(key){added=added.saturating_add(key.len()+64);props.insert(key.clone(),Value::Null);}
+            }
+            // The managed import records an object of string valued OSM
+            // tags. No alias is copied into the direct namespace. This
+            // preserves road nested-first and historical conflict rejection.
+            if !self.tag_fields.is_empty(){
+                let mut tags=Map::new();
+                for key in &self.tag_fields{
+                    if let Some(value)=props.remove(&format!("tags.{key}")){
+                        ensure!(value.is_string(),"native managed tag must be text");
+                        added=added.saturating_add(key.len()+64);tags.insert(key.clone(),value);
+                    }
+                }
+                added=added.saturating_add(64);props.insert("tags".into(),Value::Object(tags));
+            }
+            ensure!(added<=MAX_OUTPUT,"native restored properties exceed layer budget");
+        }Ok(added)
+    }
 }
 pub struct ValidatedMvtTile{
     anchor:Tile,layers:Vec<ValidatedMvtLayer>,decoded_budget_bytes:usize,
@@ -185,6 +238,16 @@ impl ValidatedMvtTile{
     pub fn layers(&self)->&[ValidatedMvtLayer]{&self.layers}
     pub fn into_layers(self)->Vec<ValidatedMvtLayer>{self.layers}
     pub fn decoded_budget_bytes(&self)->usize{self.decoded_budget_bytes}
+    pub(crate) fn restore_native_properties(&mut self,projections:&BTreeMap<String,NativeMvtProjection>)->Result<()>{
+        for layer in &mut self.layers{if let Some(spec)=projections.get(&layer.spec.name){
+            let added=spec.restore(&layer.spec,&mut layer.json)?;
+            layer.decoded_budget_bytes=layer.decoded_budget_bytes.checked_add(added).context("native MVT layer budget overflow")?;
+            ensure!(layer.decoded_budget_bytes<=MAX_OUTPUT,"native MVT restored layer budget exceeded");
+            layer.native_projection=Some(spec.clone());
+            self.decoded_budget_bytes=self.decoded_budget_bytes.checked_add(added).context("native MVT decoded budget overflow")?;
+            ensure!(self.decoded_budget_bytes<=32*1024*1024,"native MVT aggregate projection budget exceeded");
+        }}Ok(())
+    }
 }
 /// Validate the complete raw MVT against a generation-specific manifest.
 /// A declared layer may be omitted in a valid empty tile. No unknown layer,
@@ -204,18 +267,20 @@ pub fn validate_project_bytes(anchor:Tile,bytes:&[u8],specs:&[ProjectMvtLayerSpe
     for layer in &parsed.decoded.layers{
         let spec=by_name.get(layer.name.as_str()).context("unexpected MVT project source layer")?;
         ensure!(layer.keys.iter().all(|key|spec.layer.fields.contains_key(key)),"unexpected MVT project attribute");
-        let mut keys_used=vec![false;layer.keys.len()];
+        // PostGIS registers selected SQL column names even if all rows are
+        // NULL. Every key above is manifest-authorized; an unused key has no
+        // value to disclose. Unreferenced VALUES are never allowed.
         let mut values_used=vec![false;layer.values.len()];
         for f in &layer.features{
             ensure!(f.id.is_none(),"unexpected MVT project feature identity");
             ensure!(f.r#type==Some(spec.geometry_kind.number()),"MVT project geometry kind differs from manifest");
             ensure!(f.tags.len()%2==0,"invalid MVT project tags");
             for pair in f.tags.chunks_exact(2){
-                *keys_used.get_mut(pair[0] as usize).context("invalid MVT project key index")?=true;
+                ensure!((pair[0] as usize)<layer.keys.len(),"invalid MVT project key index");
                 *values_used.get_mut(pair[1] as usize).context("invalid MVT project value index")?=true;
             }
         }
-        ensure!(keys_used.iter().all(|v|*v)&&values_used.iter().all(|v|*v),"unused MVT project key/value could expose unselected data");
+        ensure!(values_used.iter().all(|v|*v),"unused MVT project value could expose unselected data");
     }
     let mut layers=Vec::with_capacity(specs.len());let mut total=0usize;
     for project_spec in specs{
@@ -229,7 +294,7 @@ pub fn validate_project_bytes(anchor:Tile,bytes:&[u8],specs:&[ProjectMvtLayerSpe
             let expected=parsed.decoded.layers.iter().find(|l|l.name==spec.name).map_or(0,|l|l.features.len());
             ensure!(matches!(&json,geojson::GeoJson::FeatureCollection(c) if c.features.len()==expected),"MVT project contains row outside declared data predicate");
         }
-        layers.push(ValidatedMvtLayer{anchor,spec:spec.clone(),json});
+        layers.push(ValidatedMvtLayer{anchor,spec:spec.clone(),json,decoded_budget_bytes:budget,native_projection:None});
     }
     Ok(ValidatedMvtTile{anchor,layers,decoded_budget_bytes:total})
 }
@@ -291,4 +356,105 @@ fn same_file(a:&fs::Metadata,b:&fs::Metadata)->bool{
     match (a.modified(),b.modified()){(Ok(x),Ok(y)) if x==y=>(),_=>return false}
     #[cfg(unix)] {use std::os::unix::fs::MetadataExt;if a.dev()!=b.dev()||a.ino()!=b.ino(){return false;}}
     true
+}
+
+#[cfg(test)]
+mod native_property_tests{
+    use super::*;
+    use crate::sdk::{Backend,MvtVectorScene,VectorScene};
+    use serde_json::json;
+    fn encoded(name:&str,typ:i32,geometry:Vec<u32>,props:&[(&str,Value)])->Vec<u8>{
+        let keys=props.iter().map(|(k,_)|(*k).to_owned()).collect();
+        let values=props.iter().map(|(_,v)|match v{
+            Value::String(s)=>tile::Value{string_value:Some(s.clone()),..Default::default()},
+            Value::Bool(v)=>tile::Value{bool_value:Some(*v),..Default::default()},
+            v=>tile::Value{int_value:v.as_i64(),..Default::default()},
+        }).collect();
+        let tags=(0..props.len() as u32).flat_map(|i|[i,i]).collect();
+        MvtTile{layers:vec![tile::Layer{version:2,name:name.into(),features:vec![tile::Feature{id:None,tags,r#type:Some(typ),geometry}],keys,values,extent:Some(4096)}]}.encode_to_vec()
+    }
+    fn check(mut style:crate::geometry::Style,typ:i32,kind:MvtGeometryKind,geometry:Vec<u32>,
+        raw:&[(&str,Value)],expected:Value)->Result<()>{
+        style.generalize=false;
+        let req=crate::sdk::mvt_native_requirements(&style)?;
+        let mut fields:BTreeMap<String,String>=raw.iter().map(|(k,v)|((*k).into(),scalar_type(v).unwrap().into())).collect();
+        let mut null_fields=BTreeSet::new();
+        let mut missing_fields=BTreeSet::new();
+        for key in req.direct.iter().chain(&req.optional_direct){
+            if fields.contains_key(key){continue;}
+            if expected.get(key).is_some_and(Value::is_null){fields.insert(key.clone(),"String".into());null_fields.insert(key.clone());}
+            else{missing_fields.insert(key.clone());}
+        }
+        for key in &req.managed_tags{fields.insert(format!("tags.{key}"),"String".into());}
+        let spec=MvtLayerSpec{name:"native".into(),fields,filter:None};
+        let projection=NativeMvtProjection{null_fields,missing_fields,tag_fields:req.managed_tags};
+        projection.supports(&spec,&style)?;
+        let target=Tile::new(18,80008,80008)?;
+        let pbf=encoded("native",typ,geometry,raw);
+        let mut decoded=validate_project_bytes(target,&pbf,&[ProjectMvtLayerSpec{layer:spec.clone(),geometry_kind:kind}])?;
+        let mut oracle=decoded.layers()[0].json().clone();
+        let geojson::GeoJson::FeatureCollection(fc)=&mut oracle else{panic!("collection")};
+        fc.features[0].properties=Some(expected.as_object().unwrap().clone());
+        decoded.restore_native_properties(&BTreeMap::from([("native".into(),projection)]))?;
+        let layer=decoded.into_layers().pop().unwrap();
+        let geojson::GeoJson::FeatureCollection(fc)=layer.json() else{panic!("collection")};
+        assert_eq!(fc.features[0].properties.as_ref().unwrap(),expected.as_object().unwrap());
+        let local=MvtVectorScene::from_validated_layer(layer)?;
+        let original=VectorScene::new(oracle)?;
+        let a=local.render_rgba(target,&style,Backend::Cpu)?;
+        let b=original.render_rgba(target,&style,Backend::Cpu)?;
+        assert_eq!(a,b,"native property reconstruction changed paint");
+        assert!(a.chunks_exact(4).any(|p|p[3]>0),"nonempty property witness expected");
+        Ok(())
+    }
+    #[test]
+    fn native_project_null_dictionary_keys_remain_authorized_only()->Result<()>{
+        let anchor=Tile::new(14,5000,5000)?;
+        let bytes=encoded("fixture",1,vec![9,4096,4096],&[("name",json!("witness"))]);
+        let mut tile=MvtTile::decode(bytes.as_slice())?;
+        tile.layers[0].keys.push("nullable".into());
+        let spec=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"fixture".into(),fields:BTreeMap::from([("name".into(),"String".into()),("nullable".into(),"String".into())]),filter:None},geometry_kind:MvtGeometryKind::Point};
+        let specs=[spec];
+        assert!(validate_project_bytes(anchor,&tile.encode_to_vec(),&specs).is_ok());
+        tile.layers[0].keys.push("unselected_private".into());
+        assert!(validate_project_bytes(anchor,&tile.encode_to_vec(),&specs).err().unwrap().to_string().contains("unexpected MVT project attribute"));tile.layers[0].keys.pop();
+        tile.layers[0].values.push(tile::Value{string_value:Some("unused_private".into()),..Default::default()});
+        assert!(validate_project_bytes(anchor,&tile.encode_to_vec(),&specs).err().unwrap().to_string().contains("unused MVT project value"));tile.layers[0].values.pop();
+        tile.layers[0].features[0].tags.extend([0,0]);
+        assert!(validate_project_bytes(anchor,&tile.encode_to_vec(),&specs).err().unwrap().to_string().contains("duplicate MVT feature key"));
+        Ok(())
+    }
+    #[test]
+    fn native_projection_preserves_road_precedence_and_label_nested_tag()->Result<()>{
+        let mut style=crate::geometry::Style::default();
+        style.road_attributes=true;style.line_grade=true;
+        style.stroke=[0.1,0.2,0.8,1.];style.width=2.;
+        style.label=Some(serde_json::from_value(json!({"field":"tags.name","size":12,"min_zoom":0,"max_zoom":22}))?);
+        check(style,2,MvtGeometryKind::Line,vec![9,512,4096,10,7168,0],
+            &[("highway",json!("service")),("category",json!("residential")),("tags.highway",json!("motorway")),("tags.name",json!("Road")),("tags.bridge",json!("yes")),("tags.layer",json!("2")),("tags.surface",json!("gravel"))],
+            json!({"highway":"service","category":"residential","tags":{"highway":"motorway","name":"Road","bridge":"yes","layer":"2","surface":"gravel"}}))
+    }
+    #[test]
+    fn native_projection_preserves_null_missing_and_typed_expressions()->Result<()>{
+        let mut style=crate::geometry::Style::default();
+        style.radius=6.;style.point=[0.1,0.1,0.1,1.];
+        style.feature_filter=Some(serde_json::from_value(json!({"mode":"all","conditions":[
+            {"input":{"kind":"field","field":"nullable"},"op":"eq","value":null},
+            {"input":{"kind":"field","field":"missing"},"op":"is_null"}
+        ]}))?);
+        style.expressions=Some(serde_json::from_value(json!({"point":{"op":"rules","rules":[{"min_zoom":0,"max_zoom":22,"stop":true,
+            "predicate":{"kind":"all","children":[{"kind":"condition","condition":{"input":{"kind":"parsed_field","field":"tags","json_path":"lanes","format":"number"},"op":"gte","value":2}},
+            {"kind":"not","child":{"kind":"condition","condition":{"input":{"kind":"field","field":"missing"},"op":"eq","value":null}}}]},
+            "value":[0.0,0.8,0.2,1.0]}],"fallback":[1.0,0.0,0.0,1.0]}}))?);
+        check(style,1,MvtGeometryKind::Point,vec![9,4096,4096],&[("tags.lanes",json!("3"))],json!({"nullable":null,"tags":{"lanes":"3"}}))
+    }
+    #[test]
+    fn native_historical_projection_keeps_direct_nested_conflicts()->Result<()>{
+        let mut style=crate::geometry::Style::default();
+        style.radius=4.;style.point=[0.2,0.2,0.3,1.];
+        style.civil_symbols=true;style.civil_symbols_monochrome=true;style.civil_symbols_historical=true;
+        check(style,1,MvtGeometryKind::Point,vec![9,4096,4096],
+            &[("natural",json!("tree")),("tags.natural",json!("rock")),("tags.amenity",json!("school"))],
+            json!({"natural":"tree","tags":{"natural":"rock","amenity":"school"}}))
+    }
 }
