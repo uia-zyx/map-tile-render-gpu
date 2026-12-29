@@ -979,6 +979,7 @@ async fn render_png(
 struct FinalLineage{stamp:Option<[u8;32]>,immutable:bool,raster:bool}
 fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,&'static str>{
     use sha2::{Digest,Sha256};
+    let lineage_started=Instant::now();
     let mut dependencies=BTreeSet::new();
     let scale=super::scale_visibility::xyz(tile.z);
     for &idx in layers{
@@ -1012,11 +1013,26 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
     // Managed exact results have their own persistent revision even when
     // speculative parent coverage is OFF. An attestation mismatch must
     // never fall through to an unversioned legacy PNG.
-    let managed_source=dependencies.iter().any(|&i|source_cache::managed_regional_source(&s.layers[i]).is_some());
-    if dependencies.iter().any(|&i|source_cache::managed_regional_source(&s.layers[i]).is_some()&&source_cache::managed_regional_generation(&s.layers[i]).is_none()){
-        return Err("managed_attestation_missing");
+    // The launcher pointer attests one exact immutable generation, not
+    // individual paint leaves. Take one coherent attestation per stamp
+    // calculation and retain each leaf's original generation in the hash.
+    // The caller independently recomputes the complete stamp before using
+    // a cached result and after rendering; this is never a TTL cache.
+    let mut managed_generations=HashMap::<usize,String>::new();
+    let mut verified_generation:Option<String>=None;
+    let mut attestation_probes=0usize;
+    for &idx in &dependencies{
+        let l=&s.layers[idx];
+        if let Some(expected)=source_cache::managed_regional_source(l){
+            if verified_generation.as_ref()!=Some(&expected){
+                attestation_probes+=1;
+                if source_cache::managed_regional_generation(l).as_ref()!=Some(&expected){return Err("managed_attestation_missing");}
+                verified_generation=Some(expected.clone());
+            }
+            managed_generations.insert(idx,expected);
+        }
     }
-    let exact_managed=exact&&managed_source;
+    let exact_managed=exact&&!managed_generations.is_empty();
     let versioned_postgis=parent||exact_managed;
     let legacy=FinalLineage{stamp:None,immutable:false,raster:false};
     if !versioned_postgis&&!raster_versioned{return Ok(legacy);}
@@ -1045,6 +1061,14 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
         h.update(std::env::var("MAP_RASTER_SOURCE_CACHE_EPOCH").unwrap_or_default().as_bytes());
     }
     let mut immutable=true;
+    // Revision counters are keyed by physical source hash, not filter or
+    // paint leaf. Sharing only within this synchronous stamp computation
+    // removes repeated direct-file probes while preserving all per-layer
+    // indices, filters and revisions in the exact existing SHA256 sequence.
+    let mut parent_revisions=HashMap::<[u8;32],u64>::new();
+    let mut exact_revisions=HashMap::<[u8;32],u64>::new();
+    let dependency_count=dependencies.len();
+    let mut postgis_dependencies=0usize;
     for idx in dependencies{
         let l=&s.layers[idx];
         if matches!(l.cfg.kind,Kind::Raster|Kind::Hillshade){
@@ -1060,13 +1084,24 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
         if l.dsn.is_none(){continue;}
         let identity=s.source_identities[idx].ok_or("source_identity_missing")?;
         h.update((idx as u64).to_le_bytes());h.update(identity.source);h.update(identity.filter);
-        h.update(s.source_cache.parent.final_source_revision(s,identity).ok_or("parent_revision_unavailable")?.to_le_bytes());
-        if exact{h.update(s.source_cache.parent.final_exact_revision(s,identity).ok_or("exact_revision_unavailable")?.to_le_bytes());}
-        let managed=source_cache::managed_regional_generation(l);
-        if source_cache::managed_regional_source(l).is_some()&&managed.is_none(){return Err("managed_attestation_missing");}
+        postgis_dependencies+=1;
+        let parent_revision=match parent_revisions.get(&identity.source){
+            Some(&revision)=>revision,
+            None=>{let revision=s.source_cache.parent.final_source_revision(s,identity).ok_or("parent_revision_unavailable")?;parent_revisions.insert(identity.source,revision);revision}
+        };
+        h.update(parent_revision.to_le_bytes());
+        if exact{
+            let revision=match exact_revisions.get(&identity.source){
+                Some(&revision)=>revision,
+                None=>{let revision=s.source_cache.parent.final_exact_revision(s,identity).ok_or("exact_revision_unavailable")?;exact_revisions.insert(identity.source,revision);revision}
+            };
+            h.update(revision.to_le_bytes());
+        }
+        let managed=managed_generations.get(&idx);
         immutable &= managed.is_some();
         h.update(serde_json::to_vec(&managed).map_err(|_|"stamp_encoding")?);
     }
+    tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),duration_ms=ms(lineage_started.elapsed()),dependencies=dependency_count,postgis_dependencies,attestation_probes,parent_revision_probes=parent_revisions.len(),exact_revision_probes=exact_revisions.len(),"composite_lineage");
     Ok(FinalLineage{stamp:Some(h.finalize().into()),immutable,raster:raster_versioned})
 }
 
