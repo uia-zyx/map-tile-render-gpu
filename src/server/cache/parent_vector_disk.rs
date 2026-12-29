@@ -2,7 +2,7 @@
 //! generation tombstone fences old writers and old files after refresh.
 use anyhow::{anyhow,ensure,Context,Result};
 use sha2::{Digest,Sha256};
-use std::{collections::HashMap,fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,Weak,atomic::{AtomicBool,AtomicU64,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use std::{collections::{HashMap,HashSet},num::NonZeroUsize,fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,Weak,atomic::{AtomicBool,AtomicU64,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 const MAGIC:&str="Map Tile Studio: native raw parent vectors v1\n";
 const MARKER:&str=".map-parent-format";
 const LOCK:&str=".map-parent-lock";
@@ -11,6 +11,9 @@ const MAX_ENTRIES:usize=8192;
 const MAX_REVISIONS:usize=8192;
 const EXACT_ENTRIES:usize=65536; // finite compatibility quota only
 const HEADER:u64=32;
+const LEGACY_SCAN_MAX:usize=4096;
+const NEGATIVE_MAX:usize=4096;
+const NEGATIVE_TTL:Duration=Duration::from_secs(1);
 const MAX_BLOCK:u64=8*1024*1024+8;
 const MAX_EXACT_BLOCK:u64=32*1024*1024+8;
 fn block_limit(name:&str)->u64{if name.ends_with(".exact.bin"){MAX_EXACT_BLOCK}else{MAX_BLOCK}}
@@ -68,6 +71,17 @@ pub(super) fn density_marker_name(prefix:&str,name:&str)->Option<String>{
     if !hex64(prefix)||!owned(name)||!name.starts_with(prefix)||!name.ends_with(".managed.bin"){return None;}
     Some(format!("{}.{}.managed.bin",prefix,hash(&[b"parent-density-ledger-v1-8000-6291456",name.as_bytes()])))
 }
+/// Separate complete page manifest and deterministic page ordinals. Orphan
+/// pages from failed/retried builds cannot be admitted without the manifest;
+/// a retry replaces at most the same bounded ordinal slots.
+pub(super) fn page_manifest_name(prefix:&str,name:&str)->Option<String>{
+    if !hex64(prefix)||!owned(name)||!name.starts_with(prefix)||!name.ends_with(".managed.bin"){return None;}
+    Some(format!("{}.{}.managed.bin",prefix,hash(&[b"strict-parent-paged-manifest-v1",name.as_bytes()])))
+}
+pub(super) fn page_payload_name(prefix:&str,manifest:&str,ordinal:u32)->Option<String>{
+    if !hex64(prefix)||!owned(manifest)||!manifest.starts_with(prefix)||!manifest.ends_with(".managed.bin"){return None;}
+    Some(format!("{}.{}.managed.bin",prefix,hash(&[b"strict-parent-paged-payload-v1",manifest.as_bytes(),&ordinal.to_le_bytes()])))
+}
 /// Exact-query payloads have a distinct format/name but the same source
 /// prefix so a durable refresh fences both exact and parent geometry.
 pub(super) fn exact_name(prefix:&str,revision:u64,managed:&str,key:&[u8])->String{
@@ -96,7 +110,7 @@ impl Index{
 }
 type ReadFlight=tokio::sync::OnceCell<Option<Arc<Vec<u8>>>>;
 #[derive(Clone,Debug,Eq,PartialEq,Hash)]struct ReadKey{prefix:String,revision:u64,name:String}
-pub(super) struct ParentDisk{root:PathBuf,_lock:File,quota:u64,entry_limit:usize,reserve:Option<u64>,ttl:Duration,direct:bool,direct_bytes:AtomicU64,pending_bytes:AtomicU64,index:Mutex<Index>,read_flights:Mutex<HashMap<ReadKey,Weak<ReadFlight>>>,read_coalesced:AtomicU64,read_bytes:AtomicU64,io:Arc<tokio::sync::Semaphore>,write_io:Arc<tokio::sync::Semaphore>,failed:AtomicBool,hits:AtomicU64,writes:AtomicU64,errors:AtomicU64,space_skips:AtomicU64,index_misses:AtomicU64}
+pub(super) struct ParentDisk{root:PathBuf,_lock:File,quota:u64,entry_limit:usize,reserve:Option<u64>,ttl:Duration,direct:bool,legacy_prefixes:Option<HashSet<String>>,negative:Mutex<lru::LruCache<String,(u64,Instant)>>,mutation_epoch:AtomicU64,negative_hits:AtomicU64,path_probes:AtomicU64,path_probe_micros:AtomicU64,revision_probes:AtomicU64,revision_probe_micros:AtomicU64,direct_bytes:AtomicU64,pending_bytes:AtomicU64,index:Mutex<Index>,read_flights:Mutex<HashMap<ReadKey,Weak<ReadFlight>>>,read_coalesced:AtomicU64,read_bytes:AtomicU64,io:Arc<tokio::sync::Semaphore>,write_io:Arc<tokio::sync::Semaphore>,failed:AtomicBool,hits:AtomicU64,writes:AtomicU64,errors:AtomicU64,space_skips:AtomicU64,index_misses:AtomicU64}
 // Explicitly unlock at final owner drop. A concurrently forked subprocess may
 // briefly inherit the file description until exec; close alone can then leave
 // flock held even though all ParentDisk owners have finished.
@@ -140,11 +154,24 @@ impl ParentDisk{
             if m.len()<HEADER+13||m.len()>HEADER+block_limit(n)||m.modified()?.elapsed().is_ok_and(|age|age>=ttl){fs::remove_file(item.path())?;continue;}
             index.bytes=index.bytes.checked_add(m.len()).context("parent disk budget overflow")?;index.insert_file(n.to_owned(),Entry{size:m.len(),access:Instant::now(),modified:m.modified()?,source_ms:None});
         }}
-        let d=Self{root,_lock:lock,quota,entry_limit,reserve,ttl,direct,direct_bytes:AtomicU64::new(0),pending_bytes:AtomicU64::new(0),index:Mutex::new(index),read_flights:Mutex::new(HashMap::new()),read_coalesced:0.into(),read_bytes:0.into(),io:Arc::new(tokio::sync::Semaphore::new(4)),write_io:Arc::new(tokio::sync::Semaphore::new(2)),failed:AtomicBool::new(false),hits:AtomicU64::new(0),writes:AtomicU64::new(0),errors:AtomicU64::new(0),space_skips:AtomicU64::new(0),index_misses:AtomicU64::new(0)};
+        let legacy_prefixes=if direct{Self::legacy_prefixes(&root)}else{None};
+        let d=Self{root,_lock:lock,quota,entry_limit,reserve,ttl,direct,legacy_prefixes,negative:Mutex::new(lru::LruCache::new(NonZeroUsize::new(NEGATIVE_MAX).unwrap())),mutation_epoch:0.into(),negative_hits:0.into(),path_probes:0.into(),path_probe_micros:0.into(),revision_probes:0.into(),revision_probe_micros:0.into(),direct_bytes:AtomicU64::new(0),pending_bytes:AtomicU64::new(0),index:Mutex::new(index),read_flights:Mutex::new(HashMap::new()),read_coalesced:0.into(),read_bytes:0.into(),io:Arc::new(tokio::sync::Semaphore::new(4)),write_io:Arc::new(tokio::sync::Semaphore::new(2)),failed:AtomicBool::new(false),hits:AtomicU64::new(0),writes:AtomicU64::new(0),errors:AtomicU64::new(0),space_skips:AtomicU64::new(0),index_misses:AtomicU64::new(0)};
         {let mut i=d.index.lock().unwrap();while i.bytes>quota||i.files.len()>entry_limit{ensure!(d.evict(&mut i),"parent disk quota unavailable");}}Ok(d)
     }
+    /// Only a bounded, filename-only compatibility hint; large/ambiguous
+    /// roots are unknown, never falsely reported as empty. Internal writes
+    /// always use sharded paths. No full cache index or payload read.
+    fn legacy_prefixes(root:&Path)->Option<HashSet<String>>{
+        let mut prefixes=HashSet::new();
+        for (i,item) in fs::read_dir(root).ok()?.enumerate(){
+            if i>=LEGACY_SCAN_MAX{return None;}
+            let item=item.ok()?;let name=item.file_name();let Some(name)=name.to_str()else{continue;};
+            if owned(name){prefixes.insert(name[..64].to_owned());}
+        }
+        Some(prefixes)
+    }
     // Unlimited mode uses deterministic bounded-depth paths and no complete
-    // resident index or startup directory scan. Legacy flat files remain
+    // resident index. Legacy flat files remain
     // readable. Private root + checked non-symlink directories are mandatory.
     fn checked_dir(path:&Path,create:bool)->Result<bool>{
         match fs::symlink_metadata(path){Ok(m)=>{ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid vector shard");Ok(true)},
@@ -164,6 +191,11 @@ impl ParentDisk{
         Ok(self.root.join(name))
     }
     fn direct_revision(&self,prefix:&str)->Option<u64>{
+        let at=Instant::now();let result=self.read_direct_revision(prefix);
+        self.revision_probes.fetch_add(1,Ordering::Relaxed);
+        self.revision_probe_micros.fetch_add(at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,Ordering::Relaxed);result
+    }
+    fn read_direct_revision(&self,prefix:&str)->Option<u64>{
         if !hex64(prefix)||self.failed.load(Ordering::Relaxed){return None;}let name=format!("{prefix}.rev");let path=self.root.join(&name);
         match fs::symlink_metadata(&path){
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Some(0),
@@ -173,7 +205,39 @@ impl ParentDisk{
             },_=>None}
     }
     fn direct_exists_hint(&self,prefix:&str,name:&str)->bool{
-        self.direct_path(prefix,name,false).ok().and_then(|p|fs::symlink_metadata(p).ok()).is_some_and(|m|m.is_file()&&!m.file_type().is_symlink()&&m.len()>=HEADER+13&&m.len()<=HEADER+block_limit(name))
+        if !hex64(prefix)||!owned(name)||!name.starts_with(prefix){return false;}
+        let epoch=self.mutation_epoch.load(Ordering::Acquire);
+        if self.negative.lock().ok().and_then(|mut n|n.get(name).copied()).is_some_and(|(seen,at)|seen==epoch&&at.elapsed()<NEGATIVE_TTL)&&self.mutation_epoch.load(Ordering::Acquire)==epoch{
+            self.negative_hits.fetch_add(1,Ordering::Relaxed);return false;
+        }
+        let start=Instant::now();
+        // Only genuine ENOENT on both valid sharded and compatible flat
+        // paths can become a short negative hint. Permission, corruption,
+        // symlink, invalid size or other errors are never negatively cached.
+        let check=||->Result<Option<bool>>{
+            let directory=self.root.join(prefix);
+            if Self::checked_dir(&directory,false)?{
+                let shard=directory.join(&name[65..67]);
+                if Self::checked_dir(&shard,false)?{
+                    match fs::symlink_metadata(shard.join(name)){
+                        Ok(m)=>return Ok(Some(m.is_file()&&!m.file_type().is_symlink()&&m.len()>=HEADER+13&&m.len()<=HEADER+block_limit(name))),
+                        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                        Err(e)=>return Err(e.into())
+                    }
+                }
+            }
+            match fs::symlink_metadata(self.root.join(name)){
+                Ok(m)=>Ok(Some(m.is_file()&&!m.file_type().is_symlink()&&m.len()>=HEADER+13&&m.len()<=HEADER+block_limit(name))),
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),
+                Err(e)=>Err(e.into())
+            }
+        };
+        let outcome=check();self.path_probes.fetch_add(1,Ordering::Relaxed);
+        self.path_probe_micros.fetch_add(start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,Ordering::Relaxed);
+        if matches!(&outcome,Ok(None))&&self.mutation_epoch.load(Ordering::Acquire)==epoch{
+            if let Ok(mut n)=self.negative.lock(){n.put(name.to_owned(),(epoch,Instant::now()));}
+        }
+        matches!(outcome,Ok(Some(true)))
     }
     fn direct_exists(&self,prefix:&str,revision:u64,name:&str)->bool{
         self.direct_revision(prefix)==Some(revision)&&self.direct_exists_hint(prefix,name)
@@ -228,6 +292,8 @@ impl ParentDisk{
             if self.reserve.is_some_and(|reserve|!free_space_allows(available_bytes(&self.root),reserve,0)){self.space_skips.fetch_add(1,Ordering::Relaxed);return Err(anyhow!("vector space reserve"));}
             if let Ok(m)=fs::symlink_metadata(&path){ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid vector destination");}
             let modified=f.as_file().metadata()?.modified()?;f.persist(&path).map_err(|_|anyhow!("vector commit"))?;
+            // Invalidate all short hints even if a later durability sync fails.
+            self.mutation_epoch.fetch_add(1,Ordering::AcqRel);
             File::open(directory)?.sync_all()?;File::open(directory.parent().context("vector prefix")?)?.sync_all()?;File::open(&self.root)?.sync_all()?;Ok(modified)})();
         match result{Ok(modified)=>{if let Some(ms)=source_timestamp(data){self.direct_verified(name,size,modified,ms);}self.direct_bytes.fetch_add(size,Ordering::Relaxed);self.writes.fetch_add(1,Ordering::Relaxed);true},Err(_)=>{self.errors.fetch_add(1,Ordering::Relaxed);false}}
     }
@@ -235,7 +301,7 @@ impl ParentDisk{
         let _fence=self.index.lock().map_err(|_|anyhow!("vector cache lock"))?;
         let revision=self.direct_revision(prefix).context("vector revision")?.checked_add(1).context("vector revision overflow")?;
         let name=format!("{prefix}.rev");let data=revision.to_le_bytes();let mut f=tempfile::Builder::new().prefix(TEMP).rand_bytes(12).tempfile_in(&self.root)?;
-        f.write_all(&checksum(&name,&data))?;f.write_all(&data)?;f.as_file().sync_all()?;f.persist(self.root.join(name)).map_err(|_|anyhow!("vector revision commit"))?;File::open(&self.root)?.sync_all()?;
+        f.write_all(&checksum(&name,&data))?;f.write_all(&data)?;f.as_file().sync_all()?;f.persist(self.root.join(name)).map_err(|_|anyhow!("vector revision commit"))?;self.mutation_epoch.fetch_add(1,Ordering::AcqRel);File::open(&self.root)?.sync_all()?;
         // Tombstone is the correctness fence. Cleanup only the known source
         // and owned filenames, streaming without collecting unbounded metadata.
         let mut removed=0usize;
@@ -260,7 +326,7 @@ impl ParentDisk{
         !self.failed.load(Ordering::Relaxed)&&*i.revisions.get(prefix).unwrap_or(&0)==revision&&i.files.contains_key(name)
     }
     pub(super) fn indexed_source(&self,prefix:&str,revision:u64)->bool{
-        if self.direct{return self.direct_revision(prefix)==Some(revision)&&Self::checked_dir(&self.root.join(prefix),false).unwrap_or(false);}let Ok(i)=self.index.lock()else{return false;};
+        if self.direct{return self.direct_revision(prefix)==Some(revision)&&(self.legacy_prefixes.as_ref().is_none_or(|p|p.contains(prefix))||Self::checked_dir(&self.root.join(prefix),false).unwrap_or(false));}let Ok(i)=self.index.lock()else{return false;};
         !self.failed.load(Ordering::Relaxed)&&*i.revisions.get(prefix).unwrap_or(&0)==revision&&i.prefix_files.contains_key(prefix)
     }
     pub(super) fn indexed_candidates<'a>(&self,prefix:&str,revision:u64,names:impl IntoIterator<Item=&'a str>)->Vec<&'a str>{
@@ -348,10 +414,50 @@ impl ParentDisk{
     pub(super) async fn lookup_exact(self:&Arc<Self>,prefix:String,revision:u64,name:String)->Option<Arc<Vec<u8>>>{if !self.direct&&!self.lookup_indexed(&prefix,revision,&name){return None;}self.lookup_shared(prefix,revision,name,true,true).await}
     pub(super) async fn store_exact(self:&Arc<Self>,prefix:String,revision:u64,name:String,data:Arc<Vec<u8>>)->bool{let disk=self.clone();let Ok(permit)=disk.write_io.clone().acquire_owned().await else{return false};tokio::task::spawn_blocking(move||{let _p=permit;disk.put(&prefix,revision,&name,&data)}).await.unwrap_or(false)}
     pub(super) async fn refresh(self:&Arc<Self>,prefix:String)->Result<usize>{let disk=self.clone();let permit=disk.io.clone().acquire_owned().await?;tokio::task::spawn_blocking(move||{let _p=permit;disk.invalidate(&prefix)}).await?}
-    pub(super) fn stats(&self)->serde_json::Value{let i=self.index.lock().unwrap();serde_json::json!({"available":!self.failed.load(Ordering::Relaxed),"entries":if self.direct{None}else{Some(i.files.len())},"bytes":if self.direct{None}else{Some(i.bytes)},"index_mode":if self.direct{"direct_sharded"}else{"bounded_lru"},"verified_metadata_entries":if self.direct{Some(i.files.len())}else{None},"session_written_bytes":self.direct_bytes.load(Ordering::Relaxed),"pending_write_bytes":self.pending_bytes.load(Ordering::Relaxed),"exact_read_workers":4,"exact_write_workers":2,"quota_bytes":if self.quota==u64::MAX{None}else{Some(self.quota)},"unlimited":self.quota==u64::MAX,"reserve_bytes":self.reserve,"available_bytes":self.reserve.and_then(|_|available_bytes(&self.root)),"space_skips":self.space_skips.load(Ordering::Relaxed),"index_misses":self.index_misses.load(Ordering::Relaxed),"max_entries":if self.direct{None}else{Some(self.entry_limit)},"hits":self.hits.load(Ordering::Relaxed),"read_coalesced":self.read_coalesced.load(Ordering::Relaxed),"session_read_bytes":self.read_bytes.load(Ordering::Relaxed),"writes":self.writes.load(Ordering::Relaxed),"errors":self.errors.load(Ordering::Relaxed)})}
+    pub(super) fn stats(&self)->serde_json::Value{let i=self.index.lock().unwrap();let mut result=serde_json::json!({"available":!self.failed.load(Ordering::Relaxed),"entries":if self.direct{None}else{Some(i.files.len())},"bytes":if self.direct{None}else{Some(i.bytes)},"index_mode":if self.direct{"direct_sharded"}else{"bounded_lru"},"verified_metadata_entries":if self.direct{Some(i.files.len())}else{None},"session_written_bytes":self.direct_bytes.load(Ordering::Relaxed),"pending_write_bytes":self.pending_bytes.load(Ordering::Relaxed),"exact_read_workers":4,"exact_write_workers":2,"quota_bytes":if self.quota==u64::MAX{None}else{Some(self.quota)},"unlimited":self.quota==u64::MAX,"reserve_bytes":self.reserve,"available_bytes":self.reserve.and_then(|_|available_bytes(&self.root)),"space_skips":self.space_skips.load(Ordering::Relaxed),"index_misses":self.index_misses.load(Ordering::Relaxed),"max_entries":if self.direct{None}else{Some(self.entry_limit)},"hits":self.hits.load(Ordering::Relaxed),"read_coalesced":self.read_coalesced.load(Ordering::Relaxed),"session_read_bytes":self.read_bytes.load(Ordering::Relaxed),"writes":self.writes.load(Ordering::Relaxed),"errors":self.errors.load(Ordering::Relaxed)});let timings=serde_json::json!({"path_probes":self.path_probes.load(Ordering::Relaxed),"path_probe_micros":self.path_probe_micros.load(Ordering::Relaxed),"negative_hits":self.negative_hits.load(Ordering::Relaxed),"negative_limit":NEGATIVE_MAX,"legacy_index_complete":self.legacy_prefixes.is_some(),"revision_probes":self.revision_probes.load(Ordering::Relaxed),"revision_probe_micros":self.revision_probe_micros.load(Ordering::Relaxed)});result.as_object_mut().unwrap().extend(timings.as_object().unwrap().clone());result}
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[tokio::test]
+    async fn legacy_flat_parent_is_discoverable_after_unlimited_restart(){
+        let dir=tempfile::tempdir().unwrap();let root=dir.path().join("legacy");
+        let prefix=source_prefix(Some("legacy"),&[53;32]);
+        let tile=map_tile_render_gpu::tile::Tile::new(14,101,102).unwrap();
+        let name=block_name(&prefix,&[11;32],&[12;32],0,tile);
+        let data=Arc::new(block());
+        {
+            let disk=ParentDisk::test_open(root.clone(),16*1024*1024,Duration::from_secs(30));
+            assert!(disk.store(prefix.clone(),0,name.clone(),data.clone()).await);
+            assert!(root.join(&name).is_file());assert!(!root.join(&prefix).exists());
+        }
+        let disk=Arc::new(ParentDisk::open_policy(root,u64::MAX,Duration::from_secs(30),16,None).unwrap());
+        assert!(disk.indexed_source(&prefix,0));
+        assert_eq!(disk.indexed_candidates(&prefix,0,[name.as_str()]),vec![name.as_str()]);
+        assert_eq!(disk.lookup(prefix.clone(),0,name.clone()).await.as_deref(),Some(data.as_ref()));
+    }
+    #[tokio::test]
+    async fn negative_metadata_hint_is_bounded_and_invalidated_by_persistence(){
+        let dir=tempfile::tempdir().unwrap();let disk=Arc::new(ParentDisk::open_policy(dir.path().join("hint"),u64::MAX,Duration::MAX,16,None).unwrap());
+        let prefix=source_prefix(None,&[54;32]);let tile=map_tile_render_gpu::tile::Tile::new(14,103,104).unwrap();
+        let name=block_name(&prefix,&[13;32],&[14;32],0,tile);
+        assert!(!disk.indexed_source(&prefix,0));
+        for _ in 0..64{assert!(!disk.indexed(&prefix,0,&name));}
+        assert_eq!(disk.path_probes.load(Ordering::Relaxed),1);
+        assert_eq!(disk.negative_hits.load(Ordering::Relaxed),63);
+        let data=Arc::new(block());assert!(disk.store(prefix.clone(),0,name.clone(),data.clone()).await);
+        assert!(disk.indexed_source(&prefix,0));assert!(disk.indexed(&prefix,0,&name));
+        assert_eq!(disk.lookup(prefix.clone(),0,name.clone()).await.as_deref(),Some(data.as_ref()));
+        assert!(disk.refresh(prefix.clone()).await.is_ok());assert!(!disk.indexed(&prefix,0,&name));
+        let bad=block_name(&prefix,&[15;32],&[16;32],1,tile);let path=disk.direct_path(&prefix,&bad,true).unwrap();
+        fs::write(&path,b"bad").unwrap();
+        let before=disk.path_probes.load(Ordering::Relaxed);
+        assert!(!disk.indexed(&prefix,1,&bad));assert!(!disk.indexed(&prefix,1,&bad));
+        assert_eq!(disk.path_probes.load(Ordering::Relaxed),before+2);
+        // Existing malformed files are not recorded as absent and cannot
+        // enter the fully verified cache. Repair remains visible immediately.
+        assert!(disk.store(prefix.clone(),1,bad.clone(),data.clone()).await);
+        assert_eq!(disk.lookup(prefix,1,bad).await.as_deref(),Some(data.as_ref()));
+    }
     #[tokio::test]
     async fn known_absent_parent_disk_keys_never_wait_for_io(){
         let root=tempfile::tempdir().unwrap();

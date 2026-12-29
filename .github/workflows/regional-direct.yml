@@ -162,13 +162,28 @@ jobs:
           q=p["postgis_query_cache"]; assert q["enabled"] and q["mode"]=="read-write" and q["ttl_seconds"]==30 and q["disk_miss_reuse"]
           assert q["parent"]["enabled"] and q["parent"]["parent_zoom"]==1 and q["parent"]["max_zoom"]==22
           assert [(b["min_zoom"],b["max_zoom"]) for b in q["parent"]["bands"]]==[(1,3),(4,7),(8,11),(12,13),(14,17),(18,22)]
-          assert q["parent"]["interactive_policy"]=="background" and q["tight_polygon_bounds"]
+          assert q["parent"]["interactive_policy"]=="strict" and q["parent"]["regional_auto"]=="strict_managed" and q["parent"]["strict_managed_only"] and q["tight_polygon_bounds"]
+          assert q["parent"]["strict_anchor"]==14 and q["parent"]["strict_min_zoom"]==15
           assert q["auto_batch"]
           assert q["parent"]["disk"]["available"]
           assert p["disk_tile_cache"]["enabled"] and p["disk_tile_cache"]["mode"]=="read-write"
           assert p["raster_source_cache"]["enabled"]
           PY
           /usr/bin/python3 direct_render_smoke.py http://localhost:18084 direct "$RUNNER_TEMP/direct-result"
+          # Intentional new managed default above; explicit legacy policy
+          # must still boot, preserve the imported generation, and render
+          # identical native PNG/WMS pixels with the same saved styles.
+          MAP_POSTGIS_PARENT_INTERACTIVE_POLICY=background docker compose up -d --no-deps --force-recreate renderer
+          renderer_ready
+          curl -fsS localhost:18084/api/projects/example-russian-topo/healthz > "$RUNNER_TEMP/direct-result/cache-legacy-policy.json"
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1]))["postgis_query_cache"]["parent"]; assert p["enabled"] and p["interactive_policy"]=="background" and not p["strict_managed_only"]' "$RUNNER_TEMP/direct-result/cache-legacy-policy.json"
+          /usr/bin/python3 direct_render_smoke.py http://localhost:18084 direct "$RUNNER_TEMP/direct-result/legacy-policy"
+          for z in 9 12 15 16; do cmp "$RUNNER_TEMP/direct-result/direct-z${z}.png" "$RUNNER_TEMP/direct-result/legacy-policy/direct-z${z}.png"; done
+          same_region
+          docker compose up -d --no-deps --force-recreate renderer
+          renderer_ready
+          curl -fsS localhost:18084/api/projects/example-russian-topo/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin)["postgis_query_cache"]["parent"]; assert p["interactive_policy"]=="strict" and p["strict_managed_only"]'
+          same_region
           /usr/bin/python3 seeded_projects_smoke.py http://localhost:18084 edit "$dir/edited-projects.json"
           docker compose restart renderer
           renderer_ready
@@ -246,10 +261,36 @@ jobs:
             fi
             sleep 2
           done
-          curl -fsS localhost:18085/healthz >/dev/null
+          curl -fsS localhost:18085/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin)["postgis_query_cache"]["parent"]; assert not p["enabled"] and not p["strict_managed_only"]'
           /usr/bin/python3 direct_render_smoke.py http://localhost:18085 classic "$RUNNER_TEMP/direct-result"
           docker compose exec -T db psql -XAt -U postgres -d regional -v ON_ERROR_STOP=1 < historical_symbol_classic_evidence.sql > "$RUNNER_TEMP/direct-result/historical-classic-actual.json"
           /usr/bin/python3 soviet_point_symbols_smoke.py http://localhost:18085 "$RUNNER_TEMP/direct-result/historical-classic-symbols" "$RUNNER_TEMP/direct-result/historical-classic-actual.json" osm_id
+          # Same real external classic source under a valid, active regional
+          # auto policy must remain ordinary PostGIS, not inherit strict
+          # requirements for the independent source. Compare every native
+          # tile to the unchanged bare-server classic configuration.
+          docker rm -f "$classic"
+          docker run --pull never -d --name "$classic" --network "${COMPOSE_PROJECT_NAME}_default" -p 127.0.0.1:18085:8080 \
+            -v "$dir:/app/classic:ro" -v "$(pwd)/store/generations/active:/tmp/region-active:ro" \
+            -e MAP_CONFIG=/app/classic/classic.json -e MAP_RENDERER=cpu -e MAP_PROJECTS_DIR=/tmp/classic-projects \
+            -e "MAP_DB_DSN=host=db port=5432 dbname=regional user=region_reader password=$MAP_READER_PASSWORD sslmode=disable" \
+            -e "MAP_REGION_DSN=host=db port=5432 dbname=regional user=region_reader password=$MAP_READER_PASSWORD sslmode=disable" \
+            -e "MAP_POSTGIS_FINAL_STATIC_GENERATION=$direct" -e MAP_POSTGIS_FINAL_STATIC_POINTER=/tmp/region-active \
+            -e MAP_POSTGIS_PARENT_INTERACTIVE_POLICY=regional-auto -e MAP_POSTGIS_PARENT_ZOOM=1,4,8,12,14,18 \
+            -e MAP_POSTGIS_PARENT_DISK_MAX_MIB=unlimited -e MAP_POSTGIS_PARENT_DISK_DIR=/tmp/classic-parent \
+            -e MAP_POSTGIS_QUERY_CACHE_EPOCH=classic-external-policy -e MAP_POSTGIS_EXACT_DISK_RESERVE_MIB=256 \
+            "$render_image"
+          for i in {1..120}; do
+            curl -fsS localhost:18085/healthz >/dev/null && break
+            if [[ "$(docker inspect --format '{{.State.Running}}' "$classic")" != "true" ]]; then docker logs --tail 80 "$classic"; exit 1; fi
+            sleep 2
+          done
+          curl -fsS localhost:18085/healthz > "$RUNNER_TEMP/direct-result/cache-external-auto.json"
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1]))["postgis_query_cache"]["parent"]; assert p["enabled"] and p["interactive_policy"]=="strict" and p["strict_managed_only"] and p["regional_auto"]=="strict_managed"' "$RUNNER_TEMP/direct-result/cache-external-auto.json"
+          /usr/bin/python3 direct_render_smoke.py http://localhost:18085 classic "$RUNNER_TEMP/direct-result/external-auto"
+          for z in 9 12 15 16; do cmp "$RUNNER_TEMP/direct-result/classic-z${z}.png" "$RUNNER_TEMP/direct-result/external-auto/classic-z${z}.png"; done
+          curl -fsS localhost:18085/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin)["postgis_query_cache"]["parent"]; assert p["strict_served"]==0 and p["strict_build_leaders"]==0 and p["strict_failed"]==0'
+          same_region
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
