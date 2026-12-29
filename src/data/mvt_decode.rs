@@ -12,6 +12,36 @@ const MAX_BLOB:usize=MAX_COMPRESSED_BYTES;
 const MAX_OUTPUT:usize=8*1024*1024;
 const MAX_VERTICES:usize=250_000;
 const MAX_FEATURES:usize=20_000;
+/// Reserved, generation-derived logical-leaf membership; never an arbitrary
+/// database field or source identity. Raw MVT stays standard scalar data.
+pub const MEMBER_FIELD:&str="__rms_members";
+pub const MAX_MEMBERS:usize=32;
+pub fn membership_token(filter:&Option<FilterExpr>)->Result<String>{
+    use sha2::{Digest,Sha256};
+    let value=serde_json::to_value(filter)?;
+    let canonical=serde_json::to_string(&value)?.replace('\u{2028}',"\\u2028").replace('\u{2029}',"\\u2029");
+    Ok(format!("m_{}",Sha256::digest(canonical.as_bytes())[..12].iter().map(|b|format!("{b:02x}")).collect::<String>()))
+}
+fn valid_member_token(v:&str)->bool{v.strip_prefix("m_").is_some_and(|s|s.len()==24&&s.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')))}
+pub fn parse_membership<'a>(value:&'a Value,allowed:&BTreeSet<String>)->Result<Vec<&'a str>>{
+    let text=value.as_str().context("missing scalar MVT source membership")?;
+    ensure!((2..=MAX_MEMBERS).contains(&allowed.len())&&text.len()<=1+MAX_MEMBERS*27,"invalid MVT membership budget");
+    let inner=text.strip_prefix('|').and_then(|v|v.strip_suffix('|')).context("invalid MVT membership delimiters")?;
+    let tokens=inner.split('|').collect::<Vec<_>>();
+    ensure!(!tokens.is_empty()&&tokens.len()<=allowed.len()&&tokens.iter().all(|v|valid_member_token(v)&&allowed.contains(*v))&&tokens.windows(2).all(|p|p[0]<p[1]),"invalid, unknown or duplicate MVT membership token");
+    Ok(tokens)
+}
+pub fn select_membership_json(json:&geojson::GeoJson,member:&str,allowed:&BTreeSet<String>)->Result<geojson::GeoJson>{
+    ensure!(allowed.contains(member),"unknown requested MVT source membership");
+    let geojson::GeoJson::FeatureCollection(fc)=json else{bail!("expected MVT feature collection")};
+    let mut features=Vec::new();for feature in &fc.features{
+        let props=feature.properties.as_ref().context("missing MVT membership properties")?;
+        if parse_membership(props.get(MEMBER_FIELD).context("missing MVT membership field")?,allowed)?.contains(&member){
+            let mut selected=feature.clone();selected.properties.as_mut().expect("validated properties").remove(MEMBER_FIELD);features.push(selected);
+        }
+    }
+    Ok(geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features,foreign_members:None}))
+}
 fn valid_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&!s.chars().any(|c|c<' ')}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +74,13 @@ fn compare(a:&Value,b:&Value)->Option<std::cmp::Ordering>{match (a,b){
     (Value::Number(a),Value::Number(b))=>a.as_f64()?.partial_cmp(&b.as_f64()?),
     (Value::Bool(a),Value::Bool(b))=>Some(a.cmp(b)),_=>None,
 }}
+fn membership_projected(f:&FilterExpr,fields:&BTreeMap<String,String>)->bool{
+    use FilterExpr::*;match f{
+        And{children}|Or{children}=>children.iter().all(|c|membership_projected(c,fields)),
+        Eq{column,..}|Ne{column,..}|IsNull{column}|IsNotNull{column}=>fields.contains_key(column),
+        Lt{column,..}|Lte{column,..}|Gt{column,..}|Gte{column,..}=>fields.get(column).is_some_and(|v|v=="Number"),
+    }
+}
 pub fn accepts(f:&FilterExpr,props:&Map<String,Value>)->bool {
     use FilterExpr::*;use std::cmp::Ordering::*;
     let cmp=|col:&str,v:&Value|props.get(col).and_then(|a|compare(a,v));
@@ -235,13 +272,23 @@ impl NativeLineMeasure{
     }
 }
 pub struct ValidatedMvtLayer{
-    pub(crate) anchor:Tile,pub(crate) spec:MvtLayerSpec,pub(crate) json:geojson::GeoJson,decoded_budget_bytes:usize,pub(crate) native_projection:Option<NativeMvtProjection>,pub(crate) line_measures:Option<Vec<NativeLineMeasure>>,encoded_extent:u32,
+    pub(crate) anchor:Tile,pub(crate) spec:MvtLayerSpec,pub(crate) json:geojson::GeoJson,decoded_budget_bytes:usize,pub(crate) native_projection:Option<NativeMvtProjection>,pub(crate) line_measures:Option<Vec<NativeLineMeasure>>,encoded_extent:u32,pub(crate) members:Option<BTreeSet<String>>,
 }
 impl ValidatedMvtLayer{
     pub fn anchor(&self)->Tile{self.anchor}
     pub fn name(&self)->&str{&self.spec.name}
     pub fn json(&self)->&geojson::GeoJson{&self.json}
     pub fn into_json(self)->geojson::GeoJson{self.json}
+    pub fn membership_keys(&self)->Option<&BTreeSet<String>>{self.members.as_ref()}
+    /// Programmatic SDK users select one authorized logical member before
+    /// rendering; never paint the whole physical union as one thematic leaf.
+    pub fn select_member(&self,member:&str)->Result<Self>{
+        ensure!(self.line_measures.is_none(),"measured membership unsupported");
+        let allowed=self.members.as_ref().context("MVT source has no logical memberships")?;
+        let json=select_membership_json(&self.json,member,allowed)?;
+        let mut spec=self.spec.clone();spec.fields.remove(MEMBER_FIELD);spec.filter=None;
+        Ok(Self{anchor:self.anchor,spec,json,decoded_budget_bytes:self.decoded_budget_bytes,native_projection:self.native_projection.clone(),members:None,line_measures:None,encoded_extent:self.encoded_extent})
+    }
     pub fn into_native_parts(self)->(geojson::GeoJson,Option<Vec<NativeLineMeasure>>){(self.json,self.line_measures)}
 }
 
@@ -305,6 +352,21 @@ impl ValidatedMvtTile{
     pub fn layers(&self)->&[ValidatedMvtLayer]{&self.layers}
     pub fn into_layers(self)->Vec<ValidatedMvtLayer>{self.layers}
     pub fn decoded_budget_bytes(&self)->usize{self.decoded_budget_bytes}
+    pub(crate) fn validate_memberships(&mut self,contracts:&BTreeMap<String,BTreeMap<String,Option<FilterExpr>>>)->Result<()> {
+        for layer in &mut self.layers{if let Some(contract)=contracts.get(&layer.spec.name){
+            let allowed=contract.keys().cloned().collect::<BTreeSet<_>>();
+            let geojson::GeoJson::FeatureCollection(fc)=&layer.json else{bail!("invalid membership feature collection")};
+            for feature in &fc.features{
+                let props=feature.properties.as_ref().context("missing membership properties")?;
+                let tokens=parse_membership(props.get(MEMBER_FIELD).context("missing membership field")?,&allowed)?;
+                for (member,filter) in contract{
+                    let projected=filter.as_ref().is_none_or(|f|membership_projected(f,&layer.spec.fields));
+                    if projected{let expected=filter.as_ref().is_none_or(|f|accepts(f,props));ensure!(tokens.contains(&member.as_str())==expected,"MVT membership disagrees with projected predicate");}
+                }
+            }
+            layer.members=Some(allowed);
+        }}Ok(())
+    }
     pub(crate) fn restore_line_measures(&mut self,measured:&BTreeSet<String>,compact_policy:Option<&BTreeSet<String>>)->Result<()>{
         for layer in &mut self.layers{
             if !measured.contains(&layer.spec.name){continue;}
@@ -386,7 +448,7 @@ pub fn validate_project_bytes(anchor:Tile,bytes:&[u8],specs:&[ProjectMvtLayerSpe
             let expected=parsed.decoded.layers.iter().find(|l|l.name==spec.name).map_or(0,|l|l.features.len());
             ensure!(matches!(&json,geojson::GeoJson::FeatureCollection(c) if c.features.len()==expected),"MVT project contains row outside declared data predicate");
         }
-        layers.push(ValidatedMvtLayer{anchor,spec:spec.clone(),json,decoded_budget_bytes:budget,native_projection:None,line_measures:None,encoded_extent:parsed.decoded.layers.iter().find(|l|l.name==spec.name).and_then(|l|l.extent).unwrap_or(4096)});
+        layers.push(ValidatedMvtLayer{anchor,spec:spec.clone(),json,decoded_budget_bytes:budget,native_projection:None,members:None,line_measures:None,encoded_extent:parsed.decoded.layers.iter().find(|l|l.name==spec.name).and_then(|l|l.extent).unwrap_or(4096)});
     }
     Ok(ValidatedMvtTile{anchor,layers,decoded_budget_bytes:total})
 }
@@ -529,6 +591,23 @@ mod native_property_tests{
         let b=original.render_rgba(target,&style,Backend::Cpu)?;
         assert_eq!(a,b,"native property reconstruction changed paint");
         assert!(a.chunks_exact(4).any(|p|p[3]>0),"nonempty property witness expected");
+        Ok(())
+    }
+    #[test]
+    fn managed_member_tokens_are_exact_authorized_and_sdk_selection_is_explicit()->Result<()>{
+        let anchor=Tile::new(14,5000,5000)?;
+        let a=Some(serde_json::from_value(json!({"op":"is_null","column":"nullable"}))?);
+        let b=Some(serde_json::from_value(json!({"op":"eq","column":"nullable","value":"x"}))?);
+        let ka=membership_token(&a)?;let kb=membership_token(&b)?;
+        let contract=BTreeMap::from([(ka.clone(),a),(kb.clone(),b)]);let allowed=contract.keys().cloned().collect::<BTreeSet<_>>();
+        let specs=[ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"fixture".into(),fields:BTreeMap::from([(MEMBER_FIELD.into(),"String".into()),("nullable".into(),"String".into())]),filter:None},geometry_kind:MvtGeometryKind::Point}];
+        let contracts=BTreeMap::from([("fixture".into(),contract)]);
+        let raw=encoded("fixture",1,vec![9,4096,4096],&[(MEMBER_FIELD,json!(format!("|{ka}|")))]);
+        let mut parsed=validate_project_bytes(anchor,&raw,&specs)?;parsed.validate_memberships(&contracts)?;let layer=parsed.into_layers().pop().unwrap();
+        assert_eq!(layer.membership_keys(),Some(&allowed));let selected=layer.select_member(&ka)?;let geojson::GeoJson::FeatureCollection(fc)=selected.json()else{panic!("fixture")};assert_eq!(fc.features.len(),1);assert!(!fc.features[0].properties.as_ref().unwrap().contains_key(MEMBER_FIELD));
+        let geojson::GeoJson::FeatureCollection(fc)=layer.select_member(&kb)?.into_json()else{panic!("fixture")};assert!(fc.features.is_empty());
+        assert!(layer.select_member("m_000000000000000000000000").is_err());assert!(MvtVectorScene::from_validated_layer(layer).is_err());assert!(MvtVectorScene::from_validated_layer(selected).is_ok());
+        for bad in [format!("|{ka}|{ka}|"),format!("|{kb}|"),"|m_000000000000000000000000|".into(),String::new()]{let raw=encoded("fixture",1,vec![9,4096,4096],&[(MEMBER_FIELD,json!(bad))]);let mut validated=validate_project_bytes(anchor,&raw,&specs)?;assert!(validated.validate_memberships(&contracts).is_err());}
         Ok(())
     }
     #[test]

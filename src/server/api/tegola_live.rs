@@ -4,10 +4,10 @@
 //! retain their existing source paths.
 use super::*;
 use anyhow::ensure;
-use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjectTile},mvt_decode::{shared_physical_anchor,MvtLayerSpec}};
+use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjectTile},mvt_decode::{shared_physical_anchor,MvtLayerSpec,parse_membership,MEMBER_FIELD}};
 use serde::Deserialize;
 use serde_json::Value;
-use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy};
+use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,member_for_filter};
 use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},io::Read,time::{Instant,Duration}};
 use tokio::sync::OnceCell;
 
@@ -21,6 +21,7 @@ struct Active{
 #[serde(deny_unknown_fields)]
 struct Leaf{
     source_layer:String,source_identity:String,filter_identity:String,
+    #[serde(default)] member:Option<String>,
 }
 #[derive(Clone,Debug,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,7 +73,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
     let manifest_doc:Value=read_json(&manifest,256*1024)?;
     let encoded_groups=manifest_doc["source_manifest"]["layers"].as_array().context("missing Tegola manifest source groups")?;
     let mut bindings=BTreeMap::new();let mut zoom_policies=BTreeMap::new();let mut managed_layer=None;let mut external_source:Option<String>=None;
-    let mut groups=BTreeSet::new();
+    let mut groups=BTreeSet::new();let mut bound_members=BTreeSet::new();
     for (idx,l) in app.layers.iter().enumerate(){
         if l.dsn.is_none(){continue;}
         ensure!(l.catalog_leaf.is_some()&&l.overlay.is_none(),"Tegola active source requires supported authorized catalog leaf");
@@ -80,6 +81,12 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         let identity=app.source_identities[idx].context("missing authorized source identity")?;
         ensure!(leaf.source_identity==hex(&identity.source)&&leaf.filter_identity==hex(&identity.filter),"Tegola source authorization identity differs");
         cache.verify_native_style(&leaf.source_layer,&l.cfg.style)?;
+        if let Some(contract)=cache.memberships(&leaf.source_layer){
+            ensure!(source_cache::managed_regional_generation(l).is_some(),"managed source membership authorization changed");
+            let expected=member_for_filter(l.catalog_leaf.as_ref().unwrap().filter.as_ref())?;
+            ensure!(leaf.member.as_deref()==Some(expected.as_str())&&contract.contains_key(&expected),"Tegola logical membership differs from saved filter");
+            bound_members.insert((leaf.source_layer.clone(),expected));
+        }else{ensure!(leaf.member.is_none(),"unbound Tegola logical membership");}
         let spec=cache.specs().iter().find(|s|s.layer.name==leaf.source_layer).context("missing source specification")?;
         let encoded=encoded_groups.iter().find(|g|g["name"]==leaf.source_layer).context("missing source policy group")?;
         let policy:Option<SourceZoomPolicy>=encoded.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?;
@@ -103,6 +110,8 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         }
     }
     ensure!(!bindings.is_empty()&&bindings.len()==b.leaves.len()&&groups.len()==cache.specs().len(),"Tegola generation includes unbound or missing source data");
+    let declared=cache.specs().iter().flat_map(|s|cache.memberships(&s.layer.name).into_iter().flat_map(|m|m.keys().map(|k|(s.layer.name.clone(),k.clone())))).collect::<BTreeSet<_>>();
+    ensure!(declared==bound_members,"Tegola generation includes unbound logical memberships");
     let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,maplibre_unsupported:!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,zoom_policies,managed_layer,external_source});
     rt.verify(app)?;
     Ok(Some(rt))
@@ -162,11 +171,25 @@ impl Runtime{
         let raw=self.acquire(app,target).await?;let anchor=raw.encoded().anchor;
         let cache=self.cache.clone();let map=self.active.map.clone();
         let layers=tokio::task::spawn_blocking(move||->Result<_>{
-            let raw=raw.into_validated(&cache)?;let mut result=BTreeMap::new();
-            for layer in raw.into_layers(){let name=layer.name().to_owned();let (json,measures)=layer.into_native_parts();result.insert(name,PreparedLayer{json:Arc::new(json),measures:measures.map(Arc::new),scene:OnceCell::new()});}
+            let raw=raw.into_validated(&cache)?;let mut result=BTreeMap::new();let mut index_bytes=0usize;
+            for layer in raw.into_layers(){let name=layer.name().to_owned();let mut indices=BTreeMap::new();
+                // Index each validated membership once per physical source;
+                // subsequent native thematic paints clone only their rows.
+                if let Some(allowed)=layer.membership_keys(){
+                    for token in allowed{indices.insert(token.clone(),Vec::<usize>::new());}
+                    let geojson::GeoJson::FeatureCollection(fc)=layer.json() else{anyhow::bail!("invalid managed membership source")};
+                    for (i,f) in fc.features.iter().enumerate(){let props=f.properties.as_ref().context("missing managed membership")?;
+                        for token in parse_membership(props.get(MEMBER_FIELD).context("missing managed membership")?,allowed)?{
+                            index_bytes=index_bytes.saturating_add(std::mem::size_of::<usize>());ensure!(index_bytes<=8*1024*1024,"managed membership index budget exceeded");
+                            indices.get_mut(token).context("unknown managed membership")?.push(i);
+                        }
+                    }
+                }
+                let (json,measures)=layer.into_native_parts();result.insert(name,PreparedLayer{json:Arc::new(json),measures:measures.map(Arc::new),scene:OnceCell::new(),indices:indices.into_iter().map(|(k,v)|(k,Arc::new(v))).collect(),member_scenes:std::sync::Mutex::new(BTreeMap::new())});
+            }
             Ok(result)
         }).await??;
-        Ok(Arc::new(PreparedParent{map,anchor,layers}))
+        Ok(Arc::new(PreparedParent{map,anchor,layers,member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}))
     }
     fn checked_source_anchor(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style)->Result<(&MvtLayerSpec,Tile)>{
         let spec=self.verify_style(idx,style)?;
@@ -201,14 +224,35 @@ impl Runtime{
         };
         ensure!(parent.map==self.active.map&&parent.anchor==anchor,"Tegola request attempted to reuse another anchor");
         let layer=parent.layers.get(&spec.name).context("Tegola decoded source layer absent")?;
+        if let Some(member)=self.bindings.get(&idx).and_then(|leaf|leaf.member.as_deref()){
+            let indices=layer.indices.get(member).context("Tegola source membership index absent")?.clone();
+            let slot={let mut slots=layer.member_scenes.lock().map_err(|_|anyhow::anyhow!("Tegola membership scene coordination unavailable"))?;slots.entry(member.to_owned()).or_insert_with(||Arc::new(OnceCell::new())).clone()};
+            let prepared=slot.get_or_try_init(||{let json=layer.json.clone();let builds=parent.member_builds.clone();let budget=parent.member_bytes.clone();async move{
+                let permit=builds.acquire_owned().await?;
+                tokio::task::spawn_blocking(move||->Result<PreparedMember>{
+                    let _permit=permit;let geojson::GeoJson::FeatureCollection(fc)=json.as_ref()else{anyhow::bail!("invalid membership collection")};
+                    let mut features=Vec::with_capacity(indices.len());for i in indices.iter(){let mut f=fc.features.get(*i).context("invalid membership row index")?.clone();f.properties.as_mut().context("missing membership properties")?.remove(MEMBER_FIELD);features.push(f);}
+                    let json=Arc::new(geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features,foreign_members:None}));
+                    let scene=Arc::new(Scene::new((*json).clone())?);
+                    // Request-local native scene memory only, never another
+                    // persistent vector cache. Bound overlapping selections.
+                    let bytes=scene.cache_allocation_upper_bound().saturating_add(serde_json::to_vec(json.as_ref())?.len().saturating_mul(3));
+                    use std::sync::atomic::Ordering;
+                    budget.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(bytes).filter(|v|*v<=128*1024*1024)).map_err(|_|anyhow::anyhow!("Tegola derived membership scene budget exceeded"))?;
+                    Ok(PreparedMember{json,scene})
+                }).await?
+            }}).await?;
+            return Ok(super::scene_cache::FetchedVector::prepared(prepared.scene.clone(),prepared.json.clone()))
+        }
         let scene=layer.scene.get_or_try_init(||{let json=layer.json.clone();let measures=layer.measures.clone();async move{
             tokio::task::spawn_blocking(move||match measures{Some(v)=>Scene::new_measured((*json).clone(),(*v).clone()).map(Arc::new),None=>Scene::new((*json).clone()).map(Arc::new)}).await?
         }}).await?.clone();
         Ok(super::scene_cache::FetchedVector::prepared(scene,layer.json.clone()))
     }
 }
-struct PreparedLayer{json:Arc<geojson::GeoJson>,measures:Option<Arc<Vec<map_tile_render_gpu::mvt_decode::NativeLineMeasure>>>,scene:OnceCell<Arc<Scene>>}
-struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLayer>}
+struct PreparedMember{json:Arc<geojson::GeoJson>,scene:Arc<Scene>}
+struct PreparedLayer{json:Arc<geojson::GeoJson>,measures:Option<Arc<Vec<map_tile_render_gpu::mvt_decode::NativeLineMeasure>>>,scene:OnceCell<Arc<Scene>>,indices:BTreeMap<String,Arc<Vec<usize>>>,member_scenes:std::sync::Mutex<BTreeMap<String,Arc<OnceCell<PreparedMember>>>>}
+struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLayer>,member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>}
 /// Per-composite shared parent decode/index; not a second disk cache. Dropping
 /// the request drops the source scene once no renderer retains it.
 #[derive(Default)]

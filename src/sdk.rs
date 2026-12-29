@@ -68,9 +68,11 @@ pub struct MvtVectorScene{
 pub use crate::data::mvt_decode::{MvtSourceTile,MvtLayerSpec,TegolaCacheTile,ValidatedMvtLayer,ValidatedMvtTile,NativeMvtProjection};
 impl MvtVectorScene{
     pub fn from_tile(source:&MvtSourceTile,spec:&MvtLayerSpec)->Result<Self>{
+        ensure!(!spec.fields.contains_key(crate::mvt_decode::MEMBER_FIELD),"select an authorized native MVT member before rendering a shared physical group");
         Ok(Self{anchor:source.anchor(),spec:spec.clone(),native_projection:None,scene:VectorScene::new(source.decode_layer(spec)?)?})
     }
     pub fn from_validated_layer(layer:ValidatedMvtLayer)->Result<Self>{
+        ensure!(layer.membership_keys().is_none()&&!layer.spec.fields.contains_key(crate::mvt_decode::MEMBER_FIELD),"select an authorized native MVT member before rendering a shared physical group");
         let scene=if let Some(measures)=layer.line_measures{VectorScene{scene:Scene::new_measured(layer.json,measures)?}}else{VectorScene::new(layer.json)?};
         Ok(Self{anchor:layer.anchor,spec:layer.spec,native_projection:layer.native_projection,scene})
     }

@@ -16,9 +16,10 @@ fn lowercase_hex(value:&str,n:usize)->bool{value.len()==n&&value.bytes().all(|c|
 fn hash(bytes:&[u8])->String{Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect()}
 fn map_name(value:&str)->bool{value.strip_prefix("rms_").is_some_and(|s|lowercase_hex(s,24))}
 fn key(map:&str,t:Tile)->String{format!("{map}/{}/{}/{}",t.z,t.x,t.y)}
+pub const MAX_PROJECT_GROUPS:usize=24;
 #[derive(Clone,Debug)]
 pub struct TegolaProjectCache{
-    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,measured_layers:BTreeSet<String>,compact_measured_layers:BTreeSet<String>,
+    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,measured_layers:BTreeSet<String>,compact_measured_layers:BTreeSet<String>,member_contracts:BTreeMap<String,BTreeMap<String,Option<crate::catalog::FilterExpr>>>,
 }
 #[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
@@ -72,8 +73,8 @@ impl TegolaProjectCache{
             ensure!(cap>=14&&policy.as_object().is_some_and(|p|p.len()==3)&&policy["logical_region_zoom"].as_u64()==Some(14)&&policy["physical_maxzoom"].as_u64()==Some(u64::from(cap))&&policy["addressing"].as_str()==Some("sparse_actual_xyz"),"Tegola project anchor policy mismatch");
         }
         Self::validate_limits(&source["consumer_limits"])?;
-        let layers=source["layers"].as_array().filter(|v|(1..=64).contains(&v.len())).context("invalid Tegola project layers")?;
-        let mut unique=BTreeSet::new();let mut specs=Vec::with_capacity(layers.len());let mut native_projections=BTreeMap::new();let mut measured_layers=BTreeSet::new();let mut compact_measured_layers=BTreeSet::new();
+        let layers=source["layers"].as_array().filter(|v|(1..=MAX_PROJECT_GROUPS).contains(&v.len())).context("invalid Tegola project layers")?;
+        let mut unique=BTreeSet::new();let mut specs=Vec::with_capacity(layers.len());let mut native_projections=BTreeMap::new();let mut measured_layers=BTreeSet::new();let mut compact_measured_layers=BTreeSet::new();let mut member_contracts=BTreeMap::new();
         for v in layers{
             let id=v["id"].as_str().context("missing Tegola project layer ID")?;
             ensure!(!id.is_empty()&&id.len()<=64,"invalid Tegola project layer ID");
@@ -108,10 +109,17 @@ impl TegolaProjectCache{
                 if independently_projected(&expression,&fields){Some(expression)}else{None}
             }else{match projected.len(){0=>None,1=>projected.pop(),_=>Some(crate::catalog::FilterExpr::And{children:projected})}};
             let layer=MvtLayerSpec{name,fields,filter};layer.validate()?;
+            if let Some(value)=v.get("members"){
+                let members:BTreeMap<String,Option<crate::catalog::FilterExpr>>=serde_json::from_value(value.clone())?;
+                ensure!((2..=mvt_decode::MAX_MEMBERS).contains(&members.len())&&layer.fields.get(mvt_decode::MEMBER_FIELD).is_some_and(|v|v=="String")&&layer.filter.is_none(),"invalid managed MVT membership manifest");
+                for (token,predicate) in &members{if let Some(f)=predicate{f.validate()?;}ensure!(*token==mvt_decode::membership_token(predicate)?,"MVT membership identity mismatch");}
+                member_contracts.insert(layer.name.clone(),members);
+            }else{ensure!(!layer.fields.contains_key(mvt_decode::MEMBER_FIELD),"unbound MVT membership field");}
             if let Some(p)=v.get("native_projection"){
                 let p:NativeMvtProjection=serde_json::from_value(p.clone())?;p.validate(&layer)?;native_projections.insert(layer.name.clone(),p);
             }
             if v.get("native_line_measures").is_some(){
+                ensure!(!member_contracts.contains_key(&layer.name),"measured source membership unsupported");
                 ensure!(v["native_line_measures"].as_bool()==Some(true)&&geometry_kind==MvtGeometryKind::Line&&layer.fields.get(mvt_decode::NATIVE_MEASURE_FIELD).is_some_and(|t|t=="String"),"invalid measured MVT layer manifest");
                 if let Some(encoding)=v.get("native_line_measure_encoding"){
                     ensure!(encoding.as_str()==Some("rmsm1"),"unsupported measured line encoding");compact_measured_layers.insert(layer.name.clone());
@@ -122,7 +130,7 @@ impl TegolaProjectCache{
         }
         let root=root.canonicalize()?;ensure!(root.is_dir(),"Tegola cache root unavailable");
         ensure!(socket.is_absolute(),"Tegola IPC socket path must be absolute");
-        Ok(Self{root,socket:socket.to_owned(),map,project,data_revision,cap,specs,native_projections,measured_layers,compact_measured_layers})
+        Ok(Self{root,socket:socket.to_owned(),map,project,data_revision,cap,specs,native_projections,measured_layers,compact_measured_layers,member_contracts})
     }
     fn validate_limits(limits:&Value)->Result<()>{
         for (name,value) in [("compressed_bytes",2097152),("expanded_bytes",8388608),("features",20000),("vertices_per_layer",250000),("command_varints",750000),("tags",500000),("decoded_layer_bytes",8388608),("decoded_project_bytes",33554432)]{
@@ -134,15 +142,20 @@ impl TegolaProjectCache{
     pub fn data_revision(&self)->&str{&self.data_revision}
     pub fn maxzoom(&self)->u8{self.cap}
     pub fn specs(&self)->&[ProjectMvtLayerSpec]{&self.specs}
+    pub fn memberships(&self,name:&str)->Option<&BTreeMap<String,Option<crate::catalog::FilterExpr>>>{self.member_contracts.get(name)}
     pub fn verify_native_style(&self,name:&str,style:&crate::geometry::Style)->Result<&MvtLayerSpec>{
         let spec=&self.specs.iter().find(|s|s.layer.name==name).context("Tegola source layer missing")?.layer;
         if self.measured_layers.contains(name){mvt_decode::validate_native_measured_style(style)?;}
-        if let Some(p)=self.native_projections.get(name){p.supports(spec,style)?;}else{
-            for field in crate::sdk::mvt_required_fields(style)?{ensure!(spec.fields.contains_key(&field),"Tegola saved style uses an unselected field");}
+        // A membership token is a transport-only field; it is never an
+        // authored native input even though the raw MVT manifest lists it.
+        let mut paint_spec=spec.clone();paint_spec.fields.remove(mvt_decode::MEMBER_FIELD);paint_spec.fields.remove(mvt_decode::NATIVE_MEASURE_FIELD);
+        if let Some(p)=self.native_projections.get(name){p.supports(&paint_spec,style)?;}else{
+            for field in crate::sdk::mvt_required_fields(style)?{ensure!(paint_spec.fields.contains_key(&field),"Tegola saved style uses an unselected field");}
         }Ok(spec)
     }
     fn validate_native(&self,anchor:Tile,bytes:&[u8])->Result<ValidatedMvtTile>{
         let mut validated=mvt_decode::validate_project_bytes(anchor,bytes,&self.specs)?;
+        validated.validate_memberships(&self.member_contracts)?;
         validated.restore_line_measures(&self.measured_layers,Some(&self.compact_measured_layers))?;
         validated.restore_native_properties(&self.native_projections)?;Ok(validated)
     }
@@ -364,7 +377,7 @@ mod flight_tests{
         let map="rms_0123456789abcdef01234567".to_owned();
         let target=Tile::new(18,80008,80008).unwrap();
         let anchor=Tile::new(14,5000,5000).unwrap();
-        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:map.clone(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new()};
+        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:map.clone(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),member_contracts:BTreeMap::new()};
         let dir=root.join(&map).join("14").join("5000");
         std::fs::create_dir_all(&dir).unwrap();
         // An encoded, independently witnessed empty MVT, with the exact
@@ -390,7 +403,7 @@ mod flight_tests{
         use std::sync::atomic::{AtomicUsize,Ordering};
         let temp=tempfile::tempdir().unwrap();
         let root=temp.path().canonicalize().unwrap();
-        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:"rms_0123456789abcdef01234567".into(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new()};
+        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:"rms_0123456789abcdef01234567".into(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),member_contracts:BTreeMap::new()};
         let target=Tile::new(18,80008,80008).unwrap();
         let calls=Arc::new(AtomicUsize::new(0));
         let barrier=Arc::new(tokio::sync::Barrier::new(8));

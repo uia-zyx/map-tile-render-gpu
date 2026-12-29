@@ -7,12 +7,12 @@ pub(in crate::server) mod manager;
 #[path = "tegola_line_measure_sql.rs"]
 mod measured_sql;
 use anyhow::{ensure,bail};
-use map_tile_render_gpu::{catalog::{BoundValue,ColumnKind,TableMetadata},sdk::{mvt_required_fields,mvt_native_requirements,mvt_native_geometry_issues,mvt_native_measured_geometry_issues,native_tag_key,NativeMvtProjection},mvt_decode::{MvtGeometryKind,MvtLayerSpec,NATIVE_MEASURE_FIELD,validate_native_measured_style}};
+use map_tile_render_gpu::{catalog::{BoundValue,ColumnKind,TableMetadata},sdk::{mvt_required_fields,mvt_native_requirements,mvt_native_geometry_issues,mvt_native_measured_geometry_issues,native_tag_key,NativeMvtProjection},mvt_decode::{MvtGeometryKind,MvtLayerSpec,MEMBER_FIELD,MAX_MEMBERS,membership_token,NATIVE_MEASURE_FIELD,validate_native_measured_style}};
 use sha2::{Digest,Sha256};
 use std::collections::{BTreeMap,BTreeSet};
 use std::time::Duration;
 use tokio_postgres::NoTls;
-const MAX_GROUPS:usize=16;
+const MAX_GROUPS:usize=map_tile_render_gpu::tegola_project_cache::MAX_PROJECT_GROUPS;
 const MAX_LEAVES:usize=128;
 const MAX_OUTPUT:usize=256*1024;
 #[derive(Clone,Deserialize)]
@@ -22,9 +22,9 @@ fn default_cap()->u8{14}
 #[derive(Clone,Debug,Serialize)]
 struct Issue {id:String,reason:&'static str}
 #[derive(Clone,Debug,Serialize)]
-struct Leaf {source_layer:String,source_identity:String,filter_identity:String}
+struct Leaf {source_layer:String,source_identity:String,filter_identity:String,#[serde(skip_serializing_if="Option::is_none")] member:Option<String>}
 #[derive(Clone,PartialEq)]
-struct Group {id:String,name:String,sql:String,geometry_type:String,fields:BTreeMap<String,String>,filter:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,measured:bool}
+struct Group {id:String,name:String,sql:String,geometry_type:String,fields:BTreeMap<String,String>,filter:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool}
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct SourceZoomPolicy {rules:Vec<SourceZoomRule>}
@@ -90,6 +90,7 @@ fn normalize(f:&FilterExpr)->Result<FilterExpr>{
   },_=>Ok(f.clone())}}
  let out=walk(f)?;out.validate()?;Ok(out)
 }
+pub(in crate::server) fn member_for_filter(filter:Option<&FilterExpr>)->Result<String>{membership_token(&filter.map(normalize).transpose()?)}
 fn literal(v:&BoundValue)->String{
  let s=match v {BoundValue::Integer(v)=>v.to_string(),BoundValue::Number(v)=>v.to_string(),BoundValue::Numeric(v)|BoundValue::Text(v)|BoundValue::Uuid(v)=>v.clone(),BoundValue::Bool(v)=>v.to_string()};
  // Text bytes only, then preserve catalog compiler's explicit type casts.
@@ -109,7 +110,10 @@ fn predicate(f:&FilterExpr,m:&TableMetadata)->Result<String>{
 fn kind(s:&str)->Result<&'static str>{Ok(match s.to_ascii_uppercase().as_str(){
  "POINT"=>"Point","MULTIPOINT"=>"MultiPoint","LINESTRING"=>"LineString","MULTILINESTRING"=>"MultiLineString","POLYGON"=>"Polygon","MULTIPOLYGON"=>"MultiPolygon",_=>bail!("unsupported registered geometry")})}
 fn group_for(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>)->Result<Group>{group_for_profile(m,fields,f,projection,source_zoom_policy,false)}
-fn group_for_profile(m:&TableMetadata,mut fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,measured:bool)->Result<Group>{
+fn group_for_profile(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,measured:bool)->Result<Group>{group_with_members_profile(m,fields,f,projection,source_zoom_policy,BTreeMap::new(),measured)}
+fn group_with_members(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>)->Result<Group>{group_with_members_profile(m,fields,f,projection,source_zoom_policy,members,false)}
+fn group_with_members_profile(m:&TableMetadata,mut fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool)->Result<Group>{
+ ensure!(!measured||members.is_empty(),"measured membership is unsupported");
  ensure!(matches!(m.srid,3857|4326),"unsupported source CRS");
  let mut geometry_type=kind(&m.geometry_type)?.to_owned();let geom=ident(&m.geometry_column)?;
  let f=f.as_ref().map(normalize).transpose()?;
@@ -119,6 +123,19 @@ fn group_for_profile(m:&TableMetadata,mut fields:BTreeMap<String,String>,f:Optio
  }else if m.srid==3857{g.clone()}else{format!("ST_Transform({g},3857)")};
  let bbox=if m.srid==3857{"ST_Expand(!BBOX!,!PIXEL_WIDTH!*64)".to_owned()}else{"ST_Transform(ST_Expand(!BBOX!,!PIXEL_WIDTH!*64),4326)".to_owned()};
  let mut select=Vec::new();let mut measured_fields=Vec::new();
+ ensure!(!fields.contains_key(MEMBER_FIELD),"reserved MVT membership field is not a source column");
+ let mut member_where=None;
+ if !members.is_empty(){
+  ensure!(f.is_none()&&(2..=MAX_MEMBERS).contains(&members.len())&&fields.len()<32,"invalid managed membership group");
+  let mut cases=Vec::new();let mut conditions=Vec::new();
+  for (token,p) in &members{
+   ensure!(*token==membership_token(p)?,"invalid managed membership token");
+   let condition=p.as_ref().map(|f|predicate(f,m)).transpose()?.unwrap_or_else(||"TRUE".into());
+   cases.push(format!("CASE WHEN ({condition}) THEN '{token}|' ELSE '' END"));conditions.push(format!("({condition})"));
+  }
+  select.push(format!("concat('|', {}) AS \"{MEMBER_FIELD}\"",cases.join(", ")));
+  member_where=Some(conditions.join(" OR "));
+ }
  for (name,typ) in &fields{
   if let Some(key)=name.strip_prefix("tags."){
    ensure!(typ=="String"&&native_tag_key(key)&&projection.as_ref().is_some_and(|p|p.tag_fields.contains(key)),"unauthorized nested tag alias");
@@ -136,6 +153,7 @@ fn group_for_profile(m:&TableMetadata,mut fields:BTreeMap<String,String>,f:Optio
  }
  let mut sql=format!("SELECT ST_AsMVTGeom({projected},ST_TileEnvelope(!Z!,!X!,!Y!),4096,1024,true) AS geom{} FROM {table} AS t WHERE {g} && {bbox}",if select.is_empty(){String::new()}else{format!(", {}",select.join(", "))});
  if let Some(f)=&f{sql.push_str(" AND ");sql.push_str(&predicate(f,m)?);}
+ if let Some(where_)=member_where{sql.push_str(&format!(" AND ({where_})"));fields.insert(MEMBER_FIELD.into(),"String".into());}
  if let Some(policy)=&source_zoom_policy{
   // Preserve native original-geometry intersection and safe upper-bound
   // extent filter; never simplify the indexed geometry used for membership.
@@ -157,9 +175,10 @@ fn group_for_profile(m:&TableMetadata,mut fields:BTreeMap<String,String>,f:Optio
  // Query identity contains only exact source selection and projection, not
  // leaf IDs, paint order, visibility, zoom or style revision.
  let mut identity=json!({"schema":m.schema,"table":m.table,"geometry":m.geometry_column,"srid":m.srid,"geometry_type":geometry_type,"fields":fields,"filter_expr":f,"sql":sql});
- if let Some(p)=&projection{identity["native_projection"]=serde_json::to_value(p)?;}if let Some(p)=&source_zoom_policy{identity["source_zoom_policy"]=serde_json::to_value(p)?;}if measured{identity["native_line_measures"]=json!(true);identity["native_line_measure_encoding"]=json!("rmsm1");}
+ if let Some(p)=&projection{identity["native_projection"]=serde_json::to_value(p)?;}if let Some(p)=&source_zoom_policy{identity["source_zoom_policy"]=serde_json::to_value(p)?;}if !members.is_empty(){identity["members"]=serde_json::to_value(&members)?;}
+ if measured{identity["native_line_measures"]=json!(true);identity["native_line_measure_encoding"]=json!("rmsm1");}
  let id=format!("q_{}",&digest(&identity)?[..24]);let name=format!("l_{}",hex(id.as_bytes()));
- Ok(Group{id,name,sql,geometry_type,fields,filter:f,projection,source_zoom_policy,measured})
+ Ok(Group{id,name,sql,geometry_type,fields,filter:f,projection,source_zoom_policy,members,measured})
 }
 fn external_revisions()->Result<BTreeMap<String,String>>{
  let raw=std::env::var("MAP_TEGOLA_EXTERNAL_REVISIONS_JSON").unwrap_or_else(|_|"{}".into());ensure!(raw.len()<=16*1024,"revision policy too large");
@@ -201,14 +220,14 @@ fn fields_for(style:&Style,m:&TableMetadata,allow:Option<&BTreeSet<String>>,mana
 fn native_kind(s:&str)->MvtGeometryKind{if s.ends_with("Polygon"){MvtGeometryKind::Polygon}else if s.ends_with("LineString"){MvtGeometryKind::Line}else{MvtGeometryKind::Point}}
 fn geom_type(s:&str)->&str{if s.ends_with("Polygon"){"Polygon"}else if s.ends_with("LineString"){"LineString"}else{"Point"}}
 fn color(v:[f32;4])->String{format!("#{:02x}{:02x}{:02x}",(v[0].clamp(0.,1.)*255.).round() as u8,(v[1].clamp(0.,1.)*255.).round() as u8,(v[2].clamp(0.,1.)*255.).round() as u8)}
-fn paint_for(l:&Layer,g:&Group)->Vec<Value>{
+fn paint_for(l:&Layer,g:&Group,member:Option<&str>)->Vec<Value>{
  let c=&l.cfg;let s=&c.style;let zooms=(c.min_zoom..=c.max_zoom).filter(|z|c.scale_range().includes(super::super::scale_visibility::xyz(*z))).collect::<Vec<_>>();
  if zooms.is_empty(){return vec![]}
  // Cached anchor holds latent geometry at every zoom. Use camera paint
  // expression (not source-worker minzoom) for native XYZ256 equivalent range.
  let lo=(*zooms.first().unwrap() as i32)-1;let hi=*zooms.last().unwrap() as i32;
  let opacity=|alpha:f32|{let a=alpha*c.opacity;if !c.visible{json!(0)}else if lo<=-1&&hi>=22{json!(a)}else if lo<=-1{json!(["step",["zoom"],a,hi,0])}else{json!(["step",["zoom"],0,lo,a,hi,0])}};
- let common=|suffix:&str,typ:&str|json!({"id":format!("{}:{suffix}",c.id),"type":typ,"source":"map-data","source-layer":g.name,"metadata":{"rustmap:xyz_zoom":[zooms[0],zooms[zooms.len()-1]],"rustmap:leaf":c.id}});
+ let common=|suffix:&str,typ:&str|{let mut layer=json!({"id":format!("{}:{suffix}",c.id),"type":typ,"source":"map-data","source-layer":g.name,"metadata":{"rustmap:xyz_zoom":[zooms[0],zooms[zooms.len()-1]],"rustmap:leaf":c.id}});if let Some(member)=member{layer["filter"]=json!(["in",format!("|{member}|"),["get",MEMBER_FIELD]]);}layer};
  let mut out=Vec::new();let geom=geom_type(&g.geometry_type);
  if geom=="Polygon"&&s.fill[3]>0.{let mut x=common("fill","fill");x["paint"]=json!({"fill-color":color(s.fill),"fill-opacity":opacity(s.fill[3])});out.push(x);}
  if geom!="Point"&&s.width>0.&&s.stroke[3]>0.{let mut x=common("line","line");x["layout"]=json!({"line-cap":"round","line-join":"round"});x["paint"]=json!({"line-color":color(s.stroke),"line-width":s.width,"line-opacity":opacity(s.stroke[3])});out.push(x);}
@@ -218,7 +237,7 @@ fn paint_for(l:&Layer,g:&Group)->Vec<Value>{
 fn q(s:&str)->String{serde_json::to_string(s).expect("TOML safe string")}
 fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTreeMap<String,Group>,leaves:&BTreeMap<String,Leaf>,paint:Vec<Value>,unsupported:&[Issue],native_fidelity:&[Issue])->Result<Bundle>{
  let cap=req.cache_maxzoom;
- let layers=groups.values().map(|g|{let mut layer=json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter});if let Some(p)=&g.projection{layer["native_projection"]=json!(p);}if let Some(p)=&g.source_zoom_policy{layer["source_zoom_policy"]=json!(p);}if g.measured{layer["native_line_measures"]=json!(true);layer["native_line_measure_encoding"]=json!("rmsm1");}layer}).collect::<Vec<_>>();
+ let layers=groups.values().map(|g|{let mut layer=json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter});if let Some(p)=&g.projection{layer["native_projection"]=json!(p);}if let Some(p)=&g.source_zoom_policy{layer["source_zoom_policy"]=json!(p);}if !g.members.is_empty(){layer["members"]=json!(g.members);}if g.measured{layer["native_line_measures"]=json!(true);layer["native_line_measure_encoding"]=json!("rmsm1");}layer}).collect::<Vec<_>>();
  let source=json!({"project":project,"source_id":scope,"data_revision":data_revision,"cap":cap,"layers":layers,"validation_profile":"rust-native-mvt-v1","anchor_policy":{"logical_region_zoom":14,"physical_maxzoom":cap,"addressing":"sparse_actual_xyz"},
    "consumer_limits":{"compressed_bytes":2097152,"expanded_bytes":8388608,"features":20000,"vertices_per_layer":250000,"command_varints":750000,"tags":500000,"decoded_layer_bytes":8388608,"decoded_project_bytes":33554432}});
  let map=format!("rms_{}",&digest(&source)?[..24]);
@@ -238,6 +257,34 @@ fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTre
   "sources":{"map-data":{"type":"vector","tiles":tilejson["tiles"],"scheme":"xyz","minzoom":0,"maxzoom":cap}},"layers":layers});
  ensure!(serde_json::to_vec(&manifest)?.len()<=MAX_OUTPUT&&toml.len()<=MAX_OUTPUT&&serde_json::to_vec(&bindings)?.len()<=MAX_OUTPUT&&serde_json::to_vec(&style)?.len()<=MAX_OUTPUT&&serde_json::to_vec(&tilejson)?.len()<=MAX_OUTPUT,"compiled project bundle exceeds profile");
  Ok(Bundle{map,data_revision:data_revision.into(),manifest,toml,bindings,style,tilejson})
+}
+#[derive(Clone)]
+struct Eligible {idx:usize,m:TableMetadata,fields:BTreeMap<String,String>,projection:Option<NativeMvtProjection>,policy:Option<SourceZoomPolicy>,filter:Option<FilterExpr>}
+struct Cluster {m:TableMetadata,fields:BTreeMap<String,String>,projection:Option<NativeMvtProjection>,policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,leaves:Vec<(usize,String)>}
+impl Cluster{
+ fn new(v:Eligible)->Result<Self>{let token=membership_token(&v.filter)?;Ok(Self{m:v.m,fields:v.fields,projection:v.projection,policy:v.policy,members:BTreeMap::from([(token.clone(),v.filter)]),leaves:vec![(v.idx,token)]})}
+ fn try_add(&mut self,v:&Eligible)->Result<bool>{
+  if self.m.schema!=v.m.schema||self.m.table!=v.m.table||self.m.geometry_column!=v.m.geometry_column||self.m.srid!=v.m.srid||self.m.geometry_type!=v.m.geometry_type||self.policy!=v.policy{return Ok(false)}
+  let token=membership_token(&v.filter)?;if let Some(existing)=self.members.get(&token){ensure!(existing==&v.filter,"managed membership hash collision");}
+  let count=self.members.len()+usize::from(!self.members.contains_key(&token));if count>MAX_MEMBERS{return Ok(false)}
+  let mut fields=self.fields.clone();for (name,typ) in &v.fields{if let Some(previous)=fields.insert(name.clone(),typ.clone()){ensure!(previous==*typ,"physical field type disagreement");}}
+  if fields.len()+usize::from(count>1)>32{return Ok(false)}
+  let projection=match (&self.projection,&v.projection){(None,None)=>None,(a,b)=>{let mut p=a.clone().unwrap_or_default();if let Some(b)=b{p.null_fields.extend(b.null_fields.iter().cloned());p.missing_fields.extend(b.missing_fields.iter().cloned());p.tag_fields.extend(b.tag_fields.iter().cloned());}if p.validate(&MvtLayerSpec{name:"compiled".into(),fields:fields.clone(),filter:None}).is_err(){return Ok(false)}Some(p)}};
+  self.fields=fields;self.projection=projection;self.members.insert(token.clone(),v.filter.clone());self.leaves.push((v.idx,token));Ok(true)
+ }
+ fn finish(self)->Result<(Group,Vec<(usize,Option<String>)>)>{
+  let multi=self.members.len()>1;let filter=if multi{None}else{self.members.values().next().cloned().flatten()};
+  let group=group_with_members(&self.m,self.fields,filter,self.projection,self.policy,if multi{self.members}else{BTreeMap::new()})?;
+  Ok((group,self.leaves.into_iter().map(|(i,token)|(i,multi.then_some(token))).collect()))
+ }
+}
+fn coalesce_managed(mut candidates:Vec<Eligible>)->Result<Vec<(Group,Vec<(usize,Option<String>)>)>>{
+ // Sort deterministic source contracts, not paint order; the same catalog
+ // and projected field sets give the same immutable groups and member IDs.
+ let mut keyed=Vec::new();for v in candidates.drain(..){let key=canonical(&json!({"schema":v.m.schema,"table":v.m.table,"geom":v.m.geometry_column,"srid":v.m.srid,"kind":v.m.geometry_type,"policy":v.policy,"fields":v.fields,"projection":v.projection,"filter":v.filter}))?;keyed.push((key,v));}
+ keyed.sort_by(|a,b|a.0.cmp(&b.0));let mut clusters:Vec<Cluster>=Vec::new();
+ for (_,v) in keyed{let mut added=false;for c in &mut clusters{if c.try_add(&v)?{added=true;break}}if !added{clusters.push(Cluster::new(v)?);}}
+ clusters.into_iter().map(Cluster::finish).collect()
 }
 async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  ensure!((14..=22).contains(&req.cache_maxzoom)&&valid_revision(&req.revision)&&app.project_slug.as_deref()==Some(project),"invalid saved project revision or cache cap");
@@ -263,7 +310,7 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  let driver=tokio::spawn(async move{let _=connection.await;});struct Abort(tokio::task::JoinHandle<()>);impl Drop for Abort{fn drop(&mut self){self.0.abort();}}let _driver=Abort(driver);
  let tx=client.build_transaction().read_only(true).start().await?;
  tx.batch_execute("SET LOCAL statement_timeout = '8s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;").await?;
- let mut metadata=BTreeMap::<(String,String,String),(TableMetadata,i32)>::new();let mut groups=BTreeMap::<String,Group>::new();let mut leaves=BTreeMap::new();let mut paint=Vec::new();
+ let mut metadata=BTreeMap::<(String,String,String),(TableMetadata,i32)>::new();let mut groups=BTreeMap::<String,Group>::new();let mut leaves=BTreeMap::new();let mut paint=Vec::new();let mut eligible=Vec::new();let mut measured_built=Vec::new();
  for (idx,l) in candidates{
   let b=l.catalog_leaf.as_ref().unwrap();
   if b.source_id()!=source||l.dsn.as_deref()!=Some(dsn)||source_cache::managed_regional_generation(l)!=managed{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"multiple_or_stale_source_scopes"});continue}
@@ -281,17 +328,27 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   if !buffer_ok{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"style_search_buffer_exceeds_tegola_anchor"});continue}
   let allow=policy.get(&format!("project/{project}/{}",l.cfg.id));
   let Ok((fields,projection))=fields_for(&l.cfg.style,m,allow,managed.is_some())else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"native_style_or_public_fields_unsupported"});continue};
-  let geom_kind=native_kind(kind(&m.geometry_type)?);
+  let filter=b.filter.as_ref().map(normalize).transpose();let Ok(filter)=filter else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_unsupported"});continue};
+  if filter.as_ref().is_some_and(|f|predicate(f,m).is_err()){plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_unsupported"});continue}
+    let geom_kind=native_kind(kind(&m.geometry_type)?);
   let phase=mvt_native_geometry_issues(&l.cfg.style,geom_kind).iter().any(|v|matches!(*v,"line_full_path_dash_phase"|"line_full_path_label_anchor"));
   let measured=std::env::var("MAP_TEGOLA_MEASURED_PREVIEW").as_deref()==Ok("1")&&managed.as_ref().is_some_and(|g|m.schema==format!("map_region_{g}")||m.schema=="map_region")&&geom_kind==MvtGeometryKind::Line&&source_policy.is_none()&&phase&&validate_native_measured_style(&l.cfg.style).is_ok();
-  let Ok(group)=group_for_profile(m,fields,b.filter.clone(),projection,source_policy,measured)else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_or_measured_profile_unsupported"});continue};
+  if measured{match group_for_profile(m,fields,filter,projection,source_policy,true){Ok(group)=>measured_built.push((group,vec![(idx,None)])),Err(_)=>plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_or_measured_profile_unsupported"})};}else{eligible.push(Eligible{idx,m:m.clone(),fields,projection,policy:source_policy,filter});}
+ }
+ let mut built=if managed.is_some(){coalesce_managed(eligible)?}else{
+  // External permissions are per leaf, not implicitly widened to a union.
+  eligible.into_iter().map(|v|Ok((group_for(&v.m,v.fields,v.filter,v.projection,v.policy)?,vec![(v.idx,None)]))).collect::<Result<Vec<_>>>()?
+ };
+ built.extend(measured_built);
+ let mut ordered=BTreeMap::new();
+ for (group,bindings) in built{for (idx,member) in bindings{ordered.insert(idx,(group.id.clone(),member));}if let Some(previous)=groups.get(&group.id){ensure!(previous==&group,"query group identity collision");}else{groups.insert(group.id.clone(),group);}}
+ for (idx,(group_id,member)) in ordered{let l=&app.layers[idx];let group=groups.get(&group_id).context("missing compiled query group")?;
   let fidelity=if group.measured{mvt_native_measured_geometry_issues(&l.cfg.style)}else{mvt_native_geometry_issues(&l.cfg.style,native_kind(&group.geometry_type))};
   for reason in fidelity{plan.native_fidelity_issues.push(Issue{id:l.cfg.id.clone(),reason});}
   let identity=app.source_identities[idx].context("missing saved source identity")?;
-  leaves.insert(l.cfg.id.clone(),Leaf{source_layer:group.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter)});
-  if l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,&group));}
+  leaves.insert(l.cfg.id.clone(),Leaf{source_layer:group.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter),member:member.clone()});
+  if l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,group,member.as_deref()));}
   else if l.cfg.visible&&l.cfg.opacity>0.{plan.maplibre_unsupported.push(Issue{id:l.cfg.id.clone(),reason:"native_style_not_maplibre_basic"});}
-  if let Some(previous)=groups.get(&group.id){ensure!(previous==&group,"query group identity collision");}else{groups.insert(group.id.clone(),group);}
  }
  tx.commit().await?;
  plan.group_count=groups.len();
@@ -374,7 +431,7 @@ mod tests{
   let mut groups=BTreeMap::new();let mut leaves=BTreeMap::new();
   for i in 0..43{
    let g=group_for(&m(&format!("table_{}",i%3)),BTreeMap::new(),None,None,None).unwrap();
-   leaves.insert(format!("leaf-{i}"),Leaf{source_layer:g.name.clone(),source_identity:"a".repeat(64),filter_identity:"b".repeat(64)});
+   leaves.insert(format!("leaf-{i}"),Leaf{source_layer:g.name.clone(),source_identity:"a".repeat(64),filter_identity:"b".repeat(64),member:None});
    groups.insert(g.id.clone(),g);
   }
   assert_eq!(groups.len(),3);assert_eq!(leaves.len(),43);
@@ -468,12 +525,57 @@ mod tests{
    assert!(ids.contains("overview-big"));if z<10{assert!(!ids.contains("overview-small"));}else{assert!(ids.contains("overview-small"));}counts.push((z,fc.features.len(),a.len()));
   }
   tx.commit().await.unwrap();drop(client);connection.await.unwrap();println!("TEGOLA_EXACT_OVERVIEW_SOURCE_SQL_PASS {counts:?}; paint reuse and changed source schedule fenced");
-  let store=ProjectStore::new(Some(td.path().join("projects"))).unwrap();let router=super::super::router(store.clone(),base);
+  let store=ProjectStore::new(Some(td.path().join("projects"))).unwrap();let router=super::super::router(store.clone(),base.clone());
   async fn call(app:&Router,method:&str,uri:&str,body:Value)->(StatusCode,Value){let res=app.clone().oneshot(HttpRequest::builder().method(method).uri(uri).header("content-type","application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();let code=res.status();let bytes=to_bytes(res.into_body(),1024*1024).await.unwrap();(code,serde_json::from_slice(&bytes).unwrap())}
+  async fn membership_oracle(tx:&tokio_postgres::Transaction<'_>,eligible:Vec<Eligible>,tile:Tile,label:&str)->Vec<(Group,Vec<(usize,Option<String>)>)>{
+   use map_tile_render_gpu::mvt_decode::{MvtSourceTile,select_membership_json,ProjectMvtLayerSpec,validate_project_bytes};
+   fn ids(json:geojson::GeoJson)->BTreeMap<String,Option<geojson::Geometry>>{let geojson::GeoJson::FeatureCollection(fc)=json else{panic!("fixture collection")};let n=fc.features.len();let result=fc.features.into_iter().map(|f|(f.properties.unwrap()["id"].as_str().unwrap().to_owned(),f.geometry)).collect::<BTreeMap<_,_>>();assert_eq!(result.len(),n,"duplicate stable fixture source identity");result}
+   let inputs=eligible.iter().map(|v|(v.idx,v.clone())).collect::<BTreeMap<_,_>>();let built=coalesce_managed(eligible).unwrap();
+   let metres=map_tile_render_gpu::generalization::metres_per_px(tile.z);let envelope=format!("ST_TileEnvelope({},{},{})",tile.z,tile.x,tile.y);let mut compared=0usize;let mut nonempty=0usize;let mut aggregate=Vec::new();let mut specs=Vec::new();let mut query_time=std::time::Duration::ZERO;
+   for (group,bindings) in &built{
+    let sql=group.sql.replace("!Z!",&tile.z.to_string()).replace("!X!",&tile.x.to_string()).replace("!Y!",&tile.y.to_string()).replace("!BBOX!",&envelope).replace("!PIXEL_WIDTH!",&metres.to_string());
+    let before=std::time::Instant::now();let raw:Vec<u8>=tx.query_one(&format!("SELECT ST_AsMVT(q,$1,4096,'geom') FROM ({sql}) q"),&[&group.name]).await.unwrap().get(0);query_time+=before.elapsed();aggregate.extend_from_slice(&raw);specs.push(ProjectMvtLayerSpec{layer:MvtLayerSpec{name:group.name.clone(),fields:group.fields.clone(),filter:None},geometry_kind:native_kind(&group.geometry_type)});
+    let actual=MvtSourceTile::from_bytes(tile,&raw).unwrap().decode_layer(&MvtLayerSpec{name:group.name.clone(),fields:group.fields.clone(),filter:None}).unwrap();
+    let allowed=group.members.keys().cloned().collect::<BTreeSet<_>>();
+    for (idx,member) in bindings{let v=&inputs[idx];let g=format!("t.\"{}\"",v.m.geometry_column);let table=format!("\"{}\".\"{}\"",v.m.schema,v.m.table);
+     let mut projected=g.clone();let mut extra=String::new();
+     if let Some(p)=&v.policy{let rule=&p.rules[tile.z as usize];projected=format!("ST_SimplifyPreserveTopology({g},{})",rule.simplify_m);extra.push_str(&format!(" AND ST_Intersects({g},ST_Expand({envelope},{metres}*64))"));if rule.min_extent>0.{let w=format!("(ST_XMax(Box3D({g}))-ST_XMin(Box3D({g})))");let h=format!("(ST_YMax(Box3D({g}))-ST_YMin(Box3D({g})))");let extent=if native_kind(kind(&v.m.geometry_type).unwrap())==MvtGeometryKind::Polygon{format!("({w}*{h})")}else{format!("({w}*{w}+{h}*{h})")};extra.push_str(&format!(" AND ({extent}>={} OR ST_XMin(Box3D({g})) < -20037500 OR ST_XMax(Box3D({g})) > 20037500)",rule.min_extent));}}
+     let bound=v.filter.as_ref().map(|f|catalog::compile_filter(f,&v.m,1).unwrap());let mut args=bound.as_ref().map(|b|b.parameters.iter().map(BoundValue::as_sql).collect::<Vec<_>>()).unwrap_or_default();let name=&group.name;args.push(name);
+     if let Some(bound)=&bound{extra.push_str(&format!(" AND ({})",bound.predicate));}
+     let expected_sql=format!("SELECT ST_AsMVT(q,${}::text,4096,'geom') FROM (SELECT ST_AsMVTGeom({projected},{envelope},4096,1024,true) geom,t.id::text AS id FROM {table} t WHERE {g} && ST_Expand({envelope},{metres}*64){extra}) q",args.len());
+     let expected:Vec<u8>=tx.query_one(&expected_sql,&args).await.unwrap().get(0);
+     let expected=MvtSourceTile::from_bytes(tile,&expected).unwrap().decode_layer(&MvtLayerSpec{name:group.name.clone(),fields:BTreeMap::from([("id".into(),"String".into())]),filter:None}).unwrap();
+     let selected=if let Some(token)=member{select_membership_json(&actual,token,&allowed).unwrap()}else{actual.clone()};let a=ids(selected);let b=ids(expected);assert_eq!(a,b,"actual SQL bound predicate geometry membership mismatch {label} leaf {idx}");compared+=1;if !a.is_empty(){nonempty+=1;}
+    }
+   }
+   assert_eq!(compared,inputs.len());assert!(nonempty>0);
+   let before=std::time::Instant::now();let strict=validate_project_bytes(tile,&aggregate,&specs).unwrap();let decode_time=before.elapsed();assert_eq!(strict.into_layers().len(),built.len());
+   let schedules=inputs.values().map(|v|serde_json::to_string(&json!({"table":v.m.table,"policy":v.policy})).unwrap()).collect::<BTreeSet<_>>();
+   let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast());use std::io::Write;encoder.write_all(&aggregate).unwrap();let packed=encoder.finish().unwrap();assert!(packed.len()<=map_tile_render_gpu::mvt_decode::MAX_COMPRESSED_BYTES);
+   println!("TEGOLA_STOCK_GROUP_COST {label} independent_schedules={} groups={} raw_bytes={} compressed_bytes={} sequential_query_ms={:.2} strict_decode_ms={:.2}",schedules.len(),built.len(),aggregate.len(),packed.len(),query_time.as_secs_f64()*1000.,decode_time.as_secs_f64()*1000.);
+   println!("TEGOLA_MANAGED_MEMBERSHIP_SQL_PARITY {label} leaves={compared} groups={} nonempty={nonempty}",built.len());built
+  }
+  let (mut client,conn)=tokio_postgres::connect(&dsn,NoTls).await.unwrap();let connection=tokio::spawn(async move{conn.await.unwrap()});let tx=client.build_transaction().read_only(true).start().await.unwrap();
+  // Dedicated NULL/NE/AND/OR fixture against actual read-only rows. The
+  // shared MVT must not disclose filter-only kind, nor confuse SQL NULL.
+  let pm=catalog::inspect_table(&tx,&catalog::TableRef{id:"points".into(),schema:schema.clone(),table:"planet_osm_point".into(),geometry_column:"way".into()}).await.unwrap();
+  let probe_filters=vec![Some(json!({"op":"is_null","column":"nullable_probe"})),Some(json!({"op":"eq","column":"nullable_probe","value":"x"})),Some(json!({"op":"ne","column":"nullable_probe","value":"x"})),Some(json!({"op":"and","children":[{"op":"eq","column":"kind","value":"amenity"},{"op":"or","children":[{"op":"is_null","column":"nullable_probe"},{"op":"eq","column":"nullable_probe","value":"x"}]}]})),None,Some(json!({"op":"eq","column":"nullable_probe","value":"x"}))];
+  let probe=probe_filters.into_iter().enumerate().map(|(idx,f)|Eligible{idx,m:pm.clone(),fields:BTreeMap::from([("id".into(),"String".into()),("nullable_probe".into(),"String".into())]),projection:Some(NativeMvtProjection{null_fields:BTreeSet::from(["nullable_probe".into()]),..Default::default()}),policy:None,filter:f.map(|v|normalize(&serde_json::from_value(v).unwrap()).unwrap())}).collect();
+  let probe=membership_oracle(&tx,probe,anchor,"nullable-inherited").await;assert_eq!(probe.len(),1);assert_eq!(probe[0].0.members.len(),5);assert!(!probe[0].0.fields.contains_key("kind"));
   for (project,request) in [("tegola-base-schema",json!({"title":"Regional schema","clone_configured":true})),("tegola-soviet-schema",json!({"title":"Soviet schema","preset":"soviet-civil"}))]{
    let prefix=format!("/api/projects/{project}");let (st,p)=call(&router,"POST",&prefix,request).await;assert_eq!(st,StatusCode::OK,"{p}");let rev=store.active_revision(project).unwrap().unwrap();
-   for cap in [14,18,22]{let (st,p)=call(&router,"POST",&format!("{prefix}/tegola/plan"),json!({"revision":rev,"cache_maxzoom":cap})).await;assert_eq!(st,StatusCode::OK,"{p}");assert!(p["postgis_leaves"].as_u64().unwrap()>=30&&p["native_fidelity_issues"].is_array());assert!(p["compile_ready"]==true||!p["issues"].as_array().unwrap().is_empty());assert!(!p["issues"].as_array().unwrap().iter().any(|issue|issue["reason"]=="source_simplification_depends_on_actual_zoom"),"stock overview actual XYZ must compile: {p}");println!("TEGOLA_STOCK_SCHEMA_COVERAGE {project} cap{cap} {}",p);}
+   let draft=store.read_active(project).unwrap().unwrap();let project_app=super::super::build(&base,&store,project,&draft,CacheBudget::new(tile_cache::ALL_PROJECT_BYTES)).unwrap();
+   let mut candidates=Vec::new();let mut property_unsupported=0usize;let mut meta=BTreeMap::new();
+   for (idx,l) in project_app.layers.iter().enumerate(){if l.dsn.is_none(){continue;}let binding=l.catalog_leaf.as_ref().unwrap();let key=(binding.table.schema.clone(),binding.table.table.clone(),binding.table.geometry_column.clone());
+    if !meta.contains_key(&key){meta.insert(key.clone(),catalog::inspect_table(&tx,&binding.table).await.unwrap());}let m=meta.get(&key).unwrap().clone();
+    let policy=source_zoom_policy(l,&l.cfg.style,native_kind(kind(&m.geometry_type).unwrap()),22).unwrap();
+    let (fields,projection)=fields_for(&l.cfg.style,&m,Some(&BTreeSet::from(["id".into()])),true).unwrap_or_else(|_|{property_unsupported+=1;(BTreeMap::from([("id".into(),"String".into())]),None)});
+    candidates.push(Eligible{idx,m,fields,projection,policy,filter:binding.filter.as_ref().map(normalize).transpose().unwrap()});
+   }
+   let n=candidates.len();let groups=membership_oracle(&tx,candidates,anchor,project).await;println!("TEGOLA_STOCK_FULL_MEMBER_ORACLE {project} leaves={n} groups={} property_diagnostic_only={property_unsupported}",groups.len());assert!(groups.len()<=MAX_GROUPS,"stock managed physical grouping exceeds profile");
+   for cap in [14,18,22]{let (st,p)=call(&router,"POST",&format!("{prefix}/tegola/plan"),json!({"revision":rev,"cache_maxzoom":cap})).await;assert_eq!(st,StatusCode::OK,"{p}");assert!(p["postgis_leaves"].as_u64().unwrap()>=30&&p["native_fidelity_issues"].is_array());assert!(p["compile_ready"]==true||!p["issues"].as_array().unwrap().is_empty());assert!(p["query_groups"].as_u64().unwrap()<=MAX_GROUPS as u64,"stock compile group budget: {p}");assert!(!p["issues"].as_array().unwrap().iter().any(|issue|issue["reason"]=="source_simplification_depends_on_actual_zoom"),"stock overview actual XYZ must compile: {p}");println!("TEGOLA_STOCK_SCHEMA_COVERAGE {project} cap{cap} {}",p);}
   }
+  tx.commit().await.unwrap();drop(client);connection.await.unwrap();
   println!("TEGOLA_MANAGED_PROPERTY_SQL_PASS actual readonly PostGIS MVT, authorized scalar tags, native nested restoration and strict source fidelity report");
  }
  #[tokio::test]

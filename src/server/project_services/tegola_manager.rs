@@ -200,7 +200,7 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  let data=source["data_revision"].as_str().context("missing data revision")?;
  ensure!(active["project"]==project&&active["data_revision"]==data&&bindings["map"]==map&&bindings["style_revision"]==old&&manifest["map"]==map,"binding identity mismatch");
  let mut groups=BTreeMap::new();for v in source["layers"].as_array().context("missing source layers")?{
- let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?,measured:v["native_line_measures"]==true};groups.insert(g.id.clone(),g);
+ let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?,members:v.get("members").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),measured:v["native_line_measures"]==true};groups.insert(g.id.clone(),g);
  }
  let mut leaves=BTreeMap::new();let mut paint=vec![];let mut unsupported=vec![];let mut fidelity=vec![];let policy=public_fields()?;
  for (idx,l) in app.layers.iter().enumerate(){
@@ -210,16 +210,22 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  let v=&bindings["leaves"][&l.cfg.id];let Some(identity)=app.source_identities[idx] else{return Ok(false)};
  if v["source_identity"]!=hex(&identity.source)||v["filter_identity"]!=hex(&identity.filter){return Ok(false)}
  let Some(g)=groups.values().find(|g|v["source_layer"]==g.name) else{return Ok(false)};
+ let member=v.get("member").and_then(Value::as_str).map(str::to_owned);
+ if g.members.is_empty(){if member.is_some(){return Ok(false)}}else{
+  if source_cache::managed_regional_generation(l).is_none(){return Ok(false)}
+  let expected=member_for_filter(l.catalog_leaf.as_ref().unwrap().filter.as_ref())?;
+  if member.as_deref()!=Some(expected.as_str())||!g.members.contains_key(&expected){return Ok(false)}
+ }
  let Ok(zoom_policy)=source_zoom_policy(l,&l.cfg.style,native_kind(&g.geometry_type),cap)else{return Ok(false)};if zoom_policy!=g.source_zoom_policy{return Ok(false)}
  if source_cache::managed_regional_source(l).is_none()&&!g.fields.is_empty()&&!policy.get(&format!("project/{project}/{}",l.cfg.id)).is_some_and(|a|g.fields.keys().all(|f|a.contains(f))){return Ok(false)}
- let spec=MvtLayerSpec{name:g.name.clone(),fields:g.fields.clone(),filter:None};
- if let Some(p)=&g.projection{if p.supports(&spec,&l.cfg.style).is_err(){return Ok(false)}}else{let Ok(required)=mvt_required_fields(&l.cfg.style)else{return Ok(false)};if required.iter().any(|f|!g.fields.contains_key(f)){return Ok(false)}}
+ let mut spec=MvtLayerSpec{name:g.name.clone(),fields:g.fields.clone(),filter:None};spec.fields.remove(MEMBER_FIELD);spec.fields.remove(NATIVE_MEASURE_FIELD);
+ if let Some(p)=&g.projection{if p.supports(&spec,&l.cfg.style).is_err(){return Ok(false)}}else{let Ok(required)=mvt_required_fields(&l.cfg.style)else{return Ok(false)};if required.iter().any(|f|!spec.fields.contains_key(f)){return Ok(false)}}
  if g.measured&&validate_native_measured_style(&l.cfg.style).is_err(){return Ok(false)}
  let reasons=if g.measured{mvt_native_measured_geometry_issues(&l.cfg.style)}else{mvt_native_geometry_issues(&l.cfg.style,native_kind(&g.geometry_type))};
  for reason in reasons{fidelity.push(Issue{id:l.cfg.id.clone(),reason});}
  if !(l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::super::scale_visibility::xyz(*z))).all(|z|l.cfg.style.query_padding_for_zoom(z)<=64.*2f64.powi(i32::from(z.saturating_sub(cap)))){return Ok(false)}
- leaves.insert(l.cfg.id.clone(),Leaf{source_layer:g.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter)});
- if l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,g));}else if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:"native_style_not_maplibre_basic"});}
+ leaves.insert(l.cfg.id.clone(),Leaf{source_layer:g.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter),member:member.clone()});
+ if l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,g,member.as_deref()));}else if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:"native_style_not_maplibre_basic"});}
  }
  if leaves.len()!=bindings["leaves"].as_object().context("missing old bindings")?.len(){return Ok(false)}
  let req=Request{revision:rev.into(),cache_maxzoom:cap};

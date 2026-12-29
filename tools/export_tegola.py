@@ -54,7 +54,7 @@ def export(spec,base_url,cache_cap=14,port=8080):
     cap=integer(cache_cap,0,22); port=integer(port,1024,65535)
     u=urlsplit(base_url); require(u.scheme in ('http','https') and u.hostname and not u.username and not u.password and not u.query and not u.fragment,'base URL must be an explicit trusted HTTP(S) endpoint without credentials or query')
     require(not any(c in base_url for c in ('{','}','\\','\r','\n')),'invalid URL')
-    layers=spec['layers'];require(isinstance(layers,list) and 1<=len(layers)<=16,'1–16 explicit layers required')
+    layers=spec['layers'];require(isinstance(layers,list) and 1<=len(layers)<=24,'1–24 explicit layers required')
     normalized=[]; paint=[]
     allowed={'id','schema','table','geometry','geometry_type','srid','filters','fields','style','min_zoom','max_zoom','visible','opacity'}
     required={'id','schema','table','geometry','geometry_type','srid','style'}

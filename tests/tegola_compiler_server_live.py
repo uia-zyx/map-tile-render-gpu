@@ -58,7 +58,7 @@ def browser_probe(root,base,project,rev,map_id):
     style_url=f'/api/projects/{project}/tegola/style.json?'+urlencode({'map':map_id,'rev':rev})
     (p/'index.html').write_text('<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/assets/maplibre-gl.css"><style>html,body,#map{width:180px;height:180px;margin:0}</style><div id="map"></div><script type="module">import {Map,setWorkerUrl} from "/assets/maplibre-gl.mjs";setWorkerUrl("/assets/maplibre-gl-worker.mjs");const style=await (await fetch('+json.dumps(style_url)+')).json();const map=new Map({container:"map",style,center:'+json.dumps(center)+',zoom:13,maxZoom:21,fadeDuration:0,renderWorldCopies:false,attributionControl:false});window.bridge={map,ready:false,errors:[]};map.on("error",e=>window.bridge.errors.push(e.error?.message));map.on("idle",()=>window.bridge.ready=true);</script>')
     return p,query,count_sql
-def actual_browser(base,query,count_sql):
+def actual_browser(base,query,count_sql,expect_membership=False):
     from io import BytesIO
     before=query(count_sql)
     with sync_playwright() as pw:
@@ -70,6 +70,10 @@ def actual_browser(base,query,count_sql):
             page.wait_for_function('window.bridge?.ready',timeout=120000);assert page.evaluate('window.bridge.errors')==[]
             raw=page.locator('#map').screenshot(timeout=120000);(OUT/f'live-maplibre-z{z}.png').write_bytes(raw)
             px=list(Image.open(BytesIO(raw)).convert('RGB').getdata());visible=sum(r>235 and b>235 and g<25 for r,g,b in px);assert visible>100,(z,visible);pixels.append(visible)
+            if expect_membership and z==14:
+                cyan=sum(r<25 and 170<g<240 and b>235 for r,g,b in px)
+                assert 100<visible<10000 and cyan>10000,(visible,cyan)
+
         pre=len(urls);page.evaluate("()=>{window.bridge.ready=false;window.bridge.map.setPaintProperty('park:fill','fill-color','#00ff00')}")
         page.wait_for_function('window.bridge.ready',timeout=120000)
         raw=page.locator('#map').screenshot(timeout=120000);(OUT/'live-maplibre-repaint.png').write_bytes(raw)
@@ -208,5 +212,31 @@ def run():
             assert all(v==reads[0] and v[0]==200 for v in reads) and len(children())==2 and sql_count()==before_sql+1
             (OUT/'managed-worker-lru.json').write_text(json.dumps({'palette_projects':9,'worker_cap':2,'cold_sql':9,'warm_sql':0,'controlled_restart_sql':1,'active_pointers_retained':True,'worker_count':len(children())}))
             (OUT/'managed-lifecycle.json').write_text(json.dumps({'paint_map_same':True,'paint_source_sql':0,'invalid_pointer_unchanged':True,'eight_cold_calls_sql':1,'warm_after_kill_sql':0,'controlled_restart_sql':1,'replacement_probe_sql':1,'old_worker_retired':True,'old_proof_preserved':True,'new_map':moved['map']}))
+        # Actual managed physical polygon union; distinct logical filters
+        # must render only their own rows in native PNG and MapLibre.
+        if os.environ.get('MAP_POSTGIS_FINAL_STATIC_GENERATION'):
+            managed_root=root/'membership';managed_root.mkdir();probe=managed_root/'probe';probe.mkdir();(probe/'index.html').write_text('<!doctype html><title>Managed membership</title>')
+            conf=managed_root/'config.json';schema='map_region_'+os.environ['MAP_POSTGIS_FINAL_STATIC_GENERATION']
+            conf.write_text(json.dumps({'renderer':'cpu','layers':[],'catalog':{'sources':[{'id':'regional','title':'Managed fixture','dsn_env':'MAP_REGION_DSN','tables':[{'id':'areas','schema':schema,'table':'planet_osm_polygon','geometry_column':'way'}]}]}}))
+            env2=env.copy();env2.update(MAP_CONFIG=str(conf),MAP_WEB_DIST=str(probe));pp='/api/projects/tegola-membership-live'
+            def fill(rgba):return {'generalize':False,'fill':rgba,'stroke':[0,0,0,0],'point':[0,0,0,0],'width':0,'radius':0}
+            managed_draft={'title':'Shared physical source','sources':[{'kind':'catalog','id':'areas','source_id':'regional','table_id':'areas'}],
+                'nodes':[{'kind':'layer','id':'forest','title':'Forest','source_id':'areas','filter':{'op':'eq','column':'kind','value':'green'},'min_zoom':0,'max_zoom':22,'style':fill([0,.8,1,1])},
+                         {'kind':'layer','id':'park','title':'Building','source_id':'areas','filter':{'op':'eq','column':'kind','value':'building'},'min_zoom':0,'max_zoom':22,'style':fill([1,0,1,1])}]}
+            with process(SERVER,[],env2,root/'membership.log','membership',health=base+'/healthz'):
+                js(base,'POST',pp,{'title':'Shared physical source','clone_configured':False});rv=js(base,'PUT',pp,managed_draft)['revision']
+                plan=js(base,'POST',pp+'/tegola/plan',{'revision':rv,'cache_maxzoom':14});assert plan['compile_ready'] and plan['query_groups']==1 and plan['postgis_leaves']==2,plan
+                before=sql_count();activated=js(base,'POST',pp+'/tegola/activate',{'revision':rv,'cache_maxzoom':14,'probe':[14,5000,5000],'allow_quantized_preview':True});mid=activated['map'];assert sql_count()==before+1
+                style=js(base,'GET',pp+'/tegola/style.json?'+urlencode({'map':mid,'rev':rv}));layers=[v for v in style['layers'] if v['id'] in ('park:fill','forest:fill')];assert len(layers)==2 and layers[0]['source-layer']==layers[1]['source-layer'] and layers[0]['filter']!=layers[1]['filter']
+                from io import BytesIO
+                for leaf in ('park','forest'):
+                    status,raw=call(base,'POST',pp+'/composite/18/80004/80008.png',{'layers':[{'id':leaf}],'renderer':'cpu','recover_sources':True});assert status==200,(leaf,status,raw[:400]);(OUT/f'positive-member-{leaf}.png').write_bytes(raw)
+                    rgb=list(Image.open(BytesIO(raw)).convert('RGB').getdata());magenta=sum(r>235 and b>235 and g<25 for r,g,b in rgb);cyan=sum(r<25 and 170<g<240 and b>235 for r,g,b in rgb)
+                    if leaf=='park':assert magenta==0 and cyan==0,(leaf,magenta,cyan)
+                    else:assert cyan>1000 and magenta==0,(leaf,magenta,cyan)
+                assert sql_count()==before+1
+                probe,query,count_sql=browser_probe(managed_root,base,'tegola-membership-live',rv,mid);actual_browser(base,query,count_sql,expect_membership=True)
+                assert sql_count()==before+1
+                print('TEGOLA_ACTUAL_MANAGED_MEMBERSHIP_RENDER_PASS 2 logical leaves / 1 physical MVT layer, native selected rows, MapLibre exact filter, warm SQL0',flush=True)
         print('TEGOLA_ACTUAL_MANAGED_ACTIVATION_PASS actual probe before pointer, shared live PNG/PBF/browser, managed worker cleanup and offline restart',flush=True)
 if __name__=='__main__':run()

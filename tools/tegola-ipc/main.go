@@ -39,6 +39,7 @@ import (
 
 const maxTile = 2 << 20
 const maxExpanded = 8 << 20
+const maxProjectLayers = 24
 const maxPending = 16
 const maxRootPending = 32
 const pendingTTL = 120 * time.Second
@@ -230,7 +231,7 @@ func setup(dir string, meta manifest) (*runtime, error) {
 		return nil, errors.New("cache root must be private directory")
 	}
 	layers, ok := meta.SourceManifest["layers"].([]any)
-	if !ok || len(layers) < 1 || len(layers) > 16 || len(layers) != len(conf.Maps[0].Layers) {
+	if !ok || len(layers) < 1 || len(layers) > maxProjectLayers || len(layers) != len(conf.Maps[0].Layers) {
 		return nil, errors.New("manifest layer count mismatch")
 	}
 	// Compare the frozen exact SQL/geometry contract with the generated config.

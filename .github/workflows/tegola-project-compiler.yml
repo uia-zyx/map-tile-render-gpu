@@ -87,6 +87,10 @@ jobs:
           INSERT INTO map_region_0123456789abcdef.planet_osm_point SELECT 'n3','School','amenity','school','{"amenity":"school","name":"School"}'::jsonb,70,'no',ST_Centroid(ST_TileEnvelope(14,5000,5000));
           INSERT INTO map_region_0123456789abcdef.planet_osm_polygon SELECT 'overview-big','Forest','green','forest','{"landuse":"forest"}'::jsonb,10,'yes',ST_Multi(ST_Translate(ST_GeomFromText('POLYGON((-4000 -4000,-1000 -3800,1000 -4100,4000 -4000,3800 -1000,4100 1000,4000 4000,1000 3900,-1000 4200,-4000 4000,-3800 1000,-4100 -1000,-4000 -4000))',3857),ST_X(c),ST_Y(c))) FROM (SELECT ST_Centroid(ST_TileEnvelope(14,5000,5000)) c) center;
           INSERT INTO map_region_0123456789abcdef.planet_osm_polygon SELECT 'overview-small','Small forest','green','forest','{"landuse":"forest"}'::jsonb,10,'yes',ST_Multi(ST_Expand(ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),1500,0),150));
+          ALTER TABLE map_region_0123456789abcdef.planet_osm_point ADD COLUMN nullable_probe text;
+          INSERT INTO map_region_0123456789abcdef.planet_osm_point(id,name,kind,category,tags,label_priority,overview,way,nullable_probe) SELECT 'probe-x','Probe X','amenity','school','{}'::jsonb,1,'no',ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),50,0),'x';
+          INSERT INTO map_region_0123456789abcdef.planet_osm_point(id,name,kind,category,tags,label_priority,overview,way,nullable_probe) SELECT 'probe-y','Probe Y','natural','tree','{}'::jsonb,1,'no',ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),-50,0),'y';
+          INSERT INTO map_region_0123456789abcdef.planet_osm_point(id,name,kind,category,tags,label_priority,overview,way,nullable_probe) SELECT 'probe-null','Probe NULL','amenity','bench','{}'::jsonb,1,'no',ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),0,50),NULL;
           CREATE INDEX ON map_region_0123456789abcdef.planet_osm_line USING gist(way);
           CREATE INDEX ON map_region_0123456789abcdef.planet_osm_polygon USING gist(way);
           CREATE INDEX ON map_region_0123456789abcdef.planet_osm_point USING gist(way);
@@ -110,7 +114,7 @@ jobs:
           cargo test --locked --lib expanded_physical_key_tests -- --nocapture
           cargo test --locked --bin map-tile-render-gpu idle_worker_lru_excludes_inflight_leases -- --nocapture
           mkdir -p "$RUNNER_TEMP/tegola-compiler-live-evidence"
-          "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_compiler_server_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-compiler-live-evidence"
+          MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_compiler_server_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-compiler-live-evidence"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_metatile_offline_http.py target/debug/map-tile-render-gpu "$container"
       - name: Compiled private test manifest evidence (fixture only)
         if: always()
