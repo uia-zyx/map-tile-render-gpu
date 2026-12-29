@@ -157,7 +157,7 @@ def run():
             key,file,raw,p=proof(cache,meta);assert (OUT/'g1'/'validated.pbf.gz').read_bytes()==raw
             assert not rpc(sock,{'op':'prepare','z':23,'x':0,'y':0})['ok']
             assert count()==after
-            for clients in (1,2,4,8):mixed_test(exp,cache,sock,OUT/'mixed'/str(clients),clients)
+            for clients in (1,2,4,8,16):mixed_test(exp,cache,sock,OUT/'mixed'/str(clients),clients)
             after=count()
         # Warm native reads must require no helper or PostGIS query.
         rust_test(exp,cache,ipc/'first.sock',OUT/'g1',warm=True);assert count()==after

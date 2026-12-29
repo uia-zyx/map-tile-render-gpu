@@ -79,7 +79,7 @@ async fn actual_tegola_mixed_cold_warm()->anyhow::Result<()>{
     use sha2::{Digest,Sha256};
     use std::{path::PathBuf,sync::Arc,time::{Instant,Duration}};
     let Ok(n)=std::env::var("RUSTMAP_TEGOLA_IPC_MIXED_CLIENTS")else{return Ok(());};
-    let n:usize=n.parse()?;ensure!([1,2,4,8].contains(&n),"invalid client fixture count");
+    let n:usize=n.parse()?;ensure!([1,2,4,8,16].contains(&n),"invalid client fixture count");
     let manifest=PathBuf::from(std::env::var("RUSTMAP_TEGOLA_IPC_MANIFEST")?);
     let root=PathBuf::from(std::env::var("RUSTMAP_TEGOLA_IPC_CACHE")?);
     let socket=PathBuf::from(std::env::var("RUSTMAP_TEGOLA_IPC_SOCKET")?);
@@ -98,7 +98,7 @@ async fn actual_tegola_mixed_cold_warm()->anyhow::Result<()>{
             cold.push(tokio::spawn(async move{
                 let start=Instant::now();let tile=c.acquire(target).await?;
                 ensure!(tile.encoded().anchor==target,"wrong cold anchor");
-                let digest=format!("{:x}",Sha256::digest(&tile.encoded().bytes));
+                let digest=Sha256::digest(&tile.encoded().bytes).iter().map(|b|format!("{b:02x}")).collect::<String>();
                 Ok::<_,anyhow::Error>((i,start.elapsed().as_secs_f64()*1000.,digest))
             }));
         }
@@ -114,6 +114,23 @@ async fn actual_tegola_mixed_cold_warm()->anyhow::Result<()>{
         }));
     }
     let mut warm_ms=Vec::new();for task in hits{warm_ms.push(task.await??);}
+    // All duplicate waiters must have joined before releasing the real
+    // table lock. At capacity, a seventeenth distinct key fails fast and
+    // reserves no producer slot. Cancel the first caller; the detached
+    // leader and its other waiter must still validate/publish once.
+    let until=Instant::now()+Duration::from_secs(3);
+    while acquisition_counters().cold_joined-before.cold_joined<n as u64&&Instant::now()<until{
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ensure!(acquisition_counters().cold_joined-before.cold_joined==n as u64,"cold duplicate waiters did not all join");
+    if n==16{
+        let overflow=Tile::new(14,5500,5000)?;
+        let error=cache.acquire(overflow).await.err().context("seventeenth cold key was accepted")?;
+        ensure!(error.to_string().contains("queue full"),"unexpected cold saturation error {error}");
+        ensure!(cache.read_ready(overflow)?.is_none(),"rejected key published");
+    }
+    let canceled=cold.remove(0);canceled.abort();
+    ensure!(canceled.await.err().is_some_and(|e|e.is_cancelled()),"first waiter cancellation was not observed");
     // The test supervisor checks this receipt while it still holds the SQL
     // table lock, then releases the actual cold queries.
     std::fs::write(out.join("warm-done.json"),serde_json::to_vec(&warm_ms)?)?;
@@ -127,7 +144,7 @@ async fn actual_tegola_mixed_cold_warm()->anyhow::Result<()>{
     ensure!(after.cold_validated-before.cold_validated==n as u64,"duplicate Rust publication validation");
     ensure!(after.cold_joined-before.cold_joined==n as u64,"same-key waiter did not coalesce");
     ensure!(after.warm_hits-before.warm_hits==n as u64,"warm path did not complete as expected");
-    let report=serde_json::json!({"clients":n,"distinct_cold_keys":n,"cold_requests":2*n,"warm_requests":n,"warm_ms":warm_ms,"cold_ms":cold_ms,"cold_started":after.cold_started-before.cold_started,"cold_validated":after.cold_validated-before.cold_validated,"cold_joined":after.cold_joined-before.cold_joined,"warm_hits":after.warm_hits-before.warm_hits});
+    let report=serde_json::json!({"clients":n,"distinct_cold_keys":n,"cold_requests":2*n,"cancelled_waiters":1,"capacity_rejected":n==16,"warm_requests":n,"warm_ms":warm_ms,"cold_ms":cold_ms,"cold_started":after.cold_started-before.cold_started,"cold_validated":after.cold_validated-before.cold_validated,"cold_joined":after.cold_joined-before.cold_joined,"warm_hits":after.warm_hits-before.warm_hits});
     std::fs::write(out.join("mixed.json"),serde_json::to_vec_pretty(&report)?)?;
     println!("TEGOLA_MIXED_WARM_COLD_PASS {}",report);Ok(())
 }
