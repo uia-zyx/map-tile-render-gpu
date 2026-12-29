@@ -403,7 +403,7 @@ mod tests{
   assert!(fields_for(&style,&m,None,false).is_err(),"external source must not gain managed tag authorization");
   let (fields,projection)=fields_for(&style,&m,None,true).unwrap();let projection=projection.unwrap();
   assert!(fields.contains_key("tags.highway")&&fields.contains_key("tags.name")&&!fields.contains_key("tags")&&projection.missing_fields.contains("highway"));
-  let filter=serde_json::from_value(json!({"op":"eq","column":"kind","value":"road"})).unwrap();
+  let filter:FilterExpr=serde_json::from_value(json!({"op":"eq","column":"kind","value":"road"})).unwrap();
   let g=group_for(&m,fields,Some(filter.clone()),Some(projection),None).unwrap();
   let mut measured_style=style.clone();measured_style.road_options=Some(map_tile_render_gpu::geometry::RoadOptions{arrows_min_zoom:None,..Default::default()});
   validate_native_measured_style(&measured_style).unwrap();
