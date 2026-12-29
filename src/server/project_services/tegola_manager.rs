@@ -206,7 +206,7 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  for (idx,l) in app.layers.iter().enumerate(){
  if l.dsn.is_none(){if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:"non_tegola_source"})}continue;}
  if l.catalog_leaf.is_none()||l.overlay.is_some(){return Ok(false)}
- if source_cache::managed_regional_source(l).is_some(){if source_cache::managed_regional_generation(l).as_deref()!=Some(data){return Ok(false)}}else if external_revisions()?.get(l.catalog_leaf.as_ref().unwrap().source_id()).map(String::as_str)!=Some(data){return Ok(false)}
+ if source_cache::managed_regional_candidate(l){if source_cache::managed_regional_generation(l).as_deref()!=Some(data){return Ok(false)}}else if external_revisions()?.get(l.catalog_leaf.as_ref().unwrap().source_id()).map(String::as_str)!=Some(data){return Ok(false)}
  let v=&bindings["leaves"][&l.cfg.id];let Some(identity)=app.source_identities[idx] else{return Ok(false)};
  if v["source_identity"]!=hex(&identity.source)||v["filter_identity"]!=hex(&identity.filter){return Ok(false)}
  let Some(g)=groups.values().find(|g|v["source_layer"]==g.name) else{return Ok(false)};
@@ -217,7 +217,7 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
   if member.as_deref()!=Some(expected.as_str())||!g.members.contains_key(&expected){return Ok(false)}
  }
  let Ok(zoom_policy)=source_zoom_policy(l,&l.cfg.style,native_kind(&g.geometry_type),cap)else{return Ok(false)};if zoom_policy!=g.source_zoom_policy{return Ok(false)}
- if source_cache::managed_regional_source(l).is_none()&&!g.fields.is_empty()&&!policy.get(&format!("project/{project}/{}",l.cfg.id)).is_some_and(|a|g.fields.keys().all(|f|a.contains(f))){return Ok(false)}
+ if !source_cache::managed_regional_candidate(l)&&!g.fields.is_empty()&&!policy.get(&format!("project/{project}/{}",l.cfg.id)).is_some_and(|a|g.fields.keys().all(|f|a.contains(f))){return Ok(false)}
  let mut spec=MvtLayerSpec{name:g.name.clone(),fields:g.fields.clone(),filter:None};spec.fields.remove(MEMBER_FIELD);spec.fields.remove(NATIVE_MEASURE_FIELD);spec.fields.remove(NATIVE_POINT_COORDINATE_FIELD);
  if let Some(p)=&g.projection{if p.supports(&spec,&l.cfg.style).is_err(){return Ok(false)}}else{let Ok(required)=mvt_required_fields(&l.cfg.style)else{return Ok(false)};if required.iter().any(|f|!spec.fields.contains_key(f)){return Ok(false)}}
  if g.measured&&validate_native_measured_style(&l.cfg.style).is_err(){return Ok(false)}
@@ -281,7 +281,7 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
  if s.store.active_revision(&k).map_err(fail)?.as_deref()!=Some(r.revision.as_str())||read_pointer(&pointer).map_err(|_|bad("active pointer unavailable"))?!=original{
   drop(lock);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(revision_conflict())
  }
- if app.layers.iter().any(|l|source_cache::managed_regional_source(l).is_some()&&source_cache::managed_regional_generation(l).as_deref()!=Some(b.data_revision.as_str())){
+ if app.layers.iter().any(|l|source_cache::managed_regional_candidate(l)&&source_cache::managed_regional_generation(l).as_deref()!=Some(b.data_revision.as_str())){
   drop(lock);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(revision_conflict())
  }
  let old_map=original.as_ref().and_then(|v|serde_json::from_slice::<Value>(v).ok()).and_then(|v|v["map"].as_str().map(str::to_owned));

@@ -38,7 +38,12 @@ def layer(nodes, layer_id=None):
 
 projects = request("/api/projects")
 assert projects["enabled"] is True, projects
-assert {p["id"] for p in projects["projects"]} == (set() if mode == "empty" else ids), projects
+actual_ids={p["id"] for p in projects["projects"]}
+if mode=="retained":actual_ids.discard("ci-tegola-configured")
+if mode!="empty":
+    assert projects.get("default_project")=="example-tegola-base",projects
+    actual_ids.remove("example-tegola-base")
+assert actual_ids == (set() if mode == "empty" else ids), projects
 if mode == "empty":
     print("Explicit opt-out kept a fresh project store empty")
     raise SystemExit(0)
@@ -72,7 +77,7 @@ if mode == "edit":
     for other in ids - {project_id}:
         assert active(other) == drafts[other], other
     path.write_text(json.dumps(drafts))
-    print("Default seed exposed four ready independent projects; edit in one did not change others")
+    print("Default seed exposed four separate rich projects and one verified Tegola project; edit in one did not change others")
 elif mode == "retained":
     assert drafts == json.loads(path.read_text()), "Project settings changed during a server restart"
     print("All saved project settings were retained")

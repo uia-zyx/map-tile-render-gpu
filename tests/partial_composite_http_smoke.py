@@ -75,9 +75,9 @@ with tempfile.TemporaryDirectory() as work:
    # A complete tolerant preview may reuse the prior strict full PNG; an
    # explicit fresh retry must bypass both that PNG and the matching PG bytes.
    h,b=ok(base,path(p),'POST',post(valid));assert h.get('X-Map-Cache')=='HIT' and b==original
-   before=json.loads(ok(base,p+'/healthz')[1])['postgis_query_cache']['queries_started']
+   before=json.loads(ok(base,p+'/healthz')[1])['postgis_source']['queries_started']
    h,b=ok(base,path(p),'POST',post(valid,fresh=True));assert h.get('X-Map-Cache')=='MISS' and b==original and h.get('X-Map-Partial')!='true'
-   after=json.loads(ok(base,p+'/healthz')[1])['postgis_query_cache']['queries_started'];assert after>before,(before,after)
+   after=json.loads(ok(base,p+'/healthz')[1])['postgis_source']['queries_started'];assert after>before,(before,after)
    b,receipt,r=partial(p,all_ids);assert png(b).tobytes()==png(original).tobytes(),'healthy layer order/opacity changed or failed mask leaked'
    assert r['requested']==7 and r['rendered']==3 and not r['all_failed'];issues={i['layer_id']:i for i in r['issues']};assert set(issues)=={'offline','bad-filter','bad-table','masked'}
    assert issues['offline']['source_alias']=='offline-db' and issues['offline']['code']=='connection_unavailable';assert issues['bad-filter']['code']=='invalid_filter';assert issues['bad-table']['code']=='missing_relation';assert issues['masked']['mask_source_id']=='offline';assert issues['masked']['source_alias']=='offline-db'

@@ -70,31 +70,32 @@ def get(path):
         assert response.status==200
         data=response.read()
     return data,round((time.perf_counter()-started)*1000,3)
-layers=json.loads(get('/layers')[0])
+from tegola_regional_gate import RegionalGate
+gate=RegionalGate(base);prefix=gate.clone_configured();layers=json.loads(get(prefix+'/layers')[0])
 # A real draft-style preview must not pretend to have a persistent final PNG.
-# The same exact source request still hits the independent PostGIS data cache.
-x,y=tile(7);url=base+f'/composite/7/{x}/{y}.png'
+# The same exact source request hits the single verified Tegola cache.
+x,y=tile(7);url=base+prefix+f'/composite/7/{x}/{y}.png'
 body=json.dumps({'layers':[{'id':'overview-water','opacity':.9}],'renderer':'cpu','buffer':4,'priorities':[0]}).encode()
 def preview():
     started=time.perf_counter()
     req=urllib.request.Request(url,data=body,headers={'Content-Type':'application/json'})
     with urllib.request.urlopen(req,timeout=60) as response:
         return response.read(),response.headers.get('x-map-cache'),round((time.perf_counter()-started)*1000,3)
-before=json.loads(get('/healthz')[0])['postgis_query_cache']
+before=gate.query_counts()
 p1,h1,t1=preview()
-middle=json.loads(get('/healthz')[0])['postgis_query_cache']
+middle=gate.query_counts()
 p2,h2,t2=preview()
-after=json.loads(get('/healthz')[0])['postgis_query_cache']
+after=gate.query_counts()
 assert p1==p2 and p1.startswith(b'\x89PNG\r\n\x1a\n')
-assert middle['queries_started']>before['queries_started'],(before,middle)
-assert after['queries_started']==middle['queries_started'] and after['hits']>middle['hits'],(middle,after)
-results['draft_preview']={'first_ms':t1,'repeat_ms':t2,'headers':[h1,h2],'queries_started':[before['queries_started'],middle['queries_started'],after['queries_started']],'source_hits':[before['hits'],middle['hits'],after['hits']]}
-print('Real draft preview independent source cache',results['draft_preview'],flush=True)
+assert middle['mvt']>before['mvt'] and before['direct']==middle['direct']==after['direct'],(before,middle,after)
+assert after==middle,(middle,after)
+results['draft_preview']={'first_ms':t1,'repeat_ms':t2,'headers':[h1,h2],'actual_database_queries':[before,middle,after]}
+print('Real draft preview verified Tegola cache',results['draft_preview'],flush=True)
 for z in (4,5,7):
     x,y=tile(z)
     visible=[l['id'] for l in layers if l['visible'] and l['min_zoom']<=z<=l['max_zoom']]
     params=urllib.parse.urlencode(dict(layers=','.join(visible),renderer='cpu',priorities=','.join(map(str,range(len(visible)))),buffer=4))
-    url=f'/composite/{z}/{x}/{y}.png?'+params
+    url=prefix+f'/composite/{z}/{x}/{y}.png?'+params
     cold,cold_ms=get(url);warm,warm_ms=get(url)
     assert cold.startswith(b'\x89PNG\r\n\x1a\n') and cold==warm,(z,'PNG parity')
     (output/f'overview-z{z}.png').write_bytes(cold)
@@ -102,3 +103,5 @@ for z in (4,5,7):
     print(f'overview z{z} HTTP first/repeat ms {cold_ms} / {warm_ms}',flush=True)
 (output/'overview-performance.json').write_text(json.dumps(results,indent=2))
 print('REAL REGIONAL OVERVIEW PERFORMANCE PASS',json.dumps({'dataset':count,'http':results['http']}),flush=True)
+
+gate.verify_no_direct()

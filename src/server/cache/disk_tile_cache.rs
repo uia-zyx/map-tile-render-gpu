@@ -133,7 +133,6 @@ impl DiskCache {
             // Source deadlines are encoded against this TTL. A changed
             // operator TTL must not re-age an existing mutable-data file.
             part(&mut identity,&ttl.as_secs().to_le_bytes());
-            part(&mut identity,std::env::var("MAP_POSTGIS_QUERY_CACHE_TTL_SECS").unwrap_or_else(|_|"10".into()).as_bytes());
             Self::open_policy(path, hex(&identity.finalize()), mode, quota, ttl,reserve)
         })();
         match result {

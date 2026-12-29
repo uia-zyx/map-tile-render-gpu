@@ -63,7 +63,7 @@ try:
         env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
         env.update(MAP_CONFIG=str(root/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{port}',
                    MAP_PROJECTS_DIR=str(root/'projects'),MAP_PATTERNS_DIR=str(root/'patterns'),
-                   MAP_POSTGIS_QUERY_CACHE_TTL_SECS='0',MAP_POSTGIS_POOL='1',
+                   MAP_POSTGIS_POOL='1',
                    PG_POOL_DSN_A=a.route(dsn_a),PG_POOL_DSN_B=b.route(dsn_b))
         def boot(log,cores=None):
             command=[str(binary)]
@@ -85,9 +85,9 @@ try:
             try:
                 before=(a.count,b.count);original=good(['a','b'])
                 assert (a.count,b.count)==(before[0]+1,before[1]+1),(a.count,b.count)
-                before=json.loads(call(base,'/healthz')[2])['postgis_query_cache']['queries_started']
+                before=json.loads(call(base,'/healthz')[2])['postgis_source']['queries_started']
                 for _ in range(3):assert good(['a','b'])==original
-                after=json.loads(call(base,'/healthz')[2])['postgis_query_cache']['queries_started']
+                after=json.loads(call(base,'/healthz')[2])['postgis_source']['queries_started']
                 assert after-before==6,(before,after)
                 assert a.count==1 and b.count==1,(a.count,b.count)
                 healthy=good(['a']);assert healthy!=original
@@ -131,7 +131,7 @@ try:
                             pair=list(workers.map(draw,[['a0','a1'],['a2','a3']]))
                         images.append(pair);times.append(1000*(time.perf_counter()-t))
                     health=json.loads(call(base,'/healthz')[2]);pool=health['postgis_pool']
-                    assert health['postgis_query_cache']['queries_started']==16
+                    assert health['postgis_source']['queries_started']==16
                     assert pool['max_active']==8 and pool['max_idle']==8 and pool['idle']<=pool['idle_per_dsn_ceiling']
                     assert pool['connected']==a.count-start
                     return images,pool,statistics.median(times)

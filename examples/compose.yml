@@ -9,8 +9,6 @@ services:
     image: "${MAP_WGPU_IMAGE:-${MAP_RENDER_IMAGE:-map-tile-render-gpu:wgpu-local}}"
     build:
       context: ..
-      args: &renderer-build-args
-        MAP_POSTGIS_PARENT_PACKED: "${MAP_POSTGIS_PARENT_PACKED:-auto}"
     user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
     depends_on:
       db:
@@ -31,9 +29,9 @@ services:
         target: /app/projects
         bind:
           create_host_path: false
-      - &parent-cache-store
+      - &tile-cache-store
         type: bind
-        source: "${MAP_PARENT_CACHE_HOST_DIR:-./store/cache}"
+        source: "${MAP_CACHE_HOST_DIR:-${MAP_PARENT_CACHE_HOST_DIR:-./store/cache}}"
         target: /app/store/cache
         bind:
           create_host_path: false
@@ -128,7 +126,7 @@ services:
     volumes:
       - *generation-store
       - *project-store
-      - *parent-cache-store
+      - *tile-cache-store
       - *style-store
       - *vector-store
       - *raster-store
@@ -171,7 +169,6 @@ services:
     build:
       context: ..
       target: cuda
-      args: *renderer-build-args
     pull_policy: never
     environment:
       MAP_RENDERER: cuda

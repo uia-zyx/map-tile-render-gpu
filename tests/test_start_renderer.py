@@ -332,6 +332,42 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue(any("run" in c[0] and "importer" in c[0] for c in importer.calls))
         self.assertFalse(any("up" in c[0] for c in server.calls))
 
+    def test_fresh_setup_only_empty_store_and_valid_prior_pointer(self):
+        with TemporaryDirectory() as td:
+            root=Path(td);cfg={"services":{"renderer":{"volumes":[{"type":"bind","source":td,"target":"/generations"}]}}}
+            (root/".gitkeep").touch();self.assertTrue(start.fresh_region_required(cfg))
+            (root/"existing").mkdir()
+            with self.assertRaises(start.LaunchError):start.fresh_region_required(cfg)
+            (root/"existing").rmdir();g="abcdef0123456789";(root/g).mkdir();(root/"active").write_text(g)
+            self.assertFalse(start.fresh_region_required(cfg))
+            (root/"active").write_text("invalid")
+            with self.assertRaises(start.LaunchError):start.fresh_region_required(cfg)
+            self.assertTrue((root/g).is_dir())
+
+    def test_fresh_setup_import_only_auto_and_default_readiness(self):
+        server=FakeDocker(active=["db"]);importer=FakeDocker(active=["db"])
+        start.import_region(server,importer,fresh_only=True)
+        run=next(c[0] for c in importer.calls if "run" in c[0]);self.assertIn("IMPORT_MODE=auto",run)
+        server.compose=lambda *a,**k:result(stdout=json.dumps({"default_project":"example-tegola-base","projects":[{"id":"example-tegola-base"}]}))
+        start.verify_fresh_default(server,start.CPU)
+        server.compose=lambda *a,**k:result(stdout=json.dumps({"default_project":None,"projects":[]}))
+        with self.assertRaises(start.LaunchError):start.verify_fresh_default(server,start.CPU)
+
+    def test_one_command_setup_imports_then_launches_and_verifies(self):
+        server=FakeDocker(active=["db"]);importer=FakeDocker(active=["db"])
+        with TemporaryDirectory() as td:
+            mount={"type":"bind","source":td,"target":"/generations"}
+            server_config={"services":{"renderer":{"volumes":[mount]},"renderer-cpu":{"environment":{"MAP_TEGOLA_EXAMPLE_BOOTSTRAP":"1"}}}}
+            import_config={"services":{"db":{},"importer":{"environment":{},"volumes":[mount]}}}
+            old_s=server.compose;old_i=importer.compose
+            def sc(args,*a,**kw):return result(stdout=json.dumps(server_config)) if "config" in args else old_s(args,*a,**kw)
+            def ic(args,*a,**kw):return result(stdout=json.dumps(import_config)) if "config" in args else old_i(args,*a,**kw)
+            server.compose=sc;importer.compose=ic
+            with (patch.object(start,"Docker",side_effect=[server,importer]),patch.object(start,"daemon_facts",return_value=(False,True)),patch.object(start,"fresh_region_required",side_effect=[True,False]),patch.object(start,"selection_from_config",return_value=("cpu",False,"auto")),patch.object(start,"candidates",return_value=[start.CPU]),patch.object(start,"renderer_images",return_value={"cpu":"cpu:test"}),patch.object(start,"ensure_image"),patch.object(start,"choose",return_value=start.CPU),patch.object(start,"launch") as launch,patch.object(start,"verify_fresh_default") as verify):
+                self.assertEqual(start.main(["--example","--setup","--mode","cpu"]),0)
+            launch.assert_called_once_with(server,start.CPU);verify.assert_called_once_with(server,start.CPU)
+            self.assertTrue(any("run" in c[0] and "IMPORT_MODE=auto" in c[0] for c in importer.calls))
+
     def test_same_renderer_does_not_stop(self):
         fake=FakeDocker(active=["renderer-cpu","db"])
         start.launch(fake,start.CPU)

@@ -117,16 +117,16 @@ def postgis(binary,container,root):
        'trees':[{'source_id':'fixture','table_id':'roads','nodes':[{'kind':'layer','layer_id':'roads','filter':{'op':'eq','column':'active','value':True}}]}]}}
     (work/'config.json').write_text(json.dumps(config))
     wrapper,trace=trace_wrapper(binary,root,'postgres-native-mvt')
-    server=Native(wrapper,work,root/'pg.log',work/'projects',{'MAP_MVT_ENABLE':'1','MAP_TILE_TEST_POSTGIS_DSN':os.environ['MAP_TILE_TEST_POSTGIS_DSN'],'MAP_POSTGIS_QUERY_CACHE_MODE':'off','MAP_MVT_AGGREGATE_FIELDS_JSON':json.dumps({'project/shared/roads-a':['name','rank','active']})})
+    server=Native(wrapper,work,root/'pg.log',work/'projects',{'MAP_MVT_ENABLE':'1','MAP_TILE_TEST_POSTGIS_DSN':os.environ['MAP_TILE_TEST_POSTGIS_DSN'],'MAP_MVT_AGGREGATE_FIELDS_JSON':json.dumps({'project/shared/roads-a':['name','rank','active']})})
     try:
         p='/api/projects/shared';initial=server.json(p,{'title':'Shared source','clone_configured':False},'POST')
         ids=['roads-a','roads-b']
         draft={'title':'Shared source','sources':[{'kind':'configured','id':'shared','layer_id':'roads'}],
             'nodes':[{'kind':'layer','id':i,'title':i,'source_id':'shared','style':style,'visible':True,'opacity':1,'min_zoom':0,'max_zoom':22} for i in ids]}
         activate(server,p,draft,initial['revision'])
-        before=db_count(container);health_before=server.json(p+'/healthz')['postgis_query_cache']['queries_started']
+        before=db_count(container);health_before=server.json(p+'/healthz')['postgis_source']['queries_started']
         data=server.get(p+url(ids)+'&rev=1-'+'a'*64+'%3A1')[0]
-        after=db_count(container);health_after=server.json(p+'/healthz')['postgis_query_cache']['queries_started']
+        after=db_count(container);health_after=server.json(p+'/healthz')['postgis_source']['queries_started']
         assert after-before==1 and health_after-health_before==1,(before,after,health_before,health_after)
         assert layer_names(data)==[name(i) for i in ids]
         a=ns['decode'](data,name('roads-a'),{'name':'String','rank':'Number','active':'Boolean'},Z,X,Y)

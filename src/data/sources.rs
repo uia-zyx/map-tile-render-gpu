@@ -54,56 +54,6 @@ fn large_budget(total:usize,n:usize,header:tokio::sync::OwnedSemaphorePermit)->R
     let extra=if mib>64{Some(large_reserve(mib-64)?)}else{None};
     Ok(Arc::new(LargeTileBudget{_header:header,_extra:extra}))
 }
-/// Incremental reservation for complete native parent-page selection. Uses
-/// the same global admission as ordinary large PostGIS results. A temporary
-/// whole-page bound covers verification, decoding and selected-row ownership
-/// while earlier rows remain live; only retained rows are charged after that.
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum LargeParentBudgetError{Dense,Busy}
-pub struct LargeParentReservation{permit:Option<tokio::sync::OwnedSemaphorePermit>,mib:usize}
-impl LargeParentReservation{
-    pub fn new()->Self{Self{permit:None,mib:0}}
-    fn estimate(bytes:usize,rows:usize)->Result<usize,LargeParentBudgetError>{
-        bytes.checked_mul(16).and_then(|v|v.checked_add(rows.checked_mul(1024)?))
-            .map(|v|v.div_ceil(MIB)).ok_or(LargeParentBudgetError::Dense)
-    }
-    fn resize(&mut self,mib:usize)->Result<(),LargeParentBudgetError>{
-        let mib=mib.max(1);
-        if mib>LARGE_MAX_RESERVATION_MIB{return Err(LargeParentBudgetError::Dense);}
-        if mib>self.mib{
-            let extra=large_pool().try_acquire_many_owned((mib-self.mib) as u32).map_err(|_|LargeParentBudgetError::Busy)?;
-            if let Some(permit)=&mut self.permit{permit.merge(extra);}else{self.permit=Some(extra);}
-        }else if mib<self.mib{
-            let returned=self.permit.as_mut().and_then(|p|p.split(self.mib-mib)).ok_or(LargeParentBudgetError::Busy)?;
-            drop(returned);
-        }
-        self.mib=mib;Ok(())
-    }
-    pub fn begin_page(&mut self,retained_bytes:usize,retained_rows:usize,page_bytes:usize,page_rows:usize)->Result<(),LargeParentBudgetError>{
-        let mib=Self::estimate(retained_bytes,retained_rows)?.checked_add(Self::estimate(page_bytes,page_rows)?).ok_or(LargeParentBudgetError::Dense)?;
-        self.resize(mib)
-    }
-    pub fn retain(&mut self,bytes:usize,rows:usize)->Result<(),LargeParentBudgetError>{
-        if bytes>LARGE_MAX_WIRE as usize||rows>LARGE_MAX_FEATURES as usize{return Err(LargeParentBudgetError::Dense);}
-        self.resize(Self::estimate(bytes,rows)?)
-    }
-    pub fn mib(&self)->usize{self.mib}
-    pub fn finish(mut self)->Result<Arc<LargeTileBudget>,LargeParentBudgetError>{
-        if self.permit.is_none(){self.resize(1)?;}
-        Ok(Arc::new(LargeTileBudget{_header:self.permit.take().ok_or(LargeParentBudgetError::Busy)?,_extra:None}))
-    }
-}
-#[cfg(test)]
-#[test]
-fn shared_parent_reservation_tracks_page_and_rejects_unbounded_selection(){
-    let mut r=LargeParentReservation::new();
-    r.begin_page(0,0,2*MIB,800).unwrap();let scratch=r.mib();assert!(scratch>=32);
-    r.retain(MIB,400).unwrap();assert!(r.mib()<scratch);
-    assert_eq!(r.retain(1,100_001),Err(LargeParentBudgetError::Dense));
-    assert_eq!(r.retain(64*MIB+1,1),Err(LargeParentBudgetError::Dense));
-    assert_eq!(r.retain(32*MIB,1),Err(LargeParentBudgetError::Dense));
-    assert!(r.finish().is_ok());
-}
 const MAX_RASTER_SIZE: u32 = 2048;
 const MAX_RASTER_TEMP_BYTES: usize = 256 * 1024 * 1024;
 const GDAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -573,22 +523,13 @@ fn spatial_query_filtered_with_simplification(
     // All identifiers and predicates originate from the trusted catalog;
     // the tolerance itself is a bound numeric SQL value. Only the returned
     // geometry is simplified; original indexed geometry remains in WHERE.
-    spatial_query_with_native_bounds(schema,table,geom,predicate,simplify_parameter,false)
+    spatial_query_projected(schema,table,geom,predicate,simplify_parameter,None,None,None)
 }
-fn spatial_query_with_native_bounds(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool)->String{
-    spatial_query_with_members(schema,table,geom,predicate,simplify_parameter,native_bounds,None)
+fn spatial_query_projected(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<(usize,bool)>)->String{
+    spatial_query_transport(schema,table,geom,predicate,simplify_parameter,members,properties,min_bbox_parameter,false)
 }
-fn spatial_query_with_members(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>)->String{
-    spatial_query_projected(schema,table,geom,predicate,simplify_parameter,native_bounds,members,None,None)
-}
-fn spatial_query_projected(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<(usize,bool)>)->String{
-    spatial_query_transport(schema,table,geom,predicate,simplify_parameter,native_bounds,members,properties,min_bbox_parameter,false)
-}
-fn spatial_query_transport(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<(usize,bool)>,binary:bool)->String{
-    spatial_query_transport_mode(schema,table,geom,predicate,simplify_parameter,native_bounds,members,properties,min_bbox_parameter,binary,false,None)
-}
-fn native_json_metadata(geom:&str,native_bounds:bool)->String{
-    if native_bounds {format!(r#", '_native_bounds', jsonb_build_array(ST_XMin(Box3D(t."{geom}")),ST_YMin(Box3D(t."{geom}")),ST_XMax(Box3D(t."{geom}")),ST_YMax(Box3D(t."{geom}"))), '_native_valid', CASE WHEN ST_NDims(t."{geom}")=2 AND GeometryType(t."{geom}") IN ('POINT','LINESTRING','POLYGON','MULTIPOINT','MULTILINESTRING','MULTIPOLYGON') THEN ST_IsValid(t."{geom}",0) ELSE false END, '_native_ewkb', CASE WHEN ST_NDims(t."{geom}")=2 AND GeometryType(t."{geom}") IN ('LINESTRING','POLYGON','MULTIPOINT','MULTILINESTRING','MULTIPOLYGON') THEN replace(encode(ST_AsEWKB(t."{geom}"),'base64'),chr(10),'') ELSE NULL END"#)}else{String::new()}
+fn spatial_query_transport(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<(usize,bool)>,binary:bool)->String{
+    spatial_query_transport_mode(schema,table,geom,predicate,simplify_parameter,members,properties,min_bbox_parameter,binary,false,None)
 }
 fn projected_properties(geom:&str,properties:Option<&[String]>)->String{
     let properties=properties.map(|cols|{
@@ -599,69 +540,13 @@ fn projected_properties(geom:&str,properties:Option<&[String]>)->String{
     // configured name is excluded; aliases never enter untrusted SQL.
     format!("({properties}) - $6::text")
 }
-/// Same exact native predicate, projection and typed attributes as bounded
-/// parent blocks. A single limited stream emits one complete row at a time.
-/// The sentinel row detects overflow rather than publishing a prefix.
-#[cfg(test)]
-fn spatial_query_parent_pages_legacy(schema:&str,table:&str,geom:&str,predicate:Option<&str>,columns:&[String])->String{
-    let filter=predicate.map(|p|format!(" AND ({p})")).unwrap_or_default();
-    let properties=projected_properties(geom,Some(columns));let native=native_json_metadata(geom,true);
-    format!(r#"
-WITH search AS NOT MATERIALIZED (
- SELECT ST_Transform(ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326),$5::integer) AS bounds
-), native_rows AS MATERIALIZED (
- SELECT t.* FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
- WHERE t."{geom}" && ST_Envelope(s.bounds) AND ST_Intersects(t."{geom}",s.bounds){filter}
- LIMIT $7
-), projected AS (
- SELECT jsonb_build_object('type','Feature','geometry',ST_AsGeoJSON(ST_Transform(t."{geom}",4326),9,0)::jsonb,'properties',{properties}{native})::text AS feature,
- ST_XMin(Box3D(t."{geom}")) AS minx,ST_YMin(Box3D(t."{geom}")) AS miny
- FROM native_rows AS t
-)
-SELECT CASE WHEN octet_length(feature)<=$8::bigint THEN feature ELSE NULL END,
- octet_length(feature)::bigint,postgis_geos_version() FROM projected ORDER BY minx,miny
-"#)
-}
-/// Select and count the bounded native set once. Keep the original full
-/// geometry, typed projected attributes and native membership metadata.
-/// Expensive feature construction and length are evaluated once, only
-/// after the sentinel proves the complete set is within its row budget.
-fn spatial_query_parent_pages(schema:&str,table:&str,geom:&str,predicate:Option<&str>,columns:&[String])->String{
-    let filter=predicate.map(|p|format!(" AND ({p})")).unwrap_or_default();
-    let properties=projected_properties(geom,Some(columns));let native=native_json_metadata(geom,true);
-    format!(r#"
-WITH search AS NOT MATERIALIZED (
- SELECT ST_Transform(ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326),$5::integer) AS bounds
-), native_rows AS MATERIALIZED (
- SELECT t.* FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
- WHERE t."{geom}" && ST_Envelope(s.bounds) AND ST_Intersects(t."{geom}",s.bounds){filter}
- LIMIT $7
-), counted AS MATERIALIZED (SELECT count(*) AS n FROM native_rows),
-ordered AS NOT MATERIALIZED (
- SELECT t.* FROM native_rows AS t CROSS JOIN counted WHERE counted.n < $7
- ORDER BY ST_XMin(Box3D(t."{geom}")),ST_YMin(Box3D(t."{geom}")) OFFSET 0
-)
-SELECT CASE WHEN p.bytes<=$8::bigint THEN p.feature ELSE NULL END,
- COALESCE(p.bytes,0)::bigint,postgis_geos_version(),counted.n
-FROM counted LEFT JOIN LATERAL (
- SELECT f.feature,m.bytes,ST_XMin(Box3D(t."{geom}")) AS minx,ST_YMin(Box3D(t."{geom}")) AS miny
- FROM ordered AS t
- CROSS JOIN LATERAL (SELECT jsonb_build_object('type','Feature','geometry',ST_AsGeoJSON(ST_Transform(t."{geom}",4326),9,0)::jsonb,'properties',{properties}{native})::text AS feature OFFSET 0) AS f
- CROSS JOIN LATERAL (SELECT octet_length(f.feature)::bigint AS bytes OFFSET 0) AS m
-) AS p ON TRUE ORDER BY p.minx,p.miny
-"#)
-}
-fn spatial_query_transport_mode(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<(usize,bool)>,binary:bool,count_first:bool,exact_bounds_parameter:Option<usize>)->String{
+fn spatial_query_transport_mode(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<(usize,bool)>,binary:bool,count_first:bool,exact_bounds_parameter:Option<usize>)->String{
     // Inline the one-row envelope CTE so a custom PostgreSQL plan sees the
     // actual bounds and can choose spatial or selective attribute indexes.
     // Keep native_rows/counted/matched materialized: the envelope alone is
     // safe to inline, never the existing count/byte admission gates.
     let membership=members.map(|v|format!(", '_query_members', jsonb_build_array({v})")).unwrap_or_default();
     let filter = predicate.map(|p| format!(" AND {p}")).unwrap_or_default();
-    // Native 2D topology is separate from unchanged full renderer GeoJSON.
-    // Validity is evaluated once per raw parent fill; flags=0 avoids notices.
-    let native=native_json_metadata(geom,native_bounds);
-    let geos=if native_bounds {", postgis_geos_version()"}else{""};
     // Never call to_jsonb on the entire row when the catalog supplied
     // column metadata: that converts the full geometry to JSON before removing
     // it, even though a simplified geometry is already selected separately.
@@ -741,10 +626,10 @@ SELECT stats.n,stats.total,matched.wkb,matched.props,matched.membership
 FROM stats LEFT JOIN matched ON stats.n < $7 AND stats.total <= $8
 "#);
     }
-    // Reject over-count speculative reads before reprojecting, validating,
-    // building EWKB/GeoJSON or computing payload bytes for thousands of rows.
+    // Reject over-count grouped reads before reprojecting or computing
+    // GeoJSON payload bytes for thousands of rows.
     // Materialized native rows use the indexed exact spatial predicate once.
-    if native_bounds||members.is_some(){return format!(r#"
+    if members.is_some(){return format!(r#"
 WITH search AS NOT MATERIALIZED (
   SELECT ST_Transform(CASE WHEN $5::integer IN (4326,3857)
     THEN ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326)
@@ -756,10 +641,10 @@ WITH search AS NOT MATERIALIZED (
   LIMIT $7
 ), counted AS MATERIALIZED (SELECT count(*) AS n FROM native_rows),
 matched AS MATERIALIZED (
-  SELECT jsonb_build_object('type','Feature','geometry',ST_AsGeoJSON(ST_Transform({geometry},4326),9,0)::jsonb,'properties',{properties}{native}{membership}) AS feature
+  SELECT jsonb_build_object('type','Feature','geometry',ST_AsGeoJSON(ST_Transform({geometry},4326),9,0)::jsonb,'properties',{properties}{membership}) AS feature
   FROM native_rows AS t CROSS JOIN counted WHERE counted.n < $7
 ), stats AS (SELECT counted.n, (SELECT COALESCE(sum(octet_length(feature::text)),0)::bigint FROM matched) AS total FROM counted)
-SELECT n,total,(SELECT jsonb_build_object('type','FeatureCollection','features',COALESCE(jsonb_agg(feature),'[]'::jsonb))::text FROM matched WHERE stats.n < $7 AND stats.total <= $8) AS collection{geos} FROM stats
+SELECT n,total,(SELECT jsonb_build_object('type','FeatureCollection','features',COALESCE(jsonb_agg(feature),'[]'::jsonb))::text FROM matched WHERE stats.n < $7 AND stats.total <= $8) AS collection FROM stats
 "#);}
 
     format!(
@@ -775,7 +660,7 @@ matched AS MATERIALIZED (
   SELECT jsonb_build_object(
     'type','Feature',
     'geometry',ST_AsGeoJSON(ST_Transform({geometry},4326),9,0)::jsonb,
-    'properties',{properties}{native}{membership}
+    'properties',{properties}{membership}
   ) AS feature
   FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
   WHERE {indexed_bounds}
@@ -787,7 +672,7 @@ stats AS (
 )
 SELECT n, total,
   (SELECT jsonb_build_object('type','FeatureCollection','features',COALESCE(jsonb_agg(feature),'[]'::jsonb))::text
-    FROM matched WHERE stats.n < $7 AND stats.total <= $8) AS collection{geos}
+    FROM matched WHERE stats.n < $7 AND stats.total <= $8) AS collection
 FROM stats
 "#
     )
@@ -838,7 +723,6 @@ pub struct PostgisTileData {
     pub geojson: GeoJson,
     pub bytes: Vec<u8>,
     pub native_srid: i32,
-    pub native_geos: Option<String>,
     pub cacheable:bool,
     pub large_budget:Option<Arc<LargeTileBudget>>,
 }
@@ -875,7 +759,7 @@ pub async fn postgis_geojson_zoom_data(
     dsn:&str, table:&str, geometry_column:&str, bbox:[f64;4],
     zoom:Option<(&crate::geometry::FeatureZoom,u8)>,
 )->Result<PostgisTileData>{
-    postgis_geojson_impl(dsn, table, geometry_column, bbox, None, zoom, None,false,None,None,None,false).await
+    postgis_geojson_impl(dsn, table, geometry_column, bbox, None, zoom, None,None,None,None,false).await
 }
 
 /// Fetch a configured catalog table through the inherited, typed filter.
@@ -936,7 +820,7 @@ pub async fn postgis_geojson_filtered_zoom_simplified_data(
         bbox,
         Some((table, filter)),
         zoom,
-        simplify_m,false,None,None,None,false,
+        simplify_m,None,None,None,false,
     )
     .await
 }
@@ -949,107 +833,7 @@ impl OverviewExtent {pub fn bits(self)->[u64;2]{[self.polygon_area_m2.to_bits(),
 /// threshold from the effective style. Native 3857 polygon metadata gates it.
 pub async fn postgis_overview_data(dsn:&str,table:&TableRef,bbox:[f64;4],filter:Option<&FilterExpr>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>,min_bbox_area_m2:Option<f64>)->Result<PostgisTileData>{
     let relation=format!("{}.{}",table.schema,table.table);
-    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,false,None,min_bbox_area_m2.map(|polygon_area_m2|OverviewExtent{polygon_area_m2,line_diagonal_sq_m2:0.}),None,binary_geometry_enabled()).await
-}
-/// Bounded raw parent read. Native envelope, validity and EWKB are internal; no
-/// simplification or feature-zoom predicate is applied. Static catalog filters remain.
-pub async fn postgis_parent_data(dsn:&str,table:&str,geom:&str,bbox:[f64;4],catalog_filter:Option<(&TableRef,Option<&FilterExpr>)>)->Result<PostgisTileData>{
-    postgis_geojson_impl(dsn,table,geom,bbox,catalog_filter,None,None,true,None,None,None,false).await
-}
-/// Completion witness for a successfully committed native parent read.
-/// Zero rows is an authoritative empty parent, not a missing cache block.
-/// Callers must never publish a complete manifest before receiving this.
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct ParentPageSummary {
-    pub native_srid:i32,
-    pub rows:usize,
-    pub wire_bytes:usize,
-}
-/// A dense immutable parent is streamed in bounded complete pages instead
-/// of increasing the ordinary per-tile/JSON limit. The callback owns at
-/// most one page; it must persist each page before accepting the next.
-/// A successful return proves cursor exhaustion and transaction commit.
-/// No child BBOX, clipping, pagination OFFSET, or feature truncation.
-pub async fn postgis_parent_pages<F,Fut>(dsn:&str,table:&TableRef,bbox:[f64;4],filter:Option<&FilterExpr>,mut accept:F)->Result<ParentPageSummary>
-where F:FnMut(PostgisTileData)->Fut,Fut:std::future::Future<Output=Result<()>>{
-    use crate::source_failure::{driver_failure,DriverPhase};
-    const TOTAL_FEATURES:i64=100_000;
-    const TOTAL_WIRE:usize=64*1024*1024;
-    const PAGE_WIRE:usize=4*1024*1024;
-    const PAGE_ROWS:usize=4000;
-    validate_bbox(bbox,true)?;
-    if let Some(f)=filter{f.validate()?;}
-    let relation=format!("{}.{}",table.schema,table.table);
-    let(schema,relation_name,geom)=table_parts(&relation,&table.geometry_column)?;
-    let deadline=tokio::time::Instant::now()+crate::pg_pool::QUERY_TIMEOUT*2;
-    let mut lease=crate::pg_pool::acquire(dsn,deadline).await?;
-    let result=tokio::time::timeout_at(deadline,async{
-        let tx=lease.client().build_transaction().read_only(true).isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).start().await.map_err(|e|driver_failure(e,DriverPhase::Metadata,"parent page transaction failed"))?;
-        let meta=catalog::inspect_render_table(&tx,table,false).await?;
-        // A single paged stream includes backpressure while each page is
-        // persisted. Keep the 30s transaction deadline and reserve 5s for
-        // the last callback and commit. Ordinary queries retain 10s.
-        tx.batch_execute("SET LOCAL statement_timeout = '25s';").await
-            .map_err(|e|driver_failure(e,DriverPhase::Metadata,"parent page deadline setup failed"))?;
-        let srid=meta.srid;ensure!(matches!(srid,4326|3857),"parent pages require native 4326 or 3857");
-        let compiled=filter.map(|f|catalog::compile_filter(f,&meta,9)).transpose().map_err(|_|SourceFailure(SourceFailureKind::InvalidFilter))?;
-        let columns=meta.columns.iter().map(|c|c.name.clone()).collect::<Vec<_>>();
-        let [x0,y0,x1,y1]=bbox;
-        let sentinel=TOTAL_FEATURES+1;
-        let row_limit=PAGE_WIRE as i64;
-        let mut params:Vec<&(dyn ToSql+Sync)>=vec![&x0,&y0,&x1,&y1,&srid,&geom,&sentinel,&row_limit];
-        if let Some(c)=&compiled{params.extend(c.parameters.iter().map(|v|v.as_sql()));}
-        let sql=spatial_query_parent_pages(&schema,&relation_name,&geom,compiled.as_ref().map(|c|c.predicate.as_str()),&columns);
-        let stage=crate::observability::Stage::start("postgis_query");
-        let stream=tx.query_raw(sql.as_str(),params.iter().copied()).await.map_err(|e|driver_failure(e,DriverPhase::Query,"parent page stream failed"))?;
-        tokio::pin!(stream);
-        let mut features=Vec::new();let mut wire=0usize;let mut total=0usize;let mut count=0usize;let mut geos:Option<String>=None;let mut expected:Option<usize>=None;
-        let emit=|features:Vec<geojson::Feature>,geos:Option<String>|PostgisTileData{geojson:GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features,foreign_members:None}),bytes:Vec::new(),native_srid:srid,native_geos:geos,cacheable:true,large_budget:None};
-        while let Some(row)=stream.as_mut().try_next().await.map_err(|e|driver_failure(e,DriverPhase::Query,"parent page stream failed"))?{
-            let declared:i64=row.try_get(3)?;
-            let declared=usize::try_from(declared).map_err(|_|SourceFailure(SourceFailureKind::FeatureBudget))?;
-            if declared>TOTAL_FEATURES as usize{
-                tracing::warn!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),operation="parent_pages",reason="parent_total_features",selected_features=declared,feature_limit=TOTAL_FEATURES,"postgis_parent_budget");
-                return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());
-            }
-            if let Some(n)=expected{ensure!(n==declared,"parent page count changed");}else{expected=Some(declared);}
-            if declared==0{ensure!(count==0,"invalid empty parent sentinel");continue;}
-            count=count.checked_add(1).ok_or(SourceFailure(SourceFailureKind::FeatureBudget))?;
-            ensure!(count<=declared,"parent page count exceeds native set");
-            let feature:Option<String>=row.try_get(0)?;let n:i64=row.try_get(1)?;let version:String=row.try_get(2)?;
-            let n=usize::try_from(n).map_err(|_|SourceFailure(SourceFailureKind::FeatureBudget))?;
-            if n>PAGE_WIRE{
-                tracing::warn!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),operation="parent_pages",reason="parent_single_feature_wire",selected_features=count,row_bytes=n,byte_limit=PAGE_WIRE,"postgis_parent_budget");
-                return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());
-            }
-            let feature=feature.ok_or(SourceFailure(SourceFailureKind::FeatureBudget))?;ensure!(feature.len()==n,"parent page row size mismatch");
-            total=total.checked_add(n).ok_or(SourceFailure(SourceFailureKind::FeatureBudget))?;
-            if total>TOTAL_WIRE{
-                tracing::warn!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),operation="parent_pages",reason="parent_total_wire",selected_features=count,selected_bytes=total,byte_limit=TOTAL_WIRE,"postgis_parent_budget");
-                return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());
-            }
-            if let Some(v)=&geos{ensure!(v==&version,"parent native GEOS changed during stream");}else{geos=Some(version);}
-            if !features.is_empty()&&(features.len()>=PAGE_ROWS||wire.saturating_add(n)>PAGE_WIRE){
-                accept(emit(std::mem::take(&mut features),geos.clone())).await?;wire=0;
-            }
-            features.push(serde_json::from_str::<geojson::Feature>(&feature)?);wire=wire.checked_add(n).ok_or(SourceFailure(SourceFailureKind::FeatureBudget))?;
-        }
-        ensure!(expected==Some(count),"parent native stream did not exhaust declared rows");
-        if !features.is_empty(){accept(emit(features,geos)).await?;}
-        stage.finish("ok");
-        tx.commit().await.map_err(|e|driver_failure(e,DriverPhase::Query,"parent page transaction completion failed"))?;
-        tracing::debug!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),operation="parent_pages",selected_features=count,selected_bytes=total,"postgis_parent_pages");
-        Ok::<ParentPageSummary,anyhow::Error>(ParentPageSummary{native_srid:srid,rows:count,wire_bytes:total})
-    }).await;
-    match result{Ok(Ok(summary))=>{lease.recycle(deadline).await;Ok(summary)},Ok(Err(e))=>Err(e),Err(_)=>Err(SourceFailure(SourceFailureKind::QueryTimeout).into())}
-}
-/// A complete overview block still selects by original native geometry and
-/// carries original EWKB for membership proofs. Only renderer output is the
-/// exact configured ST_SimplifyPreserveTopology result (same bound tolerance
-/// as the direct child query); callers fence that tolerance in block identity.
-pub async fn postgis_parent_simplified_data(dsn:&str,table:&TableRef,bbox:[f64;4],filter:Option<&FilterExpr>,simplify_m:f64)->Result<PostgisTileData>{
-    let relation=format!("{}.{}",table.schema,table.table);
-    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),None,Some(simplify_m),true,None,None,None,false).await
+    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,None,min_bbox_area_m2.map(|polygon_area_m2|OverviewExtent{polygon_area_m2,line_diagonal_sq_m2:0.}),None,binary_geometry_enabled()).await
 }
 /// Read a bounded union of exact, typed child predicates in one native indexed
 /// spatial SELECT. SQL, not JSON comparisons in Rust, computes membership
@@ -1062,7 +846,7 @@ pub async fn postgis_group_geojson(dsn:&str,table:&TableRef,bbox:[f64;4],filters
     // Shared selection and tolerance are applied by the same SQL builder as
     // an ordinary exact layer read. The caller proves identical contracts and
     // excludes an effective coarse bbox threshold.
-    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,None)),zoom,simplify_m,false,Some(filters),None,None,binary_geometry_enabled()).await
+    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,None)),zoom,simplify_m,Some(filters),None,None,binary_geometry_enabled()).await
 }
 /// Composite-only geometry paint bounds. Narrowing is applied in the same
 /// read-only transaction only after verified homogeneous polygon metadata (or
@@ -1070,20 +854,20 @@ pub async fn postgis_group_geojson(dsn:&str,table:&TableRef,bbox:[f64;4],filters
 /// point, mixed, untyped or other projections retain the full shared halo.
 pub async fn postgis_composite_data(dsn:&str,table:&TableRef,bbox:[f64;4],tight_bbox:Option<[f64;4]>,filter:Option<&FilterExpr>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>,min_bbox_area_m2:Option<OverviewExtent>)->Result<PostgisTileData>{
     let relation=format!("{}.{}",table.schema,table.table);
-    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,false,None,min_bbox_area_m2,tight_bbox,binary_geometry_enabled()).await
+    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,None,min_bbox_area_m2,tight_bbox,binary_geometry_enabled()).await
 }
 /// Expanded transport is exclusive to an ordinary catalog-bound render selected by the caller.
 pub async fn postgis_composite_render_data(dsn:&str,table:&TableRef,bbox:[f64;4],tight_bbox:Option<[f64;4]>,filter:Option<&FilterExpr>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>,min_bbox_area_m2:Option<OverviewExtent>)->Result<PostgisTileData>{
     let relation=format!("{}.{}",table.schema,table.table);
     let large=std::env::var("MAP_POSTGIS_LARGE_RENDER").map_or(true,|v|v=="1");
-    postgis_geojson_impl_mode(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,false,None,min_bbox_area_m2,tight_bbox,binary_geometry_enabled(),large).await
+    postgis_geojson_impl_mode(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,None,min_bbox_area_m2,tight_bbox,binary_geometry_enabled(),large).await
 }
 pub async fn postgis_composite_configured_data(dsn:&str,table:&str,geom:&str,bbox:[f64;4],tight_bbox:Option<[f64;4]>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>)->Result<PostgisTileData>{
-    postgis_geojson_impl(dsn,table,geom,bbox,None,zoom,None,false,None,None,tight_bbox,false).await
+    postgis_geojson_impl(dsn,table,geom,bbox,None,zoom,None,None,None,tight_bbox,false).await
 }
 pub async fn postgis_composite_group_data(dsn:&str,table:&TableRef,bbox:[f64;4],tight_bbox:Option<[f64;4]>,filters:&[Option<FilterExpr>],zoom:Option<(&crate::geometry::FeatureZoom,u8)>,simplify_m:Option<f64>)->Result<PostgisTileData>{
     ensure!((2..=8).contains(&filters.len()),"invalid query group batch size");let relation=format!("{}.{}",table.schema,table.table);
-    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,None)),zoom,simplify_m,false,Some(filters),None,tight_bbox,binary_geometry_enabled()).await
+    postgis_geojson_impl(dsn,&relation,&table.geometry_column,bbox,Some((table,None)),zoom,simplify_m,Some(filters),None,tight_bbox,binary_geometry_enabled()).await
 
 }
 async fn postgis_geojson_impl(
@@ -1094,13 +878,12 @@ async fn postgis_geojson_impl(
     catalog_filter: Option<(&TableRef, Option<&FilterExpr>)>,
     zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
     simplify_m: Option<f64>,
-    native_bounds:bool,
     group_filters:Option<&[Option<FilterExpr>]>,
     min_bbox_area_m2:Option<OverviewExtent>,
     tight_bbox:Option<[f64;4]>,
     binary_transport:bool,
 ) -> Result<PostgisTileData> {
-    postgis_geojson_impl_mode(dsn,table,geometry_column,bbox,catalog_filter,zoom,simplify_m,native_bounds,group_filters,min_bbox_area_m2,tight_bbox,binary_transport,false).await
+    postgis_geojson_impl_mode(dsn,table,geometry_column,bbox,catalog_filter,zoom,simplify_m,group_filters,min_bbox_area_m2,tight_bbox,binary_transport,false).await
 }
 async fn postgis_geojson_impl_mode(
     dsn: &str,
@@ -1110,14 +893,13 @@ async fn postgis_geojson_impl_mode(
     catalog_filter: Option<(&TableRef, Option<&FilterExpr>)>,
     zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
     simplify_m: Option<f64>,
-    native_bounds:bool,
     group_filters:Option<&[Option<FilterExpr>]>,
     min_bbox_area_m2:Option<OverviewExtent>,
     tight_bbox:Option<[f64;4]>,
     binary_transport:bool,
     large_transport:bool,
 ) -> Result<PostgisTileData> {
-    postgis_geojson_impl_mode_snapshot(dsn,table,geometry_column,bbox,catalog_filter,zoom,simplify_m,native_bounds,group_filters,min_bbox_area_m2,tight_bbox,binary_transport,large_transport,false).await
+    postgis_geojson_impl_mode_snapshot(dsn,table,geometry_column,bbox,catalog_filter,zoom,simplify_m,group_filters,min_bbox_area_m2,tight_bbox,binary_transport,large_transport,false).await
 }
 
 #[derive(Debug)]
@@ -1136,7 +918,7 @@ pub(crate) async fn postgis_snapshot_data(dsn:&str,table:&TableRef,bbox:[f64;4],
     ensure!(bbox[2]-bbox[0]<=20.&&bbox[3]-bbox[1]<=20.,"embedded snapshot AOI exceeds 20 degrees on an axis");
     ensure!(!table.schema.starts_with("pg_")&&!matches!(table.schema.as_str(),"pg_catalog"|"information_schema"),"system schemas cannot be exposed");
     let relation=format!("{}.{}",table.schema,table.table);
-    postgis_geojson_impl_mode_snapshot(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),None,None,false,None,None,None,true,false,true).await
+    postgis_geojson_impl_mode_snapshot(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),None,None,None,None,None,true,false,true).await
 }
 async fn postgis_geojson_impl_mode_snapshot(
     dsn: &str,
@@ -1146,7 +928,6 @@ async fn postgis_geojson_impl_mode_snapshot(
     catalog_filter: Option<(&TableRef, Option<&FilterExpr>)>,
     zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
     simplify_m: Option<f64>,
-    native_bounds:bool,
     group_filters:Option<&[Option<FilterExpr>]>,
     min_bbox_area_m2:Option<OverviewExtent>,
     tight_bbox:Option<[f64;4]>,
@@ -1231,9 +1012,8 @@ async fn postgis_geojson_impl_mode_snapshot(
         let coarse_tight=simplify_m.is_some() && (polygon_native||line_native) && tight_bbox.is_some();
         let tightened=(polygon_native&&simplify_m.is_none()&&tight_bbox.is_some())||coarse_tight;
         let [x0,y0,x1,y1] = if tightened{tight_bbox.unwrap()}else{bbox};
-        if native_bounds {ensure!(matches!(srid,4326|3857),"parent cache requires native 4326 or 3857");}
-        let feature_limit = if native_bounds||group_filters.is_some() {8001}else{MAX_TILE_FEATURES + 1};
-        let size_limit = if native_bounds||group_filters.is_some() {6*1024*1024}else{(MAX_TILE_BYTES - 1024) as i64};
+        let feature_limit = if group_filters.is_some() {8001}else{MAX_TILE_FEATURES + 1};
+        let size_limit = if group_filters.is_some() {6*1024*1024}else{(MAX_TILE_BYTES - 1024) as i64};
         let mut params:Vec<&(dyn ToSql+Sync)>=vec![&x0,&y0,&x1,&y1,&srid,&geom,&feature_limit,&size_limit];
         let mut predicates=Vec::new();
         if let Some(compiled)=&compiled {
@@ -1285,14 +1065,14 @@ async fn postgis_geojson_impl_mode_snapshot(
             let at=params.len()+1;params.extend(bbox.iter().map(|v|v as &(dyn ToSql+Sync)));at
         });
         let properties=catalog_filter.is_some().then_some(columns.as_slice());
-        let query=if coarse_tight{spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,native_bounds,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter,false,false,exact_bounds_parameter)}else{spatial_query_projected(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,native_bounds,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter)};
+        let query=if coarse_tight{spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter,false,false,exact_bounds_parameter)}else{spatial_query_projected(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter)};
         metadata_stage.finish("ok");
         // Parent payloads keep their full native EWKB and legacy JSON contract.
         // This fast path is strictly a render transport, never an inspector or
         // a catalog permission shortcut. Unsupported geometries/budgets retry
         // the unchanged SQL within the original read-only deadline.
-        if binary_transport && large_transport && catalog_filter.is_some() && !native_bounds && group_filters.is_none(){
-            let binary_sql=spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,false,None,properties,min_bbox_parameter,true,true,exact_bounds_parameter);
+        if binary_transport && large_transport && catalog_filter.is_some() && group_filters.is_none(){
+            let binary_sql=spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,None,properties,min_bbox_parameter,true,true,exact_bounds_parameter);
             let max_features=LARGE_MAX_FEATURES+1;
             let mut large_params=params.clone();large_params[6]=&max_features;large_params[7]=&LARGE_MAX_WIRE;
             let start=std::time::Instant::now();
@@ -1312,8 +1092,8 @@ async fn postgis_geojson_impl_mode_snapshot(
                     return Err(error);
                 }
             }
-        }else if binary_transport && catalog_filter.is_some() && !native_bounds {
-            let binary_sql=spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,false,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter,true,sdk_snapshot,exact_bounds_parameter);
+        }else if binary_transport && catalog_filter.is_some() {
+            let binary_sql=spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter,true,sdk_snapshot,exact_bounds_parameter);
             let start=std::time::Instant::now();
             let query_stage=crate::observability::Stage::start("postgis_query");
             let rows=tx.query(&binary_sql,&params).await.map_err(|e|driver_failure(e,DriverPhase::Query,"PostGIS binary tile query failed or timed out"))?;
@@ -1357,7 +1137,7 @@ async fn postgis_geojson_impl_mode_snapshot(
         let total: i64 = row.try_get(1).map_err(|_| anyhow!("PostGIS invalid tile size"))?;
         if n>=feature_limit || total>size_limit{
             tracing::warn!(target: crate::observability::TARGET,request_id=crate::observability::request_id(),
-                operation=if native_bounds{"parent_probe"}else if group_filters.is_some(){"group_batch"}else{"direct_tile"},tightened_bbox=tightened,bytes_measured=!(native_bounds||group_filters.is_some())||n<feature_limit,selected_features=n,selected_bytes=total,feature_limit=feature_limit-1,byte_limit=size_limit,error_class="feature_budget","postgis_budget");
+                operation=if group_filters.is_some(){"group_batch"}else{"direct_tile"},tightened_bbox=tightened,bytes_measured=!(group_filters.is_some())||n<feature_limit,selected_features=n,selected_bytes=total,feature_limit=feature_limit-1,byte_limit=size_limit,error_class="feature_budget","postgis_budget");
             // The SELECT itself completed and returned a bounded rejection
             // row. End its read-only transaction before dropping/aborting the
             // driver, so PostgreSQL can finish protocol/statistics bookkeeping
@@ -1376,7 +1156,7 @@ async fn postgis_geojson_impl_mode_snapshot(
         decode_stage.finish("ok");
         tracing::debug!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),transport="geojson",query_ms,decode_ms=decode_start.elapsed().as_secs_f64()*1000.,payload_bytes=collection.len(),decoded_bytes=collection.len(),"postgis_transport");
         tx.commit().await.map_err(|e| driver_failure(e,DriverPhase::Query,"PostGIS transaction completion failed"))?;
-        Ok::<PostgisTileData, anyhow::Error>(PostgisTileData { geojson: result, bytes: collection.into_bytes(), native_srid:srid, native_geos:if native_bounds{row.try_get(3).ok()}else{None},cacheable:true,large_budget:None })
+        Ok::<PostgisTileData, anyhow::Error>(PostgisTileData { geojson: result, bytes: collection.into_bytes(), native_srid:srid,cacheable:true,large_budget:None })
     }).await;
     match outcome {
         Ok(Ok(data))=>{
@@ -1429,7 +1209,7 @@ fn decode_binary_rows(rows:&[tokio_postgres::Row],feature_limit:i64,size_limit:i
     let geojson=GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features,foreign_members:None});
     let bytes=serde_json::to_vec(&geojson).ok()?;
     if bytes.len()>MAX_TILE_BYTES{return None;}
-    Some((PostgisTileData{geojson,bytes,native_srid:srid,native_geos:None,cacheable:true,large_budget:None},wire))
+    Some((PostgisTileData{geojson,bytes,native_srid:srid,cacheable:true,large_budget:None},wire))
 }
 
 /// Stream one complete ordinary WKB result in the current read-only transaction.
@@ -1486,7 +1266,7 @@ async fn read_large_binary(tx:&tokio_postgres::Transaction<'_>,sql:&str,params:&
     decode_time+=encode_start.elapsed();
     if bytes.len()>MAX_TILE_BYTES{return Ok(None);}
     tracing::debug!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),transport=if cacheable{"wkb"}else{"wkb_large"},payload_bytes=payload,decoded_bytes=bytes.len(),features=count,vertices=points,cacheable,query_ms=start.elapsed().saturating_sub(decode_time).as_secs_f64()*1000.,decode_ms=decode_time.as_secs_f64()*1000.,"postgis_transport");
-    Ok(Some(PostgisTileData{geojson,bytes,native_srid:srid,native_geos:None,cacheable,large_budget:if cacheable{None}else{Some(guard)}}))
+    Ok(Some(PostgisTileData{geojson,bytes,native_srid:srid,cacheable,large_budget:if cacheable{None}else{Some(guard)}}))
 }
 
 fn raster_args(
@@ -1863,12 +1643,12 @@ mod tests {
         assert!(reduced.contains(r#"ST_Intersects(t."geom",s.bounds)"#));
         assert!(reduced.contains(r#"t."kind"=$9::text"#));
         assert!(!sql.contains("ST_SimplifyPreserveTopology"));
-        let projected=spatial_query_projected("public","places","geom",None,Some(9),false,None,Some(&["id".into(),"props".into(),"geom".into()]),Some((10,false)));
+        let projected=spatial_query_projected("public","places","geom",None,Some(9),None,Some(&["id".into(),"props".into(),"geom".into()]),Some((10,false)));
         assert!(projected.contains(r#"SELECT to_jsonb(props.*) FROM (SELECT t."id", t."props") AS props"#));
         assert!(!projected.contains("to_jsonb(t)"));
         assert!(projected.contains(r#"ST_XMax(Box3D(t."geom"))"#));
         assert!(projected.contains(">= $10::float8"));
-        let tight=spatial_query_transport_mode("public","places","geom",None,Some(9),false,None,Some(&["id".into(),"geom".into()]),Some((10,true)),true,true,Some(11));
+        let tight=spatial_query_transport_mode("public","places","geom",None,Some(9),None,Some(&["id".into(),"geom".into()]),Some((10,true)),true,true,Some(11));
         assert!(tight.contains(r#"t."geom" && ST_Envelope(s.bounds)"#));
         assert!(tight.contains(r#"ST_Intersects(t."geom",ST_Transform(ST_MakeEnvelope($11::float8,$12::float8,$13::float8,$14::float8,4326),$5::integer))"#));
         assert!(!tight.contains(r#"ST_Intersects(t."geom",s.bounds)"#));
@@ -2037,99 +1817,6 @@ mod tests {
         eprintln!("real indexed fixture: 20,001 hidden rows over budget without predicate; nested z4 selects exactly two; literal precedence, JSON types, raw & catalog, typed filter and detail proven");
     }
 
-    // Real PostGIS regression for dense immutable parent projection. Test
-    // old/new SQL on exactly the same data/attributes/geometry, including
-    // legitimate duplicate rows; compare full canonical feature digests.
-    async fn parent_projection_fixture_read(dsn:&str,optimized:bool)->(usize,usize,Vec<Vec<u8>>,f64){
-        use sha2::{Digest,Sha256};
-        let(mut client,connection)=tokio_postgres::connect(dsn,NoTls).await.unwrap();
-        let driver=tokio::spawn(async move{let _=connection.await;});
-        let tx=client.build_transaction().read_only(true).isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).start().await.unwrap();
-        tx.batch_execute("SET LOCAL statement_timeout = '60s'; SET LOCAL search_path = pg_catalog, public;").await.unwrap();
-        let table=TableRef{id:"paged_dense".into(),schema:"map_tile_test".into(),table:"paged_dense".into(),geometry_column:"geom".into()};
-        let meta=catalog::inspect_table(&tx,&table).await.unwrap();
-        let cols=meta.columns.iter().map(|c|c.name.clone()).collect::<Vec<_>>();
-        let [x0,y0,x1,y1]=[36.0f64,51.0,36.03,51.03];
-        let srid=3857i32;let geom="geom".to_owned();let sentinel=100001i64;let max=4*1024*1024i64;
-        let kind="building".to_owned();
-        let params:Vec<&(dyn ToSql+Sync)>=vec![&x0,&y0,&x1,&y1,&srid,&geom,&sentinel,&max,&kind];
-        let filter=Some(r#"t."kind" = $9::text"#);
-        let sql=if optimized{spatial_query_parent_pages("map_tile_test","paged_dense","geom",filter,&cols)}else{spatial_query_parent_pages_legacy("map_tile_test","paged_dense","geom",filter,&cols)};
-        let start=std::time::Instant::now();let mut hashes=Vec::new();let mut wire=0usize;
-        {
-            let stream=tx.query_raw(sql.as_str(),params.iter().copied()).await.unwrap();tokio::pin!(stream);
-            while let Some(row)=stream.as_mut().try_next().await.unwrap(){
-                let feature:String=row.get::<_,Option<String>>(0).unwrap();
-                let n:i64=row.get(1);assert_eq!(n as usize,feature.len());
-                if optimized{assert_eq!(row.get::<_,i64>(3),60001);}
-                wire+=n as usize;
-                let parsed:geojson::Feature=serde_json::from_str(&feature).unwrap();
-                hashes.push(Sha256::digest(serde_json::to_vec(&parsed).unwrap()).to_vec());
-            }
-        }
-        let elapsed=start.elapsed().as_secs_f64()*1000.;
-        tx.commit().await.unwrap();driver.abort();
-        hashes.sort_unstable();(hashes.len(),wire,hashes,elapsed)
-    }
-
-    #[tokio::test(flavor="multi_thread",worker_threads=8)]
-    async fn postgis_parent_projection_dense_real_fixture_if_configured(){
-        use sha2::{Digest,Sha256};
-        let Ok(dsn)=std::env::var("MAP_TILE_TEST_PARENT_PROJECTION_DSN") else{return;};
-        let old=parent_projection_fixture_read(&dsn,false).await;
-        let new=parent_projection_fixture_read(&dsn,true).await;
-        assert_eq!(old.0,60001);assert_eq!(new.0,old.0);assert_eq!(new.1,old.1);assert_eq!(new.2,old.2,"native typed EWKB/GeoJSON feature multiset changed");
-        assert!(new.1>32*1024*1024&&new.1<64*1024*1024,"dense fixture should match user budget range: {}",new.1);
-        println!("PARENT_PAGE_PROJECTION_PARITY rows={} wire={} legacy_ms={:.3} native_ms={:.3}",new.0,new.1,old.3,new.3);
-        // Actual production page callback: immutable native feature
-        // multiset, whole-row metadata, duplicate records, no child SQL.
-        let table=TableRef{id:"paged_dense".into(),schema:"map_tile_test".into(),table:"paged_dense".into(),geometry_column:"geom".into()};
-        let bbox=[36.0,51.0,36.03,51.03];
-        let filter=FilterExpr::Eq{column:"kind".into(),value:serde_json::json!("building")};
-        let sink=Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));let received=sink.clone();
-        let start=std::time::Instant::now();
-        let summary=postgis_parent_pages(&dsn,&table,bbox,Some(&filter),move|page|{
-            let received=received.clone();async move{
-                let GeoJson::FeatureCollection(c)=page.geojson else{panic!("collection required")};
-                assert!(!c.features.is_empty()&&c.features.len()<=4000);
-                assert_eq!(page.native_srid,3857);assert!(page.native_geos.is_some());
-                let mut out=received.lock().unwrap();
-                for f in c.features{out.push(Sha256::digest(serde_json::to_vec(&f).unwrap()).to_vec());}Ok(())
-            }
-        }).await.unwrap();
-        assert_eq!(summary,ParentPageSummary{native_srid:3857,rows:new.0,wire_bytes:new.1});
-        let mut got=Arc::try_unwrap(sink).unwrap().into_inner().unwrap();got.sort_unstable();assert_eq!(got,new.2);
-        println!("PARENT_PAGE_CALLBACK_PARITY rows={} ms={:.3}",got.len(),start.elapsed().as_secs_f64()*1000.);
-        // More than 100k actual indexed features: count sentinel is
-        // rejected before projecting or invoking any page persistence.
-        let called=Arc::new(std::sync::atomic::AtomicUsize::new(0));let counter=called.clone();
-        let start=std::time::Instant::now();
-        let err=postgis_parent_pages(&dsn,&table,bbox,None,move|_|{counter.fetch_add(1,std::sync::atomic::Ordering::Relaxed);async{Ok(())}}).await.err().unwrap();
-        assert_eq!(err.downcast_ref::<SourceFailure>().unwrap().0,SourceFailureKind::FeatureBudget);
-        assert_eq!(called.load(std::sync::atomic::Ordering::Relaxed),0,"overflow must not emit pages");
-        println!("PARENT_PAGE_SENTINEL_PASS callbacks=0 ms={:.3}",start.elapsed().as_secs_f64()*1000.);
-        let empty=FilterExpr::Eq{column:"kind".into(),value:serde_json::json!("missing")};
-        let summary=postgis_parent_pages(&dsn,&table,bbox,Some(&empty),|_|async{Err(anyhow::anyhow!("empty parent emitted a row"))}).await.unwrap();
-        assert_eq!(summary,ParentPageSummary{native_srid:3857,rows:0,wire_bytes:0});
-        println!("PARENT_PAGE_EMPTY_COMMIT_PASS native_srid={} rows={} bytes={}",summary.native_srid,summary.rows,summary.wire_bytes);
-        // Compare actual same-query clients under parallel pressure. A/B
-        // alternates on the same hosted fixture; no speed claim from SQL
-        // plan shape alone. Every worker must reproduce the same digest.
-        for workers in [1,2,4]{
-            let mut reports=Vec::new();
-            for optimized in [false,true]{
-                let start=std::time::Instant::now();
-                let mut tasks=Vec::new();
-                for _ in 0..workers{let dsn=dsn.clone();tasks.push(tokio::spawn(async move{parent_projection_fixture_read(&dsn,optimized).await}));}
-                let mut times=Vec::new();
-                for task in tasks{let result=task.await.unwrap();assert_eq!(result.0,new.0);assert_eq!(result.1,new.1);assert_eq!(result.2,new.2);times.push(result.3);}
-                times.sort_by(f64::total_cmp);
-                reports.push((start.elapsed().as_secs_f64()*1000.,times[times.len()/2],times[(times.len()*95).div_ceil(100)-1]));
-            }
-            println!("PARENT_PAGE_PROJECTION_BENCH workers={workers} legacy_wall_ms={:.3} legacy_p50={:.3} legacy_p95={:.3} optimized_wall_ms={:.3} optimized_p50={:.3} optimized_p95={:.3}",reports[0].0,reports[0].1,reports[0].2,reports[1].0,reports[1].1,reports[1].2);
-        }
-    }
-
     #[tokio::test]
     async fn postgis_wkb_transport_real_fixture_if_configured(){
         let Ok(dsn)=std::env::var("MAP_TILE_TEST_POSTGIS_DSN") else{eprintln!("skipping: configured PostGIS required");return;};
@@ -2149,12 +1836,12 @@ mod tests {
             let columns=metadata.columns.into_iter().map(|c|c.name).collect::<Vec<_>>();
             let params:Vec<&(dyn ToSql+Sync)>=vec![&x0,&y0,&x1,&y1,&srid,&geom,&feature_limit,&size_limit];
             let common=Some("TRUE,FALSE");
-            let legacy=spatial_query_projected("map_tile_test",table_name,&geom,None,None,false,common,Some(&columns),None);
+            let legacy=spatial_query_projected("map_tile_test",table_name,&geom,None,None,common,Some(&columns),None);
             let start=std::time::Instant::now();
             let row=tx.query_one(&legacy,&params).await.unwrap();
             let legacy_ms=start.elapsed().as_secs_f64()*1000.;
             let text:String=row.get(2);let old=parse_postgis_tile(text.as_bytes()).unwrap();
-            let binary=spatial_query_transport("map_tile_test",table_name,&geom,None,None,false,common,Some(&columns),None,true);
+            let binary=spatial_query_transport("map_tile_test",table_name,&geom,None,None,common,Some(&columns),None,true);
             let start=std::time::Instant::now();
             let rows=tx.query(&binary,&params).await.unwrap();let wkb_ms=start.elapsed().as_secs_f64()*1000.;
             let start=std::time::Instant::now();
@@ -2171,13 +1858,13 @@ mod tests {
                 sql.replace("WITH search AS NOT MATERIALIZED (","WITH search AS MATERIALIZED (")
             };
             for membership in [Some("TRUE,FALSE"),None] {
-                let json_sql=spatial_query_projected("map_tile_test",table_name,&geom,None,None,false,membership,Some(&columns),None);
+                let json_sql=spatial_query_projected("map_tile_test",table_name,&geom,None,None,membership,Some(&columns),None);
                 let a=tx.query_one(&json_sql,&params).await.unwrap();
                 let b=tx.query_one(&previous(&json_sql),&params).await.unwrap();
                 assert_eq!(a.get::<_,i64>(0),b.get::<_,i64>(0));
                 assert_eq!(sorted(parse_postgis_tile(a.get::<_,String>(2).as_bytes()).unwrap()),
                            sorted(parse_postgis_tile(b.get::<_,String>(2).as_bytes()).unwrap()));
-                let binary_sql=spatial_query_transport("map_tile_test",table_name,&geom,None,None,false,membership,Some(&columns),None,true);
+                let binary_sql=spatial_query_transport("map_tile_test",table_name,&geom,None,None,membership,Some(&columns),None,true);
                 let a=tx.query(&binary_sql,&params).await.unwrap();
                 let b=tx.query(&previous(&binary_sql),&params).await.unwrap();
                 let members=if membership.is_some(){2}else{0};
@@ -2185,25 +1872,18 @@ mod tests {
                 let (b,_)=decode_binary_rows(&b,feature_limit,size_limit,members,srid).unwrap();
                 assert_eq!(sorted(a.geojson),sorted(b.geojson));
             }
-            let native_sql=spatial_query_projected("map_tile_test",table_name,&geom,None,None,true,None,Some(&columns),None);
-            let a=tx.query_one(&native_sql,&params).await.unwrap();
-            let b=tx.query_one(&previous(&native_sql),&params).await.unwrap();
-            assert_eq!(a.get::<_,i64>(0),b.get::<_,i64>(0));
-            assert_eq!(sorted(parse_postgis_tile(a.get::<_,String>(2).as_bytes()).unwrap()),
-                       sorted(parse_postgis_tile(b.get::<_,String>(2).as_bytes()).unwrap()));
-            assert_eq!(a.get::<_,String>(3),b.get::<_,String>(3));
             eprintln!("WKB actual PostgreSQL {table_name}: legacy payload {} bytes query {:.3}ms; WKB payload {payload} bytes query {wkb_ms:.3}ms decode {decode_ms:.3}ms",text.len(),legacy_ms);
         }
         let table=TableRef{id:"z".into(),schema:"map_tile_test".into(),table:"wkb_z".into(),geometry_column:geom.clone()};
         let srid=4326i32;
         let columns=catalog::inspect_table(&tx,&table).await.unwrap().columns.into_iter().map(|c|c.name).collect::<Vec<_>>();
         let params:Vec<&(dyn ToSql+Sync)>=vec![&x0,&y0,&x1,&y1,&srid,&geom,&feature_limit,&size_limit];
-        let unsupported=spatial_query_transport("map_tile_test","wkb_z",&geom,None,None,false,None,Some(&columns),None,true);
+        let unsupported=spatial_query_transport("map_tile_test","wkb_z",&geom,None,None,None,Some(&columns),None,true);
         let rows=tx.query(&unsupported,&params).await.unwrap();
         assert!(decode_binary_rows(&rows,feature_limit,size_limit,0,srid).is_none(),"unsupported 3D source must not silently flatten");
         tx.commit().await.unwrap();driver.abort();
-        let normal=postgis_geojson_impl(&dsn,"map_tile_test.wkb_z",&geom,[-1.,-1.,2.,2.],Some((&table,None)),None,None,false,None,None,None,false).await.unwrap();
-        let fallback=postgis_geojson_impl(&dsn,"map_tile_test.wkb_z",&geom,[-1.,-1.,2.,2.],Some((&table,None)),None,None,false,None,None,None,true).await.unwrap();
+        let normal=postgis_geojson_impl(&dsn,"map_tile_test.wkb_z",&geom,[-1.,-1.,2.,2.],Some((&table,None)),None,None,None,None,None,false).await.unwrap();
+        let fallback=postgis_geojson_impl(&dsn,"map_tile_test.wkb_z",&geom,[-1.,-1.,2.,2.],Some((&table,None)),None,None,None,None,None,true).await.unwrap();
         assert_eq!(sorted(normal.geojson),sorted(fallback.geojson));
         eprintln!("WKB NATIVE PARITY AND UNSUPPORTED FALLBACK PASS; INLINE BBOX SQL EXACT PARITY PASS");
     }
@@ -2222,7 +1902,7 @@ mod tests {
         for table_name in ["overview_perf_polygon","overview_perf_line"]{
             let table=TableRef{id:table_name.into(),schema:"map_tile_test".into(),table:table_name.into(),geometry_column:"geom".into()};
             let relation=format!("map_tile_test.{table_name}");
-            macro_rules! run{($threshold:expr,$tight:expr,$filter:expr)=>{postgis_geojson_impl_mode(&dsn,&relation,"geom",full,Some((&table,$filter)),None,Some(60.),false,None,$threshold,$tight,true,true)};}
+            macro_rules! run{($threshold:expr,$tight:expr,$filter:expr)=>{postgis_geojson_impl_mode(&dsn,&relation,"geom",full,Some((&table,$filter)),None,Some(60.),None,$threshold,$tight,true,true)};}
             let polygon=table_name.ends_with("polygon");
             let previous_extent=polygon.then_some(OverviewExtent{polygon_area_m2:threshold.polygon_area_m2,line_diagonal_sq_m2:0.});
             let before_rows=if polygon{12001}else{15001};
@@ -2253,7 +1933,7 @@ mod tests {
             let srid=3857i32;let geom="geom";let limit=LARGE_MAX_FEATURES+1;let tolerance=60.;let extent=if polygon{threshold.polygon_area_m2}else{threshold.line_diagonal_sq_m2};
             let columns=vec!["id".into(),"geom".into()];let bbox=tile.lonlat_bounds(1200.);
             let mut params:Vec<&(dyn ToSql+Sync)>=tight.iter().map(|v|v as &(dyn ToSql+Sync)).collect();params.extend([&srid as &(dyn ToSql+Sync),&geom,&limit,&LARGE_MAX_WIRE,&tolerance,&extent]);params.extend(bbox.iter().map(|v|v as &(dyn ToSql+Sync)));
-            let query=spatial_query_transport_mode("map_tile_test",table_name,geom,None,Some(9),false,None,Some(&columns),Some((10,!polygon)),true,true,Some(11));
+            let query=spatial_query_transport_mode("map_tile_test",table_name,geom,None,Some(9),None,Some(&columns),Some((10,!polygon)),true,true,Some(11));
             let plan=tx.query(&format!("EXPLAIN (ANALYZE, BUFFERS) {query}"),&params).await.unwrap().into_iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>().join("\n");
             assert!(plan.contains("Buffers:")&&plan.contains("Execution Time:"));eprintln!("OVERVIEW EXTENT NATIVE PLAN {table_name}:\n{plan}");
             tx.commit().await.unwrap();driver.abort();
@@ -2267,7 +1947,7 @@ mod tests {
         let dense=TableRef{id:"dense".into(),schema:"map_tile_test".into(),table:"wkb_dense".into(),geometry_column:"geom".into()};
         let filter=FilterExpr::Lte{column:"id".into(),value:serde_json::json!(25001)};
         let bbox=[37.,55.,38.,56.];
-        let mut data=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_dense","geom",bbox,Some((&dense,Some(&filter))),None,None,false,None,None,None,true,true).await.unwrap();
+        let mut data=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_dense","geom",bbox,Some((&dense,Some(&filter))),None,None,None,None,None,true,true).await.unwrap();
         assert!(!data.cacheable&&data.bytes.is_empty()&&data.large_budget.is_some());
         let GeoJson::FeatureCollection(c)=&mut data.geojson else{panic!("collection required")};
         let mut ids=c.features.iter().map(|f|f.property("id").unwrap().as_i64().unwrap()).collect::<Vec<_>>();ids.sort_unstable();
@@ -2300,7 +1980,7 @@ mod tests {
         let row=client.query_one("SELECT ST_NPoints(geom),ST_AsGeoJSON(geom,9,0) FROM map_tile_test.wkb_large_polygon",&[]).await.unwrap();
         let points:i32=row.get(0);let legacy:String=row.get(1);let legacy_size=legacy.len();
         assert!(legacy_size>MAX_TILE_BYTES,"fixture must exceed former JSON byte budget");
-        let data=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_large_polygon","geom",bbox,Some((&polygon,None)),None,None,false,None,None,None,true,true).await.unwrap();
+        let data=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_large_polygon","geom",bbox,Some((&polygon,None)),None,None,None,None,None,true,true).await.unwrap();
         assert!(!data.cacheable&&data.bytes.is_empty()&&data.large_budget.is_some());
         let GeoJson::FeatureCollection(c)=&data.geojson else{panic!("collection required")};assert_eq!(c.features.len(),1);
         let geojson::Value::Polygon(rings)=&c.features[0].geometry.as_ref().unwrap().value else{panic!("polygon required")};
@@ -2309,7 +1989,7 @@ mod tests {
         assert_eq!(c.features[0].geometry.as_ref().unwrap(),&expected,"all vertices of oversized polygon must match source oracle");
         eprintln!("LARGE ORDINARY NATIVE PASS dense=25001, uncut polygon vertices={points}, legacy geometry bytes={legacy_size}");
         drop(data);driver.abort();
-        let err=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_dense","geom",bbox,Some((&dense,None)),None,None,false,None,None,None,true,true).await.err().unwrap();
+        let err=postgis_geojson_impl_mode(&dsn,"map_tile_test.wkb_dense","geom",bbox,Some((&dense,None)),None,None,None,None,None,true,true).await.err().unwrap();
         assert_eq!(err.downcast_ref::<SourceFailure>().unwrap().0,SourceFailureKind::FeatureBudget);
         assert!(err.to_string().contains("compact feature/byte budget"),"{err}");
         eprintln!("LARGE ORDINARY PATHOLOGICAL COUNT REJECTED without partial data");

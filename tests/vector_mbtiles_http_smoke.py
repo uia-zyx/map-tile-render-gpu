@@ -138,7 +138,7 @@ def run_native(binary,work):
   wrapper.write_text('#!/bin/sh\nexec strace -f --kill-on-exit -e trace=execve -o '+shlex.quote(str(trace))+' '+shlex.quote(str(binary))+' "$@"\n')
   wrapper.chmod(0o755);binary=wrapper
  immutable_files={p:hashlib.sha256(p.read_bytes()).digest() for p in work.glob('*.mbtiles')}
- server=Native(binary,work,work/'server.log',work/'projects',extra_env={'MAP_PROJECT_EDITABLE_SOURCE_ZOOM':'1','MAP_POSTGIS_PARENT_ZOOM':'2','MAP_POSTGIS_PARENT_TTL_SECS':'300','MAP_POSTGIS_PARENT_DISK_DIR':str(work/'parent-cache'),'MAP_POSTGIS_QUERY_CACHE_EPOCH':'native-mbt-local'})
+ server=Native(binary,work,work/'server.log',work/'projects',extra_env={'MAP_PROJECT_EDITABLE_SOURCE_ZOOM':'1','MAP_SOURCE_REVISION':'native-mbt-local'})
  try:
   layers=server.json('/layers');v=next(l for l in layers if l['id']=='mvt');assert v['vector_tile_layer']=='selected' and v['vector_tile_fields']=={'kind':'String','rank':'Number'} and v['min_zoom']==2 and v['max_zoom']==2 and not v['mvt_eligible'] and not v['queryable']
   native=server.get(f'/tiles/mvt/{Z}/{X}/{Y}.png')[0];im=Image.open(io.BytesIO(native)).convert('RGBA')
@@ -163,7 +163,7 @@ def run_native(binary,work):
   assert im.getpixel((175,175))[:3]==(255,0,0),'typed low-rank reference'
   mixed=server.get(xyz(['background','mvt'],Z,X,Y),'MISS')[0];mix=Image.open(io.BytesIO(mixed)).convert('RGBA')
   assert server.get(xyz(['background','mvt'],Z,X,Y),'HIT')[0]==mixed
-  parent=server.json('/healthz')['postgis_query_cache']['parent'];assert parent['enabled'] and parent['disk']['available'] and parent['loads_started']==0 and parent['disk']['entries']==0,parent
+  health=server.json('/healthz');assert health['postgis_source']['queries_started']==0 and not health['tegola_cache']['selected'],health
   assert mix.getpixel((45,45))[:3]==(237,226,210) and mix.getpixel((175,50))[:3]==(255,0,0),'raster and vector must share one composite PNG'
   wms_data=server.get(wms(['background','mvt'],Z,X,Y))[0];assert Image.open(io.BytesIO(wms_data)).convert('RGBA').tobytes()==mix.tobytes(),'native WMS one-tile parity'
   # Draft style changes act on actual geometry, never prepainted pixels.

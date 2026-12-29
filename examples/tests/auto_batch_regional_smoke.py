@@ -1,6 +1,7 @@
 """Measure ordinary automatic SQL batching on actual regional cartography.
 
-No altered styles, authored query groups, user data changes or extra copies.
+No altered style paint, authored query groups, user data changes or geometry copies.
+The disposable external oracle catalog uses the same source relation and typed predicates.
 The actual disposable CI Tula PBF is already imported; existing Soviet style
 is read-only. Compare identical tile payloads with source and PNG cache off.
 """
@@ -15,11 +16,14 @@ def call(path,body=None):
         method='GET' if body is None else 'POST',headers={'Content-Type':'application/json'})
     with urllib.request.urlopen(req,timeout=180) as r:return r.read()
 def js(path):return json.loads(call(path))
-def stats():return js(project+'/healthz')['postgis_query_cache']
+def stats():return js(project+'/healthz')['postgis_source']
+assert js('/healthz')['tegola_cache']['available'] is False
+if 'ci-soviet-civil' not in {p['id'] for p in js('/api/projects')['projects']}:
+    created=json.loads(call(project,{'title':'External direct Soviet oracle','preset':'soviet-civil'}));assert created['applied']
 health=js(project+'/healthz')
 assert 'OpenStreetMap' in health['attribution']
-assert stats()['mode']=='off' and stats()['auto_batch']==(mode=='on')
-assert not stats()['parent']['enabled'] and not health['disk_tile_cache']['enabled'] and not health['raster_source_cache']['enabled']
+assert stats()['auto_batch']==(mode=='on') and stats()['provider']=='direct_or_tegola'
+assert not health['tegola_cache']['available'] and not health['disk_tile_cache']['enabled'] and not health['raster_source_cache']['enabled']
 layers=js(project+'/layers')
 z=17;n=2**z;lon,lat=37.62,54.19
 x=int((lon+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)

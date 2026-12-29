@@ -15,7 +15,11 @@ center=(37.62,54.19)
 NEW=('city-light','city-night')
 OLD='example-osm-overview'
 
+from tegola_regional_gate import RegionalGate
+gate=RegionalGate(base)
 def request(path,body=None):
+    if body is not None and path.startswith("/api/projects/") and path.count("/")==3:gate.invalidate(path)
+    gate.before_render(path)
     raw=None if body is None else json.dumps(body).encode()
     req=urllib.request.Request(base+path,data=raw,method='GET' if raw is None else 'POST',
                                headers={'Content-Type':'application/json'})
@@ -124,3 +128,5 @@ for name in NEW:
 (out/'city-styles-evidence.json').write_text(json.dumps(evidence,indent=2))
 assert {k:js(prefix(k))['active'] for k in originals}==originals
 print('CITY STYLES REAL PASS: 9 matched geographic WMS PNGs, native parity, source/binding/scale preservation and existing saved projects unchanged.')
+
+gate.verify_no_direct()

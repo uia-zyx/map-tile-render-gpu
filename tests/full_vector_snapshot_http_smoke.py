@@ -145,7 +145,7 @@ def native(binary,container,root,browser_output=None):
         assert any(b>200 and r<20 and a for r,g,b,a in rgba(after).getdata())
         draft=updated['active'];node=next(n for n in draft['nodes'] if n['id']=='places');node['filter']={'op':'ne','column':'id','value':'A'}
         assert put(s,pp,draft,updated['revision'])[0]>=400,'frozen source filter edit accepted'
-        health=s.json('/healthz');assert health['postgis_query_cache']['queries_started']==0
+        health=s.json('/healthz');assert health['postgis_source']['queries_started']==0
         stats=health['full_vector_archive'];assert stats['completed_reads']>=len(expected) and stats['pool_reuses']>0 and stats['opened']<=16,stats
         print('NATIVE_SQLITE_POOL',stats,'fixture HTTP median ms',round(statistics.median(durations),2),'range',round(min(durations),2),round(max(durations),2))
     finally:s.close()

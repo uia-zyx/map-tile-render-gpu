@@ -109,7 +109,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         // Activation includes hidden leaves. They can become visible without
         // regenerating a source layer; all raw data was explicitly authorized.
         groups.insert(leaf.source_layer.clone());bindings.insert(idx,leaf.clone());
-        if source_cache::managed_regional_source(l).is_some(){
+        if source_cache::managed_regional_candidate(l){
             ensure!(source_cache::managed_regional_generation(l).as_deref()==Some(active.data_revision.as_str()),"Tegola managed source generation changed");
             managed_layer=Some(idx);
         }else{
@@ -431,9 +431,10 @@ pub(super) fn document(app:&Shared,headers:&axum::http::HeaderMap,query:TileQuer
 }
 
 pub(super) fn status(app:&App)->serde_json::Value{
+    let activation_enabled=cfg!(target_os="linux")&&std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1")&&!super::request_guard::public_viewer_enabled();
     match &app.tegola{
-        Some(rt)=>serde_json::json!({"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"native_fidelity_issues":rt.native_fidelity_issues,"maplibre_unsupported":rt.maplibre_unsupported}),
-        None=>serde_json::json!({"selected":app.tegola_activation_error,"available":false,"activation_error":app.tegola_activation_error}),
+        Some(rt)=>serde_json::json!({"activation_enabled":activation_enabled,"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"native_fidelity_issues":rt.native_fidelity_issues,"maplibre_unsupported":rt.maplibre_unsupported}),
+        None=>serde_json::json!({"activation_enabled":activation_enabled,"selected":app.tegola_activation_error,"available":false,"activation_error":app.tegola_activation_error}),
     }
 }
 

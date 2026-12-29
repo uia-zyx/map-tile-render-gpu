@@ -695,7 +695,7 @@ def postgres_free_bytes(docker: Docker) -> int:
     return available
 
 
-def import_region(server: Docker, importer: Docker, large_import: bool=False, import_seconds: int=10800) -> None:
+def import_region(server: Docker, importer: Docker, large_import: bool=False, import_seconds: int=10800, fresh_only: bool=False) -> None:
     # Separate explicit lifecycle. Never stop or replace a running renderer
     # implicitly; its active generation might be retired on successful import.
     if active_renderers(server):
@@ -705,6 +705,9 @@ def import_region(server: Docker, importer: Docker, large_import: bool=False, im
         raise LaunchError("PostGIS не прошёл healthcheck.")
     name="map-region-import-"+uuid.uuid4().hex[:12]
     args=["run","--rm","--no-deps","-T","--name",name]
+    # Fresh setup may repair a pre-existing identical DB state, but it never
+    # passes a caller's replace policy through automatically.
+    if fresh_only:args+=["-e","IMPORT_MODE=auto"]
     if large_import:
         available=postgres_free_bytes(importer)
         print("Свободно в томе PostGIS:",available,"байт (предварительная проверка, не квота).",flush=True)
@@ -717,7 +720,33 @@ def import_region(server: Docker, importer: Docker, large_import: bool=False, im
         raise
     if imported.returncode:
         raise LaunchError("Импорт региона не завершён; предыдущая карта сохранена.")
-    print("Импорт завершён. PostGIS оставлен запущенным. Запустите сервер отдельно (--example).")
+    print("Импорт завершён. PostGIS оставлен запущенным."+ ("" if fresh_only else " Запустите сервер отдельно (--example)."))
+
+
+def fresh_region_required(resolved: dict) -> bool:
+    """Fresh-only explicit setup: never treat an unreadable or damaged store as empty."""
+    mounts=resolved.get("services",{}).get("renderer",{}).get("volumes",[])
+    source=next((v.get("source") for v in mounts if isinstance(v,dict) and v.get("type")=="bind" and v.get("target")=="/generations"),None)
+    if not isinstance(source,str) or not source:raise LaunchError("Не подтверждён локальный каталог поколений; автоматический импорт не начат.")
+    root=Path(source)
+    if root.is_symlink() or not root.is_dir():raise LaunchError("Каталог поколений отсутствует или недоступен; автоматический импорт не начат.")
+    pointer=root/"active"
+    if pointer.exists() or pointer.is_symlink():
+        if pointer.is_symlink() or not pointer.is_file() or pointer.stat().st_size>32:raise LaunchError("Некорректный active pointer; прежние данные не изменены.")
+        generation=pointer.read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"[a-f0-9]{16}",generation) or (root/generation).is_symlink() or not (root/generation).is_dir():raise LaunchError("Поколение active не подтверждено; прежние данные не изменены.")
+        return False
+    if any(v.name!='.gitkeep' for v in root.iterdir()):raise LaunchError("Каталог поколений не пуст, но active отсутствует; используйте явный --import-only после проверки.")
+    return True
+
+
+def verify_fresh_default(docker:Docker,selected:Candidate)->None:
+    result=docker.compose(["exec","-T",selected.service,"curl","-fsS","http://127.0.0.1:8080/api/projects"],selected.env,timeout=30)
+    try:summary=json.loads(result.stdout)
+    except (ValueError,TypeError):raise LaunchError("Не подтверждена готовая карта Tegola; проверьте журнал renderer.") from None
+    if result.returncode or not isinstance(summary,dict) or summary.get("default_project")!="example-tegola-base" or not any(p.get("id")=="example-tegola-base" for p in summary.get("projects",[]) if isinstance(p,dict)):
+        raise LaunchError("Импорт сохранён, но карта Tegola не прошла проверку готовности; проверьте журнал renderer. Данные не удалены.")
+    print("Готова базовая карта Tegola: проверены поколение источника, PBF и PNG.")
 
 
 def launch(docker: Docker, selected: Candidate) -> None:
@@ -769,6 +798,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--https", action="store_true", help="опциональный HTTPS edge (локальная CA по умолчанию)")
     p.add_argument("--example", action="store_true", help="запуск сервера регионального примера (без импорта)")
     p.add_argument("--import-only", action="store_true", help="явный импорт региона без запуска renderer; требует --example")
+    p.add_argument("--setup", action="store_true", help="региональный пример: импорт только при пустом store, запуск renderer и проверка готовой карты Tegola")
     p.add_argument("--mode", choices=["auto", "cpu", "wgpu", "nvidia", "amd", "intel", "wslg-gl", "cuda"], default="auto")
     p.add_argument("--require-gpu", action="store_true", help="запрет CPU fallback в auto")
     p.add_argument("--allow-wslg", action="store_true", help="разрешить экспериментальный WSLg probe с X11 socket")
@@ -786,6 +816,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     if args.menu:
         p.error("--menu используется без других аргументов")
+    if args.setup and (not args.example or args.import_only or args.stop or args.probe_only):p.error("--setup требует --example и не совмещается с --import-only, --stop или --probe-only")
     if args.import_only and (args.https or not args.example or args.stop or args.probe_only or args.require_gpu or args.mode != "auto" or args.drm_device or args.allow_wslg):
         p.error("--import-only требует --example и не совмещается с выбором/диагностикой renderer")
     if args.stop and (args.probe_only or args.require_gpu or args.mode != "auto" or args.drm_device or args.allow_wslg or args.release):
@@ -835,6 +866,24 @@ def main(argv: list[str] | None = None) -> int:
         if config.returncode:
             raise LaunchError("Compose config не прошёл проверку.")
         resolved=json.loads(config.stdout)
+        setup_created=False
+        if args.setup and fresh_region_required(resolved):
+            if active_renderers(docker):raise LaunchError("Перед новым импортом остановите renderer: --example --stop.")
+            importer=Docker(root / "examples/import/compose.yml",args.project_name)
+            if args.release:importer.release_env=docker.release_env
+            import_config=importer.compose(["config","--format","json"],timeout=30)
+            if import_config.returncode:raise LaunchError("Compose config импортёра не прошёл проверку.")
+            resolved_import=json.loads(import_config.stdout);large_import,import_seconds=regional_limits(resolved_import)
+            # Both split Compose files must point to the exact same host store.
+            importer_mounts=resolved_import.get("services",{}).get("importer",{}).get("volumes",[])
+            server_mounts=resolved.get("services",{}).get("renderer",{}).get("volumes",[])
+            def bind_path(mounts):return next((v.get("source") for v in mounts if isinstance(v,dict) and v.get("type")=="bind" and v.get("target")=="/generations"),None)
+            if not bind_path(server_mounts) or bind_path(importer_mounts)!=bind_path(server_mounts):raise LaunchError("Импортёр и renderer указывают на разные store; автоматический импорт не начат.")
+            if args.release:pull_release_image(importer,resolved_import.get("services",{}).get("importer",{}).get("image"),"importer",args.release)
+            elif not args.skip_build and importer.compose(["build","importer"],capture=False).returncode:raise LaunchError("Сборка Docker образа импортёра не прошла.")
+            import_region(docker,importer,large_import,import_seconds,fresh_only=True)
+            if fresh_region_required(resolved):raise LaunchError("Импорт не опубликовал active generation; renderer не запущен.")
+            setup_created=True
         if args.https:
             https_url(resolved)
         mode, strict, backend = selection_from_config(resolved, args.mode, args.require_gpu)
@@ -857,6 +906,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Только диагностика. Сервис не запускался и не останавливался:", selected.service)
             return 0
         launch(docker, selected)
+        if setup_created and resolved.get("services",{}).get(selected.service,{}).get("environment",{}).get("MAP_TEGOLA_EXAMPLE_BOOTSTRAP")=="1":verify_fresh_default(docker,selected)
         if args.https:
             launch_https(docker, resolved, selected, args.open)
         else:

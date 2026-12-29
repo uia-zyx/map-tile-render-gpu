@@ -18,7 +18,11 @@ assert (wetland['center'] is None)==(wetland['count']==0)
 O=20037508.342789244;center=(37.62,54.19)
 cx=O*center[0]/180;cy=O*math.asinh(math.tan(math.radians(center[1])))/math.pi
 
+from tegola_regional_gate import RegionalGate
+gate=RegionalGate(base)
 def request(path,body=None):
+    if body is not None and path.startswith("/api/projects/") and path.count("/")==3:gate.invalidate(path)
+    gate.before_render(path)
     raw=None if body is None else json.dumps(body).encode()
     req=urllib.request.Request(base+path,data=raw,method='GET' if raw is None else 'POST',
                                headers={'Content-Type':'application/json'})
@@ -157,3 +161,5 @@ for p in profiles:
 assert {k:js(prefix(k))['active'] for k in originals}==originals
 (out/'global-topo-evidence.json').write_text(json.dumps(evidence,indent=2))
 print('GLOBAL TOPO REAL PASS: distinct Swiss-inspired and USGS-inspired profiles, 8 matched actual PNGs, exact native parity, actual wetland data, DEM',dem_arg,'and existing projects unchanged')
+
+gate.verify_no_direct()

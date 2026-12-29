@@ -40,11 +40,11 @@ jobs:
           osmium fileinfo -e -j "$OSM_PBF" > "$root/evidence/subset-fileinfo.json"
           export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
           export COMPOSE_PROJECT_NAME="source-groups-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          export MAP_GENERATIONS_HOST_DIR="$root/generations" MAP_PROJECTS_HOST_DIR="$root/projects" MAP_SYMBOLS_HOST_DIR="$root/symbols" MAP_PARENT_CACHE_HOST_DIR="$root/cache"
+          export MAP_GENERATIONS_HOST_DIR="$root/generations" MAP_PROJECTS_HOST_DIR="$root/projects" MAP_SYMBOLS_HOST_DIR="$root/symbols" MAP_CACHE_HOST_DIR="$root/cache"
           export DEM_MODE=off IMPORT_MODE=replace OSM_CACHE_MB=128 OSM_THREADS=2
           export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
           echo "::add-mask::$POSTGRES_PASSWORD"; echo "::add-mask::$MAP_READER_PASSWORD"
-          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18089 MAP_EXAMPLE_SEED_PRESETS=0 MAP_AI_ENABLE=0 MAP_NOMINATIM_PUBLIC=0 MAP_NOMINATIM_ENDPOINT= MAP_POSTGIS_QUERY_CACHE_MODE=read-write
+          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18089 MAP_EXAMPLE_SEED_PRESETS=0 MAP_AI_ENABLE=0 MAP_NOMINATIM_PUBLIC=0 MAP_NOMINATIM_ENDPOINT= MAP_TEGOLA_ACTIVATION=1 MAP_MVT_ENABLE=1
           cd examples
           importer() { docker compose --project-directory . -f import/compose.yml "$@"; }
           server() { docker compose -f compose.yml "$@"; }
@@ -52,6 +52,11 @@ jobs:
           importer build importer
           server build renderer
           importer up -d --wait db
+          # Disposable CI database only: independent SQL counters for the active source gate.
+          importer exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET shared_preload_libraries='pg_stat_statements'"
+          importer restart db
+          for i in {1..120}; do importer exec -T db pg_isready -h 127.0.0.1 -U postgres -d regional >/dev/null && break; sleep 1; done
+          importer exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'
           importer run --rm -T importer
           generation=$(cat "$root/generations/active")
           [[ "$generation" =~ ^[a-f0-9]{16}$ ]]

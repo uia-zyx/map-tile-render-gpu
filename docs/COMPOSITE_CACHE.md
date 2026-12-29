@@ -27,39 +27,11 @@ archived PNG members. They can demonstrate reuse without relying on network
 or machine-dependent elapsed times. Independent-layer ZIP behavior, admission,
 work/size limits, cancellation and partial archive reporting remain unchanged.
 
-## Saved PNG cache with parent PostGIS source cache
+## Saved PNG cache with a verified Tegola generation
 
-A saved Studio POST with no style/opacity/blending overrides uses the same
-bounded complete-PNG cache as saved GET, including maps with more than
-32 configured layers. Its cache key follows the selected visible source
-and mask dependencies, the exact source identities and persistent parent
-revisions, project/style/drawing revision, source epoch, and effective
-parent/query/disk cache policy. Process-local generation is an in-flight fence,
-not part of the restart-stable key; persisted source revisions handle invalidation. For mutable dependencies, the complete PNG's expiry cannot extend
-past the earliest valid source deadline. For a fully attested immutable generation or checked local TIFF revision, the finished image has its own disk TTL. A source clear and revision
-change revoke the old key even across process restart. Drafts, explicit
-fresh renders and partial or unverifiable source results are not admitted
-to this source-aware final cache. Active raster/MBTiles dependencies with
-untracked source identity remain conservatively uncached; supported, standalone local GeoTIFF/COG with the existing raw raster cache enabled is fenced by its exact canonical file revision (inode/device, length, mtime and ctime). Hidden raster
-layers no longer disable caching for unrelated active vector data.
+Saved composites use a restart-stable PNG key for the active immutable Tegola map, source/field/filter identity, style revision and selected visible/mask dependencies. The active generation is rechecked before accepting a final cache hit and before publishing a completed image. A missing, replaced, unverified or unsupported managed generation fails closed; no old generated vector cache or child SQL fallback is used. A direct unversioned external PostGIS source remains an explicit uncached input and does not acquire a persistent composite PNG identity.
 
-The example import publishes read-only full-snapshot regional schemas.
-The validated example entrypoint sets the immutable generation marker
-and active-pointer location. For exactly that regional catalog alias,
-DSN, generation schema and one of the three known OSM tables, an exact
-SQL-derived PNG can remain fresh for the configured final PNG cache TTL
-(regional default 86400 seconds), even after short-lived exact query bytes or
-parent blocks are evicted. The parent revision and active generation are
-checked at lookup and admission. No mutable source gets this extension. External mutable PostGIS sources keep their ordinary query
-deadline. An active-pointer mismatch disables final caching for the old
-generation. Stop/restart the renderer when changing an imported generation;
-manual external writes are not part of this immutable import contract.
-Explicit source refresh invalidates the corresponding lineage.
-
-## Exact PostGIS vector disk tier
-
-Regional examples enable `MAP_POSTGIS_EXACT_DISK=1` for launcher-attested immutable managed generation tables. It contains complete ordinary exact query GeoJSON (not rendered PNGs or generalized parents), independent directory and quota from parent blocks. Default `MAP_POSTGIS_EXACT_DISK_MAX_MIB=unlimited` removes the byte quota but requires actual POSIX filesystem space above `MAP_POSTGIS_EXACT_DISK_RESERVE_MIB=5120` plus the new entry. Low/unknown free space skips admission; never deletes user DB/project data. Maximum complete entry 32 MiB. Default unlimited mode uses direct sharded files and bounded recent verification metadata rather than a fixed entry-index limit; finite 16–16384 MiB quotas remain supported. Default managed exact TTL is `unlimited` (finite 1–86400s opt-in); generation/pointer/revision changes or explicit source refresh invalidate data. Unattested external mutable sources retain short RAM TTL and online reads. Parent cache may be off: the exact tier has its own persistent revision and source-clear fence; saved PNG identity includes both active persistent revisions. Complete source payloads may be recolored without SQL even when raw RAM quota cannot admit them; draft PNG and partial composites still never enter final PNG cache. Exact disk I/O is bounded, checksum/age/revision/active pointer checked. Corrupt/missing/expired entries fall back online. In DEBUG logs `composite_cache_lookup`/ `composite_cache_admission` report validated XYZ, a process-local salted key, reason, cache tier and TTL; `postgis_raw_cache_admission` includes quota use. Same tile/key in a continuous process can be compared without logging DSNs, SQL, properties or filesystem paths.
-
+Draft paint overrides, partial results and explicit frozen-source refresh are not cacheable; rejecting a frozen refresh must not evict an otherwise valid immutable final PNG. External vector/raster MBTiles and supported local GeoTIFF/COG retain their independent file revision checks. Raster-source caching and final PNG caching are separate from the single generated vector cache. See [Tegola native cache](TEGOLA_NATIVE_CACHE.md).
 
 ## Persistent complete PNG capacity and duplicate requests
 

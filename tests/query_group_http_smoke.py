@@ -27,7 +27,7 @@ def wms(b,path=P):
 def server(root,mode,manual=False,public=False,auto=False):
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     b=f'http://127.0.0.1:{port}'; env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
-    env.update(MAP_TILE_TEST_POSTGIS_DSN=DSN,MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_AI_ENABLE='0',MAP_POSTGIS_QUERY_CACHE_MODE=mode,MAP_POSTGIS_QUERY_CACHE_TTL_SECS='30',MAP_DISK_TILE_CACHE_MODE='off',MAP_POSTGIS_PARENT_ZOOM='off',MAP_MANUAL_SQL='1' if manual else '0',MAP_PUBLIC_VIEWER='1' if public else '0',MAP_POSTGIS_AUTO_BATCH='1' if auto else '0')
+    env.update(MAP_TILE_TEST_POSTGIS_DSN=DSN,MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_AI_ENABLE='0',MAP_DISK_TILE_CACHE_MODE='off',MAP_MANUAL_SQL='1' if manual else '0',MAP_PUBLIC_VIEWER='1' if public else '0',MAP_POSTGIS_AUTO_BATCH='1' if auto else '0')
     # Public viewer deliberately cannot start with project storage enabled.
     # Exercise its actual HTTP guard in a valid public configuration.
     if public:env.pop('MAP_PROJECTS_DIR')
@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory() as d:
     def install(b,p,data):
         r=obj(b,p,'POST',{'title':data['title'],'clone_configured':False})
         return obj(b,p,'PUT',data,r['revision'])
-    def stats(b,p=P):return obj(b,p+'/healthz')['postgis_query_cache']
+    def stats(b,p=P):return obj(b,p+'/healthz')['postgis_source']
     def count_native(table='query_group'):
         if len(sys.argv)<4:return None
         assert table in ('query_group','overview_polygons')
@@ -126,10 +126,10 @@ with tempfile.TemporaryDirectory() as d:
         edit=[{'id':'red','style':{'point':red,'radius':5,'feature_zoom':{'field':'category','default_range':[1,22],'categories':{'red':[0,22]}}}},{'id':'blue','style':{'point':blue,'radius':5,'feature_zoom':{'field':'category','default_range':[0,22],'categories':{}}}}]
         start=stats(b);assert shared(b,style=edit)==shared(b,'/api/projects/plain',edit);assert stats(b)['queries_completed']-start['queries_completed']==2
     with server(root,'read-write',manual=True) as b:
-        start=stats(b);assert shared(b)==raw;end=stats(b);assert end['queries_completed']-start['queries_completed']==1 and end['entries']==2,end
-        # Changed style but same query and bounds must reuse exact leaf partitions.
+        start=stats(b);assert shared(b)==raw;end=stats(b);assert end['queries_completed']-start['queries_completed']==1 and 'entries' not in end,end
+        # Changed style of a direct source repeats one bounded union; no raw leaf cache.
         edit=[{'id':'red','style':{'point':[0,1,0,1],'radius':5}},{'id':'blue'}]
-        start=stats(b);paint=shared(b,style=edit);color(paint,(-95,-25),(0,255,0,255));assert stats(b)['queries_completed']==start['queries_completed'],stats(b)
+        start=stats(b);paint=shared(b,style=edit);color(paint,(-95,-25),(0,255,0,255));assert stats(b)['queries_completed']==start['queries_completed']+1,stats(b)
         # SQL-WHERE preview uses metadata only, never raw SQL or a spatial SELECT.
         assert obj(b,P+'/available-sources')['manual_sql'] is True
         endpoint=P+'/manual-query/validate'
@@ -267,20 +267,20 @@ with tempfile.TemporaryDirectory() as d:
         if native is not None:assert count_native()-native==2
         # Root registered configured layers: common native simplification
         # batches; different tolerance falls back to two exact SQL queries.
-        start=obj(b,'/healthz')['postgis_query_cache'];native=count_native()
+        start=obj(b,'/healthz')['postgis_source'];native=count_native()
         assert call(b,root_uri)[1]==independent_root
-        end=obj(b,'/healthz')['postgis_query_cache']
+        end=obj(b,'/healthz')['postgis_source']
         assert end['queries_completed']-start['queries_completed']==1
         if native is not None:assert count_native()-native==1
         start=end;native=count_native()
         assert call(b,root_different)[1]==independent_root_diff
-        assert obj(b,'/healthz')['postgis_query_cache']['queries_completed']-start['queries_completed']==2
+        assert obj(b,'/healthz')['postgis_source']['queries_completed']-start['queries_completed']==2
         if native is not None:assert count_native()-native==2
         # Active coarse polygon threshold excludes batching; compare the
         # exact image with the same independent SQL/style path.
-        start=obj(b,'/healthz')['postgis_query_cache'];coarse_native=count_native('overview_polygons')
+        start=obj(b,'/healthz')['postgis_source'];coarse_native=count_native('overview_polygons')
         assert call(b,root_coarse)[1]==independent_coarse
-        cstats=obj(b,'/healthz')['postgis_query_cache']
+        cstats=obj(b,'/healthz')['postgis_source']
         assert cstats['queries_completed']-start['queries_completed']==2
         assert cstats['batch_queries_started']==start['batch_queries_started']
         if coarse_native is not None:assert count_native('overview_polygons')-coarse_native==2
@@ -315,11 +315,11 @@ with tempfile.TemporaryDirectory() as d:
     with server(root,'read-write',auto=True) as b:
         start=stats(b,ordinary_path);assert shared(b,ordinary_path)==independent
         end=stats(b,ordinary_path)
-        assert end['queries_completed']-start['queries_completed']==1 and end['entries']==2,end
+        assert end['queries_completed']-start['queries_completed']==1 and 'entries' not in end,end
         edited=[{'id':'red','style':{'point':[0,1,0,1],'radius':5}},{'id':'blue'}]
         start=end;green=shared(b,ordinary_path,edited)
         color(green,(-95,-25),(0,255,0,255))
-        assert stats(b,ordinary_path)['queries_completed']==start['queries_completed']
+        assert stats(b,ordinary_path)['queries_completed']==start['queries_completed']+1
         # Explicit fresh bypasses both reads and batching, preserving results.
         native=count_native();start=stats(b,ordinary_path)
         fresh=call(b,ordinary_path+'/composite/0/0/0.png','POST',{'layers':[{'id':'red'},{'id':'blue'}],
@@ -335,7 +335,7 @@ with tempfile.TemporaryDirectory() as d:
         assert updated==after and stats(b,ordinary_path)['queries_completed']-start['queries_completed']==1
     with server(root,'read-write',manual=True,public=True,auto=True) as b:
         assert obj(b,'/healthz')['public_viewer'] is True
-        assert obj(b,'/healthz')['postgis_query_cache']['auto_batch'] is False
+        assert obj(b,'/healthz')['postgis_source']['auto_batch'] is False
         call(b,P+'/manual-query/validate','POST',{'source_alias':'source','sql':'SELECT * FROM map_tile_test.query_group'},want=403)
     print('MANUAL SQL-WHERE PASS: explicit private opt-in, disabled/public rejected, validated CTE typed predicate, hostile SQL blocked, no caller SQL execution or project mutation, native grouped rendering')
     print('QUERY GROUP PASS: native shared SQL, exact independent PNG/WMS, typed NULL/group predicates, source confinement, dense fallback, cache partitions and group filter invalidation')

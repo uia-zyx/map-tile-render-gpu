@@ -46,15 +46,6 @@ mod request_guard;
 mod source_cache;
 #[path = "cache/scene_cache.rs"]
 mod scene_cache;
-#[path = "cache/parent_vector_cache.rs"]
-mod parent_vector_cache;
-#[cfg(feature="packed-parent-cache")]
-#[path = "cache/parent_packed.rs"]
-mod parent_packed;
-#[path = "cache/parent_native_geos.rs"]
-mod parent_native_geos;
-#[path = "cache/parent_vector_disk.rs"]
-mod parent_vector_disk;
 #[path = "api/terrain.rs"]
 mod terrain;
 #[path = "cache/tile_cache.rs"]
@@ -250,7 +241,6 @@ struct App {
     disk_tiles: Option<disk_tile_cache::Binding>,
     cache: Mutex<TilePngCache>,
     source_cache: Arc<source_cache::SourceCache>,
-    source_cache_budget: Arc<CacheBudget>,
     source_identities: Vec<Option<source_cache::SourceIdentity>>,
     diagnostics:diagnostics::DiagnosticStore,
 }
@@ -568,13 +558,12 @@ impl App {
         let disk_cache=disk_tile_cache::DiskCache::configured(config_path,public_viewer)?;
         let disk_write_only=!public_viewer&&std::env::var("MAP_DISK_TILE_CACHE_MODE").is_ok_and(|v|v=="write");
         let cache_bytes = (if public_viewer { 16 } else { 64 }) * tile_cache::MIB;
-        let (source_cache,source_cache_budget)=source_cache::SourceCache::configured()?;
+        let source_cache=source_cache::SourceCache::configured()?;
         Ok(Self {
             disk_cache,
             disk_write_only,
             disk_tiles:None,
             source_cache,
-            source_cache_budget,
             source_identities,
             diagnostics:diagnostics::DiagnosticStore::default(),
             project_slug: None,
@@ -658,13 +647,13 @@ impl App {
                 vector_mbtiles::verify_revision(l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?,settings).map_err(fail)?;
             }
         }
-        let tegola_source=l.dsn.is_some()&&tegola_live::selected(self);
+        let tegola_source=l.dsn.is_some()&&(tegola_live::selected(self)||source_cache::managed_regional_candidate(l));
         if tegola_source{tegola_live::active(self)?.verify(self).map_err(|_|tegola_live::unavailable())?;}
         let key = tile_cache::Key::Layer(id, tile, gpu);
         let cache_started=std::time::Instant::now();
         // Each independent raw-source cache must bypass the older unversioned
         // layer PNG. A pure-vector project with neither cache still uses it.
-        let source_cached=tegola_source||self.source_cache.parent.affects_render(self)
+        let source_cached=l.dsn.is_some()
             || (matches!(l.cfg.kind,Kind::Raster|Kind::Hillshade)&&l.cfg.raster_mbtiles.is_none()&&map_tile_render_gpu::raster_cache::configured());
         if style.is_none() && !source_cached {
             let mut cache=self.cache.lock().unwrap();
@@ -787,7 +776,6 @@ impl App {
                     let layer_id=l.cfg.id.clone();
                     let backend=if gpu{self.backend.clone()}else{"cpu".to_owned()};
                     let blocking_started=std::time::Instant::now();
-                    let scene_cache=self.source_cache.clone();
                     let result=tokio::task::spawn_blocking(move || -> Result<Arc<Vec<u8>>> {
                         let _permit = permit;
                         let geometry_started=std::time::Instant::now();
@@ -796,7 +784,7 @@ impl App {
                             None => {
                                 let payload=dynamic.context("missing dynamic vector source")?;
                                 if overlay.is_some(){Arc::new(merge_drawing_scene(Scene::new(payload.into_json()?)?,overlay.as_ref())?)}
-                                else{scene_cache.scenes.prepare(payload,!fresh)?.0}
+                                else{payload.prepare()?.0}
                             },
                         };
                         let (mut base, mut geometry_style) = (None, s.clone());
@@ -920,7 +908,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     let style_features=serde_json::json!({"linked_styles":true,"project_palettes":true,"style_expressions":true,"raster_display":true,"symbol_passes":true,"polygon_fills":true,"labels":true,"curved_labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"blend_modes":map_tile_render_gpu::blend::BlendMode::ALL,"vector_mvt":mvt::enabled(),"aggregate_vector_mvt":mvt::aggregate_enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_grade":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS});
-    let mut health=serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"tegola_cache":tegola_live::status(&s),"full_vector_archive":full_vector_native::stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":style_features});
+    let mut health=serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_source":s.source_cache.stats(),"tegola_cache":tegola_live::status(&s),"full_vector_archive":full_vector_native::stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":style_features});
     health["render_admission"] = admission::snapshot();
     health["postgis_pool"] = map_tile_render_gpu::postgis_pool_snapshot();
     Json(health)
@@ -1087,18 +1075,7 @@ pub(crate) async fn run() -> Result<()> {
     // already prepares configured label faces; other outlines are lazy.
     let font_count = labels::available_fonts().len();
     tracing::info!(target: "map_tile_render_gpu", font_count, backend=%app.backend,adapter=?app.adapter,software=app.software,layers=app.layers.len(),"map renderer ready");
-    // Print the effective cache controls, independent of final draft-PNG
-    // cache status. No credentials, project contents or SQL are logged.
-    let cache_status=app.source_cache.stats();
-    tracing::info!(target: "map_tile_render_gpu",
-        postgis_query_cache_mode=%cache_status["mode"],
-        query_cache_ttl_seconds=%cache_status["ttl_seconds"],
-        query_cache_scope_bytes=%cache_status["max_bytes_per_scope"],
-        parent_enabled=%cache_status["parent"]["enabled"],
-        parent_zoom=%cache_status["parent"]["parent_zoom"],
-        parent_max_zoom=%cache_status["parent"]["max_zoom"],
-        "PostGIS source cache; draft style overrides bypass final PNG cache"
-    );
+    tracing::info!(target:"map_tile_render_gpu", "Tegola is the only generated vector cache; direct external sources are uncached");
     let catalog_router = catalog::router(app.catalog.clone());
     let pattern_router = pattern::router(app.patterns.clone());
     let project_store = map_tile_render_gpu::project::ProjectStore::from_env()?;
@@ -1108,7 +1085,8 @@ pub(crate) async fn run() -> Result<()> {
     if std::env::var("MAP_EXAMPLE_SEED_PRESETS").as_deref() == Ok("1") {
         live_projects::seed_example_presets(project_store.clone(), app.clone()).await?;
     }
-    let project_router = live_projects::router(project_store.clone(), app.clone());
+    let default_project=live_projects::seed_tegola_example(project_store.clone(),app.clone()).await;
+    let project_router = live_projects::router_with_default(project_store.clone(), app.clone(),default_project);
     let router = Router::new()
         .route("/docs", get(docs))
         .route("/healthz", get(health))

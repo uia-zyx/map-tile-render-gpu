@@ -137,39 +137,6 @@ jobs:
           CREATE INDEX parsed_geom_idx ON map_tile_test.parsed_features USING gist (geom);
           CREATE TABLE map_tile_test.restricted_diagnostics (id text PRIMARY KEY,geom geometry(Point,3857) NOT NULL);
           INSERT INTO map_tile_test.restricted_diagnostics VALUES ('private-fixture',ST_SetSRID(ST_MakePoint(0,0),3857));
-          -- Small native-geometry fixture for hierarchical source reuse; no new
-          -- importer indexes. Dense/ambiguous blocks must fall back to SQL.
-          CREATE TABLE map_tile_test.parent_base (id text,name text,tags jsonb,geom geometry(Point,3857));
-          INSERT INTO map_tile_test.parent_base VALUES
-            ('a','Тула','{"class":"base"}',ST_Transform(ST_SetSRID(ST_MakePoint(37.603,54.203),4326),3857)),
-            ('b','Берег','{"class":"detail"}',ST_Transform(ST_SetSRID(ST_MakePoint(37.6031,54.2031),4326),3857)),
-            ('c','Лес','{"class":3}',ST_Transform(ST_SetSRID(ST_MakePoint(37.60308,54.20312),4326),3857));
-          CREATE TABLE map_tile_test.parent_detail AS SELECT id,name,tags,geom FROM map_tile_test.parent_base WHERE id='b';
-          CREATE TABLE map_tile_test.parent_wgs84 AS SELECT id,name,tags,ST_Transform(geom,4326)::geometry(Point,4326) AS geom FROM map_tile_test.parent_base;
-          CREATE TABLE map_tile_test.parent_cross (id text,geom geometry(LineString,3857));
-          INSERT INTO map_tile_test.parent_cross VALUES ('road',ST_Transform(ST_GeomFromText('LINESTRING(37.50 54.2031,37.71 54.2031)',4326),3857));
-          -- Exact original 2D topology: crossing line/polygon, holes and
-          -- multi-geometries; the enclosing donut must NOT match the child.
-          CREATE TABLE map_tile_test.parent_geom (id text,geom geometry(Geometry,3857));
-          INSERT INTO map_tile_test.parent_geom SELECT id,ST_Transform(ST_GeomFromText(wkt,4326),3857) FROM (VALUES
-            ('road','LINESTRING(37.50 54.2031,37.71 54.2031)'),
-            ('cross_poly','POLYGON((37.59 54.195,37.615 54.195,37.615 54.211,37.59 54.211,37.59 54.195),(37.6029 54.2029,37.6029 54.2033,37.6032 54.2033,37.6032 54.2029,37.6029 54.2029))'),
-            ('donut','POLYGON((37.58 54.19,37.63 54.19,37.63 54.22,37.58 54.22,37.58 54.19),(37.592 54.195,37.592 54.211,37.614 54.211,37.614 54.195,37.592 54.195))'),
-            ('multi','MULTIPOLYGON(((37.6028 54.2028,37.603 54.2028,37.603 54.2030,37.6028 54.2030,37.6028 54.2028)),((37.62 54.215,37.625 54.215,37.625 54.218,37.62 54.218,37.62 54.215)))'),
-            ('multi_line','MULTILINESTRING((37.59 54.20335,37.62 54.20335),(37.62 54.215,37.625 54.218))')
-          ) AS f(id,wkt);
-          CREATE TABLE map_tile_test.parent_geom4326 AS SELECT id,ST_Transform(geom,4326)::geometry(Geometry,4326) AS geom FROM map_tile_test.parent_geom;
-          CREATE TABLE map_tile_test.parent_near (id text,geom geometry(LineString,3857));
-          -- z18 x158453 y83917, 1200 px padded native west bound. This line
-          -- is inside by 0.1 mm, but not inside the conservative 1 mm inner.
-          INSERT INTO map_tile_test.parent_near VALUES
-            ('boundary',ST_GeomFromText('LINESTRING(4185127.945912647 7208000,4185127.945912647 7209400)',3857)),
-            ('visible',ST_Transform(ST_GeomFromText('LINESTRING(37.50 54.2031,37.71 54.2031)',4326),3857));
-          CREATE TABLE map_tile_test.parent_invalid (id text,geom geometry(Polygon,3857));
-          INSERT INTO map_tile_test.parent_invalid VALUES ('bowtie',ST_Transform(ST_GeomFromText('POLYGON((37.6028 54.2028,37.6034 54.2034,37.6028 54.2034,37.6034 54.2028,37.6028 54.2028))',4326),3857));
-          CREATE TABLE map_tile_test.parent_dense (id text,geom geometry(Point,3857));
-          INSERT INTO map_tile_test.parent_dense SELECT 'dense-'||i,ST_Transform(ST_SetSRID(ST_MakePoint(37.56,54.20),4326),3857) FROM generate_series(1,8001)i;
-          INSERT INTO map_tile_test.parent_dense VALUES ('target',ST_Transform(ST_SetSRID(ST_MakePoint(37.6031,54.2031),4326),3857));
           -- Visible polygon and 20,001 off-screen polygons inside old 1200px halo.
           CREATE TABLE map_tile_test.halo_dense_poly (id text, category text, geom geometry(Polygon,3857) NOT NULL);
           INSERT INTO map_tile_test.halo_dense_poly SELECT 'off-'||i,'far',ST_Transform(ST_MakeEnvelope(37.608,54.2030,37.60801,54.20301,4326),3857) FROM generate_series(1,20001)i;
@@ -192,7 +159,7 @@ jobs:
           GRANT SELECT ON map_tile_test.snapshot_lines,map_tile_test.snapshot_areas,map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.zoom_features,map_tile_test.zoom_literal,map_tile_test.inspect_places,map_tile_test.parsed_features,map_tile_test.wkb_mixed,map_tile_test.wkb_z,map_tile_test.wkb_dense,map_tile_test.wkb_dense_lines,map_tile_test.wkb_large_polygon TO map_reader;
           GRANT SELECT ON map_tile_test.overview_perf_polygon,map_tile_test.overview_perf_line TO map_reader;
           GRANT SELECT ON public.pg_stat_statements,map_tile_test.query_group TO map_reader;
-          GRANT SELECT ON map_tile_test.halo_dense_poly,map_tile_test.byte_dense_lines,map_tile_test.parent_base,map_tile_test.parent_detail,map_tile_test.parent_wgs84,map_tile_test.parent_cross,map_tile_test.parent_dense,map_tile_test.parent_geom,map_tile_test.parent_geom4326,map_tile_test.parent_near,map_tile_test.parent_invalid TO map_reader;
+          GRANT SELECT ON map_tile_test.halo_dense_poly,map_tile_test.byte_dense_lines TO map_reader;
           SQL
           export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"
           cargo test --locked sources::tests::postgis_integration_if_configured -- --nocapture
@@ -202,26 +169,14 @@ jobs:
           cargo test --locked sources::tests::postgis_large_ordinary_real_fixture_if_configured -- --nocapture
           cargo test --locked sources::tests::postgis_bbox_plan_real_fixture_if_configured -- --nocapture
           cargo test --locked sources::tests::postgis_coarse_extent_real_fixture_if_configured -- --nocapture
-          cargo test --locked parent_vector_cache::coverage_tests::native_geometry_predicate_real_if_configured -- --nocapture
           cargo test --locked catalog::tests::metadata_and_preview_real_readonly_fixture_if_configured -- --nocapture
           cargo test --locked live_projects::tests::project_catalog_real_readonly_fixture_if_configured -- --nocapture
-          MAP_TILE_TEST_PG_STAT_STATEMENTS=1 MAP_POSTGIS_QUERY_CACHE_TTL_SECS=30 cargo test --locked live_projects::tests::postgis_query_cache_real_readonly_fixture_if_configured -- --nocapture
           cargo build --locked --features ai-provider
           /usr/bin/python3 tests/query_group_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser" "$container"
           /usr/bin/python3 tests/overview_extent_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/overview_dense_screen_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/postgis_zoom_http_smoke.py target/debug/map-tile-render-gpu
-          /usr/bin/python3 tests/postgis_parent_cache_http_smoke.py target/debug/map-tile-render-gpu "$container"
-          /usr/bin/python3 tests/postgis_parent_background_drain_http_smoke.py target/debug/map-tile-render-gpu "$container"
-          /usr/bin/python3 tests/postgis_managed_density_ledger_http_smoke.py target/debug/map-tile-render-gpu "$container"
-          /usr/bin/python3 tests/postgis_viewport_anchors_http_smoke.py target/debug/map-tile-render-gpu "$container"
-          /usr/bin/python3 tests/postgis_descendant_warm_http_smoke.py target/debug/map-tile-render-gpu "$container"
-          /usr/bin/python3 tests/postgis_exact_child_warm_http_smoke.py target/debug/map-tile-render-gpu "$container"
-          /usr/bin/python3 tests/postgis_scene_cache_http_smoke.py target/debug/map-tile-render-gpu "$container"
-          /usr/bin/python3 tests/postgis_parent_multiband_http_smoke.py target/debug/map-tile-render-gpu "$container"
-          /usr/bin/python3 tests/postgis_parent_demand_http_smoke.py target/debug/map-tile-render-gpu "$container"
-          /usr/bin/python3 tests/postgis_region_reuse_http_smoke.py target/debug/map-tile-render-gpu "$container"
-          /usr/bin/python3 tests/postgis_interactive_hotfix_http_smoke.py target/debug/map-tile-render-gpu "$container"
+          /usr/bin/python3 tests/tegola_required_http_smoke.py target/debug/map-tile-render-gpu "$container"
           /usr/bin/python3 tests/observability_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/wmts_http_smoke.py target/debug/map-tile-render-gpu --postgis
           /usr/bin/python3 tests/project_ai_http_smoke.py target/debug/map-tile-render-gpu
@@ -249,7 +204,6 @@ jobs:
           /usr/bin/python3 tests/raster_source_cache_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_connect_retry_http_smoke.py target/debug/map-tile-render-gpu
           /usr/bin/python3 tests/postgis_pool_http_smoke.py target/debug/map-tile-render-gpu
-          /usr/bin/python3 tests/postgis_disk_query_cache_smoke.py target/debug/map-tile-render-gpu
           before_drawing=$(docker exec "$container" psql -XAt -U postgres -d map_test -c "SELECT md5(string_agg(id||':'||encode(ST_AsEWKB(geom),'hex'),',' ORDER BY id)) FROM map_tile_test.places;")
           /usr/bin/python3 tests/hybrid_drawings_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/workspace-browser"
           after_drawing=$(docker exec "$container" psql -XAt -U postgres -d map_test -c "SELECT md5(string_agg(id||':'||encode(ST_AsEWKB(geom),'hex'),',' ORDER BY id)) FROM map_tile_test.places;")
@@ -372,8 +326,7 @@ jobs:
       - run: |
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
           curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["backend"]=="cpu" and not x["hardware_confirmed"]'
-          curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin)["postgis_query_cache"]["parent"]; assert not p["enabled"] and not p["disk"].get("packed_enabled",False); print("PACKED_AUTO_GENERIC_OFF_PASS")'
-          curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; v=json.load(sys.stdin)["postgis_query_cache"]["parent"]["local_geos_version"]; assert v and v[0]==3 and 11<=v[1]<=14; print("Docker native GEOS C API:",v)'
+          curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin); assert "postgis_query_cache" not in p and not p["tegola_cache"]["available"]; assert p["postgis_source"]["provider"]=="direct_or_tegola"'
           curl -fsS localhost:8080/ai/style/status | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["feature_compiled"] and not x["enabled"]'
           docker compose exec -T renderer sh -c 'test -w /app/projects && test -w /app/store/symbols && test -w /app/store/cache && command -v glxinfo'
           # Exercise the actual final image entrypoint as the configured
@@ -431,32 +384,11 @@ jobs:
           curl -fsS --cacert "$RUNNER_TEMP/rustmap-local-ca.crt" https://localhost:8443/healthz >/dev/null
           "${dc[@]}" exec -T https cat /data/caddy/pki/authorities/local/root.crt | cmp - "$RUNNER_TEMP/rustmap-local-ca.crt"
           python3 tools/start_renderer.py --https --stop
-      - name: Actual automatic packed Compose build and explicit disable
+      - name: Tegola is the only generated vector cache in the Compose configuration
         shell: bash
         run: |
           set -euo pipefail
-          export MAP_UID=$(id -u) MAP_GID=$(id -g)
-          export MAP_POSTGIS_PARENT_ZOOM=1,4,8,12,14,18
-          export MAP_POSTGIS_PARENT_INTERACTIVE_POLICY=strict
-          export MAP_POSTGIS_QUERY_CACHE_EPOCH=packed-compose-proof
-          export MAP_POSTGIS_PARENT_DISK_DIR=/app/store/cache/packed-compose-proof
-          export MAP_POSTGIS_PARENT_DISK_MAX_MIB=unlimited
-          # Explicitly disabled build must reject a forced runtime without the codec.
-          export MAP_POSTGIS_PARENT_PACKED=0
-          docker compose --profile cpu build renderer-cpu
-          if timeout 30s docker compose --profile cpu run --rm --no-deps -T -e MAP_POSTGIS_PARENT_PACKED=1 renderer-cpu > "$RUNNER_TEMP/packed-disabled-proof.log" 2>&1; then
-            echo "Unexpected startup using default non-packed build"; exit 1
-          fi
-          grep -q 'experimental packed pages require feature' "$RUNNER_TEMP/packed-disabled-proof.log"
-          unset MAP_POSTGIS_PARENT_PACKED
-          docker compose --profile cpu build renderer-cpu
-          docker compose --profile cpu up -d --no-deps --force-recreate renderer-cpu
-          for i in {1..30}; do curl -fsS localhost:8080/healthz >/dev/null && break; sleep 1; done
-          curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin)["postgis_query_cache"]["parent"]; assert p["disk"]["packed_enabled"] and p["interactive_policy"]=="strict" and p["strict_anchor"]==14; print("PACKED_COMPOSE_AUTO_PASS")'
-          export MAP_POSTGIS_PARENT_PACKED=0
-          docker compose --profile cpu up -d --no-deps --no-build --force-recreate renderer-cpu
-          for i in {1..30}; do curl -fsS localhost:8080/healthz >/dev/null && break; sleep 1; done
-          curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin)["postgis_query_cache"]["parent"]; assert not p["disk"]["packed_enabled"] and p["interactive_policy"]=="strict" and p["strict_anchor"]==14; print("PACKED_COMPOSE_OPT_OUT_PASS")'
+          docker compose --profile '*' config --format json | python3 -c 'import json,sys; p=json.load(sys.stdin)["services"]; assert all(not any(k.startswith(("MAP_POSTGIS_PARENT_","MAP_POSTGIS_EXACT_","MAP_POSTGIS_QUERY_CACHE_","MAP_POSTGIS_SCENE_CACHE_")) for k in (v.get("environment") or {})) for n,v in p.items() if n.startswith("renderer")); assert all("MAP_TEGOLA_ACTIVATION" in (v.get("environment") or {}) for n,v in p.items() if n.startswith("renderer")); print("TEGOLA_ONLY_COMPOSE_CONFIG_PASS")'
       - if: always()
         run: docker compose --profile '*' down
   osm-example:

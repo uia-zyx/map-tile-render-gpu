@@ -25,7 +25,11 @@ O=20037508.342789244
 center=(37.62,54.19)
 cx=O*center[0]/180;cy=O*math.asinh(math.tan(math.radians(center[1])))/math.pi
 
+from tegola_regional_gate import RegionalGate
+gate=RegionalGate(base)
 def request(path,body=None,method=None):
+    if body is not None and path.startswith("/api/projects/") and path.count("/")==3:gate.invalidate(path)
+    gate.before_render(path)
     raw=None if body is None else json.dumps(body).encode()
     req=urllib.request.Request(base+path,data=raw,method=method or ('GET' if raw is None else 'POST'),
                                headers={'Content-Type':'application/json'})
@@ -293,3 +297,5 @@ else:
 (out/'soviet-style-evidence.json').write_text(json.dumps(evidence,indent=2))
 assert {k:js(prefix(k))['active'] for k in originals}==originals
 print('SOVIET CIVIL REAL PASS:',dem_arg,'DEM; 8 matched actual map PNGs, exact native parity, actual wetland count',wetland['count'],'and stored projects unchanged.')
+
+gate.verify_no_direct()

@@ -15,7 +15,7 @@ class Server:
         self.base=f'http://127.0.0.1:{port}';self.log=out/(name+'.log');self.offset=0
         env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_REGION_DSN'}
         env.update(MAP_CONFIG=str(config),MAP_RENDERER='cpu',MAP_CPU_THREADS='4',MAP_CPU_PROFILE='1',
-                   MAP_POSTGIS_QUERY_CACHE_TTL_SECS='0',MAP_POSTGIS_POOL='0' if name=='baseline' else '1',
+                   MAP_POSTGIS_POOL='0' if name=='baseline' else '1',
                    MAP_BIND=f'127.0.0.1:{port}',MAP_PROJECTS_DIR=str(out/(name+'-projects')),
                    MAP_PATTERNS_DIR=str(out/(name+'-symbols')),RUST_LOG='info')
         self.stream=self.log.open('wb')

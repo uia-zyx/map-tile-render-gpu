@@ -381,7 +381,7 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  let managed=source_cache::managed_regional_generation(first);
  let permit_points=std::env::var("MAP_TEGOLA_EXACT_POINT_PREVIEW").as_deref()==Ok("1");let attested_point_domain=if permit_points{managed.as_deref().and_then(managed_point_domain)}else{None};
  let revisions=external_revisions()?;let policy=public_fields()?;
- let data_revision=if let Some(g)=managed.as_ref(){g.clone()}else if source_cache::managed_regional_source(first).is_some(){plan.issues.push(Issue{id:first.cfg.id.clone(),reason:"stale_managed_generation"});return Ok(plan)}
+ let data_revision=if let Some(g)=managed.as_ref(){g.clone()}else if source_cache::managed_regional_candidate(first){let reason=if source_cache::managed_regional_source(first).is_some(){"stale_managed_generation"}else{"managed_generation_verification_required"};plan.issues.push(Issue{id:first.cfg.id.clone(),reason});return Ok(plan)}
   else if let Some(r)=revisions.get(source){r.clone()}else{plan.issues.push(Issue{id:first.cfg.id.clone(),reason:"external_data_revision_required"});return Ok(plan)};
  // Authorization scope, not raw credentials. This opaque digest stays in
  // private bundle; HTTP summary only contains generated map id.
@@ -492,7 +492,7 @@ async fn execute(s:Service,k:String,r:Request,persist:bool)->ApiResult<Response>
   let Some(bundle)=plan.bundle else{return Ok(no_store((StatusCode::UNPROCESSABLE_ENTITY,Json(summary)).into_response()))};
   let _lock=s.snapshots.lock().await;
   if s.store.active_revision(&k).map_err(fail)?.as_deref()!=Some(r.revision.as_str()){return Err(revision_conflict())}
-  if app.layers.iter().any(|l|source_cache::managed_regional_source(l).is_some()&&source_cache::managed_regional_generation(l).is_none()){return Err(revision_conflict())}
+  if app.layers.iter().any(|l|source_cache::managed_regional_candidate(l)&&source_cache::managed_regional_generation(l).is_none()){return Err(revision_conflict())}
   let key=k.clone();let req=r.clone();
   tokio::task::spawn_blocking(move||publish(&key,&req,&bundle)).await.map_err(|e|fail(e.into()))?.map_err(|_|bad("private Tegola compilation storage unavailable or generation differs"))?;
   summary["state"]=json!("compiled");summary["active"]=json!(false);

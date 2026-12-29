@@ -18,7 +18,12 @@ assert all(isinstance(d["count"],int) and d["count"]>=0 and bool(d["sample"])==(
 O=20037508.342789244
 key="ci-soviet-point-marks";P="/api/projects/"+key
 
+from tegola_regional_gate import RegionalGate
+gate=RegionalGate(base) if id_column=="id" else None
 def req(path,method="GET",body=None):
+    if gate is not None:
+        if body is not None and path.startswith("/api/projects/") and path.count("/")==3:gate.invalidate(path)
+        gate.before_render(path)
     r=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),method=method,headers={"Content-Type":"application/json"})
     try:
         with urllib.request.urlopen(r,timeout=180) as res:return res.read()
@@ -111,3 +116,5 @@ sheet.save(out/"historical-point-symbols-comparison.png")
 (out/"historical-point-evidence.json").write_text(json.dumps({"classes":evidence,"note":"Actual imported tagged nodes; absent classes untouched. Magnified silhouettes shown over neutral dark backdrop. Before is prior Soviet dot paint on the same row (local/detail layers were disabled by default). Exact native shared WMS parity."},indent=2))
 assert {k:js("/api/projects/"+k)["active"] for k in originals}==originals
 print("HISTORICAL POINT REAL PASS:",len(pairs),"actual distinct civilian class renders, transparent margins, white alpha silhouette, exact WMS/XYZ; absent classes counted, existing projects unchanged.")
+
+if gate:gate.verify_no_direct()

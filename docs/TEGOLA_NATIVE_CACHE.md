@@ -47,11 +47,9 @@ parent bytes under a higher XYZ coordinate, as that moves the geometry.
   promise pixel-identical rendering or lossless original SQL equivalence.
 - Current native security caps: 2 MiB compressed/raw input, 8 MiB expanded/decoded
   representation, 20,000 MVT features, 250,000 vertices. Dense source tiles may reject;
-  this adapter does not replace the strict lossless parent cache automatically.
+  these limits remain enforced for the single generated vector cache; unsupported requests fail closed, not through an alternative parent cache.
 - The direct Rust API supports CPU and existing explicit Vulkan/CUDA SDK backends.
-  Server project selection, persistent producer IPC, other language bindings and the
-  project UI require separate integration; no GPU or complete world validation is
-  implied by a CPU fixture.
+  Server selection and persistent producer IPC use the same validated cache; no GPU or complete world validation is implied by a CPU fixture.
 
 Tegola file adapter contract: official v0.21.2
 [`cache.Key.String`](https://github.com/go-spatial/tegola/blob/v0.21.2/cache/cache.go),
@@ -92,3 +90,9 @@ This is an isolated native API; wiring it into Studio's live project renderer
 and MapLibre route is separate work. The native producer is a persistent Go
 worker on Unix, not a Tegola HTTP service. Direct warm file/SDK rendering is
 platform-neutral subject to local filesystem support.
+
+### Existing saved projects and PostgreSQL geometry
+
+The saved project schema, IDs, filters, paint, history, imported PBF and database are not rewritten to adopt Tegola. An operator can plan and activate a compatible saved revision against the existing attested database, without another OSM import. A new source/filter revision requires an explicit new cache generation; unsupported geometry or style receives a diagnostic reason. Old generated vector-cache preferences/files are ignored and never cleaned automatically. A historical reserved `regional` source in plain `map_region` is still managed but cannot be verified as an immutable generation; activation requires explicit validated data revision, never a hidden direct query. A separately authorized external catalog alias is unaffected. Final PNG, raster caches and generic MBTiles/archive input support remain separate.
+
+For cold PostgreSQL tiles, spatial predicates, transformation, source-side simplification, membership, clipping and MVT quantization run through native PostGIS SQL under the compiled source contract. Rust validates and decodes the same persisted PBF, then prepares visual paint/labels and rasterizes on the selected renderer; these visual operations are not a second database geometry cache. A verified warm tile reads from the Tegola file cache, without SQL. Limits and quantization remain explicit; not every original native geometry operation can be reconstructed from clipped MVT.

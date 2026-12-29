@@ -1,6 +1,6 @@
 // Actual managed OSM PBF -> PostGIS project, through the real built React/CDP UI.
 import assert from 'node:assert/strict';import {spawn,spawnSync} from 'node:child_process';
-import {mkdtemp,readFile,mkdir,writeFile,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';
+import {mkdtemp,readFile,mkdir,writeFile,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';import {fileURLToPath} from 'node:url';
 const [base,output]=process.argv.slice(2);assert.ok(base&&output);await mkdir(output,{recursive:true});
 const project='/api/projects/source-groups';const create=await fetch(base+project,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:'Managed OSM source groups',clone_configured:true})});assert.ok(create.ok,await create.text());
 const active=await (await fetch(base+project)).json(),inputs=await (await fetch(base+project+'/available-sources')).json();assert.ok(active.applied&&active.active.sources.length>30);
@@ -9,6 +9,8 @@ const papers=inputs.configured.filter(l=>['paper-color','paper-background'].incl
 const leaves=active.active.nodes.flatMap(function visit(n){return n.kind==='group'?n.children.flatMap(visit):[n]});const aliases=active.active.sources;
 const counts=Object.fromEntries(physical.map(([sid,schema,table,col])=>{const equivalent=inputs.catalog.sources.find(s=>s.id===sid).tables.filter(t=>t.schema===schema&&t.table===table&&t.geometry_column===col).map(t=>t.id);const ids=new Set(aliases.filter(a=>a.kind==='catalog'?a.source_id===sid&&equivalent.includes(a.table_id):inputs.configured.some(l=>l.id===a.layer_id&&l.source_id===sid&&equivalent.includes(l.table_id))).map(a=>a.id));return [table,{aliases:ids.size,layers:leaves.filter(n=>ids.has(n.source_id)).length}]}));
 assert.ok(Object.values(counts).every(c=>c.aliases>0&&c.layers>0));assert.ok(counts.planet_osm_polygon.aliases>5&&counts.planet_osm_line.aliases>5);
+function activateFull(path){const run=spawnSync('python3',[fileURLToPath(new URL('../examples/tegola_regional_gate.py',import.meta.url)),base,path],{stdio:'inherit'});assert.equal(run.status,0,'full real regional Tegola activation');}
+activateFull(project);
 const chrome=process.env.CHROME_PATH||['google-chrome','google-chrome-stable','chromium'].map(n=>spawnSync('which',[n],{encoding:'utf8'}).stdout.trim()).find(Boolean);assert.ok(chrome);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));async function wait(fn,label,ms=30000){let last;const end=Date.now()+ms;while(Date.now()<end){try{if(await fn())return}catch(e){last=e}await sleep(150)}throw Error('Timed out: '+label+' '+(last?.message??''));}
 const profile=await mkdtemp(join(tmpdir(),'managed-source-groups-'));const child=spawn(chrome,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe']});let socket,stderr='';child.stderr.on('data',d=>{stderr=(stderr+d.toString()).slice(-4000)});
@@ -26,7 +28,7 @@ try{
  const polygon=group('planet_osm_polygon');await click(polygon+' .structure-node');await until(`document.querySelector(${JSON.stringify(polygon+' .data-source-info')})?.textContent.includes('planet_osm_polygon') && !!document.querySelector(${JSON.stringify(polygon+' .source-attributes li')})`,'actual table, geometry and field schema');assert.ok(await ev(`document.querySelector(${JSON.stringify(polygon+' .data-source-info')}).textContent.includes('EPSG:3857')`));
  await click(polygon+' .source-field-list summary');await click(polygon+' .source-dependents summary');assert.equal(await ev(`document.querySelectorAll(${JSON.stringify(polygon+' [data-dependent-layer]')}).length`),counts.planet_osm_polygon.layers);await shot('managed-polygon-fields-and-style-dependents');
  const alias=await ev(`document.querySelector(${JSON.stringify(polygon+' select[aria-label="Привязка для операций"]')}).value`);const dep=leaves.find(n=>n.source_id===alias);assert.ok(dep);
- const cache=await ev(`Array.from(document.querySelectorAll(${JSON.stringify(polygon+' button')})).find(b=>b.textContent.includes('Кеш PostGIS'))?.click()??true`);assert.ok(cache);await until('document.querySelector("#live-vector-cache")?.open===true && !!document.querySelector("[data-testid=project-query-cache] select")','actual PostGIS cache inspector for selected binding');assert.equal(await ev('document.querySelector("[data-testid=project-query-cache] select").value'),dep.id);await shot('managed-context-cache');
+ assert.ok(await ev(`!Array.from(document.querySelectorAll(${JSON.stringify(polygon+' button')})).some(b=>b.textContent.includes('Кеш PostGIS'))`));await shot('managed-context-no-legacy-cache');
  await ev('document.querySelector(".data-generated-section").scrollIntoView({block:"center"});true');await click('.data-generated-section summary');assert.equal(await ev('document.querySelector(".data-generated-section [data-source-physical-kind=generated]").dataset.sourceLayerCount'),'2');await shot('managed-paper-generated-separate');
  // Actual dependent navigation, preserving the original configured alias and filter.
  await ev(`document.querySelector(${JSON.stringify(polygon+' .structure-node')}).scrollIntoView({block:'center'});true`);const dependent=polygon+' [data-dependent-layer='+JSON.stringify(dep.id)+'] button';await click(dependent);await until('!!document.querySelector(".workspace-map .selected-title")','dependent thematic layer opens in Map');await click('.workspace-nav > button[title="Данные"]');await checkCounts();
@@ -35,17 +37,16 @@ try{
  console.log('ACTUAL MANAGED OSM PHYSICAL SOURCE UI PASS',counts,'separate paper, original aliases/filter revision unchanged');
 }catch(e){console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await sleep(200);await rm(profile,{recursive:true,force:true});}
 
-// Actual currently shipped regional base and Soviet preset coverage. A plan
-// may legitimately be blocked by precision/style/profile; never call that
-// full support or activate it. Every omitted native leaf must be identified.
+// Full actual regional base and Soviet preset coverage is a blocking gate.
+// Never omit an unsupported native leaf or call a blocked plan success.
 async function tegolaCoverage(path,label,head,draft){
- const response=await fetch(base+path+'/tegola/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:head,cache_maxzoom:14})});
+ const response=await fetch(base+path+'/tegola/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:head,cache_maxzoom:22})});
  const raw=await response.text();assert.ok(response.ok,raw);const plan=JSON.parse(raw);
  const all=draft.nodes.flatMap(function visit(n){return n.kind==='group'?n.children.flatMap(visit):[n]});
  assert.equal(plan.postgis_leaves+plan.native_passthrough.length,all.length);
  assert.ok(Array.isArray(plan.issues)&&Array.isArray(plan.maplibre_unsupported)&&plan.active===false);
  assert.ok(plan.issues.every(x=>typeof x.id==='string'&&typeof x.reason==='string'&&(x.id==='project'||all.some(n=>n.id===x.id))));
- assert.ok(plan.compile_ready||plan.issues.length>0,'blocked compiler must explain actual layers');
+ assert.ok(plan.compile_ready&&plan.issues.length===0,'full compiler must cover all actual layers');
  await writeFile(join(output,'tegola-'+label+'-coverage.json'),JSON.stringify({realStyleLeaves:all.length,plan},null,2));
  console.log('ACTUAL REGIONAL TEGOLA COVERAGE',label,'leaves',all.length,'postgis',plan.postgis_leaves,'exact groups',plan.query_groups,'blocked',plan.issues.length,'maplibre incompatible',plan.maplibre_unsupported.length);
 }
@@ -54,4 +55,4 @@ const soviet='/api/projects/tegola-audit-soviet';
 const preset=await fetch(base+soviet,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:'Tegola actual Soviet coverage',preset:'soviet-civil'})});
 assert.ok(preset.ok,await preset.text());
 const sovietActive=await (await fetch(base+soviet)).json();assert.ok(sovietActive.applied&&sovietActive.revision);
-await tegolaCoverage(soviet,'soviet',sovietActive.revision,sovietActive.active);
+await tegolaCoverage(soviet,'soviet',sovietActive.revision,sovietActive.active);activateFull(soviet);

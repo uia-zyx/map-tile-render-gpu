@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory() as d:
     (root/'config.json').write_text(json.dumps({'renderer':'cpu','view':{'lon':0,'lat':0,'zoom':8},'layers':layers,'catalog':{'sources':[{'id':'fixture','title':'Fixture','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':tables}],'trees':trees}}))
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_TILE_TEST_POSTGIS_DSN'}
-    env.update(MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_CONFIG=str(root/'config.json'),MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_AI_ENABLE='0',MAP_POSTGIS_PARENT_ZOOM='off',MAP_POSTGIS_QUERY_CACHE_MODE='off',MAP_DISK_TILE_CACHE_MODE='off')
+    env.update(MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_CONFIG=str(root/'config.json'),MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_AI_ENABLE='0',MAP_DISK_TILE_CACHE_MODE='off')
     with (root/'server.log').open('w+') as log:
         proc=subprocess.Popen([str(BIN)],cwd=root,env=env,stdout=log,stderr=log)
         try:

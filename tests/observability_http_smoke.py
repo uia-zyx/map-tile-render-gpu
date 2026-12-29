@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as work:
     cfg=root/"cfg.json";cfg.write_text(json.dumps(config))
     def run(level,fmt,count):
         p=port();base=f"http://127.0.0.1:{p}"
-        env={**os.environ,"MAP_CONFIG":str(cfg),"MAP_RENDERER":"cpu","MAP_BIND":f"127.0.0.1:{p}","MAP_LOG_LEVEL":level,"MAP_LOG_FORMAT":fmt,"MAP_POSTGIS_QUERY_CACHE_TTL_SECS":"30","MAP_POSTGIS_POOL":"1"}
+        env={**os.environ,"MAP_CONFIG":str(cfg),"MAP_RENDERER":"cpu","MAP_BIND":f"127.0.0.1:{p}","MAP_LOG_LEVEL":level,"MAP_LOG_FORMAT":fmt,"MAP_POSTGIS_POOL":"1"}
         env.pop("RUST_LOG",None)
         log=root/f"{level}-{fmt}.log"
         with log.open("wb") as stream:
@@ -119,7 +119,7 @@ with tempfile.TemporaryDirectory() as work:
             assert any(r.get("stage")=="postgis_connect" and r.get("outcome")=="reused" for r in records(ids["fresh"]))
             assert any(r.get("stage")=="postgis_pool_reset" and r.get("outcome")=="ok" for r in records(ids["fresh"]))
             assert {"geometry","rasterize","labels_symbols","png_encode"}<=stages(ids["individual"]),stages(ids["individual"])
-            assert any(r.get("cache")=="hit" and r.get("status")==200 for r in records(ids["warm"]))
+            assert any(r.get("stage")=="postgis_source" and r.get("outcome")=="direct_uncached" for r in records(ids["warm"]))
             assert any(r.get("error_class")=="missing_relation" and r.get("layer")=="missing" for r in records(ids["failed"]))
             assert any(r.get("stage")=="postgis_source" and r.get("outcome")=="error" and r.get("layer")=="missing" for r in records(ids["failed"]))
             assert any(r.get("status")==422 and r.get("message")=="request_complete" for r in records(ids["failed"]))

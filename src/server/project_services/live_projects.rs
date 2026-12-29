@@ -2,10 +2,11 @@
 //! multi-user authorization. Configured data aliases are shared read-only;
 //! render snapshots and cache namespaces are independent per project.
 use super::*;
+use anyhow::{anyhow,ensure};
 use axum::extract::Form;
 use map_tile_render_gpu::{
     catalog::FilterExpr,
-    project::{ProjectDraft, ProjectNode, ProjectSource, ProjectStore, ProjectView,ParentCacheMode,DrawingGeometry,valid_drawing_id,RevisionConflict,expected_header,valid_revision,project_history_enabled},
+    project::{ProjectDraft, ProjectNode, ProjectSource, ProjectStore, ProjectView,DrawingGeometry,valid_drawing_id,RevisionConflict,expected_header,valid_revision,project_history_enabled},
 };
 use serde_json::{json, Value};
 use std::io::Read;
@@ -21,6 +22,7 @@ struct Projects {
     store: ProjectStore,
     snapshots: AsyncMutex<LruCache<String, Shared>>,
     cache_budget: Arc<CacheBudget>,
+    default_project: Option<String>,
 }
 fn slug(k: &str) -> ApiResult<()> {
     if k.is_empty()
@@ -510,16 +512,11 @@ fn build(
     // has its OWN private LRU: equal layer identifiers cannot leak tile bytes.
     let source_identities = source_cache::source_identities(&layers)?;
     let source_cache=base.source_cache.fork();
-    // A malformed local preference must not stop rendering: retain ordinary
-    // raw pages and allow the operator to repair the preference in settings.
-    let mode=store.parent_cache_mode(k).unwrap_or(ParentCacheMode::Standard);
-    source_cache.parent.set_packed_mode(mode);
     Ok(Arc::new(App {
         disk_cache:base.disk_cache.clone(),
         disk_write_only:base.disk_write_only,
         disk_tiles:None,
         source_cache,
-        source_cache_budget: base.source_cache_budget.clone(),
         source_identities,
         diagnostics:diagnostics::DiagnosticStore::default(),
         tegola:None,
@@ -648,7 +645,6 @@ impl Projects {
                 }
             }
         }
-        app.source_cache.parent.reconcile(&app);
         if tracing::enabled!(target:super::observability::TARGET,tracing::Level::DEBUG){
             let previous_scope_id=cache.peek(key).and_then(|a|a.disk_tiles.as_ref()).map_or(0,|d|d.diagnostic_scope());
             let scope_id=app.disk_tiles.as_ref().map_or(0,|d|d.diagnostic_scope());
@@ -743,7 +739,6 @@ async fn change_drawing(s:Service,k:String,change:DrawingChange)->ApiResult<Json
     // immutable PostGIS query/parent data can cross this local drawing edit.
     let mut app=app;
     if let Some(previous)=cache.peek(&k){if let Some(owned)=Arc::get_mut(&mut app){owned.source_cache=previous.source_cache.clone();}}
-    app.source_cache.parent.reconcile(&app);
     cache.put(k,app);
     Ok(Json(value))
 }
@@ -775,9 +770,14 @@ async fn list(State(s): State<Service>) -> ApiResult<Json<Value>> {
         .await
         .map_err(|e| fail(e.into()))?
         .map_err(fail)?;
-    Ok(Json(
-        json!({"enabled":true,"projects":items.into_iter().map(|(id,title)|json!({"id":id,"title":title})).collect::<Vec<_>>(),"presets":builtin::available(&s.base)}),
-    ))
+    // Default navigation is advertised only for a verified current binding.
+    // Merely saving a project, or opting into the worker, is not readiness.
+    let default_project=if let Some(key)=s.default_project.as_ref(){
+        match s.get(key).await{
+            Ok(app) if compatible_tegola_ready(&app)=>Some(key.clone()),_=>None,
+        }
+    }else{None};
+    Ok(Json(json!({"enabled":true,"projects":items.into_iter().map(|(id,title)|json!({"id":id,"title":title})).collect::<Vec<_>>(),"presets":builtin::available(&s.base),"default_project":default_project})))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1007,51 +1007,7 @@ async fn scoped_health(
 ) -> ApiResult<Json<Value>> {
     let app=s.get(&k).await?;
     let mut health=super::health(State(app.clone())).await.0;
-    health["cache_mode"]=cache_mode_status(&app);
     Ok(Json(health))
-}
-fn cache_mode_status(app:&Shared)->Value{
-    let managed=app.layers.iter().any(|l|super::source_cache::managed_regional_generation(l).is_some());
-    app.source_cache.parent.packed_status(managed)
-}
-async fn scoped_cache_mode(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Response>{
-    let app=s.get(&k).await?;
-    Ok(no_store(Json(cache_mode_status(&app)).into_response()))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CacheModeRequest{mode:ParentCacheMode}
-async fn scoped_cache_mode_set(State(s):State<Service>,AxPath(k):AxPath<String>,Json(req):Json<CacheModeRequest>)->ApiResult<Response>{
-    if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"cache mode settings disabled".into()));}
-    let _=s.get(&k).await?;
-    // Serialize this preference change with project activation/eviction.
-    let mut snapshots=s.snapshots.lock().await;
-    let app=snapshots.get(&k).cloned().ok_or_else(||ApiError(StatusCode::CONFLICT,"project changed; retry".into()))?;
-    if req.mode==ParentCacheMode::Compact&&cache_mode_status(&app)["available"]!=true{
-        return Err(ApiError(StatusCode::CONFLICT,"packed cache requires an enabled feature and managed strict parent disk".into()));
-    }
-    let store=s.store.clone();let key=k.clone();let mode=req.mode;
-    tokio::task::spawn_blocking(move||store.set_parent_cache_mode(&key,mode)).await.map_err(|e|fail(e.into()))?.map_err(fail)?;
-    app.source_cache.parent.set_packed_mode(mode);
-    Ok(no_store(Json(cache_mode_status(&app)).into_response()))
-}
-async fn scoped_query_cache_clear(State(s):State<Service>,AxPath((k,id)):AxPath<(String,String)>)->ApiResult<Response>{
-    if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"query cache management disabled".into()));}
-    let app=s.get(&k).await?;
-    let idx=*app.ids.get(&id).ok_or_else(||ApiError(StatusCode::NOT_FOUND,"unknown project layer".into()))?;
-    let identity=app.source_identities[idx].ok_or_else(||bad("selected layer has no PostGIS source"))?;
-    let parents=app.source_cache.parent.invalidate(&app,identity).await.map_err(fail)?;
-    let removed=app.source_cache.invalidate_source(identity);
-    // External/mutable sources without parent lineage still use the legacy
-    // scoped PNG key; a globally enabled managed-exact disk must not leave
-    // those old PNGs addressable after a user-confirmed source refresh.
-    if !app.source_cache.parent.enabled()&&(!app.source_cache.parent.exact_enabled()||super::source_cache::managed_regional_source(&app.layers[idx]).is_none()){
-        if let Some(binding)=app.disk_tiles.as_ref(){
-            let (_,failed)=binding.clear().await.ok_or_else(||ApiError(StatusCode::SERVICE_UNAVAILABLE,"persistent cache busy; retry".into()))?;
-            if failed>0{return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"persistent cache clear incomplete; retry".into()));}
-        }
-    }
-    Ok(no_store(Json(json!({"removed":removed,"parent_blocks_removed":parents,"complete":true})).into_response()))
 }
 async fn scoped_disk_cache_clear(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Response>{
     if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"disk cache management disabled".into()));}
@@ -1314,10 +1270,12 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
         base,
         snapshots: AsyncMutex::new(LruCache::new(NonZeroUsize::new(RESIDENT).unwrap())),
         cache_budget: CacheBudget::new(tile_cache::ALL_PROJECT_BYTES),
+        default_project: None,
     };
     for preset in builtin::Preset::LEGACY {
         let key = format!("example-{}", preset.slug());
         if let Some((mut existing,revision)) = service.store.read_active_revision(&key)? {
+            if tegola_example_enabled(){continue;}
             // Refresh only the known example's immutable bundled catalog.
             // Legacy digest references and custom project styles remain intact.
             if let Some(path) = service.store.optional_pattern_root(&key)? {
@@ -1368,6 +1326,83 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
         }
     }
     Ok(())
+}
+
+// Fresh regional installations get a deliberately named basic vector map,
+// not an approximation silently substituted for the full topographic styles.
+const TEGOLA_EXAMPLE_PROJECT:&str="example-tegola-base";
+fn tegola_example_enabled()->bool{std::env::var("MAP_TEGOLA_EXAMPLE_BOOTSTRAP").as_deref()==Ok("1")}
+fn compatible_tegola_ready(app:&Shared)->bool{
+    let status=super::tegola_live::status(app);
+    status["available"]==true&&status["maplibre_unsupported"].as_array().is_some_and(|v|v.is_empty())
+}
+fn tegola_example_draft(base:&Shared)->Result<ProjectDraft>{
+    // A finite documented profile, not all stock style leaves. Retain the
+    // original bound SQL predicates, source zoom ranges/order, and source
+    // type. No point assets, labels, masks, terrain or hidden paint conversion.
+    const IDS:&[&str]=&["overview-landuse","landuse","rural-settlement","overview-green","green","overview-forest","forest","overview-water","water","overview-coastline","coastline","buildings","minor-roads","paths","overview-secondary-roads","secondary-roads","overview-major-roads","major-roads","overview-railways","railways","overview-streams","streams","overview-places","places"];
+    let mut sources=Vec::new();let mut nodes=Vec::new();
+    for layer in &base.layers{
+        let c=&layer.cfg;if !IDS.contains(&c.id.as_str()){continue;}
+        ensure!(source_cache::managed_regional_generation(layer).is_some(),"example source is not an attested managed regional table");
+        let binding=layer.catalog_leaf.as_ref().context("missing configured regional source")?;
+        let mut style=Style{generalize:false,fill:[0.;4],stroke:[0.;4],point:[0.;4],width:0.,radius:0.,..Default::default()};
+        match binding.table.table.as_str(){
+            "planet_osm_polygon"=>{style.fill=match c.id.as_str(){"landuse"|"overview-landuse"=>[0.91,0.87,0.76,1.],"rural-settlement"=>[0.91,0.84,0.69,1.],"buildings"=>[0.36,0.34,0.31,1.],"forest"|"overview-forest"=>[0.48,0.69,0.44,1.],"water"|"overview-water"=>[0.53,0.78,0.88,1.],_=>[0.68,0.80,0.54,1.]};}
+            "planet_osm_line"=>{style.stroke=match c.id.as_str(){"overview-major-roads"|"major-roads"=>[0.95,0.57,0.27,1.],"overview-secondary-roads"|"secondary-roads"=>[0.94,0.72,0.38,1.],"overview-coastline"|"coastline"|"overview-streams"|"streams"=>[0.27,0.58,0.73,1.],"overview-railways"|"railways"=>[0.32,0.32,0.32,1.],_=>[0.64,0.58,0.49,1.]};style.width=match c.id.as_str(){"overview-major-roads"|"major-roads"=>2.8,"overview-secondary-roads"|"secondary-roads"=>2.,_=>1.2};}
+            "planet_osm_point"=>{style.point=[0.35,0.24,0.20,1.];style.radius=3.;}
+            _=>bail!("unexpected regional geometry table"),
+        }
+        sources.push(ProjectSource::Configured{id:c.id.clone(),layer_id:c.id.clone()});
+        nodes.push(ProjectNode::Layer{id:c.id.clone(),title:c.title.clone(),source_id:c.id.clone(),style,style_ref:None,hillshade:None,raster_display:None,filter:None,visible:true,opacity:1.,blend_mode:BlendMode::default(),min_zoom:c.min_zoom,max_zoom:c.max_zoom,min_scale_denominator:c.min_scale_denominator,max_scale_denominator:c.max_scale_denominator});
+    }
+    ensure!(nodes.len()==IDS.len(),"configured regional catalogue lacks required basic vector leaves");
+    let base_view=base.view.context("regional source view required")?;
+    let draft=ProjectDraft{title:"Tegola · Базовая векторная карта / Basic vector map".into(),view:Some(ProjectView{lon:base_view.lon,lat:base_view.lat,zoom:base_view.zoom.clamp(14,17)}),sources,nodes,style_library:vec![],palettes:vec![]};
+    draft.validate()?;Ok(draft)
+}
+fn tegola_example_probe(view:&ProjectView)->Result<Tile>{
+    let xy=map_tile_render_gpu::tile::project(&[view.lon,view.lat])?;let origin=map_tile_render_gpu::tile::ORIGIN;
+    let z=view.zoom.clamp(14,17);let n=(1u32<<z) as f64;
+    Tile::new(z,(((xy[0]+origin)/(2.*origin)*n).floor().clamp(0.,n-1.)) as u32,(((origin-xy[1])/(2.*origin)*n).floor().clamp(0.,n-1.)) as u32)
+}
+/// Native startup, after imported generation attestation and ordinary project
+/// setup, before serving default navigation. No HTTP-to-self, shell polling,
+/// SQL fallback, or reimport. A pre-existing saved project is never changed.
+pub(super) async fn seed_tegola_example(store:ProjectStore,base:Shared)->Option<String>{
+    if !tegola_example_enabled()||!store.enabled()||request_guard::public_viewer_enabled(){return None;}
+    async fn attempt(store:ProjectStore,base:Shared)->Result<Option<String>>{
+        let key=TEGOLA_EXAMPLE_PROJECT;
+        let service=Arc::new(Projects{store,base,snapshots:AsyncMutex::new(LruCache::new(NonZeroUsize::new(RESIDENT).unwrap())),cache_budget:CacheBudget::new(tile_cache::ALL_PROJECT_BYTES),default_project:None});
+        let (draft,revision)=if let Some((existing,revision))=service.store.read_active_revision(key)?{
+            // No migration or regeneration of already saved user data.
+            let app=service.get(key).await.map_err(|_|anyhow!("saved example unavailable"))?;
+            if !compatible_tegola_ready(&app){return Ok(None);}
+            (existing,revision.context("saved example revision required")?)
+        }else{
+            ensure!(cfg!(target_os="linux")&&std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1"),"Tegola example worker not enabled");
+            let draft=tegola_example_draft(&service.base)?;let value=service.activate(key,draft.clone(),true,None).await.map_err(|_|anyhow!("example project save failed"))?;
+            let revision=value["revision"].as_str().context("example project revision unavailable")?.to_owned();
+            let probe=tegola_example_probe(draft.view.as_ref().context("example viewport")?)?;
+            let request=tegola_compile::manager::ActivateRequest{revision:revision.clone(),cache_maxzoom:22,probe:Some([u32::from(probe.z),probe.x,probe.y]),allow_quantized_preview:true,offline_only:false};
+            let response=tegola_compile::manager::activate(State(service.clone()),AxPath(key.into()),Json(request)).await.map_err(|_|anyhow!("example Tegola readiness failed"))?;
+            ensure!(response.status().is_success(),"example Tegola compiler/readiness rejected the basic profile");
+            (draft,revision)
+        };
+        let app=service.get(key).await.map_err(|_|anyhow!("activated example unavailable"))?;
+        ensure!(compatible_tegola_ready(&app)&&service.store.active_revision(key)?.as_deref()==Some(revision.as_str()),"example generation not verified");
+        let probe=tegola_example_probe(draft.view.as_ref().context("example viewport")?)?;
+        let ids=app.layers.iter().filter(|l|l.cfg.visible&&l.cfg.opacity>0.).map(|l|l.cfg.id.clone()).collect::<Vec<_>>();
+        let opt=composite::SharedOptions::parse(ids.len(),None,None).map_err(|_|anyhow!("example layer budget"))?;
+        let (png,_)=tokio::time::timeout(std::time::Duration::from_secs(30),composite::saved_composite_png(&app,probe,&ids,&opt,app.use_gpu(None).map_err(|_|anyhow!("example renderer unavailable"))?)).await.context("example PNG readiness deadline")?.map_err(|_|anyhow!("example PNG readiness failed"))?;
+        ensure!(png.starts_with(b"\x89PNG\r\n\x1a\n"),"example renderer did not return PNG");
+        tracing::info!(target:"map_tile_render_gpu::live_projects",project=key,zoom=probe.z,layer_count=ids.len(),"verified fresh Tegola example PNG and vector cache");
+        Ok(Some(key.into()))
+    }
+    match attempt(store,base).await{
+        Ok(v)=>v,
+        Err(_)=>{tracing::warn!(target:"map_tile_render_gpu::live_projects","Tegola example startup readiness failed; no default project advertised; saved data preserved");None}
+    }
 }
 
 async fn scoped_dem_import(
@@ -1427,11 +1462,15 @@ async fn scoped_tegola_tilejson(State(s):State<Service>,AxPath(k):AxPath<String>
 }
 
 pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
+    router_with_default(store,base,None)
+}
+pub(super) fn router_with_default(store:ProjectStore,base:Shared,default_project:Option<String>)->Router{
     let s = Arc::new(Projects {
         store,
         base,
         snapshots: AsyncMutex::new(LruCache::new(NonZeroUsize::new(RESIDENT).unwrap())),
         cache_budget: CacheBudget::new(tile_cache::ALL_PROJECT_BYTES),
+        default_project,
     });
     Router::new()
         .route("/api/projects", get(list))
@@ -1461,9 +1500,7 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         .route("/api/projects/{slug}/vector-snapshot",get(full_snapshot_status).post(full_snapshot_start).layer(DefaultBodyLimit::max(16*1024)))
         .route("/api/projects/{slug}/vector-snapshot/cancel",post(full_snapshot_cancel))
         .route("/api/projects/{slug}/healthz", get(scoped_health))
-        .route("/api/projects/{slug}/cache/mode",get(scoped_cache_mode).post(scoped_cache_mode_set).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects/{slug}/cache/clear", post(scoped_disk_cache_clear))
-        .route("/api/projects/{slug}/query-cache/clear/{id}", post(scoped_query_cache_clear))
         .route("/api/projects/{slug}/sources", get(scoped_sources))
         .route(
             "/api/projects/{slug}/available-sources",
@@ -2086,28 +2123,6 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn project_cache_mode_is_independent_persisted_and_capability_checked(){
-        let dir=tempfile::tempdir().unwrap();
-        let base=setup(&dir).await;let root=dir.path().join("projects");
-        let store=ProjectStore::new(Some(root.clone())).unwrap();let routes=router(store.clone(),base.clone());
-        for key in ["one","two"]{
-            let path=format!("/api/projects/{key}");
-            assert_eq!(call(&routes,"POST",&path,Some(json!({"title":key,"clone_configured":true}))).await.0,StatusCode::OK);
-        }
-        let path="/api/projects/one/cache/mode";
-        let (st,raw)=call(&routes,"GET",path,None).await;assert_eq!(st,StatusCode::OK);
-        let mode=value(&raw);assert_eq!(mode["requested"],"inherit");assert_eq!(mode["effective"],"standard");assert_eq!(mode["available"],false);
-        assert_eq!(call(&routes,"POST",path,Some(json!({"mode":"compact"}))).await.0,StatusCode::CONFLICT);
-        assert_eq!(call(&routes,"POST",path,Some(json!({"mode":"standard","surprise":1}))).await.0,StatusCode::UNPROCESSABLE_ENTITY);
-        let (st,raw)=call(&routes,"POST",path,Some(json!({"mode":"standard"}))).await;assert_eq!(st,StatusCode::OK);assert_eq!(value(&raw)["requested"],"standard");
-        assert_eq!(store.parent_cache_mode("one").unwrap(),ParentCacheMode::Standard);
-        assert_eq!(store.parent_cache_mode("two").unwrap(),ParentCacheMode::Inherit);
-        drop(routes);
-        let restarted=router(ProjectStore::new(Some(root)).unwrap(),base);
-        let (st,raw)=call(&restarted,"GET","/api/projects/one/healthz",None).await;assert_eq!(st,StatusCode::OK);assert_eq!(value(&raw)["cache_mode"]["requested"],"standard");
-        let (st,raw)=call(&restarted,"POST",path,Some(json!({"mode":"inherit"}))).await;assert_eq!(st,StatusCode::OK);assert_eq!(value(&raw)["requested"],"inherit");
-    }
-    #[tokio::test]
     async fn isolated_active_styles_tiles_wms_zip_and_restart() {
         let dir = tempfile::tempdir().unwrap();
         let base = setup(&dir).await;
@@ -2395,302 +2410,7 @@ mod tests {
         );
         assert_eq!(read_tile(&app, "a").await, [255, 0, 0, 255]);
     }
-    #[tokio::test]
-    async fn postgis_query_cache_real_readonly_fixture_if_configured() {
-        if std::env::var("MAP_TILE_TEST_POSTGIS_DSN").is_err() {
-            eprintln!("No MAP_TILE_TEST_POSTGIS_DSN: real query cache check skipped");
-            return;
-        }
-        async fn spatial_calls(client: &Option<tokio_postgres::Client>) -> Option<i64> {
-            if let Some(client) = client {
-                let row=client.query_one("SELECT COALESCE(sum(calls),0)::bigint FROM public.pg_stat_statements WHERE dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()) AND userid=(current_user::regrole)::oid AND query ~ $1 AND query LIKE $2",
-                    &[&"WITH search AS (NOT )?MATERIALIZED",&"%\"map_tile_test\".\"places\"%"]).await.unwrap();
-                Some(row.get(0))
-            } else {
-                None
-            }
-        }
-        let stats_client = if std::env::var("MAP_TILE_TEST_PG_STAT_STATEMENTS")
-            .ok()
-            .as_deref()
-            == Some("1")
-        {
-            let (client, connection) = tokio_postgres::connect(
-                &std::env::var("MAP_TILE_TEST_POSTGIS_DSN").unwrap(),
-                tokio_postgres::NoTls,
-            )
-            .await
-            .unwrap();
-            tokio::spawn(async move {
-                let _ = connection.await;
-            });
-            Some(client)
-        } else {
-            None
-        };
-        let count_before = spatial_calls(&stats_client).await;
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config.json");
-        std::fs::write(&config,json!({
-            "renderer":"cpu","layers":[],
-            "catalog":{"sources":[{"id":"fixture","title":"Read-only fixture","dsn_env":"MAP_TILE_TEST_POSTGIS_DSN",
-            "tables":[{"id":"places","schema":"map_tile_test","table":"places","geometry_column":"geom"}]}]}
-        }).to_string()).unwrap();
-        let mut base = App::new(&config).await.unwrap();
-        base.source_cache=base.source_cache.without_auto_batch_for_test();
-        let base=Arc::new(base);
-        assert!(!base.source_cache.ttl().is_zero());
-        let routes = router(
-            ProjectStore::new(Some(dir.path().join("projects"))).unwrap(),
-            base,
-        );
-        let draft = json!({"title":"cache-test","sources":[{"kind":"catalog","id":"source","source_id":"fixture","table_id":"places"}],
-            "nodes":[
-            {"kind":"layer","id":"a","title":"A","source_id":"source","filter":{"op":"eq","column":"id","value":"A"},"style":{"point":[1,0,0,1],"radius":6}},
-            {"kind":"layer","id":"b","title":"B","source_id":"source","filter":{"op":"eq","column":"id","value":"A"},"style":{"point":[0,1,0,1],"radius":6}},
-            {"kind":"layer","id":"c","title":"C","source_id":"source","filter":{"op":"eq","column":"id","value":"B"},"style":{"point":[0,0,1,1],"radius":6}}]});
-        let mut cached_pngs = Vec::new();
-        for slug in ["first", "second"] {
-            let scope_before = spatial_calls(&stats_client).await;
-            let path = format!("/api/projects/{slug}");
-            assert_eq!(
-                call(
-                    &routes,
-                    "POST",
-                    &path,
-                    Some(json!({"title":slug,"clone_configured":false}))
-                )
-                .await
-                .0,
-                StatusCode::OK
-            );
-            assert_eq!(
-                call(&routes, "PUT", &path, Some(draft.clone())).await.0,
-                StatusCode::OK
-            );
-            let uri =
-                format!("{path}/composite/0/0/0.png?layers=a,b,c&priorities=0,1,2&renderer=cpu");
-            let (st, raw) = call(&routes, "GET", &uri, None).await;
-            assert_eq!(st, StatusCode::OK);
-            if slug == "first" {
-                cached_pngs.push(raw.clone());
-            }
-            assert!(image::load_from_memory(&raw)
-                .unwrap()
-                .to_rgba8()
-                .pixels()
-                .any(|p| p[3] > 0));
-            let (st, raw) = call(&routes, "GET", &format!("{path}/healthz"), None).await;
-            assert_eq!(st, StatusCode::OK);
-            let m = value(&raw)["postgis_query_cache"].clone();
-            assert_eq!(m["queries_completed"], 2, "{m}");
-            assert_eq!(m["queries_started"], 2, "{m}");
-            assert_eq!(m["hits"], 1, "{m}");
-            // Distinct composite key -> rerender through source cache, not PNG cache.
-            let (st, second_png) = call(
-                &routes,
-                "GET",
-                &format!("{path}/composite/0/0/0.png?layers=a,b,c&priorities=1,0,2&renderer=cpu"),
-                None,
-            )
-            .await;
-            assert_eq!(st, StatusCode::OK);
-            let (_, raw) = call(&routes, "GET", &format!("{path}/healthz"), None).await;
-            let m = value(&raw)["postgis_query_cache"].clone();
-            assert_eq!(m["queries_completed"], 2, "{m}");
-            assert_eq!(m["hits"], 4, "{m}");
-            if slug == "first" {
-                cached_pngs.push(second_png);
-            }
-            if let Some(before) = scope_before {
-                let count = spatial_calls(&stats_client).await.unwrap() - before;
-                assert_eq!(
-                    count, 2,
-                    "actual cached spatial SELECT count for an exact query-pair"
-                );
-                eprintln!("pg_stat_statements cached query-pair {slug}: {count}");
-            }
-            eprintln!("real PostGIS query cache scope {slug}: {m}");
-        }
-        // A saved style revision discards PNGs, not exact source-query values.
-        let path = "/api/projects/first";
-        let mut styled=draft.clone();
-        styled["nodes"][0]["style"]["point"]=json!([1,1,0,1]);
-        assert_eq!(call(&routes,"PUT",path,Some(styled.clone())).await.0,StatusCode::OK);
-        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
-        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"],2);
-        let single=format!("{path}/composite/0/0/0.png?layers=a&renderer=cpu");
-        let (st,paint)=call(&routes,"GET",&single,None).await;
-        assert_eq!(st,StatusCode::OK);
-        assert!(image::load_from_memory(&paint).unwrap().to_rgba8().pixels().any(|p|p.0==[255,255,0,255]));
-        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
-        let stats=value(&raw)["postgis_query_cache"].clone();
-        assert_eq!(stats["queries_completed"],2,"style-only revision executed SQL: {stats}");
-        assert_eq!(stats["hits"],5);
-        // A new effective filter is a new query even for the same source.
-        styled["nodes"][0]["filter"]=json!({"op":"eq","column":"id","value":"C"});
-        assert_eq!(call(&routes,"PUT",path,Some(styled.clone())).await.0,StatusCode::OK);
-        let (st,empty)=call(&routes,"GET",&single,None).await;
-        assert_eq!(st,StatusCode::OK);
-        assert!(image::load_from_memory(&empty).unwrap().to_rgba8().pixels().all(|p|p[3]==0));
-        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
-        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"],3);
-        // Explicit fresh must query despite a present result and preserve exact PNG.
-        let (st,fresh)=call(&routes,"POST",&format!("{path}/composite/0/0/0.png"),Some(json!({"layers":[{"id":"a"}],"renderer":"cpu","recover_sources":true,"fresh":true}))).await;
-        assert_eq!(st,StatusCode::OK);assert_eq!(fresh,empty);
-        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
-        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"],4);
-        // Different project source alias must not reuse bytes even for the same table.
-        styled["sources"].as_array_mut().unwrap().push(json!({"kind":"catalog","id":"other","source_id":"fixture","table_id":"places"}));
-        styled["nodes"][0]["source_id"]=json!("other");
-        assert_eq!(call(&routes,"PUT",path,Some(styled.clone())).await.0,StatusCode::OK);
-        assert_eq!(call(&routes,"GET",&single,None).await.1,empty);
-        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
-        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"],5);
-        assert_eq!(value(&raw)["postgis_query_cache"]["entries"],4);
-        let (st,raw)=call(&routes,"POST",&format!("{path}/query-cache/clear/a"),Some(json!({}))).await;
-        assert_eq!(st,StatusCode::OK);assert_eq!(value(&raw)["removed"],1);
-        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
-        assert_eq!(value(&raw)["postgis_query_cache"]["entries"],3);
-        // Reset only PNG cache by reactivation. Other-source bytes were removed,
-        // old-source and other-project query bytes remain isolated and available.
-        styled["title"]=json!("after targeted query clear");
-        assert_eq!(call(&routes,"PUT",path,Some(styled)).await.0,StatusCode::OK);
-        assert_eq!(call(&routes,"GET",&single,None).await.1,empty);
-        let (_,raw)=call(&routes,"GET",&format!("{path}/healthz"),None).await;
-        assert_eq!(value(&raw)["postgis_query_cache"]["queries_completed"],6);
-        let (_,raw)=call(&routes,"GET","/api/projects/second/healthz",None).await;
-        assert_eq!(value(&raw)["postgis_query_cache"]["entries"],2);
-        eprintln!("QUERY CACHE STYLE/REVISION/FRESH/FILTER/SOURCE INVALIDATION PASS");
-        // Unknown but syntactically valid column fails at the DB metadata gate.
-        // Repeat failures must make two actual attempts, not cache errors.
-        let broken = "/api/projects/broken";
-        assert_eq!(
-            call(
-                &routes,
-                "POST",
-                broken,
-                Some(json!({"title":"broken","clone_configured":false}))
-            )
-            .await
-            .0,
-            StatusCode::OK
-        );
-        let mut bad = draft.clone();
-        bad["nodes"][0]["filter"] = json!({"op":"eq","column":"not_existing","value":"A"});
-        bad["nodes"].as_array_mut().unwrap().truncate(1);
-        assert_eq!(
-            call(&routes, "PUT", broken, Some(bad)).await.0,
-            StatusCode::OK
-        );
-        for _ in 0..2 {
-            assert_ne!(
-                call(
-                    &routes,
-                    "GET",
-                    &format!("{broken}/composite/0/0/0.png?layers=a&renderer=cpu"),
-                    None
-                )
-                .await
-                .0,
-                StatusCode::OK
-            );
-        }
-        let (_, raw) = call(&routes, "GET", &format!("{broken}/healthz"), None).await;
-        let m = value(&raw)["postgis_query_cache"].clone();
-        assert_eq!(m["queries_started"], 2, "{m}");
-        assert_eq!(m["queries_completed"], 0, "{m}");
-        assert_eq!(m["query_failures"], 2, "{m}");
-        assert_eq!(m["hits"], 0, "{m}");
-        let cached_end = spatial_calls(&stats_client).await;
-        // Exact same SQL and two distinct render keys with TTL=0, preserving the
-        // normal composed-PNG cache. A real uncached request pair executes six
-        // spatial queries instead of the two from the cached scope above.
-        let mut no_cache = App::new(&config).await.unwrap();
-        no_cache.source_cache = source_cache::SourceCache::new(
-            std::time::Duration::ZERO,
-            no_cache.source_cache_budget.clone(),
-        );
-        let disabled = router(
-            ProjectStore::new(Some(dir.path().join("disabled-projects"))).unwrap(),
-            Arc::new(no_cache),
-        );
-        let off = "/api/projects/off";
-        assert_eq!(
-            call(
-                &disabled,
-                "POST",
-                off,
-                Some(json!({"title":"off","clone_configured":false}))
-            )
-            .await
-            .0,
-            StatusCode::OK
-        );
-        assert_eq!(
-            call(&disabled, "PUT", off, Some(draft.clone())).await.0,
-            StatusCode::OK
-        );
-        for (i, priorities) in ["0,1,2", "1,0,2"].into_iter().enumerate() {
-            let (st, raw) = call(
-                &disabled,
-                "GET",
-                &format!(
-                    "{off}/composite/0/0/0.png?layers=a,b,c&priorities={priorities}&renderer=cpu"
-                ),
-                None,
-            )
-            .await;
-            assert_eq!(st, StatusCode::OK);
-            assert_eq!(
-                raw, cached_pngs[i],
-                "cached and uncached PNG bytes must match"
-            );
-        }
-        let (_, raw) = call(&disabled, "GET", &format!("{off}/healthz"), None).await;
-        let off_stats = value(&raw)["postgis_query_cache"].clone();
-        assert_eq!(off_stats["enabled"], false, "{off_stats}");
-        assert_eq!(off_stats["queries_completed"], 6, "{off_stats}");
-        assert_eq!(off_stats["hits"], 0, "{off_stats}");
-        eprintln!("real PostGIS cache disabled exact query-pair: {off_stats}");
-        if let Some(before) = count_before {
-            let after = cached_end.unwrap();
-            assert_eq!(
-                after - before,
-                8,
-                "actual server spatial SELECT count (four initial, four filter/fresh/alias/clear; zero for style)"
-            );
-            eprintln!(
-                "pg_stat_statements spatial SELECT delta: {}",
-                after - before
-            );
-            let disabled_count = spatial_calls(&stats_client).await.unwrap() - after;
-            assert_eq!(
-                disabled_count, 6,
-                "actual uncached spatial SELECT count (three layers per render)"
-            );
-            eprintln!(
-                "pg_stat_statements disabled query-pair spatial SELECT delta: {disabled_count}"
-            );
-        }
-        let write_before=spatial_calls(&stats_client).await;
-        let mut write_app=App::new(&config).await.unwrap();
-        write_app.source_cache=source_cache::SourceCache::write_only_for_test(std::time::Duration::from_secs(30),write_app.source_cache_budget.clone());
-        let write_routes=router(ProjectStore::new(Some(dir.path().join("write-projects"))).unwrap(),Arc::new(write_app));
-        let write_path="/api/projects/write";
-        assert_eq!(call(&write_routes,"POST",write_path,Some(json!({"title":"write","clone_configured":false}))).await.0,StatusCode::OK);
-        assert_eq!(call(&write_routes,"PUT",write_path,Some(draft)).await.0,StatusCode::OK);
-        for (i,p) in ["0,1,2","1,0,2"].into_iter().enumerate(){
-            let (st,raw)=call(&write_routes,"GET",&format!("{write_path}/composite/0/0/0.png?layers=a,b,c&priorities={p}&renderer=cpu"),None).await;
-            assert_eq!(st,StatusCode::OK);assert_eq!(raw,cached_pngs[i]);
-        }
-        let (_,raw)=call(&write_routes,"GET",&format!("{write_path}/healthz"),None).await;
-        let stats=value(&raw)["postgis_query_cache"].clone();
-        assert_eq!(stats["mode"],"write");assert_eq!(stats["entries"],2);
-        assert_eq!(stats["queries_completed"],6);assert_eq!(stats["hits"],0);
-        if let Some(before)=write_before{assert_eq!(spatial_calls(&stats_client).await.unwrap()-before,6);}
-        eprintln!("QUERY CACHE WRITE-ONLY SQL PASS: writes two keys, reads zero, six actual queries");
-    }
+
     #[tokio::test]
     async fn project_catalog_real_readonly_fixture_if_configured() {
         if std::env::var("MAP_TILE_TEST_POSTGIS_DSN").is_err() {

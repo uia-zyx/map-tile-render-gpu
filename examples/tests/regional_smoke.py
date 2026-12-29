@@ -3,7 +3,11 @@ import io,json,math,sys,urllib.parse,urllib.request,urllib.error
 from pathlib import Path
 from PIL import Image
 base=sys.argv[1]
+from tegola_regional_gate import RegionalGate
+gate=RegionalGate(base);scoped=gate.clone_configured()
 def get(path):
+    if path.startswith(("/composite/","/tiles/","/wms?")):path=scoped+path
+    gate.before_render(path)
     with urllib.request.urlopen(base+path,timeout=120) as res:return res.read()
 health=json.loads(get('/healthz'))
 assert health['backend']=='cpu'
@@ -67,3 +71,5 @@ for preset in listing['presets']:
     assert scoped['buildings']['min_zoom']==layers['buildings']['min_zoom']
     assert png(get('/api/projects/'+key+f'/tiles/major-roads/{z}/{x}/{y}.png?renderer=cpu')).size==(256,256)
 print('Nine templates use actual configured regional source aliases, symbol library and original scale gates')
+
+gate.verify_no_direct()

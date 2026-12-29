@@ -24,7 +24,7 @@ def env_for(root,workers):
     (root/"patterns").mkdir(exist_ok=True)
     env.update(MAP_CONFIG=config,MAP_RENDERER="cpu",MAP_CPU_THREADS="2",
                MAP_PROJECTS_DIR=str(root/"projects"),MAP_PATTERNS_DIR=str(root/"patterns"),
-               MAP_WMS_TILE_WORKERS=str(workers),MAP_POSTGIS_QUERY_CACHE_TTL_SECS="0")
+               MAP_WMS_TILE_WORKERS=str(workers))
     return env
 
 def run(root,workers):

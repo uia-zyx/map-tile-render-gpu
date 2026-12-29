@@ -29,7 +29,7 @@ def server(root):
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     b=f'http://127.0.0.1:{port}'
     env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
-    env.update(MAP_TILE_TEST_POSTGIS_DSN=DSN,MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_AI_ENABLE='0',MAP_MVT_ENABLE='1',MAP_POSTGIS_QUERY_CACHE_MODE='read-write',MAP_POSTGIS_QUERY_CACHE_TTL_SECS='30',MAP_POSTGIS_QUERY_CACHE_DISK_MISS_REUSE='1',MAP_DISK_TILE_CACHE_MODE='read-write',MAP_DISK_TILE_CACHE_DIR=str(root/'cache'),MAP_DISK_TILE_CACHE_EPOCH='hybrid-smoke')
+    env.update(MAP_TILE_TEST_POSTGIS_DSN=DSN,MAP_BIND=f'127.0.0.1:{port}',MAP_RENDERER='cpu',MAP_CONFIG=str(root/'config.json'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_AI_ENABLE='0',MAP_MVT_ENABLE='1',MAP_DISK_TILE_CACHE_MODE='read-write',MAP_DISK_TILE_CACHE_DIR=str(root/'cache'),MAP_DISK_TILE_CACHE_EPOCH='hybrid-smoke')
     with (root/'server.log').open('a+') as log:
         proc=subprocess.Popen([str(BIN)],cwd=root,env=env,stdout=log,stderr=log)
         try:
@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory() as d:
     with server(root) as b:
         project=obj(b,P,'POST',{'title':'Hybrid','clone_configured':False});project=obj(b,P,'PUT',draft,project['revision']);
         other=obj(b,'/api/projects/other','POST',{'title':'Other','clone_configured':False});obj(b,'/api/projects/other','PUT',draft,other['revision'])
-        query=lambda:obj(b,P+'/healthz')['postgis_query_cache']
+        query=lambda:obj(b,P+'/healthz')['postgis_source']
         for host,id,base,addition in hosts:
             before=tile(b,host);original_shared=shared(b,host);color(before,base,(255,0,0,255));color(before,addition,(0,0,0,0));count=query()['queries_completed']
             # Wrong geometry and stale optimistic project revisions are rejected before any append.
@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory() as d:
             project=obj(b,P+'/drawings/'+id+'/features','POST',req)
             call(b,P+'/drawings/'+id+'/features','POST',req,want=409)
             for stage,raw in [('XYZ',tile(b,host)),('shared',shared(b,host))]:color(raw,base,(255,0,0,255),host+' '+stage+' original');color(raw,addition,(255,0,0,255),host+' '+stage+' addition')
-            if host=='sql':assert query()['queries_completed']==count and query()['hits']>0,query()
+            if host=='sql':assert query()['queries_completed']>count and 'hits' not in query(),query()
             assert tile(b,host,'/api/projects/other')==before
             # Existing host only: no extra paint layer and no standalone overlay source.
             layers=obj(b,P+'/layers');assert len(layers)==2 and next(l for l in layers if l['id']==host)['local_additions'] is True
@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory() as d:
         poly_draft={'title':'Hybrid polygon','sources':[poly_source],'nodes':[{'kind':'layer','id':'poly','source_id':'poly-source','title':'Poly','style':poly_style,'visible':True,'opacity':1}]}
         ps=obj(b,poly_scope,'POST',{'title':'Hybrid polygon','clone_configured':False});ps=obj(b,poly_scope,'PUT',poly_draft,ps['revision'])
         poly_path=f'{poly_scope}/composite/{poly_z}/{poly_x}/{poly_y}.png?layers=poly&renderer=cpu';poly_xyz=f'{poly_scope}/tiles/poly/{poly_z}/{poly_x}/{poly_y}.png?renderer=cpu'
-        def poly_query():return obj(b,poly_scope+'/healthz')['postgis_query_cache']
+        def poly_query():return obj(b,poly_scope+'/healthz')['postgis_source']
         def poly_px(lonlat):
             lon,lat=lonlat;n=1<<poly_z
             return (int(((lon+180)/360*n-poly_x)*256),int(((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n-poly_y)*256))
@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory() as d:
         for raw in poly_before:
             assert image(raw).getpixel(poly_px(base_center))==(255,0,0,255)
             assert image(raw).getpixel(poly_px(added_center))==(0,0,0,0)
-        count=poly_query()['queries_completed'];hits=poly_query()['hits'];assert count>0
+        count=poly_query()['queries_completed'];assert count>0
         poly_id='draw-'+'d'*16
         ps=obj(b,poly_scope+'/drawings/overlay','POST',{'id':poly_id,'layer_id':'poly','geometry':'polygon','expected_revision':ps['revision']})
         assert [call(b,path)[1] for path in (poly_xyz,poly_path)]==poly_before
@@ -102,7 +102,7 @@ with tempfile.TemporaryDirectory() as d:
         for path in (poly_xyz,poly_path):
             raw=call(b,path)[1]
             for point in (base_center,added_center):assert image(raw).getpixel(poly_px(point))==(255,0,0,255),(path,point)
-        assert poly_query()['queries_completed']==count and poly_query()['hits']>hits,poly_query()
+        assert poly_query()['queries_completed']>count and 'hits' not in poly_query(),poly_query()
         painted=ps['active'];painted['nodes'][0]['style']['fill']=[0,1,0,1];ps=obj(b,poly_scope,'PUT',painted,ps['revision'])
         for path in (poly_xyz,poly_path):
             raw=call(b,path)[1]

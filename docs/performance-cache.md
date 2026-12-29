@@ -97,15 +97,15 @@ cannot represent private Unix permissions, use a protected WSL filesystem or
 an operator-mounted private volume. An I/O error or lock conflict logs a warning
 and disables persistent storage rather than taking down the map server.
 
-- off: existing bounded RAM/query caches.
+- off: no persistent final PNG cache; active Tegola vectors remain authoritative.
 - write: saved versioned-project composite requests always fetch fresh dynamic
   sources (including raster warp and PostGIS), write complete PNGs, never read
-  the RAM or disk final PNG or source-query caches. Write-only remains live even
+  the RAM or disk final PNG. Managed vector requests continue reading the immutable Tegola generation; no forced SQL refresh. Write-only remains live even
   if its persistent storage is unavailable. Local vectors are the loaded project
   snapshot; this does not continuously re-read original vector files.
 - read-write: read complete PNGs from disk only within the configured TTL,
   source fetch and native render on a miss. Existing explicit fresh retry
-  bypasses both reads and removes the exact prior persistent entry first.
+  bypasses both reads and removes the exact prior persistent entry first for mutable external/raster data; frozen Tegola fresh requests are rejected before eviction.
   A degraded cache disables reads after an entry could not be removed.
   TTL is time since insertion, not time since last view. Never silently extend
   the TTL by warming a RAM cache from disk.

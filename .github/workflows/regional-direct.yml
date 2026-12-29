@@ -46,16 +46,18 @@ jobs:
           echo "$(grep -Eo '^[a-fA-F0-9]{32}' "$dir/tula.md5")  $dir/tula.osm.pbf" | md5sum -c
           osmium extract --bbox 37.59,54.17,37.65,54.22 --strategy complete_ways -o "$dir/region.osm.pbf" "$dir/tula.osm.pbf"
           cd examples
+          export PYTHONPATH="$PWD/tests:$PWD/scripts${PYTHONPATH:+:$PYTHONPATH}"
           export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
           export COMPOSE_PROJECT_NAME="direct-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           export OSM_PBF="$dir/region.osm.pbf" DEM_MODE=off OSM_CACHE_MB=128 OSM_THREADS=2
           export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
           echo "::add-mask::$POSTGRES_PASSWORD"
           echo "::add-mask::$MAP_READER_PASSWORD"
-          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18084 IMPORT_MODE=replace
+          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18084 IMPORT_MODE=replace MAP_TEGOLA_ACTIVATION=1 MAP_MVT_ENABLE=1
           classic="classic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker logs --tail 80 "$classic" || true; docker rm -f "$classic" 2>/dev/null || true; docker compose --project-directory . -f import/compose.yml logs --tail=80 db importer || true; docker compose logs --tail=80 renderer || true; docker compose --profile "*" down -v || true; docker compose --project-directory . -f import/compose.yml down -v || true' EXIT
-          PYTHONPATH=tests:scripts python3 -m unittest -v test_direct_styles
+          oracle="external-oracle-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$oracle" 2>/dev/null || true; docker logs --tail 80 "$classic" || true; docker rm -f "$classic" 2>/dev/null || true; docker compose --project-directory . -f import/compose.yml logs --tail=80 db importer || true; docker compose logs --tail=80 renderer || true; docker compose --profile "*" down -v || true; docker compose --project-directory . -f import/compose.yml down -v || true' EXIT
+          python3 -m unittest -v test_direct_styles
           docker compose --project-directory . -f import/compose.yml build importer
           docker compose build renderer
           docker compose --project-directory . -f import/compose.yml up -d db
@@ -135,9 +137,14 @@ jobs:
           OSM_CACHE_MB=auto OSM_THREADS=auto docker compose --project-directory . -f import/compose.yml run --rm -T importer | tee "$RUNNER_TEMP/direct-result/import-auto-profile.txt"
           grep -q 'Importer resource profile: effective_memory_mib=' "$RUNNER_TEMP/direct-result/import-auto-profile.txt"
           test "$(generation)" = "$direct"
-          # No opt-in variable: a newly imported region must already offer
-          # four separate ready-to-select projects in the Studio API.
+          # Fresh imported region: the compatible Tegola project is activated
+          # natively without manual API and richer stock styles remain separate.
           unset MAP_EXAMPLE_SEED_PRESETS
+          # Independent pg_stat_statements in this disposable CI database.
+          docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET shared_preload_libraries='pg_stat_statements'"
+          docker compose restart db
+          for i in {1..120}; do docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres -d regional >/dev/null && break; sleep 1; done
+          docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'
           original_db=$(docker compose ps -q db)
           test -n "$original_db"
           original_volume=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$original_db")
@@ -155,36 +162,23 @@ jobs:
           }
           docker compose up -d --no-deps renderer
           renderer_ready
+          /usr/bin/python3 tests/tegola_fresh_example.py http://localhost:18084
           curl -fsS localhost:18084/api/projects/example-russian-topo/healthz > "$RUNNER_TEMP/direct-result/cache-defaults.json"
           python3 - "$RUNNER_TEMP/direct-result/cache-defaults.json" <<'PY'
           import json,sys
           p=json.load(open(sys.argv[1]))
-          q=p["postgis_query_cache"]; assert q["enabled"] and q["mode"]=="read-write" and q["ttl_seconds"]==30 and q["disk_miss_reuse"]
-          assert q["parent"]["enabled"] and q["parent"]["parent_zoom"]==1 and q["parent"]["max_zoom"]==22
-          assert [(b["min_zoom"],b["max_zoom"]) for b in q["parent"]["bands"]]==[(1,3),(4,7),(8,11),(12,13),(14,22)]
-          assert q["parent"]["interactive_policy"]=="strict" and q["parent"]["regional_auto"]=="strict_managed" and q["parent"]["strict_managed_only"] and q["tight_polygon_bounds"]
-          assert q["parent"]["strict_anchor"]==14 and q["parent"]["strict_min_zoom"]==15
-          assert q["auto_batch"]
-          assert q["parent"]["disk"]["available"]
+          assert "postgis_query_cache" not in p and p["postgis_source"]["auto_batch"]
           assert p["disk_tile_cache"]["enabled"] and p["disk_tile_cache"]["mode"]=="read-write"
           assert p["raster_source_cache"]["enabled"]
           PY
-          /usr/bin/python3 tests/direct_render_smoke.py http://localhost:18084 direct "$RUNNER_TEMP/direct-result"
-          # Intentional new managed default above; explicit legacy policy
-          # must still boot, preserve the imported generation, and render
-          # identical native PNG/WMS pixels with the same saved styles.
-          MAP_POSTGIS_PARENT_INTERACTIVE_POLICY=background docker compose up -d --no-deps --force-recreate renderer
-          renderer_ready
-          curl -fsS localhost:18084/api/projects/example-russian-topo/healthz > "$RUNNER_TEMP/direct-result/cache-legacy-policy.json"
-          python3 -c 'import json,sys; p=json.load(open(sys.argv[1]))["postgis_query_cache"]["parent"]; assert p["enabled"] and p["interactive_policy"]=="background" and not p["strict_managed_only"]' "$RUNNER_TEMP/direct-result/cache-legacy-policy.json"
-          /usr/bin/python3 tests/direct_render_smoke.py http://localhost:18084 direct "$RUNNER_TEMP/direct-result/legacy-policy"
-          for z in 9 12 15 16; do cmp "$RUNNER_TEMP/direct-result/direct-z${z}.png" "$RUNNER_TEMP/direct-result/legacy-policy/direct-z${z}.png"; done
-          same_region
-          docker compose up -d --no-deps --force-recreate renderer
-          renderer_ready
-          curl -fsS localhost:18084/api/projects/example-russian-topo/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin)["postgis_query_cache"]["parent"]; assert p["interactive_policy"]=="strict" and p["strict_managed_only"]'
-          same_region
+          # Preserve four separately named rich presets plus verified base map.
           /usr/bin/python3 tests/seeded_projects_smoke.py http://localhost:18084 edit "$dir/edited-projects.json"
+          /usr/bin/python3 tests/direct_render_smoke.py http://localhost:18084 direct "$RUNNER_TEMP/direct-result"
+          docker compose restart renderer
+          renderer_ready
+          /usr/bin/python3 tests/direct_render_smoke.py http://localhost:18084 direct "$RUNNER_TEMP/direct-result/restart"
+          for z in 9 12 15 16; do cmp "$RUNNER_TEMP/direct-result/direct-z${z}.png" "$RUNNER_TEMP/direct-result/restart/direct-z${z}.png"; done
+          same_region
           docker compose restart renderer
           renderer_ready
           /usr/bin/python3 tests/seeded_projects_smoke.py http://localhost:18084 retained "$dir/edited-projects.json"
@@ -195,10 +189,10 @@ jobs:
           # renderer; data generation, database container and volume stay put.
           mkdir -p "$dir/optout-projects" "$dir/optout-symbols"
           MAP_EXAMPLE_SEED_PRESETS=0 MAP_PROJECTS_HOST_DIR="$dir/optout-projects" MAP_SYMBOLS_HOST_DIR="$dir/optout-symbols" \
-            MAP_POSTGIS_QUERY_CACHE_MODE=off MAP_POSTGIS_PARENT_ZOOM=off MAP_DISK_TILE_CACHE_MODE=off MAP_RASTER_SOURCE_CACHE_DIR= \
+            MAP_TEGOLA_ACTIVATION=0 MAP_DISK_TILE_CACHE_MODE=off MAP_RASTER_SOURCE_CACHE_DIR= \
             docker compose up -d --no-deps --force-recreate renderer
           renderer_ready
-          curl -fsS localhost:18084/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin); assert not p["postgis_query_cache"]["enabled"] and not p["postgis_query_cache"]["parent"]["enabled"] and not p["disk_tile_cache"]["enabled"] and not p["raster_source_cache"]["enabled"]'
+          curl -fsS localhost:18084/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin); assert "postgis_query_cache" not in p and not p["tegola_cache"]["available"] and not p["disk_tile_cache"]["enabled"] and not p["raster_source_cache"]["enabled"]'
           /usr/bin/python3 tests/seeded_projects_smoke.py http://localhost:18084 empty "$dir/edited-projects.json"
           same_region
           docker compose up -d --no-deps --force-recreate renderer
@@ -222,18 +216,22 @@ jobs:
           /usr/bin/python3 tests/global_topo_smoke.py http://localhost:18084 "$RUNNER_TEMP/direct-result/global-topo" no "$RUNNER_TEMP/direct-result/wetland-actual.json"
           same_region
 
-          # Same actual imported data, same saved Soviet thematic layers,
-          # measured cache-disabled query path with automatic batching off/on.
-          MAP_POSTGIS_AUTO_BATCH=0 MAP_POSTGIS_QUERY_CACHE_MODE=off MAP_POSTGIS_PARENT_ZOOM=off MAP_DISK_TILE_CACHE_MODE=off MAP_RASTER_SOURCE_CACHE_DIR= docker compose up -d --no-deps --force-recreate renderer
-          renderer_ready
-          /usr/bin/python3 tests/auto_batch_regional_smoke.py http://localhost:18084 off "$RUNNER_TEMP/direct-result/automatic-batch"
-          same_region
-          MAP_POSTGIS_AUTO_BATCH=1 MAP_POSTGIS_QUERY_CACHE_MODE=off MAP_POSTGIS_PARENT_ZOOM=off MAP_DISK_TILE_CACHE_MODE=off MAP_RASTER_SOURCE_CACHE_DIR= docker compose up -d --no-deps --force-recreate renderer
-          renderer_ready
-          /usr/bin/python3 tests/auto_batch_regional_smoke.py http://localhost:18084 on "$RUNNER_TEMP/direct-result/automatic-batch"
-          same_region
-          docker compose up -d --no-deps --force-recreate renderer
-          renderer_ready
+          # Same actual imported data and Soviet paint, separate authorized
+          # external SQL oracle (never a managed fallback or old vector cache).
+          python3 tests/external_regional_oracle.py "store/generations/$direct/style/config.json" "$direct" "$dir/external.json"
+          oracle="external-oracle-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          render_image=$(docker inspect --format '{{.Config.Image}}' "$(docker compose ps -q renderer)")
+          for mode in off on; do
+            if [[ "$mode" == off ]]; then batch=0; else batch=1; fi
+            docker run --pull never -d --name "$oracle" --network "${COMPOSE_PROJECT_NAME}_default" -p 127.0.0.1:18087:8080 \
+              -v "$dir:/oracle:ro" -v "$(pwd)/store/generations:/generations:ro" \
+              -e MAP_CONFIG=/oracle/external.json -e MAP_RENDERER=cpu -e MAP_PROJECTS_DIR=/tmp/oracle-projects \
+              -e "MAP_REGION_DSN=host=db port=5432 dbname=regional user=region_reader password=$MAP_READER_PASSWORD sslmode=disable" \
+              -e MAP_DISK_TILE_CACHE_MODE=off -e MAP_RASTER_SOURCE_CACHE_DIR= -e MAP_POSTGIS_AUTO_BATCH="$batch" "$render_image"
+            for i in {1..120}; do curl -fsS localhost:18087/healthz >/dev/null && break; sleep 2; done
+            /usr/bin/python3 tests/auto_batch_regional_smoke.py http://localhost:18087 "$mode" "$RUNNER_TEMP/direct-result/automatic-batch"
+            docker rm -f "$oracle"
+          done
           same_region
 
           # Independent genuine classic default.style import (not custom Flex
@@ -261,7 +259,7 @@ jobs:
             fi
             sleep 2
           done
-          curl -fsS localhost:18085/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin)["postgis_query_cache"]["parent"]; assert not p["enabled"] and not p["strict_managed_only"]'
+          curl -fsS localhost:18085/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin); assert "postgis_query_cache" not in p and not p["tegola_cache"]["available"]'
           /usr/bin/python3 tests/direct_render_smoke.py http://localhost:18085 classic "$RUNNER_TEMP/direct-result"
           docker compose exec -T db psql -XAt -U postgres -d regional -v ON_ERROR_STOP=1 < tests/sql/historical_symbol_classic_evidence.sql > "$RUNNER_TEMP/direct-result/historical-classic-actual.json"
           /usr/bin/python3 tests/soviet_point_symbols_smoke.py http://localhost:18085 "$RUNNER_TEMP/direct-result/historical-classic-symbols" "$RUNNER_TEMP/direct-result/historical-classic-actual.json" osm_id
@@ -276,9 +274,7 @@ jobs:
             -e "MAP_DB_DSN=host=db port=5432 dbname=regional user=region_reader password=$MAP_READER_PASSWORD sslmode=disable" \
             -e "MAP_REGION_DSN=host=db port=5432 dbname=regional user=region_reader password=$MAP_READER_PASSWORD sslmode=disable" \
             -e "MAP_POSTGIS_FINAL_STATIC_GENERATION=$direct" -e MAP_POSTGIS_FINAL_STATIC_POINTER=/tmp/region-active \
-            -e MAP_POSTGIS_PARENT_INTERACTIVE_POLICY=regional-auto -e MAP_POSTGIS_PARENT_ZOOM=1,4,8,12,14 \
-            -e MAP_POSTGIS_PARENT_DISK_MAX_MIB=unlimited -e MAP_POSTGIS_PARENT_DISK_DIR=/tmp/classic-parent \
-            -e MAP_POSTGIS_QUERY_CACHE_EPOCH=classic-external-policy -e MAP_POSTGIS_EXACT_DISK_RESERVE_MIB=256 \
+            -e MAP_TEGOLA_ACTIVATION=1 \
             "$render_image"
           for i in {1..120}; do
             curl -fsS localhost:18085/healthz >/dev/null && break
@@ -286,10 +282,10 @@ jobs:
             sleep 2
           done
           curl -fsS localhost:18085/healthz > "$RUNNER_TEMP/direct-result/cache-external-auto.json"
-          python3 -c 'import json,sys; p=json.load(open(sys.argv[1]))["postgis_query_cache"]["parent"]; assert p["enabled"] and p["interactive_policy"]=="strict" and p["strict_managed_only"] and p["regional_auto"]=="strict_managed"' "$RUNNER_TEMP/direct-result/cache-external-auto.json"
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert "postgis_query_cache" not in p and not p["tegola_cache"]["available"]' "$RUNNER_TEMP/direct-result/cache-external-auto.json"
           /usr/bin/python3 tests/direct_render_smoke.py http://localhost:18085 classic "$RUNNER_TEMP/direct-result/external-auto"
           for z in 9 12 15 16; do cmp "$RUNNER_TEMP/direct-result/classic-z${z}.png" "$RUNNER_TEMP/direct-result/external-auto/classic-z${z}.png"; done
-          curl -fsS localhost:18085/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin)["postgis_query_cache"]["parent"]; assert p["strict_served"]==0 and p["strict_build_leaders"]==0 and p["strict_failed"]==0'
+          curl -fsS localhost:18085/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin); assert not p["tegola_cache"]["available"] and p["postgis_source"]["queries_completed"]>0'
           same_region
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()

@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory() as work:
  (root/'config.json').write_text(json.dumps({'renderer':'cpu','layers':layers}))
  http,offline=port(),port()
  env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
- env.update(MAP_CONFIG=str(root/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{http}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_PATTERNS_DIR=str(root/'patterns'),ERROR_TEST_OFFLINE_DSN=f'host=127.0.0.1 port={offline} dbname=never_send_database user=never_send_user password=NEVER_SEND_PASSWORD',MAP_POSTGIS_QUERY_CACHE_TTL_SECS='0',MAP_LOG_FORMAT='json')
+ env.update(MAP_CONFIG=str(root/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{http}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_PATTERNS_DIR=str(root/'patterns'),ERROR_TEST_OFFLINE_DSN=f'host=127.0.0.1 port={offline} dbname=never_send_database user=never_send_user password=NEVER_SEND_PASSWORD',MAP_LOG_FORMAT='json')
  if dsn:env['MAP_TILE_TEST_POSTGIS_DSN']=dsn
  def call(p,body=None):
   raw=json.dumps(body).encode() if body is not None else None

@@ -7,7 +7,11 @@ base,out,probe,*study=sys.argv[1:];out=Path(out);out.mkdir(parents=True,exist_ok
 profile=json.loads((Path(__file__).parent.parent/'presets/historical-civil-catalog.json').read_text())
 actual=json.loads(Path(probe).read_text());O=20037508.342789244
 
+from tegola_regional_gate import RegionalGate
+gate=RegionalGate(base)
 def req(path,body=None):
+    if body is not None and path.startswith("/api/projects/") and path.count("/")==3:gate.invalidate(path)
+    gate.before_render(path)
     data=None if body is None else json.dumps(body).encode()
     r=urllib.request.Request(base+path,data=data,method='GET' if data is None else 'POST',headers={'Content-Type':'application/json'})
     with urllib.request.urlopen(r,timeout=180) as f:return f.read()
@@ -111,3 +115,5 @@ assert js('/api/catalog')==catalog
 assert {k:js(prefix(k))['active'] for k in old}==old
 (out/'historical-catalog-evidence.json').write_text(json.dumps(evidence,indent=2,ensure_ascii=False))
 print('HISTORICAL ACTUAL CATALOG PASS',len(counts),'class rules',evidence['categories_present'],'present in source; actual samples',len(actual['samples']),'and no existing project changed.')
+
+gate.verify_no_direct()

@@ -181,9 +181,9 @@ with tempfile.TemporaryDirectory() as work:
    after=stats(b);assert after["warps_started"]==2,after
  print("RASTER SOURCE CACHE FENCE PASS: old native warp rejected after new source revision completes; next read remains new without recompute")
 
-# The existing real PostGIS CI fixture also supplies an independent parent
-# block. Both source caches may be enabled together; raster replacement and
-# paint edits cannot invalidate the DB block or be hidden by old final PNGs.
+# The existing real PostGIS CI fixture also supplies an independent explicit
+# direct source. Raster cache reuse is still independent of direct SQL;
+# mixed final PNG must not hide a changed raster or a mutable vector source.
 if os.environ.get("MAP_TILE_TEST_POSTGIS_DSN"):
  with tempfile.TemporaryDirectory() as work:
   r=pathlib.Path(work);setup_rgb(r)
@@ -191,30 +191,27 @@ if os.environ.get("MAP_TILE_TEST_POSTGIS_DSN"):
   red={"point":[1,0,0,1],"radius":8,"generalize":False}
   config["layers"].append({"id":"points","title":"Real PostGIS fixture","kind":"postgis","dsn_env":"MAP_TILE_TEST_POSTGIS_DSN","table":"map_tile_test.places","geometry_column":"geom","style":red})
   (r/"config.json").write_text(json.dumps(config))
-  opts=dict(MAP_TILE_TEST_POSTGIS_DSN=os.environ["MAP_TILE_TEST_POSTGIS_DSN"],
-            MAP_POSTGIS_QUERY_CACHE_TTL_SECS="0",MAP_POSTGIS_QUERY_CACHE_EPOCH="fixture-mixed-1",
-            MAP_POSTGIS_PARENT_ZOOM="14",MAP_POSTGIS_PARENT_MAX_ZOOM="20",MAP_POSTGIS_PARENT_TTL_SECS="600",
-            MAP_POSTGIS_PARENT_DISK_DIR=str(r/"parent-cache"),MAP_POSTGIS_PARENT_DISK_MAX_MIB="16")
-  def pg(b):return json.loads(get(b,"/healthz"))["postgis_query_cache"]["parent"]
+  opts=dict(MAP_TILE_TEST_POSTGIS_DSN=os.environ["MAP_TILE_TEST_POSTGIS_DSN"],MAP_SOURCE_REVISION="fixture-mixed-1")
+  def pg(b):return json.loads(get(b,"/healthz"))["postgis_source"]
   def mix(b):return saved_composite(b,"image,points")
   with run(r,**opts) as b:
    header,first=mix(b);assert header=="MISS"
    a0,p0=stats(b),pg(b)
-   assert a0["warps_started"]==1 and p0["loads_started"]==1 and p0["disk"]["entries"]==1,(a0,p0)
+   assert a0["warps_started"]==1 and p0["queries_completed"]==1 and "entries" not in p0,(a0,p0)
    assert mix(b)==("MISS",first)
-   assert stats(b)["warps_started"]==1 and pg(b)["loads_started"]==1
+   assert stats(b)["warps_started"]==1 and pg(b)["queries_completed"]==2
    imagery(r,(210,40,25))
    header,changed=mix(b);assert header=="MISS" and changed!=first
-   assert stats(b)["warps_started"]==2 and pg(b)["loads_started"]==1
+   assert stats(b)["warps_started"]==2 and pg(b)["queries_completed"]==3
    green={**red,"point":[0,1,0,1]}
    painted=rgba(get(b,f"/composite/{z}/{x}/{y}.png",{"layers":[{"id":"image"},{"id":"points","style":green}],"renderer":"cpu"}))
-   assert painted!=changed and stats(b)["warps_started"]==2 and pg(b)["loads_started"]==1
-   assert mix(b)==("MISS",changed)
+   assert painted!=changed and stats(b)["warps_started"]==2 and pg(b)["queries_completed"]==4
+   assert mix(b)==("MISS",changed) and pg(b)["queries_completed"]==5
   with run(r,**opts) as b:
    assert mix(b)==("MISS",changed)
    assert stats(b)["disk_hits"]>=1 and stats(b)["warps_started"]==0,stats(b)
-   assert pg(b)["disk"]["hits"]>=1 and pg(b)["loads_started"]==0,pg(b)
-  print("RASTER / POSTGIS PARENT CACHE PASS: mixed composition, independent source revisions and draft paint, restart source disk hits")
+   assert pg(b)["queries_completed"]==1,pg(b)
+  print("RASTER / DIRECT POSTGIS PASS: mixed composition, independent raster revisions and draft paint, restart raster disk hit and explicit SQL")
 
 # Independent raw/derived caches, real GDAL RGB channel selection and numeric
 # display stretch, final RGB key, source alpha, WMS and archive parity.
