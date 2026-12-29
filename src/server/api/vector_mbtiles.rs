@@ -19,6 +19,8 @@ pub(super) struct Settings {
     #[serde(default,skip_serializing_if="Option::is_none")] pub filter:Option<FilterExpr>,
     #[serde(skip)] pub metadata:Option<Metadata>,
     #[serde(default,skip_serializing_if="is_false")] pub full_features:bool,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub expected_archive_id:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub expected_revision:Option<String>,
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +29,8 @@ pub(super) struct Metadata{
     #[serde(default)] pub full_features:bool,
     #[serde(default)] pub feature_count:Option<u64>,
     #[serde(default)] pub bounds:Option<[f64;4]>,
+    #[serde(default)] pub archive_id:Option<String>,
+    #[serde(default)] pub archive_revision:Option<String>,
 }
 fn is_false(v:&bool)->bool{!*v}
 fn safe_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&!s.chars().any(char::is_control)}
@@ -42,9 +46,12 @@ fn path_ok(path:&Path,full:bool)->Result<PathBuf>{
 impl Settings{
     pub(super) async fn inspect(&mut self,path:&Path)->Result<()> {
         ensure!(safe_name(&self.layer)&&self.fields.len()<=128&&self.fields.iter().all(|v|safe_name(v))&&self.fields.iter().collect::<BTreeSet<_>>().len()==self.fields.len(),"invalid selected vector MBTiles layer/fields");
-        let bytes=helper("inspect",path,self,None,None,None,MAX_METADATA).await?;
-        let metadata:Metadata=serde_json::from_slice(&bytes).context("invalid vector MBTiles metadata")?;
+        let metadata:Metadata=if self.full_features{super::full_vector_native::inspect(&path_ok(path,true)?,&self.layer,&self.fields).await?}else{
+            let bytes=helper("inspect",path,self,None,MAX_METADATA).await?;serde_json::from_slice(&bytes).context("invalid vector MBTiles metadata")?
+        };
         ensure!(metadata.min_zoom<=metadata.max_zoom&&metadata.max_zoom<=22&&metadata.full_features==self.full_features&&metadata.fields.len()==self.fields.len()&&self.fields.iter().all(|f|metadata.fields.get(f).is_some_and(|t|matches!(t.as_str(),"String"|"Number"|"Boolean")||(self.full_features&&t=="Other"))),"invalid vector MBTiles metadata fields");
+        if self.full_features{ensure!(self.expected_archive_id.is_some()&&self.expected_revision.is_some()&&metadata.archive_id==self.expected_archive_id&&metadata.archive_revision==self.expected_revision,"sealed archive identity differs from configured snapshot");}
+        else{ensure!(self.expected_archive_id.is_none()&&self.expected_revision.is_none(),"legacy MBTiles cannot use sealed archive identity");}
         self.metadata=Some(metadata);self.validate_filter()
     }
     pub(super) fn validate_filter(&self)->Result<()> {
@@ -79,19 +86,14 @@ fn accepts(f:&FilterExpr,props:&Map<String,Value>)->bool {
         IsNull{column}=>props.get(column).is_none_or(Value::is_null),IsNotNull{column}=>props.get(column).is_some_and(|v|!v.is_null()),
     }
 }
-async fn helper(mode:&str,path:&Path,settings:&Settings,tile:Option<Tile>,bbox:Option<[f64;4]>,zoom:Option<&map_tile_render_gpu::geometry::FeatureZoom>,limit:usize)->Result<Vec<u8>>{
-    let p=path_ok(path,settings.full_features)?;
+async fn helper(mode:&str,path:&Path,settings:&Settings,tile:Option<Tile>,limit:usize)->Result<Vec<u8>>{
+    ensure!(!settings.full_features,"native full-feature archive cannot invoke MBTiles helper");
+    let p=path_ok(path,false)?;
     let mut cmd=Command::new("python3");
-    let script=if settings.full_features{include_str!("full_vector_archive.py")}else{include_str!("vector_mbtiles.py")};
-    cmd.arg("-I").arg("-c").arg(format!("{LIMITS}{script}"))
+    cmd.arg("-I").arg("-c").arg(format!("{LIMITS}{}",include_str!("vector_mbtiles.py")))
         .arg(mode).arg(p).arg(&settings.layer).arg(serde_json::to_string(&settings.fields)?)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-    if let Some(t)=tile{
-        if settings.full_features{
-            let selection=map_tile_render_gpu::sources::zoom_selection(zoom.map(|z|(z,t.z))).map(|z|serde_json::json!({"field":z.field,"default":z.default,"exceptions":z.exceptions}));
-            cmd.arg(serde_json::to_string(&bbox.context("snapshot query bbox required")?)?).arg(serde_json::to_string(&selection)?);
-        }else{cmd.arg(t.z.to_string()).arg(t.x.to_string()).arg(t.y.to_string());}
-    }
+    if let Some(t)=tile{cmd.arg(t.z.to_string()).arg(t.x.to_string()).arg(t.y.to_string());}
     let mut child=cmd.spawn().map_err(|_|anyhow::anyhow!("vector MBTiles helper unavailable"))?;
     let stdout=child.stdout.take().context("vector MBTiles helper stdout unavailable")?;
     let mut bytes=Vec::new();
@@ -106,7 +108,11 @@ pub(super) async fn fetch(path:&Path,settings:&Settings,tile:Tile,bbox:[f64;4],z
     ensure!(!tile.is_metatile(),"vector MBTiles requires a native 256px XYZ viewport");
     let meta=settings.metadata.as_ref().context("missing vector MBTiles metadata")?;
     ensure!((meta.min_zoom..=meta.max_zoom).contains(&tile.z),"vector MBTiles native zoom unavailable");
-    let bytes=helper("tile",path,settings,Some(tile),Some(bbox),zoom,if settings.full_features{32*1024*1024}else{MAX_OUTPUT}).await?;
+    if settings.full_features{
+        let selection=map_tile_render_gpu::sources::zoom_selection(zoom.map(|z|(z,tile.z)));
+        return super::full_vector_native::fetch(&path_ok(path,true)?,settings,bbox,selection).await;
+    }
+    let bytes=helper("tile",path,settings,Some(tile),MAX_OUTPUT).await?;
     let mut data:geojson::GeoJson=std::str::from_utf8(&bytes).context("invalid vector MBTiles geometry")?.parse().map_err(|_|anyhow::anyhow!("invalid vector MBTiles output"))?;
     let geojson::GeoJson::FeatureCollection(ref mut c)=data else{anyhow::bail!("invalid vector MBTiles collection")};
     ensure!(c.features.len()<=20_000,"vector MBTiles feature budget exceeded");

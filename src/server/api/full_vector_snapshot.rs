@@ -14,6 +14,7 @@ const MAX_ROW:usize=24*1024*1024;
 #[derive(Clone,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {pub revision:String,pub layer_ids:Vec<String>,pub max_bytes:u64}
+fn seconds()->u64{std::env::var("MAP_VECTOR_SNAPSHOT_MAX_SECONDS").ok().and_then(|v|v.parse::<u64>().ok()).filter(|v|(60..=604800).contains(v)).unwrap_or(21600)}
 fn limit()->u64{std::env::var("MAP_VECTOR_SNAPSHOT_MAX_BYTES").ok().and_then(|v|v.parse::<u64>().ok()).filter(|v|(*v>=GIB)&&(*v<=8192*GIB)).unwrap_or(8*GIB)}
 fn root()->Result<PathBuf>{
     ensure!(!request_guard::public_viewer_enabled(),"vector snapshot is disabled in public viewer");
@@ -65,7 +66,7 @@ pub(super) async fn estimate(app:&Shared,req:&Request)->Result<Value>{
         tx.commit().await?;Ok::<_,anyhow::Error>((rows as u64,bytes,seen.len()))
     }).await;
     let statistics=estimate.ok().and_then(Result::ok);
-    Ok(json!({"scope":"all_available_filtered_source_rows","format":"rustmap-full-vector-v1","native_zoom":[0,22],"whole_earth_claim":false,"layer_count":selected.len(),"available_bytes":available,"reserve_bytes":RESERVE,"operator_max_bytes":limit(),"requested_max_bytes":req.max_bytes,"source_rows_estimate":statistics.map(|v|v.0),"source_relation_bytes_estimate":statistics.map(|v|v.1),"estimate_is_unfiltered_catalog_hint":true,"duration_estimate":null,"max_job_seconds":21600}))
+    Ok(json!({"scope":"all_available_filtered_source_rows","format":"rustmap-full-vector-v1","native_zoom":[0,22],"whole_earth_claim":false,"layer_count":selected.len(),"available_bytes":available,"reserve_bytes":RESERVE,"operator_max_bytes":limit(),"requested_max_bytes":req.max_bytes,"source_rows_estimate":statistics.map(|v|v.0),"source_relation_bytes_estimate":statistics.map(|v|v.1),"estimate_is_unfiltered_catalog_hint":true,"duration_estimate":null,"max_job_seconds":seconds()}))
 }
 #[derive(Clone)]
 struct Job{project:String,id:String,done:Arc<AtomicU64>,bytes:Arc<AtomicU64>,cancel:Arc<AtomicBool>,state:Arc<Mutex<String>>,layers:usize,finished_layers:Arc<AtomicU64>}
@@ -91,10 +92,11 @@ pub(super) fn start(app:Shared,store:ProjectStore,key:String,draft:ProjectDraft,
     let j=Job{project:key.clone(),id,done:Arc::new(0.into()),bytes:Arc::new(0.into()),cancel:Arc::new(false.into()),state:Arc::new(Mutex::new("running".into())),layers:request.layer_ids.len(),finished_layers:Arc::new(0.into())};
     let status=job_json(&j);*guard=Some(j.clone());drop(guard);
     tokio::spawn(async move{
-        let result=timeout(Duration::from_secs(21600),generate(&app,&store,&key,&draft,&request,&j,&dir)).await;
-        *j.state.lock().unwrap()=match &result{Ok(Ok(()))=>"complete",_ if j.cancel.load(Ordering::Acquire)=>"cancelled",_=>"failed"}.into();
-        if result.is_err()||result.is_ok_and(|r|r.is_err()){tracing::warn!("full vector snapshot failed closed");}
-        if j.state.lock().unwrap().as_str()=="complete"{if save_latest(&dir,&key,&job_json(&j)).is_err(){tracing::warn!("completed vector archive status could not be persisted");}}
+        let result=timeout(Duration::from_secs(seconds()),generate(&app,&store,&key,&draft,&request,&j,&dir)).await;
+        let terminal=match &result{Ok(Ok(()))=>"complete",_ if j.cancel.load(Ordering::Acquire)=>"cancelled",_=>"failed"};
+        if terminal=="complete"{let mut receipt=job_json(&j);receipt["state"]=json!("complete");receipt["config"]=json!(format!("{}/config.json",j.id));if save_latest(&dir,&key,&receipt).is_err(){tracing::warn!("completed vector archive status could not be persisted");}}
+        *j.state.lock().unwrap()=terminal.into();
+        if terminal=="failed"{tracing::warn!("full vector snapshot failed closed");}
     });Ok(status)
 }
 fn save_latest(dir:&Path,key:&str,state:&Value)->Result<()>{
@@ -119,12 +121,12 @@ fn sql_plan(l:&Layer,m:TableMetadata)->Result<LayerPlan>{
     let predicate=compiled.as_ref().map_or_else(||"TRUE".to_owned(),|c|c.predicate.clone());
     let geometry=if let Some(t)=l.cfg.postgis_simplify_m{
         ensure!(m.srid==3857&&t.is_finite()&&(0.1..=1000.).contains(&t),"invalid source overview simplification");
-        format!("public.ST_SimplifyPreserveTopology({g},{t})")
-    }else{g.clone()};
+        format!("public.ST_Transform(public.ST_SimplifyPreserveTopology({g},{t}),4326)")
+    }else{"p.native_wgs".to_owned()};
     let sql=format!(r#"SELECT CASE WHEN public.ST_NDims({g})=2 AND public.GeometryType({g}) IN ('POINT','LINESTRING','POLYGON','MULTIPOINT','MULTILINESTRING','MULTIPOLYGON','GEOMETRYCOLLECTION') THEN public.ST_AsEWKB({g}) ELSE NULL END,
-public.ST_AsGeoJSON(public.ST_Transform({geometry},4326),9,0),({props})::text,
-ARRAY[public.ST_XMin(public.Box3D(public.ST_Transform({g},4326))),public.ST_YMin(public.Box3D(public.ST_Transform({g},4326))),public.ST_XMax(public.Box3D(public.ST_Transform({g},4326))),public.ST_YMax(public.Box3D(public.ST_Transform({g},4326)))]::float8[]
-FROM {table} AS t WHERE ({predicate}) AND {g} IS NOT NULL AND NOT public.ST_IsEmpty({g})"#);
+public.ST_AsGeoJSON({geometry},9,0),({props})::text,
+ARRAY[public.ST_XMin(public.Box3D(p.native_wgs)),public.ST_YMin(public.Box3D(p.native_wgs)),public.ST_XMax(public.Box3D(p.native_wgs)),public.ST_YMax(public.Box3D(p.native_wgs))]::float8[]
+FROM {table} AS t CROSS JOIN LATERAL (SELECT public.ST_Transform({g},4326) AS native_wgs OFFSET 0) AS p WHERE ({predicate}) AND {g} IS NOT NULL AND NOT public.ST_IsEmpty({g})"#);
     Ok(LayerPlan{fields,sql,params:compiled.map(|c|c.parameters).unwrap_or_default(),id:l.cfg.id.clone()})
 }
 async fn stream_line<T:Serialize>(writer:&mut tokio::process::ChildStdin,value:&T)->Result<usize>{
@@ -139,7 +141,7 @@ async fn generate(app:&Shared,store:&ProjectStore,key:&str,draft:&ProjectDraft,r
     let (mut client,connection)=timeout(Duration::from_secs(15),tokio_postgres::connect(selected[0].dsn.as_deref().context("missing connection")?,NoTls)).await??;
     let _driver=Driver(tokio::spawn(async move{let _=connection.await;}));
     let tx=client.build_transaction().read_only(true).isolation_level(IsolationLevel::RepeatableRead).start().await?;
-    tx.batch_execute("SET LOCAL statement_timeout='6h'; SET LOCAL lock_timeout='2s'; SET LOCAL idle_in_transaction_session_timeout='60s'; SET LOCAL search_path=pg_catalog,public;").await?;
+    tx.batch_execute(&format!("SET LOCAL statement_timeout='{}s'; SET LOCAL lock_timeout='2s'; SET LOCAL idle_in_transaction_session_timeout='60s'; SET LOCAL search_path=pg_catalog,public;",seconds())).await?;
     let mut plans=Vec::new();let mut configs=Vec::new();
     for l in selected{
         let binding=l.catalog_leaf.as_ref().context("missing catalog binding")?;
@@ -147,13 +149,13 @@ async fn generate(app:&Shared,store:&ProjectStore,key:&str,draft:&ProjectDraft,r
         let lp=sql_plan(l,meta)?;
         configs.push(json!({"id":l.cfg.id,"title":l.cfg.title,"kind":"vector","path":"map.rmsvector","min_zoom":l.cfg.min_zoom,"max_zoom":l.cfg.max_zoom,
          "visible":l.cfg.visible,"opacity":l.cfg.opacity,"blend_mode":l.cfg.blend_mode,"min_scale_denominator":l.cfg.min_scale_denominator,"max_scale_denominator":l.cfg.max_scale_denominator,
-         "style":l.cfg.style,"vector_mbtiles":{"layer":lp.id,"fields":lp.fields.keys().collect::<Vec<_>>(),"full_features":true}}));
+         "style":l.cfg.style,"vector_mbtiles":{"layer":lp.id,"fields":lp.fields.keys().collect::<Vec<_>>(),"full_features":true,"expected_archive_id":j.id,"expected_revision":request.revision}}));
         plans.push(lp);
     }
     let metadata=plans.iter().map(|lp|json!({"id":lp.id,"fields":lp.fields})).collect::<Vec<_>>();
     let mut child=Command::new("python3").arg("-I").arg("-c").arg(include_str!("full_vector_archive.py")).arg("write").arg(&file).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
     let mut writer=child.stdin.take().context("snapshot writer unavailable")?;
-    stream_line(&mut writer,&json!({"revision":request.revision,"layers":metadata,"max_bytes":request.max_bytes,"reserve_bytes":RESERVE})).await?;
+    stream_line(&mut writer,&json!({"revision":request.revision,"archive_id":j.id,"layers":metadata,"max_bytes":request.max_bytes,"reserve_bytes":RESERVE})).await?;
     for lp in &plans{
         let args:Vec<&(dyn ToSql+Sync)>=lp.params.iter().map(BoundValue::as_sql).collect();
         let stream=tx.query_raw(&lp.sql,args).await?;
@@ -177,7 +179,7 @@ async fn generate(app:&Shared,store:&ProjectStore,key:&str,draft:&ProjectDraft,r
     let config=json!({"renderer":"auto","view":app.view,"attribution":app.attribution,"layers":configs});
     let config_path=temp.path().join("config.json");
     std::fs::write(&config_path,serde_json::to_vec_pretty(&config)?)?;std::fs::File::open(&config_path)?.sync_all()?;std::fs::File::open(&file)?.sync_all()?;
-    for lp in &plans{let mut settings=vector_mbtiles::Settings{layer:lp.id.clone(),fields:lp.fields.keys().cloned().collect(),filter:None,metadata:None,full_features:true};settings.inspect(&file).await?;}
+    for lp in &plans{let mut settings=vector_mbtiles::Settings{layer:lp.id.clone(),fields:lp.fields.keys().cloned().collect(),filter:None,metadata:None,full_features:true,expected_archive_id:Some(j.id.clone()),expected_revision:Some(request.revision.clone())};settings.inspect(&file).await?;}
     ensure!(!j.cancel.load(Ordering::Acquire),"snapshot cancelled");fence(store,key,request,draft)?;
     let mut permissions=std::fs::metadata(&file)?.permissions();permissions.set_readonly(true);std::fs::set_permissions(&file,permissions)?;
     {let mut state=j.state.lock().unwrap();ensure!(!j.cancel.load(Ordering::Acquire),"snapshot cancelled");*state="publishing".into();}

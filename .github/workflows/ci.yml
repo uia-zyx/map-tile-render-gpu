@@ -13,7 +13,7 @@ jobs:
         with:
           node-version: 22
       - run: npm ci --prefix web && npm test --prefix web && npm run build --prefix web
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 poppler-utils python3-pil
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 poppler-utils python3-pil libsqlite3-0 strace
       - run: /usr/bin/python3 tests/react_update_depth_mock.py "$RUNNER_TEMP/workspace-browser"
       - run: /usr/bin/python3 tests/render_http_error_mock.py "$RUNNER_TEMP/workspace-browser"
       - run: cargo test --locked
@@ -53,6 +53,15 @@ jobs:
             ('A', ST_Transform(ST_SetSRID(ST_MakePoint(37.6,55.7),4326),3857)),
             ('B', ST_Transform(ST_SetSRID(ST_MakePoint(12.4,41.9),4326),3857));
           CREATE INDEX places_geom_idx ON map_tile_test.places USING gist (geom);
+          CREATE TABLE map_tile_test.snapshot_lines (id text PRIMARY KEY, name text, category text, height double precision, active boolean, tags jsonb, geom geometry(LineString,3857) NOT NULL);
+          INSERT INTO map_tile_test.snapshot_lines VALUES
+            ('L','Crossing road','major',12.5,true,'{"category":"major","surface":"asphalt"}'::jsonb,ST_Transform(ST_GeomFromText('LINESTRING(37.58 55.6998,37.5998 55.7,37.6002 55.7,37.62 55.7002)',4326),3857)),
+            ('X','Excluded road','minor',3,false,'{"category":"minor"}'::jsonb,ST_Transform(ST_GeomFromText('LINESTRING(37.58 55.6999,37.62 55.6999)',4326),3857));
+          CREATE INDEX snapshot_lines_geom_idx ON map_tile_test.snapshot_lines USING gist (geom);
+          CREATE TABLE map_tile_test.snapshot_areas (id text PRIMARY KEY,name text,category text,height double precision,active boolean,tags jsonb,geom geometry(Polygon,3857) NOT NULL);
+          INSERT INTO map_tile_test.snapshot_areas VALUES
+            ('P','Park with hole','park',5.75,true,'{"category":"park","leaf":"mixed"}'::jsonb,ST_Transform(ST_GeomFromText('POLYGON((37.59 55.69,37.61 55.69,37.61 55.71,37.59 55.71,37.59 55.69),(37.59994 55.69996,37.59994 55.70004,37.60006 55.70004,37.60006 55.69996,37.59994 55.69996))',4326),3857));
+          CREATE INDEX snapshot_areas_geom_idx ON map_tile_test.snapshot_areas USING gist (geom);
           CREATE TABLE map_tile_test.overview_polygons (id text PRIMARY KEY,geom geometry(Polygon,3857) NOT NULL);
           INSERT INTO map_tile_test.overview_polygons VALUES
             ('P',ST_Transform(ST_GeomFromText('POLYGON((37.60 55.70,37.603 55.70001,37.606 55.70001,37.61 55.70,37.61 55.71,37.60 55.71,37.60 55.70))',4326),3857)),
@@ -180,7 +189,7 @@ jobs:
           CREATE INDEX query_group_geom_idx ON map_tile_test.query_group USING gist (geom);
           CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
-          GRANT SELECT ON map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.zoom_features,map_tile_test.zoom_literal,map_tile_test.inspect_places,map_tile_test.parsed_features,map_tile_test.wkb_mixed,map_tile_test.wkb_z,map_tile_test.wkb_dense,map_tile_test.wkb_dense_lines,map_tile_test.wkb_large_polygon TO map_reader;
+          GRANT SELECT ON map_tile_test.snapshot_lines,map_tile_test.snapshot_areas,map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.zoom_features,map_tile_test.zoom_literal,map_tile_test.inspect_places,map_tile_test.parsed_features,map_tile_test.wkb_mixed,map_tile_test.wkb_z,map_tile_test.wkb_dense,map_tile_test.wkb_dense_lines,map_tile_test.wkb_large_polygon TO map_reader;
           GRANT SELECT ON map_tile_test.overview_perf_polygon,map_tile_test.overview_perf_line TO map_reader;
           GRANT SELECT ON public.pg_stat_statements,map_tile_test.query_group TO map_reader;
           GRANT SELECT ON map_tile_test.halo_dense_poly,map_tile_test.byte_dense_lines,map_tile_test.parent_base,map_tile_test.parent_detail,map_tile_test.parent_wgs84,map_tile_test.parent_cross,map_tile_test.parent_dense,map_tile_test.parent_geom,map_tile_test.parent_geom4326,map_tile_test.parent_near,map_tile_test.parent_invalid TO map_reader;

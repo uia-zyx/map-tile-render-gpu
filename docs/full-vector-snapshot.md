@@ -27,7 +27,7 @@ generation starts from plan. Then explicitly POST the same request to
 `/api/projects/{slug}/vector-snapshot`. GET that endpoint returns progress
 (actual features, input bytes and completed layers). POST
 `/api/projects/{slug}/vector-snapshot/cancel` cancels between features/bounded
-query waits. One background capture globally, at most six hours, one database,
+query waits. One background capture globally, six-hour default (operator setting MAP_VECTOR_SNAPSHOT_MAX_SECONDS, 60 seconds–7 days), one database,
 1–128 selected layers. No partial config is published on failure, cancellation
 or changed project revision. A crash may leave hidden staging files; they are
 never activated and can be removed by the operator after stopping the server.
@@ -58,9 +58,8 @@ Run an independent normal renderer with `MAP_CONFIG` pointing to that config
 and a separate empty `MAP_PROJECTS_DIR`, without any PostGIS DSN/catalog.
 The offline copy doesn't replace the original project automatically. No legacy
 SQL fallback; changing SQL needs a fresh capture from the original project.
-The configured vector source is read-only and refuses project source filters;
+The configured vector source is read-only, pins its archive ID and capture revision (including on restart), and refuses project source filters;
 a normal offline project may be created from these configured sources and
 restyled. Current archive uses ordinary native XYZ rendering; vector MVT output,
 expanded metatiles/WMS, local SDK decoding and public MBTiles export are separate
-capabilities not claimed here. The runtime uses Python 3 standard-library
-SQLite just like the existing configured MBTiles reader, no network/PG process.
+capabilities not claimed here. The background writer uses one Python 3 standard-library SQLite process; ordinary full-feature XYZ renders load system SQLite >=3.31 <4 directly in the Rust server, with bounded read-only pooled connections and no per-tile process or PostgreSQL. Linux package libsqlite3-0 is included in the Docker runtime; other-platform native archive runtime has not been validated. Legacy configured vector MBTiles remains on its existing helper path. No universal 20ms latency promise: geometry/style/PNG work and source density remain relevant.
