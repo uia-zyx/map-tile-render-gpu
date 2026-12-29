@@ -1974,6 +1974,7 @@ dependencies = [
  "bytemuck",
  "crc32fast",
  "earcutr",
+ "flate2",
  "fontdue",
  "futures-util",
  "geojson",
