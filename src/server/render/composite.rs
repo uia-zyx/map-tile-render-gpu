@@ -1073,7 +1073,7 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
     if postgis&&(!versioned_postgis||(tegola.is_none()&&!s.source_cache.final_cache_readable())){return Err("raw_cache_not_readable");}
     if dependencies.iter().any(|&i|s.layers[i].cfg.vector_mbtiles.is_some()||s.layers[i].cfg.raster_mbtiles.is_some()){return Err("mbtiles_lineage");}
     let mut h=Sha256::new();
-    if let Some(rt)=tegola{h.update(b"composite-tegola-lineage-v1");h.update(rt.map().as_bytes());if rt.split_overlay_enabled(){h.update(b"measured-split-overlay-v1");}}else{h.update(b"composite-source-lineage-v4");}
+    if let Some(rt)=tegola{h.update(b"composite-tegola-lineage-v1");h.update(rt.map().as_bytes());if rt.split_overlay_enabled(){h.update(b"measured-split-overlay-v1");}if rt.exact_point_overlay_enabled(){h.update(b"exact-point-overlay-v1");}}else{h.update(b"composite-source-lineage-v4");}
     h.update(s.source_cache.source_epoch());
     // The persistent source revision fences cache identity across restart.
     // The process-local generation is checked separately during a request.

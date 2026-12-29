@@ -6,8 +6,11 @@ use super::*;
 pub(in crate::server) mod manager;
 #[path = "tegola_line_measure_sql.rs"]
 mod measured_sql;
+#[path="tegola_point_domain.rs"]
+mod point_domain;
+pub(in crate::server) use point_domain::{PointDomain,covering_point_domain};
 use anyhow::{ensure,bail};
-use map_tile_render_gpu::{catalog::{BoundValue,ColumnKind,TableMetadata},sdk::{mvt_required_fields,mvt_native_requirements,mvt_native_geometry_issues,mvt_native_measured_geometry_issues,mvt_native_split_overlay_profile,mvt_native_shared_base_style,native_tag_key,NativeMvtProjection,NativeOverlayProfile},mvt_decode::{MvtGeometryKind,MvtLayerSpec,MEMBER_FIELD,MAX_MEMBERS,membership_token,NATIVE_MEASURE_FIELD,validate_native_measured_style}};
+use map_tile_render_gpu::{catalog::{BoundValue,ColumnKind,TableMetadata},sdk::{mvt_required_fields,mvt_native_requirements,mvt_native_geometry_issues,mvt_native_measured_geometry_issues,mvt_native_split_overlay_profile,mvt_native_shared_base_style,mvt_native_exact_point_overlay_supported,native_tag_key,NativeMvtProjection,NativeOverlayProfile},mvt_decode::{MvtGeometryKind,MvtLayerSpec,MEMBER_FIELD,MAX_MEMBERS,membership_token,NATIVE_MEASURE_FIELD,NATIVE_POINT_COORDINATE_FIELD,NATIVE_POINT_COORDINATE_ENCODING,validate_native_measured_style}};
 use sha2::{Digest,Sha256};
 use std::collections::{BTreeMap,BTreeSet};
 use std::time::Duration;
@@ -24,7 +27,7 @@ struct Issue {id:String,reason:&'static str}
 #[derive(Clone,Debug,Serialize)]
 struct Leaf {source_layer:String,source_identity:String,filter_identity:String,#[serde(skip_serializing_if="Option::is_none")] member:Option<String>,#[serde(skip_serializing_if="Option::is_none")] overlay_profile:Option<NativeOverlayProfile>}
 #[derive(Clone,PartialEq)]
-struct Group {id:String,name:String,sql:String,geometry_type:String,fields:BTreeMap<String,String>,filter:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool}
+struct Group {id:String,name:String,sql:String,geometry_type:String,fields:BTreeMap<String,String>,filter:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool,exact_points:bool,point_domain:Option<PointDomain>}
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct SourceZoomPolicy {rules:Vec<SourceZoomRule>}
@@ -84,6 +87,25 @@ pub(in crate::server) fn coverage_contract(l:&Layer,style:&Style,kind:MvtGeometr
   }
  }
  if active.clone().all(|z|style.query_padding_for_zoom(z)<=64.*2f64.powi(i32::from(z.saturating_sub(cap)))){Ok(None)}else{Err("style_search_buffer_exceeds_tegola_anchor")}
+}
+/// Exact Point overlay uses the entire restored point scene from one
+/// covering key. No high-detail base point pass; encoded coordinates remain
+/// standard MVT and the raw transport is internal to the trusted source.
+pub(in crate::server) fn point_coverage_contract(l:&Layer,style:&Style,kind:MvtGeometryKind,source_simplification:bool,cap:u8,domain:Option<&PointDomain>)->std::result::Result<NativeOverlayProfile,&'static str>{
+ if kind!=MvtGeometryKind::Point||source_simplification||!mvt_native_exact_point_overlay_supported(style){return Err("native_exact_point_style_unsupported")}
+ for z in (l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::scale_visibility::xyz(*z))){
+  let overlay=style.query_padding_for_zoom(z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING);
+  if !overlay.is_finite()||overlay>4096.{return Err("native_exact_point_overlay_budget")}
+  if domain.is_none()&&overlay>64.*2f64.powi(i32::from(z)){return Err("point_overlay_world_domain_not_attested")}
+  if cap>22{return Err("invalid_exact_point_cache_cap")}
+ }
+ Ok(NativeOverlayProfile::ExactPoint)
+}
+pub(in crate::server) fn managed_point_domain(generation:&str)->Option<PointDomain>{
+ let pointer=PathBuf::from(std::env::var_os("MAP_POSTGIS_FINAL_STATIC_POINTER")?);
+ let source=PathBuf::from(std::env::var_os("MAP_SHEET_SOURCE_PROVENANCE")?);
+ let digest=std::env::var("MAP_SHEET_PROVENANCE_SHA256").ok()?;
+ point_domain::read_attested_domain(generation,&digest,&pointer,&source).ok()
 }
 impl SourceZoomPolicy{
  fn sql_case(&self,value:fn(&SourceZoomRule)->f64)->Result<String>{
@@ -150,10 +172,13 @@ fn predicate(f:&FilterExpr,m:&TableMetadata)->Result<String>{
 fn kind(s:&str)->Result<&'static str>{Ok(match s.to_ascii_uppercase().as_str(){
  "POINT"=>"Point","MULTIPOINT"=>"MultiPoint","LINESTRING"=>"LineString","MULTILINESTRING"=>"MultiLineString","POLYGON"=>"Polygon","MULTIPOLYGON"=>"MultiPolygon",_=>bail!("unsupported registered geometry")})}
 fn group_for(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>)->Result<Group>{group_for_profile(m,fields,f,projection,source_zoom_policy,false)}
-fn group_for_profile(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,measured:bool)->Result<Group>{group_with_members_profile(m,fields,f,projection,source_zoom_policy,BTreeMap::new(),measured)}
-fn group_with_members(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>)->Result<Group>{group_with_members_profile(m,fields,f,projection,source_zoom_policy,members,false)}
-fn group_with_members_profile(m:&TableMetadata,mut fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool)->Result<Group>{
+fn group_for_profile(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,measured:bool)->Result<Group>{group_with_members_exact_profile(m,fields,f,projection,source_zoom_policy,BTreeMap::new(),measured,false,None)}
+fn group_with_members(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>)->Result<Group>{group_with_members_exact_profile(m,fields,f,projection,source_zoom_policy,members,false,false,None)}
+fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool,exact_points:bool,point_domain:Option<PointDomain>)->Result<Group>{
  ensure!(!measured||members.is_empty(),"measured membership is unsupported");
+ ensure!(!exact_points||!measured&&source_zoom_policy.is_none()&&m.srid==3857&&m.geometry_type.eq_ignore_ascii_case("POINT")&&m.table=="planet_osm_point"&&m.geometry_column=="way"&&m.schema.starts_with("map_region_")&&m.columns.iter().any(|c|c.name=="id"&&c.kind==ColumnKind::Text&&!c.nullable),"exact point requires attested 2D3857 managed Point source");
+ ensure!(exact_points||point_domain.is_none(),"unbound point domain");
+ ensure!(fields.len()+usize::from(!members.is_empty())+usize::from(exact_points)<=32,"native transport field budget exceeded");
  ensure!(matches!(m.srid,3857|4326),"unsupported source CRS");
  let mut geometry_type=kind(&m.geometry_type)?.to_owned();let geom=ident(&m.geometry_column)?;
  let f=f.as_ref().map(normalize).transpose()?;
@@ -191,6 +216,13 @@ fn group_with_members_profile(m:&TableMetadata,mut fields:BTreeMap<String,String
    _=>bail!("selected scalar type unsupported")
   };if measured{let scalar=if let Some((expr,_))=expr.rsplit_once(" AS "){expr.to_owned()}else{expr.clone()};measured_fields.push((scalar,id));}select.push(expr);
  }
+ if exact_points{
+  ensure!(!fields.contains_key(NATIVE_POINT_COORDINATE_FIELD),"reserved exact point transport field");
+  // One coordinate transformation, original 2D WGS84 binary doubles from
+  // big-endian WKB Point payload. Header is exactly 5 bytes for 2D Point.
+  select.push(format!("('rmspt1:'||encode(substring(ST_AsBinary(ST_Transform({g},4326),'XDR') from 6 for 16),'hex')) AS \"{NATIVE_POINT_COORDINATE_FIELD}\""));
+  fields.insert(NATIVE_POINT_COORDINATE_FIELD.into(),"String".into());
+ }
  let mut sql=format!("SELECT ST_AsMVTGeom({projected},ST_TileEnvelope(!Z!,!X!,!Y!),4096,1024,true) AS geom{} FROM {table} AS t WHERE {g} && {bbox}",if select.is_empty(){String::new()}else{format!(", {}",select.join(", "))});
  if let Some(f)=&f{sql.push_str(" AND ");sql.push_str(&predicate(f,m)?);}
  if let Some(where_)=member_where{sql.push_str(&format!(" AND ({where_})"));fields.insert(MEMBER_FIELD.into(),"String".into());}
@@ -205,6 +237,12 @@ fn group_with_members_profile(m:&TableMetadata,mut fields:BTreeMap<String,String
   }
   sql.push_str(&format!(" ORDER BY ST_XMin(Box3D({g})),ST_YMin(Box3D({g}))"));
  }
+ if exact_points{
+  // Point candidate thinning/ties must not inherit unstable heap order;
+  // match the old source's coordinate ordering and use attested managed ID
+  // only as a deterministic hidden tie (not a projected attribute).
+  sql.push_str(&format!(" ORDER BY ST_X({g}),ST_Y({g}),t.\"id\""));
+ }
  if measured{
   ensure!(m.srid==3857&&(m.schema=="map_region"||m.schema.starts_with("map_region_"))&&m.table=="planet_osm_line"&&native_kind(&geometry_type)==MvtGeometryKind::Line&&source_zoom_policy.is_none(),"measured profile requires attested managed unsimplified line source");
   ensure!(m.columns.iter().any(|c|c.name=="id"&&c.kind==ColumnKind::Text&&!c.nullable)&&fields.len()<32&&!fields.contains_key(NATIVE_MEASURE_FIELD),"measured source stable identity or attribute budget unavailable");
@@ -217,8 +255,9 @@ fn group_with_members_profile(m:&TableMetadata,mut fields:BTreeMap<String,String
  let mut identity=json!({"schema":m.schema,"table":m.table,"geometry":m.geometry_column,"srid":m.srid,"geometry_type":geometry_type,"fields":fields,"filter_expr":f,"sql":sql});
  if let Some(p)=&projection{identity["native_projection"]=serde_json::to_value(p)?;}if let Some(p)=&source_zoom_policy{identity["source_zoom_policy"]=serde_json::to_value(p)?;}if !members.is_empty(){identity["members"]=serde_json::to_value(&members)?;}
  if measured{identity["native_line_measures"]=json!(true);identity["native_line_measure_encoding"]=json!("rmsm1");}
+ if exact_points{identity["native_point_coordinates"]=json!(NATIVE_POINT_COORDINATE_ENCODING);if let Some(domain)=&point_domain{identity["native_point_domain"]=json!(domain);}}
  let id=format!("q_{}",&digest(&identity)?[..24]);let name=format!("l_{}",hex(id.as_bytes()));
- Ok(Group{id,name,sql,geometry_type,fields,filter:f,projection,source_zoom_policy,members,measured})
+ Ok(Group{id,name,sql,geometry_type,fields,filter:f,projection,source_zoom_policy,members,measured,exact_points,point_domain})
 }
 fn external_revisions()->Result<BTreeMap<String,String>>{
  let raw=std::env::var("MAP_TEGOLA_EXTERNAL_REVISIONS_JSON").unwrap_or_else(|_|"{}".into());ensure!(raw.len()<=16*1024,"revision policy too large");
@@ -277,7 +316,7 @@ fn paint_for(l:&Layer,g:&Group,member:Option<&str>)->Vec<Value>{
 fn q(s:&str)->String{serde_json::to_string(s).expect("TOML safe string")}
 fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTreeMap<String,Group>,leaves:&BTreeMap<String,Leaf>,paint:Vec<Value>,unsupported:&[Issue],native_fidelity:&[Issue])->Result<Bundle>{
  let cap=req.cache_maxzoom;
- let layers=groups.values().map(|g|{let mut layer=json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter});if let Some(p)=&g.projection{layer["native_projection"]=json!(p);}if let Some(p)=&g.source_zoom_policy{layer["source_zoom_policy"]=json!(p);}if !g.members.is_empty(){layer["members"]=json!(g.members);}if g.measured{layer["native_line_measures"]=json!(true);layer["native_line_measure_encoding"]=json!("rmsm1");}layer}).collect::<Vec<_>>();
+ let layers=groups.values().map(|g|{let mut layer=json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter});if let Some(p)=&g.projection{layer["native_projection"]=json!(p);}if let Some(p)=&g.source_zoom_policy{layer["source_zoom_policy"]=json!(p);}if !g.members.is_empty(){layer["members"]=json!(g.members);}if g.measured{layer["native_line_measures"]=json!(true);layer["native_line_measure_encoding"]=json!("rmsm1");}if g.exact_points{layer["native_point_coordinates"]=json!(NATIVE_POINT_COORDINATE_ENCODING);if let Some(domain)=&g.point_domain{layer["native_point_domain"]=json!(domain);}}layer}).collect::<Vec<_>>();
  let source=json!({"project":project,"source_id":scope,"data_revision":data_revision,"cap":cap,"layers":layers,"validation_profile":"rust-native-mvt-v1","anchor_policy":{"logical_region_zoom":14,"physical_maxzoom":cap,"addressing":"sparse_actual_xyz"},
    "consumer_limits":{"compressed_bytes":2097152,"expanded_bytes":8388608,"features":20000,"vertices_per_layer":250000,"command_varints":750000,"tags":500000,"decoded_layer_bytes":8388608,"decoded_project_bytes":33554432}});
  let map=format!("rms_{}",&digest(&source)?[..24]);
@@ -289,7 +328,7 @@ fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTre
  let bindings=json!({"format":"rms-tegola-bindings-v1","project":project,"style_revision":req.revision,"map":map,"data_revision":data_revision,"leaves":leaves,"maplibre_unsupported":unsupported.iter().map(|u|&u.id).collect::<Vec<_>>(),"native_unsupported":[],"native_fidelity_issues":native_fidelity});
  let url=format!("/api/projects/{project}/tegola/tiles/{{z}}/{{x}}/{{y}}.pbf?map={map}&rev={}",req.revision);
  let tilejson=json!({"tilejson":"3.0.0","scheme":"xyz","tiles":[url],"tileSize":256,"minzoom":0,"maxzoom":cap,
-  "vector_layers":groups.values().map(|g|json!({"id":g.name,"fields":g.fields,"minzoom":0,"maxzoom":cap})).collect::<Vec<_>>()});
+  "vector_layers":groups.values().map(|g|{let mut visible_fields=g.fields.clone();visible_fields.remove(NATIVE_POINT_COORDINATE_FIELD);json!({"id":g.name,"fields":visible_fields,"minzoom":0,"maxzoom":cap})}).collect::<Vec<_>>()});
  // Relative route only: the API/adapter must resolve against trusted origin
  // before delivery/export. Never reflect untrusted Host or credentials.
  let mut layers=vec![json!({"id":"background","type":"background","paint":{"background-color":"#e5e9e9"}})];layers.extend(paint);
@@ -299,29 +338,29 @@ fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTre
  Ok(Bundle{map,data_revision:data_revision.into(),manifest,toml,bindings,style,tilejson})
 }
 #[derive(Clone)]
-struct Eligible {idx:usize,m:TableMetadata,fields:BTreeMap<String,String>,projection:Option<NativeMvtProjection>,policy:Option<SourceZoomPolicy>,filter:Option<FilterExpr>}
-struct Cluster {m:TableMetadata,fields:BTreeMap<String,String>,projection:Option<NativeMvtProjection>,policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,leaves:Vec<(usize,String)>}
+struct Eligible {idx:usize,m:TableMetadata,fields:BTreeMap<String,String>,projection:Option<NativeMvtProjection>,policy:Option<SourceZoomPolicy>,filter:Option<FilterExpr>,exact_points:bool,point_domain:Option<PointDomain>}
+struct Cluster {m:TableMetadata,fields:BTreeMap<String,String>,projection:Option<NativeMvtProjection>,policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,leaves:Vec<(usize,String)>,exact_points:bool,point_domain:Option<PointDomain>}
 impl Cluster{
- fn new(v:Eligible)->Result<Self>{let token=membership_token(&v.filter)?;Ok(Self{m:v.m,fields:v.fields,projection:v.projection,policy:v.policy,members:BTreeMap::from([(token.clone(),v.filter)]),leaves:vec![(v.idx,token)]})}
+ fn new(v:Eligible)->Result<Self>{let token=membership_token(&v.filter)?;Ok(Self{m:v.m,fields:v.fields,projection:v.projection,policy:v.policy,members:BTreeMap::from([(token.clone(),v.filter)]),leaves:vec![(v.idx,token)],exact_points:v.exact_points,point_domain:v.point_domain})}
  fn try_add(&mut self,v:&Eligible)->Result<bool>{
-  if self.m.schema!=v.m.schema||self.m.table!=v.m.table||self.m.geometry_column!=v.m.geometry_column||self.m.srid!=v.m.srid||self.m.geometry_type!=v.m.geometry_type||self.policy!=v.policy{return Ok(false)}
+  if self.m.schema!=v.m.schema||self.m.table!=v.m.table||self.m.geometry_column!=v.m.geometry_column||self.m.srid!=v.m.srid||self.m.geometry_type!=v.m.geometry_type||self.policy!=v.policy||self.exact_points!=v.exact_points||self.point_domain!=v.point_domain{return Ok(false)}
   let token=membership_token(&v.filter)?;if let Some(existing)=self.members.get(&token){ensure!(existing==&v.filter,"managed membership hash collision");}
   let count=self.members.len()+usize::from(!self.members.contains_key(&token));if count>MAX_MEMBERS{return Ok(false)}
   let mut fields=self.fields.clone();for (name,typ) in &v.fields{if let Some(previous)=fields.insert(name.clone(),typ.clone()){ensure!(previous==*typ,"physical field type disagreement");}}
-  if fields.len()+usize::from(count>1)>32{return Ok(false)}
+  if fields.len()+usize::from(count>1)+usize::from(self.exact_points)>32{return Ok(false)}
   let projection=match (&self.projection,&v.projection){(None,None)=>None,(a,b)=>{let mut p=a.clone().unwrap_or_default();if let Some(b)=b{p.null_fields.extend(b.null_fields.iter().cloned());p.missing_fields.extend(b.missing_fields.iter().cloned());p.tag_fields.extend(b.tag_fields.iter().cloned());}if p.validate(&MvtLayerSpec{name:"compiled".into(),fields:fields.clone(),filter:None}).is_err(){return Ok(false)}Some(p)}};
   self.fields=fields;self.projection=projection;self.members.insert(token.clone(),v.filter.clone());self.leaves.push((v.idx,token));Ok(true)
  }
  fn finish(self)->Result<(Group,Vec<(usize,Option<String>)>)>{
   let multi=self.members.len()>1;let filter=if multi{None}else{self.members.values().next().cloned().flatten()};
-  let group=group_with_members(&self.m,self.fields,filter,self.projection,self.policy,if multi{self.members}else{BTreeMap::new()})?;
+  let group=group_with_members_exact_profile(&self.m,self.fields,filter,self.projection,self.policy,if multi{self.members}else{BTreeMap::new()},false,self.exact_points,self.point_domain)?;
   Ok((group,self.leaves.into_iter().map(|(i,token)|(i,multi.then_some(token))).collect()))
  }
 }
 fn coalesce_managed(mut candidates:Vec<Eligible>)->Result<Vec<(Group,Vec<(usize,Option<String>)>)>>{
  // Sort deterministic source contracts, not paint order; the same catalog
  // and projected field sets give the same immutable groups and member IDs.
- let mut keyed=Vec::new();for v in candidates.drain(..){let key=canonical(&json!({"schema":v.m.schema,"table":v.m.table,"geom":v.m.geometry_column,"srid":v.m.srid,"kind":v.m.geometry_type,"policy":v.policy,"fields":v.fields,"projection":v.projection,"filter":v.filter}))?;keyed.push((key,v));}
+ let mut keyed=Vec::new();for v in candidates.drain(..){let mut contract=json!({"schema":v.m.schema,"table":v.m.table,"geom":v.m.geometry_column,"srid":v.m.srid,"kind":v.m.geometry_type,"policy":v.policy,"fields":v.fields,"projection":v.projection,"filter":v.filter});if v.exact_points{contract["exact_points"]=json!(true);contract["point_domain"]=json!(v.point_domain);}let key=canonical(&contract)?;keyed.push((key,v));}
  keyed.sort_by(|a,b|a.0.cmp(&b.0));let mut clusters:Vec<Cluster>=Vec::new();
  for (_,v) in keyed{let mut added=false;for c in &mut clusters{if c.try_add(&v)?{added=true;break}}if !added{clusters.push(Cluster::new(v)?);}}
  clusters.into_iter().map(Cluster::finish).collect()
@@ -340,6 +379,7 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  if candidates.is_empty(){if plan.issues.is_empty(){plan.issues.push(Issue{id:"project".into(),reason:"no_postgis_sources"});}return Ok(plan)}
  let first=candidates[0].1;let binding=first.catalog_leaf.as_ref().unwrap();let source=binding.source_id();let dsn=first.dsn.as_deref().unwrap();
  let managed=source_cache::managed_regional_generation(first);
+ let permit_points=std::env::var("MAP_TEGOLA_EXACT_POINT_PREVIEW").as_deref()==Ok("1");let attested_point_domain=if permit_points{managed.as_deref().and_then(managed_point_domain)}else{None};
  let revisions=external_revisions()?;let policy=public_fields()?;
  let data_revision=if let Some(g)=managed.as_ref(){g.clone()}else if source_cache::managed_regional_source(first).is_some(){plan.issues.push(Issue{id:first.cfg.id.clone(),reason:"stale_managed_generation"});return Ok(plan)}
   else if let Some(r)=revisions.get(source){r.clone()}else{plan.issues.push(Issue{id:first.cfg.id.clone(),reason:"external_data_revision_required"});return Ok(plan)};
@@ -371,10 +411,14 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
     let geom_kind=native_kind(kind(&m.geometry_type)?);
   let phase=mvt_native_geometry_issues(&l.cfg.style,geom_kind).iter().any(|v|matches!(*v,"line_full_path_dash_phase"|"line_full_path_label_anchor"));
   let measured=std::env::var("MAP_TEGOLA_MEASURED_PREVIEW").as_deref()==Ok("1")&&managed.as_ref().is_some_and(|g|m.schema==format!("map_region_{g}")||m.schema=="map_region")&&geom_kind==MvtGeometryKind::Line&&source_policy.is_none()&&phase&&validate_native_measured_style(&l.cfg.style).is_ok();
-  match coverage_contract(l,&l.cfg.style,geom_kind,measured,source_policy.is_some(),req.cache_maxzoom,permit_split){
+  let exact_points=permit_points&&managed.is_some()&&m.srid==3857&&m.geometry_type.eq_ignore_ascii_case("POINT")&&m.table=="planet_osm_point"&&m.geometry_column=="way"&&source_policy.is_none();
+  let point_domain=if exact_points{attested_point_domain.clone()}else{None};
+  if exact_points&&fields.len()>=32{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"exact_point_transport_field_budget"});continue}
+  let coverage=if exact_points{point_coverage_contract(l,&l.cfg.style,geom_kind,source_policy.is_some(),req.cache_maxzoom,point_domain.as_ref()).map(Some)}else{coverage_contract(l,&l.cfg.style,geom_kind,measured,source_policy.is_some(),req.cache_maxzoom,permit_split)};
+  match coverage{
    Ok(Some(profile))=>{overlay_profiles.insert(idx,profile);},Ok(None)=>{},Err(reason)=>{plan.issues.push(Issue{id:l.cfg.id.clone(),reason});continue}
   }
-  if measured{match group_for_profile(m,fields,filter,projection,source_policy,true){Ok(group)=>measured_built.push((group,vec![(idx,None)])),Err(_)=>plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_or_measured_profile_unsupported"})};}else{eligible.push(Eligible{idx,m:m.clone(),fields,projection,policy:source_policy,filter});}
+  if measured{match group_for_profile(m,fields,filter,projection,source_policy,true){Ok(group)=>measured_built.push((group,vec![(idx,None)])),Err(_)=>plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_or_measured_profile_unsupported"})};}else{eligible.push(Eligible{idx,m:m.clone(),fields,projection,policy:source_policy,filter,exact_points,point_domain});}
  }
  let mut built=if managed.is_some(){coalesce_managed(eligible)?}else{
   // External permissions are per leaf, not implicitly widened to a union.
@@ -387,7 +431,7 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   let fidelity=if group.measured{mvt_native_measured_geometry_issues(&l.cfg.style)}else{mvt_native_geometry_issues(&l.cfg.style,native_kind(&group.geometry_type))};
   for reason in fidelity{plan.native_fidelity_issues.push(Issue{id:l.cfg.id.clone(),reason});}
   let overlay_profile=overlay_profiles.remove(&idx);
-  if overlay_profile.is_some(){plan.native_fidelity_issues.push(Issue{id:l.cfg.id.clone(),reason:"coarser_overlay_quantization"});}
+  if let Some(profile)=overlay_profile{plan.native_fidelity_issues.push(Issue{id:l.cfg.id.clone(),reason:if profile==NativeOverlayProfile::ExactPoint{"exact_point_coordinate_preview"}else{"coarser_overlay_quantization"}});}
   if shared_extent_requires_covered_viewport(l,&l.cfg.style,native_kind(&group.geometry_type),req.cache_maxzoom,overlay_profile){plan.native_fidelity_issues.push(Issue{id:l.cfg.id.clone(),reason:"shared_extent_requires_covered_viewport"});}
   let identity=app.source_identities[idx].context("missing saved source identity")?;
   leaves.insert(l.cfg.id.clone(),Leaf{source_layer:group.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter),member:member.clone(),overlay_profile});
@@ -627,7 +671,7 @@ mod tests{
   // shared MVT must not disclose filter-only kind, nor confuse SQL NULL.
   let pm=catalog::inspect_table(&tx,&catalog::TableRef{id:"points".into(),schema:schema.clone(),table:"planet_osm_point".into(),geometry_column:"way".into()}).await.unwrap();
   let probe_filters=vec![Some(json!({"op":"is_null","column":"nullable_probe"})),Some(json!({"op":"eq","column":"nullable_probe","value":"x"})),Some(json!({"op":"ne","column":"nullable_probe","value":"x"})),Some(json!({"op":"and","children":[{"op":"eq","column":"kind","value":"amenity"},{"op":"or","children":[{"op":"is_null","column":"nullable_probe"},{"op":"eq","column":"nullable_probe","value":"x"}]}]})),None,Some(json!({"op":"eq","column":"nullable_probe","value":"x"}))];
-  let probe=probe_filters.into_iter().enumerate().map(|(idx,f)|Eligible{idx,m:pm.clone(),fields:BTreeMap::from([("id".into(),"String".into()),("nullable_probe".into(),"String".into())]),projection:Some(NativeMvtProjection{null_fields:BTreeSet::from(["nullable_probe".into()]),..Default::default()}),policy:None,filter:f.map(|v|normalize(&serde_json::from_value(v).unwrap()).unwrap())}).collect();
+  let probe=probe_filters.into_iter().enumerate().map(|(idx,f)|Eligible{idx,m:pm.clone(),fields:BTreeMap::from([("id".into(),"String".into()),("nullable_probe".into(),"String".into())]),projection:Some(NativeMvtProjection{null_fields:BTreeSet::from(["nullable_probe".into()]),..Default::default()}),policy:None,filter:f.map(|v|normalize(&serde_json::from_value(v).unwrap()).unwrap()),exact_points:false,point_domain:None}).collect();
   let probe=membership_oracle(&tx,probe,anchor,"nullable-inherited").await;assert_eq!(probe.len(),1);assert_eq!(probe[0].0.members.len(),5);assert!(!probe[0].0.fields.contains_key("kind"));
   for (project,request) in [("tegola-base-schema",json!({"title":"Regional schema","clone_configured":true})),("tegola-soviet-schema",json!({"title":"Soviet schema","preset":"soviet-civil"}))]{
    let prefix=format!("/api/projects/{project}");let (st,p)=call(&router,"POST",&prefix,request).await;assert_eq!(st,StatusCode::OK,"{p}");let rev=store.active_revision(project).unwrap().unwrap();
@@ -643,7 +687,7 @@ mod tests{
     if full_pad>64.{println!("TEGOLA_STOCK_HALO_DIAG project={project} id={} kind={:?} full={full_pad:.1} base={base_pad:.1} source_schedule={} labels={:?} point_asset={} point_declutter={} civil={} historical={} generalize={} native_issues={:?}",l.cfg.id,kind,policy.is_some(),s.label.as_ref().map(|l|l.placement),s.point_asset.is_some(),s.point_declutter.is_some(),s.civil_symbols,s.civil_symbols_historical,s.generalize,mvt_native_geometry_issues(s,kind));}
 
     let (fields,projection)=fields_for(&l.cfg.style,&m,Some(&BTreeSet::from(["id".into()])),true).unwrap_or_else(|_|{property_unsupported+=1;(BTreeMap::from([("id".into(),"String".into())]),None)});
-    candidates.push(Eligible{idx,m,fields,projection,policy,filter:binding.filter.as_ref().map(normalize).transpose().unwrap()});
+    candidates.push(Eligible{idx,m,fields,projection,policy,filter:binding.filter.as_ref().map(normalize).transpose().unwrap(),exact_points:false,point_domain:None});
    }
    let n=candidates.len();let groups=membership_oracle(&tx,candidates,anchor,project).await;println!("TEGOLA_STOCK_FULL_MEMBER_ORACLE {project} leaves={n} groups={} property_diagnostic_only={property_unsupported}",groups.len());assert!(groups.len()<=MAX_GROUPS,"stock managed physical grouping exceeds profile");
    for cap in [14,18,22]{let (st,p)=call(&router,"POST",&format!("{prefix}/tegola/plan"),json!({"revision":rev,"cache_maxzoom":cap})).await;assert_eq!(st,StatusCode::OK,"{p}");assert!(p["postgis_leaves"].as_u64().unwrap()>=30&&p["native_fidelity_issues"].is_array());assert!(p["compile_ready"]==true||!p["issues"].as_array().unwrap().is_empty());assert!(p["query_groups"].as_u64().unwrap()<=MAX_GROUPS as u64,"stock compile group budget: {p}");assert!(!p["issues"].as_array().unwrap().iter().any(|issue|issue["reason"]=="source_simplification_depends_on_actual_zoom"),"stock overview actual XYZ must compile: {p}");println!("TEGOLA_STOCK_SCHEMA_COVERAGE {project} cap{cap} {}",p);}

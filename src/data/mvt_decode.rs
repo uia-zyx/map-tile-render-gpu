@@ -15,6 +15,9 @@ const MAX_FEATURES:usize=20_000;
 /// Reserved, generation-derived logical-leaf membership; never an arbitrary
 /// database field or source identity. Raw MVT stays standard scalar data.
 pub const MEMBER_FIELD:&str="__rms_members";
+/// Explicit attested managed 2D Point coordinate transport, one standard MVT scalar.
+pub const NATIVE_POINT_COORDINATE_FIELD:&str="__rms_point_coordinates";
+pub const NATIVE_POINT_COORDINATE_ENCODING:&str="rmspt1";
 pub const MAX_MEMBERS:usize=32;
 pub fn membership_token(filter:&Option<FilterExpr>)->Result<String>{
     use sha2::{Digest,Sha256};
@@ -366,6 +369,35 @@ impl ValidatedMvtTile{
             }
             layer.members=Some(allowed);
         }}Ok(())
+    }
+    /// Reconstruct native original f64 WGS84 Point coordinates only for
+    /// explicitly attested generation groups. The raw MVT still holds
+    /// standard encoded quantized geometry for browser consumers.
+    pub fn restore_exact_points(&mut self,exact_layers:&BTreeSet<String>)->Result<()>{
+        ensure!(exact_layers.iter().all(|name|self.layers.iter().any(|l|&l.spec.name==name)),"unknown exact point source group");
+        for layer in &mut self.layers{
+            if !exact_layers.contains(&layer.spec.name){continue;}
+            ensure!(layer.encoded_extent==4096&&layer.spec.fields.get(NATIVE_POINT_COORDINATE_FIELD).is_some_and(|t|t=="String")&&layer.line_measures.is_none(),"invalid native exact point source schema");
+            let geojson::GeoJson::FeatureCollection(fc)=&mut layer.json else{bail!("native exact point expected collection")};
+            for feature in &mut fc.features{
+                let p=feature.properties.as_mut().context("missing exact point properties")?;
+                let raw=p.remove(NATIVE_POINT_COORDINATE_FIELD).context("missing exact point coordinate scalar")?;
+                let h=raw.as_str().and_then(|v|v.strip_prefix("rmspt1:")).context("invalid exact point scalar prefix")?;
+                ensure!(h.len()==32&&h.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')),"invalid exact point scalar encoding");
+                let native=[f64::from_bits(u64::from_str_radix(&h[..16],16)?),f64::from_bits(u64::from_str_radix(&h[16..],16)?)];
+                ensure!(native[0].is_finite()&&native[1].is_finite()&&native[0].abs()<=180.&&native[1].abs()<=85.0511287798066,"invalid exact point coordinate range");
+                let geom=feature.geometry.as_mut().context("missing exact point geometry")?;
+                let geojson::Value::Point(quant)=&geom.value else{bail!("exact native point profile rejects MultiPoint")};
+                let a=layer.anchor.pixel(crate::tile::project(&native)?);let b=layer.anchor.pixel(crate::tile::project(quant)?);
+                let half_grid=256./4096./2.+0.0001;
+                ensure!(a.into_iter().zip(b).all(|(x,y)|(x-y).abs()<=half_grid),"exact point coordinates differ from encoded geometry grid");
+                ensure!(a.into_iter().all(|v|v>=-64.-0.0001&&v<=320.+0.0001),"exact point outside encoded source buffer");
+                geom.value=geojson::Value::Point(native.to_vec());
+            }
+            // Transport-only scalar cannot be an authored native paint field.
+            // Retain original decoded admission accounting (conservative).
+            layer.spec.fields.remove(NATIVE_POINT_COORDINATE_FIELD);
+        }Ok(())
     }
     pub(crate) fn restore_line_measures(&mut self,measured:&BTreeSet<String>,compact_policy:Option<&BTreeSet<String>>)->Result<()>{
         for layer in &mut self.layers{

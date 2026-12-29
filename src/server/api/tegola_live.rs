@@ -8,7 +8,7 @@ use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjec
 use serde::Deserialize;
 use map_tile_render_gpu::sdk::{NativeOverlayProfile,mvt_native_split_overlay_profile,mvt_native_shared_base_style};
 use serde_json::Value;
-use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,member_for_filter,coverage_contract,regular_geometry_coverage_supported};
+use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,member_for_filter,coverage_contract,regular_geometry_coverage_supported,PointDomain,point_coverage_contract,managed_point_domain,covering_point_domain};
 use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},io::Read,time::{Instant,Duration}};
 use tokio::sync::OnceCell;
 
@@ -36,7 +36,7 @@ struct Bindings{
 }
 pub(super) struct Runtime{
     active:Active,pointer:PathBuf,bindings_dir:PathBuf,cache:TegolaProjectCache,bindings:BTreeMap<usize,Leaf>,
-    maplibre_unsupported:bool,native_fidelity_issues:Vec<Value>,zoom_policies:BTreeMap<usize,SourceZoomPolicy>,managed_layer:Option<usize>,external_source:Option<String>,
+    maplibre_unsupported:bool,native_fidelity_issues:Vec<Value>,zoom_policies:BTreeMap<usize,SourceZoomPolicy>,point_domains:BTreeMap<usize,PointDomain>,managed_layer:Option<usize>,external_source:Option<String>,
 }
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn safe(v:&str)->bool{!v.is_empty()&&v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'-'|b'.'))&&v!="."&&v!=".."}
@@ -74,7 +74,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
     ensure!(cache.map()==active.map&&cache.project()==active.project&&cache.data_revision()==active.data_revision,"Tegola manifest generation mismatch");
     let manifest_doc:Value=read_json(&manifest,256*1024)?;
     let encoded_groups=manifest_doc["source_manifest"]["layers"].as_array().context("missing Tegola manifest source groups")?;
-    let mut bindings=BTreeMap::new();let mut zoom_policies=BTreeMap::new();let mut managed_layer=None;let mut external_source:Option<String>=None;
+    let mut bindings=BTreeMap::new();let mut zoom_policies=BTreeMap::new();let mut point_domains=BTreeMap::new();let mut managed_layer=None;let mut external_source:Option<String>=None;
     let mut groups=BTreeSet::new();let mut bound_members=BTreeSet::new();
     for (idx,l) in app.layers.iter().enumerate(){
         if l.dsn.is_none(){continue;}
@@ -93,7 +93,16 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         let encoded=encoded_groups.iter().find(|g|g["name"]==leaf.source_layer).context("missing source policy group")?;
         let policy:Option<SourceZoomPolicy>=encoded.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?;
         ensure!(source_zoom_policy(l,&l.cfg.style,spec.geometry_kind,cache.maxzoom())?==policy,"Tegola source zoom schedule differs");
-        if let Some(profile)=leaf.overlay_profile{
+        if cache.exact_point_source(&leaf.source_layer){
+            let generation=source_cache::managed_regional_generation(l).context("exact Point source authorization changed")?;
+            ensure!(generation==active.data_revision&&leaf.overlay_profile==Some(NativeOverlayProfile::ExactPoint),"exact Point source/profile not bound");
+            let domain:Option<PointDomain>=encoded.get("native_point_domain").map(|v|serde_json::from_value(v.clone())).transpose()?;
+            if let Some(domain)=domain.as_ref(){
+                ensure!(managed_point_domain(&generation).as_ref()==Some(domain),"attested Point source domain changed");
+            }
+            ensure!(point_coverage_contract(l,&l.cfg.style,spec.geometry_kind,policy.is_some(),cache.maxzoom(),domain.as_ref())==Ok(NativeOverlayProfile::ExactPoint),"exact Point overlay profile differs from authorized source/style");
+            if let Some(domain)=domain{point_domains.insert(idx,domain);}
+        }else if let Some(profile)=leaf.overlay_profile{
             ensure!(coverage_contract(l,&l.cfg.style,spec.geometry_kind,cache.is_measured(&leaf.source_layer),policy.is_some(),cache.maxzoom(),true)==Ok(Some(profile)),"Tegola overlay profile differs from authorized measured source/style");
         }
         if let Some(policy)=policy{zoom_policies.insert(idx,policy);}
@@ -117,7 +126,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
     ensure!(!bindings.is_empty()&&bindings.len()==b.leaves.len()&&groups.len()==cache.specs().len(),"Tegola generation includes unbound or missing source data");
     let declared=cache.specs().iter().flat_map(|s|cache.memberships(&s.layer.name).into_iter().flat_map(|m|m.keys().map(|k|(s.layer.name.clone(),k.clone())))).collect::<BTreeSet<_>>();
     ensure!(declared==bound_members,"Tegola generation includes unbound logical memberships");
-    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,maplibre_unsupported:!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,zoom_policies,managed_layer,external_source});
+    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,maplibre_unsupported:!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,zoom_policies,point_domains,managed_layer,external_source});
     rt.verify(app)?;
     Ok(Some(rt))
 }
@@ -146,6 +155,7 @@ fn source_coverage_bbox(target:Tile,bbox:[f64;4],style:&Style,kind:map_tile_rend
 impl Runtime{
     pub(super) fn map(&self)->&str{&self.active.map}
     pub(super) fn split_overlay_enabled(&self)->bool{self.bindings.values().any(|v|v.overlay_profile.is_some())}
+    pub(super) fn exact_point_overlay_enabled(&self)->bool{self.bindings.values().any(|v|v.overlay_profile==Some(NativeOverlayProfile::ExactPoint))}
     pub(super) fn verify(&self,app:&App)->Result<()>{
         let current:Active=read_json(&self.pointer,4096)?;
         ensure!(current==self.active,"Tegola generation replaced");
@@ -234,7 +244,33 @@ impl Runtime{
             ApiErrorData::typed(StatusCode::UNPROCESSABLE_ENTITY,message,code,false).at("tegola_source",Some(&app.layers[idx].cfg.id))
         })
     }
+    async fn exact_point_at(&self,app:&App,idx:usize,target:Tile,style:&Style,padding:f64,memo:Option<&RequestMemo>)->Result<PreparedMember>{
+        self.verify(app)?;
+        let spec=self.verify_style(idx,style)?;
+        let kind=self.cache.specs().iter().find(|s|s.layer.name==spec.name).context("missing exact Point specification")?.geometry_kind;
+        ensure!(self.cache.exact_point_source(&spec.name)&&point_coverage_contract(&app.layers[idx],style,kind,self.zoom_policies.contains_key(&idx),self.cache.maxzoom(),self.point_domains.get(&idx))==Ok(NativeOverlayProfile::ExactPoint),"Tegola exact Point overlay profile changed");
+        let anchor=if let Some(domain)=self.point_domains.get(&idx){
+            covering_point_domain(target,self.cache.maxzoom(),sources::MVT_BUFFER_PX,padding,domain)?
+        }else{Some(map_tile_render_gpu::mvt_decode::covering_ancestor(target,self.cache.maxzoom(),sources::MVT_BUFFER_PX,padding)?)};
+        let result=if let Some(anchor)=anchor{self.prepared_at(app,idx,&spec.name,anchor,memo).await?}else{
+            // Exact attested source extent proves no points in this entire
+            // candidate neighborhood. Do not fetch an unrelated cache key.
+            let json=Arc::new(geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:Vec::new(),foreign_members:None}));
+            PreparedMember{scene:Arc::new(Scene::new((*json).clone())?),json}
+        };
+        self.verify(app)?;Ok(result)
+    }
     pub(super) async fn source(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style,memo:Option<&RequestMemo>)->Result<super::scene_cache::FetchedVector>{
+        // Independent ordinary layer render: use the exact internally-derived
+        // source padding only. Explicit caller bbox/expanded viewport keep
+        // their original strict coverage contract.
+        if !target.is_metatile()&&self.bindings.get(&idx).and_then(|b|b.overlay_profile)==Some(NativeOverlayProfile::ExactPoint){
+            let padding=style.query_padding_for_zoom(target.z);
+            if bbox==target.lonlat_bounds(padding){
+                let prepared=self.exact_point_at(app,idx,target,style,padding,memo).await?;
+                return Ok(super::scene_cache::FetchedVector::prepared(prepared.scene,prepared.json));
+            }
+        }
         let (spec,anchor)=self.checked_source_anchor(app,idx,target,bbox,style)?;
         let prepared=self.prepared_at(app,idx,&spec.name,anchor,memo).await?;
         Ok(super::scene_cache::FetchedVector::prepared(prepared.scene,prepared.json))
@@ -246,10 +282,18 @@ impl Runtime{
         self.verify(app)?;
         let spec=self.verify_style(idx,style)?;
         let kind=self.cache.specs().iter().find(|s|s.layer.name==spec.name).context("missing split overlay source specification")?.geometry_kind;
-        ensure!(!self.zoom_policies.contains_key(&idx)&&mvt_native_split_overlay_profile(style,kind,self.cache.is_measured(&spec.name))==Some(profile),"Tegola split overlay style/profile changed");
-        // Preserve the existing strict expanded source path and independent
-        // per-layer API. Only the exact ordinary composite viewport may split.
+        // Preserve the existing strict expanded source path and explicit
+        // caller extents. Only ordinary internal composite viewport may split.
         if target.is_metatile()||bbox!=super::source_cache::saved_composite_bbox(style,target){return Ok(None);}
+        if profile==NativeOverlayProfile::ExactPoint{
+            let padding=style.query_padding_for_zoom(target.z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING);
+            let scene=self.exact_point_at(app,idx,target,style,padding,memo).await?.scene;
+            // Composite already clears point paint from the base pass. All
+            // marker and label candidates use this exact restored point scene,
+            // not a second high-detail source or approximate collision source.
+            return Ok(Some((scene,None)))
+        }
+        ensure!(!self.zoom_policies.contains_key(&idx)&&mvt_native_split_overlay_profile(style,kind,self.cache.is_measured(&spec.name))==Some(profile),"Tegola split overlay style/profile changed");
         let (base_anchor,label_anchor)=split_anchors(target,self.cache.maxzoom(),style)?;
         let local=RequestMemo::default();let memo=Some(memo.unwrap_or(&local));
         let base=self.prepared_at(app,idx,&spec.name,base_anchor,memo).await?.scene;

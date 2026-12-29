@@ -69,10 +69,12 @@ pub use crate::data::mvt_decode::{MvtSourceTile,MvtLayerSpec,TegolaCacheTile,Val
 impl MvtVectorScene{
     pub fn from_tile(source:&MvtSourceTile,spec:&MvtLayerSpec)->Result<Self>{
         ensure!(!spec.fields.contains_key(crate::mvt_decode::MEMBER_FIELD),"select an authorized native MVT member before rendering a shared physical group");
+        ensure!(!spec.fields.contains_key(crate::mvt_decode::NATIVE_POINT_COORDINATE_FIELD),"exact Point transport requires a validated generation restoration");
         Ok(Self{anchor:source.anchor(),spec:spec.clone(),native_projection:None,scene:VectorScene::new(source.decode_layer(spec)?)?})
     }
     pub fn from_validated_layer(layer:ValidatedMvtLayer)->Result<Self>{
         ensure!(layer.membership_keys().is_none()&&!layer.spec.fields.contains_key(crate::mvt_decode::MEMBER_FIELD),"select an authorized native MVT member before rendering a shared physical group");
+        ensure!(!layer.spec.fields.contains_key(crate::mvt_decode::NATIVE_POINT_COORDINATE_FIELD),"exact Point transport requires a validated generation restoration");
         let scene=if let Some(measures)=layer.line_measures{VectorScene{scene:Scene::new_measured(layer.json,measures)?}}else{VectorScene::new(layer.json)?};
         Ok(Self{anchor:layer.anchor,spec:layer.spec,native_projection:layer.native_projection,scene})
     }
@@ -233,8 +235,19 @@ pub fn mvt_native_measured_geometry_issues(style:&Style)->Vec<&'static str>{
 /// never inferred opportunistically on an individual tile request.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum NativeOverlayProfile { MeasuredTangent }
+pub enum NativeOverlayProfile { MeasuredTangent, ExactPoint }
 
+/// Exact restored managed Point geometry can use the full ordinary native
+/// candidate renderer, including expressions, zoom filters, point generalization,
+/// civil/history symbols and point collision. Assets/masks and non-point
+/// dependent style operations remain explicitly unsupported.
+pub fn mvt_native_exact_point_overlay_supported(style:&Style)->bool{
+    use crate::labels::Placement;
+    mvt_native_requirements(style).is_ok()&&!style.road_attributes&&!style.line_grade&&style.road_options.is_none()
+        &&style.building_aggregation.is_none()&&style.spatial_mask.is_none()&&style.point_asset.is_none()
+        &&style.hatch.is_none()&&style.pattern.is_none()
+        &&style.label.as_ref().is_none_or(|l|matches!(l.placement,Placement::Auto|Placement::Point))
+}
 /// Extract the exact existing composite base paint (no shared candidates).
 pub fn mvt_native_shared_base_style(style:&Style)->Style{
     let mut base=style.clone();
