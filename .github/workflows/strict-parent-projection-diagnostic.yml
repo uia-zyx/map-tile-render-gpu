@@ -1,7 +1,7 @@
 name: Strict parent PostGIS projection diagnostic
 on:
   push:
-    branches: [validation/strict-parent-projection-20261229]
+    branches: [validation/strict-parent-projection-20261229, validation/combined-viewport-20261229]
 permissions:
   contents: read
 jobs:

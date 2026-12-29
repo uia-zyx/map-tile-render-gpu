@@ -940,7 +940,10 @@ impl ParentCache{
                     let _permit=tokio::time::timeout(STRICT_TIMEOUT,strict_workers().clone().acquire_owned()).await.map_err(|_|StrictParentError::Timeout)?.map_err(|_|StrictParentError::Unavailable)?;
                     if flight.result.receiver_count()==0{return Err(StrictParentError::Cancelled);}
                     let queue_ms=super::observability::milliseconds(start.elapsed());
-                    let raw=tokio::time::timeout(STRICT_TIMEOUT,async{if let Some(base)=paged_base.as_ref(){p.obtain_paged(&app,idx,base,&key).await}else{p.obtain(&app,idx,&key).await}}).await.map_err(|_|StrictParentError::Timeout)?.ok_or_else(||p.strict_failure_for(&key))?;
+                    // Match the bounded page transaction plus manifest publication.
+                    // Queue wait and ordinary blocks keep their shorter limits.
+                    let build_timeout=if paged_base.is_some(){Duration::from_secs(32)}else{STRICT_TIMEOUT};
+                    let raw=tokio::time::timeout(build_timeout,async{if let Some(base)=paged_base.as_ref(){p.obtain_paged(&app,idx,base,&key).await}else{p.obtain(&app,idx,&key).await}}).await.map_err(|_|StrictParentError::Timeout)?.ok_or_else(||p.strict_failure_for(&key))?;
                     if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id,parent_zoom=key.parent.z,parent_x=key.parent.x,parent_y=key.parent.y,padding=key.padding,key_id=super::observability::opaque_cache_key(&key),queue_ms,elapsed_ms=super::observability::milliseconds(start.elapsed()),outcome="persisted","strict_parent_build");}
                     Ok(raw)
                 }.await;
@@ -981,6 +984,13 @@ impl ParentCache{
             let mut paged=compact.clone();paged.push(key.clone());
             if let Some(result)=self.ready_paged(&paged,bbox,selection,tile.z).await{return result;}
             if complete{return Err(StrictParentError::Ambiguous);}
+            // Previously built internal covering shards are also eligible.
+            // Check bounded metadata only; never build a speculative child.
+            let splits=self.managed_splits(app,idx,tile,&key,bbox);
+            let mut ready=splits.ready.iter().filter(|k|k.parent.z<tile.z).cloned().collect::<Vec<_>>();
+            ready.sort_by_key(|k|(std::cmp::Reverse(k.parent.z),k.padding));
+            let (existing,complete)=self.managed_ready(&ready,bbox,selection,true).await;
+            if let Some((j,at,b))=existing{return Ok((j,at,b,None));}if complete{return Err(StrictParentError::Ambiguous);}
             // True cold miss: the persisted logical anchor remains mandatory.
             // Recheck the full key inside the coalesced build to catch races.
             match self.strict_obtain(app,idx,&key).await{

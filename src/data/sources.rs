@@ -974,6 +974,11 @@ where F:FnMut(PostgisTileData)->Fut,Fut:std::future::Future<Output=Result<()>>{
     let result=tokio::time::timeout_at(deadline,async{
         let tx=lease.client().build_transaction().read_only(true).isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).start().await.map_err(|e|driver_failure(e,DriverPhase::Metadata,"parent page transaction failed"))?;
         let meta=catalog::inspect_render_table(&tx,table,false).await?;
+        // A single paged stream includes backpressure while each page is
+        // persisted. Keep the 30s transaction deadline and reserve 5s for
+        // the last callback and commit. Ordinary queries retain 10s.
+        tx.batch_execute("SET LOCAL statement_timeout = '25s';").await
+            .map_err(|e|driver_failure(e,DriverPhase::Metadata,"parent page deadline setup failed"))?;
         let srid=meta.srid;ensure!(matches!(srid,4326|3857),"parent pages require native 4326 or 3857");
         let compiled=filter.map(|f|catalog::compile_filter(f,&meta,9)).transpose().map_err(|_|SourceFailure(SourceFailureKind::InvalidFilter))?;
         let columns=meta.columns.iter().map(|c|c.name.clone()).collect::<Vec<_>>();
