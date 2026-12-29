@@ -316,3 +316,39 @@ impl TegolaProjectCache{
         Ok(ready)
     }
 }
+
+#[cfg(all(test,unix))]
+mod flight_tests{
+    use super::*;
+    #[tokio::test]
+    async fn bounded_flights_coalesce_and_cancelled_waiter_cannot_drop_leader(){
+        // No cache files, DB or process are required for the coordination
+        // contract. The real PG integration separately proves publication.
+        let root=PathBuf::from("/tegola-flight-test-only");
+        let key=|i:u32|FlightKey{root:root.clone(),map:"rms_flight_unit_test".into(),anchor:Tile::new(14,i,0).unwrap()};
+        let (first,tx)=join_flight(key(0)).unwrap();
+        let tx=tx.unwrap();
+        // This is the strong keep-alive held by the detached cold task.
+        let leader=first.clone();
+        let (waiter,other)=join_flight(key(0)).unwrap();
+        assert!(other.is_none()&&Arc::ptr_eq(&leader,&waiter));
+        drop(first);drop(waiter);
+        let (next,other)=join_flight(key(0)).unwrap();
+        assert!(other.is_none()&&Arc::ptr_eq(&leader,&next));
+        let mut occupied=Vec::new();
+        for i in 1..MAX_COLD_FLIGHTS{
+            let (f,tx)=join_flight(key(i as u32)).unwrap();
+            occupied.push((f,tx.unwrap()));
+        }
+        assert!(join_flight(key(MAX_COLD_FLIGHTS as u32)).err().unwrap().to_string().contains("queue full"));
+        // Loss of the sender is visible to a joined waiter, not a forever
+        // pending result. When the task and waiters release the weak entry,
+        // new work can be admitted without retaining completed requests.
+        let mut receiver=next.result.clone();drop(tx);
+        assert!(receiver.changed().await.is_err());
+        drop(receiver);drop(next);drop(leader);
+        let (replacement,tx)=join_flight(key(MAX_COLD_FLIGHTS as u32)).unwrap();
+        assert!(tx.is_some());
+        drop(replacement);drop(tx);drop(occupied);
+    }
+}
