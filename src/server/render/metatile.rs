@@ -30,6 +30,7 @@ pub(super) async fn capabilities() -> Json<serde_json::Value> {
         "same_native_zoom": true,
         "aligned_origin": true,
         "single_expanded_pass": true,
+        "tegola": {"single_existing_physical_key":true,"multiple_physical_keys":false,"complete_style_coverage_required":true},
         "crop_native_tile": true,
         "hidpi_same_footprint": false,
         "renderers": ["cpu"],

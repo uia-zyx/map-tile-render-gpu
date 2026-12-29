@@ -599,7 +599,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     if super::tegola_live::selected(app){
         let fatal=|status,code,message,retryable|SourceRenderFailure::Fatal(super::ApiErrorData::typed(status,message,code,retryable).at("tegola_source",Some(&l.cfg.id)));
         if fresh||mask_filter.is_some(){return Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_frozen_source","Tegola source is frozen; recompile the saved generation instead of forcing SQL or masks",false));}
-        let tile=tile.filter(|t|!t.is_metatile()).ok_or_else(||fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_viewport","Tegola source requires ordinary XYZ tiles",false))?;
+        let tile=tile.ok_or_else(||fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_viewport","Tegola source requires a bounded native XYZ viewport",false))?;
         let runtime=super::tegola_live::active(app).map_err(SourceRenderFailure::Fatal)?;
         let result=runtime.source(app,idx,tile,bbox,style.unwrap_or(&l.cfg.style),memo.map(|m|&m.tegola)).await;
         return match result{
@@ -608,6 +608,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
             Err(error)=>{
                 let reason=error.to_string();
                 if reason.contains("does not cover this style search buffer"){Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_coverage","Tegola encoded coverage is insufficient for this style search; use a compatible finer source generation",false))}
+                else if reason.contains("spans multiple active physical source keys"){Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_metatile_multiple_keys","Expanded metatile spans multiple physical Tegola keys; exact shared geometry/label coverage is not yet available",false))}
                 else if reason.contains("unselected field")||reason.contains("unsupported implicit/complex"){Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_style","Tegola saved style requires different source fields or unsupported paint; recompile",false))}
                 else if reason.contains("MVT features")||reason.contains("MVT vertex budget")||reason.contains("decoded aggregate budget"){Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_feature_budget","Tegola vector tile exceeds the native bounded profile; use a finer source generation",false))}
                 else{Err(fatal(axum::http::StatusCode::SERVICE_UNAVAILABLE,"tegola_source_unavailable","Tegola cache/source generation unavailable; retry or rebuild the saved generation",true))}

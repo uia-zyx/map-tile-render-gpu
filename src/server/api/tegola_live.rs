@@ -4,7 +4,7 @@
 //! retain their existing source paths.
 use super::*;
 use anyhow::ensure;
-use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjectTile},mvt_decode::{ancestor_tile,MvtLayerSpec}};
+use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjectTile},mvt_decode::{shared_physical_anchor,MvtLayerSpec}};
 use serde::Deserialize;
 use serde_json::Value;
 use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy};
@@ -168,17 +168,36 @@ impl Runtime{
         }).await??;
         Ok(Arc::new(PreparedParent{map,anchor,layers}))
     }
-    pub(super) async fn source(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style,memo:Option<&RequestMemo>)->Result<super::scene_cache::FetchedVector>{
+    fn checked_source_anchor(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style)->Result<(&MvtLayerSpec,Tile)>{
         let spec=self.verify_style(idx,style)?;
         let kind=self.cache.specs().iter().find(|s|s.layer.name==spec.name).context("missing source zoom specification")?.geometry_kind;
         ensure!(source_zoom_policy(&app.layers[idx],style,kind,self.cache.maxzoom())?.as_ref()==self.zoom_policies.get(&idx),"Tegola source zoom schedule changed; recompile source");
         ensure!(!self.zoom_policies.contains_key(&idx)||target.z<=self.cache.maxzoom(),"Tegola source simplification requires actual XYZ");
-        let anchor=ancestor_tile(target,target.z.min(self.cache.maxzoom()))?;
+        let anchor=shared_physical_anchor(target,self.cache.maxzoom())?;
         let coverage=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
         ensure!(bbox[0]>=coverage[0]&&bbox[1]>=coverage[1]&&bbox[2]<=coverage[2]&&bbox[3]<=coverage[3],"Tegola encoded parent does not cover this style search buffer");
+        Ok((spec,anchor))
+    }
+    /// Reject a multi-key or uncovered expanded request before any vector
+    /// read/cold build. The metatile remains a single shared label/geometry
+    /// render, never a stitch of independently clipped child images.
+    pub(super) fn preflight_metatile(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style)->ApiResult<()>{
+        self.verify(app).map_err(|_|unavailable())?;
+        self.checked_source_anchor(app,idx,target,bbox,style).map(|_|()).map_err(|error|{
+            let reason=error.to_string();
+            let (code,message)=if reason.contains("spans multiple active physical source keys"){
+                ("tegola_metatile_multiple_keys","Expanded metatile spans multiple physical Tegola keys; exact shared geometry/label coverage is not yet available")
+            }else if reason.contains("does not cover this style search buffer"){
+                ("tegola_coverage","Tegola encoded coverage is insufficient for the full expanded style search; use a covered viewport")
+            }else{("tegola_style","Tegola active style or source zoom schedule does not support this expanded viewport")};
+            ApiErrorData::typed(StatusCode::UNPROCESSABLE_ENTITY,message,code,false).at("tegola_source",Some(&app.layers[idx].cfg.id))
+        })
+    }
+    pub(super) async fn source(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style,memo:Option<&RequestMemo>)->Result<super::scene_cache::FetchedVector>{
+        let (spec,anchor)=self.checked_source_anchor(app,idx,target,bbox,style)?;
         let parent=match memo{
-            Some(memo)=>memo.parent.get_or_try_init(||self.prepare(app,target)).await?.clone(),
-            None=>self.prepare(app,target).await?,
+            Some(memo)=>memo.parent.get_or_try_init(||self.prepare(app,anchor)).await?.clone(),
+            None=>self.prepare(app,anchor).await?,
         };
         ensure!(parent.map==self.active.map&&parent.anchor==anchor,"Tegola request attempted to reuse another anchor");
         let layer=parent.layers.get(&spec.name).context("Tegola decoded source layer absent")?;

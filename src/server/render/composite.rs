@@ -503,6 +503,21 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 && tile.z <= cfg.max_zoom
                 && cfg.scale_range().includes(scale)
         }).collect::<Vec<_>>();
+    if tile.is_metatile(){
+        // Validate the entire expanded request before any source can start a
+        // query, raster warp or producer write. Tegola must use exactly one
+        // natural physical key across this viewport and its style halo.
+        for (idx,_) in &requests{
+            let layer=&s.layers[*idx];
+            let style=overrides.get(idx).and_then(|v|v.style.as_ref()).unwrap_or(&layer.cfg.style);
+            if layer.cfg.vector_mbtiles.is_some(){return Err(bad("vector MBTiles requires native XYZ tiles; expanded metatiles are unsupported"));}
+            validate_metatile_style(style,tile.z)?;
+            if layer.dsn.is_some()&&super::tegola_live::selected(s){
+                let runtime=super::tegola_live::active(s)?;
+                runtime.preflight_metatile(s,*idx,tile,source_cache::saved_composite_bbox(style,tile),style)?;
+            }
+        }
+    }
     if !super::tegola_live::selected(s) && !recovery.fresh && !super::admission::is_prefetch() && s.source_cache.parent.affects_render(s) && !s.source_cache.parent.background() {let _=tokio::time::timeout(std::time::Duration::from_secs(9),s.source_cache.parent.prefetch(s,tile,&requests)).await;}
     let requested=requests.len();let mut issues=Vec::new();
     let eligible=recovery.enabled&&!tile.is_metatile()&&!super::request_guard::public_viewer_enabled()
@@ -551,10 +566,6 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
             let style = draft
                 .and_then(|v| v.style.clone())
                 .unwrap_or_else(|| layer.cfg.style.clone());
-            if tile.is_metatile() {
-                if layer.cfg.vector_mbtiles.is_some(){return Err(bad("vector MBTiles requires native XYZ tiles; expanded metatiles are unsupported"));}
-                validate_metatile_style(&style,tile.z)?;
-            }
             let opacity = draft.and_then(|v| v.opacity).unwrap_or(layer.cfg.opacity);
             let blend_mode = draft
                 .and_then(|v| v.blend_mode)

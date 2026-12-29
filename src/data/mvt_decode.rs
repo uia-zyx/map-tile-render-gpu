@@ -414,6 +414,20 @@ pub fn covering_ancestor(target:Tile,max_zoom:u8,source_buffer_px:f64,required_p
         if target_bounds[0]>=available[0]&&target_bounds[1]>=available[1]&&target_bounds[2]<=available[2]&&target_bounds[3]<=available[3]{return Ok(anchor);}
     }bail!("no MVT source ancestor covers required native label search")
 }
+/// A native expanded viewport may reuse one *already selected* physical
+/// source key only when every native cell maps to that exact key at cap.
+/// Never invent a coarser tile merely to accommodate a metatile. The
+/// caller must separately prove that the encoded geometry buffer covers
+/// its complete style/overlay search envelope.
+pub fn shared_physical_anchor(target:Tile,cap:u8)->Result<Tile>{
+    let z=target.z.min(cap);
+    let first=Tile::new(target.z,target.x,target.y)?;
+    let anchor=ancestor_tile(first,z)?;
+    let end=u32::from(target.span())-1;
+    let last=Tile::new(target.z,target.x.checked_add(end).context("invalid expanded XYZ extent")?,target.y.checked_add(end).context("invalid expanded XYZ extent")?)?;
+    ensure!(ancestor_tile(last,z)?==anchor,"Tegola metatile spans multiple active physical source keys");
+    Ok(anchor)
+}
 pub fn ensure_descendant(anchor:Tile,target:Tile)->Result<()>{
     ensure!(ancestor_tile(target,anchor.z)?==anchor,"MVT target is outside the encoded ancestor");
     Ok(())
@@ -566,5 +580,41 @@ mod native_property_tests{
         check(style,1,MvtGeometryKind::Point,vec![9,4096,4096],
             &[("natural",json!("tree")),("tags.natural",json!("rock")),("tags.amenity",json!("school"))],
             json!({"natural":"tree","tags":{"natural":"rock","amenity":"school"}}))
+    }
+}
+
+#[cfg(test)]
+mod expanded_physical_key_tests {
+    use super::*;
+    #[test]
+    fn expanded_viewport_uses_only_the_natural_shared_key() -> Result<()> {
+        let parent=Tile::new(14,5000,5000)?;
+        for span in [1,2,4] {
+            let target=Tile::metatile(18,80008,80008,span)?;
+            assert_eq!(shared_physical_anchor(target,14)?,parent);
+            let scale=18-u8::try_from(u32::from(span).ilog2())?;
+            assert_eq!(shared_physical_anchor(target,scale)?.z,scale);
+            if span>1{
+                assert!(shared_physical_anchor(target,scale+1).unwrap_err().to_string().contains("multiple active physical source keys"));
+                assert!(ancestor_tile(target,14).is_err(),"ordinary source API must not silently accept expanded addressing");
+            }
+        }
+        assert!(shared_physical_anchor(Tile::metatile(22,0,0,4)?,22).is_err());
+        let world_end=(1u32<<22)-4;
+        assert_eq!(shared_physical_anchor(Tile::metatile(22,world_end,world_end,4)?,20)?,Tile::new(20,(1<<20)-1,(1<<20)-1)?);
+        Ok(())
+    }
+    #[test]
+    fn physical_key_alone_is_not_style_halo_coverage() -> Result<()> {
+        let anchor=Tile::new(14,5000,5000)?;
+        let inside=Tile::metatile(18,80008,80008,4)?;
+        let border=Tile::metatile(18,80000,80000,4)?;
+        assert_eq!(shared_physical_anchor(inside,14)?,anchor);
+        assert_eq!(shared_physical_anchor(border,14)?,anchor);
+        let coverage=anchor.lonlat_bounds(crate::data::sources::MVT_BUFFER_PX);
+        let covered=|b:[f64;4]|b[0]>=coverage[0]&&b[1]>=coverage[1]&&b[2]<=coverage[2]&&b[3]<=coverage[3];
+        assert!(covered(inside.lonlat_bounds(crate::shared_overlay::SHARED_QUERY_PADDING)));
+        assert!(!covered(border.lonlat_bounds(crate::shared_overlay::SHARED_QUERY_PADDING)));
+        Ok(())
     }
 }
