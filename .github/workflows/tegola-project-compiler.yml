@@ -1,9 +1,14 @@
 name: Saved project Tegola compiler and live shared cache
 on:
   push:
-    branches: ['validation/tegola-project-compiler-*']
+    branches: ['main', 'validation/tegola-project-compiler-*']
     paths:
       - 'src/server/project_services/tegola_compile.rs'
+      - 'src/server/project_services/tegola_manager.rs'
+      - 'src/server/render/composite.rs'
+      - 'src/data/tegola_project_cache.rs'
+      - 'src/data/mvt_decode.rs'
+      - 'src/sdk.rs'
       - 'src/server/project_services/live_projects.rs'
       - 'src/server/api/tegola_live.rs'
       - 'tools/tegola-ipc/**'

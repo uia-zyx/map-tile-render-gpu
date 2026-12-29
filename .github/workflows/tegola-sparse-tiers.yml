@@ -1,7 +1,7 @@
 name: Native Tegola sparse physical detail tiers
 on:
   push:
-    branches: ['validation/tegola-sparse-tiers-*']
+    branches: ['main', 'validation/tegola-sparse-tiers-*']
     paths:
       - 'tools/export_tegola.py'
       - 'tests/tegola_fidelity_live.py'
