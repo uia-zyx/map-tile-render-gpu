@@ -1,0 +1,40 @@
+# Run from examples: docker compose --project-directory . -f import/compose.yml ...
+# Import lifecycle only. Same project, db service, volume and network as compose.yml.
+name: "${COMPOSE_PROJECT_NAME:-map-regional}"
+services:
+  db:
+    extends:
+      file: ./config/compose.database.yml
+      service: db
+  importer:
+    image: "${MAP_IMPORTER_IMAGE:-${COMPOSE_PROJECT_NAME:-map-regional}-importer}"
+    build:
+      context: .
+      dockerfile: import/Dockerfile
+    user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: [./config/importer.env]
+    volumes:
+      - type: bind
+        source: "${OSM_PBF:-./store/vector/region.osm.pbf}"
+        target: /data/source.osm.pbf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DEM_DIRECTORY:-./store/raster}"
+        target: /manual-dem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MAP_GENERATIONS_HOST_DIR:-./store/generations}"
+        target: /generations
+        bind:
+          create_host_path: false
+    restart: "no"
+    security_opt: [no-new-privileges:true]
+volumes:
+  regional_database:

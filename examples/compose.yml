@@ -2,42 +2,9 @@
 name: "${COMPOSE_PROJECT_NAME:-map-regional}"
 services:
   db:
-    image: postgis/postgis:16-3.7
-    # The same resource-aware startup in both lifecycle Compose files.
-    # /dev/shm is a maximum size, not preallocated RAM.
-    shm_size: "${REGION_PG_SHM_SIZE:-512m}"
-    entrypoint: ["/bin/sh", "/app/resource-profile.sh"]
-    command: ["postgres"]
-    environment:
-      REGION_PG_MAX_CONNECTIONS: "${REGION_PG_MAX_CONNECTIONS:-auto}"
-      REGION_PG_ANALYZE_STATISTICS_TARGET: "${REGION_PG_ANALYZE_STATISTICS_TARGET:-250}"
-      REGION_PG_PROFILE: "${REGION_PG_PROFILE:-auto}"
-      REGION_PG_STORAGE: "${REGION_PG_STORAGE:-nvme}"
-      REGION_PG_SHARED_BUFFERS: "${REGION_PG_SHARED_BUFFERS:-auto}"
-      REGION_PG_EFFECTIVE_CACHE_SIZE: "${REGION_PG_EFFECTIVE_CACHE_SIZE:-auto}"
-      REGION_PG_WORK_MEM: "${REGION_PG_WORK_MEM:-auto}"
-      REGION_PG_MAINTENANCE_WORK_MEM: "${REGION_PG_MAINTENANCE_WORK_MEM:-auto}"
-      REGION_PG_AUTOVACUUM_WORK_MEM: "${REGION_PG_AUTOVACUUM_WORK_MEM:-auto}"
-      REGION_PG_RANDOM_PAGE_COST: "${REGION_PG_RANDOM_PAGE_COST:-auto}"
-      REGION_PG_MAINTENANCE_IO_CONCURRENCY: "${REGION_PG_MAINTENANCE_IO_CONCURRENCY:-auto}"
-      REGION_PG_EFFECTIVE_IO_CONCURRENCY: "${REGION_PG_EFFECTIVE_IO_CONCURRENCY:-auto}"
-      REGION_PG_MAX_PARALLEL_WORKERS: "${REGION_PG_MAX_PARALLEL_WORKERS:-auto}"
-      REGION_PG_MAX_PARALLEL_WORKERS_PER_GATHER: "${REGION_PG_MAX_PARALLEL_WORKERS_PER_GATHER:-auto}"
-      REGION_PG_MAX_PARALLEL_MAINTENANCE_WORKERS: "${REGION_PG_MAX_PARALLEL_MAINTENANCE_WORKERS:-auto}"
-      POSTGRES_DB: regional
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD}"
-    volumes:
-      - regional_database:/var/lib/postgresql/data
-      - ./resource-profile.sh:/app/resource-profile.sh:ro
-      - ./postgis-maintenance.sh:/app/postgis-maintenance.sh:ro
-      - ./postgis-maintenance.sql:/app/postgis-maintenance.sql:ro
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d regional"]
-      interval: 3s
-      timeout: 3s
-      retries: 60
-    restart: unless-stopped
+    extends:
+      file: ./config/compose.database.yml
+      service: db
   renderer: &renderer-common
     image: "${MAP_WGPU_IMAGE:-${MAP_RENDER_IMAGE:-map-tile-render-gpu:wgpu-local}}"
     build:
@@ -49,102 +16,7 @@ services:
       db:
         condition: service_healthy
     entrypoint: ["/bin/sh","/app/example-entrypoint.sh"]
-    environment: &renderer-environment
-      HOME: /tmp
-      MAP_RENDERER: "${MAP_RENDERER:-auto}"
-      MAP_CPU_THREADS: "${MAP_CPU_THREADS:-auto}"
-      MAP_WMS_TILE_WORKERS: "${MAP_WMS_TILE_WORKERS:-auto}"
-      MAP_RENDER_MAX_ACTIVE: "${MAP_RENDER_MAX_ACTIVE:-2}"
-      MAP_RENDER_SOURCE_FANOUT: "${MAP_RENDER_SOURCE_FANOUT:-auto}"
-      MAP_RENDER_MAX_QUEUED: "${MAP_RENDER_MAX_QUEUED:-32}"
-      MAP_RENDER_QUEUE_WAIT_MS: "${MAP_RENDER_QUEUE_WAIT_MS:-5000}"
-      MAP_RENDER_INTERACTIVE_BURST: "${MAP_RENDER_INTERACTIVE_BURST:-4}"
-      # Same tuned regional defaults previously supplied by the long .env.
-      MAP_LOG_LEVEL: "${MAP_LOG_LEVEL:-debug}"
-      MAP_LOG_FORMAT: "${MAP_LOG_FORMAT:-json}"
-      MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
-      MAP_GPU_VENDOR: "${MAP_GPU_VENDOR:-any}"
-      MAP_REQUIRE_HARDWARE_GPU: "${MAP_REQUIRE_HARDWARE_GPU:-0}"
-      MAP_DISK_TILE_CACHE_MODE: "${MAP_DISK_TILE_CACHE_MODE:-read-write}"
-      MAP_DISK_TILE_CACHE_EPOCH: "${MAP_DISK_TILE_CACHE_EPOCH:-}"
-      MAP_DISK_TILE_CACHE_DIR: "${MAP_DISK_TILE_CACHE_DIR:-/app/store/cache/tile-png-v1}"
-      MAP_DISK_TILE_CACHE_MAX_MIB: "${MAP_DISK_TILE_CACHE_MAX_MIB:-unlimited}"
-      MAP_DISK_TILE_CACHE_RESERVE_MIB: "${MAP_DISK_TILE_CACHE_RESERVE_MIB:-5120}"
-      MAP_DISK_TILE_CACHE_TTL_SECS: "${MAP_DISK_TILE_CACHE_TTL_SECS:-86400}"
-      MAP_MANUAL_SQL: "${MAP_MANUAL_SQL:-0}"
-      MAP_PROJECT_EDITABLE_SOURCE_ZOOM: "${MAP_PROJECT_EDITABLE_SOURCE_ZOOM:-1}"
-      MAP_POSTGIS_QUERY_CACHE_TTL_SECS: "${MAP_POSTGIS_QUERY_CACHE_TTL_SECS:-30}"
-      MAP_POSTGIS_SCENE_CACHE_MIB: "${MAP_POSTGIS_SCENE_CACHE_MIB:-auto}"
-      MAP_POSTGIS_QUERY_CACHE_MODE: "${MAP_POSTGIS_QUERY_CACHE_MODE:-read-write}"
-      MAP_POSTGIS_AUTO_BATCH: "${MAP_POSTGIS_AUTO_BATCH:-1}"
-      MAP_POSTGIS_BINARY_GEOMETRY: "${MAP_POSTGIS_BINARY_GEOMETRY:-1}"
-      MAP_POSTGIS_LARGE_RENDER: "${MAP_POSTGIS_LARGE_RENDER:-1}"
-      MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB: "${MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB:-auto}"
-      MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB: "${MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB:-auto}"
-      MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB: "${MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB:-auto}"
-      MAP_POSTGIS_QUERY_CACHE_EPOCH: "${MAP_POSTGIS_QUERY_CACHE_EPOCH:-}"
-      MAP_POSTGIS_QUERY_CACHE_DISK_MISS_REUSE: "${MAP_POSTGIS_QUERY_CACHE_DISK_MISS_REUSE:-1}"
-      MAP_POSTGIS_PARENT_ZOOM: "${MAP_POSTGIS_PARENT_ZOOM:-1,4,8,12,14}"
-      MAP_POSTGIS_PARENT_INTERACTIVE_POLICY: "${MAP_POSTGIS_PARENT_INTERACTIVE_POLICY:-regional-auto}"
-      MAP_POSTGIS_STRICT_PARENT_ZOOM: "${MAP_POSTGIS_STRICT_PARENT_ZOOM:-14}"
-      MAP_POSTGIS_STRICT_MIN_ZOOM: "${MAP_POSTGIS_STRICT_MIN_ZOOM:-15}"
-      MAP_POSTGIS_PARENT_PACKED: "${MAP_POSTGIS_PARENT_PACKED:-auto}"
-      MAP_POSTGIS_PARENT_TRACE: "${MAP_POSTGIS_PARENT_TRACE:-0}"
-      MAP_POSTGIS_TIGHT_POLYGON_BOUNDS: "${MAP_POSTGIS_TIGHT_POLYGON_BOUNDS:-1}"
-      MAP_POSTGIS_PARENT_MAX_ZOOM: "${MAP_POSTGIS_PARENT_MAX_ZOOM:-22}"
-      MAP_POSTGIS_PARENT_TTL_SECS: "${MAP_POSTGIS_PARENT_TTL_SECS:-300}"
-      MAP_POSTGIS_PARENT_DISK_DIR: "${MAP_POSTGIS_PARENT_DISK_DIR:-/app/store/cache/vector-parent-v1}"
-      MAP_POSTGIS_PARENT_DISK_MAX_MIB: "${MAP_POSTGIS_PARENT_DISK_MAX_MIB:-unlimited}"
-      MAP_POSTGIS_EXACT_DISK: "${MAP_POSTGIS_EXACT_DISK:-1}"
-      MAP_POSTGIS_EXACT_DISK_DIR: "${MAP_POSTGIS_EXACT_DISK_DIR:-/app/store/cache/exact-postgis-v1}"
-      MAP_POSTGIS_EXACT_DISK_MAX_MIB: "${MAP_POSTGIS_EXACT_DISK_MAX_MIB:-unlimited}"
-      MAP_POSTGIS_EXACT_DISK_RESERVE_MIB: "${MAP_POSTGIS_EXACT_DISK_RESERVE_MIB:-5120}"
-      MAP_POSTGIS_EXACT_DISK_TTL_SECS: "${MAP_POSTGIS_EXACT_DISK_TTL_SECS:-unlimited}"
-      # Unset enables the regional cache; explicit empty disables it.
-      MAP_RASTER_SOURCE_CACHE_DIR: "${MAP_RASTER_SOURCE_CACHE_DIR-/app/store/cache/raster-source-v1}"
-      MAP_RASTER_SOURCE_CACHE_EPOCH: "${MAP_RASTER_SOURCE_CACHE_EPOCH:-}"
-      MAP_RASTER_SOURCE_CACHE_TTL_SECS: "${MAP_RASTER_SOURCE_CACHE_TTL_SECS:-300}"
-      MAP_RASTER_SOURCE_CACHE_MAX_MIB: "${MAP_RASTER_SOURCE_CACHE_MAX_MIB:-2048}"
-      MAP_POSTGIS_POOL: "${MAP_POSTGIS_POOL:-1}"
-      MAP_POSTGIS_POOL_IDLE_PER_DSN: "${MAP_POSTGIS_POOL_IDLE_PER_DSN:-2}"
-      MAP_EXTERNAL_MBTILES_DIR: "${MAP_EXTERNAL_MBTILES_DIR:-}"
-      MAP_MVT_ENABLE: "${MAP_MVT_ENABLE:-0}"
-      MAP_PROJECTS_DIR: /app/projects
-      # Explicit verified-cache preview; persistent helper starts only on demand.
-      MAP_TEGOLA_ACTIVATION: "${MAP_TEGOLA_ACTIVATION:-0}"
-      MAP_TEGOLA_HELPER_WORKERS: "${MAP_TEGOLA_HELPER_WORKERS:-4}"
-      MAP_TEGOLA_MAX_WORKERS: "${MAP_TEGOLA_MAX_WORKERS:-4}"
-      MAP_TEGOLA_PROJECT_FIELDS_JSON: "${MAP_TEGOLA_PROJECT_FIELDS_JSON:-}"
-      MAP_TEGOLA_EXTERNAL_REVISIONS_JSON: "${MAP_TEGOLA_EXTERNAL_REVISIONS_JSON:-}"
-      MAP_PATTERNS_DIR: /app/store/symbols
-      MAP_REGION_DSN: "host=db port=5432 dbname=regional user=region_reader password=${MAP_READER_PASSWORD:?Set MAP_READER_PASSWORD} sslmode=disable"
-      MAP_ALLOWED_HOSTS: "${MAP_ALLOWED_HOSTS:-}"
-      MAP_ALLOWED_ORIGINS: "${MAP_ALLOWED_ORIGINS:-}"
-      MAP_NOMINATIM_ENDPOINT: "${MAP_NOMINATIM_ENDPOINT:-}"
-      MAP_NOMINATIM_PUBLIC: "${MAP_NOMINATIM_PUBLIC:-0}"
-      MAP_AI_ENABLE: "${MAP_AI_ENABLE:-0}"
-      MAP_AI_BASE_URL: "${MAP_AI_BASE_URL:-}"
-      MAP_AI_MODEL: "${MAP_AI_MODEL:-}"
-      MAP_AI_API_KEY: "${MAP_AI_API_KEY:-}"
-      MAP_AI_FORMAT: "${MAP_AI_FORMAT:-json_schema}"
-      MAP_AI_TOKEN_FIELD: "${MAP_AI_TOKEN_FIELD:-max_completion_tokens}"
-      MAP_AI_TIMEOUT_SECS: "${MAP_AI_TIMEOUT_SECS:-60}"
-      MAP_AI_MAX_COMPLETION_TOKENS: "${MAP_AI_MAX_COMPLETION_TOKENS:-auto}"
-      MAP_AI_REASONING_EFFORT: "${MAP_AI_REASONING_EFFORT:-auto}"
-      MAP_AI_REQUESTS_PER_MINUTE: "${MAP_AI_REQUESTS_PER_MINUTE:-6}"
-      MAP_AI_ALLOW_HTTP: "${MAP_AI_ALLOW_HTTP:-0}"
-      MAP_AI_AGENT: "${MAP_AI_AGENT:-0}"
-      MAP_AI_AGENT_MODELS: "${MAP_AI_AGENT_MODELS:-}"
-      MAP_AI_AGENT_BYTES_PER_TOKEN: "${MAP_AI_AGENT_BYTES_PER_TOKEN:-1}"
-      MAP_AI_AGENT_COLUMNS: "${MAP_AI_AGENT_COLUMNS:-}"
-      MAP_AI_AGENT_MAX_STEPS: "${MAP_AI_AGENT_MAX_STEPS:-6}"
-      MAP_AI_AGENT_TIMEOUT_SECS: "${MAP_AI_AGENT_TIMEOUT_SECS:-120}"
-      MAP_AI_PDF_VISION: "${MAP_AI_PDF_VISION:-0}"
-      MAP_AI_MAP_VISION: "${MAP_AI_MAP_VISION:-0}"
-      MAP_AI_UI_CONFIG: "${MAP_AI_UI_CONFIG:-0}"
-      MAP_AI_UI_TRUSTED_PROXY_IP: "${MAP_AI_UI_TRUSTED_PROXY_IP:-}"
-      # Populate selectable example projects only when they are missing; explicit 0 disables it.
-      MAP_EXAMPLE_SEED_PRESETS: "${MAP_EXAMPLE_SEED_PRESETS:-1}"
+    env_file: [./config/renderer.env]
     volumes:
       - &generation-store
         type: bind
@@ -192,7 +64,7 @@ services:
         target: /app/store/symbols
         bind:
           create_host_path: false
-      - &example-entrypoint ./renderer-entrypoint.sh:/app/example-entrypoint.sh:ro
+      - &example-entrypoint ./scripts/renderer-entrypoint.sh:/app/example-entrypoint.sh:ro
     ports:
       - "127.0.0.1:${MAP_EXAMPLE_PORT:-8082}:8080"
     restart: unless-stopped
@@ -208,7 +80,6 @@ services:
     profiles: [cpu]
     pull_policy: never
     environment:
-      <<: *renderer-environment
       MAP_RENDERER: cpu
       MAP_GPU_BACKEND: auto
       MAP_GPU_VENDOR: any
@@ -219,7 +90,6 @@ services:
     profiles: [gpu-nvidia]
     pull_policy: never
     environment:
-      <<: *renderer-environment
       MAP_RENDERER: gpu
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
       MAP_GPU_VENDOR: nvidia
@@ -244,7 +114,6 @@ services:
     group_add:
       - "${RENDER_GROUP_ID:-109}"
     environment:
-      <<: *renderer-environment
       MAP_RENDERER: gpu
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
       MAP_GPU_VENDOR: "${MAP_AUTO_DRM_VENDOR:-any}"
@@ -278,7 +147,6 @@ services:
         bind:
           create_host_path: false
     environment:
-      <<: *renderer-environment
       MAP_RENDERER: gpu
       MAP_GPU_BACKEND: gl
       MAP_GPU_VENDOR: nvidia
@@ -306,7 +174,6 @@ services:
       args: *renderer-build-args
     pull_policy: never
     environment:
-      <<: *renderer-environment
       MAP_RENDERER: cuda
       MAP_CUDA_DEVICE: "${MAP_CUDA_DEVICE:-0}"
       MAP_GPU_VENDOR: nvidia

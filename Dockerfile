@@ -20,6 +20,7 @@ COPY sdk/README.md sdk/README.md
 COPY sdk/examples/render_vector.rs sdk/examples/render_vector.rs
 COPY src src
 COPY examples/presets examples/presets
+COPY examples/tests/geometry_preparation_profile.rs examples/tests/geometry_preparation_profile.rs
 COPY web web
 ARG MAP_FEATURES="ai-provider"
 ARG MAP_POSTGIS_PARENT_PACKED=auto

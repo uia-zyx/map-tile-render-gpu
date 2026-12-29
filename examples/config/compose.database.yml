@@ -1,0 +1,21 @@
+# Shared DB definition; Compose extends resolves these paths relative to this file.
+services:
+  db:
+    image: postgis/postgis:16-3.7
+    # The same resource-aware startup in both lifecycle Compose files.
+    # /dev/shm is a maximum size, not preallocated RAM.
+    shm_size: "${REGION_PG_SHM_SIZE:-512m}"
+    entrypoint: ["/bin/sh", "/app/resource-profile.sh"]
+    command: ["postgres"]
+    env_file: [./postgres.env]
+    volumes:
+      - regional_database:/var/lib/postgresql/data
+      - ../import/resource-profile.sh:/app/resource-profile.sh:ro
+      - ../scripts/postgis-maintenance.sh:/app/postgis-maintenance.sh:ro
+      - ../sql/postgis-maintenance.sql:/app/postgis-maintenance.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d regional"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+    restart: unless-stopped

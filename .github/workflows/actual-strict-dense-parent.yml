@@ -63,7 +63,7 @@ jobs:
           PACKED
           printf 'codec=FlatGeobuf6.0.1+GeoZero0.15.1+MessagePack1.3.0\nvariant=environment-toggle-same-native-binary\ndiagnostic=%s\n' "$GITHUB_SHA" > "$root/evidence/source-commits.txt"
           cd examples
-          importer() { docker compose -f compose.import.yml -f "$root/pg-stat.yml" "$@"; }
+          importer() { docker compose --project-directory . -f import/compose.yml -f "$root/pg-stat.yml" "$@"; }
           server() { docker compose -f compose.yml -f "$root/pg-stat.yml" -f "$root/packed-env.yml" "$@"; }
           trap 'server logs --tail=80 db renderer || true; importer logs --tail=80 importer || true; server down -v || true; importer down -v || true' EXIT
           importer build importer

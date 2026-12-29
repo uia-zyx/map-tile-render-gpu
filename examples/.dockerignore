@@ -1,13 +1,17 @@
-# The importer builds only its reviewed scripts/templates, not local data or secrets.
+# Reviewed importer sources only. All data and secrets stay outside builds.
 *
-!Dockerfile.import
-!import.py
-!regional_data.py
-!flex.lua
-!empty-query.sql
-!config.json
-!paper-background.geojson
-!relief-colors.txt
-!test_regional_data.py
-!test_import_auto.py
-!resource-profile.sh
+!import/
+import/*
+!import/Dockerfile
+!import/import.py
+!import/regional_data.py
+!import/resource-profile.sh
+!import/flex.lua
+!import/empty-query.sql
+!import/config.json
+!import/paper-background.geojson
+!import/relief-colors.txt
+!tests/
+tests/*
+!tests/test_regional_data.py
+!tests/test_import_auto.py

@@ -490,10 +490,10 @@ mod tests{
   // Use the actually shipped regional style and Soviet preset against the
   // same three physical Flex schemas. No claim that this synthetic schema
   // replaces the independent real Tula PBF browser gate.
-  let root=PathBuf::from(env!("CARGO_MANIFEST_DIR"));let mut conf:Value=serde_json::from_slice(&std::fs::read(root.join("examples/config.json")).unwrap()).unwrap();
+  let root=PathBuf::from(env!("CARGO_MANIFEST_DIR"));let mut conf:Value=serde_json::from_slice(&std::fs::read(root.join("examples/import/config.json")).unwrap()).unwrap();
   conf["renderer"]=json!("cpu");for t in conf["catalog"]["sources"][0]["tables"].as_array_mut().unwrap(){t["schema"]=json!(schema);}
   conf["layers"].as_array_mut().unwrap().retain(|l|l["path"].as_str().is_none_or(|p|!p.starts_with("data/")));
-  std::fs::copy(root.join("examples/paper-background.geojson"),td.path().join("paper-background.geojson")).unwrap();let config=td.path().join("config.json");std::fs::write(&config,serde_json::to_vec(&conf).unwrap()).unwrap();
+  std::fs::copy(root.join("examples/import/paper-background.geojson"),td.path().join("paper-background.geojson")).unwrap();let config=td.path().join("config.json");std::fs::write(&config,serde_json::to_vec(&conf).unwrap()).unwrap();
   let base=Arc::new(App::new(&config).await.unwrap());
   // The actual stock overview-forest layer has source simplification and
   // extent culling. Compare its compiled actual-Z SQL to independent direct

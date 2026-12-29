@@ -43,7 +43,7 @@ jobs:
             db:
               command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
           SQL
-          importer() { docker compose -f compose.import.yml -f "$override" "$@"; }
+          importer() { docker compose --project-directory . -f import/compose.yml -f "$override" "$@"; }
           server() { docker compose -f compose.yml -f "$override" "$@"; }
           trap 'server logs --tail=80 db renderer || true; importer logs --tail=80 importer || true; server down -v || true; importer down -v || true' EXIT
           importer build importer

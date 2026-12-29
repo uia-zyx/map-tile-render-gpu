@@ -326,7 +326,7 @@ class LauncherTests(unittest.TestCase):
               patch.object(start,"daemon_facts") as probe,
               patch.object(start,"choose") as choose):
             self.assertEqual(start.main(["--example","--import-only"]),0)
-        self.assertEqual([x.args[0].name for x in factory.call_args_list],["compose.yml","compose.import.yml"])
+        self.assertEqual([str(x.args[0].relative_to(x.args[0].parents[2] if x.args[0].parent.name == "import" else x.args[0].parents[1])) for x in factory.call_args_list],[str(Path("examples/compose.yml")),str(Path("examples/import/compose.yml"))])
         probe.assert_not_called();choose.assert_not_called()
         self.assertIn((("build","importer"),None),importer.calls)
         self.assertTrue(any("run" in c[0] and "importer" in c[0] for c in importer.calls))

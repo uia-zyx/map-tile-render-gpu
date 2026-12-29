@@ -46,7 +46,7 @@ jobs:
           echo "::add-mask::$POSTGRES_PASSWORD"; echo "::add-mask::$MAP_READER_PASSWORD"
           export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18089 MAP_EXAMPLE_SEED_PRESETS=0 MAP_AI_ENABLE=0 MAP_NOMINATIM_PUBLIC=0 MAP_NOMINATIM_ENDPOINT= MAP_POSTGIS_QUERY_CACHE_MODE=read-write
           cd examples
-          importer() { docker compose -f compose.import.yml "$@"; }
+          importer() { docker compose --project-directory . -f import/compose.yml "$@"; }
           server() { docker compose -f compose.yml "$@"; }
           trap 'server logs --tail=80 db renderer || true; importer logs --tail=80 importer || true; server down -v || true; importer down -v || true' EXIT
           importer build importer

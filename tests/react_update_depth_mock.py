@@ -2,7 +2,7 @@
 import http.server,json,io,re,threading,pathlib,urllib.parse,time,subprocess,sys
 from PIL import Image
 ROOT=pathlib.Path(__file__).resolve().parents[1];DIST=ROOT/'web/dist'
-config=json.loads((ROOT/'examples/config.json').read_text()); raw=config['layers']; style_layers=[]
+config=json.loads((ROOT/'examples/import/config.json').read_text()); raw=config['layers']; style_layers=[]
 for i,l in enumerate(raw):
  c=dict(l);c['visible']=True;c['opacity']=1;c['min_zoom']=c.get('min_zoom',0);c['max_zoom']=c.get('max_zoom',22);c['blend_mode']='normal';c['queryable']=True;c['attributes_queryable']=True;c['local_additions_eligible']=True
  geom='LineString' if any(k in c['id'] for k in ('road','path','rail','stream','line','contour','coast','barrier')) else 'Point' if any(k in c['id'] for k in ('place','poi','height','tree','point')) else 'Polygon'

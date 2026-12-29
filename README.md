@@ -54,7 +54,7 @@ CPU — независимый путь рендера. wgpu используе�
 ## Запуск
 
 Необходимы Docker Compose 2.24.4+ и Python 3.10+. В корне один `compose.yml`.
-Региональный пример использует два файла: `examples/compose.import.yml`
+Региональный пример использует два файла: `examples/import/compose.yml`
 для импорта и `examples/compose.yml` для независимого запуска сервера.
 CPU, WGPU NVIDIA/DRM, WSLg и CUDA выбираются из серверных профилей. Для автоматической проверки
 устройств и безопасного переключения используйте launcher; не запускайте
@@ -71,7 +71,7 @@ python3 tools/start_renderer.py --example --import-only
 python3 tools/start_renderer.py --example
 ```
 
-Короткий `examples/.env` содержит только основные параметры. Расширенные настройки хранятся в [справочнике](examples/.env.advanced), который не загружается автоматически. Свои значения и секреты можно указать в необязательном `.env.local`; [настройка и безопасное обновление](docs/configuration.md).
+Короткий `examples/.env` содержит только основные параметры. Служебные defaults подключаются через `examples/config/*.env`. Расширенные настройки хранятся в [справочнике](examples/config/.env.advanced), который не загружается автоматически. Свои значения и секреты можно указать в необязательном `.env.local`; [настройка и безопасное обновление](docs/configuration.md).
 
 Windows PowerShell:
 

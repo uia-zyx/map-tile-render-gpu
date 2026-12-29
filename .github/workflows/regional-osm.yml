@@ -75,17 +75,17 @@ jobs:
           dir="$RUNNER_TEMP/full-region"
           evidence="$dir/evidence"
           scripts=../tests/fixtures/regional/full
-          docker compose -f compose.import.yml --env-file .env --env-file .env.local up -d --wait db
-          docker compose -f compose.import.yml --env-file .env --env-file .env.local run --build --rm importer | tee "$dir/import.log"
+          docker compose --project-directory . -f import/compose.yml --env-file .env --env-file .env.local up -d --wait db
+          docker compose --project-directory . -f import/compose.yml --env-file .env --env-file .env.local run --build --rm importer | tee "$dir/import.log"
           test "$(grep -c '^Post-import ANALYZE planet_osm_' "$dir/import.log")" -eq 3
           generation=$(docker compose --env-file .env --env-file .env.local exec -T db psql -XAt -U postgres -d regional -c "SELECT manifest->>'generation' FROM region_control.active")
           [[ "$generation" =~ ^[a-f0-9]{16}$ ]]
           echo "REGIONAL_GENERATION=$generation" >> "$GITHUB_ENV"
-          docker compose -f compose.import.yml --env-file .env --env-file .env.local run --rm --no-deps --entrypoint cat importer "/generations/$generation/source.json" > "$evidence/source-provenance.json"
-          docker compose -f compose.import.yml --env-file .env --env-file .env.local run --rm importer | tee "$dir/repeat.log"
+          docker compose --project-directory . -f import/compose.yml --env-file .env --env-file .env.local run --rm --no-deps --entrypoint cat importer "/generations/$generation/source.json" > "$evidence/source-provenance.json"
+          docker compose --project-directory . -f import/compose.yml --env-file .env --env-file .env.local run --rm importer | tee "$dir/repeat.log"
           grep 'SKIP: verified input already present' "$dir/repeat.log"
-          if docker compose -f compose.import.yml --env-file .env --env-file .env.local run --rm -e OSM_SHA256=$(printf '%064d' 0) importer; then exit 1; fi
-          docker compose -f compose.import.yml --env-file .env --env-file .env.local run --rm --no-deps --entrypoint cat importer "/generations/$generation/source.json" | cmp - "$evidence/source-provenance.json"
+          if docker compose --project-directory . -f import/compose.yml --env-file .env --env-file .env.local run --rm -e OSM_SHA256=$(printf '%064d' 0) importer; then exit 1; fi
+          docker compose --project-directory . -f import/compose.yml --env-file .env --env-file .env.local run --rm --no-deps --entrypoint cat importer "/generations/$generation/source.json" | cmp - "$evidence/source-provenance.json"
           # Independently verify the exact downloaded file, without sourcing secrets.
           sha="$(sha256sum "$dir/tula.osm.pbf" | cut -d' ' -f1)"
           header="$(osmium fileinfo -g header.option.osmosis_replication_timestamp "$dir/tula.osm.pbf" || true)"
@@ -111,7 +111,7 @@ jobs:
           # Exact actual rows/count/checksum for selected test queries, not whole-table rewrites.
           for phase in before after; do
             db sh /app/postgis-maintenance.sh report | tee "$evidence/maintenance-$phase.txt"
-            db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$REGIONAL_GENERATION" -f - < maintenance-plans.sql | tee "$evidence/maintenance-plans-$phase.txt"
+            db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$REGIONAL_GENERATION" -f - < tests/sql/maintenance-plans.sql | tee "$evidence/maintenance-plans-$phase.txt"
             if [[ "$phase" == before ]]; then
               # A competing advisory lock must refuse maintenance.
               db psql -X -U postgres -d regional -c 'SELECT pg_advisory_lock(726592031); SELECT pg_sleep(6)' > "$evidence/maintenance-lock.txt" &
@@ -143,8 +143,8 @@ jobs:
           docker compose --env-file .env --env-file .env.local exec -T renderer cat "/generations/$REGIONAL_GENERATION/source.json" | cmp - "$evidence/source-provenance.json"
           docker compose --env-file .env --env-file .env.local exec -T renderer sh -c "test ! -w /generations/$REGIONAL_GENERATION/source.json"
           /usr/bin/python3 ../tests/fixtures/regional/full/smoke.py http://127.0.0.1:18082 tula "$(cat "$evidence/sites.json")" "$evidence" "$(cat "$evidence/study-sites.json")"
-          docker compose --env-file .env --env-file .env.local exec -T db psql -XqAt -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$REGIONAL_GENERATION" -f - < historical_catalog_probe.sql > "$evidence/historical-catalog-fields.json"
-          /usr/bin/python3 historical_catalog_smoke.py http://127.0.0.1:18082 "$evidence/historical-catalog" "$evidence/historical-catalog-fields.json" "$evidence/study-sites.json"
+          docker compose --env-file .env --env-file .env.local exec -T db psql -XqAt -U postgres -d regional -v ON_ERROR_STOP=1 -v schema="map_region_$REGIONAL_GENERATION" -f - < tests/sql/historical_catalog_probe.sql > "$evidence/historical-catalog-fields.json"
+          /usr/bin/python3 tests/historical_catalog_smoke.py http://127.0.0.1:18082 "$evidence/historical-catalog" "$evidence/historical-catalog-fields.json" "$evidence/study-sites.json"
       - name: Civil sheet API and full resolution evidence
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'validation/sheets-') || startsWith(github.ref_name, 'validation/wms-')
         env:
@@ -166,4 +166,4 @@ jobs:
           if-no-files-found: warn
       - name: Cleanup diagnostic project
         if: always()
-        run: docker compose -f compose.import.yml --env-file .env --env-file .env.local logs --tail=80; docker compose --env-file .env --env-file .env.local logs --tail=80; docker compose --env-file .env --env-file .env.local --profile '*' down -v; docker compose -f compose.import.yml --env-file .env --env-file .env.local down -v
+        run: docker compose --project-directory . -f import/compose.yml --env-file .env --env-file .env.local logs --tail=80; docker compose --env-file .env --env-file .env.local logs --tail=80; docker compose --env-file .env --env-file .env.local --profile '*' down -v; docker compose --project-directory . -f import/compose.yml --env-file .env --env-file .env.local down -v

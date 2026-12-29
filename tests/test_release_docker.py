@@ -37,7 +37,11 @@ class ReleaseTests(unittest.TestCase):
                      "examples/presets/data.gpkg","examples/presets/key.pem","projects/a.json","src/server/projects/a.json","sdk/python/private/a.json","sdk/.env.local",
                      "src/../other.rs","/src/main.rs","web/node_modules/file.js"):
             self.assertFalse(rel.allowed_path(path,False),path)
-        self.assertTrue(rel.allowed_path("examples/import.py",True))
+        self.assertTrue(rel.allowed_path("examples/import/import.py",True))
+        self.assertTrue(rel.allowed_path("tools/tegola-ipc/go.mod",False))
+        self.assertTrue(rel.allowed_path("tools/tegola-ipc/main.go",False))
+        self.assertFalse(rel.allowed_path("tools/tegola-ipc/.env.local",False))
+        self.assertFalse(rel.allowed_path("examples/config/renderer.env",True))
         self.assertFalse(rel.allowed_path("examples/.env",True))
         self.assertFalse(rel.allowed_path("examples/store/vector/region.osm.pbf",True))
 

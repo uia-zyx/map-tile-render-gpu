@@ -35,14 +35,18 @@ env.pop("MAP_POSTGIS_PARENT_PACKED",None)
 # Non-secret dummy interpolation values. Compose config does not create paths.
 env.update(OSM_PBF="C:/GIS with spaces/region.osm.pbf",POSTGRES_PASSWORD="compose-config-only",MAP_READER_PASSWORD="compose-config-only-password",MAP_CUDA_IMAGE="map-cuda-smoke:test",MAP_CPU_THREADS="3")
 
+def project_dir(file):
+    return file.parent.parent if file.parent.name=="import" and file.parent.parent.name=="examples" else file.parent
+def compose_prefix(file):
+    return [*cli,"--project-directory",str(project_dir(file)),"-f",str(file)]
 def config(file,*args):
-    return json.loads(subprocess.check_output([*cli,"-f",str(file),*args,
+    return json.loads(subprocess.check_output([*compose_prefix(file),*args,
                                               "config","--format","json"],
-                                             cwd=file.parent,env=env,text=True))
+                                             cwd=project_dir(file),env=env,text=True))
 def active_service_names(file,*args):
-    return set(subprocess.check_output([*cli,"-f",str(file),*args,
+    return set(subprocess.check_output([*compose_prefix(file),*args,
                                         "config","--services"],
-                                       cwd=file.parent,env=env,text=True).splitlines())
+                                       cwd=project_dir(file),env=env,text=True).splitlines())
 def environment(service):
     raw=service["environment"]
     return dict(v.split("=",1) for v in raw) if isinstance(raw,list) else raw
@@ -250,7 +254,7 @@ def validate(root_dir,example):
         if prior_fanout is None:env.pop("MAP_RENDER_SOURCE_FANOUT")
         else:env["MAP_RENDER_SOURCE_FANOUT"]=prior_fanout
     if example:
-        import_file=root_dir/"compose.import.yml"
+        import_file=root_dir/"import/compose.yml"
         import_config=config(import_file)
         imported=import_config["services"]
         serving=config(file)
@@ -281,7 +285,7 @@ def validate(root_dir,example):
             else:env["REGION_PG_STORAGE"]=prior_storage
         profile_mount=[v for v in default["db"]["volumes"] if v["target"]=="/app/resource-profile.sh"]
         assert len(profile_mount)==1 and profile_mount[0]["read_only"]
-        assert Path(profile_mount[0]["source"])==root_dir/"resource-profile.sh"
+        assert Path(profile_mount[0]["source"])==root_dir/"import/resource-profile.sh"
         assert import_config["name"]==serving["name"]=="map-regional"
         assert import_config["networks"]==serving["networks"]
         assert import_config["volumes"]==serving["volumes"]
@@ -310,7 +314,8 @@ def validate(root_dir,example):
     print(("Regional split import/server" if example else "Root")+": profile and cache/role/opt-in checks PASS")
 
 assert sorted(p.relative_to(root).as_posix() for p in root.glob("compose*.yml"))==["compose.yml"]
-assert sorted(p.relative_to(root).as_posix() for p in (root/"examples").glob("compose*.yml"))==["examples/compose.import.yml","examples/compose.yml"]
+assert sorted(p.relative_to(root).as_posix() for p in (root/"examples").glob("compose*.yml"))==["examples/compose.yml"]
+assert (root/"examples/import/compose.yml").is_file()
 validate(root,False)
 validate(root/"examples",True)
 
@@ -319,12 +324,12 @@ validate(root/"examples",True)
 clean_env={k:v for k,v in os.environ.items() if not k.startswith(("MAP_","REGION_","OSM_","DEM_","COMPOSE_","POSTGRES_","IMPORT_","RENDER_GROUP_ID","VIDEO_GROUP_ID"))}
 def clean_config(file,*args,override=None):
     clean=dict(clean_env,**(override or {}))
-    return json.loads(subprocess.check_output([*cli,"-f",str(file),*args,"config","--format","json"],cwd=file.parent,env=clean,text=True))
+    return json.loads(subprocess.check_output([*compose_prefix(file),*args,"config","--format","json"],cwd=project_dir(file),env=clean,text=True))
 
 root_defaults=clean_config(root/"compose.yml","--env-file",str(root/".env.example"),"--profile","*")
 example=root/"examples"
 regional=clean_config(example/"compose.yml","--env-file",str(example/".env"),"--profile","*")
-regional_import=clean_config(example/"compose.import.yml","--env-file",str(example/".env"))
+regional_import=clean_config(example/"import/compose.yml","--env-file",str(example/".env"))
 assert regional_import["services"]["db"]==regional["services"]["db"]
 assert regional_import["name"]==regional["name"]=="map-regional" and regional_import["volumes"]==regional["volumes"] and regional_import["networks"]==regional["networks"]
 regional_expected={"MAP_LOG_LEVEL":"debug","MAP_LOG_FORMAT":"json","MAP_POSTGIS_QUERY_CACHE_TTL_SECS":"30","MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB":"auto",
@@ -355,7 +360,7 @@ with TemporaryDirectory() as td:
     local.write_text("OSM_PBF=./store/vector/custom.osm.pbf\nPOSTGRES_PASSWORD=fixture-demo-admin\nMAP_READER_PASSWORD=fixture-demo-reader\nMAP_EXAMPLE_PORT=18082\nIMPORT_MODE=replace\nDEM_MODE=off\nMAP_LOG_LEVEL=warn\nMAP_LOG_FORMAT=text\nMAP_POSTGIS_PARENT_ZOOM=off\nMAP_RASTER_SOURCE_CACHE_DIR=\nMAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB=64\nMAP_NOMINATIM_ENDPOINT=http://host.docker.internal:8081/search\nMAP_NOMINATIM_PUBLIC=1\nREGION_PG_STORAGE=generic\nREGION_PG_MAX_CONNECTIONS=800\nMAP_POSTGIS_EXACT_DISK=0\nMAP_POSTGIS_EXACT_DISK_MAX_MIB=2048\nMAP_RENDER_MAX_ACTIVE=auto\nMAP_POSTGIS_POOL_IDLE_PER_DSN=auto\n",encoding="utf-8")
     args=("--env-file",str(example/".env"),"--env-file",str(local))
     serve=clean_config(example/"compose.yml",*args,"--profile","*")
-    imp=clean_config(example/"compose.import.yml",*args)
+    imp=clean_config(example/"import/compose.yml",*args)
     assert serve["services"]["db"]==imp["services"]["db"]
     assert environment(serve["services"]["db"])["REGION_PG_STORAGE"]=="generic"
     assert environment(serve["services"]["db"])["REGION_PG_MAX_CONNECTIONS"]=="800"

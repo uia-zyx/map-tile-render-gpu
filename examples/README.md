@@ -1,10 +1,10 @@
 # Региональная карта: ваши OSM PBF + настоящий рельеф
 
-Пример имеет два независимых Compose: `compose.import.yml` (PostgreSQL/PostGIS + osm2pgsql) и `compose.yml` (тот же PostGIS + Rust renderer). Геоданные не привязаны к конкретному городу. Выберите свой **текущий полный OSM PBF** (не дифф .osc, не история, не векторный тайл MVT).
+Пример имеет два независимых Compose: `import/compose.yml` (PostgreSQL/PostGIS + osm2pgsql) и `compose.yml` (тот же PostGIS + Rust renderer). Геоданные не привязаны к конкретному городу. Выберите свой **текущий полный OSM PBF** (не дифф .osc, не история, не векторный тайл MVT).
 
 ## Быстрый запуск
 
-`.env` уже готов: положите свой OSM PBF в `store/vector/region.osm.pbf`. В нём только путь PBF, импорт, рельеф, порт/рендер, необязательный поиск и известные демонстрационные пароли. Остальные настройки уже заданы в Compose и рассчитываются по ресурсам автоматически; подробный справочник [`.env.advanced`](.env.advanced) не загружается. PostgreSQL не публикует порт, renderer привязан к localhost. Для собственных паролей, ключа AI, другого пути или режима создайте игнорируемый `.env.local`; не записывайте секреты в отслеживаемый `.env`. Запуск через скрипт автоматически подключит `.env.local`, только если файл существует. При обновлении сохраните свои прежние значения в `.env.local`; не перезаписывайте изменённый `.env` или уже существующий `.env.local`. [Настройка и миграция](../docs/configuration.md).
+`.env` уже готов: положите свой OSM PBF в `store/vector/region.osm.pbf`. В нём только путь PBF, импорт, рельеф, порт/рендер, необязательный поиск и известные демонстрационные пароли. Остальные настройки уже заданы в общих файлах `config/renderer.env`, `config/postgres.env`, `config/importer.env`, автоматически подключаемых через `env_file` и рассчитываются по ресурсам автоматически; подробный справочник [`.env.advanced`](config/.env.advanced) не загружается. PostgreSQL не публикует порт, renderer привязан к localhost. Для собственных паролей, ключа AI, другого пути или режима создайте игнорируемый `.env.local`; не записывайте секреты в отслеживаемый `.env`. Запуск через скрипт автоматически подключит `.env.local`, только если файл существует. При обновлении сохраните свои прежние значения в `.env.local`; не перезаписывайте изменённый `.env` или уже существующий `.env.local`. [Настройка и миграция](../docs/configuration.md).
 
 ```dotenv
 # Windows Docker Desktop: абсолютный путь с прямыми слешами
@@ -22,15 +22,15 @@ DEM_ACCEPT_COPERNICUS_LICENSE=1
 Из папки `examples` (один и тот же `.env` для обоих файлов):
 
 ```sh
-docker compose -f compose.import.yml run --rm --build importer
+docker compose --project-directory . -f import/compose.yml run --rm --build importer
 ```
 
 Команда завершается после импорта, PostGIS остаётся запущенным. Для фоновой
 загрузки (например, через графический интерфейс Docker Desktop):
 
 ```sh
-docker compose -f compose.import.yml up -d --build
-docker compose -f compose.import.yml logs -f importer
+docker compose --project-directory . -f import/compose.yml up -d --build
+docker compose --project-directory . -f import/compose.yml logs -f importer
 ```
 
 Дождитесь `Ready generation` или `SKIP: verified input already present` и
@@ -75,6 +75,45 @@ Studio: http://localhost:8082/. Оба Compose используют один п�
 не удаляет другой контейнер, том или карту. Если используете `.env.local`
 с plain Compose, добавьте `--env-file .env --env-file .env.local` перед
 `run` / `up` в обеих командах.
+
+### PNG на новом векторном кеше Tegola (явный режим проекта)
+
+После подготовки региона добавьте в **`examples/.env.local`** (существующие параметры и пароли не меняйте):
+
+```dotenv
+MAP_TEGOLA_ACTIVATION=1
+# Необязательно: для браузерного PBF/MapLibre, а не для серверного PNG.
+# MAP_MVT_ENABLE=1
+```
+
+Пересоздайте только используемый renderer, например из `examples` для базового профиля:
+
+```sh
+docker compose --env-file .env --env-file .env.local up -d --no-deps --force-recreate renderer
+```
+
+Импорт и том db не затрагиваются. Если используете `renderer-cpu`/`renderer-cuda`, выберите тот же сервис, не запускайте два рендера на одном порту. Go helper включён в Docker-образ; entrypoint создаёт приватные каталоги `store/cache/tegola/{export,cache,ipc}` от владельца контейнера. Он запускается только при проверяемой активации/холодном запросе. Если каталог уже есть, требуются его корректные права владельца; не удаляйте кеш, не меняйте автоматически владельца или пароли БД, не делайте `down -v`.
+
+Переменная сама не активирует проект. Нужна сохранённая ревизия проекта и проверка его полного стиля. Если интерфейс активации ещё не доступен, используйте следующие **локальные** API (выберите фактический slug своего проекта вместо `example-russian-topo`). Пример использует Python 3 и текущий сохранённый центр карты как bounded readiness probe. Это явное согласие на квантованный MVT, а не утверждение о точности исходной геометрии:
+
+```python
+import json, urllib.request
+base = "http://localhost:8082/api/projects/example-russian-topo"
+def call(path, body=None):
+    req = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as res:
+        return json.load(res)
+rev = call("")["revision"]
+req = {"revision": rev, "cache_maxzoom": 22}
+plan = call("/tegola/plan", req)
+if not plan["compile_ready"]:
+    raise SystemExit(json.dumps(plan["issues"], ensure_ascii=False))
+print(call("/tegola/activate", {**req, "allow_quantized_preview": True}))
+print(call("/tegola/status"))
+```
+
+Проверьте `available: true`, совпадающую `style_revision` и `data_revision`. Только после успешного probe появляется активное поколение; серверный PNG использует те же проверенные векторные файлы по обычным маршрутам проекта `/composite/{z}/{x}/{y}.png`. Логический регион z14, физический максимальный уровень в примере z22; сохранение идёт по фактически запрошенным ключам, не предгенерация всей карты. Неподдерживаемые текущие стили, плотность или покрытие возвращают диагностическую ошибку, а не частичную карту и не скрытый SQL fallback активного проекта. Старый кеш не является альтернативным fallback внутри активного Tegola. Включение ещё не означает, что весь региональный стиль поддержан или весь мир закеширован. [Контракт Tegola](../docs/TEGOLA_NATIVE_CACHE.md), [расширенные области](../docs/tegola-expanded-viewport.md).
 
 ### Проекты и выбор стиля в Studio
 
@@ -281,7 +320,7 @@ docker compose up -d --no-deps --force-recreate renderer
 ```sh
 docker compose --profile '*' stop renderer renderer-cpu renderer-nvidia renderer-drm renderer-wslg renderer-cuda
 # отредактируйте OSM_PBF и IMPORT_MODE в .env
-docker compose -f compose.import.yml run --rm --build importer
+docker compose --project-directory . -f import/compose.yml run --rm --build importer
 docker compose up -d --build renderer
 ```
 
@@ -343,7 +382,12 @@ python tools/start_renderer.py --example
 ```text
 examples/
   .env                      # короткие публичные настройки
-  .env.advanced             # справочник, не загружается
+  compose.yml                # только server и GPU-профили
+  config/                    # рабочие env_file, общая DB-конфигурация, .env.advanced
+  import/                    # отдельный Compose, Dockerfile, импорт, шаблоны
+  scripts/                   # entrypoint, служебные скрипты
+  sql/                       # обслуживающий SQL
+  tests/                     # проверки и SQL probes
   .env.local                # необязательные секреты и переопределения (gitignored)
   store/
     style/                  # собственные конфиги/стили, только чтение в renderer

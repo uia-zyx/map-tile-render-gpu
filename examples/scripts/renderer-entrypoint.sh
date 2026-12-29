@@ -4,7 +4,7 @@ case "${1:-}" in
   --*-info|--help|--version) exec /usr/local/bin/map-entrypoint "$@" ;;
 esac
 invalid() {
-    echo "No validated active regional generation: $1. Run the separate import first (docker compose -f compose.import.yml run --rm --build importer)." >&2
+    echo "No validated active regional generation: $1. Run the separate import first (docker compose --project-directory . -f import/compose.yml run --rm --build importer)." >&2
     exit 1
 }
 [ -f /generations/active ] && [ ! -L /generations/active ] || invalid "active pointer missing or invalid"

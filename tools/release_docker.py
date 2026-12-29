@@ -41,14 +41,14 @@ DEMO_FILES = tuple("data/" + name for name in (
 ))
 ROOT_PATHS = (
     "Dockerfile", ".dockerignore", "Cargo.toml", "Cargo.lock", "src", "web",
-    "examples/presets", "LICENSE", "sdk/README.md", "sdk/examples/render_vector.rs", "config.json", "config.civil.example.json",
+    "examples/presets", "examples/tests/geometry_preparation_profile.rs", "tools/tegola-ipc/go.mod", "tools/tegola-ipc/go.sum", "tools/tegola-ipc/main.go", "tools/tegola-ipc/main_test.go", "LICENSE", "sdk/README.md", "sdk/examples/render_vector.rs", "config.json", "config.civil.example.json",
     "config.catalog.example.json", "docker/entrypoint.sh", *DEMO_FILES,
 )
 IMPORT_PATHS = tuple("examples/" + name for name in (
-    "Dockerfile.import", ".dockerignore", "import.py", "regional_data.py",
-    "resource-profile.sh", "flex.lua", "empty-query.sql", "config.json",
-    "paper-background.geojson", "relief-colors.txt", "test_regional_data.py",
-    "test_import_auto.py",
+    ".dockerignore", "import/Dockerfile", "import/import.py", "import/regional_data.py",
+    "import/resource-profile.sh", "import/flex.lua", "import/empty-query.sql", "import/config.json",
+    "import/paper-background.geojson", "import/relief-colors.txt", "tests/test_regional_data.py",
+    "tests/test_import_auto.py",
 ))
 SOURCE_SUFFIXES = {".rs", ".cu", ".py", ".ts", ".tsx", ".css", ".html",
                    ".json", ".svg", ".md"}
@@ -221,7 +221,7 @@ def preflight(version: str):
 
 
 def build_digest(context: Path, kind: str, version: str, revision: str, metadata: Path) -> str:
-    file = context / ("Dockerfile.import" if kind == "importer" else "Dockerfile")
+    file = context / ("import/Dockerfile" if kind == "importer" else "Dockerfile")
     args = ["docker", "buildx", "build", "--platform", "linux/amd64", "--file", file,
             "--label", f"org.opencontainers.image.source={SOURCE}",
             "--label", f"org.opencontainers.image.version={version}",

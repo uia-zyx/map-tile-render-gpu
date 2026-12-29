@@ -3,18 +3,22 @@ on:
   workflow_call:
   push:
     paths:
-      - "examples/resource-profile.sh"
-      - "examples/test_resource_profile.py"
-      - "examples/verify_postgres_profile.py"
-      - "examples/compose*.yml"
+      - "examples/import/resource-profile.sh"
+      - "examples/tests/test_resource_profile.py"
+      - "examples/tests/verify_postgres_profile.py"
+      - "examples/compose.yml"
+      - "examples/import/compose.yml"
+      - "examples/config/**"
       - "examples/.env"
       - ".github/workflows/postgres-auto-profile.yml"
   pull_request:
     paths:
-      - "examples/resource-profile.sh"
-      - "examples/test_resource_profile.py"
-      - "examples/verify_postgres_profile.py"
-      - "examples/compose*.yml"
+      - "examples/import/resource-profile.sh"
+      - "examples/tests/test_resource_profile.py"
+      - "examples/tests/verify_postgres_profile.py"
+      - "examples/compose.yml"
+      - "examples/import/compose.yml"
+      - "examples/config/**"
       - "examples/.env"
       - ".github/workflows/postgres-auto-profile.yml"
 permissions:
@@ -25,7 +29,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - run: python3 -m unittest discover -s examples -p test_resource_profile.py -v
+      - run: python3 -m unittest discover -s examples/tests -p test_resource_profile.py -v
       - name: Real PostgreSQL settings under 4 GiB / 2.5 CPU Docker limits
         shell: bash
         run: |
@@ -46,7 +50,7 @@ jobs:
           results="$RUNNER_TEMP/profile-results"
           mkdir -p "$results"
           trap 'docker compose -f compose.yml -f "$limits" logs --tail=80 db || true; docker compose -f compose.yml -f "$limits" down -v || true' EXIT
-          import_compose() { docker compose -f compose.import.yml -f "$limits" "$@"; }
+          import_compose() { docker compose --project-directory . -f import/compose.yml -f "$limits" "$@"; }
           server_compose() { docker compose -f compose.yml -f "$limits" "$@"; }
           sql() { server_compose exec -T db psql -v ON_ERROR_STOP=1 -XAt -U postgres -d regional "$@"; }
           record_profile() {
@@ -57,7 +61,7 @@ jobs:
               'random_page_cost','effective_io_concurrency','maintenance_io_concurrency','default_statistics_target','max_connections','max_parallel_workers',
               'max_parallel_workers_per_gather','max_parallel_maintenance_workers',
               'fsync','full_page_writes','synchronous_commit','autovacuum') ORDER BY name" | tee "$results/$name-settings.txt"
-            python3 verify_postgres_profile.py "$results/$name-profile.txt" "$results/$name-settings.txt"
+            python3 tests/verify_postgres_profile.py "$results/$name-profile.txt" "$results/$name-settings.txt"
           }
           import_compose up -d --wait db
           record_profile automatic

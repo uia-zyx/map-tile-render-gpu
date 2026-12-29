@@ -5,7 +5,7 @@ from direct_styles import classic_styles,TABLES
 
 class DirectStyleTest(unittest.TestCase):
     def setUp(self):
-        self.base=json.loads((Path(__file__).parent/"config.json").read_text())
+        self.base=json.loads((Path(__file__).parent.parent/"import/config.json").read_text())
 
     def test_exact_three_tables_and_no_missing_leaves(self):
         for config in (self.base,classic_styles(self.base,"osm_data")):
@@ -28,7 +28,7 @@ class DirectStyleTest(unittest.TestCase):
 
     def test_classic_cli_copies_paper_asset_without_overwriting(self):
         import subprocess,sys,tempfile
-        root=Path(__file__).resolve().parents[1]
+        root=Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)/"custom.json"
             command=[sys.executable,str(root/"tools/classic_osm_style.py"),"--output",str(path),"--view","37.62","54.19","12"]
@@ -43,7 +43,7 @@ class DirectStyleTest(unittest.TestCase):
             self.assertEqual(len(paper),2)
             self.assertEqual(paper[0]["path"],paper[1]["path"])
             asset=path.parent/paper[0]["path"]
-            self.assertEqual(asset.read_bytes(),(root/"examples/paper-background.geojson").read_bytes())
+            self.assertEqual(asset.read_bytes(),(root/"examples/import/paper-background.geojson").read_bytes())
             original=path.read_bytes()
             self.assertNotEqual(subprocess.run(command,capture_output=True).returncode,0)
             self.assertEqual(path.read_bytes(),original)

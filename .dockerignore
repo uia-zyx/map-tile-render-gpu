@@ -20,6 +20,9 @@ store
 examples/*
 !examples/presets/
 !examples/presets/**
+!examples/tests/
+examples/tests/*
+!examples/tests/geometry_preparation_profile.rs
 tests/fixtures/
 
 # Local-only certificate exports / operator PEM keys are never image input.

@@ -93,3 +93,7 @@ required-features = ["sdk-gdal"]
 [[example]]
 name = "sdk-embedded-postgis-oracle"
 path = "sdk/native/postgis_oracle.rs"
+
+[[example]]
+name = "geometry_preparation_profile"
+path = "examples/tests/geometry_preparation_profile.rs"

@@ -4,7 +4,7 @@ from pathlib import Path
 from PIL import Image
 
 base,out,probe,*study=sys.argv[1:];out=Path(out);out.mkdir(parents=True,exist_ok=True)
-profile=json.loads((Path(__file__).parent/'presets/historical-civil-catalog.json').read_text())
+profile=json.loads((Path(__file__).parent.parent/'presets/historical-civil-catalog.json').read_text())
 actual=json.loads(Path(probe).read_text());O=20037508.342789244
 
 def req(path,body=None):

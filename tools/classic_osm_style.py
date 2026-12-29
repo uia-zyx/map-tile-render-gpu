@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 import math
 ROOT=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(ROOT/"examples"))
+sys.path.insert(0,str(ROOT/"examples/scripts"))
 from direct_styles import classic_styles
 
 def main():
@@ -25,7 +25,7 @@ def main():
             parser.error("--view must be valid lon lat and integer zoom (0..22)")
         view={"lon":lon,"lat":lat,"zoom":int(zoom)}
     try:
-        config=classic_styles(json.loads((ROOT/"examples/config.json").read_text()),args.schema,view)
+        config=classic_styles(json.loads((ROOT/"examples/import/config.json").read_text()),args.schema,view)
         background=args.output.with_name(args.output.stem+"-background.geojson")
         for layer in config["layers"]:
             if layer["id"] in ("paper-color","paper-background"):
@@ -39,7 +39,7 @@ def main():
         try:
             with background.open("xb") as f:
                 created.append(background)
-                f.write((ROOT/"examples/paper-background.geojson").read_bytes())
+                f.write((ROOT/"examples/import/paper-background.geojson").read_bytes())
             with args.output.open("x",encoding="utf-8") as f:
                 created.append(args.output)
                 json.dump(config,f,ensure_ascii=False,indent=2);f.write("\n")

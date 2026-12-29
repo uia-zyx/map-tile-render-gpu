@@ -59,7 +59,7 @@ jobs:
               ports:
                 - "127.0.0.1:55432:5432"
           SQL
-          compose() { docker compose -f compose.import.yml -f "$dir/pg-profile.yml" "$@"; }
+          compose() { docker compose --project-directory . -f import/compose.yml -f "$dir/pg-profile.yml" "$@"; }
           trap 'compose logs --tail 80 db; compose down -v || true' EXIT
           compose build importer
           compose run --rm -T importer

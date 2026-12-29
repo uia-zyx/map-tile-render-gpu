@@ -57,13 +57,17 @@ CPU = Candidate("renderer-cpu", "CPU (явно)", env={
 class Docker:
     def __init__(self, file: Path, project: str | None = None):
         self.file = file.resolve()
+        self.project_dir = self.file.parent.parent if self.file.parent.name == "import" and self.file.parent.parent.name == "examples" else self.file.parent
         self.release_env: dict[str, str] = {}
-        self.prefix = ["docker", "compose", "-f", str(self.file)]
+        self.prefix = ["docker", "compose"]
+        if self.project_dir != self.file.parent:
+            self.prefix += ["--project-directory", str(self.project_dir)]
+        self.prefix += ["-f", str(self.file)]
         # Load the public regional defaults first and optional ignored
         # operator overrides second, without printing either file.
-        local = self.file.parent / ".env.local"
+        local = self.project_dir / ".env.local"
         if local.is_file():
-            defaults = self.file.parent / ".env"
+            defaults = self.project_dir / ".env"
             if defaults.is_file():
                 self.prefix += ["--env-file", str(defaults)]
             self.prefix += ["--env-file", str(local)]
@@ -75,7 +79,7 @@ class Docker:
                 explicitly_set = any(
                     f.is_file() and any(re.match(r"^\s*(?:export\s+)?"+name+r"\s*[=:]",line)
                                        for line in f.read_text(encoding="utf-8-sig").splitlines())
-                    for f in (self.file.parent/".env",local)
+                    for f in (self.project_dir/".env",local)
                 )
                 if not explicitly_set:
                     self.host_ids[name]=str(value)
@@ -801,7 +805,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.release:
             docker.release_env=release_environment(args.release)
         if args.import_only:
-            importer = Docker(root / "examples/compose.import.yml", args.project_name)
+            importer = Docker(root / "examples/import/compose.yml", args.project_name)
             if args.release:importer.release_env=docker.release_env
             config = importer.compose(["config", "--format", "json"], timeout=30)
             if config.returncode:

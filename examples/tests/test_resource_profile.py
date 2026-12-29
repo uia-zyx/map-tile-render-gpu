@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import unittest
 
-SCRIPT = Path(__file__).with_name("resource-profile.sh")
+SCRIPT = Path(__file__).parent.parent/"import/resource-profile.sh"
 ENV = {k:v for k,v in os.environ.items() if not k.startswith("REGION_PG_")}
 
 
