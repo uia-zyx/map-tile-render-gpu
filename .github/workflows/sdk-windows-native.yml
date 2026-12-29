@@ -73,13 +73,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Python build frontend unavailable' }
           python -m build --wheel --outdir "$out/python" sdk/python
           if ($LASTEXITCODE -ne 0) { throw 'Python wheel build failed' }
+          Copy-Item sdk/python/README.md "$out/python/"
           Copy-Item sdk/native/rustmap_sdk.h,sdk/native/fixture.json,sdk/native/python_smoke.py "$out/native/"
           Copy-Item -Recurse sdk/go "$out/go"
           Copy-Item -Recurse sdk/php "$out/php"
-          Copy-Item target/package/rustmap-studio-0.1.0.crate,sdk/examples/render_vector.rs,sdk/native/oracle.rs "$out/rust/"
+          Copy-Item target/package/rustmap-studio-0.1.0.crate,sdk/examples/render_vector.rs "$out/rust/"
           Copy-Item sdk/windows/README.md "$out/README.md"
           Copy-Item sdk/windows/smoke.ps1,LICENSE "$out/"
-          Copy-Item sdk/README.md "$out/SDK-REFERENCE.md"
+          (Get-Content sdk/README.md -Raw).Replace('../docs/cog-preparation.md',"https://github.com/uia-zyx/rust-map-studio/blob/$env:GITHUB_SHA/docs/cog-preparation.md") | Set-Content -Encoding utf8 "$out/SDK-REFERENCE.md"
           "$env:GITHUB_SHA" | Set-Content -Encoding ascii "$out/SOURCE-COMMIT"
           & "$out/bin/sdk-embedded-oracle.exe" "$out/native/expected"
           if ($LASTEXITCODE -ne 0) { throw 'Release Rust oracle failed' }
@@ -96,12 +97,18 @@ jobs:
           $verify = Join-Path $env:RUNNER_TEMP 'native-sdk-windows-results'
           # All inputs except installed language toolchains are taken from the ZIP.
           # No server process is started; local wheel only, no Go module downloads.
+          $env:RUSTMAP_POSTGIS_DSN = 'smoke-do-not-connect'
+          $env:RUSTMAP_RASTER_FIXTURE = 'smoke-do-not-open'
+          $env:RUSTMAP_LIBRARY = 'smoke-previous-library'
+          $env:GOPROXY = 'smoke-previous-proxy'
+          $beforePath = $env:PATH
           Push-Location $bundle
           try {
             & .\smoke.ps1 -Language all -OutputDir $verify
             if (!$?) { throw 'Extracted offline vector smoke failed' }
           } finally { Pop-Location }
-          Write-Host 'WINDOWS_RELEASE_EXTRACTED_FOUR_LANGUAGES_EXACT_PASS'
+          if ($env:RUSTMAP_POSTGIS_DSN -ne 'smoke-do-not-connect' -or $env:RUSTMAP_RASTER_FIXTURE -ne 'smoke-do-not-open' -or $env:RUSTMAP_LIBRARY -ne 'smoke-previous-library' -or $env:GOPROXY -ne 'smoke-previous-proxy' -or $env:PATH -ne $beforePath) { throw 'Smoke modified caller environment' }
+          Write-Host 'WINDOWS_RELEASE_EXTRACTED_FOUR_LANGUAGES_EXACT_PASS ENV_RESTORED'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: rustmap-sdk-windows-x64-internal

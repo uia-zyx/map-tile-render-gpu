@@ -10,18 +10,23 @@ New-Item -ItemType Directory -Force $OutputDir | Out-Null
 $out = (Resolve-Path $OutputDir).Path
 $bin = Join-Path $root 'bin'
 $fixture = Join-Path $root 'native/fixture.json'
-$env:RUSTMAP_LIBRARY = Join-Path $bin 'map_tile_render_gpu.dll'
-$oldPath = $env:PATH
-$env:PATH = "$bin;$oldPath"
-# The smoke is only the bundled local vector fixture, not optional sources.
-Remove-Item Env:RUSTMAP_POSTGIS_DSN,Env:RUSTMAP_RASTER_FIXTURE -ErrorAction SilentlyContinue
+$keys = @('RUSTMAP_LIBRARY','PATH','RUSTMAP_POSTGIS_DSN','RUSTMAP_RASTER_FIXTURE','CGO_ENABLED','CC','CGO_LDFLAGS','GOPROXY','GOSUMDB','GOTOOLCHAIN','GOWORK')
+$saved = @{}
+foreach ($key in $keys) { $saved[$key] = [Environment]::GetEnvironmentVariable($key,'Process') }
 $selected = if ($Language -eq 'all') { @('rust','python','go','php') } else { @($Language) }
 Push-Location $root
 try {
+    $env:RUSTMAP_LIBRARY = Join-Path $bin 'map_tile_render_gpu.dll'
+    $env:PATH = "$bin;$($saved['PATH'])"
+    # The smoke is only the bundled local vector fixture, not optional sources.
+    Remove-Item Env:RUSTMAP_POSTGIS_DSN,Env:RUSTMAP_RASTER_FIXTURE -ErrorAction SilentlyContinue
     foreach ($line in Get-Content (Join-Path $root 'SHA256SUMS')) {
         if ($line -notmatch '^([0-9A-Fa-f]{64})  (.+)$') { throw 'Malformed SHA256SUMS' }
         $hash = $Matches[1]; $name = $Matches[2]
-        if ((Get-FileHash (Join-Path $root $name) -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $name" }
+        $full = [IO.Path]::GetFullPath((Join-Path $root $name))
+        $prefix = [IO.Path]::GetFullPath($root).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+        if (!$full.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { throw "Unsafe checksum path: $name" }
+        if ((Get-FileHash $full -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $name" }
     }
     foreach ($lang in $selected) {
         switch ($lang) {
@@ -80,5 +85,5 @@ try {
     Write-Host "WINDOWS_EXTRACTED_NATIVE_SDK_PASS languages=$($selected -join ',') output=$out"
 } finally {
     Pop-Location
-    $env:PATH = $oldPath
+    foreach ($key in $keys) { [Environment]::SetEnvironmentVariable($key,$saved[$key],'Process') }
 }

@@ -13,7 +13,7 @@ From PowerShell in the extracted directory:
 # or -Language go, -Language php, -Language rust, -Language all
 ```
 
-The smoke verifies file checksums and generates PNG/RGBA outputs under `smoke-output`; each must exactly match the bundled native Rust reference. It installs the local Python wheel in a new venv without indexing PyPI; Go uses its local module and disabled network dependency resolution. No server starts. Rust's supplied reference executable is a standalone native Rust program, not a server. The optional PostGIS and GDAL examples are excluded from this offline smoke.
+The smoke verifies file checksums and generates PNG/RGBA outputs under `smoke-output`; each must exactly match the bundled native Rust reference. It installs the local Python wheel in a new venv without indexing PyPI; Go uses its local module and disabled network dependency resolution. No server starts. Rust's supplied reference executable is a standalone native Rust program, not a server. The optional PostGIS and GDAL examples are excluded from this local-only smoke. Windows CI runs these commands without a RustMap service and disables package downloads during the extracted smoke; it does not claim Windows OS network isolation. Existing Linux vector CI also runs all four languages in an isolated network namespace.
 
 ### Use in Python code
 
@@ -56,7 +56,7 @@ The sample uses `php/NativeRenderer.php` directly. FFI is for trusted PHP applic
 
 ### Rust and C/C++
 
-Use the provided versioned C header plus the DLL and appropriate import library. The native Rust crate source archive lives in `rust/`; unpack the .crate (gzip tar) then depend on the directory with
+Use the provided versioned C header plus the DLL and appropriate import library. The native Rust crate source archive lives in `rust/`; from the extracted directory run `tar -xzf .\rust\rustmap-studio-0.1.0.crate -C .\rust` and depend on the resulting directory with
 ```toml
 map_tile_render_gpu = { package = "rustmap-studio", path = "C:/dev/rustmap-sdk/rust/rustmap-studio-0.1.0" }
 ```

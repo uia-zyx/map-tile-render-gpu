@@ -4,7 +4,7 @@ Native rendering is the primary embedding interface. The optional HTTP client re
 
 | Interface | Runs where | Features |
 |---|---|---|
-| Rust native `map_tile_render_gpu::sdk` | In your own Rust process | reusable GeoJSON scenes, native XYZ PNG/RGBA, local vector composition, styles, CPU or explicit existing Vulkan/CUDA device |
+| Rust native `map_tile_render_gpu::sdk` | In your own Rust process | reusable GeoJSON scenes, native XYZ PNG/RGBA, local vector and optional native RGB(A) raster composition, bounded direct PostGIS snapshots, styles, CPU or explicit existing Vulkan/CUDA device |
 | Python `NativeRenderer`, Go `rustmap`, PHP `RustMap\NativeRenderer`, C ABI v1 | In your own process | reusable GeoJSON scenes, native XYZ PNG/RGBA, local vector composition and styles, optional native RGB(A) raster, bounded direct PostGIS snapshots, explicit CPU/WGPU/CUDA |
 | Python `StudioClient` (legacy optional service client) | HTTP to a Studio server | project/style/source/layer management, catalog, query preview, asset upload, tile/composite/WMS PNG, diagnostics |
 
@@ -41,8 +41,11 @@ style: &style, opacity: 1.0, blend_mode: BlendMode::Normal }` and
 `render_composite_png(tile, &layers, Backend::Cpu)` (or RGBA). All 16 W3C
 source-over blend modes use the server's shared pixel compositor; local
 composition renders complete vector layers separately, not the server's
-globally shared label layout. Database, raster, managed assets and advanced
-project composition require the service API.
+globally shared label layout. Managed project/catalog operations, project assets and advanced server
+composition use the optional service API. Direct bounded immutable PostGIS
+snapshots and optional local RGB(A) GDAL rasters are available in-process as
+described below. Vector MBTiles/OSM PBF projects are not exposed by this
+native SDK facade.
 
 Explicit GPU backends use an already initialized
 `gpu::Gpu` (Vulkan via asynchronous initialization) or `cuda::CudaRaster`.
