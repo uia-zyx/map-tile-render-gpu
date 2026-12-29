@@ -332,6 +332,7 @@ impl Drop for BackgroundWorkerGuard{
 fn background_queue()->&'static Mutex<BackgroundQueue>{static QUEUE:OnceLock<Mutex<BackgroundQueue>>=OnceLock::new();QUEUE.get_or_init(||Mutex::new(BackgroundQueue::default()))}
 #[derive(PartialEq,Eq)]enum BackgroundStep{Attempted,Retry,Done}
 
+const STRICT_COMPACT_HALOS:[u16;7]=[128,256,384,512,768,1024,1200];
 const STRICT_WORKERS:usize=2;
 const STRICT_LIMIT:u64=64;
 const STRICT_TIMEOUT:Duration=Duration::from_secs(12);
@@ -680,6 +681,18 @@ impl ParentCache{
         }else{self.strict_joined.fetch_add(1,Ordering::Relaxed);}
         loop{let snapshot={rx.borrow().clone()};if let Some(result)=snapshot{return result;}rx.changed().await.map_err(|_|StrictParentError::Unavailable)?;}
     }
+    /// Smaller complete halo around the *same* logical parent anchor.
+    /// The chosen variant must contain the entire requested native search,
+    /// not merely the child core. Wider ready blocks can serve later calls.
+    fn strict_compact(&self,app:&Shared,idx:usize,key:&Key,bbox:[f64;4])->Vec<Key>{
+        let Some(identity)=app.source_identities[idx]else{return Vec::new();};
+        let epoch=app.source_cache.source_epoch();
+        STRICT_COMPACT_HALOS.into_iter().filter(|padding|*padding<key.padding&&contains(key.parent.lonlat_bounds(f64::from(*padding)),bbox)).map(|padding|{
+            let mut name=parent_vector_disk::block_name_variant(&key.prefix,&identity.filter,&epoch,key.revision,key.parent,padding,key.simplification);
+            name.truncate(name.len()-4);name.push_str(".managed.bin");
+            Key{prefix:key.prefix.clone(),name,revision:key.revision,parent:key.parent,padding,simplification:key.simplification}
+        }).collect()
+    }
     pub(super) async fn fetch_strict(&self,app:&Shared,idx:usize,tile:Tile,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Result<(GeoJson,Instant,Arc<Vec<u8>>),StrictParentError>{
         let start=Instant::now();
         let result=async{
@@ -689,7 +702,6 @@ impl ParentCache{
             if !key.name.ends_with(".managed.bin")||key.simplification.is_some(){return Err(StrictParentError::Ineligible);}
             if !contains(key.bbox(),bbox){return Err(StrictParentError::Uncovered);}
             if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&app.layers[idx].cfg.id),tile_zoom=tile.z,parent_zoom=key.parent.z,parent_x=key.parent.x,parent_y=key.parent.y,key_id=super::observability::opaque_cache_key(&key),"strict_parent_lookup");}
-            if let Some(raw)=self.lookup(&key).await{return self.selected(&key,raw,bbox,selection,false).ok_or(StrictParentError::Ambiguous);}
             // If cold, query the configured logical anchor first, without
             // scanning a page of absent internal guesses. Durable density
             // evidence is the only permission to refine this source.
@@ -697,6 +709,22 @@ impl ParentCache{
                 Ok(raw)=>return self.selected(&key,raw,bbox,selection,false).ok_or(StrictParentError::Ambiguous),
                 Err(StrictParentError::Dense)=>{},
                 Err(e)=>return Err(e),
+            }
+            // The historical 1200px parent halo is often much larger
+            // than a high-zoom query. A density marker permits a compact
+            // *same-anchor* complete block first. Never weaken the full
+            // geometry or child membership proof. If the smallest covering
+            // halo is dense, all larger variants would also be dense.
+            let compact=self.strict_compact(app,idx,&key,bbox);
+            let (existing,complete)=self.managed_ready(&compact,bbox,selection,true).await;
+            if let Some(v)=existing{return Ok(v);}if complete{return Err(StrictParentError::Ambiguous);}
+            if let Some(shard)=compact.first(){
+                if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&app.layers[idx].cfg.id),tile_zoom=tile.z,parent_zoom=shard.parent.z,padding=shard.padding,key_id=super::observability::opaque_cache_key(shard),"strict_parent_compact");}
+                match self.strict_obtain(app,idx,shard).await{
+                    Ok(raw)=>return self.selected(shard,raw,bbox,selection,true).ok_or(StrictParentError::Ambiguous),
+                    Err(StrictParentError::Dense)=>{},
+                    Err(e)=>return Err(e),
+                }
             }
             let splits=self.managed_splits(app,idx,tile,&key,bbox);
             let ready=splits.ready.iter().filter(|k|k.parent.z<tile.z).cloned().collect::<Vec<_>>();
