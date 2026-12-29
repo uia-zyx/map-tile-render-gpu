@@ -168,14 +168,52 @@ pub fn decode_legacy_mbtiles(bytes:&[u8],anchor:Tile,spec:&MvtLayerSpec)->Result
 /// legacy MBTiles decoding because the original raw bytes may be served to
 /// MapLibre. It rejects hidden unknown fields, feature IDs, unused values
 /// and unexpected layers/attributes before the producer publishes a key.
+
+/// Authenticated generation-scoped ordered measure extension for standard
+/// MVT line features. Original cumulative distance is in EPSG:3857 metres;
+/// xy is the exact encoded 4096-extent coordinate sequence. Native decoder
+/// rejects collapse/reordering rather than assigning ambiguous measures.
+pub const NATIVE_MEASURE_FIELD:&str="__rms_line_measure";
+#[derive(Clone,Debug,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeLineMeasure{
+    id:String,part:u32,sequence:u32,total_m:f64,m:Vec<f64>,xy:Vec<[i32;2]>,
+}
+impl NativeLineMeasure{
+    pub(crate) fn distances(&self)->&[f64]{&self.m}
+    pub(crate) fn total(&self)->f64{self.total_m}
+    pub(crate) fn first_is_source(&self)->bool{self.m[0]<=1e-8}
+    pub(crate) fn last_is_source(&self)->bool{(self.total_m-self.m[self.m.len()-1]).abs()<=1e-8}
+    fn validate(&self,anchor:Tile,geometry:&geojson::Geometry)->Result<()>{
+        ensure!(self.id.len()==32&&self.id.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')),"invalid native line identity");
+        ensure!(self.total_m.is_finite()&&self.total_m>0.&&self.total_m<=1e9,"invalid original line measure total");
+        ensure!((2..=96).contains(&self.m.len())&&self.m.len()==self.xy.len()&&self.m.iter().all(|v|v.is_finite()&&*v>=0.&&*v<=self.total_m+1e-8)&&self.m.windows(2).all(|p|p[1]>p[0]),"invalid ordered native line measures");
+        let geojson::Value::LineString(coords)=&geometry.value else{bail!("native measured line must be single ordered path")};
+        ensure!(coords.len()==self.xy.len(),"native measured path vertex count differs");
+        let n=(1u64<<anchor.z) as f64;
+        for (xy,ll) in self.xy.iter().zip(coords){
+            ensure!(xy.iter().all(|v|(-1024..=5120).contains(v)),"native measured xy outside configured buffer");
+            let x=(anchor.x as f64+xy[0] as f64/4096.)/n;
+            let y=(anchor.y as f64+xy[1] as f64/4096.)/n;
+            ensure!(ll.len()==2&&(ll[0]-(x*360.-180.)).abs()<=1e-12&&(ll[1]-(std::f64::consts::PI*(1.-2.*y)).sinh().atan().to_degrees()).abs()<=1e-12,"native measured encoded vertex order differs");
+        }
+        let grid=crate::generalization::metres_per_px(anchor.z)/16.;
+        for (xy,m) in self.xy.windows(2).zip(self.m.windows(2)){
+            ensure!(xy[0]!=xy[1],"native measured path collapsed");
+            let actual=((xy[1][0]-xy[0][0]) as f64).hypot((xy[1][1]-xy[0][1]) as f64)*grid;
+            ensure!(((m[1]-m[0])-actual).abs()<=grid*1.5+1e-6,"native measured segment length differs from encoded geometry");
+        }Ok(())
+    }
+}
 pub struct ValidatedMvtLayer{
-    pub(crate) anchor:Tile,pub(crate) spec:MvtLayerSpec,pub(crate) json:geojson::GeoJson,decoded_budget_bytes:usize,pub(crate) native_projection:Option<NativeMvtProjection>,
+    pub(crate) anchor:Tile,pub(crate) spec:MvtLayerSpec,pub(crate) json:geojson::GeoJson,decoded_budget_bytes:usize,pub(crate) native_projection:Option<NativeMvtProjection>,pub(crate) line_measures:Option<Vec<NativeLineMeasure>>,encoded_extent:u32,
 }
 impl ValidatedMvtLayer{
     pub fn anchor(&self)->Tile{self.anchor}
     pub fn name(&self)->&str{&self.spec.name}
     pub fn json(&self)->&geojson::GeoJson{&self.json}
     pub fn into_json(self)->geojson::GeoJson{self.json}
+    pub fn into_native_parts(self)->(geojson::GeoJson,Option<Vec<NativeLineMeasure>>){(self.json,self.line_measures)}
 }
 
 /// Generation-private native source projection. Raw MVT stays scalar and
@@ -238,6 +276,28 @@ impl ValidatedMvtTile{
     pub fn layers(&self)->&[ValidatedMvtLayer]{&self.layers}
     pub fn into_layers(self)->Vec<ValidatedMvtLayer>{self.layers}
     pub fn decoded_budget_bytes(&self)->usize{self.decoded_budget_bytes}
+    pub(crate) fn restore_line_measures(&mut self,measured:&BTreeSet<String>)->Result<()>{
+        for layer in &mut self.layers{
+            if !measured.contains(&layer.spec.name){continue;}
+            ensure!(layer.encoded_extent==4096&&layer.spec.fields.get(NATIVE_MEASURE_FIELD).is_some_and(|t|t=="String"),"invalid native line measure schema");
+            let geojson::GeoJson::FeatureCollection(fc)=&mut layer.json else{bail!("native line measure expected collection")};
+            let mut measures=Vec::with_capacity(fc.features.len());
+            let mut ranges:BTreeMap<(String,u32),Vec<(u32,f64,f64,f64)>>=BTreeMap::new();
+            for f in &mut fc.features{
+                let p=f.properties.as_mut().context("missing native measured properties")?;
+                let raw=p.remove(NATIVE_MEASURE_FIELD).context("native measured feature lacks metadata")?;
+                let raw=raw.as_str().context("invalid native measured property")?;
+                let meta:NativeLineMeasure=serde_json::from_str(raw)?;
+                meta.validate(layer.anchor,f.geometry.as_ref().context("missing native measured geometry")?)?;
+                ranges.entry((meta.id.clone(),meta.part)).or_default().push((meta.sequence,meta.m[0],*meta.m.last().unwrap(),meta.total_m));
+                self.decoded_budget_bytes=self.decoded_budget_bytes.checked_add(raw.len()+meta.m.len()*16+128).context("native measure decoded budget overflow")?;
+                ensure!(self.decoded_budget_bytes<=32*1024*1024,"native measure aggregate budget exceeded");
+                measures.push(meta);
+            }
+            for parts in ranges.values_mut(){parts.sort_by_key(|r|r.0);ensure!(parts.windows(2).all(|r|r[0].0<r[1].0&&r[0].2<=r[1].1+1e-8&&(r[0].3-r[1].3).abs()<=1e-8),"native measured source fragments overlap or disagree");}
+            layer.line_measures=Some(measures);
+        }Ok(())
+    }
     pub(crate) fn restore_native_properties(&mut self,projections:&BTreeMap<String,NativeMvtProjection>)->Result<()>{
         for layer in &mut self.layers{if let Some(spec)=projections.get(&layer.spec.name){
             let added=spec.restore(&layer.spec,&mut layer.json)?;
@@ -292,9 +352,15 @@ pub fn validate_project_bytes(anchor:Tile,bytes:&[u8],specs:&[ProjectMvtLayerSpe
             let expected=parsed.decoded.layers.iter().find(|l|l.name==spec.name).map_or(0,|l|l.features.len());
             ensure!(matches!(&json,geojson::GeoJson::FeatureCollection(c) if c.features.len()==expected),"MVT project contains row outside declared data predicate");
         }
-        layers.push(ValidatedMvtLayer{anchor,spec:spec.clone(),json,decoded_budget_bytes:budget,native_projection:None});
+        layers.push(ValidatedMvtLayer{anchor,spec:spec.clone(),json,decoded_budget_bytes:budget,native_projection:None,line_measures:None,encoded_extent:parsed.decoded.layers.iter().find(|l|l.name==spec.name).and_then(|l|l.extent).unwrap_or(4096)});
     }
     Ok(ValidatedMvtTile{anchor,layers,decoded_budget_bytes:total})
+}
+
+/// Validate ordinary MVT bytes plus generation-scoped ordered measure extension.
+pub fn validate_measured_project_bytes(anchor:Tile,bytes:&[u8],specs:&[ProjectMvtLayerSpec],measured:&BTreeSet<String>)->Result<ValidatedMvtTile>{
+    ensure!(measured.iter().all(|n|specs.iter().any(|s|&s.layer.name==n&&s.geometry_kind==MvtGeometryKind::Line)),"invalid measured layer selection");
+    let mut tile=validate_project_bytes(anchor,bytes,specs)?;tile.restore_line_measures(measured)?;Ok(tile)
 }
 
 pub fn ancestor_tile(target:Tile,anchor_zoom:u8)->Result<Tile>{

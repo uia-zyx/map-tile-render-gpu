@@ -71,7 +71,8 @@ impl MvtVectorScene{
         Ok(Self{anchor:source.anchor(),spec:spec.clone(),native_projection:None,scene:VectorScene::new(source.decode_layer(spec)?)?})
     }
     pub fn from_validated_layer(layer:ValidatedMvtLayer)->Result<Self>{
-        Ok(Self{anchor:layer.anchor,spec:layer.spec,native_projection:layer.native_projection,scene:VectorScene::new(layer.json)?})
+        let scene=if let Some(measures)=layer.line_measures{VectorScene{scene:Scene::new_measured(layer.json,measures)?}}else{VectorScene::new(layer.json)?};
+        Ok(Self{anchor:layer.anchor,spec:layer.spec,native_projection:layer.native_projection,scene})
     }
     pub fn anchor(&self)->Tile{self.anchor}
     pub fn metadata(&self)->crate::geometry::SceneMetadata{self.scene.metadata()}
@@ -139,7 +140,7 @@ impl NativeMvtRequirements{
             ensure!(native_tag_key(key),"unavailable nested native MVT tag");
             self.managed_tags.insert(key.into());
         }else{
-            ensure!(!field.contains('.')&&field!="tags","unavailable nested native MVT source field");
+            ensure!(!field.contains('.')&&field!="tags"&&!field.starts_with("__rms_"),"unavailable nested native MVT source field");
             self.direct.insert(field.into());
         }Ok(())
     }

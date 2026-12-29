@@ -18,7 +18,7 @@ fn map_name(value:&str)->bool{value.strip_prefix("rms_").is_some_and(|s|lowercas
 fn key(map:&str,t:Tile)->String{format!("{map}/{}/{}/{}",t.z,t.x,t.y)}
 #[derive(Clone,Debug)]
 pub struct TegolaProjectCache{
-    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,
+    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,measured_layers:BTreeSet<String>,
 }
 #[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
@@ -70,7 +70,7 @@ impl TegolaProjectCache{
         ensure!(source["validation_profile"].as_str()==Some(PROFILE)&&source["cap"].as_u64()==Some(u64::from(cap)),"Tegola project validation profile mismatch");
         Self::validate_limits(&source["consumer_limits"])?;
         let layers=source["layers"].as_array().filter(|v|(1..=64).contains(&v.len())).context("invalid Tegola project layers")?;
-        let mut unique=BTreeSet::new();let mut specs=Vec::with_capacity(layers.len());let mut native_projections=BTreeMap::new();
+        let mut unique=BTreeSet::new();let mut specs=Vec::with_capacity(layers.len());let mut native_projections=BTreeMap::new();let mut measured_layers=BTreeSet::new();
         for v in layers{
             let id=v["id"].as_str().context("missing Tegola project layer ID")?;
             ensure!(!id.is_empty()&&id.len()<=64,"invalid Tegola project layer ID");
@@ -108,11 +108,15 @@ impl TegolaProjectCache{
             if let Some(p)=v.get("native_projection"){
                 let p:NativeMvtProjection=serde_json::from_value(p.clone())?;p.validate(&layer)?;native_projections.insert(layer.name.clone(),p);
             }
+            if v.get("native_line_measures").is_some(){
+                ensure!(v["native_line_measures"].as_bool()==Some(true)&&geometry_kind==MvtGeometryKind::Line&&layer.fields.get(mvt_decode::NATIVE_MEASURE_FIELD).is_some_and(|t|t=="String"),"invalid measured MVT layer manifest");
+                measured_layers.insert(layer.name.clone());
+            }else{ensure!(!layer.fields.contains_key(mvt_decode::NATIVE_MEASURE_FIELD),"unbound measured MVT property");}
             specs.push(ProjectMvtLayerSpec{layer,geometry_kind});
         }
         let root=root.canonicalize()?;ensure!(root.is_dir(),"Tegola cache root unavailable");
         ensure!(socket.is_absolute(),"Tegola IPC socket path must be absolute");
-        Ok(Self{root,socket:socket.to_owned(),map,project,data_revision,cap,specs,native_projections})
+        Ok(Self{root,socket:socket.to_owned(),map,project,data_revision,cap,specs,native_projections,measured_layers})
     }
     fn validate_limits(limits:&Value)->Result<()>{
         for (name,value) in [("compressed_bytes",2097152),("expanded_bytes",8388608),("features",20000),("vertices_per_layer",250000),("command_varints",750000),("tags",500000),("decoded_layer_bytes",8388608),("decoded_project_bytes",33554432)]{
@@ -126,12 +130,14 @@ impl TegolaProjectCache{
     pub fn specs(&self)->&[ProjectMvtLayerSpec]{&self.specs}
     pub fn verify_native_style(&self,name:&str,style:&crate::geometry::Style)->Result<&MvtLayerSpec>{
         let spec=&self.specs.iter().find(|s|s.layer.name==name).context("Tegola source layer missing")?.layer;
+        if self.measured_layers.contains(name){ensure!(!style.generalize&&style.label.is_none()&&(!style.road_attributes||style.road_options.as_ref().is_some_and(|o|o.arrows_min_zoom.is_none())),"native measured line profile requires unsimplified paint without labels or arrows");}
         if let Some(p)=self.native_projections.get(name){p.supports(spec,style)?;}else{
             for field in crate::sdk::mvt_required_fields(style)?{ensure!(spec.fields.contains_key(&field),"Tegola saved style uses an unselected field");}
         }Ok(spec)
     }
     fn validate_native(&self,anchor:Tile,bytes:&[u8])->Result<ValidatedMvtTile>{
         let mut validated=mvt_decode::validate_project_bytes(anchor,bytes,&self.specs)?;
+        validated.restore_line_measures(&self.measured_layers)?;
         validated.restore_native_properties(&self.native_projections)?;Ok(validated)
     }
     fn anchor(&self,target:Tile)->Result<Tile>{mvt_decode::ancestor_tile(target,target.z.min(self.cap))}
