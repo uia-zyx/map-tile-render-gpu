@@ -1,0 +1,68 @@
+name: Aggregate native MVT runtime
+on:
+  push:
+    branches: ['main', 'validation/**']
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'tests/aggregate_mvt_http_smoke.py'
+      - '.github/workflows/aggregate-mvt.yml'
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'tests/aggregate_mvt_http_smoke.py'
+      - '.github/workflows/aggregate-mvt.yml'
+permissions:
+  contents: read
+jobs:
+  native-mvt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+        with:
+          toolchain: 1.89.0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin python3-pil strace fonts-dejavu-core fonts-liberation2
+      - name: Verify pinned dependencies on Rust 1.89
+        run: |
+          set -eu
+          rustc --version
+          cargo check --locked --bin map-tile-render-gpu
+          cargo tree --locked -i geozero
+          cargo tree --locked -i prost
+          git diff --exit-code Cargo.lock
+      - name: Ready encoder and real native HTTP fixtures
+        run: |
+          set -eu
+          cargo test --locked native_mvt::tests -- --nocapture
+          cargo build --locked --bin map-tile-render-gpu
+          container="aggregate-mvt-fixture-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          password="$(openssl rand -hex 16)"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          docker run --detach --name "$container" -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD="$password" -e POSTGRES_DB=map_test postgis/postgis:16-3.7 -c shared_preload_libraries=pg_stat_statements >/dev/null
+          for i in {1..60}; do docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d map_test >/dev/null 2>&1 && break; sleep 2; done
+          docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d map_test >/dev/null
+          docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 -v fixture_password="$password" -U postgres -d map_test <<'SQL'
+          CREATE EXTENSION IF NOT EXISTS postgis;
+          CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+          CREATE SCHEMA map_tile_test;
+          CREATE TABLE map_tile_test.aggregate_roads (id text PRIMARY KEY,name text,rank integer,active boolean,secret text,geom geometry(LineString,3857) NOT NULL);
+          INSERT INTO map_tile_test.aggregate_roads VALUES
+            ('A','Included road',7,true,'never expose',ST_Transform(ST_GeomFromText('LINESTRING(-44 20,-1 20)',4326),3857)),
+            ('B','Excluded road',1,false,'never expose',ST_Transform(ST_GeomFromText('LINESTRING(-44 21,-1 21)',4326),3857));
+          CREATE INDEX aggregate_roads_geom_idx ON map_tile_test.aggregate_roads USING gist(geom);
+          CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
+          GRANT CONNECT ON DATABASE map_test TO map_reader;
+          GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
+          GRANT SELECT ON map_tile_test.aggregate_roads TO map_reader;
+          SQL
+          export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"
+          /usr/bin/python3 tests/aggregate_mvt_http_smoke.py target/debug/map-tile-render-gpu "$container"
