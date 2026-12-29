@@ -221,6 +221,12 @@ impl DiskCache {
         let bytes=serde_json::to_vec(&serde_json::to_value(draft).ok()?).ok()?;
         part(&mut h,&bytes);
         part(&mut h,map_tile_render_gpu::labels::historical_font_fingerprint());
+        if app.layers.iter().any(super::source_cache::overview_projection_policy){
+            // Old rendered PNGs differ only for affected overview projects.
+            // Keep their files intact; select a new namespace, never re-age
+            // a stale full-detail image or invalidate raw parent storage.
+            part(&mut h,b"overview-screen-simplification-v1");
+        }
         // Operator source generation must rotate persistent PNGs as well.
         if app.layers.iter().any(|layer|layer.dsn.is_some()){part(&mut h,&app.source_cache.source_epoch());}
         for layer in &app.layers {

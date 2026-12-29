@@ -466,6 +466,35 @@ pub(super) fn overview_bbox_threshold(style:&map_tile_render_gpu::geometry::Styl
     let line_diagonal_sq_m2=0.95*(rules.min_line_extent_px*metres).powi(2);
     (polygon_area_m2>0.||line_diagonal_sq_m2>0.).then_some(sources::OverviewExtent{polygon_area_m2,line_diagonal_sq_m2})
 }
+/// A configured OSM polygon overview already opts into metre
+/// simplification and screen-space generalization. At world/region scales a
+/// fixed 60m tolerance can be far below a pixel, exploding fill+stroke meshes.
+/// Use a bounded fraction of the native pixel, deterministic for the entire
+/// source feature at a given zoom (never tile-clipped simplification).
+pub(super) fn overview_effective_simplification(l:&Layer,style:&map_tile_render_gpu::geometry::Style,z:u8)->Option<f64>{
+    let configured=l.cfg.postgis_simplify_m?;
+    let polygon_role=l.catalog_leaf.as_ref().is_some_and(|b|matches!(b.source_id(),"regional"|"classic-osm")&&b.table.table=="planet_osm_polygon");
+    Some(overview_screen_tolerance(style,z,configured,l.cfg.max_zoom,polygon_role,l.overlay.is_some()))
+}
+fn overview_screen_tolerance(style:&map_tile_render_gpu::geometry::Style,z:u8,configured:f64,max_zoom:u8,polygon_role:bool,overlay:bool)->f64{
+    if !polygon_role||max_zoom>11||z>11||overlay||!style.generalize
+        ||style.label.as_ref().is_some_and(|l|l.active(z))||style.pattern.is_some()||style.polygon_fills.is_some()
+        ||style.hatch.is_some()||style.casing.is_some()||style.spatial_mask.is_some()||style.symbol_passes.is_some()
+        ||style.dash.is_some()||style.line_options.as_ref().is_some_and(|o|o.dash_pattern.is_some())
+        ||style.expressions.is_some()||style.road_attributes||style.line_grade||style.building_aggregation.is_some(){
+        return configured;
+    }
+    if !style.generalization.as_ref().is_some_and(|r|z<=r.max_zoom&&r.min_polygon_bbox_px2>0.&&!r.aggregate_buildings){return configured;}
+    // Preserve the operator's minimum tolerance and the existing SQL bound.
+    // 0.35px at z7 is about 428m; at z8 about 214m; at z10 the
+    // stock configured 60m still wins. Never apply this to strict detail.
+    configured.max((0.35*map_tile_render_gpu::generalization::metres_per_px(z)).min(1000.))
+}
+/// Version only the final PNG namespace of projects whose eligible saved
+/// overview policy can change pixels. Raw keys already encode tolerance.
+pub(super) fn overview_projection_policy(l:&Layer)->bool{
+    (l.cfg.min_zoom..=l.cfg.max_zoom.min(11)).any(|z|overview_effective_simplification(l,&l.cfg.style,z)!=l.cfg.postgis_simplify_m)
+}
 /// For unlabeled homogeneous geometry, no shared point/label candidate can
 /// depend on the 1200 px collision halo. Explicit coarse simplification
 /// keeps the broad exact membership but selects by a tighter native bbox.
@@ -512,19 +541,20 @@ pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:
 }
 fn query_context(app:&Shared,idx:usize,identity:SourceIdentity,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,tile:Option<map_tile_render_gpu::tile::Tile>,style:Option<&map_tile_render_gpu::geometry::Style>)->(QueryKey,Option<[f64;4]>,Option<sources::OverviewExtent>){
     let l=&app.layers[idx];let cache=&app.source_cache;
-    let overview_bbox_area=if l.overlay.is_none(){style.zip(tile).and_then(|(style,tile)|overview_bbox_threshold(style,tile.z,l.cfg.postgis_simplify_m))}else{None};
+    let simplify=if mask_filter.is_none(){style.zip(tile).map_or(l.cfg.postgis_simplify_m,|(style,tile)|overview_effective_simplification(l,style,tile.z))}else{l.cfg.postgis_simplify_m};
+    let overview_bbox_area=if l.overlay.is_none(){style.zip(tile).and_then(|(style,tile)|overview_bbox_threshold(style,tile.z,simplify))}else{None};
     // Local drawing additions are merged after the immutable native fetch.
     // They neither change the style's paint footprint nor its source BBOX.
     // Keep an identical candidate/key before and after a drawing revision;
     // SQL still gates actual narrowing on verified polygon-only native metadata.
     // Hybrid group batching, scene reuse and overview-size pruning remain
     // separately excluded where their semantics require it.
-    let tight=if cache.tight_bounds_enabled(){style.zip(tile).and_then(|(style,tile)|tight_polygon_bounds(style,tile,bbox,l.cfg.postgis_simplify_m))}else{None};
+    let tight=if cache.tight_bounds_enabled(){style.zip(tile).and_then(|(style,tile)|tight_polygon_bounds(style,tile,bbox,simplify))}else{None};
     let key = QueryKey {
         source:identity.source,filter:identity.filter,epoch:cache.policy.epoch,attribute_contract:if l.catalog_leaf.is_some(){CATALOG_CANONICAL_V2}else{ALL_NON_GEOMETRY_V1},
         bounds: bbox.map(f64::to_bits),tight_bounds:tight.map(|b|b.map(f64::to_bits)),
         selection: sources::zoom_selection(zoom),
-        simplification: l.cfg.postgis_simplify_m.map(f64::to_bits),
+        simplification: simplify.map(f64::to_bits),
         overview_bbox_area: overview_bbox_area.map(sources::OverviewExtent::bits),
         // Currently applied after decoding; retain as conservative cache identity.
         mask_filter: mask_filter.cloned(),
@@ -681,15 +711,19 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     }
     let ticket=cache.generation.load(Ordering::Relaxed);
     cache.queries.fetch_add(1, Ordering::Relaxed);
+    let simplify=key.simplification.map(f64::from_bits);
+    if simplify!=l.cfg.postgis_simplify_m{
+        tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&l.cfg.id),tile_zoom=tile.map(|t|t.z).unwrap_or(0),tolerance_m=simplify.unwrap_or(0.),"overview_screen_simplification");
+    }
     let response = if let Some(binding) = &l.catalog_leaf {
         // Expanded ordinary streams are limited to coarse direct render reads.
         // On detailed tiles/inspector/mask/hybrid paths retain the historical
         // bounded WKB/JSON contract. A failed group probe uses this same
         // direct-child path; neither parent nor group cap is expanded.
         if style.is_some() && l.overlay.is_none() && mask_filter.is_none() && tile.is_some_and(|t|t.z<=12) {
-            sources::postgis_composite_render_data(dsn,&binding.table,bbox,tight,binding.filter.as_ref(),zoom,l.cfg.postgis_simplify_m,overview_bbox_area).await
+            sources::postgis_composite_render_data(dsn,&binding.table,bbox,tight,binding.filter.as_ref(),zoom,simplify,overview_bbox_area).await
         }else{
-            sources::postgis_composite_data(dsn,&binding.table,bbox,tight,binding.filter.as_ref(),zoom,l.cfg.postgis_simplify_m,overview_bbox_area).await
+            sources::postgis_composite_data(dsn,&binding.table,bbox,tight,binding.filter.as_ref(),zoom,simplify,overview_bbox_area).await
         }
     } else {
         sources::postgis_composite_configured_data(
@@ -788,6 +822,24 @@ mod tests {
         let labeled:Style=serde_json::from_value(serde_json::json!({"label":{"field":"name","size":12,"min_zoom":17}})).unwrap();
         assert!(tight_polygon_bounds(&labeled,tile,full,None).is_none());
         let lower=Tile::new(16,39613,20979).unwrap();assert!(tight_polygon_bounds(&labeled,lower,lower.lonlat_bounds(1200.),None).is_some());
+    }
+    #[test]
+    fn overview_screen_tolerance_respects_physical_role_scale_and_label_contract(){
+        use map_tile_render_gpu::geometry::Style;
+        let plain:Style=serde_json::from_value(serde_json::json!({"generalize":true,"generalization":{"aggregate_buildings":false,"max_zoom":15,"min_polygon_bbox_px2":2.}})).unwrap();
+        let at=|s:&Style,z|max_value_for_test(s,z);
+        fn max_value_for_test(s:&Style,z:u8)->f64{overview_screen_tolerance(s,z,60.,11,true,false)}
+        assert_eq!(at(&plain,5),1000.);
+        assert!((at(&plain,7)-428.047).abs()<0.01);
+        assert!((at(&plain,8)-214.024).abs()<0.01);
+        assert_eq!(at(&plain,10),60.);
+        assert_eq!(at(&plain,14),60.);
+        assert_eq!(overview_screen_tolerance(&plain,7,60.,22,true,false),60.);
+        assert_eq!(overview_screen_tolerance(&plain,7,60.,11,false,false),60.);
+        assert_eq!(overview_screen_tolerance(&plain,7,60.,11,true,true),60.);
+        let labeled:Style=serde_json::from_value(serde_json::json!({"generalize":true,"generalization":{"aggregate_buildings":false,"max_zoom":15,"min_polygon_bbox_px2":2.},"label":{"field":"name","size":12,"min_zoom":7}})).unwrap();
+        assert_eq!(at(&labeled,7),60.);
+        let mut exact=plain.clone();exact.generalize=false;assert_eq!(at(&exact,7),60.);
     }
     #[test]
     fn source_deadline_retains_earliest_actual_dependency(){
