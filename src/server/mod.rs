@@ -67,6 +67,8 @@ mod diagnostics;
 mod disk_tile_cache;
 #[path = "api/vector_mbtiles.rs"]
 mod vector_mbtiles;
+#[path = "api/full_vector_snapshot.rs"]
+mod full_vector_snapshot;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path as AxPath, Query, State},
@@ -491,7 +493,7 @@ impl App {
                         anyhow::ensure!(c.min_zoom<=c.max_zoom,"configured vector MBTiles zoom range has no native coverage");
                     }else{
                         // A vector MBTiles must never fall back to whole-file OGR extraction.
-                        anyhow::ensure!(!p.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("mbtiles")),"vector MBTiles requires explicit vector_mbtiles layer selection");
+                        anyhow::ensure!(!p.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("mbtiles")||v.eq_ignore_ascii_case("rmsvector")),"vector MBTiles requires explicit vector_mbtiles layer selection");
                         let j = sources::load_vector(p, None).await?;
                         let parsed=Scene::new(j)?;
                         anyhow::ensure!(c.style.symbol_passes.is_none()||parsed.metadata().point_parts==0,
@@ -708,7 +710,7 @@ impl App {
                     let dynamic = if local.is_none() {
                         if let Some(settings)=&l.cfg.vector_mbtiles {
                             let path=l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?;
-                            Some(scene_cache::FetchedVector::plain(vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?))
+                            Some(scene_cache::FetchedVector::plain(vector_mbtiles::fetch(path,settings,tile,tile.lonlat_bounds(s.query_padding_for_zoom(tile.z)),s.feature_zoom.as_ref()).await.map_err(fail)?))
                         }else{
                         let bbox = tile.lonlat_bounds(s.query_padding_for_zoom(tile.z));
                         let j = source_cache::fetch_vector_diagnostic_with_tile(
@@ -914,7 +916,7 @@ async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
             if !request_guard::public_viewer_enabled() { val["field_hints"]=scene.agent_file_profile()["fields"].clone(); }
             val["geometry_parts"]=serde_json::json!({"points":metadata.point_parts,"lines":metadata.line_parts,"polygons":metadata.polygon_parts});
         }
-        if let Some(m)=&c.vector_mbtiles{val["vector_tile_layer"]=serde_json::json!(m.layer);val["vector_tile_fields"]=serde_json::json!(m.metadata.as_ref().map(|v|&v.fields));}
+        if let Some(m)=&c.vector_mbtiles{val["vector_tile_layer"]=serde_json::json!(m.layer);val["vector_tile_fields"]=serde_json::json!(m.metadata.as_ref().map(|v|&v.fields));if m.full_features{val["vector_snapshot"]=serde_json::json!({"sealed":true,"source_filter_frozen":true,"scope":"all_available_filtered_source_rows","native_zoom":[0,22],"feature_count":m.metadata.as_ref().and_then(|v|v.feature_count),"bounds":m.metadata.as_ref().and_then(|v|v.bounds)});}}
         val["local_additions_eligible"]=serde_json::json!(l.overlay.is_none() && c.vector_mbtiles.is_none() && !matches!(c.kind,Kind::Raster|Kind::Hillshade) && c.style.spatial_mask.is_none() && (l.scene.is_some()||l.catalog_leaf.as_ref().is_some_and(|b|b.filter.is_none())) && !s.layers.iter().any(|other|other.cfg.style.spatial_mask.as_ref().is_some_and(|m|m.sources.iter().any(|src|src.layer_id==c.id))));
         if let Some((_,kind))=&l.overlay {val["geometry_type"]=serde_json::json!(drawing_geometry_name(*kind));val["local_additions"]=serde_json::json!(true);}
         if let Some(binding)=&l.catalog_leaf{
