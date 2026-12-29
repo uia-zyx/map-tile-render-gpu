@@ -29,15 +29,23 @@ pub(super) struct Metadata{
     #[serde(default)] pub archive_id:Option<String>,
     #[serde(default)] pub archive_revision:Option<String>,
 }
+#[derive(Clone,Debug)]
+pub(super) struct RasterMetadata{
+ pub format:String,pub min_zoom:u8,pub max_zoom:u8,pub bounds:Option<[f64;4]>,pub tile_size:u32,pub xyz:bool,pub revision:String,
+}
 pub(super) enum ArchiveDiscovery{
  Vector{title:Option<String>,layers:Vec<Settings>},
- Raster{title:Option<String>,format:String,min_zoom:u8,max_zoom:u8},
+ Raster{title:Option<String>,metadata:RasterMetadata},
 }
 pub(super) async fn discover(path:&Path)->Result<ArchiveDiscovery>{native::discover(path).await}
 pub(super) fn verify_revision(path:&Path,settings:&Settings)->Result<()>{
  if settings.full_features{return Ok(());}
  let revision=settings.metadata.as_ref().and_then(|v|v.archive_revision.as_deref()).context("missing MBTiles file revision")?;
  native::verify_revision(path,revision)
+}
+pub(super) fn verify_raster_revision(path:&Path,meta:&RasterMetadata)->Result<()>{native::verify_revision(path,&meta.revision)}
+pub(super) async fn raster_tiles(path:&Path,meta:&RasterMetadata,tile:Tile,native_size:bool,display:Option<&map_tile_render_gpu::raster_display::RasterDisplaySettings>)->Result<(Vec<u8>,[u16;4])>{
+ native::raster_tiles(path,meta,tile,native_size,display.cloned()).await
 }
 fn is_false(v:&bool)->bool{!*v}
 fn safe_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&!s.chars().any(char::is_control)}

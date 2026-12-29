@@ -72,6 +72,10 @@ mod diagnostics;
 mod disk_tile_cache;
 #[path = "api/vector_mbtiles.rs"]
 mod vector_mbtiles;
+#[path = "api/raster_mbtiles_decode.rs"]
+mod raster_mbtiles_decode;
+#[path = "api/raster_mbtiles.rs"]
+mod raster_mbtiles;
 #[path = "api/external_mbtiles.rs"]
 mod external_mbtiles;
 #[path = "api/full_vector_snapshot.rs"]
@@ -139,6 +143,8 @@ struct LayerConfig {
     postgis_simplify_m: Option<f64>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     vector_mbtiles:Option<vector_mbtiles::Settings>,
+    #[serde(skip)]
+    raster_mbtiles:Option<vector_mbtiles::RasterMetadata>,
     #[serde(default = "yes")]
     visible: bool,
     #[serde(default = "one")]
@@ -533,6 +539,7 @@ impl App {
                     }
                 }
                 Kind::Raster | Kind::Hillshade => {
+                    if let Some(meta)=&c.raster_mbtiles{anyhow::ensure!(matches!(c.kind,Kind::Raster),"mounted raster MBTiles requires raster kind");vector_mbtiles::verify_raster_revision(c.path.as_deref().context("raster MBTiles path required")?,meta)?;}
                     sources::validate_configured_raster(c.path.as_deref().context("raster path required")?)?;
                 }
             }
@@ -640,6 +647,7 @@ impl App {
             return Ok(transparent_tile());
         }
         if (l.cfg.min_zoom..=l.cfg.max_zoom).contains(&tile.z){
+            raster_mbtiles::revision(l).map_err(fail)?;
             if let Some(settings)=&l.cfg.vector_mbtiles{
                 vector_mbtiles::verify_revision(l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?,settings).map_err(fail)?;
             }
@@ -649,7 +657,7 @@ impl App {
         // Each independent raw-source cache must bypass the older unversioned
         // layer PNG. A pure-vector project with neither cache still uses it.
         let source_cached=self.source_cache.parent.affects_render(self)
-            || (matches!(l.cfg.kind,Kind::Raster|Kind::Hillshade)&&map_tile_render_gpu::raster_cache::configured());
+            || (matches!(l.cfg.kind,Kind::Raster|Kind::Hillshade)&&l.cfg.raster_mbtiles.is_none()&&map_tile_render_gpu::raster_cache::configured());
         if style.is_none() && !source_cached {
             let mut cache=self.cache.lock().unwrap();
             // Explicit refresh must discard stale per-raster bytes, not just
@@ -708,7 +716,7 @@ impl App {
             match l.cfg.kind {
                 Kind::Raster => {
                     let started=std::time::Instant::now();
-                    let result=sources::raster_tile_with_display(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,l.cfg.raster_display.as_ref(),fresh).await;
+                    let result=if l.cfg.raster_mbtiles.is_some(){raster_mbtiles::render(l,tile,false).await.map(|v|v.0)}else{sources::raster_tile_with_display(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,l.cfg.raster_display.as_ref(),fresh).await};
                     observability::layer_stage("raster_source",&l.cfg.id,id,started.elapsed(),if result.is_ok(){"ok"}else{"error"});
                     if let Err(ref error)=result{observability::source_failed(&l.cfg.id,id,observability::source_error(error));}
                     Arc::new(result.map_err(|e|diagnostics::SourceRenderFailure::from_source(e,id))?)
@@ -923,6 +931,7 @@ async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
         let c=&l.cfg;
         let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"blend_mode":c.blend_mode,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom,"min_scale_denominator":c.min_scale_denominator,"max_scale_denominator":c.max_scale_denominator,"mvt_eligible":mvt::supported(l),"aggregate_mvt_eligible":mvt::aggregate_supported(l),"queryable":inspector::queryable(l),"attributes_queryable":inspector::attributes_queryable(l)});
         if matches!(c.kind,Kind::Raster){val["raster_display"]=serde_json::to_value(c.raster_display.clone().unwrap_or_default()).unwrap();}
+        if let Some(meta)=&c.raster_mbtiles{val["external_mbtiles"]=serde_json::json!(external_mbtiles::registered(&c.id));val["raster_tile_format"]=serde_json::json!(meta.format);val["raster_tile_native_size"]=serde_json::json!(meta.tile_size);val["raster_tile_native_zoom"]=serde_json::json!([meta.min_zoom,meta.max_zoom]);val["raster_tile_bounds"]=serde_json::json!(meta.bounds);}
         if matches!(c.kind,Kind::Hillshade){val["hillshade"]=serde_json::to_value(c.hillshade.clone().unwrap_or_default()).unwrap();}
         if !matches!(c.kind,Kind::Raster|Kind::Hillshade){val["style"]=serde_json::to_value(&c.style).unwrap();}
         if let Some(scene)=&l.scene {
@@ -1152,6 +1161,8 @@ pub(crate) async fn run() -> Result<()> {
         .route("/tiles/{id}/{z}/{x}/{y}", get(tile))
         .route("/mvt/{id}/{z}/{x}/{y}", get(mvt::tile))
         .route("/mvt-tilejson/{id}", get(mvt::vector_tilejson))
+        .route("/raster-mbtiles/{id}/{z}/{x}/{y}", get(raster_mbtiles::tile))
+        .route("/raster-mbtiles-tilejson/{id}", get(raster_mbtiles::tilejson))
         .route("/mvt-composite/{z}/{x}/{y}", get(mvt::aggregate))
         .route("/metatiles/capabilities", get(metatile::capabilities))
         .route("/metatiles/{z}/{x}/{y}", get(metatile::render))

@@ -38,9 +38,12 @@ pub(super) async fn discover(existing:usize)->Result<Vec<LayerConfig>>{
      entry.vector_mbtiles=Some(settings);out.push(entry);
     }
    },
-   // Native raster MBTiles registration is deliberately limited until the
-   // physical raster path passes independent GDAL/HTTP format tests.
-   Ok(vector_mbtiles::ArchiveDiscovery::Raster{title:_,format,min_zoom,max_zoom})=>tracing::info!(format,min_zoom,max_zoom,"external raster MBTiles detected; configure raster alias explicitly"),
+   Ok(vector_mbtiles::ArchiveDiscovery::Raster{title,metadata})=>{
+    let id=stable_id(&name,"\0raster");
+    let mut title:String=title.as_deref().unwrap_or(&name).chars().take(100).collect();while title.len()>256{title.pop();}
+    let mut entry:LayerConfig=serde_json::from_value(serde_json::json!({"id":id,"title":title,"kind":"raster","path":path,"visible":false,"min_zoom":metadata.min_zoom,"max_zoom":metadata.max_zoom}))?;
+    entry.raster_mbtiles=Some(metadata);out.push(entry);
+   },
    Err(_)=>tracing::warn!("external MBTiles archive rejected: unsupported or invalid archive"),
   }
   anyhow::ensure!(existing+out.len()<=128,"external MBTiles catalog layer limit");

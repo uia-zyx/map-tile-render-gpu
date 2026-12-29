@@ -6,17 +6,18 @@ import os, pathlib, tempfile,sys,json,shutil,io
 from PIL import Image
 from playwright.sync_api import sync_playwright
 from vector_mbtiles_http_smoke import make_archive,make_normalized,Z,X,Y
+from mounted_raster_mbtiles_http_smoke import archive
 from metatile_http_smoke import Native
 binary,dist,root=map(lambda x:pathlib.Path(x).resolve(),sys.argv[1:]);root.mkdir(parents=True,exist_ok=True)
 chrome=os.getenv('CHROME_PATH') or shutil.which('google-chrome') or shutil.which('chromium');assert chrome,'installed Chrome required'
 with tempfile.TemporaryDirectory() as tmp:
  work=pathlib.Path(tmp);d=work/'external';d.mkdir()
- make_archive(work/'fixture.mbtiles');make_normalized(d/'ready.mbtiles',work/'fixture.mbtiles')
+ make_archive(work/'fixture.mbtiles');make_normalized(d/'ready.mbtiles',work/'fixture.mbtiles');archive(d/'raster-ready.mbtiles','PNG',512,True,'tms')
  (work/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[],'view':{'lon':-45,'lat':40,'zoom':2}}))
  s=Native(binary,work,root/'external-browser-server.log',work/'projects',extra_env={'MAP_EXTERNAL_MBTILES_DIR':str(d),'MAP_WEB_DIST':str(dist),'MAP_PROJECT_EDITABLE_SOURCE_ZOOM':'1','MAP_MVT_ENABLE':'1'})
  try:
   prefix='/api/projects/ui';s.json(prefix,{'title':'External archive','clone_configured':False},'POST')
-  layer=next(l for l in s.json('/layers') if l['vector_tile_layer']=='selected')
+  layer=next(l for l in s.json('/layers') if l.get('vector_tile_layer')=='selected')
   with sync_playwright() as pw:
    browser=pw.chromium.launch(executable_path=chrome,args=['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader'])
    page=browser.new_page(viewport={'width':1440,'height':900})
@@ -68,6 +69,22 @@ with tempfile.TemporaryDirectory() as tmp:
     (root/f'external-mbtiles-{width}-native.png').write_bytes(native);(root/f'external-mbtiles-{width}-maplibre.png').write_bytes(vector)
     print('EXTERNAL_MBTILES_REAL_MAPLIBRE_ALIGNMENT',width,len(old),len(new),round(iou,4),flush=True)
     pg.close()
+   raster=next(l for l in s.json('/layers') if l.get('raster_tile_native_size')==512)
+   rp='/api/projects/raster-ui';s.json(rp,{'title':'Ready raster','clone_configured':False},'POST')
+   pg=browser.new_page(viewport={'width':1440,'height':900})
+   pg.add_init_script("localStorage.setItem('map-tile-gpu.language','ru')")
+   pg.goto(s.base+'/studio?project=raster-ui&workspace=data');pg.get_by_label('Разрешённый источник').wait_for(timeout=15000);pg.get_by_label('Разрешённый источник').select_option(value=raster['id'])
+   info=pg.get_by_test_id('external-mbtiles-details');assert 'PNG' in info.inner_text() and '512 px' in info.inner_text() and 'z2–2' in info.inner_text(),info.inner_text()
+   pg.screenshot(path=str(root/'external-raster-mbtiles-desktop.png'))
+   pg.get_by_label('Алиас источника').fill('ready-raster');pg.get_by_role('button',name='Добавить источник',exact=True).click();pg.get_by_role('button',name='Добавить на карту',exact=True).click()
+   with pg.expect_response(lambda r:r.url==s.base+rp and r.request.method=='PUT',timeout=20000) as response:
+    pg.get_by_role('button',name='Сохранить данные',exact=True).click()
+   assert response.value.ok,response.value.text()
+   rnode=s.json(rp)['active']['nodes'][0];assert rnode['visible'] and rnode['min_zoom']==rnode['max_zoom']==2
+   data=s.get(rp+f"/raster-mbtiles/{rnode['id']}/{Z}/{X}/{Y}.png")[0];assert Image.open(io.BytesIO(data)).size==(512,512)
+   pg.set_viewport_size({'width':390,'height':844});pg.get_by_label('Разрешённый источник').select_option(value=raster['id']);pg.screenshot(path=str(root/'external-raster-mbtiles-mobile.png'))
+   assert pg.evaluate('document.documentElement.scrollWidth<=innerWidth+1');pg.close()
+   print('EXTERNAL_RASTER_MBTILES_ACTUAL_BROWSER_PASS source format/native size, explicit add/save, native512 PNG, desktop/mobile',flush=True)
    browser.close()
   print('EXTERNAL_MBTILES_ACTUAL_BROWSER_PASS desktop/mobile catalog source selection, explicit visible add, saved native PNG and actual MapLibre PBF alignment')
  finally:s.close()

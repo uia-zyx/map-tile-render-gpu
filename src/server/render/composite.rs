@@ -433,7 +433,7 @@ async fn raster_source(s: &Shared, idx: usize, tile: Tile, gpu: bool, scale: f64
     let _permit=s.permits.clone().acquire_owned().await.map_err(|_|bad("shared raster renderer closed"))?;
     let started=Instant::now();
     let data=match layer.cfg.kind {
-        Kind::Raster=>sources::raster_tile_with_display(path,tile.bounds(),tile.size(),layer.cfg.raster_display.as_ref(),fresh).await,
+        Kind::Raster=>if layer.cfg.raster_mbtiles.is_some(){raster_mbtiles::render(layer,tile,false).await.map(|v|v.0)}else{sources::raster_tile_with_display(path,tile.bounds(),tile.size(),layer.cfg.raster_display.as_ref(),fresh).await},
         Kind::Hillshade=>sources::hillshade_tile_fresh(path,tile.bounds(),tile.size(),
             &layer.cfg.hillshade.clone().unwrap_or_default(),fresh).await,
         _=>return Err(bad("not a raster source").into()),
@@ -998,12 +998,13 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
 
     for &idx in &dependencies{
         let l=&s.layers[idx];
+        raster_mbtiles::revision(l).map_err(|_|"raster_mbtiles_revision_unavailable")?;
         if let Some(settings)=l.cfg.vector_mbtiles.as_ref().filter(|v|!v.full_features){
             vector_mbtiles::verify_revision(l.cfg.path.as_ref().ok_or("mbtiles_revision_unavailable")?,settings).map_err(|_|"mbtiles_revision_unavailable")?;
 
         }
     }
-    let raster=dependencies.iter().any(|&i|matches!(s.layers[i].cfg.kind,Kind::Raster|Kind::Hillshade));
+    let raster=dependencies.iter().any(|&i|matches!(s.layers[i].cfg.kind,Kind::Raster|Kind::Hillshade)&&s.layers[i].cfg.raster_mbtiles.is_none());
     let raster_cached=raster&&map_tile_render_gpu::raster_cache::configured();
     if raster_cached&&s.disk_tiles.is_none(){return Err("raster_source_cache");}
     let raster_versioned=raster_cached;
@@ -1043,7 +1044,7 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
     // A raster with no source revision contract must not extend parent PNGs.
     if raster&&!raster_versioned{return Err("mixed_raster_lineage");}
     if postgis&&(!versioned_postgis||!s.source_cache.final_cache_readable()){return Err("raw_cache_not_readable");}
-    if dependencies.iter().any(|&i|s.layers[i].cfg.vector_mbtiles.is_some()){return Err("mbtiles_lineage");}
+    if dependencies.iter().any(|&i|s.layers[i].cfg.vector_mbtiles.is_some()||s.layers[i].cfg.raster_mbtiles.is_some()){return Err("mbtiles_lineage");}
     let mut h=Sha256::new();
     h.update(b"composite-source-lineage-v4");
     h.update(s.source_cache.source_epoch());
@@ -1126,7 +1127,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         buffer_bits:opts.buffer.to_bits(),source_stamp:p.stamp,
     });
     let request_generation=s.source_cache.final_cache_generation();
-    let external=layers.iter().any(|&i|s.layers[i].cfg.vector_mbtiles.as_ref().is_some_and(|v|!v.full_features));
+    let external=layers.iter().any(|&i|s.layers[i].cfg.raster_mbtiles.is_some()||s.layers[i].cfg.vector_mbtiles.as_ref().is_some_and(|v|!v.full_features));
     let current_stamp=||(!external&&stamp.is_none())||(s.source_cache.final_cache_generation()==request_generation&&final_source_stamp(s,tile,&layers).ok()==lineage_policy);
     let debug=tracing::enabled!(target:observability::TARGET,tracing::Level::DEBUG);
     let key_id=if debug{key.as_ref().map_or(0,|k|s.disk_tiles.as_ref().map_or_else(||observability::opaque_cache_key(&(Arc::as_ptr(s) as usize,k)),|disk|disk.diagnostic_key(k)))}else{0};

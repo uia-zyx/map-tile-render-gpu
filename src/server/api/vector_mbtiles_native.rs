@@ -79,6 +79,10 @@ impl Schema{
   (Self::Normalized,false)=>"SELECT zoom_level FROM map ORDER BY zoom_level COLLATE BINARY LIMIT 1",
   (Self::Normalized,true)=>"SELECT zoom_level FROM map ORDER BY zoom_level COLLATE BINARY DESC LIMIT 1",
  }}
+ fn sample_sql(self)->&'static str{match self{
+  Self::Flat=>"SELECT tile_data FROM tiles ORDER BY zoom_level COLLATE BINARY LIMIT 1",
+  Self::Normalized=>"SELECT i.tile_data,typeof(m.tile_id),length(CAST(m.tile_id AS BLOB)) FROM map AS m LEFT JOIN images AS i ON i.tile_id COLLATE BINARY=m.tile_id COLLATE BINARY ORDER BY m.zoom_level COLLATE BINARY LIMIT 1",
+ }}
  fn tile_sql(self)->&'static str {match self{
   Self::Flat=>"SELECT tile_data FROM tiles WHERE zoom_level COLLATE BINARY=?1 AND tile_column COLLATE BINARY=?2 AND tile_row COLLATE BINARY=?3 LIMIT 2",
   // Read only the indexed physical tables. The conventional public tiles VIEW
@@ -201,6 +205,16 @@ impl Conn{
            if ordinary&&keys.iter().map(String::as_str).eq(expected.iter().copied()){indexed=true;}
        }
        ensure!(indexed,"indexed MBTiles unique key required");Ok(())
+    }
+    fn image_bytes(&self,t:Option<Tile>,xyz:bool)->Result<Option<Vec<u8>>>{
+       let mut q=self.prepare(if t.is_some(){self.schema.tile_sql()}else{self.schema.sample_sql()})?;
+       if let Some(t)=t{
+           let row=if xyz{t.y as i64}else{(1i64<<t.z)-1-t.y as i64};
+           q.int_bind(1,t.z as i64)?;q.int_bind(2,t.x as i64)?;q.int_bind(3,row)?;
+       }
+       if !q.next()?{return Ok(None);}
+       if self.schema==Schema::Normalized{ensure!(matches!(q.text(1,16)?,b"text"|b"blob"|b"integer")&&(1..=256).contains(&q.integer(2)?),"invalid normalized MBTiles tile ID");}
+       let bytes=q.blob(0,MAX_BLOB)?.to_vec();ensure!(!q.next()?,"duplicate MBTiles tile");Ok(Some(bytes))
     }
     fn zoom_extreme(&self,reverse:bool)->Result<u8>{
        let mut s=self.prepare(self.schema.zoom_sql(reverse))?;
@@ -345,16 +359,56 @@ pub(super) async fn discover(path:&Path)->Result<super::ArchiveDiscovery>{
    }
    super::ArchiveDiscovery::Vector{title,layers:settings}
   }else if matches!(format.as_str(),"png"|"jpg"|"jpeg"|"webp"){
-   // GDAL may execute a tiles VIEW; automatic registration only allows
-   // physical raster tiles. Normalized raster support requires a native reader.
-   ensure!(c.schema==Schema::Flat,"automatic raster MBTiles requires physical flat tiles");
-   ensure!(m.get("scheme").and_then(Value::as_str).unwrap_or("tms").eq_ignore_ascii_case("tms"),"raster MBTiles must use TMS");
+   // Only the indexed physical tables are queried, including normalized
+   // raster archives. No GDAL driver or stored SQLite VIEW is executed.
+   let scheme=m.get("scheme").and_then(Value::as_str).unwrap_or("tms");
+   ensure!(scheme.eq_ignore_ascii_case("tms")||scheme.eq_ignore_ascii_case("xyz"),"invalid raster MBTiles scheme");
    let lo=if let Some(v)=m.get("minzoom"){zoom(v)?}else{c.derived_min.context("missing minzoom")?};
    let hi=if let Some(v)=m.get("maxzoom"){zoom(v)?}else{c.derived_max.context("missing maxzoom")?};
    ensure!(lo<=hi,"invalid archive zoom");
-   super::ArchiveDiscovery::Raster{title,format,min_zoom:lo,max_zoom:hi}
+   let bounds=if let Some(b)=m.get("bounds").and_then(Value::as_str){
+    let b=b.split(',').map(str::parse::<f64>).collect::<std::result::Result<Vec<_>,_>>()?;
+    ensure!(b.len()==4&&b.iter().all(|n|n.is_finite())&&-180.<=b[0]&&b[0]<b[2]&&b[2]<=180.&&-85.051129<=b[1]&&b[1]<b[3]&&b[3]<=85.051129,"invalid archive bounds");Some([b[0],b[1],b[2],b[3]])
+   }else{None};
+   let sample=c.image_bytes(None,false)?.context("missing raster tile sample")?;
+   let img=super::super::raster_mbtiles_decode::decode(&sample,&format)?;
+   if let Some(size)=m.get("tile_size").or_else(||m.get("tileSize")){ensure!(size.as_str().and_then(|v|v.parse::<u32>().ok())==Some(img.width()),"raster metadata tile size disagrees with image");}
+   super::ArchiveDiscovery::Raster{title,metadata:super::RasterMetadata{format,min_zoom:lo,max_zoom:hi,bounds,tile_size:img.width(),xyz:scheme.eq_ignore_ascii_case("xyz"),revision:revision(&lease.key)}}
   }else{bail!("unsupported MBTiles format")};
   lease.finish()?;Ok(discovery)
+ }).await?
+}
+// Counts: nontransparent present, fully transparent present, missing within
+// declared/unknown coverage, outside declared/native coverage. A transparent
+// stored tile is a valid observation, never conflated with a missing tile.
+pub(super) async fn raster_tiles(path:&Path,meta:&super::RasterMetadata,tile:Tile,native_size:bool,display:Option<map_tile_render_gpu::raster_display::RasterDisplaySettings>)->Result<(Vec<u8>,[u16;4])>{
+ let p=path_ok(path,false)?;let meta=meta.clone();let permit=permit().await?;
+ tokio::task::spawn_blocking(move||{
+  let _permit=permit;
+  ensure!(!native_size||!tile.is_metatile(),"native-size raster requires a single XYZ tile");
+  let lease=Lease::get(&p)?;ensure!(revision(&lease.key)==meta.revision,"external raster MBTiles changed; restart or reload configured archive");
+  let c=lease.conn();let output_size=if native_size{meta.tile_size}else{256};let span=tile.span() as u32;
+  let mut result=image::RgbaImage::new(output_size*span,output_size*span);
+  let mut coverage=[0u16;4];
+  for dy in 0..span{for dx in 0..span{
+   let t=Tile::new(tile.z,tile.x+dx,tile.y+dy)?;
+   let present=if (meta.min_zoom..=meta.max_zoom).contains(&t.z){c.image_bytes(Some(t),meta.xyz)?}else{None};
+   if let Some(blob)=present{
+    let mut img=super::super::raster_mbtiles_decode::decode(&blob,&meta.format)?;
+    ensure!(img.dimensions()==(meta.tile_size,meta.tile_size),"raster MBTiles variable/mismatched dimensions");
+    coverage[if img.pixels().any(|p|p[3]!=0){0}else{1}]+=1;
+    if output_size!=meta.tile_size{img=super::super::raster_mbtiles_decode::downsample_2(&img)?;}
+    if let Some(settings)=&display{super::super::raster_mbtiles_decode::display(&mut img,settings)?;}
+    image::imageops::replace(&mut result,&img,(dx*output_size) as i64,(dy*output_size) as i64);
+   }else{
+    let outside=!(meta.min_zoom..=meta.max_zoom).contains(&t.z)||meta.bounds.is_some_and(|b|{let a=t.lonlat_bounds(0.);a[2]<=b[0]||a[0]>=b[2]||a[3]<=b[1]||a[1]>=b[3]});
+    coverage[if outside{3}else{2}]+=1;
+   }
+  }}
+  lease.finish()?;
+  let mut png=std::io::Cursor::new(Vec::new());
+  image::DynamicImage::ImageRgba8(result).write_to(&mut png,image::ImageFormat::Png)?;
+  Ok((png.into_inner(),coverage))
  }).await?
 }
 fn uncompressed(blob:&[u8])->Result<Vec<u8>>{
@@ -444,9 +498,7 @@ pub(super) async fn fetch(path:&Path,settings:&Settings,t:Tile)->Result<geojson:
  let _permit=permit;let lease=Lease::get(&p)?;let c=lease.conn();let (contract,xyz)=metadata(c,&settings)?;let saved=settings.metadata.as_ref().context("missing saved vector metadata")?;
  ensure!(saved.archive_revision.as_ref().is_none_or(|v|*v==revision(&lease.key)),"external MBTiles changed; restart or reload configured archive");
  ensure!(contract.min_zoom==saved.min_zoom&&contract.max_zoom==saved.max_zoom&&contract.fields==saved.fields&&contract.bounds==saved.bounds&&(contract.min_zoom..=contract.max_zoom).contains(&t.z),"vector MBTiles metadata changed or zoom invalid");
- let row=if xyz{t.y as i64}else{(1i64<<t.z)-1-t.y as i64};
- let data={let mut q=c.prepare(c.schema.tile_sql())?;q.int_bind(1,t.z as i64)?;q.int_bind(2,t.x as i64)?;q.int_bind(3,row)?;
- if q.next()?{if c.schema==Schema::Normalized{ensure!(matches!(q.text(1,16)?,b"text"|b"blob"|b"integer")&&(1..=256).contains(&q.integer(2)?),"invalid normalized MBTiles tile ID");}let bytes=q.blob(0,MAX_BLOB)?.to_vec();ensure!(!q.next()?,"duplicate MBTiles tile");decode(&bytes,&settings,t,&contract)?}else{geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{features:vec![],bbox:None,foreign_members:None})}};
+ let data=if let Some(bytes)=c.image_bytes(Some(t),xyz)?{decode(&bytes,&settings,t,&contract)?}else{geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{features:vec![],bbox:None,foreign_members:None})};
  lease.finish()?;READS.fetch_add(1,Ordering::Relaxed);Ok(data)
  }).await?
 }

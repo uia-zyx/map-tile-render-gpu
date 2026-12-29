@@ -401,6 +401,7 @@ fn build(
                     );
                     anyhow::ensure!(raster_display.is_none()||matches!(kind,Kind::Raster),"raster display settings require a raster source");
                     let effective_raster_display=raster_display.clone().or_else(|| if let Source::Configured(i)=input{base.layers[*i].cfg.raster_display.clone()}else{None});
+                    if matches!(input,Source::Configured(i) if base.layers[*i].cfg.raster_mbtiles.is_some()){anyhow::ensure!(effective_raster_display.as_ref().is_none_or(|v|v.black>=0.&&v.white<=255.&&v.bands.is_none_or(|b|b.iter().all(|n|(1..=3).contains(n)))),"mounted raster MBTiles supports RGB bands 1..3");}
                     // An absent override inherits the operator's configured values.
                     // Each activation creates a fresh scoped tile cache.
                     let effective_hillshade = hillshade.clone().or_else(|| {
@@ -422,6 +423,7 @@ fn build(
                             table,
                             geometry_column,
                             vector_mbtiles,
+                            raster_mbtiles:if let Source::Configured(i)=input{base.layers[*i].cfg.raster_mbtiles.clone()}else{None},
                             postgis_simplify_m: if let Source::Configured(i) = input {
                                 base.layers[*i].cfg.postgis_simplify_m
                             } else {
@@ -885,6 +887,7 @@ async fn scoped_sources(
 fn source_zoom_editable(layer:&Layer)->bool {
     std::env::var("MAP_PROJECT_EDITABLE_SOURCE_ZOOM").as_deref()==Ok("1")
         && (layer.cfg.vector_mbtiles.as_ref().and_then(|v|v.metadata.as_ref()).is_some()
+            || layer.cfg.raster_mbtiles.is_some()
             || matches!(layer.cfg.kind,Kind::Postgis)
             || (matches!(layer.cfg.kind,Kind::Geojson|Kind::Vector) && layer.scene.is_some() && layer.cfg.vector_mbtiles.is_none())
             || (matches!(layer.cfg.kind,Kind::Raster|Kind::Hillshade)
@@ -897,7 +900,7 @@ fn project_source_zoom_bounds(layer:&Layer)->(u8,u8) {
         // operator allows project users to change the saved default range.
         if let Some(meta)=layer.cfg.vector_mbtiles.as_ref().and_then(|v|v.metadata.as_ref()){
             (meta.min_zoom,meta.max_zoom)
-        }else{(0,map_tile_render_gpu::tile::MAX_ZOOM)}
+        }else if let Some(meta)=&layer.cfg.raster_mbtiles{(meta.min_zoom,meta.max_zoom)}else{(0,map_tile_render_gpu::tile::MAX_ZOOM)}
     }else{(layer.cfg.min_zoom,layer.cfg.max_zoom)}
 }
 /// Presentation identity only, never a cache/SQL identity. The stock paper
@@ -1078,6 +1081,12 @@ async fn scoped_tile(
     Ok(no_store(
         super::tile(State(s.get(&k).await?), AxPath((id, z, x, y)), Query(q)).await?,
     ))
+}
+async fn scoped_raster_mbtiles_tilejson(State(s):State<Service>,AxPath((k,id)):AxPath<(String,String)>,headers:axum::http::HeaderMap)->ApiResult<Response>{
+ let app=s.get(&k).await?;Ok(no_store(raster_mbtiles::metadata(&app,&id,&format!("/api/projects/{k}"),&headers)?))
+}
+async fn scoped_raster_mbtiles(State(s):State<Service>,AxPath((k,id,z,x,y)):AxPath<(String,String,u8,u32,String)>)->ApiResult<Response>{
+ Ok(no_store(raster_mbtiles::tile(State(s.get(&k).await?),AxPath((id,z,x,y))).await?))
 }
 async fn scoped_mvt_tilejson(State(s):State<Service>,AxPath((k,id)):AxPath<(String,String)>,headers:axum::http::HeaderMap)->ApiResult<Response>{
     let app=s.get(&k).await?;
@@ -1450,6 +1459,8 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         )
         .route("/api/projects/{slug}/mvt/{id}/{z}/{x}/{y}", get(scoped_mvt))
         .route("/api/projects/{slug}/mvt-tilejson/{id}", get(scoped_mvt_tilejson))
+        .route("/api/projects/{slug}/raster-mbtiles/{id}/{z}/{x}/{y}", get(scoped_raster_mbtiles))
+        .route("/api/projects/{slug}/raster-mbtiles-tilejson/{id}", get(scoped_raster_mbtiles_tilejson))
         .route("/api/projects/{slug}/mvt-composite/{z}/{x}/{y}", get(scoped_aggregate_mvt))
         .route("/api/projects/{slug}/metatiles/capabilities", get(scoped_metatile_caps))
         .route("/api/projects/{slug}/metatiles/{z}/{x}/{y}", get(scoped_metatile))
