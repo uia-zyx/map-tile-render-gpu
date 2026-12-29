@@ -163,7 +163,7 @@ impl Runtime{
         let cache=self.cache.clone();let map=self.active.map.clone();
         let layers=tokio::task::spawn_blocking(move||->Result<_>{
             let raw=raw.into_validated(&cache)?;let mut result=BTreeMap::new();
-            for layer in raw.into_layers(){let name=layer.name().to_owned();result.insert(name,PreparedLayer{json:Arc::new(layer.into_json()),scene:OnceCell::new()});}
+            for layer in raw.into_layers(){let name=layer.name().to_owned();let (json,measures)=layer.into_native_parts();result.insert(name,PreparedLayer{json:Arc::new(json),measures:measures.map(Arc::new),scene:OnceCell::new()});}
             Ok(result)
         }).await??;
         Ok(Arc::new(PreparedParent{map,anchor,layers}))
@@ -182,13 +182,13 @@ impl Runtime{
         };
         ensure!(parent.map==self.active.map&&parent.anchor==anchor,"Tegola request attempted to reuse another anchor");
         let layer=parent.layers.get(&spec.name).context("Tegola decoded source layer absent")?;
-        let scene=layer.scene.get_or_try_init(||{let json=layer.json.clone();async move{
-            tokio::task::spawn_blocking(move||Scene::new((*json).clone()).map(Arc::new)).await?
+        let scene=layer.scene.get_or_try_init(||{let json=layer.json.clone();let measures=layer.measures.clone();async move{
+            tokio::task::spawn_blocking(move||match measures{Some(v)=>Scene::new_measured((*json).clone(),(*v).clone()).map(Arc::new),None=>Scene::new((*json).clone()).map(Arc::new)}).await?
         }}).await?.clone();
         Ok(super::scene_cache::FetchedVector::prepared(scene,layer.json.clone()))
     }
 }
-struct PreparedLayer{json:Arc<geojson::GeoJson>,scene:OnceCell<Arc<Scene>>}
+struct PreparedLayer{json:Arc<geojson::GeoJson>,measures:Option<Arc<Vec<map_tile_render_gpu::mvt_decode::NativeLineMeasure>>>,scene:OnceCell<Arc<Scene>>}
 struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLayer>}
 /// Per-composite shared parent decode/index; not a second disk cache. Dropping
 /// the request drops the source scene once no renderer retains it.

@@ -17,7 +17,7 @@ use crate::shared_overlay::{SharedFeature, SHARED_QUERY_PADDING};
 use crate::spatial_mask::{MaskOperator, MaskSource, SpatialMask, MAX_BUFFER_PX};
 use crate::style_expr::{StyleExpressions,SymbolPass,FeatureFilter};
 use crate::tile::{project, Tile, SIZE};
-use anyhow::{bail, Result};
+use anyhow::{bail,Context, Result};
 use geojson::{GeoJson, Geometry, Value};
 use rstar::{Envelope, RTree, RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
@@ -863,6 +863,7 @@ struct Item {
     properties: Arc<geojson::JsonObject>,
     stable_key: u64,
     polygon_anchor: Option<[f64; 2]>,
+    native_measure:Option<Arc<crate::mvt_decode::NativeLineMeasure>>,
 }
 // Exact keys win; nested JSONB thematic fields can be used without flattening.
 fn agent_column_name(name: &str) -> bool {
@@ -941,6 +942,7 @@ pub struct Scene {
     tree: RTree<Item>,
     metadata: SceneMetadata,
     _large_source_budget:Option<Arc<crate::sources::LargeTileBudget>>,
+    native_measured:bool,
 }
 /// Only caller-approved scalar fields; no IDs, nested tag dictionaries,
 /// foreign members or arbitrary raw source properties.
@@ -1080,7 +1082,12 @@ mod mvt_geometry_tests {
 }
 impl Scene {
     pub fn new(json: GeoJson) -> Result<Self> {Self::new_reserved(json,None)}
-    pub fn new_reserved(json:GeoJson,reservation:Option<Arc<crate::sources::LargeTileBudget>>)->Result<Self>{
+    pub fn new_reserved(json:GeoJson,reservation:Option<Arc<crate::sources::LargeTileBudget>>)->Result<Self>{Self::new_internal(json,reservation,None)}
+    /// A generation-validated MVT path, never inferred from ordinary user GeoJSON properties.
+    pub fn new_measured(json:GeoJson,measures:Vec<crate::mvt_decode::NativeLineMeasure>)->Result<Self>{Self::new_internal(json,None,Some(measures))}
+    fn new_internal(json:GeoJson,reservation:Option<Arc<crate::sources::LargeTileBudget>>,measures:Option<Vec<crate::mvt_decode::NativeLineMeasure>>)->Result<Self>{
+        let native_measured=measures.is_some();
+        let mut measures=measures.map(Vec::into_iter);
         let feature_count = match &json {
             GeoJson::Geometry(_) => 1,
             GeoJson::Feature(f) => usize::from(f.geometry.is_some()),
@@ -1094,8 +1101,13 @@ impl Scene {
             |g: Geometry, building: bool, properties: geojson::JsonObject| -> Result<()> {
                 let begin = shapes.len();
                 add(g, &mut shapes)?;
+                let measure=if let Some(values)=&mut measures{
+                    let m=values.next().context("missing generation-validated line measure")?;
+                    anyhow::ensure!(shapes.len()==begin+1&&matches!(&shapes[begin],Shape::Line(l) if l.len()==m.distances().len()),"measured source shape differs from validated path");
+                    Some(Arc::new(m))
+                }else{None};
                 flags.extend(std::iter::repeat_n(
-                    (building, Arc::new(properties)),
+                    (building, Arc::new(properties),measure),
                     shapes.len() - begin,
                 ));
                 Ok(())
@@ -1132,10 +1144,11 @@ impl Scene {
                 }
             }
         }
+        anyhow::ensure!(measures.as_ref().is_none_or(|v|v.len()==0),"unused generation-validated line measures");
         let mut count = 0usize;
         let mut parts = [0usize; 3];
         let mut items = Vec::with_capacity(shapes.len());
-        for (order, (shape, (building, properties))) in shapes.into_iter().zip(flags).enumerate() {
+        for (order, (shape, (building, properties,native_measure))) in shapes.into_iter().zip(flags).enumerate() {
             let mut lo = [f64::INFINITY; 2];
             let mut hi = [f64::NEG_INFINITY; 2];
             let mut stable_key = 0xcbf29ce484222325u64;
@@ -1153,6 +1166,14 @@ impl Scene {
                 Shape::Point(p) => visit(p),
                 Shape::Line(l) => l.iter().for_each(&mut visit),
                 Shape::Polygon { rings, .. } => rings.iter().flatten().for_each(&mut visit),
+            }
+            if let Some(m)=&native_measure{
+                let (id,part)=m.stable_identity();
+                // The original geometry hash cannot be reproduced from clipped
+                // MVT. Use a generation-stable source/part identity for all
+                // fragments instead; tie ordering is deterministic but not a
+                // promise of old full-geometry hash ordering.
+                stable_key=hash_bytes(hash_bytes(0xcbf29ce484222325u64,id.as_bytes()),&part.to_le_bytes());
             }
             if count > MAX_VERTICES {
                 return Err(anyhow::Error::new(crate::source_failure::SourceFailure(crate::source_failure::SourceFailureKind::FeatureBudget)).context("source has too many vertices"));
@@ -1174,7 +1195,7 @@ impl Scene {
                     bounds: AABB::from_corners(lo, hi),
                     properties,
                     stable_key,
-                    polygon_anchor,
+                    polygon_anchor,native_measure,
                 })
             }
         }
@@ -1187,7 +1208,7 @@ impl Scene {
         };
         Ok(Self {
             tree: RTree::bulk_load(items),
-            _large_source_budget:reservation,
+            _large_source_budget:reservation,native_measured,
             metadata: SceneMetadata {
                 geometry_type,
                 feature_count,
@@ -1207,7 +1228,7 @@ impl Scene {
         let vertices=|i:&Item|match &i.shape{Shape::Point(_)=>1,Shape::Line(l)=>l.len(),Shape::Polygon{rings,..}=>rings.iter().map(Vec::len).sum()};
         let mut total=0usize;
         for (tree,shift) in [(&self.tree,0),(&overlay.tree,offset)] {for i in tree.iter(){total=total.saturating_add(vertices(i));if total>MAX_VERTICES{return Err(anyhow::Error::new(crate::source_failure::SourceFailure(crate::source_failure::SourceFailureKind::FeatureBudget)).context("source has too many vertices"));}let mut item=i.clone();item.order=item.order.saturating_add(shift);items.push(item);}}
-        Ok(Self{tree:RTree::bulk_load(items),_large_source_budget:self._large_source_budget.clone(),metadata:SceneMetadata{geometry_type:if a.geometry_type=="Unknown"{b.geometry_type}else{a.geometry_type},feature_count:a.feature_count+b.feature_count,point_parts:a.point_parts+b.point_parts,line_parts:a.line_parts+b.line_parts,polygon_parts:a.polygon_parts+b.polygon_parts}})
+        Ok(Self{tree:RTree::bulk_load(items),_large_source_budget:self._large_source_budget.clone(),native_measured:self.native_measured,metadata:SceneMetadata{geometry_type:if a.geometry_type=="Unknown"{b.geometry_type}else{a.geometry_type},feature_count:a.feature_count+b.feature_count,point_parts:a.point_parts+b.point_parts,line_parts:a.line_parts+b.line_parts,polygon_parts:a.polygon_parts+b.polygon_parts}})
     }
     /// Conservative retained heap charge for a processed scene. Includes all
     /// ring/triangle capacities, recursively allocated attributes and generous
@@ -1926,6 +1947,9 @@ impl Scene {
         }
         Ok(result)
     }
+    fn verify_measured_style(&self,style:&Style)->Result<()>{
+        if self.native_measured{crate::mvt_decode::validate_native_measured_style(style)?;}Ok(())
+    }
     pub fn vertices(&self, tile: Tile, style: &Style) -> Result<Vec<Vertex>> {
         self.vertices_masked(tile, style, 0)
     }
@@ -1944,6 +1968,7 @@ impl Scene {
         self.vertices_masked_impl(tile,style,mask_id,eligible)
     }
     fn vertices_masked_impl(&self,tile:Tile,style:&Style,mask_id:u32,dense_polygons:bool)->Result<Vec<Vertex>>{
+        self.verify_measured_style(style)?;
         style.validate()?;
         if style.line_grade {
             if !RoadNetworkMesh::can_group(self,style) || (style.symbol_passes.is_some() && mask_id!=0) {
@@ -2123,7 +2148,7 @@ impl Scene {
             for item in &items {
                 if let Shape::Line(points) = &item.shape {
                     let prepared=simplify_line(points,line_tol);
-                    line(&mut mesh,&prepared,tile,outer);
+                    line_measured(&mut mesh,&prepared,tile,outer,item.native_measure.as_deref());
                     line_reuse.remember(item.order,points.len(),line_tol,prepared);
                     if mesh.len() > MAX_VERTICES {
                         return Err(crate::render_failure::RenderWorkLimit("geometry_budget","tile exceeds casing vertex budget").into());
@@ -2162,7 +2187,7 @@ impl Scene {
                     if !style.road_attributes {
                         let start = mesh.len();
                         let prepared=line_reuse.take(item.order).unwrap_or_else(||simplify_line(l,line_tol));
-                        line(&mut mesh,&prepared,tile,style);
+                        line_measured(&mut mesh,&prepared,tile,style,item.native_measure.as_deref());
                         mark_mask(
                             &mut mesh[start..],
                             mask_id,
@@ -2290,7 +2315,7 @@ impl Scene {
                 coordinate_work=coordinate_work.saturating_add(count);
                 if !(coordinate_work<=12_000_000) {return Err(crate::render_failure::RenderWorkLimit("geometry_budget","symbol pass coordinate budget exceeded").into());}
                 match &item.shape {
-                    Shape::Line(points) => if stroke {line(&mut mesh,&simplify_line(points,line_tol),tile,&paint);},
+                    Shape::Line(points) => if stroke {line_measured(&mut mesh,&simplify_line(points,line_tol),tile,&paint,item.native_measure.as_deref());},
                     Shape::Polygon{rings,tri} => {
                         let reduced=paint.rules(tile.z).filter(|_|!paint.has_dash())
                             .and_then(|r|simplify_polygon(rings,r.polygon_tolerance_px*metres_per_px(tile.z)))
@@ -2589,6 +2614,7 @@ impl Scene {
         marker: Option<&MarkerLayout>,
         preselect_points: bool,
     ) -> Result<Vec<Candidate>> {
+        self.verify_measured_style(style)?;
         let Some(s) = style.label.as_ref().filter(|s| s.active(tile.z)) else {
             return Ok(Vec::new());
         };
@@ -2747,12 +2773,13 @@ impl Scene {
                     } else {
                         0.
                     };
-                    line_label_anchors(
+                    line_label_anchors_measured(
                         &simplify_line(points, tol),
                         tile.z,
                         search,
                         layout.width as f64,
                         s.repeat_distance,
+                        item.native_measure.as_deref(),
                         &mut add,
                     )?;
                 }
@@ -2861,12 +2888,20 @@ fn line_label_anchors<F>(
 where
     F: FnMut([f64; 2], f64, u64, f64) -> Result<()>,
 {
+    line_label_anchors_measured(points,z,search,text_width,repeat,None,add)
+}
+fn line_label_anchors_measured<F>(
+    points:&[[f64;2]],z:u8,search:[f64;4],text_width:f64,repeat:f64,
+    measure:Option<&crate::mvt_decode::NativeLineMeasure>,add:&mut F,
+)->Result<()> where F:FnMut([f64;2],f64,u64,f64)->Result<()>{
+    anyhow::ensure!(measure.is_none_or(|m|m.distances().len()==points.len()),"measured tangent native path no longer aligned");
+    let scale=metres_per_px(z);
     let length = |p: &[[f64; 2]]| {
         let a = labels::world_pixel(z, p[0]);
         let b = labels::world_pixel(z, p[1]);
         (b[0] - a[0]).hypot(b[1] - a[1])
     };
-    let total = points.windows(2).map(length).sum::<f64>();
+    let total = measure.map_or_else(||points.windows(2).map(length).sum::<f64>(),|m|m.total()/scale);
     if total < text_width + 8. {
         return Ok(());
     }
@@ -2875,15 +2910,17 @@ where
     // Fixed phase from the full feature, not from its clipped tile portion.
     let first = if repeated { spacing * 0.5 } else { total * 0.5 };
     let mut distance = 0.;
-    for seg in points.windows(2) {
+    for (segment_index,seg) in points.windows(2).enumerate() {
         let a = labels::world_pixel(z, seg[0]);
         let b = labels::world_pixel(z, seg[1]);
         let dx = b[0] - a[0];
         let dy = b[1] - a[1];
-        let d = dx.hypot(dy);
-        if d < 1e-8 {
-            continue;
-        }
+        let length = dx.hypot(dy);
+        if length < 1e-8 {continue;}
+        let d=measure.map_or(length,|m|{
+            let values=m.distances();distance=values[segment_index]/scale;
+            (values[segment_index+1]-values[segment_index])/scale
+        });
         if let Some((lo, hi)) = clip_rect(a, b, search) {
             let begin = distance + lo * d;
             let end = distance + hi * d;
@@ -2918,7 +2955,14 @@ where
                     && t > text_width / 2.
                 {
                     let u = (t - distance) / d;
-                    add([a[0] + u * dx, a[1] + u * dy], angle, n, t)?;
+                    let anchor=[a[0]+u*dx,a[1]+u*dy];
+                    // Measured paths from independent physical tiles share a
+                    // world-grid anchor. Canonicalize sub-millipixel numerical
+                    // noise before the established half-pixel glyph rounding;
+                    // otherwise a mathematically identical repeat can flicker
+                    // by one pixel at an exact rounding tie.
+                    let anchor=if measure.is_some(){anchor.map(|v|(v*1024.).round()/1024.)}else{anchor};
+                    add(anchor,angle,n,t)?;
                 }
                 n += 1;
                 if !repeated {
@@ -3449,7 +3493,7 @@ impl RoadNetworkMesh {
         style: &Style,
         mask_id: u32,
     ) -> Result<()> {
-        style.validate()?;
+        style.validate()?;scene.verify_measured_style(style)?;
         if !Self::can_group(scene, style) {
             return Err(crate::render_failure::RenderStyleConflict("line grade grouping requires a line-only attributed scene").into());
         }
@@ -3491,7 +3535,7 @@ impl RoadNetworkMesh {
                         let Shape::Line(points)=&item.shape else {continue;};
                         coordinate_work=coordinate_work.saturating_add(points.len());
                         if coordinate_work>12_000_000{return Err(crate::render_failure::RenderWorkLimit("geometry_budget","line grade symbol pass coordinate budget exceeded").into());}
-                        if stroke{line(&mut mesh,&simplify_line(points,tolerance),tile,&paint);}
+                        if stroke{line_measured(&mut mesh,&simplify_line(points,tolerance),tile,&paint,item.native_measure.as_deref());}
                         if mesh.len().saturating_add(self.count)>MAX_VERTICES{return Err(crate::render_failure::RenderWorkLimit("road_budget","line grade vertex budget exceeded").into());}
                     }
                 }
@@ -3503,7 +3547,7 @@ impl RoadNetworkMesh {
                     for item in &items{
                         if let Shape::Line(points)=&item.shape{
                             let prepared=simplify_line(points,tolerance);
-                            line(&mut mesh,&prepared,tile,&outer);
+                            line_measured(&mut mesh,&prepared,tile,&outer,item.native_measure.as_deref());
                             line_reuse.remember(item.order,points.len(),tolerance,prepared);
                         }
                         if mesh.len().saturating_add(self.count)>MAX_VERTICES{return Err(crate::render_failure::RenderWorkLimit("road_budget","line grade casing vertex budget exceeded").into());}
@@ -3519,7 +3563,7 @@ impl RoadNetworkMesh {
                     let paint=resolved.as_ref().unwrap_or(style);
                     let start=mesh.len();
                     let prepared=line_reuse.take(item.order).unwrap_or_else(||simplify_line(points,tolerance));
-                    line(&mut mesh,&prepared,tile,paint);
+                    line_measured(&mut mesh,&prepared,tile,paint,item.native_measure.as_deref());
                     mark_mask(&mut mesh[start..],mask_id,style.spatial_mask.as_ref().and_then(|m|m.inside_stroke));
                     if mesh.len().saturating_add(self.count)>MAX_VERTICES{return Err(crate::render_failure::RenderWorkLimit("road_budget","line grade vertex budget exceeded").into());}
                 }
@@ -3560,10 +3604,10 @@ impl RoadNetworkMesh {
                     let opts=outer.line_options.get_or_insert_with(LineOptions::default);
                     opts.cap=LineCap::Butt;
                 }
-                line(&mut batch.outer, &p, tile, &outer);
+                line_measured(&mut batch.outer,&p,tile,&outer,i.native_measure.as_deref());
             }
             let start = batch.inner.len();
-            line(&mut batch.inner, &p, tile, &s);
+            line_measured(&mut batch.inner,&p,tile,&s,i.native_measure.as_deref());
             mark_mask(
                 &mut batch.inner[start..],
                 mask_id,
@@ -3739,17 +3783,18 @@ fn stroke_join(
         }
     }
 }
-fn line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style) {
+fn line(out: &mut Vec<Vertex>, p: &[[f64; 2]], tile: Tile, s: &Style) {line_measured(out,p,tile,s,None)}
+fn line_measured(out:&mut Vec<Vertex>,p:&[[f64;2]],tile:Tile,s:&Style,measure:Option<&crate::mvt_decode::NativeLineMeasure>){
     if s.width <= 0. || s.stroke[3] <= 0. {
         return;
     }
     let r = s.width / 2.;
     if let Some(pattern)=s.line_options.as_ref().and_then(|o|o.dash_pattern.as_ref()) {
-        dashed_sequence(out,p,tile,s,&pattern.segments,pattern.offset);
+        dashed_sequence_measured(out,p,tile,s,&pattern.segments,pattern.offset,measure);
         return;
     }
     if let Some(dash) = s.dash {
-        dashed_line(out, p, tile, s, dash);
+        dashed_sequence_measured(out,p,tile,s,&dash,0.,measure);
         return;
     }
     let projection=tile.pixel_projection();
@@ -3878,7 +3923,12 @@ fn dash_segment(pattern:&[f64],phase:f64)->(bool,f64,f64) {
     }
     unreachable!()
 }
-fn dashed_sequence(out:&mut Vec<Vertex>,p:&[[f64;2]],tile:Tile,s:&Style,dash:&[f64],offset:f64) {
+fn dashed_sequence(out:&mut Vec<Vertex>,p:&[[f64;2]],tile:Tile,s:&Style,dash:&[f64],offset:f64) {dashed_sequence_measured(out,p,tile,s,dash,offset,None)}
+fn dashed_sequence_measured(out:&mut Vec<Vertex>,p:&[[f64;2]],tile:Tile,s:&Style,dash:&[f64],offset:f64,measure:Option<&crate::mvt_decode::NativeLineMeasure>){
+    // Measured scenes require unsimplified native paint. A mismatch cannot
+    // legally arise from their verified style/source contract.
+    if measure.is_some_and(|m|m.distances().len()!=p.len()){return;}
+    let scale=metres_per_px(tile.z);
     let r = s.width / 2.;
     let period: f64 = dash.iter().sum();
     let pad = s
@@ -3904,6 +3954,10 @@ fn dashed_sequence(out:&mut Vec<Vertex>,p:&[[f64;2]],tile:Tile,s:&Style,dash:&[f
             continue;
         }
         let dir = [dx / length, dy / length];
+        let measured_length=measure.map_or(length,|m|{
+            let values=m.distances();distance=values[segment_index]/scale;
+            (values[segment_index+1]-values[segment_index])/scale
+        });
         // A dash that spans a vertex is one continuous stroke. Fill only its
         // outside corner, not the gap at the ends of independent dash runs.
         // Global phase and position remain identical on adjacent XYZ tiles.
@@ -3924,14 +3978,14 @@ fn dashed_sequence(out:&mut Vec<Vertex>,p:&[[f64;2]],tile:Tile,s:&Style,dash:&[f
             return;
         }
         if let Some((lo, hi)) = clip_rect(a, b, search) {
-            let mut t = lo * length;
-            let end = hi * length;
+            let mut t = lo * measured_length;
+            let end = hi * measured_length;
             let n = [-dy * r / length, dx * r / length];
             while t < end - 1e-7 {
                 let (on,phase,remain)=dash_segment(dash,(distance+t+offset).rem_euclid(period));
                 let stop = (t + remain.max(1e-7)).min(end);
                 if on {
-                    let at = |s: f64| [a[0] + dx * s / length, a[1] + dy * s / length];
+                    let at = |s: f64| [a[0] + dx * s / measured_length, a[1] + dy * s / measured_length];
                     let aa = at(t);
                     let bb = at(stop);
                     let al = [aa[0] + n[0], aa[1] + n[1]];
@@ -3941,11 +3995,11 @@ fn dashed_sequence(out:&mut Vec<Vertex>,p:&[[f64;2]],tile:Tile,s:&Style,dash:&[f
                     triangle(out, al, ar, bl, s.stroke);
                     triangle(out, ar, br, bl, s.stroke);
                     if let Some(o) = &s.line_options {
-                        if phase < 1e-7 || (segment_index == 0 && t < 1e-7) {
+                        if phase < 1e-7 || (segment_index == 0 && t < 1e-7&&measure.is_none_or(|m|m.first_is_source())) {
                             stroke_cap(out, aa, [-dir[0], -dir[1]], r, o.cap, s.stroke);
                         }
                         if (stop - t - remain).abs() < 1e-7
-                            || (segment_index + 2 == p.len() && (stop - length).abs() < 1e-7)
+                            || (segment_index + 2 == p.len() && (stop - measured_length).abs() < 1e-7&&measure.is_none_or(|m|m.last_is_source()))
                         {
                             stroke_cap(out, bb, dir, r, o.cap, s.stroke);
                         }
@@ -3958,7 +4012,7 @@ fn dashed_sequence(out:&mut Vec<Vertex>,p:&[[f64;2]],tile:Tile,s:&Style,dash:&[f
                 }
             }
         }
-        distance += length;
+        distance += measured_length;
     }
 }
 #[cfg(test)]

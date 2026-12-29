@@ -71,7 +71,8 @@ impl MvtVectorScene{
         Ok(Self{anchor:source.anchor(),spec:spec.clone(),native_projection:None,scene:VectorScene::new(source.decode_layer(spec)?)?})
     }
     pub fn from_validated_layer(layer:ValidatedMvtLayer)->Result<Self>{
-        Ok(Self{anchor:layer.anchor,spec:layer.spec,native_projection:layer.native_projection,scene:VectorScene::new(layer.json)?})
+        let scene=if let Some(measures)=layer.line_measures{VectorScene{scene:Scene::new_measured(layer.json,measures)?}}else{VectorScene::new(layer.json)?};
+        Ok(Self{anchor:layer.anchor,spec:layer.spec,native_projection:layer.native_projection,scene})
     }
     pub fn anchor(&self)->Tile{self.anchor}
     pub fn metadata(&self)->crate::geometry::SceneMetadata{self.scene.metadata()}
@@ -113,6 +114,7 @@ pub fn mvt_required_fields(style:&Style)->Result<std::collections::BTreeSet<Stri
         for field in [&label.size_field,&label.angle_field,&label.priority_field].into_iter().flatten(){fields.insert(field.clone());}
         for line in &label.extra_lines{ensure!(line.json_path.is_none(),"MVT label nested field traversal unavailable");fields.insert(line.field.clone());}
     }
+    ensure!(fields.iter().all(|f|!f.starts_with("__rms_")),"internal MVT metadata is unavailable to paint");
     Ok(fields)
 }
 
@@ -139,7 +141,7 @@ impl NativeMvtRequirements{
             ensure!(native_tag_key(key),"unavailable nested native MVT tag");
             self.managed_tags.insert(key.into());
         }else{
-            ensure!(!field.contains('.')&&field!="tags","unavailable nested native MVT source field");
+            ensure!(!field.contains('.')&&field!="tags"&&!field.starts_with("__rms_"),"unavailable nested native MVT source field");
             self.direct.insert(field.into());
         }Ok(())
     }
@@ -212,6 +214,17 @@ pub fn mvt_native_geometry_issues(style:&Style,kind:crate::mvt_decode::MvtGeomet
         },
     }
     issues
+}
+
+/// Complete-feature phase supplied by the measured-line source profile can
+/// resolve dash and tangent label anchors, but never generalization, curved
+/// text or missing collision-halo coverage. Call only for verified measured
+/// source manifests and retain independent source coverage/quality gates.
+pub fn mvt_native_measured_geometry_issues(style:&Style)->Vec<&'static str>{
+    let mut issues=mvt_native_geometry_issues(style,crate::mvt_decode::MvtGeometryKind::Line);
+    if crate::mvt_decode::validate_native_measured_style(style).is_ok(){
+        issues.retain(|v|!matches!(*v,"line_full_path_dash_phase"|"line_full_path_label_anchor"));
+    }issues
 }
 
 #[cfg(test)]

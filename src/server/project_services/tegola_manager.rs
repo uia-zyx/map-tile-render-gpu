@@ -26,7 +26,8 @@ fn worker_limit()->Result<usize>{
  let n=std::env::var("MAP_TEGOLA_MAX_WORKERS").unwrap_or_else(|_|"4".into()).parse::<usize>()?;
  ensure!((1..=8).contains(&n),"invalid Tegola generation worker limit");Ok(n)
 }
-fn uri(dsn:&str,workers:u8)->Result<String>{
+fn uri(dsn:&str,workers:u8)->Result<String>{uri_profile(dsn,workers,false)}
+fn uri_profile(dsn:&str,workers:u8,measured:bool)->Result<String>{
  use tokio_postgres::config::{Host,SslMode};
  let cfg:tokio_postgres::Config=dsn.parse().map_err(|_|anyhow::anyhow!("unsupported configured PostGIS connection profile"))?;
  let defaults=tokio_postgres::Config::new();
@@ -47,7 +48,7 @@ fn uri(dsn:&str,workers:u8)->Result<String>{
  u.path_segments_mut().map_err(|_|anyhow::anyhow!("configured DB name invalid"))?.clear().push(db);
  let ssl=match cfg.get_ssl_mode(){SslMode::Disable=>"disable",SslMode::Prefer=>"prefer",SslMode::Require=>"require",_=>bail!("unsupported configured TLS profile")};
  {let mut q=u.query_pairs_mut();q.append_pair("sslmode",ssl);q.append_pair("pool_max_conns",&workers.to_string());
-  if let Some(v)=cfg.get_options(){q.append_pair("options",v);}
+  if measured{let options=cfg.get_options().map_or_else(||"-c jit=off".to_owned(),|v|format!("{v} -c jit=off"));q.append_pair("options",&options);}else if let Some(v)=cfg.get_options(){q.append_pair("options",v);}
   if let Some(v)=cfg.get_application_name(){q.append_pair("application_name",v);}
   if let Some(v)=cfg.get_connect_timeout(){ensure!(v.subsec_nanos()==0,"unsupported fractional connection timeout");q.append_pair("connect_timeout",&v.as_secs().to_string());}
  }
@@ -123,7 +124,11 @@ async fn ensure_worker(project:&str,map:&str,cap:u8,export:&Path,cache:&Path,soc
  let binary=PathBuf::from(std::env::var_os("MAP_TEGOLA_IPC_BINARY").context("Tegola helper not installed")?);
  ensure!(binary.is_absolute()&&binary.canonicalize()?==binary&&binary.symlink_metadata()?.is_file(),"Tegola helper must be an absolute regular executable");
  use std::os::unix::fs::PermissionsExt;ensure!(binary.metadata()?.permissions().mode()&0o111!=0,"Tegola helper not executable");
- let n=workers()?;let url=uri(dsn,n)?;let limit=worker_limit()?;
+ let manifest_path=export.join("export.json");let metadata=manifest_path.symlink_metadata()?;ensure!(metadata.is_file()&&metadata.len()<=256*1024,"invalid private Tegola manifest");
+ let mut bytes=Vec::new();std::fs::File::open(&manifest_path)?.take(256*1024+1).read_to_end(&mut bytes)?;ensure!(bytes.len()<=256*1024,"Tegola manifest too large");
+ let manifest:Value=serde_json::from_slice(&bytes)?;ensure!(manifest["map"]==map,"Tegola worker manifest generation differs");
+ let measured=manifest["source_manifest"]["layers"].as_array().context("missing Tegola source layers")?.iter().any(|v|v["native_line_measures"]==true);
+ let n=workers()?;let url=uri_profile(dsn,n,measured)?;let limit=worker_limit()?;
  // A project may remain active while its idle owned process is evicted;
  // verified disk bytes remain immutable and the next cold miss restarts it.
  // Under registry lock no new lease can race this idle selection.
@@ -195,7 +200,7 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  let data=source["data_revision"].as_str().context("missing data revision")?;
  ensure!(active["project"]==project&&active["data_revision"]==data&&bindings["map"]==map&&bindings["style_revision"]==old&&manifest["map"]==map,"binding identity mismatch");
  let mut groups=BTreeMap::new();for v in source["layers"].as_array().context("missing source layers")?{
- let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?};groups.insert(g.id.clone(),g);
+ let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?,measured:v["native_line_measures"]==true};groups.insert(g.id.clone(),g);
  }
  let mut leaves=BTreeMap::new();let mut paint=vec![];let mut unsupported=vec![];let mut fidelity=vec![];let policy=public_fields()?;
  for (idx,l) in app.layers.iter().enumerate(){
@@ -209,7 +214,9 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  if source_cache::managed_regional_source(l).is_none()&&!g.fields.is_empty()&&!policy.get(&format!("project/{project}/{}",l.cfg.id)).is_some_and(|a|g.fields.keys().all(|f|a.contains(f))){return Ok(false)}
  let spec=MvtLayerSpec{name:g.name.clone(),fields:g.fields.clone(),filter:None};
  if let Some(p)=&g.projection{if p.supports(&spec,&l.cfg.style).is_err(){return Ok(false)}}else{let Ok(required)=mvt_required_fields(&l.cfg.style)else{return Ok(false)};if required.iter().any(|f|!g.fields.contains_key(f)){return Ok(false)}}
- for reason in mvt_native_geometry_issues(&l.cfg.style,native_kind(&g.geometry_type)){fidelity.push(Issue{id:l.cfg.id.clone(),reason});}
+ if g.measured&&validate_native_measured_style(&l.cfg.style).is_err(){return Ok(false)}
+ let reasons=if g.measured{mvt_native_measured_geometry_issues(&l.cfg.style)}else{mvt_native_geometry_issues(&l.cfg.style,native_kind(&g.geometry_type))};
+ for reason in reasons{fidelity.push(Issue{id:l.cfg.id.clone(),reason});}
  if !(l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::super::scale_visibility::xyz(*z))).all(|z|l.cfg.style.query_padding_for_zoom(z)<=64.*2f64.powi(i32::from(z.saturating_sub(cap)))){return Ok(false)}
  leaves.insert(l.cfg.id.clone(),Leaf{source_layer:g.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter)});
  if l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,g));}else if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:"native_style_not_maplibre_basic"});}
