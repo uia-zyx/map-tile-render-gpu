@@ -185,11 +185,11 @@ def uncached_http(root,binary):
  # requests warm the persistent worker but cannot hit any previous PNG.
  # Both source and persistent-raster caches remain disabled for this benchmark.
  half=20037508.342789244;span=2*half/(1<<18)
- x0=math.ceil((3801000+half)/span);y0=math.ceil((half-7139000)/span)
+ x0=math.ceil((3803000+half)/span);y0=math.ceil((half-7137000)/span)
  def window(n,i):
   k=n//256;x=x0+8*(i%5);y=y0+8*(i//5)
   b=(-half+x*span,half-(y+k)*span,-half+(x+k)*span,half-y*span)
-  assert 3800000<b[0]<b[2]<3825600 and 7114400<b[1]<b[3]<7140000
+  assert 3801600<b[0]<b[2]<3825600 and 7114400<b[1]<b[3]<7138400 # beyond intentional NoData corner
   url='/wms?'+urllib.parse.urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX=','.join(map(str,b)),WIDTH=n,HEIGHT=n,LAYERS='image',STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',renderer='cpu'))
   return url
  def events(log):
@@ -218,7 +218,7 @@ def uncached_http(root,binary):
      finally:
       peak[0]=max(peak[0],rss_tree(p.pid));stop.set();watcher.join()
      for i,(req,data) in zip(indices,responses):
-      pixels=rgba(data);assert len(pixels)==n*n*4 and pixels[3::4].count(255)>n*n//2
+      pixels=rgba(data);assert len(pixels)==n*n*4 and pixels[3::4].count(255)>n*n//2,('nonempty fixture required',n,i,len(pixels),pixels[3::4].count(255))
       key=(n,i)
       if key in reference:assert pixels==reference[key],('independent legacy RGBA mismatch',key)
       else:
