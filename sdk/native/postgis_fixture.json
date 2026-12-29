@@ -1,0 +1,16 @@
+{
+  "schema": "sdk_fixture",
+  "table": "features",
+  "geometry_column": "geom",
+  "bbox": [
+    37.2,
+    53.8,
+    38.2,
+    54.6
+  ],
+  "filter": {
+    "op": "eq",
+    "column": "kind",
+    "value": "visible"
+  }
+}

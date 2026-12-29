@@ -38,6 +38,7 @@ def _library(path: str | os.PathLike[str] | None) -> C.CDLL:
         "scene_load": [u64, ptr, size, C.POINTER(u64)],
         "scene_destroy": [u64, u64],
         "raster_load": [u64, ptr, size, C.POINTER(u64)],
+        "postgis_load": [u64, ptr, size, ptr, size, C.POINTER(u64)],
         "render": [u64, u32, u32, u32, u32, ptr, size, C.POINTER(_Buffer)],
         "buffer_copy": [u64, u64, ptr, size],
         "buffer_destroy": [u64, u64],
@@ -109,6 +110,16 @@ class NativeRenderer:
         out = C.c_uint64()
         with self._lock:
             self._call("raster_load", self._open(), C.c_char_p(payload), len(payload), C.byref(out))
+        return out.value
+
+    def load_postgis(self, dsn: str, spec: Mapping[str, Any]) -> int:
+        """Load a bounded, typed, immutable PostGIS snapshot without HTTP."""
+        credentials = dsn.encode("utf-8")
+        payload = _json(spec)
+        out = C.c_uint64()
+        with self._lock:
+            self._call("postgis_load", self._open(), C.c_char_p(credentials), len(credentials),
+                       C.c_char_p(payload), len(payload), C.byref(out))
         return out.value
 
     def unload(self, scene: int) -> None:

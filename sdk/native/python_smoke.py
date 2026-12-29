@@ -77,3 +77,32 @@ if raster_path:
         Path(prefix+".raster.png").write_bytes(p)
         Path(prefix+".raster.rgba").write_bytes(r)
     print("PYTHON_NATIVE_GDAL_HYBRID_OK")
+
+# Explicit direct PostGIS only when the isolated DB fixture is configured.
+dsn = os.environ.get("RUSTMAP_POSTGIS_DSN")
+if dsn:
+    spec = json.loads((Path(__file__).parent/"postgis_fixture.json").read_text())
+    style = json.loads((Path(__file__).parent/"postgis_style.json").read_text())
+    with NativeRenderer() as local:
+        source=local.load_postgis(dsn,spec)
+        layers=[{"scene":source,"style":style}]
+        p=local.render_png(12,2476,1311,layers)
+        r=local.render_rgba(12,2476,1311,layers)
+        assert p==local.render_png(12,2476,1311,layers)
+        z22=local.render_png(22,2535456,1342939,layers)
+        repaint=local.render_png(12,2476,1311,[{"scene":source,"style":style | {"point":[0.1,0.2,0.9,1]}}])
+        assert repaint!=p and len(r)==256*256*4
+        bad(lambda: local.render_png(0,0,0,layers))
+        bad(lambda: local.load_postgis(dsn,spec | {"schema":"pg_catalog"}))
+        bad(lambda: local.load_postgis(dsn,spec | {"filter":{"op":"eq","column":"doesnotexist","value":"1"}}))
+        try:
+            local.load_postgis("password=SDK_SECRET_MUST_NOT_LEAK bogus_key=1",spec)
+        except NativeError as error:
+            assert "SDK_SECRET_MUST_NOT_LEAK" not in str(error)
+        else:
+            raise AssertionError("invalid connection accepted")
+        local.unload(source)
+        bad(lambda: local.render_png(12,2476,1311,layers))
+        for suffix, payload in [("png",p),("rgba",r),("z22.png",z22),("repaint.png",repaint)]:
+            Path(prefix+".postgis."+suffix).write_bytes(payload)
+    print("PYTHON_NATIVE_POSTGIS_SNAPSHOT_OK")

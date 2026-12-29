@@ -6,6 +6,8 @@ import (
     "encoding/json"
     "fmt"
     "os"
+    "path/filepath"
+    "strings"
     "sync"
     rustmap "github.com/uia-zyx/rust-map-studio/sdk/go"
 )
@@ -63,6 +65,7 @@ func main(){
     must(os.WriteFile(os.Args[2]+".rgba",rgba,0644))
     fmt.Println("GO_NATIVE_SDK_OK")
     if path:=os.Getenv("RUSTMAP_RASTER_FIXTURE");path!="" { rasterSmoke(path,os.Args[2]) }
+    if dsn:=os.Getenv("RUSTMAP_POSTGIS_DSN");dsn!="" { postgisSmoke(dsn,filepath.Dir(os.Args[1]),os.Args[2]) }
 }
 
 func rasterSmoke(path,prefix string){
@@ -80,4 +83,31 @@ func rasterSmoke(path,prefix string){
     must(os.WriteFile(prefix+".raster.png",png,0644))
     must(os.WriteFile(prefix+".raster.rgba",rgba,0644))
     fmt.Println("GO_NATIVE_GDAL_HYBRID_OK")
+}
+
+func postgisSmoke(dsn,dir,prefix string){
+    data,err:=os.ReadFile(filepath.Join(dir,"postgis_fixture.json"));must(err)
+    var spec rustmap.PostgisSpec;must(json.Unmarshal(data,&spec))
+    data,err=os.ReadFile(filepath.Join(dir,"postgis_style.json"));must(err)
+    var style map[string]any;must(json.Unmarshal(data,&style))
+    local,err:=rustmap.New(rustmap.CPU);must(err);defer local.Close()
+    source,err:=local.LoadPostGIS(dsn,spec);must(err)
+    layers:=[]rustmap.Layer{{Scene:source,Style:style}}
+    png,err:=local.RenderPNG(12,2476,1311,layers);must(err)
+    rgba,err:=local.RenderRGBA(12,2476,1311,layers);must(err)
+    again,err:=local.RenderPNG(12,2476,1311,layers);must(err);if !bytes.Equal(again,png){panic("snapshot drift")}
+    z22,err:=local.RenderPNG(22,2535456,1342939,layers);must(err)
+    style["point"]=[]float64{0.1,0.2,0.9,1}
+    repaint,err:=local.RenderPNG(12,2476,1311,layers);must(err);if bytes.Equal(repaint,png)||len(rgba)!=256*256*4{panic("snapshot restyle failed")}
+    _,err=local.RenderPNG(0,0,0,layers);bad(err)
+    invalid:=spec;invalid.Schema="pg_catalog";_,err=local.LoadPostGIS(dsn,invalid);bad(err)
+    invalid=spec;invalid.Filter=map[string]any{"op":"eq","column":"doesnotexist","value":"1"};_,err=local.LoadPostGIS(dsn,invalid);bad(err)
+    _,err=local.LoadPostGIS("password=SDK_SECRET_MUST_NOT_LEAK bogus_key=1",spec);bad(err)
+    if strings.Contains(err.Error(),"SDK_SECRET_MUST_NOT_LEAK"){panic("credential text leaked")}
+    must(local.Unload(source));_,err=local.RenderPNG(12,2476,1311,layers);bad(err)
+    must(os.WriteFile(prefix+".postgis.png",png,0644))
+    must(os.WriteFile(prefix+".postgis.rgba",rgba,0644))
+    must(os.WriteFile(prefix+".postgis.z22.png",z22,0644))
+    must(os.WriteFile(prefix+".postgis.repaint.png",repaint,0644))
+    fmt.Println("GO_NATIVE_POSTGIS_SNAPSHOT_OK")
 }

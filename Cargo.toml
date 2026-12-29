@@ -82,3 +82,7 @@ path = "sdk/native/oracle.rs"
 name = "sdk-embedded-raster-oracle"
 path = "sdk/native/raster_oracle.rs"
 required-features = ["sdk-gdal"]
+
+[[example]]
+name = "sdk-embedded-postgis-oracle"
+path = "sdk/native/postgis_oracle.rs"

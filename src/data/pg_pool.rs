@@ -176,7 +176,16 @@ impl Lease {
 }
 
 pub(crate) async fn acquire(dsn:&str,deadline:Deadline)->Result<Lease>{
-    let p=pool();
+    acquire_from_pool(pool(),dsn,deadline).await
+}
+// Embedded snapshots use their own bounded, unpooled admission. A driver
+// running on one caller's Tokio runtime must never be recycled into another
+// caller's runtime or alter the server's configured pool/session policy.
+static SDK_SNAPSHOT_POOL:OnceLock<Pool>=OnceLock::new();
+pub(crate) async fn acquire_unpooled_snapshot(dsn:&str,deadline:Deadline)->Result<Lease>{
+    acquire_from_pool(SDK_SNAPSHOT_POOL.get_or_init(||Pool::new(false,Some(1))),dsn,deadline).await
+}
+async fn acquire_from_pool(p:&'static Pool,dsn:&str,deadline:Deadline)->Result<Lease>{
     let budget=deadline.min(Deadline::now()+CONNECT_TIMEOUT);
     timeout_at(budget,async{
         let wait_stage=crate::observability::Stage::start("postgis_pool_wait");

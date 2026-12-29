@@ -65,12 +65,14 @@ pub struct CompositeLayer<'a> {
 }
 
 pub use crate::sdk_raster::LocalRaster;
+pub use crate::sdk_postgis::{PostgisSnapshot,PostgisSpec};
 
 /// Native source in a local composition. A raster has its own georeferenced
 /// colors/alpha; vector paint is not interpreted as a raster style.
 pub enum LocalSource<'a> {
     Vector { scene: &'a VectorScene, style: &'a Style },
     Raster(&'a LocalRaster),
+    Postgis{snapshot:&'a PostgisSnapshot,style:&'a Style},
 }
 pub struct LocalCompositeLayer<'a> {
     pub source: LocalSource<'a>,
@@ -97,6 +99,14 @@ pub fn render_local_rgba(tile: Tile, layers: &[LocalCompositeLayer<'_>], mut bac
                 scene.render_rgba(tile,style,backend)?
             }
             LocalSource::Raster(source)=>source.render_rgba(tile)?,
+            LocalSource::Postgis{snapshot,style}=>{
+                let backend=match &mut backend {
+                    Backend::Cpu=>Backend::Cpu,
+                    Backend::Vulkan(device)=>Backend::Vulkan(&mut **device),
+                    Backend::Cuda(device)=>Backend::Cuda(&mut **device),
+                };
+                snapshot.render_rgba(tile,style,backend)?
+            }
         };
         layer.blend_mode.rgba(&mut dst,&src,layer.opacity);
     }

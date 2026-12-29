@@ -919,6 +919,43 @@ async fn postgis_geojson_impl_mode(
     binary_transport:bool,
     large_transport:bool,
 ) -> Result<PostgisTileData> {
+    postgis_geojson_impl_mode_snapshot(dsn,table,geometry_column,bbox,catalog_filter,zoom,simplify_m,native_bounds,group_filters,min_bbox_area_m2,tight_bbox,binary_transport,large_transport,false).await
+}
+
+#[derive(Debug)]
+pub(crate) struct SnapshotSourceError(pub &'static str);
+impl std::fmt::Display for SnapshotSourceError {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(self.0)}
+}
+impl std::error::Error for SnapshotSourceError{}
+
+/// Strict, bounded direct PostGIS snapshot for the embedded SDK. Unlike the
+/// server's live source pipeline, this is a one-time AOI fetch. It uses its own
+/// unpooled connection admission and rejects non-2D/unsupported native data
+/// or transcode/coverage uncertainty instead of falling back to rounded JSON.
+pub(crate) async fn postgis_snapshot_data(dsn:&str,table:&TableRef,bbox:[f64;4],filter:Option<&FilterExpr>)->Result<PostgisTileData>{
+    validate_bbox(bbox,true)?;
+    ensure!(bbox[2]-bbox[0]<=20.&&bbox[3]-bbox[1]<=20.,"embedded snapshot AOI exceeds 20 degrees on an axis");
+    ensure!(!table.schema.starts_with("pg_")&&!matches!(table.schema.as_str(),"pg_catalog"|"information_schema"),"system schemas cannot be exposed");
+    let relation=format!("{}.{}",table.schema,table.table);
+    postgis_geojson_impl_mode_snapshot(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),None,None,false,None,None,None,true,false,true).await
+}
+async fn postgis_geojson_impl_mode_snapshot(
+    dsn: &str,
+    table: &str,
+    geometry_column: &str,
+    bbox: [f64; 4],
+    catalog_filter: Option<(&TableRef, Option<&FilterExpr>)>,
+    zoom: Option<(&crate::geometry::FeatureZoom, u8)>,
+    simplify_m: Option<f64>,
+    native_bounds:bool,
+    group_filters:Option<&[Option<FilterExpr>]>,
+    min_bbox_area_m2:Option<OverviewExtent>,
+    tight_bbox:Option<[f64;4]>,
+    binary_transport:bool,
+    large_transport:bool,
+    sdk_snapshot:bool,
+) -> Result<PostgisTileData> {
     use crate::source_failure::{driver_failure,DriverPhase,SourceFailure,SourceFailureKind};
     validate_bbox(bbox, true)?;
     if let Some(b)=tight_bbox{validate_bbox(b,true)?;ensure!(b[0]>=bbox[0]&&b[1]>=bbox[1]&&b[2]<=bbox[2]&&b[3]<=bbox[3],"invalid tighter paint bounds");}
@@ -935,14 +972,16 @@ async fn postgis_geojson_impl_mode(
     let deadline=tokio::time::Instant::now()+if group_filters.is_some(){std::time::Duration::from_secs(3)}else{crate::pg_pool::QUERY_TIMEOUT*2};
     for attempt in 0..2 {
     let connect_stage=crate::observability::Stage::start("postgis_connect");
-    let mut lease=crate::pg_pool::acquire(dsn,deadline).await?;
+    let mut lease=if sdk_snapshot{crate::pg_pool::acquire_unpooled_snapshot(dsn,deadline).await?}else{crate::pg_pool::acquire(dsn,deadline).await?};
     let reused=lease.reused();
     connect_stage.finish(if reused {"reused"} else {"ok"});
     let mut reconnect_begin=false;
     let query_deadline=deadline.min(tokio::time::Instant::now()+crate::pg_pool::QUERY_TIMEOUT);
     let outcome=tokio::time::timeout_at(query_deadline,async{
         let metadata_stage=crate::observability::Stage::start("postgis_metadata");
-        let tx=match lease.client().build_transaction().read_only(true).start().await {
+        let builder=lease.client().build_transaction().read_only(true);
+        let builder=if sdk_snapshot{builder.isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)}else{builder};
+        let tx=match builder.start().await {
             Ok(tx)=>tx,
             Err(e)=>{
                 reconnect_begin=reused&&crate::source_failure::classify_driver(&e,DriverPhase::Metadata)
@@ -989,6 +1028,7 @@ async fn postgis_geojson_impl_mode(
             {let srid:i32=row.try_get(0).map_err(|_| anyhow!("PostGIS geometry SRID unavailable"))?;let kind:String=row.try_get(1).map_err(|_|anyhow!("PostGIS geometry type unavailable"))?;let polygon_native=srid==3857&&matches!(kind.to_ascii_uppercase().as_str(),"POLYGON"|"MULTIPOLYGON");(srid,None,columns,Vec::new(),Vec::new(),polygon_native,false)}
         };
         ensure!(srid > 0, "configured PostGIS geometry must declare a positive SRID");
+        if sdk_snapshot&&!matches!(srid,4326|3857){return Err(SnapshotSourceError("embedded snapshot requires source EPSG:4326 or EPSG:3857").into());}
         ensure!(simplify_m.is_none() || srid == 3857, "PostGIS overview simplification requires EPSG:3857");
         let coarse_tight=simplify_m.is_some() && (polygon_native||line_native) && tight_bbox.is_some();
         let tightened=(polygon_native&&simplify_m.is_none()&&tight_bbox.is_some())||coarse_tight;
@@ -1075,7 +1115,7 @@ async fn postgis_geojson_impl_mode(
                 }
             }
         }else if binary_transport && catalog_filter.is_some() && !native_bounds {
-            let binary_sql=spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,false,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter,true,false,exact_bounds_parameter);
+            let binary_sql=spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,false,(!membership.is_empty()).then_some(membership_sql.as_str()),properties,min_bbox_parameter,true,sdk_snapshot,exact_bounds_parameter);
             let start=std::time::Instant::now();
             let query_stage=crate::observability::Stage::start("postgis_query");
             let rows=tx.query(&binary_sql,&params).await.map_err(|e|driver_failure(e,DriverPhase::Query,"PostGIS binary tile query failed or timed out"))?;
@@ -1084,7 +1124,7 @@ async fn postgis_geojson_impl_mode(
             if let Some(first)=rows.first(){
                 let n:i64=first.try_get(0).map_err(|_|anyhow!("PostGIS invalid binary tile count"))?;
                 let total:i64=first.try_get(1).map_err(|_|anyhow!("PostGIS invalid binary tile size"))?;
-                if n>=feature_limit || (group_filters.is_some() && total>size_limit){
+                if n>=feature_limit || ((group_filters.is_some()||sdk_snapshot) && total>size_limit){
                     tracing::warn!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),operation=if group_filters.is_some(){"group_batch"}else{"direct_tile"},transport="wkb",budget_measure="wire",tightened_bbox=tightened,bytes_measured=group_filters.is_none()||n<feature_limit,selected_features=n,selected_bytes=total,feature_limit=feature_limit-1,byte_limit=size_limit,error_class="feature_budget","postgis_budget");
                     let _=tokio::time::timeout(std::time::Duration::from_millis(250),tx.rollback()).await;
                     return Err(anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)).context(format!("PostGIS tile exceeds feature/byte budget; zoom in (selected features: {n}, selected binary bytes: {total}; feature limit: {})",feature_limit-1)));
@@ -1100,6 +1140,10 @@ async fn postgis_geojson_impl_mode(
                     transport="wkb",query_ms,decode_ms=decode_start.elapsed().as_secs_f64()*1000.,payload_bytes=wire_bytes,decoded_bytes=data.bytes.len(),"postgis_transport");
                 tx.commit().await.map_err(|e|driver_failure(e,DriverPhase::Query,"PostGIS transaction completion failed"))?;
                 return Ok(data);
+            }
+            if sdk_snapshot{
+                decode_stage.finish("rejected");
+                return Err(SnapshotSourceError("embedded snapshot contains unsupported non-2D geometry or exceeds conservative native geometry budget; shrink AOI or select supported data").into());
             }
             decode_stage.finish("fallback");
             tracing::debug!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),transport="wkb_fallback",query_ms,"postgis_transport");

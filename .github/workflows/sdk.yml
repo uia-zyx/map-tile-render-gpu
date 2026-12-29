@@ -202,3 +202,70 @@ jobs:
           test "$before" = "$(sha256sum "$RUSTMAP_RASTER_FIXTURE")"
           sha256sum "$RUNNER_TEMP/embedded-gdal/"*.png "$RUNNER_TEMP/embedded-gdal/"*.rgba
           echo EMBEDDED_GDAL_OFFLINE_FOUR_LANGUAGES_EXACT_PASS
+
+  embedded-postgis:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: |
+          cargo build --locked --lib --example sdk-embedded-oracle --example sdk-embedded-postgis-oracle
+          (cd sdk/go && CGO_ENABLED=1 CGO_LDFLAGS="-L$GITHUB_WORKSPACE/target/debug" go build -o "$RUNNER_TEMP/rustmap-go" ./cmd/render)
+          python -m pip install --no-deps ./sdk/python
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends strace
+          if ! php -d ffi.enable=true -r 'exit(class_exists("FFI") ? 0 : 1);'; then
+            sudo apt-get install -y php-cli
+          fi
+          php -d ffi.enable=true -r 'exit(class_exists("FFI") ? 0 : 1);'
+      - name: Explicit direct read-only PostGIS snapshot, no RustMap service
+        run: |
+          set -euo pipefail
+          container="rustmap-sdk-db-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          admin="$(openssl rand -hex 16)"
+          reader="$(openssl rand -hex 16)"
+          echo "::add-mask::$admin"
+          echo "::add-mask::$reader"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          docker run --detach --name "$container" -p 127.0.0.1:55434:5432 \
+            -e POSTGRES_PASSWORD="$admin" -e POSTGRES_DB=rustmap_sdk \
+            postgis/postgis:16-3.7 -c shared_preload_libraries=pg_stat_statements >/dev/null
+          for i in $(seq 1 60); do
+            if docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d rustmap_sdk >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d rustmap_sdk >/dev/null
+          docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 -v reader_password="$reader" -U postgres -d rustmap_sdk < sdk/native/postgis_fixture.sql
+          export RUSTMAP_POSTGIS_DSN="host=127.0.0.1 port=55434 dbname=rustmap_sdk user=sdk_reader password=$reader"
+          export RUSTMAP_LIBRARY="$GITHUB_WORKSPACE/target/debug/libmap_tile_render_gpu.so"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/target/debug"
+          mkdir -p "$RUNNER_TEMP/embedded-pg"
+          trace_one() {
+            local lang="$1"
+            shift
+            local trace="$RUNNER_TEMP/embedded-pg/$lang.exec"
+            strace -f -e trace=execve,execveat -o "$trace" "$@"
+            awk '/execve(at)?\(/ {n++} END {if(n!=1)exit 1}' "$trace"
+          }
+          trace_one rust "$GITHUB_WORKSPACE/target/debug/examples/sdk-embedded-postgis-oracle" "$RUNNER_TEMP/embedded-pg/rust"
+          trace_one python "$(command -v python)" sdk/native/python_smoke.py "$RUNNER_TEMP/embedded-pg/python"
+          trace_one go "$RUNNER_TEMP/rustmap-go" sdk/native/fixture.json "$RUNNER_TEMP/embedded-pg/go"
+          trace_one php "$(command -v php)" -d ffi.enable=true sdk/php/render.php sdk/native/fixture.json "$RUNNER_TEMP/embedded-pg/php"
+          for lang in python go php; do
+            for ext in png rgba z22.png repaint.png; do
+              cmp "$RUNNER_TEMP/embedded-pg/rust.postgis.$ext" "$RUNNER_TEMP/embedded-pg/$lang.postgis.$ext"
+            done
+          done
+          # Each consumer loads once, then renders, repeats, restyles and
+          # jumps z12 to z22. Four source spatial SELECTs total; zero extra.
+          calls="$(docker exec "$container" psql -X -Atqc "SELECT COALESCE(sum(calls),0)::bigint FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='sdk_reader') AND query ILIKE '%ST_Intersects%'" -U postgres -d rustmap_sdk)"
+          test "$calls" = "4"
+          echo "POSTGIS_SNAPSHOT_NATIVE_SOURCE_SQL_CALLS=$calls; four languages, no SQL on repeat/repaint/z22"
+          sha256sum "$RUNNER_TEMP/embedded-pg/"*.postgis.png "$RUNNER_TEMP/embedded-pg/"*.postgis.rgba "$RUNNER_TEMP/embedded-pg/"*.postgis.z22.png "$RUNNER_TEMP/embedded-pg/"*.postgis.repaint.png
+          echo EMBEDDED_POSTGIS_FOUR_LANGUAGES_EXACT_PASS

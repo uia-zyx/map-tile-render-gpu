@@ -22,3 +22,5 @@ pub mod sdk;
 pub mod ffi;
 
 mod sdk_raster;
+
+mod sdk_postgis;

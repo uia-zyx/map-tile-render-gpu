@@ -32,6 +32,11 @@ int32_t rustmap_v1_scene_load(uint64_t renderer, const uint8_t *json, size_t len
 /* Requires an sdk-gdal build and installed GDAL >=3.7 <4.0.
  * A raster handle is destroyed with scene_destroy. */
 int32_t rustmap_v1_raster_load(uint64_t renderer, const uint8_t *path, size_t len, uint64_t *out);
+/* Direct trusted local/private PostGIS (NoTls), bounded WGS84 AOI JSON
+ * and typed catalog filter. DSN and spec are separate byte strings.
+ * Snapshot is immutable; refresh by loading a replacement. */
+int32_t rustmap_v1_postgis_load(uint64_t renderer, const uint8_t *dsn, size_t dsn_len,
+    const uint8_t *spec_json, size_t spec_len, uint64_t *out);
 int32_t rustmap_v1_scene_destroy(uint64_t renderer, uint64_t scene);
 /* layers_json is a UTF-8 bottom-to-top JSON array of
  * {"scene":1,"style":{...},"opacity":1.0,"blend_mode":"normal"}.

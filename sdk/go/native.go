@@ -103,6 +103,26 @@ func (r *Renderer) LoadRasterFile(path string) (uint64,error) {
     })
     if err!=nil{return 0,err};return uint64(out),nil
 }
+// PostgisSpec chooses an explicit WGS84 AOI and optional validated catalog
+// filter. No arbitrary SQL is accepted. Filter remains frozen per snapshot.
+type PostgisSpec struct {
+    Schema string `json:"schema"`
+    Table string `json:"table"`
+    GeometryColumn string `json:"geometry_column"`
+    BBox [4]float64 `json:"bbox"`
+    Filter map[string]any `json:"filter,omitempty"`
+}
+func (r *Renderer) LoadPostGIS(dsn string,spec PostgisSpec)(uint64,error){
+    payload,err:=json.Marshal(spec);if err!=nil{return 0,err}
+    credentials:=[]byte(dsn)
+    r.mu.Lock();defer r.mu.Unlock()
+    if err:=r.check();err!=nil{return 0,err}
+    var out C.uint64_t
+    err=status(func() C.int32_t{
+        return C.rustmap_v1_postgis_load(r.id,bytesPtr(credentials),C.size_t(len(credentials)),bytesPtr(payload),C.size_t(len(payload)),&out)
+    })
+    if err!=nil{return 0,err};return uint64(out),nil
+}
 func (r *Renderer) Unload(scene uint64) error {
     r.mu.Lock(); defer r.mu.Unlock()
     if err:=r.check();err!=nil {return err}

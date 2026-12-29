@@ -1,6 +1,6 @@
 //! Versioned in-process C ABI. No server, listener, or child process.
 //! See sdk/native/rustmap_sdk.h for ownership and thread-safety contracts.
-use crate::{cuda::CudaRaster, gpu, sdk::{self, Backend, BlendMode, LocalCompositeLayer, LocalSource, LocalRaster, Style, Tile, VectorScene}};
+use crate::{cuda::CudaRaster, gpu, sdk::{self, Backend, BlendMode, LocalCompositeLayer, LocalSource, LocalRaster, PostgisSnapshot, PostgisSpec, Style, Tile, VectorScene}};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
 use std::{
@@ -60,7 +60,7 @@ enum Device {
     Wgpu(gpu::Gpu),
     Cuda(CudaRaster),
 }
-enum SceneSource { Vector(VectorScene), Raster(LocalRaster) }
+enum SceneSource { Vector(VectorScene), Raster(LocalRaster), Postgis(PostgisSnapshot) }
 struct Renderer {
     device: Device,
     scenes: HashMap<u64, (SceneSource, usize)>,
@@ -91,6 +91,7 @@ impl Renderer {
                 .ok_or_else(|| anyhow!("invalid scene handle for this renderer"))?;
             let source=match scene {
                 SceneSource::Vector(scene)=>LocalSource::Vector{scene,style:layer.style.as_ref().unwrap_or(&default_style)},
+                SceneSource::Postgis(snapshot)=>LocalSource::Postgis{snapshot,style:layer.style.as_ref().unwrap_or(&default_style)},
                 SceneSource::Raster(raster)=>{
                     ensure!(layer.style.is_none(),"raster composition layer must omit vector style");
                     LocalSource::Raster(raster)
@@ -205,6 +206,32 @@ pub unsafe extern "C" fn rustmap_v1_raster_load(renderer:u64,path:*const u8,len:
             let raster=LocalRaster::open(path)?;
             let id=next_id()?;
             r.scenes.insert(id,(SceneSource::Raster(raster),0));
+            unsafe{*out=id;}
+            Ok(())
+        })
+    })
+}
+/// Direct read-only typed PostGIS AOI snapshot. The credentials are
+/// passed separately, used only during this load and never retained.
+/// SAFETY: dsn and spec_json must be readable for the respective lengths,
+/// out writable for one u64, and the regions must not overlap.
+#[no_mangle]
+pub unsafe extern "C" fn rustmap_v1_postgis_load(renderer:u64,dsn:*const u8,dsn_len:usize,spec_json:*const u8,spec_len:usize,out:*mut u64)->i32 {
+    status(||{
+        ensure!(!out.is_null(),"PostGIS output is null");
+        unsafe{*out=0;}
+        let dsn=unsafe{text(dsn,dsn_len,8192)}?;
+        let spec:PostgisSpec=serde_json::from_str(unsafe{text(spec_json,spec_len,64*1024)}?)
+            .context("invalid embedded PostGIS source spec")?;
+        use_renderer(renderer,|r|{
+            ensure!(r.scenes.len()<MAX_SCENES,"SDK source count limit reached");
+            let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            let snapshot=runtime.block_on(PostgisSnapshot::load(dsn,&spec))?;
+            let bytes=snapshot.source_bytes();
+            ensure!(bytes<=MAX_SOURCE_BYTES-r.source_bytes,"SDK source byte limit reached");
+            let id=next_id()?;
+            r.scenes.insert(id,(SceneSource::Postgis(snapshot),bytes));
+            r.source_bytes+=bytes;
             unsafe{*out=id;}
             Ok(())
         })

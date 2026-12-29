@@ -5,7 +5,7 @@ Native rendering is the primary embedding interface. The optional HTTP client re
 | Interface | Runs where | Features |
 |---|---|---|
 | Rust native `map_tile_render_gpu::sdk` | In your own Rust process | reusable GeoJSON scenes, native XYZ PNG/RGBA, local vector composition, styles, CPU or explicit existing Vulkan/CUDA device |
-| Python `NativeRenderer`, Go `rustmap`, PHP `RustMap\NativeRenderer`, C ABI v1 | In your own process | reusable GeoJSON scenes, native XYZ PNG/RGBA, local vector composition and styles, optional native RGB(A) raster, explicit CPU/WGPU/CUDA |
+| Python `NativeRenderer`, Go `rustmap`, PHP `RustMap\NativeRenderer`, C ABI v1 | In your own process | reusable GeoJSON scenes, native XYZ PNG/RGBA, local vector composition and styles, optional native RGB(A) raster, bounded direct PostGIS snapshots, explicit CPU/WGPU/CUDA |
 | Python `StudioClient` (legacy optional service client) | HTTP to a Studio server | project/style/source/layer management, catalog, query preview, asset upload, tile/composite/WMS PNG, diagnostics |
 
 ## Rust
@@ -178,11 +178,69 @@ warp has a cooperative progress deadline (not a hard subprocess kill).
 Use a system GDAL library you administer and keep its licenses/notices
 with any separate distribution.
 
+### Direct PostGIS snapshots (no RustMap server)
+
+The native SDK can fetch one bounded local/private PostgreSQL+PostGIS AOI
+directly through the existing read-only spatial query and typed catalog
+filter compiler. It uses full 2D WKB geometry (source EPSG:4326 or 3857),
+not rasterized pixels or a rounded/clipped MVT. It rejects unsupported
+geometry, oversized selection and uncertain render coverage. This is a
+**one-time immutable geometry snapshot**, not the live server's persistent
+disk/SQL cache. No database connection or credential stays in the scene.
+
+```python
+import os
+from rustmap_studio import NativeRenderer
+
+with NativeRenderer("cpu") as renderer:
+    source = renderer.load_postgis(os.environ["MY_PRIVATE_POSTGIS_DSN"], {
+        "schema": "public",
+        "table": "roads",
+        "geometry_column": "geom",
+        "bbox": [37.2, 53.8, 38.2, 54.6],  # WGS84 west, south, east, north
+        "filter": {"op": "eq", "column": "road_class", "value": "primary"}
+    })
+    png = renderer.render_png(12, 2476, 1311, [
+        {"scene": source, "style": {"stroke": [0.8, 0.3, 0.1, 1], "width": 4}}
+    ])
+    # The SAME indexed geometry supports covered deeper zooms/restyles
+    # without issuing another SQL query.
+    detail = renderer.render_png(22, 2535456, 1342939, [
+        {"scene": source, "style": {"stroke": [0.2, 0.4, 0.9, 1], "width": 3}}
+    ])
+```
+
+Rust: `PostgisSnapshot::load(dsn, &PostgisSpec).await` plus
+`LocalSource::Postgis { snapshot, style }` (or direct render methods).
+Go: `LoadPostGIS(dsn, PostgisSpec{...})`. PHP:
+`loadPostGIS($dsn, ['schema'=>..., 'table'=>..., 'geometry_column'=>...,
+'bbox'=>...])`. C ABI: `rustmap_v1_postgis_load`, separate DSN and typed
+source JSON strings. Source filters use catalog comparison/boolean operators
+(eq/ne/lt/lte/gt/gte/is_null/is_not_null/and/or), validated against live
+columns with bound SQL parameters. No arbitrary SQL text.
+
+Coverage must include the requested tile and its native style-dependent
+geometry/label halo. AOI is non-wrapping WGS84, at most 20 degrees on each
+axis; source admission is bounded by the existing 20,000-feature / ~32 MiB
+budget and conservative WKB validation. Shrink the region or select data
+when refused. The existing native geometry budgets still apply. The snapshot
+is read-only and uses separate unpooled bounded connection admission,
+without changing the managed server pool or cache. It uses the engine's
+NoTls driver for a **trusted private/local database only**, not a public
+TLS connection. Protect credentials like any database client, use a
+read-only DB role, and keep DSNs outside code/version control.
+
+The data filter and AOI remain fixed until you explicitly load a new
+snapshot; graphical styles can change freely within the fetched coverage.
+No hidden source SQL at z22, no automatic partial/outside-AOI painting and
+no promise of world-wide preload. Persistent MBTiles and live project
+cache integration are separate capabilities.
+
 ### Scope, limits and backend details
 
 The first C ABI exposes reusable local WGS84 GeoJSON scenes, all native
 supported vector paint, and bottom-to-top local vector composition (16
-blend modes). With optional sdk-gdal it also exposes physical local RGB(A) Byte GeoTIFF/COG and raster MBTiles sources. It does not expose managed PostGIS/vector MBTiles / OSM PBF projects, DEM/Float32 raster, project assets, metatiles, WMS or the server's cross-layer label layout yet. Unsupported project masks and external pattern/point
+blend modes). With optional sdk-gdal it also exposes physical local RGB(A) Byte GeoTIFF/COG and raster MBTiles sources. It also exposes direct bounded immutable PostGIS data snapshots (not the managed live server's project/SQL cache). It does not expose vector MBTiles / OSM PBF projects, DEM/Float32 raster, project assets, metatiles, WMS or the server's cross-layer label layout yet. Unsupported project masks and external pattern/point
 assets are rejected by the existing SDK. These are not silently delegated
 to a service. Rust already exposes additional engine modules directly.
 
@@ -210,7 +268,7 @@ as a WebAssembly build.
 ## Проверка и выпуск / Verification and release
 
 - `cargo test --locked --test sdk_native --test sdk_ffi`
-- Native CI builds the C ABI, runs Rust/Python/Go/PHP readers in an isolated network namespace, and compares exact PNG/RGBA bytes against the native Rust reference. The optional GDAL job also compares direct raster pixels against the independent existing GDAL CLI route and tests generated alpha/NoData/COG/raster MBTiles fixtures. To run raster integration locally: use a Python with osgeo.gdal and numpy, `python3 sdk/native/gdal_fixtures.py /tmp/rustmap-gdal-fixtures`, then `SDK_GDAL_FIXTURE_DIR=/tmp/rustmap-gdal-fixtures cargo test --locked --features sdk-gdal --test sdk_raster_native`.
+- Native CI builds the C ABI, runs Rust/Python/Go/PHP readers in an isolated network namespace, and compares exact PNG/RGBA bytes against the native Rust reference. The optional GDAL job also compares direct raster pixels against the independent existing GDAL CLI route and tests generated alpha/NoData/COG/raster MBTiles fixtures. A separate direct PostGIS fixture runs actual four-language consumers with a read-only role, compares PNG/RGBA to independent geometry and counts spatial SQL for one load plus repeated/repainted z12 and z22 renders. To run raster integration locally: use a Python with osgeo.gdal and numpy, `python3 sdk/native/gdal_fixtures.py /tmp/rustmap-gdal-fixtures`, then `SDK_GDAL_FIXTURE_DIR=/tmp/rustmap-gdal-fixtures cargo test --locked --features sdk-gdal --test sdk_raster_native`.
 - `PYTHONPATH=sdk/python/src python -m unittest discover -s sdk/python/tests`
 - `python -m build --wheel --sdist sdk/python` (install the build frontend locally when needed)
 - `cargo package --locked` builds an internal crate package; inspect contents

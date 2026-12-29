@@ -25,6 +25,7 @@ int32_t rustmap_v1_renderer_create(uint32_t backend, uint64_t *out);
 int32_t rustmap_v1_renderer_destroy(uint64_t renderer);
 int32_t rustmap_v1_scene_load(uint64_t renderer, const uint8_t *json, size_t len, uint64_t *out);
 int32_t rustmap_v1_raster_load(uint64_t renderer, const uint8_t *path, size_t len, uint64_t *out);
+int32_t rustmap_v1_postgis_load(uint64_t renderer, const uint8_t *dsn, size_t dsn_len, const uint8_t *spec_json, size_t spec_len, uint64_t *out);
 int32_t rustmap_v1_scene_destroy(uint64_t renderer, uint64_t scene);
 int32_t rustmap_v1_render(uint64_t renderer, uint32_t z, uint32_t x, uint32_t y,
     uint32_t format, const uint8_t *layers_json, size_t len, RustMapBuffer *out);
@@ -88,6 +89,17 @@ C, $library);
         $buf = $this->input($path);
         $out = $this->ffi->new('uint64_t');
         $this->check($this->ffi->rustmap_v1_raster_load($this->open(), $buf, strlen($path), \FFI::addr($out)));
+        return $out->cdata;
+    }
+
+    public function loadPostGIS(string $dsn, array $spec): int
+    {
+        $json = json_encode($spec, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+        $credentials = $this->input($dsn);
+        $payload = $this->input($json);
+        $out = $this->ffi->new('uint64_t');
+        $this->check($this->ffi->rustmap_v1_postgis_load($this->open(), $credentials, strlen($dsn),
+            $payload, strlen($json), \FFI::addr($out)));
         return $out->cdata;
     }
 
