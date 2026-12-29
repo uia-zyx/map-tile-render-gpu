@@ -68,6 +68,17 @@ pub(super) fn density_marker_name(prefix:&str,name:&str)->Option<String>{
     if !hex64(prefix)||!owned(name)||!name.starts_with(prefix)||!name.ends_with(".managed.bin"){return None;}
     Some(format!("{}.{}.managed.bin",prefix,hash(&[b"parent-density-ledger-v1-8000-6291456",name.as_bytes()])))
 }
+/// Separate complete page manifest and deterministic page ordinals. Orphan
+/// pages from failed/retried builds cannot be admitted without the manifest;
+/// a retry replaces at most the same bounded ordinal slots.
+pub(super) fn page_manifest_name(prefix:&str,name:&str)->Option<String>{
+    if !hex64(prefix)||!owned(name)||!name.starts_with(prefix)||!name.ends_with(".managed.bin"){return None;}
+    Some(format!("{}.{}.managed.bin",prefix,hash(&[b"strict-parent-paged-manifest-v1",name.as_bytes()])))
+}
+pub(super) fn page_payload_name(prefix:&str,manifest:&str,ordinal:u32)->Option<String>{
+    if !hex64(prefix)||!owned(manifest)||!manifest.starts_with(prefix)||!manifest.ends_with(".managed.bin"){return None;}
+    Some(format!("{}.{}.managed.bin",prefix,hash(&[b"strict-parent-paged-payload-v1",manifest.as_bytes(),&ordinal.to_le_bytes()])))
+}
 /// Exact-query payloads have a distinct format/name but the same source
 /// prefix so a durable refresh fences both exact and parent geometry.
 pub(super) fn exact_name(prefix:&str,revision:u64,managed:&str,key:&[u8])->String{
