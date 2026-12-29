@@ -22,8 +22,8 @@ def count():
 # requested internal cell seam. No accidental quantization tolerance.
 width=2*o/2**z;left=-o+x*width;top=o-y*width;grid=width/4096
 p=lambda gx,gy:(left+gx*grid,top-gy*grid)
-ll=p(2112,2480);ur=p(2496,2112);center=p(2304,2304)
-sql(f"CREATE SCHEMA {schema}; CREATE TABLE {schema}.parks (name text NOT NULL,geom geometry(Polygon,3857)); CREATE TABLE {schema}.points(name text NOT NULL,geom geometry(Point,3857)); INSERT INTO {schema}.parks VALUES ('Park',ST_MakeEnvelope({ll[0]},{ll[1]},{ur[0]},{ur[1]},3857)); INSERT INTO {schema}.points VALUES ('Seam',ST_SetSRID(ST_MakePoint({center[0]},{center[1]}),3857)); CREATE INDEX ON {schema}.parks USING gist(geom);CREATE INDEX ON {schema}.points USING gist(geom);GRANT USAGE ON SCHEMA {schema} TO map_reader;GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO map_reader")
+ll=p(2112,2480);ur=p(2496,2112);center=p(2304,2304);patch_ll=p(2108,2110);patch_ur=p(2118,2106)
+sql(f"CREATE SCHEMA {schema}; CREATE TABLE {schema}.parks (name text NOT NULL,geom geometry(Polygon,3857)); CREATE TABLE {schema}.points(name text NOT NULL,geom geometry(Point,3857)); INSERT INTO {schema}.parks VALUES ('Park',ST_MakeEnvelope({ll[0]},{ll[1]},{ur[0]},{ur[1]},3857)); INSERT INTO {schema}.parks VALUES ('Edge patch',ST_MakeEnvelope({patch_ll[0]},{patch_ll[1]},{patch_ur[0]},{patch_ur[1]},3857)); INSERT INTO {schema}.points VALUES ('Seam',ST_SetSRID(ST_MakePoint({center[0]},{center[1]}),3857)); CREATE INDEX ON {schema}.parks USING gist(geom);CREATE INDEX ON {schema}.points USING gist(geom);GRANT USAGE ON SCHEMA {schema} TO map_reader;GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO map_reader")
 try:
  with tempfile.TemporaryDirectory() as td:
   root=pathlib.Path(td)
@@ -99,6 +99,59 @@ try:
      code,_,data=call(request);assert code==422 and json.loads(data)['code']==reason,(code,data)
     stop(server);server=boot();_,second,h=image(meta(prefix),512);assert second==bytes2 and h.get('X-Map-Cache')=='HIT' and count()==before and not any((root/'ipc').iterdir())
     _,fourth,h=image(meta(prefix,span=4),1024);assert fourth==bytes4 and h.get('X-Map-Cache')=='HIT' and count()==before
+    # High detail regular geometry-only output: both physical z22 tiles
+    # cover a real polygon crossing the seam. Compare independent original
+    # GeoJSON renderer, not an encoded snap oracle. Neither point nor label
+    # candidate is part of this separate saved project.
+    edge='/api/projects/edge-oracle'
+    js(edge,{'title':'Geometry seam','clone_configured':False},'POST')
+    edge_draft={'title':'Geometry seam','sources':[draft['sources'][0]],'nodes':[draft['nodes'][0]]}
+    edge_rev=js(edge,edge_draft,'PUT')['revision']
+    edge_plan=js(edge+'/tegola/prepare',{'revision':edge_rev,'cache_maxzoom':22},'POST')
+    assert edge_plan['compile_ready'],edge_plan
+    edge_map=edge_plan['map'];edge_manifest=json.loads((root/'export'/'edge-oracle'/edge_map/'export.json').read_text())
+    coords=[(22,5000*256+131,5000*256+131),(22,5000*256+132,5000*256+131)]
+    for zz,xx,yy in coords:
+     raw=b''
+     for g in edge_manifest['source_manifest']['layers']:
+      q=g['sql'].replace('!Z!',str(zz)).replace('!X!',str(xx)).replace('!Y!',str(yy)).replace('!BBOX!',f'ST_TileEnvelope({zz},{xx},{yy})').replace('!PIXEL_WIDTH!',str((2*o/2**zz)/256))
+      raw+=bytes.fromhex(sql(f"SELECT encode(ST_AsMVT(q,'{g['name']}',4096,'geom'),'hex') FROM ({q}) q"))
+     raw=gzip.compress(raw,mtime=0);assert len(raw)>20
+     f=root/'cache'/edge_map/str(zz)/str(xx)/str(yy);f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(raw)
+     f.with_name(f.name+'.rms-proof.json').write_text(json.dumps({'format':'rms-tegola-proof-v1','map':edge_map,'key':f'{edge_map}/{zz}/{xx}/{yy}','z':zz,'x':xx,'y':yy,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest(),'validation_profile':'rust-native-mvt-v1'}))
+    edge_before=count();assert js(edge+'/tegola/activate',{'revision':edge_rev,'cache_maxzoom':22,'probe':list(coords[0]),'allow_quantized_preview':True,'offline_only':True},'POST')['active']
+    images=[]
+    for zz,xx,yy in coords:
+     body={'layers':[{'id':'park'}],'renderer':'cpu'}
+     code,h,actual=call(edge+f'/composite/{zz}/{xx}/{yy}.png',body,'POST');assert code==200,(code,actual[:1000])
+     code,_,oracle=call(f'/composite/{zz}/{xx}/{yy}.png',body,'POST');assert code==200,(code,oracle[:1000])
+     a=Image.open(io.BytesIO(actual)).convert('RGBA');b=Image.open(io.BytesIO(oracle)).convert('RGBA')
+     assert a.tobytes()==b.tobytes() and a.getchannel('A').getbbox() and a.getchannel('A').getextrema()==(0,255),'high detail native geometry seam differs from independent original'
+     images.append(a)
+    assert images[0].crop((255,0,256,256)).tobytes()==images[1].crop((0,0,1,256)).tobytes(),'solid seam boundary differs'
+    assert count()==edge_before and not any((root/'ipc').iterdir())
+    print('TEGOLA_GEOMETRY_EDGE_PASS cap22 adjacent physical z22 native exact RGBA independent original, seam edge pixels exact, zero SQL/IPC')
+    # Same exact z22 children rendered from one natural z18 parent; no
+    # secondary cache or source SQL. The deliberately aligned coordinates
+    # are an independent exact reference, not a general quantization claim.
+    coarse=js(edge+'/tegola/prepare',{'revision':edge_rev,'cache_maxzoom':18},'POST');assert coarse['compile_ready']
+    coarse_map=coarse['map'];assert coarse_map!=edge_map
+    coarse_manifest=json.loads((root/'export'/'edge-oracle'/coarse_map/'export.json').read_text())
+    zz=18;xx=coords[0][1]>>4;yy=coords[0][2]>>4;assert coords[1][1]>>4==xx
+    raw=b''
+    for g in coarse_manifest['source_manifest']['layers']:
+     q=g['sql'].replace('!Z!',str(zz)).replace('!X!',str(xx)).replace('!Y!',str(yy)).replace('!BBOX!',f'ST_TileEnvelope({zz},{xx},{yy})').replace('!PIXEL_WIDTH!',str((2*o/2**zz)/256))
+     raw+=bytes.fromhex(sql(f"SELECT encode(ST_AsMVT(q,'{g['name']}',4096,'geom'),'hex') FROM ({q}) q"))
+    raw=gzip.compress(raw,mtime=0);assert len(raw)>20
+    f=root/'cache'/coarse_map/str(zz)/str(xx)/str(yy);f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(raw)
+    f.with_name(f.name+'.rms-proof.json').write_text(json.dumps({'format':'rms-tegola-proof-v1','map':coarse_map,'key':f'{coarse_map}/{zz}/{xx}/{yy}','z':zz,'x':xx,'y':yy,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest(),'validation_profile':'rust-native-mvt-v1'}))
+    assert js(edge+'/tegola/activate',{'revision':edge_rev,'cache_maxzoom':18,'probe':[zz,xx,yy],'allow_quantized_preview':True,'offline_only':True},'POST')['active']
+    for (zz,xx,yy),reference in zip(coords,images):
+     code,_,data=call(edge+f'/composite/{zz}/{xx}/{yy}.png',{'layers':[{'id':'park'}],'renderer':'cpu'},'POST')
+     assert code==200,(code,data[:1000]);assert Image.open(io.BytesIO(data)).convert('RGBA').tobytes()==reference.tobytes()
+    assert count()==edge_before and not any((root/'ipc').iterdir())
+    print('TEGOLA_GEOMETRY_OVERZOOM_EDGE_PASS cap18 one physical parent both adjacent z22 native exact independent original, zero SQL/IPC')
+
     print('TEGOLA_OFFLINE_EXPANDED_ORACLE_PASS exact independent aligned geometry+label 512/1024 RGBA, seven crops and WMS exact, restart PNG HIT, no source SQL/IPC, multiple-key/coverage rejects')
    finally:
     if server.poll() is None:stop(server)
