@@ -48,4 +48,4 @@ try{
  assert.equal(await ev('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1'),true);
  await ev('document.querySelector("[data-testid=cache-mode-settings]").scrollIntoView({block:"start"});true');const mobile=await send('Page.captureScreenshot',{format:'png'});await writeFile(join(output,'cache-'+action+'-mobile.png'),Buffer.from(mobile.data,'base64'));
  assert.deepEqual(exceptions,[]);console.log('CACHE_MODE_BROWSER_PASS',action,JSON.stringify(await mode()));
-}finally{socket?.close();if(child.exitCode===null){child.kill();await new Promise(r=>child.once('exit',r));}await rm(profile,{recursive:true,force:true});}
+}finally{socket?.close();if(child.exitCode===null){child.kill();await new Promise(r=>child.once('exit',r));}await rm(profile,{recursive:true,force:true,maxRetries:12,retryDelay:200});}
