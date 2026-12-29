@@ -3,7 +3,7 @@
 //! untouched native EWKB and typed render feature are separate columns.
 //! Not a replacement for the live renderer or a public MVT endpoint.
 use anyhow::{ensure, Context, Result};
-use flatgeobuf::{ColumnType, FgbReader, FgbWriter, GeometryType};
+use flatgeobuf::{ColumnType, FgbReader, FgbWriter, GeometryType, FallibleStreamingIterator};
 use geozero::{geojson::GeoJson, ColumnValue, FeatureProperties, PropertyProcessor};
 use serde_json::{json, Map, Value};
 use sha2::{Digest,Sha256};
