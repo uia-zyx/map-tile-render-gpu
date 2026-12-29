@@ -257,8 +257,8 @@ impl TegolaProjectCache{
     /// Prepare a persistent producer only if this caller becomes the cold
     /// flight leader and the durable file is still absent after admission.
     /// No startup/handshake for warm or joined requests.
-    pub async fn acquire_with<F,Fut>(&self,target:Tile,cold_prepare:F)->Result<TegolaProjectTile>
-    where F:FnOnce()->Fut+Send+'static,Fut:std::future::Future<Output=Result<()>>+Send+'static{
+    pub async fn acquire_with<F,Fut,Lease>(&self,target:Tile,cold_prepare:F)->Result<TegolaProjectTile>
+    where F:FnOnce()->Fut+Send+'static,Fut:std::future::Future<Output=Result<Lease>>+Send+'static,Lease:Send+'static{
         use std::sync::atomic::Ordering::Relaxed;
         if let Some(tile)=self.read_ready_async(target).await?{WARM_HITS.fetch_add(1,Relaxed);return Ok(tile);}
         let anchor=self.anchor(target)?;
@@ -271,7 +271,10 @@ impl TegolaProjectCache{
                     let _cold=cold_permit().await?;
                     // Another process may have published while queued.
                     if let Some(tile)=local.read_ready_async(target).await?{return Ok(tile);}
-                    cold_prepare().await?;
+                    // The producer lease lives through validation and atomic
+                    // publication; an idle-worker eviction cannot interrupt
+                    // a detached build or any of its joined callers.
+                    let _producer_lease=cold_prepare().await?;
                     COLD_STARTED.fetch_add(1,Relaxed);
                     local.acquire_cold(target).await
                 }.await.map(|tile|Arc::new(Publication{digest:hash(&tile.encoded.bytes),size:tile.encoded.bytes.len(),first:std::sync::Mutex::new(Some(tile))})).map_err(|e:anyhow::Error|Arc::<str>::from(e.to_string()));
@@ -365,7 +368,7 @@ mod flight_tests{
         // Hold both global cold SQL permits. The warm read must not acquire
         // either, require a Unix socket or enter the cold coordination map.
         let first=cold_permit().await.unwrap();let second=cold_permit().await.unwrap();
-        let tile=tokio::time::timeout(Duration::from_secs(1),cache.acquire_with(target,||async{panic!("warm proof started cold manager")})).await.unwrap().unwrap();
+        let tile=tokio::time::timeout(Duration::from_secs(1),cache.acquire_with(target,||async{Err::<(),_>(anyhow::anyhow!("warm proof started cold manager"))})).await.unwrap().unwrap();
         assert_eq!(tile.encoded.anchor,anchor);assert_eq!(tile.encoded.bytes,bytes);
         let mut corrupt=bytes.clone();corrupt[0]^=1;std::fs::write(dir.join("5000"),corrupt).unwrap();
         let error=tokio::time::timeout(Duration::from_secs(1),cache.acquire(target)).await.unwrap().err().unwrap();
@@ -390,7 +393,7 @@ mod flight_tests{
                 cache.acquire_with(target,move||async move{
                     counter.fetch_add(1,Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_millis(250)).await;
-                    anyhow::bail!("fixture worker unavailable")
+                    Err::<(),_>(anyhow::anyhow!("fixture worker unavailable"))
                 }).await.err().unwrap().to_string()
             }));
         }

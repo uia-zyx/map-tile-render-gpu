@@ -61,7 +61,34 @@ fn probe(app:&Shared,r:&ActivateRequest)->Result<Tile>{
  Tile::new(z,(((xy[0]+origin)/(2.*origin)*n).floor().clamp(0.,n-1.)) as u32,(((origin-xy[1])/(2.*origin)*n).floor().clamp(0.,n-1.)) as u32)
 }
 #[cfg(target_os="linux")]
-struct Worker{child:Child,project:String}
+use std::sync::atomic::{AtomicU64,AtomicUsize,Ordering};
+#[cfg(target_os="linux")]
+static WORKER_CLOCK:AtomicU64=AtomicU64::new(1);
+#[cfg(target_os="linux")]
+#[derive(Default)]
+struct LeaseState{active:AtomicUsize,last_used:AtomicU64}
+#[cfg(target_os="linux")]
+impl LeaseState{
+ fn acquire(self:&Arc<Self>,started:bool)->WorkerLease{
+  self.active.fetch_add(1,Ordering::AcqRel);self.last_used.store(WORKER_CLOCK.fetch_add(1,Ordering::Relaxed),Ordering::Release);
+  WorkerLease{state:Some(self.clone()),started}
+ }
+ fn idle_tick(&self)->Option<u64>{(self.active.load(Ordering::Acquire)==0).then(||self.last_used.load(Ordering::Acquire))}
+}
+#[cfg(target_os="linux")]
+pub(in crate::server) struct WorkerLease{state:Option<Arc<LeaseState>>,started:bool}
+#[cfg(target_os="linux")]
+impl Drop for WorkerLease{
+ fn drop(&mut self){if let Some(state)=&self.state{
+  state.last_used.store(WORKER_CLOCK.fetch_add(1,Ordering::Relaxed),Ordering::Release);state.active.fetch_sub(1,Ordering::AcqRel);
+ }}
+}
+#[cfg(target_os="linux")]
+fn oldest_idle<'a>(states:impl Iterator<Item=(&'a String,&'a Arc<LeaseState>)>)->Option<String>{
+ states.filter_map(|(name,state)|state.idle_tick().map(|tick|(tick,name))).min().map(|(_,name)|name.clone())
+}
+#[cfg(target_os="linux")]
+struct Worker{child:Child,project:String,lease:Arc<LeaseState>}
 #[cfg(target_os="linux")]
 static WORKERS:OnceLock<AsyncMutex<BTreeMap<String,Worker>>>=OnceLock::new();
 #[cfg(target_os="linux")]
@@ -88,16 +115,22 @@ async fn stop_owned(worker:&mut Worker){
  if tokio::time::timeout(Duration::from_secs(15),worker.child.wait()).await.is_err(){let _=worker.child.kill().await;}
 }
 #[cfg(target_os="linux")]
-async fn ensure_worker(project:&str,map:&str,cap:u8,export:&Path,cache:&Path,socket:&Path,dsn:&str)->Result<bool>{
+async fn ensure_worker(project:&str,map:&str,cap:u8,export:&Path,cache:&Path,socket:&Path,dsn:&str)->Result<WorkerLease>{
  let mut slots=registry().lock().await;
  slots.retain(|_,w|w.child.try_wait().ok().flatten().is_none());
- if handshake(socket,map,cap).await.is_ok(){return Ok(false)}
+ if handshake(socket,map,cap).await.is_ok(){return Ok(slots.get(map).map_or(WorkerLease{state:None,started:false},|w|w.lease.acquire(false)))}
  ensure!(!slots.contains_key(map),"existing Tegola worker unavailable; restart after it exits");
- ensure!(slots.len()<worker_limit()?,"Tegola generation worker limit reached");
  let binary=PathBuf::from(std::env::var_os("MAP_TEGOLA_IPC_BINARY").context("Tegola helper not installed")?);
  ensure!(binary.is_absolute()&&binary.canonicalize()?==binary&&binary.symlink_metadata()?.is_file(),"Tegola helper must be an absolute regular executable");
  use std::os::unix::fs::PermissionsExt;ensure!(binary.metadata()?.permissions().mode()&0o111!=0,"Tegola helper not executable");
- let n=workers()?;let url=uri(dsn,n)?;
+ let n=workers()?;let url=uri(dsn,n)?;let limit=worker_limit()?;
+ // A project may remain active while its idle owned process is evicted;
+ // verified disk bytes remain immutable and the next cold miss restarts it.
+ // Under registry lock no new lease can race this idle selection.
+ while slots.len()>=limit{
+  let victim=oldest_idle(slots.iter().map(|(key,w)|(key,&w.lease))).context("all Tegola generation workers busy")?;
+  if let Some(mut idle)=slots.remove(&victim){stop_owned(&mut idle).await;}
+ }
  let mut command=Command::new(binary);command.arg("--export").arg(export).arg("--socket").arg(socket).arg("--workers").arg(n.to_string())
     .env_clear().env("TEGOLA_PG_URI",url).env("TEGOLA_CACHE_PATH",cache)
     .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
@@ -105,17 +138,17 @@ async fn ensure_worker(project:&str,map:&str,cap:u8,export:&Path,cache:&Path,soc
  let parent=std::process::id() as i32;
  unsafe{command.pre_exec(move||{if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGTERM)!=0||libc::getppid()!=parent{return Err(std::io::Error::other("Tegola parent lifetime unavailable"))}Ok(())});}
  let child=command.spawn()?;
- let mut w=Worker{child,project:project.into()};
+ let mut w=Worker{child,project:project.into(),lease:Arc::new(LeaseState::default())};
  let alive=tokio::time::timeout(Duration::from_secs(25),async{
   loop{if w.child.try_wait()?.is_some(){bail!("Tegola helper exited during initialization")}
    if handshake(socket,map,cap).await.is_ok(){return Ok(())}
    tokio::time::sleep(Duration::from_millis(150)).await;
   }
  }).await;
- match alive{Ok(Ok(()))=>{slots.insert(map.into(),w);Ok(true)},_=>{stop_owned(&mut w).await;bail!("Tegola helper failed readiness; existing active generation untouched")}}
+ match alive{Ok(Ok(()))=>{let lease=w.lease.acquire(true);slots.insert(map.into(),w);Ok(lease)},_=>{stop_owned(&mut w).await;bail!("Tegola helper failed readiness; existing active generation untouched")}}
 }
 #[cfg(target_os="linux")]
-pub(in crate::server) async fn ensure_active_worker(project:&str,map:&str,cap:u8,dsn:&str,style_revision:&str,data_revision:&str)->Result<()> {
+pub(in crate::server) async fn ensure_active_worker(project:&str,map:&str,cap:u8,dsn:&str,style_revision:&str,data_revision:&str)->Result<WorkerLease> {
  ensure!(std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1"),"managed Tegola worker activation disabled");
  let parent=private_root()?.join(project);
  let active:Value=serde_json::from_slice(&read_pointer(&parent.join("active.json"))?.context("generation no longer active")?)?;
@@ -123,15 +156,21 @@ pub(in crate::server) async fn ensure_active_worker(project:&str,map:&str,cap:u8
  let export=parent.join(map);private_dir(&export)?;
  let cache=env_root("MAP_TEGOLA_CACHE_ROOT")?;let ipc=env_root("MAP_TEGOLA_IPC_ROOT")?;
  let socket=ipc.join(format!("{map}.sock"));
- ensure_worker(project,map,cap,&export,&cache,&socket,dsn).await?;Ok(())
+ ensure_worker(project,map,cap,&export,&cache,&socket,dsn).await
 }
 #[cfg(target_os="linux")]
 async fn retire(project:String,map:String,pointer:PathBuf){
  tokio::time::sleep(Duration::from_secs(30)).await;
- let same=read_pointer(&pointer).ok().flatten().and_then(|b|serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v|v["map"]==map);
- if same{return}
- let mut slots=registry().lock().await;
- if slots.get(&map).is_some_and(|w|w.project==project){if let Some(mut w)=slots.remove(&map){stop_owned(&mut w).await;}}
+ for _ in 0..4{
+  let same=read_pointer(&pointer).ok().flatten().and_then(|b|serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v|v["map"]==map);
+  if same{return}
+  let mut slots=registry().lock().await;
+  let Some(w)=slots.get(&map)else{return};if w.project!=project{return}
+  if w.lease.idle_tick().is_some(){if let Some(mut w)=slots.remove(&map){stop_owned(&mut w).await;}return}
+  drop(slots);tokio::time::sleep(Duration::from_secs(10)).await;
+ }
+ // An unusually long in-flight build is never killed here. Its process
+ // becomes an ordinary idle LRU candidate when its final lease drops.
 }
 fn read_pointer(path:&Path)->Result<Option<Vec<u8>>>{
  match path.symlink_metadata(){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Err(e)=>Err(e.into()),Ok(m)=>{ensure!(m.is_file()&&m.len()<=4096,"invalid active Tegola pointer");let mut bytes=Vec::new();std::fs::File::open(path)?.take(4097).read_to_end(&mut bytes)?;let after=path.symlink_metadata()?;ensure!(after.is_file()&&bytes.len() as u64==m.len()&&after.len()==m.len()&&after.modified()?==m.modified()?,"active pointer changed during read");Ok(Some(bytes))}}
@@ -156,16 +195,17 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  let data=source["data_revision"].as_str().context("missing data revision")?;
  ensure!(active["project"]==project&&active["data_revision"]==data&&bindings["map"]==map&&bindings["style_revision"]==old&&manifest["map"]==map,"binding identity mismatch");
  let mut groups=BTreeMap::new();for v in source["layers"].as_array().context("missing source layers")?{
- let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?};groups.insert(g.id.clone(),g);
+ let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?};groups.insert(g.id.clone(),g);
  }
  let mut leaves=BTreeMap::new();let mut paint=vec![];let mut unsupported=vec![];let mut fidelity=vec![];let policy=public_fields()?;
  for (idx,l) in app.layers.iter().enumerate(){
  if l.dsn.is_none(){if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:"non_tegola_source"})}continue;}
- if l.catalog_leaf.is_none()||l.overlay.is_some()||l.cfg.postgis_simplify_m.is_some(){return Ok(false)}
+ if l.catalog_leaf.is_none()||l.overlay.is_some(){return Ok(false)}
  if source_cache::managed_regional_source(l).is_some(){if source_cache::managed_regional_generation(l).as_deref()!=Some(data){return Ok(false)}}else if external_revisions()?.get(l.catalog_leaf.as_ref().unwrap().source_id()).map(String::as_str)!=Some(data){return Ok(false)}
  let v=&bindings["leaves"][&l.cfg.id];let Some(identity)=app.source_identities[idx] else{return Ok(false)};
  if v["source_identity"]!=hex(&identity.source)||v["filter_identity"]!=hex(&identity.filter){return Ok(false)}
  let Some(g)=groups.values().find(|g|v["source_layer"]==g.name) else{return Ok(false)};
+ let Ok(zoom_policy)=source_zoom_policy(l,&l.cfg.style,native_kind(&g.geometry_type),cap)else{return Ok(false)};if zoom_policy!=g.source_zoom_policy{return Ok(false)}
  if source_cache::managed_regional_source(l).is_none()&&!g.fields.is_empty()&&!policy.get(&format!("project/{project}/{}",l.cfg.id)).is_some_and(|a|g.fields.keys().all(|f|a.contains(f))){return Ok(false)}
  let spec=MvtLayerSpec{name:g.name.clone(),fields:g.fields.clone(),filter:None};
  if let Some(p)=&g.projection{if p.supports(&spec,&l.cfg.style).is_err(){return Ok(false)}}else{let Ok(required)=mvt_required_fields(&l.cfg.style)else{return Ok(false)};if required.iter().any(|f|!g.fields.contains_key(f)){return Ok(false)}}
@@ -209,11 +249,13 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
  let socket=ipc.join(format!("{}.sock",b.map));
  let dsn=app.layers.iter().find_map(|l|l.dsn.as_deref()).ok_or_else(||bad("saved PostGIS source unavailable"))?;
  let native=TegolaProjectCache::open(&export.join("export.json"),&cache,&socket).map_err(|_|bad("compiled manifest failed native validation"))?;
- let started=if r.offline_only{false}else{ensure_worker(&k,&b.map,r.cache_maxzoom,&export,&cache,&socket,dsn).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"Tegola worker readiness failed; previous generation unchanged".into()))?};
- let checked=if r.offline_only{native.read_ready(tile).and_then(|v|v.context("offline readiness tile missing"))}else{native.acquire(tile).await};
- let checked=match checked{Ok(v)=>v,Err(_)=>{if started{let mut slots=registry().lock().await;if let Some(mut w)=slots.remove(&b.map){stop_owned(&mut w).await;}}return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY,"Tegola readiness tile exceeded profile or is unavailable; previous generation unchanged".into()))}};
+ let lease=if r.offline_only{None}else{Some(ensure_worker(&k,&b.map,r.cache_maxzoom,&export,&cache,&socket,dsn).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"Tegola worker readiness failed; previous generation unchanged".into()))?)};
+ let started=lease.as_ref().is_some_and(|lease|lease.started);
+ let checked=if r.offline_only{native.read_ready_async(tile).await.and_then(|v|v.context("offline readiness tile missing"))}else{native.acquire(tile).await};
+ let checked=match checked{Ok(v)=>v,Err(_)=>{drop(lease);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY,"Tegola readiness tile exceeded profile or is unavailable; previous generation unchanged".into()))}};
  let bytes=checked.encoded().bytes.len();let digest=hex(&Sha256::digest(&checked.encoded().bytes));
- if checked.into_validated(&native).is_err(){if started{let mut slots=registry().lock().await;if let Some(mut w)=slots.remove(&b.map){stop_owned(&mut w).await;}}return Err(bad("Tegola readiness decode failed"))}
+ if checked.into_validated(&native).is_err(){drop(lease);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(bad("Tegola readiness decode failed"))}
+ drop(lease);
  let mut lock=s.snapshots.lock().await;
  if s.store.active_revision(&k).map_err(fail)?.as_deref()!=Some(r.revision.as_str())||read_pointer(&pointer).map_err(|_|bad("active pointer unavailable"))?!=original{
   drop(lock);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(revision_conflict())
@@ -247,6 +289,17 @@ pub(in super::super) async fn activate(State(_s):State<Service>,AxPath(_k):AxPat
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[cfg(target_os="linux")]
+ #[test]
+ fn idle_worker_lru_excludes_inflight_leases(){
+  let a=Arc::new(LeaseState::default());let b=Arc::new(LeaseState::default());let c=Arc::new(LeaseState::default());
+  let keys=BTreeMap::from([("a".into(),a.clone()),("b".into(),b.clone()),("c".into(),c.clone())]);
+  drop(a.acquire(false));drop(b.acquire(false));let c1=c.acquire(false);let c2=c.acquire(false);
+  assert_eq!(oldest_idle(keys.iter()),Some("a".into()));
+  let a1=a.acquire(false);assert_eq!(oldest_idle(keys.iter()),Some("b".into()));let b1=b.acquire(false);assert_eq!(oldest_idle(keys.iter()),None);
+  drop(c1);assert_eq!(oldest_idle(keys.iter()),None);drop(c2);assert_eq!(oldest_idle(keys.iter()),Some("c".into()));
+  drop(a1);drop(b1);assert_eq!(oldest_idle(keys.iter()),Some("c".into()));
+ }
  #[test]
  fn trusted_keyword_dsn_uri_preserves_identity_and_escapes_password(){
   let value=uri("host=127.0.0.1 port=55432 dbname='map test' user=map_reader password='a b%+/?' sslmode=disable",4).unwrap();

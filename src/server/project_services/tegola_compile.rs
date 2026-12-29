@@ -22,7 +22,36 @@ struct Issue {id:String,reason:&'static str}
 #[derive(Clone,Debug,Serialize)]
 struct Leaf {source_layer:String,source_identity:String,filter_identity:String}
 #[derive(Clone,PartialEq)]
-struct Group {id:String,name:String,sql:String,geometry_type:String,fields:BTreeMap<String,String>,filter:Option<FilterExpr>,projection:Option<NativeMvtProjection>}
+struct Group {id:String,name:String,sql:String,geometry_type:String,fields:BTreeMap<String,String>,filter:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>}
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server) struct SourceZoomPolicy {rules:Vec<SourceZoomRule>}
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceZoomRule {simplify_m:f64,min_extent:f64}
+/// Exact existing native source selection schedule, restricted to an attested
+/// managed 3857 overview whose visible output zoom always equals actual XYZ.
+/// Geometry quantization/clipping is still a separate fidelity limitation.
+pub(in crate::server) fn source_zoom_policy(l:&Layer,style:&Style,kind:MvtGeometryKind,cap:u8)->Result<Option<SourceZoomPolicy>>{
+ let Some(_)=l.cfg.postgis_simplify_m else{return Ok(None)};
+ ensure!(source_cache::managed_regional_generation(l).is_some()&&l.overlay.is_none()&&style.spatial_mask.is_none()&&l.cfg.max_zoom<=cap&&cap<=22&&kind!=MvtGeometryKind::Point,"source simplification requires actual managed XYZ and homogeneous geometry");
+ let mut rules=Vec::new();for z in 0..=cap{
+  let simplify=source_cache::overview_effective_simplification(l,style,z).context("source simplification unavailable")?;
+  let min_extent=source_cache::overview_bbox_threshold(style,z,Some(simplify)).map_or(0.,|extent|if kind==MvtGeometryKind::Polygon{extent.polygon_area_m2}else{extent.line_diagonal_sq_m2});
+  ensure!(simplify.is_finite()&&simplify>0.&&simplify<=1000.&&min_extent.is_finite()&&min_extent>=0.,"invalid source zoom rule");
+  rules.push(SourceZoomRule{simplify_m:simplify,min_extent});
+ }
+ Ok(Some(SourceZoomPolicy{rules}))
+}
+impl SourceZoomPolicy{
+ fn sql_case(&self,value:fn(&SourceZoomRule)->f64)->Result<String>{
+  ensure!((1..=23).contains(&self.rules.len()),"invalid source zoom policy size");
+  let mut out=String::from("CASE !Z!");for (z,rule) in self.rules.iter().enumerate(){let v=value(rule);ensure!(v.is_finite()&&v>=0.,"invalid source zoom number");out.push_str(&format!(" WHEN {z} THEN {v}"));}
+  // Valid actual XYZ always matches an arm. NULL is fail-closed for any
+  // invalid producer zoom rather than substituting a finer/coarser tolerance.
+  out.push_str(" ELSE NULL END");Ok(out)
+ }
+}
 struct Bundle {map:String,data_revision:String,manifest:Value,toml:String,bindings:Value,style:Value,tilejson:Value}
 struct Plan {cache_maxzoom:u8,issues:Vec<Issue>,maplibre_unsupported:Vec<Issue>,native_fidelity_issues:Vec<Issue>,group_count:usize,postgis_leaves:usize,passthrough:Vec<String>,bundle:Option<Bundle>}
 impl Plan {
@@ -77,12 +106,14 @@ fn predicate(f:&FilterExpr,m:&TableMetadata)->Result<String>{
 }
 fn kind(s:&str)->Result<&'static str>{Ok(match s.to_ascii_uppercase().as_str(){
  "POINT"=>"Point","MULTIPOINT"=>"MultiPoint","LINESTRING"=>"LineString","MULTILINESTRING"=>"MultiLineString","POLYGON"=>"Polygon","MULTIPOLYGON"=>"MultiPolygon",_=>bail!("unsupported registered geometry")})}
-fn group_for(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>)->Result<Group>{
+fn group_for(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>)->Result<Group>{
  ensure!(matches!(m.srid,3857|4326),"unsupported source CRS");
  let geometry_type=kind(&m.geometry_type)?.to_owned();let geom=ident(&m.geometry_column)?;
  let f=f.as_ref().map(normalize).transpose()?;
  let table=format!("{}.{}",ident(&m.schema)?,ident(&m.table)?);
- let g=format!("t.{geom}");let projected=if m.srid==3857{g.clone()}else{format!("ST_Transform({g},3857)")};
+ let g=format!("t.{geom}");let projected=if let Some(policy)=&source_zoom_policy{
+  ensure!(m.srid==3857,"source zoom policy only supports native Web Mercator");format!("ST_SimplifyPreserveTopology({g},({}))",policy.sql_case(|r|r.simplify_m)?)
+ }else if m.srid==3857{g.clone()}else{format!("ST_Transform({g},3857)")};
  let bbox=if m.srid==3857{"ST_Expand(!BBOX!,!PIXEL_WIDTH!*64)".to_owned()}else{"ST_Transform(ST_Expand(!BBOX!,!PIXEL_WIDTH!*64),4326)".to_owned()};
  let mut select=Vec::new();
  for (name,typ) in &fields{
@@ -102,12 +133,23 @@ fn group_for(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr
  }
  let mut sql=format!("SELECT ST_AsMVTGeom({projected},ST_TileEnvelope(!Z!,!X!,!Y!),4096,1024,true) AS geom{} FROM {table} AS t WHERE {g} && {bbox}",if select.is_empty(){String::new()}else{format!(", {}",select.join(", "))});
  if let Some(f)=&f{sql.push_str(" AND ");sql.push_str(&predicate(f,m)?);}
+ if let Some(policy)=&source_zoom_policy{
+  // Preserve native original-geometry intersection and safe upper-bound
+  // extent filter; never simplify the indexed geometry used for membership.
+  sql.push_str(&format!(" AND ST_Intersects({g},{bbox})"));
+  if policy.rules.iter().any(|r|r.min_extent>0.){
+   let w=format!("(ST_XMax(Box3D({g}))-ST_XMin(Box3D({g})))");let h=format!("(ST_YMax(Box3D({g}))-ST_YMin(Box3D({g})))");
+   let extent=if native_kind(&geometry_type)==MvtGeometryKind::Polygon{format!("({w}*{h})")}else{format!("({w}*{w}+{h}*{h})")};
+   sql.push_str(&format!(" AND ({extent}>=({}) OR ST_XMin(Box3D({g})) < -20037500 OR ST_XMax(Box3D({g})) > 20037500)",policy.sql_case(|r|r.min_extent)?));
+  }
+  sql.push_str(&format!(" ORDER BY ST_XMin(Box3D({g})),ST_YMin(Box3D({g}))"));
+ }
  // Query identity contains only exact source selection and projection, not
  // leaf IDs, paint order, visibility, zoom or style revision.
  let mut identity=json!({"schema":m.schema,"table":m.table,"geometry":m.geometry_column,"srid":m.srid,"geometry_type":geometry_type,"fields":fields,"filter_expr":f,"sql":sql});
- if let Some(p)=&projection{identity["native_projection"]=serde_json::to_value(p)?;}
+ if let Some(p)=&projection{identity["native_projection"]=serde_json::to_value(p)?;}if let Some(p)=&source_zoom_policy{identity["source_zoom_policy"]=serde_json::to_value(p)?;}
  let id=format!("q_{}",&digest(&identity)?[..24]);let name=format!("l_{}",hex(id.as_bytes()));
- Ok(Group{id,name,sql,geometry_type,fields,filter:f,projection})
+ Ok(Group{id,name,sql,geometry_type,fields,filter:f,projection,source_zoom_policy})
 }
 fn external_revisions()->Result<BTreeMap<String,String>>{
  let raw=std::env::var("MAP_TEGOLA_EXTERNAL_REVISIONS_JSON").unwrap_or_else(|_|"{}".into());ensure!(raw.len()<=16*1024,"revision policy too large");
@@ -166,7 +208,7 @@ fn paint_for(l:&Layer,g:&Group)->Vec<Value>{
 fn q(s:&str)->String{serde_json::to_string(s).expect("TOML safe string")}
 fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTreeMap<String,Group>,leaves:&BTreeMap<String,Leaf>,paint:Vec<Value>,unsupported:&[Issue],native_fidelity:&[Issue])->Result<Bundle>{
  let cap=req.cache_maxzoom;
- let layers=groups.values().map(|g|{let mut layer=json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter});if let Some(p)=&g.projection{layer["native_projection"]=json!(p);}layer}).collect::<Vec<_>>();
+ let layers=groups.values().map(|g|{let mut layer=json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter});if let Some(p)=&g.projection{layer["native_projection"]=json!(p);}if let Some(p)=&g.source_zoom_policy{layer["source_zoom_policy"]=json!(p);}layer}).collect::<Vec<_>>();
  let source=json!({"project":project,"source_id":scope,"data_revision":data_revision,"cap":cap,"layers":layers,"validation_profile":"rust-native-mvt-v1","anchor_policy":{"logical_region_zoom":14,"physical_maxzoom":cap,"addressing":"sparse_actual_xyz"},
    "consumer_limits":{"compressed_bytes":2097152,"expanded_bytes":8388608,"features":20000,"vertices_per_layer":250000,"command_varints":750000,"tags":500000,"decoded_layer_bytes":8388608,"decoded_project_bytes":33554432}});
  let map=format!("rms_{}",&digest(&source)?[..24]);
@@ -195,7 +237,6 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   if !matches!(l.cfg.kind,Kind::Postgis){plan.passthrough.push(l.cfg.id.clone());if l.cfg.visible&&l.cfg.opacity>0.{plan.maplibre_unsupported.push(Issue{id:l.cfg.id.clone(),reason:"non_tegola_source"});}continue;}
   plan.postgis_leaves+=1;
   if l.catalog_leaf.is_none()||l.dsn.is_none()||l.overlay.is_some(){plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"unbound_or_overlay_source"});continue}
-  if l.cfg.postgis_simplify_m.is_some(){plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"source_simplification_depends_on_actual_zoom"});continue}
   candidates.push((idx,l));
  }
  ensure!(plan.postgis_leaves<=MAX_LEAVES,"project leaf profile exceeds limit");
@@ -224,11 +265,13 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   }
   let (m,d)=metadata.get(&meta_key).unwrap();
   if *d!=2||!matches!(m.srid,3857|4326)||kind(&m.geometry_type).is_err(){plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"unsupported_crs_dimension_or_geometry"});continue}
+  let source_policy=if m.srid==3857{source_zoom_policy(l,&l.cfg.style,native_kind(kind(&m.geometry_type)?),req.cache_maxzoom)}else if l.cfg.postgis_simplify_m.is_none(){Ok(None)}else{Err(anyhow::anyhow!("source simplification CRS not supported"))};
+  let Ok(source_policy)=source_policy else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"source_simplification_depends_on_actual_zoom"});continue};
   let buffer_ok=(l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::scale_visibility::xyz(*z))).all(|z|l.cfg.style.query_padding_for_zoom(z)<=64.*2f64.powi(i32::from(z.saturating_sub(req.cache_maxzoom))));
   if !buffer_ok{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"style_search_buffer_exceeds_tegola_anchor"});continue}
   let allow=policy.get(&format!("project/{project}/{}",l.cfg.id));
   let Ok((fields,projection))=fields_for(&l.cfg.style,m,allow,managed.is_some())else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"native_style_or_public_fields_unsupported"});continue};
-  let Ok(group)=group_for(m,fields,b.filter.clone(),projection)else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_unsupported"});continue};
+  let Ok(group)=group_for(m,fields,b.filter.clone(),projection,source_policy)else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_unsupported"});continue};
   for reason in mvt_native_geometry_issues(&l.cfg.style,native_kind(&group.geometry_type)){plan.native_fidelity_issues.push(Issue{id:l.cfg.id.clone(),reason});}
   let identity=app.source_identities[idx].context("missing saved source identity")?;
   leaves.insert(l.cfg.id.clone(),Leaf{source_layer:group.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter)});
@@ -308,7 +351,7 @@ mod tests{
  fn deterministic_query_groups_and_paint_independence(){
   let mut groups=BTreeMap::new();let mut leaves=BTreeMap::new();
   for i in 0..43{
-   let g=group_for(&m(&format!("table_{}",i%3)),BTreeMap::new(),None,None).unwrap();
+   let g=group_for(&m(&format!("table_{}",i%3)),BTreeMap::new(),None,None,None).unwrap();
    leaves.insert(format!("leaf-{i}"),Leaf{source_layer:g.name.clone(),source_identity:"a".repeat(64),filter_identity:"b".repeat(64)});
    groups.insert(g.id.clone(),g);
   }
@@ -339,7 +382,7 @@ mod tests{
   let (fields,projection)=fields_for(&style,&m,None,true).unwrap();let projection=projection.unwrap();
   assert!(fields.contains_key("tags.highway")&&fields.contains_key("tags.name")&&!fields.contains_key("tags")&&projection.missing_fields.contains("highway"));
   let filter=serde_json::from_value(json!({"op":"eq","column":"kind","value":"road"})).unwrap();
-  let g=group_for(&m,fields,Some(filter),Some(projection)).unwrap();
+  let g=group_for(&m,fields,Some(filter),Some(projection),None).unwrap();
   let anchor=Tile::new(14,5000,5000).unwrap();let sql=g.sql.replace("!Z!","14").replace("!X!","5000").replace("!Y!","5000").replace("!BBOX!","ST_TileEnvelope(14,5000,5000)").replace("!PIXEL_WIDTH!","9.5546285356");
   let bytes:Vec<u8>=tx.query_one(&format!("SELECT ST_AsMVT(q,$1,4096,'geom') FROM ({sql}) q"),&[&g.name]).await.unwrap().get(0);assert!(!bytes.is_empty());tx.commit().await.unwrap();drop(client);connection.await.unwrap();
   let src=MvtSourceTile::from_bytes(anchor,&bytes).unwrap();let raw=src.decode_layer(&MvtLayerSpec{name:g.name.clone(),fields:g.fields.clone(),filter:None}).unwrap();
@@ -360,11 +403,42 @@ mod tests{
   conf["renderer"]=json!("cpu");for t in conf["catalog"]["sources"][0]["tables"].as_array_mut().unwrap(){t["schema"]=json!(schema);}
   conf["layers"].as_array_mut().unwrap().retain(|l|l["path"].as_str().is_none_or(|p|!p.starts_with("data/")));
   std::fs::copy(root.join("examples/paper-background.geojson"),td.path().join("paper-background.geojson")).unwrap();let config=td.path().join("config.json");std::fs::write(&config,serde_json::to_vec(&conf).unwrap()).unwrap();
-  let base=Arc::new(App::new(&config).await.unwrap());let store=ProjectStore::new(Some(td.path().join("projects"))).unwrap();let router=super::super::router(store.clone(),base);
+  let base=Arc::new(App::new(&config).await.unwrap());
+  // The actual stock overview-forest layer has source simplification and
+  // extent culling. Compare its compiled actual-Z SQL to independent direct
+  // PostGIS source selection at 7/8/10 (not an encoded round-trip oracle).
+  let overview=base.layers.iter().find(|l|l.cfg.id=="overview-forest").expect("stock forest overview");
+  let (mut client,conn)=tokio_postgres::connect(&dsn,NoTls).await.unwrap();let connection=tokio::spawn(async move{conn.await.unwrap()});
+  let tx=client.build_transaction().read_only(true).start().await.unwrap();
+  let m=catalog::inspect_table(&tx,&overview.catalog_leaf.as_ref().unwrap().table).await.unwrap();
+  let policy=source_zoom_policy(overview,&overview.cfg.style,MvtGeometryKind::Polygon,14).unwrap().unwrap();
+  assert!(source_zoom_policy(overview,&overview.cfg.style,MvtGeometryKind::Polygon,8).is_err(),"source simplification must not overzoom");
+  let mut paint_style=overview.cfg.style.clone();paint_style.fill=[0.1,0.2,0.3,1.];assert_eq!(source_zoom_policy(overview,&paint_style,MvtGeometryKind::Polygon,14).unwrap(),Some(policy.clone()));
+  let mut changed_style=paint_style.clone();changed_style.generalization.as_mut().unwrap().min_polygon_bbox_px2=5.;assert_ne!(source_zoom_policy(overview,&changed_style,MvtGeometryKind::Polygon,14).unwrap(),Some(policy.clone()));
+  let allow=BTreeSet::from(["id".into()]);let (fields,projection)=fields_for(&overview.cfg.style,&m,Some(&allow),true).unwrap();
+  assert_eq!(fields,BTreeMap::from([("category".into(),"String".into()),("id".into(),"String".into())]));
+  let filter=serde_json::from_value(json!({"op":"eq","column":"kind","value":"green"})).unwrap();
+  let group=group_for(&m,fields,Some(filter),projection,Some(policy.clone())).unwrap();
+  let mut counts=vec![];
+  for z in [7u8,8,10]{
+   let x=5000>>(14-z);let y=x;let tile=Tile::new(z,x,y).unwrap();let envelope=format!("ST_TileEnvelope({z},{x},{y})");
+   let metres=map_tile_render_gpu::generalization::metres_per_px(z);let tolerance=60f64.max((0.35*metres).min(1000.));let threshold=0.95*2.*metres*metres;
+   assert_eq!(policy.rules[z as usize].simplify_m,tolerance);assert_eq!(policy.rules[z as usize].min_extent,threshold);
+   let sql=group.sql.replace("!Z!",&z.to_string()).replace("!X!",&x.to_string()).replace("!Y!",&y.to_string()).replace("!BBOX!",&envelope).replace("!PIXEL_WIDTH!",&metres.to_string());
+   let oracle=format!("SELECT ST_AsMVTGeom(ST_SimplifyPreserveTopology(t.way,{tolerance}),{envelope},4096,1024,true) geom,t.category::text AS category,t.id::text AS id FROM \"{schema}\".planet_osm_polygon t WHERE t.kind='green' AND t.way && ST_Expand({envelope},{metres}*64) AND ST_Intersects(t.way,ST_Expand({envelope},{metres}*64)) AND ((ST_XMax(Box3D(t.way))-ST_XMin(Box3D(t.way)))*(ST_YMax(Box3D(t.way))-ST_YMin(Box3D(t.way))) >= {threshold} OR ST_XMin(Box3D(t.way)) < -20037500 OR ST_XMax(Box3D(t.way)) > 20037500) ORDER BY ST_XMin(Box3D(t.way)),ST_YMin(Box3D(t.way))");
+   let run=|sql:String|format!("SELECT ST_AsMVT(q,$1,4096,'geom') FROM ({sql}) q");
+   let a:Vec<u8>=tx.query_one(&run(sql),&[&group.name]).await.unwrap().get(0);let b:Vec<u8>=tx.query_one(&run(oracle),&[&group.name]).await.unwrap().get(0);
+   assert_eq!(a,b,"exact source simplification/extent and encoded bytes differ at z{z}");
+   let spec=MvtLayerSpec{name:group.name.clone(),fields:group.fields.clone(),filter:None};let raw=MvtSourceTile::from_bytes(tile,&a).unwrap().decode_layer(&spec).unwrap();
+   let geojson::GeoJson::FeatureCollection(fc)=raw else{panic!("fixture overview collection")};let ids=fc.features.iter().map(|f|f.properties.as_ref().unwrap()["id"].as_str().unwrap()).collect::<BTreeSet<_>>();
+   assert!(ids.contains("overview-big"));if z<10{assert!(!ids.contains("overview-small"));}else{assert!(ids.contains("overview-small"));}counts.push((z,fc.features.len(),a.len()));
+  }
+  tx.commit().await.unwrap();drop(client);connection.await.unwrap();println!("TEGOLA_EXACT_OVERVIEW_SOURCE_SQL_PASS {counts:?}; paint reuse and changed source schedule fenced");
+  let store=ProjectStore::new(Some(td.path().join("projects"))).unwrap();let router=super::super::router(store.clone(),base);
   async fn call(app:&Router,method:&str,uri:&str,body:Value)->(StatusCode,Value){let res=app.clone().oneshot(HttpRequest::builder().method(method).uri(uri).header("content-type","application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();let code=res.status();let bytes=to_bytes(res.into_body(),1024*1024).await.unwrap();(code,serde_json::from_slice(&bytes).unwrap())}
   for (project,request) in [("tegola-base-schema",json!({"title":"Regional schema","clone_configured":true})),("tegola-soviet-schema",json!({"title":"Soviet schema","preset":"soviet-civil"}))]{
    let prefix=format!("/api/projects/{project}");let (st,p)=call(&router,"POST",&prefix,request).await;assert_eq!(st,StatusCode::OK,"{p}");let rev=store.active_revision(project).unwrap().unwrap();
-   for cap in [14,18,22]{let (st,p)=call(&router,"POST",&format!("{prefix}/tegola/plan"),json!({"revision":rev,"cache_maxzoom":cap})).await;assert_eq!(st,StatusCode::OK,"{p}");assert!(p["postgis_leaves"].as_u64().unwrap()>=30&&p["native_fidelity_issues"].is_array());assert!(p["compile_ready"]==true||!p["issues"].as_array().unwrap().is_empty());println!("TEGOLA_STOCK_SCHEMA_COVERAGE {project} cap{cap} {}",p);}
+   for cap in [14,18,22]{let (st,p)=call(&router,"POST",&format!("{prefix}/tegola/plan"),json!({"revision":rev,"cache_maxzoom":cap})).await;assert_eq!(st,StatusCode::OK,"{p}");assert!(p["postgis_leaves"].as_u64().unwrap()>=30&&p["native_fidelity_issues"].is_array());assert!(p["compile_ready"]==true||!p["issues"].as_array().unwrap().is_empty());assert!(!p["issues"].as_array().unwrap().iter().any(|issue|issue["reason"]=="source_simplification_depends_on_actual_zoom"),"stock overview actual XYZ must compile: {p}");println!("TEGOLA_STOCK_SCHEMA_COVERAGE {project} cap{cap} {}",p);}
   }
   println!("TEGOLA_MANAGED_PROPERTY_SQL_PASS actual readonly PostGIS MVT, authorized scalar tags, native nested restoration and strict source fidelity report");
  }

@@ -122,3 +122,31 @@ committed cache files are preserved; retired managed workers stop after a
 bounded grace interval. Windows supports ready-cache reads, not this Linux
 worker manager. The explicit approximate-preview gate remains mandatory:
 quantized source detail and full-path dash/label fidelity are not lossless.
+
+### Native managed style properties and overview source schedules
+
+The compiler projects only authorized scalar attributes. Attested managed Flex
+OSM sources can expose selected `tags.<key>` scalars in standard MVT, while the
+native reader restores the original nested tags and SQL NULL-versus-absent
+property semantics using immutable manifest metadata. Unknown attributes,
+unused values and corrupt/duplicate feature keys remain rejected; PostGIS may
+register an authorized key whose values were all SQL NULL. External sources
+still require explicit scalar-field authorization and do not inherit managed
+nested-tag permissions.
+
+Managed homogeneous EPSG:3857 overview layers with visible maximum zoom at or
+below the physical cache cap retain their existing per-output-zoom source
+simplification and safe original-geometry extent threshold. The compiler
+freezes the exact numeric schedule into `CASE !Z!` SQL and the source generation
+identity. Paint-only edits can reuse bytes only when this schedule is identical;
+source simplification is never applied using a different overzoom ancestor.
+Complete geometry, label/dash phase and collision neighborhood limitations
+remain explicit in `native_fidelity_issues` and unsupported plan entries.
+
+The persistent producer registry is a bounded idle LRU. An active project's
+idle owned helper may retire to admit another project without deleting any
+verified cache file or active pointer. Each cold flight holds an RAII producer
+lease through native validation and atomic publication, so neither eviction nor
+old-generation retirement can interrupt an in-flight build. Warm reads never
+request this lease; a later cold miss starts at most one controlled helper per
+generation. All-busy capacity fails closed rather than oversubscribing.

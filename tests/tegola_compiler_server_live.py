@@ -100,7 +100,7 @@ def run():
         # Production activation endpoint starts the persistent worker and
         # validates one real tile before publishing the pointer.
         probe_root=root/'probe';probe_root.mkdir();(probe_root/'index.html').write_text('<!doctype html><title>Preparing actual map</title>')
-        env.update(MAP_TEGOLA_ACTIVATION='1',MAP_TEGOLA_IPC_BINARY=str(GO),MAP_WEB_DIST=str(probe_root))
+        env.update(MAP_TEGOLA_ACTIVATION='1',MAP_TEGOLA_IPC_BINARY=str(GO),MAP_WEB_DIST=str(probe_root),MAP_TEGOLA_MAX_WORKERS='2')
         def sql_count():
             sql="SELECT coalesce(sum(calls),0) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='map_reader') AND query ILIKE '%ST_AsMVT%'"
             return int(subprocess.check_output(['docker','exec',CONTAINER,'psql','-XAt','-U','postgres','-d','map_test','-c',sql],text=True).strip())
@@ -185,6 +185,28 @@ def run():
                 time.sleep(.5)
             assert old_pid not in children() and len(children())==1 and old_proof.read_bytes()==old_bytes
             assert json.loads(pointer.read_bytes())['map']==moved['map']
+            # Nine additional project palettes exceed the two-process cap.
+            # Idle LRU eviction must leave all previously verified bytes and
+            # active pointers intact. Warm reads never resurrect old helpers.
+            palette_maps=[];palette_sql=sql_count()
+            for i in range(9):
+                slug=f'tegola-palette-{i}';pp='/api/projects/'+slug
+                js(base,'POST',pp,{'title':slug,'clone_configured':False})
+                new=js(base,'PUT',pp,draft)['revision']
+                activation=js(base,'POST',pp+'/tegola/activate',{'revision':new,'cache_maxzoom':14,'probe':[14,5000,5000],'allow_quantized_preview':True})
+                assert activation['active'] and len(children())<=2
+                palette_maps.append((pp,new,activation['map']))
+            assert sql_count()-palette_sql==9 and len(children())==2
+            before_warm=children();before_sql=sql_count()
+            for pp,new,map_id in palette_maps:
+                url=pp+'/tegola/tiles/14/5000/5000.pbf?'+urlencode({'map':map_id,'rev':new})
+                code,data=call(base,'GET',url);assert code==200 and data==(root/'cache'/map_id/'14'/'5000'/'5000').read_bytes()
+            assert children()==before_warm and sql_count()==before_sql
+            pp,new,map_id=palette_maps[0]
+            url=pp+'/tegola/tiles/14/5001/5000.pbf?'+urlencode({'map':map_id,'rev':new})
+            with ThreadPoolExecutor(max_workers=8) as pool:reads=list(pool.map(lambda _:call(base,'GET',url),range(8)))
+            assert all(v==reads[0] and v[0]==200 for v in reads) and len(children())==2 and sql_count()==before_sql+1
+            (OUT/'managed-worker-lru.json').write_text(json.dumps({'palette_projects':9,'worker_cap':2,'cold_sql':9,'warm_sql':0,'controlled_restart_sql':1,'active_pointers_retained':True,'worker_count':len(children())}))
             (OUT/'managed-lifecycle.json').write_text(json.dumps({'paint_map_same':True,'paint_source_sql':0,'invalid_pointer_unchanged':True,'eight_cold_calls_sql':1,'warm_after_kill_sql':0,'controlled_restart_sql':1,'replacement_probe_sql':1,'old_worker_retired':True,'old_proof_preserved':True,'new_map':moved['map']}))
         print('TEGOLA_ACTUAL_MANAGED_ACTIVATION_PASS actual probe before pointer, shared live PNG/PBF/browser, managed worker cleanup and offline restart',flush=True)
 if __name__=='__main__':run()

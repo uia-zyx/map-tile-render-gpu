@@ -7,6 +7,7 @@ use anyhow::ensure;
 use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjectTile},mvt_decode::{ancestor_tile,MvtLayerSpec}};
 use serde::Deserialize;
 use serde_json::Value;
+use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy};
 use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},io::Read,time::{Instant,Duration}};
 use tokio::sync::OnceCell;
 
@@ -32,7 +33,7 @@ struct Bindings{
 }
 pub(super) struct Runtime{
     active:Active,pointer:PathBuf,bindings_dir:PathBuf,cache:TegolaProjectCache,bindings:BTreeMap<usize,Leaf>,
-    maplibre_unsupported:bool,native_fidelity_issues:Vec<Value>,managed_layer:Option<usize>,external_source:Option<String>,
+    maplibre_unsupported:bool,native_fidelity_issues:Vec<Value>,zoom_policies:BTreeMap<usize,SourceZoomPolicy>,managed_layer:Option<usize>,external_source:Option<String>,
 }
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn safe(v:&str)->bool{!v.is_empty()&&v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'-'|b'.'))&&v!="."&&v!=".."}
@@ -68,15 +69,22 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
     let socket=local_child(&ipc_root,&[&format!("{}.sock",active.map)])?;
     let cache=TegolaProjectCache::open(&manifest,&cache_root,&socket)?;
     ensure!(cache.map()==active.map&&cache.project()==active.project&&cache.data_revision()==active.data_revision,"Tegola manifest generation mismatch");
-    let mut bindings=BTreeMap::new();let mut managed_layer=None;let mut external_source:Option<String>=None;
+    let manifest_doc:Value=read_json(&manifest,256*1024)?;
+    let encoded_groups=manifest_doc["source_manifest"]["layers"].as_array().context("missing Tegola manifest source groups")?;
+    let mut bindings=BTreeMap::new();let mut zoom_policies=BTreeMap::new();let mut managed_layer=None;let mut external_source:Option<String>=None;
     let mut groups=BTreeSet::new();
     for (idx,l) in app.layers.iter().enumerate(){
         if l.dsn.is_none(){continue;}
-        ensure!(l.catalog_leaf.is_some()&&l.overlay.is_none()&&l.cfg.postgis_simplify_m.is_none(),"Tegola active source requires supported authorized catalog leaf");
+        ensure!(l.catalog_leaf.is_some()&&l.overlay.is_none(),"Tegola active source requires supported authorized catalog leaf");
         let leaf=b.leaves.get(&l.cfg.id).context("Tegola active generation missing vector leaf")?;
         let identity=app.source_identities[idx].context("missing authorized source identity")?;
         ensure!(leaf.source_identity==hex(&identity.source)&&leaf.filter_identity==hex(&identity.filter),"Tegola source authorization identity differs");
         cache.verify_native_style(&leaf.source_layer,&l.cfg.style)?;
+        let spec=cache.specs().iter().find(|s|s.layer.name==leaf.source_layer).context("missing source specification")?;
+        let encoded=encoded_groups.iter().find(|g|g["name"]==leaf.source_layer).context("missing source policy group")?;
+        let policy:Option<SourceZoomPolicy>=encoded.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?;
+        ensure!(source_zoom_policy(l,&l.cfg.style,spec.geometry_kind,cache.maxzoom())?==policy,"Tegola source zoom schedule differs");
+        if let Some(policy)=policy{zoom_policies.insert(idx,policy);}
         // Activation includes hidden leaves. They can become visible without
         // regenerating a source layer; all raw data was explicitly authorized.
         groups.insert(leaf.source_layer.clone());bindings.insert(idx,leaf.clone());
@@ -95,7 +103,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         }
     }
     ensure!(!bindings.is_empty()&&bindings.len()==b.leaves.len()&&groups.len()==cache.specs().len(),"Tegola generation includes unbound or missing source data");
-    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,maplibre_unsupported:!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,managed_layer,external_source});
+    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,maplibre_unsupported:!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,zoom_policies,managed_layer,external_source});
     rt.verify(app)?;
     Ok(Some(rt))
 }
@@ -162,6 +170,9 @@ impl Runtime{
     }
     pub(super) async fn source(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style,memo:Option<&RequestMemo>)->Result<super::scene_cache::FetchedVector>{
         let spec=self.verify_style(idx,style)?;
+        let kind=self.cache.specs().iter().find(|s|s.layer.name==spec.name).context("missing source zoom specification")?.geometry_kind;
+        ensure!(source_zoom_policy(&app.layers[idx],style,kind,self.cache.maxzoom())?.as_ref()==self.zoom_policies.get(&idx),"Tegola source zoom schedule changed; recompile source");
+        ensure!(!self.zoom_policies.contains_key(&idx)||target.z<=self.cache.maxzoom(),"Tegola source simplification requires actual XYZ");
         let anchor=ancestor_tile(target,target.z.min(self.cache.maxzoom()))?;
         let coverage=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
         ensure!(bbox[0]>=coverage[0]&&bbox[1]>=coverage[1]&&bbox[2]<=coverage[2]&&bbox[3]<=coverage[3],"Tegola encoded parent does not cover this style search buffer");
