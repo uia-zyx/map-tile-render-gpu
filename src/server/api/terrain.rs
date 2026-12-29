@@ -661,38 +661,10 @@ async fn validate_project_dem(path:&Path) -> Result<ProjectDemMetadata> {
     let meta=info(&source).await?;
     let mut checked=project_dem_metadata(&meta)?;
     // Read every physical sample, not a min/max approximation or GDAL stored
-    // statistics. Float64 in ENVI is bounded by the validated 1M cell count.
-    // This also works for rotated/geographic source grids before metric warp.
-    let data=dir.path().join("samples.bin");
-    command("gdal_translate",&[
-        "--config".into(),"GDAL_DISABLE_READDIR_ON_OPEN".into(),"FALSE".into(),
-        "-q".into(),"-if".into(),"GTiff".into(),"-of".into(),"ENVI".into(),
-        "-ot".into(),"Float64".into(),"-co".into(),"INTERLEAVE=BSQ".into(),
-        string_path(&source)?,string_path(&data)?,
-    ]).await?;
-    let hdr=dir.path().join("samples.hdr");
-    if tokio::fs::metadata(&hdr).await.map_err(|_|failed())?.len()>64*1024 {
-        return Err(bad("DEM sample metadata exceeds limit"));
-    }
-    let hdr=tokio::fs::read_to_string(&hdr).await.map_err(|_|failed())?;
-    let field=|key:&str|hdr.lines().find_map(|line|{
-        let (k,v)=line.split_once('=')?;
-        (k.trim()==key).then_some(v.trim())
-    });
-    let big_endian=match field("byte order") {Some("0")=>false,Some("1")=>true,_=>return Err(failed())};
-    if field("data type")!=Some("5") || field("header offset")!=Some("0") || field("bands")!=Some("1")
-        || field("samples").and_then(|v|v.parse::<usize>().ok())!=Some(checked.width)
-        || field("lines").and_then(|v|v.parse::<usize>().ok())!=Some(checked.height) {
-        return Err(failed());
-    }
-    let expected=(checked.width*checked.height*8) as u64;
-    let size=tokio::fs::metadata(&data).await.map_err(|_|failed())?.len();
-    if size!=expected {return Err(failed());}
-    let bytes=tokio::fs::read(&data).await.map_err(|_|failed())?;
-    if bytes.len() as u64!=expected{return Err(failed());}
-    for chunk in bytes.chunks_exact(8){
-        let word:[u8;8]=chunk.try_into().map_err(|_|failed())?;
-        let z=if big_endian{f64::from_be_bytes(word)}else{f64::from_le_bytes(word)};
+    // statistics. The shared, validated binary reader also handles rotated
+    // and geographic source grids without changing their source transform.
+    let samples=read_binary_samples(&source,dir.path(),checked.width,checked.height).await?;
+    for z in samples.values(){
         if checked.nodata.is_some_and(|nodata|z==nodata || (z.is_nan()&&nodata.is_nan())) {continue;}
         if !(-12000.0..=10000.0).contains(&z){
             return Err(bad("DEM elevations outside supported terrestrial metre range or invalid nodata"));
@@ -792,74 +764,105 @@ impl Grid {
         ]
     }
 }
-async fn read_grid(path: &Path, xyz: &Path) -> Result<Grid> {
-    let meta = info(path).await?;
-    let (w, h) = dimensions(&meta)?;
-    let transform: [f64; 6] =
-        serde_json::from_value(meta["geoTransform"].clone()).map_err(|_| failed())?;
-    command(
-        "gdal_translate",
-        &[
-            "-q".into(),
-            "-of".into(),
-            "XYZ".into(),
-            string_path(path)?,
-            string_path(xyz)?,
-        ],
-    )
-    .await?;
-    if tokio::fs::metadata(xyz).await.map_err(|_| failed())?.len() > MAX_BYTES {
-        return Err(bad("DEM grid exceeds working size limit"));
+// GDAL emits the numeric raster as one bounded, native row-major BSQ
+// band. The header records the byte order and shape. Keep the original
+// physical sample precision and metadata, not XYZ's textual coordinates or
+// a second independent projection. The helper is private to trusted staging
+// directories: caller either copied a physical upload to an isolated input
+// folder or just generated the metric GeoTIFF itself.
+struct BinarySamples {
+    bytes: Vec<u8>,
+    big_endian: bool,
+}
+impl BinarySamples {
+    fn values(&self) -> impl Iterator<Item=f64> + '_ {
+        self.bytes.chunks_exact(8).map(move |chunk|{
+            let word:[u8;8]=chunk.try_into().expect("bounded Float64 sample");
+            if self.big_endian { f64::from_be_bytes(word) } else { f64::from_le_bytes(word) }
+        })
     }
-    let content = tokio::fs::read_to_string(xyz).await.map_err(|_| failed())?;
-    let mut values = Vec::with_capacity(w * h);
-    for line in content.lines() {
-        let mut fields = line.split_whitespace();
-        let x = fields
-            .next()
-            .and_then(|x| x.parse::<f64>().ok())
-            .ok_or_else(failed)?;
-        let y = fields
-            .next()
-            .and_then(|x| x.parse::<f64>().ok())
-            .ok_or_else(failed)?;
-        let z = fields
-            .next()
-            .and_then(|x| x.parse::<f64>().ok())
-            .ok_or_else(failed)?;
-        if values.len() >= w * h || fields.next().is_some() {
-            return Err(failed());
-        }
-        let grid = Grid {
-            w,
-            h,
-            values: Vec::new(),
-            transform,
-        };
-        let expected = grid.coord(values.len() % w, values.len() / w);
-        if (x - expected[0]).abs() > 0.01
-            || (y - expected[1]).abs() > 0.01
-            || !x.is_finite()
-            || !y.is_finite()
-        {
-            return Err(failed());
-        }
-        if Grid::valid(z) && !(-12000.0..=10000.0).contains(&z) {
-            return Err(bad(
-                "DEM elevations outside supported terrestrial metre range",
-            ));
+}
+fn envi_byte_order(header:&str,w:usize,h:usize)->Result<bool>{
+    if header.lines().next().map(str::trim)!=Some("ENVI"){return Err(failed());}
+    // Every required field must occur exactly once; reject unexpected shape,
+    // offsets, layouts or sample encodings rather than guessing.
+    let field=|key:&str|{
+        let mut found=header.lines().filter_map(|line|{
+            let (k,v)=line.split_once('=')?;
+            (k.trim()==key).then_some(v.trim())
+        });
+        let value=found.next()?;
+        if found.next().is_some(){None}else{Some(value)}
+    };
+    let big_endian=match field("byte order"){Some("0")=>false,Some("1")=>true,_=>return Err(failed())};
+    if field("data type")!=Some("5")||field("header offset")!=Some("0")||field("bands")!=Some("1")
+        ||field("interleave").is_none_or(|v|!v.eq_ignore_ascii_case("bsq"))
+        ||field("samples").and_then(|v|v.parse::<usize>().ok())!=Some(w)
+        ||field("lines").and_then(|v|v.parse::<usize>().ok())!=Some(h){
+        return Err(failed());
+    }
+    Ok(big_endian)
+}
+async fn read_staged_limited(path:&Path,limit:usize,overflow:&'static str)->Result<Vec<u8>>{
+    let input=tokio::fs::File::open(path).await.map_err(|_|failed())?;
+    if input.metadata().await.map_err(|_|failed())?.len()>limit as u64{return Err(bad(overflow));}
+    let mut data=Vec::new();
+    input.take(limit as u64+1).read_to_end(&mut data).await.map_err(|_|failed())?;
+    if data.len()>limit{return Err(bad(overflow));}
+    Ok(data)
+}
+async fn read_binary_samples(path:&Path,dir:&Path,w:usize,h:usize)->Result<BinarySamples>{
+    let cells=w.checked_mul(h).filter(|n|*n<=MAX_CELLS).ok_or_else(||bad("DEM grid exceeds working size limit"))?;
+    let expected=cells.checked_mul(8).filter(|n|*n as u64<=MAX_BYTES).ok_or_else(||bad("DEM grid exceeds working size limit"))?;
+    let data=dir.join("samples.bin");
+    // ENVI needs its own generated .hdr on reopen. The source path is in a
+    // private temporary directory and restricted to GTiff. Unlike input
+    // inspection, this step may read generated sidecars only.
+    command("gdal_translate",&[
+        "--config".into(),"GDAL_DISABLE_READDIR_ON_OPEN".into(),"FALSE".into(),
+        "-q".into(),"-if".into(),"GTiff".into(),"-of".into(),"ENVI".into(),
+        "-ot".into(),"Float64".into(),"-co".into(),"INTERLEAVE=BSQ".into(),
+        string_path(path)?,string_path(&data)?,
+    ]).await?;
+    let header=read_staged_limited(&dir.join("samples.hdr"),64*1024,"DEM sample metadata exceeds limit").await?;
+    let header=std::str::from_utf8(&header).map_err(|_|failed())?;
+    let big_endian=envi_byte_order(header,w,h)?;
+    let bytes=read_staged_limited(&data,expected,"DEM grid exceeds working size limit").await?;
+    if bytes.len()!=expected{return Err(failed());}
+    Ok(BinarySamples{bytes,big_endian})
+}
+async fn read_grid(path: &Path, dir: &Path) -> Result<Grid> {
+    let meta = info(path).await?;
+    let (w,h)=dimensions(&meta)?;
+    let transform:[f64;6]=serde_json::from_value(meta["geoTransform"].clone()).map_err(|_|failed())?;
+    // The metric warp is generated by GDAL in a north-up grid. A rotated
+    // input is rectified before this point. Validate the output orientation,
+    // elevation band, sentinel and original affine metadata before reading
+    // binary rows; the ENVI header additionally proves width/height/order.
+    if meta["driverShortName"]!="GTiff"||meta["coordinateSystem"]["wkt"].as_str().is_none_or(str::is_empty)
+        ||meta["bands"].as_array().is_none_or(|bands|bands.len()!=1)
+        ||meta["bands"][0]["type"]!="Float32"||meta["bands"][0]["noDataValue"].as_f64()!=Some(NODATA)
+        ||meta["bands"][0].get("mask").is_some_and(|m|m["flags"].as_array().is_none_or(|f|f.iter().any(|v|!matches!(v.as_str(),Some("NODATA"|"ALL_VALID")))))
+        ||transform.iter().any(|v|!v.is_finite())||transform[1]<=0.0||transform[5]>=0.0
+        ||transform[2]!=0.0||transform[4]!=0.0{
+        return Err(bad("invalid metric DEM grid"));
+    }
+    let samples=read_binary_samples(path,dir,w,h).await?;
+    let mut values=Vec::with_capacity(w*h);
+    for z in samples.values(){
+        if Grid::valid(z)&&!(-12000.0..=10000.0).contains(&z){
+            return Err(bad("DEM elevations outside supported terrestrial metre range"));
         }
         values.push(z);
     }
-    if values.len() != w * h || !values.iter().any(|&v| Grid::valid(v)) {
+    if values.len()!=w*h||!values.iter().any(|&v|Grid::valid(v)){
         return Err(bad("DEM contains no valid elevation samples"));
     }
-    Ok(Grid {
-        w,
-        h,
-        values,
-        transform,
-    })
+    let grid=Grid{w,h,values,transform};
+    if grid.coord(0,0).into_iter().chain(grid.coord(w-1,h-1)).any(|v|!v.is_finite()){
+        return Err(bad("invalid metric DEM coordinates"));
+    }
+    Ok(grid)
 }
 // Conservative bound on adjacent level crossings before allocating contour output.
 fn check_contours(grid: &Grid, interval: f64, offset: f64) -> Result<()> {
@@ -1073,8 +1076,7 @@ async fn process(dem: &Dem, r: Request, preview: bool) -> Result<TerrainOutput> 
             return Err(bad("DEM source changed while reading; retry"));
         }
     }
-    let xyz = dir.path().join("grid.xyz");
-    let grid = read_grid(&metric, &xyz).await?;
+    let grid = read_grid(&metric, dir.path()).await?;
     if r.tool==Tool::Subset {
         let bytes=tokio::fs::read(&metric).await.map_err(|_|failed())?;
         if bytes.len() as u64>MAX_BYTES{return Err(bad("DEM subset exceeds byte limit"));}
@@ -1303,6 +1305,108 @@ mod subprocess_tests {
         combined.mode = HillshadeMode::Combined;
         assert_eq!(neutral_shade(&combined), 255.0);
         assert_eq!(shade_pixel(255, 255, neutral_shade(&combined)).0[3], 0);
+    }
+
+    #[test]
+    fn envi_header_requires_exact_shape_offsets_type_interleave_and_endian(){
+        let base="ENVI\nsamples = 3\nlines = 4\nbands = 1\nheader offset = 0\ndata type = 5\ninterleave = bsq\nbyte order = 0\n";
+        assert!(!envi_byte_order(base,3,4).unwrap());
+        assert!(envi_byte_order(&base.replace("byte order = 0","byte order = 1"),3,4).unwrap());
+        for corrupt in [
+            base.replace("data type = 5","data type = 4"),
+            base.replace("header offset = 0","header offset = 8"),
+            base.replace("interleave = bsq","interleave = bil"),
+            base.replace("bands = 1","bands = 2"),
+            base.replace("byte order = 0","byte order = 3"),
+            base.replace("lines = 4","lines = 5"),
+            format!("{base}samples = 3\n"),
+        ]{assert!(envi_byte_order(&corrupt,3,4).is_err(),"{corrupt}");}
+        for big_endian in [false,true]{
+            let expected=[-999999.0,12.25,-0.0,4096.5];
+            let bytes=expected.iter().flat_map(|x:&f64|if big_endian{x.to_be_bytes()}else{x.to_le_bytes()}).collect();
+            let samples=BinarySamples{bytes,big_endian};
+            assert_eq!(samples.values().map(f64::to_bits).collect::<Vec<_>>(),expected.map(f64::to_bits));
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_reader_bounds_reject_before_unbounded_output(){
+        let dir=tempfile::tempdir().unwrap();
+        let data=dir.path().join("test.bin");
+        std::fs::write(&data,[7u8;9]).unwrap();
+        assert_eq!(read_staged_limited(&data,8,"bounded").await.unwrap_err().0,StatusCode::UNPROCESSABLE_ENTITY);
+        let exact=read_staged_limited(&data,9,"bounded").await.unwrap();
+        assert_eq!(exact,[7u8;9]);
+        // The size contract is checked before invoking GDAL, even when the path is missing.
+        assert!(matches!(read_binary_samples(&data,dir.path(),MAX_CELLS+1,1).await,Err(TerrainError(StatusCode::UNPROCESSABLE_ENTITY,_))));
+    }
+
+    #[tokio::test]
+    async fn real_binary_metric_grid_matches_independent_xyz_at_cell_limit(){
+        use std::io::{BufRead,BufReader,BufWriter,Write};
+        let available=std::process::Command::new("gdal_translate").arg("--version").output().is_ok_and(|v|v.status.success());
+        if !available {
+            assert!(std::env::var("CI").ok().as_deref()!=Some("true"),"CI requires real GDAL");
+            eprintln!("skipping real binary grid oracle: GDAL CLI unavailable");
+            return;
+        }
+        for n in [256usize,512,1000] {
+            let dir=tempfile::tempdir().unwrap();
+            let asc=dir.path().join("source.asc");
+            let metric=dir.path().join("metric.tif");
+            let xyz=dir.path().join("independent.xyz");
+            // North-up asymmetric values in exact Float32 quarter metres,
+            // including NoData and negative nonzero values: a row/column
+            // reversal, endian error or mask error fails the oracle.
+            let expected=|x:usize,y:usize|if (x*29+y*17)%773==0{NODATA}else{((x*13+y*7)%400) as f64/4.0-20.0};
+            {
+                let mut out=BufWriter::new(std::fs::File::create(&asc).unwrap());
+                writeln!(out,"ncols {n}\nnrows {n}\nxllcorner 370000.12345\nyllcorner 4840000.78901\ncellsize 12.5\nNODATA_value {NODATA}").unwrap();
+                for y in 0..n{
+                    for x in 0..n{write!(out,"{} ",expected(x,y)).unwrap();}
+                    writeln!(out).unwrap();
+                }
+                out.flush().unwrap();
+            }
+            command("gdal_translate",&[
+                "-q".into(),"-if".into(),"AAIGrid".into(),"-of".into(),"GTiff".into(),
+                "-ot".into(),"Float32".into(),"-a_srs".into(),"EPSG:32632".into(),
+                string_path(&asc).unwrap(),string_path(&metric).unwrap(),
+            ]).await.unwrap();
+            let start=Instant::now();
+            let grid=read_grid(&metric,dir.path()).await.unwrap();
+            let binary_ms=start.elapsed().as_secs_f64()*1000.0;
+            assert_eq!((grid.w,grid.h),(n,n));
+            assert_eq!(grid.values.len(),n*n);
+            assert_eq!(std::fs::metadata(dir.path().join("samples.bin")).unwrap().len(),(n*n*8) as u64);
+            // Independent historical GDAL XYZ format is only used by the
+            // test oracle. Stream it: no production text expansion, and no
+            // test allocation proportional to the textual file.
+            let start=Instant::now();
+            command("gdal_translate",&[
+                "-q".into(),"-if".into(),"GTiff".into(),"-of".into(),"XYZ".into(),
+                string_path(&metric).unwrap(),string_path(&xyz).unwrap(),
+            ]).await.unwrap();
+            let mut count=0usize;
+            for line in BufReader::new(std::fs::File::open(&xyz).unwrap()).lines(){
+                let line=line.unwrap();
+                let mut fields=line.split_whitespace();
+                let x=fields.next().unwrap().parse::<f64>().unwrap();
+                let y=fields.next().unwrap().parse::<f64>().unwrap();
+                let z=fields.next().unwrap().parse::<f64>().unwrap();
+                assert!(fields.next().is_none()&&count<n*n);
+                let (col,row)=(count%n,count/n);
+                let point=grid.coord(col,row);
+                assert!((x-point[0]).abs()<=0.01&&(y-point[1]).abs()<=0.01);
+                assert_eq!(z.to_bits(),grid.value(col,row).to_bits(),"{n} {col} {row}");
+                assert_eq!(expected(col,row).to_bits(),z.to_bits(),"{n} {col} {row}");
+                count+=1;
+            }
+            assert_eq!(count,n*n);
+            let xyz_bytes=std::fs::metadata(&xyz).unwrap().len();
+            assert!(xyz_bytes>2*(n*n*8) as u64);
+            println!("TERRAIN_BINARY_GRID_ORACLE_OK {n}x{n} cells={count} binary_bytes={} xyz_bytes={xyz_bytes} binary_ms={binary_ms:.2} xyz_ms={:.2}",n*n*8,start.elapsed().as_secs_f64()*1000.0);
+        }
     }
 
     #[tokio::test]

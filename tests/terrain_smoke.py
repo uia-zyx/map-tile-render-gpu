@@ -25,7 +25,19 @@ def fixtures(root):
     asc=root/'fixture.asc'
     asc.write_text('ncols 41\nnrows 41\nxllcorner 370000\nyllcorner 4840000\ncellsize 10\nNODATA_value -9999\n'+'\n'.join(' '.join(map(str,row)) for row in values))
     run('gdal_translate','-q','-of','GTiff','-a_srs','EPSG:32632',str(asc),str(root/'fixture.tif'))
-    registry=[{'id':'synthetic','title':'Synthetic DEM test','path':'fixture.tif','target_epsg':32632}]
+    # A legitimate 1M-cell metric DEM: decimal geotransform and varying
+    # Float32 values reveal the old XYZ text budget rejection. The gentle
+    # ramp keeps contour crossing/output limits small and intentional.
+    n=1000
+    million=root/'million.asc'
+    with million.open('w') as f:
+        f.write(f'ncols {n}\nnrows {n}\nxllcorner 370000.12345\nyllcorner 4840000.78901\ncellsize 12.5\nNODATA_value -9999\n')
+        for y in range(n):
+            f.write(' '.join('-9999' if x<5 and y<5 else f'{100+x/13.7+y/23.1:.6f}' for x in range(n))+'\n')
+    run('gdal_translate','-q','-of','GTiff','-ot','Float32','-a_srs','EPSG:32632',str(million),str(root/'million.tif'))
+    million.unlink()
+    registry=[{'id':'synthetic','title':'Synthetic DEM test','path':'fixture.tif','target_epsg':32632},
+              {'id':'million-cells','title':'Million-cell DEM test','path':'million.tif','target_epsg':32632}]
     (root/'registry.json').write_text(json.dumps(registry))
 
 def get(url,path,body=None):
@@ -122,6 +134,24 @@ def test(url):
     ]:
         code,_,data=get(url,'/terrain/derive',body)
         assert code==expected,(body,code,data)
+    # Exact same public derive endpoint, no bypass or relaxed request limit.
+    code,headers,data=get(url,'/terrain/derive',{'dem_id':'million-cells','tool':'contours','interval_m':20})
+    assert code==200 and headers.get_content_type()=='application/geo+json',(code,data[:400])
+    large=json.loads(data)['features']
+    assert large and all(abs(f['properties']['ELEV']%20)<1e-6 for f in large),len(large)
+    code,headers,data=get(url,'/terrain/derive',{'dem_id':'million-cells','tool':'slope'})
+    assert code==200 and headers.get_content_type()=='image/tiff',(code,data[:400])
+    with tempfile.TemporaryDirectory() as tmp:
+        path=Path(tmp)/'million-slope.tif';path.write_bytes(data)
+        meta=json.loads(run('gdalinfo','-json',str(path)))
+        assert meta['size']==[1000,1000] and '32632' in meta['coordinateSystem']['wkt'] and 'noDataValue' in meta['bands'][0],meta['size']
+        slope=float(run('gdallocationinfo','-valonly','-b','1',str(path),'500','500').decode().strip())
+        assert 0<slope<5,slope
+        corner=Path(tmp)/'corner.xyz'
+        run('gdal_translate','-q','-srcwin','0','0','1','1','-of','XYZ',str(path),str(corner))
+        missing=float(corner.read_text().split()[2])
+        assert missing==meta['bands'][0]['noDataValue'],(missing,meta['bands'][0]['noDataValue'])
+    print('TERRAIN_MILLION_CELL_HTTP_OK',len(large),'contours', '1000x1000 slope',slope,'NoData',missing)
     print('contours',len(contours['features']),sorted(elevations),'spots',props,'PASS')
 
 if __name__=='__main__':
