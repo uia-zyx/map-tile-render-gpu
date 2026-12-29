@@ -26,6 +26,8 @@ default = []
 ai-provider = []
 # Optional in-process GDAL source bridge; dynamically loads the installed library.
 sdk-gdal = []
+# Optional indexed native page sidecar; no lossy MVT clipping.
+packed-parent-cache = ["dep:flatgeobuf", "dep:rmp-serde", "geozero/with-geojson"]
 
 [dependencies]
 anyhow = "1"
@@ -38,6 +40,8 @@ earcutr = "0.5"
 geojson = { version = "0.24", default-features = false }
 # Ready MVT 2.1 encoder; no process or manual protobuf serialization.
 geozero = { version = "=0.15.1", default-features = false, features = ["with-mvt"] }
+flatgeobuf = { version = "=6.0.1", default-features = false, optional = true }
+rmp-serde = { version = "=1.3.0", optional = true }
 flate2 = "=1.1.11"
 fontdue = "=0.9.3"
 ttf-parser = { version = "=0.21.1", default-features = false }

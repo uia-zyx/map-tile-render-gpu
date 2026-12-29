@@ -46,6 +46,9 @@ mod source_cache;
 mod scene_cache;
 #[path = "cache/parent_vector_cache.rs"]
 mod parent_vector_cache;
+#[cfg(feature="packed-parent-cache")]
+#[path = "cache/parent_packed.rs"]
+mod parent_packed;
 #[path = "cache/parent_native_geos.rs"]
 mod parent_native_geos;
 #[path = "cache/parent_vector_disk.rs"]

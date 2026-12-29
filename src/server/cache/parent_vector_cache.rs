@@ -232,7 +232,7 @@ fn region_tiles(c:Settings,tile:Tile,primary:&Key,split:Option<&Key>,bbox:[f64;4
     if let Some(split)=split{for p in neighbors(split.parent){add(p,split.padding,true,RegionOrigin::Neighbor);}}
     out
 }
-fn native_bbox(bounds:[f64;4],srid:u8)->Option<([f64;4],f64)>{
+pub(super) fn native_bbox(bounds:[f64;4],srid:u8)->Option<([f64;4],f64)>{
     if srid==1{return Some((bounds,1e-9));}
     // Same analytic spherical Mercator as PROJ, but require a conservative
     // 1 mm clearance at every boundary before trusting the local test.
@@ -346,6 +346,16 @@ fn parse_paged_manifest(raw:&[u8])->Option<PagedManifest>{
     }
     if rows>100_000||bytes>PAGED_MAX_BYTES{return None;}Some(m)
 }
+#[cfg(feature="packed-parent-cache")]
+fn packed_page_worthwhile(page:&PagedEntry,b:[f64;4],e:f64)->bool{
+    if page.bytes<256*1024{return false;}
+    let a=page.bounds;
+    let overlap=|lo:f64,hi:f64,qlo:f64,qhi:f64|{
+        let span=hi-lo;if span<=e{return 1.;}
+        ((hi.min(qhi+e)-lo.max(qlo-e)).max(0.)/span).clamp(0.,1.)
+    };
+    overlap(a[0],a[2],b[0],b[2])*overlap(a[1],a[3],b[1],b[3])<=0.35
+}
 fn verify_paged_entry(raw:&[u8],expected:&PagedEntry,tag:u8,at:u64)->bool{
     if parent_vector_disk::source_timestamp(raw)!=Some(at)||raw.len()!=expected.bytes as usize{return false;}
     page_entry(raw).is_some_and(|(actual,p)|actual==tag&&p.rows==expected.rows&&p.bounds==expected.bounds&&p.digest==expected.digest)
@@ -439,6 +449,7 @@ impl ParentCache{
             ParentDisk::configured(c.ttl)?
         }else{None};
         if config.is_some_and(|c|c.strict){anyhow::ensure!(disk.as_ref().is_some_and(|d|d.managed_unlimited()),"strict parent policy requires managed unlimited disk");}
+        if !public&&std::env::var("MAP_POSTGIS_PARENT_PACKED").as_deref()==Ok("1"){anyhow::ensure!(cfg!(feature="packed-parent-cache")&&config.is_some_and(|c|c.strict)&&disk.as_ref().is_some_and(|d|d.packed_enabled()),"experimental packed pages require feature, strict policy and managed unlimited disk");}
         let exact_disk=if !public{ParentDisk::configured_exact()?}else{None};Ok(Self::new(budget,config,disk,exact_disk))
     }
     pub(super) fn disabled(budget:Arc<CacheBudget>)->Self{Self::new(budget,None,None,None)}
@@ -741,7 +752,9 @@ impl ParentCache{
                     state.1.len() as u32
                 };
                 let page=parent_vector_disk::page_payload_name(&prefix,&name,ordinal).ok_or_else(||anyhow::anyhow!("invalid parent page key"))?;
+                #[cfg(feature="packed-parent-cache")] let sidecar=(prefix.clone(),page.clone(),raw.clone());
                 anyhow::ensure!(store.store(prefix,revision,page,raw).await,"parent page persistence failed");
+                #[cfg(feature="packed-parent-cache")] store.store_packed_page(sidecar.0,revision,sidecar.1,entry.digest,sidecar.2).await;
                 let mut state=sink.lock().unwrap();
                 anyhow::ensure!(state.1.len()==ordinal as usize,"parent page ordinal changed");
                 state.0=Some(tag);state.2+=entry.bytes as usize;state.1.push(entry);Ok(())
@@ -776,29 +789,51 @@ impl ParentCache{
         // Only native-envelope candidate pages are loaded/decompressed.
         if disk.indexed_candidates(&key.prefix,key.revision,names.iter().map(String::as_str)).len()!=names.len(){return Err(StrictParentError::Unavailable);}
         let mut rows=Vec::new();let mut bytes=0usize;let mut proofs=0usize;let mut read_pages=0usize;
-        let trace=strict_trace();let mut disk_time=Duration::ZERO;let mut verify_time=Duration::ZERO;let mut selection_time=Duration::ZERO;let mut read_bytes=0usize;
+        let trace=strict_trace();let mut disk_time=Duration::ZERO;let mut verify_time=Duration::ZERO;let mut selection_time=Duration::ZERO;let mut read_bytes=0usize;let mut packed_pages=0usize;
         for (page,name) in m.pages.iter().zip(names){
             let a=page.bounds;
             if !complete&&(a[0]>b[2]+e||a[2]<b[0]-e||a[1]>b[3]+e||a[3]<b[1]-e){continue;}
-            let tick=trace.then(Instant::now);
-            let block=disk.lookup(key.prefix.clone(),key.revision,name).await.ok_or(StrictParentError::Unavailable)?;
-            if let Some(t)=tick{disk_time+=t.elapsed();}
-            let tick=trace.then(Instant::now);
-            if !verify_paged_entry(&block,page,m.tag,at){return Err(StrictParentError::Unavailable);}
-            if let Some(t)=tick{verify_time+=t.elapsed();}
-            let tick=trace.then(Instant::now);
-            let (selected,n)=read_rows(block.get(8..).ok_or(StrictParentError::Unavailable)?,bbox,complete,selection).ok_or(StrictParentError::Ambiguous)?;
-            proofs=proofs.saturating_add(n);read_pages+=1;read_bytes=read_bytes.saturating_add(block.len());
+            // Only selective native-envelope requests benefit from an
+            // indexed sidecar. Broad queries retain raw sequential reads.
+            // A sidecar is optional, never a reason to run child SQL.
+            #[allow(unused_mut)] let mut packed:Option<(Vec<(Vec<u8>,Feature)>,usize,usize)>=None;
+            #[cfg(feature="packed-parent-cache")]
+            if !complete&&disk.packed_enabled()&&packed_page_worthwhile(page,b,e){
+                let tick=trace.then(Instant::now);
+                let candidate=disk.lookup_packed_page(key.prefix.clone(),key.revision,name.clone(),page.digest,page.bytes,at,bbox,complete).await;
+                if let Some(t)=tick{disk_time+=t.elapsed();}
+                if let Some(candidate)=candidate{
+                    let tick=trace.then(Instant::now);
+                    if let Some((selected,n))=candidate.raw.get(8..).and_then(|raw|read_rows(raw,bbox,complete,selection)){
+                        let owned=selected.into_iter().map(|(bytes,f)|(bytes.to_vec(),f)).collect();
+                        if let Some(t)=tick{selection_time+=t.elapsed();}
+                        let tick=trace.then(Instant::now);
+                        if disk.packed_current(&key.prefix,key.revision,&name,&candidate){
+                            disk.packed_hit();packed=Some((owned,n,candidate.read_bytes as usize));
+                        }
+                        if let Some(t)=tick{verify_time+=t.elapsed();}
+                    }
+                }
+            }
+            let (selected,n,read_size)=if let Some(result)=packed{packed_pages+=1;result}else{
+                let tick=trace.then(Instant::now);
+                let block=disk.lookup(key.prefix.clone(),key.revision,name).await.ok_or(StrictParentError::Unavailable)?;
+                if let Some(t)=tick{disk_time+=t.elapsed();}
+                let tick=trace.then(Instant::now);
+                if !verify_paged_entry(&block,page,m.tag,at){return Err(StrictParentError::Unavailable);}
+                if let Some(t)=tick{verify_time+=t.elapsed();}
+                let tick=trace.then(Instant::now);
+                let (selected,n)=read_rows(block.get(8..).ok_or(StrictParentError::Unavailable)?,bbox,complete,selection).ok_or(StrictParentError::Ambiguous)?;
+                let owned=selected.into_iter().map(|(bytes,f)|(bytes.to_vec(),f)).collect::<Vec<_>>();
+                if let Some(t)=tick{selection_time+=t.elapsed();}
+                (owned,n,block.len())
+            };
+            proofs=proofs.saturating_add(n);read_pages+=1;read_bytes=read_bytes.saturating_add(read_size);
             for (encoded,feature) in selected{
                 bytes=bytes.checked_add(encoded.len()).ok_or(StrictParentError::Dense)?;
                 if rows.len()>=PAGED_CHILD_MAX_ROWS||bytes>PAGED_CHILD_MAX_BYTES{return Err(StrictParentError::Dense);}
-                // The raw row is the original canonical feature serialization
-                // used by ordinary parent selection. Keep that key rather
-                // than reserializing the decoded geometry and attributes.
-                // Copy only selected rows; release each whole page promptly.
-                rows.push((encoded.to_vec(),feature));
+                rows.push((encoded,feature));
             }
-            if let Some(t)=tick{selection_time+=t.elapsed();}
         }
         // Every source row belongs to exactly one cursor page. Do not
         // deduplicate identical legitimate rows; canonical global sort is
@@ -808,7 +843,7 @@ impl ParentCache{
         let j=GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:rows.into_iter().map(|(_,f)|f).collect(),foreign_members:None});
         let age=self.ready(key,&raw,None).ok_or(StrictParentError::Unavailable)?;
         self.geometry_proofs.fetch_add(proofs as u64,Ordering::Relaxed);self.hits.fetch_add(1,Ordering::Relaxed);
-        if trace{tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),parent_zoom=key.parent.z,padding=key.padding,pages=m.pages.len(),read_pages,bytes,read_bytes,disk_ms=super::observability::milliseconds(disk_time),verify_ms=super::observability::milliseconds(verify_time),selection_ms=super::observability::milliseconds(selection_time),order_ms=super::observability::milliseconds(order_time),"strict_parent_paged_selected");}
+        if trace{tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),parent_zoom=key.parent.z,padding=key.padding,pages=m.pages.len(),read_pages,packed_pages,bytes,read_bytes,disk_ms=super::observability::milliseconds(disk_time),verify_ms=super::observability::milliseconds(verify_time),selection_ms=super::observability::milliseconds(selection_time),order_ms=super::observability::milliseconds(order_time),"strict_parent_paged_selected");}
         Ok((j,age,raw))
     }
     async fn ready_paged(&self,base:&[Key],bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<Result<(GeoJson,Instant,Arc<Vec<u8>>),StrictParentError>>{
@@ -1299,6 +1334,34 @@ impl ParentCache{
     use super::*;
     fn block()->Arc<Vec<u8>>{let mut b=parent_vector_disk::now_ms().unwrap().to_le_bytes().to_vec();b.extend([1,0,0,0,0]);Arc::new(b)}
     fn key(prefix:String,filter:u8,revision:u64,tile:Tile)->Key{let name=parent_vector_disk::block_name(&prefix,&[filter;32],&[3;32],revision,tile);Key{prefix,name,revision,parent:tile,padding:PADDING as u16,simplification:None}}
+    #[cfg(feature="packed-parent-cache")]
+    #[test]fn experimental_packed_native_subset_exact_and_corruption_fails_closed(){
+        use std::{fs::File,io::Write};
+        let j:GeoJson=serde_json::from_value(serde_json::json!({"type":"FeatureCollection","features":[
+            {"type":"Feature","geometry":{"type":"Point","coordinates":[0.125,0.25]},"properties":{"name":"Лес","rank":9,"nested":{"a":true,"b":null},"float":0.8125},"_native_bounds":[0.125,0.25,0.125,0.25],"_native_valid":true,"_native_ewkb":null},
+            {"type":"Feature","geometry":{"type":"Point","coordinates":[2.0,2.0]},"properties":{"name":"other","rank":2},"_native_bounds":[2.0,2.0,2.0,2.0],"_native_valid":true,"_native_ewkb":null}
+        ]})).unwrap();
+        let data=sources::PostgisTileData{geojson:j,bytes:Vec::new(),native_srid:4326,native_geos:None,cacheable:true,large_budget:None};
+        let ms=parent_vector_disk::now_ms().unwrap();
+        let original=build(data,ms).unwrap();
+        let name="packed-fixture";let identity=[99;32];
+        let packed=super::super::parent_packed::encode(name,identity,&original).unwrap();
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("packed");
+        let write=|v:&[u8]|{let mut f=File::create(&path).unwrap();f.write_all(&[0;32]).unwrap();f.write_all(v).unwrap();};
+        write(&packed);
+        for (bounds,complete) in [([-0.5,-0.5,0.5,0.5],false),([-5.0,-5.0,5.0,5.0],true),([10.0,10.0,11.0,11.0],false)]{
+            let got=super::super::parent_packed::subset(File::open(&path).unwrap(),packed.len()as u64+32,name,identity,ms,bounds,complete).unwrap();
+            let a=read(&original[8..],bounds,complete,None).unwrap();
+            let b=read(&got.raw[8..],bounds,complete,None).unwrap();
+            assert_eq!(serde_json::to_vec(&a.0).unwrap(),serde_json::to_vec(&b.0).unwrap());assert_eq!(a.1,b.1);
+        }
+        let bounds=[-0.5,-0.5,0.5,0.5];
+        assert!(super::super::parent_packed::subset(File::open(&path).unwrap(),packed.len()as u64+32,name,[0;32],ms,bounds,false).is_err());
+        let mut bad=packed.clone();bad[64]^=1;write(&bad);
+        assert!(super::super::parent_packed::subset(File::open(&path).unwrap(),bad.len()as u64+32,name,identity,ms,bounds,false).is_err());
+        let mut bad=packed.clone();let n=u64::from_le_bytes(bad[24..32].try_into().unwrap())as usize;let first=bad.len()-n;bad[first]^=1;write(&bad);
+        assert!(super::super::parent_packed::subset(File::open(&path).unwrap(),bad.len()as u64+32,name,identity,ms,bounds,false).is_err());
+    }
     #[test]
     fn stored_canonical_rows_keep_typed_keys_duplicates_and_exact_order(){
         let bbox=[-1.,-1.,1.,1.];
