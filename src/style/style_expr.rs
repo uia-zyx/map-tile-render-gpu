@@ -195,6 +195,7 @@ fn present_value<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<
 }
 impl Condition {
     // MVT projections contain only explicitly selected scalar attributes.
+    pub(crate) fn native_source_input(&self)->&Input{&self.input}
     pub(crate) fn mvt_source_field(&self)->Option<(&str,bool)>{
         match &self.input{
             Input::Zoom=>None,
@@ -328,6 +329,11 @@ pub enum RulePredicate {
     Not { child: Box<RulePredicate> },
 }
 impl RulePredicate {
+    fn collect_native_inputs<'a>(&'a self,out:&mut Vec<&'a Input>){match self{
+        Self::Condition{condition}=>out.push(condition.native_source_input()),
+        Self::All{children}|Self::Any{children}=>for child in children{child.collect_native_inputs(out);},
+        Self::Not{child}=>child.collect_native_inputs(out),
+    }}
     fn validate(&self, depth:usize, count:&mut usize) -> Result<()> {
         *count+=1;
         ensure!(depth<=MAX_PREDICATE_DEPTH && *count<=MAX_PREDICATE_NODES,
@@ -386,6 +392,12 @@ impl ExpressionValue for [f32;4] {
     }
 }
 impl<T:ExpressionValue> Expression<T> {
+    fn collect_native_inputs<'a>(&'a self,out:&mut Vec<&'a Input>){match self{
+        Self::Literal{..}=>{},
+        Self::Case{branches,..}=>for branch in branches{for condition in &branch.conditions{out.push(condition.native_source_input());}},
+        Self::Rules{rules,..}=>for rule in rules{rule.predicate.collect_native_inputs(out);},
+        Self::Match{input,..}|Self::Step{input,..}|Self::Interpolate{input,..}=>out.push(input),
+    }}
     fn validate(&self,valid:impl Fn(T)->bool) -> Result<usize> {
         let rows = match self {
             Self::Literal{value} => { ensure!(valid(*value),"expression value out of range"); 1 }
@@ -503,6 +515,12 @@ pub struct StyleExpressions {
     pub opacity:Option<Expression<f64>>,
 }
 impl StyleExpressions {
+    pub(crate) fn native_source_inputs(&self)->Vec<&Input>{
+        let mut out=Vec::new();
+        for expr in [&self.fill,&self.stroke,&self.point].into_iter().flatten(){expr.collect_native_inputs(&mut out);}
+        for expr in [&self.width,&self.radius,&self.opacity].into_iter().flatten(){expr.collect_native_inputs(&mut out);}
+        out
+    }
     pub fn is_empty(&self)->bool {
         self.fill.is_none() && self.stroke.is_none() && self.point.is_none()
         && self.width.is_none() && self.radius.is_none() && self.opacity.is_none()

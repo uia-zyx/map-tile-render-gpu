@@ -4,7 +4,7 @@
 //! retain their existing source paths.
 use super::*;
 use anyhow::ensure;
-use map_tile_render_gpu::{sdk::mvt_required_fields,tegola_project_cache::{TegolaProjectCache,TegolaProjectTile},mvt_decode::{ancestor_tile,MvtLayerSpec}};
+use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjectTile},mvt_decode::{ancestor_tile,MvtLayerSpec}};
 use serde::Deserialize;
 use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},io::Read,time::{Instant,Duration}};
 use tokio::sync::OnceCell;
@@ -73,8 +73,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         let leaf=b.leaves.get(&l.cfg.id).context("Tegola active generation missing vector leaf")?;
         let identity=app.source_identities[idx].context("missing authorized source identity")?;
         ensure!(leaf.source_identity==hex(&identity.source)&&leaf.filter_identity==hex(&identity.filter),"Tegola source authorization identity differs");
-        let spec=cache.specs().iter().find(|s|s.layer.name==leaf.source_layer).context("Tegola bound source layer missing")?;
-        for field in mvt_required_fields(&l.cfg.style)?{ensure!(spec.layer.fields.contains_key(&field),"Tegola saved style uses an unselected field");}
+        cache.verify_native_style(&leaf.source_layer,&l.cfg.style)?;
         // Activation includes hidden leaves. They can become visible without
         // regenerating a source layer; all raw data was explicitly authorized.
         groups.insert(leaf.source_layer.clone());bindings.insert(idx,leaf.clone());
@@ -122,8 +121,7 @@ impl Runtime{
     pub(super) fn maxzoom(&self)->u8{self.cache.maxzoom()}
     fn verify_style(&self,idx:usize,style:&Style)->Result<&MvtLayerSpec>{
         let name=self.binding_name(idx).context("Tegola active layer not bound")?;
-        let spec=&self.cache.specs().iter().find(|s|s.layer.name==name).context("Tegola source layer missing")?.layer;
-        for field in mvt_required_fields(style)?{ensure!(spec.fields.contains_key(&field),"Tegola style uses an unselected field; recompile source");}Ok(spec)
+        self.cache.verify_native_style(name,style)
     }
     async fn acquire(&self,app:&App,target:Tile)->Result<TegolaProjectTile>{
         self.verify(app)?;
