@@ -2,7 +2,7 @@
 //! generation tombstone fences old writers and old files after refresh.
 use anyhow::{anyhow,ensure,Context,Result};
 use sha2::{Digest,Sha256};
-use std::{collections::HashMap,fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use std::{collections::HashMap,fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex,Weak,atomic::{AtomicBool,AtomicU64,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 const MAGIC:&str="Map Tile Studio: native raw parent vectors v1\n";
 const MARKER:&str=".map-parent-format";
 const LOCK:&str=".map-parent-lock";
@@ -37,6 +37,18 @@ fn owned(s:&str)->bool{s.strip_suffix(".exact.bin").or_else(||s.strip_suffix(".m
 fn revision_prefix(s:&str)->Option<&str>{s.strip_suffix(".rev").filter(|p|hex64(p))}
 fn owned_temp(s:&str)->bool{s.strip_prefix(TEMP).is_some_and(|p|p.len()==12&&p.bytes().all(|b|b.is_ascii_alphanumeric()))}
 fn checksum(name:&str,data:&[u8])->[u8;32]{let mut h=Sha256::new();h.update((name.len() as u64).to_le_bytes());h.update(name.as_bytes());h.update(data);{let value=h.finalize();let mut out=[0;32];out.copy_from_slice(&value);out}}
+/// Read exactly one bounded payload allocation. The fixed digest prefix does
+/// not need to be copied into an intermediate file-sized buffer. Verify the
+/// same complete file checksum, age and expected byte count on every read.
+fn read_payload(path:&Path,name:&str,expected:u64,ttl:Duration)->Result<Vec<u8>>{
+    ensure!((HEADER+13..=HEADER+block_limit(name)).contains(&expected),"invalid vector block size");
+    let mut f=File::open(path)?;
+    let mut digest=[0u8;32];f.read_exact(&mut digest)?;
+    let mut data=Vec::with_capacity((expected-HEADER) as usize);
+    f.take(block_limit(name)+1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64+HEADER==expected&&checksum(name,&data)==digest&&source_age(&data,ttl).is_some(),"vector block checksum/age/size");
+    Ok(data)
+}
 pub(super) fn source_prefix(project:Option<&str>,source:&[u8;32])->String{hash(&[b"parent-source-v1",if project.is_some(){b"project"}else{b"server"},project.unwrap_or_default().as_bytes(),source])}
 pub(super) fn block_name(prefix:&str,filter:&[u8;32],epoch:&[u8;32],revision:u64,tile:map_tile_render_gpu::tile::Tile)->String{
     format!("{}.{}.bin",prefix,hash(&[b"raw-native-ewkb-1200-v2",filter,epoch,&revision.to_le_bytes(),&[tile.z],&tile.x.to_le_bytes(),&tile.y.to_le_bytes()]))
@@ -82,7 +94,9 @@ impl Index{
         }
     }
 }
-pub(super) struct ParentDisk{root:PathBuf,_lock:File,quota:u64,entry_limit:usize,reserve:Option<u64>,ttl:Duration,direct:bool,direct_bytes:AtomicU64,pending_bytes:AtomicU64,index:Mutex<Index>,io:Arc<tokio::sync::Semaphore>,write_io:Arc<tokio::sync::Semaphore>,failed:AtomicBool,hits:AtomicU64,writes:AtomicU64,errors:AtomicU64,space_skips:AtomicU64,index_misses:AtomicU64}
+type ReadFlight=tokio::sync::OnceCell<Option<Arc<Vec<u8>>>>;
+#[derive(Clone,Debug,Eq,PartialEq,Hash)]struct ReadKey{prefix:String,revision:u64,name:String}
+pub(super) struct ParentDisk{root:PathBuf,_lock:File,quota:u64,entry_limit:usize,reserve:Option<u64>,ttl:Duration,direct:bool,direct_bytes:AtomicU64,pending_bytes:AtomicU64,index:Mutex<Index>,read_flights:Mutex<HashMap<ReadKey,Weak<ReadFlight>>>,read_coalesced:AtomicU64,read_bytes:AtomicU64,io:Arc<tokio::sync::Semaphore>,write_io:Arc<tokio::sync::Semaphore>,failed:AtomicBool,hits:AtomicU64,writes:AtomicU64,errors:AtomicU64,space_skips:AtomicU64,index_misses:AtomicU64}
 // Explicitly unlock at final owner drop. A concurrently forked subprocess may
 // briefly inherit the file description until exec; close alone can then leave
 // flock held even though all ParentDisk owners have finished.
@@ -126,7 +140,7 @@ impl ParentDisk{
             if m.len()<HEADER+13||m.len()>HEADER+block_limit(n)||m.modified()?.elapsed().is_ok_and(|age|age>=ttl){fs::remove_file(item.path())?;continue;}
             index.bytes=index.bytes.checked_add(m.len()).context("parent disk budget overflow")?;index.insert_file(n.to_owned(),Entry{size:m.len(),access:Instant::now(),modified:m.modified()?,source_ms:None});
         }}
-        let d=Self{root,_lock:lock,quota,entry_limit,reserve,ttl,direct,direct_bytes:AtomicU64::new(0),pending_bytes:AtomicU64::new(0),index:Mutex::new(index),io:Arc::new(tokio::sync::Semaphore::new(4)),write_io:Arc::new(tokio::sync::Semaphore::new(2)),failed:AtomicBool::new(false),hits:AtomicU64::new(0),writes:AtomicU64::new(0),errors:AtomicU64::new(0),space_skips:AtomicU64::new(0),index_misses:AtomicU64::new(0)};
+        let d=Self{root,_lock:lock,quota,entry_limit,reserve,ttl,direct,direct_bytes:AtomicU64::new(0),pending_bytes:AtomicU64::new(0),index:Mutex::new(index),read_flights:Mutex::new(HashMap::new()),read_coalesced:0.into(),read_bytes:0.into(),io:Arc::new(tokio::sync::Semaphore::new(4)),write_io:Arc::new(tokio::sync::Semaphore::new(2)),failed:AtomicBool::new(false),hits:AtomicU64::new(0),writes:AtomicU64::new(0),errors:AtomicU64::new(0),space_skips:AtomicU64::new(0),index_misses:AtomicU64::new(0)};
         {let mut i=d.index.lock().unwrap();while i.bytes>quota||i.files.len()>entry_limit{ensure!(d.evict(&mut i),"parent disk quota unavailable");}}Ok(d)
     }
     // Unlimited mode uses deterministic bounded-depth paths and no complete
@@ -158,8 +172,11 @@ impl ParentDisk{
                 if checksum(&name,&data[32..])!=data[..32]{return None;}Some(u64::from_le_bytes(data[32..].try_into().ok()?))
             },_=>None}
     }
+    fn direct_exists_hint(&self,prefix:&str,name:&str)->bool{
+        self.direct_path(prefix,name,false).ok().and_then(|p|fs::symlink_metadata(p).ok()).is_some_and(|m|m.is_file()&&!m.file_type().is_symlink()&&m.len()>=HEADER+13&&m.len()<=HEADER+block_limit(name))
+    }
     fn direct_exists(&self,prefix:&str,revision:u64,name:&str)->bool{
-        self.direct_revision(prefix)==Some(revision)&&self.direct_path(prefix,name,false).ok().and_then(|p|fs::symlink_metadata(p).ok()).is_some_and(|m|m.is_file()&&!m.file_type().is_symlink()&&m.len()>=HEADER+13&&m.len()<=HEADER+block_limit(name))
+        self.direct_revision(prefix)==Some(revision)&&self.direct_exists_hint(prefix,name)
     }
     fn direct_verified(&self,name:&str,size:u64,modified:SystemTime,source_ms:u64){
         if let Ok(mut i)=self.index.lock(){
@@ -171,11 +188,11 @@ impl ParentDisk{
     fn direct_get(&self,prefix:&str,revision:u64,name:&str)->Option<Arc<Vec<u8>>>{
         if self.direct_revision(prefix)!=Some(revision){return None;}
         let path=self.direct_path(prefix,name,false).ok()?;
-        let result=(||->Result<(Vec<u8>,u64,SystemTime,u64)>{let meta=fs::symlink_metadata(&path)?;ensure!(meta.is_file()&&!meta.file_type().is_symlink()&&meta.len()>=HEADER+13&&meta.len()<=HEADER+block_limit(name),"invalid vector block file");let mut buf=Vec::new();File::open(&path)?.take(HEADER+block_limit(name)+1).read_to_end(&mut buf)?;ensure!(buf.len() as u64==meta.len(),"vector block size");let data=&buf[32..];ensure!(checksum(name,data)==buf[..32]&&source_age(data,self.ttl_for_name(name)).is_some(),"vector block checksum/age");let modified=meta.modified()?;ensure!(fs::symlink_metadata(&path).is_ok_and(|after|after.is_file()&&!after.file_type().is_symlink()&&after.len()==meta.len()&&after.modified().ok()==Some(modified)),"vector block replaced during read");Ok((data.to_vec(),meta.len(),modified,source_timestamp(data).context("vector timestamp")?))})();
+        let result=(||->Result<(Vec<u8>,u64,SystemTime,u64)>{let meta=fs::symlink_metadata(&path)?;ensure!(meta.is_file()&&!meta.file_type().is_symlink()&&meta.len()>=HEADER+13&&meta.len()<=HEADER+block_limit(name),"invalid vector block file");let data=read_payload(&path,name,meta.len(),self.ttl_for_name(name))?;let modified=meta.modified()?;ensure!(fs::symlink_metadata(&path).is_ok_and(|after|after.is_file()&&!after.file_type().is_symlink()&&after.len()==meta.len()&&after.modified().ok()==Some(modified)),"vector block replaced during read");let ms=source_timestamp(&data).context("vector timestamp")?;Ok((data,meta.len(),modified,ms))})();
         let (data,size,modified,ms)=match result{Ok(v)=>v,Err(_)=>{self.errors.fetch_add(1,Ordering::Relaxed);return None;}};
         if self.direct_revision(prefix)!=Some(revision){return None;}
         self.direct_verified(name,size,modified,ms);
-        self.hits.fetch_add(1,Ordering::Relaxed);Some(Arc::new(data))
+        self.read_bytes.fetch_add(size,Ordering::Relaxed);self.hits.fetch_add(1,Ordering::Relaxed);Some(Arc::new(data))
     }
     fn direct_current(&self,prefix:&str,revision:u64,name:&str,source_ms:u64)->BlockState{
         if self.direct_revision(prefix)!=Some(revision){return BlockState::RevisionChanged;}
@@ -247,7 +264,15 @@ impl ParentDisk{
         !self.failed.load(Ordering::Relaxed)&&*i.revisions.get(prefix).unwrap_or(&0)==revision&&i.prefix_files.contains_key(prefix)
     }
     pub(super) fn indexed_candidates<'a>(&self,prefix:&str,revision:u64,names:impl IntoIterator<Item=&'a str>)->Vec<&'a str>{
-        if self.direct{return names.into_iter().filter(|n|self.direct_exists(prefix,revision,n)).collect();}let Ok(i)=self.index.lock()else{return vec![];};
+        if self.direct{
+            // These are hints, not admitted blocks. Read the common source
+            // revision once per batch instead of reopening it per candidate.
+            // Every eventual selected block still passes full lookup/current
+            // verification, and a concurrent refresh discards all hints.
+            if self.direct_revision(prefix)!=Some(revision){return vec![];}
+            let out=names.into_iter().filter(|n|self.direct_exists_hint(prefix,n)).collect();
+            return if self.direct_revision(prefix)==Some(revision){out}else{vec![]};
+        }let Ok(i)=self.index.lock()else{return vec![];};
         if self.failed.load(Ordering::Relaxed)||*i.revisions.get(prefix).unwrap_or(&0)!=revision{return vec![];}
         names.into_iter().filter(|name|i.files.contains_key(*name)).collect()
     }
@@ -269,7 +294,7 @@ impl ParentDisk{
         if touch{if let Some(e)=i.files.get_mut(name){e.access=Instant::now();}}
         BlockState::Current
     }
-    fn get(&self,prefix:&str,revision:u64,name:&str)->Option<Arc<Vec<u8>>>{if self.direct{return self.direct_get(prefix,revision,name);}let mut i=self.index.lock().ok()?;if self.failed.load(Ordering::Relaxed)||*i.revisions.get(prefix).unwrap_or(&0)!=revision{return None;}let e=i.files.get(name)?.clone();let result=(||->Result<(Vec<u8>,SystemTime,u64)>{let p=self.root.join(name);let meta=fs::symlink_metadata(&p)?;ensure!(meta.is_file()&&!meta.file_type().is_symlink()&&meta.len()==e.size,"invalid parent block file");let mut buf=Vec::new();File::open(p)?.take(HEADER+block_limit(name)+1).read_to_end(&mut buf)?;ensure!(buf.len() as u64==e.size&&buf.len()>32,"parent block size");let data=&buf[32..];ensure!(checksum(name,data)==buf[..32]&&source_age(data,self.ttl_for_name(name)).is_some(),"parent block checksum/age");Ok((data.to_vec(),meta.modified()?,source_timestamp(data).context("parent block timestamp")?))})();match result{Ok((data,modified,ms))=>{let e=i.files.get_mut(name)?;e.access=Instant::now();e.modified=modified;e.source_ms=Some(ms);self.hits.fetch_add(1,Ordering::Relaxed);Some(Arc::new(data))},Err(_)=>{self.errors.fetch_add(1,Ordering::Relaxed);self.delete(&mut i,name);None}}}
+    fn get(&self,prefix:&str,revision:u64,name:&str)->Option<Arc<Vec<u8>>>{if self.direct{return self.direct_get(prefix,revision,name);}let mut i=self.index.lock().ok()?;if self.failed.load(Ordering::Relaxed)||*i.revisions.get(prefix).unwrap_or(&0)!=revision{return None;}let e=i.files.get(name)?.clone();let result=(||->Result<(Vec<u8>,SystemTime,u64)>{let p=self.root.join(name);let meta=fs::symlink_metadata(&p)?;ensure!(meta.is_file()&&!meta.file_type().is_symlink()&&meta.len()==e.size,"invalid parent block file");let data=read_payload(&p,name,e.size,self.ttl_for_name(name))?;let ms=source_timestamp(&data).context("parent block timestamp")?;Ok((data,meta.modified()?,ms))})();match result{Ok((data,modified,ms))=>{let e=i.files.get_mut(name)?;e.access=Instant::now();e.modified=modified;e.source_ms=Some(ms);self.read_bytes.fetch_add(e.size,Ordering::Relaxed);self.hits.fetch_add(1,Ordering::Relaxed);Some(Arc::new(data))},Err(_)=>{self.errors.fetch_add(1,Ordering::Relaxed);self.delete(&mut i,name);None}}}
     fn put(&self,prefix:&str,revision:u64,name:&str,data:&[u8])->bool{if self.direct{return self.direct_put(prefix,revision,name,data);}let Ok(mut i)=self.index.lock()else{return false};let size=data.len() as u64+HEADER;if self.failed.load(Ordering::Relaxed)||*i.revisions.get(prefix).unwrap_or(&0)!=revision||size>HEADER+block_limit(name)||size>self.quota||source_age(data,self.ttl_for_name(name)).is_none(){return false;}if self.reserve.is_some_and(|reserve|!free_space_allows(available_bytes(&self.root),reserve,size)){self.space_skips.fetch_add(1,Ordering::Relaxed);return false;}if !self.delete(&mut i,name){return false;}while i.files.len()>=self.entry_limit||i.bytes>self.quota-size{if !self.evict(&mut i){return false;}}
         let result=(||->Result<SystemTime>{let mut f=tempfile::Builder::new().prefix(TEMP).rand_bytes(12).tempfile_in(&self.root)?;f.write_all(&checksum(name,data))?;f.write_all(data)?;f.as_file().sync_all()?;ensure!(source_age(data,self.ttl_for_name(name)).is_some(),"expired parent before commit");let modified=f.as_file().metadata()?.modified()?;f.persist_noclobber(self.root.join(name)).map_err(|_|anyhow!("parent block collision"))?;File::open(&self.root)?.sync_all()?;Ok(modified)})();match result{Ok(modified)=>{i.bytes+=size;i.insert_file(name.to_owned(),Entry{size,access:Instant::now(),modified,source_ms:source_timestamp(data)});self.writes.fetch_add(1,Ordering::Relaxed);true},Err(_)=>{self.errors.fetch_add(1,Ordering::Relaxed);self.failed.store(true,Ordering::Relaxed);false}}}
     fn invalidate(&self,prefix:&str)->Result<usize>{if self.direct{return self.direct_invalidate(prefix);}let mut i=self.index.lock().map_err(|_|anyhow!("parent cache lock"))?;ensure!(!self.failed.load(Ordering::Relaxed),"parent disk unavailable");ensure!(i.revisions.contains_key(prefix)||i.revisions.len()<MAX_REVISIONS,"parent revision cap");let revision=i.revisions.get(prefix).copied().unwrap_or(0).checked_add(1).context("parent revision overflow")?;let name=format!("{prefix}.rev");let data=revision.to_le_bytes();
@@ -277,12 +302,40 @@ impl ParentDisk{
         // cannot make the previous generation addressable on restart.
         let result=(||->Result<()>{let mut f=tempfile::Builder::new().prefix(TEMP).rand_bytes(12).tempfile_in(&self.root)?;f.write_all(&checksum(&name,&data))?;f.write_all(&data)?;f.as_file().sync_all()?;f.persist(self.root.join(name)).map_err(|_|anyhow!("parent revision commit"))?;File::open(&self.root)?.sync_all()?;Ok(())})();if let Err(e)=result{self.failed.store(true,Ordering::Relaxed);self.errors.fetch_add(1,Ordering::Relaxed);return Err(e);}i.revisions.insert(prefix.to_owned(),revision);let names=i.files.keys().filter(|n|n.starts_with(prefix)).cloned().collect::<Vec<_>>();let removed=names.iter().filter(|n|self.delete(&mut i,n)).count();ensure!(removed==names.len(),"parent revision committed; old block cleanup failed");Ok(removed)
     }
-    pub(super) async fn lookup(self:&Arc<Self>,prefix:String,revision:u64,name:String)->Option<Arc<Vec<u8>>>{if !self.lookup_indexed(&prefix,revision,&name){return None;}let disk=self.clone();let permit=disk.io.clone().acquire_owned().await.ok()?;tokio::task::spawn_blocking(move||{let _p=permit;disk.get(&prefix,revision,&name)}).await.ok().flatten()}
+    fn read_flight(&self,key:&ReadKey)->Arc<ReadFlight>{
+        let mut flights=self.read_flights.lock().unwrap();
+        flights.retain(|_,f|f.strong_count()>0);
+        if let Some(f)=flights.get(key).and_then(Weak::upgrade){
+            self.read_coalesced.fetch_add(1,Ordering::Relaxed);return f;
+        }
+        let f=Arc::new(ReadFlight::new());flights.insert(key.clone(),Arc::downgrade(&f));f
+    }
+    async fn lookup_shared(self:&Arc<Self>,prefix:String,revision:u64,name:String,defer_index:bool)->Option<Arc<Vec<u8>>>{
+        let key=ReadKey{prefix:prefix.clone(),revision,name:name.clone()};
+        let flight=self.read_flight(&key);
+        let hit=flight.get_or_init(||async {
+            let disk=self.clone();let permit=disk.io.clone().acquire_owned().await.ok()?;
+            tokio::task::spawn_blocking(move||{
+                let _p=permit;
+                if defer_index&&disk.direct&&!disk.lookup_indexed(&prefix,revision,&name){return None;}
+                disk.get(&prefix,revision,&name)
+            }).await.ok().flatten()
+        }).await.as_ref()?.clone();
+        // Waiters may resume after an edit or a refresh. All of them check
+        // the original generation, timestamp and verified file metadata.
+        let ms=source_timestamp(&hit)?;
+        if self.current(&key.prefix,revision,&key.name,ms,false)!=BlockState::Current{return None;}
+        Some(hit)
+    }
+    pub(super) async fn lookup(self:&Arc<Self>,prefix:String,revision:u64,name:String)->Option<Arc<Vec<u8>>>{
+        if !self.lookup_indexed(&prefix,revision,&name){return None;}
+        self.lookup_shared(prefix,revision,name,false).await
+    }
     pub(super) async fn store(self:&Arc<Self>,prefix:String,revision:u64,name:String,data:Arc<Vec<u8>>)->bool{let disk=self.clone();let Ok(permit)=disk.io.clone().acquire_owned().await else{return false};tokio::task::spawn_blocking(move||{let _p=permit;disk.put(&prefix,revision,&name,&data)}).await.unwrap_or(false)}
-    pub(super) async fn lookup_exact(self:&Arc<Self>,prefix:String,revision:u64,name:String)->Option<Arc<Vec<u8>>>{if !self.direct&&!self.lookup_indexed(&prefix,revision,&name){return None;}let disk=self.clone();let permit=disk.io.clone().acquire_owned().await.ok()?;tokio::task::spawn_blocking(move||{let _p=permit;if disk.direct&&!disk.lookup_indexed(&prefix,revision,&name){return None;}disk.get(&prefix,revision,&name)}).await.ok().flatten()}
+    pub(super) async fn lookup_exact(self:&Arc<Self>,prefix:String,revision:u64,name:String)->Option<Arc<Vec<u8>>>{if !self.direct&&!self.lookup_indexed(&prefix,revision,&name){return None;}self.lookup_shared(prefix,revision,name,true).await}
     pub(super) async fn store_exact(self:&Arc<Self>,prefix:String,revision:u64,name:String,data:Arc<Vec<u8>>)->bool{let disk=self.clone();let Ok(permit)=disk.write_io.clone().acquire_owned().await else{return false};tokio::task::spawn_blocking(move||{let _p=permit;disk.put(&prefix,revision,&name,&data)}).await.unwrap_or(false)}
     pub(super) async fn refresh(self:&Arc<Self>,prefix:String)->Result<usize>{let disk=self.clone();let permit=disk.io.clone().acquire_owned().await?;tokio::task::spawn_blocking(move||{let _p=permit;disk.invalidate(&prefix)}).await?}
-    pub(super) fn stats(&self)->serde_json::Value{let i=self.index.lock().unwrap();serde_json::json!({"available":!self.failed.load(Ordering::Relaxed),"entries":if self.direct{None}else{Some(i.files.len())},"bytes":if self.direct{None}else{Some(i.bytes)},"index_mode":if self.direct{"direct_sharded"}else{"bounded_lru"},"verified_metadata_entries":if self.direct{Some(i.files.len())}else{None},"session_written_bytes":self.direct_bytes.load(Ordering::Relaxed),"pending_write_bytes":self.pending_bytes.load(Ordering::Relaxed),"exact_read_workers":4,"exact_write_workers":2,"quota_bytes":if self.quota==u64::MAX{None}else{Some(self.quota)},"unlimited":self.quota==u64::MAX,"reserve_bytes":self.reserve,"available_bytes":self.reserve.and_then(|_|available_bytes(&self.root)),"space_skips":self.space_skips.load(Ordering::Relaxed),"index_misses":self.index_misses.load(Ordering::Relaxed),"max_entries":if self.direct{None}else{Some(self.entry_limit)},"hits":self.hits.load(Ordering::Relaxed),"writes":self.writes.load(Ordering::Relaxed),"errors":self.errors.load(Ordering::Relaxed)})}
+    pub(super) fn stats(&self)->serde_json::Value{let i=self.index.lock().unwrap();serde_json::json!({"available":!self.failed.load(Ordering::Relaxed),"entries":if self.direct{None}else{Some(i.files.len())},"bytes":if self.direct{None}else{Some(i.bytes)},"index_mode":if self.direct{"direct_sharded"}else{"bounded_lru"},"verified_metadata_entries":if self.direct{Some(i.files.len())}else{None},"session_written_bytes":self.direct_bytes.load(Ordering::Relaxed),"pending_write_bytes":self.pending_bytes.load(Ordering::Relaxed),"exact_read_workers":4,"exact_write_workers":2,"quota_bytes":if self.quota==u64::MAX{None}else{Some(self.quota)},"unlimited":self.quota==u64::MAX,"reserve_bytes":self.reserve,"available_bytes":self.reserve.and_then(|_|available_bytes(&self.root)),"space_skips":self.space_skips.load(Ordering::Relaxed),"index_misses":self.index_misses.load(Ordering::Relaxed),"max_entries":if self.direct{None}else{Some(self.entry_limit)},"hits":self.hits.load(Ordering::Relaxed),"read_coalesced":self.read_coalesced.load(Ordering::Relaxed),"session_read_bytes":self.read_bytes.load(Ordering::Relaxed),"writes":self.writes.load(Ordering::Relaxed),"errors":self.errors.load(Ordering::Relaxed)})}
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -304,6 +357,29 @@ impl ParentDisk{
         println!("NEGATIVE DISK INDEX PASS: 256 missing keys with all disk workers occupied, {:.3}ms, no worker acquisition",elapsed.as_secs_f64()*1000.);
     }
 
+    #[tokio::test]
+    async fn identical_concurrent_blocks_share_one_verified_disk_read(){
+        let t=tempfile::tempdir().unwrap();
+        let disk=Arc::new(ParentDisk::open_policy(t.path().join("flight"),u64::MAX,Duration::MAX,16,None).unwrap());
+        let prefix=source_prefix(Some("flight"),&[41;32]);
+        let name=exact_name(&prefix,0,"1234567890abcdef",b"key");
+        let mut data=block();data.extend(vec![7;128*1024]);let data=Arc::new(data);
+        assert!(disk.store_exact(prefix.clone(),0,name.clone(),data.clone()).await);
+        let all=disk.io.clone().acquire_many_owned(4).await.unwrap();
+        let mut jobs=Vec::new();
+        for _ in 0..8{let disk=disk.clone();let prefix=prefix.clone();let name=name.clone();jobs.push(tokio::spawn(async move{disk.lookup_exact(prefix,0,name).await}));}
+        tokio::time::timeout(Duration::from_secs(2),async{
+            while disk.read_coalesced.load(Ordering::Relaxed)<7{tokio::task::yield_now().await;}
+        }).await.expect("all readers joined the same flight");
+        drop(all);
+        let mut results=Vec::new();for job in jobs{results.push(job.await.unwrap().unwrap());}
+        assert!(results.iter().all(|v|Arc::ptr_eq(v,&results[0])&&v.as_slice()==data.as_slice()));
+        assert_eq!(disk.hits.load(Ordering::Relaxed),1);
+        assert_eq!(disk.read_bytes.load(Ordering::Relaxed),data.len() as u64+HEADER);
+        assert_eq!(disk.refresh(prefix.clone()).await.unwrap(),1);
+        assert!(disk.lookup_exact(prefix,0,name).await.is_none());
+        println!("VECTOR READ FLIGHT PASS: eight concurrent readers, one complete checksummed read");
+    }
     fn block()->Vec<u8>{let mut b=now_ms().unwrap().to_le_bytes().to_vec();b.extend([1,0,0,0,0]);b}
     #[test]fn exact_unlimited_still_requires_free_space_and_fences_old_entries(){
         assert!(!free_space_allows(None,5,1));assert!(!free_space_allows(Some(5),5,1));assert!(free_space_allows(Some(6),5,1));assert!(!free_space_allows(Some(u64::MAX),u64::MAX,1));
