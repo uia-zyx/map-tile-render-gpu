@@ -549,7 +549,8 @@ fn projected_properties(geom:&str,properties:Option<&[String]>)->String{
 /// Same exact native predicate, projection and typed attributes as bounded
 /// parent blocks. A single limited stream emits one complete row at a time.
 /// The sentinel row detects overflow rather than publishing a prefix.
-fn spatial_query_parent_pages(schema:&str,table:&str,geom:&str,predicate:Option<&str>,columns:&[String])->String{
+#[cfg(test)]
+fn spatial_query_parent_pages_legacy(schema:&str,table:&str,geom:&str,predicate:Option<&str>,columns:&[String])->String{
     let filter=predicate.map(|p|format!(" AND ({p})")).unwrap_or_default();
     let properties=projected_properties(geom,Some(columns));let native=native_json_metadata(geom,true);
     format!(r#"
@@ -566,6 +567,35 @@ WITH search AS NOT MATERIALIZED (
 )
 SELECT CASE WHEN octet_length(feature)<=$8::bigint THEN feature ELSE NULL END,
  octet_length(feature)::bigint,postgis_geos_version() FROM projected ORDER BY minx,miny
+"#)
+}
+/// Select and count the bounded native set once. Keep the original full
+/// geometry, typed projected attributes and native membership metadata.
+/// Expensive feature construction and length are evaluated once, only
+/// after the sentinel proves the complete set is within its row budget.
+fn spatial_query_parent_pages(schema:&str,table:&str,geom:&str,predicate:Option<&str>,columns:&[String])->String{
+    let filter=predicate.map(|p|format!(" AND ({p})")).unwrap_or_default();
+    let properties=projected_properties(geom,Some(columns));let native=native_json_metadata(geom,true);
+    format!(r#"
+WITH search AS NOT MATERIALIZED (
+ SELECT ST_Transform(ST_MakeEnvelope($1::float8,$2::float8,$3::float8,$4::float8,4326),$5::integer) AS bounds
+), native_rows AS MATERIALIZED (
+ SELECT t.* FROM "{schema}"."{table}" AS t CROSS JOIN search AS s
+ WHERE t."{geom}" && ST_Envelope(s.bounds) AND ST_Intersects(t."{geom}",s.bounds){filter}
+ LIMIT $7
+), counted AS MATERIALIZED (SELECT count(*) AS n FROM native_rows),
+ordered AS NOT MATERIALIZED (
+ SELECT t.* FROM native_rows AS t CROSS JOIN counted WHERE counted.n < $7
+ ORDER BY ST_XMin(Box3D(t."{geom}")),ST_YMin(Box3D(t."{geom}")) OFFSET 0
+)
+SELECT CASE WHEN p.bytes<=$8::bigint THEN p.feature ELSE NULL END,
+ COALESCE(p.bytes,0)::bigint,postgis_geos_version(),counted.n
+FROM counted LEFT JOIN LATERAL (
+ SELECT f.feature,m.bytes,ST_XMin(Box3D(t."{geom}")) AS minx,ST_YMin(Box3D(t."{geom}")) AS miny
+ FROM ordered AS t
+ CROSS JOIN LATERAL (SELECT jsonb_build_object('type','Feature','geometry',ST_AsGeoJSON(ST_Transform(t."{geom}",4326),9,0)::jsonb,'properties',{properties}{native})::text AS feature OFFSET 0) AS f
+ CROSS JOIN LATERAL (SELECT octet_length(f.feature)::bigint AS bytes OFFSET 0) AS m
+) AS p ON TRUE ORDER BY p.minx,p.miny
 "#)
 }
 fn spatial_query_transport_mode(schema:&str,table:&str,geom:&str,predicate:Option<&str>,simplify_parameter:Option<usize>,native_bounds:bool,members:Option<&str>,properties:Option<&[String]>,min_bbox_parameter:Option<(usize,bool)>,binary:bool,count_first:bool,exact_bounds_parameter:Option<usize>)->String{
@@ -906,23 +936,38 @@ where F:FnMut(PostgisTileData)->Fut,Fut:std::future::Future<Output=Result<()>>{
         let stage=crate::observability::Stage::start("postgis_query");
         let stream=tx.query_raw(sql.as_str(),params.iter().copied()).await.map_err(|e|driver_failure(e,DriverPhase::Query,"parent page stream failed"))?;
         tokio::pin!(stream);
-        let mut features=Vec::new();let mut wire=0usize;let mut total=0usize;let mut count=0usize;let mut geos:Option<String>=None;
+        let mut features=Vec::new();let mut wire=0usize;let mut total=0usize;let mut count=0usize;let mut geos:Option<String>=None;let mut expected:Option<usize>=None;
         let emit=|features:Vec<geojson::Feature>,geos:Option<String>|PostgisTileData{geojson:GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features,foreign_members:None}),bytes:Vec::new(),native_srid:srid,native_geos:geos,cacheable:true,large_budget:None};
         while let Some(row)=stream.as_mut().try_next().await.map_err(|e|driver_failure(e,DriverPhase::Query,"parent page stream failed"))?{
+            let declared:i64=row.try_get(3)?;
+            let declared=usize::try_from(declared).map_err(|_|SourceFailure(SourceFailureKind::FeatureBudget))?;
+            if declared>TOTAL_FEATURES as usize{
+                tracing::warn!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),operation="parent_pages",reason="parent_total_features",selected_features=declared,feature_limit=TOTAL_FEATURES,"postgis_parent_budget");
+                return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());
+            }
+            if let Some(n)=expected{ensure!(n==declared,"parent page count changed");}else{expected=Some(declared);}
+            if declared==0{ensure!(count==0,"invalid empty parent sentinel");continue;}
             count=count.checked_add(1).ok_or(SourceFailure(SourceFailureKind::FeatureBudget))?;
-            if count>TOTAL_FEATURES as usize{return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());}
+            ensure!(count<=declared,"parent page count exceeds native set");
             let feature:Option<String>=row.try_get(0)?;let n:i64=row.try_get(1)?;let version:String=row.try_get(2)?;
             let n=usize::try_from(n).map_err(|_|SourceFailure(SourceFailureKind::FeatureBudget))?;
-            if n>PAGE_WIRE{return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());}
+            if n>PAGE_WIRE{
+                tracing::warn!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),operation="parent_pages",reason="parent_single_feature_wire",selected_features=count,row_bytes=n,byte_limit=PAGE_WIRE,"postgis_parent_budget");
+                return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());
+            }
             let feature=feature.ok_or(SourceFailure(SourceFailureKind::FeatureBudget))?;ensure!(feature.len()==n,"parent page row size mismatch");
             total=total.checked_add(n).ok_or(SourceFailure(SourceFailureKind::FeatureBudget))?;
-            if total>TOTAL_WIRE{return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());}
+            if total>TOTAL_WIRE{
+                tracing::warn!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),operation="parent_pages",reason="parent_total_wire",selected_features=count,selected_bytes=total,byte_limit=TOTAL_WIRE,"postgis_parent_budget");
+                return Err(SourceFailure(SourceFailureKind::FeatureBudget).into());
+            }
             if let Some(v)=&geos{ensure!(v==&version,"parent native GEOS changed during stream");}else{geos=Some(version);}
             if !features.is_empty()&&(features.len()>=PAGE_ROWS||wire.saturating_add(n)>PAGE_WIRE){
                 accept(emit(std::mem::take(&mut features),geos.clone())).await?;wire=0;
             }
             features.push(serde_json::from_str::<geojson::Feature>(&feature)?);wire=wire.checked_add(n).ok_or(SourceFailure(SourceFailureKind::FeatureBudget))?;
         }
+        ensure!(expected==Some(count),"parent native stream did not exhaust declared rows");
         if !features.is_empty(){accept(emit(features,geos)).await?;}
         stage.finish("ok");
         tx.commit().await.map_err(|e|driver_failure(e,DriverPhase::Query,"parent page transaction completion failed"))?;
@@ -1910,6 +1955,96 @@ mod tests {
         let literal_ids=ids(postgis_geojson_filtered_zoom(&dsn,&literal,bbox,None,Some((&deny,4))).await.unwrap());
         assert_eq!(literal_ids,vec!["array","missing","null","other","visible-east","visible-west"]);
         eprintln!("real indexed fixture: 20,001 hidden rows over budget without predicate; nested z4 selects exactly two; literal precedence, JSON types, raw & catalog, typed filter and detail proven");
+    }
+
+    // Real PostGIS regression for dense immutable parent projection. Test
+    // old/new SQL on exactly the same data/attributes/geometry, including
+    // legitimate duplicate rows; compare full canonical feature digests.
+    async fn parent_projection_fixture_read(dsn:&str,optimized:bool)->(usize,usize,Vec<Vec<u8>>,f64){
+        use sha2::{Digest,Sha256};
+        let(mut client,connection)=tokio_postgres::connect(dsn,NoTls).await.unwrap();
+        let driver=tokio::spawn(async move{let _=connection.await;});
+        let tx=client.build_transaction().read_only(true).isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).start().await.unwrap();
+        tx.batch_execute("SET LOCAL statement_timeout = '60s'; SET LOCAL search_path = pg_catalog, public;").await.unwrap();
+        let table=TableRef{id:"paged_dense".into(),schema:"map_tile_test".into(),table:"paged_dense".into(),geometry_column:"geom".into()};
+        let meta=catalog::inspect_table(&tx,&table).await.unwrap();
+        let cols=meta.columns.iter().map(|c|c.name.clone()).collect::<Vec<_>>();
+        let [x0,y0,x1,y1]=[36.0f64,51.0,36.03,51.03];
+        let srid=3857i32;let geom="geom".to_owned();let sentinel=100001i64;let max=4*1024*1024i64;
+        let kind="building".to_owned();
+        let params:Vec<&(dyn ToSql+Sync)>=vec![&x0,&y0,&x1,&y1,&srid,&geom,&sentinel,&max,&kind];
+        let filter=Some(r#"t."kind" = $9::text"#);
+        let sql=if optimized{spatial_query_parent_pages("map_tile_test","paged_dense","geom",filter,&cols)}else{spatial_query_parent_pages_legacy("map_tile_test","paged_dense","geom",filter,&cols)};
+        let start=std::time::Instant::now();let mut hashes=Vec::new();let mut wire=0usize;
+        {
+            let stream=tx.query_raw(sql.as_str(),params.iter().copied()).await.unwrap();tokio::pin!(stream);
+            while let Some(row)=stream.as_mut().try_next().await.unwrap(){
+                let feature:String=row.get::<_,Option<String>>(0).unwrap();
+                let n:i64=row.get(1);assert_eq!(n as usize,feature.len());
+                if optimized{assert_eq!(row.get::<_,i64>(3),60001);}
+                wire+=n as usize;
+                let parsed:geojson::Feature=serde_json::from_str(&feature).unwrap();
+                hashes.push(Sha256::digest(serde_json::to_vec(&parsed).unwrap()).to_vec());
+            }
+        }
+        let elapsed=start.elapsed().as_secs_f64()*1000.;
+        tx.commit().await.unwrap();driver.abort();
+        hashes.sort_unstable();(hashes.len(),wire,hashes,elapsed)
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=8)]
+    async fn postgis_parent_projection_dense_real_fixture_if_configured(){
+        use sha2::{Digest,Sha256};
+        let Ok(dsn)=std::env::var("MAP_TILE_TEST_PARENT_PROJECTION_DSN") else{return;};
+        let old=parent_projection_fixture_read(&dsn,false).await;
+        let new=parent_projection_fixture_read(&dsn,true).await;
+        assert_eq!(old.0,60001);assert_eq!(new.0,old.0);assert_eq!(new.1,old.1);assert_eq!(new.2,old.2,"native typed EWKB/GeoJSON feature multiset changed");
+        assert!(new.1>32*1024*1024&&new.1<64*1024*1024,"dense fixture should match user budget range: {}",new.1);
+        println!("PARENT_PAGE_PROJECTION_PARITY rows={} wire={} legacy_ms={:.3} native_ms={:.3}",new.0,new.1,old.3,new.3);
+        // Actual production page callback: immutable native feature
+        // multiset, whole-row metadata, duplicate records, no child SQL.
+        let table=TableRef{id:"paged_dense".into(),schema:"map_tile_test".into(),table:"paged_dense".into(),geometry_column:"geom".into()};
+        let bbox=[36.0,51.0,36.03,51.03];
+        let filter=FilterExpr::Eq{column:"kind".into(),value:serde_json::json!("building")};
+        let sink=Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));let received=sink.clone();
+        let start=std::time::Instant::now();
+        postgis_parent_pages(&dsn,&table,bbox,Some(&filter),move|page|{
+            let received=received.clone();async move{
+                let GeoJson::FeatureCollection(c)=page.geojson else{panic!("collection required")};
+                assert!(!c.features.is_empty()&&c.features.len()<=4000);
+                assert_eq!(page.native_srid,3857);assert!(page.native_geos.is_some());
+                let mut out=received.lock().unwrap();
+                for f in c.features{out.push(Sha256::digest(serde_json::to_vec(&f).unwrap()).to_vec());}Ok(())
+            }
+        }).await.unwrap();
+        let mut got=Arc::try_unwrap(sink).unwrap().into_inner().unwrap();got.sort_unstable();assert_eq!(got,new.2);
+        println!("PARENT_PAGE_CALLBACK_PARITY rows={} ms={:.3}",got.len(),start.elapsed().as_secs_f64()*1000.);
+        // More than 100k actual indexed features: count sentinel is
+        // rejected before projecting or invoking any page persistence.
+        let called=Arc::new(std::sync::atomic::AtomicUsize::new(0));let counter=called.clone();
+        let start=std::time::Instant::now();
+        let err=postgis_parent_pages(&dsn,&table,bbox,None,move|_|{counter.fetch_add(1,std::sync::atomic::Ordering::Relaxed);async{Ok(())}}).await.err().unwrap();
+        assert_eq!(err.downcast_ref::<SourceFailure>().unwrap().0,SourceFailureKind::FeatureBudget);
+        assert_eq!(called.load(std::sync::atomic::Ordering::Relaxed),0,"overflow must not emit pages");
+        println!("PARENT_PAGE_SENTINEL_PASS callbacks=0 ms={:.3}",start.elapsed().as_secs_f64()*1000.);
+        let empty=FilterExpr::Eq{column:"kind".into(),value:serde_json::json!("missing")};
+        postgis_parent_pages(&dsn,&table,bbox,Some(&empty),|_|async{Err(anyhow::anyhow!("empty parent emitted a row"))}).await.unwrap();
+        // Compare actual same-query clients under parallel pressure. A/B
+        // alternates on the same hosted fixture; no speed claim from SQL
+        // plan shape alone. Every worker must reproduce the same digest.
+        for workers in [1,2,4]{
+            let mut reports=Vec::new();
+            for optimized in [false,true]{
+                let start=std::time::Instant::now();
+                let mut tasks=Vec::new();
+                for _ in 0..workers{let dsn=dsn.clone();tasks.push(tokio::spawn(async move{parent_projection_fixture_read(&dsn,optimized).await}));}
+                let mut times=Vec::new();
+                for task in tasks{let result=task.await.unwrap();assert_eq!(result.0,new.0);assert_eq!(result.1,new.1);assert_eq!(result.2,new.2);times.push(result.3);}
+                times.sort_by(f64::total_cmp);
+                reports.push((start.elapsed().as_secs_f64()*1000.,times[times.len()/2],times[(times.len()-1)*95/100]));
+            }
+            println!("PARENT_PAGE_PROJECTION_BENCH workers={workers} legacy_wall_ms={:.3} legacy_p50={:.3} legacy_p95={:.3} optimized_wall_ms={:.3} optimized_p50={:.3} optimized_p95={:.3}",reports[0].0,reports[0].1,reports[0].2,reports[1].0,reports[1].1,reports[1].2);
+        }
     }
 
     #[tokio::test]
