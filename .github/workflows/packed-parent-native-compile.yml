@@ -1,0 +1,29 @@
+name: Experimental native packed parent compile and lock
+on:
+  push:
+    branches: [validation/rustmap-packed-native-integrate-20261229]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+        with:
+          toolchain: 1.89.0
+      - name: Resolve only new optional pinned dependencies and compile native
+        run: |
+          cargo check --features packed-parent-cache --bins
+          cargo tree --locked --features packed-parent-cache > packed-dependencies.txt
+      - name: Exact existing native membership and corruption witness
+        run: cargo test --locked --features packed-parent-cache --bin map-tile-render-gpu experimental_packed_native_subset_exact_and_corruption_fails_closed -- --nocapture
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: packed-native-resolved-lock
+          path: |
+            Cargo.lock
+            packed-dependencies.txt
+          retention-days: 14

@@ -203,7 +203,7 @@ fn region_tiles(c:Settings,tile:Tile,primary:&Key,split:Option<&Key>,bbox:[f64;4
     if let Some(split)=split{for p in neighbors(split.parent){add(p,split.padding,true,RegionOrigin::Neighbor);}}
     out
 }
-fn native_bbox(bounds:[f64;4],srid:u8)->Option<([f64;4],f64)>{
+pub(super) fn native_bbox(bounds:[f64;4],srid:u8)->Option<([f64;4],f64)>{
     if srid==1{return Some((bounds,1e-9));}
     // Same analytic spherical Mercator as PROJ, but require a conservative
     // 1 mm clearance at every boundary before trusting the local test.
@@ -337,11 +337,16 @@ pub(super) struct ParentCache{
 impl ParentCache{
     pub(super) fn configured(budget:Arc<CacheBudget>,public:bool)->anyhow::Result<Self>{
         let config=if public{None}else{settings()?};
+        if !public&&std::env::var("MAP_POSTGIS_PARENT_PACKED").ok().as_deref()==Some("1"){
+            anyhow::ensure!(cfg!(feature="packed-parent-cache")&&config.is_some_and(|c|c.background),"experimental packed parent cache requires native feature and background parent policy");
+        }
         let disk=if let Some(c)=config{
             let epoch=std::env::var("MAP_POSTGIS_QUERY_CACHE_EPOCH").unwrap_or_default();
             anyhow::ensure!(!epoch.is_empty(),"persistent parent blocks require MAP_POSTGIS_QUERY_CACHE_EPOCH (source revision)");
             ParentDisk::configured(c.ttl)?
-        }else{None};let exact_disk=if !public{ParentDisk::configured_exact()?}else{None};Ok(Self::new(budget,config,disk,exact_disk))
+        }else{None};
+        if !public&&std::env::var("MAP_POSTGIS_PARENT_PACKED").ok().as_deref()==Some("1"){anyhow::ensure!(disk.as_ref().is_some_and(|d|d.packed_enabled()),"experimental packed sidecar requires unlimited managed disk");}
+        let exact_disk=if !public{ParentDisk::configured_exact()?}else{None};Ok(Self::new(budget,config,disk,exact_disk))
     }
     pub(super) fn disabled(budget:Arc<CacheBudget>)->Self{Self::new(budget,None,None,None)}
     fn new(budget:Arc<CacheBudget>,config:Option<Settings>,disk:Option<Arc<ParentDisk>>,exact_disk:Option<Arc<ParentDisk>>)->Self{
@@ -518,6 +523,8 @@ impl ParentCache{
         let mut complete=false;
         for k in splits.iter().filter(|k|names.contains(&k.name.as_str())).take(REGION_READS){
             if !contains(k.bbox(),bbox){continue;}
+            #[cfg(feature="packed-parent-cache")]
+            if prove{if let Some(value)=self.packed_selected(k,bbox,selection,true).await{self.region_hits.fetch_add(1,Ordering::Relaxed);return (Some(value),true);}}
             if let Some(block)=self.lookup(k).await{
                 complete=true;if !prove{return (None,true);}
                 if let Some(value)=self.selected(k,block,bbox,selection,true){self.region_hits.fetch_add(1,Ordering::Relaxed);return (Some(value),true);}
@@ -558,7 +565,23 @@ impl ParentCache{
         let Some(raw)=build(data,at)else{self.reject(key,"unsupported_or_block_budget");return None;};let block=Arc::new(raw);
         // Persist first. A failed disk write cannot create a RAM-only block.
         if !disk.store(key.prefix.clone(),key.revision,key.name.clone(),block.clone()).await{self.reject(key,"disk_unavailable_or_expired");return None;}
+        #[cfg(feature="packed-parent-cache")]
+        if self.config.is_some_and(|c|c.background)&&disk.packed_enabled()&&key.name.ends_with(".managed.bin"){disk.store_packed(key.prefix.clone(),key.revision,key.name.clone(),block.clone()).await;}
         let b=self.insert_ram(key,block)?;self.cooldown.lock().unwrap().accept(key);self.complete.fetch_add(1,Ordering::Relaxed);Some(b)
+    }
+    #[cfg(feature="packed-parent-cache")]
+    async fn packed_selected(&self,key:&Key,bbox:[f64;4],selection:Option<&sources::ZoomSelection>,split:bool)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
+        if !contains(key.bbox(),bbox){return None;}let disk=self.disk.as_ref()?;
+        let pending=disk.lookup_packed(key.prefix.clone(),key.revision,key.name.clone(),bbox,key.bbox()==bbox).await?;
+        let (j,count)=read(pending.raw.get(8..)?,bbox,key.bbox()==bbox,selection)?;
+        if !disk.packed_current(&key.prefix,key.revision,&key.name,&pending){return None;}
+        let at=parent_vector_disk::source_age(&pending.raw,disk.ttl_for_name(&key.name))?;
+        // Packed identity is validated independently. Do not mark the legacy
+        // raw entry as verified on restart without its original full proof.
+        if self.current(key,pending.source_ms,false)==BlockState::Current{self.status(key,"ready",None,Some(pending.source_ms));}
+        self.geometry_proofs.fetch_add(count as u64,Ordering::Relaxed);self.hits.fetch_add(1,Ordering::Relaxed);disk.packed_hit();
+        if split{self.adaptive_hits.fetch_add(1,Ordering::Relaxed);}
+        Some((j,at,Arc::new(pending.raw)))
     }
     fn selected(&self,key:&Key,block:Arc<Vec<u8>>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>,split:bool)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
         let coverage=key.bbox();
@@ -586,6 +609,8 @@ impl ParentCache{
         self.region_candidates.fetch_add(ready.len() as u64,Ordering::Relaxed);
         for (k,split,origin) in candidates.iter().filter(|(k,_,_)|ready.contains(&k.name.as_str())).take(REGION_READS){
             if k.prefix!=first.prefix||k.revision!=first.revision||!contains(k.bbox(),bbox){continue;}
+            #[cfg(feature="packed-parent-cache")]
+            if let Some(value)=self.packed_selected(k,bbox,selection,*split).await{self.region_hits.fetch_add(1,Ordering::Relaxed);if *origin==RegionOrigin::Ancestor{self.ancestor_hits.fetch_add(1,Ordering::Relaxed);}return Some(value);}
             if let Some(block)=self.lookup(k).await{
                 if let Some(value)=self.selected(k,block,bbox,selection,*split){
                     self.region_hits.fetch_add(1,Ordering::Relaxed);
@@ -618,11 +643,16 @@ impl ParentCache{
             // Background-policy foreground and speculative PNG paths never
             // start additional speculative parent SQL. A ready raw
             // block can still answer the exact native membership query.
+            #[cfg(feature="packed-parent-cache")]
+            if let Some(value)=self.packed_selected(&key,bbox,selection,false).await{return Some(value);}
             if contains(key.bbox(),bbox){if let Some(block)=self.lookup(&key).await{if let Some(value)=self.selected(&key,block,bbox,selection,false){return Some(value);}}}
             let managed_splits=self.managed_splits(app,idx,tile,&key,bbox);
             if let (Some(value),_)=self.managed_ready(&managed_splits.ready,bbox,selection,true).await{return Some(value);}
             let split=self.split_key(app,idx,tile);
-            if let Some(split)=split.as_ref().filter(|k|contains(k.bbox(),bbox)&&!managed_splits.ready.contains(k)){if let Some(block)=self.lookup(split).await{if let Some(value)=self.selected(split,block,bbox,selection,true){return Some(value);}}}
+            if let Some(split)=split.as_ref().filter(|k|contains(k.bbox(),bbox)&&!managed_splits.ready.contains(k)){
+                #[cfg(feature="packed-parent-cache")]
+                if let Some(value)=self.packed_selected(split,bbox,selection,true).await{return Some(value);}
+                if let Some(block)=self.lookup(split).await{if let Some(value)=self.selected(split,block,bbox,selection,true){return Some(value);}}}
             if let Some(value)=self.reuse_regions(app,idx,c,tile,&key,split.as_ref(),bbox,selection).await{return Some(value);}
             self.foreground_exact_fallbacks.fetch_add(1,Ordering::Relaxed);self.fallback.fetch_add(1,Ordering::Relaxed);return None;
         }
@@ -1169,4 +1199,33 @@ impl ParentCache{
         assert!(disk.refresh(prefix.clone()).await.unwrap()>=1);assert_eq!(c.stats()["coverage"]["layers"][0]["reason"],"source_refreshed");assert!(c.insert_ram(&b,raw.clone()).is_none());
         let new=key(prefix.clone(),2,1,tile);assert!(disk.store(new.prefix.clone(),new.revision,new.name.clone(),raw.clone()).await);assert!(c.insert_ram(&new,raw).is_some());
     }
+    #[cfg(feature="packed-parent-cache")]
+    #[test]fn experimental_packed_native_subset_exact_and_corruption_fails_closed(){
+        use std::{fs::File,io::Write};
+        let j:GeoJson=serde_json::from_value(serde_json::json!({"type":"FeatureCollection","features":[
+            {"type":"Feature","geometry":{"type":"Point","coordinates":[0.125,0.25]},"properties":{"name":"Лес","rank":9,"nested":{"a":true,"b":null},"float":0.8125},"_native_bounds":[0.125,0.25,0.125,0.25],"_native_valid":true,"_native_ewkb":null},
+            {"type":"Feature","geometry":{"type":"Point","coordinates":[2.0,2.0]},"properties":{"name":"other","rank":2},"_native_bounds":[2.0,2.0,2.0,2.0],"_native_valid":true,"_native_ewkb":null}
+        ]})).unwrap();
+        let data=sources::PostgisTileData{geojson:j,bytes:Vec::new(),native_srid:4326,native_geos:None,cacheable:true,large_budget:None};
+        let ms=parent_vector_disk::now_ms().unwrap();
+        let original=build(data,ms).unwrap();
+        let name="packed-fixture";let identity=[99;32];
+        let packed=super::super::parent_packed::encode(name,identity,&original).unwrap();
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("packed");
+        let write=|v:&[u8]|{let mut f=File::create(&path).unwrap();f.write_all(&[0;32]).unwrap();f.write_all(v).unwrap();};
+        write(&packed);
+        for (bounds,complete) in [([-0.5,-0.5,0.5,0.5],false),([-5.0,-5.0,5.0,5.0],true),([10.0,10.0,11.0,11.0],false)]{
+            let got=super::super::parent_packed::subset(File::open(&path).unwrap(),packed.len()as u64+32,name,identity,ms,bounds,complete).unwrap();
+            let a=read(&original[8..],bounds,complete,None).unwrap();
+            let b=read(&got.raw[8..],bounds,complete,None).unwrap();
+            assert_eq!(serde_json::to_vec(&a.0).unwrap(),serde_json::to_vec(&b.0).unwrap());assert_eq!(a.1,b.1);
+        }
+        let bounds=[-0.5,-0.5,0.5,0.5];
+        assert!(super::super::parent_packed::subset(File::open(&path).unwrap(),packed.len()as u64+32,name,[0;32],ms,bounds,false).is_err());
+        let mut bad=packed.clone();bad[64]^=1;write(&bad);
+        assert!(super::super::parent_packed::subset(File::open(&path).unwrap(),bad.len()as u64+32,name,identity,ms,bounds,false).is_err());
+        let mut bad=packed.clone();let n=u64::from_le_bytes(bad[24..32].try_into().unwrap())as usize;let first=bad.len()-n;bad[first]^=1;write(&bad);
+        assert!(super::super::parent_packed::subset(File::open(&path).unwrap(),bad.len()as u64+32,name,identity,ms,bounds,false).is_err());
+    }
+
 }

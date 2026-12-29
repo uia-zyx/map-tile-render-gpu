@@ -13,7 +13,7 @@ const EXACT_ENTRIES:usize=65536; // finite compatibility quota only
 const HEADER:u64=32;
 const MAX_BLOCK:u64=8*1024*1024+8;
 const MAX_EXACT_BLOCK:u64=32*1024*1024+8;
-fn block_limit(name:&str)->u64{if name.ends_with(".exact.bin"){MAX_EXACT_BLOCK}else{MAX_BLOCK}}
+fn block_limit(name:&str)->u64{if name.ends_with(".packed.bin"){16*1024*1024+65536}else if name.ends_with(".exact.bin"){MAX_EXACT_BLOCK}else{MAX_BLOCK}}
 fn free_space_allows(available:Option<u64>,reserve:u64,size:u64)->bool{
     available.is_some_and(|free|reserve.checked_add(size).is_some_and(|needed|free>=needed))
 }
@@ -33,7 +33,7 @@ fn available_bytes(_path:&Path)->Option<u64>{None}
 fn hex(bytes:&[u8])->String{use std::fmt::Write as _;let mut s=String::with_capacity(bytes.len()*2);for b in bytes{write!(&mut s,"{b:02x}").unwrap();}s}
 fn hash(parts:&[&[u8]])->String{let mut h=Sha256::new();for p in parts{h.update((p.len() as u64).to_le_bytes());h.update(p);}hex(&h.finalize())}
 fn hex64(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
-fn owned(s:&str)->bool{s.strip_suffix(".exact.bin").or_else(||s.strip_suffix(".managed.bin")).or_else(||s.strip_suffix(".bin")).and_then(|v|v.split_once('.')).is_some_and(|(a,b)|hex64(a)&&hex64(b))}
+fn owned(s:&str)->bool{s.strip_suffix(".packed.bin").or_else(||s.strip_suffix(".exact.bin")).or_else(||s.strip_suffix(".managed.bin")).or_else(||s.strip_suffix(".bin")).and_then(|v|v.split_once('.')).is_some_and(|(a,b)|hex64(a)&&hex64(b))}
 fn revision_prefix(s:&str)->Option<&str>{s.strip_suffix(".rev").filter(|p|hex64(p))}
 fn owned_temp(s:&str)->bool{s.strip_prefix(TEMP).is_some_and(|p|p.len()==12&&p.bytes().all(|b|b.is_ascii_alphanumeric()))}
 fn checksum(name:&str,data:&[u8])->[u8;32]{let mut h=Sha256::new();h.update((name.len() as u64).to_le_bytes());h.update(name.as_bytes());h.update(data);{let value=h.finalize();let mut out=[0;32];out.copy_from_slice(&value);out}}
@@ -82,7 +82,21 @@ impl Index{
         }
     }
 }
-pub(super) struct ParentDisk{root:PathBuf,_lock:File,quota:u64,entry_limit:usize,reserve:Option<u64>,ttl:Duration,direct:bool,direct_bytes:AtomicU64,pending_bytes:AtomicU64,index:Mutex<Index>,io:Arc<tokio::sync::Semaphore>,write_io:Arc<tokio::sync::Semaphore>,failed:AtomicBool,hits:AtomicU64,writes:AtomicU64,errors:AtomicU64,space_skips:AtomicU64,index_misses:AtomicU64}
+pub(super) struct ParentDisk{root:PathBuf,_lock:File,quota:u64,entry_limit:usize,reserve:Option<u64>,ttl:Duration,direct:bool,direct_bytes:AtomicU64,pending_bytes:AtomicU64,index:Mutex<Index>,io:Arc<tokio::sync::Semaphore>,write_io:Arc<tokio::sync::Semaphore>,failed:AtomicBool,hits:AtomicU64,writes:AtomicU64,errors:AtomicU64,space_skips:AtomicU64,index_misses:AtomicU64,packed_hits:AtomicU64,packed_read_bytes:AtomicU64,packed_written_bytes:AtomicU64,packed_errors:AtomicU64}
+
+#[cfg(feature="packed-parent-cache")]
+pub(super) struct PackedPending {
+    pub(super) raw:Vec<u8>,pub(super) source_ms:u64,
+    raw_meta:(u64,SystemTime),packed_meta:(u64,SystemTime),name:String,
+}
+#[cfg(feature="packed-parent-cache")]
+fn packed_name(name:&str)->Option<String>{
+    Some(format!("{}.packed.bin",name.strip_suffix(".managed.bin")?))
+}
+#[cfg(feature="packed-parent-cache")]
+fn regular_meta(path:&Path,limit:u64)->Result<(u64,SystemTime)>{
+    let m=fs::symlink_metadata(path)?;ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()>=HEADER+13&&m.len()<=HEADER+limit,"packed cache metadata");Ok((m.len(),m.modified()?))
+}
 // Explicitly unlock at final owner drop. A concurrently forked subprocess may
 // briefly inherit the file description until exec; close alone can then leave
 // flock held even though all ParentDisk owners have finished.
@@ -109,7 +123,7 @@ impl ParentDisk{
     fn configured_reserve()->Result<u64>{let mib=std::env::var("MAP_POSTGIS_EXACT_DISK_RESERVE_MIB").unwrap_or_else(|_|"5120".into()).parse::<u64>()?;ensure!((256..=1048576).contains(&mib),"vector disk reserve must be 256..1048576 MiB");Ok(mib*1024*1024)}
     pub(super) fn ttl(&self)->Duration{self.ttl}
     pub(super) fn managed_unlimited(&self)->bool{self.direct}
-    pub(super) fn ttl_for_name(&self,name:&str)->Duration{if self.direct&&name.ends_with(".managed.bin"){Duration::MAX}else{self.ttl}}
+    pub(super) fn ttl_for_name(&self,name:&str)->Duration{if self.direct&&(name.ends_with(".managed.bin")||name.ends_with(".packed.bin")){Duration::MAX}else{self.ttl}}
     fn open_policy(root:PathBuf,quota:u64,ttl:Duration,entry_limit:usize,reserve:Option<u64>)->Result<Self>{
         if !root.exists(){let mut b=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}b.create(&root)?;}
         let m=fs::symlink_metadata(&root)?;ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid parent cache root");
@@ -126,7 +140,7 @@ impl ParentDisk{
             if m.len()<HEADER+13||m.len()>HEADER+block_limit(n)||m.modified()?.elapsed().is_ok_and(|age|age>=ttl){fs::remove_file(item.path())?;continue;}
             index.bytes=index.bytes.checked_add(m.len()).context("parent disk budget overflow")?;index.insert_file(n.to_owned(),Entry{size:m.len(),access:Instant::now(),modified:m.modified()?,source_ms:None});
         }}
-        let d=Self{root,_lock:lock,quota,entry_limit,reserve,ttl,direct,direct_bytes:AtomicU64::new(0),pending_bytes:AtomicU64::new(0),index:Mutex::new(index),io:Arc::new(tokio::sync::Semaphore::new(4)),write_io:Arc::new(tokio::sync::Semaphore::new(2)),failed:AtomicBool::new(false),hits:AtomicU64::new(0),writes:AtomicU64::new(0),errors:AtomicU64::new(0),space_skips:AtomicU64::new(0),index_misses:AtomicU64::new(0)};
+        let d=Self{root,_lock:lock,quota,entry_limit,reserve,ttl,direct,direct_bytes:AtomicU64::new(0),pending_bytes:AtomicU64::new(0),index:Mutex::new(index),io:Arc::new(tokio::sync::Semaphore::new(4)),write_io:Arc::new(tokio::sync::Semaphore::new(2)),failed:AtomicBool::new(false),hits:AtomicU64::new(0),writes:AtomicU64::new(0),errors:AtomicU64::new(0),space_skips:AtomicU64::new(0),index_misses:AtomicU64::new(0),packed_hits:AtomicU64::new(0),packed_read_bytes:AtomicU64::new(0),packed_written_bytes:AtomicU64::new(0),packed_errors:AtomicU64::new(0)};
         {let mut i=d.index.lock().unwrap();while i.bytes>quota||i.files.len()>entry_limit{ensure!(d.evict(&mut i),"parent disk quota unavailable");}}Ok(d)
     }
     // Unlimited mode uses deterministic bounded-depth paths and no complete
@@ -277,12 +291,63 @@ impl ParentDisk{
         // cannot make the previous generation addressable on restart.
         let result=(||->Result<()>{let mut f=tempfile::Builder::new().prefix(TEMP).rand_bytes(12).tempfile_in(&self.root)?;f.write_all(&checksum(&name,&data))?;f.write_all(&data)?;f.as_file().sync_all()?;f.persist(self.root.join(name)).map_err(|_|anyhow!("parent revision commit"))?;File::open(&self.root)?.sync_all()?;Ok(())})();if let Err(e)=result{self.failed.store(true,Ordering::Relaxed);self.errors.fetch_add(1,Ordering::Relaxed);return Err(e);}i.revisions.insert(prefix.to_owned(),revision);let names=i.files.keys().filter(|n|n.starts_with(prefix)).cloned().collect::<Vec<_>>();let removed=names.iter().filter(|n|self.delete(&mut i,n)).count();ensure!(removed==names.len(),"parent revision committed; old block cleanup failed");Ok(removed)
     }
+
+    pub(super) fn packed_enabled(&self)->bool{cfg!(feature="packed-parent-cache")&&self.direct&&std::env::var("MAP_POSTGIS_PARENT_PACKED").ok().as_deref()==Some("1")}
+    #[cfg(feature="packed-parent-cache")]
+    pub(super) async fn store_packed(self:&Arc<Self>,prefix:String,revision:u64,raw_name:String,raw:Arc<Vec<u8>>){
+        if !self.packed_enabled(){return;}let Some(name)=packed_name(&raw_name)else{return;};
+        let disk=self.clone();let Ok(permit)=disk.write_io.clone().acquire_owned().await else{return;};
+        let _=tokio::task::spawn_blocking(move||{
+            let _p=permit;
+            if disk.direct_revision(&prefix)!=Some(revision){return;}
+            let identity=checksum(&raw_name,&raw);
+            match super::parent_packed::encode(&name,identity,&raw){
+                Ok(data)=>{let n=data.len()as u64+HEADER;if disk.put(&prefix,revision,&name,&data){disk.packed_written_bytes.fetch_add(n,Ordering::Relaxed);}},
+                Err(_)=>{disk.packed_errors.fetch_add(1,Ordering::Relaxed);}
+            }
+        }).await;
+    }
+    #[cfg(feature="packed-parent-cache")]
+    pub(super) fn packed_current(&self,prefix:&str,revision:u64,raw_name:&str,pending:&PackedPending)->bool{
+        if self.direct_revision(prefix)!=Some(revision)||timestamp_age(pending.source_ms,self.ttl_for_name(raw_name)).is_none(){return false;}
+        let Some(raw)=self.direct_path(prefix,raw_name,false).ok()else{return false;};
+        let Some(packed)=self.direct_path(prefix,&pending.name,false).ok()else{return false;};
+        regular_meta(&raw,block_limit(raw_name)).ok()==Some(pending.raw_meta)&&regular_meta(&packed,block_limit(&pending.name)).ok()==Some(pending.packed_meta)&&self.direct_revision(prefix)==Some(revision)
+    }
+    #[cfg(feature="packed-parent-cache")]
+    pub(super) async fn lookup_packed(self:&Arc<Self>,prefix:String,revision:u64,raw_name:String,bbox:[f64;4],complete:bool)->Option<PackedPending>{
+        if !self.packed_enabled(){return None;}let name=packed_name(&raw_name)?;let disk=self.clone();
+        let permit=disk.io.clone().acquire_owned().await.ok()?;
+        tokio::task::spawn_blocking(move||{
+            let _p=permit;
+            if disk.direct_revision(&prefix)!=Some(revision){return None;}
+            let path=disk.direct_path(&prefix,&name,false).ok()?;
+            if !fs::symlink_metadata(&path).is_ok_and(|m|m.is_file()&&!m.file_type().is_symlink()){return None;}
+            let result=(||->Result<PackedPending>{
+                let raw_path=disk.direct_path(&prefix,&raw_name,false)?;
+                let raw_meta=regular_meta(&raw_path,block_limit(&raw_name))?;
+                let packed_meta=regular_meta(&path,block_limit(&name))?;
+                let mut header=[0u8;40];File::open(&raw_path)?.read_exact(&mut header)?;
+                let identity:[u8;32]=header[..32].try_into()?;
+                let source_ms=u64::from_le_bytes(header[32..].try_into()?);
+                ensure!(timestamp_age(source_ms,disk.ttl_for_name(&raw_name)).is_some(),"packed age");
+                let subset=super::parent_packed::subset(File::open(&path)?,packed_meta.0,&name,identity,source_ms,bbox,complete)?;
+                let pending=PackedPending{raw:subset.raw,source_ms,raw_meta,packed_meta,name:name.clone()};
+                ensure!(disk.packed_current(&prefix,revision,&raw_name,&pending),"packed source changed");
+                disk.packed_read_bytes.fetch_add(subset.read_bytes+40,Ordering::Relaxed);
+                Ok(pending)
+            })();
+            match result{Ok(p)=>Some(p),Err(_)=>{disk.packed_errors.fetch_add(1,Ordering::Relaxed);None}}
+        }).await.ok().flatten()
+    }
+    #[cfg(feature="packed-parent-cache")]
+    pub(super) fn packed_hit(&self){self.packed_hits.fetch_add(1,Ordering::Relaxed);}
     pub(super) async fn lookup(self:&Arc<Self>,prefix:String,revision:u64,name:String)->Option<Arc<Vec<u8>>>{if !self.lookup_indexed(&prefix,revision,&name){return None;}let disk=self.clone();let permit=disk.io.clone().acquire_owned().await.ok()?;tokio::task::spawn_blocking(move||{let _p=permit;disk.get(&prefix,revision,&name)}).await.ok().flatten()}
     pub(super) async fn store(self:&Arc<Self>,prefix:String,revision:u64,name:String,data:Arc<Vec<u8>>)->bool{let disk=self.clone();let Ok(permit)=disk.io.clone().acquire_owned().await else{return false};tokio::task::spawn_blocking(move||{let _p=permit;disk.put(&prefix,revision,&name,&data)}).await.unwrap_or(false)}
     pub(super) async fn lookup_exact(self:&Arc<Self>,prefix:String,revision:u64,name:String)->Option<Arc<Vec<u8>>>{if !self.direct&&!self.lookup_indexed(&prefix,revision,&name){return None;}let disk=self.clone();let permit=disk.io.clone().acquire_owned().await.ok()?;tokio::task::spawn_blocking(move||{let _p=permit;if disk.direct&&!disk.lookup_indexed(&prefix,revision,&name){return None;}disk.get(&prefix,revision,&name)}).await.ok().flatten()}
     pub(super) async fn store_exact(self:&Arc<Self>,prefix:String,revision:u64,name:String,data:Arc<Vec<u8>>)->bool{let disk=self.clone();let Ok(permit)=disk.write_io.clone().acquire_owned().await else{return false};tokio::task::spawn_blocking(move||{let _p=permit;disk.put(&prefix,revision,&name,&data)}).await.unwrap_or(false)}
     pub(super) async fn refresh(self:&Arc<Self>,prefix:String)->Result<usize>{let disk=self.clone();let permit=disk.io.clone().acquire_owned().await?;tokio::task::spawn_blocking(move||{let _p=permit;disk.invalidate(&prefix)}).await?}
-    pub(super) fn stats(&self)->serde_json::Value{let i=self.index.lock().unwrap();serde_json::json!({"available":!self.failed.load(Ordering::Relaxed),"entries":if self.direct{None}else{Some(i.files.len())},"bytes":if self.direct{None}else{Some(i.bytes)},"index_mode":if self.direct{"direct_sharded"}else{"bounded_lru"},"verified_metadata_entries":if self.direct{Some(i.files.len())}else{None},"session_written_bytes":self.direct_bytes.load(Ordering::Relaxed),"pending_write_bytes":self.pending_bytes.load(Ordering::Relaxed),"exact_read_workers":4,"exact_write_workers":2,"quota_bytes":if self.quota==u64::MAX{None}else{Some(self.quota)},"unlimited":self.quota==u64::MAX,"reserve_bytes":self.reserve,"available_bytes":self.reserve.and_then(|_|available_bytes(&self.root)),"space_skips":self.space_skips.load(Ordering::Relaxed),"index_misses":self.index_misses.load(Ordering::Relaxed),"max_entries":if self.direct{None}else{Some(self.entry_limit)},"hits":self.hits.load(Ordering::Relaxed),"writes":self.writes.load(Ordering::Relaxed),"errors":self.errors.load(Ordering::Relaxed)})}
+    pub(super) fn stats(&self)->serde_json::Value{let i=self.index.lock().unwrap();serde_json::json!({"available":!self.failed.load(Ordering::Relaxed),"entries":if self.direct{None}else{Some(i.files.len())},"bytes":if self.direct{None}else{Some(i.bytes)},"index_mode":if self.direct{"direct_sharded"}else{"bounded_lru"},"verified_metadata_entries":if self.direct{Some(i.files.len())}else{None},"session_written_bytes":self.direct_bytes.load(Ordering::Relaxed),"pending_write_bytes":self.pending_bytes.load(Ordering::Relaxed),"exact_read_workers":4,"exact_write_workers":2,"quota_bytes":if self.quota==u64::MAX{None}else{Some(self.quota)},"unlimited":self.quota==u64::MAX,"reserve_bytes":self.reserve,"available_bytes":self.reserve.and_then(|_|available_bytes(&self.root)),"space_skips":self.space_skips.load(Ordering::Relaxed),"index_misses":self.index_misses.load(Ordering::Relaxed),"packed_enabled":self.packed_enabled(),"packed_hits":self.packed_hits.load(Ordering::Relaxed),"packed_read_bytes":self.packed_read_bytes.load(Ordering::Relaxed),"packed_written_bytes":self.packed_written_bytes.load(Ordering::Relaxed),"packed_errors":self.packed_errors.load(Ordering::Relaxed),"max_entries":if self.direct{None}else{Some(self.entry_limit)},"hits":self.hits.load(Ordering::Relaxed),"writes":self.writes.load(Ordering::Relaxed),"errors":self.errors.load(Ordering::Relaxed)})}
 }
 #[cfg(test)]mod tests{
     use super::*;
