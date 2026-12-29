@@ -22,13 +22,13 @@ struct Leaf {source_layer:String,source_identity:String,filter_identity:String}
 #[derive(Clone,PartialEq)]
 struct Group {id:String,name:String,sql:String,geometry_type:String,fields:BTreeMap<String,String>,filter:Option<FilterExpr>}
 struct Bundle {map:String,data_revision:String,manifest:Value,toml:String,bindings:Value,style:Value,tilejson:Value}
-struct Plan {issues:Vec<Issue>,maplibre_unsupported:Vec<Issue>,group_count:usize,postgis_leaves:usize,passthrough:Vec<String>,bundle:Option<Bundle>}
+struct Plan {cache_maxzoom:u8,issues:Vec<Issue>,maplibre_unsupported:Vec<Issue>,group_count:usize,postgis_leaves:usize,passthrough:Vec<String>,bundle:Option<Bundle>}
 impl Plan {
  fn summary(&self)->Value{json!({"state":if self.bundle.is_some(){"compiled_plan"}else{"blocked"},"compile_ready":self.bundle.is_some(),
     "maplibre_style_compatible":self.bundle.is_some()&&self.maplibre_unsupported.is_empty(),"postgis_leaves":self.postgis_leaves,"query_groups":self.group_count,
     "native_passthrough":self.passthrough,"issues":self.issues,"maplibre_unsupported":self.maplibre_unsupported,
     "map":self.bundle.as_ref().map(|b|&b.map),"data_revision":self.bundle.as_ref().map(|b|&b.data_revision),"active":false,
-    "profile":"quantized_mvt_not_lossless","group_limit":MAX_GROUPS})}
+    "profile":"quantized_mvt_not_lossless","group_limit":MAX_GROUPS,"logical_region_zoom":14,"physical_maxzoom":self.cache_maxzoom,"z22_source_grid_css_px":2f64.powi(22-i32::from(self.cache_maxzoom))/16.0,"addressing":"sparse_actual_xyz"})}
 }
 fn hex(b:&[u8])->String{b.iter().map(|v|format!("{v:02x}")).collect()}
 fn canonical(v:&Value)->Result<Vec<u8>>{
@@ -143,7 +143,7 @@ fn q(s:&str)->String{serde_json::to_string(s).expect("TOML safe string")}
 fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTreeMap<String,Group>,leaves:&BTreeMap<String,Leaf>,paint:Vec<Value>,unsupported:&[Issue])->Result<Bundle>{
  let cap=req.cache_maxzoom;
  let layers=groups.values().map(|g|json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter})).collect::<Vec<_>>();
- let source=json!({"project":project,"source_id":scope,"data_revision":data_revision,"cap":cap,"layers":layers,"validation_profile":"rust-native-mvt-v1",
+ let source=json!({"project":project,"source_id":scope,"data_revision":data_revision,"cap":cap,"layers":layers,"validation_profile":"rust-native-mvt-v1","anchor_policy":{"logical_region_zoom":14,"physical_maxzoom":cap,"addressing":"sparse_actual_xyz"},
    "consumer_limits":{"compressed_bytes":2097152,"expanded_bytes":8388608,"features":20000,"vertices_per_layer":250000,"command_varints":750000,"tags":500000,"decoded_layer_bytes":8388608,"decoded_project_bytes":33554432}});
  let map=format!("rms_{}",&digest(&source)?[..24]);
  let manifest=json!({"format":"rms-tegola-cache-v2","map":map,"cache_maxzoom":cap,"source_manifest":source,"native_lossless":false});
@@ -158,14 +158,14 @@ fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTre
  // Relative route only: the API/adapter must resolve against trusted origin
  // before delivery/export. Never reflect untrusted Host or credentials.
  let mut layers=vec![json!({"id":"background","type":"background","paint":{"background-color":"#e5e9e9"}})];layers.extend(paint);
- let style=json!({"version":8,"name":"RustMap Studio · Tegola","metadata":{"rustmap:profile":"quantized MVT","rustmap:xyz-tile-size":256,"rustmap:camera-offset":-1,"rustmap:maplibre-style-compatible":unsupported.is_empty()},
+ let style=json!({"version":8,"name":"RustMap Studio · Tegola","metadata":{"rustmap:profile":"quantized MVT","rustmap:xyz-tile-size":256,"rustmap:camera-offset":-1,"rustmap:logical-region-zoom":14,"rustmap:physical-maxzoom":cap,"rustmap:maplibre-style-compatible":unsupported.is_empty()},
   "sources":{"map-data":{"type":"vector","tiles":tilejson["tiles"],"scheme":"xyz","minzoom":0,"maxzoom":cap}},"layers":layers});
  ensure!(serde_json::to_vec(&manifest)?.len()<=MAX_OUTPUT&&toml.len()<=MAX_OUTPUT&&serde_json::to_vec(&bindings)?.len()<=MAX_OUTPUT&&serde_json::to_vec(&style)?.len()<=MAX_OUTPUT&&serde_json::to_vec(&tilejson)?.len()<=MAX_OUTPUT,"compiled project bundle exceeds profile");
  Ok(Bundle{map,data_revision:data_revision.into(),manifest,toml,bindings,style,tilejson})
 }
 async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
- ensure!(req.cache_maxzoom<=22&&valid_revision(&req.revision)&&app.project_slug.as_deref()==Some(project),"invalid saved project revision or cache cap");
- let mut plan=Plan{issues:vec![],maplibre_unsupported:vec![],group_count:0,postgis_leaves:0,passthrough:vec![],bundle:None};
+ ensure!((14..=22).contains(&req.cache_maxzoom)&&valid_revision(&req.revision)&&app.project_slug.as_deref()==Some(project),"invalid saved project revision or cache cap");
+ let mut plan=Plan{cache_maxzoom:req.cache_maxzoom,issues:vec![],maplibre_unsupported:vec![],group_count:0,postgis_leaves:0,passthrough:vec![],bundle:None};
  let mut candidates=Vec::new();
  for (idx,l) in app.layers.iter().enumerate(){
   if !matches!(l.cfg.kind,Kind::Postgis){plan.passthrough.push(l.cfg.id.clone());if l.cfg.visible&&l.cfg.opacity>0.{plan.maplibre_unsupported.push(Issue{id:l.cfg.id.clone(),reason:"non_tegola_source"});}continue;}
@@ -248,7 +248,7 @@ fn publish(project:&str,req:&Request,b:&Bundle)->Result<()>{
 }
 async fn saved(s:&Service,k:&str,r:&Request)->ApiResult<Shared>{
  slug(k)?;if request_guard::public_viewer_enabled(){return Err(unavailable())}
- if !valid_revision(&r.revision)||r.cache_maxzoom>22{return Err(bad("valid saved project revision and cache maxzoom required"))}
+ if !valid_revision(&r.revision)||!(14..=22).contains(&r.cache_maxzoom){return Err(bad("valid saved project revision and cache maxzoom required"))}
  let store=s.store.clone();let key=k.to_owned();let base=s.base.clone();let budget=s.cache_budget.clone();let expected=r.revision.clone();
  tokio::task::spawn_blocking(move||{
   let (draft,revision)=store.read_active_revision(&key).map_err(fail)?.ok_or_else(unknown)?;

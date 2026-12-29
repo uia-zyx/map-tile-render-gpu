@@ -152,6 +152,17 @@ func readManifest(path string) (manifest, error) {
 	if !ok || cap.String() != fmt.Sprint(m.CacheMaxzoom) {
 		return m, errors.New("manifest cache cap mismatch")
 	}
+	if raw, exists := m.SourceManifest["anchor_policy"]; exists {
+		p, ok := raw.(map[string]any)
+		if !ok || len(p) != 3 || p["addressing"] != "sparse_actual_xyz" {
+			return m, errors.New("invalid sparse anchor policy")
+		}
+		region, ok1 := p["logical_region_zoom"].(json.Number)
+		physical, ok2 := p["physical_maxzoom"].(json.Number)
+		if !ok1 || !ok2 || m.CacheMaxzoom < 14 || region.String() != "14" || physical.String() != fmt.Sprint(m.CacheMaxzoom) {
+			return m, errors.New("sparse anchor policy differs from cache cap")
+		}
+	}
 	if m.SourceManifest["validation_profile"] != "rust-native-mvt-v1" {
 		return m, errors.New("missing Rust validation profile")
 	}
