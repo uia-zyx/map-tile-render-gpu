@@ -105,7 +105,7 @@ try{
  await send('Page.enable');await send('Runtime.enable');
 
  await viewport(1440,900);
- await navigate('/studio?workspace=data');
+ await navigate('/studio?workspace=settings');
  await until('!!document.querySelector(".studio-language")','initial language from browser');
  assert.equal(await evaluate('document.documentElement.lang'),await evaluate('navigator.language.toLowerCase().startsWith("ru")?"ru":"en"'));
  assert.equal(await evaluate("localStorage.getItem('map-tile-gpu.language')"),null);
@@ -117,7 +117,8 @@ try{
  assert.equal(await evaluate(`document.querySelector('input[aria-label="Идентификатор проекта"]')?.value`),'proverka-studii','project ID is generated from Russian title before user override');
  await enter('input[aria-label="Идентификатор проекта"]',project);
  await clickText('.project-form button','Создать и открыть');
- await until('new URLSearchParams(location.search).get("project")==='+JSON.stringify(project)+' && !!document.querySelector(".data-structure")','real project activated');
+ await until('new URLSearchParams(location.search).get("project")==='+JSON.stringify(project)+' && !!document.querySelector(".settings-workspace")','real project activated');
+ await nav('Данные');
  const original=await readProject(),source=original.sources.find(s=>s.kind==='configured'&&s.layer_id==='places')??original.sources[0];
  assert.ok(source,'configured native source');
  await until('!!document.querySelector(".data-structure .structure-node")','source list');
@@ -126,13 +127,18 @@ try{
  assert.ok(await evaluate('!document.querySelector(".source-attributes")?.textContent.includes("geom")'));
  assert.ok(await evaluate(noOverflow+' && document.querySelector(".data-workspace").scrollWidth<=document.querySelector(".data-workspace").clientWidth+1'));
  await screenshot('workspace-data-desktop');
+ await nav('Настройки');
+ assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".workspace-nav > button")).map(b=>b.textContent.trim())'),['Настройки','Данные','Карта','Атлас']);
+ await until('!!document.querySelector(".connections-panel") && !!document.querySelector(".settings-style")','actual Settings connections and styling');
+ assert.ok(await evaluate('!!document.querySelector(".mobile-project-status button[aria-label]")'),'mobile save is explicitly named, not a fifth workspace tab');
+ await screenshot('workspace-settings-desktop');
  await clickText('.data-advanced summary','Настройки проекта');
  assert.ok(await evaluate('document.querySelector(".renderer-active")?.textContent.includes("Активный: CPU") && document.querySelector(\'select[aria-label="Рендерер"] option[value="gpu"]\')?.disabled'),'actual CPU status, unavailable GPU not selectable');
  await evaluate('document.querySelector(".data-project-settings").scrollIntoView({block:"start"});true');
  await screenshot('workspace-renderer-cpu-desktop');
  await clickText('.data-advanced summary','Настройки проекта');
 
- await nav('Карта и стили');
+ await nav('Карта');
  await until('!!document.querySelector(".workspace-map .tree-create")','map hierarchy');
  await evaluate(`(()=>{window.__workspacePuts=[];const original=window.fetch;window.fetch=async (input,init)=>{const entry=String(input)===${JSON.stringify(projectPath)}&&init?.method==='PUT'?{}:null;if(entry)window.__workspacePuts.push(entry);const response=await original(input,init);if(entry){entry.status=response.status;entry.done=true;if(!response.ok)entry.error=(await response.clone().text()).slice(0,200);}return response;};return true;})()`);
  assert.ok(await evaluate('!document.querySelector(".workspace-map select[aria-label=\\"Режим карты\\"]") && !document.querySelector(".workspace-map .project-picker")'));
@@ -294,8 +300,8 @@ try{
  assert.ok(await evaluate('document.querySelector('+JSON.stringify('[data-node-id="'+groupB.id+'"]')+')?.parentElement.querySelector('+JSON.stringify('[data-node-id="'+leaf.id+'"]')+')!==null'));
  await until(mapRendered,'native map fully rendered for screenshot');
  await screenshot('workspace-map-desktop');
- await nav('Листы и экспорт');await until('!!document.querySelector(".workspace-export .sheet-panel")','separate export workspace');
- assert.ok(await evaluate('!document.querySelector(".workspace-export .left-dock")&&!document.querySelector(".workspace-export .style-editor")'));
+ await nav('Атлас');await until('!!document.querySelector(".workspace-export .sheet-panel")','separate export workspace');
+ assert.ok(await evaluate('!document.querySelector(".workspace-export .left-dock")&&!document.querySelector(".workspace-export .style-editor")&&!document.querySelector("#exportWms")'));
  await screenshot('workspace-export-desktop');
  await viewport(390,844);
  assert.ok(await evaluate(noOverflow));
@@ -303,7 +309,7 @@ try{
  await nav('Данные');await until('!!document.querySelector(".data-workspace")','mobile data route');
  assert.ok(await evaluate(noOverflow+' && document.querySelector(".data-workspace").scrollWidth<=document.querySelector(".data-workspace").clientWidth+1'));
  await screenshot('workspace-data-mobile');
- await nav('Карта и стили');
+ await nav('Карта');
  await click('button[aria-label="Слои"]');
  await until('!!document.querySelector(".workspace-map .left-dock.drawer-open")','mobile true tree');
  assert.ok(await evaluate(noOverflow+' && document.querySelector(".tree-scroll").scrollWidth<=document.querySelector(".tree-scroll").clientWidth+1'));
@@ -385,7 +391,7 @@ try{
  // Full bilingual user path: English data, map, actual group CRUD, export and guide; reload persists preference.
  await click('button[aria-label="Закрыть ИИ"]');
  await choose('Язык интерфейса','en');
- await until('document.documentElement.lang==="en" && document.querySelector(".workspace-nav").textContent.includes("Map & styles")','English map workspace');
+ await until('document.documentElement.lang==="en" && document.querySelector(".workspace-nav").textContent.includes("Map")','English map workspace');
  assert.ok(await evaluate(noOverflow));
  await click('button[aria-label="AI · style the entire map"]');
  await until('!!document.querySelector(\'dialog.project-ai-dialog[open] input[aria-label="Completion budget"]\')','English AI automatic budget');
@@ -395,9 +401,9 @@ try{
  await click('button[aria-label="Close AI"]');
 
  await nav('Data');await until('document.querySelector(".workspace-heading h1")?.textContent==="Data" && !!document.querySelector(".data-structure .structure-node")','English data workspace');
- assert.ok(await evaluate('document.querySelector(".data-workspace").textContent.includes("Project sources") && document.querySelector(".data-advanced").textContent.includes("Project settings")'));
+ assert.ok(await evaluate('document.querySelector(".data-workspace").textContent.includes("Project sources") && !document.querySelector(".data-project-settings")'));
  await screenshot('workspace-data-english');
- await nav('Map & styles');
+ await nav('Map');
  await until('!!document.querySelector(".tree-create")','English layer hierarchy');
  await clickText('.tree-create button','Group');await until('!!document.querySelector('+JSON.stringify(modal)+')','English new group');
  await enter('input[aria-label="Item name"]','English group fixture');await readyCreate();
@@ -407,8 +413,8 @@ try{
  await openRight('Group settings English group fixture');await clickText('.tree-context-menu button','Delete');
  await until('!Array.from(document.querySelectorAll(".tree-group-name")).some(e=>e.textContent.includes("English group fixture"))','English group actually removed');
  assert.ok(!projectNode((await readProject()).nodes,'English group fixture'));
- await nav('Sheets & export');await until('!!document.querySelector(".workspace-export .sheet-panel")','English export workspace');
- assert.ok(await evaluate(noOverflow+' && document.querySelector(".workspace-export").textContent.includes("Sheets")'));
+ await nav('Atlas');await until('!!document.querySelector(".workspace-export .sheet-panel")','English export workspace');
+ assert.ok(await evaluate(noOverflow+' && document.querySelector(".workspace-export").textContent.includes("Atlas")&&!document.querySelector("#exportWms")'));
  await screenshot('workspace-export-english');
  await viewport(390,844);
  // Export navigation already opens the inspector, so avoid toggling it closed.
@@ -428,7 +434,7 @@ try{
  await until('document.documentElement.lang==="en" && document.querySelector(".workspace-heading h1")?.textContent==="Data"','English retained after reload');
  await viewport(390,844);assert.ok(await evaluate(noOverflow+' && document.querySelector(".data-workspace").scrollWidth<=document.querySelector(".data-workspace").clientWidth+1'));
  await screenshot('workspace-data-english-mobile');
- await nav('Map & styles');await click('button[aria-label="Layers"]');
+ await nav('Map');await click('button[aria-label="Layers"]');
  await until('!!document.querySelector(".workspace-map .left-dock.drawer-open")','English mobile layer tree');
  assert.ok(await evaluate(noOverflow+' && document.querySelector(".tree-scroll").scrollWidth<=document.querySelector(".tree-scroll").clientWidth+1'));
  await screenshot('workspace-map-english-mobile');
@@ -436,7 +442,7 @@ try{
  await choose('Interface language','ru');
  await until('document.documentElement.lang==="ru" && document.querySelector(".workspace-heading h1")?.textContent==="Данные"','language switched back to Russian');
  await navigate('/studio?project='+project);
- await until('document.documentElement.lang==="ru" && document.querySelector(".workspace-nav").textContent.includes("Карта и стили")','Russian retained after reload');
+ await until('document.documentElement.lang==="ru" && document.querySelector(".workspace-nav").textContent.includes("Карта")','Russian retained after reload');
  assert.ok(await evaluate(noOverflow));
  const englishDocs=await evaluate("fetch('/docs?lang=en',{cache:'no-store'}).then(async r=>{const d=new DOMParser().parseFromString(await r.text(),'text/html');return {status:r.status,lang:d.documentElement.lang,heading:d.querySelector('h1')?.textContent,cards:d.querySelectorAll('.guide-card').length};})");
  assert.deepEqual(englishDocs,{status:200,lang:'en',heading:'From data to a finished map',cards:10},'native English documentation available');
@@ -445,7 +451,7 @@ try{
  assert.equal(await evaluate('Array.from(document.querySelectorAll(".guide-card")).filter(a=>new URL(a.href).searchParams.get("lang")==="en"&&new URL(a.href).searchParams.get("project")==='+JSON.stringify(project)+').length'),10,'all documentation guide links preserve locale and selected project');
  assert.ok(await evaluate(noOverflow));
  await screenshot('workspace-docs-english-mobile');
- console.log('WORKSPACE LOCALIZATION PASS: live RU→EN preserved unsaved drag, native save and EN CRUD, three workspaces, guide search, native English docs, reload persistence, mobile fit, back to RU.');
+ console.log('WORKSPACE LOCALIZATION PASS: live RU→EN preserved unsaved drag, native save and EN CRUD, four workspaces, guide search, native English docs, reload persistence, mobile fit, back to RU.');
 
 
  // No-code data-dependent style expressions on the existing real PostGIS layer.
@@ -736,7 +742,7 @@ try{
   console.log('WORKSPACE PROJECT DEM PASS: actual numeric GeoTIFF upload, native GDAL derivations, one saved DEM source, composite PNG, editable real hillshade azimuth, contour labels, reload and mobile.');
  }else console.log('WORKSPACE PROJECT DEM SKIPPED: no local numeric fixture supplied');
  assert.deepEqual(exceptions,[],'no unhandled Chromium exceptions');
- console.log('WORKSPACE BROWSER PASS: real native project create, actual PostGIS fields, groups, layer, right-click menu, native cross-group drag, save/reload, typed OR filter changes native PNG, duplicate/delete preserves source, desktop/mobile three workspaces.');
+ console.log('WORKSPACE BROWSER PASS: real native project create, actual PostGIS fields, groups, layer, right-click menu, native cross-group drag, save/reload, typed OR filter changes native PNG, duplicate/delete preserves source, desktop/mobile four workspaces.');
 } catch(error){console.error(stderr);try{await diagnose?.();}catch{}throw error;}
 finally{
  socket?.close();child.kill('SIGTERM');

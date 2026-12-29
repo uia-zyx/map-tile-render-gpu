@@ -35,21 +35,22 @@ try{
  assert.ok(page?.webSocketDebuggerUrl,'Chromium page target');
  socket=new WebSocket(page.webSocketDebuggerUrl);
  await new Promise((resolve,reject)=>{socket.addEventListener('open',resolve,{once:true});socket.addEventListener('error',reject,{once:true});});
- let seq=0;const pending=new Map(),exceptions=[];
+ let seq=0;const pending=new Map(),exceptions=[];let lastAction="initialization",unexpectedDialog=null;
  socket.addEventListener('message',event=>{
   const message=JSON.parse(event.data);
+  if(message.method==='Page.javascriptDialogOpening'){unexpectedDialog=message.params?.message??'unexpected dialog';console.error('UNEXPECTED DIALOG',lastAction,unexpectedDialog);void send('Page.handleJavaScriptDialog',{accept:false});}
   if(message.method==='Runtime.exceptionThrown')exceptions.push(message.params?.exceptionDetails?.exception?.description??message.params?.exceptionDetails?.text??'unknown exception');
   const promise=pending.get(message.id);
   if(promise){pending.delete(message.id);clearTimeout(promise.timer);message.error?promise.reject(Error(JSON.stringify(message.error))):promise.resolve(message.result);}
  });
  function send(method,params={}){
   return new Promise((resolve,reject)=>{
-   const id=++seq,timer=setTimeout(()=>{pending.delete(id);reject(Error('CDP timeout: '+method));},20000);
+   const id=++seq,timer=setTimeout(()=>{pending.delete(id);reject(Error('CDP timeout: '+method+' at '+lastAction));},20000);
    pending.set(id,{resolve,reject,timer});socket.send(JSON.stringify({id,method,params}));
   });
  }
  async function evaluate(expression){
-  const result=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});
+  lastAction=expression.slice(0,350);const result=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(unexpectedDialog)throw Error('Unexpected dialog: '+unexpectedDialog+' at '+lastAction);
   if(result.exceptionDetails)throw Error(result.exceptionDetails.exception?.description??result.exceptionDetails.text);
   return result.result?.value;
  }
@@ -73,15 +74,14 @@ try{
   await writeFile(join(output,name+'.png'),Buffer.from(image.data,'base64'));
  }
 
+ const waitEditorSaved=()=>until('!document.querySelector(".tag.pending") && !!document.querySelector(".data-layer-diagnostics") && Array.from(document.querySelectorAll(".data-structure button")).find(b=>b.textContent.includes("Сохранить данные"))?.disabled===true','restored pristine editor after authoritative source/layer refresh');
  const select=(selector,value)=>evaluate('(()=>{const el=document.querySelector('+JSON.stringify(selector)+');if(!el)throw Error("missing "+'+JSON.stringify(selector)+');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,"value").set.call(el,'+JSON.stringify(value)+');el.dispatchEvent(new Event("change",{bubbles:true}));return true;})()');
  await send('Page.enable');await send('Runtime.enable');await send('DOM.enable');
  await send('Page.addScriptToEvaluateOnNewDocument',{source:"try{if(!localStorage.getItem('map-tile-gpu.language'))localStorage.setItem('map-tile-gpu.language','ru')}catch{}"});
  await viewport(1440,900);
- await navigate('/studio?project=ui&workspace=data');
- await until('!!document.querySelector(".data-structure .connections-panel [data-source=alpha-db]")','actual Data workspace connection list');
- const linearLayout=`(()=>{const main=document.querySelector('.data-workspace-linear');const a=['.data-sources-section','.connections-panel','.data-files-section','.data-add-section','.data-terrain-section'].map(s=>document.querySelector(s).getBoundingClientRect());return a.every((r,i)=>r.width>=main.clientWidth*.9&&(i===0||r.top>=a[i-1].bottom-1))&&main.scrollWidth<=main.clientWidth+1&&![...main.querySelectorAll('.data-source-list,.data-connection-tables,.data-file-list')].some(e=>e.scrollHeight>e.clientHeight+1&&['auto','scroll'].includes(getComputedStyle(e).overflowY));})()`;
- assert.ok(await evaluate(linearLayout),'ordered, full-width and no nested data list scrollers');
- await screenshot('data-workspace-linear-desktop');
+ await navigate('/studio?project=ui&workspace=settings');
+ await until('!!document.querySelector(".settings-workspace .connections-panel [data-source=alpha-db]")','actual Settings workspace connection list');
+ const linearLayout=`(()=>{const main=document.querySelector('.data-workspace-linear');const a=['.data-sources-section','.data-files-section','.data-add-section','.data-terrain-section'].map(s=>document.querySelector(s).getBoundingClientRect());return a.every((r,i)=>r.width>=main.clientWidth*.9&&(i===0||r.top>=a[i-1].bottom-1))&&main.scrollWidth<=main.clientWidth+1&&![...main.querySelectorAll('.data-source-list,.data-connection-tables,.data-file-list')].some(e=>e.scrollHeight>e.clientHeight+1&&['auto','scroll'].includes(getComputedStyle(e).overflowY));})()`;
 
  await clickText('.connections-panel button','Проверить все подключения');
  await until('["Есть ошибки таблиц","Подключение работает","Подключение не настроено","База недоступна"].every(t=>document.querySelector(".connections-panel").textContent.includes(t))','independent connection statuses');
@@ -92,42 +92,41 @@ try{
  await evaluate('document.querySelector(".connections-panel").scrollIntoView({block:"start"});true');
  await screenshot('data-connections-desktop');
  const aliases={};
- for(const id of ['alpha-db','beta-db']){
-  await click('[data-source='+id+'] [data-table=points] button');
-  await until('document.querySelector(\'select[aria-label="Разрешённый источник"]\').value==='+JSON.stringify(id),'selected database '+id);
-  aliases[id]=await evaluate(`document.querySelector('input[aria-label="Алиас источника"]').value`);
-  await clickText('.data-structure button','Добавить источник');
- }
+ await click('[data-source=alpha-db] [data-table=points] button');
+ await until(`document.querySelector('select[aria-label="Разрешённый источник"]')?.value==="alpha-db"`,'Settings selected database in Data');
+ assert.ok(await evaluate(linearLayout),'ordered, full-width and no nested data list scrollers');
+ assert.ok(await evaluate('!document.querySelector(".connections-panel")'));
+ await screenshot('data-workspace-linear-desktop');
+ aliases['alpha-db']=await evaluate(`document.querySelector('input[aria-label="Алиас источника"]').value`);
+ await clickText('.data-structure button','Добавить источник');
+ const chooseAlias=async (id,alias)=>{await select('select[aria-label="Разрешённый источник"]',id);await until('!!document.querySelector("select[aria-label=\\"Таблица PostGIS\\"] option[value=points]")','selected database table');await select('select[aria-label="Таблица PostGIS"]','points');await enter('input[aria-label="Алиас источника"]',alias);};
+ aliases['beta-db']='beta-db-points';await chooseAlias('beta-db',aliases['beta-db']);await clickText('.data-structure button','Добавить источник');
  const betaRow='[data-source-row='+JSON.stringify(aliases['beta-db'])+']';
  await until('!!document.querySelector('+JSON.stringify(betaRow)+')','second actual database source draft');
  await click(betaRow+' button[aria-label='+JSON.stringify('Удалить источник '+aliases['beta-db'])+']');
  await until('!document.querySelector('+JSON.stringify(betaRow)+')','unused source removed from draft, no data deleted');
- await click('[data-source=beta-db] [data-table=points] button');
- await until(`document.querySelector('select[aria-label="Разрешённый источник"]').value==="beta-db"`,'reselect same real database');
- await clickText('.data-structure button','Добавить источник');
+ await chooseAlias('beta-db',aliases['beta-db']);await clickText('.data-structure button','Добавить источник');
  await until('!!document.querySelector('+JSON.stringify(betaRow)+')','actual database source restored');
- // Many aliases are draft-only and must not mutate source data. Exercise
- // pagination and search, then remove all temporary aliases before saving.
  const tempAliases=[];
  for(let i=0;i<5;i++){
-  await click('[data-source=alpha-db] [data-table=points] button');
-  await until('Array.from(document.querySelectorAll(".data-add-section button")).some(b=>b.textContent.includes("Добавить источник")&&!b.disabled)','new unique temporary alias ready');
-  const id=await evaluate(`document.querySelector('input[aria-label="Алиас источника"]').value`);
-  tempAliases.push(id);await clickText('.data-structure button','Добавить источник');
+  const id='temporary-alpha-'+i;await chooseAlias('alpha-db',id);tempAliases.push(id);await clickText('.data-structure button','Добавить источник');
  }
- await until('document.querySelector(".data-pagination")?.textContent.includes("2 / 2")&&document.querySelectorAll(".data-source-row").length===1','second bounded source page');
- await click('.data-sources-section button[aria-label="Предыдущая страница"]');
- assert.equal(await evaluate('document.querySelectorAll(".data-source-row").length'),6);
+ const alphaRow='[data-source-row='+JSON.stringify(aliases['alpha-db'])+']';
+ await until('document.querySelector('+JSON.stringify(alphaRow)+')?.dataset.sourceAliasCount==="6" && document.querySelectorAll(".data-sources-section .data-source-row").length===2','six same-table aliases grouped within one source, two physical permission boundaries');
+ assert.equal(await evaluate('document.querySelector("[data-testid=physical-source-count]").textContent'), '2');
+ await screenshot('data-physical-group-desktop');
  for(const id of tempAliases){
   const search='input[aria-label="Поиск по источникам"]';await enter(search,id);
-  const row='[data-source-row='+JSON.stringify(id)+']';
-  await until('!!document.querySelector('+JSON.stringify(row)+')','search finds exact draft alias');
+  await until('!!document.querySelector('+JSON.stringify(alphaRow)+') && document.querySelectorAll(".data-sources-section .data-source-row").length===1','search matches exact alias inside its physical source');
+  if(!await evaluate('document.querySelector('+JSON.stringify(alphaRow+' .structure-node')+').getAttribute("aria-expanded")==="true"'))await click(alphaRow+' .structure-node');
+  const details=alphaRow+' .source-alias-management';if(!await evaluate('document.querySelector('+JSON.stringify(details)+')?.open'))await click(details+' summary');
+  const row='[data-source-alias-row='+JSON.stringify(id)+']';await until('document.querySelector('+JSON.stringify(row)+')?.getBoundingClientRect().height>0','distinct alias management retained');
   await click(row+' button[aria-label='+JSON.stringify('Удалить источник '+id)+']');
-  await until('!document.querySelector('+JSON.stringify(row)+')','removing temporary alias');
+  await until('!document.querySelector('+JSON.stringify(row)+')','only unused temporary alias removed');
  }
  await enter('input[aria-label="Поиск по источникам"]','');
- await until('document.querySelectorAll(".data-source-row").length===2','original aliases restored');
- const alphaRow='[data-source-row='+JSON.stringify(aliases['alpha-db'])+']';
+ await until('document.querySelectorAll(".data-sources-section .data-source-row").length===2 && document.querySelector('+JSON.stringify(alphaRow)+')?.dataset.sourceAliasCount==="1"','two physical groups and original aliases restored');
+ if(await evaluate('document.querySelector('+JSON.stringify(alphaRow+' .structure-node')+').getAttribute("aria-expanded")==="true"'))await click(alphaRow+' .structure-node');
  await click(alphaRow+' .structure-node');
  await until('!!document.querySelector('+JSON.stringify(alphaRow+' .source-tree-actions button')+')','source actions expanded');
  await clickText(alphaRow+' button','Добавить на карту');
@@ -152,6 +151,7 @@ try{
   const active=await (await fetch(base+'/api/projects/ui')).json();
   return active.active?.sources?.length===3;
  },'actual project sources persisted');
+ await waitEditorSaved();console.log('Native GeoPackage and source aliases saved; editor pristine');
  if(process.argv[5]){
   await until('!!document.querySelector(".data-structure input[type=file]")','data workspace remains open');
   const doc=await send('DOM.getDocument',{depth:2});
@@ -167,20 +167,32 @@ try{
    const state=await (await fetch(base+'/api/projects/ui')).json();
    return state.active?.sources?.some(s=>s.kind==='asset'&&s.path.endsWith('.mbtiles'));
   },'actual raster archive source persisted');
+  await waitEditorSaved();console.log('Native raster MBTiles saved; editor pristine');
  }
  const data=await (await fetch(base+'/api/projects/ui')).json();
  assert.deepEqual(data.active.sources.filter(s=>s.kind==='catalog').map(s=>s.source_id).sort(),['alpha-db','beta-db']);
  assert.ok(data.active.nodes.some(n=>n.kind==='layer'&&n.source_id===aliases['alpha-db']),'native persisted layer references the same database alias');
+ const liveLayer=data.active.nodes.find(n=>n.kind==='layer'&&n.source_id===aliases['alpha-db']);
+ await enter('input[aria-label="Поиск по источникам"]',aliases['alpha-db']);
+ await click(alphaRow+' .structure-node');
+ await until('!!document.querySelector('+JSON.stringify(alphaRow+' .source-tree-actions')+')','persisted source expanded');
+ await clickText(alphaRow+' button','Кеш PostGIS');
+ await until('document.querySelector("#live-vector-cache")?.open===true','contextual source cache panel opens');
+ const cacheChoice=await evaluate('document.querySelector("[data-testid=project-query-cache] select")?.value??null');
+ if(cacheChoice!==null)assert.equal(cacheChoice,liveLayer.id,'contextual cache preselects actual saved source layer');
+ await enter('input[aria-label="Поиск по источникам"]','');
+ await waitEditorSaved();await screenshot('data-context-cache-desktop');
  assert.ok(data.active.sources.find(s=>s.kind==='asset').path.endsWith('.geojson'));
  await viewport(390,844);
- await until('!!document.querySelector(".connections-panel")','mobile catalog');
  assert.ok(await evaluate(linearLayout),'mobile ordered full-width data workspace');
+ await clickText('.workspace-nav > button','Настройки');
+ await until('!!document.querySelector(".connections-panel")','mobile catalog');
  await clickText('.connections-panel button','Проверить все подключения');
  await until('document.querySelector(".connections-panel").textContent.includes("База недоступна")','mobile connection statuses');
  assert.ok(await evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1'));
  await evaluate('document.querySelector(".connections-panel").scrollIntoView({block:"start"});true');
  await screenshot('data-connections-mobile');
- await evaluate("localStorage.setItem('map-tile-gpu.language','en');true");await navigate('/studio?project=ui&workspace=data');
+ await evaluate("localStorage.setItem('map-tile-gpu.language','en');true");await navigate('/studio?project=ui&workspace=settings');
  await until('document.querySelector(".connections-panel")?.textContent.includes("Database connections")','English catalog');
  assert.ok(await evaluate('document.querySelector(".connections-panel").textContent.includes("Check all connections")'));
  assert.ok(await evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1'));
@@ -192,8 +204,8 @@ try{
  await viewport(390,844);
  await evaluate("localStorage.setItem('map-tile-gpu.language','ru');true");
  await navigate('/studio?project=multi&workspace=data');
- await until('!!document.querySelector(".data-advanced summary")','query cache settings');
- await clickText('.data-advanced summary','Настройки проекта');
+ await until('!!document.querySelector("#live-vector-cache summary")','query cache settings');
+ await click('#live-vector-cache summary');
  await until('!!document.querySelector("[data-testid=project-query-cache] select")','query cache source selector');
  await evaluate('document.querySelector("[data-testid=project-query-cache]").scrollIntoView({block:"start"});true');
  await screenshot('query-cache-ru-mobile');

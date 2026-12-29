@@ -4,10 +4,10 @@ import {useTranslation} from '../../i18n';
 import {postJson} from '../../api/client';
 import type {Layer,PostgisQueryCacheStatus} from '../../domain/types';
 
-export function PostgisQueryCachePanel({prefix,cache,layers,onChanged}:{prefix:string;cache?:PostgisQueryCacheStatus;layers:Layer[];onChanged:()=>void}){
+export function PostgisQueryCachePanel({prefix,cache,layers,onChanged,initialSelected}:{initialSelected?:string;prefix:string;cache?:PostgisQueryCacheStatus;layers:Layer[];onChanged:()=>void}){
  const {language}=useTranslation(),ru=language==='ru';
  const available=layers.filter(l=>l.kind==='postgis');
- const [selected,setSelected]=useState(''),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');
+ const [selected,setSelected]=useState(initialSelected??''),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');
  const parent=available.length?cache?.parent:undefined;
  const exact=available.length?cache?.exact_disk:undefined;
  const selectedId=available.some(l=>l.id===selected)?selected:available[0]?.id??'';

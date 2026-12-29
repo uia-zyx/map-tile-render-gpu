@@ -893,6 +893,29 @@ fn project_source_zoom_bounds(layer:&Layer)->(u8,u8) {
         }else{(0,map_tile_render_gpu::tile::MAX_ZOOM)}
     }else{(layer.cfg.min_zoom,layer.cfg.max_zoom)}
 }
+/// Presentation identity only, never a cache/SQL identity. The stock paper
+/// source is distinguished by its exact bounded payload and known aliases,
+/// not a loose name or geometry heuristic.
+fn is_stock_paper(c:&LayerConfig,path:&Path)->bool {
+    if !matches!(c.kind,Kind::Geojson)||!matches!(c.id.as_str(),"paper-color"|"paper-background")||path.file_name().and_then(|f|f.to_str())!=Some("paper-background.geojson"){return false;}
+    const PAPER:&[u8]=b"{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"name\":\"White cartographic background (not geographic data)\"},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[[-180,-85.0511287798066],[180,-85.0511287798066],[180,85.0511287798066],[-180,85.0511287798066],[-180,-85.0511287798066]]]}}]}\n";
+    let mut bytes=Vec::new();std::fs::File::open(path).and_then(|f|f.take(PAPER.len() as u64+1).read_to_end(&mut bytes)).is_ok()&&bytes.as_slice()==PAPER
+}
+fn configured_data_identity(configured:&mut [Value],layers:&[Layer]){
+    // All incoming aliases are already authorized by this project's available
+    // sources endpoint. Do not emit path, DSN, SQL, filter or global hash.
+    let mut files=std::collections::HashMap::<PathBuf,usize>::new();
+    let mut resolved=std::collections::HashMap::<PathBuf,PathBuf>::new();
+    for (value,l) in configured.iter_mut().zip(layers){
+        if l.catalog_leaf.is_some(){continue;}
+        let Some(path)=l.cfg.path.as_ref() else {continue};
+        let identity=resolved.entry(path.clone()).or_insert_with(||std::fs::canonicalize(path).unwrap_or_else(|_|path.clone())).clone();
+        let next=files.len();let id=*files.entry(identity).or_insert(next);
+        value["data_source_key"]=json!(format!("file-{id}"));
+        value["data_source_kind"]=json!(if is_stock_paper(&l.cfg,path){"generated"}else{"file"});
+        if let Some(name)=path.file_name().and_then(|f|f.to_str()){value["data_source_name"]=json!(name);}
+    }
+}
 async fn available_sources(
     State(s): State<Service>,
     AxPath(k): AxPath<String>,
@@ -904,6 +927,7 @@ async fn available_sources(
         value["project_zoom_bounds"]=json!([lo,hi]);
         value["project_zoom_editable"]=json!(source_zoom_editable(layer));
     }
+    if !request_guard::public_viewer_enabled(){configured_data_identity(&mut configured,&s.base.layers);}
     Ok(Json(
         json!({"configured":configured,"catalog":s.base.catalog.public_manifest(),"manual_sql":manual_sql_enabled()}),
     ))

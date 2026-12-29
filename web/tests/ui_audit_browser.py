@@ -198,9 +198,9 @@ with sync_playwright() as pw:
    p.get_by_role('button',name='Создать проект').click()
 
   if not baseline:assert max(overflow(p).values())<=1,(width,overflow(p))
-  p.locator('.workspace-nav>button').nth(2).click();p.locator('.export-pane').wait_for()
+  p.locator('.workspace-nav>button').nth(3).click();p.locator('.export-pane').wait_for()
   assert p.locator('#export-sheet-panel').is_visible();p.locator('#viewRegion').click()
-  p.locator('#export-technical-tab').click();p.screenshot(path=str(out/f'{width}-export.png'));print('export',width,overflow(p),flush=True)
+  assert p.locator('#export-technical-panel').count()==0;p.screenshot(path=str(out/f'{width}-export.png'));print('export',width,overflow(p),flush=True)
   if not baseline:assert max(overflow(p).values())<=1,(width,overflow(p))
   assert not errors,errors;c.close()
  browser.close()
