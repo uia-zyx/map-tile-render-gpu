@@ -470,7 +470,7 @@ mod tests{
   let anchor=Tile::new(14,5000,5000).unwrap();let sql=g.sql.replace("!Z!","14").replace("!X!","5000").replace("!Y!","5000").replace("!BBOX!","ST_TileEnvelope(14,5000,5000)").replace("!PIXEL_WIDTH!","9.5546285356");
   let bytes:Vec<u8>=tx.query_one(&format!("SELECT ST_AsMVT(q,$1,4096,'geom') FROM ({sql}) q"),&[&g.name]).await.unwrap().get(0);assert!(!bytes.is_empty());
   tx.batch_execute("SET LOCAL jit=off").await.unwrap();
-  let measured_sql=mg.sql.replace("!Z!","14").replace("!X!","5000").replace("!Y!","5000").replace("!PIXEL_WIDTH!","9.5546285356");
+  let measured_sql=mg.sql.replace("!Z!","14").replace("!X!","5000").replace("!Y!","5000").replace("!PIXEL_WIDTH!","9.5546285356").replace("!BBOX!","ST_TileEnvelope(14,5000,5000)");
   let measured_bytes:Vec<u8>=tx.query_one(&format!("SELECT ST_AsMVT(q,$1,4096,'geom') FROM ({measured_sql}) q"),&[&mg.name]).await.unwrap().get(0);
   let spec=map_tile_render_gpu::mvt_decode::ProjectMvtLayerSpec{layer:MvtLayerSpec{name:mg.name.clone(),fields:mg.fields.clone(),filter:None},geometry_kind:MvtGeometryKind::Line};
   let proof=map_tile_render_gpu::mvt_decode::validate_measured_project_bytes(anchor,&measured_bytes,&[spec],&BTreeSet::from([mg.name.clone()])).unwrap();

@@ -1,4 +1,4 @@
-//! Diagnostic ordered native line measure SQL. The saved-project compiler
+//! Ordered native line measure SQL, wrapped in a SELECT for pinned Tegola. The saved-project compiler
 //! supplies only already-authorized identifiers, scalar projection aliases
 //! and typed/catalog-compiled predicates. Never pass client SQL here.
 //! ST_LineLocatePoint is used exclusively on each original two-point
@@ -19,7 +19,10 @@ pub(super) fn measured_line_sql(
     let source_fields=fields.iter().map(|(expr,alias)|format!(", {expr} AS {alias}")).collect::<String>();
     let output_fields=fields.iter().map(|(_,alias)|format!(", r.{alias}")).collect::<String>();
     let predicate=predicate.map_or(String::new(),|p|format!(" AND ({p})"));
-    format!(r#"
+    // Tegola v0.21.2 classifies custom SQL only when it begins SELECT
+    // and requires !BBOX!. Its MVT query replaces !BBOX! with an unbuffered
+    // envelope; retain the exact explicit tile+64px frame for path measures.
+    format!(r#"SELECT q.* FROM (
 WITH bounds AS MATERIALIZED (
  SELECT ST_TileEnvelope(!Z!,!X!,!Y!) AS tile,
         ST_Expand(ST_TileEnvelope(!Z!,!X!,!Y!),!PIXEL_WIDTH!*64) AS frame,
@@ -95,6 +98,7 @@ FROM raw AS r CROSS JOIN bounds AS b CROSS JOIN LATERAL (
  ) AS p
 ) AS v
 ORDER BY r.source_key,v.part,v.sequence
+) AS q WHERE !BBOX! IS NOT NULL
 "#)
 }
 #[cfg(test)]
@@ -102,6 +106,7 @@ mod tests{
     #[test]
     fn exact_ordered_segment_query_has_no_unbounded_feature_payload(){
         let sql=super::measured_line_sql("\"map_region\".\"lines\"","t.\"way\"","t.\"way\" && b.frame",&[(String::from("t.\"name\""),String::from("\"name\""))],Some("t.\"kind\" = 'road'"),"t.\"id\"");
+        assert!(sql.starts_with("SELECT ")&&sql.contains("!BBOX!")&&sql.ends_with("!BBOX! IS NOT NULL\n"));
         assert!(sql.contains("ST_DumpSegments")&&sql.contains("ST_LineLocatePoint(i.segment")&&sql.contains("expected_xy=v.actual_xy"));
         assert!(sql.contains("lag(positive_i)")&&sql.contains("row_number() OVER(PARTITION BY part ORDER BY seg_i)")&&sql.contains("FROM segments AS s WHERE len>0")&&sql.contains("ST_RemoveRepeatedPoints"));
         assert!(sql.contains("ELSE NULL END AS \"__rms_line_measure\"")&&sql.contains("r.\"name\""));
