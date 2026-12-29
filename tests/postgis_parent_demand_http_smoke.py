@@ -90,6 +90,25 @@ try:
     assert any(f.get('message')=='strict_parent_lookup' and f.get('parent_zoom')==14 for f in e),e
     assert not any(f.get('message')=='parent_demand_served' for f in e),e
     snapshots.append(('warm-demand',15,*xy(15),high))
+    # Strict cold must stream one complete parent, including an authoritative
+    # empty result. A ready manifest (even zero pages) survives process restart.
+    create('empty-demand','missing-native-id')
+    before=stats();rid,empty=render('empty-demand',18)
+    assert not alpha(empty) and stats()==before+1,('empty parent one SQL',stats(),before)
+    e=[f for f in events() if f.get('request_id')==rid]
+    assert any(f.get('message')=='strict_parent_paged_selected' and f.get('pages')==0 and f.get('selected_rows')==0 for f in e),e
+    x,y=xy(18);dx=1 if x%16<15 else -1
+    assert (x+dx)//16==x//16
+    snapshots.append(('empty-demand',18,x,y,empty))
+    before=stats();rid,empty_neighbor=render('empty-demand',18,x+dx,y)
+    assert not alpha(empty_neighbor) and stats()==before,('empty sibling SQL',stats(),before)
+    snapshots.append(('empty-demand',18,x+dx,y,empty_neighbor))
+    # The previously cold z15 source must also select native rows at z18 and
+    # a sibling from the same z14 manifest, without child/exact queries.
+    for qx in (x,x+dx):
+     before=stats();rid,neighbor=render('warm-demand',18,qx,y)
+     assert stats()==before,('warm z18 parent SQL',stats(),before)
+     snapshots.append(('warm-demand',18,qx,y,neighbor))
     stop(p);p=boot();before=stats()
     for name,z,x,y,png in snapshots:assert render(name,z,x,y)[1]==png,(name,z,'cold disk PNG')
     time.sleep(2.0);assert stats()==before and health('warm-demand')['loads_started']==0 and health('cold-demand')['loads_started']==0
