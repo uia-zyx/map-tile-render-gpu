@@ -1,0 +1,22 @@
+import {describe,it,expect} from 'vitest';
+import type {Layer} from '../types';
+import {defaultStyle} from '../project/projectEditDomain';
+import {aggregateVectorStyle,aggregateSourceLayer,compatiblePaintOverride} from './aggregateVectorStyle';
+const base:Layer={id:'a',title:'A',kind:'postgis',visible:true,opacity:.8,serverOpacity:.8,min_zoom:4,max_zoom:12,aggregateMvtEligible:true,mvtEligible:true,style:{...defaultStyle(),generalize:false,fill:[1,0,1,1],stroke:[0,0,0,1],width:3},override:null};
+const compile=(layers:Layer[],enabled=true)=>aggregateVectorStyle(layers,enabled,'/api/projects/test','https://studio.example','r1','© <OSM>');
+describe('aggregate PBF Style Spec compiler',()=>{
+ it('maps all layers onto one vector source and preserves render order and zoom bounds',()=>{
+  const b={...base,id:'road-2',title:'Road',min_zoom:8,max_zoom:22};const p=compile([base,b]);expect(p.reason).toBe('');const style=p.style!;
+  expect(Object.keys(style.sources)).toEqual(['map-data']);const src=style.sources['map-data'];expect(src.type).toBe('vector');if(src.type!=='vector')throw Error('wrong source');expect(src.tiles).toEqual(['https://studio.example/api/projects/test/mvt-composite/{z}/{x}/{y}.pbf?layers=a%2Croad-2&rev=r1']);expect(src.maxzoom).toBe(22);expect(src.attribution).toBe('© &lt;OSM&gt;');
+  const layers=style.layers.filter(l=>l.type!=='background');expect(layers[0]).toMatchObject({id:'a:fill','source-layer':aggregateSourceLayer('a'),source:'map-data',minzoom:4,maxzoom:13,paint:{'fill-color':'#ff00ff','fill-opacity':.8}});expect(layers.at(-1)?.id).toContain('road-2:');expect(aggregateSourceLayer('road-2')).toBe('l_726f61642d32');
+ });
+ it('uses the same PBF URL for basic paint edits, rejects a changed geometry/filter profile',()=>{
+  const changed={...base.style!,fill:[0,1,0,1] as [number,number,number,number]};expect(compatiblePaintOverride(base.style!,changed)).toBe(true);
+  expect(compile([{...base,override:changed}]).style?.sources).toEqual(compile([base]).style?.sources);
+  expect(compile([{...base,override:{...changed,generalize:true}}]).style).toBeNull();
+  expect(compile([{...base,style:{...base.style!,fill:[0,0,0,0]},override:changed}]).style).toBeNull();
+ });
+ it('never silently drops unsupported visible sources or uses raster fallback',()=>{
+  const bad={...base,id:'r',kind:'raster',title:'Imagery',style:null,aggregateMvtEligible:false};expect(compile([base,bad]).reason).toContain('Imagery');expect(compile([base,bad]).style).toBeNull();expect(compile([base,{...bad,visible:false}]).style).not.toBeNull();expect(compile([base],false).style).toBeNull();expect(compile([{...base,aggregateMvtEligible:false}]).style).toBeNull();expect(compile([{...base,serverMinZoom:5}]).style).toBeNull();expect(compile(Array.from({length:17},(_,i)=>({...base,id:'a'+i}))).style).toBeNull();
+ });
+});
