@@ -72,6 +72,7 @@ pub(super) fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
         sources: base
             .layers
             .iter()
+            .filter(|l|!external_mbtiles::registered(&l.cfg.id))
             .map(|l| ProjectSource::Configured {
                 id: l.cfg.id.clone(),
                 layer_id: l.cfg.id.clone(),
@@ -80,6 +81,7 @@ pub(super) fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
         nodes: base
             .layers
             .iter()
+            .filter(|l|!external_mbtiles::registered(&l.cfg.id))
             .map(|l| {
                 let c = &l.cfg;
                 ProjectNode::Layer {

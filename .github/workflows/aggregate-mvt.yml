@@ -8,6 +8,8 @@ on:
       - 'src/**'
       - 'tests/aggregate_mvt_http_smoke.py'
       - 'tests/maplibre_composite_browser_live.py'
+      - 'tests/external_mbtiles_browser_smoke.py'
+      - 'tests/vector_mbtiles_http_smoke.py'
       - 'web/**'
       - '.github/workflows/aggregate-mvt.yml'
   pull_request:
@@ -17,6 +19,8 @@ on:
       - 'src/**'
       - 'tests/aggregate_mvt_http_smoke.py'
       - 'tests/maplibre_composite_browser_live.py'
+      - 'tests/external_mbtiles_browser_smoke.py'
+      - 'tests/vector_mbtiles_http_smoke.py'
       - 'web/**'
       - '.github/workflows/aggregate-mvt.yml'
 permissions:
@@ -82,6 +86,7 @@ jobs:
           export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"
           /usr/bin/python3 tests/aggregate_mvt_http_smoke.py target/debug/map-tile-render-gpu "$container"
           "$RUNNER_TEMP/maplibre-python/bin/python" tests/maplibre_composite_browser_live.py target/debug/map-tile-render-gpu web/dist "$RUNNER_TEMP/maplibre-browser"
+          "$RUNNER_TEMP/maplibre-python/bin/python" tests/external_mbtiles_browser_smoke.py target/debug/map-tile-render-gpu web/dist "$RUNNER_TEMP/maplibre-browser"
       - name: Save actual WebGL aggregate browser evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

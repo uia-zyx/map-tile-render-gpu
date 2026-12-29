@@ -72,6 +72,8 @@ mod diagnostics;
 mod disk_tile_cache;
 #[path = "api/vector_mbtiles.rs"]
 mod vector_mbtiles;
+#[path = "api/external_mbtiles.rs"]
+mod external_mbtiles;
 #[path = "api/full_vector_snapshot.rs"]
 mod full_vector_snapshot;
 #[path = "api/full_vector_native.rs"]
@@ -345,7 +347,7 @@ fn transparent_tile() -> Arc<Vec<u8>> {
 }
 impl App {
     async fn new(config_path: &Path) -> Result<Self> {
-        let conf: Config = serde_json::from_slice(&std::fs::read(config_path)?)
+        let mut conf: Config = serde_json::from_slice(&std::fs::read(config_path)?)
             .context("invalid configuration")?;
         if !matches!(conf.renderer.as_str(), "auto" | "cpu" | "gpu" | "cuda") {
             bail!("renderer must be auto, cpu, gpu or cuda")
@@ -409,6 +411,8 @@ impl App {
         }) {
             bail!("invalid data attribution (1..1000 visible characters)");
         }
+        anyhow::ensure!(!conf.layers.iter().any(|l|external_mbtiles::registered(&l.id)),"external MBTiles alias namespace reserved");
+        conf.layers.extend(external_mbtiles::discover(conf.layers.len()).await?);
         if conf.layers.len() > 128 {
             bail!("too many layers")
         }
@@ -634,6 +638,11 @@ impl App {
         // Eligibility is per request, so do not read/write the tile cache when hidden.
         if !l.cfg.scale_range().includes(scale) {
             return Ok(transparent_tile());
+        }
+        if (l.cfg.min_zoom..=l.cfg.max_zoom).contains(&tile.z){
+            if let Some(settings)=&l.cfg.vector_mbtiles{
+                vector_mbtiles::verify_revision(l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?,settings).map_err(fail)?;
+            }
         }
         let key = tile_cache::Key::Layer(id, tile, gpu);
         let cache_started=std::time::Instant::now();
@@ -923,7 +932,7 @@ async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
             if !request_guard::public_viewer_enabled() { val["field_hints"]=scene.agent_file_profile()["fields"].clone(); }
             val["geometry_parts"]=serde_json::json!({"points":metadata.point_parts,"lines":metadata.line_parts,"polygons":metadata.polygon_parts});
         }
-        if let Some(m)=&c.vector_mbtiles{val["vector_tile_layer"]=serde_json::json!(m.layer);val["vector_tile_fields"]=serde_json::json!(m.metadata.as_ref().map(|v|&v.fields));if !m.full_features{if let Some(meta)=&m.metadata{val["vector_tile_bounds"]=serde_json::json!(meta.bounds);val["vector_tile_native_zoom"]=serde_json::json!([meta.min_zoom,meta.max_zoom]);}}if m.full_features{val["vector_snapshot"]=serde_json::json!({"sealed":true,"source_filter_frozen":true,"scope":"all_available_filtered_source_rows","native_zoom":[0,22],"feature_count":m.metadata.as_ref().and_then(|v|v.feature_count),"bounds":m.metadata.as_ref().and_then(|v|v.bounds)});}}
+        if let Some(m)=&c.vector_mbtiles{val["vector_tile_layer"]=serde_json::json!(m.layer);val["vector_tile_fields"]=serde_json::json!(m.metadata.as_ref().map(|v|&v.fields));if !m.full_features{if let Some(meta)=&m.metadata{val["external_mbtiles"]=serde_json::json!(external_mbtiles::registered(&c.id));val["vector_tile_bounds"]=serde_json::json!(meta.bounds);val["vector_tile_native_zoom"]=serde_json::json!([meta.min_zoom,meta.max_zoom]);}}if m.full_features{val["vector_snapshot"]=serde_json::json!({"sealed":true,"source_filter_frozen":true,"scope":"all_available_filtered_source_rows","native_zoom":[0,22],"feature_count":m.metadata.as_ref().and_then(|v|v.feature_count),"bounds":m.metadata.as_ref().and_then(|v|v.bounds)});}}
         val["local_additions_eligible"]=serde_json::json!(l.overlay.is_none() && c.vector_mbtiles.is_none() && !matches!(c.kind,Kind::Raster|Kind::Hillshade) && c.style.spatial_mask.is_none() && (l.scene.is_some()||l.catalog_leaf.as_ref().is_some_and(|b|b.filter.is_none())) && !s.layers.iter().any(|other|other.cfg.style.spatial_mask.as_ref().is_some_and(|m|m.sources.iter().any(|src|src.layer_id==c.id))));
         if let Some((_,kind))=&l.overlay {val["geometry_type"]=serde_json::json!(drawing_geometry_name(*kind));val["local_additions"]=serde_json::json!(true);}
         if let Some(binding)=&l.catalog_leaf{

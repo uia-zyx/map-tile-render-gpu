@@ -991,6 +991,17 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
             }
         }
     }
+    // Ordinary external MBTiles are mounted immutable for the server session.
+    // Fence every eligible cached image before lookup, including legacy PNGs
+    // whose raw-source caches are disabled. The native source also checks again.
+
+    for &idx in &dependencies{
+        let l=&s.layers[idx];
+        if let Some(settings)=l.cfg.vector_mbtiles.as_ref().filter(|v|!v.full_features){
+            vector_mbtiles::verify_revision(l.cfg.path.as_ref().ok_or("mbtiles_revision_unavailable")?,settings).map_err(|_|"mbtiles_revision_unavailable")?;
+
+        }
+    }
     let raster=dependencies.iter().any(|&i|matches!(s.layers[i].cfg.kind,Kind::Raster|Kind::Hillshade));
     let raster_cached=raster&&map_tile_render_gpu::raster_cache::configured();
     if raster_cached&&s.disk_tiles.is_none(){return Err("raster_source_cache");}
@@ -1080,7 +1091,8 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         buffer_bits:opts.buffer.to_bits(),source_stamp:p.stamp,
     });
     let request_generation=s.source_cache.final_cache_generation();
-    let current_stamp=||stamp.is_none()||(s.source_cache.final_cache_generation()==request_generation&&final_source_stamp(s,tile,&layers).ok()==lineage_policy);
+    let external=layers.iter().any(|&i|s.layers[i].cfg.vector_mbtiles.as_ref().is_some_and(|v|!v.full_features));
+    let current_stamp=||(!external&&stamp.is_none())||(s.source_cache.final_cache_generation()==request_generation&&final_source_stamp(s,tile,&layers).ok()==lineage_policy);
     let debug=tracing::enabled!(target:observability::TARGET,tracing::Level::DEBUG);
     let key_id=if debug{key.as_ref().map_or(0,|k|s.disk_tiles.as_ref().map_or_else(||observability::opaque_cache_key(&(Arc::as_ptr(s) as usize,k)),|disk|disk.diagnostic_key(k)))}else{0};
     // The full cache key deliberately includes more than XYZ and layer count.

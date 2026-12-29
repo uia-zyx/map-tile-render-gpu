@@ -86,6 +86,17 @@ impl Schema{
   Self::Normalized=>"SELECT i.tile_data,typeof(m.tile_id),length(CAST(m.tile_id AS BLOB)) FROM map AS m LEFT JOIN images AS i ON i.tile_id COLLATE BINARY=m.tile_id COLLATE BINARY WHERE m.zoom_level COLLATE BINARY=?1 AND m.tile_column COLLATE BINARY=?2 AND m.tile_row COLLATE BINARY=?3 LIMIT 2",
  }}
 }
+fn revision(key:&Fingerprint)->String{
+ use sha2::{Digest,Sha256};
+ let mut h=Sha256::new();h.update(b"external-mbtiles-file-v1");h.update(key.len.to_le_bytes());
+ let elapsed=key.modified.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+ h.update(elapsed.as_secs().to_le_bytes());h.update(elapsed.subsec_nanos().to_le_bytes());
+ #[cfg(unix)]{h.update(key.dev.to_le_bytes());h.update(key.ino.to_le_bytes());}
+ h.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>()
+}
+pub(super) fn verify_revision(path:&Path,expected:&str)->Result<()>{
+ let path=path_ok(path,false)?;ensure!(revision(&fingerprint(&path)?)==expected,"external MBTiles changed; restart or reload configured archive");Ok(())
+}
 struct Conn{api:&'static Api,db:Db,deadline:Box<Instant>,metadata:Option<Map<String,Value>>,schema:Schema,derived_min:Option<u8>,derived_max:Option<u8>}
 // A connection is leased exclusively, never concurrently used. NOMUTEX
 // permits sequential access from different blocking worker threads.
@@ -309,7 +320,42 @@ fn metadata(c:&Conn,settings:&Settings)->Result<(Metadata,bool)>{
 fn valid_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&!s.chars().any(|c|c<' ')}
 pub(super) async fn inspect(path:&Path,settings:&Settings)->Result<Metadata>{
  let p=path_ok(path,false)?;let settings=settings.clone();let permit=permit().await?;
- tokio::task::spawn_blocking(move||{let _permit=permit;let lease=Lease::get(&p)?;let (meta,_)=metadata(lease.conn(),&settings)?;lease.finish()?;Ok(meta)}).await?
+ tokio::task::spawn_blocking(move||{let _permit=permit;let lease=Lease::get(&p)?;let (mut meta,_)=metadata(lease.conn(),&settings)?;meta.archive_revision=Some(revision(&lease.key));lease.finish()?;Ok(meta)}).await?
+}
+pub(super) async fn discover(path:&Path)->Result<super::ArchiveDiscovery>{
+ let p=path_ok(path,false)?;let permit=permit().await?;
+ tokio::task::spawn_blocking(move||{
+  let _permit=permit;let lease=Lease::get(&p)?;let c=lease.conn();let m=c.metadata.as_ref().context("missing MBTiles metadata")?;
+  let format=m.get("format").and_then(Value::as_str).context("missing MBTiles format")?.to_ascii_lowercase();
+  let title=m.get("name").and_then(Value::as_str).filter(|s|valid_name(s)).map(str::to_owned);
+  let discovery=if format=="pbf"{
+   let doc=serde_json::from_str::<UniqueJson>(m.get("json").and_then(Value::as_str).context("missing vector MBTiles JSON")?)?.0;
+   let layers=doc.get("vector_layers").and_then(Value::as_array).context("missing vector layers")?;
+   ensure!(!layers.is_empty()&&layers.len()<=64,"invalid vector layers");
+   let mut settings=Vec::new();
+   for layer in layers{
+    let id=layer.get("id").and_then(Value::as_str).context("missing MBTiles layer ID")?;
+    let fields=layer.get("fields").and_then(Value::as_object).context("missing MBTiles fields")?;
+    // Only the operator's explicitly mounted catalog is eligible for
+    // automatic field discovery. No silent truncation/unsupported field types.
+    ensure!(fields.len()<=128&&fields.iter().all(|(k,v)|valid_name(k)&&v.as_str().is_some_and(|t|matches!(t,"String"|"Number"|"Boolean"))),"unsupported declared vector fields");
+    let mut entry=Settings{layer:id.to_owned(),fields:fields.keys().cloned().collect(),filter:None,metadata:None,full_features:false,expected_archive_id:None,expected_revision:None};
+    let (mut meta,_)=metadata(c,&entry)?;meta.archive_revision=Some(revision(&lease.key));entry.metadata=Some(meta);
+    settings.push(entry);
+   }
+   super::ArchiveDiscovery::Vector{title,layers:settings}
+  }else if matches!(format.as_str(),"png"|"jpg"|"jpeg"|"webp"){
+   // GDAL may execute a tiles VIEW; automatic registration only allows
+   // physical raster tiles. Normalized raster support requires a native reader.
+   ensure!(c.schema==Schema::Flat,"automatic raster MBTiles requires physical flat tiles");
+   ensure!(m.get("scheme").and_then(Value::as_str).unwrap_or("tms").eq_ignore_ascii_case("tms"),"raster MBTiles must use TMS");
+   let lo=if let Some(v)=m.get("minzoom"){zoom(v)?}else{c.derived_min.context("missing minzoom")?};
+   let hi=if let Some(v)=m.get("maxzoom"){zoom(v)?}else{c.derived_max.context("missing maxzoom")?};
+   ensure!(lo<=hi,"invalid archive zoom");
+   super::ArchiveDiscovery::Raster{title,format,min_zoom:lo,max_zoom:hi}
+  }else{bail!("unsupported MBTiles format")};
+  lease.finish()?;Ok(discovery)
+ }).await?
 }
 fn uncompressed(blob:&[u8])->Result<Vec<u8>>{
  ensure!(!blob.is_empty()&&blob.len()<=MAX_BLOB,"invalid vector tile size");
@@ -396,6 +442,7 @@ pub(super) async fn fetch(path:&Path,settings:&Settings,t:Tile)->Result<geojson:
  let p=path_ok(path,false)?;let settings=settings.clone();let permit=permit().await?;
  tokio::task::spawn_blocking(move||{
  let _permit=permit;let lease=Lease::get(&p)?;let c=lease.conn();let (contract,xyz)=metadata(c,&settings)?;let saved=settings.metadata.as_ref().context("missing saved vector metadata")?;
+ ensure!(saved.archive_revision.as_ref().is_none_or(|v|*v==revision(&lease.key)),"external MBTiles changed; restart or reload configured archive");
  ensure!(contract.min_zoom==saved.min_zoom&&contract.max_zoom==saved.max_zoom&&contract.fields==saved.fields&&contract.bounds==saved.bounds&&(contract.min_zoom..=contract.max_zoom).contains(&t.z),"vector MBTiles metadata changed or zoom invalid");
  let row=if xyz{t.y as i64}else{(1i64<<t.z)-1-t.y as i64};
  let data={let mut q=c.prepare(c.schema.tile_sql())?;q.int_bind(1,t.z as i64)?;q.int_bind(2,t.x as i64)?;q.int_bind(3,row)?;
@@ -432,11 +479,11 @@ mod tests{
     }
     println!("MBTILES_BENCH workers={workers} legacy_wall_ms={:.3} legacy_p50={:.3} legacy_p95={:.3} native_wall_ms={:.3} native_p50={:.3} native_p95={:.3} legacy_cpu_ms={:.3} native_cpu_ms={:.3}",measurements[0].0,measurements[0].1,measurements[0].2,measurements[1].0,measurements[1].1,measurements[1].2,measurements[0].3,measurements[1].3);
    }
-   for name in ["bad_command","bad_tags","bad_hole","gzip_tail"]{let variant=p.with_file_name(format!("{name}.mbtiles"));ensure!(fetch(&variant,&s,t).await.is_err(),"malformed fixture accepted");}
+   for name in ["bad_command","bad_tags","bad_hole","gzip_tail"]{let variant=p.with_file_name(format!("{name}.mbtiles"));let mut settings=s.clone();settings.metadata=Some(inspect(&variant,&settings).await?);ensure!(fetch(&variant,&settings,t).await.is_err(),"malformed fixture accepted");}
    let normalized=p.with_file_name("normalized.mbtiles");let mut normalized_settings=s.clone();normalized_settings.metadata=Some(inspect(&normalized,&normalized_settings).await?);
    assert_eq!(normalized_settings.metadata.as_ref().unwrap().bounds,Some([-90.,-66.,90.,66.]));
    assert!(equal(&serde_json::to_value(fetch(&normalized,&normalized_settings,t).await?)?,&serde_json::to_value(legacy(&p,t)?)?));
-   for name in ["broken_reference","long_id"]{let variant=p.with_file_name(format!("{name}.mbtiles"));ensure!(fetch(&variant,&normalized_settings,t).await.is_err(),"invalid normalized reference accepted");}
+   for name in ["broken_reference","long_id"]{let variant=p.with_file_name(format!("{name}.mbtiles"));let mut settings=normalized_settings.clone();settings.metadata=Some(inspect(&variant,&settings).await?);ensure!(fetch(&variant,&settings,t).await.is_err(),"invalid normalized reference accepted");}
    for name in ["view","unindexed","unsafe_index","unsafe_view","invalid_zoom","invalid_bounds"]{let variant=p.with_file_name(format!("{name}.mbtiles"));ensure!(inspect(&variant,&s).await.is_err(),"unsafe schema accepted");}
    println!("MBTILES_NATIVE_FIXTURE_PASS opened={} reused={} reads={}",OPENED.load(Ordering::Relaxed),REUSED.load(Ordering::Relaxed),READS.load(Ordering::Relaxed));Ok(())
  }

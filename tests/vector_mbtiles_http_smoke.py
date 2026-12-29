@@ -193,8 +193,61 @@ def run_native(binary,work):
   assert commands and not any('execve(' in line and ('python3' in line or 'vector_mbtiles.py' in line) for line in commands),commands
   print('MBTILES_NATIVE_NO_PYTHON_PROCESS_PASS')
 
+def run_registry(binary,work):
+ import shutil
+ archive_dir=work/'registered';archive_dir.mkdir()
+ flat=work/'registry-flat.mbtiles';make_archive(flat)
+ external=archive_dir/'ready.mbtiles';make_normalized(external,flat)
+ original=hashlib.sha256(external.read_bytes()).digest()
+ # Local directory scan admits physical files only; invalid and symlinked
+ # databases must not become selectable sources.
+ (archive_dir/'invalid.mbtiles').write_bytes(b'invalid')
+ try:(archive_dir/'link.mbtiles').symlink_to(flat)
+ except OSError:pass # Windows may prohibit symlink creation without developer mode.
+ (work/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[]}))
+ env={'MAP_EXTERNAL_MBTILES_DIR':str(archive_dir),'MAP_PROJECT_EDITABLE_SOURCE_ZOOM':'1'}
+ def launch(log):
+  return Native(binary,work,work/log,work/'projects-registry',extra_env=env)
+ def verify_catalog(server):
+  root=server.json('/layers');assert len(root)==2 and all(l['external_mbtiles'] and not l['visible'] for l in root),root
+  layer=next(l for l in root if l['vector_tile_layer']=='selected')
+  assert layer['vector_tile_native_zoom']==[2,2] and layer['vector_tile_bounds']==[-90,-66,90,66]
+  assert layer['vector_tile_fields']=={'kind':'String','rank':'Number','secret':'String'}
+  assert 'ready.mbtiles' not in layer['id'] and str(archive_dir) not in json.dumps(root)
+  return layer
+ server=launch('registry.log')
+ try:
+  layer=verify_catalog(server);alias=layer['id'];p='/api/projects/ready-archive'
+  server.json(p,{'title':'Ready MBTiles','clone_configured':True},'POST')
+  project=server.json(p);draft=project['active']
+  assert not draft['sources'] and not draft['nodes'],project
+  available=server.json(p+'/available-sources')['configured'];assert any(l['id']==alias and l['external_mbtiles'] for l in available)
+  style={'fill':[0,1,0,1],'stroke':[0,0,1,1],'width':3,'point':[1,0,0,1],'radius':6,'generalize':False}
+  draft={'title':'Ready archive','sources':[{'kind':'configured','id':'ready','layer_id':alias}],'nodes':[{'kind':'layer','id':'paint','title':'Paint','source_id':'ready','style':style,'visible':True,'opacity':1,'min_zoom':2,'max_zoom':2,'filter':{'op':'eq','column':'kind','value':'keep'}}]}
+  server.json(p,draft,'PUT')
+  path=p+xyz(['paint'],Z,X,Y)
+  png1=server.get(path,'MISS')[0];assert server.get(path,'HIT')[0]==png1
+  im=Image.open(io.BytesIO(png1)).convert('RGBA');assert im.getpixel((175,50))[:3]==(255,0,0) and im.getpixel((45,45))[3]==0
+  tile=p+f'/tiles/paint/{Z}/{X}/{Y}.png';assert server.get(tile)[0]
+  # Mutate only mtime on an already cached fixture. The original bytes
+  # stay intact; both composite and layer caches must refuse stale pixels.
+  stat=external.stat();os.utime(external,ns=(stat.st_atime_ns,stat.st_mtime_ns+2_000_000_000))
+  for endpoint in [path,tile]:
+   code,h,body,_=server.call(endpoint);assert code>=400,(endpoint,code,h,body[:300])
+ finally:server.close()
+ assert hashlib.sha256(external.read_bytes()).digest()==original
+ server=launch('registry-restart.log')
+ try:
+  assert verify_catalog(server)['id']==alias
+  assert server.get(path)[0]==png1
+ finally:server.close()
+ assert not any(pathlib.Path(str(external)+suffix).exists() for suffix in ['-wal','-shm','-journal'])
+ print('MBTILES_MOUNTED_REGISTRY_PASS physical-only, all typed layers discovered, hidden default, project explicit alias/filter, warm PNG, revision refusal, stable restart, immutable original')
+
 if __name__=='__main__':
  with tempfile.TemporaryDirectory() as work:
   path=pathlib.Path(work)
-  if len(sys.argv)>1:run_native(pathlib.Path(sys.argv[1]).resolve(),path)
+  if len(sys.argv)>1:
+   binary=pathlib.Path(sys.argv[1]).resolve();run_native(binary,path)
+   registry=path/'registry';registry.mkdir();run_registry(binary,registry)
   else:helper_checks(path);print('VECTOR MBTILES HELPER PASS')

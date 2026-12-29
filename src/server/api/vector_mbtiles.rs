@@ -29,6 +29,16 @@ pub(super) struct Metadata{
     #[serde(default)] pub archive_id:Option<String>,
     #[serde(default)] pub archive_revision:Option<String>,
 }
+pub(super) enum ArchiveDiscovery{
+ Vector{title:Option<String>,layers:Vec<Settings>},
+ Raster{title:Option<String>,format:String,min_zoom:u8,max_zoom:u8},
+}
+pub(super) async fn discover(path:&Path)->Result<ArchiveDiscovery>{native::discover(path).await}
+pub(super) fn verify_revision(path:&Path,settings:&Settings)->Result<()>{
+ if settings.full_features{return Ok(());}
+ let revision=settings.metadata.as_ref().and_then(|v|v.archive_revision.as_deref()).context("missing MBTiles file revision")?;
+ native::verify_revision(path,revision)
+}
 fn is_false(v:&bool)->bool{!*v}
 fn safe_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&!s.chars().any(char::is_control)}
 fn path_ok(path:&Path,full:bool)->Result<PathBuf>{
