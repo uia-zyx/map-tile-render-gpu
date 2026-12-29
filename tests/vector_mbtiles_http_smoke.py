@@ -1,6 +1,6 @@
 """Synthetic MVT fixture, real native renderer. The fixture's raw data is not
 an external source and contains no protected/reference map content."""
-import gzip, io, json, os, pathlib, shlex, sqlite3, subprocess, sys, tempfile
+import gzip, hashlib, io, json, os, pathlib, shlex, sqlite3, subprocess, sys, tempfile
 from PIL import Image
 from metatile_http_smoke import Native,bbox,xyz,wms,meta
 
@@ -48,6 +48,23 @@ def make_archive(path):
   raw=fixture_blob()
   db.executemany('INSERT INTO tiles VALUES(?,?,?,?)',[(Z,X,(1<<Z)-1-Y,gzip.compress(raw)),(Z,2,1,raw),(Z,2,2,b'broken bytes')])
 
+def make_normalized(path,flat):
+ # Common normalized schema: content-addressed tiles, deduplicated image
+ # data, unique XYZ/TMS coordinates and public standard tiles view.
+ import hashlib
+ with sqlite3.connect(flat) as src, sqlite3.connect(path) as db:
+  db.executescript('CREATE TABLE metadata(name TEXT PRIMARY KEY,value TEXT);CREATE TABLE map(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_id TEXT,PRIMARY KEY(zoom_level,tile_column,tile_row));CREATE TABLE images(tile_id TEXT PRIMARY KEY,tile_data BLOB);CREATE VIEW tiles AS SELECT map.zoom_level,map.tile_column,map.tile_row,images.tile_data FROM map JOIN images USING(tile_id);')
+  db.executemany('INSERT INTO metadata VALUES(?,?)',src.execute("SELECT name,value FROM metadata WHERE name NOT IN ('minzoom','maxzoom')"))
+  db.execute("INSERT INTO metadata VALUES('bounds','-90,-66,90,66')")
+  for z,x,row,blob in src.execute('SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles'):
+   key=hashlib.sha256(blob).hexdigest()
+   db.execute('INSERT OR IGNORE INTO images VALUES(?,?)',(key,blob))
+   db.execute('INSERT INTO map VALUES(?,?,?,?)',(z,x,row,key))
+  # A second tile references the same blob, no duplicate image or rewritten source.
+  db.execute('INSERT INTO map SELECT zoom_level,0,tile_row,tile_id FROM map WHERE tile_column=1 AND tile_row=2')
+  assert db.execute('SELECT count(*) FROM images').fetchone()==(3,)
+  assert db.execute('SELECT count(*) FROM tiles').fetchone()==(4,)
+
 def helper(path,mode,*args):
  return subprocess.run(['python3','-I',str(ROOT/'src/server/api/vector_mbtiles.py'),mode,str(path),'selected','["kind","rank"]',*map(str,args)],capture_output=True,timeout=10)
 
@@ -71,6 +88,23 @@ def helper_checks(work):
   variant=work/(name+'.mbtiles');make_archive(variant)
   with sqlite3.connect(variant) as db:db.execute('UPDATE tiles SET tile_data=? WHERE zoom_level=? AND tile_column=? AND tile_row=?',(blob,Z,X,2))
   assert helper(variant,'tile',Z,X,Y).returncode!=0,name
+ normalized=work/'normalized.mbtiles';make_normalized(normalized,path)
+ # Missing image references and oversized IDs must fail at tile read, not
+ # become empty tiles. Invalid index/view schemas fail closed on open.
+ import shutil
+ for name in ['broken_reference','long_id','unsafe_index','unsafe_view','invalid_zoom','invalid_bounds','view_ignored']:
+  variant=work/(name+'.mbtiles');shutil.copyfile(normalized,variant)
+  with sqlite3.connect(variant) as db:
+   if name=='broken_reference':db.execute("UPDATE map SET tile_id='missing' WHERE tile_column=1 AND tile_row=2")
+   elif name=='long_id':
+    old,blob=db.execute('SELECT i.tile_id,i.tile_data FROM map m JOIN images i USING(tile_id) WHERE tile_column=1 AND tile_row=2').fetchone()
+    db.execute('INSERT INTO images VALUES(?,?)',('a'*257,blob));db.execute('UPDATE map SET tile_id=? WHERE tile_id=?',('a'*257,old))
+   elif name=='unsafe_index':
+    db.executescript('ALTER TABLE images RENAME TO old_images;CREATE TABLE images(tile_id TEXT,tile_data BLOB);INSERT INTO images SELECT * FROM old_images;DROP TABLE old_images;')
+   elif name=='unsafe_view':db.execute('CREATE VIEW more AS SELECT 1')
+   elif name=='invalid_zoom':db.execute("INSERT INTO metadata VALUES('minzoom','invalid')")
+   elif name=='invalid_bounds':db.execute("UPDATE metadata SET value='90,0,-90,10' WHERE name='bounds'")
+   elif name=='view_ignored':db.executescript("DROP VIEW tiles;CREATE VIEW tiles AS SELECT 999 AS zoom_level,999 AS tile_column,999 AS tile_row,x'00' AS tile_data;")
  return path
 
 def run_native(binary,work):
@@ -92,13 +126,18 @@ def run_native(binary,work):
  cfg={'renderer':'cpu','layers':[{'id':'background','title':'Ground','kind':'raster','path':'background.tif'},{'id':'mvt','title':'Configured native MVT','kind':'vector','path':path.name,'vector_mbtiles':{'layer':'selected','fields':['kind','rank'],'filter':{'op':'eq','column':'kind','value':'keep'}},'style':style}]}
  cfg['layers'] += [
   {'id':'legacy-oracle','title':'Legacy decode oracle','kind':'geojson','path':'legacy.geojson','style':style},
-  {**cfg['layers'][1],'id':'mvt-xyz','title':'Explicit XYZ','path':xyz_path.name}]
+  {**cfg['layers'][1],'id':'mvt-xyz','title':'Explicit XYZ','path':xyz_path.name},
+  {**cfg['layers'][1],'id':'mvt-normalized','title':'External normalized MBTiles','path':'normalized.mbtiles'},
+  {**cfg['layers'][1],'id':'mvt-view-ignored','title':'Physical tables only','path':'view_ignored.mbtiles'},
+  {**cfg['layers'][1],'id':'mvt-broken-reference','title':'Broken image reference','path':'broken_reference.mbtiles'},
+  {**cfg['layers'][1],'id':'mvt-long-id','title':'Invalid tile ID','path':'long_id.mbtiles'}]
  (work/'config.json').write_text(json.dumps(cfg))
  trace=None
  if os.getenv('RUSTMAP_MBTILES_TRACE')=='1':
   trace=work/'native-exec.trace';wrapper=work/'trace-native-server'
   wrapper.write_text('#!/bin/sh\nexec strace -f --kill-on-exit -e trace=execve -o '+shlex.quote(str(trace))+' '+shlex.quote(str(binary))+' "$@"\n')
   wrapper.chmod(0o755);binary=wrapper
+ immutable_files={p:hashlib.sha256(p.read_bytes()).digest() for p in work.glob('*.mbtiles')}
  server=Native(binary,work,work/'server.log',work/'projects',extra_env={'MAP_PROJECT_EDITABLE_SOURCE_ZOOM':'1','MAP_POSTGIS_PARENT_ZOOM':'2','MAP_POSTGIS_PARENT_TTL_SECS':'300','MAP_POSTGIS_PARENT_DISK_DIR':str(work/'parent-cache'),'MAP_POSTGIS_QUERY_CACHE_EPOCH':'native-mbt-local'})
  try:
   layers=server.json('/layers');v=next(l for l in layers if l['id']=='mvt');assert v['vector_tile_layer']=='selected' and v['vector_tile_fields']=={'kind':'String','rank':'Number'} and v['min_zoom']==2 and v['max_zoom']==2 and not v['mvt_eligible'] and not v['queryable']
@@ -106,6 +145,14 @@ def run_native(binary,work):
   old=Image.open(io.BytesIO(server.get(f'/tiles/legacy-oracle/{Z}/{X}/{Y}.png')[0])).convert('RGBA')
   explicit_xyz=Image.open(io.BytesIO(server.get(f'/tiles/mvt-xyz/{Z}/{X}/{Y}.png')[0])).convert('RGBA')
   assert im.tobytes()==old.tobytes()==explicit_xyz.tobytes(),'native/TMS, explicit XYZ and previous-helper raster pixels must match exactly'
+  for id in ['mvt-normalized','mvt-view-ignored']:
+   external=Image.open(io.BytesIO(server.get(f'/tiles/{id}/{Z}/{X}/{Y}.png')[0])).convert('RGBA')
+   assert external.tobytes()==im.tobytes(),id
+   m=next(l for l in layers if l['id']==id)
+   assert m['vector_tile_native_zoom']==[2,2] and m['vector_tile_bounds']==[-90,-66,90,66],m
+  for id in ['mvt-broken-reference','mvt-long-id']:
+   assert server.call(f'/composite/{Z}/{X}/{Y}.png',{'layers':[{'id':id}],'renderer':'cpu','recover_sources':True},'POST')[0]>=400,id
+  print('MBTILES_EXTERNAL_NORMALIZED_PNG_EXACT_PASS flat, normalized, ignored view; native zoom and bounds; broken ID/image fails')
   print('MBTILES_LEGACY_PNG_EXACT_PASS on full 256px RGBA')
   assert im.getpixel((175,50))[:3]==(255,0,0),'actual point symbol'
   assert im.getpixel((75,150))[:3]==(0,0,255),'actual line symbol'
@@ -137,6 +184,10 @@ def run_native(binary,work):
   draft['nodes'][0]['filter']={'op':'eq','column':'secret','value':'never expose secret'};assert server.call(p,draft,'PUT')[0]>=400,'unselected attribute filter must fail'
   print('VECTOR MBTILES PASS: read-only indexed native gzip/raw PBF, TMS inversion, selected scalar fields/typed filter, point/line/polygon/hole, exact WMS+XYZ raster composition, live style preview, project inheritance, missing/corrupt, strict meta; parent opt-in does not mix local vector/raster with raw PostGIS or bypass their PNG cache')
  finally:server.close()
+ for p, digest in immutable_files.items():
+  assert hashlib.sha256(p.read_bytes()).digest()==digest,p.name
+  assert not any(pathlib.Path(str(p)+suffix).exists() for suffix in ['-wal','-shm','-journal']),p.name
+ print('MBTILES_EXTERNAL_ARCHIVES_IMMUTABLE_PASS original bytes and sidecars')
  if trace is not None:
   commands=trace.read_text(errors='replace').splitlines()
   assert commands and not any('execve(' in line and ('python3' in line or 'vector_mbtiles.py' in line) for line in commands),commands

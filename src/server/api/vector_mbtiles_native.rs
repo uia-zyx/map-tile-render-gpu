@@ -70,7 +70,23 @@ fn fingerprint(path:&Path)->Result<Fingerprint>{
     #[cfg(unix)]use std::os::unix::fs::MetadataExt;
     Ok(Fingerprint{len:m.len(),modified:m.modified()?,#[cfg(unix)]dev:m.dev(),#[cfg(unix)]ino:m.ino()})
 }
-struct Conn{api:&'static Api,db:Db,deadline:Box<Instant>,metadata:Option<Map<String,Value>>}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Schema{Flat,Normalized}
+impl Schema{
+ fn zoom_sql(self,reverse:bool)->&'static str{match(self,reverse){
+  (Self::Flat,false)=>"SELECT zoom_level FROM tiles ORDER BY zoom_level COLLATE BINARY LIMIT 1",
+  (Self::Flat,true)=>"SELECT zoom_level FROM tiles ORDER BY zoom_level COLLATE BINARY DESC LIMIT 1",
+  (Self::Normalized,false)=>"SELECT zoom_level FROM map ORDER BY zoom_level COLLATE BINARY LIMIT 1",
+  (Self::Normalized,true)=>"SELECT zoom_level FROM map ORDER BY zoom_level COLLATE BINARY DESC LIMIT 1",
+ }}
+ fn tile_sql(self)->&'static str {match self{
+  Self::Flat=>"SELECT tile_data FROM tiles WHERE zoom_level COLLATE BINARY=?1 AND tile_column COLLATE BINARY=?2 AND tile_row COLLATE BINARY=?3 LIMIT 2",
+  // Read only the indexed physical tables. The conventional public tiles VIEW
+  // is never executed, even when it contains arbitrary SQL or functions.
+  Self::Normalized=>"SELECT i.tile_data,typeof(m.tile_id),length(CAST(m.tile_id AS BLOB)) FROM map AS m LEFT JOIN images AS i ON i.tile_id COLLATE BINARY=m.tile_id COLLATE BINARY WHERE m.zoom_level COLLATE BINARY=?1 AND m.tile_column COLLATE BINARY=?2 AND m.tile_row COLLATE BINARY=?3 LIMIT 2",
+ }}
+}
+struct Conn{api:&'static Api,db:Db,deadline:Box<Instant>,metadata:Option<Map<String,Value>>,schema:Schema,derived_min:Option<u8>,derived_max:Option<u8>}
 // A connection is leased exclusively, never concurrently used. NOMUTEX
 // permits sequential access from different blocking worker threads.
 unsafe impl Send for Conn {}
@@ -86,7 +102,7 @@ impl Conn{
         // READONLY | NOMUTEX; no URI parameters, create or extension loading.
         let status=unsafe{(a.open)(name.as_ptr(),&mut db,0x1|0x8000|0x01000000,ptr::null())};
         if status!=OK||db.is_null(){if !db.is_null(){unsafe{(a.close)(db);}}bail!("native vector archive open failed");}
-        let mut c=Self{api:a,db,deadline:Box::new(Instant::now()+READ_TIMEOUT),metadata:None};
+        let mut c=Self{api:a,db,deadline:Box::new(Instant::now()+READ_TIMEOUT),metadata:None,schema:Schema::Flat,derived_min:None,derived_max:None};
         unsafe{
             ensure!((a.busy)(db,250)==OK,"native SQLite busy configuration failed");
             (a.limit)(db,0,(MAX_BLOB+4096) as c_int); // SQLITE_LIMIT_LENGTH
@@ -104,7 +120,7 @@ impl Conn{
             let mut s=c.prepare("PRAGMA journal_mode")?;
             ensure!(s.next()?&&s.text(0,32)?==b"delete"&&!s.next()?,"unexpected archive journal mode");
         }
-        c.check_schema()?;
+        c.schema=c.check_schema()?;
         let mut metadata=Map::new();
         {
             let mut s=c.prepare("SELECT name,value FROM metadata LIMIT 65")?;
@@ -115,16 +131,21 @@ impl Conn{
                 metadata.insert(key,Value::String(value));
             }
         }
+        // MBTiles 1.3 makes zoom metadata optional. Query the two indexed
+        // physical extrema only once per connection, never scan tile blobs.
+        if !metadata.contains_key("minzoom"){c.derived_min=Some(c.zoom_extreme(false)?);}
+        if !metadata.contains_key("maxzoom"){c.derived_max=Some(c.zoom_extreme(true)?);}
         c.metadata=Some(metadata); Ok(c)
     }
-    fn check_schema(&self)->Result<()> {
+    fn check_schema(&self)->Result<Schema> {
        use std::collections::BTreeSet;
-       let mut tables=BTreeSet::new(); let mut count=0;
+       let mut tables=BTreeSet::new(); let mut count=0;let mut tiles_view=false;
        let mut s=self.prepare("SELECT name,type,sql FROM sqlite_master LIMIT 65")?;
        while s.next()?{
            count+=1;ensure!(count<=64,"excessive archive schema");
            let name=std::str::from_utf8(s.text(0,1024)?)?;
            let typ=s.text(1,16)?;
+           if typ==b"view"&&name=="tiles"{ensure!(!tiles_view,"duplicate tiles view");tiles_view=true;continue;}
            ensure!(typ==b"table"||typ==b"index","unsupported MBTiles schema");
            if typ==b"table"&&!name.starts_with("sqlite_"){
                let sql=std::str::from_utf8(s.text(2,8192)?)?.trim_start().to_ascii_uppercase();
@@ -132,23 +153,49 @@ impl Conn{
                tables.insert(name.to_owned());
            }
        }
-       ensure!(tables==BTreeSet::from(["metadata".to_owned(),"tiles".to_owned()]),"unexpected MBTiles tables");
-       for (query,expected) in [("PRAGMA table_xinfo(metadata)",vec!["name","value"]),("PRAGMA table_xinfo(tiles)",vec!["zoom_level","tile_column","tile_row","tile_data"])]{
-           let mut s=self.prepare(query)?;let mut cols=BTreeSet::new();
-           while s.next()?{ensure!(cols.len()<expected.len()&&s.integer(6)?==0,"unsupported MBTiles table columns");cols.insert(std::str::from_utf8(s.text(1,128)?)?.to_owned());}
-           ensure!(cols==expected.into_iter().map(str::to_owned).collect(),"unexpected MBTiles columns");
+       let schema=if !tiles_view&&tables==BTreeSet::from(["metadata".to_owned(),"tiles".to_owned()]){Schema::Flat}
+        else if tables==BTreeSet::from(["metadata".to_owned(),"map".to_owned(),"images".to_owned()]){Schema::Normalized}
+        else{bail!("unexpected MBTiles tables")};
+       self.check_columns("PRAGMA table_xinfo(metadata)",&["name","value"])?;
+       let key=["zoom_level","tile_column","tile_row"];
+       match schema{
+        Schema::Flat=>{
+         self.check_columns("PRAGMA table_xinfo(tiles)",&["zoom_level","tile_column","tile_row","tile_data"])?;
+         self.check_unique("PRAGMA index_list(tiles)",&key)?;
+        },
+        Schema::Normalized=>{
+         self.check_columns("PRAGMA table_xinfo(map)",&["zoom_level","tile_column","tile_row","tile_id"])?;
+         self.check_columns("PRAGMA table_xinfo(images)",&["tile_id","tile_data"])?;
+         self.check_unique("PRAGMA index_list(map)",&key)?;
+         self.check_unique("PRAGMA index_list(images)",&["tile_id"])?;
+        }
        }
-       let mut s=self.prepare("PRAGMA index_list(tiles)")?;let mut indexed=false;let mut count=0;
+       Ok(schema)
+    }
+    fn check_columns(&self,query:&str,expected:&[&str])->Result<()>{
+       use std::collections::BTreeSet;
+       let mut s=self.prepare(query)?;let mut cols=BTreeSet::new();
+       while s.next()?{ensure!(cols.len()<expected.len()&&s.integer(6)?==0,"unsupported MBTiles table columns");cols.insert(std::str::from_utf8(s.text(1,128)?)?.to_owned());}
+       ensure!(cols==expected.iter().map(|s|s.to_string()).collect(),"unexpected MBTiles columns");Ok(())
+    }
+    fn check_unique(&self,query:&str,expected:&[&str])->Result<()>{
+       let mut s=self.prepare(query)?;let mut indexed=false;let mut count=0;
        while s.next()?{
            count+=1;ensure!(count<=64,"excessive MBTiles indexes");
            if s.integer(2)?!=1||s.integer(4)?!=0{continue;}
            let name=std::str::from_utf8(s.text(1,1024)?)?;
-           let mut q=self.prepare("SELECT name,cid,key FROM pragma_index_xinfo(?1) ORDER BY seqno")?;q.text_bind(1,name)?;
+           let mut q=self.prepare("SELECT name,cid,key,coll FROM pragma_index_xinfo(?1) ORDER BY seqno")?;q.text_bind(1,name)?;
            let mut keys=Vec::new();let mut n=0;let mut ordinary=true;
-           while q.next()?{n+=1;ensure!(n<=16,"excessive MBTiles index columns");if q.integer(2)?!=0{if q.integer(1)?<0{ordinary=false;continue;}keys.push(std::str::from_utf8(q.text(0,128)?)?.to_owned());}}
-           if ordinary&&keys.iter().map(String::as_str).eq(["zoom_level","tile_column","tile_row"]){indexed=true;}
+           while q.next()?{n+=1;ensure!(n<=16,"excessive MBTiles index columns");if q.integer(2)?!=0{if q.integer(1)?<0||!q.text(3,128)?.eq_ignore_ascii_case(b"BINARY"){ordinary=false;continue;}keys.push(std::str::from_utf8(q.text(0,128)?)?.to_owned());}}
+           if ordinary&&keys.iter().map(String::as_str).eq(expected.iter().copied()){indexed=true;}
        }
-       ensure!(indexed,"indexed MBTiles unique tile key required");Ok(())
+       ensure!(indexed,"indexed MBTiles unique key required");Ok(())
+    }
+    fn zoom_extreme(&self,reverse:bool)->Result<u8>{
+       let mut s=self.prepare(self.schema.zoom_sql(reverse))?;
+       ensure!(s.next()?,"missing MBTiles zoom metadata for empty archive");
+       let z=s.integer(0)?;ensure!((0..=22).contains(&z),"invalid MBTiles stored zoom");
+       Ok(z as u8)
     }
     fn reset_deadline(&mut self){*self.deadline=Instant::now()+READ_TIMEOUT;}
     fn prepare(&self,sql:&str)->Result<Statement<'_>>{
@@ -244,10 +291,10 @@ fn metadata(c:&Conn,settings:&Settings)->Result<(Metadata,bool)>{
  ensure!(m.get("format").and_then(Value::as_str).is_some_and(|s|s.eq_ignore_ascii_case("pbf")),"vector MBTiles format must be pbf");
  let scheme=m.get("scheme").and_then(Value::as_str).unwrap_or("tms");
  ensure!(scheme.eq_ignore_ascii_case("tms")||scheme.eq_ignore_ascii_case("xyz"),"invalid MBTiles scheme");
- let mut lo=zoom(m.get("minzoom").context("missing minzoom")?)?;let mut hi=zoom(m.get("maxzoom").context("missing maxzoom")?)?;
+ let mut lo=if let Some(v)=m.get("minzoom"){zoom(v)?}else{c.derived_min.context("missing minzoom")?};let mut hi=if let Some(v)=m.get("maxzoom"){zoom(v)?}else{c.derived_max.context("missing maxzoom")?};
  ensure!(lo<=hi,"invalid archive zoom");
- if let Some(b)=m.get("bounds").and_then(Value::as_str){let bounds=b.split(',').map(str::parse::<f64>).collect::<std::result::Result<Vec<_>,_>>()?;
- ensure!(bounds.len()==4&&bounds.iter().all(|v|v.is_finite())&&-180.<=bounds[0]&&bounds[0]<bounds[2]&&bounds[2]<=180.&&-85.051129<=bounds[1]&&bounds[1]<bounds[3]&&bounds[3]<=85.051129,"invalid archive bounds");}
+ let bounds=if let Some(b)=m.get("bounds").and_then(Value::as_str){let bounds=b.split(',').map(str::parse::<f64>).collect::<std::result::Result<Vec<_>,_>>()?;
+ ensure!(bounds.len()==4&&bounds.iter().all(|v|v.is_finite())&&-180.<=bounds[0]&&bounds[0]<bounds[2]&&bounds[2]<=180.&&-85.051129<=bounds[1]&&bounds[1]<bounds[3]&&bounds[3]<=85.051129,"invalid archive bounds");Some([bounds[0],bounds[1],bounds[2],bounds[3]])}else{None};
  let doc=serde_json::from_str::<UniqueJson>(m.get("json").and_then(Value::as_str).context("missing vector MBTiles JSON")?)?.0;
  let layers=doc.get("vector_layers").and_then(Value::as_array).context("missing vector layers")?;
  ensure!(!layers.is_empty()&&layers.len()<=64,"invalid vector layers");
@@ -257,7 +304,7 @@ fn metadata(c:&Conn,settings:&Settings)->Result<(Metadata,bool)>{
  let fields=layer.get("fields").and_then(Value::as_object).context("selected vector fields missing")?;ensure!(fields.len()<=512,"excessive vector fields");
  let mut chosen=BTreeMap::new();for name in &settings.fields{let typ=fields.get(name).and_then(Value::as_str).context("selected vector field missing")?;ensure!(matches!(typ,"String"|"Number"|"Boolean"),"unsupported vector field type");chosen.insert(name.clone(),typ.to_owned());}
  if let Some(v)=layer.get("minzoom"){lo=lo.max(zoom(v)?);}if let Some(v)=layer.get("maxzoom"){hi=hi.min(zoom(v)?);}ensure!(lo<=hi,"invalid layer zoom");
- Ok((Metadata{min_zoom:lo,max_zoom:hi,fields:chosen,full_features:false,feature_count:None,bounds:None,archive_id:None,archive_revision:None},scheme.eq_ignore_ascii_case("xyz")))
+ Ok((Metadata{min_zoom:lo,max_zoom:hi,fields:chosen,full_features:false,feature_count:None,bounds,archive_id:None,archive_revision:None},scheme.eq_ignore_ascii_case("xyz")))
 }
 fn valid_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&!s.chars().any(|c|c<' ')}
 pub(super) async fn inspect(path:&Path,settings:&Settings)->Result<Metadata>{
@@ -349,10 +396,10 @@ pub(super) async fn fetch(path:&Path,settings:&Settings,t:Tile)->Result<geojson:
  let p=path_ok(path,false)?;let settings=settings.clone();let permit=permit().await?;
  tokio::task::spawn_blocking(move||{
  let _permit=permit;let lease=Lease::get(&p)?;let c=lease.conn();let (contract,xyz)=metadata(c,&settings)?;let saved=settings.metadata.as_ref().context("missing saved vector metadata")?;
- ensure!(contract.min_zoom==saved.min_zoom&&contract.max_zoom==saved.max_zoom&&contract.fields==saved.fields&&(contract.min_zoom..=contract.max_zoom).contains(&t.z),"vector MBTiles metadata changed or zoom invalid");
+ ensure!(contract.min_zoom==saved.min_zoom&&contract.max_zoom==saved.max_zoom&&contract.fields==saved.fields&&contract.bounds==saved.bounds&&(contract.min_zoom..=contract.max_zoom).contains(&t.z),"vector MBTiles metadata changed or zoom invalid");
  let row=if xyz{t.y as i64}else{(1i64<<t.z)-1-t.y as i64};
- let data={let mut q=c.prepare("SELECT tile_data FROM tiles WHERE zoom_level=?1 AND tile_column=?2 AND tile_row=?3 LIMIT 2")?;q.int_bind(1,t.z as i64)?;q.int_bind(2,t.x as i64)?;q.int_bind(3,row)?;
- if q.next()?{let bytes=q.blob(0,MAX_BLOB)?.to_vec();ensure!(!q.next()?,"duplicate MBTiles tile");decode(&bytes,&settings,t,&contract)?}else{geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{features:vec![],bbox:None,foreign_members:None})}};
+ let data={let mut q=c.prepare(c.schema.tile_sql())?;q.int_bind(1,t.z as i64)?;q.int_bind(2,t.x as i64)?;q.int_bind(3,row)?;
+ if q.next()?{if c.schema==Schema::Normalized{ensure!(matches!(q.text(1,16)?,b"text"|b"blob"|b"integer")&&(1..=256).contains(&q.integer(2)?),"invalid normalized MBTiles tile ID");}let bytes=q.blob(0,MAX_BLOB)?.to_vec();ensure!(!q.next()?,"duplicate MBTiles tile");decode(&bytes,&settings,t,&contract)?}else{geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{features:vec![],bbox:None,foreign_members:None})}};
  lease.finish()?;READS.fetch_add(1,Ordering::Relaxed);Ok(data)
  }).await?
 }
@@ -386,7 +433,11 @@ mod tests{
     println!("MBTILES_BENCH workers={workers} legacy_wall_ms={:.3} legacy_p50={:.3} legacy_p95={:.3} native_wall_ms={:.3} native_p50={:.3} native_p95={:.3} legacy_cpu_ms={:.3} native_cpu_ms={:.3}",measurements[0].0,measurements[0].1,measurements[0].2,measurements[1].0,measurements[1].1,measurements[1].2,measurements[0].3,measurements[1].3);
    }
    for name in ["bad_command","bad_tags","bad_hole","gzip_tail"]{let variant=p.with_file_name(format!("{name}.mbtiles"));ensure!(fetch(&variant,&s,t).await.is_err(),"malformed fixture accepted");}
-   for name in ["view","unindexed"]{let variant=p.with_file_name(format!("{name}.mbtiles"));ensure!(inspect(&variant,&s).await.is_err(),"unsafe schema accepted");}
+   let normalized=p.with_file_name("normalized.mbtiles");let mut normalized_settings=s.clone();normalized_settings.metadata=Some(inspect(&normalized,&normalized_settings).await?);
+   assert_eq!(normalized_settings.metadata.as_ref().unwrap().bounds,Some([-90.,-66.,90.,66.]));
+   assert!(equal(&serde_json::to_value(fetch(&normalized,&normalized_settings,t).await?)?,&serde_json::to_value(legacy(&p,t)?)?));
+   for name in ["broken_reference","long_id"]{let variant=p.with_file_name(format!("{name}.mbtiles"));ensure!(fetch(&variant,&normalized_settings,t).await.is_err(),"invalid normalized reference accepted");}
+   for name in ["view","unindexed","unsafe_index","unsafe_view","invalid_zoom","invalid_bounds"]{let variant=p.with_file_name(format!("{name}.mbtiles"));ensure!(inspect(&variant,&s).await.is_err(),"unsafe schema accepted");}
    println!("MBTILES_NATIVE_FIXTURE_PASS opened={} reused={} reads={}",OPENED.load(Ordering::Relaxed),REUSED.load(Ordering::Relaxed),READS.load(Ordering::Relaxed));Ok(())
  }
 }
