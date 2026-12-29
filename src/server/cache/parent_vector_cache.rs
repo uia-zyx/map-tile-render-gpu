@@ -618,6 +618,28 @@ impl ParentCache{
         out.ready=out.query.clone();let extra=MANAGED_READY_KEYS.saturating_sub(out.ready.len());out.ready.extend(wider.into_iter().take(extra));
         self.managed_shard_candidates.fetch_add(out.ready.len() as u64,Ordering::Relaxed);out
     }
+    /// Deterministic complete configured-parent volumes for lower managed
+    /// demand. Keep source/filter/epoch/revision/tolerance identical, prefer
+    /// the nearest eligible configured ancestor and minimum covering halo.
+    /// No directory scan; each configured start has at most six variants.
+    fn managed_demand_keys(&self,app:&Shared,idx:usize,c:Settings,tile:Tile,key:&Key,bbox:[f64;4])->Vec<Key>{
+        let Some(identity)=app.source_identities[idx]else{return Vec::new()};
+        let epoch=app.source_cache.source_epoch();let mut out=Vec::new();
+        for z in (c.parent..=key.parent.z).rev().filter(|z|c.is_start(*z)){
+            if z!=key.parent.z&&key.simplification.is_some(){continue;}
+            let Some(parent)=ancestor(tile,z)else{continue;};
+            let mut previous=None;
+            for padding in [c.padding(z,false),128,256,512,1024,1200]{
+                if previous.is_some_and(|p|padding<=p){continue;}previous=Some(padding);
+                if !contains(parent.lonlat_bounds(f64::from(padding)),bbox){continue;}
+                let mut name=parent_vector_disk::block_name_variant(&key.prefix,&identity.filter,&epoch,key.revision,parent,padding,key.simplification);
+                name.truncate(name.len()-4);name.push_str(".managed.bin");
+                out.push(Key{prefix:key.prefix.clone(),name,revision:key.revision,parent,padding,simplification:key.simplification});
+                if out.len()>=REGION_KEYS{return out;}
+            }
+        }
+        out
+    }
     async fn density_rejected(&self,key:&Key)->bool{
         let Some(disk)=self.disk.as_ref().filter(|d|d.managed_unlimited())else{return false;};
         let Some(name)=parent_vector_disk::density_marker_name(&key.prefix,&key.name)else{return false;};
@@ -983,7 +1005,12 @@ impl ParentCache{
     pub(super) async fn fetch(&self,app:&Shared,idx:usize,tile:Tile,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
         let c=self.config?.for_source(super::source_cache::managed_regional_source(&app.layers[idx]).is_some());
         let key=self.key(app,idx,tile)?;
-        if c.background||super::admission::is_prefetch(){
+        // Stock regional (or explicit strict) managed sources must start
+        // their eligible lower-band work on the visible demand, not query
+        // an exact child and then repeat a parent probe in the idle lane.
+        // Explicit background policy and speculative requests stay read-only.
+        let demand_managed=c.strict&&!c.strict_for(tile.z)&&key.name.ends_with(".managed.bin")&&!super::admission::is_prefetch();
+        if (c.background&&!demand_managed)||super::admission::is_prefetch(){
             // Background-policy foreground and speculative PNG paths never
             // start additional speculative parent SQL. A ready raw
             // block can still answer the exact native membership query.
@@ -1006,8 +1033,28 @@ impl ParentCache{
             let (ready,complete)=self.managed_ready(&managed_splits.ready,bbox,selection,true).await;
             if ready.is_some(){return ready;}
             let split=self.split_key(app,idx,tile);
+            let demand_keys=if demand_managed{self.managed_demand_keys(app,idx,c,tile,&key,bbox)}else{Vec::new()};
+            if demand_managed{
+                let (ready,demand_complete)=self.managed_ready(&demand_keys,bbox,selection,true).await;
+                if ready.is_some(){return ready;}
+                if demand_complete{self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
+            }
             if let Some(value)=self.reuse_regions(app,idx,c,tile,&key,split.as_ref(),bbox,selection).await{return Some(value);}
             if complete||primary_complete{self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
+            if demand_managed{
+                // One nearest covering configured parent, smallest eligible
+                // halo. The existing native budget, cooldown and deadline
+                // remain hard; no child SQL on the successful persisted path.
+                if let Some(parent)=demand_keys.first(){
+                    let deadline=(parent.parent.z<14).then(||tokio::time::Instant::now()+COARSE_PROBE_BUDGET);
+                    if let Some(block)=self.probe(app,idx,parent,deadline).await{
+                        let value=self.selected(parent,block,bbox,selection,parent!=&key);
+                        if value.is_some(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),parent_zoom=parent.parent.z,padding=parent.padding,"parent_demand_served");}
+                        return value;
+                    }
+                }
+                self.fallback.fetch_add(1,Ordering::Relaxed);return None;
+            }
             if !covered&&managed_splits.query.is_empty(){self.uncovered_fallbacks.fetch_add(1,Ordering::Relaxed);self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
             let deadline=(key.parent.z<14).then(||tokio::time::Instant::now()+COARSE_PROBE_BUDGET);
             if covered{if let Some(block)=self.probe(app,idx,&key,deadline).await{return self.selected(&key,block,bbox,selection,false);}}
@@ -1033,14 +1080,16 @@ impl ParentCache{
         }
         let covered=contains(key.bbox(),bbox);
         let split=self.split_key(app,idx,tile).filter(|k|contains(k.bbox(),bbox));
+        // Prefer complete persisted coverage before any database probe,
+        // including earlier configured bands and neighboring proven halos.
+        // A missing/uncovered current band is not evidence that an older
+        // covering ancestor is absent.
+        if covered{if let Some(block)=self.lookup(&key).await{return self.selected(&key,block,bbox,selection,false);}}
+        if let Some(split)=&split{if let Some(block)=self.lookup(split).await{return self.selected(split,block,bbox,selection,true);}}
+        if let Some(value)=self.reuse_regions(app,idx,c,tile,&key,split.as_ref(),bbox,selection).await{return Some(value);}
         if !covered&&split.is_none(){
             self.uncovered_fallbacks.fetch_add(1,Ordering::Relaxed);self.fallback.fetch_add(1,Ordering::Relaxed);return None;
         }
-        // Prefer a complete previously persisted coarse block, then an already
-        // complete subdivision. Do not retry a dense ancestor before reusing
-        // valid split data, even after its rejection cooldown expires.
-        if covered{if let Some(block)=self.lookup(&key).await{return self.selected(&key,block,bbox,selection,false);}}
-        if let Some(split)=&split{if let Some(block)=self.lookup(split).await{return self.selected(split,block,bbox,selection,true);}}
         let deadline=(key.parent.z<14).then(||tokio::time::Instant::now()+COARSE_PROBE_BUDGET);
         if covered{
             if let Some(block)=self.probe(app,idx,&key,deadline).await{return self.selected(&key,block,bbox,selection,false);}
@@ -1203,6 +1252,15 @@ impl ParentCache{
             let candidate=if coarse.name.ends_with(".managed.bin"){
                 let bbox=tile.lonlat_bounds(PADDING);let covered=contains(coarse.bbox(),bbox);
                 if row.status=="ready"&&covered{continue;}
+                // A lower managed foreground demand may have persisted a
+                // wider same-band or earlier complete covering parent.
+                // Do not schedule a redundant canonical probe for that exact
+                // viewport. This is coverage-only, not a new ready row.
+                if c.strict&&!c.strict_for(tile.z){
+                    let requested=super::source_cache::saved_composite_bbox(&app.layers[*idx].cfg.style,tile);
+                    let keys=self.managed_demand_keys(app,*idx,c,tile,coarse,requested);
+                    if self.managed_ready(&keys,requested,None,false).await.1{continue;}
+                }
                 // Earlier detailed bands can already cover the entire
                 // current parent including its halo. Avoid a redundant
                 // speculative query; this is not a new complete row.
