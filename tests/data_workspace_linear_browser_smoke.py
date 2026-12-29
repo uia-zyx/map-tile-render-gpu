@@ -52,7 +52,7 @@ threading.Thread(target=server.serve_forever,daemon=True).start()
 url=f'http://127.0.0.1:{server.server_port}/studio?project=p&workspace=data'
 def layout(page):
  return page.evaluate("""() => {
- const main=document.querySelector('.data-workspace-linear'), selectors=['.data-sources-section','.connections-panel','.data-files-section','.data-add-section','.data-terrain-section','.data-layer-diagnostics','.data-project-settings'];
+ const main=document.querySelector('.data-workspace-linear'), selectors=['.data-sources-section','.data-files-section','.data-add-section','.data-terrain-section','.data-layer-diagnostics'];
  const boxes=selectors.map(s=>document.querySelector(s).getBoundingClientRect());const mainBox=main.getBoundingClientRect();
  return {ordered:boxes.every((r,i)=>i===0||r.top>=boxes[i-1].bottom-1),wide:boxes.every(r=>r.width>=mainBox.width*.9),noHorizontal:main.scrollWidth<=main.clientWidth+1&&document.documentElement.scrollWidth<=innerWidth+1,inner:[...main.querySelectorAll('.data-source-list,.data-file-list,.data-connection-tables,.structure-content,.project-picker')].every(e=>e.scrollHeight<=e.clientHeight+1||!['auto','scroll'].includes(getComputedStyle(e).overflowY))};
  }""")
@@ -60,6 +60,15 @@ with sync_playwright() as pw:
  browser=pw.chromium.launch(executable_path=os.environ.get('CHROME_PATH','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage'])
  ctx=browser.new_context(viewport={'width':1440,'height':900},color_scheme='dark',locale='ru-RU');page=ctx.new_page();errors=[];page.on('pageerror',lambda e: errors.append(str(e)))
  page.goto(url);page.locator('.data-source-row').first.wait_for()
+ page.get_by_role('button',name='Настройки',exact=True).click()
+ page.get_by_role('button',name='Проверить все подключения').click()
+ page.get_by_text('Подключение работает',exact=True).wait_for();page.get_by_text('База недоступна',exact=True).wait_for()
+ page.locator('[data-source="database-a"] summary').click()
+ page.locator('[data-source="database-b"] summary').click()
+ assert page.locator('[data-source="database-b"] [data-table="roads"] button').is_disabled()
+ page.locator('[data-source="database-a"] [data-table="points"] button').click()
+ assert page.get_by_label('Разрешённый источник').input_value()=='database-a'
+ page.locator('.data-source-row').first.wait_for()
  assert all(layout(page).values()),layout(page)
  assert page.locator('.data-source-row').count()==6
  assert page.get_by_role('button',name='Удалить источник source-1').is_disabled()
@@ -69,13 +78,6 @@ with sync_playwright() as pw:
  page.get_by_role('button',name='Удалить источник source-8').click()
  assert page.get_by_text('Источники не найдены',exact=True).is_visible()
  page.get_by_label('Поиск по источникам').fill('')
- page.get_by_role('button',name='Проверить все подключения').click()
- page.get_by_text('Подключение работает',exact=True).wait_for();page.get_by_text('База недоступна',exact=True).wait_for()
- page.locator('[data-source="database-a"] summary').click()
- page.locator('[data-source="database-b"] summary').click()
- assert page.locator('[data-source="database-b"] [data-table="roads"] button').is_disabled()
- page.locator('[data-source="database-a"] [data-table="points"] button').click()
- assert page.get_by_label('Разрешённый источник').input_value()=='database-a'
  page.get_by_label('Алиас источника').fill('points-db')
  page.get_by_role('button',name='Добавить источник',exact=True).click()
  page.locator('[data-source-row="points-db"] .data-source-info').wait_for()
@@ -97,8 +99,6 @@ with sync_playwright() as pw:
  page.get_by_role('button',name='Создать рельеф',exact=True).click()
  page.get_by_role('dialog',name='Рельеф карты').wait_for()
  page.get_by_role('button',name='Закрыть инструмент карты').click()
- page.get_by_role('button',name='Настройки проекта',exact=True).click()
- assert page.locator('.data-project-settings .data-advanced').first.get_attribute('open') is not None
  page.locator('.data-workspace-linear').evaluate('(e)=>e.scrollTop=0')
  page.screenshot(path=str(OUT/'data-linear-desktop-saved.png'))
  assert not errors,errors;ctx.close()
@@ -107,8 +107,9 @@ with sync_playwright() as pw:
  page.locator('.data-source-row').first.wait_for();assert all(layout(page).values()),layout(page)
  assert page.get_by_label('Search sources').count()==1
  page.screenshot(path=str(OUT/'data-linear-mobile-en.png'))
- page.locator('.connections-panel').scroll_into_view_if_needed();page.screenshot(path=str(OUT/'data-linear-mobile-connections.png'))
  page.locator('.data-files-section').scroll_into_view_if_needed();page.screenshot(path=str(OUT/'data-linear-mobile-files.png'))
+ page.get_by_role('button',name='Settings',exact=True).click()
+ page.locator('.connections-panel').scroll_into_view_if_needed();page.screenshot(path=str(OUT/'data-linear-mobile-connections.png'))
  assert not errors,errors;ctx.close();browser.close()
 server.shutdown()
 print('DATA WORKSPACE LINEAR PASS: desktop/mobile RU/EN full-width ordered sections, single scroll, search/pagination, unused-delete and used guard, DB health/selection, upload, source/layer save, terrain/settings entry point; mocked API explicitly')

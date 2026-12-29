@@ -77,11 +77,9 @@ try{
  await send('Page.enable');await send('Runtime.enable');await send('DOM.enable');
  await send('Page.addScriptToEvaluateOnNewDocument',{source:"try{if(!localStorage.getItem('map-tile-gpu.language'))localStorage.setItem('map-tile-gpu.language','ru')}catch{}"});
  await viewport(1440,900);
- await navigate('/studio?project=ui&workspace=data');
- await until('!!document.querySelector(".data-structure .connections-panel [data-source=alpha-db]")','actual Data workspace connection list');
- const linearLayout=`(()=>{const main=document.querySelector('.data-workspace-linear');const a=['.data-sources-section','.connections-panel','.data-files-section','.data-add-section','.data-terrain-section'].map(s=>document.querySelector(s).getBoundingClientRect());return a.every((r,i)=>r.width>=main.clientWidth*.9&&(i===0||r.top>=a[i-1].bottom-1))&&main.scrollWidth<=main.clientWidth+1&&![...main.querySelectorAll('.data-source-list,.data-connection-tables,.data-file-list')].some(e=>e.scrollHeight>e.clientHeight+1&&['auto','scroll'].includes(getComputedStyle(e).overflowY));})()`;
- assert.ok(await evaluate(linearLayout),'ordered, full-width and no nested data list scrollers');
- await screenshot('data-workspace-linear-desktop');
+ await navigate('/studio?project=ui&workspace=settings');
+ await until('!!document.querySelector(".settings-workspace .connections-panel [data-source=alpha-db]")','actual Settings workspace connection list');
+ const linearLayout=`(()=>{const main=document.querySelector('.data-workspace-linear');const a=['.data-sources-section','.data-files-section','.data-add-section','.data-terrain-section'].map(s=>document.querySelector(s).getBoundingClientRect());return a.every((r,i)=>r.width>=main.clientWidth*.9&&(i===0||r.top>=a[i-1].bottom-1))&&main.scrollWidth<=main.clientWidth+1&&![...main.querySelectorAll('.data-source-list,.data-connection-tables,.data-file-list')].some(e=>e.scrollHeight>e.clientHeight+1&&['auto','scroll'].includes(getComputedStyle(e).overflowY));})()`;
 
  await clickText('.connections-panel button','Проверить все подключения');
  await until('["Есть ошибки таблиц","Подключение работает","Подключение не настроено","База недоступна"].every(t=>document.querySelector(".connections-panel").textContent.includes(t))','independent connection statuses');
@@ -92,28 +90,24 @@ try{
  await evaluate('document.querySelector(".connections-panel").scrollIntoView({block:"start"});true');
  await screenshot('data-connections-desktop');
  const aliases={};
- for(const id of ['alpha-db','beta-db']){
-  await click('[data-source='+id+'] [data-table=points] button');
-  await until('document.querySelector(\'select[aria-label="Разрешённый источник"]\').value==='+JSON.stringify(id),'selected database '+id);
-  aliases[id]=await evaluate(`document.querySelector('input[aria-label="Алиас источника"]').value`);
-  await clickText('.data-structure button','Добавить источник');
- }
+ await click('[data-source=alpha-db] [data-table=points] button');
+ await until(`document.querySelector('select[aria-label="Разрешённый источник"]')?.value==="alpha-db"`,'Settings selected database in Data');
+ assert.ok(await evaluate(linearLayout),'ordered, full-width and no nested data list scrollers');
+ assert.ok(await evaluate('!document.querySelector(".connections-panel")'));
+ await screenshot('data-workspace-linear-desktop');
+ aliases['alpha-db']=await evaluate(`document.querySelector('input[aria-label="Алиас источника"]').value`);
+ await clickText('.data-structure button','Добавить источник');
+ const chooseAlias=async (id,alias)=>{await select('select[aria-label="Разрешённый источник"]',id);await select('select[aria-label="Таблица PostGIS"]','points');await enter('input[aria-label="Алиас источника"]',alias);};
+ aliases['beta-db']='beta-db-points';await chooseAlias('beta-db',aliases['beta-db']);await clickText('.data-structure button','Добавить источник');
  const betaRow='[data-source-row='+JSON.stringify(aliases['beta-db'])+']';
  await until('!!document.querySelector('+JSON.stringify(betaRow)+')','second actual database source draft');
  await click(betaRow+' button[aria-label='+JSON.stringify('Удалить источник '+aliases['beta-db'])+']');
  await until('!document.querySelector('+JSON.stringify(betaRow)+')','unused source removed from draft, no data deleted');
- await click('[data-source=beta-db] [data-table=points] button');
- await until(`document.querySelector('select[aria-label="Разрешённый источник"]').value==="beta-db"`,'reselect same real database');
- await clickText('.data-structure button','Добавить источник');
+ await chooseAlias('beta-db',aliases['beta-db']);await clickText('.data-structure button','Добавить источник');
  await until('!!document.querySelector('+JSON.stringify(betaRow)+')','actual database source restored');
- // Many aliases are draft-only and must not mutate source data. Exercise
- // pagination and search, then remove all temporary aliases before saving.
  const tempAliases=[];
  for(let i=0;i<5;i++){
-  await click('[data-source=alpha-db] [data-table=points] button');
-  await until('Array.from(document.querySelectorAll(".data-add-section button")).some(b=>b.textContent.includes("Добавить источник")&&!b.disabled)','new unique temporary alias ready');
-  const id=await evaluate(`document.querySelector('input[aria-label="Алиас источника"]').value`);
-  tempAliases.push(id);await clickText('.data-structure button','Добавить источник');
+  const id='temporary-alpha-'+i;await chooseAlias('alpha-db',id);tempAliases.push(id);await clickText('.data-structure button','Добавить источник');
  }
  await until('document.querySelector(".data-pagination")?.textContent.includes("2 / 2")&&document.querySelectorAll(".data-source-row").length===1','second bounded source page');
  await click('.data-sources-section button[aria-label="Предыдущая страница"]');
@@ -173,14 +167,15 @@ try{
  assert.ok(data.active.nodes.some(n=>n.kind==='layer'&&n.source_id===aliases['alpha-db']),'native persisted layer references the same database alias');
  assert.ok(data.active.sources.find(s=>s.kind==='asset').path.endsWith('.geojson'));
  await viewport(390,844);
- await until('!!document.querySelector(".connections-panel")','mobile catalog');
  assert.ok(await evaluate(linearLayout),'mobile ordered full-width data workspace');
+ await clickText('.workspace-nav button','Настройки');
+ await until('!!document.querySelector(".connections-panel")','mobile catalog');
  await clickText('.connections-panel button','Проверить все подключения');
  await until('document.querySelector(".connections-panel").textContent.includes("База недоступна")','mobile connection statuses');
  assert.ok(await evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1'));
  await evaluate('document.querySelector(".connections-panel").scrollIntoView({block:"start"});true');
  await screenshot('data-connections-mobile');
- await evaluate("localStorage.setItem('map-tile-gpu.language','en');true");await navigate('/studio?project=ui&workspace=data');
+ await evaluate("localStorage.setItem('map-tile-gpu.language','en');true");await navigate('/studio?project=ui&workspace=settings');
  await until('document.querySelector(".connections-panel")?.textContent.includes("Database connections")','English catalog');
  assert.ok(await evaluate('document.querySelector(".connections-panel").textContent.includes("Check all connections")'));
  assert.ok(await evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1'));
@@ -192,8 +187,8 @@ try{
  await viewport(390,844);
  await evaluate("localStorage.setItem('map-tile-gpu.language','ru');true");
  await navigate('/studio?project=multi&workspace=data');
- await until('!!document.querySelector(".data-advanced summary")','query cache settings');
- await clickText('.data-advanced summary','Настройки проекта');
+ await until('!!document.querySelector("#live-vector-cache summary")','query cache settings');
+ await click('#live-vector-cache summary');
  await until('!!document.querySelector("[data-testid=project-query-cache] select")','query cache source selector');
  await evaluate('document.querySelector("[data-testid=project-query-cache]").scrollIntoView({block:"start"});true');
  await screenshot('query-cache-ru-mobile');

@@ -90,7 +90,7 @@ try{
  assert.ok(await evaluate('document.querySelector(".studio-guide").scrollWidth<=document.querySelector(".studio-guide").clientWidth+1'));
  await screenshot('guide-desktop');
  await clickText('.studio-guide-lesson button','Открыть экспорт');
- await until('!('+guideOpen+') && '+activeTab('Экспорт'),'guide opens real export inspector');
+ await until('!('+guideOpen+') && '+activeTab('Атлас'),'guide opens real export inspector');
  assert.equal(await evaluate('new URLSearchParams(location.search).has("guide")'),false);
  assert.ok(await evaluate('!!document.querySelector("#selectRegion") && !!document.querySelector("#exportWms")'));
  await click(guideButton);
@@ -252,8 +252,8 @@ try{
  await navigate('/studio?guide=export');
  await until(guideOpen+' && '+title('Выгрузить карту'),'export guide opens');
  await clickText('.studio-guide-lesson button','Открыть экспорт');
- await until('document.querySelector("#export-sheet-tab")?.getAttribute("aria-selected")==="true"','new default sheet workflow');
- assert.ok(await evaluate('document.querySelector("#export-technical-panel").hidden'));
+ await until('!!document.querySelector("#export-sheet-panel")','new default sheet workflow');
+ assert.ok(await evaluate('!document.querySelector("#export-technical-panel")'));
  const sheetCaps=await evaluate(`fetch('/exports/sheets/capabilities').then(async r=>r.ok?await r.json():null).catch(()=>null)`);
  const sheetAvailable=sheetCaps?.available===true;
  const chooseByAria=(label,value)=>evaluate(`(()=>{const e=Array.from(document.querySelectorAll('select')).find(e=>e.getAttribute('aria-label')===${JSON.stringify(label)});if(!e)throw Error('missing select '+${JSON.stringify(label)});e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
@@ -371,7 +371,8 @@ try{
   assert.equal(await evaluate('!!document.querySelector("#exportSheet")'),false);
   console.log('STUDIO SHEET BROWSER: native capability unavailable; no fabricated export, technical mode remains');
  }
- await click('#export-technical-tab');
+ await viewport(1440,900);await clickText('.workspace-nav>button','Карта');
+ await click('.topbar button[aria-label="Создать тайлы и PNG"]');
  assert.ok(await evaluate('!document.querySelector("#export-technical-panel").hidden && !!document.querySelector("#exportWms")'));
  // WMS remains standard one-BBOX GetMap, not a sheet or a ZIP. The actual
  // native capability must authorize any dimension above 2048.
