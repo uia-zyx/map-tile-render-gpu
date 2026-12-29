@@ -194,6 +194,14 @@ fn present_value<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<
     Value::deserialize(d).map(Some)
 }
 impl Condition {
+    // MVT projections contain only explicitly selected scalar attributes.
+    pub(crate) fn mvt_source_field(&self)->Option<(&str,bool)>{
+        match &self.input{
+            Input::Zoom=>None,
+            Input::Field{field}=>Some((field,false)),
+            Input::ParsedField{field,json_path,..}=>Some((field,json_path.is_some())),
+        }
+    }
     pub(crate) fn validate(&self) -> Result<()> {
         self.input.validate()?;
         match self.op {

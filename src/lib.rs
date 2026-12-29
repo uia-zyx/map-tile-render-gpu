@@ -9,7 +9,7 @@ pub mod infra;
 pub use engine::{aggregation, blend, cuda, declutter, generalization, geometry, gpu, hillshade, render_failure, shared_overlay, spatial_mask, tile};
 pub(crate) use engine::cpu_raster;
 pub use style::{civil_symbols, labels, marker, pattern, raster_display, scale_visibility, style_expr};
-pub use data::{catalog, manual_query, raster_cache, source_failure, sources};
+pub use data::{catalog, manual_query, mvt_decode, raster_cache, source_failure, sources};
 pub(crate) use data::{pg_pool, postgis_wkb};
 pub(crate) use project::project_upload;
 pub use infra::observability;

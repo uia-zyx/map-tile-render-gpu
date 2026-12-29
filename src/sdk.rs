@@ -55,6 +55,58 @@ impl VectorScene {
     }
 }
 
+
+/// A reusable native scene decoded from one exact standard MVT ancestor.
+/// The requested output must be a descendant; source geometries retain
+/// Tegola's original encoded coordinates, extent, buffer and quantization.
+pub struct MvtVectorScene{
+    anchor:Tile,
+    fields:std::collections::BTreeMap<String,String>,
+    scene:VectorScene,
+}
+pub use crate::data::mvt_decode::{MvtSourceTile,MvtLayerSpec,TegolaCacheTile};
+impl MvtVectorScene{
+    pub fn from_tile(source:&MvtSourceTile,spec:&MvtLayerSpec)->Result<Self>{
+        Ok(Self{anchor:source.anchor(),fields:spec.fields.clone(),scene:VectorScene::new(source.decode_layer(spec)?)?})
+    }
+    pub fn anchor(&self)->Tile{self.anchor}
+    pub fn metadata(&self)->crate::geometry::SceneMetadata{self.scene.metadata()}
+    fn validate_style(&self,style:&Style)->Result<()>{
+        style.validate()?;
+        // These modes can read implicit, unprojected attributes or project
+        // assets. Never silently omit those dependencies in a native tile
+        // scene. Basic paint, direct feature rules and selected label fields
+        // retain the same existing renderer implementation.
+        ensure!(style.expressions.is_none()&&!style.road_attributes&&!style.line_grade&&style.road_options.is_none()
+            &&!style.civil_symbols&&!style.civil_symbols_monochrome&&!style.civil_symbols_fallback&&!style.civil_symbols_historical
+            &&style.building_aggregation.is_none(),"MVT SDK style requires unsupported implicit/complex source attributes");
+        let require=|field:&str|->Result<()>{ensure!(self.fields.contains_key(field),"MVT style references an unselected scalar field");Ok(())};
+        let condition=|c:&crate::style_expr::Condition|->Result<()>{
+            if let Some((field,nested))=c.mvt_source_field(){ensure!(!nested,"MVT style nested field traversal unavailable");require(field)?;}Ok(())
+        };
+        if let Some(filter)=&style.feature_filter{for c in &filter.conditions{condition(c)?;}}
+        if let Some(passes)=&style.symbol_passes{for pass in passes{for c in &pass.conditions{condition(c)?;}}}
+        if let Some(fill)=&style.feature_fill{require(&fill.field)?;}
+        if let Some(zoom)=&style.feature_zoom{require(&zoom.field)?;}
+        if let Some(declutter)=&style.point_declutter{if let Some(field)=&declutter.priority_field{require(field)?;}}
+        if let Some(label)=&style.label{
+            ensure!(label.json_path.is_none(),"MVT label nested field traversal unavailable");
+            require(&label.field)?;
+            for field in [&label.size_field,&label.angle_field,&label.priority_field].into_iter().flatten(){require(field)?;}
+            for line in &label.extra_lines{ensure!(line.json_path.is_none(),"MVT label nested field traversal unavailable");require(&line.field)?;}
+        }
+        Ok(())
+    }
+    pub fn render_rgba(&self,tile:Tile,style:&Style,backend:Backend<'_>)->Result<Vec<u8>>{
+        crate::data::mvt_decode::ensure_descendant(self.anchor,tile)?;
+        self.validate_style(style)?;
+        self.scene.render_rgba(tile,style,backend)
+    }
+    pub fn render_png(&self,tile:Tile,style:&Style,backend:Backend<'_>)->Result<Vec<u8>>{
+        gpu::png(&self.render_rgba(tile,style,backend)?)
+    }
+}
+
 /// A local, already parsed layer in bottom-to-top paint order. The server
 /// API remains authoritative for managed projects, source queries and masks.
 pub struct CompositeLayer<'a> {
@@ -71,6 +123,7 @@ pub use crate::sdk_postgis::{PostgisSnapshot,PostgisSpec};
 /// colors/alpha; vector paint is not interpreted as a raster style.
 pub enum LocalSource<'a> {
     Vector { scene: &'a VectorScene, style: &'a Style },
+    Mvt { scene: &'a MvtVectorScene, style: &'a Style },
     Raster(&'a LocalRaster),
     Postgis{snapshot:&'a PostgisSnapshot,style:&'a Style},
 }
@@ -91,6 +144,14 @@ pub fn render_local_rgba(tile: Tile, layers: &[LocalCompositeLayer<'_>], mut bac
         ensure!(layer.opacity.is_finite() && (0. ..=1.).contains(&layer.opacity), "invalid layer opacity");
         let src=match &layer.source {
             LocalSource::Vector{scene,style}=>{
+                let backend=match &mut backend {
+                    Backend::Cpu=>Backend::Cpu,
+                    Backend::Vulkan(device)=>Backend::Vulkan(&mut **device),
+                    Backend::Cuda(device)=>Backend::Cuda(&mut **device),
+                };
+                scene.render_rgba(tile,style,backend)?
+            }
+            LocalSource::Mvt{scene,style}=>{
                 let backend=match &mut backend {
                     Backend::Cpu=>Backend::Cpu,
                     Backend::Vulkan(device)=>Backend::Vulkan(&mut **device),
