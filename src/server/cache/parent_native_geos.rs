@@ -10,6 +10,11 @@ pub(super) type Version=[u8;3];
 const MAX_GEOM_BYTES:usize=512*1024;
 const MAX_PROOFS:usize=256;
 const MAX_PROOF_BYTES:usize=2*1024*1024;
+// Native blocks/pages are already bounded to 8 MiB. Expand the ordinary
+// proof allowance only under the existing shared large-source admission.
+const EXPANDED_MAX_GEOM:usize=4*1024*1024;
+const EXPANDED_MAX_PROOFS:usize=1024;
+const EXPANDED_MAX_BYTES:usize=8*1024*1024;
 pub(super) fn version(s:&str)->Option<Version>{
     let (release,capi)=s.split_once("-CAPI-")?;
     if !capi.starts_with("1."){return None;}
@@ -57,30 +62,51 @@ fn ewkb_header(bytes:&[u8],srid:i32)->Option<u32>{
 }
 pub(super) struct Proof{
     api:&'static Api,ctx:Ctx,reader:Reader,inner:Geom,outer:Geom,srid:i32,count:usize,bytes:usize,
+    block_bytes:usize,block_rows:usize,pre_reserved:bool,expanded:bool,reservation:Option<super::sources::LargeParentReservation>,
 }
 impl Proof{
     pub(super) fn new(server:Version,srid:i32,bbox:[f64;4],epsilon:f64)->Option<Self>{
+        Self::new_for_block(server,srid,bbox,epsilon,0,0,false)
+    }
+    pub(super) fn new_for_block(server:Version,srid:i32,bbox:[f64;4],epsilon:f64,block_bytes:usize,block_rows:usize,pre_reserved:bool)->Option<Self>{
         let api=api()?;if !compatible_server(server)||server[0]!=api.version[0]||!matches!(srid,4326|3857)||!epsilon.is_finite()||epsilon<=0.{return None;}
         let [a,b,c,d]=bbox;if !bbox.iter().all(|v|v.is_finite())||a+epsilon>=c-epsilon||b+epsilon>=d-epsilon{return None;}
         unsafe{let ctx=(api.init)();if ctx.is_null(){return None;}
-            let mut proof=Self{api,ctx,reader:std::ptr::null_mut(),inner:std::ptr::null_mut(),outer:std::ptr::null_mut(),srid,count:0,bytes:0};
+            let mut proof=Self{api,ctx,reader:std::ptr::null_mut(),inner:std::ptr::null_mut(),outer:std::ptr::null_mut(),srid,count:0,bytes:0,block_bytes,block_rows,pre_reserved,expanded:false,reservation:None};
             proof.reader=(api.reader)(ctx);proof.inner=(api.rectangle)(ctx,a+epsilon,b+epsilon,c-epsilon,d-epsilon);proof.outer=(api.rectangle)(ctx,a-epsilon,b-epsilon,c+epsilon,d+epsilon);
             if proof.reader.is_null()||proof.inner.is_null()||proof.outer.is_null(){return None;}Some(proof)
         }
     }
-    pub(super) fn classify(&mut self,bytes:&[u8],bounds:[f64;4])->Option<bool>{
-        let kind=ewkb_header(bytes,self.srid)?;
-        // Exclude extreme, non-geographic coordinates and excessive work.
+    pub(super) fn classify(&mut self,bytes:&[u8],bounds:[f64;4])->Option<bool>{self.classify_detailed(bytes,bounds).ok()}
+    pub(super) fn classify_detailed(&mut self,bytes:&[u8],bounds:[f64;4])->Result<bool,&'static str>{
+        let kind=ewkb_header(bytes,self.srid).ok_or("native_ewkb_unsupported")?;
         let (xmax,ymax)=if self.srid==4326{(180.,90.)}else{(1e8,1e8)};
-        if !bounds.iter().all(|v|v.is_finite())||bounds[0]< -xmax||bounds[2]>xmax||bounds[1]< -ymax||bounds[3]>ymax||bytes.len()>MAX_GEOM_BYTES||self.count>=MAX_PROOFS||self.bytes.checked_add(bytes.len())? > MAX_PROOF_BYTES{return None;}
-        self.count+=1;self.bytes+=bytes.len();let a=self.api;let ctx=self.ctx;
-        unsafe{let g=(a.read)(ctx,self.reader,bytes.as_ptr(),bytes.len());if g.is_null(){return None;}
-            let result=(||{let expected=match kind{2=>1,3=>3,4=>4,5=>5,6=>6,_=>return None};
-                if (a.typ)(ctx,g)!=expected||(a.srid)(ctx,g)!=self.srid||(a.dimension)(ctx,g)!=2||(a.empty)(ctx,g)!=0||(a.valid)(ctx,g)!=1{return None;}
+        if !bounds.iter().all(|v|v.is_finite())||bounds[0]< -xmax||bounds[2]>xmax||bounds[1]< -ymax||bounds[3]>ymax{return Err("native_bounds_unsupported");}
+        let total=self.bytes.checked_add(bytes.len()).ok_or("native_proof_work_budget")?;
+        if bytes.len()>MAX_GEOM_BYTES||self.count>=MAX_PROOFS||total>MAX_PROOF_BYTES{
+            // The input block is checksummed, bounded native data. A larger
+            // GEOS job is allowed only within its actual page/row bound and
+            // the same 512 MiB/1 GiB shared source memory admission.
+            if self.block_bytes==0||self.block_bytes>EXPANDED_MAX_BYTES||bytes.len()>EXPANDED_MAX_GEOM||self.count>=EXPANDED_MAX_PROOFS.min(self.block_rows)||total>self.block_bytes.min(EXPANDED_MAX_BYTES){return Err("native_proof_work_budget");}
+            if !self.expanded{
+                if !self.pre_reserved{
+                    let mut r=super::sources::LargeParentReservation::new();
+                    r.begin_page(0,0,self.block_bytes,self.block_rows).map_err(|e|match e{super::sources::LargeParentBudgetError::Dense=>"native_proof_work_budget",super::sources::LargeParentBudgetError::Busy=>"native_proof_memory_busy"})?;
+                    self.reservation=Some(r);
+                }
+                self.expanded=true;
+            }
+        }
+        self.count+=1;self.bytes=total;
+        let a=self.api;let ctx=self.ctx;
+        unsafe{let g=(a.read)(ctx,self.reader,bytes.as_ptr(),bytes.len());if g.is_null(){return Err("native_geos_decode");}
+            let result=(||{let expected=match kind{2=>1,3=>3,4=>4,5=>5,6=>6,_=>return Err("native_ewkb_unsupported")};
+                if (a.typ)(ctx,g)!=expected||(a.srid)(ctx,g)!=self.srid||(a.dimension)(ctx,g)!=2||(a.empty)(ctx,g)!=0{return Err("native_geometry_unsupported");}
+                if (a.valid)(ctx,g)!=1{return Err("native_geometry_invalid");}
                 // The exact native query rectangle lies between these bounds.
-                // Only a positive INNER or negative OUTER predicate suffices;
-                // any boundary-only intersection or GEOS error uses SQL.
-                match (a.intersects)(ctx,g,self.inner){1=>Some(true),0=>match (a.intersects)(ctx,g,self.outer){0=>Some(false),_=>None},_=>None}
+                // A positive INNER or negative OUTER predicate is sufficient.
+                // Do not guess boundary-only or GEOS-error membership.
+                match (a.intersects)(ctx,g,self.inner){1=>Ok(true),0=>match (a.intersects)(ctx,g,self.outer){0=>Ok(false),1=>Err("native_boundary_uncertain"),_=>Err("native_geos_predicate")},_=>Err("native_geos_predicate")}
             })();(a.free)(ctx,g);result
         }
     }
@@ -90,6 +116,16 @@ impl Drop for Proof{fn drop(&mut self){unsafe{let a=self.api;if !self.inner.is_n
     use super::*;
     fn line(coords:&[[f64;2]])->Vec<u8>{let mut b=vec![1];b.extend(0x2000_0002u32.to_le_bytes());b.extend(3857u32.to_le_bytes());b.extend((coords.len() as u32).to_le_bytes());for p in coords{for v in p{b.extend(v.to_le_bytes());}}b}
     fn polygon(coords:&[[f64;2]])->Vec<u8>{let mut b=vec![1];b.extend(0x2000_0003u32.to_le_bytes());b.extend(3857u32.to_le_bytes());b.extend(1u32.to_le_bytes());b.extend((coords.len() as u32).to_le_bytes());for p in coords{for v in p{b.extend(v.to_le_bytes());}}b}
+    #[test]fn expanded_valid_native_proof_is_bounded_and_exact(){
+        let Some(v)=local_version()else{return;};
+        let coords=(0..40000).map(|i|[-5.+20.*f64::from(i)/39999.,5.]).collect::<Vec<_>>();
+        let wkb=line(&coords);assert!(wkb.len()>MAX_GEOM_BYTES);
+        let mut old=Proof::new(v,3857,[0.,0.,10.,10.],0.001).unwrap();
+        assert_eq!(old.classify_detailed(&wkb,[-5.,5.,15.,5.]),Err("native_proof_work_budget"));
+        let mut expanded=Proof::new_for_block(v,3857,[0.,0.,10.,10.],0.001,wkb.len()*5+1024,5,false).unwrap();
+        for _ in 0..5{assert_eq!(expanded.classify_detailed(&wkb,[-5.,5.,15.,5.]),Ok(true));}
+        assert!(expanded.reservation.is_some());assert_eq!(expanded.classify_detailed(&wkb,[-5.,5.,15.,5.]),Err("native_proof_work_budget"));
+    }
     #[test]fn ordinary_native_inner_outer_and_invalid(){let Some(v)=local_version()else{return};let mut p=Proof::new(v,3857,[0.,0.,10.,10.],0.001).unwrap();
         assert_eq!(p.classify(&line(&[[-2.,5.],[12.,5.]]),[-2.,5.,12.,5.]),Some(true));
         // Envelope overlaps but line passes outside the rectangle.
