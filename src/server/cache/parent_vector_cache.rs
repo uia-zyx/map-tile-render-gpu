@@ -429,7 +429,7 @@ impl ParentCache{
     /// Check again after insertion so a concurrent generation refresh/eviction
     /// cannot leave an addressable old RAM block after it has removed disk data.
     fn insert_ram(&self,k:&Key,b:Arc<Vec<u8>>)->Option<Arc<Vec<u8>>>{let ms=parent_vector_disk::source_timestamp(&b)?;if self.current(k,ms,false)!=BlockState::Current{return None;}{let mut blocks=self.blocks.lock().unwrap();if !blocks.get_fresh(k).is_some_and(|prior|Arc::ptr_eq(&prior,&b)){blocks.put(k.clone(),b.clone());}}if self.current(k,ms,false)!=BlockState::Current{self.blocks.lock().unwrap().remove(k);return None;}Some(b)}
-    async fn lookup(&self,k:&Key)->Option<Arc<Vec<u8>>>{let disk=self.disk.as_ref()?;if disk.revision(&k.prefix)?!=k.revision{return None;}if let Some(b)=self.ram(k){return Some(b);}let b=disk.lookup(k.prefix.clone(),k.revision,k.name.clone()).await?;self.insert_ram(k,b)}
+    async fn lookup(&self,k:&Key)->Option<Arc<Vec<u8>>>{let disk=self.disk.as_ref()?;if disk.revision(&k.prefix)?!=k.revision{return None;}if let Some(b)=self.ram(k){return Some(b);}let b=disk.lookup_for_parent_admission(k.prefix.clone(),k.revision,k.name.clone()).await?;self.insert_ram(k,b)}
     fn make_key(&self,app:&Shared,idx:usize,tile:Tile,z:u8,split:bool)->Option<Key>{
         let c=self.config?;let band=c.start(tile.z)?;if z<band||z>tile.z{return None;}
         let l=&app.layers[idx];
@@ -1169,4 +1169,37 @@ impl ParentCache{
         assert!(disk.refresh(prefix.clone()).await.unwrap()>=1);assert_eq!(c.stats()["coverage"]["layers"][0]["reason"],"source_refreshed");assert!(c.insert_ram(&b,raw.clone()).is_none());
         let new=key(prefix.clone(),2,1,tile);assert!(disk.store(new.prefix.clone(),new.revision,new.name.clone(),raw.clone()).await);assert!(c.insert_ram(&new,raw).is_some());
     }
+    #[tokio::test]async fn parent_admission_keeps_revision_and_replacement_fences_after_shared_read(){
+        // Finite compatibility storage and managed unlimited direct storage
+        // must both refuse pending bytes read before a refresh/replacement.
+        for quota in [1<<20,u64::MAX]{
+            let t=tempfile::tempdir().unwrap();
+            let ttl=Duration::from_secs(30);
+            let d=ParentDisk::test_open(t.path().join("vectors"),quota,ttl);
+            let c=ParentCache::new(CacheBudget::new(1<<20),Some(Settings::parse("14",20,ttl).unwrap()),Some(d.clone()),None);
+            let tile=Tile::new(14,1,1).unwrap();
+            let prefix=parent_vector_disk::source_prefix(Some("admission"),&[19;32]);
+            let old=key(prefix.clone(),1,0,tile);
+            let original=block();
+            assert!(d.store(prefix.clone(),0,old.name.clone(),original.clone()).await);
+            let pending=d.lookup_for_parent_admission(prefix.clone(),0,old.name.clone()).await.unwrap();
+            assert_eq!(d.refresh(prefix.clone()).await.unwrap(),1);
+            assert!(c.insert_ram(&old,pending).is_none());
+            assert!(c.ram(&old).is_none());
+            let fresh=key(prefix.clone(),1,1,tile);
+            assert!(d.store(prefix.clone(),1,fresh.name.clone(),original.clone()).await);
+            let pending=d.lookup_for_parent_admission(prefix.clone(),1,fresh.name.clone()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let replacement=block();
+            assert_ne!(parent_vector_disk::source_timestamp(&pending),parent_vector_disk::source_timestamp(&replacement));
+            assert!(d.store(prefix.clone(),1,fresh.name.clone(),replacement.clone()).await);
+            assert!(c.insert_ram(&fresh,pending).is_none());
+            assert!(c.ram(&fresh).is_none());
+            let current=d.lookup_for_parent_admission(prefix.clone(),1,fresh.name.clone()).await.unwrap();
+            let admitted=c.insert_ram(&fresh,current.clone()).unwrap();
+            assert!(Arc::ptr_eq(&admitted,&current));
+            assert_eq!(admitted.as_slice(),replacement.as_slice());
+        }
+    }
+
 }

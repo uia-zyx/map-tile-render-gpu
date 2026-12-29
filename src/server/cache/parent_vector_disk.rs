@@ -310,7 +310,7 @@ impl ParentDisk{
         }
         let f=Arc::new(ReadFlight::new());flights.insert(key.clone(),Arc::downgrade(&f));f
     }
-    async fn lookup_shared(self:&Arc<Self>,prefix:String,revision:u64,name:String,defer_index:bool)->Option<Arc<Vec<u8>>>{
+    async fn lookup_shared(self:&Arc<Self>,prefix:String,revision:u64,name:String,defer_index:bool,revalidate_before_return:bool)->Option<Arc<Vec<u8>>>{
         let key=ReadKey{prefix:prefix.clone(),revision,name:name.clone()};
         let flight=self.read_flight(&key);
         let hit=flight.get_or_init(||async {
@@ -323,16 +323,29 @@ impl ParentDisk{
         }).await.as_ref()?.clone();
         // Waiters may resume after an edit or a refresh. All of them check
         // the original generation, timestamp and verified file metadata.
-        let ms=source_timestamp(&hit)?;
-        if self.current(&key.prefix,revision,&key.name,ms,false)!=BlockState::Current{return None;}
+        // Raw parent admission has its own before/after immutable metadata
+        // fences immediately after this await. Exact/marker consumers have no
+        // such admission hook and MUST retain this post-wait validation.
+        if revalidate_before_return {
+            let ms=source_timestamp(&hit)?;
+            if self.current(&key.prefix,revision,&key.name,ms,false)!=BlockState::Current{return None;}
+        }
         Some(hit)
     }
     pub(super) async fn lookup(self:&Arc<Self>,prefix:String,revision:u64,name:String)->Option<Arc<Vec<u8>>>{
         if !self.lookup_indexed(&prefix,revision,&name){return None;}
-        self.lookup_shared(prefix,revision,name,false).await
+        self.lookup_shared(prefix,revision,name,false,true).await
+    }
+    /// Pending verified bytes ONLY for ParentCache::insert_ram. The caller
+    /// must immediately run its existing before/after immutable metadata
+    /// fences, and may not inspect or return these bytes first. This avoids
+    /// a third identical sync metadata round trip on the hot parent path.
+    pub(super) async fn lookup_for_parent_admission(self:&Arc<Self>,prefix:String,revision:u64,name:String)->Option<Arc<Vec<u8>>>{
+        if !self.lookup_indexed(&prefix,revision,&name){return None;}
+        self.lookup_shared(prefix,revision,name,false,false).await
     }
     pub(super) async fn store(self:&Arc<Self>,prefix:String,revision:u64,name:String,data:Arc<Vec<u8>>)->bool{let disk=self.clone();let Ok(permit)=disk.io.clone().acquire_owned().await else{return false};tokio::task::spawn_blocking(move||{let _p=permit;disk.put(&prefix,revision,&name,&data)}).await.unwrap_or(false)}
-    pub(super) async fn lookup_exact(self:&Arc<Self>,prefix:String,revision:u64,name:String)->Option<Arc<Vec<u8>>>{if !self.direct&&!self.lookup_indexed(&prefix,revision,&name){return None;}self.lookup_shared(prefix,revision,name,true).await}
+    pub(super) async fn lookup_exact(self:&Arc<Self>,prefix:String,revision:u64,name:String)->Option<Arc<Vec<u8>>>{if !self.direct&&!self.lookup_indexed(&prefix,revision,&name){return None;}self.lookup_shared(prefix,revision,name,true,true).await}
     pub(super) async fn store_exact(self:&Arc<Self>,prefix:String,revision:u64,name:String,data:Arc<Vec<u8>>)->bool{let disk=self.clone();let Ok(permit)=disk.write_io.clone().acquire_owned().await else{return false};tokio::task::spawn_blocking(move||{let _p=permit;disk.put(&prefix,revision,&name,&data)}).await.unwrap_or(false)}
     pub(super) async fn refresh(self:&Arc<Self>,prefix:String)->Result<usize>{let disk=self.clone();let permit=disk.io.clone().acquire_owned().await?;tokio::task::spawn_blocking(move||{let _p=permit;disk.invalidate(&prefix)}).await?}
     pub(super) fn stats(&self)->serde_json::Value{let i=self.index.lock().unwrap();serde_json::json!({"available":!self.failed.load(Ordering::Relaxed),"entries":if self.direct{None}else{Some(i.files.len())},"bytes":if self.direct{None}else{Some(i.bytes)},"index_mode":if self.direct{"direct_sharded"}else{"bounded_lru"},"verified_metadata_entries":if self.direct{Some(i.files.len())}else{None},"session_written_bytes":self.direct_bytes.load(Ordering::Relaxed),"pending_write_bytes":self.pending_bytes.load(Ordering::Relaxed),"exact_read_workers":4,"exact_write_workers":2,"quota_bytes":if self.quota==u64::MAX{None}else{Some(self.quota)},"unlimited":self.quota==u64::MAX,"reserve_bytes":self.reserve,"available_bytes":self.reserve.and_then(|_|available_bytes(&self.root)),"space_skips":self.space_skips.load(Ordering::Relaxed),"index_misses":self.index_misses.load(Ordering::Relaxed),"max_entries":if self.direct{None}else{Some(self.entry_limit)},"hits":self.hits.load(Ordering::Relaxed),"read_coalesced":self.read_coalesced.load(Ordering::Relaxed),"session_read_bytes":self.read_bytes.load(Ordering::Relaxed),"writes":self.writes.load(Ordering::Relaxed),"errors":self.errors.load(Ordering::Relaxed)})}
