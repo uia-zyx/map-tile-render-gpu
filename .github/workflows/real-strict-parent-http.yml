@@ -1,7 +1,7 @@
 name: Actual regional strict parent SQL and PNG proof
 on:
   push:
-    branches: [validation/rustmap-strict-parent-http-20261229]
+    branches: [validation/rustmap-strict-parent-http-20261229, validation/rustmap-strict-parent-http-rebased-20261229]
 permissions:
   contents: read
 jobs:
