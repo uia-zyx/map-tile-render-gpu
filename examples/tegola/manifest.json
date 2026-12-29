@@ -1,0 +1,49 @@
+{
+  "project": "my-project",
+  "source_id": "my-readonly-postgis",
+  "data_revision": "generation-001",
+  "layers": [
+    {
+      "id": "roads",
+      "schema": "public",
+      "table": "roads",
+      "geometry": "geom",
+      "geometry_type": "LineString",
+      "srid": 3857,
+      "filters": [
+        {
+          "column": "active",
+          "op": "eq",
+          "value": true
+        }
+      ],
+      "min_zoom": 0,
+      "max_zoom": 22,
+      "visible": true,
+      "opacity": 1,
+      "style": {
+        "generalize": false,
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0.8,
+          0.6,
+          0.2,
+          1
+        ],
+        "point": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "width": 2,
+        "radius": 0
+      }
+    }
+  ]
+}

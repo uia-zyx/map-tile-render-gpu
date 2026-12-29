@@ -1,0 +1,72 @@
+name: Optional Tegola export runtime
+on:
+  push:
+    branches: ['validation/tegola-export-*']
+    paths:
+      - 'tools/export_tegola.py'
+      - 'tests/tegola_export_live.py'
+      - '.github/workflows/tegola-export.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tegola-export-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Official Tegola v0.21.2 binary (exact Linux amd64 release)
+        run: |
+          set -eux
+          curl --retry 4 --retry-all-errors --fail --location --max-time 120 https://github.com/go-spatial/tegola/releases/download/v0.21.2/tegola_linux_amd64.zip -o "$RUNNER_TEMP/tegola.zip"
+          echo "3bdb7cd58a989d582336c5de4a44da9eaec2e724fa3716317932d1494b80a8fe  $RUNNER_TEMP/tegola.zip" | sha256sum -c
+          unzip -p "$RUNNER_TEMP/tegola.zip" tegola > "$RUNNER_TEMP/tegola"
+          chmod 700 "$RUNNER_TEMP/tegola"
+          "$RUNNER_TEMP/tegola" version
+      - name: Exact existing MapLibre JS dependencies
+        working-directory: web
+        run: npm ci
+      - name: Browser fixture runtime
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-venv python3-pil
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/tegola-python"
+          "$RUNNER_TEMP/tegola-python/bin/pip" install playwright==1.51.0
+      - name: Read-only PostGIS to Tegola disk cache to real MapLibre overzoom
+        run: |
+          set -eu
+          container="tegola-fixture-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          password="$(openssl rand -hex 16)"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          docker run --detach --name "$container" -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD="$password" -e POSTGRES_DB=map_test postgis/postgis:16-3.7 -c shared_preload_libraries=pg_stat_statements >/dev/null
+          for i in {1..60}; do docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d map_test >/dev/null 2>&1 && break; sleep 2; done
+          docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d map_test >/dev/null
+          docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 -v fixture_password="$password" -U postgres -d map_test <<'SQL'
+          CREATE EXTENSION IF NOT EXISTS postgis;
+          CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+          CREATE SCHEMA map_tile_test;
+          CREATE TABLE map_tile_test.tegola_polygons (active boolean NOT NULL,secret text,geom geometry(Polygon,3857) NOT NULL);
+          CREATE TABLE map_tile_test.tegola_points (active boolean NOT NULL,secret text,geom geometry(Point,3857) NOT NULL);
+          INSERT INTO map_tile_test.tegola_polygons
+          SELECT true,'never expose',ST_Expand(ST_Centroid(ST_TileEnvelope(14,5000,5000)),200)::geometry(Polygon,3857);
+          INSERT INTO map_tile_test.tegola_polygons
+          SELECT false,'never expose',ST_Expand(ST_Centroid(ST_TileEnvelope(14,5000,5000)),250)::geometry(Polygon,3857);
+          INSERT INTO map_tile_test.tegola_points
+          SELECT true,'never expose',ST_Centroid(ST_TileEnvelope(14,5000,5000))::geometry(Point,3857);
+          INSERT INTO map_tile_test.tegola_points
+          SELECT false,'never expose',ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),100,0)::geometry(Point,3857);
+          CREATE INDEX ON map_tile_test.tegola_polygons USING gist(geom);
+          CREATE INDEX ON map_tile_test.tegola_points USING gist(geom);
+          CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
+          GRANT CONNECT ON DATABASE map_test TO map_reader;
+          GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
+          GRANT SELECT (active,geom) ON map_tile_test.tegola_polygons,map_tile_test.tegola_points TO map_reader;
+          SQL
+          export TEGOLA_TEST_PG_URI="postgres://map_reader:$password@127.0.0.1:55432/map_test?sslmode=disable&pool_max_conns=4"
+          "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_export_live.py "$RUNNER_TEMP/tegola" "$container" "$RUNNER_TEMP/tegola-evidence"
+      - name: Save actual PBF and browser evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tegola-export-evidence
+          path: ${{ runner.temp }}/tegola-evidence/*
+          if-no-files-found: warn
