@@ -126,7 +126,12 @@ fn source_layer(id:&str)->String{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct AggregateQuery{layers:String}
+pub(super) struct AggregateQuery{layers:String,rev:Option<String>}
+// `rev` is only a browser URL identity for source refresh. It must never enter
+// source selection, SQL, authorization, geometry, or server cache keys.
+fn valid_client_revision(rev:&str)->bool{
+    !rev.is_empty()&&rev.len()<=128&&rev.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b':'|b'-'|b'_'|b'.'))
+}
 pub(super) async fn aggregate(
     State(app):State<Shared>,
     AxPath((z,x,y)):AxPath<(u8,u32,String)>,
@@ -136,6 +141,7 @@ pub(super) async fn aggregate(
     if !aggregate_enabled(){return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"native aggregate MVT unavailable".into()));}
     let y=y.strip_suffix(".pbf").ok_or_else(||bad("MVT tile must end with .pbf"))?.parse::<u32>().map_err(bad)?;
     let t=Tile::new(z,x,y).map_err(bad)?;
+    if query.rev.as_deref().is_some_and(|rev|!valid_client_revision(rev)){return Err(bad("invalid aggregate MVT client revision"));}
     if query.layers.len()>4096{return Err(bad("aggregate MVT layer selection too large"));}
     let ids=query.layers.split(',').collect::<Vec<_>>();
     if ids.is_empty()||ids.len()>MAX_AGGREGATE_LAYERS||ids.iter().any(|v|v.is_empty())||ids.iter().collect::<BTreeSet<_>>().len()!=ids.len(){return Err(bad("select 1–16 distinct aggregate MVT layers"));}
