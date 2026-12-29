@@ -1,0 +1,25 @@
+name: Native local RGB raster worker
+on:
+  push:
+    paths:
+      - src/data/sources.rs
+      - src/data/raster_rgb_worker.rs
+      - src/data/raster_rgb_worker.py
+      - tests/native_raster_worker_smoke.py
+      - .github/workflows/native-raster-rgb.yml
+  workflow_dispatch:
+jobs:
+  bookworm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Build exact standard Bookworm image
+        run: docker build --target default -t rustmap-rgb-validation .
+      - name: Actual GDAL 3.6 binding and HTTP parity, cache and worker lifetime
+        run: |
+          docker run --rm --network none --entrypoint /usr/bin/python3 \
+            -e MAP_TEST_RGB_WORKER=/tmp/raster_rgb_worker.py \
+            -v "$PWD/src/data/raster_rgb_worker.py:/tmp/raster_rgb_worker.py:ro" \
+            -v "$PWD/tests/native_raster_worker_smoke.py:/tmp/native-raster-test.py:ro" \
+            rustmap-rgb-validation /tmp/native-raster-test.py /usr/local/bin/map-tile-render-gpu
