@@ -566,12 +566,29 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     let cache = &app.source_cache;
     let identity=app.source_identities[idx].ok_or_else(||bad("missing vector source identity"))?;
     let (key,tight,overview_bbox_area)=query_context(app,idx,identity,bbox,zoom,mask_filter,tile,style);
+    // Strict high-zoom rendering is a separate, fail-closed source
+    // policy. It never falls into exact child SQL or group-member SQL,
+    // including recover_sources preview. Existing other APIs are unchanged.
+    if let Some(tile)=tile.filter(|t|cache.parent.strict_for_source(t.z,managed_regional_source(l).is_some())){
+        use super::parent_vector_cache::StrictParentError;
+        let failure=|e:StrictParentError|SourceRenderFailure::Fatal(super::ApiErrorData::typed(
+            if e.retryable(){axum::http::StatusCode::SERVICE_UNAVAILABLE}else{axum::http::StatusCode::UNPROCESSABLE_ENTITY},
+            e.message(),e.code(),e.retryable()).at("strict_parent",Some(&l.cfg.id)));
+        if fresh||overview_bbox_area.is_some()||l.overlay.is_some(){return Err(failure(StrictParentError::Ineligible));}
+        let generation=cache.generation.load(Ordering::Acquire);
+        let (j,at,block)=cache.parent.fetch_strict(app,idx,tile,bbox,key.selection.as_ref()).await.map_err(|e|failure(e))?;
+        if cache.generation.load(Ordering::Acquire)!=generation||managed_regional_generation(l).is_none(){return Err(failure(StrictParentError::Unavailable));}
+        if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.parent.ttl());}
+        super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"strict_parent_cache_hit");
+        return Ok(FetchedVector::parent(j,block,bbox,key.selection.clone(),identity.source,generation));
+    }
     if fresh&&(cache.parent.enabled()||cache.parent.exact_enabled()){if cache.parent.invalidate(app,identity).await.is_err(){tracing::warn!(target: "map_tile_render_gpu::source_cache", "parent source refresh unavailable; exact online query retained");}}
     let connection=if memo.is_some(){app.layers.iter().position(|layer|layer.dsn.as_deref()==Some(dsn)).unwrap_or(idx)}else{idx};
     if let Some(kind)=memo.and_then(|m|m.get(&key,connection)){if fresh||!cache.readable(){cache.forget(&key);}super::observability::layer_stage("postgis_source", &l.cfg.id,idx,source_started.elapsed(),"memoized_failure");return Err(known_failure(kind,idx));}
     // Durable exact bytes use a stable explicit field contract, never a
     // process hash or raw DSN. Only launcher-attested managed source reads,
     // normal renderer styles, and complete raw results are eligible.
+    let lookup_started=Instant::now();
     let stale_managed=managed_regional_source(l).is_some()&&managed_regional_generation(l).is_none();
     let exact_ticket=if !fresh&&cache.writable()&&cache.parent.exact_enabled()&&style.is_some()&&tile.is_some()&&mask_filter.is_none()&&l.overlay.is_none(){
         durable_ticket_for_key(app,idx,identity,&key)
@@ -584,6 +601,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
             if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.final_exact_ttl(l));}
             cache.hits.fetch_add(1,Ordering::Relaxed);
             super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"cache_hit");
+            super::observability::layer_stage("postgis_vector_cache_lookup",&l.cfg.id,idx,lookup_started.elapsed(),"ram_hit");
             return Ok(FetchedVector::exact(None,bytes,if exact_ticket.is_some(){Instant::now()}else{at},identity.source,generation));
         }
         if let Some(token)=exact_ticket.as_ref(){
@@ -593,6 +611,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
                 if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,token.ttl);}
                 cache.store_disk_at(key.clone(),generation,bytes.clone(),at,token.ttl);
                 super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"exact_disk_hit");
+                super::observability::layer_stage("postgis_vector_cache_lookup",&l.cfg.id,idx,lookup_started.elapsed(),"exact_disk_hit");
                 return Ok(FetchedVector::exact(Some(json),bytes,Instant::now(),identity.source,generation));
             }
         }
@@ -603,11 +622,12 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     // Neither a parent hit nor an uncertain membership enters exact cache.
     if !fresh&&!stale_managed&&overview_bbox_area.is_none() {let generation=cache.generation.load(Ordering::Relaxed);if let Some(tile)=tile{if let Some((j,at,block))=cache.parent.fetch(app,idx,tile,bbox,key.selection.as_ref()).await{
         if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.parent.ttl());}
-        super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"parent_cache_hit");return Ok(FetchedVector::parent(j,block,bbox,key.selection.clone(),identity.source,generation));
+        super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"parent_cache_hit");super::observability::layer_stage("postgis_vector_cache_lookup",&l.cfg.id,idx,lookup_started.elapsed(),"parent_hit");return Ok(FetchedVector::parent(j,block,bbox,key.selection.clone(),identity.source,generation));
     }}}
     if fresh||!cache.readable(){
         tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),key_id=super::observability::opaque_cache_key(&key),reason=if fresh{"fresh"}else{"cache_not_readable"},ttl_seconds=cache.ttl().as_secs(),"postgis_raw_cache_lookup");
     }
+    super::observability::layer_stage("postgis_vector_cache_lookup",&l.cfg.id,idx,lookup_started.elapsed(),"miss");
     let lock = cache.readable().then(|| cache.join(&key));
     let lock_wait=super::observability::Stage::start("postgis_cache_wait");
     let _guard = match &lock {
