@@ -1028,6 +1028,9 @@ async fn scoped_mvt(
         mvt::tile(State(s.get(&k).await?), AxPath((id, z, x, y))).await?,
     ))
 }
+async fn scoped_aggregate_mvt(
+    State(s):State<Service>,AxPath((k,z,x,y)):AxPath<(String,u8,u32,String)>,Query(q):Query<mvt::AggregateQuery>,
+)->ApiResult<Response>{Ok(no_store(mvt::aggregate(State(s.get(&k).await?),AxPath((z,x,y)),Query(q)).await?))}
 async fn scoped_composite(
     State(s): State<Service>,
     AxPath((k, z, x, y)): AxPath<(String, u8, u32, String)>,
@@ -1355,6 +1358,7 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
             get(scoped_tile),
         )
         .route("/api/projects/{slug}/mvt/{id}/{z}/{x}/{y}", get(scoped_mvt))
+        .route("/api/projects/{slug}/mvt-composite/{z}/{x}/{y}", get(scoped_aggregate_mvt))
         .route("/api/projects/{slug}/metatiles/capabilities", get(scoped_metatile_caps))
         .route("/api/projects/{slug}/metatiles/{z}/{x}/{y}", get(scoped_metatile))
         .route("/api/projects/{slug}/wms", get(scoped_wms))

@@ -1373,6 +1373,16 @@ impl Scene {
     /// serialized to the client or to the GDAL staging file. Scene parts are
     /// individual geometric features (multipart identity is not retained).
     pub fn mvt_geometry(&self, tile: Tile, style: &Style) -> Result<GeoJson> {
+        self.mvt_geometry_inner(tile,style,&[],false)
+    }
+    /// Aggregate MVT encoder consumes already projected Web Mercator
+    /// geometry and only explicitly operator-allowlisted scalar fields.
+    /// The historical geometry-only endpoint retains its old contract.
+    pub fn mvt_geometry_projected(&self,tile:Tile,style:&Style,fields:&[String])->Result<GeoJson>{
+        anyhow::ensure!(fields.len()<=32,"aggregate MVT field budget exceeded");
+        self.mvt_geometry_inner(tile,style,fields,true)
+    }
+    fn mvt_geometry_inner(&self,tile:Tile,style:&Style,fields:&[String],projected:bool)->Result<GeoJson>{
         style.validate()?;
         anyhow::ensure!(
             style.mvt_supported(tile.z),
@@ -1405,7 +1415,7 @@ impl Scene {
             parts.push(item);
         }
         parts.sort_unstable_by_key(|i| i.order);
-        let ll = |p: &[f64; 2]| crate::tile::unproject(*p).to_vec();
+        let ll = |p: &[f64; 2]| if projected{p.to_vec()}else{crate::tile::unproject(*p).to_vec()};
         let mut features = Vec::with_capacity(parts.len());
         let line_tol = style.line_tolerance(tile.z) * metres_per_px(tile.z);
         for item in parts {
@@ -1428,7 +1438,7 @@ impl Scene {
                 bbox: None,
                 geometry: Some(Geometry::new(value)),
                 id: None,
-                properties: Some(geojson::JsonObject::new()),
+                properties: Some(fields.iter().filter_map(|field|feature_property(&item.properties,field).map(|v|(field.clone(),v.clone()))).collect()),
                 foreign_members: None,
             });
         }
