@@ -1,0 +1,69 @@
+name: Native Tegola cache ingestion and Rust SDK oracle
+on:
+  push:
+    branches: [validation/tegola-native-ingestion-20261229]
+permissions:
+  contents: read
+jobs:
+  native-cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 libsqlite3-0 strace
+      - name: Pinned official Tegola generator (fixture only, no server)
+        run: |
+          set -eux
+          curl --retry 4 --retry-all-errors --fail --location --max-time 120 https://github.com/go-spatial/tegola/releases/download/v0.21.2/tegola_linux_amd64.zip -o "$RUNNER_TEMP/tegola.zip"
+          echo "3bdb7cd58a989d582336c5de4a44da9eaec2e724fa3716317932d1494b80a8fe  $RUNNER_TEMP/tegola.zip" | sha256sum -c
+          unzip -p "$RUNNER_TEMP/tegola.zip" tegola > "$RUNNER_TEMP/tegola"
+          chmod 700 "$RUNNER_TEMP/tegola"
+          "$RUNNER_TEMP/tegola" version
+      - name: Actual read-only PostGIS seed, independent quantized geometry oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          container="tegola-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          password="$(openssl rand -hex 16)"
+          echo "::add-mask::$password"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          docker run --detach --name "$container" -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD="$password" -e POSTGRES_DB=map_test postgis/postgis:16-3.7 >/dev/null
+          for i in {1..60}; do docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d map_test >/dev/null 2>&1 && break; sleep 2; done
+          docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -d map_test >/dev/null
+          docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 -v fixture_password="$password" -U postgres -d map_test <<'SQL'
+          CREATE EXTENSION IF NOT EXISTS postgis;
+          CREATE SCHEMA map_tile_test;
+          CREATE TABLE map_tile_test.parks(active boolean NOT NULL,kind text,rank integer,name text,open boolean,secret text,geom geometry(Polygon,3857));
+          CREATE TABLE map_tile_test.lines(active boolean NOT NULL,kind text,rank integer,name text,open boolean,secret text,geom geometry(LineString,3857));
+          CREATE TABLE map_tile_test.points(active boolean NOT NULL,kind text,rank integer,name text,open boolean,secret text,geom geometry(Point,3857));
+          INSERT INTO map_tile_test.parks SELECT true,'park',7,'Park witness',true,'never expose',ST_Difference(ST_Expand(ST_Centroid(ST_TileEnvelope(14,5000,5000)),400),ST_Expand(ST_Centroid(ST_TileEnvelope(14,5000,5000)),80))::geometry(Polygon,3857);
+          INSERT INTO map_tile_test.lines SELECT true,'line',7,'Line witness',true,'never expose',ST_MakeLine(ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),-1600,-30),ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),1600,-30))::geometry(LineString,3857);
+          INSERT INTO map_tile_test.points SELECT true,'poi',7,'Point witness',true,'never expose',ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),24,-24)::geometry(Point,3857);
+          INSERT INTO map_tile_test.points SELECT false,'poi',999,'Excluded',false,'never expose',ST_Centroid(ST_TileEnvelope(14,5000,5000))::geometry(Point,3857);
+          CREATE INDEX ON map_tile_test.parks USING gist(geom);
+          CREATE INDEX ON map_tile_test.lines USING gist(geom);
+          CREATE INDEX ON map_tile_test.points USING gist(geom);
+          CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
+          ALTER ROLE map_reader SET default_transaction_read_only TO on;
+          GRANT CONNECT ON DATABASE map_test TO map_reader;
+          GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
+          GRANT SELECT (active,kind,rank,name,open,geom) ON map_tile_test.parks,map_tile_test.lines,map_tile_test.points TO map_reader;
+          SQL
+          export TEGOLA_TEST_PG_URI="postgres://map_reader:$password@127.0.0.1:55432/map_test?sslmode=disable&pool_max_conns=4"
+          python3 tests/tegola_native_fixture.py "$RUNNER_TEMP/tegola" "$container" "$RUNNER_TEMP/tegola-cache"
+          docker stop "$container" >/dev/null
+      - name: Native no-network SDK, same encoded ancestor across z18 and z22
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --test tegola_native_cache --no-run
+          bin=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'tegola_native_cache-*' | head -1)
+          test -n "$bin"
+          sudo unshare -n env RUSTMAP_TEGOLA_CACHE_ROOT="$RUNNER_TEMP/tegola-cache" "$bin" --nocapture | tee "$RUNNER_TEMP/tegola-cache/native-evidence.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: tegola-native-cache-evidence
+          path: ${{ runner.temp }}/tegola-cache/
+          retention-days: 14
