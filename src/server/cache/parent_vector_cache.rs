@@ -587,6 +587,12 @@ impl ParentCache{
     fn make_key(&self,app:&Shared,idx:usize,tile:Tile,z:u8,split:bool)->Option<Key>{
         let c=self.config?.for_source(super::source_cache::managed_regional_source(&app.layers[idx]).is_some());let band=c.requested_start(tile.z)?;if z<band||z>tile.z{return None;}
         let l=&app.layers[idx];
+        // A managed source whose active-generation attestation was revoked
+        // is not an ordinary cache source. Only the foreground low-zoom
+        // exact fallback may query it; no speculative parent key may exist.
+        let managed=super::source_cache::managed_regional_source(l);
+        let attested=super::source_cache::managed_regional_generation(l);
+        if managed.is_some()&&managed!=attested{return None;}
         // An overview projection changes output geometry, not native spatial
         // membership. Only a configured catalog overview layer wholly below
         // the detailed band may use it, and its bit-exact tolerance is part
@@ -602,7 +608,7 @@ impl ParentCache{
         let mut name=parent_vector_disk::block_name_variant(&prefix,&identity.filter,&app.source_cache.source_epoch(),revision,parent,padding,simplification);
         // Only a validated immutable import receives the durable parent
         // contract. Mutable/external blocks retain the configured short TTL.
-        if self.disk.as_ref()?.managed_unlimited()&&super::source_cache::managed_regional_generation(l).is_some(){name.truncate(name.len()-4);name.push_str(".managed.bin");}
+        if self.disk.as_ref()?.managed_unlimited()&&attested.is_some(){name.truncate(name.len()-4);name.push_str(".managed.bin");}
         Some(Key{prefix,name,revision,parent,padding,simplification})
     }
     fn key(&self,app:&Shared,idx:usize,tile:Tile)->Option<Key>{
@@ -716,10 +722,13 @@ impl ParentCache{
         if let Some(plan)=self.coverage.lock().unwrap().as_mut(){for row in &mut plan.rows{if row.key.as_ref().is_some_and(|k|k.prefix==prefix){row.status="pending";row.reason=Some("source_refreshed");row.source_ms=None;}}}Ok(removed)
     }
     async fn obtain(&self,app:&Shared,idx:usize,key:&Key)->Option<Arc<Vec<u8>>>{
-        if let Some(b)=self.lookup(key).await{return Some(b);}if self.cooled(key){return None;}let lock=self.join(key);let _guard=lock.lock().await;
-        if let Some(b)=self.lookup(key).await{return Some(b);}if self.cooled(key)||self.density_rejected(key).await{return None;}
+        let l=&app.layers[idx];let managed=super::source_cache::managed_regional_source(l);
+        let current=||managed.is_none()||super::source_cache::managed_regional_generation(l)==managed;
+        if !current(){return None;}
+        if let Some(b)=self.lookup(key).await{return current().then_some(b);}if self.cooled(key){return None;}let lock=self.join(key);let _guard=lock.lock().await;
+        if let Some(b)=self.lookup(key).await{return current().then_some(b);}if self.cooled(key)||self.density_rejected(key).await||!current(){return None;}
         let disk=self.disk.as_ref()?;if disk.revision(&key.prefix)?!=key.revision{return None;}
-        let l=&app.layers[idx];let dsn=l.dsn.as_deref()?;let at=parent_vector_disk::now_ms()?;
+        let dsn=l.dsn.as_deref()?;let at=parent_vector_disk::now_ms()?;
         self.loads.fetch_add(1,Ordering::Relaxed);
         let bbox=key.bbox();
         let data=if let Some(binding)=&l.catalog_leaf{
@@ -731,9 +740,12 @@ impl ParentCache{
             }
         }else{sources::postgis_parent_data(dsn,l.cfg.table.as_deref()?,l.cfg.geometry_column.as_deref()?,bbox,None).await};
         let data=match data{Ok(d)=>d,Err(error)=>{let reason=failure_reason(&error);self.reject(key,reason);if reason=="feature_budget"&&super::source_cache::managed_regional_generation(l).is_some(){self.record_density(key).await;}tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&l.cfg.id),parent_zoom=key.parent.z,outcome=reason,"parent_block_rejected");return None;}};
+        if !current(){return None;}
         let Some(raw)=build(data,at)else{self.reject(key,"unsupported_or_block_budget");return None;};let block=Arc::new(raw);
         // Persist first. A failed disk write cannot create a RAM-only block.
+        if !current(){return None;}
         if !disk.store(key.prefix.clone(),key.revision,key.name.clone(),block.clone()).await{self.reject(key,"disk_unavailable_or_expired");return None;}
+        if !current(){return None;}
         let b=self.insert_ram(key,block)?;self.cooldown.lock().unwrap().accept(key);self.complete.fetch_add(1,Ordering::Relaxed);Some(b)
     }
     fn selected(&self,key:&Key,block:Arc<Vec<u8>>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>,split:bool)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
@@ -1205,6 +1217,7 @@ impl ParentCache{
     pub(super) fn schedule_background(app:&Shared,tile:Tile){
         let parent=&app.source_cache.parent;let Some(c)=parent.config.filter(|c|c.background)else{return};
         if tile.is_metatile()||!super::admission::is_interactive_render()||!parent.affects_render(app){return;}
+        if !app.layers.iter().any(|l|l.cfg.visible&&l.cfg.opacity>0.&&l.dsn.is_some()&&(super::source_cache::managed_regional_source(l).is_none()||super::source_cache::managed_regional_generation(l).is_some())){return;}
         let Some(band)=c.requested_start(tile.z).and_then(|z|ancestor(tile,z))else{return};
         let owner=Arc::as_ptr(app) as usize;
         let current=parent.coverage_owner.load(Ordering::Relaxed);
@@ -1472,6 +1485,9 @@ impl ParentCache{
             let layer_end=if c.background&&tile.z>=DESCENDANT_MIN_ZOOM&&l.cfg.postgis_simplify_m.is_none()&&self.disk.as_ref().is_some_and(|d|d.managed_unlimited())&&super::source_cache::managed_regional_generation(l).is_some(){c.max}else{end};
             if !l.cfg.visible||l.cfg.opacity<=0.||l.dsn.is_none()||!(tile.z..=layer_end).any(|z|z>=l.cfg.min_zoom&&z<=l.cfg.max_zoom&&l.cfg.scale_range().includes(super::scale_visibility::xyz(z))){continue;}
             let key=self.key(app,idx,tile);
+            if key.is_none()&&super::source_cache::managed_regional_source(l).is_some()&&super::source_cache::managed_regional_generation(l).is_none(){
+                rows.push((idx,CoverageRow{id:l.cfg.id.clone(),key:None,status:"unsupported",reason:Some("managed_attestation_missing"),source_ms:None}));continue;
+            }
             let old=previous.and_then(|p|p.rows.iter().find(|r|r.id==l.cfg.id&&r.key==key));
             let row=if let Some(old)=old{let(status,reason)=self.live_row(old);CoverageRow{id:l.cfg.id.clone(),key:key.clone(),status,reason,source_ms:if status=="ready"{old.source_ms}else{None}}}else{CoverageRow{id:l.cfg.id.clone(),status:if key.is_some(){"pending"}else{"unsupported"},key:key.clone(),reason:if key.is_some(){None}else{Some("unsupported_or_disk_unavailable")},source_ms:None}};
             rows.push((idx,row));

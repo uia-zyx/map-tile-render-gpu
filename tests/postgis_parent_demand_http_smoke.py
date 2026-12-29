@@ -129,9 +129,14 @@ try:
     # data; strict detail must fail closed instead of child SQL.
     pointer.write_text('ffffffffffffffff')
     sql(f"UPDATE {schema}.planet_osm_point SET way=ST_Translate(way,100000,100000) WHERE id='b'")
-    before=stats();rid,changed=render('warm-demand',13);assert changed!=snapshots[3][4] and stats()==before+1
+    event_start=len(events());before=stats();rid,changed=render('warm-demand',13);assert changed!=snapshots[3][4] and stats()==before+1
     x,y=xy(15);status,_,_=request(project('warm-demand')+f'/composite/15/{x}/{y}.png?layers=p&renderer=cpu');assert status in (422,503)
-    assert stats()==before+1
+    # The low exact fallback must not enqueue speculative ordinary keys
+    # for the revoked managed generation. Wait through the idle grace,
+    # then assert both database and request-level zero extra data SQL.
+    time.sleep(2.0)
+    assert stats()==before+1,(before,stats(),events()[event_start:])
+    assert not any(e.get('request_id')==0 and e.get('stage')=='postgis_query' for e in events()[event_start:]),events()[event_start:]
     print('LOWER PARENT DEMAND PASS: managed z8→10/12/13 ready coverage, cold z13→z12 one parent SQL, sibling/restart zero SQL, idle duplicate avoided, strict high z14 preserved, direct PNG exact, filter and generation fenced')
    finally:
     if p.poll() is None:stop(p)
