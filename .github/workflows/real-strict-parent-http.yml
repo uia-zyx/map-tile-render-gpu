@@ -1,0 +1,94 @@
+name: Actual regional strict parent SQL and PNG proof
+on:
+  push:
+    branches: [validation/rustmap-strict-default-http-20261229]
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: python3 -m py_compile tests/real_strict_parent_http.py
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool
+      - name: Full public Tula OSM and native actual release renderer audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/rustmap-real-performance"
+          mkdir -p "$root/source" "$root/evidence" "$root/generations" "$root/projects" "$root/symbols" "$root/cache"
+          source=https://download.openstreetmap.fr/extracts/russia/central_federal_district/tula_oblast.osm.pbf
+          pbf="$root/source/tula.osm.pbf"
+          verified=0
+          for attempt in 1 2; do
+            if ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 180 --max-filesize 104857600 --header 'Cache-Control: no-cache' --output "$pbf" "$source?verify=$GITHUB_RUN_ID-$attempt" ||
+               ! curl --fail --location --max-redirs 0 --proto '=https' --retry 2 --connect-timeout 15 --max-time 30 --max-filesize 4096 --header 'Cache-Control: no-cache' --output "$pbf.md5" "$source.md5?verify=$GITHUB_RUN_ID-$attempt"; then continue; fi
+            md5=$(python3 -c 'import re,sys; m=re.search(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])",open(sys.argv[1],"rb").read()); print(m.group().decode().lower() if m else "INVALID")' "$pbf.md5")
+            if [[ "$md5" == "$(md5sum "$pbf" | cut -d' ' -f1)" ]]; then verified=1; break; fi
+          done
+          test "$verified" = 1
+          export OSM_PBF="$pbf" OSM_SHA256="$(sha256sum "$pbf" | cut -d' ' -f1)"
+          printf 'Source=%s\nMD5=%s\nSHA256=%s\nBytes=%s\nLicense=ODbL1.0; © OpenStreetMap contributors\n' "$source" "$md5" "$OSM_SHA256" "$(stat -c%s "$pbf")" > "$root/evidence/source.txt"
+          osmium fileinfo -e -j "$pbf" > "$root/evidence/pbf-fileinfo.json"
+          { nproc; lscpu; free -m; df -h "$root"; } > "$root/evidence/host.txt"
+          export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
+          export COMPOSE_PROJECT_NAME="perf-audit-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export MAP_GENERATIONS_HOST_DIR="$root/generations" MAP_PROJECTS_HOST_DIR="$root/projects" MAP_SYMBOLS_HOST_DIR="$root/symbols" MAP_PARENT_CACHE_HOST_DIR="$root/cache"
+          export DEM_MODE=off IMPORT_MODE=replace OSM_CACHE_MB=1024 OSM_THREADS=4
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$POSTGRES_PASSWORD"; echo "::add-mask::$MAP_READER_PASSWORD"
+          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18089 MAP_EXAMPLE_SEED_PRESETS=0 MAP_AI_ENABLE=0 MAP_NOMINATIM_PUBLIC=0 MAP_NOMINATIM_ENDPOINT= MAP_LOG_LEVEL=debug MAP_LOG_FORMAT=json
+          export MAP_RASTER_SOURCE_CACHE_DIR=
+          cat > "$root/pg-stat.yml" <<'SQL'
+          services:
+            db:
+              command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "pg_stat_statements.track_planning=on", "-c", "track_io_timing=on"]
+          SQL
+          cd examples
+          importer() { docker compose -f compose.import.yml -f "$root/pg-stat.yml" "$@"; }
+          server() { docker compose -f compose.yml -f "$root/pg-stat.yml" "$@"; }
+          trap 'server logs --tail=80 db renderer || true; importer logs --tail=80 importer || true; server down -v || true; importer down -v || true' EXIT
+          importer build importer
+          server build renderer
+          importer up -d --wait db
+          importer exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'
+          importer run --rm -T importer
+          generation=$(cat "$root/generations/active")
+          [[ "$generation" =~ ^[a-f0-9]{16}$ ]]
+          db_id="$(server ps -q db)"
+          test -n "$db_id"
+          server exec -T db sh /app/resource-profile.sh profile > "$root/evidence/db-profile.txt"
+          boot() { server up -d --no-deps --force-recreate renderer; for i in {1..120}; do curl -fsS localhost:18089/healthz >/dev/null 2>&1 && break; sleep 2; done; curl -fsS localhost:18089/healthz >/dev/null; }
+          phase() {
+            test "$(server ps -q db)" = "$db_id"
+            /usr/bin/python3 ../tests/real_strict_parent_http.py http://localhost:18089 "$1" "$root/evidence" --db "$db_id" --renderer "$(server ps -q renderer)"
+            server logs --no-color renderer | python3 -c 'import json,sys,collections; out=[]; count=collections.Counter(); allowed={"message","request_id","layer","tile_zoom","parent_zoom","padding","key_id","queue_ms","elapsed_ms","reason","outcome","stage","duration_ms","status","pages","read_pages","rows","bytes","selected_features","selected_bytes","operation"}; 
+          for line in sys.stdin:
+           try: f=json.loads(line[line.index("{"):])["fields"]
+           except (ValueError,KeyError,TypeError): continue
+           if str(f.get("message","")).startswith("strict_parent") or f.get("message")=="postgis_parent_pages" or f.get("stage") in ("postgis_source","vector_source"): 
+            count[(str(f.get("message")),str(f.get("outcome")),str(f.get("reason")))]+=1
+            if len(out)<1500: out.append({k:v for k,v in f.items() if k in allowed})
+          print(json.dumps({"events":out,"counts":[[list(k),v] for k,v in count.items()]},indent=2))' > "$root/evidence/$1-trace.json"
+          }
+          unset MAP_POSTGIS_PARENT_INTERACTIVE_POLICY MAP_POSTGIS_STRICT_PARENT_ZOOM MAP_POSTGIS_STRICT_MIN_ZOOM MAP_POSTGIS_PARENT_MAX_ZOOM MAP_POSTGIS_PARENT_DISK_MAX_MIB MAP_POSTGIS_PARENT_ZOOM
+          export MAP_DISK_TILE_CACHE_MODE=off MAP_POSTGIS_PARENT_TRACE=1
+          export MAP_POSTGIS_EXACT_DISK=1 MAP_POSTGIS_QUERY_CACHE_MODE=read-write MAP_POSTGIS_QUERY_CACHE_TTL_SECS=30 MAP_POSTGIS_QUERY_CACHE_SCOPE_MIB=64 MAP_POSTGIS_QUERY_CACHE_GLOBAL_MIB=128 MAP_POSTGIS_QUERY_CACHE_SOURCE_MIB=32 MAP_POSTGIS_SCENE_CACHE_MIB=0
+          export MAP_POSTGIS_PARENT_DISK_DIR=/app/store/cache/strict-transition MAP_POSTGIS_EXACT_DISK_DIR=/app/store/cache/exact-transition
+          boot
+          curl -fsS -X POST -H 'Content-Type: application/json' --data '{"title":"Actual equivalent Soviet civilian topography","preset":"soviet-civil"}' http://localhost:18089/api/projects/ci-performance > "$root/project-created.json"
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["applied"]' "$root/project-created.json"
+          phase transition
+          export MAP_POSTGIS_PARENT_DISK_DIR=/app/store/cache/strict-cold MAP_POSTGIS_EXACT_DISK_DIR=/app/store/cache/exact-cold
+          boot; phase cold
+          boot; phase restart
+          export MAP_POSTGIS_PARENT_ZOOM=off MAP_POSTGIS_EXACT_DISK=0 MAP_POSTGIS_QUERY_CACHE_MODE=off MAP_POSTGIS_SCENE_CACHE_MIB=0
+          boot; phase direct
+          /usr/bin/python3 ../tests/real_strict_parent_http.py http://localhost:18089 compare "$root/evidence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: real-tula-strict-parent-http
+          path: ${{ runner.temp }}/rustmap-real-performance/evidence/
+          retention-days: 14
