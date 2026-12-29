@@ -321,6 +321,34 @@ impl TegolaProjectCache{
 mod flight_tests{
     use super::*;
     #[tokio::test]
+    async fn warm_proof_read_bypasses_saturated_cold_build_permits(){
+        use std::io::Write;
+        let temp=tempfile::tempdir().unwrap();
+        let root=temp.path().canonicalize().unwrap();
+        let map="rms_0123456789abcdef01234567".to_owned();
+        let target=Tile::new(18,80008,80008).unwrap();
+        let anchor=Tile::new(14,5000,5000).unwrap();
+        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:map.clone(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,specs:Vec::new()};
+        let dir=root.join(&map).join("14").join("5000");
+        std::fs::create_dir_all(&dir).unwrap();
+        // An encoded, independently witnessed empty MVT, with the exact
+        // publication proof contract used by the local producer.
+        let mut gz=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast());
+        gz.write_all(&[]).unwrap();let bytes=gz.finish().unwrap();
+        std::fs::write(dir.join("5000"),&bytes).unwrap();
+        let proof=serde_json::json!({"format":PROOF_FORMAT,"map":map,"key":key(&cache.map,anchor),"z":14,"x":5000,"y":5000,"bytes":bytes.len(),"sha256":hash(&bytes),"validation_profile":PROFILE});
+        std::fs::write(dir.join("5000.rms-proof.json"),serde_json::to_vec(&proof).unwrap()).unwrap();
+        // Hold both global cold SQL permits. The warm read must not acquire
+        // either, require a Unix socket or enter the cold coordination map.
+        let first=cold_permit().await.unwrap();let second=cold_permit().await.unwrap();
+        let tile=tokio::time::timeout(Duration::from_secs(1),cache.acquire(target)).await.unwrap().unwrap();
+        assert_eq!(tile.encoded.anchor,anchor);assert_eq!(tile.encoded.bytes,bytes);
+        let mut corrupt=bytes.clone();corrupt[0]^=1;std::fs::write(dir.join("5000"),corrupt).unwrap();
+        let error=tokio::time::timeout(Duration::from_secs(1),cache.acquire(target)).await.unwrap().err().unwrap();
+        assert!(error.to_string().contains("digest mismatch"));
+        drop(first);drop(second);
+    }
+    #[tokio::test]
     async fn bounded_flights_coalesce_and_cancelled_waiter_cannot_drop_leader(){
         // No cache files, DB or process are required for the coordination
         // contract. The real PG integration separately proves publication.
