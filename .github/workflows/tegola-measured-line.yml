@@ -4,6 +4,9 @@ on:
     branches: [main, 'validation/tegola-measured-line-*']
     paths:
       - 'tests/tegola_line_measure*'
+      - 'tests/tegola_split_overlay_live.py'
+      - 'src/server/render/composite.rs'
+      - 'src/server/cache/source_cache.rs'
       - 'src/server/project_services/tegola_line_measure_sql.rs'
       - 'src/server/project_services/tegola_compile.rs'
       - 'src/server/project_services/tegola_manager.rs'
@@ -49,6 +52,8 @@ jobs:
           cargo test --locked --lib native_property_tests -- --nocapture
           cargo test --locked --lib native_geometry_eligibility_tests -- --nocapture
           cargo test --locked --bin map-tile-render-gpu measured_group_refuses_unattested_or_missing_stable_identity -- --nocapture
+          cargo test --locked --bin map-tile-render-gpu measured_tangent_overlay_contract_is_explicit_and_never_uses_source_simplification -- --nocapture
+          cargo test --locked --bin map-tile-render-gpu measured_split_keeps_detail_and_bounded_distinct_request_keys -- --nocapture
           python3 -m venv --system-site-packages "$RUNNER_TEMP/tegola-python"
           "$RUNNER_TEMP/tegola-python/bin/pip" install playwright==1.51.0
       - name: Actual PostGIS measure SQL and Tegola same-byte native PNG
@@ -70,6 +75,7 @@ jobs:
           SQL
           export TEGOLA_TEST_PG_URI="postgres://map_reader:$password@127.0.0.1:55432/map_test?sslmode=disable&pool_max_conns=4"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_line_measure_producer_live.py "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-measure-evidence"
+          "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_split_overlay_live.py "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-measure-evidence"
       - name: Save actual PBF and PNG evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

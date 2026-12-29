@@ -6,8 +6,9 @@ use super::*;
 use anyhow::ensure;
 use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjectTile},mvt_decode::{shared_physical_anchor,MvtLayerSpec,parse_membership,MEMBER_FIELD}};
 use serde::Deserialize;
+use map_tile_render_gpu::sdk::{NativeOverlayProfile,mvt_native_split_overlay_profile,mvt_native_shared_base_style};
 use serde_json::Value;
-use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,member_for_filter};
+use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,member_for_filter,coverage_contract,regular_geometry_coverage_supported};
 use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},io::Read,time::{Instant,Duration}};
 use tokio::sync::OnceCell;
 
@@ -22,6 +23,7 @@ struct Active{
 struct Leaf{
     source_layer:String,source_identity:String,filter_identity:String,
     #[serde(default)] member:Option<String>,
+    #[serde(default)] overlay_profile:Option<NativeOverlayProfile>,
 }
 #[derive(Clone,Debug,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +93,9 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         let encoded=encoded_groups.iter().find(|g|g["name"]==leaf.source_layer).context("missing source policy group")?;
         let policy:Option<SourceZoomPolicy>=encoded.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?;
         ensure!(source_zoom_policy(l,&l.cfg.style,spec.geometry_kind,cache.maxzoom())?==policy,"Tegola source zoom schedule differs");
+        if let Some(profile)=leaf.overlay_profile{
+            ensure!(coverage_contract(l,&l.cfg.style,spec.geometry_kind,cache.is_measured(&leaf.source_layer),policy.is_some(),cache.maxzoom(),true)==Ok(Some(profile)),"Tegola overlay profile differs from authorized measured source/style");
+        }
         if let Some(policy)=policy{zoom_policies.insert(idx,policy);}
         // Activation includes hidden leaves. They can become visible without
         // regenerating a source layer; all raw data was explicitly authorized.
@@ -133,15 +138,14 @@ pub(super) fn active(app:&App)->ApiResult<&Arc<Runtime>>{app.tegola.as_ref().ok_
 /// retain their original coverage contract. Complex/full-feature styles stay
 /// fail-closed until adequate encoded geometry/overlay coverage is available.
 fn source_coverage_bbox(target:Tile,bbox:[f64;4],style:&Style,kind:map_tile_render_gpu::mvt_decode::MvtGeometryKind)->[f64;4]{
-    use map_tile_render_gpu::{mvt_decode::MvtGeometryKind,sdk::mvt_native_geometry_issues};
-    if !target.is_metatile()&&matches!(kind,MvtGeometryKind::Polygon|MvtGeometryKind::Line)&&style.mvt_supported(target.z)
-      &&mvt_native_geometry_issues(style,kind).is_empty()&&style.feature_filter.is_none()&&style.feature_zoom.is_none()
-      &&!style.civil_symbols_historical&&bbox==super::source_cache::saved_composite_bbox(style,target){
+    if !target.is_metatile()&&regular_geometry_coverage_supported(style,kind,target.z)
+      &&bbox==super::source_cache::saved_composite_bbox(style,target){
         target.lonlat_bounds(style.query_padding_for_zoom(target.z))
     }else{bbox}
 }
 impl Runtime{
     pub(super) fn map(&self)->&str{&self.active.map}
+    pub(super) fn split_overlay_enabled(&self)->bool{self.bindings.values().any(|v|v.overlay_profile.is_some())}
     pub(super) fn verify(&self,app:&App)->Result<()>{
         let current:Active=read_json(&self.pointer,4096)?;
         ensure!(current==self.active,"Tegola generation replaced");
@@ -180,7 +184,7 @@ impl Runtime{
         #[cfg(not(unix))]let tile=self.cache.read_ready_async(target).await?.context("Tegola producer IPC currently requires Unix; read ready cache only")?;
         self.verify(app)?;Ok(tile)
     }
-    async fn prepare(&self,app:&App,target:Tile)->Result<Arc<PreparedParent>>{
+    async fn prepare(&self,app:&App,target:Tile,members:&RequestMemo)->Result<Arc<PreparedParent>>{
         let raw=self.acquire(app,target).await?;let anchor=raw.encoded().anchor;
         let cache=self.cache.clone();let map=self.active.map.clone();
         let layers=tokio::task::spawn_blocking(move||->Result<_>{
@@ -202,7 +206,7 @@ impl Runtime{
             }
             Ok(result)
         }).await??;
-        Ok(Arc::new(PreparedParent{map,anchor,layers,member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}))
+        Ok(Arc::new(PreparedParent{map,anchor,layers,member_bytes:members.member_bytes.clone(),member_builds:members.member_builds.clone()}))
     }
     fn checked_source_anchor(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style)->Result<(&MvtLayerSpec,Tile)>{
         let spec=self.verify_style(idx,style)?;
@@ -232,12 +236,37 @@ impl Runtime{
     }
     pub(super) async fn source(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style,memo:Option<&RequestMemo>)->Result<super::scene_cache::FetchedVector>{
         let (spec,anchor)=self.checked_source_anchor(app,idx,target,bbox,style)?;
+        let prepared=self.prepared_at(app,idx,&spec.name,anchor,memo).await?;
+        Ok(super::scene_cache::FetchedVector::prepared(prepared.scene,prepared.json))
+    }
+    /// Explicit composite-only split. A missing or invalid coverage key is a
+    /// failure, never a request to revert to clipped geometry or direct SQL.
+    pub(super) async fn split_scene(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style,memo:Option<&RequestMemo>)->Result<Option<(Arc<Scene>,Option<Arc<Scene>>)>>{
+        let Some(profile)=self.bindings.get(&idx).and_then(|b|b.overlay_profile)else{return Ok(None);};
+        self.verify(app)?;
+        let spec=self.verify_style(idx,style)?;
+        let kind=self.cache.specs().iter().find(|s|s.layer.name==spec.name).context("missing split overlay source specification")?.geometry_kind;
+        ensure!(!self.zoom_policies.contains_key(&idx)&&mvt_native_split_overlay_profile(style,kind,self.cache.is_measured(&spec.name))==Some(profile),"Tegola split overlay style/profile changed");
+        // Preserve the existing strict expanded source path and independent
+        // per-layer API. Only the exact ordinary composite viewport may split.
+        if target.is_metatile()||bbox!=super::source_cache::saved_composite_bbox(style,target){return Ok(None);}
+        let (base_anchor,label_anchor)=split_anchors(target,self.cache.maxzoom(),style)?;
+        let local=RequestMemo::default();let memo=Some(memo.unwrap_or(&local));
+        let base=self.prepared_at(app,idx,&spec.name,base_anchor,memo).await?.scene;
+        let overlay=match label_anchor{
+            Some(anchor) if anchor!=base_anchor=>Some(self.prepared_at(app,idx,&spec.name,anchor,memo).await?.scene),
+            _=>None,
+        };
+        self.verify(app)?;
+        Ok(Some((base,overlay)))
+    }
+    async fn prepared_at(&self,app:&App,idx:usize,name:&str,anchor:Tile,memo:Option<&RequestMemo>)->Result<PreparedMember>{
         let parent=match memo{
-            Some(memo)=>memo.parent.get_or_try_init(||self.prepare(app,anchor)).await?.clone(),
-            None=>self.prepare(app,anchor).await?,
+            Some(memo)=>memo.slot(anchor)?.get_or_try_init(||self.prepare(app,anchor,memo)).await?.clone(),
+            None=>self.prepare(app,anchor,&RequestMemo::default()).await?,
         };
         ensure!(parent.map==self.active.map&&parent.anchor==anchor,"Tegola request attempted to reuse another anchor");
-        let layer=parent.layers.get(&spec.name).context("Tegola decoded source layer absent")?;
+        let layer=parent.layers.get(name).context("Tegola decoded source layer absent")?;
         if let Some(member)=self.bindings.get(&idx).and_then(|leaf|leaf.member.as_deref()){
             let indices=layer.indices.get(member).context("Tegola source membership index absent")?.clone();
             let slot={let mut slots=layer.member_scenes.lock().map_err(|_|anyhow::anyhow!("Tegola membership scene coordination unavailable"))?;slots.entry(member.to_owned()).or_insert_with(||Arc::new(OnceCell::new())).clone()};
@@ -256,12 +285,12 @@ impl Runtime{
                     Ok(PreparedMember{json,scene})
                 }).await?
             }}).await?;
-            return Ok(super::scene_cache::FetchedVector::prepared(prepared.scene.clone(),prepared.json.clone()))
+            return Ok(PreparedMember{scene:prepared.scene.clone(),json:prepared.json.clone()})
         }
         let scene=layer.scene.get_or_try_init(||{let json=layer.json.clone();let measures=layer.measures.clone();async move{
             tokio::task::spawn_blocking(move||match measures{Some(v)=>Scene::new_measured((*json).clone(),(*v).clone()).map(Arc::new),None=>Scene::new((*json).clone()).map(Arc::new)}).await?
         }}).await?.clone();
-        Ok(super::scene_cache::FetchedVector::prepared(scene,layer.json.clone()))
+        Ok(PreparedMember{scene,json:layer.json.clone()})
     }
 }
 struct PreparedMember{json:Arc<geojson::GeoJson>,scene:Arc<Scene>}
@@ -269,8 +298,34 @@ struct PreparedLayer{json:Arc<geojson::GeoJson>,measures:Option<Arc<Vec<map_tile
 struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLayer>,member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>}
 /// Per-composite shared parent decode/index; not a second disk cache. Dropping
 /// the request drops the source scene once no renderer retains it.
-#[derive(Default)]
-pub(super) struct RequestMemo{parent:OnceCell<Arc<PreparedParent>>}
+pub(super) struct RequestMemo{
+    parents:std::sync::Mutex<std::collections::HashMap<Tile,Arc<OnceCell<Arc<PreparedParent>>>>>,
+    member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>,
+}
+impl Default for RequestMemo{
+    fn default()->Self{Self{parents:Default::default(),member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}}
+}
+impl RequestMemo{
+    fn slot(&self,anchor:Tile)->Result<Arc<OnceCell<Arc<PreparedParent>>>>{
+        let mut parents=self.parents.lock().map_err(|_|anyhow::anyhow!("Tegola request anchor coordination unavailable"))?;
+        if let Some(p)=parents.get(&anchor){return Ok(p.clone());}
+        // One detailed geometry key, plus at most two overlay halo tiers.
+        // Each parent already has independent strict decode and scene budgets.
+        ensure!(parents.len()<3,"Tegola request physical anchor budget exceeded");
+        let p=Arc::new(OnceCell::new());parents.insert(anchor,p.clone());Ok(p)
+    }
+}
+fn split_anchors(target:Tile,cap:u8,style:&Style)->Result<(Tile,Option<Tile>)>{
+    ensure!(!target.is_metatile(),"Tegola split requires ordinary XYZ");
+    let base=shared_physical_anchor(target,cap)?;
+    let needed=target.lonlat_bounds(mvt_native_shared_base_style(style).query_padding_for_zoom(target.z));
+    let coverage=base.lonlat_bounds(sources::MVT_BUFFER_PX);
+    ensure!(needed[0]>=coverage[0]&&needed[1]>=coverage[1]&&needed[2]<=coverage[2]&&needed[3]<=coverage[3],"Tegola encoded parent does not cover this style search buffer");
+    let label=if style.label.as_ref().is_some_and(|l|l.active(target.z)){
+        Some(map_tile_render_gpu::mvt_decode::covering_ancestor(target,cap,sources::MVT_BUFFER_PX,style.query_padding_for_zoom(target.z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING))?)
+    }else{None};
+    Ok((base,label))
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TileQuery{map:String,rev:String}
@@ -356,4 +411,22 @@ mod coverage_tests{
   let expanded=Tile::metatile(22,1280130,1280130,2).unwrap();let b=super::super::source_cache::saved_composite_bbox(&style,expanded);assert_eq!(source_coverage_bbox(expanded,b,&style,MvtGeometryKind::Polygon),b);
   let mut complex=style.clone();complex.generalize=true;assert_eq!(source_coverage_bbox(target,shared,&complex,MvtGeometryKind::Polygon),shared);
  }
+ #[test]fn measured_split_keeps_detail_and_bounded_distinct_request_keys(){
+  let target=Tile::new(22,1280255,1280128).unwrap();
+  let mut style:Style=serde_json::from_value(serde_json::json!({"generalize":false,"fill":[0,0,0,0],"stroke":[1,1,1,1],"width":2.,"point":[0,0,0,0],"radius":0.,"label":{"field":"name","placement":"line","line_layout":"tangent"}})).unwrap();
+  assert_eq!(mvt_native_split_overlay_profile(&style,MvtGeometryKind::Line,true),Some(NativeOverlayProfile::MeasuredTangent));
+  assert!(mvt_native_split_overlay_profile(&style,MvtGeometryKind::Line,false).is_none());
+  assert!(mvt_native_split_overlay_profile(&style,MvtGeometryKind::Polygon,true).is_none());
+  let (base,label)=split_anchors(target,22,&style).unwrap();let label=label.unwrap();
+  assert_eq!(base,target);assert!(label.z<=18&&label.z<base.z);
+  let bbox=label.lonlat_bounds(sources::MVT_BUFFER_PX);let search=super::super::source_cache::saved_composite_bbox(&style,target);
+  assert!(search[0]>=bbox[0]&&search[1]>=bbox[1]&&search[2]<=bbox[2]&&search[3]<=bbox[3]);
+  let memo=RequestMemo::default();let a=memo.slot(base).unwrap();let b=memo.slot(label).unwrap();
+  assert!(!Arc::ptr_eq(&a,&b));assert!(Arc::ptr_eq(&a,&memo.slot(base).unwrap()));
+  assert!(memo.slot(Tile::new(22,target.x+1,target.y).unwrap()).is_ok());
+  assert!(memo.slot(Tile::new(22,target.x+2,target.y).unwrap()).is_err());
+  style.label.as_mut().unwrap().max_zoom=21;assert_eq!(split_anchors(target,22,&style).unwrap(),(target,None));
+  assert!(split_anchors(Tile::new(0,0,0).unwrap(),22,&style).is_err());
+ }
+
 }

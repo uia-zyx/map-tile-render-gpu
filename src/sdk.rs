@@ -229,6 +229,37 @@ pub fn mvt_native_measured_geometry_issues(style:&Style)->Vec<&'static str>{
     }issues
 }
 
+/// Experimental single-cache split profile. It is an explicit saved binding,
+/// never inferred opportunistically on an individual tile request.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum NativeOverlayProfile { MeasuredTangent }
+
+/// Extract the exact existing composite base paint (no shared candidates).
+pub fn mvt_native_shared_base_style(style:&Style)->Style{
+    let mut base=style.clone();
+    base.label=None; base.point_asset=None; base.civil_symbols=false;
+    base.civil_symbols_historical=false; base.point_declutter=None;
+    base.point[3]=0.; base.radius=0.; base.clear_point_expressions();
+    if let Some(r)=&mut base.generalization{r.point_cell_px=0.;}
+    base
+}
+
+/// Only the independently verified measured tangent line profile is admitted.
+/// Point and polygon placement, curved labels, masks and source generalization
+/// require a separate fidelity proof.
+pub fn mvt_native_split_overlay_profile(style:&Style,kind:crate::mvt_decode::MvtGeometryKind,measured:bool)->Option<NativeOverlayProfile>{
+    if measured&&kind==crate::mvt_decode::MvtGeometryKind::Line&&style.label.is_some()
+      &&crate::mvt_decode::validate_native_measured_style(style).is_ok()
+      &&mvt_native_measured_geometry_issues(style).is_empty()
+      &&style.feature_zoom.is_none()&&style.feature_filter.is_none()
+      &&style.spatial_mask.is_none()&&style.point_asset.is_none()
+      &&style.point_declutter.is_none()&&!style.civil_symbols&&!style.civil_symbols_historical
+      &&style.symbol_passes.is_none()&&style.symbol.is_none()&&style.hatch.is_none()&&style.pattern.is_none(){
+        Some(NativeOverlayProfile::MeasuredTangent)
+    }else{None}
+}
+
 #[cfg(test)]
 mod native_geometry_eligibility_tests{
     use super::*;

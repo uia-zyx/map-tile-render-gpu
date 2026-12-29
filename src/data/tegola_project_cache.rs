@@ -142,6 +142,7 @@ impl TegolaProjectCache{
     pub fn data_revision(&self)->&str{&self.data_revision}
     pub fn maxzoom(&self)->u8{self.cap}
     pub fn specs(&self)->&[ProjectMvtLayerSpec]{&self.specs}
+    pub fn is_measured(&self,name:&str)->bool{self.measured_layers.contains(name)}
     pub fn memberships(&self,name:&str)->Option<&BTreeMap<String,Option<crate::catalog::FilterExpr>>>{self.member_contracts.get(name)}
     pub fn verify_native_style(&self,name:&str,style:&crate::geometry::Style)->Result<&MvtLayerSpec>{
         let spec=&self.specs.iter().find(|s|s.layer.name==name).context("Tegola source layer missing")?.layer;

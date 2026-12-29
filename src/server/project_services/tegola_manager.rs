@@ -223,8 +223,10 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  if g.measured&&validate_native_measured_style(&l.cfg.style).is_err(){return Ok(false)}
  let reasons=if g.measured{mvt_native_measured_geometry_issues(&l.cfg.style)}else{mvt_native_geometry_issues(&l.cfg.style,native_kind(&g.geometry_type))};
  for reason in reasons{fidelity.push(Issue{id:l.cfg.id.clone(),reason});}
- if !(l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::super::scale_visibility::xyz(*z))).all(|z|l.cfg.style.query_padding_for_zoom(z)<=64.*2f64.powi(i32::from(z.saturating_sub(cap)))){return Ok(false)}
- leaves.insert(l.cfg.id.clone(),Leaf{source_layer:g.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter),member:member.clone()});
+ let Ok(overlay_profile)=coverage_contract(l,&l.cfg.style,native_kind(&g.geometry_type),g.measured,g.source_zoom_policy.is_some(),cap,std::env::var("MAP_TEGOLA_SPLIT_OVERLAY_PREVIEW").as_deref()==Ok("1"))else{return Ok(false)};
+ if overlay_profile.is_some(){fidelity.push(Issue{id:l.cfg.id.clone(),reason:"coarser_overlay_quantization"});}
+ if shared_extent_requires_covered_viewport(l,&l.cfg.style,native_kind(&g.geometry_type),cap,overlay_profile){fidelity.push(Issue{id:l.cfg.id.clone(),reason:"shared_extent_requires_covered_viewport"});}
+ leaves.insert(l.cfg.id.clone(),Leaf{source_layer:g.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter),member:member.clone(),overlay_profile});
  if l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,g,member.as_deref()));}else if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:"native_style_not_maplibre_basic"});}
  }
  if leaves.len()!=bindings["leaves"].as_object().context("missing old bindings")?.len(){return Ok(false)}

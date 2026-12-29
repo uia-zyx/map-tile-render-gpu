@@ -7,7 +7,7 @@ pub(in crate::server) mod manager;
 #[path = "tegola_line_measure_sql.rs"]
 mod measured_sql;
 use anyhow::{ensure,bail};
-use map_tile_render_gpu::{catalog::{BoundValue,ColumnKind,TableMetadata},sdk::{mvt_required_fields,mvt_native_requirements,mvt_native_geometry_issues,mvt_native_measured_geometry_issues,native_tag_key,NativeMvtProjection},mvt_decode::{MvtGeometryKind,MvtLayerSpec,MEMBER_FIELD,MAX_MEMBERS,membership_token,NATIVE_MEASURE_FIELD,validate_native_measured_style}};
+use map_tile_render_gpu::{catalog::{BoundValue,ColumnKind,TableMetadata},sdk::{mvt_required_fields,mvt_native_requirements,mvt_native_geometry_issues,mvt_native_measured_geometry_issues,mvt_native_split_overlay_profile,mvt_native_shared_base_style,native_tag_key,NativeMvtProjection,NativeOverlayProfile},mvt_decode::{MvtGeometryKind,MvtLayerSpec,MEMBER_FIELD,MAX_MEMBERS,membership_token,NATIVE_MEASURE_FIELD,validate_native_measured_style}};
 use sha2::{Digest,Sha256};
 use std::collections::{BTreeMap,BTreeSet};
 use std::time::Duration;
@@ -22,7 +22,7 @@ fn default_cap()->u8{14}
 #[derive(Clone,Debug,Serialize)]
 struct Issue {id:String,reason:&'static str}
 #[derive(Clone,Debug,Serialize)]
-struct Leaf {source_layer:String,source_identity:String,filter_identity:String,#[serde(skip_serializing_if="Option::is_none")] member:Option<String>}
+struct Leaf {source_layer:String,source_identity:String,filter_identity:String,#[serde(skip_serializing_if="Option::is_none")] member:Option<String>,#[serde(skip_serializing_if="Option::is_none")] overlay_profile:Option<NativeOverlayProfile>}
 #[derive(Clone,PartialEq)]
 struct Group {id:String,name:String,sql:String,geometry_type:String,fields:BTreeMap<String,String>,filter:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool}
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
@@ -44,6 +44,46 @@ pub(in crate::server) fn source_zoom_policy(l:&Layer,style:&Style,kind:MvtGeomet
   rules.push(SourceZoomRule{simplify_m:simplify,min_extent});
  }
  Ok(Some(SourceZoomPolicy{rules}))
+}
+/// Exactly the regular geometry-only capability used by the runtime; a
+/// homogeneous simple polygon/line emits no shared point/label candidate.
+pub(in crate::server) fn regular_geometry_coverage_supported(style:&Style,kind:MvtGeometryKind,z:u8)->bool{
+ matches!(kind,MvtGeometryKind::Polygon|MvtGeometryKind::Line)&&style.mvt_supported(z)
+   &&mvt_native_geometry_issues(style,kind).is_empty()&&style.feature_filter.is_none()
+   &&style.feature_zoom.is_none()&&!style.civil_symbols_historical
+}
+/// Existing non-split shared PNG requests still need the complete 1200px
+/// neighborhood. An individual interior viewport may fit, but the saved
+/// project must not claim universal coverage/normal activation.
+pub(in crate::server) fn shared_extent_requires_covered_viewport(l:&Layer,style:&Style,kind:MvtGeometryKind,cap:u8,overlay_profile:Option<NativeOverlayProfile>)->bool{
+ if overlay_profile.is_some(){return false}
+ (l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::scale_visibility::xyz(*z))).any(|z|{
+  let available=64.*2f64.powi(i32::from(z.saturating_sub(cap)));
+  !regular_geometry_coverage_supported(style,kind,z)&&style.query_padding_for_zoom(z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING)>available
+ })
+}
+/// Frozen source geometry and its paint-only overlay coverage are distinct.
+/// The optional preview is only for the proven shared-coverage profile;
+/// no coarse source is permitted for a per-XYZ source simplification.
+pub(in crate::server) fn coverage_contract(l:&Layer,style:&Style,kind:MvtGeometryKind,measured:bool,source_simplification:bool,cap:u8,permit_split:bool)->std::result::Result<Option<NativeOverlayProfile>,&'static str>{
+ let active=(l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::scale_visibility::xyz(*z)));
+ if permit_split&&!source_simplification{
+  if let Some(profile)=mvt_native_split_overlay_profile(style,kind,measured){
+   let base=mvt_native_shared_base_style(style);
+   for z in active.clone(){
+    let available=64.*2f64.powi(i32::from(z.saturating_sub(cap)));
+    if base.query_padding_for_zoom(z)>available{return Err("geometry_buffer_exceeds_tegola_anchor")}
+    if style.label.as_ref().is_some_and(|label|label.active(z)){
+     // Even the world z0 source must cover the vertical halo at an
+     // arbitrary source edge. Runtime proves the actual rectangle again.
+     let overlay=style.query_padding_for_zoom(z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING);
+     if overlay>64.*2f64.powi(i32::from(z)){return Err("overlay_buffer_exceeds_world_ancestor")}
+    }
+   }
+   return Ok(Some(profile))
+  }
+ }
+ if active.clone().all(|z|style.query_padding_for_zoom(z)<=64.*2f64.powi(i32::from(z.saturating_sub(cap)))){Ok(None)}else{Err("style_search_buffer_exceeds_tegola_anchor")}
 }
 impl SourceZoomPolicy{
  fn sql_case(&self,value:fn(&SourceZoomRule)->f64)->Result<String>{
@@ -310,7 +350,7 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  let driver=tokio::spawn(async move{let _=connection.await;});struct Abort(tokio::task::JoinHandle<()>);impl Drop for Abort{fn drop(&mut self){self.0.abort();}}let _driver=Abort(driver);
  let tx=client.build_transaction().read_only(true).start().await?;
  tx.batch_execute("SET LOCAL statement_timeout = '8s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;").await?;
- let mut metadata=BTreeMap::<(String,String,String),(TableMetadata,i32)>::new();let mut groups=BTreeMap::<String,Group>::new();let mut leaves=BTreeMap::new();let mut paint=Vec::new();let mut eligible=Vec::new();let mut measured_built=Vec::new();
+ let mut metadata=BTreeMap::<(String,String,String),(TableMetadata,i32)>::new();let mut groups=BTreeMap::<String,Group>::new();let mut leaves=BTreeMap::new();let mut paint=Vec::new();let mut eligible=Vec::new();let mut measured_built=Vec::new();let mut overlay_profiles=BTreeMap::new();let permit_split=std::env::var("MAP_TEGOLA_SPLIT_OVERLAY_PREVIEW").as_deref()==Ok("1");
  for (idx,l) in candidates{
   let b=l.catalog_leaf.as_ref().unwrap();
   if b.source_id()!=source||l.dsn.as_deref()!=Some(dsn)||source_cache::managed_regional_generation(l)!=managed{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"multiple_or_stale_source_scopes"});continue}
@@ -324,8 +364,6 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   if *d!=2||!matches!(m.srid,3857|4326)||kind(&m.geometry_type).is_err(){plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"unsupported_crs_dimension_or_geometry"});continue}
   let source_policy=if m.srid==3857{source_zoom_policy(l,&l.cfg.style,native_kind(kind(&m.geometry_type)?),req.cache_maxzoom)}else if l.cfg.postgis_simplify_m.is_none(){Ok(None)}else{Err(anyhow::anyhow!("source simplification CRS not supported"))};
   let Ok(source_policy)=source_policy else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"source_simplification_depends_on_actual_zoom"});continue};
-  let buffer_ok=(l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::scale_visibility::xyz(*z))).all(|z|l.cfg.style.query_padding_for_zoom(z)<=64.*2f64.powi(i32::from(z.saturating_sub(req.cache_maxzoom))));
-  if !buffer_ok{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"style_search_buffer_exceeds_tegola_anchor"});continue}
   let allow=policy.get(&format!("project/{project}/{}",l.cfg.id));
   let Ok((fields,projection))=fields_for(&l.cfg.style,m,allow,managed.is_some())else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"native_style_or_public_fields_unsupported"});continue};
   let filter=b.filter.as_ref().map(normalize).transpose();let Ok(filter)=filter else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_unsupported"});continue};
@@ -333,6 +371,9 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
     let geom_kind=native_kind(kind(&m.geometry_type)?);
   let phase=mvt_native_geometry_issues(&l.cfg.style,geom_kind).iter().any(|v|matches!(*v,"line_full_path_dash_phase"|"line_full_path_label_anchor"));
   let measured=std::env::var("MAP_TEGOLA_MEASURED_PREVIEW").as_deref()==Ok("1")&&managed.as_ref().is_some_and(|g|m.schema==format!("map_region_{g}")||m.schema=="map_region")&&geom_kind==MvtGeometryKind::Line&&source_policy.is_none()&&phase&&validate_native_measured_style(&l.cfg.style).is_ok();
+  match coverage_contract(l,&l.cfg.style,geom_kind,measured,source_policy.is_some(),req.cache_maxzoom,permit_split){
+   Ok(Some(profile))=>{overlay_profiles.insert(idx,profile);},Ok(None)=>{},Err(reason)=>{plan.issues.push(Issue{id:l.cfg.id.clone(),reason});continue}
+  }
   if measured{match group_for_profile(m,fields,filter,projection,source_policy,true){Ok(group)=>measured_built.push((group,vec![(idx,None)])),Err(_)=>plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_or_measured_profile_unsupported"})};}else{eligible.push(Eligible{idx,m:m.clone(),fields,projection,policy:source_policy,filter});}
  }
  let mut built=if managed.is_some(){coalesce_managed(eligible)?}else{
@@ -345,8 +386,11 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  for (idx,(group_id,member)) in ordered{let l=&app.layers[idx];let group=groups.get(&group_id).context("missing compiled query group")?;
   let fidelity=if group.measured{mvt_native_measured_geometry_issues(&l.cfg.style)}else{mvt_native_geometry_issues(&l.cfg.style,native_kind(&group.geometry_type))};
   for reason in fidelity{plan.native_fidelity_issues.push(Issue{id:l.cfg.id.clone(),reason});}
+  let overlay_profile=overlay_profiles.remove(&idx);
+  if overlay_profile.is_some(){plan.native_fidelity_issues.push(Issue{id:l.cfg.id.clone(),reason:"coarser_overlay_quantization"});}
+  if shared_extent_requires_covered_viewport(l,&l.cfg.style,native_kind(&group.geometry_type),req.cache_maxzoom,overlay_profile){plan.native_fidelity_issues.push(Issue{id:l.cfg.id.clone(),reason:"shared_extent_requires_covered_viewport"});}
   let identity=app.source_identities[idx].context("missing saved source identity")?;
-  leaves.insert(l.cfg.id.clone(),Leaf{source_layer:group.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter),member:member.clone()});
+  leaves.insert(l.cfg.id.clone(),Leaf{source_layer:group.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter),member:member.clone(),overlay_profile});
   if l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,group,member.as_deref()));}
   else if l.cfg.visible&&l.cfg.opacity>0.{plan.maplibre_unsupported.push(Issue{id:l.cfg.id.clone(),reason:"native_style_not_maplibre_basic"});}
  }
@@ -427,11 +471,30 @@ mod tests{
   assert!(group_for_profile(&table,BTreeMap::new(),None,None,None,false).is_ok());
  }
  #[test]
+ fn measured_tangent_overlay_contract_is_explicit_and_never_uses_source_simplification(){
+  let cfg:LayerConfig=serde_json::from_value(json!({"id":"line","title":"Line","kind":"postgis","min_zoom":5,"max_zoom":22,"style":{"generalize":false,"fill":[0,0,0,0],"stroke":[1,0,0,1],"width":2,"point":[0,0,0,0],"radius":0,"label":{"field":"name","size":20,"placement":"line","line_layout":"tangent","min_zoom":5,"max_zoom":22}}})).unwrap();
+  let mut layer=Layer{cfg,scene:None,overlay:None,dsn:None,catalog_leaf:None,cache_source_alias:"fixture".into(),query_group:None};
+  let style=layer.cfg.style.clone();
+  assert!(coverage_contract(&layer,&style,MvtGeometryKind::Line,true,false,22,false).is_err(),"no automatic split");
+  assert_eq!(coverage_contract(&layer,&style,MvtGeometryKind::Line,true,false,22,true).unwrap(),Some(NativeOverlayProfile::MeasuredTangent));
+  assert!(coverage_contract(&layer,&style,MvtGeometryKind::Line,false,false,22,true).is_err(),"unmeasured line cannot use complete-path label split");
+  assert!(coverage_contract(&layer,&style,MvtGeometryKind::Line,true,true,22,true).is_err(),"coarse overlay cannot change exact source-z schedule");
+  layer.cfg.min_zoom=0;let mut low=style.clone();low.label.as_mut().unwrap().min_zoom=0;
+  assert_eq!(coverage_contract(&layer,&low,MvtGeometryKind::Line,true,false,22,true),Err("overlay_buffer_exceeds_world_ancestor"));
+  assert_eq!(coverage_contract(&layer,&style,MvtGeometryKind::Line,true,false,22,true).unwrap(),Some(NativeOverlayProfile::MeasuredTangent),"inactive label needs only native base buffer");
+  assert!(shared_extent_requires_covered_viewport(&layer,&style,MvtGeometryKind::Line,22,None));
+  assert!(!shared_extent_requires_covered_viewport(&layer,&style,MvtGeometryKind::Line,22,Some(NativeOverlayProfile::MeasuredTangent)));
+  let mut solid=style.clone();solid.label=None;assert!(!shared_extent_requires_covered_viewport(&layer,&solid,MvtGeometryKind::Line,22,None));
+  assert!(shared_extent_requires_covered_viewport(&layer,&solid,MvtGeometryKind::Point,22,None),"a point needs the shared candidate halo even without a label");
+  let mut curved=style.clone();curved.label.as_mut().unwrap().line_layout=map_tile_render_gpu::labels::LineLabelLayout::FollowCurve;
+  assert!(coverage_contract(&layer,&curved,MvtGeometryKind::Line,true,false,22,true).is_err());
+ }
+ #[test]
  fn deterministic_query_groups_and_paint_independence(){
   let mut groups=BTreeMap::new();let mut leaves=BTreeMap::new();
   for i in 0..43{
    let g=group_for(&m(&format!("table_{}",i%3)),BTreeMap::new(),None,None,None).unwrap();
-   leaves.insert(format!("leaf-{i}"),Leaf{source_layer:g.name.clone(),source_identity:"a".repeat(64),filter_identity:"b".repeat(64),member:None});
+   leaves.insert(format!("leaf-{i}"),Leaf{source_layer:g.name.clone(),source_identity:"a".repeat(64),filter_identity:"b".repeat(64),member:None,overlay_profile:None});
    groups.insert(g.id.clone(),g);
   }
   assert_eq!(groups.len(),3);assert_eq!(leaves.len(),43);
@@ -470,7 +533,7 @@ mod tests{
   let anchor=Tile::new(14,5000,5000).unwrap();let sql=g.sql.replace("!Z!","14").replace("!X!","5000").replace("!Y!","5000").replace("!BBOX!","ST_TileEnvelope(14,5000,5000)").replace("!PIXEL_WIDTH!","9.5546285356");
   let bytes:Vec<u8>=tx.query_one(&format!("SELECT ST_AsMVT(q,$1,4096,'geom') FROM ({sql}) q"),&[&g.name]).await.unwrap().get(0);assert!(!bytes.is_empty());
   tx.batch_execute("SET LOCAL jit=off").await.unwrap();
-  let measured_sql=mg.sql.replace("!Z!","14").replace("!X!","5000").replace("!Y!","5000").replace("!PIXEL_WIDTH!","9.5546285356").replace("!BBOX!","ST_TileEnvelope(14,5000,5000)");
+  let measured_sql=mg.sql.replace("!Z!","14").replace("!X!","5000").replace("!Y!","5000").replace("!BBOX!","ST_TileEnvelope(14,5000,5000)").replace("!PIXEL_WIDTH!","9.5546285356");
   let measured_bytes:Vec<u8>=tx.query_one(&format!("SELECT ST_AsMVT(q,$1,4096,'geom') FROM ({measured_sql}) q"),&[&mg.name]).await.unwrap().get(0);
   let spec=map_tile_render_gpu::mvt_decode::ProjectMvtLayerSpec{layer:MvtLayerSpec{name:mg.name.clone(),fields:mg.fields.clone(),filter:None},geometry_kind:MvtGeometryKind::Line};
   let proof=map_tile_render_gpu::mvt_decode::validate_measured_project_bytes(anchor,&measured_bytes,&[spec],&BTreeSet::from([mg.name.clone()])).unwrap();
@@ -531,10 +594,10 @@ mod tests{
    use map_tile_render_gpu::mvt_decode::{MvtSourceTile,select_membership_json,ProjectMvtLayerSpec,validate_project_bytes};
    fn ids(json:geojson::GeoJson)->BTreeMap<String,Option<geojson::Geometry>>{let geojson::GeoJson::FeatureCollection(fc)=json else{panic!("fixture collection")};let n=fc.features.len();let result=fc.features.into_iter().map(|f|(f.properties.unwrap()["id"].as_str().unwrap().to_owned(),f.geometry)).collect::<BTreeMap<_,_>>();assert_eq!(result.len(),n,"duplicate stable fixture source identity");result}
    let inputs=eligible.iter().map(|v|(v.idx,v.clone())).collect::<BTreeMap<_,_>>();let built=coalesce_managed(eligible).unwrap();
-   let metres=map_tile_render_gpu::generalization::metres_per_px(tile.z);let envelope=format!("ST_TileEnvelope({},{},{})",tile.z,tile.x,tile.y);let mut compared=0usize;let mut nonempty=0usize;let mut aggregate=Vec::new();let mut specs=Vec::new();let mut query_time=std::time::Duration::ZERO;
+   let metres=map_tile_render_gpu::generalization::metres_per_px(tile.z);let envelope=format!("ST_TileEnvelope({},{},{})",tile.z,tile.x,tile.y);let mut compared=0usize;let mut nonempty=0usize;let mut aggregate=Vec::new();let mut specs=Vec::new();let mut query_time=std::time::Duration::ZERO;let mut aggregate_sql=Vec::new();
    for (group,bindings) in &built{
     let sql=group.sql.replace("!Z!",&tile.z.to_string()).replace("!X!",&tile.x.to_string()).replace("!Y!",&tile.y.to_string()).replace("!BBOX!",&envelope).replace("!PIXEL_WIDTH!",&metres.to_string());
-    let before=std::time::Instant::now();let raw:Vec<u8>=tx.query_one(&format!("SELECT ST_AsMVT(q,$1,4096,'geom') FROM ({sql}) q"),&[&group.name]).await.unwrap().get(0);query_time+=before.elapsed();aggregate.extend_from_slice(&raw);specs.push(ProjectMvtLayerSpec{layer:MvtLayerSpec{name:group.name.clone(),fields:group.fields.clone(),filter:None},geometry_kind:native_kind(&group.geometry_type)});
+    assert!(group.name.chars().all(|v|v.is_ascii_alphanumeric()||v=='_'));aggregate_sql.push(format!("(SELECT ST_AsMVT(q,'{}',4096,'geom',NULL) AS data FROM ({sql}) AS q)",group.name));let before=std::time::Instant::now();let raw:Vec<u8>=tx.query_one(&format!("SELECT ST_AsMVT(q,$1,4096,'geom') FROM ({sql}) q"),&[&group.name]).await.unwrap().get(0);query_time+=before.elapsed();aggregate.extend_from_slice(&raw);specs.push(ProjectMvtLayerSpec{layer:MvtLayerSpec{name:group.name.clone(),fields:group.fields.clone(),filter:None},geometry_kind:native_kind(&group.geometry_type)});
     let actual=MvtSourceTile::from_bytes(tile,&raw).unwrap().decode_layer(&MvtLayerSpec{name:group.name.clone(),fields:group.fields.clone(),filter:None}).unwrap();
     let allowed=group.members.keys().cloned().collect::<BTreeSet<_>>();
     for (idx,member) in bindings{let v=&inputs[idx];let g=format!("t.\"{}\"",v.m.geometry_column);let table=format!("\"{}\".\"{}\"",v.m.schema,v.m.table);
@@ -549,10 +612,14 @@ mod tests{
     }
    }
    assert_eq!(compared,inputs.len());assert!(nonempty>0);
+   // Pinned Tegola v0.21.2 Provider.MVTForLayers concatenates all
+   // physical provider SQL subqueries in ONE PostgreSQL statement.
+   let before_one=std::time::Instant::now();let one_query:Vec<u8>=tx.query_one(&format!("SELECT ({}) AS data",aggregate_sql.join("||")),&[]).await.unwrap().get(0);let one_query_time=before_one.elapsed();
+   assert_eq!(one_query,aggregate,"Tegola combined PostgreSQL statement differs from independent physical group bytes");
    let before=std::time::Instant::now();let strict=validate_project_bytes(tile,&aggregate,&specs).unwrap();let decode_time=before.elapsed();assert_eq!(strict.into_layers().len(),built.len());
    let schedules=inputs.values().map(|v|serde_json::to_string(&json!({"table":v.m.table,"policy":v.policy})).unwrap()).collect::<BTreeSet<_>>();
    let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast());use std::io::Write;encoder.write_all(&aggregate).unwrap();let packed=encoder.finish().unwrap();assert!(packed.len()<=map_tile_render_gpu::mvt_decode::MAX_COMPRESSED_BYTES);
-   println!("TEGOLA_STOCK_GROUP_COST {label} independent_schedules={} groups={} raw_bytes={} compressed_bytes={} sequential_query_ms={:.2} strict_decode_ms={:.2}",schedules.len(),built.len(),aggregate.len(),packed.len(),query_time.as_secs_f64()*1000.,decode_time.as_secs_f64()*1000.);
+   println!("TEGOLA_STOCK_GROUP_COST {label} independent_schedules={} groups={} raw_bytes={} compressed_bytes={} sequential_query_ms={:.2} one_tegola_shape_statement_ms={:.2} strict_decode_ms={:.2}",schedules.len(),built.len(),aggregate.len(),packed.len(),query_time.as_secs_f64()*1000.,one_query_time.as_secs_f64()*1000.,decode_time.as_secs_f64()*1000.);
    println!("TEGOLA_MANAGED_MEMBERSHIP_SQL_PARITY {label} leaves={compared} groups={} nonempty={nonempty}",built.len());built
   }
   let (mut client,conn)=tokio_postgres::connect(&dsn,NoTls).await.unwrap();let connection=tokio::spawn(async move{conn.await.unwrap()});let tx=client.build_transaction().read_only(true).start().await.unwrap();
@@ -569,6 +636,12 @@ mod tests{
    for (idx,l) in project_app.layers.iter().enumerate(){if l.dsn.is_none(){continue;}let binding=l.catalog_leaf.as_ref().unwrap();let key=(binding.table.schema.clone(),binding.table.table.clone(),binding.table.geometry_column.clone());
     if !meta.contains_key(&key){meta.insert(key.clone(),catalog::inspect_table(&tx,&binding.table).await.unwrap());}let m=meta.get(&key).unwrap().clone();
     let policy=source_zoom_policy(l,&l.cfg.style,native_kind(kind(&m.geometry_type).unwrap()),22).unwrap();
+    let s=&l.cfg.style;let kind=native_kind(kind(&m.geometry_type).unwrap());let mut base=s.clone();
+    base.label=None;base.point_asset=None;base.civil_symbols=false;base.civil_symbols_historical=false;base.point_declutter=None;base.point[3]=0.;base.radius=0.;base.clear_point_expressions();if let Some(r)=&mut base.generalization{r.point_cell_px=0.;}
+    let active=(l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::super::scale_visibility::xyz(*z))).collect::<Vec<_>>();
+    let full_pad=active.iter().map(|z|s.query_padding_for_zoom(*z)).fold(0.,f64::max);let base_pad=active.iter().map(|z|base.query_padding_for_zoom(*z)).fold(0.,f64::max);
+    if full_pad>64.{println!("TEGOLA_STOCK_HALO_DIAG project={project} id={} kind={:?} full={full_pad:.1} base={base_pad:.1} source_schedule={} labels={:?} point_asset={} point_declutter={} civil={} historical={} generalize={} native_issues={:?}",l.cfg.id,kind,policy.is_some(),s.label.as_ref().map(|l|l.placement),s.point_asset.is_some(),s.point_declutter.is_some(),s.civil_symbols,s.civil_symbols_historical,s.generalize,mvt_native_geometry_issues(s,kind));}
+
     let (fields,projection)=fields_for(&l.cfg.style,&m,Some(&BTreeSet::from(["id".into()])),true).unwrap_or_else(|_|{property_unsupported+=1;(BTreeMap::from([("id".into(),"String".into())]),None)});
     candidates.push(Eligible{idx,m,fields,projection,policy,filter:binding.filter.as_ref().map(normalize).transpose().unwrap()});
    }

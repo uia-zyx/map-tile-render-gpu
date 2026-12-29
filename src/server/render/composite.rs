@@ -115,10 +115,10 @@ fn indices(s: &Shared, ids: &[String]) -> ApiResult<Vec<usize>> {
         })
         .collect()
 }
-async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_guard: Option<super::metatile::MetaGuard>,fresh:bool,memo:Option<&source_cache::FailureMemo>,group:Option<&source_cache::GroupBatch>) -> Result<Arc<Scene>,SourceRenderFailure> {
+async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_guard: Option<super::metatile::MetaGuard>,fresh:bool,memo:Option<&source_cache::FailureMemo>,group:Option<&source_cache::GroupBatch>) -> Result<(Arc<Scene>,Option<Arc<Scene>>),SourceRenderFailure> {
     let l = &s.layers[idx];
     if let Some(local) = &l.scene {
-        return Ok(local.clone());
+        return Ok((local.clone(),None));
     }
     // Keep an owned render permit across dynamic source fetch/scene decoding.
     // Dropping an HTTP request cannot release a still-running blocking parse.
@@ -130,6 +130,27 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
         .map_err(|_| bad("shared source renderer closed"))?;
     let bbox=source_cache::saved_composite_bbox(style,tile);
     let source_started=Instant::now();
+    if l.dsn.is_some()&&super::tegola_live::selected(s)&&!fresh&&l.overlay.is_none(){
+        let runtime=super::tegola_live::active(s).map_err(SourceRenderFailure::Fatal)?;
+        let split=runtime.split_scene(s,idx,tile,bbox,style,memo.map(|m|m.tegola_memo())).await.map_err(|error|{
+            let reason=error.to_string();
+            let (status,code,message,retryable)=if reason.contains("does not cover this style search buffer")||reason.contains("no MVT source ancestor"){
+                (StatusCode::UNPROCESSABLE_ENTITY,"tegola_coverage","Tegola geometry or label halo coverage is insufficient for this viewport",false)
+            }else if reason.contains("physical anchor budget"){
+                (StatusCode::UNPROCESSABLE_ENTITY,"tegola_feature_budget","Tegola request exceeded its bounded source key budget",false)
+            }else if reason.contains("profile changed"){
+                (StatusCode::UNPROCESSABLE_ENTITY,"tegola_style","Tegola split overlay style changed; recompile the saved binding",false)
+            }else{
+                (StatusCode::SERVICE_UNAVAILABLE,"tegola_source_unavailable","Tegola detail or overlay cache unavailable; retry or rebuild the saved generation",true)
+            };
+            SourceRenderFailure::Fatal(ApiErrorData::typed(status,message,code,retryable).at("tegola_source",Some(&l.cfg.id)))
+        })?;
+        if let Some(pair)=split{
+            if let Some(m)=memo{let at=Instant::now();m.record_oldest_hit(at);m.record_deadline(at,Duration::from_secs(86400));}
+            observability::layer_stage("vector_source",&l.cfg.id,idx,source_started.elapsed(),"tegola_split_overlay");
+            return Ok(pair);
+        }
+    }
     let j = if let Some(settings)=&l.cfg.vector_mbtiles{
         let path=l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?;
         super::scene_cache::FetchedVector::plain(super::vector_mbtiles::fetch(path,settings,tile,bbox,style.feature_zoom.as_ref()).await.map_err(fail)?)
@@ -146,13 +167,13 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
     .await
     .map_err(|e| fail(e.into()).at("scene_decode",Some(&l.cfg.id)))?;
     observability::layer_stage("scene_decode",&l.cfg.id,idx,decode.elapsed(),result.as_ref().map(|(_,status)|*status).unwrap_or("error"));
-    result.map(|(scene,_)|scene).map_err(|e|{let kind=e.downcast_ref::<SourceFailure>().map(|f|f.0);let strict=fail(e).at("scene_decode",Some(&l.cfg.id));match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}})
+    result.map(|(scene,_)|(scene,None)).map_err(|e|{let kind=e.downcast_ref::<SourceFailure>().map(|f|f.0);let strict=fail(e).at("scene_decode",Some(&l.cfg.id));match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}})
 }
 #[derive(Clone,Copy,Default)]
 struct RecoveryMode{enabled:bool,fresh:bool,fresh_raster:bool,track_source_age:bool}
 struct RenderOutcome{image:image::RgbaImage,report:Option<diagnostics::Report>,oldest_query_hit:Option<Instant>,source_deadline:Option<Instant>}
 enum PendingSource{
-    Ready(usize,i32,Option<Arc<Scene>>,Option<(Arc<Vec<u8>>,Duration)>,Style,f32,BlendMode),
+    Ready(usize,i32,Option<(Arc<Scene>,Option<Arc<Scene>>)>,Option<(Arc<Vec<u8>>,Duration)>,Style,f32,BlendMode),
     Omitted{idx:usize,kind:SourceFailureKind,source_idx:usize},
 }
 fn layer_issue(s:&Shared,idx:usize,source_idx:usize,kind:SourceFailureKind)->diagnostics::LayerIssue{
@@ -589,7 +610,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                     }
                 } else {(None, None)}
             } else if let Some(local) = &layer.scene {
-                (Some(local.clone()), None)
+                (Some((local.clone(),None)), None)
             } else {
                 let source = s.clone();
                 let query_style = style.clone();
@@ -655,7 +676,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                     issues.push(layer_issue(s,idx,source_idx,kind));continue;
                 }}return Err(error.strict().at("mask_source",Some(&cfg.id)));}
             };
-            let scene = scene.ok_or_else(|| bad("missing prepared vector source"))?;
+            let (scene,overlay_scene) = scene.ok_or_else(|| bad("missing prepared vector source"))?;
             let marker = if let Some(m) = &style.point_asset {
                 let store = s.patterns.clone();
                 let id = m.asset_id.clone();
@@ -679,7 +700,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                 .acquire_owned()
                 .await
                 .map_err(|_| bad("shared overlay renderer closed"))?;
-            let candidate_scene = scene.clone();
+            let candidate_scene = overlay_scene.unwrap_or_else(||scene.clone());
             let candidate_style = style.clone();
             let candidate_marker = marker.as_ref().map(|(layout, _)| layout.clone());
             let guard=stages.meta_guard.clone();
@@ -700,18 +721,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
             stages.candidate_collect += started.elapsed();
             // Prepare once, reuse same complete source for both geometry and
             // overlay. No duplicate dynamic SQL; independent tile cache stays untouched.
-            let mut base = style.clone();
-            base.label = None;
-            base.point_asset = None;
-            base.civil_symbols = false;
-            base.civil_symbols_historical = false;
-            base.point_declutter = None;
-            base.point[3] = 0.;
-            base.radius = 0.;
-            base.clear_point_expressions();
-            if let Some(r) = &mut base.generalization {
-                r.point_cell_px = 0.;
-            }
+            let base = map_tile_render_gpu::sdk::mvt_native_shared_base_style(&style);
             if !features.is_empty() {
                 if prepared.len() >= MAX_SHARED_OVERLAY_LAYERS {
                     return Err(ApiErrorData::typed(StatusCode::UNPROCESSABLE_ENTITY,"shared tile exceeds 16 layers with symbol/label candidates","overlay_budget",false).at("candidate_collect",Some(&cfg.id)));
@@ -1063,7 +1073,7 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
     if postgis&&(!versioned_postgis||(tegola.is_none()&&!s.source_cache.final_cache_readable())){return Err("raw_cache_not_readable");}
     if dependencies.iter().any(|&i|s.layers[i].cfg.vector_mbtiles.is_some()||s.layers[i].cfg.raster_mbtiles.is_some()){return Err("mbtiles_lineage");}
     let mut h=Sha256::new();
-    if let Some(rt)=tegola{h.update(b"composite-tegola-lineage-v1");h.update(rt.map().as_bytes());}else{h.update(b"composite-source-lineage-v4");}
+    if let Some(rt)=tegola{h.update(b"composite-tegola-lineage-v1");h.update(rt.map().as_bytes());if rt.split_overlay_enabled(){h.update(b"measured-split-overlay-v1");}}else{h.update(b"composite-source-lineage-v4");}
     h.update(s.source_cache.source_epoch());
     // The persistent source revision fences cache identity across restart.
     // The process-local generation is checked separately during a request.

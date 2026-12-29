@@ -66,9 +66,43 @@ These are synthetic local measurements, not user hardware or full regional
 performance. Compact warm measured SQL is still materially more expensive
 than ordinary MVT, so use only for authorized groups requiring native phase.
 Tiny original ordered query with JIT on: 3,554.95ms versus 9.26ms with JIT off.
-A measured generation should disable JIT only on its private read-only
-provider connection, not alter PostgreSQL server-wide settings.
+A disposable connection can disable JIT to reproduce these measurements.
+Pinned Tegola v0.21.2 replaces the PG runtime-parameter map in BuildDBConfig;
+therefore a URI `options=-c jit=off` alone is not proof of JIT being off in
+actual production. If appropriate, an operator may configure its dedicated
+read-only database role. Do not change server-wide settings.
 
 The actual Go Tegola persistent producer → strict Rust proof → native PNG
 workflow remains the product gate; these direct PostGIS and CPU diagnostics
 are not a replacement for it.
+
+## Opt-in shared overlay tier
+
+Set `MAP_TEGOLA_MEASURED_PREVIEW=1` and
+`MAP_TEGOLA_SPLIT_OVERLAY_PREVIEW=1` before compiling a supported saved
+managed line source. The compiler records explicit `overlay_profile:
+"measured_tangent"` on the saved binding and reports
+`coarser_overlay_quantization`; activation still requires explicit quantized
+preview authorization. A legacy binding never silently changes profile.
+
+For ordinary composite XYZ, the renderer uses the selected physical detail
+key for base geometry and the finest covering ancestor for the shared native
+label search (at least 1200px in target space). The latter is another physical
+tile of the same immutable Tegola map, with the same source group and proof,
+not a new cache or direct SQL fallback. An inactive label needs no overlay key.
+If both keys coincide the scene is fetched and decoded once. A request-local
+memo permits at most three distinct physical source keys, shares membership
+scene memory/concurrency budgets, and is dropped after the render. Expanded
+metatiles and individual layer rendering retain their strict original
+single-key coverage contract; point, polygon, curved text and generalization
+are not admitted to this split profile.
+
+Two adjacent synthetic measured z22 detail tiles using z17 overlay keys had
+exact native dashed base, shared label and composite masks (IoU 1 for both),
+and exactly one retained label candidate per tile, against independent full
+source geometry. This is a bounded fixture, not a claim for arbitrary maps.
+Distinct cold physical keys may require distinct Tegola fills; ready warm
+reads require no database or producer. The actual PostGIS/Go test measures
+exact key count, retained bytes, and source SQL, then stops the producer before
+comparing the identical warm output. Quantization, density and source
+coverage remain explicit limitations.

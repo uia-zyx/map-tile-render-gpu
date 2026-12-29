@@ -53,6 +53,7 @@ pub(super) struct FailureMemo{
     tegola:super::tegola_live::RequestMemo,
 }
 impl FailureMemo{
+    pub(super) fn tegola_memo(&self)->&super::tegola_live::RequestMemo{&self.tegola}
     pub(super) fn record_oldest_hit(&self,at:Instant){let mut old=self.oldest_hit.lock().unwrap();*old=Some(old.map_or(at,|prior|prior.min(at)));}
     pub(super) fn oldest_hit(&self)->Option<Instant>{*self.oldest_hit.lock().unwrap()}
     pub(super) fn record_deadline(&self,at:Instant,ttl:Duration){

@@ -302,3 +302,97 @@ async fn actual_tegola_measured_roundtrip()->Result<()>{
     }
     println!("TEGOLA_REAL_ORDERED_MEASURE_PASS {}",json!(report));std::fs::write(out.join("report.json"),serde_json::to_string_pretty(&report)?)?;Ok(())
 }
+
+#[test]
+fn split_detail_geometry_and_coarse_overlay_use_one_candidate_pass()->Result<()>{
+    use map_tile_render_gpu::{geometry::Scene,shared_overlay::{self,OverlayLayer},sdk::mvt_native_shared_base_style};
+    let left=Tile::new(22,1280255,1280128)?;
+    let right=Tile::new(22,left.x+1,left.y)?;
+    let path=vec![[-1700.2,128.3],[2200.4,128.3]];
+    let name="Long river designation through east-west corridor";
+    let original=geojson::GeoJson::Feature(geojson::Feature{
+        geometry:Some(geojson::Geometry::new(geojson::Value::LineString(path.iter().copied().map(|p|ll(left,p)).collect()))),
+        properties:Some(serde_json::Map::from_iter([("name".into(),json!(name))])),..Default::default()
+    });
+    let oracle=Scene::new(original)?;
+    let mut style=label_style(0.);style.stroke=[0.35,0.2,0.1,1.];style.width=3.;style.dash=Some([17.,9.]);
+    let base=mvt_native_shared_base_style(&style);
+    let decode=|anchor:Tile|->Result<Scene>{
+        let scale=(1u64<<(left.z-anchor.z))as f64;
+        let offset=[(left.x as f64-anchor.x as f64*scale)*256.,(left.y as f64-anchor.y as f64*scale)*256.];
+        let local=path.iter().map(|p|[(p[0]+offset[0])/scale,(p[1]+offset[1])/scale]).collect::<Vec<_>>();
+        let clipped=pieces(0,&local,[-64.,-64.,320.,320.]);
+        let raw=pbf_named(&clipped,0.,anchor.z,|_|name.into())?;
+        let spec=ProjectMvtLayerSpec{layer:measured_spec(),geometry_kind:MvtGeometryKind::Line};
+        let layer=validate_measured_project_bytes(anchor,&raw,&[spec],&BTreeSet::from(["paths".into()]))?.into_layers().pop().unwrap();
+        let (json,measures)=layer.into_native_parts();Scene::new_measured(json,measures.unwrap())
+    };
+    let paint=|scene:&Scene,target:Tile,rgba:&mut Vec<u8>|->Result<usize>{
+        shared_overlay::paint_shared(&[OverlayLayer{id:"river",priority:0,opacity:1.,style:&style,scene,marker:None}],target,0.,rgba)
+    };
+    let mut report=Vec::new();
+    for target in [left,right]{
+        let detail=decode(target)?;
+        let anchor=covering_ancestor(target,22,64.,style.query_padding_for_zoom(22).max(shared_overlay::SHARED_QUERY_PADDING))?;
+        let coarse=decode(anchor)?;
+        let expected_base=map_tile_render_gpu::gpu::cpu(&oracle.vertices(target,&base)?);
+        let actual_base=map_tile_render_gpu::gpu::cpu(&detail.vertices(target,&base)?);
+        ensure!(iou(&expected_base,&actual_base)>=0.99,"detail geometry lost fidelity");
+        let mut expected=expected_base.clone();let mut actual=actual_base.clone();
+        let count_oracle=paint(&oracle,target,&mut expected)?;let count_actual=paint(&coarse,target,&mut actual)?;
+        let mut expected_overlay=vec![0;256*256*4];let mut actual_overlay=expected_overlay.clone();
+        paint(&oracle,target,&mut expected_overlay)?;paint(&coarse,target,&mut actual_overlay)?;
+        ensure!(count_actual==count_oracle&&count_actual>0,"duplicate or missing shared candidates");
+        let overlay_iou=iou(&expected_overlay,&actual_overlay);let within=tolerance_coverage(&expected_overlay,&actual_overlay);
+        report.push(json!({"target":[target.z,target.x,target.y],"coarse":[anchor.z,anchor.x,anchor.y],"base_iou":iou(&expected_base,&actual_base),"overlay_iou":overlay_iou,"within_one":within,"composite_iou":iou(&expected,&actual),"candidates":count_actual}));
+        ensure!(overlay_iou>=0.65&&within>=0.95,"coarse shared label fidelity insufficient: {overlay_iou} / {within}");
+    }
+    println!("TEGOLA_SPLIT_DETAIL_OVERLAY_PASS {}",json!(report));Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn actual_tegola_split_overlay_roundtrip()->Result<()>{
+    use map_tile_render_gpu::{geometry::Scene,shared_overlay::{self,OverlayLayer},sdk::mvt_native_shared_base_style,tegola_project_cache::{TegolaProjectCache,TegolaProjectTile}};
+    use std::path::Path;
+    let Ok(manifest)=std::env::var("RUSTMAP_TEGOLA_SPLIT_MANIFEST")else{return Ok(())};
+    let cache=std::env::var("RUSTMAP_TEGOLA_SPLIT_CACHE")?;
+    let socket=std::env::var("RUSTMAP_TEGOLA_SPLIT_SOCKET")?;
+    let original=std::env::var("RUSTMAP_TEGOLA_SPLIT_ORACLE")?;
+    let out=std::path::PathBuf::from(std::env::var("RUSTMAP_TEGOLA_SPLIT_OUT")?);
+    std::fs::create_dir_all(&out)?;
+    let source=TegolaProjectCache::open(Path::new(&manifest),Path::new(&cache),Path::new(&socket))?;
+    let oracle=Scene::new(std::fs::read_to_string(original)?.parse()?)?;
+    let mut style=label_style(0.);style.stroke=[0.35,0.2,0.1,1.];style.width=3.;style.dash=Some([17.,9.]);
+    let base=mvt_native_shared_base_style(&style);
+    let decode=|raw:TegolaProjectTile|->Result<Scene>{
+        let anchor=raw.encoded().anchor;
+        std::fs::write(out.join(format!("{}-{}-{}.pbf.gz",anchor.z,anchor.x,anchor.y)),&raw.encoded().bytes)?;
+        let layer=raw.into_validated(&source)?.into_layers().pop().unwrap();
+        let (json,measures)=layer.into_native_parts();Scene::new_measured(json,measures.unwrap())
+    };
+    let paint=|scene:&Scene,target:Tile,rgba:&mut Vec<u8>|->Result<usize>{shared_overlay::paint_shared(&[OverlayLayer{id:"river",priority:0,opacity:1.,style:&style,scene,marker:None}],target,0.,rgba)};
+    let mut keys=BTreeSet::new();let mut report=Vec::new();
+    for x in [1280255,1280256]{
+        let target=Tile::new(22,x,1280128)?;
+        let anchor=covering_ancestor(target,22,64.,style.query_padding_for_zoom(22).max(shared_overlay::SHARED_QUERY_PADDING))?;
+        ensure!(anchor.z==17&&anchor!=target,"fixture must exercise distinct real physical source tiers");
+        keys.insert((target.z,target.x,target.y));keys.insert((anchor.z,anchor.x,anchor.y));
+        let detail=decode(source.acquire(target).await?)?;let coarse=decode(source.acquire(anchor).await?)?;
+        let expected_base=map_tile_render_gpu::gpu::cpu(&oracle.vertices(target,&base)?);let actual_base=map_tile_render_gpu::gpu::cpu(&detail.vertices(target,&base)?);
+        ensure!(iou(&expected_base,&actual_base)>=0.99,"actual Tegola detail geometry diverged");
+        let mut expected=expected_base.clone();let mut actual=actual_base.clone();
+        let count_oracle=paint(&oracle,target,&mut expected)?;let count_actual=paint(&coarse,target,&mut actual)?;
+        ensure!(count_actual==count_oracle&&count_actual==1,"actual Tegola overlay duplicate or missing candidate");
+        let mut expected_overlay=vec![0;256*256*4];let mut actual_overlay=expected_overlay.clone();
+        paint(&oracle,target,&mut expected_overlay)?;paint(&coarse,target,&mut actual_overlay)?;
+        let overlay_iou=iou(&expected_overlay,&actual_overlay);let within=tolerance_coverage(&expected_overlay,&actual_overlay);
+        ensure!(overlay_iou>=0.65&&within>=0.95,"actual coarse shared label fidelity insufficient: {overlay_iou}/{within}");
+        report.push(json!({"target":[target.z,target.x,target.y],"coarse":[anchor.z,anchor.x,anchor.y],"base_iou":iou(&expected_base,&actual_base),"overlay_iou":overlay_iou,"within_one":within,"composite_iou":iou(&expected,&actual),"candidates":count_actual}));
+        std::fs::write(out.join(format!("{x}.png")),map_tile_render_gpu::gpu::png(&actual)?)?;
+        std::fs::write(out.join(format!("{x}-oracle.png")),map_tile_render_gpu::gpu::png(&expected)?)?;
+    }
+    ensure!(keys.len()==4,"expected two detail and two overlay physical keys");
+    std::fs::write(out.join("report.json"),serde_json::to_string_pretty(&report)?)?;
+    println!("TEGOLA_ACTUAL_SPLIT_DETAIL_OVERLAY_PASS keys={} {}",keys.len(),json!(report));Ok(())
+}
