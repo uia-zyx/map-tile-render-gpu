@@ -74,6 +74,11 @@ def local(binary,root):
         # Scoped aggregate has the same feature and order contract.
         p='/api/projects/aggregate';server.json(p,{'title':'Aggregate','clone_configured':True},'POST')
         assert server.get(p+url(ids))[0]==pbf
+        # Revision is a bounded opaque client refresh identity, never source authority.
+        for suffix in ['&rev=1-'+'a'*64+'%3A1','&rev=server%3A9']:
+            assert server.get(p+url(ids)+suffix)[0]==pbf
+        for suffix in ['&rev=','&rev=%2Fetc%2Fpasswd','&rev='+'a'*129,'&rev=valid&rev=duplicate','&unknown=value']:
+            assert server.call(p+url(ids)+suffix)[0]==400,suffix
         other='/api/projects/other';server.json(other,{'title':'Other project','clone_configured':True},'POST')
         isolated=server.get(other+url(ids))[0];assert b'Park' not in isolated and ns['decode'](isolated,name('parks'),fields,Z,X,Y)['features'][0]['properties']=={},'allowlist leaked across project scopes'
         timings=[]
@@ -120,7 +125,7 @@ def postgis(binary,container,root):
             'nodes':[{'kind':'layer','id':i,'title':i,'source_id':'shared','style':style,'visible':True,'opacity':1,'min_zoom':0,'max_zoom':22} for i in ids]}
         activate(server,p,draft,initial['revision'])
         before=db_count(container);health_before=server.json(p+'/healthz')['postgis_query_cache']['queries_started']
-        data=server.get(p+url(ids))[0]
+        data=server.get(p+url(ids)+'&rev=1-'+'a'*64+'%3A1')[0]
         after=db_count(container);health_after=server.json(p+'/healthz')['postgis_query_cache']['queries_started']
         assert after-before==1 and health_after-health_before==1,(before,after,health_before,health_after)
         assert layer_names(data)==[name(i) for i in ids]
