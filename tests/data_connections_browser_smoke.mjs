@@ -97,7 +97,7 @@ try{
  await screenshot('data-workspace-linear-desktop');
  aliases['alpha-db']=await evaluate(`document.querySelector('input[aria-label="Алиас источника"]').value`);
  await clickText('.data-structure button','Добавить источник');
- const chooseAlias=async (id,alias)=>{await select('select[aria-label="Разрешённый источник"]',id);await select('select[aria-label="Таблица PostGIS"]','points');await enter('input[aria-label="Алиас источника"]',alias);};
+ const chooseAlias=async (id,alias)=>{await select('select[aria-label="Разрешённый источник"]',id);await until('!!document.querySelector("select[aria-label=\\"Таблица PostGIS\\"] option[value=points]")','selected database table');await select('select[aria-label="Таблица PostGIS"]','points');await enter('input[aria-label="Алиас источника"]',alias);};
  aliases['beta-db']='beta-db-points';await chooseAlias('beta-db',aliases['beta-db']);await clickText('.data-structure button','Добавить источник');
  const betaRow='[data-source-row='+JSON.stringify(aliases['beta-db'])+']';
  await until('!!document.querySelector('+JSON.stringify(betaRow)+')','second actual database source draft');

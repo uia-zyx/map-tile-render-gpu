@@ -67,7 +67,7 @@ with sync_playwright() as pw:
  page.locator('[data-source="database-b"] summary').click()
  assert page.locator('[data-source="database-b"] [data-table="roads"] button').is_disabled()
  page.locator('[data-source="database-a"] [data-table="points"] button').click()
- assert page.get_by_label('Разрешённый источник').input_value()=='database-a'
+ page.wait_for_function("document.querySelector('select[aria-label=\"Разрешённый источник\"]')?.value==='database-a'")
  page.locator('.data-source-row').first.wait_for()
  assert all(layout(page).values()),layout(page)
  assert page.locator('.data-source-row').count()==6

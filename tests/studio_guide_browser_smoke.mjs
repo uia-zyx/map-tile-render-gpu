@@ -92,7 +92,7 @@ try{
  await clickText('.studio-guide-lesson button','Открыть экспорт');
  await until('!('+guideOpen+') && '+activeTab('Атлас'),'guide opens real export inspector');
  assert.equal(await evaluate('new URLSearchParams(location.search).has("guide")'),false);
- assert.ok(await evaluate('!!document.querySelector("#selectRegion") && !!document.querySelector("#exportWms")'));
+ assert.ok(await evaluate('!!document.querySelector("#selectRegion") && !!document.querySelector("#export-sheet-panel") && !document.querySelector("#exportWms")'));
  await click(guideButton);
  await until(guideOpen,'header reopens guide');
  await send('Input.dispatchKeyEvent',{type:'rawKeyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
@@ -109,7 +109,7 @@ try{
  assert.ok(await evaluate('document.querySelector(".studio-guide").scrollWidth<=document.querySelector(".studio-guide").clientWidth+1'));
  await screenshot('guide-mobile');
  await clickText('.studio-guide-lesson button','Сначала выбрать проект');
- await until('!('+guideOpen+') && !!document.querySelector(".data-workspace")','no-project context opens real data workspace');
+ await until('!('+guideOpen+') && !!document.querySelector(".settings-workspace")','no-project context opens real settings workspace');
  assert.ok(await evaluate('!!document.querySelector(".project-ai-launch") && !!document.querySelector(".guide-launch") && '+noOverflow));
  await navigate('/docs?project=regional-example');
  await until('document.querySelectorAll(".guide-card").length===10','standalone guide topics');
