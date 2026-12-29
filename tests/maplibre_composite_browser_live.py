@@ -7,6 +7,7 @@ import contextlib, io, json, math, os, pathlib, socket, subprocess, sys, tempfil
 from urllib.request import Request, urlopen
 from urllib.parse import urlparse, parse_qs, unquote
 from PIL import Image
+from aggregate_mvt_http_smoke import ns as independent_mvt
 from playwright.sync_api import sync_playwright
 BIN,DIST,OUT=map(lambda x:pathlib.Path(x).resolve(),sys.argv[1:]);OUT.mkdir(parents=True,exist_ok=True)
 z,x,y=2,1,1
@@ -151,8 +152,25 @@ for zoom_test in (14,18,22):
    old=snapshot(page,'#map',f'z{z}-native');assert old['magenta']>100 and old['cyan']>100 and old['green']==0,old
    native_urls=[u for u in reqs if f'/composite/{z}/' in u];assert native_urls,native_urls
    before=len(reqs);page.get_by_role('button',name='PBF + JSON',exact=True).click();wait_vector(page,reqs,responses,errors,console,failed,root,f'z{z}')
-   new=snapshot(page,'.maplibre-host',f'z{z}-maplibre');assert new['magenta']>100 and new['cyan']>100 and new['green']==0,new
-   vector=[u for u in reqs[before:] if '/mvt-composite/' in u];assert vector and all(f'/mvt-composite/{z}/' in u for u in vector),vector
+   new=snapshot(page,'.maplibre-host',f'z{z}-maplibre')
+   vector=[u for u in reqs[before:] if '/mvt-composite/' in u]
+   # Preserve viewport and actual PBF bodies before any assertion on high zoom pixels.
+   def feature_counts(raw):
+    out={}
+    for field,wire,layer in independent_mvt['proto'](raw,128):
+     if field==3 and wire==2:
+      fields=list(independent_mvt['proto'](layer));name=next(v.decode() for f,w,v in fields if f==1);out[name]=sum(f==2 for f,w,v in fields)
+    return out
+   actual=[(r.status,r.url,len(r.body()),feature_counts(r.body())) for r in responses if '/mvt-composite/' in r.url and r.status==200]
+   exact_url=f'/api/projects/vector-live/mvt-composite/{z}/{x}/{y}.pbf?layers=left,right,offzoom'
+   direct=feature_counts(http(base,exact_url))
+   with page.expect_download() as downloaded:page.get_by_role('button',name='Скачать стиль JSON').click()
+   p=OUT/f'z{z}-style.json';downloaded.value.save_as(p)
+   state=page.evaluate("""()=>({state:document.querySelector('[data-vector-state]')?.outerHTML,mode:document.querySelector('.map-output-switch')?.outerHTML,zoom:document.querySelector('.statusbar')?.innerText,cameraZoom:document.querySelector('.maplibre-host')?.dataset.auditCameraZoom,sourceTileSize:document.querySelector('.maplibre-host')?.dataset.auditSourceTileSize,title:document.title})""")
+   evidence={'z':z,'native':old,'vector':new,'native_urls':native_urls,'vector_urls':vector,'responses':actual,'direct_expected_center_features':direct,'console':console,'state':state,'style':json.loads(p.read_text()),'server':(root/'server.log').read_text()[-12000:]}
+   (OUT/f'z{z}-diag.json').write_text(json.dumps(evidence,ensure_ascii=False,indent=2));print('HIGH_ZOOM_REAL_DIAGNOSTIC',json.dumps(evidence,ensure_ascii=False),flush=True)
+   assert vector and all(f'/mvt-composite/{z}/' in u for u in vector),vector
+   assert new['magenta']>100 and new['cyan']>100 and new['green']==0,new
    assert any(f'/mvt-composite/{z}/{x}/{y}.pbf' in u for u in vector),vector
    assert any(f'/composite/{z}/{x}/{y}.png' in u for u in native_urls),native_urls
    assert_spatial_alignment(OUT/f'z{z}-native.png',OUT/f'z{z}-maplibre.png')

@@ -21,7 +21,7 @@ export default forwardRef<MapApi,Props>(function MapLibreCanvas(props,ref){
    const start=latest.current.home;m=new LibreMap({container:host.current,style:latest.current.style,center:[start.lon,start.lat],zoom:nativeToLibreZoom(start.zoom),minZoom:nativeToLibreZoom(0),maxZoom:nativeToLibreZoom(22),renderWorldCopies:false,dragRotate:false,pitchWithRotate:false,attributionControl:{compact:true},fadeDuration:0,maxPitch:0});
    map.current=m;lastStyle.current=JSON.stringify(latest.current.style);m.addControl(new NavigationControl({showCompass:false}),'top-right');m.addControl(new ScaleControl({unit:'metric'}),'bottom-left');m.touchZoomRotate.disableRotation();
    m.on('error',e=>{if(active){setStatus('error');setDetail(e.error?.message??'MapLibre error');}});
-   m.on('idle',()=>{if(active&&m!.isSourceLoaded('map-data')){setStatus(s=>s==='error'?'error':'ready');}});
+   m.on('idle',()=>{if(active&&m!.isSourceLoaded('map-data')){if(host.current){host.current.dataset.auditCameraZoom=String(m!.getZoom());host.current.dataset.auditSourceTileSize=String((m!.getSource('map-data') as unknown as {tileSize?:number})?.tileSize);};setStatus(s=>s==='error'?'error':'ready');}});
    m.on('moveend',()=>{if(active)latest.current.onZoom(Math.round(libreToNativeZoom(m!.getZoom())));});
   }catch(e){setStatus('error');setDetail(e instanceof Error?e.message:'MapLibre initialization failed');}
   const observer=new ResizeObserver(()=>m?.resize());observer.observe(host.current);
