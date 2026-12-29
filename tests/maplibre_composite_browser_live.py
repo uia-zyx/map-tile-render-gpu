@@ -5,7 +5,7 @@ not a physical GPU performance measurement.
 """
 import contextlib, io, json, math, os, pathlib, socket, subprocess, sys, tempfile, time, shutil
 from urllib.request import Request, urlopen
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 from PIL import Image
 from playwright.sync_api import sync_playwright
 BIN,DIST,OUT=map(lambda x:pathlib.Path(x).resolve(),sys.argv[1:]);OUT.mkdir(parents=True,exist_ok=True)
@@ -16,13 +16,19 @@ def coord(a,b):
  return [(x+a/256)/n*360-180,math.degrees(math.atan(math.sinh(math.pi*(1-2*(y+b/256)/n))))]
 def polygon(points):return {'type':'FeatureCollection','features':[{'type':'Feature','properties':{'private':'NEVER_AGGREGATE_ATTRIBUTE'},'geometry':{'type':'Polygon','coordinates':[[coord(a,b) for a,b in points]]}}]}
 def put(path,value):path.write_text(json.dumps(value))
-def prepare(root):
+def prepare(root,high_zoom=False):
  put(root/'left.geojson',polygon([(58,80),(120,80),(120,172),(58,172),(58,80)]));put(root/'right.geojson',polygon([(136,80),(198,80),(198,172),(136,172),(136,80)]))
  base={'kind':'geojson','min_zoom':0,'max_zoom':22}
  style=lambda color:{'generalize':False,'fill':color,'stroke':[0,0,0,0],'width':0,'point':[0,0,0,0],'radius':0}
  layers=[dict(base,id='left',title='Left magenta',path='left.geojson',style=style([1,0,1,1])),dict(base,id='right',title='Right cyan',path='right.geojson',style=style([0,1,1,1])),dict(base,id='advanced',title='Advanced label',path='left.geojson',visible=False,style={**style([1,0,0,1]),'label':{'field':'private'}})]
- lon,lat=coord(128,150);cfg={'renderer':'cpu','layers':layers,'view':{'lon':lon,'lat':lat,'zoom':z}}
- if os.environ.get('MAP_TILE_TEST_POSTGIS_DSN'):
+ lon,lat=coord(200,150);cfg={'renderer':'cpu','layers':layers,'view':{'lon':lon,'lat':lat,'zoom':z}}
+ if high_zoom:
+  # Exact-z visible polygons and an overlapping out-of-zoom layer must
+  # remain correctly selected by the native source, not at camera z-1.
+  for l in layers[:2]:l['min_zoom']=l['max_zoom']=z
+  layers.append(dict(base,id='offzoom',title='Off zoom green',path='left.geojson',min_zoom=max(0,z-1),max_zoom=max(0,z-1),style=style([0,1,0,1])))
+  cfg['layers']=layers
+ elif os.environ.get('MAP_TILE_TEST_POSTGIS_DSN'):
   layers.append({'id':'real-road','title':'Indexed PostGIS road','kind':'postgis','style':{'generalize':False,'fill':[0,0,0,0],'point':[0,0,0,0],'radius':0,'stroke':[1,1,0,1],'width':5}})
   cfg['catalog']={'sources':[{'id':'fixture','title':'Actual PostGIS','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':[{'id':'roads','schema':'map_tile_test','table':'aggregate_roads','geometry_column':'geom'}]}],'trees':[{'source_id':'fixture','table_id':'roads','nodes':[{'kind':'layer','layer_id':'real-road','filter':{'op':'eq','column':'active','value':True}}]}]}
  put(root/'config.json',cfg)
@@ -48,6 +54,16 @@ def server(root):
    proc.terminate();proc.wait(timeout=20)
 def colors(raw):
  im=Image.open(io.BytesIO(raw)).convert('RGB');px=list(im.getdata());return {'magenta':sum(r>235 and b>235 and g<25 for r,g,b in px),'cyan':sum(g>235 and b>235 and r<25 for r,g,b in px),'green':sum(g>235 and r<25 and b<25 for r,g,b in px),'yellow':sum(r>235 and g>235 and b<25 for r,g,b in px)}
+def assert_spatial_alignment(native,vector,colors_to_compare=('magenta','cyan')):
+ # Compare actual rendered pixel coordinates, not only color existence.
+ def mask(path,name):
+  im=Image.open(path).convert('RGB');px=im.getdata()
+  checks={'magenta':lambda r,g,b:r>235 and b>235 and g<25,'cyan':lambda r,g,b:g>235 and b>235 and r<25,'green':lambda r,g,b:g>235 and r<25 and b<25}
+  return im.size,{i for i,(r,g,b) in enumerate(px) if checks[name](r,g,b)}
+ for color in colors_to_compare:
+  dims,a=mask(native,color);dims2,b=mask(vector,color);assert dims==dims2 and len(a)>100 and len(b)>100,(dims,dims2,len(a),len(b))
+  iou=len(a&b)/len(a|b);print('REAL_XYZ_PIXEL_ALIGNMENT',native.name,color,len(a),len(b),round(iou,4),flush=True)
+  assert iou>=.90,(native.name,color,len(a),len(b),iou)
 def wait_png(page):page.wait_for_function("document.querySelector('#tileStatus')?.innerText.match(/^PNG · [1-9]/)",timeout=120000)
 def wait_vector(page,reqs,responses,errors,console,failed,root,label):
  # Fail immediately on a visible explicit error/block (not a silent fallback),
@@ -88,6 +104,7 @@ with tempfile.TemporaryDirectory() as d:
    old=snapshot(page,'#map',f'{w}-native-png');assert old['cyan']>100 and (old['magenta']>100 if w>600 else old['green']>100) and (not os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') or old['yellow']>20),old
    before=len(reqs);page.get_by_role('button',name='PBF + JSON',exact=True).click();wait_vector(page,reqs,responses,errors,console,failed,root,str(w))
    new=snapshot(page,'.maplibre-host',f'{w}-maplibre');assert new['cyan']>100 and (new['magenta']>100 if w>600 else new['green']>100) and (not os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') or new['yellow']>20),new
+   assert_spatial_alignment(OUT/f'{w}-native-png.png',OUT/f'{w}-maplibre.png',('magenta','cyan') if w>600 else ('green','cyan'))
    vector=[u for u in reqs[before:] if '/mvt-composite/' in u];expected_ids='left,right'+(',real-road' if os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') else '');assert vector and all(parse_qs(urlparse(u).query).get('layers')==[expected_ids] for u in vector),vector
    assert all(parse_qs(urlparse(u).query).get('rev') for u in vector),vector
    assert not any('/mvt/' in u or '/tiles/' in u or '/composite/' in u for u in reqs[before:] if '/mvt-composite/' not in u),reqs[before:]
@@ -95,7 +112,7 @@ with tempfile.TemporaryDirectory() as d:
    raw=next(r.body() for r in nonempty if b'l_6c656674' in r.body() and b'l_7269676874' in r.body());assert b'NEVER_AGGREGATE_ATTRIBUTE' not in raw;assert all(b'never expose' not in r.body() for r in nonempty)
    (OUT/f'{w}-actual.pbf').write_bytes(raw)
    with page.expect_download() as downloaded:page.get_by_role('button',name='Скачать стиль JSON').click()
-   path=OUT/f'{w}-style.json';downloaded.value.save_as(path);spec=json.loads(path.read_text());assert len(spec['sources'])==1 and spec['sources']['map-data']['type']=='vector';expected_layers={'l_6c656674','l_7269676874'}|({'l_7265616c2d726f6164'} if os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') else set());assert {l.get('source-layer') for l in spec['layers'] if l['type']!='background'}==expected_layers
+   path=OUT/f'{w}-style.json';downloaded.value.save_as(path);spec=json.loads(path.read_text());assert len(spec['sources'])==1 and spec['sources']['map-data']['type']=='vector';tj=json.loads(unquote(spec['sources']['map-data']['url'].split(',',1)[1]));assert tj['tileSize']==256 and tj['tilejson']=='3.0.0' and tj['tiles'][0].startswith(base+ '/api/projects/vector-live/mvt-composite/');assert spec['metadata']['rustmap:maplibre-camera-zoom-offset']==-1;expected_layers={'l_6c656674','l_7269676874'}|({'l_7265616c2d726f6164'} if os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') else set());assert {l.get('source-layer') for l in spec['layers'] if l['type']!='background'}==expected_layers
    if w>600:
     # Select the actual layer name, not the preceding drag handle whose
     # accessible label also contains the title.
@@ -120,4 +137,26 @@ with tempfile.TemporaryDirectory() as d:
    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1') and not errors,errors
    page.close()
   browser.close()
+# Independent actual high-zoom fixtures in the real renderer and browser.
+# No URL interception, source mocking or manual camera adjustment.
+for zoom_test in (14,18,22):
+ z=zoom_test;x=(2**z)//3;y=(2**z)//3
+ with tempfile.TemporaryDirectory() as d:
+  root=pathlib.Path(d);prepare(root,high_zoom=True)
+  with server(root) as base,sync_playwright() as pw:
+   browser=pw.chromium.launch(executable_path=os.environ.get('MAP_BROWSER_EXECUTABLE') or shutil.which('google-chrome') or shutil.which('chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader'])
+   page=browser.new_page(viewport={'width':1440,'height':900},device_scale_factor=1,locale='ru-RU');reqs=[];responses=[];errors=[];console=[];failed=[]
+   page.on('request',lambda r:reqs.append(r.url));page.on('response',lambda r:responses.append(r));page.on('pageerror',lambda e:errors.append(str(e)));page.on('console',lambda m:console.append([m.type,m.text]));page.on('requestfailed',lambda r:failed.append([r.url,r.failure]))
+   page.goto(base+'/studio?project=vector-live&lang=ru');wait_png(page)
+   old=snapshot(page,'#map',f'z{z}-native');assert old['magenta']>100 and old['cyan']>100 and old['green']==0,old
+   native_urls=[u for u in reqs if f'/composite/{z}/' in u];assert native_urls,native_urls
+   before=len(reqs);page.get_by_role('button',name='PBF + JSON',exact=True).click();wait_vector(page,reqs,responses,errors,console,failed,root,f'z{z}')
+   new=snapshot(page,'.maplibre-host',f'z{z}-maplibre');assert new['magenta']>100 and new['cyan']>100 and new['green']==0,new
+   vector=[u for u in reqs[before:] if '/mvt-composite/' in u];assert vector and all(f'/mvt-composite/{z}/' in u for u in vector),vector
+   assert any(f'/mvt-composite/{z}/{x}/{y}.pbf' in u for u in vector),vector
+   assert any(f'/composite/{z}/{x}/{y}.png' in u for u in native_urls),native_urls
+   assert_spatial_alignment(OUT/f'z{z}-native.png',OUT/f'z{z}-maplibre.png')
+   assert not errors,errors
+   print('REAL_XYZ_ZOOM_PARITY_PASS',z,'native center tile and aggregate center tile match, exact-z paint and off-zoom exclusion',flush=True)
+   page.close();browser.close()
 print('ACTUAL AGGREGATE MAPLIBRE PASS: combined PBF only, two drawn layers, native PNG color equivalence, paint-only update and saved reload, no silent fallback, mobile DPR2 (software WebGL)')
