@@ -2,9 +2,9 @@
 //! child intersecting an ambiguous feature uses native EWKB inner/outer proof or exact SQL.
 //! No rounded lon/lat clipping, no simplified data, no partial parent entries.
 use super::{sources,tile_cache::{ByteCache,CacheBudget,MIB},Shared,parent_vector_disk::{self,ParentDisk,BlockState},source_cache::SourceIdentity};
-use map_tile_render_gpu::tile::{Tile,ORIGIN};
+use map_tile_render_gpu::{tile::{Tile,ORIGIN},project::ParentCacheMode};
 use geojson::{GeoJson,Feature};
-use std::{collections::{HashMap,HashSet,VecDeque},sync::{Arc,Mutex,Weak,OnceLock,atomic::{AtomicU64,AtomicUsize,Ordering}},time::{Duration,Instant}};
+use std::{collections::{HashMap,HashSet,VecDeque},sync::{Arc,Mutex,Weak,OnceLock,atomic::{AtomicU64,AtomicUsize,AtomicU8,Ordering}},time::{Duration,Instant}};
 use tokio::sync::Mutex as AsyncMutex;
 use super::parent_native_geos;
 use base64::{engine::general_purpose::STANDARD,Engine};
@@ -431,6 +431,7 @@ struct StrictFlight{result:tokio::sync::watch::Sender<Option<StrictResult>>}
 impl StrictFlight{fn new()->Self{let(result,_)=tokio::sync::watch::channel(None);Self{result}}}
 fn strict_trace()->bool{std::env::var("MAP_POSTGIS_PARENT_TRACE").as_deref()==Ok("1")}
 pub(super) struct ParentCache{
+    packed_mode:AtomicU8,
     config:Option<Settings>,disk:Option<Arc<ParentDisk>>,exact_disk:Option<Arc<ParentDisk>>,blocks:Mutex<ByteCache<Key>>,inflight:Mutex<HashMap<Key,Weak<AsyncMutex<()>>>>,
     strict_flights:Mutex<HashMap<Key,Weak<StrictFlight>>>,strict_builds:AtomicU64,strict_joined:AtomicU64,strict_served:AtomicU64,strict_failed:AtomicU64,
     coverage:Mutex<Option<Coverage>>,coverage_owner:AtomicUsize,background_target:Mutex<Option<(usize,Tile)>>,cooldown:Mutex<Cooldowns>,cursor:Mutex<LruCache<Tile,usize>>,
@@ -455,9 +456,17 @@ impl ParentCache{
     }
     pub(super) fn disabled(budget:Arc<CacheBudget>)->Self{Self::new(budget,None,None,None)}
     fn new(budget:Arc<CacheBudget>,config:Option<Settings>,disk:Option<Arc<ParentDisk>>,exact_disk:Option<Arc<ParentDisk>>)->Self{
-        Self{config,disk,exact_disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES.max((budget.limit()/8).min(128*MIB)),budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),strict_flights:Mutex::new(HashMap::new()),strict_builds:0.into(),strict_joined:0.into(),strict_served:0.into(),strict_failed:0.into(),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),background_target:Mutex::new(None),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),exact_hits:0.into(),exact_misses:0.into(),exact_writes:0.into(),exact_skips:0.into(),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0),adaptive_loads:AtomicU64::new(0),adaptive_hits:AtomicU64::new(0),uncovered_fallbacks:AtomicU64::new(0),probe_timeouts:AtomicU64::new(0),background_started:0.into(),background_completed:0.into(),background_finished:0.into(),background_skipped:0.into(),foreground_exact_fallbacks:0.into(),region_candidates:0.into(),region_hits:0.into(),ancestor_hits:0.into(),background_enqueued:0.into(),background_coalesced:0.into(),background_evicted:0.into(),background_preempted:0.into(),background_drained:0.into(),density_ledger_hits:0.into(),density_ledger_writes:0.into(),managed_shard_candidates:0.into(),background_exact_started:0.into(),background_exact_completed:0.into(),background_exact_finished:0.into()}
+        Self{packed_mode:AtomicU8::new(0),config,disk,exact_disk,blocks:Mutex::new(ByteCache::with_ttl(MAX_ENTRIES,MAX_BYTES.max((budget.limit()/8).min(128*MIB)),budget,config.map_or(Duration::ZERO,|c|c.ttl))),inflight:Mutex::new(HashMap::new()),strict_flights:Mutex::new(HashMap::new()),strict_builds:0.into(),strict_joined:0.into(),strict_served:0.into(),strict_failed:0.into(),coverage:Mutex::new(None),coverage_owner:AtomicUsize::new(0),background_target:Mutex::new(None),cooldown:Mutex::new(Cooldowns::new()),cursor:Mutex::new(LruCache::new(NonZeroUsize::new(MAX_ENTRIES).unwrap())),exact_hits:0.into(),exact_misses:0.into(),exact_writes:0.into(),exact_skips:0.into(),hits:AtomicU64::new(0),ram_hits:AtomicU64::new(0),loads:AtomicU64::new(0),complete:AtomicU64::new(0),fallback:AtomicU64::new(0),prefetch:AtomicU64::new(0),cooldown_skips:AtomicU64::new(0),geometry_proofs:AtomicU64::new(0),adaptive_loads:AtomicU64::new(0),adaptive_hits:AtomicU64::new(0),uncovered_fallbacks:AtomicU64::new(0),probe_timeouts:AtomicU64::new(0),background_started:0.into(),background_completed:0.into(),background_finished:0.into(),background_skipped:0.into(),foreground_exact_fallbacks:0.into(),region_candidates:0.into(),region_hits:0.into(),ancestor_hits:0.into(),background_enqueued:0.into(),background_coalesced:0.into(),background_evicted:0.into(),background_preempted:0.into(),background_drained:0.into(),density_ledger_hits:0.into(),density_ledger_writes:0.into(),managed_shard_candidates:0.into(),background_exact_started:0.into(),background_exact_completed:0.into(),background_exact_finished:0.into()}
     }
     pub(super) fn fork(&self,budget:Arc<CacheBudget>)->Self{Self::new(budget,self.config,self.disk.clone(),self.exact_disk.clone())}
+    pub(super) fn set_packed_mode(&self,mode:ParentCacheMode){self.packed_mode.store(mode as u8,Ordering::Release);}
+    fn packed_mode(&self)->ParentCacheMode{match self.packed_mode.load(Ordering::Acquire){1=>ParentCacheMode::Standard,2=>ParentCacheMode::Compact,_=>ParentCacheMode::Inherit}}
+    pub(super) fn packed_capable(&self)->bool{cfg!(feature="packed-parent-cache")&&self.config.is_some_and(|c|c.strict)&&self.disk.as_ref().is_some_and(|d|d.packed_enabled())}
+    fn packed_active(&self)->bool{self.packed_capable()&&self.packed_mode()!=ParentCacheMode::Standard}
+    pub(super) fn packed_status(&self,managed:bool)->serde_json::Value{
+        let capable=self.packed_capable()&&managed;
+        serde_json::json!({"requested":self.packed_mode(),"effective":if capable&&self.packed_active(){ParentCacheMode::Compact}else{ParentCacheMode::Standard},"available":capable,"compiled":cfg!(feature="packed-parent-cache"),"managed":managed,"min_zoom":20})
+    }
     pub(super) fn enabled(&self)->bool{self.config.is_some()}
     pub(super) fn ttl(&self)->Duration{self.config.map_or(Duration::ZERO,|c|c.ttl)}
     pub(super) fn final_policy(&self)->Option<serde_json::Value>{self.config.map(|c|if c.strict{serde_json::json!([c.parent,c.max,c.bands,c.ttl.as_secs(),c.background,c.strict_anchor,c.strict_min,c.strict_managed_only])}else{serde_json::json!([c.parent,c.max,c.bands,c.ttl.as_secs(),c.background])})}
@@ -741,6 +750,7 @@ impl ParentCache{
         let pages=Arc::new(Mutex::new((None::<u8>,Vec::<PagedEntry>::new(),0usize)));
         let sink=pages.clone();let store=disk.clone();let prefix=manifest.prefix.clone();let name=manifest.name.clone();let revision=manifest.revision;
         self.loads.fetch_add(1,Ordering::Relaxed);
+        #[cfg(feature="packed-parent-cache")] let packed=self.packed_active();
         let result=sources::postgis_parent_pages(dsn,&binding.table,base.bbox(),binding.filter.as_ref(),move|data|{
             let sink=sink.clone();let store=store.clone();let prefix=prefix.clone();let name=name.clone();
             async move{
@@ -755,7 +765,7 @@ impl ParentCache{
                 let page=parent_vector_disk::page_payload_name(&prefix,&name,ordinal).ok_or_else(||anyhow::anyhow!("invalid parent page key"))?;
                 #[cfg(feature="packed-parent-cache")] let sidecar=(prefix.clone(),page.clone(),raw.clone());
                 anyhow::ensure!(store.store(prefix,revision,page,raw).await,"parent page persistence failed");
-                #[cfg(feature="packed-parent-cache")] store.store_packed_page(sidecar.0,revision,sidecar.1,entry.digest,sidecar.2).await;
+                #[cfg(feature="packed-parent-cache")] if packed{store.store_packed_page(sidecar.0,revision,sidecar.1,entry.digest,sidecar.2).await;}
                 let mut state=sink.lock().unwrap();
                 anyhow::ensure!(state.1.len()==ordinal as usize,"parent page ordinal changed");
                 state.0=Some(tag);state.2+=entry.bytes as usize;state.1.push(entry);Ok(())
@@ -799,7 +809,7 @@ impl ParentCache{
             // A sidecar is optional, never a reason to run child SQL.
             #[allow(unused_mut)] let mut packed:Option<(Vec<(Vec<u8>,Feature)>,usize,usize)>=None;
             #[cfg(feature="packed-parent-cache")]
-            if !complete&&disk.packed_enabled()&&packed_page_worthwhile(page,b,e,_tile_zoom){
+            if !complete&&self.packed_active()&&packed_page_worthwhile(page,b,e,_tile_zoom){
                 let tick=trace.then(Instant::now);
                 let candidate=disk.lookup_packed_page(key.prefix.clone(),key.revision,name.clone(),page.digest,page.bytes,at,bbox,complete).await;
                 if let Some(t)=tick{disk_time+=t.elapsed();}

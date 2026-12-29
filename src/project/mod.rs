@@ -122,6 +122,12 @@ pub struct ProjectPalette {
     pub colors: Vec<[f32;4]>,
 }
 
+/// Storage preference only; never modifies source or style identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+#[repr(u8)]
+pub enum ParentCacheMode { #[default] Inherit=0, Standard=1, Compact=2 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectDraft {
@@ -793,6 +799,19 @@ impl ProjectStore {
         let draft: ProjectDraft = read_json(self.root()?, &p)?;
         draft.validate()?;
         Ok(Some(draft))
+    }
+    /// Independent, atomic local preference. A new project has no preference.
+    pub fn parent_cache_mode(&self,key:&str)->Result<ParentCacheMode>{
+        let Some(project)=self.project(key,false)? else{return Ok(ParentCacheMode::Inherit);};
+        let path=project.join("parent-cache-mode-v1.json");
+        if !exists(&path)?{return Ok(ParentCacheMode::Inherit);}
+        read_json(self.root()?,&path)
+    }
+    pub fn set_parent_cache_mode(&self,key:&str,mode:ParentCacheMode)->Result<()>{
+        let _lock=self.inner.writer.lock().map_err(|_|anyhow!("storage lock poisoned"))?;
+        ensure!(self.read_active(key)?.is_some(),"missing active project");
+        let project=self.project(key,false)?.context("missing project")?;
+        write_json(self.root()?,&project.join("parent-cache-mode-v1.json"),&mode)
     }
     /// Local server-owned one-time migration marker. No client path is used.
     /// This keeps a later explicit user selection of tangent labels intact.

@@ -5,7 +5,7 @@ use super::*;
 use axum::extract::Form;
 use map_tile_render_gpu::{
     catalog::FilterExpr,
-    project::{ProjectDraft, ProjectNode, ProjectSource, ProjectStore, ProjectView,DrawingGeometry,valid_drawing_id,RevisionConflict,expected_header,valid_revision,project_history_enabled},
+    project::{ProjectDraft, ProjectNode, ProjectSource, ProjectStore, ProjectView,ParentCacheMode,DrawingGeometry,valid_drawing_id,RevisionConflict,expected_header,valid_revision,project_history_enabled},
 };
 use serde_json::{json, Value};
 use std::io::Read;
@@ -503,11 +503,16 @@ fn build(
     // Shared device and global admission budgets are intentional. Each snapshot
     // has its OWN private LRU: equal layer identifiers cannot leak tile bytes.
     let source_identities = source_cache::source_identities(&layers)?;
+    let source_cache=base.source_cache.fork();
+    // A malformed local preference must not stop rendering: retain ordinary
+    // raw pages and allow the operator to repair the preference in settings.
+    let mode=store.parent_cache_mode(k).unwrap_or(ParentCacheMode::Standard);
+    source_cache.parent.set_packed_mode(mode);
     Ok(Arc::new(App {
         disk_cache:base.disk_cache.clone(),
         disk_write_only:base.disk_write_only,
         disk_tiles:None,
-        source_cache: base.source_cache.fork(),
+        source_cache,
         source_cache_budget: base.source_cache_budget.clone(),
         source_identities,
         diagnostics:diagnostics::DiagnosticStore::default(),
@@ -987,7 +992,35 @@ async fn scoped_health(
     State(s): State<Service>,
     AxPath(k): AxPath<String>,
 ) -> ApiResult<Json<Value>> {
-    Ok(super::health(State(s.get(&k).await?)).await)
+    let app=s.get(&k).await?;
+    let mut health=super::health(State(app.clone())).await.0;
+    health["cache_mode"]=cache_mode_status(&app);
+    Ok(Json(health))
+}
+fn cache_mode_status(app:&Shared)->Value{
+    let managed=app.layers.iter().any(|l|super::source_cache::managed_regional_generation(l).is_some());
+    app.source_cache.parent.packed_status(managed)
+}
+async fn scoped_cache_mode(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Response>{
+    let app=s.get(&k).await?;
+    Ok(no_store(Json(cache_mode_status(&app)).into_response()))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheModeRequest{mode:ParentCacheMode}
+async fn scoped_cache_mode_set(State(s):State<Service>,AxPath(k):AxPath<String>,Json(req):Json<CacheModeRequest>)->ApiResult<Response>{
+    if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"cache mode settings disabled".into()));}
+    let _=s.get(&k).await?;
+    // Serialize this preference change with project activation/eviction.
+    let mut snapshots=s.snapshots.lock().await;
+    let app=snapshots.get(&k).cloned().ok_or_else(||ApiError(StatusCode::CONFLICT,"project changed; retry".into()))?;
+    if req.mode==ParentCacheMode::Compact&&cache_mode_status(&app)["available"]!=true{
+        return Err(ApiError(StatusCode::CONFLICT,"packed cache requires an enabled feature and managed strict parent disk".into()));
+    }
+    let store=s.store.clone();let key=k.clone();let mode=req.mode;
+    tokio::task::spawn_blocking(move||store.set_parent_cache_mode(&key,mode)).await.map_err(|e|fail(e.into()))?.map_err(fail)?;
+    app.source_cache.parent.set_packed_mode(mode);
+    Ok(no_store(Json(cache_mode_status(&app)).into_response()))
 }
 async fn scoped_query_cache_clear(State(s):State<Service>,AxPath((k,id)):AxPath<(String,String)>)->ApiResult<Response>{
     if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"query cache management disabled".into()));}
@@ -1385,6 +1418,7 @@ pub(super) fn router(store: ProjectStore, base: Shared) -> Router {
         .route("/api/projects/{slug}/vector-snapshot",get(full_snapshot_status).post(full_snapshot_start).layer(DefaultBodyLimit::max(16*1024)))
         .route("/api/projects/{slug}/vector-snapshot/cancel",post(full_snapshot_cancel))
         .route("/api/projects/{slug}/healthz", get(scoped_health))
+        .route("/api/projects/{slug}/cache/mode",get(scoped_cache_mode).post(scoped_cache_mode_set).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects/{slug}/cache/clear", post(scoped_disk_cache_clear))
         .route("/api/projects/{slug}/query-cache/clear/{id}", post(scoped_query_cache_clear))
         .route("/api/projects/{slug}/sources", get(scoped_sources))
@@ -2004,6 +2038,28 @@ mod tests {
             .0,
             StatusCode::OK
         );
+    }
+    #[tokio::test]
+    async fn project_cache_mode_is_independent_persisted_and_capability_checked(){
+        let dir=tempfile::tempdir().unwrap();
+        let base=setup(&dir).await;let root=dir.path().join("projects");
+        let store=ProjectStore::new(Some(root.clone())).unwrap();let routes=router(store.clone(),base.clone());
+        for key in ["one","two"]{
+            let path=format!("/api/projects/{key}");
+            assert_eq!(call(&routes,"POST",&path,Some(json!({"title":key,"clone_configured":true}))).await.0,StatusCode::OK);
+        }
+        let path="/api/projects/one/cache/mode";
+        let (st,raw)=call(&routes,"GET",path,None).await;assert_eq!(st,StatusCode::OK);
+        let mode=value(&raw);assert_eq!(mode["requested"],"inherit");assert_eq!(mode["effective"],"standard");assert_eq!(mode["available"],false);
+        assert_eq!(call(&routes,"POST",path,Some(json!({"mode":"compact"}))).await.0,StatusCode::CONFLICT);
+        assert_eq!(call(&routes,"POST",path,Some(json!({"mode":"standard","surprise":1}))).await.0,StatusCode::UNPROCESSABLE_ENTITY);
+        let (st,raw)=call(&routes,"POST",path,Some(json!({"mode":"standard"}))).await;assert_eq!(st,StatusCode::OK);assert_eq!(value(&raw)["requested"],"standard");
+        assert_eq!(store.parent_cache_mode("one").unwrap(),ParentCacheMode::Standard);
+        assert_eq!(store.parent_cache_mode("two").unwrap(),ParentCacheMode::Inherit);
+        drop(routes);
+        let restarted=router(ProjectStore::new(Some(root)).unwrap(),base);
+        let (st,raw)=call(&restarted,"GET","/api/projects/one/healthz",None).await;assert_eq!(st,StatusCode::OK);assert_eq!(value(&raw)["cache_mode"]["requested"],"standard");
+        let (st,raw)=call(&restarted,"POST",path,Some(json!({"mode":"inherit"}))).await;assert_eq!(st,StatusCode::OK);assert_eq!(value(&raw)["requested"],"inherit");
     }
     #[tokio::test]
     async fn isolated_active_styles_tiles_wms_zip_and_restart() {
