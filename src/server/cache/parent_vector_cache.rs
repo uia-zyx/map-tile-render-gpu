@@ -275,7 +275,7 @@ fn feature_visible(f:&Feature,selection:Option<&sources::ZoomSelection>)->bool{
     let exception=property.and_then(|v|v.as_str()).is_some_and(|v|s.exceptions.iter().any(|e|e==v));
     s.default!=exception
 }
-fn read(block:&[u8],bbox:[f64;4],complete:bool,selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,usize)>{
+fn read_rows<'a>(block:&'a [u8],bbox:[f64;4],complete:bool,selection:Option<&sources::ZoomSelection>)->Option<(Vec<(&'a [u8],Feature)>,usize)>{
     let tag=*block.first()?;let (b,e)=native_bbox(bbox,tag)?;let srid=if tag==1{4326}else{3857};let server:[u8;3]=block.get(1..4)?.try_into().ok()?;
     let count=u32::from_le_bytes(block.get(4..8)?.try_into().ok()?) as usize;if count>8000{return None;}
     let row_at=|i:usize|block.get(HEADER+i*ROW..HEADER+(i+1)*ROW);
@@ -302,6 +302,10 @@ fn read(block:&[u8],bbox:[f64;4],complete:bool,selection:Option<&sources::ZoomSe
         let f=match feature{Some(f)=>f,None=>serde_json::from_slice(bytes).ok()?};
         encoded.push((bytes,f));
     }
+    Some((encoded,proven))
+}
+fn read(block:&[u8],bbox:[f64;4],complete:bool,selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,usize)>{
+    let (mut encoded,proven)=read_rows(block,bbox,complete,selection)?;
     encoded.sort_unstable_by(|a,b|a.0.cmp(b.0));
     Some((GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:encoded.into_iter().map(|(_,f)|f).collect(),foreign_members:None}),proven))
 }
@@ -772,28 +776,39 @@ impl ParentCache{
         // Only native-envelope candidate pages are loaded/decompressed.
         if disk.indexed_candidates(&key.prefix,key.revision,names.iter().map(String::as_str)).len()!=names.len(){return Err(StrictParentError::Unavailable);}
         let mut rows=Vec::new();let mut bytes=0usize;let mut proofs=0usize;let mut read_pages=0usize;
+        let trace=strict_trace();let mut disk_time=Duration::ZERO;let mut verify_time=Duration::ZERO;let mut selection_time=Duration::ZERO;let mut read_bytes=0usize;
         for (page,name) in m.pages.iter().zip(names){
             let a=page.bounds;
             if !complete&&(a[0]>b[2]+e||a[2]<b[0]-e||a[1]>b[3]+e||a[3]<b[1]-e){continue;}
+            let tick=trace.then(Instant::now);
             let block=disk.lookup(key.prefix.clone(),key.revision,name).await.ok_or(StrictParentError::Unavailable)?;
+            if let Some(t)=tick{disk_time+=t.elapsed();}
+            let tick=trace.then(Instant::now);
             if !verify_paged_entry(&block,page,m.tag,at){return Err(StrictParentError::Unavailable);}
-            let (j,n)=read(block.get(8..).ok_or(StrictParentError::Unavailable)?,bbox,complete,selection).ok_or(StrictParentError::Ambiguous)?;
-            proofs=proofs.saturating_add(n);read_pages+=1;
-            let GeoJson::FeatureCollection(j)=j else{return Err(StrictParentError::Unavailable);};
-            for feature in j.features{
-                let encoded=feature_bytes(&feature);bytes=bytes.checked_add(encoded.len()).ok_or(StrictParentError::Dense)?;
+            if let Some(t)=tick{verify_time+=t.elapsed();}
+            let tick=trace.then(Instant::now);
+            let (selected,n)=read_rows(block.get(8..).ok_or(StrictParentError::Unavailable)?,bbox,complete,selection).ok_or(StrictParentError::Ambiguous)?;
+            proofs=proofs.saturating_add(n);read_pages+=1;read_bytes=read_bytes.saturating_add(block.len());
+            for (encoded,feature) in selected{
+                bytes=bytes.checked_add(encoded.len()).ok_or(StrictParentError::Dense)?;
                 if rows.len()>=PAGED_CHILD_MAX_ROWS||bytes>PAGED_CHILD_MAX_BYTES{return Err(StrictParentError::Dense);}
-                rows.push((encoded,feature));
+                // The raw row is the original canonical feature serialization
+                // used by ordinary parent selection. Keep that key rather
+                // than reserializing the decoded geometry and attributes.
+                // Copy only selected rows; release each whole page promptly.
+                rows.push((encoded.to_vec(),feature));
             }
+            if let Some(t)=tick{selection_time+=t.elapsed();}
         }
         // Every source row belongs to exactly one cursor page. Do not
         // deduplicate identical legitimate rows; canonical global sort is
         // bit-identical to the ordinary full-source path.
-        rows.sort_unstable_by(|a,b|a.0.cmp(&b.0));
+        let tick=trace.then(Instant::now);rows.sort_unstable_by(|a,b|a.0.cmp(&b.0));
+        let order_time=tick.map(|t|t.elapsed()).unwrap_or_default();
         let j=GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:rows.into_iter().map(|(_,f)|f).collect(),foreign_members:None});
         let age=self.ready(key,&raw,None).ok_or(StrictParentError::Unavailable)?;
         self.geometry_proofs.fetch_add(proofs as u64,Ordering::Relaxed);self.hits.fetch_add(1,Ordering::Relaxed);
-        if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),parent_zoom=key.parent.z,padding=key.padding,pages=m.pages.len(),read_pages,bytes,"strict_parent_paged_selected");}
+        if trace{tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),parent_zoom=key.parent.z,padding=key.padding,pages=m.pages.len(),read_pages,bytes,read_bytes,disk_ms=super::observability::milliseconds(disk_time),verify_ms=super::observability::milliseconds(verify_time),selection_ms=super::observability::milliseconds(selection_time),order_ms=super::observability::milliseconds(order_time),"strict_parent_paged_selected");}
         Ok((j,age,raw))
     }
     async fn ready_paged(&self,base:&[Key],bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<Result<(GeoJson,Instant,Arc<Vec<u8>>),StrictParentError>>{
@@ -1284,6 +1299,26 @@ impl ParentCache{
     use super::*;
     fn block()->Arc<Vec<u8>>{let mut b=parent_vector_disk::now_ms().unwrap().to_le_bytes().to_vec();b.extend([1,0,0,0,0]);Arc::new(b)}
     fn key(prefix:String,filter:u8,revision:u64,tile:Tile)->Key{let name=parent_vector_disk::block_name(&prefix,&[filter;32],&[3;32],revision,tile);Key{prefix,name,revision,parent:tile,padding:PADDING as u16,simplification:None}}
+    #[test]
+    fn stored_canonical_rows_keep_typed_keys_duplicates_and_exact_order(){
+        let bbox=[-1.,-1.,1.,1.];
+        let point=|label:&str,x:f64|->Feature{
+            serde_json::from_value(serde_json::json!({"type":"Feature","properties":{"label":label,"integer":42,"real":1.25,"enabled":true,"nested":{"a":[null,"Русский"]}},"geometry":{"type":"Point","coordinates":[x,0.123456789]},"_native_bounds":[x,0.123456789,x,0.123456789],"_native_valid":true,"_native_ewkb":null})).unwrap()
+        };
+        let features=vec![point("z",0.125),point("a",0.375),point("a",0.375)];
+        let mut canonical=features.iter().cloned().map(|mut f|{f.foreign_members=None;feature_bytes(&f)}).collect::<Vec<_>>();
+        canonical.sort();
+        let data=sources::PostgisTileData{geojson:GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features,foreign_members:None}),bytes:Vec::new(),native_srid:4326,native_geos:None,cacheable:true,large_budget:None};
+        let raw=build(data,1).unwrap();
+        let (mut selected,_)=read_rows(&raw[8..],bbox,false,None).unwrap();
+        assert_eq!(selected.len(),3);
+        for (encoded,feature) in &selected{assert_eq!(*encoded,feature_bytes(feature).as_slice());}
+        selected.sort_unstable_by(|a,b|a.0.cmp(b.0));
+        assert_eq!(selected.iter().map(|(encoded,_)|encoded.to_vec()).collect::<Vec<_>>(),canonical);
+        let (ordinary,_)=read(&raw[8..],bbox,false,None).unwrap();
+        let GeoJson::FeatureCollection(ordinary)=ordinary else{panic!()};
+        assert_eq!(ordinary.features.iter().map(feature_bytes).collect::<Vec<_>>(),canonical);
+    }
     #[tokio::test]
     async fn paged_parent_requires_final_manifest_and_preserves_duplicate_rows_and_digest(){
         let dir=tempfile::tempdir().unwrap();let disk=ParentDisk::test_open(dir.path().join("pages"),u64::MAX,Duration::from_secs(30));
