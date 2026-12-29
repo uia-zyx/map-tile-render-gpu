@@ -1,11 +1,36 @@
 # RustMap Studio Python SDK (0.1.0)
 
-This package is a typed **HTTP client**, not a local Python render engine.
-Start RustMap Studio first, then install from the repository:
+This package exposes **in-process rendering** via NativeRenderer, plus the optional typed HTTP client for server/project management.
+Install from the repository:
 
 ```sh
 python -m pip install ./sdk/python
 ```
+
+### Direct local rendering (no HTTP)
+
+Build the library in the repository with `cargo build --release --locked --lib`,
+then set `RUSTMAP_LIBRARY` to the compiled shared library
+(e.g. `target/release/libmap_tile_render_gpu.so` on Linux).
+
+```python
+from pathlib import Path
+from rustmap_studio import NativeRenderer
+
+with NativeRenderer("cpu") as local:
+    scene = local.load_geojson({"type":"Point","coordinates":[0,0]})
+    png = local.render_png(0,0,0,[{"scene":scene,"style":{"point":[0.2,0.4,0.8,1],"radius":8}}])
+    Path("map.png").write_bytes(png)
+```
+
+Use `load_file` to load a local GeoJSON file, `render_rgba` for straight
+RGBA8, and `unload` to release individual indexed scenes. There is no
+HTTP server, subprocess or networking. Multiple local vector layers can
+be composed in paint order. For WGPU/CUDA use an explicitly configured
+physical device and installed kernel as appropriate, not a silent fallback.
+See [SDK scope and ABI](../README.md) for platform/backend limits.
+
+### Optional HTTP client (server already running)
 
 ```python
 from pathlib import Path
@@ -40,10 +65,9 @@ Use `PreviewLayer` with its typed `BlendMode` (all 16 W3C source-over modes);
 uses the actual server layer ID and rejects an unknown blend before sending.
 Server `health()["style_features"]["blend_modes"]` reports the supported values.
 Server operator permissions and route-specific limits still apply.
-OAuth, native Python bindings, and registry publication are not provided here.
+OAuth and public registry publication are not provided by the HTTP client.
 
-**Русский:** клиент обращается к уже запущенному серверу. Он не запускает
-рендер внутри Python, не управляет БД напрямую и не сохраняет ключи.
+**Русский:** NativeRenderer вызывает локальный Rust-движок непосредственно из Python. StudioClient отдельно обращается к серверу и не сохраняет ключи.
 Результат включает состояние кеша и признак частичного изображения.
 Изменение слоя сохраняет весь проект с проверкой текущей ревизии.
 

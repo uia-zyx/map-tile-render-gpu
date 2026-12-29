@@ -1,0 +1,176 @@
+{
+  "layers": [
+    {
+      "geojson": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "kind": "park"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -65,
+                    -40
+                  ],
+                  [
+                    65,
+                    -40
+                  ],
+                  [
+                    65,
+                    40
+                  ],
+                  [
+                    -65,
+                    40
+                  ],
+                  [
+                    -65,
+                    -40
+                  ]
+                ],
+                [
+                  [
+                    -20,
+                    -10
+                  ],
+                  [
+                    -20,
+                    10
+                  ],
+                  [
+                    20,
+                    10
+                  ],
+                  [
+                    20,
+                    -10
+                  ],
+                  [
+                    -20,
+                    -10
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      },
+      "style": {
+        "fill": [
+          0.18,
+          0.65,
+          0.32,
+          0.9
+        ],
+        "stroke": [
+          0.07,
+          0.22,
+          0.12,
+          1
+        ],
+        "width": 2,
+        "radius": 0
+      }
+    },
+    {
+      "geojson": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "kind": "road"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  -90,
+                  -28
+                ],
+                [
+                  -25,
+                  12
+                ],
+                [
+                  25,
+                  -12
+                ],
+                [
+                  90,
+                  28
+                ]
+              ]
+            }
+          }
+        ]
+      },
+      "style": {
+        "stroke": [
+          0.96,
+          0.58,
+          0.1,
+          1
+        ],
+        "width": 5,
+        "dash": [
+          12,
+          5
+        ],
+        "generalize": false
+      },
+      "opacity": 0.85,
+      "blend_mode": "screen"
+    },
+    {
+      "geojson": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "kind": "site"
+            },
+            "geometry": {
+              "type": "Point",
+              "coordinates": [
+                0,
+                0
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "kind": "site"
+            },
+            "geometry": {
+              "type": "Point",
+              "coordinates": [
+                48,
+                25
+              ]
+            }
+          }
+        ]
+      },
+      "style": {
+        "point": [
+          0.2,
+          0.3,
+          0.95,
+          1
+        ],
+        "radius": 7
+      },
+      "opacity": 1,
+      "blend_mode": "normal"
+    }
+  ]
+}

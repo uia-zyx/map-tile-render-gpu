@@ -1,11 +1,12 @@
 # RustMap Studio SDK / SDK разработчика
 
-Two separate supported entry points:
+Native rendering is the primary embedding interface. The optional HTTP client remains a separate service-management interface for existing users.
 
 | Interface | Runs where | Features |
 |---|---|---|
 | Rust native `map_tile_render_gpu::sdk` | In your own Rust process | reusable GeoJSON scenes, native XYZ PNG/RGBA, local vector composition, styles, CPU or explicit existing Vulkan/CUDA device |
-| Python `rustmap_studio` | HTTP to a Studio server | project/style/source/layer management, catalog, query preview, asset upload, tile/composite/WMS PNG, diagnostics |
+| Python `NativeRenderer`, Go `rustmap`, PHP `RustMap\NativeRenderer`, C ABI v1 | In your own process | reusable GeoJSON scenes, native XYZ PNG/RGBA, local vector composition and styles, explicit CPU/WGPU/CUDA |
+| Python `StudioClient` (legacy optional service client) | HTTP to a Studio server | project/style/source/layer management, catalog, query preview, asset upload, tile/composite/WMS PNG, diagnostics |
 
 ## Rust
 
@@ -49,15 +50,126 @@ No physical GPU is required for CPU; GPU requires compatible driver/device and
 the existing engine configuration. No promise of automatic software fallback.
 GPU runtime verification is separate from compilation and CPU tests.
 
-## Python
+## Native shared library (Python, Go, PHP and other C ABI consumers)
 
-See [Python SDK](python/README.md). Local install:
-`python -m pip install ./sdk/python`. It is a dependency-free HTTP client,
-not PyO3 or a native Python render backend.
+Build in the checkout:
+
+```sh
+cargo build --release --locked --lib
+# Linux:
+export RUSTMAP_LIBRARY="$PWD/target/release/libmap_tile_render_gpu.so"
+```
+
+This is the same Rust engine, built as a shared library. There is no HTTP
+request, server port, browser, child process, or external render service.
+The Windows and macOS filenames are normally `map_tile_render_gpu.dll`
+and `libmap_tile_render_gpu.dylib`; platform build/runtime validation is
+separate. Use [the versioned C header](native/rustmap_sdk.h) for C/C++ and
+other FFI ecosystems. Native handles belong to a renderer, support repeated
+tile renders, and release all allocations when the renderer is closed.
+Style and blend options are the same typed renderer schema, not duplicated
+language implementations. Ordinary XYZ PNG or raw RGBA8 output is returned
+as bytes. Source GeoJSON may be supplied in memory or from a local file.
+No database daemon is used by this local vector facade.
+
+### Python
+
+```sh
+python -m pip install ./sdk/python
+```
+
+```python
+from pathlib import Path
+from rustmap_studio import NativeRenderer
+
+with NativeRenderer("cpu") as renderer:
+    scene = renderer.load_geojson({"type": "Point", "coordinates": [0, 0]})
+    png = renderer.render_png(0, 0, 0, [
+        {"scene": scene, "style": {"point": [0.2, 0.4, 0.8, 1], "radius": 8}}
+    ])
+    Path("tile.png").write_bytes(png)
+```
+
+`NativeRenderer("wgpu")` or `NativeRenderer("cuda")` explicitly requests
+hardware, failing on unavailable devices rather than substituting CPU. The
+Python wrapper is pure Python with ctypes; the shared library is a separate
+native build artifact. See [Python SDK](python/README.md) for the optional
+legacy HTTP management client.
+
+### Go
+
+Use cgo, a local C compiler, and the same shared library. On Linux:
+
+```sh
+export CGO_ENABLED=1
+export CGO_LDFLAGS="-L$PWD/target/release"
+export LD_LIBRARY_PATH="$PWD/target/release:${LD_LIBRARY_PATH:-}"
+cd sdk/go
+go run ./cmd/render ../native/fixture.json /tmp/rustmap-go
+```
+
+The Go module exposes `rustmap.New(rustmap.CPU)`, `LoadGeoJSON([]byte)`,
+`LoadFile`, `RenderPNG(z,x,y,[]rustmap.Layer)`, `RenderRGBA`, `Unload`, and
+`Close`. See [the working Go consumer](go/cmd/render/main.go).
+
+### PHP
+
+PHP is server-side scripting, not browser JavaScript. The following executes
+in the PHP process without any RustMap server. Enable FFI only for trusted
+application code; configure the library path at deployment, never from an
+untrusted HTTP request.
+
+```sh
+php -d ffi.enable=true sdk/php/render.php sdk/native/fixture.json /tmp/rustmap-php
+```
+
+```php
+require 'sdk/php/NativeRenderer.php';
+$renderer = new RustMap\NativeRenderer('cpu');
+try {
+    $scene = $renderer->loadGeoJSON('{"type":"Point","coordinates":[0,0]}');
+    $png = $renderer->renderPNG(0, 0, 0, [['scene'=>$scene,'style'=>['radius'=>8]]]);
+    file_put_contents('tile.png', $png);
+} finally {
+    $renderer->close();
+}
+```
+
+### Scope, limits and backend details
+
+The first C ABI exposes reusable local WGS84 GeoJSON scenes, all native
+supported vector paint, and bottom-to-top local vector composition (16
+blend modes). It does not expose managed PostGIS/MBTiles projects, COG
+raster reading, project assets, metatiles, WMS or the server's cross-layer
+label layout yet. Unsupported project masks and external pattern/point
+assets are rejected by the existing SDK. These are not silently delegated
+to a service. Rust already exposes additional engine modules directly.
+
+A context can contain up to 128 scenes (32 MiB each, 128 MiB total input
+bytes), up to 128 layers per composition, 4 MiB of layer JSON per request,
+and at most 32 outstanding image buffers. The ABI uses numeric
+process-local handles, checked errors and explicit destruction; raw Rust
+allocation pointers never cross into the consumer. Use separate contexts
+for parallel renders. Native geometry budgets still apply.
+
+WGPU uses existing adapter settings (`MAP_GPU_BACKEND` and
+`MAP_GPU_VENDOR`) and rejects software/unknown adapters in this facade.
+CUDA uses the existing driver API, visible device ordinal
+(`MAP_CUDA_DEVICE`) and installed kernel modules in the locations specified
+by the engine; build/install the CUDA artifact as documented for the
+renderer-cuda target. No driver is bundled. Preparation, labels, composition
+and PNG encoding still run on CPU as in the underlying renderer. Physical GPU
+execution is not established by CPU/compile CI. ABI v1 has an explicit version
+check; source APIs are still development-version software.
+
+Browser JavaScript/WASM is a separate target (browser sandbox and GPU
+capabilities differ), not the PHP binding. Do not treat the native library
+as a WebAssembly build.
 
 ## Проверка и выпуск / Verification and release
 
-- `cargo test --locked --test sdk_native`
+- `cargo test --locked --test sdk_native --test sdk_ffi`
+- Native CI builds the C ABI, runs Rust/Python/Go/PHP readers in an isolated network namespace, and compares exact PNG/RGBA bytes against the native Rust reference.
 - `PYTHONPATH=sdk/python/src python -m unittest discover -s sdk/python/tests`
 - `python -m build --wheel --sdist sdk/python` (install the build frontend locally when needed)
 - `cargo package --locked` builds an internal crate package; inspect contents
@@ -71,11 +183,10 @@ third-party content inventory are verified, and the owner authorizes release. On
 configure PyPI trusted publishing, crates.io owner/authenticated release, and
 a signed versioned GitHub release. Never commit tokens. Build and verify from a
 clean commit before releasing; use TestPyPI first, verify installed wheels
-and crate consumers. Version 0.1.0 is a development SDK, not a stable ABI.
+and crate consumers. Version 0.1.0 is a development SDK with an explicit C ABI v1 contract; public registry releases remain gated.
 
 **Русский:** Rust SDK встраивается в программу и использует движок напрямую.
-Python SDK пока использует HTTP; для реализации нативного Python API
-потребуется отдельно собрать и проверить биндинги. Собственный код и SDK распространяются по MIT; сторонние данные, шрифты и
+Python, Go и PHP используют нативную библиотеку через C ABI v1. HTTP-клиент доступен отдельно для управления уже развёрнутым сервером. Собственный код и SDK распространяются по MIT; сторонние данные, шрифты и
 библиотеки сохраняют свои лицензии. Публикация требует проверки имён
 пакетов, стороннего содержимого и прав владельца.
 

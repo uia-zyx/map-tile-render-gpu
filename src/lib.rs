@@ -17,3 +17,6 @@ pub use pg_pool::{configure as configure_postgis_pool, pressure as postgis_pool_
 
 /// High-level, in-process rendering SDK.
 pub mod sdk;
+
+/// Versioned in-process C ABI used by foreign-language bindings.
+pub mod ffi;

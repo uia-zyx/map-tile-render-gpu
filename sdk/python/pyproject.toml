@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rustmap-studio"
 version = "0.1.0"
-description = "Typed HTTP client for the RustMap Studio GIS rendering service"
+description = "RustMap Studio in-process GIS renderer bindings and optional HTTP client"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []

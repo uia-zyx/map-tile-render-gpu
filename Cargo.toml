@@ -15,6 +15,7 @@ exclude = ["docs/showcase/**", "**/.env*", "examples/store/**", "projects/**", "
 [lib]
 name = "map_tile_render_gpu"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "map-tile-render-gpu"
@@ -70,3 +71,7 @@ libc = "0.2"
 [[example]]
 name = "sdk-render-vector"
 path = "sdk/examples/render_vector.rs"
+
+[[example]]
+name = "sdk-embedded-oracle"
+path = "sdk/native/oracle.rs"

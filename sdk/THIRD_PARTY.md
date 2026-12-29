@@ -4,8 +4,7 @@ The root MIT license applies to project-owned source code and associated
 documentation. It does not purport to change any licenses or terms of external
 software, map datasets, fonts, symbols, photographs or reference publications.
 
-- The Python HTTP client has zero runtime dependencies. Its source/wheel ship
-  their own MIT notice and no map data, fonts or images.
+- The Python package (native ctypes wrapper and optional HTTP client) has no third-party Python runtime dependencies. Its source/wheel ship its own MIT notice and no native binary, map data, fonts or images. The Go/PHP bindings use platform FFI and the separate Rust shared library; audit its actual target dependencies before redistribution.
 - The Rust crate uses dependencies declared in Cargo.lock. Their individual
   license and notice files remain authoritative. Before a public binary release,
   audit the complete target-specific dependency tree and include required

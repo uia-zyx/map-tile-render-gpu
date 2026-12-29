@@ -1,8 +1,9 @@
-"""RustMap Studio HTTP SDK. Rendering executes on the selected server."""
+"""RustMap Studio SDK: native local renderer and optional HTTP client."""
 from .client import (
     ApiError, TransportError, RenderResult, Project, StudioClient, Renderer, BlendMode,
     JsonObject, PreviewLayer, Tile,
 )
+from .native import NativeRenderer, NativeError
 __version__ = "0.1.0"
 __all__ = ["ApiError","TransportError","RenderResult","Project","StudioClient",
-           "Renderer","BlendMode","JsonObject","PreviewLayer","Tile","__version__"]
+           "Renderer","NativeRenderer","NativeError","BlendMode","JsonObject","PreviewLayer","Tile","__version__"]
