@@ -6,6 +6,7 @@ import {getJson,optionalJson,putJson,postJson} from '../api/client';
 import {ProjectHistory} from "../components/data/ProjectHistory";
 import {DiskCachePanel} from "../components/data/DiskCachePanel";
 import {PostgisQueryCachePanel} from "../components/data/PostgisQueryCachePanel";
+import {VectorSnapshotPanel} from "../components/data/VectorSnapshotPanel";
 import {ProjectPicker} from '../components/data/ProjectPicker';
 import type {ActiveInputs} from '../domain/project/projectEditDomain';
 import {ConnectionsPanel} from '../components/data/ConnectionsPanel';
@@ -341,6 +342,7 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
     {project&&<section className="data-card data-terrain-section"><h2><Mountain size={18}/> {t("Рельеф")}</h2><button className="secondary" disabled={saving||unsaved} onClick={()=>setMapTool("terrain")}><Mountain size={16}/> {t("Создать рельеф")}</button></section>}
     {layers.length>0&&<details className="data-card data-layer-diagnostics data-disclosure"><summary><ScanSearch size={16}/> <strong>{t("Диагностика слоя")}</strong></summary><label className="field">{t("Слой")}<select aria-label={t("Слой для диагностики")} value={diagnosticLayer} onChange={e=>setDiagnosticLayer(e.target.value)}><option value="">{t("Выберите")}</option>{layers.map(l=><option key={l.id} value={l.id}>{l.title}</option>)}</select></label>{diag&&<MetadataPanel key={'data-'+scope+'-'+diag.id} catalog={catalog} layer={diag} project={project} prefix={prefix} onGeometry={geometry_type=>patch(diag.id,{geometry_type})}/>}</details>}
 
+    {project&&<VectorSnapshotPanel key={prefix+':offline-vector'} prefix={prefix} revision={revision??null} disabled={saving||unsaved||loading} layerIds={layers.filter(l=>l.kind==='postgis').map(l=>l.id)} layerTitles={Object.fromEntries(layers.filter(l=>l.kind==='postgis').map(l=>[l.id,l.title]))}/>}
     {project&&<details className="data-card data-disclosure" id="live-vector-cache"><summary tabIndex={0}><Database size={16}/> <strong>{t("Векторный кеш · онлайн")}</strong></summary><PostgisQueryCachePanel key={prefix+':query-cache:'+cacheLayer} initialSelected={cacheLayer} prefix={prefix} cache={health?.postgis_query_cache} layers={layers} onChanged={()=>{void refreshHealth();if(health?.postgis_query_cache?.parent?.enabled)setRefreshEpoch(e=>e+1);}}/></details>}
     {/* Immutable data snapshot belongs here. It is intentionally supplied by the isolated archive module. */}
    </>}

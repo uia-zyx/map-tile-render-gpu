@@ -69,6 +69,10 @@ mod diagnostics;
 mod disk_tile_cache;
 #[path = "api/vector_mbtiles.rs"]
 mod vector_mbtiles;
+#[path = "api/full_vector_snapshot.rs"]
+mod full_vector_snapshot;
+#[path = "api/full_vector_native.rs"]
+mod full_vector_native;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path as AxPath, Query, State},
@@ -493,7 +497,7 @@ impl App {
                         anyhow::ensure!(c.min_zoom<=c.max_zoom,"configured vector MBTiles zoom range has no native coverage");
                     }else{
                         // A vector MBTiles must never fall back to whole-file OGR extraction.
-                        anyhow::ensure!(!p.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("mbtiles")),"vector MBTiles requires explicit vector_mbtiles layer selection");
+                        anyhow::ensure!(!p.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("mbtiles")||v.eq_ignore_ascii_case("rmsvector")),"vector MBTiles requires explicit vector_mbtiles layer selection");
                         let j = sources::load_vector(p, None).await?;
                         let parsed=Scene::new(j)?;
                         anyhow::ensure!(c.style.symbol_passes.is_none()||parsed.metadata().point_parts==0,
@@ -710,7 +714,7 @@ impl App {
                     let dynamic = if local.is_none() {
                         if let Some(settings)=&l.cfg.vector_mbtiles {
                             let path=l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?;
-                            Some(scene_cache::FetchedVector::plain(vector_mbtiles::fetch(path,settings,tile).await.map_err(fail)?))
+                            Some(scene_cache::FetchedVector::plain(vector_mbtiles::fetch(path,settings,tile,tile.lonlat_bounds(s.query_padding_for_zoom(tile.z)),s.feature_zoom.as_ref()).await.map_err(fail)?))
                         }else{
                         let bbox = tile.lonlat_bounds(s.query_padding_for_zoom(tile.z));
                         let j = source_cache::fetch_vector_diagnostic_with_tile(
@@ -887,7 +891,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     let style_features=serde_json::json!({"linked_styles":true,"project_palettes":true,"style_expressions":true,"raster_display":true,"symbol_passes":true,"polygon_fills":true,"labels":true,"curved_labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"blend_modes":map_tile_render_gpu::blend::BlendMode::ALL,"vector_mvt":mvt::enabled(),"aggregate_vector_mvt":mvt::aggregate_enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_grade":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS});
-    let mut health=serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":style_features});
+    let mut health=serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_query_cache":s.source_cache.stats(),"full_vector_archive":full_vector_native::stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":style_features});
     health["render_admission"] = admission::snapshot();
     health["postgis_pool"] = map_tile_render_gpu::postgis_pool_snapshot();
     Json(health)
@@ -916,7 +920,7 @@ async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
             if !request_guard::public_viewer_enabled() { val["field_hints"]=scene.agent_file_profile()["fields"].clone(); }
             val["geometry_parts"]=serde_json::json!({"points":metadata.point_parts,"lines":metadata.line_parts,"polygons":metadata.polygon_parts});
         }
-        if let Some(m)=&c.vector_mbtiles{val["vector_tile_layer"]=serde_json::json!(m.layer);val["vector_tile_fields"]=serde_json::json!(m.metadata.as_ref().map(|v|&v.fields));}
+        if let Some(m)=&c.vector_mbtiles{val["vector_tile_layer"]=serde_json::json!(m.layer);val["vector_tile_fields"]=serde_json::json!(m.metadata.as_ref().map(|v|&v.fields));if m.full_features{val["vector_snapshot"]=serde_json::json!({"sealed":true,"source_filter_frozen":true,"scope":"all_available_filtered_source_rows","native_zoom":[0,22],"feature_count":m.metadata.as_ref().and_then(|v|v.feature_count),"bounds":m.metadata.as_ref().and_then(|v|v.bounds)});}}
         val["local_additions_eligible"]=serde_json::json!(l.overlay.is_none() && c.vector_mbtiles.is_none() && !matches!(c.kind,Kind::Raster|Kind::Hillshade) && c.style.spatial_mask.is_none() && (l.scene.is_some()||l.catalog_leaf.as_ref().is_some_and(|b|b.filter.is_none())) && !s.layers.iter().any(|other|other.cfg.style.spatial_mask.as_ref().is_some_and(|m|m.sources.iter().any(|src|src.layer_id==c.id))));
         if let Some((_,kind))=&l.overlay {val["geometry_type"]=serde_json::json!(drawing_geometry_name(*kind));val["local_additions"]=serde_json::json!(true);}
         if let Some(binding)=&l.catalog_leaf{
