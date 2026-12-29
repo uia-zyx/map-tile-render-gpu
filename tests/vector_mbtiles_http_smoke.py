@@ -1,6 +1,6 @@
 """Synthetic MVT fixture, real native renderer. The fixture's raw data is not
 an external source and contains no protected/reference map content."""
-import gzip, io, json, pathlib, sqlite3, subprocess, sys, tempfile
+import gzip, io, json, os, pathlib, shlex, sqlite3, subprocess, sys, tempfile
 from PIL import Image
 from metatile_http_smoke import Native,bbox,xyz,wms,meta
 
@@ -75,14 +75,38 @@ def helper_checks(work):
 
 def run_native(binary,work):
  path=helper_checks(work);a,b,c,d=bbox(Z,X,Y)
+ # Independent old helper oracle: equivalent local vector features, same Rust
+ # renderer, no helper process in the native tile path.
+ legacy=json.loads(helper(path,'tile',Z,X,Y).stdout)
+ legacy['features']=[f for f in legacy['features'] if f['properties'].get('kind')=='keep']
+ (work/'legacy.geojson').write_text(json.dumps(legacy))
+ xyz_path=work/'native_xyz.mbtiles';make_archive(xyz_path)
+ with sqlite3.connect(xyz_path) as db:
+  db.execute("INSERT INTO metadata VALUES('scheme','xyz')")
+  db.execute("DELETE FROM tiles")
+  db.execute("INSERT INTO tiles VALUES(?,?,?,?)",(Z,X,Y,gzip.compress(fixture_blob())))
+
  Image.new('RGB',(16,16),(237,226,210)).save(work/'background.png')
  subprocess.run(['gdal_translate','-q','-of','GTiff','-a_srs','EPSG:3857','-a_ullr',str(a),str(d),str(c),str(b),str(work/'background.png'),str(work/'background.tif')],check=True)
  style={'fill':[0,1,0,1],'stroke':[0,0,1,1],'width':3,'point':[1,0,0,1],'radius':6,'generalize':False}
  cfg={'renderer':'cpu','layers':[{'id':'background','title':'Ground','kind':'raster','path':'background.tif'},{'id':'mvt','title':'Configured native MVT','kind':'vector','path':path.name,'vector_mbtiles':{'layer':'selected','fields':['kind','rank'],'filter':{'op':'eq','column':'kind','value':'keep'}},'style':style}]}
- (work/'config.json').write_text(json.dumps(cfg));server=Native(binary,work,work/'server.log',work/'projects',extra_env={'MAP_PROJECT_EDITABLE_SOURCE_ZOOM':'1','MAP_POSTGIS_PARENT_ZOOM':'2','MAP_POSTGIS_PARENT_TTL_SECS':'300','MAP_POSTGIS_PARENT_DISK_DIR':str(work/'parent-cache'),'MAP_POSTGIS_QUERY_CACHE_EPOCH':'native-mbt-local'})
+ cfg['layers'] += [
+  {'id':'legacy-oracle','title':'Legacy decode oracle','kind':'geojson','path':'legacy.geojson','style':style},
+  {**cfg['layers'][1],'id':'mvt-xyz','title':'Explicit XYZ','path':xyz_path.name}]
+ (work/'config.json').write_text(json.dumps(cfg))
+ trace=None
+ if os.getenv('RUSTMAP_MBTILES_TRACE')=='1':
+  trace=work/'native-exec.trace';wrapper=work/'trace-native-server'
+  wrapper.write_text('#!/bin/sh\nexec strace -f --kill-on-exit -e trace=execve -o '+shlex.quote(str(trace))+' '+shlex.quote(str(binary))+' "$@"\n')
+  wrapper.chmod(0o755);binary=wrapper
+ server=Native(binary,work,work/'server.log',work/'projects',extra_env={'MAP_PROJECT_EDITABLE_SOURCE_ZOOM':'1','MAP_POSTGIS_PARENT_ZOOM':'2','MAP_POSTGIS_PARENT_TTL_SECS':'300','MAP_POSTGIS_PARENT_DISK_DIR':str(work/'parent-cache'),'MAP_POSTGIS_QUERY_CACHE_EPOCH':'native-mbt-local'})
  try:
   layers=server.json('/layers');v=next(l for l in layers if l['id']=='mvt');assert v['vector_tile_layer']=='selected' and v['vector_tile_fields']=={'kind':'String','rank':'Number'} and v['min_zoom']==2 and v['max_zoom']==2 and not v['mvt_eligible'] and not v['queryable']
   native=server.get(f'/tiles/mvt/{Z}/{X}/{Y}.png')[0];im=Image.open(io.BytesIO(native)).convert('RGBA')
+  old=Image.open(io.BytesIO(server.get(f'/tiles/legacy-oracle/{Z}/{X}/{Y}.png')[0])).convert('RGBA')
+  explicit_xyz=Image.open(io.BytesIO(server.get(f'/tiles/mvt-xyz/{Z}/{X}/{Y}.png')[0])).convert('RGBA')
+  assert im.tobytes()==old.tobytes()==explicit_xyz.tobytes(),'native/TMS, explicit XYZ and previous-helper raster pixels must match exactly'
+  print('MBTILES_LEGACY_PNG_EXACT_PASS on full 256px RGBA')
   assert im.getpixel((175,50))[:3]==(255,0,0),'actual point symbol'
   assert im.getpixel((75,150))[:3]==(0,0,255),'actual line symbol'
   assert im.getpixel((80,45))[:3]==(0,255,0),'actual polygon fill'
@@ -113,6 +137,10 @@ def run_native(binary,work):
   draft['nodes'][0]['filter']={'op':'eq','column':'secret','value':'never expose secret'};assert server.call(p,draft,'PUT')[0]>=400,'unselected attribute filter must fail'
   print('VECTOR MBTILES PASS: read-only indexed native gzip/raw PBF, TMS inversion, selected scalar fields/typed filter, point/line/polygon/hole, exact WMS+XYZ raster composition, live style preview, project inheritance, missing/corrupt, strict meta; parent opt-in does not mix local vector/raster with raw PostGIS or bypass their PNG cache')
  finally:server.close()
+ if trace is not None:
+  commands=trace.read_text(errors='replace').splitlines()
+  assert commands and not any('execve(' in line and ('python3' in line or 'vector_mbtiles.py' in line) for line in commands),commands
+  print('MBTILES_NATIVE_NO_PYTHON_PROCESS_PASS')
 
 if __name__=='__main__':
  with tempfile.TemporaryDirectory() as work:
