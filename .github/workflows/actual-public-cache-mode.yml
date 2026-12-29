@@ -1,0 +1,37 @@
+name: Actual public viewer cache-mode rejection
+on:
+  push:
+    branches: [validation/rustmap-cache-mode-public-20261229]
+permissions:
+  contents: read
+jobs:
+  public-mode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Compiled packed feature cannot write cache preferences in actual public mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --target default --build-arg MAP_POSTGIS_PARENT_PACKED=1 -t rms-public-cache-mode:test .
+          # Public mode deliberately forbids project storage. The first
+          # actual managed UI run verified startup rejects a nonempty store.
+          # Here test a correctly configured public read-only service.
+          docker run -d --name rms-public-cache-mode -p 127.0.0.1:18087:8080 \
+            -e MAP_PUBLIC_VIEWER=1 -e MAP_PROJECTS_DIR= -e MAP_PATTERNS_DIR= \
+            -e MAP_POSTGIS_PARENT_PACKED=0 -e MAP_RENDERER=cpu -e MAP_AI_ENABLE=0 rms-public-cache-mode:test
+          trap 'docker logs --tail=80 rms-public-cache-mode; docker rm -f rms-public-cache-mode' EXIT
+          for i in {1..60}; do curl -fsS localhost:18087/healthz >/dev/null 2>&1 && break; sleep 1; done
+          curl -fsS localhost:18087/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin); assert p["status"]=="ok" and p["public_viewer"] is True'
+          for mode in standard compact inherit; do
+            code=$(curl -sS -o "$RUNNER_TEMP/public-cache-mode-$mode.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data "{\"mode\":\"$mode\"}" http://localhost:18087/api/projects/public-proof/cache/mode)
+            test "$code" = 403
+          done
+          echo PUBLIC_CACHE_MODE_WRITE_REJECTED_PASS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: public-cache-mode-rejection
+          path: ${{ runner.temp }}/public-cache-mode-*.json
+          retention-days: 7
