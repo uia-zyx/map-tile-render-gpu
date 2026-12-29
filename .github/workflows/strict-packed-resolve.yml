@@ -1,0 +1,42 @@
+name: Experimental strict packed page codec and lock resolution
+on:
+  push:
+    branches: [validation/rustmap-strict-packed-lock-20261229]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+        with:
+          toolchain: 1.89.0
+      - name: Apply isolated source candidate and resolve pinned ready codec
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp tests/packed-candidate/Cargo.toml Cargo.toml
+          cp tests/packed-candidate/server_mod.rs src/server/mod.rs
+          cp tests/packed-candidate/parent_packed.rs src/server/cache/parent_packed.rs
+          cp tests/packed-candidate/parent_vector_cache.rs src/server/cache/parent_vector_cache.rs
+          cp tests/packed-candidate/parent_vector_disk.rs src/server/cache/parent_vector_disk.rs
+          cargo check --features packed-parent-cache --bins
+          cargo tree --locked --features packed-parent-cache > packed-dependencies.txt
+          sha256sum Cargo.lock > packed-lock.sha256
+      - name: Exact native subset and corruption witness
+        run: cargo test --locked --features packed-parent-cache --bin map-tile-render-gpu experimental_packed_native_subset_exact_and_corruption_fails_closed -- --nocapture
+      - name: Paged manifest and canonical ordering remain exact
+        run: |
+          cargo test --locked --features packed-parent-cache --bin map-tile-render-gpu paged_parent_requires_final_manifest_and_preserves_duplicate_rows_and_digest -- --nocapture
+          cargo test --locked --features packed-parent-cache --bin map-tile-render-gpu stored_canonical_rows_keep_typed_keys_duplicates_and_exact_order -- --nocapture
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: strict-packed-resolved-lock
+          path: |
+            Cargo.lock
+            packed-dependencies.txt
+            packed-lock.sha256
+          retention-days: 14

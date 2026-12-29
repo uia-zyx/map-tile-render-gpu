@@ -1,0 +1,95 @@
+[package]
+name = "rustmap-studio"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Native RustMap Studio GIS rendering engine and in-process vector SDK"
+repository = "https://github.com/uia-zyx/rust-map-studio"
+readme = "sdk/README.md"
+license = "MIT"
+# Public registry publication remains gated on ownership and third-party audit.
+publish = false
+exclude = ["docs/showcase/**", "**/.env*", "examples/store/**", "projects/**", "store/**", "sdk/python/dist/**", "sdk/python/build/**", "sdk/python/**/*.egg-info/**"]
+
+# Keep all existing Rust imports and Docker/CLI binary names stable.
+[lib]
+name = "map_tile_render_gpu"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "map-tile-render-gpu"
+path = "src/main.rs"
+
+[features]
+default = []
+ai-provider = []
+# Optional in-process GDAL source bridge; dynamically loads the installed library.
+sdk-gdal = []
+# Optional indexed native page sidecar; no lossy MVT clipping.
+packed-parent-cache = ["dep:flatgeobuf", "dep:rmp-serde", "geozero/with-geojson"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+axum = "0.8"
+crc32fast = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+bytemuck = { version = "1", features = ["derive"] }
+earcutr = "0.5"
+geojson = { version = "0.24", default-features = false }
+# Ready MVT 2.1 encoder; no process or manual protobuf serialization.
+geozero = { version = "=0.15.1", default-features = false, features = ["with-mvt"] }
+flatgeobuf = { version = "=6.0.1", default-features = false, optional = true }
+rmp-serde = { version = "=1.3.0", optional = true }
+flate2 = "=1.1.11"
+fontdue = "=0.9.3"
+ttf-parser = { version = "=0.21.1", default-features = false }
+image = { version = "=0.25.6", default-features = false, features = ["png", "jpeg"] }
+lru = "0.12"
+libloading = "0.8.9"
+rstar = "0.12"
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.11.3"
+sqlparser = "=0.59.0"
+roxmltree = "0.20"
+resvg = { version = "0.45.1", default-features = false }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = "0.7"
+tower-http = { version = "0.6", features = ["trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = { version = "24", default-features = false, features = ["wgsl", "vulkan-portability"] }
+rustybuzz = { version = "=0.20.1", default-features = false, features = ["std"] }
+unicode-bidi = "=0.3.18"
+unicode-script = "=0.5.9"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[[example]]
+name = "sdk-render-vector"
+path = "sdk/examples/render_vector.rs"
+
+[[example]]
+name = "sdk-embedded-oracle"
+path = "sdk/native/oracle.rs"
+
+[[example]]
+name = "sdk-embedded-raster-oracle"
+path = "sdk/native/raster_oracle.rs"
+required-features = ["sdk-gdal"]
+
+[[example]]
+name = "sdk-embedded-postgis-oracle"
+path = "sdk/native/postgis_oracle.rs"
