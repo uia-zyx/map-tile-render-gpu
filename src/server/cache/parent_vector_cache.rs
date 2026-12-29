@@ -263,11 +263,27 @@ fn read(block:&[u8],bbox:[f64;4],complete:bool,selection:Option<&sources::ZoomSe
             // A server-validated nonempty 2D linear feature wholly inside
             // certainly intersects. Unsupported/invalid potentially relevant
             // features fall back even if their envelope is wholly inside.
-            if row[48]!=1{return None;}
+            if row[48]!=1{
+                tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),reason="native_invalid_or_unsupported","parent_membership_fallback");
+                return None;
+            }
             if !(a[0]>b[0]+e&&a[1]>b[1]+e&&a[2]<b[2]-e&&a[3]<b[3]-e){
-                let ewkb=slice(word(row,40),word(row,44))?;if ewkb.is_empty(){return None;}
-                if proof.is_none(){proof=Some(parent_native_geos::Proof::new(server,srid,b,e)?);}
-                let intersects=proof.as_mut()?.classify(ewkb,a)?;proven+=1;if !intersects{continue;}
+                let ewkb=slice(word(row,40),word(row,44))?;
+                if ewkb.is_empty(){
+                    let reason=if a[0]==a[2]&&a[1]==a[3]{"point_boundary_ambiguous"}else{"native_boundary_ewkb_unavailable"};
+                    tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),reason,"parent_membership_fallback");
+                    return None;
+                }
+                if proof.is_none(){
+                    match parent_native_geos::Proof::new(server,srid,b,e){
+                        Some(value)=>proof=Some(value),
+                        None=>{tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),reason="native_proof_unavailable","parent_membership_fallback");return None;}
+                    }
+                }
+                let intersects=match proof.as_mut()?.classify(ewkb,a){
+                    Some(value)=>value,
+                    None=>{tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),reason="native_geos_boundary_ambiguous","parent_membership_fallback");return None;}
+                };proven+=1;if !intersects{continue;}
             }
         }
         let f=match feature{Some(f)=>f,None=>serde_json::from_slice(bytes).ok()?};
@@ -566,7 +582,7 @@ impl ParentCache{
         let at=self.ready(key,&block,if result.is_none(){Some("child_exact_query")}else{None});
         let result=result.zip(at).map(|((j,count),at)|{self.geometry_proofs.fetch_add(count as u64,Ordering::Relaxed);(j,at,block)});
         if result.is_some(){self.hits.fetch_add(1,Ordering::Relaxed);if split{self.adaptive_hits.fetch_add(1,Ordering::Relaxed);}}
-        else{self.fallback.fetch_add(1,Ordering::Relaxed);}
+        else{self.fallback.fetch_add(1,Ordering::Relaxed);tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),parent_zoom=key.parent.z,padding=key.padding,"parent_selection_unproven");}
         result
     }
     async fn probe(&self,app:&Shared,idx:usize,key:&Key,deadline:Option<tokio::time::Instant>)->Option<Arc<Vec<u8>>>{
