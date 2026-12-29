@@ -223,6 +223,8 @@ PNG disk cache и exact vector disk cache — без общей квоты, с �
 запрос `fresh` для управляемого дочернего тайла запрещён: очистите
 кеш источника и повторите обычный запрос, чтобы построить новый родитель.
 
+Опционально для z20–22 можно включить `MAP_POSTGIS_PARENT_PACKED=1` в `.env.local` и пересобрать только активный renderer. Это индексированные lossless-страницы, с безопасным возвратом к исходному векторному кешу; старые страницы не конвертируются автоматически. По умолчанию выключено. [Настройка и измерения](../docs/experimental-packed-parent-cache.md).
+
 Диагностика: в `/healthz` проекта откройте `postgis_query_cache.parent`.
 Поля `interactive_policy`, `regional_auto`, `strict_managed_only`,
 `strict_anchor`, `strict_min_zoom` показывают фактическую политику.

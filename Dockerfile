@@ -14,7 +14,12 @@ COPY src src
 COPY examples/presets examples/presets
 COPY web web
 ARG MAP_FEATURES="ai-provider"
-RUN cargo build --release --locked --features "$MAP_FEATURES"
+ARG MAP_POSTGIS_PARENT_PACKED=0
+RUN set -eu; case "$MAP_POSTGIS_PARENT_PACKED" in \
+      0) cargo build --release --locked --features "$MAP_FEATURES" ;; \
+      1) cargo build --release --locked --features "$MAP_FEATURES" --features packed-parent-cache ;; \
+      *) echo "MAP_POSTGIS_PARENT_PACKED must be 0 or 1" >&2; exit 1 ;; \
+    esac
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 vulkan-tools mesa-vulkan-drivers libegl1 libgl1 libglvnd0 libgl1-mesa-dri mesa-utils fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 fonts-noto-core libsqlite3-0 gdal-bin python3-gdal python3-pil python3-cairo python3-pip poppler-utils ca-certificates curl && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home renderer
 WORKDIR /app
