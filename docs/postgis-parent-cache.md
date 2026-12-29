@@ -175,8 +175,8 @@ for controlled preparation/testing. Dense rejected blocks have 120-second
 cooldown (source revision fences it), and a later idle descendant may attempt
 a smaller complete block. No partial parent block is considered valid.
 
-Example hierarchy starts `1,4,8,12,14,18`, inclusive non-overlapping bands
-1–3, 4–7, 8–11, 12–13, 14–17, 18–22. Only layers whose current saved visibility and
+Example hierarchy starts `1,4,8,12,14`, inclusive non-overlapping bands
+1–3, 4–7, 8–11, 12–13, 14–22. Only layers whose current saved visibility and
 zoom/scale range intersect **that band** are planned; latent layers in the
 same band are allowed, z16-only layers cannot enter z4. No full-world preload;
 low bands may have no complete raw blocks. Direct exact leaf reads and style

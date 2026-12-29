@@ -190,12 +190,30 @@ Compose при изменении конфигурации пересоздас�
 | Переменная | По умолчанию в examples |
 |---|---|
 | `MAP_POSTGIS_PARENT_INTERACTIVE_POLICY` | `regional-auto` |
-| `MAP_POSTGIS_PARENT_ZOOM` | `1,4,8,12,14,18` |
+| `MAP_POSTGIS_PARENT_ZOOM` | `1,4,8,12,14` |
 | `MAP_POSTGIS_STRICT_PARENT_ZOOM` | `14` |
 | `MAP_POSTGIS_STRICT_MIN_ZOOM` | `15` |
 | `MAP_POSTGIS_PARENT_MAX_ZOOM` | `22` |
 | `MAP_POSTGIS_PARENT_DISK_MAX_MIB` | `unlimited` |
 | `MAP_POSTGIS_EXACT_DISK_RESERVE_MIB` | `5120` МиБ свободного места |
+
+Для регионального профиля `MAP_POSTGIS_PARENT_ZOOM=1,4,8,12,14` задаёт начала
+диапазонов z1–3, z4–7, z8–11, z12–13, z14–22. На z0 сохраняется обычный
+кэш PNG и точных запросов при включённых соответствующих режимах. Для z0
+не создаётся единый мировой векторный блок. После успешного показа карты
+очередь в простое обрабатывает родительские блоки видимой области, включая
+слои, включающиеся позже в диапазоне. Обзорные блоки ограничены по размеру
+и используются только при полном покрытии запроса. Для изменения диапазонов
+измените список в окружении Compose и пересоздайте renderer. Для строгого
+режима начало диапазона z14 должно совпадать с `MAP_POSTGIS_STRICT_PARENT_ZOOM`.
+
+The regional profile uses `MAP_POSTGIS_PARENT_ZOOM=1,4,8,12,14` for z1–3,
+z4–7, z8–11, z12–13 and z14–22. At z0 the configured PNG and exact query
+caches still apply without a world-sized parent. Successful interactive
+renders enqueue visible ancestors for idle processing, including layers
+that become visible later in a band. Bounded overview volumes require
+complete query coverage. To customize bands, change the Compose environment
+and recreate the renderer. Keep the strict anchor in the configured list.
 
 Для другого родительского уровня задайте полосу в `MAP_POSTGIS_PARENT_ZOOM`,
 сам родитель в `MAP_POSTGIS_STRICT_PARENT_ZOOM`, а первый дочерний — в

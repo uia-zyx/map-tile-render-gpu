@@ -53,14 +53,14 @@ with tempfile.TemporaryDirectory() as work:
   proc=boot()
   try:
    assert [(r['min_zoom'],r['max_zoom']) for r in health()['bands']]==[(1,3),(4,7),(8,11),(12,13),(14,20)],health()
-   snapshots=[];starts={1,4,8,12,14}
+   snapshots=[]
    for z in range(1,21):
     before=stats();png=tile('base',z);assert alpha(png),z;after=stats()
-    assert after-before==(z in starts),(z,before,after,health())
+    assert after-before==(z==1),(z,before,after,health())
     snapshots.append(('base',z,png))
     if z==4:
      before=stats();assert not alpha(composite('latent',4));p=health()
-     assert stats()-before==1 and p['coverage']['complete'],p
+     assert stats()-before==2 and p['coverage']['complete'],p # explicit eager latent prefetch fills both canonical z4 sources
     if z in (6,7):
      before=stats();png=tile('latent',z);assert alpha(png) and stats()==before,(z,health())
      snapshots.append(('latent',z,png))
@@ -80,12 +80,12 @@ with tempfile.TemporaryDirectory() as work:
    # Cold-start disk is authoritative; hot RAM is populated only on use.
    proc.terminate();proc.wait(10);proc=boot();before=stats();assert health()['ram_entries']==0,health()
    for id,z,png in snapshots:assert tile(id,z)==png,(id,z,'cold disk PNG')
-   assert stats()==before and health()['loads_started']==0 and health()['disk']['hits']>=7,health()
+   assert stats()==before and health()['loads_started']==0 and health()['disk']['hits']>=4,health()
    # Exact SQL oracle, new process, no source parent or tile disk cache.
    proc.terminate();proc.wait(10);env['MAP_POSTGIS_PARENT_ZOOM']='off';proc=boot();before=stats()
    for id,z,png in snapshots:assert tile(id,z)==png,(id,z,'direct SQL PNG bytes')
    assert stats()-before==len(snapshots),(before,stats(),len(snapshots))
-   print('PARENT MULTIBAND PASS: z1–20 ordinary XYZ, five band fills; latent z6/7 zero SQL; dense parent rejected then complete split z18–20; cold restart zero SQL; all direct exact PNG bytes')
+   print('PARENT MULTIBAND PASS: z1–20 ordinary XYZ, one visible z1 fill + earlier covered ancestors reused across all bands; latent z4 prefetch and z6/7 zero SQL; dense parent rejected then complete split z18–20; cold restart zero SQL; all direct exact PNG bytes')
   finally:
    if proc.poll() is None:proc.terminate();proc.wait(10)
    log.seek(0)

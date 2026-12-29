@@ -576,11 +576,11 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
             e.message(),e.code(),e.retryable()).at("strict_parent",Some(&l.cfg.id)));
         if fresh||overview_bbox_area.is_some()||l.overlay.is_some(){return Err(failure(StrictParentError::Ineligible));}
         let generation=cache.generation.load(Ordering::Acquire);
-        let (j,at,block)=cache.parent.fetch_strict(app,idx,tile,bbox,key.selection.as_ref()).await.map_err(|e|failure(e))?;
+        let (j,at,block,reservation)=cache.parent.fetch_strict(app,idx,tile,bbox,key.selection.as_ref()).await.map_err(|e|failure(e))?;
         if cache.generation.load(Ordering::Acquire)!=generation||managed_regional_generation(l).is_none(){return Err(failure(StrictParentError::Unavailable));}
         if let Some(memo)=memo{memo.record_oldest_hit(at);memo.record_deadline(at,cache.parent.ttl());}
         super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"strict_parent_cache_hit");
-        return Ok(FetchedVector::parent(j,block,bbox,key.selection.clone(),identity.source,generation));
+        return Ok(if let Some(reservation)=reservation{FetchedVector::reserved(j,reservation)}else{FetchedVector::parent(j,block,bbox,key.selection.clone(),identity.source,generation)});
     }
     if fresh&&(cache.parent.enabled()||cache.parent.exact_enabled()){if cache.parent.invalidate(app,identity).await.is_err(){tracing::warn!(target: "map_tile_render_gpu::source_cache", "parent source refresh unavailable; exact online query retained");}}
     let connection=if memo.is_some(){app.layers.iter().position(|layer|layer.dsn.as_deref()==Some(dsn)).unwrap_or(idx)}else{idx};

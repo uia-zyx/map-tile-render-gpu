@@ -21,7 +21,7 @@ const DENSITY_COOLDOWN:Duration=Duration::from_secs(120);
 const BACKGROUND_ONE:Duration=Duration::from_millis(1500);
 // Bounded recent visible demand, not a bulk database warming job. A burst can
 // finish all distinct eligible layers after rendering traffic subsides.
-const BACKGROUND_PENDING:usize=8;
+const BACKGROUND_PENDING:usize=32;
 const BACKGROUND_ATTEMPTS:usize=64;
 // Separate bounded lane for already-rejected immediate child volumes. It
 // cannot consume the existing parent-refinement budget or extend the demand
@@ -85,6 +85,13 @@ impl Settings {
     fn for_source(mut self,managed:bool)->Self{if self.strict_managed_only&&!managed{self.strict=false;}self}
     fn strict_for(self,z:u8)->bool{self.strict&&z>=self.strict_min}
     fn requested_start(self,z:u8)->Option<u8>{if self.strict_for(z){(z<=self.max).then_some(self.strict_anchor)}else{self.start(z)}}
+    // Queue consumes the newest entry first. Offer coarse to fine and
+    // never descend from a visible tile or cross the strict anchor.
+    fn viewport(self,tile:Tile)->impl Iterator<Item=Tile>{
+        let top=self.requested_start(tile.z);
+        (self.parent..=top.unwrap_or(0)).filter(move |&z|self.is_start(z))
+            .filter_map(move |z|ancestor(tile,z))
+    }
     fn multiband(self)->bool{self.bands.count_ones()>1}
     fn is_start(self,z:u8)->bool{z<=self.max&&self.bands&(1u32<<z)!=0}
     fn start(self,z:u8)->Option<u8>{
@@ -312,8 +319,10 @@ fn read(block:&[u8],bbox:[f64;4],complete:bool,selection:Option<&sources::ZoomSe
 const PAGED_MAGIC:&[u8;6]=b"PGV001";
 const PAGED_MAX_PAGES:usize=32;
 const PAGED_MAX_BYTES:usize=64*MIB;
-const PAGED_CHILD_MAX_ROWS:usize=20_000;
-const PAGED_CHILD_MAX_BYTES:usize=32*MIB;
+// Existing normal scene/JSON path thresholds; larger exact selections use
+// the shared native large-render admission and never become a scene-cache entry.
+const PAGED_NORMAL_ROWS:usize=20_000;
+const PAGED_NORMAL_BYTES:usize=32*MIB;
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
 struct PagedEntry { bounds:[f64;4], rows:u32, bytes:u32, digest:[u8;32] }
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
@@ -375,6 +384,7 @@ impl Cooldowns{
 fn failure_reason(error:&anyhow::Error)->&'static str{match error.downcast_ref::<SourceFailure>().map(|e|e.0){Some(SourceFailureKind::FeatureBudget)=>"feature_budget",Some(SourceFailureKind::ConnectionUnavailable)=>"connection_unavailable",Some(SourceFailureKind::QueryTimeout)=>"query_timeout",Some(SourceFailureKind::MissingRelation)=>"missing_relation",Some(SourceFailureKind::InvalidFilter)=>"invalid_filter",_=>"unsupported_or_source_error"}}
 pub(super) struct ExactTicket{prefix:String,revision:u64,parent_revision:u64,name:String,managed:String,pub(super) ttl:Duration}
 struct BackgroundDemand{
+    ancestor_only:bool,
     app:Weak<super::App>,band:Tile,tile:Tile,requested:Instant,attempts:usize,visited:HashSet<Key>,exact_attempts:usize,exact_visited:HashSet<String>,
 }
 impl BackgroundDemand{
@@ -389,7 +399,10 @@ impl BackgroundQueue{
         self.pending.retain(|d|!d.expired());
         let mut merged=false;
         if let Some(i)=self.pending.iter().position(|d|d.same(&demand)){
-            let old=self.pending.remove(i).unwrap();demand.attempts=old.attempts;demand.visited=old.visited;demand.exact_attempts=old.exact_attempts;demand.exact_visited=old.exact_visited;merged=true;
+            let old=self.pending.remove(i).unwrap();
+            // A speculative ancestor must not erase a real child refinement.
+            if demand.ancestor_only&&!old.ancestor_only{demand.tile=old.tile;demand.ancestor_only=false;}
+            demand.attempts=old.attempts;demand.visited=old.visited;demand.exact_attempts=old.exact_attempts;demand.exact_visited=old.exact_visited;merged=true;
         }
         let dropped=self.pending.len()>=BACKGROUND_PENDING;
         if dropped{self.pending.pop_front();}
@@ -398,7 +411,9 @@ impl BackgroundQueue{
     fn resume(&mut self,mut demand:BackgroundDemand){
         if demand.expired(){return;}
         if let Some(i)=self.pending.iter().position(|d|d.same(&demand)){
-            let mut latest=self.pending.remove(i).unwrap();latest.attempts=latest.attempts.max(demand.attempts);latest.visited.extend(demand.visited.drain());latest.exact_attempts=latest.exact_attempts.max(demand.exact_attempts);let remaining=(BACKGROUND_EXACT_ATTEMPTS*4).saturating_sub(latest.exact_visited.len());latest.exact_visited.extend(demand.exact_visited.drain().take(remaining));
+            let mut latest=self.pending.remove(i).unwrap();
+            if latest.ancestor_only&&!demand.ancestor_only{latest.tile=demand.tile;latest.ancestor_only=false;}
+            latest.attempts=latest.attempts.max(demand.attempts);latest.visited.extend(demand.visited.drain());latest.exact_attempts=latest.exact_attempts.max(demand.exact_attempts);let remaining=(BACKGROUND_EXACT_ATTEMPTS*4).saturating_sub(latest.exact_visited.len());latest.exact_visited.extend(demand.exact_visited.drain().take(remaining));
             if !latest.expired(){self.pending.push_back(latest);}
         }else if self.pending.len()<BACKGROUND_PENDING{self.pending.push_front(demand);}
     }
@@ -427,6 +442,8 @@ impl StrictParentError{
     pub(super) fn message(self)->&'static str{match self{Self::Ineligible=>"Strict parent mode requires an immutable managed source and supported layer; no child SQL executed",Self::Uncovered=>"Configured parent or bounded internal shards cannot cover this query; no child SQL executed",Self::Dense=>"Parent and bounded internal shards exceed geometry capacity; simplify source or increase anchor zoom; no child SQL executed",Self::Ambiguous=>"Exact native membership cannot be proven from parent geometry; no child SQL executed",Self::Busy=>"Parent preparation queue is full; retry",Self::Timeout=>"Parent preparation deadline exceeded; retry",Self::Unavailable=>"Parent preparation failed or persistent cache unavailable; retry",Self::Cancelled=>"Parent preparation cancelled"}}
 }
 type StrictResult=Result<Arc<Vec<u8>>,StrictParentError>;
+pub(super) type StrictSelection=(GeoJson,Instant,Arc<Vec<u8>>,Option<Arc<sources::LargeTileBudget>>);
+fn budget_failure(e:sources::LargeParentBudgetError)->StrictParentError{match e{sources::LargeParentBudgetError::Dense=>StrictParentError::Dense,sources::LargeParentBudgetError::Busy=>StrictParentError::Busy}}
 struct StrictFlight{result:tokio::sync::watch::Sender<Option<StrictResult>>}
 impl StrictFlight{fn new()->Self{let(result,_)=tokio::sync::watch::channel(None);Self{result}}}
 fn strict_trace()->bool{std::env::var("MAP_POSTGIS_PARENT_TRACE").as_deref()==Ok("1")}
@@ -618,6 +635,28 @@ impl ParentCache{
         out.ready=out.query.clone();let extra=MANAGED_READY_KEYS.saturating_sub(out.ready.len());out.ready.extend(wider.into_iter().take(extra));
         self.managed_shard_candidates.fetch_add(out.ready.len() as u64,Ordering::Relaxed);out
     }
+    /// Deterministic complete configured-parent volumes for lower managed
+    /// demand. Keep source/filter/epoch/revision/tolerance identical, prefer
+    /// the nearest eligible configured ancestor and minimum covering halo.
+    /// No directory scan; each configured start has at most six variants.
+    fn managed_demand_keys(&self,app:&Shared,idx:usize,c:Settings,tile:Tile,key:&Key,bbox:[f64;4])->Vec<Key>{
+        let Some(identity)=app.source_identities[idx]else{return Vec::new()};
+        let epoch=app.source_cache.source_epoch();let mut out=Vec::new();
+        for z in (c.parent..=key.parent.z).rev().filter(|z|c.is_start(*z)){
+            if z!=key.parent.z&&key.simplification.is_some(){continue;}
+            let Some(parent)=ancestor(tile,z)else{continue;};
+            let mut previous=None;
+            for padding in [c.padding(z,false),128,256,512,1024,1200]{
+                if previous.is_some_and(|p|padding<=p){continue;}previous=Some(padding);
+                if !contains(parent.lonlat_bounds(f64::from(padding)),bbox){continue;}
+                let mut name=parent_vector_disk::block_name_variant(&key.prefix,&identity.filter,&epoch,key.revision,parent,padding,key.simplification);
+                name.truncate(name.len()-4);name.push_str(".managed.bin");
+                out.push(Key{prefix:key.prefix.clone(),name,revision:key.revision,parent,padding,simplification:key.simplification});
+                if out.len()>=REGION_KEYS{return out;}
+            }
+        }
+        out
+    }
     async fn density_rejected(&self,key:&Key)->bool{
         let Some(disk)=self.disk.as_ref().filter(|d|d.managed_unlimited())else{return false;};
         let Some(name)=parent_vector_disk::density_marker_name(&key.prefix,&key.name)else{return false;};
@@ -788,7 +827,7 @@ impl ParentCache{
         if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&l.cfg.id),parent_zoom=base.parent.z,padding=base.padding,pages=manifest_data.pages.len(),rows=manifest_data.pages.iter().map(|p|u64::from(p.rows)).sum::<u64>(),bytes=manifest_data.pages.iter().map(|p|u64::from(p.bytes)).sum::<u64>(),"strict_parent_paged_published");}
         Some(result)
     }
-    async fn selected_paged(&self,key:&Key,raw:Arc<Vec<u8>>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>,_tile_zoom:u8)->Result<(GeoJson,Instant,Arc<Vec<u8>>),StrictParentError>{
+    async fn selected_paged(&self,key:&Key,raw:Arc<Vec<u8>>,bbox:[f64;4],selection:Option<&sources::ZoomSelection>,_tile_zoom:u8)->Result<StrictSelection,StrictParentError>{
         if !contains(key.bbox(),bbox){return Err(StrictParentError::Uncovered);}
         let m=parse_paged_manifest(&raw).ok_or(StrictParentError::Unavailable)?;
         let at=parent_vector_disk::source_timestamp(&raw).ok_or(StrictParentError::Unavailable)?;
@@ -800,10 +839,14 @@ impl ParentCache{
         // Only native-envelope candidate pages are loaded/decompressed.
         if disk.indexed_candidates(&key.prefix,key.revision,names.iter().map(String::as_str)).len()!=names.len(){return Err(StrictParentError::Unavailable);}
         let mut rows=Vec::new();let mut bytes=0usize;let mut proofs=0usize;let mut read_pages=0usize;
+        let mut reservation=sources::LargeParentReservation::new();
         let trace=strict_trace();let mut disk_time=Duration::ZERO;let mut verify_time=Duration::ZERO;let mut selection_time=Duration::ZERO;let mut read_bytes=0usize;let mut packed_pages=0usize;
         for (page,name) in m.pages.iter().zip(names){
             let a=page.bounds;
             if !complete&&(a[0]>b[2]+e||a[2]<b[0]-e||a[1]>b[3]+e||a[3]<b[1]-e){continue;}
+            if let Err(e)=reservation.begin_page(bytes,rows.len(),page.bytes as usize,page.rows as usize){
+                let error=budget_failure(e);if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),parent_zoom=key.parent.z,selected_rows=rows.len(),selected_bytes=bytes,page_bytes=page.bytes,reserved_mib=reservation.mib(),reason=error.code(),"strict_parent_selected_budget");}return Err(error);
+            }
             // Only selective native-envelope requests benefit from an
             // indexed sidecar. Broad queries retain raw sequential reads.
             // A sidecar is optional, never a reason to run child SQL.
@@ -840,24 +883,30 @@ impl ParentCache{
                 (owned,n,block.len())
             };
             proofs=proofs.saturating_add(n);read_pages+=1;read_bytes=read_bytes.saturating_add(read_size);
-            for (encoded,feature) in selected{
-                bytes=bytes.checked_add(encoded.len()).ok_or(StrictParentError::Dense)?;
-                if rows.len()>=PAGED_CHILD_MAX_ROWS||bytes>PAGED_CHILD_MAX_BYTES{return Err(StrictParentError::Dense);}
-                rows.push((encoded,feature));
+            let selected_bytes=selected.iter().try_fold(0usize,|sum,(encoded,_)|sum.checked_add(encoded.len())).ok_or(StrictParentError::Dense)?;
+            let next_bytes=bytes.checked_add(selected_bytes).ok_or(StrictParentError::Dense)?;
+            let next_rows=rows.len().checked_add(selected.len()).ok_or(StrictParentError::Dense)?;
+            // Whole-page scratch is already reserved; converting to retained
+            // budget before moving rows guarantees no retained over-admission.
+            if let Err(e)=reservation.retain(next_bytes,next_rows){
+                let error=budget_failure(e);if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),parent_zoom=key.parent.z,selected_rows=next_rows,selected_bytes=next_bytes,reserved_mib=reservation.mib(),reason=error.code(),"strict_parent_selected_budget");}return Err(error);
             }
+            bytes=next_bytes;rows.extend(selected);
         }
         // Every source row belongs to exactly one cursor page. Do not
         // deduplicate identical legitimate rows; canonical global sort is
         // bit-identical to the ordinary full-source path.
         let tick=trace.then(Instant::now);rows.sort_unstable_by(|a,b|a.0.cmp(&b.0));
         let order_time=tick.map(|t|t.elapsed()).unwrap_or_default();
+        let selected_rows=rows.len();let reserved_mib=reservation.mib();
         let j=GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:rows.into_iter().map(|(_,f)|f).collect(),foreign_members:None});
+        let budget=if selected_rows>PAGED_NORMAL_ROWS||bytes>PAGED_NORMAL_BYTES{Some(reservation.finish().map_err(budget_failure)?)}else{None};
         let age=self.ready(key,&raw,None).ok_or(StrictParentError::Unavailable)?;
         self.geometry_proofs.fetch_add(proofs as u64,Ordering::Relaxed);self.hits.fetch_add(1,Ordering::Relaxed);
-        if trace{tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),parent_zoom=key.parent.z,padding=key.padding,pages=m.pages.len(),read_pages,packed_pages,bytes,read_bytes,disk_ms=super::observability::milliseconds(disk_time),verify_ms=super::observability::milliseconds(verify_time),selection_ms=super::observability::milliseconds(selection_time),order_ms=super::observability::milliseconds(order_time),"strict_parent_paged_selected");}
-        Ok((j,age,raw))
+        if trace{tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),parent_zoom=key.parent.z,padding=key.padding,pages=m.pages.len(),read_pages,packed_pages,selected_rows,reserved_mib,bytes,read_bytes,disk_ms=super::observability::milliseconds(disk_time),verify_ms=super::observability::milliseconds(verify_time),selection_ms=super::observability::milliseconds(selection_time),order_ms=super::observability::milliseconds(order_time),"strict_parent_paged_selected");}
+        Ok((j,age,raw,budget))
     }
-    async fn ready_paged(&self,base:&[Key],bbox:[f64;4],selection:Option<&sources::ZoomSelection>,tile_zoom:u8)->Option<Result<(GeoJson,Instant,Arc<Vec<u8>>),StrictParentError>>{
+    async fn ready_paged(&self,base:&[Key],bbox:[f64;4],selection:Option<&sources::ZoomSelection>,tile_zoom:u8)->Option<Result<StrictSelection,StrictParentError>>{
         let keys=base.iter().filter_map(paged_manifest_key).collect::<Vec<_>>();let first=keys.first()?;let disk=self.disk.as_ref()?;
         let names=disk.indexed_candidates(&first.prefix,first.revision,keys.iter().map(|k|k.name.as_str()));
         for key in keys.iter().filter(|k|names.contains(&k.name.as_str())).take(REGION_READS){
@@ -883,7 +932,7 @@ impl ParentCache{
             let app=app.clone();let key=key.clone();let flight=flight.clone();let paged_base=paged_base.cloned();
             let request_id=super::observability::request_id();
             self.strict_builds.fetch_add(1,Ordering::Relaxed);
-            tokio::spawn(async move{
+            tokio::spawn(super::observability::inherited(async move{
                 let p=&app.source_cache.parent;
                 let start=Instant::now();
                 let result=async{
@@ -897,7 +946,7 @@ impl ParentCache{
                 }.await;
                 if strict_trace(){if let Err(e)=&result{tracing::debug!(target:super::observability::TARGET,request_id,parent_zoom=key.parent.z,key_id=super::observability::opaque_cache_key(&key),elapsed_ms=super::observability::milliseconds(start.elapsed()),reason=e.code(),"strict_parent_build_failed");}}
                 flight.result.send_replace(Some(result));
-            });
+            }));
         }else{self.strict_joined.fetch_add(1,Ordering::Relaxed);}
         loop{let snapshot={rx.borrow().clone()};if let Some(result)=snapshot{return result;}rx.changed().await.map_err(|_|StrictParentError::Unavailable)?;}
     }
@@ -913,7 +962,7 @@ impl ParentCache{
             Key{prefix:key.prefix.clone(),name,revision:key.revision,parent:key.parent,padding,simplification:key.simplification}
         }).collect()
     }
-    pub(super) async fn fetch_strict(&self,app:&Shared,idx:usize,tile:Tile,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Result<(GeoJson,Instant,Arc<Vec<u8>>),StrictParentError>{
+    pub(super) async fn fetch_strict(&self,app:&Shared,idx:usize,tile:Tile,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Result<StrictSelection,StrictParentError>{
         let start=Instant::now();
         let result=async{
             self.config.filter(|c|c.strict_for(tile.z)).ok_or(StrictParentError::Ineligible)?;
@@ -922,11 +971,20 @@ impl ParentCache{
             if !key.name.ends_with(".managed.bin")||key.simplification.is_some(){return Err(StrictParentError::Ineligible);}
             if !contains(key.bbox(),bbox){return Err(StrictParentError::Uncovered);}
             if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&app.layers[idx].cfg.id),tile_zoom=tile.z,parent_zoom=key.parent.z,parent_x=key.parent.x,parent_y=key.parent.y,key_id=super::observability::opaque_cache_key(&key),"strict_parent_lookup");}
-            // If cold, query the configured logical anchor first, without
-            // scanning a page of absent internal guesses. Durable density
-            // evidence is the only permission to refine this source.
+            // An already persisted covering block must win even if the
+            // larger halo would time out or has no density marker. No SQL
+            // is attempted before checking exact ready candidates.
+            if let Some(raw)=self.lookup(&key).await{return self.selected(&key,raw,bbox,selection,false).map(|(j,at,b)|(j,at,b,None)).ok_or(StrictParentError::Ambiguous);}
+            let compact=self.strict_compact(app,idx,&key,bbox);
+            let (existing,complete)=self.managed_ready(&compact,bbox,selection,true).await;
+            if let Some((j,at,b))=existing{return Ok((j,at,b,None));}
+            let mut paged=compact.clone();paged.push(key.clone());
+            if let Some(result)=self.ready_paged(&paged,bbox,selection,tile.z).await{return result;}
+            if complete{return Err(StrictParentError::Ambiguous);}
+            // True cold miss: the persisted logical anchor remains mandatory.
+            // Recheck the full key inside the coalesced build to catch races.
             match self.strict_obtain(app,idx,&key).await{
-                Ok(raw)=>return self.selected(&key,raw,bbox,selection,false).ok_or(StrictParentError::Ambiguous),
+                Ok(raw)=>return self.selected(&key,raw,bbox,selection,false).map(|(j,at,b)|(j,at,b,None)).ok_or(StrictParentError::Ambiguous),
                 Err(StrictParentError::Dense)=>{},
                 Err(e)=>return Err(e),
             }
@@ -937,7 +995,7 @@ impl ParentCache{
             // halo is dense, all larger variants would also be dense.
             let compact=self.strict_compact(app,idx,&key,bbox);
             let (existing,complete)=self.managed_ready(&compact,bbox,selection,true).await;
-            if let Some(v)=existing{return Ok(v);}if complete{return Err(StrictParentError::Ambiguous);}
+            if let Some((j,at,b))=existing{return Ok((j,at,b,None));}if complete{return Err(StrictParentError::Ambiguous);}
             // Check complete paged variants across the same anchor before
             // any new compact SQL. A z15 page set can serve z16–22 safely.
             let mut paged=compact.clone();paged.push(key.clone());
@@ -945,7 +1003,7 @@ impl ParentCache{
             if let Some(shard)=compact.first(){
                 if strict_trace(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&app.layers[idx].cfg.id),tile_zoom=tile.z,parent_zoom=shard.parent.z,padding=shard.padding,key_id=super::observability::opaque_cache_key(shard),"strict_parent_compact");}
                 match self.strict_obtain(app,idx,shard).await{
-                    Ok(raw)=>return self.selected(shard,raw,bbox,selection,true).ok_or(StrictParentError::Ambiguous),
+                    Ok(raw)=>return self.selected(shard,raw,bbox,selection,true).map(|(j,at,b)|(j,at,b,None)).ok_or(StrictParentError::Ambiguous),
                     Err(StrictParentError::Dense)=>{},
                     Err(e)=>return Err(e),
                 }
@@ -963,13 +1021,13 @@ impl ParentCache{
             let splits=self.managed_splits(app,idx,tile,&key,bbox);
             let ready=splits.ready.iter().filter(|k|k.parent.z<tile.z).cloned().collect::<Vec<_>>();
             let (existing,complete)=self.managed_ready(&ready,bbox,selection,true).await;
-            if let Some(v)=existing{return Ok(v);}if complete{return Err(StrictParentError::Ambiguous);}
+            if let Some((j,at,b))=existing{return Ok((j,at,b,None));}if complete{return Err(StrictParentError::Ambiguous);}
             // Only deterministic coarser INTERNAL covering subdivisions.
             // Never execute the requested child SQL or concatenate partial
             // coverage. Every selected complete block proves original rows.
             for shard in splits.query.into_iter().filter(|k|k.parent.z<tile.z&&contains(k.bbox(),bbox)).take(3){
                 match self.strict_obtain(app,idx,&shard).await{
-                    Ok(raw)=>return self.selected(&shard,raw,bbox,selection,true).ok_or(StrictParentError::Ambiguous),
+                    Ok(raw)=>return self.selected(&shard,raw,bbox,selection,true).map(|(j,at,b)|(j,at,b,None)).ok_or(StrictParentError::Ambiguous),
                     Err(StrictParentError::Dense)=>{},
                     Err(e)=>return Err(e),
                 }
@@ -983,7 +1041,12 @@ impl ParentCache{
     pub(super) async fn fetch(&self,app:&Shared,idx:usize,tile:Tile,bbox:[f64;4],selection:Option<&sources::ZoomSelection>)->Option<(GeoJson,Instant,Arc<Vec<u8>>)>{
         let c=self.config?.for_source(super::source_cache::managed_regional_source(&app.layers[idx]).is_some());
         let key=self.key(app,idx,tile)?;
-        if c.background||super::admission::is_prefetch(){
+        // Stock regional (or explicit strict) managed sources must start
+        // their eligible lower-band work on the visible demand, not query
+        // an exact child and then repeat a parent probe in the idle lane.
+        // Explicit background policy and speculative requests stay read-only.
+        let demand_managed=c.strict&&!c.strict_for(tile.z)&&key.name.ends_with(".managed.bin")&&!super::admission::is_prefetch();
+        if (c.background&&!demand_managed)||super::admission::is_prefetch(){
             // Background-policy foreground and speculative PNG paths never
             // start additional speculative parent SQL. A ready raw
             // block can still answer the exact native membership query.
@@ -1006,8 +1069,28 @@ impl ParentCache{
             let (ready,complete)=self.managed_ready(&managed_splits.ready,bbox,selection,true).await;
             if ready.is_some(){return ready;}
             let split=self.split_key(app,idx,tile);
+            let demand_keys=if demand_managed{self.managed_demand_keys(app,idx,c,tile,&key,bbox)}else{Vec::new()};
+            if demand_managed{
+                let (ready,demand_complete)=self.managed_ready(&demand_keys,bbox,selection,true).await;
+                if ready.is_some(){return ready;}
+                if demand_complete{self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
+            }
             if let Some(value)=self.reuse_regions(app,idx,c,tile,&key,split.as_ref(),bbox,selection).await{return Some(value);}
             if complete||primary_complete{self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
+            if demand_managed{
+                // One nearest covering configured parent, smallest eligible
+                // halo. The existing native budget, cooldown and deadline
+                // remain hard; no child SQL on the successful persisted path.
+                if let Some(parent)=demand_keys.first(){
+                    let deadline=(parent.parent.z<14).then(||tokio::time::Instant::now()+COARSE_PROBE_BUDGET);
+                    if let Some(block)=self.probe(app,idx,parent,deadline).await{
+                        let value=self.selected(parent,block,bbox,selection,parent!=&key);
+                        if value.is_some(){tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),parent_zoom=parent.parent.z,padding=parent.padding,"parent_demand_served");}
+                        return value;
+                    }
+                }
+                self.fallback.fetch_add(1,Ordering::Relaxed);return None;
+            }
             if !covered&&managed_splits.query.is_empty(){self.uncovered_fallbacks.fetch_add(1,Ordering::Relaxed);self.fallback.fetch_add(1,Ordering::Relaxed);return None;}
             let deadline=(key.parent.z<14).then(||tokio::time::Instant::now()+COARSE_PROBE_BUDGET);
             if covered{if let Some(block)=self.probe(app,idx,&key,deadline).await{return self.selected(&key,block,bbox,selection,false);}}
@@ -1033,14 +1116,16 @@ impl ParentCache{
         }
         let covered=contains(key.bbox(),bbox);
         let split=self.split_key(app,idx,tile).filter(|k|contains(k.bbox(),bbox));
+        // Prefer complete persisted coverage before any database probe,
+        // including earlier configured bands and neighboring proven halos.
+        // A missing/uncovered current band is not evidence that an older
+        // covering ancestor is absent.
+        if covered{if let Some(block)=self.lookup(&key).await{return self.selected(&key,block,bbox,selection,false);}}
+        if let Some(split)=&split{if let Some(block)=self.lookup(split).await{return self.selected(split,block,bbox,selection,true);}}
+        if let Some(value)=self.reuse_regions(app,idx,c,tile,&key,split.as_ref(),bbox,selection).await{return Some(value);}
         if !covered&&split.is_none(){
             self.uncovered_fallbacks.fetch_add(1,Ordering::Relaxed);self.fallback.fetch_add(1,Ordering::Relaxed);return None;
         }
-        // Prefer a complete previously persisted coarse block, then an already
-        // complete subdivision. Do not retry a dense ancestor before reusing
-        // valid split data, even after its rejection cooldown expires.
-        if covered{if let Some(block)=self.lookup(&key).await{return self.selected(&key,block,bbox,selection,false);}}
-        if let Some(split)=&split{if let Some(block)=self.lookup(split).await{return self.selected(split,block,bbox,selection,true);}}
         let deadline=(key.parent.z<14).then(||tokio::time::Instant::now()+COARSE_PROBE_BUDGET);
         if covered{
             if let Some(block)=self.probe(app,idx,&key,deadline).await{return self.selected(&key,block,bbox,selection,false);}
@@ -1066,17 +1151,25 @@ impl ParentCache{
     /// paint (including PNG hits). No admission lease or SQL on this path.
     pub(super) fn schedule_background(app:&Shared,tile:Tile){
         let parent=&app.source_cache.parent;let Some(c)=parent.config.filter(|c|c.background)else{return};
-        if tile.is_metatile()||c.strict_for(tile.z)||!super::admission::is_interactive_render()||!parent.affects_render(app){return;}
-        let Some(band)=c.start(tile.z).and_then(|z|ancestor(tile,z))else{return};
+        if tile.is_metatile()||!super::admission::is_interactive_render()||!parent.affects_render(app){return;}
+        let Some(band)=c.requested_start(tile.z).and_then(|z|ancestor(tile,z))else{return};
         let owner=Arc::as_ptr(app) as usize;
         let current=parent.coverage_owner.load(Ordering::Relaxed);
         if current!=0&&current!=owner{return;}
         *parent.background_target.lock().unwrap()=Some((owner,band));
-        let demand=BackgroundDemand{app:Arc::downgrade(app),band,tile,requested:Instant::now(),attempts:0,visited:HashSet::new(),exact_attempts:0,exact_visited:HashSet::new()};
-        let mut queue=background_queue().lock().unwrap();let(merged,dropped)=queue.offer(demand);
-        parent.background_enqueued.fetch_add(1,Ordering::Relaxed);
-        if merged{parent.background_coalesced.fetch_add(1,Ordering::Relaxed);}
-        if dropped{parent.background_evicted.fetch_add(1,Ordering::Relaxed);}
+        let mut queue=background_queue().lock().unwrap();
+        for region in c.viewport(tile){
+            let ancestor_only=region!=band;
+            let demand=BackgroundDemand{
+                app:Arc::downgrade(app),band:region,ancestor_only,
+                tile:if ancestor_only{region}else{tile},requested:Instant::now(),
+                attempts:0,visited:HashSet::new(),exact_attempts:0,exact_visited:HashSet::new(),
+            };
+            let(merged,dropped)=queue.offer(demand);
+            parent.background_enqueued.fetch_add(1,Ordering::Relaxed);
+            if merged{parent.background_coalesced.fetch_add(1,Ordering::Relaxed);}
+            if dropped{parent.background_evicted.fetch_add(1,Ordering::Relaxed);}
+        }
         if queue.running{return;}queue.running=true;queue.generation=queue.generation.wrapping_add(1);let generation=queue.generation;drop(queue);
         tokio::spawn(Self::drain_background(BackgroundWorkerGuard(generation)));
     }
@@ -1200,9 +1293,39 @@ impl ParentCache{
             if self.coverage_owner.load(Ordering::Relaxed)!=owner{return BackgroundStep::Done;}
             if !super::admission::background_idle(){return BackgroundStep::Retry;}
             let Some(coarse)=row.key.as_ref()else{continue;};
-            let candidate=if coarse.name.ends_with(".managed.bin"){
+            let candidate=if demand.ancestor_only{
+                // One bounded managed volume per signature. Refinements
+                // and exact children require actual demand in this band.
+                if !coarse.name.ends_with(".managed.bin")||row.status=="ready"{continue;}
+                // Match the exact foreground halo at regional scales. Keep
+                // overview probes bounded even for very wide styles.
+                if c.strict&&band.z>=8{
+                    let requested=super::source_cache::saved_composite_bbox(&app.layers[*idx].cfg.style,band);
+                    let keys=self.managed_demand_keys(app,*idx,c,band,coarse,requested);
+                    let Some(key)=keys.first().filter(|k|k.parent==band)else{continue;};
+                    if self.managed_ready(&keys,requested,None,false).await.1{continue;}
+                    key.clone()
+                }else{
+                    if self.lookup(coarse).await.is_some(){continue;}
+                    coarse.clone()
+                }
+            }else if c.strict&&band.z==c.strict_anchor&&coarse.name.ends_with(".managed.bin"){
+                // Only a same-anchor volume can satisfy future strict children.
+                // Keep speculative work out of the dense recovery path.
+                if row.status=="ready"||self.lookup(coarse).await.is_some()||self.density_rejected(coarse).await{continue;}
+                coarse.clone()
+            }else if coarse.name.ends_with(".managed.bin"){
                 let bbox=tile.lonlat_bounds(PADDING);let covered=contains(coarse.bbox(),bbox);
                 if row.status=="ready"&&covered{continue;}
+                // A lower managed foreground demand may have persisted a
+                // wider same-band or earlier complete covering parent.
+                // Do not schedule a redundant canonical probe for that exact
+                // viewport. This is coverage-only, not a new ready row.
+                if c.strict&&!c.strict_for(tile.z){
+                    let requested=super::source_cache::saved_composite_bbox(&app.layers[*idx].cfg.style,tile);
+                    let keys=self.managed_demand_keys(app,*idx,c,tile,coarse,requested);
+                    if self.managed_ready(&keys,requested,None,false).await.1{continue;}
+                }
                 // Earlier detailed bands can already cover the entire
                 // current parent including its halo. Avoid a redundant
                 // speculative query; this is not a new complete row.
@@ -1411,13 +1534,33 @@ impl ParentCache{
         assert!(c.ready_paged(&[base.clone()],bbox,None,20).await.is_none());
         let mut published=at.to_le_bytes().to_vec();published.extend(PAGED_MAGIC);published.extend(serde_json::to_vec(&PagedManifest{tag,pages:vec![entry.clone(),entry]}).unwrap());
         let published=Arc::new(published);assert!(disk.store(prefix.clone(),0,manifest.name.clone(),published.clone()).await);
-        let(j,_,_)=c.ready_paged(&[base],bbox,None,20).await.unwrap().unwrap();let GeoJson::FeatureCollection(features)=j else{panic!()};assert_eq!(features.features.len(),2);assert_eq!(feature_bytes(&features.features[0]),feature_bytes(&features.features[1]));
+        let(j,_,_,_)=c.ready_paged(&[base],bbox,None,20).await.unwrap().unwrap();let GeoJson::FeatureCollection(features)=j else{panic!()};assert_eq!(features.features.len(),2);assert_eq!(feature_bytes(&features.features[0]),feature_bytes(&features.features[1]));
         // A valid but replaced page under the same ordinal has a mismatched
         // manifest digest. Neither the old nor an incomplete union may serve.
         let page=parent_vector_disk::page_payload_name(&prefix,&manifest.name,0).unwrap();
         assert!(disk.store(prefix.clone(),0,page,Arc::new(build(data("replacement"),at).unwrap())).await);
         assert!(matches!(c.selected_paged(&manifest,published.clone(),bbox,None,20).await,Err(StrictParentError::Unavailable)));
         assert!(disk.refresh(prefix).await.is_ok());assert!(c.selected_paged(&manifest,published,bbox,None,20).await.is_err());
+    }
+    #[tokio::test]
+    async fn dense_paged_selection_preserves_all_rows_and_holds_native_reservation(){
+        let dir=tempfile::tempdir().unwrap();
+        let disk=ParentDisk::test_open(dir.path().join("dense-pages"),u64::MAX,Duration::from_secs(30));
+        let c=ParentCache::new(CacheBudget::new(16*MIB),Some(Settings::parse("14",22,Duration::from_secs(30)).unwrap()),Some(disk.clone()),None);
+        let tile=Tile::new(14,9904,5245).unwrap();let prefix=parent_vector_disk::source_prefix(Some("dense-pages"),&[94;32]);
+        let mut base=key(prefix.clone(),1,0,tile);base.name.truncate(base.name.len()-4);base.name.push_str(".managed.bin");
+        let manifest=paged_manifest_key(&base).unwrap();let bbox=tile.lonlat_bounds(0.);
+        let xy=[(bbox[0]+bbox[2])/2.,(bbox[1]+bbox[3])/2.];let at=parent_vector_disk::now_ms().unwrap();
+        let feature:Feature=serde_json::from_value(serde_json::json!({"type":"Feature","properties":{"label":"same"},"geometry":{"type":"Point","coordinates":xy},"_native_bounds":[xy[0],xy[1],xy[0],xy[1]],"_native_valid":true,"_native_ewkb":null})).unwrap();
+        let data=sources::PostgisTileData{geojson:GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:vec![feature;7001],foreign_members:None}),bytes:Vec::new(),native_srid:4326,native_geos:None,cacheable:true,large_budget:None};
+        let raw=Arc::new(build(data,at).unwrap());let(tag,entry)=page_entry(&raw).unwrap();
+        for i in 0..3{let page=parent_vector_disk::page_payload_name(&prefix,&manifest.name,i).unwrap();assert!(disk.store(prefix.clone(),0,page,raw.clone()).await);}
+        let mut published=at.to_le_bytes().to_vec();published.extend(PAGED_MAGIC);published.extend(serde_json::to_vec(&PagedManifest{tag,pages:vec![entry.clone(),entry.clone(),entry]}).unwrap());
+        let published=Arc::new(published);assert!(disk.store(prefix.clone(),0,manifest.name.clone(),published.clone()).await);
+        let(j,_,_,guard)=c.selected_paged(&manifest,published,bbox,None,15).await.unwrap();
+        assert!(guard.is_some(),"large child must carry reservation into native scene");
+        let GeoJson::FeatureCollection(features)=j else{panic!()};assert_eq!(features.features.len(),21_003);
+        assert!(features.features.iter().all(|f| f.properties.as_ref().and_then(|p|p.get("label")).and_then(|v|v.as_str())==Some("same")));
     }
     #[cfg(feature="packed-parent-cache")]
     #[test]
@@ -1550,6 +1693,19 @@ impl ParentCache{
         assert!(!disk.indexed_source(&prefix,0));
         assert!(cache.reuse_ready(&list,bounds,None).await.is_none());
         println!("READY REGION PASS: persisted earlier band cold {:.2}ms warm {:.2}ms, native PNG exact, no SQL; filtered, expired and invalidated entries rejected",cold.as_secs_f64()*1000.,warm.as_secs_f64()*1000.);
+    }
+    #[test]fn viewport_uses_visible_ancestors_only(){
+        let mut c=Settings::parse("1,4,8,12,14,18",22,Duration::from_secs(300)).unwrap();
+        c.strict=true;
+        for z in [8,12,14,15,17,18,20,22]{
+            let t=Tile::new(z,(1<<z)-1,0).unwrap();
+            let bands=c.viewport(t).collect::<Vec<_>>();
+            let expected=[1,4,8,12,14].into_iter().filter(|&v|v<=z)
+                .map(|v|Tile::new(v,(1<<v)-1,0).unwrap()).collect::<Vec<_>>();
+            assert_eq!(bands,expected);
+        }
+        c.strict=false;
+        assert_eq!(c.viewport(Tile::new(22,0,0).unwrap()).last().unwrap().z,18);
     }
     #[test]fn multiband_identity_and_coverage(){
         let c=Settings::parse("1,4,8,12,14",20,Duration::from_secs(300)).unwrap();
