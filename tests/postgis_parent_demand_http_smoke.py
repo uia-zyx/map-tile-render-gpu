@@ -93,6 +93,10 @@ try:
     # Strict cold must stream one complete parent, including an authoritative
     # empty result. A ready manifest (even zero pages) survives process restart.
     create('empty-demand','missing-native-id')
+    # Populate unrelated configured overview ancestors before measuring the
+    # strict z14 cold query. Lower-band idle warmup is an independent policy.
+    _,empty_lower=render('empty-demand',13);assert not alpha(empty_lower)
+    time.sleep(2.0)
     before=stats();rid,empty=render('empty-demand',18)
     assert not alpha(empty) and stats()==before+1,('empty parent one SQL',stats(),before)
     e=[f for f in events() if f.get('request_id')==rid]
@@ -109,6 +113,7 @@ try:
      before=stats();rid,neighbor=render('warm-demand',18,qx,y)
      assert stats()==before,('warm z18 parent SQL',stats(),before)
      snapshots.append(('warm-demand',18,qx,y,neighbor))
+    before=stats();time.sleep(2.0);assert stats()==before,('duplicate strict manifest idle SQL',before,stats())
     stop(p);p=boot();before=stats()
     for name,z,x,y,png in snapshots:assert render(name,z,x,y)[1]==png,(name,z,'cold disk PNG')
     time.sleep(2.0);assert stats()==before and health('warm-demand')['loads_started']==0 and health('cold-demand')['loads_started']==0

@@ -826,11 +826,13 @@ impl ParentCache{
     /// unbounded orphan directory. Until the final manifest exists, none of
     /// these pages is an admissible cached parent.
     async fn obtain_paged(&self,app:&Shared,idx:usize,base:&Key,manifest:&Key)->Option<Arc<Vec<u8>>>{
-        if let Some(raw)=self.lookup(manifest).await{return Some(raw);}
+        let l=&app.layers[idx];let generation=super::source_cache::managed_regional_generation(l)?;
+        let current=||super::source_cache::managed_regional_generation(l).as_deref()==Some(generation.as_str());
+        if let Some(raw)=self.lookup(manifest).await{return current().then_some(raw);}
         let lock=self.join(manifest);let _guard=lock.lock().await;
-        if let Some(raw)=self.lookup(manifest).await{return Some(raw);}
-        let disk=self.disk.as_ref()?.clone();let l=&app.layers[idx];let binding=l.catalog_leaf.as_ref()?;
-        let generation=super::source_cache::managed_regional_generation(l)?;
+        if let Some(raw)=self.lookup(manifest).await{return current().then_some(raw);}
+        if self.cooled(manifest)||self.density_rejected(manifest).await||!current(){return None;}
+        let disk=self.disk.as_ref()?.clone();let binding=l.catalog_leaf.as_ref()?;
         if disk.revision(&manifest.prefix)?!=manifest.revision||base.simplification.is_some(){return None;}
         let dsn=l.dsn.as_deref()?;let at=parent_vector_disk::now_ms()?;
         let pages=Arc::new(Mutex::new((None::<u8>,Vec::<PagedEntry>::new(),0usize)));
@@ -1379,6 +1381,13 @@ impl ParentCache{
                 // Only a same-anchor volume can satisfy future strict children.
                 // Keep speculative work out of the dense recovery path.
                 if row.status=="ready"||self.lookup(coarse).await.is_some()||self.density_rejected(coarse).await{continue;}
+                // Foreground strict and latent idle sources share the same
+                // canonical durable paged identity and the same join lock.
+                // A verified manifest (including zero pages) is sufficient
+                // to suppress speculative duplicate SQL, not to serve pixels:
+                // actual selection still validates every relevant page.
+                let Some(manifest)=paged_manifest_key(coarse)else{continue;};
+                if self.lookup(&manifest).await.is_some_and(|raw|parse_paged_manifest(&raw).is_some())||self.cooled(&manifest)||self.density_rejected(&manifest).await{continue;}
                 coarse.clone()
             }else if coarse.name.ends_with(".managed.bin"){
                 let bbox=tile.lonlat_bounds(PADDING);let covered=contains(coarse.bbox(),bbox);
@@ -1460,14 +1469,15 @@ impl ParentCache{
             let started=Instant::now();
             // Foreground preempts in at most one poll interval. No speculative
             // output becomes ready until the disk write and revision fence pass.
+            let manifest=if c.strict&&band.z==c.strict_anchor&&candidate.parent.z==c.strict_anchor&&candidate.name.ends_with(".managed.bin")&&candidate.simplification.is_none(){paged_manifest_key(&candidate)}else{None};
             let result=tokio::select!{biased;
                 _=async{loop{if !super::admission::background_idle(){break;}tokio::time::sleep(BACKGROUND_POLL).await;}}=>None,
-                result=tokio::time::timeout(BACKGROUND_ONE,self.obtain(app,*idx,&candidate))=>Some(result),
+                result=tokio::time::timeout(BACKGROUND_ONE,async{if let Some(key)=&manifest{self.obtain_paged(app,*idx,&candidate,key).await}else{self.obtain(app,*idx,&candidate).await}})=>Some(result),
             };
             let outcome=match result{
-                Some(Ok(Some(block)))=>{self.ready(&candidate,&block,None);self.background_completed.fetch_add(1,Ordering::Relaxed);demand.visited.insert(candidate.clone());"ready"},
+                Some(Ok(Some(block)))=>{self.ready(manifest.as_ref().unwrap_or(&candidate),&block,None);self.background_completed.fetch_add(1,Ordering::Relaxed);demand.visited.insert(candidate.clone());"ready"},
                 Some(Ok(None))=>{demand.visited.insert(candidate.clone());"rejected"},
-                Some(Err(_))=>{self.reject(&candidate,"prefetch_timeout");demand.visited.insert(candidate.clone());"timeout"},
+                Some(Err(_))=>{if manifest.is_none(){self.reject(&candidate,"prefetch_timeout");}demand.visited.insert(candidate.clone());"timeout"},
                 None=>{self.background_skipped.fetch_add(1,Ordering::Relaxed);self.background_preempted.fetch_add(1,Ordering::Relaxed);"preempted"},
             };
             self.background_finished.fetch_add(1,Ordering::Relaxed);
