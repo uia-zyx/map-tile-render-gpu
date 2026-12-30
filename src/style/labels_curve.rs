@@ -156,6 +156,38 @@ impl CurvePlacement{
     }
 }
 
+
+/// Proof-only measured curve fragment. The existing Tangent source
+/// profile carries absolute path measures; FollowCurve additionally needs
+/// every shaped cluster and its tangent sample on the same contiguous
+/// source fragment. Never clamp a missing interior fragment to an endpoint.
+/// The compiler must separately prove sufficient physical source halo and
+/// original-vs-quantized fidelity before this can become an active profile.
+#[cfg(test)]
+struct MeasuredCurveFragment{path:CurvePath,start:f64,end:f64,total:f64}
+#[cfg(test)]
+impl MeasuredCurveFragment{
+    fn new_world_pixels(points:Vec<[f64;2]>,absolute:Vec<f64>,total:f64)->Result<Self>{
+        anyhow::ensure!((2..=MAX_LINE_POINTS).contains(&points.len())&&absolute.len()==points.len(),"invalid measured curve fragment size");
+        anyhow::ensure!(points.iter().flatten().all(|v|v.is_finite())&&total.is_finite()&&total>0.&&absolute.iter().all(|d|d.is_finite())&&absolute.windows(2).all(|p|p[0]<p[1]),"invalid measured curve fragment order");
+        let start=absolute[0];let end=*absolute.last().unwrap();
+        anyhow::ensure!(start>=0.&&end<=total,"measured curve fragment outside source distance");
+        let lengths=absolute.into_iter().map(|d|d-start).collect();
+        Ok(Self{path:CurvePath{points,lengths},start,end,total})
+    }
+    fn place_global(&self,run:&CurveRun,t:f64,s:&LabelStyle)->Result<Option<CurvePlacement>>{
+        anyhow::ensure!(t.is_finite(),"invalid measured curve label distance");
+        let half=run.width as f64/2.;
+        if t-half<0.||t+half>self.total{return Ok(None);}
+        // A shape can place a glyph cluster just beyond the nominal text
+        // width. Cover the actual cluster offsets and ±2 px derivative
+        // samples, irrespective of label reading direction.
+        let radius=run.glyphs.iter().map(|g|g.cluster.abs()+2.).fold(half,f64::max);
+        let lo=(t-radius).max(0.);let hi=(t+radius).min(self.total);
+        anyhow::ensure!(lo>=self.start&&hi<=self.end,"measured curved label path coverage incomplete");
+        Ok(self.path.place(run,t-self.start,s))
+    }
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -216,4 +248,41 @@ mod tests{
         for y in 0..256{assert_eq!(&wide[y*512*4..(y*512+256)*4],&a[y*256*4..(y+1)*256*4]);assert_eq!(&wide[(y*512+256)*4..(y+1)*512*4],&b[y*256*4..(y+1)*256*4]);}
         let sharp=path(vec![[100.,100.],[256.,100.],[256.,240.]]);let mut strict=s.clone();strict.max_turn_deg=Some(5.);assert!(sharp.place(&run,sharp.lengths[1],&strict).is_none());
     }
+    #[test]
+    fn measured_curves_use_complete_global_glyph_window_across_fragments()->Result<()>{
+        let s=style();let run=CurveRun::shape("Северная река نهر",&s,16.)?.unwrap();
+        let full=path(vec![[5.,80.],[90.,82.],[170.,85.],[210.,95.],[235.,105.],[256.,110.],[280.,125.],[310.,135.],[360.,137.],[450.,140.],[520.,150.]]);
+        let total=full.total();let t=full.lengths[5];
+        let reference=full.place(&run,t,&s).unwrap();
+        let fragment=|lo:f64,hi:f64|->Result<MeasuredCurveFragment>{
+            let mut pts=vec![full.at(lo)];let mut distances=vec![lo];
+            for (p,d) in full.points.iter().zip(&full.lengths){if *d>lo&&*d<hi{pts.push(*p);distances.push(*d);}}
+            pts.push(full.at(hi));distances.push(hi);
+            MeasuredCurveFragment::new_world_pixels(pts,distances,total)
+        };
+        // Same complete source phase, different physical clip boundaries
+        // (including interpolation inside source segments).
+        let left=fragment(full.lengths[1]+3.,full.lengths[9]-7.)?;
+        let right=fragment(full.lengths[2]+2.,full.lengths[8]-5.)?;
+        let a=left.place_global(&run,t,&s)?.unwrap();let b=right.place_global(&run,t,&s)?.unwrap();
+        assert_eq!(a.glyphs.len(),reference.glyphs.len());assert_eq!(b.glyphs.len(),reference.glyphs.len());
+        let make=|curve:CurvePlacement|super::super::Candidate::new_curve(curve,"Северная река نهر".into(),1.,7,&run);
+        let mut wide=vec![0;512*256*4];let mut l=vec![0;256*256*4];let mut r=l.clone();
+        super::super::paint_candidates(vec![make(reference)],&s,[0.,0.],512,256,&mut wide)?;
+        super::super::paint_candidates(vec![make(a)],&s,[0.,0.],256,256,&mut l)?;
+        super::super::paint_candidates(vec![make(b)],&s,[256.,0.],256,256,&mut r)?;
+        assert!(l.chunks_exact(4).any(|p|p[3]>0)&&r.chunks_exact(4).any(|p|p[3]>0));
+        for y in 0..256{assert_eq!(&wide[y*512*4..(y*512+256)*4],&l[y*256*4..(y+1)*256*4]);assert_eq!(&wide[(y*512+256)*4..(y+1)*512*4],&r[y*256*4..(y+1)*256*4]);}
+        let incomplete=fragment(t-5.,total)?;
+        let error=incomplete.place_global(&run,t,&s).err().unwrap();
+        assert_eq!(error.to_string(),"measured curved label path coverage incomplete");
+        // True source endpoints remain normal insufficient-label skips,
+        // never confused with a lossy interior-fragment acceptance.
+        assert!(left.place_global(&run,0.,&s)?.is_none());
+        assert!(right.place_global(&run,total,&s)?.is_none());
+        assert!(MeasuredCurveFragment::new_world_pixels(vec![[0.,0.],[1.,1.]],vec![5.,5.],10.).is_err());
+        println!("TEGOLA_MEASURED_CURVE_GLOBAL_FRAGMENT_RGBA_PASS");
+        Ok(())
+    }
+
 }

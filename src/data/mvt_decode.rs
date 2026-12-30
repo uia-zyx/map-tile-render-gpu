@@ -983,3 +983,86 @@ mod authorized_dictionary_alias_tests{
     Ok(())
  }
 }
+
+#[cfg(test)]
+mod measured_chunk_join_proof{
+    use super::*;
+    use crate::sdk::{Backend,MvtVectorScene,VectorScene};
+    /// Proof-only native join. A future chunked source generation must
+    /// authorize this reconstruction explicitly; old measured generations
+    /// never change interpretation. Join only contiguous exact source
+    /// intervals, retaining every true clip gap.
+    fn join_chunks(mut layer:ValidatedMvtLayer)->Result<ValidatedMvtLayer>{
+        let geojson::GeoJson::FeatureCollection(fc)=&mut layer.json else{bail!("expected measured feature collection")};
+        let measures=layer.line_measures.take().context("missing validated measure chunks")?;
+        ensure!(fc.features.len()==measures.len(),"measured feature/metadata count mismatch");
+        let mut groups:BTreeMap<(String,u32),Vec<(geojson::Feature,NativeLineMeasure)>>=BTreeMap::new();
+        for (f,m) in std::mem::take(&mut fc.features).into_iter().zip(measures){groups.entry((m.id.clone(),m.part)).or_default().push((f,m));}
+        let mut joined=Vec::new();let mut joined_measures=Vec::new();
+        for (_,mut chunks) in groups{
+            chunks.sort_by_key(|(_,m)|m.sequence);
+            let mut chunks=chunks.into_iter();let Some((mut f,mut m))=chunks.next()else{continue};let mut last_sequence=m.sequence;
+            for (next,n) in chunks{
+                ensure!(n.sequence>last_sequence&&n.total_m.to_bits()==m.total_m.to_bits(),"invalid chunk sequence or source total");
+                let end=*m.m.last().unwrap();let begin=n.m[0];
+                ensure!(begin>=end,"overlapping measured source chunks");
+                if begin.to_bits()==end.to_bits(){
+                    ensure!(n.sequence==last_sequence+1&&n.xy.first()==m.xy.last()&&f.properties==next.properties,"conflicting contiguous measured chunk");
+                    let geojson::Value::LineString(points)=&mut f.geometry.as_mut().context("missing chunk geometry")?.value else{bail!("non-line measured chunk")};
+                    let geojson::Value::LineString(next_points)=next.geometry.context("missing next chunk geometry")?.value else{bail!("non-line measured chunk")};
+                    ensure!(points.last()==next_points.first(),"chunk coordinate mismatch");
+                    points.extend(next_points.into_iter().skip(1));m.m.extend(n.m.into_iter().skip(1));m.xy.extend(n.xy.into_iter().skip(1));
+                    last_sequence=n.sequence;
+                }else{joined.push(f);joined_measures.push(m);last_sequence=n.sequence;f=next;m=n;}
+            }
+            joined.push(f);joined_measures.push(m);
+        }
+        fc.features=joined;layer.line_measures=Some(joined_measures);
+        Ok(layer)
+    }
+    #[test]
+    fn actual_postgis_chunk_stream_native_join_matches_complete_source()->Result<()>{
+        use base64::{engine::general_purpose::STANDARD,Engine};
+        // Fixture is genuine PostGIS output from the accompanying immutable
+        // synthetic SQL proof, not hand-authored MVT or a mocked decoder.
+        let raw=STANDARD.decode(include_str!("../../tests/fixtures/tegola-measured-chunk-postgis.b64").trim())?;
+        let anchor=Tile::new(14,5000,5000)?;
+        let spec=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"paths".into(),fields:BTreeMap::from([("name".into(),"String".into()),(NATIVE_MEASURE_FIELD.into(),"String".into())]),filter:None},geometry_kind:MvtGeometryKind::Line};
+        let parsed=validate_measured_project_bytes(anchor,&raw,&[spec.clone()],&BTreeSet::from(["paths".into()]))?;
+        let mut conflict=validate_measured_project_bytes(anchor,&raw,&[spec],&BTreeSet::from(["paths".into()]))?.into_layers().pop().unwrap();
+        let index=conflict.line_measures.as_ref().unwrap().iter().position(|m|m.sequence==1).unwrap();
+        let geojson::GeoJson::FeatureCollection(fc)=&mut conflict.json else{panic!("collection")};
+        fc.features[index].properties.as_mut().unwrap().insert("name".into(),Value::String("conflict".into()));
+        assert_eq!(join_chunks(conflict).err().unwrap().to_string(),"conflicting contiguous measured chunk");
+        let layer=parsed.into_layers().pop().unwrap();assert_eq!(layer.line_measures.as_ref().unwrap().len(),9);
+        let layer=join_chunks(layer)?;
+        let geojson::GeoJson::FeatureCollection(fc)=layer.json()else{panic!("collection")};assert_eq!(fc.features.len(),2);
+        let mut counts=BTreeMap::new();
+        for (f,m) in fc.features.iter().zip(layer.line_measures.as_ref().unwrap()){
+            let name=f.properties.as_ref().unwrap()["name"].as_str().unwrap().to_owned();
+            let geojson::Value::LineString(p)=&f.geometry.as_ref().unwrap().value else{panic!("line")};
+            assert_eq!(p.len(),m.distances().len());counts.insert(name,p.len());
+        }
+        assert_eq!(counts,BTreeMap::from([("clipped".into(),385),("inside".into(),301)]));
+        // Independent complete-source paths in the source grid, including
+        // the off-buffer portions of the clipped feature. No MVT decode is
+        // used for the native reference.
+        let ll=|x:i32,y:i32|{let a=(anchor.x as f64+x as f64/4096.)/16384.;let b=(anchor.y as f64+y as f64/4096.)/16384.;vec![a*360.-180.,(std::f64::consts::PI*(1.-2.*b)).sinh().atan().to_degrees()]};
+        let mut original=Vec::new();
+        for (name,points) in [("inside",(0..301).map(|i|ll(100+10*i,1000+4*(i%2))).collect::<Vec<_>>()),("clipped",(0..451).map(|i|ll(-1200+16*i,2000+6*(i%2))).collect::<Vec<_>>())]{
+            original.push(geojson::Feature{geometry:Some(geojson::Geometry::new(geojson::Value::LineString(points))),properties:Some(Map::from_iter([("name".into(),Value::String(name.into()))])),..Default::default()});
+        }
+        let reference=VectorScene::new(geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:original,foreign_members:None}))?;
+        let native=MvtVectorScene::from_validated_layer(layer)?;
+        let mut solid=crate::geometry::Style::default();solid.generalize=false;solid.stroke=[0.35,0.2,0.1,1.];solid.width=2.;solid.fill=[0.;4];solid.point=[0.;4];
+        let mut dashed=solid.clone();dashed.dash=Some([11.,7.]);
+        for style in [solid,dashed]{
+            let expected=reference.render_rgba(anchor,&style,Backend::Cpu)?;
+            let got=native.render_rgba(anchor,&style,Backend::Cpu)?;
+            assert_eq!(got,expected,"chunk join changed complete source native paint");
+            assert!(got.chunks_exact(4).any(|p|p[3]>0));
+        }
+        println!("ACTUAL_POSTGIS_CHUNKED_NATIVE_JOIN_EXACT_RGBA_PASS");
+        Ok(())
+    }
+}
