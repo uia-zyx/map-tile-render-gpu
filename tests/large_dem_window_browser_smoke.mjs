@@ -22,7 +22,7 @@ async function waitFor(fn,label,attempts=180){
 }
 
 const profile=await mkdtemp(join(tmpdir(),'dem-window-chrome-'));
-const child=spawn(chrome,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--no-first-run','--no-default-browser-check','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe']});
+const child=spawn(chrome,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--no-first-run','--no-default-browser-check','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe']});
 let stderr='';
 child.stderr.on('data',data=>{stderr=(stderr+data.toString()).slice(-8000);});
 let socket;
@@ -92,8 +92,17 @@ try{
  await select('#terrain-tool','subset');
  await until('document.querySelector("#terrain-tool")?.value==="subset"','numeric subset tool');
  assert.equal(await evaluate('Array.from(document.querySelectorAll("dialog button")).find(b=>b.textContent.includes("Рассчитать и скачать")).disabled'),true);
- await clickText('dialog button','Текущая область карты');
- await until('Array.from(document.querySelectorAll("[id^=terrain-bound-]")).every(e=>e.value.trim()!=="")','map AOI populated');
+ // The unified PNG map is now WebGL; use the same headless software GL
+ // configuration as the real MapLibre browser gate. A programmatic click
+ // on a disabled button is a silent no-op, so wait for the real camera.
+ try{
+  await until(`document.querySelectorAll('#map canvas.maplibregl-canvas').length===1 && Array.from(document.querySelectorAll('dialog button')).some(b=>b.textContent.includes('Текущая область карты')&&!b.disabled)`,'configured MapLibre camera and enabled map AOI action');
+  await clickText('dialog button','Текущая область карты');
+  await until(`(()=>{const f=Array.from(document.querySelectorAll('[id^=terrain-bound-]'));return f.length===4&&f.every(e=>e.value.trim()!==''&&Number.isFinite(Number(e.value)));})()`,'map AOI populated');
+ }catch(error){
+  console.error('Map AOI browser state',await evaluate(`({canvas:document.querySelectorAll('canvas.maplibregl-canvas').length,buttons:Array.from(document.querySelectorAll('dialog button')).map(b=>({text:b.textContent,disabled:b.disabled})),fields:Array.from(document.querySelectorAll('[id^=terrain-bound-]')).map(e=>e.value),alerts:Array.from(document.querySelectorAll('[role=alert]')).map(e=>e.textContent)})`));
+  await screenshot('large-dem-map-aoi-failure').catch(()=>{});throw error;
+ }
  const mapped=await evaluate('Array.from(document.querySelectorAll("[id^=terrain-bound-]")).map(e=>Number(e.value))');
  assert.ok(mapped[0]<mapped[2]&&mapped[1]<mapped[3]);
  for(let i=0;i<4;i++)await enter('#terrain-bound-'+i,String(config.high[i]));

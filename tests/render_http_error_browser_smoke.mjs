@@ -109,5 +109,22 @@ try{
  await retireScenario();await fetch(base+'/test-mode/partial');await viewport(1440,900);await navigate('/studio?project=react-fixture&lang=en&fixture=partial');
  await until("document.querySelector('.render-diagnostics')?.textContent.includes('Map partially rendered')",'true partial PNG receipt');
  await click('.render-diagnostics button');await until("!document.querySelector('.render-diagnostics')&&!document.querySelector('.render-http-notice')",'manual fresh recovery');
+ await retireScenario();await fetch(base+'/test-mode/admission');await navigate('/studio?project=react-fixture&lang=ru&fixture=admission');
+ const zoom=z=>until(`document.querySelector('#zoomLabel')?.textContent==='z${z}'`,'native zoom '+z);
+ const loading=()=>evaluate("Boolean(document.querySelector('#tileStatus .spinning'))");
+ const settled=()=>until("!document.querySelector('#tileStatus .spinning')&&/ [1-9]\\d* получено/.test(document.querySelector('#tileStatus')?.textContent??'')",'exact tiles settled');
+ const admissionCounts=async()=>await (await fetch(base+'/test-admission')).json();
+ await zoom(14);await settled();
+ await click('#map + .map-top + .map-controls button[aria-label="Приблизить"]');await zoom(15);
+ await waitFor(async()=>(await admissionCounts())[15]>0&&await loading(),'typed timeout with ancestor still visible');
+ await screenshot('zoom-fallback');
+ await settled();
+ assert.ok(!(await evaluate("Boolean(document.querySelector('.render-http-notice,.tile-error-icon'))")));
+ await screenshot('zoom-exact');
+ await click('.map-controls button[aria-label="Приблизить"]');await zoom(16);
+ await waitFor(async()=>(await admissionCounts())[16]>0,'obsolete viewport admitted to client backoff');
+ await click('.map-controls button[aria-label="Исходный вид"]');await zoom(14);
+ await delay(2400);
+ assert.ok(!(await loading()),'obsolete viewport requests were cancelled');
  assert.equal(exceptions.length,0,exceptions.join('\n'));console.log('TYPED HTTP UI PASS: 422,504,503,500, unknown fallback, no private text, mobile, true partial and manual fresh recovery');
 }catch(e){console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await delay(200);await rm(profile,{recursive:true,force:true}).catch(()=>{});}

@@ -210,7 +210,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
       const p=callbacks.current,recover=shared&&(p.recoverSources===true||!!previewBinding);
       const body=l.body&&recover&&!previewBinding&&p.diagnosticFreshEpoch===p.refreshEpoch?JSON.stringify({...JSON.parse(l.body),fresh:true}):l.body;
       const opts:RequestInit={signal:ctrl.signal,...(body?{method:'POST',headers:{'Content-Type':'application/json'},body}: {})};
-      const response=shared?await fetchSharedTile(()=>fetch(src,opts),ctrl.signal,current):await fetch(src,opts);
+      const response=await fetchSharedTile(()=>fetch(src,opts),ctrl.signal,current);
       if(!response||!current())throw aborted();
       const contentType=response.headers.get('content-type')??'';
       if(!response.ok||!contentType.includes(l.kind==='vector'?'application/vnd.mapbox-vector-tile':'image/png'))throw await renderHttpError(response,p.layers,shared?undefined:l.id);

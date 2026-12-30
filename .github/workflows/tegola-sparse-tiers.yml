@@ -1,7 +1,7 @@
 name: Native Tegola sparse physical detail tiers
 on:
   push:
-    branches: ['main', 'validation/tegola-sparse-tiers-*']
+    branches: ['main', 'validation/tegola-sparse-tiers-*', 'validation/tegola-sparse-typed-fault-*']
     paths:
       - 'tools/export_tegola.py'
       - 'tests/tegola_fidelity_live.py'
@@ -11,6 +11,8 @@ on:
       - 'tests/tegola_ipc_rust.rs'
       - 'src/data/mvt_decode.rs'
       - 'src/data/tegola_project_cache.rs'
+      - 'src/data/tegola_group_cache.rs'
+      - 'src/data/tegola_page_cache.rs'
       - 'tools/tegola-ipc/**'
       - '.github/workflows/tegola-sparse-tiers.yml'
   workflow_dispatch:
