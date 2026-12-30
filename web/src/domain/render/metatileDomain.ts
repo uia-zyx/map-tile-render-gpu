@@ -45,14 +45,13 @@ type ImageOps<T>={
  release:(image:T)=>void;
  now?:()=>number;
 }
-type Entry<T>={promise:Promise<T>;value?:T;readyAt:number;users:number;removed:boolean};
+type Entry<T>={promise:Promise<T>;controller:AbortController;value?:T;readyAt:number;users:number;removed:boolean};
 const abortError=()=>new DOMException('Aborted','AbortError');
 /** One queue and one in-flight request per aligned group. Only the current
  * source generation is retained; no cross-project/style reuse in the browser. */
 export class MetatileGroupLoader<T>{
  private groups=new Map<string,Entry<T>>();
  private tail:Promise<void>=Promise.resolve();
- private controller=new AbortController();
  private now:()=>number;
  constructor(private template:string,private span:Exclude<MetaSpan,1>,private ops:ImageOps<T>,private ttlMs=30_000,private maxEntries=8){
   this.now=ops.now??Date.now;
@@ -64,7 +63,7 @@ export class MetatileGroupLoader<T>{
  }
  private remove(key:string,entry:Entry<T>){
   if(this.groups.get(key)===entry)this.groups.delete(key);
-  entry.removed=true;this.release(entry);
+  entry.removed=true;entry.controller.abort();this.release(entry);
  }
  private trim(){
   for(const [key,entry] of this.groups){
@@ -77,7 +76,6 @@ export class MetatileGroupLoader<T>{
   }
  }
  clear(){
-  this.controller.abort();this.controller=new AbortController();
   for(const [key,entry] of this.groups)this.remove(key,entry);
   // Preserve the serialized tail so a new generation does not immediately
   // compete with its own just-cancelled HTTP request.
@@ -88,9 +86,9 @@ export class MetatileGroupLoader<T>{
   this.trim();
   let entry=this.groups.get(key);
   if(!entry){
-   const generation=this.controller.signal;
+   const controller=new AbortController(),generation=controller.signal;
    const url=this.template.replace('{z}',String(g.z)).replace('{x}',String(g.x)).replace('{y}',String(g.y));
-   const next:Entry<T>={promise:undefined as unknown as Promise<T>,readyAt:0,users:0,removed:false};
+   const next:Entry<T>={promise:undefined as unknown as Promise<T>,controller,readyAt:0,users:0,removed:false};
    next.promise=this.tail.then(async()=>{
     if(generation.aborted)throw abortError();
     const image=await this.ops.load(url,generation,256*this.span);
@@ -103,11 +101,23 @@ export class MetatileGroupLoader<T>{
    this.groups.delete(key);this.groups.set(key,entry);
   }
   entry.users++;
+  const pending=entry.promise;
+  let cancel:()=>void=()=>{};
   try{
-   const image=await entry.promise;
+   const image=await new Promise<T>((resolve,reject)=>{
+    cancel=()=>reject(abortError());
+    signal.addEventListener('abort',cancel,{once:true});
+    pending.then(resolve,reject);
+   });
    if(signal.aborted||entry.removed)throw abortError();
    return await this.ops.crop(image,g.cx,g.cy);
-  }finally{entry.users--;this.release(entry);this.trim();}
+  }finally{
+   signal.removeEventListener('abort',cancel);
+   entry.users--;
+   if(entry.users===0&&entry.value===undefined)this.remove(key,entry);
+   else this.release(entry);
+   this.trim();
+  }
  }
 }
 const browserOps=(layers:readonly KnownRenderLayer[]):ImageOps<ImageBitmap>=>({

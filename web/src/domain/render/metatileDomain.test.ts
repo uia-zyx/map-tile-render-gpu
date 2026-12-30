@@ -54,4 +54,24 @@ describe('aligned metatile preview',()=>{
   await expect(pending).rejects.toMatchObject({name:'AbortError'});
   expect(cropped).toBe(0);expect(released).toEqual(['/4/4/6']);
  });
+ it('aborts the shared HTTP request only after the last visible child leaves',async()=>{
+  const loads:AbortSignal[]=[];
+  const loader=new MetatileGroupLoader<string>('/{z}/{x}/{y}',2,{
+   load(url,signal){
+    loads.push(signal);
+    if(loads.length>1)return Promise.resolve(url);
+    return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(new DOMException('Aborted','AbortError')),{once:true}));
+   },
+   crop:async image=>new Blob([image]),release:()=>{}
+  });
+  const a=new AbortController(),b=new AbortController();
+  const first=loader.tile(4,4,6,a.signal),second=loader.tile(4,5,7,b.signal);
+  await Promise.resolve();
+  a.abort();await expect(first).rejects.toMatchObject({name:'AbortError'});
+  expect(loads).toHaveLength(1);expect(loads[0].aborted).toBe(false);
+  b.abort();await expect(second).rejects.toMatchObject({name:'AbortError'});
+  expect(loads[0].aborted).toBe(true);
+  expect(await (await loader.tile(4,6,6,new AbortController().signal)).text()).toBe('/4/6/6');
+  expect(loads).toHaveLength(2);loader.clear();
+ });
 });
