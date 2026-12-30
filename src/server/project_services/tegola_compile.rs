@@ -458,8 +458,12 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  let first=candidates[0].1;let binding=first.catalog_leaf.as_ref().unwrap();let source=binding.source_id();let dsn=first.dsn.as_deref().unwrap();
  let managed=source_cache::managed_regional_generation(first);
  let narrow_points=(0..=22).all(|z|map_tile_render_gpu::shared_overlay::simple_circle_halo(app.layers.iter().map(|l|&l.cfg.style),z,32.).is_some_and(|p|p<=64.));
- let group_shards=std::env::var("MAP_TEGOLA_GROUP_CACHE").as_deref()==Ok("1");
- let mask_profile=group_shards&&std::env::var("MAP_TEGOLA_MASK_PREVIEW").as_deref()==Ok("1");
+ // Managed sources use the proven shared group layout by default. Existing
+ // aggregate Tegola generations remain readable; explicit operator opt-out
+ // is retained for migration only. Masks require managed authority, not a
+ // hidden preview flag. External groups remain opt-in until separately proven.
+ let group_shards=match std::env::var("MAP_TEGOLA_GROUP_CACHE").as_deref(){Ok("0")=>false,Ok("1")=>true,_=>managed.is_some()};
+ let mask_profile=group_shards&&managed.is_some();
  let permit_points=std::env::var("MAP_TEGOLA_EXACT_POINT_PREVIEW").as_deref()==Ok("1");let attested_point_domain=if permit_points{managed.as_deref().and_then(managed_point_domain)}else{None};
  let revisions=external_revisions()?;let policy=public_fields()?;
  let data_revision=if let Some(g)=managed.as_ref(){g.clone()}else if source_cache::managed_regional_candidate(first){let reason=if source_cache::managed_regional_source(first).is_some(){"stale_managed_generation"}else{"managed_generation_verification_required"};plan.issues.push(Issue{id:first.cfg.id.clone(),reason});return Ok(plan)}

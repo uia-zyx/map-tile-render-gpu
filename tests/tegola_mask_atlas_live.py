@@ -94,7 +94,7 @@ def run():
         p=port();base=f'http://127.0.0.1:{p}';pp='/api/projects/tegola-mask-atlas'
         qport=port();other=f'http://127.0.0.1:{qport}'
         pointer=root/'managed-active';pointer.write_text(generation)
-        env=os.environ.copy();env.update(MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{p}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_DISK_TILE_CACHE_MODE='off',MAP_TEGOLA_SPLIT_OVERLAY_PREVIEW='1',MAP_TEGOLA_GROUP_CACHE='1',MAP_TEGOLA_MASK_PREVIEW='1')
+        env=os.environ.copy();env.update(MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{p}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_DISK_TILE_CACHE_MODE='off',MAP_TEGOLA_SPLIT_OVERLAY_PREVIEW='1')
         oracle_env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')};oracle_env.update(MAP_CONFIG=str(original),MAP_BIND=f'127.0.0.1:{qport}',MAP_RENDERER='cpu',MAP_DISK_TILE_CACHE_MODE='off')
         def render(host,prefix,z,x,y,ids):
             path=prefix+f'/composite/{z}/{x}/{y}.png?'+urlencode({'layers':','.join(ids),'renderer':'cpu','priorities':','.join(map(str,range(len(ids))))})
