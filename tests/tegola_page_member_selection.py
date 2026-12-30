@@ -21,7 +21,7 @@ def run():
  # but are outside the narrow member's stroke buffer. Narrow and broad
  # both use complete original geometry, one parent and distinct tokens.
  sql(cleanup+f"""WITH b AS (SELECT ST_Centroid(ST_TileEnvelope({Z},{X},{Y})) c), p AS (
- SELECT id,ST_Translate(c,-30.+id/340.+1.*i/19.,CASE WHEN id%2=0 THEN -210. ELSE 210. END+1.2.*sin(id*17+i*.57)) pt,i
+ SELECT id,ST_Translate(c,-30.+id/340.+1.*i/19.,CASE WHEN id%2=0 THEN -210. ELSE 210. END+1.2 * sin(id*17+i*.57)) pt,i
  FROM b,generate_series(0,20423) id,generate_series(0,19) i)
  INSERT INTO {schema}.planet_osm_line(id,name,kind,category,tags,label_priority,overview,way)
  SELECT 'page-member-fixture-noise-'||id,'Distant '||id,'page-member-oracle','narrow','{{}}'::jsonb,id%9,'no',ST_Multi(ST_MakeLine(pt ORDER BY i)) FROM p GROUP BY id;
