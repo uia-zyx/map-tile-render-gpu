@@ -145,3 +145,28 @@ impl TegolaProjectCache{
         Ok(BatchReceipt::Published{groups:actual,raw_sha,validated})
     }
 }
+
+#[cfg(test)]
+mod selected_tests{
+    use super::*;
+    #[test]fn selected_native_groups_keep_frozen_source_visibility_and_partial_metadata()->Result<()>{
+        use geozero::mvt::{Tile as MvtTile,Message,tile};
+        let root=tempfile::tempdir()?;let a="l_aa".to_owned();let b="l_bb".to_owned();
+        let member=mvt_decode::membership_token(&None)?;
+        let spec_a=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:a.clone(),fields:BTreeMap::new(),filter:None},geometry_kind:MvtGeometryKind::Point};
+        let spec_b=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:b.clone(),fields:BTreeMap::from([(mvt_decode::NATIVE_POINT_COORDINATE_FIELD.into(),"String".into())]),filter:None},geometry_kind:MvtGeometryKind::Point};
+        let cache=TegolaProjectCache{root:root.path().to_owned(),socket:root.path().join("no-producer.sock"),map:"rms_0123456789abcdef01234567".into(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,group_layout:true,specs:vec![spec_a,spec_b],native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::from([b.clone()]),member_contracts:BTreeMap::new(),visibility:BTreeMap::from([(a.clone(),BTreeMap::from([(member.clone(),1u32<<14)])),(b.clone(),BTreeMap::from([(member,1u32<<9)]))])};
+        let frame=tile::Feature{id:None,tags:vec![],r#type:Some(1),geometry:vec![9,0,0]};
+        let raw=MvtTile{layers:vec![tile::Layer{version:2,name:a.clone(),features:vec![frame],keys:vec![],values:vec![],extent:Some(4096)}]}.encode_to_vec();
+        let selected=BTreeSet::from([a.clone()]);
+        let valid=cache.validate_native_for(Tile::new(14,5000,5000)?,&raw,Some(&selected))?;
+        ensure!(valid.layers().len()==1&&valid.layers()[0].name()==a,"unselected exact Point metadata interfered with subset");
+        let err=cache.validate_native_for(Tile::new(9,156,156)?,&raw,Some(&selected)).err().context("inactive source payload unexpectedly valid")?;
+        let fault=CacheFault::from_error(&err,"test",None);
+        ensure!(fault.cause=="source_visibility_invalid"&&fault.class==CacheFaultClass::InvalidData,"disabled source visibility not retained");
+        ensure!(cache.validate_native_for(Tile::new(14,5000,5000)?,&raw,Some(&BTreeSet::from([b.clone()]))).is_err(),"unexpected physical group accepted");
+        let empty=cache.validate_native_for(Tile::new(14,5000,5000)?,&[],Some(&BTreeSet::from([b])))?;
+        ensure!(empty.layers().len()==1,"explicit empty declared group omitted from typed result");
+        println!("TEGOLA_SHARD_SOURCE_VISIBILITY_PASS selected exact metadata + inactive source rejected");Ok(())
+    }
+}
