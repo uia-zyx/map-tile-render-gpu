@@ -37,40 +37,54 @@ struct Prepared {
 pub struct CudaTrace {pub request_id:u64,pub z:u8,pub x:u32,pub y:u32}
 #[derive(Default)]
 struct PlanStats { refs:Option<usize>, bins:Option<usize>, passes:Option<usize> }
-fn prepare(vertices:&[Vertex], masks:&[Coverage], trace:CudaTrace)->Result<Prepared>{
+fn validate_inputs(vertices:&[Vertex],masks:&[Coverage],max_vertices:usize)->Result<()> {
     ensure!(SIZE==256 && std::mem::size_of::<Vertex>()==32, "CUDA vertex/tile layout mismatch");
-    if vertices.len()>MAX_VERTICES{return Err(RenderWorkLimit("cuda_vertex_budget","CUDA triangle vertex budget exceeded").into());}
+    if vertices.len()>max_vertices{return Err(RenderWorkLimit("cuda_vertex_budget","CUDA triangle vertex budget exceeded").into());}
     if vertices.len()%3!=0{return Err(RenderStyleConflict("CUDA triangle vertex count must be divisible by three").into());}
     if masks.len()>MAX_MASKS || masks.iter().any(|m|m.len()!=PIXELS){return Err(RenderStyleConflict("CUDA invalid mask atlas").into());}
-    let mut bins:Vec<Vec<u32>>=(0..BINS).map(|_|Vec::new()).collect();
-    let mut total=0usize;
-    for (i,t) in vertices.chunks_exact(3).enumerate(){
-        if !t.iter().all(|v|v.pos.iter().all(|x|x.is_finite()&&x.abs()<=1_000_000.)
-            && v.color.iter().all(|x|x.is_finite()&&(0. ..=1.).contains(x))
-            && v.mask_id as usize<=masks.len()
-            && v.color==t[0].color && v.inside_color==t[0].inside_color && v.mask_id==t[0].mask_id){return Err(RenderStyleConflict("CUDA invalid or interpolated triangle style attributes").into());}
-        let p:[ [f32;2];3 ]=std::array::from_fn(|j|[(t[j].pos[0]+1.)*128.,(1.-t[j].pos[1])*128.]);
-        let area=(p[1][0]-p[0][0])*(p[2][1]-p[0][1])-(p[1][1]-p[0][1])*(p[2][0]-p[0][0]);
-        if area.abs()<1e-8{continue;}
-        let bounds=|d:usize| {
-            let lo=p[0][d].min(p[1][d]).min(p[2][d]).floor().clamp(0.,256.) as usize;
-            let hi=p[0][d].max(p[1][d]).max(p[2][d]).ceil().clamp(0.,256.) as usize;
-            (lo,hi)
-        };
-        let (x0,x1)=bounds(0);let(y0,y1)=bounds(1);
-        if x0>=x1||y0>=y1{continue;}
-        let (bx0,bx1,by0,by1)=(x0/BIN,(x1-1)/BIN,y0/BIN,(y1-1)/BIN);
-        total=total.checked_add((bx1-bx0+1)*(by1-by0+1)).ok_or_else(raster_limit)?;
-        if total>MAX_TOTAL_REFS{
-            tracing::warn!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,vertices=vertices.len(), masks=masks.len(), refs=total, max_refs=MAX_TOTAL_REFS, "cuda_raster_budget");
-            return Err(raster_limit().into());
-        }
-        for y in by0..=by1 {for x in bx0..=bx1 {bins[y*BIN+x].push(i as u32);}}
-    }
+    Ok(())
+}
+#[derive(Clone,Copy)]
+struct TriangleBins{ x0:usize,x1:usize,y0:usize,y1:usize }
+impl TriangleBins{
+    fn count(self)->usize{(self.x1-self.x0+1)*(self.y1-self.y0+1)}
+    fn indices(self)->impl Iterator<Item=usize>{(self.y0..=self.y1).flat_map(move|y|(self.x0..=self.x1).map(move|x|y*BIN+x))}
+}
+fn triangle_bins(t:&[Vertex],masks:usize)->Result<Option<TriangleBins>>{
+    if !t.iter().all(|v|v.pos.iter().all(|x|x.is_finite()&&x.abs()<=1_000_000.)
+        && v.color.iter().all(|x|x.is_finite()&&(0. ..=1.).contains(x))
+        && v.mask_id as usize<=masks
+        && v.color==t[0].color && v.inside_color==t[0].inside_color && v.mask_id==t[0].mask_id){return Err(RenderStyleConflict("CUDA invalid or interpolated triangle style attributes").into());}
+    let p:[ [f32;2];3 ]=std::array::from_fn(|j|[(t[j].pos[0]+1.)*128.,(1.-t[j].pos[1])*128.]);
+    let area=(p[1][0]-p[0][0])*(p[2][1]-p[0][1])-(p[1][1]-p[0][1])*(p[2][0]-p[0][0]);
+    if area.abs()<1e-8{return Ok(None);}
+    let bounds=|d:usize| {
+        let lo=p[0][d].min(p[1][d]).min(p[2][d]).floor().clamp(0.,256.) as usize;
+        let hi=p[0][d].max(p[1][d]).max(p[2][d]).ceil().clamp(0.,256.) as usize;
+        (lo,hi)
+    };
+    let (x0,x1)=bounds(0);let(y0,y1)=bounds(1);
+    if x0>=x1||y0>=y1{return Ok(None);}
+    Ok(Some(TriangleBins{x0:x0/BIN,x1:(x1-1)/BIN,y0:y0/BIN,y1:(y1-1)/BIN}))
+}
+fn empty_bins()->Vec<Vec<u32>>{(0..BINS).map(|_|Vec::new()).collect()}
+fn pack_bins(bins:Vec<Vec<u32>>,total:usize)->Prepared{
     let mut offsets=Vec::with_capacity(BINS+1);let mut refs=Vec::with_capacity(total);
     offsets.push(0);
     for bin in bins{refs.extend(bin);offsets.push(refs.len() as u32);}
-    Ok(Prepared{offsets,refs,masks:masks.iter().flat_map(|m|m.iter().copied()).collect()})
+    Prepared{offsets,refs,masks:Vec::new()}
+}
+#[cfg(test)]
+fn prepare(vertices:&[Vertex], masks:&[Coverage], _trace:CudaTrace)->Result<Prepared>{
+    validate_inputs(vertices,masks,MAX_VERTICES)?;
+    let mut bins=empty_bins();let mut total=0usize;
+    for (i,t) in vertices.chunks_exact(3).enumerate(){
+        let Some(bounds)=triangle_bins(t,masks.len())? else{continue};
+        total=total.checked_add(bounds.count()).ok_or_else(raster_limit)?;
+        if total>MAX_TOTAL_REFS{return Err(raster_limit().into());}
+        for b in bounds.indices(){bins[b].push(i as u32);}
+    }
+    let mut p=pack_bins(bins,total);p.masks=masks.iter().flat_map(|m|m.iter().copied()).collect();Ok(p)
 }
 
 
@@ -78,7 +92,9 @@ fn prepare(vertices:&[Vertex], masks:&[Coverage], trace:CudaTrace)->Result<Prepa
 /// bins preserves full triangle order and one MSAA resolve per pixel. Never
 /// split triangles across passes and blend already-resolved RGBA images.
 struct SpatialPass { start:usize, end:usize }
-fn passes(p:&Prepared,trace:CudaTrace)->Result<Vec<SpatialPass>>{
+#[cfg(test)]
+fn passes(p:&Prepared,trace:CudaTrace)->Result<Vec<SpatialPass>>{passes_bounded(p,trace,MAX_PASSES)}
+fn passes_bounded(p:&Prepared,trace:CudaTrace,limit:usize)->Result<Vec<SpatialPass>>{
     let mut out=Vec::new();
     let mut start=0;
     for bin in 0..BINS {
@@ -93,8 +109,8 @@ fn passes(p:&Prepared,trace:CudaTrace)->Result<Vec<SpatialPass>>{
         }
     }
     out.push(SpatialPass{start,end:BINS});
-    if out.len()>MAX_PASSES {
-        tracing::warn!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,refs=p.refs.len(), passes=out.len(), max_passes=MAX_PASSES,"cuda_raster_pass_budget");
+    if out.len()>limit {
+        tracing::debug!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,refs=p.refs.len(), passes=out.len(), max_passes=limit,"cuda_raster_pass_budget");
         return Err(raster_limit().into());
     }
     Ok(out)
@@ -123,39 +139,34 @@ struct StreamChunk {
     prepared:Prepared,
     passes:Vec<SpatialPass>,
 }
+/// Greedy contiguous chunks, planned in a single traversal. A successful
+/// dense request no longer builds and discards the first 500k references
+/// before recursively rescanning its triangles. The launch, reference,
+/// vertex and memory ceilings are unchanged. Each bin's triangle sequence
+/// remains in original draw order, and all samples are resolved once.
 fn stream_plan(vertices:&[Vertex],masks:&[Coverage],trace:CudaTrace,force_split:bool)->Result<Vec<StreamChunk>>{
-    if vertices.len()>crate::geometry::MAX_DENSE_POLYGON_VERTICES{return Err(RenderWorkLimit("cuda_vertex_budget","CUDA triangle vertex budget exceeded").into());}
-    if vertices.len()%3!=0{return Err(RenderStyleConflict("CUDA triangle vertex count must be divisible by three").into());}
-    let mut pending=vec![0..vertices.len()];
-    let mut out=Vec::new();
-    let mut launches=0;
-    // Depth-first left-to-right splitting; contiguous ranges never reorder
-    // triangles or separate their vertices. A single triangle uses <=256 refs.
-    while let Some(range)=pending.pop(){
-        let force=force_split&&out.is_empty()&&pending.is_empty()&&range.start==0&&range.end==vertices.len()&&range.len()>=6;
-        let result=if force{Err(raster_limit().into())}else{
-            prepare(&vertices[range.clone()],masks,trace).and_then(|mut p|{
-                let plan=passes(&p,trace)?;
-                p.masks=Vec::new();
-                Ok((p,plan))
-            })
-        };
-        match result{
-            Ok((prepared,passes))=>{
-                launches+=passes.len();
-                if launches>MAX_STREAM_PASSES{return Err(raster_limit().into());}
-                out.push(StreamChunk{range,prepared,passes});
-            }
-            Err(error)=>{
-                if !error.is::<RenderWorkLimit>()||range.len()<6{return Err(error);}
-                let middle=range.start+(range.len()/3/2)*3;
-                // At least one launch is necessary for every pending/split
-                // range. Stop before a pathological source can grow the plan.
-                if launches+pending.len()+2>MAX_STREAM_PASSES{return Err(raster_limit().into());}
-                pending.push(middle..range.end);pending.push(range.start..middle);
-            }
+    validate_inputs(vertices,masks,crate::geometry::MAX_DENSE_POLYGON_VERTICES)?;
+    let mut out=Vec::new();let mut launches=0usize;let mut bins=empty_bins();let mut total=0usize;let mut start=0usize;
+    let force_at=(vertices.len()/3/2)*3;
+    let finish=|range:std::ops::Range<usize>,bins:Vec<Vec<u32>>,total:usize,out:&mut Vec<StreamChunk>,launches:&mut usize|->Result<()>{
+        let prepared=pack_bins(bins,total);
+        let passes=passes_bounded(&prepared,trace,MAX_STREAM_PASSES-*launches)?;
+        *launches+=passes.len();
+        out.push(StreamChunk{range,prepared,passes});Ok(())
+    };
+    for (index,t) in vertices.chunks_exact(3).enumerate(){
+        let pos=index*3;let bounds=triangle_bins(t,masks.len())?;
+        let overflow=bounds.is_some_and(|b|total+b.count()>MAX_TOTAL_REFS||b.indices().any(|i|bins[i].len()>=MAX_REFS));
+        if pos-start+3>MAX_VERTICES||overflow||(force_split&&force_at>0&&pos==force_at){
+            // Every individual triangle fits any empty chunk (<=256 refs).
+            // Reserve at least one launch for the new chunk before allocating.
+            finish(start..pos,std::mem::replace(&mut bins,empty_bins()),total,&mut out,&mut launches)?;
+            if launches>=MAX_STREAM_PASSES{return Err(raster_limit().into());}
+            start=pos;total=0;
         }
+        if let Some(b)=bounds{total+=b.count();for i in b.indices(){bins[i].push(((pos-start)/3) as u32);}}
     }
+    finish(start..vertices.len(),bins,total,&mut out,&mut launches)?;
     Ok(out)
 }
 
@@ -310,19 +321,16 @@ impl CudaRaster {
         result
     }
     fn render_impl(&mut self,vertices:&[Vertex],masks:&[Coverage],trace:CudaTrace,stats:&mut PlanStats)->Result<Vec<u8>>{
-        let normal=prepare(vertices,masks,trace).and_then(|p|{let plan=passes(&p,trace)?;Ok((p,plan))});
-        let (p,plan)=match normal{
-            Ok(value)=>value,
-            Err(error) if error.downcast_ref::<RenderWorkLimit>().is_some_and(|e|matches!(e.0,"cuda_raster_budget"|"cuda_vertex_budget"))=>{
-                let chunks=stream_plan(vertices,masks,trace,false)?;
-                let refs=chunks.iter().map(|c|c.prepared.refs.len()).sum::<usize>();
-                let pass_count=chunks.iter().map(|c|c.passes.len()).sum::<usize>();
-                stats.refs=Some(refs);stats.passes=Some(pass_count);
-                tracing::debug!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,refs,passes=pass_count,chunks=chunks.len(),"cuda_raster_stream");
-                return self.render_stream(vertices,masks,&chunks);
-            }
-            Err(error)=>return Err(error),
-        };
+        let mut chunks=stream_plan(vertices,masks,trace,false)?;
+        if chunks.len()>1||chunks[0].passes.len()>MAX_PASSES{
+            let refs=chunks.iter().map(|c|c.prepared.refs.len()).sum::<usize>();
+            let pass_count=chunks.iter().map(|c|c.passes.len()).sum::<usize>();
+            stats.refs=Some(refs);stats.passes=Some(pass_count);
+            tracing::debug!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,refs,passes=pass_count,chunks=chunks.len(),"cuda_raster_stream");
+            return self.render_stream(vertices,masks,&chunks);
+        }
+        let StreamChunk{prepared:mut p,passes:plan,..}=chunks.pop().expect("at least one CUDA stream chunk");
+        p.masks=masks.iter().flat_map(|m|m.iter().copied()).collect();
         let bins=p.offsets.windows(2).filter(|w|w[0]!=w[1]).count();
         stats.refs=Some(p.refs.len());stats.bins=Some(bins);
         stats.passes=Some(plan.len());
@@ -511,6 +519,25 @@ mod tests{
         let expected=(0..2200u32).collect::<Vec<_>>();
         assert!(per_bin.iter().all(|r|r==&expected));
         assert!(chunks.iter().map(|c|c.passes.len()).sum::<usize>()<=MAX_STREAM_PASSES);
+    }
+    #[test]fn observed_large_mesh_plans_complete_triangle_order_in_one_scan(){
+        // Same input size and reference count as the observed successful
+        // z9 CUDA stream. Synthetic bounded triangles, no physical GPU needed.
+        let count=545_692usize;let double=25_248usize;let mut vertices=Vec::with_capacity(count*3);
+        let mut expected=vec![Vec::<u32>::new();BINS];
+        for i in 0..count{
+            let bx=i%15;let by=(i/15)%16;let x=(bx*16+1) as f32;let y=(by*16+1) as f32;
+            let w=if i<double{20.}else{2.};
+            vertices.extend([[x,y],[x+w,y],[x,y+2.]].map(|p|Vertex{pos:[p[0]/128.-1.,1.-p[1]/128.],color:[0.5,0.3,0.2,0.4],inside_color:[0;4],mask_id:0}));
+            expected[by*16+bx].push(i as u32);if i<double{expected[by*16+bx+1].push(i as u32);}
+        }
+        assert_eq!(vertices.len(),1_637_076);assert!(prepare(&vertices,&[],CudaTrace::default()).is_err());
+        let chunks=stream_plan(&vertices,&[],CudaTrace::default(),false).unwrap();
+        assert_eq!(chunks.len(),2);assert_eq!(chunks.iter().map(|c|c.prepared.refs.len()).sum::<usize>(),570_940);
+        let mut actual=vec![Vec::<u32>::new();BINS];let mut end=0;let mut launches=0;
+        for c in &chunks{assert_eq!(c.range.start,end);end=c.range.end;for pass in &c.passes{launches+=1;let(o,r)=pass.data(&c.prepared);assert!(r.len()<=MAX_REFS);for b in 0..BINS{actual[b].extend(r[o[b]as usize..o[b+1]as usize].iter().map(|n|*n+(c.range.start/3)as u32));}}}
+        assert_eq!(end,vertices.len());assert_eq!(actual,expected);assert!(launches<=MAX_STREAM_PASSES);
+        println!("OBSERVED_CUDA_MESH_PLAN_PASS vertices={} references=570940 chunks={} launches={launches}",vertices.len(),chunks.len());
     }
     #[test]fn ordered_stream_host_exact_rgba(){
         let Ok(exe)=std::env::var("MAP_CUDA_HOST_ORACLE")else{return;};
