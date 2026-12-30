@@ -72,10 +72,13 @@ with tempfile.TemporaryDirectory() as work:
     h,b=ok(base,path(prefix),'POST',post(ids,**kw));assert h.get('X-Map-Partial')=='true' and h.get('Cache-Control')=='no-store' and h.get('X-Map-Cache')!='HIT';receipt=h.get('X-Map-Diagnostic');assert re.fullmatch('[0-9a-f]{32}',receipt or ''),h
     rh,raw=ok(base,prefix+'/diagnostics/'+receipt);assert rh.get('Cache-Control')=='no-store';assert all(secret.encode() not in raw for secret in ['password=','dbname=','SELECT ','column_removed_from_table','definitely_missing_diagnostics_table']);return b,receipt,json.loads(raw)
    original=ok(base,path(p)+'?layers='+','.join(valid)+'&renderer=cpu')[1]
-   # A complete tolerant preview may reuse the prior strict full PNG; an
-   # explicit fresh retry must bypass both that PNG and the matching PG bytes.
-   h,b=ok(base,path(p),'POST',post(valid));assert h.get('X-Map-Cache')=='HIT' and b==original
+   # An ordinary external PostGIS source without verified immutable revision
+   # must not reuse a completed PNG. Both tolerant and explicit fresh requests
+   # still return exactly the same complete image and perform actual SQL.
    before=json.loads(ok(base,p+'/healthz')[1])['postgis_source']['queries_started']
+   h,b=ok(base,path(p),'POST',post(valid));assert h.get('X-Map-Cache')=='MISS' and b==original
+   after_complete=json.loads(ok(base,p+'/healthz')[1])['postgis_source']['queries_started'];assert after_complete>before,(before,after_complete)
+   before=after_complete
    h,b=ok(base,path(p),'POST',post(valid,fresh=True));assert h.get('X-Map-Cache')=='MISS' and b==original and h.get('X-Map-Partial')!='true'
    after=json.loads(ok(base,p+'/healthz')[1])['postgis_source']['queries_started'];assert after>before,(before,after)
    b,receipt,r=partial(p,all_ids);assert png(b).tobytes()==png(original).tobytes(),'healthy layer order/opacity changed or failed mask leaked'

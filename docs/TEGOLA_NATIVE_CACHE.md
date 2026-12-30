@@ -45,8 +45,10 @@ parent bytes under a higher XYZ coordinate, as that moves the geometry.
   At extent 4096, z14→z22 samples represent approximately 16 screen pixels
   per source-grid step. MapLibre and native raster use the same source bytes but do not
   promise pixel-identical rendering or lossless original SQL equivalence.
-- Current native security caps: 2 MiB compressed/raw input, 8 MiB expanded/decoded
-  representation, 20,000 MVT features, 250,000 vertices. Dense source tiles may reject;
+- Current wire/legacy SDK caps: 2 MiB compressed/raw input, 8 MiB expanded
+  representation, 8 MiB decoded layer estimate, 20,000 MVT features, 250,000
+  vertices per layer. Managed project generations have a separate admission
+  contract below. Dense source tiles may still reject;
   these limits remain enforced for the single generated vector cache; unsupported requests fail closed, not through an alternative parent cache.
 - The direct Rust API supports CPU and existing explicit Vulkan/CUDA SDK backends.
   Server selection and persistent producer IPC use the same validated cache; no GPU or complete world validation is implied by a CPU fixture.
@@ -72,8 +74,13 @@ a miss connects to the configured persistent local Go worker via a bounded
 Unix socket request. A pending token identifies a private staged gzip file.
 Rust verifies its exact size/digest, validates all MVT layers/fields/geometry
 kinds and selected predicates, and only then authorizes commit. Unexpected
-layers, fields, feature IDs, unknown protobuf fields and unused key/value
-data are rejected before publication. Cold PNG callers reuse the decoded
+layers, fields, feature IDs, unknown protobuf fields and unused dictionary
+values are rejected before publication. Authorized nullable columns may leave
+unused key names. Parallel PostGIS may repeat the same authorized dictionary
+key string at different indices; every feature must still contain each
+logical property at most once (including aliases), with the declared scalar
+type and membership. Unknown/conflicting fields remain rejected, and original
+PBF bytes and feature order are retained. Cold PNG callers reuse the decoded
 validated layers; warm MapLibre callers may use original verified bytes
 without decoding. The trusted private cache is not a cryptographic signature
 against a privileged operator who can alter both file and proof.
@@ -83,8 +90,18 @@ collector used by native MVT paint validation; project compilation must check
 source schema and explicit field authorization separately. Hidden SQL
 predicate-only fields remain hidden. Only predicates whose fields are
 explicitly projected can be independently rechecked in encoded MVT. The
-initial profile also caps aggregate decoded layer estimates at 32 MiB and
-uses a bounded four-worker native acquisition window.
+project profile caps the total decoded estimate at 32 MiB. Newly compiled
+attested managed sources can allocate that existing aggregate allowance to a
+single dense layer, instead of an artificial 8 MiB per-layer limit. The
+immutable manifest hashes the exact allowance: existing 8 MiB generations
+and newly compiled external sources keep their original default contract.
+There is no environment switch or increase to wire, feature, vertex, command
+or aggregate limits. Geometry and property charges are checked during native
+allocation. At most four admitted dense decodes hold full estimated 32 MiB
+slots through request-local native rendering; excess concurrency reports a
+retryable busy condition. This is a conservative budget estimate, not a
+measurement of process RSS. Ordinary small decodes do not consume those
+extra admission slots.
 
 This is an isolated native API; wiring it into Studio's live project renderer
 and MapLibre route is separate work. The native producer is a persistent Go
@@ -93,6 +110,8 @@ platform-neutral subject to local filesystem support.
 
 ### Existing saved projects and PostgreSQL geometry
 
-The saved project schema, IDs, filters, paint, history, imported PBF and database are not rewritten to adopt Tegola. An operator can plan and activate a compatible saved revision against the existing attested database, without another OSM import. A new source/filter revision requires an explicit new cache generation; unsupported geometry or style receives a diagnostic reason. Old generated vector-cache preferences/files are ignored and never cleaned automatically. A historical reserved `regional` source in plain `map_region` is still managed but cannot be verified as an immutable generation; activation requires explicit validated data revision, never a hidden direct query. A separately authorized external catalog alias is unaffected. Final PNG, raster caches and generic MBTiles/archive input support remain separate.
+The saved project schema, IDs, filters, paint, history, imported PBF and database are not rewritten to adopt Tegola. An operator can plan and activate a compatible saved revision against the existing attested database, without another OSM import. Re-prepare/activate an existing managed project to adopt the new bounded
+admission manifest; old files/proofs are not changed and another OSM import
+is unnecessary. A new source/filter revision requires an explicit new cache generation; unsupported geometry or style receives a diagnostic reason. Old generated vector-cache preferences/files are ignored and never cleaned automatically. A historical reserved `regional` source in plain `map_region` is still managed but cannot be verified as an immutable generation; activation requires explicit validated data revision, never a hidden direct query. A separately authorized external catalog alias is unaffected. Final PNG, raster caches and generic MBTiles/archive input support remain separate.
 
 For cold PostgreSQL tiles, spatial predicates, transformation, source-side simplification, membership, clipping and MVT quantization run through native PostGIS SQL under the compiled source contract. Rust validates and decodes the same persisted PBF, then prepares visual paint/labels and rasterizes on the selected renderer; these visual operations are not a second database geometry cache. A verified warm tile reads from the Tegola file cache, without SQL. Limits and quantization remain explicit; not every original native geometry operation can be reconstructed from clipped MVT.

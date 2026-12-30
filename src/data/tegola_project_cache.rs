@@ -40,6 +40,22 @@ impl CacheFault{
               "excessive MVT geometry commands"=>("native_command_count",Budget),
               "MVT vertex budget exceeded"=>("native_vertex_count",Budget),
               "invalid MVT ring length"=>("native_ring_length",InvalidData),
+              "invalid MVT string"=>("native_invalid_string",InvalidData),
+              "invalid MVT scalar"|"invalid MVT scalar range"=>("native_invalid_scalar",InvalidData),
+              "MVT property type mismatch"=>("native_property_type_mismatch",InvalidData),
+              "unused MVT project value could expose unselected data"=>("native_unused_dictionary_value",InvalidData),
+              "unexpected MVT project attribute"=>("native_unselected_attribute",InvalidData),
+              "unexpected MVT project source layer"|"duplicate or invalid MVT layer"=>("native_layer_identity",InvalidData),
+              "unexpected MVT project feature identity"=>("native_feature_identity",InvalidData),
+              "MVT project geometry kind differs from manifest"|"invalid MVT geometry kind"|"unsupported MVT geometry"=>("native_geometry_type_mismatch",InvalidData),
+              "invalid MVT project tags"|"invalid MVT project key index"|"invalid MVT project value index"|"malformed MVT tags"|"invalid MVT key index"|"invalid MVT value index"|"duplicate MVT feature key"=>("native_dictionary_index",InvalidData),
+              "duplicate or invalid MVT key"=>("native_dictionary_key",InvalidData),
+              "MVT project contains row outside declared data predicate"=>("native_predicate_mismatch",InvalidData),
+              "degenerate MVT ring"=>("native_degenerate_ring",InvalidData),
+              "MVT hole without exterior"=>("native_unbound_hole",InvalidData),
+              "MVT buffer exceeds one tile"|"MVT buffered wrap unsupported"=>("native_coordinate_range",InvalidData),
+              "invalid MVT geometry command"|"missing MVT command"|"unexpected MVT point commands"|"missing MVT geometry"|"empty MVT line"|"empty MVT polygon"|"invalid MVT line"=>("native_geometry_command",InvalidData),
+              "invalid MVT packed array"|"invalid MVT layer framing"|"invalid MVT Tile message"|"unexpected MVT project tile field"|"unexpected MVT project feature field"|"unexpected MVT project layer field"=>("native_wire_format",InvalidData),
               "vector MBTiles decoded budget exceeded"=>("native_layer_bytes",Budget),
               "MVT project decoded aggregate budget exceeded"|"native measure aggregate budget exceeded"|"native MVT aggregate projection budget exceeded"=>("native_aggregate_bytes",Budget),
               "native measure decoded layer budget exceeded"|"native MVT restored layer budget exceeded"|"native restored properties exceed layer budget"=>("native_layer_bytes",Budget),
@@ -59,7 +75,7 @@ impl CacheFault{
               "Tegola physical source visibility excludes overlay anchor; recompile required"=>("source_visibility_changed",Style),
               "unknown requested MVT source membership"|"missing membership field"|"invalid, unknown or duplicate MVT membership token"=>("membership_invalid",InvalidData),
               "Tegola publication proof mismatch"|"Tegola publication proof without tile"|"Tegola published tile digest mismatch"|"Tegola pending digest mismatch"|"Tegola committed bytes differ from validated staging"=>("cache_proof_mismatch",InvalidData),
-              "Tegola native cache workers busy"|"Tegola cold cache queue busy"|"Tegola cold cache queue full"=>("native_or_cold_queue",Busy),
+              "Tegola native cache workers busy"|"Tegola cold cache queue busy"|"Tegola cold cache queue full"|"Tegola dense decode admission busy"=>("native_or_cold_queue",Busy),
               "Tegola IPC request timed out"=>("ipc_timeout",Busy),
               "offline/speculative Tegola parent is not ready"=>("ready_cache_missing",Unavailable),
               "Tegola IPC path is not a local socket"=>("ipc_unavailable",Unavailable),
@@ -96,7 +112,7 @@ fn key(map:&str,t:Tile)->String{format!("{map}/{}/{}/{}",t.z,t.x,t.y)}
 pub const MAX_PROJECT_GROUPS:usize=24;
 #[derive(Clone,Debug)]
 pub struct TegolaProjectCache{
-    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,measured_layers:BTreeSet<String>,compact_measured_layers:BTreeSet<String>,exact_point_layers:BTreeSet<String>,member_contracts:BTreeMap<String,BTreeMap<String,Option<crate::catalog::FilterExpr>>>,
+    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,decoded_layer_allowance:usize,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,measured_layers:BTreeSet<String>,compact_measured_layers:BTreeSet<String>,exact_point_layers:BTreeSet<String>,member_contracts:BTreeMap<String,BTreeMap<String,Option<crate::catalog::FilterExpr>>>,
     visibility:BTreeMap<String,BTreeMap<String,u32>>,
 }
 #[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
@@ -150,7 +166,8 @@ impl TegolaProjectCache{
         if let Some(policy)=source.get("anchor_policy"){
             ensure!(cap>=14&&policy.as_object().is_some_and(|p|p.len()==3)&&policy["logical_region_zoom"].as_u64()==Some(14)&&policy["physical_maxzoom"].as_u64()==Some(u64::from(cap))&&policy["addressing"].as_str()==Some("sparse_actual_xyz"),"Tegola project anchor policy mismatch");
         }
-        Self::validate_limits(&source["consumer_limits"])?;
+        ensure!(source.get("cache_layout").is_none(),"unsupported Tegola cache layout");
+        let decoded_layer_allowance=Self::validate_limits(&source["consumer_limits"])?;
         let layers=source["layers"].as_array().filter(|v|(1..=MAX_PROJECT_GROUPS).contains(&v.len())).context("invalid Tegola project layers")?;
         let mut unique=BTreeSet::new();let mut specs=Vec::with_capacity(layers.len());let mut native_projections=BTreeMap::new();let mut measured_layers=BTreeSet::new();let mut compact_measured_layers=BTreeSet::new();let mut exact_point_layers=BTreeSet::new();let mut member_contracts=BTreeMap::new();let mut visibility=BTreeMap::new();
         for v in layers{
@@ -228,12 +245,14 @@ impl TegolaProjectCache{
         }
         let root=root.canonicalize()?;ensure!(root.is_dir(),"Tegola cache root unavailable");
         ensure!(socket.is_absolute(),"Tegola IPC socket path must be absolute");
-        Ok(Self{root,socket:socket.to_owned(),map,project,data_revision,cap,specs,native_projections,measured_layers,compact_measured_layers,exact_point_layers,member_contracts,visibility})
+        Ok(Self{root,socket:socket.to_owned(),map,project,data_revision,cap,decoded_layer_allowance,specs,native_projections,measured_layers,compact_measured_layers,exact_point_layers,member_contracts,visibility})
     }
-    fn validate_limits(limits:&Value)->Result<()>{
-        for (name,value) in [("compressed_bytes",2097152),("expanded_bytes",8388608),("features",20000),("vertices_per_layer",250000),("command_varints",750000),("tags",500000),("decoded_layer_bytes",8388608),("decoded_project_bytes",33554432)]{
+    fn validate_limits(limits:&Value)->Result<usize>{
+        let decoded_layer_allowance=limits["decoded_layer_bytes"].as_u64().filter(|v|matches!(*v,8388608|33554432)).context("Tegola project consumer limits mismatch")?;
+        ensure!(limits.as_object().is_some_and(|v|v.len()==8),"Tegola project consumer limits mismatch");
+        for (name,value) in [("compressed_bytes",2097152),("expanded_bytes",8388608),("features",20000),("vertices_per_layer",250000),("command_varints",750000),("tags",500000),("decoded_layer_bytes",decoded_layer_allowance),("decoded_project_bytes",33554432)]{
             ensure!(limits[name].as_u64()==Some(value),"Tegola project consumer limits mismatch");
-        }Ok(())
+        }Ok(decoded_layer_allowance as usize)
     }
     pub fn map(&self)->&str{&self.map}
     pub fn project(&self)->&str{&self.project}
@@ -261,7 +280,7 @@ impl TegolaProjectCache{
     }
     fn validate_native(&self,anchor:Tile,bytes:&[u8])->Result<ValidatedMvtTile>{
         let fault=|phase:&'static str|move|e:anyhow::Error|CacheFault::at(e,phase,Some(anchor),Some(bytes.len()));
-        let mut validated=mvt_decode::validate_project_bytes(anchor,bytes,&self.specs).map_err(fault("native_decode"))?;
+        let mut validated=mvt_decode::validate_project_bytes_for_generation(anchor,bytes,&self.specs,self.decoded_layer_allowance).map_err(fault("native_decode"))?;
         validated.validate_memberships_at_zoom(&self.member_contracts,&self.visibility).map_err(fault("membership_validate"))?;
         validated.restore_exact_points(&self.exact_point_layers).map_err(fault("exact_point_validate"))?;
         validated.restore_line_measures(&self.measured_layers,Some(&self.compact_measured_layers)).map_err(fault("line_measure_validate"))?;
@@ -515,7 +534,7 @@ mod flight_tests{
         let map="rms_0123456789abcdef01234567".to_owned();
         let target=Tile::new(18,80008,80008).unwrap();
         let anchor=Tile::new(14,5000,5000).unwrap();
-        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:map.clone(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::new()};
+        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:map.clone(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,decoded_layer_allowance:8388608,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::new()};
         let dir=root.join(&map).join("14").join("5000");
         std::fs::create_dir_all(&dir).unwrap();
         // An encoded, independently witnessed empty MVT, with the exact
@@ -541,7 +560,7 @@ mod flight_tests{
         use std::sync::atomic::{AtomicUsize,Ordering};
         let temp=tempfile::tempdir().unwrap();
         let root=temp.path().canonicalize().unwrap();
-        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:"rms_0123456789abcdef01234567".into(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::new()};
+        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:"rms_0123456789abcdef01234567".into(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,decoded_layer_allowance:8388608,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::new()};
         let target=Tile::new(18,80008,80008).unwrap();
         let calls=Arc::new(AtomicUsize::new(0));
         let barrier=Arc::new(tokio::sync::Barrier::new(8));
@@ -611,6 +630,11 @@ mod fault_tests{
         let f=CacheFault::from_error(&err,"server_source",None);
         assert_eq!(f.cause,"producer_rejected");assert!(f.sqlstate.is_none());assert!(!err.to_string().contains("secret"));
     }
+    #[test]fn safe_native_failures_distinguish_dictionary_and_geometry_without_raw_data(){
+        for (msg,cause) in [("unused MVT project value could expose unselected data","native_unused_dictionary_value"),("degenerate MVT ring","native_degenerate_ring"),("invalid MVT string","native_invalid_string"),("MVT project geometry kind differs from manifest","native_geometry_type_mismatch"),("unexpected MVT project attribute","native_unselected_attribute")]{let e=anyhow::anyhow!(msg);assert_eq!(CacheFault::from_error(&e,"native_decode",None).cause,cause);}
+        let e=anyhow::anyhow!("unknown private attribute content");let f=CacheFault::from_error(&e,"native_decode",None);
+        assert_eq!(f.cause,"native_payload_rejected");assert!(!f.to_string().contains("private"));
+    }
     #[test]fn actual_excessive_mvt_features_classified_before_native_allocation(){
         use geozero::mvt::{Tile as MvtTile,Message,tile};
         let anchor=Tile::new(9,321,187).unwrap();
@@ -623,4 +647,31 @@ mod fault_tests{
         assert_eq!(fault.cause,"native_feature_count");assert_eq!(fault.class,CacheFaultClass::Budget);assert_eq!(fault.anchor,Some(anchor));
         println!("TEGOLA_FAULT_BUDGET_PASS source=9/321/187 count=20001 encoded_bytes={} cause={}",bytes.len(),fault.cause);
     }
+}
+
+#[cfg(test)]
+mod public_fixture_decode_diagnosis{
+ use super::*;
+ #[test]
+ fn public_mvt_fixture_decode_diagnosis()->Result<()>{
+    let Ok(manifest)=std::env::var("RUSTMAP_DIAG_MANIFEST")else{return Ok(())};
+    let raw=std::env::var("RUSTMAP_DIAG_RAW")?;
+    let anchor_string=std::env::var("RUSTMAP_DIAG_ANCHOR")?;
+    let nums=anchor_string.split('/').map(str::parse::<u32>).collect::<std::result::Result<Vec<_>,_>>()?;
+    ensure!(nums.len()==3,"expected fixture XYZ");
+    let anchor=Tile::new(u8::try_from(nums[0])?,nums[1],nums[2])?;
+    let root=tempfile::tempdir()?;
+    let cache=TegolaProjectCache::open(Path::new(&manifest),root.path(),&root.path().join("no-producer.sock"))?;
+    let mut bytes=Vec::new();std::fs::File::open(raw)?.take(mvt_decode::MAX_COMPRESSED_BYTES as u64+1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len()<=mvt_decode::MAX_COMPRESSED_BYTES,"fixture encoded input too large");
+    match cache.validate_native(anchor,&bytes){
+        Ok(tile)=>{println!("TEGOLA_PUBLIC_FIXTURE_NATIVE_OK estimated={} encoded={}",tile.decoded_budget_bytes(),bytes.len());}
+        Err(error)=>{let fault=CacheFault::from_error(&error,"fixture_native",Some(anchor));
+            // Never print arbitrary SQL/attribute/source data. This
+            // reproducer reports only exact allowlisted static codes.
+            println!("TEGOLA_PUBLIC_FIXTURE_NATIVE_REJECT phase={} cause={} class={:?} encoded={}",fault.phase,fault.cause,fault.class,bytes.len());
+        }
+    }
+    Ok(())
+ }
 }

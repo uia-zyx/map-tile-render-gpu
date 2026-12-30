@@ -131,6 +131,9 @@ jobs:
           RUSTMAP_TEGOLA_POINT_DSN="$MAP_TILE_TEST_POSTGIS_DSN" RUSTMAP_TEGOLA_POINT_OUT="$RUNNER_TEMP/tegola-point-reference" cargo test --locked --test tegola_point_exact -- --nocapture
           cargo test --locked --test tegola_point_domain -- --nocapture
           cargo test --locked --lib native_property_tests -- --nocapture
+          cargo test --locked --lib dense_generation_admission_preserves_geometry_and_aggregate_bound -- --nocapture
+          cargo test --locked --lib parallel_project_dictionary_aliases_preserve_exact_members_and_reject_duplicate_feature_fields -- --nocapture
+          cargo test --locked --lib fault_tests -- --nocapture
           cargo test --locked --lib native_geometry_eligibility_tests -- --nocapture
           cargo test --locked --lib flight_tests -- --nocapture
           cargo test --locked --lib expanded_physical_key_tests -- --nocapture

@@ -239,8 +239,8 @@ impl Runtime{
     async fn prepare(&self,app:&App,target:Tile,members:&RequestMemo)->Result<Arc<PreparedParent>>{
         let raw=self.acquire(app,target).await?;let anchor=raw.encoded().anchor;
         let cache=self.cache.clone();let map=self.active.map.clone();
-        let layers=tokio::task::spawn_blocking(move||->Result<_>{
-            let raw=raw.into_validated(&cache)?;let mut result=BTreeMap::new();let mut index_bytes=0usize;
+        let (layers,dense_decode_reservation)=tokio::task::spawn_blocking(move||->Result<_>{
+            let raw=raw.into_validated(&cache)?;let dense_decode_reservation=raw.decode_reservation();let mut result=BTreeMap::new();let mut index_bytes=0usize;
             for layer in raw.into_layers(){let name=layer.name().to_owned();let mut indices=BTreeMap::new();
                 // Index each validated membership once per physical source;
                 // subsequent native thematic paints clone only their rows.
@@ -256,9 +256,9 @@ impl Runtime{
                 }
                 let (json,measures)=layer.into_native_parts();result.insert(name,PreparedLayer{json:Arc::new(json),measures:measures.map(Arc::new),scene:OnceCell::new(),indices:indices.into_iter().map(|(k,v)|(k,Arc::new(v))).collect(),member_scenes:std::sync::Mutex::new(BTreeMap::new())});
             }
-            Ok(result)
+            Ok((result,dense_decode_reservation))
         }).await??;
-        Ok(Arc::new(PreparedParent{map,anchor,layers,member_bytes:members.member_bytes.clone(),member_builds:members.member_builds.clone()}))
+        Ok(Arc::new(PreparedParent{map,anchor,layers,_dense_decode_reservation:dense_decode_reservation,member_bytes:members.member_bytes.clone(),member_builds:members.member_builds.clone()}))
     }
     fn checked_source_anchor(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style)->Result<(&MvtLayerSpec,Tile)>{
         let spec=self.verify_style(idx,style)?;
@@ -387,7 +387,7 @@ impl Runtime{
 }
 struct PreparedMember{json:Arc<geojson::GeoJson>,scene:Arc<Scene>}
 struct PreparedLayer{json:Arc<geojson::GeoJson>,measures:Option<Arc<Vec<map_tile_render_gpu::mvt_decode::NativeLineMeasure>>>,scene:OnceCell<Arc<Scene>>,indices:BTreeMap<String,Arc<Vec<usize>>>,member_scenes:std::sync::Mutex<BTreeMap<String,Arc<OnceCell<PreparedMember>>>>}
-struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLayer>,member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>}
+struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLayer>,_dense_decode_reservation:Option<Arc<map_tile_render_gpu::mvt_decode::ProjectDecodeReservation>>,member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>}
 /// Per-composite shared parent decode/index; not a second disk cache. Dropping
 /// the request drops the source scene once no renderer retains it.
 pub(super) struct RequestMemo{

@@ -181,6 +181,9 @@ func readManifest(path string) (manifest, error) {
 		return m, errors.New("consumer limit mismatch")
 	}
 	for k, v := range expected {
+		if k == "decoded_layer_bytes" {
+			if n, ok := limits[k].(json.Number); ok && n.String() == fmt.Sprint(32<<20) { continue }
+		}
 		if n, ok := limits[k].(json.Number); !ok || n.String() != fmt.Sprint(v) {
 			return m, errors.New("consumer limit mismatch")
 		}

@@ -333,11 +333,11 @@ fn paint_for(l:&Layer,g:&Group,member:Option<&str>)->Vec<Value>{
  out
 }
 fn q(s:&str)->String{serde_json::to_string(s).expect("TOML safe string")}
-fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTreeMap<String,Group>,leaves:&BTreeMap<String,Leaf>,paint:Vec<Value>,unsupported:&[Issue],native_fidelity:&[Issue])->Result<Bundle>{
+fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTreeMap<String,Group>,leaves:&BTreeMap<String,Leaf>,paint:Vec<Value>,unsupported:&[Issue],native_fidelity:&[Issue],managed_source:bool)->Result<Bundle>{
  let cap=req.cache_maxzoom;
  let layers=groups.values().map(|g|{let mut layer=json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter});if let Some(p)=&g.projection{layer["native_projection"]=json!(p);}if let Some(p)=&g.source_zoom_policy{layer["source_zoom_policy"]=json!(p);}if !g.members.is_empty(){layer["members"]=json!(g.members);}if !g.visibility.is_empty(){layer["source_visibility"]=json!(g.visibility);}if g.measured{layer["native_line_measures"]=json!(true);layer["native_line_measure_encoding"]=json!("rmsm1");}if g.exact_points{layer["native_point_coordinates"]=json!(NATIVE_POINT_COORDINATE_ENCODING);if let Some(domain)=&g.point_domain{layer["native_point_domain"]=json!(domain);}}layer}).collect::<Vec<_>>();
  let source=json!({"project":project,"source_id":scope,"data_revision":data_revision,"cap":cap,"layers":layers,"validation_profile":"rust-native-mvt-v1","anchor_policy":{"logical_region_zoom":14,"physical_maxzoom":cap,"addressing":"sparse_actual_xyz"},
-   "consumer_limits":{"compressed_bytes":2097152,"expanded_bytes":8388608,"features":20000,"vertices_per_layer":250000,"command_varints":750000,"tags":500000,"decoded_layer_bytes":8388608,"decoded_project_bytes":33554432}});
+   "consumer_limits":{"compressed_bytes":2097152,"expanded_bytes":8388608,"features":20000,"vertices_per_layer":250000,"command_varints":750000,"tags":500000,"decoded_layer_bytes":if managed_source{33554432}else{8388608},"decoded_project_bytes":33554432}});
  let map=format!("rms_{}",&digest(&source)?[..24]);
  let manifest=json!({"format":"rms-tegola-cache-v2","map":map,"cache_maxzoom":cap,"source_manifest":source,"native_lossless":false});
  let mut toml=format!("tile_buffer = 64\n[webserver]\nport = \"127.0.0.1:8080\"\n[cache]\ntype = \"file\"\nbasepath = \"${{TEGOLA_CACHE_PATH}}\"\nmax_zoom = {cap}\n[[providers]]\nname = \"rms\"\ntype = \"mvt_postgis\"\nuri = \"${{TEGOLA_PG_URI}}\"\nsrid = 3857\n");
@@ -462,7 +462,7 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  tx.commit().await?;
  plan.group_count=groups.len();
  if groups.len()>MAX_GROUPS{plan.issues.push(Issue{id:"project".into(),reason:"query_group_budget"});}
- if plan.issues.is_empty()&&!groups.is_empty(){plan.bundle=Some(generate(project,req,&scope,&data_revision,&groups,&leaves,paint,&plan.maplibre_unsupported,&plan.native_fidelity_issues)?);}
+ if plan.issues.is_empty()&&!groups.is_empty(){plan.bundle=Some(generate(project,req,&scope,&data_revision,&groups,&leaves,paint,&plan.maplibre_unsupported,&plan.native_fidelity_issues,managed.is_some())?);}
  Ok(plan)
 }
 fn private_dir(p:&Path)->Result<()>{
@@ -618,7 +618,10 @@ mod tests{
   tx.commit().await.unwrap();drop(client);connection.await.unwrap();
   let src=MvtSourceTile::from_bytes(anchor,&bytes).unwrap();let raw=src.decode_layer(&MvtLayerSpec{name:g.name.clone(),fields:g.fields.clone(),filter:None}).unwrap();
   let geojson::GeoJson::FeatureCollection(raw)=raw else{panic!("fixture raw collection")};let raw=raw.features[0].properties.as_ref().unwrap();assert_eq!(raw["tags.highway"],"primary");assert!(!raw.contains_key("id")&&!raw.contains_key("tags.population")&&!raw.contains_key("tags"));
-  let mut groups=BTreeMap::new();groups.insert(g.id.clone(),g.clone());let req=Request{revision:"a".repeat(64),cache_maxzoom:14};let bundle=generate("managed-property",&req,"scope",&generation,&groups,&BTreeMap::new(),vec![],&[],&[]).unwrap();
+  let mut groups=BTreeMap::new();groups.insert(g.id.clone(),g.clone());let req=Request{revision:"a".repeat(64),cache_maxzoom:14};let bundle=generate("managed-property",&req,"scope",&generation,&groups,&BTreeMap::new(),vec![],&[],&[],true).unwrap();
+  assert_eq!(bundle.manifest["source_manifest"]["consumer_limits"]["decoded_layer_bytes"],33554432);assert_eq!(bundle.manifest["source_manifest"]["consumer_limits"]["decoded_project_bytes"],33554432);
+  let external=generate("managed-property",&req,"scope",&generation,&groups,&BTreeMap::new(),vec![],&[],&[],false).unwrap();
+  assert_eq!(external.manifest["source_manifest"]["consumer_limits"]["decoded_layer_bytes"],8388608);assert_ne!(bundle.map,external.map);
   let td=tempfile::tempdir().unwrap();let manifest=td.path().join("export.json");std::fs::write(&manifest,serde_json::to_vec(&bundle.manifest).unwrap()).unwrap();let dir=td.path().join(&bundle.map).join("14/5000");std::fs::create_dir_all(&dir).unwrap();
   // Test-only proof for actual SQL-generated standard MVT, not a producer
   // lifecycle witness. Hosted IPC separately exercises genuine Go commit.

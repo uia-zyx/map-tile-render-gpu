@@ -10,6 +10,24 @@ use std::{collections::{BTreeMap,BTreeSet},io::Read,path::{Path,PathBuf},fs};
 pub const MAX_COMPRESSED_BYTES:usize=2*1024*1024;
 const MAX_BLOB:usize=MAX_COMPRESSED_BYTES;
 const MAX_OUTPUT:usize=8*1024*1024;
+pub const MAX_PROJECT_DECODED_BYTES:usize=32*1024*1024;
+/// Dense native decode consumes one estimated aggregate slot only once a
+/// generation-authorized single layer exceeds the original 8 MiB allowance.
+/// Four slots bound concurrent extra dense admissions to 128 MiB of the
+/// existing estimate; this is not a measurement of allocator RSS.
+#[derive(Debug)]
+pub struct ProjectDecodeReservation{_permit:tokio::sync::OwnedSemaphorePermit}
+static DENSE_DECODE_SLOTS:std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>>=std::sync::OnceLock::new();
+type DecodeReservation=Option<std::sync::Arc<ProjectDecodeReservation>>;
+fn reserve_dense(allowance:usize,estimate:usize,reservation:&mut DecodeReservation)->Result<()>{
+ if allowance>MAX_OUTPUT&&estimate>MAX_OUTPUT&&reservation.is_none(){
+  let permit=DENSE_DECODE_SLOTS.get_or_init(||std::sync::Arc::new(tokio::sync::Semaphore::new(4))).clone().try_acquire_owned().context("Tegola dense decode admission busy")?;
+  *reservation=Some(std::sync::Arc::new(ProjectDecodeReservation{_permit:permit}));
+ }Ok(())
+}
+fn charge(total:&mut usize,cost:usize,limit:usize,allowance:usize,error:&'static str,reservation:&mut DecodeReservation)->Result<()>{
+ *total=total.checked_add(cost).context("MVT decoded budget overflow")?;ensure!(*total<=limit,error);reserve_dense(allowance,*total,reservation)
+}
 const MAX_VERTICES:usize=250_000;
 const MAX_FEATURES:usize=20_000;
 /// Reserved, generation-derived logical-leaf membership; never an arbitrary
@@ -160,16 +178,31 @@ fn geometry(f:&tile::Feature,extent:u32,t:Tile,budget:&mut usize)->Result<geojso
  }
  if typ==2{ensure!(!lines.is_empty(),"empty MVT line");Ok(if lines.len()==1{LineString(lines.remove(0))}else{MultiLineString(lines)})}else{ensure!(!polygons.is_empty(),"empty MVT polygon");Ok(if polygons.len()==1{Polygon(polygons.remove(0))}else{MultiPolygon(polygons)})}
 }
-fn decode_layer(decoded:&MvtTile,spec:&MvtLayerSpec,t:Tile,include_id:bool)->Result<(geojson::GeoJson,usize)>{
+fn decode_layer(decoded:&MvtTile,spec:&MvtLayerSpec,t:Tile,include_id:bool,authorized_aliases:bool,limit:usize,allowance:usize,error:&'static str,reservation:&mut DecodeReservation)->Result<(geojson::GeoJson,usize)>{
  let mut names=std::collections::BTreeSet::new();let mut selected=None;
  for layer in &decoded.layers{ensure!(valid_name(&layer.name)&&names.insert(layer.name.as_str()),"duplicate or invalid MVT layer");if layer.name==spec.name{selected=Some(layer);}}
  let mut features=Vec::new();let mut budget=MAX_VERTICES;let mut output_bytes=0usize;
  if let Some(layer)=selected{
  let extent=layer.extent.unwrap_or(4096);
- let mut keys=std::collections::BTreeSet::new();ensure!(layer.keys.iter().all(|k|valid_name(k)&&keys.insert(k)),"duplicate or invalid MVT key");
+ // MVT 2.1 requires unique feature tag key indices, while layer
+ // dictionary strings SHOULD be unique. PostGIS parallel ST_AsMVT can
+ // emit equivalent dictionaries under different indices. Only an exact
+ // generation-authorized project schema may accept those name aliases.
+ // Legacy MBTiles/raw SDK preserve their existing strict dictionary rule.
+ let mut keys=std::collections::BTreeSet::new();ensure!(layer.keys.iter().all(|k|valid_name(k)&&
+     if authorized_aliases{spec.fields.contains_key(k)}else{keys.insert(k)}),"duplicate or invalid MVT key");
  for f in &layer.features{ensure!(f.tags.len()%2==0,"malformed MVT tags");let mut props=Map::new();let mut seen=std::collections::BTreeSet::new();
-  for pair in f.tags.chunks_exact(2){let k=layer.keys.get(pair[0] as usize).context("invalid MVT key index")?;let v=layer.values.get(pair[1] as usize).context("invalid MVT value index")?;ensure!(seen.insert(pair[0]),"duplicate MVT feature key");if let Some(typ)=spec.fields.get(k){let value=scalar(v)?;ensure!(scalar_type(&value)==Some(typ.as_str()),"MVT property type mismatch");output_bytes+=k.len()+value.as_str().map_or(24,str::len)+16;props.insert(k.clone(),value);}}
-  let before=budget;let g=geometry(f,extent,t,&mut budget)?;output_bytes+=(before-budget)*64+96;ensure!(output_bytes<=MAX_OUTPUT,"vector MBTiles decoded budget exceeded");
+  for pair in f.tags.chunks_exact(2){let k=layer.keys.get(pair[0] as usize).context("invalid MVT key index")?;let v=layer.values.get(pair[1] as usize).context("invalid MVT value index")?;ensure!(seen.insert(k.as_str()),"duplicate MVT feature key");if let Some(typ)=spec.fields.get(k){let value=scalar(v)?;ensure!(scalar_type(&value)==Some(typ.as_str()),"MVT property type mismatch");charge(&mut output_bytes,k.len()+value.as_str().map_or(24,str::len)+16,limit,allowance,error,reservation)?;props.insert(k.clone(),value);}}
+  charge(&mut output_bytes,96,limit,allowance,error,reservation)?;
+  // Bound allocation before geometry decoding, not after retaining a full
+  // feature. Keep the independent 250k source vertex cap unchanged.
+  let available=(limit-output_bytes)/64;let local=budget.min(available);
+  // When entering a feature could exceed the old layer allowance reserve
+  // the dense slot first, using a conservative command-array upper bound.
+  let possible=local.min(f.geometry.len()/2);
+  reserve_dense(allowance,output_bytes.saturating_add(possible*64),reservation)?;
+  let mut remaining=local;let g=geometry(f,extent,t,&mut remaining).map_err(|e|if available<budget&&e.to_string()=="MVT vertex budget exceeded"{anyhow::anyhow!(error)}else{e})?;
+  let used=local-remaining;budget-=used;charge(&mut output_bytes,used*64,limit,allowance,error,reservation)?;
   if spec.filter.as_ref().is_none_or(|f|accepts(f,&props)){features.push(geojson::Feature{geometry:Some(geojson::Geometry::new(g)),properties:Some(props),id:if include_id{f.id.map(|v|geojson::feature::Id::Number(v.into()))}else{None},..Default::default()});}
  }
  }
@@ -192,7 +225,7 @@ impl MvtSourceTile{
     pub fn anchor(&self)->Tile{self.anchor}
     pub fn validate_target(&self,target:Tile)->Result<()>{ensure_descendant(self.anchor,target)}
     pub fn decode_layer(&self,spec:&MvtLayerSpec)->Result<geojson::GeoJson>{
-        spec.validate()?;Ok(decode_layer(&self.decoded,spec,self.anchor,true)?.0)
+        spec.validate()?;Ok(decode_layer(&self.decoded,spec,self.anchor,true,false,MAX_OUTPUT,MAX_OUTPUT,"vector MBTiles decoded budget exceeded",&mut None)?.0)
     }
 }
 /// Legacy MBTiles retains its existing nonempty BLOB and absent feature-ID
@@ -200,7 +233,7 @@ impl MvtSourceTile{
 pub fn decode_legacy_mbtiles(bytes:&[u8],anchor:Tile,spec:&MvtLayerSpec)->Result<geojson::GeoJson>{
     spec.validate()?;
     let t=MvtSourceTile::parse(anchor,bytes,false,false)?;
-    Ok(decode_layer(&t.decoded,spec,anchor,false)?.0)
+    Ok(decode_layer(&t.decoded,spec,anchor,false,false,MAX_OUTPUT,MAX_OUTPUT,"vector MBTiles decoded budget exceeded",&mut None)?.0)
 }
 
 /// Validated project-layer payloads, with no fields discarded from the
@@ -275,7 +308,7 @@ impl NativeLineMeasure{
     }
 }
 pub struct ValidatedMvtLayer{
-    pub(crate) anchor:Tile,pub(crate) spec:MvtLayerSpec,pub(crate) json:geojson::GeoJson,decoded_budget_bytes:usize,pub(crate) native_projection:Option<NativeMvtProjection>,pub(crate) line_measures:Option<Vec<NativeLineMeasure>>,encoded_extent:u32,pub(crate) members:Option<BTreeSet<String>>,
+    pub(crate) anchor:Tile,pub(crate) spec:MvtLayerSpec,pub(crate) json:geojson::GeoJson,decoded_budget_bytes:usize,pub(crate) native_projection:Option<NativeMvtProjection>,pub(crate) line_measures:Option<Vec<NativeLineMeasure>>,encoded_extent:u32,pub(crate) members:Option<BTreeSet<String>>,decode_reservation:DecodeReservation,
 }
 impl ValidatedMvtLayer{
     pub fn anchor(&self)->Tile{self.anchor}
@@ -290,7 +323,7 @@ impl ValidatedMvtLayer{
         let allowed=self.members.as_ref().context("MVT source has no logical memberships")?;
         let json=select_membership_json(&self.json,member,allowed)?;
         let mut spec=self.spec.clone();spec.fields.remove(MEMBER_FIELD);spec.filter=None;
-        Ok(Self{anchor:self.anchor,spec,json,decoded_budget_bytes:self.decoded_budget_bytes,native_projection:self.native_projection.clone(),members:None,line_measures:None,encoded_extent:self.encoded_extent})
+        Ok(Self{anchor:self.anchor,spec,json,decoded_budget_bytes:self.decoded_budget_bytes,native_projection:self.native_projection.clone(),members:None,line_measures:None,encoded_extent:self.encoded_extent,decode_reservation:self.decode_reservation.clone()})
     }
     pub fn into_native_parts(self)->(geojson::GeoJson,Option<Vec<NativeLineMeasure>>){(self.json,self.line_measures)}
 }
@@ -321,14 +354,14 @@ impl NativeMvtProjection{
         ensure!(r.managed_tags.is_subset(&self.tag_fields),"Tegola native source tag unavailable; recompile source");
         Ok(())
     }
-    fn restore(&self,spec:&MvtLayerSpec,json:&mut geojson::GeoJson)->Result<usize>{
+    fn restore(&self,spec:&MvtLayerSpec,json:&mut geojson::GeoJson,layer_base:usize,limit:usize,allowance:usize,error:&'static str,reservation:&mut DecodeReservation)->Result<usize>{
         self.validate(spec)?;
         let geojson::GeoJson::FeatureCollection(fc)=json else{bail!("native MVT expected feature collection")};
         let mut added=0usize;
         for feature in &mut fc.features{
             let props=feature.properties.as_mut().context("missing native MVT properties")?;
             for key in &self.null_fields{
-                if !props.contains_key(key){added=added.saturating_add(key.len()+64);props.insert(key.clone(),Value::Null);}
+                if !props.contains_key(key){charge(&mut added,key.len()+64,limit,MAX_OUTPUT,error,reservation)?;reserve_dense(allowance,layer_base+added,reservation)?;props.insert(key.clone(),Value::Null);}
             }
             // The managed import records an object of string valued OSM
             // tags. No alias is copied into the direct namespace. This
@@ -338,23 +371,25 @@ impl NativeMvtProjection{
                 for key in &self.tag_fields{
                     if let Some(value)=props.remove(&format!("tags.{key}")){
                         ensure!(value.is_string(),"native managed tag must be text");
-                        added=added.saturating_add(key.len()+64);tags.insert(key.clone(),value);
+                        charge(&mut added,key.len()+64,limit,MAX_OUTPUT,error,reservation)?;reserve_dense(allowance,layer_base+added,reservation)?;tags.insert(key.clone(),value);
                     }
                 }
-                added=added.saturating_add(64);props.insert("tags".into(),Value::Object(tags));
+                charge(&mut added,64,limit,MAX_OUTPUT,error,reservation)?;reserve_dense(allowance,layer_base+added,reservation)?;props.insert("tags".into(),Value::Object(tags));
             }
-            ensure!(added<=MAX_OUTPUT,"native restored properties exceed layer budget");
+
         }Ok(added)
     }
 }
 pub struct ValidatedMvtTile{
-    anchor:Tile,layers:Vec<ValidatedMvtLayer>,decoded_budget_bytes:usize,
+    anchor:Tile,layers:Vec<ValidatedMvtLayer>,decoded_budget_bytes:usize,layer_allowance:usize,decode_reservation:DecodeReservation,
 }
 impl ValidatedMvtTile{
     pub fn anchor(&self)->Tile{self.anchor}
     pub fn layers(&self)->&[ValidatedMvtLayer]{&self.layers}
     pub fn into_layers(self)->Vec<ValidatedMvtLayer>{self.layers}
     pub fn decoded_budget_bytes(&self)->usize{self.decoded_budget_bytes}
+    pub fn decode_reservation(&self)->Option<std::sync::Arc<ProjectDecodeReservation>>{self.decode_reservation.clone()}
+    fn share_decode_reservation(&mut self){for layer in &mut self.layers{layer.decode_reservation=self.decode_reservation.clone();}}
     pub(crate) fn validate_memberships(&mut self,contracts:&BTreeMap<String,BTreeMap<String,Option<FilterExpr>>>)->Result<()> {
         self.validate_memberships_at_zoom(contracts,&BTreeMap::new())
     }
@@ -424,24 +459,28 @@ impl ValidatedMvtTile{
                 meta.validate(layer.anchor,f.geometry.as_ref().context("missing native measured geometry")?)?;
                 ranges.entry((meta.id.clone(),meta.part)).or_default().push((meta.sequence,meta.m[0],*meta.m.last().unwrap(),meta.total_m));
                 added=added.checked_add(raw.len()+meta.m.len()*16+128).context("native measure decoded budget overflow")?;
-                ensure!(layer.decoded_budget_bytes.saturating_add(added)<=MAX_OUTPUT,"native measure decoded layer budget exceeded");
-                ensure!(self.decoded_budget_bytes.saturating_add(added)<=32*1024*1024,"native measure aggregate budget exceeded");
+                ensure!(layer.decoded_budget_bytes.saturating_add(added)<=self.layer_allowance,"native measure decoded layer budget exceeded");
+                ensure!(self.decoded_budget_bytes.saturating_add(added)<=MAX_PROJECT_DECODED_BYTES,"native measure aggregate budget exceeded");
+                reserve_dense(self.layer_allowance,layer.decoded_budget_bytes+added,&mut self.decode_reservation)?;
                 measures.push(meta);
             }
             for parts in ranges.values_mut(){parts.sort_by_key(|r|r.0);ensure!(parts.windows(2).all(|r|r[0].0<r[1].0&&r[0].2<=r[1].1+1e-8&&(r[0].3-r[1].3).abs()<=1e-8),"native measured source fragments overlap or disagree");}
             layer.decoded_budget_bytes+=added;self.decoded_budget_bytes+=added;
             layer.line_measures=Some(measures);
-        }Ok(())
+        }self.share_decode_reservation();Ok(())
     }
     pub(crate) fn restore_native_properties(&mut self,projections:&BTreeMap<String,NativeMvtProjection>)->Result<()>{
         for layer in &mut self.layers{if let Some(spec)=projections.get(&layer.spec.name){
-            let added=spec.restore(&layer.spec,&mut layer.json)?;
+            let layer_left=self.layer_allowance.checked_sub(layer.decoded_budget_bytes).context("native MVT restored layer budget exceeded")?;
+            let total_left=MAX_PROJECT_DECODED_BYTES.checked_sub(self.decoded_budget_bytes).context("native MVT aggregate projection budget exceeded")?;
+            let error=if total_left<layer_left{"native MVT aggregate projection budget exceeded"}else{"native MVT restored layer budget exceeded"};
+            let added=spec.restore(&layer.spec,&mut layer.json,layer.decoded_budget_bytes,layer_left.min(total_left),self.layer_allowance,error,&mut self.decode_reservation)?;
             layer.decoded_budget_bytes=layer.decoded_budget_bytes.checked_add(added).context("native MVT layer budget overflow")?;
-            ensure!(layer.decoded_budget_bytes<=MAX_OUTPUT,"native MVT restored layer budget exceeded");
+            ensure!(layer.decoded_budget_bytes<=self.layer_allowance,"native MVT restored layer budget exceeded");
             layer.native_projection=Some(spec.clone());
             self.decoded_budget_bytes=self.decoded_budget_bytes.checked_add(added).context("native MVT decoded budget overflow")?;
-            ensure!(self.decoded_budget_bytes<=32*1024*1024,"native MVT aggregate projection budget exceeded");
-        }}Ok(())
+            ensure!(self.decoded_budget_bytes<=MAX_PROJECT_DECODED_BYTES,"native MVT aggregate projection budget exceeded");
+        }}self.share_decode_reservation();Ok(())
     }
 }
 /// Validate the complete raw MVT against a generation-specific manifest.
@@ -455,6 +494,10 @@ impl MvtGeometryKind{
 #[derive(Clone,Debug)]
 pub struct ProjectMvtLayerSpec{pub layer:MvtLayerSpec,pub geometry_kind:MvtGeometryKind}
 pub fn validate_project_bytes(anchor:Tile,bytes:&[u8],specs:&[ProjectMvtLayerSpec])->Result<ValidatedMvtTile>{
+    validate_project_bytes_for_generation(anchor,bytes,specs,MAX_OUTPUT)
+}
+pub(crate) fn validate_project_bytes_for_generation(anchor:Tile,bytes:&[u8],specs:&[ProjectMvtLayerSpec],layer_allowance:usize)->Result<ValidatedMvtTile>{
+    ensure!(matches!(layer_allowance,MAX_OUTPUT|MAX_PROJECT_DECODED_BYTES),"invalid MVT generation decoded layer allowance");
     ensure!((1..=64).contains(&specs.len()),"invalid MVT project layer count");
     let mut by_name=BTreeMap::new();
     for spec in specs{spec.layer.validate()?;ensure!(by_name.insert(spec.layer.name.as_str(),spec).is_none(),"duplicate MVT project layer specification");}
@@ -477,21 +520,22 @@ pub fn validate_project_bytes(anchor:Tile,bytes:&[u8],specs:&[ProjectMvtLayerSpe
         }
         ensure!(values_used.iter().all(|v|*v),"unused MVT project value could expose unselected data");
     }
-    let mut layers=Vec::with_capacity(specs.len());let mut total=0usize;
+    let mut layers=Vec::with_capacity(specs.len());let mut total=0usize;let mut decode_reservation=None;
     for project_spec in specs{
         let spec=&project_spec.layer;
-        let (json,budget)=decode_layer(&parsed.decoded,spec,anchor,false)?;
+        let available=MAX_PROJECT_DECODED_BYTES-total;let error=if available<=layer_allowance{"MVT project decoded aggregate budget exceeded"}else{"vector MBTiles decoded budget exceeded"};
+        let (json,budget)=decode_layer(&parsed.decoded,spec,anchor,false,true,layer_allowance.min(available),layer_allowance,error,&mut decode_reservation)?;
         total=total.checked_add(budget).context("MVT project aggregate budget overflow")?;
-        ensure!(total<=32*1024*1024,"MVT project decoded aggregate budget exceeded");
+        ensure!(total<=MAX_PROJECT_DECODED_BYTES,"MVT project decoded aggregate budget exceeded");
         // A declared data predicate cannot be applied only after decoding:
         // the original raw MVT would still disclose rejected records.
         if spec.filter.is_some(){
             let expected=parsed.decoded.layers.iter().find(|l|l.name==spec.name).map_or(0,|l|l.features.len());
             ensure!(matches!(&json,geojson::GeoJson::FeatureCollection(c) if c.features.len()==expected),"MVT project contains row outside declared data predicate");
         }
-        layers.push(ValidatedMvtLayer{anchor,spec:spec.clone(),json,decoded_budget_bytes:budget,native_projection:None,members:None,line_measures:None,encoded_extent:parsed.decoded.layers.iter().find(|l|l.name==spec.name).and_then(|l|l.extent).unwrap_or(4096)});
+        layers.push(ValidatedMvtLayer{anchor,spec:spec.clone(),json,decoded_budget_bytes:budget,native_projection:None,members:None,line_measures:None,encoded_extent:parsed.decoded.layers.iter().find(|l|l.name==spec.name).and_then(|l|l.extent).unwrap_or(4096),decode_reservation:None});
     }
-    Ok(ValidatedMvtTile{anchor,layers,decoded_budget_bytes:total})
+    let mut result=ValidatedMvtTile{anchor,layers,decoded_budget_bytes:total,layer_allowance,decode_reservation};result.share_decode_reservation();Ok(result)
 }
 
 /// Validate ordinary MVT bytes plus generation-scoped ordered measure extension.
@@ -759,4 +803,127 @@ mod expanded_physical_key_tests {
         assert!(!covered(border.lonlat_bounds(crate::shared_overlay::SHARED_QUERY_PADDING)));
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod dense_generation_admission_tests{
+ use super::*;
+ use crate::sdk::{Backend,MvtVectorScene,VectorScene};
+ fn spec(name:&str,kind:MvtGeometryKind,fields:BTreeMap<String,String>)->ProjectMvtLayerSpec{
+   ProjectMvtLayerSpec{layer:MvtLayerSpec{name:name.into(),fields,filter:None},geometry_kind:kind}
+ }
+ fn zig(n:i32)->u32{((n<<1)^(n>>31))as u32}
+ #[test]
+ fn dense_generation_admission_preserves_geometry_and_aggregate_bound()->Result<()>{
+    let anchor=Tile::new(8,160,93)?;
+    let rows=5800usize;
+    let mut features=Vec::with_capacity(rows);let mut oracle=Vec::with_capacity(rows);
+    for i in 0..rows{
+        let x=16+(i%80)as i32*48;let y=16+(i/80)as i32*48;
+        let mut points=Vec::with_capacity(24);
+        for j in 0..6{points.push([x+j*2,y]);}
+        for j in 0..6{points.push([x+12,y+j*2]);}
+        for j in 0..6{points.push([x+12-j*2,y+12]);}
+        for j in 0..6{points.push([x,y+12-j*2]);}
+        let mut commands=vec![9,zig(x),zig(y),(23<<3)|2];let mut prev=points[0];
+        for p in points.iter().skip(1){commands.extend([zig(p[0]-prev[0]),zig(p[1]-prev[1])]);prev=*p;}
+        commands.push(15);
+        features.push(tile::Feature{id:None,tags:vec![],r#type:Some(3),geometry:commands});
+        let mut ring=points.iter().map(|p|{
+            let x=(anchor.x as f64+p[0]as f64/4096.)/256.;
+            let y=(anchor.y as f64+p[1]as f64/4096.)/256.;
+            vec![x*360.-180.,(std::f64::consts::PI*(1.-2.*y)).sinh().atan().to_degrees()]
+        }).collect::<Vec<_>>();ring.push(ring[0].clone());
+        oracle.push(geojson::Feature{geometry:Some(geojson::Geometry::new(geojson::Value::Polygon(vec![ring]))),properties:Some(Map::new()),..Default::default()});
+    }
+    let raw=MvtTile{layers:vec![tile::Layer{name:"dense".into(),version:2,extent:Some(4096),features,keys:vec![],values:vec![]}]}.encode_to_vec();
+    let specs=[spec("dense",MvtGeometryKind::Polygon,BTreeMap::new())];
+    let legacy=validate_project_bytes(anchor,&raw,&specs).err().expect("old per-layer cap must reject");
+    assert_eq!(legacy.to_string(),"vector MBTiles decoded budget exceeded");
+    assert!(MvtSourceTile::from_bytes(anchor,&raw)?.decode_layer(&specs[0].layer).is_err(),"legacy SDK budget must remain");
+    let dense=validate_project_bytes_for_generation(anchor,&raw,&specs,MAX_PROJECT_DECODED_BYTES)?;
+    assert_eq!(dense.decoded_budget_bytes(),rows*(24*64+96));assert!(dense.decoded_budget_bytes()>MAX_OUTPUT);
+    let held=dense.decode_reservation().expect("dense generation must own admission");
+    let json=geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{features:oracle,bbox:None,foreign_members:None});
+    assert_eq!(dense.layers()[0].json(),&json);
+    let native=MvtVectorScene::from_validated_layer(dense.into_layers().pop().unwrap())?;
+    let reference=VectorScene::new(json)?;
+    let mut style=crate::geometry::Style::default();style.generalize=false;style.fill=[0.35,0.65,0.25,1.];style.stroke=[0.,0.,0.,0.];style.width=0.;
+    // Dense decoder admission is independent of the existing SDK mesh
+    // budget. Exercise ordinary fill-only geometry, without generating
+    // millions of optional outline/join vertices.
+    assert_eq!(native.metadata().feature_count,rows);
+    let actual=native.render_rgba(anchor,&style,Backend::Cpu)?;
+    assert_eq!(actual,reference.render_rgba(anchor,&style,Backend::Cpu)?);
+    assert!(actual.chunks_exact(4).any(|p|p[3]>0));
+    // Four actual held dense admission slots; a fifth must fail immediately
+    // without waiting (a metatile can hold several parents at once).
+    let mut slots=vec![Some(held)];
+    for _ in 1..4{let mut lock=None;reserve_dense(MAX_PROJECT_DECODED_BYTES,MAX_OUTPUT+1,&mut lock)?;slots.push(lock);}
+    assert_eq!(reserve_dense(MAX_PROJECT_DECODED_BYTES,MAX_OUTPUT+1,&mut None).err().unwrap().to_string(),"Tegola dense decode admission busy");
+    drop(slots);
+    // Aggregate overflow via repeated dictionary scalar references, even
+    // though wire, feature/vertex and command limits all still fit.
+    let f=tile::Feature{id:None,tags:vec![0,0],r#type:Some(1),geometry:vec![9,4096,4096]};
+    let big=MvtTile{layers:vec![tile::Layer{name:"wide".into(),version:2,extent:Some(4096),features:vec![f;16000],keys:vec!["name".into()],values:vec![tile::Value{string_value:Some("x".repeat(2048)),..Default::default()}]}]}.encode_to_vec();
+    let spec=spec("wide",MvtGeometryKind::Point,BTreeMap::from([("name".into(),"String".into())]));
+    let fault=validate_project_bytes_for_generation(anchor,&big,&[spec],MAX_PROJECT_DECODED_BYTES).err().expect("aggregate may not exceed 32 MiB");
+    assert_eq!(fault.to_string(),"MVT project decoded aggregate budget exceeded");
+    assert!(DENSE_DECODE_SLOTS.get().unwrap().available_permits()==4,"failed decode leaked admission");
+    println!("TEGOLA_DENSE_GENERATION_NATIVE_RGBA_PASS rows={rows} decoded={}",rows*(24*64+96));
+    Ok(())
+ }
+}
+
+#[cfg(test)]
+mod authorized_dictionary_alias_tests{
+ use super::*;
+ #[test]
+ fn parallel_project_dictionary_aliases_preserve_exact_members_and_reject_duplicate_feature_fields()->Result<()>{
+    let anchor=Tile::new(10,642,374)?;
+    let a="m_111111111111111111111111";
+    let b="m_222222222222222222222222";
+    let text=|v:&str|tile::Value{string_value:Some(format!("|{v}|")),..Default::default()};
+    let number=|v|tile::Value{int_value:Some(v),..Default::default()};
+    let spec=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"fixture".into(),fields:BTreeMap::from([(MEMBER_FIELD.into(),"String".into()),("rank".into(),"Number".into())]),filter:None},geometry_kind:MvtGeometryKind::Point};
+    // Same physical dictionary duplication observed from parallel PostGIS:
+    // two identical authorized key strings, and two corresponding value
+    // subdictionaries. Every feature uses one index for each logical field.
+    let values=vec![text(a),text(b),text(a),text(b),number(1),number(2)];
+    let tags=[vec![0,0,2,4],vec![0,1,2,5],vec![1,2,2,4],vec![1,3,2,5]];
+    let features=tags.into_iter().enumerate().map(|(i,tags)|tile::Feature{id:None,tags,r#type:Some(1),geometry:vec![9,200+20*i as u32,400]}).collect::<Vec<_>>();
+    let parallel=MvtTile{layers:vec![tile::Layer{version:2,name:"fixture".into(),extent:Some(4096),keys:vec![MEMBER_FIELD.into(),MEMBER_FIELD.into(),"rank".into()],values,features}]};
+    let mut canonical=parallel.clone();
+    canonical.layers[0].keys=vec![MEMBER_FIELD.into(),"rank".into()];
+    canonical.layers[0].values=vec![text(a),text(b),number(1),number(2)];
+    for (i,f) in canonical.layers[0].features.iter_mut().enumerate(){f.tags=vec![0,(i%2)as u32,1,2+(i%2)as u32];}
+    let old=validate_project_bytes(anchor,&canonical.encode_to_vec(),std::slice::from_ref(&spec))?;
+    let new=validate_project_bytes(anchor,&parallel.encode_to_vec(),std::slice::from_ref(&spec))?;
+    assert_eq!(old.layers()[0].json(),new.layers()[0].json());
+    assert_eq!(old.decoded_budget_bytes(),new.decoded_budget_bytes());
+    let predicate=|v|serde_json::from_value::<FilterExpr>(serde_json::json!({"op":"eq","column":"rank","value":v})).unwrap();
+    let contract=BTreeMap::from([("fixture".into(),BTreeMap::from([(a.into(),Some(predicate(1))),(b.into(),Some(predicate(2)))]))]);
+    let mut old=old;let mut new=new;
+    old.validate_memberships_at_zoom(&contract,&BTreeMap::new())?;new.validate_memberships_at_zoom(&contract,&BTreeMap::new())?;
+    for token in [a,b]{
+        let x=old.layers()[0].select_member(token)?;let y=new.layers()[0].select_member(token)?;
+        assert_eq!(x.json(),y.json());
+        assert!(matches!(y.json(),geojson::GeoJson::FeatureCollection(c) if c.features.len()==2));
+    }
+    // Raw/legacy SDK still rejects a duplicate dictionary key. Only the
+    // strict generation-approved path permits equivalent dictionary aliases.
+    assert!(MvtSourceTile::from_bytes(anchor,&parallel.encode_to_vec())?.decode_layer(&spec.layer).is_err());
+    for conflicting_value in [0,1]{
+        let mut bad=parallel.clone();bad.layers[0].features[0].tags.extend([1,conflicting_value]);
+        assert_eq!(validate_project_bytes(anchor,&bad.encode_to_vec(),std::slice::from_ref(&spec)).err().unwrap().to_string(),"duplicate MVT feature key");
+    }
+    let mut bad=parallel.clone();bad.layers[0].keys.extend(["private".into(),"private".into()]);
+    assert_eq!(validate_project_bytes(anchor,&bad.encode_to_vec(),std::slice::from_ref(&spec)).err().unwrap().to_string(),"unexpected MVT project attribute");
+    let mut bad=parallel.clone();bad.layers[0].values.push(text(a));
+    assert_eq!(validate_project_bytes(anchor,&bad.encode_to_vec(),std::slice::from_ref(&spec)).err().unwrap().to_string(),"unused MVT project value could expose unselected data");
+    let mut bad=parallel.clone();bad.layers[0].values[2]=number(99);
+    assert_eq!(validate_project_bytes(anchor,&bad.encode_to_vec(),std::slice::from_ref(&spec)).err().unwrap().to_string(),"MVT property type mismatch");
+    println!("TEGOLA_PARALLEL_AUTHORIZED_DICTIONARY_ALIAS_PASS features=4");
+    Ok(())
+ }
 }
