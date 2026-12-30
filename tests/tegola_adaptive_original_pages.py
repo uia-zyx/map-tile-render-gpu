@@ -30,7 +30,7 @@ def sql(q,timeout=35):
  return proc.stdout.strip()
 def ro(q,seconds=25):return sql(f"BEGIN READ ONLY; SET LOCAL ROLE region_reader; SET LOCAL statement_timeout='{seconds}s'; "+q+"; ROLLBACK",seconds+8)
 def counts():
- q="""SELECT json_build_object('mvt',coalesce(sum(calls) FILTER(WHERE query ILIKE '%ST_AsMVT(%'),0),'direct',coalesce(sum(calls) FILTER(WHERE query ~ 'WITH search AS (NOT )?MATERIALIZED' AND query NOT ILIKE '%ST_AsMVT%'),0)) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='region_reader')"""
+ q="""SELECT json_build_object('mvt',coalesce(sum(calls) FILTER(WHERE (query ILIKE '%ST_AsMVT(%' OR query ILIKE '%rms_go_spatial_v1%')),0),'direct',coalesce(sum(calls) FILTER(WHERE query ~ 'WITH search AS (NOT )?MATERIALIZED' AND query NOT ILIKE '%ST_AsMVT%'),0)) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='region_reader')"""
  return json.loads(sql(q))
 def quoted(v):return "'"+str(v).replace("'","''")+"'"
 def frame(tile):
@@ -183,7 +183,7 @@ def parent_check(case,meta):
  report={'parent':case['parent'],'page_count':len(receipt['pages']),'features':len(observed),'wkb_bytes':sum(r['bytes'] for r in observed.values()),'compressed_bytes':compressed,'receipt_bytes':receipt_path.stat().st_size,'allocated_bytes':sum(p.stat().st_blocks*512 for p in files),'digests':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files}}
  return report,receipt
 def depth_profile(case,query,group):
- if MODE=='baseline':return None
+ if MODE in ('baseline','go'):return None
  z,x,y=case['parent'];prefix=query[:query.index('packets AS(')].rstrip().rstrip(',')
  final=prefix+" SELECT json_build_object('fits',(SELECT ok FROM adaptive_fits),'depths',(SELECT json_object_agg(depth,n) FROM(SELECT depth,count(*) n FROM adaptive_assignment GROUP BY depth) d),'pages',(SELECT coalesce(max(page),-1)+1 FROM adaptive_assignment));"
  raw=ro(f"PREPARE adaptive_depth(int,int,int,text) AS {final} EXECUTE adaptive_depth({z},{x},{y},{quoted(group)});",40)
@@ -215,11 +215,13 @@ def create(case):
  assert plan['compile_ready'] and not plan['maplibre_style_compatible'],plan
  export=CACHE/'export'/slug/plan['map'];g=json.loads((export/'export.json').read_text())['source_manifest']['layers'][0]
  assert g['native_original_page_profile']=='rms-pages-v1'
- query=g['native_original_page_sql'];assert ('adaptive_assignment AS MATERIALIZED' in query)==(MODE!='baseline')
+ query=g['native_original_page_sql'];assert ('adaptive_assignment AS MATERIALIZED' in query)==(MODE in ('adaptive','window'))
+ assert ('/*rms_go_spatial_v1*/' in query)==(MODE=='go')
  meta={'map':plan['map'],'revision':rev,'group':g['name']}
  before=counts();t=time.monotonic();act=js(BASE,prefix+'/tegola/activate','POST',{'revision':rev,'cache_maxzoom':14,'probe':case['detail'],'allow_quantized_preview':True});elapsed=(time.monotonic()-t)*1000;after=counts()
  assert act['active'] and after['mvt']==before['mvt']+1 and after['direct']==before['direct'],(before,after)
  report,receipt=parent_check(case,meta)
+ if MODE=='go':assert (report['page_count']==1 if case['name']=='sparse' else report['page_count']>1),report
  report.update(cold_ms=round(elapsed,2),sql_mvt=1,depth=depth_profile(case,query,g['name']),sql_profile=sql_profile(case,query,g['name']))
  (OUT/case['name']/'meta.json').write_text(json.dumps(meta))
  (OUT/case['name']/'initial-parent.json').write_text(json.dumps(report,indent=2))
