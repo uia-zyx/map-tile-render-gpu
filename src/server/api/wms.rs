@@ -1087,7 +1087,7 @@ mod tests {
     fn native_tile_copy_preserves_every_rgba_byte(){
         let tile=RgbaImage::from_fn(SIZE,SIZE,|x,y|Rgba([x as u8,y as u8,(x^y) as u8,(x+y) as u8]));
         let mut strip=vec![0u8;(SIZE*2*SIZE*4) as usize];
-        copy_native_tile(&mut strip,SIZE*2,SIZE,&tile).unwrap();
+        assert!(copy_native_tile(&mut strip,SIZE*2,SIZE,&tile).is_ok(), "valid native RGBA tile must copy");
         for (row,actual) in tile.as_raw().chunks_exact((SIZE*4) as usize).zip(strip.chunks_exact((SIZE*8) as usize)){
             assert!(actual[..(SIZE*4) as usize].iter().all(|v|*v==0));
             assert_eq!(row,&actual[(SIZE*4) as usize..]);
