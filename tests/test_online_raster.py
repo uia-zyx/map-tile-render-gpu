@@ -1,6 +1,7 @@
 """Focused archive safety tests for the curated Natural Earth converter."""
 import pathlib
 import stat
+import math
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,34 @@ class OnlineRasterArchiveTests(unittest.TestCase):
                 else:
                     z.writestr(name, b"bad")
         self.rejected(fill)
+
+    def test_known_georeferenced_raster_preserves_extent(self):
+        from osgeo import gdal, osr
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            original = root / "input.tif"
+            ds = gdal.GetDriverByName("GTiff").Create(str(original), 10800, 5400, 1, gdal.GDT_Byte)
+            srs = osr.SpatialReference()
+            srs.ImportFromEPSG(4326)
+            ds.SetProjection(srs.ExportToWkt())
+            ds.SetGeoTransform((-180.0, 1/30, 0, 90.0, 0, -1/30))
+            ds.GetRasterBand(1).Fill(137)
+            ds = None
+            archive, output = root / "input.zip", root / "overview.tif"
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                z.write(original, MEMBER)
+                for name in EXPECTED:
+                    if name != MEMBER:
+                        z.writestr(name, b"ignored sidecar")
+            subprocess.run([sys.executable, "-I", str(SCRIPT), str(archive), MEMBER, str(output)],
+                           capture_output=True, timeout=30, check=True)
+            out = gdal.Open(str(output))
+            self.assertEqual((out.RasterXSize, out.RasterYSize, out.RasterCount), (4096, 2048, 1))
+            self.assertEqual(out.GetSpatialRef().GetAuthorityCode(None), "4326")
+            self.assertEqual(out.GetRasterBand(1).ReadRaster(2048, 1024, 1, 1), bytes([137]))
+            for actual, expected in zip(out.GetGeoTransform(), (-180, 360/4096, 0, 90, 0, -180/2048)):
+                self.assertTrue(math.isclose(actual, expected, abs_tol=1e-8))
+            out = None
 
     def test_expansion(self):
         def fill(z):
