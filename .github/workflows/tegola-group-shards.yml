@@ -43,6 +43,7 @@ jobs:
           cargo test --locked --test tegola_group_shards --no-run
           cargo test --locked --lib fault_tests -- --nocapture
           cargo test --locked --lib dense_generation_admission_preserves_geometry_and_aggregate_bound -- --nocapture
+          cargo test --locked --lib parallel_project_dictionary_aliases_preserve_exact_members_and_reject_duplicate_feature_fields -- --nocapture
           cargo test --locked --lib selected_native_groups_keep_frozen_source_visibility_and_partial_metadata -- --nocapture
           python3 -m venv --system-site-packages "$RUNNER_TEMP/tegola-python"
           "$RUNNER_TEMP/tegola-python/bin/pip" install playwright==1.51.0

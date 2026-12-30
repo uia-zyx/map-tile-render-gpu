@@ -234,15 +234,21 @@ fn geometry(f:&tile::Feature,extent:u32,t:Tile,budget:&mut usize)->Result<geojso
  }
  if typ==2{ensure!(!lines.is_empty(),"empty MVT line");Ok(if lines.len()==1{LineString(lines.remove(0))}else{MultiLineString(lines)})}else{ensure!(!polygons.is_empty(),"empty MVT polygon");Ok(if polygons.len()==1{Polygon(polygons.remove(0))}else{MultiPolygon(polygons)})}
 }
-fn decode_layer(decoded:&MvtTile,spec:&MvtLayerSpec,t:Tile,include_id:bool,limit:usize,allowance:usize,error:&'static str,reservation:&mut DecodeReservation)->Result<(geojson::GeoJson,usize)>{
+fn decode_layer(decoded:&MvtTile,spec:&MvtLayerSpec,t:Tile,include_id:bool,authorized_aliases:bool,limit:usize,allowance:usize,error:&'static str,reservation:&mut DecodeReservation)->Result<(geojson::GeoJson,usize)>{
  let mut names=std::collections::BTreeSet::new();let mut selected=None;
  for layer in &decoded.layers{ensure!(valid_name(&layer.name)&&names.insert(layer.name.as_str()),"duplicate or invalid MVT layer");if layer.name==spec.name{selected=Some(layer);}}
  let mut features=Vec::new();let mut budget=MAX_VERTICES;let mut output_bytes=0usize;
  if let Some(layer)=selected{
  let extent=layer.extent.unwrap_or(4096);
- let mut keys=std::collections::BTreeSet::new();ensure!(layer.keys.iter().all(|k|valid_name(k)&&keys.insert(k)),"duplicate or invalid MVT key");
+ // MVT 2.1 requires unique feature tag key indices, while layer
+ // dictionary strings SHOULD be unique. PostGIS parallel ST_AsMVT can
+ // emit equivalent dictionaries under different indices. Only an exact
+ // generation-authorized project schema may accept those name aliases.
+ // Legacy MBTiles/raw SDK preserve their existing strict dictionary rule.
+ let mut keys=std::collections::BTreeSet::new();ensure!(layer.keys.iter().all(|k|valid_name(k)&&
+     if authorized_aliases{spec.fields.contains_key(k)}else{keys.insert(k)}),"duplicate or invalid MVT key");
  for f in &layer.features{ensure!(f.tags.len()%2==0,"malformed MVT tags");let mut props=Map::new();let mut seen=std::collections::BTreeSet::new();
-  for pair in f.tags.chunks_exact(2){let k=layer.keys.get(pair[0] as usize).context("invalid MVT key index")?;let v=layer.values.get(pair[1] as usize).context("invalid MVT value index")?;ensure!(seen.insert(pair[0]),"duplicate MVT feature key");if let Some(typ)=spec.fields.get(k){let value=scalar(v)?;ensure!(scalar_type(&value)==Some(typ.as_str()),"MVT property type mismatch");charge(&mut output_bytes,k.len()+value.as_str().map_or(24,str::len)+16,limit,allowance,error,reservation)?;props.insert(k.clone(),value);}}
+  for pair in f.tags.chunks_exact(2){let k=layer.keys.get(pair[0] as usize).context("invalid MVT key index")?;let v=layer.values.get(pair[1] as usize).context("invalid MVT value index")?;ensure!(seen.insert(k.as_str()),"duplicate MVT feature key");if let Some(typ)=spec.fields.get(k){let value=scalar(v)?;ensure!(scalar_type(&value)==Some(typ.as_str()),"MVT property type mismatch");charge(&mut output_bytes,k.len()+value.as_str().map_or(24,str::len)+16,limit,allowance,error,reservation)?;props.insert(k.clone(),value);}}
   charge(&mut output_bytes,96,limit,allowance,error,reservation)?;
   // Bound allocation before geometry decoding, not after retaining a full
   // feature. Keep the independent 250k source vertex cap unchanged.
@@ -275,7 +281,7 @@ impl MvtSourceTile{
     pub fn anchor(&self)->Tile{self.anchor}
     pub fn validate_target(&self,target:Tile)->Result<()>{ensure_descendant(self.anchor,target)}
     pub fn decode_layer(&self,spec:&MvtLayerSpec)->Result<geojson::GeoJson>{
-        spec.validate()?;Ok(decode_layer(&self.decoded,spec,self.anchor,true,MAX_OUTPUT,MAX_OUTPUT,"vector MBTiles decoded budget exceeded",&mut None)?.0)
+        spec.validate()?;Ok(decode_layer(&self.decoded,spec,self.anchor,true,false,MAX_OUTPUT,MAX_OUTPUT,"vector MBTiles decoded budget exceeded",&mut None)?.0)
     }
 }
 /// Legacy MBTiles retains its existing nonempty BLOB and absent feature-ID
@@ -283,7 +289,7 @@ impl MvtSourceTile{
 pub fn decode_legacy_mbtiles(bytes:&[u8],anchor:Tile,spec:&MvtLayerSpec)->Result<geojson::GeoJson>{
     spec.validate()?;
     let t=MvtSourceTile::parse(anchor,bytes,false,false)?;
-    Ok(decode_layer(&t.decoded,spec,anchor,false,MAX_OUTPUT,MAX_OUTPUT,"vector MBTiles decoded budget exceeded",&mut None)?.0)
+    Ok(decode_layer(&t.decoded,spec,anchor,false,false,MAX_OUTPUT,MAX_OUTPUT,"vector MBTiles decoded budget exceeded",&mut None)?.0)
 }
 
 /// Validated project-layer payloads, with no fields discarded from the
@@ -574,7 +580,7 @@ pub(crate) fn validate_project_bytes_for_generation(anchor:Tile,bytes:&[u8],spec
     for project_spec in specs{
         let spec=&project_spec.layer;
         let available=MAX_PROJECT_DECODED_BYTES-total;let error=if available<=layer_allowance{"MVT project decoded aggregate budget exceeded"}else{"vector MBTiles decoded budget exceeded"};
-        let (json,budget)=decode_layer(&parsed.decoded,spec,anchor,false,layer_allowance.min(available),layer_allowance,error,&mut decode_reservation)?;
+        let (json,budget)=decode_layer(&parsed.decoded,spec,anchor,false,true,layer_allowance.min(available),layer_allowance,error,&mut decode_reservation)?;
         total=total.checked_add(budget).context("MVT project aggregate budget overflow")?;
         ensure!(total<=MAX_PROJECT_DECODED_BYTES,"MVT project decoded aggregate budget exceeded");
         // A declared data predicate cannot be applied only after decoding:
@@ -921,6 +927,59 @@ mod dense_generation_admission_tests{
     assert_eq!(fault.to_string(),"MVT project decoded aggregate budget exceeded");
     assert!(DENSE_DECODE_SLOTS.get().unwrap().available_permits()==4,"failed decode leaked admission");
     println!("TEGOLA_DENSE_GENERATION_NATIVE_RGBA_PASS rows={rows} decoded={}",rows*(24*64+96));
+    Ok(())
+ }
+}
+
+#[cfg(test)]
+mod authorized_dictionary_alias_tests{
+ use super::*;
+ #[test]
+ fn parallel_project_dictionary_aliases_preserve_exact_members_and_reject_duplicate_feature_fields()->Result<()>{
+    let anchor=Tile::new(10,642,374)?;
+    let a="m_111111111111111111111111";
+    let b="m_222222222222222222222222";
+    let text=|v:&str|tile::Value{string_value:Some(format!("|{v}|")),..Default::default()};
+    let number=|v|tile::Value{int_value:Some(v),..Default::default()};
+    let spec=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"fixture".into(),fields:BTreeMap::from([(MEMBER_FIELD.into(),"String".into()),("rank".into(),"Number".into())]),filter:None},geometry_kind:MvtGeometryKind::Point};
+    // Same physical dictionary duplication observed from parallel PostGIS:
+    // two identical authorized key strings, and two corresponding value
+    // subdictionaries. Every feature uses one index for each logical field.
+    let values=vec![text(a),text(b),text(a),text(b),number(1),number(2)];
+    let tags=[vec![0,0,2,4],vec![0,1,2,5],vec![1,2,2,4],vec![1,3,2,5]];
+    let features=tags.into_iter().enumerate().map(|(i,tags)|tile::Feature{id:None,tags,r#type:Some(1),geometry:vec![9,200+20*i as u32,400]}).collect::<Vec<_>>();
+    let parallel=MvtTile{layers:vec![tile::Layer{version:2,name:"fixture".into(),extent:Some(4096),keys:vec![MEMBER_FIELD.into(),MEMBER_FIELD.into(),"rank".into()],values,features}]};
+    let mut canonical=parallel.clone();
+    canonical.layers[0].keys=vec![MEMBER_FIELD.into(),"rank".into()];
+    canonical.layers[0].values=vec![text(a),text(b),number(1),number(2)];
+    for (i,f) in canonical.layers[0].features.iter_mut().enumerate(){f.tags=vec![0,(i%2)as u32,1,2+(i%2)as u32];}
+    let old=validate_project_bytes(anchor,&canonical.encode_to_vec(),std::slice::from_ref(&spec))?;
+    let new=validate_project_bytes(anchor,&parallel.encode_to_vec(),std::slice::from_ref(&spec))?;
+    assert_eq!(old.layers()[0].json(),new.layers()[0].json());
+    assert_eq!(old.decoded_budget_bytes(),new.decoded_budget_bytes());
+    let predicate=|v|serde_json::from_value::<FilterExpr>(serde_json::json!({"op":"eq","column":"rank","value":v})).unwrap();
+    let contract=BTreeMap::from([("fixture".into(),BTreeMap::from([(a.into(),Some(predicate(1))),(b.into(),Some(predicate(2)))]))]);
+    let mut old=old;let mut new=new;
+    old.validate_memberships_at_zoom(&contract,&BTreeMap::new())?;new.validate_memberships_at_zoom(&contract,&BTreeMap::new())?;
+    for token in [a,b]{
+        let x=old.layers()[0].select_member(token)?;let y=new.layers()[0].select_member(token)?;
+        assert_eq!(x.json(),y.json());
+        assert!(matches!(y.json(),geojson::GeoJson::FeatureCollection(c) if c.features.len()==2));
+    }
+    // Raw/legacy SDK still rejects a duplicate dictionary key. Only the
+    // strict generation-approved path permits equivalent dictionary aliases.
+    assert!(MvtSourceTile::from_bytes(anchor,&parallel.encode_to_vec())?.decode_layer(&spec.layer).is_err());
+    for conflicting_value in [0,1]{
+        let mut bad=parallel.clone();bad.layers[0].features[0].tags.extend([1,conflicting_value]);
+        assert_eq!(validate_project_bytes(anchor,&bad.encode_to_vec(),std::slice::from_ref(&spec)).err().unwrap().to_string(),"duplicate MVT feature key");
+    }
+    let mut bad=parallel.clone();bad.layers[0].keys.extend(["private".into(),"private".into()]);
+    assert_eq!(validate_project_bytes(anchor,&bad.encode_to_vec(),std::slice::from_ref(&spec)).err().unwrap().to_string(),"unexpected MVT project attribute");
+    let mut bad=parallel.clone();bad.layers[0].values.push(text(a));
+    assert_eq!(validate_project_bytes(anchor,&bad.encode_to_vec(),std::slice::from_ref(&spec)).err().unwrap().to_string(),"unused MVT project value could expose unselected data");
+    let mut bad=parallel.clone();bad.layers[0].values[2]=number(99);
+    assert_eq!(validate_project_bytes(anchor,&bad.encode_to_vec(),std::slice::from_ref(&spec)).err().unwrap().to_string(),"MVT property type mismatch");
+    println!("TEGOLA_PARALLEL_AUTHORIZED_DICTIONARY_ALIAS_PASS features=4");
     Ok(())
  }
 }
