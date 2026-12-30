@@ -275,10 +275,10 @@ def validate(root_dir,example):
             "REGION_PG_SHARED_BUFFERS":"192MB","REGION_PG_EFFECTIVE_CACHE_SIZE":"2GB",
             "REGION_PG_WORK_MEM":"6MB","REGION_PG_MAINTENANCE_WORK_MEM":"96MB",
             "REGION_PG_RANDOM_PAGE_COST":"2.5","REGION_PG_EFFECTIVE_IO_CONCURRENCY":"8",
-            "REGION_PG_PROFILE":"auto","REGION_PG_STORAGE":"nvme",
+            "REGION_PG_PROFILE":"auto","REGION_PG_STORAGE":"auto",
             "REGION_PG_AUTOVACUUM_WORK_MEM":"auto"}.items():
             assert db_env[key]==value,(key,db_env[key])
-        # The shipped profile defaults to NVMe; portable deployments can
+        # The shipped profile detects storage; portable deployments can
         # explicitly select generic storage, with identical DB config in both files.
         prior_storage=env.get("REGION_PG_STORAGE")
         env["REGION_PG_STORAGE"]="generic"
@@ -355,7 +355,7 @@ for service,spec in root_defaults["services"].items():
 importer=environment(regional_import["services"]["importer"])
 assert importer["IMPORT_MODE"]=="auto" and importer["OSM_CACHE_MB"]=="auto" and importer["OSM_THREADS"]=="auto" and importer["DEM_ACCEPT_COPERNICUS_LICENSE"]=="0"
 assert environment(regional["services"]["db"])["REGION_PG_PROFILE"]=="auto"
-assert environment(regional["services"]["db"])["REGION_PG_STORAGE"]=="nvme"
+assert environment(regional["services"]["db"])["REGION_PG_STORAGE"]=="auto"
 assert environment(regional["services"]["db"])["REGION_PG_MAX_CONNECTIONS"]=="auto"
 # Explicit local overrides and intentionally blank raster cache are preserved.
 # Temporary fake secrets only; never inspect a user's actual .env.local.

@@ -150,7 +150,7 @@ def run():
             assert counts()==(before[0]+1,before[1]),counts()
             # Source groups are private WKB packet transport, but an explicit
             # standard export must convert them to real clipped lines/polygons.
-            import sqlite3,time,gzip
+            import sqlite3
             x,y=X>>8,Y>>8
             lon=lambda k:k/2**14*360-180
             lat=lambda k:math.degrees(math.atan(math.sinh(math.pi*(1-2*k/2**14))))

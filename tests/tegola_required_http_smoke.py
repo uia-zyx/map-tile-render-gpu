@@ -51,7 +51,7 @@ try:
    for z in (8,14,18,22):
     code,data=render('managed',z);assert code==503 and json.loads(data)['code']=='tegola_generation_unavailable',(z,code,data)
    time.sleep(.5);assert stats()==before,(before,stats())
-   assert obj(project('managed')+'/healthz')['postgis_source']['queries_started']==0
+   state=obj(project('managed')+'/healthz');assert state['postgis_source']['queries_started']==0 and state['tegola_cache']['required'] is True,state
   with (root/'server.log').open('a') as log:
    def boot():
     p=subprocess.Popen([str(binary)],cwd=root,env=env,stdout=log,stderr=log)
@@ -67,12 +67,13 @@ try:
    p=boot()
    try:
     create('managed','regional');create('direct','external');assert_managed()
+    state=obj(project('direct')+'/healthz');assert state['tegola_cache']['required'] is False and not state['tegola_cache']['selected'],state
     # A user can deliberately bypass all managed generation/PNG caches.
     # It never silently changes the default managed policy for other projects.
     create('managed-sql','regional');scope=project('managed-sql')
     direct_draft=obj(scope)['active'];direct_draft['direct_sql']=True
     obj(scope,direct_draft,'PUT')
-    state=obj(scope+'/healthz');assert state['tegola_cache']['direct_sql'] and not state['tegola_cache']['selected'] and not state['disk_tile_cache']['enabled'],state
+    state=obj(scope+'/healthz');assert state['tegola_cache']['direct_sql'] and not state['tegola_cache']['required'] and not state['tegola_cache']['selected'] and not state['disk_tile_cache']['enabled'],state
     before=stats();code,uncached_first=render('managed-sql',14);assert code==200 and alpha(uncached_first),(code,uncached_first[:100])
     code,data=render('managed-sql',14);assert code==200 and data==uncached_first and stats()==before+2,(code,before,stats())
     assert obj(scope+'/healthz')['postgis_source']['queries_completed']==2
