@@ -19,9 +19,13 @@ def run():
         base=f'http://127.0.0.1:{port}';lon=(5000.5/16384)*360-180;lat=math.degrees(math.atan(math.sinh(math.pi*(1-2*5000.5/16384))))
         cfg={'renderer':'cpu','view':{'lon':lon,'lat':lat,'zoom':14},'layers':[{'id':'park','title':'Park','kind':'postgis','style':{'generalize':False,'fill':[1,0,1,1],'stroke':[0,0,0,0],'point':[0,0,0,0],'width':0,'radius':0}}],
             'catalog':{'sources':[{'id':'fixture','title':'Read-only fixture','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':[{'id':'parks','schema':'map_tile_test','table':'tegola_polygons','geometry_column':'geom'}]}],'trees':[{'source_id':'fixture','table_id':'parks','nodes':[{'kind':'layer','layer_id':'park','filter':{'op':'eq','column':'active','value':True}}]}]}}
+        # The managed source is the actual disposable PostGIS schema built by
+        # the compiler workflow; do not make the external root managed.
+        cfg['catalog']['sources'].append({'id':'regional','title':'Managed fixture','dsn_env':'MAP_REGION_DSN','tables':[{'id':'areas','schema':'map_region_0123456789abcdef','table':'planet_osm_polygon','geometry_column':'way'}]})
+        pointer=root/'managed-active';pointer.write_text('0123456789abcdef')
         conf=root/'config.json';conf.write_text(json.dumps(cfg))
         env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_TILE_TEST_POSTGIS_DSN'}
-        env.update(MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{port}',MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"fixture":"fixture-v1"}',MAP_TILEJSON_ORIGIN=base)
+        env.update(MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{port}',MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"fixture":"fixture-v1"}',MAP_TILEJSON_ORIGIN=base,MAP_REGION_DSN=os.environ['MAP_TILE_TEST_POSTGIS_DSN'],MAP_POSTGIS_FINAL_STATIC_GENERATION='0123456789abcdef',MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer))
         with (root/'server.log').open('wb') as log:
             proc=subprocess.Popen([str(BIN)],cwd=ROOT,env=env,stdout=log,stderr=log)
             try:
@@ -102,6 +106,32 @@ def run():
                     assert not any('/tegola/style.json?' in u or '/mvt-composite/' in u for u in requests[before:])
                     assert get(base,rich)['revision']==rich_revision and get(base,rich)['active']==saved['active']
                     page.screenshot(path=str(OUT/'tegola-rich-pbf-limitation.png'))
+                    # Existing, saved managed rich project: loading its URL
+                    # does not modify the style. The compiler's approved
+                    # original-geometry profile must permit one-click PNG.
+                    managed='/api/projects/tegola-managed-existing'
+                    mutate(base,managed,{'title':'Existing managed style','clone_configured':False})
+                    native_style={'generalize':True,'generalization':{'max_zoom':22,'line_tolerance_px':0.5,'min_polygon_bbox_px2':0,'min_line_extent_px':1.0,'point_cell_px':0,'polygon_tolerance_px':0.5,'aggregate_buildings':False},'fill':[1,0,1,1],'stroke':[0,0,0,0],'point':[0,0,0,0],'width':0,'radius':0}
+                    draft={'title':'Existing managed style','view':cfg['view'],'sources':[{'kind':'catalog','id':'areas','source_id':'regional','table_id':'areas'}],'nodes':[{'kind':'layer','id':'area','title':'Area','source_id':'areas','filter':{'op':'eq','column':'kind','value':'building'},'style':native_style,'min_zoom':14,'max_zoom':22}]}
+                    saved_managed=mutate(base,managed,draft,'PUT');managed_rev=saved_managed['revision']
+                    plan=mutate(base,managed+'/tegola/plan',{'revision':managed_rev,'cache_maxzoom':14})
+                    assert plan['compile_ready'] and not plan['issues'] and any(i['reason']=='native_complete_geometry_bounded_preview' for i in plan['native_fidelity_issues']),plan
+                    assert not get(base,managed+'/tegola/status')['selected']
+                    page.goto(base+'/studio?project=tegola-managed-existing&lang=ru')
+                    page.locator('#health[data-status=ok]').wait_for(state='attached')
+                    cta=page.locator('.tegola-map-preparation').get_by_role('button',name='Подготовить кеш Tegola')
+                    cta.wait_for();before=len(requests)
+                    with page.expect_request(lambda r:r.url.endswith(managed+'/tegola/activate') and r.method=='POST',timeout=120000) as sent:
+                        cta.click()
+                    assert sent.value.post_data_json['revision']==managed_rev and sent.value.post_data_json['allow_quantized_preview'] is True
+                    page.wait_for_function("!document.querySelector('.tegola-map-preparation')",timeout=120000)
+                    status=get(base,managed+'/tegola/status');assert status['available'] and status['style_revision']==managed_rev and status['maplibre_unsupported'],status
+                    assert not any('/mvt-composite/' in u for u in requests[before:])
+                    page.wait_for_function("document.querySelector('#tileStatus')?.innerText.match(/^PNG · [1-9]/)",timeout=120000)
+                    image=page.locator('#map').screenshot(path=str(OUT/'tegola-managed-existing-native.png'))
+                    assert sum(r>150 and b>150 and g<100 for r,g,b in Image.open(io.BytesIO(image)).convert('RGB').getdata())>100
+                    assert get(base,managed)['revision']==managed_rev and get(base,managed)['active']==saved_managed['active']
+                    print('TEGOLA_STUDIO_EXISTING_MANAGED_ACTIVATE_PASS unchanged saved style, approved original geometry warning, native PNG actual pixels',flush=True)
                     # A genuinely unsupported native geometry profile must
                     # not activate or alter the saved project.
                     blocked='/api/projects/tegola-blocked'
@@ -112,7 +142,7 @@ def run():
                     page.locator('#health[data-status=ok]').wait_for(state='attached')
                     before=len(requests)
                     page.locator('.tegola-map-preparation').get_by_role('button',name='Подготовить кеш Tegola').click()
-                    page.get_by_text('Подготовка заблокирована: сохранённый стиль не изменён.',exact=True).wait_for(timeout=60000)
+                    page.get_by_text('Подготовка заблокирована: есть неподдерживаемые параметры PNG или ошибки источников.',exact=True).wait_for(timeout=60000)
                     assert not any('/tegola/activate' in u for u in requests[before:])
                     assert not get(base,blocked+'/tegola/status')['selected']
                     assert get(base,blocked)['revision']==saved['revision'] and get(base,blocked)['active']==saved['active']

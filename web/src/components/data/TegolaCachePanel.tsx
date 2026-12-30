@@ -20,7 +20,7 @@ export function TegolaCachePanel({previewActive,prefix,health,dirty,currentRevis
  <button type="button" className="primary" disabled={!p.canPrepare} onClick={()=>void p.prepare()}>{t('Подготовить кеш Tegola')}</button>
  <button type="button" className="secondary" disabled={!p.canPlan} onClick={()=>void p.check()}>{t('Проверить совместимость')}</button>
  <TegolaPlanDetails preparation={p} titles={titles}/>
- {p.plan&&<button type="button" className="secondary" disabled={!p.canActivate} onClick={()=>void p.activate()}>{t(p.plan.partial_preview_ready?'Показать исправные слои':p.plan.maplibre_style_compatible?'Активировать Tegola':'Активировать Tegola для PNG')}</button>}
+ {p.plan&&<button type="button" className="secondary" disabled={!p.canActivate} onClick={()=>void p.activate()}>{t(p.requiresConfirmation?'Подтвердить точность и активировать PNG':p.plan.partial_preview_ready?'Показать исправные слои':p.plan.maplibre_style_compatible?'Активировать Tegola':'Активировать Tegola для PNG')}</button>}
  </>}
  <small>{t('Растровые файлы и готовые PNG остаются производными данными, а не вторым векторным кешем.')}</small>
  {prefix&&health?.public_viewer!==true&&<DiskCachePanel prefix={prefix} cache={health?.disk_tile_cache} onChanged={onChanged}/>}

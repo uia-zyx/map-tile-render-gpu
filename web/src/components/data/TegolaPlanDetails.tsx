@@ -26,6 +26,8 @@ export const tegolaReasonLabels:Record<string,string>={
  native_style_not_maplibre_basic:'Сложное оформление требует серверный PNG',
  non_tegola_source:'Источник не относится к векторным тайлам Tegola',
  exact_point_coordinate_preview:'Координаты точечных объектов: проверенный точный профиль',
+ native_complete_geometry_bounded_preview:'Исходная геометрия для PNG: проверяемый профиль с ограничениями объёма',
+ managed_zero_buffer_mask_quantized_preview:'Маски без буфера: проверяемый профиль MVT',
  coarser_overlay_quantization:'Недостаточная точность геометрии вспомогательного слоя',
  shared_extent_requires_covered_viewport:'Для совместной области требуется покрытие исходного тайла',
  typed_catalog_predicate_unsupported:'Условие выборки не поддерживается компилятором',
@@ -40,7 +42,7 @@ export function TegolaPlanDetails({preparation,titles={}}:{preparation:TegolaPre
  return <div className="tegola-plan" data-testid="tegola-plan">
  {preparation.phase&&<p role="status">{t(preparation.phase==='planning'?'Проверяем Tegola…':'Подготавливаем и проверяем кеш Tegola…')}</p>}
  {preparation.error&&<p role="alert">{preparation.error}</p>}
- {p&&<><strong role="status">{p.partial_preview_ready?t('Ошибки исключают полную публикацию. Исправные слои доступны в частичном просмотре.'):!nativePlanCompatible(p)?t('Подготовка заблокирована: сохранённый стиль не изменён.'):p.maplibre_style_compatible?t('План совместим с PBF'):t('Полный стиль доступен в PNG; PBF не воспроизводит все элементы.')}</strong><small>{t('Группы запросов')}: {p.query_groups}</small>
+ {p&&<><strong role="status">{preparation.requiresConfirmation?t('План PNG требует подтверждения: вспомогательный слой может быть менее точным.'):p.partial_preview_ready?t('Ошибки исключают полную публикацию. Исправные слои доступны в частичном просмотре.'):!nativePlanCompatible(p)?t('Подготовка заблокирована: есть неподдерживаемые параметры PNG или ошибки источников.'):p.maplibre_style_compatible?t('План совместим с PBF'):t('Полный стиль доступен в PNG; PBF не воспроизводит все элементы.')}</strong><small>{t('Группы запросов')}: {p.query_groups}</small>
  {groups('Ошибки подготовки',p.issues)}{groups('Точность PNG',p.native_fidelity_issues)}{groups('Ограничения PBF',p.maplibre_unsupported)}
  </>}
  </div>;

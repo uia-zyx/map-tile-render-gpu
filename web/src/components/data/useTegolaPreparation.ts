@@ -4,7 +4,13 @@ import type {Health} from '../../domain/types';
 export type TegolaIssue={id:string;reason:string};
 export type TegolaPlan={compile_ready:boolean;partial_preview_ready?:boolean;maplibre_style_compatible:boolean;query_groups:number;issues:TegolaIssue[];maplibre_unsupported:TegolaIssue[];native_fidelity_issues:TegolaIssue[]};
 type Input={prefix:string;revision:string|null;health:Health|null;dirty:boolean;busy:boolean;onChanged:(compatible:boolean)=>void;onPartial?:(binding:string,issues:TegolaIssue[])=>void};
-export const nativePlanCompatible=(plan:TegolaPlan|null)=>!!plan?.compile_ready&&Array.isArray(plan.issues)&&plan.issues.length===0&&Array.isArray(plan.native_fidelity_issues)&&!plan.native_fidelity_issues.some(i=>i.reason!=='exact_point_coordinate_preview');
+// These are server-authorized native profiles with bounded source/geometry
+// coverage and actual round-trip PNG tests, not generic fidelity overrides.
+// Unknown or genuinely unsupported warnings still prevent automatic/full
+// activation. The server independently validates generation/readiness.
+const supportedNativeProfiles=new Set(['exact_point_coordinate_preview','native_complete_geometry_bounded_preview','managed_zero_buffer_mask_quantized_preview']);
+export const nativePlanCompatible=(plan:TegolaPlan|null)=>!!plan?.compile_ready&&Array.isArray(plan.issues)&&plan.issues.length===0&&Array.isArray(plan.native_fidelity_issues)&&plan.native_fidelity_issues.every(i=>supportedNativeProfiles.has(i.reason));
+export const nativePlanConfirmable=(plan:TegolaPlan|null)=>!!plan?.compile_ready&&Array.isArray(plan.issues)&&plan.issues.length===0&&Array.isArray(plan.native_fidelity_issues)&&plan.native_fidelity_issues.some(i=>i.reason==='coarser_overlay_quantization')&&plan.native_fidelity_issues.every(i=>supportedNativeProfiles.has(i.reason)||i.reason==='coarser_overlay_quantization');
 export function useTegolaPreparation(input:Input){
  const [cap,setCap]=useState(14),[planned,setPlanned]=useState<{key:string;value:TegolaPlan}|null>(null),[phase,setPhase]=useState<'planning'|'activating'|null>(null),[error,setError]=useState('');
  const latest=useRef(input);latest.current=input;
@@ -14,11 +20,12 @@ export function useTegolaPreparation(input:Input){
  const plan=planned?.key===planKey?planned.value:null;
  const canPlan=!!input.prefix&&!!input.revision&&!input.dirty&&!input.busy&&!phase&&input.health?.public_viewer!==true;
  const canPrepare=canPlan&&state?.activation_enabled===true;
+ const requiresConfirmation=nativePlanConfirmable(plan);
  useEffect(()=>{action.current?.abort();action.current=null;setPlanned(null);setError('');setPhase(null);return()=>action.current?.abort();},[input.prefix,input.revision,cap]);
  useEffect(()=>{if(state?.available&&[14,18,22].includes(state.maxzoom??0))setCap(state.maxzoom!);},[state?.available,state?.maxzoom]);
  function unchanged(start:Input){const n=latest.current;return n.prefix===start.prefix&&n.revision===start.revision&&!n.dirty&&!n.busy&&n.health?.public_viewer!==true;}
  async function run(mode:'plan'|'prepare'|'activate'){
-  if(action.current||!canPlan||(mode!=='plan'&&!canPrepare)||(mode==='activate'&&!nativePlanCompatible(plan)&&!plan?.partial_preview_ready))return;
+  if(action.current||!canPlan||(mode!=='plan'&&!canPrepare)||(mode==='activate'&&!nativePlanCompatible(plan)&&!nativePlanConfirmable(plan)&&!plan?.partial_preview_ready))return;
   const start=latest.current,ctrl=new AbortController();action.current=ctrl;setError('');
   try{
    let p=plan;
@@ -29,7 +36,8 @@ export function useTegolaPreparation(input:Input){
     if(typeof p.compile_ready!=='boolean'||typeof p.maplibre_style_compatible!=='boolean'||![p.issues,p.maplibre_unsupported,p.native_fidelity_issues].every(Array.isArray))throw Error('Invalid Tegola plan');
     setPlanned({key:planKey,value:p});
    }
-   if(mode==='plan'||!nativePlanCompatible(p)&&!p?.partial_preview_ready||ctrl.signal.aborted||!unchanged(start)||latest.current.health?.tegola_cache?.activation_enabled!==true)return;
+   const full=nativePlanCompatible(p)||(mode==='activate'&&nativePlanConfirmable(p));
+   if(mode==='plan'||!full&&(nativePlanConfirmable(p)||!p?.partial_preview_ready)||ctrl.signal.aborted||!unchanged(start)||latest.current.health?.tegola_cache?.activation_enabled!==true)return;
    setPhase('activating');
    const body={revision:start.revision,cache_maxzoom:cap,allow_quantized_preview:true,offline_only:false};
    // A compiled subset may only bind the private operator preview. If a
@@ -44,7 +52,7 @@ export function useTegolaPreparation(input:Input){
     }
     return data as {active:boolean;style_revision:string;maplibre_style_compatible:boolean;preview_active?:boolean;preview_binding?:string;issues?:TegolaIssue[]};
    };
-   let result=await activate(!!p?.partial_preview_ready&&!nativePlanCompatible(p));
+   let result=await activate(!!p?.partial_preview_ready&&!full);
    if(result===null&&!ctrl.signal.aborted&&unchanged(start))result=await activate(true);
    if(ctrl.signal.aborted||!unchanged(start))return;
    if(result?.preview_active===true&&result.active===false&&result.style_revision===start.revision&&typeof result.preview_binding==='string'&&/^[0-9a-f]{64}$/.test(result.preview_binding)&&Array.isArray(result.issues)){
@@ -54,6 +62,6 @@ export function useTegolaPreparation(input:Input){
    latest.current.onChanged(result.maplibre_style_compatible);
   }catch(e){if(!ctrl.signal.aborted)setError(String(e));}finally{if(action.current===ctrl){action.current=null;setPhase(null);}}
  }
- return {cap,setCap,plan,phase,error,canPlan,canPrepare,canActivate:canPrepare&&(nativePlanCompatible(plan)||plan?.partial_preview_ready===true),check:()=>run('plan'),prepare:()=>run('prepare'),activate:()=>run('activate')};
+ return {cap,setCap,plan,phase,error,canPlan,canPrepare,requiresConfirmation,canActivate:canPrepare&&(nativePlanCompatible(plan)||requiresConfirmation||plan?.partial_preview_ready===true),check:()=>run('plan'),prepare:()=>run('prepare'),activate:()=>run('activate')};
 }
 export type TegolaPreparation=ReturnType<typeof useTegolaPreparation>;
