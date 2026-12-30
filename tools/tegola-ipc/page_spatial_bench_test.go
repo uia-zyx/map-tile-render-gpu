@@ -33,18 +33,18 @@ func TestGoSpatialOwnershipAndGeneratedMVT(t *testing.T) {
 			}
 			seen[j] = true
 		}
-		row, err := goSpatialMVT(context.Background(), input, page, "l_test", i)
+		row, err := goSpatialMVT(context.Background(), input, page, "l_deadbeef", i)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = pageRecord(row, "l_test"); err != nil {
+		if _, err = pageRecord(row, "l_deadbeef"); err != nil {
 			t.Fatal(err)
 		}
 		tile := new(vt.Tile)
 		if err = proto.Unmarshal(row.Raw, tile); err != nil {
 			t.Fatal(err)
 		}
-		if len(tile.Layers) != 1 || len(tile.Layers[0].Features) != 1 || tile.Layers[0].GetName() != "l_test" {
+		if len(tile.Layers) != 1 || len(tile.Layers[0].Features) != 1 || tile.Layers[0].GetName() != "l_deadbeef" {
 			t.Fatal("generated MVT contract")
 		}
 		feature := tile.Layers[0].Features[0]
