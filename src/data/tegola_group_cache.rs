@@ -3,6 +3,8 @@
 //! are encoded once by the producer and verified by the native validator.
 use super::*;
 
+#[cfg(unix)]
+enum BatchReceipt{Pending,Ready,Published{groups:BTreeSet<String>,raw_sha:String,validated:ValidatedMvtTile}}
 fn group_key(map:&str,name:&str,t:Tile)->String{format!("{map}/{name}/{}/{}/{}",t.z,t.x,t.y)}
 #[cfg(unix)] static GROUP_LOCKS:OnceLock<std::sync::Mutex<std::collections::HashMap<FlightKey,std::sync::Weak<tokio::sync::Mutex<()>>>>>=OnceLock::new();
 #[cfg(unix)] static GROUP_WAITERS:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();
@@ -41,8 +43,8 @@ impl TegolaProjectCache{
         let anchor=self.anchor(target)?;
         let (ready,missing)=self.read_selected_group_shards(target,groups)?;
         if !missing.is_empty(){return Ok(None);}
-        let (_,bytes)=mvt_decode::assemble_group_shards(&ready)?;
-        Ok(Some(TegolaProjectTile{encoded:TegolaCacheTile{anchor,bytes},map:self.map.clone(),groups:Some(groups.clone()),validated:None}))
+        let (raw_sha,bytes)=mvt_decode::assemble_group_shards(&ready)?;
+        Ok(Some(TegolaProjectTile{encoded:TegolaCacheTile{anchor,bytes},map:self.map.clone(),groups:Some(groups.clone()),group_raw_sha:Some(raw_sha),validated:None}))
     }
     pub async fn read_ready_groups_async(&self,target:Tile,groups:&BTreeSet<String>)->Result<Option<TegolaProjectTile>>{
         let permit=permit().await?;let local=self.clone();let selected=groups.clone();
@@ -77,31 +79,43 @@ impl TegolaProjectCache{
                 // Another process may hold a prepared subset. Do not query
                 // the overlapping key: wait boundedly, recheck durable shards,
                 // and issue SQL only for remaining missing groups.
+                let mut candidate=None;
                 for _ in 0..24{
                     let missing=local.missing_groups_async(anchor,&selected).await?;
                     if missing.is_empty(){break;}
                     match local.acquire_group_batch(anchor,&missing).await?{
-                        true=>{},false=>tokio::time::sleep(Duration::from_millis(250)).await,
+                        BatchReceipt::Ready=>{},
+                        BatchReceipt::Pending=>tokio::time::sleep(Duration::from_millis(250)).await,
+                        BatchReceipt::Published{groups,raw_sha,validated}=>{
+                            if groups==selected{candidate=Some((raw_sha,validated));}
+                        }
                     }
                 }
-                local.read_ready_groups_async(anchor,&selected).await?.context("Tegola group publication not complete")
+                let mut ready=local.read_ready_groups_async(anchor,&selected).await?.context("Tegola group publication not complete")?;
+                // Reuse only the already-validated exact selected aggregate
+                // whose raw frame digest was reassembled from all durable
+                // group proofs. No separately retained scene or byte cache.
+                if let Some((sha,validated))=candidate{
+                    if ready.group_raw_sha.as_deref()==Some(sha.as_str()){ready.validated=Some(validated);}
+                }
+                Ok(ready)
             }.await.map_err(|e:anyhow::Error|CacheFault::at(e,"group_acquire",Some(anchor),None));
             let _=tx.send(result);
         });
         rx.await.context("Tegola group leader interrupted")?
     }
     #[cfg(unix)]
-    async fn acquire_group_batch(&self,anchor:Tile,groups:&BTreeSet<String>)->Result<bool>{
+    async fn acquire_group_batch(&self,anchor:Tile,groups:&BTreeSet<String>)->Result<BatchReceipt>{
         use std::sync::atomic::Ordering::Relaxed;
         let reply=self.rpc(serde_json::json!({"op":"prepare_groups","z":anchor.z,"x":anchor.x,"y":anchor.y,"groups":groups})).await.map_err(|e|CacheFault::at(e,"ipc_prepare_groups",Some(anchor),None))?;
-        if !reply.ok&&reply.error.as_deref()==Some("group_pending"){return Ok(false);}
+        if !reply.ok&&reply.error.as_deref()==Some("group_pending"){return Ok(BatchReceipt::Pending);}
         if !reply.ok{
             // Same sanitized receipt mapper as legacy prepare.
             reply.verify(&self.map,anchor,"producer_prepare_groups")?;
             unreachable!();
         }
         ensure!(reply.z==Some(anchor.z)&&reply.x==Some(anchor.x)&&reply.y==Some(anchor.y)&&reply.key.as_deref()==Some(key(&self.map,anchor).as_str()),"invalid Tegola group batch identity");
-        if reply.hit{ensure!(!reply.prepared&&reply.groups.is_empty(),"invalid Tegola group hit receipt");return Ok(true);}
+        if reply.hit{ensure!(!reply.prepared&&reply.groups.is_empty(),"invalid Tegola group hit receipt");return Ok(BatchReceipt::Ready);}
         ensure!(reply.prepared&&reply.groups.len()>0&&reply.groups.len()<=groups.len(),"invalid Tegola group batch receipt");
         let token=reply.token.as_deref().filter(|v|lowercase_hex(v,32)).context("invalid Tegola pending token")?.to_owned();
         let digest=reply.sha256.as_deref().filter(|v|lowercase_hex(v,64)).context("invalid Tegola group bundle digest")?.to_owned();
@@ -111,23 +125,23 @@ impl TegolaProjectCache{
         ensure!(reply.staging_key.as_deref()==Some(format!("{}/{}",components[0],components[1]).as_str()),"Tegola pending group path identity mismatch");
         let actual=reply.groups.iter().map(|v|v.group.clone()).collect::<BTreeSet<_>>();
         ensure!(actual.len()==reply.groups.len()&&actual.is_subset(groups),"Tegola group receipt differs from authorized subset");
-        let receipts=reply.groups.clone();let selected=actual.clone();let local=self.clone();let sha=digest.clone();let permit=permit().await?;
+        let receipts=reply.groups.clone();let selected=actual.clone();let local=self.clone();let sha=digest.clone();let expected_raw_sha=raw_sha.clone();let permit=permit().await?;
         COLD_STARTED.fetch_add(1,Relaxed);
-        let checked=tokio::task::spawn_blocking(move||->Result<()>{
+        let checked=tokio::task::spawn_blocking(move||->Result<ValidatedMvtTile>{
             let _permit=permit;
             let bytes=mvt_decode::read_bounded_file(&local.root,&components,mvt_decode::MAX_GROUP_BUNDLE_BYTES)?.context("Tegola pending group bundle unavailable")?;
             ensure!(bytes.len()==size&&hash(&bytes)==sha,"Tegola pending digest mismatch");
             let bundle=mvt_decode::parse_group_bundle(&bytes)?;
-            ensure!(bundle.raw_sha==raw_sha&&mvt_decode::group_receipts(&bundle.shards)==receipts,"Tegola group bundle receipt mismatch");
+            ensure!(bundle.raw_sha==expected_raw_sha&&mvt_decode::group_receipts(&bundle.shards)==receipts,"Tegola group bundle receipt mismatch");
             // Validate only the exact authorized subset, all membership,
             // source point coordinates, ordered line measures and properties.
-            local.validate_native_for(anchor,&bundle.encoded,Some(&selected))?;
-            COLD_VALIDATED.fetch_add(1,Relaxed);Ok(())
+            let validated=local.validate_native_for(anchor,&bundle.encoded,Some(&selected))?;
+            COLD_VALIDATED.fetch_add(1,Relaxed);Ok(validated)
         }).await?;
-        if let Err(e)=checked{let _=self.rpc(serde_json::json!({"op":"abort_groups","token":token,"sha256":digest})).await;return Err(e);}
+        let validated=match checked{Ok(v)=>v,Err(e)=>{let _=self.rpc(serde_json::json!({"op":"abort_groups","token":token,"sha256":digest})).await;return Err(e);}};
         let committed=self.rpc(serde_json::json!({"op":"commit_groups","token":token,"sha256":digest})).await?;
         if !committed.ok{committed.verify(&self.map,anchor,"producer_commit_groups")?;unreachable!();}
         ensure!(committed.z==Some(anchor.z)&&committed.x==Some(anchor.x)&&committed.y==Some(anchor.y)&&committed.key==reply.key&&!committed.prepared&&committed.sha256==reply.sha256&&committed.aggregate_sha256==reply.aggregate_sha256&&committed.bytes==reply.bytes&&committed.groups==reply.groups,"Tegola group commit identity mismatch");
-        Ok(true)
+        Ok(BatchReceipt::Published{groups:actual,raw_sha,validated})
     }
 }

@@ -111,9 +111,11 @@ struct Proof{
 pub struct TegolaProjectTile{
     encoded:TegolaCacheTile,map:String,
     groups:Option<BTreeSet<String>>,
+    group_raw_sha:Option<String>,
     validated:Option<ValidatedMvtTile>,
 }
 impl TegolaProjectTile{
+    pub fn is_native_prevalidated(&self)->bool{self.validated.is_some()}
     pub fn encoded(&self)->&TegolaCacheTile{&self.encoded}
     pub fn into_encoded(self)->TegolaCacheTile{self.encoded}
     pub fn into_validated(self,cache:&TegolaProjectCache)->Result<ValidatedMvtTile>{
@@ -281,7 +283,7 @@ impl TegolaProjectCache{
         let cached=TegolaCacheTile::read(&self.root,&self.map,target,anchor.z)?.context("Tegola publication proof without tile")?;
         ensure!(cached.bytes.len()==proof.bytes&&hash(&cached.bytes)==proof.sha256,"Tegola published tile digest mismatch");
         ensure!(self.proof(anchor)?.as_ref()==Some(&proof),"Tegola publication changed during read");
-        Ok(Some(TegolaProjectTile{encoded:cached,map:self.map.clone(),groups:None,validated:None}))
+        Ok(Some(TegolaProjectTile{encoded:cached,map:self.map.clone(),groups:None,group_raw_sha:None,validated:None}))
     }
     /// Bounded, nonblocking ready-only path; never contacts IPC or cold permits.
     pub async fn read_ready_async(&self,target:Tile)->Result<Option<TegolaProjectTile>>{
