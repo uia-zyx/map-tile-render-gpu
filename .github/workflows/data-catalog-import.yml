@@ -18,6 +18,7 @@ on:
       - 'src/project/online_data.rs'
       - 'src/project/online_raster.py'
       - 'tests/test_online_raster.py'
+      - 'tests/online_data_live_smoke.py'
       - 'web/src/components/data/OnlineDataCatalog.tsx'
       - 'src/project/gpkg_inspect.py'
       - 'src/project/gpkg_convert.py'
@@ -55,6 +56,7 @@ on:
       - 'src/project/online_data.rs'
       - 'src/project/online_raster.py'
       - 'tests/test_online_raster.py'
+      - 'tests/online_data_live_smoke.py'
       - 'web/src/components/data/OnlineDataCatalog.tsx'
       - 'src/project/gpkg_inspect.py'
       - 'src/project/gpkg_convert.py'
@@ -111,6 +113,9 @@ jobs:
       - name: Curated raster archive extraction, safety and WGS84 overview parity
         run: |
           docker run --rm --network none -v "$PWD:/source:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /source/tests/test_online_raster.py
+      - name: Actual curated public geodata downloads and native render
+        run: |
+          docker run --rm -v "$PWD/tests/online_data_live_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py /usr/local/bin/map-tile-render-gpu
       - name: Actual Debian GeoPackage isolated conversion, malicious inputs, limits, restart
         run: |
           docker run --rm --network none -v "$PWD/tests/project_gpkg_upload_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py /usr/local/bin/map-tile-render-gpu
