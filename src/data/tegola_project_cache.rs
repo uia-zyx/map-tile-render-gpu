@@ -44,7 +44,9 @@ impl CacheFault{
               "MVT project decoded aggregate budget exceeded"|"native measure aggregate budget exceeded"|"native MVT aggregate projection budget exceeded"=>("native_aggregate_bytes",Budget),
               "native measure decoded layer budget exceeded"|"native MVT restored layer budget exceeded"|"native restored properties exceed layer budget"=>("native_layer_bytes",Budget),
               "gzip tile exceeds budget or has trailing data"=>("native_expanded_or_trailing_data",InvalidData),
-              "invalid vector tile size"|"cache file exceeds byte limit"=>("encoded_bytes",Budget),
+              "invalid vector tile size"|"cache file exceeds byte limit"|"group compressed budget exceeded"|"assembled group compressed budget exceeded"|"group compressed budget overflow"=>("encoded_bytes",Budget),
+              "group expanded budget exceeded"=>("native_expanded_bytes",Budget),
+              "Tegola group publication not complete"=>("producer_group_pending",Busy),
               "Tegola request physical anchor budget exceeded"=>("request_anchor_count",Budget),
               "managed membership index budget exceeded"|"Tegola derived membership scene budget exceeded"=>("request_membership_bytes",Budget),
               "native measured feature lacks metadata"=>("measured_metadata_missing",InvalidData),
@@ -84,6 +86,9 @@ impl CacheFault{
         error.context(value)
     }
 }
+#[path="tegola_group_cache.rs"]
+mod group_cache;
+
 const PROFILE:&str="rust-native-mvt-v1";
 const PROOF_FORMAT:&str="rms-tegola-proof-v1";
 const MANIFEST_FORMAT:&str="rms-tegola-cache-v2";
@@ -94,7 +99,7 @@ fn key(map:&str,t:Tile)->String{format!("{map}/{}/{}/{}",t.z,t.x,t.y)}
 pub const MAX_PROJECT_GROUPS:usize=24;
 #[derive(Clone,Debug)]
 pub struct TegolaProjectCache{
-    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,measured_layers:BTreeSet<String>,compact_measured_layers:BTreeSet<String>,exact_point_layers:BTreeSet<String>,member_contracts:BTreeMap<String,BTreeMap<String,Option<crate::catalog::FilterExpr>>>,
+    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,group_layout:bool,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,measured_layers:BTreeSet<String>,compact_measured_layers:BTreeSet<String>,exact_point_layers:BTreeSet<String>,member_contracts:BTreeMap<String,BTreeMap<String,Option<crate::catalog::FilterExpr>>>,
 }
 #[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
@@ -105,6 +110,7 @@ struct Proof{
 /// validated typed layers; warm native PNG callers decode only when needed.
 pub struct TegolaProjectTile{
     encoded:TegolaCacheTile,map:String,
+    groups:Option<BTreeSet<String>>,
     validated:Option<ValidatedMvtTile>,
 }
 impl TegolaProjectTile{
@@ -112,7 +118,7 @@ impl TegolaProjectTile{
     pub fn into_encoded(self)->TegolaCacheTile{self.encoded}
     pub fn into_validated(self,cache:&TegolaProjectCache)->Result<ValidatedMvtTile>{
         ensure!(self.map==cache.map,"Tegola validated tile belongs to another project generation");
-        match self.validated{Some(v)=>Ok(v),None=>cache.validate_native(self.encoded.anchor,&self.encoded.bytes)}
+        match self.validated{Some(v)=>Ok(v),None=>cache.validate_native_for(self.encoded.anchor,&self.encoded.bytes,self.groups.as_ref())}
     }
 }
 fn independently_projected(f:&crate::catalog::FilterExpr,fields:&BTreeMap<String,String>)->bool{
@@ -147,6 +153,7 @@ impl TegolaProjectCache{
         if let Some(policy)=source.get("anchor_policy"){
             ensure!(cap>=14&&policy.as_object().is_some_and(|p|p.len()==3)&&policy["logical_region_zoom"].as_u64()==Some(14)&&policy["physical_maxzoom"].as_u64()==Some(u64::from(cap))&&policy["addressing"].as_str()==Some("sparse_actual_xyz"),"Tegola project anchor policy mismatch");
         }
+        let group_layout=match source.get("cache_layout"){None=>false,Some(v) if v.as_str()==Some("group_shards_v1")=>true,_=>bail!("unsupported Tegola cache layout")};
         Self::validate_limits(&source["consumer_limits"])?;
         let layers=source["layers"].as_array().filter(|v|(1..=MAX_PROJECT_GROUPS).contains(&v.len())).context("invalid Tegola project layers")?;
         let mut unique=BTreeSet::new();let mut specs=Vec::with_capacity(layers.len());let mut native_projections=BTreeMap::new();let mut measured_layers=BTreeSet::new();let mut compact_measured_layers=BTreeSet::new();let mut exact_point_layers=BTreeSet::new();let mut member_contracts=BTreeMap::new();
@@ -216,7 +223,7 @@ impl TegolaProjectCache{
         }
         let root=root.canonicalize()?;ensure!(root.is_dir(),"Tegola cache root unavailable");
         ensure!(socket.is_absolute(),"Tegola IPC socket path must be absolute");
-        Ok(Self{root,socket:socket.to_owned(),map,project,data_revision,cap,specs,native_projections,measured_layers,compact_measured_layers,exact_point_layers,member_contracts})
+        Ok(Self{root,socket:socket.to_owned(),map,project,data_revision,cap,group_layout,specs,native_projections,measured_layers,compact_measured_layers,exact_point_layers,member_contracts})
     }
     fn validate_limits(limits:&Value)->Result<()>{
         for (name,value) in [("compressed_bytes",2097152),("expanded_bytes",8388608),("features",20000),("vertices_per_layer",250000),("command_varints",750000),("tags",500000),("decoded_layer_bytes",8388608),("decoded_project_bytes",33554432)]{
@@ -227,6 +234,7 @@ impl TegolaProjectCache{
     pub fn project(&self)->&str{&self.project}
     pub fn data_revision(&self)->&str{&self.data_revision}
     pub fn maxzoom(&self)->u8{self.cap}
+    pub fn group_shards_enabled(&self)->bool{self.group_layout}
     pub fn specs(&self)->&[ProjectMvtLayerSpec]{&self.specs}
     pub fn exact_point_source(&self,name:&str)->bool{self.exact_point_layers.contains(name)}
     pub fn is_measured(&self,name:&str)->bool{self.measured_layers.contains(name)}
@@ -241,12 +249,19 @@ impl TegolaProjectCache{
             for field in crate::sdk::mvt_required_fields(style)?{ensure!(paint_spec.fields.contains_key(&field),"Tegola saved style uses an unselected field");}
         }Ok(spec)
     }
-    fn validate_native(&self,anchor:Tile,bytes:&[u8])->Result<ValidatedMvtTile>{
+    fn validate_native(&self,anchor:Tile,bytes:&[u8])->Result<ValidatedMvtTile>{self.validate_native_for(anchor,bytes,None)}
+    fn validate_native_for(&self,anchor:Tile,bytes:&[u8],selected:Option<&BTreeSet<String>>)->Result<ValidatedMvtTile>{
+        let choose=|name:&str|selected.is_none_or(|v|v.contains(name));
+        let specs=self.specs.iter().filter(|v|choose(&v.layer.name)).cloned().collect::<Vec<_>>();
+        ensure!(selected.is_none_or(|v|v.len()==specs.len()),"unknown native source group selection");
+        let exact_points=self.exact_point_layers.iter().filter(|v|choose(v)).cloned().collect::<BTreeSet<_>>();
+        let measured=self.measured_layers.iter().filter(|v|choose(v)).cloned().collect::<BTreeSet<_>>();
+        let compact=self.compact_measured_layers.iter().filter(|v|choose(v)).cloned().collect::<BTreeSet<_>>();
         let fault=|phase:&'static str|move|e:anyhow::Error|CacheFault::at(e,phase,Some(anchor),Some(bytes.len()));
-        let mut validated=mvt_decode::validate_project_bytes(anchor,bytes,&self.specs).map_err(fault("native_decode"))?;
+        let mut validated=mvt_decode::validate_project_bytes(anchor,bytes,&specs).map_err(fault("native_decode"))?;
         validated.validate_memberships(&self.member_contracts).map_err(fault("membership_validate"))?;
-        validated.restore_exact_points(&self.exact_point_layers).map_err(fault("exact_point_validate"))?;
-        validated.restore_line_measures(&self.measured_layers,Some(&self.compact_measured_layers)).map_err(fault("line_measure_validate"))?;
+        validated.restore_exact_points(&exact_points).map_err(fault("exact_point_validate"))?;
+        validated.restore_line_measures(&measured,Some(&compact)).map_err(fault("line_measure_validate"))?;
         validated.restore_native_properties(&self.native_projections).map_err(fault("property_validate"))?;Ok(validated)
     }
     fn anchor(&self,target:Tile)->Result<Tile>{mvt_decode::ancestor_tile(target,target.z.min(self.cap))}
@@ -260,12 +275,13 @@ impl TegolaProjectCache{
     /// Ready reads work even with the Go worker and PostGIS stopped. A
     /// missing proof is not a published tile; a mismatched proof fails closed.
     pub fn read_ready(&self,target:Tile)->Result<Option<TegolaProjectTile>>{
+        if self.group_layout{return self.read_ready_groups(target,&self.all_groups());}
         let anchor=self.anchor(target)?;
         let Some(proof)=self.proof(anchor)? else{return Ok(None);};
         let cached=TegolaCacheTile::read(&self.root,&self.map,target,anchor.z)?.context("Tegola publication proof without tile")?;
         ensure!(cached.bytes.len()==proof.bytes&&hash(&cached.bytes)==proof.sha256,"Tegola published tile digest mismatch");
         ensure!(self.proof(anchor)?.as_ref()==Some(&proof),"Tegola publication changed during read");
-        Ok(Some(TegolaProjectTile{encoded:cached,map:self.map.clone(),validated:None}))
+        Ok(Some(TegolaProjectTile{encoded:cached,map:self.map.clone(),groups:None,validated:None}))
     }
     /// Bounded, nonblocking ready-only path; never contacts IPC or cold permits.
     pub async fn read_ready_async(&self,target:Tile)->Result<Option<TegolaProjectTile>>{
@@ -281,6 +297,7 @@ struct Reply{
     #[serde(default)] sha256:Option<String>,#[serde(default)] prepared:bool,
     #[serde(default)] token:Option<String>,#[serde(default)] staging_key:Option<String>,
     #[serde(default)] sqlstate:Option<String>,#[serde(default)] expanded_bytes:Option<usize>,
+    #[serde(default)] aggregate_sha256:Option<String>,#[serde(default)] groups:Vec<mvt_decode::GroupReceipt>,
 }
 impl Reply{
     fn verify(&self,map:&str,anchor:Tile,phase:&'static str)->Result<()>{
@@ -291,7 +308,10 @@ impl Reply{
                 Some("compressed_budget")=>("producer_compressed_bytes",Budget),
                 Some("expanded_budget")=>("producer_expanded_bytes",Budget),
                 Some("feature_budget")=>("producer_feature_budget",Budget),
-                Some("busy")=>("producer_busy",Busy),
+                Some("busy"|"group_pending")=>("producer_busy",Busy),
+                Some("group_frame_or_budget")=>("producer_group_frame_or_budget",InvalidData),
+                Some("group_compressed_budget")=>("producer_group_compressed_budget",Budget),
+                Some("invalid_group_selection")=>("producer_group_selection",InvalidData),
                 Some("pending_budget"|"root_pending_budget")=>("producer_pending_budget",Busy),
                 Some("deadline"|"encode_timeout")=>("producer_deadline",Busy),
                 Some("query_failed")=>("producer_query_failed",Unavailable),
@@ -378,13 +398,13 @@ impl TegolaProjectCache{
         use std::os::unix::fs::FileTypeExt;
         use tokio::io::{AsyncReadExt,AsyncWriteExt,AsyncBufReadExt};
         ensure!(std::fs::symlink_metadata(&self.socket)?.file_type().is_socket(),"Tegola IPC path is not a local socket");
-        let mut bytes=serde_json::to_vec(&request)?;ensure!(bytes.len()<4096,"Tegola IPC request exceeds limit");bytes.push(b'\n');
+        let mut bytes=serde_json::to_vec(&request)?;ensure!(bytes.len()<16*1024,"Tegola IPC request exceeds limit");bytes.push(b'\n');
         tokio::time::timeout(Duration::from_secs(35),async{
             let mut socket=tokio::net::UnixStream::connect(&self.socket).await?;
             socket.write_all(&bytes).await?;
-            let buf=tokio::io::BufReader::new(socket);let mut limited=buf.take(4097);let mut line=Vec::new();
+            let buf=tokio::io::BufReader::new(socket);let mut limited=buf.take(16*1024+1);let mut line=Vec::new();
             limited.read_until(b'\n',&mut line).await?;
-            ensure!(line.len()<=4096&&line.last()==Some(&b'\n'),"Tegola IPC response exceeds limit or incomplete");
+            ensure!(line.len()<=16*1024&&line.last()==Some(&b'\n'),"Tegola IPC response exceeds limit or incomplete");
             Ok::<Reply,anyhow::Error>(serde_json::from_slice(&line)?)
         }).await.context("Tegola IPC request timed out")?
     }
@@ -402,6 +422,7 @@ impl TegolaProjectCache{
     pub async fn acquire_with<F,Fut,Lease>(&self,target:Tile,cold_prepare:F)->Result<TegolaProjectTile>
     where F:FnOnce()->Fut+Send+'static,Fut:std::future::Future<Output=Result<Lease>>+Send+'static,Lease:Send+'static{
         use std::sync::atomic::Ordering::Relaxed;
+        if self.group_layout{return self.acquire_groups_with(target,&self.all_groups(),cold_prepare).await;}
         if let Some(tile)=self.read_ready_async(target).await?{WARM_HITS.fetch_add(1,Relaxed);return Ok(tile);}
         let anchor=self.anchor(target)?;
         let (flight,leader)=join_flight(FlightKey{root:self.root.clone(),map:self.map.clone(),anchor})?;
@@ -497,7 +518,7 @@ mod flight_tests{
         let map="rms_0123456789abcdef01234567".to_owned();
         let target=Tile::new(18,80008,80008).unwrap();
         let anchor=Tile::new(14,5000,5000).unwrap();
-        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:map.clone(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),member_contracts:BTreeMap::new()};
+        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:map.clone(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,group_layout:false,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),member_contracts:BTreeMap::new()};
         let dir=root.join(&map).join("14").join("5000");
         std::fs::create_dir_all(&dir).unwrap();
         // An encoded, independently witnessed empty MVT, with the exact
@@ -523,7 +544,7 @@ mod flight_tests{
         use std::sync::atomic::{AtomicUsize,Ordering};
         let temp=tempfile::tempdir().unwrap();
         let root=temp.path().canonicalize().unwrap();
-        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:"rms_0123456789abcdef01234567".into(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),member_contracts:BTreeMap::new()};
+        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:"rms_0123456789abcdef01234567".into(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,group_layout:false,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),member_contracts:BTreeMap::new()};
         let target=Tile::new(18,80008,80008).unwrap();
         let calls=Arc::new(AtomicUsize::new(0));
         let barrier=Arc::new(tokio::sync::Barrier::new(8));
