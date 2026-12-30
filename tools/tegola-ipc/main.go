@@ -70,6 +70,8 @@ type response struct {
 	OK                bool   `json:"ok"`
 	Error             string `json:"error,omitempty"`
 	SQLState          string `json:"sqlstate,omitempty"`
+    PagePhase string `json:"page_phase,omitempty"`
+    PageRows uint32 `json:"page_rows,omitempty"`
 	ExpandedBytes     int    `json:"expanded_bytes,omitempty"`
 	Z                 uint   `json:"z"`
 	X                 uint   `json:"x"`

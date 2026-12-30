@@ -85,7 +85,7 @@ func (r *runtime) preparePages(ctx context.Context,req request)response{
  reserve,err:=r.reserveRootSized(ctx,token,true);if err!=nil{return response{Error:"root_pending_budget"}};defer os.Remove(reserve)
  stage:=filepath.Join(r.pendingDir,token+".pages");f,err:=os.OpenFile(stage,os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW,0600);if err!=nil{return response{Error:"stage_write_failed"}}
  success:=false;defer func(){f.Close();if !success{os.Remove(stage)}}()
- if _,err=queryCompletePageBundle(ctx,r.pageURI,sql,group,z,x,y,f);err!=nil{return response{Error:pageQueryError(err)}}
+ if _,err=queryCompletePageBundle(ctx,r.pageURI,sql,group,z,x,y,f);err!=nil{return pageQueryError(err)}
  if err=f.Sync();err!=nil{return response{Error:"stage_write_failed"}}
  size,err:=f.Seek(0,io.SeekEnd);if err!=nil||size<7||size>maxPageBundleBytes{return response{Error:"page_staging_budget"}}
  if _,err=f.Seek(0,io.SeekStart);err!=nil{return response{Error:"stage_read_failed"}};h:=sha256.New();if n,err:=io.Copy(h,io.LimitReader(f,maxPageBundleBytes+1));err!=nil||n!=size{return response{Error:"stage_read_failed"}}
@@ -93,11 +93,12 @@ func (r *runtime) preparePages(ctx context.Context,req request)response{
  r.pageMu.Lock();if r.pagePending==nil{r.pagePending=map[string]*pendingPages{};r.pageTokens=map[string]*pendingPages{};r.pageFinished=map[string]finishedEntry{}};r.pagePending[k]=e;r.pageTokens[token]=e;r.pageMu.Unlock();success=true
  return response{OK:true,Prepared:true,Z:z,X:x,Y:y,Key:k,Token:token,StagingKey:filepath.Base(r.pendingDir)+"/"+filepath.Base(stage),Bytes:e.size,SHA256:e.sha}
 }
-func pageQueryError(err error)string{
+func pageQueryError(err error)response{
+ var f *pageQueryFailure
+ if errors.As(err,&f){code:="page_query_failed";if f.Deadline{code="deadline"};return response{Error:code,SQLState:f.State,PagePhase:f.Phase,PageRows:f.Rows}}
  switch err.Error(){
- case "page row exceeds bounds","page compressed budget exceeded","parent page count budget exceeded","parent page staging budget exceeded":return "page_staging_budget"
- case "page source deadline":return "deadline"
- default:return "page_query_failed"
+ case "page row exceeds bounds","page compressed budget exceeded","parent page count budget exceeded","parent page staging budget exceeded":return response{Error:"page_staging_budget",PagePhase:"stage"}
+ default:return response{Error:"page_query_failed",PagePhase:"stage"}
  }
 }
 func (r *runtime) publishPages(ctx context.Context,req request,abort bool)response{

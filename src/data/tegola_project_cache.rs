@@ -366,6 +366,7 @@ struct Reply{
     #[serde(default)] sha256:Option<String>,#[serde(default)] prepared:bool,
     #[serde(default)] token:Option<String>,#[serde(default)] staging_key:Option<String>,
     #[serde(default)] sqlstate:Option<String>,#[serde(default)] expanded_bytes:Option<usize>,
+    #[serde(default)] page_phase:Option<String>,#[serde(default)] page_rows:Option<u32>,
     #[serde(default)] aggregate_sha256:Option<String>,#[serde(default)] groups:Vec<mvt_decode::GroupReceipt>,
     #[serde(default)] group_sizes:Vec<GroupSizeDiagnostic>,
 }
@@ -403,10 +404,19 @@ impl Reply{
                 let b:[u8;5]=v.as_bytes().try_into().ok()?;
                 b.iter().all(|c|c.is_ascii_digit()||c.is_ascii_uppercase()).then_some(b)
             });
-            if cause=="producer_query_failed"{if let Some(state)=sqlstate{
+            if matches!(cause,"producer_query_failed"|"producer_page_query_failed"){if let Some(state)=sqlstate{
                 if matches!(&state,b"57014"|b"55P03"|b"40001"|b"40P01"){cause="producer_query_busy";class=Busy;}
                 else if &state[..2]==b"22"||&state[..2]==b"42"{cause="producer_query_data_or_config";class=InvalidData;}
             }}
+            let phase=match self.page_phase.as_deref(){
+                Some("config")=>"producer_page_config",Some("connect")=>"producer_page_connect",Some("begin")=>"producer_page_begin",
+                Some("query")=>"producer_page_query",Some("rows")=>"producer_page_rows",Some("scan")=>"producer_page_scan",
+                Some("commit")=>"producer_page_commit",Some("stage")=>"producer_page_stage",_=>phase,
+            };
+            if self.page_phase.as_deref()==Some("scan"){class=InvalidData;}
+            if self.page_phase.is_some(){
+                tracing::warn!(target:"map_observability",message="tegola_page_query_fault",phase,cause,source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,page_rows=self.page_rows.unwrap_or(0),sqlstate=?sqlstate.map(|s|String::from_utf8_lossy(&s).into_owned()));
+            }
             return Err(CacheFault{phase,cause,class,anchor:Some(anchor),encoded_bytes:self.bytes,expanded_bytes:self.expanded_bytes,sqlstate}.into());
         }
         ensure!(self.z==Some(anchor.z)&&self.x==Some(anchor.x)&&self.y==Some(anchor.y)&&self.key.as_deref()==Some(key(map,anchor).as_str())&&self.bytes.is_some_and(|v|v>0&&v<=mvt_decode::MAX_COMPRESSED_BYTES)&&self.sha256.as_deref().is_some_and(|v|lowercase_hex(v,64)),"invalid Tegola IPC tile response");

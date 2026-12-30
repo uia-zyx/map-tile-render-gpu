@@ -4,6 +4,9 @@ package main
 
 import (
  "context"
+ "errors"
+ "encoding/json"
+ "strings"
  "os"
  "testing"
  "time"
@@ -27,5 +30,19 @@ func TestActualPageQueryReadOnlyBoundXYZ(t *testing.T){
  if err!=nil||len(d)!=2||d[0].ID!=0||d[1].ID!=1||d[0].WKBBytes!=41||d[1].WKBBytes!=41{t.Fatal(d,err)}
  if _,err=f.Seek(0,0);err!=nil{t.Fatal(err)}
  if _,err=readCompletePageBundle(f,"l_aa",nil);err!=nil{t.Fatal(err)}
- t.Log("ACTUAL_READ_ONLY_BOUND_POSTGIS_PAGE_QUERY_PASS")
+ // Real PostgreSQL error: classify SQLSTATE only, never raw detail.
+ _,err=queryCompletePageBundle(ctx,uri,"SELECT 1/($1::int-$1::int),$2::int,$3::int,$4::text","l_aa",14,5000,5000,f)
+ if err==nil{t.Fatal("expected actual SQL error")}
+ failure:=pageQueryError(err);if failure.SQLState!="22012"||failure.Error!="page_query_failed"||(failure.PagePhase!="query"&&failure.PagePhase!="rows"){t.Fatalf("actual SQLSTATE receipt mismatch %#v",failure)}
+ t.Logf("ACTUAL_READ_ONLY_BOUND_POSTGIS_PAGE_QUERY_PASS sanitized_phase=%s sqlstate=%s",failure.PagePhase,failure.SQLState)
+}
+
+type syntheticPageSQLError struct{state string}
+func(e syntheticPageSQLError)Error()string{return "sensitive SQL and credentials MUST NOT appear"}
+func(e syntheticPageSQLError)SQLState()string{return e.state}
+func TestPageQueryErrorReceiptIsSanitized(t *testing.T){
+ f:=pageQueryError(pageSourceFailure(context.Background(),"rows",syntheticPageSQLError{"57014"},7));if f.Error!="deadline"||f.PagePhase!="rows"||f.SQLState!="57014"||f.PageRows!=7{t.Fatal(f)}
+ raw,err:=json.Marshal(f);if err!=nil||strings.Contains(string(raw),"sensitive"){t.Fatal("raw source error leaked")}
+ f=pageQueryError(pageSourceFailure(context.Background(),"untrusted phase",syntheticPageSQLError{"a!bad"},1));if f.PagePhase!="stage"||f.SQLState!=""{t.Fatal("untrusted phase/state leaked",f)}
+ f=pageQueryError(pageSourceFailure(context.Background(),"scan",errors.New("sensitive source column"),0));if f.PagePhase!="scan"||f.Error!="page_query_failed"{t.Fatal(f)}
 }
