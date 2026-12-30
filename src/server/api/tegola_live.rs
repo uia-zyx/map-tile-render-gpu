@@ -8,7 +8,7 @@ use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjec
 use serde::Deserialize;
 use map_tile_render_gpu::sdk::{NativeOverlayProfile,mvt_native_split_overlay_profile,mvt_native_shared_base_style};
 use serde_json::Value;
-use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,source_visibility_mask,project_source_visibility_mask,mask_source_fields,server_mask_paint_style,member_for_filter,coverage_contract,original_coverage_contract,regular_geometry_coverage_supported,PointDomain,point_coverage_contract,managed_point_domain,covering_point_domain};
+use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,source_visibility_mask,project_source_visibility_mask,mask_source_fields,server_mask_paint_style,member_for_filter,coverage_contract,original_coverage_contract,scheduled_original_coverage_contract,SCHEDULED_ORIGINAL_HALO_PX,regular_geometry_coverage_supported,PointDomain,point_coverage_contract,managed_point_domain,covering_point_domain};
 use std::{collections::{BTreeMap,BTreeSet,HashMap},path::{Path,PathBuf},io::Read,time::{Instant,Duration}};
 use tokio::sync::OnceCell;
 
@@ -105,7 +105,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         }
 
         if original.is_some(){
-            ensure!(cache.group_shards_enabled()&&source_cache::managed_regional_generation(l).as_deref()==Some(active.data_revision.as_str())&&policy.is_none()&&leaf.overlay_profile.is_none()&&original_coverage_contract(l,&plain).is_ok(),"complete geometry source/profile differs from authorized saved source");
+            ensure!(cache.group_shards_enabled()&&source_cache::managed_regional_generation(l).as_deref()==Some(active.data_revision.as_str())&&leaf.overlay_profile.is_none()&&(if policy.is_some(){scheduled_original_coverage_contract(l,&plain,cache.maxzoom()).is_ok()}else{original_coverage_contract(l,&plain).is_ok()}),"complete geometry source/profile differs from authorized saved source");
         }else if cache.exact_point_source(&leaf.source_layer){
             let generation=source_cache::managed_regional_generation(l).context("exact Point source authorization changed")?;
             ensure!(generation==active.data_revision&&leaf.overlay_profile==Some(NativeOverlayProfile::ExactPoint),"exact Point source/profile not bound");
@@ -215,6 +215,15 @@ pub(in crate::server) fn original_source_anchor(target:Tile,cap:u8,bbox:[f64;4])
     }
     anyhow::bail!("Tegola encoded parent does not cover this style search buffer")
 }
+/// Complete simplified originals use the actual source XYZ and fixed
+/// scheduled halo. A parent would silently change its simplification rule.
+pub(in crate::server) fn original_profile_anchor(target:Tile,cap:u8,bbox:[f64;4],scheduled:bool)->Result<Tile>{
+ if !scheduled{return original_source_anchor(target,cap,bbox)}
+ ensure!(!target.is_metatile()&&target.z<=cap,"scheduled original geometry requires actual XYZ");
+ let coverage=target.lonlat_bounds(SCHEDULED_ORIGINAL_HALO_PX as f64);
+ ensure!(bbox.iter().all(|v|v.is_finite())&&bbox[0]<=bbox[2]&&bbox[1]<=bbox[3]&&bbox[0]>=coverage[0]&&bbox[1]>=coverage[1]&&bbox[2]<=coverage[2]&&bbox[3]<=coverage[3],"Tegola encoded parent does not cover this style search buffer");
+ Ok(target)
+}
 fn source_coverage_bbox(target:Tile,bbox:[f64;4],style:&Style,kind:map_tile_render_gpu::mvt_decode::MvtGeometryKind,source_simplification:bool)->[f64;4]{
     if !target.is_metatile()&&(regular_geometry_coverage_supported(style,kind,target.z)
       ||super::live_projects::tegola_compile::scheduled_geometry_only(style,kind,target.z,source_simplification))
@@ -317,8 +326,8 @@ impl Runtime{
         ensure!(source_zoom_policy(&app.layers[idx],style,kind,self.cache.maxzoom())?.as_ref()==self.zoom_policies.get(&idx),"Tegola source zoom schedule changed; recompile source");
         ensure!(!self.zoom_policies.contains_key(&idx)||target.z<=self.cache.maxzoom(),"Tegola source simplification requires actual XYZ");
         if original.is_some(){
-            ensure!(self.cache.group_shards_enabled()&&!self.zoom_policies.contains_key(&idx),"complete geometry source policy differs");
-            return Ok((spec,original_source_anchor(target,self.cache.maxzoom(),original_request_bbox(target,bbox,style))?));
+            ensure!(self.cache.group_shards_enabled(),"complete geometry source policy differs");
+            return Ok((spec,original_profile_anchor(target,self.cache.maxzoom(),original_request_bbox(target,bbox,style),self.zoom_policies.contains_key(&idx))?));
         }
         let anchor=shared_physical_anchor(target,self.cache.maxzoom())?;
         let coverage=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
@@ -349,7 +358,7 @@ impl Runtime{
         let original=self.cache.original_geometry_source(name);
         ensure!(original.unwrap_or(spec.geometry_kind)==map_tile_render_gpu::mvt_decode::MvtGeometryKind::Polygon&&src.filter.as_ref().is_none_or(|f|spec.layer.fields.contains_key(&f.field)),"managed mask source uses unselected field or geometry");
         let needed=target.lonlat_bounds(src.padding(target.z));
-        let anchor=if original.is_some(){original_source_anchor(target,self.cache.maxzoom(),needed)?}else{shared_physical_anchor(target,self.cache.maxzoom())?};let available=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
+        let anchor=if original.is_some(){original_profile_anchor(target,self.cache.maxzoom(),needed,self.zoom_policies.contains_key(&idx))?}else{shared_physical_anchor(target,self.cache.maxzoom())?};let available=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
         ensure!(needed[0]>=available[0]&&needed[1]>=available[1]&&needed[2]<=available[2]&&needed[3]<=available[3],"Tegola encoded parent does not cover this style search buffer");
         Ok((name,anchor))
     }
@@ -669,6 +678,13 @@ mod coverage_tests{
   assert_eq!(source_coverage_bbox(target,user,&complex,MvtGeometryKind::Polygon,true),user);
   let b=super::super::source_cache::saved_composite_bbox(&complex,expanded);
   assert_eq!(source_coverage_bbox(expanded,b,&complex,MvtGeometryKind::Polygon,true),b);
+ }
+ #[test]fn scheduled_original_never_substitutes_a_coarser_source_key(){
+  let target=Tile::new(9,309,163).unwrap();let bbox=target.lonlat_bounds(SCHEDULED_ORIGINAL_HALO_PX as f64);
+  assert_eq!(original_profile_anchor(target,14,bbox,true).unwrap(),target);
+  assert!(original_profile_anchor(target,8,bbox,true).is_err());
+  assert!(original_profile_anchor(target,14,target.lonlat_bounds(1201.),true).is_err());
+  assert!(original_profile_anchor(Tile::metatile(9,308,162,2).unwrap(),14,bbox,true).is_err());
  }
  #[test]fn native_group_batch_fallback_retains_per_anchor_budget_and_typed_failure(){
   let anchor=Tile::new(11,1238,655).unwrap();let memo=RequestMemo::default();

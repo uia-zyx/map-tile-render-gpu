@@ -67,6 +67,17 @@ pub(in crate::server) fn original_coverage_contract(l:&Layer,style:&Style)->std:
   if required>64.*2f64.powi(i32::from(z)){return Err("original_full_geometry_world_coverage_required")}
  }Ok(())
 }
+/// Only actual XYZ is valid for a per-zoom source simplification. Use
+/// a versioned fixed shared-candidate halo, not a coarser original parent.
+/// The generated SQL and source schedule both participate in cache identity.
+pub(in crate::server) const SCHEDULED_ORIGINAL_HALO_PX:u32=1200;
+pub(in crate::server) fn scheduled_original_coverage_contract(l:&Layer,style:&Style,cap:u8)->std::result::Result<(),&'static str>{
+ if l.cfg.max_zoom>cap{return Err("scheduled_original_requires_actual_xyz")}
+ for z in (l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::scale_visibility::xyz(*z))){
+  let required=if style.label.as_ref().is_some_and(|label|label.active(z)){style.query_padding_for_zoom(z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING)}else{style.query_padding_for_zoom(z)};
+  if !required.is_finite()||required>SCHEDULED_ORIGINAL_HALO_PX as f64{return Err("scheduled_original_style_halo_exceeds_bound")}
+ }Ok(())
+}
 pub(in crate::server) fn regular_geometry_coverage_supported(style:&Style,kind:MvtGeometryKind,z:u8)->bool{
  // Native solid line casing is a second stroke, not a shared label or
  // symbol candidate. Evaluate only this paint exception to the public
@@ -250,7 +261,7 @@ fn group_for(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr
 fn group_for_profile(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,measured:bool)->Result<Group>{group_with_members_exact_profile(m,fields,f,projection,source_zoom_policy,BTreeMap::new(),measured,false,None,BTreeMap::new(),false)}
 fn group_with_members(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>)->Result<Group>{group_with_members_exact_profile(m,fields,f,projection,source_zoom_policy,members,false,false,None,BTreeMap::new(),false)}
 fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool,exact_points:bool,point_domain:Option<PointDomain>,visibility:BTreeMap<String,u32>,original:bool)->Result<Group>{
- ensure!(!original||!measured&&!exact_points&&source_zoom_policy.is_none()&&visibility.is_empty()&&m.srid==3857&&(m.schema=="map_region"||m.schema.starts_with("map_region_"))&&matches!(m.table.as_str(),"planet_osm_line"|"planet_osm_polygon")&&m.columns.iter().any(|c|c.name=="id"&&c.kind==ColumnKind::Text&&!c.nullable),"original geometry requires immutable managed 2D Line/Polygon source and stable ID");
+ ensure!(!original||!measured&&!exact_points&&visibility.is_empty()&&m.srid==3857&&(m.schema=="map_region"||m.schema.starts_with("map_region_"))&&matches!(m.table.as_str(),"planet_osm_line"|"planet_osm_polygon")&&m.columns.iter().any(|c|c.name=="id"&&c.kind==ColumnKind::Text&&!c.nullable),"original geometry requires immutable managed 2D Line/Polygon source and stable ID");
  ensure!(!measured||members.is_empty()&&visibility.is_empty(),"measured membership/visibility is unsupported");
  ensure!(!exact_points||!measured&&source_zoom_policy.is_none()&&m.srid==3857&&m.geometry_type.eq_ignore_ascii_case("POINT")&&m.table=="planet_osm_point"&&m.geometry_column=="way"&&m.schema.starts_with("map_region_")&&m.columns.iter().any(|c|c.name=="id"&&c.kind==ColumnKind::Text&&!c.nullable),"exact point requires attested 2D3857 managed Point source");
  ensure!(exact_points||point_domain.is_none(),"unbound point domain");
@@ -337,8 +348,14 @@ fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,
  let original_geometry_type=if original{
   ensure!(matches!(native_kind(&geometry_type),MvtGeometryKind::Line|MvtGeometryKind::Polygon),"original geometry kind unsupported");
   let mut conditions=Vec::new();if let Some(filter)=&f{conditions.push(predicate(filter,m)?);}if let Some(where_)=&member_where{conditions.push(where_.clone());}
+  if let Some(policy)=&source_zoom_policy{
+   if policy.rules.iter().any(|r|r.min_extent>0.){
+    let w=format!("(ST_XMax(Box3D({g}))-ST_XMin(Box3D({g})))");let h=format!("(ST_YMax(Box3D({g}))-ST_YMin(Box3D({g})))");let extent=if native_kind(&geometry_type)==MvtGeometryKind::Polygon{format!("({w}*{h})")}else{format!("({w}*{w}+{h}*{h})")};
+    conditions.push(format!("({extent}>=({}) OR ST_XMin(Box3D({g})) < -20037500 OR ST_XMax(Box3D({g})) > 20037500)",policy.sql_case(|r|r.min_extent)?));
+   }
+  }
   let combined=(!conditions.is_empty()).then(||conditions.join(" AND "));
-  sql=original_sql::original_geometry_sql(&table,&g,&measured_fields,combined.as_deref(),ORIGINAL_WKB_MAX_BYTES);
+  sql=if source_zoom_policy.is_some(){original_sql::original_geometry_sql_profile(&table,&g,&projected,&measured_fields,combined.as_deref(),ORIGINAL_WKB_MAX_BYTES,SCHEDULED_ORIGINAL_HALO_PX)}else{original_sql::original_geometry_sql(&table,&g,&measured_fields,combined.as_deref(),ORIGINAL_WKB_MAX_BYTES)};
   fields.insert(ORIGINAL_FIELD.into(),"String".into());
   Some(std::mem::replace(&mut geometry_type,"Point".into()))
  }else{None};
@@ -538,9 +555,11 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   let point_domain=if exact_points{attested_point_domain.clone()}else{None};
   if exact_points&&fields.len()>=32{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"exact_point_transport_field_budget"});continue}
   let regular_coverage=coverage_contract(l,&l.cfg.style,geom_kind,measured,source_policy.is_some(),req.cache_maxzoom,permit_split);
-  let original=group_shards&&managed.is_some()&&!measured&&!exact_points&&source_policy.is_none()&&matches!(geom_kind,MvtGeometryKind::Line|MvtGeometryKind::Polygon)&&original_coverage_contract(l,&plain_style).is_ok()
-   &&(regular_coverage.is_err()||!mvt_native_geometry_issues(&l.cfg.style,geom_kind).is_empty()||shared_extent_requires_covered_viewport(l,&plain_style,geom_kind,req.cache_maxzoom,None));
-  let coverage=if original{original_coverage_contract(l,&plain_style).map(|_|None)}else if exact_points{point_coverage_contract(l,&l.cfg.style,geom_kind,source_policy.is_some(),req.cache_maxzoom,point_domain.as_ref()).map(Some)}else{regular_coverage};
+  let scheduled_original=source_policy.is_some()&&regular_coverage.is_err()&&scheduled_original_coverage_contract(l,&plain_style,req.cache_maxzoom).is_ok();
+  let original=group_shards&&managed.is_some()&&!measured&&!exact_points&&matches!(geom_kind,MvtGeometryKind::Line|MvtGeometryKind::Polygon)&&
+   (scheduled_original||source_policy.is_none()&&original_coverage_contract(l,&plain_style).is_ok()
+   &&(regular_coverage.is_err()||!mvt_native_geometry_issues(&l.cfg.style,geom_kind).is_empty()||shared_extent_requires_covered_viewport(l,&plain_style,geom_kind,req.cache_maxzoom,None)));
+  let coverage=if original{if scheduled_original{scheduled_original_coverage_contract(l,&plain_style,req.cache_maxzoom).map(|_|None)}else{original_coverage_contract(l,&plain_style).map(|_|None)}}else if exact_points{point_coverage_contract(l,&l.cfg.style,geom_kind,source_policy.is_some(),req.cache_maxzoom,point_domain.as_ref()).map(Some)}else{regular_coverage};
   match coverage{
    Ok(Some(profile))=>{overlay_profiles.insert(idx,profile);},Ok(None)=>{},Err(reason)=>{plan.issues.push(Issue{id:l.cfg.id.clone(),reason});continue}
   }

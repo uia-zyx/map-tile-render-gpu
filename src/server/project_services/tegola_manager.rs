@@ -233,7 +233,7 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  if g.measured&&validate_native_measured_style(&l.cfg.style).is_err(){return Ok(false)}
  let reasons=if g.original_geometry_type.is_some(){vec![]}else if g.measured{mvt_native_measured_geometry_issues(&l.cfg.style)}else{mvt_native_geometry_issues(&l.cfg.style,native_kind(&g.geometry_type))};
  for reason in reasons{fidelity.push(Issue{id:l.cfg.id.clone(),reason});}
- let coverage=if g.original_geometry_type.is_some(){if g.source_zoom_policy.is_some(){return Ok(false)}original_coverage_contract(l,&plain_style).map(|_|None)}else if g.exact_points{
+ let coverage=if g.original_geometry_type.is_some(){if g.source_zoom_policy.is_some(){scheduled_original_coverage_contract(l,&plain_style,cap).map(|_|None)}else{original_coverage_contract(l,&plain_style).map(|_|None)}}else if g.exact_points{
   let Some(generation)=source_cache::managed_regional_generation(l)else{return Ok(false)};
   if std::env::var("MAP_TEGOLA_EXACT_POINT_PREVIEW").as_deref()!=Ok("1"){return Ok(false)}
   if g.point_domain.is_some()&&managed_point_domain(&generation)!=g.point_domain{return Ok(false)}
@@ -336,7 +336,8 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
      let anchor=if native.original_geometry_source(name).is_some(){
       let bbox=super::super::super::source_cache::saved_composite_bbox(&l.cfg.style,render_target);
       let bbox=super::super::super::tegola_live::original_request_bbox(render_target,bbox,&l.cfg.style);
-      super::super::super::tegola_live::original_source_anchor(render_target,r.cache_maxzoom,bbox)?
+      let scheduled=b.manifest["source_manifest"]["layers"].as_array().and_then(|v|v.iter().find(|g|g["name"]==name)).is_some_and(|g|g.get("source_zoom_policy").is_some());
+      super::super::super::tegola_live::original_profile_anchor(render_target,r.cache_maxzoom,bbox,scheduled)?
      }else{tile};
      anchors.entry((anchor.z,anchor.x,anchor.y)).or_default().insert(name.to_owned());
     }
