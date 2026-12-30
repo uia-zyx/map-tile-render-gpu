@@ -4,7 +4,7 @@ Independent oracle reads full original PostGIS geometry as GeoJSON; no MVT snapp
 clipping or reuse of the production decoder. Adjacent z22 children share one z14
 source key. Native labels/curves/dashes/generalization are preserved by full geometry.
 """
-import io,json,math,os,pathlib,re,subprocess,tempfile
+import io,json,math,os,pathlib,re,subprocess,tempfile,urllib.request
 from urllib.parse import urlencode
 from PIL import Image
 from tegola_compiler_server_live import ROOT,SERVER,GO,CONTAINER,OUT,port,call,js,process
@@ -45,9 +45,18 @@ def run():
            'catalog':{'sources':[{'id':'regional','title':'Managed fixture','dsn_env':'MAP_REGION_DSN','tables':[
              {'id':'lines','schema':schema,'table':'planet_osm_line','geometry_column':'way'},
              {'id':'areas','schema':schema,'table':'planet_osm_polygon','geometry_column':'way'}]}]}}))
+        # Normalize a real SVG through the renderer's public asset importer.
+        patterns=root/'patterns';patterns.mkdir(mode=0o700)
+        assetport=port();assetbase=f'http://127.0.0.1:{assetport}'
+        assetenv=os.environ.copy();assetenv.update(MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{assetport}',MAP_PATTERNS_DIR=str(patterns),MAP_PROJECTS_DIR=str(root/'projects'),MAP_DISK_TILE_CACHE_MODE='off')
+        svg=b'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1 L15 14 H1 Z" fill="#164c28"/></svg>'
+        with process(SERVER,[],assetenv,root/'asset-import.log','asset-import',health=assetbase+'/healthz'):
+            request=urllib.request.Request(assetbase+'/patterns',data=svg,method='POST',headers={'Content-Type':'image/svg+xml'})
+            with urllib.request.urlopen(request,timeout=30) as reply: asset=json.load(reply)['asset_id']
+        assert re.fullmatch('[a-f0-9]{64}',asset)
         label={'field':'name','size':14,'color':[0.05,0.05,0.05,1],'halo':[1,1,1,1],'halo_width':1.5,'min_zoom':18,'max_zoom':22,'priority_field':'label_priority','font_family':'liberation_sans'}
         blank={'fill':[0,0,0,0],'stroke':[0,0,0,0],'point':[0,0,0,0],'width':0,'radius':0,'generalize':False}
-        area={**blank,'fill':[0.65,0.84,0.6,1],'stroke':[0.15,0.35,0.12,1],'width':1,'label':{**label,'placement':'polygon'}}
+        area={**blank,'fill':[0.65,0.84,0.6,1],'stroke':[0.15,0.35,0.12,1],'width':1,'label':{**label,'placement':'polygon'},'pattern':{'asset_id':asset,'size':16,'gap':9,'angle':0,'opacity':0.68}}
         line={**blank,'stroke':[0.1,0.3,0.8,1],'width':4,'generalize':True,'generalization':{'max_zoom':22,'line_tolerance_px':0.5,'min_polygon_bbox_px2':0,'min_line_extent_px':1.0,'point_cell_px':0,'polygon_tolerance_px':0,'aggregate_buildings':False},'label':{**label,'placement':'line','line_layout':'follow_curve','max_turn_deg':45,'repeat_distance':180}}
         road={**line,'stroke':[0.5,0.2,0.05,1],'label':{**label,'placement':'line','repeat_distance':200}}
         eq=lambda field,value:{'op':'eq','column':field,'value':value}
@@ -68,8 +77,8 @@ def run():
         p=port();base=f'http://127.0.0.1:{p}';pp='/api/projects/tegola-original-rich'
         qport=port();other=f'http://127.0.0.1:{qport}'
         pointer=root/'managed-active';pointer.write_text(generation)
-        env=os.environ.copy();env.update(MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{p}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_DISK_TILE_CACHE_MODE='off')
-        oracle_env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')};oracle_env.update(MAP_CONFIG=str(original),MAP_BIND=f'127.0.0.1:{qport}',MAP_RENDERER='cpu',MAP_DISK_TILE_CACHE_MODE='off')
+        env=os.environ.copy();env.update(MAP_PATTERNS_DIR=str(patterns),MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{p}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_DISK_TILE_CACHE_MODE='off')
+        oracle_env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')};oracle_env.update(MAP_PATTERNS_DIR=str(patterns),MAP_CONFIG=str(original),MAP_BIND=f'127.0.0.1:{qport}',MAP_RENDERER='cpu',MAP_DISK_TILE_CACHE_MODE='off')
         def render(host,prefix,x):
             path=prefix+f'/composite/{Z}/{x}/{Y}.png?'+urlencode({'layers':'area,river,road','renderer':'cpu','priorities':'0,1,2'})
             status,data=call(host,'GET',path);assert status==200,(path,status,data[:500]);return data
@@ -103,6 +112,6 @@ def run():
             OUT.mkdir(parents=True,exist_ok=True);picture(first).save(OUT/'original-rich-left.png');picture(second).save(OUT/'original-rich-right.png')
           with process(SERVER,[],env,root/'original-warm.log','original-warm',health=base+'/healthz'):
             assert compare(X)==first and compare(X+1)==second and counts()==(before[0]+1,before[1]),(before,counts())
-        print('TEGOLA_ORIGINAL_RICH_NATIVE_PASS full original polygon hole/label, generalized curved line and source membership, adjacent z22 exact independent RGBA; one z14 MVT query, warm/restart SQL0, private PBF denied',flush=True)
+        print('TEGOLA_ORIGINAL_RICH_NATIVE_PASS full original polygon hole/label/SVG pattern, generalized curved line and source membership, adjacent z22 exact independent RGBA; one z14 MVT query, warm/restart SQL0, private PBF denied',flush=True)
     finally:sql(cleanup)
 if __name__=='__main__':run()

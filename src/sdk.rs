@@ -81,6 +81,9 @@ impl MvtVectorScene{
     pub fn anchor(&self)->Tile{self.anchor}
     pub fn metadata(&self)->crate::geometry::SceneMetadata{self.scene.metadata()}
     fn validate_style(&self,style:&Style)->Result<()>{
+        // In-process SDK render has no project asset resolver. The server
+        // separately resolves saved assets before painting the same Scene.
+        ensure!(style.pattern.is_none()&&style.point_asset.is_none(),"MVT SDK requires a project asset resolver");
         if let Some(p)=&self.native_projection{return p.supports(&self.spec,style);}
         for field in mvt_required_fields(style)?{ensure!(self.spec.fields.contains_key(&field),"MVT style references an unselected scalar field");}
         Ok(())
@@ -165,7 +168,10 @@ impl NativeMvtRequirements{
 }
 pub fn mvt_native_requirements(style:&Style)->Result<NativeMvtRequirements>{
     style.validate()?;
-    ensure!(style.spatial_mask.is_none()&&style.pattern.is_none()&&style.point_asset.is_none(),"native MVT project assets or masks unavailable");
+    // Pattern images and marker assets affect paint, not source fields.
+    // The saved-project renderer validates and resolves them separately;
+    // standalone SDK rendering still explicitly rejects unresolved assets.
+    ensure!(style.spatial_mask.is_none(),"native MVT spatial mask source unavailable");
     let mut r=NativeMvtRequirements::default();
     if let Some(filter)=&style.feature_filter{for c in &filter.conditions{r.input(c.native_source_input())?;}}
     if let Some(passes)=&style.symbol_passes{for pass in passes{for c in &pass.conditions{r.input(c.native_source_input())?;}}}
@@ -244,7 +250,7 @@ pub enum NativeOverlayProfile { MeasuredTangent, ExactPoint }
 pub fn mvt_native_exact_point_overlay_supported(style:&Style)->bool{
     use crate::labels::Placement;
     mvt_native_requirements(style).is_ok()&&!style.road_attributes&&!style.line_grade&&style.road_options.is_none()
-        &&style.building_aggregation.is_none()&&style.spatial_mask.is_none()&&style.point_asset.is_none()
+        &&style.building_aggregation.is_none()&&style.spatial_mask.is_none()
         &&style.hatch.is_none()&&style.pattern.is_none()
         &&style.label.as_ref().is_none_or(|l|matches!(l.placement,Placement::Auto|Placement::Point))
 }
@@ -370,4 +376,20 @@ pub fn render_composite_rgba(tile: Tile, layers: &[CompositeLayer<'_>], backend:
 }
 pub fn render_composite_png(tile: Tile, layers: &[CompositeLayer<'_>], backend: Backend<'_>) -> Result<Vec<u8>> {
     gpu::png(&render_composite_rgba(tile,layers,backend)?)
+}
+
+#[cfg(test)]
+mod native_asset_source_tests{
+ #[test]fn saved_asset_paint_does_not_change_native_source_fields(){
+    use super::*;
+    let style:Style=serde_json::from_value(serde_json::json!({"generalize":false,"fill":[0.4,0.8,0.4,1],"width":0,"point":[0,0,0,0],"radius":0,"label":{"field":"name","placement":"polygon"}})).unwrap();
+    let mut pattern=style.clone();
+    pattern.pattern=Some(serde_json::from_value(serde_json::json!({"asset_id":"a".repeat(64),"size":16,"gap":9,"angle":0,"opacity":0.68})).unwrap());
+    assert_eq!(mvt_native_requirements(&style).unwrap().direct,mvt_native_requirements(&pattern).unwrap().direct);
+    assert!(mvt_required_fields(&pattern).is_err(),"asset paint is not ordinary public MVT paint");
+    let mut marker=style.clone();marker.label=None;marker.point_asset=Some(serde_json::from_value(serde_json::json!({"asset_id":"b".repeat(64),"size":16,"anchor":"center"})).unwrap());
+    assert!(mvt_native_requirements(&marker).is_ok());
+    assert!(mvt_native_exact_point_overlay_supported(&marker));
+    assert!(mvt_required_fields(&marker).is_err());
+ }
 }

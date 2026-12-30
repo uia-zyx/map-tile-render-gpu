@@ -46,8 +46,8 @@ async function tegolaCoverage(path,label,head,draft){
  assert.equal(plan.postgis_leaves+plan.native_passthrough.length,all.length);
  assert.ok(Array.isArray(plan.issues)&&Array.isArray(plan.maplibre_unsupported)&&plan.active===false);
  assert.ok(plan.issues.every(x=>typeof x.id==='string'&&typeof x.reason==='string'&&(x.id==='project'||all.some(n=>n.id===x.id))));
- assert.ok(plan.compile_ready&&plan.issues.length===0,'full compiler must cover all actual layers');
  await writeFile(join(output,'tegola-'+label+'-coverage.json'),JSON.stringify({realStyleLeaves:all.length,plan},null,2));
+ assert.ok(plan.compile_ready&&plan.issues.length===0,'full compiler must cover all actual layers: '+JSON.stringify(plan.issues));
  console.log('ACTUAL REGIONAL TEGOLA COVERAGE',label,'leaves',all.length,'postgis',plan.postgis_leaves,'exact groups',plan.query_groups,'blocked',plan.issues.length,'maplibre incompatible',plan.maplibre_unsupported.length);
 }
 await tegolaCoverage(project,'base',active.revision,active.active);
