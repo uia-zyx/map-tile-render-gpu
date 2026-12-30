@@ -161,26 +161,43 @@ impl SourceZoomPolicy{
  }
 }
 struct Bundle {map:String,data_revision:String,manifest:Value,toml:String,bindings:Value,style:Value,tilejson:Value}
-struct Plan {cache_maxzoom:u8,issues:Vec<Issue>,maplibre_unsupported:Vec<Issue>,native_fidelity_issues:Vec<Issue>,group_count:usize,postgis_leaves:usize,passthrough:Vec<String>,bundle:Option<Bundle>,preview_bundle:Option<Bundle>}
+struct Plan {cache_maxzoom:u8,managed_source:bool,issues:Vec<Issue>,maplibre_unsupported:Vec<Issue>,native_fidelity_issues:Vec<Issue>,group_count:usize,postgis_leaves:usize,passthrough:Vec<String>,bundle:Option<Bundle>,preview_bundle:Option<Bundle>}
+fn scheduled_native_warning(reason:&str)->bool{
+ matches!(reason,"polygon_complete_geometry_generalization"|"polygon_complete_geometry_anchor"|
+  "line_complete_geometry_generalization"|"line_full_path_dash_phase"|
+  "line_full_path_label_anchor"|"line_full_path_arrow_phase")
+}
 impl Plan {
- /// A complete managed scheduled-XYZ plan may be explicitly activated as a
- /// quantized native preview. Generic fidelity warnings are not sufficient:
- /// every one must bind a compiler-attested source_zoom_policy group (which
- /// is only emitted for verified managed 3857 geometry). External sources,
- /// missing bindings, unsupported reasons and blocked/partial plans fail closed.
+ fn warning_group(&self,issue:&Issue)->Option<&Value>{
+  let bundle=self.bundle.as_ref()?;
+  let group=bundle.bindings["leaves"][issue.id.as_str()]["source_layer"].as_str()?;
+  bundle.manifest["source_manifest"]["layers"].as_array()?.iter().find(|row|row["name"].as_str()==Some(group))
+ }
+ /// The compiler attested the complete managed source and every native
+ /// warning against the profile that will actually supply its geometry.
+ fn safe_automatic_native(&self)->bool{
+  self.managed_source&&self.bundle.is_some()&&self.issues.is_empty()&&self.native_fidelity_issues.iter().all(|issue|{
+   let Some(group)=self.warning_group(issue) else{return false};
+   match issue.reason{
+    "exact_point_coordinate_preview"=>group["native_point_coordinates"]==NATIVE_POINT_COORDINATE_ENCODING,
+    "native_complete_geometry_bounded_preview"=>group["native_original_wkb_encoding"]=="rmsw1",
+    "managed_zero_buffer_mask_quantized_preview"=>self.bundle.as_ref().is_some_and(|b|b.manifest["source_manifest"]["native_mask_profile"]=="zero_buffer_managed_v1"),
+    reason if scheduled_native_warning(reason)=>group["source_zoom_policy"].is_object(),
+    _=>false,
+   }
+  })
+ }
+ /// Preserve the explicit confirmation contract for clients and profiles
+ /// that require an operator decision about quantized geometry.
  fn native_confirmation_ready(&self)->bool{
-  let Some(bundle)=&self.bundle else{return false};
-  if !self.issues.is_empty(){return false}
-  let Some(groups)=bundle.manifest["source_manifest"]["layers"].as_array() else{return false};
+  if self.bundle.is_none()||!self.issues.is_empty(){return false}
   let mut confirmation=false;
   for issue in &self.native_fidelity_issues{
    match issue.reason{
     "exact_point_coordinate_preview"|"native_complete_geometry_bounded_preview"|"managed_zero_buffer_mask_quantized_preview"=>continue,
-    "coarser_overlay_quantization"=>{confirmation=true;continue},
-    "polygon_complete_geometry_generalization"|"polygon_complete_geometry_anchor"|
-    "line_complete_geometry_generalization"|"line_full_path_dash_phase"|"line_full_path_label_anchor"|"line_full_path_arrow_phase"=>{
-     let Some(name)=bundle.bindings["leaves"][issue.id.as_str()]["source_layer"].as_str() else{return false};
-     if !groups.iter().any(|g|g["name"].as_str()==Some(name)&&g["source_zoom_policy"].is_object()){return false}
+    "coarser_overlay_quantization"=>confirmation=true,
+    reason if scheduled_native_warning(reason)=>{
+     if !self.warning_group(issue).is_some_and(|g|g["source_zoom_policy"].is_object()){return false}
      confirmation=true;
     },
     _=>return false,
@@ -188,7 +205,7 @@ impl Plan {
   }
   confirmation
  }
- fn summary(&self)->Value{json!({"state":if self.bundle.is_some(){"compiled_plan"}else{"blocked"},"compile_ready":self.bundle.is_some(),"native_confirmation_ready":self.native_confirmation_ready(),"partial_preview_ready":self.preview_bundle.is_some(),
+ fn summary(&self)->Value{let automatic=self.safe_automatic_native();let confirmable=self.native_confirmation_ready();json!({"state":if self.bundle.is_some(){"compiled_plan"}else{"blocked"},"compile_ready":self.bundle.is_some(),"native_confirmation_ready":confirmable,"safe_automatic_native":automatic,"explicit_native_confirmation_required":confirmable&&!automatic,"partial_preview_ready":self.preview_bundle.is_some(),
     "maplibre_style_compatible":self.bundle.is_some()&&self.maplibre_unsupported.is_empty(),"postgis_leaves":self.postgis_leaves,"query_groups":self.group_count,
     "native_passthrough":self.passthrough,"issues":self.issues,"maplibre_unsupported":self.maplibre_unsupported,"native_fidelity_issues":self.native_fidelity_issues,
     "map":self.bundle.as_ref().map(|b|&b.map),"data_revision":self.bundle.as_ref().map(|b|&b.data_revision),"active":false,
@@ -658,7 +675,7 @@ async fn preflight_physical_groups(app:&Shared,tx:&mut tokio_postgres::Transacti
 /// query-derived layers only (local raster/vector passthrough stays separate).
 /// Every source is re-described under the read-only role before lowering.
 async fn compile_saved_queries(app:&Shared,project:&str,req:&Request)->Result<Plan>{
- let mut plan=Plan{cache_maxzoom:req.cache_maxzoom,issues:vec![],maplibre_unsupported:vec![],native_fidelity_issues:vec![],group_count:0,postgis_leaves:0,passthrough:vec![],bundle:None,preview_bundle:None};
+ let mut plan=Plan{cache_maxzoom:req.cache_maxzoom,managed_source:false,issues:vec![],maplibre_unsupported:vec![],native_fidelity_issues:vec![],group_count:0,postgis_leaves:0,passthrough:vec![],bundle:None,preview_bundle:None};
  let first=app.layers.iter().find(|l|l.query.is_some()).context("saved query missing")?;
  let authority=first.query.as_ref().unwrap();let source=authority.source_id();let revision=&authority.data_revision;let dsn=first.dsn.as_deref().context("missing query connection")?;
  let fields_policy=public_fields()?;
@@ -703,7 +720,7 @@ async fn compile_saved_queries(app:&Shared,project:&str,req:&Request)->Result<Pl
 async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  ensure!((14..=22).contains(&req.cache_maxzoom)&&valid_revision(&req.revision)&&app.project_slug.as_deref()==Some(project),"invalid saved project revision or cache cap");
  if app.layers.iter().any(|l|l.query.is_some()){return compile_saved_queries(app,project,req).await}
- let mut plan=Plan{cache_maxzoom:req.cache_maxzoom,issues:vec![],maplibre_unsupported:vec![],native_fidelity_issues:vec![],group_count:0,postgis_leaves:0,passthrough:vec![],bundle:None,preview_bundle:None};
+ let mut plan=Plan{cache_maxzoom:req.cache_maxzoom,managed_source:false,issues:vec![],maplibre_unsupported:vec![],native_fidelity_issues:vec![],group_count:0,postgis_leaves:0,passthrough:vec![],bundle:None,preview_bundle:None};
  let mut candidates=Vec::new();
  for (idx,l) in app.layers.iter().enumerate(){
   if !matches!(l.cfg.kind,Kind::Postgis){plan.passthrough.push(l.cfg.id.clone());if l.cfg.visible&&l.cfg.opacity>0.{plan.maplibre_unsupported.push(Issue{id:l.cfg.id.clone(),reason:"non_tegola_source"});}continue;}
@@ -715,6 +732,7 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  if candidates.is_empty(){if plan.issues.is_empty(){plan.issues.push(Issue{id:"project".into(),reason:"no_postgis_sources"});}return Ok(plan)}
  let first=candidates[0].1;let binding=first.catalog_leaf.as_ref().unwrap();let source=binding.source_id();let dsn=first.dsn.as_deref().unwrap();
  let managed=source_cache::managed_regional_generation(first);
+ plan.managed_source=managed.is_some();
  let narrow_points=(0..=22).all(|z|map_tile_render_gpu::shared_overlay::simple_circle_halo(app.layers.iter().map(|l|&l.cfg.style),z,32.).is_some_and(|p|p<=64.));
  // Managed sources compile the complete authorized group contract first.
  // Standard-only maps select aggregate persistence below by default; private
@@ -1194,10 +1212,16 @@ mod native_confirmation_policy_tests{
  use super::*;
  #[test]fn only_managed_scheduled_bound_fidelity_can_be_confirmed(){
   let bundle=Bundle{map:"test".into(),data_revision:"0123456789abcdef".into(),manifest:json!({"source_manifest":{"layers":[{"name":"overview","source_zoom_policy":{"rules":[]}},{"name":"external"}]}}),toml:String::new(),bindings:json!({"leaves":{"road":{"source_layer":"overview"},"unknown":{"source_layer":"external"}}}),style:json!({}),tilejson:json!({})};
-  let mut p=Plan{cache_maxzoom:22,issues:vec![],maplibre_unsupported:vec![],native_fidelity_issues:vec![Issue{id:"road".into(),reason:"line_full_path_label_anchor"}],group_count:2,postgis_leaves:2,passthrough:vec![],bundle:Some(bundle),preview_bundle:None};
+  let mut p=Plan{cache_maxzoom:22,managed_source:true,issues:vec![],maplibre_unsupported:vec![],native_fidelity_issues:vec![Issue{id:"road".into(),reason:"line_full_path_label_anchor"}],group_count:2,postgis_leaves:2,passthrough:vec![],bundle:Some(bundle),preview_bundle:None};
   assert!(p.native_confirmation_ready());assert_eq!(p.summary()["native_confirmation_ready"],true);
-  p.native_fidelity_issues.push(Issue{id:"unknown".into(),reason:"line_full_path_label_anchor"});assert!(!p.native_confirmation_ready());p.native_fidelity_issues.pop();
+  assert!(p.safe_automatic_native());
+  assert_eq!(p.summary()["explicit_native_confirmation_required"],false);
+  p.managed_source=false;assert!(!p.safe_automatic_native());p.managed_source=true;
+  p.native_fidelity_issues.push(Issue{id:"road".into(),reason:"coarser_overlay_quantization"});
+  assert!(!p.safe_automatic_native());assert_eq!(p.summary()["explicit_native_confirmation_required"],true);p.native_fidelity_issues.pop();
+
+  p.native_fidelity_issues.push(Issue{id:"unknown".into(),reason:"line_full_path_label_anchor"});assert!(!p.native_confirmation_ready()&&!p.safe_automatic_native());p.native_fidelity_issues.pop();
   p.native_fidelity_issues.push(Issue{id:"road".into(),reason:"shared_extent_requires_covered_viewport"});assert!(!p.native_confirmation_ready());p.native_fidelity_issues.pop();
-  p.issues.push(Issue{id:"road".into(),reason:"source unavailable"});assert!(!p.native_confirmation_ready());p.issues.clear();p.bundle=None;assert!(!p.native_confirmation_ready());
+  p.issues.push(Issue{id:"road".into(),reason:"source unavailable"});assert!(!p.native_confirmation_ready()&&!p.safe_automatic_native());p.issues.clear();p.bundle=None;assert!(!p.native_confirmation_ready());
  }
 }

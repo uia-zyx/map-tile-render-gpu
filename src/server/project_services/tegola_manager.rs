@@ -1,6 +1,6 @@
-//! Explicit operator-only activation of the verified Tegola project compiler.
+//! Local activation of the verified Tegola project compiler.
 //! One bounded persistent process per immutable map, no process per tile or
-//! HTTP Tegola service. No automatic/default migration before fidelity gates.
+//! HTTP Tegola service. Automatic activation requires compiler attestation.
 use super::*;
 use std::process::Stdio;
 use tokio::{io::{AsyncBufReadExt,AsyncReadExt,AsyncWriteExt},process::{Child,Command}};
@@ -11,6 +11,7 @@ pub(in super::super) struct ActivateRequest {
  pub revision:String, pub cache_maxzoom:u8,
  #[serde(default)] pub probe:Option<[u32;3]>,
  #[serde(default)] pub allow_quantized_preview:bool,
+ #[serde(default)] pub automatic_native:bool,
  #[serde(default)] pub offline_only:bool,
  #[serde(default)] pub operator_partial_preview:bool,
 }
@@ -314,11 +315,17 @@ fn replace_pointer(path:&Path,bytes:&[u8])->Result<()>{
 static ACTIVATE:AsyncMutex<()>=AsyncMutex::const_new(());
 #[cfg(target_os="linux")]
 pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<String>,Json(r):Json<ActivateRequest>)->ApiResult<Response>{
- if std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()!=Ok("1")||!r.allow_quantized_preview||request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"explicit quantized Tegola preview activation not enabled".into()))}
- let _slot=ACTIVATE.try_lock().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"another Tegola activation is preparing".into()))?;
+ if std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()!=Ok("1")||(!r.allow_quantized_preview&&!r.automatic_native)||request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"Tegola preview activation not enabled".into()))}
+ if r.automatic_native&&(r.allow_quantized_preview||r.operator_partial_preview||r.offline_only){return Err(bad("automatic Tegola activation requires a complete live native generation"));}
+ let busy=||ApiError(StatusCode::SERVICE_UNAVAILABLE,"another Tegola activation is preparing".into());
+ let _slot=if r.automatic_native{tokio::time::timeout(Duration::from_secs(20),ACTIVATE.lock()).await.map_err(|_|busy())?}
+  else{ACTIVATE.try_lock().map_err(|_|busy())?};
  let req=Request{revision:r.revision.clone(),cache_maxzoom:r.cache_maxzoom};
  let app=saved(&s,&k,&req).await?;
  let p=tokio::time::timeout(Duration::from_secs(30),compile(&app,&k,&req)).await.map_err(|_|bad("Tegola compilation timed out"))?.map_err(|_|bad("Tegola compilation unavailable"))?;
+ if r.automatic_native&&!p.safe_automatic_native(){
+  return Ok(no_store((StatusCode::UNPROCESSABLE_ENTITY,Json(p.summary())).into_response()));
+ }
  let preview=r.operator_partial_preview;
  let summary=p.summary();let selected=if preview{p.preview_bundle.or(p.bundle)}else{p.bundle};
  let Some(b)=selected else{return Ok(no_store((StatusCode::UNPROCESSABLE_ENTITY,Json(summary)).into_response()))};
