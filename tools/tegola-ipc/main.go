@@ -43,11 +43,11 @@ const maxProjectLayers = 24
 const maxPending = 16
 const maxRootPending = 32
 const pendingTTL = 120 * time.Second
-const maxRequest = 4096
+const maxRequest = 16 * 1024 // bounded group receipts (at most 24)
 
 var mapPattern = regexp.MustCompile("^rms_[a-f0-9]{24}$")
 var layerPattern = regexp.MustCompile("^l_[a-f0-9]+$")
-var pendingNamePattern = regexp.MustCompile("^[a-f0-9]{32}(\\.reserve|\\.pbf\\.gz)$")
+var pendingNamePattern = regexp.MustCompile("^[a-f0-9]{32}(\\.reserve|\\.pbf\\.gz|\\.groups)$")
 
 type manifest struct {
 	Format         string         `json:"format"`
@@ -63,6 +63,7 @@ type request struct {
 	Z     *uint  `json:"z"`
 	X     *uint  `json:"x"`
 	Y     *uint  `json:"y"`
+	Groups []string `json:"groups,omitempty"`
 }
 type response struct {
 	OK                bool   `json:"ok"`
@@ -82,6 +83,8 @@ type response struct {
 	Map               string `json:"map,omitempty"`
 	CacheMaxzoom      uint   `json:"cache_maxzoom,omitempty"`
 	ValidationProfile string `json:"validation_profile,omitempty"`
+	AggregateSHA string `json:"aggregate_sha256,omitempty"`
+	Groups []groupReceipt `json:"groups,omitempty"`
 }
 type runtime struct {
 	m              atlas.Map
@@ -95,6 +98,12 @@ type runtime struct {
 	pendingByToken map[string]*pendingEntry
 	finished       map[string]finishedEntry
 	reserved       int
+	groupLayout bool
+	groupMu sync.Mutex
+	groupPending map[string]*pendingGroupBatch
+	groupTokens map[string]*pendingGroupBatch
+	groupFinished map[string]finishedEntry
+	groupReserved int
 }
 type finishedEntry struct {
 	sha     string
@@ -309,7 +318,10 @@ func setup(dir string, meta manifest) (*runtime, error) {
 	if err != nil {
 		return nil, errors.New("file cache initialization failed")
 	}
-	return &runtime{m: m, c: c, root: root, cap: cap, pendingDir: filepath.Join(root, ".pending-"+meta.Map), pendingByKey: make(map[string]*pendingEntry), pendingByToken: make(map[string]*pendingEntry), finished: make(map[string]finishedEntry)}, nil
+	layout, present := meta.SourceManifest["cache_layout"]
+    if present && layout!="group_shards_v1"{return nil,errors.New("unsupported group cache layout")}
+    groupLayout := present
+    return &runtime{m: m, c: c, root: root, cap: cap, pendingDir: filepath.Join(root, ".pending-"+meta.Map), pendingByKey: make(map[string]*pendingEntry), pendingByToken: make(map[string]*pendingEntry), finished: make(map[string]finishedEntry), groupLayout:groupLayout, groupPending:make(map[string]*pendingGroupBatch),groupTokens:make(map[string]*pendingGroupBatch),groupFinished:make(map[string]finishedEntry)}, nil
 }
 
 // Return only stable bounded classifications; never expose raw PostgreSQL
@@ -788,15 +800,24 @@ func (r *runtime) publish(ctx context.Context, req request, abort bool) response
 func (r *runtime) process(ctx context.Context, req request) response {
 	switch req.Op {
 	case "status":
-		if req.Token != "" || req.SHA != "" || req.Z != nil || req.X != nil || req.Y != nil {
+		if req.Token != "" || req.SHA != "" || req.Z != nil || req.X != nil || req.Y != nil || len(req.Groups)!=0 {
 			return response{Error: "invalid_request"}
 		}
 		return response{OK: true, Map: r.m.Name, CacheMaxzoom: r.cap, ValidationProfile: "rust-native-mvt-v1"}
+	case "prepare_groups":
+		return r.prepareGroups(ctx,req)
+	case "commit_groups":
+		return r.publishGroups(ctx,req,false)
+	case "abort_groups":
+		return r.publishGroups(ctx,req,true)
 	case "prepare":
+        if r.groupLayout||len(req.Groups)!=0{return response{Error:"invalid_operation"}}
 		return r.prepare(ctx, req)
 	case "commit":
+        if r.groupLayout||len(req.Groups)!=0{return response{Error:"invalid_operation"}}
 		return r.publish(ctx, req, false)
 	case "abort":
+        if r.groupLayout||len(req.Groups)!=0{return response{Error:"invalid_operation"}}
 		return r.publish(ctx, req, true)
 	default:
 		return response{Error: "invalid_operation"}
