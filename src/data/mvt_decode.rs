@@ -135,6 +135,62 @@ fn frame<'a>(bytes:&mut &'a [u8])->Result<(u32,u8,&'a [u8],u64)>{
  let n=match w{1=>8,5=>4,2=>usize::try_from(varint(bytes)?)?,_=>bail!("unsupported protobuf wire type")};
  ensure!(n<=bytes.len(),"truncated protobuf field");let (v,r)=bytes.split_at(n);*bytes=r;Ok((f,w,v,0))
 }
+
+/// Group shard transport is a bounded framing contract, not a second tile
+/// codec. The same strict project validator is applied after exact assembly.
+pub(crate) const MAX_GROUP_BUNDLE_BYTES:usize=MAX_COMPRESSED_BYTES+16*1024;
+#[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
+pub(crate) struct GroupReceipt{pub group:String,pub bytes:usize,pub sha256:String}
+pub(crate) struct GroupBundle{pub raw_sha:String,pub shards:Vec<(String,Vec<u8>)>,pub encoded:Vec<u8>}
+fn valid_group_name(s:&str)->bool{s.strip_prefix("l_").is_some_and(|v|!v.is_empty()&&s.len()<=128&&v.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')))}
+fn group_sha(bytes:&[u8])->String{use sha2::{Sha256,Digest};Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect()}
+pub(crate) fn group_receipts(shards:&[(String,Vec<u8>)])->Vec<GroupReceipt>{shards.iter().map(|(group,bytes)|GroupReceipt{group:group.clone(),bytes:bytes.len(),sha256:group_sha(bytes)}).collect()}
+pub(crate) fn assemble_group_shards(shards:&[(String,Vec<u8>)])->Result<(String,Vec<u8>)>{
+    ensure!((1..=24).contains(&shards.len()),"invalid group shard count");
+    let mut raw=Vec::new();let mut seen=BTreeSet::new();let mut compressed=0usize;
+    for (name,bytes) in shards{
+        ensure!(valid_group_name(name)&&seen.insert(name)&&bytes.starts_with(&[0x1f,0x8b]),"invalid group shard");
+        compressed=compressed.checked_add(bytes.len()).context("group compressed budget overflow")?;
+        ensure!(compressed<=MAX_COMPRESSED_BYTES,"group compressed budget exceeded");
+        let body=uncompressed(bytes,true)?;
+        if !body.is_empty(){
+            let mut cursor=body.as_slice();let (f,w,mut layer,_)=frame(&mut cursor)?;
+            ensure!(f==3&&w==2&&cursor.is_empty(),"group shard contains multiple or invalid top-level frames");
+            let mut found=false;
+            while !layer.is_empty(){let(f,w,data,_)=frame(&mut layer)?;if f==1{
+                ensure!(!found&&w==2&&data==name.as_bytes(),"group shard source layer identity differs");
+                found=true;
+            }}
+            ensure!(found,"group shard missing source layer name");
+        }
+        ensure!(raw.len().saturating_add(body.len())<=MAX_OUTPUT,"group expanded budget exceeded");
+        raw.extend_from_slice(&body);
+    }
+    let digest=group_sha(&raw);
+    use std::io::Write;
+    let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::default());
+    encoder.write_all(&raw)?;let encoded=encoder.finish()?;
+    ensure!(encoded.len()<=MAX_COMPRESSED_BYTES,"assembled group compressed budget exceeded");
+    Ok((digest,encoded))
+}
+pub(crate) fn parse_group_bundle(bytes:&[u8])->Result<GroupBundle>{
+    ensure!(bytes.len()>=39&&bytes.len()<=MAX_GROUP_BUNDLE_BYTES&&bytes[..5]==*b"RMSG1","invalid group bundle header");
+    let expected=bytes[5..37].iter().map(|b|format!("{b:02x}")).collect::<String>();
+    let count=u16::from_be_bytes(bytes[37..39].try_into().unwrap())as usize;let mut rest=&bytes[39..];
+    ensure!((1..=24).contains(&count),"invalid group shard count");let mut shards=Vec::with_capacity(count);
+    for _ in 0..count{
+        ensure!(rest.len()>=2,"truncated group name");let n=u16::from_be_bytes(rest[..2].try_into().unwrap())as usize;rest=&rest[2..];
+        ensure!(n>0&&n<=128&&rest.len()>=n+4,"invalid group name length");
+        let name=std::str::from_utf8(&rest[..n])?.to_owned();rest=&rest[n..];
+        let size=u32::from_be_bytes(rest[..4].try_into().unwrap())as usize;rest=&rest[4..];
+        ensure!(size>0&&size<=MAX_COMPRESSED_BYTES&&rest.len()>=size,"invalid group byte length");
+        shards.push((name,rest[..size].to_vec()));rest=&rest[size..];
+    }
+    ensure!(rest.is_empty(),"group bundle trailing bytes");
+    let (raw_sha,encoded)=assemble_group_shards(&shards)?;
+    ensure!(raw_sha==expected,"group bundle aggregate identity mismatch");
+    Ok(GroupBundle{raw_sha,shards,encoded})
+}
 fn preflight(mut b:&[u8],strict_project:bool)->Result<()> {
  let mut layer_count=0;let mut top_count=0;let mut total_features=0;let mut total_values=0;let mut total_commands=0;let mut total_tags=0;
  while !b.is_empty(){let(f,w,mut l,_)=frame(&mut b)?;top_count+=1;ensure!(top_count<=128,"excessive tile fields");if f!=3{ensure!(!strict_project,"unexpected MVT project tile field");continue;}ensure!(w==2&&layer_count<64,"invalid MVT layer framing");layer_count+=1;let(mut name,mut version,mut extent,mut keys)=(false,false,false,0);
