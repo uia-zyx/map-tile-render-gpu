@@ -117,7 +117,7 @@ fn key(map:&str,t:Tile)->String{format!("{map}/{}/{}/{}",t.z,t.x,t.y)}
 pub const MAX_PROJECT_GROUPS:usize=24;
 #[derive(Clone,Debug)]
 pub struct TegolaProjectCache{
-    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,group_layout:bool,decoded_layer_allowance:usize,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,measured_layers:BTreeSet<String>,compact_measured_layers:BTreeSet<String>,exact_point_layers:BTreeSet<String>,original_geometry_layers:BTreeMap<String,MvtGeometryKind>,member_contracts:BTreeMap<String,BTreeMap<String,Option<crate::catalog::FilterExpr>>>,
+    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,group_layout:bool,decoded_layer_allowance:usize,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,measured_layers:BTreeSet<String>,compact_measured_layers:BTreeSet<String>,exact_point_layers:BTreeSet<String>,original_geometry_layers:BTreeMap<String,(MvtGeometryKind,usize)>,member_contracts:BTreeMap<String,BTreeMap<String,Option<crate::catalog::FilterExpr>>>,
     visibility:BTreeMap<String,BTreeMap<String,u32>>,
 }
 #[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
@@ -258,8 +258,13 @@ impl TegolaProjectCache{
                     Some("Polygon"|"MultiPolygon")=>MvtGeometryKind::Polygon,
                     _=>bail!("unsupported original geometry type"),
                 };
-                original_geometry_layers.insert(layer.name.clone(),kind);
-            }else{ensure!(!layer.fields.contains_key(crate::data::postgis_wkb::ORIGINAL_WKB_FIELD)&&v.get("original_geometry_type").is_none(),"unbound original geometry transport");}
+                let feature_limit=match v.get("native_original_wkb_max_bytes"){
+                    None=>crate::data::postgis_wkb::LEGACY_ORIGINAL_FEATURE_WKB,
+                    Some(n) if n.as_u64()==Some(crate::data::postgis_wkb::MAX_ORIGINAL_FEATURE_WKB as u64)&&decoded_layer_allowance==mvt_decode::MAX_PROJECT_DECODED_BYTES=>crate::data::postgis_wkb::MAX_ORIGINAL_FEATURE_WKB,
+                    _=>bail!("unsupported original geometry maximum feature admission"),
+                };
+                original_geometry_layers.insert(layer.name.clone(),(kind,feature_limit));
+            }else{ensure!(!layer.fields.contains_key(crate::data::postgis_wkb::ORIGINAL_WKB_FIELD)&&v.get("original_geometry_type").is_none()&&v.get("native_original_wkb_max_bytes").is_none(),"unbound original geometry transport");}
             specs.push(ProjectMvtLayerSpec{layer,geometry_kind});
         }
         let root=root.canonicalize()?;ensure!(root.is_dir(),"Tegola cache root unavailable");
@@ -279,7 +284,7 @@ impl TegolaProjectCache{
     pub fn maxzoom(&self)->u8{self.cap}
     pub fn group_shards_enabled(&self)->bool{self.group_layout}
     pub fn specs(&self)->&[ProjectMvtLayerSpec]{&self.specs}
-    pub fn original_geometry_source(&self,name:&str)->Option<MvtGeometryKind>{self.original_geometry_layers.get(name).copied()}
+    pub fn original_geometry_source(&self,name:&str)->Option<MvtGeometryKind>{self.original_geometry_layers.get(name).map(|v|v.0)}
     pub fn exact_point_source(&self,name:&str)->bool{self.exact_point_layers.contains(name)}
     pub fn is_measured(&self,name:&str)->bool{self.measured_layers.contains(name)}
     pub fn memberships(&self,name:&str)->Option<&BTreeMap<String,Option<crate::catalog::FilterExpr>>>{self.member_contracts.get(name)}
@@ -303,7 +308,7 @@ impl TegolaProjectCache{
     fn validate_native_for(&self,anchor:Tile,bytes:&[u8],selected:Option<&BTreeSet<String>>)->Result<ValidatedMvtTile>{
         let choose=|name:&str|selected.is_none_or(|v|v.contains(name));
         let mut specs=self.specs.iter().filter(|v|choose(&v.layer.name)).cloned().collect::<Vec<_>>();
-        let originals=specs.iter_mut().filter_map(|s|self.original_geometry_layers.get(&s.layer.name).map(|kind|(s.layer.name.clone(),(*kind,s.layer.filter.take())))).collect::<BTreeMap<_,_>>();
+        let originals=specs.iter_mut().filter_map(|s|self.original_geometry_layers.get(&s.layer.name).map(|(kind,limit)|(s.layer.name.clone(),(*kind,*limit,s.layer.filter.take())))).collect::<BTreeMap<_,_>>();
         ensure!(selected.is_none_or(|v|v.len()==specs.len()),"unknown native source group selection");
         let exact_points=self.exact_point_layers.iter().filter(|v|choose(v)).cloned().collect::<BTreeSet<_>>();
         let measured=self.measured_layers.iter().filter(|v|choose(v)).cloned().collect::<BTreeSet<_>>();

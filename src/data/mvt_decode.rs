@@ -448,17 +448,17 @@ impl ValidatedMvtTile{
     fn share_decode_reservation(&mut self){for layer in &mut self.layers{layer.decode_reservation=self.decode_reservation.clone();}}
     /// Reassemble authenticated, generation-authorized full source geometry
     /// before member predicates and nested native projections are evaluated.
-    pub(crate) fn restore_original_geometries(&mut self,originals:&BTreeMap<String,(MvtGeometryKind,Option<FilterExpr>)>)->Result<()> {
+    pub(crate) fn restore_original_geometries(&mut self,originals:&BTreeMap<String,(MvtGeometryKind,usize,Option<FilterExpr>)>)->Result<()> {
         ensure!(originals.keys().all(|n|self.layers.iter().any(|l|&l.spec.name==n)),"unknown original geometry group");
         for layer in &mut self.layers{
-            let Some((kind,filter))=originals.get(&layer.spec.name) else{continue};
+            let Some((kind,feature_limit,filter))=originals.get(&layer.spec.name) else{continue};
             ensure!(layer.encoded_extent==4096&&layer.spec.fields.get(crate::data::postgis_wkb::ORIGINAL_WKB_FIELD).is_some_and(|t|t=="String"),"invalid original geometry source schema");
             let layer_left=self.layer_allowance.checked_sub(layer.decoded_budget_bytes).context("original geometry layer admission exceeded")?;
             let total_left=MAX_PROJECT_DECODED_BYTES.checked_sub(self.decoded_budget_bytes).context("original geometry aggregate admission exceeded")?;
             let limit=layer.decoded_budget_bytes.checked_add(layer_left.min(total_left)).context("original geometry budget overflow")?;
             let geojson::GeoJson::FeatureCollection(fc)=&mut layer.json else{bail!("original geometry expected collection")};
             let rows=std::mem::take(&mut fc.features);
-            let (json,added)=crate::data::postgis_wkb::assemble_original_packets(layer.anchor,rows,layer.decoded_budget_bytes,limit,Some(*kind),true,|estimate|reserve_dense(self.layer_allowance,estimate,&mut self.decode_reservation))?;
+            let (json,added)=crate::data::postgis_wkb::assemble_original_packets(layer.anchor,rows,layer.decoded_budget_bytes,limit,Some(*kind),*feature_limit,true,|estimate|reserve_dense(self.layer_allowance,estimate,&mut self.decode_reservation))?;
             if let Some(filter)=filter{
                 let geojson::GeoJson::FeatureCollection(fc)=&json else{bail!("original geometry expected collection")};
                 ensure!(fc.features.iter().all(|f|f.properties.as_ref().is_some_and(|p|accepts(filter,p))),"original geometry feature outside declared data predicate");
@@ -1023,13 +1023,36 @@ fn actual_original_packet_profile_restores_family_and_then_filter()->Result<()> 
         fc.features.retain(|f|selected.contains(&id(f).unwrap()));
         let filter=FilterExpr::Eq{column:"active".into(),value:Value::Bool(active)};
         let baseline=tile.decoded_budget_bytes();
-        tile.restore_original_geometries(&BTreeMap::from([("original_geometry".into(),(kind,Some(filter)))]))?;
+        tile.restore_original_geometries(&BTreeMap::from([("original_geometry".into(),(kind,crate::data::postgis_wkb::LEGACY_ORIGINAL_FEATURE_WKB,Some(filter)))]))?;
         ensure!(tile.decoded_budget_bytes()>baseline,"original allocation not charged");
         let geojson::GeoJson::FeatureCollection(fc)=&tile.layers[0].json else{bail!("restored collection")};
         assert_eq!(fc.features.len(),2);assert!(!tile.layers[0].spec.fields.contains_key(field));
         assert!(fc.features.iter().all(|f|!f.properties.as_ref().unwrap().contains_key(field)));
     }
     let mut tile=validate_project_bytes_for_generation(anchor,&raw,&[spec],MAX_PROJECT_DECODED_BYTES)?;
-    assert!(tile.restore_original_geometries(&BTreeMap::from([("original_geometry".into(),(MvtGeometryKind::Line,None))])).is_err(),"mixed geometry family must fail closed");
+    assert!(tile.restore_original_geometries(&BTreeMap::from([("original_geometry".into(),(MvtGeometryKind::Line,crate::data::postgis_wkb::LEGACY_ORIGINAL_FEATURE_WKB,None))])).is_err(),"mixed geometry family must fail closed");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn actual_large_original_feature_respects_versioned_admission()->Result<()> {
+    use base64::{engine::general_purpose::STANDARD,Engine};
+    use crate::data::postgis_wkb::{ORIGINAL_WKB_FIELD,LEGACY_ORIGINAL_FEATURE_WKB,MAX_ORIGINAL_FEATURE_WKB};
+    let anchor=Tile::new(14,5000,5000)?;
+    let raw=STANDARD.decode(include_str!("../../tests/fixtures/tegola-original-large.pbf.gz.b64").trim())?;
+    let spec=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"original_geometry".into(),fields:BTreeMap::from([(ORIGINAL_WKB_FIELD.into(),"String".into()),("category".into(),"String".into()),("rank".into(),"Number".into()),("active".into(),"Boolean".into()),("nullable".into(),"String".into())]),filter:None},geometry_kind:MvtGeometryKind::Point};
+    let mut old=validate_project_bytes_for_generation(anchor,&raw,&[spec.clone()],MAX_PROJECT_DECODED_BYTES)?;
+    assert!(old.restore_original_geometries(&BTreeMap::from([("original_geometry".into(),(MvtGeometryKind::Line,LEGACY_ORIGINAL_FEATURE_WKB,None))])).is_err());
+    let mut current=validate_project_bytes_for_generation(anchor,&raw,&[spec],MAX_PROJECT_DECODED_BYTES)?;
+    let before=current.decoded_budget_bytes();
+    current.restore_original_geometries(&BTreeMap::from([("original_geometry".into(),(MvtGeometryKind::Line,MAX_ORIGINAL_FEATURE_WKB,None))]))?;
+    assert_eq!(current.decoded_budget_bytes()-before,352025*8+512);
+    let geojson::GeoJson::FeatureCollection(fc)=current.layers[0].json() else{bail!("restored original collection")};
+    assert_eq!(fc.features.len(),1);
+    let geojson::Value::LineString(points)=&fc.features[0].geometry.as_ref().unwrap().value else{bail!("restored original line")};
+    assert_eq!(points.len(),22001);
+    assert_eq!(fc.features[0].properties.as_ref().unwrap()["category"],Value::String("road".into()));
+    println!("ACTUAL_POSTGIS_LARGE_ORIGINAL_FEATURE_PASS vertices={} bytes={} charged={}",points.len(),352025,current.decoded_budget_bytes()-before);
     Ok(())
 }
