@@ -34,6 +34,8 @@ impl CacheFault{
         for e in error.chain(){
             let s=e.to_string();
             let mapped=match s.as_str(){
+              "selected original page aggregate budget exceeded"|"selected original page geometry budget exceeded"|"original parent feature budget exceeded"|"original parent page staging budget exceeded"=>("native_original_page_budget",Budget),
+              "original page digest mismatch"|"original page stage digest mismatch"|"original page parent receipt mismatch"|"original page decoded admission differs from receipt"|"duplicate original feature across parent pages"|"duplicate original feature across selected pages"=>("original_page_integrity",InvalidData),
               "excessive MVT features"=>("native_feature_count",Budget),
               "excessive MVT values"=>("native_value_count",Budget),
               "excessive MVT tags"=>("native_tag_count",Budget),
@@ -117,7 +119,7 @@ fn key(map:&str,t:Tile)->String{format!("{map}/{}/{}/{}",t.z,t.x,t.y)}
 pub const MAX_PROJECT_GROUPS:usize=24;
 #[derive(Clone,Debug)]
 pub struct TegolaProjectCache{
-    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,group_layout:bool,decoded_layer_allowance:usize,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,measured_layers:BTreeSet<String>,compact_measured_layers:BTreeSet<String>,exact_point_layers:BTreeSet<String>,original_geometry_layers:BTreeMap<String,(MvtGeometryKind,usize)>,member_contracts:BTreeMap<String,BTreeMap<String,Option<crate::catalog::FilterExpr>>>,
+    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,group_layout:bool,decoded_layer_allowance:usize,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,measured_layers:BTreeSet<String>,compact_measured_layers:BTreeSet<String>,exact_point_layers:BTreeSet<String>,original_geometry_layers:BTreeMap<String,(MvtGeometryKind,usize)>,original_page_groups:BTreeMap<String,bool>,member_contracts:BTreeMap<String,BTreeMap<String,Option<crate::catalog::FilterExpr>>>,
     visibility:BTreeMap<String,BTreeMap<String,u32>>,
 }
 #[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
@@ -177,7 +179,7 @@ impl TegolaProjectCache{
         let group_layout=match source.get("cache_layout"){None=>false,Some(v) if v.as_str()==Some("group_shards_v1")=>true,_=>bail!("unsupported Tegola cache layout")};
         let decoded_layer_allowance=Self::validate_limits(&source["consumer_limits"])?;
         let layers=source["layers"].as_array().filter(|v|(1..=MAX_PROJECT_GROUPS).contains(&v.len())).context("invalid Tegola project layers")?;
-        let mut unique=BTreeSet::new();let mut specs=Vec::with_capacity(layers.len());let mut native_projections=BTreeMap::new();let mut measured_layers=BTreeSet::new();let mut compact_measured_layers=BTreeSet::new();let mut exact_point_layers=BTreeSet::new();let mut original_geometry_layers=BTreeMap::new();let mut member_contracts=BTreeMap::new();let mut visibility=BTreeMap::new();
+        let mut unique=BTreeSet::new();let mut specs=Vec::with_capacity(layers.len());let mut native_projections=BTreeMap::new();let mut measured_layers=BTreeSet::new();let mut compact_measured_layers=BTreeSet::new();let mut exact_point_layers=BTreeSet::new();let mut original_geometry_layers=BTreeMap::new();let mut original_page_groups=BTreeMap::new();let mut member_contracts=BTreeMap::new();let mut visibility=BTreeMap::new();
         for v in layers{
             let id=v["id"].as_str().context("missing Tegola project layer ID")?;
             ensure!(!id.is_empty()&&id.len()<=64,"invalid Tegola project layer ID");
@@ -265,11 +267,15 @@ impl TegolaProjectCache{
                 };
                 original_geometry_layers.insert(layer.name.clone(),(kind,feature_limit));
             }else{ensure!(!layer.fields.contains_key(crate::data::postgis_wkb::ORIGINAL_WKB_FIELD)&&v.get("original_geometry_type").is_none()&&v.get("native_original_wkb_max_bytes").is_none(),"unbound original geometry transport");}
+            if v.get("native_original_page_sql").is_some()||v.get("native_original_page_profile").is_some(){
+                ensure!(group_layout&&original_geometry_layers.contains_key(&layer.name)&&v["native_original_page_profile"]=="rms-pages-v1"&&v["native_original_page_sql"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=256*1024),"invalid original page generation contract");
+                original_page_groups.insert(layer.name.clone(),v.get("source_zoom_policy").is_some());
+            }
             specs.push(ProjectMvtLayerSpec{layer,geometry_kind});
         }
         let root=root.canonicalize()?;ensure!(root.is_dir(),"Tegola cache root unavailable");
         ensure!(socket.is_absolute(),"Tegola IPC socket path must be absolute");
-        Ok(Self{root,socket:socket.to_owned(),map,project,data_revision,cap,group_layout,decoded_layer_allowance,specs,native_projections,measured_layers,compact_measured_layers,exact_point_layers,original_geometry_layers,member_contracts,visibility})
+        Ok(Self{root,socket:socket.to_owned(),map,project,data_revision,cap,group_layout,decoded_layer_allowance,specs,native_projections,measured_layers,compact_measured_layers,exact_point_layers,original_geometry_layers,original_page_groups,member_contracts,visibility})
     }
     fn validate_limits(limits:&Value)->Result<usize>{
         let decoded_layer_allowance=limits["decoded_layer_bytes"].as_u64().filter(|v|matches!(*v,8388608|33554432)).context("Tegola project consumer limits mismatch")?;
@@ -284,6 +290,7 @@ impl TegolaProjectCache{
     pub fn maxzoom(&self)->u8{self.cap}
     pub fn group_shards_enabled(&self)->bool{self.group_layout}
     pub fn specs(&self)->&[ProjectMvtLayerSpec]{&self.specs}
+    pub fn original_paged_source(&self,name:&str)->bool{self.original_page_groups.contains_key(name)}
     pub fn original_geometry_source(&self,name:&str)->Option<MvtGeometryKind>{self.original_geometry_layers.get(name).map(|v|v.0)}
     pub fn exact_point_source(&self,name:&str)->bool{self.exact_point_layers.contains(name)}
     pub fn is_measured(&self,name:&str)->bool{self.measured_layers.contains(name)}
@@ -305,7 +312,8 @@ impl TegolaProjectCache{
         }Ok(spec)
     }
     fn validate_native(&self,anchor:Tile,bytes:&[u8])->Result<ValidatedMvtTile>{self.validate_native_for(anchor,bytes,None)}
-    fn validate_native_for(&self,anchor:Tile,bytes:&[u8],selected:Option<&BTreeSet<String>>)->Result<ValidatedMvtTile>{
+    fn validate_native_for(&self,anchor:Tile,bytes:&[u8],selected:Option<&BTreeSet<String>>)->Result<ValidatedMvtTile>{self.validate_native_for_with_reservation(anchor,bytes,selected,None)}
+    fn validate_native_for_with_reservation(&self,anchor:Tile,bytes:&[u8],selected:Option<&BTreeSet<String>>,reservation:mvt_decode::DecodeReservation)->Result<ValidatedMvtTile>{
         let choose=|name:&str|selected.is_none_or(|v|v.contains(name));
         let mut specs=self.specs.iter().filter(|v|choose(&v.layer.name)).cloned().collect::<Vec<_>>();
         let originals=specs.iter_mut().filter_map(|s|self.original_geometry_layers.get(&s.layer.name).map(|(kind,limit)|(s.layer.name.clone(),(*kind,*limit,s.layer.filter.take())))).collect::<BTreeMap<_,_>>();
@@ -314,7 +322,7 @@ impl TegolaProjectCache{
         let measured=self.measured_layers.iter().filter(|v|choose(v)).cloned().collect::<BTreeSet<_>>();
         let compact=self.compact_measured_layers.iter().filter(|v|choose(v)).cloned().collect::<BTreeSet<_>>();
         let fault=|phase:&'static str|move|e:anyhow::Error|CacheFault::at(e,phase,Some(anchor),Some(bytes.len()));
-        let mut validated=mvt_decode::validate_project_bytes_for_generation(anchor,bytes,&specs,self.decoded_layer_allowance).map_err(fault("native_decode"))?;
+        let mut validated=mvt_decode::validate_project_bytes_with_reservation(anchor,bytes,&specs,self.decoded_layer_allowance,reservation).map_err(fault("native_decode"))?;
         validated.restore_original_geometries(&originals).map_err(fault("original_geometry_validate"))?;
         validated.validate_memberships_at_zoom(&self.member_contracts,&self.visibility).map_err(fault("membership_validate"))?;
         validated.restore_exact_points(&exact_points).map_err(fault("exact_point_validate"))?;
@@ -371,6 +379,9 @@ impl Reply{
                 Some("busy"|"group_pending")=>("producer_busy",Busy),
                 Some("group_frame_or_budget")=>("producer_group_frame_or_budget",InvalidData),
                 Some("group_compressed_budget")=>("producer_group_compressed_budget",Budget),
+                Some("page_staging_budget")=>("producer_page_staging_budget",Budget),
+                Some("page_query_failed")=>("producer_page_query_failed",Unavailable),
+                Some("page_frame_invalid"|"page_admission_invalid")=>("producer_page_invalid",InvalidData),
                 Some("invalid_group_selection")=>("producer_group_selection",InvalidData),
                 Some("pending_budget"|"root_pending_budget")=>("producer_pending_budget",Busy),
                 Some("deadline"|"encode_timeout")=>("producer_deadline",Busy),
@@ -578,7 +589,7 @@ mod flight_tests{
         let map="rms_0123456789abcdef01234567".to_owned();
         let target=Tile::new(18,80008,80008).unwrap();
         let anchor=Tile::new(14,5000,5000).unwrap();
-        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:map.clone(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,group_layout:false,decoded_layer_allowance:8388608,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),original_geometry_layers:BTreeMap::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::new()};
+        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:map.clone(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,group_layout:false,decoded_layer_allowance:8388608,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),original_geometry_layers:BTreeMap::new(),original_page_groups:BTreeMap::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::new()};
         let dir=root.join(&map).join("14").join("5000");
         std::fs::create_dir_all(&dir).unwrap();
         // An encoded, independently witnessed empty MVT, with the exact
@@ -604,7 +615,7 @@ mod flight_tests{
         use std::sync::atomic::{AtomicUsize,Ordering};
         let temp=tempfile::tempdir().unwrap();
         let root=temp.path().canonicalize().unwrap();
-        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:"rms_0123456789abcdef01234567".into(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,group_layout:false,decoded_layer_allowance:8388608,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),original_geometry_layers:BTreeMap::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::new()};
+        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:"rms_0123456789abcdef01234567".into(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,group_layout:false,decoded_layer_allowance:8388608,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),original_geometry_layers:BTreeMap::new(),original_page_groups:BTreeMap::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::new()};
         let target=Tile::new(18,80008,80008).unwrap();
         let calls=Arc::new(AtomicUsize::new(0));
         let barrier=Arc::new(tokio::sync::Barrier::new(8));
@@ -720,3 +731,6 @@ mod public_fixture_decode_diagnosis{
     Ok(())
  }
 }
+
+#[path="tegola_page_cache.rs"]
+mod original_pages;

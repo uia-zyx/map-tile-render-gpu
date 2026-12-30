@@ -1,0 +1,139 @@
+//! Complete-feature native parent pages, same private Tegola file namespace.
+//! Cold validates every page before the producer publishes the final receipt;
+//! warm selects only conservative intersecting page bounds and never uses SQL.
+use super::*;
+use std::io::{Seek,SeekFrom};
+const PAGE_STAGE_LIMIT:usize=32*1024*1024;
+const MAX_PARENT_PAGES:usize=128;
+const MAX_PARENT_FEATURES:usize=200_000;
+#[derive(Clone,Debug,Deserialize,PartialEq)]
+#[serde(deny_unknown_fields)]
+struct PageDescriptor{id:u32,features:u32,wkb_bytes:u64,bbox:[f64;4],bytes:u32,sha256:String}
+#[derive(Clone,Debug,Deserialize,serde::Serialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+struct PageAdmission{id:u32,decoded_bytes:u32}
+#[derive(Deserialize,PartialEq)]
+#[serde(deny_unknown_fields)]
+struct ParentReceipt{format:String,map:String,group:String,z:u8,x:u32,y:u32,bundle_sha256:String,pages:Vec<PageDescriptor>,budgets:Vec<PageAdmission>}
+fn parent_key(map:&str,group:&str,t:Tile)->String{format!("{map}/{group}/{}/{}/{}",t.z,t.x,t.y)}
+fn receipt_parts(map:&str,group:&str,t:Tile)->[String;5]{[map.to_owned(),group.to_owned(),t.z.to_string(),t.x.to_string(),format!("{}.rms-pages.json",t.y)]}
+fn page_parts(map:&str,group:&str,id:u32,t:Tile)->[String;5]{[map.to_owned(),format!("{group}_p_{id:08x}"),t.z.to_string(),t.x.to_string(),t.y.to_string()]}
+fn valid_bounds(b:[f64;4])->bool{b.iter().all(|v|v.is_finite())&&b[0]>=-180.&&b[2]<=180.&&b[1]>=-90.&&b[3]<=90.&&b[0]<=b[2]&&b[1]<=b[3]}
+fn intersects(a:[f64;4],b:[f64;4])->bool{a[0]<=b[2]&&a[2]>=b[0]&&a[1]<=b[3]&&a[3]>=b[1]}
+fn validate_descriptor(d:&PageDescriptor)->Result<()>{
+    ensure!(d.features>0&&d.features<=20_000&&d.wkb_bytes>0&&d.wkb_bytes<=4*1024*1024&&d.bytes>0&&d.bytes as usize<=mvt_decode::MAX_COMPRESSED_BYTES&&lowercase_hex(&d.sha256,64)&&valid_bounds(d.bbox),"invalid original page descriptor");Ok(())
+}
+fn page_witness(tile:&ValidatedMvtTile,d:&PageDescriptor,scheduled:bool)->Result<Vec<[u8;16]>>{
+    let w=tile.original_page_witness()?;
+    ensure!(w.ids.len()==d.features as usize&&w.wkb_bytes as u64==d.wkb_bytes&&w.vertices<=250_000,"original page feature witness mismatch");
+    if scheduled{ensure!(w.bounds[0]>=d.bbox[0]-1e-12&&w.bounds[1]>=d.bbox[1]-1e-12&&w.bounds[2]<=d.bbox[2]+1e-12&&w.bounds[3]<=d.bbox[3]+1e-12,"original page bounds do not contain source geometry");}
+    else{ensure!(w.bounds.into_iter().zip(d.bbox).all(|(a,b)|(a-b).abs()<=1e-12),"original page bounds differ from source geometry");}
+    Ok(w.ids.to_vec())
+}
+fn read_descriptor(r:&mut impl Read)->Result<PageDescriptor>{
+    let mut h=[0u8;84];r.read_exact(&mut h)?;
+    let id=u32::from_be_bytes(h[0..4].try_into()?);let features=u32::from_be_bytes(h[4..8].try_into()?);let wkb_bytes=u64::from_be_bytes(h[8..16].try_into()?);
+    let mut bbox=[0.;4];for (i,v) in bbox.iter_mut().enumerate(){*v=f64::from_bits(u64::from_be_bytes(h[16+8*i..24+8*i].try_into()?));}
+    let bytes=u32::from_be_bytes(h[48..52].try_into()?);let sha256=h[52..].iter().map(|b|format!("{b:02x}")).collect::<String>();
+    let d=PageDescriptor{id,features,wkb_bytes,bbox,bytes,sha256};validate_descriptor(&d)?;Ok(d)
+}
+impl TegolaProjectCache{
+    fn page_receipt(&self,anchor:Tile,group:&str)->Result<Option<(ParentReceipt,Vec<u8>)>>{
+        ensure!(self.original_paged_source(group),"unknown original paged source");
+        let Some(bytes)=mvt_decode::read_bounded_file(&self.root,&receipt_parts(&self.map,group,anchor),128*1024)? else{return Ok(None)};
+        let p:ParentReceipt=serde_json::from_slice(&bytes)?;
+        ensure!(p.format=="rms-tegola-complete-pages-v1"&&p.map==self.map&&p.group==group&&(p.z,p.x,p.y)==(anchor.z,anchor.x,anchor.y)&&lowercase_hex(&p.bundle_sha256,64)&&p.pages.len()<=MAX_PARENT_PAGES&&p.pages.len()==p.budgets.len(),"original page parent receipt mismatch");
+        let mut previous=None;let mut total=0usize;let mut stored_bytes=7usize;
+        for (d,b) in p.pages.iter().zip(&p.budgets){validate_descriptor(d)?;ensure!(previous.is_none_or(|v|d.id>v)&&b.id==d.id&&b.decoded_bytes>0&&b.decoded_bytes as usize<=self.decoded_layer_allowance,"invalid original page admission receipt");previous=Some(d.id);total=total.checked_add(d.features as usize).context("original parent feature count overflow")?;ensure!(total<=MAX_PARENT_FEATURES,"original parent feature budget exceeded");stored_bytes=stored_bytes.checked_add(d.bytes as usize+84).context("original parent storage budget overflow")?;ensure!(stored_bytes<=PAGE_STAGE_LIMIT,"original parent page staging budget exceeded");}
+        Ok(Some((p,bytes)))
+    }
+    fn read_ready_paged_group(&self,target:Tile,group:&str,bbox:[f64;4])->Result<Option<ValidatedMvtTile>>{
+        ensure!(valid_bounds(bbox),"invalid original page selection bbox");let anchor=self.anchor(target)?;
+        let Some((receipt,proof))=self.page_receipt(anchor,group)? else{return Ok(None)};
+        let selected=receipt.pages.iter().zip(&receipt.budgets).filter(|(d,_)|intersects(d.bbox,bbox)).collect::<Vec<_>>();
+        let mut total=0usize;let mut count=0usize;
+        for (d,b) in &selected{total=total.checked_add(b.decoded_bytes as usize).context("selected original page budget overflow")?;count=count.checked_add(d.features as usize).context("selected original page feature overflow")?;ensure!(total<=self.decoded_layer_allowance&&count<=20_000,"selected original page aggregate budget exceeded");}
+        let mut reservation=None;mvt_decode::reserve_dense(self.decoded_layer_allowance,total,&mut reservation)?;
+        let names=BTreeSet::from([group.to_owned()]);let mut pages=Vec::new();
+        for (d,b) in selected{
+            let raw=mvt_decode::read_bounded_file(&self.root,&page_parts(&self.map,group,d.id,anchor),mvt_decode::MAX_COMPRESSED_BYTES)?.context("original page receipt without file")?;
+            ensure!(raw.len()==d.bytes as usize&&hash(&raw)==d.sha256,"original page digest mismatch");
+            let tile=self.validate_native_for_with_reservation(anchor,&raw,Some(&names),reservation.clone())?;
+            ensure!(tile.decoded_budget_bytes()==b.decoded_bytes as usize,"original page decoded admission differs from receipt");
+            page_witness(&tile,d,self.original_page_groups[group])?;pages.push(tile);
+        }
+        let result=if pages.is_empty(){self.validate_native_for_with_reservation(anchor,&[],Some(&names),reservation)?}else{ValidatedMvtTile::merge_original_pages(pages,reservation)?};
+        ensure!(mvt_decode::read_bounded_file(&self.root,&receipt_parts(&self.map,group,anchor),128*1024)?.as_ref()==Some(&proof),"original page parent receipt changed during read");Ok(Some(result))
+    }
+    pub async fn read_ready_paged_group_async(&self,target:Tile,group:&str,bbox:[f64;4])->Result<Option<ValidatedMvtTile>>{
+        let permit=permit().await?;let local=self.clone();let group=group.to_owned();
+        tokio::task::spawn_blocking(move||{let _permit=permit;local.read_ready_paged_group(target,&group,bbox)}).await?
+    }
+    #[cfg(unix)]
+    fn validate_staged_pages(&self,anchor:Tile,group:&str,components:&[String],size:usize,digest:&str)->Result<Vec<PageAdmission>>{
+        mvt_decode::with_bounded_file(&self.root,components,PAGE_STAGE_LIMIT,|f,n|{
+            ensure!(n==size,"original page stage size mismatch");
+            let mut h=Sha256::new();let mut buf=[0u8;65536];loop{let n=f.read(&mut buf)?;if n==0{break;}h.update(&buf[..n]);}
+            ensure!(h.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>()==digest,"original page stage digest mismatch");
+            f.seek(SeekFrom::Start(0))?;let mut header=[0u8;7];f.read_exact(&mut header)?;
+            let count=u16::from_be_bytes(header[5..].try_into()?) as usize;ensure!(&header[..5]==b"RMSP1"&&count<=MAX_PARENT_PAGES,"invalid original page stage header");
+            let names=BTreeSet::from([group.to_owned()]);let mut ids=BTreeSet::new();let mut admissions=Vec::with_capacity(count);let mut previous=None;
+            for _ in 0..count{let d=read_descriptor(f)?;ensure!(previous.is_none_or(|v|d.id>v),"invalid original page stage order");previous=Some(d.id);
+                let mut raw=vec![0u8;d.bytes as usize];f.read_exact(&mut raw)?;ensure!(hash(&raw)==d.sha256,"original page stage digest mismatch");
+                let tile=self.validate_native_for(anchor,&raw,Some(&names))?;
+                for id in page_witness(&tile,&d,self.original_page_groups[group])?{ensure!(ids.insert(id),"duplicate original feature across parent pages");ensure!(ids.len()<=MAX_PARENT_FEATURES,"original parent feature budget exceeded");}
+                admissions.push(PageAdmission{id:d.id,decoded_bytes:u32::try_from(tile.decoded_budget_bytes())?});
+            }
+            let mut extra=[0u8;1];ensure!(f.read(&mut extra)?==0,"original page stage trailing data");Ok(admissions)
+        })?.context("original page stage unavailable")
+    }
+    #[cfg(unix)]
+    async fn publish_paged_parent(&self,anchor:Tile,group:&str)->Result<bool>{
+        let reply=self.rpc(serde_json::json!({"op":"prepare_pages","z":anchor.z,"x":anchor.x,"y":anchor.y,"groups":[group]})).await?;
+        if !reply.ok&&reply.error.as_deref()==Some("group_pending"){return Ok(false);}
+        if !reply.ok{reply.verify(&self.map,anchor,"producer_prepare_pages")?;unreachable!()}
+        let key=parent_key(&self.map,group,anchor);
+        ensure!(reply.z==Some(anchor.z)&&reply.x==Some(anchor.x)&&reply.y==Some(anchor.y)&&reply.key.as_deref()==Some(key.as_str()),"invalid original page prepare response");
+        if reply.hit{ensure!(!reply.prepared,"invalid original page hit response");return Ok(true)}
+        ensure!(reply.prepared,"original page prepare not staged");let token=reply.token.as_deref().filter(|v|lowercase_hex(v,32)).context("invalid original page token")?.to_owned();
+        let digest=reply.sha256.as_deref().filter(|v|lowercase_hex(v,64)).context("invalid original page stage digest")?.to_owned();
+        let size=reply.bytes.filter(|v|*v>=7&&*v<=PAGE_STAGE_LIMIT).context("invalid original page stage size")?;
+        let components=[format!(".pending-{}",self.map),format!("{token}.pages")];ensure!(reply.staging_key.as_deref()==Some(format!("{}/{}",components[0],components[1]).as_str()),"invalid original page stage key");
+        let local=self.clone();let name=group.to_owned();let sha=digest.clone();let permit=permit().await?;
+        COLD_STARTED.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        let checked=tokio::task::spawn_blocking(move||{let _permit=permit;local.validate_staged_pages(anchor,&name,&components,size,&sha)}).await?;
+        let admissions=match checked{Ok(v)=>v,Err(e)=>{let _=self.rpc(serde_json::json!({"op":"abort_pages","token":token,"sha256":digest})).await;return Err(e);}};
+        COLD_VALIDATED.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        let commit=self.rpc(serde_json::json!({"op":"commit_pages","token":token,"sha256":digest,"page_budgets":admissions})).await?;
+        if !commit.ok{commit.verify(&self.map,anchor,"producer_commit_pages")?;unreachable!()}
+        ensure!(commit.z==Some(anchor.z)&&commit.x==Some(anchor.x)&&commit.y==Some(anchor.y)&&commit.key.as_deref()==Some(key.as_str())&&commit.sha256==reply.sha256&&commit.bytes==reply.bytes&&!commit.prepared,"original page commit response mismatch");Ok(true)
+    }
+    #[cfg(unix)]
+    pub async fn acquire_paged_group<F,Fut,Lease>(&self,target:Tile,group:&str,bbox:[f64;4],cold_prepare:F)->Result<ValidatedMvtTile>
+    where F:FnOnce()->Fut+Send+'static,Fut:std::future::Future<Output=Result<Lease>>+Send+'static,Lease:Send+'static{
+        if let Some(tile)=self.read_ready_paged_group_async(target,group,bbox).await?{WARM_HITS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);return Ok(tile)}
+        let anchor=self.anchor(target)?;let local=self.clone();let group=group.to_owned();let lock=page_lock((self.root.clone(),self.map.clone(),anchor,group.clone()))?;
+        let waiting=PAGE_WAITERS.get_or_init(||Arc::new(tokio::sync::Semaphore::new(64))).clone().try_acquire_owned().context("Tegola cold cache queue full")?;
+        let (tx,rx)=tokio::sync::oneshot::channel();tokio::spawn(async move{
+            let _waiting=waiting;
+            let result=async{
+                let _lock=tokio::time::timeout(Duration::from_secs(30),lock.lock_owned()).await.context("Tegola cold cache queue busy")?;
+                if let Some(tile)=local.read_ready_paged_group_async(anchor,&group,bbox).await?{return Ok(tile)}
+                let _cold=cold_permit().await?;let _lease=cold_prepare().await?;
+                for _ in 0..24{
+                    if let Some(tile)=local.read_ready_paged_group_async(anchor,&group,bbox).await?{return Ok(tile)}
+                    if local.publish_paged_parent(anchor,&group).await?{break;}tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                local.read_ready_paged_group_async(anchor,&group,bbox).await?.context("original page parent publication incomplete")
+            }.await.map_err(|e:anyhow::Error|CacheFault::at(e,"original_page_acquire",Some(anchor),None));let _=tx.send(result);
+        });rx.await.context("original page leader interrupted")?
+    }
+}
+#[cfg(unix)] type PageFlightKey=(PathBuf,String,Tile,String);
+#[cfg(unix)] static PAGE_LOCKS:OnceLock<std::sync::Mutex<std::collections::HashMap<PageFlightKey,std::sync::Weak<tokio::sync::Mutex<()>>>>>=OnceLock::new();
+#[cfg(unix)] static PAGE_WAITERS:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();
+#[cfg(unix)] fn page_lock(key:PageFlightKey)->Result<Arc<tokio::sync::Mutex<()>>>{
+    let mut locks=PAGE_LOCKS.get_or_init(||std::sync::Mutex::new(std::collections::HashMap::new())).lock().map_err(|_|anyhow::anyhow!("original page coordination unavailable"))?;
+    locks.retain(|_,v|v.strong_count()>0);if let Some(lock)=locks.get(&key).and_then(|v|v.upgrade()){return Ok(lock)}
+    ensure!(locks.len()<MAX_COLD_FLIGHTS,"Tegola cold cache queue full");let lock=Arc::new(tokio::sync::Mutex::new(()));locks.insert(key,Arc::downgrade(&lock));Ok(lock)
+}

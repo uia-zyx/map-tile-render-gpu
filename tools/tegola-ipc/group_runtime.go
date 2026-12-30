@@ -42,7 +42,7 @@ func (r *runtime) groupLayerSelection(names []string)(map[string]bool,error){
  allowed:=map[string]bool{}
  for _,l:=range r.m.Layers{allowed[l.MVTName()]=true}
  selected:=map[string]bool{}
- for _,n:=range names{if !groupName(n)||!allowed[n]||selected[n]{return nil,errGroupSelection};selected[n]=true}
+ for _,n:=range names{if !groupName(n)||!allowed[n]||selected[n]||r.pageSQL[n]!=""{return nil,errGroupSelection};selected[n]=true}
  if len(selected)==0||len(selected)>maxProjectLayers{return nil,errGroupSelection};return selected,nil
 }
 type groupSelectionError struct{}

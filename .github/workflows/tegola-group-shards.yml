@@ -65,6 +65,7 @@ jobs:
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
           SQL
           export TEGOLA_TEST_PG_URI="postgres://map_reader:$password@127.0.0.1:55432/map_test?sslmode=disable&pool_max_conns=4"
+          (cd tools/tegola-ipc; export PATH="$RUNNER_TEMP/go/bin:$PATH" GOTOOLCHAIN=local CGO_ENABLED=0 RUSTMAP_PAGE_QUERY_DSN="$TEGOLA_TEST_PG_URI"; go test -mod=readonly -run TestActualPageQueryReadOnlyBoundXYZ -v)
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_group_shards_live.py "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-groups-evidence"
       - name: Save actual shards and native PNG
         if: always()

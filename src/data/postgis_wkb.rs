@@ -138,7 +138,7 @@ fn bbox_min(g:&Geometry)->[f64;2]{
         Value::GeometryCollection(_)=>{},
     }lo
 }
-pub(crate) fn assemble_original_packets(anchor:Tile,rows:Vec<geojson::Feature>,packet_estimate:usize,limit:usize,kind:Option<MvtGeometryKind>,feature_limit:usize,exact:bool,mut admit:impl FnMut(usize)->Result<()>)->Result<(geojson::GeoJson,usize)>{
+pub(crate) fn assemble_original_packets(anchor:Tile,rows:Vec<geojson::Feature>,packet_estimate:usize,limit:usize,kind:Option<MvtGeometryKind>,feature_limit:usize,exact:bool,mut admit:impl FnMut(usize)->Result<()>)->Result<(geojson::GeoJson,usize,Vec<[u8;16]>,usize)>{
     ensure!(packet_estimate<=limit&&limit<=MAX_PROJECT_DECODED_BYTES&&matches!(feature_limit,LEGACY_ORIGINAL_FEATURE_WKB|MAX_ORIGINAL_FEATURE_WKB),"original packet admission exceeded");
     let n=(1u64<<anchor.z)as f64;let x=(anchor.x as f64+0.5)/n;let y=(anchor.y as f64+0.5)/n;
     let marker=Value::Point(vec![x*360.-180.,(std::f64::consts::PI*(1.-2.*y)).sinh().atan().to_degrees()]);
@@ -175,9 +175,9 @@ pub(crate) fn assemble_original_packets(anchor:Tile,rows:Vec<geojson::Feature>,p
         group.chunks[seq]=Some(payload.to_vec());
         if seq==0{ensure!(group.props.is_none(),"duplicate original geometry attributes");group.props=Some(props);}
     }
-    let mut features=Vec::new();let mut vertices=0usize;
+    let mut features=Vec::new();let mut vertices=0usize;let mut wkb_bytes=0usize;
     for (id,g) in groups{
-        let mut bytes=Vec::with_capacity(g.total);
+        wkb_bytes=wkb_bytes.checked_add(g.total).context("original geometry WKB total overflow")?;let mut bytes=Vec::with_capacity(g.total);
         for p in g.chunks{bytes.extend(p.context("incomplete original geometry packet")?);}
         ensure!(bytes.len()==g.total&&Sha256::digest(&bytes).as_slice()==&g.sha[..],"original geometry packet digest mismatch");
         let (geometry,n,_)=if exact{decode_exact(&bytes)?}else{decode(&bytes)?};
@@ -192,7 +192,7 @@ pub(crate) fn assemble_original_packets(anchor:Tile,rows:Vec<geojson::Feature>,p
     // Canonical complete-feature order, independent of parallel packet
     // delivery. Original SQL oracle uses minX/minY/source identity.
     features.sort_by(|a,b|a.0[0].total_cmp(&b.0[0]).then_with(||a.0[1].total_cmp(&b.0[1])).then_with(||a.1.cmp(&b.1)));
-    Ok((geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:features.into_iter().map(|(_,_,f)|f).collect(),foreign_members:None}),estimated-packet_estimate))
+    let ids=features.iter().map(|(_,id,_)|*id).collect();Ok((geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:features.into_iter().map(|(_,_,f)|f).collect(),foreign_members:None}),estimated-packet_estimate,ids,wkb_bytes))
 }
 
 #[cfg(test)]
@@ -258,7 +258,7 @@ mod original_packet_proof{
         let geojson::GeoJson::FeatureCollection(fc)=decoded.into_layers().pop().unwrap().into_json()else{anyhow::bail!("expected original packet collection")};
         Ok((fc.features,estimate))
     }
-    fn assemble(anchor:Tile,rows:Vec<geojson::Feature>,packet_estimate:usize,limit:usize,exact:bool)->Result<geojson::GeoJson>{let (mut json,_)=assemble_original_packets(anchor,rows,packet_estimate,limit,None,LEGACY_ORIGINAL_FEATURE_WKB,exact,|_|Ok(()))?;if let geojson::GeoJson::FeatureCollection(fc)=&mut json{for feature in &mut fc.features{feature.properties.as_mut().unwrap().entry("nullable").or_insert(Json::Null);}}Ok(json)}
+    fn assemble(anchor:Tile,rows:Vec<geojson::Feature>,packet_estimate:usize,limit:usize,exact:bool)->Result<geojson::GeoJson>{let (mut json,_,_,_)=assemble_original_packets(anchor,rows,packet_estimate,limit,None,LEGACY_ORIGINAL_FEATURE_WKB,exact,|_|Ok(()))?;if let geojson::GeoJson::FeatureCollection(fc)=&mut json{for feature in &mut fc.features{feature.properties.as_mut().unwrap().entry("nullable").or_insert(Json::Null);}}Ok(json)}
     #[test]
     fn actual_postgis_original_packets_match_native_full_geometry_and_reject_incomplete()->Result<()>{
         let anchor=Tile::new(14,5000,5000)?;
