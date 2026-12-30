@@ -570,6 +570,24 @@ fn original_geometry_bounds(g:&geojson::Geometry)->Result<([f64;4],usize)>{
     match &g.value{LineString(v)=>for p in v{point(p)?},MultiLineString(v)|Polygon(v)=>for a in v{for p in a{point(p)?}},MultiPolygon(v)=>for a in v{for r in a{for p in r{point(p)?}}},_=>bail!("unexpected complete page geometry family")}
     ensure!(vertices>0,"empty original page geometry");Ok((b,vertices))
 }
+/// Retained native feature charge excludes discarded packet rows but includes
+/// complete 2D coordinate containers and projected properties. Use the same
+/// 8*WKB+512 conservative geometry estimator as original packet admission.
+fn original_wkb_size(g:&geojson::Geometry)->Result<usize>{
+    use geojson::Value::*;
+    let line=|v:&Vec<Vec<f64>>|9+16*v.len();
+    let poly=|v:&Vec<Vec<Vec<f64>>>|9+v.iter().map(|r|4+16*r.len()).sum::<usize>();
+    Ok(match &g.value{LineString(v)=>line(v),MultiLineString(v)=>9+v.iter().map(line).sum::<usize>(),Polygon(v)=>poly(v),MultiPolygon(v)=>9+v.iter().map(poly).sum::<usize>(),_=>bail!("unexpected complete page geometry family")})
+}
+fn retained_property_charge(v:&serde_json::Value)->usize{
+    use serde_json::Value::*;
+    match v{
+        String(s)=>64usize.saturating_add(s.len().saturating_mul(2)),
+        Array(a)=>a.iter().fold(64usize,|n,v|n.saturating_add(retained_property_charge(v))),
+        Object(o)=>o.iter().fold(64usize,|n,(k,v)|n.saturating_add(64).saturating_add(k.len().saturating_mul(2)).saturating_add(retained_property_charge(v))),
+        _=>64,
+    }
+}
 pub(crate) struct OriginalPageWitness<'a>{pub ids:&'a [[u8;16]],pub bounds:[f64;4],pub wkb_bytes:usize,pub vertices:usize}
 impl ValidatedMvtTile{
     pub(crate) fn original_page_witness(&self)->Result<OriginalPageWitness<'_>>{
@@ -580,6 +598,39 @@ impl ValidatedMvtTile{
         let mut b=[f64::INFINITY,f64::INFINITY,f64::NEG_INFINITY,f64::NEG_INFINITY];let mut vertices=0usize;
         for f in &fc.features{let (v,n)=original_geometry_bounds(f.geometry.as_ref().context("missing original page geometry")?)?;b[0]=b[0].min(v[0]);b[1]=b[1].min(v[1]);b[2]=b[2].max(v[2]);b[3]=b[3].max(v[3]);vertices=vertices.checked_add(n).context("page vertex count overflow")?;}
         Ok(OriginalPageWitness{ids,bounds:b,wkb_bytes:l.original_wkb_bytes,vertices})
+    }
+    /// Only unscheduled full original geometry has an exact original envelope
+    /// available per feature. Validate its page witness before calling this.
+    /// No coordinate is clipped or simplified; identity and properties move.
+    pub(crate) fn retain_original_page_bbox(&mut self,bbox:[f64;4])->Result<(usize,usize)>{
+        ensure!(self.layers.len()==1,"invalid complete page layer count");
+        let layer=&mut self.layers[0];let geojson::GeoJson::FeatureCollection(fc)=&mut layer.json else{bail!("invalid complete page collection")};
+        let ids=layer.original_ids.take().context("missing original page identities")?;
+        ensure!(ids.len()==fc.features.len(),"original page identity count mismatch");
+        let mut kept=Vec::new();let mut iter=ids.into_iter();let mut bytes=0usize;let mut wkb=0usize;let mut vertices=0usize;let mut error=None;
+        fc.features.retain(|f|{
+            let id=iter.next().expect("checked original page identity count");
+            if error.is_some(){return false}
+            let result=(||->Result<bool>{
+                let g=f.geometry.as_ref().context("missing original page geometry")?;
+                let (bounds,n)=original_geometry_bounds(g)?;
+                if bounds[0]>bbox[2]||bounds[2]<bbox[0]||bounds[1]>bbox[3]||bounds[3]<bbox[1]{return Ok(false)}
+                let size=original_wkb_size(g)?;
+                wkb=wkb.checked_add(size).context("original page WKB overflow")?;
+                vertices=vertices.checked_add(n).context("original page vertex overflow")?;
+                let cost=f.properties.as_ref().map_or(0,|p|p.iter().fold(64usize,|n,(k,v)|n.saturating_add(64).saturating_add(k.len().saturating_mul(2)).saturating_add(retained_property_charge(v))));
+                bytes=bytes.saturating_add(size.saturating_mul(8)).saturating_add(512).saturating_add(cost);
+                kept.push(id);Ok(true)
+            })();
+            match result{Ok(keep)=>keep,Err(e)=>{error=Some(e);false}}
+        });
+        if let Some(e)=error{return Err(e)}
+        // The entire authenticated page was already independently admitted;
+        // retaining a subset cannot exceed that original conservative charge.
+        let bytes=bytes.min(self.decoded_budget_bytes);
+        fc.features.shrink_to_fit();layer.original_ids=Some(kept);layer.original_wkb_bytes=wkb;
+        layer.decoded_budget_bytes=bytes;self.decoded_budget_bytes=bytes;
+        Ok((fc.features.len(),vertices))
     }
     pub(crate) fn merge_original_pages(mut pages:Vec<Self>,reservation:DecodeReservation)->Result<Self>{
         ensure!(!pages.is_empty(),"missing selected original pages");

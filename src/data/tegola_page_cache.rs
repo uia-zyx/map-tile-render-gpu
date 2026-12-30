@@ -67,21 +67,56 @@ impl TegolaProjectCache{
         let ordinary=[self.map.clone(),group.to_owned(),anchor.z.to_string(),anchor.x.to_string(),format!("{}.rms-proof.json",anchor.y)];
         ensure!(mvt_decode::read_bounded_file(&self.root,&ordinary,4096)?.is_none(),"conflicting original parent representations");
         let selected=receipt.pages.iter().zip(&receipt.budgets).filter(|(d,_)|intersects(d.bbox,bbox)).collect::<Vec<_>>();
-        let mut total=0usize;let mut count=0usize;
-        for (d,b) in &selected{total=total.checked_add(b.decoded_bytes as usize).context("selected original page budget overflow")?;count=count.checked_add(d.features as usize).context("selected original page feature overflow")?;}
-        if total>self.decoded_layer_allowance||count>20_000{
-            tracing::warn!(event="tegola_original_page_admission",phase="selected_page_presum",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,parent_pages=receipt.pages.len(),selected_pages=selected.len(),selected_decoded_bytes=total,decoded_byte_limit=self.decoded_layer_allowance,selected_features=count,feature_limit=20_000usize,"original page selection exceeds bounded admission");
-            ensure!(total<=self.decoded_layer_allowance,"selected original page aggregate budget exceeded");
-            bail!("selected original page feature budget exceeded");
-        }
-        let mut reservation=None;mvt_decode::reserve_dense(self.decoded_layer_allowance,total,&mut reservation)?;
+        let scheduled=self.original_page_groups[group];let mut reservation=None;
         let names=BTreeSet::from([group.to_owned()]);let mut pages=Vec::new();
+        let mut retained=0usize;let mut retained_features=0usize;let mut retained_vertices=0usize;
+        let selected_pages=selected.len();
+        // Scheduled geometry can have a smaller final envelope than its
+        // indexed pre-simplification source. Keep conservative whole-page
+        // selection until a versioned per-feature original envelope exists.
+        if scheduled{
+            let mut total=0usize;let mut count=0usize;
+            for (d,b) in &selected{total=total.checked_add(b.decoded_bytes as usize).context("selected original page budget overflow")?;count=count.checked_add(d.features as usize).context("selected original page feature overflow")?;}
+            if total>self.decoded_layer_allowance||count>20_000{
+                tracing::warn!(event="tegola_original_page_admission",phase="scheduled_page_presum",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,parent_pages=receipt.pages.len(),selected_pages,selected_decoded_bytes=total,decoded_byte_limit=self.decoded_layer_allowance,selected_features=count,feature_limit=20_000usize,"scheduled original page selection exceeds bounded admission");
+                ensure!(total<=self.decoded_layer_allowance,"selected original page aggregate budget exceeded");bail!("selected original page feature budget exceeded");
+            }
+            mvt_decode::reserve_dense(self.decoded_layer_allowance,total,&mut reservation)?;
+        }
+        let mut page_candidates=0usize;let mut candidate_decoded_bytes=0usize;
         for (d,b) in selected{
+            page_candidates=page_candidates.checked_add(d.features as usize).context("selected original page feature overflow")?;
+            candidate_decoded_bytes=candidate_decoded_bytes.checked_add(b.decoded_bytes as usize).context("selected original page budget overflow")?;
+            // The one-page temporary decode and all retained complete features
+            // share the existing project dense allowance, BEFORE allocation.
+            let scratch_and_retained=retained.checked_add(b.decoded_bytes as usize).context("selected original page budget overflow")?;
+            if !scheduled{
+                if scratch_and_retained>self.decoded_layer_allowance{
+                    tracing::warn!(event="tegola_original_page_admission",phase="scratch_and_retained",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,retained_decoded_bytes=retained,next_page_decoded_bytes=b.decoded_bytes,decoded_byte_limit=self.decoded_layer_allowance,"original page scratch plus retained features exceeds bounded admission");
+                    bail!("selected original page scratch budget exceeded");
+                }
+                mvt_decode::reserve_dense(self.decoded_layer_allowance,scratch_and_retained,&mut reservation)?;
+            }
             let raw=mvt_decode::read_bounded_file(&self.root,&page_parts(&self.map,group,d.id,anchor),mvt_decode::MAX_COMPRESSED_BYTES)?.context("original page receipt without file")?;
             ensure!(raw.len()==d.bytes as usize&&hash(&raw)==d.sha256,"original page digest mismatch");
-            let tile=self.validate_native_for_with_reservation(anchor,&raw,Some(&names),reservation.clone())?;
+            let mut tile=self.validate_native_for_with_reservation(anchor,&raw,Some(&names),reservation.clone())?;
             ensure!(tile.decoded_budget_bytes()==b.decoded_bytes as usize,"original page decoded admission differs from receipt");
-            page_witness(&tile,d,self.original_page_groups[group])?;pages.push(tile);
+            page_witness(&tile,d,scheduled)?;
+            if !scheduled{
+                let (features,vertices)=tile.retain_original_page_bbox(bbox)?;
+                retained=retained.checked_add(tile.decoded_budget_bytes()).context("selected original page budget overflow")?;
+                retained_features=retained_features.checked_add(features).context("selected original page feature overflow")?;
+                retained_vertices=retained_vertices.checked_add(vertices).context("selected original page vertex overflow")?;
+                if retained_features>20_000||retained_vertices>250_000{
+                    tracing::warn!(event="tegola_original_page_admission",phase="retained_complete_features",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,retained_features,retained_vertices,retained_decoded_bytes=retained,"retained complete features exceed bounded geometry admission");
+                    ensure!(retained_features<=20_000,"selected original page feature budget exceeded");bail!("selected original page geometry budget exceeded");
+                }
+                if features==0{continue;}
+            }
+            pages.push(tile);
+        }
+        if !scheduled{
+            tracing::debug!(event="tegola_original_page_selection",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,parent_pages=receipt.pages.len(),selected_pages,page_candidates,candidate_decoded_bytes,retained_features,retained_vertices,retained_decoded_bytes=retained,"selected complete native features without clipping");
         }
         let result=if pages.is_empty(){self.validate_native_for_with_reservation(anchor,&[],Some(&names),reservation)?}else{ValidatedMvtTile::merge_original_pages(pages,reservation)?};
         ensure!(mvt_decode::read_bounded_file(&self.root,&receipt_parts(&self.map,group,anchor),128*1024)?.as_ref()==Some(&proof),"original page parent receipt changed during read");Ok(Some(result))

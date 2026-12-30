@@ -37,6 +37,7 @@ impl CacheFault{
               "original paged parent already ready"=>("original_page_parent_ready",Coverage),
               "conflicting original parent representations"=>("original_parent_representation_conflict",InvalidData),
               "selected original page aggregate budget exceeded"=>("native_original_selected_bytes",Budget),
+              "selected original page scratch budget exceeded"=>("native_original_selected_scratch_bytes",Budget),
               "selected original page feature budget exceeded"=>("native_original_selected_features",Budget),
               "selected original page geometry budget exceeded"=>("native_original_selected_vertices",Budget),
               "original parent feature budget exceeded"=>("native_original_parent_features",Budget),
