@@ -108,26 +108,24 @@ def run():
                     page.screenshot(path=str(OUT/'tegola-rich-pbf-limitation.png'))
                     # Existing, saved managed rich project: loading its URL
                     # does not modify the style. The compiler's approved
-                    # original-geometry profile must permit one-click PNG.
+                    # original-geometry profile must activate PNG on open.
                     managed='/api/projects/tegola-managed-existing'
                     mutate(base,managed,{'title':'Existing managed style','clone_configured':False})
                     native_style={'generalize':True,'generalization':{'max_zoom':22,'line_tolerance_px':0.5,'min_polygon_bbox_px2':0,'min_line_extent_px':1.0,'point_cell_px':0,'polygon_tolerance_px':0.5,'aggregate_buildings':False},'fill':[1,0,1,1],'stroke':[0,0,0,0],'point':[0,0,0,0],'width':0,'radius':0}
                     draft={'title':'Existing managed style','view':cfg['view'],'sources':[{'kind':'catalog','id':'areas','source_id':'regional','table_id':'areas'}],'nodes':[{'kind':'layer','id':'area','title':'Area','source_id':'areas','filter':{'op':'eq','column':'kind','value':'building'},'style':native_style,'min_zoom':14,'max_zoom':22}]}
                     saved_managed=mutate(base,managed,draft,'PUT');managed_rev=saved_managed['revision']
                     plan=mutate(base,managed+'/tegola/plan',{'revision':managed_rev,'cache_maxzoom':14})
-                    assert plan['compile_ready'] and not plan['issues'] and any(i['reason']=='native_complete_geometry_bounded_preview' for i in plan['native_fidelity_issues']),plan
+                    assert plan['compile_ready'] and plan['safe_automatic_native'] and not plan['explicit_native_confirmation_required'] and not plan['issues'] and any(i['reason']=='native_complete_geometry_bounded_preview' for i in plan['native_fidelity_issues']),plan
                     assert not get(base,managed+'/tegola/status')['selected']
                     before_load=len(requests)
-                    page.goto(base+'/studio?project=tegola-managed-existing&lang=ru')
-                    page.locator('#health[data-status=ok]').wait_for(state='attached')
-                    cta=page.locator('.tegola-map-preparation').get_by_role('button',name='Подготовить кеш Tegola')
-                    cta.wait_for();page.wait_for_function("document.querySelector('#map canvas.maplibregl-canvas')!==null && !document.querySelector('.tegola-map-preparation button.primary')?.disabled")
-                    assert get(base,managed+'/healthz')['tegola_cache']['required'] is True
-                    assert not any(managed in u and ('/composite/' in u or '/tiles/' in u or '/mvt-composite/' in u) for u in requests[before_load:]),requests[before_load:]
-                    before=len(requests)
                     with page.expect_request(lambda r:r.url.endswith(managed+'/tegola/activate') and r.method=='POST',timeout=120000) as sent:
-                        cta.click()
-                    assert sent.value.post_data_json['revision']==managed_rev and sent.value.post_data_json['allow_quantized_preview'] is True
+                        page.goto(base+'/studio?project=tegola-managed-existing&lang=ru')
+                        page.locator('#health[data-status=ok]').wait_for(state='attached')
+                    sent_body=sent.value.post_data_json
+                    assert sent_body['revision']==managed_rev and sent_body['automatic_native'] is True and sent_body['allow_quantized_preview'] is False
+                    assert get(base,managed+'/healthz')['tegola_cache']['required'] is True
+                    assert not any(managed in u and ('/composite/' in u or '/tiles/' in u or '/mvt-composite/' in u) for u in requests[before_load:requests.index(sent.value.url,before_load)]),requests[before_load:]
+                    before=before_load
                     page.wait_for_function("!document.querySelector('.tegola-map-preparation')",timeout=120000)
                     status=get(base,managed+'/tegola/status');assert status['available'] and status['style_revision']==managed_rev and status['maplibre_unsupported'],status
                     assert not any('/mvt-composite/' in u for u in requests[before:])
@@ -152,7 +150,7 @@ def run():
                     assert get(base,blocked)['revision']==saved['revision'] and get(base,blocked)['active']==saved['active']
                     page.screenshot(path=str(OUT/'tegola-native-blocker.png'))
                     assert not errors,errors
-                    print('TEGOLA_STUDIO_ACTUAL_PASS root project CTA, intentional selection automatic preparation, one-click map preparation, rich PNG preserved, blocked native no activation, desktop/mobile real raw PBF')
+                    print('TEGOLA_STUDIO_ACTUAL_PASS root project CTA, intentional selection automatic preparation, automatic managed preparation, manual external preparation, rich PNG preserved, blocked native no activation, desktop/mobile real raw PBF')
                     browser.close()
             finally:
                 proc.terminate()

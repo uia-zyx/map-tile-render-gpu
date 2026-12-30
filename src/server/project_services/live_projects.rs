@@ -1512,7 +1512,7 @@ pub(super) async fn seed_tegola_example(store:ProjectStore,base:Shared)->Option<
             let draft=tegola_example_draft(&service.base).map_err(|_|example_stage_failure("draft_profile","invalid_configured_profile"))?;let value=service.activate(key,draft.clone(),true,None).await.map_err(|e|example_api_failure("project_save",e))?;
             let revision=value["revision"].as_str().context("example project revision unavailable")?.to_owned();
             let probe=tegola_example_probe(draft.view.as_ref().context("example viewport")?)?;
-            let request=tegola_compile::manager::ActivateRequest{revision:revision.clone(),cache_maxzoom:22,probe:Some([u32::from(probe.z),probe.x,probe.y]),allow_quantized_preview:false,automatic_native:true,offline_only:false,operator_partial_preview:false};
+            let request=tegola_compile::manager::ActivateRequest{revision:revision.clone(),cache_maxzoom:22,probe:Some([u32::from(probe.z),probe.x,probe.y]),allow_quantized_preview:false,automatic_native:true,exact_native:false,offline_only:false,operator_partial_preview:false};
             let response=tegola_compile::manager::activate(State(service.clone()),AxPath(key.into()),Json(request)).await.map_err(|e|example_api_failure("vector_activation",e))?;
             if !response.status().is_success(){return Err(example_status_failure("vector_activation",response.status()));}
             (draft,revision)
