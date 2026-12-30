@@ -2,6 +2,14 @@ import type {TegolaIssue,TegolaPreparation} from './useTegolaPreparation';
 import {nativePlanCompatible} from './useTegolaPreparation';
 import {useTranslation} from '../../i18n';
 export const tegolaReasonLabels:Record<string,string>={
+ tegola_query_relation_or_column_missing:'SQL Tegola обращается к отсутствующей таблице или колонке.',
+ tegola_query_permission_denied:'Роль PostgreSQL не может прочитать данные запроса Tegola.',
+ tegola_query_type_unsupported:'Тип поля или функция SQL Tegola не поддерживается.',
+ tegola_query_syntax_invalid:'Сформированный SQL Tegola не прошёл синтаксическую проверку.',
+ tegola_query_preflight_timeout:'Проверка SQL Tegola не завершилась вовремя.',
+ tegola_query_validation_unavailable:'Не удалось проверить сформированный SQL Tegola.',
+ tegola_query_output_schema_mismatch:'SQL Tegola возвращает неожиданный набор полей или типы.',
+ query_preflight_budget:'Превышен безопасный лимит проверок SQL Tegola. Исправьте ошибки и повторите.',
  catalog_relation_or_geometry_missing:'Таблица или колонка геометрии не найдена. Проверьте источник слоя.',
  catalog_metadata_timeout:'Метаданные источника не получены вовремя. Повторите проверку.',
  catalog_connection_unavailable:'Источник данных недоступен. Проверьте подключение.',

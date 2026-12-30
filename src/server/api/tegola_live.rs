@@ -235,10 +235,10 @@ pub(in crate::server) fn recoverable_tegola_fault(fault:&CacheFault)->Option<map
 pub(super) fn omission_failure(reason:&str)->map_tile_render_gpu::source_failure::SourceFailureKind{
     use map_tile_render_gpu::source_failure::SourceFailureKind::*;
     match reason{
-        "catalog_relation_or_geometry_missing"=>MissingRelation,
-        "catalog_metadata_timeout"=>QueryTimeout,
+        "catalog_relation_or_geometry_missing"|"tegola_query_relation_or_column_missing"=>MissingRelation,
+        "catalog_metadata_timeout"|"tegola_query_preflight_timeout"=>QueryTimeout,
         "catalog_connection_unavailable"=>ConnectionUnavailable,
-        "catalog_permission_denied"=>TegolaPermissionDenied,
+        "catalog_permission_denied"|"tegola_query_permission_denied"=>TegolaPermissionDenied,
         "projected_field_budget"=>FeatureBudget,
         "typed_catalog_predicate_unsupported"|"typed_catalog_predicate_or_measured_profile_unsupported"=>InvalidFilter,
         _=>TegolaStyle,

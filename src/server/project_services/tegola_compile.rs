@@ -533,6 +533,84 @@ fn close_failed_mask_dependencies(app:&Shared,issues:&mut Vec<Issue>){
   if !changed{break}
  }
 }
+// Parse and describe each generated physical SQL query, including hidden
+// leaves, on the same restricted read-only role used by Tegola. Only the
+// compiler's own spatial tokens are substituted; user literal values have
+// already been hex encoded by predicate(). PostgreSQL does not execute this
+// statement or materialize MVT. A short savepoint-local timeout bounds DDL
+// locks and restores the original metadata transaction settings on rollback.
+fn preflight_sql(sql:&str)->Result<String>{
+ ensure!(!sql.contains(';'),"unexpected query terminator in compiler output");
+ Ok(sql.replace("!BBOX!","ST_TileEnvelope(14,5000,5000)").replace("!PIXEL_WIDTH!","9.554628535647032::double precision").replace("!Z!","14").replace("!X!","5000").replace("!Y!","5000"))
+}
+fn query_preflight_reason(error:&tokio_postgres::Error)->&'static str{
+ match error.as_db_error().map(|e|e.code().code()){
+  Some("42P01"|"42703"|"3F000")=>"tegola_query_relation_or_column_missing",
+  Some("42501")=>"tegola_query_permission_denied",
+  Some("42883"|"42804"|"42846"|"42P18")=>"tegola_query_type_unsupported",
+  Some("42601")=>"tegola_query_syntax_invalid",
+  Some("57014"|"55P03")=>"tegola_query_preflight_timeout",
+  _=>"tegola_query_validation_unavailable",
+ }
+}
+fn declared_query_output(g:&Group,columns:&[tokio_postgres::Column])->bool{
+ let mut seen=BTreeSet::new();
+ columns.len()==g.fields.len()+1&&columns.iter().all(|c|{
+  if !seen.insert(c.name()){return false}
+  let ty=c.type_().name();
+  if c.name()=="geom"{return ty=="geometry"}
+  match g.fields.get(c.name()).map(String::as_str){
+   Some("String")=>matches!(ty,"text"|"varchar"|"bpchar"),
+   Some("Number")=>matches!(ty,"int2"|"int4"|"int8"|"float4"|"float8"|"numeric"),
+   Some("Boolean")=>ty=="bool",
+   _=>false,
+  }
+ })&&seen.contains("geom")
+}
+async fn validate_generated_group(tx:&mut tokio_postgres::Transaction<'_>,group:&Group)->Result<Option<&'static str>>{
+ let sql=match preflight_sql(&group.sql){Ok(sql)=>sql,Err(_)=>return Ok(Some("tegola_query_syntax_invalid"))};
+ let sp=tx.savepoint("rms_query_preflight").await?;
+ sp.batch_execute("SET LOCAL statement_timeout = '750ms'; SET LOCAL lock_timeout = '500ms';").await?;
+ let issue=match sp.prepare(&sql).await{
+  Ok(stmt)=>{let matches=stmt.params().is_empty()&&declared_query_output(group,stmt.columns());drop(stmt);if matches{None}else{Some("tegola_query_output_schema_mismatch")}},
+  Err(error)=>Some(query_preflight_reason(&error)),
+ };
+ sp.rollback().await?;Ok(issue)
+}
+type PhysicalGroups=Vec<(Group,Vec<(usize,Option<String>)>)>;
+fn build_eligible_groups(managed:bool,eligible:Vec<Eligible>,measured:PhysicalGroups)->Result<PhysicalGroups>{
+ let mut built=if managed{coalesce_managed(eligible)?}else{
+  eligible.into_iter().map(|v|Ok((group_for(&v.m,v.fields,v.filter,v.projection,v.policy)?,vec![(v.idx,None)]))).collect::<Result<Vec<_>>>()?
+ };
+ built.extend(measured);Ok(built)
+}
+async fn preflight_physical_groups(app:&Shared,tx:&mut tokio_postgres::Transaction<'_>,managed:bool,eligible:Vec<Eligible>,measured:PhysicalGroups,issues:&mut Vec<Issue>)->Result<PhysicalGroups>{
+ let mut verified=BTreeSet::new();let mut rejected_groups=BTreeMap::<String,&'static str>::new();let mut probes=0usize;
+ // A failed physical group is identified atomically. Rebuild any remaining
+ // healthy memberships/mask targets from the same authorized candidates,
+ // with a finite retry budget; never keep an unbound member in the cache.
+ for _ in 0..3{
+  close_failed_mask_dependencies(app,issues);
+  let failed=issues.iter().map(|v|v.id.as_str()).collect::<BTreeSet<_>>();
+  let built=build_eligible_groups(managed,eligible.iter().filter(|v|!failed.contains(app.layers[v.idx].cfg.id.as_str())).cloned().collect(),measured.iter().filter(|(_,bindings)|bindings.iter().all(|(idx,_)|!failed.contains(app.layers[*idx].cfg.id.as_str()))).cloned().collect())?;
+  if built.iter().map(|(g,_)|&g.id).collect::<BTreeSet<_>>().len()>MAX_GROUPS{return Ok(built)}
+  let mut rejected=false;
+  for (group,bindings) in &built{
+   if verified.contains(&group.id){continue}
+   let issue=if let Some(reason)=rejected_groups.get(&group.id){Some(*reason)}else{
+    if probes>=2*MAX_GROUPS{issues.push(Issue{id:"project".into(),reason:"query_preflight_budget"});return Ok(vec![])}
+    probes+=1;validate_generated_group(tx,group).await?
+   };
+   if let Some(reason)=issue{
+    rejected_groups.insert(group.id.clone(),reason);
+    for (idx,_) in bindings{issues.push(Issue{id:app.layers[*idx].cfg.id.clone(),reason});}
+    rejected=true;
+   }else{verified.insert(group.id.clone());}
+  }
+  if !rejected{return Ok(built)}
+ }
+ issues.push(Issue{id:"project".into(),reason:"query_preflight_budget"});Ok(vec![])
+}
 async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  ensure!((14..=22).contains(&req.cache_maxzoom)&&valid_revision(&req.revision)&&app.project_slug.as_deref()==Some(project),"invalid saved project revision or cache cap");
  let mut plan=Plan{cache_maxzoom:req.cache_maxzoom,issues:vec![],maplibre_unsupported:vec![],native_fidelity_issues:vec![],group_count:0,postgis_leaves:0,passthrough:vec![],bundle:None,preview_bundle:None};
@@ -605,17 +683,10 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   }
   if measured{match group_for_profile(m,fields,filter,projection,source_policy,true){Ok(group)=>measured_built.push((group,vec![(idx,None)])),Err(_)=>plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_or_measured_profile_unsupported"})};}else{let visibility=if original{all_physical_zooms(req.cache_maxzoom)}else if managed.is_some()&&(!exact_points||narrow_points&&(l.cfg.min_zoom..=l.cfg.max_zoom).all(|z|l.cfg.style.query_padding_for_zoom(z)<=64.)){project_source_visibility_mask(app,idx,req.cache_maxzoom,mask_profile)}else{all_physical_zooms(req.cache_maxzoom)};eligible.push(Eligible{idx,m:m.clone(),fields,projection,policy:source_policy,filter,exact_points,point_domain,visibility,cap:req.cache_maxzoom,request_mask:(group_shards&&exact_points&&visibility==all_physical_zooms(req.cache_maxzoom)).then(||source_visibility_mask(l,req.cache_maxzoom)),original});}
  }
- // Remove failing mask targets before physically coalescing healthy
- // sources: no unbound membership or group remains in the preview manifest.
- close_failed_mask_dependencies(app,&mut plan.issues);
- let failed=plan.issues.iter().map(|v|v.id.as_str()).collect::<BTreeSet<_>>();
- eligible.retain(|v|!failed.contains(app.layers[v.idx].cfg.id.as_str()));
- measured_built.retain(|(_,bindings)|bindings.iter().all(|(idx,_)|!failed.contains(app.layers[*idx].cfg.id.as_str())));
- let mut built=if managed.is_some(){coalesce_managed(eligible)?}else{
-  // External permissions are per leaf, not implicitly widened to a union.
-  eligible.into_iter().map(|v|Ok((group_for(&v.m,v.fields,v.filter,v.projection,v.policy)?,vec![(v.idx,None)]))).collect::<Result<Vec<_>>>()?
- };
- built.extend(measured_built);
+ // Validate physical queries before any activation or actual MVT read.
+ // The same compilation includes hidden leaves and rechecks the generated
+ // profile after an identified query or mask dependency is omitted.
+ let built=preflight_physical_groups(app,&mut tx,managed.is_some(),eligible,measured_built,&mut plan.issues).await?;
  let mut ordered=BTreeMap::new();
  for (group,bindings) in built{for (idx,member) in bindings{ordered.insert(idx,(group.id.clone(),member));}if let Some(previous)=groups.get(&group.id){ensure!(previous==&group,"query group identity collision");}else{groups.insert(group.id.clone(),group);}}
  for (idx,(group_id,member)) in ordered{let l=&app.layers[idx];let group=groups.get(&group_id).context("missing compiled query group")?;
@@ -981,6 +1052,27 @@ mod tests{
   let newrev=store.active_revision(project).unwrap().unwrap();assert_ne!(rev,newrev);
   let (st,new)=call(&router,"POST",&format!("{prefix}/tegola/prepare"),json!({"revision":newrev,"cache_maxzoom":14})).await;assert_eq!(st,StatusCode::OK,"{new}");assert_eq!(new["map"],map);
   let (st,_)=call(&router,"POST",&format!("{prefix}/tegola/prepare"),req).await;assert_eq!(st,StatusCode::CONFLICT);
+  // Actual Parse/Describe preflight: syntax/column/type failures are local
+  // to a savepoint, and a query that would divide by zero on execution is
+  // still describable. No source rows or MVT are generated during this step.
+  let (mut client,connection)=tokio_postgres::connect(&std::env::var("MAP_TILE_TEST_POSTGIS_DSN").unwrap(),NoTls).await.unwrap();
+  let driver=tokio::spawn(connection);
+  let mut tx=client.build_transaction().read_only(true).start().await.unwrap();
+  let table=catalog::TableRef{id:"known".into(),schema:"map_tile_test".into(),table:"tegola_polygons".into(),geometry_column:"geom".into()};
+  let (meta,_)=inspect_metadata(&mut tx,&table).await.unwrap().unwrap();
+  let healthy=group_for(&meta,BTreeMap::new(),None,None,None).unwrap();
+  assert_eq!(validate_generated_group(&mut tx,&healthy).await.unwrap(),None);
+  let mut bad=healthy.clone();bad.sql="SELECT FROM".into();
+  assert_eq!(validate_generated_group(&mut tx,&bad).await.unwrap(),Some("tegola_query_syntax_invalid"));
+  bad.sql="SELECT t.nonexistent_geom AS geom FROM map_tile_test.tegola_polygons t".into();
+  assert_eq!(validate_generated_group(&mut tx,&bad).await.unwrap(),Some("tegola_query_relation_or_column_missing"));
+  bad.sql="SELECT ST_MakePoint(0,0) AS geom, 42 AS unexpected".into();
+  assert_eq!(validate_generated_group(&mut tx,&bad).await.unwrap(),Some("tegola_query_output_schema_mismatch"));
+  bad.sql="SELECT ST_MakePoint(1/0,0) AS geom".into();
+  assert_eq!(validate_generated_group(&mut tx,&bad).await.unwrap(),None,"Parse/Describe must not execute a generated query");
+  assert_eq!(validate_generated_group(&mut tx,&healthy).await.unwrap(),None,"one failed preflight poisoned the next healthy group");
+  tx.commit().await.unwrap();drop(client);driver.await.unwrap().unwrap();
+  println!("TEGOLA_GROUP_QUERY_PREFLIGHT_ACTUAL_PASS actual read-only Parse/Describe, exact typed output, syntax/missing column/wrong schema, no execution, savepoint recovery");
   println!("TEGOLA_REAL_SAVED_COMPILER_PASS 43 leaves / 3 exact query groups, paint-only same map, stale revision rejected, credentials absent, no activation");
  }
 }

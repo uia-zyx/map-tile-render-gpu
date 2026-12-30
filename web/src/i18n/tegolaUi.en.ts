@@ -1,4 +1,12 @@
 export default {
+ 'SQL Tegola обращается к отсутствующей таблице или колонке.':'Tegola SQL references a missing table or column.',
+ 'Роль PostgreSQL не может прочитать данные запроса Tegola.':'The PostgreSQL role cannot read the Tegola query source.',
+ 'Тип поля или функция SQL Tegola не поддерживается.':'A SQL field type or function is not supported.',
+ 'Сформированный SQL Tegola не прошёл синтаксическую проверку.':'Generated Tegola SQL failed syntax validation.',
+ 'Проверка SQL Tegola не завершилась вовремя.':'Tegola SQL validation timed out.',
+ 'Не удалось проверить сформированный SQL Tegola.':'Generated Tegola SQL could not be validated.',
+ 'SQL Tegola возвращает неожиданный набор полей или типы.':'Tegola SQL returns unexpected fields or types.',
+ 'Превышен безопасный лимит проверок SQL Tegola. Исправьте ошибки и повторите.':'The safe Tegola SQL validation limit was exceeded. Fix the issues and retry.',
  'Ошибки исключают полную публикацию. Исправные слои доступны в частичном просмотре.':'Failures block complete publishing. Healthy layers are available in partial preview.',
  'Показать исправные слои':'Show healthy layers',
  'Частичный просмотр Tegola':'Tegola partial preview',
