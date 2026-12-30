@@ -41,11 +41,38 @@ EOF
     case "$dir/" in "$scan_root/"*) ;; *) break ;; esac
   done
 }
+# Classify only visible block device evidence; virtual/overlay/network storage
+# remains generic rather than guessing that a Docker volume is physical NVMe.
+classify_storage() {
+  case "$1" in
+    */virtual/*|*/virtio*/*|*/dm-*|*/loop*|*/md*) printf 'generic\n'; return;;
+  esac
+  case "$2" in
+    1) printf 'hdd\n';;
+    0) case "${1##*/}" in nvme*) printf 'nvme\n';; *) printf 'ssd\n';; esac;;
+    *) printf 'generic\n';;
+  esac
+}
+detect_storage() {
+  data=${PGDATA:-/var/lib/postgresql/data}
+  dev=$(awk -v path="$data" '$5=="/" || $5==path || index(path,$5 "/")==1 {
+    if(length($5)>best){best=length($5);dev=$3}
+  } END{print dev}' /proc/self/mountinfo 2>/dev/null || true)
+  case "$dev" in ""|*[!0-9:]*) printf 'generic\n'; return;; esac
+  device=$(readlink -f "/sys/dev/block/$dev" 2>/dev/null || true)
+  case "$device" in /sys/devices/*) ;; *) printf 'generic\n'; return;; esac
+  # The mount may be a partition; its parent owns the block queue.
+  if [ ! -r "$device/queue/rotational" ] && [ -r "$device/partition" ]; then
+    device=${device%/*}
+  fi
+  classify_storage "$device" "$(read_limit "$device/queue/rotational")"
+}
 detect() {
   memory=$(awk '/^MemTotal:/ && $2 ~ /^[0-9]+$/ {print int($2/1024); exit}' /proc/meminfo 2>/dev/null || true)
   case "$memory" in ''|*[!0-9]*) memory=2048;; esac
   cpu=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || printf '2\n')
   case "$cpu" in ''|0|*[!0-9]*) cpu=2;; esac
+  detected_storage=$(detect_storage)
   root=/sys/fs/cgroup
   v2=$(awk -F: '$1=="0"&&$2=="" {print $3; exit}' /proc/self/cgroup 2>/dev/null || true)
   scan_limits "$root" "$root"
@@ -80,7 +107,9 @@ calculate() {
   budget=$(bounded "$memory" 256 32768)
   shared="$(bounded "$((budget/8))" 32 4096)MB"
   effective="$(bounded "$((budget*3/8))" 96 12288)MB"
-  work="$(bounded "$((budget/4096))" 1 8)MB"
+  # A larger base on well-provisioned machines benefits grouping and sorting.
+  # The actual work memory is capped again below by connection/worker count.
+  work="$(bounded "$((budget/2048))" 1 16)MB"
   maintenance="$(bounded "$((budget/32))" 16 512)MB"
   autovacuum="$(bounded "$((budget/128))" 8 128)MB"
   parallel=$(bounded "$((cpu/2))" 0 6)
@@ -95,10 +124,22 @@ calculate() {
   threads=$(bounded "$((cpu/2))" 1 8)
   connections=$(bounded "$((cpu*4+32))" 50 100)
   profile=${REGION_PG_PROFILE:-auto}
-  storage=${REGION_PG_STORAGE:-nvme}
+  storage_requested=${REGION_PG_STORAGE:-auto}
+  storage=$storage_requested
+  storage_basis=explicit
+  if [ "$storage" = auto ]; then
+    storage=${detected_storage:-generic}
+    storage_basis=visible_block_device
+    [ "$storage" != generic ] || storage_basis=unknown_generic
+  fi
+  jit=off
+  analyze_scale=0.02
+  vacuum_scale=0.1
+  vacuum_workers=$(bounded "$((cpu/4))" 2 4)
+  if [ "$budget" -lt 4096 ]; then vacuum_workers=2; fi
   case "$profile" in
     auto) ;;
-    legacy) connections=100; shared=256MB; effective=1GB; work=4MB; maintenance=128MB; autovacuum=128MB; parallel=8; gather=2; parallel_maintenance=2;;
+    legacy) connections=100; shared=256MB; effective=1GB; work=4MB; maintenance=128MB; autovacuum=128MB; parallel=8; gather=2; parallel_maintenance=2; jit=on; analyze_scale=0.1; vacuum_scale=0.2; vacuum_workers=3;;
     *) echo "REGION_PG_PROFILE must be auto or legacy" >&2; exit 2;;
   esac
   case "$storage" in
@@ -106,17 +147,27 @@ calculate() {
     ssd) cost=1.1; io=100; maintenance_io=64;;
     nvme) cost=1.1; io=200; maintenance_io=100;;
     hdd) cost=4.0; io=2; maintenance_io=2;;
-    *) echo "REGION_PG_STORAGE must be generic, ssd, nvme or hdd" >&2; exit 2;;
+    *) echo "REGION_PG_STORAGE must be auto, generic, ssd, nvme or hdd" >&2; exit 2;;
   esac
   shared=$(pick "${REGION_PG_SHARED_BUFFERS:-auto}" "$shared")
   effective=$(pick "${REGION_PG_EFFECTIVE_CACHE_SIZE:-auto}" "$effective")
   connections=$(pick "${REGION_PG_MAX_CONNECTIONS:-auto}" "$connections")
   case "$connections" in ''|0*|*[!0-9]*) echo "REGION_PG_MAX_CONNECTIONS must be auto or integer 20..800" >&2; exit 2;; esac
   [ "${#connections}" -le 3 ] && [ "$connections" -ge 20 ] && [ "$connections" -le 800 ] || { echo "REGION_PG_MAX_CONNECTIONS must be 20..800" >&2; exit 2; }
-  # work_mem is per sort/hash operator per worker, not per connection.
-  # Limit automatic work_mem further when a high connection ceiling is explicit.
-  if [ "$connections" -gt 100 ] && [ "$profile" = auto ]; then
-    work="$(bounded "$((budget/(connections*4)))" 1 "${work%MB}")MB"
+  # PostgreSQL may have several simultaneous sort/hash nodes per backend and
+  # each parallel worker consumes its own work_mem. Reserve at most a quarter
+  # of the capped RAM for an intentionally pessimistic model: four concurrent
+  # hash/sort operations at the standard hash multiplier (2). The active
+  # worker ceiling (including explicit parallel overrides) is considered
+  # below before computing the final auto choice. This is not a hard executor
+  # memory limit; application admission remains essential.
+  parallel=$(pick "${REGION_PG_MAX_PARALLEL_WORKERS:-auto}" "$parallel")
+  case "$parallel" in 0) ;; ''|0*|*[!0-9]*) echo "Invalid max parallel workers" >&2; exit 2;; esac
+  [ "${#parallel}" -le 4 ] && [ "$parallel" -le 1024 ] || { echo "Max parallel workers must be 0..1024" >&2; exit 2; }
+  work_guard_kib=$((budget*1024/(32*(connections+parallel))))
+  if [ "$profile" = auto ]; then
+    automatic_kib=$(bounded "$work_guard_kib" 64 "$((${work%MB}*1024))")
+    if [ "$automatic_kib" -ge 1024 ]; then work="$((automatic_kib/1024))MB"; else work="${automatic_kib}kB"; fi
     if [ "$connections" -gt 400 ] && [ "$budget" -lt 8192 ]; then
       echo "Warning: high max_connections with less than 8 GiB; limit active clients" >&2
     fi
@@ -130,16 +181,31 @@ calculate() {
   stats_target=${REGION_PG_ANALYZE_STATISTICS_TARGET:-250}
   case "$stats_target" in ''|0*|*[!0-9]*) echo "Invalid statistics target" >&2; exit 2;; esac
   [ "${#stats_target}" -le 4 ] && [ "$stats_target" -ge 100 ] && [ "$stats_target" -le 1000 ] || { echo "Statistics target must be 100..1000" >&2; exit 2; }
-  parallel=$(pick "${REGION_PG_MAX_PARALLEL_WORKERS:-auto}" "$parallel")
+  jit=$(pick "${REGION_PG_JIT:-auto}" "$jit")
+  case "$jit" in on|off) ;; *) echo "REGION_PG_JIT must be auto, on or off" >&2; exit 2;; esac
+  vacuum_workers=$(pick "${REGION_PG_AUTOVACUUM_MAX_WORKERS:-auto}" "$vacuum_workers")
+  case "$vacuum_workers" in ''|*[!0-9]*) echo "Invalid autovacuum workers" >&2; exit 2;; esac
+  [ "${#vacuum_workers}" -le 2 ] && [ "$vacuum_workers" -ge 1 ] && [ "$vacuum_workers" -le 16 ] || { echo "Autovacuum workers must be 1..16" >&2; exit 2; }
+  analyze_scale=$(pick "${REGION_PG_AUTOVACUUM_ANALYZE_SCALE_FACTOR:-auto}" "$analyze_scale")
+  vacuum_scale=$(pick "${REGION_PG_AUTOVACUUM_VACUUM_SCALE_FACTOR:-auto}" "$vacuum_scale")
+  for scale in "$analyze_scale" "$vacuum_scale"; do
+    awk -v v="$scale" 'BEGIN{exit !(v ~ /^[0-9]+([.][0-9]+)?$/ && v+0>=0 && v+0<=1)}' || {
+      echo "Autovacuum scale factors must be 0..1" >&2; exit 2;
+    }
+  done
+  track_io=$(pick "${REGION_PG_TRACK_IO_TIMING:-auto}" off)
+  case "$track_io" in on|off) ;; *) echo "REGION_PG_TRACK_IO_TIMING must be auto, on or off" >&2; exit 2;; esac
   gather=$(pick "${REGION_PG_MAX_PARALLEL_WORKERS_PER_GATHER:-auto}" "$gather")
   parallel_maintenance=$(pick "${REGION_PG_MAX_PARALLEL_MAINTENANCE_WORKERS:-auto}" "$parallel_maintenance")
 }
 print_profile() {
-  printf '%s\n' "profile=$profile" "storage=$storage" "effective_memory_mib=$memory" "effective_cpu_count=$cpu" \
+  printf '%s\n' "profile=$profile" "storage=$storage" "storage_requested=$storage_requested" "storage_basis=$storage_basis" "effective_memory_mib=$memory" "effective_cpu_count=$cpu" \
     "max_connections=$connections" "shared_buffers=$shared" "effective_cache_size=$effective" "work_mem=$work" \
     "maintenance_work_mem=$maintenance" "autovacuum_work_mem=$autovacuum" \
     "random_page_cost=$cost" "effective_io_concurrency=$io" "maintenance_io_concurrency=$maintenance_io" "default_statistics_target=$stats_target" "max_parallel_workers=$parallel" \
     "max_parallel_workers_per_gather=$gather" "max_parallel_maintenance_workers=$parallel_maintenance" \
+    "jit=$jit" "autovacuum_max_workers=$vacuum_workers" "autovacuum_analyze_scale_factor=$analyze_scale" \
+    "autovacuum_vacuum_scale_factor=$vacuum_scale" "track_io_timing=$track_io" "automatic_work_mem_guard_kib=$work_guard_kib" \
     "import_cache_mib=$cache" "import_threads=$threads"
 }
 case "${1:-}" in
@@ -147,6 +213,9 @@ case "${1:-}" in
     # Diagnostic-only synthetic resource caps; never starts PostgreSQL.
     [ "$#" -eq 6 ] || exit 2
     printf "%s %s\n" "$(cap_memory "$2" "$4")" "$(cap_cpu "$3" "$5" "$6")";;
+  storage)
+    [ "$#" -eq 3 ] || exit 2
+    classify_storage "$2" "$3";;
   profile)
     if [ "$#" -eq 3 ]; then memory=$2; cpu=$3; else detect; fi
     calculate; print_profile;;
@@ -163,6 +232,8 @@ case "${1:-}" in
       -c "random_page_cost=$cost" -c "effective_io_concurrency=$io" -c "maintenance_io_concurrency=$maintenance_io" \
       -c "default_statistics_target=$stats_target" \
       -c "max_parallel_workers=$parallel" -c "max_parallel_workers_per_gather=$gather" \
+      -c "jit=$jit" -c "autovacuum_max_workers=$vacuum_workers" -c "autovacuum_analyze_scale_factor=$analyze_scale" \
+      -c "autovacuum_vacuum_scale_factor=$vacuum_scale" -c "track_io_timing=$track_io" \
       -c "max_parallel_maintenance_workers=$parallel_maintenance";;
   *) exec /usr/local/bin/docker-entrypoint.sh "$@";;
 esac

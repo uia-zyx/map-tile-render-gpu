@@ -18,7 +18,7 @@ class ResourceProfile(unittest.TestCase):
     def test_bounds_and_four_memory_levels(self):
         for mem, expected in {
             4096:(512,1536,1,128,512),8192:(1024,3072,2,256,1024),
-            16384:(2048,6144,4,512,2048),32768:(4096,12288,8,512,4096)
+            16384:(2048,6144,5,512,2048),32768:(4096,12288,10,512,4096)
         }.items():
             p = profile(mem, 16)
             observed=tuple(int(p[k].removesuffix("MB")) for k in (
@@ -46,17 +46,22 @@ class ResourceProfile(unittest.TestCase):
     def test_high_connection_override_does_not_expand_work_mem(self):
         p=profile(12288,12,REGION_PG_MAX_CONNECTIONS="800")
         self.assertEqual(p["max_connections"],"800")
-        self.assertEqual(p["work_mem"],"3MB")
+        self.assertEqual(p["work_mem"],"487kB")
         self.assertEqual(profile(12288,12)["max_connections"],"80")
-        self.assertEqual(profile(4096,2,REGION_PG_MAX_CONNECTIONS="800")["work_mem"],"1MB")
+        self.assertEqual(profile(4096,2,REGION_PG_MAX_CONNECTIONS="800")["work_mem"],"163kB")
         self.assertEqual(profile(32768,16,REGION_PG_MAX_CONNECTIONS="800",REGION_PG_WORK_MEM="3MB")["work_mem"],"3MB")
         self.assertEqual(profile(4096,2)["max_connections"],"50")
         for bad in ["0","801","-1","1.5","x","00080","080"]:
             with self.assertRaises(subprocess.CalledProcessError):
                 profile(8192,8,REGION_PG_MAX_CONNECTIONS=bad)
 
-    def test_nvme_default_and_explicit_storage_profiles(self):
-        nvme=profile(12288,12)
+    def test_auto_default_and_explicit_storage_profiles(self):
+        auto=profile(12288,12)
+        self.assertEqual(auto["storage"],"generic")
+        self.assertEqual(auto["storage_basis"],"unknown_generic")
+        self.assertEqual(auto["jit"],"off")
+        self.assertEqual(auto["autovacuum_analyze_scale_factor"],"0.02")
+        nvme=profile(12288,12,REGION_PG_STORAGE="nvme")
         self.assertEqual(nvme["storage"],"nvme")
         self.assertEqual(nvme["random_page_cost"],"1.1")
         self.assertEqual(nvme["effective_io_concurrency"],"200")
@@ -72,9 +77,50 @@ class ResourceProfile(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             profile(4096,2,REGION_PG_ANALYZE_STATISTICS_TARGET="1001")
 
+    def test_storage_classification_reports_only_visible_evidence(self):
+        for device,rotational,expected in [
+            ("/sys/devices/pci/nvme0/nvme0n1","0","nvme"),
+            ("/sys/devices/pci/block/sda","0","ssd"),
+            ("/sys/devices/pci/block/sda","1","hdd"),
+            ("/sys/devices/pci/block/sda","","generic"),
+            ("/sys/devices/virtual/block/dm-0","0","generic"),
+            ("/sys/devices/pci/virtio2/block/vda","0","generic"),
+        ]:
+            out=subprocess.check_output(["sh",str(SCRIPT),"storage",device,rotational],env=ENV,text=True).strip()
+            self.assertEqual(out,expected)
+
+    def test_work_memory_models_parallel_and_connection_budget(self):
+        for memory in (256,1024,4096,8192,32768):
+            for limit in ("20","100","800"):
+                p=profile(memory,16,REGION_PG_MAX_CONNECTIONS=limit)
+                work=p["work_mem"]
+                kib=int(work[:-2])*(1024 if work.endswith("MB") else 1)
+                # PostgreSQL minimum of 64kB is the only permitted exception.
+                self.assertLessEqual(kib,max(64,int(p["automatic_work_mem_guard_kib"])))
+                self.assertEqual(int(p["automatic_work_mem_guard_kib"]),memory*1024//(32*(int(limit)+int(p["max_parallel_workers"]))))
+        p=profile(4096,2,REGION_PG_MAX_CONNECTIONS="100",REGION_PG_MAX_PARALLEL_WORKERS="8")
+        self.assertLess(int(p["automatic_work_mem_guard_kib"]),int(profile(4096,2,REGION_PG_MAX_CONNECTIONS="100")["automatic_work_mem_guard_kib"]))
+
+    def test_maintenance_and_jit_override_precedence(self):
+        p=profile(4096,2)
+        self.assertEqual(p["autovacuum_max_workers"],"2")
+        self.assertEqual(p["autovacuum_vacuum_scale_factor"],"0.1")
+        self.assertEqual(p["track_io_timing"],"off")
+        self.assertEqual(profile(32768,16)["autovacuum_max_workers"],"4")
+        legacy=profile(8192,8,REGION_PG_PROFILE="legacy")
+        self.assertEqual(legacy["jit"],"on")
+        self.assertEqual(legacy["autovacuum_analyze_scale_factor"],"0.1")
+        overridden=profile(8192,8,REGION_PG_JIT="on",REGION_PG_AUTOVACUUM_MAX_WORKERS="5",
+                           REGION_PG_AUTOVACUUM_ANALYZE_SCALE_FACTOR="0.03",REGION_PG_AUTOVACUUM_VACUUM_SCALE_FACTOR="0.15",
+                           REGION_PG_TRACK_IO_TIMING="on")
+        self.assertEqual((overridden["jit"],overridden["autovacuum_max_workers"],overridden["autovacuum_analyze_scale_factor"],overridden["autovacuum_vacuum_scale_factor"],overridden["track_io_timing"]),("on","5","0.03","0.15","on"))
+        for bad in [{"REGION_PG_JIT":"bad"},{"REGION_PG_AUTOVACUUM_MAX_WORKERS":"17"},{"REGION_PG_AUTOVACUUM_ANALYZE_SCALE_FACTOR":"-1"},{"REGION_PG_AUTOVACUUM_VACUUM_SCALE_FACTOR":"1.1"},{"REGION_PG_TRACK_IO_TIMING":"2"}]:
+            with self.assertRaises(subprocess.CalledProcessError):
+                profile(4096,2,**bad)
+
     def test_invalid_inputs(self):
         for memory,cpu,env in [(0,2,{}),(128,2,{}),(4096,0,{}),("invalid",2,{}),
-                (4096,2,{"REGION_PG_PROFILE":"unknown"}),(4096,2,{"REGION_PG_STORAGE":"auto"})]:
+                (4096,2,{"REGION_PG_PROFILE":"unknown"}),(4096,2,{"REGION_PG_STORAGE":"bogus"})]:
             with self.assertRaises(subprocess.CalledProcessError):
                 profile(memory,cpu,**env)
 

@@ -467,6 +467,32 @@ static VALIDATION:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();
 async fn permit()->Result<Arc<tokio::sync::OwnedSemaphorePermit>>{
     Ok(Arc::new(tokio::time::timeout(Duration::from_secs(2),VALIDATION.get_or_init(||Arc::new(tokio::sync::Semaphore::new(4))).clone().acquire_owned()).await.context("Tegola native cache workers busy")??))
 }
+// Only abandon a private queued waiter before the producer starts. A
+// live sibling has its own queue entry and acquires the same key lock; a
+// publication already admitted retains its lease and completes atomically.
+#[cfg(unix)]
+async fn wait_for_live_caller<T,V>(sender:&mut tokio::sync::oneshot::Sender<T>,wait:impl std::future::Future<Output=Result<V>>)->Result<V>{
+    tokio::select!{
+        biased;
+        _=sender.closed()=>bail!("Tegola cold cache waiter cancelled before producer admission"),
+        result=wait=>result,
+    }
+}
+#[cfg(all(unix,test))]
+#[tokio::test]
+async fn cancelled_private_waiter_releases_pending_admission(){
+    let (mut tx,rx)=tokio::sync::oneshot::channel::<()>();
+    drop(rx);
+    let permit=Arc::new(tokio::sync::Semaphore::new(1));
+    let attempt=wait_for_live_caller(&mut tx,async{Ok(permit.clone().acquire_owned().await?)}).await;
+    assert!(attempt.is_err());
+    assert_eq!(permit.available_permits(),1);
+    let (mut tx,_rx)=tokio::sync::oneshot::channel::<()>();
+    let acquired=wait_for_live_caller(&mut tx,async{Ok(permit.clone().acquire_owned().await?)}).await.unwrap();
+    assert_eq!(permit.available_permits(),0);
+    drop(acquired);
+    assert_eq!(permit.available_permits(),1);
+}
 #[cfg(unix)]
 async fn cold_permit()->Result<tokio::sync::OwnedSemaphorePermit>{
     Ok(tokio::time::timeout(Duration::from_secs(20),COLD_BUILDS.get_or_init(||Arc::new(tokio::sync::Semaphore::new(2))).clone().acquire_owned()).await.context("Tegola cold cache queue busy")??)

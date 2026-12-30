@@ -65,6 +65,7 @@ jobs:
               ('shared_buffers','effective_cache_size','work_mem','maintenance_work_mem','autovacuum_work_mem',
               'random_page_cost','effective_io_concurrency','maintenance_io_concurrency','default_statistics_target','max_connections','max_parallel_workers',
               'max_parallel_workers_per_gather','max_parallel_maintenance_workers',
+              'jit','autovacuum_max_workers','autovacuum_analyze_scale_factor','autovacuum_vacuum_scale_factor','track_io_timing',
               'fsync','full_page_writes','synchronous_commit','autovacuum') ORDER BY name" | tee "$results/$name-settings.txt"
             python3 tests/verify_postgres_profile.py "$results/$name-profile.txt" "$results/$name-settings.txt"
           }
@@ -77,6 +78,8 @@ jobs:
           grep -qx 'effective_io_concurrency=200' "$results/automatic-profile.txt"
           grep -qx 'maintenance_io_concurrency=100' "$results/automatic-profile.txt"
           grep -qx 'default_statistics_target=250' "$results/automatic-profile.txt"
+          grep -qx 'jit=off' "$results/automatic-profile.txt"
+          grep -qx 'autovacuum_max_workers=2' "$results/automatic-profile.txt"
           sql -c "SELECT PostGIS_Full_Version()" | grep -q POSTGIS
           sql -c "CREATE TABLE profile_sentinel (id integer primary key); INSERT INTO profile_sentinel VALUES(42);"
           # Server lifecycle only, same named volume, explicit tuning wins.
@@ -96,7 +99,7 @@ jobs:
           server_compose up -d --wait --force-recreate db
           record_profile connections800
           grep -qx 'max_connections=800' "$results/connections800-profile.txt"
-          grep -qx 'work_mem=1MB' "$results/connections800-profile.txt"
+          grep -qx 'work_mem=163kB' "$results/connections800-profile.txt"
           sql -c "SELECT id FROM profile_sentinel" | grep -qx 42
           sql -c "SELECT bool_and(source='command line') FROM pg_settings WHERE name IN ('shared_buffers','work_mem','effective_cache_size','random_page_cost')" | grep -qx t
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

@@ -235,12 +235,15 @@ impl TegolaProjectCache{
         if let Some(tile)=self.read_ready_paged_group_selection_async(target,group,selection.clone()).await?{WARM_HITS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);return Ok(tile)}
         let anchor=self.anchor(target)?;let local=self.clone();let group=group.to_owned();let lock=page_lock((self.root.clone(),self.map.clone(),anchor,group.clone()))?;
         let waiting=PAGE_WAITERS.get_or_init(||Arc::new(tokio::sync::Semaphore::new(64))).clone().try_acquire_owned().context("Tegola cold cache queue full")?;
-        let (tx,rx)=tokio::sync::oneshot::channel();tokio::spawn(async move{
+        let (mut tx,rx)=tokio::sync::oneshot::channel();tokio::spawn(async move{
             let _waiting=waiting;
             let result=async{
-                let _lock=tokio::time::timeout(Duration::from_secs(30),lock.lock_owned()).await.context("Tegola cold cache queue busy")?;
+                let _lock=wait_for_live_caller(&mut tx,async{tokio::time::timeout(Duration::from_secs(30),lock.lock_owned()).await.context("Tegola cold cache queue busy")}).await?;
                 if let Some(tile)=local.read_ready_paged_group_selection_async(anchor,&group,selection.clone()).await?{return Ok(tile)}
-                let _cold=cold_permit().await?;let _lease=cold_prepare().await?;
+                let _cold=wait_for_live_caller(&mut tx,cold_permit()).await?;// A sibling may have published while we waited on the global permit.
+                if let Some(tile)=local.read_ready_paged_group_selection_async(anchor,&group,selection.clone()).await?{return Ok(tile)}
+                ensure!(!tx.is_closed(),"Tegola cold cache waiter cancelled before producer admission");
+                let _lease=cold_prepare().await?;
                 for _ in 0..24{
                     if let Some(tile)=local.read_ready_paged_group_selection_async(anchor,&group,selection.clone()).await?{return Ok(tile)}
                     if local.publish_paged_parent(anchor,&group).await?{break;}tokio::time::sleep(Duration::from_millis(250)).await;

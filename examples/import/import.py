@@ -383,10 +383,20 @@ def analyze_active_generation(conn,g,deadline,target,missing_only=False):
         try:
             with conn.cursor() as cur:
                 if missing_only:
-                    cur.execute("SELECT last_analyze IS NOT NULL OR last_autoanalyze IS NOT NULL FROM pg_stat_all_tables WHERE schemaname=%s AND relname=%s",(schema,table))
+                    # Refresh a missing or stale estimate without touching data
+                    # or indexes; do not make a whole region re-import.
+                    # Match the configured server autovacuum threshold, keeping
+                    # small-table churn from forcing repeated samples.
+                    cur.execute("""SELECT (s.last_analyze IS NOT NULL OR s.last_autoanalyze IS NOT NULL)
+                        AND c.reltuples >= 0
+                        AND s.n_mod_since_analyze < greatest(50,
+                        current_setting('autovacuum_analyze_threshold')::int
+                        + c.reltuples * current_setting('autovacuum_analyze_scale_factor')::float)
+                        FROM pg_stat_all_tables s JOIN pg_class c ON c.oid=s.relid
+                        WHERE s.schemaname=%s AND s.relname=%s""",(schema,table))
                     row=cur.fetchone()
                     if row and row[0]:
-                        print("AUTO: ANALYZE already present",table,flush=True);conn.commit();continue
+                        print("AUTO: ANALYZE still current",table,flush=True);conn.commit();continue
                 cur.execute("SELECT set_config('statement_timeout',%s,true), set_config('lock_timeout','2s',true), set_config('default_statistics_target',%s,true)",(str(max(1,int(seconds*1000))),str(target)))
                 cur.execute(sql.SQL("ANALYZE {}.{}").format(sql.Identifier(schema),sql.Identifier(table)))
             conn.commit()

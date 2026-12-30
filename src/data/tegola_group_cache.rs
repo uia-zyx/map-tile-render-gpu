@@ -87,14 +87,15 @@ impl TegolaProjectCache{
         let anchor=self.anchor(target)?;
         let waiting=GROUP_WAITERS.get_or_init(||Arc::new(tokio::sync::Semaphore::new(64))).clone().try_acquire_owned().context("Tegola cold cache queue full")?;
         let lock=group_lock(FlightKey{root:self.root.clone(),map:self.map.clone(),anchor})?;
-        let local=self.clone();let selected=groups.clone();let (tx,rx)=tokio::sync::oneshot::channel();
+        let local=self.clone();let selected=groups.clone();let (mut tx,rx)=tokio::sync::oneshot::channel();
         tokio::spawn(async move{
             let _waiting=waiting;
             let result=async{
-                let _lock=tokio::time::timeout(Duration::from_secs(30),lock.lock_owned()).await.context("Tegola cold cache queue busy")?;
+                let _lock=wait_for_live_caller(&mut tx,async{tokio::time::timeout(Duration::from_secs(30),lock.lock_owned()).await.context("Tegola cold cache queue busy")}).await?;
                 if let Some(tile)=local.read_ready_groups_async(anchor,&selected).await?{return Ok(tile);}
-                let _cold=cold_permit().await?;
+                let _cold=wait_for_live_caller(&mut tx,cold_permit()).await?;
                 if let Some(tile)=local.read_ready_groups_async(anchor,&selected).await?{return Ok(tile);}
+                ensure!(!tx.is_closed(),"Tegola cold cache waiter cancelled before producer admission");
                 let _lease=cold_prepare().await.map_err(|e|CacheFault::at(e,"producer_start",Some(anchor),None))?;
                 // Another process may hold a prepared subset. Do not query
                 // the overlapping key: wait boundedly, recheck durable shards,
