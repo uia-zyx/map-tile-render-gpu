@@ -83,7 +83,7 @@ try{
   await until(`!!document.querySelector('${cancel}') || !!document.querySelector('${draw}')&&!document.querySelector('${draw}').disabled`,'host drawing controls ready');
   if(!await evaluate(`!!document.querySelector('${cancel}')`))await click(draw);
   await until(`!!document.querySelector('${cancel}')`,'host drawing active');
-  const xy=await evaluate(`(()=>{const r=document.querySelector('.ol-viewport').getBoundingClientRect();return {x:r.x+r.width*.55,y:r.y+r.height*.50};})()`);
+  const xy=await evaluate(`(()=>{const r=document.querySelector('.maplibregl-canvas-container').getBoundingClientRect();return {x:r.x+r.width*.55,y:r.y+r.height*.50};})()`);
   await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:xy.x,y:xy.y});await send('Input.dispatchMouseEvent',{type:'mousePressed',x:xy.x,y:xy.y,button:'left',clickCount:1});await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:xy.x,y:xy.y,button:'left',clickCount:1});
   await waitFor(async()=>{const r=await fetch(base+'/api/projects/hybrid-browser');const j=await r.json();return j.active?.nodes.length===1&&j.active.nodes[0].source_id==='local-source'&&j.active.sources.some(s=>s.host_layer_id==='local'&&s.revision===1);},'real pointer addition persists in same existing layer');
   await until(`document.querySelector('.selected-title .tag')?.textContent.includes('Локальные дополнения')&&!!document.querySelector('#tileStatus')?.textContent.match(/PNG · [1-9][0-9]* получено/)&&!document.querySelector('.map-tile-error')`,'native final image and neutral addition badge');
@@ -107,7 +107,7 @@ try{
  await evaluate('document.querySelector('+JSON.stringify(drawButton)+').click()');
  await until(present(cancelButton),'drawing active');
  await screenshot('drawing-active');
- const xy=await evaluate(`(()=>{const r=document.querySelector('.ol-viewport').getBoundingClientRect();return {x:r.x+r.width*.55,y:r.y+r.height*.50};})()`);
+ const xy=await evaluate(`(()=>{const r=document.querySelector('.maplibregl-canvas-container').getBoundingClientRect();return {x:r.x+r.width*.55,y:r.y+r.height*.50};})()`);
  await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:xy.x,y:xy.y});
  await send('Input.dispatchMouseEvent',{type:'mousePressed',x:xy.x,y:xy.y,button:'left',clickCount:1});
  await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:xy.x,y:xy.y,button:'left',clickCount:1});
@@ -136,7 +136,7 @@ try{
   assert.ok(buttons.every(b=>b[1]===''&&b[2]&&b[3]),'icon-only compatible flyout');
  };
  const drawAt=async(clicks)=>{
-  const rect=await evaluate(`(()=>{const r=document.querySelector('.ol-viewport').getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};})()`);
+  const rect=await evaluate(`(()=>{const r=document.querySelector('.maplibregl-canvas-container').getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};})()`);
   for(const [fx,fy] of clicks){
    const x=rect.x+rect.w*fx,y=rect.y+rect.h*fy;
    await send('Input.dispatchMouseEvent',{type:'mouseMoved',x,y});

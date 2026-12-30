@@ -315,7 +315,7 @@ try{
  assert.ok(await evaluate(noOverflow+' && document.querySelector(".tree-scroll").scrollWidth<=document.querySelector(".tree-scroll").clientWidth+1'));
  await screenshot('workspace-map-mobile');
  // A visible toolbar must never cover source attribution or map scale.
- assert.ok(await evaluate(`(()=>{const toolbar=document.querySelector('.map-mobile-bottom').getBoundingClientRect();return ['.map-attribution','.ol-scale-line','.map-coords'].every(sel=>{const el=document.querySelector(sel);if(!el)return true;const r=el.getBoundingClientRect();return r.bottom<=toolbar.top+1||r.top>=toolbar.bottom-1})})()`),'mobile toolbar outside map adornments');
+ assert.ok(await evaluate(`(()=>{const toolbar=document.querySelector('.map-mobile-bottom').getBoundingClientRect();return ['.map-attribution','.maplibregl-ctrl-scale','.map-coords'].every(sel=>{const el=document.querySelector(sel);if(!el)return true;const r=el.getBoundingClientRect();return r.bottom<=toolbar.top+1||r.top>=toolbar.bottom-1})})()`),'mobile toolbar outside map adornments');
  // Real local-authority provider configuration, dummy key only; no chat
  // request or external model invocation. Project API must never contain key.
  await viewport(1440,900);

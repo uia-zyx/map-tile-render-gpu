@@ -122,7 +122,9 @@ with tempfile.TemporaryDirectory() as d:
    page.on('request',lambda r:reqs.append(r.url));page.on('response',lambda r:responses.append(r));page.on('pageerror',lambda e:errors.append(str(e)));page.on('console',lambda m:console.append([m.type,m.text]));page.on('requestfailed',lambda r:failed.append([r.url,r.failure]))
    page.goto(base+'/studio?project=vector-live&lang=ru');wait_png(page)
    old=snapshot(page,'#map',f'{w}-native-png');assert old['cyan']>100 and (old['magenta']>100 if w>600 else old['green']>100) and (not os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') or old['yellow']>20),old
+   page.evaluate("window.__rmsCanvas=document.querySelector('#map canvas.maplibregl-canvas')")
    before=len(reqs);page.get_by_role('button',name='PBF + JSON',exact=True).click();wait_vector(page,reqs,responses,errors,console,failed,root,str(w))
+   assert page.evaluate("!!window.__rmsCanvas && window.__rmsCanvas===document.querySelector('#map canvas.maplibregl-canvas') && document.querySelectorAll('canvas.maplibregl-canvas').length===1"), 'PNG/PBF must retain the identical MapLibre map canvas'
    new=snapshot(page,'.maplibre-host',f'{w}-maplibre');assert new['cyan']>100 and (new['magenta']>100 if w>600 else new['green']>100) and (not os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') or new['yellow']>20),new
    assert_spatial_alignment(OUT/f'{w}-native-png.png',OUT/f'{w}-maplibre.png',('magenta','cyan') if w>600 else ('green','cyan'))
    vector=[u for u in reqs[before:] if '/mvt-composite/' in u];expected_ids='left,right'+(',real-road' if os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') else '');assert vector and all(parse_qs(urlparse(u).query).get('layers')==[expected_ids] for u in vector),vector
