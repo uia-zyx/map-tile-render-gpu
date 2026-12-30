@@ -255,6 +255,21 @@ elif PHASE=='restart':
  assert disk(ctx['status']['map'])==initial['disk']['after'],'restart grew vector store'
  (OUT/'restart.json').write_text(json.dumps({'mode':MODE,'round':ROUND,'phase':PHASE,'signatures':signatures,'records':records,'disk':disk(ctx['status']['map'])},indent=2))
  if MODE=='aggregate' and ROUND=='1':independent(ctx,initial)
+elif PHASE=='control':
+ # Same DB, same immutable saved project/revision, ordinary explicit
+ # aggregate mode (operator 0), not another import/generation. Fetch only
+ # the compile plan, do not activate or create an alternative tile store.
+ initial=json.loads(initial_file.read_text());assert ctx['status']['map']==initial['map']
+ export=CACHE/'export'/'example-tegola-base'/ctx['status']['map']
+ manifest_before=(export/'export.json').read_bytes()
+ disk_before=disk(ctx['status']['map']);sql_before=counts()
+ plan=js(PREFIX+'/tegola/prepare','POST',{'revision':ctx['saved']['revision'],'cache_maxzoom':22})
+ assert plan['compile_ready'] and plan['maplibre_style_compatible'] and plan['query_groups']==5,plan
+ assert plan['map']==initial['map'],(plan['map'],initial['map'],'auto vs explicit aggregate source contract mismatch')
+ assert (export/'export.json').read_bytes()==manifest_before,'same-import immutable source manifest changed'
+ assert disk(ctx['status']['map'])==disk_before==initial['disk']['after'] and counts()==sql_before
+ control={'map':plan['map'],'source_contracts':initial['disk']['source_contracts'],'manifest_sha256':hashlib.sha256(manifest_before).hexdigest(),'sql_mvt':0,'sql_direct':0,'disk':disk_before}
+ (OUT/'control.json').write_text(json.dumps(control,indent=2));print('AUTO_AGGREGATE_SAME_IMPORT_EXPLICIT0_PASS',json.dumps(control),flush=True)
 elif PHASE=='mutation':
  initial=json.loads(initial_file.read_text());selectors.update(initial['selectors']);mutation=mutations(ctx,initial)
  (OUT/'mutation.json').write_text(json.dumps({'mode':MODE,'round':ROUND,'phase':PHASE,'records':records,'mutation':mutation},indent=2))
