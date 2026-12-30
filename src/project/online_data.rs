@@ -9,6 +9,41 @@ use tokio::{io::AsyncWriteExt,sync::watch};
 use crate::project_upload::{self,Format};
 
 const PBF_LIMIT:u64=2*1024*1024*1024;
+const MIB:u64=1024*1024;
+fn reserve_bytes()->u64{
+    // Do not permit a zero reserve. Operators may size it to local storage.
+    std::env::var("MAP_ONLINE_DATA_RESERVE_MIB").ok().and_then(|v|v.parse::<u64>().ok())
+        .filter(|v|(128..=65536).contains(v)).unwrap_or(1024)*MIB
+}
+#[cfg(unix)]
+fn available_bytes(path:&Path)->Result<u64>{
+    use std::{ffi::CString,os::unix::ffi::OsStrExt};
+    let p=CString::new(path.as_os_str().as_bytes())?;
+    let mut stat=std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    ensure!(unsafe{libc::statvfs(p.as_ptr(),stat.as_mut_ptr())}==0,"cannot assess disk reserve limit");
+    let stat=unsafe{stat.assume_init()};
+    (stat.f_bavail as u64).checked_mul(stat.f_frsize as u64).context("disk reserve limit overflow")
+}
+#[cfg(windows)]
+fn available_bytes(path:&Path)->Result<u64>{
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name="kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(directory:*const u16,available:*mut u64,total:*mut u64,free:*mut u64)->i32;
+    }
+    let p=path.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
+    let mut available=0u64;
+    ensure!(unsafe{GetDiskFreeSpaceExW(p.as_ptr(),&mut available,std::ptr::null_mut(),std::ptr::null_mut())}!=0,"cannot assess disk reserve limit");
+    Ok(available)
+}
+#[cfg(not(any(unix,windows)))]
+fn available_bytes(_path:&Path)->Result<u64>{anyhow::bail!("cannot assess disk reserve limit")}
+fn free_budget(path:&Path)->Result<u64>{
+    available_bytes(path)?.checked_sub(reserve_bytes()).context("disk reserve limit reached")
+}
+fn require_disk(path:&Path,bytes:u64)->Result<()>{
+    ensure!(free_budget(path)? >= bytes,"disk reserve limit would be exceeded");Ok(())
+}
 static NEXT:AtomicU64=AtomicU64::new(1);
 
 #[derive(Clone,Copy,Serialize)]
@@ -24,6 +59,11 @@ const fn earth(id:&'static str,title_ru:&'static str,title_en:&'static str,url:&
         license:"Public domain",license_url:"https://www.naturalearthdata.com/about/terms-of-use/",
         attribution:"Made with Natural Earth",limit_bytes:project_upload::VECTOR_BYTES as u64,checksum}
 }
+const fn raster(id:&'static str,title_ru:&'static str,title_en:&'static str,url:&'static str,source_url:&'static str,sha256:&'static str)->Dataset{
+    Dataset{id,title_ru,title_en,provider:"Natural Earth · 1:50m",kind:"raster_zip",url,source_url,
+        license:"Public domain",license_url:"https://www.naturalearthdata.com/about/terms-of-use/",
+        attribution:"Made with Natural Earth",limit_bytes:16*1024*1024,checksum:Some(sha256)}
+}
 const fn osm(id:&'static str,title_ru:&'static str,title_en:&'static str,url:&'static str,source_url:&'static str,checksum:&'static str)->Dataset{
     Dataset{id,title_ru,title_en,provider:"Geofabrik / OpenStreetMap",kind:"osm_pbf",url,source_url,
         license:"ODbL 1.0",license_url:"https://www.openstreetmap.org/copyright",
@@ -33,9 +73,21 @@ const DATASETS:&[Dataset]=&[
     earth("earth-coastline","Береговая линия мира","World coastlines","https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_110m_coastline.geojson",Some("851f581ff5ffb844deed8ae1a9ce22e3c4bb3d74fa342cadb5d8e39b41ae7c3c")),
     earth("earth-countries","Границы стран мира","World countries","https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_110m_admin_0_countries.geojson",None),
     earth("earth-lakes","Озёра мира","World lakes","https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_110m_lakes.geojson",None),
+    raster("earth-shaded-relief","Обзорная отмывка рельефа мира","World shaded relief overview","https://naturalearth.s3.amazonaws.com/50m_raster/SR_50M.zip","https://www.naturalearthdata.com/downloads/50m-raster-data/50m-shaded-relief/", "ff810f5f2747463fd8ffa612b23e5f5e5d593a345218976872b6749610976ab7"),
+    raster("earth-gray-relief","Обзор серого рельефа и водоёмов мира","World Gray Earth overview","https://naturalearth.s3.amazonaws.com/50m_raster/GRAY_50M_SR_W.zip","https://www.naturalearthdata.com/downloads/50m-raster-data/50m-gray-earth/", "25230eaa5c82c9e913b9acede197e29e575817e36df9925231c1a1b92a101d8c"),
     osm("osm-monaco","Монако","Monaco","https://download.geofabrik.de/europe/monaco/monaco-latest.osm.pbf","https://download.geofabrik.de/europe/monaco/","https://download.geofabrik.de/europe/monaco/monaco-latest.osm.pbf.md5"),
     osm("osm-north-caucasus","Северо-Кавказский федеральный округ","North Caucasus Federal District","https://download.geofabrik.de/russia/north-caucasus-fed-district/north-caucasus-fed-district-latest.osm.pbf","https://download.geofabrik.de/russia/north-caucasus-fed-district/","https://download.geofabrik.de/russia/north-caucasus-fed-district/north-caucasus-fed-district-latest.osm.pbf.md5"),
     osm("osm-central-russia","Центральный федеральный округ","Central Federal District","https://download.geofabrik.de/russia/central-fed-district/central-fed-district-latest.osm.pbf","https://download.geofabrik.de/russia/central-fed-district/","https://download.geofabrik.de/russia/central-fed-district/central-fed-district-latest.osm.pbf.md5"),
+    osm("osm-northwest-russia","Северо-Западный федеральный округ","Northwestern Federal District","https://download.geofabrik.de/russia/northwestern-fed-district/northwestern-fed-district-latest.osm.pbf","https://download.geofabrik.de/russia/northwestern-fed-district/","https://download.geofabrik.de/russia/northwestern-fed-district/northwestern-fed-district-latest.osm.pbf.md5"),
+    osm("osm-south-russia","Южный федеральный округ","Southern Federal District","https://download.geofabrik.de/russia/south-fed-district/south-fed-district-latest.osm.pbf","https://download.geofabrik.de/russia/south-fed-district/","https://download.geofabrik.de/russia/south-fed-district/south-fed-district-latest.osm.pbf.md5"),
+    osm("osm-volga-russia","Приволжский федеральный округ","Volga Federal District","https://download.geofabrik.de/russia/volga-fed-district/volga-fed-district-latest.osm.pbf","https://download.geofabrik.de/russia/volga-fed-district/","https://download.geofabrik.de/russia/volga-fed-district/volga-fed-district-latest.osm.pbf.md5"),
+    osm("osm-ural-russia","Уральский федеральный округ","Ural Federal District","https://download.geofabrik.de/russia/ural-fed-district/ural-fed-district-latest.osm.pbf","https://download.geofabrik.de/russia/ural-fed-district/","https://download.geofabrik.de/russia/ural-fed-district/ural-fed-district-latest.osm.pbf.md5"),
+    osm("osm-siberian-russia","Сибирский федеральный округ","Siberian Federal District","https://download.geofabrik.de/russia/siberian-fed-district/siberian-fed-district-latest.osm.pbf","https://download.geofabrik.de/russia/siberian-fed-district/","https://download.geofabrik.de/russia/siberian-fed-district/siberian-fed-district-latest.osm.pbf.md5"),
+    osm("osm-far-east-russia","Дальневосточный федеральный округ","Far Eastern Federal District","https://download.geofabrik.de/russia/far-eastern-fed-district/far-eastern-fed-district-latest.osm.pbf","https://download.geofabrik.de/russia/far-eastern-fed-district/","https://download.geofabrik.de/russia/far-eastern-fed-district/far-eastern-fed-district-latest.osm.pbf.md5"),
+    osm("osm-belarus","Беларусь","Belarus","https://download.geofabrik.de/europe/belarus/belarus-latest.osm.pbf","https://download.geofabrik.de/europe/belarus/","https://download.geofabrik.de/europe/belarus/belarus-latest.osm.pbf.md5"),
+    osm("osm-lithuania","Литва","Lithuania","https://download.geofabrik.de/europe/lithuania/lithuania-latest.osm.pbf","https://download.geofabrik.de/europe/lithuania/","https://download.geofabrik.de/europe/lithuania/lithuania-latest.osm.pbf.md5"),
+    osm("osm-latvia","Латвия","Latvia","https://download.geofabrik.de/europe/latvia/latvia-latest.osm.pbf","https://download.geofabrik.de/europe/latvia/","https://download.geofabrik.de/europe/latvia/latvia-latest.osm.pbf.md5"),
+    osm("osm-estonia","Эстония","Estonia","https://download.geofabrik.de/europe/estonia/estonia-latest.osm.pbf","https://download.geofabrik.de/europe/estonia/","https://download.geofabrik.de/europe/estonia/estonia-latest.osm.pbf.md5"),
 ];
 
 pub(super) struct OnlineJobs { jobs:Mutex<HashMap<(String,String),Arc<Job>>>, permit:Arc<Semaphore> }
@@ -155,7 +207,15 @@ async fn run(s:&ProjectStore,key:&str,d:Dataset,jid:&str,j:&Job,rx:&mut watch::R
     let client=http_client()?;
     let pbf=d.kind=="osm_pbf";
     let dir=if pbf{Some(staging_dir(s,key)?)}else{None};
-    let limit=if let Some(dir)=&dir{remaining(dir)?.min(d.limit_bytes)}else{d.limit_bytes};
+    let limit=if let Some(dir)=&dir{remaining(dir)?.min(d.limit_bytes).min(free_budget(dir)?)}else{d.limit_bytes};
+    ensure!(limit>0,"disk reserve limit reached");
+    let project_dir=s.project(key,false)?.context("missing project")?;
+    if d.kind=="raster_zip" {
+        // Simultaneous input, expanded TIFF, compressed output, independent
+        // validation copy and final asset; protect both possible volumes.
+        require_disk(&std::env::temp_dir(),192*MIB)?;
+        require_disk(&project_dir,project_upload::RASTER_BYTES as u64)?;
+    }
     let expected=if pbf{Some(tokio::select!{_=rx.changed()=>return Ok(None),v=checksum(&client,d.checksum.context("missing checksum address")?)=>v?})}else{None};
     let mut res=tokio::select!{_=rx.changed()=>return Ok(None),r=client.get(d.url).send()=>r?}.error_for_status()?;
     ensure!(res.status()==reqwest::StatusCode::OK,"unexpected download response");
@@ -164,13 +224,20 @@ async fn run(s:&ProjectStore,key:&str,d:Dataset,jid:&str,j:&Job,rx:&mut watch::R
     let tmp=if let Some(dir)=&dir{Some(tempfile::NamedTempFile::new_in(dir)?)}else{None};
     let mut writer=if let Some(tmp)=&tmp{Some(tokio::fs::File::from_std(tmp.reopen()?))}else{None};
     let mut bytes=Vec::new(); let mut count=0u64;let mut sha=Sha256::new();let mut md5=Md5::new();
+    let mut next_disk_check=0u64;
     loop{
         let chunk=tokio::select!{_=rx.changed()=>return Ok(None),v=res.chunk()=>v?};
         let Some(chunk)=chunk else{break};
         count=count.checked_add(chunk.len() as u64).context("size overflow")?;
         ensure!(count<=limit,"download exceeds limit");
         sha.update(&chunk); if pbf{md5.update(&chunk);}
-        if let Some(writer)=&mut writer{writer.write_all(&chunk).await?;}else{bytes.extend_from_slice(&chunk);}
+        if let Some(writer)=&mut writer{
+            if count>=next_disk_check {
+                require_disk(dir.as_deref().context("missing staging directory")?,chunk.len() as u64+8*MIB)?;
+                next_disk_check=count.saturating_add(8*MIB);
+            }
+            writer.write_all(&chunk).await?;
+        }else{bytes.extend_from_slice(&chunk);}
         update(j,json!({"id":jid,"state":"running","dataset_id":d.id,"stage":"download","bytes":count,"total_bytes":total}));
     }
     ensure!(count>0&&total.is_none_or(|n|n==count),"incomplete download");
@@ -181,19 +248,30 @@ async fn run(s:&ProjectStore,key:&str,d:Dataset,jid:&str,j:&Job,rx:&mut watch::R
         ensure!(actual_sha==expected,"pinned SHA-256 mismatch"); true
     }else{false};
     if let Some(mut writer)=writer.take(){writer.flush().await?;writer.sync_all().await?;}
-    let prepared=if pbf{None}else{
+    let prepared=if pbf{None}else if d.kind=="raster_zip"{
+        ensure!(verified,"curated raster checksum must be verified before extraction");
+        require_disk(&std::env::temp_dir(),192*MIB)?;
+        let member=match d.id{"earth-shaded-relief"=>"SR_50M.tif","earth-gray-relief"=>"GRAY_50M_SR_W.tif",_=>anyhow::bail!("unknown curated raster")};
+        update(j,json!({"id":jid,"state":"running","dataset_id":d.id,"stage":"convert","bytes":count,"total_bytes":total}));
+        let result=tokio::select!{_=rx.changed()=>return Ok(None),v=project_upload::prepare_online_raster(&bytes,member)=>v?};
+        Some((Format::Geotiff,result))
+    }else{
         let normalized=normalize_earth(&bytes)?;
-        Some(tokio::select!{_=rx.changed()=>return Ok(None),v=project_upload::validate(Format::Geojson,normalized.into())=>v?})
+        let result=tokio::select!{_=rx.changed()=>return Ok(None),v=project_upload::validate(Format::Geojson,normalized.into())=>v?};
+        Some((Format::Geojson,result))
     };
     {
         let mut state=j.state.lock().map_err(|_|anyhow!("download state lock poisoned"))?;
         if *rx.borrow(){return Ok(None);}
         *state=json!({"id":jid,"state":"publishing","dataset_id":d.id,"stage":"publish","bytes":count,"total_bytes":total});
     }
-    let receipt=if let Some((bytes,meta))=prepared{
-        let path=Format::Geojson.asset_path(&format!("{}.geojson",d.id),&bytes);
+    let receipt=if let Some((format,(bytes,meta)))=prepared{
+        let extension=if format==Format::Geotiff{"tif"}else{"geojson"};
+        let path=format.asset_path(&format!("{}.{extension}",d.id),&bytes);
         let store=s.clone(); let key=key.to_owned();
         tokio::task::spawn_blocking(move||{
+            let p=store.project(&key,false)?.context("missing project")?;
+            require_disk(&p,bytes.len() as u64)?;
             let created=store.persist_upload(&key,&path,&bytes)?;
             Ok::<Value,anyhow::Error>(json!({"kind":"asset","asset":{"path":path,"size_bytes":bytes.len(),"created":created,"metadata":meta}}))
         }).await??
@@ -206,6 +284,7 @@ async fn run(s:&ProjectStore,key:&str,d:Dataset,jid:&str,j:&Job,rx:&mut watch::R
             let _guard=store.inner.writer.lock().map_err(|_|anyhow!("storage lock poisoned"))?;
             ensure!(store.read_active(&key)?.is_some(),"project no longer active");
             checked_dir(store.root()?,&dir)?;
+            require_disk(&dir,0)?;
             let target=dir.join(&file_name);
             // Never replace an existing extract (or accept an unverified one).
             tmp.persist_noclobber(&target).map_err(|_|anyhow!("staged extract already exists or could not be published"))?;
@@ -255,11 +334,19 @@ pub(super) async fn start(State(s):State<ProjectStore>,AxPath(key):AxPath<String
         let mut ids=HashSet::new();
         for d in DATASETS{
             assert!(ids.insert(d.id));
-            assert!(d.url.starts_with("https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/")||d.url.starts_with("https://download.geofabrik.de/"));
+            assert!(d.url.starts_with("https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/")||d.url.starts_with("https://download.geofabrik.de/")||d.url.starts_with("https://naturalearth.s3.amazonaws.com/50m_raster/"));
             assert!(d.limit_bytes<=PBF_LIMIT);
             if d.kind=="osm_pbf"{assert_eq!(d.checksum.unwrap(),format!("{}.md5",d.url));}
+            if d.kind=="raster_zip"{assert_eq!(d.checksum.unwrap().len(),64);assert!(d.limit_bytes<=16*1024*1024);}
         }
         assert!(serde_json::from_value::<Start>(json!({"dataset_id":"osm-monaco","url":"https://localhost"})).is_err());
+    }
+    #[test] fn reserve_is_bounded_and_reports_free_bytes(){
+        assert!((128*MIB..=65536*MIB).contains(&reserve_bytes()));
+        let tmp=tempfile::tempdir().unwrap();
+        #[cfg(any(unix,windows))]
+        assert!(available_bytes(tmp.path()).is_ok());
+        assert!(require_disk(tmp.path(),u64::MAX).is_err());
     }
     #[test] fn stage_receipt_and_digest_parser(){
         let sha="abcdef0123456789".repeat(4);

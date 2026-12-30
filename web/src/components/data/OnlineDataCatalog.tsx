@@ -3,7 +3,7 @@ import {Globe,Download} from 'lucide-react';
 import {useTranslation} from '../../i18n';
 import {getJson,postJson} from '../../api/client';
 import type {AssetRef} from '../../domain/project/projectEditDomain';
-type Dataset={id:string;title_ru:string;title_en:string;provider:string;kind:'geojson'|'osm_pbf';url:string;source_url:string;license:string;license_url:string;attribution:string;limit_bytes:number;checksum:string|null};
+type Dataset={id:string;title_ru:string;title_en:string;provider:string;kind:'geojson'|'osm_pbf'|'raster_zip';url:string;source_url:string;license:string;license_url:string;attribution:string;limit_bytes:number;checksum:string|null};
 type Receipt={kind:'asset';asset:AssetRef}|{kind:'osm_pbf';path:string;size_bytes:number};
 type Staged={dataset_id:string;path:string;sha256:string;size_bytes:number};
 type Job={id:string;dataset_id:string;state:'running'|'publishing'|'complete'|'failed'|'cancelled';stage?:string;bytes?:number;total_bytes?:number|null;error_code?:string;result?:{dataset:Dataset;receipt:Receipt;sha256:string;checksum_verified:boolean}};
@@ -44,16 +44,16 @@ export function OnlineDataCatalog({prefix,onReady}:{prefix:string;onReady:(asset
    <summary>{msg('Каталог источников и регионов','Sources and regions')}</summary>
    <div className="data-add-form">
     <label className="field">{msg('Набор данных','Dataset')}<select value={selected} disabled={busy||running||!items.length} onChange={e=>setSelected(e.target.value)}>
-     {['Natural Earth · 1:110m','Geofabrik / OpenStreetMap'].map(provider=><optgroup key={provider} label={provider}>{items.filter(d=>d.provider===provider).map(d=><option key={d.id} value={d.id}>{ru?d.title_ru:d.title_en}</option>)}</optgroup>)}
+     {[...new Set(items.map(item=>item.provider))].map(provider=><optgroup key={provider} label={provider}>{items.filter(d=>d.provider===provider).map(d=><option key={d.id} value={d.id}>{ru?d.title_ru:d.title_en}</option>)}</optgroup>)}
     </select></label>
     {dataset&&<div className="small muted">
-     <p>{dataset.kind==='osm_pbf'?'OSM PBF':'GeoJSON'} · {msg('Лимит','Limit')} {mib(dataset.limit_bytes)} · <a href={dataset.license_url} target="_blank" rel="noreferrer">{dataset.license}</a></p>
+     <p>{dataset.kind==='osm_pbf'?'OSM PBF':dataset.kind==='raster_zip'?'GeoTIFF · 4096 × 2048':'GeoJSON'} · {msg('Лимит','Limit')} {mib(dataset.limit_bytes)} · <a href={dataset.license_url} target="_blank" rel="noreferrer">{dataset.license}</a></p>
      <p>{dataset.attribution} · <a href={dataset.source_url} target="_blank" rel="noreferrer">{msg('Страница источника','Source page')}</a> · <a href={dataset.url} target="_blank" rel="noreferrer">{msg('Файл','File')}</a></p>
-     <p>{dataset.kind==='osm_pbf'?msg('Скачивание полного регионального PBF для существующего импорта PostGIS. Активные данные не изменяются автоматически.','Download the regional OSM extract for the existing PostGIS importer. Active data is not automatically replaced.'):msg('После проверки данные появятся в библиотеке проекта, затем их можно подключить к карте.','After verification, the dataset appears in the project library and can be added to the map.')}</p>
+     <p>{dataset.kind==='osm_pbf'?msg('Скачивание полного регионального PBF для существующего импорта PostGIS. Активные данные не изменяются автоматически.','Download the regional OSM extract for the existing PostGIS importer. Active data is not automatically replaced.'):dataset.kind==='raster_zip'?msg('Геопривязанный обзорный растр автоматически преобразуется в GeoTIFF 4096 × 2048. Это визуальная подложка, не цифровая модель высот.','Georeferenced overview automatically converted to 4096 × 2048 GeoTIFF. Visual backdrop, not an elevation model.'):msg('После проверки данные появятся в библиотеке проекта, затем их можно подключить к карте.','After verification, the dataset appears in the project library and can be added to the map.')}</p>
     </div>}
     <button className="secondary wide" type="button" disabled={!dataset||busy||running} onClick={()=>void start()}><Download size={16}/> {msg('Скачать в проект','Download to project')}</button>
     {running&&<div role="status" className="small muted">
-     {cancelRequested?msg('Отменяем…','Cancelling…'):job?.state==='publishing'?msg('Проверено, сохраняем…','Verified, publishing…'):msg('Загружаем…','Downloading…')}
+     {cancelRequested?msg('Отменяем…','Cancelling…'):job?.state==='publishing'?msg('Проверено, сохраняем…','Verified, publishing…'):job?.stage==='convert'?msg('Подготавливаем обзорный GeoTIFF…','Preparing overview GeoTIFF…'):msg('Загружаем…','Downloading…')}
      {job?.bytes!==undefined&&<> · {mib(job.bytes)}{job.total_bytes!=null&&' / '+mib(job.total_bytes)}</>}
      <progress style={{width:'100%'}} value={job?.total_bytes!=null?job.bytes:undefined} max={job?.total_bytes??undefined}/>
      {job?.state==='running'&&<button type="button" className="secondary" disabled={cancelRequested} onClick={()=>void cancel()}>{msg('Отменить','Cancel')}</button>}
@@ -66,7 +66,7 @@ export function OnlineDataCatalog({prefix,onReady}:{prefix:string;onReady:(asset
       <p>{msg('PBF сохранён относительно папки проектов сервера. Для импорта укажите путь к этому файлу в OSM_PBF и сумму в OSM_SHA256 (см. examples/README.md), затем запустите явный региональный импорт.','PBF saved relative to the project root on the server. Set OSM_PBF to this file and OSM_SHA256 to the checksum (see examples/README.md), then run the explicit regional import.')}</p>
       <code style={{overflowWrap:'anywhere'}}>{receipt.path}</code>
      </>}
-     <details><summary>SHA-256</summary><code style={{overflowWrap:'anywhere'}}>{job.result?.sha256}</code></details>
+     <details><summary>{msg('SHA-256 источника','Source SHA-256')}</summary><code style={{overflowWrap:'anywhere'}}>{job.result?.sha256}</code></details>
     </div>}
     {error&&<p role="alert" className="notice warning">{error}{running&&<button type="button" className="secondary" onClick={()=>void refresh()}>{msg('Обновить статус','Refresh status')}</button>}</p>}
     {staged.length>0&&<details><summary>{msg('Ранее скачанные PBF','Previously downloaded PBF')} · {staged.length}</summary>{staged.filter(v=>receipt?.kind!=='osm_pbf'||receipt.path!==v.path).map(v=><div key={v.path} className="small muted"><p>{items.find(d=>d.id===v.dataset_id)?.[ru?'title_ru':'title_en']??v.dataset_id} · {mib(v.size_bytes)}</p><code style={{overflowWrap:'anywhere'}}>{v.path}</code><details><summary>OSM_SHA256</summary><code style={{overflowWrap:'anywhere'}}>{v.sha256}</code></details></div>)}<p className="small muted">{msg('Контрольная сумма из имени файла будет перепроверена импортером.','The importer rechecks the checksum from the file name.')}</p></details>}

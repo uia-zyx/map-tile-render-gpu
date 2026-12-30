@@ -658,6 +658,24 @@ async fn normalize_mbtiles(data: axum::body::Bytes) -> Result<(axum::body::Bytes
         format: format.into(), bounds_wgs84: bounds,
     }))
 }
+/// Convert a provider SHA-256-verified Natural Earth archive, not arbitrary
+/// user ZIP files. Output still passes the ordinary GeoTIFF validator.
+pub(super) async fn prepare_online_raster(archive: &[u8], member: &str) -> Result<(axum::body::Bytes,DatasetMetadata)> {
+    ensure!(matches!(member,"SR_50M.tif"|"GRAY_50M_SR_W.tif"),"unknown curated raster");
+    ensure!(!archive.is_empty()&&archive.len()<=16*1024*1024,"raster archive exceeds limit");
+    let temp=tempfile::tempdir()?;
+    let input=temp.path().join("download.zip");
+    let output=temp.path().join("overview.tif");
+    tokio::fs::write(&input,archive).await?;
+    let mut command=gpkg_command(temp.path(),true);
+    command.arg(format!("{PROCESS_LIMITS}{}",include_str!("online_raster.py")))
+        .arg(&input).arg(member).arg(&output);
+    gpkg_output(&mut command,1024).await?;
+    let meta=tokio::fs::symlink_metadata(&output).await?;
+    ensure!(meta.is_file()&&meta.len()>0&&meta.len()<=RASTER_BYTES as u64,"raster output exceeds native limit");
+    let bytes=tokio::fs::read(&output).await?;
+    validate(Format::Geotiff,bytes.into()).await
+}
 pub(crate) async fn validate(format:Format,data:axum::body::Bytes)->Result<(axum::body::Bytes,DatasetMetadata)>{
     validate_selected(format,data,None).await
 }

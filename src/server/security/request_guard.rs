@@ -267,6 +267,9 @@ impl RequestPolicy {
                 || path == "/wmts" || path == "/ogc" || path.starts_with("/ogc/")
                 || (path.starts_with("/api/projects/") && (path.ends_with("/wmts") || path.ends_with("/ogc") || path.contains("/ogc/")))
                 || (path.starts_with("/api/projects/") && path.ends_with("/wms"))
+                // Catalog and job GETs expose local project download receipts,
+                // not only the public provider list.
+                || (path.starts_with("/api/projects/") && path.contains("/assets/online"))
                 || path.starts_with("/mvt/")
                 || (!read
                     && (*req.method() != Method::POST || !is_root_composite_preview(path)))
@@ -403,6 +406,9 @@ mod tests {
             (Method::POST, "/patterns", false),
             (Method::PUT, "/api/projects/demo", false),
             (Method::POST, "/api/projects/demo/assets/import", false),
+            (Method::GET, "/api/projects/demo/assets/online", false),
+            (Method::HEAD, "/api/projects/demo/assets/online", false),
+            (Method::GET, "/api/projects/demo/assets/online/online-0000000000000001", false),
             (Method::POST, "/api/projects/demo/assets/online", false),
             (Method::DELETE, "/api/projects/demo/assets/online/online-0000000000000001", false),
             (Method::POST, "/exports/xyz", false),
