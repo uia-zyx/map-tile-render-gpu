@@ -510,7 +510,19 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   }
   if measured{match group_for_profile(m,fields,filter,projection,source_policy,true){Ok(group)=>measured_built.push((group,vec![(idx,None)])),Err(_)=>plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_or_measured_profile_unsupported"})};}else{let visibility=if managed.is_some()&&(!exact_points||narrow_points&&(l.cfg.min_zoom..=l.cfg.max_zoom).all(|z|l.cfg.style.query_padding_for_zoom(z)<=64.)){project_source_visibility_mask(app,idx,req.cache_maxzoom,mask_profile)}else{all_physical_zooms(req.cache_maxzoom)};eligible.push(Eligible{idx,m:m.clone(),fields,projection,policy:source_policy,filter,exact_points,point_domain,visibility,cap:req.cache_maxzoom,request_mask:(group_shards&&exact_points&&visibility==all_physical_zooms(req.cache_maxzoom)).then(||source_visibility_mask(l,req.cache_maxzoom))});}
  }
- let mut built=if managed.is_some(){coalesce_managed(eligible)?}else{
+ let mut built=if managed.is_some()&&std::env::var("MAP_TEGOLA_BENCH_LAYER_SHARDS").as_deref()==Ok("1"){
+  // BENCHMARK BRANCH ONLY: preserve each managed leaf's exact source
+  // predicate, projection, visibility and point profile, but prohibit
+  // sharing a physical group even for equal source contracts. This isolates
+  // per-layer PBF file layout; normal builds never set this flag.
+  ensure!(group_shards,"benchmark per-leaf layout requires group shards");
+  eligible.into_iter().map(|v|{
+   let idx=v.idx;let (mut group,bindings)=Cluster::new(v)?.finish()?;
+   let identity=json!({"query":group.id,"benchmark_leaf":app.layers[idx].cfg.id});
+   let id=format!("q_{}",&digest(&identity)?[..24]);group.name=format!("l_{}",hex(id.as_bytes()));group.id=id;
+   Ok((group,bindings))
+  }).collect::<Result<Vec<_>>>()?
+ }else if managed.is_some(){coalesce_managed(eligible)?}else{
   // External permissions are per leaf, not implicitly widened to a union.
   eligible.into_iter().map(|v|Ok((group_for(&v.m,v.fields,v.filter,v.projection,v.policy)?,vec![(v.idx,None)]))).collect::<Result<Vec<_>>>()?
  };

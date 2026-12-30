@@ -1,0 +1,111 @@
+name: Real Tegola aggregate versus physical-group versus per-layer cache benchmark
+on:
+  push:
+    branches: ['validation/tegola-cache-layout-bench-20261230']
+    paths: ['.github/workflows/tegola-cache-layout-bench.yml','tests/tegola_cache_layout_bench.py','tests/tegola_cache_layout_compare.py','src/server/project_services/tegola_compile.rs']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  real-layouts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
+      - name: Exact previously verified public Geofabrik artifact (ODbL)
+        shell: bash
+        env:
+          GH_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/caucasus-source" "$RUNNER_TEMP/cache-layout-result"
+          dir="$RUNNER_TEMP/caucasus-source"
+          curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 20 --retry 4 --retry-all-errors --max-time 300 --max-filesize 150000000 -H "Authorization: Bearer $GH_ARTIFACT_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/18214897488/zip" -o "$dir/source.zip"
+          echo "4c6fe53bffb43f8a39bc49e853a2c16913813ea645e609fe1cf5282911a8060e  $dir/source.zip" | sha256sum -c
+          python3 - "$dir" <<'PY'
+          import hashlib,pathlib,sys,zipfile
+          root=pathlib.Path(sys.argv[1]);sha=hashlib.sha256();md5=hashlib.md5()
+          with zipfile.ZipFile(root/'source.zip') as archive:
+              item=archive.getinfo('region.osm.pbf');assert item.file_size==130332838
+              with archive.open(item) as source,(root/'region.osm.pbf').open('wb') as out:
+                  while chunk:=source.read(1024*1024):sha.update(chunk);md5.update(chunk);out.write(chunk)
+          assert sha.hexdigest()=='88e6a4be6c4545b357bb5be662a4ecf6df9c886c52ae39bc6aa2938c5c85b9b0'
+          assert md5.hexdigest()=='6156c2f84bee80193ef752e6fa86bd2a'
+          (root/'source.zip').unlink()
+          print('CACHE_LAYOUT_EXACT_SOURCE',sha.hexdigest(),md5.hexdigest())
+          PY
+      - name: Same real PostgreSQL source and same renderer build, balanced cache layouts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd examples
+          export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
+          export COMPOSE_PROJECT_NAME="caucasus-layout-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export OSM_PBF="$RUNNER_TEMP/caucasus-source/region.osm.pbf" DEM_MODE=off OSM_CACHE_MB=512 OSM_THREADS=2
+          export OSM_SHA256=88e6a4be6c4545b357bb5be662a4ecf6df9c886c52ae39bc6aa2938c5c85b9b0
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          echo "::add-mask::$MAP_READER_PASSWORD"
+          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18084 IMPORT_MODE=auto MAP_LOG_LEVEL=debug MAP_LOG_FORMAT=json
+          export MAP_DISK_TILE_CACHE_MODE=off MAP_EXAMPLE_SEED_PRESETS=0
+          unset MAP_TEGOLA_PROJECT_AGGREGATE_ADMISSION MAP_TEGOLA_GROUP_CACHE MAP_TEGOLA_BENCH_LAYER_SHARDS
+          trap 'docker compose --project-directory . -f import/compose.yml logs --tail=80 db importer || true; docker compose --profile "*" down -v || true' EXIT
+          docker compose --project-directory . -f import/compose.yml build importer
+          docker compose build renderer
+          docker compose --project-directory . -f import/compose.yml up -d --wait db
+          docker compose --project-directory . -f import/compose.yml run --rm -T importer
+          generation="$(cat store/generations/active)"
+          test -n "$generation"
+          cp "store/generations/$generation/manifest.json" "$RUNNER_TEMP/cache-layout-result/import-manifest.json"
+          docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET shared_preload_libraries='pg_stat_statements'"
+          docker compose restart db
+          for i in {1..120}; do docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres -d regional >/dev/null && break; sleep 1; done
+          docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'
+          ready() {
+            for i in {1..300}; do curl -fsS localhost:18084/healthz >/dev/null && return 0; sleep 2; done
+            curl -fsS localhost:18084/healthz >/dev/null
+          }
+          mvtcalls() { docker compose exec -T db psql -XqAt -U postgres -d regional -c "SELECT coalesce(sum(calls),0) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='region_reader') AND query ILIKE '%ST_AsMVT(%'"; }
+          result="$RUNNER_TEMP/cache-layout-result"
+          bad=0
+          # Balanced order; same actual warm PostgreSQL buffer pool. Never
+          # flush kernel/DB caches or claim equal physical disk cold starts.
+          for round in 1 2; do
+            if [ "$round" = 1 ]; then order="aggregate group layer"; else order="layer group aggregate"; fi
+            for mode in $order; do
+              out="$result/$round-$mode";mkdir -p "$out"
+              store="$RUNNER_TEMP/cache-layout-store/$round-$mode"
+              mkdir -p "$store/projects" "$store/cache" "$store/symbols"
+              export MAP_PROJECTS_HOST_DIR="$store/projects" MAP_CACHE_HOST_DIR="$store/cache" MAP_SYMBOLS_HOST_DIR="$store/symbols"
+              case "$mode" in aggregate) shards=0;perleaf=0;; group) shards=1;perleaf=0;; layer) shards=1;perleaf=1;; esac
+              cat > compose.override.yml <<EOF
+          services:
+            renderer:
+              environment:
+                MAP_TEGOLA_GROUP_CACHE: "$shards"
+                MAP_TEGOLA_BENCH_LAYER_SHARDS: "$perleaf"
+                MAP_DISK_TILE_CACHE_MODE: "off"
+          EOF
+              before="$(mvtcalls)";begin="$(date +%s%N)"
+              if docker compose up -d --no-deps --force-recreate renderer && ready; then
+                elapsed=$(( ($(date +%s%N)-begin)/1000000 ));after="$(mvtcalls)"
+                printf '{"startup_ms":%s,"startup_sql_mvt":%s}\n' "$elapsed" "$((after-before))" > "$out/startup.json"
+                if /usr/bin/python3 ../tests/tegola_cache_layout_bench.py http://localhost:18084 "$out" "$mode" "$round" initial &&
+                   docker compose restart renderer && ready &&
+                   /usr/bin/python3 ../tests/tegola_cache_layout_bench.py http://localhost:18084 "$out" "$mode" "$round" restart &&
+                   /usr/bin/python3 ../tests/tegola_cache_layout_bench.py http://localhost:18084 "$out" "$mode" "$round" mutation; then
+                  echo "CACHE_LAYOUT_MODE_PASS $round $mode"
+                else echo "CACHE_LAYOUT_MODE_FAILED $round $mode";bad=1;fi
+              else echo "CACHE_LAYOUT_STARTUP_FAILED $round $mode";bad=1;fi
+              docker compose logs --no-color renderer > "$out/renderer.log" || true
+              docker compose stop renderer || true
+            done
+          done
+          /usr/bin/python3 ../tests/tegola_cache_layout_compare.py "$result" || bad=1
+          test "$bad" = 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: real-cache-layout-benchmark
+          path: ${{ runner.temp }}/cache-layout-result
