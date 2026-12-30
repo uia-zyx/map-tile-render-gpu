@@ -5,6 +5,7 @@ unsupported layers. Calls prepare/activate only for saved fixture projects.
 Physical cap 22 preserves the finest supported grid; logical region 14.
 """
 import hashlib,json,math,re,subprocess,urllib.error,urllib.parse,urllib.request
+from pathlib import Path
 
 class RegionalGate:
     def __init__(self, base):
@@ -19,7 +20,14 @@ class RegionalGate:
     @staticmethod
     def db(sql):
         # Only the disposable regional CI role/database. No real user DB.
-        return subprocess.check_output(['docker','compose','exec','-T','db','psql','-XqAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','regional','-c',sql],text=True).strip()
+        examples=Path(__file__).resolve().parents[1]
+        compose=['docker','compose']
+        # Full-region CI uses the explicit .env + .env.local compose
+        # project; other regional gates export the project in their env.
+        if (examples/'.env.local').is_file():
+            if (examples/'.env').is_file():compose+=['--env-file','.env']
+            compose+=['--env-file','.env.local']
+        return subprocess.check_output(compose+['exec','-T','db','psql','-XqAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','regional','-c',sql],text=True,cwd=examples).strip()
     def query_counts(self):
         q="""SELECT json_build_object('mvt',coalesce(sum(calls) FILTER (WHERE query ILIKE '%ST_AsMVT(%'),0),'direct',coalesce(sum(calls) FILTER (WHERE query ~ 'WITH search AS (NOT )?MATERIALIZED'),0)) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='region_reader')"""
         return json.loads(self.db(q))
@@ -81,7 +89,7 @@ class RegionalGate:
             assert visible and all(v in {l['id'] for l in layers} for v in visible)
             query=urllib.parse.urlencode(dict(layers=','.join(visible),renderer='cpu',priorities=','.join(map(str,range(len(visible)))),buffer=4))
             png_url=prefix+f'/composite/{z}/{x}/{y}.png?'+query
-            h,png=self.request(png_url);assert png.startswith(b'\\x89PNG\\r\\n\\x1a\\n') and h.get('X-Map-Partial')!='true'
+            h,png=self.request(png_url);assert png.startswith(bytes.fromhex('89504e470d0a1a0a')) and h.get('X-Map-Partial')!='true',(prefix,png[:16].hex(),h.get('Content-Type'),h.get('X-Map-Partial'))
             filled=self.query_counts();h2,second=self.request(png_url);assert png==second and self.query_counts()==filled,(prefix,'warm full native PNG changed or performed SQL')
             assert filled['direct']==before['direct'],(prefix,before,filled)
             print('TEGOLA_REGIONAL_READY_NATIVE',prefix,revision,plan['map'],'complete visible PNG bytes',len(png),'sha256',hashlib.sha256(png).hexdigest(),'cold source calls',filled['mvt']-before['mvt'],'direct SQL0, repeat SQL0, private PBF denied',flush=True)
