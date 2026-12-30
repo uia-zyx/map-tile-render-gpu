@@ -215,8 +215,9 @@ pub(in crate::server) fn original_source_anchor(target:Tile,cap:u8,bbox:[f64;4])
     }
     anyhow::bail!("Tegola encoded parent does not cover this style search buffer")
 }
-fn source_coverage_bbox(target:Tile,bbox:[f64;4],style:&Style,kind:map_tile_render_gpu::mvt_decode::MvtGeometryKind)->[f64;4]{
-    if !target.is_metatile()&&regular_geometry_coverage_supported(style,kind,target.z)
+fn source_coverage_bbox(target:Tile,bbox:[f64;4],style:&Style,kind:map_tile_render_gpu::mvt_decode::MvtGeometryKind,source_simplification:bool)->[f64;4]{
+    if !target.is_metatile()&&(regular_geometry_coverage_supported(style,kind,target.z)
+      ||super::live_projects::tegola_compile::scheduled_geometry_only(style,kind,target.z,source_simplification))
       &&bbox==super::source_cache::saved_composite_bbox(style,target){
         target.lonlat_bounds(style.query_padding_for_zoom(target.z))
     }else{bbox}
@@ -322,7 +323,7 @@ impl Runtime{
         let anchor=shared_physical_anchor(target,self.cache.maxzoom())?;
         let coverage=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
         let plain=server_mask_paint_style(app,idx,style,self.mask_profile)?;
-        let bbox=if style.spatial_mask.is_some()&&bbox==super::source_cache::saved_composite_bbox(style,target){source_coverage_bbox(target,super::source_cache::saved_composite_bbox(&plain,target),&plain,kind)}else{source_coverage_bbox(target,bbox,style,kind)};
+        let bbox=if style.spatial_mask.is_some()&&bbox==super::source_cache::saved_composite_bbox(style,target){source_coverage_bbox(target,super::source_cache::saved_composite_bbox(&plain,target),&plain,kind,self.zoom_policies.contains_key(&idx))}else{source_coverage_bbox(target,bbox,style,kind,self.zoom_policies.contains_key(&idx))};
         ensure!(bbox[0]>=coverage[0]&&bbox[1]>=coverage[1]&&bbox[2]<=coverage[2]&&bbox[3]<=coverage[3],"Tegola encoded parent does not cover this style search buffer");
         Ok((spec,anchor))
     }
@@ -615,15 +616,27 @@ mod coverage_tests{
   let target=Tile::new(22,1280131,1280131).unwrap();
   let style:Style=serde_json::from_value(serde_json::json!({"generalize":false,"fill":[0.7,0.2,0.5,1],"stroke":[0,0,0,0],"width":0,"point":[0,0,0,0],"radius":0})).unwrap();
   let shared=super::super::source_cache::saved_composite_bbox(&style,target);
-  let exact=source_coverage_bbox(target,shared,&style,MvtGeometryKind::Polygon);
+  let exact=source_coverage_bbox(target,shared,&style,MvtGeometryKind::Polygon,false);
   assert_eq!(exact,target.lonlat_bounds(style.query_padding_for_zoom(22)));
   let cap=target.lonlat_bounds(sources::MVT_BUFFER_PX);
   let inside=|b:[f64;4]|b[0]>=cap[0]&&b[1]>=cap[1]&&b[2]<=cap[2]&&b[3]<=cap[3];
   assert!(!inside(shared)&&inside(exact));
-  assert_eq!(source_coverage_bbox(target,shared,&style,MvtGeometryKind::Point),shared);
-  let user=target.lonlat_bounds(100.);assert_eq!(source_coverage_bbox(target,user,&style,MvtGeometryKind::Polygon),user);
-  let expanded=Tile::metatile(22,1280130,1280130,2).unwrap();let b=super::super::source_cache::saved_composite_bbox(&style,expanded);assert_eq!(source_coverage_bbox(expanded,b,&style,MvtGeometryKind::Polygon),b);
-  let mut complex=style.clone();complex.generalize=true;assert_eq!(source_coverage_bbox(target,shared,&complex,MvtGeometryKind::Polygon),shared);
+  assert_eq!(source_coverage_bbox(target,shared,&style,MvtGeometryKind::Point,false),shared);
+  let user=target.lonlat_bounds(100.);assert_eq!(source_coverage_bbox(target,user,&style,MvtGeometryKind::Polygon,false),user);
+  let expanded=Tile::metatile(22,1280130,1280130,2).unwrap();let b=super::super::source_cache::saved_composite_bbox(&style,expanded);assert_eq!(source_coverage_bbox(expanded,b,&style,MvtGeometryKind::Polygon,false),b);
+  let mut complex=style.clone();complex.generalize=true;assert_eq!(source_coverage_bbox(target,shared,&complex,MvtGeometryKind::Polygon,false),shared);
+  // An attested source simplification is a per-XYZ source policy. A
+  // homogeneous polygon scene with inactive labels has no shared
+  // candidates, even when native generalize/feature rules are enabled.
+  assert_eq!(source_coverage_bbox(target,shared,&complex,MvtGeometryKind::Polygon,true),target.lonlat_bounds(complex.query_padding_for_zoom(22)));
+  assert_eq!(source_coverage_bbox(target,shared,&complex,MvtGeometryKind::Point,true),shared);
+  let mut labeled=complex.clone();labeled.label=Some(serde_json::from_value(serde_json::json!({"field":"name","placement":"auto"})).unwrap());
+  assert!(labeled.label.as_ref().unwrap().active(22));
+  let label_bounds=super::super::source_cache::saved_composite_bbox(&labeled,target);
+  assert_eq!(source_coverage_bbox(target,label_bounds,&labeled,MvtGeometryKind::Polygon,true),label_bounds);
+  assert_eq!(source_coverage_bbox(target,user,&complex,MvtGeometryKind::Polygon,true),user);
+  let b=super::super::source_cache::saved_composite_bbox(&complex,expanded);
+  assert_eq!(source_coverage_bbox(expanded,b,&complex,MvtGeometryKind::Polygon,true),b);
  }
  #[test]fn measured_split_keeps_detail_and_bounded_distinct_request_keys(){
   let target=Tile::new(22,1280255,1280128).unwrap();
