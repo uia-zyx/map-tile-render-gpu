@@ -44,7 +44,7 @@ def run():
     mvt=[x for x in nodes if x.get('Subplan Name')=='CTE page_mvt']
     bounds=[x for x in nodes if x.get('Subplan Name')=='CTE page_bounds']
     assert len(raw)==len(mvt)==len(bounds)==1 and raw[0]['Actual Rows']==20424
-    assert mvt[0]['Actual Loops']==bounds[0]['Actual Loops']==1 and mvt[0]['Actual Rows']>1,report
+    assert mvt[0]['Actual Loops']==bounds[0]['Actual Loops']==1 and 1<mvt[0]['Actual Rows']<=64,report
     assert report['Execution Time']<10000,report
     OUT.mkdir(parents=True,exist_ok=True);(OUT/'dense-compiled-page-plan.json').write_text(json.dumps(report,indent=2))
     print('TEGOLA_PAGE_SQL_PLAN_PASS actual compiler 20424 complete lines, pages',mvt[0]['Actual Rows'],'MVT aggregate loops1, SQL ms',report['Execution Time'],flush=True)
