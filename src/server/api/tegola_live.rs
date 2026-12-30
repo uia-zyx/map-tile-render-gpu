@@ -828,6 +828,111 @@ fn viewer_allowed(rt:&Runtime)->ApiResult<()>{
         return Err(ApiError(StatusCode::FORBIDDEN,"public vector viewer does not expose projected source attributes".into()));
     }Ok(())
 }
+/// Operator-only portable export of the same verified source bytes as the
+/// MapLibre producer. Exact coordinate and measure scalar transports are
+/// removed. Original geometry can be clipped and encoded explicitly using
+/// the existing native MVT encoder; never emit synthetic WKB packet points.
+fn archive_membership_authorized<'a>(declared:Option<BTreeSet<&'a str>>,current:Vec<Option<&'a str>>)->bool{
+    if current.is_empty(){return false}
+    match declared{
+        Some(declared)=>current.iter().all(Option::is_some)&&current.into_iter().flatten().collect::<BTreeSet<_>>()==declared,
+        None=>current.iter().all(Option::is_none),
+    }
+}
+#[cfg(test)]
+#[test]
+fn archive_memberships_must_match_current_bindings(){
+    let declared=||Some(BTreeSet::from(["old","retained"]));
+    assert!(archive_membership_authorized(declared(),vec![Some("old"),Some("retained"),Some("retained")]));
+    assert!(!archive_membership_authorized(declared(),vec![Some("retained")]));
+    assert!(!archive_membership_authorized(declared(),vec![Some("retained"),Some("old"),Some("new")]));
+    assert!(!archive_membership_authorized(declared(),vec![Some("retained"),None]));
+    assert!(!archive_membership_authorized(None,vec![]));
+    assert!(archive_membership_authorized(None,vec![None,None]));
+    assert!(!archive_membership_authorized(None,vec![Some("retained")]));
+}
+pub(super) fn mbtiles_profile(app:&App,revision:&str,lo:u8,hi:u8,allow_subset:bool)->Result<(Value,BTreeSet<String>)>{
+    ensure!(!super::request_guard::public_viewer_enabled()&&super::mvt::enabled(),"vector export disabled");
+    let rt=app.tegola.as_ref().context("activate a Tegola generation first")?;
+    ensure!(rt.active.preview_binding.is_none()&&rt.active.style_revision==revision&&lo<=hi&&hi<=rt.maxzoom(),"saved Tegola generation or physical zoom changed");
+    rt.verify(app)?;
+    let needed=rt.bindings.iter().filter(|(idx,_)|(lo..=hi).any(|z|source_visibility_mask(&app.layers[**idx],rt.maxzoom())&(1u32<<z)!=0)).map(|(_,l)|l.source_layer.clone()).collect::<BTreeSet<_>>();
+    let original_encode=super::native_mvt::available()&&!allow_subset;
+    // A paint/subset rebind may retain immutable cache groups and member
+    // rows belonging to deleted logical leaves. A portable archive is data
+    // disclosure, not native per-member rendering: prove that every group
+    // and every member is still authorized by the current saved binding.
+    let bound=rt.bindings.values().map(|leaf|leaf.source_layer.clone()).collect::<BTreeSet<_>>();
+    let authorized=|name:&str|->bool{
+        if !bound.contains(name){return false}
+        let current=rt.bindings.values().filter(|l|l.source_layer==name).map(|l|l.member.as_deref()).collect::<Vec<_>>();
+        let declared=rt.cache.memberships(name).map(|m|m.keys().map(String::as_str).collect::<BTreeSet<_>>());
+        archive_membership_authorized(declared,current)
+    };
+    let groups=rt.cache.specs().iter().filter(|s|authorized(&s.layer.name)&&(needed.contains(&s.layer.name)||!rt.cache.group_shards_enabled())&&(rt.cache.original_geometry_source(&s.layer.name).is_none()||original_encode)).map(|s|s.layer.name.clone()).collect::<BTreeSet<_>>();
+    ensure!(!groups.is_empty(),"no authorized portable MVT source groups at these zooms");
+    // Monolithic publication always carries all manifest groups; the archive
+    // must not expose a deleted/unbound member, group or private WKB packet.
+    ensure!(rt.cache.group_shards_enabled()||rt.cache.specs().iter().all(|s|groups.contains(&s.layer.name)&&rt.cache.original_geometry_source(&s.layer.name).is_none()),"legacy aggregate has unbound, unauthorized or private source groups; regenerate before export");
+    let excluded=rt.bindings.iter().filter(|(_,l)|needed.contains(&l.source_layer)&&!groups.contains(&l.source_layer)).map(|(idx,_)|app.layers[*idx].cfg.id.clone()).collect::<Vec<_>>();
+    ensure!(excluded.is_empty()||allow_subset,"retained source membership or native MVT clipping unavailable; regenerate authorized groups, install GEOS, or choose explicit subset export");
+    let converted=groups.iter().filter(|name|rt.cache.original_geometry_source(name).is_some()).cloned().collect::<Vec<_>>();
+    let vector_layers=rt.cache.specs().iter().filter(|s|groups.contains(&s.layer.name)).map(|s|{
+        let mut fields=s.layer.fields.clone();
+        fields.remove(map_tile_render_gpu::mvt_decode::NATIVE_MEASURE_FIELD);
+        fields.remove(map_tile_render_gpu::mvt_decode::NATIVE_POINT_COORDINATE_FIELD);
+        fields.remove("__rms_full_geometry");
+        serde_json::json!({"id":s.layer.name,"fields":fields,"minzoom":lo,"maxzoom":hi})
+    }).collect::<Vec<_>>();
+    ensure!(vector_layers.len()<=64,"MBTiles layer budget exceeded");
+    let profile=serde_json::json!({"map":rt.active.map,"revision":revision,"data_revision":rt.active.data_revision,"vector_layers":vector_layers,"omitted_layers":excluded,"native_lossless":false,"maplibre_style_compatible":!rt.maplibre_unsupported,"converted_original_groups":converted});
+    Ok((profile,groups))
+}
+pub(super) async fn mbtiles_bytes(app:&Shared,t:Tile,groups:&BTreeSet<String>)->Result<Vec<u8>>{
+    let rt=app.tegola.as_ref().context("Tegola generation unavailable")?;
+    rt.verify(app)?;
+    let bytes=if rt.cache.group_shards_enabled(){
+        let selected=rt.public_groups(app,t.z).intersection(groups).cloned().collect::<BTreeSet<_>>();
+        if selected.is_empty(){Vec::new()}else{rt.acquire_selected(app,t,Some(&selected)).await?.into_encoded().bytes}
+    }else{rt.acquire(app,t).await?.into_encoded().bytes};
+    rt.verify(app)?;
+    let portable=if bytes.is_empty(){bytes}else{tokio::task::spawn_blocking(move||map_tile_render_gpu::mvt_decode::portable_cache_mvt(&bytes)).await??};
+    let originals=rt.bindings.iter().filter(|(idx,leaf)|groups.contains(&leaf.source_layer)&&rt.cache.original_geometry_source(&leaf.source_layer).is_some()&&source_visibility_mask(&app.layers[**idx],rt.cache.maxzoom())&(1u32<<t.z)!=0).map(|(_,leaf)|leaf.source_layer.clone()).collect::<BTreeSet<_>>();
+    if originals.is_empty(){return Ok(portable)}
+    // Decode the ordinary subset, then append converted full geometry
+    // groups. Work in a request-local bounded encoder, not another cache,
+    // database query, public HTTP path or style-dependent name mapping.
+    use geozero::mvt::{Message,Tile as MvtTile};
+    let mut output=if portable.is_empty(){Vec::new()}else{
+        let mut raw=Vec::new();
+        flate2::read::GzDecoder::new(portable.as_slice()).take((8*1024*1024+1) as u64).read_to_end(&mut raw)?;
+        ensure!(raw.len()<=8*1024*1024,"portable MVT expanded budget");
+        MvtTile::decode(raw.as_slice())?.layers
+    };
+    let bbox=t.lonlat_bounds(sources::MVT_BUFFER_PX);
+    let mut budget=super::native_mvt::Budget::default();
+    let deadline=Instant::now()+Duration::from_secs(60);
+    for name in originals{
+        ensure!(Instant::now()<deadline,"portable MVT conversion deadline exceeded");
+        let memo=RequestMemo::default();
+        let parent=rt.prepare_native_groups(app,t,t,&name,None,bbox,&memo).await?;
+        let source=parent.layers.get(&name).context("verified original MVT source group missing")?.json.clone();
+        let fields=rt.cache.specs().iter().find(|s|s.layer.name==name).context("missing original group fields")?.layer.fields.keys().filter(|k|k.as_str()!="__rms_full_geometry").cloned().collect::<Vec<_>>();
+        let (encoded,next)=tokio::task::spawn_blocking(move||->Result<_>{
+            let scene=Scene::new((*source).clone())?;
+            let style=Style{generalize:false,..Default::default()};
+            let geometry=scene.mvt_geometry_projected(t,&style,&fields)?;
+            let encoded=super::native_mvt::encode_layer(&name,t,geometry,&mut budget,deadline)?;
+            Ok((encoded,budget))
+        }).await??;
+        output.push(encoded);budget=next;
+        rt.verify(app)?;
+    }
+    let raw=super::native_mvt::encode_tile(output)?;
+    let result=map_tile_render_gpu::mvt_decode::portable_cache_mvt(&raw)?;
+    rt.verify(app)?;Ok(result)
+}
+
 pub(super) async fn tile(app:&Shared,z:u8,x:u32,y:&str,query:TileQuery)->ApiResult<Response>{
     if !super::mvt::enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"vector tiles disabled by operator".into()));}
     let rt=active(app)?;

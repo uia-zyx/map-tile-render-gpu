@@ -1586,6 +1586,27 @@ async fn full_snapshot_cancel(State(s):State<Service>,AxPath(k):AxPath<String>)-
     s.get(&k).await?;Ok(Json(full_vector_snapshot::cancel(&k).map_err(bad)?))
 }
 
+async fn mbtiles_export_status(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Json<Value>>{
+    if request_guard::public_viewer_enabled(){return Err(unavailable());}
+    let app=s.get(&k).await?;Ok(Json(mbtiles_export::status(&app,&k).map_err(|_|bad("MBTiles export storage unavailable"))?))
+}
+async fn mbtiles_export_plan(State(s):State<Service>,AxPath(k):AxPath<String>,Json(r):Json<mbtiles_export::Request>)->ApiResult<Json<Value>>{
+    if request_guard::public_viewer_enabled(){return Err(unavailable());}
+    let app=s.get(&k).await?;Ok(Json(mbtiles_export::plan(&app,&r).map_err(|e|bad(e.to_string()))?))
+}
+async fn mbtiles_export_start(State(s):State<Service>,AxPath(k):AxPath<String>,Json(r):Json<mbtiles_export::Request>)->ApiResult<Json<Value>>{
+    if request_guard::public_viewer_enabled(){return Err(unavailable());}
+    let app=s.get(&k).await?;Ok(Json(mbtiles_export::start(app,s.store.clone(),k,r).map_err(|_|bad("MBTiles export unavailable; check current generation, bounds, disk and archive limits"))?))
+}
+async fn mbtiles_export_cancel(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Json<Value>>{
+    if request_guard::public_viewer_enabled(){return Err(unavailable());}
+    s.get(&k).await?;Ok(Json(mbtiles_export::cancel(&k).map_err(bad)?))
+}
+async fn mbtiles_export_download(State(s):State<Service>,AxPath((k,id)):AxPath<(String,String)>)->ApiResult<Response>{
+    if request_guard::public_viewer_enabled(){return Err(unavailable());}
+    s.get(&k).await?;mbtiles_export::download(&k,&id).await
+}
+
 async fn scoped_tegola_status(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Response>{
     let app=s.get(&k).await?;Ok(no_store(Json(super::tegola_live::status(&app)).into_response()))
 }
@@ -1636,6 +1657,10 @@ pub(super) fn router_with_default(store:ProjectStore,base:Shared,default_project
         .route("/api/projects/{slug}/tegola/tiles/{z}/{x}/{y}",get(scoped_tegola_tile))
         .route("/api/projects/{slug}/tegola/style.json",get(scoped_tegola_style))
         .route("/api/projects/{slug}/tegola/tilejson.json",get(scoped_tegola_tilejson))
+        .route("/api/projects/{slug}/mbtiles/export",get(mbtiles_export_status).post(mbtiles_export_start).layer(DefaultBodyLimit::max(2048)))
+        .route("/api/projects/{slug}/mbtiles/export/plan",post(mbtiles_export_plan).layer(DefaultBodyLimit::max(2048)))
+        .route("/api/projects/{slug}/mbtiles/export/cancel",post(mbtiles_export_cancel))
+        .route("/api/projects/{slug}/mbtiles/export/{id}",get(mbtiles_export_download))
         .route("/api/projects/{slug}/vector-snapshot/plan",post(full_snapshot_plan).layer(DefaultBodyLimit::max(16*1024)))
         .route("/api/projects/{slug}/vector-snapshot",get(full_snapshot_status).post(full_snapshot_start).layer(DefaultBodyLimit::max(16*1024)))
         .route("/api/projects/{slug}/vector-snapshot/cancel",post(full_snapshot_cancel))

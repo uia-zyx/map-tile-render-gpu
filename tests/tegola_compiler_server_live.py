@@ -96,7 +96,7 @@ def run():
             MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),
             MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"fixture":"fixture-v1"}',MAP_TEGOLA_PROJECT_FIELDS_JSON='{"project/query-live/park":["title","score","flag","zero","nullable","wide"]}',MAP_MVT_ENABLE='1',MAP_SAVED_SQL='1',
             MAP_DISK_TILE_CACHE_MODE='read-write',MAP_DISK_TILE_CACHE_DIR=str(root/'png'),MAP_DISK_TILE_CACHE_EPOCH='tegola-live-fixture-v1',
-            MAP_DISK_TILE_CACHE_MAX_MIB='256',MAP_DISK_TILE_CACHE_TTL_SECS='3600',MAP_TILEJSON_ORIGIN=base,MAP_NOMINATIM_ENDPOINT='')
+            MAP_DISK_TILE_CACHE_MAX_MIB='256',MAP_DISK_TILE_CACHE_TTL_SECS='3600',MAP_TILEJSON_ORIGIN=base,MAP_NOMINATIM_ENDPOINT='',MAP_MBTILES_EXPORT_RESERVE_BYTES=str(64*1024**2))
         draft={'title':'Actual Tegola live','sources':[{'kind':'catalog','id':'parks','source_id':'fixture','table_id':'parks'},{'kind':'catalog','id':'points','source_id':'fixture','table_id':'points'}],
             'nodes':[{'kind':'layer','id':'park','title':'Park','source_id':'parks','filter':{'op':'eq','column':'active','value':True},'min_zoom':0,'max_zoom':22,'style':{'generalize':False,'fill':[1,0,1,1],'stroke':[0,0,0,0],'point':[0,0,0,0],'width':0,'radius':0}},
                      {'kind':'layer','id':'park-outline','title':'Park latent','source_id':'parks','filter':{'op':'eq','column':'active','value':True},'visible':False,'min_zoom':18,'max_zoom':22,'style':{'generalize':False,'fill':[0,0,0,0],'stroke':[0,1,0,1],'point':[0,0,0,0],'width':2,'radius':0}},
@@ -145,6 +145,49 @@ def run():
             assert sum(r>235 and b>235 and g<25 for r,g,b in Image.open(BytesIO(body)).convert('RGB').getdata())>100
             qtile=lambda x,rev,mapid:call(base,'GET',qp+f'/tegola/tiles/14/{x}/5000.pbf?'+urlencode({'map':mapid,'rev':rev}))
             raw=qtile(5000,qrev,qmap);assert raw[0]==200 and len(raw[1])>20 and sql_count()==prior+1
+            # Materialize the exact already-cached portable tile into standard
+            # indexed MBTiles: no source SQL at all on this warm export.
+            import math,sqlite3
+            def tile_lon(x):return x/2**14*360-180
+            def tile_lat(y):return math.degrees(math.atan(math.sinh(math.pi*(1-2*y/2**14))))
+            archive_request={"revision":qrev,"bounds":[tile_lon(5000.25),tile_lat(5000.75),tile_lon(5000.75),tile_lat(5000.25)],"minzoom":14,"maxzoom":14,"max_bytes":64*1024**2}
+            endpoint=qp+'/mbtiles/export'
+            before_archive=sql_count()
+            assert js(base,'POST',endpoint+'/plan',archive_request)['total']==1
+            job=js(base,'POST',endpoint,archive_request)
+            for _ in range(150):
+                exported=js(base,'GET',endpoint)
+                if exported['state'] not in ('running','publishing'):break
+                time.sleep(.2)
+            assert exported['state']=='complete' and exported['done']==exported['total']==1,exported
+            archive=root/'projects'/'.mbtiles-exports'/'query-live'/job['id']/'map.mbtiles'
+            with sqlite3.connect(archive.as_uri()+'?mode=ro',uri=True) as db:
+                metadata=dict(db.execute('SELECT name,value FROM metadata'))
+                assert metadata['format']=='pbf' and metadata['scheme']=='tms'
+                assert metadata['rustmap_data_revision']=='fixture-v1' and metadata['rustmap_native_lossless']=='false'
+                row=db.execute('SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles').fetchone()
+                assert row[:3]==(14,5000,2**14-1-5000) and row[3]==raw[1]
+                assert db.execute('PRAGMA quick_check').fetchall()==[('ok',)]
+            status,download=call(base,'GET',endpoint+'/'+job['id'])
+            assert status==200 and download==archive.read_bytes()
+            assert sql_count()==before_archive
+            # A separate native renderer with no configured SQL or Tegola
+            # producer must be able to consume the published MBTiles itself.
+            offline_port=port();offline_base=f'http://127.0.0.1:{offline_port}'
+            offline_config=root/'offline-export.json';meta_layer=json.loads(metadata['json'])['vector_layers'][0]
+            offline_config.write_text(json.dumps({'renderer':'cpu','layers':[{'id':'archived','title':'Archived query','kind':'vector','path':str(archive),
+                'vector_mbtiles':{'layer':meta_layer['id'],'fields':list(meta_layer['fields'])},'min_zoom':14,'max_zoom':14,
+                'style':query_layer['style']}]}))
+            offline_env={k:v for k,v in env.items() if not k.startswith('MAP_TEGOLA_') and k not in ('MAP_TILE_TEST_POSTGIS_DSN','MAP_PROJECTS_DIR','MAP_DISK_TILE_CACHE_DIR')}
+            offline_env.update(MAP_CONFIG=str(offline_config),MAP_BIND=f'127.0.0.1:{offline_port}',MAP_TILEJSON_ORIGIN=offline_base,MAP_DISK_TILE_CACHE_MODE='off')
+            with process(SERVER,[],offline_env,root/'archive-offline.log','archive-offline',health=offline_base+'/healthz'):
+                layers=js(offline_base,'GET','/layers');assert len(layers)==1 and layers[0]['vector_tile_layer']==meta_layer['id']
+                status,png=call(offline_base,'GET','/tiles/archived/14/5000/5000.png')
+                assert status==200 and sum(r>235 and b>235 and g<25 for r,g,b in Image.open(BytesIO(png)).convert('RGB').getdata())>100
+                status,png=call(offline_base,'GET','/tiles/archived/14/5001/5000.png');assert status==200
+                assert not any(r>235 and b>235 and g<25 for r,g,b in Image.open(BytesIO(png)).convert('RGB').getdata())
+            assert sql_count()==before_archive
+            print('TEGOLA_MBTILES_EXPORT_PASS indexed standard TMS archive and exact PBF bytes, independent native offline reader, warm SQL0',flush=True)
             qbrowser,qget,qcount=browser_probe(root,base,'query-live',qrev,qmap);actual_browser(base,qget,qcount)
             qdraft['nodes'][0]['style']['fill']=[0,1,0,1]
             painted=js(base,'PUT',qp,qdraft);paintrev=painted['revision']

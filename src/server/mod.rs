@@ -73,6 +73,8 @@ mod raster_mbtiles;
 mod external_mbtiles;
 #[path = "api/full_vector_snapshot.rs"]
 mod full_vector_snapshot;
+#[path = "api/mbtiles_export.rs"]
+mod mbtiles_export;
 #[path = "api/full_vector_native.rs"]
 mod full_vector_native;
 use anyhow::{bail, Context, Result};

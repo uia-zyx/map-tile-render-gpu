@@ -10,6 +10,7 @@ import {TegolaPlanDetails,tegolaReasonLabels} from "../components/data/TegolaPla
 import type {TegolaIssue} from "../components/data/useTegolaPreparation";
 import type {StyleSpecification} from "maplibre-gl";
 import {VectorSnapshotPanel} from "../components/data/VectorSnapshotPanel";
+import {MbtilesExportPanel} from "../components/data/MbtilesExportPanel";
 import {ProjectPicker} from '../components/data/ProjectPicker';
 import type {ActiveInputs} from '../domain/project/projectEditDomain';
 import {ConnectionsPanel} from '../components/data/ConnectionsPanel';
@@ -403,6 +404,7 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
     {project&&<section className="data-card data-terrain-section"><h2><Mountain size={18}/> {t("Рельеф")}</h2><button className="secondary" disabled={saving||unsaved} onClick={()=>{if(aggregateActive)switchOutput('png');setMapTool('terrain');}}><Mountain size={16}/> {t("Создать рельеф")}</button></section>}
     {layers.length>0&&<details className="data-card data-layer-diagnostics data-disclosure"><summary><ScanSearch size={16}/> <strong>{t("Диагностика слоя")}</strong></summary><label className="field">{t("Слой")}<select aria-label={t("Слой для диагностики")} value={diagnosticLayer} onChange={e=>setDiagnosticLayer(e.target.value)}><option value="">{t("Выберите")}</option>{layers.map(l=><option key={l.id} value={l.id}>{l.title}</option>)}</select></label>{diag&&<MetadataPanel key={'data-'+scope+'-'+diag.id} catalog={catalog} layer={diag} project={project} prefix={prefix} onGeometry={geometry_type=>patch(diag.id,{geometry_type})}/>}</details>}
 
+    {project&&<MbtilesExportPanel key={prefix+':mbtiles-export'} prefix={prefix} revision={revision??null} disabled={saving||unsaved||loading} bounds={bounds} layerTitles={Object.fromEntries(layers.map(l=>[l.id,l.title]))}/>}
     {project&&<VectorSnapshotPanel key={prefix+':offline-vector'} prefix={prefix} revision={revision??null} disabled={saving||unsaved||loading} layerIds={layers.filter(l=>l.kind==='postgis').map(l=>l.id)} layerTitles={Object.fromEntries(layers.filter(l=>l.kind==='postgis').map(l=>[l.id,l.title]))}/>}
 
     {/* Immutable data snapshot belongs here. It is intentionally supplied by the isolated archive module. */}

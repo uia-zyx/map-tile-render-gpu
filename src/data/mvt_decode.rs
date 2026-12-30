@@ -292,6 +292,66 @@ pub fn decode_legacy_mbtiles(bytes:&[u8],anchor:Tile,spec:&MvtLayerSpec)->Result
     Ok(decode_layer(&t.decoded,spec,anchor,false,false,MAX_OUTPUT,MAX_OUTPUT,"vector MBTiles decoded budget exceeded",&mut None)?.0)
 }
 
+/// Produce a portable, standard gzip MVT payload from an already verified
+/// project tile. Exact point and measured-line source groups have ordinary
+/// quantized geometry plus native transport-only properties. The latter must
+/// not leave the private native cache. Remove both key and unused value
+/// entries, preserving all other typed properties and geometry commands.
+pub fn portable_cache_mvt(bytes:&[u8])->Result<Vec<u8>>{
+    let raw=uncompressed(bytes,true)?;
+    if raw.is_empty(){return Ok(Vec::new())}
+    preflight(&raw,true)?;
+    let mut tile=MvtTile::decode(raw.as_slice()).context("invalid portable MVT")?;
+    let mut changed=false;
+    for layer in &mut tile.layers{
+        if !layer.keys.iter().any(|k|matches!(k.as_str(),NATIVE_MEASURE_FIELD|NATIVE_POINT_COORDINATE_FIELD)){continue;}
+        changed=true;
+        let old_keys=std::mem::take(&mut layer.keys);
+        let old_values=std::mem::take(&mut layer.values);
+        let mut keys=vec![None;old_keys.len()];let mut values=vec![None;old_values.len()];
+        for (i,key) in old_keys.into_iter().enumerate(){
+            if !matches!(key.as_str(),NATIVE_MEASURE_FIELD|NATIVE_POINT_COORDINATE_FIELD){keys[i]=Some(u32::try_from(layer.keys.len())?);layer.keys.push(key);}
+        }
+        for feature in &mut layer.features{
+            let old_tags=std::mem::take(&mut feature.tags);
+            ensure!(old_tags.len()%2==0,"invalid portable MVT property pairs");
+            feature.tags.reserve(old_tags.len());
+            for tag in old_tags.chunks_exact(2){
+                let key=keys.get(tag[0] as usize).context("invalid portable MVT key")?;
+                let value=values.get_mut(tag[1] as usize).context("invalid portable MVT value")?;
+                let Some(key)=key else{continue};
+                let index=match *value{Some(index)=>index,None=>{
+                    let index=u32::try_from(layer.values.len())?;layer.values.push(old_values[tag[1] as usize].clone());*value=Some(index);index
+                }};
+                feature.tags.extend([*key,index]);
+            }
+        }
+    }
+    if !changed&&bytes.starts_with(&[0x1f,0x8b]){return Ok(bytes.to_vec())}
+    use std::io::Write;
+    let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast());
+    if changed{let message=tile.encode_to_vec();ensure!(message.len()<=MAX_OUTPUT,"portable MVT expanded budget");encoder.write_all(&message)?;}else{encoder.write_all(&raw)?;}
+    let out=encoder.finish()?;ensure!(out.len()<=MAX_COMPRESSED_BYTES,"portable MVT compressed budget");Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn portable_cache_mvt_strips_transport_values_and_preserves_wire_geometry(){
+    let original=tile::Feature{id:None,tags:vec![0,0,1,1,2,2,3,3],r#type:Some(tile::GeomType::Point as i32),geometry:vec![9,8,12]};
+    let strval=|text:&str|tile::Value{string_value:Some(text.into()),..Default::default()};
+    let raw=MvtTile{layers:vec![tile::Layer{version:2,name:"points".into(),features:vec![original.clone()],
+        keys:vec![NATIVE_POINT_COORDINATE_FIELD.into(),"name".into(),NATIVE_MEASURE_FIELD.into(),"flag".into()],
+        values:vec![strval("exact-private"),strval("visible-name"),strval("measure-private"),tile::Value{bool_value:Some(true),..Default::default()}],extent:Some(4096)}]}.encode_to_vec();
+    let out=portable_cache_mvt(&raw).unwrap();
+    let pbf=uncompressed(&out,false).unwrap();
+    let result=MvtTile::decode(pbf.as_slice()).unwrap();
+    let layer=&result.layers[0];assert_eq!(layer.keys,["name","flag"]);
+    assert_eq!(layer.values.len(),2);assert_eq!(layer.values[0],strval("visible-name"));assert_eq!(layer.values[1].bool_value,Some(true));
+    assert_eq!(layer.features[0].tags,[0,0,1,1]);assert_eq!(layer.features[0].geometry,original.geometry);
+    assert_eq!(portable_cache_mvt(&out).unwrap(),out);
+    let mut empty=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast());use std::io::Write;empty.write_all(&[]).unwrap();assert!(portable_cache_mvt(&empty.finish().unwrap()).unwrap().is_empty());
+}
+
 /// Validated project-layer payloads, with no fields discarded from the
 /// original encoded bytes. This contract is stricter than ordinary SDK or
 /// legacy MBTiles decoding because the original raw bytes may be served to

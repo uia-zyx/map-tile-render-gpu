@@ -77,7 +77,7 @@ def run():
         p=port();base=f'http://127.0.0.1:{p}';pp='/api/projects/tegola-original-rich'
         qport=port();other=f'http://127.0.0.1:{qport}'
         pointer=root/'managed-active';pointer.write_text(generation)
-        env=os.environ.copy();env.update(MAP_PATTERNS_DIR=str(patterns),MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{p}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_DISK_TILE_CACHE_MODE='off')
+        env=os.environ.copy();env.update(MAP_PATTERNS_DIR=str(patterns),MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{p}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_DISK_TILE_CACHE_MODE='off',MAP_MBTILES_EXPORT_RESERVE_BYTES=str(64*1024**2))
         oracle_env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')};oracle_env.update(MAP_PATTERNS_DIR=str(patterns),MAP_CONFIG=str(original),MAP_BIND=f'127.0.0.1:{qport}',MAP_RENDERER='cpu',MAP_DISK_TILE_CACHE_MODE='off')
         def render(host,prefix,x,layers='area,river,road'):
             path=prefix+f'/composite/{Z}/{x}/{Y}.png?'+urlencode({'layers':layers,'renderer':'cpu','priorities':','.join(map(str,range(len(layers.split(',')))))})
@@ -121,15 +121,47 @@ def run():
             line_group=next(g for g in groups if g['original_geometry_type']=='MultiLineString')
             proof=root/'cache'/mid/line_group['name']/'14'/str(X>>8)/(str(Y>>8)+'.rms-proof.json');original_proof=proof.read_bytes();bad_proof=json.loads(original_proof);bad_proof['key']='invalid-proof-key';proof.write_text(json.dumps(bad_proof))
             try:
-                status,_=call(base,'GET',pp+f'/composite/{Z}/{X}/{Y}.png?'+urlencode({'layers':'road','renderer':'cpu','priorities':'0'}));assert status in (409,422,503) and counts()==(before[0]+1,before[1]),(status,counts())
+                status,_=call(base,'GET',pp+f'/composite/{Z}/{X+2}/{Y}.png?'+urlencode({'layers':'road','renderer':'cpu','priorities':'0'}));assert status in (409,422,503) and counts()==(before[0]+1,before[1]),(status,counts())
                 assert not list((root/'cache'/mid).rglob('*.rms-pages.json')),'corrupt proof triggered duplicate pages'
             finally:proof.write_bytes(original_proof)
-            assert picture(render(base,pp,X,'road')).tobytes()==picture(single).tobytes() and counts()==(before[0]+1,before[1])
+            assert picture(render(base,pp,X+2,'road')).tobytes()==picture(render(other,'',X+2,'road')).tobytes() and counts()==(before[0]+1,before[1])
             print('TEGOLA_ORIGINAL_MULTI_GROUP_BATCH',json.dumps({'adaptive_compiler':adaptive,'cold_ms':round(cold_ms,3),'single_warm_ms':round(single_ms,3),'sql_cold':1,'sql_warm':0,'ordinary_groups':len(groups),'paged_groups':0,'corrupt_proof_failed_closed':True}),flush=True)
             # Full original packet data is private even if the request targets
             # its actual physical XYZ. Never expose a misleading Point PBF.
             st,raw=call(base,'GET',pp+f'/tegola/tiles/14/{X>>8}/{Y>>8}.pbf?'+urlencode({'map':mid,'rev':rev}))
             assert st==400 and counts()==(before[0]+1,before[1]),(st,raw[:500],counts())
+            # Source groups are private WKB packet transport, but an explicit
+            # standard export must convert them to real clipped lines/polygons.
+            import sqlite3,time,gzip
+            x,y=X>>8,Y>>8
+            lon=lambda k:k/2**14*360-180
+            lat=lambda k:math.degrees(math.atan(math.sinh(math.pi*(1-2*k/2**14))))
+            archive_request={"revision":rev,"bounds":[lon(x+.01),lat(y+.99),lon(x+.99),lat(y+.01)],"minzoom":14,"maxzoom":14,"max_bytes":64*1024**2}
+            endpoint=pp+'/mbtiles/export'
+            portable=js(base,'POST',endpoint+'/plan',archive_request)
+            assert portable['total']==1 and len(portable['profile']['converted_original_groups'])==2 and not portable['profile']['omitted_layers']
+            job=js(base,'POST',endpoint,archive_request)
+            for _ in range(150):
+                exported=js(base,'GET',endpoint)
+                if exported['state'] not in ('running','publishing'):break
+                time.sleep(.2)
+            assert exported['state']=='complete',exported
+            archive=root/'projects'/'.mbtiles-exports'/'tegola-original-rich'/job['id']/'map.mbtiles'
+            with sqlite3.connect(archive.as_uri()+'?mode=ro',uri=True) as db:
+                metadata=dict(db.execute('SELECT name,value FROM metadata'))
+                layers=json.loads(metadata['json'])['vector_layers']
+                blob=db.execute('SELECT tile_data FROM tiles WHERE zoom_level=14 AND tile_column=? AND tile_row=?',(x,2**14-1-y)).fetchone()[0]
+                assert b'__rms_full_geometry' not in gzip.decompress(blob)
+            # Existing independent fixture decoder verifies real source kinds
+            # rather than the synthetic Point packet encoding.
+            kinds=set()
+            for group in layers:
+                assert '__rms_full_geometry' not in group['fields']
+                proc=subprocess.run(['python3','-I',str(ROOT/'src/server/api/vector_mbtiles.py'),'tile',str(archive),group['id'],json.dumps(list(group['fields'])),str(14),str(x),str(y)],capture_output=True,check=True)
+                kinds.update(f['geometry']['type'] for f in json.loads(proc.stdout)['features'])
+            assert kinds & {'Polygon','MultiPolygon'} and kinds & {'LineString','MultiLineString'} and 'Point' not in kinds,kinds
+            assert counts()==(before[0]+1,before[1]),(before,counts())
+            print('TEGOLA_ORIGINAL_MBTILES_PASS standard actual line/polygon geometry from private native original cache; no extra SQL',flush=True)
             assert compare(X)==first and compare(X+1)==second and counts()==(before[0]+1,before[1])
             OUT.mkdir(parents=True,exist_ok=True);picture(first).save(OUT/'original-rich-left.png');picture(second).save(OUT/'original-rich-right.png')
           with process(SERVER,[],env,root/'original-warm.log','original-warm',health=base+'/healthz'):
