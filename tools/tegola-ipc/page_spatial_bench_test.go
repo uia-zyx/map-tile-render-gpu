@@ -3,9 +3,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	vt "github.com/go-spatial/geom/encoding/mvt/vector_tile"
 	"github.com/go-spatial/tegola/cache"
+	filecache "github.com/go-spatial/tegola/cache/file"
 	"github.com/golang/protobuf/proto"
 	"testing"
 )
@@ -75,5 +77,34 @@ func TestGoSpatialXYZKey(t *testing.T) {
 	root, ok := pageXYZKey(parent, "l_deadbeef", 0x80000000)
 	if !ok || root.Z != 14 || root.X != parent.X || root.Y != parent.Y || root.LayerName != "l_deadbeef_xyz_a_14" {
 		t.Fatal("sparse parent must remain actual root XYZ")
+	}
+}
+
+func TestGoSpatialXYZPhysicalWrite(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	ordinary := &filecache.Cache{Basepath: root, MaxZoom: 14}
+	parent := cache.Key{MapName: "rms_test", Z: 14, X: 10135, Y: 5963}
+	id := uint32(0x80000000 | 2<<24 | 3<<20 | 1<<16)
+	child, ok := pageXYZKey(parent, "l_deadbeef", id)
+	if !ok {
+		t.Fatal("child key")
+	}
+	data := []byte{1, 2, 3}
+	if err := ordinary.Set(ctx, &child, data); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, err := ordinary.Get(ctx, &child); err != nil || hit {
+		t.Fatal("ordinary cap should still skip child")
+	}
+	writer := pageCacheWriter(ordinary, root, id)
+	if err := writer.Set(ctx, &child, data); err != nil {
+		t.Fatal(err)
+	}
+	if got, hit, err := writer.Get(ctx, &child); err != nil || !hit || !bytes.Equal(got, data) {
+		t.Fatal("authenticated physical child not written")
+	}
+	if pageCacheWriter(ordinary, root, 0) != ordinary || ordinary.MaxZoom != 14 {
+		t.Fatal("ordinary cap was modified")
 	}
 }

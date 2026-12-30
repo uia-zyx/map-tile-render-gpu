@@ -142,13 +142,29 @@ def choose_cases():
  cases=[]
  for name,r in [('sparse',a),('sparse-neighbor',neighbor),('dense',b)]:
   z,x,y=r['z'],r['x'],r['y'];tile=(z,x,y)
+  targets=None
   if name=='sparse':detail=(15,x*8+3,y*8+3)
+  elif name=='dense':
+   # Independently locate 19 distinct, actually occupied detailed children
+   # of the same parent. A simple coordinate offset can leave a narrow road
+   # entirely, so choose line interior midpoints/polygon interior witness.
+   n=2**22;parent_frame=f'ST_TileEnvelope({z},{x},{y})'
+   query=f"""WITH b AS(SELECT {parent_frame} tile),
+ pieces AS(SELECT (ST_Dump(ST_Intersection(way,b.tile))).geom g FROM {SCHEMA}.{r['table']},b WHERE way&&b.tile AND ST_Intersects(way,b.tile)),
+ points AS(SELECT CASE ST_GeometryType(g) WHEN 'ST_LineString' THEN ST_LineInterpolatePoint(g,0.5) WHEN 'ST_Polygon' THEN ST_PointOnSurface(g) END pt FROM pieces WHERE NOT ST_IsEmpty(g)),
+ coords AS(SELECT DISTINCT floor((ST_X(pt)+{WORLD})/{2*WORLD}*{n})::bigint tx,floor(({WORLD}-ST_Y(pt))/{2*WORLD}*{n})::bigint ty FROM points WHERE pt IS NOT NULL AND NOT ST_IsEmpty(pt)),
+ chosen AS(SELECT tx,ty FROM coords WHERE tx BETWEEN {x*256} AND {x*256+255} AND ty BETWEEN {y*256} AND {y*256+255} ORDER BY (tx-{x*256+128})^2+(ty-{y*256+128})^2,tx,ty LIMIT 19)
+ SELECT json_agg(json_build_array(22,tx,ty) ORDER BY (tx-{x*256+128})^2+(ty-{y*256+128})^2,tx,ty) FROM chosen"""
+   targets=json.loads(ro(query,65));assert targets and len(targets)==19 and len({tuple(t) for t in targets})==19,('actual occupied dense children',targets)
+   detail=tuple(targets[0])
   else:
    frame_sql=f'ST_TileEnvelope({z},{x},{y})'
    raw=ro(f"""WITH b AS(SELECT {frame_sql} tile), c AS(SELECT ST_PointOnSurface(ST_Intersection(way,b.tile)) pt FROM {SCHEMA}.{r['table']},b WHERE way&&b.tile AND ST_Intersects(way,b.tile)) SELECT json_build_object('x',ST_X(pt),'y',ST_Y(pt)) FROM c,b WHERE ST_GeometryType(pt)='ST_Point' AND NOT ST_IsEmpty(pt) ORDER BY ST_Distance(pt,ST_Centroid(b.tile)) LIMIT 1""")
    p=json.loads(raw);n=2**22;detail=(22,int((p['x']+WORLD)/(2*WORLD)*n),int((WORLD-p['y'])/(2*WORLD)*n))
   assert (detail[1]>>(detail[0]-z),detail[2]>>(detail[0]-z))==(x,y)
-  case={'name':name,'parent':tile,'detail':detail,**r};cases.append(case)
+  case={'name':name,'parent':tile,'detail':detail,**r};
+  if targets is not None:case['targets']=targets
+  cases.append(case)
   print('ADAPTIVE_ACTUAL_CASE',json.dumps(case),flush=True)
  CASES.parent.mkdir(parents=True,exist_ok=True);CASES.write_text(json.dumps(cases,indent=2))
 def profile(case):
@@ -337,9 +353,9 @@ def run_case(case):
   else:
    # Distinct previously unrendered children under exactly one parent;
    # no final disk PNG cache, no repeated same-key in each cohort.
-   offset=0 if PHASE=='initial' else 5
-   one=(z,x+offset,y+3)
-   tiles=[(z,x+offset+i%4,y+4+i//4) for i in range(8)]
+   # Activation was targets[0]; both phases cover distinct occupied children.
+   offset=1 if PHASE=='initial' else 10
+   one=tuple(case['targets'][offset]);tiles=[tuple(t) for t in case['targets'][offset+1:offset+9]]
    assert all((tx>>8,ty>>8)==tuple(case['parent'][1:]) for _,tx,ty in [one]+tiles)
    cohorts=[cohort(case,meta,receipt,[one],'dense-single'),cohort(case,meta,receipt,tiles,'dense-eight')]
   assert any(r['nonempty'] for c in cohorts for r in c['rows']) or case['name'].startswith('sparse'),'dense fixture viewport did not render source geometry'

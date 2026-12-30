@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/go-spatial/tegola/cache"
+	filecache "github.com/go-spatial/tegola/cache/file"
 )
 
 type pendingPages struct {
@@ -66,6 +67,12 @@ func pageXYZKey(parent cache.Key, group string, id uint32) (cache.Key, bool) {
 func pageKey(parent cache.Key, group string, id uint32) cache.Key {
 	key, _ := pageXYZKey(parent, group, id)
 	return key
+}
+func pageCacheWriter(ordinary cache.Interface, root string, id uint32) cache.Interface {
+	if id&0x80000000 != 0 {
+		return &filecache.Cache{Basepath: root, MaxZoom: 22}
+	}
+	return ordinary
 }
 func xyzPageProfile(sql string, pages []completePageDescriptor) bool {
 	xyz := strings.HasPrefix(sql, goSpatialXYZMarker)
@@ -450,7 +457,13 @@ func (r *runtime) publishPages(ctx context.Context, req request, abort bool) res
 			}
 			// Without a complete parent receipt, any prior page from an interrupted
 			// publication is private/unready. Rewrite from the exact validated stage.
-			if err := r.c.Set(ctx, &key, p.Gzip); err != nil {
+			// The ordinary cache cap controls requested source XYZ, not
+			// authenticated physical descendants of a complete native parent.
+			// Tegola's file.Cache.Set silently skips keys above MaxZoom.
+			// Use the same official backend and root without relaxing the
+			// ordinary source cap or creating a second representation.
+			writer := pageCacheWriter(r.c, r.root, p.Descriptor.ID)
+			if err := writer.Set(ctx, &key, p.Gzip); err != nil {
 				return err
 			}
 			file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)

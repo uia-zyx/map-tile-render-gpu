@@ -21,7 +21,7 @@ jobs:
           cd tools/tegola-ipc
           export PATH="$RUNNER_TEMP/go/bin:$PATH" GOTOOLCHAIN=local CGO_ENABLED=0
           go mod verify
-          go test -mod=readonly -run 'TestGoSpatial(OwnershipAndGeneratedMVT|XYZKey)' -v .
+          go test -mod=readonly -run 'TestGoSpatial(OwnershipAndGeneratedMVT|XYZKey|XYZPhysicalWrite)' -v .
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
       - name: Exact previously verified public Geofabrik artifact (ODbL)
         shell: bash
@@ -140,6 +140,22 @@ jobs:
           print('ADAPTIVE_ALL_MODES_EXACT_PASS full WKB/typed source, standard public PBF, native child RGBA, SQL0 warm/restart; balanced two rounds',flush=True)
           PY
           test "$bad" = 0
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+        with:
+          toolchain: 1.89.0
+      - name: Offline standard PBF materialization from the same complete XYZ cache
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+          RMS_ADAPTIVE_MATERIALIZATION_RESULT: ${{ runner.temp }}/adaptive-spatial-result
+          RMS_ADAPTIVE_MATERIALIZATION_STORE: ${{ runner.temp }}/adaptive-stores
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends gdal-bin
+          # Actual producer and database were stopped by the preceding step's
+          # cleanup trap. Only authenticated disk caches and the independent
+          # public-source GeoJSON oracle are used here.
+          cargo test --locked --test tegola_adaptive_materialization actual_cached_original_materializes_standard_pbf_without_sql -- --nocapture
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
