@@ -2,7 +2,7 @@ import {useEffect,useRef,useState} from 'react';
 import {postJson} from '../../api/client';
 import type {Health} from '../../domain/types';
 export type TegolaIssue={id:string;reason:string};
-export type TegolaPlan={compile_ready:boolean;partial_preview_ready?:boolean;maplibre_style_compatible:boolean;query_groups:number;issues:TegolaIssue[];maplibre_unsupported:TegolaIssue[];native_fidelity_issues:TegolaIssue[]};
+export type TegolaPlan={compile_ready:boolean;native_confirmation_ready?:boolean;partial_preview_ready?:boolean;maplibre_style_compatible:boolean;query_groups:number;issues:TegolaIssue[];maplibre_unsupported:TegolaIssue[];native_fidelity_issues:TegolaIssue[]};
 type Input={prefix:string;revision:string|null;health:Health|null;dirty:boolean;busy:boolean;onChanged:(compatible:boolean)=>void;onPartial?:(binding:string,issues:TegolaIssue[])=>void};
 // These are server-authorized native profiles with bounded source/geometry
 // coverage and actual round-trip PNG tests, not generic fidelity overrides.
@@ -10,7 +10,7 @@ type Input={prefix:string;revision:string|null;health:Health|null;dirty:boolean;
 // activation. The server independently validates generation/readiness.
 const supportedNativeProfiles=new Set(['exact_point_coordinate_preview','native_complete_geometry_bounded_preview','managed_zero_buffer_mask_quantized_preview']);
 export const nativePlanCompatible=(plan:TegolaPlan|null)=>!!plan?.compile_ready&&Array.isArray(plan.issues)&&plan.issues.length===0&&Array.isArray(plan.native_fidelity_issues)&&plan.native_fidelity_issues.every(i=>supportedNativeProfiles.has(i.reason));
-export const nativePlanConfirmable=(plan:TegolaPlan|null)=>!!plan?.compile_ready&&Array.isArray(plan.issues)&&plan.issues.length===0&&Array.isArray(plan.native_fidelity_issues)&&plan.native_fidelity_issues.some(i=>i.reason==='coarser_overlay_quantization')&&plan.native_fidelity_issues.every(i=>supportedNativeProfiles.has(i.reason)||i.reason==='coarser_overlay_quantization');
+export const nativePlanConfirmable=(plan:TegolaPlan|null)=>!!plan?.compile_ready&&Array.isArray(plan.issues)&&plan.issues.length===0&&Array.isArray(plan.native_fidelity_issues)&&(plan.native_confirmation_ready===true||(plan.native_fidelity_issues.some(i=>i.reason==='coarser_overlay_quantization')&&plan.native_fidelity_issues.every(i=>supportedNativeProfiles.has(i.reason)||i.reason==='coarser_overlay_quantization')));
 export function useTegolaPreparation(input:Input){
  const [cap,setCap]=useState(14),[planned,setPlanned]=useState<{key:string;value:TegolaPlan}|null>(null),[phase,setPhase]=useState<'planning'|'activating'|null>(null),[error,setError]=useState('');
  const latest=useRef(input);latest.current=input;

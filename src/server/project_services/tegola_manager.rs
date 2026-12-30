@@ -372,8 +372,15 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
        else{native.acquire_paged_group_selection(anchor,&name,selection,||async{Ok(())}).await?};
       native.paged_parent_summary_async(anchor,&name).await?.context("missing validated original page receipt")
     }};
+    let single_group=groups.len()==1;
     for name in groups{
-      if native.original_paged_source(&name)&&((!offline_only&&((anchor.z<14&&render_target.z>anchor.z)||(anchor.z>=12&&native.original_adaptive_xyz_source(&name))))||native.has_ready_paged_parent_async(anchor,&name).await?){
+      let prefer_page=if !native.original_paged_source(&name){false}
+       else if native.has_ready_paged_parent_async(anchor,&name).await?{true}
+       else if offline_only{false}
+       else if anchor.z<14&&render_target.z>anchor.z{true}
+       else if single_group&&anchor.z>=12&&native.original_adaptive_xyz_source(&name){!native.has_ordinary_group_proof_async(anchor,&name).await?}
+       else{false};
+      if prefer_page{
        match page(name.clone()).await{
         Ok((count,digest))=>{bytes=bytes.checked_add(count).context("readiness byte count overflow")?;digests.push(digest);}
         Err(e) if CacheFault::from_error(&e,"activation_readiness",Some(anchor)).cause=="ordinary_group_parent_ready"=>{ordinary.insert(name);},

@@ -21,6 +21,10 @@ retain their own contract.
   native source namespace. Root ownership and local overflow are authenticated
   by one atomic parent receipt. Existing per-feature, page, parent storage,
   geometry and consumer admission limits remain in force.
+* Multiple selected source groups at the same anchor keep the existing
+  verified ordinary batch when it fits. Adaptive single-group acquisition
+  never supersedes a previously published ordinary group; capacity fallback
+  can still use the same complete-source page profile.
 * No duplicate durable aggregate is written. Warm/restart reads use the
   receipt and conservative source envelopes, with the existing validation
   and singleflight. Existing project generation identities and cache files

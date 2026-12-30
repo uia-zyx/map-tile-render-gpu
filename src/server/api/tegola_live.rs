@@ -461,8 +461,18 @@ impl Runtime{
         }).await;
         result.as_ref().map(Arc::clone).map_err(|e|anyhow::Error::new(*e))
     }
-    async fn paged_preferred(&self,anchor:Tile,target:Tile,name:&str)->Result<bool>{
-        Ok(self.cache.original_paged_source(name)&&((!self.active.offline_only&&!super::admission::is_prefetch()&&((anchor.z<14&&target.z>anchor.z)||(anchor.z>=12&&self.cache.original_adaptive_xyz_source(name))))||self.cache.has_ready_paged_parent_async(anchor,name).await?))
+    async fn paged_preferred(&self,anchor:Tile,target:Tile,name:&str,single_group:bool)->Result<bool>{
+        if !self.cache.original_paged_source(name){return Ok(false)}
+        if self.cache.has_ready_paged_parent_async(anchor,name).await?{return Ok(true)}
+        if self.active.offline_only||super::admission::is_prefetch(){return Ok(false)}
+        // Keep the existing dense lower-anchor policy. New adaptive direct
+        // acquisition preserves the one-query ordinary batch for multiple
+        // groups, and never tries to supersede its published representation.
+        if anchor.z<14&&target.z>anchor.z{return Ok(true)}
+        if single_group&&anchor.z>=12&&self.cache.original_adaptive_xyz_source(name){
+            return Ok(!self.cache.has_ordinary_group_proof_async(anchor,name).await?)
+        }
+        Ok(false)
     }
     fn checked_source_anchor(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style,circle_halo:Option<f64>)->Result<(&MvtLayerSpec,Tile)>{
         let spec=self.verify_style(app,idx,style)?;
@@ -627,8 +637,9 @@ impl Runtime{
     // strict source/export path never treats that failure as complete.
     async fn prepare_native_groups(&self,app:&App,anchor:Tile,target:Tile,name:&str,member:Option<&str>,bbox:[f64;4],memo:&RequestMemo)->Result<Arc<PreparedParent>>{
         let capable=self.cache.original_paged_source(name);
+        let single_group=memo.groups_for(anchor,name).len()==1;
         let mut force_single=false;
-        if capable&&(memo.page_fallback(anchor,name)?||self.paged_preferred(anchor,target,name).await?){
+        if capable&&(memo.page_fallback(anchor,name)?||self.paged_preferred(anchor,target,name,single_group).await?){
             match self.page_parent(app,anchor,name,member,bbox,memo).await{
                 Ok(parent)=>return Ok(parent),
                 Err(e) if page_fault(&e,anchor,"ordinary_group_parent_ready")=>force_single=true,
@@ -638,7 +649,7 @@ impl Runtime{
         let mut planned=self.cache.group_shards_enabled().then(||if force_single{BTreeSet::from([name.to_owned()])}else{memo.groups_for(anchor,name)});
         if let Some(groups)=&mut planned{
             let mut selected=BTreeSet::new();
-            for candidate in groups.iter(){if candidate==name||!(memo.page_fallback(anchor,candidate)?||self.paged_preferred(anchor,target,candidate).await?){selected.insert(candidate.clone());}}
+            for candidate in groups.iter(){if candidate==name||!(memo.page_fallback(anchor,candidate)?||self.paged_preferred(anchor,target,candidate,false).await?){selected.insert(candidate.clone());}}
             *groups=selected;
         }
         if planned.as_ref().is_some_and(|g|g.len()>1)&&!memo.batch_overflowed(anchor)?{
@@ -866,9 +877,10 @@ pub(super) fn document(app:&Shared,headers:&axum::http::HeaderMap,query:TileQuer
 
 pub(super) fn status(app:&App)->serde_json::Value{
     let activation_enabled=cfg!(target_os="linux")&&std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1")&&!super::request_guard::public_viewer_enabled();
+    let required=app.layers.iter().any(source_cache::requires_tegola);
     match &app.tegola{
-        Some(rt)=>serde_json::json!({"activation_enabled":activation_enabled,"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"native_fidelity_issues":rt.native_fidelity_issues,"maplibre_unsupported":rt.maplibre_unsupported}),
-        None=>serde_json::json!({"activation_enabled":activation_enabled,"selected":app.tegola_activation_error,"available":false,"activation_error":app.tegola_activation_error}),
+        Some(rt)=>serde_json::json!({"activation_enabled":activation_enabled,"required":required,"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"native_fidelity_issues":rt.native_fidelity_issues,"maplibre_unsupported":rt.maplibre_unsupported}),
+        None=>serde_json::json!({"activation_enabled":activation_enabled,"required":required,"selected":app.tegola_activation_error,"available":false,"activation_error":app.tegola_activation_error}),
     }
 }
 
