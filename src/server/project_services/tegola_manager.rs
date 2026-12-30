@@ -197,6 +197,7 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  fn doc(p:&Path)->Result<Value>{use std::io::Read;let m=p.symlink_metadata()?;ensure!(m.is_file()&&m.len()<=MAX_OUTPUT as u64,"invalid binding file");let mut b=Vec::new();std::fs::File::open(p)?.take(MAX_OUTPUT as u64+1).read_to_end(&mut b)?;ensure!(b.len()==m.len() as usize,"binding changed");Ok(serde_json::from_slice(&b)?)}
  let manifest=doc(&dir.join("export.json"))?;let bindings=doc(&dir.join("bindings").join(format!("{old}.json")))?;
  let source=&manifest["source_manifest"];let cap=source["cap"].as_u64().context("missing anchor cap")? as u8;
+ let mask_profile=source["native_mask_profile"]=="zero_buffer_managed_v1";
  let data=source["data_revision"].as_str().context("missing data revision")?;
  ensure!(active["project"]==project&&active["data_revision"]==data&&bindings["map"]==map&&bindings["style_revision"]==old&&manifest["map"]==map,"binding identity mismatch");
  let mut groups=BTreeMap::new();for v in source["layers"].as_array().context("missing source layers")?{
@@ -218,13 +219,15 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  }
  if !g.visibility.is_empty(){
   let token=member.clone().unwrap_or(membership_token(&g.filter)?);
-  let required=source_visibility_mask(l,cap);
+  let required=project_source_visibility_mask(app,idx,cap,mask_profile);
   if !g.visibility.get(&token).is_some_and(|mask|mask&required==required){return Ok(false)}
  }
  let Ok(zoom_policy)=source_zoom_policy(l,&l.cfg.style,native_kind(&g.geometry_type),cap)else{return Ok(false)};if zoom_policy!=g.source_zoom_policy{return Ok(false)}
  if !source_cache::managed_regional_candidate(l)&&!g.fields.is_empty()&&!policy.get(&format!("project/{project}/{}",l.cfg.id)).is_some_and(|a|g.fields.keys().all(|f|a.contains(f))){return Ok(false)}
+ let Ok(plain_style)=server_mask_paint_style(app,idx,&l.cfg.style,mask_profile)else{return Ok(false)};
+ if mask_source_fields(app,idx,mask_profile).iter().any(|f|!g.fields.contains_key(f)){return Ok(false)}
  let mut spec=MvtLayerSpec{name:g.name.clone(),fields:g.fields.clone(),filter:None};spec.fields.remove(MEMBER_FIELD);spec.fields.remove(NATIVE_MEASURE_FIELD);spec.fields.remove(NATIVE_POINT_COORDINATE_FIELD);
- if let Some(p)=&g.projection{if p.supports(&spec,&l.cfg.style).is_err(){return Ok(false)}}else{let Ok(required)=mvt_required_fields(&l.cfg.style)else{return Ok(false)};if required.iter().any(|f|!spec.fields.contains_key(f)){return Ok(false)}}
+ if let Some(p)=&g.projection{if p.supports(&spec,&plain_style).is_err(){return Ok(false)}}else{let Ok(required)=mvt_required_fields(&plain_style)else{return Ok(false)};if required.iter().any(|f|!spec.fields.contains_key(f)){return Ok(false)}}
  if g.measured&&validate_native_measured_style(&l.cfg.style).is_err(){return Ok(false)}
  let reasons=if g.measured{mvt_native_measured_geometry_issues(&l.cfg.style)}else{mvt_native_geometry_issues(&l.cfg.style,native_kind(&g.geometry_type))};
  for reason in reasons{fidelity.push(Issue{id:l.cfg.id.clone(),reason});}
@@ -236,17 +239,15 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  }else{coverage_contract(l,&l.cfg.style,native_kind(&g.geometry_type),g.measured,g.source_zoom_policy.is_some(),cap,std::env::var("MAP_TEGOLA_SPLIT_OVERLAY_PREVIEW").as_deref()==Ok("1"))};
  let Ok(overlay_profile)=coverage else{return Ok(false)};
  if let Some(profile)=overlay_profile{fidelity.push(Issue{id:l.cfg.id.clone(),reason:if profile==NativeOverlayProfile::ExactPoint{"exact_point_coordinate_preview"}else{"coarser_overlay_quantization"}});}
- if shared_extent_requires_covered_viewport(l,&l.cfg.style,native_kind(&g.geometry_type),cap,overlay_profile){fidelity.push(Issue{id:l.cfg.id.clone(),reason:"shared_extent_requires_covered_viewport"});}
+ if l.cfg.style.spatial_mask.is_some(){fidelity.push(Issue{id:l.cfg.id.clone(),reason:"managed_zero_buffer_mask_quantized_preview"});}
+ if shared_extent_requires_covered_viewport(l,&plain_style,native_kind(&g.geometry_type),cap,overlay_profile){fidelity.push(Issue{id:l.cfg.id.clone(),reason:"shared_extent_requires_covered_viewport"});}
  leaves.insert(l.cfg.id.clone(),Leaf{source_layer:g.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter),member:member.clone(),overlay_profile});
  if l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,g,member.as_deref()));}else if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:"native_style_not_maplibre_basic"});}
  }
  if leaves.len()!=bindings["leaves"].as_object().context("missing old bindings")?.len(){return Ok(false)}
  let req=Request{revision:rev.into(),cache_maxzoom:cap};
- // A paint-only rebind never upgrades an old immutable source contract.
- // Reuse the previously hashed allowance, permitting the new managed
- // profile only after every actual PostgreSQL leaf was attested above.
  let Some(allowance)=rebind_decoded_layer_allowance(source,all_managed)else{return Ok(false)};
- let bundle=generate(project,&req,source["source_id"].as_str().context("missing scope")?,data,&groups,&leaves,paint,&unsupported,&fidelity,allowance)?;
+ let bundle=generate(project,&req,source["source_id"].as_str().context("missing scope")?,data,&groups,&leaves,paint,&unsupported,&fidelity,source["cache_layout"]=="group_shards_v1",mask_profile,allowance)?;
  if bundle.map!=map||bundle.manifest!=manifest{return Ok(false)}
  publish(project,&req,&bundle)?;
  ensure!(read_pointer(&pointer)?.as_deref()==Some(raw.as_slice()),"active pointer changed during paint rebind");
@@ -299,7 +300,16 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
  let native=TegolaProjectCache::open(&export.join("export.json"),&cache,&socket).map_err(|_|bad("compiled manifest failed native validation"))?;
  let lease=if r.offline_only{None}else{Some(ensure_worker(&k,&b.map,r.cache_maxzoom,&export,&cache,&socket,dsn).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"Tegola worker readiness failed; previous generation unchanged".into()))?)};
  let started=lease.as_ref().is_some_and(|lease|lease.started);
- let checked=if r.offline_only{native.read_ready_async(tile).await.and_then(|v|v.context("offline readiness tile missing"))}else{native.acquire(tile).await};
+ let checked=if native.group_shards_enabled(){
+  let mut groups=BTreeSet::new();
+  let mask_profile=b.manifest["source_manifest"]["native_mask_profile"]=="zero_buffer_managed_v1";
+  for (idx,l) in app.layers.iter().enumerate(){if project_source_visibility_mask(&app,idx,r.cache_maxzoom,mask_profile)&(1u32<<tile.z)!=0{
+   if let Some(name)=b.bindings["leaves"][&l.cfg.id]["source_layer"].as_str(){groups.insert(name.to_owned());}
+  }}
+  if groups.is_empty(){Err(anyhow::anyhow!("readiness probe selects no vector source group"))}
+  else if r.offline_only{native.read_ready_groups_async(tile,&groups).await.and_then(|v|v.context("offline readiness groups missing"))}
+  else{native.acquire_groups_with(tile,&groups,||async{Ok(())}).await}
+ }else if r.offline_only{native.read_ready_async(tile).await.and_then(|v|v.context("offline readiness tile missing"))}else{native.acquire(tile).await};
  let checked=match checked{Ok(v)=>v,Err(_)=>{drop(lease);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY,"Tegola readiness tile exceeded profile or is unavailable; previous generation unchanged".into()))}};
  let bytes=checked.encoded().bytes.len();let digest=hex(&Sha256::digest(&checked.encoded().bytes));
  if checked.into_validated(&native).is_err(){drop(lease);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(bad("Tegola readiness decode failed"))}

@@ -549,6 +549,10 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
             }
         }
     }
+    if let (Some(memo),Some(runtime))=(&memo,&s.tegola){
+        let styles=requests.iter().map(|(idx,_)|(*idx,overrides.get(idx).and_then(|v|v.style.as_ref()).unwrap_or(&s.layers[*idx].cfg.style)));
+        runtime.plan_composite_groups(s,tile,styles,memo.tegola_memo());
+    }
     // Compatible catalog-bound visible layers can share a native spatial
     // SELECT even without an authored group. Exact bbox, effective zoom
     // predicate, simplification and operator authority are part of the key.

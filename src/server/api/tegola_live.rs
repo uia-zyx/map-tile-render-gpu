@@ -8,8 +8,8 @@ use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjec
 use serde::Deserialize;
 use map_tile_render_gpu::sdk::{NativeOverlayProfile,mvt_native_split_overlay_profile,mvt_native_shared_base_style};
 use serde_json::Value;
-use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,source_visibility_mask,member_for_filter,coverage_contract,regular_geometry_coverage_supported,PointDomain,point_coverage_contract,managed_point_domain,covering_point_domain};
-use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},io::Read,time::{Instant,Duration}};
+use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,source_visibility_mask,project_source_visibility_mask,mask_source_fields,server_mask_paint_style,member_for_filter,coverage_contract,regular_geometry_coverage_supported,PointDomain,point_coverage_contract,managed_point_domain,covering_point_domain};
+use std::{collections::{BTreeMap,BTreeSet,HashMap},path::{Path,PathBuf},io::Read,time::{Instant,Duration}};
 use tokio::sync::OnceCell;
 
 #[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
@@ -36,7 +36,7 @@ struct Bindings{
 }
 pub(super) struct Runtime{
     active:Active,pointer:PathBuf,bindings_dir:PathBuf,cache:TegolaProjectCache,bindings:BTreeMap<usize,Leaf>,
-    maplibre_unsupported:bool,native_fidelity_issues:Vec<Value>,zoom_policies:BTreeMap<usize,SourceZoomPolicy>,point_domains:BTreeMap<usize,PointDomain>,managed_layer:Option<usize>,external_source:Option<String>,
+    mask_profile:bool,maplibre_unsupported:bool,native_fidelity_issues:Vec<Value>,zoom_policies:BTreeMap<usize,SourceZoomPolicy>,point_domains:BTreeMap<usize,PointDomain>,managed_layer:Option<usize>,external_source:Option<String>,
 }
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn safe(v:&str)->bool{!v.is_empty()&&v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'-'|b'.'))&&v!="."&&v!=".."}
@@ -74,6 +74,9 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
     ensure!(cache.map()==active.map&&cache.project()==active.project&&cache.data_revision()==active.data_revision,"Tegola manifest generation mismatch");
     let manifest_doc:Value=read_json(&manifest,256*1024)?;
     let encoded_groups=manifest_doc["source_manifest"]["layers"].as_array().context("missing Tegola manifest source groups")?;
+    let mask_profile=manifest_doc["source_manifest"]["native_mask_profile"]=="zero_buffer_managed_v1";
+    ensure!(!mask_profile||cache.group_shards_enabled(),"managed mask requires group cache");
+
     let mut bindings=BTreeMap::new();let mut zoom_policies=BTreeMap::new();let mut point_domains=BTreeMap::new();let mut managed_layer=None;let mut external_source:Option<String>=None;
     let mut groups=BTreeSet::new();let mut bound_members=BTreeSet::new();
     for (idx,l) in app.layers.iter().enumerate(){
@@ -82,7 +85,9 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         let leaf=b.leaves.get(&l.cfg.id).context("Tegola active generation missing vector leaf")?;
         let identity=app.source_identities[idx].context("missing authorized source identity")?;
         ensure!(leaf.source_identity==hex(&identity.source)&&leaf.filter_identity==hex(&identity.filter),"Tegola source authorization identity differs");
-        cache.verify_native_style(&leaf.source_layer,&l.cfg.style)?;
+        let plain=server_mask_paint_style(app,idx,&l.cfg.style,mask_profile)?;
+        let fields=cache.verify_native_style(&leaf.source_layer,&plain)?;
+        ensure!(mask_source_fields(app,idx,mask_profile).iter().all(|f|fields.fields.contains_key(f)),"managed mask source field not selected");
         if let Some(contract)=cache.memberships(&leaf.source_layer){
             ensure!(source_cache::managed_regional_generation(l).is_some(),"managed source membership authorization changed");
             let expected=member_for_filter(l.catalog_leaf.as_ref().unwrap().filter.as_ref())?;
@@ -94,7 +99,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         let policy:Option<SourceZoomPolicy>=encoded.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?;
         ensure!(source_zoom_policy(l,&l.cfg.style,spec.geometry_kind,cache.maxzoom())?==policy,"Tegola source zoom schedule differs");
         if let Some(mask)=cache.source_visibility(&leaf.source_layer,leaf.member.as_deref())?{
-            let required=source_visibility_mask(l,cache.maxzoom());
+            let required=project_source_visibility_mask(app,idx,cache.maxzoom(),mask_profile);
             ensure!(mask&required==required,"Tegola saved source visibility differs; recompile source");
         }
 
@@ -131,7 +136,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
     ensure!(!bindings.is_empty()&&bindings.len()==b.leaves.len()&&groups.len()==cache.specs().len(),"Tegola generation includes unbound or missing source data");
     let declared=cache.specs().iter().flat_map(|s|cache.memberships(&s.layer.name).into_iter().flat_map(|m|m.keys().map(|k|(s.layer.name.clone(),k.clone())))).collect::<BTreeSet<_>>();
     ensure!(declared==bound_members,"Tegola generation includes unbound logical memberships");
-    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,maplibre_unsupported:!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,zoom_policies,point_domains,managed_layer,external_source});
+    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,mask_profile,maplibre_unsupported:!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,zoom_policies,point_domains,managed_layer,external_source});
     rt.verify(app)?;
     Ok(Some(rt))
 }
@@ -209,18 +214,34 @@ impl Runtime{
     pub(super) fn verify_stamp(&self,app:&App)->Result<()> {self.verify(app)}
     pub(super) fn binding_name(&self,idx:usize)->Option<&str>{self.bindings.get(&idx).map(|v|v.source_layer.as_str())}
     pub(super) fn maxzoom(&self)->u8{self.cache.maxzoom()}
-    fn verify_style(&self,idx:usize,style:&Style)->Result<&MvtLayerSpec>{
+    fn verify_style(&self,app:&App,idx:usize,style:&Style)->Result<&MvtLayerSpec>{
         let name=self.binding_name(idx).context("Tegola active layer not bound")?;
-        self.cache.verify_native_style(name,style)
+        let plain=server_mask_paint_style(app,idx,style,self.mask_profile)?;
+        if let Some(mask)=&style.spatial_mask{
+            for src in &mask.sources{
+                let source_idx=*app.ids.get(&src.layer_id).context("unknown mask source")?;
+                let group=self.binding_name(source_idx).context("unbound mask source")?;
+                let spec=self.cache.specs().iter().find(|s|s.layer.name==group).context("missing mask source specification")?;
+                ensure!(spec.geometry_kind==map_tile_render_gpu::mvt_decode::MvtGeometryKind::Polygon&&src.filter.as_ref().is_none_or(|f|spec.layer.fields.contains_key(&f.field)),"managed mask source uses unselected field or geometry");
+            }
+        }
+        self.cache.verify_native_style(name,&plain)
+    }
+    fn public_groups(&self,app:&App,z:u8)->BTreeSet<String>{
+        self.bindings.iter().filter(|(idx,_)|source_visibility_mask(&app.layers[**idx],self.cache.maxzoom())&(1u32<<z)!=0).map(|(_,leaf)|leaf.source_layer.clone()).collect()
     }
     async fn acquire(&self,app:&App,target:Tile)->Result<TegolaProjectTile>{
-        let anchor=map_tile_render_gpu::mvt_decode::ancestor_tile(target,target.z.min(self.cache.maxzoom())).ok();
-        self.acquire_inner(app,target).await.map_err(|e|CacheFault::at(e,"cache_acquire",anchor,None))
+        self.acquire_selected(app,target,None).await
     }
-    async fn acquire_inner(&self,app:&App,target:Tile)->Result<TegolaProjectTile>{
+    async fn acquire_selected(&self,app:&App,target:Tile,groups:Option<&BTreeSet<String>>)->Result<TegolaProjectTile>{
+        let anchor=map_tile_render_gpu::mvt_decode::ancestor_tile(target,target.z.min(self.cache.maxzoom())).ok();
+        self.acquire_inner(app,target,groups).await.map_err(|e|CacheFault::at(e,"cache_acquire",anchor,None))
+    }
+    async fn acquire_inner(&self,app:&App,target:Tile,groups:Option<&BTreeSet<String>>)->Result<TegolaProjectTile>{
         self.verify(app)?;
         if super::admission::is_prefetch()||self.active.offline_only{
-            let tile=self.cache.read_ready_async(target).await?.context("offline/speculative Tegola parent is not ready")?;
+            let ready=if let Some(groups)=groups{self.cache.read_ready_groups_async(target,groups).await?}else{self.cache.read_ready_async(target).await?};
+            let tile=ready.context("offline/speculative Tegola parent is not ready")?;
             self.verify(app)?;return Ok(tile)
         }
         #[cfg(target_os="linux")]
@@ -228,16 +249,18 @@ impl Runtime{
             let project=self.active.project.clone();let map=self.active.map.clone();let cap=self.cache.maxzoom();
             let style_revision=self.active.style_revision.clone();let data_revision=self.active.data_revision.clone();
             let dsn=app.layers.iter().find_map(|l|l.dsn.clone()).context("saved source unavailable")?;
-            self.cache.acquire_with(target,move||async move{
+            let ensure=move||async move{
                 super::live_projects::tegola_compile::manager::ensure_active_worker(&project,&map,cap,&dsn,&style_revision,&data_revision).await
-            }).await?
-        }else{self.cache.acquire(target).await?};
-        #[cfg(all(unix,not(target_os="linux")))]let tile=self.cache.acquire(target).await?;
-        #[cfg(not(unix))]let tile=self.cache.read_ready_async(target).await?.context("Tegola producer IPC currently requires Unix; read ready cache only")?;
+            };
+            if let Some(groups)=groups{self.cache.acquire_groups_with(target,groups,ensure).await?}
+            else{self.cache.acquire_with(target,ensure).await?}
+        }else{if let Some(groups)=groups{self.cache.acquire_groups_with(target,groups,||async{Ok(())}).await?}else{self.cache.acquire(target).await?}};
+        #[cfg(all(unix,not(target_os="linux")))]let tile=if let Some(groups)=groups{self.cache.acquire_groups_with(target,groups,||async{Ok(())}).await?}else{self.cache.acquire(target).await?};
+        #[cfg(not(unix))]let tile=if let Some(groups)=groups{self.cache.read_ready_groups_async(target,groups).await?}else{self.cache.read_ready_async(target).await?}.context("Tegola producer IPC currently requires Unix; read ready cache only")?;
         self.verify(app)?;Ok(tile)
     }
-    async fn prepare(&self,app:&App,target:Tile,members:&RequestMemo)->Result<Arc<PreparedParent>>{
-        let raw=self.acquire(app,target).await?;let anchor=raw.encoded().anchor;
+    async fn prepare(&self,app:&App,target:Tile,members:&RequestMemo,groups:Option<&BTreeSet<String>>)->Result<Arc<PreparedParent>>{
+        let raw=self.acquire_selected(app,target,groups).await?;let anchor=raw.encoded().anchor;
         let cache=self.cache.clone();let map=self.active.map.clone();
         let (layers,dense_decode_reservation)=tokio::task::spawn_blocking(move||->Result<_>{
             let raw=raw.into_validated(&cache)?;let dense_decode_reservation=raw.decode_reservation();let mut result=BTreeMap::new();let mut index_bytes=0usize;
@@ -261,13 +284,14 @@ impl Runtime{
         Ok(Arc::new(PreparedParent{map,anchor,layers,_dense_decode_reservation:dense_decode_reservation,member_bytes:members.member_bytes.clone(),member_builds:members.member_builds.clone()}))
     }
     fn checked_source_anchor(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style)->Result<(&MvtLayerSpec,Tile)>{
-        let spec=self.verify_style(idx,style)?;
+        let spec=self.verify_style(app,idx,style)?;
         let kind=self.cache.specs().iter().find(|s|s.layer.name==spec.name).context("missing source zoom specification")?.geometry_kind;
         ensure!(source_zoom_policy(&app.layers[idx],style,kind,self.cache.maxzoom())?.as_ref()==self.zoom_policies.get(&idx),"Tegola source zoom schedule changed; recompile source");
         ensure!(!self.zoom_policies.contains_key(&idx)||target.z<=self.cache.maxzoom(),"Tegola source simplification requires actual XYZ");
         let anchor=shared_physical_anchor(target,self.cache.maxzoom())?;
         let coverage=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
-        let bbox=source_coverage_bbox(target,bbox,style,kind);
+        let plain=server_mask_paint_style(app,idx,style,self.mask_profile)?;
+        let bbox=if style.spatial_mask.is_some()&&bbox==super::source_cache::saved_composite_bbox(style,target){source_coverage_bbox(target,super::source_cache::saved_composite_bbox(&plain,target),&plain,kind)}else{source_coverage_bbox(target,bbox,style,kind)};
         ensure!(bbox[0]>=coverage[0]&&bbox[1]>=coverage[1]&&bbox[2]<=coverage[2]&&bbox[3]<=coverage[3],"Tegola encoded parent does not cover this style search buffer");
         Ok((spec,anchor))
     }
@@ -286,14 +310,62 @@ impl Runtime{
             ApiErrorData::typed(StatusCode::UNPROCESSABLE_ENTITY,message,code,false).at("tegola_source",Some(&app.layers[idx].cfg.id))
         })
     }
+    fn mask_anchor(&self,app:&App,idx:usize,target:Tile,src:&map_tile_render_gpu::spatial_mask::MaskSource)->Result<(&str,Tile)>{
+        ensure!(self.mask_profile&&src.buffer_m==0.&&source_cache::managed_regional_generation(&app.layers[idx]).as_deref()==Some(self.active.data_revision.as_str())&&!self.zoom_policies.contains_key(&idx),"managed mask source profile differs");
+        let name=self.binding_name(idx).context("unbound managed mask source")?;
+        let spec=self.cache.specs().iter().find(|s|s.layer.name==name).context("missing managed mask source specification")?;
+        ensure!(spec.geometry_kind==map_tile_render_gpu::mvt_decode::MvtGeometryKind::Polygon&&src.filter.as_ref().is_none_or(|f|spec.layer.fields.contains_key(&f.field)),"managed mask source uses unselected field or geometry");
+        let anchor=shared_physical_anchor(target,self.cache.maxzoom())?;
+        let needed=target.lonlat_bounds(src.padding(target.z));let available=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
+        ensure!(needed[0]>=available[0]&&needed[1]>=available[1]&&needed[2]<=available[2]&&needed[3]<=available[3],"Tegola encoded parent does not cover this style search buffer");
+        Ok((name,anchor))
+    }
+    pub(super) async fn mask_source(&self,app:&App,idx:usize,target:Tile,src:&map_tile_render_gpu::spatial_mask::MaskSource,memo:Option<&RequestMemo>)->Result<Arc<Scene>>{
+        self.verify(app)?;
+        let (name,anchor)=self.mask_anchor(app,idx,target,src)?;
+        let scene=self.prepared_at(app,idx,name,anchor,memo).await?.scene;
+        self.verify(app)?;Ok(scene)
+    }
+    fn exact_point_anchor(&self,idx:usize,target:Tile,padding:f64)->Result<Option<Tile>>{
+        if let Some(domain)=self.point_domains.get(&idx){covering_point_domain(target,self.cache.maxzoom(),sources::MVT_BUFFER_PX,padding,domain)}
+        else{Ok(Some(map_tile_render_gpu::mvt_decode::covering_ancestor(target,self.cache.maxzoom(),sources::MVT_BUFFER_PX,padding)?))}
+    }
+    /// Group all actual selected source requests by their exact physical
+    /// coverage anchor before fanout. Reuse the same helper as execution;
+    /// unsupported/custom requests still fail at their ordinary typed stage.
+    pub(super) fn plan_composite_groups<'a>(&self,app:&App,target:Tile,styles:impl IntoIterator<Item=(usize,&'a Style)>,memo:&RequestMemo){
+        if !self.cache.group_shards_enabled(){return}
+        let mut planned=HashMap::<Tile,BTreeSet<String>>::new();
+        for (idx,style) in styles{
+            if self.mask_profile{if let Some(mask)=&style.spatial_mask{
+                for src in mask.sources.iter().filter(|v|v.active(target.z)){if let Some(source_idx)=app.ids.get(&src.layer_id){
+                    if let Ok((name,anchor))=self.mask_anchor(app,*source_idx,target,src){planned.entry(anchor).or_default().insert(name.to_owned());}
+                }}
+            }}
+            let Some(binding)=self.bindings.get(&idx)else{continue};
+            let bbox=super::source_cache::saved_composite_bbox(style,target);
+            let anchors:Result<Vec<Tile>>=if !target.is_metatile()&&binding.overlay_profile==Some(NativeOverlayProfile::ExactPoint){
+                let padding=style.query_padding_for_zoom(target.z).max(memo.circle_halo().unwrap_or(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING));
+                self.exact_point_anchor(idx,target,padding).map(|a|a.into_iter().collect())
+            }else if !target.is_metatile()&&binding.overlay_profile==Some(NativeOverlayProfile::MeasuredTangent){
+                split_anchors(target,self.cache.maxzoom(),style).map(|(base,label)|std::iter::once(base).chain(label).collect())
+            }else{self.checked_source_anchor(app,idx,target,bbox,style).map(|(_,anchor)|vec![anchor])};
+            if let Ok(anchors)=anchors{for anchor in anchors{
+                // Do not batch a source masked out at this physical key; its
+                // actual path returns an explicit coverage/recompile error.
+                if self.cache.source_visibility(&binding.source_layer,binding.member.as_deref()).is_ok_and(|mask|mask.is_none_or(|m|m&(1u32<<anchor.z)!=0)){
+                    planned.entry(anchor).or_default().insert(binding.source_layer.clone());
+                }
+            }}
+        }
+        let _=memo.planned_groups.set(planned);
+    }
     async fn exact_point_at(&self,app:&App,idx:usize,target:Tile,style:&Style,padding:f64,memo:Option<&RequestMemo>)->Result<PreparedMember>{
         self.verify(app)?;
-        let spec=self.verify_style(idx,style)?;
+        let spec=self.verify_style(app,idx,style)?;
         let kind=self.cache.specs().iter().find(|s|s.layer.name==spec.name).context("missing exact Point specification")?.geometry_kind;
         ensure!(self.cache.exact_point_source(&spec.name)&&point_coverage_contract(&app.layers[idx],style,kind,self.zoom_policies.contains_key(&idx),self.cache.maxzoom(),self.point_domains.get(&idx))==Ok(NativeOverlayProfile::ExactPoint),"Tegola exact Point overlay profile changed");
-        let anchor=if let Some(domain)=self.point_domains.get(&idx){
-            covering_point_domain(target,self.cache.maxzoom(),sources::MVT_BUFFER_PX,padding,domain)?
-        }else{Some(map_tile_render_gpu::mvt_decode::covering_ancestor(target,self.cache.maxzoom(),sources::MVT_BUFFER_PX,padding)?)};
+        let anchor=self.exact_point_anchor(idx,target,padding)?;
         let result=if let Some(anchor)=anchor{self.prepared_at(app,idx,&spec.name,anchor,memo).await?}else{
             // Exact attested source extent proves no points in this entire
             // candidate neighborhood. Do not fetch an unrelated cache key.
@@ -322,7 +394,7 @@ impl Runtime{
     pub(super) async fn split_scene(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style,memo:Option<&RequestMemo>)->Result<Option<(Arc<Scene>,Option<Arc<Scene>>)>>{
         let Some(profile)=self.bindings.get(&idx).and_then(|b|b.overlay_profile)else{return Ok(None);};
         self.verify(app)?;
-        let spec=self.verify_style(idx,style)?;
+        let spec=self.verify_style(app,idx,style)?;
         let kind=self.cache.specs().iter().find(|s|s.layer.name==spec.name).context("missing split overlay source specification")?.geometry_kind;
         // Preserve the existing strict expanded source path and explicit
         // caller extents. Only ordinary internal composite viewport may split.
@@ -353,10 +425,9 @@ impl Runtime{
         if let Some(mask)=self.cache.source_visibility(name,self.bindings.get(&idx).and_then(|b|b.member.as_deref()))?{
             ensure!(mask&(1u32<<anchor.z)!=0,"Tegola physical source visibility excludes overlay anchor; recompile required");
         }
-        let parent=match memo{
-            Some(memo)=>memo.slot(anchor)?.get_or_try_init(||self.prepare(app,anchor,memo)).await?.clone(),
-            None=>self.prepare(app,anchor,&RequestMemo::default()).await?,
-        };
+        let local=RequestMemo::default();let memo=memo.unwrap_or(&local);
+        let groups=self.cache.group_shards_enabled().then(||memo.groups_for(anchor,name));
+        let parent=memo.slot_groups(anchor,groups.as_ref())?.get_or_try_init(||self.prepare(app,anchor,memo,groups.as_ref())).await?.clone();
         ensure!(parent.map==self.active.map&&parent.anchor==anchor,"Tegola request attempted to reuse another anchor");
         let layer=parent.layers.get(name).context("Tegola decoded source layer absent")?;
         if let Some(member)=self.bindings.get(&idx).and_then(|leaf|leaf.member.as_deref()){
@@ -392,22 +463,28 @@ struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLaye
 /// the request drops the source scene once no renderer retains it.
 pub(super) struct RequestMemo{
     circle_halo:std::sync::OnceLock<f64>,
-    parents:std::sync::Mutex<std::collections::HashMap<Tile,Arc<OnceCell<Arc<PreparedParent>>>>>,
+    planned_groups:std::sync::OnceLock<HashMap<Tile,BTreeSet<String>>>,
+    parents:std::sync::Mutex<std::collections::HashMap<(Tile,Vec<String>),Arc<OnceCell<Arc<PreparedParent>>>>>,
     member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>,
 }
 impl Default for RequestMemo{
-    fn default()->Self{Self{circle_halo:Default::default(),parents:Default::default(),member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}}
+    fn default()->Self{Self{circle_halo:Default::default(),planned_groups:Default::default(),parents:Default::default(),member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}}
 }
 impl RequestMemo{
     pub(super) fn set_circle_halo(&self,padding:f64){let _=self.circle_halo.set(padding);}
     fn circle_halo(&self)->Option<f64>{self.circle_halo.get().copied()}
-    fn slot(&self,anchor:Tile)->Result<Arc<OnceCell<Arc<PreparedParent>>>>{
+    fn groups_for(&self,anchor:Tile,name:&str)->BTreeSet<String>{
+        self.planned_groups.get().and_then(|v|v.get(&anchor)).filter(|g|g.contains(name)).cloned().unwrap_or_else(||BTreeSet::from([name.to_owned()]))
+    }
+    fn slot(&self,anchor:Tile)->Result<Arc<OnceCell<Arc<PreparedParent>>>>{self.slot_groups(anchor,None)}
+    fn slot_groups(&self,anchor:Tile,groups:Option<&BTreeSet<String>>)->Result<Arc<OnceCell<Arc<PreparedParent>>>>{
         let mut parents=self.parents.lock().map_err(|_|anyhow::anyhow!("Tegola request anchor coordination unavailable"))?;
-        if let Some(p)=parents.get(&anchor){return Ok(p.clone());}
+        let key=(anchor,groups.map(|v|v.iter().cloned().collect()).unwrap_or_default());
+        if let Some(p)=parents.get(&key){return Ok(p.clone());}
         // One detailed geometry key, plus at most two overlay halo tiers.
         // Each parent already has independent strict decode and scene budgets.
         ensure!(parents.len()<3,"Tegola request physical anchor budget exceeded");
-        let p=Arc::new(OnceCell::new());parents.insert(anchor,p.clone());Ok(p)
+        let p=Arc::new(OnceCell::new());parents.insert(key,p.clone());Ok(p)
     }
 }
 fn split_anchors(target:Tile,cap:u8,style:&Style)->Result<(Tile,Option<Tile>)>{
@@ -441,7 +518,16 @@ pub(super) async fn tile(app:&Shared,z:u8,x:u32,y:&str,query:TileQuery)->ApiResu
     let y=y.strip_suffix(".pbf").ok_or_else(||bad("Tegola tile must end with .pbf"))?.parse::<u32>().map_err(bad)?;
     let t=Tile::new(z,x,y).map_err(bad)?;
     if z>rt.maxzoom(){return Err(bad("request the actual Tegola source XYZ at or below its maxzoom; MapLibre overzooms locally"));}
-    let raw=rt.acquire(app,t).await.map_err(|e|source_error(app,None,t,e))?.into_encoded();
+    let raw=if rt.cache.group_shards_enabled(){
+        let groups=rt.public_groups(app,t.z);
+        if groups.is_empty(){
+            rt.verify(app).map_err(|e|source_error(app,None,t,e))?;
+            let bytes=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast()).finish().map_err(|e|fail(e.into()))?;
+            rt.verify(app).map_err(|e|source_error(app,None,t,e))?;
+            return Ok(([(header::CONTENT_TYPE,"application/vnd.mapbox-vector-tile"),(header::CONTENT_ENCODING,"gzip"),(header::CACHE_CONTROL,"no-store")],bytes).into_response());
+        }
+        rt.acquire_selected(app,t,Some(&groups)).await
+    }else{rt.acquire(app,t).await}.map_err(|e|source_error(app,None,t,e))?.into_encoded();
     let gzip=raw.bytes.starts_with(&[0x1f,0x8b]);
     let mut response=( [(header::CONTENT_TYPE,"application/vnd.mapbox-vector-tile"),(header::CACHE_CONTROL,"no-store")],raw.bytes).into_response();
     if gzip{response.headers_mut().insert(header::CONTENT_ENCODING,header::HeaderValue::from_static("gzip"));}
