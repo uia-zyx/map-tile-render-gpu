@@ -24,7 +24,7 @@ def run():
  INSERT INTO {schema}.planet_osm_line(id,name,kind,category,tags,label_priority,overview,way)
  SELECT 'page-select-fixture-noise-'||id,'Distant '||id,'page-select-oracle','road','{{}}'::jsonb,id%9,'no',ST_Multi(ST_MakeLine(pt ORDER BY i)) FROM p GROUP BY id;
  WITH b AS (SELECT ST_Centroid(ST_TileEnvelope({Z},{X},{Y})) c), p AS (
- SELECT id,i,ST_Translate(c,-3900.+i*130.,-250.+id*280.+70.*sin(i*.18)) pt FROM b,generate_series(1,2) id,generate_series(0,60) i)
+ SELECT id,i,ST_Translate(c,-3900.+i*130.,-1150.+id*500.+10.*i+70.*sin(i*.18)) pt FROM b,generate_series(1,2) id,generate_series(0,60) i)
  INSERT INTO {schema}.planet_osm_line(id,name,kind,category,tags,label_priority,overview,way)
  SELECT 'page-select-fixture-cross-'||id,'Crossing '||id,'page-select-oracle','road','{{}}'::jsonb,80,'no',ST_Multi(ST_MakeLine(pt ORDER BY i)) FROM p GROUP BY id;
  ANALYZE {schema}.planet_osm_line;""")
@@ -37,7 +37,7 @@ def run():
    conf.write_text(json.dumps({'renderer':'cpu','layers':[],'catalog':{'sources':[{'id':'regional','title':'Managed fixture','dsn_env':'MAP_REGION_DSN','tables':[{'id':'lines','schema':schema,'table':'planet_osm_line','geometry_column':'way'}]}]}}))
    # The two adjacent child frames use the real 1200px label halo. Independent
    # spatial SQL selects complete source geometries, not encoded packets.
-   data=sql(f"""WITH t AS(SELECT ST_Collect(ST_TileEnvelope({Z},{X},{Y}),ST_TileEnvelope({Z},{X+1},{Y})) g), frame AS(SELECT ST_Expand(ST_Envelope(g),1200.*(ST_XMax(ST_TileEnvelope({Z},{X},{Y}))-ST_XMin(ST_TileEnvelope({Z},{X},{Y})))/256.) g FROM t)
+   data=sql(f"""WITH t AS(SELECT ST_Collect(ST_TileEnvelope({Z},{X},{Y}),ST_TileEnvelope({Z},{X},{Y+1})) g), frame AS(SELECT ST_Expand(ST_Envelope(g),1200.*(ST_XMax(ST_TileEnvelope({Z},{X},{Y}))-ST_XMin(ST_TileEnvelope({Z},{X},{Y})))/256.) g FROM t)
    SELECT json_build_object('type','FeatureCollection','features',json_agg(json_build_object('type','Feature','geometry',ST_AsGeoJSON(ST_Transform(way,4326),15)::json,'properties',json_build_object('name',name,'label_priority',label_priority)) ORDER BY ST_XMin(Box3D(way)),ST_YMin(Box3D(way)),id)) FROM {schema}.planet_osm_line,frame WHERE kind='page-select-oracle' AND ST_Intersects(way,frame.g);""")
    oracle=json.loads(data);assert len(oracle['features'])==2,oracle
    source=root/'original.geojson';source.write_text(data)
@@ -46,11 +46,11 @@ def run():
    pointer=root/'managed-active';pointer.write_text(generation)
    env=os.environ.copy();env.update(MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{p}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_DISK_TILE_CACHE_MODE='off')
    oe={k:v for k,v in os.environ.items() if not k.startswith('MAP_')};oe.update(MAP_CONFIG=str(original),MAP_BIND=f'127.0.0.1:{q}',MAP_RENDERER='cpu',MAP_DISK_TILE_CACHE_MODE='off')
-   def get(host,pp,x):
-    st,raw=call(host,'GET',pp+f'/composite/{Z}/{x}/{Y}.png?'+urlencode({'layers':'road','renderer':'cpu','priorities':'0'}));assert st==200,(st,raw[:500]);return rgba(raw)
-   def compare(x):
-    a,b=get(base,prefix,x),get(other,'',x)
-    assert a.getchannel('A').getbbox() and a.tobytes()==b.tobytes(),(x,sum(v!=w for v,w in zip(a.tobytes(),b.tobytes())))
+   def get(host,pp,y):
+    st,raw=call(host,'GET',pp+f'/composite/{Z}/{X}/{y}.png?'+urlencode({'layers':'road','renderer':'cpu','priorities':'0'}));assert st==200,(st,raw[:500]);return rgba(raw)
+   def compare(y):
+    a,b=get(base,prefix,y),get(other,'',y)
+    assert a.getchannel('A').getbbox() and a.tobytes()==b.tobytes(),(y,sum(v!=w for v,w in zip(a.tobytes(),b.tobytes())))
     return a
    with process(SERVER,[],oe,root/'oracle.log','page-select-oracle',health=other+'/healthz'):
     with process(SERVER,[],env,root/'select.log','page-select',health=base+'/healthz'):
@@ -63,6 +63,7 @@ def run():
      receipts=list((root/'cache'/plan['map']).rglob('*.rms-pages.json'));assert len(receipts)==1,receipts
      receipt=json.loads(receipts[0].read_text());pages=receipt['pages'];budgets=receipt['budgets']
      assert sum(d['features'] for d in pages)==20426 and len(pages)>1,receipt
+     assert (receipt['z'],receipt['x'],receipt['y'])==(11,1238,655),receipt
      # Verify the test actually defeats old coarse page-level admission.
      span=2*ORIGIN/(2**Z);xmin=-ORIGIN+X*span-1200*span/256;xmax=-ORIGIN+(X+1)*span+1200*span/256
      ymax=ORIGIN-Y*span+1200*span/256;ymin=ORIGIN-(Y+1)*span-1200*span/256
@@ -70,10 +71,13 @@ def run():
      bx=(*ll(xmin,ymin),*ll(xmax,ymax))
      hits=[(d,b) for d,b in zip(pages,budgets) if d['bbox'][0]<=bx[2] and d['bbox'][2]>=bx[0] and d['bbox'][1]<=bx[3] and d['bbox'][3]>=bx[1]]
      assert sum(d['features'] for d,b in hits)>20000 or sum(b['decoded_bytes'] for d,b in hits)>32*1024*1024,(len(hits),receipt)
-     left,right=compare(X),compare(X+1);assert counts()==(before[0]+1,before[1])
+     # Keep X fixed: east neighbor X+1 can legitimately select a finer
+     # z12 source; these north/south neighbors need the identical z11 key.
+     left=compare(Y);assert counts()==(before[0]+1,before[1]),('first child',before,counts())
+     right=compare(Y+1);assert counts()==(before[0]+1,before[1]),('same-anchor adjacent south child',before,counts())
     with process(SERVER,[],env,root/'warm.log','page-select-warm',health=base+'/healthz'):
-     assert compare(X).tobytes()==left.tobytes() and compare(X+1).tobytes()==right.tobytes()
-     assert counts()==(before[0]+1,before[1])
+     assert compare(Y).tobytes()==left.tobytes() and compare(Y+1).tobytes()==right.tobytes()
+     assert counts()==(before[0]+1,before[1]),('restart',before,counts())
    OUT.mkdir(parents=True,exist_ok=True);left.save(OUT/'page-selected-left.png');right.save(OUT/'page-selected-right.png')
    print('TEGOLA_PAGE_VIEWPORT_SELECTION_PASS complete20426, actual page false positives',sum(d['features'] for d,b in hits),'selected2 long crossing roads exact adjacent RGBA, warm/restart SQL0',flush=True)
  finally:sql(cleanup)
