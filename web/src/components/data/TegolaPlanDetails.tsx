@@ -1,0 +1,26 @@
+import type {TegolaIssue,TegolaPreparation} from './useTegolaPreparation';
+import {nativePlanCompatible} from './useTegolaPreparation';
+import {useTranslation} from '../../i18n';
+const reasonLabels:Record<string,string>={
+ native_style_not_maplibre_basic:'Сложное оформление требует серверный PNG',
+ non_tegola_source:'Источник не относится к векторным тайлам Tegola',
+ exact_point_coordinate_preview:'Координаты точечных объектов: проверенный точный профиль',
+ coarser_overlay_quantization:'Недостаточная точность геометрии вспомогательного слоя',
+ shared_extent_requires_covered_viewport:'Для совместной области требуется покрытие исходного тайла',
+ typed_catalog_predicate_unsupported:'Условие выборки не поддерживается компилятором',
+ typed_catalog_predicate_or_measured_profile_unsupported:'Условие или линейный профиль не поддерживается',
+ line_full_path_dash_phase:'Требуется исходная фаза штрихов по полной линии',
+ line_full_path_label_anchor:'Требуется исходная привязка подписи по полной линии',
+};
+export function TegolaPlanDetails({preparation,titles={}}:{preparation:TegolaPreparation;titles?:Record<string,string>}){
+ const {t}=useTranslation();const p=preparation.plan;
+ if(!p&&!preparation.phase&&!preparation.error)return null;
+ const groups=(kind:string,issues:TegolaIssue[])=>{const grouped=new Map<string,string[]>();for(const i of issues)grouped.set(i.reason,[...(grouped.get(i.reason)??[]),titles[i.id]&&titles[i.id]!==i.id?titles[i.id]+' · '+i.id:i.id]);return grouped.size>0&&<details className="data-disclosure"><summary>{t(kind)} · {issues.length}</summary>{[...grouped].map(([reason,ids])=><div key={reason}><strong>{t(reasonLabels[reason]??reason)}</strong><small> ({reason})</small><ul>{[...new Set(ids)].map(id=><li key={id}>{id}</li>)}</ul></div>)}</details>};
+ return <div className="tegola-plan" data-testid="tegola-plan">
+ {preparation.phase&&<p role="status">{t(preparation.phase==='planning'?'Проверяем Tegola…':'Подготавливаем и проверяем кеш Tegola…')}</p>}
+ {preparation.error&&<p role="alert">{preparation.error}</p>}
+ {p&&<><strong role="status">{!nativePlanCompatible(p)?t('Подготовка заблокирована: сохранённый стиль не изменён.'):p.maplibre_style_compatible?t('План совместим с PBF'):t('Полный стиль доступен в PNG; PBF не воспроизводит все элементы.')}</strong><small>{t('Группы запросов')}: {p.query_groups}</small>
+ {groups('Ошибки подготовки',p.issues)}{groups('Точность PNG',p.native_fidelity_issues)}{groups('Ограничения PBF',p.maplibre_unsupported)}
+ </>}
+ </div>;
+}

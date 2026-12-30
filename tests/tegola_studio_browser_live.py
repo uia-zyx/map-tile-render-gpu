@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Real Studio project selection, one cache control, native PNG and raw Tegola MapLibre."""
 import contextlib, io, json, math, os, pathlib, shutil, socket, subprocess, sys, tempfile, time
-from urllib.request import urlopen
+from urllib.request import urlopen,Request
 from PIL import Image
 from playwright.sync_api import sync_playwright
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 BIN=pathlib.Path(sys.argv[1]).resolve();GO=pathlib.Path(sys.argv[2]).resolve();OUT=pathlib.Path(sys.argv[3]).resolve();OUT.mkdir(parents=True,exist_ok=True)
 def get(base,path):
     with urlopen(base+path,timeout=60) as r:return json.load(r)
+def mutate(base,path,body,method='POST'):
+    req=Request(base+path,data=json.dumps(body).encode(),headers={'Content-Type':'application/json'},method=method)
+    with urlopen(req,timeout=60) as r:return json.load(r)
 def run():
     with tempfile.TemporaryDirectory() as td:
         root=pathlib.Path(td)
@@ -45,10 +48,11 @@ def run():
                     page.wait_for_url('**/*project=tegola-ui*')
                     panel=page.get_by_role('region',name='Tegola');panel.wait_for()
                     assert page.get_by_text('Компактный z20–22',exact=False).count()==0
-                    panel.get_by_role('button',name='Проверить совместимость').click()
-                    panel.get_by_text('План совместим с PBF',exact=True).wait_for(timeout=60000)
-                    panel.get_by_role('button',name='Активировать Tegola',exact=True).click()
+                    # Intentional create/select must prepare automatically; no
+                    # manual plan or activation click is needed.
                     panel.get_by_text('Tegola активен',exact=True).wait_for(timeout=120000)
+                    assert any('/api/projects/tegola-ui/tegola/plan' in u for u in requests)
+                    assert any('/api/projects/tegola-ui/tegola/activate' in u for u in requests)
                     status=get(base,'/api/projects/tegola-ui/tegola/status')
                     assert status['available'] and status['map'] and status['style_revision']
                     page.screenshot(path=str(OUT/'tegola-single-cache.png'))
@@ -66,8 +70,51 @@ def run():
                         assert sum(r>235 and b>235 and g<25 for r,g,b in pixels)>100,w
                         urls=requests[before:];assert any('/tegola/style.json?' in u for u in urls) and any('/tegola/tiles/14/' in u for u in urls),urls
                         assert not any('/mvt-composite/' in u for u in urls),urls
+                    # A preserved richer paint (native multiply blend) can
+                    # be used from the same cache, without false PBF success.
+                    page.set_viewport_size({'width':1280,'height':900})
+                    rich='/api/projects/tegola-rich'
+                    draft=mutate(base,rich,{'title':'Tegola rich','clone_configured':True})['active']
+                    def leaf(nodes):
+                        for node in nodes:
+                            if node['kind']=='layer':return node
+                            if node['kind']=='group':
+                                found=leaf(node['children'])
+                                if found:return found
+                    leaf(draft['nodes'])['blend_mode']='multiply'
+                    saved=mutate(base,rich,draft,'PUT');rich_revision=saved['revision']
+                    page.goto(base+'/studio?project=tegola-rich&lang=ru')
+                    page.locator('#health[data-status=ok]').wait_for(state='attached')
+                    page.locator('.tegola-map-preparation').get_by_role('button',name='Подготовить кеш Tegola').click()
+                    page.wait_for_function("!document.querySelector('.tegola-map-preparation')",timeout=120000)
+                    rich_status=get(base,rich+'/tegola/status')
+                    assert rich_status['available'] and rich_status['maplibre_unsupported'] is True and rich_status['style_revision']==rich_revision,rich_status
+                    page.wait_for_function("document.querySelector('#tileStatus')?.innerText.match(/^PNG · [1-9]/)",timeout=120000)
+                    image=page.locator('#map').screenshot(path=str(OUT/'tegola-rich-native-png.png'))
+                    assert sum(r>150 and b>150 and g<100 for r,g,b in Image.open(io.BytesIO(image)).convert('RGB').getdata())>100
+                    before=len(requests);page.get_by_role('button',name='PBF + JSON',exact=True).click()
+                    page.get_by_text('Полный стиль доступен в PNG; PBF не воспроизводит все элементы.',exact=True).wait_for()
+                    assert page.get_by_role('button',name='PNG',exact=True).get_attribute('aria-pressed')=='true'
+                    assert not any('/tegola/style.json?' in u or '/mvt-composite/' in u for u in requests[before:])
+                    assert get(base,rich)['revision']==rich_revision and get(base,rich)['active']==saved['active']
+                    page.screenshot(path=str(OUT/'tegola-rich-pbf-limitation.png'))
+                    # A genuinely unsupported native geometry profile must
+                    # not activate or alter the saved project.
+                    blocked='/api/projects/tegola-blocked'
+                    draft=mutate(base,blocked,{'title':'Tegola blocked','clone_configured':True})['active']
+                    leaf(draft['nodes'])['style']['generalize']=True
+                    saved=mutate(base,blocked,draft,'PUT')
+                    page.goto(base+'/studio?project=tegola-blocked&lang=ru')
+                    page.locator('#health[data-status=ok]').wait_for(state='attached')
+                    before=len(requests)
+                    page.locator('.tegola-map-preparation').get_by_role('button',name='Подготовить кеш Tegola').click()
+                    page.get_by_text('Подготовка заблокирована: сохранённый стиль не изменён.',exact=True).wait_for(timeout=60000)
+                    assert not any('/tegola/activate' in u for u in requests[before:])
+                    assert not get(base,blocked+'/tegola/status')['selected']
+                    assert get(base,blocked)['revision']==saved['revision'] and get(base,blocked)['active']==saved['active']
+                    page.screenshot(path=str(OUT/'tegola-native-blocker.png'))
                     assert not errors,errors
-                    print('TEGOLA_STUDIO_ACTUAL_PASS root project CTA, clone saved project, prepare+activate, single cache, desktop/mobile real raw PBF')
+                    print('TEGOLA_STUDIO_ACTUAL_PASS root project CTA, intentional selection automatic preparation, one-click map preparation, rich PNG preserved, blocked native no activation, desktop/mobile real raw PBF')
                     browser.close()
             finally:
                 proc.terminate()

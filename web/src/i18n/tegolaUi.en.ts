@@ -24,5 +24,22 @@ export default {
  'Подготовьте и активируйте Tegola в настройках проекта.':'Prepare and activate Tegola in project settings.',
  'Поколение Tegola не соответствует сохранённому стилю.':'Tegola generation does not match the saved style.',
  'Настройки Tegola':'Tegola settings',
- 'Отдельные XYZ-слои, временный анализ рельефа и JSON.':'Individual XYZ layers, temporary terrain analysis and JSON.'
+ 'Отдельные XYZ-слои, временный анализ рельефа и JSON.':'Individual XYZ layers, temporary terrain analysis and JSON.',
+ 'Подготовить кеш Tegola':'Prepare Tegola cache',
+ 'Подготавливаем и проверяем кеш Tegola…':'Preparing and verifying Tegola cache…',
+ 'Для этой карты требуется проверенное поколение Tegola.':'This map requires a verified Tegola generation.',
+ 'Подготовка заблокирована: сохранённый стиль не изменён.':'Preparation blocked: saved style has not changed.',
+ 'Полный стиль доступен в PNG; PBF не воспроизводит все элементы.':'Full styling is available in PNG; PBF does not reproduce every element.',
+ 'Ошибки подготовки':'Preparation issues',
+ 'Точность PNG':'PNG fidelity',
+ 'Ограничения PBF':'PBF limitations',
+ 'Сложное оформление требует серверный PNG':'Complex styling requires server PNG',
+ 'Источник не относится к векторным тайлам Tegola':'Source does not use Tegola vector tiles',
+ 'Координаты точечных объектов: проверенный точный профиль':'Point coordinates: verified exact profile',
+ 'Недостаточная точность геометрии вспомогательного слоя':'Insufficient geometry precision for an overlay',
+ 'Для совместной области требуется покрытие исходного тайла':'Shared viewport requires source tile coverage',
+ 'Условие выборки не поддерживается компилятором':'Query predicate unsupported by compiler',
+ 'Условие или линейный профиль не поддерживается':'Query predicate or line profile unsupported',
+ 'Требуется исходная фаза штрихов по полной линии':'Requires original full-line dash phase',
+ 'Требуется исходная привязка подписи по полной линии':'Requires original full-line label anchor'
 };
