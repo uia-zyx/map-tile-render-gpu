@@ -192,6 +192,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
     const eligible=shared&&!previewBinding&&!groupLoader&&!props.vector&&!compositeIsDraft(props.shared);
     const prefetch=eligible?new DirectionalPrefetch({
      ready:()=>{const p=callbacks.current;return !disposed&&pending.size===0&&counters.current.loading===0&&!p.loading&&!p.selecting&&!p.drawing&&!p.inspect&&p.diagnosticFreshEpoch!==p.refreshEpoch&&document.visibilityState==='visible'&&!m.isMoving()&&!(navigator as Navigator&{connection?:{saveData?:boolean}}).connection?.saveData;},
+     trace:(event,state)=>{const p=callbacks.current;window.dispatchEvent(new CustomEvent('rms-prefetch-debug',{detail:{event,state,pending:pending.size,loading:counters.current.loading,appLoading:p.loading,selecting:!!p.selecting,drawing:!!p.drawing,inspect:!!p.inspect,fresh:p.diagnosticFreshEpoch===p.refreshEpoch,moving:m.isMoving(),visibility:document.visibilityState,disposed}}));},
      request:async(coord,signal)=>{const headers:Record<string,string>={'X-Map-Prefetch':'1'};if(l.body)headers['Content-Type']='application/json';const response=await fetch(tileTemplateUrl(l.url,coord),{signal,headers,cache:'no-store',...(l.body?{method:'POST',body:l.body}:{})});const ok=response.ok&&response.headers.get('content-type')?.includes('image/png')&&response.headers.get('x-map-partial')!=='true';try{await response.body?.cancel();}catch{}return !!ok;}
     },l.min_zoom,l.max_zoom):null;
     prefetch?.reset(viewport());

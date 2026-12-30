@@ -1,4 +1,5 @@
 name: Saved project Tegola compiler and live shared cache
+# Includes authorized portable standard-MVT style oracle.
 on:
   push:
     branches: ['main', 'validation/tegola-project-compiler-*']
