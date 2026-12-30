@@ -108,3 +108,41 @@ func TestGoSpatialXYZPhysicalWrite(t *testing.T) {
 		t.Fatal("ordinary cap was modified")
 	}
 }
+
+func TestGoSpatialAdmission(t *testing.T) {
+	// Crossing-heavy root should never add more child files merely because
+	// the parent exceeds a byte threshold. The direct full geometry stays once.
+	const world = 20037508.342789244
+	var fs []goSpatialFeature
+	for i := 0; i < 5; i++ {
+		f := goSpatialFeature{merc: [4]float64{-world + 1000, 1000, -1000, world - 1000}, cost: 800000, vertices: 50}
+		f.id[0] = byte(i)
+		fs = append(fs, f)
+	}
+	f := goSpatialFeature{merc: [4]float64{-world + 2000, world - 3000, -world + 3000, world - 2000}, cost: 300000, vertices: 20}
+	f.id[0] = 9
+	fs = append(fs, f)
+	tree, _, err := goSpatialPack(fs, 1, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weighted, err := goSpatialWeighted(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if goSpatialChoose(fs, weighted, tree, 1, 0, 0) {
+		t.Fatal("crossing-heavy split admitted")
+	}
+	seen := map[int]bool{}
+	for _, p := range weighted {
+		for _, i := range p.indices {
+			if seen[i] {
+				t.Fatal("duplicated feature")
+			}
+			seen[i] = true
+		}
+	}
+	if len(seen) != len(fs) {
+		t.Fatal("incomplete fallback")
+	}
+}

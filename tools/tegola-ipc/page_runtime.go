@@ -13,7 +13,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -75,7 +74,7 @@ func pageCacheWriter(ordinary cache.Interface, root string, id uint32) cache.Int
 	return ordinary
 }
 func xyzPageProfile(sql string, pages []completePageDescriptor) bool {
-	xyz := strings.HasPrefix(sql, goSpatialXYZMarker)
+	xyz := goSpatialXYZProfile(sql)
 	for _, p := range pages {
 		if (p.ID&0x80000000 != 0) != xyz {
 			return false

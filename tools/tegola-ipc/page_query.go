@@ -44,10 +44,10 @@ func queryCompletePageBundle(ctx context.Context,uri,compiledSQL,group string,z,
     defer tx.Rollback(context.Background())
     rows,err:=tx.Query(ctx,compiledSQL,int32(z),int32(x),int32(y),group);if err!=nil{return nil,pageSourceFailure(ctx,"query",err,0)}
     defer rows.Close()
-    if strings.HasPrefix(compiledSQL,goSpatialMarker)||strings.HasPrefix(compiledSQL,goSpatialXYZMarker){
+    if strings.HasPrefix(compiledSQL,goSpatialMarker)||goSpatialXYZProfile(compiledSQL){
         features,err:=goSpatialRead(rows,group);if err!=nil{return nil,pageSourceFailure(ctx,"rows",err,0)}
         rows.Close();if err=tx.Commit(ctx);err!=nil{return nil,pageSourceFailure(ctx,"commit",err,uint32(len(features)))}
-        result,err:=goSpatialCompletePages(ctx,features,w,group,z,x,y,strings.HasPrefix(compiledSQL,goSpatialXYZMarker));if err!=nil{return nil,pageSourceFailure(ctx,"stage",err,uint32(len(features)))};return result,nil
+        result,err:=goSpatialCompletePages(ctx,features,w,group,z,x,y,goSpatialXYZProfile(compiledSQL),strings.HasPrefix(compiledSQL,goSpatialAutoMarker));if err!=nil{return nil,pageSourceFailure(ctx,"stage",err,uint32(len(features)))};return result,nil
     }
     var consumed uint32
     next:=func()(completePageRow,bool,error){

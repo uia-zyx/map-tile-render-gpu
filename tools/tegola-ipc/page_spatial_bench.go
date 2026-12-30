@@ -17,6 +17,7 @@ import (
 	"math"
 	"os"
 	"sort"
+	"strings"
 
 	vt "github.com/go-spatial/geom/encoding/mvt/vector_tile"
 	"github.com/golang/protobuf/proto"
@@ -25,6 +26,12 @@ import (
 
 const goSpatialMarker = "/*rms_go_spatial_v1*/"
 const goSpatialXYZMarker = "/*rms_go_spatial_xyz_v1*/"
+const goSpatialAutoMarker = "/*rms_go_spatial_xyz_auto_v1*/"
+
+func goSpatialXYZProfile(sql string) bool {
+	return strings.HasPrefix(sql, goSpatialXYZMarker) || strings.HasPrefix(sql, goSpatialAutoMarker)
+}
+
 const goSpatialWorkLimit = 32 << 20
 const goSpatialRowLimit = 100000
 
@@ -356,10 +363,17 @@ func goSpatialMVT(ctx context.Context, features []goSpatialFeature, page goSpati
 	row.Raw = raw
 	return row, nil
 }
-func goSpatialCompletePages(ctx context.Context, features []goSpatialFeature, w io.WriteSeeker, group string, z, x, y uint, xyz bool) ([]completePageDescriptor, error) {
+func goSpatialCompletePages(ctx context.Context, features []goSpatialFeature, w io.WriteSeeker, group string, z, x, y uint, xyz, auto bool) ([]completePageDescriptor, error) {
 	pages, depth, err := goSpatialPack(features, z, x, y)
 	if err != nil {
 		return nil, err
+	}
+	if auto {
+		weighted, err := goSpatialWeighted(features)
+		if err == nil && !goSpatialChoose(features, weighted, pages, z, x, y) {
+			pages = weighted
+			depth = [4]uint32{uint32(len(features)), 0, 0, 0}
+		}
 	}
 	// Numeric-only fixture diagnostics; no source rows, properties or SQL.
 	fmt.Fprintf(os.Stderr, "RMS_GO_SPATIAL_PAGES z=%d x=%d y=%d rows=%d pages=%d depth=%d,%d,%d,%d\n", z, x, y, len(features), len(pages), depth[0], depth[1], depth[2], depth[3])
@@ -396,4 +410,111 @@ func goSpatialNodeXYZ(node int) (int, int, int, bool) {
 		}
 	}
 	return 0, 0, 0, false
+}
+
+func goSpatialWeighted(fs []goSpatialFeature) ([]goSpatialPage, error) {
+	var pages []goSpatialPage
+	var cost int64
+	for i, f := range fs {
+		k := goSpatialPageKey{0, cost / 1048576}
+		cost += f.cost
+		if len(pages) == 0 || pages[len(pages)-1].key != k {
+			if len(pages) >= maxParentPages {
+				return nil, errors.New("complete feature page count")
+			}
+			pages = append(pages, goSpatialPage{key: k})
+		}
+		pages[len(pages)-1].indices = append(pages[len(pages)-1].indices, i)
+	}
+	return pages, nil
+}
+
+type spatialEstimatePage struct {
+	bbox [4]float64
+	work int64
+}
+type spatialEstimate struct{ fineMean, coarseMean, fineP95, coarseP95 float64 }
+
+func spatialEstimatePages(fs []goSpatialFeature, pages []goSpatialPage) []spatialEstimatePage {
+	result := make([]spatialEstimatePage, 0, len(pages))
+	for _, p := range pages {
+		if len(p.indices) == 0 {
+			continue
+		}
+		e := spatialEstimatePage{bbox: fs[p.indices[0]].merc, work: 32 * 1024} // per-file open/decode overhead proxy, not measured bytes
+		for _, i := range p.indices {
+			f := fs[i]
+			e.work += f.cost
+			e.bbox = [4]float64{math.Min(e.bbox[0], f.merc[0]), math.Min(e.bbox[1], f.merc[1]), math.Max(e.bbox[2], f.merc[2]), math.Max(e.bbox[3], f.merc[3])}
+		}
+		result = append(result, e)
+	}
+	return result
+}
+func spatialEstimateDistribution(pages []spatialEstimatePage, z, x, y uint, delta uint) (float64, float64) {
+	const world = 20037508.342789244
+	width := 2 * world / float64(uint64(1)<<z)
+	left, top := -world+float64(x)*width, world-float64(y)*width
+	if delta > 22-z {
+		delta = 22 - z
+	}
+	// Same documented worst-case rich overlay halo (1200 px) plus viewport
+	// half-width. Uniform samples and denser center samples guard hotspot tails.
+	radius := width / float64(uint64(1)<<delta) * (1200.0/256.0 + 0.5)
+	vals := make([]float64, 0, 16*16+8*8)
+	sum := 0.0
+	sample := func(fx, fy float64) {
+		cx, cy := left+width*fx, top-width*fy
+		var n int64
+		for _, p := range pages {
+			if p.bbox[0] <= cx+radius && p.bbox[2] >= cx-radius && p.bbox[1] <= cy+radius && p.bbox[3] >= cy-radius {
+				n += p.work
+			}
+		}
+		vals = append(vals, float64(n))
+		sum += float64(n)
+	}
+	for i := 0; i < 16; i++ {
+		for j := 0; j < 16; j++ {
+			sample((float64(i)+0.5)/16, (float64(j)+0.5)/16)
+		}
+	}
+	for i := 0; i < 8; i++ {
+		for j := 0; j < 8; j++ {
+			sample(0.375+(float64(i)+0.5)/32, 0.375+(float64(j)+0.5)/32)
+		}
+	}
+	sort.Float64s(vals)
+	return sum / float64(len(vals)), vals[(95*len(vals)+99)/100-1]
+}
+func goSpatialEstimate(fs []goSpatialFeature, pages []goSpatialPage, z, x, y uint) spatialEstimate {
+	p := spatialEstimatePages(fs, pages)
+	fine, fp := spatialEstimateDistribution(p, z, x, y, 8)
+	coarse, cp := spatialEstimateDistribution(p, z, x, y, 4)
+	return spatialEstimate{fine, coarse, fp, cp}
+}
+func goSpatialChoose(fs []goSpatialFeature, weighted, tree []goSpatialPage, z, x, y uint) bool {
+	if len(weighted) <= 1 || len(tree) <= 1 {
+		return false
+	}
+	// Compare only two bounded in-memory assignments. No PBF encoding or
+	// publication occurs before the decision. A conservative gain margin and
+	// small bounded predicted tail tolerance are required before extra spatial files are justified.
+	var root, total int64
+	for _, p := range tree {
+		for _, i := range p.indices {
+			total += fs[i].cost
+			if p.key.node == 0 {
+				root += fs[i].cost
+			}
+		}
+	}
+	if total <= 0 || root*4 >= total*3 {
+		return false
+	} // crossing-heavy root cannot amortize extra child files
+	a, b := goSpatialEstimate(fs, weighted, z, x, y), goSpatialEstimate(fs, tree, z, x, y)
+	if a.fineMean <= 0 || a.coarseMean <= 0 {
+		return false
+	}
+	return b.fineMean <= 0.85*a.fineMean && b.coarseMean <= 1.02*a.coarseMean && b.fineP95 <= 1.02*a.fineP95 && b.coarseP95 <= 1.05*a.coarseP95
 }

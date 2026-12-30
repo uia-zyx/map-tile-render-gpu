@@ -30,7 +30,7 @@ def sql(q,timeout=35):
  return proc.stdout.strip()
 def ro(q,seconds=25):return sql(f"BEGIN READ ONLY; SET LOCAL ROLE region_reader; SET LOCAL statement_timeout='{seconds}s'; "+q+"; ROLLBACK",seconds+8)
 def counts():
- q="""SELECT json_build_object('mvt',coalesce(sum(calls) FILTER(WHERE (query ILIKE '%ST_AsMVT(%' OR query ILIKE '%rms_go_spatial_v1%' OR query ILIKE '%rms_go_spatial_xyz_v1%')),0),'direct',coalesce(sum(calls) FILTER(WHERE query ~ 'WITH search AS (NOT )?MATERIALIZED' AND query NOT ILIKE '%ST_AsMVT%'),0)) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='region_reader')"""
+ q="""SELECT json_build_object('mvt',coalesce(sum(calls) FILTER(WHERE (query ILIKE '%ST_AsMVT(%' OR query ILIKE '%rms_go_spatial_v1%' OR query ILIKE '%rms_go_spatial_xyz_v1%' OR query ILIKE '%rms_go_spatial_xyz_auto_v1%')),0),'direct',coalesce(sum(calls) FILTER(WHERE query ~ 'WITH search AS (NOT )?MATERIALIZED' AND query NOT ILIKE '%ST_AsMVT%'),0)) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='region_reader')"""
  return json.loads(sql(q))
 def quoted(v):return "'"+str(v).replace("'","''")+"'"
 def frame(tile):
@@ -140,11 +140,12 @@ def choose_cases():
  assert pairs,'actual adjacent sparse/dense z14 pair unavailable'
  b,neighbor=max(pairs,key=lambda p:(p[0]['x']==10177 and p[0]['y']==5990 and p[0]['table']=='planet_osm_polygon',min(p[0]['weight'],10000000)))
  cases=[]
- for name,r in [('sparse',a),('sparse-neighbor',neighbor),('dense',b)]:
+ poly=next((r for r in dense_rows if r['z']==14 and r['x']==10177 and r['y']==5990 and r['table']=='planet_osm_polygon'),None);assert poly,'previous verified dense polygon case missing'
+ for name,r in [('sparse',a),('sparse-neighbor',neighbor),('dense',b),('dense-polygons',poly)]:
   z,x,y=r['z'],r['x'],r['y'];tile=(z,x,y)
   targets=None
   if name=='sparse':detail=(15,x*8+3,y*8+3)
-  elif name=='dense':
+  elif name.startswith('dense'):
    # Independently locate 19 distinct, actually occupied detailed children
    # of the same parent. A simple coordinate offset can leave a narrow road
    # entirely, so choose line interior midpoints/polygon interior witness.
@@ -191,8 +192,8 @@ def parent_check(case,meta):
  expected={r['packet_id']:{k:r[k] for k in ('sha256','bytes','name','label_priority')} for r in json.loads((OUT/case['name']/'expected.json').read_text())}
  observed={};compressed=0;physical_zooms=collections.Counter()
  for d in receipt['pages']:
-  pid=d['id'];assert bool(pid&0x80000000)==(MODE=='xyz')
-  if MODE=='xyz':
+  pid=d['id'];assert bool(pid&0x80000000)==(MODE in ('xyz','xyz_auto'))
+  if MODE in ('xyz','xyz_auto'):
    depth=(pid>>24)&3;cx=(pid>>20)&15;cy=(pid>>16)&15;part=pid&65535
    assert 0<=depth<=3 and cx<2**depth and cy<2**depth and part<128
    physical=(z+depth,(x<<depth)|cx,(y<<depth)|cy);physical_zooms[str(physical[0])]+=1
@@ -214,7 +215,7 @@ def parent_check(case,meta):
  report={'parent':case['parent'],'page_count':len(receipt['pages']),'physical_zoom_counts':dict(physical_zooms),'features':len(observed),'wkb_bytes':sum(r['bytes'] for r in observed.values()),'compressed_bytes':compressed,'receipt_bytes':receipt_path.stat().st_size,'allocated_bytes':sum(p.stat().st_blocks*512 for p in files),'digests':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files}}
  return report,receipt
 def depth_profile(case,query,group):
- if MODE in ('baseline','go','xyz'):return None
+ if MODE in ('baseline','go','xyz','xyz_auto'):return None
  z,x,y=case['parent'];prefix=query[:query.index('packets AS(')].rstrip().rstrip(',')
  final=prefix+" SELECT json_build_object('fits',(SELECT ok FROM adaptive_fits),'depths',(SELECT json_object_agg(depth,n) FROM(SELECT depth,count(*) n FROM adaptive_assignment GROUP BY depth) d),'pages',(SELECT coalesce(max(page),-1)+1 FROM adaptive_assignment));"
  raw=ro(f"PREPARE adaptive_depth(int,int,int,text) AS {final} EXECUTE adaptive_depth({z},{x},{y},{quoted(group)});",40)
@@ -249,12 +250,17 @@ def create(case):
  query=g['native_original_page_sql'];assert ('adaptive_assignment AS MATERIALIZED' in query)==(MODE in ('adaptive','window'))
  assert ('/*rms_go_spatial_v1*/' in query)==(MODE=='go')
  assert ('/*rms_go_spatial_xyz_v1*/' in query)==(MODE=='xyz')
+ assert ('/*rms_go_spatial_xyz_auto_v1*/' in query)==(MODE=='xyz_auto')
  meta={'map':plan['map'],'revision':rev,'group':g['name']}
  before=counts();t=time.monotonic();act=js(BASE,prefix+'/tegola/activate','POST',{'revision':rev,'cache_maxzoom':14,'probe':case['detail'],'allow_quantized_preview':True});elapsed=(time.monotonic()-t)*1000;after=counts()
  assert act['active'] and after['mvt']==before['mvt']+1 and after['direct']==before['direct'],(before,after)
  report,receipt=parent_check(case,meta)
- if MODE in ('go','xyz'):assert (report['page_count']==1 if case['name'].startswith('sparse') else report['page_count']>1),report
+ if MODE in ('go','xyz','xyz_auto'):assert (report['page_count']==1 if case['name'].startswith('sparse') else report['page_count']>1),report
  if MODE=='xyz':assert (report['physical_zoom_counts']=={str(case['parent'][0]):1} if case['name'].startswith('sparse') else max(map(int,report['physical_zoom_counts']))>case['parent'][0]),report
+ if MODE=='xyz_auto':
+  root_only=max(map(int,report['physical_zoom_counts']))==case['parent'][0]
+  if case['name'].startswith('sparse') or case['name']=='dense':assert root_only,('crossing/sparse should retain root',case['name'],report)
+  print('ADAPTIVE_AUTO_DECISION',case['name'],'weighted_root' if root_only else 'xyz_tree',flush=True)
  report.update(cold_ms=round(elapsed,2),sql_mvt=1,depth=depth_profile(case,query,g['name']),sql_profile=sql_profile(case,query,g['name']))
  (OUT/case['name']/'meta.json').write_text(json.dumps(meta))
  (OUT/case['name']/'initial-parent.json').write_text(json.dumps(report,indent=2))

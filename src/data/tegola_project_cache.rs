@@ -282,7 +282,7 @@ impl TegolaProjectCache{
             if v.get("native_original_page_sql").is_some()||v.get("native_original_page_profile").is_some(){
                 ensure!(group_layout&&original_geometry_layers.contains_key(&layer.name)&&v["native_original_page_profile"]=="rms-pages-v1"&&v["native_original_page_sql"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=256*1024),"invalid original page generation contract");
                 original_page_groups.insert(layer.name.clone(),v.get("source_zoom_policy").is_some());
-                if v["native_original_page_sql"].as_str().is_some_and(|sql|sql.starts_with("/*rms_go_spatial_xyz_v1*/")){original_page_xyz_groups.insert(layer.name.clone());}
+                if v["native_original_page_sql"].as_str().is_some_and(|sql|sql.starts_with("/*rms_go_spatial_xyz_v1*/")||sql.starts_with("/*rms_go_spatial_xyz_auto_v1*/")){original_page_xyz_groups.insert(layer.name.clone());}
             }
             specs.push(ProjectMvtLayerSpec{layer,geometry_kind});
         }

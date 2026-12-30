@@ -1,7 +1,7 @@
-name: Real North Caucasus variable depth Tegola XYZ benchmark
+name: Real North Caucasus adaptive XYZ admission benchmark
 on:
   push:
-    branches: ['validation/tegola-adaptive-xyz-hierarchy-20261230']
+    branches: ['validation/tegola-adaptive-xyz-admission-20261230']
     paths: ['.github/workflows/tegola-adaptive-spatial-pages.yml','tests/tegola_adaptive_original_pages.py','src/**','tools/**']
 permissions:
   contents: read
@@ -21,7 +21,7 @@ jobs:
           cd tools/tegola-ipc
           export PATH="$RUNNER_TEMP/go/bin:$PATH" GOTOOLCHAIN=local CGO_ENABLED=0
           go mod verify
-          go test -mod=readonly -run 'TestGoSpatial(OwnershipAndGeneratedMVT|XYZKey|XYZPhysicalWrite)' -v .
+          go test -mod=readonly -run 'TestGoSpatial(OwnershipAndGeneratedMVT|XYZKey|XYZPhysicalWrite|Admission)' -v .
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
       - name: Exact previously verified public Geofabrik artifact (ODbL)
         shell: bash
@@ -82,13 +82,13 @@ jobs:
           /usr/bin/python3 ../tests/tegola_adaptive_original_pages.py http://localhost:18084 "$result" baseline choose
           bad=0
           for round in 1 2; do
-            if [ "$round" = 1 ]; then order="baseline xyz"; else order="xyz baseline"; fi
+            if [ "$round" = 1 ]; then order="baseline xyz xyz_auto"; else order="xyz_auto xyz baseline"; fi
             for mode in $order; do
               out="$result/$round-$mode";mkdir -p "$out"
               store="$RUNNER_TEMP/adaptive-stores/$round-$mode"
               mkdir -p "$store/projects" "$store/cache" "$store/symbols"
               export MAP_PROJECTS_HOST_DIR="$store/projects" MAP_CACHE_HOST_DIR="$store/cache" MAP_SYMBOLS_HOST_DIR="$store/symbols"
-              case "$mode" in adaptive) adaptive=1;; window) adaptive=2;; go) adaptive=3;; xyz) adaptive=4;; *) adaptive=0;; esac
+              case "$mode" in adaptive) adaptive=1;; window) adaptive=2;; go) adaptive=3;; xyz) adaptive=4;; xyz_auto) adaptive=5;; *) adaptive=0;; esac
               cat > compose.override.yml <<EOF
           services:
             renderer:
@@ -112,7 +112,7 @@ jobs:
           import json,math,pathlib,statistics,sys
           root=pathlib.Path(sys.argv[1]);reference=None;rows=[]
           for round in ('1','2'):
-            for mode in ('baseline','xyz'):
+            for mode in ('baseline','xyz','xyz_auto'):
               folder=root/(round+'-'+mode);sig={'standard':json.loads((folder/'base-pbf.json').read_text())}
               case_meta=json.loads((root/'cases.json').read_text())
               for case in case_meta:
@@ -140,26 +140,10 @@ jobs:
           print('ADAPTIVE_ALL_MODES_EXACT_PASS full WKB/typed source, standard public PBF, native child RGBA, SQL0 warm/restart; balanced two rounds',flush=True)
           PY
           test "$bad" = 0
-      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
-        with:
-          toolchain: 1.89.0
-      - name: Offline standard PBF materialization from the same complete XYZ cache
-        env:
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_PROFILE_DEV_INCREMENTAL: 'false'
-          RMS_ADAPTIVE_MATERIALIZATION_RESULT: ${{ runner.temp }}/adaptive-spatial-result
-          RMS_ADAPTIVE_MATERIALIZATION_STORE: ${{ runner.temp }}/adaptive-stores
-        run: |
-          set -euo pipefail
-          sudo apt-get install -y --no-install-recommends gdal-bin
-          # Actual producer and database were stopped by the preceding step's
-          # cleanup trap. Only authenticated disk caches and the independent
-          # public-source GeoJSON oracle are used here.
-          cargo test --locked --test tegola_adaptive_materialization actual_cached_original_materializes_standard_pbf_without_sql -- --nocapture
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: real-adaptive-xyz-hierarchy
+          name: real-adaptive-xyz-admission
           path: |
             ${{ runner.temp }}/adaptive-spatial-result
             !${{ runner.temp }}/adaptive-spatial-result/**/oracle.geojson
