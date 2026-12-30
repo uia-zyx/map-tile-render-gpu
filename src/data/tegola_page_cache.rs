@@ -47,9 +47,25 @@ impl TegolaProjectCache{
         for (d,b) in p.pages.iter().zip(&p.budgets){validate_descriptor(d)?;ensure!(previous.is_none_or(|v|d.id>v)&&b.id==d.id&&b.decoded_bytes>0&&b.decoded_bytes as usize<=self.decoded_layer_allowance,"invalid original page admission receipt");previous=Some(d.id);total=total.checked_add(d.features as usize).context("original parent feature count overflow")?;ensure!(total<=MAX_PARENT_FEATURES,"original parent feature budget exceeded");stored_bytes=stored_bytes.checked_add(d.bytes as usize+84).context("original parent storage budget overflow")?;ensure!(stored_bytes<=PAGE_STAGE_LIMIT,"original parent page staging budget exceeded");}
         Ok(Some((p,bytes)))
     }
+    fn paged_parent_summary(&self,target:Tile,group:&str)->Result<Option<(usize,String)>>{
+        if !self.original_paged_source(group){return Ok(None)}
+        let anchor=self.anchor(target)?;let Some((receipt,_))=self.page_receipt(anchor,group)? else{return Ok(None)};
+        let ordinary=[self.map.clone(),group.to_owned(),anchor.z.to_string(),anchor.x.to_string(),format!("{}.rms-proof.json",anchor.y)];
+        ensure!(mvt_decode::read_bounded_file(&self.root,&ordinary,4096)?.is_none(),"conflicting original parent representations");
+        let bytes=receipt.pages.iter().map(|d|d.bytes as usize).sum();
+        Ok(Some((bytes,receipt.bundle_sha256)))
+    }
+    pub(super) fn has_ready_paged_parent(&self,target:Tile,group:&str)->Result<bool>{Ok(self.paged_parent_summary(target,group)?.is_some())}
+    pub async fn paged_parent_summary_async(&self,target:Tile,group:&str)->Result<Option<(usize,String)>>{
+        let permit=permit().await?;let local=self.clone();let group=group.to_owned();
+        tokio::task::spawn_blocking(move||{let _permit=permit;local.paged_parent_summary(target,&group)}).await?
+    }
+    pub async fn has_ready_paged_parent_async(&self,target:Tile,group:&str)->Result<bool>{Ok(self.paged_parent_summary_async(target,group).await?.is_some())}
     fn read_ready_paged_group(&self,target:Tile,group:&str,bbox:[f64;4])->Result<Option<ValidatedMvtTile>>{
         ensure!(valid_bounds(bbox),"invalid original page selection bbox");let anchor=self.anchor(target)?;
         let Some((receipt,proof))=self.page_receipt(anchor,group)? else{return Ok(None)};
+        let ordinary=[self.map.clone(),group.to_owned(),anchor.z.to_string(),anchor.x.to_string(),format!("{}.rms-proof.json",anchor.y)];
+        ensure!(mvt_decode::read_bounded_file(&self.root,&ordinary,4096)?.is_none(),"conflicting original parent representations");
         let selected=receipt.pages.iter().zip(&receipt.budgets).filter(|(d,_)|intersects(d.bbox,bbox)).collect::<Vec<_>>();
         let mut total=0usize;let mut count=0usize;
         for (d,b) in &selected{total=total.checked_add(b.decoded_bytes as usize).context("selected original page budget overflow")?;count=count.checked_add(d.features as usize).context("selected original page feature overflow")?;ensure!(total<=self.decoded_layer_allowance&&count<=20_000,"selected original page aggregate budget exceeded");}

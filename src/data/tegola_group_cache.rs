@@ -19,10 +19,14 @@ fn group_lock(key:FlightKey)->Result<Arc<tokio::sync::Mutex<()>>>{
 impl TegolaProjectCache{
     pub(super) fn all_groups(&self)->BTreeSet<String>{self.specs.iter().map(|s|s.layer.name.clone()).collect()}
     fn check_groups(&self,groups:&BTreeSet<String>)->Result<()>{
-        ensure!(self.group_layout&&(1..=MAX_PROJECT_GROUPS).contains(&groups.len())&&groups.iter().all(|n|!self.original_paged_source(n)&&self.specs.iter().any(|s|s.layer.name==*n)),"invalid exact Tegola source group selection");Ok(())
+        ensure!(self.group_layout&&(1..=MAX_PROJECT_GROUPS).contains(&groups.len())&&groups.iter().all(|n|self.specs.iter().any(|s|s.layer.name==*n)),"invalid exact Tegola source group selection");Ok(())
     }
     fn read_group_shard(&self,anchor:Tile,name:&str)->Result<Option<Vec<u8>>>{
         let components=[self.map.clone(),name.to_owned(),anchor.z.to_string(),anchor.x.to_string(),format!("{}.rms-proof.json",anchor.y)];
+        if self.has_ready_paged_parent(anchor,name)?{
+            ensure!(mvt_decode::read_bounded_file(&self.root,&components,4096)?.is_none(),"conflicting original parent representations");
+            bail!("original paged parent already ready");
+        }
         let Some(proof)=mvt_decode::read_bounded_file(&self.root,&components,4096)? else{return Ok(None);};
         let p:Proof=serde_json::from_slice(&proof).context("invalid Tegola group publication proof")?;
         ensure!(p.format==PROOF_FORMAT&&p.validation_profile==PROFILE&&p.map==self.map&&p.key==group_key(&self.map,name,anchor)&&p.z==anchor.z&&p.x==anchor.x&&p.y==anchor.y&&lowercase_hex(&p.sha256,64)&&p.bytes>0&&p.bytes<=mvt_decode::MAX_COMPRESSED_BYTES,"Tegola publication proof mismatch");

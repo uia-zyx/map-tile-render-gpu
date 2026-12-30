@@ -34,6 +34,8 @@ impl CacheFault{
         for e in error.chain(){
             let s=e.to_string();
             let mapped=match s.as_str(){
+              "original paged parent already ready"=>("original_page_parent_ready",Coverage),
+              "conflicting original parent representations"=>("original_parent_representation_conflict",InvalidData),
               "selected original page aggregate budget exceeded"|"selected original page geometry budget exceeded"|"original parent feature budget exceeded"|"original parent page staging budget exceeded"=>("native_original_page_budget",Budget),
               "original page digest mismatch"|"original page stage digest mismatch"|"original page parent receipt mismatch"|"original page decoded admission differs from receipt"|"duplicate original feature across parent pages"|"duplicate original feature across selected pages"=>("original_page_integrity",InvalidData),
               "excessive MVT features"=>("native_feature_count",Budget),
@@ -380,6 +382,8 @@ impl Reply{
                 Some("group_frame_or_budget")=>("producer_group_frame_or_budget",InvalidData),
                 Some("group_compressed_budget")=>("producer_group_compressed_budget",Budget),
                 Some("page_staging_budget")=>("producer_page_staging_budget",Budget),
+                Some("paged_parent_ready")=>("original_page_parent_ready",Coverage),
+                Some("ordinary_group_ready")=>("ordinary_group_parent_ready",Coverage),
                 Some("page_query_failed")=>("producer_page_query_failed",Unavailable),
                 Some("page_frame_invalid"|"page_admission_invalid")=>("producer_page_invalid",InvalidData),
                 Some("invalid_group_selection")=>("producer_group_selection",InvalidData),

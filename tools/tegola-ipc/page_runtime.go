@@ -72,8 +72,11 @@ func (r *runtime) preparePages(ctx context.Context,req request)response{
  z,x,y:=*req.Z,*req.X,*req.Y;if z>22||x>=1<<z||y>=1<<z{return response{Error:"xyz_out_of_range"}}
  if z>r.cap{shift:=z-r.cap;x>>=shift;y>>=shift;z=r.cap}
  parent:=cache.Key{MapName:r.m.Name,Z:z,X:x,Y:y};k:=groupKey(parent,group).String()
- lock:=r.shard(k);lock.Lock();defer lock.Unlock()
- if _,ready,err:=readCompleteParentReceipt(r.root,parent,group);err!=nil{return response{Error:"cache_proof_mismatch"}}else if ready{return response{OK:true,Hit:true,Z:z,X:x,Y:y,Key:k}}
+ lock:=r.shard(parent.String());lock.Lock();defer lock.Unlock()
+ _,ordinaryReady,code:=r.groupReady(ctx,groupKey(parent,group));if code!=""{return response{Error:code}}
+ if _,ready,err:=readCompleteParentReceipt(r.root,parent,group);err!=nil{return response{Error:"cache_proof_mismatch"}}else if ready{if ordinaryReady{return response{Error:"cache_proof_collision"}};return response{OK:true,Hit:true,Z:z,X:x,Y:y,Key:k}}
+ if ordinaryReady{return response{Error:"ordinary_group_ready"}}
+ r.groupMu.Lock();r.expireGroupsLocked();pending:=false;if e:=r.groupPending[parent.String()];e!=nil{for _,d:=range e.receipts{if d.Group==group{pending=true;break}}};r.groupMu.Unlock();if pending{return response{Error:"group_pending"}}
  r.pageMu.Lock();r.expirePagesLocked()
  if r.pagePending[k]!=nil{r.pageMu.Unlock();return response{Error:"group_pending"}}
  if len(r.pagePending)+r.pageReserved>=2{r.pageMu.Unlock();return response{Error:"pending_budget"}}
@@ -101,8 +104,8 @@ func (r *runtime) publishPages(ctx context.Context,req request,abort bool)respon
  if !r.groupLayout||req.Z!=nil||req.X!=nil||req.Y!=nil||len(req.Groups)!=0||len(req.Token)!=32||len(req.SHA)!=64{return response{Error:"invalid_token"}}
  r.pageMu.Lock();r.expirePagesLocked();e:=r.pageTokens[req.Token];finished,done:=r.pageFinished[req.Token];r.pageMu.Unlock()
  if done&&finished.sha==req.SHA&&finished.abort==abort{return finished.result};if e==nil||e.sha!=req.SHA{return response{Error:"stale_token"}}
- k:=groupKey(e.key,e.group).String();lock:=r.shard(k);lock.Lock();defer lock.Unlock()
- r.pageMu.Lock();if r.pageTokens[req.Token]!=e||!time.Now().Before(e.expires){r.pageMu.Unlock();return response{Error:"stale_token"}}
+ k:=groupKey(e.key,e.group).String();lock:=r.shard(e.key.String());lock.Lock();defer lock.Unlock()
+ r.pageMu.Lock();if r.pageTokens[req.Token]!=e||!time.Now().Before(e.expires){finished,done:=r.pageFinished[req.Token];r.pageMu.Unlock();if done&&finished.sha==req.SHA&&finished.abort==abort{return finished.result};return response{Error:"stale_token"}}
  if abort{out:=response{OK:true};r.finishPagesLocked(e,true,out);r.pageMu.Unlock();return out};e.publishing=true;r.pageMu.Unlock()
  defer func(){r.pageMu.Lock();if r.pageTokens[e.token]==e{e.publishing=false};r.pageMu.Unlock()}()
  f,err:=os.OpenFile(e.path,os.O_RDONLY|syscall.O_NOFOLLOW,0);if err!=nil{return response{Error:"stage_read_failed"}};defer f.Close()
@@ -113,6 +116,7 @@ func (r *runtime) publishPages(ctx context.Context,req request,abort bool)respon
  if pages==nil{pages=[]completePageDescriptor{}}
  budgets:=req.PageBudgets;if budgets==nil{budgets=[]pageAdmission{}}
  receipt:=completeParentReceipt{"rms-tegola-complete-pages-v1",e.key.MapName,e.group,e.key.Z,e.key.X,e.key.Y,e.sha,pages,budgets};if !samePageIdentity(receipt,e.key,e.group){return response{Error:"page_admission_invalid"}}
+ if _,ordinaryReady,code:=r.groupReady(ctx,groupKey(e.key,e.group));code!=""{return response{Error:code}}else if ordinaryReady{return response{Error:"ordinary_group_ready"}}
  if p,ready,err:=readCompleteParentReceipt(r.root,e.key,e.group);err!=nil{return response{Error:"cache_proof_mismatch"}}else if ready{if p.BundleSHA!=e.sha{return response{Error:"cache_proof_collision"}}}else{
    if _,err=f.Seek(0,io.SeekStart);err!=nil{return response{Error:"stage_read_failed"}}
    _,err=readCompletePageBundle(f,e.group,func(p completePageRecord)error{
@@ -124,6 +128,7 @@ func (r *runtime) publishPages(ctx context.Context,req request,abort bool)respon
       dir,err:=os.Open(filepath.Dir(path));if err!=nil{return err};defer dir.Close();return dir.Sync()
    });if err!=nil{return response{Error:"cache_write_failed"}}
    if ctx.Err()!=nil{return response{Error:"deadline"}}
+   if _,ordinaryReady,code:=r.groupReady(ctx,groupKey(e.key,e.group));code!=""{return response{Error:code}}else if ordinaryReady{return response{Error:"ordinary_group_ready"}}
    if err=publishCompleteParentReceipt(r.root,e.key,e.group,receipt);err!=nil{return response{Error:"cache_proof_publish_failed"}}
  }
  out:=response{OK:true,Z:e.key.Z,X:e.key.X,Y:e.key.Y,Key:k,Bytes:e.size,SHA256:e.sha}
