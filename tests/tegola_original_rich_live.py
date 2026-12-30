@@ -4,7 +4,7 @@ Independent oracle reads full original PostGIS geometry as GeoJSON; no MVT snapp
 clipping or reuse of the production decoder. Adjacent z22 children share one z14
 source key. Native labels/curves/dashes/generalization are preserved by full geometry.
 """
-import io,json,math,os,pathlib,re,subprocess,tempfile,urllib.request
+import io,json,math,os,pathlib,re,subprocess,tempfile,time,urllib.request
 from urllib.parse import urlencode
 from PIL import Image
 from tegola_compiler_server_live import ROOT,SERVER,GO,CONTAINER,OUT,port,call,js,process
@@ -79,8 +79,8 @@ def run():
         pointer=root/'managed-active';pointer.write_text(generation)
         env=os.environ.copy();env.update(MAP_PATTERNS_DIR=str(patterns),MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{p}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_DISK_TILE_CACHE_MODE='off')
         oracle_env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')};oracle_env.update(MAP_PATTERNS_DIR=str(patterns),MAP_CONFIG=str(original),MAP_BIND=f'127.0.0.1:{qport}',MAP_RENDERER='cpu',MAP_DISK_TILE_CACHE_MODE='off')
-        def render(host,prefix,x):
-            path=prefix+f'/composite/{Z}/{x}/{Y}.png?'+urlencode({'layers':'area,river,road','renderer':'cpu','priorities':'0,1,2'})
+        def render(host,prefix,x,layers='area,river,road'):
+            path=prefix+f'/composite/{Z}/{x}/{Y}.png?'+urlencode({'layers':layers,'renderer':'cpu','priorities':','.join(map(str,range(len(layers.split(',')))))})
             status,data=call(host,'GET',path);assert status==200,(path,status,data[:500]);return data
         def compare(x):
             native=render(base,pp,x);legacy=render(other,'',x)
@@ -103,13 +103,29 @@ def run():
             manifest=json.loads((bundle/'export.json').read_text());groups=manifest['source_manifest']['layers']
             assert len(groups)==2 and all(g['geometry_type']=='Point' and g['native_original_wkb_encoding']=='rmsw1' and '__rms_full_geometry' in g['fields'] for g in groups),groups
             assert {g['original_geometry_type'] for g in groups}=={'MultiLineString','MultiPolygon'}
-            before=counts();act=js(base,'POST',pp+'/tegola/activate',{'revision':rev,'cache_maxzoom':14,'probe':[Z,X,Y],'allow_quantized_preview':True})
+            adaptive=env.get('MAP_TEGOLA_ADAPTIVE_XYZ','1')=='1'
+            for g in groups:assert g['native_original_page_sql'].startswith('/*rms_go_spatial_xyz_hybrid_v1*/')==(adaptive and 'source_zoom_policy' not in g)
+            before=counts();t0=time.monotonic();act=js(base,'POST',pp+'/tegola/activate',{'revision':rev,'cache_maxzoom':14,'probe':[Z,X,Y],'allow_quantized_preview':True});cold_ms=(time.monotonic()-t0)*1000
             assert act['active'] and counts()==(before[0]+1,before[1]),(before,counts(),act)
             first=compare(X);second=compare(X+1);assert counts()==(before[0]+1,before[1]),(before,counts())
             for g in groups:
                 path=root/'cache'/mid/g['name']/'14'/str(X>>8)/str(Y>>8)
                 assert path.is_file() and path.with_name(path.name+'.rms-proof.json').is_file(),path
             assert not (root/'cache'/mid/'14'/str(X>>8)/str(Y>>8)).exists()
+            assert not list((root/'cache'/mid).rglob('*.rms-pages.json')),'combined ordinary batch duplicated as pages'
+            t0=time.monotonic();single=render(base,pp,X,'road');single_ms=(time.monotonic()-t0)*1000
+            assert picture(single).tobytes()==picture(render(other,'',X,'road')).tobytes() and counts()==(before[0]+1,before[1])
+            assert not list((root/'cache'/mid).rglob('*.rms-pages.json')),'layer-only read duplicated existing ordinary batch'
+            # A proof header is only a routing hint; corrupted identity must
+            # fail closed without acquiring another representation or SQL.
+            line_group=next(g for g in groups if g['original_geometry_type']=='MultiLineString')
+            proof=root/'cache'/mid/line_group['name']/'14'/str(X>>8)/(str(Y>>8)+'.rms-proof.json');original_proof=proof.read_bytes();bad_proof=json.loads(original_proof);bad_proof['key']='invalid-proof-key';proof.write_text(json.dumps(bad_proof))
+            try:
+                status,_=call(base,'GET',pp+f'/composite/{Z}/{X}/{Y}.png?'+urlencode({'layers':'road','renderer':'cpu','priorities':'0'}));assert status in (409,422,503) and counts()==(before[0]+1,before[1]),(status,counts())
+                assert not list((root/'cache'/mid).rglob('*.rms-pages.json')),'corrupt proof triggered duplicate pages'
+            finally:proof.write_bytes(original_proof)
+            assert picture(render(base,pp,X,'road')).tobytes()==picture(single).tobytes() and counts()==(before[0]+1,before[1])
+            print('TEGOLA_ORIGINAL_MULTI_GROUP_BATCH',json.dumps({'adaptive_compiler':adaptive,'cold_ms':round(cold_ms,3),'single_warm_ms':round(single_ms,3),'sql_cold':1,'sql_warm':0,'ordinary_groups':len(groups),'paged_groups':0,'corrupt_proof_failed_closed':True}),flush=True)
             # Full original packet data is private even if the request targets
             # its actual physical XYZ. Never expose a misleading Point PBF.
             st,raw=call(base,'GET',pp+f'/tegola/tiles/14/{X>>8}/{Y>>8}.pbf?'+urlencode({'map':mid,'rev':rev}))
