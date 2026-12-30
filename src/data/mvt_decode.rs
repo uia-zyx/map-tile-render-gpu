@@ -594,7 +594,11 @@ impl ValidatedMvtTile{
                 ensure!(ids.insert(id),"duplicate original feature across selected pages");
                 let (bounds,n)=original_geometry_bounds(f.geometry.as_ref().context("missing original page geometry")?)?;
                 vertices=vertices.checked_add(n).context("original page vertex overflow")?;
-                ensure!(vertices<=MAX_VERTICES&&features.len()<MAX_FEATURES,"selected original page geometry budget exceeded");
+                if vertices>MAX_VERTICES||features.len()>=MAX_FEATURES{
+                    tracing::warn!(event="tegola_original_page_admission",phase="selected_geometry_merge",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group.as_str(),selected_vertices=vertices,vertex_limit=MAX_VERTICES,selected_features=features.len()+1,feature_limit=MAX_FEATURES,"original complete features exceed bounded geometry admission");
+                    ensure!(vertices<=MAX_VERTICES,"selected original page geometry budget exceeded");
+                    bail!("selected original page feature budget exceeded");
+                }
                 features.push((bounds,id,f));
             }Ok(())
         };

@@ -36,7 +36,11 @@ impl CacheFault{
             let mapped=match s.as_str(){
               "original paged parent already ready"=>("original_page_parent_ready",Coverage),
               "conflicting original parent representations"=>("original_parent_representation_conflict",InvalidData),
-              "selected original page aggregate budget exceeded"|"selected original page geometry budget exceeded"|"original parent feature budget exceeded"|"original parent page staging budget exceeded"=>("native_original_page_budget",Budget),
+              "selected original page aggregate budget exceeded"=>("native_original_selected_bytes",Budget),
+              "selected original page feature budget exceeded"=>("native_original_selected_features",Budget),
+              "selected original page geometry budget exceeded"=>("native_original_selected_vertices",Budget),
+              "original parent feature budget exceeded"=>("native_original_parent_features",Budget),
+              "original parent page staging budget exceeded"=>("native_original_parent_staging_bytes",Budget),
               "original page digest mismatch"|"original page stage digest mismatch"|"original page parent receipt mismatch"|"original page decoded admission differs from receipt"|"duplicate original feature across parent pages"|"duplicate original feature across selected pages"=>("original_page_integrity",InvalidData),
               "excessive MVT features"=>("native_feature_count",Budget),
               "excessive MVT values"=>("native_value_count",Budget),

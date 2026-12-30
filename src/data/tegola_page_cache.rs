@@ -68,7 +68,12 @@ impl TegolaProjectCache{
         ensure!(mvt_decode::read_bounded_file(&self.root,&ordinary,4096)?.is_none(),"conflicting original parent representations");
         let selected=receipt.pages.iter().zip(&receipt.budgets).filter(|(d,_)|intersects(d.bbox,bbox)).collect::<Vec<_>>();
         let mut total=0usize;let mut count=0usize;
-        for (d,b) in &selected{total=total.checked_add(b.decoded_bytes as usize).context("selected original page budget overflow")?;count=count.checked_add(d.features as usize).context("selected original page feature overflow")?;ensure!(total<=self.decoded_layer_allowance&&count<=20_000,"selected original page aggregate budget exceeded");}
+        for (d,b) in &selected{total=total.checked_add(b.decoded_bytes as usize).context("selected original page budget overflow")?;count=count.checked_add(d.features as usize).context("selected original page feature overflow")?;}
+        if total>self.decoded_layer_allowance||count>20_000{
+            tracing::warn!(event="tegola_original_page_admission",phase="selected_page_presum",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,parent_pages=receipt.pages.len(),selected_pages=selected.len(),selected_decoded_bytes=total,decoded_byte_limit=self.decoded_layer_allowance,selected_features=count,feature_limit=20_000usize,"original page selection exceeds bounded admission");
+            ensure!(total<=self.decoded_layer_allowance,"selected original page aggregate budget exceeded");
+            bail!("selected original page feature budget exceeded");
+        }
         let mut reservation=None;mvt_decode::reserve_dense(self.decoded_layer_allowance,total,&mut reservation)?;
         let names=BTreeSet::from([group.to_owned()]);let mut pages=Vec::new();
         for (d,b) in selected{
