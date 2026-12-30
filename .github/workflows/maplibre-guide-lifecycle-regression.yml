@@ -1,0 +1,36 @@
+name: Actual MapLibre Studio native composite lifecycle
+on:
+  push:
+    branches: ['validation/tegola-project-compiler-maplibre-guide-*']
+permissions:
+  contents: read
+jobs:
+  guide-lifecycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - run: npm ci --prefix web && npm run build --prefix web
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin python3-gdal libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 poppler-utils python3-pil libsqlite3-0
+      - run: cargo build --locked
+      - run: |
+          /usr/bin/python3 tests/terrain_smoke.py --make-fixtures "$RUNNER_TEMP/map-dem"
+          mkdir -p "$RUNNER_TEMP/map-guide-patterns"
+          MAP_DEM_CONFIG="$RUNNER_TEMP/map-dem/registry.json" MAP_PATTERNS_DIR="$RUNNER_TEMP/map-guide-patterns" MAP_RENDERER=cpu MAP_BIND=127.0.0.1:8080 target/debug/map-tile-render-gpu &
+          trap 'kill $!' EXIT
+          for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
+          curl -fsS localhost:8080/healthz | /usr/bin/python3 -c 'import json,sys; assert json.load(sys.stdin)["style_features"]["pattern"] is True'
+          CHROME_PATH="$GITHUB_WORKSPACE/tests/chromium_webgl.sh" node tests/studio_guide_browser_smoke.mjs http://localhost:8080 "$RUNNER_TEMP/studio-guide-shots"
+          CHROME_PATH="$GITHUB_WORKSPACE/tests/chromium_webgl.sh" node tests/studio_metatile_browser_smoke.mjs http://localhost:8080 "$RUNNER_TEMP/studio-metatile-shots"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: actual-maplibre-guide-and-metatile
+          path: |
+            ${{ runner.temp }}/studio-guide-shots/*.png
+            ${{ runner.temp }}/studio-metatile-shots/*.png
+          if-no-files-found: warn

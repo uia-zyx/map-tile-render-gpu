@@ -218,23 +218,27 @@ try{
  assert.ok(await evaluate('window.__styleRequests.filter(r=>r.status===200&&r.png).every(r=>r.url.includes("/composite/"))'),'single native PNG, no per-layer raster or MVT');
  await until(mapRendered,'fully loaded masked map');
  await screenshot('style-mask-halo-desktop');
- // Force real HTTP PNG responses to finish after their source is replaced.
- // This exercises disposal between fetch and blob decode without mocking tiles.
- await evaluate(`(()=>{window.__heldBlobs=[];window.__holdComposite=true;const original=window.fetch;
+ // Real MapLibre raster protocol consumes ArrayBuffer, not Blob. Hold the
+ // completed native PNG body before its protocol result reaches MapLibre.
+ // Verify that replacement aborts the retired generation even after HTTP
+ // and body decoding, then release it and require a fresh actual PNG.
+ await evaluate(`(()=>{window.__heldBodies=[];window.__holdComposite=true;const original=window.fetch;
   window.fetch=async (input,init)=>{const response=await original(input,init);
    if(window.__holdComposite&&String(input).includes('/composite/')&&response.ok&&response.headers.get('content-type')?.includes('image/png')){
-    const getBlob=response.blob.bind(response);response.blob=async()=>{const blob=await getBlob();await new Promise(resolve=>window.__heldBlobs.push(resolve));return blob;};
+    const getBody=response.arrayBuffer.bind(response);response.arrayBuffer=async()=>{const data=await getBody();await new Promise(resolve=>window.__heldBodies.push({resolve,signal:init?.signal,bytes:data.byteLength}));return data;};
    }return response;};return true;})()`);
  await click('.layer-main input[type=checkbox]');
- await until('window.__heldBlobs.length>0','native composite response held during blob decode');
+ await until('window.__heldBodies.some(x=>x.bytes>0&&x.signal&&!x.signal.aborted)','actual native composite PNG body held before MapLibre protocol completion');
  const retiredRequestCount=await evaluate('window.__styleRequests.length');
+ await evaluate('window.__holdComposite=false;true');
  await click('.layer-main input[type=checkbox]');
- await evaluate('window.__holdComposite=false;window.__heldBlobs.splice(0).forEach(resolve=>resolve());true');
+ await until('window.__heldBodies.length>0&&window.__heldBodies.every(x=>x.signal?.aborted)','retired composite fetches aborted before body release');
+ await evaluate('window.__heldBodies.splice(0).forEach(x=>x.resolve());true');
  await until('window.__styleRequests.slice('+retiredRequestCount+').some(r=>r.status===200&&r.png)','new native composite PNG after cancellation');
- await until('document.querySelector("#tileStatus")?.textContent.includes("получено")&&!document.querySelector(".map-tile-error")','replacement composite finishes after retired responses');
+ await until('document.querySelector("#tileStatus")?.textContent.includes("получено")&&!document.querySelector(".map-tile-error,.tile-error-icon")','replacement composite finishes after retired responses');
  assert.ok(await evaluate('window.__styleRequests.filter(r=>r.status===200&&r.png).every(r=>r.url.includes("/composite/"))'),'source replacement never requests split tiles');
- assert.ok(await evaluate('!document.querySelector(".map-tile-error")'),'no stale image null error reported');
- console.log('STUDIO COMPOSITE LIFECYCLE PASS: real native PNG blob delayed across rapid layer/source replacement; no stale error or split requests');
+ assert.ok(await evaluate('!document.querySelector(".map-tile-error,.tile-error-icon")'),'no stale response or null image error reported');
+ console.log('STUDIO COMPOSITE LIFECYCLE PASS: real native PNG ArrayBuffer held across rapid layer/source replacement; retired signals aborted before release, no stale error or split requests');
 
  await viewport(1440,900,2);
  await until('window.devicePixelRatio===2 && !!document.querySelector("#map canvas")','DPR2 native cartography canvas');
