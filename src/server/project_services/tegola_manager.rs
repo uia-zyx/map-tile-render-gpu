@@ -13,6 +13,7 @@ pub(in super::super) struct ActivateRequest {
  #[serde(default)] pub allow_quantized_preview:bool,
  #[serde(default)] pub offline_only:bool,
  #[serde(default)] pub operator_partial_preview:bool,
+ #[serde(default)] pub automatic:bool,
 }
 fn env_root(name:&str)->Result<PathBuf>{
  let p=PathBuf::from(std::env::var_os(name).context("private Tegola path not configured")?);
@@ -323,7 +324,9 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
  let app=saved(&s,&k,&req).await?;
  let p=tokio::time::timeout(Duration::from_secs(30),compile(&app,&k,&req)).await.map_err(|_|bad("Tegola compilation timed out"))?.map_err(|_|bad("Tegola compilation unavailable"))?;
  let preview=r.operator_partial_preview;
- let summary=p.summary();let selected=if preview{p.preview_bundle.or(p.bundle)}else{p.bundle};
+ let summary=p.summary();
+ if r.automatic&&!preview&&!p.native_automatic_ready(){return Ok(no_store((StatusCode::UNPROCESSABLE_ENTITY,Json(summary)).into_response()))}
+let selected=if preview{p.preview_bundle.or(p.bundle)}else{p.bundle};
  let Some(b)=selected else{return Ok(no_store((StatusCode::UNPROCESSABLE_ENTITY,Json(summary)).into_response()))};
  let tile=probe(&app,&r).map_err(|_|bad("readiness probe must identify a valid current map tile"))?;
  // Private generation files can be prepared without changing active pointer.

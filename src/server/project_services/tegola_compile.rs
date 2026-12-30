@@ -191,7 +191,13 @@ impl Plan {
   }
   confirmation
  }
- fn summary(&self)->Value{json!({"state":if self.bundle.is_some(){"compiled_plan"}else{"blocked"},"compile_ready":self.bundle.is_some(),"native_confirmation_ready":self.native_confirmation_ready(),"partial_preview_ready":self.preview_bundle.is_some(),
+ /// Automatic preparation is allowed only for a complete compiler-attested
+ /// native plan. Coarser, uncertain overlays still require an explicit choice.
+ fn native_automatic_ready(&self)->bool{
+  self.bundle.is_some()&&self.issues.is_empty()&&!self.native_fidelity_issues.iter().any(|i|i.reason=="coarser_overlay_quantization")&&(
+   self.native_fidelity_issues.iter().all(|i|matches!(i.reason,"exact_point_coordinate_preview"|"native_complete_geometry_bounded_preview"|"managed_zero_buffer_mask_quantized_preview"))||self.native_confirmation_ready())
+ }
+ fn summary(&self)->Value{json!({"state":if self.bundle.is_some(){"compiled_plan"}else{"blocked"},"compile_ready":self.bundle.is_some(),"native_confirmation_ready":self.native_confirmation_ready(),"native_automatic_ready":self.native_automatic_ready(),"partial_preview_ready":self.preview_bundle.is_some(),
     "maplibre_style_compatible":self.bundle.is_some()&&self.maplibre_unsupported.is_empty(),"postgis_leaves":self.postgis_leaves,"query_groups":self.group_count,
     "native_passthrough":self.passthrough,"issues":self.issues,"maplibre_unsupported":self.maplibre_unsupported,"native_fidelity_issues":self.native_fidelity_issues,
     "map":self.bundle.as_ref().map(|b|&b.map),"data_revision":self.bundle.as_ref().map(|b|&b.data_revision),"active":false,
@@ -1199,7 +1205,8 @@ mod native_confirmation_policy_tests{
  #[test]fn only_managed_scheduled_bound_fidelity_can_be_confirmed(){
   let bundle=Bundle{map:"test".into(),data_revision:"0123456789abcdef".into(),manifest:json!({"source_manifest":{"layers":[{"name":"overview","source_zoom_policy":{"rules":[]}},{"name":"external"}]}}),toml:String::new(),bindings:json!({"leaves":{"road":{"source_layer":"overview"},"unknown":{"source_layer":"external"}}}),style:json!({}),tilejson:json!({})};
   let mut p=Plan{cache_maxzoom:22,issues:vec![],maplibre_unsupported:vec![],native_fidelity_issues:vec![Issue{id:"road".into(),reason:"line_full_path_label_anchor"}],group_count:2,postgis_leaves:2,passthrough:vec![],bundle:Some(bundle),preview_bundle:None};
-  assert!(p.native_confirmation_ready());assert_eq!(p.summary()["native_confirmation_ready"],true);
+  assert!(p.native_confirmation_ready());assert_eq!(p.summary()["native_confirmation_ready"],true);assert!(p.native_automatic_ready());
+  p.native_fidelity_issues.push(Issue{id:"road".into(),reason:"coarser_overlay_quantization"});assert!(p.native_confirmation_ready());assert!(!p.native_automatic_ready());p.native_fidelity_issues.pop();
   p.native_fidelity_issues.push(Issue{id:"unknown".into(),reason:"line_full_path_label_anchor"});assert!(!p.native_confirmation_ready());p.native_fidelity_issues.pop();
   p.native_fidelity_issues.push(Issue{id:"road".into(),reason:"shared_extent_requires_covered_viewport"});assert!(!p.native_confirmation_ready());p.native_fidelity_issues.pop();
   p.issues.push(Issue{id:"road".into(),reason:"source unavailable"});assert!(!p.native_confirmation_ready());p.issues.clear();p.bundle=None;assert!(!p.native_confirmation_ready());

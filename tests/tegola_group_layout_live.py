@@ -276,7 +276,6 @@ try:
         page=browser.new_page(viewport={'width':width,'height':height});urls=[]
         page.on('request',lambda r:urls.append(r.url));page.goto(base+'/studio?project=layer-preflight-external&lang=ru')
         page.locator('#health[data-status=ok]').wait_for(state='attached')
-        page.locator('.tegola-map-preparation').get_by_role('button',name='Подготовить кеш Tegola').click()
         banner=page.get_by_role('status',name='Частичный просмотр Tegola')
         banner.wait_for(timeout=120000)
         assert page.get_by_role('button',name='PBF + JSON',exact=True).is_disabled()

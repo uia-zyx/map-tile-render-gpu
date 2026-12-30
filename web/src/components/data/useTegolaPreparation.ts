@@ -2,14 +2,14 @@ import {useEffect,useRef,useState} from 'react';
 import {postJson} from '../../api/client';
 import type {Health} from '../../domain/types';
 export type TegolaIssue={id:string;reason:string};
-export type TegolaPlan={compile_ready:boolean;native_confirmation_ready?:boolean;partial_preview_ready?:boolean;maplibre_style_compatible:boolean;query_groups:number;issues:TegolaIssue[];maplibre_unsupported:TegolaIssue[];native_fidelity_issues:TegolaIssue[]};
+export type TegolaPlan={compile_ready:boolean;native_confirmation_ready?:boolean;native_automatic_ready?:boolean;partial_preview_ready?:boolean;maplibre_style_compatible:boolean;query_groups:number;issues:TegolaIssue[];maplibre_unsupported:TegolaIssue[];native_fidelity_issues:TegolaIssue[]};
 type Input={prefix:string;revision:string|null;health:Health|null;dirty:boolean;busy:boolean;onChanged:(compatible:boolean)=>void;onPartial?:(binding:string,issues:TegolaIssue[])=>void};
 // These are server-authorized native profiles with bounded source/geometry
 // coverage and actual round-trip PNG tests, not generic fidelity overrides.
 // Unknown or genuinely unsupported warnings still prevent automatic/full
 // activation. The server independently validates generation/readiness.
 const supportedNativeProfiles=new Set(['exact_point_coordinate_preview','native_complete_geometry_bounded_preview','managed_zero_buffer_mask_quantized_preview']);
-export const nativePlanCompatible=(plan:TegolaPlan|null)=>!!plan?.compile_ready&&Array.isArray(plan.issues)&&plan.issues.length===0&&Array.isArray(plan.native_fidelity_issues)&&plan.native_fidelity_issues.every(i=>supportedNativeProfiles.has(i.reason));
+export const nativePlanCompatible=(plan:TegolaPlan|null)=>!!plan?.compile_ready&&Array.isArray(plan.issues)&&plan.issues.length===0&&Array.isArray(plan.native_fidelity_issues)&&(plan.native_automatic_ready===true||plan.native_fidelity_issues.every(i=>supportedNativeProfiles.has(i.reason)));
 export const nativePlanConfirmable=(plan:TegolaPlan|null)=>!!plan?.compile_ready&&Array.isArray(plan.issues)&&plan.issues.length===0&&Array.isArray(plan.native_fidelity_issues)&&(plan.native_confirmation_ready===true||(plan.native_fidelity_issues.some(i=>i.reason==='coarser_overlay_quantization')&&plan.native_fidelity_issues.every(i=>supportedNativeProfiles.has(i.reason)||i.reason==='coarser_overlay_quantization')));
 export function useTegolaPreparation(input:Input){
  const [cap,setCap]=useState(14),[planned,setPlanned]=useState<{key:string;value:TegolaPlan}|null>(null),[phase,setPhase]=useState<'planning'|'activating'|null>(null),[error,setError]=useState('');
@@ -20,7 +20,7 @@ export function useTegolaPreparation(input:Input){
  const plan=planned?.key===planKey?planned.value:null;
  const canPlan=!!input.prefix&&!!input.revision&&!input.dirty&&!input.busy&&!phase&&input.health?.public_viewer!==true;
  const canPrepare=canPlan&&state?.activation_enabled===true;
- const requiresConfirmation=nativePlanConfirmable(plan);
+ const requiresConfirmation=!nativePlanCompatible(plan)&&nativePlanConfirmable(plan);
  useEffect(()=>{action.current?.abort();action.current=null;setPlanned(null);setError('');setPhase(null);return()=>action.current?.abort();},[input.prefix,input.revision,cap]);
  useEffect(()=>{if(state?.available&&[14,18,22].includes(state.maxzoom??0))setCap(state.maxzoom!);},[state?.available,state?.maxzoom]);
  function unchanged(start:Input){const n=latest.current;return n.prefix===start.prefix&&n.revision===start.revision&&!n.dirty&&!n.busy&&n.health?.public_viewer!==true;}
@@ -44,7 +44,7 @@ export function useTegolaPreparation(input:Input){
    // full, otherwise compatible plan fails its actual readiness probe, the
    // private endpoint may also diagnose the typed source-local runtime fault.
    const activate=async(operator_partial_preview:boolean)=>{
-    const response=await fetch(start.prefix+'/tegola/activate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,operator_partial_preview}),signal:ctrl.signal,cache:'no-store'});
+    const response=await fetch(start.prefix+'/tegola/activate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,operator_partial_preview,automatic:mode!=='activate'}),signal:ctrl.signal,cache:'no-store'});
     const data=await response.json().catch(()=>null);
     if(!response.ok){
      if(!operator_partial_preview&&response.status===422&&data?.code==='tegola_activation_readiness')return null;
