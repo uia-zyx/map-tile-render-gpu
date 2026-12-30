@@ -99,17 +99,25 @@ if study:
     assert sum(abs(a-b) for a,b in zip(cream[:3],forest[:3]))>45
     assert max(rgba(new['buildings']['style']['fill'])[:3])<51
     z=18;b=bbox(cx,cy,z)
-    old_area=save('village-before-area',render('',b,512,['rural-settlement']),b,z,actual_name=site['name'])
+    # The configured root is the original style authority, not a saved
+    # project with an active managed generation. Clone it unmodified and
+    # use the same verified cache lifecycle as the historical comparison.
+    baseline='ci-historical-before';assert baseline not in old and baseline!=key
+    baseline_prefix=gate.clone_configured(baseline,probe=(site['lon'],site['lat']))
+    baseline_layers=js(baseline_prefix+'/layers')
+    fields=('id','style','visible','min_zoom','max_zoom','source_id')
+    assert [{f:l.get(f) for f in fields} for l in baseline_layers]==[{f:l.get(f) for f in fields} for l in root_layers], 'configured baseline paint or source changed'
+    old_area=save('village-before-area',render(baseline,b,512,['rural-settlement']),b,z,actual_name=site['name'])
     new_area=save('village-cream-area',render(key,b,512,['rural-settlement']),b,z,actual_name=site['name'])
     assert present(old_area,old_fill[:3])>200 and present(new_area,cream[:3])>200
     assert present(new_area,old_fill[:3])==0
     wanted={'paper-background','landuse','rural-settlement','green','forest','water','buildings','minor-roads','secondary-roads','major-roads','paths','places','preset-places-villages','preset-places-localities'}
-    for slug,source,label in [('',root_layers,'before'),(key,layers,'cream')]:
+    for slug,source,label in [(baseline,baseline_layers,'before'),(key,layers,'cream')]:
         ids=[l['id'] for l in source if l['id'] in wanted and l['visible'] and l['min_zoom']<=z<=l['max_zoom']]
         im=save('village-'+label+'-map',render(slug,b,512,ids),b,z,actual_name=site['name'],layers=ids)
         assert im.getchannel('A').getextrema()==(255,255)
         dark=sum(1 for p in im.getdata() if max(p[:3])<55);assert dark>20
-        if slug:assert present(im,cream[:3])>50
+        if slug==key:assert present(im,cream[:3])>50
     evidence['village_contrast']={'actual_name':site['name'],'before_green':old_fill,'after_cream':cream,'actual_forest':forest,'black_footprints_verified':True}
 assert js('/api/catalog')==catalog
 assert {k:js(prefix(k))['active'] for k in old}==old
