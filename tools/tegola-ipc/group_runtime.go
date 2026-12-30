@@ -88,7 +88,7 @@ func (r *runtime) prepareGroups(ctx context.Context,req request)response{
  if err!=nil{return response{Error:"root_pending_budget"}};defer os.Remove(reserve)
  raw,err:=m.Encode(ctx,slippy.Tile{Z:slippy.Zoom(z),X:x,Y:y},nil)
  if err!=nil{return encodeFailure(ctx,err)}
- if code,expanded:=gzipFailure(raw);code!=""{return response{Error:code,Bytes:len(raw),ExpandedBytes:expanded}}
+ if code,expanded:=gzipFailure(raw);code!=""{failure:=response{Error:code,Bytes:len(raw),ExpandedBytes:expanded};if code=="compressed_budget"||code=="expanded_budget"{if len(missing)==1{if size,err:=inspectSingleGroupSize(raw,missing[0]);err==nil{failure.GroupSizes=[]groupSizeDiagnostic{size}}}else{failure.GroupSizes,_=inspectGroupSizes(raw,missing)}};return failure}
  bundle,err:=splitGroupBundle(raw,missing);if err!=nil{if err.Error()=="sum compressed group budget"{return response{Error:"group_compressed_budget",Bytes:len(raw)}};return response{Error:"group_frame_or_budget"}}
  packed,err:=bundle.pack();if err!=nil{if err.Error()=="sum compressed group budget"{return response{Error:"group_compressed_budget",Bytes:len(raw)}};return response{Error:"group_frame_or_budget"}}
  if ctx.Err()!=nil{return response{Error:"deadline"}}

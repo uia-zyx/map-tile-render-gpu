@@ -347,6 +347,8 @@ impl TegolaProjectCache{
     }
 }
 #[derive(Clone,Debug,Deserialize)]
+struct GroupSizeDiagnostic{group:String,compressed_bytes:usize,expanded_bytes:usize,#[serde(default)] features:usize}
+#[derive(Clone,Debug,Deserialize)]
 struct Reply{
     ok:bool,#[serde(default)] error:Option<String>,
     #[serde(default)] z:Option<u8>,#[serde(default)] x:Option<u32>,#[serde(default)] y:Option<u32>,
@@ -355,6 +357,7 @@ struct Reply{
     #[serde(default)] token:Option<String>,#[serde(default)] staging_key:Option<String>,
     #[serde(default)] sqlstate:Option<String>,#[serde(default)] expanded_bytes:Option<usize>,
     #[serde(default)] aggregate_sha256:Option<String>,#[serde(default)] groups:Vec<mvt_decode::GroupReceipt>,
+    #[serde(default)] group_sizes:Vec<GroupSizeDiagnostic>,
 }
 impl Reply{
     fn verify(&self,map:&str,anchor:Tile,phase:&'static str)->Result<()>{

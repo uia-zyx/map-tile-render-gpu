@@ -110,6 +110,9 @@ impl TegolaProjectCache{
         let reply=self.rpc(serde_json::json!({"op":"prepare_groups","z":anchor.z,"x":anchor.x,"y":anchor.y,"groups":groups})).await.map_err(|e|CacheFault::at(e,"ipc_prepare_groups",Some(anchor),None))?;
         if !reply.ok&&reply.error.as_deref()==Some("group_pending"){return Ok(BatchReceipt::Pending);}
         if !reply.ok{
+            if reply.group_sizes.len()<=groups.len()&&!reply.group_sizes.is_empty()&&reply.group_sizes.iter().all(|v|groups.contains(&v.group)&&v.expanded_bytes<=32*1024*1024&&v.compressed_bytes<=32*1024*1024&&v.features<=32*1024*1024){
+                for v in &reply.group_sizes{tracing::warn!(target:"map_observability",message="tegola_group_size_diagnostic",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,group=v.group.as_str(),compressed_bytes=v.compressed_bytes,expanded_bytes=v.expanded_bytes,features=v.features);}
+            }
             // Same sanitized receipt mapper as legacy prepare.
             reply.verify(&self.map,anchor,"producer_prepare_groups")?;
             unreachable!();

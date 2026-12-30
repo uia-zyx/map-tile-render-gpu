@@ -8,6 +8,7 @@ import (
     "encoding/binary"
     "testing"
     "os"
+    "math/rand"
 )
 func fixtureFrame(name string,feature []byte)[]byte{
     var layer []byte
@@ -34,4 +35,29 @@ func TestGroupBundlePreservesExactFramesAndEmptyShard(t *testing.T){
     if _,err=unpackGroupBundle(append(packed,0));err==nil{t.Fatal("bundle trailing data accepted")}
     duplicate,_:=groupGzip(append(a,a...));if _,err=splitGroupBundle(duplicate,[]string{"l_aa"});err==nil{t.Fatal("duplicate top-level layer accepted")}
     wrong,_:=groupGzip(append([]byte{0x08,1},raw...));if _,err=splitGroupBundle(wrong,[]string{"l_aa","l_bb"});err==nil{t.Fatal("non-layer top-level field accepted")}
+}
+
+func TestOversizedUnionDiagnosticRetainsIndividualGroupSizes(t *testing.T){
+    rng:=rand.New(rand.NewSource(42));names:=[]string{"l_aa","l_bb","l_cc","l_dd"};var frames [][]byte;var raw []byte
+    for _,name:=range names[:3]{payload:=make([]byte,1<<20);if _,err:=rng.Read(payload);err!=nil{t.Fatal(err)};frame:=fixtureFrame(name,payload);frames=append(frames,frame);raw=append(raw,frame...)}
+    union,err:=groupGzip(raw);if err!=nil{t.Fatal(err)};if len(union)<=maxTile{t.Fatal("fixture must exceed ordinary union cap")}
+    if _,err=splitGroupBundle(union,names);err==nil{t.Fatal("ordinary publication budget was relaxed")}
+    got,err:=inspectGroupSizes(union,names);if err!=nil||len(got)!=4{t.Fatal(got,err)}
+    for i,frame:=range frames{encoded,err:=groupGzip(frame);if err!=nil{t.Fatal(err)};if got[i].Group!=names[i]||got[i].ExpandedBytes!=len(frame)||got[i].CompressedBytes!=len(encoded)||len(encoded)>maxTile{t.Fatal("exact group size mismatch",got[i])}}
+    if got[3].Group!=names[3]||got[3].CompressedBytes!=0||got[3].ExpandedBytes!=0{t.Fatal("empty selected group absent")}
+    dup,err:=groupGzip(append(append([]byte{},frames[0]...),frames[0]...));if err!=nil{t.Fatal(err)};if _,err=inspectGroupSizes(dup,names);err==nil{t.Fatal("duplicate diagnostic source accepted")}
+    extra:=append(append([]byte{},union...),union...);if _,err=inspectGroupSizes(extra,names);err==nil{t.Fatal("trailing gzip member accepted")}
+    t.Logf("oversized aggregate gzip=%d, independent exact per-group sizes %v",len(union),got)
+}
+
+func TestSingleOversizedGroupDiagnosticStreamsFrameAndCountsFeatures(t *testing.T){
+    rng:=rand.New(rand.NewSource(84));payload:=make([]byte,9<<20);if _,err:=rng.Read(payload);err!=nil{t.Fatal(err)}
+    raw:=fixtureFrame("l_aa",payload);encoded,err:=groupGzip(raw);if err!=nil{t.Fatal(err)}
+    if len(encoded)<=maxTile||len(raw)<=maxExpanded{t.Fatal("fixture must exceed both wire budgets")}
+    got,err:=inspectSingleGroupSize(encoded,"l_aa");if err!=nil{t.Fatal(err)}
+    if got.Group!="l_aa"||got.CompressedBytes!=len(encoded)||got.ExpandedBytes!=len(raw)||got.Features!=1{t.Fatal("single group diagnostic mismatch",got)}
+    if _,err=inspectSingleGroupSize(encoded,"l_bb");err==nil{t.Fatal("unknown group accepted")}
+    if _,err=inspectSingleGroupSize(encoded[:len(encoded)-8],"l_aa");err==nil{t.Fatal("truncated gzip accepted")}
+    if _,err=splitGroupBundle(encoded,[]string{"l_aa"});err==nil{t.Fatal("publication limit changed")}
+    t.Logf("single oversized group gzip=%d expanded=%d features=%d",got.CompressedBytes,got.ExpandedBytes,got.Features)
 }

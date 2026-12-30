@@ -7,6 +7,7 @@ package main
 // top-level protobuf layer record; never decode/re-encode its features.
 import (
     "bytes"
+    "bufio"
     "compress/gzip"
     "crypto/sha256"
     "encoding/binary"
@@ -151,4 +152,76 @@ func unpackGroupBundle(raw []byte)(groupBundle,error){
 func (b groupBundle) receipts()[]groupReceipt{
     out:=make([]groupReceipt,0,len(b.shards))
     for _,s:=range b.shards{digest:=sha256.Sum256(s.gzip);out=append(out,groupReceipt{s.name,len(s.gzip),hex.EncodeToString(digest[:])})};return out
+}
+
+// Diagnostics only: inspect a failed multi-group union one frame at a time.
+// This neither relaxes tile limits nor creates a staging/publication receipt.
+// The largest per-frame allocation remains the existing expanded tile cap;
+// cumulative work is capped by the existing 32 MiB project admission.
+type groupSizeDiagnostic struct {
+    Group string `json:"group"`
+    CompressedBytes int `json:"compressed_bytes"`
+    ExpandedBytes int `json:"expanded_bytes"`
+    Features int `json:"features,omitempty"`
+}
+type byteCounter int
+func(c *byteCounter)Write(p []byte)(int,error){*c+=byteCounter(len(p));return len(p),nil}
+func readFrameVarint(r *bufio.Reader)(uint64,[]byte,error){
+    var raw [10]byte
+    for i:=range raw{b,err:=r.ReadByte();if err!=nil{if i==0{return 0,nil,err};return 0,nil,io.ErrUnexpectedEOF};raw[i]=b
+        if b<128{v,n:=binary.Uvarint(raw[:i+1]);if n<=0{return 0,nil,errors.New("invalid group diagnostic varint")};return v,append([]byte(nil),raw[:i+1]...),nil}}
+    return 0,nil,errors.New("invalid group diagnostic varint")
+}
+func inspectGroupSizes(encoded []byte,names []string)([]groupSizeDiagnostic,error){
+    const workLimit=32<<20
+    if len(names)<2||len(names)>maxProjectLayers||len(encoded)>workLimit||len(encoded)>maxTile*len(names){return nil,errors.New("group diagnostic input budget")}
+    allowed:=map[string]bool{};for _,name:=range names{if !groupName(name)||allowed[name]{return nil,errors.New("group diagnostic selection")};allowed[name]=true}
+    input:=bytes.NewReader(encoded);gz,err:=gzip.NewReader(input);if err!=nil{return nil,err};defer gz.Close();gz.Multistream(false)
+    r:=bufio.NewReader(gz);seen:=map[string]bool{};sizes:=[]groupSizeDiagnostic{};total:=0
+    for {
+        tag,prefix,err:=readFrameVarint(r);if err==io.EOF{break};if err!=nil||tag!=26{return nil,errors.New("invalid group diagnostic frame")}
+        size,lengthPrefix,err:=readFrameVarint(r);header:=len(prefix)+len(lengthPrefix)
+        if err!=nil||header>workLimit-total||size>uint64(maxExpanded-header)||size>uint64(workLimit-total-header){return nil,errors.New("group diagnostic expanded budget")}
+        frame:=make([]byte,header+int(size));copy(frame,prefix);copy(frame[len(prefix):],lengthPrefix)
+        if _,err=io.ReadFull(r,frame[header:]);err!=nil{return nil,err};total+=len(frame)
+        name,err:=layerFrameName(frame[header:]);if err!=nil||!allowed[name]||seen[name]{return nil,errors.New("unexpected group diagnostic frame")};seen[name]=true
+        var count byteCounter;w:=gzip.NewWriter(&count);if _,err=w.Write(frame);err!=nil{return nil,err};if err=w.Close();err!=nil{return nil,err}
+        sizes=append(sizes,groupSizeDiagnostic{name,int(count),len(frame),0})
+    }
+    if input.Len()!=0{return nil,errors.New("unexpected extra group diagnostic gzip member")}
+    for _,name:=range names{if !seen[name]{sizes=append(sizes,groupSizeDiagnostic{name,0,0,0})}}
+    return sizes,nil
+}
+
+// A single oversized group cannot be sent through the ordinary splitter.
+// Read its field framing without allocating the giant layer/frame. Report
+// exact compressed and expanded bytes + feature records, but never publish.
+func inspectSingleGroupSize(encoded []byte,name string)(groupSizeDiagnostic,error){
+    const workLimit=32<<20
+    var out groupSizeDiagnostic
+    if !groupName(name)||len(encoded)>workLimit{return out,errors.New("single group diagnostic input budget")}
+    input:=bytes.NewReader(encoded);gz,err:=gzip.NewReader(input);if err!=nil{return out,err};defer gz.Close();gz.Multistream(false)
+    outer:=bufio.NewReader(gz);tag,tagBytes,err:=readFrameVarint(outer);if err!=nil||tag!=26{return out,errors.New("invalid single group diagnostic frame")}
+    size,lengthBytes,err:=readFrameVarint(outer);header:=len(tagBytes)+len(lengthBytes)
+    if err!=nil||size>uint64(workLimit-header){return out,errors.New("single group diagnostic expanded budget")}
+    limited:=&io.LimitedReader{R:outer,N:int64(size)};body:=bufio.NewReader(limited);seenName:=false;features:=0
+    for {
+        k,_,err:=readFrameVarint(body);if err==io.EOF{break};if err!=nil||k>>3==0||k>>3>=1<<29{return out,errors.New("invalid single group diagnostic field")}
+        field,wire:=k>>3,k&7
+        if field==1&&wire!=2{return out,errors.New("invalid single group diagnostic name")}
+        if field==2&&wire!=2{return out,errors.New("invalid single group diagnostic feature")}
+        switch wire{
+        case 0:if _,_,err=readFrameVarint(body);err!=nil{return out,err}
+        case 1:if _,err=io.CopyN(io.Discard,body,8);err!=nil{return out,err}
+        case 5:if _,err=io.CopyN(io.Discard,body,4);err!=nil{return out,err}
+        case 2:
+            n,_,err:=readFrameVarint(body);if err!=nil||n>size{return out,errors.New("invalid single group diagnostic length")}
+            if field==1{if seenName||n>128||n==0{return out,errors.New("invalid single group diagnostic name")};v:=make([]byte,int(n));if _,err=io.ReadFull(body,v);err!=nil{return out,err};if string(v)!=name{return out,errors.New("unexpected single group diagnostic name")};seenName=true
+            }else{if _,err=io.CopyN(io.Discard,body,int64(n));err!=nil{return out,err};if field==2{features++}}
+        default:return out,errors.New("invalid single group diagnostic wire")
+        }
+    }
+    if !seenName||limited.N!=0{return out,errors.New("truncated single group diagnostic frame")}
+    if _,err=outer.ReadByte();err!=io.EOF||input.Len()!=0{return out,errors.New("unexpected single group diagnostic trailing data")}
+    return groupSizeDiagnostic{name,len(encoded),header+int(size),features},nil
 }

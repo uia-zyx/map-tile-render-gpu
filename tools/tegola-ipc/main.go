@@ -85,6 +85,7 @@ type response struct {
 	ValidationProfile string `json:"validation_profile,omitempty"`
 	AggregateSHA string `json:"aggregate_sha256,omitempty"`
 	Groups []groupReceipt `json:"groups,omitempty"`
+    GroupSizes []groupSizeDiagnostic `json:"group_sizes,omitempty"`
 }
 type runtime struct {
 	m              atlas.Map
