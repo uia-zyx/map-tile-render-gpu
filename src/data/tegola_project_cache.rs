@@ -9,6 +9,81 @@ use serde_json::Value;
 use sha2::{Digest,Sha256};
 use std::{path::{Path,PathBuf},collections::{BTreeMap,BTreeSet},sync::{Arc,OnceLock},time::Duration,io::Read};
 
+
+/** Bounded, non-secret failure receipt. Never attach raw database errors,
+ * filesystem paths, SQL, tokens, properties or arbitrary upstream strings
+ * to public HTTP or tracing. Detached flight joiners receive the same receipt. */
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct CacheFault{
+    pub phase:&'static str,pub cause:&'static str,pub class:CacheFaultClass,
+    pub anchor:Option<Tile>,pub encoded_bytes:Option<usize>,pub expanded_bytes:Option<usize>,pub sqlstate:Option<[u8;5]>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum CacheFaultClass{Budget,InvalidData,Busy,Unavailable,Coverage,Style}
+impl std::fmt::Display for CacheFault{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"Tegola {}: {}",self.phase,self.cause)}
+}
+impl std::error::Error for CacheFault{}
+impl CacheFault{
+    pub fn from_error(error:&anyhow::Error,phase:&'static str,anchor:Option<Tile>)->Self{
+        if let Some(value)=error.downcast_ref::<Self>(){let mut result=*value;if result.anchor.is_none(){result.anchor=anchor;}return result;}
+        use CacheFaultClass::*;
+        // Match only known, static error contracts. Output is always an
+        // allowlisted constant, never a substring or raw upstream message.
+        let mut result=Self{phase,cause:"unclassified_failure",class:Unavailable,anchor,encoded_bytes:None,expanded_bytes:None,sqlstate:None};
+        for e in error.chain(){
+            let s=e.to_string();
+            let mapped=match s.as_str(){
+              "excessive MVT features"=>("native_feature_count",Budget),
+              "excessive MVT values"=>("native_value_count",Budget),
+              "excessive MVT tags"=>("native_tag_count",Budget),
+              "excessive MVT geometry commands"=>("native_command_count",Budget),
+              "MVT vertex budget exceeded"=>("native_vertex_count",Budget),
+              "invalid MVT ring length"=>("native_ring_length",InvalidData),
+              "vector MBTiles decoded budget exceeded"=>("native_layer_bytes",Budget),
+              "MVT project decoded aggregate budget exceeded"|"native measure aggregate budget exceeded"|"native MVT aggregate projection budget exceeded"=>("native_aggregate_bytes",Budget),
+              "native measure decoded layer budget exceeded"|"native MVT restored layer budget exceeded"|"native restored properties exceed layer budget"=>("native_layer_bytes",Budget),
+              "gzip tile exceeds budget or has trailing data"=>("native_expanded_or_trailing_data",InvalidData),
+              "invalid vector tile size"|"cache file exceeds byte limit"=>("encoded_bytes",Budget),
+              "Tegola request physical anchor budget exceeded"=>("request_anchor_count",Budget),
+              "managed membership index budget exceeded"|"Tegola derived membership scene budget exceeded"=>("request_membership_bytes",Budget),
+              "native measured feature lacks metadata"=>("measured_metadata_missing",InvalidData),
+              "native measured encoded vertex order differs"|"native measured path vertex count differs"|"native measured path collapsed"=>("measured_encoding_mismatch",InvalidData),
+              "native measured segment length differs from encoded geometry"|"native measured source fragments overlap or disagree"|"invalid ordered native line measures"=>("measured_order_or_length",InvalidData),
+              "missing exact point coordinate scalar"=>("exact_point_metadata_missing",InvalidData),
+              "exact point coordinates differ from encoded geometry grid"=>("exact_point_grid_mismatch",InvalidData),
+              "exact point outside encoded source buffer"|"invalid exact point coordinate range"=>("exact_point_outside_buffer",InvalidData),
+              "exact native point profile rejects MultiPoint"=>("exact_point_multipoint",InvalidData),
+              "MVT membership disagrees with projected predicate"=>("membership_predicate_mismatch",InvalidData),
+              "unknown requested MVT source membership"|"missing membership field"|"invalid, unknown or duplicate MVT membership token"=>("membership_invalid",InvalidData),
+              "Tegola publication proof mismatch"|"Tegola publication proof without tile"|"Tegola published tile digest mismatch"|"Tegola pending digest mismatch"|"Tegola committed bytes differ from validated staging"=>("cache_proof_mismatch",InvalidData),
+              "Tegola native cache workers busy"|"Tegola cold cache queue busy"|"Tegola cold cache queue full"=>("native_or_cold_queue",Busy),
+              "Tegola IPC request timed out"=>("ipc_timeout",Busy),
+              "offline/speculative Tegola parent is not ready"=>("ready_cache_missing",Unavailable),
+              "Tegola IPC path is not a local socket"=>("ipc_unavailable",Unavailable),
+              "Tegola encoded parent does not cover this style search buffer"|"no MVT source ancestor covers required native label search"|"no MVT source ancestor covers attested point search"=>("source_halo_not_covered",Coverage),
+              "Tegola metatile spans multiple active physical source keys"=>("metatile_multiple_keys",Coverage),
+              "Tegola exact Point overlay profile changed"|"Tegola split overlay style/profile changed"|"Tegola source zoom schedule changed; recompile source"|"Tegola saved style uses an unselected field"|"Tegola native source column unavailable; recompile source"=>("saved_profile_changed",Style),
+              "Tegola generation replaced"|"Tegola managed data generation replaced"|"Tegola external data revision replaced"=>("source_revision_changed",Unavailable),
+              _=>continue,
+            };
+            result.cause=mapped.0;result.class=mapped.1;return result;
+        }
+        // A known validation phase establishes invalid data even when a
+        // future third-party decoder returns an opaque error.
+        if matches!(phase,"native_decode"|"membership_validate"|"exact_point_validate"|"line_measure_validate"|"property_validate"){
+            result.class=InvalidData;result.cause="native_payload_rejected";
+        }else if phase=="producer_start"{result.cause="producer_start_failed";}
+        result
+    }
+    pub fn at(error:anyhow::Error,phase:&'static str,anchor:Option<Tile>,encoded_bytes:Option<usize>)->anyhow::Error{
+        let mut value=Self::from_error(&error,phase,anchor);
+        if value.encoded_bytes.is_none(){value.encoded_bytes=encoded_bytes;}
+        // Preserve the internal source chain for SDK debugging, but the
+        // top-level display and all structured logs remain sanitized.
+        error.context(value)
+    }
+}
 const PROFILE:&str="rust-native-mvt-v1";
 const PROOF_FORMAT:&str="rms-tegola-proof-v1";
 const MANIFEST_FORMAT:&str="rms-tegola-cache-v2";
@@ -167,11 +242,12 @@ impl TegolaProjectCache{
         }Ok(spec)
     }
     fn validate_native(&self,anchor:Tile,bytes:&[u8])->Result<ValidatedMvtTile>{
-        let mut validated=mvt_decode::validate_project_bytes(anchor,bytes,&self.specs)?;
-        validated.validate_memberships(&self.member_contracts)?;
-        validated.restore_exact_points(&self.exact_point_layers)?;
-        validated.restore_line_measures(&self.measured_layers,Some(&self.compact_measured_layers))?;
-        validated.restore_native_properties(&self.native_projections)?;Ok(validated)
+        let fault=|phase:&'static str|move|e:anyhow::Error|CacheFault::at(e,phase,Some(anchor),Some(bytes.len()));
+        let mut validated=mvt_decode::validate_project_bytes(anchor,bytes,&self.specs).map_err(fault("native_decode"))?;
+        validated.validate_memberships(&self.member_contracts).map_err(fault("membership_validate"))?;
+        validated.restore_exact_points(&self.exact_point_layers).map_err(fault("exact_point_validate"))?;
+        validated.restore_line_measures(&self.measured_layers,Some(&self.compact_measured_layers)).map_err(fault("line_measure_validate"))?;
+        validated.restore_native_properties(&self.native_projections).map_err(fault("property_validate"))?;Ok(validated)
     }
     fn anchor(&self,target:Tile)->Result<Tile>{mvt_decode::ancestor_tile(target,target.z.min(self.cap))}
     fn proof(&self,anchor:Tile)->Result<Option<Proof>>{
@@ -204,10 +280,40 @@ struct Reply{
     #[serde(default)] key:Option<String>,#[serde(default)] hit:bool,#[serde(default)] bytes:Option<usize>,
     #[serde(default)] sha256:Option<String>,#[serde(default)] prepared:bool,
     #[serde(default)] token:Option<String>,#[serde(default)] staging_key:Option<String>,
+    #[serde(default)] sqlstate:Option<String>,#[serde(default)] expanded_bytes:Option<usize>,
 }
 impl Reply{
-    fn verify(&self,map:&str,anchor:Tile)->Result<()>{
-        if !self.ok{let code=self.error.as_deref().filter(|v|matches!(*v,"encoded_budget"|"feature_budget"|"busy"|"validation_required"|"invalid_request"|"pending_expired"|"cache_corrupt"|"query_failed"|"pending_budget"|"root_pending_budget"|"cache_proof_mismatch"|"cache_proof_without_file"|"stale_token"|"tegola_encode_failed"|"cache_read_failed"|"cache_write_failed"|"cache_proof_publish_failed"|"deadline")).unwrap_or("producer_rejected");bail!("Tegola producer rejected tile: {code}");}
+    fn verify(&self,map:&str,anchor:Tile,phase:&'static str)->Result<()>{
+        if !self.ok{
+            use CacheFaultClass::*;
+            let (mut cause,mut class)=match self.error.as_deref(){
+                Some("encoded_budget")=>("producer_encoded_budget",Budget),
+                Some("compressed_budget")=>("producer_compressed_bytes",Budget),
+                Some("expanded_budget")=>("producer_expanded_bytes",Budget),
+                Some("feature_budget")=>("producer_feature_budget",Budget),
+                Some("busy")=>("producer_busy",Busy),
+                Some("pending_budget"|"root_pending_budget")=>("producer_pending_budget",Busy),
+                Some("deadline"|"encode_timeout")=>("producer_deadline",Busy),
+                Some("query_failed")=>("producer_query_failed",Unavailable),
+                Some("tegola_encode_failed")=>("producer_encode_failed",Unavailable),
+                Some("cache_file_invalid"|"cache_format_invalid"|"cache_corrupt"|"cache_proof_mismatch"|"cache_proof_without_file"|"stage_hash_mismatch"|"cache_proof_collision")=>("producer_cache_integrity",InvalidData),
+                Some("cache_path_invalid"|"cache_read_failed"|"stage_read_failed"|"stage_file_invalid")=>("producer_cache_read",Unavailable),
+                Some("cache_write_failed"|"stage_write_failed"|"cache_sync_failed"|"cache_proof_publish_failed"|"cache_temp_collision")=>("producer_cache_write",Unavailable),
+                Some("pending_expired"|"stale_token")=>("producer_pending_expired",Busy),
+                Some("validation_required"|"invalid_request"|"invalid_operation"|"xyz_required"|"xyz_out_of_range"|"invalid_token")=>("producer_protocol",InvalidData),
+                Some("invalid_gzip")=>("producer_invalid_gzip",InvalidData),
+                _=>("producer_rejected",Unavailable)
+            };
+            let sqlstate=self.sqlstate.as_deref().and_then(|v|{
+                let b:[u8;5]=v.as_bytes().try_into().ok()?;
+                b.iter().all(|c|c.is_ascii_digit()||c.is_ascii_uppercase()).then_some(b)
+            });
+            if cause=="producer_query_failed"{if let Some(state)=sqlstate{
+                if matches!(&state,b"57014"|b"55P03"|b"40001"|b"40P01"){cause="producer_query_busy";class=Busy;}
+                else if &state[..2]==b"22"||&state[..2]==b"42"{cause="producer_query_data_or_config";class=InvalidData;}
+            }}
+            return Err(CacheFault{phase,cause,class,anchor:Some(anchor),encoded_bytes:self.bytes,expanded_bytes:self.expanded_bytes,sqlstate}.into());
+        }
         ensure!(self.z==Some(anchor.z)&&self.x==Some(anchor.x)&&self.y==Some(anchor.y)&&self.key.as_deref()==Some(key(map,anchor).as_str())&&self.bytes.is_some_and(|v|v>0&&v<=mvt_decode::MAX_COMPRESSED_BYTES)&&self.sha256.as_deref().is_some_and(|v|lowercase_hex(v,64)),"invalid Tegola IPC tile response");
         Ok(())
     }
@@ -232,7 +338,7 @@ struct Publication{
     digest:String,size:usize,first:std::sync::Mutex<Option<TegolaProjectTile>>,
 }
 #[cfg(unix)]
-type FlightResult=std::result::Result<Arc<Publication>,Arc<str>>;
+type FlightResult=std::result::Result<Arc<Publication>,CacheFault>;
 #[cfg(unix)]
 struct Flight{result:tokio::sync::watch::Receiver<Option<FlightResult>>}
 #[cfg(unix)]
@@ -310,16 +416,16 @@ impl TegolaProjectCache{
                     // The producer lease lives through validation and atomic
                     // publication; an idle-worker eviction cannot interrupt
                     // a detached build or any of its joined callers.
-                    let _producer_lease=cold_prepare().await?;
+                    let _producer_lease=cold_prepare().await.map_err(|e|CacheFault::at(e,"producer_start",Some(anchor),None))?;
                     COLD_STARTED.fetch_add(1,Relaxed);
                     local.acquire_cold(target).await
-                }.await.map(|tile|Arc::new(Publication{digest:hash(&tile.encoded.bytes),size:tile.encoded.bytes.len(),first:std::sync::Mutex::new(Some(tile))})).map_err(|e:anyhow::Error|Arc::<str>::from(e.to_string()));
+                }.await.map(|tile|Arc::new(Publication{digest:hash(&tile.encoded.bytes),size:tile.encoded.bytes.len(),first:std::sync::Mutex::new(Some(tile))})).map_err(|e:anyhow::Error|CacheFault::from_error(&e,"cold_build",Some(anchor)));
                 tx.send_replace(Some(result));
             });
         }
         let mut rx=flight.result.clone();
         let publication=loop{
-            if let Some(result)=rx.borrow_and_update().clone(){break result.map_err(|e|anyhow::anyhow!(e.to_string()))?;}
+            if let Some(result)=rx.borrow_and_update().clone(){break result.map_err(anyhow::Error::from)?;}
             rx.changed().await.context("Tegola cold cache leader interrupted")?;
         };
         // Every waiter, including the first, rechecks the durable proof.
@@ -338,8 +444,8 @@ impl TegolaProjectCache{
     async fn acquire_cold(&self,target:Tile)->Result<TegolaProjectTile>{
         use std::sync::atomic::Ordering::Relaxed;
         let anchor=self.anchor(target)?;
-        let reply=self.rpc(serde_json::json!({"op":"prepare","z":target.z,"x":target.x,"y":target.y})).await?;
-        reply.verify(&self.map,anchor)?;
+        let reply=self.rpc(serde_json::json!({"op":"prepare","z":target.z,"x":target.x,"y":target.y})).await.map_err(|e|CacheFault::at(e,"ipc_prepare",Some(anchor),None))?;
+        reply.verify(&self.map,anchor,"producer_prepare")?;
         let digest=reply.sha256.as_deref().unwrap().to_owned();
         if reply.hit{
             ensure!(!reply.prepared,"invalid Tegola warm response");
@@ -368,8 +474,8 @@ impl TegolaProjectCache{
             Ok(v)=>v,
             Err(e)=>{if let Some(ready)=self.read_ready_async(target).await?{ensure!(hash(&ready.encoded.bytes)==digest,"Tegola concurrent publication digest mismatch");return Ok(ready);}let _=self.rpc(serde_json::json!({"op":"abort","token":token,"sha256":digest})).await;return Err(e);}
         };
-        let committed=self.rpc(serde_json::json!({"op":"commit","token":token,"sha256":digest})).await?;
-        committed.verify(&self.map,anchor)?;
+        let committed=self.rpc(serde_json::json!({"op":"commit","token":token,"sha256":digest})).await.map_err(|e|CacheFault::at(e,"ipc_commit",Some(anchor),Some(bytes.len())))?;
+        committed.verify(&self.map,anchor,"producer_commit")?;
         ensure!(!committed.prepared&&committed.sha256==reply.sha256&&committed.bytes==reply.bytes,"Tegola commit identity mismatch");
         let mut ready=self.read_ready_async(target).await?.context("Tegola committed tile missing publication proof")?;
         ensure!(ready.encoded.bytes==bytes,"Tegola committed bytes differ from validated staging");
@@ -433,7 +539,7 @@ mod flight_tests{
                 }).await.err().unwrap().to_string()
             }));
         }
-        for task in tasks{assert!(task.await.unwrap().contains("fixture worker unavailable"));}
+        for task in tasks{assert!(task.await.unwrap().contains("producer_start_failed"));}
         assert_eq!(calls.load(Ordering::SeqCst),1);
     }
     #[tokio::test]
@@ -467,5 +573,36 @@ mod flight_tests{
         let (replacement,tx)=join_flight(key(MAX_COLD_FLIGHTS as u32)).unwrap();
         assert!(tx.is_some());
         drop(replacement);drop(tx);drop(occupied);
+    }
+}
+
+#[cfg(test)]
+mod fault_tests{
+    use super::*;
+    #[test]fn safe_receipts_keep_budget_and_anchor_without_arbitrary_details(){
+        let anchor=Tile::new(9,321,187).unwrap();
+        let reply:Reply=serde_json::from_value(serde_json::json!({"ok":false,"error":"expanded_budget","bytes":12345,"expanded_bytes":8388609})).unwrap();
+        let err=reply.verify("rms_0123456789abcdef01234567",anchor,"producer_prepare").unwrap_err();
+        let f=CacheFault::from_error(&err,"server_source",None);
+        assert_eq!((f.phase,f.cause,f.class,f.anchor,f.encoded_bytes,f.expanded_bytes),("producer_prepare","producer_expanded_bytes",CacheFaultClass::Budget,Some(anchor),Some(12345),Some(8388609)));
+        let reply:Reply=serde_json::from_value(serde_json::json!({"ok":false,"error":"query_failed","sqlstate":"57014"})).unwrap();
+        let f=CacheFault::from_error(&reply.verify("rms_0123456789abcdef01234567",anchor,"producer_prepare").unwrap_err(),"server_source",None);
+        assert_eq!(f.sqlstate,Some(*b"57014"));
+        let reply:Reply=serde_json::from_value(serde_json::json!({"ok":false,"error":"private-source=secret","sqlstate":"secret"})).unwrap();
+        let err=reply.verify("rms_0123456789abcdef01234567",anchor,"producer_prepare").unwrap_err();
+        let f=CacheFault::from_error(&err,"server_source",None);
+        assert_eq!(f.cause,"producer_rejected");assert!(f.sqlstate.is_none());assert!(!err.to_string().contains("secret"));
+    }
+    #[test]fn actual_excessive_mvt_features_classified_before_native_allocation(){
+        use geozero::mvt::{Tile as MvtTile,Message,tile};
+        let anchor=Tile::new(9,321,187).unwrap();
+        let feature=tile::Feature{id:None,tags:vec![],r#type:Some(1),geometry:vec![9,0,0]};
+        let layer=tile::Layer{version:2,name:"points".into(),features:vec![feature;20_001],keys:vec![],values:vec![],extent:Some(4096)};
+        let bytes=MvtTile{layers:vec![layer]}.encode_to_vec();
+        let spec=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"points".into(),fields:BTreeMap::new(),filter:None},geometry_kind:MvtGeometryKind::Point};
+        let err=mvt_decode::validate_project_bytes(anchor,&bytes,&[spec]).err().expect("must reject 20001 features");
+        let fault=CacheFault::from_error(&err,"native_decode",Some(anchor));
+        assert_eq!(fault.cause,"native_feature_count");assert_eq!(fault.class,CacheFaultClass::Budget);assert_eq!(fault.anchor,Some(anchor));
+        println!("TEGOLA_FAULT_BUDGET_PASS source=9/321/187 count=20001 encoded_bytes={} cause={}",bytes.len(),fault.cause);
     }
 }

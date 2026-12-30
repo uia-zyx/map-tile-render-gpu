@@ -67,6 +67,8 @@ type request struct {
 type response struct {
 	OK                bool   `json:"ok"`
 	Error             string `json:"error,omitempty"`
+	SQLState          string `json:"sqlstate,omitempty"`
+	ExpandedBytes     int    `json:"expanded_bytes,omitempty"`
 	Z                 uint   `json:"z"`
 	X                 uint   `json:"x"`
 	Y                 uint   `json:"y"`
@@ -309,19 +311,50 @@ func setup(dir string, meta manifest) (*runtime, error) {
 	}
 	return &runtime{m: m, c: c, root: root, cap: cap, pendingDir: filepath.Join(root, ".pending-"+meta.Map), pendingByKey: make(map[string]*pendingEntry), pendingByToken: make(map[string]*pendingEntry), finished: make(map[string]finishedEntry)}, nil
 }
-func validGzip(raw []byte) bool {
-	if len(raw) < 2 || len(raw) > maxTile || raw[0] != 0x1f || raw[1] != 0x8b {
-		return false
+
+// Return only stable bounded classifications; never expose raw PostgreSQL
+// or filesystem messages in a producer receipt.
+func gzipFailure(raw []byte) (string, int) {
+	if len(raw) > maxTile {
+		return "compressed_budget", 0
+	}
+	if len(raw) < 2 || raw[0] != 0x1f || raw[1] != 0x8b {
+		return "invalid_gzip", 0
 	}
 	input := bytes.NewReader(raw)
 	reader, err := gzip.NewReader(input)
 	if err != nil {
-		return false
+		return "invalid_gzip", 0
 	}
 	defer reader.Close()
 	reader.Multistream(false)
 	n, err := io.Copy(io.Discard, io.LimitReader(reader, maxExpanded+1))
-	return err == nil && n <= maxExpanded && input.Len() == 0
+	if n > maxExpanded {
+		return "expanded_budget", int(n)
+	}
+	if err != nil || input.Len() != 0 {
+		return "invalid_gzip", int(n)
+	}
+	return "", int(n)
+}
+func validGzip(raw []byte) bool { code, _ := gzipFailure(raw); return code == "" }
+func encodeFailure(ctx context.Context, err error) response {
+	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return response{Error: "encode_timeout"}
+	}
+	var pg interface{ SQLState() string }
+	if errors.As(err, &pg) {
+		state := pg.SQLState()
+		valid := len(state) == 5
+		for _, c := range state {
+			valid = valid && ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'))
+		}
+		if valid {
+			return response{Error: "query_failed", SQLState: state}
+		}
+		return response{Error: "query_failed"}
+	}
+	return response{Error: "tegola_encode_failed"}
 }
 func safeParents(root, key string) bool {
 	rel := filepath.Dir(key)
@@ -613,10 +646,10 @@ func (r *runtime) prepare(ctx context.Context, req request) response {
 	defer os.Remove(reservation)
 	raw, err = r.m.Encode(ctx, slippy.Tile{Z: slippy.Zoom(z), X: x, Y: y}, nil)
 	if err != nil {
-		return response{Error: "tegola_encode_failed"}
+		return encodeFailure(ctx, err)
 	}
-	if !validGzip(raw) {
-		return response{Error: "encoded_budget"}
+	if code, expanded := gzipFailure(raw); code != "" {
+		return response{Error: code, Bytes: len(raw), ExpandedBytes: expanded}
 	}
 	if ctx.Err() != nil {
 		return response{Error: "deadline"}

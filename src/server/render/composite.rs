@@ -132,19 +132,8 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
     let source_started=Instant::now();
     if l.dsn.is_some()&&super::tegola_live::selected(s)&&!fresh&&l.overlay.is_none(){
         let runtime=super::tegola_live::active(s).map_err(SourceRenderFailure::Fatal)?;
-        let split=runtime.split_scene(s,idx,tile,bbox,style,memo.map(|m|m.tegola_memo())).await.map_err(|error|{
-            let reason=error.to_string();
-            let (status,code,message,retryable)=if reason.contains("does not cover this style search buffer")||reason.contains("no MVT source ancestor"){
-                (StatusCode::UNPROCESSABLE_ENTITY,"tegola_coverage","Tegola geometry or label halo coverage is insufficient for this viewport",false)
-            }else if reason.contains("physical anchor budget"){
-                (StatusCode::UNPROCESSABLE_ENTITY,"tegola_feature_budget","Tegola request exceeded its bounded source key budget",false)
-            }else if reason.contains("profile changed"){
-                (StatusCode::UNPROCESSABLE_ENTITY,"tegola_style","Tegola split overlay style changed; recompile the saved binding",false)
-            }else{
-                (StatusCode::SERVICE_UNAVAILABLE,"tegola_source_unavailable","Tegola detail or overlay cache unavailable; retry or rebuild the saved generation",true)
-            };
-            SourceRenderFailure::Fatal(ApiErrorData::typed(status,message,code,retryable).at("tegola_source",Some(&l.cfg.id)))
-        })?;
+        let split=runtime.split_scene(s,idx,tile,bbox,style,memo.map(|m|m.tegola_memo())).await
+            .map_err(|error|SourceRenderFailure::Fatal(super::tegola_live::source_error(s,Some(idx),tile,error)))?;
         if let Some(pair)=split{
             if let Some(m)=memo{let at=Instant::now();m.record_oldest_hit(at);m.record_deadline(at,Duration::from_secs(86400));}
             observability::layer_stage("vector_source",&l.cfg.id,idx,source_started.elapsed(),"tegola_split_overlay");

@@ -20,7 +20,8 @@ async fn actual_tegola_two_phase_ipc()->anyhow::Result<()>{
     if std::env::var("RUSTMAP_TEGOLA_IPC_REJECT").ok().as_deref()==Some("1"){
         ensure!(cache.read_ready(targets[0])?.is_none(),"rejection fixture unexpectedly published");
         let err=cache.acquire(targets[0]).await.err().context("dense unvalidated source was accepted")?;
-        ensure!(err.to_string().contains("excessive MVT features"),"expected native strict feature rejection, got {err}");
+        let fault=map_tile_render_gpu::tegola_project_cache::CacheFault::from_error(&err,"test",None);
+        ensure!(fault.cause=="native_feature_count"&&fault.class==map_tile_render_gpu::tegola_project_cache::CacheFaultClass::Budget,"expected native strict feature rejection, got {err}");
         ensure!(cache.read_ready(targets[0])?.is_none(),"rejected raw MVT became ready");
         let final_path=root.join(cache.map()).join("14").join("5000").join("5000");
         ensure!(!final_path.exists()&&!final_path.with_file_name("5000.rms-proof.json").exists(),"rejected raw MVT was published");
