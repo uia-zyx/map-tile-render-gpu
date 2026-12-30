@@ -26,6 +26,8 @@ jobs:
   full-region:
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    env:
+      MAP_TEGOLA_ADAPTIVE_XYZ: ${{ startsWith(github.ref_name, 'validation/tegola-adaptive-production-') && '1' || '0' }}
     defaults:
       run:
         shell: bash

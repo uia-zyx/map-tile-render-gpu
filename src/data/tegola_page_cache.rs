@@ -17,7 +17,32 @@ struct PageAdmission{id:u32,decoded_bytes:u32}
 struct ParentReceipt{format:String,map:String,group:String,z:u8,x:u32,y:u32,bundle_sha256:String,pages:Vec<PageDescriptor>,budgets:Vec<PageAdmission>}
 fn parent_key(map:&str,group:&str,t:Tile)->String{format!("{map}/{group}/{}/{}/{}",t.z,t.x,t.y)}
 fn receipt_parts(map:&str,group:&str,t:Tile)->[String;5]{[map.to_owned(),group.to_owned(),t.z.to_string(),t.x.to_string(),format!("{}.rms-pages.json",t.y)]}
-fn page_parts(map:&str,group:&str,id:u32,t:Tile)->[String;5]{[map.to_owned(),format!("{group}_p_{id:08x}"),t.z.to_string(),t.x.to_string(),t.y.to_string()]}
+fn page_xyz(id:u32,t:Tile)->Result<Option<(Tile,u32)>>{
+ if id&0x80000000==0{return Ok(None)}
+ let depth=((id>>24)&3) as u8;let x=(id>>20)&15;let y=(id>>16)&15;let part=id&0xffff;
+ ensure!(id&0x7c000000==0&&t.z+depth<=22&&x<1<<depth&&y<1<<depth&&(part as usize)<MAX_PARENT_PAGES,"invalid original page XYZ identity");
+ Ok(Some((Tile::new(t.z+depth,t.x<<depth|x,t.y<<depth|y)?,part)))
+}
+fn page_parts(map:&str,group:&str,id:u32,t:Tile)->Result<[String;5]>{
+ let (name,physical)=if let Some((node,part))=page_xyz(id,t)?{
+   let name=format!("{group}_xyz_a_{:02}",t.z);(if part==0{name}else{format!("{name}_p_{part:04x}")},node)
+ }else{(format!("{group}_p_{id:08x}"),t)};
+ Ok([map.to_owned(),name,physical.z.to_string(),physical.x.to_string(),physical.y.to_string()])
+}
+fn validate_page_xyz(d:&PageDescriptor,anchor:Tile,expected:bool)->Result<()>{
+ let node=page_xyz(d.id,anchor)?;ensure!(node.is_some()==expected,"original page XYZ profile mismatch");
+ if let Some((node,_))=node{
+  if node.z>anchor.z{
+   let bounds=node.lonlat_bounds(0.);
+   // Full source envelope must fit its physical node. Keep the existing
+   // exact descriptor envelope for reads; the tolerance is only a numeric
+   // projection witness and never shrinks the conservative selection.
+   ensure!(d.bbox[0]>=bounds[0]-1e-8&&d.bbox[1]>=bounds[1]-1e-8&&d.bbox[2]<=bounds[2]+1e-8&&d.bbox[3]<=bounds[3]+1e-8,"original page outside XYZ ownership");
+  }
+ }
+ Ok(())
+}
+
 fn valid_bounds(b:[f64;4])->bool{b.iter().all(|v|v.is_finite())&&b[0]>=-180.&&b[2]<=180.&&b[1]>=-90.&&b[3]<=90.&&b[0]<=b[2]&&b[1]<=b[3]}
 fn intersects(a:[f64;4],b:[f64;4])->bool{a[0]<=b[2]&&a[2]>=b[0]&&a[1]<=b[3]&&a[3]>=b[1]}
 /// Request-local native selection. Source publication still validates and
@@ -74,7 +99,7 @@ impl TegolaProjectCache{
         let p:ParentReceipt=serde_json::from_slice(&bytes)?;
         ensure!(p.format=="rms-tegola-complete-pages-v1"&&p.map==self.map&&p.group==group&&(p.z,p.x,p.y)==(anchor.z,anchor.x,anchor.y)&&lowercase_hex(&p.bundle_sha256,64)&&p.pages.len()<=MAX_PARENT_PAGES&&p.pages.len()==p.budgets.len(),"original page parent receipt mismatch");
         let mut previous=None;let mut total=0usize;let mut stored_bytes=7usize;
-        for (d,b) in p.pages.iter().zip(&p.budgets){validate_descriptor(d)?;ensure!(previous.is_none_or(|v|d.id>v)&&b.id==d.id&&b.decoded_bytes>0&&b.decoded_bytes as usize<=self.decoded_layer_allowance,"invalid original page admission receipt");previous=Some(d.id);total=total.checked_add(d.features as usize).context("original parent feature count overflow")?;ensure!(total<=MAX_PARENT_FEATURES,"original parent feature budget exceeded");stored_bytes=stored_bytes.checked_add(d.bytes as usize+84).context("original parent storage budget overflow")?;ensure!(stored_bytes<=PAGE_STAGE_LIMIT,"original parent page staging budget exceeded");}
+        for (d,b) in p.pages.iter().zip(&p.budgets){validate_descriptor(d)?;validate_page_xyz(d,anchor,self.original_page_xyz_groups.contains(group))?;ensure!(previous.is_none_or(|v|d.id>v)&&b.id==d.id&&b.decoded_bytes>0&&b.decoded_bytes as usize<=self.decoded_layer_allowance,"invalid original page admission receipt");previous=Some(d.id);total=total.checked_add(d.features as usize).context("original parent feature count overflow")?;ensure!(total<=MAX_PARENT_FEATURES,"original parent feature budget exceeded");stored_bytes=stored_bytes.checked_add(d.bytes as usize+84).context("original parent storage budget overflow")?;ensure!(stored_bytes<=PAGE_STAGE_LIMIT,"original parent page staging budget exceeded");}
         Ok(Some((p,bytes)))
     }
     fn paged_parent_summary(&self,target:Tile,group:&str)->Result<Option<(usize,String)>>{
@@ -127,7 +152,7 @@ impl TegolaProjectCache{
                 }
                 mvt_decode::reserve_dense(self.decoded_layer_allowance,scratch_and_retained,&mut reservation)?;
             }
-            let raw=mvt_decode::read_bounded_file(&self.root,&page_parts(&self.map,group,d.id,anchor),mvt_decode::MAX_COMPRESSED_BYTES)?.context("original page receipt without file")?;
+            let raw=mvt_decode::read_bounded_file(&self.root,&page_parts(&self.map,group,d.id,anchor)?,mvt_decode::MAX_COMPRESSED_BYTES)?.context("original page receipt without file")?;
             ensure!(raw.len()==d.bytes as usize&&hash(&raw)==d.sha256,"original page digest mismatch");
             let mut tile=self.validate_native_for_with_reservation(anchor,&raw,Some(&names),reservation.clone())?;
             ensure!(tile.decoded_budget_bytes()==b.decoded_bytes as usize,"original page decoded admission differs from receipt");
@@ -169,7 +194,7 @@ impl TegolaProjectCache{
             f.seek(SeekFrom::Start(0))?;let mut header=[0u8;7];f.read_exact(&mut header)?;
             let count=u16::from_be_bytes(header[5..].try_into()?) as usize;ensure!(&header[..5]==b"RMSP1"&&count<=MAX_PARENT_PAGES,"invalid original page stage header");
             let names=BTreeSet::from([group.to_owned()]);let mut ids=BTreeSet::new();let mut admissions=Vec::with_capacity(count);let mut previous=None;
-            for _ in 0..count{let d=read_descriptor(f)?;ensure!(previous.is_none_or(|v|d.id>v),"invalid original page stage order");previous=Some(d.id);
+            for _ in 0..count{let d=read_descriptor(f)?;validate_page_xyz(&d,anchor,self.original_page_xyz_groups.contains(group))?;ensure!(previous.is_none_or(|v|d.id>v),"invalid original page stage order");previous=Some(d.id);
                 let mut raw=vec![0u8;d.bytes as usize];f.read_exact(&mut raw)?;ensure!(hash(&raw)==d.sha256,"original page stage digest mismatch");
                 let tile=self.validate_native_for(anchor,&raw,Some(&names))?;
                 for id in page_witness(&tile,&d,self.original_page_groups[group])?{ensure!(ids.insert(id),"duplicate original feature across parent pages");ensure!(ids.len()<=MAX_PARENT_FEATURES,"original parent feature budget exceeded");}
