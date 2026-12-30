@@ -23,3 +23,27 @@ pub(super) fn original_geometry_sql_profile(table:&str,geometry:&str,projected_g
         SELECT * FROM packets) AS original_packets ORDER BY __rms_x,__rms_y,__rms_id,__rms_seq",
         fields.iter().map(|(_,alias)|format!(", {alias}")).collect::<String>())
 }
+
+/// One read-only SQL stream for a complete original-source parent.
+/// The ordinary provider query remains the fast path; this equivalent
+/// grouped form is used only after typed single-group size admission.
+/// No feature is split between pages, and oversized rows explicitly poison
+/// the page rather than being filtered out. $4 is the authorized group ID.
+/// The 1 MiB weighted packing target is not an admission cap: the producer
+/// still enforces the independent per-page and complete-parent limits.
+pub(super) fn original_page_sql(table:&str,geometry:&str,projected_geometry:&str,fields:&[(String,String)],predicate:Option<&str>,max_feature_bytes:usize,halo_px:u32)->String{
+ let selected=fields.iter().map(|(expr,alias)|format!(", {expr} AS {alias}")).collect::<String>();
+ let projected=fields.iter().map(|(_,alias)|format!(", CASE WHEN i=0 THEN p.{alias} END AS {alias}")).collect::<String>();
+ let values=fields.iter().map(|(_,alias)|format!(", p.{alias}")).collect::<String>();
+ let attr_cost=fields.iter().map(|(_,alias)|format!("+COALESCE(octet_length({alias}::text),0)*2+64")).collect::<String>();
+ let predicate=predicate.map(|p|format!(" AND ({p})")).unwrap_or_default();
+ format!("WITH tile AS MATERIALIZED(SELECT ST_TileEnvelope($1,$2,$3) tile), bounds AS MATERIALIZED(SELECT tile,ST_Expand(tile,(ST_XMax(tile)-ST_XMin(tile))*{halo_px}.0/256.0) frame FROM tile), \
+ raw AS MATERIALIZED(SELECT t.\"id\" AS __rms_id,ST_XMin(Box3D({geometry})) AS __rms_x,ST_YMin(Box3D({geometry})) AS __rms_y,ST_Transform({geometry},4326) AS __rms_original,ST_AsBinary(ST_Transform({projected_geometry},4326),'NDR') AS __rms_wkb{selected} FROM {table} AS t CROSS JOIN bounds b WHERE {geometry} && b.frame AND ST_Intersects({geometry},b.frame){predicate}), \
+ weighted AS MATERIALIZED(SELECT raw.*,octet_length(__rms_wkb) AS __rms_bytes,sha256(__rms_wkb) AS __rms_sha,(octet_length(__rms_wkb)+1399)/1400 AS __rms_chunks,COALESCE(2*octet_length(__rms_wkb)+256*((octet_length(__rms_wkb)+1399)/1400)+512,512){attr_cost} AS __rms_cost FROM raw), \
+ buckets AS MATERIALIZED(SELECT weighted.*,COALESCE(sum(__rms_cost) OVER (ORDER BY __rms_x,__rms_y,__rms_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0)/1048576 AS __rms_bucket FROM weighted), \
+ paged AS MATERIALIZED(SELECT buckets.*,dense_rank() OVER(ORDER BY __rms_bucket)-1 AS page FROM buckets), \
+ packets AS(SELECT page,ST_AsMVTGeom(ST_Centroid(b.tile),b.tile,4096,1024,false) AS geom,'rmsw1:'||replace(encode(decode(md5(p.__rms_id),'hex')||int4send(i)||int4send(p.__rms_chunks)||int4send(p.__rms_bytes)||p.__rms_sha||substring(p.__rms_wkb FROM 1+i*1400 FOR 1400),'base64'),chr(10),'') AS \"__rms_full_geometry\"{projected} FROM paged p CROSS JOIN bounds b CROSS JOIN LATERAL generate_series(0,p.__rms_chunks-1) i WHERE p.__rms_bytes BETWEEN 1 AND {max_feature_bytes}), \
+ page_mvt AS MATERIALIZED(SELECT p.page,ST_AsMVT(q,$4::text,4096,'geom') pbf FROM packets p CROSS JOIN LATERAL (SELECT p.geom,p.\"__rms_full_geometry\"{values}) q GROUP BY p.page), \
+ page_bounds AS MATERIALIZED(SELECT page,count(*) features,COALESCE(sum(__rms_bytes),0)::bigint wkb_bytes,ST_Extent(__rms_original) bbox,coalesce(bool_and(__rms_bytes BETWEEN 1 AND {max_feature_bytes}),false) AND count(__rms_bytes)=count(*) valid FROM paged GROUP BY page) \
+ SELECT p.page::bigint,p.features::bigint,p.wkb_bytes,ST_XMin(p.bbox)::float8,ST_YMin(p.bbox)::float8,ST_XMax(p.bbox)::float8,ST_YMax(p.bbox)::float8,CASE WHEN p.valid THEN m.pbf ELSE NULL END FROM page_bounds p LEFT JOIN page_mvt m USING(page) ORDER BY p.page")
+}

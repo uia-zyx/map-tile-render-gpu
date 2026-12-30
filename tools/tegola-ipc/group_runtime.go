@@ -74,6 +74,9 @@ func (r *runtime) prepareGroups(ctx context.Context,req request)response{
  // Retain original exact map layer ordering, never substring matching.
  for _,l:=range r.m.Layers{
   n:=l.MVTName();if !chosen[n]{continue}
+  if r.pageSQL[n]!=""{if _,pageReady,err:=readCompleteParentReceipt(r.root,parent,n);err!=nil{return response{Error:"cache_proof_mismatch"}}else if pageReady{if _,ordinaryReady,code:=r.groupReady(ctx,groupKey(parent,n));code!=""||ordinaryReady{return response{Error:"cache_proof_collision"}};return response{Error:"paged_parent_ready"}}
+    r.pageMu.Lock();r.expirePagesLocked();pending:=r.pagePending[groupKey(parent,n).String()]!=nil;r.pageMu.Unlock();if pending{return response{Error:"group_pending"}}
+  }
   _,ready,code:=r.groupReady(ctx,groupKey(parent,n));if code!=""{return response{Error:code}}
   if !ready{m.Layers=append(m.Layers,l);missing=append(missing,n)}
  }
@@ -123,7 +126,7 @@ func(r *runtime) publishGroups(ctx context.Context,req request,abort bool)respon
  // and existing proof identity for every shard. Group proofs publish only
  // validated bytes and remain independently reusable after a crash.
  receipts:=bundle.receipts();if len(receipts)!=len(e.receipts){return response{Error:"stage_hash_mismatch"}}
- for i,s:=range bundle.shards{if receipts[i]!=e.receipts[i]{return response{Error:"stage_hash_mismatch"}};raw,ready,code:=r.groupReady(ctx,groupKey(e.key,s.name));if code!=""{return response{Error:code}};if ready&&proofExpected(groupKey(e.key,s.name),raw).SHA!=receipts[i].SHA{return response{Error:"cache_proof_collision"}}}
+ for i,s:=range bundle.shards{if r.pageSQL[s.name]!=""{if _,ready,err:=readCompleteParentReceipt(r.root,e.key,s.name);err!=nil{return response{Error:"cache_proof_mismatch"}}else if ready{return response{Error:"paged_parent_ready"}};r.pageMu.Lock();pending:=r.pagePending[groupKey(e.key,s.name).String()]!=nil;r.pageMu.Unlock();if pending{return response{Error:"group_pending"}}};if receipts[i]!=e.receipts[i]{return response{Error:"stage_hash_mismatch"}};raw,ready,code:=r.groupReady(ctx,groupKey(e.key,s.name));if code!=""{return response{Error:code}};if ready&&proofExpected(groupKey(e.key,s.name),raw).SHA!=receipts[i].SHA{return response{Error:"cache_proof_collision"}}}
  for _,s:=range bundle.shards{
   key:=groupKey(e.key,s.name);_,ready,code:=r.groupReady(ctx,key);if code!=""{return response{Error:code}}
   if ready{continue};if ctx.Err()!=nil{return response{Error:"deadline"}}

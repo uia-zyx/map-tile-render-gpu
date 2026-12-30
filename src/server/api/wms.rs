@@ -61,6 +61,21 @@ pub(super) fn configure_workers()->anyhow::Result<()> {
 fn workers()->WorkerCounts {
     *WMS_WORKERS.get_or_init(||resolve_workers("auto",available_workers()).expect("valid automatic WMS worker count"))
 }
+// Dense original-page source scenes retain bounded decode reservations
+// until their tile's full composite finishes. Parallel WMS tiles can each
+// retain one reservation while requesting another, producing avoidable
+// Busy failures. Keep tile order/paint exact, but process this WMS request
+// one spatial tile at a time when selected active sources may page.
+// Ordinary/raster WMS and independent map tile concurrency stay unchanged.
+fn bounded_tile_workers(configured:usize,uses_original_pages:bool)->usize{if uses_original_pages{1}else{configured}}
+fn wms_tile_workers(s:&Shared,layers:&[(usize,f32)],z:u8,scale:f64,configured:usize)->usize{
+    let uses_original_pages=s.tegola.as_ref().is_some_and(|rt|layers.iter().any(|(idx,opacity)|{
+        let cfg=&s.layers[*idx].cfg;
+        *opacity>0.&&z>=cfg.min_zoom&&z<=cfg.max_zoom&&cfg.scale_range().includes(scale)
+            &&(rt.original_page_capable(*idx)||(cfg.style.spatial_mask.is_some()&&rt.any_original_page_capable()))
+    }));
+    bounded_tile_workers(configured,uses_original_pages)
+}
 fn worker_header(n:usize)->header::HeaderValue {
     header::HeaderValue::from_static(match n {1=>"1",2=>"2",3=>"3",4=>"4",_=>unreachable!("bounded WMS worker count")})
 }
@@ -539,7 +554,7 @@ async fn render(s: Shared, req: MapRequest, gpu: bool) -> ApiResult<Response> {
     let tile_stage=super::observability::Stage::start("wms_tiles");
     let mut positions = (p.y0..=p.y1).flat_map(|y| (p.x0..=p.x1).map(move |x| (x, y)));
     let mut jobs = tokio::task::JoinSet::new();
-    let worker_count=workers().small;
+    let worker_count=wms_tile_workers(&s,&layers,p.z,scale,workers().small);
     loop {
         while jobs.len() < worker_count {
             let Some((x, y)) = positions.next() else {
@@ -698,7 +713,7 @@ async fn render_large(s:Shared,req:MapRequest,gpu:bool)->ApiResult<Response>{
     let wms=s.wms_permits.clone().try_acquire_owned().map_err(|_|super::ApiError(StatusCode::SERVICE_UNAVAILABLE,"WMS renderer busy; retry".into()))?;
     let shared=req.shared.clone().map(|o|(req.layers.clone(),o));
     let temp=tempfile::tempdir().map_err(|e|super::fail(e.into()))?;
-    let worker_count=workers().large;
+    let worker_count=wms_tile_workers(&s,&layers,p.z,scale,workers().large);
     let tile_stage=super::observability::Stage::start("large_wms_tiles");
     let mut rendered=stream::iter((p.y0..=p.y1).flat_map(|y|(p.x0..=p.x1).map(move|x|(x,y))))
         .map(|(x,y)|{
@@ -1056,4 +1071,10 @@ mod tests {
         assert_eq!(*img.get_pixel(0, 0), Rgba([160, 32, 0, 255]));
         assert_eq!(*img.get_pixel(1, 1), Rgba([224, 96, 0, 255]));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn paged_wms_fanout_preserves_ordinary_worker_counts(){
+ for n in 1..=4{assert_eq!(bounded_tile_workers(n,false),n);assert_eq!(bounded_tile_workers(n,true),1);}
 }

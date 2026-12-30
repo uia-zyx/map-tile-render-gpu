@@ -291,6 +291,9 @@ jobs:
             if [[ "$(docker inspect --format '{{.State.Running}}' "$classic")" != "true" ]]; then docker logs --tail 80 "$classic"; exit 1; fi
             sleep 2
           done
+          # Actual standalone default cache root must be owner-only; external
+          # classic source still remains outside the managed generation scope.
+          test "$(docker exec "$classic" stat -c '%u:%a' /app/store/cache/tegola/export)" = '10001:700'
           curl -fsS localhost:18085/healthz > "$RUNNER_TEMP/direct-result/cache-external-auto.json"
           python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert "postgis_query_cache" not in p and not p["tegola_cache"]["available"]' "$RUNNER_TEMP/direct-result/cache-external-auto.json"
           /usr/bin/python3 tests/direct_render_smoke.py http://localhost:18085 classic "$RUNNER_TEMP/direct-result/external-auto"

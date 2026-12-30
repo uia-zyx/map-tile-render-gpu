@@ -614,6 +614,22 @@ impl Projects {
             let (draft,revision) = if base.disk_cache.is_some()||std::env::var_os("MAP_TEGOLA_PROJECT_EXPORT_ROOT").is_some(){
                 store.read_active_revision(&k).map_err(fail)?.ok_or_else(unknown)?
             }else{(store.read_active(&k).map_err(fail)?.ok_or_else(unknown)?,None)};
+            // A saved configured alias can cease to exist when an operator
+            // deliberately changes the imported source set (for example DEM
+            // disabled). Preserve the saved project, surface its exact missing
+            // binding in the trusted local studio and never substitute data.
+            for source in &draft.sources {
+                if let ProjectSource::Configured{layer_id,..}=source {
+                    if !base.ids.contains_key(layer_id) {
+                        let message=if request_guard::public_viewer_enabled(){
+                            "Saved project data source unavailable".to_owned()
+                        }else{
+                            format!("Configured source {} is unavailable; restore it or edit project data bindings",observability::safe_id(layer_id))
+                        };
+                        return Err(ApiErrorData::typed(StatusCode::CONFLICT,&message,"configured_source_unavailable",false).at("catalog",None));
+                    }
+                }
+            }
             let mut app=build(&base, &store, &k, &draft, cache_budget).map_err(fail)?;
             bind_disk_tiles(&mut app,&draft,revision.as_deref());
             Ok::<_,ApiError>(app)
@@ -992,7 +1008,13 @@ async fn available_sources(
     State(s): State<Service>,
     AxPath(k): AxPath<String>,
 ) -> ApiResult<Json<Value>> {
-    s.get(&k).await?;
+    if let Err(error)=s.get(&k).await{
+        // A trusted operator may examine already-authorized choices to repair
+        // a missing saved alias. No render, new source grant or silent rebind.
+        if request_guard::public_viewer_enabled()||!error.2.as_ref().is_some_and(|d|d.code=="configured_source_unavailable"){
+            return Err(error);
+        }
+    }
     let mut configured = super::layers(State(s.base.clone())).await.0;
     for (value,layer) in configured.iter_mut().zip(&s.base.layers) {
         let (lo,hi)=project_source_zoom_bounds(layer);

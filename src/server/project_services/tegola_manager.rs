@@ -202,7 +202,7 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  let data=source["data_revision"].as_str().context("missing data revision")?;
  ensure!(active["project"]==project&&active["data_revision"]==data&&bindings["map"]==map&&bindings["style_revision"]==old&&manifest["map"]==map,"binding identity mismatch");
  let mut groups=BTreeMap::new();for v in source["layers"].as_array().context("missing source layers")?{
- let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?,members:v.get("members").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),measured:v["native_line_measures"]==true,exact_points:v["native_point_coordinates"]==NATIVE_POINT_COORDINATE_ENCODING,point_domain:v.get("native_point_domain").map(|p|serde_json::from_value(p.clone())).transpose()?,visibility:v.get("source_visibility").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),original_geometry_type:v.get("original_geometry_type").and_then(Value::as_str).map(str::to_owned),original_geometry_max_bytes:rebind_original_geometry_max_bytes(v)?};groups.insert(g.id.clone(),g);
+ let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?,members:v.get("members").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),measured:v["native_line_measures"]==true,exact_points:v["native_point_coordinates"]==NATIVE_POINT_COORDINATE_ENCODING,point_domain:v.get("native_point_domain").map(|p|serde_json::from_value(p.clone())).transpose()?,visibility:v.get("source_visibility").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),original_geometry_type:v.get("original_geometry_type").and_then(Value::as_str).map(str::to_owned),original_geometry_max_bytes:rebind_original_geometry_max_bytes(v)?,original_page_sql:rebind_original_page_sql(v)?};groups.insert(g.id.clone(),g);
  }
  let mut leaves=BTreeMap::new();let mut paint=vec![];let mut unsupported=vec![];let mut fidelity=vec![];let policy=public_fields()?;let mut all_managed=true;
  for (idx,l) in app.layers.iter().enumerate(){
@@ -259,6 +259,15 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
 }
 // Old immutable manifests omit the field; preserve omission during repaint.
 // A new source compile uses the explicit bounded 1 MiB profile.
+fn rebind_original_page_sql(layer:&Value)->Result<Option<String>>{
+ match (layer.get("native_original_page_profile"),layer.get("native_original_page_sql")){
+  (None,None)=>Ok(None),
+  (Some(p),Some(v)) if p=="rms-pages-v1"&&layer["native_original_wkb_encoding"]=="rmsw1"=>{
+   let sql=v.as_str().context("original page SQL missing")?;
+   ensure!(!sql.is_empty()&&sql.len()<=256*1024,"original page SQL exceeds profile");Ok(Some(sql.to_owned()))
+  },_=>bail!("invalid original page generation contract")
+ }
+}
 fn rebind_original_geometry_max_bytes(layer:&Value)->Result<Option<usize>>{
  match layer.get("native_original_wkb_max_bytes"){
   None=>Ok(None),
@@ -333,6 +342,7 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
   if native.group_shards_enabled(){
    let render_target=if let Some([z,x,y])=r.probe{Tile::new(u8::try_from(z)?,x,y)?}else{tile};
    let mut anchors=BTreeMap::<(u8,u32,u32),BTreeSet<String>>::new();
+   let mut viewports=BTreeMap::<(u8,u32,u32,String),[f64;4]>::new();
    let mask_profile=b.manifest["source_manifest"]["native_mask_profile"]=="zero_buffer_managed_v1";
    for (idx,l) in app.layers.iter().enumerate(){if project_source_visibility_mask(&app,idx,r.cache_maxzoom,mask_profile)&(1u32<<tile.z)!=0{
     if let Some(name)=b.bindings["leaves"][&l.cfg.id]["source_layer"].as_str(){
@@ -340,7 +350,10 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
       let bbox=super::super::super::source_cache::saved_composite_bbox(&l.cfg.style,render_target);
       let bbox=super::super::super::tegola_live::original_request_bbox(render_target,bbox,&l.cfg.style);
       let scheduled=b.manifest["source_manifest"]["layers"].as_array().and_then(|v|v.iter().find(|g|g["name"]==name)).is_some_and(|g|g.get("source_zoom_policy").is_some());
-      super::super::super::tegola_live::original_profile_anchor(render_target,r.cache_maxzoom,bbox,scheduled)?
+      let anchor=super::super::super::tegola_live::original_profile_anchor(render_target,r.cache_maxzoom,bbox,scheduled)?;
+      let key=(anchor.z,anchor.x,anchor.y,name.to_owned());
+      viewports.entry(key).and_modify(|v|{v[0]=v[0].min(bbox[0]);v[1]=v[1].min(bbox[1]);v[2]=v[2].max(bbox[2]);v[3]=v[3].max(bbox[3]);}).or_insert(bbox);
+      anchor
      }else{tile};
      anchors.entry((anchor.z,anchor.x,anchor.y)).or_default().insert(name.to_owned());
     }
@@ -350,7 +363,24 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
    let mut bytes=0usize;let mut digests=Vec::new();
    for ((z,x,y),groups) in anchors{
     let anchor=Tile::new(z,x,y)?;
-    let mut pending=std::collections::VecDeque::from([groups]);
+    let mut ordinary=BTreeSet::new();
+    let offline_only=r.offline_only;
+    let page=|name:String|{let native=&native;let views=&viewports;async move{
+      let bbox=*views.get(&(z,x,y,name.clone())).context("missing original page readiness viewport")?;
+      let _validated=if offline_only{native.read_ready_paged_group_async(anchor,&name,bbox).await?.context("offline paged readiness missing")?}
+       else{native.acquire_paged_group(anchor,&name,bbox,||async{Ok(())}).await?};
+      native.paged_parent_summary_async(anchor,&name).await?.context("missing validated original page receipt")
+    }};
+    for name in groups{
+      if native.original_paged_source(&name)&&((!offline_only&&anchor.z<14&&render_target.z>anchor.z)||native.has_ready_paged_parent_async(anchor,&name).await?){
+       match page(name.clone()).await{
+        Ok((count,digest))=>{bytes=bytes.checked_add(count).context("readiness byte count overflow")?;digests.push(digest);}
+        Err(e) if CacheFault::from_error(&e,"activation_readiness",Some(anchor)).cause=="ordinary_group_parent_ready"=>{ordinary.insert(name);},
+        Err(e)=>return Err(e)
+       }
+      }else{ordinary.insert(name);}
+    }
+    let mut pending=std::collections::VecDeque::new();if !ordinary.is_empty(){pending.push_back(ordinary);}
     while let Some(groups)=pending.pop_front(){
      let ready=async{
        let checked=if r.offline_only{native.read_ready_groups_async(anchor,&groups).await?.context("offline readiness groups missing")?}
@@ -361,9 +391,13 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
      }.await;
      match ready{
       Ok((count,digest))=>{bytes=bytes.checked_add(count).context("readiness byte count overflow")?;digests.push(digest);}
-      Err(e) if groups.len()>1&&super::super::super::tegola_live::native_group_batch_budget(&e,anchor)=>{
+      Err(e) if groups.len()>1&&(super::super::super::tegola_live::native_group_batch_budget(&e,anchor)||CacheFault::from_error(&e,"activation_readiness",Some(anchor)).cause=="original_page_parent_ready")=>{
        tracing::debug!(target:"map_observability",message="tegola_readiness_subgroups",source_z=z,source_x=x,source_y=y,groups=groups.len());
        pending.extend(groups.into_iter().map(|name|BTreeSet::from([name])));
+      },
+      Err(e) if groups.len()==1&&groups.first().is_some_and(|name|native.original_paged_source(name))&&(super::super::super::tegola_live::native_single_page_budget(&e,anchor)||CacheFault::from_error(&e,"activation_readiness",Some(anchor)).cause=="original_page_parent_ready")=>{
+       let name=groups.into_iter().next().unwrap();let (count,digest)=page(name).await?;
+       bytes=bytes.checked_add(count).context("readiness byte count overflow")?;digests.push(digest);
       },
       Err(e)=>{
        // Report only opaque physical IDs, known geometry/profile and

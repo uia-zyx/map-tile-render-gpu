@@ -47,7 +47,7 @@ const maxRequest = 16 * 1024 // bounded group receipts (at most 24)
 
 var mapPattern = regexp.MustCompile("^rms_[a-f0-9]{24}$")
 var layerPattern = regexp.MustCompile("^l_[a-f0-9]+$")
-var pendingNamePattern = regexp.MustCompile("^[a-f0-9]{32}(\\.reserve|\\.pbf\\.gz|\\.groups)$")
+var pendingNamePattern = regexp.MustCompile("^[a-f0-9]{32}(\\.reserve|\\.pbf\\.gz|\\.groups|\\.pages|\\.pagesreserve)$")
 
 type manifest struct {
 	Format         string         `json:"format"`
@@ -64,11 +64,15 @@ type request struct {
 	X     *uint  `json:"x"`
 	Y     *uint  `json:"y"`
 	Groups []string `json:"groups,omitempty"`
+ PageBudgets []pageAdmission `json:"page_budgets,omitempty"`
 }
 type response struct {
 	OK                bool   `json:"ok"`
 	Error             string `json:"error,omitempty"`
 	SQLState          string `json:"sqlstate,omitempty"`
+    PagePhase string `json:"page_phase,omitempty"`
+    PageRows uint32 `json:"page_rows,omitempty"`
+    PageStage *pageStageReceipt `json:"page_stage,omitempty"`
 	ExpandedBytes     int    `json:"expanded_bytes,omitempty"`
 	Z                 uint   `json:"z"`
 	X                 uint   `json:"x"`
@@ -105,6 +109,13 @@ type runtime struct {
 	groupTokens map[string]*pendingGroupBatch
 	groupFinished map[string]finishedEntry
 	groupReserved int
+ pageURI string
+ pageSQL map[string]string
+ pageMu sync.Mutex
+ pagePending map[string]*pendingPages
+ pageTokens map[string]*pendingPages
+ pageFinished map[string]finishedEntry
+ pageReserved int
 }
 type finishedEntry struct {
 	sha     string
@@ -325,7 +336,10 @@ func setup(dir string, meta manifest) (*runtime, error) {
 	layout, present := meta.SourceManifest["cache_layout"]
     if present && layout!="group_shards_v1"{return nil,errors.New("unsupported group cache layout")}
     groupLayout := present
-    return &runtime{m: m, c: c, root: root, cap: cap, pendingDir: filepath.Join(root, ".pending-"+meta.Map), pendingByKey: make(map[string]*pendingEntry), pendingByToken: make(map[string]*pendingEntry), finished: make(map[string]finishedEntry), groupLayout:groupLayout, groupPending:make(map[string]*pendingGroupBatch),groupTokens:make(map[string]*pendingGroupBatch),groupFinished:make(map[string]finishedEntry)}, nil
+    pageSQL:=map[string]string{}
+    for _,row:=range layers{l:=row.(map[string]any);v,has:=l["native_original_page_sql"];profile,profileHas:=l["native_original_page_profile"];if !has&&!profileHas{continue};sql,ok:=v.(string);if !groupLayout||!ok||sql==""||len(sql)>256*1024||profile!="rms-pages-v1"||l["native_original_wkb_encoding"]!="rmsw1"{return nil,errors.New("invalid frozen original page contract")};pageSQL[l["name"].(string)]=sql}
+    pageURI:="";if len(pageSQL)>0{pageURI,err=conf.Providers[0].String("uri",nil);if err!=nil||pageURI==""{return nil,errors.New("page source URI unavailable")}}
+    return &runtime{m: m, c: c, root: root, cap: cap, pendingDir: filepath.Join(root, ".pending-"+meta.Map), pendingByKey: make(map[string]*pendingEntry), pendingByToken: make(map[string]*pendingEntry), finished: make(map[string]finishedEntry), groupLayout:groupLayout, groupPending:make(map[string]*pendingGroupBatch),groupTokens:make(map[string]*pendingGroupBatch),groupFinished:make(map[string]finishedEntry),pageURI:pageURI,pageSQL:pageSQL}, nil
 }
 
 // Return only stable bounded classifications; never expose raw PostgreSQL
@@ -494,7 +508,8 @@ func (r *runtime) writeProof(path string, expected proof) error {
 
 // Cross-generation staging quota counts each reservation/staged-token once
 // under one private cache-root flock. Published immutable tiles are not evicted.
-func (r *runtime) reserveRoot(ctx context.Context, token string) (string, error) {
+func (r *runtime) reserveRoot(ctx context.Context, token string) (string, error) {return r.reserveRootSized(ctx,token,false)}
+func (r *runtime) reserveRootSized(ctx context.Context, token string,pages bool) (string, error) {
 	file, err := os.OpenFile(filepath.Join(r.root, ".rms-pending-quota.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return "", err
@@ -519,7 +534,7 @@ func (r *runtime) reserveRoot(ctx context.Context, token string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	occupied := map[string]bool{}
+	occupied := map[string]int{}
 	for _, dir := range entries {
 		dn := dir.Name()
 		if !strings.HasPrefix(dn, ".pending-") {
@@ -565,13 +580,15 @@ func (r *runtime) reserveRoot(ctx context.Context, token string) (string, error)
 			if !pendingNamePattern.MatchString(n) || !e.Type().IsRegular() {
 				return "", errors.New("invalid staging file")
 			}
-			occupied[dn+"/"+n[:32]] = true
+			weight:=1;if strings.HasSuffix(n,".pages")||strings.HasSuffix(n,".pagesreserve"){weight=maxPageBundleBytes/maxTile}
+            id:=dn+"/"+n[:32];if occupied[id]<weight{occupied[id]=weight}
 		}
 	}
-	if len(occupied) >= maxRootPending {
+	used:=0;for _,weight:=range occupied{used+=weight};weight:=1;suffix:=".reserve";if pages{weight=maxPageBundleBytes/maxTile;suffix=".pagesreserve"}
+ if used+weight>maxRootPending {
 		return "", errors.New("root staging budget")
 	}
-	reserve := filepath.Join(r.pendingDir, token+".reserve")
+	reserve := filepath.Join(r.pendingDir, token+suffix)
 	f, err := os.OpenFile(reserve, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return "", err
@@ -802,13 +819,20 @@ func (r *runtime) publish(ctx context.Context, req request, abort bool) response
 	return out
 }
 func (r *runtime) process(ctx context.Context, req request) response {
-	switch req.Op {
+	if req.Op!="commit_pages"&&len(req.PageBudgets)!=0{return response{Error:"invalid_request"}}
+ switch req.Op {
 	case "status":
 		if req.Token != "" || req.SHA != "" || req.Z != nil || req.X != nil || req.Y != nil || len(req.Groups)!=0 {
 			return response{Error: "invalid_request"}
 		}
 		return response{OK: true, Map: r.m.Name, CacheMaxzoom: r.cap, ValidationProfile: "rust-native-mvt-v1"}
-	case "prepare_groups":
+	case "prepare_pages":
+        return r.preparePages(ctx,req)
+    case "commit_pages":
+        return r.publishPages(ctx,req,false)
+    case "abort_pages":
+        return r.publishPages(ctx,req,true)
+    case "prepare_groups":
 		return r.prepareGroups(ctx,req)
 	case "commit_groups":
 		return r.publishGroups(ctx,req,false)

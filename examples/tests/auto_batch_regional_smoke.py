@@ -5,7 +5,7 @@ The disposable external oracle catalog uses the same source relation and typed p
 The actual disposable CI Tula PBF is already imported; existing Soviet style
 is read-only. Compare identical tile payloads with source and PNG cache off.
 """
-import hashlib,json,math,statistics,sys,time,urllib.request
+import hashlib,json,math,statistics,sys,time,urllib.error,urllib.request
 from pathlib import Path
 
 base,mode,out=sys.argv[1:];assert mode in ('off','on')
@@ -14,7 +14,15 @@ project='/api/projects/ci-soviet-civil'
 def call(path,body=None):
     req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),
         method='GET' if body is None else 'POST',headers={'Content-Type':'application/json'})
-    with urllib.request.urlopen(req,timeout=180) as r:return r.read()
+    try:
+        with urllib.request.urlopen(req,timeout=180) as r:return r.read()
+    except urllib.error.HTTPError as error:
+        # Keep the actual route/status and bounded operator error. Never print
+        # a response that might contain credentials or a connection string.
+        message=error.read(1024).decode('utf-8','replace')
+        if any(s in message.lower() for s in ('password','postgres://','postgresql://','token','dsn','secret','host=')):
+            message='(sensitive diagnostic omitted)'
+        raise RuntimeError(f'{req.method} {path}: HTTP {error.code}: {message}') from None
 def js(path):return json.loads(call(path))
 def stats():return js(project+'/healthz')['postgis_source']
 assert js('/healthz')['tegola_cache']['available'] is False
@@ -25,6 +33,11 @@ assert 'OpenStreetMap' in health['attribution']
 assert stats()['auto_batch']==(mode=='on') and stats()['provider']=='direct_or_tegola'
 assert not health['tegola_cache']['available'] and not health['disk_tile_cache']['enabled'] and not health['raster_source_cache']['enabled']
 layers=js(project+'/layers')
+# Physical schema classification must retain the full heritage layer set
+# with the explicit external alias, not silently apply generic paint.
+assert {'preset-wetland-water','preset-places-localities','preset-surface-orchard'}<=set(l['id'] for l in layers),[l['id'] for l in layers]
+assert js(project+'/healthz')['tegola_cache']['available'] is False
+print('EXTERNAL_ALIAS_SOVIET_PRESET_PASS',len(layers),'layers; rich surface/settlement/wetland overlays; unmanaged external SQL only')
 z=17;n=2**z;lon,lat=37.62,54.19
 x=int((lon+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)
 visible=[l for l in layers if l['visible'] and l['opacity']>0 and l['min_zoom']<=z<=l['max_zoom']]

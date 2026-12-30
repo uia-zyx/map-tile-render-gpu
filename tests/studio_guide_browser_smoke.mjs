@@ -218,23 +218,27 @@ try{
  assert.ok(await evaluate('window.__styleRequests.filter(r=>r.status===200&&r.png).every(r=>r.url.includes("/composite/"))'),'single native PNG, no per-layer raster or MVT');
  await until(mapRendered,'fully loaded masked map');
  await screenshot('style-mask-halo-desktop');
- // Force real HTTP PNG responses to finish after their source is replaced.
- // This exercises disposal between fetch and blob decode without mocking tiles.
- await evaluate(`(()=>{window.__heldBlobs=[];window.__holdComposite=true;const original=window.fetch;
+ // Real MapLibre raster protocol consumes ArrayBuffer, not Blob. Hold the
+ // completed native PNG body before its protocol result reaches MapLibre.
+ // Verify that replacement aborts the retired generation even after HTTP
+ // and body decoding, then release it and require a fresh actual PNG.
+ await evaluate(`(()=>{window.__heldBodies=[];window.__holdComposite=true;const original=window.fetch;
   window.fetch=async (input,init)=>{const response=await original(input,init);
    if(window.__holdComposite&&String(input).includes('/composite/')&&response.ok&&response.headers.get('content-type')?.includes('image/png')){
-    const getBlob=response.blob.bind(response);response.blob=async()=>{const blob=await getBlob();await new Promise(resolve=>window.__heldBlobs.push(resolve));return blob;};
+    const getBody=response.arrayBuffer.bind(response);response.arrayBuffer=async()=>{const data=await getBody();await new Promise(resolve=>window.__heldBodies.push({resolve,signal:init?.signal,bytes:data.byteLength}));return data;};
    }return response;};return true;})()`);
  await click('.layer-main input[type=checkbox]');
- await until('window.__heldBlobs.length>0','native composite response held during blob decode');
+ await until('window.__heldBodies.some(x=>x.bytes>0&&x.signal&&!x.signal.aborted)','actual native composite PNG body held before MapLibre protocol completion');
  const retiredRequestCount=await evaluate('window.__styleRequests.length');
+ await evaluate('window.__holdComposite=false;true');
  await click('.layer-main input[type=checkbox]');
- await evaluate('window.__holdComposite=false;window.__heldBlobs.splice(0).forEach(resolve=>resolve());true');
+ await until('window.__heldBodies.length>0&&window.__heldBodies.every(x=>x.signal?.aborted)','retired composite fetches aborted before body release');
+ await evaluate('window.__heldBodies.splice(0).forEach(x=>x.resolve());true');
  await until('window.__styleRequests.slice('+retiredRequestCount+').some(r=>r.status===200&&r.png)','new native composite PNG after cancellation');
- await until('document.querySelector("#tileStatus")?.textContent.includes("получено")&&!document.querySelector(".map-tile-error")','replacement composite finishes after retired responses');
+ await until('document.querySelector("#tileStatus")?.textContent.includes("получено")&&!document.querySelector(".map-tile-error,.tile-error-icon")','replacement composite finishes after retired responses');
  assert.ok(await evaluate('window.__styleRequests.filter(r=>r.status===200&&r.png).every(r=>r.url.includes("/composite/"))'),'source replacement never requests split tiles');
- assert.ok(await evaluate('!document.querySelector(".map-tile-error")'),'no stale image null error reported');
- console.log('STUDIO COMPOSITE LIFECYCLE PASS: real native PNG blob delayed across rapid layer/source replacement; no stale error or split requests');
+ assert.ok(await evaluate('!document.querySelector(".map-tile-error,.tile-error-icon")'),'no stale response or null image error reported');
+ console.log('STUDIO COMPOSITE LIFECYCLE PASS: real native PNG ArrayBuffer held across rapid layer/source replacement; retired signals aborted before release, no stale error or split requests');
 
  await viewport(1440,900,2);
  await until('window.devicePixelRatio===2 && !!document.querySelector("#map canvas")','DPR2 native cartography canvas');
@@ -249,10 +253,20 @@ try{
  // The native sheet capability is authoritative. When available, exercise
  // the real server plan and original PNG download (small bounded CI sheet).
  await viewport(1440,900);
+ // Reproduce slow initial health deterministically: navigation must not
+ // overwrite the server's actual configured camera with the provisional
+ // world view while the operator opens Atlas through the guide.
+ const configuredView=(await (await fetch(base+'/healthz')).json()).view;
+ assert.ok(configuredView&&Number.isFinite(configuredView.lon)&&Number.isFinite(configuredView.lat)&&Number.isInteger(configuredView.zoom),'native fixture configured camera');
+ await send('Page.addScriptToEvaluateOnNewDocument',{source:`if(new URL(location.href).searchParams.get('guide')==='export'){let release;const pending=new Promise(r=>release=r);window.__releaseGuideHealth=()=>release();const original=window.fetch;window.fetch=async (input,init)=>{const response=await original(input,init);if(String(input).endsWith('/healthz'))await pending;return response;};}`});
  await navigate('/studio?guide=export');
  await until(guideOpen+' && '+title('Выгрузить карту'),'export guide opens');
  await clickText('.studio-guide-lesson button','Открыть экспорт');
  await until('!!document.querySelector("#export-sheet-panel")','new default sheet workflow');
+ await evaluate('window.__releaseGuideHealth();true');
+ const expectedZoom=JSON.stringify('z'+configuredView.zoom),expectedLat=JSON.stringify(Math.abs(configuredView.lat).toFixed(5)),expectedLon=JSON.stringify(Math.abs(configuredView.lon).toFixed(5));
+ await until(`document.querySelector("#zoomLabel")?.textContent===${expectedZoom} && document.querySelector("#coords")?.textContent.includes(${expectedLat}) && document.querySelector("#coords")?.textContent.includes(${expectedLon})`,'actual configured camera after early Atlas navigation');
+ await until(mapRendered,'native map ready at configured sheet camera');
  assert.ok(await evaluate('!document.querySelector("#export-technical-panel")'));
  const sheetCaps=await evaluate(`fetch('/exports/sheets/capabilities').then(async r=>r.ok?await r.json():null).catch(()=>null)`);
  const sheetAvailable=sheetCaps?.available===true;
@@ -270,8 +284,15 @@ try{
   await enter('input[aria-label="Плотность DPI"]','96');
   await enter('input[aria-label="Название картографического листа"]','Проверка листа');
   await until('document.querySelector("#sheetPlan")?.disabled===false','valid sheet request');
+  await evaluate(`(()=>{window.__sheetPlanRequests=[];const original=window.fetch;window.fetch=async (input,init)=>{const response=await original(input,init);if(String(input).includes('/exports/sheets/plan')){let body=null;try{body=JSON.parse(init?.body||'null');}catch{}const result=await response.clone().text();window.__sheetPlanRequests.push({status:response.status,body,response:result.slice(0,2000)});}return response;};return true;})()`);
   await click('#sheetPlan');
-  await until('!!document.querySelector(".sheet-plan") && document.querySelector("#exportSheet")?.disabled===false','native sheet plan');
+  try{await until('!!document.querySelector(".sheet-plan") && document.querySelector("#exportSheet")?.disabled===false','native sheet plan');}catch(error){
+   console.error('NATIVE SHEET PLAN ACTUAL DIAGNOSTIC',JSON.stringify(await evaluate('({requests:window.__sheetPlanRequests,zoom:document.querySelector("#zoomLabel")?.innerText,coords:document.querySelector("#coords")?.innerText,panel:document.querySelector(".sheet-panel")?.innerText})')));
+   throw error;
+  }
+  const actualSheetRequests=await evaluate('window.__sheetPlanRequests');
+  const actualSheetRequest=actualSheetRequests.find(r=>r.status===200)?.body;
+  assert.ok(actualSheetRequest&&Math.abs(actualSheetRequest.center[0]-configuredView.lon)<.01&&Math.abs(actualSheetRequest.center[1]-configuredView.lat)<.01,'native sheet plan uses actual configured map extent');
   assert.ok(await evaluate('document.querySelector(".sheet-plan").textContent.includes("EPSG:") && document.querySelector(".sheet-plan").textContent.includes("1000 × 1000 px") && document.querySelector(".sheet-plan").textContent.includes("96 DPI")'));
   await evaluate('document.querySelector(".sheet-plan").scrollIntoView({block:"center",inline:"nearest"});true');
   assert.ok(await evaluate(noSheetOverflow),'confirmed desktop sheet plan fits inspector');

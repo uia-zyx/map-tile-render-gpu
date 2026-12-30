@@ -688,6 +688,26 @@ fn enable_stock_curves(nodes:&mut [ProjectNode]){
         }
     }
 }
+// Style compatibility is a property of the registered physical schema, not
+// an authorization policy. Keep the existing named contracts; also recognize
+// a copied regional generation under another explicitly authorized alias.
+// Never use this helper for cache lifetime, connection selection, or grants.
+fn osm_style_profile(source: &str, schema: &str, table: &str, geom: &str) -> Option<&'static str> {
+    if geom != "way" || !matches!(table, "planet_osm_polygon" | "planet_osm_line" | "planet_osm_point") {
+        return None;
+    }
+    match source {
+        "regional" => Some("regional"),
+        "classic-osm" => Some("classic-osm"),
+        _ if schema.strip_prefix("map_region_").is_some_and(|generation|
+            generation.len() == 16 && generation.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')))
+            => Some("regional"),
+        _ => None,
+    }
+}
+fn osm_binding_profile(binding: &map_tile_render_gpu::catalog::LeafBinding) -> Option<&'static str> {
+    osm_style_profile(binding.source_id(), &binding.table.schema, &binding.table.table, &binding.table.geometry_column)
+}
 fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<ProjectDraft> {
     if urban_style::urban(preset) || preset==Preset::SovietCivil || global_topo::global_topo(preset) {
         let heritage=preset==Preset::SovietCivil;
@@ -704,7 +724,7 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
             let ProjectNode::Layer{id,style,visible,opacity,filter,hillshade,..}=node else {continue;};
             if heritage {
                 if let Some(binding)=base.ids.get(id).and_then(|i|base.layers[*i].catalog_leaf.as_ref()) {
-                    if binding.source_id()=="regional" && binding.table.table=="planet_osm_point" {
+                    if osm_binding_profile(binding)==Some("regional") && binding.table.table=="planet_osm_point" {
                         if let Some(extra)=heritage_style::detail_symbol_filter(id) {
                             *filter=Some(if let Some(old)=filter.take(){map_tile_render_gpu::catalog::FilterExpr::And{children:vec![old,extra]}}else{extra});
                         }
@@ -752,19 +772,19 @@ fn regional_draft(preset: Preset, base: &Shared, title: String) -> Result<Projec
                 }else{None};
                 let mut places=Vec::new();
                 let mut surfaces=Vec::new();
-                if let Some((profile,b))=profile.as_ref().zip(binding.filter(|b|matches!(b.source_id(),"regional"|"classic-osm"))) {
+                if let Some((profile,(b, contract)))=profile.as_ref().zip(binding.and_then(|b|osm_binding_profile(b).map(|contract|(b,contract)))) {
                     if matches!(b.table.table.as_str(),"planet_osm_line"|"planet_osm_polygon") {
-                        heritage_style::hydrography(&mut node,b.source_id())?;
-                        surfaces=profile.apply(&mut node,b.source_id(),&b.table.table)?;
+                        heritage_style::hydrography(&mut node,contract)?;
+                        surfaces=profile.apply(&mut node,contract,&b.table.table)?;
                     }else if b.table.table=="planet_osm_point" {
-                        places=heritage_style::place_partition(&mut node,b.source_id())?;
+                        places=heritage_style::place_partition(&mut node,contract)?;
                     }
                 }
                 let overlay=if let ProjectNode::Layer{id,..}=&node {
                     if matches!(id.as_str(),"water"|"overview-water"){
                         base.ids.get(id).and_then(|i|base.layers[*i].catalog_leaf.as_ref()).and_then(|b|{
                             if b.table.table!="planet_osm_polygon" {return None;}
-                            match b.source_id(){"regional"=>Some("category"),"classic-osm"=>Some("natural"),_=>None}
+                            match osm_binding_profile(b){Some("regional")=>Some("category"),Some("classic-osm")=>Some("natural"),_=>None}
                         }).map(|column|if heritage{heritage_style::wetland_overlay(&node,column)}else{global_topo::wetland_overlay(preset,&node,column)}).transpose()?
                     }else{None}
                 }else{None};
@@ -843,19 +863,23 @@ pub(super) fn project_draft(preset: Preset, base: &Shared, title: String) -> Res
     // without an obsolete materialized mid-buildings source. Recognize the
     // exact three configured catalogue bindings; preserve compatibility for
     // already-active historical regional configs without generating them.
-    let direct = [
-        ("buildings", "planet_osm_polygon"),
-        ("overview-major-roads", "planet_osm_line"),
-        ("overview-places", "planet_osm_point"),
-    ].into_iter().all(|(id, table)| {
-        base.ids.get(id)
-            .and_then(|index| base.layers.get(*index))
-            .and_then(|layer| layer.catalog_leaf.as_ref())
-            .is_some_and(|binding| {
+    let binding_at = |id: &str| base.ids.get(id)
+        .and_then(|index| base.layers.get(*index))
+        .and_then(|layer| layer.catalog_leaf.as_ref());
+    let direct = binding_at("buildings").is_some_and(|scope| {
+        let contract = osm_binding_profile(scope);
+        contract.is_some() && [
+            ("buildings", "planet_osm_polygon"),
+            ("overview-major-roads", "planet_osm_line"),
+            ("overview-places", "planet_osm_point"),
+        ].into_iter().all(|(id, table)| {
+            binding_at(id).is_some_and(|binding| {
                 binding.table.table == table
-                    && binding.table.geometry_column == "way"
-                    && matches!(binding.source_id(), "regional" | "classic-osm")
+                    && binding.source_id() == scope.source_id()
+                    && binding.table.schema == scope.table.schema
+                    && osm_binding_profile(binding) == contract
             })
+        })
     });
     if base.ids.contains_key("paper-color") && base.ids.contains_key("overview-major-roads")
         && (direct || base.ids.contains_key("mid-buildings")) {
@@ -1118,6 +1142,19 @@ pub(super) fn available(base: &Shared) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn regional_style_alias_does_not_change_physical_contract() {
+        for table in ["planet_osm_point", "planet_osm_line", "planet_osm_polygon"] {
+            assert_eq!(osm_style_profile("regional-oracle", "map_region_0123456789abcdef", table, "way"), Some("regional"));
+            assert_eq!(osm_style_profile("operator-catalog", "map_region_0123456789abcdef", table, "way"), Some("regional"));
+            assert_eq!(osm_style_profile("regional", "map_region", table, "way"), Some("regional"));
+            assert_eq!(osm_style_profile("classic-osm", "classic_fixture", table, "way"), Some("classic-osm"));
+            assert_eq!(osm_style_profile("operator-catalog", "unrelated", table, "way"), None);
+            assert_eq!(osm_style_profile("operator-catalog", "map_region_0123456789ABCDEF", table, "way"), None);
+            assert_eq!(osm_style_profile("operator-catalog", "map_region_0123456789abcdef", table, "shape"), None);
+        }
+        assert_eq!(osm_style_profile("operator-catalog", "map_region_0123456789abcdef", "private_table", "way"), None);
+    }
     #[test]
     fn russian_mask_migration_preserves_user_colors_and_is_idempotent() -> Result<()> {
         fn roads(nodes: &mut [ProjectNode], f: &mut impl FnMut(&str, &mut Style)) {

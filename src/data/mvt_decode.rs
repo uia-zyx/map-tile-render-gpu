@@ -18,8 +18,8 @@ pub const MAX_PROJECT_DECODED_BYTES:usize=32*1024*1024;
 #[derive(Debug)]
 pub struct ProjectDecodeReservation{_permit:tokio::sync::OwnedSemaphorePermit}
 static DENSE_DECODE_SLOTS:std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>>=std::sync::OnceLock::new();
-type DecodeReservation=Option<std::sync::Arc<ProjectDecodeReservation>>;
-fn reserve_dense(allowance:usize,estimate:usize,reservation:&mut DecodeReservation)->Result<()>{
+pub(crate) type DecodeReservation=Option<std::sync::Arc<ProjectDecodeReservation>>;
+pub(crate) fn reserve_dense(allowance:usize,estimate:usize,reservation:&mut DecodeReservation)->Result<()>{
  if allowance>MAX_OUTPUT&&estimate>MAX_OUTPUT&&reservation.is_none(){
   let permit=DENSE_DECODE_SLOTS.get_or_init(||std::sync::Arc::new(tokio::sync::Semaphore::new(4))).clone().try_acquire_owned().context("Tegola dense decode admission busy")?;
   *reservation=Some(std::sync::Arc::new(ProjectDecodeReservation{_permit:permit}));
@@ -364,7 +364,7 @@ impl NativeLineMeasure{
     }
 }
 pub struct ValidatedMvtLayer{
-    pub(crate) anchor:Tile,pub(crate) spec:MvtLayerSpec,pub(crate) json:geojson::GeoJson,decoded_budget_bytes:usize,pub(crate) native_projection:Option<NativeMvtProjection>,pub(crate) line_measures:Option<Vec<NativeLineMeasure>>,encoded_extent:u32,pub(crate) members:Option<BTreeSet<String>>,decode_reservation:DecodeReservation,
+    pub(crate) anchor:Tile,pub(crate) spec:MvtLayerSpec,pub(crate) json:geojson::GeoJson,decoded_budget_bytes:usize,pub(crate) native_projection:Option<NativeMvtProjection>,pub(crate) line_measures:Option<Vec<NativeLineMeasure>>,encoded_extent:u32,pub(crate) members:Option<BTreeSet<String>>,pub(crate) original_ids:Option<Vec<[u8;16]>>,pub(crate) original_wkb_bytes:usize,decode_reservation:DecodeReservation,
 }
 impl ValidatedMvtLayer{
     pub fn anchor(&self)->Tile{self.anchor}
@@ -379,7 +379,7 @@ impl ValidatedMvtLayer{
         let allowed=self.members.as_ref().context("MVT source has no logical memberships")?;
         let json=select_membership_json(&self.json,member,allowed)?;
         let mut spec=self.spec.clone();spec.fields.remove(MEMBER_FIELD);spec.filter=None;
-        Ok(Self{anchor:self.anchor,spec,json,decoded_budget_bytes:self.decoded_budget_bytes,native_projection:self.native_projection.clone(),members:None,line_measures:None,encoded_extent:self.encoded_extent,decode_reservation:self.decode_reservation.clone()})
+        Ok(Self{anchor:self.anchor,spec,json,decoded_budget_bytes:self.decoded_budget_bytes,native_projection:self.native_projection.clone(),members:None,line_measures:None,encoded_extent:self.encoded_extent,original_ids:None,original_wkb_bytes:0,decode_reservation:self.decode_reservation.clone()})
     }
     pub fn into_native_parts(self)->(geojson::GeoJson,Option<Vec<NativeLineMeasure>>){(self.json,self.line_measures)}
 }
@@ -458,12 +458,12 @@ impl ValidatedMvtTile{
             let limit=layer.decoded_budget_bytes.checked_add(layer_left.min(total_left)).context("original geometry budget overflow")?;
             let geojson::GeoJson::FeatureCollection(fc)=&mut layer.json else{bail!("original geometry expected collection")};
             let rows=std::mem::take(&mut fc.features);
-            let (json,added)=crate::data::postgis_wkb::assemble_original_packets(layer.anchor,rows,layer.decoded_budget_bytes,limit,Some(*kind),*feature_limit,true,|estimate|reserve_dense(self.layer_allowance,estimate,&mut self.decode_reservation))?;
+            let (json,added,ids,wkb_bytes)=crate::data::postgis_wkb::assemble_original_packets(layer.anchor,rows,layer.decoded_budget_bytes,limit,Some(*kind),*feature_limit,true,|estimate|reserve_dense(self.layer_allowance,estimate,&mut self.decode_reservation))?;
             if let Some(filter)=filter{
                 let geojson::GeoJson::FeatureCollection(fc)=&json else{bail!("original geometry expected collection")};
                 ensure!(fc.features.iter().all(|f|f.properties.as_ref().is_some_and(|p|accepts(filter,p))),"original geometry feature outside declared data predicate");
             }
-            layer.json=json;
+            layer.json=json;layer.original_ids=Some(ids);layer.original_wkb_bytes=wkb_bytes;
             layer.spec.fields.remove(crate::data::postgis_wkb::ORIGINAL_WKB_FIELD);
             layer.spec.filter=filter.clone();
             layer.decoded_budget_bytes+=added;self.decoded_budget_bytes+=added;
@@ -562,6 +562,51 @@ impl ValidatedMvtTile{
         }}self.share_decode_reservation();Ok(())
     }
 }
+/// Exact complete source geometry witness, before clipping/rasterization.
+fn original_geometry_bounds(g:&geojson::Geometry)->Result<([f64;4],usize)>{
+    let mut b=[f64::INFINITY,f64::INFINITY,f64::NEG_INFINITY,f64::NEG_INFINITY];let mut vertices=0usize;
+    let mut point=|p:&[f64]|->Result<()>{ensure!(p.len()==2&&p.iter().all(|v|v.is_finite()),"invalid original page coordinate");b[0]=b[0].min(p[0]);b[1]=b[1].min(p[1]);b[2]=b[2].max(p[0]);b[3]=b[3].max(p[1]);vertices+=1;Ok(())};
+    use geojson::Value::*;
+    match &g.value{LineString(v)=>for p in v{point(p)?},MultiLineString(v)|Polygon(v)=>for a in v{for p in a{point(p)?}},MultiPolygon(v)=>for a in v{for r in a{for p in r{point(p)?}}},_=>bail!("unexpected complete page geometry family")}
+    ensure!(vertices>0,"empty original page geometry");Ok((b,vertices))
+}
+pub(crate) struct OriginalPageWitness<'a>{pub ids:&'a [[u8;16]],pub bounds:[f64;4],pub wkb_bytes:usize,pub vertices:usize}
+impl ValidatedMvtTile{
+    pub(crate) fn original_page_witness(&self)->Result<OriginalPageWitness<'_>>{
+        ensure!(self.layers.len()==1,"invalid complete page layer count");let l=&self.layers[0];
+        let ids=l.original_ids.as_deref().context("missing original page identities")?;
+        let geojson::GeoJson::FeatureCollection(fc)=&l.json else{bail!("invalid complete page collection")};
+        ensure!(ids.len()==fc.features.len()&&!ids.is_empty(),"original page identity count mismatch");
+        let mut b=[f64::INFINITY,f64::INFINITY,f64::NEG_INFINITY,f64::NEG_INFINITY];let mut vertices=0usize;
+        for f in &fc.features{let (v,n)=original_geometry_bounds(f.geometry.as_ref().context("missing original page geometry")?)?;b[0]=b[0].min(v[0]);b[1]=b[1].min(v[1]);b[2]=b[2].max(v[2]);b[3]=b[3].max(v[3]);vertices=vertices.checked_add(n).context("page vertex count overflow")?;}
+        Ok(OriginalPageWitness{ids,bounds:b,wkb_bytes:l.original_wkb_bytes,vertices})
+    }
+    pub(crate) fn merge_original_pages(mut pages:Vec<Self>,reservation:DecodeReservation)->Result<Self>{
+        ensure!(!pages.is_empty(),"missing selected original pages");
+        let mut first=pages.remove(0);let anchor=first.anchor;let mut layer=first.layers.pop().context("missing original page layer")?;let group=layer.spec.name.clone();let mut total=first.decoded_budget_bytes;let mut wkb=0usize;let mut features=Vec::new();let mut ids=BTreeSet::new();let mut vertices=0usize;
+        let mut append=|l:&mut ValidatedMvtLayer|->Result<()>{
+            ensure!(l.spec.name==group&&l.anchor==anchor&&l.line_measures.is_none(),"original page source mismatch");
+            let original=l.original_ids.take().context("missing original page identities")?;
+            let geojson::GeoJson::FeatureCollection(fc)=&mut l.json else{bail!("invalid original page collection")};
+            ensure!(original.len()==fc.features.len(),"original page identity count mismatch");
+            wkb=wkb.checked_add(l.original_wkb_bytes).context("original page WKB overflow")?;
+            for (id,f) in original.into_iter().zip(std::mem::take(&mut fc.features)){
+                ensure!(ids.insert(id),"duplicate original feature across selected pages");
+                let (bounds,n)=original_geometry_bounds(f.geometry.as_ref().context("missing original page geometry")?)?;
+                vertices=vertices.checked_add(n).context("original page vertex overflow")?;
+                ensure!(vertices<=MAX_VERTICES&&features.len()<MAX_FEATURES,"selected original page geometry budget exceeded");
+                features.push((bounds,id,f));
+            }Ok(())
+        };
+        append(&mut layer)?;
+        for mut page in pages{ensure!(page.anchor==anchor&&page.layers.len()==1,"original page parent mismatch");total=total.checked_add(page.decoded_budget_bytes).context("selected original page budget overflow")?;ensure!(total<=MAX_PROJECT_DECODED_BYTES,"selected original page aggregate budget exceeded");append(&mut page.layers[0])?;}
+        drop(append);
+        features.sort_by(|a,b|a.0[0].total_cmp(&b.0[0]).then_with(||a.0[1].total_cmp(&b.0[1])).then_with(||a.1.cmp(&b.1)));
+        layer.original_ids=Some(features.iter().map(|(_,id,_)|*id).collect());layer.original_wkb_bytes=wkb;
+        layer.json=geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:features.into_iter().map(|(_,_,f)|f).collect(),foreign_members:None});
+        layer.decoded_budget_bytes=total;first.layers=vec![layer];first.decoded_budget_bytes=total;first.decode_reservation=reservation;first.share_decode_reservation();Ok(first)
+    }
+}
 /// Validate the complete raw MVT against a generation-specific manifest.
 /// A declared layer may be omitted in a valid empty tile. No unknown layer,
 /// raw attribute or feature ID may pass through to downstream clients.
@@ -575,7 +620,8 @@ pub struct ProjectMvtLayerSpec{pub layer:MvtLayerSpec,pub geometry_kind:MvtGeome
 pub fn validate_project_bytes(anchor:Tile,bytes:&[u8],specs:&[ProjectMvtLayerSpec])->Result<ValidatedMvtTile>{
     validate_project_bytes_for_generation(anchor,bytes,specs,MAX_OUTPUT)
 }
-pub(crate) fn validate_project_bytes_for_generation(anchor:Tile,bytes:&[u8],specs:&[ProjectMvtLayerSpec],layer_allowance:usize)->Result<ValidatedMvtTile>{
+pub(crate) fn validate_project_bytes_for_generation(anchor:Tile,bytes:&[u8],specs:&[ProjectMvtLayerSpec],layer_allowance:usize)->Result<ValidatedMvtTile>{validate_project_bytes_with_reservation(anchor,bytes,specs,layer_allowance,None)}
+pub(crate) fn validate_project_bytes_with_reservation(anchor:Tile,bytes:&[u8],specs:&[ProjectMvtLayerSpec],layer_allowance:usize,mut decode_reservation:DecodeReservation)->Result<ValidatedMvtTile>{
     ensure!(matches!(layer_allowance,MAX_OUTPUT|MAX_PROJECT_DECODED_BYTES),"invalid MVT generation decoded layer allowance");
     ensure!((1..=64).contains(&specs.len()),"invalid MVT project layer count");
     let mut by_name=BTreeMap::new();
@@ -599,7 +645,7 @@ pub(crate) fn validate_project_bytes_for_generation(anchor:Tile,bytes:&[u8],spec
         }
         ensure!(values_used.iter().all(|v|*v),"unused MVT project value could expose unselected data");
     }
-    let mut layers=Vec::with_capacity(specs.len());let mut total=0usize;let mut decode_reservation=None;
+    let mut layers=Vec::with_capacity(specs.len());let mut total=0usize;
     for project_spec in specs{
         let spec=&project_spec.layer;
         let available=MAX_PROJECT_DECODED_BYTES-total;let error=if available<=layer_allowance{"MVT project decoded aggregate budget exceeded"}else{"vector MBTiles decoded budget exceeded"};
@@ -612,7 +658,7 @@ pub(crate) fn validate_project_bytes_for_generation(anchor:Tile,bytes:&[u8],spec
             let expected=parsed.decoded.layers.iter().find(|l|l.name==spec.name).map_or(0,|l|l.features.len());
             ensure!(matches!(&json,geojson::GeoJson::FeatureCollection(c) if c.features.len()==expected),"MVT project contains row outside declared data predicate");
         }
-        layers.push(ValidatedMvtLayer{anchor,spec:spec.clone(),json,decoded_budget_bytes:budget,native_projection:None,members:None,line_measures:None,encoded_extent:parsed.decoded.layers.iter().find(|l|l.name==spec.name).and_then(|l|l.extent).unwrap_or(4096),decode_reservation:None});
+        layers.push(ValidatedMvtLayer{anchor,spec:spec.clone(),json,decoded_budget_bytes:budget,native_projection:None,members:None,line_measures:None,original_ids:None,original_wkb_bytes:0,encoded_extent:parsed.decoded.layers.iter().find(|l|l.name==spec.name).and_then(|l|l.extent).unwrap_or(4096),decode_reservation:None});
     }
     let mut result=ValidatedMvtTile{anchor,layers,decoded_budget_bytes:total,layer_allowance,decode_reservation};result.share_decode_reservation();Ok(result)
 }
@@ -687,6 +733,16 @@ pub(crate) fn read_bounded_file(root:&Path,components:&[String],max_bytes:usize)
     let after=cache_path(root,components)?.context("cache file replaced during read")?;
     ensure!(path==after&&same_file(&before,&fs::symlink_metadata(&after)?),"cache file replaced during read");
     Ok(Some(bytes))
+}
+pub(crate) fn with_bounded_file<T>(root:&Path,components:&[String],max_bytes:usize,read:impl FnOnce(&mut fs::File,usize)->Result<T>)->Result<Option<T>>{
+    ensure!(!components.is_empty()&&components.iter().all(|c|!c.is_empty()&&c!="."&&c!=".."&&!c.contains('/')&&!c.contains('\\')),"invalid cache path component");
+    let path=match cache_path(root,components)?{Some(path)=>path,None=>return Ok(None)};
+    let before=fs::symlink_metadata(&path)?;ensure!(before.is_file()&&before.len()>0&&before.len()<=max_bytes as u64,"cache file exceeds byte limit");
+    let mut file=fs::File::open(&path)?;ensure!(same_file(&before,&file.metadata()?),"cache file changed during open");
+    let result=read(&mut file,before.len() as usize)?;
+    ensure!(same_file(&before,&file.metadata()?),"cache file changed during read");
+    let after=cache_path(root,components)?.context("cache file replaced during read")?;
+    ensure!(path==after&&same_file(&before,&fs::symlink_metadata(&after)?),"cache file replaced during read");Ok(Some(result))
 }
 fn cache_path(root:&Path,components:&[String])->Result<Option<PathBuf>>{
     let mut path=root.to_path_buf();

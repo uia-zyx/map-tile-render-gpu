@@ -23,6 +23,10 @@ impl TegolaProjectCache{
     }
     fn read_group_shard(&self,anchor:Tile,name:&str)->Result<Option<Vec<u8>>>{
         let components=[self.map.clone(),name.to_owned(),anchor.z.to_string(),anchor.x.to_string(),format!("{}.rms-proof.json",anchor.y)];
+        if self.has_ready_paged_parent(anchor,name)?{
+            ensure!(mvt_decode::read_bounded_file(&self.root,&components,4096)?.is_none(),"conflicting original parent representations");
+            bail!("original paged parent already ready");
+        }
         let Some(proof)=mvt_decode::read_bounded_file(&self.root,&components,4096)? else{return Ok(None);};
         let p:Proof=serde_json::from_slice(&proof).context("invalid Tegola group publication proof")?;
         ensure!(p.format==PROOF_FORMAT&&p.validation_profile==PROFILE&&p.map==self.map&&p.key==group_key(&self.map,name,anchor)&&p.z==anchor.z&&p.x==anchor.x&&p.y==anchor.y&&lowercase_hex(&p.sha256,64)&&p.bytes>0&&p.bytes<=mvt_decode::MAX_COMPRESSED_BYTES,"Tegola publication proof mismatch");
@@ -158,7 +162,7 @@ mod selected_tests{
         let member=mvt_decode::membership_token(&None)?;
         let spec_a=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:a.clone(),fields:BTreeMap::new(),filter:None},geometry_kind:MvtGeometryKind::Point};
         let spec_b=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:b.clone(),fields:BTreeMap::from([(mvt_decode::NATIVE_POINT_COORDINATE_FIELD.into(),"String".into())]),filter:None},geometry_kind:MvtGeometryKind::Point};
-        let cache=TegolaProjectCache{root:root.path().to_owned(),socket:root.path().join("no-producer.sock"),map:"rms_0123456789abcdef01234567".into(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,group_layout:true,decoded_layer_allowance:8388608,specs:vec![spec_a,spec_b],native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::from([b.clone()]),original_geometry_layers:BTreeMap::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::from([(a.clone(),BTreeMap::from([(member.clone(),1u32<<14)])),(b.clone(),BTreeMap::from([(member,1u32<<9)]))])};
+        let cache=TegolaProjectCache{root:root.path().to_owned(),socket:root.path().join("no-producer.sock"),map:"rms_0123456789abcdef01234567".into(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,group_layout:true,decoded_layer_allowance:8388608,specs:vec![spec_a,spec_b],native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::from([b.clone()]),original_geometry_layers:BTreeMap::new(),original_page_groups:BTreeMap::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::from([(a.clone(),BTreeMap::from([(member.clone(),1u32<<14)])),(b.clone(),BTreeMap::from([(member,1u32<<9)]))])};
         let frame=tile::Feature{id:None,tags:vec![],r#type:Some(1),geometry:vec![9,0,0]};
         let raw=MvtTile{layers:vec![tile::Layer{version:2,name:a.clone(),features:vec![frame],keys:vec![],values:vec![],extent:Some(4096)}]}.encode_to_vec();
         let selected=BTreeSet::from([a.clone()]);

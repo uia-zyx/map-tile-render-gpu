@@ -71,7 +71,33 @@ def get(path):
         data=response.read()
     return data,round((time.perf_counter()-started)*1000,3)
 from tegola_regional_gate import RegionalGate
-gate=RegionalGate(base);prefix=gate.clone_configured();layers=json.loads(get(prefix+'/layers')[0])
+gate=RegionalGate(base)
+# Earlier actual generation tests intentionally used a DEM-enabled config.
+# This full-region replacement has DEM disabled, so the existing saved
+# clone cannot be silently reinterpreted as a different project.
+old_prefix='/api/projects/ci-tegola-configured'
+saved_before=gate.obj(old_prefix)
+choices={layer['id'] for layer in gate.obj('/layers')}
+missing={s['layer_id'] for s in saved_before['active']['sources'] if s['kind']=='configured'}-choices
+assert {'relief','hillshade','contours'}<=missing,missing
+try:
+    gate.obj(old_prefix+'/layers')
+except AssertionError as error:
+    path,status,raw=error.args[0]
+    detail=json.loads(raw)
+    assert status==409 and detail['code']=='configured_source_unavailable' and detail['stage']=='catalog',detail
+    assert any(alias in detail['error'] for alias in missing),detail
+else:raise AssertionError('missing configured aliases silently accepted')
+repair=gate.obj(old_prefix+'/available-sources')
+assert {l['id'] for l in repair['configured']}==choices
+assert gate.obj(old_prefix)==saved_before,'old project modified during source-set cutover'
+# A distinct clone of this exact generation measures the intended full
+# region and uses every currently configured source, not a reduced style.
+prefix=gate.clone_configured('ci-overview-'+generation)
+assert gate.obj(old_prefix)==saved_before,'new clone modified the saved project'
+layers=json.loads(get(prefix+'/layers')[0])
+assert {l['id'] for l in layers}==choices
+print('REGIONAL_SOURCE_SET_CUTOVER_PASS saved DEM project preserved, actionable conflict, new full-region clone',prefix,flush=True)
 # A real draft-style preview must not pretend to have a persistent final PNG.
 # The same exact source request hits the single verified Tegola cache.
 x,y=tile(7);url=base+prefix+f'/composite/7/{x}/{y}.png'
