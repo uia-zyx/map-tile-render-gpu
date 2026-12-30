@@ -544,6 +544,7 @@ fn build(
         tegola:None,
         tegola_activation_error:false,
         project_slug: Some(k.to_owned()),
+        project_revision: None,
         direct_sql:draft.direct_sql,
         view,
         attribution: base.attribution.clone(),
@@ -569,6 +570,7 @@ fn build(
 }
 fn bind_disk_tiles(app:&mut Shared,draft:&ProjectDraft,revision:Option<&str>){
     if let Some(owned)=Arc::get_mut(app){
+        owned.project_revision=revision.map(str::to_owned);
         let cache=owned.disk_cache.clone();
         owned.disk_tiles=if owned.direct_sql {None}else{cache.and_then(|cache|cache.bind(owned,draft,revision))};
     }

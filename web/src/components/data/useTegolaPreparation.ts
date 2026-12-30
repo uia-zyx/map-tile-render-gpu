@@ -11,6 +11,13 @@ type Input={prefix:string;revision:string|null;health:Health|null;dirty:boolean;
 const supportedNativeProfiles=new Set(['exact_point_coordinate_preview','native_complete_geometry_bounded_preview','managed_zero_buffer_mask_quantized_preview']);
 export const nativePlanCompatible=(plan:TegolaPlan|null)=>!!plan?.compile_ready&&Array.isArray(plan.issues)&&plan.issues.length===0&&Array.isArray(plan.native_fidelity_issues)&&(plan.native_automatic_ready===true||plan.native_fidelity_issues.every(i=>supportedNativeProfiles.has(i.reason)));
 export const nativePlanConfirmable=(plan:TegolaPlan|null)=>!!plan?.compile_ready&&Array.isArray(plan.issues)&&plan.issues.length===0&&Array.isArray(plan.native_fidelity_issues)&&(plan.native_confirmation_ready===true||(plan.native_fidelity_issues.some(i=>i.reason==='coarser_overlay_quantization')&&plan.native_fidelity_issues.every(i=>supportedNativeProfiles.has(i.reason)||i.reason==='coarser_overlay_quantization')));
+const retryDelay=(signal:AbortSignal,ms:number)=>new Promise<boolean>(resolve=>{
+ if(signal.aborted){resolve(false);return;}
+ const done=(ok:boolean)=>{clearTimeout(timer);signal.removeEventListener('abort',abort);resolve(ok);};
+ const abort=()=>done(false);
+ const timer=setTimeout(()=>done(true),ms);
+ signal.addEventListener('abort',abort,{once:true});
+});
 export function useTegolaPreparation(input:Input){
  const [cap,setCap]=useState(14),[planned,setPlanned]=useState<{key:string;value:TegolaPlan}|null>(null),[phase,setPhase]=useState<'planning'|'activating'|null>(null),[error,setError]=useState('');
  const latest=useRef(input);latest.current=input;
@@ -44,7 +51,16 @@ export function useTegolaPreparation(input:Input){
    // full, otherwise compatible plan fails its actual readiness probe, the
    // private endpoint may also diagnose the typed source-local runtime fault.
    const activate=async(operator_partial_preview:boolean)=>{
-    const response=await fetch(start.prefix+'/tegola/activate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,operator_partial_preview,automatic:mode!=='activate'}),signal:ctrl.signal,cache:'no-store'});
+    let response:Response|null=null;
+    for(const delay of [0,500,1500,3500]){
+     if(delay>0&&(!await retryDelay(ctrl.signal,delay)||!unchanged(start)))throw Error('Tegola activation cancelled');
+     response=await fetch(start.prefix+'/tegola/activate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,operator_partial_preview,automatic:mode!=='activate'}),signal:ctrl.signal,cache:'no-store'});
+     if(![429,503].includes(response.status)||delay===3500)break;
+     // Busy generation admission does not change the pointer. The next
+     // bounded attempt can use the completed worker instead of asking the operator.
+     await response.body?.cancel().catch(()=>{});
+    }
+    if(!response)throw Error('Tegola activation unavailable');
     const data=await response.json().catch(()=>null);
     if(!response.ok){
      if(!operator_partial_preview&&response.status===422&&data?.code==='tegola_activation_readiness')return null;

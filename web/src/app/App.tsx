@@ -136,7 +136,7 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
  function retryRenderDiagnostics(){const next=refreshEpoch+1;setDiagnosticFreshEpoch(partialBinding||health?.tegola_cache?.selected===true?null:next);setRefreshEpoch(next);}
  const mapRef=useRef<MapApi>(null),initialHome=useRef(false),layerRequest=useRef<AbortController|null>(null),healthRequest=useRef<AbortController|null>(null);
  useEffect(()=>{document.documentElement.dataset.theme=theme;try{localStorage.setItem('map-tile-gpu.theme',theme);}catch{}},[theme]);
- const refreshHealth=useCallback(async()=>{healthRequest.current?.abort();const ctrl=new AbortController();healthRequest.current=ctrl;try{const info=await getJson<Health>(prefix+'/healthz',ctrl.signal);if(!info||typeof info.status!=='string')throw Error("Неизвестный ответ");setHealth(info);setHealthError(info.status==='ok'?'':'Сервер не готов');if(info.gpu_available===false)setRenderer(r=>r==='gpu'?'auto':r);if(!initialHome.current&&isHome(info.view)){initialHome.current=true;setHome(info.view);setZoom(info.view.zoom);}}catch(e){if(!ctrl.signal.aborted)setHealthError("Сервер недоступен");}},[prefix]);
+ const refreshHealth=useCallback(async()=>{healthRequest.current?.abort();const ctrl=new AbortController();healthRequest.current=ctrl;try{const info=await getJson<Health>(prefix+'/healthz',ctrl.signal);if(ctrl.signal.aborted||healthRequest.current!==ctrl)return;if(!info||typeof info.status!=='string')throw Error("Неизвестный ответ");setHealth(info);setHealthError(info.status==='ok'?'':'Сервер не готов');if(info.gpu_available===false)setRenderer(r=>r==='gpu'?'auto':r);if(!initialHome.current&&isHome(info.view)){initialHome.current=true;setHome(info.view);setZoom(info.view.zoom);}}catch(e){if(!ctrl.signal.aborted)setHealthError("Сервер недоступен");}},[prefix]);
  const refreshLayers=useCallback(async(discardEdits=false)=>{layerRequest.current?.abort();const ctrl=new AbortController();layerRequest.current=ctrl;setLoading(true);setLoadError('');try{
    const data=await getJson<unknown>(prefix+'/layers',ctrl.signal);if(!Array.isArray(data))throw Error("Некорректный список");
    if(ctrl.signal.aborted||layerRequest.current!==ctrl)return;
@@ -183,6 +183,9 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
  const directSql=project?.direct_sql===true;
  const useTegola=!directSql&&(hasPostgis||tegola?.selected===true);
  const tegolaCurrent=!!tegola?.available&&!!revision&&tegola.style_revision===revision;
+ // A PUT may already have rebound the old physical cache. Do not start a
+ // new compiler/SQL probe using a health reply from the previous style.
+ const healthRevisionReady=!!revision&&(health?.project_revision===revision||health?.project_revision===undefined&&tegolaCurrent);
  useEffect(()=>{if(scope&&revision)void refreshHealth();},[scope,revision,refreshHealth]);
  const tegolaTitles=useMemo(()=>Object.fromEntries(layers.map(l=>[l.id,l.title])),[layers]);
  const preparation=useTegolaPreparation({prefix,revision,health:healthError?null:health,dirty:unsaved,busy:saving||loading,onChanged:compatible=>{
@@ -194,11 +197,11 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
  }});
  const autoPrepared=useRef<string|null>(null);
  useEffect(()=>{
-  if(!scope||!revision||!health||healthError||loading||!project||!useTegola||tegolaCurrent||partialBinding||!preparation.canPrepare)return;
+  if(!scope||!revision||!health||!healthRevisionReady||healthError||loading||!project||!useTegola||tegolaCurrent||partialBinding||!preparation.canPrepare)return;
   const key=JSON.stringify([scope,revision,preparation.cap]);
   if(autoPrepared.current===key)return;
   autoPrepared.current=key;void preparation.prepare();
- },[scope,revision,health,healthError,loading,project,useTegola,tegolaCurrent,partialBinding,preparation.canPrepare,preparation.cap]);
+ },[scope,revision,health,healthRevisionReady,healthError,loading,project,useTegola,tegolaCurrent,partialBinding,preparation.canPrepare,preparation.cap]);
  const needsTegola=useTegola&&!!scope&&!!revision&&!tegolaCurrent&&!partialBinding;
 
  const [tegolaStyle,setTegolaStyle]=useState<{key:string;style:StyleSpecification|null;error:string}|null>(null);
