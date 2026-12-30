@@ -974,8 +974,10 @@ mod tests{
   use base64::{Engine,engine::general_purpose::STANDARD};
   use map_tile_render_gpu::mvt_decode::MvtSourceTile;
   let Ok(dsn)=std::env::var("RUSTMAP_PAGE_QUERY_DSN") else{return};
-  let (client,connection)=tokio_postgres::connect(&dsn,NoTls).await.unwrap();
+  let (mut client,connection)=tokio_postgres::connect(&dsn,NoTls).await.unwrap();
   let connection=tokio::spawn(async move{connection.await.unwrap()});
+  let tx=client.build_transaction().read_only(true).start().await.unwrap();
+  tx.batch_execute("SET LOCAL statement_timeout = '10s'").await.unwrap();
   let source=r#"(WITH b AS (SELECT ST_TileEnvelope(10,647,377) g), ring AS (
     SELECT ST_MakeLine(ST_SetSRID(ST_Point(ST_X(ST_Centroid(g))+1000*cos(2*pi()*i/90000),
            ST_Y(ST_Centroid(g))+1000*sin(2*pi()*i/90000)),3857) ORDER BY i) geom
@@ -987,7 +989,7 @@ mod tests{
    SELECT 'small','small outline',3,ST_Expand(ST_Envelope(ST_Centroid(g)),8) FROM b)"#;
   let projection=[("t.name".into(),"name".into()),("t.rank".into(),"rank".into())];
   let page_sql=original_sql::original_page_sql(source,"t.way","t.way",&projection,None,ORIGINAL_WKB_MAX_BYTES,80);
-  let rows=client.query(&page_sql,&[&10i32,&647i32,&377i32,&"l_aa"]).await.unwrap();
+  let rows=tx.query(&page_sql,&[&10i32,&647i32,&377i32,&"l_aa"]).await.unwrap();
   assert_eq!(rows.len(),2);
   let anchor=Tile::new(10,647,377).unwrap();
   let mut complete=BTreeMap::new();
@@ -1015,7 +1017,7 @@ mod tests{
    assert_eq!(bytes.len() as i64,wkb_bytes);
    assert!(complete.insert(attributes.unwrap(),bytes).is_none());
   }
-  let originals=client.query(&format!("SELECT name,rank,ST_AsBinary(ST_Transform(way,4326),'NDR') FROM {source} t"),&[]).await.unwrap();
+  let originals=tx.query(&format!("SELECT name,rank,ST_AsBinary(ST_Transform(way,4326),'NDR') FROM {source} t"),&[]).await.unwrap();
   for original in originals{
    let key=(original.get::<_,String>(0),i64::from(original.get::<_,i32>(1)));
    let wkb:Vec<u8>=original.get(2);
@@ -1023,6 +1025,8 @@ mod tests{
    if key.1==9{assert!(wkb.len()>1_440_000&&wkb.len()<ORIGINAL_WKB_MAX_BYTES);}
   }
   assert!(complete.is_empty());
+  tx.commit().await.unwrap();
+  println!("TEGOLA_LARGE_WKB_PAGE_PASS exact geometry and typed properties in two bounded pages");
   drop(client);connection.await.unwrap();
  }
  #[tokio::test]
