@@ -11,7 +11,8 @@ export type SheetSeriesMode='auto'|'custom';
 export type SheetSeries='sk42_indexed'|'gsk2011_indexed'|'us_7_5'|'us_30_60'|'custom_metric';
 export type SheetOrderCaps={id:SheetOrder;title:string;description:string};
 export type SheetTemplateCaps={id:SheetTemplate;title:string;scales:number[];description:string};
-export type SheetCaps={available:true;templates:SheetTemplateCaps[];min_pixels:number;max_pixels:number;min_dpi:number;max_dpi:number;max_tiles:number;max_layers:number;max_active_layers:number;orders:SheetOrderCaps[];max_seconds:number;max_concurrent:1;format:'png';formats?:SheetFormat[];series_modes?:SheetSeriesMode[];min_actual_dpi?:number};
+export type SheetCaps={available:true;templates:SheetTemplateCaps[];min_pixels:number;max_pixels:number;min_dpi:number;max_dpi:number;max_tiles:number;max_layers:number;max_active_layers:number;orders:SheetOrderCaps[];max_seconds:number;max_concurrent:1;format:'png';formats?:SheetFormat[];series_modes?:SheetSeriesMode[];min_actual_dpi?:number;job_progress?:boolean};
+export type SheetProgress={stage:'preparing'|'native'|'layout'|'download';completed:number;total:number;cancelled:boolean};
 export type SheetRequest={template:SheetTemplate;center:[number,number];pixels:number;scale:number;dpi:number;layers:string[];order:SheetOrder;crs?:string;family?:ProjectionFamily;series?:SheetSeriesMode;title?:string;renderer?:'cpu'|'gpu';priorities?:number[];buffer?:number;format?:SheetFormat;legend_page?:boolean};
 export type SheetPlan={template:SheetTemplate;crs:string;projection:string;scale:number;dpi:number;pixels:number;map_rect:[number,number,number,number];projected_bbox:[number,number,number,number];ground_width_m:number;ground_height_m:number;source_zoom:number;tile_count:number;warning:string;legend_layers:string[];render_layers:string[];requested_dpi?:number;series?:SheetSeries;sheet_index?:string|null;geographic_bounds?:[number,number,number,number]|null;output_format?:SheetFormat;legend_page?:boolean};
 const object=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v);
@@ -24,6 +25,7 @@ export const sheetProjectionFamilies=(template:SheetTemplate):ProjectionFamily[]
 
 export function parseSheetCaps(raw:unknown):SheetCaps|null{
  if(!object(raw)||raw.available!==true||raw.format!=='png'||raw.max_concurrent!==1||!integer(raw.min_pixels,1000,10000)||!integer(raw.max_pixels,raw.min_pixels,10000)||!integer(raw.min_dpi,96,600)||!integer(raw.max_dpi,raw.min_dpi,600)||!integer(raw.max_layers,1,128)||!integer(raw.max_active_layers,1,raw.max_layers)||!Array.isArray(raw.orders)||raw.orders.length<1||raw.orders.length>2||!integer(raw.max_tiles,1,100000)||!integer(raw.max_seconds,1,7200)||!Array.isArray(raw.templates)||!raw.templates.length||raw.templates.length>3)return null;
+ if(raw.job_progress!==undefined&&typeof raw.job_progress!=='boolean')return null;
  if(raw.formats!==undefined&&(!Array.isArray(raw.formats)||!raw.formats.includes('png')||raw.formats.some(v=>v!=='png'&&v!=='pdf')||new Set(raw.formats).size!==raw.formats.length))return null;
  const seen=new Set<string>();
  for(const t of raw.templates){
@@ -35,6 +37,12 @@ export function parseSheetCaps(raw:unknown):SheetCaps|null{
  if(!modeIds.has('saved'))return null;
  if(raw.series_modes!==undefined&&(!Array.isArray(raw.series_modes)||!raw.series_modes.length||raw.series_modes.some(v=>!['auto','custom'].includes(v))||new Set(raw.series_modes).size!==raw.series_modes.length||!integer(raw.min_actual_dpi,1,raw.min_dpi)))return null;
  return raw as unknown as SheetCaps;
+}
+
+export function parseSheetProgress(raw:unknown,maxTiles:number):SheetProgress|null{
+ if(!object(raw)||!['preparing','native','layout','download'].includes(raw.stage as string)||!integer(raw.total,0,maxTiles)||!integer(raw.completed,0,raw.total)||typeof raw.cancelled!=='boolean')return null;
+ if(raw.stage!=='preparing'&&raw.total===0||['layout','download'].includes(raw.stage as string)&&raw.completed!==raw.total)return null;
+ return raw as unknown as SheetProgress;
 }
 
 export function centerFromBounds(b:Bounds|null):[number,number]|null{

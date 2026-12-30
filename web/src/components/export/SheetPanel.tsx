@@ -6,7 +6,7 @@ import type {Bounds,Layer,Renderer} from '../../domain/types';
 import {download} from '../../domain';
 import {optionalJson,postJson} from '../../api/client';
 import type {SharedComposite} from '../../domain/render/sharedComposite';
-import {buildSheetRequest,centerFromBounds,parseCenter,parseSheetCaps,parseSheetPlan,pngDimensions,pngPrintResolution,validPdfFile,sheetProjectionFamilies,type SheetCaps,type SheetPlan,type SheetFormat,type SheetTemplate,type SheetOrder,type SheetSeriesMode,type SheetSeries} from '../../domain/export/sheetDomain';
+import {buildSheetRequest,centerFromBounds,parseCenter,parseSheetCaps,parseSheetPlan,parseSheetProgress,pngDimensions,pngPrintResolution,validPdfFile,sheetProjectionFamilies,type SheetCaps,type SheetPlan,type SheetProgress,type SheetFormat,type SheetTemplate,type SheetOrder,type SheetSeriesMode,type SheetSeries} from '../../domain/export/sheetDomain';
 import {familyNames,familyProjections,projectionChoice,type ProjectionFamily,type ProjectionRecord} from '../../domain/map/projectionDomain';
 
 type Props={active:boolean;prefix:string;bounds:Bounds|null;layers:Layer[];renderer:Renderer;single:boolean;shared?:SharedComposite|null;projections?:ProjectionRecord[]};
@@ -44,6 +44,13 @@ export function SheetPanel(p:Props){
  const [center,setCenter]=useState<string[]>(()=>initialCenter(p.bounds));
  const [plan,setPlan]=useState<{signature:string;value:SheetPlan}|null>(null),[busy,setBusy]=useState<'plan'|'render'|null>(null),[status,setStatus]=useState<LocalText>(''),[error,setError]=useState('');
  const controller=useRef<AbortController|null>(null),lastSignature=useRef('');
+ const jobRef=useRef<{id:string;endpoint:string}|null>(null);
+ const [progress,setProgress]=useState<SheetProgress|null>(null);
+ function releaseJob(){
+  const job=jobRef.current;if(!job)return false;jobRef.current=null;
+  void fetch(job.endpoint+'/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:job.id}),keepalive:true}).catch(()=>{});
+  return true;
+ }
  const endpoint=p.prefix+'/exports/sheets';
  useEffect(()=>{setCenter(initialCenter(p.bounds));},[p.bounds]);
  useEffect(()=>{
@@ -57,7 +64,7 @@ export function SheetPanel(p:Props){
    setTemplate(t.id);setScale(t.scales.includes(25000)?25000:t.scales[0]);
    setPixels(String(parsed.max_pixels));setDpi(String(Math.min(parsed.max_dpi,Math.max(parsed.min_dpi,300))));
   }).catch(e=>{if(!ctrl.signal.aborted)setCapError({key:"Не удалось получить возможности экспорта: {detail}",values:{detail:msg(e)}});}).finally(()=>{if(!ctrl.signal.aborted)setChecking(false);});
-  return()=>{ctrl.abort();controller.current?.abort();};
+  return()=>{ctrl.abort();releaseJob();controller.current?.abort();};
  },[endpoint]);
  const selected=caps?.templates.find(t=>t.id===template),families=sheetProjectionFamilies(template).filter(f=>registry.some(q=>q.family===f)),zoneChoices=projectionFamily==='auto'?[]:familyProjections(registry,projectionFamily),selectedZone=zoneChoices.find(q=>q.crs===projectionCrs);
  const resolved=useMemo(()=>buildSheetRequest({caps,template,center:parseCenter(center[0],center[1]),pixels:Number(pixels),scale,dpi:Number(dpi),title,layers:p.layers,renderer:p.renderer,single:p.single,shared:p.shared,order,projectionFamily,projectionCrs,registry,series,format,legendPage}),[caps,template,center,pixels,scale,dpi,title,p.layers,p.renderer,p.single,p.shared,order,projectionFamily,projectionCrs,registry,series,format,legendPage]);
@@ -66,7 +73,7 @@ export function SheetPanel(p:Props){
  useEffect(()=>{
   if(lastSignature.current===signature)return;
   lastSignature.current=signature;
-  if(controller.current){controller.current.abort();controller.current=null;setBusy(null);}
+  if(controller.current){releaseJob();controller.current.abort();controller.current=null;setBusy(null);setProgress(null);}
   setPlan(null);setStatus('');setError('');
  },[signature]);
  function chooseTemplate(id:SheetTemplate){
@@ -74,8 +81,8 @@ export function SheetPanel(p:Props){
   setTemplate(id);setProjectionFamily('auto');setProjectionCrs('');if(!t.scales.includes(scale))setScale(t.scales.includes(25000)?25000:t.scales[0]);
  }
  function cancel(){
-  const wasRendering=busy==='render';controller.current?.abort();controller.current=null;setBusy(null);
-  setStatus(wasRendering?'Ожидание файла отменено. Сервер может закончить уже начатую операцию.':'Проверка отменена.');setError('');
+  const wasRendering=busy==='render',requested=releaseJob();controller.current?.abort();controller.current=null;setBusy(null);setProgress(null);
+  setStatus(wasRendering?(requested?'Запрошена отмена экспорта на сервере.':'Ожидание файла отменено. Сервер может закончить уже начатую операцию.'):'Проверка отменена.');setError('');
  }
  async function checkPlan(){
   if(!caps||!resolved.request||busy)return;
@@ -92,8 +99,21 @@ export function SheetPanel(p:Props){
  async function exportSheet(){
   if(!caps||!readyPlan||!resolved.request||busy)return;
   const request=resolved.request,actualDpi=readyPlan.dpi,ctrl=new AbortController();controller.current=ctrl;setBusy('render');setError('');const isPdf=request.format==='pdf';setStatus(isPdf?'Сервер формирует гибридный PDF…':'Сервер формирует оригинальный PNG. Большой лист может занять несколько минут…');
+  setProgress(null);
+  const job=caps.job_progress?{endpoint,id:Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('')}:null;
+  if(job)jobRef.current=job;
+  let polling:ReturnType<typeof setTimeout>|undefined;
+  async function poll(){
+   if(!job||ctrl.signal.aborted||controller.current!==ctrl)return;
+   try{
+    const reply=await optionalJson<unknown>(job.endpoint+'/progress?id='+job.id,ctrl.signal);
+    if(!ctrl.signal.aborted&&controller.current===ctrl){const parsed=parseSheetProgress(reply,caps!.max_tiles);if(parsed)setProgress(parsed);}
+   }catch{/* A transient progress error does not fail the actual export. */}
+   if(!ctrl.signal.aborted&&controller.current===ctrl)polling=setTimeout(poll,1000);
+  }
+  if(job)polling=setTimeout(poll,450);
   try{
-   const response=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request),signal:ctrl.signal});
+   const response=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(job?{...request,job_id:job.id}:request),signal:ctrl.signal});
    if(!response.ok||!response.headers.get('content-type')?.includes(isPdf?'application/pdf':'image/png')){
     const detail=await response.json().catch(()=>null);throw Error('HTTP '+response.status+(typeof detail?.error==='string'?' · '+detail.error.slice(0,240):(isPdf?' · PDF не получен':' · не получен PNG')));
    }
@@ -115,7 +135,7 @@ export function SheetPanel(p:Props){
    download(blob,'topographic-'+request.template+'-'+request.scale+'-'+request.pixels+'x'+request.pixels+'.png');
    setStatus({key:'Получен оригинал {pixels} × {pixels} px · {dpi} DPI ({size} МБ). Файл передан на скачивание.',values:{pixels:request.pixels,dpi:actualDpi,size:Math.round(blob.size/1048576*100)/100}});
   }catch(e){if(!ctrl.signal.aborted&&controller.current===ctrl){setError(msg(e));setStatus('');}}
-  finally{if(controller.current===ctrl){controller.current=null;setBusy(null);}}
+  finally{if(polling!==undefined)clearTimeout(polling);if(jobRef.current===job)jobRef.current=null;if(controller.current===ctrl){controller.current=null;setBusy(null);setProgress(null);}}
  }
  return <div className="sheet-panel">
   <div className="section-title"><FileText size={17}/>{" "+tr("Картографический лист")}</div>
@@ -158,14 +178,17 @@ export function SheetPanel(p:Props){
    <button id="sheetPlan" type="button" className="secondary wide" disabled={!resolved.request||!!busy} onClick={checkPlan}><SquareDashed size={16}/>{" "+tr("Проверить параметры листа")}</button>
    {readyPlan&&<section className="sheet-plan" aria-label={tr("Подтверждённый план листа")}>
     <strong className="sheet-plan-heading"><CheckCircle2 size={16}/>{" "+tr("План подтверждён")}</strong>
-    <dl><dt>{tr("Проекция")}</dt><dd>{readyPlan.crs} · {readyPlan.projection}</dd>{registry.find(q=>q.crs===readyPlan.crs)?.zone!=null&&<><dt>{tr("Зона")}</dt><dd>{registry.find(q=>q.crs===readyPlan.crs)?.zone}</dd></>}{readyPlan.series&&<><dt>{tr("Серия")}</dt><dd>{tr(seriesLabels[readyPlan.series])}</dd></>}{readyPlan.sheet_index&&<><dt>{tr("Номенклатура")}</dt><dd>{readyPlan.sheet_index}</dd></>}{readyPlan.geographic_bounds&&<><dt>{tr("Границы серии, °")}</dt><dd>{readyPlan.geographic_bounds.map(v=>v.toFixed(6)).join('; ')}</dd></>}<dt>{tr("Оригинал")}</dt><dd>{readyPlan.pixels} × {readyPlan.pixels} px</dd><dt>{tr("Масштаб")}</dt><dd>{scaleLabel(readyPlan.scale,language)}{" "+tr("при")+" "}{readyPlan.dpi} DPI{readyPlan.requested_dpi!=null&&readyPlan.requested_dpi!==readyPlan.dpi&&" "+tr("(запрошено")+" "+readyPlan.requested_dpi+')'}</dd><dt>{tr("Область карты")}</dt><dd>{fmt(readyPlan.ground_width_m/1000,language)} × {fmt(readyPlan.ground_height_m/1000,language)}{" "+tr("км")}</dd><dt>{tr("Границы в CRS, м")}</dt><dd>{readyPlan.projected_bbox.map(v=>fmt(v,language)).join('; ')}</dd><dt>{tr("Детализация")}</dt><dd>XYZ z{readyPlan.source_zoom} · {fmt(readyPlan.tile_count,language)}{" "+tr("тайлов")}</dd></dl>
+    <dl><dt>{tr("Проекция")}</dt><dd>{readyPlan.crs} · {readyPlan.projection}</dd>{registry.find(q=>q.crs===readyPlan.crs)?.zone!=null&&<><dt>{tr("Зона")}</dt><dd>{registry.find(q=>q.crs===readyPlan.crs)?.zone}</dd></>}{readyPlan.series&&<><dt>{tr("Серия")}</dt><dd>{tr(seriesLabels[readyPlan.series])}</dd></>}{readyPlan.sheet_index&&<><dt>{tr("Номенклатура")}</dt><dd>{readyPlan.sheet_index}</dd></>}{readyPlan.geographic_bounds&&<><dt>{tr("Границы серии, °")}</dt><dd>{readyPlan.geographic_bounds.map(v=>v.toFixed(6)).join('; ')}</dd></>}<dt>{tr("Оригинал")}</dt><dd>{readyPlan.pixels} × {readyPlan.pixels} px</dd><dt>{tr("Масштаб")}</dt><dd>{scaleLabel(readyPlan.scale,language)}{" "+tr("при")+" "}{readyPlan.dpi} DPI{readyPlan.requested_dpi!=null&&readyPlan.requested_dpi!==readyPlan.dpi&&" "+tr("(запрошено")+" "+readyPlan.requested_dpi+')'}</dd><dt>{tr("Область карты")}</dt><dd>{fmt(readyPlan.ground_width_m/1000,language)} × {fmt(readyPlan.ground_height_m/1000,language)}{" "+tr("км")}</dd><dt>{tr("Границы в CRS, м")}</dt><dd>{readyPlan.projected_bbox.map(v=>fmt(v,language)).join('; ')}</dd><dt>{tr("Детализация")}</dt><dd>{caps.job_progress&&"WMS Single · "}XYZ z{readyPlan.source_zoom} · {fmt(readyPlan.tile_count,language)}{" "+tr(caps.job_progress?"внутренних тайлов":"тайлов")}</dd></dl>
     {readyPlan.warning&&<p className="warning-text small">{serverDiagnostic(readyPlan.warning,language)}</p>}
     <SheetSchematic plan={readyPlan} title={title}/>
     {readyPlan.render_layers.length>0&&<details className="sheet-layer-order"><summary>{tr("Фактический порядок снизу вверх (")}{readyPlan.render_layers.length})</summary><ol>{readyPlan.render_layers.map((id,i)=><li key={i}>{p.layers.find(l=>l.id===id)?.title??id}</li>)}</ol></details>}
     {readyPlan.legend_layers.length>0&&<details><summary>{tr("Слои легенды (")}{readyPlan.legend_layers.length})</summary><ul>{readyPlan.legend_layers.map((l,i)=><li key={i}>{l}</li>)}</ul></details>}
    </section>}
    <button id="exportSheet" className="primary wide" type="button" disabled={!readyPlan||!resolved.request||!!busy} onClick={exportSheet}><Download size={17}/> {busy==='render'?tr(format==='pdf'?"Формируем PDF…":"Формируем PNG…"):tr(format==='pdf'?"Скачать гибридный PDF":"Скачать оригинальный PNG")}</button>
-   {busy&&<button type="button" className="secondary wide" onClick={cancel}><X size={15}/>{" "+tr("Отменить ожидание")}</button>}
+   {busy==='render'&&progress&&<div className="sheet-plan" role="status" aria-live="polite">
+    {progress.stage==='native'?<><label>{tr("Отрисовка исходных блоков: {done}/{total}",{done:progress.completed,total:progress.total})}<progress style={{width:'100%'}} value={progress.completed} max={progress.total}/></label></>:<span>{tr(progress.stage==='preparing'?"Подготовка карты…":progress.stage==='layout'?"Перепроецирование и оформление…":"Передача файла…")}</span>}
+   </div>}
+   {busy&&<button type="button" className="secondary wide" onClick={cancel}><X size={15}/>{" "+tr(busy==='render'&&caps.job_progress?"Отменить экспорт":"Отменить ожидание")}</button>}
    {status&&<p className="notice" role="status" aria-live="polite">{localText(tr,status,language)}</p>}
    {error&&<p className="warning-text small" role="alert">{serverDiagnostic(tr(error),language)}</p>}
   </>}

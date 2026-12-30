@@ -1242,7 +1242,13 @@ async fn scoped_sheet_plan(State(s): State<Service>, AxPath(k): AxPath<String>, 
     sheets::plan(State(s.get(&k).await?),Json(req)).await
 }
 async fn scoped_sheet_download(State(s): State<Service>, AxPath(k): AxPath<String>, Json(req):Json<sheets::Request>) -> ApiResult<Response> {
-    sheets::download(State(s.get(&k).await?),Json(req)).await
+    sheets::download_scoped(s.get(&k).await?,req,&k).await
+}
+async fn scoped_sheet_progress(State(s):State<Service>,AxPath(k):AxPath<String>,Query(req):Query<sheets::JobRequest>)->ApiResult<Response>{
+    s.get(&k).await?;sheets::progress_scoped(&k,req)
+}
+async fn scoped_sheet_cancel(State(s):State<Service>,AxPath(k):AxPath<String>,Json(req):Json<sheets::JobRequest>)->ApiResult<Json<Value>>{
+    s.get(&k).await?;sheets::cancel_scoped(&k,req)
 }
 async fn scoped_caps(
     State(s): State<Service>,
@@ -1714,6 +1720,8 @@ pub(super) fn router_with_default(store:ProjectStore,base:Shared,default_project
             post(scoped_ai_project).layer(DefaultBodyLimit::max(super::ai_project::BODY_BYTES)),
         )
         .route("/api/projects/{slug}/exports/sheets/capabilities", get(scoped_sheet_caps))
+        .route("/api/projects/{slug}/exports/sheets/progress",get(scoped_sheet_progress))
+        .route("/api/projects/{slug}/exports/sheets/cancel",post(scoped_sheet_cancel).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects/{slug}/exports/sheets/plan", post(scoped_sheet_plan).layer(DefaultBodyLimit::max(32 * 1024)))
         .route("/api/projects/{slug}/exports/sheets", post(scoped_sheet_download).layer(DefaultBodyLimit::max(32 * 1024)))
         .route(

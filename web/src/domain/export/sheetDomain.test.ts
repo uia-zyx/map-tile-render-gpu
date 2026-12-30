@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {buildSheetRequest,centerFromBounds,parseCenter,parseSheetCaps,parseSheetPlan,pngDimensions,pngPrintResolution,validPdfFile,validSheetTitle} from './sheetDomain';
+import {buildSheetRequest,centerFromBounds,parseCenter,parseSheetCaps,parseSheetPlan,parseSheetProgress,pngDimensions,pngPrintResolution,validPdfFile,validSheetTitle} from './sheetDomain';
 import type {Layer} from '../types';
 const caps=parseSheetCaps({available:true,format:'png',templates:[
  {id:'soviet',title:'Советский',scales:[25000,50000,100000,200000],description:'Пулково'},
@@ -15,6 +15,15 @@ describe('cartographic sheets',()=>{
   expect(parseSheetCaps({...caps,available:false})).toBeNull();
   expect(parseSheetCaps({...caps,max_pixels:10001})).toBeNull();
   expect(parseSheetCaps({...caps,templates:[{id:'american',title:'USGS',scales:[],description:''}]})).toBeNull();
+ });
+ it('validates actual native export progress without inventing a percentage',()=>{
+  expect(parseSheetCaps({...caps,job_progress:true})?.job_progress).toBe(true);
+  expect(parseSheetCaps({...caps,job_progress:'true'})).toBeNull();
+  const native={stage:'native',completed:30,total:575,cancelled:false};
+  expect(parseSheetProgress(native,4096)).toEqual(native);
+  expect(parseSheetProgress({...native,completed:576},4096)).toBeNull();
+  expect(parseSheetProgress({...native,stage:'layout'},4096)).toBeNull();
+  expect(parseSheetProgress({...native,stage:'layout',completed:575},4096)?.stage).toBe('layout');
  });
  it('derives WGS84 center from selected EPSG3857 bounds without changing the map projection',()=>{
   expect(centerFromBounds([-10,-10,10,10])).toEqual([0,0]);

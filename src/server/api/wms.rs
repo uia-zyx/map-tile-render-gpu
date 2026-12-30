@@ -715,12 +715,28 @@ fn write_native_strip(file:&mut std::fs::File, data:&[u8], full_width:u32, left:
     Ok(())
 }
 
+// Copy full rows directly: avoid per-pixel GenericImage::put_pixel work
+// when source and destination are known RGBA8 and the tile fits the strip.
+fn copy_native_tile(strip:&mut [u8],strip_width:u32,x:u32,img:&RgbaImage)->ApiResult<()>{
+    if img.dimensions()!=(SIZE,SIZE)||x.checked_add(SIZE).is_none_or(|right|right>strip_width)||
+        strip.len()!=strip_width as usize*SIZE as usize*4 {
+        return Err(super::bad("native composite has wrong dimensions"));
+    }
+    let stride=strip_width as usize*4;
+    let offset=x as usize*4;
+    let row_len=SIZE as usize*4;
+    for (dst,src) in strip.chunks_exact_mut(stride).zip(img.as_raw().chunks_exact(row_len)){
+        dst[offset..offset+row_len].copy_from_slice(src);
+    }
+    Ok(())
+}
+
 /// In-process large WMS single-map rendering core, also used by Atlas.
 /// Internal native work remains bounded and preserves the exact saved
 /// renderer/scale and existing label-placement semantics at tile boundaries.
 /// The entire output is reprojected once by GDAL, from one raw mosaic.
 async fn render_native_mosaic(s:&Shared,p:Plan,layers:&[(usize,f32)],shared:Option<&(Vec<String>,super::composite::SharedOptions)>,
-    gpu:bool,scale:f64,dir:&Path)->ApiResult<usize>{
+    gpu:bool,scale:f64,dir:&Path,report:&(dyn Fn(usize)+Sync))->ApiResult<usize>{
     let native_count=p.count();
     if native_count==0||native_count>MAX_LARGE_TILES{return Err(super::bad("invalid native mosaic tile budget"));}
     let width=(p.x1-p.x0+1)*SIZE;
@@ -741,14 +757,13 @@ async fn render_native_mosaic(s:&Shared,p:Plan,layers:&[(usize,f32)],shared:Opti
         while left<=p.x1 {
             let right=(left+MOSAIC_STRIP_TILES-1).min(p.x1);
             let strip_width=(right-left+1)*SIZE;
-            let mut strip=RgbaImage::new(strip_width,SIZE);
+            let mut strip=vec![0u8;strip_width as usize*SIZE as usize*4];
             let mut rendered=stream::iter(left..=right)
                 .map(|x|render_tile_at_scale(s,p,x,y,layers,shared,gpu,scale))
                 .buffer_unordered(worker_count);
             while let Some(result)=rendered.next().await {
                 let (x,_,img)=result?;
-                if img.dimensions()!=(SIZE,SIZE){return Err(super::bad("native composite has wrong dimensions"));}
-                image::imageops::replace(&mut strip,&img,i64::from((x-left)*SIZE),0);
+                copy_native_tile(&mut strip,strip_width,(x-left)*SIZE,&img)?;
                 count+=1;
             }
             drop(rendered);
@@ -757,9 +772,10 @@ async fn render_native_mosaic(s:&Shared,p:Plan,layers:&[(usize,f32)],shared:Opti
             // Each blocking write owns only this strip. Dropping the export
             // cancels all remaining spatial work rather than a detached job.
             file=tokio::task::spawn_blocking(move||{
-                write_native_strip(&mut file,strip.as_raw(),width,px,py,strip_width)?;
+                write_native_strip(&mut file,&strip,width,px,py,strip_width)?;
                 Ok::<_,io::Error>(file)
             }).await.map_err(|e|super::fail(e.into()))?.map_err(|e|super::fail(e.into()))?;
+            report(count);
             if count%100<MOSAIC_STRIP_TILES as usize||count==native_count {
                 tracing::info!(target:"map_tile_render_gpu::wms",count,total=native_count,"single-map native source progress");
             }
@@ -773,7 +789,7 @@ async fn render_native_mosaic(s:&Shared,p:Plan,layers:&[(usize,f32)],shared:Opti
 }
 
 pub(super) async fn render_saved_mosaic(s:&Shared,z:u8,range:[u32;4],ids:&[String],opt:&super::composite::SharedOptions,
-    gpu:bool,scale:f64,dir:&Path)->ApiResult<()>{
+    gpu:bool,scale:f64,dir:&Path,report:&(dyn Fn(usize)+Sync))->ApiResult<()>{
     let [x0,y0,x1,y1]=range;
     let p=Plan{z,x0,x1,y0,y1};
     let layers=ids.iter().map(|id|{
@@ -781,7 +797,7 @@ pub(super) async fn render_saved_mosaic(s:&Shared,z:u8,range:[u32;4],ids:&[Strin
         Ok((idx,s.layers[idx].cfg.opacity))
     }).collect::<ApiResult<Vec<_>>>()?;
     let shared=(ids.to_vec(),opt.clone());
-    render_native_mosaic(s,p,&layers,Some(&shared),gpu,scale,dir).await?;
+    render_native_mosaic(s,p,&layers,Some(&shared),gpu,scale,dir,report).await?;
     Ok(())
 }
 
@@ -805,7 +821,7 @@ async fn render_large(s:Shared,req:MapRequest,gpu:bool)->ApiResult<Response>{
     let wms=s.wms_permits.clone().try_acquire_owned().map_err(|_|super::ApiError(StatusCode::SERVICE_UNAVAILABLE,"WMS renderer busy; retry".into()))?;
     let shared=req.shared.clone().map(|o|(req.layers.clone(),o));
     let temp=tempfile::tempdir().map_err(|e|super::fail(e.into()))?;
-    let worker_count=render_native_mosaic(&s,p,&layers,shared.as_ref(),gpu,scale,temp.path()).await?;
+    let worker_count=render_native_mosaic(&s,p,&layers,shared.as_ref(),gpu,scale,temp.path(),&|_|{}).await?;
     // GDAL VRT is disk-backed; exact requested bounds and dimensions go into
     // a single native-resolution image, not a rescaled smaller WMS response.
     let wire=json!({"plan":{"source_zoom":p.z,"tile_range":[p.x0,p.y0,p.x1,p.y1],
@@ -1066,6 +1082,17 @@ mod tests {
             assert!(row[..(SIZE*4) as usize].iter().all(|v|*v==17));
             assert!(row[(SIZE*4) as usize..].iter().all(|v|*v==209));
         }
+    }
+    #[test]
+    fn native_tile_copy_preserves_every_rgba_byte(){
+        let tile=RgbaImage::from_fn(SIZE,SIZE,|x,y|Rgba([x as u8,y as u8,(x^y) as u8,(x+y) as u8]));
+        let mut strip=vec![0u8;(SIZE*2*SIZE*4) as usize];
+        copy_native_tile(&mut strip,SIZE*2,SIZE,&tile).unwrap();
+        for (row,actual) in tile.as_raw().chunks_exact((SIZE*4) as usize).zip(strip.chunks_exact((SIZE*8) as usize)){
+            assert!(actual[..(SIZE*4) as usize].iter().all(|v|*v==0));
+            assert_eq!(row,&actual[(SIZE*4) as usize..]);
+        }
+        assert!(copy_native_tile(&mut strip,SIZE*2,SIZE+1,&tile).is_err());
     }
     #[test]
     fn aligned_xyz_bounds_do_not_request_a_finer_zoom() {

@@ -1,4 +1,11 @@
 export default {
+ "внутренних тайлов":"internal tiles",
+ "Отрисовка исходных блоков: {done}/{total}":"Rendering native blocks: {done}/{total}",
+ "Подготовка карты…":"Preparing the map…",
+ "Перепроецирование и оформление…":"Reprojection and layout…",
+ "Передача файла…":"Transferring the file…",
+ "Отменить экспорт":"Cancel export",
+ "Запрошена отмена экспорта на сервере.":"Server export cancellation requested.",
  "Оформление":"Layout",
  "Схема расположения полей, не изображение карты. Первый лист PDF имеет подтверждённый физический размер; условные образцы слоёв могут быть вынесены на отдельную страницу.":"Margin layout, not a map image. The first PDF sheet has the confirmed physical size; layer swatches may appear on a separate page.",
  "PDF: карта и векторное оформление рамки, сетки и масштаба. Не официальный документ.": "PDF: map with vector frame, grid and scale. Not an official document.",

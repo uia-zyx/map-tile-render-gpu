@@ -1,5 +1,5 @@
 """Real server hybrid PDF route; run with BASE_URL, optional scoped prefix."""
-import json,os,urllib.request,urllib.error,re,tempfile,subprocess
+import json,os,urllib.request,urllib.error,re,tempfile,subprocess,time,secrets,concurrent.futures
 from pathlib import Path
 base=os.environ.get("BASE_URL","http://127.0.0.1:8080")
 prefix=os.environ.get("SHEET_PROJECT_PREFIX","")
@@ -29,4 +29,35 @@ for invalid in [dict(request,format="zip"),dict(request,format="png",legend_page
     try:obj("/exports/sheets/plan",invalid)
     except urllib.error.HTTPError as e:assert e.code==400
     else:raise AssertionError("invalid PDF plan accepted")
+if caps.get("job_progress"):
+    # The long export request and its progress/cancel requests must really
+    # run concurrently. A token for another job cannot cancel this job.
+    cancel_id=secrets.token_hex(16)
+    cancel_req=dict(request,pixels=4000,job_id=cancel_id)
+    def submit_cancelled():
+        try:
+            with call("/exports/sheets",cancel_req) as r:
+                return r.status
+        except urllib.error.HTTPError as e:return e.code
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future=pool.submit(submit_cancelled)
+        progress=None
+        deadline=time.monotonic()+15
+        while time.monotonic()<deadline and not future.done():
+            try:progress=obj("/exports/sheets/progress?id="+cancel_id)
+            except urllib.error.HTTPError as e:assert e.code==404
+            if progress is not None:break
+            time.sleep(.05)
+        assert progress is not None, "sheet job never exposed progress"
+        assert progress["stage"] in ("preparing","native","layout") and 0<=progress["completed"]<=progress["total"]
+        try:obj("/exports/sheets/cancel",{"id":secrets.token_hex(16)})
+        except urllib.error.HTTPError as e:assert e.code==404
+        else:raise AssertionError("incorrect token could cancel the export")
+        cancelled=obj("/exports/sheets/cancel",{"id":cancel_id})
+        assert cancelled["cancelled"]
+        assert future.result(timeout=15)==408
+    try:obj("/exports/sheets/progress?id="+cancel_id)
+    except urllib.error.HTTPError as e:assert e.code==404
+    else:raise AssertionError("cancelled sheet continued occupying active-job state")
+    print("PASS real concurrent sheet progress, token fencing and cancellation",flush=True)
 print("PASS server PDF plan, downloaded exact physical PDF; invalid requests rejected")

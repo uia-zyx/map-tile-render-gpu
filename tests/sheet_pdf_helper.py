@@ -57,9 +57,15 @@ def verify(n):
             # Dark map makes any white strip seams visibly measurable.
             tile=Image.new("RGBA",(256,256),(30,70,95,255))
             dr=ImageDraw.Draw(tile);dr.line((0,0,255,255),fill=(160,90,35,255),width=4)
-            tile.save("template.png")
-            for y in range(b,d+1):
-                for x in range(a,c+1):os.link("template.png",f"tile-{x}-{y}.png")
+            # Exercise the actual production single RGBA mosaic path for
+            # both small and optional 100MP PDF. The separate parity test
+            # above preserves independent legacy PNG-source comparison.
+            strip=Image.new("RGBA",((c-a+1)*256,256))
+            for x in range(a,c+1):strip.paste(tile,((x-a)*256,0))
+            raster=strip.tobytes()
+            with open("mosaic.rgba","wb") as spool:
+                for _ in range(b,d+1):spool.write(raster)
+            del strip,raster
             s.write_sheet(p,{**request,"output_format":"pdf","legend_page":True})
             with open("sheet.pdf","rb") as f:assert f.read(5)==b"%PDF-"
             info=command("pdfinfo","sheet.pdf")

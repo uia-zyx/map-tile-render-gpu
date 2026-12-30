@@ -3,13 +3,13 @@
 //! native composition strips before one disk-backed reprojection and print layout.
 //! No browser canvas, internal HTTP round trips or per-tile PNG intermediates.
 use super::{bad, composite, fail, ApiError, ApiResult, Shared};
-use axum::{body::{Body, Bytes},extract::State,http::{header,StatusCode},response::Response,Json};
+use axum::{body::{Body, Bytes},extract::{Query,State},http::{header,StatusCode},response::Response,Json};
 use futures_util::stream;
 use map_tile_render_gpu::tile::Tile;
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
-use std::{collections::HashSet,io,process::Stdio,path::Path,sync::{Arc,OnceLock},time::Duration};
-use tokio::{io::{AsyncReadExt,AsyncWriteExt},process::Command,sync::Semaphore,time::timeout};
+use std::{collections::HashSet,io,process::Stdio,path::Path,sync::{Arc,OnceLock,Mutex,atomic::{AtomicU8,AtomicU64,AtomicBool,Ordering}},time::Duration};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt},process::Command,sync::{Semaphore,Notify},time::timeout};
 
 const SCRIPT: &str = include_str!("sheet_layout.py");
 const PYTHON: &str = "/usr/bin/python3";
@@ -18,6 +18,67 @@ const MAX_SELECTED: usize = 96;
 const MAX_SECONDS: u64 = 1800;
 const MAX_OUTPUT_BYTES: u64 = 350*1024*1024;
 static JOB: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static SHEET_PROGRESS: Mutex<Option<Arc<SheetJob>>> = Mutex::new(None);
+const PREPARING:u8=0;
+const NATIVE:u8=1;
+const LAYOUT:u8=2;
+const DOWNLOAD:u8=3;
+
+// One operator job, one opaque token. The project scope is the same route
+// scope that authorized the original export; a token alone cannot cancel
+// another project's export. Progress stores counters only, never source data.
+struct SheetJob {
+    scope:String,
+    id:String,
+    stage:AtomicU8,
+    completed:AtomicU64,
+    total:AtomicU64,
+    cancel:AtomicBool,
+    notification:Notify,
+}
+impl SheetJob {
+    fn new(scope:&str,id:&str)->Self{Self{scope:scope.into(),id:id.into(),stage:AtomicU8::new(PREPARING),
+        completed:AtomicU64::new(0),total:AtomicU64::new(0),cancel:AtomicBool::new(false),notification:Notify::new()}}
+    fn request_cancel(&self){self.cancel.store(true,Ordering::Release);self.notification.notify_one();}
+    async fn cancelled(&self){while !self.cancel.load(Ordering::Acquire){self.notification.notified().await;}}
+    fn progress(&self)->Value{
+        let stage=match self.stage.load(Ordering::Acquire){NATIVE=>"native",LAYOUT=>"layout",DOWNLOAD=>"download",_=>"preparing"};
+        json!({"stage":stage,"completed":self.completed.load(Ordering::Relaxed),"total":self.total.load(Ordering::Relaxed),
+            "cancelled":self.cancel.load(Ordering::Acquire)})
+    }
+}
+struct ProgressGuard(Arc<SheetJob>);
+impl Drop for ProgressGuard {
+    fn drop(&mut self){
+        if let Ok(mut current)=SHEET_PROGRESS.lock(){
+            if current.as_ref().is_some_and(|job|Arc::ptr_eq(job,&self.0)){*current=None;}
+        }
+    }
+}
+fn valid_job_id(id:&str)->bool{id.len()==32&&id.bytes().all(|v|v.is_ascii_digit()||matches!(v,b'a'..=b'f'))}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobRequest {id:String}
+fn lookup_job(scope:&str,id:&str)->ApiResult<Arc<SheetJob>>{
+    if super::request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"sheet export is available in local operator mode".into()));}
+    if !valid_job_id(id){return Err(bad("invalid sheet job token"));}
+    SHEET_PROGRESS.lock().map_err(|_|fail(anyhow::anyhow!("sheet progress lock poisoned")))?
+        .as_ref().filter(|job|job.scope==scope&&job.id==id).cloned()
+        .ok_or_else(||ApiError(StatusCode::NOT_FOUND,"sheet job is not active".into()))
+}
+pub(super) fn progress_scoped(scope:&str,request:JobRequest)->ApiResult<Response>{
+    let value=lookup_job(scope,&request.id)?.progress();
+    use axum::response::IntoResponse;
+    Ok(([(header::CACHE_CONTROL,"no-store")],Json(value)).into_response())
+}
+pub(super) fn cancel_scoped(scope:&str,request:JobRequest)->ApiResult<Json<Value>>{
+    let job=lookup_job(scope,&request.id)?;
+    job.request_cancel();
+    Ok(Json(job.progress()))
+}
+pub async fn progress(Query(req):Query<JobRequest>)->ApiResult<Response>{progress_scoped("",req)}
+pub async fn cancel(Json(req):Json<JobRequest>)->ApiResult<Json<Value>>{cancel_scoped("",req)}
+
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +105,7 @@ pub struct Request {
     #[serde(default)] series:Option<String>,
     #[serde(default)] format:Option<String>,
     #[serde(default)] legend_page:bool,
+    #[serde(default,skip_serializing_if="Option::is_none")] job_id:Option<String>,
 }
 impl Request {
     fn validate(&self)->ApiResult<()> {
@@ -72,6 +134,7 @@ impl Request {
         if self.format.as_deref().is_some_and(|x|!matches!(x,"png"|"pdf")) || self.legend_page && self.format.as_deref()!=Some("pdf") {
             return Err(bad("unsupported sheet output format or legend page"));
         }
+        if self.job_id.as_ref().is_some_and(|id|!valid_job_id(id)){return Err(bad("invalid sheet job token"));}
         Ok(())
     }
     fn pdf(&self)->bool { self.format.as_deref()==Some("pdf") }
@@ -113,7 +176,7 @@ pub async fn capabilities()->Json<Value>{
         {"id":"european","title":"Европейский метрический","scales":[25000,50000,100000,200000],"description":"ETRS89/UTM where the EPSG area applies; otherwise WGS 84/UTM adaptation"},
         {"id":"american","title":"Американский 7,5′","scales":[24000,25000,50000,100000,200000],"description":"7.5-minute 24K/25K and 30×60-minute 100K; other scales custom metric; NAD83/UTM where applicable, WGS 84/UTM elsewhere"}],
         "min_pixels":1000,"max_pixels":10000,"min_dpi":96,"min_actual_dpi":36,"max_dpi":600,"series_modes":["auto","custom"],"max_tiles":MAX_TILES,
-        "max_layers":MAX_SELECTED,"max_active_layers":composite::MAX_SHARED_LAYERS,"orders":[{"id":"saved","title":"Порядок проекта","description":"No reordering"},{"id":"civil","title":"Гражданский порядок","description":"Known civil source IDs: background and land tint, hydrography, remaining thematic objects, points/places; shared labels above"}],"max_seconds":MAX_SECONDS,"max_concurrent":1,"format":"png","formats":formats}))
+        "max_layers":MAX_SELECTED,"max_active_layers":composite::MAX_SHARED_LAYERS,"orders":[{"id":"saved","title":"Порядок проекта","description":"No reordering"},{"id":"civil","title":"Гражданский порядок","description":"Known civil source IDs: background and land tint, hydrography, remaining thematic objects, points/places; shared labels above"}],"max_seconds":MAX_SECONDS,"max_concurrent":1,"format":"png","formats":formats,"job_progress":true}))
 }
 #[derive(Deserialize)]
 struct NativePlan { source_zoom:u8,tile_count:u64,tile_range:[u32;4] }
@@ -220,16 +283,33 @@ fn contours(app:&Shared,active:&[String])->Vec<Value>{
 }
 
 pub async fn download(State(app):State<Shared>,Json(req):Json<Request>)->ApiResult<Response>{
-    let prepared=prepare(&app,&req).await?;
+    download_scoped(app,req,"").await
+}
+pub(super) async fn download_scoped(app:Shared,req:Request,scope:&str)->ApiResult<Response>{
+    req.validate()?;
+    if super::request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"sheet export is available in local operator mode".into()));}
     let _job=acquire_export_job()?;
     let _project=app.export_permits.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"another project export is active; retry".into()))?;
     let _wms=app.wms_permits.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"WMS renderer busy; retry".into()))?;
+    let progress=if let Some(id)=&req.job_id{
+        let job=Arc::new(SheetJob::new(scope,id));
+        *SHEET_PROGRESS.lock().map_err(|_|fail(anyhow::anyhow!("sheet progress lock poisoned")))?=Some(job.clone());
+        Some(ProgressGuard(job))
+    }else{None};
     let temp=tempfile::tempdir().map_err(|e|fail(e.into()))?;
     let (ext,mime)=if req.pdf(){("pdf","application/pdf")}else{("png","image/png")};
     let file=temp.path().join(format!("sheet.{ext}"));
-    let result=timeout(Duration::from_secs(MAX_SECONDS),async{
+    let state=progress.as_ref().map(|guard|&guard.0);
+    let operation=async {
+        let prepared=prepare(&app,&req).await?;
+        if let Some(job)=state{
+            job.total.store(prepared.native.tile_count,Ordering::Relaxed);
+            job.stage.store(NATIVE,Ordering::Release);
+        }
+        let report=|count:usize|{if let Some(job)=state{job.completed.store(count as u64,Ordering::Relaxed);}};
         super::wms::render_saved_mosaic(&app,prepared.native.source_zoom,prepared.native.tile_range,&prepared.active,
-            &prepared.opts,prepared.gpu,f64::from(req.scale),temp.path()).await?;
+            &prepared.opts,prepared.gpu,f64::from(req.scale),temp.path(),&report).await?;
+        if let Some(job)=state{job.stage.store(LAYOUT,Ordering::Release);}
         let layout_stage=super::observability::Stage::start("atlas_layout_encode");
         let manifest=json!({"plan":prepared.plan,"template":req.template,"title":req.title,
             "attribution":app.attribution,"legend":prepared.legend,"output_format":ext,"legend_page":req.legend_page,
@@ -237,18 +317,27 @@ pub async fn download(State(app):State<Shared>,Json(req):Json<Request>)->ApiResu
         invoke("render",&manifest,Some(temp.path()),Duration::from_secs(600)).await?;
         layout_stage.finish("ok");
         Ok::<(),ApiError>(())
-    }).await;
-    result.map_err(|_|ApiError(StatusCode::GATEWAY_TIMEOUT,"sheet export exceeded time budget".into()))??;
+    };
+    tokio::select!{
+        result=timeout(Duration::from_secs(MAX_SECONDS),operation)=>{
+            result.map_err(|_|ApiError(StatusCode::GATEWAY_TIMEOUT,"sheet export exceeded time budget".into()))??;
+        },
+        _=async{if let Some(job)=state{job.cancelled().await;}else{std::future::pending::<()>().await;}}=>{
+            return Err(ApiError(StatusCode::REQUEST_TIMEOUT,"sheet export cancelled".into()));
+        }
+    }
+    if let Some(job)=state{job.stage.store(DOWNLOAD,Ordering::Release);}
     let size=tokio::fs::metadata(&file).await.map_err(|e|fail(e.into()))?.len();
     if size==0 || size>MAX_OUTPUT_BYTES{return Err(bad("sheet file exceeds output byte budget"));}
     let reader=tokio::fs::File::open(&file).await.map_err(|e|fail(e.into()))?;
     // The tempdir and global job slot live through download/end-of-stream.
-    let stream=stream::unfold(Some((reader,temp,_job,_project,_wms)),|state|async move{
-        let (mut reader,temp,job,project,wms)=state?;
+    let stream=stream::unfold(Some((reader,temp,_job,_project,_wms,progress)),|state|async move{
+        let (mut reader,temp,job,project,wms,progress)=state?;
+        if progress.as_ref().is_some_and(|guard|guard.0.cancel.load(Ordering::Acquire)){return None;}
         let mut buf=vec![0u8;256*1024];
         match reader.read(&mut buf).await {
             Ok(0)=>None,
-            Ok(n)=>{buf.truncate(n);Some((Ok::<Bytes,io::Error>(Bytes::from(buf)),Some((reader,temp,job,project,wms))))},
+            Ok(n)=>{buf.truncate(n);Some((Ok::<Bytes,io::Error>(Bytes::from(buf)),Some((reader,temp,job,project,wms,progress))))},
             Err(e)=>Some((Err(e),None)),
         }
     });
@@ -271,6 +360,15 @@ mod tests{
         assert!(provenance_matches(&data,&sha,&HashSet::from(["other"])).is_none());
         let mut unknown=v;unknown["replication_timestamp"]=json!(null);
         assert!(provenance_matches(&serde_json::to_vec(&unknown).unwrap(),&sha,&aliases).unwrap()["replication_timestamp"].is_null());
+    }
+    #[tokio::test]async fn cancel_is_not_lost_before_wait(){
+        let job=SheetJob::new("one","0123456789abcdef0123456789abcdef");
+        assert_eq!(job.progress()["stage"],"preparing");
+        job.request_cancel();
+        timeout(Duration::from_millis(100),job.cancelled()).await.unwrap();
+        assert_eq!(job.progress()["cancelled"],true);
+        assert!(valid_job_id(&job.id));
+        assert!(!valid_job_id("not-opaque"));
     }
     #[test]fn request_limits(){
         let mut r:Request=serde_json::from_value(json!({"template":"american","center":[37.64,54.2],"pixels":10000,"scale":24000,"dpi":300,"layers":["roads"]})).unwrap();

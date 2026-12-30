@@ -1156,6 +1156,8 @@ pub(crate) async fn run() -> Result<()> {
         .route("/wms/projections", get(wms::projections))
         .route("/wms/plan", post(wms::extent_plan).layer(DefaultBodyLimit::max(16 * 1024)))
         .route("/exports/sheets/capabilities", get(sheets::capabilities))
+        .route("/exports/sheets/progress",get(sheets::progress))
+        .route("/exports/sheets/cancel",post(sheets::cancel).layer(DefaultBodyLimit::max(1024)))
         .route("/exports/sheets/plan", post(sheets::plan).layer(DefaultBodyLimit::max(32 * 1024)))
         .route("/exports/sheets", post(sheets::download).layer(DefaultBodyLimit::max(32 * 1024)))
         .route("/exports/xyz/capabilities", get(export::capabilities))
