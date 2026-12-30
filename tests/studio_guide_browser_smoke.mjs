@@ -274,8 +274,12 @@ try{
   await enter('input[aria-label="Плотность DPI"]','96');
   await enter('input[aria-label="Название картографического листа"]','Проверка листа');
   await until('document.querySelector("#sheetPlan")?.disabled===false','valid sheet request');
+  await evaluate(`(()=>{window.__sheetPlanRequests=[];const original=window.fetch;window.fetch=async (input,init)=>{const response=await original(input,init);if(String(input).includes('/exports/sheets/plan')){let body=null;try{body=JSON.parse(init?.body||'null');}catch{}const result=await response.clone().text();window.__sheetPlanRequests.push({status:response.status,body,response:result.slice(0,2000)});}return response;};return true;})()`);
   await click('#sheetPlan');
-  await until('!!document.querySelector(".sheet-plan") && document.querySelector("#exportSheet")?.disabled===false','native sheet plan');
+  try{await until('!!document.querySelector(".sheet-plan") && document.querySelector("#exportSheet")?.disabled===false','native sheet plan');}catch(error){
+   console.error('NATIVE SHEET PLAN ACTUAL DIAGNOSTIC',JSON.stringify(await evaluate('({requests:window.__sheetPlanRequests,zoom:document.querySelector("#zoomLabel")?.innerText,coords:document.querySelector("#coords")?.innerText,panel:document.querySelector(".sheet-panel")?.innerText})')));
+   throw error;
+  }
   assert.ok(await evaluate('document.querySelector(".sheet-plan").textContent.includes("EPSG:") && document.querySelector(".sheet-plan").textContent.includes("1000 × 1000 px") && document.querySelector(".sheet-plan").textContent.includes("96 DPI")'));
   await evaluate('document.querySelector(".sheet-plan").scrollIntoView({block:"center",inline:"nearest"});true');
   assert.ok(await evaluate(noSheetOverflow),'confirmed desktop sheet plan fits inspector');
