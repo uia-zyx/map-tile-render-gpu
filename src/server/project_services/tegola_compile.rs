@@ -469,6 +469,70 @@ fn coalesce_managed(mut candidates:Vec<Eligible>)->Result<Vec<(Group,Vec<(usize,
  for (_,v) in keyed{let mut added=false;for c in &mut clusters{if c.try_add(&v)?{added=true;break}}if !added{clusters.push(Cluster::new(v)?);}}
  clusters.into_iter().map(Cluster::finish).collect()
 }
+// Keep ordinary metadata failures scoped to the registered table. A failed
+// PostgreSQL statement aborts its transaction unless rolled back to a
+// savepoint; continuing in that same failed transaction would mislabel every
+// other layer. No SQL, credentials, or raw database messages leave this plan.
+async fn inspect_metadata(tx:&mut tokio_postgres::Transaction<'_>,table:&catalog::TableRef)->Result<std::result::Result<(TableMetadata,i32),&'static str>>{
+ use map_tile_render_gpu::source_failure::{SourceFailure,SourceFailureKind::*};
+ let sp=tx.savepoint("rms_metadata").await?;
+ let inspected=async{
+  let m=catalog::inspect_table(&sp,table).await?;
+  let d:i32=sp.query_opt("SELECT coord_dimension::integer FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3",&[&m.schema,&m.table,&m.geometry_column]).await?.context("configured geometry metadata missing")?.try_get(0)?;
+  Ok::<_,anyhow::Error>((m,d))
+ }.await;
+ match inspected{
+  Ok(value)=>{sp.commit().await?;Ok(Ok(value))},
+  Err(error)=>{
+   sp.rollback().await?;
+   let reason=match error.downcast_ref::<SourceFailure>().map(|v|v.0){
+    Some(MissingRelation)=>"catalog_relation_or_geometry_missing",
+    Some(QueryTimeout)=>"catalog_metadata_timeout",
+    Some(ConnectionUnavailable)=>"catalog_connection_unavailable",
+    _=>{
+     // Exact, registered physical relation only. This authorization check
+     // reads no row data and deliberately exposes no schema/table names.
+     let permission=tx.savepoint("rms_permission").await?;
+     let check=permission.query_opt("SELECT pg_catalog.has_schema_privilege(n.oid,'USAGE'),pg_catalog.has_table_privilege(c.oid,'SELECT') FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2",&[&table.schema,&table.table]).await;
+     match check{
+      Ok(row)=>{permission.commit().await?;match row{
+       None=>"catalog_relation_or_geometry_missing",
+       Some(r) if matches!(r.try_get::<_,bool>(0),Ok(false))||matches!(r.try_get::<_,bool>(1),Ok(false))=>"catalog_permission_denied",
+       _=>"catalog_metadata_or_geometry_unsupported",
+      }},
+      Err(_)=>{permission.rollback().await?;"catalog_metadata_unavailable"}
+     }
+    }
+   };
+   Ok(Err(reason))
+  }
+ }
+}
+fn field_issue(error:&anyhow::Error)->&'static str{
+ // Only these compiler-owned static error contracts are distinguished.
+ // Do not surface arbitrary driver, parser, or external provider text.
+ match error.to_string().as_str(){
+  "required field not authorized in raw public MVT"=>"required_field_not_authorized",
+  "required scalar field unavailable"|"mask scalar source field missing"=>"required_scalar_field_missing",
+  "required scalar field unsupported"|"mask field type mismatch"=>"required_scalar_field_type_unsupported",
+  "managed Flex tag schema unavailable"|"mask source exact managed tag unavailable"=>"managed_tag_schema_unavailable",
+  "reserved MVT field"|"invalid managed tag key"=>"invalid_or_reserved_field",
+  "projected field count exceeds managed profile"|"projected mask source field budget"=>"projected_field_budget",
+  _=>"native_style_or_public_fields_unsupported",
+ }
+}
+fn close_failed_mask_dependencies(app:&Shared,issues:&mut Vec<Issue>){
+ let mut failed=issues.iter().map(|v|v.id.clone()).collect::<BTreeSet<_>>();
+ loop{
+  let mut changed=false;
+  for l in &app.layers{
+   if !failed.contains(&l.cfg.id)&&l.cfg.style.spatial_mask.as_ref().is_some_and(|mask|mask.sources.iter().any(|src|failed.contains(&src.layer_id))){
+    failed.insert(l.cfg.id.clone());issues.push(Issue{id:l.cfg.id.clone(),reason:"mask_dependency_unavailable"});changed=true;
+   }
+  }
+  if !changed{break}
+ }
+}
 async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  ensure!((14..=22).contains(&req.cache_maxzoom)&&valid_revision(&req.revision)&&app.project_slug.as_deref()==Some(project),"invalid saved project revision or cache cap");
  let mut plan=Plan{cache_maxzoom:req.cache_maxzoom,issues:vec![],maplibre_unsupported:vec![],native_fidelity_issues:vec![],group_count:0,postgis_leaves:0,passthrough:vec![],bundle:None};
@@ -499,26 +563,31 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  let scope=format!("src_{}",&hex(&Sha256::digest(serde_json::to_vec(&(source,dsn))?))[..24]);
  let (mut client,connection)=tokio_postgres::connect(dsn,NoTls).await.context("catalog connection unavailable")?;
  let driver=tokio::spawn(async move{let _=connection.await;});struct Abort(tokio::task::JoinHandle<()>);impl Drop for Abort{fn drop(&mut self){self.0.abort();}}let _driver=Abort(driver);
- let tx=client.build_transaction().read_only(true).start().await?;
+ let mut tx=client.build_transaction().read_only(true).start().await?;
  tx.batch_execute("SET LOCAL statement_timeout = '8s'; SET LOCAL lock_timeout = '2s'; SET LOCAL search_path = pg_catalog, public;").await?;
- let mut metadata=BTreeMap::<(String,String,String),(TableMetadata,i32)>::new();let mut groups=BTreeMap::<String,Group>::new();let mut leaves=BTreeMap::new();let mut paint=Vec::new();let mut eligible=Vec::new();let mut measured_built=Vec::new();let mut overlay_profiles=BTreeMap::new();let permit_split=std::env::var("MAP_TEGOLA_SPLIT_OVERLAY_PREVIEW").as_deref()==Ok("1");
+ let mut metadata=BTreeMap::<(String,String,String),std::result::Result<(TableMetadata,i32),&'static str>>::new();let mut groups=BTreeMap::<String,Group>::new();let mut leaves=BTreeMap::new();let mut paint=Vec::new();let mut eligible=Vec::new();let mut measured_built=Vec::new();let mut overlay_profiles=BTreeMap::new();let permit_split=std::env::var("MAP_TEGOLA_SPLIT_OVERLAY_PREVIEW").as_deref()==Ok("1");
  for (idx,l) in candidates{
   let b=l.catalog_leaf.as_ref().unwrap();
   if b.source_id()!=source||l.dsn.as_deref()!=Some(dsn)||source_cache::managed_regional_generation(l)!=managed{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"multiple_or_stale_source_scopes"});continue}
   let meta_key=(b.table.schema.clone(),b.table.table.clone(),b.table.geometry_column.clone());
   if !metadata.contains_key(&meta_key){
-   let m=catalog::inspect_table(&tx,&b.table).await?;
-   let d:i32=tx.query_one("SELECT coord_dimension::integer FROM public.geometry_columns WHERE f_table_schema=$1 AND f_table_name=$2 AND f_geometry_column=$3",&[&m.schema,&m.table,&m.geometry_column]).await?.try_get(0)?;
-   metadata.insert(meta_key.clone(),(m,d));
+   let inspected=inspect_metadata(&mut tx,&b.table).await?;
+   metadata.insert(meta_key.clone(),inspected);
   }
-  let (m,d)=metadata.get(&meta_key).unwrap();
+  let (m,d)=match metadata.get(&meta_key).unwrap(){
+   Ok(value)=>value,
+   Err(reason)=>{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:*reason});continue}
+  };
   if *d!=2||!matches!(m.srid,3857|4326)||kind(&m.geometry_type).is_err(){plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"unsupported_crs_dimension_or_geometry"});continue}
   let source_policy=if m.srid==3857{source_zoom_policy(l,&l.cfg.style,native_kind(kind(&m.geometry_type)?),req.cache_maxzoom)}else if l.cfg.postgis_simplify_m.is_none(){Ok(None)}else{Err(anyhow::anyhow!("source simplification CRS not supported"))};
   let Ok(source_policy)=source_policy else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"source_simplification_depends_on_actual_zoom"});continue};
   let allow=policy.get(&format!("project/{project}/{}",l.cfg.id));
   let Ok(plain_style)=server_mask_paint_style(app,idx,&l.cfg.style,mask_profile)else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"managed_mask_source_profile_unsupported"});continue};
   let required_masks=mask_source_fields(app,idx,mask_profile);
-  let Ok((fields,projection))=fields_for_mask_sources(&plain_style,m,allow,managed.is_some(),&required_masks)else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"native_style_or_public_fields_unsupported"});continue};
+  let (fields,projection)=match fields_for_mask_sources(&plain_style,m,allow,managed.is_some(),&required_masks){
+   Ok(value)=>value,
+   Err(error)=>{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:field_issue(&error)});continue}
+  };
   let filter=b.filter.as_ref().map(normalize).transpose();let Ok(filter)=filter else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_unsupported"});continue};
   if filter.as_ref().is_some_and(|f|predicate(f,m).is_err()){plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_unsupported"});continue}
     let geom_kind=native_kind(kind(&m.geometry_type)?);
@@ -559,6 +628,7 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   else if l.cfg.visible&&l.cfg.opacity>0.{plan.maplibre_unsupported.push(Issue{id:l.cfg.id.clone(),reason:if group.original_geometry_type.is_some(){"native_original_geometry_private"}else{"native_style_not_maplibre_basic"}});}
  }
  tx.commit().await?;
+ close_failed_mask_dependencies(app,&mut plan.issues);
  plan.group_count=groups.len();
  if groups.len()>MAX_GROUPS{plan.issues.push(Issue{id:"project".into(),reason:"query_group_budget"});}
  if plan.issues.is_empty()&&!groups.is_empty(){plan.bundle=Some(generate(project,req,&scope,&data_revision,&groups,&leaves,paint,&plan.maplibre_unsupported,&plan.native_fidelity_issues,group_shards,mask_profile,if managed.is_some(){MANAGED_DECODED_LAYER_BYTES}else{LEGACY_DECODED_LAYER_BYTES})?);}

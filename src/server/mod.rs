@@ -314,7 +314,7 @@ fn fail(e: anyhow::Error) -> ApiError {
         let status=match source.0{
             ConnectionUnavailable|RasterUnavailable=>StatusCode::SERVICE_UNAVAILABLE,
             QueryTimeout|RasterTimeout=>StatusCode::GATEWAY_TIMEOUT,
-            MissingRelation|InvalidFilter|FeatureBudget|RasterEmpty|RasterBandsUnavailable=>StatusCode::UNPROCESSABLE_ENTITY,
+            MissingRelation|InvalidFilter|FeatureBudget|TegolaSourceInvalid|TegolaCoverage|TegolaStyle|TegolaPermissionDenied|RasterEmpty|RasterBandsUnavailable=>StatusCode::UNPROCESSABLE_ENTITY,
         };
         ApiErrorData::typed(status,&source.to_string(),observability::source_error(&e),matches!(status,StatusCode::SERVICE_UNAVAILABLE|StatusCode::GATEWAY_TIMEOUT))
     }else if let Some(limit)=e.downcast_ref::<RenderWorkLimit>(){

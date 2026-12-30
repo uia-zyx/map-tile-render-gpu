@@ -143,6 +143,11 @@ async fn source_samples(
         let started=std::time::Instant::now();
         let scene=runtime.mask_source(app,idx,tile,src,memo.map(source_cache::FailureMemo::tegola_memo)).await.map_err(|error|{
             let reason=error.to_string();
+            // Preserve a typed local Tegola failure for an operator partial
+            // preview. The target is omitted, never drawn without its mask.
+            if memo.is_some_and(|m|m.tegola_memo().recovery_enabled()){
+                return super::tegola_live::source_failure(app,idx,tile,error,memo.map(source_cache::FailureMemo::tegola_memo));
+            }
             if reason.contains("coverage")||reason.contains("does not cover")||reason.contains("spans multiple"){
                 fatal(StatusCode::UNPROCESSABLE_ENTITY,"tegola_mask_coverage","Tegola encoded coverage is insufficient for the full spatial mask; use a compatible finer source generation",false)
             }else if reason.contains("budget"){

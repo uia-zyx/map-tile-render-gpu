@@ -2,6 +2,19 @@ import type {TegolaIssue,TegolaPreparation} from './useTegolaPreparation';
 import {nativePlanCompatible} from './useTegolaPreparation';
 import {useTranslation} from '../../i18n';
 const reasonLabels:Record<string,string>={
+ catalog_relation_or_geometry_missing:'Таблица или колонка геометрии не найдена. Проверьте источник слоя.',
+ catalog_metadata_timeout:'Метаданные источника не получены вовремя. Повторите проверку.',
+ catalog_connection_unavailable:'Источник данных недоступен. Проверьте подключение.',
+ catalog_permission_denied:'У роли PostgreSQL нет прав чтения источника. Проверьте разрешения подключения.',
+ catalog_metadata_or_geometry_unsupported:'Тип геометрии или метаданные источника не поддерживаются.',
+ catalog_metadata_unavailable:'Метаданные источника не удалось проверить.',
+ required_field_not_authorized:'Поле оформления не разрешено политикой источника.',
+ required_scalar_field_missing:'Поле оформления или маски отсутствует. Проверьте источник.',
+ required_scalar_field_type_unsupported:'Тип поля оформления или маски не поддерживается.',
+ managed_tag_schema_unavailable:'Схема атрибутов тегов не соответствует профилю источника.',
+ invalid_or_reserved_field:'Недопустимое или зарезервированное имя поля.',
+ projected_field_budget:'Слишком много полей для профиля Tegola. Сократите выборку.',
+ mask_dependency_unavailable:'Источник пространственной маски несовместим. Слой скрыт целиком.',
  native_style_not_maplibre_basic:'Сложное оформление требует серверный PNG',
  non_tegola_source:'Источник не относится к векторным тайлам Tegola',
  exact_point_coordinate_preview:'Координаты точечных объектов: проверенный точный профиль',

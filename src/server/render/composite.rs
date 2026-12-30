@@ -133,7 +133,7 @@ async fn prepare_scene(s: &Shared, idx: usize, tile: Tile, style: &Style, meta_g
     if l.dsn.is_some()&&super::tegola_live::selected(s)&&!fresh&&l.overlay.is_none(){
         let runtime=super::tegola_live::active(s).map_err(SourceRenderFailure::Fatal)?;
         let split=runtime.split_scene(s,idx,tile,bbox,style,memo.map(|m|m.tegola_memo())).await
-            .map_err(|error|SourceRenderFailure::Fatal(super::tegola_live::source_error(s,Some(idx),tile,error)))?;
+            .map_err(|error|super::tegola_live::source_failure(s,idx,tile,error,memo.map(source_cache::FailureMemo::tegola_memo)))?;
         if let Some(pair)=split{
             if let Some(m)=memo{let at=Instant::now();m.record_oldest_hit(at);m.record_deadline(at,Duration::from_secs(86400));}
             observability::layer_stage("vector_source",&l.cfg.id,idx,source_started.elapsed(),"tegola_split_overlay");
@@ -538,6 +538,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
     let source_fanout=super::admission::source_fanout(tile.z,eligible).min(requested.max(1));
     tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),source_fanout,requested,"composite_source_fanout");
     let memo=(recovery.enabled||recovery.track_source_age||super::tegola_live::selected(s)).then(||Arc::new(source_cache::FailureMemo::default()));
+    if recovery.enabled{if let Some(memo)=&memo{memo.tegola_memo().enable_recovery();}}
     // Actual selected styles including draft overrides determine whether every
     // shared candidate is a simple circle; richer labels/symbols retain the
     // original conservative 1200px coverage. No geometry/style is omitted.

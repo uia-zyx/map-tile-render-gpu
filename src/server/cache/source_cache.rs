@@ -404,7 +404,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
         return match result{
             Ok(data)=>{if let Some(m)=memo{let at=Instant::now();m.record_oldest_hit(at);m.record_deadline(at,Duration::from_secs(86400));}
                 super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"tegola_cache");Ok(data)},
-            Err(error)=>Err(SourceRenderFailure::Fatal(super::tegola_live::source_error(app,Some(idx),tile,error)))
+            Err(error)=>Err(super::tegola_live::source_failure(app,idx,tile,error,memo.map(FailureMemo::tegola_memo)))
 
         };
     }

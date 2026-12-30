@@ -128,7 +128,7 @@ function Studio({scope,onScope,prepareOnSelect}:{scope:string;onScope:(id:string
    if(batch&&batch.identity===currentDiagnostic.current)setDiagnosticState(previous=>mergeDiagnosticBatch(previous,currentDiagnostic.current,batch));
   });
  },[recoverSources]);
- function retryRenderDiagnostics(){const next=refreshEpoch+1;setDiagnosticFreshEpoch(next);setRefreshEpoch(next);}
+ function retryRenderDiagnostics(){const next=refreshEpoch+1;setDiagnosticFreshEpoch(health?.tegola_cache?.selected===true?null:next);setRefreshEpoch(next);}
  const mapRef=useRef<MapApi>(null),initialHome=useRef(false),layerRequest=useRef<AbortController|null>(null),healthRequest=useRef<AbortController|null>(null);
  useEffect(()=>{document.documentElement.dataset.theme=theme;try{localStorage.setItem('map-tile-gpu.theme',theme);}catch{}},[theme]);
  const refreshHealth=useCallback(async()=>{healthRequest.current?.abort();const ctrl=new AbortController();healthRequest.current=ctrl;try{const info=await getJson<Health>(prefix+'/healthz',ctrl.signal);if(!info||typeof info.status!=='string')throw Error("Неизвестный ответ");setHealth(info);setHealthError(info.status==='ok'?'':'Сервер не готов');if(info.gpu_available===false)setRenderer(r=>r==='gpu'?'auto':r);if(!initialHome.current&&isHome(info.view)){initialHome.current=true;setHome(info.view);setZoom(info.view.zoom);}}catch(e){if(!ctrl.signal.aborted)setHealthError("Сервер недоступен");}},[prefix]);
