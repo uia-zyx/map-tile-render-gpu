@@ -69,7 +69,7 @@ impl TegolaProjectCache{
         let selected=receipt.pages.iter().zip(&receipt.budgets).filter(|(d,_)|intersects(d.bbox,bbox)).collect::<Vec<_>>();
         let scheduled=self.original_page_groups[group];let mut reservation=None;
         let names=BTreeSet::from([group.to_owned()]);let mut pages=Vec::new();
-        let mut retained=0usize;let mut retained_features=0usize;let mut retained_vertices=0usize;
+        let mut retained=0usize;let mut retained_features=0usize;let mut retained_vertices=0usize;let mut retained_wkb_bytes=0usize;let mut retained_previous_charge=0usize;
         let selected_pages=selected.len();
         // Scheduled geometry can have a smaller final envelope than its
         // indexed pre-simplification source. Keep conservative whole-page
@@ -92,7 +92,7 @@ impl TegolaProjectCache{
             let scratch_and_retained=retained.checked_add(b.decoded_bytes as usize).context("selected original page budget overflow")?;
             if !scheduled{
                 if scratch_and_retained>self.decoded_layer_allowance{
-                    tracing::warn!(event="tegola_original_page_admission",phase="scratch_and_retained",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,retained_decoded_bytes=retained,next_page_decoded_bytes=b.decoded_bytes,decoded_byte_limit=self.decoded_layer_allowance,"original page scratch plus retained features exceeds bounded admission");
+                    tracing::warn!(event="tegola_original_page_admission",phase="scratch_and_retained",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,retained_decoded_bytes=retained,retained_previous_charge,retained_wkb_bytes,retained_features,retained_vertices,next_page_decoded_bytes=b.decoded_bytes,decoded_byte_limit=self.decoded_layer_allowance,"original page scratch plus retained features exceeds bounded admission");
                     bail!("selected original page scratch budget exceeded");
                 }
                 mvt_decode::reserve_dense(self.decoded_layer_allowance,scratch_and_retained,&mut reservation)?;
@@ -103,12 +103,14 @@ impl TegolaProjectCache{
             ensure!(tile.decoded_budget_bytes()==b.decoded_bytes as usize,"original page decoded admission differs from receipt");
             page_witness(&tile,d,scheduled)?;
             if !scheduled{
-                let (features,vertices)=tile.retain_original_page_bbox(bbox)?;
+                let (features,vertices,wkb_bytes,previous_charge)=tile.retain_original_page_bbox(bbox)?;
+                retained_wkb_bytes=retained_wkb_bytes.checked_add(wkb_bytes).context("selected original page WKB overflow")?;
+                retained_previous_charge=retained_previous_charge.checked_add(previous_charge).context("selected original page budget overflow")?;
                 retained=retained.checked_add(tile.decoded_budget_bytes()).context("selected original page budget overflow")?;
                 retained_features=retained_features.checked_add(features).context("selected original page feature overflow")?;
                 retained_vertices=retained_vertices.checked_add(vertices).context("selected original page vertex overflow")?;
                 if retained_features>20_000||retained_vertices>250_000{
-                    tracing::warn!(event="tegola_original_page_admission",phase="retained_complete_features",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,retained_features,retained_vertices,retained_decoded_bytes=retained,"retained complete features exceed bounded geometry admission");
+                    tracing::warn!(event="tegola_original_page_admission",phase="retained_complete_features",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,retained_features,retained_vertices,retained_wkb_bytes,retained_previous_charge,retained_decoded_bytes=retained,"retained complete features exceed bounded geometry admission");
                     ensure!(retained_features<=20_000,"selected original page feature budget exceeded");bail!("selected original page geometry budget exceeded");
                 }
                 if features==0{continue;}
@@ -116,7 +118,7 @@ impl TegolaProjectCache{
             pages.push(tile);
         }
         if !scheduled{
-            tracing::debug!(event="tegola_original_page_selection",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,parent_pages=receipt.pages.len(),selected_pages,page_candidates,candidate_decoded_bytes,retained_features,retained_vertices,retained_decoded_bytes=retained,"selected complete native features without clipping");
+            tracing::debug!(event="tegola_original_page_selection",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,parent_pages=receipt.pages.len(),selected_pages,page_candidates,candidate_decoded_bytes,retained_features,retained_vertices,retained_wkb_bytes,retained_previous_charge,retained_decoded_bytes=retained,"selected complete native features without clipping");
         }
         let result=if pages.is_empty(){self.validate_native_for_with_reservation(anchor,&[],Some(&names),reservation)?}else{ValidatedMvtTile::merge_original_pages(pages,reservation)?};
         ensure!(mvt_decode::read_bounded_file(&self.root,&receipt_parts(&self.map,group,anchor),128*1024)?.as_ref()==Some(&proof),"original page parent receipt changed during read");Ok(Some(result))

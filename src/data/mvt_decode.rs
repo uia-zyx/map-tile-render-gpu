@@ -579,6 +579,29 @@ fn original_wkb_size(g:&geojson::Geometry)->Result<usize>{
     let poly=|v:&Vec<Vec<Vec<f64>>>|9+v.iter().map(|r|4+16*r.len()).sum::<usize>();
     Ok(match &g.value{LineString(v)=>line(v),MultiLineString(v)=>9+v.iter().map(line).sum::<usize>(),Polygon(v)=>poly(v),MultiPolygon(v)=>9+v.iter().map(poly).sum::<usize>(),_=>bail!("unexpected complete page geometry family")})
 }
+/// Retained geometry no longer owns either original WKB packet bytes or
+/// the temporary decoder. Charge every actual Vec capacity (not length),
+/// recursively, plus 64 bytes per nonempty heap allocation. The independent
+/// raw/page decoder admission is unchanged. This is a conservative retained
+/// allocation model, not an allocator RSS measurement.
+fn retained_geometry_charge(g:&geojson::Geometry)->Result<usize>{
+    fn vec_charge<T>(v:&Vec<T>)->usize{
+        if v.capacity()==0{0}else{v.capacity().saturating_mul(std::mem::size_of::<T>()).saturating_add(64)}
+    }
+    fn line_charge(v:&Vec<Vec<f64>>)->usize{
+        v.iter().fold(vec_charge(v),|n,p|n.saturating_add(vec_charge(p)))
+    }
+    fn poly_charge(v:&Vec<Vec<Vec<f64>>>)->usize{
+        v.iter().fold(vec_charge(v),|n,r|n.saturating_add(line_charge(r)))
+    }
+    use geojson::Value::*;
+    Ok(match &g.value{
+        LineString(v)=>line_charge(v),
+        MultiLineString(v)|Polygon(v)=>poly_charge(v),
+        MultiPolygon(v)=>v.iter().fold(vec_charge(v),|n,p|n.saturating_add(poly_charge(p))),
+        _=>bail!("unexpected complete page geometry family")
+    })
+}
 fn retained_property_charge(v:&serde_json::Value)->usize{
     use serde_json::Value::*;
     match v{
@@ -587,6 +610,20 @@ fn retained_property_charge(v:&serde_json::Value)->usize{
         Object(o)=>o.iter().fold(64usize,|n,(k,v)|n.saturating_add(64).saturating_add(k.len().saturating_mul(2)).saturating_add(retained_property_charge(v))),
         _=>64,
     }
+}
+#[cfg(test)]
+#[test]
+fn retained_original_geometry_charges_actual_nested_capacities(){
+    let mut line=Vec::with_capacity(16);
+    for i in 0..8{let mut p=Vec::with_capacity(2);p.extend([i as f64,1.]);line.push(p);}
+    let expected=16*std::mem::size_of::<Vec<f64>>()+64+8*(2*std::mem::size_of::<f64>()+64);
+    let g=geojson::Geometry::new(geojson::Value::LineString(line));
+    assert_eq!(retained_geometry_charge(&g).unwrap(),expected);
+    assert_eq!(original_wkb_size(&g).unwrap(),9+16*8);
+    let g2=geojson::Geometry::new(geojson::Value::MultiLineString(vec![vec![vec![0.,0.],vec![1.,1.]],vec![vec![2.,2.],vec![3.,3.]]]));
+    let geojson::Value::MultiLineString(lines)=&g2.value else{unreachable!()};
+    let exact=lines.capacity()*std::mem::size_of::<Vec<Vec<f64>>>()+64+lines.iter().map(|l|l.capacity()*std::mem::size_of::<Vec<f64>>()+64+l.iter().map(|p|p.capacity()*8+64).sum::<usize>()).sum::<usize>();
+    assert_eq!(retained_geometry_charge(&g2).unwrap(),exact);
 }
 pub(crate) struct OriginalPageWitness<'a>{pub ids:&'a [[u8;16]],pub bounds:[f64;4],pub wkb_bytes:usize,pub vertices:usize}
 impl ValidatedMvtTile{
@@ -602,12 +639,12 @@ impl ValidatedMvtTile{
     /// Only unscheduled full original geometry has an exact original envelope
     /// available per feature. Validate its page witness before calling this.
     /// No coordinate is clipped or simplified; identity and properties move.
-    pub(crate) fn retain_original_page_bbox(&mut self,bbox:[f64;4])->Result<(usize,usize)>{
+    pub(crate) fn retain_original_page_bbox(&mut self,bbox:[f64;4])->Result<(usize,usize,usize,usize)>{
         ensure!(self.layers.len()==1,"invalid complete page layer count");
         let layer=&mut self.layers[0];let geojson::GeoJson::FeatureCollection(fc)=&mut layer.json else{bail!("invalid complete page collection")};
         let ids=layer.original_ids.take().context("missing original page identities")?;
         ensure!(ids.len()==fc.features.len(),"original page identity count mismatch");
-        let mut kept=Vec::new();let mut iter=ids.into_iter();let mut bytes=0usize;let mut wkb=0usize;let mut vertices=0usize;let mut error=None;
+        let mut kept=Vec::new();let mut iter=ids.into_iter();let mut bytes=0usize;let mut previous_bytes=0usize;let mut wkb=0usize;let mut vertices=0usize;let mut error=None;
         fc.features.retain(|f|{
             let id=iter.next().expect("checked original page identity count");
             if error.is_some(){return false}
@@ -619,7 +656,9 @@ impl ValidatedMvtTile{
                 wkb=wkb.checked_add(size).context("original page WKB overflow")?;
                 vertices=vertices.checked_add(n).context("original page vertex overflow")?;
                 let cost=f.properties.as_ref().map_or(0,|p|p.iter().fold(64usize,|n,(k,v)|n.saturating_add(64).saturating_add(k.len().saturating_mul(2)).saturating_add(retained_property_charge(v))));
-                bytes=bytes.saturating_add(size.saturating_mul(8)).saturating_add(512).saturating_add(cost);
+                let geometry=retained_geometry_charge(g)?;
+                bytes=bytes.saturating_add(geometry).saturating_add(512).saturating_add(cost);
+                previous_bytes=previous_bytes.saturating_add(size.saturating_mul(8)).saturating_add(512).saturating_add(cost);
                 kept.push(id);Ok(true)
             })();
             match result{Ok(keep)=>keep,Err(e)=>{error=Some(e);false}}
@@ -627,10 +666,11 @@ impl ValidatedMvtTile{
         if let Some(e)=error{return Err(e)}
         // The entire authenticated page was already independently admitted;
         // retaining a subset cannot exceed that original conservative charge.
+        let previous_bytes=previous_bytes.min(self.decoded_budget_bytes);
         let bytes=bytes.min(self.decoded_budget_bytes);
         fc.features.shrink_to_fit();layer.original_ids=Some(kept);layer.original_wkb_bytes=wkb;
         layer.decoded_budget_bytes=bytes;self.decoded_budget_bytes=bytes;
-        Ok((fc.features.len(),vertices))
+        Ok((fc.features.len(),vertices,wkb,previous_bytes))
     }
     pub(crate) fn merge_original_pages(mut pages:Vec<Self>,reservation:DecodeReservation)->Result<Self>{
         ensure!(!pages.is_empty(),"missing selected original pages");
