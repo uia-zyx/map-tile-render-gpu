@@ -17,6 +17,7 @@ use tokio::sync::OnceCell;
 struct Active{
     format:String,project:String,map:String,style_revision:String,data_revision:String,
     #[serde(default)] offline_only:bool,
+    #[serde(default)] preview_binding:Option<String>,
 }
 #[derive(Clone,Debug,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,10 +34,11 @@ struct Bindings{
     #[serde(default)] maplibre_unsupported:Vec<String>,
     #[serde(default)] native_unsupported:Vec<String>,
     #[serde(default)] native_fidelity_issues:Vec<Value>,
+    #[serde(default)] preview_issues:BTreeMap<String,String>,
 }
 pub(super) struct Runtime{
     active:Active,pointer:PathBuf,bindings_dir:PathBuf,cache:TegolaProjectCache,bindings:BTreeMap<usize,Leaf>,
-    mask_profile:bool,maplibre_unsupported:bool,native_fidelity_issues:Vec<Value>,zoom_policies:BTreeMap<usize,SourceZoomPolicy>,point_domains:BTreeMap<usize,PointDomain>,managed_layer:Option<usize>,external_source:Option<String>,
+    mask_profile:bool,maplibre_unsupported:bool,native_fidelity_issues:Vec<Value>,omitted_layers:BTreeMap<usize,String>,zoom_policies:BTreeMap<usize,SourceZoomPolicy>,point_domains:BTreeMap<usize,PointDomain>,managed_layer:Option<usize>,external_source:Option<String>,
 }
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn safe(v:&str)->bool{!v.is_empty()&&v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'-'|b'.'))&&v!="."&&v!=".."}
@@ -53,19 +55,35 @@ fn local_child(root:&Path,parts:&[&str])->Result<PathBuf>{
         match std::fs::symlink_metadata(&p){Ok(m)=>ensure!(!m.file_type().is_symlink(),"Tegola private path must not be a symlink"),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),Err(e)=>return Err(e.into())}}
     Ok(p)
 }
-fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
+fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{bind_runtime_at(app,revision,false)}
+fn bind_runtime_at(app:&App,revision:Option<&str>,preview:bool)->Result<Option<Arc<Runtime>>>{
+    ensure!(!preview||!super::request_guard::public_viewer_enabled(),"private partial preview unavailable");
     let Some(project)=app.project_slug.as_deref() else{return Ok(None);};
     let Some(root)=std::env::var_os("MAP_TEGOLA_PROJECT_EXPORT_ROOT") else{return Ok(None);};
     ensure!(safe(project),"invalid Tegola project scope");
     let root=PathBuf::from(root).canonicalize()?;
-    let pointer=local_child(&root,&[project,"active.json"])?;
+    let pointer=local_child(&root,&[project,if preview{"preview.json"}else{"active.json"}])?;
     match std::fs::symlink_metadata(&pointer){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),Ok(_)=>()}
     let active:Active=read_json(&pointer,4096)?;
     ensure!(active.format=="rms-tegola-active-v1"&&active.project==project&&map_key(&active.map)&&safe(&active.data_revision)&&safe(&active.style_revision)&&revision==Some(active.style_revision.as_str()),"Tegola active generation or saved revision mismatch");
     let bindings_dir=local_child(&root,&[project,&active.map,"bindings"])?;
-    let bindings_path=local_child(&bindings_dir,&[&format!("{}.json",active.style_revision)])?;
+    ensure!(preview==active.preview_binding.is_some(),"Tegola pointer purpose differs");
+    let file=if let Some(id)=&active.preview_binding{ensure!(id.len()==64&&id.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')),"invalid preview binding identity");format!("{id}.preview.json")}else{format!("{}.json",active.style_revision)};
+    let bindings_path=local_child(&bindings_dir,&[&file])?;
+    if let Some(id)=&active.preview_binding{
+        let doc:Value=read_json(&bindings_path,256*1024)?;
+        ensure!(super::live_projects::tegola_compile::digest(&doc)?==*id,"operator preview binding digest differs");
+    }
     let b:Bindings=read_json(&bindings_path,256*1024)?;
-    ensure!(b.format=="rms-tegola-bindings-v1"&&b.project==project&&b.map==active.map&&b.style_revision==active.style_revision&&b.data_revision==active.data_revision&&b.native_unsupported.is_empty(),"Tegola project binding mismatch or unsupported native style");
+    ensure!(b.format=="rms-tegola-bindings-v1"&&b.project==project&&b.map==active.map&&b.style_revision==active.style_revision&&b.data_revision==active.data_revision,"Tegola project binding mismatch");
+    ensure!(preview||b.native_unsupported.is_empty()&&b.preview_issues.is_empty(),"complete Tegola binding contains unsupported layers");
+    let omitted_ids=b.native_unsupported.iter().cloned().collect::<BTreeSet<_>>();
+    ensure!(omitted_ids.len()==b.native_unsupported.len()&&omitted_ids==b.preview_issues.keys().cloned().collect::<BTreeSet<_>>(),"operator preview omission manifest differs");
+    let mut omitted_layers=BTreeMap::new();
+    for(id,reason) in &b.preview_issues{ensure!(super::diagnostics::valid_id(reason),"invalid preview issue code");let idx=*app.ids.get(id).context("unknown omitted layer")?;ensure!(!b.leaves.contains_key(id),"omitted layer remains bound");omitted_layers.insert(idx,reason.clone());}
+    for l in &app.layers{
+        ensure!(omitted_ids.contains(&l.cfg.id)||!l.cfg.style.spatial_mask.as_ref().is_some_and(|mask|mask.sources.iter().any(|src|omitted_ids.contains(&src.layer_id))),"operator preview mask dependency not omitted");
+    }
     let manifest=local_child(&root,&[project,&active.map,"export.json"])?;
     let cache_root=PathBuf::from(std::env::var_os("MAP_TEGOLA_CACHE_ROOT").context("Tegola cache root required")?);
     let ipc_root=PathBuf::from(std::env::var_os("MAP_TEGOLA_IPC_ROOT").context("Tegola IPC root required")?).canonicalize()?;
@@ -80,7 +98,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
     let mut bindings=BTreeMap::new();let mut zoom_policies=BTreeMap::new();let mut point_domains=BTreeMap::new();let mut managed_layer=None;let mut external_source:Option<String>=None;
     let mut groups=BTreeSet::new();let mut bound_members=BTreeSet::new();
     for (idx,l) in app.layers.iter().enumerate(){
-        if l.dsn.is_none(){continue;}
+        if l.dsn.is_none()||omitted_layers.contains_key(&idx){continue;}
         ensure!(l.catalog_leaf.is_some()&&l.overlay.is_none(),"Tegola active source requires supported authorized catalog leaf");
         let leaf=b.leaves.get(&l.cfg.id).context("Tegola active generation missing vector leaf")?;
         let identity=app.source_identities[idx].context("missing authorized source identity")?;
@@ -139,7 +157,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
     ensure!(!bindings.is_empty()&&bindings.len()==b.leaves.len()&&groups.len()==cache.specs().len(),"Tegola generation includes unbound or missing source data");
     let declared=cache.specs().iter().flat_map(|s|cache.memberships(&s.layer.name).into_iter().flat_map(|m|m.keys().map(|k|(s.layer.name.clone(),k.clone())))).collect::<BTreeSet<_>>();
     ensure!(declared==bound_members,"Tegola generation includes unbound logical memberships");
-    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,mask_profile,maplibre_unsupported:!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,zoom_policies,point_domains,managed_layer,external_source});
+    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,mask_profile,maplibre_unsupported:preview||!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,omitted_layers,zoom_policies,point_domains,managed_layer,external_source});
     rt.verify(app)?;
     Ok(Some(rt))
 }
@@ -150,6 +168,12 @@ pub(super) fn bind(app:&mut Shared,revision:Option<&str>){
         Ok(rt)=>{owned.tegola=rt;owned.tegola_activation_error=false;}
         Err(_)=>{owned.tegola=None;owned.tegola_activation_error=true;tracing::warn!(target:"map_tile_render_gpu::tegola","active Tegola generation unavailable; refusing old vector-source fallback");}
     }
+}
+pub(super) fn bind_preview(app:&mut Shared,revision:Option<&str>)->Result<()>{
+    let owned=Arc::get_mut(app).context("shared preview snapshot")?;
+    owned.tegola=Some(bind_runtime_at(owned,revision,true)?.context("operator preview generation missing")?);
+    owned.tegola_activation_error=false;
+    Ok(())
 }
 pub(super) fn selected(app:&App)->bool{app.tegola.is_some()||app.tegola_activation_error}
 pub(super) fn unavailable()->ApiError{ApiErrorData::typed(StatusCode::SERVICE_UNAVAILABLE,"Tegola project generation unavailable; rebuild or activate its saved revision","tegola_generation_unavailable",true).at("tegola_source",None)}
@@ -190,7 +214,7 @@ pub(super) fn source_error(app:&App,idx:Option<usize>,target:Tile,error:anyhow::
 /// A physical fault is recoverable only when it is a bounded, typed
 /// source-local failure. Generation replacement, unknown protocol or shared
 /// worker failure must still abort the tile instead of inventing omissions.
-fn recoverable_tegola_fault(fault:&CacheFault)->Option<map_tile_render_gpu::source_failure::SourceFailureKind>{
+pub(in crate::server) fn recoverable_tegola_fault(fault:&CacheFault)->Option<map_tile_render_gpu::source_failure::SourceFailureKind>{
     use map_tile_render_gpu::source_failure::SourceFailureKind::*;
     if let Some(state)=fault.sqlstate{
         match &state{
@@ -208,10 +232,23 @@ fn recoverable_tegola_fault(fault:&CacheFault)->Option<map_tile_render_gpu::sour
         _=>None,
     }
 }
+pub(super) fn omission_failure(reason:&str)->map_tile_render_gpu::source_failure::SourceFailureKind{
+    use map_tile_render_gpu::source_failure::SourceFailureKind::*;
+    match reason{
+        "catalog_relation_or_geometry_missing"=>MissingRelation,
+        "catalog_metadata_timeout"=>QueryTimeout,
+        "catalog_connection_unavailable"=>ConnectionUnavailable,
+        "catalog_permission_denied"=>TegolaPermissionDenied,
+        "projected_field_budget"=>FeatureBudget,
+        "typed_catalog_predicate_unsupported"|"typed_catalog_predicate_or_measured_profile_unsupported"=>InvalidFilter,
+        _=>TegolaStyle,
+    }
+}
 pub(super) fn source_failure(app:&App,idx:usize,target:Tile,error:anyhow::Error,memo:Option<&RequestMemo>)->super::diagnostics::SourceRenderFailure{
     let fault=CacheFault::from_error(&error,"server_source",Some(target));
     let strict=source_error(app,Some(idx),target,error);
-    let kind=if memo.is_some_and(RequestMemo::recovery_enabled){recoverable_tegola_fault(&fault)}else{None};
+    let isolated=app.tegola.as_ref().is_some_and(|rt|rt.cache.group_shards_enabled()||rt.cache.specs().len()==1);
+    let kind=if isolated&&memo.is_some_and(RequestMemo::recovery_enabled){recoverable_tegola_fault(&fault)}else{None};
     if let Some(kind)=kind{super::diagnostics::SourceRenderFailure::Recoverable{kind,source_idx:idx,strict}}
     else{super::diagnostics::SourceRenderFailure::Fatal(strict)}
 }
@@ -251,9 +288,13 @@ fn source_coverage_bbox(target:Tile,bbox:[f64;4],style:&Style,kind:map_tile_rend
 }
 impl Runtime{
     pub(super) fn map(&self)->&str{&self.active.map}
+    pub(super) fn preview_binding(&self)->Option<&str>{self.active.preview_binding.as_deref()}
+    pub(super) fn style_revision(&self)->&str{&self.active.style_revision}
+    pub(super) fn omitted_reason(&self,idx:usize)->Option<&str>{self.omitted_layers.get(&idx).map(String::as_str)}
     pub(super) fn split_overlay_enabled(&self)->bool{self.bindings.values().any(|v|v.overlay_profile.is_some())}
     pub(super) fn exact_point_overlay_enabled(&self)->bool{self.bindings.values().any(|v|v.overlay_profile==Some(NativeOverlayProfile::ExactPoint))}
     pub(super) fn verify(&self,app:&App)->Result<()>{
+        ensure!(self.active.preview_binding.is_none()||!super::request_guard::public_viewer_enabled(),"private partial preview unavailable");
         let current:Active=read_json(&self.pointer,4096)?;
         ensure!(current==self.active,"Tegola generation replaced");
         if let Some(idx)=self.managed_layer{ensure!(source_cache::managed_regional_generation(&app.layers[idx]).as_deref()==Some(self.active.data_revision.as_str()),"Tegola managed data generation replaced");}
@@ -302,9 +343,10 @@ impl Runtime{
         let tile=if std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1"){
             let project=self.active.project.clone();let map=self.active.map.clone();let cap=self.cache.maxzoom();
             let style_revision=self.active.style_revision.clone();let data_revision=self.active.data_revision.clone();
-            let dsn=app.layers.iter().find_map(|l|l.dsn.clone()).context("saved source unavailable")?;
+            let dsn=self.bindings.keys().find_map(|i|app.layers[*i].dsn.clone()).context("saved source unavailable")?;
+            let preview=self.active.preview_binding.clone();
             let ensure=move||async move{
-                super::live_projects::tegola_compile::manager::ensure_active_worker(&project,&map,cap,&dsn,&style_revision,&data_revision).await
+                super::live_projects::tegola_compile::manager::ensure_active_worker(&project,&map,cap,&dsn,&style_revision,&data_revision,preview.as_deref()).await
             };
             if let Some(groups)=groups{self.cache.acquire_groups_with(target,groups,ensure).await?}
             else{self.cache.acquire_with(target,ensure).await?}

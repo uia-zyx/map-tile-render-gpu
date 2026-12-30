@@ -38,7 +38,7 @@ import {RenderHttpNotice} from './RenderHttpNotice';
 import {buildProjectedShape,shapePointCount,shapeTools,type DrawingTool} from '../../domain/map/drawingShapes';
 type TileStats={loading:number;loaded:number;mvtLoaded:number;errors:number;lastError?:string;renderFailures?:ReadonlyMap<string,{failure:RenderFailure;zoom:number}>};
 export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void;fitTerrain:(extent:Bounds)=>void};
-type Props={onSelectErrorLayer?:(id:string)=>void;onRetryRender?:()=>void;drawing?:DrawingGeometry;drawTool?:DrawingTool;onDrawInvalid?:()=>void;onDraw?:(geometry:unknown)=>void;onDrawCancel?:()=>void;metaSpan?:MetaSpan;recoverSources?:boolean;diagnosticFreshEpoch?:number|null;diagnosticGeneration?:string;onTileDiagnostic?:(key:string,report:DiagnosticReport|null|undefined,z:number,generation:string)=>void;inspect?:boolean;onInspect?:(coordinate:number[],resolution:number)=>void;inspectedFeature?:unknown;inspectFit?:boolean;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
+type Props={onSelectErrorLayer?:(id:string)=>void;onRetryRender?:()=>void;drawing?:DrawingGeometry;drawTool?:DrawingTool;onDrawInvalid?:()=>void;onDraw?:(geometry:unknown)=>void;onDrawCancel?:()=>void;metaSpan?:MetaSpan;recoverSources?:boolean;operatorPreviewBinding?:string;diagnosticFreshEpoch?:number|null;diagnosticGeneration?:string;onTileDiagnostic?:(key:string,report:DiagnosticReport|null|undefined,z:number,generation:string)=>void;inspect?:boolean;onInspect?:(coordinate:number[],resolution:number)=>void;inspectedFeature?:unknown;inspectFit?:boolean;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const {t,language,setLanguage}=useTranslation();
  const host=useRef<HTMLDivElement>(null),map=useRef<OLMap|null>(null),box=useRef<DragBox|null>(null),region=useRef<VectorSource|null>(null);
@@ -94,7 +94,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
   const m=map.current;if(!m)return;
   const metaSpan=props.single?props.metaSpan??1:1;
   const configured:({id:string;url:string;visible:boolean;opacity:number;min_zoom:number;max_zoom:number;body?:string})[]=props.single
-   ?(props.shared?[{id:'@shared',url:metaSpan!==1?metatileUrl(props.shared,metaSpan,props.prefix):compositeTileUrl(props.shared,props.renderer,props.prefix,false,props.recoverSources),body:metaSpan!==1?undefined:compositeBody(props.shared,props.renderer,props.recoverSources),visible:true,opacity:1,min_zoom:0,max_zoom:22}]:[])
+   ?(props.shared?[{id:'@shared',url:metaSpan!==1?metatileUrl(props.shared,metaSpan,props.prefix):compositeTileUrl(props.shared,props.renderer,props.prefix,false,props.recoverSources,props.operatorPreviewBinding),body:metaSpan!==1?undefined:compositeBody(props.shared,props.renderer,props.recoverSources),visible:true,opacity:1,min_zoom:0,max_zoom:22}]:[])
    :(vectorPlan?(vectorPlan.reason?[]:vectorPlan.rasters):props.layers).map(l=>({...l,url:tileUrl(l,props.renderer,false,props.prefix)}));
   const desired=new Set(configured.map(l=>l.id));
   for(const [id,value] of sources.current){if(!desired.has(id)){m.removeLayer(value.layer);value.off();sources.current.delete(id);}}
@@ -118,7 +118,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
      const v=m.getView(),center=v.getCenter(),size=m.getSize();if(!center||!size||!size[0]||!size[1])return null;
      return {z:Math.round(v.getZoom()??0),center:[...center],extent:v.calculateExtent(size)};
     };
-    const eligible=l.id==='@shared'&&!groupLoader&&!props.vector&&!compositeIsDraft(props.shared);
+    const eligible=l.id==='@shared'&&!groupLoader&&!props.vector&&!props.operatorPreviewBinding&&!compositeIsDraft(props.shared);
     const prefetch=eligible?new DirectionalPrefetch({
       ready:()=>{const p=callbacks.current;return !disposed&&inFlight.size===0&&counters.current.loading===0&&!p.loading&&!p.selecting&&!p.drawing&&!p.inspect&&p.diagnosticFreshEpoch!==p.refreshEpoch&&document.visibilityState==='visible'&&!m.getView().getAnimating()&&!m.getView().getInteracting()&&!(navigator as Navigator&{connection?:{saveData?:boolean}}).connection?.saveData;},
       request:async(coord,signal)=>{
@@ -150,7 +150,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
         if(groupLoader){const [z,x,y]=tile.getTileCoord();blob=await groupLoader.tile(z,x,y,ctrl.signal);}
         else{
         const p=callbacks.current,recover=l.id==='@shared'&&p.recoverSources===true;
-        const body=l.body&&recover&&p.diagnosticFreshEpoch===p.refreshEpoch?JSON.stringify({...JSON.parse(l.body),fresh:true}):l.body;
+        const body=l.body&&recover&&!p.operatorPreviewBinding&&p.diagnosticFreshEpoch===p.refreshEpoch?JSON.stringify({...JSON.parse(l.body),fresh:true}):l.body;
         const options:RequestInit={signal:ctrl.signal,...(body?{method:'POST',headers:{'Content-Type':'application/json'},body}: {})};
         const response=l.id==='@shared'?await fetchSharedTile(()=>fetch(src,options),ctrl.signal,current):await fetch(src,options);
         if(!response||!current())return;
@@ -165,7 +165,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
           // diagnostic must still display the valid partial PNG as partial.
           let report:DiagnosticReport|undefined;const id=receiptId(response.headers.get('x-map-diagnostic'));
           if(id){const detailCtrl=new AbortController(),cancel=()=>detailCtrl.abort();ctrl.signal.addEventListener('abort',cancel,{once:true});const timer=setTimeout(cancel,3000);
-           try{const detail=await fetch((p.prefix??'')+'/diagnostics/'+id,{signal:detailCtrl.signal,cache:'no-store'});if(detail.ok){const parsed=parseDiagnosticReport(await detail.json(),p.layers.map(l=>l.id));if(parsed&&parsed.tile.z===coord[0]&&parsed.tile.x===coord[1]&&parsed.tile.y===coord[2])report=parsed;}}catch{/* keep unmistakable partial warning even without metadata */}finally{clearTimeout(timer);ctrl.signal.removeEventListener('abort',cancel);}
+           try{const detail=await fetch((p.prefix??'')+(p.operatorPreviewBinding?'/tegola/preview/diagnostics/'+id+'?binding='+encodeURIComponent(p.operatorPreviewBinding):'/diagnostics/'+id),{signal:detailCtrl.signal,cache:'no-store'});if(detail.ok){const parsed=parseDiagnosticReport(await detail.json(),p.layers.map(l=>l.id));if(parsed&&parsed.tile.z===coord[0]&&parsed.tile.x===coord[1]&&parsed.tile.y===coord[2])report=parsed;}}catch{/* keep unmistakable partial warning even without metadata */}finally{clearTimeout(timer);ctrl.signal.removeEventListener('abort',cancel);}
           }
           if(current())callbacks.current.onTileDiagnostic?.(src,report,coord[0],diagnosticGeneration);
          }
@@ -208,7 +208,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
    }
    entry.layer.setVisible(l.visible&&(l.id==="@shared"||layerAtZoom(l,zoom)));entry.layer.setOpacity(l.opacity);entry.layer.setZIndex(vectorPlan?props.layers.findIndex(x=>x.id===l.id):index);
   });
- },[props.layers,props.renderer,props.prefix,props.shared,props.single,props.vector,props.vectorEnabled,props.metaSpan,props.refreshEpoch,zoom,props.recoverSources,props.diagnosticGeneration]);
+ },[props.layers,props.renderer,props.prefix,props.shared,props.single,props.vector,props.vectorEnabled,props.metaSpan,props.refreshEpoch,zoom,props.recoverSources,props.diagnosticGeneration,props.operatorPreviewBinding]);
  useEffect(()=>{
   const m=map.current;if(!m)return;
   // Every vector mode generation gets a fresh exact-zoom source. No interim

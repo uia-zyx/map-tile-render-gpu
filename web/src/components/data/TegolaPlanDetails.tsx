@@ -1,7 +1,7 @@
 import type {TegolaIssue,TegolaPreparation} from './useTegolaPreparation';
 import {nativePlanCompatible} from './useTegolaPreparation';
 import {useTranslation} from '../../i18n';
-const reasonLabels:Record<string,string>={
+export const tegolaReasonLabels:Record<string,string>={
  catalog_relation_or_geometry_missing:'Таблица или колонка геометрии не найдена. Проверьте источник слоя.',
  catalog_metadata_timeout:'Метаданные источника не получены вовремя. Повторите проверку.',
  catalog_connection_unavailable:'Источник данных недоступен. Проверьте подключение.',
@@ -28,11 +28,11 @@ const reasonLabels:Record<string,string>={
 export function TegolaPlanDetails({preparation,titles={}}:{preparation:TegolaPreparation;titles?:Record<string,string>}){
  const {t}=useTranslation();const p=preparation.plan;
  if(!p&&!preparation.phase&&!preparation.error)return null;
- const groups=(kind:string,issues:TegolaIssue[])=>{const grouped=new Map<string,string[]>();for(const i of issues)grouped.set(i.reason,[...(grouped.get(i.reason)??[]),titles[i.id]&&titles[i.id]!==i.id?titles[i.id]+' · '+i.id:i.id]);return grouped.size>0&&<details className="data-disclosure"><summary>{t(kind)} · {issues.length}</summary>{[...grouped].map(([reason,ids])=><div key={reason}><strong>{t(reasonLabels[reason]??reason)}</strong><small> ({reason})</small><ul>{[...new Set(ids)].map(id=><li key={id}>{id}</li>)}</ul></div>)}</details>};
+ const groups=(kind:string,issues:TegolaIssue[])=>{const grouped=new Map<string,string[]>();for(const i of issues)grouped.set(i.reason,[...(grouped.get(i.reason)??[]),titles[i.id]&&titles[i.id]!==i.id?titles[i.id]+' · '+i.id:i.id]);return grouped.size>0&&<details className="data-disclosure"><summary>{t(kind)} · {issues.length}</summary>{[...grouped].map(([reason,ids])=><div key={reason}><strong>{t(tegolaReasonLabels[reason]??reason)}</strong><small> ({reason})</small><ul>{[...new Set(ids)].map(id=><li key={id}>{id}</li>)}</ul></div>)}</details>};
  return <div className="tegola-plan" data-testid="tegola-plan">
  {preparation.phase&&<p role="status">{t(preparation.phase==='planning'?'Проверяем Tegola…':'Подготавливаем и проверяем кеш Tegola…')}</p>}
  {preparation.error&&<p role="alert">{preparation.error}</p>}
- {p&&<><strong role="status">{!nativePlanCompatible(p)?t('Подготовка заблокирована: сохранённый стиль не изменён.'):p.maplibre_style_compatible?t('План совместим с PBF'):t('Полный стиль доступен в PNG; PBF не воспроизводит все элементы.')}</strong><small>{t('Группы запросов')}: {p.query_groups}</small>
+ {p&&<><strong role="status">{p.partial_preview_ready?t('Ошибки исключают полную публикацию. Исправные слои доступны в частичном просмотре.'):!nativePlanCompatible(p)?t('Подготовка заблокирована: сохранённый стиль не изменён.'):p.maplibre_style_compatible?t('План совместим с PBF'):t('Полный стиль доступен в PNG; PBF не воспроизводит все элементы.')}</strong><small>{t('Группы запросов')}: {p.query_groups}</small>
  {groups('Ошибки подготовки',p.issues)}{groups('Точность PNG',p.native_fidelity_issues)}{groups('Ограничения PBF',p.maplibre_unsupported)}
  </>}
  </div>;

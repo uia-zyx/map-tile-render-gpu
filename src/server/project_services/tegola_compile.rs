@@ -138,9 +138,9 @@ impl SourceZoomPolicy{
  }
 }
 struct Bundle {map:String,data_revision:String,manifest:Value,toml:String,bindings:Value,style:Value,tilejson:Value}
-struct Plan {cache_maxzoom:u8,issues:Vec<Issue>,maplibre_unsupported:Vec<Issue>,native_fidelity_issues:Vec<Issue>,group_count:usize,postgis_leaves:usize,passthrough:Vec<String>,bundle:Option<Bundle>}
+struct Plan {cache_maxzoom:u8,issues:Vec<Issue>,maplibre_unsupported:Vec<Issue>,native_fidelity_issues:Vec<Issue>,group_count:usize,postgis_leaves:usize,passthrough:Vec<String>,bundle:Option<Bundle>,preview_bundle:Option<Bundle>}
 impl Plan {
- fn summary(&self)->Value{json!({"state":if self.bundle.is_some(){"compiled_plan"}else{"blocked"},"compile_ready":self.bundle.is_some(),
+ fn summary(&self)->Value{json!({"state":if self.bundle.is_some(){"compiled_plan"}else{"blocked"},"compile_ready":self.bundle.is_some(),"partial_preview_ready":self.preview_bundle.is_some(),
     "maplibre_style_compatible":self.bundle.is_some()&&self.maplibre_unsupported.is_empty(),"postgis_leaves":self.postgis_leaves,"query_groups":self.group_count,
     "native_passthrough":self.passthrough,"issues":self.issues,"maplibre_unsupported":self.maplibre_unsupported,"native_fidelity_issues":self.native_fidelity_issues,
     "map":self.bundle.as_ref().map(|b|&b.map),"data_revision":self.bundle.as_ref().map(|b|&b.data_revision),"active":false,
@@ -153,7 +153,7 @@ fn canonical(v:&Value)->Result<Vec<u8>>{
  let s=serde_json::to_string(&ordered(v))?;
  Ok(s.replace('\u{2028}',"\\u2028").replace('\u{2029}',"\\u2029").into_bytes())
 }
-fn digest(v:&Value)->Result<String>{Ok(hex(&Sha256::digest(canonical(v)?)))}
+pub(in crate::server) fn digest(v:&Value)->Result<String>{Ok(hex(&Sha256::digest(canonical(v)?)))}
 fn ident(s:&str)->Result<String>{
  ensure!(!s.is_empty()&&s.len()<=63&&s.bytes().enumerate().all(|(i,b)|b.is_ascii_alphabetic()||b==b'_'||(i>0&&b.is_ascii_digit())),"invalid registered identifier");
  Ok(format!("\"{s}\""))
@@ -535,7 +535,7 @@ fn close_failed_mask_dependencies(app:&Shared,issues:&mut Vec<Issue>){
 }
 async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  ensure!((14..=22).contains(&req.cache_maxzoom)&&valid_revision(&req.revision)&&app.project_slug.as_deref()==Some(project),"invalid saved project revision or cache cap");
- let mut plan=Plan{cache_maxzoom:req.cache_maxzoom,issues:vec![],maplibre_unsupported:vec![],native_fidelity_issues:vec![],group_count:0,postgis_leaves:0,passthrough:vec![],bundle:None};
+ let mut plan=Plan{cache_maxzoom:req.cache_maxzoom,issues:vec![],maplibre_unsupported:vec![],native_fidelity_issues:vec![],group_count:0,postgis_leaves:0,passthrough:vec![],bundle:None,preview_bundle:None};
  let mut candidates=Vec::new();
  for (idx,l) in app.layers.iter().enumerate(){
   if !matches!(l.cfg.kind,Kind::Postgis){plan.passthrough.push(l.cfg.id.clone());if l.cfg.visible&&l.cfg.opacity>0.{plan.maplibre_unsupported.push(Issue{id:l.cfg.id.clone(),reason:"non_tegola_source"});}continue;}
@@ -605,6 +605,12 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   }
   if measured{match group_for_profile(m,fields,filter,projection,source_policy,true){Ok(group)=>measured_built.push((group,vec![(idx,None)])),Err(_)=>plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_or_measured_profile_unsupported"})};}else{let visibility=if original{all_physical_zooms(req.cache_maxzoom)}else if managed.is_some()&&(!exact_points||narrow_points&&(l.cfg.min_zoom..=l.cfg.max_zoom).all(|z|l.cfg.style.query_padding_for_zoom(z)<=64.)){project_source_visibility_mask(app,idx,req.cache_maxzoom,mask_profile)}else{all_physical_zooms(req.cache_maxzoom)};eligible.push(Eligible{idx,m:m.clone(),fields,projection,policy:source_policy,filter,exact_points,point_domain,visibility,cap:req.cache_maxzoom,request_mask:(group_shards&&exact_points&&visibility==all_physical_zooms(req.cache_maxzoom)).then(||source_visibility_mask(l,req.cache_maxzoom)),original});}
  }
+ // Remove failing mask targets before physically coalescing healthy
+ // sources: no unbound membership or group remains in the preview manifest.
+ close_failed_mask_dependencies(app,&mut plan.issues);
+ let failed=plan.issues.iter().map(|v|v.id.as_str()).collect::<BTreeSet<_>>();
+ eligible.retain(|v|!failed.contains(app.layers[v.idx].cfg.id.as_str()));
+ measured_built.retain(|(_,bindings)|bindings.iter().all(|(idx,_)|!failed.contains(app.layers[*idx].cfg.id.as_str())));
  let mut built=if managed.is_some(){coalesce_managed(eligible)?}else{
   // External permissions are per leaf, not implicitly widened to a union.
   eligible.into_iter().map(|v|Ok((group_for(&v.m,v.fields,v.filter,v.projection,v.policy)?,vec![(v.idx,None)]))).collect::<Result<Vec<_>>>()?
@@ -628,10 +634,20 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   else if l.cfg.visible&&l.cfg.opacity>0.{plan.maplibre_unsupported.push(Issue{id:l.cfg.id.clone(),reason:if group.original_geometry_type.is_some(){"native_original_geometry_private"}else{"native_style_not_maplibre_basic"}});}
  }
  tx.commit().await?;
- close_failed_mask_dependencies(app,&mut plan.issues);
  plan.group_count=groups.len();
  if groups.len()>MAX_GROUPS{plan.issues.push(Issue{id:"project".into(),reason:"query_group_budget"});}
- if plan.issues.is_empty()&&!groups.is_empty(){plan.bundle=Some(generate(project,req,&scope,&data_revision,&groups,&leaves,paint,&plan.maplibre_unsupported,&plan.native_fidelity_issues,group_shards,mask_profile,if managed.is_some(){MANAGED_DECODED_LAYER_BYTES}else{LEGACY_DECODED_LAYER_BYTES})?);}
+ if !groups.is_empty()&&groups.len()<=MAX_GROUPS{
+  let mut bundle=generate(project,req,&scope,&data_revision,&groups,&leaves,paint,&plan.maplibre_unsupported,&plan.native_fidelity_issues,group_shards,mask_profile,if managed.is_some(){MANAGED_DECODED_LAYER_BYTES}else{LEGACY_DECODED_LAYER_BYTES})?;
+  if plan.issues.is_empty(){plan.bundle=Some(bundle);}
+  else if plan.issues.iter().all(|v|app.ids.contains_key(&v.id)){
+   // Preview binding is private and distinct from a complete production
+   // binding even when the remaining source groups have identical hashes.
+   bundle.bindings["native_unsupported"]=json!(plan.issues.iter().map(|v|v.id.clone()).collect::<BTreeSet<_>>());
+   bundle.bindings["preview_issues"]=json!(plan.issues.iter().map(|v|(v.id.clone(),v.reason)).collect::<BTreeMap<_,_>>());
+   bundle.bindings["maplibre_unsupported"]=json!(plan.issues.iter().map(|v|v.id.clone()).collect::<Vec<_>>());
+   plan.preview_bundle=Some(bundle);
+  }
+ }
  Ok(plan)
 }
 fn private_dir(p:&Path)->Result<()>{
@@ -663,6 +679,18 @@ fn publish(project:&str,req:&Request,b:&Bundle)->Result<()>{
  write_once(&bind.join(format!("{}.style.json",req.revision)),&serde_json::to_vec_pretty(&b.style)?)?;
  write_once(&bind.join(format!("{}.tilejson.json",req.revision)),&serde_json::to_vec_pretty(&b.tilejson)?)?;
  Ok(())
+}
+/// Publish only immutable native source files and a separately addressed
+/// operator binding. Never create a complete-style document or update active.
+fn publish_preview(project:&str,req:&Request,b:&Bundle)->Result<String>{
+ let root=private_root()?;let p=root.join(project);private_dir(&p)?;let g=p.join(&b.map);private_dir(&g)?;
+ let bind=g.join("bindings");private_dir(&bind)?;
+ let id=digest(&b.bindings)?;
+ ensure!(serde_json::to_vec(&b.bindings)?.len()<=MAX_OUTPUT,"operator preview binding exceeds profile");
+ write_once(&g.join("export.json"),&serde_json::to_vec_pretty(&b.manifest)?)?;
+ write_once(&g.join("tegola.toml"),b.toml.as_bytes())?;
+ write_once(&bind.join(format!("{id}.preview.json")),&serde_json::to_vec_pretty(&b.bindings)?)?;
+ Ok(id)
 }
 async fn saved(s:&Service,k:&str,r:&Request)->ApiResult<Shared>{
  slug(k)?;if request_guard::public_viewer_enabled(){return Err(unavailable())}

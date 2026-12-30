@@ -12,6 +12,7 @@ pub(in super::super) struct ActivateRequest {
  #[serde(default)] pub probe:Option<[u32;3]>,
  #[serde(default)] pub allow_quantized_preview:bool,
  #[serde(default)] pub offline_only:bool,
+ #[serde(default)] pub operator_partial_preview:bool,
 }
 fn env_root(name:&str)->Result<PathBuf>{
  let p=PathBuf::from(std::env::var_os(name).context("private Tegola path not configured")?);
@@ -153,11 +154,11 @@ async fn ensure_worker(project:&str,map:&str,cap:u8,export:&Path,cache:&Path,soc
  match alive{Ok(Ok(()))=>{let lease=w.lease.acquire(true);slots.insert(map.into(),w);Ok(lease)},_=>{stop_owned(&mut w).await;bail!("Tegola helper failed readiness; existing active generation untouched")}}
 }
 #[cfg(target_os="linux")]
-pub(in crate::server) async fn ensure_active_worker(project:&str,map:&str,cap:u8,dsn:&str,style_revision:&str,data_revision:&str)->Result<WorkerLease> {
+pub(in crate::server) async fn ensure_active_worker(project:&str,map:&str,cap:u8,dsn:&str,style_revision:&str,data_revision:&str,preview_binding:Option<&str>)->Result<WorkerLease> {
  ensure!(std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1"),"managed Tegola worker activation disabled");
  let parent=private_root()?.join(project);
- let active:Value=serde_json::from_slice(&read_pointer(&parent.join("active.json"))?.context("generation no longer active")?)?;
- ensure!(active["project"]==project&&active["map"]==map&&active["style_revision"]==style_revision&&active["data_revision"]==data_revision&&active["offline_only"]!=true,"generation changed or offline while waiting for cold admission");
+ let active:Value=serde_json::from_slice(&read_pointer(&parent.join(if preview_binding.is_some(){"preview.json"}else{"active.json"}))?.context("generation no longer active")?)?;
+ ensure!(active["project"]==project&&active["map"]==map&&active["style_revision"]==style_revision&&active["data_revision"]==data_revision&&active["offline_only"]!=true&&active["preview_binding"].as_str()==preview_binding,"generation changed or offline while waiting for cold admission");
  let export=parent.join(map);private_dir(&export)?;
  let cache=env_root("MAP_TEGOLA_CACHE_ROOT")?;let ipc=env_root("MAP_TEGOLA_IPC_ROOT")?;
  let socket=ipc.join(format!("{map}.sock"));
@@ -289,17 +290,19 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
  let req=Request{revision:r.revision.clone(),cache_maxzoom:r.cache_maxzoom};
  let app=saved(&s,&k,&req).await?;
  let p=tokio::time::timeout(Duration::from_secs(30),compile(&app,&k,&req)).await.map_err(|_|bad("Tegola compilation timed out"))?.map_err(|_|bad("Tegola compilation unavailable"))?;
- let summary=p.summary();let Some(b)=p.bundle else{return Ok(no_store((StatusCode::UNPROCESSABLE_ENTITY,Json(summary)).into_response()))};
+ let preview=r.operator_partial_preview;
+ let summary=p.summary();let selected=if preview{p.preview_bundle.or(p.bundle)}else{p.bundle};
+ let Some(b)=selected else{return Ok(no_store((StatusCode::UNPROCESSABLE_ENTITY,Json(summary)).into_response()))};
  let tile=probe(&app,&r).map_err(|_|bad("readiness probe must identify a valid current map tile"))?;
  // Private generation files can be prepared without changing active pointer.
- publish(&k,&req,&b).map_err(|_|bad("private Tegola compilation storage unavailable"))?;
+ let preview_binding=if preview{Some(publish_preview(&k,&req,&b).map_err(|_|bad("private Tegola preview compilation storage unavailable"))?)}else{publish(&k,&req,&b).map_err(|_|bad("private Tegola compilation storage unavailable"))?;None};
  let export=private_root().map_err(|_|unavailable())?.join(&k).join(&b.map);
- let pointer=export.parent().ok_or_else(unavailable)?.join("active.json");
+ let pointer=export.parent().ok_or_else(unavailable)?.join(if preview{"preview.json"}else{"active.json"});
  let original=read_pointer(&pointer).map_err(|_|bad("active generation pointer unavailable"))?;
  let cache=env_root("MAP_TEGOLA_CACHE_ROOT").map_err(|_|unavailable())?;
  let ipc=env_root("MAP_TEGOLA_IPC_ROOT").map_err(|_|unavailable())?;
  let socket=ipc.join(format!("{}.sock",b.map));
- let dsn=app.layers.iter().find_map(|l|l.dsn.as_deref()).ok_or_else(||bad("saved PostGIS source unavailable"))?;
+ let dsn=app.layers.iter().filter(|l|b.bindings["leaves"].get(&l.cfg.id).is_some()).find_map(|l|l.dsn.as_deref()).ok_or_else(||bad("saved PostGIS source unavailable"))?;
  let native=TegolaProjectCache::open(&export.join("export.json"),&cache,&socket).map_err(|_|bad("compiled manifest failed native validation"))?;
  let lease=if r.offline_only{None}else{Some(ensure_worker(&k,&b.map,r.cache_maxzoom,&export,&cache,&socket,dsn).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"Tegola worker readiness failed; previous generation unchanged".into()))?)};
  let started=lease.as_ref().is_some_and(|lease|lease.started);
@@ -340,38 +343,49 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
    checked.into_validated(&native)?;Ok((bytes,digest))
   }
  }.await;
+ let mut probe_fault=None;
  let (bytes,digest)=match checked{Ok(v)=>v,Err(error)=>{
   let fault=CacheFault::from_error(&error,"activation_readiness",Some(tile));
   let anchor=fault.anchor.unwrap_or(tile);
   tracing::warn!(target:"map_observability",message="tegola_activation_fault",map=%b.map,phase=fault.phase,cause=fault.cause,class=?fault.class,source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,encoded_bytes=?fault.encoded_bytes,expanded_bytes=?fault.expanded_bytes);
   let detail=format!("Tegola readiness failed; previous generation unchanged; {} / {}; source {}/{}/{}",fault.phase,fault.cause,anchor.z,anchor.x,anchor.y);
-  drop(lease);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}
-  return Err(ApiErrorData::typed(StatusCode::UNPROCESSABLE_ENTITY,&detail,"tegola_activation_readiness",false).at("tegola_source",None))
+  if preview&&super::super::super::tegola_live::recoverable_tegola_fault(&fault).is_some(){
+   // Explicit operator-only preview can diagnose the bad group on each
+   // tile. No complete public binding is published on a failed probe.
+   probe_fault=Some(json!({"phase":fault.phase,"cause":fault.cause,"source":[anchor.z as u32,anchor.x,anchor.y]}));
+   (0,String::new())
+  }else{
+   drop(lease);if started&&!preview{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}
+   return Err(ApiErrorData::typed(StatusCode::UNPROCESSABLE_ENTITY,&detail,"tegola_activation_readiness",false).at("tegola_source",None))
+  }
  }};
  drop(lease);
  let mut lock=s.snapshots.lock().await;
  if s.store.active_revision(&k).map_err(fail)?.as_deref()!=Some(r.revision.as_str())||read_pointer(&pointer).map_err(|_|bad("active pointer unavailable"))?!=original{
-  drop(lock);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(revision_conflict())
+  drop(lock);if started&&!preview{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(revision_conflict())
  }
- if app.layers.iter().any(|l|source_cache::managed_regional_candidate(l)&&source_cache::managed_regional_generation(l).as_deref()!=Some(b.data_revision.as_str())){
-  drop(lock);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(revision_conflict())
+ if app.layers.iter().any(|l|(!preview||b.bindings["leaves"].get(&l.cfg.id).is_some())&&source_cache::managed_regional_candidate(l)&&source_cache::managed_regional_generation(l).as_deref()!=Some(b.data_revision.as_str())){
+  drop(lock);if started&&!preview{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(revision_conflict())
  }
  let old_map=original.as_ref().and_then(|v|serde_json::from_slice::<Value>(v).ok()).and_then(|v|v["map"].as_str().map(str::to_owned));
- let active=json!({"format":"rms-tegola-active-v1","project":k,"map":b.map,"style_revision":r.revision,"data_revision":b.data_revision,"offline_only":r.offline_only});
+ let mut active=json!({"format":"rms-tegola-active-v1","project":k,"map":b.map,"style_revision":r.revision,"data_revision":b.data_revision,"offline_only":r.offline_only});
+ if let Some(id)=&preview_binding{active["preview_binding"]=json!(id);}
  replace_pointer(&pointer,&serde_json::to_vec(&active).map_err(|_|bad("activation metadata unavailable"))?).map_err(|_|bad("atomic Tegola activation failed"))?;
- lock.pop(&k);drop(lock);
- // Ensure the exact saved snapshot binds the new verified manifest.
- let bound=s.get(&k).await;
+ let snapshot_key=if preview{super::preview_snapshot_key(&k)}else{k.clone()};
+ lock.pop(&snapshot_key);drop(lock);
+ // Bind private previews only in their distinct request scope.
+ let bound=if preview{s.get_partial_preview(&k,preview_binding.as_deref().unwrap_or_default()).await}else{s.get(&k).await};
  if !bound.as_ref().is_ok_and(|bound|super::super::super::tegola_live::status(bound)["available"].as_bool().unwrap_or(false)){
   let mut lock=s.snapshots.lock().await;
   if read_pointer(&pointer).ok().flatten().as_deref()==Some(serde_json::to_vec(&active).unwrap_or_default().as_slice()){
    if let Some(old)=original{let _=replace_pointer(&pointer,&old);}else{let _=std::fs::remove_file(&pointer);}
-   lock.pop(&k);
+   lock.pop(&snapshot_key);
   }
-  drop(lock);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}
+  drop(lock);if started&&!preview{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}
   return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE,"Tegola generation binding failed; previous pointer restored".into()))
  }
- if let Some(old)=old_map.filter(|m|m!=&b.map){tokio::spawn(retire(k.clone(),old,pointer));}
+ if !preview{if let Some(old)=old_map.filter(|m|m!=&b.map){tokio::spawn(retire(k.clone(),old,pointer));}}
+ if preview{return Ok(no_store(Json(json!({"active":false,"preview_active":true,"preview_binding":preview_binding,"partial":true,"style_revision":r.revision,"data_revision":b.data_revision,"map":b.map,"issues":summary["issues"],"probe_fault":probe_fault,"maplibre_style_compatible":false})).into_response()))}
  Ok(no_store(Json(json!({"active":true,"quantized_preview":true,"map":b.map,"data_revision":b.data_revision,"style_revision":r.revision,
   "logical_region_zoom":14,"physical_maxzoom":r.cache_maxzoom,"readiness":{"anchor":[tile.z,tile.x,tile.y],"bytes":bytes,"sha256":digest},"offline_only":r.offline_only,
   "whole_region_cached":false,"maplibre_style_compatible":summary["maplibre_style_compatible"]})).into_response()))

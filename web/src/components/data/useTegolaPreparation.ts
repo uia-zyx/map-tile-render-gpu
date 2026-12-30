@@ -2,8 +2,8 @@ import {useEffect,useRef,useState} from 'react';
 import {postJson} from '../../api/client';
 import type {Health} from '../../domain/types';
 export type TegolaIssue={id:string;reason:string};
-export type TegolaPlan={compile_ready:boolean;maplibre_style_compatible:boolean;query_groups:number;issues:TegolaIssue[];maplibre_unsupported:TegolaIssue[];native_fidelity_issues:TegolaIssue[]};
-type Input={prefix:string;revision:string|null;health:Health|null;dirty:boolean;busy:boolean;onChanged:(compatible:boolean)=>void};
+export type TegolaPlan={compile_ready:boolean;partial_preview_ready?:boolean;maplibre_style_compatible:boolean;query_groups:number;issues:TegolaIssue[];maplibre_unsupported:TegolaIssue[];native_fidelity_issues:TegolaIssue[]};
+type Input={prefix:string;revision:string|null;health:Health|null;dirty:boolean;busy:boolean;onChanged:(compatible:boolean)=>void;onPartial?:(binding:string,issues:TegolaIssue[])=>void};
 export const nativePlanCompatible=(plan:TegolaPlan|null)=>!!plan?.compile_ready&&Array.isArray(plan.issues)&&plan.issues.length===0&&Array.isArray(plan.native_fidelity_issues)&&!plan.native_fidelity_issues.some(i=>i.reason!=='exact_point_coordinate_preview');
 export function useTegolaPreparation(input:Input){
  const [cap,setCap]=useState(14),[planned,setPlanned]=useState<{key:string;value:TegolaPlan}|null>(null),[phase,setPhase]=useState<'planning'|'activating'|null>(null),[error,setError]=useState('');
@@ -18,7 +18,7 @@ export function useTegolaPreparation(input:Input){
  useEffect(()=>{if(state?.available&&[14,18,22].includes(state.maxzoom??0))setCap(state.maxzoom!);},[state?.available,state?.maxzoom]);
  function unchanged(start:Input){const n=latest.current;return n.prefix===start.prefix&&n.revision===start.revision&&!n.dirty&&!n.busy&&n.health?.public_viewer!==true;}
  async function run(mode:'plan'|'prepare'|'activate'){
-  if(action.current||!canPlan||(mode!=='plan'&&!canPrepare)||(mode==='activate'&&!nativePlanCompatible(plan)))return;
+  if(action.current||!canPlan||(mode!=='plan'&&!canPrepare)||(mode==='activate'&&!nativePlanCompatible(plan)&&!plan?.partial_preview_ready))return;
   const start=latest.current,ctrl=new AbortController();action.current=ctrl;setError('');
   try{
    let p=plan;
@@ -29,14 +29,31 @@ export function useTegolaPreparation(input:Input){
     if(typeof p.compile_ready!=='boolean'||typeof p.maplibre_style_compatible!=='boolean'||![p.issues,p.maplibre_unsupported,p.native_fidelity_issues].every(Array.isArray))throw Error('Invalid Tegola plan');
     setPlanned({key:planKey,value:p});
    }
-   if(mode==='plan'||!nativePlanCompatible(p)||ctrl.signal.aborted||!unchanged(start)||latest.current.health?.tegola_cache?.activation_enabled!==true)return;
+   if(mode==='plan'||!nativePlanCompatible(p)&&!p?.partial_preview_ready||ctrl.signal.aborted||!unchanged(start)||latest.current.health?.tegola_cache?.activation_enabled!==true)return;
    setPhase('activating');
-   const result=await postJson<{active:boolean;style_revision:string;maplibre_style_compatible:boolean}>(start.prefix+'/tegola/activate',{revision:start.revision,cache_maxzoom:cap,allow_quantized_preview:true,offline_only:false},ctrl.signal);
-   if(ctrl.signal.aborted)return;
-   if(!result.active||result.style_revision!==start.revision||typeof result.maplibre_style_compatible!=='boolean')throw Error('Tegola activation not confirmed');
+   const body={revision:start.revision,cache_maxzoom:cap,allow_quantized_preview:true,offline_only:false};
+   // A compiled subset may only bind the private operator preview. If a
+   // full, otherwise compatible plan fails its actual readiness probe, the
+   // private endpoint may also diagnose the typed source-local runtime fault.
+   const activate=async(operator_partial_preview:boolean)=>{
+    const response=await fetch(start.prefix+'/tegola/activate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,operator_partial_preview}),signal:ctrl.signal,cache:'no-store'});
+    const data=await response.json().catch(()=>null);
+    if(!response.ok){
+     if(!operator_partial_preview&&response.status===422&&data?.code==='tegola_activation_readiness')return null;
+     throw Error('HTTP '+response.status+(typeof data?.error==='string'?' · '+data.error.slice(0,180):''));
+    }
+    return data as {active:boolean;style_revision:string;maplibre_style_compatible:boolean;preview_active?:boolean;preview_binding?:string;issues?:TegolaIssue[]};
+   };
+   let result=await activate(!!p?.partial_preview_ready&&!nativePlanCompatible(p));
+   if(result===null&&!ctrl.signal.aborted&&unchanged(start))result=await activate(true);
+   if(ctrl.signal.aborted||!unchanged(start))return;
+   if(result?.preview_active===true&&result.active===false&&result.style_revision===start.revision&&typeof result.preview_binding==='string'&&/^[0-9a-f]{64}$/.test(result.preview_binding)&&Array.isArray(result.issues)){
+    latest.current.onPartial?.(result.preview_binding,result.issues);return;
+   }
+   if(!result?.active||result.style_revision!==start.revision||typeof result.maplibre_style_compatible!=='boolean')throw Error('Tegola activation not confirmed');
    latest.current.onChanged(result.maplibre_style_compatible);
   }catch(e){if(!ctrl.signal.aborted)setError(String(e));}finally{if(action.current===ctrl){action.current=null;setPhase(null);}}
  }
- return {cap,setCap,plan,phase,error,canPlan,canPrepare,canActivate:canPrepare&&nativePlanCompatible(plan),check:()=>run('plan'),prepare:()=>run('prepare'),activate:()=>run('activate')};
+ return {cap,setCap,plan,phase,error,canPlan,canPrepare,canActivate:canPrepare&&(nativePlanCompatible(plan)||plan?.partial_preview_ready===true),check:()=>run('plan'),prepare:()=>run('prepare'),activate:()=>run('activate')};
 }
 export type TegolaPreparation=ReturnType<typeof useTegolaPreparation>;

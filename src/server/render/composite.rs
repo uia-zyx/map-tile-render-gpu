@@ -93,6 +93,7 @@ pub(super) struct CompositePreview {
     #[serde(default)] recover_sources:bool,
     #[serde(default)] fresh:bool,
 }
+impl CompositePreview{pub(super) fn is_operator_partial_preview(&self)->bool{self.recover_sources&&!self.fresh}}
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreviewLayer {
@@ -166,7 +167,7 @@ enum PendingSource{
     Omitted{idx:usize,kind:SourceFailureKind,source_idx:usize},
 }
 fn layer_issue(s:&Shared,idx:usize,source_idx:usize,kind:SourceFailureKind)->diagnostics::LayerIssue{
-    diagnostics::LayerIssue{layer_id:s.layers[idx].cfg.id.clone(),source_alias:s.layers[source_idx].catalog_leaf.as_ref().map(|b|b.source_id().to_owned()),code:kind,mask_source_id:(source_idx!=idx).then(||s.layers[source_idx].cfg.id.clone())}
+    diagnostics::LayerIssue{layer_id:s.layers[idx].cfg.id.clone(),source_alias:s.layers[source_idx].catalog_leaf.as_ref().map(|b|b.source_id().to_owned()),code:kind,mask_source_id:(source_idx!=idx).then(||s.layers[source_idx].cfg.id.clone()),reason:s.tegola.as_ref().and_then(|rt|rt.omitted_reason(idx).or_else(||rt.omitted_reason(source_idx))).map(str::to_owned)}
 }
 struct Prepared {
     id: String,
@@ -551,7 +552,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
         }
     }
     if let (Some(memo),Some(runtime))=(&memo,&s.tegola){
-        let styles=requests.iter().map(|(idx,_)|(*idx,overrides.get(idx).and_then(|v|v.style.as_ref()).unwrap_or(&s.layers[*idx].cfg.style)));
+        let styles=requests.iter().filter(|(idx,_)|runtime.omitted_reason(*idx).is_none()).map(|(idx,_)|(*idx,overrides.get(idx).and_then(|v|v.style.as_ref()).unwrap_or(&s.layers[*idx].cfg.style)));
         runtime.plan_composite_groups(s,tile,styles,memo.tegola_memo());
     }
     // Compatible catalog-bound visible layers can share a native spatial
@@ -587,6 +588,14 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
             let meta_guard=meta_guard.clone();let memo=memo.clone();let group=group_batches.get(&idx).cloned();
             async move {
             let layer = &s.layers[idx];
+            if let Some(rt)=&s.tegola{
+                if let Some(reason)=rt.omitted_reason(idx){
+                    if !recovery.enabled{return Err(bad("operator partial generation requires explicit recovery"));}
+                    let source_idx=layer.cfg.style.spatial_mask.as_ref().and_then(|mask|mask.sources.iter().find_map(|source|s.ids.get(&source.layer_id).copied().filter(|i|rt.omitted_reason(*i).is_some()))).unwrap_or(idx);
+                    let kind=super::tegola_live::omission_failure(rt.omitted_reason(source_idx).unwrap_or(reason));
+                    return Ok(PendingSource::Omitted{idx,kind,source_idx});
+                }
+            }
             let draft = overrides.get(&idx);
             let style = draft
                 .and_then(|v| v.style.clone())

@@ -1,7 +1,7 @@
 /** Bounded, structured diagnostic receipts, never render raw driver text. */
 export const failureCodes=['connection_unavailable','query_timeout','missing_relation','invalid_filter','feature_budget','tegola_source_invalid','tegola_coverage','tegola_style','tegola_permission_denied','raster_unavailable','raster_empty','raster_timeout','raster_bands_unavailable'] as const;
 export type SourceFailureCode=typeof failureCodes[number];
-export type LayerIssue={layer_id:string;source_alias:string|null;code:SourceFailureCode;mask_source_id:string|null};
+export type LayerIssue={layer_id:string;source_alias:string|null;code:SourceFailureCode;mask_source_id:string|null;reason?:string};
 export type DiagnosticReport={tile:{z:number;x:number;y:number};requested:number;rendered:number;issues:LayerIssue[];all_failed:boolean};
 export type TileDiagnostic={receipt?:DiagnosticReport,observed:number;zoom?:number};
 export const DIAGNOSTIC_TTL=60_000,MAX_DIAGNOSTIC_TILES=128;
@@ -12,7 +12,7 @@ export function parseDiagnosticReport(raw:unknown,knownLayers:readonly string[])
  if(!raw||typeof raw!=='object')return null;const p=raw as Record<string,unknown>,tile=p.tile as Record<string,unknown>|null;
  if(!tile||!count(tile.z,22)||!count(tile.x,2**tile.z-1)||!count(tile.y,2**tile.z-1)||!count(p.requested,128)||p.requested<1||!count(p.rendered,128)||!Array.isArray(p.issues)||p.issues.length===0||p.rendered+p.issues.length!==p.requested||p.all_failed!==(p.rendered===0))return null;
  const known=new Set(knownLayers),seen=new Set<string>(),issues:LayerIssue[]=[];
- for(const row of p.issues){if(!row||typeof row!=='object'||!id(row.layer_id)||!known.has(row.layer_id)||seen.has(row.layer_id)||!failureCodes.includes(row.code)||!(row.source_alias===null||id(row.source_alias))||!(row.mask_source_id===null||id(row.mask_source_id)&&known.has(row.mask_source_id)))return null;seen.add(row.layer_id);issues.push({layer_id:row.layer_id,source_alias:row.source_alias,code:row.code,mask_source_id:row.mask_source_id});}
+ for(const row of p.issues){if(!row||typeof row!=='object'||!id(row.layer_id)||!known.has(row.layer_id)||seen.has(row.layer_id)||!failureCodes.includes(row.code)||!(row.source_alias===null||id(row.source_alias))||!(row.mask_source_id===null||id(row.mask_source_id)&&known.has(row.mask_source_id))||!(row.reason===undefined||id(row.reason)))return null;seen.add(row.layer_id);issues.push({layer_id:row.layer_id,source_alias:row.source_alias,code:row.code,mask_source_id:row.mask_source_id,...(row.reason===undefined?{}:{reason:row.reason})});}
  return {tile:{z:tile.z,x:tile.x,y:tile.y},requested:p.requested,rendered:p.rendered,issues,all_failed:p.all_failed};
 }
 export type DiagnosticMap=ReadonlyMap<string,TileDiagnostic>;
@@ -50,7 +50,7 @@ export function summarizeDiagnostics(reports:DiagnosticMap,active:readonly strin
   if(zoom!==undefined&&tileZoom!==undefined&&zoom!==tileZoom)continue;
   if(!receipt){partialTiles++;unknownTiles++;if(now-observed>=DIAGNOSTIC_TTL)expiredTiles++;continue;}
   const issues=receipt.issues.filter(i=>known.has(i.layer_id));if(!issues.length)continue;partialTiles++;if(now-observed>=DIAGNOSTIC_TTL)expiredTiles++;if(receipt.all_failed)allFailedTiles++;
-  for(const issue of issues){const list=layers.get(issue.layer_id)??[];if(!list.some(i=>i.code===issue.code&&i.source_alias===issue.source_alias&&i.mask_source_id===issue.mask_source_id))list.push(issue);layers.set(issue.layer_id,list);}
+  for(const issue of issues){const list=layers.get(issue.layer_id)??[];if(!list.some(i=>i.code===issue.code&&i.source_alias===issue.source_alias&&i.mask_source_id===issue.mask_source_id&&i.reason===issue.reason))list.push(issue);layers.set(issue.layer_id,list);}
  }
  return {layers,partialTiles,allFailedTiles,unknownTiles,expiredTiles};
 }

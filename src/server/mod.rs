@@ -292,7 +292,7 @@ impl ApiErrorData {
     }
     fn with_omissions(mut self,issues:Vec<diagnostics::LayerIssue>)->Self{
         // Already filtered configured identifiers; never attach SQL or source paths.
-        if !issues.is_empty() && issues.len()<=128 && issues.iter().all(|i|diagnostics::valid_id(&i.layer_id) && i.source_alias.as_ref().is_none_or(|v|diagnostics::valid_id(v)) && i.mask_source_id.as_ref().is_none_or(|v|diagnostics::valid_id(v))){self.detail().omitted_sources=issues;}
+        if !issues.is_empty() && issues.len()<=128 && issues.iter().all(|i|diagnostics::valid_id(&i.layer_id) && i.source_alias.as_ref().is_none_or(|v|diagnostics::valid_id(v)) && i.mask_source_id.as_ref().is_none_or(|v|diagnostics::valid_id(v))&&i.reason.as_ref().is_none_or(|v|diagnostics::valid_id(v))){self.detail().omitted_sources=issues;}
         self
     }
 }

@@ -1,4 +1,10 @@
 export default {
+ 'Ошибки исключают полную публикацию. Исправные слои доступны в частичном просмотре.':'Failures block complete publishing. Healthy layers are available in partial preview.',
+ 'Показать исправные слои':'Show healthy layers',
+ 'Частичный просмотр Tegola':'Tegola partial preview',
+ 'Частичный просмотр нельзя публиковать или экспортировать.':'Partial previews cannot be published or exported.',
+ 'Исправные слои остаются на карте. Частичный просмотр нельзя публиковать или экспортировать.':'Healthy layers remain on the map. Partial previews cannot be published or exported.',
+ 'Повторить проверку':'Check again',
  'Метаданные источника не получены вовремя. Повторите проверку.':'Source metadata timed out. Check again.',
  'Тип геометрии или метаданные источника не поддерживаются.':'Source geometry type or metadata is unsupported.',
  'Метаданные источника не удалось проверить.':'Source metadata could not be verified.',

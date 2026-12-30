@@ -551,7 +551,32 @@ fn bind_disk_tiles(app:&mut Shared,draft:&ProjectDraft,revision:Option<&str>){
     }
     super::tegola_live::bind(app,revision);
 }
+fn preview_snapshot_key(key:&str)->String{format!("partial-preview:{key}")}
 impl Projects {
+    async fn get_partial_preview(&self,key:&str,binding:&str)->ApiResult<Shared>{
+        slug(key)?;
+        if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"operator partial preview disabled".into()));}
+        if binding.len()!=64||!binding.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')){return Err(bad("operator preview binding required"));}
+        let revision=self.store.active_revision(key).map_err(fail)?.ok_or_else(unknown)?;
+        let cache_key=preview_snapshot_key(key);
+        let mut cache=self.snapshots.lock().await;
+        if let Some(app)=cache.get(&cache_key){
+            if app.tegola.as_ref().is_some_and(|rt|rt.preview_binding()==Some(binding)&&rt.style_revision()==revision&&rt.verify(app).is_ok()){return Ok(app.clone())}
+        }
+        cache.pop(&cache_key);
+        let base=self.base.clone();let store=self.store.clone();let k=key.to_owned();let budget=self.cache_budget.clone();let expected=binding.to_owned();
+        let app=tokio::task::spawn_blocking(move||{
+            let(draft,current)=store.read_active_revision(&k).map_err(fail)?.ok_or_else(unknown)?;
+            if current.as_deref()!=Some(revision.as_str()){return Err(revision_conflict());}
+            let mut app=build(&base,&store,&k,&draft,budget).map_err(fail)?;
+            // No persistent finished tile cache binding. The same verified
+            // Tegola physical generation supplies only this private view.
+            super::tegola_live::bind_preview(&mut app,current.as_deref()).map_err(|_|revision_conflict())?;
+            if !app.tegola.as_ref().is_some_and(|rt|rt.preview_binding()==Some(expected.as_str())){return Err(revision_conflict());}
+            Ok::<_,ApiError>(app)
+        }).await.map_err(|e|fail(e.into()))??;
+        cache.put(cache_key,app.clone());Ok(app)
+    }
     async fn get(&self, key: &str) -> ApiResult<Shared> {
         slug(key)?;
         if !self.store.enabled() {
@@ -1096,6 +1121,25 @@ async fn scoped_composite_preview(
         composite::composite_preview(State(s.get(&k).await?), AxPath((z, x, y)), req).await?,
     ))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialPreviewQuery {binding:String}
+async fn scoped_partial_preview(
+ State(s):State<Service>,AxPath((k,z,x,y)):AxPath<(String,u8,u32,String)>,Query(q):Query<PartialPreviewQuery>,
+ req:Result<Json<composite::CompositePreview>,axum::extract::rejection::JsonRejection>,
+)->ApiResult<Response>{
+ let Json(req)=req.map_err(|e|ApiError(e.status(),"invalid operator preview body".into()))?;
+ if !req.is_operator_partial_preview(){return Err(bad("operator partial preview requires explicit recovery without SQL refresh"));}
+ let app=s.get_partial_preview(&k,&q.binding).await?;
+ let revision=app.tegola.as_ref().ok_or_else(unavailable)?.style_revision().to_owned();
+ let mut response=composite::composite_preview(State(app),AxPath((z,x,y)),Ok(Json(req))).await?;
+ if s.store.active_revision(&k).map_err(fail)?.as_deref()!=Some(revision.as_str()){return Err(revision_conflict());}
+ response.headers_mut().insert("x-map-preview",header::HeaderValue::from_static("partial"));
+ Ok(no_store(response))
+}
+async fn scoped_partial_receipt(State(s):State<Service>,AxPath((k,receipt)):AxPath<(String,String)>,Query(q):Query<PartialPreviewQuery>)->ApiResult<Response>{
+ diagnostics::receipt(s.get_partial_preview(&k,&q.binding).await?,receipt).await
+}
 async fn scoped_receipt(State(s):State<Service>,AxPath((k,receipt)):AxPath<(String,String)>)->ApiResult<Response>{diagnostics::receipt(s.get(&k).await?,receipt).await}
 async fn scoped_attributes(State(s):State<Service>,AxPath((k,id)):AxPath<(String,String)>,Query(q):Query<inspector::Page>)->ApiResult<Response>{inspector::page(s.get(&k).await?,id,q).await}
 async fn scoped_wms_projections(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Json<Value>>{
@@ -1417,7 +1461,7 @@ pub(super) async fn seed_tegola_example(store:ProjectStore,base:Shared)->Option<
             let draft=tegola_example_draft(&service.base).map_err(|_|example_stage_failure("draft_profile","invalid_configured_profile"))?;let value=service.activate(key,draft.clone(),true,None).await.map_err(|e|example_api_failure("project_save",e))?;
             let revision=value["revision"].as_str().context("example project revision unavailable")?.to_owned();
             let probe=tegola_example_probe(draft.view.as_ref().context("example viewport")?)?;
-            let request=tegola_compile::manager::ActivateRequest{revision:revision.clone(),cache_maxzoom:22,probe:Some([u32::from(probe.z),probe.x,probe.y]),allow_quantized_preview:true,offline_only:false};
+            let request=tegola_compile::manager::ActivateRequest{revision:revision.clone(),cache_maxzoom:22,probe:Some([u32::from(probe.z),probe.x,probe.y]),allow_quantized_preview:true,offline_only:false,operator_partial_preview:false};
             let response=tegola_compile::manager::activate(State(service.clone()),AxPath(key.into()),Json(request)).await.map_err(|e|example_api_failure("vector_activation",e))?;
             if !response.status().is_success(){return Err(example_status_failure("vector_activation",response.status()));}
             (draft,revision)
@@ -1526,6 +1570,8 @@ pub(super) fn router_with_default(store:ProjectStore,base:Shared,default_project
         .route("/api/projects/{slug}/tegola/plan",post(tegola_compile::plan).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects/{slug}/tegola/prepare",post(tegola_compile::prepare).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects/{slug}/tegola/activate",post(tegola_compile::manager::activate).layer(DefaultBodyLimit::max(2048)))
+        .route("/api/projects/{slug}/tegola/preview/composite/{z}/{x}/{y}",post(scoped_partial_preview).layer(DefaultBodyLimit::max(256*1024)))
+        .route("/api/projects/{slug}/tegola/preview/diagnostics/{receipt}",get(scoped_partial_receipt))
         .route("/api/projects/{slug}/tegola/tiles/{z}/{x}/{y}",get(scoped_tegola_tile))
         .route("/api/projects/{slug}/tegola/style.json",get(scoped_tegola_style))
         .route("/api/projects/{slug}/tegola/tilejson.json",get(scoped_tegola_tilejson))

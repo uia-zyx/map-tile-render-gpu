@@ -42,6 +42,7 @@ CREATE INDEX ON {schema}.planet_osm_polygon USING gist(way);CREATE INDEX ON {sch
 GRANT USAGE ON SCHEMA {schema} TO map_reader;GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO map_reader;
 CREATE SCHEMA {external_schema};
 CREATE TABLE {external_schema}.healthy (geom geometry(Polygon,3857) NOT NULL);
+INSERT INTO {external_schema}.healthy SELECT ST_TileEnvelope({z},{x},{y});
 CREATE TABLE {external_schema}.denied (geom geometry(Polygon,3857) NOT NULL);
 CREATE TABLE {external_schema}.wrong_dimension (geom geometry(PointZ,3857) NOT NULL);
 GRANT USAGE ON SCHEMA {external_schema} TO map_reader;
@@ -96,24 +97,46 @@ try:
     external='/api/projects/layer-preflight-external'
     js(external,{'title':'External source preflight','clone_configured':False},'POST')
     external_ids=('healthy','missing','denied','wrong_dimension')
-    ext_draft={'title':'External source preflight','sources':[{'kind':'catalog','id':k,'source_id':'external','table_id':k} for k in external_ids],'nodes':[
+    lon=(x+.5)/(2**z)*360-180;lat=math.degrees(math.atan(math.sinh(math.pi*(1-2*(y+.5)/(2**z)))))
+    ext_draft={'title':'External source preflight','view':{'lon':lon,'lat':lat,'zoom':z},'sources':[{'kind':'catalog','id':k,'source_id':'external','table_id':k} for k in external_ids],'nodes':[
      {'kind':'layer','id':k,'title':k,'source_id':k,'style':{**base_style,'fill':[0,1,1,1]},'min_zoom':0,'max_zoom':22} for k in external_ids]}
     ext_rev=js(external,ext_draft,'PUT')['revision']
     ext_request={'revision':ext_rev,'cache_maxzoom':22}
     ext_count=count();ext_plan=js(external+'/tegola/plan',ext_request,'POST')
     ext_issues={v['id']:v['reason'] for v in ext_plan['issues']}
-    assert not ext_plan['compile_ready'] and ext_plan['query_groups']==1 and ext_plan['postgis_leaves']==4,ext_plan
+    assert not ext_plan['compile_ready'] and ext_plan['partial_preview_ready'] and ext_plan['query_groups']==1 and ext_plan['postgis_leaves']==4,ext_plan
     assert ext_issues=={'missing':'catalog_relation_or_geometry_missing','denied':'catalog_permission_denied','wrong_dimension':'unsupported_crs_dimension_or_geometry'},ext_issues
     st,h,raw=call(external+'/tegola/prepare',ext_request,'POST')
     assert st==422 and json.loads(raw)['issues']==ext_plan['issues'] and count()==ext_count,(st,raw[:1000])
     assert not (root/'export'/'layer-preflight-external'/'active.json').exists()
     print('TEGOLA_LAYER_PREFLIGHT_ACTUAL_PASS healthy plan, missing relation, denied read role, unsupported 3D geometry; no MVT SQL, strict activation blocked',flush=True)
+    activate={**ext_request,'probe':[z,x,y],'allow_quantized_preview':True}
+    assert call(external+'/tegola/activate',activate,'POST')[0]==422
+    ext_partial=js(external+'/tegola/activate',{**activate,'operator_partial_preview':True},'POST')
+    assert not ext_partial['active'] and ext_partial['preview_active'] and ext_partial['partial'] and ext_partial['issues']==ext_plan['issues'],ext_partial
+    assert not js(external+'/tegola/status')['available'],'private preview must never appear as complete public generation'
+    assert not (root/'export'/'layer-preflight-external'/'active.json').exists()
+    preview_query='?'+urlencode({'binding':ext_partial['preview_binding']})
+    preview_url=external+f'/tegola/preview/composite/{z}/{x}/{y}.png'+preview_query
+    all_layers={'layers':[{'id':k} for k in external_ids],'renderer':'cpu','recover_sources':True}
+    after_prepare=count();assert after_prepare==ext_count+1,'only the healthy query is materialized'
+    st,h,raw=call(preview_url,all_layers,'POST')
+    assert st==200 and h.get('X-Map-Preview')=='partial' and h.get('X-Map-Partial')=='true',(st,raw[:1000])
+    ext_receipt=js(external+'/tegola/preview/diagnostics/'+h['X-Map-Diagnostic']+preview_query)
+    assert ext_receipt['requested']==4 and ext_receipt['rendered']==1 and {i['layer_id']:i['reason'] for i in ext_receipt['issues']}==ext_issues,ext_receipt
+    st,h,good_raw=call(preview_url,{**all_layers,'layers':[{'id':'healthy'}]},'POST')
+    assert st==200 and h.get('X-Map-Preview')=='partial' and h.get('X-Map-Partial')!='true'
+    assert Image.open(io.BytesIO(raw)).convert('RGBA').tobytes()==Image.open(io.BytesIO(good_raw)).convert('RGBA').tobytes()
+    assert Image.open(io.BytesIO(good_raw)).convert('RGBA').getpixel((128,128))[:3]==(0,255,255)
+    assert count()==after_prepare,'omitted layers must never perform SQL'
+    assert call(preview_url,{**all_layers,'recover_sources':False},'POST')[0]==400
+    assert call(external+f'/tegola/tiles/{z}/{x}/{y}.pbf?map='+ext_partial['map']+'&rev='+ext_rev)[0]!=200
+    print('TEGOLA_OPERATOR_PARTIAL_COMPILE_PREVIEW_PASS all healthy pixels exact, three precise layer omissions, no SQL fallback, no production active pointer or PBF',flush=True)
     def layer(id,source,cat,style,lo,hi,visible=True):
      return {'kind':'layer','id':id,'title':id,'source_id':source,'style':style,'min_zoom':lo,'max_zoom':hi,'visible':visible,'filter':{'op':'eq','column':'category','value':cat}}
     mask={'sources':[{'layer_id':'landuse','operation':'include','filter':{'field':'tags.map:quarter_class','op':'in','values':['noncombustible','urban_type']},'min_zoom':10,'max_zoom':22},{'layer_id':'rural','operation':'exclude','filter':{'field':'tags.place','op':'in','values':['village','hamlet']},'min_zoom':10,'max_zoom':22}],'inside_stroke':[1,1,1,1]}
     road={**base_style,'stroke':[1,0,0,1],'width':6,'spatial_mask':mask}
     point={**base_style,'point':[0,0,1,1],'radius':4,'label':{'field':'name','size':14,'placement':'point','min_zoom':14,'max_zoom':22}}
-    lon=(x+.5)/(2**z)*360-180;lat=math.degrees(math.atan(math.sinh(math.pi*(1-2*(y+.5)/(2**z)))))
     draft={'title':'Grouped native masks','view':{'lon':lon,'lat':lat,'zoom':z},'sources':[{'kind':'catalog','id':k,'source_id':'regional','table_id':k} for k in ('point','line','polygon')],'nodes':[
      layer('landuse','polygon','urban',base_style,14,22,False),
      layer('rural','polygon','rural',base_style,14,22,False),
@@ -246,9 +269,34 @@ try:
         assert panel.get_by_text('Маска недоступна:',exact=False).count()>0
         page.screenshot(path=str(OUT/f'tegola-partial-layer-{width}.png'))
         page.close()
+       # Normal one-click preparation of a saved project that cannot fully
+       # compile automatically displays the private healthy-layer preview.
+       # No special operator API step or separate project is needed.
+       for width,height in ((1280,900),(390,844)):
+        page=browser.new_page(viewport={'width':width,'height':height});urls=[]
+        page.on('request',lambda r:urls.append(r.url));page.goto(base+'/studio?project=layer-preflight-external&lang=ru')
+        page.locator('#health[data-status=ok]').wait_for(state='attached')
+        page.locator('.tegola-map-preparation').get_by_role('button',name='Подготовить кеш Tegola').click()
+        banner=page.get_by_role('status',name='Частичный просмотр Tegola')
+        banner.wait_for(timeout=120000)
+        assert page.get_by_role('button',name='PBF + JSON',exact=True).is_disabled()
+        banner.get_by_text('Ошибки подготовки',exact=False).click()
+        assert banner.get_by_text('catalog_permission_denied',exact=False).count()>0
+        page.wait_for_function("document.querySelector('[aria-label=\"Ошибки отрисовки\"]')!==null",timeout=120000)
+        assert any('/tegola/preview/composite/' in u for u in urls),urls
+        assert not any('/tegola/tiles/' in u for u in urls)
+        page.screenshot(path=str(OUT/f'tegola-compile-partial-{width}.png'));page.close()
        browser.close()
      finally:broken.write_bytes(proof)
-     print('TEGOLA_PARTIAL_BROWSER_PASS actual desktop and mobile diagnostics with dependent layer omitted',flush=True)
+     print('TEGOLA_PARTIAL_BROWSER_PASS actual desktop and mobile diagnostics with dependent layer omitted and private compiled-subset auto preview',flush=True)
+    # A new saved revision invalidates the previously addressed private
+    # binding, even though its vector bytes remain immutable on disk.
+    ext_draft['title']='External source preflight changed'
+    changed=js(external,ext_draft,'PUT')['revision']
+    assert changed!=ext_rev
+    assert call(preview_url,all_layers,'POST')[0]==409,'stale preview revision remained available'
+    assert not (root/'export'/'layer-preflight-external'/'active.json').exists()
+    print('TEGOLA_OPERATOR_PARTIAL_REVISION_FENCE_PASS stale binding rejected, production untouched',flush=True)
    finally:
     if p.poll() is None:stop(p)
     if sys.exc_info()[0]:print((root/'server.log').read_text()[-16000:],file=sys.stderr)
