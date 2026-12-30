@@ -62,7 +62,7 @@ fn prepare(vertices:&[Vertex], masks:&[Coverage], trace:CudaTrace)->Result<Prepa
         let (bx0,bx1,by0,by1)=(x0/BIN,(x1-1)/BIN,y0/BIN,(y1-1)/BIN);
         total=total.checked_add((bx1-bx0+1)*(by1-by0+1)).ok_or_else(raster_limit)?;
         if total>MAX_TOTAL_REFS{
-            tracing::warn!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,vertices=vertices.len(), masks=masks.len(), refs=total, max_refs=MAX_TOTAL_REFS, "cuda_raster_budget");
+            tracing::debug!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,vertices=vertices.len(), masks=masks.len(), refs=total, max_refs=MAX_TOTAL_REFS, "cuda_raster_budget");
             return Err(raster_limit().into());
         }
         for y in by0..=by1 {for x in bx0..=bx1 {bins[y*BIN+x].push(i as u32);}}
@@ -84,7 +84,7 @@ fn passes(p:&Prepared,trace:CudaTrace)->Result<Vec<SpatialPass>>{
     for bin in 0..BINS {
         let count=(p.offsets[bin+1]-p.offsets[bin]) as usize;
         if count>MAX_REFS {
-            tracing::warn!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,refs=p.refs.len(), bin, bin_refs=count, max_refs=MAX_REFS,"cuda_raster_bin_budget");
+            tracing::debug!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,refs=p.refs.len(), bin, bin_refs=count, max_refs=MAX_REFS,"cuda_raster_bin_budget");
             return Err(raster_limit().into());
         }
         if (p.offsets[bin+1]-p.offsets[start]) as usize>MAX_REFS {
@@ -94,7 +94,7 @@ fn passes(p:&Prepared,trace:CudaTrace)->Result<Vec<SpatialPass>>{
     }
     out.push(SpatialPass{start,end:BINS});
     if out.len()>MAX_PASSES {
-        tracing::warn!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,refs=p.refs.len(), passes=out.len(), max_passes=MAX_PASSES,"cuda_raster_pass_budget");
+        tracing::debug!(target:crate::observability::TARGET,request_id=trace.request_id,tile_z=trace.z,tile_x=trace.x,tile_y=trace.y,refs=p.refs.len(), passes=out.len(), max_passes=MAX_PASSES,"cuda_raster_pass_budget");
         return Err(raster_limit().into());
     }
     Ok(out)
@@ -314,7 +314,9 @@ impl CudaRaster {
         let (p,plan)=match normal{
             Ok(value)=>value,
             Err(error) if error.downcast_ref::<RenderWorkLimit>().is_some_and(|e|matches!(e.0,"cuda_raster_budget"|"cuda_vertex_budget"))=>{
-                let chunks=stream_plan(vertices,masks,trace,false)?;
+                // The unsplit tile already failed the spatial planner. Starting
+                // with its two ordered halves avoids repeating that work.
+                let chunks=stream_plan(vertices,masks,trace,true)?;
                 let refs=chunks.iter().map(|c|c.prepared.refs.len()).sum::<usize>();
                 let pass_count=chunks.iter().map(|c|c.passes.len()).sum::<usize>();
                 stats.refs=Some(refs);stats.passes=Some(pass_count);

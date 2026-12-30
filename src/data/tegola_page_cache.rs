@@ -208,28 +208,69 @@ impl TegolaProjectCache{
     pub async fn acquire_paged_group_selection<F,Fut,Lease>(&self,target:Tile,group:&str,selection:OriginalPageSelection,cold_prepare:F)->Result<ValidatedMvtTile>
     where F:FnOnce()->Fut+Send+'static,Fut:std::future::Future<Output=Result<Lease>>+Send+'static,Lease:Send+'static{
         if let Some(tile)=self.read_ready_paged_group_selection_async(target,group,selection.clone()).await?{WARM_HITS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);return Ok(tile)}
-        let anchor=self.anchor(target)?;let local=self.clone();let group=group.to_owned();let lock=page_lock((self.root.clone(),self.map.clone(),anchor,group.clone()))?;
-        let waiting=PAGE_WAITERS.get_or_init(||Arc::new(tokio::sync::Semaphore::new(64))).clone().try_acquire_owned().context("Tegola cold cache queue full")?;
-        let (tx,rx)=tokio::sync::oneshot::channel();tokio::spawn(async move{
-            let _waiting=waiting;
-            let result=async{
-                let _lock=tokio::time::timeout(Duration::from_secs(30),lock.lock_owned()).await.context("Tegola cold cache queue busy")?;
-                if let Some(tile)=local.read_ready_paged_group_selection_async(anchor,&group,selection.clone()).await?{return Ok(tile)}
-                let _cold=cold_permit().await?;let _lease=cold_prepare().await?;
-                for _ in 0..24{
-                    if let Some(tile)=local.read_ready_paged_group_selection_async(anchor,&group,selection.clone()).await?{return Ok(tile)}
-                    if local.publish_paged_parent(anchor,&group).await?{break;}tokio::time::sleep(Duration::from_millis(250)).await;
+        let anchor=self.anchor(target)?;
+        let key=(self.root.clone(),self.map.clone(),anchor,group.to_owned());
+        let (flight,leader)=join_page_flight(&key)?;
+        if let Some(tx)=leader{
+            let local=self.clone();let group=group.to_owned();let keep=flight.clone();
+            tokio::spawn(async move{
+                let _keep=keep;
+                let result=async{
+                    let _cold=cold_permit().await?;
+                    if local.has_ready_paged_parent_async(anchor,&group).await?{return Ok(());}
+                    let _lease=cold_prepare().await?;
+                    for _ in 0..24{
+                        if local.has_ready_paged_parent_async(anchor,&group).await?{return Ok(());}
+                        if local.publish_paged_parent(anchor,&group).await?{return Ok(());}
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    bail!("original page parent publication incomplete")
+                }.await.map_err(|e|CacheFault::from_error(&e,"original_page_acquire",Some(anchor)));
+                if let Err(fault)=result{
+                    remember_page_failure(key,fault);
                 }
-                local.read_ready_paged_group_selection_async(anchor,&group,selection.clone()).await?.context("original page parent publication incomplete")
-            }.await.map_err(|e:anyhow::Error|CacheFault::at(e,"original_page_acquire",Some(anchor),None));let _=tx.send(result);
-        });rx.await.context("original page leader interrupted")?
+                tx.send_replace(Some(result));
+            });
+        }
+        let mut rx=flight.result.clone();
+        loop{
+            if let Some(result)=*rx.borrow_and_update(){result?;break;}
+            rx.changed().await.context("original page leader interrupted")?;
+        }
+        self.read_ready_paged_group_selection_async(target,group,selection).await?
+            .context("original page parent publication incomplete")
+            .map_err(|e|CacheFault::at(e,"original_page_acquire",Some(anchor),None))
     }
 }
 #[cfg(unix)] type PageFlightKey=(PathBuf,String,Tile,String);
-#[cfg(unix)] static PAGE_LOCKS:OnceLock<std::sync::Mutex<std::collections::HashMap<PageFlightKey,std::sync::Weak<tokio::sync::Mutex<()>>>>>=OnceLock::new();
-#[cfg(unix)] static PAGE_WAITERS:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();
-#[cfg(unix)] fn page_lock(key:PageFlightKey)->Result<Arc<tokio::sync::Mutex<()>>>{
-    let mut locks=PAGE_LOCKS.get_or_init(||std::sync::Mutex::new(std::collections::HashMap::new())).lock().map_err(|_|anyhow::anyhow!("original page coordination unavailable"))?;
-    locks.retain(|_,v|v.strong_count()>0);if let Some(lock)=locks.get(&key).and_then(|v|v.upgrade()){return Ok(lock)}
-    ensure!(locks.len()<MAX_COLD_FLIGHTS,"Tegola cold cache queue full");let lock=Arc::new(tokio::sync::Mutex::new(()));locks.insert(key,Arc::downgrade(&lock));Ok(lock)
+#[cfg(unix)] type PageFlightResult=std::result::Result<(),CacheFault>;
+#[cfg(unix)] type PageFlightSender=tokio::sync::watch::Sender<Option<PageFlightResult>>;
+#[cfg(unix)] struct PageFlight{result:tokio::sync::watch::Receiver<Option<PageFlightResult>>}
+#[cfg(unix)] static PAGE_FLIGHTS:OnceLock<std::sync::Mutex<std::collections::HashMap<PageFlightKey,std::sync::Weak<PageFlight>>>>=OnceLock::new();
+#[cfg(unix)] type PageFailures=lru::LruCache<PageFlightKey,(std::time::Instant,CacheFault)>;
+#[cfg(unix)] static PAGE_FAILURES:OnceLock<std::sync::Mutex<PageFailures>>=OnceLock::new();
+#[cfg(unix)] fn remember_page_failure(key:PageFlightKey, fault:CacheFault){
+    if matches!(fault.class,CacheFaultClass::Budget|CacheFaultClass::InvalidData){
+        let failures=PAGE_FAILURES.get_or_init(||std::sync::Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(128).unwrap())));
+        if let Ok(mut failures)=failures.lock(){failures.put(key,(std::time::Instant::now()+Duration::from_secs(30),fault));}
+    }
+}
+#[cfg(unix)] fn join_page_flight(key:&PageFlightKey)->Result<(Arc<PageFlight>,Option<PageFlightSender>)>{
+    let mut flights=PAGE_FLIGHTS.get_or_init(||std::sync::Mutex::new(std::collections::HashMap::new())).lock().map_err(|_|anyhow::anyhow!("original page coordination unavailable"))?;
+    flights.retain(|_,v|v.strong_count()>0);
+    if let Some(flight)=flights.get(key).and_then(|v|v.upgrade()){
+        COLD_JOINED.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        return Ok((flight,None));
+    }
+    if let Some(mut failures)=PAGE_FAILURES.get().and_then(|failures|failures.lock().ok()){
+        if let Some((until,fault))=failures.get(key).copied(){
+            if std::time::Instant::now()<until{return Err(fault.into());}
+            failures.pop(key);
+        }
+    }
+    ensure!(flights.len()<MAX_COLD_FLIGHTS,"Tegola cold cache queue full");
+    let (tx,rx)=tokio::sync::watch::channel(None);
+    let flight=Arc::new(PageFlight{result:rx});
+    flights.insert(key.clone(),Arc::downgrade(&flight));
+    Ok((flight,Some(tx)))
 }

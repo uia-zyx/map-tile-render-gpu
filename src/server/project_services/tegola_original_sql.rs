@@ -32,7 +32,9 @@ pub(super) fn original_geometry_sql_profile(table:&str,geometry:&str,projected_g
 /// The ordinary 1 MiB weighted packing target grows only as required by a
 /// complete parent's estimated weight, within a 4 MiB target ceiling. This
 /// is planning, not admission: the producer still enforces the unchanged
-/// compressed/expanded per-page and complete-parent limits.
+/// compressed/expanded per-page and complete-parent limits. Features above
+/// the ordinary decoded allowance get their own page, with the original WKB
+/// and attributes still reconstructed as one feature.
 pub(super) fn original_page_sql(table:&str,geometry:&str,projected_geometry:&str,fields:&[(String,String)],predicate:Option<&str>,max_feature_bytes:usize,halo_px:u32)->String{
  let selected=fields.iter().map(|(expr,alias)|format!(", {expr} AS {alias}")).collect::<String>();
  let projected=fields.iter().map(|(_,alias)|format!(", CASE WHEN i=0 THEN p.{alias} END AS {alias}")).collect::<String>();
@@ -44,7 +46,7 @@ pub(super) fn original_page_sql(table:&str,geometry:&str,projected_geometry:&str
  weighted AS MATERIALIZED(SELECT raw.*,octet_length(__rms_wkb) AS __rms_bytes,sha256(__rms_wkb) AS __rms_sha,(octet_length(__rms_wkb)+1399)/1400 AS __rms_chunks,COALESCE(2*octet_length(__rms_wkb)+256*((octet_length(__rms_wkb)+1399)/1400)+512,512){attr_cost} AS __rms_cost FROM raw), \
  packing AS MATERIALIZED(SELECT GREATEST(1048576::bigint,LEAST(4194304::bigint,ceil(COALESCE(sum(__rms_cost),0)/120.0)::bigint)) AS target FROM weighted), \
  buckets AS MATERIALIZED(SELECT weighted.*,COALESCE(sum(__rms_cost) OVER (ORDER BY __rms_x,__rms_y,__rms_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0)/packing.target AS __rms_bucket FROM weighted CROSS JOIN packing), \
- paged AS MATERIALIZED(SELECT buckets.*,dense_rank() OVER(ORDER BY __rms_bucket)-1 AS page FROM buckets), \
+ paged AS MATERIALIZED(SELECT buckets.*,dense_rank() OVER(ORDER BY __rms_bucket,CASE WHEN __rms_bytes>1048576 THEN __rms_id END NULLS FIRST)-1 AS page FROM buckets), \
  packets AS(SELECT page,ST_AsMVTGeom(ST_Centroid(b.tile),b.tile,4096,1024,false) AS geom,'rmsw1:'||replace(encode(decode(md5(p.__rms_id),'hex')||int4send(i)||int4send(p.__rms_chunks)||int4send(p.__rms_bytes)||p.__rms_sha||substring(p.__rms_wkb FROM 1+i*1400 FOR 1400),'base64'),chr(10),'') AS \"__rms_full_geometry\"{projected} FROM paged p CROSS JOIN bounds b CROSS JOIN LATERAL generate_series(0,p.__rms_chunks-1) i WHERE p.__rms_bytes BETWEEN 1 AND {max_feature_bytes}), \
  page_mvt AS MATERIALIZED(SELECT p.page,ST_AsMVT(q,$4::text,4096,'geom') pbf FROM packets p CROSS JOIN LATERAL (SELECT p.geom,p.\"__rms_full_geometry\"{values}) q GROUP BY p.page), \
  page_bounds AS MATERIALIZED(SELECT page,count(*) features,COALESCE(sum(__rms_bytes),0)::bigint wkb_bytes,ST_Extent(__rms_original) bbox,coalesce(bool_and(__rms_bytes BETWEEN 1 AND {max_feature_bytes}),false) AND count(__rms_bytes)=count(*) valid FROM paged GROUP BY page) \

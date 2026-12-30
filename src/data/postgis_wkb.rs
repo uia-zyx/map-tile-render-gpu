@@ -123,6 +123,9 @@ pub(crate) const LEGACY_ORIGINAL_FEATURE_WKB:usize=65536;
 /// One complete feature may consume at most the original 8 MiB decoded
 /// admission (8x its WKB); aggregate, wire and vertex limits stay unchanged.
 pub(crate) const MAX_ORIGINAL_FEATURE_WKB:usize=8*1024*1024/8;
+/// A large complete feature can use its own page within existing MVT and
+/// decoded project budgets. Older manifests retain their original admission.
+pub(crate) const PAGED_ORIGINAL_FEATURE_WKB:usize=2*1024*1024;
 fn decode_exact(bytes:&[u8])->Result<(Geometry,usize,usize)>{
     let mut d=Decoder{bytes,at:0,vertices:0,components:0,preserve_precision:true};
     let geometry=Geometry::new(d.shape(1)?);ensure!(d.at==bytes.len(),"WKB trailing bytes");Ok((geometry,d.vertices,d.components))
@@ -139,7 +142,7 @@ fn bbox_min(g:&Geometry)->[f64;2]{
     }lo
 }
 pub(crate) fn assemble_original_packets(anchor:Tile,rows:Vec<geojson::Feature>,packet_estimate:usize,limit:usize,kind:Option<MvtGeometryKind>,feature_limit:usize,exact:bool,mut admit:impl FnMut(usize)->Result<()>)->Result<(geojson::GeoJson,usize,Vec<[u8;16]>,usize)>{
-    ensure!(packet_estimate<=limit&&limit<=MAX_PROJECT_DECODED_BYTES&&matches!(feature_limit,LEGACY_ORIGINAL_FEATURE_WKB|MAX_ORIGINAL_FEATURE_WKB),"original packet admission exceeded");
+    ensure!(packet_estimate<=limit&&limit<=MAX_PROJECT_DECODED_BYTES&&matches!(feature_limit,LEGACY_ORIGINAL_FEATURE_WKB|MAX_ORIGINAL_FEATURE_WKB|PAGED_ORIGINAL_FEATURE_WKB),"original packet admission exceeded");
     let n=(1u64<<anchor.z)as f64;let x=(anchor.x as f64+0.5)/n;let y=(anchor.y as f64+0.5)/n;
     let marker=Value::Point(vec![x*360.-180.,(std::f64::consts::PI*(1.-2.*y)).sinh().atan().to_degrees()]);
     let mut estimated=packet_estimate;let mut groups:BTreeMap<[u8;16],PacketGroup>=BTreeMap::new();

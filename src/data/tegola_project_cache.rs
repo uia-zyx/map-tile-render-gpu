@@ -275,6 +275,7 @@ impl TegolaProjectCache{
                 let feature_limit=match v.get("native_original_wkb_max_bytes"){
                     None=>crate::data::postgis_wkb::LEGACY_ORIGINAL_FEATURE_WKB,
                     Some(n) if n.as_u64()==Some(crate::data::postgis_wkb::MAX_ORIGINAL_FEATURE_WKB as u64)&&decoded_layer_allowance==mvt_decode::MAX_PROJECT_DECODED_BYTES=>crate::data::postgis_wkb::MAX_ORIGINAL_FEATURE_WKB,
+                    Some(n) if n.as_u64()==Some(crate::data::postgis_wkb::PAGED_ORIGINAL_FEATURE_WKB as u64)&&decoded_layer_allowance==mvt_decode::MAX_PROJECT_DECODED_BYTES&&v["native_original_page_profile"]=="rms-pages-v1"=>crate::data::postgis_wkb::PAGED_ORIGINAL_FEATURE_WKB,
                     _=>bail!("unsupported original geometry maximum feature admission"),
                 };
                 original_geometry_layers.insert(layer.name.clone(),(kind,feature_limit));

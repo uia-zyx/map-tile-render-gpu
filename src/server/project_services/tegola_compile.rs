@@ -28,7 +28,8 @@ const LEGACY_DECODED_LAYER_BYTES:usize=8*1024*1024;
 const MANAGED_DECODED_LAYER_BYTES:usize=map_tile_render_gpu::mvt_decode::MAX_PROJECT_DECODED_BYTES;
 // One feature is bounded by the original native allocation allowance at the
 // conservative 8x WKB reconstruction charge. The project limit is unchanged.
-const ORIGINAL_WKB_MAX_BYTES:usize=LEGACY_DECODED_LAYER_BYTES/8;
+const ORIGINAL_WKB_MAX_BYTES:usize=2*1024*1024;
+const PREVIOUS_ORIGINAL_WKB_MAX_BYTES:usize=LEGACY_DECODED_LAYER_BYTES/8;
 #[derive(Clone,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {pub revision:String,#[serde(default="default_cap")]pub cache_maxzoom:u8}
@@ -458,7 +459,7 @@ fn color(v:[f32;4])->String{format!("#{:02x}{:02x}{:02x}",(v[0].clamp(0.,1.)*255
 fn q(s:&str)->String{serde_json::to_string(s).expect("TOML safe string")}
 fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTreeMap<String,Group>,leaves:&BTreeMap<String,Leaf>,paint:Vec<Value>,unsupported:&[Issue],native_fidelity:&[Issue],group_shards:bool,mask_profile:bool,decoded_layer_allowance:usize)->Result<Bundle>{
  ensure!(matches!(decoded_layer_allowance,LEGACY_DECODED_LAYER_BYTES|MANAGED_DECODED_LAYER_BYTES),"invalid generation decoded layer allowance");
- ensure!(groups.values().all(|g|g.original_geometry_max_bytes.is_none_or(|n|g.original_geometry_type.is_some()&&n==ORIGINAL_WKB_MAX_BYTES&&decoded_layer_allowance==MANAGED_DECODED_LAYER_BYTES)),"invalid original geometry feature admission");
+ ensure!(groups.values().all(|g|g.original_geometry_max_bytes.is_none_or(|n|g.original_geometry_type.is_some()&&(n==PREVIOUS_ORIGINAL_WKB_MAX_BYTES||(n==ORIGINAL_WKB_MAX_BYTES&&g.original_page_sql.is_some()))&&decoded_layer_allowance==MANAGED_DECODED_LAYER_BYTES)),"invalid original geometry feature admission");
  let cap=req.cache_maxzoom;
  let layers=groups.values().map(|g|{let mut layer=json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter});if let Some(p)=&g.projection{layer["native_projection"]=json!(p);}if let Some(p)=&g.source_zoom_policy{layer["source_zoom_policy"]=json!(p);}if !g.members.is_empty(){layer["members"]=json!(g.members);}if !g.visibility.is_empty(){layer["source_visibility"]=json!(g.visibility);}if let Some(kind)=&g.original_geometry_type{layer["native_original_wkb_encoding"]=json!("rmsw1");layer["original_geometry_type"]=json!(kind);if let Some(max)=g.original_geometry_max_bytes{layer["native_original_wkb_max_bytes"]=json!(max);}if let Some(page)=&g.original_page_sql{layer["native_original_page_profile"]=json!("rms-pages-v1");layer["native_original_page_sql"]=json!(page);}}if g.measured{layer["native_line_measures"]=json!(true);layer["native_line_measure_encoding"]=json!("rmsm1");}if g.exact_points{layer["native_point_coordinates"]=json!(NATIVE_POINT_COORDINATE_ENCODING);if let Some(domain)=&g.point_domain{layer["native_point_domain"]=json!(domain);}}layer}).collect::<Vec<_>>();
  let mut source=json!({"project":project,"source_id":scope,"data_revision":data_revision,"cap":cap,"layers":layers,"validation_profile":"rust-native-mvt-v1","anchor_policy":{"logical_region_zoom":14,"physical_maxzoom":cap,"addressing":"sparse_actual_xyz"},
@@ -967,6 +968,62 @@ mod tests{
   let g:FilterExpr=serde_json::from_value(json!({"op":"and","children":[{"op":"eq","column":"b","value":7},{"op":"eq","column":"a","value":"x"}]})).unwrap();
   assert_eq!(normalize(&f).unwrap(),normalize(&g).unwrap());
   assert_eq!(literal(&BoundValue::Text("!BBOX!';DROP".into())),"convert_from(decode('2142424f5821273b44524f50','hex'),'UTF8')");
+ }
+ #[tokio::test]
+ async fn actual_large_complete_geometry_gets_its_own_page(){
+  use base64::{Engine,engine::general_purpose::STANDARD};
+  use map_tile_render_gpu::mvt_decode::MvtSourceTile;
+  let Ok(dsn)=std::env::var("RUSTMAP_PAGE_QUERY_DSN") else{return};
+  let (client,connection)=tokio_postgres::connect(&dsn,NoTls).await.unwrap();
+  let connection=tokio::spawn(async move{connection.await.unwrap()});
+  let source=r#"(WITH b AS (SELECT ST_TileEnvelope(10,647,377) g), ring AS (
+    SELECT ST_MakeLine(ST_SetSRID(ST_Point(ST_X(ST_Centroid(g))+1000*cos(2*pi()*i/90000),
+           ST_Y(ST_Centroid(g))+1000*sin(2*pi()*i/90000)),3857) ORDER BY i) geom
+      FROM b,generate_series(0,89999) i
+   )
+   SELECT 'large'::text id,'original outline'::text name,9::integer rank,
+          ST_MakePolygon(ST_AddPoint(geom,ST_StartPoint(geom))) way FROM ring
+   UNION ALL
+   SELECT 'small','small outline',3,ST_Expand(ST_Envelope(ST_Centroid(g)),8) FROM b)"#;
+  let projection=[("t.name".into(),"name".into()),("t.rank".into(),"rank".into())];
+  let page_sql=original_sql::original_page_sql(source,"t.way","t.way",&projection,None,ORIGINAL_WKB_MAX_BYTES,80);
+  let rows=client.query(&page_sql,&[&10i32,&647i32,&377i32,&"l_aa"]).await.unwrap();
+  assert_eq!(rows.len(),2);
+  let anchor=Tile::new(10,647,377).unwrap();
+  let mut complete=BTreeMap::new();
+  for row in rows{
+   let features:i64=row.get(1);
+   let wkb_bytes:i64=row.get(2);
+   let raw:Vec<u8>=row.get(7);
+   assert_eq!(features,1);
+   let source=MvtSourceTile::from_bytes(anchor,&raw).unwrap();
+   let spec=MvtLayerSpec{name:"l_aa".into(),fields:BTreeMap::from([
+    ("__rms_full_geometry".into(),"String".into()),("name".into(),"String".into()),("rank".into(),"Number".into())]),filter:None};
+   let geojson::GeoJson::FeatureCollection(packets)=source.decode_layer(&spec).unwrap() else{panic!("expected packet collection")};
+   let mut chunks=BTreeMap::new();
+   let mut attributes=None;
+   for packet in packets.features{
+    let props=packet.properties.unwrap();
+    let value=STANDARD.decode(props["__rms_full_geometry"].as_str().unwrap().strip_prefix("rmsw1:").unwrap()).unwrap();
+    let seq=u32::from_be_bytes(value[16..20].try_into().unwrap());
+    assert_eq!(u32::from_be_bytes(value[24..28].try_into().unwrap()) as i64,wkb_bytes);
+    if seq==0{attributes=Some((props["name"].as_str().unwrap().to_owned(),props["rank"].as_i64().unwrap()));}
+    else{assert!(!props.contains_key("name")&&!props.contains_key("rank"));}
+    assert!(chunks.insert(seq,value[60..].to_vec()).is_none());
+   }
+   let bytes=chunks.into_values().flatten().collect::<Vec<_>>();
+   assert_eq!(bytes.len() as i64,wkb_bytes);
+   assert!(complete.insert(attributes.unwrap(),bytes).is_none());
+  }
+  let originals=client.query(&format!("SELECT name,rank,ST_AsBinary(ST_Transform(way,4326),'NDR') FROM {source} t"),&[]).await.unwrap();
+  for original in originals{
+   let key=(original.get::<_,String>(0),i64::from(original.get::<_,i32>(1)));
+   let wkb:Vec<u8>=original.get(2);
+   assert_eq!(complete.remove(&key).as_deref(),Some(wkb.as_slice()));
+   if key.1==9{assert!(wkb.len()>1_440_000&&wkb.len()<ORIGINAL_WKB_MAX_BYTES);}
+  }
+  assert!(complete.is_empty());
+  drop(client);connection.await.unwrap();
  }
  #[tokio::test]
  async fn actual_managed_property_sql_and_soviet_coverage(){

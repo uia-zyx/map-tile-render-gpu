@@ -147,6 +147,7 @@ jobs:
           docker exec "$container" psql -X -At -U postgres -d map_test -c 'SELECT pg_stat_statements_reset()' >/dev/null
           printf '%s\n' 0123456789abcdef > "$RUNNER_TEMP/managed-property-active"
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" RUSTMAP_TEGOLA_MANAGED_PROPERTIES_LIVE=1 cargo test --locked --bin map-tile-render-gpu actual_managed_property_sql_and_soviet_coverage -- --nocapture
+          RUSTMAP_PAGE_QUERY_DSN="$MAP_TILE_TEST_POSTGIS_DSN" cargo test --locked --bin map-tile-render-gpu actual_large_complete_geometry_gets_its_own_page -- --nocapture
           RUSTMAP_TEGOLA_POINT_DSN="$MAP_TILE_TEST_POSTGIS_DSN" RUSTMAP_TEGOLA_POINT_OUT="$RUNNER_TEMP/tegola-point-reference" cargo test --locked --test tegola_point_exact -- --nocapture
           cargo test --locked --test tegola_point_domain -- --nocapture
           cargo test --locked --lib native_property_tests -- --nocapture
