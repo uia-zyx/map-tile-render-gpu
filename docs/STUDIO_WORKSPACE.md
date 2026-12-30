@@ -63,3 +63,8 @@ entities, and unsupported stroke details are rejected by the editable parser.
 Static SVG upload remains subject to existing server validation. The editor
 never inserts imported markup into the DOM. Only explicit server validation
 and project save produce persistent renderer assets.
+
+
+### One interactive MapLibre GL canvas
+
+Studio uses the same MapLibre GL WebGL2 canvas, camera and controls for native XYZ PNG, mixed saved-layer preview and aggregated Tegola PBF + JSON. Native PNG is still produced by the Rust renderer, so masks, original WKB, exact curved labels and historical symbols retain their existing rendering path. Compatible PBF uses the validated server style; unsupported native styling remains explicitly unavailable in PBF rather than silently dropping a layer. No alternate vector producer or persistent browser cache is introduced. POST preview, operator partial receipts, bounded shared tile admission, aligned metatile cuts and prefetch are carried through the raster protocol. Projected extent selection, object inspection, drawing and relief preview retain the native API and EPSG:3857 semantics. OpenLayers is only retained as a coordinate/geometry utility for non-map workflows in this migration; no OpenLayers map is constructed by Studio.

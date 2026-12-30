@@ -15,7 +15,7 @@ async function wait(fn,label,n=200){
 }
 const profile=await mkdtemp(join(tmpdir(),'studio-prefetch-'));
 const child=spawn(chrome,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe']});
-let stderr='',socket;child.stderr.on('data',d=>{stderr=(stderr+d.toString()).slice(-4000);});
+let stderr='',socket,diagnostic;child.stderr.on('data',d=>{stderr=(stderr+d.toString()).slice(-4000);});
 try{
  const port=await wait(async()=>Number((await readFile(join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0]),'CDP');
  const page=(await (await fetch('http://127.0.0.1:'+port+'/json/list')).json()).find(x=>x.type==='page');
@@ -47,8 +47,9 @@ try{
  let first=await events();assert.ok(first.some(x=>!x.prefetch&&x.status===200));
  assert.ok(first.filter(x=>x.prefetch).length<=5,'bounded initialization after visible completion');
  for(const spec of first.filter(x=>x.prefetch))assert.ok(!first.some(v=>!v.prefetch&&v.start<spec.start&&(v.end??Infinity)>spec.start),'cold visible requests always precede speculation');
+ diagnostic=()=>evaluate('({coords:document.querySelector("#coords")?.innerText,zoom:document.querySelector("#zoomLabel")?.innerText,status:document.querySelector("#tileStatus")?.innerText,hold:window.__holdNextSpec,tiles:window.__tiles.slice(-50)})');
  const drag=async delta=>{
-  const r=await evaluate('(()=>{const r=document.querySelector("#map").getBoundingClientRect();return {x:r.x+r.width*.65,y:r.y+r.height*.5,width:r.width};})()');
+  const r=await evaluate(`(()=>{const r=document.querySelector("#map").getBoundingClientRect();return {x:r.x+r.width*${delta>0?".35":".65"},y:r.y+r.height*.5,width:r.width};})()`);
   assert.ok(r.width>420,'map canvas width');
   await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:r.x,y:r.y});
   await send('Input.dispatchMouseEvent',{type:'mousePressed',x:r.x,y:r.y,button:'left',buttons:1,clickCount:1});
@@ -87,6 +88,10 @@ try{
  // Hold the response of one real speculative HTTP request to guarantee
  // that a new real pan interrupts an unsettled browser fetch. Ordinary
  // visible responses are never artificially delayed by this test hook.
+ // The scheduler intentionally remembers successful visible/speculative keys for
+ // ten seconds. Revisiting the previous zoom/pan can otherwise require zero
+ // speculative requests: wait out that real expiry before testing cancellation.
+ await sleep(10500);await wait(idle,'recent-key expiry idle');
  await evaluate('window.__holdNextSpec=true');const beforeCancel=(await events()).length;
  await drag(300);const held=await wait(async()=>{const e=await events();return e.slice(beforeCancel).find(v=>v.held&&v.end===undefined);},'unsettled speculative request');
  await drag(-300);
@@ -97,4 +102,4 @@ try{
  console.log('PREDICTIVE ZOOM HIT',zoomHit.url,'visible ms',(zoomHit.end-zoomHit.start).toFixed(2));
  const predicted=batch.find(p=>sameKey(p,hit));
  console.log('DIRECTIONAL BROWSER PASS: initial visible',first.filter(x=>!x.prefetch).length,'speculative',batch.length,'visible cache HIT',hit.url,'prefill ms',(predicted.end-predicted.start).toFixed(2),'visible ms',(hit.end-hit.start).toFixed(2));
-}catch(e){console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await sleep(150);await rm(profile,{recursive:true,force:true}).catch(()=>{});}
+}catch(e){if(diagnostic)try{console.error('PREFETCH ACTUAL DIAGNOSTIC',JSON.stringify(await diagnostic()));}catch{}console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await sleep(150);await rm(profile,{recursive:true,force:true}).catch(()=>{});}

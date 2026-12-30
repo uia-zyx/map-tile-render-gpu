@@ -52,7 +52,7 @@ def browser_probe(root,base,project,rev,map_id):
     count_sql="SELECT coalesce(sum(calls),0) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='map_reader') AND query ILIKE '%ST_AsMVT(%'"
     def query(sql):return subprocess.check_output(['docker','exec',CONTAINER,'psql','-XAt','-U','postgres','-d','map_test','-c',sql],text=True).strip()
     center=json.loads(query("SELECT ST_AsGeoJSON(ST_Transform(ST_Centroid(ST_TileEnvelope(14,5000,5000)),4326))"))['coordinates']
-    p=root/'probe';assets=p/'assets';assets.mkdir(parents=True)
+    p=root/'probe';assets=p/'assets';assets.mkdir(parents=True,exist_ok=True)
     dist=ROOT/'web/node_modules/maplibre-gl/dist'
     for name in ('maplibre-gl.mjs','maplibre-gl-shared.mjs','maplibre-gl-worker.mjs','maplibre-gl.css'):shutil.copyfile(dist/name,assets/name)
     style_url=f'/api/projects/{project}/tegola/style.json?'+urlencode({'map':map_id,'rev':rev})
@@ -94,7 +94,7 @@ def run():
         p=port();base=f'http://127.0.0.1:{p}';project='tegola-live';prefix='/api/projects/'+project
         env=os.environ.copy();env.update(MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{p}',MAP_PROJECTS_DIR=str(root/'projects'),
             MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),
-            MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"fixture":"fixture-v1"}',MAP_MVT_ENABLE='1',
+            MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"fixture":"fixture-v1"}',MAP_TEGOLA_PROJECT_FIELDS_JSON='{"project/query-live/park":["title","score","flag","zero","nullable","wide"]}',MAP_MVT_ENABLE='1',MAP_SAVED_SQL='1',
             MAP_DISK_TILE_CACHE_MODE='read-write',MAP_DISK_TILE_CACHE_DIR=str(root/'png'),MAP_DISK_TILE_CACHE_EPOCH='tegola-live-fixture-v1',
             MAP_DISK_TILE_CACHE_MAX_MIB='256',MAP_DISK_TILE_CACHE_TTL_SECS='3600',MAP_TILEJSON_ORIGIN=base,MAP_NOMINATIM_ENDPOINT='')
         draft={'title':'Actual Tegola live','sources':[{'kind':'catalog','id':'parks','source_id':'fixture','table_id':'parks'},{'kind':'catalog','id':'points','source_id':'fixture','table_id':'points'}],
@@ -111,6 +111,53 @@ def run():
         with process(SERVER,[],env,root/'server-cold.log','server-cold',health=base+'/healthz'):
             js(base,'POST',prefix,{'title':'Actual Tegola live','clone_configured':False})
             saved=js(base,'PUT',prefix,draft);rev=saved['revision'];assert rev
+            # Private SELECT metadata preflight: genuine PostgreSQL/PostGIS
+            # CTE, spatial JOIN, expression output and immutable source lineage.
+            query={"source_id":"fixture","sql":"WITH points AS (SELECT p.geom,p.name,p.rank FROM map_tile_test.tegola_points p WHERE p.active) SELECT points.geom AS shape,upper(points.name) AS title,points.rank * 2 AS score FROM points JOIN map_tile_test.tegola_polygons a ON ST_Intersects(points.geom,a.geom) WHERE a.active","geometry":{"column":"shape","srid":3857,"geometry_type":"Point","fields":{"title":"String","score":"Number"}}}
+            endpoint=prefix+'/saved-select/validate';prior=sql_count()
+            verified=js(base,'POST',endpoint,query);assert verified['validated'] and not verified['saved'] and not verified['render_ready'] and verified['data_revision']=='fixture-v1',verified
+            assert verified['fields']=={'score':'Number','title':'String'} and len(verified['source_fingerprint'])==64
+            assert js(base,'POST',endpoint,query)['source_fingerprint']==verified['source_fingerprint']
+            changed={**query,'sql':query['sql'].replace('rank * 2','rank * 3')};assert js(base,'POST',endpoint,changed)['source_fingerprint']!=verified['source_fingerprint']
+            for rejected in [{**query,'source_id':'unknown'}, {**query,'sql':'DELETE FROM map_tile_test.tegola_points'}, {**query,'sql':'SELECT geom AS shape FROM map_tile_test.tegola_dense'}, {**query,'sql':'SELECT geom AS shape,pg_sleep(1) AS title,rank AS score FROM map_tile_test.tegola_points'}, {**query,'geometry':{**query['geometry'],'fields':{'score':'String'}}}]:
+                code,body=call(base,'POST',endpoint,rejected);assert 400<=code<500,(code,body[:500]);assert env['MAP_TILE_TEST_POSTGIS_DSN'].encode() not in body
+            assert sql_count()==prior
+            print('SAVED_SELECT_API_PASS actual restricted PostgreSQL SELECT metadata/CTE/JOIN; stable changed-query lineage; unauthorized/DDL/type/volatile rejection; no MVT materialization or save',flush=True)
+            # Save a fresh query-backed polygon source, including output-based
+            # typed false, zero and nullable predicates. Submitted stamps are
+            # deliberately false; the server must replace them.
+            qp='/api/projects/query-live'
+            query_source={'kind':'query','id':'query','source_id':'fixture','sql':"WITH points AS (SELECT p.geom,p.rank,p.name,p.active FROM map_tile_test.tegola_points p WHERE p.active) SELECT a.geom AS shape,upper(points.name) AS title,points.rank * 2 AS score,NOT points.active AS flag,points.rank * 0 AS zero,4294967297 AS wide,CASE WHEN points.rank < 0 THEN points.name ELSE NULL END AS nullable FROM points JOIN map_tile_test.tegola_polygons a ON ST_Intersects(points.geom,a.geom) WHERE a.active",'geometry':{'column':'shape','srid':3857,'geometry_type':'Polygon','fields':{'title':'String','score':'Number','flag':'Boolean','zero':'Number','nullable':'String','wide':'Number'}},'source_fingerprint':'a'*64,'data_revision':'caller-invented'}
+            query_layer={'kind':'layer','id':'park','title':'Query output','source_id':'query','filter':{'op':'and','children':[{'op':'eq','column':'flag','value':False},{'op':'eq','column':'zero','value':0},{'op':'is_null','column':'nullable'},{'op':'eq','column':'wide','value':4294967297}]},'style':{'generalize':False,'fill':[1,0,1,1],'stroke':[0,0,0,0],'point':[0,0,0,0],'width':0,'radius':0}}
+            qdraft={'title':'Saved SQL live','sources':[query_source],'nodes':[query_layer]}
+            js(base,'POST',qp,{'title':qdraft['title'],'clone_configured':False})
+            qsaved=js(base,'PUT',qp,qdraft);qrev=qsaved['revision'];stamp=qsaved['active']['sources'][0]
+            assert stamp['source_fingerprint']!='a'*64 and stamp['data_revision']=='fixture-v1',stamp
+            params=urlencode({'layers':'park','renderer':'cpu'})
+            status,body=call(base,'GET',qp+'/composite/14/5000/5000.png?'+params)
+            assert status>=400 and sql_count()==prior,(status,body[:300])
+            qplan=js(base,'POST',qp+'/tegola/plan',{'revision':qrev,'cache_maxzoom':14})
+            assert qplan['compile_ready'] and qplan['maplibre_style_compatible'] and qplan['query_groups']==1,qplan
+            qact=js(base,'POST',qp+'/tegola/activate',{'revision':qrev,'cache_maxzoom':14,'probe':[14,5000,5000],'allow_quantized_preview':True})
+            qmap=qact['map'];assert qact['active'] and sql_count()==prior+1,qact
+            status,body=call(base,'GET',qp+'/composite/14/5000/5000.png?'+params);assert status==200,(status,body[:300])
+            from io import BytesIO
+            assert sum(r>235 and b>235 and g<25 for r,g,b in Image.open(BytesIO(body)).convert('RGB').getdata())>100
+            qtile=lambda x,rev,mapid:call(base,'GET',qp+f'/tegola/tiles/14/{x}/5000.pbf?'+urlencode({'map':mapid,'rev':rev}))
+            raw=qtile(5000,qrev,qmap);assert raw[0]==200 and len(raw[1])>20 and sql_count()==prior+1
+            qbrowser,qget,qcount=browser_probe(root,base,'query-live',qrev,qmap);actual_browser(base,qget,qcount)
+            qdraft['nodes'][0]['style']['fill']=[0,1,0,1]
+            painted=js(base,'PUT',qp,qdraft);paintrev=painted['revision']
+            assert qtile(5000,paintrev,qmap)==raw and sql_count()==prior+1
+            # Changed SQL never reads the old fingerprint's materialized data.
+            qdraft['sources'][0]['sql']=query_source['sql'].replace('rank * 2','rank * 3')
+            changed=js(base,'PUT',qp,qdraft);changedrev=changed['revision']
+            assert changed['active']['sources'][0]['source_fingerprint']!=stamp['source_fingerprint']
+            assert qtile(5000,changedrev,qmap)[0]>=400 and sql_count()==prior+1
+            qnew=js(base,'POST',qp+'/tegola/activate',{'revision':changedrev,'cache_maxzoom':14,'probe':[14,5000,5000],'allow_quantized_preview':True})
+            assert qnew['map']!=qmap and sql_count()==prior+2
+            print('SAVED_QUERY_RENDER_PASS actual saved CTE/JOIN, server stamp, typed false/zero/null/int64 filter, native PNG and PBF/MapLibre, paint-only same map, SQL change new map',flush=True)
+
             planned=js(base,'POST',prefix+'/tegola/plan',{'revision':rev,'cache_maxzoom':14})
             assert planned['postgis_leaves']==3 and planned['query_groups']==2 and planned['compile_ready'] and planned['maplibre_style_compatible'],planned
             prepared=js(base,'POST',prefix+'/tegola/prepare',{'revision':rev,'cache_maxzoom':14});assert not prepared['active']
@@ -212,6 +259,16 @@ def run():
             assert all(v==reads[0] and v[0]==200 for v in reads) and len(children())==2 and sql_count()==before_sql+1
             (OUT/'managed-worker-lru.json').write_text(json.dumps({'palette_projects':9,'worker_cap':2,'cold_sql':9,'warm_sql':0,'controlled_restart_sql':1,'active_pointers_retained':True,'worker_count':len(children())}))
             (OUT/'managed-lifecycle.json').write_text(json.dumps({'paint_map_same':True,'paint_source_sql':0,'invalid_pointer_unchanged':True,'eight_cold_calls_sql':1,'warm_after_kill_sql':0,'controlled_restart_sql':1,'replacement_probe_sql':1,'old_worker_retired':True,'old_proof_preserved':True,'new_map':moved['map']}))
+            # Saved source authority and immutable query map survive restart.
+            qb=sql_count();ready=qtile(5000,changedrev,qnew['map']);assert ready[0]==200 and sql_count()==qb
+            unseen=qtile(5003,changedrev,qnew['map']);assert unseen[0]==200 and sql_count()==qb+1
+            assert qtile(5003,changedrev,qnew['map'])==unseen and sql_count()==qb+1
+            qdraft['nodes'][0]['filter']['children'].append({'op':'eq','column':'score','value':21})
+            filtered=js(base,'PUT',qp,qdraft);f_rev=filtered['revision']
+            assert qtile(5000,f_rev,qnew['map'])[0]>=400
+            f_act=js(base,'POST',qp+'/tegola/activate',{'revision':f_rev,'cache_maxzoom':14,'probe':[14,5000,5000],'allow_quantized_preview':True})
+            assert f_act['map']!=qnew['map']
+            print('SAVED_QUERY_RESTART_PASS immutable ready parent SQL0, unseen actual parent one controlled query',flush=True)
         # Actual managed physical polygon union; distinct logical filters
         # must render only their own rows in native PNG and MapLibre.
         if os.environ.get('MAP_POSTGIS_FINAL_STATIC_GENERATION'):

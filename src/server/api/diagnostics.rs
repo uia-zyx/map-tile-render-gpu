@@ -38,6 +38,8 @@ pub(super) struct LayerIssue {
     pub code:SourceFailureKind,
     /// A target depending on a failed mask must omit its entire geometry.
     pub mask_source_id:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub reason:Option<String>,
 }
 #[derive(Clone,Debug,Serialize)]
 pub(super) struct Report {
@@ -52,7 +54,7 @@ impl Report {
     pub fn new(tile:DiagnosticTile,requested:usize,rendered:usize,issues:Vec<LayerIssue>)->Option<Self>{
         if tile.z>22||tile.x>=1u32<<tile.z||tile.y>=1u32<<tile.z || requested>MAX_ISSUES||rendered>requested||issues.is_empty()||issues.len()>MAX_ISSUES||rendered+issues.len()!=requested{return None;}
         let mut layer_ids=BTreeSet::new();
-        if issues.iter().any(|i|!valid_id(&i.layer_id)||!layer_ids.insert(i.layer_id.as_str())||i.source_alias.as_ref().is_some_and(|v|!valid_id(v))||i.mask_source_id.as_ref().is_some_and(|v|!valid_id(v))){return None;}
+        if issues.iter().any(|i|!valid_id(&i.layer_id)||!layer_ids.insert(i.layer_id.as_str())||i.source_alias.as_ref().is_some_and(|v|!valid_id(v))||i.mask_source_id.as_ref().is_some_and(|v|!valid_id(v))||i.reason.as_ref().is_some_and(|v|!valid_id(v))){return None;}
         drop(layer_ids);Some(Self{tile,requested,rendered,issues,all_failed:rendered==0})
     }
 }
@@ -86,7 +88,7 @@ pub(super) async fn root_receipt(super::State(app):super::State<super::Shared>,s
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn report()->Report{Report::new(DiagnosticTile{z:2,x:1,y:2},2,1,vec![LayerIssue{layer_id:"roads".into(),source_alias:Some("configured-db".into()),code:SourceFailureKind::MissingRelation,mask_source_id:None}]).unwrap()}
+    fn report()->Report{Report::new(DiagnosticTile{z:2,x:1,y:2},2,1,vec![LayerIssue{layer_id:"roads".into(),source_alias:Some("configured-db".into()),code:SourceFailureKind::MissingRelation,mask_source_id:None,reason:None}]).unwrap()}
     #[test]
     fn receipts_expire_and_are_snapshot_private(){let a=DiagnosticStore::default();let b=DiagnosticStore::default();let now=Instant::now();let id=a.record_at(report(),now);assert!(a.get_at(&id,now+Duration::from_secs(59)).is_some());assert!(b.get_at(&id,now).is_none());assert!(a.get_at(&id,now+Duration::from_secs(60)).is_none());assert_ne!(id,b.record_at(report(),now));}
     #[test]

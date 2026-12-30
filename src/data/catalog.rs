@@ -466,6 +466,18 @@ pub struct TableMetadata {
     pub srid: i32,
     pub columns: Vec<ColumnMetadata>,
 }
+/// Typed schema for an already verified saved SELECT's exposed output.
+pub(crate) fn saved_query_output_metadata(g:&crate::data::saved_select::GeometryContract,v:&crate::data::saved_select::metadata::VerifiedSelect)->Result<TableMetadata>{
+ ensure!(v.fields==g.fields&&v.column_types.len()==g.fields.len(),"saved SELECT output schema differs");
+ let mut columns=Vec::new();
+ for name in g.fields.keys(){
+  let ty=v.column_types.get(name).context("saved SELECT scalar type missing")?;
+  let column=ColumnMetadata::from_pg(name.clone(),ty.clone(),ty.clone(),true,true,false);
+  ensure!(!matches!(column.kind,ColumnKind::Unsupported|ColumnKind::Geometry),"saved SELECT field type is unsupported");
+  columns.push(column);
+ }
+ Ok(TableMetadata{id:"saved_query".into(),schema:"".into(),table:"".into(),geometry_column:g.column.clone(),geometry_type:g.geometry_type.clone(),srid:g.srid as i32,columns})
+}
 /// Distinguish a missing configured physical relation/column from an
 /// existing relation denied by PostgreSQL. Only the former is recoverable.
 /// Called only when the normal registered-geometry lookup returned no row;
@@ -1168,6 +1180,33 @@ async fn preview(
     .map_err(bad)?;
     Ok(Json(template))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FieldSampleRequest {
+    column: String,
+}
+/// Explicit trusted-operator preview of one registered scalar field. Reuse
+/// the established read-only bounded sample path rather than DISTINCT scans.
+async fn field_sample(
+    State(catalog): State<Arc<Catalog>>,
+    Path((sid, tid)): Path<(String, String)>,
+    Json(req): Json<FieldSampleRequest>,
+) -> std::result::Result<Json<Value>, CatalogError> {
+    // POST is deliberately unavailable in public viewer mode, including if
+    // this router is mounted independently of the outer request guard.
+    if std::env::var("MAP_PUBLIC_VIEWER").as_deref()==Ok("1") {
+        return Err(CatalogError(StatusCode::FORBIDDEN,"field samples require the local operator".into()));
+    }
+    identifier(&req.column).map_err(bad)?;
+    let binding=catalog.project_binding(&sid,&tid,None)
+        .map_err(|_|CatalogError(StatusCode::NOT_FOUND,"unknown configured source/table".into()))?;
+    let fields=vec![req.column];
+    let sampled=agent_sample(&catalog,&binding,&fields,None,20,&fields).await
+        .map_err(|err| if err.to_string()=="unsupported agent sample column" {
+            CatalogError(StatusCode::BAD_REQUEST,"field is unavailable or not a supported scalar".into())
+        } else {unavailable()})?;
+    Ok(Json(sampled))
+}
 pub fn router(catalog: Arc<Catalog>) -> Router {
     Router::new()
         .route("/api/catalog", get(manifest))
@@ -1177,6 +1216,7 @@ pub fn router(catalog: Arc<Catalog>) -> Router {
             "/api/catalog/{source_id}/{table_id}/query-preview",
             post(preview),
         )
+        .route("/api/catalog/{source_id}/{table_id}/field-sample", post(field_sample))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .with_state(catalog)
 }

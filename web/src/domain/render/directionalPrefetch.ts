@@ -111,10 +111,12 @@ export class DirectionalPrefetch{
  failVisible(){this.blocked=true;this.pause();}
  dispose(){this.disposed=true;this.pause();this.recent.clear();}
  private wake(){
+  
   if(this.disposed||this.blocked||!this.visible||!this.driver.ready()||this.timer!==null||this.active||!this.queue.length)return;
   this.timer=setTimeout(()=>{this.timer=null;void this.run();},this.initial?INITIAL_IDLE_MS:IDLE_MS);
  }
  private async run(){
+  
   if(this.disposed||this.blocked||!this.driver.ready()||this.active)return;
   let tile=this.queue.shift();
   while(tile&&this.known(tile))tile=this.queue.shift();

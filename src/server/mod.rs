@@ -203,6 +203,7 @@ struct Layer {
     overlay: Option<(Arc<Scene>, map_tile_render_gpu::project::DrawingGeometry)>,
     dsn: Option<String>,
     catalog_leaf: Option<LeafBinding>,
+    query: Option<live_projects::saved_select_api::SavedQueryBinding>,
     cache_source_alias: String,
     query_group: Option<String>,
 }
@@ -292,7 +293,7 @@ impl ApiErrorData {
     }
     fn with_omissions(mut self,issues:Vec<diagnostics::LayerIssue>)->Self{
         // Already filtered configured identifiers; never attach SQL or source paths.
-        if !issues.is_empty() && issues.len()<=128 && issues.iter().all(|i|diagnostics::valid_id(&i.layer_id) && i.source_alias.as_ref().is_none_or(|v|diagnostics::valid_id(v)) && i.mask_source_id.as_ref().is_none_or(|v|diagnostics::valid_id(v))){self.detail().omitted_sources=issues;}
+        if !issues.is_empty() && issues.len()<=128 && issues.iter().all(|i|diagnostics::valid_id(&i.layer_id) && i.source_alias.as_ref().is_none_or(|v|diagnostics::valid_id(v)) && i.mask_source_id.as_ref().is_none_or(|v|diagnostics::valid_id(v))&&i.reason.as_ref().is_none_or(|v|diagnostics::valid_id(v))){self.detail().omitted_sources=issues;}
         self
     }
 }
@@ -314,7 +315,7 @@ fn fail(e: anyhow::Error) -> ApiError {
         let status=match source.0{
             ConnectionUnavailable|RasterUnavailable=>StatusCode::SERVICE_UNAVAILABLE,
             QueryTimeout|RasterTimeout=>StatusCode::GATEWAY_TIMEOUT,
-            MissingRelation|InvalidFilter|FeatureBudget|RasterEmpty|RasterBandsUnavailable=>StatusCode::UNPROCESSABLE_ENTITY,
+            MissingRelation|InvalidFilter|FeatureBudget|TegolaSourceInvalid|TegolaCoverage|TegolaStyle|TegolaPermissionDenied|RasterEmpty|RasterBandsUnavailable=>StatusCode::UNPROCESSABLE_ENTITY,
         };
         ApiErrorData::typed(status,&source.to_string(),observability::source_error(&e),matches!(status,StatusCode::SERVICE_UNAVAILABLE|StatusCode::GATEWAY_TIMEOUT))
     }else if let Some(limit)=e.downcast_ref::<RenderWorkLimit>(){
@@ -547,6 +548,7 @@ impl App {
                 overlay:None,
                 dsn,
                 catalog_leaf,
+                query:None,
             });
         }
         if catalog.leaf_ids().any(|id| !ids.contains_key(id)) {
@@ -660,13 +662,13 @@ impl App {
                     if let Some(dependency)=self.ids.get(&source.layer_id).map(|&i|&self.layers[i]){
                         if dependency.dsn.is_some(){
                             dynamic_mask=true;
-                            tegola_mask|=tegola_live::selected(self)||source_cache::managed_regional_candidate(dependency);
+                            tegola_mask|=tegola_live::selected(self)||source_cache::requires_tegola(dependency);
                         }
                     }
                 }
             }
         }
-        let tegola_source=tegola_mask||l.dsn.is_some()&&(tegola_live::selected(self)||source_cache::managed_regional_candidate(l));
+        let tegola_source=tegola_mask||l.dsn.is_some()&&(tegola_live::selected(self)||source_cache::requires_tegola(l));
         if tegola_source{tegola_live::active(self)?.verify(self).map_err(|_|tegola_live::unavailable())?;}
         let key = tile_cache::Key::Layer(id, tile, gpu);
         let cache_started=std::time::Instant::now();

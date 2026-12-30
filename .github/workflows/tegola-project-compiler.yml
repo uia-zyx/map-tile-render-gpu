@@ -1,4 +1,5 @@
 name: Saved project Tegola compiler and live shared cache
+# Includes authorized portable standard-MVT style oracle.
 on:
   push:
     branches: ['main', 'validation/tegola-project-compiler-*']
@@ -18,6 +19,11 @@ on:
       - 'src/data/mvt_decode.rs'
       - 'src/sdk.rs'
       - 'src/server/project_services/live_projects.rs'
+      - 'src/server/project_services/saved_select*.rs'
+      - 'src/project/mod.rs'
+      - 'src/data/catalog.rs'
+      - 'src/data/mod.rs'
+      - 'src/server/mod.rs'
       - 'src/server/api/tegola_live.rs'
       - 'tools/tegola-ipc/**'
       - 'tests/tegola_compiler_server_live.py'
@@ -30,6 +36,8 @@ on:
       - 'tests/tegola_required_http_smoke.py'
       - 'tests/tegola_fresh_example_http.py'
       - 'tests/tegola_studio_browser_live.py'
+      - 'tests/tegola_portable_styles_live.py'
+      - 'src/server/project_services/tegola_maplibre_style.rs'
       - 'web/src/components/data/TegolaCachePanel.tsx'
       - 'web/src/app/App.tsx'
       - 'src/server/render/metatile.rs'
@@ -128,6 +136,7 @@ jobs:
           export MAP_TILE_TEST_POSTGIS_DSN="postgres://map_reader:$password@127.0.0.1:55432/map_test?sslmode=disable"
           export MAP_TEGOLA_PROJECT_EXPORT_ROOT="$RUNNER_TEMP/tegola-compiled" RUSTMAP_TEGOLA_COMPILER_LIVE=1 MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"fixture":"fixture-v1"}'
           cargo test --locked --bin map-tile-render-gpu actual_saved_43_leaves_compile_real_catalog -- --nocapture
+          cargo test --locked --bin map-tile-render-gpu portable_maplibre_style_does_not_weaken_private_or_native_effects -- --nocapture
           docker exec "$container" psql -X -At -U postgres -d map_test -c "SELECT count(*) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='map_reader') AND query ILIKE '%ST_AsMVT%'" | grep '^0$'
           # Run the critical fresh example as soon as the real DB and helper
           # are ready. Keep every other gate below; reset only the disposable
@@ -150,12 +159,13 @@ jobs:
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_compiler_server_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-compiler-live-evidence"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_metatile_offline_http.py target/debug/map-tile-render-gpu "$container"
           RUSTMAP_TEGOLA_TEST_HELPER="$RUNNER_TEMP/rms-tegola-ipc" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_exact_point_live.py target/debug/map-tile-render-gpu "$container" "$RUNNER_TEMP/tegola-point-reference"
-          "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_group_layout_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container"
+          "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_group_layout_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-compiler-live-evidence"
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_mask_atlas_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-mask-atlas"
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_original_rich_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-original-rich"
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_scheduled_original_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-scheduled-original"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_required_http_smoke.py target/debug/map-tile-render-gpu "$container"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_studio_browser_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$RUNNER_TEMP/tegola-compiler-live-evidence"
+          "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_portable_styles_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-compiler-live-evidence"
       - name: Compiled private test manifest evidence (fixture only)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

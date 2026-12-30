@@ -13,6 +13,9 @@ use std::io::Read;
 use tokio::sync::Mutex as AsyncMutex;
 #[path = "tegola_compile.rs"]
 pub(super) mod tegola_compile;
+use map_tile_render_gpu::data::saved_select;
+#[path = "saved_select_api.rs"]
+pub(in crate::server) mod saved_select_api;
 
 const RESIDENT: usize = 4;
 const ASSET_MAX: u64 = 8 * 1024 * 1024;
@@ -117,6 +120,7 @@ pub(super) fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
 enum Source {
     Configured(usize),
     Catalog(String, String),
+    Query(saved_select_api::SavedQueryBinding,String),
     Local(Arc<Scene>),
     Drawing(Arc<Scene>,DrawingGeometry),
     Raster(PathBuf, Kind),
@@ -174,6 +178,15 @@ fn build(
             } => {
                 base.catalog.project_binding(source_id, table_id, None)?;
                 (id, Source::Catalog(source_id.clone(), table_id.clone()))
+            }
+            ProjectSource::Query{id,source_id,sql,geometry,source_fingerprint,data_revision}=>{
+                let request=saved_select_api::ValidateRequest{source_id:source_id.clone(),sql:sql.clone(),geometry:geometry.clone()};
+                let (dsn,_,revision)=saved_select_api::resolve_authority(base,&request).map_err(|_|anyhow!("saved query authority unavailable"))?;
+                anyhow::ensure!(data_revision.as_deref()==Some(revision.as_str()),"saved query revision differs");
+                let fingerprint=source_fingerprint.clone().context("saved query metadata fingerprint required")?;
+                let binding=saved_select_api::SavedQueryBinding{request,fingerprint,data_revision:revision,filter:None};
+                anyhow::ensure!(binding.verify_saved_revision(),"saved SELECT currently requires an explicitly versioned external catalog source");
+                (id,Source::Query(binding,dsn))
             }
             ProjectSource::Drawing { id, geometry, revision,host_layer_id } => {
                 let package=store.drawing_path(k,false)?;
@@ -248,7 +261,7 @@ fn build(
                 } => {
                     if let Some(alias)=query_source_id {
                         let input=src.get(alias.as_str()).context("unknown query group source")?;
-                        anyhow::ensure!(matches!(input,Source::Catalog(..))||matches!(input,Source::Configured(i) if base.layers[*i].catalog_leaf.is_some()),"query group requires a catalog-bound PostGIS source");
+                        anyhow::ensure!(matches!(input,Source::Catalog(..)|Source::Query(..))||matches!(input,Source::Configured(i) if base.layers[*i].catalog_leaf.is_some()),"query group requires a catalog-bound PostGIS source");
                     }
                     let mut next = ancestors.to_vec();
                     if let Some(f) = filter {
@@ -297,6 +310,7 @@ fn build(
                     let input = src
                         .get(source_id.as_str())
                         .context("unknown project source")?;
+                    let mut query=None;
                     let (kind, path, dsn, table, geometry_column, catalog_leaf, mut scene, vector_mbtiles) = match input
                     {
                         Source::Configured(i) => {
@@ -351,6 +365,11 @@ fn build(
                                 None,
                                 None,
                             )
+                        }
+                        Source::Query(binding,dsn)=>{
+                            let mut binding=binding.clone();binding.filter=combine(inherited)?;
+                            query=Some(binding);
+                            (Kind::Postgis,None,Some(dsn.clone()),None,None,None,None,None)
                         }
                         Source::Raster(path, kind) => {
                             anyhow::ensure!(
@@ -450,6 +469,7 @@ fn build(
                         overlay,
                         dsn,
                         catalog_leaf,
+                        query,
                         cache_source_alias: source_id.clone(),
                         query_group: query_group.map(str::to_owned),
                     });
@@ -551,7 +571,32 @@ fn bind_disk_tiles(app:&mut Shared,draft:&ProjectDraft,revision:Option<&str>){
     }
     super::tegola_live::bind(app,revision);
 }
+fn preview_snapshot_key(key:&str)->String{format!("partial-preview:{key}")}
 impl Projects {
+    async fn get_partial_preview(&self,key:&str,binding:&str)->ApiResult<Shared>{
+        slug(key)?;
+        if request_guard::public_viewer_enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"operator partial preview disabled".into()));}
+        if binding.len()!=64||!binding.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')){return Err(bad("operator preview binding required"));}
+        let revision=self.store.active_revision(key).map_err(fail)?.ok_or_else(unknown)?;
+        let cache_key=preview_snapshot_key(key);
+        let mut cache=self.snapshots.lock().await;
+        if let Some(app)=cache.get(&cache_key){
+            if app.tegola.as_ref().is_some_and(|rt|rt.preview_binding()==Some(binding)&&rt.style_revision()==revision&&rt.verify(app).is_ok()){return Ok(app.clone())}
+        }
+        cache.pop(&cache_key);
+        let base=self.base.clone();let store=self.store.clone();let k=key.to_owned();let budget=self.cache_budget.clone();let expected=binding.to_owned();
+        let app=tokio::task::spawn_blocking(move||{
+            let(draft,current)=store.read_active_revision(&k).map_err(fail)?.ok_or_else(unknown)?;
+            if current.as_deref()!=Some(revision.as_str()){return Err(revision_conflict());}
+            let mut app=build(&base,&store,&k,&draft,budget).map_err(fail)?;
+            // No persistent finished tile cache binding. The same verified
+            // Tegola physical generation supplies only this private view.
+            super::tegola_live::bind_preview(&mut app,current.as_deref()).map_err(|_|revision_conflict())?;
+            if !app.tegola.as_ref().is_some_and(|rt|rt.preview_binding()==Some(expected.as_str())){return Err(revision_conflict());}
+            Ok::<_,ApiError>(app)
+        }).await.map_err(|e|fail(e.into()))??;
+        cache.put(cache_key,app.clone());Ok(app)
+    }
     async fn get(&self, key: &str) -> ApiResult<Shared> {
         slug(key)?;
         if !self.store.enabled() {
@@ -596,6 +641,15 @@ impl Projects {
         if !self.store.enabled() {
             return Err(unavailable());
         }
+        if draft.sources.iter().filter(|v|matches!(v,ProjectSource::Query{..})).count()>8{return Err(bad("saved SELECT source budget exceeded"))}
+        // All caller-supplied stamps are replaced by actual read-only DB metadata.
+        tokio::time::timeout(std::time::Duration::from_secs(20),async{
+         for source in &mut draft.sources{if let ProjectSource::Query{source_id,sql,geometry,source_fingerprint,data_revision,..}=source{
+            let request=saved_select_api::ValidateRequest{source_id:source_id.clone(),sql:sql.clone(),geometry:geometry.clone()};
+            let checked=saved_select_api::verify_request(&self.base,&request).await?;
+            *source_fingerprint=Some(checked.verified.source_fingerprint);*data_revision=Some(checked.verified.data_revision);
+         }}Ok::<(),ApiError>(())
+        }).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"saved SELECT metadata deadline exceeded".into()))??;
         draft.materialize_linked_styles().map_err(bad)?;
         let action=if create{"create"}else if rollback.is_some(){"rollback"}else if preset.is_some(){"preset"}else{"save"};
         let mut cache = self.snapshots.lock().await;
@@ -1096,6 +1150,25 @@ async fn scoped_composite_preview(
         composite::composite_preview(State(s.get(&k).await?), AxPath((z, x, y)), req).await?,
     ))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialPreviewQuery {binding:String}
+async fn scoped_partial_preview(
+ State(s):State<Service>,AxPath((k,z,x,y)):AxPath<(String,u8,u32,String)>,Query(q):Query<PartialPreviewQuery>,
+ req:Result<Json<composite::CompositePreview>,axum::extract::rejection::JsonRejection>,
+)->ApiResult<Response>{
+ let Json(req)=req.map_err(|e|ApiError(e.status(),"invalid operator preview body".into()))?;
+ if !req.is_operator_partial_preview(){return Err(bad("operator partial preview requires explicit recovery without SQL refresh"));}
+ let app=s.get_partial_preview(&k,&q.binding).await?;
+ let revision=app.tegola.as_ref().ok_or_else(unavailable)?.style_revision().to_owned();
+ let mut response=composite::composite_preview(State(app),AxPath((z,x,y)),Ok(Json(req))).await?;
+ if s.store.active_revision(&k).map_err(fail)?.as_deref()!=Some(revision.as_str()){return Err(revision_conflict());}
+ response.headers_mut().insert("x-map-preview",header::HeaderValue::from_static("partial"));
+ Ok(no_store(response))
+}
+async fn scoped_partial_receipt(State(s):State<Service>,AxPath((k,receipt)):AxPath<(String,String)>,Query(q):Query<PartialPreviewQuery>)->ApiResult<Response>{
+ diagnostics::receipt(s.get_partial_preview(&k,&q.binding).await?,receipt).await
+}
 async fn scoped_receipt(State(s):State<Service>,AxPath((k,receipt)):AxPath<(String,String)>)->ApiResult<Response>{diagnostics::receipt(s.get(&k).await?,receipt).await}
 async fn scoped_attributes(State(s):State<Service>,AxPath((k,id)):AxPath<(String,String)>,Query(q):Query<inspector::Page>)->ApiResult<Response>{inspector::page(s.get(&k).await?,id,q).await}
 async fn scoped_wms_projections(State(s):State<Service>,AxPath(k):AxPath<String>)->ApiResult<Json<Value>>{
@@ -1417,7 +1490,7 @@ pub(super) async fn seed_tegola_example(store:ProjectStore,base:Shared)->Option<
             let draft=tegola_example_draft(&service.base).map_err(|_|example_stage_failure("draft_profile","invalid_configured_profile"))?;let value=service.activate(key,draft.clone(),true,None).await.map_err(|e|example_api_failure("project_save",e))?;
             let revision=value["revision"].as_str().context("example project revision unavailable")?.to_owned();
             let probe=tegola_example_probe(draft.view.as_ref().context("example viewport")?)?;
-            let request=tegola_compile::manager::ActivateRequest{revision:revision.clone(),cache_maxzoom:22,probe:Some([u32::from(probe.z),probe.x,probe.y]),allow_quantized_preview:true,offline_only:false};
+            let request=tegola_compile::manager::ActivateRequest{revision:revision.clone(),cache_maxzoom:22,probe:Some([u32::from(probe.z),probe.x,probe.y]),allow_quantized_preview:true,offline_only:false,operator_partial_preview:false};
             let response=tegola_compile::manager::activate(State(service.clone()),AxPath(key.into()),Json(request)).await.map_err(|e|example_api_failure("vector_activation",e))?;
             if !response.status().is_success(){return Err(example_status_failure("vector_activation",response.status()));}
             (draft,revision)
@@ -1526,6 +1599,8 @@ pub(super) fn router_with_default(store:ProjectStore,base:Shared,default_project
         .route("/api/projects/{slug}/tegola/plan",post(tegola_compile::plan).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects/{slug}/tegola/prepare",post(tegola_compile::prepare).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects/{slug}/tegola/activate",post(tegola_compile::manager::activate).layer(DefaultBodyLimit::max(2048)))
+        .route("/api/projects/{slug}/tegola/preview/composite/{z}/{x}/{y}",post(scoped_partial_preview).layer(DefaultBodyLimit::max(256*1024)))
+        .route("/api/projects/{slug}/tegola/preview/diagnostics/{receipt}",get(scoped_partial_receipt))
         .route("/api/projects/{slug}/tegola/tiles/{z}/{x}/{y}",get(scoped_tegola_tile))
         .route("/api/projects/{slug}/tegola/style.json",get(scoped_tegola_style))
         .route("/api/projects/{slug}/tegola/tilejson.json",get(scoped_tegola_tilejson))
@@ -1544,6 +1619,7 @@ pub(super) fn router_with_default(store:ProjectStore,base:Shared,default_project
             get(scoped_metadata),
         )
         .route("/api/projects/{slug}/manual-query/validate", post(scoped_manual_query).layer(DefaultBodyLimit::max(16*1024)))
+        .route("/api/projects/{slug}/saved-select/validate",post(saved_select_api::validate).layer(DefaultBodyLimit::max(32*1024)))
         .route("/api/projects/{slug}/layers", get(scoped_layers))
         .route("/api/projects/{slug}/tilejson/{id}", get(scoped_tilejson))
         .route("/api/projects/{slug}/legend", get(scoped_legend))

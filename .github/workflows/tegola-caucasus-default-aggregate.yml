@@ -1,0 +1,164 @@
+name: Real North Caucasus default aggregate and legacy compatibility
+on:
+  push:
+    branches: ['validation/tegola-project-compiler-default-aggregate-20261230','validation/tegola-project-compiler-integrated-20261230']
+    paths: ['.github/workflows/tegola-caucasus-default-aggregate.yml','tests/tegola_caucasus_all_original_large.py','src/**','tools/**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  real-caucasus-original:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
+      - name: Exact previously verified public Geofabrik artifact (ODbL)
+        shell: bash
+        env:
+          GH_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/caucasus-source" "$RUNNER_TEMP/caucasus-original-result"
+          dir="$RUNNER_TEMP/caucasus-source"
+          curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 20 --retry 4 --retry-all-errors --max-time 300 --max-filesize 150000000 -H "Authorization: Bearer $GH_ARTIFACT_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/18214897488/zip" -o "$dir/source.zip"
+          echo "4c6fe53bffb43f8a39bc49e853a2c16913813ea645e609fe1cf5282911a8060e  $dir/source.zip" | sha256sum -c
+          python3 - "$dir" <<'PY'
+          import hashlib,pathlib,sys,zipfile
+          root=pathlib.Path(sys.argv[1]);sha=hashlib.sha256();md5=hashlib.md5()
+          with zipfile.ZipFile(root/'source.zip') as archive:
+              item=archive.getinfo('region.osm.pbf');assert item.file_size==130332838
+              with archive.open(item) as source,(root/'region.osm.pbf').open('wb') as out:
+                  while chunk:=source.read(1024*1024):sha.update(chunk);md5.update(chunk);out.write(chunk)
+          assert sha.hexdigest()=='88e6a4be6c4545b357bb5be662a4ecf6df9c886c52ae39bc6aa2938c5c85b9b0'
+          assert md5.hexdigest()=='6156c2f84bee80193ef752e6fa86bd2a'
+          (root/'source.zip').unlink()
+          print('CAUCASUS_ORIGINAL_EXACT_SOURCE',sha.hexdigest(),md5.hexdigest())
+          PY
+          curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 20 --retry 4 --retry-all-errors --max-time 120 --max-filesize 1000000 -H "Authorization: Bearer $GH_ARTIFACT_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/18224809316/zip" -o "$dir/layout-baseline.zip"
+          echo "ceee6d65df8aa80c5c765de99a8cdb8375db424ce2c979927654103c3d43daec  $dir/layout-baseline.zip" | sha256sum -c
+      - name: Actual imported source, standard aggregate primary and original native parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd examples
+          export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
+          export COMPOSE_PROJECT_NAME="caucasus-original-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export OSM_PBF="$RUNNER_TEMP/caucasus-source/region.osm.pbf" DEM_MODE=off OSM_CACHE_MB=512 OSM_THREADS=2
+          export OSM_SHA256=88e6a4be6c4545b357bb5be662a4ecf6df9c886c52ae39bc6aa2938c5c85b9b0
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          echo "::add-mask::$MAP_READER_PASSWORD"
+          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18084 IMPORT_MODE=auto MAP_LOG_LEVEL=debug MAP_LOG_FORMAT=json MAP_DISK_TILE_CACHE_MODE=off
+          export MAP_CACHE_HOST_DIR="$PWD/store/cache"
+          export MAP_EXAMPLE_SEED_PRESETS=0
+          unset MAP_TEGOLA_PROJECT_AGGREGATE_ADMISSION MAP_TEGOLA_GROUP_CACHE
+          trap 'docker compose logs --no-color renderer > "$RUNNER_TEMP/caucasus-original-result/renderer.log" || true; docker compose --project-directory . -f import/compose.yml logs --tail=80 db importer || true; docker compose --profile "*" down -v || true' EXIT
+          docker compose --project-directory . -f import/compose.yml build importer
+          docker compose build renderer
+          docker compose --project-directory . -f import/compose.yml up -d --wait db
+          docker compose --project-directory . -f import/compose.yml run --rm -T importer
+          generation="$(cat store/generations/active)"
+          test -n "$generation"
+          cp "store/generations/$generation/manifest.json" "$RUNNER_TEMP/caucasus-original-result/import-manifest.json"
+          docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET shared_preload_libraries='pg_stat_statements'"
+          docker compose restart db
+          for i in {1..120}; do docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres -d regional >/dev/null && break; sleep 1; done
+          docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'
+          ready() {
+            for i in {1..300}; do curl -fsS localhost:18084/healthz >/dev/null && return 0; sleep 2; done
+            curl -fsS localhost:18084/healthz >/dev/null
+          }
+          cat > compose.override.yml <<'EOF'
+          services:
+            renderer:
+              environment:
+                MAP_DISK_TILE_CACHE_MODE: "off"
+          EOF
+          mkdir -p "$RUNNER_TEMP/caucasus-original-result/standard"
+          docker compose up -d --no-deps renderer
+          ready
+          docker compose exec -T renderer sh -c 'test -z "${MAP_TEGOLA_GROUP_CACHE+x}"'
+          /usr/bin/python3 ../tests/tegola_caucasus_auto_layout_bench.py http://localhost:18084 "$RUNNER_TEMP/caucasus-original-result/standard" aggregate 1 initial
+          /usr/bin/python3 ../tests/tegola_caucasus_all_original_large.py http://localhost:18084 "$RUNNER_TEMP/caucasus-original-result" initial
+          docker compose restart renderer
+          ready
+          /usr/bin/python3 ../tests/tegola_caucasus_auto_layout_bench.py http://localhost:18084 "$RUNNER_TEMP/caucasus-original-result/standard" aggregate 1 restart
+          /usr/bin/python3 ../tests/tegola_caucasus_all_original_large.py http://localhost:18084 "$RUNNER_TEMP/caucasus-original-result" restart
+          docker compose logs --no-color renderer > "$RUNNER_TEMP/caucasus-original-result/parent-run.log"
+          # Same actual imported schema, no second PBF import. Change only the
+          # validation process's layout selector and compile the existing saved
+          # revision again. It must identify the exact same immutable map.
+          sed -i '/MAP_DISK_TILE_CACHE_MODE: "off"/i\      MAP_TEGOLA_GROUP_CACHE: "0"' compose.override.yml
+          docker compose up -d --no-deps --force-recreate renderer
+          ready
+          docker compose exec -T renderer sh -c 'test "$MAP_TEGOLA_GROUP_CACHE" = 0'
+          /usr/bin/python3 ../tests/tegola_caucasus_auto_layout_bench.py http://localhost:18084 "$RUNNER_TEMP/caucasus-original-result/standard" aggregate 1 control
+          sed -i 's/MAP_TEGOLA_GROUP_CACHE: "0"/MAP_TEGOLA_GROUP_CACHE: "1"/' compose.override.yml
+          docker compose up -d --no-deps --force-recreate renderer
+          ready
+          docker compose exec -T renderer sh -c 'test "$MAP_TEGOLA_GROUP_CACHE" = 1'
+          /usr/bin/python3 ../tests/tegola_caucasus_auto_layout_bench.py http://localhost:18084 "$RUNNER_TEMP/caucasus-original-result/standard" aggregate 1 legacy-prepare
+          sed -i '/MAP_TEGOLA_GROUP_CACHE:/d' compose.override.yml
+          docker compose up -d --no-deps --force-recreate renderer
+          ready
+          docker compose exec -T renderer sh -c 'test -z "${MAP_TEGOLA_GROUP_CACHE+x}"'
+          /usr/bin/python3 ../tests/tegola_caucasus_auto_layout_bench.py http://localhost:18084 "$RUNNER_TEMP/caucasus-original-result/standard" aggregate 1 legacy-rebind
+          /usr/bin/python3 ../tests/tegola_caucasus_auto_layout_bench.py http://localhost:18084 "$RUNNER_TEMP/caucasus-original-result/standard" aggregate 1 mutation
+          python3 - "$RUNNER_TEMP/caucasus-source/layout-baseline.zip" "$RUNNER_TEMP/caucasus-original-result/standard/initial.json" "$RUNNER_TEMP/caucasus-original-result/import-manifest.json" "$RUNNER_TEMP/caucasus-original-result/standard/control.json" <<'PY'
+          import copy,json,re,sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              hits=[n for n in z.namelist() if n.endswith('1-aggregate/initial.json')]
+              assert len(hits)==1,hits
+              old=json.loads(z.read(hits[0]))
+              old_import=json.loads(z.read('import-manifest.json'))
+          new=json.load(open(sys.argv[2]));new_import=json.load(open(sys.argv[3]));control=json.load(open(sys.argv[4]))
+          # Group SQL identities deliberately contain the schema generation.
+          # Cross-import comparison authenticates every input/inventory field
+          # except run-specific generation/schema, generated config digest,
+          # and timing. Exact SQL contract comparison is separately enforced
+          # by the same-import explicit 0 compile above.
+          def normalize_import(value):
+              m=copy.deepcopy(value);g=m.pop('generation');assert re.fullmatch('[0-9a-f]{16}',g)
+              assert re.fullmatch('[0-9a-f]{64}',m['artifacts']['style/config.json'].pop('sha256'))
+              m.pop('stage_seconds')
+              for rel in m['inventory']['relations']:
+                  assert rel[0]=='map_region_'+g,rel
+                  rel[0]='map_region_<verified_generation>'
+              return m
+          assert normalize_import(old_import)==normalize_import(new_import),'pinned import source/inventory contract changed'
+          assert control['map']==new['map'] and control['source_contracts']==new['disk']['source_contracts'] and control['sql_mvt']==control['sql_direct']==0
+          print('AUTO_AGGREGATE_CROSS_IMPORT_IDENTITY_PASS',old_import['generation'],new_import['generation'],flush=True)
+          assert old['signatures'].keys()==new['signatures'].keys()
+          for k,v in old['signatures'].items():
+              actual=new['signatures'][k]
+              if k.startswith('png:'):assert actual['rgba']==v['rgba'],k
+              else:assert actual['logical']==v['logical'],k
+          print('AUTO_AGGREGATE_PRIOR_REAL_ORACLE_PASS',len(new['signatures']),'exact same-import SQL contract, same pinned source/inventory, logical PBF/native RGBA',flush=True)
+          print('AUTO_AGGREGATE_ACTUAL_DISK',json.dumps(new['disk']['after']),flush=True)
+          PY
+          docker compose logs --no-color renderer > "$RUNNER_TEMP/caucasus-original-result/renderer.log"
+          python3 - "$RUNNER_TEMP/caucasus-original-result/parent-run.log" <<'PY'
+          import json,sys,collections,statistics,math
+          rows=[]
+          for line in open(sys.argv[1]):
+              try: e=json.loads(line.split('| ',1)[1])['fields']
+              except (IndexError,ValueError,KeyError): continue
+              if e.get('message')=='tegola_verified_decode' and (e.get('source_z'),e.get('source_x'),e.get('source_y'))==(14,10273,6004):rows.append(e)
+          print('PARENT_DECODE_EVENTS',len(rows))
+          assert rows,'missing parent decode diagnostics'
+          for shared in (False,True):
+              selected=[e for e in rows if e.get('shared') is shared]
+              print('PARENT_DECODE_SHARED',shared,'count',len(selected))
+              if selected:
+                  for key in ('acquire_ms','decode_ms'):
+                      values=sorted(float(e[key]) for e in selected if key in e)
+                      if values:print('PARENT_DECODE_LATENCY',shared,key,'p50',statistics.median(values),'p95',values[math.ceil(.95*len(values))-1],'max',values[-1])
+          assert any(e.get('shared') is True for e in rows),'overlap decode coalescing not observed'
+          PY
+          docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' > "$RUNNER_TEMP/caucasus-original-result/resources.txt" || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: caucasus-default-aggregate-parent-coalesce
+          path: ${{ runner.temp }}/caucasus-original-result

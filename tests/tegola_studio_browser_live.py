@@ -60,11 +60,15 @@ def run():
                         page.set_viewport_size({'width':w,'height':h});page.goto(base+'/studio?project=tegola-ui&lang=ru')
                         page.locator('#health[data-status=ok]').wait_for(state='attached')
                         page.wait_for_function("document.querySelector('#tileStatus')?.innerText.match(/^PNG · [1-9]/)",timeout=120000)
+                        assert page.locator('#map canvas.maplibregl-canvas').count()==1, 'native PNG did not use MapLibre'
+                        assert page.locator('.ol-viewport').count()==0, 'old map engine still mounted'
                         native=page.locator('#map').screenshot(path=str(OUT/f'tegola-png-{w}.png'))
                         assert sum(r>235 and b>235 and g<25 for r,g,b in Image.open(io.BytesIO(native)).convert('RGB').getdata())>100,w
+                        page.evaluate("window.__rmsCanvas=document.querySelector('#map canvas.maplibregl-canvas')")
                         before=len(requests);page.get_by_role('button',name='PBF + JSON',exact=True).click()
                         page.wait_for_function("document.querySelector('[data-vector-state=ready],[data-vector-state=error]')!==null",timeout=120000)
                         assert page.locator('[data-vector-state=ready]').count()==1,(page.locator('.maplibre-state').inner_text(),responses[-20:])
+                        assert page.evaluate("!!window.__rmsCanvas && window.__rmsCanvas===document.querySelector('#map canvas.maplibregl-canvas') && document.querySelectorAll('canvas.maplibregl-canvas').length===1"), 'PNG/PBF replaced the MapLibre canvas'
                         image=page.locator('.maplibre-host').screenshot(path=str(OUT/f'tegola-studio-{w}.png'))
                         pixels=list(Image.open(io.BytesIO(image)).convert('RGB').getdata())
                         assert sum(r>235 and b>235 and g<25 for r,g,b in pixels)>100,w

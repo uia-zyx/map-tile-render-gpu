@@ -78,7 +78,7 @@ impl GroupKey {
     pub(super) fn for_layer(l:&Layer,bbox:[f64;4],tight:Option<[f64;4]>,zoom:Option<(&FeatureZoom,u8)>,auto:bool)->Option<Self>{
         // An inactive managed source is not an eligible external SQL union.
         // Coalescence must never manufacture a fallback query for it.
-        if managed_regional_candidate(l){return None;}
+        if requires_tegola(l){return None;}
         let binding=l.catalog_leaf.as_ref()?;
         let dsn=l.dsn.as_deref()?;
         let explicit=l.query_group.is_some();
@@ -189,12 +189,12 @@ fn digest(bytes: impl AsRef<[u8]>) -> [u8;32] { let value=Sha256::digest(bytes.a
 pub(super) fn source_identities(layers:&[Layer])->anyhow::Result<Vec<Option<SourceIdentity>>> {
     layers.iter().map(|l| {
         let Some(dsn)=l.dsn.as_deref() else{return Ok(None)};
-        let (source,filter)=match &l.catalog_leaf{
+        let (source,filter)=if let Some(q)=&l.query{(serde_json::to_vec(&("query",&l.cache_source_alias,dsn,q.source_id(),&q.fingerprint,&q.data_revision))?,serde_json::to_vec(&q.filter)?)}else{match &l.catalog_leaf{
             Some(b)=>(serde_json::to_vec(&("catalog",&l.cache_source_alias,dsn,b.source_id(),&b.table))?,
                       serde_json::to_vec(&b.filter)?),
             None=>(serde_json::to_vec(&("configured",&l.cache_source_alias,dsn,&l.cfg.table,&l.cfg.geometry_column))?,
                    b"null".to_vec()),
-        };
+        }};
         Ok(Some(SourceIdentity{source:digest(source),filter:digest(filter)}))
     }).collect()
 }
@@ -204,6 +204,7 @@ pub(super) fn source_identities(layers:&[Layer])->anyhow::Result<Vec<Option<Sour
 fn managed_regional_table(source:&str,schema:&str,table:&str,geom:&str)->bool{
     source=="regional"&&(schema=="map_region"||schema.strip_prefix("map_region_").is_some_and(|g|g.len()==16&&g.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'))))&&matches!(table,"planet_osm_point"|"planet_osm_line"|"planet_osm_polygon")&&geom=="way"
 }
+pub(super) fn requires_tegola(l:&Layer)->bool{l.query.is_some()||managed_regional_candidate(l)}
 pub(super) fn managed_regional_candidate(l:&Layer)->bool{
     // The historical plain schema is a managed legacy identity, not an
     // immutable generation. It must not be reclassified as external SQL.
@@ -395,7 +396,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
         .ok_or_else(|| bad("missing vector source"))?;
     let cache = &app.source_cache;
     let identity=app.source_identities[idx].ok_or_else(||bad("missing vector source identity"))?;
-    if super::tegola_live::selected(app)||managed_regional_candidate(l){
+    if super::tegola_live::selected(app)||requires_tegola(l){
         let fatal=|status,code,message,retryable|SourceRenderFailure::Fatal(super::ApiErrorData::typed(status,message,code,retryable).at("tegola_source",Some(&l.cfg.id)));
         if fresh||mask_filter.is_some(){return Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_frozen_source","Tegola source is frozen; recompile the saved generation instead of forcing SQL or masks",false));}
         let tile=tile.ok_or_else(||fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_viewport","Tegola source requires a bounded native XYZ viewport",false))?;
@@ -404,7 +405,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
         return match result{
             Ok(data)=>{if let Some(m)=memo{let at=Instant::now();m.record_oldest_hit(at);m.record_deadline(at,Duration::from_secs(86400));}
                 super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"tegola_cache");Ok(data)},
-            Err(error)=>Err(SourceRenderFailure::Fatal(super::tegola_live::source_error(app,Some(idx),tile,error)))
+            Err(error)=>Err(super::tegola_live::source_failure(app,idx,tile,error,memo.map(FailureMemo::tegola_memo)))
 
         };
     }
@@ -562,7 +563,7 @@ mod tests {
         fn source(dsn:&str,table:&str,geom:&str,alias:&str,color:[f32;4])->Layer{
             let cfg=serde_json::from_value(serde_json::json!({"id":"layer","title":"Test","kind":"postgis","table":table,
                 "geometry_column":geom,"style":{"fill":color}})).unwrap();
-            Layer{cfg,scene:None,overlay:None,dsn:Some(dsn.into()),catalog_leaf:None,cache_source_alias:alias.into(),query_group:None}
+            Layer{cfg,scene:None,overlay:None,dsn:Some(dsn.into()),catalog_leaf:None,query:None,cache_source_alias:alias.into(),query_group:None}
         }
         let red=[1.,0.,0.,1.];let blue=[0.,0.,1.,1.];
         let a=source("host=alpha dbname=maps user=reader","public.features","geom","source",red);

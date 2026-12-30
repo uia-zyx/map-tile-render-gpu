@@ -36,5 +36,44 @@ services:
           create_host_path: false
     restart: "no"
     security_opt: [no-new-privileges:true]
+  # Explicit one-shot file preparation. The renderer never receives the
+  # writer's password; unlike the regional OSM importer this role is not admin.
+  file-importer:
+    image: "${MAP_IMPORTER_IMAGE:-${COMPOSE_PROJECT_NAME:-map-regional}-importer}"
+    build:
+      context: .
+      dockerfile: import/Dockerfile
+    profiles: [files]
+    user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: ["/usr/bin/python3", "/app/vector_import.py"]
+    read_only: true
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    environment:
+      HOME: /tmp
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: regional
+      PGUSER: "${MAP_VECTOR_WRITER_USER:-map_vector_writer}"
+      PGPASSWORD: "${MAP_VECTOR_WRITER_PASSWORD:-}"
+      RMS_VECTOR_ADAPTER_DIR: /vector-adapters
+    volumes:
+      - ./import/vector_import.py:/app/vector_import.py:ro
+      - ../src/project:/vector-adapters:ro
+      - type: bind
+        source: "${VECTOR_IMPORT_HOST_DIR:-./store/vector}"
+        target: /files
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${VECTOR_IMPORT_BUNDLE_HOST_DIR:-./store/file-catalog}"
+        target: /catalog
+        bind:
+          create_host_path: false
+    restart: "no"
+    security_opt: [no-new-privileges:true]
 volumes:
   regional_database:

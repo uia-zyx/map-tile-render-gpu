@@ -8,3 +8,6 @@ pub mod raster_cache;
 pub mod cog;
 pub mod mvt_decode;
 pub mod tegola_project_cache;
+
+#[path="../server/project_services/saved_select.rs"]
+pub mod saved_select;

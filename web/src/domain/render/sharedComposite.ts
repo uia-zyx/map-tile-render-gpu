@@ -34,7 +34,8 @@ export function compositeBody(c:SharedComposite,renderer:Renderer,recoverSources
  if(!c.preview&&!recoverSources)return undefined;
  return JSON.stringify({layers:c.preview??c.layers.map(id=>({id})),priorities:c.priorities,buffer:c.buffer,...(renderer!=='auto'?{renderer}:{}),...(recoverSources?{recover_sources:true}:{})});
 }
-export function compositeTileUrl(c:SharedComposite,renderer:Renderer,prefix='',absolute=false,recoverSources=false){
+export function compositeTileUrl(c:SharedComposite,renderer:Renderer,prefix='',absolute=false,recoverSources=false,operatorPreviewBinding?:string){
+ if(operatorPreviewBinding&&recoverSources)return (absolute?location.origin:'')+prefix+'/tegola/preview/composite/{z}/{x}/{y}.png?binding='+encodeURIComponent(operatorPreviewBinding);
  if(c.preview||recoverSources)return (absolute?location.origin:'')+prefix+'/composite/{z}/{x}/{y}.png';
  const q=new URLSearchParams({layers:c.layers.join(','),buffer:String(c.buffer),priorities:c.priorities.join(',')});
  if(renderer!=='auto')q.set('renderer',renderer);

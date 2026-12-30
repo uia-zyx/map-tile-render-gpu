@@ -1,5 +1,4 @@
 import {createRoot} from 'react-dom/client';
-import 'ol/ol.css';
 import './styles/global.css';
 import './styles/dataWorkspace.css';
 import {App} from './app/App';

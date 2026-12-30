@@ -65,6 +65,8 @@ impl CacheFault{
               "Tegola group publication not complete"=>("producer_group_pending",Busy),
               "Tegola request physical anchor budget exceeded"=>("request_anchor_count",Budget),
               "managed membership index budget exceeded"|"Tegola derived membership scene budget exceeded"=>("request_membership_bytes",Budget),
+              "Tegola partial preview decoded request budget exceeded"=>("request_decoded_bytes",Budget),
+              "original packet admission exceeded"|"original geometry aggregate admission exceeded"|"original geometry vertex admission exceeded"|"WKB vertex budget"=>("native_original_geometry_budget",Budget),
               "native measured feature lacks metadata"=>("measured_metadata_missing",InvalidData),
               "native measured encoded vertex order differs"|"native measured path vertex count differs"|"native measured path collapsed"=>("measured_encoding_mismatch",InvalidData),
               "native measured segment length differs from encoded geometry"|"native measured source fragments overlap or disagree"|"invalid ordered native line measures"=>("measured_order_or_length",InvalidData),
@@ -91,7 +93,7 @@ impl CacheFault{
         }
         // A known validation phase establishes invalid data even when a
         // future third-party decoder returns an opaque error.
-        if matches!(phase,"native_decode"|"membership_validate"|"exact_point_validate"|"line_measure_validate"|"property_validate"){
+        if matches!(phase,"native_decode"|"membership_validate"|"exact_point_validate"|"line_measure_validate"|"property_validate"|"original_geometry_validate"){
             result.class=InvalidData;result.cause="native_payload_rejected";
         }else if phase=="producer_start"{result.cause="producer_start_failed";}
         result

@@ -9,6 +9,7 @@ on:
       - 'src/data/mod.rs'
       - 'src/server/project_services/live_projects.rs'
       - 'src/server/cache/source_cache.rs'
+      - 'src/server/api/tegola_live.rs'
       - 'src/server/cache/parent_vector_cache.rs'
       - 'src/server/cache/parent_vector_disk.rs'
       - 'src/project/mod.rs'
@@ -16,10 +17,19 @@ on:
       - 'src/project/project_upload.rs'
       - 'src/project/gpkg_inspect.py'
       - 'src/project/gpkg_convert.py'
+      - 'src/project/vector_file.py'
+      - 'tests/project_vector_file_upload_smoke.py'
+      - 'examples/import/vector_import.py'
+      - 'examples/config/compose.files.yml'
+      - 'examples/import/compose.yml'
+      - 'tests/vector_files_tegola_live.py'
       - 'src/project/mbtiles_normalize.py'
       - 'tests/project_mbtiles_upload_smoke.py'
       - 'web/src/components/data/ConnectionsPanel.tsx'
       - 'web/src/components/data/ProjectStructureEditor.tsx'
+      - 'web/src/components/data/CatalogFieldBrowser.tsx'
+      - 'web/src/domain/project/projectEditDomain.ts'
+      - 'web/src/domain/project/projectEditDomain.test.ts'
       - 'tests/project_gpkg_upload_smoke.py'
       - 'tests/multi_db_gpkg_smoke.py'
       - 'tests/data_connections_browser_smoke.mjs'
@@ -32,6 +42,7 @@ on:
       - 'src/data/mod.rs'
       - 'src/server/project_services/live_projects.rs'
       - 'src/server/cache/source_cache.rs'
+      - 'src/server/api/tegola_live.rs'
       - 'src/server/cache/parent_vector_cache.rs'
       - 'src/server/cache/parent_vector_disk.rs'
       - 'src/project/mod.rs'
@@ -39,10 +50,19 @@ on:
       - 'src/project/project_upload.rs'
       - 'src/project/gpkg_inspect.py'
       - 'src/project/gpkg_convert.py'
+      - 'src/project/vector_file.py'
+      - 'tests/project_vector_file_upload_smoke.py'
+      - 'examples/import/vector_import.py'
+      - 'examples/config/compose.files.yml'
+      - 'examples/import/compose.yml'
+      - 'tests/vector_files_tegola_live.py'
       - 'src/project/mbtiles_normalize.py'
       - 'tests/project_mbtiles_upload_smoke.py'
       - 'web/src/components/data/ConnectionsPanel.tsx'
       - 'web/src/components/data/ProjectStructureEditor.tsx'
+      - 'web/src/components/data/CatalogFieldBrowser.tsx'
+      - 'web/src/domain/project/projectEditDomain.ts'
+      - 'web/src/domain/project/projectEditDomain.test.ts'
       - 'tests/project_gpkg_upload_smoke.py'
       - 'tests/multi_db_gpkg_smoke.py'
       - 'tests/data_connections_browser_smoke.mjs'
@@ -50,7 +70,7 @@ on:
 jobs:
   data-catalog:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
@@ -61,9 +81,59 @@ jobs:
       - name: Actual Debian GeoPackage isolated conversion, malicious inputs, limits, restart
         run: |
           docker run --rm --network none -v "$PWD/tests/project_gpkg_upload_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py /usr/local/bin/map-tile-render-gpu
+      - name: Actual Shapefile ZIP and FlatGeobuf import with field discovery and archive refusals
+        run: |
+          docker run --rm --network none -v "$PWD/tests/project_vector_file_upload_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py /usr/local/bin/map-tile-render-gpu
       - name: Actual Debian raster MBTiles import and native PNG/WMS
         run: |
           docker run --rm --network none -v "$PWD/tests/project_mbtiles_upload_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py /usr/local/bin/map-tile-render-gpu
+      - name: Actual non-OSM vector files to read-only PostGIS catalog and shared Tegola
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/map-file-tegola"
+          mkdir -p "$root"/{projects,export,cache,ipc}
+          chmod 700 "$root"/{projects,export,cache,ipc}
+          net="rms-files-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"; db="$net-db"; render="$net-render"
+          cleanup() {
+            docker rm -f "$render" "$db" >/dev/null 2>&1 || true
+            docker network rm "$net" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker network create "$net" >/dev/null
+          admin=$(openssl rand -hex 16); writer=$(openssl rand -hex 16); reader=$(openssl rand -hex 16)
+          for v in "$admin" "$writer" "$reader"; do echo "::add-mask::$v"; done
+          docker run -d --name "$db" --network "$net" --network-alias files-db -e POSTGRES_PASSWORD="$admin" -e POSTGRES_DB=map_files postgis/postgis:16-3.7 -c shared_preload_libraries=pg_stat_statements >/dev/null
+          for i in {1..60}; do docker exec "$db" pg_isready -h 127.0.0.1 -U postgres -d map_files >/dev/null 2>&1 && break; sleep 1; done
+          docker exec "$db" pg_isready -h 127.0.0.1 -U postgres -d map_files
+          docker exec -i "$db" psql -X -v ON_ERROR_STOP=1 -v wp="$writer" -v rp="$reader" -U postgres -d map_files <<'SQL'
+          CREATE EXTENSION IF NOT EXISTS postgis;
+          CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+          CREATE ROLE map_vector_writer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'wp';
+          CREATE ROLE map_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'rp';
+          ALTER ROLE map_reader SET default_transaction_read_only=on;
+          CREATE SCHEMA rms_vector_import AUTHORIZATION map_vector_writer;
+          SQL
+          docker build -t rms-file-importer-ci -f examples/import/Dockerfile examples
+          docker run --rm --network none --user "$(id -u):$(id -g)" -v "$root:/fixture" -v "$PWD/tests/vector_files_tegola_live.py:/proof.py:ro" --entrypoint /usr/bin/python3 rms-file-importer-ci /proof.py fixture /fixture
+          importer=(docker run --rm --network "$net" --read-only --tmpfs /tmp:size=256m,mode=1777 --user "$(id -u):$(id -g)" -v "$root:/fixture" -v "$PWD/examples/import/vector_import.py:/app/vector_import.py:ro" -v "$PWD/src/project:/vector-adapters:ro" -e HOME=/tmp -e RMS_VECTOR_ADAPTER_DIR=/vector-adapters -e PGHOST=files-db -e PGPORT=5432 -e PGDATABASE=map_files -e PGUSER=map_vector_writer -e PGPASSWORD="$writer" --entrypoint /usr/bin/python3 rms-file-importer-ci /app/vector_import.py --input /fixture/survey.zip --input /fixture/sites.gpkg --input /fixture/rivers.fgb)
+          echo "Discover actual mounted vector files"
+          "${importer[@]}" > "$root/discovery.json"
+          python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); assert not v["executed"] and {x["name"] for x in v["layers"]}=={"parks","sites","rivers"}' "$root/discovery.json"
+          mapfile -t requested < <(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); print("\n".join(x["id"]+":"+f["column"] for x in v["layers"] for f in x["fields"]))' "$root/discovery.json")
+          exposed=(); for f in "${requested[@]}"; do exposed+=(--expose "$f"); done
+          echo "Publish actual immutable PostGIS catalog with restricted writer"
+          "${importer[@]}" --execute --bundle-dir /fixture/bundle "${exposed[@]}" > "$root/result.json"
+          echo "Verify identical import reuses existing revision"
+          "${importer[@]}" --execute "${exposed[@]}" > "$root/repeated.json"
+          cmp "$root/result.json" "$root/repeated.json"
+          external=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["environment"]["MAP_TEGOLA_EXTERNAL_REVISIONS_JSON"])' "$root/result.json")
+          fields=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["environment"]["MAP_TEGOLA_PROJECT_FIELDS_JSON"])' "$root/result.json")
+          docker run -d --name "$render" --network "$net" --user "$(id -u):$(id -g)" -p 127.0.0.1:18087:8080 -v "$root:/fixture" -e HOME=/tmp -e MAP_RENDERER=cpu -e MAP_CONFIG=/fixture/bundle/config.json -e MAP_PROJECTS_DIR=/fixture/projects -e MAP_BIND=0.0.0.0:8080 -e MAP_TEGOLA_ACTIVATION=1 -e MAP_TEGOLA_EXAMPLE_BOOTSTRAP=0 -e MAP_MVT_ENABLE=1 -e MAP_DISK_TILE_CACHE_MODE=off -e MAP_TEGOLA_PROJECT_EXPORT_ROOT=/fixture/export -e MAP_TEGOLA_CACHE_ROOT=/fixture/cache -e MAP_TEGOLA_IPC_ROOT=/fixture/ipc -e MAP_TILEJSON_ORIGIN=http://127.0.0.1:18087 -e MAP_TEGOLA_EXTERNAL_REVISIONS_JSON="$external" -e MAP_TEGOLA_PROJECT_FIELDS_JSON="$fields" -e MAP_VECTOR_READ_DSN="postgres://map_reader:$reader@files-db/map_files?sslmode=disable" --entrypoint /usr/local/bin/map-tile-render-gpu map-data-catalog-ci
+          for i in {1..60}; do curl -fsS localhost:18087/healthz >/dev/null && break; sleep 1; done
+          curl -fsS localhost:18087/healthz >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends python3-pil
+          /usr/bin/python3 tests/vector_files_tegola_live.py http://127.0.0.1:18087 "$root" "$db"
       - name: Two actual isolated PostGIS databases, unavailable aliases and file data
         shell: bash
         run: |
@@ -149,4 +219,5 @@ jobs:
           path: |
             ${{ runner.temp }}/map-data-catalog/browser/*.png
             ${{ runner.temp }}/map-data-catalog/multi-db-gpkg-native.png
+            ${{ runner.temp }}/map-file-tegola/imported-native-map.png
           if-no-files-found: warn

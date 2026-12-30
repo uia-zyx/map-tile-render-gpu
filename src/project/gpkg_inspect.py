@@ -70,7 +70,25 @@ for name, geom, kind, contents_srs, geom_srs, org, epsg in rows:
                                'MULTILINESTRING', 'POLYGON', 'MULTIPOLYGON', 'GEOMETRYCOLLECTION'}
         and contents_srs == geom_srs and type(epsg) is int and 0 < epsg <= 999999
         and isinstance(org, str) and org.upper() == 'EPSG' and type(geom_srs) is int and geom_srs > 0):
-        layers.append({'name': name, 'geometry_type': kind, 'source_epsg': epsg})
+        # Physical schema only, no row scan. GeoPackage's INTEGER primary key
+        # is the OGR feature identifier, not an ordinary property.
+        fields = []
+        for field_name, native, notnull, pk in db.execute(
+            'SELECT name,type,"notnull",pk FROM pragma_table_info(?) ORDER BY cid', (name,)):
+            if field_name == geom or (pk and native.upper() == "INTEGER"):
+                continue
+            assert isinstance(field_name, str) and 0 < len(field_name.encode("utf-8")) <= 200
+            assert not any(unicodedata.category(ch) in {"Cc", "Cf"} for ch in field_name)
+            assert isinstance(native, str) and len(native) <= 128
+            base = native.upper().split("(")[0].strip()
+            field_kind = ("boolean" if base == "BOOLEAN" else
+                          "integer" if base in {"TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT"} else
+                          "number" if base in {"FLOAT", "DOUBLE", "REAL"} else
+                          "text" if base == "TEXT" else "unsupported")
+            fields.append({"name": field_name, "kind": field_kind, "native_type": native,
+                           "nullable": not bool(notnull)})
+        assert len(fields) <= 256
+        layers.append({'name': name, 'geometry_type': kind, 'source_epsg': epsg, 'fields': fields})
 
 # Require the exact built-in RTree grammar, with no arbitrary virtual module
 # options. This accommodates the standard GDAL quoted-name declaration.

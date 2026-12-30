@@ -1,0 +1,22 @@
+# Optional non-OSM vector-file catalog renderer. Run from examples with
+# -f compose.yml -f config/compose.files.yml; never run it alongside the
+# regional renderer with the same project/cache volumes and port.
+services:
+  renderer:
+    entrypoint: ["/usr/local/bin/map-entrypoint"]
+    env_file:
+      - ./config/renderer.env
+      - "${VECTOR_IMPORT_BUNDLE_HOST_DIR:-./store/file-catalog}/current/renderer.env"
+    environment:
+      MAP_CONFIG: /file-catalog/config.json
+      MAP_TEGOLA_ACTIVATION: "1"
+      MAP_TEGOLA_EXAMPLE_BOOTSTRAP: "0"
+      MAP_MVT_ENABLE: "1"
+      MAP_VECTOR_READ_DSN: "${MAP_VECTOR_READ_DSN:-}"
+    volumes:
+      - type: bind
+        source: "${VECTOR_IMPORT_BUNDLE_HOST_DIR:-./store/file-catalog}/current"
+        target: /file-catalog
+        read_only: true
+        bind:
+          create_host_path: false

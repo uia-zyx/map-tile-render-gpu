@@ -148,8 +148,9 @@ with tempfile.TemporaryDirectory() as work:
         status,out = action(b,"a","inspect",data)
         assert status==200, (status,out)
         catalog=json.loads(out)
-        assert catalog=={"layers":[{"name":"parks 3857","geometry_type":"POLYGON","source_epsg":3857},
-            {"name":"Точки","geometry_type":"POINT","source_epsg":4326}],"unsupported_layers":0}, catalog
+        assert catalog["unsupported_layers"]==0 and [{k:v for k,v in x.items() if k!="fields"} for x in catalog["layers"]]==[
+            {"name":"parks 3857","geometry_type":"POLYGON","source_epsg":3857},{"name":"Точки","geometry_type":"POINT","source_epsg":4326}], catalog
+        assert all(x["fields"]==[{"name":"name","kind":"text","native_type":"TEXT","nullable":True}] for x in catalog["layers"]),catalog
         status,out=action(b,"a","inspect",unsupported)
         assert status==200 and json.loads(out)["unsupported_layers"]==1, (status,out)
         assert action(b,"a","import",unsupported,layer="parks 3857")[0]==400

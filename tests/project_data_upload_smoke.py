@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory() as d:
         for project in ("a","b"):
             ok(b,f"/api/projects/{project}","POST",{"title":project,"clone_configured":False})
         assert upload(b,"missing","test.geojson",geo)[0]==404
-        for name,data,expected in [("../bad.geojson",geo,415),("bad.zip",geo,415),("bad.tif",b"<VRTDataset/>",400),("bad.geojson",b"not geojson",400),("bad.geojson",b'{"type":"Point","coordinates":[100000,0]}',400),("blank.tif",no_crs.read_bytes(),400),("large.geojson",b"x"*(8*1024*1024+1),413)]:
+        for name,data,expected in [("../bad.geojson",geo,415),("bad.zip",geo,400),("bad.tif",b"<VRTDataset/>",400),("bad.geojson",b"not geojson",400),("bad.geojson",b'{"type":"Point","coordinates":[100000,0]}',400),("blank.tif",no_crs.read_bytes(),400),("large.geojson",b"x"*(8*1024*1024+1),413)]:
             assert upload(b,"a",name,data)[0]==expected,(name,expected)
         assert json.loads(ok(b,"/api/projects/a/assets"))["assets"]==[]
         st,raw=upload(b,"a","parks.geojson",geo);assert st==200,raw

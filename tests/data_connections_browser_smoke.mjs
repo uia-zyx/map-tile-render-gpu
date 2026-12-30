@@ -129,6 +129,16 @@ try{
  if(await evaluate('document.querySelector('+JSON.stringify(alphaRow+' .structure-node')+').getAttribute("aria-expanded")==="true"'))await click(alphaRow+' .structure-node');
  await click(alphaRow+' .structure-node');
  await until('!!document.querySelector('+JSON.stringify(alphaRow+' .source-tree-actions button')+')','source actions expanded');
+ // Source actions render before the asynchronous metadata request completes.
+ const fieldBrowser=alphaRow+' .catalog-field-samples';
+ await until('document.querySelector('+JSON.stringify(fieldBrowser+' summary')+')?.textContent.includes("Доступные поля для условий")','actual registered metadata has loaded');
+ await click(fieldBrowser+' summary');
+ await until('document.querySelector('+JSON.stringify(fieldBrowser+' input[aria-label="Поиск полей"]')+')?.getBoundingClientRect().height>0','registered scalar field search visible');
+ await enter(fieldBrowser+' input[aria-label="Поиск полей"]','name');
+ await until('Array.from(document.querySelectorAll('+JSON.stringify(fieldBrowser+' .source-attributes li strong')+')).map(e=>e.textContent).join(",")==="name"','schema search selects name only');
+ await click(fieldBrowser+' button[aria-label="Примеры значений поля name"]');
+ await until('Array.from(document.querySelectorAll('+JSON.stringify(fieldBrowser+' code')+')).some(e=>e.textContent===JSON.stringify("Alpha only")&&e.getBoundingClientRect().height>0)','actual visible restricted PostGIS sample value');
+ await screenshot('catalog-field-samples-desktop');
  await clickText(alphaRow+' button','Добавить на карту');
  await until('document.querySelector('+JSON.stringify(alphaRow+' button[aria-label='+JSON.stringify('Удалить источник '+aliases['alpha-db'])+']')+')?.disabled===true','used real database source cannot be removed');
 
@@ -141,6 +151,9 @@ try{
  await until('document.querySelector(\'select[aria-label="Векторный слой GeoPackage"]\')?.options.length===3','two actual vector layers');
  assert.ok(await evaluate('Array.from(document.querySelectorAll(".data-structure button")).find(b=>b.textContent.includes("Загрузить в библиотеку")).disabled'));
  await select('select[aria-label="Векторный слой GeoPackage"]','parks 3857');
+ await clickText('.data-structure summary','Поля слоя');
+ await until('!!document.querySelector(\'input[aria-label="Поиск полей"]\') && Array.from(document.querySelectorAll(".data-structure details[open] li code")).some(e=>e.textContent==="name")','actual discovered file field schema');
+ await screenshot('gpkg-layer-fields-desktop');
  await clickText('.data-structure button','Загрузить в библиотеку');
  await until('Array.from(document.querySelectorAll(".data-structure p[role=status]")).some(e=>e.textContent.includes("EPSG:3857 → EPSG:4326"))','actual selected layer imported');
  await evaluate('document.querySelector(\'select[aria-label="Векторный слой GeoPackage"]\').scrollIntoView({block:"center"});true');
@@ -209,6 +222,28 @@ try{
  assert.equal((await fetch(cacheProject+'/cache/mode')).status,404);
  assert.ok(await evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth+1'));
  console.log('ACTUAL STUDIO single Tegola cache status, no legacy mode/clear: PASS');
+ // The same discovered field and sample are available in the actual layer filter editor.
+ await viewport(1440,900);
+ await navigate('/studio?project=ui&workspace=map');
+ const layerSelector='[data-node-id='+JSON.stringify(liveLayer.id)+'] .layer-name';
+ await until('!!document.querySelector('+JSON.stringify(layerSelector)+')','saved catalog layer on map');
+ await click(layerSelector);
+ await clickText('.selected-layer-actions button','Фильтр');
+ const modal='dialog.focused-node-modal[open]';
+ await until('!!document.querySelector('+JSON.stringify(modal+' .filter-tree-condition')+') && !!document.querySelector('+JSON.stringify(modal+' .catalog-field-samples summary')+')','registered field explorer and actual typed filter builder loaded');
+ await click(modal+' .catalog-field-samples summary');
+ await enter(modal+' input[aria-label="Поиск полей"]','name');
+ await until('Array.from(document.querySelectorAll('+JSON.stringify(modal+' .catalog-field-samples .source-attributes li strong')+')).map(e=>e.textContent).join(",")==="name"','filter field search selects name only');
+ await click(modal+' button[aria-label="Примеры значений поля name"]');
+ await until('Array.from(document.querySelectorAll('+JSON.stringify(modal+' .catalog-field-samples code')+')).some(e=>e.textContent===JSON.stringify("Alpha only")&&e.getBoundingClientRect().height>0)','visible sample in filter editor');
+ await select(modal+' select[aria-label="Атрибут фильтра"]','name');
+ await enter(modal+' input[aria-label="Значение фильтра"]','Alpha only');
+ await screenshot('catalog-field-filter-desktop');
+ await clickText(modal+' .structure-footer button','Применить фильтр к карте');
+ await until('!document.querySelector('+JSON.stringify(modal)+')','actual typed catalog condition saved');
+ const filtered=(await (await fetch(base+'/api/projects/ui')).json()).active.nodes.find(n=>n.id===liveLayer.id);
+ assert.ok(filtered?.filter&&JSON.stringify(filtered.filter).includes('"name"')&&JSON.stringify(filtered.filter).includes('"Alpha only"'),'discovered field and actual sample persisted as typed condition');
+ console.log('ACTUAL CATALOG_FIELD_SEARCH_SAMPLE_FILTER_PASS');
  assert.deepEqual(exceptions,[]);
  console.log('ACTUAL STUDIO independent PostGIS aliases, failed connection, selected GPKG import, save project, desktop/mobile RU/EN: PASS');
 }finally{

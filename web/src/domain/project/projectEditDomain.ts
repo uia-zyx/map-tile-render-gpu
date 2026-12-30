@@ -6,15 +6,18 @@ import type {ProjectDraft,ProjectNode,ProjectSource,Style,Layer,Catalog,ScaleRan
 import {validScaleRange,intersectScaleRanges} from "..";
 export type ActiveInputs={configured:Layer[];catalog:Catalog;manual_sql?:boolean};
 export type AssetRef={path:string;size_bytes:number};
-export type UploadedAsset=AssetRef&{created:boolean;metadata:{kind:'vector';feature_count:number;geometry_type:string;crs:string;imported_from?:{format:'geopackage';layer:string;source_crs:string;source_sha256:string}}|{kind:'raster';width:number;height:number;bands:number;bounds_wgs84:number[]}|{kind:'raster_tiles';tile_count:number;min_zoom:number;max_zoom:number;format:string;bounds_wgs84:number[]}};
-export const DATASET_FORMATS='.geojson,.gpkg,.tif,.tiff,.mbtiles';
+export type UploadedAsset=AssetRef&{created:boolean;metadata:{kind:'vector';feature_count:number;geometry_type:string;crs:string;imported_from?:{format:'geopackage'|'shapefile_zip'|'flatgeobuf';layer:string;source_crs:string;source_sha256:string}}|{kind:'raster';width:number;height:number;bands:number;bounds_wgs84:number[]}|{kind:'raster_tiles';tile_count:number;min_zoom:number;max_zoom:number;format:string;bounds_wgs84:number[]}};
+export const DATASET_FORMATS='.geojson,.gpkg,.zip,.fgb,.tif,.tiff,.mbtiles';
 export const isGeoPackage=(filename:string)=>/\.gpkg$/i.test(filename);
-export type GeoPackageCatalog={layers:{name:string;geometry_type:string;source_epsg:number}[];unsupported_layers:number};
+export const requiresVectorLayer=(filename:string)=>/\.(gpkg|zip|fgb)$/i.test(filename);
+export type VectorField={name:string;kind:'boolean'|'integer'|'number'|'text'|'unsupported';native_type:string;nullable:boolean};
+export type GeoPackageCatalog={layers:{name:string;geometry_type:string;source_epsg:number;fields?:VectorField[]}[];unsupported_layers:number};
 export function parseGeoPackageCatalog(value:unknown):GeoPackageCatalog{
  const v=value as GeoPackageCatalog|null;
  if(!v||!Array.isArray(v.layers)||v.layers.length<1||v.layers.length>64||!Number.isInteger(v.unsupported_layers)||v.unsupported_layers<0||v.unsupported_layers+v.layers.length>64||
     v.layers.some(l=>!l||typeof l.name!=='string'||!l.name||new TextEncoder().encode(l.name).length>200||
-      typeof l.geometry_type!=='string'||!l.geometry_type||!Number.isInteger(l.source_epsg)||l.source_epsg<1||l.source_epsg>999999)||
+      typeof l.geometry_type!=='string'||!l.geometry_type||!Number.isInteger(l.source_epsg)||l.source_epsg<1||l.source_epsg>999999||
+      (l.fields!==undefined&&(!Array.isArray(l.fields)||l.fields.length>256||l.fields.some(f=>!f||typeof f.name!=='string'||!f.name||new TextEncoder().encode(f.name).length>200||typeof f.native_type!=='string'||f.native_type.length>128||!['boolean','integer','number','text','unsupported'].includes(f.kind)||typeof f.nullable!=='boolean')||new Set(l.fields.map(f=>f.name)).size!==l.fields.length)))||
     new Set(v.layers.map(l=>l.name)).size!==v.layers.length)throw Error(translate('Некорректный список слоёв GeoPackage.'));
  return v;
 }
@@ -29,7 +32,7 @@ export function assetKind(asset:AssetRef):'vector'|'raster'|'dem'|null{
  return null;
 }
 export function uploadLimit(filename:string):number{
- return /\.geojson$/i.test(filename)?8*1024*1024:/\.(tiff?|mbtiles)$/i.test(filename)||isGeoPackage(filename)?32*1024*1024:0;
+ return /\.geojson$/i.test(filename)?8*1024*1024:/\.(tiff?|mbtiles)$/i.test(filename)||requiresVectorLayer(filename)?32*1024*1024:0;
 }
 export function assetTitle(asset:AssetRef):string{
  const basename=asset.path.split('/').pop()??asset.path;
