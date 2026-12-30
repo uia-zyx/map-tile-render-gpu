@@ -17,6 +17,9 @@ use std::time::Duration;
 use tokio_postgres::NoTls;
 #[path="tegola_original_sql.rs"]
 mod original_sql;
+#[path="tegola_maplibre_style.rs"]
+mod maplibre_style;
+use maplibre_style::{group_compatible,paint_for};
 const ORIGINAL_FIELD:&str="__rms_full_geometry";
 const MAX_GROUPS:usize=map_tile_render_gpu::tegola_project_cache::MAX_PROJECT_GROUPS;
 const MAX_LEAVES:usize=128;
@@ -399,20 +402,6 @@ fn fields_for_mask_sources(style:&Style,m:&TableMetadata,allow:Option<&BTreeSet<
 fn native_kind(s:&str)->MvtGeometryKind{if s.ends_with("Polygon"){MvtGeometryKind::Polygon}else if s.ends_with("LineString"){MvtGeometryKind::Line}else{MvtGeometryKind::Point}}
 fn geom_type(s:&str)->&str{if s.ends_with("Polygon"){"Polygon"}else if s.ends_with("LineString"){"LineString"}else{"Point"}}
 fn color(v:[f32;4])->String{format!("#{:02x}{:02x}{:02x}",(v[0].clamp(0.,1.)*255.).round() as u8,(v[1].clamp(0.,1.)*255.).round() as u8,(v[2].clamp(0.,1.)*255.).round() as u8)}
-fn paint_for(l:&Layer,g:&Group,member:Option<&str>)->Vec<Value>{
- let c=&l.cfg;let s=&c.style;let zooms=(c.min_zoom..=c.max_zoom).filter(|z|c.scale_range().includes(super::super::scale_visibility::xyz(*z))).collect::<Vec<_>>();
- if zooms.is_empty(){return vec![]}
- // Cached anchor holds latent geometry at every zoom. Use camera paint
- // expression (not source-worker minzoom) for native XYZ256 equivalent range.
- let lo=(*zooms.first().unwrap() as i32)-1;let hi=*zooms.last().unwrap() as i32;
- let opacity=|alpha:f32|{let a=alpha*c.opacity;if !c.visible{json!(0)}else if lo<=-1&&hi>=22{json!(a)}else if lo<=-1{json!(["step",["zoom"],a,hi,0])}else{json!(["step",["zoom"],0,lo,a,hi,0])}};
- let common=|suffix:&str,typ:&str|{let mut layer=json!({"id":format!("{}:{suffix}",c.id),"type":typ,"source":"map-data","source-layer":g.name,"metadata":{"rustmap:xyz_zoom":[zooms[0],zooms[zooms.len()-1]],"rustmap:leaf":c.id}});if let Some(member)=member{layer["filter"]=json!(["in",format!("|{member}|"),["get",MEMBER_FIELD]]);}layer};
- let mut out=Vec::new();let geom=geom_type(&g.geometry_type);
- if geom=="Polygon"&&s.fill[3]>0.{let mut x=common("fill","fill");x["paint"]=json!({"fill-color":color(s.fill),"fill-opacity":opacity(s.fill[3])});out.push(x);}
- if geom!="Point"&&s.width>0.&&s.stroke[3]>0.{let mut x=common("line","line");x["layout"]=json!({"line-cap":"round","line-join":"round"});x["paint"]=json!({"line-color":color(s.stroke),"line-width":s.width,"line-opacity":opacity(s.stroke[3])});out.push(x);}
- if geom=="Point"&&s.radius>0.&&s.point[3]>0.{let mut x=common("circle","circle");x["paint"]=json!({"circle-color":color(s.point),"circle-radius":s.radius,"circle-opacity":opacity(s.point[3])});out.push(x);}
- out
-}
 fn q(s:&str)->String{serde_json::to_string(s).expect("TOML safe string")}
 fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTreeMap<String,Group>,leaves:&BTreeMap<String,Leaf>,paint:Vec<Value>,unsupported:&[Issue],native_fidelity:&[Issue],group_shards:bool,mask_profile:bool,decoded_layer_allowance:usize)->Result<Bundle>{
  ensure!(matches!(decoded_layer_allowance,LEGACY_DECODED_LAYER_BYTES|MANAGED_DECODED_LAYER_BYTES),"invalid generation decoded layer allowance");
@@ -555,7 +544,7 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   if group.original_geometry_type.is_none()&&shared_extent_requires_covered_viewport(l,&coverage_style,kind,req.cache_maxzoom,overlay_profile){plan.native_fidelity_issues.push(Issue{id:l.cfg.id.clone(),reason:"shared_extent_requires_covered_viewport"});}
   let identity=app.source_identities[idx].context("missing saved source identity")?;
   leaves.insert(l.cfg.id.clone(),Leaf{source_layer:group.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter),member:member.clone(),overlay_profile});
-  if group.original_geometry_type.is_none()&&l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,group,member.as_deref()));}
+  if group_compatible(l,group){paint.extend(paint_for(l,group,member.as_deref()));}
   else if l.cfg.visible&&l.cfg.opacity>0.{plan.maplibre_unsupported.push(Issue{id:l.cfg.id.clone(),reason:if group.original_geometry_type.is_some(){"native_original_geometry_private"}else{"native_style_not_maplibre_basic"}});}
  }
  tx.commit().await?;

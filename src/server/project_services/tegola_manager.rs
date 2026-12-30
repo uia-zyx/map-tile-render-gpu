@@ -245,7 +245,7 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  if l.cfg.style.spatial_mask.is_some(){fidelity.push(Issue{id:l.cfg.id.clone(),reason:"managed_zero_buffer_mask_quantized_preview"});}
  if g.original_geometry_type.is_none()&&shared_extent_requires_covered_viewport(l,&plain_style,kind,cap,overlay_profile){fidelity.push(Issue{id:l.cfg.id.clone(),reason:"shared_extent_requires_covered_viewport"});}
  leaves.insert(l.cfg.id.clone(),Leaf{source_layer:g.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter),member:member.clone(),overlay_profile});
- if g.original_geometry_type.is_none()&&l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,g,member.as_deref()));}else if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:if g.original_geometry_type.is_some(){"native_original_geometry_private"}else{"native_style_not_maplibre_basic"}});}
+ if group_compatible(l,g){paint.extend(paint_for(l,g,member.as_deref()));}else if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:if g.original_geometry_type.is_some(){"native_original_geometry_private"}else{"native_style_not_maplibre_basic"}});}
  }
  if leaves.len()!=bindings["leaves"].as_object().context("missing old bindings")?.len(){return Ok(false)}
  let req=Request{revision:rev.into(),cache_maxzoom:cap};

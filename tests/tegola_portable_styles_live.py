@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Actual standard MVT portable styling through native PNG and the Studio MapLibre camera."""
+import io,json,math,os,pathlib,shutil,socket,subprocess,sys,tempfile,time
+from urllib.request import urlopen,Request
+from urllib.parse import urlencode,urlsplit
+from PIL import Image
+from playwright.sync_api import sync_playwright
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+BIN=pathlib.Path(sys.argv[1]).resolve();GO=pathlib.Path(sys.argv[2]).resolve();CONTAINER=sys.argv[3]
+OUT=pathlib.Path(sys.argv[4]).resolve();OUT.mkdir(parents=True,exist_ok=True)
+def sql(q):
+    return subprocess.check_output(['docker','exec',CONTAINER,'psql','-XAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','map_test','-c',q],text=True).strip()
+def count():
+    return int(sql("SELECT coalesce(sum(calls),0) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='map_reader') AND query ILIKE '%ST_AsMVT%'"))
+def req(base,path,body=None,method='GET'):
+    r=Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={} if body is None else {'Content-Type':'application/json'},method=method)
+    with urlopen(r,timeout=60) as response:
+        return response.read()
+def js(base,path,body=None,method='GET'):
+    return json.loads(req(base,path,body,method))
+def colors(raw):
+    rgb=list(Image.open(io.BytesIO(raw)).convert('RGB').getdata())
+    return dict(green=sum(g>230 and r<30 and b<30 for r,g,b in rgb),blue=sum(b>230 and r<30 and g<30 for r,g,b in rgb),cyan=sum(b>230 and g>230 and r<30 for r,g,b in rgb),magenta=sum(r>230 and b>230 and g<30 for r,g,b in rgb),yellow=sum(r>230 and g>230 and b<30 for r,g,b in rgb),red=sum(r>230 and g<30 and b<30 for r,g,b in rgb))
+def require_colors(raw,red=False):
+    c=colors(raw)
+    assert c['green' if not red else 'red']>200 and all(c[k]>15 for k in ('blue','cyan','magenta','yellow')),c
+    return c
+def leaves(nodes):
+    for n in nodes:
+        if n['kind']=='layer':yield n
+        elif n['kind']=='group':yield from leaves(n['children'])
+def run():
+    # This database is the workflow's disposable private Docker fixture. The
+    # renderer continues to run solely under the existing read-only role.
+    sql("""CREATE TABLE map_tile_test.portable_lines (name text,geom geometry(LineString,3857) NOT NULL);
+    INSERT INTO map_tile_test.portable_lines SELECT 'line',ST_MakeLine(ST_Translate(c,-350,-120),ST_Translate(c,350,-120)) FROM (SELECT ST_Centroid(ST_TileEnvelope(14,5000,5000)) c) center;
+    CREATE INDEX ON map_tile_test.portable_lines USING gist(geom);
+    GRANT SELECT ON map_tile_test.portable_lines TO map_reader;""")
+    with tempfile.TemporaryDirectory() as td:
+        root=pathlib.Path(td)
+        for n in ('projects','export','cache','ipc'):(root/n).mkdir(mode=0o700)
+        with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+        base=f'http://127.0.0.1:{port}';lon=(5000.5/16384)*360-180;lat=math.degrees(math.atan(math.sinh(math.pi*(1-2*5000.5/16384))))
+        layers=[
+            {'id':'park','title':'Park','kind':'postgis','style':{'generalize':False,'fill':[0,0,0,0],'stroke':[0,0,0,0],'width':0,'point':[0,0,0,0],'radius':0,'feature_fill':{'field':'name','categories':{'park':[0,1,0,1]}}}},
+            {'id':'road','title':'Road','kind':'postgis','style':{'generalize':False,'fill':[0,0,0,0],'stroke':[0,1,1,1],'width':4,'point':[0,0,0,0],'radius':0,'casing':{'color':[0,0,1,1],'width':10},'line_options':{'cap':'butt','join':'bevel','width_stops':[[10,1],[14,1.5],[18,2]]}}},
+            {'id':'poi','title':'POI','kind':'postgis','style':{'generalize':False,'fill':[0,0,0,0],'stroke':[0,0,0,0],'width':0,'point':[1,0,1,1],'radius':8,'point_outline':{'color':[1,1,0,1],'width':3}}}
+        ]
+        tables=[{'id':i,'schema':'map_tile_test','table':t,'geometry_column':'geom'} for i,t in [('parks','tegola_polygons'),('roads','portable_lines'),('pois','tegola_points')]]
+        cfg={'renderer':'cpu','view':{'lon':lon,'lat':lat,'zoom':14},'layers':layers,'catalog':{'sources':[{'id':'fixture','title':'Portable style read-only fixture','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':tables}],'trees':[{'source_id':'fixture','table_id':t['id'],'nodes':[{'kind':'layer','layer_id':l['id']}]} for t,l in zip(tables,layers)]}}
+        conf=root/'config.json';conf.write_text(json.dumps(cfg))
+        env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_TILE_TEST_POSTGIS_DSN'}
+        env.update(MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{port}',MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"fixture":"fixture-v1"}',MAP_TILEJSON_ORIGIN=base)
+        with (root/'server.log').open('wb') as log:
+            proc=subprocess.Popen([str(BIN)],cwd=ROOT,env=env,stdout=log,stderr=log)
+            try:
+                for _ in range(200):
+                    assert proc.poll() is None
+                    try:
+                        if js(base,'/healthz')['status']=='ok':break
+                    except OSError:pass
+                    time.sleep(.15)
+                else:raise AssertionError('server not ready')
+                prefix='/api/projects/portable-style'
+                project=js(base,prefix,{'title':'Portable style','clone_configured':True},'POST')
+                rev=project['revision'];draft=project['active']
+                plan=js(base,prefix+'/tegola/plan',{'revision':rev,'cache_maxzoom':14},'POST')
+                assert plan['compile_ready'] and plan['maplibre_style_compatible'] and plan['query_groups']==3,plan
+                activated=js(base,prefix+'/tegola/activate',{'revision':rev,'cache_maxzoom':14,'probe':[14,5000,5000],'allow_quantized_preview':True},'POST')
+                mid=activated['map']
+                query=urlencode({'map':mid,'rev':rev})
+                style=js(base,prefix+'/tegola/style.json?'+query)
+                paint={l['id']:l for l in style['layers']}
+                assert paint['park:fill']['paint']['fill-color'][0]=='match',paint
+                assert paint['road:line']['layout']['line-cap']=='butt' and paint['road:line']['layout']['line-join']=='bevel',paint
+                assert paint['road:casing']['paint']['line-width'][3+2*14+1]==15 and paint['road:line']['paint']['line-width'][3+2*14+1]==6,paint
+                assert paint['poi:circle']['paint']['circle-stroke-width']==3,paint
+                tile=prefix+'/composite/14/5000/5000.png?layers=park,road,poi&priorities=0,1,2&buffer=4&renderer=cpu'
+                raw=req(base,tile);(OUT/'portable-native-exact.png').write_bytes(raw)
+                native=require_colors(raw)
+                raw_pbf=req(base,prefix+'/tegola/tiles/14/5000/5000.pbf?'+query);assert raw_pbf
+                warm=count();assert req(base,tile)==raw and req(base,prefix+'/tegola/tiles/14/5000/5000.pbf?'+query)==raw_pbf
+                assert count()==warm
+                # Paint-only change: same authorized feature field and physical
+                # query. Neither the worker nor the vector cache should rebuild.
+                park=next(n for n in leaves(draft['nodes']) if n['id']=='park')
+                park['style']['feature_fill']['categories']['park']=[1,0,0,1]
+                updated=js(base,prefix,draft,'PUT');new=updated['revision']
+                status=js(base,prefix+'/tegola/status')
+                assert status['available'] and status['map']==mid and status['style_revision']==new and not status['maplibre_unsupported'],status
+                painted=req(base,tile);require_colors(painted,True)
+                assert painted!=raw and count()==warm
+                (OUT/'portable-native-painted.png').write_bytes(painted)
+                # Repaint back to green, keeping the same immutable vector map.
+                rev_draft=updated['active'];next(n for n in leaves(rev_draft['nodes']) if n['id']=='park')['style']['feature_fill']['categories']['park']=[0,1,0,1]
+                new=js(base,prefix,rev_draft,'PUT')['revision']
+                assert js(base,prefix+'/tegola/status')['map']==mid
+                with sync_playwright() as pw:
+                    browser=pw.chromium.launch(executable_path=shutil.which('google-chrome') or shutil.which('chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader'])
+                    for w,h in ((1280,900),(390,844)):
+                        page=browser.new_page(viewport={'width':w,'height':h},device_scale_factor=2 if w<600 else 1);errors=[];requests=[]
+                        page.on('pageerror',lambda e:errors.append(str(e)));page.on('request',lambda r:requests.append(r.url))
+                        page.goto(base+'/studio?project=portable-style&lang=ru')
+                        page.locator('#health[data-status=ok]').wait_for(state='attached')
+                        page.wait_for_function("document.querySelector('#tileStatus')?.innerText.match(/^PNG · [1-9]/)",timeout=120000)
+                        raw=page.locator('#map').screenshot(path=str(OUT/f'portable-png-{w}.png'));require_colors(raw)
+                        page.evaluate("window.__rmsCanvas=document.querySelector('#map canvas.maplibregl-canvas')")
+                        before=len(requests);page.get_by_role('button',name='PBF + JSON',exact=True).click()
+                        page.wait_for_function("document.querySelector('[data-vector-state=ready],[data-vector-state=error]')!==null",timeout=120000)
+                        assert page.locator('[data-vector-state=ready]').count()==1,page.locator('.maplibre-state').inner_text()
+                        assert page.evaluate("!!window.__rmsCanvas && window.__rmsCanvas===document.querySelector('#map canvas.maplibregl-canvas')")
+                        raw=page.locator('#map').screenshot(path=str(OUT/f'portable-pbf-{w}.png'));require_colors(raw)
+                        assert any('/tegola/tiles/14/' in u for u in requests[before:])
+                        assert not errors,errors;page.close()
+                    browser.close()
+                print('TEGOLA_PORTABLE_MAPLIBRE_ACTUAL_PASS categorical fill transparent fallback, solid casing, line cap/join and zoom widths, point outline; exact camera reuse desktop/mobile; paint-only vector generation and SQL unchanged',native)
+            finally:
+                proc.terminate()
+                try:proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:proc.kill();proc.wait()
+                uri=env['MAP_TILE_TEST_POSTGIS_DSN'];pw=urlsplit(uri).password
+                (OUT/'portable-style.log').write_text((root/'server.log').read_text(errors='replace').replace(uri,'<redacted>').replace(pw,'<redacted>'))
+if __name__=='__main__':run()
