@@ -36,7 +36,7 @@ struct Bindings{
 }
 pub(super) struct Runtime{
     active:Active,pointer:PathBuf,bindings_dir:PathBuf,cache:TegolaProjectCache,bindings:BTreeMap<usize,Leaf>,
-    mask_profile:bool,maplibre_unsupported:bool,native_fidelity_issues:Vec<Value>,zoom_policies:BTreeMap<usize,SourceZoomPolicy>,point_domains:BTreeMap<usize,PointDomain>,managed_layer:Option<usize>,external_source:Option<String>,
+    mask_profile:bool,maplibre_unsupported:bool,native_fidelity_issues:Vec<Value>,zoom_policies:BTreeMap<usize,SourceZoomPolicy>,point_domains:BTreeMap<usize,PointDomain>,managed_layer:Option<usize>,external_source:Option<String>,decode_pool:VerifiedDecodePool,
 }
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn safe(v:&str)->bool{!v.is_empty()&&v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'-'|b'.'))&&v!="."&&v!=".."}
@@ -139,7 +139,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
     ensure!(!bindings.is_empty()&&bindings.len()==b.leaves.len()&&groups.len()==cache.specs().len(),"Tegola generation includes unbound or missing source data");
     let declared=cache.specs().iter().flat_map(|s|cache.memberships(&s.layer.name).into_iter().flat_map(|m|m.keys().map(|k|(s.layer.name.clone(),k.clone())))).collect::<BTreeSet<_>>();
     ensure!(declared==bound_members,"Tegola generation includes unbound logical memberships");
-    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,mask_profile,maplibre_unsupported:!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,zoom_policies,point_domains,managed_layer,external_source});
+    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,mask_profile,maplibre_unsupported:!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,zoom_policies,point_domains,managed_layer,external_source,decode_pool:VerifiedDecodePool::default()});
     rt.verify(app)?;
     Ok(Some(rt))
 }
@@ -286,9 +286,20 @@ impl Runtime{
         self.verify(app)?;Ok(tile)
     }
     async fn prepare(&self,app:&App,target:Tile,members:&RequestMemo,groups:Option<&BTreeSet<String>>)->Result<Arc<PreparedParent>>{
+        let acquire_start=Instant::now();
         let raw=self.acquire_selected(app,target,groups).await?;let anchor=raw.encoded().anchor;
+        let acquire_ms=acquire_start.elapsed().as_secs_f64()*1000.;
         let cache=self.cache.clone();let map=self.active.map.clone();
-        let (layers,dense_decode_reservation)=tokio::task::spawn_blocking(move||->Result<_>{
+        // Every request has already verified the published bytes and source
+        // generation, including ready-only/offline paths. The digest is on
+        // those exact bytes; no key based solely on tile address.
+        use sha2::{Digest,Sha256};
+        let digest:[u8;32]=Sha256::digest(&raw.encoded().bytes).into();
+        let key=VerifiedDecodeKey{anchor,groups:groups.map(|v|v.iter().cloned().collect()).unwrap_or_default(),digest};
+        let (slot,shared)=self.decode_pool.slot(key)?;
+        let decode_start=Instant::now();
+        let decoded=slot.get_or_try_init(||async move{
+          tokio::task::spawn_blocking(move||->Result<Arc<VerifiedDecodedParent>>{
             let raw=raw.into_validated(&cache)?;let dense_decode_reservation=raw.decode_reservation();let mut result=BTreeMap::new();let mut index_bytes=0usize;
             for layer in raw.into_layers(){let name=layer.name().to_owned();let mut indices=BTreeMap::new();
                 // Index each validated membership once per physical source;
@@ -303,11 +314,16 @@ impl Runtime{
                         }
                     }
                 }
-                let (json,measures)=layer.into_native_parts();result.insert(name,PreparedLayer{json:Arc::new(json),measures:measures.map(Arc::new),scene:OnceCell::new(),indices:indices.into_iter().map(|(k,v)|(k,Arc::new(v))).collect(),member_scenes:std::sync::Mutex::new(BTreeMap::new())});
+                let (json,measures)=layer.into_native_parts();result.insert(name,VerifiedDecodedLayer{json:Arc::new(json),measures:measures.map(Arc::new),indices:Arc::new(indices.into_iter().map(|(k,v)|(k,Arc::new(v))).collect())});
             }
-            Ok((result,dense_decode_reservation))
-        }).await??;
-        Ok(Arc::new(PreparedParent{map,anchor,layers,_dense_decode_reservation:dense_decode_reservation,member_bytes:members.member_bytes.clone(),member_builds:members.member_builds.clone()}))
+            Ok(Arc::new(VerifiedDecodedParent{layers:result,_dense_decode_reservation:dense_decode_reservation}))
+          }).await?
+        }).await?;
+        let decode_ms=decode_start.elapsed().as_secs_f64()*1000.;
+        self.verify(app)?;
+        tracing::debug!(target:"map_observability",message="tegola_verified_decode",request_id=observability::request_id(),source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,shared,acquire_ms,decode_ms);
+        let layers=decoded.layers.iter().map(|(name,l)|(name.clone(),PreparedLayer{json:l.json.clone(),measures:l.measures.clone(),scene:OnceCell::new(),indices:l.indices.clone(),member_scenes:std::sync::Mutex::new(BTreeMap::new())})).collect();
+        Ok(Arc::new(PreparedParent{map,anchor,layers,_verified_decode:slot,member_bytes:members.member_bytes.clone(),member_builds:members.member_builds.clone()}))
     }
     fn checked_source_anchor(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style)->Result<(&MvtLayerSpec,Tile)>{
         let spec=self.verify_style(app,idx,style)?;
@@ -488,9 +504,30 @@ impl Runtime{
         Ok(PreparedMember{scene,json:layer.json.clone()})
     }
 }
+// Weak, request-owned coordination only. Once the final overlapping renderer
+// drops its parent, there is no retained decoded payload or dense permit.
+#[derive(Clone,Debug,Hash,PartialEq,Eq)]
+struct VerifiedDecodeKey{anchor:Tile,groups:Vec<String>,digest:[u8;32]}
+struct VerifiedDecodedLayer{json:Arc<geojson::GeoJson>,measures:Option<Arc<Vec<map_tile_render_gpu::mvt_decode::NativeLineMeasure>>>,indices:Arc<BTreeMap<String,Arc<Vec<usize>>>>}
+struct VerifiedDecodedParent{layers:BTreeMap<String,VerifiedDecodedLayer>,_dense_decode_reservation:Option<Arc<map_tile_render_gpu::mvt_decode::ProjectDecodeReservation>>}
+type VerifiedDecodeSlot=OnceCell<Arc<VerifiedDecodedParent>>;
+#[derive(Default)]
+struct VerifiedDecodePool{slots:std::sync::Mutex<HashMap<VerifiedDecodeKey,std::sync::Weak<VerifiedDecodeSlot>>>}
+impl VerifiedDecodePool{
+    fn slot(&self,key:VerifiedDecodeKey)->Result<(Arc<VerifiedDecodeSlot>,bool)>{
+        let mut slots=self.slots.lock().map_err(|_|anyhow::anyhow!("Tegola verified decode coordination unavailable"))?;
+        slots.retain(|_,v|v.strong_count()>0);
+        if let Some(slot)=slots.get(&key).and_then(|v|v.upgrade()){return Ok((slot,true));}
+        let slot=Arc::new(OnceCell::new());
+        // Saturation never increases the active request limit or blocks an
+        // unrelated source. It falls back to existing request-local decode.
+        if slots.len()<32{slots.insert(key,Arc::downgrade(&slot));}
+        Ok((slot,false))
+    }
+}
 struct PreparedMember{json:Arc<geojson::GeoJson>,scene:Arc<Scene>}
-struct PreparedLayer{json:Arc<geojson::GeoJson>,measures:Option<Arc<Vec<map_tile_render_gpu::mvt_decode::NativeLineMeasure>>>,scene:OnceCell<Arc<Scene>>,indices:BTreeMap<String,Arc<Vec<usize>>>,member_scenes:std::sync::Mutex<BTreeMap<String,Arc<OnceCell<PreparedMember>>>>}
-struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLayer>,_dense_decode_reservation:Option<Arc<map_tile_render_gpu::mvt_decode::ProjectDecodeReservation>>,member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>}
+struct PreparedLayer{json:Arc<geojson::GeoJson>,measures:Option<Arc<Vec<map_tile_render_gpu::mvt_decode::NativeLineMeasure>>>,scene:OnceCell<Arc<Scene>>,indices:Arc<BTreeMap<String,Arc<Vec<usize>>>>,member_scenes:std::sync::Mutex<BTreeMap<String,Arc<OnceCell<PreparedMember>>>>}
+struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLayer>,_verified_decode:Arc<OnceCell<Arc<VerifiedDecodedParent>>>,member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>}
 /// Per-composite shared parent decode/index; not a second disk cache. Dropping
 /// the request drops the source scene once no renderer retains it.
 pub(super) struct RequestMemo{
@@ -643,4 +680,19 @@ mod coverage_tests{
   assert!(split_anchors(Tile::new(0,0,0).unwrap(),22,&style).is_err());
  }
 
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn verified_parent_decode_singleflight_has_no_idle_payload(){
+ use std::sync::atomic::{AtomicUsize,Ordering};
+ let pool=VerifiedDecodePool::default();let key=VerifiedDecodeKey{anchor:Tile::new(14,5000,5000).unwrap(),groups:vec!["layer".into()],digest:[1;32]};
+ let (a,shared)=pool.slot(key.clone()).unwrap();assert!(!shared);
+ let (b,shared)=pool.slot(key.clone()).unwrap();assert!(shared&&Arc::ptr_eq(&a,&b));
+ let builds=AtomicUsize::new(0);
+ let build=||async{builds.fetch_add(1,Ordering::SeqCst);tokio::task::yield_now().await;Ok::<_,anyhow::Error>(Arc::new(VerifiedDecodedParent{layers:BTreeMap::new(),_dense_decode_reservation:None}))};
+ let (x,y)=tokio::join!(a.get_or_try_init(build),b.get_or_try_init(build));assert!(Arc::ptr_eq(x.unwrap(),y.unwrap()));assert_eq!(builds.load(Ordering::SeqCst),1);
+ let changed=VerifiedDecodeKey{digest:[2;32],..key.clone()};let (c,shared)=pool.slot(changed).unwrap();assert!(!shared&&!Arc::ptr_eq(&a,&c));
+ let weak=Arc::downgrade(&a);drop(a);drop(b);assert!(weak.upgrade().is_none());
+ let (_,shared)=pool.slot(key).unwrap();assert!(!shared,"sequential request must not retain an idle payload");
 }
