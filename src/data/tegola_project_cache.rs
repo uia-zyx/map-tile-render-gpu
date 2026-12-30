@@ -777,3 +777,4 @@ mod public_fixture_decode_diagnosis{
 
 #[path="tegola_page_cache.rs"]
 mod original_pages;
+pub use original_pages::OriginalPageSelection;

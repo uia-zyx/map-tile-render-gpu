@@ -4,7 +4,7 @@
 use super::*;
 use std::process::Stdio;
 use tokio::{io::{AsyncBufReadExt,AsyncReadExt,AsyncWriteExt},process::{Child,Command}};
-use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,CacheFault},mvt_decode::ancestor_tile};
+use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,CacheFault,OriginalPageSelection},mvt_decode::ancestor_tile};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in super::super) struct ActivateRequest {
@@ -342,7 +342,7 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
   if native.group_shards_enabled(){
    let render_target=if let Some([z,x,y])=r.probe{Tile::new(u8::try_from(z)?,x,y)?}else{tile};
    let mut anchors=BTreeMap::<(u8,u32,u32),BTreeSet<String>>::new();
-   let mut viewports=BTreeMap::<(u8,u32,u32,String),[f64;4]>::new();
+   let mut viewports=BTreeMap::<(u8,u32,u32,String),OriginalPageSelection>::new();
    let mask_profile=b.manifest["source_manifest"]["native_mask_profile"]=="zero_buffer_managed_v1";
    for (idx,l) in app.layers.iter().enumerate(){if project_source_visibility_mask(&app,idx,r.cache_maxzoom,mask_profile)&(1u32<<tile.z)!=0{
     if let Some(name)=b.bindings["leaves"][&l.cfg.id]["source_layer"].as_str(){
@@ -352,7 +352,8 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
       let scheduled=b.manifest["source_manifest"]["layers"].as_array().and_then(|v|v.iter().find(|g|g["name"]==name)).is_some_and(|g|g.get("source_zoom_policy").is_some());
       let anchor=super::super::super::tegola_live::original_profile_anchor(render_target,r.cache_maxzoom,bbox,scheduled)?;
       let key=(anchor.z,anchor.x,anchor.y,name.to_owned());
-      viewports.entry(key).and_modify(|v|{v[0]=v[0].min(bbox[0]);v[1]=v[1].min(bbox[1]);v[2]=v[2].max(bbox[2]);v[3]=v[3].max(bbox[3]);}).or_insert(bbox);
+      let member=b.bindings["leaves"][&l.cfg.id]["member"].as_str();
+      viewports.entry(key).and_modify(|v|v.include(member,bbox)).or_insert_with(||OriginalPageSelection::one(member,bbox));
       anchor
      }else{tile};
      anchors.entry((anchor.z,anchor.x,anchor.y)).or_default().insert(name.to_owned());
@@ -366,9 +367,9 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
     let mut ordinary=BTreeSet::new();
     let offline_only=r.offline_only;
     let page=|name:String|{let native=&native;let views=&viewports;async move{
-      let bbox=*views.get(&(z,x,y,name.clone())).context("missing original page readiness viewport")?;
-      let _validated=if offline_only{native.read_ready_paged_group_async(anchor,&name,bbox).await?.context("offline paged readiness missing")?}
-       else{native.acquire_paged_group(anchor,&name,bbox,||async{Ok(())}).await?};
+      let selection=views.get(&(z,x,y,name.clone())).context("missing original page readiness viewport")?.clone();
+      let _validated=if offline_only{native.read_ready_paged_group_selection_async(anchor,&name,selection).await?.context("offline paged readiness missing")?}
+       else{native.acquire_paged_group_selection(anchor,&name,selection,||async{Ok(())}).await?};
       native.paged_parent_summary_async(anchor,&name).await?.context("missing validated original page receipt")
     }};
     for name in groups{

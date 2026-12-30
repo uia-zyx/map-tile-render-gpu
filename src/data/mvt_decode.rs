@@ -625,6 +625,32 @@ fn retained_original_geometry_charges_actual_nested_capacities(){
     let exact=lines.capacity()*std::mem::size_of::<Vec<Vec<f64>>>()+64+lines.iter().map(|l|l.capacity()*std::mem::size_of::<Vec<f64>>()+64+l.iter().map(|p|p.capacity()*8+64).sum::<usize>()).sum::<usize>();
     assert_eq!(retained_geometry_charge(&g2).unwrap(),exact);
 }
+#[cfg(test)]
+#[test]
+fn original_page_member_viewports_filter_complete_features_and_keep_exact_order()->Result<()>{
+    let anchor=Tile::new(14,5000,5000)?;
+    let a="m_000000000000000000000001".to_owned();let b="m_000000000000000000000002".to_owned();
+    let both=format!("|{a}|{b}|");let only_b=format!("|{b}|");
+    let row=|x:f64,token:&str|geojson::Feature{
+        geometry:Some(geojson::Geometry::new(geojson::Value::LineString(vec![vec![x,1.],vec![x+0.5,1.]]))),
+        properties:Some(serde_json::Map::from_iter([(MEMBER_FIELD.to_owned(),serde_json::Value::String(token.to_owned())),("name".to_owned(),serde_json::Value::String("complete".to_owned()))])),
+        ..Default::default()
+    };
+    let rows=vec![row(10.,&both),row(20.,&both),row(30.,&only_b),row(40.,&both)];
+    let expected_1=rows[0].geometry.clone();let expected_2=rows[1].geometry.clone();
+    let layer=ValidatedMvtLayer{anchor,spec:MvtLayerSpec{name:"original".into(),fields:BTreeMap::new(),filter:None},json:geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:rows,foreign_members:None}),decoded_budget_bytes:8192,native_projection:None,line_measures:None,encoded_extent:4096,members:Some(BTreeSet::from([a.clone(),b.clone()])),original_ids:Some(vec![[1;16],[2;16],[3;16],[4;16]]),original_wkb_bytes:4*(9+32),decode_reservation:None};
+    let mut tile=ValidatedMvtTile{anchor,layers:vec![layer],decoded_budget_bytes:8192,layer_allowance:MAX_PROJECT_DECODED_BYTES,decode_reservation:None};
+    let selection=BTreeMap::from([(a.clone(),[0.,0.,35.,2.]),(b.clone(),[19.,0.,21.,2.])]);
+    let (features,vertices,wkb,_)=tile.retain_original_page_bbox([0.,0.,35.,2.],Some(&selection))?;
+    assert_eq!((features,vertices,wkb),(2,4,82));let layer=&tile.layers[0];
+    assert_eq!(layer.original_ids.as_deref(),Some(&[[1;16],[2;16]][..]));
+    let geojson::GeoJson::FeatureCollection(fc)=&layer.json else{panic!("collection")};
+    assert_eq!(fc.features[0].geometry,expected_1);assert_eq!(fc.features[1].geometry,expected_2);
+    assert_eq!(fc.features[0].properties.as_ref().unwrap()[MEMBER_FIELD],serde_json::Value::String(format!("|{a}|")));
+    assert_eq!(fc.features[1].properties.as_ref().unwrap()[MEMBER_FIELD],serde_json::Value::String(both));
+    assert_eq!(fc.features[0].properties.as_ref().unwrap()["name"],serde_json::Value::String("complete".into()));
+    Ok(())
+}
 pub(crate) struct OriginalPageWitness<'a>{pub ids:&'a [[u8;16]],pub bounds:[f64;4],pub wkb_bytes:usize,pub vertices:usize}
 impl ValidatedMvtTile{
     pub(crate) fn original_page_witness(&self)->Result<OriginalPageWitness<'_>>{
@@ -639,19 +665,32 @@ impl ValidatedMvtTile{
     /// Only unscheduled full original geometry has an exact original envelope
     /// available per feature. Validate its page witness before calling this.
     /// No coordinate is clipped or simplified; identity and properties move.
-    pub(crate) fn retain_original_page_bbox(&mut self,bbox:[f64;4])->Result<(usize,usize,usize,usize)>{
+    pub(crate) fn retain_original_page_bbox(&mut self,bbox:[f64;4],members:Option<&BTreeMap<String,[f64;4]>>)->Result<(usize,usize,usize,usize)>{
         ensure!(self.layers.len()==1,"invalid complete page layer count");
-        let layer=&mut self.layers[0];let geojson::GeoJson::FeatureCollection(fc)=&mut layer.json else{bail!("invalid complete page collection")};
+        let layer=&mut self.layers[0];let allowed=layer.members.as_ref();
+        ensure!(members.is_none_or(|m|allowed.is_some_and(|a|m.keys().all(|k|a.contains(k)))),"invalid original page membership selection");
+        let geojson::GeoJson::FeatureCollection(fc)=&mut layer.json else{bail!("invalid complete page collection")};
         let ids=layer.original_ids.take().context("missing original page identities")?;
         ensure!(ids.len()==fc.features.len(),"original page identity count mismatch");
         let mut kept=Vec::new();let mut iter=ids.into_iter();let mut bytes=0usize;let mut previous_bytes=0usize;let mut wkb=0usize;let mut vertices=0usize;let mut error=None;
-        fc.features.retain(|f|{
+        fc.features.retain_mut(|f|{
             let id=iter.next().expect("checked original page identity count");
             if error.is_some(){return false}
             let result=(||->Result<bool>{
                 let g=f.geometry.as_ref().context("missing original page geometry")?;
                 let (bounds,n)=original_geometry_bounds(g)?;
-                if bounds[0]>bbox[2]||bounds[2]<bbox[0]||bounds[1]>bbox[3]||bounds[3]<bbox[1]{return Ok(false)}
+                let overlaps=|b:[f64;4]|bounds[0]<=b[2]&&bounds[2]>=b[0]&&bounds[1]<=b[3]&&bounds[3]>=b[1];
+                if !overlaps(bbox){return Ok(false)}
+                if let Some(member_bounds)=members{
+                    let props=f.properties.as_mut().context("missing original page membership properties")?;
+                    let tokens=parse_membership(props.get(MEMBER_FIELD).context("missing original page membership")?,allowed.context("missing original page membership contract")?)?;
+                    let selected=tokens.into_iter().filter(|name|member_bounds.get(*name).is_some_and(|b|overlaps(*b))).collect::<Vec<_>>();
+                    if selected.is_empty(){return Ok(false)}
+                    // Native request-local membership index must reflect only
+                    // the members whose actual padded viewport intersects.
+                    let text=format!("|{}|",selected.join("|"));
+                    props.insert(MEMBER_FIELD.into(),serde_json::Value::String(text));
+                }
                 let size=original_wkb_size(g)?;
                 wkb=wkb.checked_add(size).context("original page WKB overflow")?;
                 vertices=vertices.checked_add(n).context("original page vertex overflow")?;

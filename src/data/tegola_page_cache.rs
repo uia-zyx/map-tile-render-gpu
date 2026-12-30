@@ -20,6 +20,35 @@ fn receipt_parts(map:&str,group:&str,t:Tile)->[String;5]{[map.to_owned(),group.t
 fn page_parts(map:&str,group:&str,id:u32,t:Tile)->[String;5]{[map.to_owned(),format!("{group}_p_{id:08x}"),t.z.to_string(),t.x.to_string(),t.y.to_string()]}
 fn valid_bounds(b:[f64;4])->bool{b.iter().all(|v|v.is_finite())&&b[0]>=-180.&&b[2]<=180.&&b[1]>=-90.&&b[3]<=90.&&b[0]<=b[2]&&b[1]<=b[3]}
 fn intersects(a:[f64;4],b:[f64;4])->bool{a[0]<=b[2]&&a[2]>=b[0]&&a[1]<=b[3]&&a[3]>=b[1]}
+/// Request-local native selection. Source publication still validates and
+/// seals every complete feature in the physical parent. Each logical member
+/// can have a different exact saved style search rectangle.
+#[derive(Clone,Debug)]
+pub struct OriginalPageSelection{bbox:[f64;4],members:Option<BTreeMap<String,[f64;4]>>}
+fn bounds_union(a:[f64;4],b:[f64;4])->[f64;4]{[a[0].min(b[0]),a[1].min(b[1]),a[2].max(b[2]),a[3].max(b[3])]}
+fn bounds_contains(a:[f64;4],b:[f64;4])->bool{a[0]<=b[0]&&a[1]<=b[1]&&a[2]>=b[2]&&a[3]>=b[3]}
+impl OriginalPageSelection{
+    pub fn all(bbox:[f64;4])->Self{Self{bbox,members:None}}
+    pub fn one(member:Option<&str>,bbox:[f64;4])->Self{match member{Some(name)=>Self{bbox,members:Some(BTreeMap::from([(name.to_owned(),bbox)]))},None=>Self::all(bbox)}}
+    pub fn include(&mut self,member:Option<&str>,bbox:[f64;4]){
+        self.bbox=bounds_union(self.bbox,bbox);
+        if let Some(name)=member{if let Some(members)=&mut self.members{members.entry(name.to_owned()).and_modify(|b|*b=bounds_union(*b,bbox)).or_insert(bbox);}}else{self.members=None;}
+    }
+    pub fn covers(&self,member:Option<&str>,bbox:[f64;4])->bool{
+        match (&self.members,member){(None,_)=>bounds_contains(self.bbox,bbox),(Some(m),Some(name))=>m.get(name).is_some_and(|b|bounds_contains(*b,bbox)),_=>false}
+    }
+    pub fn identity(&self)->Vec<(String,[u64;4])>{
+        self.members.as_ref().map(|m|m.iter().map(|(name,b)|(name.clone(),b.map(f64::to_bits))).collect()).unwrap_or_else(||vec![(String::new(),self.bbox.map(f64::to_bits))])
+    }
+    fn check(&self,cache:&TegolaProjectCache,group:&str)->Result<()>{
+        ensure!(valid_bounds(self.bbox),"invalid original page selection bbox");
+        if let Some(m)=&self.members{
+            let allowed=cache.memberships(group).context("original page source lacks logical memberships")?;
+            ensure!(!m.is_empty()&&m.len()<=mvt_decode::MAX_MEMBERS&&m.iter().all(|(name,b)|allowed.contains_key(name)&&valid_bounds(*b)&&bounds_contains(self.bbox,*b)),"invalid original page logical selection");
+        }
+        Ok(())
+    }
+}
 fn validate_descriptor(d:&PageDescriptor)->Result<()>{
     ensure!(d.features>0&&d.features<=20_000&&d.wkb_bytes>0&&d.wkb_bytes<=4*1024*1024&&d.bytes>0&&d.bytes as usize<=mvt_decode::MAX_COMPRESSED_BYTES&&lowercase_hex(&d.sha256,64)&&valid_bounds(d.bbox),"invalid original page descriptor");Ok(())
 }
@@ -38,6 +67,7 @@ fn read_descriptor(r:&mut impl Read)->Result<PageDescriptor>{
     let d=PageDescriptor{id,features,wkb_bytes,bbox,bytes,sha256};validate_descriptor(&d)?;Ok(d)
 }
 impl TegolaProjectCache{
+    pub fn original_paged_scheduled_source(&self,group:&str)->bool{self.original_page_groups.get(group).copied().unwrap_or(false)}
     fn page_receipt(&self,anchor:Tile,group:&str)->Result<Option<(ParentReceipt,Vec<u8>)>>{
         ensure!(self.original_paged_source(group),"unknown original paged source");
         let Some(bytes)=mvt_decode::read_bounded_file(&self.root,&receipt_parts(&self.map,group,anchor),128*1024)? else{return Ok(None)};
@@ -61,8 +91,8 @@ impl TegolaProjectCache{
         tokio::task::spawn_blocking(move||{let _permit=permit;local.paged_parent_summary(target,&group)}).await?
     }
     pub async fn has_ready_paged_parent_async(&self,target:Tile,group:&str)->Result<bool>{Ok(self.paged_parent_summary_async(target,group).await?.is_some())}
-    fn read_ready_paged_group(&self,target:Tile,group:&str,bbox:[f64;4])->Result<Option<ValidatedMvtTile>>{
-        ensure!(valid_bounds(bbox),"invalid original page selection bbox");let anchor=self.anchor(target)?;
+    fn read_ready_paged_group(&self,target:Tile,group:&str,selection:&OriginalPageSelection)->Result<Option<ValidatedMvtTile>>{
+        selection.check(self,group)?;let bbox=selection.bbox;let anchor=self.anchor(target)?;
         let Some((receipt,proof))=self.page_receipt(anchor,group)? else{return Ok(None)};
         let ordinary=[self.map.clone(),group.to_owned(),anchor.z.to_string(),anchor.x.to_string(),format!("{}.rms-proof.json",anchor.y)];
         ensure!(mvt_decode::read_bounded_file(&self.root,&ordinary,4096)?.is_none(),"conflicting original parent representations");
@@ -103,7 +133,7 @@ impl TegolaProjectCache{
             ensure!(tile.decoded_budget_bytes()==b.decoded_bytes as usize,"original page decoded admission differs from receipt");
             page_witness(&tile,d,scheduled)?;
             if !scheduled{
-                let (features,vertices,wkb_bytes,previous_charge)=tile.retain_original_page_bbox(bbox)?;
+                let (features,vertices,wkb_bytes,previous_charge)=tile.retain_original_page_bbox(bbox,selection.members.as_ref())?;
                 retained_wkb_bytes=retained_wkb_bytes.checked_add(wkb_bytes).context("selected original page WKB overflow")?;
                 retained_previous_charge=retained_previous_charge.checked_add(previous_charge).context("selected original page budget overflow")?;
                 retained=retained.checked_add(tile.decoded_budget_bytes()).context("selected original page budget overflow")?;
@@ -124,8 +154,11 @@ impl TegolaProjectCache{
         ensure!(mvt_decode::read_bounded_file(&self.root,&receipt_parts(&self.map,group,anchor),128*1024)?.as_ref()==Some(&proof),"original page parent receipt changed during read");Ok(Some(result))
     }
     pub async fn read_ready_paged_group_async(&self,target:Tile,group:&str,bbox:[f64;4])->Result<Option<ValidatedMvtTile>>{
+        self.read_ready_paged_group_selection_async(target,group,OriginalPageSelection::all(bbox)).await
+    }
+    pub async fn read_ready_paged_group_selection_async(&self,target:Tile,group:&str,selection:OriginalPageSelection)->Result<Option<ValidatedMvtTile>>{
         let permit=permit().await?;let local=self.clone();let group=group.to_owned();
-        tokio::task::spawn_blocking(move||{let _permit=permit;local.read_ready_paged_group(target,&group,bbox)}).await?
+        tokio::task::spawn_blocking(move||{let _permit=permit;local.read_ready_paged_group(target,&group,&selection)}).await?
     }
     #[cfg(unix)]
     fn validate_staged_pages(&self,anchor:Tile,group:&str,components:&[String],size:usize,digest:&str)->Result<Vec<PageAdmission>>{
@@ -169,20 +202,25 @@ impl TegolaProjectCache{
     #[cfg(unix)]
     pub async fn acquire_paged_group<F,Fut,Lease>(&self,target:Tile,group:&str,bbox:[f64;4],cold_prepare:F)->Result<ValidatedMvtTile>
     where F:FnOnce()->Fut+Send+'static,Fut:std::future::Future<Output=Result<Lease>>+Send+'static,Lease:Send+'static{
-        if let Some(tile)=self.read_ready_paged_group_async(target,group,bbox).await?{WARM_HITS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);return Ok(tile)}
+        self.acquire_paged_group_selection(target,group,OriginalPageSelection::all(bbox),cold_prepare).await
+    }
+    #[cfg(unix)]
+    pub async fn acquire_paged_group_selection<F,Fut,Lease>(&self,target:Tile,group:&str,selection:OriginalPageSelection,cold_prepare:F)->Result<ValidatedMvtTile>
+    where F:FnOnce()->Fut+Send+'static,Fut:std::future::Future<Output=Result<Lease>>+Send+'static,Lease:Send+'static{
+        if let Some(tile)=self.read_ready_paged_group_selection_async(target,group,selection.clone()).await?{WARM_HITS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);return Ok(tile)}
         let anchor=self.anchor(target)?;let local=self.clone();let group=group.to_owned();let lock=page_lock((self.root.clone(),self.map.clone(),anchor,group.clone()))?;
         let waiting=PAGE_WAITERS.get_or_init(||Arc::new(tokio::sync::Semaphore::new(64))).clone().try_acquire_owned().context("Tegola cold cache queue full")?;
         let (tx,rx)=tokio::sync::oneshot::channel();tokio::spawn(async move{
             let _waiting=waiting;
             let result=async{
                 let _lock=tokio::time::timeout(Duration::from_secs(30),lock.lock_owned()).await.context("Tegola cold cache queue busy")?;
-                if let Some(tile)=local.read_ready_paged_group_async(anchor,&group,bbox).await?{return Ok(tile)}
+                if let Some(tile)=local.read_ready_paged_group_selection_async(anchor,&group,selection.clone()).await?{return Ok(tile)}
                 let _cold=cold_permit().await?;let _lease=cold_prepare().await?;
                 for _ in 0..24{
-                    if let Some(tile)=local.read_ready_paged_group_async(anchor,&group,bbox).await?{return Ok(tile)}
+                    if let Some(tile)=local.read_ready_paged_group_selection_async(anchor,&group,selection.clone()).await?{return Ok(tile)}
                     if local.publish_paged_parent(anchor,&group).await?{break;}tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                local.read_ready_paged_group_async(anchor,&group,bbox).await?.context("original page parent publication incomplete")
+                local.read_ready_paged_group_selection_async(anchor,&group,selection.clone()).await?.context("original page parent publication incomplete")
             }.await.map_err(|e:anyhow::Error|CacheFault::at(e,"original_page_acquire",Some(anchor),None));let _=tx.send(result);
         });rx.await.context("original page leader interrupted")?
     }

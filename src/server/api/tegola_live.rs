@@ -4,7 +4,7 @@
 //! retain their existing source paths.
 use super::*;
 use anyhow::ensure;
-use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjectTile,CacheFault,CacheFaultClass},mvt_decode::{shared_physical_anchor,MvtLayerSpec,parse_membership,MEMBER_FIELD}};
+use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjectTile,CacheFault,CacheFaultClass,OriginalPageSelection},mvt_decode::{shared_physical_anchor,MvtLayerSpec,parse_membership,MEMBER_FIELD}};
 use serde::Deserialize;
 use map_tile_render_gpu::sdk::{NativeOverlayProfile,mvt_native_split_overlay_profile,mvt_native_shared_base_style};
 use serde_json::Value;
@@ -429,11 +429,11 @@ impl Runtime{
         let layers=decoded.layers.iter().map(|(name,l)|(name.clone(),PreparedLayer{json:l.json.clone(),measures:l.measures.clone(),scene:OnceCell::new(),indices:l.indices.clone(),member_scenes:std::sync::Mutex::new(BTreeMap::new())})).collect();
         Ok(Arc::new(PreparedParent{map,anchor,layers,_verified_decode:slot,member_bytes:members.member_bytes.clone(),member_builds:members.member_builds.clone()}))
     }
-    async fn prepare_paged(&self,app:&App,anchor:Tile,name:&str,bbox:[f64;4],memo:&RequestMemo)->Result<Arc<PreparedParent>>{
+    async fn prepare_paged(&self,app:&App,anchor:Tile,name:&str,selection:OriginalPageSelection,memo:&RequestMemo)->Result<Arc<PreparedParent>>{
         self.verify(app)?;
         let acquire_start=Instant::now();
         let raw=if super::admission::is_prefetch()||self.active.offline_only{
-            self.cache.read_ready_paged_group_async(anchor,name,bbox).await?.context("offline/speculative Tegola paged parent is not ready")?
+            self.cache.read_ready_paged_group_selection_async(anchor,name,selection.clone()).await?.context("offline/speculative Tegola paged parent is not ready")?
         }else{
             #[cfg(target_os="linux")]
             let raw=if std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1"){
@@ -441,22 +441,23 @@ impl Runtime{
                 let style_revision=self.active.style_revision.clone();let data_revision=self.active.data_revision.clone();
                 let dsn=self.bindings.keys().find_map(|i|app.layers[*i].dsn.clone()).context("saved source unavailable")?;
                 let preview=self.active.preview_binding.clone();
-                self.cache.acquire_paged_group(anchor,name,bbox,move||async move{super::live_projects::tegola_compile::manager::ensure_active_worker(&project,&map,cap,&dsn,&style_revision,&data_revision,preview.as_deref()).await}).await?
-            }else{self.cache.acquire_paged_group(anchor,name,bbox,||async{Ok(())}).await?};
+                self.cache.acquire_paged_group_selection(anchor,name,selection.clone(),move||async move{super::live_projects::tegola_compile::manager::ensure_active_worker(&project,&map,cap,&dsn,&style_revision,&data_revision,preview.as_deref()).await}).await?
+            }else{self.cache.acquire_paged_group_selection(anchor,name,selection.clone(),||async{Ok(())}).await?};
             #[cfg(all(unix,not(target_os="linux")))]
-            let raw=self.cache.acquire_paged_group(anchor,name,bbox,||async{Ok(())}).await?;
+            let raw=self.cache.acquire_paged_group_selection(anchor,name,selection.clone(),||async{Ok(())}).await?;
             #[cfg(not(unix))]
-            let raw=self.cache.read_ready_paged_group_async(anchor,name,bbox).await?.context("Tegola paged producer requires Unix")?;
+            let raw=self.cache.read_ready_paged_group_selection_async(anchor,name,selection.clone()).await?.context("Tegola paged producer requires Unix")?;
             raw
         };
         self.verify(app)?;
         // A paged result is a bbox-specific validated subset, never put it in the encoded digest pool.
         self.prepare_parent(app,anchor,memo,PreparedInput::Paged(raw),Arc::new(OnceCell::new()),false,acquire_start.elapsed().as_secs_f64()*1000.).await
     }
-    async fn page_parent(&self,app:&App,anchor:Tile,name:&str,bbox:[f64;4],memo:&RequestMemo)->Result<Arc<PreparedParent>>{
-        let slot=memo.slot_paged(anchor,name,bbox)?;
+    async fn page_parent(&self,app:&App,anchor:Tile,name:&str,member:Option<&str>,bbox:[f64;4],memo:&RequestMemo)->Result<Arc<PreparedParent>>{
+        let selection=if self.cache.original_paged_scheduled_source(name){OriginalPageSelection::all(bbox)}else{memo.page_selection(anchor,name,member,bbox)};
+        let slot=memo.slot_paged(anchor,name,&selection)?;
         let result=slot.get_or_init(||async{
-            self.prepare_paged(app,anchor,name,bbox,memo).await.map_err(|e|CacheFault::from_error(&e,"native_page",Some(anchor)))
+            self.prepare_paged(app,anchor,name,selection,memo).await.map_err(|e|CacheFault::from_error(&e,"native_page",Some(anchor)))
         }).await;
         result.as_ref().map(Arc::clone).map_err(|e|anyhow::Error::new(*e))
     }
@@ -522,10 +523,17 @@ impl Runtime{
     pub(super) fn plan_composite_groups<'a>(&self,app:&App,target:Tile,styles:impl IntoIterator<Item=(usize,&'a Style)>,memo:&RequestMemo){
         if !self.cache.group_shards_enabled(){return}
         let mut planned=HashMap::<Tile,BTreeSet<String>>::new();
+        let mut pages=HashMap::<(Tile,String),OriginalPageSelection>::new();
         for (idx,style) in styles{
             if self.mask_profile{if let Some(mask)=&style.spatial_mask{
                 for src in mask.sources.iter().filter(|v|v.active(target.z)){if let Some(source_idx)=app.ids.get(&src.layer_id){
-                    if let Ok((name,anchor))=self.mask_anchor(app,*source_idx,target,src){planned.entry(anchor).or_default().insert(name.to_owned());}
+                    if let Ok((name,anchor))=self.mask_anchor(app,*source_idx,target,src){
+                        planned.entry(anchor).or_default().insert(name.to_owned());
+                        if self.cache.original_paged_source(name){
+                            let member=self.bindings.get(source_idx).and_then(|b|b.member.as_deref());let bbox=target.lonlat_bounds(src.padding(target.z));
+                            pages.entry((anchor,name.to_owned())).and_modify(|p|p.include(member,bbox)).or_insert_with(||OriginalPageSelection::one(member,bbox));
+                        }
+                    }
                 }}
             }}
             let Some(binding)=self.bindings.get(&idx)else{continue};
@@ -541,10 +549,14 @@ impl Runtime{
                 // actual path returns an explicit coverage/recompile error.
                 if self.cache.source_visibility(&binding.source_layer,binding.member.as_deref()).is_ok_and(|mask|mask.is_none_or(|m|m&(1u32<<anchor.z)!=0)){
                     planned.entry(anchor).or_default().insert(binding.source_layer.clone());
+                    if self.cache.original_paged_source(&binding.source_layer){
+                        let member=binding.member.as_deref();let needed=original_request_bbox(target,bbox,style);
+                        pages.entry((anchor,binding.source_layer.clone())).and_modify(|p|p.include(member,needed)).or_insert_with(||OriginalPageSelection::one(member,needed));
+                    }
                 }
             }}
         }
-        let _=memo.planned_groups.set(planned);
+        let _=memo.planned_groups.set(planned);let _=memo.planned_pages.set(pages);
     }
     async fn exact_point_at(&self,app:&App,idx:usize,target:Tile,style:&Style,padding:f64,memo:Option<&RequestMemo>)->Result<PreparedMember>{
         self.verify(app)?;
@@ -613,11 +625,11 @@ impl Runtime{
     // Normal requests split only on precise admission or paged-ready faults.
     // Explicit operator recovery can isolate a typed local failure; the
     // strict source/export path never treats that failure as complete.
-    async fn prepare_native_groups(&self,app:&App,anchor:Tile,target:Tile,name:&str,bbox:[f64;4],memo:&RequestMemo)->Result<Arc<PreparedParent>>{
+    async fn prepare_native_groups(&self,app:&App,anchor:Tile,target:Tile,name:&str,member:Option<&str>,bbox:[f64;4],memo:&RequestMemo)->Result<Arc<PreparedParent>>{
         let capable=self.cache.original_paged_source(name);
         let mut force_single=false;
         if capable&&(memo.page_fallback(anchor,name)?||self.paged_preferred(anchor,target,name).await?){
-            match self.page_parent(app,anchor,name,bbox,memo).await{
+            match self.page_parent(app,anchor,name,member,bbox,memo).await{
                 Ok(parent)=>return Ok(parent),
                 Err(e) if page_fault(&e,anchor,"ordinary_group_parent_ready")=>force_single=true,
                 Err(e)=>return Err(e)
@@ -649,7 +661,7 @@ impl Runtime{
             Ok(parent)=>Ok(parent.clone()),
             Err(fault) if capable&&!force_single&&(native_group_batch_fault(fault)||matches!(fault.cause,"native_layer_bytes"|"native_vertex_count"|"original_page_parent_ready"))=>{
                 memo.mark_page_fallback(anchor,name)?;
-                self.page_parent(app,anchor,name,bbox,memo).await
+                self.page_parent(app,anchor,name,member,bbox,memo).await
             },
             Err(fault)=>Err(anyhow::Error::new(*fault)),
         }
@@ -659,7 +671,8 @@ impl Runtime{
             ensure!(mask&(1u32<<anchor.z)!=0,"Tegola physical source visibility excludes overlay anchor; recompile required");
         }
         let local=RequestMemo::default();let memo=memo.unwrap_or(&local);
-        let parent=self.prepare_native_groups(app,anchor,target,name,bbox,memo).await?;
+        let member=self.bindings.get(&idx).and_then(|b|b.member.as_deref());
+        let parent=self.prepare_native_groups(app,anchor,target,name,member,bbox,memo).await?;
         ensure!(parent.map==self.active.map&&parent.anchor==anchor,"Tegola request attempted to reuse another anchor");
         let layer=parent.layers.get(name).context("Tegola decoded source layer absent")?;
         if let Some(member)=self.bindings.get(&idx).and_then(|leaf|leaf.member.as_deref()){
@@ -729,14 +742,15 @@ struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLaye
 pub(super) struct RequestMemo{
     circle_halo:std::sync::OnceLock<f64>,
     planned_groups:std::sync::OnceLock<HashMap<Tile,BTreeSet<String>>>,
+    planned_pages:std::sync::OnceLock<HashMap<(Tile,String),OriginalPageSelection>>,
     batch_overflow:std::sync::Mutex<std::collections::HashSet<Tile>>,
     paged_fallbacks:std::sync::Mutex<std::collections::HashSet<(Tile,String)>>,
-    parents:std::sync::Mutex<std::collections::HashMap<(Tile,Vec<String>,Option<[u64;4]>),Arc<OnceCell<std::result::Result<Arc<PreparedParent>,CacheFault>>>>>,
+    parents:std::sync::Mutex<std::collections::HashMap<(Tile,Vec<String>,Option<Vec<(String,[u64;4])>>),Arc<OnceCell<std::result::Result<Arc<PreparedParent>,CacheFault>>>>>,
     recovery:std::sync::atomic::AtomicBool,partial_decoded_bytes:Arc<std::sync::atomic::AtomicUsize>,
     member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>,
 }
 impl Default for RequestMemo{
-    fn default()->Self{Self{circle_halo:Default::default(),planned_groups:Default::default(),batch_overflow:Default::default(),paged_fallbacks:Default::default(),parents:Default::default(),recovery:Default::default(),partial_decoded_bytes:Default::default(),member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}}
+    fn default()->Self{Self{circle_halo:Default::default(),planned_groups:Default::default(),planned_pages:Default::default(),batch_overflow:Default::default(),paged_fallbacks:Default::default(),parents:Default::default(),recovery:Default::default(),partial_decoded_bytes:Default::default(),member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}}
 }
 impl RequestMemo{
     pub(super) fn enable_recovery(&self){self.recovery.store(true,std::sync::atomic::Ordering::Release);}
@@ -754,8 +768,11 @@ impl RequestMemo{
     fn slot_groups(&self,anchor:Tile,groups:Option<&BTreeSet<String>>)->Result<Arc<OnceCell<std::result::Result<Arc<PreparedParent>,CacheFault>>>>{
         self.slot_key(anchor,groups.map(|v|v.iter().cloned().collect()).unwrap_or_default(),None)
     }
-    fn slot_paged(&self,anchor:Tile,name:&str,bbox:[f64;4])->Result<Arc<OnceCell<std::result::Result<Arc<PreparedParent>,CacheFault>>>>{self.slot_key(anchor,vec![name.to_owned()],Some(bbox.map(f64::to_bits)))}
-    fn slot_key(&self,anchor:Tile,groups:Vec<String>,bbox:Option<[u64;4]>)->Result<Arc<OnceCell<std::result::Result<Arc<PreparedParent>,CacheFault>>>>{
+    fn page_selection(&self,anchor:Tile,name:&str,member:Option<&str>,bbox:[f64;4])->OriginalPageSelection{
+        self.planned_pages.get().and_then(|m|m.get(&(anchor,name.to_owned()))).filter(|p|p.covers(member,bbox)).cloned().unwrap_or_else(||OriginalPageSelection::one(member,bbox))
+    }
+    fn slot_paged(&self,anchor:Tile,name:&str,selection:&OriginalPageSelection)->Result<Arc<OnceCell<std::result::Result<Arc<PreparedParent>,CacheFault>>>>{self.slot_key(anchor,vec![name.to_owned()],Some(selection.identity()))}
+    fn slot_key(&self,anchor:Tile,groups:Vec<String>,bbox:Option<Vec<(String,[u64;4])>>)->Result<Arc<OnceCell<std::result::Result<Arc<PreparedParent>,CacheFault>>>>{
         let mut parents=self.parents.lock().map_err(|_|anyhow::anyhow!("Tegola request anchor coordination unavailable"))?;
         let key=(anchor,groups,bbox);
         if let Some(p)=parents.get(&key){return Ok(p.clone());}
@@ -916,9 +933,9 @@ mod coverage_tests{
   let memo=RequestMemo::default();let anchor=Tile::new(12,2000,1500).unwrap();
   let selected=BTreeSet::from(["g_test".to_owned()]);
   let full=memo.slot_groups(anchor,Some(&selected)).unwrap();
-  let a=memo.slot_paged(anchor,"g_test",[1.,2.,3.,4.]).unwrap();
-  let b=memo.slot_paged(anchor,"g_test",[1.,2.,3.,4.000001]).unwrap();
-  let again=memo.slot_paged(anchor,"g_test",[1.,2.,3.,4.]).unwrap();
+  let a=memo.slot_paged(anchor,"g_test",&OriginalPageSelection::all([1.,2.,3.,4.])).unwrap();
+  let b=memo.slot_paged(anchor,"g_test",&OriginalPageSelection::all([1.,2.,3.,4.000001])).unwrap();
+  let again=memo.slot_paged(anchor,"g_test",&OriginalPageSelection::all([1.,2.,3.,4.])).unwrap();
   assert!(!Arc::ptr_eq(&full,&a)&&!Arc::ptr_eq(&a,&b)&&Arc::ptr_eq(&a,&again));
  }
  #[test]fn native_group_batch_fallback_retains_per_anchor_budget_and_typed_failure(){
