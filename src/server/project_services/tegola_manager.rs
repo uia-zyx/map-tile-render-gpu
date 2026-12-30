@@ -201,7 +201,7 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  let data=source["data_revision"].as_str().context("missing data revision")?;
  ensure!(active["project"]==project&&active["data_revision"]==data&&bindings["map"]==map&&bindings["style_revision"]==old&&manifest["map"]==map,"binding identity mismatch");
  let mut groups=BTreeMap::new();for v in source["layers"].as_array().context("missing source layers")?{
- let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?,members:v.get("members").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),measured:v["native_line_measures"]==true,exact_points:v["native_point_coordinates"]==NATIVE_POINT_COORDINATE_ENCODING,point_domain:v.get("native_point_domain").map(|p|serde_json::from_value(p.clone())).transpose()?,visibility:v.get("source_visibility").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default()};groups.insert(g.id.clone(),g);
+ let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?,members:v.get("members").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),measured:v["native_line_measures"]==true,exact_points:v["native_point_coordinates"]==NATIVE_POINT_COORDINATE_ENCODING,point_domain:v.get("native_point_domain").map(|p|serde_json::from_value(p.clone())).transpose()?,visibility:v.get("source_visibility").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),original_geometry_type:v.get("original_geometry_type").and_then(Value::as_str).map(str::to_owned)};groups.insert(g.id.clone(),g);
  }
  let mut leaves=BTreeMap::new();let mut paint=vec![];let mut unsupported=vec![];let mut fidelity=vec![];let policy=public_fields()?;let mut all_managed=true;
  for (idx,l) in app.layers.iter().enumerate(){
@@ -222,27 +222,30 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
   let required=project_source_visibility_mask(app,idx,cap,mask_profile);
   if !g.visibility.get(&token).is_some_and(|mask|mask&required==required){return Ok(false)}
  }
- let Ok(zoom_policy)=source_zoom_policy(l,&l.cfg.style,native_kind(&g.geometry_type),cap)else{return Ok(false)};if zoom_policy!=g.source_zoom_policy{return Ok(false)}
+ let kind=native_kind(g.original_geometry_type.as_deref().unwrap_or(&g.geometry_type));
+ if g.original_geometry_type.is_some()&&(!source_cache::managed_regional_candidate(l)||source["cache_layout"]!="group_shards_v1"){return Ok(false)}
+ let Ok(zoom_policy)=source_zoom_policy(l,&l.cfg.style,kind,cap)else{return Ok(false)};if zoom_policy!=g.source_zoom_policy{return Ok(false)}
  if !source_cache::managed_regional_candidate(l)&&!g.fields.is_empty()&&!policy.get(&format!("project/{project}/{}",l.cfg.id)).is_some_and(|a|g.fields.keys().all(|f|a.contains(f))){return Ok(false)}
  let Ok(plain_style)=server_mask_paint_style(app,idx,&l.cfg.style,mask_profile)else{return Ok(false)};
  if mask_source_fields(app,idx,mask_profile).iter().any(|f|!g.fields.contains_key(f)){return Ok(false)}
- let mut spec=MvtLayerSpec{name:g.name.clone(),fields:g.fields.clone(),filter:None};spec.fields.remove(MEMBER_FIELD);spec.fields.remove(NATIVE_MEASURE_FIELD);spec.fields.remove(NATIVE_POINT_COORDINATE_FIELD);
+ let mut spec=MvtLayerSpec{name:g.name.clone(),fields:g.fields.clone(),filter:None};spec.fields.remove(MEMBER_FIELD);spec.fields.remove(NATIVE_MEASURE_FIELD);spec.fields.remove(NATIVE_POINT_COORDINATE_FIELD);spec.fields.remove(ORIGINAL_FIELD);
  if let Some(p)=&g.projection{if p.supports(&spec,&plain_style).is_err(){return Ok(false)}}else{let Ok(required)=mvt_required_fields(&plain_style)else{return Ok(false)};if required.iter().any(|f|!spec.fields.contains_key(f)){return Ok(false)}}
  if g.measured&&validate_native_measured_style(&l.cfg.style).is_err(){return Ok(false)}
- let reasons=if g.measured{mvt_native_measured_geometry_issues(&l.cfg.style)}else{mvt_native_geometry_issues(&l.cfg.style,native_kind(&g.geometry_type))};
+ let reasons=if g.original_geometry_type.is_some(){vec![]}else if g.measured{mvt_native_measured_geometry_issues(&l.cfg.style)}else{mvt_native_geometry_issues(&l.cfg.style,native_kind(&g.geometry_type))};
  for reason in reasons{fidelity.push(Issue{id:l.cfg.id.clone(),reason});}
- let coverage=if g.exact_points{
+ let coverage=if g.original_geometry_type.is_some(){if g.source_zoom_policy.is_some(){return Ok(false)}original_coverage_contract(l,&plain_style).map(|_|None)}else if g.exact_points{
   let Some(generation)=source_cache::managed_regional_generation(l)else{return Ok(false)};
   if std::env::var("MAP_TEGOLA_EXACT_POINT_PREVIEW").as_deref()!=Ok("1"){return Ok(false)}
   if g.point_domain.is_some()&&managed_point_domain(&generation)!=g.point_domain{return Ok(false)}
   point_coverage_contract(l,&l.cfg.style,native_kind(&g.geometry_type),g.source_zoom_policy.is_some(),cap,g.point_domain.as_ref()).map(Some)
  }else{coverage_contract(l,&l.cfg.style,native_kind(&g.geometry_type),g.measured,g.source_zoom_policy.is_some(),cap,std::env::var("MAP_TEGOLA_SPLIT_OVERLAY_PREVIEW").as_deref()==Ok("1"))};
  let Ok(overlay_profile)=coverage else{return Ok(false)};
+ if g.original_geometry_type.is_some(){fidelity.push(Issue{id:l.cfg.id.clone(),reason:"native_complete_geometry_bounded_preview"});}
  if let Some(profile)=overlay_profile{fidelity.push(Issue{id:l.cfg.id.clone(),reason:if profile==NativeOverlayProfile::ExactPoint{"exact_point_coordinate_preview"}else{"coarser_overlay_quantization"}});}
  if l.cfg.style.spatial_mask.is_some(){fidelity.push(Issue{id:l.cfg.id.clone(),reason:"managed_zero_buffer_mask_quantized_preview"});}
- if shared_extent_requires_covered_viewport(l,&plain_style,native_kind(&g.geometry_type),cap,overlay_profile){fidelity.push(Issue{id:l.cfg.id.clone(),reason:"shared_extent_requires_covered_viewport"});}
+ if g.original_geometry_type.is_none()&&shared_extent_requires_covered_viewport(l,&plain_style,kind,cap,overlay_profile){fidelity.push(Issue{id:l.cfg.id.clone(),reason:"shared_extent_requires_covered_viewport"});}
  leaves.insert(l.cfg.id.clone(),Leaf{source_layer:g.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter),member:member.clone(),overlay_profile});
- if l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,g,member.as_deref()));}else if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:"native_style_not_maplibre_basic"});}
+ if g.original_geometry_type.is_none()&&l.cfg.style.mvt_supported(l.cfg.min_zoom)&&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()&&l.cfg.blend_mode.is_normal(){paint.extend(paint_for(l,g,member.as_deref()));}else if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:if g.original_geometry_type.is_some(){"native_original_geometry_private"}else{"native_style_not_maplibre_basic"}});}
  }
  if leaves.len()!=bindings["leaves"].as_object().context("missing old bindings")?.len(){return Ok(false)}
  let req=Request{revision:rev.into(),cache_maxzoom:cap};
@@ -300,19 +303,41 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
  let native=TegolaProjectCache::open(&export.join("export.json"),&cache,&socket).map_err(|_|bad("compiled manifest failed native validation"))?;
  let lease=if r.offline_only{None}else{Some(ensure_worker(&k,&b.map,r.cache_maxzoom,&export,&cache,&socket,dsn).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"Tegola worker readiness failed; previous generation unchanged".into()))?)};
  let started=lease.as_ref().is_some_and(|lease|lease.started);
- let checked=if native.group_shards_enabled(){
-  let mut groups=BTreeSet::new();
-  let mask_profile=b.manifest["source_manifest"]["native_mask_profile"]=="zero_buffer_managed_v1";
-  for (idx,l) in app.layers.iter().enumerate(){if project_source_visibility_mask(&app,idx,r.cache_maxzoom,mask_profile)&(1u32<<tile.z)!=0{
-   if let Some(name)=b.bindings["leaves"][&l.cfg.id]["source_layer"].as_str(){groups.insert(name.to_owned());}
-  }}
-  if groups.is_empty(){Err(anyhow::anyhow!("readiness probe selects no vector source group"))}
-  else if r.offline_only{native.read_ready_groups_async(tile,&groups).await.and_then(|v|v.context("offline readiness groups missing"))}
-  else{native.acquire_groups_with(tile,&groups,||async{Ok(())}).await}
- }else if r.offline_only{native.read_ready_async(tile).await.and_then(|v|v.context("offline readiness tile missing"))}else{native.acquire(tile).await};
- let checked=match checked{Ok(v)=>v,Err(_)=>{drop(lease);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY,"Tegola readiness tile exceeded profile or is unavailable; previous generation unchanged".into()))}};
- let bytes=checked.encoded().bytes.len();let digest=hex(&Sha256::digest(&checked.encoded().bytes));
- if checked.into_validated(&native).is_err(){drop(lease);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(bad("Tegola readiness decode failed"))}
+ // The readiness probe validates the same original-purpose source
+ // coverage used by native paint. Distinct groups sharing an anchor
+ // remain a single producer batch. Ordinary old-layout probes are unchanged.
+ let checked:Result<(usize,String)>=async{
+  if native.group_shards_enabled(){
+   let render_target=if let Some([z,x,y])=r.probe{Tile::new(u8::try_from(z)?,x,y)?}else{tile};
+   let mut anchors=BTreeMap::<(u8,u32,u32),BTreeSet<String>>::new();
+   let mask_profile=b.manifest["source_manifest"]["native_mask_profile"]=="zero_buffer_managed_v1";
+   for (idx,l) in app.layers.iter().enumerate(){if project_source_visibility_mask(&app,idx,r.cache_maxzoom,mask_profile)&(1u32<<tile.z)!=0{
+    if let Some(name)=b.bindings["leaves"][&l.cfg.id]["source_layer"].as_str(){
+     let anchor=if native.original_geometry_source(name).is_some(){
+      super::super::super::tegola_live::original_source_anchor(render_target,r.cache_maxzoom,super::super::super::source_cache::saved_composite_bbox(&l.cfg.style,render_target))?
+     }else{tile};
+     anchors.entry((anchor.z,anchor.x,anchor.y)).or_default().insert(name.to_owned());
+    }
+   }}
+   ensure!(!anchors.is_empty()&&anchors.len()<=3,"readiness probe selects unsupported native coverage group count");
+   let mut bytes=0usize;let mut digests=Vec::new();
+   for ((z,x,y),groups) in anchors{
+    let anchor=Tile::new(z,x,y)?;
+    let checked=if r.offline_only{native.read_ready_groups_async(anchor,&groups).await?.context("offline readiness groups missing")?}
+      else{native.acquire_groups_with(anchor,&groups,||async{Ok(())}).await?};
+    bytes=bytes.checked_add(checked.encoded().bytes.len()).context("readiness byte count overflow")?;
+    digests.push(hex(&Sha256::digest(&checked.encoded().bytes)));
+    checked.into_validated(&native)?;
+   }
+   let digest=if digests.len()==1{digests.remove(0)}else{hex(&Sha256::digest(digests.join("|").as_bytes()))};
+   Ok((bytes,digest))
+  }else{
+   let checked=if r.offline_only{native.read_ready_async(tile).await?.context("offline readiness tile missing")?}else{native.acquire(tile).await?};
+   let bytes=checked.encoded().bytes.len();let digest=hex(&Sha256::digest(&checked.encoded().bytes));
+   checked.into_validated(&native)?;Ok((bytes,digest))
+  }
+ }.await;
+ let (bytes,digest)=match checked{Ok(v)=>v,Err(_)=>{drop(lease);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY,"Tegola readiness tile exceeded profile or is unavailable; previous generation unchanged".into()))}};
  drop(lease);
  let mut lock=s.snapshots.lock().await;
  if s.store.active_revision(&k).map_err(fail)?.as_deref()!=Some(r.revision.as_str())||read_pointer(&pointer).map_err(|_|bad("active pointer unavailable"))?!=original{

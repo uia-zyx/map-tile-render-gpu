@@ -8,7 +8,7 @@ use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjec
 use serde::Deserialize;
 use map_tile_render_gpu::sdk::{NativeOverlayProfile,mvt_native_split_overlay_profile,mvt_native_shared_base_style};
 use serde_json::Value;
-use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,source_visibility_mask,project_source_visibility_mask,mask_source_fields,server_mask_paint_style,member_for_filter,coverage_contract,regular_geometry_coverage_supported,PointDomain,point_coverage_contract,managed_point_domain,covering_point_domain};
+use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,source_visibility_mask,project_source_visibility_mask,mask_source_fields,server_mask_paint_style,member_for_filter,coverage_contract,original_coverage_contract,regular_geometry_coverage_supported,PointDomain,point_coverage_contract,managed_point_domain,covering_point_domain};
 use std::{collections::{BTreeMap,BTreeSet,HashMap},path::{Path,PathBuf},io::Read,time::{Instant,Duration}};
 use tokio::sync::OnceCell;
 
@@ -97,13 +97,16 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         let spec=cache.specs().iter().find(|s|s.layer.name==leaf.source_layer).context("missing source specification")?;
         let encoded=encoded_groups.iter().find(|g|g["name"]==leaf.source_layer).context("missing source policy group")?;
         let policy:Option<SourceZoomPolicy>=encoded.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?;
-        ensure!(source_zoom_policy(l,&l.cfg.style,spec.geometry_kind,cache.maxzoom())?==policy,"Tegola source zoom schedule differs");
+        let original=cache.original_geometry_source(&leaf.source_layer);let effective_kind=original.unwrap_or(spec.geometry_kind);
+        ensure!(source_zoom_policy(l,&l.cfg.style,effective_kind,cache.maxzoom())?==policy,"Tegola source zoom schedule differs");
         if let Some(mask)=cache.source_visibility(&leaf.source_layer,leaf.member.as_deref())?{
             let required=project_source_visibility_mask(app,idx,cache.maxzoom(),mask_profile);
             ensure!(mask&required==required,"Tegola saved source visibility differs; recompile source");
         }
 
-        if cache.exact_point_source(&leaf.source_layer){
+        if original.is_some(){
+            ensure!(cache.group_shards_enabled()&&source_cache::managed_regional_generation(l).as_deref()==Some(active.data_revision.as_str())&&policy.is_none()&&leaf.overlay_profile.is_none()&&original_coverage_contract(l,&plain).is_ok(),"complete geometry source/profile differs from authorized saved source");
+        }else if cache.exact_point_source(&leaf.source_layer){
             let generation=source_cache::managed_regional_generation(l).context("exact Point source authorization changed")?;
             ensure!(generation==active.data_revision&&leaf.overlay_profile==Some(NativeOverlayProfile::ExactPoint),"exact Point source/profile not bound");
             let domain:Option<PointDomain>=encoded.get("native_point_domain").map(|v|serde_json::from_value(v.clone())).transpose()?;
@@ -189,6 +192,19 @@ pub(super) fn source_error(app:&App,idx:Option<usize>,target:Tile,error:anyhow::
 /// renderer may be tightened; explicit caller extents and expanded viewports
 /// retain their original coverage contract. Complex/full-feature styles stay
 /// fail-closed until adequate encoded geometry/overlay coverage is available.
+/// Complete original source geometry is independent of the encoded
+/// marker's scale. Select the finest single source key covering the exact
+/// requested bounds, including any native label collision neighborhood.
+pub(in crate::server) fn original_source_anchor(target:Tile,cap:u8,bbox:[f64;4])->Result<Tile>{
+    ensure!(bbox.iter().all(|v|v.is_finite())&&bbox[0]<=bbox[2]&&bbox[1]<=bbox[3],"invalid complete geometry search extent");
+    let first=Tile::new(target.z,target.x,target.y)?;
+    for z in (0..=target.z.min(cap)).rev(){
+        let anchor=map_tile_render_gpu::mvt_decode::ancestor_tile(first,z)?;
+        let coverage=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
+        if bbox[0]>=coverage[0]&&bbox[1]>=coverage[1]&&bbox[2]<=coverage[2]&&bbox[3]<=coverage[3]{return Ok(anchor)}
+    }
+    anyhow::bail!("Tegola encoded parent does not cover this style search buffer")
+}
 fn source_coverage_bbox(target:Tile,bbox:[f64;4],style:&Style,kind:map_tile_render_gpu::mvt_decode::MvtGeometryKind)->[f64;4]{
     if !target.is_metatile()&&regular_geometry_coverage_supported(style,kind,target.z)
       &&bbox==super::source_cache::saved_composite_bbox(style,target){
@@ -222,13 +238,13 @@ impl Runtime{
                 let source_idx=*app.ids.get(&src.layer_id).context("unknown mask source")?;
                 let group=self.binding_name(source_idx).context("unbound mask source")?;
                 let spec=self.cache.specs().iter().find(|s|s.layer.name==group).context("missing mask source specification")?;
-                ensure!(spec.geometry_kind==map_tile_render_gpu::mvt_decode::MvtGeometryKind::Polygon&&src.filter.as_ref().is_none_or(|f|spec.layer.fields.contains_key(&f.field)),"managed mask source uses unselected field or geometry");
+                ensure!(self.cache.original_geometry_source(group).unwrap_or(spec.geometry_kind)==map_tile_render_gpu::mvt_decode::MvtGeometryKind::Polygon&&src.filter.as_ref().is_none_or(|f|spec.layer.fields.contains_key(&f.field)),"managed mask source uses unselected field or geometry");
             }
         }
         self.cache.verify_native_style(name,&plain)
     }
     fn public_groups(&self,app:&App,z:u8)->BTreeSet<String>{
-        self.bindings.iter().filter(|(idx,_)|source_visibility_mask(&app.layers[**idx],self.cache.maxzoom())&(1u32<<z)!=0).map(|(_,leaf)|leaf.source_layer.clone()).collect()
+        self.bindings.iter().filter(|(idx,leaf)|self.cache.original_geometry_source(&leaf.source_layer).is_none()&&source_visibility_mask(&app.layers[**idx],self.cache.maxzoom())&(1u32<<z)!=0).map(|(_,leaf)|leaf.source_layer.clone()).collect()
     }
     async fn acquire(&self,app:&App,target:Tile)->Result<TegolaProjectTile>{
         self.acquire_selected(app,target,None).await
@@ -285,9 +301,14 @@ impl Runtime{
     }
     fn checked_source_anchor(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style)->Result<(&MvtLayerSpec,Tile)>{
         let spec=self.verify_style(app,idx,style)?;
-        let kind=self.cache.specs().iter().find(|s|s.layer.name==spec.name).context("missing source zoom specification")?.geometry_kind;
+        let wire_kind=self.cache.specs().iter().find(|s|s.layer.name==spec.name).context("missing source zoom specification")?.geometry_kind;
+        let original=self.cache.original_geometry_source(&spec.name);let kind=original.unwrap_or(wire_kind);
         ensure!(source_zoom_policy(&app.layers[idx],style,kind,self.cache.maxzoom())?.as_ref()==self.zoom_policies.get(&idx),"Tegola source zoom schedule changed; recompile source");
         ensure!(!self.zoom_policies.contains_key(&idx)||target.z<=self.cache.maxzoom(),"Tegola source simplification requires actual XYZ");
+        if original.is_some(){
+            ensure!(self.cache.group_shards_enabled()&&!self.zoom_policies.contains_key(&idx),"complete geometry source policy differs");
+            return Ok((spec,original_source_anchor(target,self.cache.maxzoom(),bbox)?));
+        }
         let anchor=shared_physical_anchor(target,self.cache.maxzoom())?;
         let coverage=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
         let plain=server_mask_paint_style(app,idx,style,self.mask_profile)?;
@@ -314,9 +335,10 @@ impl Runtime{
         ensure!(self.mask_profile&&src.buffer_m==0.&&source_cache::managed_regional_generation(&app.layers[idx]).as_deref()==Some(self.active.data_revision.as_str())&&!self.zoom_policies.contains_key(&idx),"managed mask source profile differs");
         let name=self.binding_name(idx).context("unbound managed mask source")?;
         let spec=self.cache.specs().iter().find(|s|s.layer.name==name).context("missing managed mask source specification")?;
-        ensure!(spec.geometry_kind==map_tile_render_gpu::mvt_decode::MvtGeometryKind::Polygon&&src.filter.as_ref().is_none_or(|f|spec.layer.fields.contains_key(&f.field)),"managed mask source uses unselected field or geometry");
-        let anchor=shared_physical_anchor(target,self.cache.maxzoom())?;
-        let needed=target.lonlat_bounds(src.padding(target.z));let available=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
+        let original=self.cache.original_geometry_source(name);
+        ensure!(original.unwrap_or(spec.geometry_kind)==map_tile_render_gpu::mvt_decode::MvtGeometryKind::Polygon&&src.filter.as_ref().is_none_or(|f|spec.layer.fields.contains_key(&f.field)),"managed mask source uses unselected field or geometry");
+        let needed=target.lonlat_bounds(src.padding(target.z));
+        let anchor=if original.is_some(){original_source_anchor(target,self.cache.maxzoom(),needed)?}else{shared_physical_anchor(target,self.cache.maxzoom())?};let available=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
         ensure!(needed[0]>=available[0]&&needed[1]>=available[1]&&needed[2]<=available[2]&&needed[3]<=available[3],"Tegola encoded parent does not cover this style search buffer");
         Ok((name,anchor))
     }
