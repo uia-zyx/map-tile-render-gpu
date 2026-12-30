@@ -12,6 +12,7 @@ on:
       - 'tests/tegola_mask_atlas_live.py'
       - 'tests/tegola_original_rich_live.py'
       - 'tests/tegola_scheduled_original_live.py'
+      - 'tests/tegola_page_sql_perf.py'
       - 'src/server/project_services/tegola_original_sql.rs'
       - 'src/engine/shared_overlay.rs'
       - 'src/data/tegola_project_cache.rs'
@@ -154,6 +155,7 @@ jobs:
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_mask_atlas_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-mask-atlas"
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_original_rich_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-original-rich"
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_scheduled_original_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-scheduled-original"
+          MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_page_sql_perf.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-page-sql-perf"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_required_http_smoke.py target/debug/map-tile-render-gpu "$container"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_studio_browser_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$RUNNER_TEMP/tegola-compiler-live-evidence"
       - name: Compiled private test manifest evidence (fixture only)
