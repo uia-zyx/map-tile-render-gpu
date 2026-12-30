@@ -24,6 +24,7 @@ import (
 )
 
 const goSpatialMarker = "/*rms_go_spatial_v1*/"
+const goSpatialXYZMarker = "/*rms_go_spatial_xyz_v1*/"
 const goSpatialWorkLimit = 32 << 20
 const goSpatialRowLimit = 100000
 
@@ -355,7 +356,7 @@ func goSpatialMVT(ctx context.Context, features []goSpatialFeature, page goSpati
 	row.Raw = raw
 	return row, nil
 }
-func goSpatialCompletePages(ctx context.Context, features []goSpatialFeature, w io.WriteSeeker, group string, z, x, y uint) ([]completePageDescriptor, error) {
+func goSpatialCompletePages(ctx context.Context, features []goSpatialFeature, w io.WriteSeeker, group string, z, x, y uint, xyz bool) ([]completePageDescriptor, error) {
 	pages, depth, err := goSpatialPack(features, z, x, y)
 	if err != nil {
 		return nil, err
@@ -363,12 +364,36 @@ func goSpatialCompletePages(ctx context.Context, features []goSpatialFeature, w 
 	// Numeric-only fixture diagnostics; no source rows, properties or SQL.
 	fmt.Fprintf(os.Stderr, "RMS_GO_SPATIAL_PAGES z=%d x=%d y=%d rows=%d pages=%d depth=%d,%d,%d,%d\n", z, x, y, len(features), len(pages), depth[0], depth[1], depth[2], depth[3])
 	at := 0
+	partByNode := map[int]uint32{}
 	return writeCompletePageBundle(w, group, func() (completePageRow, bool, error) {
 		if at >= len(pages) {
 			return completePageRow{}, false, nil
 		}
-		row, err := goSpatialMVT(ctx, features, pages[at], group, at)
+		id := at
+		if xyz {
+			node := pages[at].key.node
+			part := partByNode[node]
+			partByNode[node] = part + 1
+			d, cx, cy, ok := goSpatialNodeXYZ(node)
+			if !ok || part >= maxParentPages {
+				return completePageRow{}, false, errors.New("invalid spatial XYZ page identity")
+			}
+			id = int(uint32(0x80000000) | uint32(d)<<24 | uint32(cx)<<20 | uint32(cy)<<16 | part)
+		}
+		row, err := goSpatialMVT(ctx, features, pages[at], group, id)
 		at++
 		return row, true, err
 	})
+}
+
+func goSpatialNodeXYZ(node int) (int, int, int, bool) {
+	for d := 0; d <= 3; d++ {
+		n := 1 << d
+		offset := (n*n - 1) / 3
+		if node >= offset && node < offset+n*n {
+			v := node - offset
+			return d, v / n, v % n, true
+		}
+	}
+	return 0, 0, 0, false
 }

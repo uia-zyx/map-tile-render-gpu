@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	vt "github.com/go-spatial/geom/encoding/mvt/vector_tile"
+	"github.com/go-spatial/tegola/cache"
 	"github.com/golang/protobuf/proto"
 	"testing"
 )
@@ -58,5 +59,21 @@ func TestGoSpatialOwnershipAndGeneratedMVT(t *testing.T) {
 	sparse, depth, err := goSpatialPack([]goSpatialFeature{a}, 1, 0, 0)
 	if err != nil || len(sparse) != 1 || depth[0] != 1 {
 		t.Fatal("sparse root ownership")
+	}
+}
+
+func TestGoSpatialXYZKey(t *testing.T) {
+	parent := cache.Key{MapName: "rms_test", Z: 14, X: 10177, Y: 5990}
+	id := uint32(0x80000000 | 2<<24 | 3<<20 | 1<<16 | 1)
+	got, ok := pageXYZKey(parent, "l_deadbeef", id)
+	if !ok || got.Z != 16 || got.X != 40711 || got.Y != 23961 || got.LayerName != "l_deadbeef_xyz_a_14_p_0001" {
+		t.Fatalf("invalid key: %+v", got)
+	}
+	if _, ok = pageXYZKey(parent, "l_deadbeef", 0x80000000|1<<24|2<<20); ok {
+		t.Fatal("out-of-node coordinate accepted")
+	}
+	root, ok := pageXYZKey(parent, "l_deadbeef", 0x80000000)
+	if !ok || root.Z != 14 || root.X != parent.X || root.Y != parent.Y || root.LayerName != "l_deadbeef_xyz_a_14" {
+		t.Fatal("sparse parent must remain actual root XYZ")
 	}
 }
