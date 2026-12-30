@@ -96,19 +96,21 @@ with tempfile.TemporaryDirectory() as d:
         poly_id='draw-'+'d'*16
         ps=obj(b,poly_scope+'/drawings/overlay','POST',{'id':poly_id,'layer_id':'poly','geometry':'polygon','expected_revision':ps['revision']})
         assert [call(b,path)[1] for path in (poly_xyz,poly_path)]==poly_before
-        assert poly_query()['queries_completed']==count,poly_query()
+        assert poly_query()['queries_completed']>count,poly_query() # unversioned external PostGIS remains uncached
+        count=poly_query()['queries_completed']
         polygon={'type':'Polygon','coordinates':[[[37.6022,54.2030],[37.6025,54.2030],[37.6025,54.2033],[37.6022,54.2033],[37.6022,54.2030]]]}
         ps=obj(b,poly_scope+'/drawings/'+poly_id+'/features','POST',{'expected_revision':ps['revision'],'expected_data_revision':0,'feature':polygon,'name':'Local area','note':'Local note'})
         for path in (poly_xyz,poly_path):
             raw=call(b,path)[1]
             for point in (base_center,added_center):assert image(raw).getpixel(poly_px(point))==(255,0,0,255),(path,point)
         assert poly_query()['queries_completed']>count and 'hits' not in poly_query(),poly_query()
+        count=poly_query()['queries_completed']
         painted=ps['active'];painted['nodes'][0]['style']['fill']=[0,1,0,1];ps=obj(b,poly_scope,'PUT',painted,ps['revision'])
         for path in (poly_xyz,poly_path):
             raw=call(b,path)[1]
             for point in (base_center,added_center):assert image(raw).getpixel(poly_px(point))==(0,255,0,255),(path,point)
-        assert poly_query()['queries_completed']==count,poly_query()
-        print('HYBRID POLYGON PASS: 20001 offscreen polygons remain bounded, local add and paint change reuse native data, complete XYZ/composite pixels',flush=True)
+        assert poly_query()['queries_completed']>count,poly_query()
+        print('HYBRID POLYGON PASS: 20001 offscreen polygons remain bounded, local add and paint change requery unfrozen source, complete XYZ/composite pixels',flush=True)
         illegal=json.loads(json.dumps(project['active']));illegal['nodes'][1]['filter']={'op':'eq','column':'id','value':'A'}
         call(b,P,'PUT',illegal,project['revision'],want=400)
         illegal=json.loads(json.dumps(project['active']));illegal['nodes'].append({**illegal['nodes'][0],'id':'duplicate-overlay','source_id':hosts[0][1]})

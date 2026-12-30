@@ -1,7 +1,7 @@
 name: Actual Tegola group shard cache
 on:
   push:
-    branches: ['validation/tegola-group-shards-*']
+    branches: ['validation/tegola-group-shards-*', 'validation/tegola-project-compiler-group-*']
     paths:
       - 'tools/tegola-ipc/**'
       - 'src/data/tegola_group_cache.rs'

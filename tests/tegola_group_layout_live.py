@@ -119,20 +119,54 @@ try:
     assert shard(group('places'),coarse).is_file()
     for k in ('landuse','rural','road','overview'):assert not shard(group(k),coarse).exists(),'unrelated group fetched at coarse overlay anchor'
     assert png(['road'])[1]==road_bytes and png(['places'])[1]==rich_bytes and count()==before+2
-    q='?'+urlencode({'map':mid,'rev':rev});st,h,raw=call(prefix+f'/tegola/tiles/{z}/{x}/{y}.pbf'+q);assert st==200 and count()==before+2
-    assert h.get('Content-Encoding')=='gzip' and gzip.decompress(raw)
-    assert not (cache/str(z)/str(x)/str(y)).exists()
-    # Lower actual z only requires overview group, never high-detail masks
-    # or roads; this is one new real query, no duplicate SQL across warm reads.
+    q='?'+urlencode({'map':mid,'rev':rev})
+    # This project includes native-only mask and label paint. Do not expose
+    # a misleading MapLibre style or projected private native attributes.
+    st,h,raw=call(prefix+f'/tegola/tiles/{z}/{x}/{y}.pbf'+q);assert st==400 and count()==before+2,(st,raw[:500],count())
     lower=(9,x>>(z-9),y>>(z-9));a,b,c=lower
-    st,h,raw=call(prefix+f'/tegola/tiles/{a}/{b}/{c}.pbf'+q);assert st==200 and count()==before+3
+    st,h,raw=call(prefix+f'/composite/{a}/{b}/{c}.png',{'layers':[{'id':'overview'}],'renderer':'cpu','buffer':4},'POST')
+    assert st==200 and count()==before+3,(st,raw[:500],count())
     assert shard(group('overview'),lower).is_file()
     for k in ('landuse','rural','road','places'):assert not shard(group(k),lower).exists()
-    assert call(prefix+f'/tegola/tiles/{a}/{b}/{c}.pbf'+q)[2]==raw and count()==before+3
     stop(p);p=boot(log)
     assert png(['road'])[1]==road_bytes and png(['places'])[1]==rich_bytes and count()==before+3
-    assert call(prefix+f'/tegola/tiles/{a}/{b}/{c}.pbf'+q)[2]==raw and count()==before+3
-    print('TEGOLA_GROUP_LAYOUT_NATIVE_MASK_PASS actual grouped native masks and fine/coarse overlay; hidden dependencies, one SQL per missing group batch, lower overview only, warm/restart SQL0, no aggregate disk')
+    assert call(prefix+f'/composite/{a}/{b}/{c}.png',{'layers':[{'id':'overview'}],'renderer':'cpu','buffer':4},'POST')[2]==raw and count()==before+3
+    # Independent compatible browser project preserves both latent and visible
+    # point groups, with no native-only paint. One source group is requested
+    # per physical XYZ and the same proof is reused after restart.
+    basic='/api/projects/group-layout-browser'
+    js(basic,{'title':'Grouped standard vectors','clone_configured':False},'POST')
+    point_basic={**base_style,'point':[0,0,1,1],'radius':4}
+    d={'title':'Grouped standard vectors','sources':[{'kind':'catalog','id':'point','source_id':'regional','table_id':'point'}],'nodes':[
+     layer('overview','point','overview',{**base_style,'point':[0,1,0,1],'radius':3},1,13),
+     layer('places','point','detail',point_basic,14,22)]}
+    br=js(basic,d,'PUT')['revision'];bp=js(basic+'/tegola/prepare',{'revision':br,'cache_maxzoom':22},'POST')
+    assert bp['compile_ready'] and bp['maplibre_style_compatible'],bp
+    bm=bp['map'];broot=root/'export'/'group-layout-browser'/bm
+    bleaves=json.loads((broot/'bindings'/f'{br}.json').read_text())['leaves']
+    bg=lambda k:bleaves[k]['source_layer']
+    # Simple same-source point leaves are deliberately coalesced: exact
+    # per-member source visibility, not redundant physical groups, controls
+    # the materialization. Check both raw membership token bytes and residency.
+    assert bg('places')==bg('overview'),bleaves
+    member={k:('|'+bleaves[k]['member']+'|').encode() for k in ('places','overview')}
+    assert member['places']!=member['overview']
+    bcache=root/'cache'/bm
+    baseline=count()
+    js(basic+'/tegola/activate',{'revision':br,'cache_maxzoom':22,'probe':[z,x,y],'allow_quantized_preview':True},'POST')
+    assert count()==baseline+1
+    q='?'+urlencode({'map':bm,'rev':br})
+    st,h,raw=call(basic+f'/tegola/tiles/{z}/{x}/{y}.pbf'+q);assert st==200 and count()==baseline+1,(st,raw[:500],count())
+    assert h.get('Content-Encoding')=='gzip' and gzip.decompress(raw)
+    assert member['places'] in gzip.decompress(raw) and member['overview'] not in gzip.decompress(raw)
+    assert (bcache/bg('places')/str(z)/str(x)/str(y)).is_file()
+    st,h,raw=call(basic+f'/tegola/tiles/{a}/{b}/{c}.pbf'+q);assert st==200 and count()==baseline+2,(st,raw[:500],count())
+    assert member['overview'] in gzip.decompress(raw) and member['places'] not in gzip.decompress(raw)
+    assert (bcache/bg('overview')/str(a)/str(b)/str(c)).is_file()
+    assert not (bcache/str(z)/str(x)/str(y)).exists()
+    stop(p);p=boot(log)
+    assert call(basic+f'/tegola/tiles/{a}/{b}/{c}.pbf'+q)[2]==raw and count()==baseline+2
+    print('TEGOLA_GROUP_LAYOUT_NATIVE_MASK_PASS actual grouped native masks and fine/coarse overlay; hidden dependencies, one SQL per missing group batch, native-only paint rejected from PBF, separate compatible lower overview PBF, warm/restart SQL0, no aggregate disk')
    finally:
     if p.poll() is None:stop(p)
     if sys.exc_info()[0]:print((root/'server.log').read_text()[-16000:],file=sys.stderr)
