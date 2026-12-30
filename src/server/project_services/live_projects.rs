@@ -13,6 +13,10 @@ use std::io::Read;
 use tokio::sync::Mutex as AsyncMutex;
 #[path = "tegola_compile.rs"]
 pub(super) mod tegola_compile;
+#[path = "saved_select.rs"]
+mod saved_select;
+#[path = "saved_select_api.rs"]
+mod saved_select_api;
 
 const RESIDENT: usize = 4;
 const ASSET_MAX: u64 = 8 * 1024 * 1024;
@@ -1544,6 +1548,7 @@ pub(super) fn router_with_default(store:ProjectStore,base:Shared,default_project
             get(scoped_metadata),
         )
         .route("/api/projects/{slug}/manual-query/validate", post(scoped_manual_query).layer(DefaultBodyLimit::max(16*1024)))
+        .route("/api/projects/{slug}/saved-select/validate",post(saved_select_api::validate).layer(DefaultBodyLimit::max(32*1024)))
         .route("/api/projects/{slug}/layers", get(scoped_layers))
         .route("/api/projects/{slug}/tilejson/{id}", get(scoped_tilejson))
         .route("/api/projects/{slug}/legend", get(scoped_legend))

@@ -94,7 +94,7 @@ def run():
         p=port();base=f'http://127.0.0.1:{p}';project='tegola-live';prefix='/api/projects/'+project
         env=os.environ.copy();env.update(MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{p}',MAP_PROJECTS_DIR=str(root/'projects'),
             MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),
-            MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"fixture":"fixture-v1"}',MAP_MVT_ENABLE='1',
+            MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"fixture":"fixture-v1"}',MAP_MVT_ENABLE='1',MAP_SAVED_SQL='1',
             MAP_DISK_TILE_CACHE_MODE='read-write',MAP_DISK_TILE_CACHE_DIR=str(root/'png'),MAP_DISK_TILE_CACHE_EPOCH='tegola-live-fixture-v1',
             MAP_DISK_TILE_CACHE_MAX_MIB='256',MAP_DISK_TILE_CACHE_TTL_SECS='3600',MAP_TILEJSON_ORIGIN=base,MAP_NOMINATIM_ENDPOINT='')
         draft={'title':'Actual Tegola live','sources':[{'kind':'catalog','id':'parks','source_id':'fixture','table_id':'parks'},{'kind':'catalog','id':'points','source_id':'fixture','table_id':'points'}],
@@ -111,6 +111,18 @@ def run():
         with process(SERVER,[],env,root/'server-cold.log','server-cold',health=base+'/healthz'):
             js(base,'POST',prefix,{'title':'Actual Tegola live','clone_configured':False})
             saved=js(base,'PUT',prefix,draft);rev=saved['revision'];assert rev
+            # Private SELECT metadata preflight: genuine PostgreSQL/PostGIS
+            # CTE, spatial JOIN, expression output and immutable source lineage.
+            query={"source_id":"fixture","sql":"WITH points AS (SELECT p.geom,p.name,p.rank FROM map_tile_test.tegola_points p WHERE p.active) SELECT points.geom AS shape,upper(points.name) AS title,points.rank * 2 AS score FROM points JOIN map_tile_test.tegola_polygons a ON ST_Intersects(points.geom,a.geom) WHERE a.active","geometry":{"column":"shape","srid":3857,"geometry_type":"Point","fields":{"title":"String","score":"Number"}}}
+            endpoint=prefix+'/saved-select/validate';prior=sql_count()
+            verified=js(base,'POST',endpoint,query);assert verified['validated'] and not verified['saved'] and not verified['render_ready'] and verified['data_revision']=='fixture-v1',verified
+            assert verified['fields']=={'score':'Number','title':'String'} and len(verified['source_fingerprint'])==64
+            assert js(base,'POST',endpoint,query)['source_fingerprint']==verified['source_fingerprint']
+            changed={**query,'sql':query['sql'].replace('rank * 2','rank * 3')};assert js(base,'POST',endpoint,changed)['source_fingerprint']!=verified['source_fingerprint']
+            for rejected in [{**query,'source_id':'unknown'}, {**query,'sql':'DELETE FROM map_tile_test.tegola_points'}, {**query,'sql':'SELECT geom AS shape FROM map_tile_test.tegola_dense'}, {**query,'sql':'SELECT geom AS shape,pg_sleep(1) AS title,rank AS score FROM map_tile_test.tegola_points'}, {**query,'geometry':{**query['geometry'],'fields':{'score':'String'}}}]:
+                code,body=call(base,'POST',endpoint,rejected);assert 400<=code<500,(code,body[:500]);assert env['MAP_TILE_TEST_POSTGIS_DSN'].encode() not in body
+            assert sql_count()==prior
+            print('SAVED_SELECT_API_PASS actual restricted PostgreSQL SELECT metadata/CTE/JOIN; stable changed-query lineage; unauthorized/DDL/type/volatile rejection; no MVT materialization or save',flush=True)
             planned=js(base,'POST',prefix+'/tegola/plan',{'revision':rev,'cache_maxzoom':14})
             assert planned['postgis_leaves']==3 and planned['query_groups']==2 and planned['compile_ready'] and planned['maplibre_style_compatible'],planned
             prepared=js(base,'POST',prefix+'/tegola/prepare',{'revision':rev,'cache_maxzoom':14});assert not prepared['active']
