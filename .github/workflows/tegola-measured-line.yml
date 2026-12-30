@@ -6,6 +6,7 @@ on:
       - 'tests/tegola_line_measure*'
       - 'tests/tegola_split_overlay_live.py'
       - 'src/server/render/composite.rs'
+      - 'src/server/api/wms.rs'
       - 'src/server/cache/source_cache.rs'
       - 'src/server/project_services/tegola_line_measure_sql.rs'
       - 'src/server/project_services/tegola_compile.rs'

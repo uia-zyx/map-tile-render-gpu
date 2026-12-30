@@ -7,6 +7,7 @@ on:
       - 'src/server/project_services/tegola_compile.rs'
       - 'src/server/project_services/tegola_manager.rs'
       - 'src/server/render/composite.rs'
+      - 'src/server/api/wms.rs'
       - 'src/server/render/masks.rs'
       - 'src/server/mod.rs'
       - 'tests/tegola_group_layout_live.py'
