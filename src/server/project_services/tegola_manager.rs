@@ -362,7 +362,16 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
        tracing::debug!(target:"map_observability",message="tegola_readiness_subgroups",source_z=z,source_x=x,source_y=y,groups=groups.len());
        pending.extend(groups.into_iter().map(|name|BTreeSet::from([name])));
       },
-      Err(e)=>return Err(e)
+      Err(e)=>{
+       // Report only opaque physical IDs, known geometry/profile and
+       // configured logical IDs; never SQL, source values or credentials.
+       for name in &groups{
+        let logical=b.bindings["leaves"].as_object().into_iter().flat_map(|v|v.iter()).filter(|(_,leaf)|leaf["source_layer"]==name.as_str()).map(|(id,_)|id.as_str()).collect::<Vec<_>>();
+        let original=native.original_geometry_source(name);
+        tracing::warn!(target:"map_observability",message="tegola_readiness_group_fault",source_z=z,source_x=x,source_y=y,group=%name,original_geometry=?original,logical_layers=?logical);
+       }
+       return Err(e)
+      }
      }
     }
    }

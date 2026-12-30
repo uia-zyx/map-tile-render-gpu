@@ -217,7 +217,7 @@ jobs:
           # cleanup of the newly allocated schema, not just early validation.
           # Copy only trusted definitions; no geometry is emitted, so the
           # importer fails after osm2pgsql completes and must clean staging.
-          sed '/^function osm2pgsql.process_node(o)/,$d' flex.lua > "$dir/failing-flex.lua"
+          sed '/^function osm2pgsql.process_node(o)/,$d' import/flex.lua > "$dir/failing-flex.lua"
           printf '%s\n' 'function osm2pgsql.process_node(o) end' 'function osm2pgsql.process_way(o) end' 'function osm2pgsql.process_relation(o) end' >> "$dir/failing-flex.lua"
           if IMPORT_MODE=replace DEM_MODE=off docker compose --project-directory . -f import/compose.yml run --rm -T -v "$dir/failing-flex.lua:/app/flex.lua:ro" importer; then exit 1; fi
           test "$(generation)" = "$append"

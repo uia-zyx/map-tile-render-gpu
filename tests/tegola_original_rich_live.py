@@ -90,6 +90,12 @@ def run():
         with process(SERVER,[],oracle_env,root/'original-reference.log','original-reference',health=other+'/healthz'):
           with process(SERVER,[],env,root/'original-cold.log','original-cold',health=base+'/healthz'):
             js(base,'POST',pp,{'title':draft['title'],'clone_configured':False})
+            # Project assets are isolated: upload the same source SVG into
+            # this project's own store, then assert content identity matches
+            # the independent oracle's separately normalized global asset.
+            request=urllib.request.Request(base+pp+'/patterns',data=svg,method='POST',headers={'Content-Type':'image/svg+xml'})
+            with urllib.request.urlopen(request,timeout=30) as reply: project_asset=json.load(reply)['asset_id']
+            assert project_asset==asset
             saved=js(base,'PUT',pp,draft);rev=saved['revision']
             plan=js(base,'POST',pp+'/tegola/prepare',{'revision':rev,'cache_maxzoom':14})
             assert plan['compile_ready'] and not plan['maplibre_style_compatible'],plan
