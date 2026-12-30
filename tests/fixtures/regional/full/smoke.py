@@ -2,6 +2,8 @@
 import io,json,math,sys,urllib.error,urllib.parse,urllib.request
 from pathlib import Path
 from PIL import Image
+sys.path.insert(0,str(Path(__file__).resolve().parents[4]/'examples'/'tests'))
+from tegola_regional_gate import RegionalGate
 
 base=sys.argv[1]
 source=sys.argv[2]
@@ -9,7 +11,10 @@ sites=json.loads(sys.argv[3])
 study=json.loads(sys.argv[5]) if len(sys.argv)>5 else []
 out=Path(sys.argv[4]);out.mkdir(parents=True,exist_ok=True)
 assert source == 'tula'
+gate=RegionalGate(base)
+project=gate.clone_configured(key='ci-tegola-full-region',probe=(sites[0]['lon'],sites[0]['lat']))
 def get(path):
+    if path.startswith(('/tiles/','/composite/','/wms?')) or path=='/layers':path=project+path
     try:
         with urllib.request.urlopen(base+path,timeout=120) as r:
             return r.read()
@@ -158,4 +163,5 @@ if source=='tula':
         assert any(a and max(r,g,b)-min(r,g,b)>8 for r,g,b,a in result.getdata()),z
         result.save(out/f'tula-overview-z{z}.png')
         print('Tula composite z',z,'PASS',flush=True)
-print(source,'native CPU PNG, paper, class palette and catalogue PASS')
+gate.verify_no_direct()
+print(source,'native CPU PNG, paper, class palette and catalogue PASS; managed scoped Tegola source SQL0 fallback')

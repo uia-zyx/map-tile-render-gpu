@@ -77,7 +77,10 @@ class RegionalGate:
             assert self.query_counts()==denied
             # Keep full authored visible style: no layer selection/filtering,
             # no recover_sources or omitted-source preview.
-            png_url=prefix+f'/composite/{z}/{x}/{y}.png?renderer=cpu'
+            visible=[v['id'] for v in layers if v.get('visible',True) and v['min_zoom']<=z<=v['max_zoom']]
+            assert visible and all(v in {l['id'] for l in layers} for v in visible)
+            query=urllib.parse.urlencode(dict(layers=','.join(visible),renderer='cpu',priorities=','.join(map(str,range(len(visible)))),buffer=4))
+            png_url=prefix+f'/composite/{z}/{x}/{y}.png?'+query
             h,png=self.request(png_url);assert png.startswith(b'\\x89PNG\\r\\n\\x1a\\n') and h.get('X-Map-Partial')!='true'
             filled=self.query_counts();h2,second=self.request(png_url);assert png==second and self.query_counts()==filled,(prefix,'warm full native PNG changed or performed SQL')
             assert filled['direct']==before['direct'],(prefix,before,filled)

@@ -167,6 +167,7 @@ try{
  // The physical source row is now the actual GeoJSON file, not its dependent
  // thematic alias. Search by that alias, open its physical row and verify
  // the saved binding and the dependent style before making a second node.
+ await until(`(()=>{const el=document.querySelector('.data-source-search input');return el&&el.getBoundingClientRect().width>0&&!el.disabled;})()`,'visible Data physical-source search');
  await enter('.data-source-search input','Crossings');
  await until("(()=>{const rows=[...document.querySelectorAll('.source-tree [data-source-physical-kind]')];return rows.length===1&&rows[0].dataset.sourcePhysicalKind==='file'&&rows[0].querySelector('strong')?.textContent==='roads.geojson'&&rows[0].getBoundingClientRect().width>0;})()",'dependent alias finds actual roads GeoJSON physical source');
  await click('.source-tree [data-source-physical-kind="file"] .structure-node');
