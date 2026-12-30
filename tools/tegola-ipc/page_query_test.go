@@ -20,7 +20,7 @@ func TestActualPageQueryReadOnlyBoundXYZ(t *testing.T){
  packets AS(SELECT page_id,ST_AsMVTGeom(ST_Centroid(ST_TileEnvelope($1,$2,$3)),ST_TileEnvelope($1,$2,$3),4096,1024,false) geom,
  'rmsw1:'||replace(encode(decode(md5(page_id::text),'hex')||int4send(0)||int4send(1)||int4send(octet_length(wkb))||sha256(wkb)||wkb,'base64'),chr(10),'') "__rms_full_geometry" FROM prepared)
  SELECT p.page_id,1::bigint,octet_length(p.wkb)::bigint,ST_XMin(Box3D(p.geom)),ST_YMin(Box3D(p.geom)),ST_XMax(Box3D(p.geom)),ST_YMax(Box3D(p.geom)),
- (SELECT ST_AsMVT(q,'l_aa',4096,'geom') FROM (SELECT x.geom,x."__rms_full_geometry" FROM packets x WHERE x.page_id=p.page_id) q) FROM prepared p ORDER BY p.page_id`
+ (SELECT ST_AsMVT(q,$4::text,4096,'geom') FROM (SELECT x.geom,x."__rms_full_geometry" FROM packets x WHERE x.page_id=p.page_id) q) FROM prepared p ORDER BY p.page_id`
  f,err:=os.CreateTemp(t.TempDir(),"pg-pages");if err!=nil{t.Fatal(err)};defer f.Close()
  ctx,cancel:=context.WithTimeout(context.Background(),12*time.Second);defer cancel()
  d,err:=queryCompletePageBundle(ctx,uri,sqlText,"l_aa",14,5000,5000,f)

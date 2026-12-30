@@ -27,7 +27,7 @@ func queryCompletePageBundle(ctx context.Context,uri,compiledSQL,group string,z,
     defer conn.Close(context.Background())
     tx,err:=conn.BeginTx(ctx,pgx.TxOptions{AccessMode:pgx.ReadOnly,IsoLevel:pgx.RepeatableRead});if err!=nil{return nil,errors.New("page source transaction unavailable")}
     defer tx.Rollback(context.Background())
-    rows,err:=tx.Query(ctx,compiledSQL,int32(z),int32(x),int32(y));if err!=nil{return nil,errors.New("page source query failed")}
+    rows,err:=tx.Query(ctx,compiledSQL,int32(z),int32(x),int32(y),group);if err!=nil{return nil,errors.New("page source query failed")}
     defer rows.Close()
     next:=func()(completePageRow,bool,error){
         var r completePageRow
