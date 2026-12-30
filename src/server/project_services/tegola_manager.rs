@@ -346,11 +346,24 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
    let mut bytes=0usize;let mut digests=Vec::new();
    for ((z,x,y),groups) in anchors{
     let anchor=Tile::new(z,x,y)?;
-    let checked=if r.offline_only{native.read_ready_groups_async(anchor,&groups).await?.context("offline readiness groups missing")?}
-      else{native.acquire_groups_with(anchor,&groups,||async{Ok(())}).await.map_err(|e|CacheFault::at(e,"activation_readiness",Some(anchor),None))?};
-    bytes=bytes.checked_add(checked.encoded().bytes.len()).context("readiness byte count overflow")?;
-    digests.push(hex(&Sha256::digest(&checked.encoded().bytes)));
-    checked.into_validated(&native).map_err(|e|CacheFault::at(e,"activation_readiness",Some(anchor),None))?;
+    let mut pending=std::collections::VecDeque::from([groups]);
+    while let Some(groups)=pending.pop_front(){
+     let ready=async{
+       let checked=if r.offline_only{native.read_ready_groups_async(anchor,&groups).await?.context("offline readiness groups missing")?}
+        else{native.acquire_groups_with(anchor,&groups,||async{Ok(())}).await.map_err(|e|CacheFault::at(e,"activation_readiness",Some(anchor),None))?};
+       let count=checked.encoded().bytes.len();let digest=hex(&Sha256::digest(&checked.encoded().bytes));
+       checked.into_validated(&native).map_err(|e|CacheFault::at(e,"activation_readiness",Some(anchor),None))?;
+       Ok::<_,anyhow::Error>((count,digest))
+     }.await;
+     match ready{
+      Ok((count,digest))=>{bytes=bytes.checked_add(count).context("readiness byte count overflow")?;digests.push(digest);}
+      Err(e) if groups.len()>1&&super::super::super::tegola_live::native_group_batch_budget(&e,anchor)=>{
+       tracing::debug!(target:"map_observability",message="tegola_readiness_subgroups",source_z=z,source_x=x,source_y=y,groups=groups.len());
+       pending.extend(groups.into_iter().map(|name|BTreeSet::from([name])));
+      },
+      Err(e)=>return Err(e)
+     }
+    }
    }
    let digest=if digests.len()==1{digests.remove(0)}else{hex(&Sha256::digest(digests.join("|").as_bytes()))};
    Ok((bytes,digest))

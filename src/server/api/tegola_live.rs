@@ -215,8 +215,9 @@ pub(in crate::server) fn original_source_anchor(target:Tile,cap:u8,bbox:[f64;4])
     }
     anyhow::bail!("Tegola encoded parent does not cover this style search buffer")
 }
-fn source_coverage_bbox(target:Tile,bbox:[f64;4],style:&Style,kind:map_tile_render_gpu::mvt_decode::MvtGeometryKind)->[f64;4]{
-    if !target.is_metatile()&&regular_geometry_coverage_supported(style,kind,target.z)
+fn source_coverage_bbox(target:Tile,bbox:[f64;4],style:&Style,kind:map_tile_render_gpu::mvt_decode::MvtGeometryKind,source_simplification:bool)->[f64;4]{
+    if !target.is_metatile()&&(regular_geometry_coverage_supported(style,kind,target.z)
+      ||super::live_projects::tegola_compile::scheduled_geometry_only(style,kind,target.z,source_simplification))
       &&bbox==super::source_cache::saved_composite_bbox(style,target){
         target.lonlat_bounds(style.query_padding_for_zoom(target.z))
     }else{bbox}
@@ -322,7 +323,7 @@ impl Runtime{
         let anchor=shared_physical_anchor(target,self.cache.maxzoom())?;
         let coverage=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
         let plain=server_mask_paint_style(app,idx,style,self.mask_profile)?;
-        let bbox=if style.spatial_mask.is_some()&&bbox==super::source_cache::saved_composite_bbox(style,target){source_coverage_bbox(target,super::source_cache::saved_composite_bbox(&plain,target),&plain,kind)}else{source_coverage_bbox(target,bbox,style,kind)};
+        let bbox=if style.spatial_mask.is_some()&&bbox==super::source_cache::saved_composite_bbox(style,target){source_coverage_bbox(target,super::source_cache::saved_composite_bbox(&plain,target),&plain,kind,self.zoom_policies.contains_key(&idx))}else{source_coverage_bbox(target,bbox,style,kind,self.zoom_policies.contains_key(&idx))};
         ensure!(bbox[0]>=coverage[0]&&bbox[1]>=coverage[1]&&bbox[2]<=coverage[2]&&bbox[3]<=coverage[3],"Tegola encoded parent does not cover this style search buffer");
         Ok((spec,anchor))
     }
@@ -453,13 +454,36 @@ impl Runtime{
     async fn prepared_at(&self,app:&App,idx:usize,name:&str,anchor:Tile,memo:Option<&RequestMemo>)->Result<PreparedMember>{
         self.prepared_at_inner(app,idx,name,anchor,memo).await.map_err(|e|CacheFault::at(e,"native_scene",Some(anchor),None))
     }
+    // A selected aggregate is a batching optimization, not a second cache.
+    // Retry only independently verified physical shards on size admission.
+    // Authentication, source generation, coverage and corruption errors
+    // must never be treated as a reason to split or ignore a source.
+    async fn prepare_native_groups(&self,app:&App,anchor:Tile,name:&str,memo:&RequestMemo)->Result<Arc<PreparedParent>>{
+        let planned=self.cache.group_shards_enabled().then(||memo.groups_for(anchor,name));
+        let one=||BTreeSet::from([name.to_owned()]);
+        if planned.as_ref().is_some_and(|g|g.len()>1){
+            if !memo.batch_overflowed(anchor)?{
+                let slot=memo.slot_groups(anchor,planned.as_ref())?;
+                let parent=slot.get_or_try_init(||async{
+                    if memo.batch_overflowed(anchor)?{anyhow::bail!("native_group_batch_split")}
+                    match self.prepare(app,anchor,memo,planned.as_ref()).await{
+                        Ok(v)=>Ok(v),
+                        Err(e)=>{if native_group_batch_budget(&e,anchor){memo.mark_batch_overflow(anchor)?;}Err(e)}
+                    }
+                }).await;
+                match parent{Ok(v)=>return Ok(v.clone()),Err(e) if memo.batch_overflowed(anchor)?&&(native_group_batch_budget(&e,anchor)||e.to_string()=="native_group_batch_split")=>{},Err(e)=>return Err(e)}
+            }
+            let single=one();
+            return Ok(memo.slot_groups(anchor,Some(&single))?.get_or_try_init(||self.prepare(app,anchor,memo,Some(&single))).await?.clone());
+        }
+        Ok(memo.slot_groups(anchor,planned.as_ref())?.get_or_try_init(||self.prepare(app,anchor,memo,planned.as_ref())).await?.clone())
+    }
     async fn prepared_at_inner(&self,app:&App,idx:usize,name:&str,anchor:Tile,memo:Option<&RequestMemo>)->Result<PreparedMember>{
         if let Some(mask)=self.cache.source_visibility(name,self.bindings.get(&idx).and_then(|b|b.member.as_deref()))?{
             ensure!(mask&(1u32<<anchor.z)!=0,"Tegola physical source visibility excludes overlay anchor; recompile required");
         }
         let local=RequestMemo::default();let memo=memo.unwrap_or(&local);
-        let groups=self.cache.group_shards_enabled().then(||memo.groups_for(anchor,name));
-        let parent=memo.slot_groups(anchor,groups.as_ref())?.get_or_try_init(||self.prepare(app,anchor,memo,groups.as_ref())).await?.clone();
+        let parent=self.prepare_native_groups(app,anchor,name,memo).await?;
         ensure!(parent.map==self.active.map&&parent.anchor==anchor,"Tegola request attempted to reuse another anchor");
         let layer=parent.layers.get(name).context("Tegola decoded source layer absent")?;
         if let Some(member)=self.bindings.get(&idx).and_then(|leaf|leaf.member.as_deref()){
@@ -488,6 +512,10 @@ impl Runtime{
         Ok(PreparedMember{scene,json:layer.json.clone()})
     }
 }
+pub(in crate::server) fn native_group_batch_budget(error:&anyhow::Error,anchor:Tile)->bool{
+ let fault=CacheFault::from_error(error,"native_group_batch",Some(anchor));
+ fault.class==CacheFaultClass::Budget&&matches!(fault.cause,"producer_compressed_bytes"|"producer_group_compressed_budget"|"producer_expanded_bytes"|"encoded_bytes"|"native_expanded_bytes"|"native_aggregate_bytes"|"native_feature_count"|"native_tag_count"|"native_command_count")
+}
 struct PreparedMember{json:Arc<geojson::GeoJson>,scene:Arc<Scene>}
 struct PreparedLayer{json:Arc<geojson::GeoJson>,measures:Option<Arc<Vec<map_tile_render_gpu::mvt_decode::NativeLineMeasure>>>,scene:OnceCell<Arc<Scene>>,indices:BTreeMap<String,Arc<Vec<usize>>>,member_scenes:std::sync::Mutex<BTreeMap<String,Arc<OnceCell<PreparedMember>>>>}
 struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLayer>,_dense_decode_reservation:Option<Arc<map_tile_render_gpu::mvt_decode::ProjectDecodeReservation>>,member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>}
@@ -496,15 +524,18 @@ struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLaye
 pub(super) struct RequestMemo{
     circle_halo:std::sync::OnceLock<f64>,
     planned_groups:std::sync::OnceLock<HashMap<Tile,BTreeSet<String>>>,
+    batch_overflow:std::sync::Mutex<std::collections::HashSet<Tile>>,
     parents:std::sync::Mutex<std::collections::HashMap<(Tile,Vec<String>),Arc<OnceCell<Arc<PreparedParent>>>>>,
     member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>,
 }
 impl Default for RequestMemo{
-    fn default()->Self{Self{circle_halo:Default::default(),planned_groups:Default::default(),parents:Default::default(),member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}}
+    fn default()->Self{Self{circle_halo:Default::default(),planned_groups:Default::default(),batch_overflow:Default::default(),parents:Default::default(),member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}}
 }
 impl RequestMemo{
     pub(super) fn set_circle_halo(&self,padding:f64){let _=self.circle_halo.set(padding);}
     fn circle_halo(&self)->Option<f64>{self.circle_halo.get().copied()}
+    fn batch_overflowed(&self,anchor:Tile)->Result<bool>{Ok(self.batch_overflow.lock().map_err(|_|anyhow::anyhow!("Tegola request batch coordination unavailable"))?.contains(&anchor))}
+    fn mark_batch_overflow(&self,anchor:Tile)->Result<()>{self.batch_overflow.lock().map_err(|_|anyhow::anyhow!("Tegola request batch coordination unavailable"))?.insert(anchor);Ok(())}
     fn groups_for(&self,anchor:Tile,name:&str)->BTreeSet<String>{
         self.planned_groups.get().and_then(|v|v.get(&anchor)).filter(|g|g.contains(name)).cloned().unwrap_or_else(||BTreeSet::from([name.to_owned()]))
     }
@@ -515,7 +546,9 @@ impl RequestMemo{
         if let Some(p)=parents.get(&key){return Ok(p.clone());}
         // One detailed geometry key, plus at most two overlay halo tiers.
         // Each parent already has independent strict decode and scene budgets.
-        ensure!(parents.len()<3,"Tegola request physical anchor budget exceeded");
+        let existing_anchor=parents.keys().any(|(tile,_)|*tile==anchor);
+        let anchors=parents.keys().map(|(tile,_)|*tile).collect::<std::collections::HashSet<_>>();
+        ensure!((existing_anchor||anchors.len()<3)&&parents.len()<75,"Tegola request physical anchor budget exceeded");
         let p=Arc::new(OnceCell::new());parents.insert(key,p.clone());Ok(p)
     }
 }
@@ -615,15 +648,39 @@ mod coverage_tests{
   let target=Tile::new(22,1280131,1280131).unwrap();
   let style:Style=serde_json::from_value(serde_json::json!({"generalize":false,"fill":[0.7,0.2,0.5,1],"stroke":[0,0,0,0],"width":0,"point":[0,0,0,0],"radius":0})).unwrap();
   let shared=super::super::source_cache::saved_composite_bbox(&style,target);
-  let exact=source_coverage_bbox(target,shared,&style,MvtGeometryKind::Polygon);
+  let exact=source_coverage_bbox(target,shared,&style,MvtGeometryKind::Polygon,false);
   assert_eq!(exact,target.lonlat_bounds(style.query_padding_for_zoom(22)));
   let cap=target.lonlat_bounds(sources::MVT_BUFFER_PX);
   let inside=|b:[f64;4]|b[0]>=cap[0]&&b[1]>=cap[1]&&b[2]<=cap[2]&&b[3]<=cap[3];
   assert!(!inside(shared)&&inside(exact));
-  assert_eq!(source_coverage_bbox(target,shared,&style,MvtGeometryKind::Point),shared);
-  let user=target.lonlat_bounds(100.);assert_eq!(source_coverage_bbox(target,user,&style,MvtGeometryKind::Polygon),user);
-  let expanded=Tile::metatile(22,1280130,1280130,2).unwrap();let b=super::super::source_cache::saved_composite_bbox(&style,expanded);assert_eq!(source_coverage_bbox(expanded,b,&style,MvtGeometryKind::Polygon),b);
-  let mut complex=style.clone();complex.generalize=true;assert_eq!(source_coverage_bbox(target,shared,&complex,MvtGeometryKind::Polygon),shared);
+  assert_eq!(source_coverage_bbox(target,shared,&style,MvtGeometryKind::Point,false),shared);
+  let user=target.lonlat_bounds(100.);assert_eq!(source_coverage_bbox(target,user,&style,MvtGeometryKind::Polygon,false),user);
+  let expanded=Tile::metatile(22,1280130,1280130,2).unwrap();let b=super::super::source_cache::saved_composite_bbox(&style,expanded);assert_eq!(source_coverage_bbox(expanded,b,&style,MvtGeometryKind::Polygon,false),b);
+  let mut complex=style.clone();complex.generalize=true;assert_eq!(source_coverage_bbox(target,shared,&complex,MvtGeometryKind::Polygon,false),shared);
+  // An attested source simplification is a per-XYZ source policy. A
+  // homogeneous polygon scene with inactive labels has no shared
+  // candidates, even when native generalize/feature rules are enabled.
+  assert_eq!(source_coverage_bbox(target,shared,&complex,MvtGeometryKind::Polygon,true),target.lonlat_bounds(complex.query_padding_for_zoom(22)));
+  assert_eq!(source_coverage_bbox(target,shared,&complex,MvtGeometryKind::Point,true),shared);
+  let mut labeled=complex.clone();labeled.label=Some(serde_json::from_value(serde_json::json!({"field":"name","placement":"auto"})).unwrap());
+  assert!(labeled.label.as_ref().unwrap().active(22));
+  let label_bounds=super::super::source_cache::saved_composite_bbox(&labeled,target);
+  assert_eq!(source_coverage_bbox(target,label_bounds,&labeled,MvtGeometryKind::Polygon,true),label_bounds);
+  assert_eq!(source_coverage_bbox(target,user,&complex,MvtGeometryKind::Polygon,true),user);
+  let b=super::super::source_cache::saved_composite_bbox(&complex,expanded);
+  assert_eq!(source_coverage_bbox(expanded,b,&complex,MvtGeometryKind::Polygon,true),b);
+ }
+ #[test]fn native_group_batch_fallback_retains_per_anchor_budget_and_typed_failure(){
+  let anchor=Tile::new(11,1238,655).unwrap();let memo=RequestMemo::default();
+  let selected=BTreeSet::from(["a".to_owned(),"b".to_owned()]);
+  assert!(!memo.batch_overflowed(anchor).unwrap());memo.slot_groups(anchor,Some(&selected)).unwrap();
+  let err=anyhow::anyhow!("assembled group compressed budget exceeded");
+  assert!(native_group_batch_budget(&err,anchor));
+  assert!(!native_group_batch_budget(&anyhow::anyhow!("invalid MVT ring length"),anchor));
+  memo.mark_batch_overflow(anchor).unwrap();assert!(memo.batch_overflowed(anchor).unwrap());
+  for name in selected{memo.slot_groups(anchor,Some(&BTreeSet::from([name]))).unwrap();}
+  memo.slot(Tile::new(11,1237,655).unwrap()).unwrap();memo.slot(Tile::new(11,1236,655).unwrap()).unwrap();
+  assert!(memo.slot(Tile::new(11,1235,655).unwrap()).is_err());
  }
  #[test]fn measured_split_keeps_detail_and_bounded_distinct_request_keys(){
   let target=Tile::new(22,1280255,1280128).unwrap();

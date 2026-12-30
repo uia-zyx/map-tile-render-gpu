@@ -82,11 +82,17 @@ pub(in crate::server) fn regular_geometry_coverage_supported(style:&Style,kind:M
 /// Existing non-split shared PNG requests still need the complete 1200px
 /// neighborhood. An individual interior viewport may fit, but the saved
 /// project must not claim universal coverage/normal activation.
+/// A per-XYZ homogeneous source with no active text cannot contribute
+/// shared point or label candidates. This is coverage only; complete-source
+/// geometry/quantization fidelity is independently audited.
+pub(in crate::server) fn scheduled_geometry_only(style:&Style,kind:MvtGeometryKind,z:u8,source_simplification:bool)->bool{
+ source_simplification&&matches!(kind,MvtGeometryKind::Polygon|MvtGeometryKind::Line)&&!style.label.as_ref().is_some_and(|label|label.active(z))
+}
 pub(in crate::server) fn shared_extent_requires_covered_viewport(l:&Layer,style:&Style,kind:MvtGeometryKind,cap:u8,overlay_profile:Option<NativeOverlayProfile>)->bool{
  if overlay_profile.is_some(){return false}
  (l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::scale_visibility::xyz(*z))).any(|z|{
   let available=64.*2f64.powi(i32::from(z.saturating_sub(cap)));
-  !regular_geometry_coverage_supported(style,kind,z)&&style.query_padding_for_zoom(z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING)>available
+  !regular_geometry_coverage_supported(style,kind,z)&&!scheduled_geometry_only(style,kind,z,l.cfg.postgis_simplify_m.is_some())&&style.query_padding_for_zoom(z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING)>available
  })
 }
 /// Frozen source geometry and its paint-only overlay coverage are distinct.

@@ -137,6 +137,11 @@ jobs:
         run: |
           set -euo pipefail
           evidence="$RUNNER_TEMP/full-region/evidence"
+          # Disposable CI database: ledger is required by the real warm/restart gate.
+          docker compose --env-file .env --env-file .env.local exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET shared_preload_libraries='pg_stat_statements'"
+          docker compose --env-file .env --env-file .env.local restart db
+          for i in $(seq 1 60); do docker compose --env-file .env --env-file .env.local exec -T db pg_isready -U postgres -d regional && break; sleep 1; done
+          docker compose --env-file .env --env-file .env.local exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'
           docker compose --env-file .env --env-file .env.local up -d --build renderer
           for i in {1..120}; do curl -fsS http://127.0.0.1:18082/healthz >/dev/null 2>&1 && break; sleep 2; done
           curl -fsS http://127.0.0.1:18082/healthz >/dev/null
