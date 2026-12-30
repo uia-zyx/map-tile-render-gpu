@@ -1,0 +1,142 @@
+name: Tegola North Caucasus actual PBF diagnostic
+on:
+  push:
+    branches: ['validation/tegola-caucasus-alias-fix-20261230']
+    paths: ['.github/workflows/tegola-caucasus-repro.yml', 'tests/tegola_caucasus_repro.py', 'src/**', 'tools/**', 'examples/tegola/**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  real-caucasus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
+      - name: Pinned-at-run complete original district, OSM ODbL 1.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/caucasus-source" "$RUNNER_TEMP/caucasus-result"
+          dir="$RUNNER_TEMP/caucasus-source"
+          src=https://download.geofabrik.de/russia/north-caucasus-fed-district/north-caucasus-fed-district-latest.osm.pbf
+          # Connection refusal (curl7) is transient and must not be confused
+          # with a renderer failure. Bounded retries cover all transport errors.
+          verified=0
+          for attempt in 1 2; do
+            if ! curl --fail --location --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 20 --retry 4 --retry-all-errors --retry-max-time 120 --max-time 60 --max-filesize 1024 "$src.md5" -o "$dir/source.md5"; then sleep 10; continue; fi
+            if ! curl --fail --location --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 20 --retry 4 --retry-all-errors --retry-max-time 240 --max-time 900 --max-filesize 1610612736 "$src" -o "$dir/region.osm.pbf"; then sleep 10; continue; fi
+            if echo "$(grep -Eo '^[a-fA-F0-9]{32}' "$dir/source.md5")  $dir/region.osm.pbf" | md5sum -c; then verified=1; break; fi
+            echo "CAUCASUS_PUBLISHER_SNAPSHOT_ROTATED attempt=$attempt"
+            sleep 10
+          done
+          if [ "$verified" != 1 ]; then echo "CAUCASUS_SOURCE_TRANSPORT_OR_CHECKSUM_UNAVAILABLE"; exit 1; fi
+          sha256sum "$dir/region.osm.pbf" | tee "$RUNNER_TEMP/caucasus-result/source.sha256"
+          actual="$(cut -d' ' -f1 "$RUNNER_TEMP/caucasus-result/source.sha256")"
+          baseline=88e6a4be6c4545b357bb5be662a4ecf6df9c886c52ae39bc6aa2938c5c85b9b0
+          if [ "$actual" = "$baseline" ]; then echo "CAUCASUS_SNAPSHOT_MATCH $actual"; else echo "CAUCASUS_SNAPSHOT_CHANGED prior=$baseline actual=$actual; comparison not same-snapshot"; fi
+          osmium fileinfo -e -j "$dir/region.osm.pbf" > "$RUNNER_TEMP/caucasus-result/source-info.json"
+          du -h "$dir/region.osm.pbf"; df -h .
+      - name: Actual complete regional import and native PNG/PBF cold-warm-restart
+        shell: bash
+        env:
+          GH_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd examples
+          export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
+          export COMPOSE_PROJECT_NAME="caucasus-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export OSM_PBF="$RUNNER_TEMP/caucasus-source/region.osm.pbf" DEM_MODE=off OSM_CACHE_MB=512 OSM_THREADS=2
+          export OSM_SHA256="$(cut -d' ' -f1 "$RUNNER_TEMP/caucasus-result/source.sha256")"
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          echo "::add-mask::$MAP_READER_PASSWORD"
+          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18084 IMPORT_MODE=auto MAP_LOG_LEVEL=debug MAP_LOG_FORMAT=json
+          # Disposable CI-only opt-in, not a production default or cap override.
+          cat > compose.override.yml <<'EOF'
+          services:
+            renderer:
+              environment:
+                MAP_TEGOLA_PROJECT_AGGREGATE_ADMISSION: '1'
+          EOF
+          docker compose config --quiet
+          trap 'docker compose logs --no-color renderer > "$RUNNER_TEMP/caucasus-result/renderer.log" || true; docker compose --project-directory . -f import/compose.yml logs --tail=80 db importer || true; docker compose --profile "*" down -v || true' EXIT
+          docker compose --project-directory . -f import/compose.yml build importer
+          docker compose build renderer
+          docker compose --project-directory . -f import/compose.yml up -d --wait db
+          docker compose --project-directory . -f import/compose.yml run --rm -T importer
+          generation="$(cat store/generations/active)"
+          test -n "$generation"
+          cp "store/generations/$generation/manifest.json" "$RUNNER_TEMP/caucasus-result/import-manifest.json"
+          docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET shared_preload_libraries='pg_stat_statements'"
+          docker compose restart db
+          for i in {1..120}; do docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres -d regional >/dev/null && break; sleep 1; done
+          docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'
+          ready() {
+            for i in {1..300}; do curl -fsS localhost:18084/healthz >/dev/null && return 0; sleep 2; done
+            curl -fsS localhost:18084/healthz >/dev/null
+          }
+          docker compose up -d --no-deps renderer
+          ready
+          set +e
+          /usr/bin/python3 ../tests/tegola_caucasus_repro.py http://localhost:18084 "$RUNNER_TEMP/caucasus-result" initial
+          first=$?
+          docker compose restart renderer
+          ready
+          /usr/bin/python3 ../tests/tegola_caucasus_repro.py http://localhost:18084 "$RUNNER_TEMP/caucasus-result" restart
+          second=$?
+          docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' > "$RUNNER_TEMP/caucasus-result/resources.txt" || true
+          replay=1
+          prior="$RUNNER_TEMP/caucasus-prior"
+          mkdir -p "$prior"
+          # Exact previously rejected public fixture, not user data. Do not
+          # trust ZIP paths or re-run a different source snapshot as a replay.
+          if curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 3 --retry-all-errors --max-time 120 --max-filesize 8388608 \
+              -H "Authorization: Bearer $GH_ARTIFACT_TOKEN" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/18207762230/zip" -o "$prior/archive.zip" &&
+             echo "bfbb1429d2e3c1194e5f3fe5e2c24bfeea0962ed2fa390d2f62a4f99f073212b  $prior/archive.zip" | sha256sum -c; then
+            /usr/bin/python3 - "$prior" <<'PY'
+          import pathlib,sys,zipfile
+          root=pathlib.Path(sys.argv[1])
+          with zipfile.ZipFile(root/'archive.zip') as archive:
+              for name,limit in [('public-fixture-export.json',262144),('public-z10-rejected-producer.pbf.gz',2097152)]:
+                  item=archive.getinfo(name)
+                  assert 0<item.file_size<=limit
+                  (root/name).write_bytes(archive.read(item))
+          PY
+            if [ "$?" = 0 ] && [ -f "$RUNNER_TEMP/caucasus-result/public-fixture-export.json" ] && [ -f "$RUNNER_TEMP/caucasus-result/public-z10-independent-aggregate.pbf" ]; then
+              diagimage="caucasus-native-diag-${GITHUB_RUN_ID}"
+              docker build --target build --tag "$diagimage" -f ../Dockerfile ..
+              if [ "$?" = 0 ]; then
+                fixture="$(cd .. && pwd)/tests/fixtures/regional/data/test-contours.geojson"
+                timeout 600 docker run --rm --network none \
+                  -v "$RUNNER_TEMP/caucasus-result:/diag:ro" -v "$prior:/prior:ro" \
+                  -v "$fixture:/app/tests/fixtures/regional/data/test-contours.geojson:ro" \
+                  -e RUSTMAP_DIAG_ANCHOR=10/642/374 "$diagimage" sh -ec '
+                    echo "CAUCASUS_PUBLIC_PRIOR_REJECTED_REPLAY"
+                    RUSTMAP_DIAG_MANIFEST=/prior/public-fixture-export.json RUSTMAP_DIAG_RAW=/prior/public-z10-rejected-producer.pbf.gz \
+                      cargo test --release --locked --offline --features ai-provider --lib public_mvt_fixture_decode_diagnosis -- --nocapture > /tmp/prior.log 2>&1 || { cat /tmp/prior.log; exit 1; }
+                    cat /tmp/prior.log
+                    grep -q "^TEGOLA_PUBLIC_FIXTURE_NATIVE_OK" /tmp/prior.log
+                    ! grep -q "^TEGOLA_PUBLIC_FIXTURE_NATIVE_REJECT" /tmp/prior.log
+                    echo "CAUCASUS_PRIOR_REJECTED_FIX_PASS"
+                    for raw in /diag/public-z10-rejected-producer.pbf.gz /diag/public-z10-independent-aggregate.pbf; do
+                      [ -f "$raw" ] || continue
+                      echo "CAUCASUS_PUBLIC_CURRENT_NATIVE_REPLAY $(basename "$raw")"
+                      RUSTMAP_DIAG_MANIFEST=/diag/public-fixture-export.json RUSTMAP_DIAG_RAW="$raw" \
+                        cargo test --release --locked --offline --features ai-provider --lib public_mvt_fixture_decode_diagnosis -- --nocapture > /tmp/current.log 2>&1 || { cat /tmp/current.log; exit 1; }
+                      cat /tmp/current.log
+                      grep -q "^TEGOLA_PUBLIC_FIXTURE_NATIVE_OK" /tmp/current.log
+                      ! grep -q "^TEGOLA_PUBLIC_FIXTURE_NATIVE_REJECT" /tmp/current.log
+                    done
+                  ' 2>&1 | tee "$RUNNER_TEMP/caucasus-result/native-replay.log"
+                replay=${PIPESTATUS[0]}
+              fi
+            fi
+          fi
+          test "$first" = 0 && test "$second" = 0 && test "$replay" = 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: caucasus-actual-native-diagnostic
+          path: ${{ runner.temp }}/caucasus-result
