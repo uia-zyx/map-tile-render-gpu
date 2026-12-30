@@ -39,10 +39,16 @@ def verified(base,root):
    print('TEGOLA_FRESH_STATUS_FAILURE',json.dumps(obj(base,prefix+'/tegola/status')),flush=True)
    if plan.get('compile_ready'):
     st,out=post('/tegola/activate',{'revision':revision,'cache_maxzoom':22,'probe':[z,x,y],'allow_quantized_preview':True,'offline_only':False});print('TEGOLA_FRESH_ACTIVATION_DIAGNOSTIC',st,json.dumps(out),flush=True)
+    if st==200 and out.get('active'):
+     ids=','.join(n['id'] for n in draft['nodes']);url=prefix+f'/composite/{z}/{x}/{y}.png?'+urllib.parse.urlencode({'layers':ids,'renderer':'cpu'})
+     try:
+      with urllib.request.urlopen(base+url,timeout=90) as r:print('TEGOLA_FRESH_PNG_DIAGNOSTIC',r.status,len(r.read()),flush=True)
+     except urllib.error.HTTPError as e:print('TEGOLA_FRESH_PNG_DIAGNOSTIC',e.code,e.read()[:1000].decode('utf-8','replace'),flush=True)
+
  assert key=='example-tegola-base',listing
  assert key in {p['id'] for p in listing['projects']}
  prefix='/api/projects/'+key;saved=obj(base,prefix);revision=saved['revision'];draft=saved['active'];assert len(draft['nodes'])==24 and len(draft['sources'])==24
- status=obj(base,prefix+'/tegola/status');assert status['available'] and status['style_revision']==revision and status['data_revision']==GEN and status['maxzoom']==22 and status['maplibre_unsupported']==[],status
+ status=obj(base,prefix+'/tegola/status');assert status['available'] and status['style_revision']==revision and status['data_revision']==GEN and status['maxzoom']==22 and status['maplibre_unsupported'] is False,status
  z,x,y=xy(draft['view']);ids=','.join(n['id'] for n in draft['nodes']);q=urllib.parse.urlencode({'layers':ids,'renderer':'cpu'})
  url=prefix+f'/composite/{z}/{x}/{y}.png?'+q
  pbf=prefix+f'/tegola/tiles/{z}/{x}/{y}.pbf?'+urllib.parse.urlencode({'map':status['map'],'rev':revision})
@@ -55,6 +61,8 @@ def verified(base,root):
 def browser_verified(base):
  import shutil
  from playwright.sync_api import sync_playwright
+ out=pathlib.Path(os.environ['RMS_FRESH_BROWSER_OUT']) if os.environ.get('RMS_FRESH_BROWSER_OUT') else None
+ if out is not None:out.mkdir(parents=True,exist_ok=True)
  with sync_playwright() as pw:
   browser=pw.chromium.launch(executable_path=shutil.which('google-chrome') or shutil.which('chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader'])
   for w,h in ((1280,900),(390,844)):
@@ -64,10 +72,12 @@ def browser_verified(base):
    page.locator('#health[data-status=ok]').wait_for(state='attached')
    page.wait_for_function("document.querySelector('#tileStatus')?.innerText.match(/^PNG · [1-9]/)",timeout=120000)
    assert any('/api/projects/example-tegola-base/composite/' in u and code==200 for u,code in responses),responses[-15:]
+   if out is not None:page.locator('#map').screenshot(path=str(out/f'fresh-default-png-{w}.png'))
    before=len(requests);page.get_by_role('button',name='PBF + JSON',exact=True).click()
    page.wait_for_function("document.querySelector('[data-vector-state=ready],[data-vector-state=error]')!==null",timeout=120000)
    assert page.locator('[data-vector-state=ready]').count()==1,(responses[-20:],page.locator('.maplibre-state').inner_text())
    urls=requests[before:];assert any('/tegola/style.json?' in u for u in urls) and any('/tegola/tiles/' in u for u in urls) and not any('/mvt-composite/' in u for u in urls),urls
+   if out is not None:page.locator('.maplibre-host').screenshot(path=str(out/f'fresh-default-pbf-{w}.png'))
    # Explicit server-map URL is not auto-redirected. No API save/activation.
    page.goto(base+'/studio?project=&lang=ru');page.wait_for_function("document.querySelector('#health')!==null",timeout=30000)
    assert urllib.parse.parse_qs(urllib.parse.urlparse(page.url).query,keep_blank_values=True).get('project')==['']

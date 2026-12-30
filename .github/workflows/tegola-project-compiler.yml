@@ -58,6 +58,7 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libsqlite3-0 fonts-dejavu-core fonts-liberation2 python3-pil python3-venv
           cargo test --locked --bin map-tile-render-gpu deterministic_query_groups_and_paint_independence -- --nocapture
+          cargo test --locked --bin map-tile-render-gpu example_default_requires_verified_runtime_boolean_capability -- --nocapture
           cargo build --locked --bin map-tile-render-gpu
           python3 -m venv --system-site-packages "$RUNNER_TEMP/tegola-python"
           "$RUNNER_TEMP/tegola-python/bin/pip" install playwright==1.51.0
@@ -116,6 +117,11 @@ jobs:
           export MAP_TEGOLA_PROJECT_EXPORT_ROOT="$RUNNER_TEMP/tegola-compiled" RUSTMAP_TEGOLA_COMPILER_LIVE=1 MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"fixture":"fixture-v1"}'
           cargo test --locked --bin map-tile-render-gpu actual_saved_43_leaves_compile_real_catalog -- --nocapture
           docker exec "$container" psql -X -At -U postgres -d map_test -c "SELECT count(*) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='map_reader') AND query ILIKE '%ST_AsMVT%'" | grep '^0$'
+          # Run the critical fresh example as soon as the real DB and helper
+          # are ready. Keep every other gate below; reset only the disposable
+          # test database's counters to preserve their isolated initial oracle.
+          RMS_FRESH_BROWSER=1 RMS_FRESH_BROWSER_OUT="$RUNNER_TEMP/tegola-compiler-live-evidence/fresh" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_fresh_example_http.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container"
+          docker exec "$container" psql -X -At -U postgres -d map_test -c 'SELECT pg_stat_statements_reset()' >/dev/null
           printf '%s\n' 0123456789abcdef > "$RUNNER_TEMP/managed-property-active"
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" RUSTMAP_TEGOLA_MANAGED_PROPERTIES_LIVE=1 cargo test --locked --bin map-tile-render-gpu actual_managed_property_sql_and_soviet_coverage -- --nocapture
           RUSTMAP_TEGOLA_POINT_DSN="$MAP_TILE_TEST_POSTGIS_DSN" RUSTMAP_TEGOLA_POINT_OUT="$RUNNER_TEMP/tegola-point-reference" cargo test --locked --test tegola_point_exact -- --nocapture
@@ -131,7 +137,6 @@ jobs:
           RUSTMAP_TEGOLA_TEST_HELPER="$RUNNER_TEMP/rms-tegola-ipc" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_exact_point_live.py target/debug/map-tile-render-gpu "$container" "$RUNNER_TEMP/tegola-point-reference"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_required_http_smoke.py target/debug/map-tile-render-gpu "$container"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_studio_browser_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$RUNNER_TEMP/tegola-compiler-live-evidence"
-          RMS_FRESH_BROWSER=1 "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_fresh_example_http.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container"
       - name: Compiled private test manifest evidence (fixture only)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

@@ -1332,9 +1332,42 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
 // not an approximation silently substituted for the full topographic styles.
 const TEGOLA_EXAMPLE_PROJECT:&str="example-tegola-base";
 fn tegola_example_enabled()->bool{std::env::var("MAP_TEGOLA_EXAMPLE_BOOTSTRAP").as_deref()==Ok("1")}
-fn compatible_tegola_ready(app:&Shared)->bool{
-    let status=super::tegola_live::status(app);
-    status["available"]==true&&status["maplibre_unsupported"].as_array().is_some_and(|v|v.is_empty())
+fn compatible_tegola_status(status:&Value)->bool{
+    // Runtime status is a boolean, unlike the compiler plan's array of issues.
+    // Missing or malformed capability is NOT an affirmative readiness proof.
+    status["selected"].as_bool()==Some(true)&&status["available"].as_bool()==Some(true)
+        &&status["maplibre_unsupported"].as_bool()==Some(false)
+}
+fn compatible_tegola_ready(app:&Shared)->bool{compatible_tegola_status(&super::tegola_live::status(app))}
+fn example_stage_failure(stage:&'static str,reason:&'static str)->anyhow::Error{
+    tracing::warn!(target:"map_tile_render_gpu::live_projects",stage,reason,"Tegola example readiness stage failed");
+    anyhow!("Tegola example readiness stage failed")
+}
+fn example_status_failure(stage:&'static str,status:StatusCode)->anyhow::Error{
+    let (code,_)=status_code(status);
+    tracing::warn!(target:"map_tile_render_gpu::live_projects",stage,http_status=status.as_u16(),code,"Tegola example readiness stage failed");
+    anyhow!("Tegola example readiness stage failed")
+}
+fn example_api_failure(stage:&'static str,error:ApiError)->anyhow::Error{
+    // Use only typed static fields. Never log the dynamic message, DSN, SQL,
+    // project paths, source contents or layer names.
+    let (status,_,detail)= (error.0,error.1,error.2);
+    let code=detail.as_ref().map_or_else(||status_code(status).0,|v|v.code);
+    let render_stage=detail.as_ref().and_then(|v|v.stage).unwrap_or("not_reported");
+    tracing::warn!(target:"map_tile_render_gpu::live_projects",stage,http_status=status.as_u16(),code,render_stage,"Tegola example readiness stage failed");
+    anyhow!("Tegola example readiness stage failed")
+}
+#[cfg(test)]
+#[test]
+fn example_default_requires_verified_runtime_boolean_capability(){
+    let okay=json!({"selected":true,"available":true,"maplibre_unsupported":false});
+    assert!(compatible_tegola_status(&okay));
+    for wrong in [json!([]),json!(true),json!("false"),Value::Null,json!(0)]{
+        let mut status=okay.clone();status["maplibre_unsupported"]=wrong;
+        assert!(!compatible_tegola_status(&status));
+    }
+    let mut missing=okay.clone();missing.as_object_mut().unwrap().remove("maplibre_unsupported");assert!(!compatible_tegola_status(&missing));
+    for field in ["selected","available"]{let mut status=okay.clone();status[field]=json!(false);assert!(!compatible_tegola_status(&status));}
 }
 fn tegola_example_draft(base:&Shared)->Result<ProjectDraft>{
     // A finite documented profile, not all stock style leaves. Retain the
@@ -1376,26 +1409,26 @@ pub(super) async fn seed_tegola_example(store:ProjectStore,base:Shared)->Option<
         let service=Arc::new(Projects{store,base,snapshots:AsyncMutex::new(LruCache::new(NonZeroUsize::new(RESIDENT).unwrap())),cache_budget:CacheBudget::new(tile_cache::ALL_PROJECT_BYTES),default_project:None});
         let (draft,revision)=if let Some((existing,revision))=service.store.read_active_revision(key)?{
             // No migration or regeneration of already saved user data.
-            let app=service.get(key).await.map_err(|_|anyhow!("saved example unavailable"))?;
-            if !compatible_tegola_ready(&app){return Ok(None);}
+            let app=service.get(key).await.map_err(|e|example_api_failure("saved_binding",e))?;
+            if !compatible_tegola_ready(&app){let _=example_stage_failure("saved_binding","not_verified_or_not_maplibre_compatible");return Ok(None);}
             (existing,revision.context("saved example revision required")?)
         }else{
             ensure!(cfg!(target_os="linux")&&std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1"),"Tegola example worker not enabled");
-            let draft=tegola_example_draft(&service.base)?;let value=service.activate(key,draft.clone(),true,None).await.map_err(|_|anyhow!("example project save failed"))?;
+            let draft=tegola_example_draft(&service.base).map_err(|_|example_stage_failure("draft_profile","invalid_configured_profile"))?;let value=service.activate(key,draft.clone(),true,None).await.map_err(|e|example_api_failure("project_save",e))?;
             let revision=value["revision"].as_str().context("example project revision unavailable")?.to_owned();
             let probe=tegola_example_probe(draft.view.as_ref().context("example viewport")?)?;
             let request=tegola_compile::manager::ActivateRequest{revision:revision.clone(),cache_maxzoom:22,probe:Some([u32::from(probe.z),probe.x,probe.y]),allow_quantized_preview:true,offline_only:false};
-            let response=tegola_compile::manager::activate(State(service.clone()),AxPath(key.into()),Json(request)).await.map_err(|_|anyhow!("example Tegola readiness failed"))?;
-            ensure!(response.status().is_success(),"example Tegola compiler/readiness rejected the basic profile");
+            let response=tegola_compile::manager::activate(State(service.clone()),AxPath(key.into()),Json(request)).await.map_err(|e|example_api_failure("vector_activation",e))?;
+            if !response.status().is_success(){return Err(example_status_failure("vector_activation",response.status()));}
             (draft,revision)
         };
-        let app=service.get(key).await.map_err(|_|anyhow!("activated example unavailable"))?;
-        ensure!(compatible_tegola_ready(&app)&&service.store.active_revision(key)?.as_deref()==Some(revision.as_str()),"example generation not verified");
+        let app=service.get(key).await.map_err(|e|example_api_failure("active_binding",e))?;
+        if !compatible_tegola_ready(&app)||service.store.active_revision(key)?.as_deref()!=Some(revision.as_str()){return Err(example_stage_failure("active_binding","generation_or_maplibre_capability_not_verified"));}
         let probe=tegola_example_probe(draft.view.as_ref().context("example viewport")?)?;
         let ids=app.layers.iter().filter(|l|l.cfg.visible&&l.cfg.opacity>0.).map(|l|l.cfg.id.clone()).collect::<Vec<_>>();
         let opt=composite::SharedOptions::parse(ids.len(),None,None).map_err(|_|anyhow!("example layer budget"))?;
-        let (png,_)=tokio::time::timeout(std::time::Duration::from_secs(30),composite::saved_composite_png(&app,probe,&ids,&opt,app.use_gpu(None).map_err(|_|anyhow!("example renderer unavailable"))?)).await.context("example PNG readiness deadline")?.map_err(|_|anyhow!("example PNG readiness failed"))?;
-        ensure!(png.starts_with(b"\x89PNG\r\n\x1a\n"),"example renderer did not return PNG");
+        let (png,_)=tokio::time::timeout(std::time::Duration::from_secs(30),composite::saved_composite_png(&app,probe,&ids,&opt,app.use_gpu(None).map_err(|e|example_api_failure("renderer_selection",e))?)).await.map_err(|_|example_stage_failure("png_readiness","deadline"))?.map_err(|e|example_api_failure("png_readiness",e))?;
+        if !png.starts_with(b"\x89PNG\r\n\x1a\n"){return Err(example_stage_failure("png_readiness","invalid_png_signature"));}
         tracing::info!(target:"map_tile_render_gpu::live_projects",project=key,zoom=probe.z,layer_count=ids.len(),"verified fresh Tegola example PNG and vector cache");
         Ok(Some(key.into()))
     }

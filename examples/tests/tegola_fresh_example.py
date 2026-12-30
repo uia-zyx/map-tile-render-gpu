@@ -9,7 +9,7 @@ def stats():
  q="""SELECT json_build_object('mvt',coalesce(sum(calls) FILTER (WHERE query ILIKE '%ST_AsMVT(%'),0),'direct',coalesce(sum(calls) FILTER (WHERE query ~ 'WITH search AS (NOT )?MATERIALIZED'),0)) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='region_reader')"""
  return json.loads(subprocess.check_output(['docker','compose','exec','-T','db','psql','-XqAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','regional','-c',q],text=True))
 listing=obj('/api/projects');key=listing['default_project'];assert key=='example-tegola-base' and key in {p['id'] for p in listing['projects']},listing
-prefix='/api/projects/'+key;saved=obj(prefix);status=obj(prefix+'/tegola/status');draft=saved['active'];assert status['available'] and status['style_revision']==saved['revision'] and status['maplibre_unsupported']==[] and len(draft['nodes'])==24,status
+prefix='/api/projects/'+key;saved=obj(prefix);status=obj(prefix+'/tegola/status');draft=saved['active'];assert status['available'] and status['style_revision']==saved['revision'] and status['maplibre_unsupported'] is False and len(draft['nodes'])==24,status
 v=draft['view'];z=v['zoom'];n=2**z;x=int((v['lon']+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(v['lat'])))/math.pi)/2*n)
 ids=','.join(l['id'] for l in draft['nodes']);png_url=prefix+f'/composite/{z}/{x}/{y}.png?'+urllib.parse.urlencode({'layers':ids,'renderer':'auto'});pbf_url=prefix+f'/tegola/tiles/{z}/{x}/{y}.pbf?'+urllib.parse.urlencode({'map':status['map'],'rev':saved['revision']})
 before=stats();hp,pbf=get(pbf_url);h,png=get(png_url);assert pbf and hp.get_content_type()=='application/vnd.mapbox-vector-tile' and h.get_content_type()=='image/png' and Image.open(io.BytesIO(png)).size==(256,256)
