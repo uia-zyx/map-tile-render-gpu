@@ -34,10 +34,11 @@ try{
  assert.ok(page?.webSocketDebuggerUrl,'Chromium page target');
  socket=new WebSocket(page.webSocketDebuggerUrl);
  await new Promise((resolve,reject)=>{socket.addEventListener('open',resolve,{once:true});socket.addEventListener('error',reject,{once:true});});
- let seq=0,dragData=null;const pending=new Map(),exceptions=[],dialogMessages=[];
+ let seq=0,dragData=null,pausedValidation=null;const pending=new Map(),exceptions=[],dialogMessages=[];
  socket.addEventListener('message',event=>{
   const message=JSON.parse(event.data);
   if(message.method==='Input.dragIntercepted')dragData=message.params.data;
+  if(message.method==='Fetch.requestPaused')pausedValidation=message.params;
   if(message.method==='Page.javascriptDialogOpening'){dialogMessages.push(message.params?.message??'');socket.send(JSON.stringify({id:++seq,method:'Page.handleJavaScriptDialog',params:{accept:true}}));}
   if(message.method==='Runtime.exceptionThrown')exceptions.push(message.params?.exceptionDetails?.exception?.description??message.params?.exceptionDetails?.text??'unknown exception');
   const promise=pending.get(message.id);
@@ -115,11 +116,42 @@ try{
  await menu('Настройки группы Совместный запрос');await clickText(modal+' summary','Общий запрос');
  await until('Array.from(document.querySelectorAll('+JSON.stringify(modal+' button')+')).some(e=>e.textContent.includes("SQL-WHERE вручную"))','manual editor available');
  await clickText(modal+' button','SQL-WHERE вручную');
+ const beforeManual=await read();
+ await clickText('.manual-query-source summary','Контракт источника и поля');
+ await until('document.querySelector(".manual-query-source")?.textContent.includes("map_tile_test.query_group") && document.querySelector(".manual-query-source")?.textContent.includes("EPSG:3857")','actual registered geometry/CRS and typed fields');
+ assert.ok(await evaluate('Array.from(document.querySelectorAll(".manual-query-source .source-attributes li")).some(li=>li.textContent.includes("enabled")&&li.textContent.includes("boolean"))'));
+ await click('button[aria-label="Вставить имя поля id"]');
+ assert.ok(await evaluate(`document.querySelector(".manual-query-editor textarea").value.includes('"id"')`));
+ await enter('textarea[aria-label="SQL-WHERE вручную"]',"SELECT * FROM map_tile_test.query_group q JOIN map_tile_test.query_group q2 ON q.id=q2.id");
+ await clickText(modal+' button','Проверить SQL-WHERE');
+ await until('!!document.querySelector('+JSON.stringify(modal+' [role="alert"]')+')','unsupported raw JOIN visibly rejected');
+ assert.deepEqual(await read(),beforeManual,'rejected SQL must not mutate saved styles or filters');
+ await enter('textarea[aria-label="SQL-WHERE вручную"]',"WITH q AS (SELECT * FROM map_tile_test.query_group WHERE enabled = true) SELECT * FROM q WHERE id IN ('a','b')");
+ // Hold the real HTTP request at the browser transport, without replacing
+ // its request or response. While validation is in flight, input and apply
+ // must be blocked. On release the real server performs metadata validation.
+ await send('Fetch.enable',{patterns:[{urlPattern:'*/manual-query/validate',requestStage:'Request'}]});
+ await clickText(modal+' button','Проверить SQL-WHERE');
+ const held=await waitFor(()=>pausedValidation,'actual validation HTTP request in flight');
+ assert.equal(held.request.method,'POST');
+ assert.equal(JSON.parse(held.request.postData).source_alias,'source');
+ assert.equal(await evaluate('document.querySelector(".manual-query-editor textarea").disabled'),true);
+ assert.equal(await evaluate('document.querySelector(".manual-query-editor button.primary").disabled'),true);
+ assert.deepEqual(await read(),beforeManual,'pending validation cannot mutate saved draft');
+ await send('Fetch.continueRequest',{requestId:held.requestId});
+ await send('Fetch.disable');
+ await until('document.querySelector(".manual-query-editor")?.textContent.includes("Проверено. Исходный SQL не выполнялся.")','backend SQL-WHERE validation');
+ // A valid result may never authorize a subsequently edited SQL text.
+ await enter('textarea[aria-label="SQL-WHERE вручную"]',"SELECT * FROM map_tile_test.query_group WHERE score >= 1");
+ assert.equal(await evaluate('document.querySelector(".manual-query-editor button.primary").disabled'),true);
+ assert.ok(!(await evaluate('document.querySelector(".manual-query-editor")?.textContent.includes("Проверено. Исходный SQL не выполнялся.")')));
+ assert.deepEqual(await read(),beforeManual,'editing a validated result cannot mutate saved style');
  await enter('textarea[aria-label="SQL-WHERE вручную"]',"WITH q AS (SELECT * FROM map_tile_test.query_group WHERE enabled = true) SELECT * FROM q WHERE id IN ('a','b')");
  await clickText(modal+' button','Проверить SQL-WHERE');
- await until('document.querySelector(".manual-query-editor")?.textContent.includes("Проверено. Исходный SQL не выполнялся.")','backend SQL-WHERE validation');
+ await until('document.querySelector(".manual-query-editor")?.textContent.includes("Проверено. Исходный SQL не выполнялся.")','second actual validation required');
  await screenshot('query-group-manual-query-ru');
  await clickText(modal+' .manual-query-editor button','Применить фильтр к карте');await close();
+ assert.deepEqual((await read()).nodes[0].children,beforeManual.nodes[0].children,'manual SQL edit preserves user-defined child styles and inherited source bindings');
  assert.deepEqual((await read()).nodes[0].filter,{op:'and',children:[{op:'eq',column:'enabled',value:true},{op:'or',children:[{op:'eq',column:'id',value:'a'},{op:'eq',column:'id',value:'b'}]}]});
  await until('!!document.querySelector('+JSON.stringify('[data-node-id="group"] svg[aria-label="Группа запроса"]')+')','query icon');
  await screenshot('query-group-map-ru');

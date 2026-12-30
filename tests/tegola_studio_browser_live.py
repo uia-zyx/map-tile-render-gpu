@@ -112,7 +112,31 @@ def run():
                     assert not any('/tegola/activate' in u for u in requests[before:])
                     assert not get(base,blocked+'/tegola/status')['selected']
                     assert get(base,blocked)['revision']==saved['revision'] and get(base,blocked)['active']==saved['active']
+                    # The exact real compiler reason is retained and linked
+                    # to the editable layer; no project revision is changed.
+                    plan=page.locator('.tegola-map-preparation .tegola-plan')
+                    assert plan.count()==1
+                    blocked_leaf=leaf(draft['nodes'])
+                    # The actual plan has two distinct reasons for Park;
+                    # both remain visible as separate diagnostics. A layer
+                    # link may occur once in each reason group.
+                    reason=plan.locator('details > div').filter(has_text='(polygon_complete_geometry_generalization)')
+                    coverage=plan.locator('details > div').filter(has_text='(shared_extent_requires_covered_viewport)')
+                    assert reason.count()==1 and coverage.count()==1
+                    for group in (reason,coverage):
+                        details=group.locator('..')
+                        if details.get_attribute('open') is None:details.locator('summary').click()
+                        assert group.get_by_role('button',name='Открыть слой на карте '+blocked_leaf['title'],exact=True).count()==1
+                    reason_button=reason.get_by_role('button',name='Открыть слой на карте '+blocked_leaf['title'],exact=True)
+                    reason_button.wait_for()
                     page.screenshot(path=str(OUT/'tegola-native-blocker.png'))
+                    reason_button.click()
+                    inspector=page.locator('#studio-dock-right .selected-title h2')
+                    inspector.wait_for()
+                    assert inspector.inner_text()==blocked_leaf['title']
+                    assert page.locator('[data-node-id="'+blocked_leaf['id']+'"].selected').count()==1
+                    assert get(base,blocked)['revision']==saved['revision'] and get(base,blocked)['active']==saved['active']
+                    page.screenshot(path=str(OUT/'tegola-native-blocker-inspector.png'))
                     assert not errors,errors
                     print('TEGOLA_STUDIO_ACTUAL_PASS root project CTA, intentional selection automatic preparation, one-click map preparation, rich PNG preserved, blocked native no activation, desktop/mobile real raw PBF')
                     browser.close()
