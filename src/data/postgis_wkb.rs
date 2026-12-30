@@ -8,7 +8,7 @@ const MAX_VERTICES:usize=4_000_000;
 const MAX_COMPONENTS:usize=100_000;
 const MAX_DEPTH:usize=16;
 
-struct Decoder<'a>{bytes:&'a [u8],at:usize,vertices:usize,components:usize}
+struct Decoder<'a>{bytes:&'a [u8],at:usize,vertices:usize,components:usize,preserve_precision:bool}
 impl<'a> Decoder<'a>{
     fn take<const N:usize>(&mut self)->Result<[u8;N]>{
         let end=self.at.checked_add(N).ok_or_else(||anyhow!("WKB bounds"))?;
@@ -29,7 +29,7 @@ impl<'a> Decoder<'a>{
             let raw=self.take::<8>()?;
             let v=if le{f64::from_le_bytes(raw)}else{f64::from_be_bytes(raw)};
             ensure!(v.is_finite()&&v.abs()<=bound,"WKB coordinate outside WGS84");
-            p.push(round_geojson(v));
+            p.push(if self.preserve_precision{v}else{round_geojson(v)});
         }
         Ok(p)
     }
@@ -104,11 +104,94 @@ fn round_geojson(v:f64)->f64{
     if n==0.{0.}else{n}
 }
 pub(crate) fn decode(bytes:&[u8])->Result<(Geometry,usize,usize)>{
-    let mut d=Decoder{bytes,at:0,vertices:0,components:0};
+    let mut d=Decoder{bytes,at:0,vertices:0,components:0,preserve_precision:false};
     let geom=Geometry::new(d.shape(1)?);
     ensure!(d.at==bytes.len(),"WKB trailing bytes");
     Ok((geom,d.vertices,d.components))
 }
+
+use crate::{mvt_decode::{MvtGeometryKind,MAX_PROJECT_DECODED_BYTES},tile::Tile};
+use anyhow::Context;
+use serde_json::{Map,Value as Json};
+use sha2::{Sha256,Digest};
+use base64::{engine::general_purpose::STANDARD,Engine};
+use std::collections::BTreeMap;
+pub const ORIGINAL_WKB_FIELD:&str="__rms_full_geometry";
+const CHUNK_BYTES:usize=1400;
+const HEADER_BYTES:usize=60;
+const MAX_FEATURE_WKB:usize=65536;
+fn decode_exact(bytes:&[u8])->Result<(Geometry,usize,usize)>{
+    let mut d=Decoder{bytes,at:0,vertices:0,components:0,preserve_precision:true};
+    let geometry=Geometry::new(d.shape(1)?);ensure!(d.at==bytes.len(),"WKB trailing bytes");Ok((geometry,d.vertices,d.components))
+}
+struct PacketGroup{total:usize,sha:[u8;32],chunks:Vec<Option<Vec<u8>>>,props:Option<Map<String,Json>>}
+fn bbox_min(g:&Geometry)->[f64;2]{
+    let mut lo=[f64::INFINITY;2];
+    fn p(v:&[f64],lo:&mut [f64;2]){for i in 0..2{lo[i]=lo[i].min(v[i]);}}
+    match &g.value{
+        Value::Point(v)=>p(v,&mut lo),Value::MultiPoint(v)|Value::LineString(v)=>for x in v{p(x,&mut lo)},
+        Value::MultiLineString(v)|Value::Polygon(v)=>for a in v{for x in a{p(x,&mut lo)}},
+        Value::MultiPolygon(v)=>for a in v{for b in a{for x in b{p(x,&mut lo)}}},
+        Value::GeometryCollection(_)=>{},
+    }lo
+}
+pub(crate) fn assemble_original_packets(anchor:Tile,rows:Vec<geojson::Feature>,packet_estimate:usize,limit:usize,kind:Option<MvtGeometryKind>,exact:bool,mut admit:impl FnMut(usize)->Result<()>)->Result<(geojson::GeoJson,usize)>{
+    ensure!(packet_estimate<=limit&&limit<=MAX_PROJECT_DECODED_BYTES,"original packet admission exceeded");
+    let n=(1u64<<anchor.z)as f64;let x=(anchor.x as f64+0.5)/n;let y=(anchor.y as f64+0.5)/n;
+    let marker=Value::Point(vec![x*360.-180.,(std::f64::consts::PI*(1.-2.*y)).sinh().atan().to_degrees()]);
+    let mut estimated=packet_estimate;let mut groups:BTreeMap<[u8;16],PacketGroup>=BTreeMap::new();
+    for f in rows{
+        ensure!(f.geometry.as_ref().is_some_and(|g|g.value==marker),"invalid original packet placeholder");
+        let mut props=f.properties.context("missing original packet props")?;
+        let packet=props.remove(ORIGINAL_WKB_FIELD).context("missing original geometry packet")?;
+        let packet=packet.as_str().context("invalid original geometry scalar")?;
+        ensure!(packet.len()<=2048,"original geometry scalar exceeds limit");let raw=STANDARD.decode(packet.strip_prefix("rmsw1:").context("invalid original geometry version")?)?;
+        ensure!(raw.len()>=HEADER_BYTES&&STANDARD.encode(&raw)==packet[6..],"invalid canonical original geometry packet");
+        let id:[u8;16]=raw[..16].try_into().unwrap();
+        let seq=u32::from_be_bytes(raw[16..20].try_into().unwrap())as usize;
+        let count=u32::from_be_bytes(raw[20..24].try_into().unwrap())as usize;
+        let total=u32::from_be_bytes(raw[24..28].try_into().unwrap())as usize;
+        let sha:[u8;32]=raw[28..60].try_into().unwrap();
+        ensure!((1..=MAX_FEATURE_WKB).contains(&total)&&count==total.div_ceil(CHUNK_BYTES)&&seq<count,"invalid original geometry packet bounds");
+        let payload=&raw[HEADER_BYTES..];
+        ensure!(payload.len()==CHUNK_BYTES.min(total-seq*CHUNK_BYTES),"invalid original geometry chunk length");
+        ensure!(seq==0||props.is_empty(),"original geometry attributes outside first packet");
+        let group=match groups.entry(id){
+            std::collections::btree_map::Entry::Occupied(e)=>e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e)=>{
+                // Bound complete WKB reconstruction plus the checked
+                // decoder's allocated coordinate/container estimate,
+                // before allocating chunk slots or output features.
+                estimated=estimated.checked_add(total.checked_mul(8).context("original geometry budget overflow")?).and_then(|v|v.checked_add(512)).context("original geometry budget overflow")?;
+                ensure!(estimated<=limit,"original geometry aggregate admission exceeded");admit(estimated)?;
+                e.insert(PacketGroup{total,sha,chunks:vec![None;count],props:None})
+            }
+        };
+        ensure!(group.total==total&&group.sha==sha&&group.chunks.len()==count,"conflicting original geometry packet identity");
+        ensure!(group.chunks[seq].is_none(),"duplicate original geometry chunk");
+        group.chunks[seq]=Some(payload.to_vec());
+        if seq==0{ensure!(group.props.is_none(),"duplicate original geometry attributes");group.props=Some(props);}
+    }
+    let mut features=Vec::new();let mut vertices=0usize;
+    for (id,g) in groups{
+        let mut bytes=Vec::with_capacity(g.total);
+        for p in g.chunks{bytes.extend(p.context("incomplete original geometry packet")?);}
+        ensure!(bytes.len()==g.total&&Sha256::digest(&bytes).as_slice()==&g.sha[..],"original geometry packet digest mismatch");
+        let (geometry,n,_)=if exact{decode_exact(&bytes)?}else{decode(&bytes)?};
+        // Actual production groups bind their original geometry kind.
+        // This independent synthetic proof includes all four types.
+        let actual=match &geometry.value{Value::LineString(_)|Value::MultiLineString(_)=>MvtGeometryKind::Line,Value::Polygon(_)|Value::MultiPolygon(_)=>MvtGeometryKind::Polygon,_=>anyhow::bail!("unexpected original source geometry")};ensure!(kind.is_none_or(|v|v==actual),"original geometry kind differs from manifest");
+        vertices=vertices.checked_add(n).context("original geometry vertex overflow")?;
+        ensure!(vertices<=250_000,"original geometry vertex admission exceeded");
+        let lo=bbox_min(&geometry);ensure!(lo.iter().all(|v|v.is_finite()),"empty original geometry");
+        features.push((lo,id,geojson::Feature{geometry:Some(geometry),properties:Some(g.props.context("missing original geometry attributes")?),..Default::default()}));
+    }
+    // Canonical complete-feature order, independent of parallel packet
+    // delivery. Original SQL oracle uses minX/minY/source identity.
+    features.sort_by(|a,b|a.0[0].total_cmp(&b.0[0]).then_with(||a.0[1].total_cmp(&b.0[1])).then_with(||a.1.cmp(&b.1)));
+    Ok((geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:features.into_iter().map(|(_,_,f)|f).collect(),foreign_members:None}),estimated-packet_estimate))
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -147,5 +230,61 @@ mod tests{
         let (g,n,_)=decode(&m).unwrap();assert_eq!(n,4);
         let Value::MultiPolygon(parts)=g.value else{panic!("multipolygon")};assert_eq!(parts.len(),1);assert_eq!(parts[0][0].len(),4);
         assert!(decode(&p).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod original_packet_proof{
+    use super::*;
+    use crate::{mvt_decode::{MvtLayerSpec,MvtGeometryKind,ProjectMvtLayerSpec,validate_project_bytes,MAX_PROJECT_DECODED_BYTES},sdk::{Backend,Style,Tile,VectorScene}};
+    use anyhow::Context;
+    use serde_json::{Map,Value as Json};
+    use sha2::{Sha256,Digest};
+    use base64::{engine::general_purpose::STANDARD,Engine};
+    use std::collections::BTreeMap;
+    const FIELD:&str="__rms_full_geometry";
+    const CHUNK_BYTES:usize=1400;
+    const HEADER_BYTES:usize=60;
+    const MAX_FEATURE_WKB:usize=65536;
+    fn checked_rows(anchor:Tile,bytes:&[u8])->Result<(Vec<geojson::Feature>,usize)>{
+        let fields=BTreeMap::from([(FIELD.into(),"String".into()),("category".into(),"String".into()),("rank".into(),"Number".into()),("active".into(),"Boolean".into()),("nullable".into(),"String".into())]);
+        ensure!(fields.len()<=32,"original source selected field budget");
+        let spec=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"original_geometry".into(),fields,filter:None},geometry_kind:MvtGeometryKind::Point};
+        let decoded=validate_project_bytes(anchor,bytes,&[spec])?;
+        let estimate=decoded.decoded_budget_bytes();
+        let geojson::GeoJson::FeatureCollection(fc)=decoded.into_layers().pop().unwrap().into_json()else{anyhow::bail!("expected original packet collection")};
+        Ok((fc.features,estimate))
+    }
+    fn assemble(anchor:Tile,rows:Vec<geojson::Feature>,packet_estimate:usize,limit:usize,exact:bool)->Result<geojson::GeoJson>{let (mut json,_)=assemble_original_packets(anchor,rows,packet_estimate,limit,None,exact,|_|Ok(()))?;if let geojson::GeoJson::FeatureCollection(fc)=&mut json{for feature in &mut fc.features{feature.properties.as_mut().unwrap().entry("nullable").or_insert(Json::Null);}}Ok(json)}
+    #[test]
+    fn actual_postgis_original_packets_match_native_full_geometry_and_reject_incomplete()->Result<()>{
+        let anchor=Tile::new(14,5000,5000)?;
+        let bytes=STANDARD.decode(include_str!("../../tests/fixtures/tegola-original-packet.b64").trim())?;
+        let overflow=STANDARD.decode(include_str!("../../tests/fixtures/tegola-original-packet-overflow.b64").trim())?;
+        let (rows,estimate)=checked_rows(anchor,&bytes)?;assert_eq!(rows.len(),9);
+        let original9:geojson::GeoJson=include_str!("../../tests/fixtures/tegola-original-packet-oracle9.geojson").parse()?;
+        let original15:geojson::GeoJson=include_str!("../../tests/fixtures/tegola-original-packet-oracle15.geojson").parse()?;
+        let got9=assemble(anchor,rows.clone(),estimate,MAX_PROJECT_DECODED_BYTES,false)?;
+        assert_eq!(got9,original9,"legacy rounded WKB exact original geometry and typed properties");
+        let exact=assemble(anchor,rows.clone(),estimate,MAX_PROJECT_DECODED_BYTES,true)?;
+        let actual=VectorScene::new(exact)?;
+        let reference=VectorScene::new(original15)?;
+        let mut style=Style::default();style.generalize=true;style.fill=[0.35,0.65,0.25,1.];style.stroke=[0.2,0.15,0.1,1.];style.width=2.;style.point=[0.;4];
+        style.label=Some(crate::labels::LabelStyle{field:"category".into(),repeat_distance:0.,size:12.,..Default::default()});
+        let expected=reference.render_rgba(anchor,&style,Backend::Cpu)?;let got=actual.render_rgba(anchor,&style,Backend::Cpu)?;
+        assert_eq!(got,expected,"exact WKB complete geometry native generalization/label paint");
+        assert!(got.chunks_exact(4).any(|p|p[3]>0));
+        // A missing interior chunk must fail. Entire-source-row completeness
+        // is independently the SQL generation/publication proof contract.
+        let mut missing=rows.clone();let index=missing.iter().position(|f|{let v=f.properties.as_ref().unwrap()[FIELD].as_str().unwrap();let b=STANDARD.decode(&v[6..]).unwrap();u32::from_be_bytes(b[20..24].try_into().unwrap())>1&&u32::from_be_bytes(b[16..20].try_into().unwrap())>0}).unwrap();
+        missing.remove(index);assert!(assemble(anchor,missing,estimate,MAX_PROJECT_DECODED_BYTES,true).is_err());
+        let mut duplicate=rows.clone();duplicate.push(rows[0].clone());assert!(assemble(anchor,duplicate,estimate,MAX_PROJECT_DECODED_BYTES,true).is_err());
+        let mut corrupt=rows.clone();let p=corrupt[0].properties.as_mut().unwrap();let scalar=p[FIELD].as_str().unwrap();let mut packet=STANDARD.decode(&scalar[6..])?;*packet.last_mut().unwrap()^=1;
+        p.insert(FIELD.into(),Json::String(format!("rmsw1:{}",STANDARD.encode(packet))));assert!(assemble(anchor,corrupt,estimate,MAX_PROJECT_DECODED_BYTES,true).is_err());
+        let (overflow_rows,overflow_estimate)=checked_rows(anchor,&overflow)?;
+        assert_eq!(overflow_rows.len(),4);assert!(assemble(anchor,overflow_rows,overflow_estimate,MAX_PROJECT_DECODED_BYTES,true).is_err());
+        assert!(assemble(anchor,rows,estimate,estimate+1024,true).is_err(),"reconstructed allocation must be charged before joining");
+        println!("ACTUAL_POSTGIS_ORIGINAL_PACKET_NATIVE_FULL_GEOMETRY_RGBA_PASS");
+        Ok(())
     }
 }
