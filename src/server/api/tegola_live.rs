@@ -365,12 +365,18 @@ impl Runtime{
         self.bindings.iter().filter(|(idx,leaf)|self.cache.original_geometry_source(&leaf.source_layer).is_none()&&source_visibility_mask(&app.layers[**idx],self.cache.maxzoom())&(1u32<<z)!=0).map(|(_,leaf)|leaf.source_layer.clone()).collect()
     }
     fn public_subset_profiles(&self,app:&App,groups:&BTreeSet<String>)->Result<BTreeMap<String,map_tile_render_gpu::mvt_decode::PublicMvtLayerSubset>>{
+        self.subset_profiles(app,groups,false)
+    }
+    fn archive_subset_profiles(&self,app:&App,groups:&BTreeSet<String>)->Result<BTreeMap<String,map_tile_render_gpu::mvt_decode::PublicMvtLayerSubset>>{
+        self.subset_profiles(app,groups,true)
+    }
+    fn subset_profiles(&self,app:&App,groups:&BTreeSet<String>,archive:bool)->Result<BTreeMap<String,map_tile_render_gpu::mvt_decode::PublicMvtLayerSubset>>{
         use map_tile_render_gpu::mvt_decode::PublicMvtLayerSubset;
         let policy=super::live_projects::tegola_compile::public_fields()?;
         let mut out=BTreeMap::<String,PublicMvtLayerSubset>::new();
         for (idx,leaf) in &self.bindings{
             if !groups.contains(&leaf.source_layer){continue;}
-            ensure!(self.cache.original_geometry_source(&leaf.source_layer).is_none(),"private geometry cannot be exposed in a browser subset");
+            ensure!(archive||self.cache.original_geometry_source(&leaf.source_layer).is_none(),"private geometry cannot be exposed in a browser subset");
             let spec=self.cache.specs().iter().find(|s|s.layer.name==leaf.source_layer).context("missing subset source specification")?;
             let entry=out.entry(leaf.source_layer.clone()).or_insert_with(||PublicMvtLayerSubset{
                 fields:BTreeSet::new(),memberships:self.cache.memberships(&leaf.source_layer).map(|contract|(contract.keys().cloned().collect(),BTreeSet::new()))
@@ -380,10 +386,15 @@ impl Runtime{
                 (None,None)=>{},_=>anyhow::bail!("subset membership differs from verified binding"),
             }
             let l=&app.layers[*idx];
-            // The portable MapLibre paint profile consumes only categorical
-            // fill fields. Explicit current per-leaf field policy may grant
-            // more. Never disclose another deleted leaf's projected fields.
-            if let Some(fill)=&l.cfg.style.feature_fill{if spec.layer.fields.contains_key(&fill.field){entry.fields.insert(fill.field.clone());}}
+            // Browser paint only consumes categorical fill; an operator's
+            // archive may need the *current* native style fields too (labels,
+            // masks, etc.). Both are bounded by the authenticated projection.
+            // Never disclose another deleted leaf's projected fields.
+            if archive{
+                let plain=server_mask_paint_style(app,*idx,&l.cfg.style,self.mask_profile)?;
+                let r=map_tile_render_gpu::sdk::mvt_native_requirements(&plain)?;
+                entry.fields.extend(r.direct.into_iter().chain(r.optional_direct).chain(r.managed_tags.into_iter().map(|k|format!("tags.{k}"))).chain(mask_source_fields(app,*idx,self.mask_profile)).filter(|f|spec.layer.fields.contains_key(f)&&!f.starts_with("__rms_")));
+            }else if let Some(fill)=&l.cfg.style.feature_fill{if spec.layer.fields.contains_key(&fill.field){entry.fields.insert(fill.field.clone());}}
             if let Some(fields)=policy.get(&format!("project/{}/{}",self.active.project,l.cfg.id)){
                 entry.fields.extend(fields.iter().filter(|f|spec.layer.fields.contains_key(*f)&&!f.starts_with("__rms_")).cloned());
             }
@@ -873,24 +884,30 @@ fn viewer_allowed(rt:&Runtime)->ApiResult<()>{
 /// MapLibre producer. Exact coordinate and measure scalar transports are
 /// removed. Original geometry can be clipped and encoded explicitly using
 /// the existing native MVT encoder; never emit synthetic WKB packet points.
-fn archive_membership_authorized<'a>(declared:Option<BTreeSet<&'a str>>,current:Vec<Option<&'a str>>)->bool{
+fn archive_membership_authorized<'a>(declared:Option<BTreeSet<&'a str>>,current:Vec<Option<&'a str>>,retained_standard_subset:bool)->bool{
     if current.is_empty(){return false}
     match declared{
-        Some(declared)=>current.iter().all(Option::is_some)&&current.into_iter().flatten().collect::<BTreeSet<_>>()==declared,
+        Some(declared)=>{
+            if !current.iter().all(Option::is_some){return false}
+            let current=current.into_iter().flatten().collect::<BTreeSet<_>>();
+            if retained_standard_subset{current.is_subset(&declared)}else{current==declared}
+        },
         None=>current.iter().all(Option::is_none),
     }
 }
 #[cfg(test)]
 #[test]
-fn archive_memberships_must_match_current_bindings(){
+fn archive_memberships_must_match_or_be_a_verified_standard_subset(){
     let declared=||Some(BTreeSet::from(["old","retained"]));
-    assert!(archive_membership_authorized(declared(),vec![Some("old"),Some("retained"),Some("retained")]));
-    assert!(!archive_membership_authorized(declared(),vec![Some("retained")]));
-    assert!(!archive_membership_authorized(declared(),vec![Some("retained"),Some("old"),Some("new")]));
-    assert!(!archive_membership_authorized(declared(),vec![Some("retained"),None]));
-    assert!(!archive_membership_authorized(None,vec![]));
-    assert!(archive_membership_authorized(None,vec![None,None]));
-    assert!(!archive_membership_authorized(None,vec![Some("retained")]));
+    assert!(archive_membership_authorized(declared(),vec![Some("old"),Some("retained"),Some("retained")],false));
+    assert!(!archive_membership_authorized(declared(),vec![Some("retained")],false));
+    assert!(archive_membership_authorized(declared(),vec![Some("retained")],true));
+    assert!(!archive_membership_authorized(declared(),vec![Some("retained"),Some("old"),Some("new")],true));
+    assert!(!archive_membership_authorized(declared(),vec![Some("retained"),None],true));
+    assert!(!archive_membership_authorized(declared(),vec![],true));
+    assert!(!archive_membership_authorized(None,vec![],false));
+    assert!(archive_membership_authorized(None,vec![None,None],false));
+    assert!(!archive_membership_authorized(None,vec![Some("retained")],true));
 }
 pub(super) fn mbtiles_profile(app:&App,revision:&str,lo:u8,hi:u8,allow_subset:bool)->Result<(Value,BTreeSet<String>)>{
     ensure!(!super::request_guard::public_viewer_enabled()&&super::mvt::enabled(),"vector export disabled");
@@ -908,18 +925,24 @@ pub(super) fn mbtiles_profile(app:&App,revision:&str,lo:u8,hi:u8,allow_subset:bo
         if !bound.contains(name){return false}
         let current=rt.bindings.values().filter(|l|l.source_layer==name).map(|l|l.member.as_deref()).collect::<Vec<_>>();
         let declared=rt.cache.memberships(name).map(|m|m.keys().map(String::as_str).collect::<BTreeSet<_>>());
-        archive_membership_authorized(declared,current)
+        archive_membership_authorized(declared,current,rt.retained_native_subset&&rt.cache.original_geometry_source(name).is_none())
     };
-    let groups=rt.cache.specs().iter().filter(|s|authorized(&s.layer.name)&&(needed.contains(&s.layer.name)||!rt.cache.group_shards_enabled())&&(rt.cache.original_geometry_source(&s.layer.name).is_none()||original_encode)).map(|s|s.layer.name.clone()).collect::<BTreeSet<_>>();
+    let groups=rt.cache.specs().iter().filter(|s|authorized(&s.layer.name)&&(needed.contains(&s.layer.name)||!rt.cache.group_shards_enabled()&&!rt.retained_native_subset)&&(rt.cache.original_geometry_source(&s.layer.name).is_none()||original_encode)).map(|s|s.layer.name.clone()).collect::<BTreeSet<_>>();
     ensure!(!groups.is_empty(),"no authorized portable MVT source groups at these zooms");
-    // Monolithic publication always carries all manifest groups; the archive
-    // must not expose a deleted/unbound member, group or private WKB packet.
-    ensure!(rt.cache.group_shards_enabled()||rt.cache.specs().iter().all(|s|groups.contains(&s.layer.name)&&rt.cache.original_geometry_source(&s.layer.name).is_none()),"legacy aggregate has unbound, unauthorized or private source groups; regenerate before export");
+    // A retained managed aggregate is narrowed by the same verified wire
+    // projection as the browser. The legacy non-subset path stays unchanged;
+    // private original packets are never carried through as browser points.
+    ensure!(rt.cache.group_shards_enabled()||rt.retained_native_subset&&rt.cache.specs().iter().all(|s|rt.cache.original_geometry_source(&s.layer.name).is_none())||rt.cache.specs().iter().all(|s|groups.contains(&s.layer.name)&&rt.cache.original_geometry_source(&s.layer.name).is_none()),"legacy aggregate has unbound, unauthorized or private source groups; regenerate before export");
     let excluded=rt.bindings.iter().filter(|(_,l)|needed.contains(&l.source_layer)&&!groups.contains(&l.source_layer)).map(|(idx,_)|app.layers[*idx].cfg.id.clone()).collect::<Vec<_>>();
     ensure!(excluded.is_empty()||allow_subset,"retained source membership or native MVT clipping unavailable; regenerate authorized groups, install GEOS, or choose explicit subset export");
     let converted=groups.iter().filter(|name|rt.cache.original_geometry_source(name).is_some()).cloned().collect::<Vec<_>>();
+    let profiles=rt.retained_native_subset.then(||rt.archive_subset_profiles(app,&groups)).transpose()?;
     let vector_layers=rt.cache.specs().iter().filter(|s|groups.contains(&s.layer.name)).map(|s|{
         let mut fields=s.layer.fields.clone();
+        if let Some(profiles)=&profiles{
+            let profile=&profiles[&s.layer.name];
+            fields.retain(|key,_|if key==MEMBER_FIELD{profile.memberships.is_some()}else{profile.fields.contains(key)&&!key.starts_with("__rms_")});
+        }
         fields.remove(map_tile_render_gpu::mvt_decode::NATIVE_MEASURE_FIELD);
         fields.remove(map_tile_render_gpu::mvt_decode::NATIVE_POINT_COORDINATE_FIELD);
         fields.remove("__rms_full_geometry");
@@ -932,12 +955,16 @@ pub(super) fn mbtiles_profile(app:&App,revision:&str,lo:u8,hi:u8,allow_subset:bo
 pub(super) async fn mbtiles_bytes(app:&Shared,t:Tile,groups:&BTreeSet<String>)->Result<Vec<u8>>{
     let rt=app.tegola.as_ref().context("Tegola generation unavailable")?;
     rt.verify(app)?;
-    let bytes=if rt.cache.group_shards_enabled(){
-        let selected=rt.public_groups(app,t.z).intersection(groups).cloned().collect::<BTreeSet<_>>();
-        if selected.is_empty(){Vec::new()}else{rt.acquire_selected(app,t,Some(&selected)).await?.into_encoded().bytes}
-    }else{rt.acquire(app,t).await?.into_encoded().bytes};
+    let selected=rt.public_groups(app,t.z).intersection(groups).cloned().collect::<BTreeSet<_>>();
+    let bytes=if (rt.cache.group_shards_enabled()||rt.retained_native_subset)&&selected.is_empty(){Vec::new()}
+        else if rt.cache.group_shards_enabled(){rt.acquire_selected(app,t,Some(&selected)).await?.into_encoded().bytes}
+        else{rt.acquire(app,t).await?.into_encoded().bytes};
     rt.verify(app)?;
-    let portable=if bytes.is_empty(){bytes}else{tokio::task::spawn_blocking(move||map_tile_render_gpu::mvt_decode::portable_cache_mvt(&bytes)).await??};
+    let portable=if bytes.is_empty(){bytes}else if rt.retained_native_subset{
+        let profiles=rt.archive_subset_profiles(app,&selected)?;
+        tokio::task::spawn_blocking(move||map_tile_render_gpu::mvt_decode::archive_cache_mvt_subset(&bytes,&profiles)).await??
+    }else{tokio::task::spawn_blocking(move||map_tile_render_gpu::mvt_decode::portable_cache_mvt(&bytes)).await??};
+    rt.verify(app)?;
     let originals=rt.bindings.iter().filter(|(idx,leaf)|groups.contains(&leaf.source_layer)&&rt.cache.original_geometry_source(&leaf.source_layer).is_some()&&source_visibility_mask(&app.layers[**idx],rt.cache.maxzoom())&(1u32<<t.z)!=0).map(|(_,leaf)|leaf.source_layer.clone()).collect::<BTreeSet<_>>();
     if originals.is_empty(){return Ok(portable)}
     // Decode the ordinary subset, then append converted full geometry
@@ -958,7 +985,10 @@ pub(super) async fn mbtiles_bytes(app:&Shared,t:Tile,groups:&BTreeSet<String>)->
         let memo=RequestMemo::default();
         let parent=rt.prepare_native_groups(app,t,t,&name,None,bbox,&memo).await?;
         let source=parent.layers.get(&name).context("verified original MVT source group missing")?.json.clone();
-        let fields=rt.cache.specs().iter().find(|s|s.layer.name==name).context("missing original group fields")?.layer.fields.keys().filter(|k|k.as_str()!="__rms_full_geometry").cloned().collect::<Vec<_>>();
+        let profiles=rt.retained_native_subset.then(||rt.archive_subset_profiles(app,&BTreeSet::from([name.clone()]))).transpose()?;
+        let fields=rt.cache.specs().iter().find(|s|s.layer.name==name).context("missing original group fields")?.layer.fields.keys().filter(|k|k.as_str()!="__rms_full_geometry"&&profiles.as_ref().is_none_or(|profiles|{
+            let profile=&profiles[&name];if k.as_str()==MEMBER_FIELD{profile.memberships.is_some()}else{profile.fields.contains(*k)&&!k.starts_with("__rms_")}
+        })).cloned().collect::<Vec<_>>();
         let (encoded,next)=tokio::task::spawn_blocking(move||->Result<_>{
             let scene=Scene::new((*source).clone())?;
             let style=Style{generalize:false,..Default::default()};

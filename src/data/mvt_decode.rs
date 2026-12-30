@@ -348,6 +348,13 @@ pub struct PublicMvtLayerSubset{
 /// retained property pairs so deleted rows, membership tokens and private
 /// native transports cannot survive as unused dictionary entries.
 pub fn public_cache_mvt_subset(bytes:&[u8],selected:&BTreeMap<String,PublicMvtLayerSubset>)->Result<Vec<u8>>{
+    public_cache_mvt_subset_inner(bytes,selected,false)
+}
+/// Archived empty tiles are absent SQLite rows, not empty MVT BLOBs.
+pub fn archive_cache_mvt_subset(bytes:&[u8],selected:&BTreeMap<String,PublicMvtLayerSubset>)->Result<Vec<u8>>{
+    public_cache_mvt_subset_inner(bytes,selected,true)
+}
+fn public_cache_mvt_subset_inner(bytes:&[u8],selected:&BTreeMap<String,PublicMvtLayerSubset>,omit_empty:bool)->Result<Vec<u8>>{
     let raw=uncompressed(bytes,true)?;
     preflight(&raw,true)?;
     let mut tile=MvtTile::decode(raw.as_slice()).context("invalid public MVT subset")?;
@@ -411,7 +418,9 @@ pub fn public_cache_mvt_subset(bytes:&[u8],selected:&BTreeMap<String,PublicMvtLa
             layer.features.push(feature);
         }
     }
+    if omit_empty{tile.layers.retain(|l|!l.features.is_empty());}
     let raw=tile.encode_to_vec();
+    if omit_empty&&raw.is_empty(){return Ok(Vec::new())}
     ensure!(raw.len()<=MAX_OUTPUT,"public MVT subset expanded budget");
     preflight(&raw,true)?;
     use std::io::Write;
@@ -437,6 +446,8 @@ fn public_subset_compacts_deleted_members_groups_and_private_values(){
     let raw=MvtTile{layers}.encode_to_vec();
     let selected=BTreeMap::from([("shared".into(),PublicMvtLayerSubset{fields:BTreeSet::from(["name".into()]),memberships:Some((BTreeSet::from([keep.clone(),gone.clone()]),BTreeSet::from([keep.clone()])))})]);
     let filtered=public_cache_mvt_subset(&raw,&selected).unwrap();
+    assert_eq!(archive_cache_mvt_subset(&raw,&selected).unwrap(),filtered);
+    assert!(archive_cache_mvt_subset(&raw,&BTreeMap::new()).unwrap().is_empty());
     let result=MvtTile::decode(uncompressed(&filtered,false).unwrap().as_slice()).unwrap();
     assert_eq!(result.layers.len(),1);let l=&result.layers[0];assert_eq!(l.keys,[MEMBER_FIELD,"name"]);
     assert_eq!(l.values,vec![val(&format!("|{keep}|")),val("retained")]);

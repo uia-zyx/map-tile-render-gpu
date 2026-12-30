@@ -415,6 +415,43 @@ def run():
                     assert not any(r>235 and b>235 and g<25 for r,g,b in rgb);browser.close()
                 assert sql_count()==before+1,'deleted membership caused SQL rebuild'
                 print('TEGOLA_MANAGED_DELETE_REBIND_PASS retained cache, native PNG and PBF exact retained geometry, compact dictionary and browser, no SQL, deleted membership not exported',flush=True)
+                # The same retained managed standard subset must be exportable
+                # by default; no manual omission flag or SQL rebuild. Compare
+                # scope-local PNG against a separate native archive-only app.
+                expected_pbf=raw
+                code,expected_png=call(base,'GET',pp+'/tiles/forest/14/5000/5000.png?renderer=cpu');assert code==200
+                archive_request={'revision':after_delete,'bounds':[tile_lon(5000.25),tile_lat(5000.75),tile_lon(5000.75),tile_lat(5000.25)],'minzoom':14,'maxzoom':14,'max_bytes':64*1024**2}
+                export_endpoint=pp+'/mbtiles/export'
+                plan=js(base,'POST',export_endpoint+'/plan',archive_request)
+                assert plan['total']==1 and plan['profile']['omitted_layers']==[],plan
+                actual_layers=plan['profile']['vector_layers']
+                assert len(actual_layers)==1 and actual_layers[0]['id']==physical and actual_layers[0]['fields']=={'__rms_members':'String'}
+                job=js(base,'POST',export_endpoint,archive_request)
+                for _ in range(150):
+                    exported=js(base,'GET',export_endpoint)
+                    if exported['state'] not in ('running','publishing'):break
+                    time.sleep(.2)
+                assert exported['state']=='complete' and exported['done']==exported['total']==1,exported
+                archive=root/'projects'/'.mbtiles-exports'/'tegola-membership-live'/job['id']/'map.mbtiles'
+                with sqlite3.connect(archive.as_uri()+'?mode=ro',uri=True) as db:
+                    metadata=dict(db.execute('SELECT name,value FROM metadata'))
+                    assert json.loads(metadata['json'])['vector_layers']==actual_layers
+                    assert metadata['rustmap_style_revision']==after_delete and metadata['rustmap_native_lossless']=='false'
+                    row=db.execute('SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles').fetchone()
+                    assert row[:3]==(14,5000,2**14-1-5000) and row[3]==expected_pbf
+                    assert all(removed.encode() not in v for v in subset_wire(row[3])[physical][1])
+                    assert db.execute('PRAGMA quick_check').fetchall()==[('ok',)]
+                assert sql_count()==before+1
+                archive_port=port();archive_base=f'http://127.0.0.1:{archive_port}'
+                archive_config=managed_root/'subset-archive.json';archive_config.write_text(json.dumps({'renderer':'cpu','layers':[{'id':'archived','title':'Retained forest','kind':'vector','path':str(archive),
+                    'vector_mbtiles':{'layer':physical,'fields':['__rms_members']},'min_zoom':14,'max_zoom':14,'style':managed_draft['nodes'][0]['style']}]}))
+                archive_env={k:v for k,v in env2.items() if not k.startswith(('MAP_TEGOLA_','MAP_POSTGIS_')) and k not in ('MAP_TILE_TEST_POSTGIS_DSN','MAP_REGION_DSN','MAP_PROJECTS_DIR','MAP_DISK_TILE_CACHE_DIR')}
+                archive_env.update(MAP_CONFIG=str(archive_config),MAP_BIND=f'127.0.0.1:{archive_port}',MAP_TILEJSON_ORIGIN=archive_base,MAP_DISK_TILE_CACHE_MODE='off')
+                with process(SERVER,[],archive_env,managed_root/'subset-archive.log','subset-archive',health=archive_base+'/healthz'):
+                    code,archived_png=call(archive_base,'GET','/tiles/archived/14/5000/5000.png?renderer=cpu');assert code==200
+                    assert Image.open(BytesIO(archived_png)).convert('RGBA').tobytes()==Image.open(BytesIO(expected_png)).convert('RGBA').tobytes()
+                assert sql_count()==before+1,'retained archive or independent native reader performed SQL'
+                print('TEGOLA_MBTILES_RETAINED_SUBSET_PASS default plan, current fields and members, exact PBF, independent DB-free native PNG, warm SQL0',flush=True)
 
         print('TEGOLA_ACTUAL_MANAGED_ACTIVATION_PASS actual probe before pointer, shared live PNG/PBF/browser, managed worker cleanup and offline restart',flush=True)
 if __name__=='__main__':run()
