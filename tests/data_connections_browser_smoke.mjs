@@ -129,6 +129,12 @@ try{
  if(await evaluate('document.querySelector('+JSON.stringify(alphaRow+' .structure-node')+').getAttribute("aria-expanded")==="true"'))await click(alphaRow+' .structure-node');
  await click(alphaRow+' .structure-node');
  await until('!!document.querySelector('+JSON.stringify(alphaRow+' .source-tree-actions button')+')','source actions expanded');
+ await clickText(alphaRow+' summary','Доступные поля для условий');
+ await until('!!document.querySelector('+JSON.stringify(alphaRow+' input[aria-label="Поиск полей"]')+')','registered scalar field search');
+ await enter(alphaRow+' input[aria-label="Поиск полей"]','name');
+ await click(alphaRow+' button[aria-label="Примеры значений поля name"]');
+ await until('document.querySelector('+JSON.stringify(alphaRow+' .catalog-field-samples')+')?.textContent.includes("Alpha only")','actual restricted PostGIS sample value');
+ await screenshot('catalog-field-samples-desktop');
  await clickText(alphaRow+' button','Добавить на карту');
  await until('document.querySelector('+JSON.stringify(alphaRow+' button[aria-label='+JSON.stringify('Удалить источник '+aliases['alpha-db'])+']')+')?.disabled===true','used real database source cannot be removed');
 
@@ -141,6 +147,9 @@ try{
  await until('document.querySelector(\'select[aria-label="Векторный слой GeoPackage"]\')?.options.length===3','two actual vector layers');
  assert.ok(await evaluate('Array.from(document.querySelectorAll(".data-structure button")).find(b=>b.textContent.includes("Загрузить в библиотеку")).disabled'));
  await select('select[aria-label="Векторный слой GeoPackage"]','parks 3857');
+ await clickText('.data-structure summary','Поля слоя');
+ await until('!!document.querySelector(\'input[aria-label="Поиск полей"]\') && Array.from(document.querySelectorAll(".data-structure details[open] li code")).some(e=>e.textContent==="name")','actual discovered file field schema');
+ await screenshot('gpkg-layer-fields-desktop');
  await clickText('.data-structure button','Загрузить в библиотеку');
  await until('Array.from(document.querySelectorAll(".data-structure p[role=status]")).some(e=>e.textContent.includes("EPSG:3857 → EPSG:4326"))','actual selected layer imported');
  await evaluate('document.querySelector(\'select[aria-label="Векторный слой GeoPackage"]\').scrollIntoView({block:"center"});true');

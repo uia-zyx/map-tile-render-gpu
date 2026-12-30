@@ -1168,6 +1168,33 @@ async fn preview(
     .map_err(bad)?;
     Ok(Json(template))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FieldSampleRequest {
+    column: String,
+}
+/// Explicit trusted-operator preview of one registered scalar field. Reuse
+/// the established read-only bounded sample path rather than DISTINCT scans.
+async fn field_sample(
+    State(catalog): State<Arc<Catalog>>,
+    Path((sid, tid)): Path<(String, String)>,
+    Json(req): Json<FieldSampleRequest>,
+) -> std::result::Result<Json<Value>, CatalogError> {
+    // POST is deliberately unavailable in public viewer mode, including if
+    // this router is mounted independently of the outer request guard.
+    if std::env::var("MAP_PUBLIC_VIEWER").as_deref()==Ok("1") {
+        return Err(CatalogError(StatusCode::FORBIDDEN,"field samples require the local operator".into()));
+    }
+    identifier(&req.column).map_err(bad)?;
+    let binding=catalog.project_binding(&sid,&tid,None)
+        .map_err(|_|CatalogError(StatusCode::NOT_FOUND,"unknown configured source/table".into()))?;
+    let fields=vec![req.column];
+    let sampled=agent_sample(&catalog,&binding,&fields,None,20,&fields).await
+        .map_err(|err| if err.to_string()=="unsupported agent sample column" {
+            CatalogError(StatusCode::BAD_REQUEST,"field is unavailable or not a supported scalar".into())
+        } else {unavailable()})?;
+    Ok(Json(sampled))
+}
 pub fn router(catalog: Arc<Catalog>) -> Router {
     Router::new()
         .route("/api/catalog", get(manifest))
@@ -1177,6 +1204,7 @@ pub fn router(catalog: Arc<Catalog>) -> Router {
             "/api/catalog/{source_id}/{table_id}/query-preview",
             post(preview),
         )
+        .route("/api/catalog/{source_id}/{table_id}/field-sample", post(field_sample))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .with_state(catalog)
 }

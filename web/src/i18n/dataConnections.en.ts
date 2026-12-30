@@ -1,4 +1,10 @@
 export default {
+ "Примеры значений поля {field}":"Sample values for {field}",
+ "Примеры":"Samples",
+ "Поля не найдены":"No matching fields",
+ "Не удалось получить примеры значений":"Could not retrieve sample values",
+ "Получаем примеры…":"Retrieving samples…",
+ "До 20 строк, до 256 символов. Это примеры, не полный список значений.":"Up to 20 rows, 256 characters each. Samples, not a complete list of values.",
  "GeoJSON ≤ 8 МБ; GPKG, Shapefile ZIP, FlatGeobuf (один слой), GeoTIFF и растровый MBTiles ≤ 32 МБ.":"GeoJSON ≤ 8 MB; GPKG, Shapefile ZIP, FlatGeobuf (one layer), GeoTIFF and raster MBTiles ≤ 32 MB.",
  "Проверяем векторный файл…":"Checking vector file…",
  "Векторный слой":"Vector layer",

@@ -104,3 +104,5 @@
 }
 
 .data-workspace-linear .data-structure .data-draft-actions.structure-footer{padding:0;border:0;justify-content:flex-end}
+
+.catalog-field-samples .source-attributes li{flex-wrap:wrap;align-items:center}.catalog-field-samples .source-attributes li strong{min-width:0;overflow-wrap:anywhere}.catalog-field-samples .source-attributes li button{font-size:11px;padding:3px 6px;max-width:100%}
