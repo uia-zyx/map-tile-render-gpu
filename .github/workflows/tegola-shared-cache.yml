@@ -1,7 +1,7 @@
 name: Shared native Tegola cache integration
 on:
   push:
-    branches: ['validation/tegola-shared-cache-*']
+    branches: [main, 'validation/tegola-shared-cache-*']
     paths:
       - 'tools/export_tegola.py'
       - 'tests/tegola_shared_live.py'
@@ -44,6 +44,8 @@ jobs:
       - name: Real native Rust validator and PNG renderer
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libsqlite3-0 python3-pil python3-venv fonts-dejavu-core fonts-liberation2
+          cargo test --locked --lib fault_tests -- --nocapture
+          cargo test --locked --lib flight_tests -- --nocapture
           cargo test --locked --test tegola_ipc_rust --no-run
           python3 -m venv --system-site-packages "$RUNNER_TEMP/tegola-python"
           "$RUNNER_TEMP/tegola-python/bin/pip" install playwright==1.51.0

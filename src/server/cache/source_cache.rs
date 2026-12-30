@@ -404,14 +404,8 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
         return match result{
             Ok(data)=>{if let Some(m)=memo{let at=Instant::now();m.record_oldest_hit(at);m.record_deadline(at,Duration::from_secs(86400));}
                 super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"tegola_cache");Ok(data)},
-            Err(error)=>{
-                let reason=error.to_string();
-                if reason.contains("does not cover this style search buffer"){Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_coverage","Tegola encoded coverage is insufficient for this style search; use a compatible finer source generation",false))}
-                else if reason.contains("spans multiple active physical source keys"){Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_metatile_multiple_keys","Expanded metatile spans multiple physical Tegola keys; exact shared geometry/label coverage is not yet available",false))}
-                else if reason.contains("unselected field")||reason.contains("unsupported implicit/complex"){Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_style","Tegola saved style requires different source fields or unsupported paint; recompile",false))}
-                else if reason.contains("MVT features")||reason.contains("MVT vertex budget")||reason.contains("decoded aggregate budget"){Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_feature_budget","Tegola vector tile exceeds the native bounded profile; use a finer source generation",false))}
-                else{Err(fatal(axum::http::StatusCode::SERVICE_UNAVAILABLE,"tegola_source_unavailable","Tegola cache/source generation unavailable; retry or rebuild the saved generation",true))}
-            }
+            Err(error)=>Err(SourceRenderFailure::Fatal(super::tegola_live::source_error(app,Some(idx),tile,error)))
+
         };
     }
     let (key,tight,overview_bbox_area)=query_context(app,idx,identity,bbox,zoom,mask_filter,tile,style);

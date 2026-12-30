@@ -175,3 +175,32 @@ func TestWorkerStatusHandshake(t *testing.T) {
 		t.Fatal("status accepted tile mutation fields")
 	}
 }
+
+type fakeSQLState struct{ state string }
+
+func (e fakeSQLState) Error() string    { return "private connection and query must never be reported" }
+func (e fakeSQLState) SQLState() string { return e.state }
+func TestSafeFailureReceipts(t *testing.T) {
+	if code, n := gzipFailure(compressed(make([]byte, maxExpanded+1))); code != "expanded_budget" || n != maxExpanded+1 {
+		t.Fatal("wrong expanded receipt", code, n)
+	}
+	if code, _ := gzipFailure(make([]byte, maxTile+1)); code != "compressed_budget" {
+		t.Fatal("wrong compressed receipt", code)
+	}
+	if code, _ := gzipFailure([]byte("not-gzip")); code != "invalid_gzip" {
+		t.Fatal("wrong malformed receipt", code)
+	}
+	f := encodeFailure(context.Background(), fmt.Errorf("private wrapped error: %w", fakeSQLState{"57014"}))
+	if f.Error != "query_failed" || f.SQLState != "57014" {
+		t.Fatal("wrong SQL receipt", f)
+	}
+	f = encodeFailure(context.Background(), fakeSQLState{"secret"})
+	if f.Error != "query_failed" || f.SQLState != "" {
+		t.Fatal("unsafe SQL state receipt", f)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if f = encodeFailure(ctx, fmt.Errorf("private")); f.Error != "encode_timeout" {
+		t.Fatal("missing deadline receipt", f)
+	}
+}
