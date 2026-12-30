@@ -1,7 +1,7 @@
 name: Tegola North Caucasus actual PBF diagnostic
 on:
   push:
-    branches: ['validation/tegola-caucasus-group-default-high-20261230']
+    branches: ['validation/tegola-caucasus-group-pinned-high-20261230']
     paths: ['.github/workflows/tegola-caucasus-repro.yml', 'tests/tegola_caucasus_repro.py', 'src/**', 'tools/**', 'examples/tegola/**']
 permissions:
   contents: read
@@ -19,24 +19,35 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/caucasus-source" "$RUNNER_TEMP/caucasus-result"
           dir="$RUNNER_TEMP/caucasus-source"
-          src=https://download.geofabrik.de/russia/north-caucasus-fed-district/north-caucasus-fed-district-latest.osm.pbf
-          # Connection refusal (curl7) is transient and must not be confused
-          # with a renderer failure. Bounded retries cover all transport errors.
+          # Official dated archive proven byte-for-byte identical to the
+          # prior publisher-verified latest snapshot, not a substitute PBF.
+          src=https://download.geofabrik.de/russia/north-caucasus-fed-district/north-caucasus-fed-district-261229.osm.pbf
+          baseline=88e6a4be6c4545b357bb5be662a4ecf6df9c886c52ae39bc6aa2938c5c85b9b0
+          expected_md5=6156c2f84bee80193ef752e6fa86bd2a
           verified=0
           for attempt in 1 2; do
-            if ! curl --fail --location --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 20 --retry 4 --retry-all-errors --retry-max-time 120 --max-time 60 --max-filesize 1024 "$src.md5" -o "$dir/source.md5"; then sleep 10; continue; fi
             if ! curl --fail --location --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 20 --retry 4 --retry-all-errors --retry-max-time 240 --max-time 900 --max-filesize 1610612736 "$src" -o "$dir/region.osm.pbf"; then sleep 10; continue; fi
-            if echo "$(grep -Eo '^[a-fA-F0-9]{32}' "$dir/source.md5")  $dir/region.osm.pbf" | md5sum -c; then verified=1; break; fi
-            echo "CAUCASUS_PUBLISHER_SNAPSHOT_ROTATED attempt=$attempt"
+            if echo "$expected_md5  $dir/region.osm.pbf" | md5sum -c && echo "$baseline  $dir/region.osm.pbf" | sha256sum -c; then verified=1; break; fi
+            echo "CAUCASUS_PINNED_CHECKSUM_MISMATCH attempt=$attempt"
             sleep 10
           done
           if [ "$verified" != 1 ]; then echo "CAUCASUS_SOURCE_TRANSPORT_OR_CHECKSUM_UNAVAILABLE"; exit 1; fi
           sha256sum "$dir/region.osm.pbf" | tee "$RUNNER_TEMP/caucasus-result/source.sha256"
-          actual="$(cut -d' ' -f1 "$RUNNER_TEMP/caucasus-result/source.sha256")"
-          baseline=88e6a4be6c4545b357bb5be662a4ecf6df9c886c52ae39bc6aa2938c5c85b9b0
-          if [ "$actual" = "$baseline" ]; then echo "CAUCASUS_SNAPSHOT_MATCH $actual"; else echo "CAUCASUS_SNAPSHOT_CHANGED prior=$baseline actual=$actual; comparison not same-snapshot"; fi
+          printf '%s\n' "$expected_md5" > "$RUNNER_TEMP/caucasus-result/source.md5"
+          echo "CAUCASUS_SNAPSHOT_MATCH $baseline"
           osmium fileinfo -e -j "$dir/region.osm.pbf" > "$RUNNER_TEMP/caucasus-result/source-info.json"
           du -h "$dir/region.osm.pbf"; df -h .
+          printf '%s\n' "Source: $src" 'OpenStreetMap contributors, ODbL 1.0 (Geofabrik extract)' "SHA256: $baseline" "MD5: $expected_md5" > "$dir/provenance.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.run_attempt == 1
+        with:
+          name: caucasus-pinned-public-pbf-88e6a4be
+          path: |
+            ${{ runner.temp }}/caucasus-source/region.osm.pbf
+            ${{ runner.temp }}/caucasus-source/provenance.txt
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
       - name: Actual complete regional import and native PNG/PBF cold-warm-restart
         shell: bash
         env:
