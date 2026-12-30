@@ -162,6 +162,7 @@ def proof(base,root,container):
     assert any(p.get("name")=="Река" and p.get("active") is False and p.get("rank")==0 for p in f),f
     assert not any(p.get("name")=="Unused" for p in f),f
     assert {layer["source-layer"] for layer in style["layers"] if "source-layer" in layer} <= set(decoded),style
+    print("IMPORTED_FILE_PBF_TYPED_PASS",ids,"native fidelity",plan.get("native_fidelity_issues",[]),flush=True)
     png=tile();img=Image.open(io.BytesIO(png)).convert("RGBA")
     assert img.getpixel((40,40))==(0,255,0,255) and img.getpixel((80,80))==(255,0,0,255) and img.getpixel((100,200))==(0,0,255,255)
     assert count()==after and tile()==png and pbf(rev,m)==raw

@@ -215,11 +215,26 @@ pub(in crate::server) fn original_source_anchor(target:Tile,cap:u8,bbox:[f64;4])
     }
     anyhow::bail!("Tegola encoded parent does not cover this style search buffer")
 }
-fn source_coverage_bbox(target:Tile,bbox:[f64;4],style:&Style,kind:map_tile_render_gpu::mvt_decode::MvtGeometryKind)->[f64;4]{
-    if !target.is_metatile()&&regular_geometry_coverage_supported(style,kind,target.z)
-      &&bbox==super::source_cache::saved_composite_bbox(style,target){
-        target.lonlat_bounds(style.query_padding_for_zoom(target.z))
-    }else{bbox}
+fn source_coverage_bbox(target:Tile,bbox:[f64;4],style:&Style,kind:map_tile_render_gpu::mvt_decode::MvtGeometryKind,circle_halo:Option<f64>)->[f64;4]{
+    if !target.is_metatile()&&bbox==super::source_cache::saved_composite_bbox(style,target){
+        if regular_geometry_coverage_supported(style,kind,target.z){
+            return target.lonlat_bounds(style.query_padding_for_zoom(target.z));
+        }
+        // Plain standard MVT Point sources can use the same one-hop shared
+        // circle proof as the exact-point profile. The memo comes only from
+        // the actual composite's full selected style set (including draft
+        // overrides and collision buffer), never an arbitrary caller bbox.
+        // Without that request-wide proof retain the conservative halo.
+        if kind==map_tile_render_gpu::mvt_decode::MvtGeometryKind::Point
+            &&style.spatial_mask.is_none()&&style.mvt_supported(target.z){
+            if let Some(padding)=circle_halo.filter(|p|p.is_finite()&&*p<=map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING){
+                if map_tile_render_gpu::shared_overlay::simple_circle_halo([style],target.z,0.).is_some_and(|minimum|padding>=minimum){
+                    return target.lonlat_bounds(style.query_padding_for_zoom(target.z).max(padding));
+                }
+            }
+        }
+    }
+    bbox
 }
 impl Runtime{
     pub(super) fn map(&self)->&str{&self.active.map}
@@ -309,7 +324,7 @@ impl Runtime{
         }).await??;
         Ok(Arc::new(PreparedParent{map,anchor,layers,_dense_decode_reservation:dense_decode_reservation,member_bytes:members.member_bytes.clone(),member_builds:members.member_builds.clone()}))
     }
-    fn checked_source_anchor(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style)->Result<(&MvtLayerSpec,Tile)>{
+    fn checked_source_anchor(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style,circle_halo:Option<f64>)->Result<(&MvtLayerSpec,Tile)>{
         let spec=self.verify_style(app,idx,style)?;
         let wire_kind=self.cache.specs().iter().find(|s|s.layer.name==spec.name).context("missing source zoom specification")?.geometry_kind;
         let original=self.cache.original_geometry_source(&spec.name);let kind=original.unwrap_or(wire_kind);
@@ -322,7 +337,7 @@ impl Runtime{
         let anchor=shared_physical_anchor(target,self.cache.maxzoom())?;
         let coverage=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);
         let plain=server_mask_paint_style(app,idx,style,self.mask_profile)?;
-        let bbox=if style.spatial_mask.is_some()&&bbox==super::source_cache::saved_composite_bbox(style,target){source_coverage_bbox(target,super::source_cache::saved_composite_bbox(&plain,target),&plain,kind)}else{source_coverage_bbox(target,bbox,style,kind)};
+        let bbox=if style.spatial_mask.is_some()&&bbox==super::source_cache::saved_composite_bbox(style,target){source_coverage_bbox(target,super::source_cache::saved_composite_bbox(&plain,target),&plain,kind,None)}else{source_coverage_bbox(target,bbox,style,kind,circle_halo)};
         ensure!(bbox[0]>=coverage[0]&&bbox[1]>=coverage[1]&&bbox[2]<=coverage[2]&&bbox[3]<=coverage[3],"Tegola encoded parent does not cover this style search buffer");
         Ok((spec,anchor))
     }
@@ -331,7 +346,7 @@ impl Runtime{
     /// render, never a stitch of independently clipped child images.
     pub(super) fn preflight_metatile(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style)->ApiResult<()>{
         self.verify(app).map_err(|_|unavailable())?;
-        self.checked_source_anchor(app,idx,target,bbox,style).map(|_|()).map_err(|error|{
+        self.checked_source_anchor(app,idx,target,bbox,style,None).map(|_|()).map_err(|error|{
             let reason=error.to_string();
             let (code,message)=if reason.contains("spans multiple active physical source keys"){
                 ("tegola_metatile_multiple_keys","Expanded metatile spans multiple physical Tegola keys; exact shared geometry/label coverage is not yet available")
@@ -381,7 +396,7 @@ impl Runtime{
                 self.exact_point_anchor(idx,target,padding).map(|a|a.into_iter().collect())
             }else if !target.is_metatile()&&binding.overlay_profile==Some(NativeOverlayProfile::MeasuredTangent){
                 split_anchors(target,self.cache.maxzoom(),style).map(|(base,label)|std::iter::once(base).chain(label).collect())
-            }else{self.checked_source_anchor(app,idx,target,bbox,style).map(|(_,anchor)|vec![anchor])};
+            }else{self.checked_source_anchor(app,idx,target,bbox,style,memo.circle_halo()).map(|(_,anchor)|vec![anchor])};
             if let Ok(anchors)=anchors{for anchor in anchors{
                 // Do not batch a source masked out at this physical key; its
                 // actual path returns an explicit coverage/recompile error.
@@ -417,7 +432,7 @@ impl Runtime{
                 return Ok(super::scene_cache::FetchedVector::prepared(prepared.scene,prepared.json));
             }
         }
-        let (spec,anchor)=self.checked_source_anchor(app,idx,target,bbox,style)?;
+        let (spec,anchor)=self.checked_source_anchor(app,idx,target,bbox,style,memo.and_then(RequestMemo::circle_halo))?;
         let prepared=self.prepared_at(app,idx,&spec.name,anchor,memo).await?;
         Ok(super::scene_cache::FetchedVector::prepared(prepared.scene,prepared.json))
     }
@@ -615,15 +630,35 @@ mod coverage_tests{
   let target=Tile::new(22,1280131,1280131).unwrap();
   let style:Style=serde_json::from_value(serde_json::json!({"generalize":false,"fill":[0.7,0.2,0.5,1],"stroke":[0,0,0,0],"width":0,"point":[0,0,0,0],"radius":0})).unwrap();
   let shared=super::super::source_cache::saved_composite_bbox(&style,target);
-  let exact=source_coverage_bbox(target,shared,&style,MvtGeometryKind::Polygon);
+  let exact=source_coverage_bbox(target,shared,&style,MvtGeometryKind::Polygon,None);
   assert_eq!(exact,target.lonlat_bounds(style.query_padding_for_zoom(22)));
   let cap=target.lonlat_bounds(sources::MVT_BUFFER_PX);
   let inside=|b:[f64;4]|b[0]>=cap[0]&&b[1]>=cap[1]&&b[2]<=cap[2]&&b[3]<=cap[3];
   assert!(!inside(shared)&&inside(exact));
-  assert_eq!(source_coverage_bbox(target,shared,&style,MvtGeometryKind::Point),shared);
-  let user=target.lonlat_bounds(100.);assert_eq!(source_coverage_bbox(target,user,&style,MvtGeometryKind::Polygon),user);
-  let expanded=Tile::metatile(22,1280130,1280130,2).unwrap();let b=super::super::source_cache::saved_composite_bbox(&style,expanded);assert_eq!(source_coverage_bbox(expanded,b,&style,MvtGeometryKind::Polygon),b);
-  let mut complex=style.clone();complex.generalize=true;assert_eq!(source_coverage_bbox(target,shared,&complex,MvtGeometryKind::Polygon),shared);
+  assert_eq!(source_coverage_bbox(target,shared,&style,MvtGeometryKind::Point,None),shared);
+  let user=target.lonlat_bounds(100.);assert_eq!(source_coverage_bbox(target,user,&style,MvtGeometryKind::Polygon,None),user);
+  let expanded=Tile::metatile(22,1280130,1280130,2).unwrap();let b=super::super::source_cache::saved_composite_bbox(&style,expanded);assert_eq!(source_coverage_bbox(expanded,b,&style,MvtGeometryKind::Polygon,None),b);
+  let mut complex=style.clone();complex.generalize=true;assert_eq!(source_coverage_bbox(target,shared,&complex,MvtGeometryKind::Polygon,None),shared);
+ }
+ #[test]fn standard_point_bbox_uses_only_request_wide_simple_circle_proof(){
+  let target=Tile::new(14,5000,5000).unwrap();
+  let point:Style=serde_json::from_value(serde_json::json!({"generalize":false,"fill":[0,0,0,0],"stroke":[0,0,0,0],"width":0,"point":[1,0,0,1],"radius":5})).unwrap();
+  let mut other=point.clone();other.radius=8.;
+  let shared=super::super::source_cache::saved_composite_bbox(&point,target);
+  let halo=map_tile_render_gpu::shared_overlay::simple_circle_halo([&point,&other],14,4.).unwrap();
+  assert_eq!(halo,30.);
+  let narrow=source_coverage_bbox(target,shared,&point,MvtGeometryKind::Point,Some(halo));
+  assert_eq!(narrow,target.lonlat_bounds(point.query_padding_for_zoom(14).max(halo)));
+  let cap=target.lonlat_bounds(sources::MVT_BUFFER_PX);
+  assert!(narrow[0]>=cap[0]&&narrow[1]>=cap[1]&&narrow[2]<=cap[2]&&narrow[3]<=cap[3]);
+  assert_eq!(source_coverage_bbox(target,shared,&point,MvtGeometryKind::Point,None),shared);
+  assert_eq!(source_coverage_bbox(target,shared,&point,MvtGeometryKind::Point,Some(1.)),shared);
+  let user=target.lonlat_bounds(100.);assert_eq!(source_coverage_bbox(target,user,&point,MvtGeometryKind::Point,Some(halo)),user);
+  let expanded=Tile::metatile(14,5000,5000,2).unwrap();let b=super::super::source_cache::saved_composite_bbox(&point,expanded);
+  assert_eq!(source_coverage_bbox(expanded,b,&point,MvtGeometryKind::Point,Some(halo)),b);
+  let mut labeled=point.clone();labeled.label=Some(serde_json::from_value(serde_json::json!({"field":"name","placement":"point"})).unwrap());
+  let b=super::super::source_cache::saved_composite_bbox(&labeled,target);
+  assert_eq!(source_coverage_bbox(target,b,&labeled,MvtGeometryKind::Point,Some(halo)),b);
  }
  #[test]fn measured_split_keeps_detail_and_bounded_distinct_request_keys(){
   let target=Tile::new(22,1280255,1280128).unwrap();
