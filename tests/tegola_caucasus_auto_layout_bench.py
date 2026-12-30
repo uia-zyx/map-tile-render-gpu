@@ -240,6 +240,66 @@ def mutations(ctx,initial):
  signatures.clear();raw=cohort(new,'filter-invalidated-pbf','pbf',[tile],'all',True);old=p['logical'];assert raw['logical'][selected]['rows']==0 and old[selected]['rows']>0
  assert {k:v for k,v in raw['logical'].items() if k!=selected}=={k:v for k,v in old.items() if k!=selected}
  return {'paint_map':paint['status']['map'],'filter_map':new['status']['map'],'paint_sql':0,'filter_runtime_mvt':counts()['mvt']-before['mvt'],'filter_disk':disk(new['status']['map'])}
+LEGACY='/api/projects/legacy-standard-group'
+LEGACY_TILE=(9,321,187)
+def legacy_context():
+ saved=js(LEGACY);status=js(LEGACY+'/tegola/status')
+ assert status['selected'] and status['available'] and status['maplibre_unsupported'] is False
+ export=CACHE/'export'/'legacy-standard-group'/status['map']
+ source=json.loads((export/'export.json').read_text())['source_manifest']
+ assert source['cache_layout']=='group_shards_v1' and len(source['layers'])==5
+ bindings=json.loads((export/'bindings'/(saved['revision']+'.json')).read_text())['leaves']
+ return {'saved':saved,'status':status,'source':source,'bindings':bindings,'nodes':{n['id']:n for n in saved['active']['nodes']}}
+def legacy_render(ctx,selection):
+ z,x,y=LEGACY_TILE;query=urllib.parse.urlencode({'layers':selection,'renderer':'cpu'})
+ status,ctype,raw,_=request(LEGACY+f'/composite/{z}/{x}/{y}.png?'+query)
+ assert status==200 and ctype=='image/png';return png_signature(raw)
+def legacy_pbf(ctx):
+ z,x,y=LEGACY_TILE;query=urllib.parse.urlencode({'map':ctx['status']['map'],'rev':ctx['saved']['revision']})
+ status,ctype,raw,_=request(LEGACY+f'/tegola/tiles/{z}/{x}/{y}.pbf?'+query)
+ assert status==200 and ctype=='application/vnd.mapbox-vector-tile'
+ return pbf_signature(ctx,raw,z)
+def legacy_files(map_name):
+ root=CACHE/'cache'/map_name
+ return {str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob('*') if p.is_file()}
+def legacy_prepare(ctx):
+ # Explicit operator 1 creates a legacy standard-group generation. Under
+ # the new unset/default process this same active project must keep its
+ # existing immutable selected source layout, including paint-only rebind.
+ draft=json.loads(json.dumps(ctx['saved']['active']))
+ js(LEGACY,'POST',{'title':'Legacy standard groups','clone_configured':False})
+ saved=js(LEGACY,'PUT',draft);rev=saved['revision']
+ plan=js(LEGACY+'/tegola/prepare','POST',{'revision':rev,'cache_maxzoom':22})
+ assert plan['compile_ready'] and plan['maplibre_style_compatible'] and plan['query_groups']==5,plan
+ before=counts();act=js(LEGACY+'/tegola/activate','POST',{'revision':rev,'cache_maxzoom':22,'probe':list(LEGACY_TILE),'allow_quantized_preview':True})
+ assert act['active'] and counts()=={'mvt':before['mvt']+1,'direct':before['direct']}
+ leg=legacy_context();assert leg['status']['map']==plan['map']
+ before=counts();pbf=legacy_pbf(leg);after=counts()
+ assert after['mvt']-before['mvt'] in (0,1) and after['direct']==before['direct']
+ selected=max((v['rows'],id) for id,v in pbf['logical'].items())[1]
+ assert pbf['logical'][selected]['rows']>0
+ png=legacy_render(leg,selected);assert legacy_pbf(leg)==pbf and counts()==after
+ files=legacy_files(plan['map']);assert files and all(len(k.split('/'))==4 for k in files),'legacy layout persisted unexpected aggregate'
+ export=CACHE/'export'/'legacy-standard-group'/plan['map']
+ proof={'map':plan['map'],'revision':rev,'pbf':pbf,'png':png,'selection':selected,'files':files,'manifest_sha256':hashlib.sha256((export/'export.json').read_bytes()).hexdigest()}
+ (OUT/'legacy-group.json').write_text(json.dumps(proof,indent=2));print('AUTO_DEFAULT_LEGACY_GROUP_READY',plan['map'],'activation SQL1, first public PBF missing-group SQL',after['mvt']-before['mvt'],'group files',len(files),flush=True)
+def legacy_rebind():
+ old=json.loads((OUT/'legacy-group.json').read_text());leg=legacy_context()
+ assert leg['status']['map']==old['map'] and leg['saved']['revision']==old['revision']
+ before=counts();assert legacy_pbf(leg)==old['pbf'] and legacy_render(leg,old['selection'])==old['png']
+ draft=json.loads(json.dumps(leg['saved']['active']));node=next(n for n in draft['nodes'] if n['id']==old['selection'])
+ changed=False
+ for field in ('fill','stroke','point'):
+  if node['style'].get(field,[0,0,0,0])[3]>0:
+   node['style'][field]=[0.91,0.07,0.74,1.0];changed=True;break
+ assert changed
+ saved=js(LEGACY,'PUT',draft);paint=legacy_context()
+ assert saved['revision']!=old['revision'] and paint['status']['map']==old['map']
+ assert legacy_pbf(paint)['logical']==old['pbf']['logical'] and legacy_render(paint,old['selection'])!=old['png']
+ export=CACHE/'export'/'legacy-standard-group'/old['map']
+ assert hashlib.sha256((export/'export.json').read_bytes()).hexdigest()==old['manifest_sha256']
+ assert legacy_files(old['map'])==old['files'] and counts()==before
+ print('AUTO_DEFAULT_LEGACY_GROUP_REBIND_PASS immutable selected group map, all proof bytes unchanged, paint updated, SQL0',flush=True)
 ctx=context()
 initial_file=OUT/'initial.json'
 if PHASE=='initial':
@@ -255,6 +315,10 @@ elif PHASE=='restart':
  assert disk(ctx['status']['map'])==initial['disk']['after'],'restart grew vector store'
  (OUT/'restart.json').write_text(json.dumps({'mode':MODE,'round':ROUND,'phase':PHASE,'signatures':signatures,'records':records,'disk':disk(ctx['status']['map'])},indent=2))
  if MODE=='aggregate' and ROUND=='1':independent(ctx,initial)
+elif PHASE=='legacy-prepare':
+ legacy_prepare(ctx)
+elif PHASE=='legacy-rebind':
+ legacy_rebind()
 elif PHASE=='control':
  # Same DB, same immutable saved project/revision, ordinary explicit
  # aggregate mode (operator 0), not another import/generation. Fetch only

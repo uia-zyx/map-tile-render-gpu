@@ -488,12 +488,13 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  let first=candidates[0].1;let binding=first.catalog_leaf.as_ref().unwrap();let source=binding.source_id();let dsn=first.dsn.as_deref().unwrap();
  let managed=source_cache::managed_regional_generation(first);
  let narrow_points=(0..=22).all(|z|map_tile_render_gpu::shared_overlay::simple_circle_halo(app.layers.iter().map(|l|&l.cfg.style),z,32.).is_some_and(|p|p<=64.));
- // Managed sources use the proven shared group layout by default. Existing
- // aggregate Tegola generations remain readable; explicit operator opt-out
- // is retained for migration only. Masks require managed authority, not a
- // hidden preview flag. External groups remain opt-in until separately proven.
+ // Managed sources compile the complete authorized group contract first.
+ // Standard-only maps select aggregate persistence below by default; private
+ // or richer managed maps retain the proven group layout. Previously selected
+ // immutable generations remain readable. Explicit 0/1 stays compatible;
+ // external sources retain the existing default.
  let layout_mode=std::env::var("MAP_TEGOLA_GROUP_CACHE");
- let auto_layout=layout_mode.as_deref()==Ok("auto");
+ let auto_layout=layout_mode.as_deref()==Ok("auto")||matches!(&layout_mode,Err(std::env::VarError::NotPresent));
  let group_shards=match layout_mode.as_deref(){Ok("0")=>false,Ok("1")=>true,_=>managed.is_some()};
  let mask_profile=group_shards&&managed.is_some();
  let permit_points=std::env::var("MAP_TEGOLA_EXACT_POINT_PREVIEW").as_deref()==Ok("1");let attested_point_domain=if permit_points{managed.as_deref().and_then(managed_point_domain)}else{None};
@@ -568,12 +569,12 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  plan.group_count=groups.len();
  if groups.len()>MAX_GROUPS{plan.issues.push(Issue{id:"project".into(),reason:"query_group_budget"});}
  if plan.issues.is_empty()&&!groups.is_empty(){
-  // Opt-in generation-level policy only. First compile the complete
+  // Generation-level policy only. First compile the complete
   // authorized group contract, then choose the existing aggregate transport
   // iff every authored source (including currently hidden leaves) is the
   // standard public profile. Never silently omit a private/masked/latent
-  // source to achieve aggregation. Existing explicit 0/1 and unset policies
-  // are unchanged; no duplicate physical writes or retry through another
+  // source to achieve aggregation. Explicit 0/1 policies are unchanged;
+  // no duplicate physical writes or retry through another
   // layout on a producer/consumer budget failure.
   let aggregate_standard=auto_layout&&managed.is_some()&&group_shards
     &&plan.maplibre_unsupported.is_empty()&&plan.passthrough.is_empty()
