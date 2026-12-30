@@ -106,3 +106,8 @@
 .data-workspace-linear .data-structure .data-draft-actions.structure-footer{padding:0;border:0;justify-content:flex-end}
 
 .catalog-field-samples .source-attributes li{flex-wrap:wrap;align-items:center}.catalog-field-samples .source-attributes li strong{min-width:0;overflow-wrap:anywhere}.catalog-field-samples .source-attributes li button{font-size:11px;padding:3px 6px;max-width:100%}
+
+/* Archive status actions stay beside the heading, not another full-width row. */
+.data-vector-snapshot h2 .archive-status-refresh{margin-left:auto;flex:none}
+#live-vector-cache .data-disclosure[open]>small,.data-vector-snapshot .data-disclosure[open]>small{display:block;margin:4px 0}
+#live-vector-cache .data-disclosure[open]>button{margin-top:8px}

@@ -1,6 +1,6 @@
 <h1 align="center">RustMap Studio</h1>
 <p align="center"><strong>Independent Rust cartographic renderer and browser Studio</strong></p>
-<p align="center">Rust · wgpu · CUDA · PostGIS · GDAL · OpenLayers · React</p>
+<p align="center">Rust · wgpu · CUDA · PostGIS · Tegola · GDAL · MapLibre GL · React</p>
 <p align="center"><a href="README.md">Русский README</a> · <a href="#quick-start">Quick start</a> · <a href="#regional-example">Regional example</a> · <a href="#workspace-guide">Workspace guide</a> · <a href="#api">API</a> · <a href="docs/CODE_LAYOUT.md">Code layout</a> · <a href="sdk/README.md">SDK</a></p>
 
 <p align="center"><img src="docs/showcase/monaco/monaco-studio-workflow.gif" width="100%" alt="Real Studio views of Monaco imported into PostGIS"></p>
@@ -11,7 +11,9 @@ The independent Rust engine combines thematic layers into one server-rendered PN
 
 - One server-rendered PNG by default; optional separate PNG/MVT + JSON workflows.
 - XYZ, WMS 1.1.1/1.3.0, bounded large PNG and streaming ZIP exports; exact original map sheets at up to 10K where capabilities allow.
-- Three workspaces for data, map styling, and sheet/export controls.
+- Four workspaces: Settings, Data, Map, Atlas.
+- Project-scoped Tegola caching or explicitly uncached native SQL; compatible saved cache preparation runs automatically.
+- [Portable standard MVT MBTiles export](docs/mbtiles-export.md), with revision fencing, progress/cancellation and a database-free reader.
 - Project-scoped source management, file upload for supported GeoJSON/GeoTIFF, typed PostGIS catalog and filters, styling by geometry, masks, symbols, labels, scale and opacity.
 - Terrain sources and hillshade, contours and elevation analysis; temporary analysis previews and persistent registered sources are different.
 - CPU fallback and supported hardware GPU paths; automatic launcher selects a working configured backend. Physical performance must be verified on the target machine.

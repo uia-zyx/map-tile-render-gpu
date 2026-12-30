@@ -1,6 +1,6 @@
 <h1 align="center">RustMap Studio</h1>
 <p align="center"><strong>Независимый картографический сервер и студия на Rust</strong></p>
-<p align="center">Rust · wgpu · PostGIS · GDAL · OpenLayers · React</p>
+<p align="center">Rust · wgpu · CUDA · PostGIS · Tegola · GDAL · MapLibre GL · React</p>
 <p align="center"><a href="README.en.md" lang="en">English documentation</a></p>
 <p align="center">
   <a href="#галерея-картографических-листов">Галерея</a> ·
@@ -125,6 +125,12 @@ Launcher выбирает подходящий профиль одного Compo
 ```sh
 curl 'http://localhost:8080/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPSG:3857&BBOX=4182000,7497000,4190000,7503000&WIDTH=512&HEIGHT=512&LAYERS=forest,roads,buildings&STYLES=&FORMAT=image/png&TRANSPARENT=TRUE' -o map.png
 ```
+
+## Кеширование и прямые запросы
+
+В «Настройках» сохранённого проекта можно выбрать режим **Кеш Tegola** (по умолчанию) или **Прямой SQL · без кеша**. В режиме прямых запросов PostGIS читается нативно, без генерации Tegola и сохранения производных PNG/растров; старый кеш не удаляется. В режиме Tegola проверенное совместимое поколение подготавливается автоматически; изменение видимости и оформления повторно использует авторизованные данные. Удалённые группы и логические записи отсекаются для текущей карты.
+
+В «Данные → MBTiles» можно сформировать переносимый векторный архив для области и физических зумов. Отдельный экземпляр рендерера откроет готовый архив без PostGIS. MBTiles — стандартный квантованный PBF, не точная копия исходной геометрии, растров или полного стиля. [Формат, лимиты и API экспорта](docs/mbtiles-export.md).
 
 ## Векторные MBTiles (настроенный серверный источник)
 

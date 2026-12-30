@@ -167,11 +167,45 @@ pub(crate) fn assemble_group_shards(shards:&[(String,Vec<u8>)])->Result<(String,
         raw.extend_from_slice(&body);
     }
     let digest=group_sha(&raw);
-    use std::io::Write;
-    let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::default());
-    encoder.write_all(&raw)?;let encoded=encoder.finish()?;
+    // A verified, bounded single layer is already a complete MVT gzip
+    // stream. Preserve its exact bytes rather than re-compressing every
+    // ready cache hit. Multiple layers still need one gzip member.
+    if shards.len()==1{return Ok((digest,shards[0].1.clone()));}
+    let encode=|level|{
+        use std::io::Write;
+        let mut encoder=flate2::write::GzEncoder::new(Vec::new(),level);
+        encoder.write_all(&raw)?;encoder.finish()
+    };
+    let mut encoded=encode(flate2::Compression::fast())?;
+    // Keep the existing transport ceiling and accept every bundle formerly
+    // fitting at the default level, including dense near-limit tiles.
+    if encoded.len()>MAX_COMPRESSED_BYTES{encoded=encode(flate2::Compression::default())?;}
     ensure!(encoded.len()<=MAX_COMPRESSED_BYTES,"assembled group compressed budget exceeded");
     Ok((digest,encoded))
+}
+
+#[cfg(test)]
+#[test]
+fn ready_group_assembly_reuses_single_verified_gzip_and_preserves_layer_frames()->Result<()>{
+    use std::io::Write;
+    let shard=|name:&str|->Result<(Vec<u8>,Vec<u8>)>{
+        // One valid tile layer frame, MVT version 2 and extent 4096.
+        let mut layer=vec![0x0a,name.len() as u8];layer.extend_from_slice(name.as_bytes());
+        layer.extend_from_slice(&[0x78,2,0x28,0x80,0x20]);
+        let mut raw=vec![0x1a,layer.len() as u8];raw.extend(layer);
+        let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::best());
+        encoder.write_all(&raw)?;Ok((raw,encoder.finish()?))
+    };
+    let (a,ga)=shard("l_a")?;let (b,gb)=shard("l_b")?;
+    let (digest,encoded)=assemble_group_shards(&[("l_a".into(),ga.clone())])?;
+    assert_eq!(encoded,ga);assert_eq!(digest,group_sha(&a));
+    let (digest,encoded)=assemble_group_shards(&[("l_a".into(),ga.clone()),("l_b".into(),gb)])?;
+    let raw=[a,b].concat();
+    assert_eq!(uncompressed(&encoded,true)?,raw);assert_eq!(digest,group_sha(&raw));
+    assert!(assemble_group_shards(&[("l_b".into(),ga.clone())]).is_err());
+    let mut trailing=ga;trailing.push(0);
+    assert!(assemble_group_shards(&[("l_a".into(),trailing)]).is_err());
+    Ok(())
 }
 pub(crate) fn parse_group_bundle(bytes:&[u8])->Result<GroupBundle>{
     ensure!(bytes.len()>=39&&bytes.len()<=MAX_GROUP_BUNDLE_BYTES&&bytes[..5]==*b"RMSG1","invalid group bundle header");

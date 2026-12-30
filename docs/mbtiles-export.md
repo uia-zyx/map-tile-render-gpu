@@ -1,6 +1,7 @@
 # Portable MBTiles from the Tegola cache
 
-In Data → MBTiles, save your project and activate its Tegola generation. Pick
+In Data → MBTiles, use a saved project with an active Tegola generation (the
+Studio prepares compatible saved projects automatically). Pick
 the current map extent, enter WGS84 bounds, or explicitly choose the world.
 Choose the physical zoom range and a maximum archive size, check the plan,
 then create the archive. The job reports processed tiles; cancel at any time
@@ -25,9 +26,11 @@ Limitations:
   scalar attributes are exported; private transport values are stripped.
   An operator can explicitly exclude the converted native-original groups
   and export the ordinary PBF subset; the plan lists excluded logical
-  layers. If the saved project removed logical members but retained an immutable
-  parent group, that group cannot be exported until its currently authorized
-  memberships are complete (or the operator explicitly chooses a safe subset).
+  layers. If the saved project removed logical members from a retained standard
+  parent, the exporter projects the verified tile to current group membership
+  and authorized fields, discarding deleted rows/tokens and unused dictionaries
+  without rebuilding warm cache data. Converted original-geometry groups with
+  incomplete authorization still fail closed or require an explicit safe subset.
   No silent omissions. Use the full-vector snapshot for supported
   lossless full-geometry captures.
 - The upper export zoom cannot exceed the actual generation's physical maximum.
@@ -64,6 +67,9 @@ Files are published by default under
 `$MAP_PROJECTS_DIR/.mbtiles-exports/{project}/{archive-id}/map.mbtiles`.
 `MAP_MBTILES_EXPORT_DIR` may point to a dedicated absolute writable directory
 without symlinks. The existing native MBTiles reader limits archives to 8 GiB.
+
+In explicit direct SQL mode, existing completed archives are downloadable, but
+new Tegola-based export requires switching back to the cached mode.
 
 Optional server budgets: `MAP_MBTILES_EXPORT_MAX_TILES` (default 500,000, max
 10,000,000), `MAP_MBTILES_EXPORT_RESERVE_BYTES` (default 5 GiB, minimum 64 MiB),

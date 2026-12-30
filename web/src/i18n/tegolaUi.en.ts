@@ -43,6 +43,7 @@ export default {
  'Сначала сохраните изменения проекта.':'Save project changes first.',
  'Активация Tegola отключена оператором: MAP_TEGOLA_ACTIVATION=1.':'Tegola activation is disabled by the operator: MAP_TEGOLA_ACTIVATION=1.',
  'Выдача PBF отключена оператором: MAP_MVT_ENABLE=1.':'PBF serving is disabled by the operator: MAP_MVT_ENABLE=1.',
+ 'Совместимость и детали кеша':'Compatibility and cache details',
  'Проверить совместимость':'Check compatibility',
  'План совместим с PBF':'Plan compatible with PBF',
  'Сохранённый стиль не полностью совместим с PBF':'Saved style is not fully compatible with PBF',
