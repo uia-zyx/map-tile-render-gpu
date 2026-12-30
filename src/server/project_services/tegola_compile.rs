@@ -492,7 +492,9 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  // aggregate Tegola generations remain readable; explicit operator opt-out
  // is retained for migration only. Masks require managed authority, not a
  // hidden preview flag. External groups remain opt-in until separately proven.
- let group_shards=match std::env::var("MAP_TEGOLA_GROUP_CACHE").as_deref(){Ok("0")=>false,Ok("1")=>true,_=>managed.is_some()};
+ let layout_mode=std::env::var("MAP_TEGOLA_GROUP_CACHE");
+ let auto_layout=layout_mode.as_deref()==Ok("auto");
+ let group_shards=match layout_mode.as_deref(){Ok("0")=>false,Ok("1")=>true,_=>managed.is_some()};
  let mask_profile=group_shards&&managed.is_some();
  let permit_points=std::env::var("MAP_TEGOLA_EXACT_POINT_PREVIEW").as_deref()==Ok("1");let attested_point_domain=if permit_points{managed.as_deref().and_then(managed_point_domain)}else{None};
  let revisions=external_revisions()?;let policy=public_fields()?;
@@ -565,7 +567,26 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  tx.commit().await?;
  plan.group_count=groups.len();
  if groups.len()>MAX_GROUPS{plan.issues.push(Issue{id:"project".into(),reason:"query_group_budget"});}
- if plan.issues.is_empty()&&!groups.is_empty(){plan.bundle=Some(generate(project,req,&scope,&data_revision,&groups,&leaves,paint,&plan.maplibre_unsupported,&plan.native_fidelity_issues,group_shards,mask_profile,if managed.is_some(){MANAGED_DECODED_LAYER_BYTES}else{LEGACY_DECODED_LAYER_BYTES})?);}
+ if plan.issues.is_empty()&&!groups.is_empty(){
+  // Opt-in generation-level policy only. First compile the complete
+  // authorized group contract, then choose the existing aggregate transport
+  // iff every authored source (including currently hidden leaves) is the
+  // standard public profile. Never silently omit a private/masked/latent
+  // source to achieve aggregation. Existing explicit 0/1 and unset policies
+  // are unchanged; no duplicate physical writes or retry through another
+  // layout on a producer/consumer budget failure.
+  let aggregate_standard=auto_layout&&managed.is_some()&&group_shards
+    &&plan.maplibre_unsupported.is_empty()&&plan.passthrough.is_empty()
+    &&plan.native_fidelity_issues.iter().all(|i|i.reason=="exact_point_coordinate_preview")
+    &&groups.values().all(|g|g.original_geometry_type.is_none()&&!g.measured)
+    &&leaves.values().all(|l|l.overlay_profile.is_none_or(|p|p==NativeOverlayProfile::ExactPoint))
+    &&app.layers.iter().all(|l|l.cfg.style.spatial_mask.is_none()
+      &&l.cfg.style.feature_filter.is_none()&&l.cfg.style.feature_zoom.is_none()
+      &&l.cfg.blend_mode.is_normal()&&l.cfg.style.mvt_supported(l.cfg.min_zoom));
+  let physical_groups=group_shards&&!aggregate_standard;
+  let physical_mask=mask_profile&&physical_groups;
+  plan.bundle=Some(generate(project,req,&scope,&data_revision,&groups,&leaves,paint,&plan.maplibre_unsupported,&plan.native_fidelity_issues,physical_groups,physical_mask,if managed.is_some(){MANAGED_DECODED_LAYER_BYTES}else{LEGACY_DECODED_LAYER_BYTES})?);
+ }
  Ok(plan)
 }
 fn private_dir(p:&Path)->Result<()>{
