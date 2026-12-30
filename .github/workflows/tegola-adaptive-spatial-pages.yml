@@ -1,7 +1,7 @@
 name: Real North Caucasus adaptive quadtree original page benchmark
 on:
   push:
-    branches: ['validation/tegola-adaptive-spatial-pages-20261230']
+    branches: ['validation/tegola-adaptive-spatial-pages-window-20261230']
     paths: ['.github/workflows/tegola-adaptive-spatial-pages.yml','tests/tegola_adaptive_original_pages.py','src/**','tools/**']
 permissions:
   contents: read
@@ -9,7 +9,7 @@ permissions:
 jobs:
   real-caucasus-original:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
@@ -72,13 +72,13 @@ jobs:
           /usr/bin/python3 ../tests/tegola_adaptive_original_pages.py http://localhost:18084 "$result" baseline choose
           bad=0
           for round in 1 2; do
-            if [ "$round" = 1 ]; then order="baseline adaptive"; else order="adaptive baseline"; fi
+            if [ "$round" = 1 ]; then order="baseline adaptive window"; else order="window adaptive baseline"; fi
             for mode in $order; do
               out="$result/$round-$mode";mkdir -p "$out"
               store="$RUNNER_TEMP/adaptive-stores/$round-$mode"
               mkdir -p "$store/projects" "$store/cache" "$store/symbols"
               export MAP_PROJECTS_HOST_DIR="$store/projects" MAP_CACHE_HOST_DIR="$store/cache" MAP_SYMBOLS_HOST_DIR="$store/symbols"
-              if [ "$mode" = adaptive ]; then adaptive=1; else adaptive=0; fi
+              case "$mode" in adaptive) adaptive=1;; window) adaptive=2;; *) adaptive=0;; esac
               cat > compose.override.yml <<EOF
           services:
             renderer:
@@ -102,7 +102,7 @@ jobs:
           import json,math,pathlib,statistics,sys
           root=pathlib.Path(sys.argv[1]);reference=None;rows=[]
           for round in ('1','2'):
-            for mode in ('baseline','adaptive'):
+            for mode in ('baseline','adaptive','window'):
               folder=root/(round+'-'+mode);sig={'standard':json.loads((folder/'base-pbf.json').read_text())}
               case_meta=json.loads((root/'cases.json').read_text())
               for case in case_meta:

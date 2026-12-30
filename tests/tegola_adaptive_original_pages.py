@@ -183,7 +183,7 @@ def parent_check(case,meta):
  report={'parent':case['parent'],'page_count':len(receipt['pages']),'features':len(observed),'wkb_bytes':sum(r['bytes'] for r in observed.values()),'compressed_bytes':compressed,'receipt_bytes':receipt_path.stat().st_size,'allocated_bytes':sum(p.stat().st_blocks*512 for p in files),'digests':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files}}
  return report,receipt
 def depth_profile(case,query,group):
- if MODE!='adaptive':return None
+ if MODE=='baseline':return None
  z,x,y=case['parent'];prefix=query[:query.index('packets AS(')].rstrip().rstrip(',')
  final=prefix+" SELECT json_build_object('fits',(SELECT ok FROM adaptive_fits),'depths',(SELECT json_object_agg(depth,n) FROM(SELECT depth,count(*) n FROM adaptive_assignment GROUP BY depth) d),'pages',(SELECT coalesce(max(page),-1)+1 FROM adaptive_assignment));"
  raw=ro(f"PREPARE adaptive_depth(int,int,int,text) AS {final} EXECUTE adaptive_depth({z},{x},{y},{quoted(group)});",40)
@@ -191,6 +191,20 @@ def depth_profile(case,query,group):
  if case['name']=='sparse':assert result['depths']=={'0':case['rows']} and result['pages']==1,result
  else:assert max(map(int,result['depths']))>0,result
  print('ADAPTIVE_DEPTH',case['name'],json.dumps(result),flush=True);return result
+def sql_profile(case,query,group):
+ z,x,y=case['parent']
+ # Executed after the timed cold activation; no plan instrumentation enters the
+ # measured generation latency. Public fixture, authorized read-only role.
+ raw=ro(f"PREPARE adaptive_plan(int,int,int,text) AS {query}; EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE adaptive_plan({z},{x},{y},{quoted(group)});",65)
+ plan=json.loads(raw);(OUT/case['name']/'actual-query-plan.json').write_text(json.dumps(plan,indent=2))
+ root=plan[0];hot=[]
+ def visit(node):
+  hot.append({'type':node['Node Type'],'rows':node.get('Actual Rows'),'loops':node.get('Actual Loops'),'ms_inclusive':round(node.get('Actual Total Time',0)*node.get('Actual Loops',1),3),'rows_removed_join':node.get('Rows Removed by Join Filter',0),'temp_read':node.get('Temp Read Blocks',0),'temp_written':node.get('Temp Written Blocks',0),'sort_space':node.get('Sort Space Used',0),'sort_type':node.get('Sort Space Type')})
+  for child in node.get('Plans',[]):visit(child)
+ visit(root['Plan'])
+ result={'execution_ms':root['Execution Time'],'planning_ms':root['Planning Time'],'nodes':sorted(hot,key=lambda n:-n['ms_inclusive'])[:15]}
+ print('ADAPTIVE_SQL_PROFILE',MODE,case['name'],json.dumps(result),flush=True)
+ return result
 def create(case):
  style=profile(case);oracle(case,style);slug=project(case);prefix='/api/projects/'+slug
  table='lines' if case['table'].endswith('_line') else 'areas'
@@ -201,12 +215,12 @@ def create(case):
  assert plan['compile_ready'] and not plan['maplibre_style_compatible'],plan
  export=CACHE/'export'/slug/plan['map'];g=json.loads((export/'export.json').read_text())['source_manifest']['layers'][0]
  assert g['native_original_page_profile']=='rms-pages-v1'
- query=g['native_original_page_sql'];assert ('adaptive_assignment AS MATERIALIZED' in query)==(MODE=='adaptive')
+ query=g['native_original_page_sql'];assert ('adaptive_assignment AS MATERIALIZED' in query)==(MODE!='baseline')
  meta={'map':plan['map'],'revision':rev,'group':g['name']}
  before=counts();t=time.monotonic();act=js(BASE,prefix+'/tegola/activate','POST',{'revision':rev,'cache_maxzoom':14,'probe':case['detail'],'allow_quantized_preview':True});elapsed=(time.monotonic()-t)*1000;after=counts()
  assert act['active'] and after['mvt']==before['mvt']+1 and after['direct']==before['direct'],(before,after)
  report,receipt=parent_check(case,meta)
- report.update(cold_ms=round(elapsed,2),sql_mvt=1,depth=depth_profile(case,query,g['name']))
+ report.update(cold_ms=round(elapsed,2),sql_mvt=1,depth=depth_profile(case,query,g['name']),sql_profile=sql_profile(case,query,g['name']))
  (OUT/case['name']/'meta.json').write_text(json.dumps(meta))
  (OUT/case['name']/'initial-parent.json').write_text(json.dumps(report,indent=2))
  print('ADAPTIVE_PARENT',MODE,case['name'],json.dumps({k:v for k,v in report.items() if k!='digests'}),flush=True)

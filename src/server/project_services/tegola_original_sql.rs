@@ -46,7 +46,7 @@ pub(super) fn original_page_sql(table:&str,geometry:&str,projected_geometry:&str
  page_mvt AS MATERIALIZED(SELECT p.page,ST_AsMVT(q,$4::text,4096,'geom') pbf FROM packets p CROSS JOIN LATERAL (SELECT p.geom,p.\"__rms_full_geometry\"{values}) q GROUP BY p.page), \
  page_bounds AS MATERIALIZED(SELECT page,count(*) features,COALESCE(sum(__rms_bytes),0)::bigint wkb_bytes,ST_Extent(__rms_original) bbox,coalesce(bool_and(__rms_bytes BETWEEN 1 AND {max_feature_bytes}),false) AND count(__rms_bytes)=count(*) valid FROM paged GROUP BY page) \
  SELECT p.page::bigint,p.features::bigint,p.wkb_bytes,ST_XMin(p.bbox)::float8,ST_YMin(p.bbox)::float8,ST_XMax(p.bbox)::float8,ST_YMax(p.bbox)::float8,CASE WHEN p.valid THEN m.pbf ELSE NULL END FROM page_bounds p LEFT JOIN page_mvt m USING(page) ORDER BY p.page");
- if std::env::var("MAP_TEGOLA_BENCH_ADAPTIVE_PAGES").as_deref()!=Ok("1"){return ordinary}
+ if !matches!(std::env::var("MAP_TEGOLA_BENCH_ADAPTIVE_PAGES").as_deref(),Ok("1"|"2")){return ordinary}
  // Validation-only alternative. Geometry is owned by exactly one node and
  // never clipped/duplicated. The complete original bbox determines whether
  // it may descend; crossing or halo features remain at the nearest ancestor.
@@ -54,7 +54,9 @@ pub(super) fn original_page_sql(table:&str,geometry:&str,projected_geometry:&str
  let weighted=ordinary.replace(" AS __rms_y,ST_Transform", &format!(" AS __rms_y,ST_XMax(Box3D({geometry})) AS __rms_maxx,ST_YMax(Box3D({geometry})) AS __rms_maxy,ST_NPoints({projected_geometry}) AS __rms_vertices,ST_Transform"));
  let begin=weighted.find("buckets AS MATERIALIZED").expect("ordinary page packing CTE");
  let end=weighted.find("packets AS(").expect("ordinary page packet CTE");
- format!("{}{}{}", &weighted[..begin], ADAPTIVE_PACKING, &weighted[end..])
+ let packing=if std::env::var("MAP_TEGOLA_BENCH_ADAPTIVE_PAGES").as_deref()==Ok("1"){ADAPTIVE_PACKING}else{ADAPTIVE_WINDOW_PACKING};
+ let packing=packing.replace("/*fields*/",&fields.iter().map(|(_,alias)|format!(", {alias}")).collect::<String>());
+ format!("{}{}{}", &weighted[..begin], packing, &weighted[end..])
 }
 
 const ADAPTIVE_PACKING:&str=r#"node_members AS MATERIALIZED(
@@ -85,4 +87,54 @@ const ADAPTIVE_PACKING:&str=r#"node_members AS MATERIALIZED(
  assignment AS MATERIALIZED(SELECT __rms_id,page FROM adaptive_assignment WHERE (SELECT ok FROM adaptive_fits)
  UNION ALL SELECT __rms_id,dense_rank() OVER(ORDER BY bucket)-1 AS page FROM baseline_buckets),
  paged AS MATERIALIZED(SELECT w.*,a.page FROM weighted w JOIN assignment a USING(__rms_id)),
+ "#;
+
+// Same complete spatial ownership via fixed-depth window aggregation, no ID joins.
+const ADAPTIVE_WINDOW_PACKING:&str=r#"coordinates AS(SELECT w.*,floor((w.__rms_x-ST_XMin(b.tile))*2::float8/(ST_XMax(b.tile)-ST_XMin(b.tile)))::int cx1,
+ floor((ST_YMax(b.tile)-w.__rms_maxy)*2::float8/(ST_XMax(b.tile)-ST_XMin(b.tile)))::int cy1,
+ floor((w.__rms_maxx-ST_XMin(b.tile))*2::float8/(ST_XMax(b.tile)-ST_XMin(b.tile)))::int maxcx1,
+ floor((ST_YMax(b.tile)-w.__rms_y)*2::float8/(ST_XMax(b.tile)-ST_XMin(b.tile)))::int maxcy1,
+ floor((w.__rms_x-ST_XMin(b.tile))*4::float8/(ST_XMax(b.tile)-ST_XMin(b.tile)))::int cx2,
+ floor((ST_YMax(b.tile)-w.__rms_maxy)*4::float8/(ST_XMax(b.tile)-ST_XMin(b.tile)))::int cy2,
+ floor((w.__rms_maxx-ST_XMin(b.tile))*4::float8/(ST_XMax(b.tile)-ST_XMin(b.tile)))::int maxcx2,
+ floor((ST_YMax(b.tile)-w.__rms_y)*4::float8/(ST_XMax(b.tile)-ST_XMin(b.tile)))::int maxcy2,
+ floor((w.__rms_x-ST_XMin(b.tile))*8::float8/(ST_XMax(b.tile)-ST_XMin(b.tile)))::int cx3,
+ floor((ST_YMax(b.tile)-w.__rms_maxy)*8::float8/(ST_XMax(b.tile)-ST_XMin(b.tile)))::int cy3,
+ floor((w.__rms_maxx-ST_XMin(b.tile))*8::float8/(ST_XMax(b.tile)-ST_XMin(b.tile)))::int maxcx3,
+ floor((ST_YMax(b.tile)-w.__rms_y)*8::float8/(ST_XMax(b.tile)-ST_XMin(b.tile)))::int maxcy3 FROM weighted w CROSS JOIN bounds b),
+ eligibility AS(SELECT coordinates.*,$1+1<=22 AND cx1=maxcx1 AND cy1=maxcy1 AND cx1>=0 AND cy1>=0 AND cx1<2 AND cy1<2 AS valid1,
+ $1+2<=22 AND cx2=maxcx2 AND cy2=maxcy2 AND cx2>=0 AND cy2>=0 AND cx2<4 AND cy2<4 AS valid2,
+ $1+3<=22 AND cx3=maxcx3 AND cy3=maxcy3 AND cx3>=0 AND cy3>=0 AND cx3<8 AND cy3<8 AS valid3 FROM coordinates),
+ density AS(SELECT eligibility.*,sum(__rms_cost) FILTER(WHERE valid1) OVER(PARTITION BY cx1,cy1) cost1,
+ count(*) FILTER(WHERE valid1) OVER(PARTITION BY cx1,cy1) features1,
+ sum(__rms_vertices) FILTER(WHERE valid1) OVER(PARTITION BY cx1,cy1) vertices1,
+ sum(__rms_cost) FILTER(WHERE valid2) OVER(PARTITION BY cx2,cy2) cost2,
+ count(*) FILTER(WHERE valid2) OVER(PARTITION BY cx2,cy2) features2,
+ sum(__rms_vertices) FILTER(WHERE valid2) OVER(PARTITION BY cx2,cy2) vertices2,
+ sum(__rms_cost) FILTER(WHERE valid3) OVER(PARTITION BY cx3,cy3) cost3,
+ count(*) FILTER(WHERE valid3) OVER(PARTITION BY cx3,cy3) features3,
+ sum(__rms_vertices) FILTER(WHERE valid3) OVER(PARTITION BY cx3,cy3) vertices3,
+ sum(__rms_cost) OVER() cost0,
+ count(*) OVER() features0,
+ sum(__rms_vertices) OVER() vertices0 FROM eligibility),
+ owned AS(SELECT density.*,CASE WHEN cost0<=1048576 AND features0<=2048 AND vertices0<=65536 THEN 0
+ WHEN valid1 AND cost1<=1048576 AND features1<=2048 AND vertices1<=65536 THEN 1
+ WHEN valid2 AND cost2<=1048576 AND features2<=2048 AND vertices2<=65536 THEN 2
+ WHEN valid3 AND cost3<=1048576 AND features3<=2048 AND vertices3<=65536 THEN 3
+ WHEN valid3 THEN 3
+ WHEN valid2 THEN 2
+ WHEN valid1 THEN 1 ELSE 0 END depth FROM density),
+ owners AS(SELECT owned.*,CASE depth WHEN 1 THEN cx1 WHEN 2 THEN cx2 WHEN 3 THEN cx3 ELSE 0 END cx,
+ CASE depth WHEN 1 THEN cy1 WHEN 2 THEN cy2 WHEN 3 THEN cy3 ELSE 0 END cy FROM owned),
+ adaptive_buckets AS(SELECT owners.*,
+ GREATEST(COALESCE(sum(__rms_cost) OVER before_feature,0)/1048576,
+ COALESCE(sum(__rms_vertices) OVER before_feature,0)/65536,(row_number() OVER node_order-1)/2048) AS bucket
+ FROM owners
+ WINDOW node_order AS(PARTITION BY depth,cx,cy ORDER BY __rms_x,__rms_y,__rms_id),
+ before_feature AS(node_order ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)),
+ adaptive_assignment AS MATERIALIZED(SELECT adaptive_buckets.*,dense_rank() OVER(ORDER BY depth,cx,cy,bucket)-1 AS page FROM adaptive_buckets),
+ adaptive_fits AS MATERIALIZED(SELECT COALESCE(max(page),-1)<128 AS ok FROM adaptive_assignment),
+ baseline_buckets AS(SELECT adaptive_assignment.*,COALESCE(sum(__rms_cost) OVER(ORDER BY __rms_x,__rms_y,__rms_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0)/1048576 AS baseline_bucket FROM adaptive_assignment WHERE NOT (SELECT ok FROM adaptive_fits)),
+ paged AS MATERIALIZED(SELECT __rms_id,__rms_original,__rms_wkb,__rms_bytes,__rms_sha,__rms_chunks, page /*fields*/ FROM adaptive_assignment WHERE (SELECT ok FROM adaptive_fits)
+ UNION ALL SELECT __rms_id,__rms_original,__rms_wkb,__rms_bytes,__rms_sha,__rms_chunks,dense_rank() OVER(ORDER BY baseline_bucket)-1 AS page /*fields*/ FROM baseline_buckets),
  "#;
