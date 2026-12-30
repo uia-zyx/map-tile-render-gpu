@@ -51,7 +51,14 @@ pub(in crate::server) fn source_zoom_policy(l:&Layer,style:&Style,kind:MvtGeomet
 /// Exactly the regular geometry-only capability used by the runtime; a
 /// homogeneous simple polygon/line emits no shared point/label candidate.
 pub(in crate::server) fn regular_geometry_coverage_supported(style:&Style,kind:MvtGeometryKind,z:u8)->bool{
- matches!(kind,MvtGeometryKind::Polygon|MvtGeometryKind::Line)&&style.mvt_supported(z)
+ // Native solid line casing is a second stroke, not a shared label or
+ // symbol candidate. Evaluate only this paint exception to the public
+ // MapLibre profile; the runtime still uses original query padding,
+ // including casing width, and preserves both actual strokes.
+ let solid_paint=if kind==MvtGeometryKind::Line&&style.casing.is_some(){
+  let mut base=style.clone();base.casing=None;base.mvt_supported(z)
+ }else{style.mvt_supported(z)};
+ matches!(kind,MvtGeometryKind::Polygon|MvtGeometryKind::Line)&&solid_paint
    &&mvt_native_geometry_issues(style,kind).is_empty()&&style.feature_filter.is_none()
    &&style.feature_zoom.is_none()&&!style.civil_symbols_historical
 }
