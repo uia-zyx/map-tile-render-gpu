@@ -1,9 +1,10 @@
 //! Civil map sheets exported from a single saved project snapshot. Native
-//! XYZ composition and global label placement happen before disk-backed
-//! reprojection and print layout. No browser canvas or oversized WMS request.
+//! Atlas shares the in-process WMS single-map rendering core, with bounded
+//! native composition strips before one disk-backed reprojection and print layout.
+//! No browser canvas, internal HTTP round trips or per-tile PNG intermediates.
 use super::{bad, composite, fail, ApiError, ApiResult, Shared};
 use axum::{body::{Body, Bytes},extract::State,http::{header,StatusCode},response::Response,Json};
-use futures_util::{stream, StreamExt};
+use futures_util::stream;
 use map_tile_render_gpu::tile::Tile;
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
@@ -15,7 +16,6 @@ const PYTHON: &str = "/usr/bin/python3";
 const MAX_TILES: u64 = 4096;
 const MAX_SELECTED: usize = 96;
 const MAX_SECONDS: u64 = 1800;
-const MAX_TILE_BYTES: u64 = 512*1024*1024;
 const MAX_OUTPUT_BYTES: u64 = 350*1024*1024;
 static JOB: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
@@ -228,32 +228,14 @@ pub async fn download(State(app):State<Shared>,Json(req):Json<Request>)->ApiResu
     let (ext,mime)=if req.pdf(){("pdf","application/pdf")}else{("png","image/png")};
     let file=temp.path().join(format!("sheet.{ext}"));
     let result=timeout(Duration::from_secs(MAX_SECONDS),async{
-        let [x0,y0,x1,y1]=prepared.native.tile_range;
-        let z=prepared.native.source_zoom;
-        let mut rendered=stream::iter((y0..=y1).flat_map(|y|(x0..=x1).map(move|x|(x,y))))
-            .map(|(x,y)|{
-                let app=&app;let ids=&prepared.active;let opts=&prepared.opts;let dir=temp.path();let gpu=prepared.gpu;let scale=f64::from(req.scale);
-                async move {
-                    let tile=Tile::new(z,x,y).map_err(bad)?;
-                    let img=composite::shared_tile_at_scale(app,tile,ids,opts,gpu,scale).await?;
-                    let data=tokio::task::spawn_blocking(move||super::png(img.as_raw())).await.map_err(|e|fail(e.into()))?.map_err(fail)?;
-                    let len=data.len() as u64;
-                    tokio::fs::write(dir.join(format!("tile-{x}-{y}.png")),data).await.map_err(|e|fail(e.into()))?;
-                    Ok::<u64,ApiError>(len)
-                }
-            }).buffer_unordered(2);
-        let mut bytes=0u64; let mut count=0u64;
-        while let Some(res)=rendered.next().await {
-            bytes=bytes.saturating_add(res?);count+=1;
-            if bytes>MAX_TILE_BYTES{return Err(bad("sheet exceeds temporary tile byte budget"));}
-            if count%100==0{tracing::info!(target: "map_tile_render_gpu::sheets", count,total=prepared.native.tile_count,"sheet rendered tiles");}
-        }
-        drop(rendered);
-        if count!=prepared.native.tile_count{return Err(bad("incomplete sheet render"));}
+        super::wms::render_saved_mosaic(&app,prepared.native.source_zoom,prepared.native.tile_range,&prepared.active,
+            &prepared.opts,prepared.gpu,f64::from(req.scale),temp.path()).await?;
+        let layout_stage=super::observability::Stage::start("atlas_layout_encode");
         let manifest=json!({"plan":prepared.plan,"template":req.template,"title":req.title,
             "attribution":app.attribution,"legend":prepared.legend,"output_format":ext,"legend_page":req.legend_page,
             "source_provenance":source_provenance(&app,&prepared.active),"contours":contours(&app,&prepared.active)});
         invoke("render",&manifest,Some(temp.path()),Duration::from_secs(600)).await?;
+        layout_stage.finish("ok");
         Ok::<(),ApiError>(())
     }).await;
     result.map_err(|_|ApiError(StatusCode::GATEWAY_TIMEOUT,"sheet export exceeded time budget".into()))??;

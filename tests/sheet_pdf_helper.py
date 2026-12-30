@@ -10,6 +10,42 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location("sheet_layout",ROOT/"src/server/api/sheet_layout.py")
 s=importlib.util.module_from_spec(spec);spec.loader.exec_module(s)
 def command(*args):return subprocess.check_output(args,text=True)
+def native_mosaic_parity():
+    """Compare single raw and legacy independent PNG source through real GDAL.
+    The alpha and channel gradients deliberately cross all internal seams."""
+    with tempfile.TemporaryDirectory() as work:
+        prior=os.getcwd();os.chdir(work)
+        try:
+            p=s.native_projection_plan(20908,[8470000.,4800000.,8473200.,4802800.],790,700)
+            a,b,c,d=p["tile_range"]
+            width,height=(c-a+1)*256,(d-b+1)*256
+            mosaic=Image.new("RGBA",(width,height))
+            for y in range(b,d+1):
+                for x in range(a,c+1):
+                    tile=Image.frombytes("RGBA",(256,256),bytes(v for py in range(256) for px in range(256)
+                        for v in ((x+px)%256,(y+py)%256,(px+py)%256,(x+y+px+2*py)%256)))
+                    tile.save(f"tile-{x}-{y}.png")
+                    mosaic.paste(tile,((x-a)*256,(y-b)*256))
+            p["map_rect"]=[0,0,790,700]
+            s.vrt(p)
+            old=gdal.Open("map.tif")
+            before=old.ReadRaster();transform=old.GetGeoTransform();crs=old.GetProjection();old=None
+            os.unlink("map.tif")
+            mosaic_path=Path("mosaic.rgba");mosaic_path.write_bytes(mosaic.tobytes())
+            # No PNGs remain: real single-source warp cannot fall back.
+            for tile in Path(".").glob("tile-*.png"):tile.unlink()
+            s.vrt(p)
+            new=gdal.Open("map.tif")
+            assert new.ReadRaster()==before
+            assert new.GetGeoTransform()==transform and new.GetProjection()==crs
+            new=None
+            # A damaged raw spool is an error, never a partial map.
+            mosaic_path.write_bytes(b"short")
+            try:s.vrt(p)
+            except ValueError as e:assert "length" in str(e)
+            else:raise AssertionError("incomplete raw mosaic accepted")
+            print("PASS single RGBA mosaic equals legacy projected RGBA, including seams and transparency",flush=True)
+        finally:os.chdir(prior)
 def verify(n):
     with tempfile.TemporaryDirectory() as work:
         prior=os.getcwd();os.chdir(work)
@@ -57,5 +93,6 @@ def verify(n):
                         assert sum(min(c)>240 for c in px.getdata())<mw*.05
             print(f"PASS {n}px hybrid PDF, {len(rows)} exact strips, 2 pages, {72*n/p['dpi']:.2f}pt",flush=True)
         finally:os.chdir(prior)
+native_mosaic_parity()
 verify(2000)
 if os.getenv("SHEET_PDF_LARGE")=="1":verify(10000)

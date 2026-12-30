@@ -281,13 +281,24 @@ def vrt(p):
     span=2*ORIGIN/(2**z); res=span/256
     w,h=(x1-x0+1)*256,(y1-y0+1)*256
     parts=[f'<VRTDataset rasterXSize="{w}" rasterYSize="{h}"><SRS>EPSG:3857</SRS><GeoTransform>{-ORIGIN+x0*span},{res},0,{ORIGIN-y0*span},0,{-res}</GeoTransform>']
-    for b,col in enumerate(("Red","Green","Blue","Alpha"),1):
-        parts.append(f'<VRTRasterBand dataType="Byte" band="{b}"><ColorInterp>{col}</ColorInterp>')
-        for y in range(y0,y1+1):
-            for x in range(x0,x1+1):
-                fname=f"tile-{x}-{y}.png"
-                parts.append(f'<SimpleSource><SourceFilename relativeToVRT="1">{fname}</SourceFilename><SourceBand>{b}</SourceBand><SrcRect xOff="0" yOff="0" xSize="256" ySize="256"/><DstRect xOff="{(x-x0)*256}" yOff="{(y-y0)*256}" xSize="256" ySize="256"/></SimpleSource>')
-        parts.append("</VRTRasterBand>")
+    if os.path.isfile("mosaic.rgba"):
+        # The Rust WMS Single/Atlas core writes one byte-exact RGBA source
+        # in bounded strips. Validate its length; never open a partial file
+        # as zero-filled pixels. Fixed private temp path, no operator input.
+        size=w*h*4
+        if not 0<size<=MAX_TILES*256*256*4 or os.path.getsize("mosaic.rgba")!=size:
+            raise ValueError("Invalid native RGBA mosaic length")
+        for b,col in enumerate(("Red","Green","Blue","Alpha"),1):
+            parts.append(f'<VRTRasterBand dataType="Byte" band="{b}" subClass="VRTRawRasterBand"><ColorInterp>{col}</ColorInterp><SourceFilename relativeToVRT="1">mosaic.rgba</SourceFilename><ImageOffset>{b-1}</ImageOffset><PixelOffset>4</PixelOffset><LineOffset>{w*4}</LineOffset></VRTRasterBand>')
+    else:
+        # Legacy fixture format used by independent cartographic parity tests.
+        for b,col in enumerate(("Red","Green","Blue","Alpha"),1):
+            parts.append(f'<VRTRasterBand dataType="Byte" band="{b}"><ColorInterp>{col}</ColorInterp>')
+            for y in range(y0,y1+1):
+                for x in range(x0,x1+1):
+                    fname=f"tile-{x}-{y}.png"
+                    parts.append(f'<SimpleSource><SourceFilename relativeToVRT="1">{fname}</SourceFilename><SourceBand>{b}</SourceBand><SrcRect xOff="0" yOff="0" xSize="256" ySize="256"/><DstRect xOff="{(x-x0)*256}" yOff="{(y-y0)*256}" xSize="256" ySize="256"/></SimpleSource>')
+            parts.append("</VRTRasterBand>")
     parts.append("</VRTDataset>")
     with open("mosaic.vrt","w",encoding="utf-8") as f: f.write("".join(parts))
     _,_,mw,mh=p["map_rect"]
