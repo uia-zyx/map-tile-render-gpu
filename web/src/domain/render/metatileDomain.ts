@@ -1,5 +1,6 @@
 import {translate} from '../../i18n';
-import {renderHttpError,boundedErrorJson,type KnownRenderLayer} from './renderHttpError';
+import {fetchSharedTile} from './sharedTileFetch';
+import {renderHttpError,type KnownRenderLayer} from './renderHttpError';
 import {layerAtZoom,tileScaleDenominator} from '..';
 import type {Layer,Renderer} from '../types';
 import type {SharedComposite} from './sharedComposite';
@@ -111,15 +112,8 @@ export class MetatileGroupLoader<T>{
 }
 const browserOps=(layers:readonly KnownRenderLayer[]):ImageOps<ImageBitmap>=>({
  async load(url,signal,size){
-  let response=await fetch(url,{signal,cache:'no-store'});
-  for(const delay of [200,400,800]){
-   if(response.status!==503)break;
-   const detail=await boundedErrorJson(response.clone()) as {error?:unknown;code?:unknown}|null;
-   if(detail?.code!==undefined||(detail?.error!=='expanded renderer busy; retry'&&detail?.error!=='shared renderer busy; retry'))break;
-   await new Promise(resolve=>setTimeout(resolve,delay));
-   if(signal.aborted)throw abortError();
-   response=await fetch(url,{signal,cache:'no-store'});
-  }
+  const response=await fetchSharedTile(()=>fetch(url,{signal,cache:'no-store'}),signal,()=>true);
+  if(!response)throw abortError();
   if(!response.ok||!response.headers.get('content-type')?.includes('image/png')){
    throw await renderHttpError(response,layers);
   }

@@ -481,9 +481,9 @@ fn classify(req: &Request) -> Option<Work> {
         _ => None,
     }
 }
-fn rejection(work: Work, why: Reject) -> Response {
+fn rejection(work: Work, why: Reject, request_id: u64, queue_wait_ms: f64) -> Response {
     let mut response = match work.protocol {
-        Protocol::Json => (why.status(), Json(json!({"code":why.code(), "error":why.message(), "retryable":true}))).into_response(),
+        Protocol::Json => (why.status(), Json(json!({"code":why.code(), "error":why.message(), "stage":"render_admission", "request_id":request_id, "queue_wait_ms":queue_wait_ms, "retryable":true}))).into_response(),
         Protocol::Wms(v11) => super::wms::exception(if v11 {"1.1.1"} else {"1.3.0"}, "NoApplicableCode", why.message(), why.status()),
         Protocol::Wmts => super::wmts::exception("NoApplicableCode", "REQUEST", why.message(), why.status()),
     };
@@ -498,13 +498,15 @@ pub(crate) async fn guard(State(queue): State<Arc<Admission>>, req: Request, nex
     let lease = match queue.acquire(work.class).await {
         Ok(lease) => lease,
         Err(why) => {
+            let request_id = super::observability::request_id();
+            let queue_wait_ms = super::observability::milliseconds(start.elapsed());
             if why==Reject::PrefetchBusy{
-                tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),class=work.class.name(),outcome=why.code(),"render_prefetch_skipped");
+                tracing::debug!(target:super::observability::TARGET,request_id,class=work.class.name(),outcome=why.code(),"render_prefetch_skipped");
             }else{
-                tracing::warn!(target: super::observability::TARGET, request_id=super::observability::request_id(),
-                    class=work.class.name(), outcome=why.code(), queue_wait_ms=super::observability::milliseconds(start.elapsed()), "render_rejected");
+                tracing::warn!(target: super::observability::TARGET, request_id,
+                    class=work.class.name(), outcome=why.code(), queue_wait_ms, "render_rejected");
             }
-            return rejection(work, why);
+            return rejection(work, why, request_id, queue_wait_ms);
         }
     };
     // Once admitted, do not pretend cancellation stopped native GPU/GDAL or
