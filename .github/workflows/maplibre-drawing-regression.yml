@@ -1,0 +1,20 @@
+name: Actual MapLibre drawing regression
+on:
+  push:
+    branches: ['validation/tegola-project-compiler-maplibre-drawing-*']
+permissions:
+  contents: read
+jobs:
+  drawing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - run: npm ci --prefix web && npm run build --prefix web
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin python3-gdal libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 python3-pil libsqlite3-0
+      - run: cargo build --locked
+      - run: CHROME_PATH="$GITHUB_WORKSPACE/tests/chromium_webgl.sh" /usr/bin/python3 tests/drawings_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/actual-drawing"

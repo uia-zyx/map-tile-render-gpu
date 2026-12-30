@@ -108,9 +108,9 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
   drawingData.current=geom?feature(geom):empty();overlay(SKETCH,drawingData.current);
  };
  const clearDrawing=()=>{points.current=[];drawingData.current=empty();overlay(SKETCH,drawingData.current);};
- const finishDrawing=()=>{const p=callbacks.current,geom=p.drawing?drawingGeometry(p.drawing,p.drawTool??'free',points.current):null;clearDrawing();if(geom)p.onDraw?.(geom);else p.onDrawInvalid?.();};
+ const finishDrawing=()=>{const p=callbacks.current,geom=p.drawing?drawingGeometry(p.drawing,p.drawTool??'free',points.current):null;window.dispatchEvent(new CustomEvent('rms-drawing-debug',{detail:{event:'finish',tool:p.drawTool,points:[...points.current],geom:geom?.type,coordinates:geom?.type==='LineString'?geom.coordinates.length:null}}));clearDrawing();if(geom)p.onDraw?.(geom);else p.onDrawInvalid?.();};
  const addDrawPoint=(ev:MapMouseEvent)=>{const p=callbacks.current;if(!p.drawing||p.selecting)return;
-  const point=asLngLat(ev.lngLat.wrap().toArray()),last=points.current.at(-1),tool=p.drawTool??'free';
+  const point=asLngLat(ev.lngLat.wrap().toArray()),last=points.current.at(-1),tool=p.drawTool??'free';window.dispatchEvent(new CustomEvent('rms-drawing-debug',{detail:{event:'click',tool,point,raw:ev.lngLat.toArray(),current:[...points.current]}}));
   if(!point.every(Number.isFinite)||Math.abs(point[1])>85.05112878)return;
   if(!last||Math.hypot(last[0]-point[0],last[1]-point[1])>1e-10)points.current.push(point);
   if(p.drawing==='point'||tool!=='free'&&points.current.length>=shapePointCount(tool))finishDrawing();else sketch();
@@ -192,7 +192,6 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
     const eligible=shared&&!previewBinding&&!groupLoader&&!props.vector&&!compositeIsDraft(props.shared);
     const prefetch=eligible?new DirectionalPrefetch({
      ready:()=>{const p=callbacks.current;return !disposed&&pending.size===0&&counters.current.loading===0&&!p.loading&&!p.selecting&&!p.drawing&&!p.inspect&&p.diagnosticFreshEpoch!==p.refreshEpoch&&document.visibilityState==='visible'&&!m.isMoving()&&!(navigator as Navigator&{connection?:{saveData?:boolean}}).connection?.saveData;},
-     trace:(event,state)=>{const p=callbacks.current;window.dispatchEvent(new CustomEvent('rms-prefetch-debug',{detail:{event,state,pending:pending.size,loading:counters.current.loading,appLoading:p.loading,selecting:!!p.selecting,drawing:!!p.drawing,inspect:!!p.inspect,fresh:p.diagnosticFreshEpoch===p.refreshEpoch,moving:m.isMoving(),visibility:document.visibilityState,disposed}}));},
      request:async(coord,signal)=>{const headers:Record<string,string>={'X-Map-Prefetch':'1'};if(l.body)headers['Content-Type']='application/json';const response=await fetch(tileTemplateUrl(l.url,coord),{signal,headers,cache:'no-store',...(l.body?{method:'POST',body:l.body}:{})});const ok=response.ok&&response.headers.get('content-type')?.includes('image/png')&&response.headers.get('x-map-partial')!=='true';try{await response.body?.cancel();}catch{}return !!ok;}
     },l.min_zoom,l.max_zoom):null;
     prefetch?.reset(viewport());

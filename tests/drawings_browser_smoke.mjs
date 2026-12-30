@@ -23,7 +23,7 @@ const profile=await mkdtemp(join(tmpdir(),'studio-guide-chrome-'));
 const child=spawn(chrome,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--no-first-run','--no-default-browser-check','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe']});
 let stderr='';
 child.stderr.on('data',data=>{stderr=(stderr+data.toString()).slice(-8000);});
-let socket;
+let socket,drawDiagnostic;
 try{
  const port=await waitFor(async()=>{
   if(child.exitCode!==null)throw Error('Chromium exited '+child.exitCode);
@@ -71,7 +71,9 @@ try{
   const image=await send('Page.captureScreenshot',{format:'png'});
   await writeFile(join(output,name+'.png'),Buffer.from(image.data,'base64'));
  }
- await send('Page.enable');await send('Runtime.enable');
+ await send('Page.enable');await send('Runtime.enable');await send('Network.enable');
+ await send('Page.addScriptToEvaluateOnNewDocument',{source:`window.__drawTrace=[];window.addEventListener('rms-drawing-debug',e=>window.__drawTrace.push(e.detail));window.addEventListener('click',e=>window.__drawTrace.push({event:'dom-click',x:e.clientX,y:e.clientY,target:e.target?.className?.baseVal??e.target?.className}),true);`});
+ drawDiagnostic=()=>evaluate('({trace:window.__drawTrace,coords:document.querySelector("#coords")?.innerText,zoom:document.querySelector("#zoomLabel")?.innerText,body:document.body.innerText.slice(-6000)})');
  await viewport(1440,900);
  if(process.argv[4]==='hybrid'){
   await navigate('/studio?project=hybrid-browser&lang=ru');
@@ -153,6 +155,7 @@ try{
  assert.equal(await revision(arcId),0,'collinear arc never reaches storage');
  await openShapes(['arc']);await click('[data-drawing-tool="arc"]');await until(present(cancelButton),'valid arc active');
  await drawAt([[.43,.57],[.54,.41],[.65,.57]]);
+ console.log('ARC ACTUAL CONTROL TRACE',JSON.stringify(await drawDiagnostic()));
  await waitFor(async()=>await revision(arcId)===1,'native arc persisted');
  await until(enabled(menu),'arc saved');
  await screenshot('drawing-arc-actual');
@@ -183,9 +186,9 @@ try{
  assert.equal(await evaluate('location.search.includes("workspace=")'),false);
  assert.deepEqual(exceptions,[]);
  console.log('DRAWING SHAPES BROWSER PASS: compatible icon-only flyouts, Escape, collinear arc rejection, actual pointer persisted arc + circle/ellipse/box/rotated box/hexagon.');
- console.log('DRAWING BROWSER PASS: on-map create, actual OpenLayers pointer event and persisted native drawing, no tab navigation');
+ console.log('DRAWING BROWSER PASS: on-map create, actual MapLibre pointer event and persisted native drawing, no tab navigation');
  }
-} finally {
+} catch(e){if(drawDiagnostic)try{console.error('DRAWING ACTUAL DIAGNOSTIC',JSON.stringify(await drawDiagnostic()));}catch{}throw e;} finally {
  if(socket)socket.close();
  child.kill('SIGTERM');
  await delay(350);

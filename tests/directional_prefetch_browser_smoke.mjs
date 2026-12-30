@@ -30,7 +30,7 @@ try{
  const evaluate=async expression=>{const r=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description??r.exceptionDetails.text);return r.result.value;};
  await send('Page.enable');await send('Runtime.enable');
  await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
- await send('Page.addScriptToEvaluateOnNewDocument',{source:`window.__tiles=[];window.__prefetchTrace=[];window.addEventListener('rms-prefetch-debug',e=>{window.__prefetchTrace.push({...e.detail,time:performance.now()});if(window.__prefetchTrace.length>500)window.__prefetchTrace.shift();});window.__holdNextSpec=false;const nativeFetch=window.fetch;window.fetch=async function(input,init){
+ await send('Page.addScriptToEvaluateOnNewDocument',{source:`window.__tiles=[];window.__holdNextSpec=false;const nativeFetch=window.fetch;window.fetch=async function(input,init){
   if(!String(input).includes('/composite/'))return nativeFetch.apply(this,arguments);
   const entry={url:String(input),body:init?.body??null,prefetch:new Headers(init?.headers).get('x-map-prefetch')==='1',start:performance.now()};
   window.__tiles.push(entry);if(entry.prefetch&&window.__holdNextSpec){window.__holdNextSpec=false;entry.held=true;init.signal?.addEventListener('abort',()=>entry.aborted=true,{once:true});}
@@ -47,7 +47,7 @@ try{
  let first=await events();assert.ok(first.some(x=>!x.prefetch&&x.status===200));
  assert.ok(first.filter(x=>x.prefetch).length<=5,'bounded initialization after visible completion');
  for(const spec of first.filter(x=>x.prefetch))assert.ok(!first.some(v=>!v.prefetch&&v.start<spec.start&&(v.end??Infinity)>spec.start),'cold visible requests always precede speculation');
- diagnostic=()=>evaluate('({coords:document.querySelector("#coords")?.innerText,zoom:document.querySelector("#zoomLabel")?.innerText,status:document.querySelector("#tileStatus")?.innerText,hold:window.__holdNextSpec,trace:window.__prefetchTrace.slice(-100),tiles:window.__tiles.slice(-50)})');
+ diagnostic=()=>evaluate('({coords:document.querySelector("#coords")?.innerText,zoom:document.querySelector("#zoomLabel")?.innerText,status:document.querySelector("#tileStatus")?.innerText,hold:window.__holdNextSpec,tiles:window.__tiles.slice(-50)})');
  const drag=async delta=>{
   const r=await evaluate(`(()=>{const r=document.querySelector("#map").getBoundingClientRect();return {x:r.x+r.width*${delta>0?".35":".65"},y:r.y+r.height*.5,width:r.width};})()`);
   assert.ok(r.width>420,'map canvas width');
@@ -93,7 +93,7 @@ try{
  // speculative requests: wait out that real expiry before testing cancellation.
  await sleep(10500);await wait(idle,'recent-key expiry idle');
  await evaluate('window.__holdNextSpec=true');const beforeCancel=(await events()).length;
- console.log('PREFETCH BEFORE HOLD',JSON.stringify(await diagnostic()));await drag(300);console.log('PREFETCH AFTER HOLD DRAG',JSON.stringify(await diagnostic()));const held=await wait(async()=>{const e=await events();return e.slice(beforeCancel).find(v=>v.held&&v.end===undefined);},'unsettled speculative request');
+ await drag(300);const held=await wait(async()=>{const e=await events();return e.slice(beforeCancel).find(v=>v.held&&v.end===undefined);},'unsettled speculative request');
  await drag(-300);
  await wait(async()=>{const e=await events();return e.find(v=>v.held&&v.start===held.start&&v.aborted&&v.status==='cancel');},'visible pan aborts speculation');
  await sleep(3500);await wait(idle,'canceled pan settled');

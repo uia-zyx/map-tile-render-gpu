@@ -63,7 +63,7 @@ export function intentTiles(old:PrefetchView|null,next:PrefetchView,minZoom=8,ma
  if(focal)out.splice(pan?1:0,0,focal);
  return out;
 }
-type Driver={ready:()=>boolean;trace?:(event:string,state:unknown)=>void;request:(tile:PrefetchTile,signal:AbortSignal)=>Promise<boolean>};
+type Driver={ready:()=>boolean;request:(tile:PrefetchTile,signal:AbortSignal)=>Promise<boolean>};
 export class DirectionalPrefetch{
  private last:PrefetchView|null=null;
  private queue:PrefetchTile[]=[];
@@ -77,7 +77,6 @@ export class DirectionalPrefetch{
  private visibleZooms=new Set<number>();
  private disposed=false;
  constructor(private readonly driver:Driver,private readonly minZoom=8,private readonly maxZoom=22){}
- private trace(event:string){this.driver.trace?.(event,{queue:this.queue.map(key),zoom:this.last?.z,center:this.last?.center,active:!!this.active,blocked:this.blocked,visible:this.visible,visibleZooms:[...this.visibleZooms],ready:this.driver.ready()});}
  private cancel(){
   if(this.timer!==null){clearTimeout(this.timer);this.timer=null;}
   if(this.deadline!==null){clearTimeout(this.deadline);this.deadline=null;}
@@ -90,7 +89,7 @@ export class DirectionalPrefetch{
  }
  private known(tile:PrefetchTile){const t=this.recent.get(key(tile));return t!==undefined&&Date.now()-t<RECENT_MS;}
  /** Called before pan/zoom begins; old successful keys remain safe hints only. */
- pause(){this.cancel();this.queue=[];this.trace('pause');}
+ pause(){this.cancel();this.queue=[];}
  /** New saved style, refresh or source identity: never reuse old hints. */
  reset(view:PrefetchView|null=null){this.pause();this.recent.clear();this.last=view;this.blocked=false;this.visible=false;this.initial=true;this.visibleZooms.clear();
   if(view)this.queue=intentTiles(null,view,this.minZoom,this.maxZoom);}
@@ -100,24 +99,24 @@ export class DirectionalPrefetch{
   if(old&&old.z!==view.z)this.visible=this.visibleZooms.has(view.z);
   if(old&&(old.z!==view.z||Math.hypot(view.center[0]-old.center[0],view.center[1]-old.center[1])>2*HALF/2**view.z*.125))this.initial=false;
   if(!this.blocked)this.queue=intentTiles(old,view,this.minZoom,this.maxZoom).filter(t=>!this.known(t));
-  this.trace('moved');this.wake();
+  this.wake();
  }
  /** Any visible request immediately interrupts an active speculative lane. */
- visibleStarted(){this.cancel();this.trace('visibleStarted');}
+ visibleStarted(){this.cancel();}
  visibleDone(tile:PrefetchTile,success:boolean){
   if(!success){this.failVisible();return;}
-  this.visibleZooms.add(tile[0]);if(!this.last||tile[0]===this.last.z)this.visible=true;this.remember(tile);this.trace('visibleDone');this.wake();
+  this.visibleZooms.add(tile[0]);if(!this.last||tile[0]===this.last.z)this.visible=true;this.remember(tile);this.wake();
  }
  /** Do not speculate from an incomplete/failed source generation. */
- failVisible(){this.blocked=true;this.pause();this.trace('failVisible');}
+ failVisible(){this.blocked=true;this.pause();}
  dispose(){this.disposed=true;this.pause();this.recent.clear();}
  private wake(){
-  this.trace('wake');
+  
   if(this.disposed||this.blocked||!this.visible||!this.driver.ready()||this.timer!==null||this.active||!this.queue.length)return;
   this.timer=setTimeout(()=>{this.timer=null;void this.run();},this.initial?INITIAL_IDLE_MS:IDLE_MS);
  }
  private async run(){
-  this.trace('run');
+  
   if(this.disposed||this.blocked||!this.driver.ready()||this.active)return;
   let tile=this.queue.shift();
   while(tile&&this.known(tile))tile=this.queue.shift();
