@@ -1,6 +1,6 @@
 /** A normalized SQL-WHERE editor draft only. Server parses and validates it;
  * text is never interpolated into a database query or persisted as executable SQL. */
-import {restoreFilter} from './filterDomain';
+import {restoreFilter,buildFilter} from './filterDomain';
 import type {ProjectDraft,ProjectNode} from '../types';
 import {flatNodes,querySourceForParent} from '../project/projectEditDomain';
 const quote=(v:string)=>'"'+v.replace(/"/g,'""')+'"';
@@ -26,4 +26,23 @@ export function manualAlias(node:ProjectNode|undefined,draft:ProjectDraft):strin
  if(node.kind==='layer')return node.source_id;
  const entry=flatNodes(draft.nodes).find(f=>f.node.id===node.id);
  return node.query_source_id??querySourceForParent(draft.nodes,entry?.parent??null);
+}
+
+/** Actual private SQL-WHERE contract. Byte bounds match the backend. */
+export const MANUAL_SQL_MAX_BYTES=8192;
+export const manualSqlBytes=(text:string)=>new TextEncoder().encode(text).length;
+export const quotedManualColumn=(column:string)=>quote(column);
+export type ManualQueryResult={filter:unknown;template:{sql:string};executed:false;geometry_column?:string};
+export function validatedManualResult(raw:unknown,columns:import('./filterDomain').FilterColumn[],geometryColumn?:string):ManualQueryResult{
+ if(!raw||typeof raw!=='object')throw Error('SQL-WHERE не прошёл проверку.');
+ const r=raw as Record<string,unknown>,template=r.template as Record<string,unknown>|null;
+ if(r.executed!==false||!template||typeof template.sql!=='string'||!Object.prototype.hasOwnProperty.call(r,'filter'))throw Error('SQL-WHERE не прошёл проверку.');
+ if(geometryColumn&&r.geometry_column!==geometryColumn)throw Error('Схема источника изменилась. Обновите метаданные.');
+ if(r.filter!==null){
+  // Validate the returned typed predicate against the actual discovered
+  // columns; preserve the authoritative server result, not a coerced copy.
+  const typed=restoreFilter(r.filter);
+  buildFilter(typed,columns);
+ }
+ return {filter:r.filter,template:{sql:template.sql},executed:false,...(typeof r.geometry_column==='string'?{geometry_column:r.geometry_column}:{})};
 }

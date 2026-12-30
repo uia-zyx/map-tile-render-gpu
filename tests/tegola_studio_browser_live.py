@@ -112,7 +112,24 @@ def run():
                     assert not any('/tegola/activate' in u for u in requests[before:])
                     assert not get(base,blocked+'/tegola/status')['selected']
                     assert get(base,blocked)['revision']==saved['revision'] and get(base,blocked)['active']==saved['active']
+                    # The exact real compiler reason is retained and linked
+                    # to the editable layer; no project revision is changed.
+                    plan=page.locator('.tegola-map-preparation .tegola-plan')
+                    assert plan.count()==1
+                    diagnostic=plan.get_by_text('Ошибки подготовки',exact=False)
+                    if diagnostic.count()==0:diagnostic=plan.get_by_text('Точность PNG',exact=False)
+                    diagnostic.first.click()
+                    blocked_leaf=leaf(draft['nodes'])
+                    reason_button=plan.get_by_role('button',name='Открыть слой на карте '+blocked_leaf['title'],exact=True)
+                    reason_button.wait_for()
                     page.screenshot(path=str(OUT/'tegola-native-blocker.png'))
+                    reason_button.first.click()
+                    inspector=page.locator('#studio-dock-right .selected-title h2')
+                    inspector.wait_for()
+                    assert inspector.inner_text()==blocked_leaf['title']
+                    assert page.locator('[data-node-id="'+blocked_leaf['id']+'"].selected').count()==1
+                    assert get(base,blocked)['revision']==saved['revision'] and get(base,blocked)['active']==saved['active']
+                    page.screenshot(path=str(OUT/'tegola-native-blocker-inspector.png'))
                     assert not errors,errors
                     print('TEGOLA_STUDIO_ACTUAL_PASS root project CTA, intentional selection automatic preparation, one-click map preparation, rich PNG preserved, blocked native no activation, desktop/mobile real raw PBF')
                     browser.close()
