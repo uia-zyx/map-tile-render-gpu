@@ -201,7 +201,7 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  let data=source["data_revision"].as_str().context("missing data revision")?;
  ensure!(active["project"]==project&&active["data_revision"]==data&&bindings["map"]==map&&bindings["style_revision"]==old&&manifest["map"]==map,"binding identity mismatch");
  let mut groups=BTreeMap::new();for v in source["layers"].as_array().context("missing source layers")?{
- let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?,members:v.get("members").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),measured:v["native_line_measures"]==true,exact_points:v["native_point_coordinates"]==NATIVE_POINT_COORDINATE_ENCODING,point_domain:v.get("native_point_domain").map(|p|serde_json::from_value(p.clone())).transpose()?,visibility:v.get("source_visibility").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),original_geometry_type:v.get("original_geometry_type").and_then(Value::as_str).map(str::to_owned)};groups.insert(g.id.clone(),g);
+ let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?,members:v.get("members").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),measured:v["native_line_measures"]==true,exact_points:v["native_point_coordinates"]==NATIVE_POINT_COORDINATE_ENCODING,point_domain:v.get("native_point_domain").map(|p|serde_json::from_value(p.clone())).transpose()?,visibility:v.get("source_visibility").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),original_geometry_type:v.get("original_geometry_type").and_then(Value::as_str).map(str::to_owned),original_geometry_max_bytes:rebind_original_geometry_max_bytes(v)?};groups.insert(g.id.clone(),g);
  }
  let mut leaves=BTreeMap::new();let mut paint=vec![];let mut unsupported=vec![];let mut fidelity=vec![];let policy=public_fields()?;let mut all_managed=true;
  for (idx,l) in app.layers.iter().enumerate(){
@@ -255,6 +255,26 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  publish(project,&req,&bundle)?;
  ensure!(read_pointer(&pointer)?.as_deref()==Some(raw.as_slice()),"active pointer changed during paint rebind");
  active["style_revision"]=json!(rev);replace_pointer(&pointer,&serde_json::to_vec(&active)?)?;Ok(true)
+}
+// Old immutable manifests omit the field; preserve omission during repaint.
+// A new source compile uses the explicit bounded 1 MiB profile.
+fn rebind_original_geometry_max_bytes(layer:&Value)->Result<Option<usize>>{
+ match layer.get("native_original_wkb_max_bytes"){
+  None=>Ok(None),
+  Some(v) if layer["native_original_wkb_encoding"]=="rmsw1"&&layer["original_geometry_type"].is_string()&&v.as_u64()==Some(ORIGINAL_WKB_MAX_BYTES as u64)=>Ok(Some(ORIGINAL_WKB_MAX_BYTES)),
+  _=>bail!("invalid original geometry maximum feature admission"),
+ }
+}
+#[cfg(test)]
+#[test]
+fn original_geometry_feature_admission_is_immutable_on_rebind(){
+ let mut layer=json!({"native_original_wkb_encoding":"rmsw1","original_geometry_type":"MultiPolygon"});
+ assert_eq!(rebind_original_geometry_max_bytes(&layer).unwrap(),None);
+ layer["native_original_wkb_max_bytes"]=json!(ORIGINAL_WKB_MAX_BYTES);
+ assert_eq!(rebind_original_geometry_max_bytes(&layer).unwrap(),Some(1048576));
+ layer["native_original_wkb_max_bytes"]=json!(2097152);
+ assert!(rebind_original_geometry_max_bytes(&layer).is_err());
+ assert!(rebind_original_geometry_max_bytes(&json!({"native_original_wkb_max_bytes":1048576})).is_err());
 }
 fn rebind_decoded_layer_allowance(source:&Value,all_managed:bool)->Option<usize>{
  let previous=source["consumer_limits"]["decoded_layer_bytes"].as_u64()?;

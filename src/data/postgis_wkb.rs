@@ -119,7 +119,10 @@ use std::collections::BTreeMap;
 pub const ORIGINAL_WKB_FIELD:&str="__rms_full_geometry";
 const CHUNK_BYTES:usize=1400;
 const HEADER_BYTES:usize=60;
-const MAX_FEATURE_WKB:usize=65536;
+pub(crate) const LEGACY_ORIGINAL_FEATURE_WKB:usize=65536;
+/// One complete feature may consume at most the original 8 MiB decoded
+/// admission (8x its WKB); aggregate, wire and vertex limits stay unchanged.
+pub(crate) const MAX_ORIGINAL_FEATURE_WKB:usize=8*1024*1024/8;
 fn decode_exact(bytes:&[u8])->Result<(Geometry,usize,usize)>{
     let mut d=Decoder{bytes,at:0,vertices:0,components:0,preserve_precision:true};
     let geometry=Geometry::new(d.shape(1)?);ensure!(d.at==bytes.len(),"WKB trailing bytes");Ok((geometry,d.vertices,d.components))
@@ -135,8 +138,8 @@ fn bbox_min(g:&Geometry)->[f64;2]{
         Value::GeometryCollection(_)=>{},
     }lo
 }
-pub(crate) fn assemble_original_packets(anchor:Tile,rows:Vec<geojson::Feature>,packet_estimate:usize,limit:usize,kind:Option<MvtGeometryKind>,exact:bool,mut admit:impl FnMut(usize)->Result<()>)->Result<(geojson::GeoJson,usize)>{
-    ensure!(packet_estimate<=limit&&limit<=MAX_PROJECT_DECODED_BYTES,"original packet admission exceeded");
+pub(crate) fn assemble_original_packets(anchor:Tile,rows:Vec<geojson::Feature>,packet_estimate:usize,limit:usize,kind:Option<MvtGeometryKind>,feature_limit:usize,exact:bool,mut admit:impl FnMut(usize)->Result<()>)->Result<(geojson::GeoJson,usize)>{
+    ensure!(packet_estimate<=limit&&limit<=MAX_PROJECT_DECODED_BYTES&&matches!(feature_limit,LEGACY_ORIGINAL_FEATURE_WKB|MAX_ORIGINAL_FEATURE_WKB),"original packet admission exceeded");
     let n=(1u64<<anchor.z)as f64;let x=(anchor.x as f64+0.5)/n;let y=(anchor.y as f64+0.5)/n;
     let marker=Value::Point(vec![x*360.-180.,(std::f64::consts::PI*(1.-2.*y)).sinh().atan().to_degrees()]);
     let mut estimated=packet_estimate;let mut groups:BTreeMap<[u8;16],PacketGroup>=BTreeMap::new();
@@ -152,7 +155,7 @@ pub(crate) fn assemble_original_packets(anchor:Tile,rows:Vec<geojson::Feature>,p
         let count=u32::from_be_bytes(raw[20..24].try_into().unwrap())as usize;
         let total=u32::from_be_bytes(raw[24..28].try_into().unwrap())as usize;
         let sha:[u8;32]=raw[28..60].try_into().unwrap();
-        ensure!((1..=MAX_FEATURE_WKB).contains(&total)&&count==total.div_ceil(CHUNK_BYTES)&&seq<count,"invalid original geometry packet bounds");
+        ensure!((1..=feature_limit).contains(&total)&&count==total.div_ceil(CHUNK_BYTES)&&seq<count,"invalid original geometry packet bounds");
         let payload=&raw[HEADER_BYTES..];
         ensure!(payload.len()==CHUNK_BYTES.min(total-seq*CHUNK_BYTES),"invalid original geometry chunk length");
         ensure!(seq==0||props.is_empty(),"original geometry attributes outside first packet");
@@ -255,7 +258,7 @@ mod original_packet_proof{
         let geojson::GeoJson::FeatureCollection(fc)=decoded.into_layers().pop().unwrap().into_json()else{anyhow::bail!("expected original packet collection")};
         Ok((fc.features,estimate))
     }
-    fn assemble(anchor:Tile,rows:Vec<geojson::Feature>,packet_estimate:usize,limit:usize,exact:bool)->Result<geojson::GeoJson>{let (mut json,_)=assemble_original_packets(anchor,rows,packet_estimate,limit,None,exact,|_|Ok(()))?;if let geojson::GeoJson::FeatureCollection(fc)=&mut json{for feature in &mut fc.features{feature.properties.as_mut().unwrap().entry("nullable").or_insert(Json::Null);}}Ok(json)}
+    fn assemble(anchor:Tile,rows:Vec<geojson::Feature>,packet_estimate:usize,limit:usize,exact:bool)->Result<geojson::GeoJson>{let (mut json,_)=assemble_original_packets(anchor,rows,packet_estimate,limit,None,LEGACY_ORIGINAL_FEATURE_WKB,exact,|_|Ok(()))?;if let geojson::GeoJson::FeatureCollection(fc)=&mut json{for feature in &mut fc.features{feature.properties.as_mut().unwrap().entry("nullable").or_insert(Json::Null);}}Ok(json)}
     #[test]
     fn actual_postgis_original_packets_match_native_full_geometry_and_reject_incomplete()->Result<()>{
         let anchor=Tile::new(14,5000,5000)?;
