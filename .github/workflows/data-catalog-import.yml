@@ -115,11 +115,14 @@ jobs:
           docker build -t rms-file-importer-ci -f examples/import/Dockerfile examples
           docker run --rm --network none --user "$(id -u):$(id -g)" -v "$root:/fixture" -v "$PWD/tests/vector_files_tegola_live.py:/proof.py:ro" --entrypoint /usr/bin/python3 rms-file-importer-ci /proof.py fixture /fixture
           importer=(docker run --rm --network "$net" --read-only --tmpfs /tmp:size=256m,mode=1777 --user "$(id -u):$(id -g)" -v "$root:/fixture" -v "$PWD/examples/import/vector_import.py:/app/vector_import.py:ro" -v "$PWD/src/project:/vector-adapters:ro" -e HOME=/tmp -e RMS_VECTOR_ADAPTER_DIR=/vector-adapters -e PGHOST=files-db -e PGPORT=5432 -e PGDATABASE=map_files -e PGUSER=map_vector_writer -e PGPASSWORD="$writer" --entrypoint /usr/bin/python3 rms-file-importer-ci /app/vector_import.py --input /fixture/survey.zip --input /fixture/sites.gpkg --input /fixture/rivers.fgb)
+          echo "Discover actual mounted vector files"
           "${importer[@]}" > "$root/discovery.json"
           python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); assert not v["executed"] and {x["name"] for x in v["layers"]}=={"parks","sites","rivers"}' "$root/discovery.json"
           mapfile -t requested < <(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); print("\n".join(x["id"]+":"+f["column"] for x in v["layers"] for f in x["fields"]))' "$root/discovery.json")
           exposed=(); for f in "${requested[@]}"; do exposed+=(--expose "$f"); done
+          echo "Publish actual immutable PostGIS catalog with restricted writer"
           "${importer[@]}" --execute --bundle-dir /fixture/bundle "${exposed[@]}" > "$root/result.json"
+          echo "Verify identical import reuses existing revision"
           "${importer[@]}" --execute "${exposed[@]}" > "$root/repeated.json"
           cmp "$root/result.json" "$root/repeated.json"
           external=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["environment"]["MAP_TEGOLA_EXTERNAL_REVISIONS_JSON"])' "$root/result.json")

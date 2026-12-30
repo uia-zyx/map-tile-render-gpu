@@ -14,6 +14,7 @@ import resource
 import subprocess
 import sys
 import tempfile
+import traceback
 
 MAX_INPUT = 32 * 1024 * 1024
 MAX_TOTAL = 128 * 1024 * 1024
@@ -40,7 +41,11 @@ def digest(value):
 def local_adapters():
     # The source tree (or a read-only mount of its exact adapter directory)
     # supplies the same file validation used by the HTTP upload route.
-    home = pathlib.Path(os.environ.get("RMS_VECTOR_ADAPTER_DIR", pathlib.Path(__file__).resolve().parents[2] / "src/project"))
+    configured = os.environ.get("RMS_VECTOR_ADAPTER_DIR")
+    # The container mounts this module at /app/vector_import.py, where a
+    # source-tree parent[2] does not exist. Do not evaluate that default when
+    # an explicit trusted adapter mount is configured.
+    home = pathlib.Path(configured) if configured else pathlib.Path(__file__).resolve().parents[2] / "src/project"
     spec = importlib.util.spec_from_file_location("rms_vector_file", home / "vector_file.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -374,5 +379,12 @@ if __name__=="__main__":
         if isinstance(error,ValueError) and type(error) is ValueError:
             print("Vector import refused: "+str(error),file=sys.stderr)
         else:
-            print("Vector import refused: "+type(error).__name__,file=sys.stderr)
+            # Only fixed implementation function names and line numbers,
+            # never native exception messages, source values or DSNs.
+            frames=[f for f in traceback.extract_tb(error.__traceback__)
+                    if pathlib.Path(f.filename).name in {"vector_import.py","vector_file.py","gpkg_inspect.py"}]
+            where=(" ("+frames[-1].name+":"+str(frames[-1].lineno)+")") if frames else ""
+            pgcode=getattr(error,"pgcode",None)
+            state=(" SQLSTATE "+pgcode) if isinstance(pgcode,str) and re.fullmatch(r"[A-Z0-9]{5}",pgcode) else ""
+            print("Vector import refused: "+type(error).__name__+state+where,file=sys.stderr)
         sys.exit(2)
