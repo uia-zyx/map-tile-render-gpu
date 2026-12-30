@@ -61,7 +61,7 @@ impl CacheFault{
               "Tegola physical source visibility excludes overlay anchor; recompile required"=>("source_visibility_changed",Style),
               "unknown requested MVT source membership"|"missing membership field"|"invalid, unknown or duplicate MVT membership token"=>("membership_invalid",InvalidData),
               "Tegola publication proof mismatch"|"Tegola publication proof without tile"|"Tegola published tile digest mismatch"|"Tegola pending digest mismatch"|"Tegola committed bytes differ from validated staging"=>("cache_proof_mismatch",InvalidData),
-              "Tegola native cache workers busy"|"Tegola cold cache queue busy"|"Tegola cold cache queue full"=>("native_or_cold_queue",Busy),
+              "Tegola native cache workers busy"|"Tegola cold cache queue busy"|"Tegola cold cache queue full"|"Tegola dense decode admission busy"=>("native_or_cold_queue",Busy),
               "Tegola IPC request timed out"=>("ipc_timeout",Busy),
               "offline/speculative Tegola parent is not ready"=>("ready_cache_missing",Unavailable),
               "Tegola IPC path is not a local socket"=>("ipc_unavailable",Unavailable),
@@ -101,7 +101,7 @@ fn key(map:&str,t:Tile)->String{format!("{map}/{}/{}/{}",t.z,t.x,t.y)}
 pub const MAX_PROJECT_GROUPS:usize=24;
 #[derive(Clone,Debug)]
 pub struct TegolaProjectCache{
-    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,group_layout:bool,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,measured_layers:BTreeSet<String>,compact_measured_layers:BTreeSet<String>,exact_point_layers:BTreeSet<String>,member_contracts:BTreeMap<String,BTreeMap<String,Option<crate::catalog::FilterExpr>>>,
+    root:PathBuf,socket:PathBuf,map:String,project:String,data_revision:String,cap:u8,group_layout:bool,decoded_layer_allowance:usize,specs:Vec<ProjectMvtLayerSpec>,native_projections:BTreeMap<String,NativeMvtProjection>,measured_layers:BTreeSet<String>,compact_measured_layers:BTreeSet<String>,exact_point_layers:BTreeSet<String>,member_contracts:BTreeMap<String,BTreeMap<String,Option<crate::catalog::FilterExpr>>>,
     visibility:BTreeMap<String,BTreeMap<String,u32>>,
 }
 #[derive(Clone,Debug,Deserialize,PartialEq,Eq)]
@@ -159,7 +159,7 @@ impl TegolaProjectCache{
             ensure!(cap>=14&&policy.as_object().is_some_and(|p|p.len()==3)&&policy["logical_region_zoom"].as_u64()==Some(14)&&policy["physical_maxzoom"].as_u64()==Some(u64::from(cap))&&policy["addressing"].as_str()==Some("sparse_actual_xyz"),"Tegola project anchor policy mismatch");
         }
         let group_layout=match source.get("cache_layout"){None=>false,Some(v) if v.as_str()==Some("group_shards_v1")=>true,_=>bail!("unsupported Tegola cache layout")};
-        Self::validate_limits(&source["consumer_limits"])?;
+        let decoded_layer_allowance=Self::validate_limits(&source["consumer_limits"])?;
         let layers=source["layers"].as_array().filter(|v|(1..=MAX_PROJECT_GROUPS).contains(&v.len())).context("invalid Tegola project layers")?;
         let mut unique=BTreeSet::new();let mut specs=Vec::with_capacity(layers.len());let mut native_projections=BTreeMap::new();let mut measured_layers=BTreeSet::new();let mut compact_measured_layers=BTreeSet::new();let mut exact_point_layers=BTreeSet::new();let mut member_contracts=BTreeMap::new();let mut visibility=BTreeMap::new();
         for v in layers{
@@ -237,12 +237,14 @@ impl TegolaProjectCache{
         }
         let root=root.canonicalize()?;ensure!(root.is_dir(),"Tegola cache root unavailable");
         ensure!(socket.is_absolute(),"Tegola IPC socket path must be absolute");
-        Ok(Self{root,socket:socket.to_owned(),map,project,data_revision,cap,group_layout,specs,native_projections,measured_layers,compact_measured_layers,exact_point_layers,member_contracts,visibility})
+        Ok(Self{root,socket:socket.to_owned(),map,project,data_revision,cap,group_layout,decoded_layer_allowance,specs,native_projections,measured_layers,compact_measured_layers,exact_point_layers,member_contracts,visibility})
     }
-    fn validate_limits(limits:&Value)->Result<()>{
-        for (name,value) in [("compressed_bytes",2097152),("expanded_bytes",8388608),("features",20000),("vertices_per_layer",250000),("command_varints",750000),("tags",500000),("decoded_layer_bytes",8388608),("decoded_project_bytes",33554432)]{
+    fn validate_limits(limits:&Value)->Result<usize>{
+        let decoded_layer_allowance=limits["decoded_layer_bytes"].as_u64().filter(|v|matches!(*v,8388608|33554432)).context("Tegola project consumer limits mismatch")?;
+        ensure!(limits.as_object().is_some_and(|v|v.len()==8),"Tegola project consumer limits mismatch");
+        for (name,value) in [("compressed_bytes",2097152),("expanded_bytes",8388608),("features",20000),("vertices_per_layer",250000),("command_varints",750000),("tags",500000),("decoded_layer_bytes",decoded_layer_allowance),("decoded_project_bytes",33554432)]{
             ensure!(limits[name].as_u64()==Some(value),"Tegola project consumer limits mismatch");
-        }Ok(())
+        }Ok(decoded_layer_allowance as usize)
     }
     pub fn map(&self)->&str{&self.map}
     pub fn project(&self)->&str{&self.project}
@@ -278,7 +280,7 @@ impl TegolaProjectCache{
         let measured=self.measured_layers.iter().filter(|v|choose(v)).cloned().collect::<BTreeSet<_>>();
         let compact=self.compact_measured_layers.iter().filter(|v|choose(v)).cloned().collect::<BTreeSet<_>>();
         let fault=|phase:&'static str|move|e:anyhow::Error|CacheFault::at(e,phase,Some(anchor),Some(bytes.len()));
-        let mut validated=mvt_decode::validate_project_bytes(anchor,bytes,&specs).map_err(fault("native_decode"))?;
+        let mut validated=mvt_decode::validate_project_bytes_for_generation(anchor,bytes,&specs,self.decoded_layer_allowance).map_err(fault("native_decode"))?;
         validated.validate_memberships_at_zoom(&self.member_contracts,&self.visibility).map_err(fault("membership_validate"))?;
         validated.restore_exact_points(&exact_points).map_err(fault("exact_point_validate"))?;
         validated.restore_line_measures(&measured,Some(&compact)).map_err(fault("line_measure_validate"))?;
@@ -538,7 +540,7 @@ mod flight_tests{
         let map="rms_0123456789abcdef01234567".to_owned();
         let target=Tile::new(18,80008,80008).unwrap();
         let anchor=Tile::new(14,5000,5000).unwrap();
-        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:map.clone(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,group_layout:false,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::new()};
+        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:map.clone(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,group_layout:false,decoded_layer_allowance:8388608,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::new()};
         let dir=root.join(&map).join("14").join("5000");
         std::fs::create_dir_all(&dir).unwrap();
         // An encoded, independently witnessed empty MVT, with the exact
@@ -564,7 +566,7 @@ mod flight_tests{
         use std::sync::atomic::{AtomicUsize,Ordering};
         let temp=tempfile::tempdir().unwrap();
         let root=temp.path().canonicalize().unwrap();
-        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:"rms_0123456789abcdef01234567".into(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,group_layout:false,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::new()};
+        let cache=TegolaProjectCache{root:root.clone(),socket:root.join("never-contact.sock"),map:"rms_0123456789abcdef01234567".into(),project:"fixture".into(),data_revision:"fixture".into(),cap:14,group_layout:false,decoded_layer_allowance:8388608,specs:Vec::new(),native_projections:BTreeMap::new(),measured_layers:BTreeSet::new(),compact_measured_layers:BTreeSet::new(),exact_point_layers:BTreeSet::new(),member_contracts:BTreeMap::new(),visibility:BTreeMap::new()};
         let target=Tile::new(18,80008,80008).unwrap();
         let calls=Arc::new(AtomicUsize::new(0));
         let barrier=Arc::new(tokio::sync::Barrier::new(8));

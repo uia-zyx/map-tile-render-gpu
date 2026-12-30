@@ -204,3 +204,20 @@ func TestSafeFailureReceipts(t *testing.T) {
 		t.Fatal("missing deadline receipt", f)
 	}
 }
+
+func TestDecodedLayerAllowanceIsGenerationBound(t *testing.T) {
+  for _, layerBytes := range []int{8<<20,32<<20,16<<20,64<<20} {
+    source := fmt.Sprintf(`{"cap":14,"consumer_limits":{"command_varints":750000,"compressed_bytes":2097152,"decoded_layer_bytes":%d,"decoded_project_bytes":33554432,"expanded_bytes":8388608,"features":20000,"tags":500000,"vertices_per_layer":250000},"layers":[],"validation_profile":"rust-native-mvt-v1"}`, layerBytes)
+    digest := sha256.Sum256([]byte(source))
+    raw := fmt.Sprintf(`{"format":"rms-tegola-cache-v2","map":"rms_%x","cache_maxzoom":14,"source_manifest":%s,"native_lossless":false}`, digest[:12],source)
+    path := filepath.Join(t.TempDir(),"export.json")
+    if err:=os.WriteFile(path,[]byte(raw),0600);err!=nil {t.Fatal(err)}
+    _,err:=readManifest(path)
+    if (layerBytes==8<<20||layerBytes==32<<20)!=(err==nil) {t.Fatalf("layer allowance %d: unexpected result %v",layerBytes,err)}
+    if layerBytes==8<<20 {
+      broken:=bytes.Replace([]byte(raw),[]byte("8388608"),[]byte("33554432"),1)
+      if err:=os.WriteFile(path,broken,0600);err!=nil {t.Fatal(err)}
+      if _,err:=readManifest(path);err==nil {t.Fatal("old immutable generation accepted mutated allowance")}
+    }
+  }
+}
