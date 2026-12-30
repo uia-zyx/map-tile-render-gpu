@@ -22,7 +22,7 @@ fn deadline()->Duration{Duration::from_secs(std::env::var("MAP_MBTILES_EXPORT_MA
 fn root(project:&str)->Result<PathBuf>{
     ensure!(!request_guard::public_viewer_enabled(),"MBTiles export disabled in public viewer");
     ensure!(!project.is_empty()&&project.len()<=80&&project.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_')),"invalid project");
-    let base=if let Some(root)=std::env::var_os("MAP_MBTILES_EXPORT_DIR"){PathBuf::from(root)}else{PathBuf::from(std::env::var_os("MAP_PROJECTS_DIR").context("project storage required")?).canonicalize()?.join(".mbtiles-exports")};
+    let base=if let Some(root)=std::env::var_os("MAP_MBTILES_EXPORT_DIR").filter(|v|!v.is_empty()){PathBuf::from(root)}else{PathBuf::from(std::env::var_os("MAP_PROJECTS_DIR").context("project storage required")?).canonicalize()?.join(".mbtiles-exports")};
     ensure!(base.is_absolute(),"MBTiles export storage must be absolute");
     if !base.exists(){match std::fs::create_dir(&base){Ok(())=>(),Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>(),Err(e)=>return Err(e.into())}}
     ensure!(base.symlink_metadata()?.is_dir()&&base.canonicalize()?==base,"MBTiles export path must be a physical directory");

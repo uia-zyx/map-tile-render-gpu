@@ -10,10 +10,13 @@ describe('generated appearance library',()=>{
   const keys=new Set<string>();
   for(const v of all){
    const p=materializeTemplateVariant(v),n=normalizeStyle(p.style);
-   expect(n,p.id).not.toBeNull();expect(importTemplate(exportTemplate(p)!),p.id).not.toBeNull();
-   const key=visualPaintKey(p.style,p.geometry);expect(keys.has(key),p.id).toBe(false);keys.add(key);
+   // Exercise every round trip, but avoid >50,000 matcher allocations
+   // while the same CI runner is compiling/rendering other jobs.
+   if(n===null)throw new Error('Invalid template: '+p.id);
+   if(importTemplate(exportTemplate(p)!)===null)throw new Error('Invalid export/import: '+p.id);
+   const key=visualPaintKey(p.style,p.geometry);if(keys.has(key))throw new Error('Duplicate visible paint: '+p.id);keys.add(key);
   }
-  expect(getTemplateVariants()).toBe(all);
+  expect(keys.size).toBe(all.length);expect(getTemplateVariants()).toBe(all);
   console.info('TEMPLATE_VARIANTS_OK',all.length,'descriptors only');
  });
  it('queries categories, palette, geometry, capabilities and both languages',()=>{

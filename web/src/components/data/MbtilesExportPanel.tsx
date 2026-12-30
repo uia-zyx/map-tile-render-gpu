@@ -9,7 +9,7 @@ const GIB=1024**3;
 type Profile={omitted_layers:string[];vector_layers:{id:string}[];map:string;data_revision:string;native_lossless:false;maplibre_style_compatible:boolean;converted_original_groups?:string[]};
 type Plan={total:number;profile:Profile};
 type Job={id?:string;state:'idle'|'running'|'publishing'|'complete'|'failed'|'cancelled';done?:number;total?:number;bytes?:number;profile?:Profile;file?:string;phase?:string;current_tile?:[number,number,number]|null;tile_limit?:number;max_bytes?:number;tegola?:{available:boolean;maxzoom?:number;style_revision?:string}};
-export function MbtilesExportPanel({prefix,revision,disabled,bounds,layerTitles}:{prefix:string;revision:string|null;disabled:boolean;bounds:Bounds|null;layerTitles:Record<string,string>}){
+export function MbtilesExportPanel({prefix,revision,disabled,directSql,bounds,layerTitles}:{prefix:string;revision:string|null;disabled:boolean;directSql?:boolean;bounds:Bounds|null;layerTitles:Record<string,string>}){
  const {language}=useTranslation(),ru=language==='ru',msg=(r:string,e:string)=>ru?r:e;
  const [extent,setExtent]=useState<string[]>(['','','','']),[min,setMin]=useState(0),[max,setMax]=useState(14),[gib,setGib]=useState(2),[subset,setSubset]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[job,setJob]=useState<Job>({state:'idle'}),[plan,setPlan]=useState<Plan|null>(null);
  const endpoint=prefix+'/mbtiles/export',running=job.state==='running'||job.state==='publishing',cap=job.tegola?.maxzoom??22;
@@ -41,7 +41,7 @@ export function MbtilesExportPanel({prefix,revision,disabled,bounds,layerTitles}
  return <section className="data-card data-vector-snapshot">
    <h2><Database size={18}/> MBTiles · {msg('Векторные тайлы','Vector tiles')}</h2>
    <p className="small muted">{msg('Автоматически сформировать стандартный PBF-архив выбранной области и физических зумов из кэша Tegola. Его можно подключить к другому экземпляру без PostgreSQL. Это не точная копия исходной геометрии, растров или полного стиля.','Automatically build a standard PBF archive of the selected extent and physical zooms from Tegola. Mount it in another instance without PostgreSQL. It is not a lossless copy of original geometry, rasters or the full style.')}</p>
-   {!ready&&<p className="small muted">{msg('Для экспорта требуется активное сохранённое поколение Tegola.','An active saved Tegola generation is required to export.')}</p>}
+   {!ready&&<p className="small muted">{directSql?msg('Прямой SQL включён. Для нового MBTiles выберите кеш Tegola в настройках.','Direct SQL is enabled. Choose Tegola cache in Settings to create a new MBTiles.'):msg('Для экспорта требуется активное сохранённое поколение Tegola.','An active saved Tegola generation is required to export.')}</p>}
    <div className="source-tree-actions">
     <button className="secondary" type="button" disabled={locked||!bounds} onClick={()=>bounds&&chooseExtent([Math.max(-180,bounds[0]),Math.max(-LAT,bounds[1]),Math.min(180,bounds[2]),Math.min(LAT,bounds[3])])}>{msg('Область карты','Current map extent')}</button>
     <button className="secondary" type="button" disabled={locked} onClick={()=>chooseExtent(WORLD)}>{msg('Весь мир','Whole world')}</button>
