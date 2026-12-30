@@ -1079,7 +1079,7 @@ fn actual_postgis_original_pages_select_complete_native_child()->Result<()> {
         if bbox[0]>needed[2]||bbox[2]<needed[0]||bbox[1]>needed[3]||bbox[3]<needed[1]{continue;}
         let key=id.to_string();selected.insert(key.clone());
         let raw=STANDARD.decode(payloads.get(&key).and_then(Value::as_str).context("missing intersecting page")?)?;
-        let digest=format!("{:x}",Sha256::digest(&raw));ensure!(page["sha256"]==digest&&page["bytes"].as_u64()==Some(raw.len() as u64),"page receipt mismatch");
+        let digest=Sha256::digest(&raw).iter().map(|b|format!("{b:02x}")).collect::<String>();ensure!(page["sha256"]==digest&&page["bytes"].as_u64()==Some(raw.len() as u64),"page receipt mismatch");
         let mut tile=validate_project_bytes_for_generation(anchor,&raw,&[spec.clone()],MAX_PROJECT_DECODED_BYTES)?;
         tile.restore_original_geometries(&BTreeMap::from([("l_aa".into(),(MvtGeometryKind::Line,MAX_ORIGINAL_FEATURE_WKB,None))]))?;
         total=total.checked_add(tile.decoded_budget_bytes()).context("selected page decode overflow")?;
