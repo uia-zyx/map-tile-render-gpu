@@ -202,11 +202,11 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  let mut groups=BTreeMap::new();for v in source["layers"].as_array().context("missing source layers")?{
  let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?,members:v.get("members").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),measured:v["native_line_measures"]==true,exact_points:v["native_point_coordinates"]==NATIVE_POINT_COORDINATE_ENCODING,point_domain:v.get("native_point_domain").map(|p|serde_json::from_value(p.clone())).transpose()?,visibility:v.get("source_visibility").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default()};groups.insert(g.id.clone(),g);
  }
- let mut leaves=BTreeMap::new();let mut paint=vec![];let mut unsupported=vec![];let mut fidelity=vec![];let policy=public_fields()?;
+ let mut leaves=BTreeMap::new();let mut paint=vec![];let mut unsupported=vec![];let mut fidelity=vec![];let policy=public_fields()?;let mut all_managed=true;
  for (idx,l) in app.layers.iter().enumerate(){
  if l.dsn.is_none(){if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:"non_tegola_source"})}continue;}
  if l.catalog_leaf.is_none()||l.overlay.is_some(){return Ok(false)}
- if source_cache::managed_regional_candidate(l){if source_cache::managed_regional_generation(l).as_deref()!=Some(data){return Ok(false)}}else if external_revisions()?.get(l.catalog_leaf.as_ref().unwrap().source_id()).map(String::as_str)!=Some(data){return Ok(false)}
+ if source_cache::managed_regional_candidate(l){if source_cache::managed_regional_generation(l).as_deref()!=Some(data){return Ok(false)}}else{all_managed=false;if external_revisions()?.get(l.catalog_leaf.as_ref().unwrap().source_id()).map(String::as_str)!=Some(data){return Ok(false)}}
  let v=&bindings["leaves"][&l.cfg.id];let Some(identity)=app.source_identities[idx] else{return Ok(false)};
  if v["source_identity"]!=hex(&identity.source)||v["filter_identity"]!=hex(&identity.filter){return Ok(false)}
  let Some(g)=groups.values().find(|g|v["source_layer"]==g.name) else{return Ok(false)};
@@ -242,11 +242,33 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  }
  if leaves.len()!=bindings["leaves"].as_object().context("missing old bindings")?.len(){return Ok(false)}
  let req=Request{revision:rev.into(),cache_maxzoom:cap};
- let bundle=generate(project,&req,source["source_id"].as_str().context("missing scope")?,data,&groups,&leaves,paint,&unsupported,&fidelity)?;
+ // A paint-only rebind never upgrades an old immutable source contract.
+ // Reuse the previously hashed allowance, permitting the new managed
+ // profile only after every actual PostgreSQL leaf was attested above.
+ let Some(allowance)=rebind_decoded_layer_allowance(source,all_managed)else{return Ok(false)};
+ let bundle=generate(project,&req,source["source_id"].as_str().context("missing scope")?,data,&groups,&leaves,paint,&unsupported,&fidelity,allowance)?;
  if bundle.map!=map||bundle.manifest!=manifest{return Ok(false)}
  publish(project,&req,&bundle)?;
  ensure!(read_pointer(&pointer)?.as_deref()==Some(raw.as_slice()),"active pointer changed during paint rebind");
  active["style_revision"]=json!(rev);replace_pointer(&pointer,&serde_json::to_vec(&active)?)?;Ok(true)
+}
+fn rebind_decoded_layer_allowance(source:&Value,all_managed:bool)->Option<usize>{
+ let previous=source["consumer_limits"]["decoded_layer_bytes"].as_u64()?;
+ if previous==LEGACY_DECODED_LAYER_BYTES as u64{Some(LEGACY_DECODED_LAYER_BYTES)}
+ else if all_managed&&previous==MANAGED_DECODED_LAYER_BYTES as u64{Some(MANAGED_DECODED_LAYER_BYTES)}
+ else{None}
+}
+#[cfg(test)]
+#[test]
+fn paint_rebind_preserves_immutable_dense_admission_and_authorization(){
+ let limits=|bytes|json!({"consumer_limits":{"decoded_layer_bytes":bytes}});
+ for managed in [false,true]{
+  assert_eq!(rebind_decoded_layer_allowance(&limits(LEGACY_DECODED_LAYER_BYTES),managed),Some(LEGACY_DECODED_LAYER_BYTES));
+ }
+ assert_eq!(rebind_decoded_layer_allowance(&limits(MANAGED_DECODED_LAYER_BYTES),true),Some(MANAGED_DECODED_LAYER_BYTES));
+ assert_eq!(rebind_decoded_layer_allowance(&limits(MANAGED_DECODED_LAYER_BYTES),false),None);
+ assert_eq!(rebind_decoded_layer_allowance(&limits(16*1024*1024),true),None);
+ assert_eq!(rebind_decoded_layer_allowance(&json!({}),true),None);
 }
 fn replace_pointer(path:&Path,bytes:&[u8])->Result<()>{
  use std::io::Write;

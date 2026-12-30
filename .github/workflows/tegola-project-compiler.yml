@@ -59,6 +59,7 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libsqlite3-0 fonts-dejavu-core fonts-liberation2 python3-pil python3-venv
           cargo test --locked --bin map-tile-render-gpu deterministic_query_groups_and_paint_independence -- --nocapture
+          cargo test --locked --bin map-tile-render-gpu paint_rebind_preserves_immutable_dense_admission_and_authorization -- --nocapture
           cargo test --locked --bin map-tile-render-gpu example_default_requires_verified_runtime_boolean_capability -- --nocapture
           cargo test --locked --lib exact_simple_circle_halo_keeps_cross_layer_edge_blockers -- --nocapture
           cargo test --locked --lib source_visibility_rejects_disabled_tokens_and_nonempty_inactive_groups -- --nocapture
