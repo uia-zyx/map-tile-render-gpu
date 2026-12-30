@@ -92,6 +92,7 @@ jobs:
           load: true
           push: false
           platforms: linux/amd64
+          # Cache misses still execute the original complete build and tests.
           cache-from: type=gha,scope=rustmap-default-linux-amd64-v1,version=2
           cache-to: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/')) && 'type=gha,scope=rustmap-default-linux-amd64-v1,version=2,mode=max,ignore-error=true' || '' }}
       - name: Actual Debian GeoPackage isolated conversion, malicious inputs, limits, restart

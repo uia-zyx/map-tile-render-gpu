@@ -92,6 +92,7 @@ jobs:
           cd tools/tegola-ipc
           export PATH="$RUNNER_TEMP/go/bin:$PATH" GOTOOLCHAIN=local CGO_ENABLED=0 GOMODCACHE="$HOME/go/pkg/mod" GOCACHE="$HOME/.cache/go-build"
           go mod verify
+          # Re-run all Go tests even when the compiler object cache hits.
           go test -count=1 -mod=readonly ./... -v
           go build -mod=readonly -trimpath -o "$RUNNER_TEMP/rms-tegola-ipc" .
           du -sh "$GOMODCACHE" "$GOCACHE"
