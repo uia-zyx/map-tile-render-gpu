@@ -39,7 +39,7 @@ struct Bindings{
 }
 pub(super) struct Runtime{
     active:Active,pointer:PathBuf,bindings_dir:PathBuf,cache:TegolaProjectCache,bindings:BTreeMap<usize,Leaf>,
-    mask_profile:bool,maplibre_unsupported:bool,native_fidelity_issues:Vec<Value>,omitted_layers:BTreeMap<usize,String>,zoom_policies:BTreeMap<usize,SourceZoomPolicy>,point_domains:BTreeMap<usize,PointDomain>,managed_layer:Option<usize>,external_source:Option<String>,decode_pool:VerifiedDecodePool,
+    mask_profile:bool,maplibre_unsupported:bool,retained_native_subset:bool,native_fidelity_issues:Vec<Value>,omitted_layers:BTreeMap<usize,String>,zoom_policies:BTreeMap<usize,SourceZoomPolicy>,point_domains:BTreeMap<usize,PointDomain>,managed_layer:Option<usize>,external_source:Option<String>,decode_pool:VerifiedDecodePool,
 }
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn safe(v:&str)->bool{!v.is_empty()&&v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'-'|b'.'))&&v!="."&&v!=".."}
@@ -158,12 +158,16 @@ fn bind_runtime_at(app:&App,revision:Option<&str>,preview:bool)->Result<Option<A
     ensure!(!bindings.is_empty()&&bindings.len()==b.leaves.len(),"Tegola generation includes missing source data");
     let declared=cache.specs().iter().flat_map(|s|cache.memberships(&s.layer.name).into_iter().flat_map(|m|m.keys().map(|k|(s.layer.name.clone(),k.clone())))).collect::<BTreeSet<_>>();
     if b.retained_native_subset{
-        ensure!(!preview&&managed_layer.is_some()&&external_source.is_none()&&!b.maplibre_unsupported.is_empty()&&bound_members.is_subset(&declared),"unverified retained native source subset");
+        ensure!(!preview&&managed_layer.is_some()&&external_source.is_none()&&bound_members.is_subset(&declared),"unverified retained native source subset");
     }else{
         ensure!(groups.len()==cache.specs().len(),"Tegola generation includes unbound source data");
         ensure!(declared==bound_members,"Tegola generation includes unbound logical memberships");
     }
-    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,mask_profile,maplibre_unsupported:preview||!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,omitted_layers,zoom_policies,point_domains,managed_layer,external_source,decode_pool:VerifiedDecodePool::default()});
+    // Older subset revisions recorded a synthetic "project" incompatibility.
+    // Ignore only that synthetic marker when no real saved layer owns the
+    // same ID; all actual native-only incompatibilities remain authoritative.
+    let maplibre_unsupported=preview||b.maplibre_unsupported.iter().any(|id|!(b.retained_native_subset&&id=="project"&&!app.ids.contains_key("project")));
+    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,mask_profile,maplibre_unsupported,retained_native_subset:b.retained_native_subset,native_fidelity_issues:b.native_fidelity_issues,omitted_layers,zoom_policies,point_domains,managed_layer,external_source,decode_pool:VerifiedDecodePool::default()});
     rt.verify(app)?;
     Ok(Some(rt))
 }
@@ -359,6 +363,43 @@ impl Runtime{
     }
     fn public_groups(&self,app:&App,z:u8)->BTreeSet<String>{
         self.bindings.iter().filter(|(idx,leaf)|self.cache.original_geometry_source(&leaf.source_layer).is_none()&&source_visibility_mask(&app.layers[**idx],self.cache.maxzoom())&(1u32<<z)!=0).map(|(_,leaf)|leaf.source_layer.clone()).collect()
+    }
+    fn public_subset_profiles(&self,app:&App,groups:&BTreeSet<String>)->Result<BTreeMap<String,map_tile_render_gpu::mvt_decode::PublicMvtLayerSubset>>{
+        use map_tile_render_gpu::mvt_decode::PublicMvtLayerSubset;
+        let policy=super::live_projects::tegola_compile::public_fields()?;
+        let mut out=BTreeMap::<String,PublicMvtLayerSubset>::new();
+        for (idx,leaf) in &self.bindings{
+            if !groups.contains(&leaf.source_layer){continue;}
+            ensure!(self.cache.original_geometry_source(&leaf.source_layer).is_none(),"private geometry cannot be exposed in a browser subset");
+            let spec=self.cache.specs().iter().find(|s|s.layer.name==leaf.source_layer).context("missing subset source specification")?;
+            let entry=out.entry(leaf.source_layer.clone()).or_insert_with(||PublicMvtLayerSubset{
+                fields:BTreeSet::new(),memberships:self.cache.memberships(&leaf.source_layer).map(|contract|(contract.keys().cloned().collect(),BTreeSet::new()))
+            });
+            match (&mut entry.memberships,&leaf.member){
+                (Some((declared,selected)),Some(member))=>{ensure!(declared.contains(member),"unknown bound subset membership");selected.insert(member.clone());},
+                (None,None)=>{},_=>anyhow::bail!("subset membership differs from verified binding"),
+            }
+            let l=&app.layers[*idx];
+            // The portable MapLibre paint profile consumes only categorical
+            // fill fields. Explicit current per-leaf field policy may grant
+            // more. Never disclose another deleted leaf's projected fields.
+            if let Some(fill)=&l.cfg.style.feature_fill{if spec.layer.fields.contains_key(&fill.field){entry.fields.insert(fill.field.clone());}}
+            if let Some(fields)=policy.get(&format!("project/{}/{}",self.active.project,l.cfg.id)){
+                entry.fields.extend(fields.iter().filter(|f|spec.layer.fields.contains_key(*f)&&!f.starts_with("__rms_")).cloned());
+            }
+        }
+        ensure!(out.len()==groups.len(),"unbound public source group selection");Ok(out)
+    }
+    fn filter_subset_tilejson(&self,app:&App,doc:&mut Value)->Result<()>{
+        if !self.retained_native_subset{return Ok(())}
+        let groups=self.bindings.values().filter(|leaf|self.cache.original_geometry_source(&leaf.source_layer).is_none()).map(|l|l.source_layer.clone()).collect::<BTreeSet<_>>();
+        let profiles=self.public_subset_profiles(app,&groups)?;
+        let layers=doc["vector_layers"].as_array_mut().context("missing subset TileJSON layers")?;
+        layers.retain(|v|v["id"].as_str().is_some_and(|id|profiles.contains_key(id)));
+        for layer in layers{
+            let profile=&profiles[layer["id"].as_str().context("missing subset TileJSON layer id")?];
+            layer["fields"].as_object_mut().context("missing subset TileJSON fields")?.retain(|key,_|if key==MEMBER_FIELD{profile.memberships.is_some()}else{profile.fields.contains(key)&&!key.starts_with("__rms_")});
+        }Ok(())
     }
     async fn acquire(&self,app:&App,target:Tile)->Result<TegolaProjectTile>{
         self.acquire_selected(app,target,None).await
@@ -940,18 +981,22 @@ pub(super) async fn tile(app:&Shared,z:u8,x:u32,y:&str,query:TileQuery)->ApiResu
     let y=y.strip_suffix(".pbf").ok_or_else(||bad("Tegola tile must end with .pbf"))?.parse::<u32>().map_err(bad)?;
     let t=Tile::new(z,x,y).map_err(bad)?;
     if z>rt.maxzoom(){return Err(bad("request the actual Tegola source XYZ at or below its maxzoom; MapLibre overzooms locally"));}
-    let raw=if rt.cache.group_shards_enabled(){
-        let groups=rt.public_groups(app,t.z);
-        if groups.is_empty(){
-            rt.verify(app).map_err(|e|source_error(app,None,t,e))?;
-            let bytes=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast()).finish().map_err(|e|fail(e.into()))?;
-            rt.verify(app).map_err(|e|source_error(app,None,t,e))?;
-            return Ok(([(header::CONTENT_TYPE,"application/vnd.mapbox-vector-tile"),(header::CONTENT_ENCODING,"gzip"),(header::CACHE_CONTROL,"no-store")],bytes).into_response());
-        }
-        rt.acquire_selected(app,t,Some(&groups)).await
-    }else{rt.acquire(app,t).await}.map_err(|e|source_error(app,None,t,e))?.into_encoded();
-    let gzip=raw.bytes.starts_with(&[0x1f,0x8b]);
-    let mut response=( [(header::CONTENT_TYPE,"application/vnd.mapbox-vector-tile"),(header::CACHE_CONTROL,"no-store")],raw.bytes).into_response();
+    let groups=rt.public_groups(app,t.z);
+    if groups.is_empty()&&(rt.cache.group_shards_enabled()||rt.retained_native_subset){
+        rt.verify(app).map_err(|e|source_error(app,None,t,e))?;
+        let bytes=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast()).finish().map_err(|e|fail(e.into()))?;
+        rt.verify(app).map_err(|e|source_error(app,None,t,e))?;
+        return Ok(([(header::CONTENT_TYPE,"application/vnd.mapbox-vector-tile"),(header::CONTENT_ENCODING,"gzip"),(header::CACHE_CONTROL,"no-store")],bytes).into_response());
+    }
+    let raw=if rt.cache.group_shards_enabled(){rt.acquire_selected(app,t,Some(&groups)).await}
+        else{rt.acquire(app,t).await}.map_err(|e|source_error(app,None,t,e))?.into_encoded();
+    let bytes=if rt.retained_native_subset{
+        let profiles=rt.public_subset_profiles(app,&groups).map_err(|e|source_error(app,None,t,e))?;
+        let bytes=tokio::task::spawn_blocking(move||map_tile_render_gpu::mvt_decode::public_cache_mvt_subset(&raw.bytes,&profiles)).await.map_err(|e|fail(e.into()))?.map_err(|e|source_error(app,None,t,e))?;
+        rt.verify(app).map_err(|e|source_error(app,None,t,e))?;bytes
+    }else{raw.bytes};
+    let gzip=bytes.starts_with(&[0x1f,0x8b]);
+    let mut response=( [(header::CONTENT_TYPE,"application/vnd.mapbox-vector-tile"),(header::CACHE_CONTROL,"no-store")],bytes).into_response();
     if gzip{response.headers_mut().insert(header::CONTENT_ENCODING,header::HeaderValue::from_static("gzip"));}
     Ok(response)
 }
@@ -969,6 +1014,10 @@ pub(super) fn document(app:&Shared,headers:&axum::http::HeaderMap,query:TileQuer
     let suffix=if style{"style"}else{"tilejson"};
     let path=local_child(&rt.bindings_dir,&[&format!("{}.{suffix}.json",rt.active.style_revision)]).map_err(|_|unavailable())?;
     let mut doc:serde_json::Value=read_json(&path,1024*1024).map_err(|_|unavailable())?;
+    if rt.retained_native_subset{
+        if style{doc["metadata"]["rustmap:maplibre-style-compatible"]=Value::Bool(true);}
+        else{rt.filter_subset_tilejson(app,&mut doc).map_err(|_|unavailable())?;}
+    }
     let origin=discovery::origin(headers)?;
     resolve_tiles(&mut doc,rt,&origin,style)?;
     if style{
@@ -977,6 +1026,7 @@ pub(super) fn document(app:&Shared,headers:&axum::http::HeaderMap,query:TileQuer
         // load the exact compiled TileJSON through a self-contained data URL.
         let path=local_child(&rt.bindings_dir,&[&format!("{}.tilejson.json",rt.active.style_revision)]).map_err(|_|unavailable())?;
         let mut tilejson:serde_json::Value=read_json(&path,1024*1024).map_err(|_|unavailable())?;
+        rt.filter_subset_tilejson(app,&mut tilejson).map_err(|_|unavailable())?;
         resolve_tiles(&mut tilejson,rt,&origin,false)?;
         if tilejson["tileSize"].as_u64()!=Some(256)||tilejson["maxzoom"].as_u64()!=Some(rt.maxzoom() as u64)||doc["sources"]["map-data"]["tiles"]!=tilejson["tiles"]{return Err(bad("compiled Tegola XYZ source metadata differs"));}
         let encoded=serde_json::to_vec(&tilejson).map_err(|_|bad("Tegola TileJSON encoding unavailable"))?;

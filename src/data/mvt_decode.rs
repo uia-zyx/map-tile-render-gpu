@@ -334,6 +334,120 @@ pub fn portable_cache_mvt(bytes:&[u8])->Result<Vec<u8>>{
     let out=encoder.finish()?;ensure!(out.len()<=MAX_COMPRESSED_BYTES,"portable MVT compressed budget");Ok(out)
 }
 
+/// Request-local authorization for a standard MVT response from an immutable
+/// managed generation which retains deleted logical sources. The declared
+/// membership set is the authenticated cache contract; the bound set contains
+/// only current saved leaves. Fields are current style/explicit policy fields.
+pub struct PublicMvtLayerSubset{
+    pub fields:BTreeSet<String>,
+    pub memberships:Option<(BTreeSet<String>,BTreeSet<String>)>,
+}
+
+/// Filter verified wire data, not reconstructed GeoJSON. Geometry commands,
+/// IDs and scalar types are preserved. Rebuild dictionaries solely from the
+/// retained property pairs so deleted rows, membership tokens and private
+/// native transports cannot survive as unused dictionary entries.
+pub fn public_cache_mvt_subset(bytes:&[u8],selected:&BTreeMap<String,PublicMvtLayerSubset>)->Result<Vec<u8>>{
+    let raw=uncompressed(bytes,true)?;
+    preflight(&raw,true)?;
+    let mut tile=MvtTile::decode(raw.as_slice()).context("invalid public MVT subset")?;
+    let mut names=BTreeSet::new();
+    ensure!(tile.layers.iter().all(|l|valid_name(&l.name)&&names.insert(l.name.clone())),"duplicate or invalid public MVT layer");
+    for profile in selected.values(){
+        if let Some((declared,bound))=&profile.memberships{
+            ensure!(!bound.is_empty()&&(2..=MAX_MEMBERS).contains(&declared.len())&&bound.is_subset(declared),"invalid public MVT membership subset");
+        }
+    }
+    tile.layers.retain(|l|selected.contains_key(&l.name));
+    for layer in &mut tile.layers{
+        let profile=&selected[&layer.name];
+        ensure!(!layer.keys.iter().any(|k|k==crate::data::postgis_wkb::ORIGINAL_WKB_FIELD),"private original geometry cannot be exposed as standard MVT");
+        let old_keys=std::mem::take(&mut layer.keys);
+        let old_values=std::mem::take(&mut layer.values);
+        let mut keys=BTreeMap::<&str,u32>::new();
+        let mut values=BTreeMap::<usize,u32>::new();
+        let mut member_values=BTreeMap::<String,u32>::new();
+        for mut feature in std::mem::take(&mut layer.features){
+            ensure!(feature.tags.len()%2==0,"invalid public MVT property pairs");
+            let mut seen=BTreeSet::new();
+            let mut membership=None;
+            for tag in feature.tags.chunks_exact(2){
+                let key=old_keys.get(tag[0] as usize).context("invalid public MVT key")?.as_str();
+                let value=old_values.get(tag[1] as usize).context("invalid public MVT value")?;
+                ensure!(seen.insert(key),"duplicate public MVT feature key");
+                if key==MEMBER_FIELD{
+                    let (declared,bound)=profile.memberships.as_ref().context("unexpected public MVT membership")?;
+                    let scalar=scalar(value)?;
+                    let retained=parse_membership(&scalar,declared)?.into_iter().filter(|v|bound.contains(*v)).collect::<Vec<_>>();
+                    membership=Some(if retained.is_empty(){String::new()}else{format!("|{}|",retained.join("|"))});
+                }
+            }
+            if profile.memberships.is_some(){
+                if membership.as_deref().context("missing public MVT membership")?.is_empty(){continue;}
+            }
+            let old_tags=std::mem::take(&mut feature.tags);
+            feature.tags.reserve(old_tags.len());
+            for tag in old_tags.chunks_exact(2){
+                let key=old_keys[tag[0] as usize].as_str();
+                let vi=tag[1] as usize;
+                if key!=MEMBER_FIELD&&(!profile.fields.contains(key)||key.starts_with("__rms_")){continue;}
+                let ki=if let Some(index)=keys.get(key){*index}else{
+                    let index=u32::try_from(layer.keys.len())?;
+                    layer.keys.push(key.to_owned());keys.insert(key,index);index
+                };
+                let index=if key==MEMBER_FIELD{
+                    let text=membership.as_ref().context("missing retained MVT membership")?;
+                    if let Some(index)=member_values.get(text){*index}else{
+                        let index=u32::try_from(layer.values.len())?;
+                        layer.values.push(tile::Value{string_value:Some(text.clone()),..Default::default()});
+                        member_values.insert(text.clone(),index);index
+                    }
+                }else if let Some(index)=values.get(&vi){*index}else{
+                    let index=u32::try_from(layer.values.len())?;
+                    layer.values.push(old_values[vi].clone());values.insert(vi,index);index
+                };
+                feature.tags.extend([ki,index]);
+            }
+            layer.features.push(feature);
+        }
+    }
+    let raw=tile.encode_to_vec();
+    ensure!(raw.len()<=MAX_OUTPUT,"public MVT subset expanded budget");
+    preflight(&raw,true)?;
+    use std::io::Write;
+    let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast());
+    encoder.write_all(&raw)?;
+    let out=encoder.finish()?;
+    ensure!(out.len()<=MAX_COMPRESSED_BYTES,"public MVT subset compressed budget");Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn public_subset_compacts_deleted_members_groups_and_private_values(){
+    let keep=format!("m_{}","a".repeat(24));let gone=format!("m_{}","b".repeat(24));
+    let val=|v:&str|tile::Value{string_value:Some(v.into()),..Default::default()};
+    let feature=|id,tags|tile::Feature{id:Some(id),tags,r#type:Some(tile::GeomType::Point as i32),geometry:vec![9,8,12]};
+    let layers=vec![
+        tile::Layer{version:2,name:"shared".into(),extent:Some(4096),
+            keys:vec![MEMBER_FIELD.into(),"name".into(),"deleted_field".into(),NATIVE_POINT_COORDINATE_FIELD.into()],
+            values:vec![val(&format!("|{keep}|{gone}|")),val(&format!("|{gone}|")),val("retained"),val("deleted row"),val("deleted field"),val("exact-private"),val("unused")],
+            features:vec![feature(1,vec![0,0,1,2,2,4,3,5]),feature(2,vec![0,1,1,3])]},
+        tile::Layer{version:2,name:"other".into(),extent:Some(4096),keys:vec!["name".into()],values:vec![val("removed group")],features:vec![feature(3,vec![0,0])]},
+    ];
+    let raw=MvtTile{layers}.encode_to_vec();
+    let selected=BTreeMap::from([("shared".into(),PublicMvtLayerSubset{fields:BTreeSet::from(["name".into()]),memberships:Some((BTreeSet::from([keep.clone(),gone.clone()]),BTreeSet::from([keep.clone()])))})]);
+    let filtered=public_cache_mvt_subset(&raw,&selected).unwrap();
+    let result=MvtTile::decode(uncompressed(&filtered,false).unwrap().as_slice()).unwrap();
+    assert_eq!(result.layers.len(),1);let l=&result.layers[0];assert_eq!(l.keys,[MEMBER_FIELD,"name"]);
+    assert_eq!(l.values,vec![val(&format!("|{keep}|")),val("retained")]);
+    assert_eq!(l.features,vec![feature(1,vec![0,0,1,1])]);assert_eq!(l.features[0].geometry,[9,8,12]);
+    let group_only=BTreeMap::from([("other".into(),PublicMvtLayerSubset{fields:BTreeSet::from(["name".into()]),memberships:None})]);
+    let result=MvtTile::decode(uncompressed(&public_cache_mvt_subset(&raw,&group_only).unwrap(),false).unwrap().as_slice()).unwrap();
+    assert_eq!(result.layers.len(),1);assert_eq!(result.layers[0].name,"other");assert_eq!(result.layers[0].features[0].id,Some(3));
+    let mut invalid=selected;invalid.get_mut("shared").unwrap().memberships.as_mut().unwrap().1.insert("unknown".into());
+    assert!(public_cache_mvt_subset(&raw,&invalid).is_err());
+}
+
 #[cfg(test)]
 #[test]
 fn portable_cache_mvt_strips_transport_values_and_preserves_wire_geometry(){

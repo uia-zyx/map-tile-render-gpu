@@ -257,9 +257,9 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  // External field permissions can change independently of the source.
  // Only retain unreferenced raw data in an attested managed generation.
  if retained_subset&&!all_managed{return Ok(false)}
- // Whole immutable public packets (or coalesced memberships) could still
- // contain deleted layers. The native renderer binds only current leaves.
- if retained_subset{unsupported.push(Issue{id:"project".into(),reason:"retained_native_only_subset"});}
+ // Retained source/member packets remain private on disk. Compatible
+ // browser responses are projected against current saved bindings; native
+ // rich styles still retain their independent MapLibre compatibility gate.
  let req=Request{revision:rev.into(),cache_maxzoom:cap};
  let Some(allowance)=rebind_decoded_layer_allowance(source,all_managed)else{return Ok(false)};
  let mut bundle=generate(project,&req,source["source_id"].as_str().context("missing scope")?,data,&groups,&leaves,paint,&unsupported,&fidelity,source["cache_layout"]=="group_shards_v1",mask_profile,allowance)?;

@@ -82,6 +82,46 @@ def actual_browser(base,query,count_sql,expect_membership=False):
         assert requests and all('/14/5000/5000.pbf?' in u for u in requests) and not any('.pbf?' in u for u in urls[pre:]),requests
         assert query(count_sql)==before,'MapLibre shared parent/repaint performed source SQL'
         print('TEGOLA_ACTUAL_LIVE_MAPLIBRE_PASS',pixels,'actual parent only',len(requests),'warm SQL0',flush=True);browser.close()
+def subset_wire(raw):
+    # Independent protobuf framing, retaining exact geometry and typed value
+    # bytes; unused dictionary entries are inspected separately.
+    import gzip
+    body=gzip.decompress(raw) if raw.startswith(b'\x1f\x8b') else raw
+    def varint(buf,i):
+        n=0
+        for shift in range(0,70,7):
+            b=buf[i];i+=1;n|=(b&127)<<shift
+            if b<128:return n,i
+        raise AssertionError('oversized protobuf varint')
+    def fields(buf):
+        i=0
+        while i<len(buf):
+            tag,i=varint(buf,i);f,w=tag>>3,tag&7
+            if w==0:val,i=varint(buf,i)
+            else:
+                size=8 if w==1 else 4 if w==5 else None
+                if size is None:assert w==2;size,i=varint(buf,i)
+                val=buf[i:i+size];assert len(val)==size;i+=size
+            yield f,w,val
+    def packed(buf):
+        out=[];i=0
+        while i<len(buf):v,i=varint(buf,i);out.append(v)
+        return out
+    layers={}
+    for f,w,layer in fields(body):
+        assert (f,w)==(3,2)
+        d=list(fields(layer));name=next(v.decode() for k,t,v in d if k==1)
+        keys=[v.decode() for k,t,v in d if k==3];values=[v for k,t,v in d if k==4];features=[]
+        for k,t,v in d:
+            if k!=2:continue
+            bits=list(fields(v));tags=next((packed(b) for fid,_,b in bits if fid==2),[])
+            props={keys[tags[i]]:values[tags[i+1]] for i in range(0,len(tags),2)}
+            identity=tuple(sorted((fid,w,b) for fid,w,b in bits if fid!=2))
+            member=next(v.decode() for f,w,v in fields(props['__rms_members']) if (f,w)==(1,2))
+            features.append((identity,member,props))
+        layers[name]=(keys,values,features)
+    return layers
+
 def run():
     with tempfile.TemporaryDirectory() as td:
         root=pathlib.Path(td)
@@ -340,16 +380,41 @@ def run():
                 print('TEGOLA_ACTUAL_MANAGED_MEMBERSHIP_RENDER_PASS 2 logical leaves / 1 physical MVT layer, native selected rows, MapLibre exact filter, warm SQL0',flush=True)
                 # Deleting one of the merged logical memberships is a paint
                 # revision, not a new physical dataset. Retained raw packets
-                # stay private; only the remaining exact native leaf renders.
+                # stay private and current PNG/PBF both render only the bound leaf.
+                tile_path=pp+'/tegola/tiles/14/5000/5000.pbf?'
+                status,old_raw=call(base,'GET',tile_path+urlencode({'map':mid,'rev':rv}));assert status==200
+                token=lambda leaf: next(v['filter'][1] for v in layers if v['id']==leaf+':fill').strip('|')
+                retained,removed=token('forest'),token('park')
+                physical=layers[0]['source-layer'];old_features=subset_wire(old_raw)[physical][2]
+                expected=[row[0] for row in old_features if retained in row[1].strip('|').split('|')]
+                assert expected and any(removed in row[1].strip('|').split('|') for row in old_features)
                 managed_draft['nodes']=[managed_draft['nodes'][0]]
                 after_delete=js(base,'PUT',pp,managed_draft)['revision']
                 selected=js(base,'GET',pp+'/tegola/status')
-                assert selected['available'] and selected['style_revision']==after_delete and selected['map']==mid and selected['maplibre_unsupported'],selected
+                assert selected['available'] and selected['style_revision']==after_delete and selected['map']==mid and not selected['maplibre_unsupported'],selected
                 status,raw=call(base,'POST',pp+'/composite/18/80004/80008.png',{'layers':[{'id':'forest'}],'renderer':'cpu','recover_sources':True})
                 assert status==200 and Image.open(BytesIO(raw)).convert('RGBA').tobytes()==Image.open(OUT/'positive-member-forest.png').convert('RGBA').tobytes()
-                assert call(base,'GET',pp+'/tegola/tiles/14/5000/5000.pbf?'+urlencode({'map':mid,'rev':after_delete}))[0]==400
+                q=urlencode({'map':mid,'rev':after_delete})
+                status,raw=call(base,'GET',tile_path+q);assert status==200,(status,raw[:200])
+                decoded=subset_wire(raw);assert set(decoded)=={physical}
+                keys,values,features=decoded[physical]
+                assert [row[0] for row in features]==expected
+                assert all(row[1]=='|'+retained+'|' for row in features)
+                assert all(removed.encode() not in v for v in values),'deleted token leaked in MVT dictionary'
+                assert keys==['__rms_members'] and len(values)==1,(keys,values)
+                assert call(base,'GET',tile_path+urlencode({'map':mid,'rev':rv}))[0]==409
+                new_style=js(base,'GET',pp+'/tegola/style.json?'+q);assert 'park:fill' not in [l['id'] for l in new_style['layers']]
+                probe,query,count_sql=browser_probe(managed_root,base,'tegola-membership-live',after_delete,mid)
+                with sync_playwright() as pw:
+                    browser=pw.chromium.launch(executable_path=shutil.which('google-chrome') or shutil.which('chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader'])
+                    page=browser.new_page(viewport={'width':180,'height':180});page.goto(base+'/studio')
+                    page.wait_for_function('window.bridge?.ready',timeout=120000);assert page.evaluate('window.bridge.errors')==[]
+                    image=page.locator('#map').screenshot(timeout=120000);(OUT/'managed-delete-pbf.png').write_bytes(image)
+                    rgb=list(Image.open(BytesIO(image)).convert('RGB').getdata())
+                    assert sum(r<25 and 170<g<240 and b>235 for r,g,b in rgb)>10000
+                    assert not any(r>235 and b>235 and g<25 for r,g,b in rgb);browser.close()
                 assert sql_count()==before+1,'deleted membership caused SQL rebuild'
-                print('TEGOLA_MANAGED_DELETE_REBIND_PASS retained cache, native PNG exact, no SQL, deleted membership not exported',flush=True)
+                print('TEGOLA_MANAGED_DELETE_REBIND_PASS retained cache, native PNG and PBF exact retained geometry, compact dictionary and browser, no SQL, deleted membership not exported',flush=True)
 
         print('TEGOLA_ACTUAL_MANAGED_ACTIVATION_PASS actual probe before pointer, shared live PNG/PBF/browser, managed worker cleanup and offline restart',flush=True)
 if __name__=='__main__':run()
