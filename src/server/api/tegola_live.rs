@@ -461,7 +461,7 @@ impl Runtime{
         result.as_ref().map(Arc::clone).map_err(|e|anyhow::Error::new(*e))
     }
     async fn paged_preferred(&self,anchor:Tile,target:Tile,name:&str)->Result<bool>{
-        Ok(self.cache.original_paged_source(name)&&((!self.active.offline_only&&!super::admission::is_prefetch()&&anchor.z<14&&target.z>anchor.z)||self.cache.has_ready_paged_parent_async(anchor,name).await?))
+        Ok(self.cache.original_paged_source(name)&&((!self.active.offline_only&&!super::admission::is_prefetch()&&(anchor.z<14&&target.z>anchor.z||std::env::var("MAP_TEGOLA_BENCH_FORCE_PAGED").as_deref()==Ok("1")))||self.cache.has_ready_paged_parent_async(anchor,name).await?))
     }
     fn checked_source_anchor(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style,circle_halo:Option<f64>)->Result<(&MvtLayerSpec,Tile)>{
         let spec=self.verify_style(app,idx,style)?;

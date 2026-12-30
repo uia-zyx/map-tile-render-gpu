@@ -1,0 +1,140 @@
+name: Real North Caucasus adaptive quadtree original page benchmark
+on:
+  push:
+    branches: ['validation/tegola-adaptive-spatial-pages-20261230']
+    paths: ['.github/workflows/tegola-adaptive-spatial-pages.yml','tests/tegola_adaptive_original_pages.py','src/**','tools/**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  real-caucasus-original:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
+      - name: Exact previously verified public Geofabrik artifact (ODbL)
+        shell: bash
+        env:
+          GH_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/caucasus-source" "$RUNNER_TEMP/adaptive-spatial-result"
+          dir="$RUNNER_TEMP/caucasus-source"
+          curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 20 --retry 4 --retry-all-errors --max-time 300 --max-filesize 150000000 -H "Authorization: Bearer $GH_ARTIFACT_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/18214897488/zip" -o "$dir/source.zip"
+          echo "4c6fe53bffb43f8a39bc49e853a2c16913813ea645e609fe1cf5282911a8060e  $dir/source.zip" | sha256sum -c
+          python3 - "$dir" <<'PY'
+          import hashlib,pathlib,sys,zipfile
+          root=pathlib.Path(sys.argv[1]);sha=hashlib.sha256();md5=hashlib.md5()
+          with zipfile.ZipFile(root/'source.zip') as archive:
+              item=archive.getinfo('region.osm.pbf');assert item.file_size==130332838
+              with archive.open(item) as source,(root/'region.osm.pbf').open('wb') as out:
+                  while chunk:=source.read(1024*1024):sha.update(chunk);md5.update(chunk);out.write(chunk)
+          assert sha.hexdigest()=='88e6a4be6c4545b357bb5be662a4ecf6df9c886c52ae39bc6aa2938c5c85b9b0'
+          assert md5.hexdigest()=='6156c2f84bee80193ef752e6fa86bd2a'
+          (root/'source.zip').unlink()
+          print('CAUCASUS_ORIGINAL_EXACT_SOURCE',sha.hexdigest(),md5.hexdigest())
+          PY
+      - name: One actual restricted PostGIS import, balanced weighted/adaptive layouts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd examples
+          export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
+          export COMPOSE_PROJECT_NAME="adaptive-spatial-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export OSM_PBF="$RUNNER_TEMP/caucasus-source/region.osm.pbf" DEM_MODE=off OSM_CACHE_MB=512 OSM_THREADS=2
+          export OSM_SHA256=88e6a4be6c4545b357bb5be662a4ecf6df9c886c52ae39bc6aa2938c5c85b9b0
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          echo "::add-mask::$MAP_READER_PASSWORD"
+          export MAP_RENDERER=cpu MAP_EXAMPLE_PORT=18084 IMPORT_MODE=auto MAP_LOG_LEVEL=debug MAP_LOG_FORMAT=json MAP_DISK_TILE_CACHE_MODE=off
+          export MAP_CACHE_HOST_DIR="$PWD/store/cache"
+          export MAP_EXAMPLE_SEED_PRESETS=0
+          unset MAP_TEGOLA_PROJECT_AGGREGATE_ADMISSION MAP_TEGOLA_GROUP_CACHE
+          trap 'docker compose logs --no-color renderer > "$RUNNER_TEMP/adaptive-spatial-result/renderer.log" || true; docker compose --project-directory . -f import/compose.yml logs --tail=80 db importer || true; docker compose --profile "*" down -v || true' EXIT
+          docker compose --project-directory . -f import/compose.yml build importer
+          docker compose build renderer
+          docker compose --project-directory . -f import/compose.yml up -d --wait db
+          docker compose --project-directory . -f import/compose.yml run --rm -T importer
+          generation="$(cat store/generations/active)"
+          test -n "$generation"
+          cp "store/generations/$generation/manifest.json" "$RUNNER_TEMP/adaptive-spatial-result/import-manifest.json"
+          docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET shared_preload_libraries='pg_stat_statements'"
+          docker compose restart db
+          for i in {1..120}; do docker compose exec -T db pg_isready -h 127.0.0.1 -U postgres -d regional >/dev/null && break; sleep 1; done
+          docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'
+          ready() {
+            for i in {1..300}; do curl -fsS localhost:18084/healthz >/dev/null && return 0; sleep 2; done
+            curl -fsS localhost:18084/healthz >/dev/null
+          }
+          result="$RUNNER_TEMP/adaptive-spatial-result"
+          export RMS_ADAPTIVE_CASES="$result/cases.json"
+          /usr/bin/python3 ../tests/tegola_adaptive_original_pages.py http://localhost:18084 "$result" baseline choose
+          bad=0
+          for round in 1 2; do
+            if [ "$round" = 1 ]; then order="baseline adaptive"; else order="adaptive baseline"; fi
+            for mode in $order; do
+              out="$result/$round-$mode";mkdir -p "$out"
+              store="$RUNNER_TEMP/adaptive-stores/$round-$mode"
+              mkdir -p "$store/projects" "$store/cache" "$store/symbols"
+              export MAP_PROJECTS_HOST_DIR="$store/projects" MAP_CACHE_HOST_DIR="$store/cache" MAP_SYMBOLS_HOST_DIR="$store/symbols"
+              if [ "$mode" = adaptive ]; then adaptive=1; else adaptive=0; fi
+              cat > compose.override.yml <<EOF
+          services:
+            renderer:
+              environment:
+                MAP_TEGOLA_BENCH_FORCE_PAGED: "1"
+                MAP_TEGOLA_BENCH_ADAPTIVE_PAGES: "$adaptive"
+                MAP_DISK_TILE_CACHE_MODE: "off"
+          EOF
+              if docker compose up -d --no-deps --force-recreate renderer && ready &&
+                 /usr/bin/python3 ../tests/tegola_adaptive_original_pages.py http://localhost:18084 "$out" "$mode" initial &&
+                 docker compose restart renderer && ready &&
+                 /usr/bin/python3 ../tests/tegola_adaptive_original_pages.py http://localhost:18084 "$out" "$mode" restart; then
+                echo "ADAPTIVE_MODE_PASS $round $mode"
+              else echo "ADAPTIVE_MODE_FAILED $round $mode";bad=1;fi
+              docker compose logs --no-color renderer > "$out/renderer.log" || true
+              docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' > "$out/resources.txt" || true
+              docker compose stop renderer || true
+            done
+          done
+          python3 - "$result" <<'PY' || bad=1
+          import json,math,pathlib,statistics,sys
+          root=pathlib.Path(sys.argv[1]);reference=None;rows=[]
+          for round in ('1','2'):
+            for mode in ('baseline','adaptive'):
+              folder=root/(round+'-'+mode);sig={'standard':json.loads((folder/'base-pbf.json').read_text())}
+              case_meta=json.loads((root/'cases.json').read_text())
+              for case in case_meta:
+                name=case['name'];c=folder/name
+                expected=json.loads((c/'expected.json').read_text());sig[name+'-original']=expected
+                parent=json.loads((c/'initial-parent.json').read_text());overview={k:v for k,v in parent.items() if k!='digests'}
+                print('ADAPTIVE_DISK_SUMMARY',round,mode,name,json.dumps(overview,sort_keys=True),flush=True)
+                for phase in ('initial','restart'):
+                  cohorts=json.loads((c/(phase+'-cohorts.json')).read_text())
+                  for cohort in cohorts:
+                    sig[name+'-'+phase+'-'+cohort['label']]=[(r['tile'],r['rgba']) for r in cohort['rows']]
+                    rows.append(dict(round=round,mode=mode,case=name,phase=phase,label=cohort['label'],p50=cohort['p50_ms'],p95=cohort['p95_ms'],max=cohort['max_ms'],renderer_cpu_us=cohort['renderer_cpu_us'],renderer_rss_sample_bytes=cohort['renderer_rss_sample_bytes'],selected_pages=statistics.median(r['bbox_selected_pages'] for r in cohort['rows']),selected_compressed_bytes=statistics.median(r['bbox_selected_compressed_bytes'] for r in cohort['rows'])))
+                # Actual logged page selection includes selected decoded bytes.
+                meta=json.loads((c/'meta.json').read_text());z,x,y=case['parent'];events=[]
+                for line in (folder/'renderer.log').read_text().splitlines():
+                  try: f=json.loads(line.split('| ',1)[1])['fields']
+                  except (IndexError,ValueError,KeyError):continue
+                  if f.get('event')=='tegola_original_page_selection' and f.get('source_group')==meta['group'] and (f.get('source_z'),f.get('source_x'),f.get('source_y'))==(z,x,y):events.append(f)
+                assert events,(round,mode,name,'no actual selected parent page diagnostics')
+                print('ADAPTIVE_ACTUAL_SELECTED_PAGES',round,mode,name,json.dumps({'events':len(events),'p50_pages':statistics.median(e['selected_pages'] for e in events),'p50_candidate_decoded_bytes':statistics.median(e['candidate_decoded_bytes'] for e in events),'p50_retained_features':statistics.median(e['retained_features'] for e in events)}),flush=True)
+              if reference is None:reference=sig
+              else:assert sig==reference,(round,mode,'cross-layout exact feature/PNG/PBF mismatch')
+          (root/'summary.json').write_text(json.dumps(rows,indent=2))
+          for row in rows:print('ADAPTIVE_LATENCY_SUMMARY',json.dumps(row),flush=True)
+          print('ADAPTIVE_ALL_MODES_EXACT_PASS full WKB/typed source, standard public PBF, native child RGBA, SQL0 warm/restart; balanced two rounds',flush=True)
+          PY
+          test "$bad" = 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: real-adaptive-spatial-pages
+          path: |
+            ${{ runner.temp }}/adaptive-spatial-result
+            !${{ runner.temp }}/adaptive-spatial-result/**/oracle.geojson
+          retention-days: 7
