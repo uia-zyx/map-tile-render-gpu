@@ -1056,3 +1056,56 @@ fn actual_large_original_feature_respects_versioned_admission()->Result<()> {
     println!("ACTUAL_POSTGIS_LARGE_ORIGINAL_FEATURE_PASS vertices={} bytes={} charged={}",points.len(),352025,current.decoded_budget_bytes()-before);
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn actual_postgis_original_pages_select_complete_native_child()->Result<()> {
+    use base64::{engine::general_purpose::STANDARD,Engine};
+    use sha2::{Digest,Sha256};
+    use crate::{data::postgis_wkb::{ORIGINAL_WKB_FIELD,MAX_ORIGINAL_FEATURE_WKB},sdk::{VectorScene,Backend,Style}};
+    let index:Value=serde_json::from_str(include_str!("../../tests/fixtures/tegola-original-page-index.json"))?;
+    let anchor=Tile::new(14,5000,5000)?;let target=Tile::new(22,1280131,1280126)?;
+    let needed=target.lonlat_bounds(1200.);
+    let descriptors=index["pages"].as_array().context("missing original page descriptors")?;
+    let payloads=index["payloads"].as_object().context("missing selected original page bytes")?;
+    assert_eq!(descriptors.len(),61);let mut all=BTreeSet::new();let mut selected=BTreeSet::new();let mut combined=Vec::new();let mut total=0usize;let mut wkb_bytes=0usize;
+    let spec=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"l_aa".into(),fields:BTreeMap::from([(ORIGINAL_WKB_FIELD.into(),"String".into()),("category".into(),"String".into()),("rank".into(),"Number".into())]),filter:None},geometry_kind:MvtGeometryKind::Point};
+    let mut previous=None;
+    for page in descriptors {
+        let id=page["id"].as_u64().context("invalid page identity")?;
+        ensure!(all.insert(id)&&previous.is_none_or(|v|id>v),"duplicate or unordered page");previous=Some(id);
+        let bbox:[f64;4]=serde_json::from_value(page["bbox"].clone())?;
+        ensure!(bbox.iter().all(|v|v.is_finite())&&bbox[0]<=bbox[2]&&bbox[1]<=bbox[3],"invalid page bounds");
+        if bbox[0]>needed[2]||bbox[2]<needed[0]||bbox[1]>needed[3]||bbox[3]<needed[1]{continue;}
+        let key=id.to_string();selected.insert(key.clone());
+        let raw=STANDARD.decode(payloads.get(&key).and_then(Value::as_str).context("missing intersecting page")?)?;
+        let digest=format!("{:x}",Sha256::digest(&raw));ensure!(page["sha256"]==digest&&page["bytes"].as_u64()==Some(raw.len() as u64),"page receipt mismatch");
+        let mut tile=validate_project_bytes_for_generation(anchor,&raw,&[spec.clone()],MAX_PROJECT_DECODED_BYTES)?;
+        tile.restore_original_geometries(&BTreeMap::from([("l_aa".into(),(MvtGeometryKind::Line,MAX_ORIGINAL_FEATURE_WKB,None))]))?;
+        total=total.checked_add(tile.decoded_budget_bytes()).context("selected page decode overflow")?;
+        ensure!(total<=MAX_PROJECT_DECODED_BYTES,"selected complete page aggregate admission exceeded");
+        let geojson::GeoJson::FeatureCollection(fc)=tile.into_layers().pop().unwrap().into_json()else{bail!("invalid complete page collection")};
+        ensure!(Some(fc.features.len() as u64)==page["features"].as_u64(),"page feature count mismatch");
+        let mut exact=[f64::INFINITY,f64::INFINITY,f64::NEG_INFINITY,f64::NEG_INFINITY];
+        let mut vertices=0usize;
+        for f in &fc.features{
+            let geojson::Value::LineString(points)=&f.geometry.as_ref().context("missing complete source geometry")?.value else{bail!("unexpected complete page geometry")};
+            vertices+=points.len();for p in points{exact[0]=exact[0].min(p[0]);exact[1]=exact[1].min(p[1]);exact[2]=exact[2].max(p[0]);exact[3]=exact[3].max(p[1]);}
+            let p=f.properties.as_ref().unwrap();ensure!(!p.contains_key(ORIGINAL_WKB_FIELD)&&p.contains_key("category")&&p.contains_key("rank"),"original page attributes differ");
+        }
+        ensure!(exact.into_iter().zip(bbox).all(|(a,b)|(a-b).abs()<1e-12),"page bounds differ from complete WKB");
+        let bytes=vertices*16+fc.features.len()*9;ensure!(Some(bytes as u64)==page["wkb_bytes"].as_u64(),"original page byte witness differs");wkb_bytes+=bytes;
+        combined.extend(fc.features);
+    }
+    assert_eq!(selected,payloads.keys().cloned().collect());assert_eq!(selected.len(),6);
+    assert!(combined.len()<2001&&combined.len()>9&&wkb_bytes<6770025);
+    let scene=VectorScene::new(geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:combined,foreign_members:None}))?;
+    let reference=VectorScene::new(include_str!("../../tests/fixtures/tegola-original-page-child.geojson").parse()?)?;
+    let mut style=Style::default();style.generalize=true;style.fill=[0.;4];style.stroke=[0.1,0.2,0.7,1.];style.width=2.;style.point=[0.;4];
+    for labels in [false,true]{if labels{style.label=Some(crate::labels::LabelStyle{field:"category".into(),repeat_distance:0.,size:12.,..Default::default()});}
+        let actual=scene.render_rgba(target,&style,Backend::Cpu)?;let expected=reference.render_rgba(target,&style,Backend::Cpu)?;
+        assert_eq!(actual,expected,"complete page selection differs from independent original padded child");assert!(actual.chunks_exact(4).any(|p|p[3]>0));
+    }
+    println!("ACTUAL_POSTGIS_ORIGINAL_PAGE_NATIVE_SELECTION_PASS selected={} full={} wkb_bytes={} decode_budget={}",selected.len(),descriptors.len(),wkb_bytes,total);
+    Ok(())
+}
