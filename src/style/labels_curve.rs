@@ -285,4 +285,41 @@ mod tests{
         Ok(())
     }
 
+    #[test]
+    fn actual_postgis_measured_curve_fragments_match_original_full_path()->Result<()>{
+        use base64::{engine::general_purpose::STANDARD,Engine};
+        use crate::mvt_decode::{MvtLayerSpec,ProjectMvtLayerSpec,MvtGeometryKind,NATIVE_MEASURE_FIELD,validate_measured_project_bytes};
+        use crate::tile::{Tile,project};
+        use std::collections::{BTreeMap,BTreeSet};
+        let original:geojson::GeoJson=include_str!("../../tests/fixtures/tegola-measured-curve-original.geojson").parse()?;
+        let geojson::GeoJson::FeatureCollection(fc)=original else{anyhow::bail!("curve reference collection")};
+        let f=&fc.features[0];let geojson::Value::LineString(coords)=&f.geometry.as_ref().unwrap().value else{anyhow::bail!("curve reference path")};
+        let text=f.properties.as_ref().unwrap()["name"].as_str().unwrap();
+        let style=style();let run=CurveRun::shape(text,&style,16.)?.unwrap();
+        let points=coords.iter().map(|p|project(p)).collect::<Result<Vec<_>>>()?;
+        let full=CurvePath::new(&points,22).unwrap();let reference=full.place(&run,full.total()*0.5,&style).unwrap();
+        let make=|curve:CurvePlacement|super::super::Candidate::new_curve(curve,text.into(),1.,7,&run);
+        let left=Tile::new(22,1280255,1280128)?;
+        let origin=[left.x as f64*256.,left.y as f64*256.];
+        let mut wide=vec![0;512*256*4];
+        super::super::paint_candidates(vec![make(reference)],&style,origin,512,256,&mut wide)?;
+        let fixtures=[(Tile::new(17,40007,40004)?,include_str!("../../tests/fixtures/tegola-measured-curve-left.b64")),
+                      (Tile::new(17,40008,40004)?,include_str!("../../tests/fixtures/tegola-measured-curve-right.b64"))];
+        let scale=crate::generalization::metres_per_px(22);
+        for (i,(anchor,raw)) in fixtures.into_iter().enumerate(){
+            let spec=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"paths".into(),fields:BTreeMap::from([("name".into(),"String".into()),(NATIVE_MEASURE_FIELD.into(),"String".into())]),filter:None},geometry_kind:MvtGeometryKind::Line};
+            let bytes=STANDARD.decode(raw.trim())?;
+            let layer=validate_measured_project_bytes(anchor,&bytes,&[spec],&BTreeSet::from(["paths".into()]))?.into_layers().pop().unwrap();
+            let geojson::GeoJson::FeatureCollection(fc)=layer.json()else{anyhow::bail!("measured curve collection")};
+            let geojson::Value::LineString(c)=&fc.features[0].geometry.as_ref().unwrap().value else{anyhow::bail!("measured curve path")};
+            let m=&layer.line_measures.as_ref().unwrap()[0];let points=c.iter().map(|p|project(p).map(|p|super::super::world_pixel(22,p))).collect::<Result<Vec<_>>>()?;
+            let fragment=MeasuredCurveFragment::new_world_pixels(points,m.distances().iter().map(|d|d/scale).collect(),m.total()/scale)?;
+            let placed=fragment.place_global(&run,m.total()/scale*0.5,&style)?.unwrap();
+            let mut half=vec![0;256*256*4];super::super::paint_candidates(vec![make(placed)],&style,[origin[0]+i as f64*256.,origin[1]],256,256,&mut half)?;
+            assert!(half.chunks_exact(4).any(|p|p[3]>0));
+            for y in 0..256{assert_eq!(&wide[(y*512+i*256)*4..(y*512+(i+1)*256)*4],&half[y*256*4..(y+1)*256*4],"actual measured curved glyph seam differs");}
+        }
+        println!("ACTUAL_POSTGIS_MEASURED_CURVE_SOURCE_RGBA_PASS");Ok(())
+    }
+
 }
