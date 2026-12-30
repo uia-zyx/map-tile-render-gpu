@@ -43,6 +43,7 @@ impl Default for OnlineJobs {fn default()->Self {Self{jobs:Mutex::new(HashMap::n
 struct Job { state:Mutex<Value>,cancel:watch::Sender<bool>,created:u64 }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
 pub(super) struct Start {dataset_id:String}
+fn find_dataset(id:&str)->Option<Dataset>{ DATASETS.iter().copied().find(|d|d.id==id) }
 fn snapshot(j:&Job)->Value{j.state.lock().map(|s|s.clone()).unwrap_or_else(|_|json!({"state":"failed","error":"download state unavailable"}))}
 fn terminal(v:&Value)->bool{matches!(v["state"].as_str(),Some("complete"|"failed"|"cancelled"))}
 fn update(j:&Job,v:Value){if let Ok(mut s)=j.state.lock(){*s=v}}
@@ -51,9 +52,12 @@ fn lookup(s:&ProjectStore,key:&str,jid:&str)->std::result::Result<Arc<Job>,ApiEr
 }
 pub(super) async fn catalog(State(s):State<ProjectStore>,AxPath(key):AxPath<String>)->Reply<Value>{
     require_active(&s,&key).await?;
-    let jobs=s.inner.online_jobs.jobs.lock().map_err(|_|invalid())?;
-    let latest=jobs.iter().filter(|((project,_),_)|project==&key).max_by_key(|(_,j)|j.created).map(|(_,j)|snapshot(j));
-    Ok(Json(json!({"datasets":DATASETS,"latest":latest})))
+    let latest={
+        let jobs=s.inner.online_jobs.jobs.lock().map_err(|_|invalid())?;
+        jobs.iter().filter(|((project,_),_)|project==&key).max_by_key(|(_,j)|j.created).map(|(_,j)|snapshot(j))
+    };
+    let staged=tokio::task::spawn_blocking(move||staged_extracts(&s,&key)).await.map_err(|e|failed(e.into()))?.map_err(failed)?;
+    Ok(Json(json!({"datasets":DATASETS,"latest":latest,"staged":staged})))
 }
 pub(super) async fn status(State(s):State<ProjectStore>,AxPath((key,jid)):AxPath<(String,String)>)->Reply<Value>{
     require_active(&s,&key).await?; let job=lookup(&s,&key,&jid)?; Ok(Json(snapshot(&job)))
@@ -78,7 +82,11 @@ async fn checksum(client:&reqwest::Client,url:&str)->Result<String>{
     while let Some(chunk)=res.chunk().await?{
         ensure!(bytes.len()+chunk.len()<=1024,"checksum exceeds limit"); bytes.extend_from_slice(&chunk);
     }
-    let text=std::str::from_utf8(&bytes)?;
+    parse_checksum(&bytes)
+}
+fn parse_checksum(bytes:&[u8])->Result<String>{
+    ensure!(bytes.len()<=1024,"checksum exceeds limit");
+    let text=std::str::from_utf8(bytes)?;
     let digest=text.split_whitespace().next().context("missing checksum")?;
     ensure!(digest.len()==32&&digest.bytes().all(|v|v.is_ascii_hexdigit()),"invalid publisher checksum");
     Ok(digest.to_ascii_lowercase())
@@ -91,6 +99,33 @@ fn staging_dir(s:&ProjectStore,key:&str)->Result<PathBuf>{
     if !exists(&dir)?{fs::create_dir(&dir)?;}
     checked_dir(s.root()?,&dir)?;
     Ok(dir)
+}
+fn parse_staged_name(name:&str)->Option<(Dataset,&str)>{
+    let stem=name.strip_suffix(".osm.pbf")?;
+    let (id,hash)=stem.rsplit_once('-')?;
+    if hash.len()!=64||!hash.bytes().all(|v|v.is_ascii_digit()||matches!(v,b'a'..=b'f')){return None;}
+    let d=find_dataset(id)?;
+    (d.kind=="osm_pbf").then_some((d,hash))
+}
+/// Restore durable stage receipts after a server restart. The importer will
+/// check SHA-256 against file contents, not assume a filename is proof.
+fn staged_extracts(s:&ProjectStore,key:&str)->Result<Vec<Value>>{
+    let project=s.project(key,false)?.context("missing project")?;
+    let dir=project.join("online-downloads");
+    if !exists(&dir)?{return Ok(Vec::new());}
+    checked_dir(s.root()?,&dir)?;
+    let mut result=Vec::new();
+    for entry in fs::read_dir(&dir)?.take(32){
+        let e=entry?;
+        let name=e.file_name();
+        let Some(name)=name.to_str() else{continue};
+        let Some((dataset,sha))=parse_staged_name(name) else{continue};
+        let md=checked_file(s.root()?,&e.path())?;
+        if md.len()==0||md.len()>PBF_LIMIT{continue;}
+        result.push(json!({"dataset_id":dataset.id,"path":format!("{key}/online-downloads/{name}"),"sha256":sha,"size_bytes":md.len()}));
+    }
+    result.sort_by(|a,b|a["path"].as_str().cmp(&b["path"].as_str()));
+    Ok(result)
 }
 fn remaining(dir:&Path)->Result<u64>{
     let mut used=0u64;let mut files=0usize;
@@ -181,7 +216,7 @@ async fn run(s:&ProjectStore,key:&str,d:Dataset,jid:&str,j:&Job,rx:&mut watch::R
 }
 pub(super) async fn start(State(s):State<ProjectStore>,AxPath(key):AxPath<String>,Json(req):Json<Start>)->Reply<Value>{
     require_active(&s,&key).await?;
-    let d=*DATASETS.iter().find(|d|d.id==req.dataset_id).ok_or_else(invalid)?;
+    let d=find_dataset(&req.dataset_id).ok_or_else(invalid)?;
     let permit=s.inner.online_jobs.permit.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::TOO_MANY_REQUESTS,"another online dataset download is running"))?;
     let n=NEXT.fetch_add(1,Ordering::Relaxed);let jid=format!("online-{n:016x}");
     let (tx,mut rx)=watch::channel(false);
@@ -225,6 +260,32 @@ pub(super) async fn start(State(s):State<ProjectStore>,AxPath(key):AxPath<String
             if d.kind=="osm_pbf"{assert_eq!(d.checksum.unwrap(),format!("{}.md5",d.url));}
         }
         assert!(serde_json::from_value::<Start>(json!({"dataset_id":"osm-monaco","url":"https://localhost"})).is_err());
+    }
+    #[test] fn stage_receipt_and_digest_parser(){
+        let sha="abcdef0123456789".repeat(4);
+        let valid=format!("osm-monaco-{sha}.osm.pbf");
+        assert_eq!(parse_staged_name(&valid).unwrap().1,sha);
+        assert!(parse_staged_name(&format!("earth-lakes-{sha}.osm.pbf")).is_none());
+        assert!(parse_staged_name(&format!("../osm-monaco-{sha}.osm.pbf")).is_none());
+        assert!(parse_staged_name("osm-monaco-unsafe.osm.pbf").is_none());
+        let md5="ABCDEF0123456789".repeat(2);
+        assert_eq!(parse_checksum(format!("{md5}  monaco.osm.pbf\n").as_bytes()).unwrap(),md5.to_lowercase());
+        for malformed in ["<!DOCTYPE html>", "1234", "https://127.0.0.1/"]{assert!(parse_checksum(malformed.as_bytes()).is_err());}
+        assert!(parse_checksum(&vec![b'a';1025]).is_err());
+    }
+    #[test] fn unknown_provider_targets_are_not_resolved(){
+        for value in ["https://127.0.0.1/", "http://169.254.169.254/", "../osm-monaco", "file:///etc/passwd","osm-monaco?url=http://localhost"]{
+            assert!(find_dataset(value).is_none());
+        }
+    }
+    #[tokio::test] async fn earth_geojson_flows_through_native_validator(){
+        let doc=br#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:OGC:1.3:CRS84"}},"features":[{"type":"Feature","properties":{"name":"Coast"},"geometry":{"type":"LineString","coordinates":[[1,2],[3,4]]}}]}"#;
+        let normalized=normalize_earth(doc).unwrap();
+        let (bytes,meta)=project_upload::validate(Format::Geojson,normalized.into()).await.unwrap();
+        let metadata=serde_json::to_value(meta).unwrap();
+        assert_eq!(metadata["kind"],"vector");
+        assert_eq!(metadata["feature_count"],1);
+        assert!(Format::Geojson.asset_path("earth-coastline.geojson",&bytes).starts_with("data/uploads/earth-coastline-"));
     }
     #[test] fn only_explicit_crs84_is_removed(){
         let data=br#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:OGC:1.3:CRS84"}},"features":[]}"#;

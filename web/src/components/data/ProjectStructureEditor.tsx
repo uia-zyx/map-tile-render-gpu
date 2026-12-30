@@ -2,7 +2,6 @@ import {useTranslation,translateIssue} from "../../i18n";
 import {useEffect,useRef,useState} from 'react';
 import {Database,Layers3,Trash2,X,ChevronUp,ChevronDown,Upload,FolderOpen,Plus,File,Search,ChevronLeft,ChevronRight,ChevronDown as Expand} from 'lucide-react';
 import {CogPreparation} from './CogPreparation';
-import {OnlineDataCatalog} from './OnlineDataCatalog';
 import {CatalogFieldBrowser} from './CatalogFieldBrowser';
 import {groupProjectSources,sourceGroupMatches,type SourceGroup} from '../../domain/project/sourceGroups';
 import {CompositionOptions} from '../styles/CompositionOptions';
@@ -22,7 +21,7 @@ import {moveProjectSibling} from '../../domain/project/projectDomain';
 import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,bindingFor,querySourceForParent,queryGroupTreeError,removeNode,duplicateNode,newNodeId,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,effectiveZoomRange,effectiveScaleRange,configuredLayer,assetKind,assetTitle,isDemPath,projectLayerIsHillshade,uploadLimit,suggestedSourceId,DATASET_FORMATS,isGeoPackage,requiresVectorLayer,parseGeoPackageCatalog,type GeoPackageCatalog,type UploadedAsset,type ActiveInputs,type AssetRef} from '../../domain/project/projectEditDomain';
 import type {ProjectDraft,ProjectNode,ProjectSource,Style} from '../../domain/types';
 export type StructureIntent={kind:'group'|'layer';parent:string|null}|{kind:'edit';id:string;focus?:'filter'|'properties'};
-type Props={connectionPick?:{kind:'catalog'|'configured';choice:string;table?:string}|null;onPickConsumed?:()=>void;onVectorOptimize?:(sourceId:string)=>void;onOpenLayer?:(layerId:string)=>void;prefix:string;zoom:number;initial:ProjectDraft;mode:'data'|'node';intent?:StructureIntent;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>;onDirty?:(dirty:boolean)=>void};
+type Props={connectionPick?:{kind:'catalog'|'configured'|'asset';choice:string;table?:string;asset?:AssetRef}|null;onPickConsumed?:()=>void;onVectorOptimize?:(sourceId:string)=>void;onOpenLayer?:(layerId:string)=>void;prefix:string;zoom:number;initial:ProjectDraft;mode:'data'|'node';intent?:StructureIntent;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>;onDirty?:(dirty:boolean)=>void};
 type Meta={columns:FilterColumn[];schema?:string;table?:string;geometry_type?:string;srid?:number;geometry_column?:string};
 export function ProjectStructureEditor(p:Props){
  const {t,language,setLanguage}=useTranslation();
@@ -47,6 +46,7 @@ export function ProjectStructureEditor(p:Props){
  useEffect(()=>{p.onDirty?.(dirty);return()=>p.onDirty?.(false);},[dirty,p.onDirty]);
  useEffect(()=>{const ctrl=new AbortController();Promise.all([getJson<ActiveInputs>(p.prefix+'/available-sources',ctrl.signal),getJson<{assets:AssetRef[]}>(p.prefix+'/assets',ctrl.signal)]).then(([a,b])=>{if(!ctrl.signal.aborted){setInputs(a);setAssets(b.assets.filter(x=>assetKind(x)!==null));}}).catch(e=>{if(!ctrl.signal.aborted)setLoadError("Источники недоступны: "+e.message)});return()=>ctrl.abort();},[p.prefix]);
  useEffect(()=>{const pick=p.connectionPick;if(p.mode!=='data'||!pick||!inputs)return;
+ if(pick.kind==='asset'){if(pick.asset&&pick.asset.path===pick.choice&&assetKind(pick.asset)){const item=pick.asset;setAssets(previous=>[...previous.filter(a=>a.path!==item.path),item].sort((a,b)=>a.path.localeCompare(b.path)));chooseAsset(item.path);}p.onPickConsumed?.();return;}
  const valid=pick.kind==='catalog'?inputs.catalog.sources.some(s=>s.id===pick.choice&&s.tables.some(t=>t.id===pick.table)):inputs.configured.some(l=>l.id===pick.choice);
  if(valid){setSourceKind(pick.kind);setChoice(pick.choice);setTable(pick.table??'');setSourceId(suggestedSourceId(pick.table?pick.choice+'-'+pick.table:pick.choice,draft.sources));requestAnimationFrame(()=>sourceAliasInput.current?.focus());}
  p.onPickConsumed?.();
@@ -241,7 +241,6 @@ export function ProjectStructureEditor(p:Props){
        {uploadError&&<p role="alert" className="notice warning">{translateIssue(t,uploadError)}</p>}
       </div>
      </section>
-     <OnlineDataCatalog key={p.prefix} prefix={p.prefix} onReady={item=>{setAssets(previous=>[...previous.filter(a=>a.path!==item.path),item].sort((a,b)=>a.path.localeCompare(b.path)));chooseAsset(item.path);}}/>
      <section className="data-card data-add-section" aria-label={t("Добавить источник")}>
       <div className="data-section-heading"><h2><Plus size={18}/> {t("Добавить источник")}</h2></div>
       <div className="data-add-form">

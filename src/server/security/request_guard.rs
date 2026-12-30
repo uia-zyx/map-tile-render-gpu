@@ -403,6 +403,8 @@ mod tests {
             (Method::POST, "/patterns", false),
             (Method::PUT, "/api/projects/demo", false),
             (Method::POST, "/api/projects/demo/assets/import", false),
+            (Method::POST, "/api/projects/demo/assets/online", false),
+            (Method::DELETE, "/api/projects/demo/assets/online/online-0000000000000001", false),
             (Method::POST, "/exports/xyz", false),
             (Method::POST, "/terrain/derive", false),
             (Method::POST, "/ai/project-style", false),

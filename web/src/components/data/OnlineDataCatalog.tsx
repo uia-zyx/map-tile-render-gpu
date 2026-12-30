@@ -5,16 +5,17 @@ import {getJson,postJson} from '../../api/client';
 import type {AssetRef} from '../../domain/project/projectEditDomain';
 type Dataset={id:string;title_ru:string;title_en:string;provider:string;kind:'geojson'|'osm_pbf';url:string;source_url:string;license:string;license_url:string;attribution:string;limit_bytes:number;checksum:string|null};
 type Receipt={kind:'asset';asset:AssetRef}|{kind:'osm_pbf';path:string;size_bytes:number};
+type Staged={dataset_id:string;path:string;sha256:string;size_bytes:number};
 type Job={id:string;dataset_id:string;state:'running'|'publishing'|'complete'|'failed'|'cancelled';stage?:string;bytes?:number;total_bytes?:number|null;error_code?:string;result?:{dataset:Dataset;receipt:Receipt;sha256:string;checksum_verified:boolean}};
 const mib=(n:number)=>(n/1048576).toFixed(2)+' MiB';
 export function OnlineDataCatalog({prefix,onReady}:{prefix:string;onReady:(asset:AssetRef)=>void}){
  const {language}=useTranslation(),ru=language==='ru',msg=(r:string,e:string)=>ru?r:e;
  const base=prefix+'/assets/online';
- const [expanded,setExpanded]=useState(false),[items,setItems]=useState<Dataset[]>([]),[selected,setSelected]=useState(''),[job,setJob]=useState<Job|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[cancelRequested,setCancelRequested]=useState(false);
+ const [expanded,setExpanded]=useState(false),[items,setItems]=useState<Dataset[]>([]),[staged,setStaged]=useState<Staged[]>([]),[selected,setSelected]=useState(''),[job,setJob]=useState<Job|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[cancelRequested,setCancelRequested]=useState(false);
  const running=job?.state==='running'||job?.state==='publishing';
  useEffect(()=>{
   if(!expanded)return;const ctrl=new AbortController();
-  getJson<{datasets:Dataset[];latest:Job|null}>(base,ctrl.signal).then(data=>{if(!ctrl.signal.aborted){setItems(data.datasets);setSelected(old=>data.datasets.some(d=>d.id===old)?old:data.latest?.dataset_id??data.datasets[0]?.id??'');setJob(data.latest);setError('');}}).catch(()=>{if(!ctrl.signal.aborted)setError(msg('Каталог недоступен.','Catalog unavailable.'));});
+  getJson<{datasets:Dataset[];latest:Job|null;staged:Staged[]}>(base,ctrl.signal).then(data=>{if(!ctrl.signal.aborted){setItems(data.datasets);setStaged(data.staged);setSelected(old=>data.datasets.some(d=>d.id===old)?old:data.latest?.dataset_id??data.datasets[0]?.id??'');setJob(data.latest);setError('');}}).catch(()=>{if(!ctrl.signal.aborted)setError(msg('Каталог недоступен.','Catalog unavailable.'));});
   return()=>ctrl.abort();
  },[base,expanded,ru]);
  useEffect(()=>{
@@ -68,6 +69,7 @@ export function OnlineDataCatalog({prefix,onReady}:{prefix:string;onReady:(asset
      <details><summary>SHA-256</summary><code style={{overflowWrap:'anywhere'}}>{job.result?.sha256}</code></details>
     </div>}
     {error&&<p role="alert" className="notice warning">{error}{running&&<button type="button" className="secondary" onClick={()=>void refresh()}>{msg('Обновить статус','Refresh status')}</button>}</p>}
+    {staged.length>0&&<details><summary>{msg('Ранее скачанные PBF','Previously downloaded PBF')} · {staged.length}</summary>{staged.filter(v=>receipt?.kind!=='osm_pbf'||receipt.path!==v.path).map(v=><div key={v.path} className="small muted"><p>{items.find(d=>d.id===v.dataset_id)?.[ru?'title_ru':'title_en']??v.dataset_id} · {mib(v.size_bytes)}</p><code style={{overflowWrap:'anywhere'}}>{v.path}</code><details><summary>OSM_SHA256</summary><code style={{overflowWrap:'anywhere'}}>{v.sha256}</code></details></div>)}<p className="small muted">{msg('Контрольная сумма из имени файла будет перепроверена импортером.','The importer rechecks the checksum from the file name.')}</p></details>}
     <p className="small muted">{msg('PDF: обычный документ не является геоданными. Геопривязанный GeoPDF сперва преобразуйте в GeoTIFF.','Ordinary PDF is not geodata. Convert georeferenced GeoPDF to GeoTIFF first.')}</p>
    </div>
   </details>

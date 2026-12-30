@@ -900,7 +900,7 @@ fn preview_plan<'a>(app:&App,rt:&'a Runtime)->Result<&'a PortablePreview>{
  let groups=rt.cache.specs().iter().filter(|s|{
   let name=&s.layer.name;
   let original=rt.cache.original_geometry_source(name).is_some();
-  bound.contains(name)&&(!original||super::native_mvt::available())&&
+  bound.contains(name)&&(!original||rt.cache.group_shards_enabled()&&super::native_mvt::available())&&
    archive_membership_authorized(rt.cache.memberships(name).map(|m|m.keys().map(String::as_str).collect()),
     rt.bindings.values().filter(|l|l.source_layer==*name).map(|l|l.member.as_deref()).collect(),
     rt.retained_native_subset&&!original)
@@ -1028,14 +1028,20 @@ pub(super) fn mbtiles_profile(app:&App,revision:&str,lo:u8,hi:u8,allow_subset:bo
     Ok((profile,groups))
 }
 pub(super) async fn mbtiles_bytes(app:&Shared,t:Tile,groups:&BTreeSet<String>)->Result<Vec<u8>>{
+    portable_bytes(app,t,groups,None).await
+}
+async fn portable_bytes(app:&Shared,t:Tile,groups:&BTreeSet<String>,preview:Option<&BTreeMap<String,map_tile_render_gpu::mvt_decode::PublicMvtLayerSubset>>)->Result<Vec<u8>>{
     let rt=app.tegola.as_ref().context("Tegola generation unavailable")?;
     rt.verify(app)?;
     let selected=rt.public_groups(app,t.z).intersection(groups).cloned().collect::<BTreeSet<_>>();
-    let bytes=if (rt.cache.group_shards_enabled()||rt.retained_native_subset)&&selected.is_empty(){Vec::new()}
+    let bytes=if (preview.is_some()||rt.cache.group_shards_enabled()||rt.retained_native_subset)&&selected.is_empty(){Vec::new()}
         else if rt.cache.group_shards_enabled(){rt.acquire_selected(app,t,Some(&selected)).await?.into_encoded().bytes}
         else{rt.acquire(app,t).await?.into_encoded().bytes};
     rt.verify(app)?;
-    let portable=if bytes.is_empty(){bytes}else if rt.retained_native_subset{
+    let portable=if let Some(preview)=preview{
+        let profiles=preview.iter().filter(|(k,_)|selected.contains(*k)).map(|(k,v)|(k.clone(),v.clone())).collect::<BTreeMap<_,_>>();
+        tokio::task::spawn_blocking(move||map_tile_render_gpu::mvt_decode::public_cache_mvt_subset(&bytes,&profiles)).await??
+    }else if bytes.is_empty(){bytes}else if rt.retained_native_subset{
         let profiles=rt.archive_subset_profiles(app,&selected)?;
         tokio::task::spawn_blocking(move||map_tile_render_gpu::mvt_decode::archive_cache_mvt_subset(&bytes,&profiles)).await??
     }else{tokio::task::spawn_blocking(move||map_tile_render_gpu::mvt_decode::portable_cache_mvt(&bytes)).await??};
@@ -1060,9 +1066,10 @@ pub(super) async fn mbtiles_bytes(app:&Shared,t:Tile,groups:&BTreeSet<String>)->
         let memo=RequestMemo::default();
         let parent=rt.prepare_native_groups(app,t,t,&name,None,bbox,&memo).await?;
         let source=parent.layers.get(&name).context("verified original MVT source group missing")?.json.clone();
-        let profiles=rt.retained_native_subset.then(||rt.archive_subset_profiles(app,&BTreeSet::from([name.clone()]))).transpose()?;
-        let fields=rt.cache.specs().iter().find(|s|s.layer.name==name).context("missing original group fields")?.layer.fields.keys().filter(|k|k.as_str()!="__rms_full_geometry"&&profiles.as_ref().is_none_or(|profiles|{
-            let profile=&profiles[&name];if k.as_str()==MEMBER_FIELD{profile.memberships.is_some()}else{profile.fields.contains(*k)&&!k.starts_with("__rms_")}
+        let profiles=(preview.is_none()&&rt.retained_native_subset).then(||rt.archive_subset_profiles(app,&BTreeSet::from([name.clone()]))).transpose()?;
+        let profile=preview.or(profiles.as_ref()).and_then(|profiles|profiles.get(&name));
+        let fields=rt.cache.specs().iter().find(|s|s.layer.name==name).context("missing original group fields")?.layer.fields.keys().filter(|k|k.as_str()!="__rms_full_geometry"&&profile.is_none_or(|profile|{
+            if k.as_str()==MEMBER_FIELD{profile.memberships.is_some()}else{profile.fields.contains(*k)&&!k.starts_with("__rms_")}
         })).cloned().collect::<Vec<_>>();
         let (encoded,next)=tokio::task::spawn_blocking(move||->Result<_>{
             let scene=Scene::new((*source).clone())?;
@@ -1075,7 +1082,10 @@ pub(super) async fn mbtiles_bytes(app:&Shared,t:Tile,groups:&BTreeSet<String>)->
         rt.verify(app)?;
     }
     let raw=super::native_mvt::encode_tile(output)?;
-    let result=map_tile_render_gpu::mvt_decode::portable_cache_mvt(&raw)?;
+    let result=if let Some(preview)=preview{
+        let profiles=preview.clone();
+        tokio::task::spawn_blocking(move||map_tile_render_gpu::mvt_decode::public_cache_mvt_subset(&raw,&profiles)).await??
+    }else{map_tile_render_gpu::mvt_decode::portable_cache_mvt(&raw)?};
     rt.verify(app)?;Ok(result)
 }
 
@@ -1089,9 +1099,7 @@ pub(super) async fn tile(app:&Shared,z:u8,x:u32,y:&str,query:TileQuery)->ApiResu
     if query.preview{
         let plan=preview_plan(app,rt).map_err(|e|source_error(app,None,t,e))?;
         let groups=plan.profiles.keys().cloned().collect::<BTreeSet<_>>();
-        let bytes=mbtiles_bytes(app,t,&groups).await.map_err(|e|source_error(app,None,t,e))?;
-        let profiles=plan.profiles.clone();
-        let bytes=tokio::task::spawn_blocking(move||map_tile_render_gpu::mvt_decode::public_cache_mvt_subset(&bytes,&profiles)).await.map_err(|e|fail(e.into()))?.map_err(|e|source_error(app,None,t,e))?;
+        let bytes=portable_bytes(app,t,&groups,Some(&plan.profiles)).await.map_err(|e|source_error(app,None,t,e))?;
         rt.verify(app).map_err(|e|source_error(app,None,t,e))?;
         return Ok(([(header::CONTENT_TYPE,"application/vnd.mapbox-vector-tile"),(header::CONTENT_ENCODING,"gzip"),(header::CACHE_CONTROL,"no-store")],bytes).into_response());
     }

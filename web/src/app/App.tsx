@@ -12,7 +12,8 @@ import type {StyleSpecification} from "maplibre-gl";
 import {VectorSnapshotPanel} from "../components/data/VectorSnapshotPanel";
 import {MbtilesExportPanel} from "../components/data/MbtilesExportPanel";
 import {ProjectPicker} from '../components/data/ProjectPicker';
-import type {ActiveInputs} from '../domain/project/projectEditDomain';
+import type {ActiveInputs,AssetRef} from '../domain/project/projectEditDomain';
+import {OnlineDataCatalog} from '../components/data/OnlineDataCatalog';
 import {ConnectionsPanel} from '../components/data/ConnectionsPanel';
 import {ProjectStructureEditor,type StructureIntent} from '../components/data/ProjectStructureEditor';
 import {mergeProjectLayers,projectTree,projectOrder,moveProjectLayer,projectMetadataRef,declaredDrawingLayers} from '../domain/project/projectDomain';
@@ -50,7 +51,7 @@ const DEFAULT_HOME:HomeView={lon:0,lat:0,zoom:2};
 const isHome=(h:HomeView|null|undefined):h is HomeView=>!!h&&Number.isFinite(h.lon)&&Math.abs(h.lon)<=180&&Number.isFinite(h.lat)&&Math.abs(h.lat)<=85.05112878&&Number.isInteger(h.zoom)&&h.zoom>=0&&h.zoom<=22;
 type Drawer='layers'|'inspector'|null;
 type Workspace='settings'|'data'|'map'|'export';
-type SourcePick={kind:'catalog'|'configured';choice:string;table?:string};
+type SourcePick={kind:'catalog'|'configured'|'asset';choice:string;table?:string;asset?:AssetRef};
 const readWorkspace=():Workspace=>{const value=new URLSearchParams(location.search).get('workspace');return value==='atlas'||value==='export'?'export':value==='data'||value==='settings'?value:'map';};
 function storedTheme(){try{return localStorage.getItem('map-tile-gpu.theme')||'system';}catch{return 'system';}}
 export function App(){
@@ -407,6 +408,7 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
       </details>
     </section>
    </>:<>
+    {project&&<OnlineDataCatalog key={prefix} prefix={prefix} onReady={asset=>setSourcePick({kind:'asset',choice:asset.path,asset})}/> }
     {project?<ProjectStructureEditor key={scope+':'+dataRevision} zoom={zoom} prefix={prefix} initial={mergeProjectLayers(effectiveProject!,layers)} mode="data" connectionPick={sourcePick} onPickConsumed={()=>setSourcePick(null)} onVectorOptimize={openLiveCache} onOpenLayer={openDataLayer} onDirty={setDataDirty} onClose={()=>{}} onApply={applyStructure}/>:<><section className="data-card"><h2>{t("Выберите проект")}</h2><p>{t("Создайте свой проект, чтобы подключать файлы и управлять слоями. Карта сервера доступна для просмотра.")}</p></section><button className="secondary" onClick={()=>go('settings')}><Settings2 size={16}/> {t("Открыть настройки")}</button></>}
     {project&&<section className="data-card data-terrain-section"><h2><Mountain size={18}/> {t("Рельеф")}</h2><button className="secondary" disabled={saving||unsaved} onClick={()=>{if(aggregateActive)switchOutput('png');setMapTool('terrain');}}><Mountain size={16}/> {t("Создать рельеф")}</button></section>}
     {layers.length>0&&<details className="data-card data-layer-diagnostics data-disclosure"><summary><ScanSearch size={16}/> <strong>{t("Диагностика слоя")}</strong></summary><label className="field">{t("Слой")}<select aria-label={t("Слой для диагностики")} value={diagnosticLayer} onChange={e=>setDiagnosticLayer(e.target.value)}><option value="">{t("Выберите")}</option>{layers.map(l=><option key={l.id} value={l.id}>{l.title}</option>)}</select></label>{diag&&<MetadataPanel key={'data-'+scope+'-'+diag.id} catalog={catalog} layer={diag} project={project} prefix={prefix} onGeometry={geometry_type=>patch(diag.id,{geometry_type})}/>}</details>}
