@@ -4,8 +4,8 @@ import {useTranslation} from '../../i18n';
 import {DiskCachePanel} from './DiskCachePanel';
 import type {TegolaPreparation} from './useTegolaPreparation';
 import {TegolaPlanDetails} from './TegolaPlanDetails';
-type Props={prefix:string;health:Health|null;dirty:boolean;currentRevision:string|null;preparation:TegolaPreparation;titles:Record<string,string>;onChanged:()=>void};
-export function TegolaCachePanel({prefix,health,dirty,currentRevision,preparation:p,titles,onChanged}:Props){
+type Props={prefix:string;health:Health|null;dirty:boolean;currentRevision:string|null;preparation:TegolaPreparation;titles:Record<string,string>;onLayer?:(id:string)=>void;onChanged:()=>void};
+export function TegolaCachePanel({prefix,health,dirty,currentRevision,preparation:p,titles,onLayer,onChanged}:Props){
  const {t}=useTranslation();const state=health?.tegola_cache;const current=!!state?.available&&!!currentRevision&&state.style_revision===currentRevision;
  return <section id="live-vector-cache" className="data-card data-project-card" aria-label="Tegola" data-testid="tegola-cache-settings">
  <h2><Database size={18}/> {t('Кеш векторов · Tegola')}</h2>
@@ -19,7 +19,7 @@ export function TegolaCachePanel({prefix,health,dirty,currentRevision,preparatio
  {health?.style_features?.vector_mvt!==true&&<p>{t('Выдача PBF отключена оператором: MAP_MVT_ENABLE=1.')}</p>}
  <button type="button" className="primary" disabled={!p.canPrepare} onClick={()=>void p.prepare()}>{t('Подготовить кеш Tegola')}</button>
  <button type="button" className="secondary" disabled={!p.canPlan} onClick={()=>void p.check()}>{t('Проверить совместимость')}</button>
- <TegolaPlanDetails preparation={p} titles={titles}/>
+ <TegolaPlanDetails preparation={p} titles={titles} onLayer={onLayer}/>
  {p.plan&&<button type="button" className="secondary" disabled={!p.canActivate} onClick={()=>void p.activate()}>{t(p.plan.maplibre_style_compatible?'Активировать Tegola':'Активировать Tegola для PNG')}</button>}
  </>}
  <small>{t('Растровые файлы и готовые PNG остаются производными данными, а не вторым векторным кешем.')}</small>
