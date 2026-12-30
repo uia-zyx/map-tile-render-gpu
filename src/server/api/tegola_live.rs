@@ -8,7 +8,7 @@ use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjec
 use serde::Deserialize;
 use map_tile_render_gpu::sdk::{NativeOverlayProfile,mvt_native_split_overlay_profile,mvt_native_shared_base_style};
 use serde_json::Value;
-use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,member_for_filter,coverage_contract,regular_geometry_coverage_supported,PointDomain,point_coverage_contract,managed_point_domain,covering_point_domain};
+use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,source_visibility_mask,member_for_filter,coverage_contract,regular_geometry_coverage_supported,PointDomain,point_coverage_contract,managed_point_domain,covering_point_domain};
 use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},io::Read,time::{Instant,Duration}};
 use tokio::sync::OnceCell;
 
@@ -93,6 +93,11 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         let encoded=encoded_groups.iter().find(|g|g["name"]==leaf.source_layer).context("missing source policy group")?;
         let policy:Option<SourceZoomPolicy>=encoded.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?;
         ensure!(source_zoom_policy(l,&l.cfg.style,spec.geometry_kind,cache.maxzoom())?==policy,"Tegola source zoom schedule differs");
+        if let Some(mask)=cache.source_visibility(&leaf.source_layer,leaf.member.as_deref())?{
+            let required=source_visibility_mask(l,cache.maxzoom());
+            ensure!(mask&required==required,"Tegola saved source visibility differs; recompile source");
+        }
+
         if cache.exact_point_source(&leaf.source_layer){
             let generation=source_cache::managed_regional_generation(l).context("exact Point source authorization changed")?;
             ensure!(generation==active.data_revision&&leaf.overlay_profile==Some(NativeOverlayProfile::ExactPoint),"exact Point source/profile not bound");
@@ -305,6 +310,9 @@ impl Runtime{
         Ok(Some((base,overlay)))
     }
     async fn prepared_at(&self,app:&App,idx:usize,name:&str,anchor:Tile,memo:Option<&RequestMemo>)->Result<PreparedMember>{
+        if let Some(mask)=self.cache.source_visibility(name,self.bindings.get(&idx).and_then(|b|b.member.as_deref()))?{
+            ensure!(mask&(1u32<<anchor.z)!=0,"Tegola physical source visibility excludes overlay anchor; recompile required");
+        }
         let parent=match memo{
             Some(memo)=>memo.slot(anchor)?.get_or_try_init(||self.prepare(app,anchor,memo)).await?.clone(),
             None=>self.prepare(app,anchor,&RequestMemo::default()).await?,
