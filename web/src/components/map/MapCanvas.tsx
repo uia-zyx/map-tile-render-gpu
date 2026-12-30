@@ -108,9 +108,9 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
   drawingData.current=geom?feature(geom):empty();overlay(SKETCH,drawingData.current);
  };
  const clearDrawing=()=>{points.current=[];drawingData.current=empty();overlay(SKETCH,drawingData.current);};
- const finishDrawing=()=>{const p=callbacks.current,geom=p.drawing?drawingGeometry(p.drawing,p.drawTool??'free',points.current):null;window.dispatchEvent(new CustomEvent('rms-drawing-debug',{detail:{event:'finish',tool:p.drawTool,points:[...points.current],geom:geom?.type,coordinates:geom?.type==='LineString'?geom.coordinates.length:null}}));clearDrawing();if(geom)p.onDraw?.(geom);else p.onDrawInvalid?.();};
+ const finishDrawing=()=>{const p=callbacks.current,geom=p.drawing?drawingGeometry(p.drawing,p.drawTool??'free',points.current):null;clearDrawing();if(geom)p.onDraw?.(geom);else p.onDrawInvalid?.();};
  const addDrawPoint=(ev:MapMouseEvent)=>{const p=callbacks.current;if(!p.drawing||p.selecting)return;
-  const point=asLngLat(ev.lngLat.wrap().toArray()),last=points.current.at(-1),tool=p.drawTool??'free';window.dispatchEvent(new CustomEvent('rms-drawing-debug',{detail:{event:'click',tool,point,raw:ev.lngLat.toArray(),current:[...points.current]}}));
+  const point=asLngLat(ev.lngLat.wrap().toArray()),last=points.current.at(-1),tool=p.drawTool??'free';
   if(!point.every(Number.isFinite)||Math.abs(point[1])>85.05112878)return;
   if(!last||Math.hypot(last[0]-point[0],last[1]-point[1])>1e-10)points.current.push(point);
   if(p.drawing==='point'||tool!=='free'&&points.current.length>=shapePointCount(tool))finishDrawing();else sketch();

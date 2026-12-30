@@ -23,7 +23,7 @@ const profile=await mkdtemp(join(tmpdir(),'studio-guide-chrome-'));
 const child=spawn(chrome,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--no-first-run','--no-default-browser-check','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe']});
 let stderr='';
 child.stderr.on('data',data=>{stderr=(stderr+data.toString()).slice(-8000);});
-let socket,drawDiagnostic;
+let socket;
 try{
  const port=await waitFor(async()=>{
   if(child.exitCode!==null)throw Error('Chromium exited '+child.exitCode);
@@ -71,9 +71,7 @@ try{
   const image=await send('Page.captureScreenshot',{format:'png'});
   await writeFile(join(output,name+'.png'),Buffer.from(image.data,'base64'));
  }
- await send('Page.enable');await send('Runtime.enable');await send('Network.enable');
- await send('Page.addScriptToEvaluateOnNewDocument',{source:`window.__drawTrace=[];window.addEventListener('rms-drawing-debug',e=>window.__drawTrace.push(e.detail));window.addEventListener('click',e=>window.__drawTrace.push({event:'dom-click',x:e.clientX,y:e.clientY,target:e.target?.className?.baseVal??e.target?.className}),true);`});
- drawDiagnostic=()=>evaluate('({trace:window.__drawTrace,coords:document.querySelector("#coords")?.innerText,zoom:document.querySelector("#zoomLabel")?.innerText,body:document.body.innerText.slice(-6000)})');
+ await send('Page.enable');await send('Runtime.enable');
  await viewport(1440,900);
  if(process.argv[4]==='hybrid'){
   await navigate('/studio?project=hybrid-browser&lang=ru');
@@ -85,7 +83,7 @@ try{
   await until(`!!document.querySelector('${cancel}') || !!document.querySelector('${draw}')&&!document.querySelector('${draw}').disabled`,'host drawing controls ready');
   if(!await evaluate(`!!document.querySelector('${cancel}')`))await click(draw);
   await until(`!!document.querySelector('${cancel}')`,'host drawing active');
-  const xy=await evaluate(`(()=>{const r=document.querySelector('.maplibregl-canvas-container').getBoundingClientRect();return {x:r.x+r.width*.55,y:r.y+r.height*.50};})()`);
+  const xy=await evaluate(`(()=>{const r=document.querySelector('#map canvas.maplibregl-canvas').getBoundingClientRect();if(r.width<420||r.height<300)throw Error('map drawing canvas has no usable dimensions');return {x:r.x+r.width*.55,y:r.y+r.height*.50};})()`);
   await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:xy.x,y:xy.y});await send('Input.dispatchMouseEvent',{type:'mousePressed',x:xy.x,y:xy.y,button:'left',clickCount:1});await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:xy.x,y:xy.y,button:'left',clickCount:1});
   await waitFor(async()=>{const r=await fetch(base+'/api/projects/hybrid-browser');const j=await r.json();return j.active?.nodes.length===1&&j.active.nodes[0].source_id==='local-source'&&j.active.sources.some(s=>s.host_layer_id==='local'&&s.revision===1);},'real pointer addition persists in same existing layer');
   await until(`document.querySelector('.selected-title .tag')?.textContent.includes('Локальные дополнения')&&!!document.querySelector('#tileStatus')?.textContent.match(/PNG · [1-9][0-9]* получено/)&&!document.querySelector('.map-tile-error')`,'native final image and neutral addition badge');
@@ -109,7 +107,7 @@ try{
  await evaluate('document.querySelector('+JSON.stringify(drawButton)+').click()');
  await until(present(cancelButton),'drawing active');
  await screenshot('drawing-active');
- const xy=await evaluate(`(()=>{const r=document.querySelector('.maplibregl-canvas-container').getBoundingClientRect();return {x:r.x+r.width*.55,y:r.y+r.height*.50};})()`);
+ const xy=await evaluate(`(()=>{const r=document.querySelector('#map canvas.maplibregl-canvas').getBoundingClientRect();if(r.width<420||r.height<300)throw Error('map drawing canvas has no usable dimensions');return {x:r.x+r.width*.55,y:r.y+r.height*.50};})()`);
  await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:xy.x,y:xy.y});
  await send('Input.dispatchMouseEvent',{type:'mousePressed',x:xy.x,y:xy.y,button:'left',clickCount:1});
  await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:xy.x,y:xy.y,button:'left',clickCount:1});
@@ -138,9 +136,10 @@ try{
   assert.ok(buttons.every(b=>b[1]===''&&b[2]&&b[3]),'icon-only compatible flyout');
  };
  const drawAt=async(clicks)=>{
-  const rect=await evaluate(`(()=>{const r=document.querySelector('.maplibregl-canvas-container').getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};})()`);
+  const rect=await evaluate(`(()=>{const r=document.querySelector('#map canvas.maplibregl-canvas').getBoundingClientRect();if(r.width<420||r.height<300)throw Error('map drawing canvas has no usable dimensions');return {x:r.x,y:r.y,w:r.width,h:r.height};})()`);
   for(const [fx,fy] of clicks){
    const x=rect.x+rect.w*fx,y=rect.y+rect.h*fy;
+   assert.ok(await evaluate(`document.elementFromPoint(${x},${y})===document.querySelector('#map canvas.maplibregl-canvas')`),'actual shape control is on drawable canvas');
    await send('Input.dispatchMouseEvent',{type:'mouseMoved',x,y});
    await send('Input.dispatchMouseEvent',{type:'mousePressed',x,y,button:'left',clickCount:1});
    await send('Input.dispatchMouseEvent',{type:'mouseReleased',x,y,button:'left',clickCount:1});
@@ -154,8 +153,9 @@ try{
  await until(enabled(menu),'invalid arc cancelled');
  assert.equal(await revision(arcId),0,'collinear arc never reaches storage');
  await openShapes(['arc']);await click('[data-drawing-tool="arc"]');await until(present(cancelButton),'valid arc active');
+ // The actual canvas, not MapLibre's zero-height positioning wrapper,
+ // defines the click rectangle. Middle control must differ in Y.
  await drawAt([[.43,.57],[.54,.41],[.65,.57]]);
- console.log('ARC ACTUAL CONTROL TRACE',JSON.stringify(await drawDiagnostic()));
  await waitFor(async()=>await revision(arcId)===1,'native arc persisted');
  await until(enabled(menu),'arc saved');
  await screenshot('drawing-arc-actual');
@@ -188,7 +188,7 @@ try{
  console.log('DRAWING SHAPES BROWSER PASS: compatible icon-only flyouts, Escape, collinear arc rejection, actual pointer persisted arc + circle/ellipse/box/rotated box/hexagon.');
  console.log('DRAWING BROWSER PASS: on-map create, actual MapLibre pointer event and persisted native drawing, no tab navigation');
  }
-} catch(e){if(drawDiagnostic)try{console.error('DRAWING ACTUAL DIAGNOSTIC',JSON.stringify(await drawDiagnostic()));}catch{}throw e;} finally {
+} finally {
  if(socket)socket.close();
  child.kill('SIGTERM');
  await delay(350);
