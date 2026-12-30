@@ -202,6 +202,36 @@ def render_cohort(tiles):
 # Ensure standard bedrock base remains active and public.
 listing=js(BASE,'/api/projects');assert listing['default_project']=='example-tegola-base'
 basic=js(BASE,'/api/projects/example-tegola-base/tegola/status');assert basic['available'] and basic['maplibre_unsupported'] is False
+if PHASE=='reported':
+    project='/api/projects/example-usgs-civil'
+    listing=js(BASE,'/api/projects')
+    if not any(item['id']=='example-usgs-civil' for item in listing['projects']):
+        js(BASE,project,'POST',{'title':'USGS Civil','preset':'usgs-civil'})
+    saved=js(BASE,project);revision=saved['revision']
+    plan=js(BASE,project+'/tegola/plan','POST',{'revision':revision,'cache_maxzoom':22})
+    assert plan['compile_ready'] and not plan['issues'] and plan['native_confirmation_ready'],plan
+    active=js(BASE,project+'/tegola/activate','POST',{'revision':revision,'cache_maxzoom':22,'probe':list(PARENT),'allow_quantized_preview':True})
+    assert active['active'] and active['data_revision']==GEN and active['physical_maxzoom']==22,active
+    layers=js(BASE,project+'/layers')
+    evidence=[]
+    for z,x,y in [(10,647,377),(10,647,376),(9,320,188)]:
+        ids=[layer['id'] for layer in layers if layer.get('visible') and layer.get('opacity',1)>0 and layer.get('min_zoom',0)<=z<=layer.get('max_zoom',22)]
+        assert ids and len(ids)<=32,ids
+        path=project+f'/composite/{z}/{x}/{y}.png?'+urllib.parse.urlencode({'layers':','.join(ids),'renderer':'cpu'})
+        before=counts();started=time.monotonic();code,body=get(BASE,path);cold=time.monotonic()-started
+        assert code==200 and body.startswith(bytes.fromhex('89504e470d0a1a0a')),(z,x,y,code,body[:512])
+        first=Image.open(io.BytesIO(body)).convert('RGBA')
+        assert first.size==(256,256) and first.getchannel('A').getbbox() and len(first.getcolors(65537))>1
+        after=counts();started=time.monotonic();again,warm_body=get(BASE,path);warm=time.monotonic()-started
+        assert again==200 and after==counts(),(z,x,y,again,after,counts())
+        assert Image.open(io.BytesIO(warm_body)).convert('RGBA').tobytes()==first.tobytes()
+        first.save(OUT/f'reported-{z}-{x}-{y}.png')
+        evidence.append({'tile':[z,x,y],'layers':ids,'cold_s':cold,'warm_s':warm,'cold_sql':{k:after[k]-before[k] for k in after},'warm_sql':0,'rgba_sha256':hashlib.sha256(first.tobytes()).hexdigest()})
+    assert js(BASE,project)['revision']==revision and js(BASE,project)['active']==saved['active']
+    (OUT/'reported-stock-tiles.json').write_text(json.dumps(evidence,indent=2))
+    print('CAUCASUS_REPORTED_STOCK_TILES_PASS',json.dumps(evidence),flush=True)
+    raise SystemExit(0)
+
 if PHASE=='initial':
  distributions()
  line={};area={}

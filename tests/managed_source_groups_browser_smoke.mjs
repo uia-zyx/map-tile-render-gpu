@@ -22,8 +22,8 @@ if(!listing.projects.some(p=>p.id==='example-usgs-civil')){
 const usgsSaved=await (await fetch(base+usgs)).json();assert.ok(usgsSaved.applied&&usgsSaved.revision);
 const usgsPlans={};
 for(const cap of [14,18,22]){
- const p=await fetch(base+usgs+'/tegola/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:usgsSaved.revision,cache_maxzoom:cap})});assert.ok(p.ok,await p.text());
- const plan=await p.json();usgsPlans[cap]=plan;
+ const p=await fetch(base+usgs+'/tegola/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:usgsSaved.revision,cache_maxzoom:cap})});const raw=await p.text();assert.ok(p.ok,raw);
+ const plan=JSON.parse(raw);usgsPlans[cap]=plan;
  console.log('ACTUAL_USGS_STOCK_PLAN',cap,JSON.stringify({compile_ready:plan.compile_ready,query_groups:plan.query_groups,issues:plan.issues,native_fidelity_issues:plan.native_fidelity_issues,maplibre_unsupported:plan.maplibre_unsupported,partial_preview_ready:plan.partial_preview_ready,native_confirmation_ready:plan.native_confirmation_ready}));
 }
 await writeFile(join(output,'usgs-stock-cap-plans.json'),JSON.stringify(usgsPlans,null,2));
@@ -76,6 +76,7 @@ try{
  assert.equal((await (await fetch(base+usgs)).json()).revision,usgsSaved.revision);
  assert.deepEqual((await (await fetch(base+usgs)).json()).active,usgsSaved.active);
  await shot('usgs-stock-verified-native-png');assert.deepEqual(exceptions,[]);
+ await writeFile(join(output,'usgs-stock-activation-witness.json'),JSON.stringify({revision:usgsSaved.revision,maxzoom:usgsActive.maxzoom,pngResponses:usgsNetwork.filter(r=>r.kind==='response'&&r.status===200&&r.url.includes('/composite/')&&r.mime==='image/png').length},null,2));
  console.log('ACTUAL_USGS_STOCK_EXPLICIT_CONFIRM_PNG_PASS unchanged saved style, no premature tile requests, actual cap22 verified, no automatic downgrade');
 
 }catch(e){console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await sleep(200);await rm(profile,{recursive:true,force:true});}

@@ -1,7 +1,7 @@
 name: Real North Caucasus default aggregate and legacy compatibility
 on:
   push:
-    branches: ['validation/tegola-project-compiler-default-aggregate-20261230','validation/tegola-project-compiler-integrated-20261230']
+    branches: ['validation/tegola-project-compiler-default-aggregate-20261230','validation/tegola-project-compiler-integrated-20261230','validation/tegola-project-compiler-caucasus-reported-pages-20261230']
     paths: ['.github/workflows/tegola-caucasus-default-aggregate.yml','tests/tegola_caucasus_all_original_large.py','src/**','tools/**']
 permissions:
   contents: read
@@ -81,6 +81,9 @@ jobs:
           docker compose exec -T renderer sh -c 'test -z "${MAP_TEGOLA_GROUP_CACHE+x}"'
           /usr/bin/python3 ../tests/tegola_caucasus_auto_layout_bench.py http://localhost:18084 "$RUNNER_TEMP/caucasus-original-result/standard" aggregate 1 initial
           /usr/bin/python3 ../tests/tegola_caucasus_all_original_large.py http://localhost:18084 "$RUNNER_TEMP/caucasus-original-result" initial
+          if [[ "$GITHUB_REF_NAME" == validation/tegola-project-compiler-caucasus-reported-pages-20261230 ]]; then
+            /usr/bin/python3 ../tests/tegola_caucasus_all_original_large.py http://localhost:18084 "$RUNNER_TEMP/caucasus-original-result" reported
+          fi
           docker compose restart renderer
           ready
           /usr/bin/python3 ../tests/tegola_caucasus_auto_layout_bench.py http://localhost:18084 "$RUNNER_TEMP/caucasus-original-result/standard" aggregate 1 restart
