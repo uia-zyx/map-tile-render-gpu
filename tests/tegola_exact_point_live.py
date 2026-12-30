@@ -119,7 +119,18 @@ try:
       expected=(reference/f'expected-{x}-{mode}.rgba').read_bytes()
       assert im.tobytes()==expected,(x,leaf,'exact point native marker/label RGBA differs from independent original WKB')
       actual[(x,leaf)]=raw
-     im,_,_=image(prefix+f'/composite/22/{x}/1280128.png',{'layers':[{'id':'absent'}],'renderer':'cpu'})
+     # The absent leaf alone has only an ordinary decluttered circle.
+     # Its query padding remains 320px, not the broad historical/text halo
+     # 1200px. At these edge targets z20 cannot cover 320px, z19 can.
+     # A missing offline exact source is *not* an empty membership.
+     absent_path=prefix+f'/composite/22/{x}/1280128.png'
+     absent_body={'layers':[{'id':'absent'}],'renderer':'cpu'}
+     absent_key=(19,x>>3,1280128>>3)
+     missing=call(absent_path,absent_body,'POST')
+     assert missing[0]==503 and json.loads(missing[2])['code']=='tegola_source_unavailable',missing
+     assert not (root/'cache'/map_id/str(absent_key[0])/str(absent_key[1])/str(absent_key[2])).exists()
+     seed(map_id,meta,*absent_key)
+     im,_,_=image(absent_path,absent_body)
      assert im.getchannel('A').getbbox() is None,'unselected membership painted'
     for x,y in [(0,0),(0,1)]:
      im,_,_=image(prefix+f'/composite/1/{x}/{y}.png',{'layers':[{'id':'points'}],'renderer':'cpu'})
@@ -148,10 +159,13 @@ try:
     assert basic_plan['compile_ready'] and basic_plan['maplibre_style_compatible'] and basic_plan['query_groups']==1,basic_plan
     basic_map=basic_plan['map'];basic_meta=json.loads((root/'export'/'exact-point-basic'/basic_map/'export.json').read_text())
     fine_key=(22,1280255,1280128)
+    # A basic centered circle has a proved local collision halo <=64px.
+    # The native PNG and PBF at z22 now use the same actual fine key; the
+    # lower-z MapLibre request remains independent and genuinely cold.
     if not helper:
-     seed(basic_map,basic_meta,*keys[0]);seed(basic_map,basic_meta,*fine_key)
+     seed(basic_map,basic_meta,*fine_key);seed(basic_map,basic_meta,*keys[0])
     old_count=count()
-    act=js(basic+'/tegola/activate',{'revision':basic_rev,'cache_maxzoom':22,'probe':list(keys[0]),'allow_quantized_preview':True,'offline_only':not bool(helper)},'POST')
+    act=js(basic+'/tegola/activate',{'revision':basic_rev,'cache_maxzoom':22,'probe':list(fine_key),'allow_quantized_preview':True,'offline_only':not bool(helper)},'POST')
     assert act['active']
     after_probe=count()
     if helper:assert int(after_probe.split('|')[0])-int(old_count.split('|')[0])==1 and after_probe.split('|')[1]==old_count.split('|')[1]
@@ -163,8 +177,8 @@ try:
      z,x,y=key;code,h,data=call(basic+f'/tegola/tiles/{z}/{x}/{y}.pbf?'+args);assert code==200 and h.get('Content-Encoding')=='gzip',(code,data[:400])
      assert data==(root/'cache'/basic_map/str(z)/str(x)/str(y)).read_bytes()
      return data
-    ancestor_raw=raw_tile(keys[0]);assert count()==after_probe
-    fine_raw=raw_tile(fine_key);after_fine=count()
+    fine_raw=raw_tile(fine_key);assert count()==after_probe
+    ancestor_raw=raw_tile(keys[0]);after_fine=count()
     if helper:assert int(after_fine.split('|')[0])-int(after_probe.split('|')[0])==1 and after_fine.split('|')[1]==old_count.split('|')[1]
     else:assert after_fine==old_count
     assert raw_tile(keys[0])==ancestor_raw and raw_tile(fine_key)==fine_raw and count()==after_fine
@@ -172,7 +186,7 @@ try:
     assert style['metadata']['rustmap:profile']=='quantized MVT' and tilejson['maxzoom']==22 and tilejson['tileSize']==256
     assert all('__rms_point_coordinates' not in layer['fields'] for layer in tilejson['vector_layers']) and b'__rms_point_coordinates' in gzip.decompress(fine_raw)
     assert any(v.get('id')=='points:circle' for v in style['layers'])
-    print('TEGOLA_EXACT_POINT_STANDARD_PBF_PASS same verified native parent bytes, actual finer MapLibre PBF, warm SQL0, '+('actual Go cold SQL2' if helper else 'offline SQL0')+', raw geometry standard quantized')
+    print('TEGOLA_EXACT_POINT_STANDARD_PBF_PASS same verified native fine PNG/PBF key, actual independent coarser MapLibre PBF, warm SQL0, '+('actual Go cold SQL2' if helper else 'offline SQL0')+', raw geometry standard quantized')
     # Existing saved project migration is explicit and atomic. Turning on
     # the new compiler cannot rewrite an already verified old source map.
     stop(server);env.pop('MAP_TEGOLA_EXACT_POINT_PREVIEW');server=boot()

@@ -356,6 +356,9 @@ impl ValidatedMvtTile{
     pub fn into_layers(self)->Vec<ValidatedMvtLayer>{self.layers}
     pub fn decoded_budget_bytes(&self)->usize{self.decoded_budget_bytes}
     pub(crate) fn validate_memberships(&mut self,contracts:&BTreeMap<String,BTreeMap<String,Option<FilterExpr>>>)->Result<()> {
+        self.validate_memberships_at_zoom(contracts,&BTreeMap::new())
+    }
+    pub(crate) fn validate_memberships_at_zoom(&mut self,contracts:&BTreeMap<String,BTreeMap<String,Option<FilterExpr>>>,visibility:&BTreeMap<String,BTreeMap<String,u32>>)->Result<()> {
         for layer in &mut self.layers{if let Some(contract)=contracts.get(&layer.spec.name){
             let allowed=contract.keys().cloned().collect::<BTreeSet<_>>();
             let geojson::GeoJson::FeatureCollection(fc)=&layer.json else{bail!("invalid membership feature collection")};
@@ -363,11 +366,17 @@ impl ValidatedMvtTile{
                 let props=feature.properties.as_ref().context("missing membership properties")?;
                 let tokens=parse_membership(props.get(MEMBER_FIELD).context("missing membership field")?,&allowed)?;
                 for (member,filter) in contract{
+                    let enabled=visibility.get(&layer.spec.name).and_then(|v|v.get(member)).is_none_or(|mask|mask&(1u32<<self.anchor.z)!=0);
+                    if !enabled{ensure!(!tokens.contains(&member.as_str()),"MVT membership outside physical source visibility");}
                     let projected=filter.as_ref().is_none_or(|f|membership_projected(f,&layer.spec.fields));
-                    if projected{let expected=filter.as_ref().is_none_or(|f|accepts(f,props));ensure!(tokens.contains(&member.as_str())==expected,"MVT membership disagrees with projected predicate");}
+                    if projected{let expected=enabled&&filter.as_ref().is_none_or(|f|accepts(f,props));ensure!(tokens.contains(&member.as_str())==expected,"MVT membership disagrees with projected predicate");}
                 }
             }
             layer.members=Some(allowed);
+        }else if let Some(schedule)=visibility.get(&layer.spec.name){
+            let enabled=schedule.values().any(|mask|mask&(1u32<<self.anchor.z)!=0);
+            let geojson::GeoJson::FeatureCollection(fc)=&layer.json else{bail!("invalid scheduled feature collection")};
+            ensure!(enabled||fc.features.is_empty(),"MVT features outside physical source visibility");
         }}Ok(())
     }
     /// Reconstruct native original f64 WGS84 Point coordinates only for
@@ -623,6 +632,28 @@ mod native_property_tests{
         let b=original.render_rgba(target,&style,Backend::Cpu)?;
         assert_eq!(a,b,"native property reconstruction changed paint");
         assert!(a.chunks_exact(4).any(|p|p[3]>0),"nonempty property witness expected");
+        Ok(())
+    }
+    #[test]
+    fn source_visibility_rejects_disabled_tokens_and_nonempty_inactive_groups()->Result<()>{
+        let anchor=Tile::new(14,5000,5000)?;
+        let a=Some(serde_json::from_value(json!({"op":"is_null","column":"nullable"}))?);
+        let b=Some(serde_json::from_value(json!({"op":"eq","column":"nullable","value":"x"}))?);
+        let ka=membership_token(&a)?;let kb=membership_token(&b)?;
+        let contracts=BTreeMap::from([("fixture".into(),BTreeMap::from([(ka.clone(),a),(kb.clone(),b)]))]);
+        let visibility=BTreeMap::from([("fixture".into(),BTreeMap::from([(ka.clone(),1u32<<9),(kb.clone(),1u32<<14)]))]);
+        let specs=[ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"fixture".into(),fields:BTreeMap::from([(MEMBER_FIELD.into(),"String".into()),("nullable".into(),"String".into())]),filter:None},geometry_kind:MvtGeometryKind::Point}];
+        let raw=encoded("fixture",1,vec![9,4096,4096],&[(MEMBER_FIELD,json!(format!("|{kb}|"))),("nullable",json!("x"))]);
+        let mut valid=validate_project_bytes(anchor,&raw,&specs)?;valid.validate_memberships_at_zoom(&contracts,&visibility)?;
+        let raw=encoded("fixture",1,vec![9,4096,4096],&[(MEMBER_FIELD,json!(format!("|{ka}|")))]);
+        let mut invalid=validate_project_bytes(anchor,&raw,&specs)?;assert!(invalid.validate_memberships_at_zoom(&contracts,&visibility).is_err());
+        let hidden=[ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"fixture".into(),fields:BTreeMap::from([(MEMBER_FIELD.into(),"String".into())]),filter:None},geometry_kind:MvtGeometryKind::Point}];
+        let mut hidden_bad=validate_project_bytes(anchor,&raw,&hidden)?;assert!(hidden_bad.validate_memberships_at_zoom(&contracts,&visibility).is_err());
+        let single=[ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"single".into(),fields:BTreeMap::new(),filter:None},geometry_kind:MvtGeometryKind::Point}];
+        let inactive=BTreeMap::from([("single".into(),BTreeMap::from([(membership_token(&None)?,1u32<<9)]))]);
+        let raw=encoded("single",1,vec![9,4096,4096],&[]);
+        let mut invalid=validate_project_bytes(anchor,&raw,&single)?;assert!(invalid.validate_memberships_at_zoom(&BTreeMap::new(),&inactive).is_err());
+        let mut empty=validate_project_bytes(anchor,&[],&single)?;empty.validate_memberships_at_zoom(&BTreeMap::new(),&inactive)?;
         Ok(())
     }
     #[test]

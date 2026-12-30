@@ -200,7 +200,7 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  let data=source["data_revision"].as_str().context("missing data revision")?;
  ensure!(active["project"]==project&&active["data_revision"]==data&&bindings["map"]==map&&bindings["style_revision"]==old&&manifest["map"]==map,"binding identity mismatch");
  let mut groups=BTreeMap::new();for v in source["layers"].as_array().context("missing source layers")?{
- let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?,members:v.get("members").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),measured:v["native_line_measures"]==true,exact_points:v["native_point_coordinates"]==NATIVE_POINT_COORDINATE_ENCODING,point_domain:v.get("native_point_domain").map(|p|serde_json::from_value(p.clone())).transpose()?};groups.insert(g.id.clone(),g);
+ let g=Group{id:v["id"].as_str().context("id")?.into(),name:v["name"].as_str().context("name")?.into(),sql:v["sql"].as_str().context("sql")?.into(),geometry_type:v["geometry_type"].as_str().context("geometry type")?.into(),fields:serde_json::from_value(v["fields"].clone())?,filter:serde_json::from_value(v["filter_expr"].clone())?,projection:v.get("native_projection").map(|p|serde_json::from_value(p.clone())).transpose()?,source_zoom_policy:v.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?,members:v.get("members").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default(),measured:v["native_line_measures"]==true,exact_points:v["native_point_coordinates"]==NATIVE_POINT_COORDINATE_ENCODING,point_domain:v.get("native_point_domain").map(|p|serde_json::from_value(p.clone())).transpose()?,visibility:v.get("source_visibility").map(|p|serde_json::from_value(p.clone())).transpose()?.unwrap_or_default()};groups.insert(g.id.clone(),g);
  }
  let mut leaves=BTreeMap::new();let mut paint=vec![];let mut unsupported=vec![];let mut fidelity=vec![];let policy=public_fields()?;
  for (idx,l) in app.layers.iter().enumerate(){
@@ -215,6 +215,11 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
   if source_cache::managed_regional_generation(l).is_none(){return Ok(false)}
   let expected=member_for_filter(l.catalog_leaf.as_ref().unwrap().filter.as_ref())?;
   if member.as_deref()!=Some(expected.as_str())||!g.members.contains_key(&expected){return Ok(false)}
+ }
+ if !g.visibility.is_empty(){
+  let token=member.clone().unwrap_or(membership_token(&g.filter)?);
+  let required=source_visibility_mask(l,cap);
+  if !g.visibility.get(&token).is_some_and(|mask|mask&required==required){return Ok(false)}
  }
  let Ok(zoom_policy)=source_zoom_policy(l,&l.cfg.style,native_kind(&g.geometry_type),cap)else{return Ok(false)};if zoom_policy!=g.source_zoom_policy{return Ok(false)}
  if !source_cache::managed_regional_candidate(l)&&!g.fields.is_empty()&&!policy.get(&format!("project/{project}/{}",l.cfg.id)).is_some_and(|a|g.fields.keys().all(|f|a.contains(f))){return Ok(false)}

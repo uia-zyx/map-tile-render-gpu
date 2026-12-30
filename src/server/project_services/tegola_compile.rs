@@ -27,7 +27,7 @@ struct Issue {id:String,reason:&'static str}
 #[derive(Clone,Debug,Serialize)]
 struct Leaf {source_layer:String,source_identity:String,filter_identity:String,#[serde(skip_serializing_if="Option::is_none")] member:Option<String>,#[serde(skip_serializing_if="Option::is_none")] overlay_profile:Option<NativeOverlayProfile>}
 #[derive(Clone,PartialEq)]
-struct Group {id:String,name:String,sql:String,geometry_type:String,fields:BTreeMap<String,String>,filter:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool,exact_points:bool,point_domain:Option<PointDomain>}
+struct Group {id:String,name:String,sql:String,geometry_type:String,fields:BTreeMap<String,String>,filter:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool,exact_points:bool,point_domain:Option<PointDomain>,visibility:BTreeMap<String,u32>}
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct SourceZoomPolicy {rules:Vec<SourceZoomRule>}
@@ -169,19 +169,35 @@ fn predicate(f:&FilterExpr,m:&TableMetadata)->Result<String>{
  }
  Ok(out)
 }
+fn all_physical_zooms(cap:u8)->u32{(1u32<<(u32::from(cap)+1))-1}
+/// Visibility is source coverage, not style paint visibility/opacity. At cap
+/// retain every member that can paint any finer descendant up to z22.
+pub(in crate::server) fn source_visibility_mask(l:&Layer,cap:u8)->u32{
+ let mut mask=0;for z in l.cfg.min_zoom..=l.cfg.max_zoom.min(22){mask|=1u32<<z.min(cap);}mask
+}
+fn visibility_sql(mask:u32)->Result<String>{
+ ensure!(mask!=0&&mask>>23==0,"invalid source visibility mask");
+ let zooms=(0..=22).filter(|z|mask&(1u32<<z)!=0).map(|z|z.to_string()).collect::<Vec<_>>();
+ Ok(format!("!Z! IN ({})",zooms.join(",")))
+}
 fn kind(s:&str)->Result<&'static str>{Ok(match s.to_ascii_uppercase().as_str(){
  "POINT"=>"Point","MULTIPOINT"=>"MultiPoint","LINESTRING"=>"LineString","MULTILINESTRING"=>"MultiLineString","POLYGON"=>"Polygon","MULTIPOLYGON"=>"MultiPolygon",_=>bail!("unsupported registered geometry")})}
 fn group_for(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>)->Result<Group>{group_for_profile(m,fields,f,projection,source_zoom_policy,false)}
-fn group_for_profile(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,measured:bool)->Result<Group>{group_with_members_exact_profile(m,fields,f,projection,source_zoom_policy,BTreeMap::new(),measured,false,None)}
-fn group_with_members(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>)->Result<Group>{group_with_members_exact_profile(m,fields,f,projection,source_zoom_policy,members,false,false,None)}
-fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool,exact_points:bool,point_domain:Option<PointDomain>)->Result<Group>{
- ensure!(!measured||members.is_empty(),"measured membership is unsupported");
+fn group_for_profile(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,measured:bool)->Result<Group>{group_with_members_exact_profile(m,fields,f,projection,source_zoom_policy,BTreeMap::new(),measured,false,None,BTreeMap::new())}
+fn group_with_members(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>)->Result<Group>{group_with_members_exact_profile(m,fields,f,projection,source_zoom_policy,members,false,false,None,BTreeMap::new())}
+fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool,exact_points:bool,point_domain:Option<PointDomain>,visibility:BTreeMap<String,u32>)->Result<Group>{
+ ensure!(!measured||members.is_empty()&&visibility.is_empty(),"measured membership/visibility is unsupported");
  ensure!(!exact_points||!measured&&source_zoom_policy.is_none()&&m.srid==3857&&m.geometry_type.eq_ignore_ascii_case("POINT")&&m.table=="planet_osm_point"&&m.geometry_column=="way"&&m.schema.starts_with("map_region_")&&m.columns.iter().any(|c|c.name=="id"&&c.kind==ColumnKind::Text&&!c.nullable),"exact point requires attested 2D3857 managed Point source");
  ensure!(exact_points||point_domain.is_none(),"unbound point domain");
  ensure!(fields.len()+usize::from(!members.is_empty())+usize::from(exact_points)<=32,"native transport field budget exceeded");
  ensure!(matches!(m.srid,3857|4326),"unsupported source CRS");
  let mut geometry_type=kind(&m.geometry_type)?.to_owned();let geom=ident(&m.geometry_column)?;
  let f=f.as_ref().map(normalize).transpose()?;
+ if !visibility.is_empty(){
+  let tokens=if members.is_empty(){BTreeSet::from([membership_token(&f)?])}else{members.keys().cloned().collect()};
+  ensure!(visibility.keys().cloned().collect::<BTreeSet<_>>()==tokens,"visibility does not match exact member contract");
+  for mask in visibility.values(){visibility_sql(*mask)?;}
+ }
  let table=format!("{}.{}",ident(&m.schema)?,ident(&m.table)?);
  let g=format!("t.{geom}");let projected=if let Some(policy)=&source_zoom_policy{
   ensure!(m.srid==3857,"source zoom policy only supports native Web Mercator");format!("ST_SimplifyPreserveTopology({g},({}))",policy.sql_case(|r|r.simplify_m)?)
@@ -195,7 +211,8 @@ fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,
   let mut cases=Vec::new();let mut conditions=Vec::new();
   for (token,p) in &members{
    ensure!(*token==membership_token(p)?,"invalid managed membership token");
-   let condition=p.as_ref().map(|f|predicate(f,m)).transpose()?.unwrap_or_else(||"TRUE".into());
+   let mut condition=p.as_ref().map(|f|predicate(f,m)).transpose()?.unwrap_or_else(||"TRUE".into());
+   if let Some(mask)=visibility.get(token){condition=format!("({}) AND ({condition})",visibility_sql(*mask)?);}
    cases.push(format!("CASE WHEN ({condition}) THEN '{token}|' ELSE '' END"));conditions.push(format!("({condition})"));
   }
   select.push(format!("concat('|', {}) AS \"{MEMBER_FIELD}\"",cases.join(", ")));
@@ -225,6 +242,7 @@ fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,
  }
  let mut sql=format!("SELECT ST_AsMVTGeom({projected},ST_TileEnvelope(!Z!,!X!,!Y!),4096,1024,true) AS geom{} FROM {table} AS t WHERE {g} && {bbox}",if select.is_empty(){String::new()}else{format!(", {}",select.join(", "))});
  if let Some(f)=&f{sql.push_str(" AND ");sql.push_str(&predicate(f,m)?);}
+ if members.is_empty(){if let Some(mask)=visibility.get(&membership_token(&f)?){sql.push_str(&format!(" AND ({})",visibility_sql(*mask)?));}}
  if let Some(where_)=member_where{sql.push_str(&format!(" AND ({where_})"));fields.insert(MEMBER_FIELD.into(),"String".into());}
  if let Some(policy)=&source_zoom_policy{
   // Preserve native original-geometry intersection and safe upper-bound
@@ -254,10 +272,11 @@ fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,
  // leaf IDs, paint order, visibility, zoom or style revision.
  let mut identity=json!({"schema":m.schema,"table":m.table,"geometry":m.geometry_column,"srid":m.srid,"geometry_type":geometry_type,"fields":fields,"filter_expr":f,"sql":sql});
  if let Some(p)=&projection{identity["native_projection"]=serde_json::to_value(p)?;}if let Some(p)=&source_zoom_policy{identity["source_zoom_policy"]=serde_json::to_value(p)?;}if !members.is_empty(){identity["members"]=serde_json::to_value(&members)?;}
+ if !visibility.is_empty(){identity["source_visibility"]=json!(visibility);}
  if measured{identity["native_line_measures"]=json!(true);identity["native_line_measure_encoding"]=json!("rmsm1");}
  if exact_points{identity["native_point_coordinates"]=json!(NATIVE_POINT_COORDINATE_ENCODING);if let Some(domain)=&point_domain{identity["native_point_domain"]=json!(domain);}}
  let id=format!("q_{}",&digest(&identity)?[..24]);let name=format!("l_{}",hex(id.as_bytes()));
- Ok(Group{id,name,sql,geometry_type,fields,filter:f,projection,source_zoom_policy,members,measured,exact_points,point_domain})
+ Ok(Group{id,name,sql,geometry_type,fields,filter:f,projection,source_zoom_policy,members,measured,exact_points,point_domain,visibility})
 }
 fn external_revisions()->Result<BTreeMap<String,String>>{
  let raw=std::env::var("MAP_TEGOLA_EXTERNAL_REVISIONS_JSON").unwrap_or_else(|_|"{}".into());ensure!(raw.len()<=16*1024,"revision policy too large");
@@ -316,7 +335,7 @@ fn paint_for(l:&Layer,g:&Group,member:Option<&str>)->Vec<Value>{
 fn q(s:&str)->String{serde_json::to_string(s).expect("TOML safe string")}
 fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTreeMap<String,Group>,leaves:&BTreeMap<String,Leaf>,paint:Vec<Value>,unsupported:&[Issue],native_fidelity:&[Issue])->Result<Bundle>{
  let cap=req.cache_maxzoom;
- let layers=groups.values().map(|g|{let mut layer=json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter});if let Some(p)=&g.projection{layer["native_projection"]=json!(p);}if let Some(p)=&g.source_zoom_policy{layer["source_zoom_policy"]=json!(p);}if !g.members.is_empty(){layer["members"]=json!(g.members);}if g.measured{layer["native_line_measures"]=json!(true);layer["native_line_measure_encoding"]=json!("rmsm1");}if g.exact_points{layer["native_point_coordinates"]=json!(NATIVE_POINT_COORDINATE_ENCODING);if let Some(domain)=&g.point_domain{layer["native_point_domain"]=json!(domain);}}layer}).collect::<Vec<_>>();
+ let layers=groups.values().map(|g|{let mut layer=json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter});if let Some(p)=&g.projection{layer["native_projection"]=json!(p);}if let Some(p)=&g.source_zoom_policy{layer["source_zoom_policy"]=json!(p);}if !g.members.is_empty(){layer["members"]=json!(g.members);}if !g.visibility.is_empty(){layer["source_visibility"]=json!(g.visibility);}if g.measured{layer["native_line_measures"]=json!(true);layer["native_line_measure_encoding"]=json!("rmsm1");}if g.exact_points{layer["native_point_coordinates"]=json!(NATIVE_POINT_COORDINATE_ENCODING);if let Some(domain)=&g.point_domain{layer["native_point_domain"]=json!(domain);}}layer}).collect::<Vec<_>>();
  let source=json!({"project":project,"source_id":scope,"data_revision":data_revision,"cap":cap,"layers":layers,"validation_profile":"rust-native-mvt-v1","anchor_policy":{"logical_region_zoom":14,"physical_maxzoom":cap,"addressing":"sparse_actual_xyz"},
    "consumer_limits":{"compressed_bytes":2097152,"expanded_bytes":8388608,"features":20000,"vertices_per_layer":250000,"command_varints":750000,"tags":500000,"decoded_layer_bytes":8388608,"decoded_project_bytes":33554432}});
  let map=format!("rms_{}",&digest(&source)?[..24]);
@@ -338,10 +357,10 @@ fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTre
  Ok(Bundle{map,data_revision:data_revision.into(),manifest,toml,bindings,style,tilejson})
 }
 #[derive(Clone)]
-struct Eligible {idx:usize,m:TableMetadata,fields:BTreeMap<String,String>,projection:Option<NativeMvtProjection>,policy:Option<SourceZoomPolicy>,filter:Option<FilterExpr>,exact_points:bool,point_domain:Option<PointDomain>}
-struct Cluster {m:TableMetadata,fields:BTreeMap<String,String>,projection:Option<NativeMvtProjection>,policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,leaves:Vec<(usize,String)>,exact_points:bool,point_domain:Option<PointDomain>}
+struct Eligible {idx:usize,m:TableMetadata,fields:BTreeMap<String,String>,projection:Option<NativeMvtProjection>,policy:Option<SourceZoomPolicy>,filter:Option<FilterExpr>,exact_points:bool,point_domain:Option<PointDomain>,visibility:u32,cap:u8}
+struct Cluster {m:TableMetadata,fields:BTreeMap<String,String>,projection:Option<NativeMvtProjection>,policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,leaves:Vec<(usize,String)>,exact_points:bool,point_domain:Option<PointDomain>,visibility:BTreeMap<String,u32>,cap:u8}
 impl Cluster{
- fn new(v:Eligible)->Result<Self>{let token=membership_token(&v.filter)?;Ok(Self{m:v.m,fields:v.fields,projection:v.projection,policy:v.policy,members:BTreeMap::from([(token.clone(),v.filter)]),leaves:vec![(v.idx,token)],exact_points:v.exact_points,point_domain:v.point_domain})}
+ fn new(v:Eligible)->Result<Self>{let token=membership_token(&v.filter)?;Ok(Self{m:v.m,fields:v.fields,projection:v.projection,policy:v.policy,members:BTreeMap::from([(token.clone(),v.filter)]),leaves:vec![(v.idx,token.clone())],exact_points:v.exact_points,point_domain:v.point_domain,visibility:BTreeMap::from([(token,v.visibility)]),cap:v.cap})}
  fn try_add(&mut self,v:&Eligible)->Result<bool>{
   if self.m.schema!=v.m.schema||self.m.table!=v.m.table||self.m.geometry_column!=v.m.geometry_column||self.m.srid!=v.m.srid||self.m.geometry_type!=v.m.geometry_type||self.policy!=v.policy||self.exact_points!=v.exact_points||self.point_domain!=v.point_domain{return Ok(false)}
   let token=membership_token(&v.filter)?;if let Some(existing)=self.members.get(&token){ensure!(existing==&v.filter,"managed membership hash collision");}
@@ -349,11 +368,12 @@ impl Cluster{
   let mut fields=self.fields.clone();for (name,typ) in &v.fields{if let Some(previous)=fields.insert(name.clone(),typ.clone()){ensure!(previous==*typ,"physical field type disagreement");}}
   if fields.len()+usize::from(count>1)+usize::from(self.exact_points)>32{return Ok(false)}
   let projection=match (&self.projection,&v.projection){(None,None)=>None,(a,b)=>{let mut p=a.clone().unwrap_or_default();if let Some(b)=b{p.null_fields.extend(b.null_fields.iter().cloned());p.missing_fields.extend(b.missing_fields.iter().cloned());p.tag_fields.extend(b.tag_fields.iter().cloned());}if p.validate(&MvtLayerSpec{name:"compiled".into(),fields:fields.clone(),filter:None}).is_err(){return Ok(false)}Some(p)}};
-  self.fields=fields;self.projection=projection;self.members.insert(token.clone(),v.filter.clone());self.leaves.push((v.idx,token));Ok(true)
+  self.fields=fields;self.projection=projection;self.members.insert(token.clone(),v.filter.clone());self.leaves.push((v.idx,token.clone()));self.visibility.entry(token).and_modify(|m|*m|=v.visibility).or_insert(v.visibility);Ok(true)
  }
  fn finish(self)->Result<(Group,Vec<(usize,Option<String>)>)>{
   let multi=self.members.len()>1;let filter=if multi{None}else{self.members.values().next().cloned().flatten()};
-  let group=group_with_members_exact_profile(&self.m,self.fields,filter,self.projection,self.policy,if multi{self.members}else{BTreeMap::new()},false,self.exact_points,self.point_domain)?;
+  let visibility=if self.visibility.values().all(|m|*m==all_physical_zooms(self.cap)){BTreeMap::new()}else{self.visibility};
+  let group=group_with_members_exact_profile(&self.m,self.fields,filter,self.projection,self.policy,if multi{self.members}else{BTreeMap::new()},false,self.exact_points,self.point_domain,visibility)?;
   Ok((group,self.leaves.into_iter().map(|(i,token)|(i,multi.then_some(token))).collect()))
  }
 }
@@ -379,6 +399,7 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  if candidates.is_empty(){if plan.issues.is_empty(){plan.issues.push(Issue{id:"project".into(),reason:"no_postgis_sources"});}return Ok(plan)}
  let first=candidates[0].1;let binding=first.catalog_leaf.as_ref().unwrap();let source=binding.source_id();let dsn=first.dsn.as_deref().unwrap();
  let managed=source_cache::managed_regional_generation(first);
+ let narrow_points=(0..=22).all(|z|map_tile_render_gpu::shared_overlay::simple_circle_halo(app.layers.iter().map(|l|&l.cfg.style),z,32.).is_some_and(|p|p<=64.));
  let permit_points=std::env::var("MAP_TEGOLA_EXACT_POINT_PREVIEW").as_deref()==Ok("1");let attested_point_domain=if permit_points{managed.as_deref().and_then(managed_point_domain)}else{None};
  let revisions=external_revisions()?;let policy=public_fields()?;
  let data_revision=if let Some(g)=managed.as_ref(){g.clone()}else if source_cache::managed_regional_candidate(first){let reason=if source_cache::managed_regional_source(first).is_some(){"stale_managed_generation"}else{"managed_generation_verification_required"};plan.issues.push(Issue{id:first.cfg.id.clone(),reason});return Ok(plan)}
@@ -418,7 +439,7 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   match coverage{
    Ok(Some(profile))=>{overlay_profiles.insert(idx,profile);},Ok(None)=>{},Err(reason)=>{plan.issues.push(Issue{id:l.cfg.id.clone(),reason});continue}
   }
-  if measured{match group_for_profile(m,fields,filter,projection,source_policy,true){Ok(group)=>measured_built.push((group,vec![(idx,None)])),Err(_)=>plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_or_measured_profile_unsupported"})};}else{eligible.push(Eligible{idx,m:m.clone(),fields,projection,policy:source_policy,filter,exact_points,point_domain});}
+  if measured{match group_for_profile(m,fields,filter,projection,source_policy,true){Ok(group)=>measured_built.push((group,vec![(idx,None)])),Err(_)=>plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"typed_catalog_predicate_or_measured_profile_unsupported"})};}else{let visibility=if managed.is_some()&&(!exact_points||narrow_points&&(l.cfg.min_zoom..=l.cfg.max_zoom).all(|z|l.cfg.style.query_padding_for_zoom(z)<=64.)){source_visibility_mask(l,req.cache_maxzoom)}else{all_physical_zooms(req.cache_maxzoom)};eligible.push(Eligible{idx,m:m.clone(),fields,projection,policy:source_policy,filter,exact_points,point_domain,visibility,cap:req.cache_maxzoom});}
  }
  let mut built=if managed.is_some(){coalesce_managed(eligible)?}else{
   // External permissions are per leaf, not implicitly widened to a union.
@@ -532,6 +553,18 @@ mod tests{
   assert!(shared_extent_requires_covered_viewport(&layer,&solid,MvtGeometryKind::Point,22,None),"a point needs the shared candidate halo even without a label");
   let mut curved=style.clone();curved.label.as_mut().unwrap().line_layout=map_tile_render_gpu::labels::LineLabelLayout::FollowCurve;
   assert!(coverage_contract(&layer,&curved,MvtGeometryKind::Line,true,false,22,true).is_err());
+ }
+ #[test]
+ fn visibility_ranges_keep_cap_descendants_and_ignore_paint_visibility(){
+  let cfg:LayerConfig=serde_json::from_value(json!({"id":"detail","title":"Detail","kind":"postgis","min_zoom":15,"max_zoom":22,"style":{}})).unwrap();
+  let mut layer=Layer{cfg,scene:None,overlay:None,dsn:None,catalog_leaf:None,cache_source_alias:"fixture".into(),query_group:None};
+  assert_eq!(source_visibility_mask(&layer,14),1u32<<14);
+  assert_eq!(source_visibility_mask(&layer,22),((1u32<<23)-1)&!((1u32<<15)-1));
+  layer.cfg.visible=false;layer.cfg.opacity=0.;
+  assert_eq!(source_visibility_mask(&layer,14),1u32<<14);
+  layer.cfg.min_zoom=5;layer.cfg.max_zoom=9;
+  assert_eq!(source_visibility_mask(&layer,14),((1u32<<10)-1)&!((1u32<<5)-1));
+  assert_eq!(visibility_sql(source_visibility_mask(&layer,14)).unwrap(),"!Z! IN (5,6,7,8,9)");
  }
  #[test]
  fn deterministic_query_groups_and_paint_independence(){
@@ -649,6 +682,7 @@ mod tests{
      if let Some(p)=&v.policy{let rule=&p.rules[tile.z as usize];projected=format!("ST_SimplifyPreserveTopology({g},{})",rule.simplify_m);extra.push_str(&format!(" AND ST_Intersects({g},ST_Expand({envelope},{metres}*64))"));if rule.min_extent>0.{let w=format!("(ST_XMax(Box3D({g}))-ST_XMin(Box3D({g})))");let h=format!("(ST_YMax(Box3D({g}))-ST_YMin(Box3D({g})))");let extent=if native_kind(kind(&v.m.geometry_type).unwrap())==MvtGeometryKind::Polygon{format!("({w}*{h})")}else{format!("({w}*{w}+{h}*{h})")};extra.push_str(&format!(" AND ({extent}>={} OR ST_XMin(Box3D({g})) < -20037500 OR ST_XMax(Box3D({g})) > 20037500)",rule.min_extent));}}
      let bound=v.filter.as_ref().map(|f|catalog::compile_filter(f,&v.m,1).unwrap());let mut args=bound.as_ref().map(|b|b.parameters.iter().map(BoundValue::as_sql).collect::<Vec<_>>()).unwrap_or_default();let name=&group.name;args.push(name);
      if let Some(bound)=&bound{extra.push_str(&format!(" AND ({})",bound.predicate));}
+     if v.visibility&(1u32<<tile.z)==0{extra.push_str(" AND FALSE");}
      let expected_sql=format!("SELECT ST_AsMVT(q,${}::text,4096,'geom') FROM (SELECT ST_AsMVTGeom({projected},{envelope},4096,1024,true) geom,t.id::text AS id FROM {table} t WHERE {g} && ST_Expand({envelope},{metres}*64){extra}) q",args.len());
      let expected:Vec<u8>=tx.query_one(&expected_sql,&args).await.unwrap().get(0);
      let expected=MvtSourceTile::from_bytes(tile,&expected).unwrap().decode_layer(&MvtLayerSpec{name:group.name.clone(),fields:BTreeMap::from([("id".into(),"String".into())]),filter:None}).unwrap();
@@ -671,7 +705,14 @@ mod tests{
   // shared MVT must not disclose filter-only kind, nor confuse SQL NULL.
   let pm=catalog::inspect_table(&tx,&catalog::TableRef{id:"points".into(),schema:schema.clone(),table:"planet_osm_point".into(),geometry_column:"way".into()}).await.unwrap();
   let probe_filters=vec![Some(json!({"op":"is_null","column":"nullable_probe"})),Some(json!({"op":"eq","column":"nullable_probe","value":"x"})),Some(json!({"op":"ne","column":"nullable_probe","value":"x"})),Some(json!({"op":"and","children":[{"op":"eq","column":"kind","value":"amenity"},{"op":"or","children":[{"op":"is_null","column":"nullable_probe"},{"op":"eq","column":"nullable_probe","value":"x"}]}]})),None,Some(json!({"op":"eq","column":"nullable_probe","value":"x"}))];
-  let probe=probe_filters.into_iter().enumerate().map(|(idx,f)|Eligible{idx,m:pm.clone(),fields:BTreeMap::from([("id".into(),"String".into()),("nullable_probe".into(),"String".into())]),projection:Some(NativeMvtProjection{null_fields:BTreeSet::from(["nullable_probe".into()]),..Default::default()}),policy:None,filter:f.map(|v|normalize(&serde_json::from_value(v).unwrap()).unwrap()),exact_points:false,point_domain:None}).collect();
+  let probe:Vec<Eligible>=probe_filters.into_iter().enumerate().map(|(idx,f)|Eligible{idx,m:pm.clone(),fields:BTreeMap::from([("id".into(),"String".into()),("nullable_probe".into(),"String".into())]),projection:Some(NativeMvtProjection{null_fields:BTreeSet::from(["nullable_probe".into()]),..Default::default()}),policy:None,filter:f.map(|v|normalize(&serde_json::from_value(v).unwrap()).unwrap()),exact_points:false,point_domain:None,visibility:all_physical_zooms(22),cap:22}).collect();
+  let mut scheduled=probe.clone();for (i,v) in scheduled.iter_mut().enumerate(){v.visibility=if i%2==0{1u32<<14}else{1u32<<9};}
+  // Same filter may bind two independently ranged paint leaves; a physical
+  // token's union intentionally retains authorized rows needed by either.
+  // Distinct range fixtures use one unique filter each.
+  scheduled.pop();
+  let ranged=membership_oracle(&tx,scheduled,anchor,"visibility-scheduled-actual14").await;
+  assert!(ranged[0].0.sql.contains("!Z! IN")&&!ranged[0].0.visibility.is_empty());
   let probe=membership_oracle(&tx,probe,anchor,"nullable-inherited").await;assert_eq!(probe.len(),1);assert_eq!(probe[0].0.members.len(),5);assert!(!probe[0].0.fields.contains_key("kind"));
   for (project,request) in [("tegola-base-schema",json!({"title":"Regional schema","clone_configured":true})),("tegola-soviet-schema",json!({"title":"Soviet schema","preset":"soviet-civil"}))]{
    let prefix=format!("/api/projects/{project}");let (st,p)=call(&router,"POST",&prefix,request).await;assert_eq!(st,StatusCode::OK,"{p}");let rev=store.active_revision(project).unwrap().unwrap();
@@ -687,7 +728,7 @@ mod tests{
     if full_pad>64.{println!("TEGOLA_STOCK_HALO_DIAG project={project} id={} kind={:?} full={full_pad:.1} base={base_pad:.1} source_schedule={} labels={:?} point_asset={} point_declutter={} civil={} historical={} generalize={} native_issues={:?}",l.cfg.id,kind,policy.is_some(),s.label.as_ref().map(|l|l.placement),s.point_asset.is_some(),s.point_declutter.is_some(),s.civil_symbols,s.civil_symbols_historical,s.generalize,mvt_native_geometry_issues(s,kind));}
 
     let (fields,projection)=fields_for(&l.cfg.style,&m,Some(&BTreeSet::from(["id".into()])),true).unwrap_or_else(|_|{property_unsupported+=1;(BTreeMap::from([("id".into(),"String".into())]),None)});
-    candidates.push(Eligible{idx,m,fields,projection,policy,filter:binding.filter.as_ref().map(normalize).transpose().unwrap(),exact_points:false,point_domain:None});
+    candidates.push(Eligible{idx,m,fields,projection,policy,filter:binding.filter.as_ref().map(normalize).transpose().unwrap(),exact_points:false,point_domain:None,visibility:all_physical_zooms(22),cap:22});
    }
    let n=candidates.len();let groups=membership_oracle(&tx,candidates,anchor,project).await;println!("TEGOLA_STOCK_FULL_MEMBER_ORACLE {project} leaves={n} groups={} property_diagnostic_only={property_unsupported}",groups.len());assert!(groups.len()<=MAX_GROUPS,"stock managed physical grouping exceeds profile");
    for cap in [14,18,22]{let (st,p)=call(&router,"POST",&format!("{prefix}/tegola/plan"),json!({"revision":rev,"cache_maxzoom":cap})).await;assert_eq!(st,StatusCode::OK,"{p}");assert!(p["postgis_leaves"].as_u64().unwrap()>=30&&p["native_fidelity_issues"].is_array());assert!(p["compile_ready"]==true||!p["issues"].as_array().unwrap().is_empty());assert!(p["query_groups"].as_u64().unwrap()<=MAX_GROUPS as u64,"stock compile group budget: {p}");assert!(!p["issues"].as_array().unwrap().iter().any(|issue|issue["reason"]=="source_simplification_depends_on_actual_zoom"),"stock overview actual XYZ must compile: {p}");println!("TEGOLA_STOCK_SCHEMA_COVERAGE {project} cap{cap} {}",p);}

@@ -8,7 +8,7 @@ use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,TegolaProjec
 use serde::Deserialize;
 use map_tile_render_gpu::sdk::{NativeOverlayProfile,mvt_native_split_overlay_profile,mvt_native_shared_base_style};
 use serde_json::Value;
-use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,member_for_filter,coverage_contract,regular_geometry_coverage_supported,PointDomain,point_coverage_contract,managed_point_domain,covering_point_domain};
+use super::live_projects::tegola_compile::{SourceZoomPolicy,source_zoom_policy,source_visibility_mask,member_for_filter,coverage_contract,regular_geometry_coverage_supported,PointDomain,point_coverage_contract,managed_point_domain,covering_point_domain};
 use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},io::Read,time::{Instant,Duration}};
 use tokio::sync::OnceCell;
 
@@ -93,6 +93,11 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
         let encoded=encoded_groups.iter().find(|g|g["name"]==leaf.source_layer).context("missing source policy group")?;
         let policy:Option<SourceZoomPolicy>=encoded.get("source_zoom_policy").map(|p|serde_json::from_value(p.clone())).transpose()?;
         ensure!(source_zoom_policy(l,&l.cfg.style,spec.geometry_kind,cache.maxzoom())?==policy,"Tegola source zoom schedule differs");
+        if let Some(mask)=cache.source_visibility(&leaf.source_layer,leaf.member.as_deref())?{
+            let required=source_visibility_mask(l,cache.maxzoom());
+            ensure!(mask&required==required,"Tegola saved source visibility differs; recompile source");
+        }
+
         if cache.exact_point_source(&leaf.source_layer){
             let generation=source_cache::managed_regional_generation(l).context("exact Point source authorization changed")?;
             ensure!(generation==active.data_revision&&leaf.overlay_profile==Some(NativeOverlayProfile::ExactPoint),"exact Point source/profile not bound");
@@ -323,7 +328,7 @@ impl Runtime{
         // caller extents. Only ordinary internal composite viewport may split.
         if target.is_metatile()||bbox!=super::source_cache::saved_composite_bbox(style,target){return Ok(None);}
         if profile==NativeOverlayProfile::ExactPoint{
-            let padding=style.query_padding_for_zoom(target.z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING);
+            let padding=style.query_padding_for_zoom(target.z).max(memo.and_then(RequestMemo::circle_halo).unwrap_or(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING));
             let scene=self.exact_point_at(app,idx,target,style,padding,memo).await?.scene;
             // Composite already clears point paint from the base pass. All
             // marker and label candidates use this exact restored point scene,
@@ -345,6 +350,9 @@ impl Runtime{
         self.prepared_at_inner(app,idx,name,anchor,memo).await.map_err(|e|CacheFault::at(e,"native_scene",Some(anchor),None))
     }
     async fn prepared_at_inner(&self,app:&App,idx:usize,name:&str,anchor:Tile,memo:Option<&RequestMemo>)->Result<PreparedMember>{
+        if let Some(mask)=self.cache.source_visibility(name,self.bindings.get(&idx).and_then(|b|b.member.as_deref()))?{
+            ensure!(mask&(1u32<<anchor.z)!=0,"Tegola physical source visibility excludes overlay anchor; recompile required");
+        }
         let parent=match memo{
             Some(memo)=>memo.slot(anchor)?.get_or_try_init(||self.prepare(app,anchor,memo)).await?.clone(),
             None=>self.prepare(app,anchor,&RequestMemo::default()).await?,
@@ -383,13 +391,16 @@ struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLaye
 /// Per-composite shared parent decode/index; not a second disk cache. Dropping
 /// the request drops the source scene once no renderer retains it.
 pub(super) struct RequestMemo{
+    circle_halo:std::sync::OnceLock<f64>,
     parents:std::sync::Mutex<std::collections::HashMap<Tile,Arc<OnceCell<Arc<PreparedParent>>>>>,
     member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>,
 }
 impl Default for RequestMemo{
-    fn default()->Self{Self{parents:Default::default(),member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}}
+    fn default()->Self{Self{circle_halo:Default::default(),parents:Default::default(),member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}}
 }
 impl RequestMemo{
+    pub(super) fn set_circle_halo(&self,padding:f64){let _=self.circle_halo.set(padding);}
+    fn circle_halo(&self)->Option<f64>{self.circle_halo.get().copied()}
     fn slot(&self,anchor:Tile)->Result<Arc<OnceCell<Arc<PreparedParent>>>>{
         let mut parents=self.parents.lock().map_err(|_|anyhow::anyhow!("Tegola request anchor coordination unavailable"))?;
         if let Some(p)=parents.get(&anchor){return Ok(p.clone());}

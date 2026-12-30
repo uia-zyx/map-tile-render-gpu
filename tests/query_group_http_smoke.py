@@ -52,7 +52,7 @@ red=[1,0,0,1];blue=[0,0,1,1]
 with tempfile.TemporaryDirectory() as d:
     root=pathlib.Path(d);(root/'projects').mkdir()
     (root/'base.geojson').write_text('{"type":"FeatureCollection","features":[]}')
-    table_refs=[{'id':t,'schema':'map_tile_test','table':t,'geometry_column':'geom'} for t in ('query_group','parent_dense','overview_polygons','wkb_dense_lines')]
+    table_refs=[{'id':t,'schema':'map_tile_test','table':t,'geometry_column':'geom'} for t in ('query_group','query_group_dense','overview_polygons','wkb_dense_lines')]
     configured=[{'id':id,'title':id,'kind':'postgis','style':{'point':c,'radius':5},'postgis_simplify_m':m}
         for id,c,m in [('configured-red',red,2),('configured-blue',blue,2),('configured-other',blue,3)]]
     configured += [{'id':id,'title':id,'kind':'postgis','style':{'fill':c,'generalize':True,
@@ -100,7 +100,7 @@ with tempfile.TemporaryDirectory() as d:
         bad=copy.deepcopy(draft);bad['nodes'][0]['children']=[{'kind':'group','id':'nested','title':'nested','query_source_id':'source','children':[]}];call(b,P,'PUT',bad,active['revision'],want=400)
         bad=copy.deepcopy(draft);bad['sources']=[{'kind':'configured','id':'source','layer_id':'base'}];bad['nodes'][0].pop('filter');bad['nodes'][0]['children']=[];call(b,P,'PUT',bad,active['revision'],want=400)
         # Group budget (8001 rows) fails safely, each exact child remains valid.
-        dense=copy.deepcopy(draft);dense['sources'][0]['table_id']='parent_dense';dense['nodes'][0].pop('filter')
+        dense=copy.deepcopy(draft);dense['sources'][0]['table_id']='query_group_dense';dense['nodes'][0].pop('filter')
         dense['nodes'][0]['children']=[node('red',red,eq('id','target')),node('blue',blue,{'op':'ne','column':'id','value':'target'})]
         install(b,'/api/projects/dense-group',dense);raw_dense=shared(b,'/api/projects/dense-group');ds=stats(b,'/api/projects/dense-group')
         assert ds['queries_started']==3 and ds['queries_completed']==2 and ds['query_failures']==1,ds
@@ -144,11 +144,11 @@ with tempfile.TemporaryDirectory() as d:
         for sql in [
             'SELECT * FROM map_tile_test.query_group; DROP TABLE map_tile_test.query_group',
             'SELECT * FROM pg_catalog.pg_shadow',
-            'SELECT * FROM map_tile_test.query_group UNION SELECT * FROM map_tile_test.parent_dense',
+            'SELECT * FROM map_tile_test.query_group UNION SELECT * FROM map_tile_test.query_group_dense',
             'WITH q AS (DELETE FROM map_tile_test.query_group RETURNING *) SELECT * FROM q',
             'SELECT * FROM map_tile_test.query_group FOR UPDATE',
             'SELECT * FROM map_tile_test.query_group WHERE pg_sleep(1) IS NULL',
-            'SELECT * FROM map_tile_test.query_group WHERE id = (SELECT id FROM map_tile_test.parent_dense LIMIT 1)',
+            'SELECT * FROM map_tile_test.query_group WHERE id = (SELECT id FROM map_tile_test.query_group_dense LIMIT 1)',
             'SELECT * FROM map_tile_test.query_group WHERE unknown = 1',
             "SELECT * FROM map_tile_test.query_group WHERE score = 'not integer'",
         ]:call(b,endpoint,'POST',{'source_alias':'source','sql':sql},want=400)

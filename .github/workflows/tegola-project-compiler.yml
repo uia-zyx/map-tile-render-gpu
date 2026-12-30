@@ -6,6 +6,7 @@ on:
       - 'src/server/project_services/tegola_compile.rs'
       - 'src/server/project_services/tegola_manager.rs'
       - 'src/server/render/composite.rs'
+      - 'src/engine/shared_overlay.rs'
       - 'src/data/tegola_project_cache.rs'
       - 'src/data/mvt_decode.rs'
       - 'src/sdk.rs'
@@ -59,6 +60,9 @@ jobs:
           sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libsqlite3-0 fonts-dejavu-core fonts-liberation2 python3-pil python3-venv
           cargo test --locked --bin map-tile-render-gpu deterministic_query_groups_and_paint_independence -- --nocapture
           cargo test --locked --bin map-tile-render-gpu example_default_requires_verified_runtime_boolean_capability -- --nocapture
+          cargo test --locked --lib exact_simple_circle_halo_keeps_cross_layer_edge_blockers -- --nocapture
+          cargo test --locked --lib source_visibility_rejects_disabled_tokens_and_nonempty_inactive_groups -- --nocapture
+          cargo test --locked --bin map-tile-render-gpu visibility_ranges_keep_cap_descendants_and_ignore_paint_visibility -- --nocapture
           cargo build --locked --bin map-tile-render-gpu
           python3 -m venv --system-site-packages "$RUNNER_TEMP/tegola-python"
           "$RUNNER_TEMP/tegola-python/bin/pip" install playwright==1.51.0

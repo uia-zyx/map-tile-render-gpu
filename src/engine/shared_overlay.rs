@@ -20,6 +20,28 @@ pub const MAX_SHARED_FEATURES: usize = 16_384;
 pub const MAX_SHARED_OVERLAY_LAYERS: usize = 16;
 const MAX_SHARED_CHECKS: usize = 2_000_000;
 
+/// Exact one-hop collision coverage for a request consisting solely of
+/// untextured, centered circles and no other shared candidate types.
+/// The shared selector blocks against every higher-ranked overlapping
+/// candidate even if that candidate itself is blocked; hence dependencies
+/// never propagate through a chain. A circle contributing a viewport pixel
+/// has center within R; a blocking center differs by at most 2R + buffer.
+/// The extra 2px conservatively covers raster/subpixel boundary rounding.
+pub fn simple_circle_halo<'a>(styles: impl IntoIterator<Item=&'a Style>, z:u8, buffer:f64)->Option<f64>{
+    if !buffer.is_finite() || !(0. ..=32.).contains(&buffer){return None}
+    let mut r=0f64;
+    for s in styles{
+        if s.validate().is_err() || s.label.as_ref().is_some_and(|l|l.active(z))
+            || s.civil_symbols || s.civil_symbols_historical || s.point_asset.is_some()
+            || s.symbol.is_some() || s.expressions.is_some() || s.point_outline.is_some(){
+            return None;
+        }
+        if s.point[3]>0. && s.radius>0. {r=r.max(s.radius);}
+    }
+    let padding=(3.*r+buffer+2.).ceil();
+    if padding<=SHARED_QUERY_PADDING{Some(padding)}else{None}
+}
+
 pub(crate) struct SharedFeature {
     pub point: Option<[f64; 2]>,
     /// Copy-only resolved feature paint; no source properties retained.
@@ -356,6 +378,42 @@ mod tests {
             }),
             ..Style::default()
         }
+    }
+    #[test]
+    fn exact_simple_circle_halo_keeps_cross_layer_edge_blockers(){
+        let tile=Tile::new(14,10273,6004).unwrap();
+        let [left,_,_,top]=tile.bounds();
+        let m=crate::generalization::metres_per_px(tile.z);
+        let mk=|points:&[(f64,f64)]| {
+            let features=points.iter().map(|(x,y)|serde_json::json!({
+                "type":"Feature","properties":{},
+                "geometry":{"type":"Point","coordinates":crate::tile::unproject([left+x*m,top-y*m])}
+            })).collect::<Vec<_>>();
+            Scene::new(serde_json::json!({"type":"FeatureCollection","features":features}).to_string().parse().unwrap()).unwrap()
+        };
+        let mut a=style([1.,0.,0.,1.]);a.label=None;a.radius=3.;
+        let mut b=style([0.,0.,1.,1.]);b.label=None;b.radius=6.;
+        let p=simple_circle_halo([&a,&b],tile.z,4.).unwrap();assert_eq!(p,24.);
+        // High priority blocker centered beyond directly drawable radius
+        // still suppresses a low priority visible edge marker.
+        let ap=[(-1.,80.),(257.,100.),(128.,128.),(2.,2.),(254.,254.)];
+        let bp=[(-12.,80.),(268.,100.),(300.,300.),(-800.,30.),(800.,800.),(-8.,2.),(264.,254.)];
+        let keep=|v:&[(f64,f64)]| v.iter().copied().filter(|(x,y)|*x>=-p&&*y>=-p&&*x<=256.+p&&*y<=256.+p).collect::<Vec<_>>();
+        let render=|sa:&Scene,sb:&Scene|{
+            let mut out=vec![0;256*256*4];
+            paint_shared(&[
+                OverlayLayer{id:"a",priority:0,opacity:1.,scene:sa,style:&a,marker:None},
+                OverlayLayer{id:"b",priority:1,opacity:1.,scene:sb,style:&b,marker:None},
+            ],tile,4.,&mut out).unwrap();out
+        };
+        let full=render(&mk(&ap),&mk(&bp));
+        let bounded=render(&mk(&keep(&ap)),&mk(&keep(&bp)));
+        assert_eq!(bounded,full);
+        let naive=render(&mk(&ap),&mk(&[]));
+        assert_ne!(naive,full,"outside blocking circles must remain");
+        let text=style([0.,0.,1.,1.]);assert!(simple_circle_halo([&a,&text],tile.z,4.).is_none());
+        let mut complex=b.clone();complex.civil_symbols=true;
+        assert!(simple_circle_halo([&a,&complex],tile.z,4.).is_none());
     }
     #[test]
     fn expanded_shared_label_and_point_pass_matches_native_crops() {

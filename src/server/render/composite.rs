@@ -538,6 +538,17 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
     let source_fanout=super::admission::source_fanout(tile.z,eligible).min(requested.max(1));
     tracing::debug!(target:observability::TARGET,request_id=observability::request_id(),source_fanout,requested,"composite_source_fanout");
     let memo=(recovery.enabled||recovery.track_source_age||super::tegola_live::selected(s)).then(||Arc::new(source_cache::FailureMemo::default()));
+    // Actual selected styles including draft overrides determine whether every
+    // shared candidate is a simple circle; richer labels/symbols retain the
+    // original conservative 1200px coverage. No geometry/style is omitted.
+    if !tile.is_metatile(){
+        if let Some(memo)=&memo{
+            let styles=requests.iter().map(|(idx,_)|overrides.get(idx).and_then(|v|v.style.as_ref()).unwrap_or(&s.layers[*idx].cfg.style));
+            if let Some(padding)=map_tile_render_gpu::shared_overlay::simple_circle_halo(styles,tile.z,opt.buffer){
+                memo.tegola_memo().set_circle_halo(padding);
+            }
+        }
+    }
     // Compatible catalog-bound visible layers can share a native spatial
     // SELECT even without an authored group. Exact bbox, effective zoom
     // predicate, simplification and operator authority are part of the key.
@@ -1031,7 +1042,7 @@ fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,
     if raster&&!raster_versioned{return Err("mixed_raster_lineage");}
     if dependencies.iter().any(|&i|s.layers[i].cfg.vector_mbtiles.is_some()||s.layers[i].cfg.raster_mbtiles.is_some()){return Err("mbtiles_lineage");}
     let mut h=Sha256::new();h.update(b"composite-tegola-raster-lineage-v2");
-    if let Some(rt)=tegola{h.update(rt.map().as_bytes());if rt.split_overlay_enabled(){h.update(b"measured-split-overlay-v1");}if rt.exact_point_overlay_enabled(){h.update(b"exact-point-overlay-v1");}}
+    if let Some(rt)=tegola{h.update(rt.map().as_bytes());if rt.split_overlay_enabled(){h.update(b"measured-split-overlay-v1");}if rt.exact_point_overlay_enabled(){h.update(b"exact-point-overlay-v2-circle-halo");}}
     h.update(s.source_cache.source_epoch());
     h.update(s.disk_tiles.as_ref().map_or(0,|disk|disk.ttl().as_secs()).to_le_bytes());
     if raster_versioned{h.update(std::env::var("MAP_RASTER_SOURCE_CACHE_EPOCH").unwrap_or_default().as_bytes());}

@@ -138,6 +138,11 @@ jobs:
           CREATE TABLE map_tile_test.restricted_diagnostics (id text PRIMARY KEY,geom geometry(Point,3857) NOT NULL);
           INSERT INTO map_tile_test.restricted_diagnostics VALUES ('private-fixture',ST_SetSRID(ST_MakePoint(0,0),3857));
           -- Visible polygon and 20,001 off-screen polygons inside old 1200px halo.
+          -- Ordinary external query-group overflow fixture; not a legacy
+          -- vector cache. 8,001 duplicate points plus one exact target.
+          CREATE TABLE map_tile_test.query_group_dense (id text,geom geometry(Point,3857));
+          INSERT INTO map_tile_test.query_group_dense SELECT 'dense-'||i,ST_Transform(ST_SetSRID(ST_MakePoint(37.56,54.20),4326),3857) FROM generate_series(1,8001)i;
+          INSERT INTO map_tile_test.query_group_dense VALUES ('target',ST_Transform(ST_SetSRID(ST_MakePoint(37.6031,54.2031),4326),3857));
           CREATE TABLE map_tile_test.halo_dense_poly (id text, category text, geom geometry(Polygon,3857) NOT NULL);
           INSERT INTO map_tile_test.halo_dense_poly SELECT 'off-'||i,'far',ST_Transform(ST_MakeEnvelope(37.608,54.2030,37.60801,54.20301,4326),3857) FROM generate_series(1,20001)i;
           INSERT INTO map_tile_test.halo_dense_poly VALUES ('visible','target',ST_Transform(ST_MakeEnvelope(37.6029,54.2030,37.6033,54.2033,4326),3857));
@@ -159,7 +164,7 @@ jobs:
           GRANT SELECT ON map_tile_test.snapshot_lines,map_tile_test.snapshot_areas,map_tile_test.places,map_tile_test.overview_polygons,map_tile_test.overview_wgs84,map_tile_test.zoom_features,map_tile_test.zoom_literal,map_tile_test.inspect_places,map_tile_test.parsed_features,map_tile_test.wkb_mixed,map_tile_test.wkb_z,map_tile_test.wkb_dense,map_tile_test.wkb_dense_lines,map_tile_test.wkb_large_polygon TO map_reader;
           GRANT SELECT ON map_tile_test.overview_perf_polygon,map_tile_test.overview_perf_line TO map_reader;
           GRANT SELECT ON public.pg_stat_statements,map_tile_test.query_group TO map_reader;
-          GRANT SELECT ON map_tile_test.halo_dense_poly,map_tile_test.byte_dense_lines TO map_reader;
+          GRANT SELECT ON map_tile_test.halo_dense_poly,map_tile_test.byte_dense_lines,map_tile_test.query_group_dense TO map_reader;
           SQL
           export MAP_TILE_TEST_POSTGIS_DSN="host=127.0.0.1 port=55432 user=map_reader dbname=map_test password=$password sslmode=disable"
           cargo test --locked sources::tests::postgis_integration_if_configured -- --nocapture
