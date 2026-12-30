@@ -373,7 +373,7 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
       native.paged_parent_summary_async(anchor,&name).await?.context("missing validated original page receipt")
     }};
     for name in groups{
-      if native.original_paged_source(&name)&&((!offline_only&&anchor.z<14&&render_target.z>anchor.z)||native.has_ready_paged_parent_async(anchor,&name).await?){
+      if native.original_paged_source(&name)&&((!offline_only&&((anchor.z<14&&render_target.z>anchor.z)||(anchor.z>=12&&native.original_adaptive_xyz_source(&name))))||native.has_ready_paged_parent_async(anchor,&name).await?){
        match page(name.clone()).await{
         Ok((count,digest))=>{bytes=bytes.checked_add(count).context("readiness byte count overflow")?;digests.push(digest);}
         Err(e) if CacheFault::from_error(&e,"activation_readiness",Some(anchor)).cause=="ordinary_group_parent_ready"=>{ordinary.insert(name);},

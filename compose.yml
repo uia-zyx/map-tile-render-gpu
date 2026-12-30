@@ -98,6 +98,7 @@ x-renderer-common: &renderer-common
     MAP_PROJECTS_DIR: /app/projects
     # Explicit verified-cache preview; persistent helper starts only on demand.
     MAP_TEGOLA_ACTIVATION: "${MAP_TEGOLA_ACTIVATION:-0}"
+    MAP_TEGOLA_ADAPTIVE_XYZ: "${MAP_TEGOLA_ADAPTIVE_XYZ:-1}"
     MAP_TEGOLA_HELPER_WORKERS: "${MAP_TEGOLA_HELPER_WORKERS:-4}"
     MAP_TEGOLA_MAX_WORKERS: "${MAP_TEGOLA_MAX_WORKERS:-4}"
     MAP_TEGOLA_PROJECT_FIELDS_JSON: "${MAP_TEGOLA_PROJECT_FIELDS_JSON:-}"
