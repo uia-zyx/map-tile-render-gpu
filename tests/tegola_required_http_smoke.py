@@ -30,7 +30,7 @@ try:
   (root/'config.json').write_text(json.dumps(cfg))
   with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
   base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_TILE_TEST_POSTGIS_DSN'}
-  env.update(MAP_CONFIG=str(root/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_REGION_DSN=env['MAP_TILE_TEST_POSTGIS_DSN'],MAP_POSTGIS_FINAL_STATIC_GENERATION=generation,MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_DISK_TILE_CACHE_MODE='off',MAP_TEGOLA_ACTIVATION='0',MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"regional":"not-an-attestation"}',MAP_LOG_LEVEL='debug',MAP_LOG_FORMAT='json')
+  env.update(MAP_CONFIG=str(root/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_REGION_DSN=env['MAP_TILE_TEST_POSTGIS_DSN'],MAP_POSTGIS_FINAL_STATIC_GENERATION=generation,MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_DISK_TILE_CACHE_MODE='read-write',MAP_DISK_TILE_CACHE_DIR=str(root/'tile-cache'),MAP_DISK_TILE_CACHE_EPOCH='uncached-project-proof',MAP_DISK_TILE_CACHE_MAX_MIB='32',MAP_TEGOLA_ACTIVATION='0',MAP_MVT_ENABLE='1',MAP_SAVED_SQL='1',MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"regional":"not-an-attestation"}',MAP_LOG_LEVEL='debug',MAP_LOG_FORMAT='json')
   def request(path,body=None,method=None):
    q=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),method=method,headers={'Content-Type':'application/json'})
    try:
@@ -76,6 +76,16 @@ try:
     before=stats();code,uncached_first=render('managed-sql',14);assert code==200 and alpha(uncached_first),(code,uncached_first[:100])
     code,data=render('managed-sql',14);assert code==200 and data==uncached_first and stats()==before+2,(code,before,stats())
     assert obj(scope+'/healthz')['postgis_source']['queries_completed']==2
+    assert (root/'tile-cache').is_dir() and not list((root/'tile-cache').glob('*.bin'))
+    # Native direct WMS uses the same full-resolution PostGIS geometry.
+    import urllib.parse
+    edge=math.pi*6378137; x,y=xy(14);resolution=2*edge/(1<<14)
+    bbox=[-edge+x*resolution,edge-(y+1)*resolution,-edge+(x+1)*resolution,edge-y*resolution]
+    q=urllib.parse.urlencode({'SERVICE':'WMS','VERSION':'1.1.1','REQUEST':'GetMap','SRS':'EPSG:3857','BBOX':','.join(map(str,bbox)),'WIDTH':256,'HEIGHT':256,'LAYERS':'p','STYLES':'','FORMAT':'image/png','TRANSPARENT':'TRUE','DECLUTTER':'shared','BUFFER':4,'PRIORITIES':'0','renderer':'cpu'})
+    code,wms=request(scope+'/wms?'+q);assert code==200 and alpha(wms),(code,wms[:100])
+    # Compatible simple PBF style is served by the regular direct route, not Tegola.
+    code,pbf=request(scope+f'/mvt/p/14/{x}/{y}.pbf');assert code==200 and pbf,(code,pbf[:100])
+    assert not list((root/'tile-cache').glob('*.bin'))
     # Disable the mode again; no managed source may fall back to SQL.
     direct_revision=obj(scope)['revision'];direct_draft=obj(scope)['active']
     assert request(scope+'/tegola/plan',{'revision':direct_revision,'cache_maxzoom':22},'POST')[0]==409
@@ -83,6 +93,22 @@ try:
     before=stats();code,data=render('managed-sql',14);assert code==503 and stats()==before,(code,before,stats())
     direct_draft['direct_sql']=True;obj(scope,direct_draft,'PUT')
     print('EXPLICIT_MANAGED_SQL_PASS repeat fresh native queries, no MVT/PNG generation, toggle scoped to project')
+    # Caller SELECT is still lowered/verified read-only. This unversioned
+    # authorized external query has no Tegola generation attestation.
+    query_scope=project('saved-live-sql')
+    obj(query_scope,{'title':'Saved live SQL','clone_configured':False},'POST')
+    raw_sql=f'SELECT id, way AS shape FROM "{schema}".planet_osm_point'
+    binding={'kind':'query','id':'q','source_id':'external','sql':raw_sql,'geometry':{'column':'shape','srid':3857,'geometry_type':'Point','fields':{'id':'String'}}}
+    query_draft={'title':'Saved live SQL','direct_sql':True,'sources':[binding],'nodes':[{'kind':'layer','id':'p','title':'Query point','source_id':'q','filter':{'op':'eq','column':'id','value':'target'},'min_zoom':1,'max_zoom':22,'style':style}]}
+    saved_query=obj(query_scope,query_draft,'PUT')['active']
+    assert saved_query['sources'][0]['data_revision']=='direct-live-v1' and len(saved_query['sources'][0]['source_fingerprint'])==64,saved_query['sources'][0]
+    code,saved_first=render('saved-live-sql',14);assert code==200 and alpha(saved_first),(code,saved_first[:100])
+    code,data=render('saved-live-sql',14);assert code==200 and data==saved_first,(code,data[:100])
+    assert obj(query_scope+'/healthz')['postgis_source']['queries_completed']==2
+    assert request(query_scope,{**saved_query,'direct_sql':False},'PUT')[0]==400
+    assert obj(query_scope)['active']==saved_query
+    assert not list((root/'tile-cache').glob('*.bin'))
+    print('EXPLICIT_SAVED_LIVE_SQL_PASS verified source metadata, no attestation, native geometry, no cache')
     create('legacy','regional','legacy-points');create('legacy-external','external','legacy-points')
     prior=stats('map_region');code,data=render('legacy',14);assert code==503 and json.loads(data)['code']=='tegola_generation_unavailable',data
     rev=obj(project('legacy'))['revision'];plan=obj(project('legacy')+'/tegola/plan',{'revision':rev,'cache_maxzoom':22},'POST');assert not plan['compile_ready'] and any(i['reason']=='managed_generation_verification_required' for i in plan['issues']),plan
@@ -99,6 +125,8 @@ try:
     assert_managed();assert legacy.read_text()=='"compact"';assert request(project('managed')+'/cache/mode')[0]==404
     assert obj(scope)['active']['direct_sql'] and obj(scope+'/healthz')['tegola_cache']['direct_sql']
     before=stats();code,uncached_reopened=render('managed-sql',14);assert code==200 and uncached_reopened==uncached_first and stats()==before+1,(code,before,stats())
+    assert obj(query_scope)['active']==saved_query
+    code,saved_reopened=render('saved-live-sql',14);assert code==200 and saved_reopened==saved_first,(code,saved_reopened[:100])
     reopened=obj(project('managed'));assert reopened['revision']==revision and reopened['active']==saved['active'] and active.read_bytes()==saved_bytes
     if helper is not None:
      stop(p)

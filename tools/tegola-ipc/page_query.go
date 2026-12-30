@@ -95,7 +95,16 @@ func queryCompletePageBundle(ctx context.Context, uri, compiledSQL, group string
 			}
 			return r, false, nil
 		}
-		if err := rows.Scan(&r.ID, &r.Features, &r.WKBBytes, &r.Bounds[0], &r.Bounds[1], &r.Bounds[2], &r.Bounds[3], &r.Raw); err != nil {
+		dest := []interface{}{&r.ID, &r.Features, &r.WKBBytes, &r.Bounds[0], &r.Bounds[1], &r.Bounds[2], &r.Bounds[3], &r.Raw}
+		switch len(rows.FieldDescriptions()) {
+		case 8: // previous immutable manifest
+		case 11:
+			r.MetricsKnown = true
+			dest = append(dest, &r.LargestFeatureWKB, &r.OversizeFeatures, &r.MissingFeatures)
+		default:
+			return r, false, pageSourceFailure(ctx, "scan", errors.New("invalid page result column count"), consumed)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return r, false, pageSourceFailure(ctx, "scan", err, consumed)
 		}
 		if ctx.Err() != nil {
@@ -120,7 +129,13 @@ func queryCompletePageBundle(ctx context.Context, uri, compiledSQL, group string
 // Mode 0 is bounded full features, mode 1 is existing SQL-built root pages.
 func queryHybridPageRows(ctx context.Context, tx pgx.Tx, rows pgx.Rows, w io.WriteSeeker, group string, z, x, y uint) ([]completePageDescriptor, error) {
 	fields := rows.FieldDescriptions()
-	if len(fields) < 22 || len(fields) > 54 || string(fields[0].Name) != "__rms_mode" || string(fields[len(fields)-8].Name) != "__rms_page_id" {
+	// Frozen hybrid manifests had eight page columns. Current manifests
+	// append three explicitly named numeric source-admission witnesses.
+	pageColumns := 8
+	if len(fields) >= 25 && string(fields[len(fields)-3].Name) == "__rms_largest_feature_wkb" && string(fields[len(fields)-2].Name) == "__rms_oversize_features" && string(fields[len(fields)-1].Name) == "__rms_missing_features" {
+		pageColumns = 11
+	}
+	if len(fields) < 14+pageColumns || len(fields) > 46+pageColumns || string(fields[0].Name) != "__rms_mode" || string(fields[len(fields)-pageColumns].Name) != "__rms_page_id" {
 		return nil, pageSourceFailure(ctx, "scan", errors.New("invalid hybrid schema"), 0)
 	}
 	if !rows.Next() {
@@ -174,8 +189,8 @@ func queryHybridPageRows(ctx context.Context, tx pgx.Tx, rows pgx.Rows, w io.Wri
 		return vals, true, nil
 	}
 	if mode == 0 {
-		keys := make([]string, 0, len(fields)-22)
-		for _, field := range fields[14 : len(fields)-8] {
+		keys := make([]string, 0, len(fields)-14-pageColumns)
+		for _, field := range fields[14 : len(fields)-pageColumns] {
 			keys = append(keys, string(field.Name))
 		}
 		features, err := goSpatialRead(func() ([]interface{}, bool, error) {
@@ -183,12 +198,12 @@ func queryHybridPageRows(ctx context.Context, tx pgx.Tx, rows pgx.Rows, w io.Wri
 			if !ok || err != nil {
 				return nil, ok, err
 			}
-			for _, v := range vals[len(vals)-8:] {
+			for _, v := range vals[len(vals)-pageColumns:] {
 				if v != nil {
 					return nil, false, errors.New("unexpected hybrid SQL page")
 				}
 			}
-			return vals[1 : len(vals)-8], true, nil
+			return vals[1 : len(vals)-pageColumns], true, nil
 		}, keys, group)
 		if err != nil {
 			return nil, pageSourceFailure(ctx, "rows", err, consumed)
@@ -205,12 +220,12 @@ func queryHybridPageRows(ctx context.Context, tx pgx.Tx, rows pgx.Rows, w io.Wri
 		if !ok || err != nil {
 			return r, ok, err
 		}
-		for _, v := range vals[1 : len(vals)-8] {
+		for _, v := range vals[1 : len(vals)-pageColumns] {
 			if v != nil {
 				return r, false, pageSourceFailure(ctx, "scan", errors.New("unexpected hybrid feature row"), consumed)
 			}
 		}
-		p := vals[len(vals)-8:]
+		p := vals[len(vals)-pageColumns:]
 		var good bool
 		r.ID, good = p[0].(int64)
 		if !good || r.ID < 0x80000000 || r.ID >= 0x80000000+maxParentPages {
@@ -234,6 +249,13 @@ func queryHybridPageRows(ctx context.Context, tx pgx.Tx, rows pgx.Rows, w io.Wri
 			r.Raw, good = p[7].([]byte)
 			if !good {
 				return r, false, pageSourceFailure(ctx, "scan", errors.New("invalid hybrid page raw"), consumed)
+			}
+		}
+		if pageColumns == 11 {
+			r.MetricsKnown = true
+			for i, v := range []*int64{&r.LargestFeatureWKB, &r.OversizeFeatures, &r.MissingFeatures} {
+				*v, good = p[8+i].(int64)
+				if !good { return r, false, pageSourceFailure(ctx, "scan", errors.New("invalid hybrid page witness"), consumed) }
 			}
 		}
 		return r, true, nil

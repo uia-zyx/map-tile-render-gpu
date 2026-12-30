@@ -85,7 +85,7 @@ def original_packets(raw):
    encoded=props.pop('__rms_full_geometry');assert encoded.startswith('rmsw1:')
    data=base64.b64decode(encoded[6:],validate=True);assert 60<len(data)<=1460
    key=data[:16].hex();seq,total,size=struct.unpack('>III',data[16:28]);digest=data[28:60].hex();chunk=data[60:]
-   assert 0<=seq<total and 0<size<=1048576 and total==(size+1399)//1400
+   assert 0<=seq<total and 0<size<=2097152 and total==(size+1399)//1400
    entry=rows.setdefault(key,{'sha256':digest,'bytes':size,'total':total,'parts':{},'props':None})
    assert (entry['sha256'],entry['bytes'],entry['total'])==(digest,size,total) and seq not in entry['parts']
    entry['parts'][seq]=chunk

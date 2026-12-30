@@ -183,11 +183,11 @@ fn build(
             }
             ProjectSource::Query{id,source_id,sql,geometry,source_fingerprint,data_revision}=>{
                 let request=saved_select_api::ValidateRequest{source_id:source_id.clone(),sql:sql.clone(),geometry:geometry.clone()};
-                let (dsn,_,revision)=saved_select_api::resolve_authority(base,&request).map_err(|_|anyhow!("saved query authority unavailable"))?;
+                let (dsn,_,revision)=saved_select_api::resolve_authority_mode(base,&request,draft.direct_sql).map_err(|_|anyhow!("saved query authority unavailable"))?;
                 anyhow::ensure!(data_revision.as_deref()==Some(revision.as_str()),"saved query revision differs");
                 let fingerprint=source_fingerprint.clone().context("saved query metadata fingerprint required")?;
                 let binding=saved_select_api::SavedQueryBinding{request,fingerprint,data_revision:revision,filter:None};
-                anyhow::ensure!(binding.verify_saved_revision(),"saved SELECT currently requires an explicitly versioned external catalog source");
+                anyhow::ensure!(binding.verify_mode(draft.direct_sql),"saved SELECT authority does not match project data mode");
                 (id,Source::Query(binding,dsn))
             }
             ProjectSource::Drawing { id, geometry, revision,host_layer_id } => {
@@ -665,7 +665,7 @@ impl Projects {
         tokio::time::timeout(std::time::Duration::from_secs(20),async{
          for source in &mut draft.sources{if let ProjectSource::Query{source_id,sql,geometry,source_fingerprint,data_revision,..}=source{
             let request=saved_select_api::ValidateRequest{source_id:source_id.clone(),sql:sql.clone(),geometry:geometry.clone()};
-            let checked=saved_select_api::verify_request(&self.base,&request).await?;
+            let checked=saved_select_api::verify_request_mode(&self.base,&request,draft.direct_sql).await?;
             *source_fingerprint=Some(checked.verified.source_fingerprint);*data_revision=Some(checked.verified.data_revision);
          }}Ok::<(),ApiError>(())
         }).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"saved SELECT metadata deadline exceeded".into()))??;

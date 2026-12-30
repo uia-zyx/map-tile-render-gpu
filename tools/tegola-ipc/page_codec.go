@@ -34,6 +34,12 @@ type completePageRow struct {
     WKBBytes int64
     Bounds [4]float64
     Raw []byte
+    // New compiler queries report only numeric source admission witnesses.
+    // Legacy frozen eight-column queries remain readable without them.
+    MetricsKnown bool
+    LargestFeatureWKB int64
+    OversizeFeatures int64
+    MissingFeatures int64
 }
 type completePageRecord struct { Descriptor completePageDescriptor; Gzip []byte }
 
@@ -53,16 +59,25 @@ type pageStageReceipt struct{
  CompressedBytes int `json:"compressed_bytes"`
  CompletedPages int `json:"completed_pages"`
  StagedBytes int `json:"staged_bytes"`
+ LargestFeatureWKB int64 `json:"largest_feature_wkb,omitempty"`
+ OversizeFeatures int64 `json:"oversize_features,omitempty"`
+ MissingFeatures int64 `json:"missing_features,omitempty"`
 }
 type pageStageFailure struct{receipt pageStageReceipt}
 func(e *pageStageFailure)Error()string{return "page stage "+e.receipt.Reason}
 func pageStageError(reason string,row completePageRow,compressed,completed,staged int)error{
-    return &pageStageFailure{pageStageReceipt{reason,row.ID,row.Features,row.WKBBytes,len(row.Raw),compressed,completed,staged}}
+    return &pageStageFailure{pageStageReceipt{Reason:reason,PageID:row.ID,Features:row.Features,WKBBytes:row.WKBBytes,ExpandedBytes:len(row.Raw),CompressedBytes:compressed,CompletedPages:completed,StagedBytes:staged,LargestFeatureWKB:row.LargestFeatureWKB,OversizeFeatures:row.OversizeFeatures,MissingFeatures:row.MissingFeatures}}
 }
 func pageRecord(row completePageRow,group string)(completePageRecord,error){
     var p completePageRecord
     if row.ID<0||row.ID>int64(^uint32(0)){return p,pageStageError("invalid_page_id",row,0,0,0)}
     if row.Features<=0||row.Features>20000{return p,pageStageError("page_feature_count",row,0,0,0)}
+    if row.MetricsKnown {
+        if row.OversizeFeatures<0||row.MissingFeatures<0||row.OversizeFeatures>row.Features||row.MissingFeatures>row.Features-row.OversizeFeatures||row.LargestFeatureWKB<0||row.LargestFeatureWKB>row.WKBBytes{return p,pageStageError("page_frame_invalid",row,0,0,0)}
+        if row.MissingFeatures>0{return p,pageStageError("page_missing_geometry",row,0,0,0)}
+        if row.OversizeFeatures>0{return p,pageStageError("page_feature_wkb_budget",row,0,0,0)}
+        if row.LargestFeatureWKB==0||len(row.Raw)==0{return p,pageStageError("page_mvt_absent",row,0,0,0)}
+    }
     if row.WKBBytes<=0||row.WKBBytes>4<<20{return p,pageStageError("page_wkb_bytes",row,0,0,0)}
     if !validPageBounds(row.Bounds){return p,pageStageError("invalid_page_bounds",row,0,0,0)}
     if len(row.Raw)==0{return p,pageStageError("page_missing_payload",row,0,0,0)}

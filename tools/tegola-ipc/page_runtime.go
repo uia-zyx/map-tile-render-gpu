@@ -326,7 +326,7 @@ func pageQueryError(err error) response {
 		p := stage.receipt
 		code := "page_staging_budget"
 		switch p.Reason {
-		case "invalid_page_id", "invalid_page_bounds", "page_frame_invalid", "page_order":
+		case "invalid_page_id", "invalid_page_bounds", "page_frame_invalid", "page_order", "page_missing_geometry", "page_mvt_absent":
 			code = "page_frame_invalid"
 		case "page_encode_failed":
 			code = "page_query_failed"

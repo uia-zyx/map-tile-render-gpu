@@ -25,7 +25,7 @@ def run():
    conf.write_text(json.dumps({'renderer':'cpu','layers':[],'catalog':{'sources':[{'id':'regional','title':'Managed fixture','dsn_env':'MAP_REGION_DSN','tables':[{'id':'lines','schema':schema,'table':'planet_osm_line','geometry_column':'way'}]}]}}))
    p=port();base=f'http://127.0.0.1:{p}';prefix='/api/projects/page-plan-live'
    pointer=root/'managed-active';pointer.write_text(generation)
-   env=os.environ.copy();env.update(MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{p}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_DISK_TILE_CACHE_MODE='off')
+   env=os.environ.copy();env.update(MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{p}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_TEGOLA_ADAPTIVE_XYZ='0',MAP_MVT_ENABLE='1',MAP_DISK_TILE_CACHE_MODE='off')
    with process(SERVER,[],env,root/'page-plan.log','page-plan',health=base+'/healthz'):
     js(base,'POST',prefix,{'title':'Dense page compiler','clone_configured':False})
     draft={'title':'Dense page compiler','sources':[{'kind':'catalog','id':'lines','source_id':'regional','table_id':'lines'}],'nodes':[{'kind':'layer','id':'road','title':'Road','source_id':'lines','filter':{'op':'eq','column':'kind','value':'page-plan-oracle'},'style':style,'min_zoom':16,'max_zoom':22}]}
@@ -56,9 +56,9 @@ def run():
      SELECT 'page-plan-fixture-large','Long original','page-plan-oracle','road','{{}}'::jsonb,1,'no',ST_Multi(ST_MakeLine(pt ORDER BY i)) FROM p;""")
     # Use the same frozen SQL, same read-only role, no relaxed page budget.
     bound=query.replace('$1','11').replace('$2','1238').replace('$3','655').replace('$4',"'"+g['name']+"'")
-    dense=sql("SET ROLE map_reader; SET client_min_messages=error; SET statement_timeout='10s'; WITH checked(page,features,wkb_bytes,minx,miny,maxx,maxy,pbf) AS ("+bound+") SELECT sum(features),max(wkb_bytes),count(*) FILTER (WHERE pbf IS NULL OR octet_length(pbf)=0) FROM checked;")
-    feature_count,largest,missing=map(int,dense.splitlines()[-1].split('|'))
-    assert feature_count==20425 and 1048576<largest<=4*1024*1024 and missing==0,dense
+    dense=sql("SET ROLE map_reader; SET client_min_messages=error; SET statement_timeout='10s'; WITH checked(page,features,wkb_bytes,minx,miny,maxx,maxy,pbf,largest_feature_wkb,oversize_features,missing_features) AS ("+bound+") SELECT sum(features),max(wkb_bytes),count(*) FILTER (WHERE pbf IS NULL OR octet_length(pbf)=0),sum(oversize_features+missing_features) FROM checked;")
+    feature_count,largest,missing,invalid_features=map(int,dense.splitlines()[-1].split('|'))
+    assert feature_count==20425 and 1048576<largest<=4*1024*1024 and missing==0 and invalid_features==0,dense
     print('TEGOLA_LARGE_COMPLETE_PAGE_PASS largest_page_wkb',largest,'complete_features',feature_count,flush=True)
     print('TEGOLA_PAGE_SQL_PLAN_PASS actual compiler 20424 complete lines, pages',mvt[0]['Actual Rows'],'MVT aggregate loops1, SQL ms',report['Execution Time'],flush=True)
  finally:sql(cleanup)

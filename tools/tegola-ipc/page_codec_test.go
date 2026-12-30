@@ -33,7 +33,7 @@ func TestActualPostGISSelectedCompletePageBundle(t *testing.T){
  rows:=[]completePageRow{};expected:=map[uint32][]byte{}
  for _,d:=range fixture.Pages{key:=fmtPageID(d.ID);encoded,ok:=fixture.Payloads[key];if !ok{continue};raw,err:=base64.StdEncoding.DecodeString(encoded);if err!=nil{t.Fatal(err)}
     original,err:=groupGunzip(raw);if err!=nil{t.Fatal(err)}
-    rows=append(rows,completePageRow{int64(d.ID),int64(d.Features),int64(d.WKBBytes),d.Bounds,original});expected[d.ID]=original
+    rows=append(rows,completePageRow{ID:int64(d.ID),Features:int64(d.Features),WKBBytes:int64(d.WKBBytes),Bounds:d.Bounds,Raw:original});expected[d.ID]=original
  }
  if len(rows)!=6{t.Fatalf("expected six pages, got %d",len(rows))}
  f,err:=os.CreateTemp(t.TempDir(),"actual-pages");if err!=nil{t.Fatal(err)};defer f.Close()
@@ -53,6 +53,16 @@ func TestPageStageFailureWitnessPreservesExactLimits(t *testing.T){
  _,err=writeCompletePageBundle(f,"l_aa",next);var stage *pageStageFailure
  if !errors.As(err,&stage)||stage.receipt.Reason!="parent_page_count"||stage.receipt.CompletedPages!=maxParentPages||stage.receipt.PageID!=int64(maxParentPages)||stage.receipt.StagedBytes<=7{t.Fatalf("missing page count witness %#v",stage)}
  missing:=row;missing.Raw=nil;if _,err=pageRecord(missing,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_missing_payload"||stage.receipt.ExpandedBytes!=0{t.Fatal("missing payload witness",err)}
+ // New compiler witnesses distinguish source admission, missing input and a
+ // broken MVT envelope. They never turn an incomplete page into valid data.
+ oversized:=missing;oversized.MetricsKnown=true;oversized.WKBBytes=2<<20+41;oversized.LargestFeatureWKB=oversized.WKBBytes;oversized.OversizeFeatures=1
+ if _,err=pageRecord(oversized,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_feature_wkb_budget"||stage.receipt.LargestFeatureWKB!=oversized.WKBBytes{t.Fatal("oversize source witness",err)}
+ absent:=missing;absent.MetricsKnown=true;absent.WKBBytes=0;absent.MissingFeatures=1
+ if _,err=pageRecord(absent,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_missing_geometry"{t.Fatal("missing source witness",err)}
+ noMVT:=missing;noMVT.MetricsKnown=true;noMVT.LargestFeatureWKB=41
+ if _,err=pageRecord(noMVT,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_mvt_absent"{t.Fatal("missing MVT witness",err)}
+ valid:=row;valid.MetricsKnown=true;valid.LargestFeatureWKB=41
+ if _,err=pageRecord(valid,"l_aa");err!=nil{t.Fatal("valid source witness",err)}
  expanded:=row;expanded.Raw=make([]byte,maxExpanded+1);if _,err=pageRecord(expanded,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_expanded_bytes"||stage.receipt.ExpandedBytes!=maxExpanded+1{t.Fatal("expanded page witness",err)}
  payload:=make([]byte,3<<20);rand.New(rand.NewSource(95)).Read(payload);compressed:=row;compressed.Raw=fixtureFrame("l_aa",payload)
  if _,err=pageRecord(compressed,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_compressed_bytes"||stage.receipt.CompressedBytes<=maxTile{t.Fatal("compressed page witness",err)}

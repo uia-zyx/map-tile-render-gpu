@@ -373,7 +373,7 @@ impl TegolaProjectCache{
 #[derive(Clone,Debug,Deserialize)]
 struct GroupSizeDiagnostic{group:String,compressed_bytes:usize,expanded_bytes:usize,#[serde(default)] features:usize}
 #[derive(Clone,Debug,Deserialize)]
-struct PageStageDiagnostic{reason:String,page_id:i64,features:i64,wkb_bytes:i64,expanded_bytes:usize,compressed_bytes:usize,completed_pages:usize,staged_bytes:usize}
+struct PageStageDiagnostic{reason:String,page_id:i64,features:i64,wkb_bytes:i64,expanded_bytes:usize,compressed_bytes:usize,completed_pages:usize,staged_bytes:usize,#[serde(default)] largest_feature_wkb:i64,#[serde(default)] oversize_features:i64,#[serde(default)] missing_features:i64}
 #[derive(Clone,Debug,Deserialize)]
 struct Reply{
     ok:bool,#[serde(default)] error:Option<String>,
@@ -440,12 +440,15 @@ impl Reply{
                     "page_expanded_bytes"=>("producer_page_expanded_bytes",Budget),
                     "page_compressed_bytes"=>("producer_page_compressed_bytes",Budget),
                     "page_missing_payload"=>("producer_page_missing_payload",Budget),
+                    "page_feature_wkb_budget"=>("producer_page_feature_wkb_budget",Budget),
+                    "page_missing_geometry"=>("producer_page_missing_geometry",InvalidData),
+                    "page_mvt_absent"=>("producer_page_mvt_absent",InvalidData),
                     "invalid_page_id"|"invalid_page_bounds"|"page_frame_invalid"|"page_order"=>("producer_page_invalid",InvalidData),
                     "page_encode_failed"=>("producer_page_encode_failed",Unavailable),
                     _=>("producer_page_stage_unknown",Unavailable),
                 };
                 cause=stage_cause;class=stage_class;
-                tracing::warn!(target:"map_observability",message="tegola_page_stage_fault",cause,source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,page_id=p.page_id,features=p.features,wkb_bytes=p.wkb_bytes,expanded_bytes=p.expanded_bytes,compressed_bytes=p.compressed_bytes,completed_pages=p.completed_pages,staged_bytes=p.staged_bytes);
+                tracing::warn!(target:"map_observability",message="tegola_page_stage_fault",cause,source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,page_id=p.page_id,features=p.features,wkb_bytes=p.wkb_bytes,expanded_bytes=p.expanded_bytes,compressed_bytes=p.compressed_bytes,completed_pages=p.completed_pages,staged_bytes=p.staged_bytes,largest_feature_wkb=p.largest_feature_wkb,oversize_features=p.oversize_features,missing_features=p.missing_features);
             }
             if self.page_phase.is_some(){
                 tracing::warn!(target:"map_observability",message="tegola_page_query_fault",phase,cause,source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,page_rows=self.page_rows.unwrap_or(0),sqlstate=?sqlstate.map(|s|String::from_utf8_lossy(&s).into_owned()));
