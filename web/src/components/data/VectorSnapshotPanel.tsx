@@ -38,7 +38,7 @@ export function VectorSnapshotPanel({prefix,revision,disabled,layerIds,layerTitl
   }catch{setError(msg('Операция недоступна: проверьте сохранённый каталог, выбранные слои и диск.','Operation unavailable: check the saved catalog, selected layers and disk.'));}
   finally{setBusy(false);}
  }
- return <section className="data-card data-vector-snapshot">
+ return <section className="data-card data-vector-snapshot offline-vector-snapshot">
   <h2><HardDrive size={18}/> {msg('Автономный векторный кэш','Offline vector cache')}<button type="button" className="icon-btn archive-status-refresh" disabled={busy} title={msg('Обновить статус','Refresh status')} aria-label={msg('Обновить статус снимка','Refresh snapshot status')} onClick={refresh}><RefreshCw size={15}/></button></h2>
   <p className="small muted">{msg('Все доступные геометрии выбранных PostGIS-слоёв для рендера z0–22 без базы. Источники и фильтры фиксируются; стиль и исходный проект можно менять.','All available geometry in selected PostGIS layers for z0–22 rendering without a database. Source and filters are frozen; style and original project remain editable.')}</p>
   <label className="field">{msg('Максимальный размер архива, GiB','Maximum archive size, GiB')}<input type="number" min={1} max={8192} step={1} ref={budgetInput} defaultValue={8} disabled={busy||running} onInput={e=>{setGib(e.currentTarget.valueAsNumber);setPlanned(null);}}/></label>
