@@ -253,10 +253,20 @@ try{
  // The native sheet capability is authoritative. When available, exercise
  // the real server plan and original PNG download (small bounded CI sheet).
  await viewport(1440,900);
+ // Reproduce slow initial health deterministically: navigation must not
+ // overwrite the server's actual configured camera with the provisional
+ // world view while the operator opens Atlas through the guide.
+ const configuredView=(await (await fetch(base+'/healthz')).json()).view;
+ assert.ok(configuredView&&Number.isFinite(configuredView.lon)&&Number.isFinite(configuredView.lat)&&Number.isInteger(configuredView.zoom),'native fixture configured camera');
+ await send('Page.addScriptToEvaluateOnNewDocument',{source:`if(new URL(location.href).searchParams.get('guide')==='export'){let release;const pending=new Promise(r=>release=r);window.__releaseGuideHealth=()=>release();const original=window.fetch;window.fetch=async (input,init)=>{const response=await original(input,init);if(String(input).endsWith('/healthz'))await pending;return response;};}`});
  await navigate('/studio?guide=export');
  await until(guideOpen+' && '+title('Выгрузить карту'),'export guide opens');
  await clickText('.studio-guide-lesson button','Открыть экспорт');
  await until('!!document.querySelector("#export-sheet-panel")','new default sheet workflow');
+ await evaluate('window.__releaseGuideHealth();true');
+ const expectedZoom=JSON.stringify('z'+configuredView.zoom),expectedLat=JSON.stringify(Math.abs(configuredView.lat).toFixed(5)),expectedLon=JSON.stringify(Math.abs(configuredView.lon).toFixed(5));
+ await until(`document.querySelector("#zoomLabel")?.textContent===${expectedZoom} && document.querySelector("#coords")?.textContent.includes(${expectedLat}) && document.querySelector("#coords")?.textContent.includes(${expectedLon})`,'actual configured camera after early Atlas navigation');
+ await until(mapRendered,'native map ready at configured sheet camera');
  assert.ok(await evaluate('!document.querySelector("#export-technical-panel")'));
  const sheetCaps=await evaluate(`fetch('/exports/sheets/capabilities').then(async r=>r.ok?await r.json():null).catch(()=>null)`);
  const sheetAvailable=sheetCaps?.available===true;
@@ -280,6 +290,9 @@ try{
    console.error('NATIVE SHEET PLAN ACTUAL DIAGNOSTIC',JSON.stringify(await evaluate('({requests:window.__sheetPlanRequests,zoom:document.querySelector("#zoomLabel")?.innerText,coords:document.querySelector("#coords")?.innerText,panel:document.querySelector(".sheet-panel")?.innerText})')));
    throw error;
   }
+  const actualSheetRequests=await evaluate('window.__sheetPlanRequests');
+  const actualSheetRequest=actualSheetRequests.find(r=>r.status===200)?.body;
+  assert.ok(actualSheetRequest&&Math.abs(actualSheetRequest.center[0]-configuredView.lon)<.01&&Math.abs(actualSheetRequest.center[1]-configuredView.lat)<.01,'native sheet plan uses actual configured map extent');
   assert.ok(await evaluate('document.querySelector(".sheet-plan").textContent.includes("EPSG:") && document.querySelector(".sheet-plan").textContent.includes("1000 × 1000 px") && document.querySelector(".sheet-plan").textContent.includes("96 DPI")'));
   await evaluate('document.querySelector(".sheet-plan").scrollIntoView({block:"center",inline:"nearest"});true');
   assert.ok(await evaluate(noSheetOverflow),'confirmed desktop sheet plan fits inspector');

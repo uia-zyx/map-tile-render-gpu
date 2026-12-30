@@ -22,7 +22,7 @@ import {buildProjectedShape,shapePointCount,shapeTools,type DrawingTool} from '.
 setWorkerUrl(workerUrl);
 type TileStats={loading:number;loaded:number;mvtLoaded:number;errors:number;lastError?:string;renderFailures?:ReadonlyMap<string,{failure:RenderFailure;zoom:number}>};
 export type MapApi={extent:()=>Bounds|null;currentView:()=>HomeView|null;zoom:()=>number;home:()=>void;select:()=>void;fitTerrain:(extent:Bounds)=>void};
-type Props={operatorPreviewBinding?:string;aggregate?:boolean;aggregateStyle?:StyleSpecification|null;onRaster?:()=>void;onSelectErrorLayer?:(id:string)=>void;onRetryRender?:()=>void;drawing?:DrawingGeometry;drawTool?:DrawingTool;onDrawInvalid?:()=>void;onDraw?:(geometry:unknown)=>void;onDrawCancel?:()=>void;metaSpan?:MetaSpan;recoverSources?:boolean;diagnosticFreshEpoch?:number|null;diagnosticGeneration?:string;onTileDiagnostic?:(key:string,report:DiagnosticReport|null|undefined,z:number,generation:string)=>void;inspect?:boolean;onInspect?:(coordinate:number[],resolution:number)=>void;inspectedFeature?:unknown;inspectFit?:boolean;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
+type Props={operatorPreviewBinding?:string;aggregate?:boolean;aggregateStyle?:StyleSpecification|null;onRaster?:()=>void;onSelectErrorLayer?:(id:string)=>void;onRetryRender?:()=>void;drawing?:DrawingGeometry;drawTool?:DrawingTool;onDrawInvalid?:()=>void;onDraw?:(geometry:unknown)=>void;onDrawCancel?:()=>void;metaSpan?:MetaSpan;recoverSources?:boolean;diagnosticFreshEpoch?:number|null;diagnosticGeneration?:string;onTileDiagnostic?:(key:string,report:DiagnosticReport|null|undefined,z:number,generation:string)=>void;inspect?:boolean;onInspect?:(coordinate:number[],resolution:number)=>void;inspectedFeature?:unknown;inspectFit?:boolean;vector?:boolean;vectorEnabled?:boolean;single:boolean;singleReason?:string;contours?:ContourPreview|null;terrainPreview?:TerrainPreview|null;terrainOpacity?:number;shared?:SharedComposite|null;prefix?:string;attribution?:string|null;layers:Layer[];renderer:Renderer;paper:boolean;home:HomeView;homeReady?:boolean;bounds:Bounds|null;selecting:boolean;onSelect:(b:Bounds)=>void;onSelecting:(b:boolean)=>void;onZoom:(z:number)=>void;refreshEpoch:number;loading:boolean;error?:string};
 
 type TileLoad=(coord:PrefetchTile,signal:AbortSignal)=>Promise<ArrayBuffer>;
 let serial=0;
@@ -92,7 +92,7 @@ function vectorPaint(l:Layer,source:string,z:number):LayerSpecification[]{
 
 export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const {t,language}=useTranslation();
- const host=useRef<HTMLDivElement>(null),map=useRef<LibreMap|null>(null),callbacks=useRef(props);callbacks.current=props;
+ const host=useRef<HTMLDivElement>(null),map=useRef<LibreMap|null>(null),appliedHome=useRef<HomeView|null>(null),callbacks=useRef(props);callbacks.current=props;
  const records=useRef(new Map<string,Entry>()),styleIdentity=useRef(''),lastSourceData=useRef(new Map<string,{source:GeoJSONSource;data:unknown}>());
  const counters=useRef<TileStats>({loading:0,loaded:0,mvtLoaded:0,errors:0}),raf=useRef(0),[stats,setStats]=useState(counters.current),[zoom,setZoom]=useState(props.home.zoom),[coords,setCoords]=useState([props.home.lon,props.home.lat]);
  const [vectorStatus,setVectorStatus]=useState<'loading'|'ready'|'error'>('loading'),[vectorDetail,setVectorDetail]=useState(''),[initializationError,setInitializationError]=useState(false);
@@ -120,7 +120,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
   const start=callbacks.current.home;
   try{
    m=new LibreMap({container:target,style:background(callbacks.current.paper),center:[start.lon,start.lat],zoom:nativeToLibreZoom(start.zoom),minZoom:nativeToLibreZoom(0),maxZoom:nativeToLibreZoom(22),zoomSnap:1,renderWorldCopies:false,dragRotate:false,pitchWithRotate:false,boxZoom:false,attributionControl:false,fadeDuration:0,maxPitch:0});
-   map.current=m;m.touchZoomRotate.disableRotation();m.addControl(new ScaleControl({unit:'metric'}),'bottom-left');
+   map.current=m;appliedHome.current=start;m.touchZoomRotate.disableRotation();m.addControl(new ScaleControl({unit:'metric'}),'bottom-left');
    m.on('error',e=>{const event=e as unknown as {sourceId?:string;error?:{status?:number}};if(active&&callbacks.current.aggregate&&callbacks.current.aggregateStyle&&(!event.sourceId||event.sourceId==='map-data')){setVectorStatus('error');const status=event.error?.status;setVectorDetail(typeof status==='number'&&Number.isInteger(status)&&status>=400&&status<=599?'HTTP '+status+' · PBF':'Тайл PBF недоступен');}});
    m.on('idle',()=>{if(active&&callbacks.current.aggregate&&callbacks.current.aggregateStyle&&m!.isSourceLoaded('map-data'))setVectorStatus(s=>s==='error'?'error':'ready');});
    m.on('styledata',sync);m.on('style.load',sync);
@@ -148,7 +148,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
   };
   window.addEventListener('keydown',keyboard);
   const observer=new ResizeObserver(()=>m?.resize());observer.observe(target);
-  return()=>{active=false;observer.disconnect();window.removeEventListener('keydown',keyboard);target.removeEventListener('pointerdown',down,true);target.removeEventListener('pointermove',move,true);target.removeEventListener('pointerup',end,true);target.removeEventListener('pointercancel',end,true);for(const r of records.current.values())r.dispose();records.current.clear();m?.remove();map.current=null;lastSourceData.current.clear();cancelAnimationFrame(raf.current);};
+  return()=>{active=false;observer.disconnect();window.removeEventListener('keydown',keyboard);target.removeEventListener('pointerdown',down,true);target.removeEventListener('pointermove',move,true);target.removeEventListener('pointerup',end,true);target.removeEventListener('pointercancel',end,true);for(const r of records.current.values())r.dispose();records.current.clear();m?.remove();map.current=null;appliedHome.current=null;lastSourceData.current.clear();cancelAnimationFrame(raf.current);};
  },[]);
  useEffect(()=>{const m=map.current;if(!m)return;
   if(props.drawing&&props.drawTool&&props.drawTool!=='free'&&!shapeTools(props.drawing).includes(props.drawTool)){callbacks.current.onDrawInvalid?.();return;}
@@ -267,10 +267,14 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  },[props.layers,props.renderer,props.prefix,props.shared,props.single,props.vector,props.vectorEnabled,props.metaSpan,props.refreshEpoch,zoom,props.recoverSources,props.diagnosticGeneration,props.aggregate,props.aggregateStyle,props.operatorPreviewBinding,props.paper,props.terrainPreview,props.terrainOpacity,terrainImage,props.contours]);
  useEffect(()=>{if(props.selecting||props.drawing||props.inspect||props.loading)for(const e of records.current.values())e.pause();},[props.selecting,props.drawing,props.inspect,props.loading]);
  useEffect(()=>{counters.current.loaded=0;counters.current.mvtLoaded=0;counters.current.errors=0;counters.current.lastError=undefined;counters.current.renderFailures=undefined;publish();},[props.single,props.vector,props.refreshEpoch,props.aggregate,props.vector?zoom:undefined]);
- useEffect(()=>{const m=map.current;if(m)m.jumpTo({center:[props.home.lon,lat(props.home.lat)],zoom:nativeToLibreZoom(props.home.zoom)});},[props.home]);
+ useEffect(()=>{const m=map.current;if(m){m.jumpTo({center:[props.home.lon,lat(props.home.lat)],zoom:nativeToLibreZoom(props.home.zoom)});appliedHome.current=props.home;}},[props.home]);
  const fitTerrain=(extent:Bounds)=>map.current?.fitBounds(toBounds(extent),{padding:{top:65,bottom:65,left:40,right:40},maxZoom:nativeToLibreZoom(19),duration:250});
  const home=()=>map.current?.easeTo({center:[callbacks.current.home.lon,lat(callbacks.current.home.lat)],zoom:nativeToLibreZoom(callbacks.current.home.zoom),duration:180});
- useImperativeHandle(ref,()=>({extent:()=>map.current?boundsOf(map.current):null,currentView:()=>{const m=map.current;if(!m)return null;const p=m.getCenter().wrap();return {lon:p.lng,lat:p.lat,zoom:nativeZoom(m)};},zoom:()=>map.current?nativeZoom(map.current):callbacks.current.home.zoom,home,select:()=>{if(callbacks.current.aggregate)callbacks.current.onRaster?.();else callbacks.current.onSelecting(true);},fitTerrain}),[]);
+ // Workspace transitions and atlas extent must not snapshot the provisional
+ // world camera while initial health delivers the configured project view,
+ // or while a new home prop is waiting for its MapLibre jump.
+ const configuredCameraReady=()=>callbacks.current.homeReady!==false&&appliedHome.current===callbacks.current.home;
+ useImperativeHandle(ref,()=>({extent:()=>map.current&&configuredCameraReady()?boundsOf(map.current):null,currentView:()=>{const m=map.current;if(!m||!configuredCameraReady())return null;const p=m.getCenter().wrap();return {lon:p.lng,lat:p.lat,zoom:nativeZoom(m)};},zoom:()=>map.current?nativeZoom(map.current):callbacks.current.home.zoom,home,select:()=>{if(callbacks.current.aggregate)callbacks.current.onRaster?.();else callbacks.current.onSelecting(true);},fitTerrain}),[]);
  const shiftZoom=(delta:number)=>{const m=map.current;if(m)m.easeTo({zoom:nativeToLibreZoom(Math.max(0,Math.min(22,nativeZoom(m)+delta))),duration:150});};
  const renderFailure=[...(stats.renderFailures?.values()??[])].reverse().find(item=>item.zoom===zoom)?.failure;
  const noLayers=!props.aggregate&&!props.contours&&!(props.terrainPreview&&(props.terrainOpacity??.85)>0)&&!props.layers.some(l=>l.visible&&l.opacity>0&&layerAtZoom(l,zoom));
