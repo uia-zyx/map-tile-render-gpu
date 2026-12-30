@@ -280,7 +280,7 @@ fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,
  let id=format!("q_{}",&digest(&identity)?[..24]);let name=format!("l_{}",hex(id.as_bytes()));
  Ok(Group{id,name,sql,geometry_type,fields,filter:f,projection,source_zoom_policy,members,measured,exact_points,point_domain,visibility})
 }
-fn external_revisions()->Result<BTreeMap<String,String>>{
+pub(in crate::server) fn external_revisions()->Result<BTreeMap<String,String>>{
  let raw=std::env::var("MAP_TEGOLA_EXTERNAL_REVISIONS_JSON").unwrap_or_else(|_|"{}".into());ensure!(raw.len()<=16*1024,"revision policy too large");
  let v:BTreeMap<String,String>=serde_json::from_str(&raw)?;ensure!(v.len()<=64&&v.iter().all(|(k,v)|token(k)&&token(v)),"invalid revision policy");Ok(v)
 }
@@ -388,8 +388,55 @@ fn coalesce_managed(mut candidates:Vec<Eligible>)->Result<Vec<(Group,Vec<(usize,
  for (_,v) in keyed{let mut added=false;for c in &mut clusters{if c.try_add(&v)?{added=true;break}}if !added{clusters.push(Cluster::new(v)?);}}
  clusters.into_iter().map(Cluster::finish).collect()
 }
+/// First saved SQL profile: one explicit versioned external connection,
+/// query-derived layers only (local raster/vector passthrough stays separate).
+/// Every source is re-described under the read-only role before lowering.
+async fn compile_saved_queries(app:&Shared,project:&str,req:&Request)->Result<Plan>{
+ let mut plan=Plan{cache_maxzoom:req.cache_maxzoom,issues:vec![],maplibre_unsupported:vec![],native_fidelity_issues:vec![],group_count:0,postgis_leaves:0,passthrough:vec![],bundle:None};
+ let first=app.layers.iter().find(|l|l.query.is_some()).context("saved query missing")?;
+ let authority=first.query.as_ref().unwrap();let source=authority.source_id();let revision=&authority.data_revision;let dsn=first.dsn.as_deref().context("missing query connection")?;
+ let fields_policy=public_fields()?;
+ let scope=format!("src_{}",&hex(&Sha256::digest(serde_json::to_vec(&(source,dsn))?))[..24]);
+ let mut groups=BTreeMap::new();let mut leaves=BTreeMap::new();let mut paint=Vec::new();
+ let mut checked_queries=BTreeMap::new();
+ for (idx,l) in app.layers.iter().enumerate(){
+  if !matches!(l.cfg.kind,Kind::Postgis){plan.passthrough.push(l.cfg.id.clone());if l.cfg.visible&&l.cfg.opacity>0.{plan.maplibre_unsupported.push(Issue{id:l.cfg.id.clone(),reason:"non_tegola_source"})}continue}
+  plan.postgis_leaves+=1;
+  let Some(q)=&l.query else{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"mixed_saved_query_source_profile"});continue};
+  if q.source_id()!=source||&q.data_revision!=revision||l.dsn.as_deref()!=Some(dsn)||!q.verify_saved_revision()||l.overlay.is_some(){plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"saved_query_source_revision_or_scope"});continue}
+  // Re-describe each exact persisted query once per compiler operation,
+  // not once per dependent style. Include SQL and contract in the key.
+  let key=(q.fingerprint.clone(),q.request.sql.clone(),serde_json::to_string(&q.request.geometry)?);
+  if !checked_queries.contains_key(&key){ensure!(checked_queries.len()<8,"saved SELECT source budget exceeded");
+   let checked=super::saved_select_api::verify_request(app,&q.request).await.map_err(|_|anyhow::anyhow!("saved query metadata could not be revalidated"))?;
+   ensure!(checked.verified.source_fingerprint==q.fingerprint&&checked.verified.data_revision==*revision&&checked.dsn==dsn,"saved query identity changed; save again");
+   checked_queries.insert(key.clone(),checked);
+  }
+  let checked=&checked_queries[&key];
+  let geometry=&q.request.geometry;let kind=native_kind(&geometry.geometry_type);
+  let fields=geometry.fields.iter().map(|(k,v)|(k.clone(),format!("{v:?}"))).collect::<BTreeMap<_,_>>();
+  let allow=fields_policy.get(&format!("project/{project}/{}",l.cfg.id));
+  let required=mvt_required_fields(&l.cfg.style);
+  if required.is_err()||required.as_ref().is_ok_and(|r|r.iter().any(|f|!fields.contains_key(f)))||(!fields.is_empty()&&!allow.is_some_and(|p|fields.keys().all(|f|p.contains(f)))){plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"saved_query_style_or_public_fields_unsupported"});continue}
+  if !l.cfg.style.mvt_supported(l.cfg.min_zoom)||coverage_contract(l,&l.cfg.style,kind,false,false,req.cache_maxzoom,false).is_err(){plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"saved_query_style_coverage_unsupported"});continue}
+  let filter=q.filter.as_ref().map(normalize).transpose()?;
+  let sql=geometry.tile_sql_with_filter(&checked.contract,&checked.verified,filter.as_ref())?;
+  let identity=json!({"query_fingerprint":q.fingerprint,"filter":filter,"sql":sql,"fields":fields,"geometry":geometry.geometry_type});
+  let id=format!("q_{}",&digest(&identity)?[..24]);let name=format!("l_{}",hex(id.as_bytes()));
+  let group=Group{id:id.clone(),name:name.clone(),sql,geometry_type:geometry.geometry_type.clone(),fields,filter,projection:None,source_zoom_policy:None,members:BTreeMap::new(),measured:false,exact_points:false,point_domain:None,visibility:BTreeMap::new()};
+  let identity=app.source_identities[idx].context("missing saved query source identity")?;
+  leaves.insert(l.cfg.id.clone(),Leaf{source_layer:name,source_identity:hex(&identity.source),filter_identity:hex(&identity.filter),member:None,overlay_profile:None});
+  paint.extend(paint_for(l,&group,None));if let Some(previous)=groups.insert(id,group.clone()){ensure!(previous==group,"saved query group collision")}
+  for reason in mvt_native_geometry_issues(&l.cfg.style,kind){plan.native_fidelity_issues.push(Issue{id:l.cfg.id.clone(),reason});}
+ }
+ ensure!(plan.postgis_leaves<=MAX_LEAVES&&groups.len()<=MAX_GROUPS,"saved query source profile exceeds limits");
+ plan.group_count=groups.len();
+ if plan.issues.is_empty()&&!groups.is_empty(){plan.bundle=Some(generate(project,req,&scope,revision,&groups,&leaves,paint,&plan.maplibre_unsupported,&plan.native_fidelity_issues,LEGACY_DECODED_LAYER_BYTES)?);}
+ Ok(plan)
+}
 async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  ensure!((14..=22).contains(&req.cache_maxzoom)&&valid_revision(&req.revision)&&app.project_slug.as_deref()==Some(project),"invalid saved project revision or cache cap");
+ if app.layers.iter().any(|l|l.query.is_some()){return compile_saved_queries(app,project,req).await}
  let mut plan=Plan{cache_maxzoom:req.cache_maxzoom,issues:vec![],maplibre_unsupported:vec![],native_fidelity_issues:vec![],group_count:0,postgis_leaves:0,passthrough:vec![],bundle:None};
  let mut candidates=Vec::new();
  for (idx,l) in app.layers.iter().enumerate(){
@@ -541,7 +588,7 @@ mod tests{
  #[test]
  fn measured_tangent_overlay_contract_is_explicit_and_never_uses_source_simplification(){
   let cfg:LayerConfig=serde_json::from_value(json!({"id":"line","title":"Line","kind":"postgis","min_zoom":5,"max_zoom":22,"style":{"generalize":false,"fill":[0,0,0,0],"stroke":[1,0,0,1],"width":2,"point":[0,0,0,0],"radius":0,"label":{"field":"name","size":20,"placement":"line","line_layout":"tangent","min_zoom":5,"max_zoom":22}}})).unwrap();
-  let mut layer=Layer{cfg,scene:None,overlay:None,dsn:None,catalog_leaf:None,cache_source_alias:"fixture".into(),query_group:None};
+  let mut layer=Layer{cfg,scene:None,overlay:None,dsn:None,catalog_leaf:None,query:None,cache_source_alias:"fixture".into(),query_group:None};
   let style=layer.cfg.style.clone();
   assert!(coverage_contract(&layer,&style,MvtGeometryKind::Line,true,false,22,false).is_err(),"no automatic split");
   assert_eq!(coverage_contract(&layer,&style,MvtGeometryKind::Line,true,false,22,true).unwrap(),Some(NativeOverlayProfile::MeasuredTangent));
@@ -560,7 +607,7 @@ mod tests{
  #[test]
  fn visibility_ranges_keep_cap_descendants_and_ignore_paint_visibility(){
   let cfg:LayerConfig=serde_json::from_value(json!({"id":"detail","title":"Detail","kind":"postgis","min_zoom":15,"max_zoom":22,"style":{}})).unwrap();
-  let mut layer=Layer{cfg,scene:None,overlay:None,dsn:None,catalog_leaf:None,cache_source_alias:"fixture".into(),query_group:None};
+  let mut layer=Layer{cfg,scene:None,overlay:None,dsn:None,catalog_leaf:None,query:None,cache_source_alias:"fixture".into(),query_group:None};
   assert_eq!(source_visibility_mask(&layer,14),1u32<<14);
   assert_eq!(source_visibility_mask(&layer,22),((1u32<<23)-1)&!((1u32<<15)-1));
   layer.cfg.visible=false;layer.cfg.opacity=0.;

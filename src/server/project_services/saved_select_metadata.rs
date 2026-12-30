@@ -18,6 +18,8 @@ pub struct VerifiedSelect{
     pub source_fingerprint:String,
     pub fields:BTreeMap<String,ScalarType>,
     pub geometry_oid:u32,
+    /// PostgreSQL built-in scalar type name for exact typed predicates.
+    pub column_types:BTreeMap<String,String>,
     pub postgis_schema:String,
 }
 fn safe_id(s:&str)->bool{!s.is_empty()&&s.len()<=63&&s.bytes().next().is_some_and(|c|c.is_ascii_alphabetic()||c==b'_')&&s.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_')}
@@ -105,8 +107,9 @@ WHERE a.attrelid=$1::bigint::oid AND a.attnum>0 AND NOT a.attisdropped ORDER BY 
     let output=columns.iter().map(|(n,t)|json!([n,t.oid(),t.schema(),t.name()])).collect::<Vec<_>>();
     let fields=geometry.fields.iter().map(|(n,t)|(n.clone(),format!("{t:?}"))).collect::<BTreeMap<_,_>>();
     let fingerprint=digest(&json!({"format":"rms-saved-select-v1","source_scope":source_scope,"data_revision":data_revision,"canonical_query":select.sql,"relations":relations,"output_schema":output,"functions":select.functions,"postgis_schema":postgis_schema,"geometry":{"column":geometry.column,"srid":geometry.srid,"type":geometry.geometry_type},"fields":fields}))?;
+    let column_types=geometry.fields.keys().map(|name|(name.clone(),columns[name].name().to_owned())).collect();
     tx.commit().await.context("query metadata transaction completion failed")?;
-    Ok(VerifiedSelect{data_revision:data_revision.into(),source_fingerprint:fingerprint,fields:geometry.fields.clone(),geometry_oid:geom_oid,postgis_schema:postgis_schema.into()})
+    Ok(VerifiedSelect{data_revision:data_revision.into(),source_fingerprint:fingerprint,fields:geometry.fields.clone(),geometry_oid:geom_oid,column_types,postgis_schema:postgis_schema.into()})
 }
 
 #[cfg(test)]

@@ -78,7 +78,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
     let mut groups=BTreeSet::new();let mut bound_members=BTreeSet::new();
     for (idx,l) in app.layers.iter().enumerate(){
         if l.dsn.is_none(){continue;}
-        ensure!(l.catalog_leaf.is_some()&&l.overlay.is_none(),"Tegola active source requires supported authorized catalog leaf");
+        ensure!((l.catalog_leaf.is_some()||l.query.is_some())&&l.overlay.is_none(),"Tegola active source requires supported authorized catalog leaf");
         let leaf=b.leaves.get(&l.cfg.id).context("Tegola active generation missing vector leaf")?;
         let identity=app.source_identities[idx].context("missing authorized source identity")?;
         ensure!(leaf.source_identity==hex(&identity.source)&&leaf.filter_identity==hex(&identity.filter),"Tegola source authorization identity differs");
@@ -123,7 +123,7 @@ fn bind_runtime(app:&App,revision:Option<&str>)->Result<Option<Arc<Runtime>>>{
             let policy=super::live_projects::tegola_compile::public_fields()?;
             let spec=cache.specs().iter().find(|s|s.layer.name==leaf.source_layer).context("Tegola source layer missing")?;
             ensure!(spec.layer.fields.is_empty()||policy.get(&format!("project/{project}/{}",l.cfg.id)).is_some_and(|a|spec.layer.fields.keys().all(|f|a.contains(f))),"Tegola external field policy changed");
-            let source=l.catalog_leaf.as_ref().context("missing catalog binding")?.source_id();
+            let source=if let Some(query)=&l.query{ensure!(query.verify_saved_revision()&&query.data_revision==active.data_revision,"saved query source revision changed");query.source_id()}else{l.catalog_leaf.as_ref().context("missing catalog binding")?.source_id()};
             ensure!(external_source.as_deref().is_none_or(|v|v==source),"Tegola external source scope changed");
             external_source=Some(source.to_owned());
         }

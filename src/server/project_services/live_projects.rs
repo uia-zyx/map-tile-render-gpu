@@ -13,10 +13,9 @@ use std::io::Read;
 use tokio::sync::Mutex as AsyncMutex;
 #[path = "tegola_compile.rs"]
 pub(super) mod tegola_compile;
-#[path = "saved_select.rs"]
-mod saved_select;
+use map_tile_render_gpu::data::saved_select;
 #[path = "saved_select_api.rs"]
-mod saved_select_api;
+pub(in crate::server) mod saved_select_api;
 
 const RESIDENT: usize = 4;
 const ASSET_MAX: u64 = 8 * 1024 * 1024;
@@ -121,6 +120,7 @@ pub(super) fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
 enum Source {
     Configured(usize),
     Catalog(String, String),
+    Query(saved_select_api::SavedQueryBinding,String),
     Local(Arc<Scene>),
     Drawing(Arc<Scene>,DrawingGeometry),
     Raster(PathBuf, Kind),
@@ -178,6 +178,15 @@ fn build(
             } => {
                 base.catalog.project_binding(source_id, table_id, None)?;
                 (id, Source::Catalog(source_id.clone(), table_id.clone()))
+            }
+            ProjectSource::Query{id,source_id,sql,geometry,source_fingerprint,data_revision}=>{
+                let request=saved_select_api::ValidateRequest{source_id:source_id.clone(),sql:sql.clone(),geometry:geometry.clone()};
+                let (dsn,_,revision)=saved_select_api::resolve_authority(base,&request).map_err(|_|anyhow!("saved query authority unavailable"))?;
+                anyhow::ensure!(data_revision.as_deref()==Some(revision.as_str()),"saved query revision differs");
+                let fingerprint=source_fingerprint.clone().context("saved query metadata fingerprint required")?;
+                let binding=saved_select_api::SavedQueryBinding{request,fingerprint,data_revision:revision,filter:None};
+                anyhow::ensure!(binding.verify_saved_revision(),"saved SELECT currently requires an explicitly versioned external catalog source");
+                (id,Source::Query(binding,dsn))
             }
             ProjectSource::Drawing { id, geometry, revision,host_layer_id } => {
                 let package=store.drawing_path(k,false)?;
@@ -252,7 +261,7 @@ fn build(
                 } => {
                     if let Some(alias)=query_source_id {
                         let input=src.get(alias.as_str()).context("unknown query group source")?;
-                        anyhow::ensure!(matches!(input,Source::Catalog(..))||matches!(input,Source::Configured(i) if base.layers[*i].catalog_leaf.is_some()),"query group requires a catalog-bound PostGIS source");
+                        anyhow::ensure!(matches!(input,Source::Catalog(..)|Source::Query(..))||matches!(input,Source::Configured(i) if base.layers[*i].catalog_leaf.is_some()),"query group requires a catalog-bound PostGIS source");
                     }
                     let mut next = ancestors.to_vec();
                     if let Some(f) = filter {
@@ -301,6 +310,7 @@ fn build(
                     let input = src
                         .get(source_id.as_str())
                         .context("unknown project source")?;
+                    let mut query=None;
                     let (kind, path, dsn, table, geometry_column, catalog_leaf, mut scene, vector_mbtiles) = match input
                     {
                         Source::Configured(i) => {
@@ -355,6 +365,11 @@ fn build(
                                 None,
                                 None,
                             )
+                        }
+                        Source::Query(binding,dsn)=>{
+                            let mut binding=binding.clone();binding.filter=combine(inherited)?;
+                            query=Some(binding);
+                            (Kind::Postgis,None,Some(dsn.clone()),None,None,None,None,None)
                         }
                         Source::Raster(path, kind) => {
                             anyhow::ensure!(
@@ -454,6 +469,7 @@ fn build(
                         overlay,
                         dsn,
                         catalog_leaf,
+                        query,
                         cache_source_alias: source_id.clone(),
                         query_group: query_group.map(str::to_owned),
                     });
@@ -600,6 +616,15 @@ impl Projects {
         if !self.store.enabled() {
             return Err(unavailable());
         }
+        if draft.sources.iter().filter(|v|matches!(v,ProjectSource::Query{..})).count()>8{return Err(bad("saved SELECT source budget exceeded"))}
+        // All caller-supplied stamps are replaced by actual read-only DB metadata.
+        tokio::time::timeout(std::time::Duration::from_secs(20),async{
+         for source in &mut draft.sources{if let ProjectSource::Query{source_id,sql,geometry,source_fingerprint,data_revision,..}=source{
+            let request=saved_select_api::ValidateRequest{source_id:source_id.clone(),sql:sql.clone(),geometry:geometry.clone()};
+            let checked=saved_select_api::verify_request(&self.base,&request).await?;
+            *source_fingerprint=Some(checked.verified.source_fingerprint);*data_revision=Some(checked.verified.data_revision);
+         }}Ok::<(),ApiError>(())
+        }).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"saved SELECT metadata deadline exceeded".into()))??;
         draft.materialize_linked_styles().map_err(bad)?;
         let action=if create{"create"}else if rollback.is_some(){"rollback"}else if preset.is_some(){"preset"}else{"save"};
         let mut cache = self.snapshots.lock().await;

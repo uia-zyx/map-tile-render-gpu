@@ -203,6 +203,7 @@ struct Layer {
     overlay: Option<(Arc<Scene>, map_tile_render_gpu::project::DrawingGeometry)>,
     dsn: Option<String>,
     catalog_leaf: Option<LeafBinding>,
+    query: Option<live_projects::saved_select_api::SavedQueryBinding>,
     cache_source_alias: String,
     query_group: Option<String>,
 }
@@ -547,6 +548,7 @@ impl App {
                 overlay:None,
                 dsn,
                 catalog_leaf,
+                query:None,
             });
         }
         if catalog.leaf_ids().any(|id| !ids.contains_key(id)) {
@@ -647,7 +649,7 @@ impl App {
                 vector_mbtiles::verify_revision(l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?,settings).map_err(fail)?;
             }
         }
-        let tegola_source=l.dsn.is_some()&&(tegola_live::selected(self)||source_cache::managed_regional_candidate(l));
+        let tegola_source=l.dsn.is_some()&&(tegola_live::selected(self)||source_cache::requires_tegola(l));
         if tegola_source{tegola_live::active(self)?.verify(self).map_err(|_|tegola_live::unavailable())?;}
         let key = tile_cache::Key::Layer(id, tile, gpu);
         let cache_started=std::time::Instant::now();

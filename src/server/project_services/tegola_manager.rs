@@ -205,8 +205,8 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  let mut leaves=BTreeMap::new();let mut paint=vec![];let mut unsupported=vec![];let mut fidelity=vec![];let policy=public_fields()?;let mut all_managed=true;
  for (idx,l) in app.layers.iter().enumerate(){
  if l.dsn.is_none(){if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:"non_tegola_source"})}continue;}
- if l.catalog_leaf.is_none()||l.overlay.is_some(){return Ok(false)}
- if source_cache::managed_regional_candidate(l){if source_cache::managed_regional_generation(l).as_deref()!=Some(data){return Ok(false)}}else{all_managed=false;if external_revisions()?.get(l.catalog_leaf.as_ref().unwrap().source_id()).map(String::as_str)!=Some(data){return Ok(false)}}
+ if (l.catalog_leaf.is_none()&&l.query.is_none())||l.overlay.is_some(){return Ok(false)}
+ if source_cache::managed_regional_candidate(l){if source_cache::managed_regional_generation(l).as_deref()!=Some(data){return Ok(false)}}else{all_managed=false;let source=if let Some(q)=&l.query{if !q.verify_saved_revision(){return Ok(false)}q.source_id()}else{l.catalog_leaf.as_ref().unwrap().source_id()};if external_revisions()?.get(source).map(String::as_str)!=Some(data){return Ok(false)}}
  let v=&bindings["leaves"][&l.cfg.id];let Some(identity)=app.source_identities[idx] else{return Ok(false)};
  if v["source_identity"]!=hex(&identity.source)||v["filter_identity"]!=hex(&identity.filter){return Ok(false)}
  let Some(g)=groups.values().find(|g|v["source_layer"]==g.name) else{return Ok(false)};

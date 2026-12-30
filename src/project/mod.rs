@@ -168,11 +168,23 @@ pub enum ProjectSource {
         source_id: String,
         table_id: String,
     },
+    /// A private authorized, read-only spatial SELECT. Fingerprint and
+    /// data revision are stamped by the server after metadata verification.
+    Query {
+        id:String,
+        source_id:String,
+        sql:String,
+        geometry:crate::data::saved_select::GeometryContract,
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        source_fingerprint:Option<String>,
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        data_revision:Option<String>,
+    },
 }
 impl ProjectSource {
     fn id(&self) -> &str {
         match self {
-            Self::Asset { id, .. } | Self::Catalog { id, .. } | Self::Configured { id, .. } | Self::Drawing { id, .. } => id,
+            Self::Asset { id, .. } | Self::Catalog { id, .. } | Self::Configured { id, .. } | Self::Drawing { id, .. } | Self::Query { id,.. }=>id,
         }
     }
 }
@@ -334,6 +346,13 @@ impl ProjectDraft {
                 }
                 ProjectSource::Configured { layer_id, .. } => {
                     id(layer_id)?;
+                }
+                ProjectSource::Query{source_id,sql,geometry,source_fingerprint,data_revision,..}=>{
+                    id(source_id)?;
+                    ensure!(!sql.is_empty()&&sql.len()<=16*1024,"saved SELECT text exceeds profile");
+                    geometry.validate()?;
+                    ensure!(source_fingerprint.as_ref().is_none_or(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_hexdigit())),"invalid saved SELECT fingerprint");
+                    ensure!(data_revision.as_ref().is_none_or(|v|!v.is_empty()&&v.len()<=128&&v.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'|b':'))),"invalid saved SELECT revision");
                 }
                 ProjectSource::Catalog {
                     source_id,

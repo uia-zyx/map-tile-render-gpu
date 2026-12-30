@@ -235,7 +235,27 @@ impl GeometryContract{
     /// Spatial query is wrapped only around compiler-generated SELECT. The
     /// output limit is a **sentinel** one row beyond existing MVT feature
     /// admission; it must never be treated as partial successful output.
-    pub fn tile_sql(&self,select:&SelectContract,postgis:&str)->Result<String>{
+    pub fn tile_sql(&self,select:&SelectContract,postgis:&str)->Result<String>{self.tile_sql_with_predicate(select,postgis,None)}
+    pub fn tile_sql_with_filter(&self,select:&SelectContract,verified:&metadata::VerifiedSelect,filter:Option<&crate::catalog::FilterExpr>)->Result<String>{
+        use crate::catalog::{self,BoundValue};
+        let predicate=if let Some(filter)=filter{
+            let schema=catalog::saved_query_output_metadata(self,verified)?;
+            let compiled=catalog::compile_filter(filter,&schema,1)?;
+            let mut out=String::new();let bytes=compiled.predicate.as_bytes();let mut i=0;
+            while i<bytes.len(){
+                if bytes[i]!=b'$'{out.push(bytes[i] as char);i+=1;continue}
+                let begin=i+1;i=begin;while i<bytes.len()&&bytes[i].is_ascii_digit(){i+=1;}
+                ensure!(i>begin,"unexpected saved SELECT filter parameter");
+                let n:usize=std::str::from_utf8(&bytes[begin..i])?.parse()?;ensure!(n>0,"invalid saved SELECT filter parameter");
+                let value=compiled.parameters.get(n-1).context("invalid saved SELECT filter parameter")?;
+                let text=match value{BoundValue::Integer(v)=>v.to_string(),BoundValue::Number(v)=>v.to_string(),BoundValue::Numeric(v)|BoundValue::Text(v)|BoundValue::Uuid(v)=>v.clone(),BoundValue::Bool(v)=>v.to_string()};
+                out.push_str(&text_literal(&text)?);
+            }
+            Some(out)
+        }else{None};
+        self.tile_sql_with_predicate(select,&verified.postgis_schema,predicate.as_deref())
+    }
+    fn tile_sql_with_predicate(&self,select:&SelectContract,postgis:&str,predicate:Option<&str>)->Result<String>{
         self.validate()?;ensure!(select.postgis_schema==postgis,"query PostGIS authority differs from compiled contract");let p=q(postgis)?;let source_geom=format!("t.{}",q(&self.column)?);
         // Enforce declared two-dimensional type/SRID before spatial
         // comparison, not only after clipping: a wrongly labelled row
@@ -247,7 +267,8 @@ impl GeometryContract{
         // Dynamic invalid WKT branch is deliberately not a constant fold.
         let geom=format!("CASE WHEN {guard} THEN {p}.st_asmvtgeom({projected},{p}.st_tileenvelope(!Z!,!X!,!Y!),4096,1024,true) ELSE {p}.st_geomfromtext('invalid source geometry ' || {p}.st_srid({g})::text) END");
         let fields=self.fields.iter().map(|(f,kind)|{let col=q(f)?;Ok(if *kind==ScalarType::String{format!(", CAST(t.{col} AS pg_catalog.text) AS {col}")}else{format!(", t.{col}")})}).collect::<Result<Vec<_>>>()?.join("");
-        Ok(format!("SELECT * FROM (SELECT {geom} AS geom{fields} FROM ({}) AS t WHERE {g} IS NOT NULL AND {g} && {bbox}) AS clipped WHERE geom IS NOT NULL AND NOT {p}.st_isempty(geom) LIMIT {MAX_TILE_ROWS}",select.sql))
+        let predicate=predicate.map(|p|format!(" AND ({p})")).unwrap_or_default();
+        Ok(format!("SELECT * FROM (SELECT {geom} AS geom{fields} FROM ({}) AS t WHERE {g} IS NOT NULL AND {g} && {bbox}{predicate}) AS clipped WHERE geom IS NOT NULL AND NOT {p}.st_isempty(geom) LIMIT {MAX_TILE_ROWS}",select.sql))
     }
 }
 #[cfg(test)]

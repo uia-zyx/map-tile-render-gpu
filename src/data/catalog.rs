@@ -466,6 +466,18 @@ pub struct TableMetadata {
     pub srid: i32,
     pub columns: Vec<ColumnMetadata>,
 }
+/// Typed schema for an already verified saved SELECT's exposed output.
+pub(crate) fn saved_query_output_metadata(g:&crate::data::saved_select::GeometryContract,v:&crate::data::saved_select::metadata::VerifiedSelect)->Result<TableMetadata>{
+ ensure!(v.fields==g.fields&&v.column_types.len()==g.fields.len(),"saved SELECT output schema differs");
+ let mut columns=Vec::new();
+ for name in g.fields.keys(){
+  let ty=v.column_types.get(name).context("saved SELECT scalar type missing")?;
+  let column=ColumnMetadata::from_pg(name.clone(),ty.clone(),ty.clone(),true,true,false);
+  ensure!(!matches!(column.kind,ColumnKind::Unsupported|ColumnKind::Geometry),"saved SELECT field type is unsupported");
+  columns.push(column);
+ }
+ Ok(TableMetadata{id:"saved_query".into(),schema:"".into(),table:"".into(),geometry_column:g.column.clone(),geometry_type:g.geometry_type.clone(),srid:g.srid as i32,columns})
+}
 /// Distinguish a missing configured physical relation/column from an
 /// existing relation denied by PostgreSQL. Only the former is recoverable.
 /// Called only when the normal registered-geometry lookup returned no row;
