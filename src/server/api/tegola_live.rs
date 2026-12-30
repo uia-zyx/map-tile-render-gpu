@@ -866,9 +866,10 @@ pub(super) fn document(app:&Shared,headers:&axum::http::HeaderMap,query:TileQuer
 
 pub(super) fn status(app:&App)->serde_json::Value{
     let activation_enabled=cfg!(target_os="linux")&&std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1")&&!super::request_guard::public_viewer_enabled();
+    let required=app.layers.iter().any(source_cache::requires_tegola);
     match &app.tegola{
-        Some(rt)=>serde_json::json!({"activation_enabled":activation_enabled,"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"native_fidelity_issues":rt.native_fidelity_issues,"maplibre_unsupported":rt.maplibre_unsupported}),
-        None=>serde_json::json!({"activation_enabled":activation_enabled,"selected":app.tegola_activation_error,"available":false,"activation_error":app.tegola_activation_error}),
+        Some(rt)=>serde_json::json!({"activation_enabled":activation_enabled,"required":required,"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"native_fidelity_issues":rt.native_fidelity_issues,"maplibre_unsupported":rt.maplibre_unsupported}),
+        None=>serde_json::json!({"activation_enabled":activation_enabled,"required":required,"selected":app.tegola_activation_error,"available":false,"activation_error":app.tegola_activation_error}),
     }
 }
 

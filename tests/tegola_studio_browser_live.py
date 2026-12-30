@@ -117,10 +117,14 @@ def run():
                     plan=mutate(base,managed+'/tegola/plan',{'revision':managed_rev,'cache_maxzoom':14})
                     assert plan['compile_ready'] and not plan['issues'] and any(i['reason']=='native_complete_geometry_bounded_preview' for i in plan['native_fidelity_issues']),plan
                     assert not get(base,managed+'/tegola/status')['selected']
+                    before_load=len(requests)
                     page.goto(base+'/studio?project=tegola-managed-existing&lang=ru')
                     page.locator('#health[data-status=ok]').wait_for(state='attached')
                     cta=page.locator('.tegola-map-preparation').get_by_role('button',name='Подготовить кеш Tegola')
-                    cta.wait_for();before=len(requests)
+                    cta.wait_for();page.wait_for_function("document.querySelector('#map canvas.maplibregl-canvas')!==null && !document.querySelector('.tegola-map-preparation button.primary')?.disabled")
+                    assert get(base,managed+'/healthz')['tegola_cache']['required'] is True
+                    assert not any(managed in u and ('/composite/' in u or '/tiles/' in u or '/mvt-composite/' in u) for u in requests[before_load:]),requests[before_load:]
+                    before=len(requests)
                     with page.expect_request(lambda r:r.url.endswith(managed+'/tegola/activate') and r.method=='POST',timeout=120000) as sent:
                         cta.click()
                     assert sent.value.post_data_json['revision']==managed_rev and sent.value.post_data_json['allow_quantized_preview'] is True
