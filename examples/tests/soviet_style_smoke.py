@@ -4,7 +4,7 @@ The source is an OSM extract and (when enabled) real Copernicus DEM.
 No historical geometry is reconstructed, no tactical artwork, no artificial
 elevation/feature data, no remote hosted tile images.
 """
-import hashlib,io,json,math,sys,urllib.parse,urllib.request
+import hashlib,io,json,math,sys,time,urllib.parse,urllib.request
 from collections import Counter
 from pathlib import Path
 from PIL import Image
@@ -121,12 +121,15 @@ if dem:
 assert js(prefix(key)+'/healthz')['attribution']==health['attribution']
 assert js('/api/catalog')==catalog
 
-def wms(project,bbox,size,ids):
+def wms_response(project,bbox,size,ids):
     params=dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',
                 BBOX=','.join(map(str,bbox)),WIDTH=size,HEIGHT=size,LAYERS=','.join(ids),STYLES='',
                 FORMAT='image/png',TRANSPARENT='TRUE',DECLUTTER='shared',BUFFER=4,
                 PRIORITIES=','.join(map(str,range(len(ids)))),renderer='cpu')
-    return request(prefix(project)+'/wms?'+urllib.parse.urlencode(params))
+    path=prefix(project)+'/wms?'+urllib.parse.urlencode(params)
+    gate.before_render(path)
+    return gate.request(path)
+def wms(project,bbox,size,ids):return wms_response(project,bbox,size,ids)[1]
 def bbox_at(x,y,metres_per_pixel,size):
     half=metres_per_pixel*size/2
     return [x-half,y-half,x+half,y+half]
@@ -155,6 +158,7 @@ def save(name,raw,size,**metadata):
 # extent is limited by the actual checked PBF; do not generate missing terrain.
 views=[('scale-50000',50000*.00028,320),('scale-100000',100000*.00028,224),
        ('z15',2*O/(2**15*256),512),('z16',2*O/(2**16*256),512)]
+paged_wms_witnesses=0
 for name,step,size in views:
     # Plan source zoom exactly as the renderer does, snap center to the
     # nearest native tile corner, and stay within the four spatial tile
@@ -169,7 +173,16 @@ for name,step,size in views:
     for label,project,source in [('before',orig,before),('soviet-civil',key,layers)]:
         ids=visible(source,native_z) # WMS retains native zoom within the four-tile work budget
         assert 4*len(ids)<=128,('native WMS work budget',name,label,len(ids))
-        raw=wms(project,bbox,size,ids)
+        gate.ensure(prefix(project))
+        before_wms=gate.query_counts();start=time.perf_counter()
+        headers,raw=wms_response(project,bbox,size,ids);cold_ms=(time.perf_counter()-start)*1000
+        filled_wms=gate.query_counts()
+        if headers.get('X-Map-WMS-Workers')=='1':
+            start=time.perf_counter();warm_headers,warm=wms_response(project,bbox,size,ids);warm_ms=(time.perf_counter()-start)*1000
+            assert warm==raw and gate.query_counts()==filled_wms and warm_headers.get('X-Map-WMS-Workers')=='1',(project,name,'warm paged WMS changed or performed SQL')
+            assert filled_wms['direct']==before_wms['direct'],(project,name,'paged WMS direct SQL fallback')
+            paged_wms_witnesses+=1
+            print('TEGOLA_PAGED_WMS_EXACT_WARM_PASS',project,name,'workers',1,'cold_ms',round(cold_ms,2),'warm_ms',round(warm_ms,2),'cold source SQL',filled_wms['mvt']-before_wms['mvt'],'warm SQL0',flush=True)
         im=save(f'{label}-{name}',raw,size,project=project,bbox_3857=bbox,nominal_denominator=step/.00028,native_zoom=native_z,layers=ids)
         assert im.getchannel('A').getextrema()==(255,255),(label,name)
         hist=Counter(im.getdata())
@@ -178,6 +191,7 @@ for name,step,size in views:
     assert hashes[0]!=hashes[1],name
     print('Actual matched historical view',name,size,'pixels')
 
+assert paged_wms_witnesses>0,'actual regional WMS did not exercise bounded original page workers'
 # Independent exact native WMS/XYZ check at a populated detailed tile.
 z=15;x,y=tile_at(z);span=2*O/2**z
 bbox=[-O+x*span,O-(y+1)*span,-O+(x+1)*span,O-y*span]

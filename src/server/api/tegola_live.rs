@@ -249,6 +249,8 @@ impl Runtime{
     }
     pub(super) fn verify_stamp(&self,app:&App)->Result<()> {self.verify(app)}
     pub(super) fn binding_name(&self,idx:usize)->Option<&str>{self.bindings.get(&idx).map(|v|v.source_layer.as_str())}
+    pub(super) fn original_page_capable(&self,idx:usize)->bool{self.bindings.get(&idx).is_some_and(|v|self.cache.original_paged_source(&v.source_layer))}
+    pub(super) fn any_original_page_capable(&self)->bool{self.bindings.values().any(|v|self.cache.original_paged_source(&v.source_layer))}
     pub(super) fn maxzoom(&self)->u8{self.cache.maxzoom()}
     fn verify_style(&self,app:&App,idx:usize,style:&Style)->Result<&MvtLayerSpec>{
         let name=self.binding_name(idx).context("Tegola active layer not bound")?;
