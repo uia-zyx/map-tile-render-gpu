@@ -76,8 +76,25 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
+      # Content-addressed BuildKit layers retain exact Dockerfile/COPY,
+      # lockfile, toolchain and platform identity. Never cache fixture DBs,
+      # user cache or secrets; only the image build context is exported.
+      - name: Set up pinned BuildKit builder
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3
+        with:
+          version: v0.21.3
+          driver-opts: image=moby/buildkit:v0.20.2
       - name: Build actual default CPU image with Debian GDAL
-        run: docker build -t map-data-catalog-ci .
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6
+        with:
+          context: .
+          tags: map-data-catalog-ci
+          load: true
+          push: false
+          platforms: linux/amd64
+          # Cache misses still execute the original complete build and tests.
+          cache-from: type=gha,scope=rustmap-default-linux-amd64-v1,version=2
+          cache-to: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/')) && 'type=gha,scope=rustmap-default-linux-amd64-v1,version=2,mode=max,ignore-error=true' || '' }}
       - name: Actual Debian GeoPackage isolated conversion, malicious inputs, limits, restart
         run: |
           docker run --rm --network none -v "$PWD/tests/project_gpkg_upload_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py /usr/local/bin/map-tile-render-gpu

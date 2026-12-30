@@ -61,6 +61,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
         with:
           toolchain: 1.89.0
+      # Dependency artifacts only: workspace crates and cargo binaries
+      # are deliberately rebuilt. The action also fingerprints rustc,
+      # Cargo.lock and compiler/profile environment.
+      - name: Restore locked native Rust dependencies
+        uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+        with:
+          prefix-key: rustmap-native-v1
+          shared-key: rust1.89-default-dev-d0-noinc
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          cache-targets: true
+          cache-workspace-crates: false
+          cache-bin: false
+          cache-on-failure: false
+          save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/')) }}
+      - name: Restore pinned Go module and compiler cache
+        id: tegola-go-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: rustmap-tegola-go-v1-${{ runner.os }}-${{ runner.arch }}-go1.23.4-cgo0-${{ hashFiles('tools/tegola-ipc/go.mod', 'tools/tegola-ipc/go.sum') }}
       - name: Build exact persistent Tegola producer
         run: |
           set -eux
@@ -68,10 +90,20 @@ jobs:
           echo "6924efde5de86fe277676e929dc9917d466efa02fb934197bc2eba35d5680971  $RUNNER_TEMP/go.tar.gz" | sha256sum -c
           tar -xzf "$RUNNER_TEMP/go.tar.gz" -C "$RUNNER_TEMP"
           cd tools/tegola-ipc
-          export PATH="$RUNNER_TEMP/go/bin:$PATH" GOTOOLCHAIN=local CGO_ENABLED=0
+          export PATH="$RUNNER_TEMP/go/bin:$PATH" GOTOOLCHAIN=local CGO_ENABLED=0 GOMODCACHE="$HOME/go/pkg/mod" GOCACHE="$HOME/.cache/go-build"
           go mod verify
-          go test -mod=readonly ./... -v
+          # Re-run all Go tests even when the compiler object cache hits.
+          go test -count=1 -mod=readonly ./... -v
           go build -mod=readonly -trimpath -o "$RUNNER_TEMP/rms-tegola-ipc" .
+          du -sh "$GOMODCACHE" "$GOCACHE"
+      - name: Save verified Go dependency and compiler cache
+        if: ${{ success() && steps.tegola-go-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/validation/')) }}
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ steps.tegola-go-cache.outputs.cache-primary-key }}
       - name: Real server and authoritative project compiler tests
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libsqlite3-0 fonts-dejavu-core fonts-liberation2 python3-pil python3-venv
