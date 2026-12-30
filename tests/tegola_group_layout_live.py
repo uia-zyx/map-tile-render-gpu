@@ -27,12 +27,12 @@ CREATE TABLE {schema}.planet_osm_line (id text NOT NULL,kind text NOT NULL,categ
 CREATE TABLE {schema}.planet_osm_point (id text NOT NULL,name text NOT NULL,kind text NOT NULL,category text NOT NULL,tags jsonb NOT NULL,way geometry(Point,3857) NOT NULL);
 WITH e AS(SELECT ST_TileEnvelope({z},{x},{y}) b), g AS(SELECT ST_XMin(b) a, ST_YMax(b) d,(ST_XMax(b)-ST_XMin(b))/256. s FROM e)
 INSERT INTO {schema}.planet_osm_polygon
-SELECT 'include','landuse','urban','{{"map:quarter_class":"noncombustible"}}',ST_MakeEnvelope(a+60*s,d-180*s,a+200*s,d-70*s,3857) FROM g
-UNION ALL SELECT 'exclude','landuse','rural','{{"place":"village"}}',ST_MakeEnvelope(a+120*s,d-155*s,a+140*s,d-100*s,3857) FROM g;
+SELECT 'include','landuse','urban','{{"map:quarter_class":"noncombustible"}}'::jsonb,ST_MakeEnvelope(a+60*s,d-180*s,a+200*s,d-70*s,3857) FROM g
+UNION ALL SELECT 'exclude','landuse','rural','{{"place":"village"}}'::jsonb,ST_MakeEnvelope(a+120*s,d-155*s,a+140*s,d-100*s,3857) FROM g;
 WITH e AS(SELECT ST_TileEnvelope({z},{x},{y}) b),g AS(SELECT ST_XMin(b) a,ST_YMax(b) d,(ST_XMax(b)-ST_XMin(b))/256. s FROM e)
-INSERT INTO {schema}.planet_osm_line SELECT 'road','road','primary','{{}}',ST_SetSRID(ST_MakeLine(ST_MakePoint(a+10*s,d-128*s),ST_MakePoint(a+245*s,d-128*s)),3857) FROM g;
+INSERT INTO {schema}.planet_osm_line SELECT 'road','road','primary','{{}}'::jsonb,ST_SetSRID(ST_MakeLine(ST_MakePoint(a+10*s,d-128*s),ST_MakePoint(a+245*s,d-128*s)),3857) FROM g;
 WITH e AS(SELECT ST_TileEnvelope({z},{x},{y}) b),g AS(SELECT ST_XMin(b) a,ST_YMax(b) d,(ST_XMax(b)-ST_XMin(b))/256. s FROM e)
-INSERT INTO {schema}.planet_osm_point SELECT p.id,p.id,'place',p.cat,'{{}}',ST_SetSRID(ST_MakePoint(a+p.x*s,d-p.y*s),3857)
+INSERT INTO {schema}.planet_osm_point SELECT p.id,p.id,'place',p.cat,'{{}}'::jsonb,ST_SetSRID(ST_MakePoint(a+p.x*s,d-p.y*s),3857)
 FROM g CROSS JOIN (VALUES ('Town',78.247,35.412,'detail'),('FarNW',-2500.,-2500.,'detail'),('FarSE',2500.,2500.,'detail'),('Overview',110.,40.,'overview')) p(id,x,y,cat);
 CREATE INDEX ON {schema}.planet_osm_polygon USING gist(way);CREATE INDEX ON {schema}.planet_osm_line USING gist(way);CREATE INDEX ON {schema}.planet_osm_point USING gist(way);
 GRANT USAGE ON SCHEMA {schema} TO map_reader;GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO map_reader;""")
