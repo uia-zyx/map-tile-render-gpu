@@ -40,6 +40,9 @@ COPY data data
 ENV MAP_BIND=0.0.0.0:8080 MAP_CONFIG=/app/config.json MAP_RENDERER=auto MAP_WEB_DIST=/app/web/dist
 COPY docker/entrypoint.sh /usr/local/bin/map-entrypoint
 RUN sed -i 's/\r$//' /usr/local/bin/map-entrypoint && chmod 0755 /usr/local/bin/map-entrypoint && sh -n /usr/local/bin/map-entrypoint
+# Standalone opt-in has no Compose host cache mount. Provision only the
+# image-owned parent; the entrypoint creates/checks private Tegola children.
+RUN install -d -o renderer -g renderer -m 0755 /app/store /app/store/cache
 USER renderer
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
