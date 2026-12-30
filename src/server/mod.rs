@@ -647,13 +647,32 @@ impl App {
                 vector_mbtiles::verify_revision(l.cfg.path.as_ref().ok_or_else(||bad("missing vector MBTiles path"))?,settings).map_err(fail)?;
             }
         }
-        let tegola_source=l.dsn.is_some()&&(tegola_live::selected(self)||source_cache::managed_regional_candidate(l));
+        // Linked spatial masks may depend on live/immutable PostGIS even
+        // when this target itself is a static local vector. The old
+        // unversioned layer PNG must never hide a missing/replaced source
+        // generation, and all active mask dependencies join the read fence.
+        let s=style.clone().unwrap_or_else(||l.cfg.style.clone());
+        let mut dynamic_mask=false;
+        let mut tegola_mask=false;
+        if (l.cfg.min_zoom..=l.cfg.max_zoom).contains(&tile.z){
+            if let Some(mask)=&s.spatial_mask{
+                for source in mask.sources.iter().filter(|source|source.active(tile.z)){
+                    if let Some(dependency)=self.ids.get(&source.layer_id).map(|&i|&self.layers[i]){
+                        if dependency.dsn.is_some(){
+                            dynamic_mask=true;
+                            tegola_mask|=tegola_live::selected(self)||source_cache::managed_regional_candidate(dependency);
+                        }
+                    }
+                }
+            }
+        }
+        let tegola_source=tegola_mask||l.dsn.is_some()&&(tegola_live::selected(self)||source_cache::managed_regional_candidate(l));
         if tegola_source{tegola_live::active(self)?.verify(self).map_err(|_|tegola_live::unavailable())?;}
         let key = tile_cache::Key::Layer(id, tile, gpu);
         let cache_started=std::time::Instant::now();
         // Each independent raw-source cache must bypass the older unversioned
         // layer PNG. A pure-vector project with neither cache still uses it.
-        let source_cached=l.dsn.is_some()
+        let source_cached=dynamic_mask||l.dsn.is_some()
             || (matches!(l.cfg.kind,Kind::Raster|Kind::Hillshade)&&l.cfg.raster_mbtiles.is_none()&&map_tile_render_gpu::raster_cache::configured());
         if style.is_none() && !source_cached {
             let mut cache=self.cache.lock().unwrap();
@@ -668,11 +687,10 @@ impl App {
         observability::layer_stage("tile_cache",&l.cfg.id,id,cache_started.elapsed(),if style.is_none()&&!fresh&&!source_cached{"miss"}else{"bypass"});
         // A mask may read another source; resolve BEFORE taking the target
         // render permit to avoid recursive semaphore admission.
-        let s = style.clone().unwrap_or_else(|| l.cfg.style.clone());
         let mut atlas = masks::MaskAtlas::default();
         let mask_id = if tile.z >= l.cfg.min_zoom && tile.z <= l.cfg.max_zoom {
             atlas
-                .resolve(self, id, tile, s.spatial_mask.as_ref(), wait)
+                .resolve(self, id, tile, s.spatial_mask.as_ref(), wait, fresh)
                 .await?
         } else {
             0

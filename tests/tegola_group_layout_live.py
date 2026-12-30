@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Real managed SQL -> canonical Tegola group shards -> native masks/overlays.
+No synthetic cache bytes: actual persistent Go helper, strict Rust validation,
+real source membership and group proof objects. Separate standard-PBF browser
+gate is provided by the producer integration.
+"""
+import gzip, hashlib, io, json, os, pathlib, socket, subprocess, sys, tempfile, time
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from PIL import Image
+
+binary=pathlib.Path(sys.argv[1]).resolve();helper=pathlib.Path(sys.argv[2]).resolve();container=sys.argv[3]
+generation='f113a5b789abcdef';schema='map_region_'+generation
+project='group-layout-native';prefix='/api/projects/'+project
+z,x,y=22,1280255,1280128
+def sql(q):
+ return subprocess.check_output(['docker','exec',container,'psql','-XqAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','map_test','-c',q],text=True).strip()
+def count():
+ return int(sql("SELECT coalesce(sum(calls),0) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='map_reader') AND query ILIKE '%ST_AsMVT%'"))
+# Pixel-aligned polygon boundaries deliberately make the bounded mask sample
+# comparison deterministic; independent unquantized edge tests cover arbitrary
+# coordinate quantization separately.
+sql(f"""CREATE SCHEMA {schema};
+CREATE TABLE {schema}.planet_osm_polygon (id text NOT NULL,kind text NOT NULL,category text NOT NULL,tags jsonb NOT NULL,way geometry(Polygon,3857) NOT NULL);
+CREATE TABLE {schema}.planet_osm_line (id text NOT NULL,kind text NOT NULL,category text NOT NULL,tags jsonb NOT NULL,way geometry(LineString,3857) NOT NULL);
+CREATE TABLE {schema}.planet_osm_point (id text NOT NULL,name text NOT NULL,kind text NOT NULL,category text NOT NULL,tags jsonb NOT NULL,way geometry(Point,3857) NOT NULL);
+WITH e AS(SELECT ST_TileEnvelope({z},{x},{y}) b), g AS(SELECT ST_XMin(b) a, ST_YMax(b) d,(ST_XMax(b)-ST_XMin(b))/256. s FROM e)
+INSERT INTO {schema}.planet_osm_polygon
+SELECT 'include','landuse','urban','{{"map:quarter_class":"noncombustible"}}',ST_MakeEnvelope(a+60*s,d-180*s,a+200*s,d-70*s,3857) FROM g
+UNION ALL SELECT 'exclude','landuse','rural','{{"place":"village"}}',ST_MakeEnvelope(a+120*s,d-155*s,a+140*s,d-100*s,3857) FROM g;
+WITH e AS(SELECT ST_TileEnvelope({z},{x},{y}) b),g AS(SELECT ST_XMin(b) a,ST_YMax(b) d,(ST_XMax(b)-ST_XMin(b))/256. s FROM e)
+INSERT INTO {schema}.planet_osm_line SELECT 'road','road','primary','{{}}',ST_SetSRID(ST_MakeLine(ST_MakePoint(a+10*s,d-128*s),ST_MakePoint(a+245*s,d-128*s)),3857) FROM g;
+WITH e AS(SELECT ST_TileEnvelope({z},{x},{y}) b),g AS(SELECT ST_XMin(b) a,ST_YMax(b) d,(ST_XMax(b)-ST_XMin(b))/256. s FROM e)
+INSERT INTO {schema}.planet_osm_point SELECT p.id,p.id,'place',p.cat,'{{}}',ST_SetSRID(ST_MakePoint(a+p.x*s,d-p.y*s),3857)
+FROM g CROSS JOIN (VALUES ('Town',78.247,35.412,'detail'),('FarNW',-2500.,-2500.,'detail'),('FarSE',2500.,2500.,'detail'),('Overview',110.,40.,'overview')) p(id,x,y,cat);
+CREATE INDEX ON {schema}.planet_osm_polygon USING gist(way);CREATE INDEX ON {schema}.planet_osm_line USING gist(way);CREATE INDEX ON {schema}.planet_osm_point USING gist(way);
+GRANT USAGE ON SCHEMA {schema} TO map_reader;GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO map_reader;""")
+try:
+ with tempfile.TemporaryDirectory() as td:
+  root=pathlib.Path(td)
+  for n in ('projects','export','cache','ipc','png','generations'):(root/n).mkdir(mode=0o700)
+  gen=root/'generations'/generation;gen.mkdir(mode=0o700);pointer=root/'generations'/'active';pointer.write_text(generation)
+  bbox=json.loads(sql(f"SELECT json_build_array(min(ST_X(ST_Transform(way,4326))),min(ST_Y(ST_Transform(way,4326))),max(ST_X(ST_Transform(way,4326))),max(ST_Y(ST_Transform(way,4326)))) FROM {schema}.planet_osm_point"))
+  digest='c'*64
+  (gen/'source.json').write_text(json.dumps({'source_id':'regional','sha256':digest,'actual_node_bbox':bbox,'import_method':'osm2pgsql 2.1.1 Flex / PostGIS (direct three tables)'}))
+  (gen/'manifest.json').write_text(json.dumps({'generation':generation,'render_mode':'direct','snapshot':{'sha256':digest,'actual_node_bbox':bbox},'inventory':{'relations':[[schema,t,'r'] for t in ('planet_osm_point','planet_osm_line','planet_osm_polygon')]}}))
+  tables=[{'id':k,'schema':schema,'table':'planet_osm_'+k,'geometry_column':'way'} for k in ('point','line','polygon')]
+  cfg={'renderer':'cpu','layers':[],'catalog':{'sources':[{'id':'regional','title':'Managed fixture','dsn_env':'MAP_REGION_DSN','tables':tables}]}}
+  (root/'paper.geojson').write_text('{"type":"FeatureCollection","features":[]}')
+  cfg['layers']=[{'id':'paper','title':'Paper','kind':'geojson','path':str(root/'paper.geojson'),'style':{'generalize':False,'fill':[0,0,0,0],'width':0}}]
+  (root/'config.json').write_text(json.dumps(cfg))
+  with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+  base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_TILE_TEST_POSTGIS_DSN'}
+  env.update(MAP_CONFIG=str(root/'config.json'),MAP_REGION_DSN=env['MAP_TILE_TEST_POSTGIS_DSN'],MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_DISK_TILE_CACHE_MODE='read-write',MAP_DISK_TILE_CACHE_EPOCH='group-layout-native-v1',MAP_DISK_TILE_CACHE_DIR=str(root/'png'),MAP_DISK_TILE_CACHE_MAX_MIB='256',MAP_DISK_TILE_CACHE_RESERVE_MIB='0',MAP_DISK_TILE_CACHE_TTL_SECS='3600',MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_ACTIVATION='1',MAP_TEGOLA_IPC_BINARY=str(helper),MAP_TEGOLA_EXACT_POINT_PREVIEW='1',MAP_TEGOLA_GROUP_CACHE='1',MAP_TEGOLA_MASK_PREVIEW='1',MAP_POSTGIS_FINAL_STATIC_GENERATION=generation,MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_SHEET_SOURCE_PROVENANCE=str(gen/'source.json'),MAP_SHEET_PROVENANCE_SHA256=digest,MAP_MVT_ENABLE='1')
+  def call(path,body=None,method=None):
+   q=Request(base+path,data=None if body is None else json.dumps(body).encode(),method=method,headers={'Content-Type':'application/json'})
+   try:r=urlopen(q,timeout=120)
+   except HTTPError as e:r=e
+   with r:return r.status,r.headers,r.read()
+  def js(path,body=None,method=None):
+   st,h,raw=call(path,body,method);assert st==200,(path,st,raw[:2000]);return json.loads(raw)
+  def png(ids):
+   st,h,raw=call(prefix+f'/composite/{z}/{x}/{y}.png',{'layers':[{'id':i} for i in ids],'renderer':'cpu','buffer':4},'POST')
+   assert st==200 and h.get('X-Map-Partial')!='true',(st,raw[:1500]);return Image.open(io.BytesIO(raw)).convert('RGBA'),raw
+  def boot(log):
+   p=subprocess.Popen([str(binary)],cwd=root,env=env,stdout=log,stderr=log)
+   for _ in range(250):
+    try:
+     if call('/healthz')[0]==200:return p
+    except OSError:pass
+    if p.poll() is not None:break
+    time.sleep(.1)
+   if p.poll() is None:p.terminate();p.wait(10)
+   raise AssertionError('renderer readiness')
+  def stop(p):p.terminate();p.wait(20)
+  with (root/'server.log').open('wb') as log:
+   p=boot(log)
+   try:
+    js(prefix,{'title':'Grouped native mask source','clone_configured':False},'POST')
+    base_style={'generalize':False,'fill':[0,0,0,0],'stroke':[0,0,0,0],'width':0,'point':[0,0,0,0],'radius':0}
+    def layer(id,source,cat,style,lo,hi,visible=True):
+     return {'kind':'layer','id':id,'title':id,'source_id':source,'style':style,'min_zoom':lo,'max_zoom':hi,'visible':visible,'filter':{'op':'eq','column':'category','value':cat}}
+    mask={'sources':[{'layer_id':'landuse','operation':'include','filter':{'field':'tags.map:quarter_class','op':'in','values':['noncombustible','urban_type']},'min_zoom':10,'max_zoom':22},{'layer_id':'rural','operation':'exclude','filter':{'field':'tags.place','op':'in','values':['village','hamlet']},'min_zoom':10,'max_zoom':22}],'inside_stroke':[1,1,1,1]}
+    road={**base_style,'stroke':[1,0,0,1],'width':6,'spatial_mask':mask}
+    point={**base_style,'point':[0,0,1,1],'radius':4,'label':{'field':'name','size':14,'placement':'point','min_zoom':14,'max_zoom':22}}
+    draft={'title':'Grouped native masks','sources':[{'kind':'catalog','id':k,'source_id':'regional','table_id':k} for k in ('point','line','polygon')],'nodes':[
+     layer('landuse','polygon','urban',base_style,14,22,False),
+     layer('rural','polygon','rural',base_style,14,22,False),
+     layer('road','line','primary',road,10,22),
+     layer('overview','point','overview',{**base_style,'point':[0,1,0,1],'radius':3},1,13),
+     layer('places','point','detail',point,14,22)]}
+    rev=js(prefix,draft,'PUT')['revision'];plan=js(prefix+'/tegola/prepare',{'revision':rev,'cache_maxzoom':22},'POST')
+    assert plan['compile_ready'],plan
+    mid=plan['map'];bundle=root/'export'/project/mid
+    meta=json.loads((bundle/'export.json').read_text());source=meta['source_manifest']
+    assert source['cache_layout']=='group_shards_v1' and source['native_mask_profile']=='zero_buffer_managed_v1'
+    leaves=json.loads((bundle/'bindings'/f'{rev}.json').read_text())['leaves'];group=lambda k:leaves[k]['source_layer']
+    assert group('places')!=group('overview')
+    byname={g['name']:g for g in source['layers']}
+    assert 'tags.map:quarter_class' in byname[group('landuse')]['fields'] and 'tags.place' in byname[group('rural')]['fields']
+    before=count()
+    active=js(prefix+'/tegola/activate',{'revision':rev,'cache_maxzoom':22,'probe':[z,x,y],'allow_quantized_preview':True},'POST');assert active['active'] and count()==before+1
+    cache=root/'cache'/mid
+    def shard(g,key):
+     a,b,c=key;return cache/g/str(a)/str(b)/str(c)
+    natural=(z,x,y);coarse=(17,x>>5,y>>5)
+    assert not (cache/str(z)/str(x)/str(y)).exists(),'duplicate persistent aggregate cache'
+    for k in ('landuse','rural','road','places'):assert shard(group(k),natural).is_file()
+    assert not shard(group('overview'),natural).exists(),'inactive group cold materialization'
+    assert not shard(group('places'),coarse).exists()
+    road_image,road_bytes=png(['road'])
+    # Red outside/in exclusion, white within inclusion. Exact original
+    # geometry mask sample oracle is a separate native test.
+    for px,expected in [(30,(255,0,0)),(90,(255,255,255)),(130,(255,0,0)),(170,(255,255,255)),(230,(255,0,0))]:
+     rgb=road_image.getpixel((px,128))[:3];assert all(abs(a-b)<=1 for a,b in zip(rgb,expected)),(px,rgb)
+    assert count()==before+1,'hidden mask source should read verified natural shards'
+    rich,rich_bytes=png(['places']);assert rich.getchannel('A').getbbox() and count()==before+2
+    assert shard(group('places'),coarse).is_file()
+    for k in ('landuse','rural','road','overview'):assert not shard(group(k),coarse).exists(),'unrelated group fetched at coarse overlay anchor'
+    assert png(['road'])[1]==road_bytes and png(['places'])[1]==rich_bytes and count()==before+2
+    q='?'+urlencode({'map':mid,'rev':rev});st,h,raw=call(prefix+f'/tegola/tiles/{z}/{x}/{y}.pbf'+q);assert st==200 and count()==before+2
+    assert h.get('Content-Encoding')=='gzip' and gzip.decompress(raw)
+    assert not (cache/str(z)/str(x)/str(y)).exists()
+    # Lower actual z only requires overview group, never high-detail masks
+    # or roads; this is one new real query, no duplicate SQL across warm reads.
+    lower=(9,x>>(z-9),y>>(z-9));a,b,c=lower
+    st,h,raw=call(prefix+f'/tegola/tiles/{a}/{b}/{c}.pbf'+q);assert st==200 and count()==before+3
+    assert shard(group('overview'),lower).is_file()
+    for k in ('landuse','rural','road','places'):assert not shard(group(k),lower).exists()
+    assert call(prefix+f'/tegola/tiles/{a}/{b}/{c}.pbf'+q)[2]==raw and count()==before+3
+    stop(p);p=boot(log)
+    assert png(['road'])[1]==road_bytes and png(['places'])[1]==rich_bytes and count()==before+3
+    assert call(prefix+f'/tegola/tiles/{a}/{b}/{c}.pbf'+q)[2]==raw and count()==before+3
+    print('TEGOLA_GROUP_LAYOUT_NATIVE_MASK_PASS actual grouped native masks and fine/coarse overlay; hidden dependencies, one SQL per missing group batch, lower overview only, warm/restart SQL0, no aggregate disk')
+   finally:
+    if p.poll() is None:stop(p)
+    if sys.exc_info()[0]:print((root/'server.log').read_text()[-16000:],file=sys.stderr)
+finally:
+ sql(f'DROP SCHEMA {schema} CASCADE')

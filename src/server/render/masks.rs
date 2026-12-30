@@ -54,8 +54,9 @@ impl MaskAtlas {
         tile: Tile,
         mask: Option<&SpatialMask>,
         wait: bool,
+        fresh:bool,
     ) -> ApiResult<u32> {
-        self.resolve_diagnostic(app,target,tile,mask,wait,false,None).await.map_err(SourceRenderFailure::strict)
+        self.resolve_diagnostic(app,target,tile,mask,wait,fresh,None).await.map_err(SourceRenderFailure::strict)
     }
     pub async fn resolve_diagnostic(&mut self,app:&Shared,target:usize,tile:Tile,mask:Option<&SpatialMask>,wait:bool,fresh:bool,memo:Option<&source_cache::FailureMemo>)->Result<u32,SourceRenderFailure>{
         let Some(mask) = mask else {
@@ -127,16 +128,42 @@ async fn source_samples(
             .map_err(|_| busy())?
     };
     let layer = &app.layers[idx];
-    let local = layer.scene.clone();
-    let dynamic = if local.is_none() {
-        let bbox = tile.lonlat_bounds(src.padding(tile.z));
-        let data = source_cache::fetch_diagnostic_with_tile(app, idx, bbox, None, src.filter.as_ref(),fresh,memo,Some(tile)).await?;
-        Some(data)
-    } else {
-        None
-    };
+    let cached=layer.scene.is_none()&&layer.dsn.is_some()&&(super::tegola_live::selected(app)||source_cache::managed_regional_candidate(layer));
+    let local = if let Some(scene)=layer.scene.clone(){
+        Some(scene)
+    }else if cached{
+        // A mask is a dependency of the saved generation, not a second
+        // dynamic SQL query. Resolve its own verified polygon source binding,
+        // ignoring display visibility/style, and apply the original literal
+        // filter only in the native scene sampler. Never fall back to SQL.
+        let fatal=|status,code,message,retryable|SourceRenderFailure::Fatal(super::ApiErrorData::typed(status,message,code,retryable).at("mask_source",Some(&layer.cfg.id)));
+        if src.buffer_m!=0.{return Err(fatal(StatusCode::UNPROCESSABLE_ENTITY,"tegola_mask_style","Tegola managed spatial masks currently require zero source buffer; recompile a compatible saved generation",false));}
+        if fresh{return Err(fatal(StatusCode::UNPROCESSABLE_ENTITY,"tegola_frozen_source","Tegola mask source is frozen; recompile the saved generation instead of forcing SQL",false));}
+        let runtime=super::tegola_live::active(app).map_err(SourceRenderFailure::Fatal)?;
+        let started=std::time::Instant::now();
+        let scene=runtime.mask_source(app,idx,tile,src,memo.map(source_cache::FailureMemo::tegola_memo)).await.map_err(|error|{
+            let reason=error.to_string();
+            if reason.contains("coverage")||reason.contains("does not cover")||reason.contains("spans multiple"){
+                fatal(StatusCode::UNPROCESSABLE_ENTITY,"tegola_mask_coverage","Tegola encoded coverage is insufficient for the full spatial mask; use a compatible finer source generation",false)
+            }else if reason.contains("budget"){
+                fatal(StatusCode::UNPROCESSABLE_ENTITY,"tegola_mask_budget","Tegola mask source exceeds its bounded native profile",false)
+            }else if reason.contains("filter")||reason.contains("field")||reason.contains("binding")||reason.contains("buffer")||reason.contains("simplif")||reason.contains("polygon"){
+                fatal(StatusCode::UNPROCESSABLE_ENTITY,"tegola_mask_style","Tegola saved mask dependency or property projection is incompatible; recompile the saved generation",false)
+            }else{
+                SourceRenderFailure::Fatal(super::tegola_live::source_error(app,Some(idx),tile,error))
+            }
+        })?;
+        runtime.verify(app).map_err(|_|SourceRenderFailure::Fatal(super::tegola_live::unavailable()))?;
+        if let Some(m)=memo{let at=std::time::Instant::now();m.record_oldest_hit(at);m.record_deadline(at,std::time::Duration::from_secs(86400));}
+        super::observability::layer_stage("mask_source",&layer.cfg.id,idx,started.elapsed(),"tegola_cache");
+        Some(scene)
+    }else{None};
+    let dynamic=if local.is_none(){
+        let bbox=tile.lonlat_bounds(src.padding(tile.z));
+        Some(source_cache::fetch_diagnostic_with_tile(app,idx,bbox,None,src.filter.as_ref(),fresh,memo,Some(tile)).await?)
+    }else{None};
     let src = src.clone();
-    tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+    let samples=tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let _permit = permit;
         let scene = match local {
             Some(s) => s,
@@ -147,5 +174,8 @@ async fn source_samples(
     })
     .await
     .map_err(|e| fail(e.into()))?
-    .map_err(|e|{let kind=e.downcast_ref::<SourceFailure>().map(|f|f.0);let strict=fail(e);match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}})
+    .map_err(|e|{let kind=e.downcast_ref::<SourceFailure>().map(|f|f.0);let strict=fail(e);match kind{Some(kind)=>SourceRenderFailure::Recoverable{kind,source_idx:idx,strict},None=>SourceRenderFailure::Fatal(strict)}})?;
+    // Fence again after potentially costly native tessellation/sampling.
+    if cached{super::tegola_live::active(app).map_err(SourceRenderFailure::Fatal)?.verify(app).map_err(|_|SourceRenderFailure::Fatal(super::tegola_live::unavailable()))?;}
+    Ok(samples)
 }

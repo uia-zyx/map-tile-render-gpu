@@ -75,7 +75,10 @@ try:
      start=time.perf_counter();rid,data=ok(f'/composite/{z}/{xx}/{y}.png?'+query);img=rgba(data)
      assert img.size==(256,256) and img.getchannel('A').getbbox() and img.getchannel('A').histogram()[0]>0
      ev=telemetry(rid);assert any(f.get('message')=='overview_screen_simplification' and abs(f.get('tolerance_m',0)-tolerance)<.001 for f in ev),ev
-     assert any(f.get('stage')=='postgis_source' and f.get('outcome')=='cache_miss' for f in ev),ev
+     # Ordinary unfrozen external PostGIS deliberately has no generated-vector cache.
+     assert any(f.get('stage')=='postgis_source' and f.get('outcome')=='direct_uncached' for f in ev),ev
+     assert any(f.get('stage')=='postgis_query' and f.get('outcome')=='ok' for f in ev),ev
+     assert any(f.get('message')=='postgis_transport' and f.get('features',0)>0 and 0<f.get('vertices',0)<5000 for f in ev),ev
      imgs.append(img);print('OVERVIEW_Z7_RENDER',xx,round((time.perf_counter()-start)*1000,1),'ms',len(data),'bytes',flush=True)
     rid,data=ok(f'/metatiles/{z}/{x}/{y}.png?'+query+'&span=2');meta=rgba(data);assert meta.size==(512,512)
     # Same source tolerance for ordinary and expanded tiles, no tile-local
