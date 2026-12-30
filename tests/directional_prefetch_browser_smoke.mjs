@@ -87,6 +87,10 @@ try{
  // Hold the response of one real speculative HTTP request to guarantee
  // that a new real pan interrupts an unsettled browser fetch. Ordinary
  // visible responses are never artificially delayed by this test hook.
+ // The scheduler intentionally remembers successful visible/speculative keys for
+ // ten seconds. Revisiting the previous zoom/pan can otherwise require zero
+ // speculative requests: wait out that real expiry before testing cancellation.
+ await sleep(10500);await wait(idle,'recent-key expiry idle');
  await evaluate('window.__holdNextSpec=true');const beforeCancel=(await events()).length;
  await drag(300);const held=await wait(async()=>{const e=await events();return e.slice(beforeCancel).find(v=>v.held&&v.end===undefined);},'unsettled speculative request');
  await drag(-300);

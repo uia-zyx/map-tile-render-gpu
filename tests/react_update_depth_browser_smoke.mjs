@@ -34,12 +34,12 @@ try{
  assert.ok(page?.webSocketDebuggerUrl,'Chromium page target');
  socket=new WebSocket(page.webSocketDebuggerUrl);
  await new Promise((resolve,reject)=>{socket.addEventListener('open',resolve,{once:true});socket.addEventListener('error',reject,{once:true});});
- let seq=0,dragData=null;const pending=new Map(),exceptions=[],dialogMessages=[];
+ let seq=0,dragData=null;const pending=new Map(),exceptions=[],dialogMessages=[],browserErrors=[];
  socket.addEventListener('message',event=>{
   const message=JSON.parse(event.data);
   if(message.method==='Input.dragIntercepted')dragData=message.params.data;
   if(message.method==='Page.javascriptDialogOpening'){dialogMessages.push(message.params?.message??'');socket.send(JSON.stringify({id:++seq,method:'Page.handleJavaScriptDialog',params:{accept:true}}));}
-  if(message.method==='Runtime.consoleAPICalled'&&['error','warning'].includes(message.params.type)){const info=message.params.args.map(a=>a.value||a.description).join(' ');if(/Maximum update depth|Minified React error #185|\[RustMap\] UI failure/.test(info))exceptions.push(info);}
+  if(message.method==='Runtime.consoleAPICalled'&&['error','warning'].includes(message.params.type)){const info=message.params.args.map(a=>a.value||a.description).join(' ');if(browserErrors.length<32)browserErrors.push(info.slice(0,400));if(/Maximum update depth|Minified React error #185|\[RustMap\] UI failure/.test(info))exceptions.push(info);}
   if(message.method==='Runtime.exceptionThrown')exceptions.push(message.params?.exceptionDetails?.exception?.description??message.params?.exceptionDetails?.text??'unknown exception');
   const promise=pending.get(message.id);
   if(promise){pending.delete(message.id);clearTimeout(promise.timer);message.error?promise.reject(Error(JSON.stringify(message.error))):promise.resolve(message.result);}
@@ -76,6 +76,8 @@ try{
  }
 
 
+ diagnose=async()=>{const info=await evaluate(`(()=>({health:document.querySelector('#health')?.dataset.status,selected:!!document.querySelector('.selected-title h2'),diagnostics:!!document.querySelector('.render-diagnostics'),canvas:!!document.querySelector('#map canvas.maplibregl-canvas'),tile:document.querySelector('#tileStatus')?.innerText,mapWarning:document.querySelector('.map-empty')?.innerText,notice:document.querySelector('.map-tile-error')?.innerText,resources:performance.getEntriesByType('resource').filter(r=>r.name.includes('/composite/')||r.name.includes('/diagnostics/')).map(r=>({name:r.name.replace(/https?:\\/\\/[^/]+/,'').slice(0,120),status:r.responseStatus}))}))()`);console.error('REACT_PARTIAL_DIAGNOSTIC',JSON.stringify({info,exceptions,browserErrors}));await screenshot('react185-failure');};
+
  await send('Page.enable');await send('Runtime.enable');await viewport(1440,900);await navigate('/studio?project=react-fixture&lang=en');
  await until("document.querySelector('#health')?.dataset.status==='ok'&&document.querySelector('.render-diagnostics')&&document.querySelector('.selected-title h2')",'project and partial map ready');
  await evaluate(`(()=>{window.__reqs=0;const old=window.fetch;window.fetch=function(url,opts){if(String(url).includes('/composite/'))window.__reqs++;return old.apply(this,arguments)};return true})()`);
@@ -90,4 +92,4 @@ try{
  assert.ok(await evaluate("!!document.querySelector('#map')&&!!document.querySelector('.selected-title h2')"));
  const requests=await evaluate('window.__reqs');assert.ok(requests>=20&&requests<500,'bounded tile requests '+requests);console.log('REACT SOURCE GENERATION BROWSER PASS: repeated partial/HTTP500, hybrid inspector and retry/zoom, requests',requests);
  await screenshot('react185-stress');
-}catch(e){console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await delay(200);await rm(profile,{recursive:true,force:true}).catch(()=>{});}
+}catch(e){try{await diagnose?.();}catch(diagnosticError){console.error('Diagnostic unavailable',diagnosticError.message);}console.error(stderr,e);throw e;}finally{socket?.close();child.kill();await delay(200);await rm(profile,{recursive:true,force:true}).catch(()=>{});}

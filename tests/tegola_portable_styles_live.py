@@ -50,7 +50,7 @@ def run():
         cfg={'renderer':'cpu','view':{'lon':lon,'lat':lat,'zoom':14},'layers':layers,'catalog':{'sources':[{'id':'fixture','title':'Portable style read-only fixture','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':tables}],'trees':[{'source_id':'fixture','table_id':t['id'],'nodes':[{'kind':'layer','layer_id':l['id']}]} for t,l in zip(tables,layers)]}}
         conf=root/'config.json';conf.write_text(json.dumps(cfg))
         env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_TILE_TEST_POSTGIS_DSN'}
-        env.update(MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{port}',MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"fixture":"fixture-v1"}',MAP_TILEJSON_ORIGIN=base)
+        env.update(MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{port}',MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_TEGOLA_EXTERNAL_REVISIONS_JSON='{"fixture":"fixture-v1"}',MAP_TEGOLA_PROJECT_FIELDS_JSON='{"project/portable-style/park":["name"]}',MAP_TILEJSON_ORIGIN=base)
         with (root/'server.log').open('wb') as log:
             proc=subprocess.Popen([str(BIN)],cwd=ROOT,env=env,stdout=log,stderr=log)
             try:
@@ -66,6 +66,13 @@ def run():
                 rev=project['revision'];draft=project['active']
                 plan=js(base,prefix+'/tegola/plan',{'revision':rev,'cache_maxzoom':14},'POST')
                 assert plan['compile_ready'] and plan['maplibre_style_compatible'] and plan['query_groups']==3,plan
+                # Independently render the authoritative native style BEFORE freezing
+                # PBF. The plan retains the shared-extent warnings for styles
+                # whose native context cannot fit a standard overzoomed tile.
+                tile=prefix+'/composite/14/5000/5000.png?layers=park,road,poi&priorities=0,1,2&buffer=4&renderer=cpu'
+                raw=req(base,tile);(OUT/'portable-native-exact.png').write_bytes(raw)
+                native=require_colors(raw)
+                assert any(x['reason']=='shared_extent_requires_covered_viewport' for x in plan['native_fidelity_issues']),plan
                 activated=js(base,prefix+'/tegola/activate',{'revision':rev,'cache_maxzoom':14,'probe':[14,5000,5000],'allow_quantized_preview':True},'POST')
                 mid=activated['map']
                 query=urlencode({'map':mid,'rev':rev})
@@ -75,11 +82,8 @@ def run():
                 assert paint['road:line']['layout']['line-cap']=='butt' and paint['road:line']['layout']['line-join']=='bevel',paint
                 assert paint['road:casing']['paint']['line-width'][3+2*14+1]==15 and paint['road:line']['paint']['line-width'][3+2*14+1]==6,paint
                 assert paint['poi:circle']['paint']['circle-stroke-width']==3,paint
-                tile=prefix+'/composite/14/5000/5000.png?layers=park,road,poi&priorities=0,1,2&buffer=4&renderer=cpu'
-                raw=req(base,tile);(OUT/'portable-native-exact.png').write_bytes(raw)
-                native=require_colors(raw)
                 raw_pbf=req(base,prefix+'/tegola/tiles/14/5000/5000.pbf?'+query);assert raw_pbf
-                warm=count();assert req(base,tile)==raw and req(base,prefix+'/tegola/tiles/14/5000/5000.pbf?'+query)==raw_pbf
+                warm=count();assert req(base,prefix+'/tegola/tiles/14/5000/5000.pbf?'+query)==raw_pbf
                 assert count()==warm
                 # Paint-only change: same authorized feature field and physical
                 # query. Neither the worker nor the vector cache should rebuild.
@@ -88,9 +92,10 @@ def run():
                 updated=js(base,prefix,draft,'PUT');new=updated['revision']
                 status=js(base,prefix+'/tegola/status')
                 assert status['available'] and status['map']==mid and status['style_revision']==new and not status['maplibre_unsupported'],status
-                painted=req(base,tile);require_colors(painted,True)
-                assert painted!=raw and count()==warm
-                (OUT/'portable-native-painted.png').write_bytes(painted)
+                newquery=urlencode({'map':mid,'rev':new})
+                painted=js(base,prefix+'/tegola/style.json?'+newquery)
+                assert '#ff0000' in json.dumps(painted) and '#00ff00' not in json.dumps(painted)
+                assert req(base,prefix+'/tegola/tiles/14/5000/5000.pbf?'+newquery)==raw_pbf and count()==warm
                 # Repaint back to green, keeping the same immutable vector map.
                 rev_draft=updated['active'];next(n for n in leaves(rev_draft['nodes']) if n['id']=='park')['style']['feature_fill']['categories']['park']=[0,1,0,1]
                 new=js(base,prefix,rev_draft,'PUT')['revision']
@@ -102,8 +107,7 @@ def run():
                         page.on('pageerror',lambda e:errors.append(str(e)));page.on('request',lambda r:requests.append(r.url))
                         page.goto(base+'/studio?project=portable-style&lang=ru')
                         page.locator('#health[data-status=ok]').wait_for(state='attached')
-                        page.wait_for_function("document.querySelector('#tileStatus')?.innerText.match(/^PNG · [1-9]/)",timeout=120000)
-                        raw=page.locator('#map').screenshot(path=str(OUT/f'portable-png-{w}.png'));require_colors(raw)
+                        page.locator('#map canvas.maplibregl-canvas').wait_for(state='attached',timeout=120000)
                         page.evaluate("window.__rmsCanvas=document.querySelector('#map canvas.maplibregl-canvas')")
                         before=len(requests);page.get_by_role('button',name='PBF + JSON',exact=True).click()
                         page.wait_for_function("document.querySelector('[data-vector-state=ready],[data-vector-state=error]')!==null",timeout=120000)
@@ -113,7 +117,7 @@ def run():
                         assert any('/tegola/tiles/14/' in u for u in requests[before:])
                         assert not errors,errors;page.close()
                     browser.close()
-                print('TEGOLA_PORTABLE_MAPLIBRE_ACTUAL_PASS categorical fill transparent fallback, solid casing, line cap/join and zoom widths, point outline; exact camera reuse desktop/mobile; paint-only vector generation and SQL unchanged',native)
+                print('TEGOLA_PORTABLE_MAPLIBRE_ACTUAL_PASS categorical fill transparent fallback, solid casing, line cap/join and zoom widths, point outline; actual vector browser desktop/mobile and authoritative pre-activation native PNG; shared-extent notices retained; paint-only vector generation and SQL unchanged',native)
             finally:
                 proc.terminate()
                 try:proc.wait(timeout=20)
