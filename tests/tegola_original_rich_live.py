@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Real managed PostGIS -> private full-original Tegola groups -> native rich PNG.
+Independent oracle reads full original PostGIS geometry as GeoJSON; no MVT snapping,
+clipping or reuse of the production decoder. Adjacent z22 children share one z14
+source key. Native labels/curves/dashes/generalization are preserved by full geometry.
+"""
+import io,json,math,os,pathlib,re,subprocess,tempfile
+from urllib.parse import urlencode
+from PIL import Image
+from tegola_compiler_server_live import ROOT,SERVER,GO,CONTAINER,OUT,port,call,js,process
+ORIGIN=20037508.342789244
+Z=22; X=1280130; Y=1280128; SCALE=2*ORIGIN/(2**Z)/256
+def merc(px,py):return (-ORIGIN+(X*256+px)*SCALE,ORIGIN-(Y*256+py)*SCALE)
+def wkt(typ,coords):
+    ring=lambda rr:','.join(f'{x:.12f} {y:.12f}' for x,y in map(lambda p:merc(*p),rr))
+    return 'POLYGON('+','.join('('+ring(rr)+')' for rr in coords)+')' if typ=='Polygon' else 'LINESTRING('+ring(coords)+')'
+def sql(s):
+    return subprocess.check_output(['docker','exec','-i',CONTAINER,'psql','-XAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','map_test'],input=s,text=True).strip()
+def q(value):return "'"+value.replace("'","''")+"'"
+def counts():
+    return tuple(map(int,sql("""SELECT coalesce(sum(calls) FILTER (WHERE query ILIKE '%ST_AsMVT(%'),0),coalesce(sum(calls) FILTER (WHERE query ~ 'WITH search AS (NOT )?MATERIALIZED' AND query NOT ILIKE '%ST_AsMVT%'),0) FROM pg_stat_statements WHERE userid=(SELECT oid FROM pg_roles WHERE rolname='map_reader') AND query NOT ILIKE '%pg_stat_statements%';""").split('|')))
+def picture(raw):return Image.open(io.BytesIO(raw)).convert('RGBA')
+def run():
+    generation=os.environ['MAP_POSTGIS_FINAL_STATIC_GENERATION']
+    assert re.fullmatch('[0-9a-f]{16}',generation)
+    schema='map_region_'+generation
+    rows=[
+      ('river','original-line','river','LineString',[(-170,80),(60,110),(160,130),(225,105),(300,90),(400,120),(550,130),(750,100)],'Blue River'),
+      ('road','original-line','road','LineString',[(-120,208),(140,206),(250,212),(350,208),(620,212)],'Old road'),
+      ('park','original-area','park','Polygon',[[(65,10),(360,10),(360,65),(265,65),(265,175),(65,175),(65,10)],[(100,45),(100,70),(145,70),(145,45),(100,45)]],'Green park'),
+      ('island','original-area','park','Polygon',[[(380,150),(475,150),(475,245),(380,245),(380,150)]],'Island'),
+    ]
+    inserts=[]
+    for id,kind,category,typ,coords,name in rows:
+        table='planet_osm_line' if typ=='LineString' else 'planet_osm_polygon'
+        inserts.append(f"INSERT INTO {schema}.{table}(id,name,kind,category,tags,label_priority,overview,way) VALUES ({q('original-oracle-'+id)},{q(name)},{q(kind)},{q(category)},'{{}}'::jsonb,80,'no',ST_Multi(ST_GeomFromText({q(wkt(typ,coords))},3857)));")
+    cleanup=f"DELETE FROM {schema}.planet_osm_line WHERE id LIKE 'original-oracle-%'; DELETE FROM {schema}.planet_osm_polygon WHERE id LIKE 'original-oracle-%';"
+    sql(cleanup+''.join(inserts))
+    try:
+      with tempfile.TemporaryDirectory() as td:
+        root=pathlib.Path(td)
+        for k in ('projects','export','cache','ipc'):(root/k).mkdir(mode=0o700)
+        conf=root/'config.json'
+        conf.write_text(json.dumps({'renderer':'cpu','layers':[],
+           'catalog':{'sources':[{'id':'regional','title':'Managed fixture','dsn_env':'MAP_REGION_DSN','tables':[
+             {'id':'lines','schema':schema,'table':'planet_osm_line','geometry_column':'way'},
+             {'id':'areas','schema':schema,'table':'planet_osm_polygon','geometry_column':'way'}]}]}}))
+        label={'field':'name','size':14,'color':[0.05,0.05,0.05,1],'halo':[1,1,1,1],'halo_width':1.5,'min_zoom':18,'max_zoom':22,'priority_field':'label_priority','font_family':'liberation_sans'}
+        blank={'fill':[0,0,0,0],'stroke':[0,0,0,0],'point':[0,0,0,0],'width':0,'radius':0,'generalize':False}
+        area={**blank,'fill':[0.65,0.84,0.6,1],'stroke':[0.15,0.35,0.12,1],'width':1,'label':{**label,'placement':'polygon'}}
+        line={**blank,'stroke':[0.1,0.3,0.8,1],'width':4,'generalize':True,'generalization':{'max_zoom':22,'line_tolerance_px':0.5,'min_polygon_bbox_px2':0,'min_line_extent_px':1.0,'point_cell_px':0,'polygon_tolerance_px':0,'aggregate_buildings':False},'label':{**label,'placement':'line','line_layout':'follow_curve','max_turn_deg':45,'repeat_distance':180}}
+        road={**line,'stroke':[0.5,0.2,0.05,1],'label':{**label,'placement':'line','repeat_distance':200}}
+        eq=lambda field,value:{'op':'eq','column':field,'value':value}
+        pred=lambda category:{'op':'and','children':[eq('kind','original-line'),eq('category',category)]}
+        leaves=[
+          {'kind':'layer','id':'area','title':'Area','source_id':'areas','filter':eq('kind','original-area'),'style':area,'min_zoom':14,'max_zoom':22},
+          {'kind':'layer','id':'river','title':'River','source_id':'lines','filter':pred('river'),'style':line,'min_zoom':14,'max_zoom':22},
+          {'kind':'layer','id':'road','title':'Road','source_id':'lines','filter':pred('road'),'style':road,'min_zoom':14,'max_zoom':22}]
+        draft={'title':'Original source rich map','sources':[{'kind':'catalog','id':'areas','source_id':'regional','table_id':'areas'},{'kind':'catalog','id':'lines','source_id':'regional','table_id':'lines'}],'nodes':leaves}
+        oracle=[]
+        for leaf in leaves:
+            id=leaf['id'];table='planet_osm_polygon' if id=='area' else 'planet_osm_line'
+            cond="kind='original-area'" if id=='area' else "kind='original-line' AND category="+q(id)
+            data=sql(f"""SELECT json_build_object('type','FeatureCollection','features',coalesce(json_agg(json_build_object('type','Feature','geometry',ST_AsGeoJSON(ST_Transform(way,4326),15)::json,'properties',json_build_object('name',name,'label_priority',label_priority)) ORDER BY ST_XMin(Box3D(way)),ST_YMin(Box3D(way)),id),'[]'::json)) FROM {schema}.{table} WHERE {cond};""")
+            path=root/f'{id}.geojson';path.write_text(data)
+            oracle.append({'id':id,'title':id,'kind':'geojson','path':str(path),'style':leaf['style'],'min_zoom':14,'max_zoom':22})
+        original=root/'original.json';original.write_text(json.dumps({'renderer':'cpu','layers':oracle}))
+        p=port();base=f'http://127.0.0.1:{p}';pp='/api/projects/tegola-original-rich'
+        qport=port();other=f'http://127.0.0.1:{qport}'
+        pointer=root/'managed-active';pointer.write_text(generation)
+        env=os.environ.copy();env.update(MAP_POSTGIS_FINAL_STATIC_POINTER=str(pointer),MAP_CONFIG=str(conf),MAP_BIND=f'127.0.0.1:{p}',MAP_PROJECTS_DIR=str(root/'projects'),MAP_TEGOLA_PROJECT_EXPORT_ROOT=str(root/'export'),MAP_TEGOLA_CACHE_ROOT=str(root/'cache'),MAP_TEGOLA_IPC_ROOT=str(root/'ipc'),MAP_TEGOLA_IPC_BINARY=str(GO),MAP_TEGOLA_ACTIVATION='1',MAP_MVT_ENABLE='1',MAP_DISK_TILE_CACHE_MODE='off')
+        oracle_env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')};oracle_env.update(MAP_CONFIG=str(original),MAP_BIND=f'127.0.0.1:{qport}',MAP_RENDERER='cpu',MAP_DISK_TILE_CACHE_MODE='off')
+        def render(host,prefix,x):
+            path=prefix+f'/composite/{Z}/{x}/{Y}.png?'+urlencode({'layers':'area,river,road','renderer':'cpu','priorities':'0,1,2'})
+            status,data=call(host,'GET',path);assert status==200,(path,status,data[:500]);return data
+        def compare(x):
+            native=render(base,pp,x);legacy=render(other,'',x)
+            a,b=picture(native),picture(legacy)
+            assert a.getchannel('A').getbbox() and a.tobytes()==b.tobytes(),(x,sum(v!=w for v,w in zip(a.tobytes(),b.tobytes())))
+            return native
+        with process(SERVER,[],oracle_env,root/'original-reference.log','original-reference',health=other+'/healthz'):
+          with process(SERVER,[],env,root/'original-cold.log','original-cold',health=base+'/healthz'):
+            js(base,'POST',pp,{'title':draft['title'],'clone_configured':False})
+            saved=js(base,'PUT',pp,draft);rev=saved['revision']
+            plan=js(base,'POST',pp+'/tegola/prepare',{'revision':rev,'cache_maxzoom':14})
+            assert plan['compile_ready'] and not plan['maplibre_style_compatible'],plan
+            mid=plan['map'];bundle=root/'export'/'tegola-original-rich'/mid
+            manifest=json.loads((bundle/'export.json').read_text());groups=manifest['source_manifest']['layers']
+            assert len(groups)==2 and all(g['geometry_type']=='Point' and g['native_original_wkb_encoding']=='rmsw1' and '__rms_full_geometry' in g['fields'] for g in groups),groups
+            assert {g['original_geometry_type'] for g in groups}=={'MultiLineString','MultiPolygon'}
+            before=counts();act=js(base,'POST',pp+'/tegola/activate',{'revision':rev,'cache_maxzoom':14,'probe':[Z,X,Y],'allow_quantized_preview':True})
+            assert act['active'] and counts()==(before[0]+1,before[1]),(before,counts(),act)
+            first=compare(X);second=compare(X+1);assert counts()==(before[0]+1,before[1]),(before,counts())
+            for g in groups:
+                path=root/'cache'/mid/g['name']/'14'/str(X>>8)/str(Y>>8)
+                assert path.is_file() and path.with_name(path.name+'.rms-proof.json').is_file(),path
+            assert not (root/'cache'/mid/'14'/str(X>>8)/str(Y>>8)).exists()
+            # Full original packet data is private even if the request targets
+            # its actual physical XYZ. Never expose a misleading Point PBF.
+            st,raw=call(base,'GET',pp+f'/tegola/tiles/14/{X>>8}/{Y>>8}.pbf?'+urlencode({'map':mid,'rev':rev}))
+            assert st==400 and counts()==(before[0]+1,before[1]),(st,raw[:500],counts())
+            assert compare(X)==first and compare(X+1)==second and counts()==(before[0]+1,before[1])
+            OUT.mkdir(parents=True,exist_ok=True);picture(first).save(OUT/'original-rich-left.png');picture(second).save(OUT/'original-rich-right.png')
+          with process(SERVER,[],env,root/'original-warm.log','original-warm',health=base+'/healthz'):
+            assert compare(X)==first and compare(X+1)==second and counts()==(before[0]+1,before[1]),(before,counts())
+        print('TEGOLA_ORIGINAL_RICH_NATIVE_PASS full original polygon hole/label, generalized curved line and source membership, adjacent z22 exact independent RGBA; one z14 MVT query, warm/restart SQL0, private PBF denied',flush=True)
+    finally:sql(cleanup)
+if __name__=='__main__':run()

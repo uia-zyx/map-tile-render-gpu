@@ -10,6 +10,8 @@ on:
       - 'src/server/mod.rs'
       - 'tests/tegola_group_layout_live.py'
       - 'tests/tegola_mask_atlas_live.py'
+      - 'tests/tegola_original_rich_live.py'
+      - 'src/server/project_services/tegola_original_sql.rs'
       - 'src/engine/shared_overlay.rs'
       - 'src/data/tegola_project_cache.rs'
       - 'src/data/mvt_decode.rs'
@@ -149,6 +151,7 @@ jobs:
           RUSTMAP_TEGOLA_TEST_HELPER="$RUNNER_TEMP/rms-tegola-ipc" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_exact_point_live.py target/debug/map-tile-render-gpu "$container" "$RUNNER_TEMP/tegola-point-reference"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_group_layout_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container"
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_mask_atlas_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-mask-atlas"
+          MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_original_rich_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-original-rich"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_required_http_smoke.py target/debug/map-tile-render-gpu "$container"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_studio_browser_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$RUNNER_TEMP/tegola-compiler-live-evidence"
       - name: Compiled private test manifest evidence (fixture only)
