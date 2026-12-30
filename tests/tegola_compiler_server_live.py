@@ -295,5 +295,18 @@ def run():
                 probe,query,count_sql=browser_probe(managed_root,base,'tegola-membership-live',rv,mid);actual_browser(base,query,count_sql,expect_membership=True)
                 assert sql_count()==before+1
                 print('TEGOLA_ACTUAL_MANAGED_MEMBERSHIP_RENDER_PASS 2 logical leaves / 1 physical MVT layer, native selected rows, MapLibre exact filter, warm SQL0',flush=True)
+                # Deleting one of the merged logical memberships is a paint
+                # revision, not a new physical dataset. Retained raw packets
+                # stay private; only the remaining exact native leaf renders.
+                managed_draft['nodes']=[managed_draft['nodes'][0]]
+                after_delete=js(base,'PUT',pp,managed_draft)['revision']
+                selected=js(base,'GET',pp+'/tegola/status')
+                assert selected['available'] and selected['style_revision']==after_delete and selected['map']==mid and selected['maplibre_unsupported'],selected
+                status,raw=call(base,'POST',pp+'/composite/18/80004/80008.png',{'layers':[{'id':'forest'}],'renderer':'cpu','recover_sources':True})
+                assert status==200 and Image.open(BytesIO(raw)).convert('RGBA').tobytes()==Image.open(OUT/'positive-member-forest.png').convert('RGBA').tobytes()
+                assert call(base,'GET',pp+'/tegola/tiles/14/5000/5000.pbf?'+urlencode({'map':mid,'rev':after_delete}))[0]==400
+                assert sql_count()==before+1,'deleted membership caused SQL rebuild'
+                print('TEGOLA_MANAGED_DELETE_REBIND_PASS retained cache, native PNG exact, no SQL, deleted membership not exported',flush=True)
+
         print('TEGOLA_ACTUAL_MANAGED_ACTIVATION_PASS actual probe before pointer, shared live PNG/PBF/browser, managed worker cleanup and offline restart',flush=True)
 if __name__=='__main__':run()

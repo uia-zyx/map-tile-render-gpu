@@ -35,6 +35,7 @@ struct Bindings{
     #[serde(default)] native_unsupported:Vec<String>,
     #[serde(default)] native_fidelity_issues:Vec<Value>,
     #[serde(default)] preview_issues:BTreeMap<String,String>,
+    #[serde(default)] retained_native_subset:bool,
 }
 pub(super) struct Runtime{
     active:Active,pointer:PathBuf,bindings_dir:PathBuf,cache:TegolaProjectCache,bindings:BTreeMap<usize,Leaf>,
@@ -154,9 +155,14 @@ fn bind_runtime_at(app:&App,revision:Option<&str>,preview:bool)->Result<Option<A
             external_source=Some(source.to_owned());
         }
     }
-    ensure!(!bindings.is_empty()&&bindings.len()==b.leaves.len()&&groups.len()==cache.specs().len(),"Tegola generation includes unbound or missing source data");
+    ensure!(!bindings.is_empty()&&bindings.len()==b.leaves.len(),"Tegola generation includes missing source data");
     let declared=cache.specs().iter().flat_map(|s|cache.memberships(&s.layer.name).into_iter().flat_map(|m|m.keys().map(|k|(s.layer.name.clone(),k.clone())))).collect::<BTreeSet<_>>();
-    ensure!(declared==bound_members,"Tegola generation includes unbound logical memberships");
+    if b.retained_native_subset{
+        ensure!(!preview&&managed_layer.is_some()&&external_source.is_none()&&!b.maplibre_unsupported.is_empty()&&bound_members.is_subset(&declared),"unverified retained native source subset");
+    }else{
+        ensure!(groups.len()==cache.specs().len(),"Tegola generation includes unbound source data");
+        ensure!(declared==bound_members,"Tegola generation includes unbound logical memberships");
+    }
     let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,mask_profile,maplibre_unsupported:preview||!b.maplibre_unsupported.is_empty(),native_fidelity_issues:b.native_fidelity_issues,omitted_layers,zoom_policies,point_domains,managed_layer,external_source,decode_pool:VerifiedDecodePool::default()});
     rt.verify(app)?;
     Ok(Some(rt))
@@ -164,7 +170,7 @@ fn bind_runtime_at(app:&App,revision:Option<&str>,preview:bool)->Result<Option<A
 /// Called only while a newly built project snapshot is uniquely owned.
 pub(super) fn bind(app:&mut Shared,revision:Option<&str>){
     let Some(owned)=Arc::get_mut(app)else{return;};
-    if owned.direct_sql{owned.tegola=None;owned.tegola_activation_error=false;return;}
+    if owned.direct_sql||!owned.layers.iter().any(|layer|layer.dsn.is_some()){owned.tegola=None;owned.tegola_activation_error=false;return;}
     match bind_runtime(owned,revision){
         Ok(rt)=>{owned.tegola=rt;owned.tegola_activation_error=false;}
         Err(_)=>{owned.tegola=None;owned.tegola_activation_error=true;tracing::warn!(target:"map_tile_render_gpu::tegola","active Tegola generation unavailable; refusing old vector-source fallback");}

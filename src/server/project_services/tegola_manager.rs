@@ -182,11 +182,12 @@ async fn retire(project:String,map:String,pointer:PathBuf){
 fn read_pointer(path:&Path)->Result<Option<Vec<u8>>>{
  match path.symlink_metadata(){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Err(e)=>Err(e.into()),Ok(m)=>{ensure!(m.is_file()&&m.len()<=4096,"invalid active Tegola pointer");let mut bytes=Vec::new();std::fs::File::open(path)?.take(4097).read_to_end(&mut bytes)?;let after=path.symlink_metadata()?;ensure!(after.is_file()&&bytes.len() as u64==m.len()&&after.len()==m.len()&&after.modified()?==m.modified()?,"active pointer changed during read");Ok(Some(bytes))}}
 }
-/// Rebind paint-only edits against the exact already-authorized immutable source
-/// manifest. No DB metadata query, no cache refill and no worker restart.
+/// Rebind paint edits and deletions against the verified immutable source
+/// manifest. Unbound managed groups remain private, never public PBF.
+/// No DB metadata query, no cache refill and no worker restart.
 pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<bool>{
  let Some(rev)=revision else{return Ok(false)};
- if std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()!=Ok("1"){return Ok(false)}
+ if app.direct_sql||std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()!=Ok("1"){return Ok(false)}
  let project=app.project_slug.as_deref().context("missing project")?;
  let root=private_root()?;let pointer=root.join(project).join("active.json");
  let Some(raw)=read_pointer(&pointer)? else{return Ok(false)};
@@ -249,11 +250,21 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  leaves.insert(l.cfg.id.clone(),Leaf{source_layer:g.name.clone(),source_identity:hex(&identity.source),filter_identity:hex(&identity.filter),member:member.clone(),overlay_profile});
  if group_compatible(l,g){paint.extend(paint_for(l,g,member.as_deref()));}else if l.cfg.visible&&l.cfg.opacity>0.{unsupported.push(Issue{id:l.cfg.id.clone(),reason:if g.original_geometry_type.is_some(){"native_original_geometry_private"}else{"native_style_not_maplibre_basic"}});}
  }
- if leaves.len()!=bindings["leaves"].as_object().context("missing old bindings")?.len(){return Ok(false)}
+ let old_leaves=bindings["leaves"].as_object().context("missing old bindings")?;
+ if leaves.is_empty()||leaves.len()>old_leaves.len(){return Ok(false)}
+ let used=leaves.values().map(|l|l.source_layer.as_str()).collect::<BTreeSet<_>>();
+ let retained_subset=groups.values().any(|g|!used.contains(g.name.as_str())||g.members.keys().any(|member|!leaves.values().any(|l|l.source_layer==g.name&&l.member.as_ref()==Some(member))));
+ // External field permissions can change independently of the source.
+ // Only retain unreferenced raw data in an attested managed generation.
+ if retained_subset&&!all_managed{return Ok(false)}
+ // Whole immutable public packets (or coalesced memberships) could still
+ // contain deleted layers. The native renderer binds only current leaves.
+ if retained_subset{unsupported.push(Issue{id:"project".into(),reason:"retained_native_only_subset"});}
  let req=Request{revision:rev.into(),cache_maxzoom:cap};
  let Some(allowance)=rebind_decoded_layer_allowance(source,all_managed)else{return Ok(false)};
- let bundle=generate(project,&req,source["source_id"].as_str().context("missing scope")?,data,&groups,&leaves,paint,&unsupported,&fidelity,source["cache_layout"]=="group_shards_v1",mask_profile,allowance)?;
+ let mut bundle=generate(project,&req,source["source_id"].as_str().context("missing scope")?,data,&groups,&leaves,paint,&unsupported,&fidelity,source["cache_layout"]=="group_shards_v1",mask_profile,allowance)?;
  if bundle.map!=map||bundle.manifest!=manifest{return Ok(false)}
+ if retained_subset{bundle.bindings["retained_native_subset"]=json!(true);}
  publish(project,&req,&bundle)?;
  ensure!(read_pointer(&pointer)?.as_deref()==Some(raw.as_slice()),"active pointer changed during paint rebind");
  active["style_revision"]=json!(rev);replace_pointer(&pointer,&serde_json::to_vec(&active)?)?;Ok(true)
