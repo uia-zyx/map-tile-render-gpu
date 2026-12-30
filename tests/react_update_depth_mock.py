@@ -67,4 +67,6 @@ if __name__=='__main__':
    subprocess.run(['node',str(ROOT/'tests/react_update_depth_browser_smoke.mjs'),base,str(out)],check=True,timeout=140)
    assert partial_count>0 and error_count>0 and fresh_count>0,(partial_count,error_count,fresh_count)
    print('UI stress: partial',partial_count,'HTTP500',error_count,'fresh retry',fresh_count)
-  finally:server.shutdown();worker.join(timeout=3)
+  finally:
+   print('UI stress totals: requests',cnt,'partial',partial_count,'HTTP500',error_count,'fresh',fresh_count,flush=True)
+   server.shutdown();worker.join(timeout=3)

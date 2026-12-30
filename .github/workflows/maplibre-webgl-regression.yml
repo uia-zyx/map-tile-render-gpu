@@ -1,0 +1,38 @@
+name: Focused MapLibre partial-render WebGL browser regression
+on:
+  push:
+    branches: ['validation/maplibre-webgl-*']
+    paths:
+      - 'tests/chromium_webgl.sh'
+      - 'tests/react_update_depth_browser_smoke.mjs'
+      - 'tests/react_update_depth_mock.py'
+      - 'web/src/components/map/MapCanvas.tsx'
+      - '.github/workflows/maplibre-webgl-regression.yml'
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - run: npm ci --prefix web && npm run build --prefix web
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libgl1-mesa-dri python3-pil
+      - name: Original Chromium launch diagnostic (comparison only)
+        continue-on-error: true
+        run: CHROME_PATH='' /usr/bin/python3 tests/react_update_depth_mock.py "$RUNNER_TEMP/unwrapped"
+      - name: Real WebGL2 MapLibre partial render and typed HTTP smoke
+        env:
+          CHROME_PATH: ${{ github.workspace }}/tests/chromium_webgl.sh
+        run: |
+          /usr/bin/python3 tests/react_update_depth_mock.py "$RUNNER_TEMP/wrapped"
+          /usr/bin/python3 tests/render_http_error_mock.py "$RUNNER_TEMP/wrapped"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: maplibre-webgl-partial-browser
+          path: |
+            ${{ runner.temp }}/wrapped/**
+            ${{ runner.temp }}/unwrapped/**
+          if-no-files-found: warn
