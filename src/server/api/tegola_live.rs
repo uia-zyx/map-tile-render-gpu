@@ -286,7 +286,7 @@ impl Runtime{
         // caller extents. Only ordinary internal composite viewport may split.
         if target.is_metatile()||bbox!=super::source_cache::saved_composite_bbox(style,target){return Ok(None);}
         if profile==NativeOverlayProfile::ExactPoint{
-            let padding=style.query_padding_for_zoom(target.z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING);
+            let padding=style.query_padding_for_zoom(target.z).max(memo.and_then(RequestMemo::circle_halo).unwrap_or(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING));
             let scene=self.exact_point_at(app,idx,target,style,padding,memo).await?.scene;
             // Composite already clears point paint from the base pass. All
             // marker and label candidates use this exact restored point scene,
@@ -343,13 +343,16 @@ struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLaye
 /// Per-composite shared parent decode/index; not a second disk cache. Dropping
 /// the request drops the source scene once no renderer retains it.
 pub(super) struct RequestMemo{
+    circle_halo:std::sync::OnceLock<f64>,
     parents:std::sync::Mutex<std::collections::HashMap<Tile,Arc<OnceCell<Arc<PreparedParent>>>>>,
     member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>,
 }
 impl Default for RequestMemo{
-    fn default()->Self{Self{parents:Default::default(),member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}}
+    fn default()->Self{Self{circle_halo:Default::default(),parents:Default::default(),member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}}
 }
 impl RequestMemo{
+    pub(super) fn set_circle_halo(&self,padding:f64){let _=self.circle_halo.set(padding);}
+    fn circle_halo(&self)->Option<f64>{self.circle_halo.get().copied()}
     fn slot(&self,anchor:Tile)->Result<Arc<OnceCell<Arc<PreparedParent>>>>{
         let mut parents=self.parents.lock().map_err(|_|anyhow::anyhow!("Tegola request anchor coordination unavailable"))?;
         if let Some(p)=parents.get(&anchor){return Ok(p.clone());}
