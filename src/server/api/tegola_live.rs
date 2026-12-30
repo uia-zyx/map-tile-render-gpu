@@ -297,9 +297,12 @@ impl Runtime{
     }
     async fn prepare(&self,app:&App,target:Tile,members:&RequestMemo,groups:Option<&BTreeSet<String>>)->Result<Arc<PreparedParent>>{
         let raw=self.acquire_selected(app,target,groups).await?;let anchor=raw.encoded().anchor;
+        self.prepare_parent(anchor,members,PreparedInput::Encoded(raw)).await
+    }
+    async fn prepare_parent(&self,anchor:Tile,members:&RequestMemo,input:PreparedInput)->Result<Arc<PreparedParent>>{
         let cache=self.cache.clone();let map=self.active.map.clone();
         let (layers,dense_decode_reservation)=tokio::task::spawn_blocking(move||->Result<_>{
-            let raw=raw.into_validated(&cache)?;let dense_decode_reservation=raw.decode_reservation();let mut result=BTreeMap::new();let mut index_bytes=0usize;
+            let raw=match input{PreparedInput::Encoded(raw)=>raw.into_validated(&cache)?,PreparedInput::Paged(raw)=>raw};let dense_decode_reservation=raw.decode_reservation();let mut result=BTreeMap::new();let mut index_bytes=0usize;
             for layer in raw.into_layers(){let name=layer.name().to_owned();let mut indices=BTreeMap::new();
                 // Index each validated membership once per physical source;
                 // subsequent native thematic paints clone only their rows.
@@ -318,6 +321,34 @@ impl Runtime{
             Ok((result,dense_decode_reservation))
         }).await??;
         Ok(Arc::new(PreparedParent{map,anchor,layers,_dense_decode_reservation:dense_decode_reservation,member_bytes:members.member_bytes.clone(),member_builds:members.member_builds.clone()}))
+    }
+    async fn prepare_paged(&self,app:&App,anchor:Tile,name:&str,bbox:[f64;4],memo:&RequestMemo)->Result<Arc<PreparedParent>>{
+        self.verify(app)?;
+        let raw=if super::admission::is_prefetch()||self.active.offline_only{
+            self.cache.read_ready_paged_group_async(anchor,name,bbox).await?.context("offline/speculative Tegola paged parent is not ready")?
+        }else{
+            #[cfg(target_os="linux")]
+            let raw=if std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1"){
+                let project=self.active.project.clone();let map=self.active.map.clone();let cap=self.cache.maxzoom();
+                let style_revision=self.active.style_revision.clone();let data_revision=self.active.data_revision.clone();
+                let dsn=app.layers.iter().find_map(|l|l.dsn.clone()).context("saved source unavailable")?;
+                self.cache.acquire_paged_group(anchor,name,bbox,move||async move{super::live_projects::tegola_compile::manager::ensure_active_worker(&project,&map,cap,&dsn,&style_revision,&data_revision).await}).await?
+            }else{self.cache.acquire_paged_group(anchor,name,bbox,||async{Ok(())}).await?};
+            #[cfg(all(unix,not(target_os="linux")))]
+            let raw=self.cache.acquire_paged_group(anchor,name,bbox,||async{Ok(())}).await?;
+            #[cfg(not(unix))]
+            let raw=self.cache.read_ready_paged_group_async(anchor,name,bbox).await?.context("Tegola paged producer requires Unix")?;
+            raw
+        };
+        self.verify(app)?;
+        self.prepare_parent(anchor,memo,PreparedInput::Paged(raw)).await
+    }
+    async fn page_parent(&self,app:&App,anchor:Tile,name:&str,bbox:[f64;4],memo:&RequestMemo)->Result<Arc<PreparedParent>>{
+        let slot=memo.slot_paged(anchor,name,bbox)?;
+        Ok(slot.get_or_try_init(||self.prepare_paged(app,anchor,name,bbox,memo)).await?.clone())
+    }
+    async fn paged_preferred(&self,anchor:Tile,target:Tile,name:&str)->Result<bool>{
+        Ok(self.cache.original_paged_source(name)&&((!self.active.offline_only&&!super::admission::is_prefetch()&&anchor.z<14&&target.z>anchor.z)||self.cache.has_ready_paged_parent_async(anchor,name).await?))
     }
     fn checked_source_anchor(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style)->Result<(&MvtLayerSpec,Tile)>{
         let spec=self.verify_style(app,idx,style)?;
@@ -365,7 +396,7 @@ impl Runtime{
     pub(super) async fn mask_source(&self,app:&App,idx:usize,target:Tile,src:&map_tile_render_gpu::spatial_mask::MaskSource,memo:Option<&RequestMemo>)->Result<Arc<Scene>>{
         self.verify(app)?;
         let (name,anchor)=self.mask_anchor(app,idx,target,src)?;
-        let scene=self.prepared_at(app,idx,name,anchor,memo).await?.scene;
+        let scene=self.prepared_at(app,idx,name,anchor,target,target.lonlat_bounds(src.padding(target.z)),memo).await?.scene;
         self.verify(app)?;Ok(scene)
     }
     fn exact_point_anchor(&self,idx:usize,target:Tile,padding:f64)->Result<Option<Tile>>{
@@ -408,7 +439,7 @@ impl Runtime{
         let kind=self.cache.specs().iter().find(|s|s.layer.name==spec.name).context("missing exact Point specification")?.geometry_kind;
         ensure!(self.cache.exact_point_source(&spec.name)&&point_coverage_contract(&app.layers[idx],style,kind,self.zoom_policies.contains_key(&idx),self.cache.maxzoom(),self.point_domains.get(&idx))==Ok(NativeOverlayProfile::ExactPoint),"Tegola exact Point overlay profile changed");
         let anchor=self.exact_point_anchor(idx,target,padding)?;
-        let result=if let Some(anchor)=anchor{self.prepared_at(app,idx,&spec.name,anchor,memo).await?}else{
+        let result=if let Some(anchor)=anchor{self.prepared_at(app,idx,&spec.name,anchor,target,target.lonlat_bounds(padding),memo).await?}else{
             // Exact attested source extent proves no points in this entire
             // candidate neighborhood. Do not fetch an unrelated cache key.
             let json=Arc::new(geojson::GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features:Vec::new(),foreign_members:None}));
@@ -428,7 +459,8 @@ impl Runtime{
             }
         }
         let (spec,anchor)=self.checked_source_anchor(app,idx,target,bbox,style)?;
-        let prepared=self.prepared_at(app,idx,&spec.name,anchor,memo).await?;
+        let needed=if self.cache.original_geometry_source(&spec.name).is_some(){original_request_bbox(target,bbox,style)}else{bbox};
+        let prepared=self.prepared_at(app,idx,&spec.name,anchor,target,needed,memo).await?;
         Ok(super::scene_cache::FetchedVector::prepared(prepared.scene,prepared.json))
     }
     /// Explicit composite-only split. A missing or invalid coverage key is a
@@ -452,47 +484,68 @@ impl Runtime{
         ensure!(!self.zoom_policies.contains_key(&idx)&&mvt_native_split_overlay_profile(style,kind,self.cache.is_measured(&spec.name))==Some(profile),"Tegola split overlay style/profile changed");
         let (base_anchor,label_anchor)=split_anchors(target,self.cache.maxzoom(),style)?;
         let local=RequestMemo::default();let memo=Some(memo.unwrap_or(&local));
-        let base=self.prepared_at(app,idx,&spec.name,base_anchor,memo).await?.scene;
+        let base=self.prepared_at(app,idx,&spec.name,base_anchor,target,target.lonlat_bounds(mvt_native_shared_base_style(style).query_padding_for_zoom(target.z)),memo).await?.scene;
         let overlay=match label_anchor{
-            Some(anchor) if anchor!=base_anchor=>Some(self.prepared_at(app,idx,&spec.name,anchor,memo).await?.scene),
+            Some(anchor) if anchor!=base_anchor=>Some(self.prepared_at(app,idx,&spec.name,anchor,target,bbox,memo).await?.scene),
             _=>None,
         };
         self.verify(app)?;
         Ok(Some((base,overlay)))
     }
-    async fn prepared_at(&self,app:&App,idx:usize,name:&str,anchor:Tile,memo:Option<&RequestMemo>)->Result<PreparedMember>{
-        self.prepared_at_inner(app,idx,name,anchor,memo).await.map_err(|e|CacheFault::at(e,"native_scene",Some(anchor),None))
+    async fn prepared_at(&self,app:&App,idx:usize,name:&str,anchor:Tile,target:Tile,bbox:[f64;4],memo:Option<&RequestMemo>)->Result<PreparedMember>{
+        self.prepared_at_inner(app,idx,name,anchor,target,bbox,memo).await.map_err(|e|CacheFault::at(e,"native_scene",Some(anchor),None))
     }
     // A selected aggregate is a batching optimization, not a second cache.
     // Retry only independently verified physical shards on size admission.
     // Authentication, source generation, coverage and corruption errors
     // must never be treated as a reason to split or ignore a source.
-    async fn prepare_native_groups(&self,app:&App,anchor:Tile,name:&str,memo:&RequestMemo)->Result<Arc<PreparedParent>>{
-        let planned=self.cache.group_shards_enabled().then(||memo.groups_for(anchor,name));
-        let one=||BTreeSet::from([name.to_owned()]);
-        if planned.as_ref().is_some_and(|g|g.len()>1){
-            if !memo.batch_overflowed(anchor)?{
-                let slot=memo.slot_groups(anchor,planned.as_ref())?;
-                let parent=slot.get_or_try_init(||async{
-                    if memo.batch_overflowed(anchor)?{anyhow::bail!("native_group_batch_split")}
-                    match self.prepare(app,anchor,memo,planned.as_ref()).await{
-                        Ok(v)=>Ok(v),
-                        Err(e)=>{if native_group_batch_budget(&e,anchor){memo.mark_batch_overflow(anchor)?;}Err(e)}
-                    }
-                }).await;
-                match parent{Ok(v)=>return Ok(v.clone()),Err(e) if memo.batch_overflowed(anchor)?&&(native_group_batch_budget(&e,anchor)||e.to_string()=="native_group_batch_split")=>{},Err(e)=>return Err(e)}
+    async fn prepare_native_groups(&self,app:&App,anchor:Tile,target:Tile,name:&str,bbox:[f64;4],memo:&RequestMemo)->Result<Arc<PreparedParent>>{
+        let capable=self.cache.original_paged_source(name);
+        let mut force_single=false;
+        if capable&&(memo.page_fallback(anchor,name)?||self.paged_preferred(anchor,target,name).await?){
+            match self.page_parent(app,anchor,name,bbox,memo).await{
+                Ok(parent)=>return Ok(parent),
+                Err(e) if page_fault(&e,anchor,"ordinary_group_parent_ready")=>force_single=true,
+                Err(e)=>return Err(e)
             }
-            let single=one();
-            return Ok(memo.slot_groups(anchor,Some(&single))?.get_or_try_init(||self.prepare(app,anchor,memo,Some(&single))).await?.clone());
         }
-        Ok(memo.slot_groups(anchor,planned.as_ref())?.get_or_try_init(||self.prepare(app,anchor,memo,planned.as_ref())).await?.clone())
+        let mut planned=self.cache.group_shards_enabled().then(||if force_single{BTreeSet::from([name.to_owned()])}else{memo.groups_for(anchor,name)});
+        if let Some(groups)=&mut planned{
+            let mut selected=BTreeSet::new();
+            for candidate in groups.iter(){if candidate==name||!(memo.page_fallback(anchor,candidate)?||self.paged_preferred(anchor,target,candidate).await?){selected.insert(candidate.clone());}}
+            *groups=selected;
+        }
+        if planned.as_ref().is_some_and(|g|g.len()>1)&&!memo.batch_overflowed(anchor)?{
+            let slot=memo.slot_groups(anchor,planned.as_ref())?;
+            let parent=slot.get_or_try_init(||async{
+                if memo.batch_overflowed(anchor)?{anyhow::bail!("native_group_batch_split")}
+                match self.prepare(app,anchor,memo,planned.as_ref()).await{
+                    Ok(v)=>Ok(v),
+                    Err(e)=>{if native_group_batch_budget(&e,anchor)||page_fault(&e,anchor,"original_page_parent_ready"){memo.mark_batch_overflow(anchor)?;}Err(e)}
+                }
+            }).await;
+            match parent{Ok(v)=>return Ok(v.clone()),Err(e) if memo.batch_overflowed(anchor)?&&(native_group_batch_budget(&e,anchor)||page_fault(&e,anchor,"original_page_parent_ready")||e.to_string()=="native_group_batch_split")=>{},Err(e)=>return Err(e)}
+        }
+        let single=planned.as_ref().map(|_|BTreeSet::from([name.to_owned()]));
+        let slot=memo.slot_groups(anchor,single.as_ref())?;
+        match slot.get_or_try_init(||async{
+            if capable&&!force_single&&memo.page_fallback(anchor,name)?{anyhow::bail!("native_single_page_split")}
+            match self.prepare(app,anchor,memo,single.as_ref()).await{
+                Ok(v)=>Ok(v),
+                Err(e)=>{if capable&&(native_single_page_budget(&e,anchor)||page_fault(&e,anchor,"original_page_parent_ready")){memo.mark_page_fallback(anchor,name)?;}Err(e)}
+            }
+        }).await{
+            Ok(v)=>Ok(v.clone()),
+            Err(e) if capable&&memo.page_fallback(anchor,name)?&&(native_single_page_budget(&e,anchor)||page_fault(&e,anchor,"original_page_parent_ready")||e.to_string()=="native_single_page_split")=>self.page_parent(app,anchor,name,bbox,memo).await,
+            Err(e)=>Err(e)
+        }
     }
-    async fn prepared_at_inner(&self,app:&App,idx:usize,name:&str,anchor:Tile,memo:Option<&RequestMemo>)->Result<PreparedMember>{
+    async fn prepared_at_inner(&self,app:&App,idx:usize,name:&str,anchor:Tile,target:Tile,bbox:[f64;4],memo:Option<&RequestMemo>)->Result<PreparedMember>{
         if let Some(mask)=self.cache.source_visibility(name,self.bindings.get(&idx).and_then(|b|b.member.as_deref()))?{
             ensure!(mask&(1u32<<anchor.z)!=0,"Tegola physical source visibility excludes overlay anchor; recompile required");
         }
         let local=RequestMemo::default();let memo=memo.unwrap_or(&local);
-        let parent=self.prepare_native_groups(app,anchor,name,memo).await?;
+        let parent=self.prepare_native_groups(app,anchor,target,name,bbox,memo).await?;
         ensure!(parent.map==self.active.map&&parent.anchor==anchor,"Tegola request attempted to reuse another anchor");
         let layer=parent.layers.get(name).context("Tegola decoded source layer absent")?;
         if let Some(member)=self.bindings.get(&idx).and_then(|leaf|leaf.member.as_deref()){
@@ -525,6 +578,11 @@ pub(in crate::server) fn native_group_batch_budget(error:&anyhow::Error,anchor:T
  let fault=CacheFault::from_error(error,"native_group_batch",Some(anchor));
  fault.class==CacheFaultClass::Budget&&matches!(fault.cause,"producer_compressed_bytes"|"producer_group_compressed_budget"|"producer_expanded_bytes"|"encoded_bytes"|"native_expanded_bytes"|"native_aggregate_bytes"|"native_feature_count"|"native_tag_count"|"native_command_count")
 }
+fn page_fault(error:&anyhow::Error,anchor:Tile,cause:&str)->bool{CacheFault::from_error(error,"native_page",Some(anchor)).cause==cause}
+pub(in crate::server) fn native_single_page_budget(error:&anyhow::Error,anchor:Tile)->bool{
+ native_group_batch_budget(error,anchor)||matches!(CacheFault::from_error(error,"native_page",Some(anchor)).cause,"native_layer_bytes"|"native_vertex_count")
+}
+enum PreparedInput{Encoded(TegolaProjectTile),Paged(map_tile_render_gpu::mvt_decode::ValidatedMvtTile)}
 struct PreparedMember{json:Arc<geojson::GeoJson>,scene:Arc<Scene>}
 struct PreparedLayer{json:Arc<geojson::GeoJson>,measures:Option<Arc<Vec<map_tile_render_gpu::mvt_decode::NativeLineMeasure>>>,scene:OnceCell<Arc<Scene>>,indices:BTreeMap<String,Arc<Vec<usize>>>,member_scenes:std::sync::Mutex<BTreeMap<String,Arc<OnceCell<PreparedMember>>>>}
 struct PreparedParent{map:String,anchor:Tile,layers:BTreeMap<String,PreparedLayer>,_dense_decode_reservation:Option<Arc<map_tile_render_gpu::mvt_decode::ProjectDecodeReservation>>,member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>}
@@ -534,29 +592,36 @@ pub(super) struct RequestMemo{
     circle_halo:std::sync::OnceLock<f64>,
     planned_groups:std::sync::OnceLock<HashMap<Tile,BTreeSet<String>>>,
     batch_overflow:std::sync::Mutex<std::collections::HashSet<Tile>>,
-    parents:std::sync::Mutex<std::collections::HashMap<(Tile,Vec<String>),Arc<OnceCell<Arc<PreparedParent>>>>>,
+    paged_fallbacks:std::sync::Mutex<std::collections::HashSet<(Tile,String)>>,
+    parents:std::sync::Mutex<std::collections::HashMap<(Tile,Vec<String>,Option<[u64;4]>),Arc<OnceCell<Arc<PreparedParent>>>>>,
     member_bytes:Arc<std::sync::atomic::AtomicUsize>,member_builds:Arc<tokio::sync::Semaphore>,
 }
 impl Default for RequestMemo{
-    fn default()->Self{Self{circle_halo:Default::default(),planned_groups:Default::default(),batch_overflow:Default::default(),parents:Default::default(),member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}}
+    fn default()->Self{Self{circle_halo:Default::default(),planned_groups:Default::default(),batch_overflow:Default::default(),paged_fallbacks:Default::default(),parents:Default::default(),member_bytes:Arc::new(std::sync::atomic::AtomicUsize::new(0)),member_builds:Arc::new(tokio::sync::Semaphore::new(2))}}
 }
 impl RequestMemo{
     pub(super) fn set_circle_halo(&self,padding:f64){let _=self.circle_halo.set(padding);}
     fn circle_halo(&self)->Option<f64>{self.circle_halo.get().copied()}
     fn batch_overflowed(&self,anchor:Tile)->Result<bool>{Ok(self.batch_overflow.lock().map_err(|_|anyhow::anyhow!("Tegola request batch coordination unavailable"))?.contains(&anchor))}
     fn mark_batch_overflow(&self,anchor:Tile)->Result<()>{self.batch_overflow.lock().map_err(|_|anyhow::anyhow!("Tegola request batch coordination unavailable"))?.insert(anchor);Ok(())}
+    fn page_fallback(&self,anchor:Tile,name:&str)->Result<bool>{Ok(self.paged_fallbacks.lock().map_err(|_|anyhow::anyhow!("Tegola page coordination unavailable"))?.contains(&(anchor,name.to_owned())))}
+    fn mark_page_fallback(&self,anchor:Tile,name:&str)->Result<()>{self.paged_fallbacks.lock().map_err(|_|anyhow::anyhow!("Tegola page coordination unavailable"))?.insert((anchor,name.to_owned()));Ok(())}
     fn groups_for(&self,anchor:Tile,name:&str)->BTreeSet<String>{
         self.planned_groups.get().and_then(|v|v.get(&anchor)).filter(|g|g.contains(name)).cloned().unwrap_or_else(||BTreeSet::from([name.to_owned()]))
     }
     fn slot(&self,anchor:Tile)->Result<Arc<OnceCell<Arc<PreparedParent>>>>{self.slot_groups(anchor,None)}
     fn slot_groups(&self,anchor:Tile,groups:Option<&BTreeSet<String>>)->Result<Arc<OnceCell<Arc<PreparedParent>>>>{
+        self.slot_key(anchor,groups.map(|v|v.iter().cloned().collect()).unwrap_or_default(),None)
+    }
+    fn slot_paged(&self,anchor:Tile,name:&str,bbox:[f64;4])->Result<Arc<OnceCell<Arc<PreparedParent>>>>{self.slot_key(anchor,vec![name.to_owned()],Some(bbox.map(f64::to_bits)))}
+    fn slot_key(&self,anchor:Tile,groups:Vec<String>,bbox:Option<[u64;4]>)->Result<Arc<OnceCell<Arc<PreparedParent>>>>{
         let mut parents=self.parents.lock().map_err(|_|anyhow::anyhow!("Tegola request anchor coordination unavailable"))?;
-        let key=(anchor,groups.map(|v|v.iter().cloned().collect()).unwrap_or_default());
+        let key=(anchor,groups,bbox);
         if let Some(p)=parents.get(&key){return Ok(p.clone());}
         // One detailed geometry key, plus at most two overlay halo tiers.
         // Each parent already has independent strict decode and scene budgets.
-        let existing_anchor=parents.keys().any(|(tile,_)|*tile==anchor);
-        let anchors=parents.keys().map(|(tile,_)|*tile).collect::<std::collections::HashSet<_>>();
+        let existing_anchor=parents.keys().any(|(tile,_,_)|*tile==anchor);
+        let anchors=parents.keys().map(|(tile,_,_)|*tile).collect::<std::collections::HashSet<_>>();
         ensure!((existing_anchor||anchors.len()<3)&&parents.len()<75,"Tegola request physical anchor budget exceeded");
         let p=Arc::new(OnceCell::new());parents.insert(key,p.clone());Ok(p)
     }

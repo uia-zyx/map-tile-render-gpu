@@ -35,7 +35,7 @@ struct Issue {id:String,reason:&'static str}
 #[derive(Clone,Debug,Serialize)]
 struct Leaf {source_layer:String,source_identity:String,filter_identity:String,#[serde(skip_serializing_if="Option::is_none")] member:Option<String>,#[serde(skip_serializing_if="Option::is_none")] overlay_profile:Option<NativeOverlayProfile>}
 #[derive(Clone,PartialEq)]
-struct Group {id:String,name:String,sql:String,geometry_type:String,fields:BTreeMap<String,String>,filter:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool,exact_points:bool,point_domain:Option<PointDomain>,visibility:BTreeMap<String,u32>,original_geometry_type:Option<String>,original_geometry_max_bytes:Option<usize>}
+struct Group {id:String,name:String,sql:String,geometry_type:String,fields:BTreeMap<String,String>,filter:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool,exact_points:bool,point_domain:Option<PointDomain>,visibility:BTreeMap<String,u32>,original_geometry_type:Option<String>,original_geometry_max_bytes:Option<usize>,original_page_sql:Option<String>}
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct SourceZoomPolicy {rules:Vec<SourceZoomRule>}
@@ -345,6 +345,7 @@ fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,
   sql=measured_sql::measured_line_sql(&table,&g,&format!("{g} && b.frame AND ST_Intersects({g},b.frame)"),&measured_fields,pred.as_deref(),"t.\"id\"");
   fields.insert(NATIVE_MEASURE_FIELD.into(),"String".into());geometry_type="LineString".into();
  }
+ let mut original_page_sql=None;
  let original_geometry_type=if original{
   ensure!(matches!(native_kind(&geometry_type),MvtGeometryKind::Line|MvtGeometryKind::Polygon),"original geometry kind unsupported");
   let mut conditions=Vec::new();if let Some(filter)=&f{conditions.push(predicate(filter,m)?);}if let Some(where_)=&member_where{conditions.push(where_.clone());}
@@ -356,6 +357,7 @@ fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,
   }
   let combined=(!conditions.is_empty()).then(||conditions.join(" AND "));
   sql=if source_zoom_policy.is_some(){original_sql::original_geometry_sql_profile(&table,&g,&projected,&measured_fields,combined.as_deref(),ORIGINAL_WKB_MAX_BYTES,SCHEDULED_ORIGINAL_HALO_PX)}else{original_sql::original_geometry_sql(&table,&g,&measured_fields,combined.as_deref(),ORIGINAL_WKB_MAX_BYTES)};
+  original_page_sql=Some(original_sql::original_page_sql(&table,&g,&projected,&measured_fields,combined.as_deref(),ORIGINAL_WKB_MAX_BYTES,if source_zoom_policy.is_some(){SCHEDULED_ORIGINAL_HALO_PX}else{64}));
   fields.insert(ORIGINAL_FIELD.into(),"String".into());
   Some(std::mem::replace(&mut geometry_type,"Point".into()))
  }else{None};
@@ -365,10 +367,10 @@ fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,
  if let Some(p)=&projection{identity["native_projection"]=serde_json::to_value(p)?;}if let Some(p)=&source_zoom_policy{identity["source_zoom_policy"]=serde_json::to_value(p)?;}if !members.is_empty(){identity["members"]=serde_json::to_value(&members)?;}
  if !visibility.is_empty(){identity["source_visibility"]=json!(visibility);}
  if measured{identity["native_line_measures"]=json!(true);identity["native_line_measure_encoding"]=json!("rmsm1");}
- if let Some(kind)=&original_geometry_type{identity["native_original_wkb_encoding"]=json!("rmsw1");identity["original_geometry_type"]=json!(kind);identity["native_original_wkb_max_bytes"]=json!(ORIGINAL_WKB_MAX_BYTES);}
+ if let Some(kind)=&original_geometry_type{identity["native_original_wkb_encoding"]=json!("rmsw1");identity["original_geometry_type"]=json!(kind);identity["native_original_wkb_max_bytes"]=json!(ORIGINAL_WKB_MAX_BYTES);if let Some(page)=&original_page_sql{identity["native_original_page_profile"]=json!("rms-pages-v1");identity["native_original_page_sql"]=json!(page);}}
  if exact_points{identity["native_point_coordinates"]=json!(NATIVE_POINT_COORDINATE_ENCODING);if let Some(domain)=&point_domain{identity["native_point_domain"]=json!(domain);}}
  let id=format!("q_{}",&digest(&identity)?[..24]);let name=format!("l_{}",hex(id.as_bytes()));
- Ok(Group{id,name,sql,geometry_type,fields,filter:f,projection,source_zoom_policy,members,measured,exact_points,point_domain,visibility,original_geometry_type,original_geometry_max_bytes:original.then_some(ORIGINAL_WKB_MAX_BYTES)})
+ Ok(Group{id,name,sql,geometry_type,fields,filter:f,projection,source_zoom_policy,members,measured,exact_points,point_domain,visibility,original_geometry_type,original_geometry_max_bytes:original.then_some(ORIGINAL_WKB_MAX_BYTES),original_page_sql})
 }
 fn external_revisions()->Result<BTreeMap<String,String>>{
  let raw=std::env::var("MAP_TEGOLA_EXTERNAL_REVISIONS_JSON").unwrap_or_else(|_|"{}".into());ensure!(raw.len()<=16*1024,"revision policy too large");
@@ -444,7 +446,7 @@ fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTre
  ensure!(matches!(decoded_layer_allowance,LEGACY_DECODED_LAYER_BYTES|MANAGED_DECODED_LAYER_BYTES),"invalid generation decoded layer allowance");
  ensure!(groups.values().all(|g|g.original_geometry_max_bytes.is_none_or(|n|g.original_geometry_type.is_some()&&n==ORIGINAL_WKB_MAX_BYTES&&decoded_layer_allowance==MANAGED_DECODED_LAYER_BYTES)),"invalid original geometry feature admission");
  let cap=req.cache_maxzoom;
- let layers=groups.values().map(|g|{let mut layer=json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter});if let Some(p)=&g.projection{layer["native_projection"]=json!(p);}if let Some(p)=&g.source_zoom_policy{layer["source_zoom_policy"]=json!(p);}if !g.members.is_empty(){layer["members"]=json!(g.members);}if !g.visibility.is_empty(){layer["source_visibility"]=json!(g.visibility);}if let Some(kind)=&g.original_geometry_type{layer["native_original_wkb_encoding"]=json!("rmsw1");layer["original_geometry_type"]=json!(kind);if let Some(max)=g.original_geometry_max_bytes{layer["native_original_wkb_max_bytes"]=json!(max);}}if g.measured{layer["native_line_measures"]=json!(true);layer["native_line_measure_encoding"]=json!("rmsm1");}if g.exact_points{layer["native_point_coordinates"]=json!(NATIVE_POINT_COORDINATE_ENCODING);if let Some(domain)=&g.point_domain{layer["native_point_domain"]=json!(domain);}}layer}).collect::<Vec<_>>();
+ let layers=groups.values().map(|g|{let mut layer=json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter});if let Some(p)=&g.projection{layer["native_projection"]=json!(p);}if let Some(p)=&g.source_zoom_policy{layer["source_zoom_policy"]=json!(p);}if !g.members.is_empty(){layer["members"]=json!(g.members);}if !g.visibility.is_empty(){layer["source_visibility"]=json!(g.visibility);}if let Some(kind)=&g.original_geometry_type{layer["native_original_wkb_encoding"]=json!("rmsw1");layer["original_geometry_type"]=json!(kind);if let Some(max)=g.original_geometry_max_bytes{layer["native_original_wkb_max_bytes"]=json!(max);}if let Some(page)=&g.original_page_sql{layer["native_original_page_profile"]=json!("rms-pages-v1");layer["native_original_page_sql"]=json!(page);}}if g.measured{layer["native_line_measures"]=json!(true);layer["native_line_measure_encoding"]=json!("rmsm1");}if g.exact_points{layer["native_point_coordinates"]=json!(NATIVE_POINT_COORDINATE_ENCODING);if let Some(domain)=&g.point_domain{layer["native_point_domain"]=json!(domain);}}layer}).collect::<Vec<_>>();
  let mut source=json!({"project":project,"source_id":scope,"data_revision":data_revision,"cap":cap,"layers":layers,"validation_profile":"rust-native-mvt-v1","anchor_policy":{"logical_region_zoom":14,"physical_maxzoom":cap,"addressing":"sparse_actual_xyz"},
    "consumer_limits":{"compressed_bytes":2097152,"expanded_bytes":8388608,"features":20000,"vertices_per_layer":250000,"command_varints":750000,"tags":500000,"decoded_layer_bytes":decoded_layer_allowance,"decoded_project_bytes":33554432}});
  if group_shards{source["cache_layout"]=json!("group_shards_v1");}
