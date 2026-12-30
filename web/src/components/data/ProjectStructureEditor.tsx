@@ -17,7 +17,7 @@ import {normalizeStyle} from '../../domain';
 import {ProjectVisibilityOptions} from '../styles/ProjectVisibilityOptions';
 import type {VisibilityPatch} from '../../domain/style/visibilityDomain';
 import {moveProjectSibling} from '../../domain/project/projectDomain';
-import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,bindingFor,querySourceForParent,queryGroupTreeError,removeNode,duplicateNode,newNodeId,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,effectiveZoomRange,effectiveScaleRange,configuredLayer,assetKind,assetTitle,isDemPath,projectLayerIsHillshade,uploadLimit,suggestedSourceId,DATASET_FORMATS,isGeoPackage,parseGeoPackageCatalog,type GeoPackageCatalog,type UploadedAsset,type ActiveInputs,type AssetRef} from '../../domain/project/projectEditDomain';
+import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,bindingFor,querySourceForParent,queryGroupTreeError,removeNode,duplicateNode,newNodeId,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,effectiveZoomRange,effectiveScaleRange,configuredLayer,assetKind,assetTitle,isDemPath,projectLayerIsHillshade,uploadLimit,suggestedSourceId,DATASET_FORMATS,isGeoPackage,requiresVectorLayer,parseGeoPackageCatalog,type GeoPackageCatalog,type UploadedAsset,type ActiveInputs,type AssetRef} from '../../domain/project/projectEditDomain';
 import type {ProjectDraft,ProjectNode,ProjectSource,Style} from '../../domain/types';
 export type StructureIntent={kind:'group'|'layer';parent:string|null}|{kind:'edit';id:string;focus?:'filter'|'properties'};
 type Props={connectionPick?:{kind:'catalog'|'configured';choice:string;table?:string}|null;onPickConsumed?:()=>void;onVectorOptimize?:(sourceId:string)=>void;onOpenLayer?:(layerId:string)=>void;prefix:string;zoom:number;initial:ProjectDraft;mode:'data'|'node';intent?:StructureIntent;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>;onDirty?:(dirty:boolean)=>void};
@@ -28,7 +28,9 @@ export function ProjectStructureEditor(p:Props){
  const [sourceKind,setSourceKind]=useState<ProjectSource['kind']>('configured'),[sourceId,setSourceId]=useState(''),[choice,setChoice]=useState(''),[table,setTable]=useState(''),[nodeKind]=useState<ProjectNode['kind']>(p.intent?.kind==='group'?'group':'layer'),[nodeTitle,setNodeTitle]=useState(''),[nodeSource,setNodeSource]=useState(''),[parent,setParent]=useState(p.intent&&p.intent.kind!=='edit'?p.intent.parent??'':''),[selected]=useState(p.intent?.kind==='edit'?p.intent.id:'');
  const [uploadFile,setUploadFile]=useState<File|null>(null),[uploadBusy,setUploadBusy]=useState(false),[uploadMessage,setUploadMessage]=useState<UploadedAsset|null>(null),[uploadError,setUploadError]=useState(''),fileInput=useRef<HTMLInputElement>(null);
  const [gpkgCatalog,setGpkgCatalog]=useState<GeoPackageCatalog|null>(null),[gpkgLayer,setGpkgLayer]=useState('');
- const gpkg=!!uploadFile&&isGeoPackage(uploadFile.name);
+ const gpkg=!!uploadFile&&requiresVectorLayer(uploadFile.name);
+ const [vectorFieldSearch,setVectorFieldSearch]=useState('');
+ const inspectedFields=gpkgCatalog?.layers.find(l=>l.name===gpkgLayer)?.fields??[];
  const validUpload=!!uploadFile&&uploadFile.size>0&&uploadFile.size<=uploadLimit(uploadFile.name);
  const [sourceSearch,setSourceSearch]=useState(''),[sourcePage,setSourcePage]=useState(0),[filePage,setFilePage]=useState(0);
  const [dataSource,setDataSource]=useState(''),sourceAliasInput=useRef<HTMLInputElement>(null),sourcePicker=useRef<HTMLSelectElement>(null),[sourceNotice,setSourceNotice]=useState('');
@@ -92,18 +94,18 @@ export function ProjectStructureEditor(p:Props){
  const inherited:Array<{title:string;filter:unknown}>=[];for(let parentId=current?.parent;parentId;){const ancestor=flat.find(f=>f.node.id===parentId);if(!ancestor)break;if(ancestor.node.filter!=null)inherited.unshift({title:ancestor.node.title,filter:ancestor.node.filter});parentId=ancestor.parent;}
 
  function uploadIssue(status:number){
-  const messages:Record<number,string>={400:"Файл не прошёл проверку. Проверьте выбранный слой, геометрию, координатную систему, каналы и размеры снимка.",404:"Проект не найден.",408:"Время загрузки истекло.",409:"Достигнут лимит файлов проекта или обнаружен конфликт. Данные не перезаписаны.",413:"Файл слишком большой.",415:"Допустимы GeoJSON, вектор GeoPackage, GeoTIFF и растровый MBTiles.",429:"Импорт занят. Повторите позже."};
+  const messages:Record<number,string>={400:"Файл не прошёл проверку. Проверьте выбранный слой, геометрию, координатную систему, каналы и размеры снимка.",404:"Проект не найден.",408:"Время загрузки истекло.",409:"Достигнут лимит файлов проекта или обнаружен конфликт. Данные не перезаписаны.",413:"Файл слишком большой.",415:"Допустимы GeoJSON, GeoPackage, Shapefile ZIP, FlatGeobuf, GeoTIFF и растровый MBTiles.",429:"Импорт занят. Повторите позже."};
   return messages[status]??("Не удалось загрузить файл · HTTP "+status);
  }
  async function inspectGeoPackage(){
   if(!uploadFile||!gpkg||!validUpload||uploadBusy)return;
-  setUploadBusy(true);setUploadError('');setUploadMessage(null);setGpkgCatalog(null);setGpkgLayer('');
+  setUploadBusy(true);setUploadError('');setUploadMessage(null);setGpkgCatalog(null);setGpkgLayer('');setVectorFieldSearch('');
   try{
    const res=await fetch(p.prefix+'/assets/inspect?name='+encodeURIComponent(uploadFile.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:uploadFile});
    if(!res.ok)throw Error(uploadIssue(res.status));
    const catalog=parseGeoPackageCatalog(await res.json());setGpkgCatalog(catalog);
    setGpkgLayer(catalog.layers.length===1?catalog.layers[0].name:'');
-  }catch(e){setUploadError(e instanceof Error?e.message:"Не удалось определить слои GeoPackage");}
+  }catch(e){setUploadError(e instanceof Error?e.message:"Не удалось определить векторные слои");}
   finally{setUploadBusy(false);}
  }
  async function uploadDataset(){
@@ -224,11 +226,13 @@ export function ProjectStructureEditor(p:Props){
       {assets.length?<div className="data-file-list">{assets.slice(currentFilePage*pageSize,(currentFilePage+1)*pageSize).map(a=><div key={a.path} className="structure-row data-file-row"><File size={17}/><div><strong>{a.path.split('/').pop()}</strong><small>{assetTitle(a)}</small></div><button type="button" className="secondary" disabled={busy||uploadBusy} onClick={()=>chooseAsset(a.path)}>{t("Выбрать файл")}</button></div>)}</div>:<p className="data-empty muted">{t("Нет загруженных файлов")}</p>}
       {pagination(currentFilePage,filePages,setFilePage,t("Страницы файлов"))}
             <div className="data-upload-form"><h3><Upload size={15}/> {t("Загрузить файл в библиотеку")}</h3>
-       <details className="compact-upload-help"><summary>{t("Поддерживаемые форматы")}</summary><p className="small muted">{t("GeoJSON ≤ 8 МБ; GPKG (один слой), GeoTIFF, растровый MBTiles ≤ 32 МБ. MBTiles: PNG/JPEG, TMS, 256 px, ≤ 4096 тайлов.")}</p><p className="small muted">{t("Векторный MBTiles: настроенный источник сервера.")}</p><p className="small muted">{t("Файлы сохраняются сразу; подключения — после сохранения.")}</p></details>
-       <label className="field">{t("Файл")}<input ref={fileInput} aria-label={t("Файл данных проекта")} type="file" accept={DATASET_FORMATS} disabled={uploadBusy} onChange={e=>{setUploadFile(e.target.files?.[0]??null);setGpkgCatalog(null);setGpkgLayer('');setUploadError('');setUploadMessage(null);}}/></label>
-       {gpkg&&!gpkgCatalog?<button className="secondary wide" disabled={uploadBusy||!validUpload} onClick={()=>void inspectGeoPackage()}>{uploadBusy?t("Проверяем GeoPackage…"):t("Найти векторные слои")}</button>:<>
-       {gpkg&&gpkgCatalog&&<><label className="field">{t("Векторный слой GeoPackage")}<select aria-label={t("Векторный слой GeoPackage")} value={gpkgLayer} disabled={uploadBusy} onChange={e=>{setGpkgLayer(e.target.value);setUploadError('');setUploadMessage(null);}}><option value="">{t("Выберите слой")}</option>{gpkgCatalog.layers.map(l=><option key={l.name} value={l.name}>{l.name} · {l.geometry_type} · EPSG:{l.source_epsg}</option>)}</select></label>
-       <p className="small muted">{t("Выбранный слой преобразуется в WGS84 GeoJSON (до 8 МБ). Исходный контейнер не сохраняется.")} {gpkgCatalog.unsupported_layers>0?t("Недоступно слоёв: {count}.",{count:gpkgCatalog.unsupported_layers}):''}</p></>}
+       <details className="compact-upload-help"><summary>{t("Поддерживаемые форматы")}</summary><p className="small muted">{t("GeoJSON ≤ 8 МБ; GPKG, Shapefile ZIP, FlatGeobuf (один слой), GeoTIFF и растровый MBTiles ≤ 32 МБ.")}</p><p className="small muted">{t("Векторный MBTiles: настроенный источник сервера.")}</p><p className="small muted">{t("Файлы сохраняются сразу; подключения — после сохранения.")}</p></details>
+       <label className="field">{t("Файл")}<input ref={fileInput} aria-label={t("Файл данных проекта")} type="file" accept={DATASET_FORMATS} disabled={uploadBusy} onChange={e=>{setUploadFile(e.target.files?.[0]??null);setGpkgCatalog(null);setGpkgLayer('');setVectorFieldSearch('');setUploadError('');setUploadMessage(null);}}/></label>
+       {gpkg&&!gpkgCatalog?<button className="secondary wide" disabled={uploadBusy||!validUpload} onClick={()=>void inspectGeoPackage()}>{uploadBusy?t("Проверяем векторный файл…"):t("Найти векторные слои")}</button>:<>
+       {gpkg&&gpkgCatalog&&<><label className="field">{t(uploadFile&&isGeoPackage(uploadFile.name)?"Векторный слой GeoPackage":"Векторный слой")}<select aria-label={t(uploadFile&&isGeoPackage(uploadFile.name)?"Векторный слой GeoPackage":"Векторный слой")} value={gpkgLayer} disabled={uploadBusy} onChange={e=>{setGpkgLayer(e.target.value);setUploadError('');setUploadMessage(null);}}><option value="">{t("Выберите слой")}</option>{gpkgCatalog.layers.map(l=><option key={l.name} value={l.name}>{l.name} · {l.geometry_type} · EPSG:{l.source_epsg}</option>)}</select></label>
+       {!!inspectedFields.length&&<details><summary>{t("Поля слоя")} · {inspectedFields.length}</summary><label className="field">{t("Поиск полей")}<input value={vectorFieldSearch} onChange={e=>setVectorFieldSearch(e.target.value)} aria-label={t("Поиск полей")}/></label>
+       <ul className="small">{inspectedFields.filter(f=>f.name.toLocaleLowerCase().includes(vectorFieldSearch.toLocaleLowerCase())).map(f=><li key={f.name}><code>{f.name}</code> · {f.native_type}{f.nullable?' · NULL':''}</li>)}</ul></details>}
+       <p className="small muted">{t("Выбранный слой преобразуется в WGS84 GeoJSON (до 8 МБ). Исходный контейнер не сохраняется. Для Tegola подключите импортированный PostGIS-источник.")} {gpkgCatalog.unsupported_layers>0?t("Недоступно слоёв: {count}.",{count:gpkgCatalog.unsupported_layers}):''}</p></>}
        <button className="secondary wide" disabled={!validUpload||uploadBusy||gpkg&&!gpkgLayer} onClick={()=>void uploadDataset()}>{uploadBusy?t("Проверяем и загружаем…"):t("Загрузить в библиотеку")}</button></>}
        {uploadFile&&(!uploadLimit(uploadFile.name)||uploadFile.size>uploadLimit(uploadFile.name)||!uploadFile.size)&&<p className="small warning-text">{t("Файл не соответствует допустимому формату или размеру.")}</p>}
        {uploadMessage&&<p role="status" className="small muted">{t(uploadMessage.created?"Файл сохранён. ":"Файл уже есть в библиотеке. ")}{uploadMessage.metadata.kind==="vector"?uploadMessage.metadata.feature_count+t(" объектов · ")+uploadMessage.metadata.geometry_type:uploadMessage.metadata.kind==="raster_tiles"?uploadMessage.metadata.tile_count+t(" тайлов · ")+'z'+uploadMessage.metadata.min_zoom+'–'+uploadMessage.metadata.max_zoom:uploadMessage.metadata.width+" × "+uploadMessage.metadata.height+t(" пикселей")}{uploadMessage.metadata.kind==="vector"&&uploadMessage.metadata.imported_from&&<> · {uploadMessage.metadata.imported_from.layer} · {uploadMessage.metadata.imported_from.source_crs} → EPSG:4326</>}</p>}

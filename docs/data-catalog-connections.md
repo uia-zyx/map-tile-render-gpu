@@ -73,6 +73,8 @@ Data → Add data → Upload file to library:
   to 32 MiB. Inspect first, choose a layer with declared EPSG, then import.
   A multi-layer container can be used repeatedly, one selected layer each
   time. Raster/tile and nonvector GeoPackage tables are not imported.
+- Shapefile ZIP: one or more flat layer sets (.shp, .shx, .dbf, .prj, optional .cpg), one selected layer per import, archive and aggregate expanded size up to 32 MiB. No paths, links, duplicate aliases, encryption, or auxiliary formats. A recognized EPSG CRS and declared 2D geometry are required.
+- FlatGeobuf (.fgb): one selected local vector layer, declared 2D geometry, recognized EPSG, up to 32 MiB. The same 8 MiB normalized and geometry limits apply.
 - Georeferenced 8-bit GeoTIFF: up to 32 MiB. Unreferenced PNG/JPEG cannot
   be positioned automatically or given invented coordinates; first
   georeference the imagery as a real GeoTIFF.
@@ -100,3 +102,5 @@ database fixture runs two independent PostGIS instances, missing and
 unavailable aliases, a missing table, and actual native map XYZ/WMS
 composition with distinct data from both databases plus the selected
 GeoPackage vector.
+
+The file inspection catalog now exposes declared field names, native types and nullable flags, without any feature-row scan. The Data upload dialog offers a searchable list of the selected layer's fields. Local file upload is the existing native GeoJSON path; it is not automatically a Tegola data provider. To render it through Tegola, register it in the authorized PostGIS catalog (see the operator import guide when configured).

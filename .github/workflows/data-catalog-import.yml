@@ -16,6 +16,8 @@ on:
       - 'src/project/project_upload.rs'
       - 'src/project/gpkg_inspect.py'
       - 'src/project/gpkg_convert.py'
+      - 'src/project/vector_file.py'
+      - 'tests/project_vector_file_upload_smoke.py'
       - 'src/project/mbtiles_normalize.py'
       - 'tests/project_mbtiles_upload_smoke.py'
       - 'web/src/components/data/ConnectionsPanel.tsx'
@@ -39,6 +41,8 @@ on:
       - 'src/project/project_upload.rs'
       - 'src/project/gpkg_inspect.py'
       - 'src/project/gpkg_convert.py'
+      - 'src/project/vector_file.py'
+      - 'tests/project_vector_file_upload_smoke.py'
       - 'src/project/mbtiles_normalize.py'
       - 'tests/project_mbtiles_upload_smoke.py'
       - 'web/src/components/data/ConnectionsPanel.tsx'
@@ -61,6 +65,9 @@ jobs:
       - name: Actual Debian GeoPackage isolated conversion, malicious inputs, limits, restart
         run: |
           docker run --rm --network none -v "$PWD/tests/project_gpkg_upload_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py /usr/local/bin/map-tile-render-gpu
+      - name: Actual Shapefile ZIP and FlatGeobuf import with field discovery and archive refusals
+        run: |
+          docker run --rm --network none -v "$PWD/tests/project_vector_file_upload_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py /usr/local/bin/map-tile-render-gpu
       - name: Actual Debian raster MBTiles import and native PNG/WMS
         run: |
           docker run --rm --network none -v "$PWD/tests/project_mbtiles_upload_smoke.py:/proof.py:ro" --entrypoint /usr/bin/python3 map-data-catalog-ci /proof.py /usr/local/bin/map-tile-render-gpu

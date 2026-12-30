@@ -1,4 +1,12 @@
 export default {
+ "GeoJSON ≤ 8 МБ; GPKG, Shapefile ZIP, FlatGeobuf (один слой), GeoTIFF и растровый MBTiles ≤ 32 МБ.":"GeoJSON ≤ 8 MB; GPKG, Shapefile ZIP, FlatGeobuf (one layer), GeoTIFF and raster MBTiles ≤ 32 MB.",
+ "Проверяем векторный файл…":"Checking vector file…",
+ "Векторный слой":"Vector layer",
+ "Поля слоя":"Layer fields",
+ "Поиск полей":"Find fields",
+ "Не удалось определить векторные слои":"Could not identify vector layers",
+ "Допустимы GeoJSON, GeoPackage, Shapefile ZIP, FlatGeobuf, GeoTIFF и растровый MBTiles.":"GeoJSON, GeoPackage, Shapefile ZIP, FlatGeobuf, GeoTIFF and raster MBTiles are supported.",
+ "Выбранный слой преобразуется в WGS84 GeoJSON (до 8 МБ). Исходный контейнер не сохраняется. Для Tegola подключите импортированный PostGIS-источник.":"The selected layer is converted to WGS84 GeoJSON (up to 8 MB). The original container is not saved. Connect an imported PostGIS source for Tegola.",
  "Растровые тайлы":"Raster tiles",
  " тайлов · ":" tiles · ",
 

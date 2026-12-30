@@ -1273,7 +1273,7 @@ fn upload_format(name: &str) -> std::result::Result<crate::project_upload::Forma
     crate::project_upload::Format::from_name(name).map_err(|_| {
         ApiError(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "supported files: .geojson, .gpkg vector, georeferenced .tif/.tiff and raster .mbtiles",
+            "supported files: .geojson, .gpkg vector, zipped .shp (.zip), .fgb, georeferenced .tif/.tiff and raster .mbtiles",
         )
     })
 }
@@ -1321,10 +1321,10 @@ async fn inspect_dataset(
     use crate::project_upload::{self, Format};
     require_active(&s, &key).await?;
     let format = upload_format(&query.name)?;
-    if format != Format::Geopackage || query.layer.is_some() {
+    if !format.requires_vector_layer() || query.layer.is_some() {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            "inspect a vector GeoPackage before selecting a layer",
+            "inspect a vector container before selecting a layer",
         ));
     }
     let _permit = s
@@ -1334,7 +1334,7 @@ async fn inspect_dataset(
         .try_acquire_owned()
         .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "dataset import busy"))?;
     let data = dataset_body(req, format.limit()).await?;
-    let catalog = project_upload::inspect_gpkg(&data)
+    let catalog = project_upload::inspect_vector(format, &data)
         .await
         .map_err(dataset_error)?;
     Ok(Json(
@@ -1350,10 +1350,10 @@ async fn upload_dataset(
     use crate::project_upload::{self, Format};
     require_active(&s, &key).await?;
     let format = upload_format(&query.name)?;
-    if (format == Format::Geopackage) != query.layer.is_some() {
+    if format.requires_vector_layer() != query.layer.is_some() {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            "select exactly one layer for GeoPackage only",
+            "select exactly one layer for the inspected vector container",
         ));
     }
     let _permit = s

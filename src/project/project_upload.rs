@@ -40,6 +40,8 @@ pub(crate) enum Format {
     Geojson,
     Geotiff,
     Geopackage,
+    ShapefileZip,
+    FlatGeobuf,
     Mbtiles,
 }
 impl Format {
@@ -60,15 +62,27 @@ impl Format {
         {
             Some("geojson") => Ok(Self::Geojson),
             Some("gpkg") => Ok(Self::Geopackage),
+            Some("zip") => Ok(Self::ShapefileZip),
+            Some("fgb") => Ok(Self::FlatGeobuf),
             Some("mbtiles") => Ok(Self::Mbtiles),
             Some("tif" | "tiff") => Ok(Self::Geotiff),
-            _ => anyhow::bail!("only GeoJSON, vector GeoPackage, GeoTIFF and raster MBTiles supported"),
+            _ => anyhow::bail!("only GeoJSON, vector GeoPackage, zipped Shapefile, FlatGeobuf, GeoTIFF and raster MBTiles supported"),
         }
     }
     pub(crate) fn limit(self) -> usize {
         match self {
             Self::Geojson => VECTOR_BYTES,
-            Self::Geotiff | Self::Geopackage | Self::Mbtiles => RASTER_BYTES,
+            Self::Geotiff | Self::Geopackage | Self::ShapefileZip | Self::FlatGeobuf | Self::Mbtiles => RASTER_BYTES,
+        }
+    }
+    pub(crate) fn requires_vector_layer(self) -> bool {
+        matches!(self, Self::Geopackage | Self::ShapefileZip | Self::FlatGeobuf)
+    }
+    fn vector_file_kind(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::ShapefileZip => Some(("shapefile_zip", "source.zip")),
+            Self::FlatGeobuf => Some(("flatgeobuf", "source.fgb")),
+            _ => None,
         }
     }
     /// Raw elevations have a distinct, server-generated namespace. Normal
@@ -109,7 +123,7 @@ impl Format {
         let stem = stem.trim_matches('_');
         let stem = if stem.is_empty() { "dataset" } else { stem };
         match self {
-            Self::Geojson | Self::Geopackage => {
+            Self::Geojson | Self::Geopackage | Self::ShapefileZip | Self::FlatGeobuf => {
                 format!("data/uploads/{stem}-{}.geojson", &hash[..16])
             }
             Self::Geotiff => format!("images/uploads/{stem}-{}.tif", &hash[..16]),
@@ -265,6 +279,15 @@ pub(crate) struct GeoPackageLayer {
     name: String,
     geometry_type: String,
     source_epsg: u32,
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    fields: Vec<VectorField>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct VectorField {
+    name: String,
+    kind: String,
+    native_type: String,
+    nullable: bool,
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct GeoPackageCatalog {
@@ -382,9 +405,35 @@ async fn inspect_gpkg_path(
     Ok(catalog)
 }
 
-pub(crate) async fn inspect_gpkg(data: &[u8]) -> Result<GeoPackageCatalog> {
-    let (temp, path) = gpkg_temp(data).await?;
-    inspect_gpkg_path(temp.path(), &path).await
+async fn file_vector_temp(format: Format, data: &[u8]) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
+    let (_, filename) = format.vector_file_kind().context("unknown local vector format")?;
+    ensure!(!data.is_empty() && data.len() <= RASTER_BYTES, "invalid vector upload size");
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join(filename);
+    tokio::fs::write(&path, data).await?;
+    let mut permissions = tokio::fs::metadata(&path).await?.permissions();
+    permissions.set_readonly(true);
+    tokio::fs::set_permissions(&path, permissions).await?;
+    Ok((temp, path))
+}
+async fn inspect_file_vector(format: Format, data: &[u8]) -> Result<GeoPackageCatalog> {
+    let (temp, path) = file_vector_temp(format, data).await?;
+    let (kind, _) = format.vector_file_kind().context("unknown local vector format")?;
+    let mut command = gpkg_command(temp.path(), true);
+    command.arg(format!("{PROCESS_LIMITS}{}", include_str!("vector_file.py")))
+        .arg("inspect").arg(kind).arg(&path);
+    let output = gpkg_output(&mut command, INFO_BYTES).await?;
+    let catalog: GeoPackageCatalog = serde_json::from_slice(&output)?;
+    ensure!(!catalog.layers.is_empty() && catalog.layers.len() <= 64, "invalid vector layer catalog");
+    Ok(catalog)
+}
+pub(crate) async fn inspect_vector(format: Format, data: &[u8]) -> Result<GeoPackageCatalog> {
+    if format == Format::Geopackage {
+        let (temp, path) = gpkg_temp(data).await?;
+        inspect_gpkg_path(temp.path(), &path).await
+    } else {
+        inspect_file_vector(format, data).await
+    }
 }
 
 /// RFC7946 export may split a geometry at the date line; permit the same
@@ -420,22 +469,32 @@ fn declared_geometry_matches(doc: &Value, declared: &str) -> Result<()> {
     Ok(())
 }
 
-async fn normalize_gpkg(
+async fn normalize_selected_vector(
+    format: Format,
     data: axum::body::Bytes,
     layer: &str,
 ) -> Result<(axum::body::Bytes, DatasetMetadata)> {
-    let (temp, path) = gpkg_temp(&data).await?;
-    let catalog = inspect_gpkg_path(temp.path(), &path).await?;
+    // Inspect in an independent temporary directory; never reuse an extracted
+    // archive or trust caller-provided metadata during conversion.
+    let catalog = inspect_vector(format, &data).await?;
     let selected = catalog
         .layers
         .into_iter()
         .find(|item| item.name == layer)
         .context("select an eligible GeoPackage layer")?;
     let source_crs = format!("EPSG:{}", selected.source_epsg);
-    let mut command = gpkg_command(temp.path(),true);
-    command
-        .arg(format!("{PROCESS_LIMITS}{}",include_str!("gpkg_convert.py")))
-        .arg(&path).arg(&selected.name).arg(&source_crs);
+    let (temp, path) = if format == Format::Geopackage {gpkg_temp(&data).await?} else {file_vector_temp(format, &data).await?};
+    let mut command = gpkg_command(temp.path(), true);
+    let source_format = if format == Format::Geopackage {
+        command.arg(format!("{PROCESS_LIMITS}{}", include_str!("gpkg_convert.py")))
+            .arg(&path).arg(&selected.name).arg(&source_crs);
+        "geopackage"
+    } else {
+        let (kind, _) = format.vector_file_kind().context("unknown local vector format")?;
+        command.arg(format!("{PROCESS_LIMITS}{}", include_str!("vector_file.py")))
+            .arg("convert").arg(kind).arg(&path).arg(&selected.name);
+        kind
+    };
     let output = gpkg_output(&mut command, VECTOR_BYTES).await?;
     let source_sha256 = Sha256::digest(&data)
         .iter()
@@ -445,7 +504,7 @@ async fn normalize_gpkg(
         let mut doc: Value = serde_json::from_slice(&output)?;
         declared_geometry_matches(&doc, &selected.geometry_type)?;
         let provenance = GeoPackageProvenance {
-            format: "geopackage",
+            format: source_format,
             layer: selected.name,
             source_crs,
             source_sha256,
@@ -612,12 +671,12 @@ pub(crate) async fn validate_selected(
         "invalid upload size"
     );
     ensure!(
-        layer.is_none() || format == Format::Geopackage,
-        "layer applies only to GeoPackage"
+        layer.is_none() || format.requires_vector_layer(),
+        "layer applies only to an inspected vector container"
     );
     match format {
-        Format::Geopackage => {
-            normalize_gpkg(data, layer.context("select a GeoPackage layer")?).await
+        Format::Geopackage | Format::ShapefileZip | Format::FlatGeobuf => {
+            normalize_selected_vector(format, data, layer.context("select an eligible vector layer")?).await
         }
         Format::Geojson => {
             tokio::task::spawn_blocking(move || {
@@ -645,11 +704,16 @@ mod tests {
             "a\\b.geojson",
             "https:a.tif",
             ".hidden.tif",
-            "a.zip",
+            "a.shp",
             "a.png",
             "a.vrt",
         ] {
             assert!(Format::from_name(name).is_err(), "{name}");
+        }
+        for name in ["Survey.ZIP", "Survey.FGB"] {
+            let vector=Format::from_name(name).unwrap();
+            assert!(vector.requires_vector_layer() && vector.limit()==RASTER_BYTES);
+            assert!(vector.asset_path(name,b"normalized").ends_with(".geojson"));
         }
         let mbtiles = Format::from_name("tiles.MBTILES").unwrap();
         assert_eq!(mbtiles, Format::Mbtiles);
