@@ -120,9 +120,14 @@ pub const ORIGINAL_WKB_FIELD:&str="__rms_full_geometry";
 const CHUNK_BYTES:usize=1400;
 const HEADER_BYTES:usize=60;
 pub(crate) const LEGACY_ORIGINAL_FEATURE_WKB:usize=65536;
-/// One complete feature may consume at most the original 8 MiB decoded
-/// admission (8x its WKB); aggregate, wire and vertex limits stay unchanged.
-pub(crate) const MAX_ORIGINAL_FEATURE_WKB:usize=8*1024*1024/8;
+/// Keep the previous immutable manifest's explicit limit readable. New
+/// managed generations may admit one 2 MiB complete feature, whose 8x
+/// reconstruction charge is at most half the existing 32 MiB group/project
+/// allowance. The ordinary and paged wire, packet, vertex, aggregate and
+/// global concurrent memory ceilings are unchanged. This covers the observed
+/// Caucasus 1.46 MiB page without truncating or simplifying its polygons.
+pub(crate) const PREVIOUS_ORIGINAL_FEATURE_WKB:usize=1024*1024;
+pub(crate) const MAX_ORIGINAL_FEATURE_WKB:usize=MAX_PROJECT_DECODED_BYTES/16;
 fn decode_exact(bytes:&[u8])->Result<(Geometry,usize,usize)>{
     let mut d=Decoder{bytes,at:0,vertices:0,components:0,preserve_precision:true};
     let geometry=Geometry::new(d.shape(1)?);ensure!(d.at==bytes.len(),"WKB trailing bytes");Ok((geometry,d.vertices,d.components))
@@ -139,7 +144,7 @@ fn bbox_min(g:&Geometry)->[f64;2]{
     }lo
 }
 pub(crate) fn assemble_original_packets(anchor:Tile,rows:Vec<geojson::Feature>,packet_estimate:usize,limit:usize,kind:Option<MvtGeometryKind>,feature_limit:usize,exact:bool,mut admit:impl FnMut(usize)->Result<()>)->Result<(geojson::GeoJson,usize,Vec<[u8;16]>,usize)>{
-    ensure!(packet_estimate<=limit&&limit<=MAX_PROJECT_DECODED_BYTES&&matches!(feature_limit,LEGACY_ORIGINAL_FEATURE_WKB|MAX_ORIGINAL_FEATURE_WKB),"original packet admission exceeded");
+    ensure!(packet_estimate<=limit&&limit<=MAX_PROJECT_DECODED_BYTES&&matches!(feature_limit,LEGACY_ORIGINAL_FEATURE_WKB|PREVIOUS_ORIGINAL_FEATURE_WKB|MAX_ORIGINAL_FEATURE_WKB),"original packet admission exceeded");
     let n=(1u64<<anchor.z)as f64;let x=(anchor.x as f64+0.5)/n;let y=(anchor.y as f64+0.5)/n;
     let marker=Value::Point(vec![x*360.-180.,(std::f64::consts::PI*(1.-2.*y)).sinh().atan().to_degrees()]);
     let mut estimated=packet_estimate;let mut groups:BTreeMap<[u8;16],PacketGroup>=BTreeMap::new();
@@ -259,6 +264,37 @@ mod original_packet_proof{
         Ok((fc.features,estimate))
     }
     fn assemble(anchor:Tile,rows:Vec<geojson::Feature>,packet_estimate:usize,limit:usize,exact:bool)->Result<geojson::GeoJson>{let (mut json,_,_,_)=assemble_original_packets(anchor,rows,packet_estimate,limit,None,LEGACY_ORIGINAL_FEATURE_WKB,exact,|_|Ok(()))?;if let geojson::GeoJson::FeatureCollection(fc)=&mut json{for feature in &mut fc.features{feature.properties.as_mut().unwrap().entry("nullable").or_insert(Json::Null);}}Ok(json)}
+    #[test]
+    fn new_dense_feature_profile_reconstructs_observed_large_geometry_without_weakening_aggregate()->Result<()>{
+        let anchor=Tile::new(10,647,377)?;
+        let n=(1u64<<anchor.z) as f64;
+        let x=(anchor.x as f64+0.5)/n;
+        let y=(anchor.y as f64+0.5)/n;
+        let marker=Geometry::new(Value::Point(vec![x*360.-180.,(std::f64::consts::PI*(1.-2.*y)).sinh().atan().to_degrees()]));
+        // 90,001 original vertices = 1,440,029 WKB bytes. This is close to
+        // the failing Caucasus 1,467,938 B complete page, with no lossy split.
+        let points=(0..90_001).map(|i|vec![47.1+i as f64/1e7,43.2+(i%13) as f64/1e6]).collect::<Vec<_>>();
+        let mut bytes=vec![1];bytes.extend(2u32.to_le_bytes());bytes.extend((points.len() as u32).to_le_bytes());
+        for p in &points{bytes.extend(p[0].to_le_bytes());bytes.extend(p[1].to_le_bytes());}
+        assert!(bytes.len()>PREVIOUS_ORIGINAL_FEATURE_WKB&&bytes.len()<MAX_ORIGINAL_FEATURE_WKB);
+        let digest=Sha256::digest(&bytes);let count=bytes.len().div_ceil(CHUNK_BYTES);
+        let rows=bytes.chunks(CHUNK_BYTES).enumerate().map(|(i,part)|{
+            let mut raw=vec![63;16];raw.extend((i as u32).to_be_bytes());raw.extend((count as u32).to_be_bytes());raw.extend((bytes.len() as u32).to_be_bytes());raw.extend(digest.as_slice());raw.extend(part);
+            let mut properties=Map::new();properties.insert(FIELD.into(),Json::String(format!("rmsw1:{}",STANDARD.encode(raw))));
+            if i==0{properties.insert("rank".into(),Json::from(7));}
+            geojson::Feature{geometry:Some(marker.clone()),properties:Some(properties),..Default::default()}
+        }).collect::<Vec<_>>();
+        let estimate=bytes.len()*2;let charge=bytes.len()*8+512;
+        let restore=|rows,cap,allowance|assemble_original_packets(anchor,rows,estimate,allowance,Some(MvtGeometryKind::Line),cap,true,|_|Ok(()));
+        assert!(restore(rows.clone(),PREVIOUS_ORIGINAL_FEATURE_WKB,MAX_PROJECT_DECODED_BYTES).is_err());
+        assert!(restore(rows.clone(),MAX_ORIGINAL_FEATURE_WKB,estimate+charge-1).is_err(),"pre-allocation aggregate fence remains mandatory");
+        let (json,actual_charge,ids,wkb)=restore(rows,MAX_ORIGINAL_FEATURE_WKB,MAX_PROJECT_DECODED_BYTES)?;
+        assert_eq!((actual_charge,wkb,ids.len()),(charge,bytes.len(),1));
+        let geojson::GeoJson::FeatureCollection(fc)=json else{panic!("expected collection")};
+        assert_eq!(fc.features[0].geometry.as_ref().unwrap().value,Value::LineString(points));
+        assert_eq!(fc.features[0].properties.as_ref().unwrap()["rank"],Json::from(7));
+        Ok(())
+    }
     #[test]
     fn actual_postgis_original_packets_match_native_full_geometry_and_reject_incomplete()->Result<()>{
         let anchor=Tile::new(14,5000,5000)?;

@@ -258,7 +258,7 @@ pub(in super::super) fn rebind_paint(app:&Shared,revision:Option<&str>)->Result<
  active["style_revision"]=json!(rev);replace_pointer(&pointer,&serde_json::to_vec(&active)?)?;Ok(true)
 }
 // Old immutable manifests omit the field; preserve omission during repaint.
-// A new source compile uses the explicit bounded 1 MiB profile.
+// Preserve both previous 1 MiB and new managed 2 MiB source profiles.
 fn rebind_original_page_sql(layer:&Value)->Result<Option<String>>{
  match (layer.get("native_original_page_profile"),layer.get("native_original_page_sql")){
   (None,None)=>Ok(None),
@@ -271,6 +271,7 @@ fn rebind_original_page_sql(layer:&Value)->Result<Option<String>>{
 fn rebind_original_geometry_max_bytes(layer:&Value)->Result<Option<usize>>{
  match layer.get("native_original_wkb_max_bytes"){
   None=>Ok(None),
+  Some(v) if layer["native_original_wkb_encoding"]=="rmsw1"&&layer["original_geometry_type"].is_string()&&v.as_u64()==Some(PREVIOUS_ORIGINAL_WKB_MAX_BYTES as u64)=>Ok(Some(PREVIOUS_ORIGINAL_WKB_MAX_BYTES)),
   Some(v) if layer["native_original_wkb_encoding"]=="rmsw1"&&layer["original_geometry_type"].is_string()&&v.as_u64()==Some(ORIGINAL_WKB_MAX_BYTES as u64)=>Ok(Some(ORIGINAL_WKB_MAX_BYTES)),
   _=>bail!("invalid original geometry maximum feature admission"),
  }
@@ -280,9 +281,11 @@ fn rebind_original_geometry_max_bytes(layer:&Value)->Result<Option<usize>>{
 fn original_geometry_feature_admission_is_immutable_on_rebind(){
  let mut layer=json!({"native_original_wkb_encoding":"rmsw1","original_geometry_type":"MultiPolygon"});
  assert_eq!(rebind_original_geometry_max_bytes(&layer).unwrap(),None);
- layer["native_original_wkb_max_bytes"]=json!(ORIGINAL_WKB_MAX_BYTES);
+ layer["native_original_wkb_max_bytes"]=json!(PREVIOUS_ORIGINAL_WKB_MAX_BYTES);
  assert_eq!(rebind_original_geometry_max_bytes(&layer).unwrap(),Some(1048576));
- layer["native_original_wkb_max_bytes"]=json!(2097152);
+ layer["native_original_wkb_max_bytes"]=json!(ORIGINAL_WKB_MAX_BYTES);
+ assert_eq!(rebind_original_geometry_max_bytes(&layer).unwrap(),Some(2097152));
+ layer["native_original_wkb_max_bytes"]=json!(2097153);
  assert!(rebind_original_geometry_max_bytes(&layer).is_err());
  assert!(rebind_original_geometry_max_bytes(&json!({"native_original_wkb_max_bytes":1048576})).is_err());
 }

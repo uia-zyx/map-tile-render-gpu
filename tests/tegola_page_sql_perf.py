@@ -47,6 +47,19 @@ def run():
     assert mvt[0]['Actual Loops']==bounds[0]['Actual Loops']==1 and 1<mvt[0]['Actual Rows']<=64,report
     assert report['Execution Time']<10000,report
     OUT.mkdir(parents=True,exist_ok=True);(OUT/'dense-compiled-page-plan.json').write_text(json.dumps(report,indent=2))
+    # Real >1 MiB geometry in exactly the compiled page query. Previously
+    # its complete page was poisoned with NULL despite a valid source feature.
+    sql(f"""WITH b AS (SELECT ST_TileEnvelope(11,1238,655) g), p AS (
+     SELECT i,ST_SetSRID(ST_Point(ST_XMin(g)+(ST_XMax(g)-ST_XMin(g))*(.2+.5*i/90000.),ST_YMin(g)+(ST_YMax(g)-ST_YMin(g))*(.3+.02*sin(i*.01))),3857) pt
+     FROM b,generate_series(0,90000) i)
+     INSERT INTO {schema}.planet_osm_line(id,name,kind,category,tags,label_priority,overview,way)
+     SELECT 'page-plan-fixture-large','Long original','page-plan-oracle','road','{{}}'::jsonb,1,'no',ST_Multi(ST_MakeLine(pt ORDER BY i)) FROM p;""")
+    # Use the same frozen SQL, same read-only role, no relaxed page budget.
+    bound=query.replace('$1','11').replace('$2','1238').replace('$3','655').replace('$4',"'"+g['name']+"'")
+    dense=sql("SET ROLE map_reader; SET client_min_messages=error; SET statement_timeout='10s'; WITH checked(page,features,wkb_bytes,minx,miny,maxx,maxy,pbf) AS ("+bound+") SELECT sum(features),max(wkb_bytes),count(*) FILTER (WHERE pbf IS NULL OR octet_length(pbf)=0) FROM checked;")
+    feature_count,largest,missing=map(int,dense.splitlines()[-1].split('|'))
+    assert feature_count==20425 and 1048576<largest<=4*1024*1024 and missing==0,dense
+    print('TEGOLA_LARGE_COMPLETE_PAGE_PASS largest_page_wkb',largest,'complete_features',feature_count,flush=True)
     print('TEGOLA_PAGE_SQL_PLAN_PASS actual compiler 20424 complete lines, pages',mvt[0]['Actual Rows'],'MVT aggregate loops1, SQL ms',report['Execution Time'],flush=True)
  finally:sql(cleanup)
 if __name__=='__main__':run()

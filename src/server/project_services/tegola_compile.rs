@@ -26,9 +26,12 @@ const MAX_LEAVES:usize=128;
 const MAX_OUTPUT:usize=256*1024;
 const LEGACY_DECODED_LAYER_BYTES:usize=8*1024*1024;
 const MANAGED_DECODED_LAYER_BYTES:usize=map_tile_render_gpu::mvt_decode::MAX_PROJECT_DECODED_BYTES;
-// One feature is bounded by the original native allocation allowance at the
-// conservative 8x WKB reconstruction charge. The project limit is unchanged.
-const ORIGINAL_WKB_MAX_BYTES:usize=LEGACY_DECODED_LAYER_BYTES/8;
+// One dense complete feature can use at most half the existing managed
+// decoded allowance at the conservative 8x WKB reconstruction charge.
+// This remains under all existing project, page and vertex bounds; the
+// previous immutable 1 MiB source generation stays readable.
+const PREVIOUS_ORIGINAL_WKB_MAX_BYTES:usize=LEGACY_DECODED_LAYER_BYTES/8;
+const ORIGINAL_WKB_MAX_BYTES:usize=MANAGED_DECODED_LAYER_BYTES/16;
 #[derive(Clone,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {pub revision:String,#[serde(default="default_cap")]pub cache_maxzoom:u8}
@@ -458,7 +461,7 @@ fn color(v:[f32;4])->String{format!("#{:02x}{:02x}{:02x}",(v[0].clamp(0.,1.)*255
 fn q(s:&str)->String{serde_json::to_string(s).expect("TOML safe string")}
 fn generate(project:&str,req:&Request,scope:&str,data_revision:&str,groups:&BTreeMap<String,Group>,leaves:&BTreeMap<String,Leaf>,paint:Vec<Value>,unsupported:&[Issue],native_fidelity:&[Issue],group_shards:bool,mask_profile:bool,decoded_layer_allowance:usize)->Result<Bundle>{
  ensure!(matches!(decoded_layer_allowance,LEGACY_DECODED_LAYER_BYTES|MANAGED_DECODED_LAYER_BYTES),"invalid generation decoded layer allowance");
- ensure!(groups.values().all(|g|g.original_geometry_max_bytes.is_none_or(|n|g.original_geometry_type.is_some()&&n==ORIGINAL_WKB_MAX_BYTES&&decoded_layer_allowance==MANAGED_DECODED_LAYER_BYTES)),"invalid original geometry feature admission");
+ ensure!(groups.values().all(|g|g.original_geometry_max_bytes.is_none_or(|n|g.original_geometry_type.is_some()&&matches!(n,PREVIOUS_ORIGINAL_WKB_MAX_BYTES|ORIGINAL_WKB_MAX_BYTES)&&decoded_layer_allowance==MANAGED_DECODED_LAYER_BYTES)),"invalid original geometry feature admission");
  let cap=req.cache_maxzoom;
  let layers=groups.values().map(|g|{let mut layer=json!({"id":g.id,"name":g.name,"sql":g.sql,"geometry_type":g.geometry_type,"fields":g.fields,"filters":[],"filter_expr":g.filter});if let Some(p)=&g.projection{layer["native_projection"]=json!(p);}if let Some(p)=&g.source_zoom_policy{layer["source_zoom_policy"]=json!(p);}if !g.members.is_empty(){layer["members"]=json!(g.members);}if !g.visibility.is_empty(){layer["source_visibility"]=json!(g.visibility);}if let Some(kind)=&g.original_geometry_type{layer["native_original_wkb_encoding"]=json!("rmsw1");layer["original_geometry_type"]=json!(kind);if let Some(max)=g.original_geometry_max_bytes{layer["native_original_wkb_max_bytes"]=json!(max);}if let Some(page)=&g.original_page_sql{layer["native_original_page_profile"]=json!("rms-pages-v1");layer["native_original_page_sql"]=json!(page);}}if g.measured{layer["native_line_measures"]=json!(true);layer["native_line_measure_encoding"]=json!("rmsm1");}if g.exact_points{layer["native_point_coordinates"]=json!(NATIVE_POINT_COORDINATE_ENCODING);if let Some(domain)=&g.point_domain{layer["native_point_domain"]=json!(domain);}}layer}).collect::<Vec<_>>();
  let mut source=json!({"project":project,"source_id":scope,"data_revision":data_revision,"cap":cap,"layers":layers,"validation_profile":"rust-native-mvt-v1","anchor_policy":{"logical_region_zoom":14,"physical_maxzoom":cap,"addressing":"sparse_actual_xyz"},
