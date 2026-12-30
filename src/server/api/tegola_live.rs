@@ -164,6 +164,7 @@ fn bind_runtime_at(app:&App,revision:Option<&str>,preview:bool)->Result<Option<A
 /// Called only while a newly built project snapshot is uniquely owned.
 pub(super) fn bind(app:&mut Shared,revision:Option<&str>){
     let Some(owned)=Arc::get_mut(app)else{return;};
+    if owned.direct_sql{owned.tegola=None;owned.tegola_activation_error=false;return;}
     match bind_runtime(owned,revision){
         Ok(rt)=>{owned.tegola=rt;owned.tegola_activation_error=false;}
         Err(_)=>{owned.tegola=None;owned.tegola_activation_error=true;tracing::warn!(target:"map_tile_render_gpu::tegola","active Tegola generation unavailable; refusing old vector-source fallback");}
@@ -171,11 +172,13 @@ pub(super) fn bind(app:&mut Shared,revision:Option<&str>){
 }
 pub(super) fn bind_preview(app:&mut Shared,revision:Option<&str>)->Result<()>{
     let owned=Arc::get_mut(app).context("shared preview snapshot")?;
+    ensure!(!owned.direct_sql,"direct SQL mode does not admit a Tegola preview");
     owned.tegola=Some(bind_runtime_at(owned,revision,true)?.context("operator preview generation missing")?);
     owned.tegola_activation_error=false;
     Ok(())
 }
-pub(super) fn selected(app:&App)->bool{app.tegola.is_some()||app.tegola_activation_error}
+pub(super) fn selected(app:&App)->bool{!app.direct_sql&&(app.tegola.is_some()||app.tegola_activation_error)}
+pub(super) fn required(app:&App,layer:&Layer)->bool{!app.direct_sql&&(selected(app)||source_cache::requires_tegola(layer))}
 pub(super) fn unavailable()->ApiError{ApiErrorData::typed(StatusCode::SERVICE_UNAVAILABLE,"Tegola project generation unavailable; rebuild or activate its saved revision","tegola_generation_unavailable",true).at("tegola_source",None)}
 pub(super) fn active(app:&App)->ApiResult<&Arc<Runtime>>{app.tegola.as_ref().ok_or_else(unavailable)}
 /// One safe mapping for PNG, split overlay, independent vector and PBF
@@ -876,6 +879,7 @@ pub(super) fn document(app:&Shared,headers:&axum::http::HeaderMap,query:TileQuer
 }
 
 pub(super) fn status(app:&App)->serde_json::Value{
+    if app.direct_sql{return serde_json::json!({"activation_enabled":false,"selected":false,"available":false,"direct_sql":true});}
     let activation_enabled=cfg!(target_os="linux")&&std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1")&&!super::request_guard::public_viewer_enabled();
     match &app.tegola{
         Some(rt)=>serde_json::json!({"activation_enabled":activation_enabled,"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"native_fidelity_issues":rt.native_fidelity_issues,"maplibre_unsupported":rt.maplibre_unsupported}),

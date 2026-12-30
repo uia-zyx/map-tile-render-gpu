@@ -1177,7 +1177,7 @@ async fn postgis_geojson_impl_mode_snapshot(
 /// Bounds count and wire size in SQL before transferring any feature rows.
 /// The conservative JSON upper bound makes near-budget cases use the previous
 /// exact JSON byte oracle rather than silently relaxing its admission limit.
-fn decode_binary_rows(rows:&[tokio_postgres::Row],feature_limit:i64,size_limit:i64,members:usize,srid:i32)->Option<(PostgisTileData,usize)>{
+pub(crate) fn decode_binary_rows(rows:&[tokio_postgres::Row],feature_limit:i64,size_limit:i64,members:usize,srid:i32)->Option<(PostgisTileData,usize)>{
     let first=rows.first()?;
     let n:i64=first.try_get(0).ok()?;let total:i64=first.try_get(1).ok()?;
     if n<0||n>=feature_limit||total<0||total>size_limit{return None;}
@@ -1370,6 +1370,7 @@ async fn raster_impl(
     hillshade: Option<&crate::hillshade::HillshadeSettings>,
     display: Option<&crate::raster_display::RasterDisplaySettings>,
     fresh:bool,
+    cache_enabled:bool,
 ) -> Result<Vec<u8>> {
     // Validate before creating temporary files or calling GDAL.
     let shade_flags = hillshade.map(|settings| settings.flags()).transpose()?;
@@ -1395,7 +1396,7 @@ async fn raster_impl(
     } else {
         (bounds, size)
     };
-    let cache=crate::raster_cache::cache();
+    let cache=if cache_enabled{crate::raster_cache::cache()}else{None};
     let revision=cache.and_then(|_|crate::raster_cache::revision(&path));
     let smooth=hillshade.is_some_and(|s|s.blend==crate::hillshade::HillshadeBlend::Overlay);
     let keys=cache.zip(revision.as_ref()).map(|(c,rev)|{
@@ -1515,14 +1516,19 @@ async fn raster_impl(
     }
     Ok(data)
 }
-pub async fn raster_tile_fresh(path:&Path,bounds:[f64;4],size:u32,fresh:bool)->Result<Vec<u8>>{raster_impl(path,bounds,size,None,None,fresh).await}
-pub async fn raster_tile_with_display(path:&Path,bounds:[f64;4],size:u32,settings:Option<&crate::raster_display::RasterDisplaySettings>,fresh:bool)->Result<Vec<u8>>{raster_impl(path,bounds,size,None,settings,fresh).await}
-pub async fn hillshade_tile_fresh(path:&Path,bounds:[f64;4],size:u32,settings:&crate::hillshade::HillshadeSettings,fresh:bool)->Result<Vec<u8>>{raster_impl(path,bounds,size,Some(settings),None,fresh).await}
+pub async fn raster_tile_fresh(path:&Path,bounds:[f64;4],size:u32,fresh:bool)->Result<Vec<u8>>{raster_impl(path,bounds,size,None,None,fresh,true).await}
+pub async fn raster_tile_with_display(path:&Path,bounds:[f64;4],size:u32,settings:Option<&crate::raster_display::RasterDisplaySettings>,fresh:bool)->Result<Vec<u8>>{raster_impl(path,bounds,size,None,settings,fresh,true).await}
+pub async fn hillshade_tile_fresh(path:&Path,bounds:[f64;4],size:u32,settings:&crate::hillshade::HillshadeSettings,fresh:bool)->Result<Vec<u8>>{raster_impl(path,bounds,size,Some(settings),None,fresh,true).await}
+
+/// Project-level explicit uncached rendering: neither read, invalidate nor
+/// write the process-global persistent raster source cache.
+pub async fn raster_tile_uncached(path:&Path,bounds:[f64;4],size:u32,settings:Option<&crate::raster_display::RasterDisplaySettings>)->Result<Vec<u8>>{raster_impl(path,bounds,size,None,settings,false,false).await}
+pub async fn hillshade_tile_uncached(path:&Path,bounds:[f64;4],size:u32,settings:&crate::hillshade::HillshadeSettings)->Result<Vec<u8>>{raster_impl(path,bounds,size,Some(settings),None,false,false).await}
 
 /// Reproject/resample a local raster to the exact Web Mercator tile and encode PNG.
 /// Source must have usable georeferencing; no synthetic image is produced on failure.
 pub async fn raster_tile(path: &Path, bounds: [f64; 4], size: u32) -> Result<Vec<u8>> {
-    raster_impl(path, bounds, size, None,None,false).await
+    raster_impl(path, bounds, size, None,None,false,true).await
 }
 
 /// Generate the legacy multidirectional hillshade.
@@ -1539,7 +1545,7 @@ pub async fn hillshade_tile_with_settings(
     size: u32,
     settings: &crate::hillshade::HillshadeSettings,
 ) -> Result<Vec<u8>> {
-    raster_impl(path, bounds, size, Some(settings),None,false).await
+    raster_impl(path, bounds, size, Some(settings),None,false,true).await
 }
 
 #[cfg(test)]

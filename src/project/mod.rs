@@ -126,6 +126,9 @@ pub struct ProjectPalette {
 #[serde(deny_unknown_fields)]
 pub struct ProjectDraft {
     pub title: String,
+    /// Explicit live SQL/no-cache mode. Missing/false preserves the existing Tegola policy.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct_sql: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<ProjectView>,
     #[serde(default)]
@@ -298,6 +301,7 @@ fn asset_ref(s: &str) -> Result<()> {
     ensure!(allowed, "asset extension not permitted");
     Ok(())
 }
+fn is_false(value: &bool) -> bool { !*value }
 impl ProjectDraft {
     pub fn validate(&self) -> Result<()> {
         title(&self.title)?;

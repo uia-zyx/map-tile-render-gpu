@@ -75,10 +75,10 @@ pub(super) struct GroupKey {
     simplification:Option<u64>,
 }
 impl GroupKey {
-    pub(super) fn for_layer(l:&Layer,bbox:[f64;4],tight:Option<[f64;4]>,zoom:Option<(&FeatureZoom,u8)>,auto:bool)->Option<Self>{
+    pub(super) fn for_layer(l:&Layer,bbox:[f64;4],tight:Option<[f64;4]>,zoom:Option<(&FeatureZoom,u8)>,auto:bool,direct_sql:bool)->Option<Self>{
         // An inactive managed source is not an eligible external SQL union.
         // Coalescence must never manufacture a fallback query for it.
-        if requires_tegola(l){return None;}
+        if requires_tegola(l)&&!direct_sql{return None;}
         let binding=l.catalog_leaf.as_ref()?;
         let dsn=l.dsn.as_deref()?;
         let explicit=l.query_group.is_some();
@@ -117,7 +117,7 @@ impl GroupBatch {
         Self{members,key,flight:tokio::sync::OnceCell::new()}
     }
     async fn member(&self,app:&Shared,idx:usize,bbox:[f64;4],tight:Option<[f64;4]>,zoom:Option<(&FeatureZoom,u8)>)->Option<(geojson::GeoJson,u64,Instant)>{
-        if GroupKey::for_layer(&app.layers[idx],bbox,tight,zoom,app.source_cache.auto_batch()).as_ref()!=Some(&self.key){return None;}
+        if GroupKey::for_layer(&app.layers[idx],bbox,tight,zoom,app.source_cache.auto_batch(),app.direct_sql).as_ref()!=Some(&self.key){return None;}
         let position=self.members.iter().position(|v|*v==idx)?;
         let cache=&app.source_cache;
         let flight=self.flight.get_or_init(||async{
@@ -396,7 +396,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
         .ok_or_else(|| bad("missing vector source"))?;
     let cache = &app.source_cache;
     let identity=app.source_identities[idx].ok_or_else(||bad("missing vector source identity"))?;
-    if super::tegola_live::selected(app)||requires_tegola(l){
+    if super::tegola_live::required(app,l){
         let fatal=|status,code,message,retryable|SourceRenderFailure::Fatal(super::ApiErrorData::typed(status,message,code,retryable).at("tegola_source",Some(&l.cfg.id)));
         if fresh||mask_filter.is_some(){return Err(fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_frozen_source","Tegola source is frozen; recompile the saved generation instead of forcing SQL or masks",false));}
         let tile=tile.ok_or_else(||fatal(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"tegola_viewport","Tegola source requires a bounded native XYZ viewport",false))?;
@@ -422,7 +422,9 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     if simplify!=l.cfg.postgis_simplify_m{
         tracing::debug!(target:super::observability::TARGET,request_id=super::observability::request_id(),layer=super::observability::safe_id(&l.cfg.id),tile_zoom=tile.map(|t|t.z).unwrap_or(0),tolerance_m=simplify.unwrap_or(0.),"overview_screen_simplification");
     }
-    let response = if let Some(binding) = &l.catalog_leaf {
+    let response = if let Some(binding)=&l.query{
+        super::live_projects::saved_select_api::direct_fetch(app,binding,bbox).await
+    }else if let Some(binding) = &l.catalog_leaf {
         // Expanded ordinary streams are limited to coarse direct render reads.
         // On detailed tiles/inspector/mask/hybrid paths retain the historical
         // bounded WKB/JSON contract. A failed group probe uses this same
@@ -460,7 +462,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
     // Catalog-bound output has the same deterministic feature order in
     // independent and batched reads, including disabled auto-batch mode.
     // SQL without ORDER BY previously offered no stable row ordering.
-    if l.catalog_leaf.is_some(){canonicalize(&mut data.geojson);}
+    if l.catalog_leaf.is_some()||l.query.is_some(){canonicalize(&mut data.geojson);}
     cache.completed.fetch_add(1,Ordering::Relaxed);
     super::observability::layer_stage("postgis_source",&l.cfg.id,idx,source_started.elapsed(),"direct_uncached");
     if !data.cacheable{let reservation=data.large_budget.take().ok_or_else(||SourceRenderFailure::Fatal(fail(anyhow::anyhow!("large ordinary source missing reservation"))))?;return Ok(FetchedVector::reserved(data.geojson,reservation));}

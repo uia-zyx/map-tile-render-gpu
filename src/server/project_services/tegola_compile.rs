@@ -885,6 +885,7 @@ async fn saved(s:&Service,k:&str,r:&Request)->ApiResult<Shared>{
  tokio::task::spawn_blocking(move||{
   let (draft,revision)=store.read_active_revision(&key).map_err(fail)?.ok_or_else(unknown)?;
   if revision.as_deref()!=Some(expected.as_str()){return Err(revision_conflict())}
+  if draft.direct_sql{return Err(ApiError(StatusCode::CONFLICT,"Tegola preparation is disabled in direct SQL mode".into()))}
   build(&base,&store,&key,&draft,budget).map_err(|_|bad("saved project metadata or source binding unavailable"))
  }).await.map_err(|e|fail(e.into()))?
 }

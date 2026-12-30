@@ -94,3 +94,24 @@ impl SavedQueryBinding{
   enabled()&&tegola_compile::external_revisions().ok().and_then(|v|v.get(self.source_id()).cloned()).as_deref()==Some(self.data_revision.as_str())
  }
 }
+
+/// Re-verify the registered read-only authority before each direct saved-query
+/// fetch. No user-authored raw SQL is sent, and no data/cache generation is
+/// created by this request.
+pub(in crate::server) async fn direct_fetch(app:&App,binding:&SavedQueryBinding,bbox:[f64;4])->Result<sources::PostgisTileData>{
+    use map_tile_render_gpu::source_failure::{SourceFailure,SourceFailureKind,DriverPhase,driver_failure};
+    ensure!(app.direct_sql&&binding.verify_saved_revision(),"direct query authority unavailable");
+    let (dsn,contract,revision)=resolve_authority(app,&binding.request).map_err(|_|anyhow!("direct query authority unavailable"))?;
+    ensure!(revision==binding.data_revision,"saved query source revision differs");
+    let scope=Sha256::digest(serde_json::to_vec(&(&binding.request.source_id,&dsn))?).iter().map(|b|format!("{b:02x}")).collect::<String>();
+    tokio::time::timeout(std::time::Duration::from_secs(14),async{
+        let (mut client,connection)=tokio_postgres::connect(&dsn,tokio_postgres::NoTls).await.map_err(|e|driver_failure(e,DriverPhase::Connect,"direct query connection unavailable"))?;
+        let task=tokio::spawn(connection);
+        struct Stop(tokio::task::JoinHandle<std::result::Result<(),tokio_postgres::Error>>);
+        impl Drop for Stop{fn drop(&mut self){self.0.abort();}}
+        let _stop=Stop(task);
+        let verified=saved_select::metadata::verify_select(&mut client,&contract,&binding.request.geometry,&scope,&revision,"public").await.map_err(|_|anyhow!("saved query metadata, source role, or typed output could not be verified"))?;
+        ensure!(verified.source_fingerprint==binding.fingerprint&&binding.verify_saved_revision(),"saved query metadata or authorization changed");
+        binding.request.geometry.read_native(&mut client,&contract,&verified,binding.filter.as_ref(),bbox).await
+    }).await.map_err(|_|anyhow!(SourceFailure(SourceFailureKind::QueryTimeout)))?
+}

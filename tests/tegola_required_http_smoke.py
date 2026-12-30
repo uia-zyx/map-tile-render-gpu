@@ -67,6 +67,22 @@ try:
    p=boot()
    try:
     create('managed','regional');create('direct','external');assert_managed()
+    # A user can deliberately bypass all managed generation/PNG caches.
+    # It never silently changes the default managed policy for other projects.
+    create('managed-sql','regional');scope=project('managed-sql')
+    direct_draft=obj(scope)['active'];direct_draft['direct_sql']=True
+    obj(scope,direct_draft,'PUT')
+    state=obj(scope+'/healthz');assert state['tegola_cache']['direct_sql'] and not state['tegola_cache']['selected'] and not state['disk_tile_cache']['enabled'],state
+    before=stats();code,uncached_first=render('managed-sql',14);assert code==200 and alpha(uncached_first),(code,uncached_first[:100])
+    code,data=render('managed-sql',14);assert code==200 and data==uncached_first and stats()==before+2,(code,before,stats())
+    assert obj(scope+'/healthz')['postgis_source']['queries_completed']==2
+    # Disable the mode again; no managed source may fall back to SQL.
+    direct_revision=obj(scope)['revision'];direct_draft=obj(scope)['active']
+    assert request(scope+'/tegola/plan',{'revision':direct_revision,'cache_maxzoom':22},'POST')[0]==409
+    direct_draft['direct_sql']=False;obj(scope,direct_draft,'PUT')
+    before=stats();code,data=render('managed-sql',14);assert code==503 and stats()==before,(code,before,stats())
+    direct_draft['direct_sql']=True;obj(scope,direct_draft,'PUT')
+    print('EXPLICIT_MANAGED_SQL_PASS repeat fresh native queries, no MVT/PNG generation, toggle scoped to project')
     create('legacy','regional','legacy-points');create('legacy-external','external','legacy-points')
     prior=stats('map_region');code,data=render('legacy',14);assert code==503 and json.loads(data)['code']=='tegola_generation_unavailable',data
     rev=obj(project('legacy'))['revision'];plan=obj(project('legacy')+'/tegola/plan',{'revision':rev,'cache_maxzoom':22},'POST');assert not plan['compile_ready'] and any(i['reason']=='managed_generation_verification_required' for i in plan['issues']),plan
@@ -81,6 +97,8 @@ try:
     active=legacy.parent/'active.json';saved_bytes=active.read_bytes();saved=obj(project('managed'));revision=saved['revision'];assert saved['active']['nodes'][0]['id']=='p'
     stop(p);env.pop('MAP_POSTGIS_FINAL_STATIC_GENERATION');env.pop('MAP_POSTGIS_FINAL_STATIC_POINTER');p=boot()
     assert_managed();assert legacy.read_text()=='"compact"';assert request(project('managed')+'/cache/mode')[0]==404
+    assert obj(scope)['active']['direct_sql'] and obj(scope+'/healthz')['tegola_cache']['direct_sql']
+    before=stats();code,uncached_reopened=render('managed-sql',14);assert code==200 and uncached_reopened==uncached_first and stats()==before+1,(code,before,stats())
     reopened=obj(project('managed'));assert reopened['revision']==revision and reopened['active']==saved['active'] and active.read_bytes()==saved_bytes
     if helper is not None:
      stop(p)

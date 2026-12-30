@@ -179,7 +179,8 @@ function Studio({scope,onScope,prepareOnSelect}:{scope:string;onScope:(id:string
  const unsaved=!!project&&mapDirty||dataDirty||styleDirty;
  const hasPostgis=layers.some(l=>l.kind==='postgis');
  const tegola=health?.tegola_cache;
- const useTegola=hasPostgis||tegola?.selected===true;
+ const directSql=project?.direct_sql===true;
+ const useTegola=!directSql&&(hasPostgis||tegola?.selected===true);
  const tegolaCurrent=!!tegola?.available&&!!revision&&tegola.style_revision===revision;
  useEffect(()=>{if(scope&&revision)void refreshHealth();},[scope,revision,refreshHealth]);
  const tegolaTitles=useMemo(()=>Object.fromEntries(layers.map(l=>[l.id,l.title])),[layers]);
@@ -192,9 +193,9 @@ function Studio({scope,onScope,prepareOnSelect}:{scope:string;onScope:(id:string
  }});
  const autoPrepared=useRef(false);
  useEffect(()=>{
-  if(!prepareOnSelect||autoPrepared.current||!scope||!revision||!health||healthError||loading||!hasPostgis||tegolaCurrent||!preparation.canPrepare)return;
+  if(!prepareOnSelect||autoPrepared.current||!scope||!revision||!health||healthError||loading||!useTegola||tegolaCurrent||!preparation.canPrepare)return;
   autoPrepared.current=true;void preparation.prepare();
- },[prepareOnSelect,scope,revision,health,healthError,loading,hasPostgis,tegolaCurrent,preparation.canPrepare]);
+ },[prepareOnSelect,scope,revision,health,healthError,loading,useTegola,tegolaCurrent,preparation.canPrepare]);
  const needsTegola=useTegola&&!!scope&&!!revision&&!tegolaCurrent&&!partialBinding;
 
  const [tegolaStyle,setTegolaStyle]=useState<{key:string;style:StyleSpecification|null;error:string}|null>(null);
@@ -330,7 +331,7 @@ function Studio({scope,onScope,prepareOnSelect}:{scope:string;onScope:(id:string
  function openTechnical(){if(aggregateActive)switchOutput('png');if(styleDirty&&!window.confirm(t('Выйти из редактора без применения текущего стиля?')))return;if(go('map')){setStyleDirty(false);setMapExport(true);docks.ensure('right');setDrawer('inspector');}}
  function chooseConnection(pick:SourcePick){if(!project||!go('data'))return;setSourcePick(pick);}
  function openDataLayer(id:string){if(go('map'))selectLayer(id);}
- function openLiveCache(_sourceId:string){if(go('settings'))requestAnimationFrame(()=>document.querySelector('#live-vector-cache')?.scrollIntoView({block:'start'}));}
+ function openLiveCache(_sourceId:string){if(go('settings'))requestAnimationFrame(()=>document.querySelector(directSql?'#source-render-mode':'#live-vector-cache')?.scrollIntoView({block:'start'}));}
  function openExport(){if(partialBinding){setProjectNotice(t('Частичный просмотр нельзя публиковать или экспортировать.'));return;}if(go('export'))setDrawer('inspector');}
  function closeGuide(restoreFocus=true){const url=new URL(location.href);if(url.searchParams.has('guide')){url.searchParams.delete('guide');history.replaceState(history.state,'',url);}setGuide(null);if(restoreFocus)requestAnimationFrame(()=>guideButton.current?.focus());}
  function openGuideTarget(target:GuideTarget){
@@ -386,7 +387,8 @@ function Studio({scope,onScope,prepareOnSelect}:{scope:string;onScope:(id:string
     </details>}
         <section className="data-card data-project-card data-project-settings"><details className="data-advanced"><summary><Settings2 size={16}/> {t("Настройки проекта → Рендер")}</summary><div className="renderer-active"><strong>{t("Активный:")} {renderLabel}</strong>{health?.adapter&&<small>{health.adapter}</small>}<span className="tag">{!healthOk?t("Нет подтверждения сервера"):health?.hardware_confirmed?t("Аппаратный GPU"):health?.software?t("Программный адаптер"):health?.gpu_available?t("GPU · аппаратность не подтверждена"):t("GPU недоступен")}</span></div><label className="field">{t("Рендер запросов")}<select id="renderer" aria-label={t("Рендерер")} value={renderer} onChange={e=>setRenderer(e.target.value as Renderer)}><option value="auto">{t("Авто (сервер)")}</option><option value="cpu">CPU</option><option value="gpu" disabled={!healthOk||health?.gpu_available!==true}>{health?.software?t("GPU (программный)"):health?.backend==="cuda"?"GPU (CUDA)":health?.backend==="gpu"?"GPU (wgpu)":"GPU"}</option></select></label>{healthOk&&health?.gpu_available!==true&&<small className="muted">{t("GPU выбирается при запуске контейнера.")}</small>}<label className="checkbox-row"><input type="checkbox" checked={paper} onChange={e=>setPaper(e.target.checked)}/> {t("Бумажный фон")}</label><SharedCompositeControls metaSpan={metaSpan} onMetaSpan={setMetaSpan} metaCaps={metaCaps} metaProblem={metaProblem} wmsWorkers={wmsWorkers} attribution={health?.attribution??undefined} mvtEnabled={vectorEnabled} renderer={renderer} prefix={prefix} previewLimit={previewLimit} maxLayers={health?.style_features?.max_shared_layers} layers={layers} mode={mapMode} onMode={mode=>{setOutputMode('png');setMapMode(mode);}} zoom={zoom} buffer={sharedBuffer} onBuffer={setSharedBuffer} priorities={sharedPriorities} onPriority={(id,v)=>setSharedPriorities(p=>({...p,[id]:v}))}/></details><details className="data-advanced"><summary><Palette size={16}/> {t("Быстрые стили проекта")}</summary><button className="secondary wide" onClick={()=>{setLayers(ls=>ls.map(l=>l.style&&!['raster','hillshade'].includes(l.kind)&&(!effectiveProject||!sharedStyle(effectiveProject,l.id))?{...l,override:mergeBasicStyle(l.override??l.style,topoStyle(l))}:l));setMapDirty(true);setPaper(true);}}><Palette size={15}/> {t("Топография")}</button><button className="text-button" onClick={()=>{setLayers(ls=>ls.map(l=>effectiveProject&&sharedStyle(effectiveProject,l.id)?l:{...l,override:null}));setMapDirty(true);setPaper(false);}}><RefreshCw size={13}/> {t("Стили сервера")}</button></details></section>
 
-    <TegolaCachePanel key={prefix} previewActive={!!partialBinding} prefix={prefix} health={healthError?null:health} dirty={unsaved} currentRevision={revision} preparation={preparation} titles={tegolaTitles} onChanged={()=>{void refreshHealth();setRefreshEpoch(e=>e+1);}}/>
+    {project&&<section className="data-card" id="source-render-mode"><h2><Database size={18}/> {t("Режим получения данных")}</h2><label className="field">{t("Кеширование карты")}<select aria-label={t("Кеширование карты")} disabled={saving||unsaved||health?.public_viewer===true||!healthOk} value={directSql?'direct':'cached'} onChange={e=>{const direct=e.target.value==='direct';void applyStructure({...project,direct_sql:direct}).catch(err=>setProjectNotice(String(err)));}}><option value="cached">{t("Кеш Tegola (по умолчанию)")}</option><option value="direct">{t("Прямой SQL · без кеша")}</option></select></label><small className="muted">{t(directSql?"Запросы к PostGIS выполняются при рендере. Готовые изображения и исходные окна растров не кешируются. Старый кеш сохранён.":"Кеш Tegola используется для поддерживаемых векторных источников.")}</small></section>}
+    {!directSql&&<TegolaCachePanel key={prefix} previewActive={!!partialBinding} prefix={prefix} health={healthError?null:health} dirty={unsaved} currentRevision={revision} preparation={preparation} titles={tegolaTitles} onChanged={()=>{void refreshHealth();setRefreshEpoch(e=>e+1);}}/>}
     <section className="data-card settings-style"><h2><Palette size={18}/> {t("Оформление и генерализация")}</h2>
       {(stylesEnabled||palettesEnabled)&&<button className="secondary" disabled={saving||dataDirty||styleDirty} onClick={()=>setStyleLibraryOpen(true)}><Palette size={16}/> {t("Стили и палитры проекта")}</button>}
       <details className="data-disclosure settings-layer-editor"><summary><SlidersHorizontal size={16}/> <strong>{t("Шаблоны и параметры слоя")}</strong></summary>

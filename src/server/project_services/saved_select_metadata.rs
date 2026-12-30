@@ -127,6 +127,12 @@ mod tests{
     let first=verify_select(&mut client,&compiled,&g,"fixture-source","fixture-v1","public").await?;
     let same=verify_select(&mut client,&compiled,&g,"fixture-source","fixture-v1","public").await?;
     assert_eq!(first.source_fingerprint,same.source_fingerprint);
+    let native=g.read_native(&mut client,&compiled,&first,None,[-180.,-85.,180.,85.]).await?;
+    let filtered=g.read_native(&mut client,&compiled,&first,Some(&serde_json::from_value(json!({"op":"eq","column":"title","value":"THIS NAME CANNOT MATCH THE TEST FIXTURE"}))?),[-180.,-85.,180.,85.]).await?;
+    let geojson::GeoJson::FeatureCollection(native)=native.geojson else{panic!("native saved query result")};
+    let geojson::GeoJson::FeatureCollection(filtered)=filtered.geojson else{panic!("native saved query result")};
+    assert!(!native.features.is_empty()&&filtered.features.is_empty());
+    assert!(native.features.iter().all(|f| f.properties.as_ref().is_some_and(|p|p.get("title").is_some_and(|v|v.is_string())&&p.get("score").is_some_and(|v|v.is_number()))));
     let changed=verify_select(&mut client,&compiled,&g,"fixture-source","fixture-v2","public").await?;
     assert_ne!(first.source_fingerprint,changed.source_fingerprint);
     let newer=super::super::compile_select(&query.replace("p.rank * 2","p.rank * 3"),&allowed,"public")?;

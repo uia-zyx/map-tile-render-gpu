@@ -220,6 +220,7 @@ impl RasterBackend {
 }
 struct App {
     project_slug: Option<String>,
+    direct_sql: bool,
     tegola:Option<Arc<tegola_live::Runtime>>,
     tegola_activation_error:bool,
     view: Option<View>,
@@ -569,6 +570,7 @@ impl App {
             source_identities,
             diagnostics:diagnostics::DiagnosticStore::default(),
             project_slug: None,
+            direct_sql:false,
             tegola:None,
             tegola_activation_error:false,
             view: conf.view,
@@ -662,13 +664,13 @@ impl App {
                     if let Some(dependency)=self.ids.get(&source.layer_id).map(|&i|&self.layers[i]){
                         if dependency.dsn.is_some(){
                             dynamic_mask=true;
-                            tegola_mask|=tegola_live::selected(self)||source_cache::requires_tegola(dependency);
+                            tegola_mask|=tegola_live::required(self,dependency);
                         }
                     }
                 }
             }
         }
-        let tegola_source=tegola_mask||l.dsn.is_some()&&(tegola_live::selected(self)||source_cache::requires_tegola(l));
+        let tegola_source=tegola_mask||l.dsn.is_some()&&(tegola_live::required(self,l));
         if tegola_source{tegola_live::active(self)?.verify(self).map_err(|_|tegola_live::unavailable())?;}
         let key = tile_cache::Key::Layer(id, tile, gpu);
         let cache_started=std::time::Instant::now();
@@ -676,7 +678,7 @@ impl App {
         // layer PNG. A pure-vector project with neither cache still uses it.
         let source_cached=dynamic_mask||l.dsn.is_some()
             || (matches!(l.cfg.kind,Kind::Raster|Kind::Hillshade)&&l.cfg.raster_mbtiles.is_none()&&map_tile_render_gpu::raster_cache::configured());
-        if style.is_none() && !source_cached {
+        if !self.direct_sql && style.is_none() && !source_cached {
             let mut cache=self.cache.lock().unwrap();
             // Explicit refresh must discard stale per-raster bytes, not just
             // bypass the final composite. Failed reads never write.
@@ -686,7 +688,7 @@ impl App {
                 return Ok(data);
             }
         }
-        observability::layer_stage("tile_cache",&l.cfg.id,id,cache_started.elapsed(),if style.is_none()&&!fresh&&!source_cached{"miss"}else{"bypass"});
+        observability::layer_stage("tile_cache",&l.cfg.id,id,cache_started.elapsed(),if !self.direct_sql&&style.is_none()&&!fresh&&!source_cached{"miss"}else{"bypass"});
         // A mask may read another source; resolve BEFORE taking the target
         // render permit to avoid recursive semaphore admission.
         let mut atlas = masks::MaskAtlas::default();
@@ -733,14 +735,14 @@ impl App {
             match l.cfg.kind {
                 Kind::Raster => {
                     let started=std::time::Instant::now();
-                    let result=if l.cfg.raster_mbtiles.is_some(){raster_mbtiles::render(l,tile,false).await.map(|v|v.0)}else{sources::raster_tile_with_display(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,l.cfg.raster_display.as_ref(),fresh).await};
+                    let result=if l.cfg.raster_mbtiles.is_some(){raster_mbtiles::render(l,tile,false).await.map(|v|v.0)}else if self.direct_sql{sources::raster_tile_uncached(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,l.cfg.raster_display.as_ref()).await}else{sources::raster_tile_with_display(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,l.cfg.raster_display.as_ref(),fresh).await};
                     observability::layer_stage("raster_source",&l.cfg.id,id,started.elapsed(),if result.is_ok(){"ok"}else{"error"});
                     if let Err(ref error)=result{observability::source_failed(&l.cfg.id,id,observability::source_error(error));}
                     Arc::new(result.map_err(|e|diagnostics::SourceRenderFailure::from_source(e,id))?)
                 },
                 Kind::Hillshade => {
                     let started=std::time::Instant::now();
-                    let result=sources::hillshade_tile_fresh(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,&l.cfg.hillshade.clone().unwrap_or_default(),fresh).await;
+                    let settings=l.cfg.hillshade.clone().unwrap_or_default();let result=if self.direct_sql{sources::hillshade_tile_uncached(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,&settings).await}else{sources::hillshade_tile_fresh(l.cfg.path.as_ref().unwrap(),tile.bounds(),SIZE,&settings,fresh).await};
                     observability::layer_stage("hillshade_source",&l.cfg.id,id,started.elapsed(),if result.is_ok(){"ok"}else{"error"});
                     if let Err(ref error)=result{observability::source_failed(&l.cfg.id,id,observability::source_error(error));}
                     Arc::new(result.map_err(|e|diagnostics::SourceRenderFailure::from_source(e,id))?)
@@ -881,7 +883,7 @@ impl App {
         };
         let data = result;
         if tegola_source{tegola_live::active(self)?.verify(self).map_err(|_|tegola_live::unavailable())?;}
-        if style.is_none() && !source_cached {
+        if !self.direct_sql && style.is_none() && !source_cached {
             self.cache.lock().unwrap().put(key, data.clone());
         }
         Ok(data)

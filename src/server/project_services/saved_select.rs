@@ -232,6 +232,39 @@ impl GeometryContract{
         name(&self.column)?;ensure!(matches!(self.srid,3857|4326)&&matches!(self.geometry_type.as_str(),"Point"|"MultiPoint"|"LineString"|"MultiLineString"|"Polygon"|"MultiPolygon")&&self.fields.len()<=32,"unsupported geometry/output contract");
         for field in self.fields.keys(){name(field)?;ensure!(field!=&self.column&&field!="geom"&&!field.starts_with("__rms_"),"reserved/duplicate exposed output field");}Ok(())
     }
+    /// Execute a previously verified native projection without MVT encoding,
+    /// clipping or persistent caches. All caller predicates are typed, and
+    /// WKB count/size are bounded before any feature payload leaves PostGIS.
+    pub async fn read_native(&self,client:&mut tokio_postgres::Client,select:&SelectContract,verified:&metadata::VerifiedSelect,filter:Option<&crate::catalog::FilterExpr>,bbox:[f64;4])->Result<crate::sources::PostgisTileData>{
+        use tokio_postgres::types::ToSql;
+        use crate::source_failure::{SourceFailure,SourceFailureKind,DriverPhase,driver_failure};
+        self.validate()?;
+        ensure!(select.postgis_schema==verified.postgis_schema&&self.fields==verified.fields,"saved SELECT authority differs");
+        let [x0,y0,x1,y1]=bbox;
+        ensure!(bbox.iter().all(|v|v.is_finite())&&x0<x1&&y0<y1&&x0>=-180.&&x1<=180.&&y0>=-90.&&y1<=90.,"invalid direct SQL view bounds");
+        let p=q(&verified.postgis_schema)?;
+        let g=format!("CAST(t.{} AS {p}.geometry({},{}))",q(&self.column)?,self.geometry_type,self.srid);
+        let bounds=format!("{p}.st_transform({p}.st_makeenvelope($1::float8,$2::float8,$3::float8,$4::float8,4326),{})",self.srid);
+        let schema=crate::catalog::saved_query_output_metadata(self,verified)?;
+        let compiled=filter.map(|f|crate::catalog::compile_filter(f,&schema,5)).transpose()?;
+        let pred=compiled.as_ref().map(|f|format!(" AND ({})",f.predicate)).unwrap_or_default();
+        let fields=self.fields.keys().map(|f|Ok(format!("'{f}',t.{}",q(f)?))).collect::<Result<Vec<_>>>()?.join(",");
+        let properties=if fields.is_empty(){"'{}'::jsonb".to_owned()}else{format!("pg_catalog.jsonb_build_object({fields})")};
+        let count_limit=MAX_TILE_ROWS as i64;let byte_limit=32*1024*1024-1024;
+        // Never clip or quantize the native geometry; typmod enforces declared
+        // geometry/SRID/2D and the byte sentinel rejects the entire result.
+        let sql=format!("WITH selected AS MATERIALIZED(SELECT {p}.st_asbinary({p}.st_transform({g},4326),'NDR') AS wkb,({properties})::text AS props FROM ({}) AS t WHERE {g} IS NOT NULL AND NOT {p}.st_isempty({g}) AND {g} && {bounds}{pred} LIMIT {count_limit}), stats AS (SELECT count(*)::bigint AS n,coalesce(sum(octet_length(wkb)::bigint+octet_length(props)+64),0)::bigint AS total FROM selected) SELECT stats.n,stats.total,selected.wkb,selected.props,ARRAY[]::bool[] FROM stats LEFT JOIN selected ON stats.n < {count_limit} AND stats.total <= {byte_limit}",select.sql);
+        let mut args:Vec<&(dyn ToSql+Sync)>=vec![&x0,&y0,&x1,&y1];
+        if let Some(compiled)=&compiled{args.extend(compiled.parameters.iter().map(|v|v.as_sql()));}
+        let tx=client.build_transaction().read_only(true).start().await.map_err(|e|driver_failure(e,DriverPhase::Query,"direct saved SELECT transaction unavailable"))?;
+        tx.batch_execute(&format!("SET LOCAL statement_timeout='5s'; SET LOCAL lock_timeout='2s'; SET LOCAL work_mem='4MB'; SET LOCAL standard_conforming_strings=on; SET LOCAL search_path=pg_catalog,{p};")).await.map_err(|e|driver_failure(e,DriverPhase::Query,"direct saved SELECT transaction setup unavailable"))?;
+        let stage=crate::observability::Stage::start("postgis_query");
+        let rows=tx.query(&sql,&args).await.map_err(|e|driver_failure(e,DriverPhase::Query,"direct saved SELECT query failed"))?;
+        stage.finish("ok");
+        let (data,_)=crate::sources::decode_binary_rows(&rows,count_limit,byte_limit,0,self.srid as i32).ok_or(SourceFailure(SourceFailureKind::FeatureBudget))?;
+        tx.commit().await.map_err(|e|driver_failure(e,DriverPhase::Query,"direct saved SELECT completion failed"))?;
+        Ok(data)
+    }
     /// Spatial query is wrapped only around compiler-generated SELECT. The
     /// output limit is a **sentinel** one row beyond existing MVT feature
     /// admission; it must never be treated as partial successful output.

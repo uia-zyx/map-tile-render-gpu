@@ -444,9 +444,8 @@ async fn raster_source(s: &Shared, idx: usize, tile: Tile, gpu: bool, scale: f64
     let _permit=s.permits.clone().acquire_owned().await.map_err(|_|bad("shared raster renderer closed"))?;
     let started=Instant::now();
     let data=match layer.cfg.kind {
-        Kind::Raster=>if layer.cfg.raster_mbtiles.is_some(){raster_mbtiles::render(layer,tile,false).await.map(|v|v.0)}else{sources::raster_tile_with_display(path,tile.bounds(),tile.size(),layer.cfg.raster_display.as_ref(),fresh).await},
-        Kind::Hillshade=>sources::hillshade_tile_fresh(path,tile.bounds(),tile.size(),
-            &layer.cfg.hillshade.clone().unwrap_or_default(),fresh).await,
+        Kind::Raster=>if layer.cfg.raster_mbtiles.is_some(){raster_mbtiles::render(layer,tile,false).await.map(|v|v.0)}else if s.direct_sql{sources::raster_tile_uncached(path,tile.bounds(),tile.size(),layer.cfg.raster_display.as_ref()).await}else{sources::raster_tile_with_display(path,tile.bounds(),tile.size(),layer.cfg.raster_display.as_ref(),fresh).await},
+        Kind::Hillshade=>{let settings=layer.cfg.hillshade.clone().unwrap_or_default();if s.direct_sql{sources::hillshade_tile_uncached(path,tile.bounds(),tile.size(),&settings).await}else{sources::hillshade_tile_fresh(path,tile.bounds(),tile.size(),&settings,fresh).await}},
         _=>return Err(bad("not a raster source").into()),
     };
     observability::layer_stage("expanded_raster_source",&layer.cfg.id,idx,started.elapsed(),if data.is_ok(){"ok"}else{"error"});
@@ -569,7 +568,7 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
             if style.spatial_mask.is_some()||source_cache::overview_bbox_threshold(style,tile.z,l.cfg.postgis_simplify_m).is_some(){continue;}
             let bounds=source_cache::saved_composite_bbox(style,tile);
             let zoom=style.feature_zoom.as_ref().map(|r|(r,tile.z));
-            if let Some(key)=source_cache::GroupKey::for_layer(l,bounds,if s.source_cache.tight_bounds_enabled(){source_cache::tight_polygon_bounds(style,tile,bounds,l.cfg.postgis_simplify_m)}else{None},zoom,s.source_cache.auto_batch()){
+            if let Some(key)=source_cache::GroupKey::for_layer(l,bounds,if s.source_cache.tight_bounds_enabled(){source_cache::tight_polygon_bounds(style,tile,bounds,l.cfg.postgis_simplify_m)}else{None},zoom,s.source_cache.auto_batch(),s.direct_sql){
                 eligible.entry(key).or_default().push(*idx);
             }
         }
@@ -1012,6 +1011,7 @@ async fn render_png(
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 struct FinalLineage{stamp:Option<[u8;32]>,immutable:bool,raster:bool}
 fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,&'static str>{
+    if s.direct_sql{return Err("direct_sql_uncached");}
     use sha2::{Digest,Sha256};
     let lineage_started=Instant::now();
     let mut dependencies=BTreeSet::new();

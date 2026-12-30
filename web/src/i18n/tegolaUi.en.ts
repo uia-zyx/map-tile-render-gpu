@@ -1,4 +1,11 @@
 export default {
+ 'Режим получения данных':'Data retrieval mode',
+ 'Кеширование карты':'Map caching',
+ 'Кеш Tegola (по умолчанию)':'Tegola cache (default)',
+ 'Прямой SQL · без кеша':'Direct SQL · uncached',
+ 'Запросы к PostGIS выполняются при рендере. Готовые изображения и исходные окна растров не кешируются. Старый кеш сохранён.':'PostGIS requests run at render time. Rendered images and raster source windows are not cached. Existing caches are preserved.',
+ 'Кеш Tegola используется для поддерживаемых векторных источников.':'Tegola cache is used for supported vector sources.',
+
  'SQL Tegola обращается к отсутствующей таблице или колонке.':'Tegola SQL references a missing table or column.',
  'Роль PostgreSQL не может прочитать данные запроса Tegola.':'The PostgreSQL role cannot read the Tegola query source.',
  'Тип поля или функция SQL Tegola не поддерживается.':'A SQL field type or function is not supported.',

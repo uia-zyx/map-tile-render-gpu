@@ -69,6 +69,7 @@ fn combine(mut filters: Vec<FilterExpr>) -> Result<Option<FilterExpr>> {
 pub(super) fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
     ProjectDraft {
         title,
+        direct_sql: false,
         style_library: Vec::new(),
         palettes: Vec::new(),
         view: base.view.map(|v| ProjectView {
@@ -156,6 +157,7 @@ fn build(
     cache_budget: Arc<CacheBudget>,
 ) -> Result<Shared> {
     draft.validate()?;
+    ensure!(!draft.direct_sql||!request_guard::public_viewer_enabled(),"direct SQL mode is private; public viewer requires the configured cache policy");
     let mut src = HashMap::new();
     let mut overlays:HashMap<&str,(Arc<Scene>,DrawingGeometry)>=HashMap::new();
     let mut budget = ASSET_MAX;
@@ -542,6 +544,7 @@ fn build(
         tegola:None,
         tegola_activation_error:false,
         project_slug: Some(k.to_owned()),
+        direct_sql:draft.direct_sql,
         view,
         attribution: base.attribution.clone(),
         layers,
@@ -567,7 +570,7 @@ fn build(
 fn bind_disk_tiles(app:&mut Shared,draft:&ProjectDraft,revision:Option<&str>){
     if let Some(owned)=Arc::get_mut(app){
         let cache=owned.disk_cache.clone();
-        owned.disk_tiles=cache.and_then(|cache|cache.bind(owned,draft,revision));
+        owned.disk_tiles=if owned.direct_sql {None}else{cache.and_then(|cache|cache.bind(owned,draft,revision))};
     }
     super::tegola_live::bind(app,revision);
 }
@@ -701,7 +704,7 @@ impl Projects {
                 app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(fail)?;
             }
             let revision=store.write_active_versioned(&k,&draft,expected.as_deref(),rollback.as_deref()).map_err(history_error)?;
-            if let Err(_)=tegola_compile::manager::rebind_paint(&app,revision.as_deref()){
+            if !app.direct_sql&&tegola_compile::manager::rebind_paint(&app,revision.as_deref()).is_err(){
                 tracing::warn!(target:"map_tile_render_gpu::tegola","paint rebind not available; explicit activation required");
             }
             bind_disk_tiles(&mut app,&draft,revision.as_deref());
@@ -711,7 +714,7 @@ impl Projects {
         if !create {
             if let Some(previous)=cache.peek(key) {
                 if let Some(owned)=Arc::get_mut(&mut app) {
-                    owned.source_cache=previous.source_cache.clone();
+                    if owned.direct_sql==previous.direct_sql{owned.source_cache=previous.source_cache.clone();}
                 }
             }
         }
@@ -808,7 +811,7 @@ async fn change_drawing(s:Service,k:String,change:DrawingChange)->ApiResult<Json
     // Drawing data and project/PNG revisions are freshly built above. Only
     // immutable PostGIS query/parent data can cross this local drawing edit.
     let mut app=app;
-    if let Some(previous)=cache.peek(&k){if let Some(owned)=Arc::get_mut(&mut app){owned.source_cache=previous.source_cache.clone();}}
+    if let Some(previous)=cache.peek(&k){if let Some(owned)=Arc::get_mut(&mut app){if owned.direct_sql==previous.direct_sql{owned.source_cache=previous.source_cache.clone();}}}
     cache.put(k,app);
     Ok(Json(value))
 }
@@ -844,7 +847,7 @@ async fn list(State(s): State<Service>) -> ApiResult<Json<Value>> {
     // Merely saving a project, or opting into the worker, is not readiness.
     let default_project=if let Some(key)=s.default_project.as_ref(){
         match s.get(key).await{
-            Ok(app) if compatible_tegola_ready(&app)=>Some(key.clone()),_=>None,
+            Ok(app) if app.direct_sql||compatible_tegola_ready(&app)=>Some(key.clone()),_=>None,
         }
     }else{None};
     Ok(Json(json!({"enabled":true,"projects":items.into_iter().map(|(id,title)|json!({"id":id,"title":title})).collect::<Vec<_>>(),"presets":builtin::available(&s.base),"default_project":default_project})))
@@ -870,6 +873,7 @@ async fn create(
     } else {
         ProjectDraft {
             title: req.title,
+            direct_sql: false,
             view: None,
             sources: vec![],
             nodes: vec![],
@@ -1486,7 +1490,7 @@ fn tegola_example_draft(base:&Shared)->Result<ProjectDraft>{
     }
     ensure!(nodes.len()==IDS.len(),"configured regional catalogue lacks required basic vector leaves");
     let base_view=base.view.context("regional source view required")?;
-    let draft=ProjectDraft{title:"Tegola · Базовая векторная карта / Basic vector map".into(),view:Some(ProjectView{lon:base_view.lon,lat:base_view.lat,zoom:base_view.zoom.clamp(14,17)}),sources,nodes,style_library:vec![],palettes:vec![]};
+    let draft=ProjectDraft{direct_sql:false,title:"Tegola · Базовая векторная карта / Basic vector map".into(),view:Some(ProjectView{lon:base_view.lon,lat:base_view.lat,zoom:base_view.zoom.clamp(14,17)}),sources,nodes,style_library:vec![],palettes:vec![]};
     draft.validate()?;Ok(draft)
 }
 fn tegola_example_probe(view:&ProjectView)->Result<Tile>{
@@ -1827,6 +1831,33 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         rgba(&b)
     }
+    #[tokio::test]
+    async fn project_direct_mode_bypasses_even_local_tile_and_composite_cache() {
+        let dir=tempfile::tempdir().unwrap();
+        let base=setup(&dir).await;
+        let root=dir.path().join("projects");
+        let routes=router(ProjectStore::new(Some(root.clone())).unwrap(),base.clone());
+        let scope="/api/projects/direct";
+        assert_eq!(call(&routes,"POST",scope,Some(create_body("Direct"))).await.0,StatusCode::OK);
+        let mut draft=get_active(&routes,"direct").await;
+        assert!(draft.get("direct_sql").is_none());
+        draft["direct_sql"]=json!(true);
+        assert_eq!(call(&routes,"PUT",scope,Some(draft)).await.0,StatusCode::OK);
+        let cfg=get_active(&routes,"direct").await;assert_eq!(cfg["direct_sql"],true);
+        let uri=format!("{scope}/composite/0/0/0.png?layers=same&renderer=cpu");
+        for _ in 0..2 {
+            let response=routes.clone().oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(),StatusCode::OK);
+            assert_eq!(response.headers()["x-map-cache"],"MISS");
+            assert_eq!(response.headers()["cache-control"],"no-store");
+            let png=to_bytes(response.into_body(),1024*1024).await.unwrap();
+            assert_eq!(rgba(&png),[0,255,0,255]);
+        }
+        let reopened=router(ProjectStore::new(Some(root)).unwrap(),base);
+        assert_eq!(get_active(&reopened,"direct").await,cfg);
+        assert_eq!(read_tile(&reopened,"direct").await,[0,255,0,255]);
+    }
+
     #[tokio::test]
     async fn scale_denominator_projects_wms_source_cache_and_reload() {
         let dir = tempfile::tempdir().unwrap();

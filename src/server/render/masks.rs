@@ -128,7 +128,7 @@ async fn source_samples(
             .map_err(|_| busy())?
     };
     let layer = &app.layers[idx];
-    let cached=layer.scene.is_none()&&layer.dsn.is_some()&&(super::tegola_live::selected(app)||source_cache::requires_tegola(layer));
+    let cached=layer.scene.is_none()&&layer.dsn.is_some()&&(super::tegola_live::required(app,layer));
     let local = if let Some(scene)=layer.scene.clone(){
         Some(scene)
     }else if cached{
