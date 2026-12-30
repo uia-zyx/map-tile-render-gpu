@@ -72,6 +72,7 @@ type response struct {
 	SQLState          string `json:"sqlstate,omitempty"`
     PagePhase string `json:"page_phase,omitempty"`
     PageRows uint32 `json:"page_rows,omitempty"`
+    PageStage *pageStageReceipt `json:"page_stage,omitempty"`
 	ExpandedBytes     int    `json:"expanded_bytes,omitempty"`
 	Z                 uint   `json:"z"`
 	X                 uint   `json:"x"`

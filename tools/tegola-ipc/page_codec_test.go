@@ -4,6 +4,8 @@ package main
 
 import (
  "bytes"
+ "errors"
+ "math/rand"
  "encoding/base64"
  "encoding/json"
  "os"
@@ -43,3 +45,16 @@ func TestActualPostGISSelectedCompletePageBundle(t *testing.T){
  t.Logf("ACTUAL_POSTGIS_STAGED_PAGE_BUNDLE_PASS pages=%d",len(got))
 }
 func fmtPageID(v uint32)string{return strconv.FormatUint(uint64(v),10)}
+
+func TestPageStageFailureWitnessPreservesExactLimits(t *testing.T){
+ f,err:=os.CreateTemp(t.TempDir(),"stage-limit");if err!=nil{t.Fatal(err)};defer f.Close()
+ raw:=fixtureFrame("l_aa",[]byte{0x18,1,0x22,3,9,0,0});row:=completePageRow{Features:1,WKBBytes:41,Bounds:[4]float64{-2,1,-1,2},Raw:raw};i:=0
+ next:=func()(completePageRow,bool,error){if i>maxParentPages{return completePageRow{},false,nil};r:=row;r.ID=int64(i);i++;return r,true,nil}
+ _,err=writeCompletePageBundle(f,"l_aa",next);var stage *pageStageFailure
+ if !errors.As(err,&stage)||stage.receipt.Reason!="parent_page_count"||stage.receipt.CompletedPages!=maxParentPages||stage.receipt.PageID!=int64(maxParentPages)||stage.receipt.StagedBytes<=7{t.Fatalf("missing page count witness %#v",stage)}
+ missing:=row;missing.Raw=nil;if _,err=pageRecord(missing,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_missing_payload"||stage.receipt.ExpandedBytes!=0{t.Fatal("missing payload witness",err)}
+ expanded:=row;expanded.Raw=make([]byte,maxExpanded+1);if _,err=pageRecord(expanded,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_expanded_bytes"||stage.receipt.ExpandedBytes!=maxExpanded+1{t.Fatal("expanded page witness",err)}
+ payload:=make([]byte,3<<20);rand.New(rand.NewSource(95)).Read(payload);compressed:=row;compressed.Raw=fixtureFrame("l_aa",payload)
+ if _,err=pageRecord(compressed,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_compressed_bytes"||stage.receipt.CompressedBytes<=maxTile{t.Fatal("compressed page witness",err)}
+ t.Logf("PAGE_STAGE_DIAGNOSTIC_LIMITS_PASS compressed=%d expanded=%d",stage.receipt.CompressedBytes,stage.receipt.ExpandedBytes)
+}

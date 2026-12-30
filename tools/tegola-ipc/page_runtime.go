@@ -94,6 +94,12 @@ func (r *runtime) preparePages(ctx context.Context,req request)response{
  return response{OK:true,Prepared:true,Z:z,X:x,Y:y,Key:k,Token:token,StagingKey:filepath.Base(r.pendingDir)+"/"+filepath.Base(stage),Bytes:e.size,SHA256:e.sha}
 }
 func pageQueryError(err error)response{
+ var stage *pageStageFailure
+ if errors.As(err,&stage){
+  p:=stage.receipt;code:="page_staging_budget"
+  switch p.Reason{case "invalid_page_id","invalid_page_bounds","page_frame_invalid","page_order":code="page_frame_invalid";case "page_encode_failed":code="page_query_failed"}
+  return response{Error:code,PagePhase:"stage",PageRows:uint32(p.CompletedPages+1),PageStage:&p}
+ }
  var f *pageQueryFailure
  if errors.As(err,&f){code:="page_query_failed";if f.Deadline{code="deadline"};return response{Error:code,SQLState:f.State,PagePhase:f.Phase,PageRows:f.Rows}}
  switch err.Error(){

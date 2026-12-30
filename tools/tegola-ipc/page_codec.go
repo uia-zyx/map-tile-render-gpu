@@ -41,11 +41,34 @@ func validPageBounds(b [4]float64)bool{
     for i,v:=range b{if math.IsNaN(v)||math.IsInf(v,0)||math.Abs(v)>[]float64{180,90,180,90}[i]{return false}}
     return b[0]<=b[2]&&b[1]<=b[3]
 }
+// Numeric-only failure witness from the exact attempted page. This preserves
+// the ordinary per-page and aggregate stage limits and contains no payload,
+// SQL, source properties or filesystem path.
+type pageStageReceipt struct{
+ Reason string `json:"reason"`
+ PageID int64 `json:"page_id"`
+ Features int64 `json:"features"`
+ WKBBytes int64 `json:"wkb_bytes"`
+ ExpandedBytes int `json:"expanded_bytes"`
+ CompressedBytes int `json:"compressed_bytes"`
+ CompletedPages int `json:"completed_pages"`
+ StagedBytes int `json:"staged_bytes"`
+}
+type pageStageFailure struct{receipt pageStageReceipt}
+func(e *pageStageFailure)Error()string{return "page stage "+e.receipt.Reason}
+func pageStageError(reason string,row completePageRow,compressed,completed,staged int)error{
+    return &pageStageFailure{pageStageReceipt{reason,row.ID,row.Features,row.WKBBytes,len(row.Raw),compressed,completed,staged}}
+}
 func pageRecord(row completePageRow,group string)(completePageRecord,error){
     var p completePageRecord
-    if row.ID<0||row.ID>int64(^uint32(0))||row.Features<=0||row.Features>20000||row.WKBBytes<=0||row.WKBBytes>4<<20||!validPageBounds(row.Bounds)||len(row.Raw)==0||len(row.Raw)>maxExpanded{return p,errors.New("page row exceeds bounds")}
-    order,_,err:=groupFrames(row.Raw,map[string]bool{group:true});if err!=nil||len(order)!=1||order[0]!=group{return p,errors.New("invalid page frame")}
-    encoded,err:=groupGzip(row.Raw);if err!=nil||len(encoded)>maxTile{return p,errors.New("page compressed budget exceeded")}
+    if row.ID<0||row.ID>int64(^uint32(0)){return p,pageStageError("invalid_page_id",row,0,0,0)}
+    if row.Features<=0||row.Features>20000{return p,pageStageError("page_feature_count",row,0,0,0)}
+    if row.WKBBytes<=0||row.WKBBytes>4<<20{return p,pageStageError("page_wkb_bytes",row,0,0,0)}
+    if !validPageBounds(row.Bounds){return p,pageStageError("invalid_page_bounds",row,0,0,0)}
+    if len(row.Raw)==0{return p,pageStageError("page_missing_payload",row,0,0,0)}
+    if len(row.Raw)>maxExpanded{return p,pageStageError("page_expanded_bytes",row,0,0,0)}
+    order,_,err:=groupFrames(row.Raw,map[string]bool{group:true});if err!=nil||len(order)!=1||order[0]!=group{return p,pageStageError("page_frame_invalid",row,0,0,0)}
+    encoded,err:=groupGzip(row.Raw);if err!=nil{return p,pageStageError("page_encode_failed",row,0,0,0)};if len(encoded)>maxTile{return p,pageStageError("page_compressed_bytes",row,len(encoded),0,0)}
     sum:=sha256.Sum256(encoded)
     p.Descriptor=completePageDescriptor{uint32(row.ID),uint32(row.Features),uint64(row.WKBBytes),row.Bounds,uint32(len(encoded)),hex.EncodeToString(sum[:])}
     p.Gzip=encoded;return p,nil
@@ -82,10 +105,10 @@ func writeCompletePageBundle(w io.WriteSeeker,group string,next func()(completeP
     descriptors:=[]completePageDescriptor{};size:=7
     for {
         row,ok,err:=next();if err!=nil{return nil,err};if !ok{break}
-        if len(descriptors)>=maxParentPages{return nil,errors.New("parent page count budget exceeded")}
-        page,err:=pageRecord(row,group);if err!=nil{return nil,err};d:=page.Descriptor
-        if len(descriptors)>0&&d.ID<=descriptors[len(descriptors)-1].ID{return nil,errors.New("page order or identity mismatch")}
-        size+=pageHeaderBytes+len(page.Gzip);if size>maxPageBundleBytes{return nil,errors.New("parent page staging budget exceeded")}
+        if len(descriptors)>=maxParentPages{return nil,pageStageError("parent_page_count",row,0,len(descriptors),size)}
+        page,err:=pageRecord(row,group);if err!=nil{var f *pageStageFailure;if errors.As(err,&f){f.receipt.CompletedPages=len(descriptors);f.receipt.StagedBytes=size};return nil,err};d:=page.Descriptor
+        if len(descriptors)>0&&d.ID<=descriptors[len(descriptors)-1].ID{return nil,pageStageError("page_order",row,len(page.Gzip),len(descriptors),size)}
+        size+=pageHeaderBytes+len(page.Gzip);if size>maxPageBundleBytes{return nil,pageStageError("parent_staging_bytes",row,len(page.Gzip),len(descriptors),size)}
         if err=writePageRecord(w,page);err!=nil{return nil,err};descriptors=append(descriptors,d)
     }
     if _,err:=w.Seek(5,io.SeekStart);err!=nil{return nil,err}
