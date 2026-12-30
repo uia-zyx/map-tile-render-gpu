@@ -195,6 +195,16 @@ pub(super) fn source_error(app:&App,idx:Option<usize>,target:Tile,error:anyhow::
 /// Complete original source geometry is independent of the encoded
 /// marker's scale. Select the finest single source key covering the exact
 /// requested bounds, including any native label collision neighborhood.
+/// Complete line/polygon scenes cannot contribute point marks. With no
+/// active text at this actual zoom, the shared overlay collector is empty.
+/// Only the internally-generated composite search rectangle may be narrowed;
+/// explicit caller bounding boxes and expanded viewports are unchanged.
+pub(in crate::server) fn original_request_bbox(target:Tile,bbox:[f64;4],style:&Style)->[f64;4]{
+    if !target.is_metatile()&&!style.label.as_ref().is_some_and(|label|label.active(target.z))
+        &&bbox==super::source_cache::saved_composite_bbox(style,target){
+        target.lonlat_bounds(style.query_padding_for_zoom(target.z))
+    }else{bbox}
+}
 pub(in crate::server) fn original_source_anchor(target:Tile,cap:u8,bbox:[f64;4])->Result<Tile>{
     ensure!(bbox.iter().all(|v|v.is_finite())&&bbox[0]<=bbox[2]&&bbox[1]<=bbox[3],"invalid complete geometry search extent");
     let first=Tile::new(target.z,target.x,target.y)?;
@@ -307,7 +317,7 @@ impl Runtime{
         ensure!(!self.zoom_policies.contains_key(&idx)||target.z<=self.cache.maxzoom(),"Tegola source simplification requires actual XYZ");
         if original.is_some(){
             ensure!(self.cache.group_shards_enabled()&&!self.zoom_policies.contains_key(&idx),"complete geometry source policy differs");
-            return Ok((spec,original_source_anchor(target,self.cache.maxzoom(),bbox)?));
+            return Ok((spec,original_source_anchor(target,self.cache.maxzoom(),original_request_bbox(target,bbox,style))?));
         }
         let anchor=shared_physical_anchor(target,self.cache.maxzoom())?;
         let coverage=anchor.lonlat_bounds(sources::MVT_BUFFER_PX);

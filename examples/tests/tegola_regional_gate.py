@@ -62,10 +62,26 @@ class RegionalGate:
         status=self.obj(prefix+'/tegola/status');assert status['selected'] and status['available'] and status['map']==plan['map'] and status['style_revision']==revision and status['data_revision']==generation and status['maxzoom']==22,status
         after=self.query_counts();assert after['direct']==before['direct'],(prefix,'activation executed direct SQL fallback',before,after)
         q=urllib.parse.urlencode({'map':plan['map'],'rev':revision});url=prefix+f'/tegola/tiles/{z}/{x}/{y}.pbf?'+q
-        h,pbf=self.request(url);assert (pbf or allow_empty) and h.get_content_type()=='application/vnd.mapbox-vector-tile',(prefix,h,pbf[:80])
-        filled=self.query_counts();h2,second=self.request(url);assert pbf==second and self.query_counts()==filled,(prefix,'warm PBF changed or performed SQL')
-        assert filled['direct']==before['direct'] and filled['mvt']-before['mvt']<=plan['query_groups'],(prefix,before,filled,plan['query_groups'])
-        print('TEGOLA_REGIONAL_READY',prefix,revision,plan['map'],'PBF bytes',len(pbf),'sha256',hashlib.sha256(pbf).hexdigest(),'cold source calls',filled['mvt']-before['mvt'],'direct SQL0, repeat SQL0',flush=True)
+        if plan['maplibre_style_compatible']:
+            h,pbf=self.request(url);assert (pbf or allow_empty) and h.get_content_type()=='application/vnd.mapbox-vector-tile',(prefix,h,pbf[:80])
+            filled=self.query_counts();h2,second=self.request(url);assert pbf==second and self.query_counts()==filled,(prefix,'warm PBF changed or performed SQL')
+            assert filled['direct']==before['direct'] and filled['mvt']-before['mvt']<=plan['query_groups'],(prefix,before,filled,plan['query_groups'])
+            print('TEGOLA_REGIONAL_READY',prefix,revision,plan['map'],'PBF bytes',len(pbf),'sha256',hashlib.sha256(pbf).hexdigest(),'cold source calls',filled['mvt']-before['mvt'],'direct SQL0, repeat SQL0',flush=True)
+        else:
+            # Native-only full-original/labeled/raster paint is intentionally
+            # not a misleading standard MapLibre style or raw private group.
+            denied=self.query_counts()
+            try:self.request(url)
+            except AssertionError as error:assert error.args[0][1]==400,(url,error.args)
+            else:raise AssertionError('unsupported rich project exposed native private PBF')
+            assert self.query_counts()==denied
+            # Keep full authored visible style: no layer selection/filtering,
+            # no recover_sources or omitted-source preview.
+            png_url=prefix+f'/composite/{z}/{x}/{y}.png?renderer=cpu'
+            h,png=self.request(png_url);assert png.startswith(b'\\x89PNG\\r\\n\\x1a\\n') and h.get('X-Map-Partial')!='true'
+            filled=self.query_counts();h2,second=self.request(png_url);assert png==second and self.query_counts()==filled,(prefix,'warm full native PNG changed or performed SQL')
+            assert filled['direct']==before['direct'],(prefix,before,filled)
+            print('TEGOLA_REGIONAL_READY_NATIVE',prefix,revision,plan['map'],'complete visible PNG bytes',len(png),'sha256',hashlib.sha256(png).hexdigest(),'cold source calls',filled['mvt']-before['mvt'],'direct SQL0, repeat SQL0, private PBF denied',flush=True)
         self.verified[prefix]=status
         return status
 

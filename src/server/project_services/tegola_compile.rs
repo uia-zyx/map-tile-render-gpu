@@ -60,7 +60,7 @@ pub(in crate::server) fn source_zoom_policy(l:&Layer,style:&Style,kind:MvtGeomet
 /// because native generalization/label paint still sees the complete source.
 pub(in crate::server) fn original_coverage_contract(l:&Layer,style:&Style)->std::result::Result<(),&'static str>{
  for z in (l.cfg.min_zoom..=l.cfg.max_zoom).filter(|z|l.cfg.scale_range().includes(super::super::scale_visibility::xyz(*z))){
-  let required=style.query_padding_for_zoom(z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING);
+  let required=if style.label.as_ref().is_some_and(|label|label.active(z)){style.query_padding_for_zoom(z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING)}else{style.query_padding_for_zoom(z)};
   if required>64.*2f64.powi(i32::from(z)){return Err("original_full_geometry_world_coverage_required")}
  }Ok(())
 }

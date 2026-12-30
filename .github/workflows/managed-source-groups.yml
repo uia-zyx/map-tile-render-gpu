@@ -6,6 +6,13 @@ on:
       - 'web/src/domain/project/sourceGroups.ts'
       - 'web/src/components/data/ProjectStructureEditor.tsx'
       - 'src/server/project_services/live_projects.rs'
+      - 'src/server/project_services/tegola_compile.rs'
+      - 'src/server/project_services/tegola_manager.rs'
+      - 'src/server/project_services/tegola_original_sql.rs'
+      - 'src/server/api/tegola_live.rs'
+      - 'src/data/mvt_decode.rs'
+      - 'src/data/tegola_project_cache.rs'
+      - 'src/data/tegola_group_cache.rs'
       - 'tests/managed_source_groups_browser_smoke.mjs'
       - '.github/workflows/managed-source-groups.yml'
   workflow_dispatch:

@@ -4,7 +4,7 @@
 use super::*;
 use std::process::Stdio;
 use tokio::{io::{AsyncBufReadExt,AsyncReadExt,AsyncWriteExt},process::{Child,Command}};
-use map_tile_render_gpu::{tegola_project_cache::TegolaProjectCache,mvt_decode::ancestor_tile};
+use map_tile_render_gpu::{tegola_project_cache::{TegolaProjectCache,CacheFault},mvt_decode::ancestor_tile};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in super::super) struct ActivateRequest {
@@ -314,20 +314,23 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
    for (idx,l) in app.layers.iter().enumerate(){if project_source_visibility_mask(&app,idx,r.cache_maxzoom,mask_profile)&(1u32<<tile.z)!=0{
     if let Some(name)=b.bindings["leaves"][&l.cfg.id]["source_layer"].as_str(){
      let anchor=if native.original_geometry_source(name).is_some(){
-      super::super::super::tegola_live::original_source_anchor(render_target,r.cache_maxzoom,super::super::super::source_cache::saved_composite_bbox(&l.cfg.style,render_target))?
+      let bbox=super::super::super::source_cache::saved_composite_bbox(&l.cfg.style,render_target);
+      let bbox=super::super::super::tegola_live::original_request_bbox(render_target,bbox,&l.cfg.style);
+      super::super::super::tegola_live::original_source_anchor(render_target,r.cache_maxzoom,bbox)?
      }else{tile};
      anchors.entry((anchor.z,anchor.x,anchor.y)).or_default().insert(name.to_owned());
     }
    }}
    ensure!(!anchors.is_empty()&&anchors.len()<=3,"readiness probe selects unsupported native coverage group count");
+   tracing::debug!(target:"map_observability",message="tegola_readiness_anchors",map=%b.map,count=anchors.len(),groups=anchors.values().map(BTreeSet::len).sum::<usize>());
    let mut bytes=0usize;let mut digests=Vec::new();
    for ((z,x,y),groups) in anchors{
     let anchor=Tile::new(z,x,y)?;
     let checked=if r.offline_only{native.read_ready_groups_async(anchor,&groups).await?.context("offline readiness groups missing")?}
-      else{native.acquire_groups_with(anchor,&groups,||async{Ok(())}).await?};
+      else{native.acquire_groups_with(anchor,&groups,||async{Ok(())}).await.map_err(|e|CacheFault::at(e,"activation_readiness",Some(anchor),None))?};
     bytes=bytes.checked_add(checked.encoded().bytes.len()).context("readiness byte count overflow")?;
     digests.push(hex(&Sha256::digest(&checked.encoded().bytes)));
-    checked.into_validated(&native)?;
+    checked.into_validated(&native).map_err(|e|CacheFault::at(e,"activation_readiness",Some(anchor),None))?;
    }
    let digest=if digests.len()==1{digests.remove(0)}else{hex(&Sha256::digest(digests.join("|").as_bytes()))};
    Ok((bytes,digest))
@@ -337,7 +340,14 @@ pub(in super::super) async fn activate(State(s):State<Service>,AxPath(k):AxPath<
    checked.into_validated(&native)?;Ok((bytes,digest))
   }
  }.await;
- let (bytes,digest)=match checked{Ok(v)=>v,Err(_)=>{drop(lease);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY,"Tegola readiness tile exceeded profile or is unavailable; previous generation unchanged".into()))}};
+ let (bytes,digest)=match checked{Ok(v)=>v,Err(error)=>{
+  let fault=CacheFault::from_error(&error,"activation_readiness",Some(tile));
+  let anchor=fault.anchor.unwrap_or(tile);
+  tracing::warn!(target:"map_observability",message="tegola_activation_fault",map=%b.map,phase=fault.phase,cause=fault.cause,class=?fault.class,source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,encoded_bytes=?fault.encoded_bytes,expanded_bytes=?fault.expanded_bytes);
+  let detail=format!("Tegola readiness failed; previous generation unchanged; {} / {}; source {}/{}/{}",fault.phase,fault.cause,anchor.z,anchor.x,anchor.y);
+  drop(lease);if started{tokio::spawn(retire(k.clone(),b.map.clone(),pointer.clone()));}
+  return Err(ApiErrorData::typed(StatusCode::UNPROCESSABLE_ENTITY,&detail,"tegola_activation_readiness",false).at("tegola_source",None))
+ }};
  drop(lease);
  let mut lock=s.snapshots.lock().await;
  if s.store.active_revision(&k).map_err(fail)?.as_deref()!=Some(r.revision.as_str())||read_pointer(&pointer).map_err(|_|bad("active pointer unavailable"))?!=original{
