@@ -2,6 +2,7 @@ import {useTranslation,translateIssue} from "../../i18n";
 import {useEffect,useRef,useState} from 'react';
 import {Database,Layers3,Trash2,X,ChevronUp,ChevronDown,Upload,FolderOpen,Plus,File,Search,ChevronLeft,ChevronRight,ChevronDown as Expand} from 'lucide-react';
 import {CogPreparation} from './CogPreparation';
+import {OnlineDataCatalog} from './OnlineDataCatalog';
 import {CatalogFieldBrowser} from './CatalogFieldBrowser';
 import {groupProjectSources,sourceGroupMatches,type SourceGroup} from '../../domain/project/sourceGroups';
 import {CompositionOptions} from '../styles/CompositionOptions';
@@ -240,6 +241,7 @@ export function ProjectStructureEditor(p:Props){
        {uploadError&&<p role="alert" className="notice warning">{translateIssue(t,uploadError)}</p>}
       </div>
      </section>
+     <OnlineDataCatalog key={p.prefix} prefix={p.prefix} onReady={item=>{setAssets(previous=>[...previous.filter(a=>a.path!==item.path),item].sort((a,b)=>a.path.localeCompare(b.path)));chooseAsset(item.path);}}/>
      <section className="data-card data-add-section" aria-label={t("Добавить источник")}>
       <div className="data-section-heading"><h2><Plus size={18}/> {t("Добавить источник")}</h2></div>
       <div className="data-add-form">

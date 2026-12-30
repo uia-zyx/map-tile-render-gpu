@@ -502,3 +502,54 @@ Official PostgreSQL 16 references:
 [When to JIT](https://www.postgresql.org/docs/16/jit-decision.html),
 [Autovacuum](https://www.postgresql.org/docs/16/runtime-config-autovacuum.html).
 PostGIS [Performance Tips](https://postgis.net/docs/manual-dev/en/performance_tips.html).
+
+
+### WAL, background-worker and checkpoint settings
+
+The example also applies `huge_pages=try` (never requires host Huge Pages),
+uses enough `max_worker_processes` slots for the configured parallel executor,
+and checks autovacuum every 30 seconds. Auto mode uses a 1–4 GiB WAL
+target bounded by its memory budget and the visible PostgreSQL volume's
+available space. This is a soft checkpoint target; PostgreSQL may exceed it.
+The 10-minute checkpoints spread write I/O across 90% of their interval;
+WAL full-page compression (bundled PGLZ) is enabled only on machines with
+at least four effective CPUs and four GiB available memory. All are optional
+operator overrides. On a constrained system, leave conservative limits in
+place. WAL changes mainly help import/update workloads, not cache-hit reads.
+No changes to fsync, synchronous_commit, full_page_writes, or host sysctl.
+
+Do not force 64 MiB WAL buffers: PostgreSQL automatically sizes them; nor
+load all OSM pages at startup. `pg_prewarm` and `pg_stat_statements` can be
+explicitly configured by a database administrator, but may increase cold
+startup I/O or contention and require supported extensions; the example
+does not create them, enable SQL-text logging, or rewrite database schemas.
+Existing indexes can be observed through the read-only maintenance report;
+there is no automatic new index creation, CLUSTER, VACUUM FULL, or REINDEX.
+
+See [PostgreSQL 16 WAL configuration](https://www.postgresql.org/docs/16/wal-configuration.html),
+[WAL parameters](https://www.postgresql.org/docs/16/runtime-config-wal.html),
+[pg_prewarm](https://www.postgresql.org/docs/16/pgprewarm.html), and
+[pg_stat_statements](https://www.postgresql.org/docs/16/pgstatstatements.html).
+
+### Открытые онлайн-данные в Studio
+
+На вкладке «Данные» откройте «Открытые онлайн-данные». Поддерживаются
+выбранные обзорные слои Natural Earth (GeoJSON, public domain) и региональные
+OSM PBF Geofabrik (ODbL). Скачивание выполняется на сервере после явного
+нажатия оператора; видны пройденный объём, отмена и результат проверки.
+Слой GeoJSON сохраняется в обычную библиотеку проекта и выбирается для
+подключения к карте. Для OSM PBF проверяется опубликованная Geofabrik MD5
+(проверка целостности, не криптографическая подпись), рассчитывается SHA-256,
+а сам файл сохраняется в `<project>/online-downloads/` внутри корневой
+папки проектов. Для стандартного локального Compose это
+`examples/store/projects/<project>/online-downloads/<file>.osm.pbf`.
+Укажите **абсолютный** путь к нему в `OSM_PBF` и показанную сумму в
+`OSM_SHA256` в `examples/.env.local` и запустите явную команду импортера:
+`docker compose --env-file .env --env-file .env.local --project-directory . -f import/compose.yml run --rm --build importer`
+из `examples` (включайте второй `--env-file`, только если файл существует).
+Скачивание само по себе **не меняет** активное поколение или данные PostGIS.
+Лимит региональных загрузок: 2 GiB в папке проекта суммарно, максимум
+8 файлов; удаление старых загруженных PBF остаётся решением оператора.
+Никакие произвольные URL, общедоступные растровые тайлы или автоматическое
+принятие лицензий не используются. Обычный PDF не считается геоданными;
+GeoPDF необходимо заранее преобразовать в геопривязанный GeoTIFF.

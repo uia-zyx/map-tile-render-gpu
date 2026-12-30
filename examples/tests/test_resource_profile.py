@@ -118,6 +118,27 @@ class ResourceProfile(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 profile(4096,2,**bad)
 
+    def test_wal_and_background_worker_profile(self):
+        small=profile(4096,2)
+        self.assertEqual((small["max_wal_size"],small["wal_compression"],small["huge_pages"]),("1024MB","off","try"))
+        self.assertEqual((small["checkpoint_timeout"],small["checkpoint_completion_target"],small["autovacuum_naptime"]),("10min","0.9","30s"))
+        p=profile(32768,16)
+        self.assertEqual((p["wal_compression"],p["max_worker_processes"]),("on","10"))
+        self.assertGreaterEqual(int(p["max_worker_processes"]),int(p["max_parallel_workers"]))
+        legacy=profile(4096,2,REGION_PG_PROFILE="legacy")
+        self.assertEqual((legacy["min_wal_size"],legacy["checkpoint_timeout"],legacy["wal_compression"]),("80MB","5min","off"))
+        override=profile(4096,2,REGION_PG_MAX_WAL_SIZE="2GB",REGION_PG_MIN_WAL_SIZE="512MB",
+            REGION_PG_WAL_COMPRESSION="pglz",REGION_PG_CHECKPOINT_TIMEOUT="15min",
+            REGION_PG_AUTOVACUUM_NAPTIME="1min",REGION_PG_MAX_WORKER_PROCESSES="12",REGION_PG_HUGE_PAGES="off")
+        self.assertEqual((override["max_wal_size"],override["min_wal_size"],override["wal_compression"],
+                         override["checkpoint_timeout"],override["autovacuum_naptime"],
+                         override["max_worker_processes"],override["huge_pages"]),
+                         ("2GB","512MB","pglz","15min","1min","12","off"))
+        for bad in [{"REGION_PG_HUGE_PAGES":"on"},{"REGION_PG_WAL_COMPRESSION":"invalid"},
+                    {"REGION_PG_MAX_PARALLEL_WORKERS":"12","REGION_PG_MAX_WORKER_PROCESSES":"8"}]:
+            with self.assertRaises(subprocess.CalledProcessError):
+                profile(4096,2,**bad)
+
     def test_invalid_inputs(self):
         for memory,cpu,env in [(0,2,{}),(128,2,{}),(4096,0,{}),("invalid",2,{}),
                 (4096,2,{"REGION_PG_PROFILE":"unknown"}),(4096,2,{"REGION_PG_STORAGE":"bogus"})]:

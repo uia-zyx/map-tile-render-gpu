@@ -18,7 +18,7 @@ use tokio_postgres::NoTls;
 #[path="tegola_original_sql.rs"]
 mod original_sql;
 #[path="tegola_maplibre_style.rs"]
-mod maplibre_style;
+pub(in crate::server) mod maplibre_style;
 use maplibre_style::{group_compatible,paint_for};
 const ORIGINAL_FIELD:&str="__rms_full_geometry";
 const MAX_GROUPS:usize=map_tile_render_gpu::tegola_project_cache::MAX_PROJECT_GROUPS;

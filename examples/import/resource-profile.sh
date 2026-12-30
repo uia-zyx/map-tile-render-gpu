@@ -193,6 +193,41 @@ calculate() {
       echo "Autovacuum scale factors must be 0..1" >&2; exit 2;
     }
   done
+  # Write-heavy regional imports can cause repeated checkpoints. Bound the
+  # automatic WAL target to RAM and actual available disk space (a soft limit,
+  # not a reservation or guarantee). Preserve PostgreSQL durability defaults.
+  disk_free_mib=unknown
+  if [ -d "${PGDATA:-/var/lib/postgresql/data}" ]; then
+    free_kib=$(df -Pk "${PGDATA:-/var/lib/postgresql/data}" 2>/dev/null | awk 'END{print $4}' || true)
+    case "$free_kib" in ''|*[!0-9]*) ;; *) disk_free_mib=$((free_kib/1024));; esac
+  fi
+  wal_max=1024
+  if [ "$profile" = auto ]; then
+    wal_max=$(bounded "$((budget/8))" 1024 4096)
+    if [ "$disk_free_mib" != unknown ]; then
+      disk_cap=$(bounded "$((disk_free_mib/8))" 1024 4096)
+      wal_max=$(bounded "$wal_max" 1024 "$disk_cap")
+    fi
+  fi
+  wal_min=$(bounded "$((wal_max/4))" 80 1024)
+  checkpoint=10min; vacuum_naptime=30s
+  wal_compression=off
+  # PGLZ is bundled. Compression trades CPU for lower full-page WAL writes.
+  if [ "$cpu" -ge 4 ] && [ "$budget" -ge 4096 ]; then wal_compression=on; fi
+  if [ "$profile" = legacy ]; then wal_min=80; checkpoint=5min; vacuum_naptime=1min; wal_compression=off; fi
+  wal_max=$(pick "${REGION_PG_MAX_WAL_SIZE:-auto}" "${wal_max}MB")
+  wal_min=$(pick "${REGION_PG_MIN_WAL_SIZE:-auto}" "${wal_min}MB")
+  checkpoint=$(pick "${REGION_PG_CHECKPOINT_TIMEOUT:-auto}" "$checkpoint")
+  checkpoint_target=$(pick "${REGION_PG_CHECKPOINT_COMPLETION_TARGET:-auto}" 0.9)
+  vacuum_naptime=$(pick "${REGION_PG_AUTOVACUUM_NAPTIME:-auto}" "$vacuum_naptime")
+  wal_compression=$(pick "${REGION_PG_WAL_COMPRESSION:-auto}" "$wal_compression")
+  case "$wal_compression" in on|off|pglz) ;; *) echo "REGION_PG_WAL_COMPRESSION must be auto, off, on or pglz" >&2; exit 2;; esac
+  huge_pages=$(pick "${REGION_PG_HUGE_PAGES:-auto}" try)
+  case "$huge_pages" in try|off) ;; *) echo "REGION_PG_HUGE_PAGES must be auto, try or off (never require unverified host huge pages)" >&2; exit 2;; esac
+  # Parallel processes need worker slots; leave room for background workers.
+  max_worker_processes=$(pick "${REGION_PG_MAX_WORKER_PROCESSES:-auto}" "$(bounded "$((parallel+4))" 8 1028)")
+  case "$max_worker_processes" in ''|0*|*[!0-9]*) echo "Invalid max_worker_processes" >&2; exit 2;; esac
+  [ "${#max_worker_processes}" -le 5 ] && [ "$max_worker_processes" -ge "$parallel" ] && [ "$max_worker_processes" -le 1028 ] || { echo "Worker slots must be >= max_parallel_workers and <=1028" >&2; exit 2; }
   track_io=$(pick "${REGION_PG_TRACK_IO_TIMING:-auto}" off)
   case "$track_io" in on|off) ;; *) echo "REGION_PG_TRACK_IO_TIMING must be auto, on or off" >&2; exit 2;; esac
   gather=$(pick "${REGION_PG_MAX_PARALLEL_WORKERS_PER_GATHER:-auto}" "$gather")
@@ -206,6 +241,8 @@ print_profile() {
     "max_parallel_workers_per_gather=$gather" "max_parallel_maintenance_workers=$parallel_maintenance" \
     "jit=$jit" "autovacuum_max_workers=$vacuum_workers" "autovacuum_analyze_scale_factor=$analyze_scale" \
     "autovacuum_vacuum_scale_factor=$vacuum_scale" "track_io_timing=$track_io" "automatic_work_mem_guard_kib=$work_guard_kib" \
+    "max_wal_size=$wal_max" "min_wal_size=$wal_min" "wal_compression=$wal_compression" "checkpoint_timeout=$checkpoint" "checkpoint_completion_target=$checkpoint_target" \
+    "autovacuum_naptime=$vacuum_naptime" "huge_pages=$huge_pages" "max_worker_processes=$max_worker_processes" "disk_free_mib=$disk_free_mib" \
     "import_cache_mib=$cache" "import_threads=$threads"
 }
 case "${1:-}" in
@@ -234,6 +271,9 @@ case "${1:-}" in
       -c "max_parallel_workers=$parallel" -c "max_parallel_workers_per_gather=$gather" \
       -c "jit=$jit" -c "autovacuum_max_workers=$vacuum_workers" -c "autovacuum_analyze_scale_factor=$analyze_scale" \
       -c "autovacuum_vacuum_scale_factor=$vacuum_scale" -c "track_io_timing=$track_io" \
-      -c "max_parallel_maintenance_workers=$parallel_maintenance";;
+      -c "max_parallel_maintenance_workers=$parallel_maintenance" -c "max_worker_processes=$max_worker_processes" \
+      -c "min_wal_size=$wal_min" -c "max_wal_size=$wal_max" -c "checkpoint_timeout=$checkpoint" \
+      -c "checkpoint_completion_target=$checkpoint_target" -c "wal_compression=$wal_compression" \
+      -c "autovacuum_naptime=$vacuum_naptime" -c "huge_pages=$huge_pages";;
   *) exec /usr/local/bin/docker-entrypoint.sh "$@";;
 esac

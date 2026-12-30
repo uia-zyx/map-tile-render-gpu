@@ -66,6 +66,7 @@ jobs:
               'random_page_cost','effective_io_concurrency','maintenance_io_concurrency','default_statistics_target','max_connections','max_parallel_workers',
               'max_parallel_workers_per_gather','max_parallel_maintenance_workers',
               'jit','autovacuum_max_workers','autovacuum_analyze_scale_factor','autovacuum_vacuum_scale_factor','track_io_timing',
+              'min_wal_size','max_wal_size','wal_compression','checkpoint_timeout','checkpoint_completion_target','autovacuum_naptime','huge_pages','max_worker_processes',
               'fsync','full_page_writes','synchronous_commit','autovacuum') ORDER BY name" | tee "$results/$name-settings.txt"
             python3 tests/verify_postgres_profile.py "$results/$name-profile.txt" "$results/$name-settings.txt"
           }

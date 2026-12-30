@@ -100,9 +100,16 @@ def run():
                     image=page.locator('#map').screenshot(path=str(OUT/'tegola-rich-native-png.png'))
                     assert sum(r>150 and b>150 and g<100 for r,g,b in Image.open(io.BytesIO(image)).convert('RGB').getdata())>100
                     before=len(requests);page.get_by_role('button',name='PBF + JSON',exact=True).click()
-                    page.get_by_text('Полный стиль доступен в PNG; PBF не воспроизводит все элементы.',exact=True).wait_for()
-                    assert page.get_by_role('button',name='PNG',exact=True).get_attribute('aria-pressed')=='true'
-                    assert not any('/tegola/style.json?' in u or '/mvt-composite/' in u for u in requests[before:])
+                    page.wait_for_function("document.querySelector('[data-vector-state=ready]')!==null",timeout=120000)
+                    assert page.get_by_role('button',name='PBF + JSON',exact=True).get_attribute('aria-pressed')=='true'
+                    assert any('/tegola/style.json?' in u and 'preview=true' in u for u in requests[before:]),requests[before:]
+                    assert any('/tegola/tiles/14/' in u and 'preview=true' in u for u in requests[before:]),requests[before:]
+                    assert not any('/mvt-composite/' in u for u in requests[before:])
+                    page.locator('.pbf-limit-details summary').click()
+                    page.get_by_text('Режим смешивания пропущен',exact=False).wait_for()
+                    page.locator('.pbf-limit-details summary').click()
+                    approximation=page.locator('.maplibre-host').screenshot(path=str(OUT/'tegola-rich-preview-pbf.png'))
+                    assert sum(r>150 and b>150 and g<100 for r,g,b in Image.open(io.BytesIO(approximation)).convert('RGB').getdata())>100
                     assert get(base,rich)['revision']==rich_revision and get(base,rich)['active']==saved['active']
                     page.screenshot(path=str(OUT/'tegola-rich-pbf-limitation.png'))
                     # Existing, saved managed rich project: loading its URL
@@ -126,6 +133,12 @@ def run():
                     page.wait_for_function("document.querySelector('#tileStatus')?.innerText.match(/^PNG · [1-9]/)",timeout=120000)
                     image=page.locator('#map').screenshot(path=str(OUT/'tegola-managed-existing-native.png'))
                     assert sum(r>150 and b>150 and g<100 for r,g,b in Image.open(io.BytesIO(image)).convert('RGB').getdata())>100
+                    assert get(base,managed)['revision']==managed_rev and get(base,managed)['active']==saved_managed['active']
+                    before=len(requests);page.get_by_role('button',name='PBF + JSON',exact=True).click()
+                    page.wait_for_function("document.querySelector('[data-vector-state=ready]')!==null",timeout=120000)
+                    assert any('/tegola/tiles/14/' in u and 'preview=true' in u for u in requests[before:]),requests[before:]
+                    preview=page.locator('.maplibre-host').screenshot(path=str(OUT/'tegola-managed-existing-preview.png'))
+                    assert sum(r>150 and b>150 and g<100 for r,g,b in Image.open(io.BytesIO(preview)).convert('RGB').getdata())>100
                     assert get(base,managed)['revision']==managed_rev and get(base,managed)['active']==saved_managed['active']
                     print('TEGOLA_STUDIO_EXISTING_MANAGED_ACTIVATE_PASS unchanged saved style, approved original geometry warning, native PNG actual pixels',flush=True)
                     # A genuinely unsupported native geometry profile must

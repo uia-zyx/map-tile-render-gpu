@@ -65,14 +65,60 @@ fn line_layout(s:&Style)->Value{
  json!({"line-cap":cap,"line-join":join,"line-miter-limit":o.miter_limit})
 }
 pub(super) fn paint_for(l:&Layer,g:&Group,member:Option<&str>)->Vec<Value>{
- let c=&l.cfg;let s=&c.style;
+ if !group_compatible(l,g){return vec![]}
+ paint_layers(l,&g.name,geom_type(&g.geometry_type),member,&l.cfg.style,false)
+}
+
+/// Operator-only best-effort paint. Only explicit, authorized source fields
+/// are read by the caller. Native PNG paint and strict public MVT stay intact.
+pub(in crate::server) fn preview_paint(l:&Layer,name:&str,kind:MvtGeometryKind,member:Option<&str>,fields:&BTreeSet<String>)->(Vec<Value>,Vec<&'static str>){
+ let mut s=l.cfg.style.clone();
+ let mut notes=Vec::new();
+ if s.feature_filter.is_some(){return (vec![],vec!["feature_filter_not_portable"])}
+ if s.feature_zoom.as_ref().is_some_and(|f|!fields.contains(&f.field)){return (vec![],vec!["feature_zoom_field_unavailable"])}
+ if s.feature_fill.as_ref().is_some_and(|f|!fields.contains(&f.field)){s.feature_fill=None;notes.push("categorical_fill_field_unavailable");}
+ if s.label.as_ref().is_some_and(|v|!fields.contains(&v.field)||v.field_format.is_some()||v.json_path.is_some()){s.label=None;notes.push("label_field_or_format_unavailable");}
+ if s.label.is_some(){notes.push("label_layout_approximated");}
+ if s.polygon_fills.is_some()||s.hatch.is_some()||s.pattern.is_some(){notes.push("fill_pattern_not_portable");}
+ if s.spatial_mask.is_some(){notes.push("spatial_mask_not_portable");}
+ if s.expressions.is_some(){notes.push("paint_expressions_not_portable");}
+ if s.road_attributes||s.road_options.is_some()||s.line_grade{notes.push("road_effects_not_portable");}
+ if s.symbol.is_some()||s.symbol_passes.is_some()||s.point_asset.is_some()||s.civil_symbols{notes.push("custom_symbols_not_portable");}
+ if s.building_aggregation.is_some()||s.point_declutter.is_some()||s.generalize||s.generalization.is_some(){notes.push("native_generalization_approximated");}
+ if s.dash.is_some()||s.line_options.as_ref().is_some_and(|o|o.dash_pattern.is_some()){notes.push("line_dash_phase_approximated");}
+ if !l.cfg.blend_mode.is_normal(){notes.push("blend_mode_not_portable");}
+ let geom=match kind{MvtGeometryKind::Point=>"Point",MvtGeometryKind::Line=>"LineString",MvtGeometryKind::Polygon=>"Polygon"};
+ let layers=paint_layers(l,name,geom,member,&s,true);
+ if layers.is_empty(){notes.push("no_portable_paint");}
+ (layers,notes)
+}
+fn preview_opacity(s:&Style,visible:bool,lo:i32,hi:i32,alpha:Value)->Value{
+ if !visible{return json!(0)}
+ let Some(f)=&s.feature_zoom else{return paint_at_zoom(visible,lo,hi,alpha)};
+ let at=|z:i32|{
+  if z<0||z>22||z-1<lo||z-1>=hi{return json!(0)}
+  let active=|r:[u8;2]| (i32::from(r[0])..=i32::from(r[1])).contains(&z);
+  let base=active(f.default_range);
+  let mut m=vec![json!("match"),json!(["get",f.field])];
+  for (category,range) in &f.categories{if active(*range)!=base{m.push(json!(category));m.push(json!(if base{0}else{1}));}}
+  if m.len()==2{return if base{alpha.clone()}else{json!(0)}}
+  m.push(json!(if base{1}else{0}));
+  json!(["*",alpha,Value::Array(m)])
+ };
+ let mut prev=at(0);let mut out=vec![json!("step"),json!(["zoom"]),prev.clone()];
+ for z in 1..=23{let next=at(z);if next!=prev{out.push(json!(z-1));out.push(next.clone());prev=next;}}
+ if out.len()==3{out.pop().unwrap()}else{Value::Array(out)}
+}
+fn paint_layers(l:&Layer,name:&str,geom:&str,member:Option<&str>,s:&Style,preview:bool)->Vec<Value>{
+ let c=&l.cfg;
  let zooms=(c.min_zoom..=c.max_zoom).filter(|z|c.scale_range().includes(super::super::super::scale_visibility::xyz(*z))).collect::<Vec<_>>();
- if zooms.is_empty()||!group_compatible(l,g){return vec![]}
+ if zooms.is_empty(){return vec![]}
  let lo=(*zooms.first().unwrap() as i32)-1;let hi=*zooms.last().unwrap() as i32;
- let opacity=|alpha:f32|paint_at_zoom(c.visible,lo,hi,json!(alpha*c.opacity));
- let common=|suffix:&str,typ:&str|{let mut layer=json!({"id":format!("{}:{suffix}",c.id),"type":typ,"source":"map-data","source-layer":g.name,"metadata":{"rustmap:xyz_zoom":[zooms[0],zooms[zooms.len()-1]],"rustmap:leaf":c.id}});
+ let alpha_at=|alpha:Value|if preview{preview_opacity(s,c.visible,lo,hi,alpha)}else{paint_at_zoom(c.visible,lo,hi,alpha)};
+ let opacity=|alpha:f32|alpha_at(json!(alpha*c.opacity));
+ let common=|suffix:&str,typ:&str|{let mut layer=json!({"id":format!("{}:{suffix}",c.id),"type":typ,"source":"map-data","source-layer":name,"metadata":{"rustmap:xyz_zoom":[zooms[0],zooms[zooms.len()-1]],"rustmap:leaf":c.id}});
   if let Some(member)=member{layer["filter"]=json!(["in",format!("|{member}|"),["get",MEMBER_FIELD]]);}layer};
- let mut out=Vec::new();let geom=geom_type(&g.geometry_type);
+ let mut out=Vec::new();
  if geom=="Polygon"&&(s.fill[3]>0.||s.feature_fill.as_ref().is_some_and(|f|f.categories.values().any(|rgba|rgba[3]>0.))){
   let mut x=common("fill","fill");
   let mut fill_color=json!(color(s.fill));let mut alpha=json!(s.fill[3]*c.opacity);
@@ -82,19 +128,35 @@ pub(super) fn paint_for(l:&Layer,g:&Group,member:Option<&str>)->Vec<Value>{
    for (category,rgba) in &f.categories{colors.push(json!(category));colors.push(json!(color(*rgba)));opacities.push(json!(category));opacities.push(json!(rgba[3]*c.opacity));}
    colors.push(fill_color);opacities.push(alpha);fill_color=Value::Array(colors);alpha=Value::Array(opacities);
   }}
-  x["paint"]=json!({"fill-color":fill_color,"fill-opacity":paint_at_zoom(c.visible,lo,hi,alpha)});out.push(x);
+  x["paint"]=json!({"fill-color":fill_color,"fill-opacity":alpha_at(alpha)});out.push(x);
  }
  if geom!="Point"{
   if let Some(casing)=&s.casing{if casing.width>0.&&casing.color[3]>0.{
    let mut x=common("casing","line");x["layout"]=line_layout(s);x["paint"]=json!({"line-color":color(casing.color),"line-width":width_at_zoom(s,casing.width),"line-opacity":opacity(casing.color[3])});out.push(x);
   }}
-  if s.width>0.&&s.stroke[3]>0.{let mut x=common("line","line");x["layout"]=line_layout(s);x["paint"]=json!({"line-color":color(s.stroke),"line-width":width_at_zoom(s,s.width),"line-opacity":opacity(s.stroke[3])});out.push(x);}
+  if s.width>0.&&s.stroke[3]>0.{let mut x=common("line","line");x["layout"]=line_layout(s);x["paint"]=json!({"line-color":color(s.stroke),"line-width":width_at_zoom(s,s.width),"line-opacity":opacity(s.stroke[3])});
+   if preview{if let Some(dash)=s.line_options.as_ref().and_then(|o|o.dash_pattern.as_ref()).map(|d|d.segments.clone()).or_else(||s.dash.map(|d|d.to_vec())){x["paint"]["line-dasharray"]=json!(dash.into_iter().map(|d|d/s.width.max(0.1)).collect::<Vec<_>>());}}
+   out.push(x);}
  }
  if geom=="Point"&&s.radius>0.&&s.point[3]>0.{
   let mut x=common("circle","circle");x["paint"]=json!({"circle-color":color(s.point),"circle-radius":s.radius,"circle-opacity":opacity(s.point[3])});
   if let Some(o)=&s.point_outline{if o.width>0.&&o.color[3]>0.{x["paint"]["circle-stroke-color"]=json!(color(o.color));x["paint"]["circle-stroke-width"]=json!(o.width);x["paint"]["circle-stroke-opacity"]=opacity(o.color[3]);}}
   out.push(x);
  }
+ if preview{if let Some(label)=&s.label{
+  use map_tile_render_gpu::labels::{Placement,FontFamily};
+  let min=lo.max(i32::from(label.min_zoom)-1);let max=hi.min(i32::from(label.max_zoom));
+  if c.visible&&min<max{
+   let mut x=common("label","symbol");
+   x["minzoom"]=json!(min.max(0));x["maxzoom"]=json!(max.max(0));
+   let line=geom=="LineString"&&matches!(label.placement,Placement::Auto|Placement::Line);
+   let font=match label.font_family{FontFamily::DejaVuSerif|FontFamily::DejaVuSerifCondensed|FontFamily::LiberationSerif|FontFamily::NotoSerif=>"serif",_=>"sans-serif"};
+   let text=json!(["case",["has",label.field],["concat",["to-string",["get",label.field]],label.suffix],""]);
+   x["layout"]=json!({"text-field":text,"text-font":[font],"text-size":label.size,"symbol-placement":if line{if label.repeat_distance>0.{"line"}else{"line-center"}}else{"point"},"text-offset":[label.offset_px[0]/f64::from(label.size),label.offset_px[1]/f64::from(label.size)]});
+   if line&&label.repeat_distance>0.{x["layout"]["symbol-spacing"]=json!(label.repeat_distance.max(1.));}
+   x["paint"]=json!({"text-color":color(label.color),"text-opacity":preview_opacity(s,c.visible,min,max,json!(label.color[3]*c.opacity)),"text-halo-color":color(label.halo),"text-halo-width":label.halo_width});out.push(x);
+  }
+ }}
  out
 }
 
@@ -102,6 +164,13 @@ pub(super) fn paint_for(l:&Layer,g:&Group,member:Option<&str>)->Vec<Value>{
 mod tests{
  use super::*;
  fn style(value:Value)->Style{serde_json::from_value(value).expect("fixture style")}
+ #[test]
+ fn best_effort_category_visibility_is_stepwise_and_keeps_base_alpha(){
+  let s=style(json!({"feature_zoom":{"field":"category","default_range":[0,22],"categories":{"forest":[8,12]}}}));
+  let p=preview_opacity(&s,true,-1,22,json!(0.7));
+  assert_eq!(p,json!(["step",["zoom"],["*",0.7,["match",["get","category"],"forest",0,1]],7,0.7,12,["*",0.7,["match",["get","category"],"forest",0,1]],22,0]));
+  assert_eq!(preview_opacity(&s,false,-1,22,json!(0.7)),json!(0));
+ }
  #[test]
  fn portable_maplibre_style_does_not_weaken_private_or_native_effects(){
   let s=style(json!({"generalize":false,"feature_fill":{"field":"name","categories":{"park":[0,1,0,1]}},"fill":[0,0,0,0],"line_options":{"cap":"butt","join":"bevel","width_stops":[[10,0.5],[14,2]]}}));

@@ -39,7 +39,7 @@ struct Bindings{
 }
 pub(super) struct Runtime{
     active:Active,pointer:PathBuf,bindings_dir:PathBuf,cache:TegolaProjectCache,bindings:BTreeMap<usize,Leaf>,
-    mask_profile:bool,maplibre_unsupported:bool,retained_native_subset:bool,native_fidelity_issues:Vec<Value>,omitted_layers:BTreeMap<usize,String>,zoom_policies:BTreeMap<usize,SourceZoomPolicy>,point_domains:BTreeMap<usize,PointDomain>,managed_layer:Option<usize>,external_source:Option<String>,decode_pool:VerifiedDecodePool,
+    mask_profile:bool,maplibre_unsupported:bool,retained_native_subset:bool,native_fidelity_issues:Vec<Value>,omitted_layers:BTreeMap<usize,String>,zoom_policies:BTreeMap<usize,SourceZoomPolicy>,point_domains:BTreeMap<usize,PointDomain>,managed_layer:Option<usize>,external_source:Option<String>,decode_pool:VerifiedDecodePool,portable_preview:std::sync::OnceLock<PortablePreview>,
 }
 fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 fn safe(v:&str)->bool{!v.is_empty()&&v.len()<=128&&v.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'-'|b'.'))&&v!="."&&v!=".."}
@@ -167,7 +167,7 @@ fn bind_runtime_at(app:&App,revision:Option<&str>,preview:bool)->Result<Option<A
     // Ignore only that synthetic marker when no real saved layer owns the
     // same ID; all actual native-only incompatibilities remain authoritative.
     let maplibre_unsupported=preview||b.maplibre_unsupported.iter().any(|id|!(b.retained_native_subset&&id=="project"&&!app.ids.contains_key("project")));
-    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,mask_profile,maplibre_unsupported,retained_native_subset:b.retained_native_subset,native_fidelity_issues:b.native_fidelity_issues,omitted_layers,zoom_policies,point_domains,managed_layer,external_source,decode_pool:VerifiedDecodePool::default()});
+    let rt=Arc::new(Runtime{active,pointer,bindings_dir,cache,bindings,mask_profile,maplibre_unsupported,retained_native_subset:b.retained_native_subset,native_fidelity_issues:b.native_fidelity_issues,omitted_layers,zoom_policies,point_domains,managed_layer,external_source,decode_pool:VerifiedDecodePool::default(),portable_preview:std::sync::OnceLock::new()});
     rt.verify(app)?;
     Ok(Some(rt))
 }
@@ -869,7 +869,7 @@ fn split_anchors(target:Tile,cap:u8,style:&Style)->Result<(Tile,Option<Tile>)>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct TileQuery{map:String,rev:String}
+pub(super) struct TileQuery{map:String,rev:String,#[serde(default)] preview:bool}
 fn verify_query(rt:&Runtime,q:&TileQuery)->ApiResult<()>{
     if q.map!=rt.active.map||q.rev!=rt.active.style_revision{return Err(ApiErrorData::typed(StatusCode::CONFLICT,"Tegola browser generation changed; refresh saved project style","tegola_revision_changed",false));}
     Ok(())
@@ -879,6 +879,81 @@ fn viewer_allowed(rt:&Runtime)->ApiResult<()>{
     if super::request_guard::public_viewer_enabled()&&rt.cache.specs().iter().any(|s|!s.layer.fields.is_empty()){
         return Err(ApiError(StatusCode::FORBIDDEN,"public vector viewer does not expose projected source attributes".into()));
     }Ok(())
+}
+// Operator-only best-effort browser view: reuse the existing verified
+// generation, immutable membership contract and portable archive encoder.
+// No second persistent cache and no new SQL route are introduced.
+struct PortablePreview {
+ layers:Vec<Value>,issues:Vec<Value>,
+ profiles:BTreeMap<String,map_tile_render_gpu::mvt_decode::PublicMvtLayerSubset>,
+}
+fn preview_allowed(rt:&Runtime)->ApiResult<()>{
+ if super::request_guard::public_viewer_enabled()||rt.active.preview_binding.is_some(){
+  return Err(ApiError(StatusCode::FORBIDDEN,"approximate vector preview requires an authorized saved project".into()));
+ }
+ Ok(())
+}
+fn preview_plan<'a>(app:&App,rt:&'a Runtime)->Result<&'a PortablePreview>{
+ use map_tile_render_gpu::mvt_decode::PublicMvtLayerSubset;
+ if let Some(plan)=rt.portable_preview.get(){return Ok(plan)}
+ let bound=rt.bindings.values().map(|leaf|leaf.source_layer.clone()).collect::<BTreeSet<_>>();
+ let groups=rt.cache.specs().iter().filter(|s|{
+  let name=&s.layer.name;
+  let original=rt.cache.original_geometry_source(name).is_some();
+  bound.contains(name)&&(!original||super::native_mvt::available())&&
+   archive_membership_authorized(rt.cache.memberships(name).map(|m|m.keys().map(String::as_str).collect()),
+    rt.bindings.values().filter(|l|l.source_layer==*name).map(|l|l.member.as_deref()).collect(),
+    rt.retained_native_subset&&!original)
+ }).map(|s|s.layer.name.clone()).collect::<BTreeSet<_>>();
+ let authorized=rt.archive_subset_profiles(app,&groups)?;
+ let mut layers=vec![serde_json::json!({"id":"background","type":"background","paint":{"background-color":"#f5f2e7"}})];
+ let mut issues=Vec::new();
+ let mut profiles=BTreeMap::<String,PublicMvtLayerSubset>::new();
+ for (idx,l) in app.layers.iter().enumerate(){
+  if !l.cfg.visible{continue;}
+  let issue=|reason:&str|serde_json::json!({"id":l.cfg.id,"title":l.cfg.title,"reason":reason});
+  let Some(leaf)=rt.bindings.get(&idx).filter(|leaf|groups.contains(&leaf.source_layer))else{issues.push(issue("source_not_portable"));continue};
+  let spec=rt.cache.specs().iter().find(|s|s.layer.name==leaf.source_layer).context("missing preview source")?;
+  let kind=rt.cache.original_geometry_source(&leaf.source_layer).unwrap_or(spec.geometry_kind);
+  let profile=&authorized[&leaf.source_layer];
+  let (paint,notes)=super::live_projects::tegola_compile::maplibre_style::preview_paint(l,&leaf.source_layer,kind,leaf.member.as_deref(),&profile.fields);
+  issues.extend(notes.into_iter().map(issue));
+  if paint.is_empty(){continue;}
+  if rt.cache.original_geometry_source(&leaf.source_layer).is_some(){issues.push(issue("native_geometry_quantized"));}
+  layers.extend(paint);
+  let entry=profiles.entry(leaf.source_layer.clone()).or_insert_with(||PublicMvtLayerSubset{fields:BTreeSet::new(),memberships:profile.memberships.as_ref().map(|(declared,_)|(declared.clone(),BTreeSet::new()))});
+  // Only portable paint properties, never raw native geometry, private
+  // transports or the fields of omitted/removed leaves.
+  let s=&l.cfg.style;
+  for field in s.feature_fill.as_ref().map(|f|&f.field).into_iter().chain(s.feature_zoom.as_ref().map(|f|&f.field)).chain(s.label.as_ref().map(|f|&f.field)){
+   if profile.fields.contains(field){entry.fields.insert(field.clone());}
+  }
+  if let (Some((_,selected)),Some(member))=(&mut entry.memberships,&leaf.member){selected.insert(member.clone());}
+ }
+ let _=rt.portable_preview.set(PortablePreview{layers,issues,profiles});
+ Ok(rt.portable_preview.get().expect("preview plan initialized"))
+}
+fn preview_document(app:&Shared,rt:&Runtime,headers:&axum::http::HeaderMap,style:bool)->ApiResult<Response>{
+ preview_allowed(rt)?;
+ rt.verify(app).map_err(|_|unavailable())?;
+ let plan=preview_plan(app,rt).map_err(|_|unavailable())?;
+ let origin=discovery::origin(headers)?;
+ let url=format!("{origin}/api/projects/{}/tegola/tiles/{{z}}/{{x}}/{{y}}.pbf?map={}&rev={}&preview=true",rt.active.project,rt.active.map,rt.active.style_revision);
+ let cap=rt.maxzoom();
+ let vector_layers=rt.cache.specs().iter().filter_map(|s|{
+  let profile=plan.profiles.get(&s.layer.name)?;
+  let fields=s.layer.fields.iter().filter(|(k,_)|if k.as_str()==MEMBER_FIELD{profile.memberships.is_some()}else{profile.fields.contains(*k)}).collect::<BTreeMap<_,_>>();
+  Some(serde_json::json!({"id":s.layer.name,"fields":fields,"minzoom":0,"maxzoom":cap}))
+ }).collect::<Vec<_>>();
+ let tilejson=serde_json::json!({"tilejson":"3.0.0","scheme":"xyz","tiles":[url],"tileSize":256,"minzoom":0,"maxzoom":cap,"vector_layers":vector_layers});
+ let doc=if style{
+  let encoded=serde_json::to_vec(&tilejson).map_err(|_|bad("Tegola TileJSON encoding unavailable"))?;
+  let mut data=String::from("data:application/json,");
+  for b in encoded{if b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b'~'){data.push(b as char)}else{use std::fmt::Write;write!(&mut data,"%{b:02X}").map_err(|_|bad("Tegola TileJSON encoding unavailable"))?;}}
+  serde_json::json!({"version":8,"name":"RustMap Studio · PBF preview","metadata":{"rustmap:profile":"portable MVT preview","rustmap:xyz-tile-size":256,"rustmap:camera-offset":-1,"rustmap:physical-maxzoom":cap,"rustmap:maplibre-style-compatible":false,"rustmap:limitations":plan.issues},"sources":{"map-data":{"type":"vector","url":data}},"layers":plan.layers})
+ }else{tilejson};
+ rt.verify(app).map_err(|_|unavailable())?;
+ Ok(([(header::CACHE_CONTROL,"no-store")],Json(doc)).into_response())
 }
 /// Operator-only portable export of the same verified source bytes as the
 /// MapLibre producer. Exact coordinate and measure scalar transports are
@@ -1007,10 +1082,19 @@ pub(super) async fn mbtiles_bytes(app:&Shared,t:Tile,groups:&BTreeSet<String>)->
 pub(super) async fn tile(app:&Shared,z:u8,x:u32,y:&str,query:TileQuery)->ApiResult<Response>{
     if !super::mvt::enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"vector tiles disabled by operator".into()));}
     let rt=active(app)?;
-    verify_query(rt,&query)?;viewer_allowed(rt)?;
+    verify_query(rt,&query)?;if query.preview{preview_allowed(rt)?;}else{viewer_allowed(rt)?;}
     let y=y.strip_suffix(".pbf").ok_or_else(||bad("Tegola tile must end with .pbf"))?.parse::<u32>().map_err(bad)?;
     let t=Tile::new(z,x,y).map_err(bad)?;
     if z>rt.maxzoom(){return Err(bad("request the actual Tegola source XYZ at or below its maxzoom; MapLibre overzooms locally"));}
+    if query.preview{
+        let plan=preview_plan(app,rt).map_err(|e|source_error(app,None,t,e))?;
+        let groups=plan.profiles.keys().cloned().collect::<BTreeSet<_>>();
+        let bytes=mbtiles_bytes(app,t,&groups).await.map_err(|e|source_error(app,None,t,e))?;
+        let profiles=plan.profiles.clone();
+        let bytes=tokio::task::spawn_blocking(move||map_tile_render_gpu::mvt_decode::public_cache_mvt_subset(&bytes,&profiles)).await.map_err(|e|fail(e.into()))?.map_err(|e|source_error(app,None,t,e))?;
+        rt.verify(app).map_err(|e|source_error(app,None,t,e))?;
+        return Ok(([(header::CONTENT_TYPE,"application/vnd.mapbox-vector-tile"),(header::CONTENT_ENCODING,"gzip"),(header::CACHE_CONTROL,"no-store")],bytes).into_response());
+    }
     let groups=rt.public_groups(app,t.z);
     if groups.is_empty()&&(rt.cache.group_shards_enabled()||rt.retained_native_subset){
         rt.verify(app).map_err(|e|source_error(app,None,t,e))?;
@@ -1040,7 +1124,7 @@ fn resolve_tiles(doc:&mut serde_json::Value,rt:&Runtime,origin:&str,style:bool)-
 }
 pub(super) fn document(app:&Shared,headers:&axum::http::HeaderMap,query:TileQuery,style:bool)->ApiResult<Response>{
     if !super::mvt::enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"vector tiles disabled by operator".into()));}
-    let rt=active(app)?;verify_query(rt,&query)?;viewer_allowed(rt)?;rt.verify(app).map_err(|_|unavailable())?;
+    let rt=active(app)?;verify_query(rt,&query)?;if query.preview{return preview_document(app,rt,headers,style)}viewer_allowed(rt)?;rt.verify(app).map_err(|_|unavailable())?;
     let suffix=if style{"style"}else{"tilejson"};
     let path=local_child(&rt.bindings_dir,&[&format!("{}.{suffix}.json",rt.active.style_revision)]).map_err(|_|unavailable())?;
     let mut doc:serde_json::Value=read_json(&path,1024*1024).map_err(|_|unavailable())?;
@@ -1073,7 +1157,7 @@ pub(super) fn status(app:&App)->serde_json::Value{
     if app.direct_sql{return serde_json::json!({"activation_enabled":false,"selected":false,"available":false,"direct_sql":true});}
     let activation_enabled=cfg!(target_os="linux")&&std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1")&&!super::request_guard::public_viewer_enabled();
     match &app.tegola{
-        Some(rt)=>serde_json::json!({"activation_enabled":activation_enabled,"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"native_fidelity_issues":rt.native_fidelity_issues,"maplibre_unsupported":rt.maplibre_unsupported}),
+        Some(rt)=>serde_json::json!({"activation_enabled":activation_enabled,"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"native_fidelity_issues":rt.native_fidelity_issues,"maplibre_unsupported":rt.maplibre_unsupported,"maplibre_preview_available":preview_allowed(rt).is_ok()}),
         None=>serde_json::json!({"activation_enabled":activation_enabled,"selected":app.tegola_activation_error,"available":false,"activation_error":app.tegola_activation_error}),
     }
 }

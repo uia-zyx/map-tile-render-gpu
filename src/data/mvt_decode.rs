@@ -372,6 +372,7 @@ pub fn portable_cache_mvt(bytes:&[u8])->Result<Vec<u8>>{
 /// managed generation which retains deleted logical sources. The declared
 /// membership set is the authenticated cache contract; the bound set contains
 /// only current saved leaves. Fields are current style/explicit policy fields.
+#[derive(Clone)]
 pub struct PublicMvtLayerSubset{
     pub fields:BTreeSet<String>,
     pub memberships:Option<(BTreeSet<String>,BTreeSet<String>)>,

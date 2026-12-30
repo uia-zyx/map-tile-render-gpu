@@ -3,6 +3,7 @@
 //! bounded local datasets, never arbitrary filesystem or network access.
 pub(crate) mod project_upload;
 mod cog_jobs;
+mod online_data;
 
 use crate::{blend::BlendMode, catalog::FilterExpr, geometry::Style, hillshade::HillshadeSettings};
 use anyhow::{anyhow, ensure, Context, Result};
@@ -552,6 +553,7 @@ struct Inner {
     permits: Arc<Semaphore>,
     upload_permits: Arc<Semaphore>,
     cog_jobs:cog_jobs::CogJobs,
+    online_jobs:online_data::OnlineJobs,
 }
 impl ProjectStore {
     pub fn from_env() -> Result<Self> {
@@ -581,6 +583,7 @@ impl ProjectStore {
                 permits: Arc::new(Semaphore::new(4)),
                 upload_permits: Arc::new(Semaphore::new(2)),
                 cog_jobs:cog_jobs::CogJobs::default(),
+                online_jobs:online_data::OnlineJobs::default(),
             }),
         })
     }
@@ -1464,6 +1467,8 @@ pub fn active_storage_router(store: ProjectStore) -> Router {
         .route("/api/projects/{id}/assets", get(scoped_list_assets))
         .route("/api/projects/{id}/assets/import", post(upload_dataset))
         .route("/api/projects/{id}/assets/inspect", post(inspect_dataset))
+        .route("/api/projects/{id}/assets/online",get(online_data::catalog).post(online_data::start))
+        .route("/api/projects/{id}/assets/online/{jid}",get(online_data::status).delete(online_data::cancel))
         .route("/api/projects/{id}/assets/cog",post(cog_jobs::start))
         .route("/api/projects/{id}/assets/cog/{jid}",get(cog_jobs::status).delete(cog_jobs::cancel))
         .route("/api/projects/{id}/styles", get(scoped_list_styles))

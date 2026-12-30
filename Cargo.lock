@@ -1983,6 +1983,7 @@ dependencies = [
  "libc",
  "libloading",
  "lru",
+ "md-5",
  "reqwest",
  "resvg",
  "roxmltree",

@@ -130,6 +130,24 @@ def run():
             # its actual physical XYZ. Never expose a misleading Point PBF.
             st,raw=call(base,'GET',pp+f'/tegola/tiles/14/{X>>8}/{Y>>8}.pbf?'+urlencode({'map':mid,'rev':rev}))
             assert st==400 and counts()==(before[0]+1,before[1]),(st,raw[:500],counts())
+            # The operator's approximate browser view must encode standard
+            # geometry, keep the same verified source and never expose packets.
+            from urllib.parse import unquote
+            preview_query=urlencode({'map':mid,'rev':rev,'preview':'true'})
+            status,doc=call(base,'GET',pp+'/tegola/style.json?'+preview_query)
+            assert status==200,(status,doc[:500]);doc=json.loads(doc)
+            assert doc['metadata']['rustmap:limitations']
+            assert any(l['type']=='symbol' and l['layout']['text-field'] for l in doc['layers']),doc
+            assert 'Point' not in doc['metadata']['rustmap:profile']
+            tilejson=json.loads(unquote(doc['sources']['map-data']['url'].split(',',1)[1]))
+            assert tilejson['tileSize']==256 and tilejson['maxzoom']==14 and 'preview=true' in tilejson['tiles'][0]
+            assert all(not any(k.startswith('__rms_') and k!='__rms_members' for k in l['fields']) for l in tilejson['vector_layers'])
+            status,raw=call(base,'GET',pp+f'/tegola/tiles/14/{X>>8}/{Y>>8}.pbf?'+preview_query)
+            import gzip
+            assert status==200,(status,raw[:500])
+            raw=gzip.decompress(raw) if raw.startswith(b'\x1f\x8b') else raw
+            assert b'__rms_full_geometry' not in raw and b'Blue River' in raw and b'Green park' in raw,(len(raw),counts())
+            assert counts()==(before[0]+1,before[1]),counts()
             # Source groups are private WKB packet transport, but an explicit
             # standard export must convert them to real clipped lines/polygons.
             import sqlite3,time,gzip
