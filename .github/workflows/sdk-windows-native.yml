@@ -21,6 +21,11 @@ on:
       - .github/workflows/sdk-windows-native.yml
 permissions:
   contents: read
+# Superseded main pushes must not starve the newest integrated tree.
+concurrency:
+  group: rustmap-sdk-windows-native-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 jobs:
   windows-native:
     runs-on: windows-2025

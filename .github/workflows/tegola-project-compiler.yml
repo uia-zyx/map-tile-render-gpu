@@ -38,6 +38,10 @@ on:
       - 'tests/tegola_required_http_smoke.py'
       - 'tests/tegola_fresh_example_http.py'
       - 'tests/tegola_studio_browser_live.py'
+      - 'src/server/api/mbtiles_export*'
+      - 'tests/mbtiles_export_writer_test.py'
+      - 'web/src/components/data/MbtilesExportPanel.tsx'
+      - 'web/src/components/data/useTegolaPreparation.ts'
       - 'tests/tegola_portable_styles_live.py'
       - 'src/server/project_services/tegola_maplibre_style.rs'
       - 'web/src/components/data/TegolaCachePanel.tsx'
@@ -48,6 +52,11 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# Superseded main pushes must not starve the newest integrated tree.
+concurrency:
+  group: rustmap-tegola-project-compiler-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 jobs:
   compiler-live:
     runs-on: ubuntu-latest
@@ -109,6 +118,8 @@ jobs:
           sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libsqlite3-0 fonts-dejavu-core fonts-liberation2 python3-pil python3-venv
           cargo test --locked --bin map-tile-render-gpu deterministic_query_groups_and_paint_independence -- --nocapture
           cargo test --locked --bin map-tile-render-gpu paint_rebind_preserves_immutable_dense_admission_and_authorization -- --nocapture
+          cargo test --locked --bin map-tile-render-gpu only_managed_scheduled_bound_fidelity_can_be_confirmed -- --nocapture
+          python3 tests/mbtiles_export_writer_test.py
           cargo test --locked --bin map-tile-render-gpu example_default_requires_verified_runtime_boolean_capability -- --nocapture
           cargo test --locked --lib exact_simple_circle_halo_keeps_cross_layer_edge_blockers -- --nocapture
           cargo test --locked --lib source_visibility_rejects_disabled_tokens_and_nonempty_inactive_groups -- --nocapture

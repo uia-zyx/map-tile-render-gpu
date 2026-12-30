@@ -67,6 +67,11 @@ on:
       - 'tests/multi_db_gpkg_smoke.py'
       - 'tests/data_connections_browser_smoke.mjs'
       - '.github/workflows/data-catalog-import.yml'
+# Superseded main pushes must not starve the newest integrated tree.
+concurrency:
+  group: rustmap-data-catalog-import-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 jobs:
   data-catalog:
     runs-on: ubuntu-latest

@@ -13,6 +13,11 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# Superseded main pushes must not starve the newest integrated tree.
+concurrency:
+  group: rustmap-tegola-shared-cache-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 jobs:
   tegola-ipc-live:
     runs-on: ubuntu-latest

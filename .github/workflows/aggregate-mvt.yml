@@ -27,6 +27,11 @@ on:
       - '.github/workflows/aggregate-mvt.yml'
 permissions:
   contents: read
+# Superseded main pushes must not starve the newest integrated tree.
+concurrency:
+  group: rustmap-aggregate-mvt-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 jobs:
   native-mvt:
     runs-on: ubuntu-latest

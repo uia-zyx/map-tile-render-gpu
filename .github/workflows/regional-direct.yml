@@ -37,6 +37,11 @@ on:
       - "src/server/project_services/builtin_historical_catalog.rs"
 permissions:
   contents: read
+# Superseded main pushes must not starve the newest integrated tree.
+concurrency:
+  group: rustmap-regional-direct-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 jobs:
   real-direct:
     runs-on: ubuntu-latest

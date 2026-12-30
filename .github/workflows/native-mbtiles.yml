@@ -7,6 +7,11 @@ on:
     paths: ['src/**', 'Cargo.toml', 'Cargo.lock', 'tests/vector_mbtiles_http_smoke.py', 'tests/mounted_raster_mbtiles_http_smoke.py', '.github/workflows/native-mbtiles.yml']
 permissions:
   contents: read
+# Superseded main pushes must not starve the newest integrated tree.
+concurrency:
+  group: rustmap-native-mbtiles-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 jobs:
   compare:
     runs-on: ubuntu-latest

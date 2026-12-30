@@ -1,11 +1,17 @@
 name: Default adaptive XYZ source cache validation
 on:
   push:
-    branches: ['validation/tegola-project-compiler-adaptive-default-20261230']
-    paths: ['.github/workflows/tegola-adaptive-spatial-pages.yml','tests/tegola_adaptive_original_pages.py','src/**','tools/**']
+    branches: ['main', 'validation/tegola-project-compiler-adaptive-default-20261230']
+    paths: ['.github/workflows/tegola-adaptive-spatial-pages.yml','tests/tegola_adaptive_original_pages.py','src/data/tegola_*','src/server/api/tegola_live.rs','src/server/project_services/tegola_*.rs','tools/tegola-ipc/**','compose.yml','examples/config/renderer.env']
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
+# Superseded main pushes must not starve the newest integrated tree.
+concurrency:
+  group: rustmap-tegola-adaptive-spatial-pages-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 jobs:
   real-caucasus-original:
     runs-on: ubuntu-latest

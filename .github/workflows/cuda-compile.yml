@@ -25,6 +25,11 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/cuda-compile.yml'
+# Superseded main pushes must not starve the newest integrated tree.
+concurrency:
+  group: rustmap-cuda-compile-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 jobs:
   host-oracle:
     runs-on: ubuntu-latest

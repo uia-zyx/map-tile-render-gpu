@@ -16,6 +16,11 @@ on:
       - 'tests/large_dem_window_browser_smoke.mjs'
       - 'web/src/components/map/TerrainPanel.tsx'
       - '.github/workflows/large-dem-window.yml'
+# Superseded main pushes must not starve the newest integrated tree.
+concurrency:
+  group: rustmap-large-dem-window-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 jobs:
   local-cog:
     runs-on: ubuntu-latest
