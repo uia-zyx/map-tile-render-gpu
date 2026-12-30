@@ -28,7 +28,10 @@ try{
  await evaluate('document.querySelector(".data-vector-snapshot").scrollIntoView({block:"start"});true');await click('.snapshot-layer-selection summary');
  assert.equal(await evaluate('document.querySelectorAll("[data-snapshot-layer]").length'),4);await button('Проверить и оценить');await until('document.querySelector(".data-vector-snapshot [role=alert]")?.textContent.includes("Требуется 2D-геометрия")','plan explicitly rejects 3D source');assert.equal(await evaluate(enabled('Создать кэш всей доступной территории')),false);await shot('snapshot-unsupported-desktop');await click('[data-snapshot-layer="three-d"]');
  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("[data-snapshot-layer]:checked")).map(e=>e.dataset.snapshotLayer).sort()'),['areas','lines','places']);
- await evaluate(`(()=>{const e=document.querySelector('.data-vector-snapshot input[type=number]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,'1');e.dispatchEvent(new Event('input',{bubbles:true}));return true;})()`);
+ await evaluate(`(()=>{const e=document.querySelector('.data-vector-snapshot input[type=number]');e.focus();e.select();return true;})()`);
+ await send('Input.insertText',{text:'1'});
+ await until("document.querySelector('.data-vector-snapshot input[type=number]')?.value==='1'",'actual archive budget input changes');
+ await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Tab',code:'Tab',windowsVirtualKeyCode:9});await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Tab',code:'Tab',windowsVirtualKeyCode:9});
  await button('Проверить и оценить');await until(enabled('Создать кэш всей доступной территории'),'actual native plan completes');await shot('snapshot-plan-desktop');
  let posted=await evaluate('window.__snapshotPosts');assert.equal(posted.length,2);assert.equal(posted[0].status,200);assert.equal(posted[1].status,200);assert.equal(posted[1].payload.revision,revision);assert.equal(posted[1].payload.max_bytes,1024**3);assert.deepEqual(posted[1].payload.layer_ids.sort(),['areas','lines','places']);
  // The fixture holds a real DB relation lock after the estimate so the first

@@ -42,7 +42,7 @@ export function TegolaPlanDetails({preparation,titles={},active=false}:{preparat
  return <div className="tegola-plan" data-testid="tegola-plan">
  {preparation.phase&&<p role="status">{t(preparation.phase==='planning'?'Проверяем Tegola…':'Подготавливаем и проверяем кеш Tegola…')}</p>}
  {preparation.error&&<p role="alert">{preparation.error}</p>}
- {p&&<>{!preparation.phase&&(!active||p.issues.length>0||preparation.requiresConfirmation)&&<strong role="status">{preparation.requiresConfirmation?t('План PNG готов к активации. Требуется подтвердить ограничения точности на отдельных масштабах.'):p.partial_preview_ready?t('Ошибки исключают полную публикацию. Исправные слои доступны в частичном просмотре.'):!nativePlanCompatible(p)?t('Подготовка заблокирована: есть неподдерживаемые параметры PNG или ошибки источников.'):p.maplibre_style_compatible?t('План совместим с PBF'):t('Полный стиль доступен в PNG; PBF не воспроизводит все элементы.')}</strong>}
+ {p&&<>{!preparation.phase&&(!active||p.issues.length>0||preparation.requiresConfirmation)&&<strong role="status">{preparation.requiresConfirmation?t('План PNG готов к активации. Требуется подтвердить ограничения точности на отдельных масштабах.'):p.partial_preview_ready?t('Ошибки исключают полную публикацию. Исправные слои доступны в частичном просмотре.'):!nativePlanCompatible(p)?t('Подготовка заблокирована: есть неподдерживаемые параметры PNG или ошибки источников.'):p.maplibre_style_compatible?t('План совместим с PBF'):t('Ограничения PBF перечислены ниже.')}</strong>}
  {!active&&<small>{t('Группы запросов')}: {p.query_groups}</small>}
  {groups('Ошибки подготовки',p.issues)}{groups('Точность PNG',p.native_fidelity_issues)}{groups('Ограничения PBF',p.maplibre_unsupported)}
  </>}

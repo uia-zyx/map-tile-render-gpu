@@ -1,5 +1,5 @@
 //! Explicit, bounded download of reviewed public geodata. No caller-supplied URLs,
-//! credentials, redirects, file names, or automatic database replacement.
+//! credentials, arbitrary redirects, file names, or automatic database replacement.
 use super::*;
 use md5::Md5;
 use sha2::{Digest,Sha256};
@@ -121,11 +121,42 @@ pub(super) async fn cancel(State(s):State<ProjectStore>,AxPath((key,jid)):AxPath
     Ok(Json(v.clone()))
 }
 fn http_client()->Result<reqwest::Client>{
-    // Exact catalog URLs only. Do not follow even provider redirects to
-    // unexpected locations, or inherit system proxy configuration.
+    // Automatic redirects stay disabled. The Geofabrik latest alias is
+    // resolved explicitly to a same-origin dated path; no proxy or URL input.
     Ok(reqwest::Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none())
         .no_proxy().connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(45))
         .timeout(Duration::from_secs(3600)).user_agent("RustMap-Studio/0.1 (operator-requested geodata import)").build()?)
+}
+// Geofabrik redirects the latest alias to an immutable dated file.
+// Admit exactly one same-host, same-region, six-digit date substitution.
+fn geofabrik_dated_url(latest:&reqwest::Url,location:&str)->Result<reqwest::Url>{
+    let target=latest.join(location).context("provider redirect rejected")?;
+    ensure!(latest.scheme()=="https"&&latest.host_str()==Some("download.geofabrik.de")
+        &&target.scheme()=="https"&&target.host_str()==latest.host_str()
+        &&target.port_or_known_default()==Some(443)&&target.username().is_empty()
+        &&target.password().is_none()&&target.query().is_none()&&target.fragment().is_none(),"provider redirect rejected");
+    let prefix=latest.path().strip_suffix("latest.osm.pbf").context("provider redirect rejected")?;
+    let date=target.path().strip_prefix(prefix).and_then(|v|v.strip_suffix(".osm.pbf")).context("provider redirect rejected")?;
+    ensure!(date.len()==6&&date.bytes().all(|b|b.is_ascii_digit()),"provider redirect rejected");
+    Ok(target)
+}
+async fn geofabrik_response(client:&reqwest::Client,d:Dataset)->Result<(reqwest::Response,String)>{
+    let latest=reqwest::Url::parse(d.url)?;
+    let response=client.get(latest.clone()).send().await?.error_for_status()?;
+    if response.status().is_redirection(){
+        let location=response.headers().get(reqwest::header::LOCATION).context("provider redirect rejected")?.to_str().context("provider redirect rejected")?;
+        let target=geofabrik_dated_url(&latest,location)?;
+        drop(response);
+        // Verify the exact dated response, not the mutable latest checksum.
+        let expected=checksum(client,&format!("{target}.md5")).await?;
+        let response=client.get(target).send().await?.error_for_status()?;
+        ensure!(response.status()==reqwest::StatusCode::OK,"provider redirect rejected");
+        Ok((response,expected))
+    }else{
+        ensure!(response.status()==reqwest::StatusCode::OK,"unexpected download response");
+        let expected=checksum(client,d.checksum.context("missing checksum address")?).await?;
+        Ok((response,expected))
+    }
 }
 async fn checksum(client:&reqwest::Client,url:&str)->Result<String>{
     let mut res=client.get(url).send().await?.error_for_status()?;
@@ -216,8 +247,12 @@ async fn run(s:&ProjectStore,key:&str,d:Dataset,jid:&str,j:&Job,rx:&mut watch::R
         require_disk(&std::env::temp_dir(),192*MIB)?;
         require_disk(&project_dir,project_upload::RASTER_BYTES as u64)?;
     }
-    let expected=if pbf{Some(tokio::select!{_=rx.changed()=>return Ok(None),v=checksum(&client,d.checksum.context("missing checksum address")?)=>v?})}else{None};
-    let mut res=tokio::select!{_=rx.changed()=>return Ok(None),r=client.get(d.url).send()=>r?}.error_for_status()?;
+    let (mut res,expected)=if pbf{
+        let (response,digest)=tokio::select!{_=rx.changed()=>return Ok(None),v=geofabrik_response(&client,d)=>v?};
+        (response,Some(digest))
+    }else{
+        (tokio::select!{_=rx.changed()=>return Ok(None),r=client.get(d.url).send()=>r?}.error_for_status()?,None)
+    };
     ensure!(res.status()==reqwest::StatusCode::OK,"unexpected download response");
     let total=res.content_length();
     ensure!(total.is_none_or(|n|n>0&&n<=limit),"download exceeds limit");
@@ -318,7 +353,7 @@ pub(super) async fn start(State(s):State<ProjectStore>,AxPath(key):AxPath<String
             Err(e)=>{
                 // Do not expose local host paths or opaque upstream diagnostics.
                 let msg=e.to_string();
-                let code=if msg.contains("checksum")||msg.contains("SHA-256"){"checksum_failed"}else if msg.contains("limit")||msg.contains("quota"){"resource_limit"}else if msg.contains("already exists"){"already_staged"}else if e.downcast_ref::<reqwest::Error>().is_some(){"provider_unavailable"}else{"invalid_dataset_or_storage"};
+                let code=if msg.contains("provider redirect rejected"){"provider_redirect_rejected"}else if msg.contains("checksum")||msg.contains("SHA-256"){"checksum_failed"}else if msg.contains("limit")||msg.contains("quota"){"resource_limit"}else if msg.contains("already exists"){"already_staged"}else if e.downcast_ref::<reqwest::Error>().is_some(){"provider_unavailable"}else{"invalid_dataset_or_storage"};
                 tracing::warn!(dataset=d.id,error_code=code,"online geodata download failed");
                 json!({"id":jid,"dataset_id":d.id,"state":"failed","error_code":code})
             }
@@ -340,6 +375,16 @@ pub(super) async fn start(State(s):State<ProjectStore>,AxPath(key):AxPath<String
             if d.kind=="raster_zip"{assert_eq!(d.checksum.unwrap().len(),64);assert!(d.limit_bytes<=16*1024*1024);}
         }
         assert!(serde_json::from_value::<Start>(json!({"dataset_id":"osm-monaco","url":"https://localhost"})).is_err());
+    }
+    #[test] fn only_exact_geofabrik_dated_redirect_is_allowed(){
+        let url=reqwest::Url::parse(find_dataset("osm-monaco").unwrap().url).unwrap();
+        let path="/europe/monaco/monaco-261229.osm.pbf";
+        for valid in [path,"monaco-261229.osm.pbf","https://download.geofabrik.de/europe/monaco/monaco-261229.osm.pbf"]{
+            assert_eq!(geofabrik_dated_url(&url,valid).unwrap().path(),path);
+        }
+        for bad in ["https://127.0.0.1/europe/monaco/monaco-261229.osm.pbf","http://download.geofabrik.de/europe/monaco/monaco-261229.osm.pbf","https://download.geofabrik.de:444/europe/monaco/monaco-261229.osm.pbf","https://a@download.geofabrik.de/europe/monaco/monaco-261229.osm.pbf","/europe/monaco/monaco-261229.osm.pbf?x=1","/europe/monaco/monaco-261229.osm.pbf#x","/europe/monaco/monaco-latest.osm.pbf","/europe/monaco/monaco-261229.osm.pbf.md5","/europe/france/france-261229.osm.pbf","/europe/monaco/monaco-26122.osm.pbf","/europe/monaco/monaco-26a229.osm.pbf","/europe/monaco/monaco-261229%2eosm.pbf"]{
+            assert!(geofabrik_dated_url(&url,bad).is_err(),"{bad}");
+        }
     }
     #[test] fn reserve_is_bounded_and_reports_free_bytes(){
         assert!((128*MIB..=65536*MIB).contains(&reserve_bytes()));

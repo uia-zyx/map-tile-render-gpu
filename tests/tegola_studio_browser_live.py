@@ -91,9 +91,10 @@ def run():
                                 if found:return found
                     leaf(draft['nodes'])['blend_mode']='multiply'
                     saved=mutate(base,rich,draft,'PUT');rich_revision=saved['revision']
-                    page.goto(base+'/studio?project=tegola-rich&lang=ru')
+                    with page.expect_response(lambda r:r.url.endswith(rich+'/tegola/activate') and r.request.method=='POST' and r.status==200,timeout=120000) as activated:
+                        page.goto(base+'/studio?project=tegola-rich&lang=ru')
+                    assert activated.value.json()['active'] is True
                     page.locator('#health[data-status=ok]').wait_for(state='attached')
-                    page.wait_for_function("!document.querySelector('.tegola-map-preparation')",timeout=120000)
                     rich_status=get(base,rich+'/tegola/status')
                     assert rich_status['available'] and rich_status['maplibre_unsupported'] is True and rich_status['style_revision']==rich_revision,rich_status
                     page.wait_for_function("document.querySelector('#tileStatus')?.innerText.match(/^PNG · [1-9]/)",timeout=120000)
@@ -124,9 +125,9 @@ def run():
                     assert plan['compile_ready'] and not plan['issues'] and any(i['reason']=='native_complete_geometry_bounded_preview' for i in plan['native_fidelity_issues']),plan
                     assert not get(base,managed+'/tegola/status')['selected']
                     before=len(requests)
-                    with page.expect_request(lambda r:r.url.endswith(managed+'/tegola/activate') and r.method=='POST',timeout=120000) as sent:
+                    with page.expect_response(lambda r:r.url.endswith(managed+'/tegola/activate') and r.request.method=='POST' and r.status==200,timeout=120000) as sent:
                         page.goto(base+'/studio?project=tegola-managed-existing&lang=ru')
-                    assert sent.value.post_data_json['revision']==managed_rev and sent.value.post_data_json['allow_quantized_preview'] is True and sent.value.post_data_json['automatic'] is True
+                    assert sent.value.json()['active'] is True and sent.value.request.post_data_json['revision']==managed_rev and sent.value.request.post_data_json['allow_quantized_preview'] is True and sent.value.request.post_data_json['automatic'] is True
                     page.wait_for_function("!document.querySelector('.tegola-map-preparation')",timeout=120000)
                     status=get(base,managed+'/tegola/status');assert status['available'] and status['style_revision']==managed_rev and status['maplibre_unsupported'],status
                     assert not any('/mvt-composite/' in u for u in requests[before:])
@@ -150,6 +151,9 @@ def run():
                     page.goto(base+'/studio?project=tegola-blocked&lang=ru')
                     page.locator('#health[data-status=ok]').wait_for(state='attached')
                     before=len(requests)
+                    # External native PNG remains available even when PBF
+                    # cannot be prepared; inspect the explicit vector mode.
+                    page.get_by_role('button',name='PBF + JSON',exact=True).click()
                     page.get_by_text('Подготовка заблокирована: есть неподдерживаемые параметры PNG или ошибки источников.',exact=True).wait_for(timeout=60000)
                     assert not any('/tegola/activate' in u for u in requests[before:])
                     assert not get(base,blocked+'/tegola/status')['selected']

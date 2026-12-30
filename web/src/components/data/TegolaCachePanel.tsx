@@ -17,7 +17,7 @@ export function TegolaCachePanel({previewActive,prefix,health,dirty,currentRevis
  <h2><Database size={18}/> {t('Кеш векторов · Tegola')}</h2>
  {!p.phase&&<strong role="status">{previewActive?t('Частичный просмотр Tegola'):!health?t('Статус кеша ещё не подтверждён сервером.'):!prefix?t('Выберите или создайте сохранённый проект.'):current?t('Tegola активен'):state?.selected?t('Tegola недоступен: проверьте поколение данных и сохранённый стиль.'):t('Tegola ещё не активирован. Управляемый источник требует проверенного поколения.')}</strong>}
  {current&&<small>XYZ 0–{state?.maxzoom}</small>}
- {current&&state?.maplibre_unsupported===true&&!p.plan&&<small className="muted">{t(state.maplibre_preview_available?'Часть эффектов пропущена или упрощена в PBF. PNG сохраняет исходный стиль.':'Полный стиль доступен в PNG; PBF не воспроизводит все элементы.')}</small>}
+ {current&&state?.maplibre_unsupported===true&&!p.plan&&<small className="muted">{t(state.maplibre_preview_available?'Часть эффектов пропущена или упрощена в PBF. PNG сохраняет исходный стиль.':'PBF-предпросмотр недоступен для текущего набора слоёв.')}</small>}
  {prefix&&<>
   <label className="field">{t('Максимальный уровень исходного PBF')}<select value={p.cap} disabled={!!p.phase} onChange={e=>p.setCap(Number(e.target.value))}><option value={14}>14</option><option value={18}>18</option><option value={22}>22</option></select></label>
   {blocked&&<small className="muted">{blocked}</small>}
