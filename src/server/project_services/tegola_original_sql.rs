@@ -33,6 +33,16 @@ pub(super) fn original_geometry_sql_profile(table:&str,geometry:&str,projected_g
 /// complete parent's estimated weight, within a 4 MiB target ceiling. This
 /// is planning, not admission: the producer still enforces the unchanged
 /// compressed/expanded per-page and complete-parent limits.
+fn adaptive_min_zoom(value:Option<&str>)->u8{
+ value.and_then(|v|v.parse::<u8>().ok()).filter(|v|(8..=12).contains(v)).unwrap_or(12)
+}
+#[cfg(test)]
+#[test]
+fn lower_zoom_adaptive_setting_is_explicit_and_bounded(){
+ assert_eq!(adaptive_min_zoom(None),12);
+ for invalid in ["7","13","0","22","-1","bad"]{assert_eq!(adaptive_min_zoom(Some(invalid)),12);}
+ for zoom in 8..=12{assert_eq!(adaptive_min_zoom(Some(&zoom.to_string())),zoom);}
+}
 pub(super) fn original_page_sql(table:&str,geometry:&str,projected_geometry:&str,fields:&[(String,String)],predicate:Option<&str>,max_feature_bytes:usize,halo_px:u32)->String{
  let selected=fields.iter().map(|(expr,alias)|format!(", {expr} AS {alias}")).collect::<String>();
  let projected=fields.iter().map(|(_,alias)|format!(", CASE WHEN i=0 THEN p.{alias} END AS {alias}")).collect::<String>();
@@ -58,7 +68,8 @@ pub(super) fn original_page_sql(table:&str,geometry:&str,projected_geometry:&str
  // The Go packer retains its original 1 MiB per-feature memory bound.
  // A larger complete managed feature takes the SQL root-page path in the
  // same materialized query; no failed first request, no repeat SQL.
- let raw=raw.replace("packing AS MATERIALIZED",&format!("choice AS MATERIALIZED(SELECT $1>=12 AND count(*)<=100000 AND COALESCE(sum(__rms_cost),0)<=33554432 AND count(__rms_bytes)=count(*) AND count(__rms_vertices)=count(*) AND COALESCE(bool_and(__rms_bytes BETWEEN 1 AND LEAST({max_feature_bytes},1048576) AND __rms_vertices BETWEEN 1 AND 16777216),true) AS use_go FROM weighted), packing AS MATERIALIZED"));
+ let min_zoom=adaptive_min_zoom(std::env::var("MAP_TEGOLA_ADAPTIVE_MIN_ZOOM").ok().as_deref());
+ let raw=raw.replace("packing AS MATERIALIZED",&format!("choice AS MATERIALIZED(SELECT $1>={min_zoom} AND count(*)<=100000 AND COALESCE(sum(__rms_cost),0)<=33554432 AND count(__rms_bytes)=count(*) AND count(__rms_vertices)=count(*) AND COALESCE(bool_and(__rms_bytes BETWEEN 1 AND LEAST({max_feature_bytes},1048576) AND __rms_vertices BETWEEN 1 AND 16777216),true) AS use_go FROM weighted), packing AS MATERIALIZED"));
  let raw=raw.replace("AS target FROM weighted),","AS target FROM weighted CROSS JOIN choice WHERE NOT choice.use_go),");
  let raw=raw.replace("FROM weighted CROSS JOIN packing),","FROM weighted CROSS JOIN packing CROSS JOIN choice WHERE NOT choice.use_go),");
  let final_at=raw.find(" SELECT p.page::bigint").expect("ordinary page output");

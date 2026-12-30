@@ -8,6 +8,18 @@ environment or `examples/.env` (or explicitly pass an additional Compose
 `--env-file`) and restart the renderer. Existing active immutable generations
 retain their own contract.
 
+**Experimental lower-zoom complete parent packing:** set
+`MAP_TEGOLA_ADAPTIVE_MIN_ZOOM=8` (valid values 8–12, default 12) to
+let newly prepared generations consider the existing bounded Go spatial
+packer for lower-zoom native overzoom page requests. The chosen value
+becomes part of the generated immutable source SQL; existing cache files
+are not silently converted. The same 32 MiB estimated work, feature-size,
+page, parent and consumer limits remain unchanged. Larger sources still use
+the existing weighted SQL pages; no extra SQL query or database index is
+introduced. This does not change ordinary direct/public PBF routing or
+scheduled geometry and should be measured on the operator's data before
+lowering the default.
+
 * One restricted PostgreSQL query materializes full source geometry and its
   authoritative projected properties. For z≥12 and a bounded estimated
   complete result, Go packs the full rows using Tegola's existing MVT codec.

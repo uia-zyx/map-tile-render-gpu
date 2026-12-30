@@ -117,6 +117,7 @@ impl TegolaProjectCache{
     }
     pub async fn has_ready_paged_parent_async(&self,target:Tile,group:&str)->Result<bool>{Ok(self.paged_parent_summary_async(target,group).await?.is_some())}
     fn read_ready_paged_group(&self,target:Tile,group:&str,selection:&OriginalPageSelection)->Result<Option<ValidatedMvtTile>>{
+        let request_start=std::time::Instant::now();
         selection.check(self,group)?;let bbox=selection.bbox;let anchor=self.anchor(target)?;
         let Some((receipt,proof))=self.page_receipt(anchor,group)? else{return Ok(None)};
         let ordinary=[self.map.clone(),group.to_owned(),anchor.z.to_string(),anchor.x.to_string(),format!("{}.rms-proof.json",anchor.y)];
@@ -126,6 +127,8 @@ impl TegolaProjectCache{
         let names=BTreeSet::from([group.to_owned()]);let mut pages=Vec::new();
         let mut retained=0usize;let mut retained_features=0usize;let mut retained_vertices=0usize;let mut retained_wkb_bytes=0usize;let mut retained_previous_charge=0usize;
         let selected_pages=selected.len();
+        let proof_ms=request_start.elapsed().as_secs_f64()*1000.;
+        let mut read_hash_ms=0.;let mut native_decode_ms=0.;let mut witness_select_ms=0.;let mut selected_compressed_bytes=0usize;
         // Scheduled geometry can have a smaller final envelope than its
         // indexed pre-simplification source. Keep conservative whole-page
         // selection until a versioned per-feature original envelope exists.
@@ -152,9 +155,15 @@ impl TegolaProjectCache{
                 }
                 mvt_decode::reserve_dense(self.decoded_layer_allowance,scratch_and_retained,&mut reservation)?;
             }
+            let stage_start=std::time::Instant::now();
             let raw=mvt_decode::read_bounded_file(&self.root,&page_parts(&self.map,group,d.id,anchor)?,mvt_decode::MAX_COMPRESSED_BYTES)?.context("original page receipt without file")?;
             ensure!(raw.len()==d.bytes as usize&&hash(&raw)==d.sha256,"original page digest mismatch");
+            selected_compressed_bytes=selected_compressed_bytes.checked_add(raw.len()).context("selected compressed page bytes overflow")?;
+            read_hash_ms+=stage_start.elapsed().as_secs_f64()*1000.;
+            let stage_start=std::time::Instant::now();
             let mut tile=self.validate_native_for_with_reservation(anchor,&raw,Some(&names),reservation.clone())?;
+            native_decode_ms+=stage_start.elapsed().as_secs_f64()*1000.;
+            let stage_start=std::time::Instant::now();
             ensure!(tile.decoded_budget_bytes()==b.decoded_bytes as usize,"original page decoded admission differs from receipt");
             page_witness(&tile,d,scheduled)?;
             if !scheduled{
@@ -168,15 +177,19 @@ impl TegolaProjectCache{
                     tracing::warn!(event="tegola_original_page_admission",phase="retained_complete_features",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,retained_features,retained_vertices,retained_wkb_bytes,retained_previous_charge,retained_decoded_bytes=retained,"retained complete features exceed bounded geometry admission");
                     ensure!(retained_features<=20_000,"selected original page feature budget exceeded");bail!("selected original page geometry budget exceeded");
                 }
-                if features==0{continue;}
+                if features==0{witness_select_ms+=stage_start.elapsed().as_secs_f64()*1000.;continue;}
             }
+            witness_select_ms+=stage_start.elapsed().as_secs_f64()*1000.;
             pages.push(tile);
         }
         if !scheduled{
             tracing::debug!(event="tegola_original_page_selection",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,parent_pages=receipt.pages.len(),selected_pages,page_candidates,candidate_decoded_bytes,retained_features,retained_vertices,retained_wkb_bytes,retained_previous_charge,retained_decoded_bytes=retained,"selected complete native features without clipping");
         }
+        let merge_start=std::time::Instant::now();
         let result=if pages.is_empty(){self.validate_native_for_with_reservation(anchor,&[],Some(&names),reservation)?}else{ValidatedMvtTile::merge_original_pages(pages,reservation)?};
-        ensure!(mvt_decode::read_bounded_file(&self.root,&receipt_parts(&self.map,group,anchor),128*1024)?.as_ref()==Some(&proof),"original page parent receipt changed during read");Ok(Some(result))
+        ensure!(mvt_decode::read_bounded_file(&self.root,&receipt_parts(&self.map,group,anchor),128*1024)?.as_ref()==Some(&proof),"original page parent receipt changed during read");
+        tracing::debug!(target:"map_observability",message="tegola_original_page_stage_timings",source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_group=group,scheduled,parent_pages=receipt.pages.len(),selected_pages,selected_compressed_bytes,page_candidates,candidate_decoded_bytes,proof_ms,read_hash_ms,native_decode_ms,witness_select_ms,merge_recheck_ms=merge_start.elapsed().as_secs_f64()*1000.,total_ms=request_start.elapsed().as_secs_f64()*1000.);
+        Ok(Some(result))
     }
     pub async fn read_ready_paged_group_async(&self,target:Tile,group:&str,bbox:[f64;4])->Result<Option<ValidatedMvtTile>>{
         self.read_ready_paged_group_selection_async(target,group,OriginalPageSelection::all(bbox)).await
