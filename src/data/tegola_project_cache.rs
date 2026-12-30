@@ -40,6 +40,22 @@ impl CacheFault{
               "excessive MVT geometry commands"=>("native_command_count",Budget),
               "MVT vertex budget exceeded"=>("native_vertex_count",Budget),
               "invalid MVT ring length"=>("native_ring_length",InvalidData),
+              "invalid MVT string"=>("native_invalid_string",InvalidData),
+              "invalid MVT scalar"|"invalid MVT scalar range"=>("native_invalid_scalar",InvalidData),
+              "MVT property type mismatch"=>("native_property_type_mismatch",InvalidData),
+              "unused MVT project value could expose unselected data"=>("native_unused_dictionary_value",InvalidData),
+              "unexpected MVT project attribute"=>("native_unselected_attribute",InvalidData),
+              "unexpected MVT project source layer"|"duplicate or invalid MVT layer"=>("native_layer_identity",InvalidData),
+              "unexpected MVT project feature identity"=>("native_feature_identity",InvalidData),
+              "MVT project geometry kind differs from manifest"|"invalid MVT geometry kind"|"unsupported MVT geometry"=>("native_geometry_type_mismatch",InvalidData),
+              "invalid MVT project tags"|"invalid MVT project key index"|"invalid MVT project value index"|"malformed MVT tags"|"invalid MVT key index"|"invalid MVT value index"|"duplicate MVT feature key"=>("native_dictionary_index",InvalidData),
+              "duplicate or invalid MVT key"=>("native_dictionary_key",InvalidData),
+              "MVT project contains row outside declared data predicate"=>("native_predicate_mismatch",InvalidData),
+              "degenerate MVT ring"=>("native_degenerate_ring",InvalidData),
+              "MVT hole without exterior"=>("native_unbound_hole",InvalidData),
+              "MVT buffer exceeds one tile"|"MVT buffered wrap unsupported"=>("native_coordinate_range",InvalidData),
+              "invalid MVT geometry command"|"missing MVT command"|"unexpected MVT point commands"|"missing MVT geometry"|"empty MVT line"|"empty MVT polygon"|"invalid MVT line"=>("native_geometry_command",InvalidData),
+              "invalid MVT packed array"|"invalid MVT layer framing"|"invalid MVT Tile message"|"unexpected MVT project tile field"|"unexpected MVT project feature field"|"unexpected MVT project layer field"=>("native_wire_format",InvalidData),
               "vector MBTiles decoded budget exceeded"=>("native_layer_bytes",Budget),
               "MVT project decoded aggregate budget exceeded"|"native measure aggregate budget exceeded"|"native MVT aggregate projection budget exceeded"=>("native_aggregate_bytes",Budget),
               "native measure decoded layer budget exceeded"|"native MVT restored layer budget exceeded"|"native restored properties exceed layer budget"=>("native_layer_bytes",Budget),
@@ -636,6 +652,11 @@ mod fault_tests{
         let f=CacheFault::from_error(&err,"server_source",None);
         assert_eq!(f.cause,"producer_rejected");assert!(f.sqlstate.is_none());assert!(!err.to_string().contains("secret"));
     }
+    #[test]fn safe_native_failures_distinguish_dictionary_and_geometry_without_raw_data(){
+        for (msg,cause) in [("unused MVT project value could expose unselected data","native_unused_dictionary_value"),("degenerate MVT ring","native_degenerate_ring"),("invalid MVT string","native_invalid_string"),("MVT project geometry kind differs from manifest","native_geometry_type_mismatch"),("unexpected MVT project attribute","native_unselected_attribute")]{let e=anyhow::anyhow!(msg);assert_eq!(CacheFault::from_error(&e,"native_decode",None).cause,cause);}
+        let e=anyhow::anyhow!("unknown private attribute content");let f=CacheFault::from_error(&e,"native_decode",None);
+        assert_eq!(f.cause,"native_payload_rejected");assert!(!f.to_string().contains("private"));
+    }
     #[test]fn actual_excessive_mvt_features_classified_before_native_allocation(){
         use geozero::mvt::{Tile as MvtTile,Message,tile};
         let anchor=Tile::new(9,321,187).unwrap();
@@ -648,4 +669,32 @@ mod fault_tests{
         assert_eq!(fault.cause,"native_feature_count");assert_eq!(fault.class,CacheFaultClass::Budget);assert_eq!(fault.anchor,Some(anchor));
         println!("TEGOLA_FAULT_BUDGET_PASS source=9/321/187 count=20001 encoded_bytes={} cause={}",bytes.len(),fault.cause);
     }
+}
+
+#[cfg(test)]
+mod public_fixture_decode_diagnosis{
+ use super::*;
+ #[test]
+ fn public_mvt_fixture_decode_diagnosis()->Result<()>{
+    let Ok(manifest)=std::env::var("RUSTMAP_DIAG_MANIFEST")else{return Ok(())};
+    let raw=std::env::var("RUSTMAP_DIAG_RAW")?;
+    let anchor_string=std::env::var("RUSTMAP_DIAG_ANCHOR")?;
+    let nums=anchor_string.split('/').map(str::parse::<u32>).collect::<std::result::Result<Vec<_>,_>>()?;
+    ensure!(nums.len()==3,"expected fixture XYZ");
+    let anchor=Tile::new(u8::try_from(nums[0])?,nums[1],nums[2])?;
+    let root=tempfile::tempdir()?;
+    let cache=TegolaProjectCache::open(Path::new(&manifest),root.path(),&root.path().join("no-producer.sock"))?;
+    let mut bytes=Vec::new();std::fs::File::open(raw)?.take(mvt_decode::MAX_COMPRESSED_BYTES as u64+1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len()<=mvt_decode::MAX_COMPRESSED_BYTES,"fixture encoded input too large");
+    let groups=std::env::var("RUSTMAP_DIAG_GROUP").ok().map(|name|BTreeSet::from([name]));
+    match cache.validate_native_for(anchor,&bytes,groups.as_ref()){
+        Ok(tile)=>{println!("TEGOLA_PUBLIC_FIXTURE_NATIVE_OK estimated={} encoded={}",tile.decoded_budget_bytes(),bytes.len());}
+        Err(error)=>{let fault=CacheFault::from_error(&error,"fixture_native",Some(anchor));
+            // Never print arbitrary SQL/attribute/source data. This
+            // reproducer reports only exact allowlisted static codes.
+            println!("TEGOLA_PUBLIC_FIXTURE_NATIVE_REJECT phase={} cause={} class={:?} encoded={}",fault.phase,fault.cause,fault.class,bytes.len());
+        }
+    }
+    Ok(())
+ }
 }

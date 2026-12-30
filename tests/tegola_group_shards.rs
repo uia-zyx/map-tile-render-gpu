@@ -92,3 +92,42 @@ async fn actual_group_shard_cross_process_overlap()->Result<()>{
     ensure!(decoded.layers().iter().map(|l|l.name().to_owned()).collect::<BTreeSet<_>>()==groups,"cross process source subset differs");
     println!("TEGOLA_GROUP_CROSS_PROCESS_PASS {role}");Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn actual_dense_group_old_new_generation_admission()->Result<()>{
+    let Ok(manifest)=std::env::var("RUSTMAP_DENSE_MANIFEST")else{return Ok(())};
+    let root=std::env::var("RUSTMAP_DENSE_CACHE")?;
+    let socket=std::env::var("RUSTMAP_DENSE_SOCKET")?;
+    let out=std::path::PathBuf::from(std::env::var("RUSTMAP_DENSE_OUTPUT")?);
+    std::fs::create_dir_all(&out)?;
+    let source=TegolaProjectCache::open(Path::new(&manifest),Path::new(&root),Path::new(&socket))?;
+    let target=Tile::new(8,160,93)?;
+    let groups=set(&["l_64656e7365"]);
+    let result=source.acquire_groups_with(target,&groups,||async{Ok(())}).await;
+    if std::env::var("RUSTMAP_DENSE_EXPECT_REJECT").as_deref()==Ok("1"){
+        let fault=result.err().expect("old immutable group must reject dense decoded layer");
+        let fault=map_tile_render_gpu::tegola_project_cache::CacheFault::from_error(&fault,"fixture",Some(target));
+        ensure!(fault.cause=="native_layer_bytes","old dense group fault differs: {fault}");
+        ensure!(!Path::new(&root).join(source.map()).join("l_64656e7365/8/160/93.rms-proof.json").exists(),"old rejection published a proof");
+        println!("TEGOLA_DENSE_OLD_GENERATION_REJECT_PASS");return Ok(());
+    }
+    let tile=result?;
+    let encoded=tile.encoded().bytes.clone();
+    let raw=tile.into_validated(&source)?;
+    ensure!(raw.decode_reservation().is_some()&&raw.decoded_budget_bytes()>8*1024*1024&&raw.decoded_budget_bytes()<32*1024*1024,"dense group must consume admitted existing aggregate allowance");
+    let estimated=raw.decoded_budget_bytes();
+    let _reservation=raw.decode_reservation();
+    let layer=raw.into_layers().pop().unwrap();
+    let native=MvtVectorScene::from_validated_layer(layer)?;
+    let oracle_json=std::fs::read_to_string(std::env::var("RUSTMAP_DENSE_ORACLE")?)?;
+    let oracle=map_tile_render_gpu::sdk::VectorScene::from_geojson(&oracle_json)?;
+    ensure!(native.metadata().feature_count==5800&&oracle.metadata().feature_count==5800,"dense producer lost features");
+    let mut style=Style::default();style.generalize=false;style.fill=[0.35,0.65,0.25,1.];style.stroke=[0.,0.,0.,0.];style.width=0.;
+    let rgba=native.render_rgba(target,&style,Backend::Cpu)?;
+    let reference=oracle.render_rgba(target,&style,Backend::Cpu)?;
+    ensure!(rgba==reference&&rgba.chunks_exact(4).any(|p|p[3]>0),"dense native PNG differs from independent original geometry oracle");
+    std::fs::write(out.join("dense.png"),native.render_png(target,&style,Backend::Cpu)?)?;
+    std::fs::write(out.join("dense.pbf.gz"),encoded)?;
+    println!("TEGOLA_DENSE_REAL_NATIVE_RGBA_PASS estimated={estimated} features=5800");Ok(())
+}

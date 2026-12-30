@@ -898,7 +898,10 @@ mod dense_generation_admission_tests{
     assert_eq!(dense.layers()[0].json(),&json);
     let native=MvtVectorScene::from_validated_layer(dense.into_layers().pop().unwrap())?;
     let reference=VectorScene::new(json)?;
-    let mut style=crate::geometry::Style::default();style.generalize=false;
+    let mut style=crate::geometry::Style::default();style.generalize=false;style.fill=[0.35,0.65,0.25,1.];style.stroke=[0.,0.,0.,0.];style.width=0.;
+    // Dense decoder admission is independent of the existing SDK mesh
+    // budget. Exercise ordinary fill-only geometry, without generating
+    // millions of optional outline/join vertices.
     assert_eq!(native.metadata().feature_count,rows);
     let actual=native.render_rgba(anchor,&style,Backend::Cpu)?;
     assert_eq!(actual,reference.render_rgba(anchor,&style,Backend::Cpu)?);

@@ -76,4 +76,56 @@ GRANT SELECT ON map_tile_test.tegola_group_polygons,map_tile_test.tegola_group_p
         print('TEGOLA_GROUP_ACTUAL_COLD2_WARM0',json.dumps(keys),flush=True)
         print('TEGOLA_GROUP_CROSS_PROCESS_COLD2_WARM0',flush=True)
         (OUT/'group-cache-evidence.json').write_text(json.dumps({'cold_queries':2,'warm_queries':0,'physical_keys':keys},indent=2))
-if __name__=='__main__':run()
+
+def dense():
+    # Physical coordinates aligned to the actual z8 extent grid. A valid
+    # concave 24-vertex ring, not collinear vertices that the provider drops.
+    shared.query("""
+CREATE TABLE map_tile_test.tegola_dense_polygons(id integer PRIMARY KEY,geom geometry(Polygon,3857) NOT NULL);
+WITH bounds AS (SELECT ST_TileEnvelope(8,160,93) AS g), pts AS (
+ SELECT i, j, ST_SetSRID(ST_Point(
+  ST_XMin(g)+(ST_XMax(g)-ST_XMin(g))*(16+(i%80)*48 + round((CASE WHEN j%2=0 THEN 15 ELSE 9 END)*cos(2*pi()*(j%24)/24)))/4096.0,
+  ST_YMax(g)-(ST_YMax(g)-ST_YMin(g))*(16+(i/80)*48 + round((CASE WHEN j%2=0 THEN 15 ELSE 9 END)*sin(2*pi()*(j%24)/24)))/4096.0),3857) AS p
+ FROM bounds, generate_series(0,5799) i,generate_series(0,24) j)
+INSERT INTO map_tile_test.tegola_dense_polygons SELECT i,ST_MakePolygon(ST_MakeLine(p ORDER BY j)) FROM pts GROUP BY i;
+CREATE INDEX ON map_tile_test.tegola_dense_polygons USING gist(geom);
+GRANT SELECT ON map_tile_test.tegola_dense_polygons TO map_reader;
+""")
+    # Independent original full-geometry native oracle, not the same MVT
+    # encoder or decoder being tested.
+    oracle=json.loads(shared.query("""SELECT jsonb_build_object('type','FeatureCollection','features',jsonb_agg(jsonb_build_object('type','Feature','properties','{}'::jsonb,'geometry',ST_AsGeoJSON(ST_Transform(geom,4326),15)::jsonb) ORDER BY id)) FROM map_tile_test.tegola_dense_polygons"""))
+    assert len(oracle['features'])==5800
+    original=OUT/'dense-original.geojson';original.write_text(json.dumps(oracle,separators=(',',':')))
+    base={'schema':'map_tile_test','table':'tegola_dense_polygons','geometry':'geom','geometry_type':'Polygon','srid':3857,'fields':{},'filters':[],'style':{'fill':[.35,.65,.25,1.],'stroke':[0,0,0,0],'point':[0,0,0,0],'width':0,'radius':0}}
+    spec={'project':'dense-fixture','source_id':'readonly','data_revision':'dense-geometry-v1','layers':[dict(base,id='dense')]}
+    with tempfile.TemporaryDirectory() as td:
+        root=pathlib.Path(td);cache=root/'cache';cache.mkdir(mode=0o700);ipc=root/'ipc';ipc.mkdir(mode=0o700)
+        generations=[]
+        for allowance in (8388608,33554432):
+            exp,meta=shared.export(root/f'g-{allowance}',spec,f'http://127.0.0.1:{shared.port()}')
+            old=meta['map'];meta['source_manifest']['cache_layout']='group_shards_v1';meta['source_manifest']['consumer_limits']['decoded_layer_bytes']=allowance
+            canonical=json.dumps(meta['source_manifest'],ensure_ascii=False,sort_keys=True,separators=(',',':')).replace('\u2028','\\u2028').replace('\u2029','\\u2029').encode()
+            meta['map']='rms_'+hashlib.sha256(canonical).hexdigest()[:24];(exp/'export.json').write_text(json.dumps(meta))
+            toml=(exp/'tegola.toml').read_text();assert old in toml;(exp/'tegola.toml').write_text(toml.replace(old,meta['map']))
+            generations.append(meta['map'])
+            env=dict(os.environ,RUSTMAP_DENSE_MANIFEST=str(exp/'export.json'),RUSTMAP_DENSE_CACHE=str(cache),RUSTMAP_DENSE_ORACLE=str(original),RUSTMAP_DENSE_OUTPUT=str(OUT/f'dense-{allowance}'))
+            command=['cargo','test','--locked','--test','tegola_group_shards','actual_dense_group_old_new_generation_admission','--','--nocapture']
+            with shared.generator(ipc,exp,cache,f'dense-{allowance}') as sock:
+                env['RUSTMAP_DENSE_SOCKET']=str(sock)
+                if allowance==8388608:env['RUSTMAP_DENSE_EXPECT_REJECT']='1'
+                before=shared.count();subprocess.run(command,cwd=ROOT,env=env,check=True)
+                assert shared.count()-before==1
+            if allowance==33554432:
+                cold=pathlib.Path(env['RUSTMAP_DENSE_OUTPUT']);warm=OUT/'dense-warm'
+                env['RUSTMAP_DENSE_OUTPUT']=str(warm)
+                before=shared.count();subprocess.run(command,cwd=ROOT,env=env,check=True);assert shared.count()==before
+                assert (cold/'dense.png').read_bytes()==(warm/'dense.png').read_bytes()
+                assert (cold/'dense.pbf.gz').read_bytes()==(warm/'dense.pbf.gz').read_bytes()
+                key=f"{meta['map']}/l_64656e7365/8/160/93";raw=(cache/key).read_bytes()
+                proof=json.loads(pathlib.Path(str(cache/key)+'.rms-proof.json').read_text())
+                assert proof['sha256']==hashlib.sha256(raw).hexdigest() and proof['key']==key
+                assert not (cache/meta['map']/'8/160/93').exists()
+        assert len(set(generations))==2
+        print('TEGOLA_DENSE_ACTUAL_OLD_REJECT_NEW_COLD1_WARM0',flush=True)
+if __name__=='__main__':run();dense()
+
