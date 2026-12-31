@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Actual standard MVT portable styling through native PNG and the Studio MapLibre camera."""
-import io,json,math,os,pathlib,shutil,socket,subprocess,sys,tempfile,time
+import io,json,math,os,pathlib,re,shutil,socket,subprocess,sys,tempfile,time
 from urllib.request import urlopen,Request
 from urllib.parse import urlencode,urlsplit
 from PIL import Image
@@ -25,6 +25,57 @@ def require_colors(raw,red=False):
     c=colors(raw)
     assert c['green' if not red else 'red']>200 and all(c[k]>15 for k in ('blue','cyan','magenta','yellow')),c
     return c
+def css_rgba(value):
+    # The style compiler may encode alpha in either an opaque hex color or
+    # an RGBA color. CSS rgba() alpha is in [0,1], not an RGB byte.
+    if re.fullmatch(r'#[0-9a-fA-F]{6}',value):
+        return tuple(int(value[i:i+2],16) for i in (1,3,5))+(1.,)
+    m=re.fullmatch(r'rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)',value)
+    assert m,value
+    rgba=tuple(int(x) for x in m.groups()[:3])+(float(m.group(4)),)
+    assert all(0<=x<=255 for x in rgba[:3]) and 0<=rgba[3]<=1,rgba
+    return rgba
+def require_park_paint(style,expected):
+    # Check the precise layer, authorized property, category and fallback;
+    # don't grep the whole style JSON for a particular CSS representation.
+    layer=next(l for l in style['layers'] if l['id']=='park:fill')
+    assert layer['type']=='fill',layer
+    paint=layer['paint'];color=paint['fill-color'];opacity=paint['fill-opacity']
+    def branch(expr,name):
+        assert isinstance(expr,list) and len(expr)==5 and expr[:3]==['match',['get','name'],'park'],expr
+        return expr[3 if name=='park' else 4]
+    for name in ('park','second park',None):
+        rgba=css_rgba(branch(color,name))
+        alpha=branch(opacity,name) if isinstance(opacity,list) else opacity
+        assert isinstance(alpha,(float,int)) and not isinstance(alpha,bool) and 0<=alpha<=1,paint
+        # Native fixture has opaque selected fill and a fully transparent
+        # fallback. The effective alpha is the color alpha times layer paint.
+        assert rgba[:3]==(expected if name=='park' else (0,0,0)),paint
+        assert rgba[3]*alpha==(1 if name=='park' else 0),paint
+    return layer
+
+def require_browser_colors(browser,base,w,h,red=False):
+    page=browser.new_page(viewport={'width':w,'height':h},device_scale_factor=2 if w<600 else 1);errors=[];requests=[]
+    try:
+        page.on('pageerror',lambda e:errors.append(str(e)));page.on('request',lambda r:requests.append(r.url))
+        page.goto(base+'/studio?project=portable-style&lang=ru')
+        page.locator('#health[data-status=ok]').wait_for(state='attached')
+        canvas=page.locator('#map canvas.maplibregl-canvas');canvas.wait_for(state='attached',timeout=120000)
+        page.evaluate("window.__rmsCanvas=document.querySelector('#map canvas.maplibregl-canvas')")
+        before=len(requests);page.get_by_role('button',name='PBF + JSON',exact=True).click()
+        page.wait_for_function("document.querySelector('[data-vector-state=ready],[data-vector-state=error]')!==null",timeout=120000)
+        assert page.locator('[data-vector-state=ready]').count()==1,page.locator('.maplibre-state').inner_text()
+        assert page.evaluate("!!window.__rmsCanvas && window.__rmsCanvas===document.querySelector('#map canvas.maplibregl-canvas')")
+        file=f'portable-pbf-{w}'+('-red' if red else '')+'.png'
+        raw=page.locator('#map').screenshot(path=str(OUT/file));require_colors(raw,red=red)
+        # Inspect the canvas itself, not HTML controls that could happen to
+        # be red or green. A stale copy of the previous paint must be absent.
+        c=require_colors(canvas.screenshot(),red=red)
+        assert c['green' if red else 'red']==0,c
+        assert any('/tegola/tiles/14/' in u for u in requests[before:])
+        assert not errors,errors
+    finally:page.close()
+
 def leaves(nodes):
     for n in nodes:
         if n['kind']=='layer':yield n
@@ -78,7 +129,7 @@ def run():
                 query=urlencode({'map':mid,'rev':rev})
                 style=js(base,prefix+'/tegola/style.json?'+query)
                 paint={l['id']:l for l in style['layers']}
-                assert paint['park:fill']['paint']['fill-color'][0]=='match',paint
+                require_park_paint(style,(0,255,0))
                 assert paint['road:line']['layout']['line-cap']=='butt' and paint['road:line']['layout']['line-join']=='bevel',paint
                 assert paint['road:casing']['paint']['line-width'][3+2*14+1]==15 and paint['road:line']['paint']['line-width'][3+2*14+1]==6,paint
                 assert paint['poi:circle']['paint']['circle-stroke-width']==3,paint
@@ -94,28 +145,20 @@ def run():
                 assert status['available'] and status['map']==mid and status['style_revision']==new and not status['maplibre_unsupported'],status
                 newquery=urlencode({'map':mid,'rev':new})
                 painted=js(base,prefix+'/tegola/style.json?'+newquery)
-                assert '#ff0000' in json.dumps(painted) and '#00ff00' not in json.dumps(painted)
+                require_park_paint(painted,(255,0,0))
                 assert req(base,prefix+'/tegola/tiles/14/5000/5000.pbf?'+newquery)==raw_pbf and count()==warm
-                # Repaint back to green, keeping the same immutable vector map.
-                rev_draft=updated['active'];next(n for n in leaves(rev_draft['nodes']) if n['id']=='park')['style']['feature_fill']['categories']['park']=[0,1,0,1]
-                new=js(base,prefix,rev_draft,'PUT')['revision']
-                assert js(base,prefix+'/tegola/status')['map']==mid
                 with sync_playwright() as pw:
                     browser=pw.chromium.launch(executable_path=shutil.which('google-chrome') or shutil.which('chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader'])
+                    # Observe the red repaint in the actual PBF canvas before
+                    # restoring green, while retaining the immutable map/SQL checks.
+                    require_browser_colors(browser,base,1280,900,red=True)
+                    # Repaint back to green, keeping the same immutable vector map.
+                    rev_draft=updated['active'];next(n for n in leaves(rev_draft['nodes']) if n['id']=='park')['style']['feature_fill']['categories']['park']=[0,1,0,1]
+                    new=js(base,prefix,rev_draft,'PUT')['revision']
+                    assert js(base,prefix+'/tegola/status')['map']==mid
+                    require_park_paint(js(base,prefix+'/tegola/style.json?'+urlencode({'map':mid,'rev':new})),(0,255,0))
                     for w,h in ((1280,900),(390,844)):
-                        page=browser.new_page(viewport={'width':w,'height':h},device_scale_factor=2 if w<600 else 1);errors=[];requests=[]
-                        page.on('pageerror',lambda e:errors.append(str(e)));page.on('request',lambda r:requests.append(r.url))
-                        page.goto(base+'/studio?project=portable-style&lang=ru')
-                        page.locator('#health[data-status=ok]').wait_for(state='attached')
-                        page.locator('#map canvas.maplibregl-canvas').wait_for(state='attached',timeout=120000)
-                        page.evaluate("window.__rmsCanvas=document.querySelector('#map canvas.maplibregl-canvas')")
-                        before=len(requests);page.get_by_role('button',name='PBF + JSON',exact=True).click()
-                        page.wait_for_function("document.querySelector('[data-vector-state=ready],[data-vector-state=error]')!==null",timeout=120000)
-                        assert page.locator('[data-vector-state=ready]').count()==1,page.locator('.maplibre-state').inner_text()
-                        assert page.evaluate("!!window.__rmsCanvas && window.__rmsCanvas===document.querySelector('#map canvas.maplibregl-canvas')")
-                        raw=page.locator('#map').screenshot(path=str(OUT/f'portable-pbf-{w}.png'));require_colors(raw)
-                        assert any('/tegola/tiles/14/' in u for u in requests[before:])
-                        assert not errors,errors;page.close()
+                        require_browser_colors(browser,base,w,h)
                     browser.close()
                 print('TEGOLA_PORTABLE_MAPLIBRE_ACTUAL_PASS categorical fill transparent fallback, solid casing, line cap/join and zoom widths, point outline; actual vector browser desktop/mobile and authoritative pre-activation native PNG; shared-extent notices retained; paint-only vector generation and SQL unchanged',native)
             finally:
