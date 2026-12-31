@@ -1,0 +1,627 @@
+{
+  "renderer": "cpu",
+  "view": {
+    "lon": 7.4293,
+    "lat": 43.738,
+    "zoom": 16
+  },
+  "layers": [
+    {
+      "id": "land",
+      "title": "OSM coastline-derived land background",
+      "kind": "geojson",
+      "path": "data/land.geojson",
+      "style": {
+        "fill": [
+          0.55,
+          0.52,
+          0.4,
+          1.0
+        ],
+        "stroke": [
+          0.55,
+          0.52,
+          0.4,
+          1.0
+        ],
+        "point": [
+          0.55,
+          0.52,
+          0.4,
+          1.0
+        ],
+        "width": 0.5,
+        "radius": 1,
+        "generalize": false,
+        "scene3d": {
+          "role": "ground",
+          "material": {
+            "kind": "ground",
+            "roughness": 0.9,
+            "normal_strength": 0.43
+          },
+          "color": [
+            140,
+            133,
+            102
+          ]
+        }
+      }
+    },
+    {
+      "id": "sea",
+      "title": "Mediterranean Sea",
+      "kind": "geojson",
+      "path": "data/sea.geojson",
+      "style": {
+        "fill": [
+          0.12,
+          0.32,
+          0.49,
+          1
+        ],
+        "stroke": [
+          0.12,
+          0.32,
+          0.49,
+          1
+        ],
+        "point": [
+          0.12,
+          0.32,
+          0.49,
+          1
+        ],
+        "width": 0.5,
+        "radius": 2,
+        "generalize": false,
+        "scene3d": {
+          "role": "ground",
+          "color": [
+            31,
+            82,
+            125
+          ],
+          "material": {
+            "kind": "water",
+            "roughness": 0.12,
+            "normal_strength": 0.32
+          },
+          "fallback_height_m": 6
+        }
+      }
+    },
+    {
+      "id": "urban",
+      "title": "Urban land",
+      "kind": "geojson",
+      "path": "data/urban.geojson",
+      "style": {
+        "fill": [
+          0.66,
+          0.61,
+          0.54,
+          1
+        ],
+        "stroke": [
+          0.66,
+          0.61,
+          0.54,
+          1
+        ],
+        "point": [
+          0.66,
+          0.61,
+          0.54,
+          1
+        ],
+        "width": 0.5,
+        "radius": 2,
+        "generalize": false,
+        "scene3d": {
+          "role": "ground",
+          "color": [
+            168,
+            156,
+            138
+          ],
+          "material": {
+            "kind": "ground",
+            "roughness": 0.9,
+            "normal_strength": 0.43
+          },
+          "fallback_height_m": 6
+        }
+      }
+    },
+    {
+      "id": "forest",
+      "title": "Wooded areas",
+      "kind": "geojson",
+      "path": "data/forest.geojson",
+      "style": {
+        "fill": [
+          0.17,
+          0.31,
+          0.16,
+          1
+        ],
+        "stroke": [
+          0.17,
+          0.31,
+          0.16,
+          1
+        ],
+        "point": [
+          0.17,
+          0.31,
+          0.16,
+          1
+        ],
+        "width": 0.5,
+        "radius": 2,
+        "generalize": false,
+        "scene3d": {
+          "role": "ground",
+          "material": {
+            "kind": "grass",
+            "roughness": 0.91,
+            "normal_strength": 0.2
+          },
+          "fallback_height_m": 6,
+          "assets": {
+            "asset": "forest_mix",
+            "placement": "scatter",
+            "spacing_m": 14,
+            "height_m": 8,
+            "seed": 1,
+            "min_zoom": 15,
+            "detail_zoom": 18
+          }
+        }
+      }
+    },
+    {
+      "id": "parks",
+      "title": "Parks and gardens",
+      "kind": "geojson",
+      "path": "data/parks.geojson",
+      "style": {
+        "fill": [
+          0.32,
+          0.48,
+          0.21,
+          1
+        ],
+        "stroke": [
+          0.32,
+          0.48,
+          0.21,
+          1
+        ],
+        "point": [
+          0.32,
+          0.48,
+          0.21,
+          1
+        ],
+        "width": 0.5,
+        "radius": 2,
+        "generalize": false,
+        "scene3d": {
+          "role": "ground",
+          "material": {
+            "kind": "grass",
+            "roughness": 0.91,
+            "normal_strength": 0.2
+          },
+          "fallback_height_m": 6,
+          "assets": {
+            "asset": "meadow_mix",
+            "placement": "scatter",
+            "spacing_m": 11,
+            "height_m": 1.2,
+            "seed": 2,
+            "min_zoom": 15,
+            "detail_zoom": 18
+          }
+        }
+      }
+    },
+    {
+      "id": "rock",
+      "title": "Rock and shore",
+      "kind": "geojson",
+      "path": "data/rock.geojson",
+      "style": {
+        "fill": [
+          0.65,
+          0.59,
+          0.48,
+          1
+        ],
+        "stroke": [
+          0.65,
+          0.59,
+          0.48,
+          1
+        ],
+        "point": [
+          0.65,
+          0.59,
+          0.48,
+          1
+        ],
+        "width": 0.5,
+        "radius": 2,
+        "generalize": false,
+        "scene3d": {
+          "role": "ground",
+          "color": [
+            166,
+            150,
+            122
+          ],
+          "material": {
+            "kind": "ground",
+            "roughness": 0.9,
+            "normal_strength": 0.43
+          },
+          "fallback_height_m": 6
+        }
+      }
+    },
+    {
+      "id": "water",
+      "title": "Other water",
+      "kind": "geojson",
+      "path": "data/water.geojson",
+      "style": {
+        "fill": [
+          0.18,
+          0.4,
+          0.56,
+          1
+        ],
+        "stroke": [
+          0.18,
+          0.4,
+          0.56,
+          1
+        ],
+        "point": [
+          0.18,
+          0.4,
+          0.56,
+          1
+        ],
+        "width": 0.5,
+        "radius": 2,
+        "generalize": false,
+        "scene3d": {
+          "role": "ground",
+          "color": [
+            46,
+            102,
+            143
+          ],
+          "material": {
+            "kind": "water",
+            "roughness": 0.12,
+            "normal_strength": 0.32
+          },
+          "fallback_height_m": 6
+        }
+      }
+    },
+    {
+      "id": "major-roads",
+      "title": "Major roads",
+      "kind": "geojson",
+      "path": "data/major-roads.geojson",
+      "style": {
+        "fill": [
+          0.26,
+          0.27,
+          0.25,
+          1
+        ],
+        "stroke": [
+          0.26,
+          0.27,
+          0.25,
+          1
+        ],
+        "point": [
+          0.26,
+          0.27,
+          0.25,
+          1
+        ],
+        "width": 5,
+        "radius": 2,
+        "generalize": false,
+        "scene3d": {
+          "role": "ground",
+          "color": [
+            66,
+            69,
+            64
+          ],
+          "material": {
+            "kind": "asphalt",
+            "roughness": 0.96,
+            "normal_strength": 0.15
+          },
+          "fallback_height_m": 6
+        }
+      }
+    },
+    {
+      "id": "minor-roads",
+      "title": "Local roads",
+      "kind": "geojson",
+      "path": "data/minor-roads.geojson",
+      "style": {
+        "fill": [
+          0.32,
+          0.32,
+          0.3,
+          1
+        ],
+        "stroke": [
+          0.32,
+          0.32,
+          0.3,
+          1
+        ],
+        "point": [
+          0.32,
+          0.32,
+          0.3,
+          1
+        ],
+        "width": 3,
+        "radius": 2,
+        "generalize": false,
+        "scene3d": {
+          "role": "ground",
+          "color": [
+            82,
+            82,
+            76
+          ],
+          "material": {
+            "kind": "asphalt",
+            "roughness": 0.96,
+            "normal_strength": 0.15
+          },
+          "fallback_height_m": 6
+        }
+      }
+    },
+    {
+      "id": "paths",
+      "title": "Paths",
+      "kind": "geojson",
+      "path": "data/paths.geojson",
+      "style": {
+        "fill": [
+          0.49,
+          0.46,
+          0.39,
+          1
+        ],
+        "stroke": [
+          0.49,
+          0.46,
+          0.39,
+          1
+        ],
+        "point": [
+          0.49,
+          0.46,
+          0.39,
+          1
+        ],
+        "width": 1.0,
+        "radius": 2,
+        "generalize": false,
+        "scene3d": {
+          "role": "ground",
+          "color": [
+            125,
+            117,
+            99
+          ],
+          "material": {
+            "kind": "ground",
+            "roughness": 0.9,
+            "normal_strength": 0.43
+          },
+          "fallback_height_m": 6
+        }
+      }
+    },
+    {
+      "id": "streams",
+      "title": "Streams",
+      "kind": "geojson",
+      "path": "data/streams.geojson",
+      "style": {
+        "fill": [
+          0.2,
+          0.43,
+          0.6,
+          1
+        ],
+        "stroke": [
+          0.2,
+          0.43,
+          0.6,
+          1
+        ],
+        "point": [
+          0.2,
+          0.43,
+          0.6,
+          1
+        ],
+        "width": 1.3,
+        "radius": 2,
+        "generalize": false,
+        "scene3d": {
+          "role": "ground",
+          "color": [
+            51,
+            110,
+            153
+          ],
+          "material": {
+            "kind": "water",
+            "roughness": 0.12,
+            "normal_strength": 0.32
+          },
+          "fallback_height_m": 6
+        }
+      }
+    },
+    {
+      "id": "buildings",
+      "title": "Buildings",
+      "kind": "geojson",
+      "path": "data/buildings.geojson",
+      "style": {
+        "fill": [
+          0.7,
+          0.69,
+          0.65,
+          1
+        ],
+        "stroke": [
+          0.7,
+          0.69,
+          0.65,
+          1
+        ],
+        "point": [
+          0.7,
+          0.69,
+          0.65,
+          1
+        ],
+        "width": 0.5,
+        "radius": 2,
+        "generalize": false,
+        "scene3d": {
+          "role": "building",
+          "color": [
+            178,
+            176,
+            166
+          ],
+          "material": {
+            "kind": "masonry",
+            "roughness": 0.78,
+            "normal_strength": 0.32
+          },
+          "fallback_height_m": 10
+        }
+      }
+    },
+    {
+      "id": "trees",
+      "title": "OSM-mapped trees",
+      "kind": "geojson",
+      "path": "data/trees.geojson",
+      "style": {
+        "fill": [
+          0.14,
+          0.28,
+          0.09,
+          1
+        ],
+        "stroke": [
+          0.14,
+          0.28,
+          0.09,
+          1
+        ],
+        "point": [
+          0.14,
+          0.28,
+          0.09,
+          1
+        ],
+        "width": 1.0,
+        "radius": 2,
+        "generalize": false,
+        "scene3d": {
+          "role": "tree",
+          "material": {
+            "kind": "grass",
+            "roughness": 0.91,
+            "normal_strength": 0.2
+          },
+          "fallback_height_m": 6,
+          "levels_field": "building:levels",
+          "assets": {
+            "asset": "oak",
+            "placement": "points",
+            "spacing_m": 12,
+            "height_m": 7,
+            "seed": 3,
+            "min_zoom": 15,
+            "detail_zoom": 18
+          }
+        }
+      }
+    },
+    {
+      "id": "lamps",
+      "title": "OSM-mapped street lights (illustrative models)",
+      "kind": "geojson",
+      "path": "data/lamps.geojson",
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "point": [
+          0.4,
+          0.4,
+          0.4,
+          1
+        ],
+        "width": 0.5,
+        "radius": 1,
+        "generalize": false,
+        "scene3d": {
+          "role": "auto",
+          "assets": {
+            "asset": "streetlight",
+            "placement": "points",
+            "spacing_m": 12,
+            "height_m": 6,
+            "seed": 4,
+            "min_zoom": 15,
+            "detail_zoom": 18
+          },
+          "material": {
+            "kind": "masonry",
+            "roughness": 0.65
+          }
+        }
+      }
+    }
+  ],
+  "attribution": "© OpenStreetMap contributors (ODbL 1.0), https://www.openstreetmap.org/copyright; produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved."
+}

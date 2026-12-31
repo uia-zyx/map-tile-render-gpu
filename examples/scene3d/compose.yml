@@ -1,0 +1,37 @@
+name: rustmap-monaco-scene3d
+x-base: &base
+  image: rustmap-scene3d:local
+  build:
+    context: ../..
+  security_opt: [no-new-privileges:true]
+  volumes:
+    - scene-data:/app/projects
+    - ./:/example:ro
+services:
+  prepare:
+    <<: *base
+    entrypoint: ["/usr/bin/python3", "/example/prepare.py", "--work", "/app/projects"]
+    command: []
+    # Deliberately prevents unattended download/acceptance. This service is
+    # started only via the explicit prepare profile and operator command.
+    profiles: [prepare]
+  renderer:
+    <<: *base
+    volumes:
+      - scene-data:/app/projects:ro
+    environment:
+      MAP_CONFIG: /app/projects/config.json
+      MAP_DEM_CONFIG: /app/projects/dem-registry.json
+      MAP_RENDERER: cpu
+      MAP_OBLIQUE_BACKEND: "${MAP_OBLIQUE_BACKEND:-auto}"
+      MAP_BIND: 0.0.0.0:8080
+    ports: ["127.0.0.1:${MAP_SCENE_PORT:-8087}:8080"]
+  gallery:
+    <<: *base
+    profiles: [gallery]
+    entrypoint: ["/usr/bin/python3", "/example/gallery.py", "http://renderer:8080", "/app/projects/gallery"]
+    depends_on:
+      renderer:
+        condition: service_healthy
+volumes:
+  scene-data:
