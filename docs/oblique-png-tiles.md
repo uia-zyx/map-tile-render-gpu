@@ -29,3 +29,22 @@ The optional saved `style.scene3d` defines `role`: `auto`, `ground`, `building`,
 Saved final PNGs use the existing bounded project RAM/disk cache, with a **separate versioned 3D key** (camera/lighting/height/layer selection, tile, source lineage; project revision and style identity are part of existing scope). Local immutable vector requests render aligned 2×2 metatiles and store four complete native PNG crops. Managed schedules retain individual XYZ requests to respect declared coverage. Concurrent cold 3D work is serialized under bounded global admission, with a cache recheck; direct SQL never uses the finished image cache. No second vector cache is created. HTTP output uses `X-Map-3D-Cache: hit|rendered`, `X-Map-3D-Backend: cpu-reference` and Server-Timing for diagnosis.
 
 In Studio, the **3D-тайлы / 3D tiles** workspace tab opens the same GIS camera with only the new server-side PNG scene layer. Its small menu chooses day/night, tilt, bearing, and global estimated fallback. The layer inspector in 3D mode exposes per-style object type, attribute bindings, explicit or estimated height, floor height, and material color; save the project to apply updated 3D scene styles. The ordinary Map tab returns to the 2D renderer. Atlas/inspection/drawing are not a 3D picking/export system in this first experiment.
+
+## Reproducible experiments
+
+The checked-in original synthetic GeoJSON (not surveyed map tile data) can be used without the full server:
+
+```sh
+rustc --edition=2021 -O --test src/engine/oblique_raster.rs -o /tmp/oblique-tests
+/tmp/oblique-tests
+rustc --edition=2021 -O tools/oblique_fixture_render.rs -o /tmp/oblique-fixture
+python tools/oblique_fixture_input.py | /tmp/oblique-fixture /tmp/oblique-results
+```
+
+This produces actual Rust 1024×1024 CPU raster images (PPM) for overhead, daylight and night; the explicit varying test heights are only illustrative estimates. Example CPU render-only measurement on the shared Linux test host (not a physical GPU benchmark), 9,004 triangles, p50 of five runs: overhead 63.8 ms, oblique day 69.1 ms, night 55.0 ms. PNG encoding, SQL, disk and HTTP are excluded; results depend on complexity and hardware.
+
+For native HTTP/cache verification, run `cargo build --locked --bin map-tile-render-gpu` then `python tests/oblique_http_smoke.py target/debug/map-tile-render-gpu /tmp/oblique-http`. It verifies a cold 3D request, byte-identical warm hit, sibling hit from the same metatile, separate lighting/camera tiles, and unchanged 2D route. Optionally install Playwright, build web and provide `CHROME_BINARY` to exercise the actual Studio 3D tab and screenshots.
+
+Native HTTP validation of the CPU branch (actual server, synthetic GeoJSON, unoptimized debug renderer with only debug symbols stripped to shorten executable fingerprinting): day cold 897.6 ms, same PNG warm 4.9 ms, same-metatile sibling hit 8.6 ms; a saved project change to a fixed 27 m building height + new RGB material produced a different PNG and fresh cache scope; its next request hit, and after fully restarting the server its identical PNG was read from persisted disk (99.7 ms including loading the saved project and disk read). This is a functional/cache baseline, not a production throughput or GPU benchmark. The actual native source adapter test also distinguished one supplied metric height, one inferred floor-count height and one estimated fallback (three full building meshes). The older 2D layer PNG remained independently available.
+
+The 3D browser source uses two bounded foreground fetch lanes (no prefetch), like the existing unified PNG mode. This prevents a cold map viewport from flooding the native admission queue. The browser smoke captures only after real 3D HTTP responses arrive and the visible tile indicator shows all requests settled without an error.

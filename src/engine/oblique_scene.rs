@@ -29,3 +29,24 @@ impl SceneStyle {
 }
 #[derive(Default,Debug,Serialize)]
 pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize }
+
+#[cfg(test)]
+mod tests {
+ use super::*;
+ use crate::{geometry::{Scene,Style},tile::Tile,engine::oblique_raster::Mesh};
+ #[test]
+ fn source_height_provenance_and_saved_style_roundtrip(){
+  let polygon=|x:f64|serde_json::json!({"type":"Polygon","coordinates":[[[x,0.001],[x+0.0002,0.001],[x+0.0002,0.0012],[x,0.0012],[x,0.001]]]});
+  let raw=serde_json::json!({"type":"FeatureCollection","features":[
+   {"type":"Feature","properties":{"building":"yes","height":"15 m"},"geometry":polygon(0.001)},
+   {"type":"Feature","properties":{"building":"yes","tags":{"building:levels":"3"}},"geometry":polygon(0.002)},
+   {"type":"Feature","properties":{"building":"yes"},"geometry":polygon(0.003)}]});
+  let scene=Scene::new(serde_json::from_value(raw).unwrap()).unwrap();let mut mesh=Mesh::default();let mut stats=SceneStats::default();
+  let style=Style{generalize:false,scene3d:Some(SceneStyle{role:Role::Building,..Default::default()}),..Default::default()};
+  let style:Style=serde_json::from_value(serde_json::to_value(&style).unwrap()).unwrap();style.validate().unwrap();
+  scene.append_oblique_mesh(Tile::new(16,1<<15,(1<<15)-1).unwrap(),64.,&style,false,99.,1,&mut mesh,&mut stats).unwrap();
+  assert_eq!(stats.buildings,3);assert_eq!(stats.supplied_height,1);assert_eq!(stats.inferred_levels,1);assert_eq!(stats.estimated_height,1);assert!(mesh.triangles().iter().any(|t|t.vertices.iter().any(|p|(p[2]-15.).abs()<0.001)));
+  assert!(serde_json::to_value(Style::default()).unwrap().get("scene3d").is_none());
+  let bad=SceneStyle{fixed_height_m:Some(301.),..Default::default()};assert!(bad.validate().is_err());
+ }
+}
