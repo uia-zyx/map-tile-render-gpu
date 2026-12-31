@@ -2,5 +2,27 @@ export default {
  '3D-тайлы':'3D tiles','3D PNG':'3D PNG','День':'Day','Ночь':'Night','Освещение':'Lighting','Наклон 3D':'3D tilt','Азимут камеры':'Camera azimuth','Оценка высоты, м':'Estimated height, m',
  'Экспериментальный CPU · сохранённые стили':'Experimental CPU · saved styles','3D-объекты':'3D objects','Тип 3D-объекта':'3D object type','Авто по данным':'Auto from data','Плоская поверхность':'Flat surface','3D-здание':'3D building','3D-дерево':'3D tree','Скрыть в 3D':'Hide in 3D','Поле высоты':'Height field','Поле этажности':'Building levels field','Высота этажа, м':'Floor height, m','Заданная высота, м':'Fixed height, m','Оценка при отсутствии высоты':'Estimate if height is missing','Цвет 3D-объекта':'3D object color','Использовать отдельный цвет':'Use separate color','Сохраните проект, чтобы изменить 3D-тайлы.':'Save the project to update 3D tiles.',
  'Экспериментальные 3D · серверные стили':'Experimental 3D · server styles','PBR-материал (GPU)':'PBR material (GPU)','Автоматический материал':'Automatic material','Нейтральный':'Neutral','Вода':'Water','Трава':'Grass','Почва':'Ground','Камень / фасад':'Masonry / facade','Асфальт':'Asphalt','Без освещения':'Unlit','Шероховатость':'Roughness','Металличность':'Metallic','Окклюзия':'Occlusion','Сила рельефа нормалей':'Normal bump strength','Свечение R / G / B':'Emission R / G / B','Свечение':'Emission','PBR работает в GPU-режиме; смещение высоты требует сетки DEM.':'PBR uses GPU mode; vertex displacement requires a DEM mesh.',
- 'Использовать модели из библиотеки':'Use library models','3D модель (Kenney CC0)':'3D model (Kenney CC0)','Смешанный лес':'Mixed forest','Дуб':'Oak','Сосна':'Pine','Лиственное дерево':'Broadleaf tree','Кустарник':'Bush','Луг':'Meadow','Дом A':'House A','Дом B':'House B','Легковой автомобиль':'Sedan','Фургон':'Van','Уличный фонарь':'Street light','Расстановка моделей':'Model placement','По точкам источника':'At source points','Растительность внутри полигонов':'Vegetation inside polygons','Шаг сетки EPSG:3857, м':'EPSG:3857 grid spacing, m','Высота модели, м':'Model height, m','Модели с уровня z':'Models from zoom z','Детальные меши с z':'Detailed meshes from z','Вариант расстановки':'Placement seed','Модели и автоматически расставленная растительность условные. Геометрия зданий по контуру сохраняется.':'Models and scattered vegetation are illustrative. Original building footprints are preserved.'
+ 'Использовать модели из библиотеки':'Use library models','3D модель (Kenney CC0)':'3D model (Kenney CC0)','Смешанный лес':'Mixed forest','Дуб':'Oak','Сосна':'Pine','Лиственное дерево':'Deciduous tree','Кустарник':'Bush','Луг':'Meadow','Дом A':'House A','Дом B':'House B','Легковой автомобиль':'Sedan','Фургон':'Van','Уличный фонарь':'Street light','Расстановка моделей':'Model placement','По точкам источника':'At source points','Растительность внутри полигонов':'Vegetation inside polygons','Шаг сетки EPSG:3857, м':'EPSG:3857 grid spacing, m','Высота модели, м':'Model height, m','Модели с уровня z':'Models from zoom z','Детальные меши с z':'Detailed meshes from z','Вариант расстановки':'Placement seed','Модели и автоматически расставленная растительность условные. Геометрия зданий по контуру сохраняется.':'Models and scattered vegetation are illustrative. Original building footprints are preserved.'
+,
+ 'Загрузка 3D геометрии…':'Loading 3D geometry…',
+ '3D геометрия недоступна':'3D geometry unavailable',
+ 'Экспериментальная область · мышь / касание: вращение, масштаб':'Experimental region · mouse/touch: orbit and zoom',
+ 'Соседняя область':'Adjacent region',
+ 'Синтетическая съёмка':'Synthetic imaging',
+ 'Имитация съёмки':'Image simulation',
+ 'Обычный 3D':'Regular 3D',
+ 'Оптическая цветная':'Color optical',
+ 'Панхроматическая':'Panchromatic',
+ 'Пиксель-арт':'Pixel art',
+ 'Размер пикселя (м/пикс.)':'Pixel size (m/px)',
+ 'м/пикс.':'m/px',
+ 'пикс./м':'px/m',
+ 'Оптическое размытие':'Optical blur',
+ 'Дымка':'Haze',
+ 'Тип шума':'Noise type',
+ 'Шум':'Noise',
+ 'Зерно':'Grain',
+ 'Фотонный (имитация)':'Shot noise (simulated)',
+ 'Полосы матрицы':'Sensor striping',
+ 'Синтетическое изображение, не спутниковый снимок. GSD приблизительный, в проекции EPSG:3857; новых деталей не создаёт.':'Synthetic image, not satellite imagery. GSD is approximate in EPSG:3857; it does not add new source detail.'
 };
