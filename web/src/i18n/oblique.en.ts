@@ -1,0 +1,4 @@
+export default {
+ '3D-тайлы':'3D tiles','3D PNG':'3D PNG','День':'Day','Ночь':'Night','Освещение':'Lighting','Наклон 3D':'3D tilt','Азимут камеры':'Camera azimuth','Оценка высоты, м':'Estimated height, m',
+ 'Экспериментальный CPU · сохранённые стили':'Experimental CPU · saved styles','3D-объекты':'3D objects','Тип 3D-объекта':'3D object type','Авто по данным':'Auto from data','Плоская поверхность':'Flat surface','3D-здание':'3D building','3D-дерево':'3D tree','Скрыть в 3D':'Hide in 3D','Поле высоты':'Height field','Поле этажности':'Building levels field','Высота этажа, м':'Floor height, m','Заданная высота, м':'Fixed height, m','Оценка при отсутствии высоты':'Estimate if height is missing','Цвет 3D-объекта':'3D object color','Использовать отдельный цвет':'Use separate color','Сохраните проект, чтобы изменить 3D-тайлы.':'Save the project to update 3D tiles.'
+};
