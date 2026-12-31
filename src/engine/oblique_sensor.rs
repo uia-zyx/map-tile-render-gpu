@@ -84,10 +84,25 @@ pub fn apply(source:&[u8],rect:TileRect,sensor:Sensor)->Result<Vec<u8>,Error>{
  }
  // The PSF is evaluated over the true halo. Detector cells never
  // sample its invalid edge because required_halo/sampling reserve the margin.
- let mut tmp=vec![[0f32;4];n*n];
- for y in 0..n{for x in radius..n-radius{for c in 0..4{let i=y*n+x;let mut v=linear[i][c]*weights[0];for d in 1..=radius{v+=(linear[i-d][c]+linear[i+d][c])*weights[d]}tmp[i][c]=v;}}}
- let mut blurred=vec![[0f32;4];n*n];
- for y in radius..n-radius{for x in radius..n-radius{for c in 0..4{let i=y*n+x;let mut v=tmp[i][c]*weights[0];for d in 1..=radius{v+=(tmp[i-d*n][c]+tmp[i+d*n][c])*weights[d]}blurred[i][c]=v;}}}
+ // A zero-radius Gaussian is exactly [1]. Otherwise accumulate all four
+ // channels together, preserving each channel's original tap order.
+ let blurred=if radius==0{linear}else{
+  let mut tmp=vec![[0f32;4];n*n];
+  for (row,dst) in linear.chunks_exact(n).zip(tmp.chunks_exact_mut(n)){
+   for x in radius..n-radius{
+    let mut v=row[x].map(|c|c*weights[0]);
+    for (d,&w) in weights.iter().enumerate().skip(1){let l=row[x-d];let r=row[x+d];for c in 0..4{v[c]+=(l[c]+r[c])*w;}}
+    dst[x]=v;
+   }
+  }
+  let mut blurred=vec![[0f32;4];n*n];
+  for y in radius..n-radius{for x in radius..n-radius{
+   let i=y*n+x;let mut v=tmp[i].map(|c|c*weights[0]);
+   for (d,&w) in weights.iter().enumerate().skip(1){let l=tmp[i-d*n];let r=tmp[i+d*n];for c in 0..4{v[c]+=(l[c]+r[c])*w;}}
+   blurred[i]=v;
+  }}
+  blurred
+ };
  let sampling=s.sampling(rect.z,rect.halo);let step=sampling.step_q;
  if step as f64/Q as f64*s.reach()+s.margin() as f64>halo as f64{return Err(Error("sensor detector footprint exceeds rendered halo"))}
  let [ox,oy]=[rect.x as i64*256,rect.y as i64*256];let [sx,sy]=rect.origin();
@@ -142,6 +157,16 @@ pub fn apply(source:&[u8],rect:TileRect,sensor:Sensor)->Result<Vec<u8>,Error>{
  Ok(out)
 }
 #[cfg(test)]mod tests{use super::*;
+ #[test]fn zero_radius_unit_detector_preserves_rgb_and_coverage(){
+  let rect=TileRect::new(18,123,456,1).unwrap().with_halo(32).unwrap();let n=rect.size();
+  let source:Vec<u8>=(0..n*n).flat_map(|i|{let v=i as u8;[v,255-v,v.wrapping_mul(17),(i/n)as u8]}).collect();
+  let sensor=Sensor{mode:1,gsd_cm:10,blur:0,haze:0,noise:0,motion:0,..Default::default()};
+  assert_eq!(sensor.sampling(rect.z,rect.halo).step_px,1.);
+  let dst=apply(&source,rect,sensor).unwrap();
+  for y in 0..256{for x in 0..256{let i=((y+32)*n+x+32)*4;let j=(y*256+x)*4;
+   if source[i+3]==0{assert_eq!(&dst[j..j+4],&[0,0,0,0]);}else{assert_eq!(&dst[j..j+4],&source[i..i+4]);}
+  }}
+ }
  #[test]fn nodata_stays_transparent_with_psf(){
  let rect=TileRect::new(16,123,456,1).unwrap().with_halo(32).unwrap();
  let n=rect.size();let mut src=vec![0;n*n*4];for y in 0..n{for x in 0..n/2{let i=(y*n+x)*4;src[i..i+4].copy_from_slice(&[200,140,80,255]);}}

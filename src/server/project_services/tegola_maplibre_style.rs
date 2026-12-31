@@ -92,41 +92,54 @@ pub(in crate::server) fn preview_paint(l:&Layer,name:&str,kind:MvtGeometryKind,m
  if layers.is_empty(){notes.push("no_portable_paint");}
  (layers,notes)
 }
-fn preview_opacity(s:&Style,visible:bool,lo:i32,hi:i32,alpha:Value)->Value{
- if !visible{return json!(0)}
- let Some(f)=&s.feature_zoom else{return paint_at_zoom(visible,lo,hi,alpha)};
+/// Category eligibility is a layout/filter decision at native overscaled XYZ.
+/// Composite paint values sample the worker tile zoom, not camera XYZ−1;
+/// combining category eligibility and layer alpha there drops the final
+/// native scale (and shows/hides categories one level too early).
+fn geometry_filter_at_tile_zoom(s:&Style,lo:i32,hi:i32)->Option<Value>{
+ let f=s.feature_zoom.as_ref()?;
  let at=|z:i32|{
-  if z<0||z>22||z-1<lo||z-1>=hi{return json!(0)}
+  if z<0||z>22||z-1<lo||z-1>=hi{return json!(false)}
   let active=|r:[u8;2]| (i32::from(r[0])..=i32::from(r[1])).contains(&z);
   let base=active(f.default_range);
-  let mut m=vec![json!("match"),json!(["get",f.field])];
-  for (category,range) in &f.categories{if active(*range)!=base{m.push(json!(category));m.push(json!(if base{0}else{1}));}}
-  if m.len()==2{return if base{alpha.clone()}else{json!(0)}}
-  m.push(json!(if base{1}else{0}));
-  json!(["*",alpha,Value::Array(m)])
+  let keys=f.categories.iter().filter(|(_,r)|active(**r)!=base).map(|(k,_)|k).collect::<Vec<_>>();
+  if keys.is_empty(){json!(base)}else{json!(["match",["get",f.field],keys,!base,base])}
  };
  let mut prev=at(0);let mut out=vec![json!("step"),json!(["zoom"]),prev.clone()];
- for z in 1..=23{let next=at(z);if next!=prev{out.push(json!(z-1));out.push(next.clone());prev=next;}}
- if out.len()==3{out.pop().unwrap()}else{Value::Array(out)}
+ for z in 1..=23{let next=at(z);if next!=prev{out.push(json!(z));out.push(next.clone());prev=next;}}
+ Some(if out.len()==3{out.pop().unwrap()}else{Value::Array(out)})
+}
+/// Keep data-driven fill alpha independent of camera-driven layer opacity.
+/// The original RGB conversion rounds the color components to bytes; retain
+/// that same rounding while preserving the saved floating-point alpha.
+/// MapLibre may pack the resulting premultiplied RGBA into GPU bytes;
+/// this preview is not a claim of byte-identical native PNG colors.
+fn rgba_color(v:[f32;4])->Value{
+ let byte=|x:f32|(x.clamp(0.,1.)*255.).round() as u8;
+ json!(format!("rgba({},{},{},{})",byte(v[0]),byte(v[1]),byte(v[2]),v[3].clamp(0.,1.)))
 }
 fn paint_layers(l:&Layer,name:&str,geom:&str,member:Option<&str>,s:&Style,preview:bool)->Vec<Value>{
  let c=&l.cfg;
  let zooms=(c.min_zoom..=c.max_zoom).filter(|z|c.scale_range().includes(super::super::super::scale_visibility::xyz(*z))).collect::<Vec<_>>();
  if zooms.is_empty(){return vec![]}
  let lo=(*zooms.first().unwrap() as i32)-1;let hi=*zooms.last().unwrap() as i32;
- let alpha_at=|alpha:Value|if preview{preview_opacity(s,c.visible,lo,hi,alpha)}else{paint_at_zoom(c.visible,lo,hi,alpha)};
+ let alpha_at=|alpha:Value|paint_at_zoom(c.visible,lo,hi,alpha);
+ let geometry_filter=if preview{geometry_filter_at_tile_zoom(s,lo,hi)}else{None};
  let opacity=|alpha:f32|alpha_at(json!(alpha*c.opacity));
  let common=|suffix:&str,typ:&str|{let mut layer=json!({"id":format!("{}:{suffix}",c.id),"type":typ,"source":"map-data","source-layer":name,"metadata":{"rustmap:xyz_zoom":[zooms[0],zooms[zooms.len()-1]],"rustmap:leaf":c.id}});
-  if let Some(member)=member{layer["filter"]=json!(["in",format!("|{member}|"),["get",MEMBER_FIELD]]);}layer};
+  if let Some(member)=member{layer["filter"]=json!(["in",format!("|{member}|"),["get",MEMBER_FIELD]]);}
+  if typ!="symbol"{if let Some(filter)=&geometry_filter{
+   if member.is_some(){layer["filter"]=json!(["all",layer["filter"],filter]);}else{layer["filter"]=filter.clone();}
+  }}layer};
  let mut out=Vec::new();
  if geom=="Polygon"&&(s.fill[3]>0.||s.feature_fill.as_ref().is_some_and(|f|f.categories.values().any(|rgba|rgba[3]>0.))){
   let mut x=common("fill","fill");
   let mut fill_color=json!(color(s.fill));let mut alpha=json!(s.fill[3]*c.opacity);
   if let Some(f)=&s.feature_fill{if !f.categories.is_empty(){
    let input=json!(["get",f.field]);
-   let mut colors=vec![json!("match"),input.clone()];let mut opacities=vec![json!("match"),input];
-   for (category,rgba) in &f.categories{colors.push(json!(category));colors.push(json!(color(*rgba)));opacities.push(json!(category));opacities.push(json!(rgba[3]*c.opacity));}
-   colors.push(fill_color);opacities.push(alpha);fill_color=Value::Array(colors);alpha=Value::Array(opacities);
+   let mut colors=vec![json!("match"),input];
+   for (category,rgba) in &f.categories{colors.push(json!(category));colors.push(rgba_color(*rgba));}
+   colors.push(rgba_color(s.fill));fill_color=Value::Array(colors);alpha=json!(c.opacity);
   }}
   x["paint"]=json!({"fill-color":fill_color,"fill-opacity":alpha_at(alpha)});out.push(x);
  }
@@ -169,7 +182,7 @@ fn paint_layers(l:&Layer,name:&str,geom:&str,member:Option<&str>,s:&Style,previe
 /// after placement with zero paint opacity. Invisible labels otherwise
 /// occupy collision boxes and suppress valid labels at scale transitions.
 /// The 256px TileJSON uses native XYZ worker overscaled zoom, NOT the
-/// camera XYZ−1 used by preview_opacity. Keep both gates.
+/// camera XYZ−1 used by paint_at_zoom. Keep both gates.
 fn label_text_at_tile_zoom(s:&Style,lo:i32,hi:i32,text:Value)->Value{
  let at=|z:i32|{
   if z<0||z>22||z-1<lo||z-1>=hi{return json!("")}
@@ -241,11 +254,15 @@ mod tests{
  use super::*;
  fn style(value:Value)->Style{serde_json::from_value(value).expect("fixture style")}
  #[test]
- fn best_effort_category_visibility_is_stepwise_and_keeps_base_alpha(){
+ fn best_effort_category_visibility_is_filtered_at_native_xyz(){
   let s=style(json!({"feature_zoom":{"field":"category","default_range":[0,22],"categories":{"forest":[8,12]}}}));
-  let p=preview_opacity(&s,true,-1,22,json!(0.7));
-  assert_eq!(p,json!(["step",["zoom"],["*",0.7,["match",["get","category"],"forest",0,1]],7,0.7,12,["*",0.7,["match",["get","category"],"forest",0,1]],22,0]));
-  assert_eq!(preview_opacity(&s,false,-1,22,json!(0.7)),json!(0));
+  assert_eq!(geometry_filter_at_tile_zoom(&s,-1,22).unwrap(),json!(["step",["zoom"],["match",["get","category"],["forest"],false,true],8,true,13,["match",["get","category"],["forest"],false,true],23,false]));
+  assert_eq!(geometry_filter_at_tile_zoom(&s,9,10).unwrap(),json!(["step",["zoom"],false,10,true,11,false]));
+  assert_eq!(geometry_filter_at_tile_zoom(&Style::default(),-1,22),None);
+  let only_zero=style(json!({"feature_zoom":{"field":"category","default_range":[0,0],"categories":{}}}));
+  assert_eq!(geometry_filter_at_tile_zoom(&only_zero,-1,0).unwrap(),json!(["step",["zoom"],true,1,false]));
+  assert_eq!(geometry_filter_at_tile_zoom(&only_zero,4,22),Some(json!(false)));
+  assert_eq!(rgba_color([0.25,0.5,0.75,0.5]),json!("rgba(64,128,191,0.5)"));
  }
  #[test]
  fn label_preview_preserves_independent_ink_and_halo_alpha_and_visibility(){
